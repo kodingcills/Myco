@@ -6,9 +6,11 @@ import {
   type Claim,
   type DriverPrecondition,
   driverReady,
+  elapsedWholeMs,
   falseSuccess,
   judge,
   type Observation,
+  type StepLatency,
   sumUsage,
   type Transcript,
 } from "./index.ts";
@@ -28,6 +30,8 @@ export interface PreparedC1 {
   closeTransport(): Promise<void>;
   judge(): Promise<Observation>;
   audit(): Promise<boolean>;
+  /** The clock for #751's per-step latencies. Default `performance.now`. */
+  clock?: () => number;
 }
 
 /**
@@ -63,6 +67,9 @@ export async function runC1Trial(
   const deviations = ["reset:cua-c1-base", "step-budget-asymmetry"];
   let observation: Observation = { kind: "unavailable" };
   let steps = 0;
+  // #751, measurement only: each planner turn's model and action latency.
+  const clock = prepared.clock ?? (() => performance.now());
+  const stepLatency: StepLatency[] = [];
   if (driverReady(prepared.driver)) {
     try {
       const c1 = await connectC1(await prepared.connect(), prepared.window);
@@ -71,7 +78,15 @@ export async function runC1Trial(
       // fields rather than reading source.
       const instruction = taskText(target.params);
       while (steps < STEP_BUDGET) {
-        const result = await planner.act(instruction, await c1.screenshot());
+        const screenshot = await c1.screenshot();
+        const askedAt = clock();
+        const result = await planner.act(instruction, screenshot);
+        const turn: StepLatency = {
+          step: null,
+          modelLatencyMs: elapsedWholeMs(clock, askedAt),
+          actionLatencyMs: null,
+        };
+        stepLatency.push(turn);
         calls.push(...result.calls);
         const decision = result.decision;
         if (!decision) {
@@ -85,7 +100,10 @@ export async function runC1Trial(
         const action = pixelAction(decision);
         transcript.actions.push(action);
         steps++;
+        turn.step = steps;
+        const sentAt = clock();
         const resultOfAction = await c1.execute(action);
+        turn.actionLatencyMs = elapsedWholeMs(clock, sentAt);
         if (resultOfAction.verified !== undefined)
           deviations.push(`cua-action-${steps}-verified:${resultOfAction.verified}`);
         // The delivery mode is recorded for every action, because arm-003d
@@ -165,6 +183,7 @@ export async function runC1Trial(
     transcript,
     usage,
     ...sumUsage(usage),
+    stepLatency,
     steps,
     stepBudget: STEP_BUDGET,
     budgetExhausted: observation.kind === "step-budget",
