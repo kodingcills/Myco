@@ -21,7 +21,13 @@ import {
   verifyProofBundle,
 } from "../../src/proof/bundle.ts";
 import { hashedId } from "../../src/proof/closed.ts";
-import { compileIdentity, type IdentityContext, MIN_NAME_PART } from "../../src/proof/identity.ts";
+import {
+  compileIdentity,
+  hostIdentity,
+  type IdentityContext,
+  identityNormal,
+  MIN_NAME_PART,
+} from "../../src/proof/identity.ts";
 import { buildLedger, NO_CTX, rechain, sampleRun } from "./fixture.ts";
 import { makePathFuzzer, mulberry32 } from "./path-fuzz.ts";
 
@@ -198,18 +204,94 @@ describe("#580 O1: a single word in a verbatim ledger id, or in a forged bundle,
 });
 
 describe("O4 residual (accepted, documented): unconfigured names are not caught", () => {
-  const OTHER_HOST = ["Qzother", "MacBook", "Pro"].join("-");
-  const PATH_ID = [["Us", "ers"].join(""), "qzjsmith", "Documents"].join(".");
+  // The guard always merges the WRITING host's identity (#562 D1, `hostIdentity()`), so these
+  // fixtures must not contain any needle a real host can contribute (#748): every word is a
+  // made-up `Qz...` word, never a hostname, home-path or account-name word (`MacBook`, `Pro`,
+  // `Users`, `home`, `Documents`, `root`, `runner`, ...). The shapes are kept: a hyphenated
+  // host name of another machine, and a dotted path-like id carrying an unconfigured user.
+  const OTHER_USER = ["qzj", "xmq"].join("");
+  const OTHER_HOST = [["Qz", "vorx"].join(""), "Qzklep", "Qzdrv"].join("-");
+  const PATH_ID = ["Qzwlt", OTHER_USER, "Qzfrd"].join(".");
+  const FIXTURES = [OTHER_HOST, PATH_ID] as const;
+
+  /**
+   * Words a real host's account name, hostname or home directory commonly carries (macOS,
+   * Linux and Windows defaults, CI runners, containers). None may appear in an O4 fixture.
+   */
+  const HOST_WORDS: readonly string[] = [
+    "macbook",
+    "pro",
+    "air",
+    "mini",
+    "imac",
+    "mac",
+    "users",
+    "user",
+    "home",
+    "documents",
+    "desktop",
+    "root",
+    "runner",
+    "admin",
+    "local",
+    "localhost",
+    "ubuntu",
+    "debian",
+    "fedora",
+    "laptop",
+    "workstation",
+    "owner",
+  ];
+
+  /**
+   * Synthetic host identities in the shapes real hosts have (no real value). The first is the
+   * shape #748 was reported on: a bare default macOS hostname with a `/Users/<name>` home.
+   */
+  const HOST_SHAPES: readonly IdentityContext[] = [
+    { names: ["zzname", ["MacBook", "Pro"].join("-")], homes: ["/Users/zzname"] },
+    { names: ["zzname", "Zznames-MacBook-Pro.local"], homes: ["/Users/zzname"] },
+    { names: ["zzname", "Zznames-MacBook-Air.local"], homes: ["/Users/zzname"] },
+    { names: ["zzname", "Zznames-iMac.local", "Mac-mini"], homes: ["/Users/zzname"] },
+    { names: ["root", "0123456789ab"], homes: ["/root"] },
+    { names: ["runner", "fv-az123-456"], homes: ["/home/runner"] },
+    { names: ["ubuntu", "ip-10-0-0-1.ec2.internal"], homes: ["/home/ubuntu"] },
+    { names: ["Owner", "DESKTOP-ZZ12345"], homes: ["C:\\Users\\Owner"] },
+    { names: ["admin", "localhost"], homes: ["/home/admin"] },
+  ];
 
   it("another machine's host name and a dotted path-like id with unconfigured names are kept verbatim", () => {
-    for (const v of [OTHER_HOST, PATH_ID]) {
+    for (const v of FIXTURES) {
       const run = { ...sampleRun(), runId: v, taskId: v };
       const b = assembleProofBundle(run, ident(FULL));
       expect(b.run.runId === v && b.run.taskId === v, "kept").toBe(true);
       // Once configured, the same name is caught (the documented remedy).
-      const c = assembleProofBundle(run, ident("Qzother", "qzjsmith"));
+      const c = assembleProofBundle(run, ident(["Qz", "vorx"].join(""), OTHER_USER));
       expect(c.run.runId === hashedId(v), "configured: digested").toBe(true);
     }
+  });
+
+  it("#748: no O4 fixture contains a common host word (hostname, home path or account name)", () => {
+    for (const [i, v] of FIXTURES.entries()) {
+      const folded = identityNormal(v);
+      for (const w of HOST_WORDS)
+        expect(folded.includes(w), `fixture ${i} carries host word ${w}`).toBe(false);
+    }
+  });
+
+  it("#748: no O4 fixture is caught by a synthetic host identity of any common shape", () => {
+    for (const [s, host] of HOST_SHAPES.entries()) {
+      const g = compileIdentity(host);
+      for (const [i, v] of FIXTURES.entries())
+        expect(g.hit(v) === null, `fixture ${i} caught by host shape ${s}`).toBe(true);
+    }
+  });
+
+  it("#748: no O4 fixture collides with THIS host's own identity (account, hostname, home)", () => {
+    // The real host identity, as every write path merges it. Booleans only: the host's values
+    // are never printed, not even on failure.
+    const g = compileIdentity(hostIdentity());
+    for (const [i, v] of FIXTURES.entries())
+      expect(g.hit(v) === null, `fixture ${i} collides with this host's identity`).toBe(true);
   });
 });
 
