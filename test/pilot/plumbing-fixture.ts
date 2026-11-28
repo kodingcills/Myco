@@ -6,7 +6,7 @@
  * No runner, no VM, no model: files only.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BenchmarkArmRow } from "../../src/benchmark/check.ts";
 import {
@@ -16,11 +16,20 @@ import {
   HCU_ACTION_SCHEMA,
   PLUMBING_GRADES_FILE,
 } from "../../src/pilot/plumbing.ts";
-import { PUBLISHED, tmp } from "./helpers.ts";
+import { PUBLISHED, ROOT, tmp } from "./helpers.ts";
 
 const sha256 = (b: string) => createHash("sha256").update(b).digest("hex");
 
-export const FIXTURE_TRIAL_BASE = "trial-base-v3";
+/**
+ * The reset script's default snapshot, read here independently of `resolveTrialBase` (a plain
+ * text match), so the fixtures follow the trial base main currently resets to (#762: v4).
+ */
+export const FIXTURE_TRIAL_BASE = (() => {
+  const script = readFileSync(join(ROOT, "scripts", "reset-trial-vm.sh"), "utf8");
+  const m = /MYCO_TRIAL_SNAPSHOT:-(trial-base-v\d+)\}\}/.exec(script);
+  if (m === null) throw new Error("reset-trial-vm.sh names no trial-base default");
+  return m[1] as string;
+})();
 export const FIXTURE_TASK = "fc-v1-001";
 export const FIXTURE_KEY = `r1p-${FIXTURE_TASK}-a1`;
 export const FIXTURE_DOC = "Record,Amount\nA1,10\n";

@@ -97,7 +97,7 @@ import {
   USAGE_LIMIT_PHRASES,
   ZWSP,
 } from "./helpers.ts";
-import { delivered, passingGrade, plumbingDir } from "./plumbing-fixture.ts";
+import { delivered, FIXTURE_TRIAL_BASE, passingGrade, plumbingDir } from "./plumbing-fixture.ts";
 
 const sha256 = (b: Uint8Array | string) => createHash("sha256").update(b).digest("hex");
 
@@ -2668,7 +2668,7 @@ describe("#756 plumbing check: exactly one live trial (fakes), recorded fields, 
     const state = loadLedger(join(pdir, PROGRESS_FILE));
     expect(state.header?.plumbing).toEqual({
       planSha256: configSha256(cfg),
-      trialBase: "trial-base-v3",
+      trialBase: FIXTURE_TRIAL_BASE,
     });
     expect([...state.byTask.keys()]).toEqual([cfg.trials[0]]);
     const row = ledgerEnds(pdir)[0]?.armRow;
@@ -2863,12 +2863,12 @@ describe("#756 the measured launch refuses without a passing plumbing check for 
       "a passing check on ANOTHER trial base",
       () => ({ plumbingDir: plumbingDir(sha, { trialBase: "trial-base-v2" }) }),
       {},
-      /ran on trial base trial-base-v2, not this launch's trial-base-v3/,
+      new RegExp(`ran on trial base trial-base-v2, not this launch's ${FIXTURE_TRIAL_BASE}`),
     ],
     [
       "MYCO_TRIAL_SNAPSHOT set (the trial base is not the recorded default)",
       () => ({}),
-      { env: { PATH: "/bin", MYCO_TRIAL_SNAPSHOT: "trial-base-v3" } },
+      { env: { PATH: "/bin", MYCO_TRIAL_SNAPSHOT: FIXTURE_TRIAL_BASE } },
       /MYCO_TRIAL_SNAPSHOT is set/,
     ],
   ];

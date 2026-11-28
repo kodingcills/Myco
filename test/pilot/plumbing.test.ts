@@ -6,7 +6,7 @@
  * live-path plumbing launch and the measured launch's refusal are in `live-launch.test.ts`.
  */
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { checkBenchmark, plumbingRowsError } from "../../src/benchmark/check.ts";
@@ -31,6 +31,7 @@ import {
   delivered,
   FIXTURE_KEY,
   FIXTURE_TASK,
+  FIXTURE_TRIAL_BASE,
   fixtureRow,
   type PlumbingFixture,
   passingGateCheck,
@@ -64,7 +65,7 @@ describe("#756 plumbing check: a valid live plumbing trial passes all three prop
       plumbing: true,
       pass: true,
       planSha256: SHA,
-      trialBase: "trial-base-v3",
+      trialBase: FIXTURE_TRIAL_BASE,
       trialKey: FIXTURE_KEY,
       errors: [],
     });
@@ -277,11 +278,11 @@ describe("#756 the run itself must be one valid live plumbing trial", () => {
 
 describe("#756 the launch refusal, the trial base, and what the check reads", () => {
   it("plumbingLaunchRefusals: [] only for a passing check of the same plan and trial base", () => {
-    const want = { planSha256: SHA, trialBase: "trial-base-v3", outDir: tmp() };
+    const want = { planSha256: SHA, trialBase: FIXTURE_TRIAL_BASE, outDir: tmp() };
     expect(plumbingLaunchRefusals(make(), want)).toEqual([]);
     expect(plumbingLaunchRefusals(undefined, want)[0]).toMatch(/no plumbing check/);
     expect(plumbingLaunchRefusals(make(), { ...want, planSha256: "e".repeat(64) })).toHaveLength(1);
-    expect(plumbingLaunchRefusals(make(), { ...want, trialBase: "trial-base-v4" })).toHaveLength(1);
+    expect(plumbingLaunchRefusals(make(), { ...want, trialBase: "trial-base-v9" })).toHaveLength(1);
     expect(plumbingLaunchRefusals(make({ grades: null }), want)[0]).toMatch(/does not pass/);
     const same = make();
     expect(plumbingLaunchRefusals(same, { ...want, outDir: same })[0]).toMatch(/own directory/);
@@ -293,12 +294,23 @@ describe("#756 the launch refusal, the trial base, and what the check reads", ()
       join(dir, "plumbing-check.json"),
       JSON.stringify({ ...evaluatePlumbingRun(make()), planSha256: SHA }),
     );
-    const want = { planSha256: SHA, trialBase: "trial-base-v3", outDir: tmp() };
+    const want = { planSha256: SHA, trialBase: FIXTURE_TRIAL_BASE, outDir: tmp() };
     expect(plumbingLaunchRefusals(dir, want)[0]).toMatch(/gate-fired: GATE_CHECK_MISSING/);
   });
 
   it("resolveTrialBase: the reset script's default; names only, and MYCO_TRIAL_SNAPSHOT set refuses", () => {
-    expect(resolveTrialBase(ROOT, ["PATH", "HOME"])).toEqual({ trialBase: "trial-base-v3" });
+    expect(resolveTrialBase(ROOT, ["PATH", "HOME"])).toEqual({ trialBase: FIXTURE_TRIAL_BASE });
+    // It follows the script: another default in a copy of the script is what it returns.
+    const other = tmp();
+    mkdirSync(join(other, "scripts"));
+    writeFileSync(
+      join(other, "scripts", "reset-trial-vm.sh"),
+      readFileSync(join(ROOT, "scripts", "reset-trial-vm.sh"), "utf8").replace(
+        `:-${FIXTURE_TRIAL_BASE}}}`,
+        ":-trial-base-v9}}",
+      ),
+    );
+    expect(resolveTrialBase(other, [])).toEqual({ trialBase: "trial-base-v9" });
     const r = resolveTrialBase(ROOT, ["PATH", "MYCO_TRIAL_SNAPSHOT"]);
     expect("refusal" in r && r.refusal).toMatch(/MYCO_TRIAL_SNAPSHOT is set/);
     expect("refusal" in resolveTrialBase(tmp(), [])).toBe(true);
@@ -409,7 +421,7 @@ describe("#756 the runner's plumbing mode and the CLI", () => {
       plannerModelId: PILOT_DRY_RUN_PLANNER,
       sleep: clock.sleep,
       now: clock.now,
-      plumbing: { trialBase: "trial-base-v3" },
+      plumbing: { trialBase: FIXTURE_TRIAL_BASE },
       ...over,
     });
   };
