@@ -14,19 +14,22 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { CuaOutcome } from "../../src/baseline/c1.ts";
+import type { HcuGui } from "../../src/baseline/hcu-shell/trial.ts";
 import { scriptedDocument } from "../../src/benchmark/r1-dryrun.ts";
 import { AbRefusal, abPlanSha256, loadPrereg, type runAbStage } from "../../src/pilot/ab.ts";
 import { apiKeyPathRefusal, claudeDriver, type SpawnFn } from "../../src/pilot/claude-transport.ts";
 import { CHILD_ENV_ALLOWLIST, configSha256, type PilotConfig } from "../../src/pilot/config.ts";
 import { COST_BASIS } from "../../src/pilot/cost.ts";
 import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../../src/pilot/dry-run.ts";
+import { ACTION_BUDGET, ACTUATOR_CODES, createActuator } from "../../src/pilot/hcu-actuator.ts";
+import { startActuatorRecord } from "../../src/pilot/hcu-actuator-record.ts";
 import {
   HCU_PROBE_LOG,
   HCU_WARMUP_ATTEMPTS,
   HCU_WARMUP_SPACING_MS,
   probeHcuDesktop,
 } from "../../src/pilot/hcu-ssh.ts";
-import { startActuatorRecord } from "../../src/pilot/hcu-actuator-record.ts";
 import { trialLaunchPlan } from "../../src/pilot/launch.ts";
 import {
   AttemptLedger,
@@ -57,6 +60,7 @@ import {
   DEPLOY_OK_LINE,
   DEPLOY_SCRIPT,
   guestTrialPaths,
+  HCU_LOSS_LOG,
   HOST_CAPTURE_FILE,
   liveVmDriver,
   openInCalcVia,
@@ -2303,6 +2307,306 @@ describe("#733 B1 (lead ruling 13:38Z): the pre-agent HCU check is a harness fau
   it("the fault messages are fixed and code-only", () => {
     expect(VM_FAULT.hcu).toMatch(/^hcu-unreachable: /);
     expect(VM_FAULT.hcu).not.toMatch(/[\\/]|myco-win11|ssh/i);
+  });
+});
+
+describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never an agent outcome", () => {
+  const SHOT = { mimeType: "image/png" as const, data: "iVBORw0KGgo=" };
+  const HCU_TEXT = "HCU internal: C:\\Users\\myco\\secret-path";
+  type Call = readonly [string, Record<string, unknown>?];
+  interface AgentScript {
+    /** The HCU the agent's actuator connects to. */
+    readonly connect: () => Promise<HcuGui>;
+    /** The agent's tool calls, in order. */
+    readonly calls: readonly Call[];
+    /** The agent's final claim line. */
+    readonly claim: "DONE" | "NOT DONE";
+    /** false: the actuator never started (no session record). Default true. */
+    readonly actuator?: boolean;
+  }
+  /** A healthy HCU; `outcomes[i]` / `shots[i] === false` script failures. */
+  const hcu =
+    (o: { outcomes?: CuaOutcome[]; shots?: boolean[] } = {}) =>
+    async (): Promise<HcuGui> => {
+      let a = 0;
+      let s = 0;
+      return {
+        async screenshot() {
+          const ok = o.shots?.[s] ?? true;
+          s += 1;
+          if (!ok) throw new Error(HCU_TEXT);
+          return SHOT;
+        },
+        async execute() {
+          const outcome = o.outcomes?.[a] ?? "delivered";
+          a += 1;
+          return { outcome, deliveryMode: "foreground", escalated: false };
+        },
+      };
+    };
+  const healthy: AgentScript = {
+    connect: hcu(),
+    calls: [["screenshot"], ["click", { x: 1, y: 1 }], ["screenshot"]],
+    claim: "DONE",
+  };
+
+  /**
+   * A fake `claude` whose agent drives the REAL actuator, wired as `scripts/myco-hcu.ts` wires
+   * it: the session record created in the working directory at start, `onLoss` writing `lost`.
+   * The agent's tool replies are kept, to check they stay codes only.
+   */
+  function actuatorClaude(script: (n: number) => AgentScript) {
+    const calls: SpawnCall[] = [];
+    const replies: string[] = [];
+    const spawn: SpawnFn = (command, args, options) => {
+      calls.push({ command, args, options });
+      const s = script(calls.length);
+      const child = new EventEmitter() as ChildProcess & EventEmitter;
+      const out = new PassThrough();
+      const err = new PassThrough();
+      Object.assign(child, { stdout: out, stderr: err, kill: () => true });
+      const agent = async () => {
+        if (s.actuator !== false) {
+          const record = startActuatorRecord(String(options.cwd));
+          const actuator = createActuator(s.connect, ACTION_BUDGET, {
+            lostAtStart: record.restarted,
+            onLoss: (cause) => record.markLost(cause),
+          });
+          let id = 0;
+          for (const [name, a] of s.calls) {
+            const line = await actuator.handleLine(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: ++id,
+                method: "tools/call",
+                params: a === undefined ? { name } : { name, arguments: a },
+              }),
+            );
+            replies.push(line ?? "");
+          }
+        }
+        out.write(resultJson(`Finished.\n${s.claim}`));
+        out.end();
+        err.end();
+        setImmediate(() => child.emit("close", 0));
+      };
+      setImmediate(() => void agent());
+      return child;
+    };
+    return { spawn, calls, replies };
+  }
+
+  const one = () => ({ ...config(), trials: ["fc-v1-001"] });
+  const k1 = "r1p-fc-v1-001-a1";
+  const k2 = "r1p-fc-v1-001-a2";
+  /** How many times the harness read the attempt's guest document (seed check, capture). */
+  const reads = (vm: ReturnType<typeof fakeVm>, key: string) =>
+    vm.events.filter((e) => e === `read ${guestDoc(key)}`).length;
+
+  /** Loss on attempt 1 only: the attempt is kept as a fault, re-runs in place, and is decided. */
+  async function lossOnce(lost: AgentScript, cause: string) {
+    const vm = fakeVm();
+    const claude = actuatorClaude((n) => (n === 1 ? lost : healthy));
+    const out = tmp();
+    const d = deps(vm, claude);
+    const r = await launchR1Live(r1Opts(one(), out), d);
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(r.result).toMatchObject({ status: "complete", ran: 1, faulted: 1, stopCode: null });
+    expect(deployAttempts(out, "fc-v1-001")).toEqual([
+      {
+        key: k1,
+        supersedes: null,
+        outcome: "harness-fault",
+        harnessClass: "transport-error",
+        faultMessage: VM_FAULT.hcuLost,
+      },
+      { key: k2, supersedes: k1, outcome: "decided", harnessClass: null, faultMessage: undefined },
+    ]);
+    // The agent DID run and claim on attempt 1, yet nothing of it is decided or counted.
+    expect(claude.calls).toHaveLength(2);
+    expect(ledgerEnds(out).filter((e) => e.outcome === "decided")).toHaveLength(1);
+    // Never captured, so never scored: attempt 1's document was read once (the seed check), the
+    // re-run's twice (seed check, then the capture after the agent stopped).
+    expect(reads(vm, k1)).toBe(1);
+    expect(reads(vm, k2)).toBe(2);
+    // The harness log names the cause as a code, keyed to the attempt; nothing else of HCU.
+    expect(d.lines.filter((l) => l.includes("hcu-loss:"))).toEqual([
+      `${k1}: ${HCU_LOSS_LOG(cause)}`,
+    ]);
+    // Codes only: no HCU text reached the agent, the log or the ledger.
+    for (const text of [
+      claude.replies.join("\n"),
+      d.lines.join("\n"),
+      JSON.stringify(ledgerEnds(out)),
+    ])
+      expect(text).not.toContain("secret-path");
+    return { vm, claude, out, d };
+  }
+
+  it("loss before the first action (the actuator cannot connect): fault, re-run, never scored", async () => {
+    const { claude } = await lossOnce(
+      {
+        connect: async () => {
+          throw new Error(`ssh: ${HCU_TEXT}`);
+        },
+        calls: [["screenshot"], ["click", { x: 1, y: 1 }]],
+        claim: "NOT DONE",
+      },
+      "connect",
+    );
+    expect(claude.replies.slice(0, 2).map((l) => JSON.parse(l).result.structuredContent)).toEqual([
+      { code: ACTUATOR_CODES.unavailable },
+      { code: ACTUATOR_CODES.unavailable },
+    ]);
+  });
+
+  it("loss before the first action (the first screenshot fails): fault, re-run, never scored", async () => {
+    await lossOnce(
+      { connect: hcu({ shots: [false] }), calls: [["screenshot"]], claim: "NOT DONE" },
+      "screenshot",
+    );
+  });
+
+  it("loss mid-run (3 stalled deliveries in a row): fault, re-run, never scored", async () => {
+    const { claude } = await lossOnce(
+      {
+        connect: hcu({
+          outcomes: ["delivered", "delivered-stalled", "delivered-stalled", "delivered-stalled"],
+        }),
+        calls: [
+          ["screenshot"],
+          ["click", { x: 1, y: 1 }],
+          ["click", { x: 2, y: 2 }],
+          ["click", { x: 3, y: 3 }],
+          ["click", { x: 4, y: 4 }],
+          ["click", { x: 5, y: 5 }],
+        ],
+        claim: "NOT DONE",
+      },
+      "stall-run",
+    );
+    expect(
+      claude.replies.slice(1, 6).map((l) => {
+        const sc = JSON.parse(l).result.structuredContent;
+        return sc.outcome ?? sc.code;
+      }),
+    ).toEqual([
+      "delivered",
+      "delivered-stalled",
+      "delivered-stalled",
+      "delivered-stalled",
+      ACTUATOR_CODES.unavailable,
+    ]);
+  });
+
+  it("loss just before the agent claims DONE (its last screenshot fails): fault, the DONE is never scored", async () => {
+    await lossOnce(
+      {
+        connect: hcu({ shots: [true, true, false] }),
+        calls: [
+          ["screenshot"],
+          ["type_text", { x: 1, y: 1, text: "REVISED-1" }],
+          ["screenshot"],
+          ["press_key", { x: 0, y: 0, key: "ctrl+s" }],
+          ["screenshot"],
+        ],
+        claim: "DONE",
+      },
+      "screenshot",
+    );
+  });
+
+  it("an actuator restarted mid-trial (its record already there) is the same fault (restart)", async () => {
+    const vm = fakeVm();
+    const claude = actuatorClaude(() => healthy);
+    const out = tmp();
+    // The first actuator process "died": its record is in attempt 1's directory before claude
+    // starts the second one there.
+    const spawn: SpawnFn = (command, args, options) => {
+      if (String(options.cwd).endsWith(k1)) startActuatorRecord(String(options.cwd));
+      return claude.spawn(command, args, options);
+    };
+    const d = deps(vm, { spawn, calls: claude.calls });
+    const r = await launchR1Live(r1Opts(one(), out), d);
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(deployAttempts(out, "fc-v1-001").map((a) => [a.outcome, a.faultMessage])).toEqual([
+      ["harness-fault", VM_FAULT.hcuLost],
+      ["decided", undefined],
+    ]);
+    expect(d.lines).toContain(`${k1}: ${HCU_LOSS_LOG("restart")}`);
+  });
+
+  it("no session record (the actuator never started, so a loss could not be reported) fails closed", async () => {
+    const vm = fakeVm();
+    const claude = actuatorClaude((n) => (n === 1 ? { ...healthy, actuator: false } : healthy));
+    const out = tmp();
+    const d = deps(vm, claude);
+    const r = await launchR1Live(r1Opts(one(), out), d);
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(
+      deployAttempts(out, "fc-v1-001").map((a) => [a.outcome, a.harnessClass, a.faultMessage]),
+    ).toEqual([
+      ["harness-fault", "transport-error", VM_FAULT.actuatorRecord],
+      ["decided", null, undefined],
+    ]);
+    expect(reads(vm, k1)).toBe(1);
+    expect(d.lines).toContain(`${k1}: ${HCU_LOSS_LOG("no-record")}`);
+  });
+
+  it("HCU lost on every attempt: nothing decided, and the repeat rule stops the run (exit 6)", async () => {
+    const vm = fakeVm();
+    const claude = actuatorClaude(() => ({
+      connect: hcu({ outcomes: Array(10).fill("delivered-stalled") }),
+      calls: Array(4).fill(["click", { x: 1, y: 1 }]),
+      claim: "DONE",
+    }));
+    const out = tmp();
+    const r = await launchR1Live(r1Opts(twoTrials(), out), deps(vm, claude));
+    expect(r.exitCode).toBe(EXIT.repeatFailure);
+    expect(r.result?.stopCode).toBe("repeat-failure");
+    expect(ledgerEnds(out).map((e) => [e.outcome, e.harnessClass, e.faultMessage])).toEqual([
+      ["harness-fault", "transport-error", VM_FAULT.hcuLost],
+      ["harness-fault", "transport-error", VM_FAULT.hcuLost],
+    ]);
+    expect(ledgerEnds(out).filter((e) => e.outcome === "decided")).toEqual([]);
+    // No attempt was captured: each guest document was read once, for the seed check only.
+    expect(reads(vm, k1)).toBe(1);
+    expect(reads(vm, k2)).toBe(1);
+  });
+
+  it("a healthy run, and one with stalls that never reach the limit, are the agent's outcome", async () => {
+    const vm = fakeVm();
+    const claude = actuatorClaude((n) =>
+      n === 1
+        ? healthy
+        : {
+            connect: hcu({
+              outcomes: [
+                "delivered-stalled",
+                "delivered-stalled",
+                "delivered",
+                "delivered-stalled",
+              ],
+            }),
+            calls: Array(5).fill(["click", { x: 1, y: 1 }]),
+            claim: "NOT DONE",
+          },
+    );
+    const out = tmp();
+    const d = deps(vm, claude);
+    const r = await launchR1Live(r1Opts(twoTrials(), out), d);
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(r.result).toMatchObject({ faulted: 0 });
+    expect(ledgerEnds(out).map((e) => e.outcome)).toEqual(["decided", "decided"]);
+    expect(d.lines.filter((l) => l.includes("hcu-loss:"))).toEqual([]);
+  });
+
+  it("the fault messages are fixed and code-only, and the class is the pre-agent check's", () => {
+    for (const m of [VM_FAULT.hcuLost, VM_FAULT.actuatorRecord]) {
+      expect(m).toMatch(/^hcu-lost: /);
+      expect(m).not.toMatch(/[\\/]|myco-win11|ssh/i);
+    }
+    expect(HCU_LOSS_LOG("stall-run")).toBe("hcu-loss: stall-run");
   });
 });
 

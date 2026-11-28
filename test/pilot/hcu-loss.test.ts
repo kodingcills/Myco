@@ -1,0 +1,324 @@
+/**
+ * #743: HCU lost MID-TRIAL (after the agent started) is a harness fault, never an agent outcome.
+ *
+ * Unit level, fakes only (no VM, no SSH, no `claude`):
+ *  - the shared loss rule (`src/baseline/hcu-shell/hcu-loss.ts`): connect failure, screenshot
+ *    failure, `HCU_STALL_RUN_LIMIT` (3) stalled deliveries in a row;
+ *  - the actuator applies it: it latches (codes only, no step spent, HCU not touched again) and
+ *    tells its hook the cause once;
+ *  - the session record the CLI writes for the harness (`src/pilot/hcu-actuator-record.ts`).
+ *
+ * The end-to-end path through `runPilot` (the attempt is kept, re-runs in place, the partial run
+ * is never captured or scored, the repeat rule applies) is in `test/pilot/live-launch.test.ts`,
+ * "#743".
+ */
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import type { CuaOutcome, Screenshot } from "../../src/baseline/c1.ts";
+import {
+  createStallRun,
+  HCU_LOSS_CAUSES,
+  HCU_LOST_CODE,
+  HCU_STALL_RUN_LIMIT,
+  type HcuLossCause,
+  HcuLostError,
+} from "../../src/baseline/hcu-shell/hcu-loss.ts";
+import type { HcuGui } from "../../src/baseline/hcu-shell/trial.ts";
+import { ACTION_BUDGET, ACTUATOR_CODES, createActuator } from "../../src/pilot/hcu-actuator.ts";
+import {
+  HCU_ACTUATOR_RECORD,
+  HCU_ACTUATOR_RECORD_SCHEMA,
+  readActuatorRecord,
+  startActuatorRecord,
+} from "../../src/pilot/hcu-actuator-record.ts";
+import { ROOT } from "./helpers.ts";
+
+const SHOT: Screenshot = { mimeType: "image/png", data: "iVBORw0KGgo=" };
+const HCU_TEXT = "HCU internal: C:\\Users\\myco\\secret-path timed out";
+
+/**
+ * A scripted fake HCU: `outcomes[i]` is the i-th action's delivery outcome (then `delivered`);
+ * `shots[i]` false makes the i-th screenshot throw HCU text (then ok).
+ */
+function scriptedGui(o: { outcomes?: CuaOutcome[]; shots?: boolean[] } = {}) {
+  let actions = 0;
+  let screenshots = 0;
+  const gui: HcuGui = {
+    async screenshot() {
+      const ok = o.shots?.[screenshots] ?? true;
+      screenshots += 1;
+      if (!ok) throw new Error(HCU_TEXT);
+      return SHOT;
+    },
+    async execute() {
+      const outcome = o.outcomes?.[actions] ?? "delivered";
+      actions += 1;
+      return { outcome, deliveryMode: "foreground", escalated: false };
+    },
+  };
+  return { gui, actions: () => actions, screenshots: () => screenshots };
+}
+
+let nextId = 0;
+async function call(
+  actuator: ReturnType<typeof createActuator>,
+  name: string,
+  args?: unknown,
+): Promise<Record<string, unknown>> {
+  const id = ++nextId;
+  const line = await actuator.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: args === undefined ? { name } : { name, arguments: args },
+    }),
+  );
+  return JSON.parse(line ?? "null");
+}
+const body = (r: Record<string, unknown>) =>
+  (r.result as { structuredContent?: Record<string, unknown> }).structuredContent;
+const click = { x: 1, y: 1 };
+
+/** An actuator over `gui` whose loss hook records every cause it is told. */
+function watched(connect: () => Promise<HcuGui>, lostAtStart = false) {
+  const losses: HcuLossCause[] = [];
+  let connects = 0;
+  const a = createActuator(
+    () => {
+      connects += 1;
+      return connect();
+    },
+    ACTION_BUDGET,
+    { lostAtStart, onLoss: (c) => losses.push(c) },
+  );
+  return { a, losses, connects: () => connects };
+}
+
+describe("#743: the shared loss rule", () => {
+  it("is fixed: 3 stalled deliveries in a row; the causes are codes", () => {
+    expect(HCU_STALL_RUN_LIMIT).toBe(3);
+    expect([...HCU_LOSS_CAUSES]).toEqual(["connect", "screenshot", "stall-run", "restart"]);
+    expect(HCU_LOST_CODE).toBe("hcu-lost");
+    const e = new HcuLostError("stall-run");
+    expect(e.code).toBe("hcu-lost");
+    expect(e.lossCause).toBe("stall-run");
+  });
+
+  it("only an unbroken run of stalls reaches the limit; any other outcome ends the run", () => {
+    const run = createStallRun();
+    const seq: CuaOutcome[] = [
+      "delivered-stalled",
+      "delivered-stalled",
+      "delivered",
+      "delivered-stalled",
+      "delivered-stalled",
+      "routing-refused",
+      "delivered-stalled",
+      "delivered-stalled",
+    ];
+    expect(seq.map((o) => run.delivery(o))).toEqual(Array(seq.length).fill(false));
+    expect(run.delivery("delivered-stalled")).toBe(true);
+  });
+
+  it("the limit is not configurable from the environment (fixed harness constant)", () => {
+    const src = readFileSync(join(ROOT, "src/baseline/hcu-shell/hcu-loss.ts"), "utf8");
+    expect(src).not.toMatch(/process\.|argv|getenv/);
+    expect(src).toMatch(/export const HCU_STALL_RUN_LIMIT = 3;/);
+  });
+});
+
+describe("#743: the actuator judges HCU lost, latches, and reports the cause once", () => {
+  it("before the first action: a failed connect is a loss (connect); nothing is spent", async () => {
+    const w = watched(async () => {
+      throw new Error(`ssh: ${HCU_TEXT}`);
+    });
+    const r = await call(w.a, "screenshot");
+    expect(body(r)).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(w.losses).toEqual(["connect"]);
+    expect(body(await call(w.a, "click", click))).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(w.losses).toEqual(["connect"]);
+    expect(w.a.spent()).toBe(0);
+    expect(w.connects()).toBe(1);
+    expect(JSON.stringify(r)).not.toContain("secret-path");
+  });
+
+  it("before the first action: the agent's first screenshot failing is a loss (screenshot)", async () => {
+    const g = scriptedGui({ shots: [false] });
+    const w = watched(async () => g.gui);
+    const r = await call(w.a, "screenshot");
+    expect(body(r)).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(JSON.stringify(r)).not.toContain("secret-path");
+    expect(w.losses).toEqual(["screenshot"]);
+    // Latched: HCU is not asked again, and an action is refused without spending a step.
+    expect(body(await call(w.a, "click", click))).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(body(await call(w.a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(g.actions()).toBe(0);
+    expect(g.screenshots()).toBe(1);
+    expect(w.a.spent()).toBe(0);
+  });
+
+  it("mid-run: the third stalled delivery in a row is a loss (stall-run); later calls are refused", async () => {
+    const g = scriptedGui({
+      outcomes: [
+        "delivered",
+        "delivered",
+        "delivered-stalled",
+        "delivered-stalled",
+        "delivered-stalled",
+      ],
+    });
+    const w = watched(async () => g.gui);
+    const replies = [];
+    for (let i = 0; i < 5; i++) replies.push(body(await call(w.a, "click", click)));
+    expect(replies.map((r) => r?.outcome)).toEqual([
+      "delivered",
+      "delivered",
+      "delivered-stalled",
+      "delivered-stalled",
+      "delivered-stalled",
+    ]);
+    expect(w.losses).toEqual(["stall-run"]);
+    expect(body(await call(w.a, "type_text", { ...click, text: "x" }))).toEqual({
+      code: ACTUATOR_CODES.unavailable,
+    });
+    expect(body(await call(w.a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(g.actions()).toBe(5);
+    expect(g.screenshots()).toBe(0);
+    expect(w.a.spent()).toBe(5);
+  });
+
+  it("a send that throws counts as a stalled delivery toward the run (a dead channel)", async () => {
+    const w = watched(async () => ({
+      screenshot: async () => SHOT,
+      execute: async () => {
+        throw new Error(HCU_TEXT);
+      },
+    }));
+    for (let i = 0; i < HCU_STALL_RUN_LIMIT; i++) await call(w.a, "click", click);
+    expect(w.losses).toEqual(["stall-run"]);
+  });
+
+  it("a successful screenshot between stalls does not end the run (same rule as hcu+shell)", async () => {
+    const g = scriptedGui({
+      outcomes: ["delivered-stalled", "delivered-stalled", "delivered-stalled"],
+    });
+    const w = watched(async () => g.gui);
+    for (let i = 0; i < 3; i++) {
+      await call(w.a, "click", click);
+      if (i < 2) expect(body(await call(w.a, "screenshot"))).toBeUndefined(); // an image
+    }
+    expect(w.losses).toEqual(["stall-run"]);
+  });
+
+  it("two stalls then a delivered action is not a loss (the rule does not over-fire)", async () => {
+    const g = scriptedGui({
+      outcomes: ["delivered-stalled", "delivered-stalled", "delivered", "delivered-stalled"],
+    });
+    const w = watched(async () => g.gui);
+    for (let i = 0; i < 6; i++) await call(w.a, "click", click);
+    expect(w.losses).toEqual([]);
+    expect(body(await call(w.a, "click", click))?.outcome).toBe("delivered");
+  });
+
+  it("just before DONE: the agent's last screenshot failing is a loss (screenshot)", async () => {
+    const g = scriptedGui({ shots: [true, true, false] });
+    const w = watched(async () => g.gui);
+    await call(w.a, "screenshot");
+    await call(w.a, "click", click);
+    await call(w.a, "screenshot");
+    await call(w.a, "press_key", { ...click, key: "ctrl+s" });
+    expect(w.losses).toEqual([]);
+    expect(body(await call(w.a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(w.losses).toEqual(["screenshot"]);
+  });
+
+  it("an actuator started already lost (a restart) refuses everything and never connects", async () => {
+    const w = watched(async () => scriptedGui().gui, true);
+    expect(body(await call(w.a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(body(await call(w.a, "click", click))).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(w.connects()).toBe(0);
+    expect(w.losses).toEqual([]);
+    expect(w.a.spent()).toBe(0);
+  });
+
+  it("a hook that throws still leaves the actuator latched", async () => {
+    const g = scriptedGui({ shots: [false] });
+    const a = createActuator(async () => g.gui, ACTION_BUDGET, {
+      onLoss: () => {
+        throw new Error("disk full");
+      },
+    });
+    expect(body(await call(a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(body(await call(a, "click", click))).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(g.actions()).toBe(0);
+  });
+
+  it("a malformed call after a loss is still refused as malformed (validation first, codes only)", async () => {
+    const w = watched(async () => scriptedGui({ shots: [false] }).gui);
+    await call(w.a, "screenshot");
+    expect(body(await call(w.a, "click", { x: -1, y: 0 }))).toEqual({
+      code: ACTUATOR_CODES.invalid,
+    });
+  });
+});
+
+describe("#743: the actuator's session record (the harness's only view of a loss)", () => {
+  const dir = () => mkdtempSync(join(tmpdir(), "hcu-record-"));
+  const raw = (d: string) => readFileSync(join(d, HCU_ACTUATOR_RECORD), "utf8");
+
+  it("start writes exactly `serving`; the harness reads it as serving", () => {
+    const d = dir();
+    const rec = startActuatorRecord(d);
+    expect(rec.restarted).toBe(false);
+    expect(JSON.parse(raw(d))).toEqual({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "serving" });
+    expect(readActuatorRecord(d)).toEqual({ state: "serving" });
+  });
+
+  it("a loss overwrites it with `lost` and the cause; codes only", () => {
+    const d = dir();
+    startActuatorRecord(d).markLost("stall-run");
+    expect(JSON.parse(raw(d))).toEqual({
+      schema: HCU_ACTUATOR_RECORD_SCHEMA,
+      state: "lost",
+      cause: "stall-run",
+    });
+    expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "stall-run" });
+  });
+
+  it("a second start in the same trial directory is a restart: recorded lost (restart), never serving again", () => {
+    const d = dir();
+    startActuatorRecord(d).markLost("screenshot");
+    const again = startActuatorRecord(d);
+    expect(again.restarted).toBe(true);
+    expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "restart" });
+    const d2 = dir();
+    startActuatorRecord(d2);
+    expect(startActuatorRecord(d2).restarted).toBe(true);
+    expect(readActuatorRecord(d2)).toEqual({ state: "lost", cause: "restart" });
+  });
+
+  it("missing, unreadable or not exactly `serving` is never read as serving (fail closed)", () => {
+    expect(readActuatorRecord(dir())).toEqual({ state: "missing" });
+    for (const text of [
+      "",
+      "not json",
+      "[]",
+      "null",
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "SERVING" }),
+      JSON.stringify({ schema: "other/1", state: "serving" }),
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "serving", cause: "x" }),
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "lost", cause: "made-up" }),
+    ]) {
+      const d = dir();
+      writeFileSync(join(d, HCU_ACTUATOR_RECORD), text);
+      expect(readActuatorRecord(d), text).toEqual({ state: "lost", cause: "unknown" });
+    }
+    // A directory where the record should be is unreadable as a record: lost, not missing.
+    const d = dir();
+    mkdirSync(join(d, HCU_ACTUATOR_RECORD));
+    expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "unknown" });
+  });
+});
