@@ -388,7 +388,9 @@ describe("refusals (capability-spec §3.2, §3.5)", () => {
     // An own `simulated: undefined` member counts as simulated for the guard; the row check
     // names it too, and the pack is not shown.
     const p = pack(split(8, 1, 10));
-    const rows = p.rows.map((x, i) => (i === 0 ? { ...x, simulated: undefined } : x));
+    const rows = p.rows.map((x, i) =>
+      i === 0 ? ({ ...x, simulated: undefined } as unknown as typeof x) : x,
+    );
     const r2 = analyze({ ...p, rows });
     expect(r2.result).toBe("not-shown");
     expect(r2.notShown).toEqual(["ROW learn-0: SIMULATED_FLAG"]);
