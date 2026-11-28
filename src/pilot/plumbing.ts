@@ -30,7 +30,7 @@
  * trusted on its own).
  */
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { benchmarkArmRowSchema, benchmarkGradeRowSchema } from "../../schemas/benchmark-ledger.ts";
 import { validateSchema } from "../../schemas/validate.ts";
@@ -268,6 +268,48 @@ function evaluatorScored(dir: string, trialDir: string, row: BenchmarkArmRow): r
     codes.push("GRADE_DOCUMENT_MISMATCH");
   if (grade.status !== "pass" && grade.status !== "fail") codes.push("GRADE_UNSCORED");
   return codes;
+}
+
+/**
+ * The actuator's action recorder (`createActuator`'s `onActionSent`): appends one
+ * `myco.pilot.hcu-action/1` line per sent action to `path`, numbered from 1, with the tool and
+ * HCU's outcome code only (never the agent's text or coordinates).
+ */
+export function actionRecorder(
+  path: string,
+  now: () => number = Date.now,
+): (a: { readonly tool: string; readonly outcome: string }) => void {
+  let seq = 0;
+  return (a) => {
+    seq += 1;
+    const line = {
+      schema: HCU_ACTION_SCHEMA,
+      seq,
+      tool: a.tool,
+      outcome: a.outcome,
+      at: new Date(now()).toISOString(),
+    };
+    appendFileSync(path, `${JSON.stringify(line)}\n`);
+  };
+}
+
+/** The codes-only record of the harness's post-stop `myco.gate/v1` check (plumbing mode). */
+export function gateCheckRecord(result: {
+  readonly apiVersion: string;
+  readonly verdict: "verified" | "refuted" | "uncertain";
+  readonly accepted: boolean;
+  readonly reasonCodes: readonly string[];
+  readonly request: { readonly taskId?: string; readonly runId?: string };
+}): GateCheckRecord {
+  return {
+    schema: GATE_CHECK_SCHEMA,
+    apiVersion: result.apiVersion,
+    taskId: result.request.taskId ?? "",
+    runId: result.request.runId ?? "",
+    verdict: result.verdict,
+    accepted: result.accepted,
+    reasonCodes: [...result.reasonCodes],
+  };
 }
 
 function failedAll(code: string): PlumbingProperty[] {

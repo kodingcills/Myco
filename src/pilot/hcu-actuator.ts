@@ -178,6 +178,13 @@ export interface Actuator {
 export function createActuator(
   connect: () => Promise<HcuGui>,
   budget: number = ACTION_BUDGET,
+  /**
+   * Called once per action that was SENT (it spent a step), with the tool name and HCU's
+   * outcome code only: never the agent's arguments or text. The CLI appends it to the trial's
+   * action record (#756, `actionRecorder` in `src/pilot/plumbing.ts`). A throw here never
+   * reaches the agent: the reply is the same codes either way.
+   */
+  onActionSent?: (a: { readonly tool: string; readonly outcome: string }) => void,
 ): Actuator {
   let session: Promise<HcuGui> | null = null;
   let spent = 0;
@@ -223,6 +230,12 @@ export function createActuator(
       outcome = (await hcu.execute(action)).outcome;
     } catch {
       outcome = "delivered-stalled";
+    }
+    try {
+      onActionSent?.({ tool, outcome });
+    } catch {
+      // The record is the operator's; a failed write shows up as a missing record in the
+      // plumbing check (fail closed there), never as a different reply to the agent.
     }
     return codeResult({ outcome, stepsLeft: budget - spent }, outcome !== "delivered");
   }

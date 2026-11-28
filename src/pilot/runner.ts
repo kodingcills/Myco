@@ -63,6 +63,7 @@ import { ApiKeyPathFault, HarnessFault } from "./claude-cli.ts";
 import { backoffS, configSha256, correctionPolicy, type PilotConfig } from "./config.ts";
 import { estimateCost, type TokenUsage } from "./cost.ts";
 import { trialLaunchPlan } from "./launch.ts";
+import { GATE_CHECK_FILE, gateCheckRecord } from "./plumbing.ts";
 import {
   AttemptLedger,
   type AttemptRecord,
@@ -212,6 +213,15 @@ export interface PilotRunOptions {
    * reviewed). Never spends the trial's attempt budget.
    */
   readonly maxTransientRetriesPerTrial?: number;
+  /**
+   * #756 plumbing mode (`src/pilot/plumbing.ts`): run exactly ONE trial (the config's first),
+   * once, in a fresh directory. The header records the plan hash and the trial base, every arm
+   * row carries `plumbing: true` (never evidence), the harness's post-stop gate check is
+   * recorded codes-only beside the trial (`gate-check.json`), and a harness fault stops the run
+   * (a plumbing problem: it blocks the measured run, it is never re-run into a count). A
+   * directory with any attempt already in it is refused: a new check is a new directory.
+   */
+  readonly plumbing?: { readonly trialBase: string };
 }
 
 export interface PilotRunResult {
@@ -346,13 +356,33 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
   });
   const prefix = opts.trialKeyPrefix ?? "r1p";
   if (!/^[a-z0-9-]{1,32}$/.test(prefix)) throw new Error(`bad trial-key prefix ${prefix}`);
-  const label = (row: BenchmarkArmRow): BenchmarkArmRow =>
-    opts.armRowLabel === undefined ? row : { ...row, ...opts.armRowLabel };
+  const plumbing = opts.plumbing;
+  if (
+    plumbing !== undefined &&
+    (opts.only !== undefined ||
+      opts.armRowLabel !== undefined ||
+      opts.attemptSink !== undefined ||
+      config.experiment !== undefined ||
+      config.corrections !== undefined)
+  )
+    throw new Error(
+      "a plumbing check runs the R1 plan's first trial alone: no chunk, no experiment label, no A/B arm",
+    );
+  if (plumbing !== undefined && !/^[A-Za-z0-9._-]{1,64}$/.test(plumbing.trialBase))
+    throw new Error(`bad plumbing trial base ${plumbing.trialBase}`);
+  const label = (row: BenchmarkArmRow): BenchmarkArmRow => {
+    const labelled = opts.armRowLabel === undefined ? row : { ...row, ...opts.armRowLabel };
+    return plumbing === undefined ? labelled : { ...labelled, plumbing: true };
+  };
   const inConfig = new Set(config.trials);
   for (const id of opts.only ?? [])
     if (!inConfig.has(id)) throw new Error(`chunk task ${id} is not one of the config's trials`);
   const runnable =
-    opts.only === undefined ? tasks : opts.only.map((id) => byId.get(id) as BenchmarkTask);
+    plumbing !== undefined
+      ? tasks.slice(0, 1)
+      : opts.only === undefined
+        ? tasks
+        : opts.only.map((id) => byId.get(id) as BenchmarkTask);
   const policy = correctionPolicy(config);
 
   mkdirSync(join(outDir, "trials"), { recursive: true });
@@ -379,10 +409,31 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         state.header.plannerModelId !== opts.plannerModelId
       )
         throw new Error(`${ledgerPath} was written by a different run mode or planner`);
+      // #756: a plumbing directory is never resumed as a measured run, nor the reverse.
+      const recorded = state.header.plumbing;
+      if (
+        (recorded === undefined) !== (plumbing === undefined) ||
+        (recorded !== undefined &&
+          (recorded.planSha256 !== sha || recorded.trialBase !== plumbing?.trialBase))
+      )
+        throw new Error(
+          `${ledgerPath}: a plumbing-check directory and a measured run never share a directory (or the plumbing plan or trial base changed)`,
+        );
     }
+    if (plumbing !== undefined && state.byTask.size > 0)
+      throw new Error(
+        `${ledgerPath}: a plumbing check runs one trial once; this directory already holds an attempt, so a new check needs a new directory`,
+      );
     const ledger = new AttemptLedger(ledgerPath, state.torn);
     if (state.header === null)
-      ledger.header({ configSha256: sha, simulated, plannerModelId: opts.plannerModelId });
+      ledger.header({
+        configSha256: sha,
+        simulated,
+        plannerModelId: opts.plannerModelId,
+        ...(plumbing === undefined
+          ? {}
+          : { plumbing: { planSha256: sha, trialBase: plumbing.trialBase } }),
+      });
 
     const attempts = new Map<string, AttemptRecord[]>();
     for (const [k, v] of state.byTask) attempts.set(k, [...v]);
@@ -588,6 +639,12 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
           });
           if (outcome.status === "refused")
             throw new Error(`${trialKey}: the launch audit refused the plan inside runGatedTrial`);
+          // #756: the plumbing check needs the gate's codes, which the arm row does not carry.
+          if (plumbing !== undefined)
+            writeFileSync(
+              join(trialDir, GATE_CHECK_FILE),
+              `${JSON.stringify(gateCheckRecord(outcome.result), null, 2)}\n`,
+            );
           const rep = inner.report();
           const cost = estimateCost(config.model, rep.usage);
           armRow = label(
@@ -687,6 +744,9 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
           `${trialKey}: harness fault (${fault.harnessClass}); the attempt is kept and the trial re-runs in place`,
         );
         const code = stopCodeOf(fault);
+        // #756: in plumbing mode a harness fault is the check's answer: stop, never re-run.
+        if (plumbing !== undefined)
+          stop ??= `plumbing check failed: harness fault (${fault.harnessClass}, ${trialKey}). A harness or plumbing problem: it blocks the measured run and is never counted; fix it and run a new plumbing directory`;
         if (code !== null) {
           // Fail closed: stop at once, no back-off, no retry loop. Resume is the operator's call.
           stopCode ??= code;

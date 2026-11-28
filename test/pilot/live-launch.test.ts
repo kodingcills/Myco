@@ -69,6 +69,7 @@ import {
   VmTrialStep,
 } from "../../src/pilot/vm-capture.ts";
 import { type FakeHcuMode, fakeHcuSession, HCU_COLD_TEXT } from "./fake-hcu.ts";
+import { plumbingDir } from "./plumbing-fixture.ts";
 import {
   CLEAN_RESULT_FAULT_PHRASES,
   CLEAN_RESULT_TASK_DATA,
@@ -289,6 +290,8 @@ function r1Opts(cfg: PilotConfig, outDir: string, over: Record<string, unknown> 
     oracleSources: SOURCES,
     launchRealTrials: true,
     planSha256: configSha256(cfg),
+    // #756: a passing plumbing check for this plan and the trial base (a refusal test drops it).
+    plumbingDir: plumbingDir(configSha256(cfg)),
     ...over,
   };
 }
@@ -885,6 +888,9 @@ describe("A/B launch", () => {
     oracleSources: SOURCES,
     launchRealTrials: true,
     planSha256: sha,
+    // #756: a passing plumbing check for this stage's plan hash (hand-built: no A/B plumbing
+    // mode exists yet).
+    plumbingDir: plumbingDir(sha),
     ...over,
   });
 
@@ -1808,6 +1814,7 @@ describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and
           oracleSources: SOURCES,
           launchRealTrials: true,
           planSha256: abPlanSha256(LOADED, 0, PUBLISHED),
+          plumbingDir: plumbingDir(abPlanSha256(LOADED, 0, PUBLISHED)),
         },
         deps(fakeVm(), claude),
         {
@@ -1865,6 +1872,7 @@ describe("round 3: the A/B launch reports a usage-limit stop to the lead (kills 
         oracleSources: SOURCES,
         launchRealTrials: true,
         planSha256: sha,
+        plumbingDir: plumbingDir(sha),
       },
       d,
       {

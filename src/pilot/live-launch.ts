@@ -42,6 +42,12 @@ import { configSha256, type PilotConfig } from "./config.ts";
 import { COST_BASIS } from "./cost.ts";
 import { preflightRefusal, subscriptionPreflight } from "./launch.ts";
 import { loadLedger, PROGRESS_FILE, pilotStatus } from "./ledger.ts";
+import {
+  evaluatePlumbingRun,
+  type PlumbingResult,
+  plumbingLaunchRefusals,
+  resolveTrialBase,
+} from "./plumbing.ts";
 import { type PilotRunResult, runPilot, type StopCode } from "./runner.ts";
 import { liveVmDriver, type VmBackend } from "./vm-capture.ts";
 
@@ -122,7 +128,7 @@ export class LiveStatus {
 
   constructor(
     dir: string,
-    private readonly runner: "r1-pilot" | "corrections-ab",
+    private readonly runner: "r1-pilot" | "r1-plumbing" | "corrections-ab",
     private readonly now: () => number,
     heartbeatMs: number,
   ) {
@@ -186,9 +192,37 @@ export interface R1LaunchOptions {
   readonly oracleSources: readonly string[];
   readonly launchRealTrials: boolean;
   readonly planSha256: string | undefined;
+  /**
+   * #756: the directory of a passing plumbing check for this plan and trial base
+   * (`--plumbing-dir`). Required: without one the measured launch refuses.
+   */
+  readonly plumbingDir: string | undefined;
 }
 
-/** The R1 pilot's live launch. */
+/**
+ * #756: the measured run's plumbing precondition. The trial base is resolved from the reset
+ * script and the environment's variable NAMES; the plumbing directory is re-evaluated from its
+ * recorded files (`plumbingLaunchRefusals`).
+ */
+export function measuredPlumbingRefusals(
+  plumbingDir: string | undefined,
+  o: {
+    readonly planSha256: string;
+    readonly repoRoot: string;
+    readonly outDir: string;
+    readonly env: LiveDeps["env"];
+  },
+): string[] {
+  const base = resolveTrialBase(o.repoRoot, Object.keys(o.env));
+  if ("refusal" in base) return [base.refusal];
+  return plumbingLaunchRefusals(plumbingDir, {
+    planSha256: o.planSha256,
+    trialBase: base.trialBase,
+    outDir: o.outDir,
+  });
+}
+
+/** The R1 pilot's live launch: a measured run, so it needs a passing plumbing check (#756). */
 export async function launchR1Live(
   opts: R1LaunchOptions,
   deps: LiveDeps,
@@ -199,6 +233,14 @@ export async function launchR1Live(
       "a real launch needs --launch-real-trials and --plan-sha256 <the configSha256 printed above>",
     );
   refusals.push(...vmLaunchRefusals(deps, opts.config));
+  refusals.push(
+    ...measuredPlumbingRefusals(opts.plumbingDir, {
+      planSha256: configSha256(opts.config),
+      repoRoot: opts.repoRoot,
+      outDir: opts.outDir,
+      env: deps.env,
+    }),
+  );
   if (refusals.length > 0) return { exitCode: EXIT.refused, refusals, result: null };
 
   const now = deps.now ?? Date.now;
@@ -240,6 +282,71 @@ export async function launchR1Live(
   }
 }
 
+export interface R1PlumbingLaunchOptions {
+  readonly config: PilotConfig;
+  readonly published: readonly BenchmarkTask[];
+  /** A fresh directory for the one plumbing trial (never a measured run's directory). */
+  readonly outDir: string;
+  readonly repoRoot: string;
+  readonly oracleSources: readonly string[];
+  readonly launchRealTrials: boolean;
+  readonly planSha256: string | undefined;
+}
+
+/**
+ * #756: the Windows VM path's plumbing check, live: exactly ONE trial (the plan's first), serial,
+ * under every precondition of the measured launch except the plumbing one. It records the plan
+ * hash and the trial base in the ledger header, labels its row `plumbing: true`, and returns
+ * the check evaluated from the recorded files. The grade is added afterwards by the separate
+ * grader (`grades.jsonl`), then `plumbing-check` gives the verdict the measured launch needs.
+ */
+export async function launchR1Plumbing(
+  opts: R1PlumbingLaunchOptions,
+  deps: LiveDeps,
+): Promise<LiveLaunchResult & { readonly plumbing: PlumbingResult | null }> {
+  const refusals: string[] = [];
+  if (!opts.launchRealTrials || opts.planSha256 !== configSha256(opts.config))
+    refusals.push(
+      "a real launch needs --launch-real-trials and --plan-sha256 <the configSha256 printed above>",
+    );
+  refusals.push(...vmLaunchRefusals(deps, opts.config));
+  const base = resolveTrialBase(opts.repoRoot, Object.keys(deps.env));
+  if ("refusal" in base) refusals.push(base.refusal);
+  if (refusals.length > 0 || "refusal" in base)
+    return { exitCode: EXIT.refused, refusals, result: null, plumbing: null };
+
+  const now = deps.now ?? Date.now;
+  mkdirSync(opts.outDir, { recursive: true });
+  const status = new LiveStatus(opts.outDir, "r1-plumbing", now, deps.heartbeatMs ?? 60_000);
+  const runLog = (l: string) => {
+    status.log(l);
+    deps.log(l);
+  };
+  try {
+    const result = await runPilot({
+      config: opts.config,
+      published: opts.published,
+      outDir: opts.outDir,
+      repoRoot: opts.repoRoot,
+      oracleSources: opts.oracleSources,
+      driver: driverFor(opts.config, opts.repoRoot, deps, runLog),
+      plannerModelId: opts.config.model,
+      liveLaunchSha256: configSha256(opts.config),
+      plumbing: { trialBase: base.trialBase },
+      ...(deps.sleep ? { sleep: deps.sleep } : {}),
+      now,
+      log: runLog,
+    });
+    const exitCode = exitCodeFor(result);
+    const plumbing = evaluatePlumbingRun(opts.outDir);
+    status.finish({ exitCode, result, plumbingPass: plumbing.pass });
+    return { exitCode, refusals: [], result, plumbing };
+  } catch (error) {
+    status.finish({ exitCode: 1, error: error instanceof Error ? error.message : String(error) });
+    throw error;
+  }
+}
+
 export interface AbLaunchOptions {
   readonly loaded: LoadedPrereg;
   readonly stage: AbStage;
@@ -249,6 +356,12 @@ export interface AbLaunchOptions {
   readonly oracleSources: readonly string[];
   readonly launchRealTrials: boolean;
   readonly planSha256: string | undefined;
+  /**
+   * #756: a passing plumbing check for THIS stage's plan hash and the trial base. The A/B runs
+   * live trials on the Windows VM path, so it is held to the same precondition as the R1
+   * measured launch; no A/B plumbing mode exists yet, so a live A/B is refused until one does.
+   */
+  readonly plumbingDir: string | undefined;
 }
 
 /** Test seams for the A/B launch; the CLI passes none. */
@@ -273,6 +386,14 @@ export async function launchAbLive(
     ...(opts.planSha256 === undefined ? {} : { liveLaunchSha256: opts.planSha256 }),
   });
   refusals.push(...vmLaunchRefusals(deps, on));
+  refusals.push(
+    ...measuredPlumbingRefusals(opts.plumbingDir, {
+      planSha256: opts.planSha256 ?? "",
+      repoRoot: opts.repoRoot,
+      outDir: stageRoot(opts.outRoot, opts.stage),
+      env: deps.env,
+    }),
+  );
   if (refusals.length > 0) return { exitCode: EXIT.refused, refusals, result: null };
 
   const now = deps.now ?? Date.now;

@@ -6,8 +6,21 @@
  *   npx tsx scripts/m2-r1-pilot.ts dry-run --out DIR       SIMULATED: fake transport, $0, never evidence
  *   npx tsx scripts/m2-r1-pilot.ts status  --out DIR       ledger summary and the cost ESTIMATE
  *   npx tsx scripts/m2-r1-pilot.ts export  --out DIR --to NEW_DIR
+ *   scripts/vm-session.sh -- node --import tsx scripts/m2-r1-pilot.ts plumbing --out PDIR \
+ *       --launch-real-trials --plan-sha256 SHA [--token-file PATH]
+ *   npx tsx scripts/m2-r1-pilot.ts plumbing-check --out PDIR
  *   scripts/vm-session.sh -- node --import tsx scripts/m2-r1-pilot.ts launch --out DIR \
- *       --launch-real-trials --plan-sha256 SHA [--token-file PATH] [pacing]
+ *       --launch-real-trials --plan-sha256 SHA --plumbing-dir PDIR [--token-file PATH] [pacing]
+ *
+ * #756, the Windows VM path's plumbing check (`src/pilot/plumbing.ts`): `plumbing` runs exactly
+ * ONE live trial (the plan's first), serial, into a fresh PDIR, labelled `plumbing: true` and
+ * never evidence. Grade it with the independent grader (`export`, `benchmark-make-requests`,
+ * `benchmark-grade`) and put the grade rows at `PDIR/grades.jsonl`. `plumbing-check` then
+ * prints PASS/FAIL for each property (the agent acted on the desktop, the gate fired, the
+ * evaluator scored the end state) from recorded fields only, and writes
+ * `PDIR/plumbing-check.json`. `launch` refuses unless PDIR passes for the same plan hash and
+ * trial base (it re-evaluates PDIR itself). A failure is a harness or plumbing problem: it
+ * blocks the measured run and is never counted.
  *
  * pacing: --concurrency N --delay-s S (defaults in benchmark/pilot/r1/config.json).
  *
@@ -20,8 +33,10 @@
  * same command to resume; `<out>/live-status.json` is the watchdog heartbeat.
  * Exit: 0 ok / complete, 1 run failed, 2 usage, 3 refused, 4 paused or incomplete,
  * 5 fail-closed stop (auth, billing/credit/quota, API key), 6 two identical failures in a row,
- * 7 the subscription's usage limit (stops at once; take it to the lead before resuming).
+ * 7 the subscription's usage limit (stops at once; take it to the lead before resuming),
+ * 8 the plumbing check did not pass (`plumbing-check`).
  */
+import { existsSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { configSha256, type PacingConfig } from "../src/pilot/config.ts";
 import { COST_BASIS } from "../src/pilot/cost.ts";
@@ -29,7 +44,12 @@ import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../src/pilot/dr
 import { preflightRefusal, subscriptionPreflight, trialLaunchPlan } from "../src/pilot/launch.ts";
 import { loadLedger, PROGRESS_FILE, pilotStatus } from "../src/pilot/ledger.ts";
 import { realLiveDeps } from "../src/pilot/live-deps.ts";
-import { launchR1Live } from "../src/pilot/live-launch.ts";
+import { launchR1Live, launchR1Plumbing } from "../src/pilot/live-launch.ts";
+import {
+  evaluatePlumbingRun,
+  formatPlumbingReport,
+  PLUMBING_CHECK_FILE,
+} from "../src/pilot/plumbing.ts";
 import { loadReviewedConfig, publishedTasks } from "../src/pilot/reviewed.ts";
 import { exportRun, runPilot } from "../src/pilot/runner.ts";
 
@@ -153,6 +173,7 @@ try {
           oracleSources: sources,
           launchRealTrials: rest.includes("--launch-real-trials"),
           planSha256: flag("--plan-sha256"),
+          plumbingDir: flag("--plumbing-dir"),
         },
         realLiveDeps(ROOT, tokenFile, (l) => err(`${l}\n`)),
       );
@@ -160,6 +181,48 @@ try {
         err(`refusing to launch:\n${r.refusals.map((x) => `  - ${x}\n`).join("")}`);
       else out(`LIVE R1 pilot (cost: token-derived estimate): ${JSON.stringify(r.result)}\n`);
       process.exitCode = r.exitCode;
+      break;
+    }
+    case "plumbing": {
+      const pre = subscriptionPreflight(Object.keys(process.env));
+      if (!pre.ok) {
+        err(`${preflightRefusal(pre)}\n`);
+        process.exitCode = 3;
+        break;
+      }
+      const dir = flag("--out");
+      if (dir === undefined) throw new UsageError("plumbing needs --out PDIR");
+      printPlan(dir);
+      const r = await launchR1Plumbing(
+        {
+          config: loadReviewedConfig(ROOT, published),
+          published,
+          outDir: dir,
+          repoRoot: ROOT,
+          oracleSources: sources,
+          launchRealTrials: rest.includes("--launch-real-trials"),
+          planSha256: flag("--plan-sha256"),
+        },
+        realLiveDeps(ROOT, flag("--token-file"), (l) => err(`${l}\n`)),
+      );
+      if (r.refusals.length > 0)
+        err(`refusing the plumbing check:\n${r.refusals.map((x) => `  - ${x}\n`).join("")}`);
+      else {
+        out(`PLUMBING trial (never evidence): ${JSON.stringify(r.result)}\n`);
+        if (r.plumbing !== null) out(formatPlumbingReport(r.plumbing));
+        out("Grade the trial with the independent grader into PDIR/grades.jsonl, then run plumbing-check.\n");
+      }
+      process.exitCode = r.exitCode;
+      break;
+    }
+    case "plumbing-check": {
+      const dir = flag("--out");
+      if (dir === undefined || !existsSync(dir))
+        throw new UsageError("plumbing-check needs --out PDIR (an existing plumbing directory)");
+      const r = evaluatePlumbingRun(dir);
+      out(formatPlumbingReport(r));
+      writeFileSync(join(dir, PLUMBING_CHECK_FILE), `${JSON.stringify(r, null, 2)}\n`);
+      process.exitCode = r.pass ? 0 : 8;
       break;
     }
     default:
