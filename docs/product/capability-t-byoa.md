@@ -44,6 +44,11 @@ budget (0) in both arms; `plugin_state` spends a step like any tool. Neither arm
   `npx tsx scripts/byoa-ledger-taskset.ts --check`). Four editable columns (date, payee, amount,
   category), 15 satisfiable tasks each; one instruction template for both kinds. The `t-v1`
   pre-registration pins it by `sha256(manifest.json)`. No trial has run on it.
+  **Status: exploratory.** It is Myco-authored, so under the live-run rule no live model trial
+  runs on it until the #671 value audit keeps its tasks, and it counts as evidence only if no
+  public benchmark (OSWorld, WindowsAgentArena) covers the capability. The audit
+  (`docs/benchmark/task-set-audit-2026-11-27.md` §6) rates it as fc-v1's single-cell template
+  in a text editor; every result must say so. The bundle README carries the same status.
 - **Guest staging (queued for the local VM owner, not run):** per trial, copy the task's
   `fixtures/<sha256>.csv` into the guest read root as `ledger.csv` and verify its SHA-256 there,
   open it in the plain text editor (Notepad on the Windows path), give the agent the task's

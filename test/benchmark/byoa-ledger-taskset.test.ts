@@ -83,6 +83,17 @@ describe("byoa-ledger-v1: the committed bundle is the build", () => {
     expect(BYOA_GRADER_VERSION).toBe(LEDGER_GRADER_VERSION);
   });
 
+  it("the committed README states the exploratory status (#671 audit, #673 note)", () => {
+    const readme = readFileSync(join(BUNDLE, "README.md"), "utf8");
+    expect(readme).toContain("Status: exploratory.");
+    expect(readme).toContain(
+      "no live model trial runs on it until the\nindependent value audit (#671) keeps its tasks",
+    );
+    expect(readme).toContain(
+      "Every task is fc-v1's\nsingle-cell edit template in a plain text editor; every result on this set must say so.",
+    );
+  });
+
   describe("the check catches a tampered copy", () => {
     const tmp = mkdtempSync(join(tmpdir(), "byoa-ledger-"));
     afterAll(() => rmSync(tmp, { recursive: true, force: true }));

@@ -239,6 +239,16 @@ export function buildByoaTaskSet(): { tasks: ByoaTask[]; files: Map<string, stri
   return { tasks, files };
 }
 
+/**
+ * Status of the set (issue #671's audit, `docs/benchmark/task-set-audit-2026-11-27.md` §6, and
+ * the #673 coordinator note): Myco-authored, so no live trial runs on it until the #671 value
+ * audit keeps its tasks, and every result names its single-cell template.
+ */
+export const BYOA_STATUS = `Status: exploratory. This is a Myco-authored set: no live model trial runs on it until the
+independent value audit (#671) keeps its tasks, and it counts as evidence only if no public
+benchmark (OSWorld, WindowsAgentArena) covers the capability. Every task is fc-v1's
+single-cell edit template in a plain text editor; every result on this set must say so.`;
+
 export const BYOA_README = `# Task set ${BYOA_TASK_SET_VERSION}
 
 Frozen reader-experiment task set for capability track T (bring your own app):
@@ -260,6 +270,8 @@ fixture; the id is not in the fixture). Build seed: \`${BYOA_BUILD_SEED}\`.
 Regenerate or check with \`npx tsx scripts/byoa-ledger-taskset.ts [--check]\`. Published sets
 never change; a change is a new version. No trial has run on this set; nothing here is
 evidence.
+
+${BYOA_STATUS}
 `;
 
 /** Every bundle file (path -> content), `manifest.json` last. */
