@@ -181,7 +181,10 @@ export function plumbingDir(planSha256: string, f: PlumbingFixture = {}, dir = t
     );
   lines.push(...(f.extraLedger ?? []));
   mkdirSync(join(dir, "trials", FIXTURE_KEY), { recursive: true });
-  writeFileSync(join(dir, "pilot-progress.jsonl"), lines.map((l) => `${JSON.stringify(l)}\n`).join(""));
+  writeFileSync(
+    join(dir, "pilot-progress.jsonl"),
+    lines.map((l) => `${JSON.stringify(l)}\n`).join(""),
+  );
   const trial = join(dir, "trials", FIXTURE_KEY);
   const actions = f.actions === undefined ? [delivered(1)] : f.actions;
   if (actions !== null)

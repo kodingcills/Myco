@@ -237,10 +237,7 @@ export function pilotProofInput(runDir: string, trialKey: string): PilotProofInp
     fail("PROOF_PILOT_MISMATCH", "the arm row is not this trial's");
   // #756: a plumbing-check run shows the plumbing works; it is never evidence, so it never
   // becomes a proof bundle (the Q bar is measured on measurement runs only).
-  if (
-    Object.hasOwn(state.header as object, "plumbing") ||
-    Object.hasOwn(row as object, "plumbing")
-  )
+  if (Object.hasOwn(state.header as object, "plumbing") || Object.hasOwn(row as object, "plumbing"))
     fail("PROOF_PILOT_PLUMBING", "a plumbing-check run is never evidence");
 
   const trialDir = join(runDir, "trials", trialKey);

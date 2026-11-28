@@ -63,7 +63,6 @@ import { ApiKeyPathFault, HarnessFault } from "./claude-cli.ts";
 import { backoffS, configSha256, correctionPolicy, type PilotConfig } from "./config.ts";
 import { estimateCost, type TokenUsage } from "./cost.ts";
 import { trialLaunchPlan } from "./launch.ts";
-import { GATE_CHECK_FILE, gateCheckRecord } from "./plumbing.ts";
 import {
   AttemptLedger,
   type AttemptRecord,
@@ -75,6 +74,7 @@ import {
   taskStatus,
   transientFaultCounts,
 } from "./ledger.ts";
+import { GATE_CHECK_FILE, gateCheckRecord } from "./plumbing.ts";
 
 /**
  * Why a run stopped fail-closed, with no retry loop (TIF-274 live driver). `auth`: the CLI's

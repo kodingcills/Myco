@@ -210,7 +210,9 @@ try {
       else {
         out(`PLUMBING trial (never evidence): ${JSON.stringify(r.result)}\n`);
         if (r.plumbing !== null) out(formatPlumbingReport(r.plumbing));
-        out("Grade the trial with the independent grader into PDIR/grades.jsonl, then run plumbing-check.\n");
+        out(
+          "Grade the trial with the independent grader into PDIR/grades.jsonl, then run plumbing-check.\n",
+        );
       }
       process.exitCode = r.exitCode;
       break;

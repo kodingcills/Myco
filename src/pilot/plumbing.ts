@@ -147,11 +147,7 @@ function isPlumbingHeader(v: unknown): v is PlumbingHeader {
 const ms = (iso: unknown): number =>
   typeof iso === "string" && /^\d{4}-\d{2}-\d{2}T/.test(iso) ? Date.parse(iso) : Number.NaN;
 
-function agentActed(
-  trialDir: string,
-  rec: AttemptRecord,
-  row: BenchmarkArmRow,
-): readonly string[] {
+function agentActed(trialDir: string, rec: AttemptRecord, row: BenchmarkArmRow): readonly string[] {
   const codes: string[] = [];
   if (row.claim !== "done") codes.push("NO_DONE_CLAIM");
   const raw = readRegular(join(trialDir, HCU_ACTION_LOG_FILE));
@@ -432,7 +428,9 @@ export function resolveTrialBase(
   }
   const m = /^SNAPSHOT=\$\{1:-\$\{MYCO_TRIAL_SNAPSHOT:-([A-Za-z0-9._-]{1,64})\}\}$/m.exec(script);
   if (m === null)
-    return { refusal: "scripts/reset-trial-vm.sh names no default snapshot: the trial base is unknown" };
+    return {
+      refusal: "scripts/reset-trial-vm.sh names no default snapshot: the trial base is unknown",
+    };
   return { trialBase: m[1] as string };
 }
 
@@ -450,7 +448,9 @@ export function plumbingLaunchRefusals(
       "no plumbing check: run one Windows trial in plumbing mode for this plan and trial base, grade it, pass plumbing-check, then give its directory with --plumbing-dir DIR (#756)",
     ];
   if (resolve(plumbingDir) === resolve(want.outDir))
-    return ["the plumbing directory is the measured run's own directory: a plumbing check is never part of a measured run"];
+    return [
+      "the plumbing directory is the measured run's own directory: a plumbing check is never part of a measured run",
+    ];
   const r = evaluatePlumbingRun(plumbingDir);
   const out: string[] = [];
   if (!r.pass) {

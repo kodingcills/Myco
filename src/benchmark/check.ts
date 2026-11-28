@@ -292,10 +292,7 @@ export function experimentRowsError(rows: readonly LedgerArmRow[]): string | nul
  */
 export function plumbingRowsError(rows: readonly unknown[]): string | null {
   const marked = rows.filter(
-    (r) =>
-      r !== null &&
-      typeof r === "object" &&
-      Object.hasOwn(r as object, "plumbing"),
+    (r) => r !== null && typeof r === "object" && Object.hasOwn(r as object, "plumbing"),
   ) as { trialKey?: unknown }[];
   if (marked.length === 0) return null;
   const keys = marked.slice(0, 5).map((r) => String(r.trialKey));
