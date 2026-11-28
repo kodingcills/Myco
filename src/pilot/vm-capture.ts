@@ -1,5 +1,7 @@
 /**
  * The live driver's VM step (TIF-274): per trial attempt, a cold reset of the trial VM, the
+ * in-guest agent deployed into the reset guest (#691: the trial snapshot holds no agent, so the
+ * M1 sweep's verified deploy runs after every reset, before the channel opens), the
  * task's document seeded at a harness-fixed guest path, headless Claude Code on the operator's
  * subscription (`claudeDriver`), and, after the agent stopped, the HOST's own copy of the
  * persisted document read back from the guest over the existing SSH channel (the in-guest
@@ -12,7 +14,7 @@
  *    transcript, the gate's evidence root) is read by the capture;
  *  - the gate keeps its contract: `myco.gate/v1` takes taskId/runId/claim only, bound to this
  *    one trial; every mid-run call stays `uncertain` (the capture happens after the stop);
- *  - every failure of the VM step (reset, channel, seed, read-back) is a `HarnessFault` with a
+ *  - every failure of the VM step (reset, deploy, channel, seed, the pre-agent HCU check, read-back) is a `HarnessFault` with a
  *    fixed, code-only message, never an agent outcome. The read-back never substitutes bytes:
  *    an unreadable document is a fault, not an empty document.
  *
@@ -33,6 +35,8 @@ import { resolveRunLiveToken } from "../integration/run-live-token.ts";
 import type { CaptureInput } from "../integrity/vault.ts";
 import { AgentClient, SshTunnel } from "../win/agent-client.ts";
 import { type ClaudeDriverOptions, claudeDriver, type SpawnFn } from "./claude-transport.ts";
+import { HCU_GUEST_COMMAND } from "./hcu-actuator.ts";
+import { HCU_PROBE_TIMEOUT_MS, type HcuSpawn, openHcuSession, probeHcuDesktop } from "./hcu-ssh.ts";
 import {
   type AgentReport,
   type AttemptContext,
@@ -45,6 +49,12 @@ import {
 export interface GuestChannel {
   writeFile(guestPath: string, bytes: Buffer): Promise<number>;
   readFile(guestPath: string): Promise<Buffer>;
+  /**
+   * Open the seeded document in Calc on the interactive desktop, and resolve only once Calc
+   * answers (#734): the agent starts on an open document, as in hcu+shell's prepare. Rejects
+   * if Calc does not open or does not answer within the bound.
+   */
+  openInCalc(guestPath: string): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -53,8 +63,25 @@ export type BootClass = "cold" | "fast";
 export interface VmBackend {
   /** Cold-reset the trial VM; resolves with the boot class the reset printed (null: none). */
   reset(): Promise<{ readonly bootClass: BootClass | null }>;
+  /**
+   * Deploy the in-guest agent into the freshly reset guest (TIF-274, #691): the trial snapshot
+   * holds no agent, so every reset wipes it. The real backend runs the M1 sweep's verified
+   * deploy (`agent/bootstrap/deploy-to-vm.sh`: verified copy, install, scheduled task, a fresh
+   * per-deploy token written to the host token file, ping check). Resolves only once that
+   * deploy reported success; any failure rejects.
+   */
+  deploy(): Promise<void>;
   /** Open the guest channel (after a reset the old one is gone with the guest). */
   open(): Promise<GuestChannel>;
+  /**
+   * The pre-agent HCU check (lead ruling 13:38Z, B1): resolves only once HCU in the reset guest
+   * answered over the agent's own channel (the actuator's attach command) AND produced one
+   * screenshot of the interactive desktop, after at most `HCU_WARMUP_ATTEMPTS` screenshot
+   * attempts (the bounded warm-up, lead ruling 15:44Z). Any other result rejects. `log` is the
+   * harness log; every line written to it is a code. The real backend runs `probeHcuDesktop`
+   * (`src/pilot/hcu-ssh.ts`).
+   */
+  probeHcu(log: (line: string) => void): Promise<void>;
 }
 
 export const DEFAULT_GUEST_ROOT = "C:\\myco\\pilot";
@@ -109,16 +136,23 @@ export interface VmStepOptions {
   readonly repoRoot: string;
   readonly guestRoot?: string;
   readonly now?: () => number;
+  /** The harness log (the run's log). Lines are codes, prefixed with the trial key. */
+  readonly log?: (line: string) => void;
 }
 
 /** Fixed, code-only fault messages: the same failure always reads the same (repeat rule). */
 export const VM_FAULT = {
   reset: "the trial VM reset failed",
   timeout: "the trial deadline passed during the VM reset",
+  deploy: "the in-guest agent deploy failed after the reset",
+  deployTimeout: "the trial deadline passed during the in-guest agent deploy",
   open: "the guest channel did not open after the reset",
+  calc: "the seeded document did not open in Calc before the agent started",
   seed: "the task document could not be seeded in the guest",
   seedReadBack: "the seeded task document did not read back intact",
   read: "the persisted document could not be read back from the guest",
+  hcu: "hcu-unreachable: HCU produced no screenshot of the interactive desktop before the agent",
+  hcuTimeout: "the trial deadline passed before the HCU check",
 } as const;
 
 /** One attempt's VM step: `prepare` before the agent, `capture` after it stopped. */
@@ -149,6 +183,16 @@ export class VmTrialStep {
       throw new HarnessFault("spawn-failed", VM_FAULT.reset);
     }
     if (this.ctx.signal.aborted) throw new HarnessFault("timeout", VM_FAULT.timeout);
+    // The reset wiped the in-guest agent (the trial snapshot holds none; TIF-274, #691), so it
+    // is deployed again before the channel opens, on every attempt. A failed deploy is a fault
+    // of the harness (re-run in place under the runner's rules), never an agent outcome, and
+    // the channel is not opened after it.
+    try {
+      await this.opts.backend.deploy();
+    } catch {
+      throw new HarnessFault("transport-error", VM_FAULT.deploy);
+    }
+    if (this.ctx.signal.aborted) throw new HarnessFault("timeout", VM_FAULT.deployTimeout);
     try {
       this.channel = await this.opts.backend.open();
     } catch {
@@ -167,7 +211,39 @@ export class VmTrialStep {
       await this.close();
       throw new HarnessFault("transport-error", VM_FAULT.seedReadBack);
     }
+    // #734: the agent starts on the document open in Calc (as hcu+shell's prepare). A failure
+    // here is a harness fault, re-run in place under the runner's rules, never an agent outcome.
+    try {
+      await this.channel.openInCalc(this.paths.persisted);
+    } catch {
+      await this.close();
+      throw new HarnessFault("transport-error", VM_FAULT.calc);
+    }
+    // A deadline that passed while Calc opened is caught by the check right before the HCU probe.
     this.seededSha256 = sha256(doc);
+    // The pre-agent HCU check (lead ruling 13:38Z, B1; hcu+shell's `hcu-unreachable`): after
+    // reset, deploy and seed, and before the agent starts, HCU must answer on the actuator's
+    // own channel and produce ONE screenshot of the interactive desktop. An unreachable HCU,
+    // or one that answers but cannot screenshot the desktop (e.g. a session-0 HCU), is a
+    // HARNESS fault with a fixed code-only message: the attempt is kept and re-runs in place
+    // under the runner's attempt and abort rules. It is never the agent's NOT DONE, nothing is
+    // counted, and the agent is never started.
+    if (this.ctx.signal.aborted) {
+      await this.close();
+      throw new HarnessFault("timeout", VM_FAULT.hcuTimeout);
+    }
+    // A freshly booted guest's first screenshot can time out (VM-owner findings on #733): the
+    // probe allows a bounded warm-up (3 attempts, 10 s apart, fixed), each attempt logged as a
+    // code. Only all attempts failing is the fault below; the agent starts only after one
+    // screenshot succeeded.
+    const log = this.opts.log ?? (() => {});
+    const trialKey = this.ctx.trialKey;
+    try {
+      await this.opts.backend.probeHcu((line) => log(`${trialKey}: ${line}`));
+    } catch {
+      await this.close();
+      throw new HarnessFault("transport-error", VM_FAULT.hcu);
+    }
   }
 
   /** The host's copy of the persisted document, read from the guest; never the agent's. */
@@ -209,7 +285,7 @@ export class VmTrialStep {
 
 /**
  * The live driver: `claudeDriver` (subscription only; API-key paths refused) with the VM step
- * around it. Per attempt: reset, seed, run the agent, then capture from the guest. The report
+ * around it. Per attempt: reset, deploy, open, seed, the pre-agent HCU check, run the agent, then capture from the guest. The report
  * carries the reset's boot class.
  */
 export function liveVmDriver(
@@ -263,10 +339,151 @@ export function liveVmDriver(
 // The real backend: the trial reset script and the SSH tunnel. Never built by a test.
 // ---------------------------------------------------------------------------------------------
 
+/** The M1 sweep's verified deploy, relative to the repository root (`scripts/m1-sweep.sh`). */
+export const DEPLOY_SCRIPT = ["agent", "bootstrap", "deploy-to-vm.sh"] as const;
+/** The line `deploy-to-vm.sh` prints only after the ping check and the host token write. */
+export const DEPLOY_OK_LINE = "DEPLOY OK";
+/** The deploy's bound: the M1 sweep's `alarm 400` around the same script. */
+export const DEFAULT_DEPLOY_TIMEOUT_MS = 400_000;
+
+/**
+ * The ONE host token file path a trial uses: the deploy writes the fresh token there
+ * (`MYCO_TOKEN_OUT`) and `open()` reads it from there (`--token-file`). A path only; the token
+ * is never read here. The operator's `--token-file`, else their `MYCO_TOKEN_OUT`, else the
+ * deploy's default `~/.myco-token`. Pinning `open()` to that file keeps a stale exported
+ * `MYCO_AGENT_TOKEN` from winning over the token the deploy just rotated.
+ */
+export function agentTokenFile(
+  tokenFile: string | undefined,
+  env: NodeJS.ProcessEnv,
+  home: string,
+): string {
+  if (tokenFile !== undefined) return tokenFile;
+  const out = env.MYCO_TOKEN_OUT;
+  return out !== undefined && out !== "" ? out : join(home, ".myco-token");
+}
+
+export interface DeployRunOptions {
+  readonly repoRoot: string;
+  readonly spawn: SpawnFn;
+  /** Where the deploy writes the fresh token (`agentTokenFile`); passed as a path. */
+  readonly tokenOut: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly timeoutMs?: number;
+  /** Where the deploy's own output goes (default: the host's stderr, as the reset's). */
+  readonly echo?: (chunk: Buffer) => void;
+}
+
+/**
+ * Run `agent/bootstrap/deploy-to-vm.sh` once. Resolves only when it exited 0 AND printed
+ * `DEPLOY OK`; a non-zero exit, a missing success line, a spawn error or the bound (killed)
+ * rejects. The token never passes through here: the script writes it to `tokenOut` itself.
+ */
+export function runDeploy(o: DeployRunOptions): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const echo = o.echo ?? ((d: Buffer) => process.stderr.write(d));
+    let child: ChildProcess;
+    try {
+      child = o.spawn("bash", [join(o.repoRoot, ...DEPLOY_SCRIPT)], {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...o.env, MYCO_TOKEN_OUT: o.tokenOut },
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let settled = false;
+    let timedOut = false;
+    let stdout = "";
+    const finish = (error: Error | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error === null) resolve();
+      else reject(error);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      finish(new Error("deploy-to-vm.sh exceeded its bound and was killed"));
+    }, o.timeoutMs ?? DEFAULT_DEPLOY_TIMEOUT_MS);
+    child.stdout?.on("data", (d: Buffer) => {
+      stdout += d.toString("utf8");
+      echo(d);
+    });
+    child.stderr?.on("data", (d: Buffer) => echo(d));
+    child.on("error", (error) => finish(error));
+    child.on("close", (code) => {
+      if (timedOut) return;
+      if (code !== 0) finish(new Error(`deploy-to-vm.sh exited ${String(code)}`));
+      else if (!stdout.split(/\r?\n/).includes(DEPLOY_OK_LINE))
+        finish(new Error(`deploy-to-vm.sh exited 0 without ${DEPLOY_OK_LINE}`));
+      else finish(null);
+    });
+  });
+}
+
+/** Calc's UNO socket for the readiness check (hcu+shell uses the same port and argv shape). */
+export const R1_CALC_UNO_PORT = "2002";
+/** How long the real backend waits for Calc to answer over UNO after launching it. */
+export const DEFAULT_CALC_OPEN_TIMEOUT_MS = 60_000;
+const SOFFICE = "C:\\Program Files\\LibreOffice\\program\\soffice.exe";
+
+/**
+ * The guest argv that opens the seeded document in Calc (#734): hcu+shell's openCalc argv. A
+ * `.csv` seed (the R1 gate state file) gets an explicit CSV import filter, so Calc opens it
+ * straight away instead of stopping at the Text Import dialog.
+ */
+export function calcOpenArgv(guestPath: string): readonly string[] {
+  const csv = /\.csv$/i.test(guestPath) ? ["--infilter=CSV:44,34,76,1"] : [];
+  return [
+    SOFFICE,
+    `--accept=socket,host=127.0.0.1,port=${R1_CALC_UNO_PORT};urp;`,
+    "--norestore",
+    "--nologo",
+    ...csv,
+    guestPath,
+  ];
+}
+
+/** The guest-agent calls `openInCalc` needs; the real channel passes its AgentClient. */
+export interface CalcClient {
+  launch(argv: readonly string[]): Promise<number>;
+  unoEval(params: { call: string; cell?: string; socket?: string }): Promise<unknown>;
+}
+
+/** Launch Calc on the document, then poll UNO until it answers or the bound passes. */
+export async function openInCalcVia(
+  client: CalcClient,
+  guestPath: string,
+  o: {
+    timeoutMs?: number;
+    pollMs?: number;
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+  } = {},
+): Promise<void> {
+  const now = o.now ?? Date.now;
+  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  await client.launch(calcOpenArgv(guestPath));
+  const deadline = now() + (o.timeoutMs ?? DEFAULT_CALC_OPEN_TIMEOUT_MS);
+  for (;;) {
+    try {
+      await client.unoEval({ call: "get_string", cell: "A1", socket: R1_CALC_UNO_PORT });
+      return;
+    } catch (error) {
+      if (now() >= deadline) throw error;
+      await sleep(o.pollMs ?? 500);
+    }
+  }
+}
+
 export interface RealVmBackendOptions {
   readonly repoRoot: string;
   /** `--token-file PATH` for the in-guest agent's token (a path; read at point of use). */
   readonly tokenFile?: string;
+  /** The per-trial deploy's bound. Default `DEFAULT_DEPLOY_TIMEOUT_MS`. */
+  readonly deployTimeoutMs?: number;
   /** Inherit FD 9 (the `scripts/vm-session.sh` lock) into the reset, so it accepts the lock. */
   readonly inheritLockFd: boolean;
   readonly spawn?: SpawnFn;
@@ -275,12 +492,42 @@ export interface RealVmBackendOptions {
   readonly pingIntervalMs?: number;
 }
 
+/**
+ * The real backend's pre-agent HCU check (#733 B1): the actuator's own SSH channel and command
+ * (`ACTUATOR_SERVER_TEMPLATE` carries the same `HCU_GUEST_COMMAND`; pinned equal by test), so
+ * the probe sees what the agent will see. Connect, initialise, the bounded screenshot warm-up,
+ * all inside one bound. Exported so a test drives it through a fake `ssh`
+ * (`test/pilot/hcu-ssh.test.ts`).
+ */
+export function realHcuProbe(
+  spawn: HcuSpawn,
+  home: string,
+  log: (line: string) => void,
+  timeoutMs: number = HCU_PROBE_TIMEOUT_MS,
+  sleep?: (ms: number) => Promise<void>,
+): Promise<void> {
+  return probeHcuDesktop(() => openHcuSession(spawn, HCU_GUEST_COMMAND, home), timeoutMs, {
+    log,
+    ...(sleep === undefined ? {} : { sleep }),
+  });
+}
+
 export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
   // A test must never reach the VM (brief: fakes only). Refused, not skipped.
   if (process.env.VITEST !== undefined)
     throw new Error("realVmBackend is never built under a test runner: inject a fake VmBackend");
   const spawn = opts.spawn ?? (nodeSpawn as unknown as SpawnFn);
+  const tokenOut = agentTokenFile(opts.tokenFile, process.env, homedir());
   return {
+    deploy() {
+      return runDeploy({
+        repoRoot: opts.repoRoot,
+        spawn,
+        tokenOut,
+        env: process.env,
+        ...(opts.deployTimeoutMs === undefined ? {} : { timeoutMs: opts.deployTimeoutMs }),
+      });
+    },
     reset() {
       return new Promise((resolve, reject) => {
         // stdio[9] = 9 passes the session's lock descriptor through; nothing else is inherited.
@@ -320,9 +567,10 @@ export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
         });
       });
     },
+    probeHcu: (log) => realHcuProbe(spawn, homedir(), log),
     async open() {
-      const argv = opts.tokenFile === undefined ? [] : ["--token-file", opts.tokenFile];
-      const token = resolveRunLiveToken(argv, process.env, homedir());
+      // The file the deploy just wrote (`agentTokenFile`), read at the point of use.
+      const token = resolveRunLiveToken(["--token-file", tokenOut], process.env, homedir());
       const tunnel = new SshTunnel();
       await tunnel.start();
       const client = AgentClient.overTunnel(tunnel, { token, timeoutMs: 60_000 });
@@ -342,6 +590,7 @@ export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
       return {
         writeFile: (p, b) => client.writeFile(p, b),
         readFile: (p) => client.readFile(p),
+        openInCalc: (p) => openInCalcVia(client, p),
         close: () => tunnel.stop(),
       };
     },
