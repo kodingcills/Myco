@@ -110,8 +110,8 @@ describe("pilot config (track E)", () => {
   it("#732: the new plan hashes (R1 and A/B stage 0) are the ones the runbook states", () => {
     const r1 = configSha256(config());
     const ab0 = abPlanSha256(loadPrereg(ROOT), 0, PUBLISHED);
-    expect(r1).toBe("8179aa4e1a18f1891afe69ce0a244b8aa01ee335f39aa8202797ca36afdc993b");
-    expect(ab0).toBe("bfe8a102bb60b21fab6037c069aa465f19789b16609fafc86bbe1f4d8ac7f28a");
+    expect(r1).toBe("f7a906e3cbf77fd0c522bcb6b930d56157756e7dd5a4d0bbaf34ae46f0913eb1");
+    expect(ab0).toBe("09b29fe71f7ffd763a7cdd75627a4123927f7fcffef09dde5795b544e605c889");
     const runbook = readFileSync(join(ROOT, "docs/benchmark/pilot-runbook.md"), "utf8");
     expect(runbook).toContain(`configSha256 ${r1}`);
     expect(runbook).toContain(`planSha256 is now ${ab0}`);

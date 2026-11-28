@@ -14,8 +14,9 @@ Per attempt, in order (`liveVmDriver`, `src/pilot/vm-capture.ts`; every failure 
 fault with a fixed, code-only message, never an agent outcome):
 
 1. The runner seals the trial (`runGatedTrial`, #484) and audits the launch plan, as before.
-2. **Cold reset.** `scripts/reset-trial-vm.sh` (default snapshot `trial-base-v4`) runs with the
-   session's lock descriptor. Its `boot class=` line (#546) becomes the attempt's
+2. **Cold reset.** `scripts/reset-trial-vm.sh <trialSnapshot>` runs with the session's lock
+   descriptor. The snapshot is the plan's `trialSnapshot`, named explicitly (#770). It is
+   resolved from the script's default (now `trial-base-v4`) and is part of the plan hash. Its `boot class=` line (#546) becomes the attempt's
    `resetBootClass`. A failed reset is `spawn-failed`.
 3. **Deploy (#691).** `trial-base-v4` holds HCU, not the in-guest `myco-agent`, so every reset wipes the agent. After
    each reset, on every attempt (first attempts, re-runs in place and after `--resume`), the
@@ -365,15 +366,15 @@ npx tsx scripts/benchmark-check.ts --arm runs/r1-pilot-dry-export/arm.jsonl \
 # Real launch (lead-approved). Needs the flag AND the configSha256 `plan` printed, under the
 # VM session lock. It prints the plan, then starts real trials or refuses with every reason.
 # The plan hash at the default pacing, since #770 bound the trial snapshot into the plan
-# (`trialSnapshot`, resolved from scripts/reset-trial-vm.sh's default, now trial-base-v3)
-# (pinned by test/pilot/config.test.ts):
-#   configSha256 8179aa4e1a18f1891afe69ce0a244b8aa01ee335f39aa8202797ca36afdc993b
+# (`trialSnapshot`, resolved from scripts/reset-trial-vm.sh's default, now trial-base-v4
+# after #762) (pinned by test/pilot/config.test.ts):
+#   configSha256 f7a906e3cbf77fd0c522bcb6b930d56157756e7dd5a4d0bbaf34ae46f0913eb1
 # It was 8d774329... before #732, then b9b69348... with the bare session-0 HCU command, then
 # 2127d5b1... with the C:\myco\run socket (stage 0 planSha256 251b7a9f... then), then
 # 92381606... with the trial base's attach socket and no snapshot in the plan (stage 0
 # planSha256 e044098d... then). A run directory started under an older plan cannot be resumed
 # under the new one, so start a fresh --out. The A/B arms' hashes change too: stage 0's
-# planSha256 is now bfe8a102bb60b21fab6037c069aa465f19789b16609fafc86bbe1f4d8ac7f28a.
+# planSha256 is now 09b29fe71f7ffd763a7cdd75627a4123927f7fcffef09dde5795b544e605c889.
 # The snapshot (#770): every reset is `reset-trial-vm.sh <trialSnapshot>`, named explicitly,
 # so neither the script's default nor MYCO_TRIAL_SNAPSHOT picks a planned trial's base; a
 # change of the script's default changes trialSnapshot and so the plan hash (the committed
