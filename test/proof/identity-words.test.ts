@@ -273,8 +273,10 @@ describe("O4 residual (accepted, documented): unconfigured names are not caught"
   it("#748: no O4 fixture contains a common host word (hostname, home path or account name)", () => {
     for (const [i, v] of FIXTURES.entries()) {
       const folded = identityNormal(v);
-      for (const w of HOST_WORDS)
-        expect(folded.includes(w), `fixture ${i} carries host word ${w}`).toBe(false);
+      // The label names the list index, never the word: a listed word can equal this host's
+      // own account name or hostname, and a failure must not print it.
+      for (const [j, w] of HOST_WORDS.entries())
+        expect(folded.includes(w), `fixture ${i} carries host word #${j}`).toBe(false);
     }
   });
 
