@@ -81,19 +81,47 @@ transport and document layers.
 
 ## Note for the arm-003d operator (TIF-169)
 
-**Check duplicate stalls BY HAND in this arm.** A `Ctrl+S` that stalls and is then
-sent again by the planner appears in the raw `deliveries` list as **two
-`delivered-stalled` records for the same key** — which is the useful signal, but
-nothing names it as a duplicate yet. Comparing the deliveries list against the
-action list shows it: two consecutive stalls whose actions have the same
-signature means the app may have been asked to save twice.
+**Check duplicate stalls BY HAND in any arm-003d trial run on the round-3-frozen
+harness.** That harness (#327) was frozen before TIF-169, so nothing in its rows
+names a duplicate send. A `Ctrl+S` that stalls and is then sent again by the
+planner shows up only by comparing the `deliveries` list against the action list.
+A `deliveries` entry carries `step`, `mode`, `escalated` and `outcome`, not the
+key, so match each entry to `Transcript.actions` by step.
 
-**TIF-169 adds `cua-action-N-resent-after-stall`** to flag exactly that case
-automatically. It is not in this arm because it landed after the round-3 freeze,
-and it does not change what the arm measures — only how loudly a duplicate is
-reported. A run without the flag is not invalid; it just needs the manual check.
+**The duplicate condition is not "two consecutive stalls".** An action counts as a
+duplicate when its signature matches an earlier action whose most recent outcome
+was `delivered-stalled`, so that earlier action's effect is still unconfirmed. Three
+details matter when checking by hand:
 
-**What the arm does NOT need to worry about:** `TIF-169`'s other change makes
+- **The two sends need not be adjacent.** `save` stalls, `click` stalls, `save` is
+  sent again: the second `save` is a duplicate, because the first save's effect was
+  never confirmed.
+- **The repeat's own outcome does not matter.** A stalled `save` followed by a
+  `save` that is `delivered` without a stall is still a duplicate: the app may have
+  been asked to save twice.
+- **A non-stall outcome for a signature clears it.** Once a send of that signature
+  has an outcome other than `delivered-stalled`, its effect is known, and a later
+  send of it is not a duplicate. A stall or clear on one signature says nothing
+  about any other signature.
+
+This is the rule `src/baseline/c1-trial.ts` implements with its `unconfirmed` set.
+
+**TIF-169 (#330, `28a90419`) adds `cua-action-N-resent-after-stall`** to flag exactly
+that case automatically. It is now merged on `main`, but it landed after the
+round-3 freeze, so the frozen harness does not emit it. The flag does not change
+what the arm measures, only how loudly a duplicate is reported. A run without the
+flag is not invalid; it needs the manual check. A trial run on a build that
+includes `28a90419` carries the flag, and the manual check remains a valid
+cross-check of it.
+
+**What the arm does NOT need to worry about:** TIF-169's other change makes
 `verified` always a boolean. Before it, a `delivered` action could report no
-verification flag at all. That affects how a row is *read*, not what the arm
-*records* — the raw response is in the transcript either way.
+verification flag at all. This changes how a row is *read*, not how a save is
+scored: a save's success comes from the judge, never from `verified`.
+
+**The transcript does not keep the raw response.** `Transcript` holds only
+`{ actions, claims, deliveries }`. The verification flag is recorded in the row's
+`deviations` as `cua-action-N-verified:<bool>`, and only when the response carried
+one. On the pre-TIF-169 harness, a step whose response omitted `verified` left no
+`cua-action-N-verified:` entry at all. Read a missing entry as "not reported",
+never as `false`; that step's delivery outcome is still in `deliveries`.
