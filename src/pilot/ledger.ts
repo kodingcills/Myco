@@ -123,6 +123,11 @@ export interface HeaderLine {
   readonly configSha256: string;
   readonly simulated: boolean;
   readonly plannerModelId: string;
+  /**
+   * Present only on a plumbing-check run (#756, `src/pilot/plumbing.ts`): the plan hash and
+   * trial base the one trial checks. Such a run is never evidence.
+   */
+  readonly plumbing?: { readonly planSha256: string; readonly trialBase: string };
 }
 
 export interface StartLine {

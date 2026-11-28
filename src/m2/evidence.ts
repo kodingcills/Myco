@@ -72,6 +72,7 @@ import {
   checkBenchmark,
   correctionsOnError,
   experimentRowsError,
+  plumbingRowsError,
   UNBOUND_R1,
 } from "../benchmark/check.ts";
 import type { BenchmarkGradeRow } from "../benchmark/grade/row.ts";
@@ -605,6 +606,14 @@ export function checkPack(input: PackInput, options: PackCheckOptions = {}): Pac
     const signalled = agentCheckRowsError(rows, what);
     if (signalled !== null) errors.push(signalled);
   }
+  // #756: the arm ledger's plumbing rows are refused by checkBenchmark above; a superseded
+  // (faulted) attempt's arm row from a plumbing check is refused here. Never evidence.
+  const plumbingSuperseded = plumbingRowsError(
+    (input.superseded ?? []).map((s) =>
+      s !== null && typeof s === "object" ? (s as { arm?: unknown }).arm : undefined,
+    ),
+  );
+  if (plumbingSuperseded !== null) errors.push(`superseded: ${plumbingSuperseded}`);
 
   // Valid rows only, as check.ts counts them.
   const armRows = input.arm.filter(
