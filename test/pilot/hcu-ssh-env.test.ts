@@ -239,7 +239,14 @@ describe("#750 end to end: the names a fake ssh received from the real probe and
     const [probeNames, actuatorNames] = recorded();
     expect(recorded()).toHaveLength(2);
     expect(probeNames).toEqual(actuatorNames);
-    expect(probeNames).toEqual([...CHILD_ENV_ALLOWLIST].sort());
+    // Inside the receiving process, macOS's runtime adds `__CF_USER_TEXT_ENCODING` to every
+    // process it starts, on both paths alike; `spawn` is never handed it (the in-process test
+    // above pins exactly the names `spawn` gets). That one OS-added name is set aside here.
+    const OS_ADDED = process.platform === "darwin" ? ["__CF_USER_TEXT_ENCODING"] : [];
+    expect(probeNames?.filter((n) => !OS_ADDED.includes(n))).toEqual(
+      [...CHILD_ENV_ALLOWLIST].sort(),
+    );
+    expect(harnessEnv()).not.toHaveProperty("__CF_USER_TEXT_ENCODING");
     expect(probeNames).not.toContain("SSH_AUTH_SOCK");
     // The agent saw a code; the CLI recorded the loss (connect) for the harness (#743).
     expect(
