@@ -49,11 +49,13 @@ describe("track R evaluation boundaries", () => {
     }
   });
 
-  it("the analysis imports only canonical hashing and the marker scanner", () => {
+  it("the analysis imports only canonical hashing, the marker scanner and the shared guard", () => {
     expect(specsOf("src/recording-eval/analysis.ts").sort()).toEqual([
+      "../capability/analysis-guard.ts",
       "../recording/scrub.ts",
       "./canonical.ts",
     ]);
+    expect(specsOf("src/capability/analysis-guard.ts")).toEqual([]);
     expect(specsOf("src/recording-eval/canonical.ts")).toEqual(["node:crypto"]);
   });
 
