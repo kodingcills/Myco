@@ -48,8 +48,11 @@ function minutes(value: string): number {
 function jobField(job: string, key: string): string {
   const hits = [...job.matchAll(new RegExp(`^ {4}${key}: (.+)$`, "gm"))];
   if (hits.length !== 1) throw new Error(`expected one ${key}, found ${hits.length}`);
-  return (hits[0]?.[1] as string).trim();
+  return ((hits[0] as RegExpMatchArray)[1] as string).trim();
 }
+
+/** A GitHub Actions expression `${{ body }}`, built so the source has no `${` in a plain string. */
+const gha = (body: string) => `\${{ ${body} }}`;
 
 describe("required check jobs: names and timeouts (#747, #757)", () => {
   const ubuntu = jobByKey(CI, "check");
@@ -58,13 +61,13 @@ describe("required check jobs: names and timeouts (#747, #757)", () => {
 
   it("`check` is ubuntu only and reports `check (ubuntu-latest)` with 15 minutes", () => {
     expect(ubuntu).toMatch(/^ {8}os: \[ubuntu-latest\]$/m);
-    expect(jobField(ubuntu, "runs-on")).toBe("${{ matrix.os }}");
+    expect(jobField(ubuntu, "runs-on")).toBe(gha("matrix.os"));
     expect(ubuntu).not.toMatch(/^ {4}name:/m);
     expect(minutes(jobTimeout(ubuntu))).toBe(15);
   });
 
   it("`check-macos` reports `check (macos-latest)` from the shards, on an ubuntu runner, with 5", () => {
-    expect(jobField(macos, "name")).toBe("check (${{ matrix.os }})");
+    expect(jobField(macos, "name")).toBe(`check (${gha("matrix.os")})`);
     expect(macos).toMatch(/^ {8}os: \[macos-latest\]$/m);
     expect(jobField(macos, "needs")).toBe("[plan, check-macos-shard]");
     expect(jobField(macos, "runs-on")).toBe("ubuntu-latest");
@@ -74,7 +77,7 @@ describe("required check jobs: names and timeouts (#747, #757)", () => {
   it("each macOS shard is back under the original 15 minutes, and the shard count matches --shard", () => {
     expect(minutes(jobTimeout(shards))).toBe(15);
     expect(jobField(shards, "runs-on")).toBe("macos-latest");
-    expect(jobField(shards, "name")).toBe("check shard ${{ matrix.shard }}/2 (macos-latest)");
+    expect(jobField(shards, "name")).toBe(`check shard ${gha("matrix.shard")}/2 (macos-latest)`);
     expect(shards).toMatch(/^ {8}shard: \[1, 2\]$/m);
     expect(shards).toMatch(/^ {6}SHARDS: 2$/m);
     expect(shards).toContain('--shard "$SHARD/$SHARDS"');
@@ -101,13 +104,7 @@ describe("required check jobs: names and timeouts (#747, #757)", () => {
 describe("check job timeout helpers", () => {
   it("accepts plain integers only", () => {
     expect(minutes("15")).toBe(15);
-    for (const bad of [
-      `\${{ matrix.os == 'macos-latest' && 25 || 15 }}`,
-      "0",
-      "15.5",
-      "",
-      "015",
-    ]) {
+    for (const bad of [`\${{ matrix.os == 'macos-latest' && 25 || 15 }}`, "0", "15.5", "", "015"]) {
       expect(() => minutes(bad), bad).toThrow(/unrecognised/);
     }
   });

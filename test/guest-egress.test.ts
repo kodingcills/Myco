@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { getCurrentTest } from "vitest/suite";
 
 const SCRIPT = join(import.meta.dirname, "..", "scripts", "guest-egress.sh");
 const CHECK = join(import.meta.dirname, "..", "scripts", "guest_egress_check.py");
@@ -238,8 +239,20 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+/**
+ * #747 / #757: the file's first `bash` spawn pays the cold start. About 0.2 s alone, but past
+ * vitest's default 5 s on a loaded macOS runner (runs 46029155887, 45987649713, 45946826775).
+ * 30 s is over 100 times the alone time, so load cannot reach it, and a real hang still fails
+ * within a minute. What the test checks is unchanged.
+ */
+const FIRST_SPAWN_TIMEOUT_MS = 30_000;
+
 describe("guest-egress.sh verify: the one accepted configuration", () => {
-  it("passes for UTM's launch with the allowlisted netdev, live and in UTM", () => {
+  it("passes for UTM's launch with the allowlisted netdev, live and in UTM", {
+    timeout: FIRST_SPAWN_TIMEOUT_MS,
+  }, () => {
+    // The explicit timeout is the one in force, not vitest's 5 s default.
+    expect(getCurrentTest()?.timeout).toBe(FIRST_SPAWN_TIMEOUT_MS);
     const r = run([["/usr/bin/login"], guestArgv(), SWTPM]);
     expect(r.psRan).toBe(true);
     expect(r.osaRan).toBe(true);

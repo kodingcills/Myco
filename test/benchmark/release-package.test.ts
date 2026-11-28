@@ -20,6 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { getCurrentTest } from "vitest/suite";
 import { checkReleaseArchive } from "../../src/benchmark/release/archive-check.ts";
 import {
   type BuildResult,
@@ -267,8 +268,20 @@ describe("allowlist and grader closure", () => {
   });
 });
 
+/**
+ * #757: builds a fixture repo and runs the whole release build up to the leak scan. About
+ * 1 s alone, but past vitest's default 5 s on a loaded macOS runner (run 46057082375, job
+ * 140702176130, PR #726). 120 s is over 100 times the alone time, so load cannot reach it,
+ * and a real hang still fails within two minutes. What the test checks is unchanged.
+ */
+const RELEASE_BUILD_TIMEOUT_MS = 120_000;
+
 describe("leak scan", () => {
-  it("refuses a committed host path, naming file, line and kind but not the text", () => {
+  it("refuses a committed host path, naming file, line and kind but not the text", {
+    timeout: RELEASE_BUILD_TIMEOUT_MS,
+  }, () => {
+    // The explicit timeout is the one in force, not vitest's 5 s default.
+    expect(getCurrentTest()?.timeout).toBe(RELEASE_BUILD_TIMEOUT_MS);
     const dir = fixtureRepo((d) => {
       const p = join(d, "docs/benchmark/public/task-set-card.md");
       writeFileSync(
