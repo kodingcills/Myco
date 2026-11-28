@@ -4,5 +4,5 @@
  * which imports the planner (#771). `runner.ts` re-exports it for its existing callers.
  */
 
-/** The snapshot every trial resets to (`scripts/reset-trial-vm.sh` default, TIF-98). */
-export const TRIAL_SNAPSHOT = "trial-base-v3";
+/** The snapshot every trial resets to (`scripts/reset-trial-vm.sh` default, TIF-98 / TIF-734). */
+export const TRIAL_SNAPSHOT = "trial-base-v4";
