@@ -110,7 +110,12 @@ describe("openInCalcVia: abort-aware (#749 item 3)", () => {
         },
       },
       "C:\\d\\doc.csv",
-      { signal: ac.signal, sleep: async () => {}, timeoutMs: 60_000 },
+      // The wait yields a macrotask, so a mutant that keeps polling cannot starve `within`'s timer.
+      {
+        signal: ac.signal,
+        sleep: () => new Promise<void>((r) => setImmediate(r)),
+        timeoutMs: 60_000,
+      },
     );
     await expect(within(p)).rejects.toBeInstanceOf(CalcOpenAborted);
   });
