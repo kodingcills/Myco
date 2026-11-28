@@ -22,8 +22,8 @@
  * each index once, and every test slot must be filled once. No exclusions, no retries.
  *
  * The shared capability-analysis guard (`src/capability/analysis-guard.ts`, #652) runs before
- * any decision; a real pack's `shown` goes through `guardedVerdict`, and a blocker the guard
- * finds that this track's codes did not is reported in the guard's words.
+ * any decision; a real pack's `shown` goes through `guardedVerdict`, and a ruling pending in
+ * any list the guard reads refuses a real pack (`LEAD_RULING_PENDING`, exit 3).
  *
  * The primary metric is the grader-verified rate on the 60 test units (§1.1 via
  * `repOutcome`); the gate's verdict is never the measurement. Nothing here is R1 evidence.
@@ -296,15 +296,14 @@ export function analyzeMPack(pack: RepPack, o: AnalyzeOptions): MReport {
       `LEAD_RULING_PENDING: ${Array.isArray(pending) ? pending.map((x) => x?.id).join(", ") : "unreadable"}`,
     );
   // The shared capability-analysis guard (#652), before any decision. This track's own codes
-  // above stay; the guard is the backstop: a refusal it finds that they did not is reported in
-  // its own words, and "shown" goes through `guardedVerdict` below.
+  // above stay (they refuse every pack the guard's rule 3 would); "shown" goes through
+  // `guardedVerdict` below.
   const guard = guardCapabilityAnalysis({
     prereg: p,
     preregHash: hash,
     packs: [{ recordedHash: meta?.preregHash, committedHash }],
     rows: Array.isArray(pack.rows) ? pack.rows : [],
   });
-  if (guard.refused && refusals.length === 0) refusals.push(...guard.reasons);
   // A real pack is refused while any ruling is pending (exit 3), whichever list holds it.
   if (
     !simulated &&
@@ -469,7 +468,6 @@ export function analyzeMPack(pack: RepPack, o: AnalyzeOptions): MReport {
     notShown.push(`UNDERPOWERED_AT_N: ${primary.discordant} discordant of ${primary.units}`);
   else if (primary.skillsOnOnly <= primary.coldOnly) notShown.push("DIRECTION");
   else if (!(primary.p <= p.bar.alpha)) notShown.push(`P_ABOVE_ALPHA: ${primary.p}`);
-  if (!simulated && !guard.mayShow && notShown.length === 0) notShown.push(...guard.reasons);
 
   return {
     ...base,

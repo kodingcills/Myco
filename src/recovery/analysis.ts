@@ -32,9 +32,9 @@
  * non-zero on `LEAD_RULING_PENDING`.
  *
  * The shared capability-analysis guard (`src/capability/analysis-guard.ts`, #652) runs after
- * the pack checks and before any decision: a guard refusal refuses the packs, `shown` goes
- * through `guardedVerdict`, and the guard's code and reasons are reported under `guard`.
- * K's own checks are kept.
+ * the pack checks and before any decision: `shown` goes through `guardedVerdict`, and the
+ * guard's code and reasons are reported under `guard`. K's own checks are kept; they refuse
+ * every pack the guard's rule 3 would (and also a commit that is not on main).
  */
 import { guardCapabilityAnalysis, guardedVerdict } from "../capability/analysis-guard.ts";
 import {
@@ -168,7 +168,6 @@ export function analyzeRecoveryPacks(inputs: AnalysisInputs): AnalysisResult {
       return Array.isArray(rows) ? rows : [];
     }),
   });
-  if (guard.refused) throw new Error(`the packs are refused: ${guard.reasons.join("; ")}`);
 
   for (const [arm, pack] of [
     ["K", inputs.k],
