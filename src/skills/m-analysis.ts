@@ -21,6 +21,10 @@
  * Coverage is exact: the learn rows' (scheduleIndex, taskId) pairs must be the learn schedule,
  * each index once, and every test slot must be filled once. No exclusions, no retries.
  *
+ * The shared capability-analysis guard (`src/capability/analysis-guard.ts`, #652) runs before
+ * any decision; a real pack's `shown` goes through `guardedVerdict`, and a blocker the guard
+ * finds that this track's codes did not is reported in the guard's words.
+ *
  * The primary metric is the grader-verified rate on the 60 test units (§1.1 via
  * `repOutcome`); the gate's verdict is never the measurement. Nothing here is R1 evidence.
  */
@@ -28,6 +32,11 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildTaskSet } from "../benchmark/taskset.ts";
+import {
+  guardCapabilityAnalysis,
+  guardedVerdict,
+  LEAD_RULING_PENDING,
+} from "../capability/analysis-guard.ts";
 import { wilson } from "../foundry/stats.ts";
 import {
   BASE_SURFACES,
@@ -286,6 +295,23 @@ export function analyzeMPack(pack: RepPack, o: AnalyzeOptions): MReport {
     refusals.push(
       `LEAD_RULING_PENDING: ${Array.isArray(pending) ? pending.map((x) => x?.id).join(", ") : "unreadable"}`,
     );
+  // The shared capability-analysis guard (#652), before any decision. This track's own codes
+  // above stay; the guard is the backstop: a refusal it finds that they did not is reported in
+  // its own words, and "shown" goes through `guardedVerdict` below.
+  const guard = guardCapabilityAnalysis({
+    prereg: p,
+    preregHash: hash,
+    packs: [{ recordedHash: meta?.preregHash, committedHash }],
+    rows: Array.isArray(pack.rows) ? pack.rows : [],
+  });
+  if (guard.refused && refusals.length === 0) refusals.push(...guard.reasons);
+  // A real pack is refused while any ruling is pending (exit 3), whichever list holds it.
+  if (
+    !simulated &&
+    guard.pending.length > 0 &&
+    !refusals.some((r) => r.startsWith(LEAD_RULING_PENDING))
+  )
+    refusals.push(...guard.reasons.filter((r) => r.startsWith(LEAD_RULING_PENDING)));
   if (refusals.length > 0)
     return {
       ...base,
@@ -443,10 +469,11 @@ export function analyzeMPack(pack: RepPack, o: AnalyzeOptions): MReport {
     notShown.push(`UNDERPOWERED_AT_N: ${primary.discordant} discordant of ${primary.units}`);
   else if (primary.skillsOnOnly <= primary.coldOnly) notShown.push("DIRECTION");
   else if (!(primary.p <= p.bar.alpha)) notShown.push(`P_ABOVE_ALPHA: ${primary.p}`);
+  if (!simulated && !guard.mayShow && notShown.length === 0) notShown.push(...guard.reasons);
 
   return {
     ...base,
-    result: simulated ? "simulated" : notShown.length === 0 ? "shown" : "not-shown",
+    result: simulated ? "simulated" : guardedVerdict(guard, notShown.length === 0),
     refusals,
     notShown,
     baseSurface: meta.baseSurface,

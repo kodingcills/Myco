@@ -369,6 +369,31 @@ describe("refusals (capability-spec §3.2, §3.5)", () => {
     expect(r2.refusals).toEqual(["LEAD_RULING_PENDING: unreadable"]);
   });
 
+  it("the shared guard (#652): a pending list only the guard reads refuses a real pack", () => {
+    const prereg = structuredClone(COMMITTED.prereg) as unknown as Record<string, unknown>;
+    prereg.leadRulingPending = ["margin"];
+    const loaded = {
+      ...COMMITTED,
+      prereg: prereg as unknown as LoadedMPrereg["prereg"],
+      hash: preregHash(prereg),
+    };
+    const r = analyze(pack(split(8, 1, 10), { loaded }), loaded);
+    expect(r.result).toBe("refused");
+    expect(r.refusals).toEqual(["LEAD_RULING_PENDING: margin"]);
+  });
+
+  it("the shared guard (#652): a winning real pack is shown only through the guard", () => {
+    const r = analyze(pack(split(8, 1, 10)));
+    expect(r.result).toBe("shown");
+    // An own `simulated: undefined` member counts as simulated for the guard; the row check
+    // names it too, and the pack is not shown.
+    const p = pack(split(8, 1, 10));
+    const rows = p.rows.map((x, i) => (i === 0 ? { ...x, simulated: undefined } : x));
+    const r2 = analyze({ ...p, rows });
+    expect(r2.result).toBe("not-shown");
+    expect(r2.notShown).toEqual(["ROW learn-0: SIMULATED_FLAG"]);
+  });
+
   it("a row is real only when `simulated` is absent or exactly false", () => {
     const p = pack(split(8, 1, 10));
     for (const flag of [true, "true", "false", 1, 0, null]) {
