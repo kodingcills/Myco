@@ -30,29 +30,30 @@
  * trusted on its own).
  */
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { benchmarkArmRowSchema, benchmarkGradeRowSchema } from "../../schemas/benchmark-ledger.ts";
 import { validateSchema } from "../../schemas/validate.ts";
 import type { BenchmarkArmRow } from "../benchmark/check.ts";
 import { GATE_API_VERSION, REASON_CODES } from "../gate/api.ts";
-import { ACTION_TOOLS } from "./hcu-actuator.ts";
+import { ACTION_TOOLS, HCU_ACTION_LOG_FILE, HCU_ACTION_SCHEMA } from "./hcu-actuator.ts";
 import { type AttemptRecord, type LedgerState, loadLedger, PROGRESS_FILE } from "./ledger.ts";
+
+// The actuator's action record lives beside the actuator (`scripts/myco-hcu.ts` imports only
+// `hcu-actuator.ts`); re-exported here for the check's readers.
+export { actionRecorder, HCU_ACTION_LOG_FILE, HCU_ACTION_SCHEMA } from "./hcu-actuator.ts";
 
 export const PLUMBING_CHECK_SCHEMA = "myco.pilot.plumbing-check/1" as const;
 /** Where `plumbing-check` writes its summary (a convenience copy: the launcher re-evaluates). */
 export const PLUMBING_CHECK_FILE = "plumbing-check.json";
 /** The independent grader's output for the plumbing trial, placed in the plumbing directory. */
 export const PLUMBING_GRADES_FILE = "grades.jsonl";
-/** The actuator's per-trial action record (`scripts/myco-hcu.ts`, cwd = the trial directory). */
-export const HCU_ACTION_LOG_FILE = "hcu-actions.jsonl";
-export const HCU_ACTION_SCHEMA = "myco.pilot.hcu-action/1" as const;
 /** The harness's own post-stop gate check, codes only (written by the runner in plumbing mode). */
 export const GATE_CHECK_FILE = "gate-check.json";
 export const GATE_CHECK_SCHEMA = "myco.pilot.gate-check/1" as const;
 /** The captured document the runner writes beside each decided trial. */
 const DOC_FILE = "doc.csv";
-/** `src/pilot/runner.ts` `SIMULATED_FILE` (not imported: the runner imports this module). */
+/** The runner's `SIMULATED_FILE` marker (not imported: the runner imports this module). */
 const SIMULATED_MARKER = "SIMULATED";
 const SIMULATED_PREFIX = "simulated:";
 
@@ -264,29 +265,6 @@ function evaluatorScored(dir: string, trialDir: string, row: BenchmarkArmRow): r
     codes.push("GRADE_DOCUMENT_MISMATCH");
   if (grade.status !== "pass" && grade.status !== "fail") codes.push("GRADE_UNSCORED");
   return codes;
-}
-
-/**
- * The actuator's action recorder (`createActuator`'s `onActionSent`): appends one
- * `myco.pilot.hcu-action/1` line per sent action to `path`, numbered from 1, with the tool and
- * HCU's outcome code only (never the agent's text or coordinates).
- */
-export function actionRecorder(
-  path: string,
-  now: () => number = Date.now,
-): (a: { readonly tool: string; readonly outcome: string }) => void {
-  let seq = 0;
-  return (a) => {
-    seq += 1;
-    const line = {
-      schema: HCU_ACTION_SCHEMA,
-      seq,
-      tool: a.tool,
-      outcome: a.outcome,
-      at: new Date(now()).toISOString(),
-    };
-    appendFileSync(path, `${JSON.stringify(line)}\n`);
-  };
 }
 
 /** The codes-only record of the harness's post-stop `myco.gate/v1` check (plumbing mode). */

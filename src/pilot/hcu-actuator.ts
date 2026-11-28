@@ -38,6 +38,7 @@
  * only; the HCU client is injected (`connect`), so the tests run on a fake and this module
  * loads no SSH, VM, gate or grader code.
  */
+import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import type { Screenshot } from "../baseline/c1.ts";
@@ -81,6 +82,37 @@ export const ACTUATOR_GRANTS: readonly string[] = ACTUATOR_TOOLS.map(
 
 /** Actions per trial: the `hcu+shell` arm's `STEP_BUDGET` (pinned equal by test). */
 export const ACTION_BUDGET = 30;
+
+/**
+ * #756: the trial's action record, read by the Windows-path plumbing check
+ * (`src/pilot/plumbing.ts`). `scripts/myco-hcu.ts` writes it in its working directory, the
+ * trial directory the transport starts `claude` in.
+ */
+export const HCU_ACTION_LOG_FILE = "hcu-actions.jsonl";
+export const HCU_ACTION_SCHEMA = "myco.pilot.hcu-action/1" as const;
+
+/**
+ * The actuator's action recorder (`createActuator`'s `onActionSent`): appends one
+ * `myco.pilot.hcu-action/1` line per sent action to `path`, numbered from 1, with the tool and
+ * HCU's outcome code only (never the agent's text or coordinates).
+ */
+export function actionRecorder(
+  path: string,
+  now: () => number = Date.now,
+): (a: { readonly tool: string; readonly outcome: string }) => void {
+  let seq = 0;
+  return (a) => {
+    seq += 1;
+    const line = {
+      schema: HCU_ACTION_SCHEMA,
+      seq,
+      tool: a.tool,
+      outcome: a.outcome,
+      at: new Date(now()).toISOString(),
+    };
+    appendFileSync(path, `${JSON.stringify(line)}\n`);
+  };
+}
 
 /** Every refusal the agent can see. Codes only. */
 export const ACTUATOR_CODES = {
