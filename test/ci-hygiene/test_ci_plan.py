@@ -42,6 +42,12 @@ REQUIRED = {
     "secret scan (gitleaks)",
 }
 
+# The jobs that report `check (ubuntu-latest)` and `check (macos-latest)`. #757 split the
+# macOS side: `check-macos-shard` runs `check`'s work in MACOS_SHARDS parts, and
+# `check-macos` reports the required name from their result.
+CHECK_JOBS = {"check", "check-macos"}
+MACOS_SHARDS = 2
+
 # One directory-scanning guard test: the planner refuses to narrow when it can find none.
 GUARD = {"test/guard.test.ts": 'readdirSync(join(ROOT, "src"), { recursive: true })'}
 
@@ -1031,25 +1037,34 @@ class Workflow(unittest.TestCase):
         self.assertEqual(cfg["workflow"], ".github/workflows/ci.yml")
 
     def test_required_jobs_never_skip_at_job_level(self):
-        # Every required job but `check` is unconditional. `check` may skip only on a
-        # successful plan whose mode is exactly `affected` (#678): evaluated, not grepped.
-        for key in self.required_jobs() - {"check"}:
+        # Every required job but the two `check` jobs is unconditional. `check` (ubuntu) and
+        # `check-macos` (#757), and the macOS shards they read, may skip only on a successful
+        # plan whose mode is exactly `affected` (#678): evaluated, not grepped.
+        self.assertEqual(self.required_jobs() & CHECK_JOBS, CHECK_JOBS)
+        for key in self.required_jobs() - CHECK_JOBS:
             cond = self.jobs[key].get("if")
             self.assertIn(cond, (None, "${{ !cancelled() }}"), key)
-        cond = self.jobs["check"]["if"]
-        for result in PLAN_RESULTS:
-            for mode in PLAN_MODES + ("affected", "Affected", "affected "):
-                ctx = {"needs.plan.result": result, "needs.plan.outputs.mode": mode}
-                skip = result == "success" and mode.lower() == "affected"  # GitHub compares strings case-insensitively
-                self.assertEqual(gh_eval(cond, ctx), not skip, (result, mode))
-        self.assertFalse(gh_eval(cond, {"cancelled": True}))
+        for key in CHECK_JOBS | {"check-macos-shard"}:
+            cond = self.jobs[key]["if"]
+            for result in PLAN_RESULTS:
+                for mode in PLAN_MODES + ("affected", "Affected", "affected "):
+                    ctx = {"needs.plan.result": result, "needs.plan.outputs.mode": mode}
+                    skip = result == "success" and mode.lower() == "affected"  # GitHub compares strings case-insensitively
+                    self.assertEqual(gh_eval(cond, ctx), not skip, (key, result, mode))
+            self.assertFalse(gh_eval(cond, {"cancelled": True}), key)
 
     def test_an_affected_run_never_reports_a_required_check(self):
-        # The guarantee behind affected mode (#678): in it, `check` is skipped, and a skipped
-        # matrix job reports under its unexpanded name, which is not required; the job that
-        # runs instead has a name outside the required set; it runs only then.
+        # The guarantee behind affected mode (#678): in it, `check` and `check-macos` are
+        # skipped, and a skipped matrix job reports under its unexpanded name, which is not
+        # required; the job that runs instead has a name outside the required set; it runs
+        # only then.
         self.assertNotIn("name", self.jobs["check"])
-        self.assertEqual(self.jobs["check"]["strategy"]["matrix"]["os"], ["macos-latest", "ubuntu-latest"])
+        self.assertEqual(self.jobs["check"]["strategy"]["matrix"]["os"], ["ubuntu-latest"])
+        mac = self.jobs["check-macos"]
+        self.assertEqual(mac["name"], "check (${{ matrix.os }})")
+        self.assertEqual(mac["strategy"]["matrix"]["os"], ["macos-latest"])
+        self.assertEqual(self.names["check (macos-latest)"], "check-macos")
+        self.assertEqual(self.names["check (ubuntu-latest)"], "check")
         aff = self.jobs["check-affected"]
         self.assertEqual(aff["name"], "check affected (ubuntu-latest)")
         self.assertNotIn(aff["name"], REQUIRED)
@@ -1060,8 +1075,10 @@ class Workflow(unittest.TestCase):
                 ctx = {"needs.plan.result": result, "needs.plan.outputs.mode": mode}
                 runs = result == "success" and mode.lower() == "affected"
                 self.assertEqual(gh_eval(aff["if"], ctx), runs, (result, mode))
-                # Exactly one of the two check jobs runs, whatever the plan did.
-                self.assertNotEqual(gh_eval(self.jobs["check"]["if"], ctx), runs, (result, mode))
+                # Exactly one side runs, whatever the plan did: `check-affected`, or `check`,
+                # `check-macos` and its shards.
+                for key in CHECK_JOBS | {"check-macos-shard"}:
+                    self.assertNotEqual(gh_eval(self.jobs[key]["if"], ctx), runs, (key, result, mode))
         # The unexpanded name a skipped `check` reports is not a required name either.
         self.assertNotIn("check (${{ matrix.os }})", REQUIRED)
 
@@ -1151,7 +1168,9 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("if", job)
 
     def test_required_plan_consumers_fall_back_to_full(self):
-        for key in self.required_jobs():
+        # `check-macos` reads no plan output in a step: it reports the shards' result, and
+        # the shards' plan step is `check`'s, compared in test_macos_shards_run_the_check_steps.
+        for key in self.required_jobs() - {"check-macos"}:
             job = self.jobs[key]
             if "needs" not in job:
                 continue
@@ -1256,18 +1275,111 @@ class Workflow(unittest.TestCase):
             },
             "docs": common | {LAUNCHER_STEP, SMOKE_STEP},
         }
-        for mode, names in want.items():
-            env = self.check_env("success", mode)
-            self.assertEqual(set(self.steps_that_run("check", env)), names, mode)
-        for mode in ("targeted", "docs"):
-            env = self.check_env("success", mode, "false")
-            self.assertNotIn(LAUNCHER_STEP, self.steps_that_run("check", env), mode)
-            self.assertIn(SMOKE_STEP, self.steps_that_run("check", env), mode)
-        # A failed plan runs exactly what full mode runs.
-        self.assertEqual(
-            self.steps_that_run("check", self.check_env("failure", "docs")),
-            self.steps_that_run("check", self.check_env("success", "full")),
-        )
+        # The macOS shards (#757) run the same steps in every mode as `check`.
+        for key in ("check", "check-macos-shard"):
+            for mode, names in want.items():
+                env = self.check_env("success", mode)
+                self.assertEqual(set(self.steps_that_run(key, env)), names, (key, mode))
+            for mode in ("targeted", "docs"):
+                env = self.check_env("success", mode, "false")
+                self.assertNotIn(LAUNCHER_STEP, self.steps_that_run(key, env), (key, mode))
+                self.assertIn(SMOKE_STEP, self.steps_that_run(key, env), (key, mode))
+            # A failed plan runs exactly what full mode runs.
+            self.assertEqual(
+                self.steps_that_run(key, self.check_env("failure", "docs")),
+                self.steps_that_run(key, self.check_env("success", "full")),
+                key,
+            )
+
+    # --- #757: macOS `check` split over two shards, reported as `check (macos-latest)` ---
+
+    def test_macos_shards_run_the_check_steps(self):
+        # Every step of the ubuntu `check`, in order and verbatim (plan fallback, typecheck,
+        # lint, the narrow-mode steps, build), except the full-suite `Test`, whose split is
+        # pinned by test_macos_shard_test_step_is_pnpm_test_split.
+        mine, theirs = self.jobs["check-macos-shard"]["steps"], self.jobs["check"]["steps"]
+        self.assertEqual([s.get("name", s.get("uses")) for s in mine], [s.get("name", s.get("uses")) for s in theirs])
+        for a, b in zip(mine, theirs):
+            if b.get("name") == "Test":
+                self.assertEqual(a["if"], b["if"])
+                continue
+            self.assertEqual(a, b, b.get("name", b.get("uses")))
+
+    def test_macos_shard_matrix_is_a_partition(self):
+        # The matrix must list every shard 1..N exactly once for the N the step passes to
+        # `--shard`: a missing shard index would drop its files from macOS without a failure.
+        job = self.jobs["check-macos-shard"]
+        n = job["env"]["SHARDS"]
+        self.assertEqual(n, MACOS_SHARDS)
+        self.assertEqual(job["strategy"]["matrix"], {"shard": list(range(1, n + 1))})
+        self.assertIs(job["strategy"]["fail-fast"], False)
+        self.assertEqual(job["env"]["SHARD"], "${{ matrix.shard }}")
+        self.assertEqual(job["name"], f"check shard ${{{{ matrix.shard }}}}/{n} (macos-latest)")
+        self.assertEqual(job["runs-on"], "macos-latest")
+        self.assertEqual(job["needs"], "plan")
+        self.assertEqual(job["if"], self.jobs["check"]["if"])
+        for k in range(1, n + 1):
+            self.assertNotIn(f"check shard {k}/{n} (macos-latest)", REQUIRED)
+
+    def shard_commands(self, shard, shards=MACOS_SHARDS, fail_on=None):
+        """Run the shards' `Test` step with a stub pnpm on PATH; return the commands it ran."""
+        step = next(s for s in self.jobs["check-macos-shard"]["steps"] if s.get("name") == "Test")
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "log")
+            stub = os.path.join(d, "pnpm")
+            with open(stub, "w", encoding="utf-8") as fh:
+                fh.write('#!/bin/sh\necho "$*" >> "$STUB_LOG"\n')
+                if fail_on:
+                    fh.write(f'case "$*" in *"{fail_on}"*) exit 1 ;; esac\n')
+            os.chmod(stub, 0o755)
+            env = {"PATH": f"{d}:{os.environ.get('PATH', '/usr/bin:/bin')}", "STUB_LOG": log}
+            env |= {"SHARD": str(shard), "SHARDS": str(shards)}
+            try:
+                subprocess.run(["bash", "-e", "-c", step["run"]], env=env, check=True, capture_output=True)
+            finally:
+                ran = []
+                if os.path.exists(log):
+                    with open(log, encoding="utf-8") as fh:
+                        ran = fh.read().splitlines()
+        return ran
+
+    def test_macos_shard_test_step_is_pnpm_test_split(self):
+        # Executed, not grepped: over all shards the step runs exactly `pnpm test`, with its
+        # first command's files split by `--shard k/N`, one k per shard, and the other two
+        # commands once, on the last shard.
+        import json
+
+        with open(os.path.join(REPO_ROOT, "package.json"), encoding="utf-8") as fh:
+            parts = [p.strip() for p in json.load(fh)["scripts"]["test"].split("&&")]
+        self.assertEqual(len(parts), 3)
+        first, rest = parts[0], [p.removeprefix("pnpm ") for p in parts[1:]]
+        self.assertTrue(first.startswith("vitest run "), first)
+        seen = []
+        for k in range(1, MACOS_SHARDS + 1):
+            ran = self.shard_commands(k)
+            self.assertEqual(ran[0], f"exec {first} --shard {k}/{MACOS_SHARDS}", k)
+            seen += ran[1:]
+            if k < MACOS_SHARDS:
+                self.assertEqual(ran[1:], [], k)
+        self.assertEqual(seen, [r if r.startswith("schema-validate") else f"exec {r}" for r in rest])
+        # A failing command fails the step (bash -e): a red shard is never reported green.
+        for needle in ("--shard", "--pool=forks", "schema-validate"):
+            with self.assertRaises(subprocess.CalledProcessError, msg=needle):
+                self.shard_commands(MACOS_SHARDS, fail_on=needle)
+
+    def test_check_macos_reports_only_when_every_shard_succeeded(self):
+        job = self.jobs["check-macos"]
+        self.assertEqual(job["needs"], ["plan", "check-macos-shard"])
+        self.assertEqual(job["if"], self.jobs["check"]["if"])
+        # It only reads a result: no checkout, no code, an ubuntu runner.
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertEqual(len(job["steps"]), 1)
+        step = job["steps"][0]
+        self.assertEqual(step["env"], {"SHARDS_RESULT": "${{ needs.check-macos-shard.result }}"})
+        run_step(step, {"SHARDS_RESULT": "success"})
+        for bad in ("failure", "cancelled", "skipped", "", "success ", "Success", "neutral"):
+            with self.assertRaises(subprocess.CalledProcessError, msg=bad):
+                run_step(step, {"SHARDS_RESULT": bad})
 
     def test_targeted_steps_run_the_planned_commands(self):
         steps = {s.get("name"): s for s in self.jobs["check"]["steps"]}

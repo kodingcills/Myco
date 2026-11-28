@@ -1,9 +1,15 @@
 /**
- * #747 step 1: the required `check` matrix job gets 25 minutes on macOS and keeps 15 on
- * ubuntu. On plain main the macOS job took 11-14 min and was cancelled at the old 15-min
- * limit, which blocked the merge queue. This pins the per-OS value, the matrix (so the
- * required names `check (macos-latest)` and `check (ubuntu-latest)` stay), and the exact
- * expression shape, which is evaluated here for each OS.
+ * The required `check` jobs' timeouts and the macOS shard layout (#747, #757).
+ *
+ * #747 step 1 (#758) raised the unsharded macOS `check` job to 25 minutes: on plain main
+ * it took 11-14 min and was cancelled at the old 15-min limit. Step 2 (#757) splits the
+ * macOS work over `check-macos-shard` (two runners) and reports the required name
+ * `check (macos-latest)` from `check-macos`, so every job is back on a plain integer:
+ * 15 for `check (ubuntu-latest)` and each macOS shard, 5 for the reporting job, which
+ * only reads a result. This pins those values, the matrices that produce the required
+ * names, and the shard count against the `--shard` the test step passes. The workflow
+ * logic itself (partition, step equality, aggregation) is executed in
+ * test/ci-hygiene/test_ci_plan.py.
  */
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -32,73 +38,87 @@ function jobTimeout(job: string): string {
   return hits[0] as string;
 }
 
-/**
- * Evaluate a timeout value for one `matrix.os`. Accepts a plain integer, or exactly
- * `${{ matrix.os == '<os>' && <n> || <m> }}` with positive integers (so `&&`/`||` act as
- * a ternary). Anything else throws: an unrecognised shape must fail, not guess.
- */
-function timeoutFor(value: string, os: string): number {
-  if (/^[1-9]\d*$/.test(value)) return Number(value);
-  const m = value.match(
-    /^\$\{\{ matrix\.os == '([a-z0-9.-]+)' && ([1-9]\d*) \|\| ([1-9]\d*) \}\}$/,
-  );
-  if (!m) throw new Error(`unrecognised timeout-minutes: ${value}`);
-  return Number(os === m[1] ? m[2] : m[3]);
+/** A plain positive integer timeout. Anything else (an expression included) throws. */
+function minutes(value: string): number {
+  if (!/^[1-9]\d*$/.test(value)) throw new Error(`unrecognised timeout-minutes: ${value}`);
+  return Number(value);
 }
 
-describe("check job timeout (#747)", () => {
-  const job = jobByKey(CI, "check");
+/** The single-line value of a job-level key (4-space indent), or throws. */
+function jobField(job: string, key: string): string {
+  const hits = [...job.matchAll(new RegExp(`^ {4}${key}: (.+)$`, "gm"))];
+  if (hits.length !== 1) throw new Error(`expected one ${key}, found ${hits.length}`);
+  return (hits[0]?.[1] as string).trim();
+}
 
-  it("keeps the matrix that names the two required checks", () => {
-    expect(job).toMatch(/^ {8}os: \[macos-latest, ubuntu-latest\]$/m);
-    expect(job).toMatch(/^ {4}runs-on: \$\{\{ matrix\.os \}\}$/m);
-    expect(job).not.toMatch(/^ {4}name:/m);
+describe("required check jobs: names and timeouts (#747, #757)", () => {
+  const ubuntu = jobByKey(CI, "check");
+  const shards = jobByKey(CI, "check-macos-shard");
+  const macos = jobByKey(CI, "check-macos");
+
+  it("`check` is ubuntu only and reports `check (ubuntu-latest)` with 15 minutes", () => {
+    expect(ubuntu).toMatch(/^ {8}os: \[ubuntu-latest\]$/m);
+    expect(jobField(ubuntu, "runs-on")).toBe("${{ matrix.os }}");
+    expect(ubuntu).not.toMatch(/^ {4}name:/m);
+    expect(minutes(jobTimeout(ubuntu))).toBe(15);
   });
 
-  it("gives macOS 25 minutes and leaves ubuntu at 15", () => {
-    const value = jobTimeout(job);
-    expect(timeoutFor(value, "macos-latest")).toBe(25);
-    expect(timeoutFor(value, "ubuntu-latest")).toBe(15);
+  it("`check-macos` reports `check (macos-latest)` from the shards, on an ubuntu runner, with 5", () => {
+    expect(jobField(macos, "name")).toBe("check (${{ matrix.os }})");
+    expect(macos).toMatch(/^ {8}os: \[macos-latest\]$/m);
+    expect(jobField(macos, "needs")).toBe("[plan, check-macos-shard]");
+    expect(jobField(macos, "runs-on")).toBe("ubuntu-latest");
+    expect(minutes(jobTimeout(macos))).toBe(5);
   });
 
-  it("documents the reason next to the timeout, pointing at #747", () => {
-    const at = job.split("\n").findIndex((l) => /^ {4}timeout-minutes:/.test(l));
-    const above = job
-      .split("\n")
-      .slice(Math.max(0, at - 6), at)
-      .join("\n");
-    expect(above).toContain("#747");
-  });
-});
-
-/** A GitHub Actions expression `${{ body }}`, built so the source has no `${` in a plain string. */
-const gha = (body: string) => `\${{ ${body} }}`;
-
-describe("check job timeout helpers", () => {
-  it("evaluates the per-OS expression and plain integers", () => {
-    const expr = gha("matrix.os == 'macos-latest' && 25 || 15");
-    expect(timeoutFor(expr, "macos-latest")).toBe(25);
-    expect(timeoutFor(expr, "ubuntu-latest")).toBe(15);
-    expect(timeoutFor("15", "macos-latest")).toBe(15);
+  it("each macOS shard is back under the original 15 minutes, and the shard count matches --shard", () => {
+    expect(minutes(jobTimeout(shards))).toBe(15);
+    expect(jobField(shards, "runs-on")).toBe("macos-latest");
+    expect(jobField(shards, "name")).toBe("check shard ${{ matrix.shard }}/2 (macos-latest)");
+    expect(shards).toMatch(/^ {8}shard: \[1, 2\]$/m);
+    expect(shards).toMatch(/^ {6}SHARDS: 2$/m);
+    expect(shards).toContain('--shard "$SHARD/$SHARDS"');
   });
 
-  it("rejects shapes it cannot evaluate exactly", () => {
-    for (const bad of [
-      gha("matrix.os == 'macos-latest' && 0 || 15"),
-      gha("matrix.os != 'macos-latest' && 25 || 15"),
-      gha("matrix.timeout"),
-      "15.5",
-      "",
-    ]) {
-      expect(() => timeoutFor(bad, "macos-latest"), bad).toThrow(/unrecognised/);
+  it("documents the reasons next to the timeouts, pointing at #747 and #757", () => {
+    for (const [job, refs] of [
+      [ubuntu, ["#747", "#757"]],
+      [shards, ["#747"]],
+    ] as const) {
+      const lines = job.split("\n");
+      const at = lines.findIndex((l) => /^ {4}timeout-minutes:/.test(l));
+      const above = lines.slice(Math.max(0, at - 6), at).join("\n");
+      for (const ref of refs) expect(above).toContain(ref);
     }
   });
 
-  it("finds the job by key and its single job-level timeout", () => {
+  it("no comment still claims 15 minutes covers macOS hangs or that #711 hit the limit three times", () => {
+    expect(CI).not.toMatch(/three times on #711/);
+    expect(CI).not.toMatch(/macOS gets\s*#?\s*25/);
+  });
+});
+
+describe("check job timeout helpers", () => {
+  it("accepts plain integers only", () => {
+    expect(minutes("15")).toBe(15);
+    for (const bad of [
+      `\${{ matrix.os == 'macos-latest' && 25 || 15 }}`,
+      "0",
+      "15.5",
+      "",
+      "015",
+    ]) {
+      expect(() => minutes(bad), bad).toThrow(/unrecognised/);
+    }
+  });
+
+  it("finds the job by key, its single job-level timeout and fields", () => {
     const wf =
-      "jobs:\n  a:\n    timeout-minutes: 5\n    steps:\n      - run: x\n        timeout-minutes: 9\n  b:\n    run: y\n";
+      "jobs:\n  a:\n    name: A\n    timeout-minutes: 5\n    steps:\n      - run: x\n        timeout-minutes: 9\n  b:\n    run: y\n";
     expect(jobTimeout(jobByKey(wf, "a"))).toBe("5");
+    expect(jobField(jobByKey(wf, "a"), "name")).toBe("A");
     expect(() => jobTimeout(jobByKey(wf, "b"))).toThrow(/found 0/);
+    expect(() => jobField(jobByKey(wf, "b"), "name")).toThrow(/found 0/);
     expect(() => jobByKey(wf, "c")).toThrow(/no job/);
   });
 });
