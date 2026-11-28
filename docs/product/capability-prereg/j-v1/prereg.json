@@ -219,7 +219,7 @@
     "modules": [
       {
         "path": "src/capability/analysis-guard.ts",
-        "sha256": "1fc162197222414bda5dd0a65fce4eb11901489383b7de9f72330d083e96fc3d",
+        "sha256": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358",
         "role": "the shared capability-analysis guard (GitHub #652, lead ruling 2026-11-27 06:21Z) the script calls before any decision: a pack hash mismatch is refused; never shown while leadRulingPending is non-empty (LEAD_RULING_PENDING) or a row's simulated is anything but absent or false"
       }
     ],

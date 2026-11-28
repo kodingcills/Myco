@@ -8,7 +8,7 @@
  *
  * 1. **Pending rulings.** Never "shown" while the pre-registration's pending list
  *    (`leadRulingPending`, or an equivalent: `leadRulingsPending`, `pendingRulings`,
- *    `pending`) is non-empty. A pre-registration with none of those lists, or with one that
+ *    `pending`, `proposedPendingLeadRuling`, `ratification.pending`) is non-empty. A pre-registration with none of those lists, or with one that
  *    is not an array, fails closed as pending. Code `LEAD_RULING_PENDING`, exit code 3.
  * 2. **Simulated rows.** A row counts only when its `simulated` member is absent or exactly
  *    `false`. Any other value (`true`, the string `"true"`, `1`, `null`, an own `undefined`)
@@ -38,12 +38,19 @@ export const GUARD_EXIT_OK = 0;
 export const GUARD_EXIT_REFUSED = 1;
 export const GUARD_EXIT_LEAD_RULING_PENDING = 3;
 
-/** The pre-registration members that list what still awaits a lead ruling, in lookup order. */
+/**
+ * The pre-registration members that list what still awaits a lead ruling, in lookup order.
+ * A dotted name is a member of an object member (track M keeps its list under
+ * `ratification.pending`; track V names its list `proposedPendingLeadRuling`). Every list
+ * present is read; one that is present but not a list is itself pending.
+ */
 export const PENDING_LIST_FIELDS = [
   "leadRulingPending",
   "leadRulingsPending",
   "pendingRulings",
   "pending",
+  "proposedPendingLeadRuling",
+  "ratification.pending",
 ] as const;
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -54,7 +61,18 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
 function describePending(item: unknown): string {
   if (typeof item === "string") return item;
   if (isRecord(item) && typeof item.field === "string") return item.field;
+  if (isRecord(item) && typeof item.id === "string") return item.id;
   return JSON.stringify(item) ?? String(item);
+}
+
+/** The member at a dotted path, or `absent` when any step of the path is not an own member. */
+function member(obj: Record<string, unknown>, path: string): { present: boolean; value: unknown } {
+  let cur: unknown = obj;
+  for (const step of path.split(".")) {
+    if (!isRecord(cur) || !Object.hasOwn(cur, step)) return { present: false, value: undefined };
+    cur = cur[step];
+  }
+  return { present: true, value: cur };
 }
 
 /**
@@ -66,9 +84,9 @@ export function pendingRulings(prereg: unknown): string[] {
   const out: string[] = [];
   let found = false;
   for (const field of PENDING_LIST_FIELDS) {
-    if (!Object.hasOwn(prereg, field)) continue;
+    const { present, value: list } = member(prereg, field);
+    if (!present) continue;
     found = true;
-    const list = prereg[field];
     if (!Array.isArray(list)) out.push(`PENDING_LIST_MALFORMED: ${field} is not a list`);
     else out.push(...list.map(describePending));
   }

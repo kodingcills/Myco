@@ -35,6 +35,53 @@ const REQUIRED_CALLS = ["guardCapabilityAnalysis", "guardedVerdict"] as const;
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
+/**
+ * The analysis entry point and the analysis files a pre-registration pins, path -> SHA-256,
+ * across the shapes the tracks use:
+ *  - the body is the document itself, or its `preregistration` member (track S);
+ *  - `analysis` is a list of `{ path, sha256 }` (track V), or an object with any of
+ *    `modules` / `files` (a list of `{ path, sha256 }`, or a `{ path: sha256 }` map),
+ *    `script` (a path with `scriptSha256`, or `{ path, sha256 }`) and `module` with
+ *    `moduleSha256` (track P);
+ *  - the entry point is `analysis.script`, else the first `.ts` file named by the analysis
+ *    command (`analysis.command`, or `analysisCommand` beside a list-shaped `analysis`).
+ */
+function analysisPins(raw: unknown): {
+  entry: string | undefined;
+  pins: Map<string, unknown>;
+} {
+  const pins = new Map<string, unknown>();
+  const body = isObj(raw) && isObj(raw.preregistration) ? raw.preregistration : raw;
+  if (!isObj(body)) return { entry: undefined, pins };
+  const analysis = body.analysis;
+  const addList = (list: unknown) => {
+    if (Array.isArray(list))
+      for (const m of list) if (isObj(m) && typeof m.path === "string") pins.set(m.path, m.sha256);
+  };
+  let entry: string | undefined;
+  let command: unknown = body.analysisCommand;
+  if (Array.isArray(analysis)) addList(analysis);
+  else if (isObj(analysis)) {
+    addList(analysis.modules);
+    if (Array.isArray(analysis.files)) addList(analysis.files);
+    else if (isObj(analysis.files))
+      for (const [path, sha] of Object.entries(analysis.files)) pins.set(path, sha);
+    const script = analysis.script;
+    if (typeof script === "string") {
+      entry = script;
+      pins.set(script, analysis.scriptSha256);
+    } else if (isObj(script) && typeof script.path === "string") {
+      entry = script.path;
+      pins.set(script.path, script.sha256);
+    }
+    if (typeof analysis.module === "string") pins.set(analysis.module, analysis.moduleSha256);
+    command = analysis.command ?? command;
+  }
+  if (entry === undefined && typeof command === "string")
+    entry = command.split(/\s+/).find((w) => /^[\w./-]+\.ts$/.test(w));
+  return { entry, pins };
+}
+
 /** Problems with one pre-registration's adoption of the guard; empty when it adopts it. */
 function adoptionProblems(root: string, preregPath: string): string[] {
   const problems: string[] = [];
@@ -44,11 +91,9 @@ function adoptionProblems(root: string, preregPath: string): string[] {
   } catch {
     return ["prereg.json does not parse"];
   }
-  const analysis = isObj(raw) ? raw.analysis : undefined;
-  const script = isObj(analysis) ? analysis.script : undefined;
-  const entry = typeof script === "string" ? script : isObj(script) ? script.path : undefined;
+  const { entry, pins } = analysisPins(raw);
   if (typeof entry !== "string" || entry.length === 0)
-    return ["no analysis entry point (analysis.script)"];
+    return ["no analysis entry point (analysis.script or the analysis command)"];
   const entryFull = resolve(root, entry);
   if (!existsSync(entryFull)) return [`the entry point ${entry} does not exist`];
 
@@ -100,61 +145,36 @@ function adoptionProblems(root: string, preregPath: string): string[] {
   for (const name of REQUIRED_CALLS)
     if (!calls.has(name)) problems.push(`no module reached from ${entry} calls ${name}()`);
 
-  const modules = isObj(analysis) && Array.isArray(analysis.modules) ? analysis.modules : [];
-  const pin = modules.find((m) => isObj(m) && m.path === CAPABILITY_ANALYSIS_GUARD_PATH);
   const actual = existsSync(guardFull)
     ? createHash("sha256").update(readFileSync(guardFull)).digest("hex")
     : null;
-  if (!isObj(pin)) problems.push("analysis.modules does not pin the guard");
-  else if (pin.sha256 !== actual) problems.push("analysis.modules pins another guard SHA-256");
+  if (!pins.has(CAPABILITY_ANALYSIS_GUARD_PATH))
+    problems.push("the analysis does not pin the guard");
+  else if (pins.get(CAPABILITY_ANALYSIS_GUARD_PATH) !== actual)
+    problems.push("the analysis pins another guard SHA-256");
   return problems;
 }
 
-/**
- * Pre-registrations on `main` whose analysis files are being edited by an OPEN pull request,
- * so this PR does not touch them (#652: tracks with open PRs adopt the guard in their next
- * round). Each entry names that PR. The test below refuses an entry that already adopts
- * the guard, so the list can only shrink. Nothing else may be added here without the
- * coordinator's ruling.
- *  - k-v1: PR #661 (Track K follow-up, the 06:21Z rulings) edits k-v1/prereg.json,
- *    scripts/k-recovery-analysis.ts, src/recovery/analysis.ts and src/recovery/prereg.ts.
- */
-const ADOPTION_PENDING: Readonly<Record<string, string>> = Object.freeze({
-  [`${PREREG_DIR}/k-v1/prereg.json`]: "#661",
-});
-
+// No exemption list: every pre-registration on main adopts the guard (the k-v1 ratchet
+// against PR #661 is gone: #661 closed unmerged and its successor #705 merged).
 const preregs = readdirSync(join(ROOT, PREREG_DIR), { withFileTypes: true })
   .filter((d) => d.isDirectory())
   .map((d) => `${PREREG_DIR}/${d.name}/prereg.json`)
   .filter((p) => existsSync(join(ROOT, p)));
 
 describe("every capability pre-registration's analysis calls the shared guard (#652)", () => {
-  it("finds the pre-registrations on main (j-v1 and k-v1 at least)", () => {
+  it("finds every track's pre-registration on main", () => {
     expect(preregs).toEqual(
-      expect.arrayContaining([`${PREREG_DIR}/j-v1/prereg.json`, `${PREREG_DIR}/k-v1/prereg.json`]),
+      expect.arrayContaining(
+        ["i", "j", "k", "m", "p", "r", "s", "v"].map((t) => `${PREREG_DIR}/${t}-v1/prereg.json`),
+      ),
     );
   });
 
-  for (const p of preregs) {
-    const open = ADOPTION_PENDING[p];
-    if (open === undefined)
-      it(`${p}: the entry point calls the guard, and the guard is pinned`, () => {
-        expect(adoptionProblems(ROOT, p)).toEqual([]);
-      });
-    else
-      it(`${p}: listed as adopting in its open PR (${open}); it must not adopt yet`, () => {
-        // A ratchet, not an exemption: once the track's PR adopts the guard, this entry must be
-        // removed, so the strict check above applies to it.
-        expect(adoptionProblems(ROOT, p).length).toBeGreaterThan(0);
-      });
-  }
-
-  it("the pending list names only pre-registrations that exist, each with its open PR", () => {
-    for (const [p, open] of Object.entries(ADOPTION_PENDING)) {
-      expect(preregs).toContain(p);
-      expect(open).toMatch(/^#\d+$/);
-    }
-  });
+  for (const p of preregs)
+    it(`${p}: the entry point calls the guard, and the guard is pinned`, () => {
+      expect(adoptionProblems(ROOT, p)).toEqual([]);
+    });
 });
 
 describe("the adoption detector", () => {
@@ -225,7 +245,7 @@ describe("the adoption detector", () => {
     const a = "src/x/analysis.ts";
     const files = { [a]: imp(rel(a)) + CALLS };
     expect(adoptionProblems(...fixture(files, { script: a }))).toEqual([
-      "analysis.modules does not pin the guard",
+      "the analysis does not pin the guard",
     ]);
     expect(
       adoptionProblems(
@@ -234,12 +254,51 @@ describe("the adoption detector", () => {
           modules: [{ path: CAPABILITY_ANALYSIS_GUARD_PATH, sha256: "0".repeat(64) }],
         }),
       ),
-    ).toEqual(["analysis.modules pins another guard SHA-256"]);
+    ).toEqual(["the analysis pins another guard SHA-256"]);
+  });
+
+  it("reads every track's pin shape: files map or list, script/module pairs, a list, S's wrapper", () => {
+    const a = "src/x/analysis.ts";
+    const s = "scripts/x-analysis.ts";
+    const files = { [a]: imp(rel(a)) + CALLS, [s]: 'import { v } from "../src/x/analysis.ts";\n' };
+    const G = CAPABILITY_ANALYSIS_GUARD_PATH;
+    const cmd = `npx tsx ${s} --pack <pack>`;
+    const shapes: Record<string, unknown> = {
+      "I: files map + command": { analysis: { command: cmd, files: { [s]: "x", [G]: guardSha } } },
+      "M/R: files list + command": {
+        analysis: { command: cmd, files: [{ path: s }, { path: G, sha256: guardSha }] },
+      },
+      "P: script + module pairs": {
+        analysis: { script: s, scriptSha256: "x", module: G, moduleSha256: guardSha },
+      },
+      "V: a list + analysisCommand": {
+        analysisCommand: cmd,
+        analysis: [{ path: s }, { path: G, sha256: guardSha }],
+      },
+      "S: preregistration wrapper": {
+        preregistration: {
+          analysis: { script: { path: s }, modules: [{ path: G, sha256: guardSha }] },
+        },
+      },
+    };
+    for (const [name, doc] of Object.entries(shapes)) {
+      const [root, prereg] = fixture(files, {});
+      writeFileSync(join(root, prereg), JSON.stringify(doc));
+      expect(adoptionProblems(root, prereg), name).toEqual([]);
+      // The same shape with the guard's pin at another SHA-256 is rejected.
+      writeFileSync(join(root, prereg), JSON.stringify(doc).replaceAll(guardSha, "0".repeat(64)));
+      expect(adoptionProblems(root, prereg), name).toEqual([
+        "the analysis pins another guard SHA-256",
+      ]);
+    }
   });
 
   it("rejects a pre-registration with no entry point, or a missing one", () => {
     expect(adoptionProblems(...fixture({}, { modules: [] }))).toEqual([
-      "no analysis entry point (analysis.script)",
+      "no analysis entry point (analysis.script or the analysis command)",
+    ]);
+    expect(adoptionProblems(...fixture({}, { command: "npx tsx <pack>", modules: [] }))).toEqual([
+      "no analysis entry point (analysis.script or the analysis command)",
     ]);
     expect(adoptionProblems(...fixture({}, pinned("src/x/gone.ts")))).toEqual([
       "the entry point src/x/gone.ts does not exist",

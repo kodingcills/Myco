@@ -58,6 +58,35 @@ describe("G1: pending rulings", () => {
       expect(guardedVerdict(g, true)).toBe("not-shown");
     });
 
+  it(`a non-empty proposedPendingLeadRuling (track V's list) blocks "shown"`, () => {
+    const g = guardCapabilityAnalysis(clean({ prereg: { proposedPendingLeadRuling: ["sided"] } }));
+    expect(g.code).toBe(LEAD_RULING_PENDING);
+    expect(g.reasons).toEqual(["LEAD_RULING_PENDING: sided"]);
+    expect(g.exitCode).toBe(GUARD_EXIT_LEAD_RULING_PENDING);
+  });
+
+  it(`a non-empty ratification.pending (track M's list of { id }) blocks "shown"`, () => {
+    const g = guardCapabilityAnalysis(
+      clean({ prereg: { ratification: { status: "ratified", pending: [{ id: "n" }] } } }),
+    );
+    expect(g.code).toBe(LEAD_RULING_PENDING);
+    expect(g.reasons).toEqual(["LEAD_RULING_PENDING: n"]);
+  });
+
+  it("ratification.pending counts as a list only when present; malformed fails closed", () => {
+    expect(pendingRulings({ ratification: { status: "ratified", pending: [] } })).toEqual([]);
+    expect(pendingRulings({ ratification: { status: "ratified" } })[0]).toMatch(
+      /^PENDING_LIST_MISSING/,
+    );
+    expect(pendingRulings({ ratification: "ratified" })[0]).toMatch(/^PENDING_LIST_MISSING/);
+    expect(pendingRulings({ ratification: { pending: "none" } })).toEqual([
+      "PENDING_LIST_MALFORMED: ratification.pending is not a list",
+    ]);
+    expect(pendingRulings({ proposedPendingLeadRuling: {} })).toEqual([
+      "PENDING_LIST_MALFORMED: proposedPendingLeadRuling is not a list",
+    ]);
+  });
+
   it("reads { field, reason } items (track K's shape) by field", () => {
     expect(pendingRulings({ pending: [{ field: "stepBudget", reason: "r" }] })).toEqual([
       "stepBudget",
