@@ -86,6 +86,8 @@ describe("property: an arbitrary host path planted in every input field never re
   it(`${FUZZ_CLI_CASES} of them through the real CLI: no planted word in any file or stdout/stderr`, () => {
     const next = makePathFuzzer(SEED);
     const dir = mkdtempSync(join(tmpdir(), "proof-fuzz-cli-"));
+    const bundles = mkdtempSync(join(tmpdir(), "proof-fuzz-cli-bundles-"));
+    const reports = mkdtempSync(join(tmpdir(), "proof-fuzz-cli-reports-"));
     for (let i = 0; i < FUZZ_CLI_CASES; i++) {
       const p = next();
       const run = plantEverywhere(p.value);
@@ -102,8 +104,9 @@ describe("property: an arbitrary host path planted in every input field never re
       );
       const { episode: _e, ...rest } = run;
       writeFileSync(runPath, JSON.stringify({ ...rest, steps, episodeFile: `EP-${i}.json` }));
-      const bundle = join(dir, `b-${i}.json`);
-      const html = join(dir, `r-${i}.html`);
+      // Outputs go outside the input directories: export and report refuse those (#737).
+      const bundle = join(bundles, `b-${i}.json`);
+      const html = join(reports, `r-${i}.html`);
       const outs: string[] = [];
       const io = { out: (t: string) => outs.push(t), err: (t: string) => outs.push(t) };
       if (!episodeValid) {

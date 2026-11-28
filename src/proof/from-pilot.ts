@@ -38,16 +38,8 @@
  * key or a value from the directory (the loader's own errors, which quote the path, are
  * replaced).
  */
-import {
-  existsSync,
-  lstatSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { anchorPathFor, type LedgerHead, verifyAnchor } from "../m2/attempt-ledger.ts";
 import {
   type AttemptRecord,
@@ -59,6 +51,7 @@ import { SIMULATED_FILE } from "../pilot/runner.ts";
 import { ProofExportError, type ProofRunInput, type ProofStep } from "./bundle.ts";
 import { CLOSED_ID } from "./closed.ts";
 import { parseLedgerJsonl, sha256Hex, verifyLedgerChain } from "./ledger.ts";
+import { isInside, realOf, replaceFile } from "./safe-out.ts";
 
 /** The #518 ledger file of an arm directory (`R1AttemptSink`, `src/pilot/ab.ts`). */
 export const PILOT_ATTEMPTS_FILE = "attempts.jsonl";
@@ -101,25 +94,6 @@ function refuseSymlink(path: string, code: string, what: string): void {
 }
 
 /**
- * The real path of `p`: symlinks followed on its longest existing prefix, the rest (the parts
- * that do not exist yet, which a write would create) appended as given.
- */
-function realOf(p: string): string {
-  let at = resolve(p);
-  const rest: string[] = [];
-  while (!existsSync(at) && dirname(at) !== at) {
-    rest.unshift(basename(at));
-    at = dirname(at);
-  }
-  return join(existsSync(at) ? realpathSync.native(at) : at, ...rest);
-}
-
-function isInside(target: string, root: string): boolean {
-  const rel = relative(realOf(root), realOf(target));
-  return rel === "" || !(rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel));
-}
-
-/**
  * Refuse an output path that would write into the run: inside `runDir` or inside the directory
  * of its external #518 anchor (both as given and as resolved), symlinks followed on the path's
  * existing prefix. A symlink at the output path itself is refused outright (a dangling one
@@ -139,13 +113,7 @@ export function assertPilotOutside(runDir: string, out: string): void {
  */
 export function writePilotBundle(runDir: string, out: string, text: string): void {
   assertPilotOutside(runDir, out);
-  const temp = join(dirname(resolve(out)), `.${basename(out)}.${process.pid}.tmp`);
-  try {
-    writeFileSync(temp, text, { flag: "wx" });
-    renameSync(temp, out);
-  } finally {
-    rmSync(temp, { force: true });
-  }
+  replaceFile(out, text);
 }
 
 /** The bytes of a regular file under the trial directory, or null when it is absent. */
