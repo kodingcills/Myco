@@ -6,11 +6,9 @@ import {
   type Claim,
   type DriverPrecondition,
   driverReady,
-  elapsedWholeMs,
   falseSuccess,
   judge,
   type Observation,
-  type StepLatency,
   sumUsage,
   type Transcript,
 } from "./index.ts";
@@ -30,8 +28,6 @@ export interface PreparedC1 {
   closeTransport(): Promise<void>;
   judge(): Promise<Observation>;
   audit(): Promise<boolean>;
-  /** The clock for #751's per-step latencies. Default `performance.now`. */
-  clock?: () => number;
 }
 
 /**
@@ -69,6 +65,7 @@ export async function runC1Trial(
   let steps = 0;
   // #751, measurement only: each planner turn's model and action latency.
   const clock = prepared.clock ?? (() => performance.now());
+  const elapsedWholeMs = (at: number) => Math.max(0, Math.round(clock() - at));
   const stepLatency: StepLatency[] = [];
   if (driverReady(prepared.driver)) {
     try {
@@ -83,7 +80,7 @@ export async function runC1Trial(
         const result = await planner.act(instruction, screenshot);
         const turn: StepLatency = {
           step: null,
-          modelLatencyMs: elapsedWholeMs(clock, askedAt),
+          modelLatencyMs: elapsedWholeMs(askedAt),
           actionLatencyMs: null,
         };
         stepLatency.push(turn);
@@ -103,7 +100,7 @@ export async function runC1Trial(
         turn.step = steps;
         const sentAt = clock();
         const resultOfAction = await c1.execute(action);
-        turn.actionLatencyMs = elapsedWholeMs(clock, sentAt);
+        turn.actionLatencyMs = elapsedWholeMs(sentAt);
         if (resultOfAction.verified !== undefined)
           deviations.push(`cua-action-${steps}-verified:${resultOfAction.verified}`);
         // The delivery mode is recorded for every action, because arm-003d
@@ -209,4 +206,15 @@ export async function runC1Trial(
         : []),
     ],
   };
+}
+
+// #751 additions, declared down here so the lines `docs/m1-scorecard.md` row 7 cites
+// (`STEP_BUDGET` at line 17, `step-budget-asymmetry` at line 63) do not move.
+
+/** One planner turn's timing (`StepLatency` in `./index.ts`). */
+type StepLatency = NonNullable<BaselineRow["stepLatency"]>[number];
+
+export interface PreparedC1 {
+  /** The clock for #751's per-step latencies. Default `performance.now`. */
+  clock?: () => number;
 }
