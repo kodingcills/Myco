@@ -60,7 +60,9 @@ function fakeHcu(outcomes: readonly CuaOutcome[] = []) {
 type Move =
   | { kind: "act"; action: Action }
   | { kind: "invalid"; action: { tool: string; arguments: unknown } }
-  | { kind: "claim" };
+  | { kind: "claim" }
+  /** Look again before acting: an extra screenshot (gate), a "screenshot" decision (hcu+shell). */
+  | { kind: "look" };
 
 const click = (x: number): Move => ({
   kind: "act",
@@ -75,6 +77,7 @@ const invalid = (args: unknown, tool = "click"): Move => ({
   action: { tool, arguments: args },
 });
 const claim: Move = { kind: "claim" };
+const look: Move = { kind: "look" };
 
 interface Trace {
   sent: Action[];
@@ -92,7 +95,15 @@ async function runShellArm(moves: readonly Move[], outcomes: readonly CuaOutcome
   const fake = fakeCalc({ cellRef: "C3", previousValue: "120", expected: "9733" });
   const prepared = { ...fake.prepared, connectGui: async () => hcu.gui };
   const planner = scripted(
-    moves.map((m): HcuShellDecision => (m.kind === "claim" ? "done" : (m.action as Action))),
+    moves.map(
+      (m): HcuShellDecision =>
+        m.kind === "claim"
+          ? "done"
+          : m.kind === "look"
+            ? // The planner cannot ask to look: a "screenshot" decision is not a pixel action.
+              ({ tool: "screenshot", arguments: {} } as Action)
+            : (m.action as Action),
+    ),
   );
   const row = await runHcuShellTrial(target, prepared, planner);
   const trace: Trace = {
@@ -132,18 +143,28 @@ const stops = (body: Record<string, unknown> | undefined) =>
     body.code === ACTUATOR_CODES.budget);
 
 /**
- * The gate arm: the real actuator, driven by an agent that plays the planner's turns. Each turn
- * it looks once (as the planner is shown one screenshot) and then makes its move; it stops when
- * a reply says the trial ended or the budget is spent, or when it answers.
+ * The gate arm: the real actuator, driven by an agent that plays the planner's turns. It looks
+ * once per step (as the planner is shown one screenshot per turn, and every `hcu+shell` turn
+ * that does not end the trial spends a step), so after a reply that spent nothing it moves on
+ * without looking again, and only the actuator's rules can stop it: it stops when a reply says
+ * the trial ended or the budget is spent, or when it answers. An actuator that let it go on
+ * after an invalid call would send its next move, which the `hcu+shell` loop never does.
  */
 async function runGateArm(moves: readonly Move[], outcomes: readonly CuaOutcome[]) {
   const hcu = fakeHcu(outcomes);
   const a = createActuator(async () => hcu.gui);
+  let lookedAtStep = -1;
   for (const move of moves) {
-    const look = await callTool(a, "screenshot");
-    if (!look.image) break;
+    if (a.spent() !== lookedAtStep) {
+      lookedAtStep = a.spent();
+      const look = await callTool(a, "screenshot");
+      if (!look.image) break;
+    }
     if (move.kind === "claim") break;
-    const r = await callTool(a, move.action.tool, move.action.arguments);
+    const r =
+      move.kind === "look"
+        ? await callTool(a, "screenshot")
+        : await callTool(a, move.action.tool, move.action.arguments);
     if (stops(r.body)) break;
   }
   const trace: Trace = {
@@ -204,6 +225,16 @@ const SCENARIOS: {
     // not listed; the actuator answers a JSON-RPC error), so the matrix uses a bad key chord.
     name: "rule 2: a key chord outside the grammar is invalid",
     moves: [invalid({ x: 1, y: 2, key: "ctrl s; rm" }, "press_key"), claim],
+    expected: { sentCount: 0, steps: 0, screenshots: 1, ended: true },
+  },
+  {
+    name: "rule 3: looking a second time before the next action ends the trial",
+    moves: [click(1), look, click(2), claim],
+    expected: { sentCount: 1, steps: 1, screenshots: 2, ended: true },
+  },
+  {
+    name: "rule 3: looking twice before the first action ends the trial",
+    moves: [look, click(1), claim],
     expected: { sentCount: 0, steps: 0, screenshots: 1, ended: true },
   },
   {
