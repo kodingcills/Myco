@@ -364,6 +364,14 @@ describe("#756 the launch refusal, the trial base, and what the check reads", ()
     ]);
   });
 
+  it("the actuator CLI records into its working directory (the trial directory the transport starts claude in)", () => {
+    const cli = readFileSync(join(ROOT, "scripts/myco-hcu.ts"), "utf8");
+    expect(cli).toContain("actionRecorder(join(process.cwd(), HCU_ACTION_LOG_FILE))");
+    // The transport's cwd for `claude` (and so for its MCP servers) is the trial directory.
+    const transport = readFileSync(join(ROOT, "src/pilot/claude-transport.ts"), "utf8");
+    expect(transport).toMatch(/cwd: ctx\.trialDir/);
+  });
+
   it("a failing recorder never changes the agent's codes-only reply", async () => {
     const actuator = createActuator(
       async () => ({ execute: async () => ({ outcome: "delivered" }) }) as never,
