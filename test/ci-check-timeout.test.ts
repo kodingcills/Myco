@@ -95,7 +95,8 @@ describe("required check jobs: names and timeouts (#747, #757)", () => {
     }
   });
 
-  it("no comment still claims 15 minutes covers macOS hangs or that #711 hit the limit three times", () => {
+  it("records the limit hits correctly (twice on #711, not three times) and no stale 25-minute macOS claim", () => {
+    expect(CI).toContain("(once on main, twice on #711)");
     expect(CI).not.toMatch(/three times on #711/);
     expect(CI).not.toMatch(/macOS gets\s*#?\s*25/);
   });

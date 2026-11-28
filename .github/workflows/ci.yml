@@ -235,8 +235,10 @@ jobs:
         run: pnpm build
 
   # #757 (step 2 of #747): the macOS work of `check`, split over two runners. On one
-  # macOS runner the whole job took 13.4 min on main (run 46108755963: `pnpm test` 12.5
-  # min, 2 vitest workers on 3 CPUs) and up to 17 min after #758 raised its limit to 25.
+  # macOS runner the job took 11-14 min on plain main by 2026-11-27 and hit the 15-min
+  # limit (once on main, twice on #711), so #758 raised it to 25; it then took 13.4 min
+  # on main (run 46108755963: `pnpm test` 12.5 min, 2 vitest workers on 3 CPUs) and up
+  # to 17 min.
   # Each shard runs every step of `check` above, unchanged, except the full-suite `Test`:
   # there vitest's `--shard N/2` gives each shard half of the same test files (a
   # partition: every file runs in exactly one shard), and the last shard also runs the

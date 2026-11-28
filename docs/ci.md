@@ -304,7 +304,7 @@ the one that counts.
 `check (ubuntu-latest)` and each macOS check shard have `timeout-minutes: 15`,
 `check (macos-latest)` (which only reads the shards' result) has 5, and
 `myco-agent tests` has 10. By 2026-11-27 the unsharded macOS `check` took 11-14 min on
-plain `main` and was cancelled at the 15-min limit; #747 step 1 (#758) raised it to 25
+plain `main` and was cancelled at the 15-min limit (once on `main`, twice on #711); #747 step 1 (#758) raised it to 25
 as a stopgap, and step 2 (#757) split it into shards, each back under the original 15.
 From 2026-11-23 to 11-25, macOS `myco-agent tests` took at most 0.9 min. A hang ends
 as "timed out" in the step that hung, not as an unexplained cancel. `viewer-perf` keeps
