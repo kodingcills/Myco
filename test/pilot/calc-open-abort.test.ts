@@ -10,8 +10,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { HarnessFault } from "../../src/pilot/runner.ts";
 import {
-  CalcOpenAborted,
   type CalcClient,
+  CalcOpenAborted,
   type GuestChannel,
   openInCalcOver,
   openInCalcVia,
