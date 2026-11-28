@@ -117,7 +117,8 @@ describe("PLANNER_DIFFERENCES names the trial snapshot from TRIAL_SNAPSHOT (#771
       "utf8",
     );
     expect(source.match(SNAPSHOT_NAME)).toBeNull();
-    expect(source).toContain("${TRIAL_SNAPSHOT}");
+    // The interpolation itself, spelled in two parts so this test is not a template string.
+    expect(source).toContain("$" + "{TRIAL_SNAPSHOT}");
   });
 });
 
