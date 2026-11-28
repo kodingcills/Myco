@@ -125,10 +125,22 @@ fault with a fixed, code-only message, never an agent outcome):
     interactive desktop through `MycoHCU` on the socket above (#734;
     `docs/benchmark/hcu-shell-runbook.md` §1 item 3). The SSH setup
     must work with the agent's allowlisted environment (`HOME`, `PATH`, ...; no
-    `SSH_AUTH_SOCK`). Mid-trial HCU loss (after the agent started) is still an agent outcome
-    (`delivered-stalled` / `ACTUATOR_UNAVAILABLE`); that is #743 (#733 N5;
-    Tier 2, out of scope here by the lead's 14:23Z ruling), which must land before any
-    measured Windows-path trial.
+    `SSH_AUTH_SOCK`). Since #750 the pre-agent probe's `ssh` gets exactly that environment
+    too (`hcuSshEnv`, `src/pilot/hcu-ssh-env.ts`, applied by `openHcuSession` for both the
+    probe and the actuator), so an SSH setup that needs the agent socket fails the probe: a
+    harness fault before the agent starts, never the agent's NOT DONE.
+  - **Mid-trial HCU loss is a harness fault (#743; #733 N5).** After the agent started, HCU
+    is lost when a connect fails, a screenshot fails, or 3 action deliveries in a row come
+    back `delivered-stalled` (`HCU_STALL_RUN_LIMIT`, fixed; the same rule as `hcu+shell`'s
+    loop, `src/baseline/hcu-shell/hcu-loss.ts`). The actuator then refuses every call with
+    `ACTUATOR_UNAVAILABLE` (codes only, no step spent) and writes `lost` to its session record
+    `hcu-actuator.json` in the trial directory (`src/pilot/hcu-actuator-record.ts`). After
+    `claude` exits, the live driver accepts the agent's outcome only if that record says
+    exactly `serving`; otherwise the attempt is a `transport-error` harness fault
+    (`VM_FAULT.hcuLost`, or `VM_FAULT.actuatorRecord` when there is no record), logged as
+    `hcu-loss: <cause>`. The attempt is kept, re-runs in place under the usual attempt and
+    abort rules, and its partial run is never captured or scored. An actuator restarted
+    within an attempt finds the record already there and counts as a loss (`restart`).
 
   No built-in tools
   (`--tools ""`: no shell, no host file), `--strict-mcp-config` with the trial's own `mcp.json`,
