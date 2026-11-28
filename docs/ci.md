@@ -17,6 +17,7 @@ nothing is skipped or fails for lack of one.
 | `ci.yml` | `secret scan (gitleaks)` | yes | yes |
 | `ci.yml` | `ci hygiene (workflows)` | yes | no |
 | `ci.yml` | `check (ubuntu-latest)`, `check (macos-latest)` | yes (every run except a draft's `affected` run) | yes |
+| `ci.yml` | `check shard 1/2 (macos-latest)`, `check shard 2/2 (macos-latest)` | yes (same condition as `check`); `check (macos-latest)` reports their result ([macOS check shards](#macos-check-shards)) | no, by name |
 | `ci.yml` | `check affected (ubuntu-latest)` | only a draft PR's `affected` run ([Draft PRs](#draft-prs-affected-mode)) | no, by design |
 | `ci.yml` | `myco-agent tests (ubuntu-latest)` | yes | yes |
 | `ci.yml` | `myco-agent tests (macos-latest)` | pushes to `main`; PRs that change `agent/` or `.github/` | no |
@@ -129,9 +130,9 @@ lists none runs the full suite. About 40 files; R5 for agent-written checks is m
 their time (`test/agent-checks/propose.test.ts` alone is about 150 s on ubuntu).
 
 **Required checks never hang.** The five required checks keep their names. Their jobs are
-never skipped at the job level, with one deliberate exception: `check` in a draft's
-`affected` run (below). A skipped matrix job reports as `check (${{ matrix.os }})`, not as
-`check (macos-latest)`, which leaves the required check unreported for that commit. In
+never skipped at the job level, with one deliberate exception: `check` and `check-macos` in
+a draft's `affected` run (below). A skipped matrix job reports as `check (${{ matrix.os }})`,
+not as `check (macos-latest)`, which leaves the required check unreported for that commit. In
 `affected` mode that is the point (the draft cannot merge on that run, and marking it ready
 starts a run that reports it); anywhere else it would leave the check pending forever.
 Each required job starts, reads the plan in its first step, and skips only its own later
@@ -260,8 +261,8 @@ From PR #642's run (45970632580), a typical run spent 19.5 min waiting for a mac
 for `myco-agent tests (macos-latest)` (17 s of tests), and that wait was the run's wall
 time. That job is not required. It now runs on every push to `main`, and on a PR only when
 the PR changes `agent/` or `.github/` (`agent_macos` in the plan), or the plan did not
-succeed. A PR therefore takes one macOS job (`check (macos-latest)`), or none while it is
-an `affected` draft. `viewer verdict budget (…)` was already off the PR path (pushes to
+succeed. A PR therefore takes two macOS jobs (the two `check` shards, below), or none
+while it is an `affected` draft. `viewer verdict budget (…)` was already off the PR path (pushes to
 `main` and the `perf` label), and its samples are in each `main` run's job summary and
 artifacts. A red non-required job on `main` does not block the R1 pilot launch gate,
 `scripts/ci-required-green.sh` (see `docs/benchmark/pilot-runbook.md`).
@@ -300,13 +301,43 @@ the one that counts.
 
 ## Job timeouts
 
-`check` has `timeout-minutes: 25` on macOS and 15 on ubuntu, and `myco-agent tests`
-has 10. macOS got 25 in #747: by 2026-11-27 its `check` took 11-14 min on plain
-`main` and was cancelled at the old 15-min limit. From 2026-11-23 to
-11-25, once a runner had the job, macOS `check` took at most 3.5 min (p50 1.8) and
-macOS `myco-agent tests` at most 0.9 min. A hang now ends as "timed out" in the
-step that hung, not as an unexplained cancel. `viewer-perf` keeps 20. A timeout
-counts from when a runner starts the job, so it never covers queue time.
+`check (ubuntu-latest)` and each macOS check shard have `timeout-minutes: 15`,
+`check (macos-latest)` (which only reads the shards' result) has 5, and
+`myco-agent tests` has 10. By 2026-11-27 the unsharded macOS `check` took 11-14 min on
+plain `main` and was cancelled at the 15-min limit; #747 step 1 (#758) raised it to 25
+as a stopgap, and step 2 (#757) split it into shards, each back under the original 15.
+From 2026-11-23 to 11-25, macOS `myco-agent tests` took at most 0.9 min. A hang ends
+as "timed out" in the step that hung, not as an unexplained cancel. `viewer-perf` keeps
+20. A timeout counts from when a runner starts the job, so it never covers queue time.
+
+## macOS check shards
+
+**Why.** On one macOS runner (3 CPUs, so 2 vitest workers) the whole `check` took 13.4 min
+on `main` (run 46108755963; `pnpm test` alone 12.5 min) and up to 17 min after #758, with
+the slowest test files no slower than on ubuntu. The time is the suite's size over two
+workers, not a few slow macOS tests, so #757 splits the work instead of moving suites off
+macOS. No test leaves macOS.
+
+**How.** `check-macos-shard` (`check shard 1/2 (macos-latest)`, `check shard 2/2
+(macos-latest)`) runs every step of `check`, unchanged, except the full-suite `Test`: there
+`vitest run --shard k/2` gives each shard half of the same test files (a partition: each
+file runs in exactly one shard), and the last shard also runs the rest of `pnpm test` (the
+forked s0 launcher test and `pnpm schema-validate`). Narrow modes run their small sets in
+full on both shards. `check-macos` reports the required `check (macos-latest)` on an ubuntu
+runner: it passes only when `needs.check-macos-shard.result` is exactly `success`, which
+GitHub sets only when every shard succeeded, so a failed, cancelled, timed-out or skipped
+shard fails it. It is a matrix job with the same condition as `check`, so in a draft's
+`affected` run it is skipped under the unexpanded name and the required name stays
+unreported.
+
+**Pinned by** `test/ci-check-timeout.test.ts` (names, matrices, timeouts, the shard count)
+and `test/ci-hygiene/test_ci_plan.py` (the shards' steps equal `check`'s; the `Test` step,
+run with a stub `pnpm` for each shard, adds up to exactly `pnpm test`; the report fails on
+every result but `success`).
+
+**Cost.** A PR now takes two macOS runners instead of one, so it is exposed twice to a
+no-runner cancellation (below). Re-run the cancelled shard; `check (macos-latest)` re-runs
+with it.
 
 ## macOS runner cancellations (TIF-256)
 
