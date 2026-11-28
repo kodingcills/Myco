@@ -2589,3 +2589,26 @@ describe("#734: the R1 step opens the seeded document in Calc before the agent s
     expect(t).toBeGreaterThanOrEqual(2_000);
   });
 });
+
+describe("#770: the R1 launch resets onto the plan's snapshot and records it on every row", () => {
+  it("every reset is named the config's trialSnapshot, and every decided row records it", async () => {
+    const vm = fakeVm();
+    const claude = fakeClaude(
+      () => ({ stdout: resultJson("Edited.\nDONE") }),
+      (call) => {
+        const key = call.options.cwd?.toString().split("/").pop() as string;
+        const task = PUBLISHED.find((t) => key.includes(t.taskId));
+        if (task !== undefined) vm.guest.set(guestDoc(key), Buffer.from(scriptedDocument(task)));
+      },
+    );
+    const out = tmp();
+    // Not the script's default: the launch must pass the plan's value, not a constant.
+    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v7" };
+    const r = await launchR1Live(r1Opts(cfg, out), deps(vm, claude));
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(vm.resetSnapshots).toEqual(["trial-base-v7", "trial-base-v7"]);
+    const ends = ledgerEnds(out);
+    expect(ends.map((e) => e.outcome)).toEqual(["decided", "decided"]);
+    expect(ends.map((e) => e.armRow?.trialSnapshot)).toEqual(["trial-base-v7", "trial-base-v7"]);
+  });
+});

@@ -526,6 +526,58 @@ export function resetTrialVmArgs(repoRoot: string, snapshot: string): string[] {
   return [join(repoRoot, "scripts", "reset-trial-vm.sh"), checkTrialSnapshot(snapshot)];
 }
 
+/**
+ * The real backend's reset: `bash reset-trial-vm.sh <snapshot>` (`resetTrialVmArgs`), the
+ * script's stderr echoed and parsed for the boot class. Exported so a test drives it through
+ * a fake `spawn`.
+ */
+export function runReset(o: {
+  readonly repoRoot: string;
+  readonly snapshot: string;
+  readonly spawn: SpawnFn;
+  /** Inherit FD 9 (the `scripts/vm-session.sh` lock) into the reset, so it accepts the lock. */
+  readonly inheritLockFd: boolean;
+  readonly env: NodeJS.ProcessEnv;
+}): Promise<{ readonly bootClass: BootClass | null }> {
+  return new Promise((resolve, reject) => {
+    // stdio[9] = 9 passes the session's lock descriptor through; nothing else is inherited.
+    const stdio = o.inheritLockFd
+      ? ([
+          "ignore",
+          "inherit",
+          "pipe",
+          "ignore",
+          "ignore",
+          "ignore",
+          "ignore",
+          "ignore",
+          "ignore",
+          9,
+        ] as const)
+      : (["ignore", "inherit", "pipe"] as const);
+    let child: ChildProcess;
+    try {
+      child = o.spawn("bash", resetTrialVmArgs(o.repoRoot, o.snapshot), {
+        stdio: [...stdio],
+        env: o.env,
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let stderr = "";
+    child.stderr?.on("data", (d: Buffer) => {
+      stderr += d.toString("utf8");
+      process.stderr.write(d);
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) reject(new Error(`reset-trial-vm.sh exited ${String(code)}`));
+      else resolve({ bootClass: parseBootClass(stderr) });
+    });
+  });
+}
+
 export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
   // A test must never reach the VM (brief: fakes only). Refused, not skipped.
   if (process.env.VITEST !== undefined)
@@ -542,45 +594,14 @@ export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
         ...(opts.deployTimeoutMs === undefined ? {} : { timeoutMs: opts.deployTimeoutMs }),
       });
     },
-    reset(snapshot) {
-      return new Promise((resolve, reject) => {
-        // stdio[9] = 9 passes the session's lock descriptor through; nothing else is inherited.
-        const stdio = opts.inheritLockFd
-          ? ([
-              "ignore",
-              "inherit",
-              "pipe",
-              "ignore",
-              "ignore",
-              "ignore",
-              "ignore",
-              "ignore",
-              "ignore",
-              9,
-            ] as const)
-          : (["ignore", "inherit", "pipe"] as const);
-        let child: ChildProcess;
-        try {
-          child = spawn("bash", resetTrialVmArgs(opts.repoRoot, snapshot), {
-            stdio: [...stdio],
-            env: process.env,
-          });
-        } catch (error) {
-          reject(error);
-          return;
-        }
-        let stderr = "";
-        child.stderr?.on("data", (d: Buffer) => {
-          stderr += d.toString("utf8");
-          process.stderr.write(d);
-        });
-        child.on("error", reject);
-        child.on("close", (code) => {
-          if (code !== 0) reject(new Error(`reset-trial-vm.sh exited ${String(code)}`));
-          else resolve({ bootClass: parseBootClass(stderr) });
-        });
-      });
-    },
+    reset: (snapshot) =>
+      runReset({
+        repoRoot: opts.repoRoot,
+        snapshot,
+        spawn,
+        inheritLockFd: opts.inheritLockFd,
+        env: process.env,
+      }),
     probeHcu: (log) => realHcuProbe(spawn, homedir(), log),
     async open() {
       // The file the deploy just wrote (`agentTokenFile`), read at the point of use.
