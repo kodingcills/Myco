@@ -70,7 +70,7 @@ M = [
     ("corpus: out-of-scope cases marked", T, "inScope: s.outOfScopeReason === undefined,", "inScope: true,"),
     ("mutation log: status parsed", P, "rows.push({ label, file, status: status.trim() });", 'rows.push({ label, file, status: "killed" });'),
     # Round 2 (verdict B1, B2, N1, N2, N4 and the surviving V6/V10).
-    ("B1: a pending lead ruling keeps 'not shown'", A, '  if (frozen.leadRulingPending.length > 0) reasons.add("LEAD_RULING_PENDING");\n', ""),
+    ("B1: a pending lead ruling keeps 'not shown'", A, '  if (guard.pending.length > 0) reasons.add("LEAD_RULING_PENDING");\n', ""),
     ("B1: analysis requires the frozen pending list", A, 'refuseUnless(isStrArr(frozen.leadRulingPending), "PREREG_SCHEMA");', "void 0;"),
     ("B1: loader requires the pending list", P, '  if (!Array.isArray(pending) || !pending.every((x) => typeof x === "string"))\n    refuse("PREREG_SCHEMA");\n', ""),
     ("B1: loader requires the lead-rulings list", P, '  if (!Array.isArray(p.leadRulings)) refuse("PREREG_SCHEMA");\n', ""),

@@ -12,14 +12,35 @@
  * While the pre-registration lists any pending lead ruling, the verdict is "not shown" with
  * LEAD_RULING_PENDING (exit 1), whatever the data says.
  *
+ * The pre-registration committed at HEAD must be the one loaded (`git show`; the shared
+ * capability-analysis guard, #652), else the run is refused `PREREG_NOT_COMMITTED`.
+ *
  * Exit codes: 0 "property holds"; 1 "not shown"; 2 refused (the input or the tree does not
  * match the frozen pre-registration; the code is printed, nothing is analysed); 64 usage.
  * Offline: no model, no VM, no network. The report is never evidence (simulated rows).
  */
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { analyzeSV1, SV1RefusalError } from "../src/schedule/conformance/analysis.ts";
-import { loadSV1Prereg, parseMutationLog } from "../src/schedule/conformance/prereg.ts";
+import {
+  loadSV1Prereg,
+  PREREG_PATH,
+  parseMutationLog,
+  preregSha256,
+  type SV1PreregFile,
+} from "../src/schedule/conformance/prereg.ts";
+
+/** The s-v1 pre-registration hash as committed at HEAD (`git show`), or null (#652 rule 3). */
+function committedPreregSha256(root: string): string | null {
+  const r = spawnSync("git", ["show", `HEAD:${PREREG_PATH}`], { cwd: root, encoding: "utf8" });
+  if (r.status !== 0) return null;
+  try {
+    return preregSha256((JSON.parse(r.stdout) as SV1PreregFile).preregistration);
+  } catch {
+    return null;
+  }
+}
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(name);
@@ -51,7 +72,13 @@ try {
     throw new SV1RefusalError("MUTATION_LOG_UNREADABLE");
   }
   const mutation = parseMutationLog(log, loaded.frozen.mutationScriptSha256);
-  const report = analyzeSV1(loaded.frozen, loaded.corpus, results, mutation);
+  const report = analyzeSV1(
+    loaded.frozen,
+    loaded.corpus,
+    results,
+    mutation,
+    committedPreregSha256(root),
+  );
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   process.exitCode = report.verdict === "property holds" ? 0 : 1;
 } catch (e) {
