@@ -64,7 +64,8 @@ fault with a fixed, code-only message, never an agent outcome):
     (`HCU_GUEST_COMMAND`, `src/pilot/hcu-actuator.ts`; it is in the reviewed config and the
     plan hash). The actions are C1's
     pixel actions, sent through the arm's own HCU client one action per call. The budget is
-    30 actions per trial, the arm's `STEP_BUDGET`; a screenshot spends none. The tools take
+    30 actions per trial, the arm's `STEP_BUDGET`; a screenshot spends none, but the agent gets
+    one per step (see the loop policy below). The tools take
     no path, task or run, and the agent gets codes back, never HCU's text. Before #732 the
     agent had only the gate check and could not open, edit or save the document. All 5
     trials of `r1-pilot-20261127b` ended gate-refuted, NOT DONE, and none of them is
@@ -100,25 +101,35 @@ fault with a fixed, code-only message, never an agent outcome):
     usual rules: a second identical fault in a row stops the run (exit 6). It is never the
     agent's NOT DONE. Code: `VmTrialStep.prepare` (`src/pilot/vm-capture.ts`) and
     `probeHcuDesktop` (`src/pilot/hcu-ssh.ts`).
-  - **Recorded loop-policy asymmetries with `hcu+shell` (#733 N1; behaviour unchanged by
-    lead ruling 2026-11-27T14:23Z on #733; alignment is #742).** Budget, vocabulary, HCU client and HCU executable match. These differ:
-    1. `routing-refused`: the `hcu+shell` loop ends the trial on it
-       (`src/baseline/hcu-shell/trial.ts`); the actuator returns it as a code and the agent
-       may go on.
-    2. Malformed actions: the `hcu+shell` loop ends the trial on an invalid action; the
-       actuator refuses it with `INVALID_ACTION`, spends nothing, and the agent may retry
-       without limit.
-    3. Screenshots: the `hcu+shell` planner gets one screenshot per step; the agent may take
-       screenshots on demand, without limit, and they spend no action.
-    4. Gate calls spend no action, where `hcu+shell`'s shell calls spend steps. The gate's
-       mid-run answer is always `uncertain` (STATE_MISSING), so it gives no information.
-    5. The HCU command: the actuator uses the attach form; the `hcu+shell` arm's default
-       (`DEFAULT_HCU_GUEST_COMMAND`) is still the bare form, and its runbook asks for a relay
-       passed with `--hcu-command`. For parity an `hcu+shell` R2 run should pass this same
-       attach command; the lead's GO names it.
-    Together these make the gate arm somewhat more lenient. The lead's 14:23Z ruling on #733:
-    record each difference here and do not change the behaviour in #733. Aligning the two is
-    #742 (Tier 2), which must merge before any measured Windows-path trial.
+  - **Loop policy: aligned with `hcu+shell` (#742; was recorded as asymmetries under lead
+    ruling 2026-11-27T14:23Z on #733, N1).** Both arms follow ONE rule set,
+    `HCU_LOOP_POLICY` in `src/baseline/hcu-shell/loop-policy.ts`, which the `hcu+shell` loop
+    (`src/baseline/hcu-shell/trial.ts`) and the actuator (`src/pilot/hcu-actuator.ts`) both
+    import. It is the `hcu+shell` loop's own termination rule (the stricter one), not a new
+    step cost, and it is in the reviewed config (`actuatorLoopPolicy`), so it is in the plan
+    hash below:
+    1. `routing-refused`: the action spends its step and **ends the trial**.
+    2. Malformed or invalid actions (bad arguments on any actuator tool): never sent, spend
+       nothing, and **end the trial** (`INVALID_ACTION`). No retry.
+    3. Screenshots: **one per step**, one before the first action and one after each sent
+       action that did not end the trial; an unused one is not saved up, and there is none
+       once the 30 actions are spent. In `hcu+shell` the planner is shown exactly that
+       screenshot; the agent here asks for it, and a second one before the next action
+       **ends the trial** (`SCREENSHOT_LIMIT`), as asking for a screenshot is an invalid
+       decision in `hcu+shell`.
+    After the trial ended every actuator call returns `TRIAL_ENDED` and nothing reaches HCU;
+    the agent can only give its final answer (as after the 30th action), which the harness's
+    post-stop check grades on the same captured document. Budget, vocabulary, HCU client and
+    HCU executable match too. `test/pilot/hcu-loop-policy-parity.test.ts` drives both arms' code
+    through the same scenarios on fakes and fails if either drifts from the policy.
+    **The only remaining difference is the tool set itself:** the gate arm's agent has
+    Myco's gate tool, where `hcu+shell`'s has the read-only shell. A shell call spends a step;
+    a gate call spends none, and the gate's mid-run answer is always `uncertain`
+    (STATE_MISSING), so it gives no information.
+    Launch parity (not a loop rule): the actuator uses the HCU attach form; the `hcu+shell`
+    arm's default (`DEFAULT_HCU_GUEST_COMMAND`) is still the bare form and its runbook passes
+    a command with `--hcu-command`, so an `hcu+shell` R2 run must pass this same attach
+    command; the lead's GO names it.
   - **The gate: `myco-gate`**, bound to the trial's one task and run, with one tool,
     `mcp__myco-gate__myco_gate_check`. It is unchanged.
   - **Live preconditions (not yet met).** HCU must be in the trial base, serving the
@@ -364,15 +375,17 @@ npx tsx scripts/benchmark-check.ts --arm runs/r1-pilot-dry-export/arm.jsonl \
 
 # Real launch (lead-approved). Needs the flag AND the configSha256 `plan` printed, under the
 # VM session lock. It prints the plan, then starts real trials or refuses with every reason.
-# The plan hash at the default pacing, since #732 added the action tools and #733 round 2
-# moved HCU to the attach form, and its addendum moved the attach socket to the trial base's
+# The plan hash at the default pacing, since #732 added the action tools, #733 round 2
+# moved HCU to the attach form, its addendum moved the attach socket to the trial base's, and
+# #742 put the actuator's loop policy (actuatorLoopPolicy) in the config
 # (pinned by test/pilot/config.test.ts):
-#   configSha256 9238160613410c3beb9f0864af596cf519a8b109de09107458f143e934c50882
+#   configSha256 06ead7e5d50c1c32e1719a4cec10211dc9579254809fe8b7310e2f4d9f0e14b6
 # It was 8d774329... before #732, then b9b69348... with the bare session-0 HCU command, then
-# 2127d5b1... with the C:\myco\run socket (stage 0 planSha256 251b7a9f... then). A run
+# 2127d5b1... with the C:\myco\run socket (stage 0 planSha256 251b7a9f... then), then
+# 92381606... before #742 (stage 0 planSha256 e044098d... then). A run
 # directory started under an older plan cannot be resumed under the new one, so start a fresh
 # --out. The A/B arms' hashes change too: stage 0's
-# planSha256 is now e044098d58c460a18fcff5cba6b7c8c8000d1a37694bf12688ad70943ab91803.
+# planSha256 is now 74d7a478266f2bbc64bdc260c847fb98e9aa1d4ab5e85e14de3eb900feb70d53.
 scripts/vm-session.sh -- node --import tsx scripts/m2-r1-pilot.ts launch --out runs/r1-pilot \
   --launch-real-trials --plan-sha256 <configSha256 from plan>
 

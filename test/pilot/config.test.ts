@@ -107,31 +107,37 @@ describe("pilot config (track E)", () => {
     ]);
   });
 
-  it("#732: the new plan hashes (R1 and A/B stage 0) are the ones the runbook states", () => {
+  it("#742: the re-pinned plan hashes (R1 and A/B stage 0) are the ones the runbook states", () => {
     const r1 = configSha256(config());
     const ab0 = abPlanSha256(loadPrereg(ROOT), 0, PUBLISHED);
-    expect(r1).toBe("9238160613410c3beb9f0864af596cf519a8b109de09107458f143e934c50882");
-    expect(ab0).toBe("e044098d58c460a18fcff5cba6b7c8c8000d1a37694bf12688ad70943ab91803");
+    expect(r1).toBe("06ead7e5d50c1c32e1719a4cec10211dc9579254809fe8b7310e2f4d9f0e14b6");
+    expect(ab0).toBe("74d7a478266f2bbc64bdc260c847fb98e9aa1d4ab5e85e14de3eb900feb70d53");
     const runbook = readFileSync(join(ROOT, "docs/benchmark/pilot-runbook.md"), "utf8");
     expect(runbook).toContain(`configSha256 ${r1}`);
     expect(runbook).toContain(`planSha256 is now ${ab0}`);
   });
 
-  it("#733 N1/N5: the runbook records the loop-policy asymmetries under the 14:23Z ruling, with #742 and #743", () => {
+  it("#742: the runbook states the aligned loop policy, and the tool set as the only remaining difference", () => {
     const runbook = readFileSync(join(ROOT, "docs/benchmark/pilot-runbook.md"), "utf8");
-    const start = runbook.indexOf("**Recorded loop-policy asymmetries with `hcu+shell`");
+    // The old "recorded asymmetries" section is gone: nothing says the agent may go on or retry.
+    expect(runbook).not.toContain("**Recorded loop-policy asymmetries with `hcu+shell`");
+    expect(runbook).not.toMatch(/may retry\s+without limit/);
+    expect(runbook).not.toMatch(/screenshots on demand,\s+without limit/);
+    const start = runbook.indexOf("**Loop policy: aligned with `hcu+shell` (#742");
     expect(start).toBeGreaterThan(-1);
     const section = runbook.slice(start, runbook.indexOf("**The gate: `myco-gate`**", start));
-    expect(section).toContain("lead ruling 2026-11-27T14:23Z");
-    expect(section).toContain("#742");
     for (const item of [
-      "`routing-refused`",
-      "Malformed actions",
-      "Screenshots",
-      "Gate calls",
-      "The HCU command",
+      "`HCU_LOOP_POLICY`",
+      "`routing-refused`: the action spends its step and **ends the trial**",
+      "spend\n       nothing, and **end the trial** (`INVALID_ACTION`)",
+      "**one per step**",
+      "`SCREENSHOT_LIMIT`",
+      "`TRIAL_ENDED`",
+      "`actuatorLoopPolicy`",
+      "test/pilot/hcu-loop-policy-parity.test.ts",
+      "**The only remaining difference is the tool set itself:**",
     ])
-      expect(section).toContain(item);
+      expect(section, item).toContain(item);
     expect(runbook).toMatch(/Mid-trial HCU loss[\s\S]{0,200}#743/);
   });
 

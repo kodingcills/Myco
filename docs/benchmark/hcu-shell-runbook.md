@@ -241,6 +241,12 @@ approves them by naming the plan hash.
   not offered, so the arm stays the C1 pixel arm plus a shell. The library's other recorded
   asymmetries (read-only structured shell, three-result shell memory) are listed in
   `docs/research/m2-hcu-shell-arm.md`.
+- The desktop loop policy is NOT a difference (#742): this loop and the gate arm's `myco-hcu`
+  actuator share `HCU_LOOP_POLICY` (`src/baseline/hcu-shell/loop-policy.ts`). A
+  `routing-refused` action spends its step and ends the trial; an invalid action spends
+  nothing and ends the trial; one screenshot per step, none after the 30th step or the end.
+  `test/pilot/hcu-loop-policy-parity.test.ts` fails if either arm drifts. The tool set above is the
+  only difference in what the agent can do.
 
 **Other remaining differences, and why they remain:**
 

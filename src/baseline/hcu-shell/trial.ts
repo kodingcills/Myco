@@ -53,6 +53,7 @@ import {
   OUTPUT_CEILING,
   type ShellObservation,
 } from "./decision.ts";
+import { outcomeEndsTrial, screenshotAllowed } from "./loop-policy.ts";
 import {
   boundOutput,
   checkResolvedAccesses,
@@ -219,7 +220,17 @@ export async function runHcuShellTrial(
   if (driverReady(prepared.driver)) {
     try {
       const gui = await prepared.connectGui();
-      while (steps < STEP_BUDGET) {
+      // #742: one screenshot per step (`./loop-policy.ts`, shared with the gate arm's
+      // actuator): one before each planner decision, none once the budget is spent.
+      // Every turn below either spends a step or leaves the loop, so each turn starts unviewed.
+      while (
+        screenshotAllowed({
+          spent: steps,
+          viewedThisStep: false,
+          ended: false,
+          budget: STEP_BUDGET,
+        })
+      ) {
         const result = await planner.act({
           instruction,
           screenshot: await gui.screenshot(),
@@ -314,6 +325,8 @@ export async function runHcuShellTrial(
         try {
           action = pixelAction(decision);
         } catch {
+          // #742 rule 2 (shared with the gate arm): an invalid action is never sent, spends
+          // no step and ends the trial.
           steps--;
           deviations.push("planner-invalid-action");
           break;
@@ -328,7 +341,8 @@ export async function runHcuShellTrial(
           escalated: delivered.escalated,
           outcome: delivered.outcome,
         });
-        if (delivered.outcome === "routing-refused") {
+        // #742 rule 1 (shared with the gate arm): a refused action spent its step; the trial ends.
+        if (outcomeEndsTrial(delivered.outcome)) {
           deviations.push("hcu-action-refused");
           break;
         }

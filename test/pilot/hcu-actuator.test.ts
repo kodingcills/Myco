@@ -287,24 +287,20 @@ describe("#732: actuator parity with the hcu+shell arm", () => {
   });
 
   it("spends at most ACTION_BUDGET actions, then refuses every action with a code", async () => {
-    const { gui, executed } = fakeGui();
+    const { gui, executed, shots } = fakeGui();
     const a = createActuator(async () => gui);
     for (let i = 0; i < ACTION_BUDGET; i++) await call(a, "click", { x: i, y: i });
     const over = await call(a, "click", { x: 1, y: 1 });
     expect(resultBody(over)).toEqual({ code: ACTUATOR_CODES.budget });
     expect((over.result as { isError: boolean }).isError).toBe(true);
     expect(executed).toHaveLength(ACTION_BUDGET);
-    // A screenshot spends no action and still works.
-    const shot = await call(a, "screenshot");
-    expect((shot.result as { content: unknown[] }).content).toEqual([
-      { type: "image", data: SHOT.data, mimeType: SHOT.mimeType },
-    ]);
+    // #742 rule 3: no screenshot after the last step (hcu+shell's loop stops asking at 30).
+    expect(resultBody(await call(a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.budget });
+    expect(shots()).toBe(0);
     expect(a.spent()).toBe(ACTION_BUDGET);
   });
 
-  it("refuses a malformed action before sending it, without spending the budget", async () => {
-    const { gui, executed } = fakeGui();
-    const a = createActuator(async () => gui);
+  it("#742 rule 2: a malformed call is never sent, spends nothing, and ends the trial", async () => {
     for (const [name, args] of [
       ["click", { x: -1, y: 2 }],
       ["click", { x: 1, y: 2, extra: true }],
@@ -313,11 +309,20 @@ describe("#732: actuator parity with the hcu+shell arm", () => {
       ["press_key", { key: "enter" }],
       ["screenshot", { path: "C:\\myco" }],
     ] as const) {
+      const { gui, executed, shots } = fakeGui();
+      const a = createActuator(async () => gui);
       const r = await call(a, name, args);
-      expect(resultBody(r)).toEqual({ code: ACTUATOR_CODES.invalid });
+      expect(resultBody(r), name).toEqual({ code: ACTUATOR_CODES.invalid, trialEnded: true });
+      expect(a.ended()).toBe(true);
+      // No retry: every later call, valid or not, is refused and reaches nothing.
+      expect(resultBody(await call(a, "click", { x: 1, y: 1 }))).toEqual({
+        code: ACTUATOR_CODES.ended,
+      });
+      expect(resultBody(await call(a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.ended });
+      expect(executed).toEqual([]);
+      expect(shots()).toBe(0);
+      expect(a.spent()).toBe(0);
     }
-    expect(executed).toEqual([]);
-    expect(a.spent()).toBe(0);
   });
 
   it("codes only: an unreachable HCU or a failed send never leaks HCU text", async () => {

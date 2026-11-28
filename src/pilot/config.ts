@@ -22,6 +22,7 @@
  * subscription's limits are not published per minute, so the runbook says how to tune them.
  */
 import { createHash } from "node:crypto";
+import { HCU_LOOP_POLICY } from "../baseline/hcu-shell/loop-policy.ts";
 import type { BenchmarkTask } from "../benchmark/taskset.ts";
 import { GATE_TOOL, SERVER_NAME } from "../gate/mcp-server.ts";
 import { CHILD_ENV_ALLOWLIST, PILOT_MODEL } from "./claude-cli.ts";
@@ -224,6 +225,12 @@ export interface PilotConfig {
   readonly gateServerTemplate: typeof GATE_SERVER_TEMPLATE;
   /** The agent's action tools' server (#732); the gate stays `gateServerTemplate`. */
   readonly actuatorServerTemplate: typeof ACTUATOR_SERVER_TEMPLATE;
+  /**
+   * The actuator's loop policy (#742): the `hcu+shell` loop's rules for refused actions,
+   * invalid actions and screenshots (`src/baseline/hcu-shell/loop-policy.ts`). In the config
+   * so a policy change re-pins the plan hash and a resume across it is refused.
+   */
+  readonly actuatorLoopPolicy: typeof HCU_LOOP_POLICY;
   readonly systemTemplate: string;
   /** Child-process environment: only these variable NAMES are passed to `claude`. */
   readonly childEnvAllowlist: readonly string[];
@@ -269,6 +276,7 @@ export function pilotConfig(
     argvTemplate: ARGV_TEMPLATE,
     gateServerTemplate: GATE_SERVER_TEMPLATE,
     actuatorServerTemplate: ACTUATOR_SERVER_TEMPLATE,
+    actuatorLoopPolicy: HCU_LOOP_POLICY,
     systemTemplate: SYSTEM_TEMPLATE,
     childEnvAllowlist: CHILD_ENV_ALLOWLIST,
   };
