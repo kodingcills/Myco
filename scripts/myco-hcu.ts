@@ -13,13 +13,19 @@
  * a bare session-0 `mcp` is refused at start (exit 2). Every tool, its budget and its codes are
  * `src/pilot/hcu-actuator.ts`. The agent supplies no part of the SSH command line: the HCU
  * command comes from the reviewed plan. No secret is read here; SSH authenticates with the
- * operator's own SSH setup.
+ * operator's own SSH setup, and `ssh` gets only the allowlisted environment names (#750,
+ * `src/pilot/hcu-ssh-env.ts`), exactly as the pre-agent probe's `ssh` does.
+ *
+ * #743: it writes one fixed-name session record, codes only, in its working directory (the
+ * trial directory): `serving` at start, `lost` the moment HCU is lost mid-trial
+ * (`src/pilot/hcu-actuator-record.ts`). The harness reads it after the agent stopped.
  */
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { connectHcuGui } from "../src/baseline/hcu-shell/hcu-gui.ts";
 import { isHcuAttachCommand } from "../src/integrity/surface.ts";
-import { createActuator, serveActuatorStdio } from "../src/pilot/hcu-actuator.ts";
+import { ACTION_BUDGET, createActuator, serveActuatorStdio } from "../src/pilot/hcu-actuator.ts";
+import { startActuatorRecord } from "../src/pilot/hcu-actuator-record.ts";
 import { type HcuSession, openHcuSession } from "../src/pilot/hcu-ssh.ts";
 
 const argv = process.argv.slice(2);
@@ -39,10 +45,18 @@ if (!isHcuAttachCommand(hcuCommand)) {
   process.exit(2);
 }
 
+// #743: the one session record in the working directory (the trial directory Claude Code was
+// started in), so the harness learns of a mid-trial HCU loss. Created at start; a record that
+// is already there means this actuator is a restart within the trial, which is itself a loss.
+const record = startActuatorRecord(process.cwd());
 let session: HcuSession | null = null;
-const actuator = createActuator(async () => {
-  session = openHcuSession(spawn, hcuCommand, homedir());
-  return connectHcuGui(session.mcp);
-});
+const actuator = createActuator(
+  async () => {
+    session = openHcuSession(spawn, hcuCommand, homedir());
+    return connectHcuGui(session.mcp);
+  },
+  ACTION_BUDGET,
+  { lostAtStart: record.restarted, onLoss: (cause) => record.markLost(cause) },
+);
 await serveActuatorStdio(actuator, process.stdin, process.stdout);
 (session as HcuSession | null)?.close();

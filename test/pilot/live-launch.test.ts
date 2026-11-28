@@ -26,6 +26,7 @@ import {
   HCU_WARMUP_SPACING_MS,
   probeHcuDesktop,
 } from "../../src/pilot/hcu-ssh.ts";
+import { startActuatorRecord } from "../../src/pilot/hcu-actuator-record.ts";
 import { trialLaunchPlan } from "../../src/pilot/launch.ts";
 import {
   AttemptLedger,
@@ -221,6 +222,11 @@ const resultJson = (text: string, extra: Record<string, unknown> = {}) =>
 /**
  * A fake `claude`: replays `output(n)` (stdout, stderr, exit code) for the n-th spawn, after
  * running `during` (what the "agent" does while it runs, e.g. edit the guest document).
+ *
+ * #743: a real `claude` starts the plan's `myco-hcu` actuator in its working directory (the
+ * trial directory), and the actuator creates its session record there at start
+ * (`startActuatorRecord`, as `scripts/myco-hcu.ts` does). The fake does the same, before
+ * `during`, so `during` can play a mid-trial HCU loss through the record.
  */
 function fakeClaude(
   output: (n: number) => { stdout: string; stderr?: string; code?: number },
@@ -232,6 +238,7 @@ function fakeClaude(
     calls.push(call);
     const n = calls.length;
     if (command !== "claude") throw new Error(`unexpected command ${command}`);
+    startActuatorRecord(String(options.cwd));
     during?.(call, n);
     const child = new EventEmitter() as ChildProcess & EventEmitter;
     const out = new PassThrough();

@@ -16,7 +16,9 @@
  *    one trial; every mid-run call stays `uncertain` (the capture happens after the stop);
  *  - every failure of the VM step (reset, deploy, channel, seed, the pre-agent HCU check, read-back) is a `HarnessFault` with a
  *    fixed, code-only message, never an agent outcome. The read-back never substitutes bytes:
- *    an unreadable document is a fault, not an empty document.
+ *    an unreadable document is a fault, not an empty document;
+ *  - HCU lost AFTER the agent started (#743, `assertHcuHeld`) is the same kind of fault,
+ *    raised after the agent stopped and before the capture, so the partial run is never scored.
  *
  * The reset's boot class (#546's cold-boot guard: `reset-trial-vm: boot class=<cold|fast>`) is
  * reported on the agent report as `resetBootClass`, so the corrections A/B's sticky boot-class
@@ -35,7 +37,9 @@ import { resolveRunLiveToken } from "../integration/run-live-token.ts";
 import type { CaptureInput } from "../integrity/vault.ts";
 import { AgentClient, SshTunnel } from "../win/agent-client.ts";
 import { type ClaudeDriverOptions, claudeDriver, type SpawnFn } from "./claude-transport.ts";
+import type { TokenUsage } from "./cost.ts";
 import { HCU_GUEST_COMMAND } from "./hcu-actuator.ts";
+import { readActuatorRecord } from "./hcu-actuator-record.ts";
 import { HCU_PROBE_TIMEOUT_MS, type HcuSpawn, openHcuSession, probeHcuDesktop } from "./hcu-ssh.ts";
 import {
   type AgentReport,
@@ -153,7 +157,37 @@ export const VM_FAULT = {
   read: "the persisted document could not be read back from the guest",
   hcu: "hcu-unreachable: HCU produced no screenshot of the interactive desktop before the agent",
   hcuTimeout: "the trial deadline passed before the HCU check",
+  hcuLost: "hcu-lost: HCU was lost after the agent started",
+  actuatorRecord: "hcu-lost: the actuator left no session record in the trial directory",
 } as const;
+
+/** The harness-log line for a mid-trial HCU loss (#743). Codes only. */
+export const HCU_LOSS_LOG = (cause: string) => `hcu-loss: ${cause}`;
+
+/**
+ * #743: after the agent stopped, and before anything is captured or scored, the actuator's
+ * session record (`./hcu-actuator-record.ts`) must say exactly `serving`. HCU lost mid-trial
+ * (a failed connect or screenshot, or `HCU_STALL_RUN_LIMIT` stalled deliveries in a row, or an
+ * actuator restart) is a HARNESS fault, `transport-error` with a fixed code-only message, the
+ * same mechanism as the pre-agent check: the attempt is kept and re-runs in place under the
+ * runner's attempt and abort rules, and the agent's claim is never scored. A missing record is
+ * the same fault (fail closed: loss could not have been reported). The agent's token usage is
+ * kept on the fault for cost accounting.
+ */
+export function assertHcuHeld(
+  trialDir: string,
+  usage: TokenUsage | null,
+  log: (line: string) => void,
+): void {
+  const record = readActuatorRecord(trialDir);
+  if (record.state === "serving") return;
+  log(HCU_LOSS_LOG(record.state === "missing" ? "no-record" : record.cause));
+  throw new HarnessFault(
+    "transport-error",
+    record.state === "missing" ? VM_FAULT.actuatorRecord : VM_FAULT.hcuLost,
+    usage,
+  );
+}
 
 /** One attempt's VM step: `prepare` before the agent, `capture` after it stopped. */
 export class VmTrialStep {
@@ -285,7 +319,8 @@ export class VmTrialStep {
 
 /**
  * The live driver: `claudeDriver` (subscription only; API-key paths refused) with the VM step
- * around it. Per attempt: reset, deploy, open, seed, the pre-agent HCU check, run the agent, then capture from the guest. The report
+ * around it. Per attempt: reset, deploy, open, seed, the pre-agent HCU check, run the agent,
+ * the mid-trial HCU check (#743, `assertHcuHeld`), then capture from the guest. The report
  * carries the reset's boot class.
  */
 export function liveVmDriver(
@@ -312,6 +347,11 @@ export function liveVmDriver(
           try {
             await step.prepare();
             await t.runAgent(plan, gate);
+            // #743: HCU lost after the agent started is a harness fault, never its outcome.
+            const log = vm.log ?? (() => {});
+            assertHcuHeld(ctx.trialDir, t.report().usage, (line) =>
+              log(`${ctx.trialKey}: ${line}`),
+            );
           } catch (error) {
             await step.close();
             steps.delete(ctx.trialKey);
@@ -493,11 +533,14 @@ export interface RealVmBackendOptions {
 }
 
 /**
- * The real backend's pre-agent HCU check (#733 B1): the actuator's own SSH channel and command
- * (`ACTUATOR_SERVER_TEMPLATE` carries the same `HCU_GUEST_COMMAND`; pinned equal by test), so
- * the probe sees what the agent will see. Connect, initialise, the bounded screenshot warm-up,
- * all inside one bound. Exported so a test drives it through a fake `ssh`
- * (`test/pilot/hcu-ssh.test.ts`).
+ * The real backend's pre-agent HCU check (#733 B1): the actuator's own SSH channel
+ * (`openHcuSession`), command (`ACTUATOR_SERVER_TEMPLATE` carries the same `HCU_GUEST_COMMAND`;
+ * pinned equal by test) and `ssh` environment (#750: `openHcuSession` gives `ssh` only the
+ * allowlisted names, `hcuSshEnv`, the same names the actuator's `ssh` gets under Claude Code's
+ * child allowlist; pinned by `test/pilot/hcu-ssh-env.test.ts`), so the probe sees what the
+ * agent will see. Connect, initialise, the bounded screenshot warm-up, all inside one bound.
+ * `envSource` is the harness's environment (default: this process's); tests pass a fake one.
+ * Exported so a test drives it through a fake `ssh` (`test/pilot/hcu-ssh.test.ts`).
  */
 export function realHcuProbe(
   spawn: HcuSpawn,
@@ -505,11 +548,16 @@ export function realHcuProbe(
   log: (line: string) => void,
   timeoutMs: number = HCU_PROBE_TIMEOUT_MS,
   sleep?: (ms: number) => Promise<void>,
+  envSource?: Readonly<Record<string, string | undefined>>,
 ): Promise<void> {
-  return probeHcuDesktop(() => openHcuSession(spawn, HCU_GUEST_COMMAND, home), timeoutMs, {
-    log,
-    ...(sleep === undefined ? {} : { sleep }),
-  });
+  return probeHcuDesktop(
+    () => openHcuSession(spawn, HCU_GUEST_COMMAND, home, envSource),
+    timeoutMs,
+    {
+      log,
+      ...(sleep === undefined ? {} : { sleep }),
+    },
+  );
 }
 
 export function realVmBackend(opts: RealVmBackendOptions): VmBackend {

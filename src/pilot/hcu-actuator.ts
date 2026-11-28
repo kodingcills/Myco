@@ -32,16 +32,22 @@
  * and writes no host file, and runs no host command other than the one fixed SSH channel the
  * CLI opens (`scripts/myco-hcu.ts`). Its tools are classified `guest` in
  * `src/integrity/surface.ts` (`MYCO_HCU_MCP_TOOLS`), so the launch audit accepts them and
- * still refuses every host-reaching tool.
+ * still refuses every host-reaching tool. (The CLI, not this module, writes the one fixed-name
+ * session record in its working directory for the harness, #743: `./hcu-actuator-record.ts`.)
  *
- * Runtime imports: `../baseline/c1.ts` (for `pixelAction`) and the surface classification
- * only; the HCU client is injected (`connect`), so the tests run on a fake and this module
- * loads no SSH, VM, gate or grader code.
+ * Mid-trial HCU loss (#743): see `createActuator`. The rule is shared with hcu+shell
+ * (`../baseline/hcu-shell/hcu-loss.ts`).
+ *
+ * Runtime imports: `../baseline/c1.ts` (for `pixelAction`), the shared loss rule (no runtime
+ * imports of its own) and the surface classification only; the HCU client is injected
+ * (`connect`), so the tests run on a fake and this module loads no SSH, VM, gate or grader
+ * code.
  */
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import type { Screenshot } from "../baseline/c1.ts";
+import type { CuaOutcome, Screenshot } from "../baseline/c1.ts";
 import { pixelAction } from "../baseline/c1.ts";
+import { createStallRun, type HcuLossCause } from "../baseline/hcu-shell/hcu-loss.ts";
 import type { HcuGui } from "../baseline/hcu-shell/trial.ts";
 import { HCU_ACTUATOR_SERVER_NAME } from "../integrity/surface.ts";
 
@@ -171,29 +177,71 @@ export interface Actuator {
 }
 
 /**
+ * What the CLI hands the actuator about HCU loss (#743). `onLoss` is told, once, the moment HCU
+ * is judged lost (`../baseline/hcu-shell/hcu-loss.ts`); the CLI records it in the trial
+ * directory for the harness (`./hcu-actuator-record.ts`). `lostAtStart` starts the actuator
+ * already lost (the CLI found this trial's record already there: the actuator was restarted
+ * mid-trial, so its HCU session and its budget count were lost with the old process).
+ */
+export interface ActuatorLossHooks {
+  readonly onLoss?: (cause: HcuLossCause) => void;
+  readonly lostAtStart?: boolean;
+}
+
+/**
  * One trial's actuator. `connect` opens the HCU session (the CLI: SSH to the guest, then
- * `connectHcuGui`); it is called once, on the first tool call, and a failure makes every
- * later call `ACTUATOR_UNAVAILABLE` (no reconnect loop).
+ * `connectHcuGui`); it is called once, on the first tool call (no reconnect loop).
+ *
+ * #743, mid-trial HCU loss: a failed connect, a failed screenshot, or `HCU_STALL_RUN_LIMIT`
+ * stalled action deliveries in a row mark HCU LOST (the rule both arms share). From then on
+ * every tool call is refused with `ACTUATOR_UNAVAILABLE` without touching HCU and without
+ * spending a step, and `hooks.onLoss` is told the cause so the harness can fail the attempt as
+ * a harness fault. The agent sees codes only, as before.
  */
 export function createActuator(
   connect: () => Promise<HcuGui>,
   budget: number = ACTION_BUDGET,
+  hooks: ActuatorLossHooks = {},
 ): Actuator {
   let session: Promise<HcuGui> | null = null;
   let spent = 0;
+  let lost = hooks.lostAtStart === true;
+  const stallRun = createStallRun();
   const gui = (): Promise<HcuGui> => {
     session ??= connect();
     return session;
+  };
+  const lose = (cause: HcuLossCause): void => {
+    if (lost) return;
+    lost = true;
+    try {
+      hooks.onLoss?.(cause);
+    } catch {
+      // The latch above still holds: every later call is refused.
+    }
+  };
+  /** The open HCU client, or null (HCU lost on connect). */
+  const hcuOrLoss = async (): Promise<HcuGui | null> => {
+    try {
+      return await gui();
+    } catch {
+      lose("connect");
+      return null;
+    }
   };
 
   async function screenshot(args: unknown): Promise<RpcResult> {
     if (args !== undefined && (args === null || typeof args !== "object" || Array.isArray(args)))
       return refusal(ACTUATOR_CODES.invalid);
     if (args !== undefined && Object.keys(args).length > 0) return refusal(ACTUATOR_CODES.invalid);
+    if (lost) return refusal(ACTUATOR_CODES.unavailable);
+    const hcu = await hcuOrLoss();
+    if (hcu === null) return refusal(ACTUATOR_CODES.unavailable);
     let shot: Screenshot;
     try {
-      shot = await (await gui()).screenshot();
+      shot = await hcu.screenshot();
     } catch {
+      lose("screenshot");
       return refusal(ACTUATOR_CODES.unavailable);
     }
     return {
@@ -209,21 +257,19 @@ export function createActuator(
     } catch {
       return refusal(ACTUATOR_CODES.invalid);
     }
+    if (lost) return refusal(ACTUATOR_CODES.unavailable);
     if (spent >= budget) return refusal(ACTUATOR_CODES.budget);
-    let hcu: HcuGui;
-    try {
-      hcu = await gui();
-    } catch {
-      return refusal(ACTUATOR_CODES.unavailable);
-    }
+    const hcu = await hcuOrLoss();
+    if (hcu === null) return refusal(ACTUATOR_CODES.unavailable);
     // The action is about to be sent: it spends its step whatever HCU then reports.
     spent += 1;
-    let outcome: string;
+    let outcome: CuaOutcome;
     try {
       outcome = (await hcu.execute(action)).outcome;
     } catch {
       outcome = "delivered-stalled";
     }
+    if (stallRun.delivery(outcome)) lose("stall-run");
     return codeResult({ outcome, stepsLeft: budget - spent }, outcome !== "delivered");
   }
 

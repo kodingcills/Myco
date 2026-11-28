@@ -20,6 +20,9 @@
  * failing, anything else failing, or the bound passing, rejects. The caller turns a rejection
  * into a harness fault; no HCU text is carried, and each attempt is logged as a code.
  *
+ * Both paths spawn `ssh` with the same allowlisted environment (#750, `./hcu-ssh-env.ts`), so
+ * the probe authenticates exactly as the agent's actuator will.
+ *
  * No secret is read here; SSH authenticates with the operator's own SSH setup.
  */
 import type { ChildProcess, SpawnOptions } from "node:child_process";
@@ -28,6 +31,7 @@ import type { Mcp } from "../baseline/c1.ts";
 import { connectHcuGui } from "../baseline/hcu-shell/hcu-gui.ts";
 import { mcpStdio } from "../baseline/mcp-stdio.ts";
 import { isHcuAttachCommand } from "../integrity/surface.ts";
+import { type EnvSource, hcuSshEnv } from "./hcu-ssh-env.ts";
 
 /** The trial VM's SSH host alias (as the `hcu+shell` arm's live VM). */
 export const HCU_SSH_HOST = "myco-win11";
@@ -89,10 +93,21 @@ export function hcuSshArgs(hcuCommand: string, home: string): string[] {
   ];
 }
 
-/** Open HCU in the guest over SSH (stderr is dropped: HCU text never reaches anyone). */
-export function openHcuSession(spawn: HcuSpawn, hcuCommand: string, home: string): HcuSession {
+/**
+ * Open HCU in the guest over SSH (stderr is dropped: HCU text never reaches anyone). The one
+ * channel both the actuator and the pre-agent probe call, so `ssh` always gets the same
+ * allowlisted environment (#750, `hcuSshEnv`): the allowlisted names from `envSource` (default:
+ * this process's environment), nothing else.
+ */
+export function openHcuSession(
+  spawn: HcuSpawn,
+  hcuCommand: string,
+  home: string,
+  envSource?: EnvSource,
+): HcuSession {
   const child = spawn("ssh", hcuSshArgs(hcuCommand, home), {
     stdio: ["pipe", "pipe", "ignore"],
+    env: hcuSshEnv(envSource),
   });
   if (child.stdin === null || child.stdout === null) {
     child.kill();
