@@ -66,6 +66,21 @@ npx tsx scripts/proof.ts verify bundle.json [--evidence-dir D] [--episode E] [--
 npx tsx scripts/proof.ts report bundle.json --out report.html [verify flags]
 ```
 
+**Where `--out` may go (#737).** `export` and `report` follow the same two rules as
+`export-pilot` (`src/proof/safe-out.ts`). First, `--out` may not lie inside an input directory,
+symlinks followed on the path's existing prefix, and may not itself be a symlink (even a
+dangling one, which a write would follow to create its target). For `export`, the input
+directories are the directory of `RUN.json` (checked before anything is read) and the directory
+of every file `RUN.json` references (checked again before the write). For `report`, they are the
+directory of `bundle.json`, the `--evidence-dir` it re-checks and the directory of `--episode`,
+all checked before anything is read. Second, the output is written to a new temporary file beside
+`--out` and renamed into place, so an existing `--out` that is a hard link to an input is
+replaced, never written through. So write bundles and reports to a directory of their own.
+
+| Out code | Refused when |
+|---|---|
+| `PROOF_OUT` | `export` or `report`: `--out` is inside an input directory (above), or is a symlink |
+
 Exit codes: 0 ok, 1 refused, 2 usage. `RUN.json` is a `ProofRunInput` (`src/proof/bundle.ts`)
 written by the harness, never by the agent. `RUN.json` may name `episodeFile`, the attempt's
 episode. Nothing from `RUN.json` is written as text (see "Allowlist export"). `--forbid-file`

@@ -14,14 +14,7 @@
  *
  * Refusals are `ProofExportError("PROOF_OUT")` with a structural message: never a path.
  */
-import {
-  existsSync,
-  lstatSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, lstatSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ProofExportError } from "./bundle.ts";
 

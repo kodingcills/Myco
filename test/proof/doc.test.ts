@@ -35,6 +35,15 @@ describe("docs/architecture/replayable-proof.md matches the code", () => {
     expect([...documented].sort()).toEqual([...emitted].sort());
   });
 
+  it("the --out code table lists exactly the codes safe-out.ts emits (#737)", () => {
+    const table = DOC.slice(DOC.indexOf("| Out code | Refused when |"), DOC.indexOf("Exit codes"));
+    const documented = new Set(table.match(/PROOF_[A-Z_]+/g));
+    const src = readFileSync(join(ROOT, "src", "proof", "safe-out.ts"), "utf8");
+    const emitted = new Set([...src.matchAll(/fail\(\s*"(PROOF_[A-Z_]+)"/g)].map((m) => m[1]));
+    expect(emitted.size).toBeGreaterThan(0);
+    expect([...documented].sort()).toEqual([...emitted].sort());
+  });
+
   it("the quoted claim is the bundle's fixed claim, word for word", () => {
     const quote = DOC.split("\n")
       .filter((l) => l.startsWith("> "))
