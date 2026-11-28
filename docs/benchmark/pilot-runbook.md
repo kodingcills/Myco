@@ -364,15 +364,22 @@ npx tsx scripts/benchmark-check.ts --arm runs/r1-pilot-dry-export/arm.jsonl \
 
 # Real launch (lead-approved). Needs the flag AND the configSha256 `plan` printed, under the
 # VM session lock. It prints the plan, then starts real trials or refuses with every reason.
-# The plan hash at the default pacing, since #732 added the action tools and #733 round 2
-# moved HCU to the attach form, and its addendum moved the attach socket to the trial base's
+# The plan hash at the default pacing, since #770 bound the trial snapshot into the plan
+# (`trialSnapshot`, resolved from scripts/reset-trial-vm.sh's default, now trial-base-v3)
 # (pinned by test/pilot/config.test.ts):
-#   configSha256 9238160613410c3beb9f0864af596cf519a8b109de09107458f143e934c50882
+#   configSha256 8179aa4e1a18f1891afe69ce0a244b8aa01ee335f39aa8202797ca36afdc993b
 # It was 8d774329... before #732, then b9b69348... with the bare session-0 HCU command, then
-# 2127d5b1... with the C:\myco\run socket (stage 0 planSha256 251b7a9f... then). A run
-# directory started under an older plan cannot be resumed under the new one, so start a fresh
-# --out. The A/B arms' hashes change too: stage 0's
-# planSha256 is now e044098d58c460a18fcff5cba6b7c8c8000d1a37694bf12688ad70943ab91803.
+# 2127d5b1... with the C:\myco\run socket (stage 0 planSha256 251b7a9f... then), then
+# 92381606... with the trial base's attach socket and no snapshot in the plan (stage 0
+# planSha256 e044098d... then). A run directory started under an older plan cannot be resumed
+# under the new one, so start a fresh --out. The A/B arms' hashes change too: stage 0's
+# planSha256 is now bfe8a102bb60b21fab6037c069aa465f19789b16609fafc86bbe1f4d8ac7f28a.
+# The snapshot (#770): every reset is `reset-trial-vm.sh <trialSnapshot>`, named explicitly,
+# so neither the script's default nor MYCO_TRIAL_SNAPSHOT picks a planned trial's base; a
+# change of the script's default changes trialSnapshot and so the plan hash (the committed
+# benchmark/pilot/r1/config.json then refuses as drifted until regenerated and re-reviewed).
+# Every arm row records `trialSnapshot`, and resume refuses a run directory holding a row
+# recorded on any other snapshot (or none).
 scripts/vm-session.sh -- node --import tsx scripts/m2-r1-pilot.ts launch --out runs/r1-pilot \
   --launch-real-trials --plan-sha256 <configSha256 from plan>
 

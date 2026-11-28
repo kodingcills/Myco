@@ -306,6 +306,19 @@ export function harnessFaultRow(
   };
 }
 
+/**
+ * The recorded arm rows whose `trialSnapshot` is not the plan's (#770), as
+ * `<trialKey>: <recorded>`; empty when every row ran on it.
+ */
+export function trialSnapshotMismatches(
+  ends: readonly { readonly trialKey: string; readonly armRow: BenchmarkArmRow | null }[],
+  planSnapshot: string,
+): string[] {
+  return ends
+    .filter((e) => e.armRow !== null && e.armRow.trialSnapshot !== planSnapshot)
+    .map((e) => `${e.trialKey}: ${JSON.stringify(e.armRow?.trialSnapshot ?? null)}`);
+}
+
 export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
   const { config, driver } = opts;
   const sleep = opts.sleep ?? realSleep;
@@ -346,8 +359,13 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
   });
   const prefix = opts.trialKeyPrefix ?? "r1p";
   if (!/^[a-z0-9-]{1,32}$/.test(prefix)) throw new Error(`bad trial-key prefix ${prefix}`);
-  const label = (row: BenchmarkArmRow): BenchmarkArmRow =>
-    opts.armRowLabel === undefined ? row : { ...row, ...opts.armRowLabel };
+  // Every arm row records the snapshot its trial ran on (#770): the plan's, the one the VM step
+  // named to the reset.
+  const label = (row: BenchmarkArmRow): BenchmarkArmRow => ({
+    ...row,
+    ...opts.armRowLabel,
+    trialSnapshot: config.trialSnapshot,
+  });
   const inConfig = new Set(config.trials);
   for (const id of opts.only ?? [])
     if (!inConfig.has(id)) throw new Error(`chunk task ${id} is not one of the config's trials`);
@@ -379,6 +397,13 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         state.header.plannerModelId !== opts.plannerModelId
       )
         throw new Error(`${ledgerPath} was written by a different run mode or planner`);
+      // #770: every recorded row must have run on the plan's snapshot. A row on another base
+      // (or one with none) is never resumed under this plan.
+      const off = trialSnapshotMismatches(state.ends, config.trialSnapshot);
+      if (off.length > 0)
+        throw new Error(
+          `${ledgerPath} holds ${off.length} row(s) not recorded on the plan's trial snapshot ${config.trialSnapshot} (${off.slice(0, 5).join(", ")}): refusing to resume`,
+        );
     }
     const ledger = new AttemptLedger(ledgerPath, state.torn);
     if (state.header === null)

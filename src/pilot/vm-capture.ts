@@ -35,6 +35,7 @@ import { resolveRunLiveToken } from "../integration/run-live-token.ts";
 import type { CaptureInput } from "../integrity/vault.ts";
 import { AgentClient, SshTunnel } from "../win/agent-client.ts";
 import { type ClaudeDriverOptions, claudeDriver, type SpawnFn } from "./claude-transport.ts";
+import { checkTrialSnapshot } from "./config.ts";
 import { HCU_GUEST_COMMAND } from "./hcu-actuator.ts";
 import { HCU_PROBE_TIMEOUT_MS, type HcuSpawn, openHcuSession, probeHcuDesktop } from "./hcu-ssh.ts";
 import {
@@ -61,8 +62,11 @@ export interface GuestChannel {
 export type BootClass = "cold" | "fast";
 
 export interface VmBackend {
-  /** Cold-reset the trial VM; resolves with the boot class the reset printed (null: none). */
-  reset(): Promise<{ readonly bootClass: BootClass | null }>;
+  /**
+   * Cold-reset the trial VM onto `snapshot`, the plan's `trialSnapshot`, named explicitly
+   * (#770: never the script's default); resolves with the boot class the reset printed.
+   */
+  reset(snapshot: string): Promise<{ readonly bootClass: BootClass | null }>;
   /**
    * Deploy the in-guest agent into the freshly reset guest (TIF-274, #691): the trial snapshot
    * holds no agent, so every reset wipes it. The real backend runs the M1 sweep's verified
@@ -134,6 +138,8 @@ export function taskFixtureBytes(repoRoot: string, task: BenchmarkTask): Buffer 
 export interface VmStepOptions {
   readonly backend: VmBackend;
   readonly repoRoot: string;
+  /** The plan's `trialSnapshot` (#770), passed to every reset as an explicit argument. */
+  readonly trialSnapshot: string;
   readonly guestRoot?: string;
   readonly now?: () => number;
   /** The harness log (the run's log). Lines are codes, prefixed with the trial key. */
@@ -177,7 +183,7 @@ export class VmTrialStep {
     // A harness bug (a missing or altered fixture) is not a fault to retry: it throws plainly.
     const doc = taskFixtureBytes(this.opts.repoRoot, this.ctx.task);
     try {
-      this.bootClass = (await this.opts.backend.reset()).bootClass;
+      this.bootClass = (await this.opts.backend.reset(this.opts.trialSnapshot)).bootClass;
     } catch (error) {
       if (error instanceof HarnessFault) throw error;
       throw new HarnessFault("spawn-failed", VM_FAULT.reset);
@@ -512,6 +518,14 @@ export function realHcuProbe(
   });
 }
 
+/**
+ * The reset's `bash` argv (#770): the script and the plan's snapshot as its one explicit
+ * argument, so neither the script's default nor `MYCO_TRIAL_SNAPSHOT` picks the base.
+ */
+export function resetTrialVmArgs(repoRoot: string, snapshot: string): string[] {
+  return [join(repoRoot, "scripts", "reset-trial-vm.sh"), checkTrialSnapshot(snapshot)];
+}
+
 export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
   // A test must never reach the VM (brief: fakes only). Refused, not skipped.
   if (process.env.VITEST !== undefined)
@@ -528,7 +542,7 @@ export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
         ...(opts.deployTimeoutMs === undefined ? {} : { timeoutMs: opts.deployTimeoutMs }),
       });
     },
-    reset() {
+    reset(snapshot) {
       return new Promise((resolve, reject) => {
         // stdio[9] = 9 passes the session's lock descriptor through; nothing else is inherited.
         const stdio = opts.inheritLockFd
@@ -547,7 +561,7 @@ export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
           : (["ignore", "inherit", "pipe"] as const);
         let child: ChildProcess;
         try {
-          child = spawn("bash", [join(opts.repoRoot, "scripts", "reset-trial-vm.sh")], {
+          child = spawn("bash", resetTrialVmArgs(opts.repoRoot, snapshot), {
             stdio: [...stdio],
             env: process.env,
           });

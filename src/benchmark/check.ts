@@ -78,6 +78,11 @@ export interface BenchmarkArmRow {
     readonly wallClockS: number | null;
     readonly vmS: number | null;
   };
+  /**
+   * The trial VM snapshot the trial reset onto (#770): written by the pilot runner on every
+   * row (R1 pilot and corrections A/B arms). Absent on rows from other runners.
+   */
+  readonly trialSnapshot?: string;
   /** Only on rows from an experiment run (the corrections A/B); such rows are never evidence. */
   readonly experiment?: {
     readonly id: "corrections-ab";
