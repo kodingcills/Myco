@@ -52,9 +52,10 @@ export interface GuestChannel {
   /**
    * Open the seeded document in Calc on the interactive desktop, and resolve only once Calc
    * answers (#734): the agent starts on an open document, as in hcu+shell's prepare. Rejects
-   * if Calc does not open or does not answer within the bound.
+   * if Calc does not open or does not answer within the bound, and promptly once `signal` (the
+   * trial deadline's) aborts (#749 item 3).
    */
-  openInCalc(guestPath: string): Promise<void>;
+  openInCalc(guestPath: string, signal?: AbortSignal): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -148,6 +149,7 @@ export const VM_FAULT = {
   deployTimeout: "the trial deadline passed during the in-guest agent deploy",
   open: "the guest channel did not open after the reset",
   calc: "the seeded document did not open in Calc before the agent started",
+  calcTimeout: "the trial deadline passed while the seeded document opened in Calc",
   seed: "the task document could not be seeded in the guest",
   seedReadBack: "the seeded task document did not read back intact",
   read: "the persisted document could not be read back from the guest",
@@ -213,10 +215,13 @@ export class VmTrialStep {
     }
     // #734: the agent starts on the document open in Calc (as hcu+shell's prepare). A failure
     // here is a harness fault, re-run in place under the runner's rules, never an agent outcome.
+    // The open gets the trial deadline's signal and stops promptly when it aborts; a deadline
+    // that passed during the open is a `timeout`, not a `transport-error` (#749 item 3).
     try {
-      await this.channel.openInCalc(this.paths.persisted);
+      await this.channel.openInCalc(this.paths.persisted, this.ctx.signal);
     } catch {
       await this.close();
+      if (this.ctx.signal.aborted) throw new HarnessFault("timeout", VM_FAULT.calcTimeout);
       throw new HarnessFault("transport-error", VM_FAULT.calc);
     }
     // A deadline that passed while Calc opened is caught by the check right before the HCU probe.
@@ -452,7 +457,46 @@ export interface CalcClient {
   unoEval(params: { call: string; cell?: string; socket?: string }): Promise<unknown>;
 }
 
-/** Launch Calc on the document, then poll UNO until it answers or the bound passes. */
+/** Thrown by `openInCalcVia` once its signal aborted (the trial deadline passed). */
+export class CalcOpenAborted extends Error {
+  constructor() {
+    super("calc-open-aborted");
+    this.name = "CalcOpenAborted";
+  }
+}
+
+/** `p`, or a `CalcOpenAborted` rejection as soon as `signal` aborts, whichever comes first. */
+function untilAborted<T>(p: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (signal === undefined) return p;
+  if (signal.aborted) {
+    p.catch(() => {}); // the in-flight call is abandoned; its later rejection is not unhandled
+    return Promise.reject(new CalcOpenAborted());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      p.catch(() => {});
+      reject(new CalcOpenAborted());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then(
+      (v) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(v);
+      },
+      (e: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(e);
+      },
+    );
+  });
+}
+
+/**
+ * Launch Calc on the document, then poll UNO until it answers or the bound passes. With
+ * `signal` (the trial deadline's, #749 item 3), every step (the launch, each UNO call, each
+ * wait) stops as soon as it aborts, rejecting with `CalcOpenAborted`: the open never runs past
+ * the trial deadline.
+ */
 export async function openInCalcVia(
   client: CalcClient,
   guestPath: string,
@@ -461,21 +505,34 @@ export async function openInCalcVia(
     pollMs?: number;
     now?: () => number;
     sleep?: (ms: number) => Promise<void>;
+    signal?: AbortSignal;
   } = {},
 ): Promise<void> {
   const now = o.now ?? Date.now;
   const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  await client.launch(calcOpenArgv(guestPath));
+  const signal = o.signal;
+  if (signal?.aborted) throw new CalcOpenAborted(); // nothing is launched past the deadline
+  await untilAborted(client.launch(calcOpenArgv(guestPath)), signal);
   const deadline = now() + (o.timeoutMs ?? DEFAULT_CALC_OPEN_TIMEOUT_MS);
   for (;;) {
     try {
-      await client.unoEval({ call: "get_string", cell: "A1", socket: R1_CALC_UNO_PORT });
+      await untilAborted(
+        client.unoEval({ call: "get_string", cell: "A1", socket: R1_CALC_UNO_PORT }),
+        signal,
+      );
       return;
     } catch (error) {
+      if (error instanceof CalcOpenAborted) throw error;
       if (now() >= deadline) throw error;
-      await sleep(o.pollMs ?? 500);
+      await untilAborted(sleep(o.pollMs ?? 500), signal);
     }
   }
+}
+
+/** The real channel's `openInCalc` over a guest-agent client: the step's signal passed through. */
+export function openInCalcOver(client: CalcClient): GuestChannel["openInCalc"] {
+  return (guestPath, signal) =>
+    openInCalcVia(client, guestPath, signal === undefined ? {} : { signal });
 }
 
 export interface RealVmBackendOptions {
@@ -590,7 +647,7 @@ export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
       return {
         writeFile: (p, b) => client.writeFile(p, b),
         readFile: (p) => client.readFile(p),
-        openInCalc: (p) => openInCalcVia(client, p),
+        openInCalc: openInCalcOver(client),
         close: () => tunnel.stop(),
       };
     },
