@@ -17,9 +17,30 @@ export const AGENT_CHECK_SOURCE = "agent-written-check" as const;
 const MAX_DEPTH = 32;
 
 /**
+ * The most rows `agentCheckRowsError` reads: the ledger row cap (`LEDGER_ROW_CAP` in
+ * `src/benchmark/plain-data.ts`; this module imports nothing, so the value is repeated and a
+ * test holds the two equal).
+ */
+export const MAX_ROWS = 100_000;
+
+/** The marker each marker key carries. */
+const MARKERS: Readonly<Record<string, string>> = {
+  kind: AGENT_CHECK_SIGNAL_KIND,
+  evidenceClass: AGENT_CHECK_EVIDENCE_CLASS,
+  source: AGENT_CHECK_SOURCE,
+};
+
+/**
  * Whether `value` carries an agent-written-check marker anywhere: an object whose `kind`,
  * `evidenceClass` or `source` is one of the markers. Cycle-safe; fails closed (true) on a
  * value too deep to scan.
+ *
+ * Read once (#832 item 5), whoever calls it: each object's prototype and own keys are read once
+ * and each own field exactly once, and the marker test and the descent use that one read, so a
+ * getter or Proxy cannot show the scan one value and the caller another. Fails closed (true) on
+ * anything that is not plain JSON-shaped data: a prototype other than `Object.prototype`,
+ * `Array.prototype` or null, a symbol key, a throwing read. A marker inherited from those
+ * prototypes is still seen, as before.
  */
 export function carriesAgentCheckSignal(value: unknown): boolean {
   const seen = new Set<object>();
@@ -28,15 +49,28 @@ export function carriesAgentCheckSignal(value: unknown): boolean {
     if (depth > MAX_DEPTH) return true;
     if (seen.has(v)) return false;
     seen.add(v);
-    // Arrays too: their elements are their values.
-    const o = v as Record<string, unknown>;
-    if (
-      o.kind === AGENT_CHECK_SIGNAL_KIND ||
-      o.evidenceClass === AGENT_CHECK_EVIDENCE_CLASS ||
-      o.source === AGENT_CHECK_SOURCE
-    )
+    try {
+      const proto: unknown = Object.getPrototypeOf(v);
+      if (proto !== Object.prototype && proto !== Array.prototype && proto !== null) return true;
+      const own = new Set<string>();
+      const fields: unknown[] = [];
+      // Arrays too: their elements are their values.
+      for (const key of Reflect.ownKeys(v)) {
+        if (typeof key !== "string") return true;
+        own.add(key);
+        const field: unknown = (v as Record<string, unknown>)[key];
+        if (Object.hasOwn(MARKERS, key) && field === MARKERS[key]) return true;
+        fields.push(field);
+      }
+      // A marker key the object does not own is read from its (built-in) prototype, as `o.kind`
+      // did; never from the object again.
+      for (const key of Object.keys(MARKERS))
+        if (!own.has(key) && proto !== null && (proto as Record<string, unknown>)[key] === MARKERS[key])
+          return true;
+      return fields.some((x) => scan(x, depth + 1));
+    } catch {
       return true;
-    return Object.values(o).some((x) => scan(x, depth + 1));
+    }
   };
   return scan(value, 0);
 }
@@ -47,7 +81,20 @@ export function carriesAgentCheckSignal(value: unknown): boolean {
  * whatever else is wrong with the row.
  */
 export function agentCheckRowsError(rows: readonly unknown[], what: string): string | null {
-  const marked = rows.flatMap((r, i) => (carriesAgentCheckSignal(r) ? [i] : []));
+  // Read once (#832 item 5): `length` once, each row once, inside a guard. A container that is
+  // not an array, whose reads throw, or that reports more than `MAX_ROWS` rows is refused (fail
+  // closed) before any row is read; so is a row whose read throws.
+  const marked: number[] = [];
+  try {
+    if (!Array.isArray(rows)) throw new Error("not an array");
+    const length: unknown = rows.length;
+    if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0)
+      throw new Error("length");
+    if (length > MAX_ROWS) throw new Error("cap");
+    for (let i = 0; i < length; i++) if (carriesAgentCheckSignal(rows[i])) marked.push(i);
+  } catch {
+    return `${what} rows: not plain data (snapshot refused), treated as carrying an agent-written check signal: agent-written checks are advisory only, never evidence`;
+  }
   if (marked.length === 0) return null;
   const shown = marked.slice(0, 5).join(", ");
   return `${marked.length} ${what} row(s) carry an agent-written check signal (row ${shown}${marked.length > 5 ? ", ..." : ""}): agent-written checks are advisory only, never evidence`;
