@@ -189,6 +189,42 @@ function procargs(
 
 let dir = "";
 
+/**
+ * #757 (verifier D2): every spawn in `run` is killed after this long and the test fails.
+ * It sits below FIRST_SPAWN_TIMEOUT_MS (30 s). A spawn of the other cases is tens of ms,
+ * so their 5 s default is reached only when the spawn returns: a hang there also fails at
+ * this cap, not at the job's 15-min limit.
+ */
+const SPAWN_TIMEOUT_MS = 20_000;
+
+/**
+ * Every spawn of this file. Capped below every test's timeout (verifier D2): spawnSync
+ * blocks the event loop, so vitest's own timer cannot fire while the child runs; this cap
+ * is what ends a hang, and a killed child throws instead of returning a result.
+ */
+function spawnCapped(
+  cmd: string,
+  args: string[],
+  env: Record<string, string>,
+  timeout = SPAWN_TIMEOUT_MS,
+) {
+  const r = spawnSync(cmd, args, { encoding: "utf8", env, timeout, killSignal: "SIGKILL" });
+  if (r.error) throw new Error(`guest-egress spawn failed: ${r.error.message}`);
+  return r;
+}
+
+describe("spawnCapped (verifier D2)", () => {
+  it("kills a child that outlives its cap and fails, instead of waiting for it", () => {
+    // A 3 s child under a 0.3 s cap: without the cap it returns cleanly at 3 s and this
+    // fails on the missing throw, not by hanging.
+    const t0 = Date.now();
+    expect(() =>
+      spawnCapped("bash", ["-c", "sleep 3; true"], { PATH: "/usr/bin:/bin" }, 300),
+    ).toThrow(/guest-egress spawn failed: .*ETIMEDOUT/);
+    expect(Date.now() - t0).toBeLessThan(2_500);
+  });
+});
+
 /** procs: argv per process (raw Buffer for a malformed one); null = ps fails. */
 function run(
   procs: (string[] | Buffer)[] | null,
@@ -223,8 +259,8 @@ function run(
   // argv/names/live call the Python check directly; anything else goes through the script.
   const mode = args[0] ?? "";
   const r = ["argv", "names", "live"].includes(mode)
-    ? spawnSync("python3", ["-I", CHECK, mode], { encoding: "utf8", env })
-    : spawnSync("bash", [SCRIPT, ...args], { encoding: "utf8", env });
+    ? spawnCapped("python3", ["-I", CHECK, mode], env)
+    : spawnCapped("bash", [SCRIPT, ...args], env);
   return {
     ...r,
     psRan: existsSync(join(dir, "ps.marker")),
@@ -242,8 +278,9 @@ afterEach(() => {
 /**
  * #747 / #757: the file's first `bash` spawn pays the cold start. About 0.2 s alone, but past
  * vitest's default 5 s on a loaded macOS runner (runs 46029155887, 45987649713, 45946826775).
- * 30 s is over 100 times the alone time, so load cannot reach it, and a real hang still fails
- * within a minute. What the test checks is unchanged.
+ * 30 s is over 100 times the alone time, so load cannot reach it. The test is synchronous,
+ * so this timer cannot end a hung child (verifier D2): SPAWN_TIMEOUT_MS (20 s) kills it and
+ * the test fails at about 20 s. What the test checks is unchanged.
  */
 const FIRST_SPAWN_TIMEOUT_MS = 30_000;
 
@@ -251,8 +288,10 @@ describe("guest-egress.sh verify: the one accepted configuration", () => {
   it("passes for UTM's launch with the allowlisted netdev, live and in UTM", {
     timeout: FIRST_SPAWN_TIMEOUT_MS,
   }, () => {
-    // The explicit timeout is the one in force, not vitest's 5 s default.
-    expect(getCurrentTest()?.timeout).toBe(FIRST_SPAWN_TIMEOUT_MS);
+    // The explicit timeout is the one in force, not vitest's 5 s default (N1: the value
+    // itself is pinned), and the spawn cap that ends a hang sits below it (D2).
+    expect(getCurrentTest()?.timeout).toBe(30_000);
+    expect(SPAWN_TIMEOUT_MS).toBeLessThan(FIRST_SPAWN_TIMEOUT_MS);
     const r = run([["/usr/bin/login"], guestArgv(), SWTPM]);
     expect(r.psRan).toBe(true);
     expect(r.osaRan).toBe(true);

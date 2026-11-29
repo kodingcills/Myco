@@ -1528,7 +1528,7 @@ describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and
   it.each(USAGE_LIMIT_PHRASES)(
     "S2: %s with each Unicode whitespace, on stderr, on plain stdout and as a claimless clean result: exit 7",
     async (phrase) => {
-      expect(getCurrentTest()?.timeout).toBe(LOAD_TIMEOUT_MS);
+      expect(getCurrentTest()?.timeout).toBe(60_000);
       for (const [name, sp] of UNICODE_SPACES) {
         const t = spaced(phrase, sp);
         for (const [shape, output] of [
@@ -1552,7 +1552,7 @@ describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and
   it.each(USAGE_LIMIT_PHRASES)(
     "S2: %s, spaced, with a claim line on a clean result stays the agent's outcome",
     async (phrase) => {
-      expect(getCurrentTest()?.timeout).toBe(LOAD_TIMEOUT_MS);
+      expect(getCurrentTest()?.timeout).toBe(60_000);
       for (const [name, sp] of UNICODE_SPACES) {
         const t = spaced(phrase, sp);
         expect([
@@ -1776,7 +1776,7 @@ describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and
     "#611: claim line %s is read as the claim, with and without quota, billing or auth wording in the text and on stderr",
     async (_name, line, claim) => {
       // The tests at lines 1670 and 1691 of #747 (runs 45987712262, 45980998194).
-      expect(getCurrentTest()?.timeout).toBe(LOAD_TIMEOUT_MS);
+      expect(getCurrentTest()?.timeout).toBe(60_000);
       expect(await launchWith({ stdout: resultJson(`Edited.\n${line}`), code: 0 })).toEqual(
         decidedAs(claim),
       );

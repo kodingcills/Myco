@@ -270,7 +270,7 @@ describe("a non-numeric prior spend is refused, not converted to zero", () => {
       timeout: LAUNCHER_TIMEOUT_MS,
     }, async () => {
       // The explicit timeout is the one in force, not vitest's 5 s default.
-      expect(getCurrentTest()?.timeout).toBe(LAUNCHER_TIMEOUT_MS);
+      expect(getCurrentTest()?.timeout).toBe(30_000);
       const dir = ledgerDir({ "0": scored(100_000) });
       // Set but not numeric. Exit 6, not 10: this must be refused before the VM lock is
       // attempted, so it cannot be confused with "the VM is busy".
