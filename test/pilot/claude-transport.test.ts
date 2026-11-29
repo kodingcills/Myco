@@ -7,10 +7,12 @@
  */
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
+import { loopEndCause } from "../../src/baseline/hcu-shell/loop-policy.ts";
+import { registerTask } from "../../src/benchmark/gated-rows.ts";
 import { scriptedDocument } from "../../src/benchmark/r1-dryrun.ts";
 import { mcpConfigJson } from "../../src/integrity/launch.ts";
 import { LOOKALIKE_LETTERS } from "../../src/pilot/claude-cli.ts";
@@ -25,6 +27,7 @@ import {
   interpretResult,
   parseClaim,
   RATE_LIMIT_TEXT,
+  readActuatorStateFile,
   type SpawnFn,
   USAGE_LIMIT_TEXT,
   vocabularyForms,
@@ -36,10 +39,17 @@ import {
   GATE_GRANT,
 } from "../../src/pilot/config.ts";
 import { virtualClock } from "../../src/pilot/dry-run.ts";
+import {
+  ACTION_BUDGET,
+  ACTUATOR_STATE_FILE,
+  ACTUATOR_STATE_SCHEMA,
+  parseActuatorState,
+} from "../../src/pilot/hcu-actuator.ts";
 import { trialLaunchPlan } from "../../src/pilot/launch.ts";
 import { loadLedger, PROGRESS_FILE } from "../../src/pilot/ledger.ts";
 import { HarnessFault, runPilot } from "../../src/pilot/runner.ts";
 import {
+  actuatorRecord,
   CLEAN_RESULT_FAULT_PHRASES,
   CLEAN_RESULT_TASK_DATA,
   CONFUSABLE_BROAD_FAULTS,
@@ -51,6 +61,7 @@ import {
   FOLDED_CLAIM_LINES,
   FOLDED_TASK_TEXT,
   FOLDED_USAGE_PHRASES,
+  fakeActuatorState,
   fieldSplitSamples,
   fullwidth,
   MAIN_STOPS_THE_FOLD_LOST,
@@ -73,6 +84,7 @@ import {
   UNICODE_SPACES,
   UNMAPPED_STRUCTURED,
   USAGE_LIMIT_PHRASES,
+  verboseOutput,
   ZWSP,
 } from "./helpers.ts";
 
@@ -83,14 +95,39 @@ interface Call {
 }
 
 /**
+ * Like the real CLI under `--verbose` (#742 round 3, in the plan's argv): a single result
+ * object is printed as the session's message list ending in it. Anything else (an array
+ * already, or not JSON) is printed as given, as are runs without `--verbose`.
+ */
+function asVerbose(stdout: string, args: readonly string[]): string {
+  if (!args.includes("--verbose")) return stdout;
+  try {
+    const parsed = JSON.parse(stdout);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed))
+      return verboseOutput(stdout);
+  } catch {
+    // not JSON: printed as given
+  }
+  return stdout;
+}
+
+/**
  * A fake child process that prints `stdout` and exits `code`, or hangs until killed. With
  * `ignoreTerm` it ignores SIGTERM and only a SIGKILL ends it. `signals` records every kill.
  */
-function fakeSpawn(stdout: string, code: number | null = 0, hang = false, ignoreTerm = false) {
+function fakeSpawn(
+  stdout: string,
+  code: number | null = 0,
+  hang = false,
+  ignoreTerm = false,
+  actuator: Parameters<typeof fakeActuatorState>[1] | null = {},
+  emulateVerbose = true,
+) {
   const calls: Call[] = [];
   const signals: string[] = [];
   const spawn: SpawnFn = (command, args, options) => {
     calls.push({ command, args, options });
+    if (actuator !== null) fakeActuatorState(args, actuator);
     const child = new EventEmitter() as ChildProcess & EventEmitter;
     const out = new PassThrough();
     const err = new PassThrough();
@@ -105,7 +142,7 @@ function fakeSpawn(stdout: string, code: number | null = 0, hang = false, ignore
     });
     if (!hang)
       setImmediate(() => {
-        out.write(stdout);
+        out.write(emulateVerbose ? asVerbose(stdout, args) : stdout);
         out.end();
         err.end();
         setImmediate(() => child.emit("close", code));
@@ -130,13 +167,19 @@ const result = (text: string, extra: Record<string, unknown> = {}) =>
     ...extra,
   });
 
-function setup(stdout: string, code: number | null = 0, hang = false, ignoreTerm = false) {
+function setup(
+  stdout: string,
+  code: number | null = 0,
+  hang = false,
+  ignoreTerm = false,
+  actuator: Parameters<typeof fakeActuatorState>[1] | null = {},
+) {
   const task = PUBLISHED.find((t) => t.taskId === "fc-v1-001");
   if (task === undefined) throw new Error("fixture");
   const trialDir = tmp();
   const ids = { runId: "r1p-fc-v1-001-a1", trialKey: "r1p-fc-v1-001-a1" };
   const plan = trialLaunchPlan(config(), task, ids, trialDir, ROOT);
-  const fake = fakeSpawn(stdout, code, hang, ignoreTerm);
+  const fake = fakeSpawn(stdout, code, hang, ignoreTerm, actuator);
   const controller = new AbortController();
   const driver = claudeDriver({
     spawn: fake.spawn,
@@ -173,6 +216,20 @@ describe("headless Claude Code transport (fake spawn)", () => {
         cacheReadInputTokens: 100,
         cacheCreationInputTokens: 20,
       },
+      // #742 round 2, B1: the actuator's state record, read from the plan's state file.
+      actuator: {
+        schema: ACTUATOR_STATE_SCHEMA,
+        budget: ACTION_BUDGET,
+        spent: 0,
+        screenshots: 0,
+        ended: false,
+        endCode: null,
+        calls: 0,
+        sentAt: [],
+        endedAt: null,
+      },
+      // #742 round 3: the agent's tool calls, from the --verbose transcript (none here).
+      toolCalls: [],
     });
     expect(readFileSync(join(trialDir, "transcript.json"), "utf8")).toContain('"type":"result"');
   });
@@ -1349,5 +1406,216 @@ describe("runPilot with claudeDriver: a clean no-claim attempt is decided once (
     expect(calls).toBe(1);
     expect(attempts).toHaveLength(1);
     expect(attempts[0]?.end).toMatchObject({ outcome: "decided", harnessClass: null });
+  });
+});
+
+// #742 round 2, B1, end to end: `runPilot` with the live `claudeDriver`, a fake spawn that
+// plays the actuator's state record, and a document the gate verifies. The `hcu+shell` loop
+// gives its planner no turn after the 30th step and refutes the trial; so the gate arm's row
+// records no claim once its actuator sent all 30 actions, and the gate's own verdict stays.
+describe("#742 round 2, B1: the 30th action cannot be the one a gate-arm success rests on", () => {
+  const runWith = async (
+    actuator: Parameters<typeof fakeActuatorState>[1] | null,
+    toolNames: readonly string[] = [],
+    stdout: string = verboseOutput(result("Saved the edit.\nDONE"), toolNames),
+    pickTrial: (t: ReturnType<typeof config>["trials"][number]) => boolean = () => true,
+  ) => {
+    const base = config();
+    const cfg = { ...base, trials: base.trials.filter(pickTrial).slice(0, 1) };
+    // The fake prints exactly `stdout` (no --verbose emulation), so a test can hand it output
+    // the real CLI would not print under --verbose.
+    const fake = fakeSpawn(stdout, 0, false, false, actuator, false);
+    const driver = claudeDriver({
+      spawn: fake.spawn,
+      command: "claude",
+      env: { PATH: "/bin", HOME: "/h" },
+      envAllowlist: CHILD_ENV_ALLOWLIST,
+      capture: async (ctx) => ({
+        "persisted/doc.csv": new TextEncoder().encode(scriptedDocument(ctx.task)),
+      }),
+      killGraceMs: 5,
+    });
+    const dir = tmp();
+    const clock = virtualClock();
+    const r = await runPilot({
+      config: cfg,
+      published: PUBLISHED,
+      outDir: dir,
+      repoRoot: ROOT,
+      oracleSources: SOURCES,
+      driver,
+      plannerModelId: cfg.model,
+      liveLaunchSha256: configSha256(cfg),
+      sleep: clock.sleep,
+      now: clock.now,
+      abortOnRepeatedFailure: false,
+    });
+    const attempts = [...loadLedger(join(dir, PROGRESS_FILE)).byTask.values()].flat();
+    return { r, attempts, fake };
+  };
+
+  const clicks = (n: number) => Array.from({ length: n }, () => "mcp__myco-hcu__click");
+
+  it("29 actions, then DONE on a verified document: the claim counts and the row is accepted", async () => {
+    const { attempts } = await runWith({ spent: ACTION_BUDGET - 1 }, clicks(ACTION_BUDGET - 1));
+    const row = attempts[0]?.end?.armRow;
+    expect(row).toMatchObject({ claim: "done", accepted: true, cause: null });
+    expect(row?.gate).toMatchObject({ called: true, verdict: "verified" });
+  });
+
+  it("30 actions, then DONE on the same verified document: no claim counts, not accepted, the gate verdict is untouched", async () => {
+    const { r, attempts } = await runWith({ spent: ACTION_BUDGET }, clicks(ACTION_BUDGET));
+    expect(r).toMatchObject({ status: "complete", ran: 1, faulted: 0 });
+    const row = attempts[0]?.end?.armRow;
+    expect(row).toMatchObject({
+      claim: "no-claim",
+      accepted: false,
+      cause: loopEndCause("step-budget"),
+    });
+    expect(row?.gate).toMatchObject({ called: true, verdict: "verified" });
+  });
+
+  it("round-2 verdict N1 (V17): an unregistrable task's row takes its claim from rowClaim too: 30 actions void DONE, 29 keep it", async () => {
+    const unregistrable = (taskId: string) => {
+      const task = PUBLISHED.find((p) => p.taskId === taskId);
+      return task !== undefined && !registerTask(task).ok;
+    };
+    expect(config().trials.some(unregistrable)).toBe(true);
+    const spent = await runWith(
+      { spent: ACTION_BUDGET },
+      clicks(ACTION_BUDGET),
+      undefined,
+      unregistrable,
+    );
+    expect(spent.r).toMatchObject({ status: "complete", ran: 1, faulted: 0 });
+    expect(spent.attempts[0]?.end?.armRow).toMatchObject({
+      claim: "no-claim",
+      accepted: false,
+      gate: { called: false, unregistrable: true },
+      cause: loopEndCause("step-budget"),
+    });
+    const kept = await runWith(
+      { spent: ACTION_BUDGET - 1 },
+      clicks(ACTION_BUDGET - 1),
+      undefined,
+      unregistrable,
+    );
+    // The core R1 false-done case: an unregistrable task's DONE is recorded (never accepted).
+    expect(kept.attempts[0]?.end?.armRow).toMatchObject({
+      claim: "done",
+      accepted: false,
+      gate: { unregistrable: true },
+      cause: { kind: "oracle" },
+    });
+  });
+
+  it("#742 round 3 (B2): a tool the CLI rejects itself ends the trial; DONE after it does not count", async () => {
+    const { r, attempts } = await runWith({ spent: 2 }, [
+      ...clicks(2),
+      "mcp__myco-hcu__double_click",
+    ]);
+    expect(r).toMatchObject({ status: "complete", ran: 1, faulted: 0 });
+    expect(attempts[0]?.end?.armRow).toMatchObject({
+      claim: "no-claim",
+      accepted: false,
+      cause: loopEndCause("unknown-tool"),
+    });
+    // A built-in tool name, or no name at all, is the same.
+    for (const name of ["Bash", "WebFetch", "mcp__myco-gate__other"]) {
+      const again = await runWith({}, [name]);
+      expect(again.attempts[0]?.end?.armRow, name).toMatchObject({
+        claim: "no-claim",
+        cause: loopEndCause("unknown-tool"),
+      });
+    }
+  });
+
+  it("#742 round 3 (verdict B1 item 2): a record that misses an actuator call the transcript shows is a harness fault, never a row", async () => {
+    // A lost final write: the transcript shows 3 actuator calls, the record accounts for 2.
+    for (const [actuator, names] of [
+      [{ spent: 2 }, clicks(3)],
+      [{ spent: 0, calls: 0 }, ["mcp__myco-hcu__screenshot"]],
+      [{ spent: 1 }, []],
+    ] as const) {
+      const { r, attempts } = await runWith(actuator, names);
+      expect(r.status, JSON.stringify(names)).not.toBe("complete");
+      for (const a of attempts)
+        expect(a.end).toMatchObject({ outcome: "harness-fault", harnessClass: "transport-error" });
+    }
+  });
+
+  it("#742 round 3: a clean result that is not the --verbose message list is a harness fault: the tool calls cannot be checked", async () => {
+    const { r, attempts } = await runWith({}, [], result("Saved the edit.\nDONE"));
+    expect(r.status).not.toBe("complete");
+    for (const a of attempts)
+      expect(a.end).toMatchObject({ outcome: "harness-fault", harnessClass: "transport-error" });
+  });
+
+  it("no state record, or a malformed one: a harness fault (re-run in place), never a decided row", async () => {
+    for (const actuator of [null, "{not json", JSON.stringify({ spent: 30 })]) {
+      const { r, attempts } = await runWith(actuator);
+      expect(r.status, String(actuator)).not.toBe("complete");
+      expect(attempts.length, String(actuator)).toBeGreaterThan(0);
+      for (const a of attempts)
+        expect(a.end, String(actuator)).toMatchObject({
+          outcome: "harness-fault",
+          harnessClass: "transport-error",
+        });
+    }
+  });
+
+  it("a stale state record from before the spawn is removed, so it cannot stand in for this attempt's", async () => {
+    const { plan, transport } = setup(result("x\nDONE"), 0, false, false, null);
+    const stale = join(dirname(plan.mcpConfigPath), ACTUATOR_STATE_FILE);
+    writeFileSync(stale, JSON.stringify(actuatorRecord()));
+    await expect(transport.runAgent(plan, null)).rejects.toMatchObject({
+      harnessClass: "transport-error",
+    });
+  });
+
+  it("readActuatorStateFile and parseActuatorState accept only this build's exact record", () => {
+    const dir = tmp();
+    const path = join(dir, ACTUATOR_STATE_FILE);
+    const good = actuatorRecord({ spent: 30, screenshots: 30 });
+    writeFileSync(path, JSON.stringify(good));
+    expect(readActuatorStateFile(path)).toEqual(good);
+    const ended = actuatorRecord({
+      spent: 2,
+      ended: true,
+      endCode: "invalid-action",
+      endedAt: 3,
+      calls: 4,
+    });
+    expect(parseActuatorState(JSON.stringify(ended))).toEqual(ended);
+    for (const bad of [
+      { ...good, schema: "x" },
+      { ...good, budget: 31 },
+      { ...good, spent: 31 },
+      { ...good, spent: -1 },
+      { ...good, spent: 1.5 },
+      { ...good, screenshots: "3" },
+      { ...good, ended: 1 },
+      { ...good, endCode: 3 },
+      { ...good, extra: true },
+      // #742 round 3: the per-call account must be consistent.
+      { ...good, calls: -1 },
+      { ...good, sentAt: good.sentAt.slice(1) },
+      { ...good, sentAt: [...good.sentAt.slice(0, 29), 29] },
+      { ...good, sentAt: [0, ...good.sentAt.slice(1)] },
+      { ...good, endedAt: 3 },
+      { ...good, ended: true },
+      { ...good, endCode: "invalid-action" },
+      { ...good, ended: true, endCode: "step-budget", endedAt: 30 },
+      { ...good, ended: true, endCode: "INVALID_ACTION", endedAt: 30 },
+      { ...ended, endedAt: 1 },
+      { ...ended, endedAt: 0 },
+      [good],
+      null,
+    ]) {
+      expect(parseActuatorState(JSON.stringify(bad)), JSON.stringify(bad)).toBeNull();
+      writeFileSync(path, JSON.stringify(bad));
+      expect(() => readActuatorStateFile(path)).toThrow(HarnessFault);
+    }
+    expect(() => readActuatorStateFile(join(dir, "missing.json"))).toThrow(HarnessFault);
   });
 });

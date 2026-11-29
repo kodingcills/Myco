@@ -57,8 +57,8 @@
  *    provided the value is exact at that many decimals; thousands grouping is display only
  *    and is not rendered (the fixture has none);
  *  - a number in a date format: the ISO day "YYYY-MM-DD" (1900 or 1904 date system). A
- *    serial no real day has (below 1, the phantom 1900-02-29 = serial 60, past 9999-12-31)
- *    is the impossible-date marker, which equals no expected cell: refuted (R1's
+ *    serial no real day has (below 1 in the 1900 system, below 0 in the 1904 system; the
+ *    phantom 1900-02-29 = serial 60; past 9999-12-31) is the impossible-date marker, which equals no expected cell: refuted (R1's
  *    impossible-date rule, as an impossible date written as text is refuted on the CSV
  *    path). A serial with a time of day is not a date and is refuted the same way;
  *  - booleans, error values, numbers whose format the gate does not render (percent,
