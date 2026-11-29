@@ -18,9 +18,14 @@
  * (`--write`) or checks the committed file is byte-identical (`--check`). `hash` prints the
  * pre-registration hash (SHA-256 over canonical JSON of prereg.json).
  *
+ * The pack's recorded commit must hold this pre-registration (`git show`; the shared
+ * capability-analysis guard, #652), else it is refused `PREREG_COMMIT_MISMATCH`.
+ *
  * Offline, $0: no model, no network, no VM. Exit codes: 0 analysed / ok, 1 refused or
- * mismatch (codes on stdout), 3 usage error.
+ * mismatch (codes on stdout), 2 analysed while a lead ruling is pending
+ * (`LEAD_RULING_PENDING`: nothing is shown; #652 rule 1), 3 usage error.
  */
+import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { analyseRPack } from "../src/recording-eval/analysis.ts";
@@ -119,9 +124,24 @@ function main(argv: readonly string[]): number {
     grades: readJsonl(join(pack, "grades.jsonl")),
     evidence,
     markers,
+    preregHashAtCommit,
   });
   out(JSON.stringify(result, null, 2));
-  return result.status === "analysed" ? 0 : 1;
+  if (result.status !== "analysed") return 1;
+  // #652 rule 1: an analysis with a lead ruling pending never exits 0.
+  return result.leadRulingPending > 0 ? 2 : 0;
+}
+
+/** The pre-registration hash as committed at `commit` (`git show`), or null (#652 rule 3). */
+function preregHashAtCommit(commit: string): string | null {
+  if (!/^[0-9a-f]{40}$/.test(commit)) return null;
+  const r = spawnSync("git", ["show", `${commit}:${PREREG}`], { cwd: ROOT, encoding: "utf8" });
+  if (r.status !== 0) return null;
+  try {
+    return canonicalSha256(JSON.parse(r.stdout));
+  } catch {
+    return null;
+  }
 }
 
 try {

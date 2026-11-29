@@ -95,7 +95,7 @@
   "analysis": [
     {
       "path": "src/orchestrate/v-bar.ts",
-      "sha256": "d316e89dfadf07fcb92e1e33c78ff48349216a70fd44aef9f842c332d806d190"
+      "sha256": "51856801193b0b0f4a28a340022cfd01be4c1931ee9876ae3e54624d926d19f1"
     },
     {
       "path": "src/orchestrate/v-prereg.ts",
@@ -103,7 +103,11 @@
     },
     {
       "path": "scripts/orch-v-bar.ts",
-      "sha256": "a99ec3c028514568b83e39be5f5aa5f8ee2bac41818c612f4c267130386b50d4"
+      "sha256": "31a17995229988f2921dc20caebc98fd13c1a3a62889f9f53e7cfec3e535fd36"
+    },
+    {
+      "path": "src/capability/analysis-guard.ts",
+      "sha256": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358"
     }
   ],
   "analysisCommand": "npx tsx scripts/orch-v-bar.ts --pack <pack.json>",
