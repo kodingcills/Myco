@@ -73,10 +73,17 @@ export async function startWatchDemo(opts: WatchDemoOptions): Promise<WatchDemo>
     frames,
   });
   const steps = new Map<string, number>();
-  const writeFrame = (runId: string, svg: (step: number) => string) => {
+  /**
+   * Draw and serve one frame. Returns the SVG exactly as the frame source now serves it, so
+   * the demo's in-memory timeline (B1) hashes the served bytes; nothing if it was not kept.
+   */
+  const writeFrame = (runId: string, svg: (step: number) => string): string | undefined => {
     const step = (steps.get(runId) ?? 0) + 1;
     steps.set(runId, step);
-    frames.push(runId, svg(step));
+    const drawn = svg(step);
+    const before = frames.count(runId);
+    frames.push(runId, drawn);
+    return frames.count(runId) > before ? drawn : undefined;
   };
   const done =
     opts.family === "calc-multi-step"
