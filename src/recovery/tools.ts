@@ -25,7 +25,10 @@
  *
  * Bounded document access (#601 N1, N3, F2): the size cap is handed to the reader before it
  * reads; every read and write has a hard timeout; and `close()` waits (bounded) for operations
- * already in flight, reporting `drained: false` when one outlives the deadline.
+ * already in flight, reporting `drained: false` when one outlives the deadline. A write whose
+ * call timed out may still land later, so the tools latch it (`writeTimedOut` in the `close()`
+ * result, `ok: "unknown"` in the operator log): from then on the guest document is unknown and
+ * the trial fails closed as a harness fault, never as an agent outcome.
  */
 import { createHash, randomBytes } from "node:crypto";
 import type { ToolClass } from "../integrity/surface.ts";
@@ -177,9 +180,14 @@ function within<T>(p: Promise<T>, ms: number): Promise<{ value: T } | "timeout">
   return Promise.race([p.then((value) => ({ value })), expired]).finally(() => clearTimeout(timer));
 }
 
+/** The longest delay `setTimeout` honours (2^31-1 ms); Node fires a longer one after 1 ms. */
+export const MAX_TIMER_MS = 2_147_483_647;
+
 function positiveMs(name: string, ms: number): number {
-  if (!Number.isSafeInteger(ms) || ms < 1)
-    throw new Error(`${name} must be a positive integer of milliseconds, got ${String(ms)}`);
+  if (!Number.isSafeInteger(ms) || ms < 1 || ms > MAX_TIMER_MS)
+    throw new Error(
+      `${name} must be an integer from 1 to ${MAX_TIMER_MS} milliseconds, got ${String(ms)}`,
+    );
   return ms;
 }
 
@@ -187,9 +195,14 @@ function positiveMs(name: string, ms: number): number {
 export interface RecoveryEvent {
   readonly seq: number;
   readonly tool: string;
-  readonly ok: boolean;
+  /**
+   * Whether the call did what it asked. `"unknown"`: a write whose call timed out; it may
+   * still land, so whether the document changed is not known (the agent was told `code`).
+   */
+  readonly ok: boolean | "unknown";
+  /** The code the agent was answered with (absent on success). */
   readonly code?: RecoveryCode;
-  /** sha256 of the bytes taken or written (absent when nothing was). */
+  /** sha256 of the bytes taken or written, or of the bytes a timed-out write may have written. */
   readonly sha256?: string;
 }
 
@@ -227,9 +240,15 @@ export interface RecoveryToolsOptions {
   readonly drainTimeoutMs?: number;
 }
 
-/** What `close()` found: `drained` is false when an operation was still in flight at the deadline. */
+/** What `close()` found. Either flag means the guest document is unknown. */
 export interface RecoveryClose {
+  /** False when an operation was still in flight at the drain deadline. */
   readonly drained: boolean;
+  /**
+   * True when any write's call timed out during the attempt: the write may have landed after
+   * the agent was told `DOCUMENT_WRITE_FAILED`, even if it has settled by now.
+   */
+  readonly writeTimedOut: boolean;
 }
 
 /** One attempt's recovery tools. Build a fresh instance per attempt; `close()` when it ends. */
@@ -246,6 +265,8 @@ export class RecoveryTools {
   /** Guest-document operations started and not yet settled (each settles, never rejects). */
   readonly #inflight = new Set<Promise<void>>();
   #closed = false;
+  /** Latched when a write's call times out; never cleared (see `RecoveryClose`). */
+  #writeTimedOut = false;
 
   constructor(opts: RecoveryToolsOptions) {
     this.#document = opts.document;
@@ -271,15 +292,17 @@ export class RecoveryTools {
    * every guest-document operation already in flight to settle (#601 N1/F3), so a restore that
    * started before the close cannot land after the harness has moved on (capture, or the next
    * attempt's handed document). Never rejects. `drained: false` means an operation was still in
-   * flight at the deadline: the caller must treat the guest document as unknown.
+   * flight at the deadline, and `writeTimedOut: true` that a write outlived its call; either
+   * way the caller must treat the guest document as unknown.
    */
   async close(): Promise<RecoveryClose> {
     this.#closed = true;
     this.#store.clear();
     const pending = [...this.#inflight];
-    if (pending.length === 0) return { drained: true };
-    const settled = await within(Promise.all(pending), this.#drainTimeoutMs);
-    return { drained: settled !== "timeout" };
+    const drained =
+      pending.length === 0 ||
+      (await within(Promise.all(pending), this.#drainTimeoutMs)) !== "timeout";
+    return { drained, writeTimedOut: this.#writeTimedOut };
   }
 
   /** Start a guest-document operation now, tracked until it settles. */
@@ -302,11 +325,16 @@ export class RecoveryTools {
     return p;
   }
 
-  #log(tool: string, reply: RecoveryReply, bytes?: Uint8Array): RecoveryReply {
+  #log(
+    tool: string,
+    reply: RecoveryReply,
+    bytes?: Uint8Array,
+    outcome: boolean | "unknown" = reply.ok,
+  ): RecoveryReply {
     this.#events.push({
       seq: this.#events.length,
       tool,
-      ok: reply.ok,
+      ok: outcome,
       ...(reply.ok ? {} : { code: reply.code }),
       ...(bytes === undefined ? {} : { sha256: sha256(bytes) }),
     });
@@ -371,7 +399,11 @@ export class RecoveryTools {
         this.#track(() => this.#document.write(Uint8Array.from(bytes))),
         this.#documentTimeoutMs,
       );
-      if (done === "timeout") return this.#log(tool, { ok: false, code: "DOCUMENT_WRITE_FAILED" });
+      if (done === "timeout") {
+        // The write is still running and may land: the document is now unknown (D1).
+        this.#writeTimedOut = true;
+        return this.#log(tool, { ok: false, code: "DOCUMENT_WRITE_FAILED" }, bytes, "unknown");
+      }
     } catch {
       return this.#log(tool, { ok: false, code: "DOCUMENT_WRITE_FAILED" });
     }

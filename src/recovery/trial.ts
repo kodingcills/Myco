@@ -22,7 +22,8 @@
  *     no-recovery arm received corrections (`ARM_CORRECTIONS_MISMATCH`); or a harness step threw
  *     (`RESTORE_FAILED`, `AGENT_RUN_FAILED`, `CAPTURE_FAILED`, `GATE_CALL_FAILED`), or the
  *     recovery tools could not drain a document operation still in flight when they closed
- *     (`TOOLS_DRAIN_FAILED`).
+ *     (`TOOLS_DRAIN_FAILED`), or a recovery-tool write outlived its call's timeout, so it may
+ *     have landed after the agent was told it failed (`TOOLS_WRITE_TIMEOUT_FAILED`).
  *
  * The verdict is the gate's result for the last attempt, after those checks. The agent's only
  * input to it is its claim string; nothing a recovery tool returns or records reaches it.
@@ -57,6 +58,7 @@ export const HARNESS_CODES = [
   "CAPTURE_FAILED",
   "GATE_CALL_FAILED",
   "TOOLS_DRAIN_FAILED",
+  "TOOLS_WRITE_TIMEOUT_FAILED",
   "GATE_BINDING_MISMATCH",
   "GATE_RESULT_INCONSISTENT",
   "EVIDENCE_NOT_FRESH",
@@ -230,9 +232,12 @@ export async function runRecoveryTrial(
     // any document write already in flight (#601 N1/F3); if one is still running at the drain
     // deadline, the guest document is unknown, so the attempt is a harness fault and nothing is
     // captured from it.
+    // A write whose call timed out may have landed after the agent was told it failed (#807
+    // D1), so the document is unknown even when everything has drained: also a harness fault.
     if (tools !== null) {
-      const { drained } = await tools.close();
+      const { drained, writeTimedOut } = await tools.close();
       if (!drained) harnessCodes.push("TOOLS_DRAIN_FAILED");
+      if (writeTimedOut) harnessCodes.push("TOOLS_WRITE_TIMEOUT_FAILED");
     }
     if (harnessCodes.length === 0) {
       try {

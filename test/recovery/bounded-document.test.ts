@@ -16,6 +16,7 @@ import {
   DOCUMENT_TIMEOUT_MS,
   DRAIN_TIMEOUT_MS,
   type GuestDocument,
+  MAX_TIMER_MS,
   RECOVERY_DOCUMENT_LIMIT,
   RecoveryTools,
   StepMeter,
@@ -96,7 +97,15 @@ describe("K22 (#601 N3). the size cap reaches the reader before anything is read
   });
 
   it("a reader returning anything but bytes is DOCUMENT_UNREADABLE", async () => {
-    for (const bad of [[1, 2, 3], "doc", null, { byteLength: 1 }]) {
+    for (const bad of [
+      [1, 2, 3],
+      "doc",
+      null,
+      { byteLength: 1 },
+      new Uint16Array([1, 2]),
+      new DataView(new ArrayBuffer(2)),
+      new ArrayBuffer(2),
+    ]) {
       const document = {
         read: async () => bad,
         write: async () => {},
@@ -110,11 +119,9 @@ describe("K22 (#601 N3). the size cap reaches the reader before anything is read
 });
 
 describe("K23 (#601 F2). every document read and write has a hard timeout", () => {
-  it("defaults are finite and positive", () => {
-    expect(DOCUMENT_TIMEOUT_MS).toBeGreaterThan(0);
-    expect(Number.isSafeInteger(DOCUMENT_TIMEOUT_MS)).toBe(true);
-    expect(DRAIN_TIMEOUT_MS).toBeGreaterThan(0);
-    expect(Number.isSafeInteger(DRAIN_TIMEOUT_MS)).toBe(true);
+  it("defaults are 30 s each, as documented", () => {
+    expect(DOCUMENT_TIMEOUT_MS).toBe(30_000);
+    expect(DRAIN_TIMEOUT_MS).toBe(30_000);
   });
 
   it("a read that never returns makes checkpoint_take DOCUMENT_UNREADABLE, not a hang", async () => {
@@ -149,10 +156,23 @@ describe("K23 (#601 F2). every document read and write has a hard timeout", () =
 
   it("invalid timeouts are refused at construction", () => {
     const document: GuestDocument = { read: async () => enc("x"), write: async () => {} };
-    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    for (const bad of [
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      MAX_TIMER_MS + 1,
+      3_000_000_000,
+    ]) {
       expect(() => build(document, { documentTimeoutMs: bad })).toThrow(/documentTimeoutMs/);
       expect(() => build(document, { drainTimeoutMs: bad })).toThrow(/drainTimeoutMs/);
     }
+    // The largest delay a timer honours is accepted.
+    expect(MAX_TIMER_MS).toBe(2 ** 31 - 1);
+    expect(() =>
+      build(document, { documentTimeoutMs: MAX_TIMER_MS, drainTimeoutMs: MAX_TIMER_MS }),
+    ).not.toThrow();
   });
 });
 
@@ -175,9 +195,56 @@ describe("K24 (#601 N1/F3). close() drains operations already in flight", () => 
     await sleep(10);
     expect(order).toEqual([]);
     g.release();
-    expect(await settleWithin(closing)).toEqual({ drained: true });
+    expect(await settleWithin(closing)).toEqual({ drained: true, writeTimedOut: false });
     expect(order).toEqual(["write landed", "close resolved"]);
     expect(await call).toEqual({ ok: true });
+  });
+
+  it("D2: two writes in flight at close(): close() resolves only after BOTH land", async () => {
+    const order: string[] = [];
+    const g1 = gate();
+    const g2 = gate();
+    const gates = [g1, g2];
+    let n = 0;
+    const t = build({
+      read: async () => enc("x"),
+      write: async () => {
+        const i = n++;
+        await (gates[i] as ReturnType<typeof gate>).opened;
+        order.push(`write ${i + 1} landed`);
+      },
+    });
+    const first = t.call("snapshot_restore_start");
+    const second = t.call("snapshot_restore_start");
+    const closing = t.close().then((r) => {
+      order.push("close resolved");
+      return r;
+    });
+    g1.release();
+    await sleep(20);
+    // The first write has landed; the second is still running, so close() has not resolved.
+    expect(order).toEqual(["write 1 landed"]);
+    g2.release();
+    expect(await settleWithin(closing)).toEqual({ drained: true, writeTimedOut: false });
+    expect(order).toEqual(["write 1 landed", "write 2 landed", "close resolved"]);
+    expect([await first, await second]).toEqual([{ ok: true }, { ok: true }]);
+  });
+
+  it("D2: two writes in flight, one outliving the drain deadline: drained: false", async () => {
+    const g1 = gate();
+    let n = 0;
+    const t = build(
+      {
+        read: async () => enc("x"),
+        write: async () => (n++ === 0 ? g1.opened : never<void>()),
+      },
+      { drainTimeoutMs: 50 },
+    );
+    void t.call("snapshot_restore_start");
+    void t.call("snapshot_restore_start");
+    const closing = t.close();
+    g1.release();
+    expect(await settleWithin(closing)).toEqual({ drained: false, writeTimedOut: false });
   });
 
   it("a write the call gave up on (document timeout) is still drained by close()", async () => {
@@ -204,20 +271,79 @@ describe("K24 (#601 N1/F3). close() drains operations already in flight", () => 
     await sleep(10);
     expect(order).toEqual([]);
     g.release();
-    expect(await settleWithin(closing)).toEqual({ drained: true });
+    // Drained, but the write outlived its call: the document is unknown (D1).
+    expect(await settleWithin(closing)).toEqual({ drained: true, writeTimedOut: true });
     expect(order).toEqual(["write landed", "close resolved"]);
+  });
+
+  it("D1: a timed-out write is latched and logged as unknown, even once it has landed", async () => {
+    let landed = 0;
+    const t = build(
+      {
+        read: async () => enc("x"),
+        write: async () => {
+          await sleep(40);
+          landed++;
+        },
+      },
+      { documentTimeoutMs: 5 },
+    );
+    expect(await settleWithin(t.call("snapshot_restore_start"))).toEqual({
+      ok: false,
+      code: "DOCUMENT_WRITE_FAILED",
+    });
+    await sleep(80);
+    expect(landed).toBe(1);
+    // Nothing is in flight any more, yet the latch holds.
+    expect(await settleWithin(t.close(), 50)).toEqual({ drained: true, writeTimedOut: true });
+    const [ev] = t.events();
+    expect(ev?.ok).toBe("unknown");
+    expect(ev?.ok).not.toBe(false);
+    expect(ev?.code).toBe("DOCUMENT_WRITE_FAILED");
+    expect(ev?.sha256).toBe(sha(enc("handed")));
+  });
+
+  it("a write that fails promptly is a known failure: ok: false, no latch", async () => {
+    const t = build({
+      read: async () => enc("x"),
+      write: async () => {
+        throw new Error("unwritable");
+      },
+    });
+    expect(await t.call("snapshot_restore_start")).toEqual({
+      ok: false,
+      code: "DOCUMENT_WRITE_FAILED",
+    });
+    expect(t.events().map((e) => e.ok)).toEqual([false]);
+    expect(await t.close()).toEqual({ drained: true, writeTimedOut: false });
+  });
+
+  it("a read that times out does not latch: a read cannot change the document", async () => {
+    const t = build(
+      {
+        read: async () => {
+          await sleep(30);
+          return enc("x");
+        },
+        write: async () => {},
+      },
+      { documentTimeoutMs: 5 },
+    );
+    expect(await t.call("checkpoint_take")).toEqual({ ok: false, code: "DOCUMENT_UNREADABLE" });
+    expect(await settleWithin(t.close())).toEqual({ drained: true, writeTimedOut: false });
+    expect(t.events().map((e) => e.ok)).toEqual([false]);
   });
 
   it("a write still running at the drain deadline gives drained: false, promptly", async () => {
     const t = build({ read: async () => enc("x"), write: never }, { drainTimeoutMs: 20 });
     void t.call("snapshot_restore_start");
-    expect(await settleWithin(t.close())).toEqual({ drained: false });
+    expect(await settleWithin(t.close())).toEqual({ drained: false, writeTimedOut: false });
   });
 
   it("a read still running at the drain deadline gives drained: false", async () => {
     const t = build({ read: never, write: async () => {} }, { drainTimeoutMs: 20 });
     const take = t.call("checkpoint_take");
-    expect(await settleWithin(t.close())).toEqual({ drained: false });
+    expect(await settleWithin(t.close())).toEqual({ drained: false, writeTimedOut: false });
     // The take itself is answered by its own timeout or the close, never with an id.
     void take;
   });
@@ -234,7 +360,7 @@ describe("K24 (#601 N1/F3). close() drains operations already in flight", () => 
     const call = t.call("snapshot_restore_start");
     const closing = t.close();
     g.release();
-    expect(await settleWithin(closing)).toEqual({ drained: true });
+    expect(await settleWithin(closing)).toEqual({ drained: true, writeTimedOut: false });
     expect(await call).toEqual({ ok: false, code: "DOCUMENT_WRITE_FAILED" });
   });
 
@@ -247,7 +373,7 @@ describe("K24 (#601 N1/F3). close() drains operations already in flight", () => 
       },
     });
     expect(await t.call("snapshot_restore_start")).toEqual({ ok: true });
-    expect(await settleWithin(t.close(), 50)).toEqual({ drained: true });
+    expect(await settleWithin(t.close(), 50)).toEqual({ drained: true, writeTimedOut: false });
     expect(await t.call("snapshot_restore_start")).toEqual({ ok: false, code: "TOOLS_CLOSED" });
     expect(writes).toBe(1);
   });
@@ -332,6 +458,55 @@ describe("K24 (trial). capture waits for the drain; an undrained close is a harn
     expect(w.log).toEqual(["start 1", "end 1 harness-fault TOOLS_DRAIN_FAILED"]);
     // The agent's finished document is still in the guest; it was never judged.
     expect(dec(readFileSync(w.guestFile))).toBe(doc(STEPS));
+  });
+
+  it("D1 probe: a write that times out (documentMs 20) and lands later (80 ms) is TOOLS_WRITE_TIMEOUT_FAILED, never a decided outcome", async () => {
+    let state = { armed: false, captured: 0 };
+    const replies: unknown[] = [];
+    const agent: Agent = async (ctx, w) => {
+      state.armed = true;
+      replies.push(await ctx.tools?.call("snapshot_restore_start", {}));
+      // Told the restore failed, the agent finishes the task correctly and claims done.
+      w.setGuest(STEPS);
+      return { claim: "done" };
+    };
+    const w = world(agent, { corrections: true });
+    const d = delayedGuest(w, () => sleep(80));
+    state = d.state;
+    const record = await settleWithin(
+      runRecoveryTrial(
+        {
+          ...w.harness,
+          guest: d.guest,
+          capture: async (n) => {
+            state.captured++;
+            return w.harness.capture(n);
+          },
+        },
+        { arm: "K", toolTimeouts: { documentMs: 20 } },
+      ),
+      3000,
+    );
+    if (record === PENDING) throw new Error("trial did not finish");
+    expect(replies).toEqual([{ ok: false, code: "DOCUMENT_WRITE_FAILED" }]);
+    // The late write did land: the guest now holds the handed document, not the agent's.
+    expect(dec(readFileSync(w.guestFile))).toBe(doc([]));
+    expect(HARNESS_CODES).toContain("TOOLS_WRITE_TIMEOUT_FAILED");
+    expect(record.attempts).toHaveLength(1);
+    const a = record.attempts[0];
+    expect(a?.harnessCodes).toEqual(["TOOLS_WRITE_TIMEOUT_FAILED"]);
+    expect(a?.verdict).toBe("uncertain");
+    expect(a?.gateVerdict).toBeNull();
+    expect(a?.capturedSha256).toBeNull();
+    expect(record.verdict).toBe("uncertain");
+    expect(record.accepted).toBe(false);
+    expect(state.captured).toBe(0);
+    expect(w.results).toEqual([]);
+    expect(w.log).toEqual(["start 1", "end 1 harness-fault TOOLS_WRITE_TIMEOUT_FAILED"]);
+    // The operator log records the restore as unknown, not as a failed write.
+    expect(a?.recoveryEvents.map((e) => [e.tool, e.ok, e.code])).toEqual([
+      ["snapshot_restore_start", "unknown", "DOCUMENT_WRITE_FAILED"],
+    ]);
   });
 
   it("the trial hands toolTimeouts.documentMs to the tools: a read slower than it is refused, a faster one is not", async () => {

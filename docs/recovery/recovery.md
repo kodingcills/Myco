@@ -51,8 +51,9 @@ hash ever reaches the agent.
     evidence from being re-used;
   - the no-recovery arm received corrections (`ARM_CORRECTIONS_MISMATCH`);
   - a harness step threw (`RESTORE_FAILED`, `AGENT_RUN_FAILED`, `CAPTURE_FAILED`,
-    `GATE_CALL_FAILED`), or the tools could not drain an in-flight document operation when
-    they closed (`TOOLS_DRAIN_FAILED`). These are logged as harness faults.
+    `GATE_CALL_FAILED`), the tools could not drain an in-flight document operation when
+    they closed (`TOOLS_DRAIN_FAILED`), or a recovery-tool write outlived its call's timeout
+    (`TOOLS_WRITE_TIMEOUT_FAILED`). These are logged as harness faults.
 - **No second chance that hides the first.** Every attempt is kept, in order, with its outcome,
   steps, time, cost and recovery-tool log, and is appended to the attempt log as it runs. That
   includes failed attempts, rolled-back ones and harness-faulted ones.
@@ -70,7 +71,12 @@ hash ever reaches the agent.
   that started before the close lands before capture, not after it or in the next attempt. If
   an operation is still running at the deadline, the guest document is unknown. The attempt
   then fails closed as a harness fault (`TOOLS_DRAIN_FAILED`): `uncertain`, nothing captured,
-  the gate not asked, no retry.
+  the gate not asked, no retry. A write whose call timed out is a harness fault too, even
+  once it has drained (`TOOLS_WRITE_TIMEOUT_FAILED`, the same fail-closed path). The agent
+  was told `DOCUMENT_WRITE_FAILED`, but the write may have landed afterwards, so the guest
+  document is unknown; a slow guest is never recorded as the agent's outcome. The tools latch
+  this (`close()` returns `writeTimedOut: true`), and the operator log records that write as
+  `ok: "unknown"`, not `ok: false`. Both timeouts must be 1 to 2^31-1 ms (`MAX_TIMER_MS`).
 
 ## Arms
 
@@ -243,7 +249,7 @@ it equal to the gate's `STATE_FILE_LIMIT`.
 | #601 | N5 grade check, N6 evidence default, F6 fault kind, S1, S2, `"DONE"` near-miss | `batch.test.ts` "#601 follow-ups", K15 |
 | K22 | #601 N3: the size cap reaches the reader before it reads; oversized or non-byte results are refused | `bounded-document.test.ts` K22 |
 | K23 | #601 F2 (the tools' part): every guest-document read and write has a hard timeout | `bounded-document.test.ts` K23 |
-| K24 | #601 N1/F3: `close()` drains in-flight operations before capture; an undrained close is `TOOLS_DRAIN_FAILED` | `bounded-document.test.ts` K24 |
+| K24 | #601 N1/F3: `close()` drains every in-flight operation before capture; an undrained close is `TOOLS_DRAIN_FAILED`; a write that outlived its call is `TOOLS_WRITE_TIMEOUT_FAILED`, logged `ok: "unknown"` | `bounded-document.test.ts` K24, D1, D2 |
 
 ## Not built here (follow-ups)
 
