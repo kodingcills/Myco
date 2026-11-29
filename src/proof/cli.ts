@@ -33,7 +33,7 @@
  * 2 usage. Output is JSON on stdout; it never echoes a redacted value, and is itself scanned
  * before it is printed (a leak there prints only the error codes).
  */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { findLeaks, type RedactionContext } from "./backstop.ts";
@@ -51,6 +51,7 @@ import { assertPilotOutside, pilotProofInput, writePilotBundle } from "./from-pi
 import { hostIdentity, type IdentityContext } from "./identity.ts";
 import { parseLedgerJsonl } from "./ledger.ts";
 import { ProofReportError, renderProofReport } from "./report.ts";
+import { assertOutOutside, fileRoots, writeOutside } from "./safe-out.ts";
 
 export interface CliIo {
   readonly out: (text: string) => void;
@@ -174,7 +175,13 @@ type RawStep =
   | ProofStep
   | (Omit<Extract<ProofStep, { kind: "evidence" }>, "content"> & { contentFile: string });
 
-function loadRunInput(path: string): ProofRunInput {
+/**
+ * Load RUN.json. Every file it references is pushed onto `reads` (resolved), so `export` can
+ * refuse an `--out` inside the directory of any file it read (#737). A reference is read at
+ * exactly the string pushed (already normalised by `resolve`, so no `..` is left in it), and
+ * `fileRoots` resolves that same string as the kernel does: the roots are the files read.
+ */
+function loadRunInput(path: string, reads: string[]): ProofRunInput {
   const base = dirname(resolve(path));
   const raw = JSON.parse(readFileSync(path, "utf8")) as Omit<ProofRunInput, "steps" | "ledger"> & {
     steps: RawStep[];
@@ -188,7 +195,9 @@ function loadRunInput(path: string): ProofRunInput {
   };
   const within = (rel: string) => {
     if (isAbsolute(rel)) throw new UsageError("file references in RUN.json must be relative");
-    return resolve(base, rel);
+    const at = resolve(base, rel);
+    reads.push(at);
+    return at;
   };
   const steps: ProofStep[] = raw.steps.map((s) => {
     if (s.kind === "evidence" && "contentFile" in s) {
@@ -246,8 +255,17 @@ export function main(argv: readonly string[], io: CliIo): number {
     if (command === "export") {
       const out = flags.get("--out");
       if (out === undefined) throw new UsageError("export needs --out");
-      const bundle = exportProofBundle(loadRunInput(input), hostRedaction(forbid, users), identity);
-      writeFileSync(out, serializeProofBundle(bundle));
+      // Refused before anything is read: export never writes into the run directory (#737).
+      // RUN.json's directory as named and, if RUN.json is a symlink, its real directory (B1),
+      // each resolved as the kernel does and as text (B2, `safe-out.ts`).
+      const runRoots = fileRoots(input);
+      assertOutOutside(out, runRoots);
+      const reads: string[] = [];
+      const run = loadRunInput(input, reads);
+      const bundle = exportProofBundle(run, hostRedaction(forbid, users), identity);
+      // Nor into the directory of any file RUN.json referenced (one may sit outside runDir),
+      // as named or real (a referenced file may be a symlink out of its directory).
+      writeOutside(out, [...runRoots, ...reads.flatMap(fileRoots)], serializeProofBundle(bundle));
       emit(io, { ok: true, head: bundle.head, records: bundle.records.length }, outCtx);
       return 0;
     }
@@ -278,15 +296,31 @@ export function main(argv: readonly string[], io: CliIo): number {
       return 0;
     }
 
+    // report: refused before anything is read. Its inputs are the bundle's directory, the
+    // evidence directory it re-checks and the episode's directory; --out may be in none (#737).
+    const out = flags.get("--out");
+    let reportRoots: string[] = [];
+    if (command === "report") {
+      if (out === undefined) throw new UsageError("report needs --out");
+      const evidenceDir = flags.get("--evidence-dir");
+      const episode = flags.get("--episode");
+      // Files contribute their directory as named and their real directory (B1); the evidence
+      // directory is resolved, symlinks followed, by the containment check itself. Every root is
+      // resolved as the kernel does and as text (B2, `safe-out.ts`).
+      reportRoots = [
+        ...fileRoots(input),
+        ...(evidenceDir === undefined ? [] : [evidenceDir]),
+        ...(episode === undefined ? [] : fileRoots(episode)),
+      ];
+      assertOutOutside(out, reportRoots);
+    }
     const text = readFileSync(input, "utf8");
     const options = verifyOptions(flags, forbid, users, identity);
     const result = verifyProofBundle(text, options);
-    if (command === "verify") {
+    if (command === "verify" || out === undefined) {
       emit(io, result, outCtx, true);
       return result.ok ? 0 : 1;
     }
-    const out = flags.get("--out");
-    if (out === undefined) throw new UsageError("report needs --out");
     if (!result.ok) {
       emit(io, result, outCtx, true);
       return 1;
@@ -296,7 +330,7 @@ export function main(argv: readonly string[], io: CliIo): number {
       result,
       options.redaction ?? forbidRedaction(forbid, users),
     );
-    writeFileSync(out, html);
+    writeOutside(out, reportRoots, html);
     emit(io, { ok: true, head: result.head }, outCtx);
     return 0;
   } catch (error) {

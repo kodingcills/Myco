@@ -66,6 +66,36 @@ npx tsx scripts/proof.ts verify bundle.json [--evidence-dir D] [--episode E] [--
 npx tsx scripts/proof.ts report bundle.json --out report.html [verify flags]
 ```
 
+**Where `--out` may go (#737).** `export` and `report` follow the same rules as
+`export-pilot` (`src/proof/safe-out.ts`). Every path, `--out` and each input, is resolved the
+way the kernel resolves it: one component at a time, each symlink followed when it is reached,
+so a `..` goes up from a symlinked directory's real target, never from the link's own directory.
+The containment check and the write each resolve `--out` this way, but the write re-resolves it
+without re-checking containment, so a path component changed by another process between the
+check and the rename is not detected (a concurrent local writer inside the output path is
+outside the harness trust model; narrowing it is a tracked follow-up). An `--out` with a `..` after a symlinked directory (where the kernel and a textual
+reading of the path disagree) is refused outright, wherever it points, and so is a `..` after a
+directory that does not exist, a path ending in `..`, and one that cannot be resolved (a symlink
+loop, a name under a file). First, `--out` may not lie inside an input directory, and may not
+itself be a symlink (even a dangling one, which a write would follow to create its target).
+Each input directory counts both as the kernel resolves it and as a textual reading of its path
+would reach it. The directory of an intermediate link in a chain of symlinks is not an input
+directory (the link itself is refused as `--out`, being a symlink). For `export`, the input
+directories are the directory of `RUN.json` (checked before anything is read) and the directory
+of every file `RUN.json` references (checked again before the write). For `report`, they are the
+directory of `bundle.json`, the `--evidence-dir` it re-checks and the directory of `--episode`,
+all checked before anything is read. An input file contributes two directories: the one it is
+named through and the one its real path lies in (every symlink followed, a symlink at the file
+itself included), so an `--out` at, or beside, the file a symlinked input points to is refused
+too. A hard link has no real path to find; the second rule covers it. Second, the output is written
+to a new temporary file in the real directory of the resolved `--out` and renamed onto it, so
+an existing `--out` that is a hard link to an input is replaced, never written through. So
+write bundles and reports to a directory of their own.
+
+| Out code | Refused when |
+|---|---|
+| `PROOF_OUT` | `export` or `report`: `--out` is inside an input directory, is a symlink, has a `..` after a symlinked or missing directory, or cannot be resolved (above) |
+
 Exit codes: 0 ok, 1 refused, 2 usage. `RUN.json` is a `ProofRunInput` (`src/proof/bundle.ts`)
 written by the harness, never by the agent. `RUN.json` may name `episodeFile`, the attempt's
 episode. Nothing from `RUN.json` is written as text (see "Allowlist export"). `--forbid-file`
@@ -84,10 +114,12 @@ and home directory.
 trial from what the R1 runner already leaves on disk, so no hand-written `RUN.json` is needed.
 `RUN_DIR` is the R1 pilot's `--out`, or one corrections A/B arm directory (the same runner writes
 both). It only reads; no runner file changes. It has no write path into the run either: an
-`--out` inside `RUN_DIR` or inside the directory of its external #518 anchor (symlinks followed
-on the path's existing prefix), or an `--out` that is itself a symlink, is refused before
-anything is read (`PROOF_PILOT_OUT`). The bundle is written to a temporary file beside `--out`
-and renamed into place, so an existing `--out` that is a hard link to a run file is replaced,
+`--out` inside `RUN_DIR` or inside the directory of its external #518 anchor, or an `--out`
+that is itself a symlink, is refused before anything is read (`PROOF_PILOT_OUT`). Paths are
+resolved the way the kernel resolves them, with the same refusals as `export` and `report`
+(a `..` after a symlinked or missing directory, an unresolvable path; see "Where `--out` may
+go"). The bundle is written to a temporary file in the real directory of the resolved `--out`
+and renamed onto it, so an existing `--out` that is a hard link to a run file is replaced,
 never written through. The result goes through `exportProofBundle` like any `RUN.json`, so the
 allowlist, the identity guard and the self-verify all still apply.
 
@@ -121,7 +153,7 @@ arm row (a `src/pilot/runner.ts` change, left to its owner).
 | Export code | Refused when |
 |---|---|
 | `PROOF_PILOT_TRIAL` | the trial key is not a closed id (it names a directory, so no separator and no `..` is ever joined), or it is not in the progress ledger exactly once |
-| `PROOF_PILOT_OUT` | `--out` is inside `RUN_DIR` or inside its external anchor directory, or is a symlink (checked before anything is read) |
+| `PROOF_PILOT_OUT` | `--out` is inside `RUN_DIR` or inside its external anchor directory, is a symlink, has a `..` after a symlinked or missing directory, or cannot be resolved (checked before anything is read) |
 | `PROOF_PILOT_PROGRESS` | no progress ledger, one that is a symlink, one that does not load, or one with no header (an empty file) |
 | `PROOF_PILOT_OPEN` | the trial has no end, or its end has no arm row (a crash closure) |
 | `PROOF_PILOT_MISMATCH` | the arm row names another trial or task |
