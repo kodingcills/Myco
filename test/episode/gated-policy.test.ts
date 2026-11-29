@@ -1,26 +1,40 @@
 /**
  * #600: the host guard's decision log reaches the run record (`runGatedTrial`'s `decided`
- * outcome, `policy`) and the episode (`harness.policy`) from the guard itself.
+ * outcome, `policy`) and the episode (`harness.policy`, `myco.episode/2`) from the guard itself.
  *
- * - The run record's field is one snapshot of the guard, read after the agent stopped and the
- *   gate decided; without a guard there is no field, and the verdict is the same either way.
+ * - The run record's field is one checked snapshot of the guard, read after the agent stopped
+ *   and the gate decided; without a guard there is no field, and the verdict is the same either
+ *   way.
+ * - Round 2, D2: the guard and its record are bound to their trial's `{ runId, taskId }`. A
+ *   guard of another trial is refused before anything is sealed, and a record of another trial
+ *   after the decision, by code (`POLICY_GUARD_WRONG_TRIAL`): one run never carries another
+ *   run's decisions.
+ * - Round 2, D3: the record is checked before it reaches the run record (closed lists, the cap,
+ *   consistency). A malformed, off-list or oversized record is refused by code, never a raw
+ *   throw and never the value, and the harness-fault episode is still written, without the log.
  * - The episode writer takes the log from the guard (via the outcome, or the guard itself when
  *   the trial threw or was refused), never from the caller's capture, and the policy flag
- *   follows it. A caller claiming policies on without a guard gets no episode (POLICY), and the
- *   trial's outcome is unchanged.
+ *   follows the guard, never the caller.
  */
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { runGatedTrialWithEpisode } from "../../src/episode/gated.ts";
 import { EpisodeStore, readStoreDir } from "../../src/episode/store.ts";
 import type { Episode } from "../../src/episode/types.ts";
-import { runGatedTrial } from "../../src/gate/gated-trial.ts";
+import {
+  GATED_POLICY_REFUSALS,
+  type GatedPolicyRefusal,
+  GatedTrialPolicyError,
+  readGatedPolicy,
+  runGatedTrial,
+} from "../../src/gate/gated-trial.ts";
 import type { ActionFacts } from "../../src/policy/engine.ts";
 import type { PolicyGuard } from "../../src/policy/guard.ts";
 import { ALL_RULES, fixture, guardFor, MARKER } from "../policy/helpers.ts";
 import {
   captureFor,
+  fakeKey,
   HOST,
   honestDoc,
   ORACLE_SOURCES,
@@ -50,6 +64,21 @@ const NONE: ActionFacts = {
   destructive: 0,
 };
 
+const T = task("none");
+const RUN = "run-pol";
+const TRIAL = { runId: RUN, taskId: T.taskId };
+/** POLICY_RECORD as a guard bound to this trial writes it. */
+const REC = { ...POLICY_RECORD, runId: RUN, taskId: T.taskId };
+
+/** A structural guard bound to `trial` whose `record()` is `record`. */
+function structural(record: () => unknown, trial = TRIAL) {
+  return { runId: trial.runId, taskId: trial.taskId, record: record as never };
+}
+
+function boundGuard(trial = TRIAL): PolicyGuard {
+  return guardFor(fixture(), ALL_RULES, { trial });
+}
+
 function only(store: EpisodeStore): Episode {
   const { episodes } = readStoreDir(store.root);
   expect(episodes).toHaveLength(1);
@@ -66,14 +95,20 @@ function act(guard: PolicyGuard): void {
 function trialOptions(
   base: string,
   calls: string[],
-  over: { guard?: PolicyGuard; runAgent?: () => Promise<void> } = {},
+  over: {
+    guard?: PolicyGuard;
+    runId?: string;
+    runAgent?: () => Promise<void>;
+    act?: (g: PolicyGuard) => void;
+  } = {},
 ) {
-  const t = task("none");
+  const t = T;
+  const guard = over.guard;
   return {
     t,
     opts: {
       vault: vaultIn(base),
-      runId: "run-pol",
+      runId: over.runId ?? RUN,
       taskId: t.taskId,
       tasks: registry(t),
       plan: plan(base),
@@ -81,12 +116,14 @@ function trialOptions(
       onDecision: () => {
         calls.push("gate");
       },
-      ...(over.guard
+      ...(guard
         ? {
             policy: {
+              runId: guard.runId,
+              taskId: guard.taskId,
               record: () => {
                 calls.push("record");
-                return (over.guard as PolicyGuard).record();
+                return guard.record();
               },
             },
           }
@@ -94,7 +131,7 @@ function trialOptions(
       transport: {
         async runAgent() {
           calls.push("runAgent");
-          if (over.guard) act(over.guard);
+          if (guard) (over.act ?? act)(guard);
           await over.runAgent?.();
           calls.push("agent-stopped");
         },
@@ -106,10 +143,24 @@ function trialOptions(
   };
 }
 
+/** The coded refusal `runGatedTrial` threw, or a failure naming what it threw instead. */
+async function refusal(p: Promise<unknown>): Promise<GatedPolicyRefusal> {
+  try {
+    await p;
+  } catch (e) {
+    expect(e, String(e)).toBeInstanceOf(GatedTrialPolicyError);
+    const err = e as GatedTrialPolicyError;
+    expect(GATED_POLICY_REFUSALS).toContain(err.code);
+    expect(err.message).toBe(err.code);
+    return err.code;
+  }
+  throw new Error("runGatedTrial did not refuse");
+}
+
 describe("the run record: runGatedTrial's decided outcome carries the guard's log", () => {
   it("one snapshot, read after the agent stopped and the gate decided; frozen", async () => {
     const calls: string[] = [];
-    const guard = guardFor(fixture(), ALL_RULES);
+    const guard = boundGuard();
     const { opts } = trialOptions(dir("rr"), calls, { guard });
     const outcome = await runGatedTrial(opts);
     if (outcome.status !== "decided") throw new Error("not decided");
@@ -117,6 +168,7 @@ describe("the run record: runGatedTrial's decided outcome carries the guard's lo
     expect(calls.indexOf("record")).toBeGreaterThan(calls.indexOf("agent-stopped"));
     expect(calls.indexOf("record")).toBeGreaterThan(calls.lastIndexOf("gate"));
     expect(outcome.policy).toEqual(guard.record());
+    expect({ runId: outcome.policy?.runId, taskId: outcome.policy?.taskId }).toEqual(TRIAL);
     expect(outcome.policy?.entries.map((e) => e.code)).toEqual([
       "POLICY_ALLOWED",
       "POLICY_CREDENTIAL_INPUT",
@@ -127,21 +179,24 @@ describe("the run record: runGatedTrial's decided outcome carries the guard's lo
     guard.decide("linux-actuator.act", () => NONE);
     expect(outcome.policy?.entries).toHaveLength(3);
     expect(Object.isFrozen(outcome.policy)).toBe(true);
+    expect(Object.isFrozen(outcome.policy?.decisions)).toBe(true);
+    expect(Object.isFrozen(outcome.policy?.entries)).toBe(true);
     expect(Object.isFrozen(outcome.policy?.entries[0])).toBe(true);
   });
 
-  it("a copy, field by field: extra fields on the guard's record never ride along", async () => {
-    const calls: string[] = [];
-    const { opts } = trialOptions(dir("rr-copy"), calls);
-    const loud = {
-      ...POLICY_RECORD,
-      rules: ["keep-original"],
-      entries: POLICY_RECORD.entries.map((e) => ({ ...e, text: MARKER })),
-    };
-    const outcome = await runGatedTrial({ ...opts, policy: { record: () => loud } });
+  it("a copy: the run record never holds the object the guard returned", async () => {
+    const { opts } = trialOptions(dir("rr-copy"), []);
+    const given = structuredClone(REC);
+    const outcome = await runGatedTrial({ ...opts, policy: structural(() => given) });
     if (outcome.status !== "decided") throw new Error("not decided");
-    expect(outcome.policy).toEqual(POLICY_RECORD);
-    expect(JSON.stringify(outcome.policy).includes(MARKER)).toBe(false);
+    expect(outcome.policy).toEqual(REC);
+    expect(outcome.policy).not.toBe(given);
+    expect(outcome.policy?.entries).not.toBe(given.entries);
+    (given.entries as unknown as object[])[0] = {
+      ...given.entries[0],
+      code: "POLICY_ENGINE_ERROR",
+    };
+    expect(outcome.policy?.entries[0]?.code).toBe("POLICY_ALLOWED");
   });
 
   it("no guard: no policy field, and the verdict is the policed run's verdict", async () => {
@@ -149,7 +204,7 @@ describe("the run record: runGatedTrial's decided outcome carries the guard's lo
     const b: string[] = [];
     const plain = await runGatedTrial(trialOptions(dir("rr-plain"), a).opts);
     const policed = await runGatedTrial(
-      trialOptions(dir("rr-pol"), b, { guard: guardFor(fixture(), ALL_RULES) }).opts,
+      trialOptions(dir("rr-pol"), b, { guard: boundGuard() }).opts,
     );
     if (plain.status !== "decided" || policed.status !== "decided") throw new Error("not decided");
     expect("policy" in plain).toBe(false);
@@ -165,11 +220,392 @@ describe("the run record: runGatedTrial's decided outcome carries the guard's lo
   });
 });
 
+describe("round 2, D2: the guard is bound to its trial", () => {
+  it("one guard, two trials: run B refuses the guard before anything runs and carries none of run A's decisions", async () => {
+    const guard = boundGuard({ runId: "run-A", taskId: T.taskId });
+    const denyTwice = (g: PolicyGuard) => {
+      g.decide("app-adapter.act", () => ({ ...NONE, credentialInput: true }));
+      g.decide("app-adapter.act", () => ({ ...NONE, credentialInput: true }));
+    };
+    // Run A: two denied decisions, on its own record.
+    const callsA: string[] = [];
+    const a = trialOptions(dir("two-a"), callsA, { guard, runId: "run-A", act: denyTwice });
+    const outA = await runGatedTrial(a.opts);
+    if (outA.status !== "decided") throw new Error("not decided");
+    expect(outA.policy?.decisions).toEqual({ allow: 0, deny: 2, requireApproval: 0 });
+    expect(outA.policy?.runId).toBe("run-A");
+
+    // Run B, same guard: refused by code, before the vault is sealed or the agent started.
+    const callsB: string[] = [];
+    const b = trialOptions(dir("two-b"), callsB, { guard, runId: "run-B", act: () => {} });
+    expect(await refusal(runGatedTrial(b.opts))).toBe("POLICY_GUARD_WRONG_TRIAL");
+    expect(callsB).toEqual([]);
+    expect(() => b.opts.vault.markAgentStopped("run-B")).toThrow();
+
+    // And through the episode writer: a harness-fault episode for run B, coded, with no log.
+    const base = dir("two-b-ep");
+    const store = EpisodeStore.open(join(base, "store"), { simulated: true, host: HOST });
+    const b2 = trialOptions(base, [], { guard, runId: "run-B", act: () => {} });
+    await expect(runGatedTrialWithEpisode(b2.opts, captureFor(store, T))).rejects.toThrow(
+      GatedTrialPolicyError,
+    );
+    const ep = only(store);
+    expect(ep.provenance.runId).toBe("run-B");
+    expect(ep.outcome).toBe("harness-fault");
+    expect(ep.harness.fault).toEqual({ class: "harness-error", code: "POLICY_GUARD_WRONG_TRIAL" });
+    expect(ep.schema).toBe("myco.episode/1");
+    expect("policy" in ep.harness).toBe(false);
+    expect(JSON.stringify(ep)).not.toContain("POLICY_CREDENTIAL_INPUT");
+  });
+
+  it("a guard of the same run but another task is refused too", async () => {
+    const guard = boundGuard({ runId: RUN, taskId: "another-task" });
+    const { opts } = trialOptions(dir("other-task"), [], { guard });
+    expect(await refusal(runGatedTrial(opts))).toBe("POLICY_GUARD_WRONG_TRIAL");
+  });
+
+  it("a record of another trial is refused after the decision, even from a guard claiming this one", async () => {
+    for (const other of [
+      { ...REC, runId: "run-A" },
+      { ...REC, taskId: "another-task" },
+    ]) {
+      const { opts } = trialOptions(dir("rec-other"), []);
+      const code = await refusal(runGatedTrial({ ...opts, policy: structural(() => other) }));
+      expect(code).toBe("POLICY_GUARD_WRONG_TRIAL");
+    }
+  });
+
+  it("a binding that throws or is not a string is not this trial's", async () => {
+    const throwing = {
+      get runId(): string {
+        throw new Error(MARKER);
+      },
+      taskId: T.taskId,
+      record: () => REC,
+    };
+    const { opts } = trialOptions(dir("bind-throw"), []);
+    expect(await refusal(runGatedTrial({ ...opts, policy: throwing }))).toBe(
+      "POLICY_GUARD_WRONG_TRIAL",
+    );
+    const numeric = { runId: 7 as never, taskId: T.taskId, record: () => REC };
+    expect(await refusal(runGatedTrial({ ...opts, policy: numeric }))).toBe(
+      "POLICY_GUARD_WRONG_TRIAL",
+    );
+  });
+});
+
+describe("round 2, D3: the run record takes only a checked log, refused by code", () => {
+  const home = ["/home/", "qzplant", "/policy.json"].join("");
+  const hostName = ["build-", "qzplant", ".corp.example"].join("");
+  const key = fakeKey();
+
+  it("the verifier's planted home path, host name and key are refused, and none reaches the outcome or the error", async () => {
+    const planted = {
+      ...REC,
+      configSha256: home,
+      entries: REC.entries.map((e, i) =>
+        i === 1 ? { ...e, policyId: hostName, code: key, actionSeq: -7 } : e,
+      ),
+    };
+    const { opts } = trialOptions(dir("planted"), []);
+    let thrown: unknown;
+    try {
+      await runGatedTrial({ ...opts, policy: structural(() => planted) });
+    } catch (e) {
+      thrown = e;
+    }
+    expect(thrown).toBeInstanceOf(GatedTrialPolicyError);
+    const text = `${String(thrown)} ${JSON.stringify(thrown)} ${(thrown as Error).stack ?? ""}`;
+    for (const s of [home, hostName, key, "qzplant"]) expect(text.includes(s), s).toBe(false);
+    expect((thrown as GatedTrialPolicyError).code).toBe("POLICY_RECORD_INVALID");
+    // One planted value at a time, each refused alone.
+    const one = [
+      { ...REC, configSha256: home },
+      { ...REC, entries: REC.entries.map((e, i) => (i === 1 ? { ...e, policyId: hostName } : e)) },
+      { ...REC, entries: REC.entries.map((e, i) => (i === 1 ? { ...e, code: key } : e)) },
+      { ...REC, entries: REC.entries.map((e, i) => (i === 1 ? { ...e, actuator: home } : e)) },
+      { ...REC, entries: REC.entries.map((e, i) => (i === 1 ? { ...e, decision: key } : e)) },
+      { ...REC, entries: REC.entries.map((e, i) => (i === 1 ? { ...e, actionSeq: -7 } : e)) },
+    ];
+    for (const [i, r] of one.entries())
+      expect(
+        readGatedPolicy(
+          structural(() => r),
+          TRIAL,
+        ),
+        `case ${i}`,
+      ).toEqual({
+        ok: false,
+        code: "POLICY_RECORD_INVALID",
+      });
+  });
+
+  it("the 5000-entry record is refused by code, without iterating it", async () => {
+    const entries = Array.from({ length: 5000 }, (_, i) => ({
+      actionSeq: i + 1,
+      actuator: "linux-actuator.act",
+      policyId: null,
+      decision: "allow",
+      code: "POLICY_ALLOWED",
+    }));
+    const big = {
+      ...REC,
+      truncated: false,
+      decisions: { allow: 5000, deny: 0, requireApproval: 0 },
+      entries,
+    };
+    const { opts } = trialOptions(dir("big"), []);
+    expect(await refusal(runGatedTrial({ ...opts, policy: structural(() => big) }))).toBe(
+      "POLICY_RECORD_TOO_LARGE",
+    );
+    // Never iterated: an entry that would throw on read is never touched.
+    const trap = [...entries];
+    Object.defineProperty(trap, 0, {
+      get() {
+        throw new Error(MARKER);
+      },
+    });
+    expect(
+      readGatedPolicy(
+        structural(() => ({ ...big, entries: trap })),
+        TRIAL,
+      ),
+    ).toEqual({
+      ok: false,
+      code: "POLICY_RECORD_TOO_LARGE",
+    });
+    // A log counting past the bound on decisions is refused the same way.
+    const counted = { ...REC, decisions: { allow: 1_000_001, deny: 3, requireApproval: 1 } };
+    expect(
+      readGatedPolicy(
+        structural(() => counted),
+        TRIAL,
+      ),
+    ).toEqual({
+      ok: false,
+      code: "POLICY_RECORD_TOO_LARGE",
+    });
+  });
+
+  it("every malformed shape is a coded refusal, never a raw TypeError", async () => {
+    const getter = { ...REC };
+    Object.defineProperty(getter, "configSha256", {
+      enumerable: true,
+      get() {
+        throw new Error(MARKER);
+      },
+    });
+    class Rec {
+      constructor() {
+        Object.assign(this, REC);
+      }
+    }
+    const { decisions: _d, ...noDecisions } = REC;
+    const cases: [string, () => unknown, GatedPolicyRefusal][] = [
+      ["null", () => null, "POLICY_RECORD_INVALID"],
+      ["a string", () => "myco.policy.log/1", "POLICY_RECORD_INVALID"],
+      ["an array", () => [REC], "POLICY_RECORD_INVALID"],
+      ["a class instance", () => new Rec(), "POLICY_RECORD_INVALID"],
+      [
+        "a non-array entries",
+        () => ({ ...REC, entries: { 0: REC.entries[0] } }),
+        "POLICY_RECORD_INVALID",
+      ],
+      ["entries a string", () => ({ ...REC, entries: "x" }), "POLICY_RECORD_INVALID"],
+      ["no decisions", () => noDecisions, "POLICY_RECORD_INVALID"],
+      ["decisions null", () => ({ ...REC, decisions: null }), "POLICY_RECORD_INVALID"],
+      ["an extra field", () => ({ ...REC, rules: ["keep-original"] }), "POLICY_RECORD_INVALID"],
+      ["a throwing getter", () => getter, "POLICY_RECORD_INVALID"],
+      [
+        "record() throws",
+        () => {
+          throw new TypeError(MARKER);
+        },
+        "POLICY_RECORD_UNREADABLE",
+      ],
+    ];
+    for (const [name, record, code] of cases) {
+      const { opts } = trialOptions(dir("malformed"), []);
+      expect(await refusal(runGatedTrial({ ...opts, policy: structural(record) })), name).toBe(
+        code,
+      );
+    }
+  });
+
+  it("the closed shape, field by field: each check refuses alone", () => {
+    type R = Record<string, unknown>;
+    const e = (i: number, over: R) => ({
+      ...REC,
+      entries: REC.entries.map((x, k) => (k === i ? { ...x, ...over } : x)),
+    });
+    const sparse = [...REC.entries];
+    delete (sparse as unknown[])[2];
+    class Entries extends Array {}
+    const cases: [string, unknown][] = [
+      ["schema", { ...REC, schema: "myco.policy.log/2" }],
+      ["runId not a string", { ...REC, runId: 7 }],
+      ["taskId missing", (({ taskId: _t, ...r }) => r)(REC)],
+      ["configSha256 short", { ...REC, configSha256: "9".repeat(63) }],
+      ["configSha256 upper", { ...REC, configSha256: "A".repeat(64) }],
+      ["truncated not boolean", { ...REC, truncated: "false" }],
+      ["decisions extra key", { ...REC, decisions: { ...REC.decisions, other: 0 } }],
+      ["decisions negative", { ...REC, decisions: { ...REC.decisions, allow: -1 } }],
+      ["decisions fractional", { ...REC, decisions: { ...REC.decisions, deny: 2.5 } }],
+      ["decisions a string", { ...REC, decisions: { ...REC.decisions, deny: "3" } }],
+      ["entries an Array subclass", { ...REC, entries: Entries.from(REC.entries) }],
+      ["entries with a hole", { ...REC, entries: sparse }],
+      ["entry not an object", { ...REC, entries: [1, ...REC.entries.slice(1)] }],
+      ["entry extra key", e(0, { text: "typed by the agent" })],
+      ["entry missing key", { ...REC, entries: [{ actionSeq: 1 }, ...REC.entries.slice(1)] }],
+      ["actionSeq gap", e(2, { actionSeq: 4 })],
+      ["actionSeq a string", e(0, { actionSeq: "1" })],
+      ["actuator off the list", e(0, { actuator: "myco-rt.act" })],
+      ["policyId a rule name", e(1, { policyId: "keep-original" })],
+      ["policyId upper hex", e(1, { policyId: "pol-0123456789AB" })],
+      ["decision off the list", e(1, { decision: "ask" })],
+      ["code off the list", e(1, { code: "POLICY_SOMETHING" })],
+      ["allow with an id", e(0, { policyId: "pol-0123456789ab" })],
+      ["a rule's code as an allow", e(1, { decision: "allow" })],
+      ["a rule's code with no id", e(1, { policyId: null })],
+      ["a no-rule code with an id", e(3, { policyId: "pol-0123456789ab" })],
+      ["a no-rule code as approval", e(3, { decision: "require-approval" })],
+      ["config-invalid with no id", e(4, { policyId: null })],
+      ["counts off the tally", { ...REC, decisions: { allow: 1, deny: 2, requireApproval: 1 } }],
+      ["approval counted off", { ...REC, decisions: { allow: 1, deny: 3, requireApproval: 2 } }],
+      ["allow counted off", { ...REC, decisions: { allow: 2, deny: 3, requireApproval: 1 } }],
+      [
+        "truncated below the cap",
+        { ...REC, truncated: true, decisions: { allow: 2000, deny: 3, requireApproval: 1 } },
+      ],
+    ];
+    for (const [name, rec] of cases)
+      expect(
+        readGatedPolicy(
+          structural(() => rec),
+          TRIAL,
+        ),
+        name,
+      ).toEqual({
+        ok: false,
+        code: "POLICY_RECORD_INVALID",
+      });
+    expect(
+      readGatedPolicy(
+        structural(() => REC),
+        TRIAL,
+      ),
+    ).toEqual({ ok: true, record: REC });
+  });
+
+  it("truncated logs: exactly the cap, more counted, no kind below its tally", () => {
+    const cap = 1000;
+    const entries = Array.from({ length: cap }, (_, i) =>
+      i === cap - 2
+        ? {
+            actionSeq: i + 1,
+            actuator: "linux-actuator.act",
+            policyId: null,
+            decision: "deny",
+            code: "POLICY_ENGINE_ERROR",
+          }
+        : i === cap - 1
+          ? {
+              actionSeq: i + 1,
+              actuator: "app-adapter.act",
+              policyId: "pol-0123456789ab",
+              decision: "require-approval",
+              code: "POLICY_FLAGGED_SCREEN",
+            }
+          : {
+              actionSeq: i + 1,
+              actuator: "linux-actuator.act",
+              policyId: null,
+              decision: "allow",
+              code: "POLICY_ALLOWED",
+            },
+    );
+    const rec = (decisions: R3, truncated = true) => ({ ...REC, truncated, decisions, entries });
+    type R3 = { allow: number; deny: number; requireApproval: number };
+    const read = (r: unknown) =>
+      readGatedPolicy(
+        structural(() => r),
+        TRIAL,
+      );
+    expect(read(rec({ allow: cap, deny: 1, requireApproval: 1 })).ok).toBe(true);
+    expect(read(rec({ allow: cap - 2, deny: 1, requireApproval: 1 }, false)).ok).toBe(true);
+    const bad: [string, R3][] = [
+      ["no more counted than shown", { allow: cap - 2, deny: 1, requireApproval: 1 }],
+      ["allow below its tally", { allow: cap - 3, deny: 10, requireApproval: 1 }],
+      ["deny below its tally", { allow: cap + 5, deny: 0, requireApproval: 1 }],
+      ["approval below its tally", { allow: cap + 5, deny: 1, requireApproval: 0 }],
+    ];
+    for (const [name, d] of bad)
+      expect(read(rec(d)), name).toEqual({ ok: false, code: "POLICY_RECORD_INVALID" });
+  });
+
+  it("the harness-fault episode is still written, without the log, whenever the log cannot be read", async () => {
+    const cases: [string, () => unknown, GatedPolicyRefusal][] = [
+      ["null", () => null, "POLICY_RECORD_INVALID"],
+      [
+        "record() throws",
+        () => {
+          throw new Error(MARKER);
+        },
+        "POLICY_RECORD_UNREADABLE",
+      ],
+      [
+        "oversized",
+        () => ({ ...REC, entries: Array.from({ length: 5000 }, () => REC.entries[0]) }),
+        "POLICY_RECORD_TOO_LARGE",
+      ],
+      ["planted", () => ({ ...REC, configSha256: home }), "POLICY_RECORD_INVALID"],
+    ];
+    for (const [name, record, code] of cases) {
+      const base = dir("hf");
+      const root = join(base, "store");
+      const store = EpisodeStore.open(root, { simulated: true, host: HOST });
+      const { opts } = trialOptions(base, []);
+      await expect(
+        runGatedTrialWithEpisode({ ...opts, policy: structural(record) }, captureFor(store, T)),
+        name,
+      ).rejects.toThrow(GatedTrialPolicyError);
+      const ep = only(store);
+      expect(ep.outcome, name).toBe("harness-fault");
+      expect(ep.harness.fault, name).toEqual({ class: "harness-error", code });
+      expect(ep.schema, name).toBe("myco.episode/1");
+      expect("policy" in ep.harness, name).toBe(false);
+      expect(ep.harness.flags.policy, name).toBe(true);
+      expect(JSON.stringify(ep).includes("qzplant"), name).toBe(false);
+    }
+  });
+
+  it("the transport threw and the log cannot be read: the transport's fault episode, without the log", async () => {
+    const base = dir("hf-transport");
+    const store = EpisodeStore.open(join(base, "store"), { simulated: true, host: HOST });
+    const { opts } = trialOptions(base, [], {
+      runAgent: async () => {
+        throw new Error("ssh dropped");
+      },
+    });
+    const policy = structural(() => {
+      throw new Error(MARKER);
+    });
+    await expect(
+      runGatedTrialWithEpisode({ ...opts, policy }, captureFor(store, T)),
+    ).rejects.toThrow("ssh dropped");
+    const ep = only(store);
+    expect(ep.outcome).toBe("harness-fault");
+    expect(ep.harness.fault).toEqual({ class: "transport-error", code: null });
+    expect("policy" in ep.harness).toBe(false);
+    expect(readFileSync(join(base, "store", "STORE.json"), "utf8")).not.toContain(MARKER);
+  });
+});
+
 describe("the episode: harness.policy comes from the guard, never the caller", () => {
-  it("decided: the episode's log is the run record's, and the flag follows it", async () => {
+  it("decided: the episode's log is the run record's (without the binding), as a myco.episode/2", async () => {
     const base = dir("ep");
     const store = EpisodeStore.open(join(base, "store"), { simulated: true, host: HOST });
-    const guard = guardFor(fixture(), ALL_RULES);
+    const guard = boundGuard();
     const { opts, t } = trialOptions(base, [], { guard });
     const capture = captureFor(store, t, {
       harness: {
@@ -181,10 +617,13 @@ describe("the episode: harness.policy comes from the guard, never the caller", (
     });
     const { outcome, episode } = await runGatedTrialWithEpisode(opts, capture);
     expect(episode.status).toBe("written");
-    if (outcome.status !== "decided") throw new Error("not decided");
+    if (outcome.status !== "decided" || outcome.policy === undefined)
+      throw new Error("not decided");
     const ep = only(store);
     expect(ep.outcome).toBe("verified");
-    expect(ep.harness.policy).toEqual(outcome.policy);
+    expect(ep.schema).toBe("myco.episode/2");
+    const { runId: _r, taskId: _t, ...log } = outcome.policy;
+    expect(ep.harness.policy).toEqual(log);
     expect(ep.harness.flags.policy).toBe(true);
     expect(JSON.stringify(ep).includes(MARKER)).toBe(false);
   });
@@ -194,17 +633,15 @@ describe("the episode: harness.policy comes from the guard, never the caller", (
     const store = EpisodeStore.open(join(base, "store"), { simulated: true, host: HOST });
     const { opts, t } = trialOptions(base, []);
     let reads = 0;
-    const policy = {
-      record: () => {
-        reads += 1;
-        // Each read answers differently (as a guard would after another decision).
-        return { ...POLICY_RECORD, configSha256: String(reads).repeat(64) };
-      },
-    };
+    const policy = structural(() => {
+      reads += 1;
+      // Each read answers differently (as a guard would after another decision).
+      return { ...REC, configSha256: String(reads).repeat(64) };
+    });
     const { outcome } = await runGatedTrialWithEpisode({ ...opts, policy }, captureFor(store, t));
     if (outcome.status !== "decided") throw new Error("not decided");
     expect(reads).toBe(1);
-    expect(only(store).harness.policy).toEqual(outcome.policy);
+    expect(only(store).harness.policy?.configSha256).toBe(outcome.policy?.configSha256);
   });
 
   it("a log the caller smuggles into its capture is dropped; without a guard there is none", async () => {
@@ -219,6 +656,7 @@ describe("the episode: harness.policy comes from the guard, never the caller", (
     const { episode } = await runGatedTrialWithEpisode(opts, smuggling);
     expect(episode.status).toBe("written");
     const ep = only(store);
+    expect(ep.schema).toBe("myco.episode/1");
     expect("policy" in ep.harness).toBe(false);
     expect(ep.harness.flags.policy).toBeNull();
   });
@@ -226,7 +664,7 @@ describe("the episode: harness.policy comes from the guard, never the caller", (
   it("the transport threw: the harness-fault episode still carries the guard's log", async () => {
     const base = dir("ep-throw");
     const store = EpisodeStore.open(join(base, "store"), { simulated: true, host: HOST });
-    const guard = guardFor(fixture(), ALL_RULES);
+    const guard = boundGuard();
     const { opts, t } = trialOptions(base, [], {
       guard,
       runAgent: async () => {
@@ -238,7 +676,9 @@ describe("the episode: harness.policy comes from the guard, never the caller", (
     );
     const ep = only(store);
     expect(ep.outcome).toBe("harness-fault");
-    expect(ep.harness.policy).toEqual(guard.record());
+    expect(ep.schema).toBe("myco.episode/2");
+    const { runId: _r, taskId: _t, ...log } = guard.record();
+    expect(ep.harness.policy).toEqual(log);
     expect(ep.harness.policy?.entries).toHaveLength(3);
     expect(ep.harness.flags.policy).toBe(true);
   });
@@ -246,7 +686,7 @@ describe("the episode: harness.policy comes from the guard, never the caller", (
   it("the launch was refused: the episode carries the guard's (empty) log", async () => {
     const base = dir("ep-refused");
     const store = EpisodeStore.open(join(base, "store"), { simulated: true, host: HOST });
-    const guard = guardFor(fixture(), ALL_RULES);
+    const guard = boundGuard();
     const { opts, t } = trialOptions(base, [], { guard });
     const p = plan(base);
     const { outcome } = await runGatedTrialWithEpisode(
@@ -269,7 +709,7 @@ describe("the episode: harness.policy comes from the guard, never the caller", (
     });
   });
 
-  it("a caller claiming policies on without a guard gets no episode, and the outcome is unchanged", async () => {
+  it("a caller claiming policies on without a guard: the flag follows the guard (false), and the outcome is unchanged", async () => {
     const base = dir("ep-claim");
     const store = EpisodeStore.open(join(base, "store"), { simulated: true, host: HOST });
     const { opts, t } = trialOptions(base, []);
@@ -284,7 +724,9 @@ describe("the episode: harness.policy comes from the guard, never the caller", (
     const { outcome, episode } = await runGatedTrialWithEpisode(opts, capture);
     expect(outcome.status).toBe("decided");
     if (outcome.status === "decided") expect(outcome.result.verdict).toBe("verified");
-    expect(episode.status).toBe("refused");
-    expect(readStoreDir(store.root).episodes).toHaveLength(0);
+    expect(episode.status).toBe("written");
+    const ep = only(store);
+    expect(ep.harness.flags.policy).toBe(false);
+    expect(ep.schema).toBe("myco.episode/1");
   });
 });

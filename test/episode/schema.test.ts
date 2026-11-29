@@ -16,7 +16,7 @@ import {
   REAL_PLANNERS,
   validateEpisode,
 } from "../../src/episode/validate.ts";
-import { draft, HOST, POLICY_RECORD } from "./helpers.ts";
+import { draft, HOST } from "./helpers.ts";
 
 /** Parsed episode JSON, mutated freely by the refusal tests. */
 // biome-ignore lint/suspicious/noExplicitAny: the tests write arbitrary (invalid) shapes on purpose
@@ -58,8 +58,6 @@ function full(): { episode: Episode; blobs: ReadonlyMap<string, Uint8Array> } {
           vmS: 61,
         },
         cost: { estimateUsd: 0.12, inputTokens: 1000, outputTokens: 200 },
-        // #600: policies on, so the guard's decision log rides along.
-        policy: POLICY_RECORD,
       },
       provenance: {
         source: "gated-trial",
@@ -252,25 +250,6 @@ describe("myco.episode/1 schema", () => {
         e.provenance.attemptLedger.rows = [];
       },
     ],
-    // #600: the policy decision log is closed at every level.
-    [
-      "harness policy",
-      (e) => {
-        e.harness.policy.rules = [];
-      },
-    ],
-    [
-      "harness policy decisions",
-      (e) => {
-        e.harness.policy.decisions.overridden = 0;
-      },
-    ],
-    [
-      "harness policy entry",
-      (e) => {
-        e.harness.policy.entries[0].text = "x";
-      },
-    ],
   ];
   it.each(paths)("refuses an unknown field in %s", (_where, mutate) => {
     const { episode } = full();
@@ -289,7 +268,9 @@ describe("myco.episode/1 schema", () => {
 
   it("refuses an unknown schema version and an unbounded action list", () => {
     const { episode } = full();
-    expect(validateEpisode({ ...episode, schema: "myco.episode/2" }, { host: HOST })[0]?.code).toBe(
+    // `myco.episode/2` exists since #600 (it adds track O's policy log), so the unknown version
+    // probed here is the next one.
+    expect(validateEpisode({ ...episode, schema: "myco.episode/3" }, { host: HOST })[0]?.code).toBe(
       "SCHEMA",
     );
     const many = Array.from({ length: 1001 }, (_, i) => ({ seq: i, atMs: null, kind: "observe" }));

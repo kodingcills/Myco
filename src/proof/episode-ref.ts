@@ -97,8 +97,7 @@ export function projectEpisode(
   const ep = value as Episode;
   // A bundle's reference names `myco.episode/1` (its schema is a const). A valid newer episode
   // (#600's `myco.episode/2`) is refused by its version, never referenced as v1.
-  if (ep.schema !== EPISODE_SCHEMA)
-    return { ok: false, errors: [EPISODE_VERSION_UNSUPPORTED] };
+  if (ep.schema !== EPISODE_SCHEMA) return { ok: false, errors: [EPISODE_VERSION_UNSUPPORTED] };
   return {
     ok: true,
     projection: {

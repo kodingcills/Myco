@@ -1,14 +1,14 @@
 /**
- * #600: track O's decision log in `myco.episode/1` (`harness.policy`). The schema closes it, and
+ * #600: track O's decision log in `myco.episode/2` (`harness.policy`). The schema closes it, and
  * `validateEpisode`'s POLICY rules refuse a log that is garbled or forged: one rule, one red
  * test. The build picks it field by field. The export allowlist writes it as closed values only
  * (#553's pattern), so it can carry no identity, home path or host name (#560's rules): a value
  * off its grammar refuses the export by path, never by value.
  */
-import { readdirSync, readFileSync, rmSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { EPISODE_POLICY_MAX_ENTRIES } from "../../schemas/episode.ts";
+import { EPISODE_POLICY_MAX_DECISIONS, EPISODE_POLICY_MAX_ENTRIES } from "../../schemas/episode.ts";
 import { episodeProblem } from "../../src/dataset/export.ts";
 import { buildEpisode } from "../../src/episode/build.ts";
 import { closeEpisode, ExportInputError, openStrings } from "../../src/episode/closed.ts";
@@ -16,6 +16,7 @@ import { exportDataset, validateDataset } from "../../src/episode/export.ts";
 import { EpisodeStore } from "../../src/episode/store.ts";
 import type { Episode, EpisodePolicyEntry, EpisodePolicyRecord } from "../../src/episode/types.ts";
 import { canonicalJson, episodeIdOf, validateEpisode } from "../../src/episode/validate.ts";
+import { EPISODE_VERSION_UNSUPPORTED, projectEpisode } from "../../src/proof/episode-ref.ts";
 import { draft, HOST, POLICY_RECORD, scratch } from "./helpers.ts";
 
 const made: string[] = [];
@@ -131,6 +132,125 @@ describe("harness.policy: optional, closed, and consistent", () => {
     const over = allows(EPISODE_POLICY_MAX_ENTRIES + 1, EPISODE_POLICY_MAX_ENTRIES + 1, true);
     expect(issues(policed(over))[0]).toMatch(/^SCHEMA/);
   });
+
+  it("SCHEMA: closed at every level (unknown fields in the log, its counts and an entry)", () => {
+    const built = buildEpisode(policed(POLICY_RECORD), new Map(), HOST);
+    if (!built.ok) throw new Error("did not build");
+    const edits: [string, (p: Record<string, unknown>) => void][] = [
+      ["$.harness.policy", (p) => Object.assign(p, { rules: [] })],
+      [
+        "$.harness.policy.decisions",
+        (p) => Object.assign(p.decisions as object, { overridden: 0 }),
+      ],
+      [
+        "$.harness.policy.entries[0]",
+        (p) => Object.assign((p.entries as object[])[0] as object, { text: "x" }),
+      ],
+    ];
+    for (const [path, edit] of edits) {
+      const ep = JSON.parse(canonicalJson(built.episode)) as { harness: { policy: never } };
+      edit(ep.harness.policy);
+      const found = validateEpisode(ep, { host: HOST }).map((i) => `${i.code} ${i.path}`);
+      expect(found, path).toContain(`SCHEMA ${path}`);
+    }
+  });
+});
+
+describe("myco.episode/2: the log is a new version, and every v1 episode is valid as before (round 2, D1)", () => {
+  const GOLDEN = join(import.meta.dirname, "fixtures", "v1-gated-policy-flag-no-log.jsonl");
+  /** Written by origin/main's own writer (pre-#600): a gated trial claiming policies on, no log. */
+  const golden = () => readFileSync(GOLDEN, "utf8");
+
+  it("a v1 episode origin/main's writer built still validates, and keeps its bytes and its id", () => {
+    const text = golden();
+    const ep = JSON.parse(text) as Episode;
+    expect(ep.schema).toBe("myco.episode/1");
+    expect(ep.provenance.source).toBe("gated-trial");
+    expect(ep.harness.flags.policy).toBe(true);
+    expect("policy" in ep.harness).toBe(false);
+    expect(validateEpisode(ep, { host: HOST })).toEqual([]);
+    expect(episodeIdOf(ep)).toBe(ep.episodeId);
+    expect(ep.episodeId).toBe("ea96db57fa79a459ada5a70212f439863d7f62239f5e161a4c1920eab44c761a");
+    // This head's writer, given the same draft, writes the same bytes.
+    const base = draft();
+    const r = buildEpisode(
+      {
+        ...base,
+        harness: { ...base.harness, flags: { policy: true, handoff: null, assisted: null } },
+      },
+      new Map(),
+      HOST,
+    );
+    expect(r.ok && `${canonicalJson(r.episode)}\n`).toBe(text);
+    // So the other v1 readers read it as before.
+    expect(episodeProblem(ep)).toBeNull();
+    const projected = projectEpisode(ep);
+    expect(projected.ok && projected.projection.ref.schema).toBe("myco.episode/1");
+  });
+
+  it("the writer emits v2 exactly when a guard's log is given", () => {
+    const plain = buildEpisode(draft(), new Map(), HOST);
+    expect(plain.ok && plain.episode.schema).toBe("myco.episode/1");
+    const pol = buildEpisode(policed(POLICY_RECORD), new Map(), HOST);
+    expect(pol.ok && pol.episode.schema).toBe("myco.episode/2");
+  });
+
+  it("a v1 episode cannot carry the log: the v1 schema is origin/main's, unchanged", () => {
+    const pol = buildEpisode(policed(POLICY_RECORD), new Map(), HOST);
+    if (!pol.ok) throw new Error("did not build");
+    const relabelled = { ...pol.episode, schema: "myco.episode/1" as const };
+    const v1 = { ...relabelled, episodeId: episodeIdOf(relabelled) };
+    const found = validateEpisode(v1, { host: HOST }).map((i) => `${i.code} ${i.path}`);
+    expect(found).toContain("SCHEMA $.harness");
+  });
+
+  it("the v1 readers refuse a v2 episode by its version, never by a field they do not know", () => {
+    const pol = buildEpisode(policed(POLICY_RECORD), new Map(), HOST);
+    if (!pol.ok) throw new Error("did not build");
+    // Track U's dataset mirror (a v1 reader).
+    expect(episodeProblem(pol.episode)).toEqual({
+      path: "$.schema",
+      detail: "EPISODE_VERSION_UNSUPPORTED",
+    });
+    // Q's proof bundle references myco.episode/1 only.
+    expect(projectEpisode(pol.episode)).toEqual({
+      ok: false,
+      errors: [EPISODE_VERSION_UNSUPPORTED],
+    });
+    // A v1 episode still reads in both.
+    const plain = buildEpisode(draft(), new Map(), HOST);
+    if (!plain.ok) throw new Error("did not build");
+    expect(episodeProblem(plain.episode)).toBeNull();
+    expect(projectEpisode(plain.episode).ok).toBe(true);
+  });
+
+  it("an export's manifest names v1 unless it holds a v2 episode, and validateDataset holds it to that", () => {
+    const plainRoot = join(dir("v1-store"), "s");
+    const plain = EpisodeStore.open(plainRoot, { simulated: true, host: HOST });
+    expect(plain.record(draft(), new Map()).status).toBe("written");
+    const v1Out = join(dir("v1-out"), "ds");
+    expect(
+      exportDataset({ stores: [plainRoot], out: v1Out, simulated: true, host: HOST }).episodeSchema,
+    ).toBe("myco.episode/1");
+    expect(validateDataset(v1Out, HOST)).toEqual([]);
+
+    const polRoot = join(dir("v2-store"), "s");
+    const pol = EpisodeStore.open(polRoot, { simulated: true, host: HOST });
+    expect(pol.record(policed(POLICY_RECORD), new Map()).status).toBe("written");
+    const v2Out = join(dir("v2-out"), "ds");
+    expect(
+      exportDataset({ stores: [polRoot, plainRoot], out: v2Out, simulated: true, host: HOST })
+        .episodeSchema,
+    ).toBe("myco.episode/2");
+    expect(validateDataset(v2Out, HOST)).toEqual([]);
+    // A manifest claiming v1 over a v2 episode is refused.
+    const mPath = join(v2Out, "manifest.json");
+    const m = JSON.parse(readFileSync(mPath, "utf8")) as { episodeSchema: string };
+    writeFileSync(mPath, `${JSON.stringify({ ...m, episodeSchema: "myco.episode/1" }, null, 2)}\n`);
+    expect(validateDataset(v2Out, HOST)).toContain(
+      "manifest counts, hashes or provenance do not match the dataset",
+    );
+  });
 });
 
 describe("validateEpisode POLICY rules (each guard has its own red test)", () => {
@@ -144,14 +264,29 @@ describe("validateEpisode POLICY rules (each guard has its own red test)", () =>
     }
   });
 
-  it("a gated trial that says policies were on carries the log; other sources are not bound", () => {
+  it("a myco.episode/2 episode carries the log, from any source; a v1 episode is not bound", () => {
+    // v2 without the log (a v2 the writer never makes): refused.
+    const built = buildEpisode(policed(POLICY_RECORD), new Map(), HOST);
+    if (!built.ok) throw new Error("did not build");
+    const { policy: _p, ...harness } = built.episode.harness;
+    for (const source of ["gated-trial", "demo-mock"] as const) {
+      const bare = {
+        ...built.episode,
+        harness,
+        provenance: { ...built.episode.provenance, source },
+      };
+      const v2 = { ...bare, episodeId: episodeIdOf(bare as Episode) };
+      expect(
+        validateEpisode(v2, { host: HOST }).map((i) => `${i.code} ${i.path}`),
+        source,
+      ).toEqual(["POLICY $.harness.policy"]);
+    }
+    // v1 claiming policies on with no log, gated or not: valid, exactly as before #600.
     const base = draft();
     const on = { ...base, harness: { ...base.harness, flags: { policy: true } } };
-    expect(policy(on)).toEqual(["POLICY $.harness.policy"]);
+    expect(issues(on)).toEqual([]);
     const demo = { ...on, provenance: { ...on.provenance, source: "demo-mock" as const } };
-    expect(policy(demo)).toEqual([]);
-    const off = { ...base, harness: { ...base.harness, flags: { policy: false } } };
-    expect(policy(off)).toEqual([]);
+    expect(issues(demo)).toEqual([]);
   });
 
   it("entries are numbered 1..n in order", () => {
@@ -198,6 +333,45 @@ describe("validateEpisode POLICY rules (each guard has its own red test)", () =>
     expect(policy(policed(lowAllows))).toEqual(["POLICY $.harness.policy.decisions"]);
     // Untruncated and more counted than shown.
     expect(policy(policed(allows(3, 4, false)))).toEqual(["POLICY $.harness.policy.decisions"]);
+  });
+
+  it("truncated: no deny and no require-approval counted below its tally either (round 2, D4)", () => {
+    const cap = EPISODE_POLICY_MAX_ENTRIES;
+    // cap - 2 allows, then one no-rule deny and one rule require-approval.
+    const shown = allows(cap, cap, true);
+    const entries = shown.entries.map((e, i) =>
+      i === cap - 2
+        ? { ...e, decision: "deny" as const, code: "POLICY_ACTION_UNRECOGNISED" as const }
+        : i === cap - 1
+          ? {
+              ...e,
+              decision: "require-approval" as const,
+              code: "POLICY_FLAGGED_SCREEN" as const,
+              policyId: "pol-0123456789ab",
+            }
+          : e,
+    ) as EpisodePolicyEntry[];
+    const rec = (decisions: EpisodePolicyRecord["decisions"]) => ({ ...shown, entries, decisions });
+    expect(policy(policed(rec({ allow: cap, deny: 1, requireApproval: 1 })))).toEqual([]);
+    // The total covers more than shown, but the deny the entries show is not counted.
+    expect(policy(policed(rec({ allow: cap + 5, deny: 0, requireApproval: 1 })))).toEqual([
+      "POLICY $.harness.policy.decisions",
+    ]);
+    // Likewise the require-approval.
+    expect(policy(policed(rec({ allow: cap + 5, deny: 1, requireApproval: 0 })))).toEqual([
+      "POLICY $.harness.policy.decisions",
+    ]);
+  });
+
+  it("truncated: the total is bounded (round 2: a log cannot claim any total)", () => {
+    const cap = EPISODE_POLICY_MAX_ENTRIES;
+    expect(policy(policed(allows(cap, EPISODE_POLICY_MAX_DECISIONS, true)))).toEqual([]);
+    expect(policy(policed(allows(cap, EPISODE_POLICY_MAX_DECISIONS + 1, true)))).toEqual([
+      "POLICY $.harness.policy.decisions",
+    ]);
+    expect(policy(policed(allows(cap, Number.MAX_SAFE_INTEGER, true)))).toEqual([
+      "POLICY $.harness.policy.decisions",
+    ]);
   });
 
   it("each entry is one the guard can write", () => {
@@ -265,15 +439,6 @@ describe("the export writes the log as closed values only", () => {
       expect((thrown as Error).message, path).toContain(path);
       expect((thrown as Error).message, path).not.toContain("qzplant");
     }
-  });
-
-  it("track U's own mirror does not admit the log yet: it refuses a policed episode (fail closed)", () => {
-    const r = buildEpisode(policed(POLICY_RECORD), new Map(), HOST);
-    if (!r.ok) throw new Error("did not build");
-    expect(episodeProblem(r.episode)).toMatchObject({ path: "$.harness" });
-    const plain = buildEpisode(draft(), new Map(), HOST);
-    if (!plain.ok) throw new Error("did not build");
-    expect(episodeProblem(plain.episode)).toBeNull();
   });
 
   it("end to end: a policed episode stores, exports and validates; the dataset carries no host identity", () => {

@@ -162,7 +162,8 @@ function check(raw: unknown, trial: GatedTrialRef): GatedPolicyRead {
   const list = raw.entries;
   if (!Array.isArray(list) || Object.getPrototypeOf(list) !== Array.prototype) return invalid;
   // The length is read before any entry: an oversized list is never iterated.
-  if (list.length > EPISODE_POLICY_MAX_ENTRIES) return { ok: false, code: "POLICY_RECORD_TOO_LARGE" };
+  if (list.length > EPISODE_POLICY_MAX_ENTRIES)
+    return { ok: false, code: "POLICY_RECORD_TOO_LARGE" };
   const tally = { allow: 0, deny: 0, requireApproval: 0 };
   const entries: GatedPolicyEntry[] = [];
   for (let i = 0; i < list.length; i++) {
@@ -206,7 +207,9 @@ function check(raw: unknown, trial: GatedTrialRef): GatedPolicyRead {
       d.allow >= tally.allow &&
       d.deny >= tally.deny &&
       d.requireApproval >= tally.requireApproval
-    : d.allow === tally.allow && d.deny === tally.deny && d.requireApproval === tally.requireApproval;
+    : d.allow === tally.allow &&
+      d.deny === tally.deny &&
+      d.requireApproval === tally.requireApproval;
   if (!consistent) return invalid;
   return {
     ok: true,
@@ -216,7 +219,11 @@ function check(raw: unknown, trial: GatedTrialRef): GatedPolicyRead {
       taskId: raw.taskId,
       configSha256: raw.configSha256,
       truncated: raw.truncated,
-      decisions: Object.freeze({ allow: d.allow, deny: d.deny, requireApproval: d.requireApproval }),
+      decisions: Object.freeze({
+        allow: d.allow,
+        deny: d.deny,
+        requireApproval: d.requireApproval,
+      }),
       entries: Object.freeze(entries),
     }),
   };

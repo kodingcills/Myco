@@ -36,8 +36,8 @@ import type { Gate, GateConfig, TaskRegistry } from "./gate.ts";
 import { GATE_TOOL, SERVER_NAME } from "./mcp-server.ts";
 import {
   type GatedPolicyRecord,
-  GatedTrialPolicyError,
   type GatedTrialPolicy,
+  GatedTrialPolicyError,
   guardBoundTo,
   readGatedPolicy,
 } from "./policy-record.ts";
@@ -49,8 +49,8 @@ export {
   type GatedPolicyRead,
   type GatedPolicyRecord,
   type GatedPolicyRefusal,
-  GatedTrialPolicyError,
   type GatedTrialPolicy,
+  GatedTrialPolicyError,
   readGatedPolicy,
 } from "./policy-record.ts";
 

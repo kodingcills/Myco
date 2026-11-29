@@ -282,12 +282,7 @@ describe("a bundle references its episode by id and digest and carries no copy o
         "simulated",
         {
           simulated: false,
-          // `policy: null`: a gated trial claiming policies on must carry the guard's log (#600).
-          harness: {
-            ...(sampleEpisode().harness as object),
-            plannerModelId: "claude-opus-5-5",
-            flags: { policy: null, handoff: true, assisted: null },
-          },
+          harness: { ...(sampleEpisode().harness as object), plannerModelId: "claude-opus-5-5" },
           provenance: { ...(sampleEpisode().provenance as object), source: "gated-trial" },
         },
         /simulated/,
