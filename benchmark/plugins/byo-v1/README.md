@@ -21,4 +21,4 @@ Frozen for t-v1 (#861). capability-spec-2 §2 T: #537's example plugin (csv-ledg
 
 Each bad plugin has exactly one defect. The two sandbox-escape plugins answer honestly once the forbidden step returns, so only the sandbox stopping that step can refuse them. The manifest-defect plugins have honest oracles, so only the manifest check can refuse them.
 
-Registration runs are scripted, offline and $0. They show the mechanism and are never evidence (`evidence: false`, `simulated: true`).
+Registration runs are scripted, offline and $0 (`provenance: "scripted"`, `simulated: false`). Under the lead ruling of 2026-11-29 (#861 comment 7255284847), T's registration bar is measured from these scripted runs; a simulated row never counts. They show the mechanism and are never evidence of agent capability or R1 evidence (`evidence: false`).

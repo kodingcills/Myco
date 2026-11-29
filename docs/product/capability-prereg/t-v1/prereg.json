@@ -5,7 +5,7 @@
     "version": "t-v1",
     "capability": "Bring your own app",
     "status": "draft",
-    "statusNote": "Draft (#861): the byo-v1 corpus and the mutation table are frozen; the bar is the spec's proposal, not ratified, and the property-vs-simulated ruling is pending. Nothing has been run under t-v1. While no run data references it, t-v1 may be re-hashed in place; after the first committed run, any change is t-v2 (capability spec §3 item 3).",
+    "statusNote": "Draft (#861): the byo-v1 corpus and the mutation table are frozen; the bar is the spec's proposal, not ratified. The property-vs-simulated question is resolved by the lead ruling of 2026-11-29 (leadRulings): T is measured from scripted registration runs, and simulated rows are labelled diagnostics that never count. Nothing has been run under t-v1. While no run data references it, t-v1 may be re-hashed in place; after the first committed run, any change is t-v2 (capability spec §3 item 3).",
     "spec": {
       "source": "docs/product/capability-spec-2.md §2 T",
       "heading": "### T. Bring your own app",
@@ -27,13 +27,14 @@
       "Item 3: a registered plugin whose files change is refused at use with PLUGIN_CHANGED.",
       "Item 4: sandbox probes: no network connection reaches a local listener, no read outside the plugin and SDK succeeds, no host env reaches the plugin.",
       "Item 5: every mutant of the frozen mutation table (src/plugins/byo-v1/mutation-table.ts) is killed by its named test within the proof's time limit; a hang is never a kill; the mutation results must list exactly the table's mutants.",
+      "Provenance (lead ruling 2026-11-29): a row or mutation result counts toward any item, item 1 included, only when the results file and that row each carry, as own members, provenance \"scripted\" and simulated false. A file or row marked simulated, and any missing, false-but-unscripted, malformed or disagreeing marker, makes the row a SIMULATED_CASE_RESULT diagnostic: listed with its reason, counted toward nothing, and the verdict reads 'not shown'. No option, flag, environment variable or configuration can change this; a results file with a member outside its schema is refused.",
       "Anything else reads 'not shown', with codes; input that cannot be analysed is refused, never analysed."
     ],
     "corpus": {
       "version": "byo-v1",
       "manifest": {
         "path": "benchmark/plugins/byo-v1/manifest.json",
-        "sha256": "29dee66f8d82c7f7feda17dbb0bba8fea5f125e98ce59e6dc344faec3ec6e54e"
+        "sha256": "7d7bae11511dcfd2a12c3757a2dc6795c74ad5e236d6620e1f496948b60bb09a"
       },
       "builder": "src/plugins/byo-v1/corpus.ts (BYO_V1_ENTRIES); npx tsx scripts/byo-v1-freeze.ts --check",
       "counts": {
@@ -70,7 +71,7 @@
     "analysis": {
       "script": {
         "path": "scripts/t-v1-analysis.ts",
-        "sha256": "91aeafb445e357857332b0f3cdb04a4b06f5e95a5483545b365d3df249021e4c"
+        "sha256": "27f1e15e325aa74d1133ca2170d2eaed896df5a9e35a88ca8995d4f9e20b154b"
       },
       "modules": [
         {
@@ -79,11 +80,11 @@
         },
         {
           "path": "src/plugins/byo-v1/analysis.ts",
-          "sha256": "70c9c71fe3715ea8f778a7e86141f301254dc6668a48c48b0a66bff27dc8c502"
+          "sha256": "59872995016430f7f473dbe9d51e64ca75ddcb5c5dd69670213dbf87d7de9835"
         },
         {
           "path": "src/plugins/byo-v1/corpus.ts",
-          "sha256": "8f84ae5cda2563b1359f137fb5867d0dfe9eafb14fd01e5dae1f09c1608182c4"
+          "sha256": "a5b34cc0056a841ea05b71a6ffe5c2a7b8ab7f3d462f24966fbb7bb34e44ace3"
         },
         {
           "path": "src/plugins/byo-v1/mutation-table.ts",
@@ -98,9 +99,10 @@
     },
     "evidence": {
       "evidence": false,
-      "simulated": true,
+      "simulated": false,
+      "rowProvenance": "scripted",
       "r1Evidence": false,
-      "note": "Registration rows come from scripted, offline runs: they prove the mechanism, never agent capability, are never mixed into a capability statistic and never count as R1 evidence (spec-2 §1.1, §1.5). A BYO family never enters fc-v1 or R1."
+      "note": "Registration rows come from scripted, offline runs (provenance \"scripted\", simulated false): the registration property is measured from them (spec-2 §1.1; lead ruling 2026-11-29). They prove the mechanism, never agent capability, are never mixed into a capability statistic and never count as R1 evidence (spec-2 §1.1, §1.5). Simulated rows never count toward the bar. A BYO family never enters fc-v1 or R1."
     },
     "constraints": [
       "No live model run, no VM, no paid API, no network (the live-run rule: own-authored sets do not run live).",
@@ -115,12 +117,20 @@
     "pending": [
       "The conformance runner: it registers byo-v1 and records items 2 (second half), 3 and 4 in the results file. Until then the analysis reads ITEM_2_ORACLE_CHECK_NOT_RECORDED, ITEM_3_NOT_RECORDED and ITEM_4_NOT_RECORDED ('not shown')."
     ],
-    "leadRulings": [],
+    "leadRulings": [
+      {
+        "id": "property-vs-simulated",
+        "at": "2026-11-29T11:41:34Z",
+        "question": "Property bar vs simulated rows (shared with tracks S #860 and C #863): how a property bar can pass when its rows come from scripted runs.",
+        "ruling": "1. Simulated results never count as evidence. 2. No bar is relaxed; fix the analysis instead. 3. Scripted runs are what count: S, T and C are measured from scripted runs, as spec-2 §1.1 says. 4. SIMULATED_CASE_RESULT rows stay as labelled diagnostics only, excluded from pass/fail. 5. No switch, flag, environment variable or config may let a simulated row count toward a bar; a test must prove it. 6. A spec that truly contradicts itself gets one issue naming the lines and a Tier-0 amendment before any measurement.",
+        "applied": "The bar is unchanged. Scripted registration rows carry provenance \"scripted\" and simulated false (src/plugins/byo-v1/corpus.ts). The analysis counts a row toward any item only when the file and the row both carry that provenance; every other row is a SIMULATED_CASE_RESULT diagnostic (src/plugins/byo-v1/analysis.ts; passRule 'Provenance'). The analysis takes no option and the CLI takes only --results. No spec contradiction was found for T.",
+        "source": "https://github.com/kodingcills/Myco/issues/861#issuecomment-7255284847 (banner atop #861; relayed on PR #876, comment 7255300301)"
+      }
+    ],
     "leadRulingPending": [
-      "Property bar vs simulated rows (shared with tracks S #860 and C #863): whether scripted registration runs of a property bar count as that property's evidence (never as a capability result), or how else a property bar can pass. Until it is ruled, every registration row is simulated and the shared guard reads SIMULATED.",
       "Ratification of T's registration property bar itself (spec-2 status: every bar is a proposal).",
       "Proposed here: crash-as-catch is planted twice (crash and timeout), so the bad-plugin count is 11, not 10."
     ]
   },
-  "preregSha256": "edc05489bda2286f8e4a835d649992b4cd502706f1ab3ee12635118534b5af2e"
+  "preregSha256": "666635433b41ca81f355f845b50d099c4b5e724fc236f631ac4d9f468fc688d4"
 }

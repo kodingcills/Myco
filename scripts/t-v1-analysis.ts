@@ -7,9 +7,12 @@
  * report as JSON. The pre-registration committed at HEAD must be the one loaded (`git show`;
  * the shared capability-analysis guard, #652), else the run is refused.
  *
- * While t-v1 lists a pending lead ruling, the verdict is "not shown" (LEAD_RULING_PENDING),
- * whatever the data says; registration rows are scripted, so SIMULATED blocks it too until the
- * property-vs-simulated ruling (shared with tracks S and C) says otherwise.
+ * While t-v1 lists anything pending (ratification of T's bar, the conformance runner), the
+ * verdict is "not shown" (LEAD_RULING_PENDING), whatever the data says. Under the lead ruling
+ * of 2026-11-29 (#861 comment 7255284847), T is measured from scripted runs: a row counts only
+ * when it and the file say `provenance: "scripted"` and `simulated: false`; every other row is
+ * a SIMULATED_CASE_RESULT diagnostic and never counts. The command takes exactly
+ * `--results <path>` and reads no environment variable: nothing can make a simulated row count.
  *
  * Exit codes: 0 "property holds"; 1 "not shown"; 2 refused (the code is printed); 64 usage.
  * Offline: no model, no VM, no network. The report is never evidence.
@@ -36,8 +39,9 @@ function committedPreregSha256(root: string): string | null {
   }
 }
 
-const i = process.argv.indexOf("--results");
-const resultsPath = i >= 0 ? process.argv[i + 1] : undefined;
+// Exactly `--results <path>`: any other argument is a usage error, so no flag can exist.
+const args = process.argv.slice(2);
+const resultsPath = args.length === 2 && args[0] === "--results" ? args[1] : undefined;
 if (!resultsPath) {
   process.stderr.write("usage: t-v1-analysis --results <t-v1-results.json>\n");
   process.exit(64);

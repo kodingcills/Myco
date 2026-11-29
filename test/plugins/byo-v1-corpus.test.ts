@@ -73,7 +73,7 @@ describe("byo-v1 corpus: the freeze", () => {
 
   it("the manifest says the corpus is never evidence", () => {
     const m = buildByoV1Manifest(ROOT);
-    expect(m).toMatchObject({ evidence: false, simulated: true });
+    expect(m).toMatchObject({ evidence: false, provenance: "scripted", simulated: false });
     expect(m.counts).toEqual({ total: 12, correct: 1, bad: 11 });
   });
 });
@@ -116,7 +116,7 @@ describe(CORPUS_REGISTRATION_DESCRIBE, () => {
       const bad = BYO_V1_ENTRIES.filter((e) => e.role === "bad").map((e) => row(e.id));
       expect(bad.length).toBe(11);
       expect(bad.filter((r) => !r.registered && r.code !== null).length).toBe(11);
-      expect(bad.every((r) => r.simulated === true)).toBe(true);
+      expect(bad.every((r) => r.provenance === "scripted" && r.simulated === false)).toBe(true);
     },
     T,
   );

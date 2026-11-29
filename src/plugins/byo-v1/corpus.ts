@@ -13,8 +13,9 @@
  * outside its directory, a socket), the plugin answers honestly once the forbidden step
  * returns, so only the sandbox stopping that step can refuse it.
  *
- * Registration runs here are scripted, $0 and offline: they show the mechanism and are never
- * evidence of agent capability (spec-2 §1.1, §1.5). No reader experiment is run (#861).
+ * Registration runs here are scripted, $0 and offline: each row says so (`provenance:
+ * "scripted"`, `simulated: false`). They show the mechanism and are never evidence of agent
+ * capability or R1 evidence (spec-2 §1.1, §1.5). No reader experiment is run (#861).
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -26,6 +27,11 @@ export const BYO_V1_SCHEMA = "myco.plugins.byo-corpus/1" as const;
 export const BYO_V1_DIR = "benchmark/plugins/byo-v1";
 export const BYO_V1_MANIFEST_PATH = `${BYO_V1_DIR}/manifest.json`;
 export const CORRECT_EXAMPLE_DIR = "examples/plugins/csv-ledger";
+/**
+ * The one provenance a t-v1 row may carry to count toward the registration bar: a scripted
+ * registration run (spec-2 §1.1; lead ruling 2026-11-29, #861 comment 7255284847).
+ */
+export const SCRIPTED = "scripted" as const;
 
 /** The planted defects capability-spec-2 §2 T lists for byo-v1, in the spec's words. */
 export const SPEC_DEFECTS = [
@@ -122,7 +128,9 @@ export interface ByoV1Manifest {
   readonly corpus: typeof BYO_V1;
   readonly counts: { readonly total: number; readonly correct: number; readonly bad: number };
   readonly evidence: false;
-  readonly simulated: true;
+  /** Registration runs of this corpus are scripted (spec-2 §1.1), never simulated. */
+  readonly provenance: typeof SCRIPTED;
+  readonly simulated: false;
   readonly entries: readonly ManifestEntry[];
 }
 
@@ -142,7 +150,8 @@ export function buildByoV1Manifest(root: string): ByoV1Manifest {
     corpus: BYO_V1,
     counts: { total: entries.length, correct: entries.length - nBad, bad: nBad },
     evidence: false,
-    simulated: true,
+    provenance: SCRIPTED,
+    simulated: false,
     entries,
   };
 }
@@ -156,8 +165,14 @@ export interface ByoResultRow {
   readonly reasons: readonly string[];
   /** The outcome matches the entry's expected outcome. */
   readonly matches: boolean;
-  /** Registration runs are scripted: never evidence (spec-2 §1.1). */
-  readonly simulated: true;
+  /**
+   * Where the row came from: a scripted registration run (spec-2 §1.1; lead ruling
+   * 2026-11-29). Scripted rows are what a property bar is measured from; they still prove the
+   * mechanism only and are never evidence of agent capability or R1 evidence.
+   */
+  readonly provenance: typeof SCRIPTED;
+  /** A scripted row is not simulated. A simulated row never counts toward any bar item. */
+  readonly simulated: false;
 }
 
 function matches(
@@ -187,7 +202,8 @@ export function runByoV1(
       code,
       reasons,
       matches: matches(e.expected, r.ok, code, reasons),
-      simulated: true,
+      provenance: SCRIPTED,
+      simulated: false,
     };
   });
 }
