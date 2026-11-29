@@ -113,11 +113,20 @@ function listImages(dir: string, skip: ReadonlySet<string>): string[] {
   return out.sort();
 }
 
-/** Read a regular file, refusing a symlink at the last component (O_NOFOLLOW) or a non-file. */
+// O_NONBLOCK (#665 S5): a FIFO planted at a read path opens at once and is then refused by the
+// `fstat` check, instead of blocking `open()` (and the server's event loop) until a writer
+// appears. It changes nothing for a regular file. Not defined on Windows, where no FIFO can be
+// planted at a path.
+const READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0);
+
+/**
+ * Read a regular file, refusing a symlink at the last component (O_NOFOLLOW) or a non-file.
+ * Never blocks in `open()`: a FIFO is refused at once (O_NONBLOCK).
+ */
 export function readRegular(path: string): Buffer | null {
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    fd = openSync(path, READ_FLAGS);
   } catch {
     return null;
   }
