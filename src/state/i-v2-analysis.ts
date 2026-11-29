@@ -1,15 +1,18 @@
 /**
- * Capability track I, version 2: the pre-registered analysis on the OSWorld Calc subset
- * (GitHub #856; capability spec §2 I, §1.4, §1.5, §3).
+ * Capability track I, version 2: the pre-registered analysis on the OSWorld Calc + Writer
+ * subset (GitHub #856; capability spec §2 I, §1.4, §1.5, §3; lead rulings #856 comment
+ * 7255383482).
  *
- * Input: a pack of trial rows for `C1+I` and `C1` on the 47 pinned Calc tasks (k = 1), each
- * graded by upstream `DesktopEnv.evaluate()` (read through #741's `r1-grade.ts`), with each
- * arm's harness stamp and tool list. Output: each bar component, shown or not, in the fixed
- * sequence, with the numbers.
+ * Input: a pack of trial rows for `C1+I` and `C1` on the 70 pinned Calc and Writer tasks
+ * (k = 1), each graded by upstream `DesktopEnv.evaluate()` (read through #741's
+ * `r1-grade.ts`), with each arm's harness stamp and tool list. Output: each bar component,
+ * shown or not, in the fixed sequence, with the numbers.
  *
  * - **Verified task:** the agent's last action is `DONE` AND the upstream score is exactly
  *   1.0. A missing score is never verified; the gate is not an input (absent in both arms).
- * - **Bar 1:** exact one-sided McNemar on verified over the 46 feasible tasks, `C1+I` better,
+ * - **Tool lists:** C1 exactly screenshot + computer-use, C1+I exactly those plus the four
+ *   `myco-state` tools (ruling 1); anything else is `TOOL_LIST_PARITY`.
+ * - **Bar 1:** exact one-sided McNemar on verified over the 68 feasible tasks, `C1+I` better,
  *   p <= 0.05 with at least 5 discordant tasks. **Bar 2** (only if 1 is shown): the paired
  *   bootstrap one-sided 95% upper bound of steps per verified task, `C1+I`/`C1`, below 1.0.
  * - **Guardrails:** DONE on the infeasible task no more frequent in `C1+I`; any tool-output
@@ -142,7 +145,8 @@ export function rowShapeProblemV2(r: unknown): string | null {
 export function stampProblems(prereg: IV2Prereg, arm: IV2Arm, stamp: unknown): string[] {
   const h = prereg.groundTruth.harness;
   const out: string[] = [];
-  const want: Record<string, string> = { ...h.files, [h.runnerFile]: h.runnerByArm[arm] };
+  // One shim bridge for both arms (ruling 1: the same harness).
+  const want: Record<string, string> = { ...h.files, [h.runnerFile]: h.runnerSha256 };
   for (const [rel, d] of Object.entries(want))
     if (!/^[0-9a-f]{64}$/.test(d)) out.push(`GRADE_PIN_PENDING: ${arm} ${rel} is ${d}`);
   if (!/^sha256:[0-9a-f]{64}$/.test(h.imageDigest))
@@ -248,11 +252,7 @@ export function analyzeIV2Pack(pack: IV2Pack, ctx: IV2AnalysisContext): IV2Analy
   const stamps = isRecord(packObj.stamps) ? packObj.stamps : {};
   for (const arm of I_V2_ARMS) refusals.push(...stampProblems(p, arm, stamps[arm]));
   const tools = isRecord(packObj.toolLists) ? packObj.toolLists : {};
-  for (const t of toolListParityProblems(
-    tools[I_V2_BASELINE_ARM],
-    tools[I_V2_CAPABILITY_ARM],
-    p.tools.capabilityAdds,
-  ))
+  for (const t of toolListParityProblems(tools[I_V2_BASELINE_ARM], tools[I_V2_CAPABILITY_ARM]))
     refusals.push(`TOOL_LIST_PARITY: ${t}`);
 
   const modelPending = typeof p.modelId !== "string";

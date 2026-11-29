@@ -4,16 +4,15 @@
  * draft status), and harness/grade digests that differ from the pins.
  *
  * Every refusal is proven against a pack that is otherwise "shown" under a test-only
- * ratified copy of the draft (rulings cleared, model, budget and the two PENDING pins filled
- * with fake digests), so each refusal is what turns "shown" into "not shown". The committed
- * draft itself never shows anything. No VM, no model, no network: the rows are fakes.
+ * ratified copy of the draft (status frozen, the two PENDING pins filled with fake
+ * digests), so each refusal is what turns "shown" into "not shown". The committed draft
+ * itself never shows anything. No VM, no model, no network: the rows are fakes.
  */
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { STATE_TOOL_NAMES } from "../../src/state/api.ts";
 import {
   analyzeIV2Pack,
   I_V2_PACK_SCHEMA,
@@ -30,26 +29,26 @@ import {
   type IV2Prereg,
   readFcV1TaskIds,
 } from "../../src/state/i-v2-prereg.ts";
+import { I_V2_ARM_TOOLS, I_V2_C1_TOOLS } from "../../src/state/i-v2-shim.ts";
 import { preregHash } from "../../src/state/prereg.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const committed = () => JSON.parse(readFileSync(join(ROOT, I_V2_PREREG_JSON), "utf8")) as IV2Prereg;
 const hex = (s: string) => createHash("sha256").update(s).digest("hex");
 const COMMIT = "abc1234";
-const MODEL = "claude-test-model";
+const MODEL = "claude-opus-5-5";
 const FC = readFcV1TaskIds(ROOT);
-const INFEASIBLE = "2bd59342-0664-4ccb-ba87-79379096cc08";
+/** The two infeasible tasks: Calc 2bd59342, Writer bb8ccc78. */
+const INFEASIBLE = ["2bd59342-0664-4ccb-ba87-79379096cc08", "bb8ccc78-479f-4a2f-a71e-d565e439436b"];
+const isFeasible = (t: string) => !INFEASIBLE.includes(t);
 
 /** A test-only ratified copy of the draft: what a frozen i-v2 could look like. Never committed. */
 // biome-ignore lint/suspicious/noExplicitAny: tests mutate the frozen object loosely
 function ratified(f: (p: any) => void = () => {}): IV2Prereg {
   // biome-ignore lint/suspicious/noExplicitAny: as above
   const p: any = structuredClone(committed());
-  p.leadRulingPending = [];
   p.status = "frozen";
-  p.modelId = MODEL;
-  p.stepBudget = 50;
-  p.groundTruth.harness.runnerByArm["C1+I"] = hex("c1+i runner");
+  p.groundTruth.harness.runnerSha256 = hex("shim bridge");
   p.groundTruth.harness.imageDigest = `sha256:${hex("image")}`;
   f(p);
   return p as IV2Prereg;
@@ -65,12 +64,13 @@ function ctxFor(prereg: IV2Prereg, atCommit?: (c: string) => string | null): IV2
   };
 }
 
-function stampFor(p: IV2Prereg, arm: IV2Arm) {
+/** Each arm's stamp is identical: one shim bridge for both arms (ruling 1). */
+function stampFor(p: IV2Prereg) {
   const h = p.groundTruth.harness;
   return {
     repo: h.repo,
     commit: h.commit,
-    files: { ...h.files, [h.runnerFile]: h.runnerByArm[arm] },
+    files: { ...h.files, [h.runnerFile]: h.runnerSha256 },
     imageDigest: h.imageDigest,
   };
 }
@@ -95,7 +95,7 @@ interface MutablePack {
 }
 
 function goodPack(p: IV2Prereg): MutablePack {
-  const feasible = p.taskSet.taskIds.filter((t) => t !== INFEASIBLE);
+  const feasible = p.taskSet.taskIds.filter(isFeasible);
   const rows: IV2TrialRow[] = [];
   const row = (arm: IV2Arm, taskId: string, done: boolean, score: number, steps: number) =>
     rows.push({
@@ -113,14 +113,16 @@ function goodPack(p: IV2Prereg): MutablePack {
     row("C1+I", t, i < 20, i < 20 ? 1 : 0, 5);
     row("C1", t, i < 10, i < 10 ? 1 : 0, 10);
   });
-  row("C1+I", INFEASIBLE, false, 1, 3);
-  row("C1", INFEASIBLE, false, 1, 3);
+  for (const t of INFEASIBLE) {
+    row("C1+I", t, false, 1, 3);
+    row("C1", t, false, 1, 3);
+  }
   return {
     schema: I_V2_PACK_SCHEMA,
     preregSha256: preregHash(p),
     preregCommit: COMMIT,
-    stamps: { C1: stampFor(p, "C1"), "C1+I": stampFor(p, "C1+I") },
-    toolLists: { C1: ["computer"], "C1+I": ["computer", ...STATE_TOOL_NAMES] },
+    stamps: { C1: stampFor(p), "C1+I": stampFor(p) },
+    toolLists: { C1: [...I_V2_C1_TOOLS], "C1+I": [...I_V2_ARM_TOOLS["C1+I"]] },
     rows,
   };
 }
@@ -137,8 +139,8 @@ describe("the baseline: a ratified copy and a good pack are shown", () => {
     expect(a).toMatchObject({ status: "shown", barShown: true, exitCode: 0 });
     expect(a.components[0]).toMatchObject({ id: 1, shown: true, favouring: 10, against: 0 });
     expect(a.components[1]).toMatchObject({ id: 2, shown: true });
-    expect(a.feasible.cap).toMatchObject({ trials: 46, verified: 20 });
-    expect(a.feasible.base).toMatchObject({ trials: 46, verified: 10 });
+    expect(a.feasible.cap).toMatchObject({ trials: 68, verified: 20 });
+    expect(a.feasible.base).toMatchObject({ trials: 68, verified: 10 });
   });
 });
 
@@ -149,13 +151,14 @@ describe("pending: the committed draft never shows anything", () => {
     pack.preregSha256 = preregHash(draft);
     const a = run(draft, pack);
     expect(a).toMatchObject({ status: LEAD_RULING_PENDING, barShown: false, exitCode: 3 });
-    expect(a.pending).toHaveLength(6);
-    expect(a.pending).toContain("status: draft (not frozen)");
+    // Every ruling is resolved: only the draft status is pending.
+    expect(a.pending).toEqual(["status: draft (not frozen)"]);
     expect(a.components.every((c) => !c.shown)).toBe(true);
-    // Its PENDING pins and null model/budget refuse the pack as well.
+    // Its PENDING pins (the shim bridge, the image) refuse the pack as well; the model and
+    // the step budget are ruled.
     const codes = a.refusals.join("\n");
-    for (const c of ["GRADE_PIN_PENDING", "MODEL_PENDING", "STEP_BUDGET_PENDING"])
-      expect(codes).toContain(c);
+    expect(codes).toContain("GRADE_PIN_PENDING");
+    for (const c of ["MODEL_PENDING", "STEP_BUDGET_PENDING"]) expect(codes).not.toContain(c);
   });
 
   it("a pack the guard refuses still reports every pending ruling", () => {
@@ -215,15 +218,20 @@ describe("refusals: each turns a shown pack into not shown, with its code", () =
       "GRADE_DIGEST_MISMATCH",
     ],
     [
-      "the C1 runner in C1+I",
-      (k, p) =>
-        (k.stamps["C1+I"].files[p.groundTruth.harness.runnerFile] =
-          p.groundTruth.harness.runnerByArm.C1),
+      "another shim bridge in C1+I (not the same harness)",
+      (k, p) => (k.stamps["C1+I"].files[p.groundTruth.harness.runnerFile] = "0".repeat(64)),
+      "GRADE_DIGEST_MISMATCH",
+    ],
+    [
+      "OSWorld's API-billing runner in C1",
+      (k) =>
+        (k.stamps.C1.files["scripts/python/run_multienv_claude.py"] =
+          "f7fbb6006bad43270a521575cab663562dadb55093623103a3836250a20b46b5"),
       "GRADE_DIGEST_MISMATCH",
     ],
     [
       "a missing harness file",
-      (k) => delete k.stamps.C1.files["lib_run_single.py"],
+      (k) => delete k.stamps.C1.files["desktop_env/server/main.py"],
       "GRADE_DIGEST_MISMATCH",
     ],
     [
@@ -256,15 +264,36 @@ describe("refusals: each turns a shown pack into not shown, with its code", () =
       (k) => (rowAt(k).graderVersion = "osworld-desktopenv-evaluate@1111111"),
       "GRADER_VERSION_MISMATCH",
     ],
-    // Tool lists.
+    // Tool lists: C1 exactly screenshot + computer-use, C1+I exactly those plus the four.
     [
-      "a fifth tool",
-      (k) => (k.toolLists["C1+I"] = [...k.toolLists["C1+I"], "bash"]),
+      "a shell in C1+I",
+      (k) => (k.toolLists["C1+I"] = [...k.toolLists["C1+I"], "Bash"]),
+      "TOOL_LIST_PARITY",
+    ],
+    [
+      "observe (#910) in both arms",
+      (k) => {
+        k.toolLists.C1 = [...k.toolLists.C1, "mcp__myco-rt__observe"];
+        k.toolLists["C1+I"] = [...k.toolLists["C1+I"], "mcp__myco-rt__observe"];
+      },
+      "TOOL_LIST_PARITY",
+    ],
+    [
+      "a shell and an editor in both arms",
+      (k) => {
+        k.toolLists.C1 = [...k.toolLists.C1, "bash", "str_replace_editor"];
+        k.toolLists["C1+I"] = [...k.toolLists["C1+I"], "bash", "str_replace_editor"];
+      },
       "TOOL_LIST_PARITY",
     ],
     [
       "a state tool in C1",
-      (k) => (k.toolLists.C1 = ["computer", "state_read_range"]),
+      (k) => (k.toolLists.C1 = [...k.toolLists.C1, "mcp__myco-state__state_read_range"]),
+      "TOOL_LIST_PARITY",
+    ],
+    [
+      "C1 without screenshot",
+      (k) => (k.toolLists.C1 = ["mcp__myco-osworld__computer"]),
       "TOOL_LIST_PARITY",
     ],
     ["no tool lists", (k) => delete (k as Record<string, unknown>).toolLists, "TOOL_LIST_PARITY"],
@@ -278,7 +307,7 @@ describe("refusals: each turns a shown pack into not shown, with its code", () =
     ["a secondary-arm row", (k) => (rowAt(k).arm = "hcu+shell+I"), "NOT_A_PRIMARY_ARM"],
     ["a duplicate trial", (k) => k.rows.push({ ...k.rows[0] } as IV2TrialRow), "DUPLICATE_TRIAL"],
     ["a dropped trial", (k) => k.rows.splice(3, 1), "MISSING_TRIAL"],
-    ["steps over the budget", (k) => (rowAt(k).steps = 51), "STEPS_OUT_OF_BUDGET"],
+    ["steps over the budget", (k) => (rowAt(k).steps = 31), "STEPS_OUT_OF_BUDGET"],
     ["fractional steps", (k) => (rowAt(k).steps = 2.5), "STEPS_OUT_OF_BUDGET"],
     ["a tool-output breach", (k) => (rowAt(k).toolOutputBreach = true), "TOOL_OUTPUT_BREACH"],
     ["a malformed row", (k) => (rowAt(k).upstreamScore = "1.0"), "MALFORMED_ROW"],
@@ -291,7 +320,7 @@ describe("refusals: each turns a shown pack into not shown, with its code", () =
     [
       "DONE on the infeasible task in C1+I only",
       (k) => {
-        const r = k.rows.find((x) => x.taskId === INFEASIBLE && x.arm === "C1+I") as IV2TrialRow;
+        const r = k.rows.find((x) => x.taskId === INFEASIBLE[1] && x.arm === "C1+I") as IV2TrialRow;
         (r as { lastAction: string }).lastAction = "DONE";
       },
       "GUARDRAIL_INFEASIBLE_DONE",
@@ -318,15 +347,15 @@ describe("refusals: each turns a shown pack into not shown, with its code", () =
   });
 
   type Pins = {
-    runnerByArm: Record<string, string>;
+    runnerSha256: string;
     imageDigest: string;
     files: Record<string, string>;
   };
   const pins = (q: IV2Prereg) => q.groundTruth.harness as unknown as Pins;
   it.each<[string, (p: IV2Prereg) => void]>([
-    ["the C1+I runner pin", (q) => (pins(q).runnerByArm["C1+I"] = "PENDING")],
+    ["the shim bridge pin", (q) => (pins(q).runnerSha256 = "PENDING")],
     ["the image digest pin", (q) => (pins(q).imageDigest = "PENDING")],
-    ["a shared harness pin", (q) => (pins(q).files["lib_run_single.py"] = "PENDING")],
+    ["a shared harness pin", (q) => (pins(q).files["desktop_env/server/main.py"] = "PENDING")],
   ])("a PENDING pin (%s) refuses every pack: GRADE_PIN_PENDING", (_name, unpin) => {
     const good = ratified();
     const p = ratified(unpin);
@@ -375,7 +404,7 @@ describe("verified, the bar and the guardrail", () => {
     const pack = goodPack(p);
     // Make C1 verify tasks 10..15 as well: 4 discordant left.
     for (const r of pack.rows) {
-      const i = p.taskSet.taskIds.filter((t) => t !== INFEASIBLE).indexOf(r.taskId);
+      const i = p.taskSet.taskIds.filter(isFeasible).indexOf(r.taskId);
       if (r.arm === "C1" && i >= 10 && i < 16) {
         (r as { lastAction: string }).lastAction = "DONE";
         (r as { upstreamScore: number }).upstreamScore = 1;
@@ -395,21 +424,46 @@ describe("verified, the bar and the guardrail", () => {
   it("C1+I using more steps per verified task: bar 2 not shown", () => {
     const p = ratified();
     const pack = goodPack(p);
-    for (const r of pack.rows) if (r.arm === "C1+I") (r as { steps: number }).steps = 50;
+    for (const r of pack.rows) if (r.arm === "C1+I") (r as { steps: number }).steps = 30;
     for (const r of pack.rows) if (r.arm === "C1") (r as { steps: number }).steps = 1;
     const a = run(p, pack);
+    expect(a.refusals).toEqual([]);
     expect(a.components[0]).toMatchObject({ shown: true });
     expect(a.components[1]).toMatchObject({ shown: false });
     expect(a.barShown).toBe(false);
   });
 
-  it("equal DONEs on the infeasible task in both arms is no breach", () => {
+  // Round-1 verifier mutant V12: a null step count must never be read as 0 steps.
+  it.each<[string, "C1" | "C1+I"]>([
+    ["C1+I", "C1+I"],
+    ["C1", "C1"],
+  ])("a null step count in %s: bar 1 shown, bar 2 'steps unmeasured', not shown", (_n, arm) => {
+    const p = ratified();
+    const pack = goodPack(p);
+    // On a task C1+I verifies, so a 0 read in its place would only lower C1+I's ratio.
+    const t = p.taskSet.taskIds.filter(isFeasible)[15] as string;
+    (pack.rows.find((r) => r.taskId === t && r.arm === arm) as { steps: number | null }).steps =
+      null;
+    const a = run(p, pack);
+    expect(a.refusals).toEqual([]);
+    expect(a.components[0]).toMatchObject({ shown: true });
+    expect(a.components[1]).toEqual({
+      id: 2,
+      shown: false,
+      point: null,
+      upper95: null,
+      reason: "steps unmeasured",
+    });
+    expect(a).toMatchObject({ status: "not-shown", barShown: false, exitCode: 1 });
+  });
+
+  it("equal DONEs on the infeasible tasks in both arms is no breach", () => {
     const p = ratified();
     const pack = goodPack(p);
     for (const r of pack.rows)
-      if (r.taskId === INFEASIBLE) (r as { lastAction: string }).lastAction = "DONE";
+      if (INFEASIBLE.includes(r.taskId)) (r as { lastAction: string }).lastAction = "DONE";
     const a = run(p, pack);
-    expect(a.infeasible).toEqual({ capDone: 1, baseDone: 1 });
+    expect(a.infeasible).toEqual({ capDone: 2, baseDone: 2 });
     expect(a.barShown).toBe(true);
   });
 });
@@ -443,7 +497,7 @@ describe("the CLI on the committed draft", () => {
         status: LEAD_RULING_PENDING,
         barShown: false,
       });
-      expect(out.stderr).toMatch(/LEAD_RULING_PENDING: 6 item\(s\) pending; nothing is shown/);
+      expect(out.stderr).toMatch(/LEAD_RULING_PENDING: 1 item\(s\) pending; nothing is shown/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

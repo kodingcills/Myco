@@ -228,10 +228,12 @@ const LAYER = [
   "prereg.ts",
   "i-analysis.ts",
   "i-analysis-cli.ts",
-  // Track I v2 (#856): the OSWorld Calc pre-registration and its analysis.
+  // Track I v2 (#856): the OSWorld Calc + Writer pre-registration, its analysis, and the
+  // action shim both arms run through (lead ruling 1).
   "i-v2-prereg.ts",
   "i-v2-analysis.ts",
   "i-v2-analysis-cli.ts",
+  "i-v2-shim.ts",
 ];
 
 describe("the state core is self-contained", () => {

@@ -1,14 +1,19 @@
 /**
  * Capability track I, pre-registration version 2 (GitHub #856): the draft repointed to the
- * OSWorld Calc subset per #675 ruling 4. i-v1 (fc-v1) is left untouched.
+ * OSWorld office subset per #675 ruling 4, with the five lead rulings of 2026-11-29 11:5xZ
+ * (#856 comment 7255383482) applied. i-v1 (fc-v1) is left untouched.
  *
  * The pre-registration is `docs/product/capability-prereg/i-v2/prereg.json`. Its hash is the
  * same canonical-JSON SHA-256 as i-v1's (`preregHash` in ./prereg.ts), recorded beside it in
  * `prereg.sha256`.
  *
- * `iV2PreregProblems` checks the draft against the spec's track I bar, the 47 pinned Calc task
- * ids, the four `myco-state` tools and the frozen analysis files. `toolListParityProblems`
- * is the C1 / C1+I tool-list parity check: C1+I is C1 plus exactly the four tools.
+ * `iV2PreregProblems` checks the draft against the spec's track I bar, the rulings (no
+ * pending ruling; the headless Claude Code shim, never the API-billing `AnthropicAgent`;
+ * `claude-opus-5-5`, #741 R1's step cap and timeout; Calc + Writer; the read-only UNO pipe;
+ * tasks by pin, nothing vendored), the pinned task ids, the exact tool lists, the recomputed
+ * power and the frozen analysis files. `toolListParityProblems` is the pack-side tool-list
+ * check: C1 exactly screenshot + computer-use, C1+I exactly those plus the four `myco-state`
+ * tools. The launch-side parity test is `iV2ShimParityProblems` (./i-v2-shim.ts).
  *
  * Reads only committed repo files and node builtins. It imports nothing from the gate, the
  * grader (src/benchmark/grade/), `groundTruth` or the fixture generator (capability spec
@@ -18,6 +23,15 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { STATE_TOOL_NAMES } from "./api.ts";
+import { CAPABILITY_COST_BASIS } from "./arms.ts";
+import { mcnemarOneSidedP } from "./i-analysis.ts";
+import {
+  exactToolListProblems,
+  I_V2_ARM_TOOLS,
+  I_V2_C1_TOOLS,
+  I_V2_HARNESS,
+  SHIM_SERVER_NAME,
+} from "./i-v2-shim.ts";
 import { markdownSection, preregHash } from "./prereg.ts";
 
 export const I_V2_PREREG_DIR = "docs/product/capability-prereg/i-v2";
@@ -32,6 +46,43 @@ export const I_V2_BASELINE_ARM = "C1" as const;
 export const I_V2_ARMS = [I_V2_BASELINE_ARM, I_V2_CAPABILITY_ARM] as const;
 export type IV2Arm = (typeof I_V2_ARMS)[number];
 
+/** The lead rulings that resolved every pending item (#856 comment 7255383482). */
+export const I_V2_RULINGS_URL =
+  "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482";
+export const I_V2_RULING_IDS = [
+  "harness",
+  "model-and-budget",
+  "sample-size",
+  "myco-state-reach",
+  "assets",
+] as const;
+/** Ruling 2: one model for both arms, and #741 R1's step cap and timeout. */
+export const I_V2_MODEL_ID = "claude-opus-5-5";
+export const I_V2_STEP_BUDGET = 30;
+export const I_V2_WALL_CLOCK_BUDGET_S = 1800;
+/** Ruling 3: Calc and Writer at the OSWorld pin; each domain's ids pinned by hash. */
+export const I_V2_OSWORLD_PIN = "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f";
+export const I_V2_DOMAINS = {
+  libreoffice_calc: {
+    tasks: 47,
+    infeasible: ["2bd59342-0664-4ccb-ba87-79379096cc08"],
+    taskIdsSha256: "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79",
+  },
+  libreoffice_writer: {
+    tasks: 23,
+    infeasible: ["bb8ccc78-479f-4a2f-a71e-d565e439436b"],
+    taskIdsSha256: "b4d6836b5499585bc32c81ad76fd6d366f1b0d9c1c3417d5591c059e9a7de5b1",
+  },
+} as const;
+export type IV2Domain = keyof typeof I_V2_DOMAINS;
+export const I_V2_TASKS = 70;
+export const I_V2_FEASIBLE = 68;
+/** The effect sizes the power statement reports (p10 / p01), as in the spec's table. */
+export const I_V2_POWER_SCENARIOS = [
+  { p10: 0.2, p01: 0.05 },
+  { p10: 0.15, p01: 0.05 },
+] as const;
+
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const COMMIT = /^[0-9a-f]{40}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -40,13 +91,29 @@ const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes
 export interface IV2HarnessPins {
   readonly repo: string;
   readonly commit: string;
-  /** Harness file -> SHA-256 every arm's run must carry. */
+  /** Upstream harness file -> SHA-256 every arm's run must carry. */
   readonly files: Readonly<Record<string, string>>;
+  /** The shim bridge both arms run (ruling 1: one harness); never in `files`. */
   readonly runnerFile: string;
-  /** The runner's SHA-256 per arm; "PENDING" until that patch exists. */
-  readonly runnerByArm: Readonly<Record<IV2Arm, string>>;
+  /** The bridge's SHA-256, the same for both arms; "PENDING" until it exists. */
+  readonly runnerSha256: string;
   /** The fleet image digest (`sha256:<hex>`); "PENDING" until built. */
   readonly imageDigest: string;
+}
+
+export interface IV2DomainSet {
+  readonly taskIds: readonly string[];
+  readonly taskIdsSha256: string;
+  readonly infeasible: readonly string[];
+  readonly tasks: number;
+  readonly feasible: number;
+}
+
+export interface IV2RulingRecord {
+  readonly id: string;
+  readonly status: string;
+  readonly ruling: string;
+  readonly applied: string;
 }
 
 export interface IV2Prereg {
@@ -60,13 +127,19 @@ export interface IV2Prereg {
     readonly sectionSha256: string;
   };
   readonly leadRulingPending: readonly string[];
+  readonly leadRulings: {
+    readonly source: string;
+    readonly resolved: readonly IV2RulingRecord[];
+  };
+  readonly harness: {
+    readonly id: string;
+    readonly runtime: string;
+    readonly apiBilled: false;
+    readonly shim: string;
+    readonly parityTest: string;
+  };
   readonly arms: {
     readonly primary: { readonly capability: "C1+I"; readonly baseline: "C1" };
-    readonly baselineAgent: {
-      readonly agent: string;
-      readonly observationType: string;
-      readonly actionSpace: string;
-    };
     readonly secondary: {
       readonly capability: string;
       readonly baseline: string;
@@ -74,18 +147,31 @@ export interface IV2Prereg {
       readonly status: string;
     };
   };
-  readonly tools: { readonly server: string; readonly capabilityAdds: readonly string[] };
+  readonly tools: {
+    readonly server: string;
+    readonly shimServer: string;
+    readonly c1: readonly string[];
+    readonly capabilityAdds: readonly string[];
+  };
+  readonly stateReach: {
+    readonly transport: string;
+    readonly openedBy: string;
+    readonly readOnly: true;
+    readonly fallback: string;
+  };
+  readonly assets: { readonly rule: string; readonly vendored: readonly string[] };
   readonly taskSet: {
     readonly version: "osworld-office-v1";
-    readonly domain: "libreoffice_calc";
+    readonly domains: Readonly<Record<IV2Domain, IV2DomainSet>>;
     readonly source: { readonly pr: number; readonly commit: string; readonly tasksSha256: string };
     readonly upstream: { readonly repo: string; readonly commit: string };
     readonly taskIds: readonly string[];
     readonly taskIdsSha256: string;
     readonly infeasible: readonly string[];
-    readonly tasks: 47;
-    readonly feasible: 46;
+    readonly tasks: number;
+    readonly feasible: number;
     readonly k: 1;
+    readonly phase2: readonly string[];
   };
   readonly groundTruth: {
     readonly grader: string;
@@ -94,11 +180,12 @@ export interface IV2Prereg {
     readonly harness: IV2HarnessPins;
   };
   readonly seeds: { readonly assignment: string; readonly bootstrap: string };
-  readonly stepBudget: number | null;
+  readonly stepBudget: number;
   readonly retryBudget: 0;
-  readonly wallClockBudgetS: null;
+  readonly wallClockBudgetS: number;
   readonly scoredAttemptsPerTrial: 1;
-  readonly modelId: string | null;
+  readonly modelId: string;
+  readonly costBasis: string;
   readonly gate: "absent-in-both-arms";
   readonly primaryMetric: string;
   readonly bar: readonly {
@@ -110,8 +197,21 @@ export interface IV2Prereg {
     readonly threshold?: number;
     readonly requires: readonly number[];
   }[];
-  readonly power: { readonly statement: string };
+  readonly power: {
+    readonly n: number;
+    readonly rows: readonly {
+      readonly p10: number;
+      readonly p01: number;
+      readonly power: number;
+    }[];
+    readonly statement: string;
+  };
   readonly guardrails: readonly { readonly id: string; readonly rule: string }[];
+  readonly verdictIntegrity: readonly {
+    readonly id: string;
+    readonly rule: string;
+    readonly test: string;
+  }[];
   readonly analysis: { readonly command: string; readonly files: Readonly<Record<string, string>> };
 }
 
@@ -133,38 +233,82 @@ export function readFcV1TaskIds(repoRoot: string): string[] {
     .map((l) => (JSON.parse(l) as { taskId: string }).taskId);
 }
 
-/**
- * The tool-list parity check: `capability` must be `baseline` plus exactly `adds`. No
- * baseline tool removed, no other tool added, no duplicate in either list, and none of
- * `adds` already in the baseline. Empty means parity holds.
- */
-export function toolListParityProblems(
-  baseline: unknown,
-  capability: unknown,
-  adds: readonly string[],
-): string[] {
-  const isList = (v: unknown): v is string[] =>
-    Array.isArray(v) && v.every((x) => typeof x === "string");
-  if (!isList(baseline)) return ["C1 tool list is not a list of strings"];
-  if (!isList(capability)) return ["C1+I tool list is not a list of strings"];
-  const out: string[] = [];
-  if (new Set(baseline).size !== baseline.length) out.push("C1 tool list has a duplicate");
-  if (new Set(capability).size !== capability.length) out.push("C1+I tool list has a duplicate");
-  if (baseline.length === 0) out.push("C1 tool list is empty");
-  const base = new Set(baseline);
-  const cap = new Set(capability);
-  const add = new Set(adds);
-  for (const t of adds) if (base.has(t)) out.push(`C1 already has ${t}`);
-  for (const t of baseline) if (!cap.has(t)) out.push(`C1+I drops C1's ${t}`);
-  for (const t of adds) if (!cap.has(t)) out.push(`C1+I lacks ${t}`);
-  for (const t of capability)
-    if (!base.has(t) && !add.has(t)) out.push(`C1+I adds ${t}, not a myco-state tool`);
-  return out;
+function logFactorial(n: number): number {
+  let s = 0;
+  for (let i = 2; i <= n; i++) s += Math.log(i);
+  return s;
+}
+
+/** log of the binomial pmf, P(X = k) for X ~ Bin(n, p). */
+function logBinomPmf(n: number, k: number, p: number): number {
+  if (p <= 0) return k === 0 ? 0 : Number.NEGATIVE_INFINITY;
+  if (p >= 1) return k === n ? 0 : Number.NEGATIVE_INFINITY;
+  return (
+    logFactorial(n) -
+    logFactorial(k) -
+    logFactorial(n - k) +
+    k * Math.log(p) +
+    (n - k) * Math.log(1 - p)
+  );
 }
 
 /**
- * Every problem with the i-v2 draft, named. Empty means it is internally consistent and its
- * frozen hashes hold. Reads `repoRoot` for the spec, fc-v1's ids and the analysis files.
+ * Power of the bar-1 test (capability spec §1.5): the exact one-sided McNemar at `alpha`,
+ * shown only with at least `minDiscordant` discordant tasks, when each task is independently
+ * C1+I-only verified with probability `p10` and C1-only with `p01` (multinomial over n).
+ * Power = sum over d >= minDiscordant of P(D = d) * P(X >= c(d) | d), where D ~ Bin(n, p10 + p01)
+ * is the discordant count, X ~ Bin(d, p10 / (p10 + p01)) the count favouring C1+I, and c(d)
+ * the least x whose one-sided exact p (`mcnemarOneSidedP`) is at most alpha.
+ */
+export function mcnemarExactPower(
+  n: number,
+  p10: number,
+  p01: number,
+  alpha = 0.05,
+  minDiscordant = 5,
+): number {
+  const q = p10 + p01;
+  if (q <= 0) return 0;
+  const r = p10 / q;
+  let power = 0;
+  for (let d = minDiscordant; d <= n; d++) {
+    let c = -1;
+    for (let x = 0; x <= d; x++)
+      if (mcnemarOneSidedP(x, d - x) <= alpha) {
+        c = x;
+        break;
+      }
+    if (c < 0) continue;
+    let tail = 0;
+    for (let x = c; x <= d; x++) tail += Math.exp(logBinomPmf(d, x, r));
+    power += Math.exp(logBinomPmf(n, d, q)) * tail;
+  }
+  return power;
+}
+
+/** Rounded to two decimals, as the spec's table states power. */
+export const power2 = (x: number): number => Math.round(x * 100) / 100;
+
+/**
+ * The pack-side tool-list check: C1's list is exactly screenshot + computer-use (ruling 1),
+ * C1+I's exactly those plus the four `myco-state` tools. Any other tool, in either arm, is
+ * refused by name: the tree-returning `observe` (#910), a shell, an editor. Empty means parity
+ * holds.
+ */
+export function toolListParityProblems(baseline: unknown, capability: unknown): string[] {
+  return [
+    ...exactToolListProblems("C1", baseline, I_V2_C1_TOOLS),
+    ...exactToolListProblems("C1+I", capability, I_V2_ARM_TOOLS["C1+I"]),
+  ];
+}
+
+const sameList = (a: unknown, b: readonly string[]): boolean =>
+  Array.isArray(a) && a.length === b.length && a.every((x, i) => x === b[i]);
+
+/**
+ * Every problem with the i-v2 draft, named. Empty means it is internally consistent, the
+ * rulings are applied and its frozen hashes hold. Reads `repoRoot` for the spec, fc-v1's ids
+ * and the analysis files.
  */
 export function iV2PreregProblems(p: IV2Prereg, repoRoot: string): string[] {
   const out: string[] = [];
@@ -179,11 +323,6 @@ export function iV2PreregProblems(p: IV2Prereg, repoRoot: string): string[] {
   if (p.schema !== "myco.capability.prereg/1") out.push("schema is not myco.capability.prereg/1");
   if (p.track !== "I" || p.version !== 2) out.push("track must be I, version 2");
   if (p.status !== "draft" && p.status !== "frozen") out.push("status must be draft or frozen");
-  if (
-    !Array.isArray(p.leadRulingPending) ||
-    !p.leadRulingPending.every((x: unknown) => typeof x === "string")
-  )
-    out.push("leadRulingPending must be a list of strings");
   const spec = read(p.spec?.path ?? "");
   if (spec) {
     try {
@@ -194,43 +333,117 @@ export function iV2PreregProblems(p: IV2Prereg, repoRoot: string): string[] {
     }
   }
 
-  // Arms and tools.
+  // The lead rulings: all five resolved, none pending.
+  if (!Array.isArray(p.leadRulingPending) || p.leadRulingPending.length !== 0)
+    out.push("leadRulingPending must be an empty list: every ruling is resolved");
+  const lr = p.leadRulings;
+  const resolved: readonly IV2RulingRecord[] = Array.isArray(lr?.resolved) ? lr.resolved : [];
+  if (lr?.source !== I_V2_RULINGS_URL) out.push(`leadRulings.source must be ${I_V2_RULINGS_URL}`);
+  if (
+    !sameList(
+      resolved.map((r) => r?.id),
+      I_V2_RULING_IDS,
+    )
+  )
+    out.push(`leadRulings.resolved must be exactly ${I_V2_RULING_IDS.join(", ")}`);
+  for (const r of resolved)
+    if (r?.status !== "RESOLVED" || !/7255383482/.test(r.ruling ?? "") || !r.applied)
+      out.push(`ruling ${String(r?.id)} must be RESOLVED, cite 7255383482 and say how it applies`);
+
+  // Ruling 1: headless Claude Code on the subscription, the shim, one harness, $0 API.
+  const hx = p.harness;
+  if (
+    hx?.id !== I_V2_HARNESS ||
+    hx.apiBilled !== false ||
+    hx.shim !== "src/state/i-v2-shim.ts" ||
+    !/iV2ShimParityProblems/.test(hx.parityTest ?? "") ||
+    /AnthropicAgent|run_multienv_claude/.test(JSON.stringify(hx))
+  )
+    out.push(
+      `the harness must be ${I_V2_HARNESS} (headless Claude Code, not API-billed, never AnthropicAgent) with the shim parity test`,
+    );
+  if (/mm_agents\/anthropic|run_multienv_claude/.test(JSON.stringify(p.groundTruth ?? {})))
+    out.push("the grade pins name OSWorld's API-billing agent or runner (ruling 1)");
   if (p.arms?.primary?.capability !== "C1+I" || p.arms.primary.baseline !== "C1")
     out.push("the primary arms must be C1+I vs C1");
-  const agent = p.arms?.baselineAgent;
+  if (p.arms?.secondary?.partOfBar !== false || p.arms.secondary.status !== "deferred")
+    out.push("the secondary arms are deferred and never part of the bar");
+  const t = p.tools;
+  if (t?.server !== "myco-state" || t.shimServer !== SHIM_SERVER_NAME)
+    out.push(`the tools are served by ${SHIM_SERVER_NAME} and myco-state`);
+  if (!sameList(t?.c1, I_V2_C1_TOOLS))
+    out.push(`C1 must be exactly ${I_V2_C1_TOOLS.join(", ")} (ruling 1)`);
+  const adds = t?.capabilityAdds;
   if (
-    agent?.agent !== "mm_agents/anthropic/main.py#AnthropicAgent" ||
-    agent.observationType !== "screenshot" ||
-    agent.actionSpace !== "claude_computer_use"
-  )
-    out.push("C1 must be #741's no-gate AnthropicAgent, screenshot, claude_computer_use");
-  if (p.arms?.secondary?.partOfBar !== false || p.arms.secondary.status !== "pending")
-    out.push("the secondary arms are pending and never part of the bar");
-  const adds = p.tools?.capabilityAdds;
-  if (
-    p.tools?.server !== "myco-state" ||
     !Array.isArray(adds) ||
     adds.length !== STATE_TOOL_NAMES.length ||
     [...adds].sort().join() !== [...STATE_TOOL_NAMES].sort().join()
   )
     out.push("C1+I must add exactly the four myco-state tools");
 
-  // Task set: the 47 libreoffice_calc ids of osworld-office-v1 at the pin.
+  // Ruling 4: the read-only UNO accept pipe opened by the host harness; AT-SPI fallback only.
+  const sr = p.stateReach;
+  if (
+    sr?.transport !== "uno-accept-pipe" ||
+    sr.openedBy !== "host-harness" ||
+    sr.readOnly !== true ||
+    !/fallback only/i.test(sr.fallback ?? "")
+  )
+    out.push("myco-state reaches soffice by a read-only UNO accept pipe the host harness opens");
+  const vi = (p.verdictIntegrity ?? []).find((x) => x?.id === "uno-pipe-grader-isolation");
+  if (!vi || !/test\//.test(vi.test ?? ""))
+    out.push("verdict-integrity row uno-pipe-grader-isolation, with its test, is missing");
+
+  // Ruling 5: tasks by pin, nothing vendored until #682 rules.
+  if (
+    !Array.isArray(p.assets?.vendored) ||
+    p.assets.vendored.length !== 0 ||
+    !/#682/.test(p.assets?.rule ?? "")
+  )
+    out.push("assets: tasks are referenced by pin and nothing is vendored until #682 rules");
+
+  // Ruling 3: Calc + Writer at the OSWorld pin.
   const ts = p.taskSet;
   const ids: readonly string[] = Array.isArray(ts?.taskIds) ? ts.taskIds : [];
-  if (ts?.version !== "osworld-office-v1" || ts.domain !== "libreoffice_calc")
-    out.push("the task set must be osworld-office-v1, libreoffice_calc");
-  if (ts?.tasks !== 47 || ts.feasible !== 46 || ts.k !== 1)
-    out.push("the task set must be 47 tasks, 46 feasible, k 1");
-  if (ids.length !== 47 || new Set(ids).size !== ids.length)
-    out.push("taskIds must be 47 distinct ids");
+  if (ts?.version !== "osworld-office-v1") out.push("the task set must be osworld-office-v1");
+  const domains = ts?.domains ?? ({} as IV2Prereg["taskSet"]["domains"]);
+  const domainNames = Object.keys(I_V2_DOMAINS) as IV2Domain[];
+  if (Object.keys(domains).sort().join() !== [...domainNames].sort().join())
+    out.push("the task set must be libreoffice_calc and libreoffice_writer");
+  const concat: string[] = [];
+  const allInfeasible: string[] = [];
+  for (const name of domainNames) {
+    const d = domains[name];
+    const want = I_V2_DOMAINS[name];
+    const dIds: readonly string[] = Array.isArray(d?.taskIds) ? d.taskIds : [];
+    concat.push(...dIds);
+    allInfeasible.push(...(Array.isArray(d?.infeasible) ? d.infeasible : []));
+    if (
+      dIds.length !== want.tasks ||
+      new Set(dIds).size !== dIds.length ||
+      taskIdsSha256(dIds) !== want.taskIdsSha256 ||
+      d?.taskIdsSha256 !== want.taskIdsSha256 ||
+      d.tasks !== want.tasks ||
+      d.feasible !== want.tasks - want.infeasible.length ||
+      !sameList(d.infeasible, want.infeasible)
+    )
+      out.push(
+        `${name} must be its ${want.tasks} pinned ids, ${want.infeasible.length} infeasible`,
+      );
+  }
+  if (!sameList(ids, concat)) out.push("taskIds must be the domains' ids, Calc then Writer");
+  if (ts?.tasks !== I_V2_TASKS || ts.feasible !== I_V2_FEASIBLE || ts.k !== 1)
+    out.push(`the task set must be ${I_V2_TASKS} tasks, ${I_V2_FEASIBLE} feasible, k 1`);
+  if (ids.length !== I_V2_TASKS || new Set(ids).size !== ids.length)
+    out.push(`taskIds must be ${I_V2_TASKS} distinct ids`);
   if (!ids.every((id) => typeof id === "string" && UUID.test(id)))
     out.push("every task id must be an OSWorld uuid");
   if (taskIdsSha256(ids) !== ts?.taskIdsSha256) out.push("taskIds do not hash to taskIdsSha256");
-  const inf: readonly string[] = Array.isArray(ts?.infeasible) ? ts.infeasible : [];
-  if (inf.length !== 1 || !ids.includes(inf[0] as string))
-    out.push("exactly one infeasible task, from taskIds");
-  if (ts?.upstream?.commit !== "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f")
+  if (!sameList(ts?.infeasible, allInfeasible))
+    out.push("infeasible must be the domains' infeasible tasks");
+  if (!Array.isArray(ts?.phase2) || !ts.phase2.some((x) => /WAA|WindowsAgentArena/.test(x)))
+    out.push("WAA stays phase 2 (ruling 3)");
+  if (ts?.upstream?.commit !== I_V2_OSWORLD_PIN)
     out.push("the upstream pin must be OSWorld 0ad41bee");
   if (!SHA256_HEX.test(ts?.source?.tasksSha256 ?? "") || !COMMIT.test(ts?.source?.commit ?? ""))
     out.push("the task set's source must pin #741's commit and tasks.jsonl SHA-256");
@@ -257,39 +470,28 @@ export function iV2PreregProblems(p: IV2Prereg, repoRoot: string): string[] {
   for (const [rel, d] of Object.entries(files))
     if (!SHA256_HEX.test(d)) out.push(`harness file ${rel} is not pinned by SHA-256`);
   if (typeof h?.runnerFile !== "string" || Object.hasOwn(files, h.runnerFile))
-    out.push("the runner is pinned per arm, not in the shared files");
-  for (const arm of I_V2_ARMS) {
-    const d = h?.runnerByArm?.[arm];
-    if (typeof d !== "string" || (d !== "PENDING" && !SHA256_HEX.test(d)))
-      out.push(`runnerByArm.${arm} must be a SHA-256 or PENDING`);
-  }
+    out.push("the shim bridge is pinned on its own, not in the shared files");
   if (
-    h?.runnerByArm?.C1 !== undefined &&
-    h.runnerByArm.C1 !== "PENDING" &&
-    h.runnerByArm.C1 === h.runnerByArm["C1+I"]
+    typeof h?.runnerSha256 !== "string" ||
+    (h.runnerSha256 !== "PENDING" && !SHA256_HEX.test(h.runnerSha256))
   )
-    out.push("C1 and C1+I cannot run the same runner: C1+I adds the tools");
+    out.push("runnerSha256 must be a SHA-256 or PENDING, one for both arms");
 
-  // Budgets, model, gate, seeds.
+  // Ruling 2: model, budgets, cost label. Gate, seeds.
   const s = p.seeds;
   for (const k of ["assignment", "bootstrap"] as const)
     if (typeof s?.[k] !== "string" || !/^[A-Za-z0-9._:-]{8,64}$/.test(s[k]))
       out.push(`seeds.${k} needs 8-64 safe characters`);
   if (s && s.assignment === s.bootstrap) out.push("the assignment and bootstrap seeds must differ");
-  if (
-    p.stepBudget !== null &&
-    (typeof p.stepBudget !== "number" || !Number.isInteger(p.stepBudget) || p.stepBudget < 1)
-  )
-    out.push("stepBudget must be a positive integer, or null while pending");
-  if (p.retryBudget !== 0 || p.scoredAttemptsPerTrial !== 1 || p.wallClockBudgetS !== null)
+  if (p.modelId !== I_V2_MODEL_ID) out.push(`modelId must be ${I_V2_MODEL_ID} (ruling 2)`);
+  if (p.stepBudget !== I_V2_STEP_BUDGET)
+    out.push(`stepBudget must be #741 R1's step cap, ${I_V2_STEP_BUDGET} (ruling 2)`);
+  if (p.wallClockBudgetS !== I_V2_WALL_CLOCK_BUDGET_S)
+    out.push(`wallClockBudgetS must be #741 R1's timeout, ${I_V2_WALL_CLOCK_BUDGET_S} (ruling 2)`);
+  if (p.retryBudget !== 0 || p.scoredAttemptsPerTrial !== 1)
     out.push("retry budget 0, one scored attempt per trial");
-  if (
-    p.modelId !== null &&
-    (typeof p.modelId !== "string" || !/^claude-[a-z0-9.-]+$/.test(p.modelId))
-  )
-    out.push("modelId must be a Claude model id, or null while pending");
-  if (p.status === "frozen" && (p.modelId === null || p.stepBudget === null))
-    out.push("a frozen pre-registration needs the model and the step budget");
+  if (p.costBasis !== CAPABILITY_COST_BASIS)
+    out.push(`every cost is labelled "${CAPABILITY_COST_BASIS}" (ruling 2)`);
   if (p.gate !== "absent-in-both-arms")
     out.push("gate presence must be equal: absent in both arms");
   if (!/never the gate/i.test(p.primaryMetric ?? ""))
@@ -316,7 +518,23 @@ export function iV2PreregProblems(p: IV2Prereg, repoRoot: string): string[] {
     out.push(
       "bar 2 must be the paired-bootstrap ratio upper bound < 1.0, 10,000 resamples, after 1",
     );
-  if (!/0\.49/.test(p.power?.statement ?? "")) out.push("the power statement must cite 0.49");
+
+  // Ruling 3: the power, recomputed at the new n and stated.
+  const pw = p.power;
+  const rows = Array.isArray(pw?.rows) ? pw.rows : [];
+  if (pw?.n !== I_V2_FEASIBLE || pw.n !== ts?.feasible)
+    out.push(`the power must be computed at n = ${I_V2_FEASIBLE}, the feasible task count`);
+  if (rows.length !== I_V2_POWER_SCENARIOS.length)
+    out.push("the power must state each pre-registered effect size");
+  for (const [i, sc] of I_V2_POWER_SCENARIOS.entries()) {
+    const want = power2(mcnemarExactPower(I_V2_FEASIBLE, sc.p10, sc.p01));
+    const row = rows[i];
+    if (row?.p10 !== sc.p10 || row.p01 !== sc.p01 || row.power !== want)
+      out.push(`power at n ${I_V2_FEASIBLE}, ${sc.p10} / ${sc.p01} must be ${want.toFixed(2)}`);
+    else if (!(pw.statement ?? "").includes(want.toFixed(2)))
+      out.push(`the power statement must state ${want.toFixed(2)}`);
+  }
+
   const g = new Set((p.guardrails ?? []).map((x) => x.id));
   for (const id of ["invalid-target-false-done", "tool-output-scan"])
     if (!g.has(id)) out.push(`guardrail ${id} is missing`);
