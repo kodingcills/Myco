@@ -494,6 +494,38 @@ describe("GET /timeline/<run> (RS-04 on a recorded run)", () => {
     expect(view.unanchored).toEqual([]);
   });
 
+  it("sealed layout: a symlinked captured/frames directory is never followed to a manifest", async () => {
+    const trial = await recordTrial(
+      { taskId: TASK, runId: RUN },
+      [{ frame: "a" }, { call: OWN }, { frame: "b" }],
+      { encode: pngFrame },
+    );
+    // The real manifest and frames live outside the vault; captured/frames points at them.
+    const outside = tempDir("myco-replay-outside-");
+    for (const [i, bytes] of trial.frames.entries())
+      writeFileSync(join(outside, `f${i}.png`), bytes);
+    writeFileSync(join(outside, "timeline.jsonl"), manifestBytes(trial.records));
+    const vault = tempDir("myco-replay-vault-");
+    mkdirSync(join(vault, RUN, "captured"), { recursive: true });
+    symlinkSync(outside, join(vault, RUN, "captured", "frames"));
+    const log = join(tempDir(), "log.jsonl");
+    writeFileSync(log, trial.log);
+    const before = treeSnapshot(outside);
+    const server = await serve({
+      runs: [RUN],
+      tasks: [TASK],
+      decisionLog: log,
+      frames: directoryFrameSource(vault, "sealed", new Set([RUN])),
+    });
+    expect(await timeline(server, RUN)).toMatchObject({
+      joined: false,
+      code: "TL_NO_TIMELINE",
+      decisions: [],
+      unanchored: [],
+    });
+    expect(treeSnapshot(outside)).toEqual(before);
+  });
+
   it("rendered (demo) runs are mock and every rendered frame draws its own MOCK watermark", async () => {
     const frames = renderedFrameSource(new Set([RUN]));
     frames.push(
