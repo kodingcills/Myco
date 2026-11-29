@@ -132,11 +132,16 @@ describe("byoa-ledger-v1: scripts/byoa-ledger-taskset.ts, end to end", () => {
   const tmp = mkdtempSync(join(tmpdir(), "byoa-ledger-cli-"));
   afterAll(() => rmSync(tmp, { recursive: true, force: true }));
   const cli = (args: string[]) => {
-    const r = spawnSync("npx", ["tsx", "scripts/byoa-ledger-taskset.ts", ...args], {
-      cwd: ROOT,
-      encoding: "utf8",
-      timeout: 60_000,
-    });
+    // node --import tsx, not npx: npx can print npm config warnings on stderr.
+    const r = spawnSync(
+      process.execPath,
+      ["--import", "tsx", "scripts/byoa-ledger-taskset.ts", ...args],
+      {
+        cwd: ROOT,
+        encoding: "utf8",
+        timeout: 60_000,
+      },
+    );
     return { code: r.status, stdout: r.stdout, stderr: r.stderr };
   };
 
