@@ -4,7 +4,16 @@
  * other job, and fails closed on anything it cannot read.
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -259,6 +268,7 @@ describe("ci-required-green.sh end to end (a fake gh on PATH)", () => {
       bin,
       [
         "#!/bin/sh",
+        `echo "$*" >> "${join(dir, "calls.log")}"`,
         `[ ${exitCode} -eq 0 ] || exit ${exitCode}`,
         'case "$*" in',
         `  *"/jobs"*) cat "${join(dir, "jobs.json")}" ;;`,
@@ -301,5 +311,83 @@ describe("ci-required-green.sh end to end (a fake gh on PATH)", () => {
     expect(red.stdout).toContain("NOT_SUCCESS secret scan (gitleaks)=failure");
     expect(sh(fakeGhBin(runs(), jobs()), "8fb1237").status).toBe(2);
     expect(sh(fakeGhBin(runs(run(7)), jobs(), 4), SHA).status).toBe(3);
+  });
+
+  // #801: node runs the module from its real path while process.argv[1] keeps the symlinked
+  // path, so a plain comparison skipped the CLI and exited 0 (green) without a lookup.
+  describe("run through a symlinked directory (#801)", () => {
+    const linkDir = mkdtempSync(join(tmpdir(), "myco-801-link-"));
+    const linkedRoot = join(linkDir, "repo");
+    symlinkSync(ROOT, linkedRoot, "dir");
+    const linkedScript = join(linkedRoot, "scripts", "ci-required-green.ts");
+
+    function viaSymlink(dir: string, ...argv: string[]) {
+      return spawnSync(process.execPath, ["--import", "tsx", linkedScript, ...argv], {
+        cwd: ROOT,
+        env: { PATH: `${dir}:${process.env.PATH ?? ""}`, HOME: process.env.HOME ?? "" },
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+    }
+
+    function ghCalls(dir: string): string[] {
+      const log = join(dir, "calls.log");
+      return existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
+    }
+
+    it("the path really is a symlink to the repo", () => {
+      expect(lstatSync(linkedRoot).isSymbolicLink()).toBe(true);
+      expect(realpathSync(linkedScript)).toBe(
+        realpathSync(join(ROOT, "scripts", "ci-required-green.ts")),
+      );
+      expect(linkedScript).not.toBe(realpathSync(linkedScript));
+    });
+
+    it("looks up and exits 0 only for a green run", { timeout: 120_000 }, () => {
+      const dir = fakeGhBin(runs(run(7)), jobs());
+      const r = viaSymlink(dir, SHA);
+      expect([r.status, r.stdout.trim().split("\n").at(-1)]).toEqual([
+        EXIT.green,
+        `REQUIRED_GREEN ${SHA} run 7`,
+      ]);
+      const calls = ghCalls(dir);
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toContain("repos/kodingcills/Myco/actions/workflows/ci.yml/runs");
+      expect(calls[1]).toContain("repos/kodingcills/Myco/actions/runs/7/jobs");
+    });
+
+    it("looks up and exits non-zero for a red run", { timeout: 120_000 }, () => {
+      const dir = fakeGhBin(
+        runs(run(7)),
+        jobs({ "check (macos-latest)": { conclusion: "failure" } }),
+      );
+      const r = viaSymlink(dir, SHA);
+      expect(r.status).toBe(EXIT.notGreen);
+      expect(r.stdout).toContain("NOT_SUCCESS check (macos-latest)=failure");
+      expect(ghCalls(dir)).toHaveLength(2);
+    });
+
+    it("looks up and exits non-zero for a missing run", { timeout: 120_000 }, () => {
+      const dir = fakeGhBin(runs(run(7, { head_sha: OTHER })), jobs());
+      const r = viaSymlink(dir, SHA);
+      expect(r.status).toBe(EXIT.notGreen);
+      expect(r.stdout).toContain(`NOT_GREEN ${SHA}: RUN_NOT_FOUND`);
+      expect(ghCalls(dir)).toHaveLength(1);
+    });
+
+    it("exits 3 when gh fails, and 2 (never a silent 0) without a sha", {
+      timeout: 120_000,
+    }, () => {
+      const failing = viaSymlink(fakeGhBin(runs(run(7)), jobs(), 4), SHA);
+      expect([failing.status, failing.stderr.trim()]).toEqual([
+        EXIT.lookup,
+        "LOOKUP_FAILED GH_FAILED",
+      ]);
+      const dir = fakeGhBin(runs(run(7)), jobs());
+      const noSha = viaSymlink(dir);
+      expect(noSha.status).toBe(EXIT.usage);
+      expect(noSha.stderr).toContain("USAGE");
+      expect(ghCalls(dir)).toEqual([]);
+    });
   });
 });

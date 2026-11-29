@@ -19,6 +19,7 @@ import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isEntryPoint } from "./entry-point.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CONFIG = JSON.parse(readFileSync(join(HERE, "ci-required-checks.json"), "utf8")) as {
@@ -220,7 +221,9 @@ export async function main(
   return unreadable ? EXIT.lookup : EXIT.notGreen;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+// Real paths on both sides, and an undecidable answer runs the CLI: a run through a
+// symlinked path must look up, never exit 0 silently (#801).
+if (isEntryPoint(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2), {
     out: (s) => process.stdout.write(`${s}\n`),
     err: (s) => process.stderr.write(`${s}\n`),
