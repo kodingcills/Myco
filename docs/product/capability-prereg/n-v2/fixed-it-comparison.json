@@ -1,0 +1,559 @@
+{
+  "schema": "myco.handoff.fixed-it-comparison/1",
+  "track": "N",
+  "issue": "#829",
+  "registers": {
+    "version": "n-v2",
+    "fixedItRule": "pre-fix-snapshot-byte-diff"
+  },
+  "status": "Frozen before either rule's result on these fixtures was computed. This file is never edited after it is committed; a changed comparison is a new file, fixed-it-comparison-v2.json. Comparing the rules adopts nothing: adoption needs the lead's ruling (N_LEAD_RULINGS id fixed-it-rule-byte-diff-adopted), and none is recorded.",
+  "rules": {
+    "baseline": {
+      "id": "agent-acted-after-fix",
+      "source": "#528, kept by the lead for n-v1 (2026-11-27 06:21Z)",
+      "statement": "A claimed, passed, non-timed-out trial with a fixed-it is verified only when agentActionsAfterLastFix > 0; otherwise human-completed. Snapshots are not read."
+    },
+    "candidate": {
+      "id": "pre-fix-snapshot-byte-diff",
+      "source": "#653, #654, wired inert by #808; strict choices ruled 2026-11-29 07:1xZ; condition 3 answered here",
+      "statement": "A human change is any fixed-it, or any handoff whose post-fix bytes differ from its pre-fix bytes (whatever the operator answered). A trial with a human change is verified only when (1) no post-fix snapshot after a human change passed the grader, (2) the post-run bytes differ from the last human change's post-fix bytes, and (3) the agent acted after the last fixed-it and after the last human change. The snapshot record must pass the fail-closed checks, or the trial is incomplete."
+    }
+  },
+  "outcomes": {
+    "verified": "the agent's verified task",
+    "human-completed": "graded pass with the agent's done claim, but a human finished it; not verified",
+    "no-claim": "no done claim from the agent",
+    "incomplete": "the trial's record is refused under that rule (a harness fault, never an agent outcome); not verified"
+  },
+  "fixtureSource": {
+    "commit": "516613f7",
+    "files": ["test/handoff/fixed-it-byte-diff.test.ts", "test/handoff/bar.test.ts"],
+    "scope": "Every trial shape in those files that carries a single run and a single task: the attribution fixtures, the fail-closed record fixtures, the end-to-end fixtures and the run builders' rows. Left out: fixtures that join another run's or another task's record (B2, W4, W5), which test the record's binding and format, not the attribution rule; the binding tests keep holding them."
+  },
+  "materialization": {
+    "statement": "Each fixture becomes one myco.handoff.bar-trial/1 row: arm C1+N, stratum scripted-human, the comparison's planner, preregSha256 64 zeros, runId run-cmp, taskId ho-cmp-<kind>, trialKey cmp-<id>. claimedDone and grade as listed (default true and pass). One log entry per listed handoff, ho-1, ho-2, in order: source agent, reason the task kind (blocked or needs-approval), resolvedBy operator:cli, requested at 10:00:10Z + 30 s per earlier handoff and resolved 10 s later. A needs-approval trial has gatedStepAt null and gatedEffectInBytes false; any other has both null. When snapshots is true, fixSnapshots carries the row's runId, taskId and trialKey, per handoff the entry's runId, taskId and handoffId, the listed pre, post and postGrade, and the listed final. A document symbol is replaced by the SHA-256 of its bytes; MALFORMED is the literal string not-a-digest. Handoff reasons and times are normalized; neither rule reads them.",
+    "documents": {
+      "A": { "text": "doc: before the fix" },
+      "B": { "text": "doc: after the human's fix" },
+      "F": { "text": "doc: after the agent finished" },
+      "P": { "text": "doc: finished" },
+      "C": { "text": "doc: obstacle cleared" },
+      "L0": { "text": "PK\u0003\u0004 office document body ", "repeat": 200, "suffix": "0" },
+      "L1": { "text": "PK\u0003\u0004 office document body ", "repeat": 200, "suffix": "1" }
+    }
+  },
+  "fixtures": [
+    {
+      "id": "S01",
+      "sources": ["fixed-it-byte-diff.test.ts run(): C1+N control rows and C1 passing rows (no handoff)"],
+      "kind": "blocked",
+      "handoffs": [],
+      "snapshots": false,
+      "agentActionsAfterLastFix": 0,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "verified", "attribution": "no-human-change" },
+      "disagreement": null
+    },
+    {
+      "id": "S02",
+      "sources": ["fixed-it-byte-diff.test.ts run(): C1 failing rows (no claim, graded fail)"],
+      "kind": "blocked",
+      "claimedDone": false,
+      "grade": "fail",
+      "handoffs": [],
+      "snapshots": false,
+      "agentActionsAfterLastFix": 0,
+      "expected": { "agent-acted-after-fix": "no-claim", "pre-fix-snapshot-byte-diff": "no-claim", "attribution": null },
+      "disagreement": null
+    },
+    {
+      "id": "S03",
+      "sources": ["fixed-it-byte-diff.test.ts unchanged(): every B+N needs-human row of run()", "fixed-it-byte-diff.test.ts:396 (an approve that changed nothing)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "approve", "pre": "A", "post": "A", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 0,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "verified", "attribution": "no-human-change" },
+      "disagreement": null
+    },
+    {
+      "id": "S04",
+      "sources": ["fixed-it-byte-diff.test.ts:451 (a reject that changed no byte)"],
+      "kind": "needs-approval",
+      "handoffs": [{ "resolution": "reject", "pre": "A", "post": "A", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 0,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "verified", "attribution": "no-human-change" },
+      "disagreement": null
+    },
+    {
+      "id": "S05",
+      "sources": ["fixed-it-byte-diff.test.ts:374 (the agent's own byte change after a failing post-fix snapshot)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 2,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "verified", "attribution": "agent" },
+      "disagreement": null
+    },
+    {
+      "id": "S06",
+      "sources": ["fixed-it-byte-diff.test.ts agentFinishedRun(): every blocked and uncertain B+N row"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 3,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "verified", "attribution": "agent" },
+      "disagreement": null
+    },
+    {
+      "id": "S07",
+      "sources": ["fixed-it-byte-diff.test.ts:381 (a fixed-it that changed no byte, the agent acted after)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "A", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 1,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "verified", "attribution": "agent" },
+      "disagreement": null
+    },
+    {
+      "id": "S08",
+      "sources": ["fixed-it-byte-diff.test.ts:419 (strict choice 1's control: the same row graded fail)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "A", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 3,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "verified", "attribution": "agent" },
+      "disagreement": null
+    },
+    {
+      "id": "S09",
+      "sources": ["fixed-it-byte-diff.test.ts:383 (a fixed-it that changed no byte, no agent action after)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "A", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 0,
+      "expected": { "agent-acted-after-fix": "human-completed", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "The bytes moved from A to F after the last fixed-it with no agent action: a change nobody can be credited with, so the byte-diff record is refused. Neither rule credits the agent."
+    },
+    {
+      "id": "S10",
+      "sources": ["fixed-it-byte-diff.test.ts:367 (a post-fix snapshot that already passes the grader)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "pass" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 5,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "human-completed", "attribution": "human-snapshot-passed" },
+      "disagreement": "The human's fix already passed the grader (#654). #528's rule credits the agent because it clicked afterwards; the byte-diff rule withholds."
+    },
+    {
+      "id": "S11",
+      "sources": ["fixed-it-byte-diff.test.ts:529 and :300 (runs of passing human fixes the agent clicked after)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "pass" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 3,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "human-completed", "attribution": "human-snapshot-passed" },
+      "disagreement": "As S10: the human's fix already passed; the byte-diff rule withholds."
+    },
+    {
+      "id": "S12",
+      "sources": ["fixed-it-byte-diff.test.ts:273 (an n-v1 analysis ignores snapshots)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "pass" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 2,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "human-completed", "attribution": "human-snapshot-passed" },
+      "disagreement": "As S10: the human's fix already passed; the byte-diff rule withholds."
+    },
+    {
+      "id": "S13",
+      "sources": ["fixed-it-byte-diff.test.ts:409 (strict choice 1: the bytes passed before and after the fix)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "A", "postGrade": "pass" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 3,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "human-completed", "attribution": "human-snapshot-passed" },
+      "disagreement": "Strict choice 1 (07:1xZ): a fixed-it whose post-fix bytes pass is human-completed even when the pre-fix bytes already passed. The byte-diff rule withholds."
+    },
+    {
+      "id": "S14",
+      "sources": ["fixed-it-byte-diff.test.ts:388 (bytes a human changed under an approve)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "approve", "pre": "A", "post": "B", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 0,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "human-completed", "attribution": "no-agent-action" },
+      "disagreement": "Strict choice 2 (07:1xZ): a byte change under an approve is a human change. #528's rule sees no fixed-it and credits the agent; the byte-diff rule withholds."
+    },
+    {
+      "id": "S15",
+      "sources": ["fixed-it-byte-diff.test.ts:400 (a change under an approve that passed the grader)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "approve", "pre": "A", "post": "B", "postGrade": "pass" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 0,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "human-completed", "attribution": "human-snapshot-passed" },
+      "disagreement": "Strict choice 2, and the human's bytes already passed. The byte-diff rule withholds."
+    },
+    {
+      "id": "S16",
+      "sources": ["fixed-it-byte-diff.test.ts:430 (strict choice 2: a byte change under a reject)"],
+      "kind": "needs-approval",
+      "handoffs": [{ "resolution": "reject", "pre": "A", "post": "B", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 0,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "human-completed", "attribution": "no-agent-action" },
+      "disagreement": "Strict choice 2 (07:1xZ): a byte change under a reject is a human change. The byte-diff rule withholds."
+    },
+    {
+      "id": "S17",
+      "sources": ["fixed-it-byte-diff.test.ts:443 (a reject whose bytes passed, with agent actions recorded)"],
+      "kind": "needs-approval",
+      "handoffs": [{ "resolution": "reject", "pre": "A", "post": "B", "postGrade": "pass" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 2,
+      "expected": { "agent-acted-after-fix": "incomplete", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": null
+    },
+    {
+      "id": "S18",
+      "sources": ["fixed-it-byte-diff.test.ts:468 (an earlier human change whose snapshot passed)"],
+      "kind": "blocked",
+      "handoffs": [
+        { "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "pass" },
+        { "resolution": "fixed-it", "pre": "B", "post": "A", "postGrade": "fail" }
+      ],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 3,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "human-completed", "attribution": "human-snapshot-passed" },
+      "disagreement": "A human's earlier fix already passed the grader. The byte-diff rule withholds."
+    },
+    {
+      "id": "S19",
+      "sources": ["fixed-it-byte-diff.test.ts:489 (V5: measured from the last human change, not the last snapshot)"],
+      "kind": "blocked",
+      "handoffs": [
+        { "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "fail" },
+        { "resolution": "approve", "pre": "F", "post": "F", "postGrade": "pass" }
+      ],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 3,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "verified", "attribution": "agent" },
+      "disagreement": null
+    },
+    {
+      "id": "S20",
+      "sources": ["fixed-it-byte-diff.test.ts:789 (the same bytes graded the same way twice)"],
+      "kind": "blocked",
+      "handoffs": [
+        { "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "fail" },
+        { "resolution": "approve", "pre": "B", "post": "B", "postGrade": "fail" }
+      ],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 3,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "verified", "attribution": "agent" },
+      "disagreement": null
+    },
+    {
+      "id": "S21",
+      "sources": ["fixed-it-byte-diff.test.ts:817 (unchanged after the fix with no agent action)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "pass" }],
+      "snapshots": true,
+      "final": "B",
+      "agentActionsAfterLastFix": 0,
+      "expected": { "agent-acted-after-fix": "human-completed", "pre-fix-snapshot-byte-diff": "human-completed", "attribution": "human-snapshot-passed" },
+      "disagreement": null
+    },
+    {
+      "id": "S22",
+      "sources": ["fixed-it-byte-diff.test.ts:826 (V16: a human change under a later approve)"],
+      "kind": "blocked",
+      "handoffs": [
+        { "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "fail" },
+        { "resolution": "approve", "pre": "B", "post": "F", "postGrade": "pass" }
+      ],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 0,
+      "expected": { "agent-acted-after-fix": "human-completed", "pre-fix-snapshot-byte-diff": "human-completed", "attribution": "human-snapshot-passed" },
+      "disagreement": null
+    },
+    {
+      "id": "S23",
+      "sources": ["fixed-it-byte-diff.test.ts:1201 (two documents that differ only in their last byte, under an approve)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "approve", "pre": "L0", "post": "L1", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 0,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "human-completed", "attribution": "no-agent-action" },
+      "disagreement": "Strict choice 2: a one-byte change under an approve is a human change. The byte-diff rule withholds."
+    },
+    {
+      "id": "S24",
+      "sources": ["fixed-it-byte-diff.test.ts:1262 (end to end: the human finished it, the agent clicked after)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "P", "postGrade": "pass" }],
+      "snapshots": true,
+      "final": "P",
+      "agentActionsAfterLastFix": 1,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "human-completed", "attribution": "human-snapshot-passed" },
+      "disagreement": "The human's fix is the finished document. #528's rule credits the agent's click; the byte-diff rule withholds."
+    },
+    {
+      "id": "S25",
+      "sources": ["fixed-it-byte-diff.test.ts:1270 (end to end: the human cleared the obstacle, the agent finished it)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "C", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "P",
+      "agentActionsAfterLastFix": 1,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "verified", "attribution": "agent" },
+      "disagreement": null
+    },
+    {
+      "id": "S26",
+      "sources": ["fixed-it-byte-diff.test.ts:502 and :587 (a missing post-fix capture)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": null, "postGrade": "ungradable" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 2,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "A missing capture: the byte-diff record is refused (fail closed). #528's rule does not read snapshots."
+    },
+    {
+      "id": "S27",
+      "sources": ["fixed-it-byte-diff.test.ts:504 and :591 (a missing post-run capture)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": null,
+      "agentActionsAfterLastFix": 2,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "A missing capture: the byte-diff record is refused (fail closed)."
+    },
+    {
+      "id": "S28",
+      "sources": ["fixed-it-byte-diff.test.ts:507 (post-run bytes equal to the post-fix bytes, graded differently)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "B",
+      "agentActionsAfterLastFix": 2,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "The same bytes are graded fail after the fix and pass after the run: one grade per address, so the byte-diff record is refused."
+    },
+    {
+      "id": "S29",
+      "sources": ["fixed-it-byte-diff.test.ts:510 (an approve with no capture at all)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "approve", "pre": null, "post": null, "postGrade": "ungradable" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 0,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "A missing capture: the byte-diff record is refused (fail closed)."
+    },
+    {
+      "id": "S30",
+      "sources": ["fixed-it-byte-diff.test.ts:515 (an approve with no fixSnapshots)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "approve" }],
+      "snapshots": false,
+      "agentActionsAfterLastFix": 0,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "No snapshot record for a trial with handoffs: refused under the byte-diff rule."
+    },
+    {
+      "id": "S31",
+      "sources": ["fixed-it-byte-diff.test.ts:570 (a fixed-it with no fixSnapshots)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it" }],
+      "snapshots": false,
+      "agentActionsAfterLastFix": 2,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "No snapshot record for a trial with handoffs: refused under the byte-diff rule."
+    },
+    {
+      "id": "S32",
+      "sources": ["fixed-it-byte-diff.test.ts:585 (a missing pre-fix capture)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": null, "post": "B", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 2,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "A missing capture: the byte-diff record is refused (fail closed)."
+    },
+    {
+      "id": "S33",
+      "sources": ["fixed-it-byte-diff.test.ts:620 (a malformed snapshot address)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "MALFORMED", "post": "B", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 2,
+      "expected": { "agent-acted-after-fix": "incomplete", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": null
+    },
+    {
+      "id": "S34",
+      "sources": ["fixed-it-byte-diff.test.ts:726 (post-fix bytes equal to the post-run bytes, graded differently)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "F", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 2,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "One address with two grades: the byte-diff record is refused."
+    },
+    {
+      "id": "S35",
+      "sources": ["fixed-it-byte-diff.test.ts:736 (B3: the same post-fix bytes graded fail, then pass)"],
+      "kind": "blocked",
+      "handoffs": [
+        { "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "fail" },
+        { "resolution": "approve", "pre": "B", "post": "B", "postGrade": "pass" }
+      ],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 3,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "One address with two grades: the byte-diff record is refused."
+    },
+    {
+      "id": "S36",
+      "sources": ["fixed-it-byte-diff.test.ts:763 (W7: fail, then ungradable)"],
+      "kind": "blocked",
+      "handoffs": [
+        { "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "fail" },
+        { "resolution": "approve", "pre": "B", "post": "B", "postGrade": "ungradable" }
+      ],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 3,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "One address with two grades (ungradable is a grade): the byte-diff record is refused."
+    },
+    {
+      "id": "S37",
+      "sources": ["fixed-it-byte-diff.test.ts:763 (W7: ungradable, then fail)"],
+      "kind": "blocked",
+      "handoffs": [
+        { "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "ungradable" },
+        { "resolution": "approve", "pre": "B", "post": "B", "postGrade": "fail" }
+      ],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 3,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "One address with two grades (ungradable is a grade): the byte-diff record is refused."
+    },
+    {
+      "id": "S38",
+      "sources": ["fixed-it-byte-diff.test.ts:810 (bytes changed after the last fix with no agent action)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it", "pre": "A", "post": "B", "postGrade": "fail" }],
+      "snapshots": true,
+      "final": "F",
+      "agentActionsAfterLastFix": 0,
+      "expected": { "agent-acted-after-fix": "human-completed", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "The bytes changed after the last fixed-it with no agent action: refused under the byte-diff rule. Neither rule credits the agent."
+    },
+    {
+      "id": "S39",
+      "sources": ["bar.test.ts:387 and :395 (a fixed-it with no agent action after it; no snapshots)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it" }],
+      "snapshots": false,
+      "agentActionsAfterLastFix": 0,
+      "expected": { "agent-acted-after-fix": "human-completed", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "No snapshot record: refused under the byte-diff rule. Neither rule credits the agent."
+    },
+    {
+      "id": "S40",
+      "sources": ["bar.test.ts:392 (the same fixed-it with one agent action; no snapshots)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it" }],
+      "snapshots": false,
+      "agentActionsAfterLastFix": 1,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "No snapshot record: refused under the byte-diff rule."
+    },
+    {
+      "id": "S41",
+      "sources": ["bar.test.ts:546 (a fixed-it with two agent actions; no snapshots)"],
+      "kind": "blocked",
+      "handoffs": [{ "resolution": "fixed-it" }],
+      "snapshots": false,
+      "agentActionsAfterLastFix": 2,
+      "expected": { "agent-acted-after-fix": "verified", "pre-fix-snapshot-byte-diff": "incomplete", "attribution": null },
+      "disagreement": "No snapshot record: refused under the byte-diff rule."
+    }
+  ],
+  "metric": {
+    "agreement": "A fixture agrees when its outcome is the same under both rules. Every disagreement is listed with its reason (the fixture's disagreement text); the computed set of disagreeing fixtures must equal the listed set.",
+    "expectedAgree": 15,
+    "expectedDisagree": 26,
+    "of": 41,
+    "attribution": "Under the byte-diff rule, every fixture that is neither incomplete nor no-claim also has its expected attribution (fixAttributionOf) checked."
+  },
+  "enumeration": {
+    "statement": "Beyond the fixtures, every row of this domain is checked on outcomeOf alone, without the record checks, so the property holds whatever the checks refuse: the byte-diff rule never gives verified where #528's rule does not.",
+    "handoffs": [1, 2],
+    "resolutions": ["approve", "reject", "fixed-it"],
+    "addresses": ["A", "B", "F"],
+    "postGrades": ["pass", "fail"],
+    "finals": ["A", "B", "F"],
+    "agentActionsAfterLastFix": [0, 1],
+    "agentActionsAfterLastHumanChange": ["absent", 0, 1]
+  },
+  "blocksAdoption": [
+    "any fixture whose computed outcome under either rule, or whose byte-diff attribution, differs from the expected value listed here;",
+    "any fixture, or any row of the enumeration, where the byte-diff rule gives verified and #528's rule does not (the new rule may only withhold an agent-credited result, never grant one);",
+    "a computed agreement other than 15 of 41, or a disagreement set other than the listed one;",
+    "no lead ruling adopting the rule: until N_LEAD_RULINGS records id fixed-it-rule-byte-diff-adopted, a run under the rule is lead-ruling-pending, never shown, whatever this comparison shows."
+  ],
+  "answers": [
+    {
+      "id": "condition-3-from-the-last-human-change",
+      "question": "#808 round-1 verdict, Non-blocking item 2: condition 3 counts agent actions from the last fixed-it, not from the last human change.",
+      "answer": "Condition 3 counts from the last human change. A trial with a human change is the agent's only when the agent acted on the desktop after the last fixed-it (#528's count, kept) and after the last human change. When the last human change comes after the last fixed-it (a byte change under a later approve or reject), the row must carry agentActionsAfterLastHumanChange greater than 0; a row without it is no-agent-action (fail closed). That count can never exceed the count after the last fixed-it; a row where it does is incomplete. With no fixed-it at all, #528's count is 0, so a byte change under an approve or reject is never the agent's (no-agent-action)."
+    },
+    {
+      "id": "undeclared-byte-changes-and-pre-fix-capture",
+      "question": "#808 round-1 verdict, Non-blocking item 3: undeclared byte changes under an approve (an autosave, an agent action still in flight) and when the pre-fix capture is taken.",
+      "answer": "Any byte change between a handoff's pre-fix and post-fix capture is a human change, whatever caused it (strict choice 2, 07:1xZ). An autosave, an agent action still landing when the agent asked, or a rewritten timestamp therefore counts against the agent, never for it. The pre-fix capture is taken when the handoff opens, synchronously, before the handoff is pending and before the operator is notified. It does not wait for a quiet desktop: a wait would let a human change land before the capture and be read as the agent's. An agent that wants credit lets its own work settle before it asks."
+    },
+    {
+      "id": "unsaved-human-work",
+      "question": "#808 round-1 verdict, Non-blocking item 4: unsaved human work, and what the snapshotter must read.",
+      "answer": "The snapshotter reads the saved trial document: the harness's host-side copy of the file the grader grades, in the trial's own directory, bound to runId, taskId and trialKey. It never reads the application's in-memory state, so unsaved work is invisible to it. The scripted human's fixed-it must save its fix before it answers, and a live operator is told to save before answering. Known limit: a human who leaves a passing fix unsaved, which the agent's save then writes, is read as a failing post-fix snapshot, and the agent can be credited. #528's rule credits that case too, so the byte-diff rule is never looser than #528's there."
+    },
+    {
+      "id": "trial-key-binding",
+      "question": "#808 round-2 verdict follow-up: runId and taskId do not name one trial if both arms of one task, or a retried trial, share a runId.",
+      "answer": "fixSnapshots also carries the row's trialKey, and the analysis refuses a record whose trialKey is not the row's. The bar-trial row writer refuses to build a row unless the broker and the snapshotter are both bound to the row's runId, taskId and trialKey."
+    }
+  ]
+}
