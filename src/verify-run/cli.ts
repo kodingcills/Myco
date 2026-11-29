@@ -91,7 +91,6 @@ function parseArgs(argv: readonly string[]): Parsed | string {
   if (taskId === undefined) return "--task is required";
   if (!isSafeId(runId) || !isSafeId(taskId)) return "<runId> and --task must be safe ids";
   if (evidenceRoot === undefined) return "give exactly one source: --mock-evidence";
-  if (flags.has("--no-builtin") && tasksFile === undefined) return "--no-builtin needs --tasks";
   const entries: TaskEntry[] = flags.has("--no-builtin") ? [] : builtinTasks();
   let tasks: TaskRegistry;
   try {

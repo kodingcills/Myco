@@ -224,8 +224,11 @@ describe("usage errors: exit 3, nothing on stdout, no input value echoed", () =>
     ["--ledger (not in this build)", [...base, "--ledger", join(dir, MARKER)]],
     ["a value flag given twice", [...base, "--task", "df-s02"]],
     ["a value flag with no value", [...base, "--decision-log"]],
-    ["a value flag followed by a flag", ["run-false", "--task", "--json", "--mock-evidence", root]],
-    ["--no-builtin without --tasks", [...base, "--no-builtin"]],
+    [
+      "a value flag followed by a flag",
+      ["run-false", "--task", "df-s02", "--mock-evidence", "--json"],
+    ],
+    ["--no-builtin without --tasks (no task registered)", [...base, "--no-builtin"]],
     ["two run ids", ["run-false", "run-honest", "--task", "df-s02", "--mock-evidence", root]],
     ["no --task", ["run-false", "--mock-evidence", root]],
     ["--help with other arguments", [...base, "--help"]],
