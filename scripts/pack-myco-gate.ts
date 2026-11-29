@@ -18,9 +18,10 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { SERVER_VERSION } from "../src/gate/mcp-server.ts";
+import { isEntryPoint } from "./entry-point.ts";
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const PACKAGE_DIR = join(REPO_ROOT, "packages", "myco-gate");
@@ -149,6 +150,7 @@ async function cli(argv: readonly string[]): Promise<number> {
   }
 }
 
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Real paths on both sides (#801); an undecidable entry runs nothing and exits 1.
+if (isEntryPoint(import.meta.url)) {
   process.exitCode = await cli(process.argv.slice(2));
 }
