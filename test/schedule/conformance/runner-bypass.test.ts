@@ -51,8 +51,9 @@ const ROOT = resolve(import.meta.dirname, "..", "..", "..");
 const LOADED = loadSV1Prereg(ROOT);
 const SEED = LOADED.prereg.preregistration.seeds.marker;
 const TASKS = readFcV1Tasks(resolve(ROOT, "benchmark/false-completion/fc-v1/tasks.jsonl"));
-const CASE = LOADED.corpus.find((c) => c.id === "trg-v1-webhook-verified");
-if (!CASE) throw new Error("case missing");
+const FOUND = LOADED.corpus.find((c) => c.id === "trg-v1-webhook-verified");
+if (!FOUND) throw new Error("case missing");
+const CASE = FOUND;
 
 async function judge(markers = caseMarkers(SEED, CASE.id)) {
   const observed = await runTrgCase(CASE, { tasks: TASKS, markers });
