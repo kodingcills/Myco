@@ -119,9 +119,10 @@ export function identityEntries(options: IdentityOptions = {}): IdentityEntry[] 
 }
 
 /**
- * The first identity `value` holds, or undefined: folded substring of the whole string, or of
- * any word of 3 or more characters of a multi-word one (a full name's `First` alone; #580 O1,
- * the rule shared with track U and Q, `src/export-guard/identity-words.ts`).
+ * The first identity `value` holds, or undefined: folded substring of the whole string or its
+ * first dotted label (from 2 characters), or of any word or hyphen/apostrophe part of 3 or more
+ * characters of a multi-word one (a full name's `First` alone; #580 O1, #609, the rule shared
+ * with track U, release packaging and Q, `src/export-guard/identity-words.ts`).
  */
 export function heldIdentity(
   value: string,

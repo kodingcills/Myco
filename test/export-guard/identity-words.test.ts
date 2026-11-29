@@ -14,8 +14,12 @@
  * #609 (follow-ups from #603), booleans `[episode, U, release, Q]`:
  *  - item 1: one rule for configured strings on every surface (whole from 2, first dotted label
  *    from 2, words of 3+); only the HOST sources differ (Q adds generic accounts);
- *  - item 2: in a name with whitespace, hyphens and apostrophes also split words;
- *  - item 3: one `GENERIC_ACCOUNTS`, in `src/export-guard`, re-exported;
+ *  - item 2: in a name with whitespace, hyphens and apostrophes also split words (the whole
+ *    word stays a needle);
+ *  - nothing refused before can now pass: every needle of main's rule (a frozen copy) is covered
+ *    by a new one, over 3,000 fuzzed names, and no line with a needle is dropped at the source;
+ *  - item 3: one `GENERIC_ACCOUNTS`, in `src/export-guard`, re-exported; any other copy in `src`
+ *    (TIF-98's leak guard keeps one) is held to parity;
  *  - item 4: the verdict's nits 1-3 (cache replace and `wholeMin`, short-word whole needle, U's
  *    identity-file floor through its real config).
  *
@@ -195,13 +199,136 @@ describe("#609 item 2: hyphens and apostrophes split the words of a full name", 
     expect(surfaces(`${A.toLowerCase()}_t`, { lines: [hostShape] })).toEqual(NONE);
     expect(surfaces(`${A}${B}7`, { lines: [hostShape] })).toEqual(ALL);
   });
+
+  it("a word whose parts are each under 3 characters is still held whole (the split only adds)", () => {
+    // `Al-Li X`: before #609 the word `alli` was a needle; splitting must not drop it.
+    const P = ["Q", "j"].join("");
+    const R = ["W", "v"].join("");
+    for (const [i, sep] of [...HYPHENS, ...APOSTROPHES].entries()) {
+      const name = `${P}${sep}${R} ${LAST}`;
+      const joinedWord = `${P.toLowerCase()}${R.toLowerCase()}_t`;
+      expect(surfaces(joinedWord, { lines: [name] }), `separator ${i}`).toEqual(ALL);
+      // Neither 2-character part is looked for alone.
+      expect(surfaces(`${P.toLowerCase()}_t`, { lines: [name] }), `separator ${i}`).toEqual(NONE);
+    }
+  });
+});
+
+/** origin/main's needle rule before #609 (a frozen copy): whole from `wholeMin`, words of 3+. */
+function needlesBefore609(raw: string, wholeMin: number): string[] {
+  const out: string[] = [];
+  const whole = identityFold(raw);
+  if (whole.length >= wholeMin) out.push(whole);
+  const words = raw.trim().split(/\s+/);
+  if (words.length > 1)
+    for (const w of words) {
+      const f = identityFold(w);
+      if (f.length >= 3 && !out.includes(f)) out.push(f);
+    }
+  return out;
+}
+
+/** Q's needles before #609: the same rule from 2, plus the first dotted label from 2. */
+function qNeedlesBefore609(raw: string): string[] {
+  const out = needlesBefore609(raw, 2);
+  const label = raw.split(".")[0];
+  if (label !== undefined && label !== raw) {
+    const f = identityFold(label);
+    if (f.length >= 2 && !out.includes(f)) out.push(f);
+  }
+  return out;
+}
+
+/** Every old needle contains a new one, so any value an old needle held, a new one holds. */
+const covered = (before: readonly string[], after: readonly string[]) =>
+  before.every((o) => after.some((n) => o.includes(n)));
+
+/** A deterministic PRNG (mulberry32), so the fuzz is the same on every run. */
+function prng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Synthetic configured strings: 1-3 words of 1-3 parts of 1-5 letters, mixed separators. */
+function fuzzNames(count: number, seed: number): string[] {
+  const rand = prng(seed);
+  const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rand() * xs.length)] as T;
+  const letters = [..."qzxjwvkQZXJWVKéøß"];
+  const spaces = [" ", "  ", "\t", " ", " "];
+  const inner = ["-", "‐", "–", "—", "－", "'", "’", "ʼ", "＇", ".", "_", ""];
+  const piece = () =>
+    Array.from({ length: 1 + Math.floor(rand() * 5) }, () => pick(letters)).join("");
+  const word = () => {
+    const n = 1 + Math.floor(rand() * 3);
+    let w = piece();
+    for (let i = 1; i < n; i++) w += pick(inner) + piece();
+    return w;
+  };
+  return Array.from({ length: count }, () => {
+    const n = 1 + Math.floor(rand() * 3);
+    let s = word();
+    for (let i = 1; i < n; i++) s += pick(spaces) + word();
+    return s;
+  });
+}
+
+describe("#609: nothing refused before can now pass", () => {
+  const NAMES = [
+    `${["Q", "j"].join("")}-${["W", "v"].join("")} ${LAST}`,
+    `${["Q", "j"].join("")}'${["W", "v"].join("")}`,
+    `${FIRST}.${LAST}`,
+    `${FIRST}-${LAST}`,
+    FULL,
+    ...fuzzNames(3000, 0x609),
+  ];
+
+  it("every needle of main's rule is covered by a needle of the new one, on every surface", () => {
+    let episodeMisses = 0;
+    let qMisses = 0;
+    for (const name of NAMES) {
+      const after = identityNeedles(name, IDENTITY_WHOLE_MIN_CHARS);
+      // The episode export, U and release packaging matched whole strings from 3 before #609.
+      if (!covered(needlesBefore609(name, 3), after)) episodeMisses++;
+      if (!covered(qNeedlesBefore609(name), after)) qMisses++;
+    }
+    expect(episodeMisses).toBe(0);
+    expect(qMisses).toBe(0);
+  });
+
+  it("no identity-file line with a needle is dropped at the source (episode, U, release)", () => {
+    const file = identityFile(...NAMES);
+    const episode = new Set(identityEntries({ identityFile: file }).map(([, raw]) => raw));
+    const u = new Set(
+      identityStrings({
+        hostIdentity: false,
+        identity: { user: "zz", host: "zz" },
+        identityFile: file,
+      })
+        .filter(([k]) => k === "identity")
+        .map(([, raw]) => raw),
+    );
+    let dropped = 0;
+    for (const name of NAMES)
+      if (identityNeedles(name, IDENTITY_WHOLE_MIN_CHARS).length > 0)
+        if (!episode.has(name) || !u.has(name)) dropped++;
+    expect(dropped).toBe(0);
+  });
 });
 
 describe("#609 item 3: one GENERIC_ACCOUNTS, in src/export-guard", () => {
-  it("the episode export and U re-export the shared set, and no other src file defines one", () => {
+  const root = join(import.meta.dirname, "..", "..");
+  const sorted = [...GENERIC_ACCOUNTS].sort();
+
+  it("the episode export and U re-export the shared set and define no copy of their own", () => {
     expect(episodeGeneric).toBe(GENERIC_ACCOUNTS);
     expect(hygieneGeneric).toBe(GENERIC_ACCOUNTS);
-    expect([...GENERIC_ACCOUNTS].sort()).toEqual([
+    expect(sorted).toEqual([
       "admin",
       "codespace",
       "nobody",
@@ -212,11 +339,24 @@ describe("#609 item 3: one GENERIC_ACCOUNTS, in src/export-guard", () => {
       "user",
       "vscode",
     ]);
-    const root = join(import.meta.dirname, "..", "..");
-    const definers = readdirSync(join(root, "src"), { recursive: true, encoding: "utf8" })
-      .filter((f) => f.endsWith(".ts"))
-      .filter((f) => readFileSync(join(root, "src", f), "utf8").includes('"codespace"'));
-    expect(definers).toEqual([join("export-guard", "identity-words.ts")]);
+    for (const f of ["src/episode/identity.ts", "src/dataset/hygiene.ts"])
+      expect(readFileSync(join(root, f), "utf8").includes('"codespace"'), f).toBe(false);
+  });
+
+  it("parity: any other generic-account list in src holds exactly the shared names", () => {
+    // TIF-98's leak guard (#816, `src/leak-guard/detect.ts`) keeps #560's list of its own; any
+    // such copy must not drift from the shared one.
+    const lists = new Map<string, string[]>();
+    for (const f of readdirSync(join(root, "src"), { recursive: true, encoding: "utf8" })) {
+      if (!f.endsWith(".ts")) continue;
+      const text = readFileSync(join(root, "src", f), "utf8");
+      for (const m of text.matchAll(/new Set(?:<[^>]*>)?\(\[([^\]]*)\]\)/g)) {
+        const names = [...(m[1] ?? "").matchAll(/"([^"]*)"/g)].map((n) => n[1] ?? "");
+        if (names.includes("codespace")) lists.set(f, names.sort());
+      }
+    }
+    expect([...lists.keys()]).toContain(join("export-guard", "identity-words.ts"));
+    for (const [f, names] of lists) expect(names, f).toEqual(sorted);
   });
 });
 

@@ -1,8 +1,9 @@
 /**
  * IDENTITY MATCHING shared by every export surface (#580 O1, lead ruling 02:55Z): the episode
- * export (`src/episode/identity.ts`, `closed.ts`), track U's container (`src/dataset/closed.ts`)
- * and track Q's bundles (`src/proof/identity.ts`). One fold and one rule for which parts of a
- * configured string are looked for, so the three surfaces cannot drift apart.
+ * export (`src/episode/identity.ts`, `closed.ts`), track U's container (`src/dataset/closed.ts`),
+ * release packaging (`src/benchmark/release/package.ts`) and track Q's bundles
+ * (`src/proof/identity.ts`). One fold and one rule for which parts of a configured string are
+ * looked for, so the surfaces cannot drift apart.
  *
  *  - `identityFold`: NFKC, then FULL Unicode case folding (upper-case then lower-case until the
  *    value stops changing, so `ß`, `ẞ` and `SS` all fold to `ss`, dotless `ı` and `İ` to `i`;
@@ -18,12 +19,16 @@
  *    `<first>Trial` and `runFirst` all match; a word of 1 or 2 characters (`Al`, `Li`) is not
  *    looked for alone (it would match nearly every id).
  *
- * WORDS (#609 item 2). A string with whitespace in it is a full name: its words are split on
- * whitespace AND on hyphens (any `\p{Pd}` dash) and apostrophes (`'`, `‘`, `’`, `ʼ`, `＇`), so
- * with `Jean-Luc X` configured, `jean_t` and `luc_t` match, and with `O'Brien X`, `brien_t`. A
- * string without whitespace (a host name or account, `my-box`, `j.smith`) is one word and is
- * matched whole (and by its first dotted label), as before. A word of a configured full name is
- * never exempted (a false refusal at worst, never a leak).
+ * WORDS (#609 item 2). A string with whitespace in it is a full name: each whitespace-separated
+ * word is looked for, AND each part of a word split on hyphens (any `\p{Pd}` dash) and
+ * apostrophes (`'`, `‘`, `’`, `ʼ`, `＇`), so with `Jean-Luc X` configured, `jean_t` and `luc_t`
+ * match, and with `O'Brien X`, `brien_t`. The whole word stays a needle beside its parts, so a
+ * word whose parts are each under 3 characters (`Al-Li X`: `alli`) is still looked for, as before
+ * #609: the split only adds needles. So does the word with its separators removed, which differs
+ * from the whole word only for `ʼ` (a modifier letter, which the fold keeps). A string without
+ * whitespace (a host name or account, `my-box`, `j.smith`) is one word and is matched whole (and
+ * by its first dotted label), as before. A word of a configured full name is never exempted (a
+ * false refusal at worst, never a leak).
  *
  * ONE RULE FOR CONFIGURED STRINGS ON EVERY SURFACE (#609 item 1). The fold, the whole-string
  * floor (2), the dotted label and the single-word rule are identical on the episode export,
@@ -65,8 +70,8 @@ export const GENERIC_ACCOUNTS: ReadonlySet<string> = new Set([
   "codespace",
 ]);
 
-/** Word separators inside a full name: whitespace, any dash, apostrophes (#609 item 2). */
-const NAME_WORD_SEPARATORS = /[\s\p{Pd}'‘’ʼ＇]+/u;
+/** Part separators inside a word of a full name: any dash, apostrophes (#609 item 2). */
+const NAME_PART_SEPARATORS = /[\p{Pd}'‘’ʼ＇]+/u;
 
 /** Full Unicode case folding by round trip (see the module comment). */
 export function caseFold(text: string): string {
@@ -86,9 +91,9 @@ export function identityFold(text: string): string {
 
 /**
  * The folded needles for one configured string: the whole string and its first dotted label
- * when each has at least `wholeMin` folded characters, and, for a string with whitespace in it,
- * each word (split on whitespace, dashes and apostrophes) of at least `IDENTITY_WORD_MIN_CHARS`
- * folded characters when there are several words. Never printed.
+ * when each has at least `wholeMin` folded characters, and, when the string has several
+ * whitespace-separated words, each word and each part of a word (split on dashes and
+ * apostrophes) of at least `IDENTITY_WORD_MIN_CHARS` folded characters. Never printed.
  */
 export function identityNeedles(raw: string, wholeMin: number): string[] {
   const out: string[] = [];
@@ -98,11 +103,15 @@ export function identityNeedles(raw: string, wholeMin: number): string[] {
   add(identityFold(raw), wholeMin);
   const label = raw.split(".")[0];
   if (label !== undefined && label !== raw) add(identityFold(label), wholeMin);
-  const trimmed = raw.trim();
-  if (/\s/u.test(trimmed)) {
-    const words = trimmed.split(NAME_WORD_SEPARATORS);
-    if (words.length > 1) for (const w of words) add(identityFold(w), IDENTITY_WORD_MIN_CHARS);
-  }
+  const words = raw.trim().split(/\s+/);
+  if (words.length > 1)
+    for (const w of words) {
+      // The whole word (#603's rule, so `Al-Li` is still looked for as `alli`), the word with its
+      // separators removed (`ʼ` is a letter the fold keeps, so `Qjʼwv` also gives `qjwv`), and
+      // each part.
+      const parts = w.split(NAME_PART_SEPARATORS);
+      for (const f of [w, parts.join(""), ...parts]) add(identityFold(f), IDENTITY_WORD_MIN_CHARS);
+    }
   return out;
 }
 
