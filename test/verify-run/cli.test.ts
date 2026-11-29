@@ -527,8 +527,14 @@ describe("a failure anywhere is uncertain (exit 2), with the fixed text and no p
     stdout: "closed-pipe" | number,
   ): Promise<{ status: number | null; stderr: string }> =>
     new Promise((resolve, reject) => {
+      // Without the npm_config_* settings `pnpm test` exports, which npx (in bin/myco) warns
+      // about on stderr: the child's stderr is then verify's own, compared exactly.
+      const env = Object.fromEntries(
+        Object.entries(process.env).filter(([k]) => !k.toLowerCase().startsWith("npm_config_")),
+      );
       const child = spawn(join(REPO, "bin", "myco"), ["verify", ...argv], {
         cwd: REPO,
+        env,
         stdio: ["ignore", stdout === "closed-pipe" ? "pipe" : stdout, "pipe"],
       });
       // The reader closes its end before the child writes: the child's write gets EPIPE.
