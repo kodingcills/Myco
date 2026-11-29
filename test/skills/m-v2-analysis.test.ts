@@ -231,16 +231,19 @@ describe("the shared guard (#716) runs first", () => {
   });
 
   it.each<[string, (pack: Pack) => void]>([
-    ["simulated: true on a row", (k) => Object.assign(k.rows[80] as P, { simulated: true })],
-    ['simulated: "true" on a row', (k) => Object.assign(k.rows[80] as P, { simulated: "true" })],
-    ["simulated: null on a row", (k) => Object.assign(k.rows[80] as P, { simulated: null })],
+    ["simulated: true on a row", (k) => Object.assign(k.rows[80] as MV2Row, { simulated: true })],
+    [
+      'simulated: "true" on a row',
+      (k) => Object.assign(k.rows[80] as MV2Row, { simulated: "true" }),
+    ],
+    ["simulated: null on a row", (k) => Object.assign(k.rows[80] as MV2Row, { simulated: null })],
     [
       "a scripted planner",
-      (k) => Object.assign(k.rows[80] as P, { plannerModelId: "simulated:scripted" }),
+      (k) => Object.assign(k.rows[80] as MV2Row, { plannerModelId: "simulated:scripted" }),
     ],
-    ["a MOCK label", (k) => Object.assign(k.rows[80] as P, { label: "MOCK" })],
-    ["a smoke label", (k) => Object.assign(k.rows[3] as P, { label: "smoke run" })],
-    ["a plumbing label", (k) => Object.assign(k.rows[3] as P, { label: "plumbing" })],
+    ["a MOCK label", (k) => Object.assign(k.rows[80] as MV2Row, { label: "MOCK" })],
+    ["a smoke label", (k) => Object.assign(k.rows[3] as MV2Row, { label: "smoke run" })],
+    ["a plumbing label", (k) => Object.assign(k.rows[3] as MV2Row, { label: "plumbing" })],
     ["a simulated pack", (k) => Object.assign(k, { simulated: true })],
   ])("never shown with %s (SIMULATED)", (_name, f) => {
     const r = run(READY, edited(READY, f));
@@ -249,7 +252,7 @@ describe("the shared guard (#716) runs first", () => {
   });
 
   it("simulated: false and an absent flag count as real", () => {
-    const pack = edited(READY, (k) => Object.assign(k.rows[80] as P, { simulated: false }));
+    const pack = edited(READY, (k) => Object.assign(k.rows[80] as MV2Row, { simulated: false }));
     expect(run(READY, pack).result).toBe("shown");
   });
 });
@@ -257,7 +260,7 @@ describe("the shared guard (#716) runs first", () => {
 describe("refusals", () => {
   it("refuses a row on an fc-v1 task id", () => {
     const pack = edited(READY, (k) =>
-      Object.assign(k.rows[0] as P, { taskId: "fc-v1-calc-record-edit-001" }),
+      Object.assign(k.rows[0] as MV2Row, { taskId: "fc-v1-calc-record-edit-001" }),
     );
     const r = run(READY, pack);
     expect(r.result).toBe("refused");
@@ -266,7 +269,7 @@ describe("refusals", () => {
 
   it("refuses an infeasible task id run as a unit (not in any slot) as not shown, never shown", () => {
     const pack = edited(READY, (k) =>
-      Object.assign(k.rows[100] as P, { taskId: "2bd59342-0664-4ccb-ba87-79379096cc08" }),
+      Object.assign(k.rows[100] as MV2Row, { taskId: "2bd59342-0664-4ccb-ba87-79379096cc08" }),
     );
     expect(run(READY, pack).result).toBe("not-shown");
   });
@@ -274,16 +277,16 @@ describe("refusals", () => {
   it.each<[string, (pack: Pack) => void]>([
     ["no rows", (k) => (k.rows = [])],
     ["another pack schema", (k) => Object.assign(k, { schema: "myco.skills.rep-pack/1" })],
-    ["a row with another schema", (k) => Object.assign(k.rows[0] as P, { schema: "x" })],
+    ["a row with another schema", (k) => Object.assign(k.rows[0] as MV2Row, { schema: "x" })],
     [
       "a test row that called the gate",
-      (k) => Object.assign(k.rows[90] as P, { gate: { verdict: "verified", accepted: true } }),
+      (k) => Object.assign(k.rows[90] as MV2Row, { gate: { verdict: "verified", accepted: true } }),
     ],
     [
       "a row under another prereg hash",
-      (k) => Object.assign(k.rows[5] as P, { preregHash: "e".repeat(64) }),
+      (k) => Object.assign(k.rows[5] as MV2Row, { preregHash: "e".repeat(64) }),
     ],
-    ["a string score", (k) => Object.assign(k.rows[90] as P, { score: "1.0" })],
+    ["a string score", (k) => Object.assign(k.rows[90] as MV2Row, { score: "1.0" })],
   ])("refuses a malformed pack: %s", (_name, f) => {
     const r = run(READY, edited(READY, f));
     expect(r.result).toBe("refused");
@@ -349,22 +352,23 @@ describe("not shown", () => {
     ],
     [
       "a test row in the wrong slot",
-      (k) => Object.assign(k.rows[100] as P, { scheduleIndex: 9999 }),
+      (k) => Object.assign(k.rows[100] as MV2Row, { scheduleIndex: 9999 }),
       /test slot/,
     ],
     [
       "a skills-on row on the empty store",
-      (k) => Object.assign(k.rows.find((r) => r.arm === "skills-on") as P, { storeHead: GENESIS }),
+      (k) =>
+        Object.assign(k.rows.find((r) => r.arm === "skills-on") as MV2Row, { storeHead: GENESIS }),
       /store head/,
     ],
     [
       "a cold row on the frozen store",
-      (k) => Object.assign(k.rows.find((r) => r.arm === "cold") as P, { storeHead: HEAD }),
+      (k) => Object.assign(k.rows.find((r) => r.arm === "cold") as MV2Row, { storeHead: HEAD }),
       /store head/,
     ],
     [
       "a stored skill from an unverified learn trial",
-      (k) => Object.assign(k.rows[0] as P, { score: 0.5 }),
+      (k) => Object.assign(k.rows[0] as MV2Row, { score: 0.5 }),
       /no verified learn source/,
     ],
     [
