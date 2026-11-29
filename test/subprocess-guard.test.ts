@@ -75,11 +75,14 @@ describe("#604 F3: the repo's tests", () => {
 // The rules, on synthetic sources
 // ---------------------------------------------------------------------------------------------
 
+/** `${name}` as source text (a template placeholder inside the synthetic sources). */
+const v = (name: string) => `\${${name}}`;
+
 const TRAP = [
   'const TRAP = tmp("t-");',
   'writeFileSync(join(TRAP, "claude"), "#!/bin/sh\\nexit 97\\n");',
   'chmodSync(join(TRAP, "claude"), 0o755);',
-  'const env = { PATH: `${TRAP}:${process.env.PATH}`, HOME: tmp(), VITEST: "1" };',
+  `const env = { PATH: \`${v("TRAP")}:${v("process.env.PATH")}\`, HOME: tmp(), VITEST: "1" };`,
 ].join("\n");
 const CALL =
   'spawnSync("npx", ["tsx", "scripts/live.ts"], { env, encoding: "utf8", timeout: 45_000 });';
@@ -111,7 +114,7 @@ describe("#604 F3: the guard's rules", () => {
     expect(why(good.replace('VITEST: "1"', 'X: "1"'))).toEqual([
       'runs live.ts without VITEST: "1"',
     ]);
-    expect(why(good.replace("`${TRAP}:", "`${process.env.PATH}:"))).toEqual([
+    expect(why(good.replace(`\`${v("TRAP")}:`, `\`${v("process.env.PATH")}:`))).toEqual([
       "runs live.ts without a trap claude first on PATH",
     ]);
     expect(why(good.replace('chmodSync(join(TRAP, "claude"), 0o755);', ""))).toEqual([
@@ -121,20 +124,19 @@ describe("#604 F3: the guard's rules", () => {
     expect(hasTrap(TRAP.replace('"claude"), "#!', '"claudex"), "#!'))).toBe(false);
   });
 
-  it("a trap through a bound path, or `PATH = ...${delimiter}`, counts; half a trap does not", () => {
+  it("a trap through a bound path, or `PATH = ...delimiter`, counts; half a trap does not", () => {
+    const [dir, delim, before] = [v("dir"), v("delimiter"), v("before")];
     const bound = [
       'const bin = join(dir, "claude");',
       'writeFileSync(bin, "#!/bin/sh\\nexit 97\\n");',
       "chmodSync(bin, 0o755);",
-      "process.env.PATH = `${dir}${delimiter}${before}`;",
+      `process.env.PATH = \`${dir}${delim}${before}\`;`,
     ].join("\n");
     expect(hasInlineTrap(bound)).toBe(true);
     expect(hasInlineTrap(bound.replace("chmodSync(bin, 0o755);", ""))).toBe(false);
-    expect(hasInlineTrap(bound.replace("`${dir}${delimiter}", "`${other}${delimiter}"))).toBe(
-      false,
-    );
+    expect(hasInlineTrap(bound.replace(`\`${dir}${delim}`, `\`${v("other")}${delim}`))).toBe(false);
     expect(
-      hasInlineTrap(bound.replace("`${dir}${delimiter}${before}`", "`${before}:${dir}`")),
+      hasInlineTrap(bound.replace(`\`${dir}${delim}${before}\``, `\`${before}:${dir}\``)),
     ).toBe(false);
   });
 
