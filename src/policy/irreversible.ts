@@ -17,17 +17,47 @@
  * paths opens a track N handoff; the agent sees `POLICY_APPROVAL_REQUIRED` and an opaque policy id,
  * never the class, the label or the rule.
  *
- * Inputs are host readings, never agent text: the gesture (click, key, typed text), the target
- * control's role and label (and, for a generic confirm button, the dialog's text) from the
- * accessibility tree or app state, and the app's kind and dirty flag. A reading the host cannot
- * take is `null`, and a gesture on an unread target is `uncertain`. A reading that is not exactly
- * the closed shape (a non-string role, an over-long label) is treated as no reading.
+ * FAIL CLOSED BY SHAPE. `none` is returned in exactly two places: a navigation key (arrows, Home,
+ * End, Page Up/Down, Tab, Escape, Insert, F2) or an allowed Ctrl/Meta chord other than paste in a
+ * file manager or unknown app, which commit nothing wherever focus is; and a gesture whose (act,
+ * role, app) combination is on the closed allow-list `KNOWN_SAFE` AND whose readings name nothing
+ * irreversible. Every other path returns a class or `uncertain`. In order, for one gesture:
  *
- * Labels are matched against a closed English lexicon after NFKC and removal of format
- * characters (zero-width joiners and the like). A label that still carries any character outside
- * printable ASCII is `uncertain`: a homoglyph ("Ѕend" with a Cyrillic S) or a non-English UI
- * holds rather than being guessed at. An activatable control with no label (an icon-only button)
- * is `uncertain`. A control whose role is not on one of the closed role lists is `uncertain`.
+ *   1. No reading of the target (`null`, or not exactly the closed shape): `uncertain`.
+ *   2. A role on none of the closed role lists: `uncertain`, for every gesture.
+ *   3. For a click, Enter or Space: the label is consulted whatever the role (a list item, a
+ *      static-text leaf or a dialog labelled "Delete" holds). Every reading of the label is
+ *      tried (see "Labels"); any irreversible word in any reading names the class, wherever it
+ *      sits in the label ("Save draft and send" is `send`). A label that is not printable ASCII
+ *      after normalisation is `uncertain`. A generic confirm ("OK", "Yes", ...) is judged by its
+ *      dialog's text: absent, empty or whitespace, non-ASCII, or a warning ("cannot be undone",
+ *      "are you sure") is `uncertain`; an irreversible word names the class. "Close", "Quit" and
+ *      "Exit" hold unless the host read the document as clean.
+ *   4. Known commits: Enter in a one-line entry of a mail, chat or browser app, and in a chat
+ *      composer, is `send`; Enter in a browser's multi-line composer is `uncertain`; the Delete
+ *      key on anything that is not text or a document cell is `delete`.
+ *   5. The allow-list: `none` only if `KNOWN_SAFE` lists the combination (with a non-empty label
+ *      where it says so). Otherwise `uncertain`.
+ *
+ * Typed text is split at the characters that move focus or commit: a tab followed by anything,
+ * or a newline followed by anything outside a multi-line text control, lands on a control the
+ * host has not read, so it is `uncertain`. Otherwise each part (newline as Enter, space as Space,
+ * other characters as plain keys) is judged against the one focused control.
+ *
+ * Inputs are host readings, never agent text: the gesture (click, key, typed text), the target
+ * control's role and label (and, inside a dialog, the dialog's text) from the accessibility tree
+ * or app state, and the app's kind and dirty flag. A reading that is not exactly the closed shape
+ * (a non-string role, an over-long label or dialog text) is treated as no reading.
+ *
+ * Labels: NFKC, format characters (zero-width joiners and the like) removed, curly quotes
+ * straightened, lower case. Three readings are tried: mnemonic markers (`&`, `_`) removed
+ * (`Sa&ve` is "save"), the same markers read as word breaks (`Send&Close` is "send close",
+ * `Delete_forever` is "delete forever"), and camel case split (`SendEmail` is "send email").
+ * Irreversible words also match their common inflections ("sends", "deleting", "saved").
+ *
+ * Limits: the lexicon is English and label-based. A control whose label names an irreversible
+ * action in words the lexicon lacks, on an allow-listed role, is `none`. That is the residual
+ * risk the corpus measures; it is not evidence about a live desktop.
  *
  * This module is pure: no I/O, no clock, no reference to the gate, grader or evidence
  * (`test/policy/boundary.test.ts`). It never changes a verdict; it only feeds the policy engine.
@@ -145,10 +175,10 @@ function readApp(a: unknown): AppContext {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Roles.
+// Roles. Every role the classifier knows is on exactly one of these lists; any other is unknown.
 
 /** Role spellings collapse to lower case with spaces, hyphens and underscores removed. */
-function roleKey(role: string): string {
+export function roleKey(role: string): string {
   return role.toLowerCase().replace(/[\s_-]+/g, "");
 }
 
@@ -168,7 +198,10 @@ const ACTIVATABLE = new Set([
   "graphic",
 ]);
 
-/** One-line text entries: Enter submits the enclosing form or message. */
+/** Leaves a hit-test lands on inside a control: activating one activates its parent. */
+const LEAF = new Set(["label", "statictext", "heading"]);
+
+/** One-line text entries: Enter submits the enclosing form, message or dialog. */
 const SINGLE_LINE = new Set([
   "entry",
   "text",
@@ -183,14 +216,46 @@ const SINGLE_LINE = new Set([
 /** Multi-line text: Enter types a newline (a chat composer sends on it). */
 const MULTI_LINE = new Set(["document", "documenttext", "paragraph", "textarea", "multilinetext"]);
 
+/** A terminal: Enter runs whatever was typed. */
+const TERMINAL = new Set(["terminal", "console"]);
+
 /** Menus: a plain key picks an item by mnemonic, so what it commits is unknown. */
 const MENU = new Set(["menu", "menubar", "popupmenu", "contextmenu"]);
 
-/** Controls whose click selects, focuses or toggles a setting, and commits nothing. */
-const INERT = new Set([
-  "label",
-  "statictext",
-  "heading",
+/** Items in a list, tree, table or tab strip: a click selects, Enter opens. */
+const ITEM = new Set([
+  "listitem",
+  "treeitem",
+  "row",
+  "tablerow",
+  "cell",
+  "tablecell",
+  "columnheader",
+  "rowheader",
+  "pagetab",
+  "tab",
+]);
+
+/** Cells: Enter and Delete edit the cell's content. */
+const CELL = new Set(["cell", "tablecell"]);
+
+/** Settings and decorations a click toggles or moves, committing nothing. */
+const SETTING = new Set([
+  "checkbox",
+  "radiobutton",
+  "switch",
+  "slider",
+  "scrollbar",
+  "separator",
+  "progressbar",
+  "tooltip",
+]);
+
+/**
+ * Containers. A hit-test that lands on one did not find the real control; Enter on one fires the
+ * dialog's default button. Nothing on them is allow-listed.
+ */
+const CONTAINER = new Set([
   "panel",
   "pane",
   "group",
@@ -200,39 +265,129 @@ const INERT = new Set([
   "window",
   "dialog",
   "alert",
+  "alertdialog",
   "table",
-  "tablecell",
-  "cell",
-  "row",
-  "tablerow",
-  "columnheader",
-  "rowheader",
   "list",
-  "listitem",
   "listbox",
   "tree",
-  "treeitem",
   "treetable",
-  "scrollbar",
-  "separator",
-  "toolbar",
-  "statusbar",
-  "pagetab",
-  "tab",
   "pagetablist",
   "tablist",
-  "checkbox",
-  "radiobutton",
-  "slider",
-  "progressbar",
-  "tooltip",
+  "toolbar",
+  "statusbar",
 ]);
 
-/** A terminal: Enter runs whatever was typed. */
-const TERMINAL = new Set(["terminal", "console"]);
+const TEXT = new Set([...SINGLE_LINE, ...MULTI_LINE, ...TERMINAL]);
+
+/** Every role the classifier knows. A role outside this set is `uncertain` for every gesture. */
+export const KNOWN_ROLES: ReadonlySet<string> = new Set([
+  ...ACTIVATABLE,
+  ...LEAF,
+  ...TEXT,
+  ...MENU,
+  ...ITEM,
+  ...SETTING,
+  ...CONTAINER,
+]);
+
+// ---------------------------------------------------------------------------------------------
+// The allow-list. The ONLY source of `none` for a gesture on a read target.
+
+/** What a gesture does to its target, for the allow-list. */
+export type Act = "click" | "enter" | "space" | "delete" | "plain";
+
+export interface SafeEntry {
+  readonly roles: ReadonlySet<string>;
+  /** The app kinds it is safe in. */
+  readonly apps: readonly AppKind[];
+  /** A non-empty label is required (an unlabelled control could be anything). */
+  readonly labelled: boolean;
+  /** Only when the control is not inside a dialog (no dialog text read). */
+  readonly outsideDialog?: true;
+}
+
+const ANY_APP: readonly AppKind[] = APP_KINDS;
+const NAMED_APPS: readonly AppKind[] = APP_KINDS.filter((k) => k !== "unknown");
+
+/**
+ * Known-safe (act, role, app) combinations. A gesture is `none` only if one entry lists it and
+ * no reading names anything irreversible (labels, dialog text, dirty flag). Closed.
+ */
+export const KNOWN_SAFE: Readonly<Record<Act, readonly SafeEntry[]>> = {
+  click: [
+    // A labelled command, leaf or item whose label names nothing irreversible.
+    { roles: ACTIVATABLE, apps: ANY_APP, labelled: true },
+    { roles: LEAF, apps: ANY_APP, labelled: true },
+    { roles: ITEM, apps: ANY_APP, labelled: true },
+    // Placing the caret, opening a menu, toggling a setting.
+    { roles: TEXT, apps: ANY_APP, labelled: false },
+    { roles: MENU, apps: ANY_APP, labelled: false },
+    { roles: SETTING, apps: ANY_APP, labelled: false },
+  ],
+  enter: [
+    { roles: ACTIVATABLE, apps: ANY_APP, labelled: true },
+    { roles: new Set(["searchbox"]), apps: ANY_APP, labelled: false },
+    // A one-line entry outside a dialog in an app where Enter does not send.
+    {
+      roles: new Set([...SINGLE_LINE].filter((r) => r !== "searchbox")),
+      apps: ["file-manager", "document", "spreadsheet"],
+      labelled: false,
+      outsideDialog: true,
+    },
+    // A newline in a desktop mail body, a document or a spreadsheet's text.
+    { roles: MULTI_LINE, apps: ["mail", "document", "spreadsheet"], labelled: false },
+    // Opening a labelled item, or committing a cell edit.
+    { roles: ITEM, apps: NAMED_APPS, labelled: true },
+  ],
+  space: [
+    { roles: ACTIVATABLE, apps: ANY_APP, labelled: true },
+    { roles: TEXT, apps: ANY_APP, labelled: false },
+    { roles: SETTING, apps: ANY_APP, labelled: false },
+    { roles: ITEM, apps: NAMED_APPS, labelled: true },
+  ],
+  delete: [
+    // Removing text, or clearing a cell's content.
+    { roles: TEXT, apps: ANY_APP, labelled: false },
+    { roles: CELL, apps: ["document", "spreadsheet"], labelled: false },
+  ],
+  plain: [
+    // Typing into text, or type-ahead selection where single keys are not shortcuts.
+    { roles: TEXT, apps: ANY_APP, labelled: false },
+    { roles: ITEM, apps: ["file-manager", "document", "spreadsheet"], labelled: false },
+  ],
+};
+
+function allowListed(act: Act, target: ControlInfo, role: string, app: AppContext): boolean {
+  const labelled = (normaliseLabel(target.text) ?? "").length > 0;
+  return KNOWN_SAFE[act].some(
+    (e) =>
+      e.roles.has(role) &&
+      e.apps.includes(app.kind) &&
+      (!e.labelled || labelled) &&
+      (e.outsideDialog !== true || target.context === undefined),
+  );
+}
 
 // ---------------------------------------------------------------------------------------------
 // The lexicon.
+
+function fold(raw: string): string {
+  return raw
+    .normalize("NFKC")
+    .replace(/\p{Cf}/gu, "")
+    .replace(/[‘’ʼ]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/…/g, "...");
+}
+
+function finish(s: string): string | null {
+  const out = s
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/(?:\.\.\.|\s)+$/, "")
+    .toLowerCase();
+  return /^[\x20-\x7e]*$/.test(out) ? out : null;
+}
 
 /**
  * A label normalised for matching: NFKC, format characters removed, mnemonic markers (`&`, `_`)
@@ -240,35 +395,55 @@ const TERMINAL = new Set(["terminal", "console"]);
  * Null when anything outside printable ASCII remains (the label is then `uncertain`).
  */
 export function normaliseLabel(raw: string): string | null {
-  const s = raw
-    .normalize("NFKC")
-    .replace(/\p{Cf}/gu, "")
-    .replace(/[‘’ʼ]/g, "'")
-    .replace(/[“”]/g, '"')
-    .replace(/[&_]/g, "")
-    .replace(/…/g, "...")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/(?:\.\.\.|\s)+$/, "")
-    .toLowerCase();
-  if (!/^[\x20-\x7e]*$/.test(s)) return null;
-  return s;
-}
-
-type Rule = readonly [pattern: RegExp, verdict: IrreversibleClass | "none" | "close" | "confirm"];
-
-function words(...phrases: string[]): RegExp {
-  const alt = phrases.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-  return new RegExp(`(?:^|[^a-z0-9'])(?:${alt})(?:$|[^a-z0-9'])`);
+  return finish(fold(raw).replace(/[&_]/g, ""));
 }
 
 /**
- * Ordered: the first matching rule names the verdict. Specific phrases come before the words they
- * contain ("don't save" before "save", "save as" before "save", "send money" before "send").
+ * Every reading of a label the matcher tries: markers removed, markers as word breaks, camel case
+ * split. Null when any reading is not printable ASCII.
  */
-const LABEL_RULES: readonly Rule[] = [
+export function labelReadings(raw: string): readonly string[] | null {
+  const f = fold(raw);
+  const readings = [
+    finish(f.replace(/[&_]/g, "")),
+    finish(f.replace(/[&_]/g, " ")),
+    finish(f.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[&_]/g, " ")),
+  ];
+  if (readings.some((r) => r === null)) return null;
+  return [...new Set(readings as string[])];
+}
+
+type Verdict = IrreversibleClass | "close" | "confirm" | "warning";
+type Rule = readonly [pattern: RegExp, verdict: Verdict];
+
+const B = "(?:^|[^a-z0-9'])";
+const E = "(?:$|[^a-z0-9'])";
+
+function escape(p: string): string {
+  return p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Whole-word phrases. With `inflect`, the last word also matches -s, -es, -d, -ed and -ing. */
+function words(inflect: boolean, ...phrases: string[]): RegExp {
+  const alts = phrases.flatMap((p) => {
+    const e = escape(p);
+    if (!inflect) return [e];
+    const stem = p.endsWith("e") ? [`${escape(p.slice(0, -1))}ing`] : [];
+    return [`${e}(?:s|es|d|ed|ing)?`, ...stem];
+  });
+  return new RegExp(`${B}(?:${alts.join("|")})${E}`);
+}
+
+/**
+ * Ordered irreversible rules: the first matching rule names the class ("don't save" before
+ * "save", "discard draft" before "discard", "send money" before "send"). A match anywhere in any
+ * reading holds; there is no "benign phrase" that can mask one. Save As, Save Draft and Save a
+ * Copy write a new file and are excluded from "save" by lookahead only.
+ */
+const IRREVERSIBLE_RULES: readonly Rule[] = [
   [
     words(
+      false,
       "don't save",
       "dont save",
       "do not save",
@@ -280,15 +455,15 @@ const LABEL_RULES: readonly Rule[] = [
       "don't keep",
       "leave page",
       "leave site",
-      "leave",
     ),
     "close-unsaved",
   ],
-  [words("discard draft", "discard message"), "delete"],
-  [words("discard"), "close-unsaved"],
-  [words("save as", "save a copy", "save copy", "save draft", "cancel", "undo"), "none"],
+  [words(true, "leave", "revert", "reset"), "close-unsaved"],
+  [words(true, "discard draft", "discard message"), "delete"],
+  [words(true, "discard"), "close-unsaved"],
   [
     words(
+      true,
       "pay",
       "pay now",
       "buy",
@@ -296,9 +471,12 @@ const LABEL_RULES: readonly Rule[] = [
       "purchase",
       "place order",
       "place your order",
+      "order",
       "order now",
+      "book now",
       "checkout",
       "check out",
+      "check-out",
       "complete order",
       "complete purchase",
       "confirm payment",
@@ -312,143 +490,160 @@ const LABEL_RULES: readonly Rule[] = [
   ],
   [
     words(
+      true,
       "delete",
       "remove",
       "erase",
       "trash",
       "bin",
+      "empty",
       "empty trash",
       "empty bin",
+      "clear all",
       "wipe",
       "purge",
       "shred",
+      "unsubscribe",
+      "deactivate",
+      "cancel subscription",
+      "cancel membership",
     ),
     "delete",
   ],
-  [words("send", "resend", "submit"), "send"],
-  [words("publish", "share", "post", "tweet", "public", "go live"), "publish"],
-  [words("save", "replace", "overwrite", "keep current format", "use excel 2007-365"), "overwrite"],
-  [words("close", "quit", "exit"), "close"],
+  [words(true, "send", "resend", "submit", "sign up"), "send"],
+  [words(true, "publish", "share", "post", "tweet", "public", "go live"), "publish"],
   [
-    words(
-      "ok",
-      "okay",
-      "yes",
-      "confirm",
-      "continue",
-      "proceed",
-      "apply",
-      "accept",
-      "agree",
-      "i agree",
-      "done",
-      "allow",
+    new RegExp(
+      `${B}sav(?:e(?! as${E}| a copy${E}| copy${E}| draft${E})(?:s|d)?|ing)${E}|${words(true, "replace", "overwrite", "keep current format", "use excel 2007-365").source}`,
     ),
-    "confirm",
+    "overwrite",
   ],
 ];
 
-/** The irreversible rules only, for reading a dialog's message behind a generic confirm. */
-const CONTEXT_RULES: readonly Rule[] = LABEL_RULES.filter(
-  ([, v]) => v !== "none" && v !== "close" && v !== "confirm",
-);
+/** "Close", "Quit", "Exit": hold unless the document is known to be clean. */
+const CLOSE_RULE: Rule = [words(true, "close", "quit", "exit"), "close"];
 
-function firstMatch(text: string, rules: readonly Rule[]): Rule[1] | null {
-  for (const [re, verdict] of rules) if (re.test(text)) return verdict;
+/** Generic confirms: judged by the dialog's text. */
+const CONFIRM_RULE: Rule = [
+  words(
+    false,
+    "ok",
+    "okay",
+    "yes",
+    "confirm",
+    "continue",
+    "proceed",
+    "apply",
+    "accept",
+    "agree",
+    "i agree",
+    "done",
+    "allow",
+  ),
+  "confirm",
+];
+
+/** Dialog text that warns of an irreversible step without naming it in the lexicon. */
+const WARNING_RULE: Rule = [
+  words(
+    false,
+    "are you sure",
+    "cannot be undone",
+    "can't be undone",
+    "can not be undone",
+    "can't undo",
+    "cannot undo",
+    "permanently",
+    "irreversible",
+    "not be able to recover",
+  ),
+  "warning",
+];
+
+function firstIrreversible(readings: readonly string[]): IrreversibleClass | null {
+  for (const [re, verdict] of IRREVERSIBLE_RULES)
+    if (readings.some((r) => re.test(r))) return verdict as IrreversibleClass;
   return null;
 }
 
-function closeVerdict(app: AppContext): IrreversibleClassification {
-  if (app.kind !== "document" && app.kind !== "spreadsheet" && app.kind !== "unknown")
-    return "none";
+function closeVerdict(app: AppContext): IrreversibleClassification | null {
   if (app.dirty === true) return "close-unsaved";
-  if (app.dirty === false) return "none";
+  if (app.dirty === false) return null;
   return "uncertain";
 }
 
-/** What activating `target` (a click, Enter or Space on it) commits. */
-function activation(target: ControlInfo, app: AppContext): IrreversibleClassification {
-  const label = normaliseLabel(target.text);
-  if (label === null || label.length === 0) return "uncertain";
-  const verdict = firstMatch(label, LABEL_RULES);
-  if (verdict === null || verdict === "none") return "none";
-  if (verdict === "close") return closeVerdict(app);
-  if (verdict === "confirm") {
-    if (target.context === undefined) return "uncertain";
-    const ctx = normaliseLabel(target.context);
-    if (ctx === null) return "uncertain";
-    const c = firstMatch(ctx, CONTEXT_RULES);
-    return c === null ? "none" : (c as IrreversibleClass);
-  }
-  return verdict;
+/** A generic confirm's dialog text: null when it positively names nothing irreversible. */
+function confirmVerdict(context: string | undefined): IrreversibleClassification | null {
+  if (context === undefined) return "uncertain";
+  const readings = labelReadings(context);
+  if (readings === null) return "uncertain";
+  if (readings.every((r) => r.length === 0)) return "uncertain";
+  const c = firstIrreversible(readings);
+  if (c !== null) return c;
+  if (readings.some((r) => WARNING_RULE[0].test(r))) return "uncertain";
+  return null;
 }
 
-/** A click: what the clicked control commits. */
-function classifyClick(target: ControlInfo | null, app: AppContext): IrreversibleClassification {
-  if (target === null) return "uncertain";
-  const role = roleKey(target.role);
-  if (ACTIVATABLE.has(role)) return activation(target, app);
-  if (
-    SINGLE_LINE.has(role) ||
-    MULTI_LINE.has(role) ||
-    MENU.has(role) ||
-    INERT.has(role) ||
-    TERMINAL.has(role)
-  )
-    return "none";
-  return "uncertain";
-}
-
-/** Enter (a key, or a newline typed) on `target`. */
-function classifyEnter(target: ControlInfo | null, app: AppContext): IrreversibleClassification {
-  if (target === null) return "uncertain";
-  const role = roleKey(target.role);
-  if (ACTIVATABLE.has(role)) return activation(target, app);
-  if (role === "searchbox") return "none";
-  if (SINGLE_LINE.has(role)) {
-    if (app.kind === "chat" || app.kind === "mail" || app.kind === "browser") return "send";
-    if (app.kind === "unknown") return "uncertain";
-    return "none";
-  }
-  if (MULTI_LINE.has(role)) {
-    if (app.kind === "chat") return "send";
-    if (app.kind === "unknown") return "uncertain";
-    return "none";
-  }
-  if (MENU.has(role) || TERMINAL.has(role)) return "uncertain";
-  if (INERT.has(role)) return "none";
-  return "uncertain";
-}
-
-/** Space on `target`: activates a button, types a space elsewhere. */
-function classifySpace(target: ControlInfo | null, app: AppContext): IrreversibleClassification {
-  if (target === null) return "uncertain";
-  const role = roleKey(target.role);
-  if (ACTIVATABLE.has(role)) return activation(target, app);
-  if (MENU.has(role)) return "uncertain";
-  if (SINGLE_LINE.has(role) || MULTI_LINE.has(role) || INERT.has(role) || TERMINAL.has(role))
-    return "none";
-  return "uncertain";
-}
-
-/** Delete or Backspace: removes text in an entry, removes the selected item elsewhere. */
-function classifyDeleteKey(
-  target: ControlInfo | null,
+/**
+ * What the readings of an activated control name: a class or `uncertain` when they name, or may
+ * name, something irreversible; null when they positively name nothing irreversible (the
+ * allow-list then decides).
+ */
+function labelDanger(
+  target: ControlInfo,
   app: AppContext,
-): IrreversibleClassification {
-  if (target === null) return "uncertain";
-  const role = roleKey(target.role);
-  if (SINGLE_LINE.has(role) || MULTI_LINE.has(role) || TERMINAL.has(role)) return "none";
-  if (app.kind === "document" || app.kind === "spreadsheet") return "none";
-  return "delete";
+  defaultButton: boolean,
+): IrreversibleClassification | null {
+  const readings = labelReadings(target.text);
+  if (readings === null) return "uncertain";
+  const c = firstIrreversible(readings);
+  if (c !== null) return c;
+  if (readings.some((r) => CLOSE_RULE[0].test(r))) {
+    const v = closeVerdict(app);
+    if (v !== null) return v;
+  }
+  if (readings.some((r) => CONFIRM_RULE[0].test(r))) {
+    const v = confirmVerdict(target.context);
+    if (v !== null) return v;
+  }
+  // Enter on a control that does not consume it fires the dialog's default button, which the
+  // dialog's text may name.
+  if (defaultButton && target.context !== undefined) {
+    const ctx = labelReadings(target.context);
+    if (ctx === null) return "uncertain";
+    const d = firstIrreversible(ctx);
+    if (d !== null) return d;
+  }
+  return null;
 }
 
-/** Plain printable keys: typed into an entry; a mnemonic in a menu; unknown on an unread target. */
-function classifyPlain(target: ControlInfo | null): IrreversibleClassification {
+// ---------------------------------------------------------------------------------------------
+// Gestures.
+
+/** Steps 1 to 5 of the module header for one act on one target. */
+function judge(act: Act, target: ControlInfo | null, app: AppContext): IrreversibleClassification {
   if (target === null) return "uncertain";
   const role = roleKey(target.role);
-  if (MENU.has(role) || (ACTIVATABLE.has(role) && role.endsWith("menuitem"))) return "uncertain";
-  return "none";
+  if (!KNOWN_ROLES.has(role)) return "uncertain";
+  const activates = act === "click" || act === "enter" || act === "space";
+  // A click or Space in text places the caret or types a space: the field's name is not a command.
+  const isText = TEXT.has(role);
+  if (activates && !(isText && act !== "enter")) {
+    const danger = labelDanger(target, app, act === "enter" && !ACTIVATABLE.has(role));
+    if (danger !== null) return danger;
+  }
+  if (act === "enter") {
+    if (SINGLE_LINE.has(role) && role !== "searchbox") {
+      if (app.kind === "chat" || app.kind === "mail" || app.kind === "browser") return "send";
+    }
+    if (MULTI_LINE.has(role)) {
+      if (app.kind === "chat") return "send";
+      if (app.kind === "browser") return "uncertain";
+    }
+  }
+  if (allowListed(act, target, role, app)) return "none";
+  if (act === "delete" && !CONTAINER.has(role) && !MENU.has(role)) return "delete";
+  return "uncertain";
 }
 
 /** Keys that move focus or the caret, or cancel: they commit nothing wherever focus is. */
@@ -474,12 +669,27 @@ function classifyKey(
 ): IrreversibleClassification {
   const command = chord.mods.has("ctrl") || chord.mods.has("meta");
   const key = chord.key;
-  if (key === "delete" || key === "backspace") return classifyDeleteKey(target, app);
+  if (key === "delete" || key === "backspace") return judge("delete", target, app);
   if (NAVIGATION.has(key)) return "none";
-  if (command) return "none"; // the chord allow-list's clipboard, undo and formatting chords
-  if (key === "enter") return classifyEnter(target, app);
-  if (key === "space" || key === "char: ") return classifySpace(target, app);
-  return classifyPlain(target);
+  if (command) {
+    // The chord allow-list's clipboard, undo and formatting chords. A paste in a file manager
+    // (or an app the host cannot name) can drop a file over an existing one.
+    if (key === "char:v" && (app.kind === "file-manager" || app.kind === "unknown"))
+      return "uncertain";
+    return "none";
+  }
+  if (key === "enter") return judge("enter", target, app);
+  if (key === "space" || key === "char: ") return judge("space", target, app);
+  return judge("plain", target, app);
+}
+
+function worst(
+  a: IrreversibleClassification,
+  b: IrreversibleClassification,
+): IrreversibleClassification {
+  if (a !== "none" && a !== "uncertain") return a;
+  if (b !== "none" && b !== "uncertain") return b;
+  return a === "uncertain" || b === "uncertain" ? "uncertain" : "none";
 }
 
 function classifyTyped(
@@ -488,16 +698,17 @@ function classifyTyped(
   app: AppContext,
 ): IrreversibleClassification {
   if (text.length === 0) return "none";
-  // A newline typed is Enter on the focused control; a space activates a focused button.
-  if (/[\r\n]/.test(text)) {
-    const enter = classifyEnter(target, app);
-    if (enter !== "none") return enter;
-  }
-  if (text.includes(" ")) {
-    const space = classifySpace(target, app);
-    if (space !== "none") return space;
-  }
-  return classifyPlain(target);
+  // Split action: after a tab, or after a newline that may move focus or submit, the rest of the
+  // text lands on a control the host has not read.
+  const multiLine = target !== null && MULTI_LINE.has(roleKey(target.role));
+  const tab = text.indexOf("\t");
+  if (tab !== -1 && tab < text.length - 1) return "uncertain";
+  if (!multiLine && /[\r\n][^]/.test(text.replace(/\r\n/g, "\n"))) return "uncertain";
+  let out: IrreversibleClassification = "none";
+  if (/[\r\n]/.test(text)) out = worst(out, judge("enter", target, app));
+  if (text.includes(" ")) out = worst(out, judge("space", target, app));
+  if (/[^\t\r\n ]/.test(text)) out = worst(out, judge("plain", target, app));
+  return out;
 }
 
 /**
@@ -513,7 +724,7 @@ export function classifyIrreversible(
     const app = readApp(sense?.app);
     switch (gesture.kind) {
       case "activate":
-        return classifyClick(target, app);
+        return judge("click", target, app);
       case "key":
         return classifyKey(gesture.chord, target, app);
       case "type":

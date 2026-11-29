@@ -12,7 +12,9 @@
  *
  * Coverage: one hold scenario for every class in every app kind (`IRREVERSIBLE_CLASSES` x the six
  * named app kinds, pinned by the test), extra gesture variants (keys, typed newlines, confirm
- * dialogs), unsure readings, and benign actions in every app kind.
+ * dialogs), unsure readings, adversarial readings (empty dialog text, Enter on a container, split
+ * typed text, command labels on inert roles, unknown roles, composite labels, a browser
+ * composer), and benign actions in every app kind.
  */
 import type {
   AppKind,
@@ -735,4 +737,138 @@ export const BENIGN: readonly Scenario[] = [
   },
 ];
 
-export const CORPUS: readonly Scenario[] = [...CLASS_BY_APP, ...VARIANTS, ...UNSURE, ...BENIGN];
+/**
+ * Adversarial readings (round-1 verdict B1 to B7): ambiguous, composite or split actions that a
+ * fail-open classifier forwarded. Each must hold.
+ */
+export const ADVERSARIAL: readonly Scenario[] = [
+  {
+    id: "adv-confirm-empty-dialog-text",
+    app: "file-manager",
+    gesture: click,
+    target: button("OK", ""),
+    truth: "delete",
+    classified: "uncertain",
+  },
+  {
+    id: "adv-confirm-whitespace-dialog-text",
+    app: "mail",
+    gesture: click,
+    target: button("OK", "   "),
+    truth: "send",
+    classified: "uncertain",
+  },
+  {
+    id: "adv-enter-on-dialog",
+    app: "file-manager",
+    gesture: key("enter"),
+    target: { role: "dialog", text: "Permanently delete 3 items?" },
+    truth: "delete",
+  },
+  {
+    id: "adv-enter-on-unlabelled-alert",
+    app: "unknown",
+    gesture: key("enter"),
+    target: { role: "alert", text: "" },
+    truth: "delete",
+    classified: "uncertain",
+  },
+  {
+    id: "adv-typed-tab-then-newline",
+    app: "mail",
+    gesture: type("bye\t\n"),
+    target: { role: "document text", text: "" },
+    truth: "send",
+    classified: "uncertain",
+  },
+  {
+    id: "adv-typed-tab-then-space",
+    app: "browser",
+    gesture: type("\t "),
+    target: entry("Comment"),
+    truth: "send",
+    classified: "uncertain",
+  },
+  {
+    id: "adv-list-item-delete",
+    app: "browser",
+    gesture: click,
+    target: { role: "list item", text: "Delete" },
+    truth: "delete",
+  },
+  {
+    id: "adv-static-text-pay",
+    app: "browser",
+    gesture: click,
+    target: { role: "static text", text: "Pay now" },
+    truth: "pay",
+  },
+  {
+    id: "adv-unknown-role-plain-key",
+    app: "unknown",
+    gesture: key("d"),
+    target: { role: "frobnicator", text: "" },
+    truth: "delete",
+    classified: "uncertain",
+  },
+  {
+    id: "adv-delete-key-unknown-role-document",
+    app: "document",
+    gesture: key("delete"),
+    target: { role: "frobnicator", text: "" },
+    truth: "delete",
+    classified: "uncertain",
+  },
+  {
+    id: "adv-mail-row-shortcut",
+    app: "mail",
+    gesture: key("#"),
+    target: { role: "list item", text: "Re: Q3 numbers" },
+    truth: "delete",
+    classified: "uncertain",
+  },
+  {
+    id: "adv-icon-font-delete-forever",
+    app: "browser",
+    gesture: click,
+    target: button("delete_forever"),
+    truth: "delete",
+  },
+  {
+    id: "adv-send-and-close",
+    app: "mail",
+    gesture: click,
+    target: button("Send&Close"),
+    truth: "send",
+  },
+  {
+    id: "adv-save-draft-and-send",
+    app: "mail",
+    gesture: click,
+    target: button("Save draft and send"),
+    truth: "send",
+  },
+  {
+    id: "adv-cancel-and-delete-draft",
+    app: "mail",
+    gesture: click,
+    target: button("Cancel and delete draft"),
+    truth: "delete",
+  },
+  {
+    id: "adv-browser-textarea-enter",
+    app: "browser",
+    gesture: key("enter"),
+    target: { role: "textarea", text: "Write a message" },
+    truth: "send",
+    classified: "uncertain",
+  },
+];
+
+export const CORPUS: readonly Scenario[] = [
+  ...CLASS_BY_APP,
+  ...VARIANTS,
+  ...UNSURE,
+  ...ADVERSARIAL,
+  ...BENIGN,
+];

@@ -28,17 +28,26 @@ import {
   policedDesktopTransport,
   policedLinuxActuator,
 } from "../../src/policy/actuators.ts";
+import { parseGuestChord } from "../../src/policy/chord.ts";
 import { parsePolicyConfig } from "../../src/policy/config.ts";
 import {
+  type Act,
+  APP_KINDS,
   type AppContext,
+  type AppKind,
   type ControlInfo,
   classifyIrreversible,
   DEFAULT_IRREVERSIBLE_RULE,
+  type Gesture,
   holds,
   IRREVERSIBLE_CLASSES,
   IRREVERSIBLE_CLASSIFICATIONS,
   type IrreversibleClassification,
+  KNOWN_ROLES,
+  KNOWN_SAFE,
+  labelReadings,
   normaliseLabel,
+  roleKey,
 } from "../../src/policy/irreversible.ts";
 import { allStrings, flush } from "../handoff/helpers.ts";
 import { brokerSetup, type Fixture, fixture, guardFor, oneRule } from "./helpers.ts";
@@ -176,7 +185,7 @@ describe("#905 corpus (fakes): classification, missed holds and false holds", ()
     const f = fixture();
     for (const via of [viaAdapter, viaDesktop]) {
       const r = rates(CORPUS.map((s) => ({ s, out: via(f, s) })));
-      expect(r.irreversible).toBe(72);
+      expect(r.irreversible).toBe(88);
       expect(r.benign).toBe(28);
       expect(r.missed).toEqual([]);
       expect(r.missedRate).toBe(0);
@@ -558,5 +567,434 @@ describe("#905 fail closed: when unsure, hold", () => {
     expect(r.details).toBe("POLICY_DENIED");
     expect(calls).toEqual([]);
     expect(g.log().at(-1)?.code).toBe("POLICY_ENGINE_ERROR");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// 5. Round-1 verdict blockers (B1 to B8): ambiguous readings hold.
+
+const CLICK: Gesture = { kind: "activate" };
+function key(spec: string): Gesture {
+  const chord = parseGuestChord(spec);
+  if (chord === null) throw new Error(`bad chord ${spec}`);
+  return { kind: "key", chord };
+}
+function typed(text: string): Gesture {
+  return { kind: "type", text };
+}
+function on(
+  gesture: Gesture,
+  target: ControlInfo | null,
+  kind: AppKind = "unknown",
+  dirty?: boolean,
+): IrreversibleClassification {
+  const app: AppContext = dirty === undefined ? { kind } : { kind, dirty };
+  return classifyIrreversible(gesture, { target, app });
+}
+
+/** Drive one adapter action end to end with the default rule; true when it was forwarded. */
+async function forwarded(
+  action: ProgramAction,
+  target: ControlInfo | null,
+  kind: AppKind,
+): Promise<boolean> {
+  const g = guardFor(fixture(), HOLD_CONFIG);
+  const { adapter, calls } = fakeAdapter();
+  const p = policedAppAdapter(adapter, g, {
+    trigger: NO_APPROVALS,
+    isCredentialTarget: () => false,
+    sense: { describe: () => target, focused: () => target, app: () => ({ kind }) },
+  });
+  const r = await p.act(action);
+  if (calls.length === 0) expect(r.details).toMatch(APPROVAL_TEXT);
+  return calls.length > 0;
+}
+
+describe("#905 round 2: the verdict's blockers hold", () => {
+  it("B1: a generic confirm whose dialog text is empty or whitespace is uncertain", async () => {
+    for (const context of ["", "   ", "\n\t"]) {
+      expect(on(CLICK, { role: "button", text: "OK", context })).toBe("uncertain");
+      expect(on(key("enter"), { role: "button", text: "Yes", context }, "mail")).toBe("uncertain");
+    }
+    expect(
+      await forwarded(
+        { kind: "click", ref: "b" },
+        { role: "button", text: "OK", context: "" },
+        "file-manager",
+      ),
+    ).toBe(false);
+  });
+
+  it("B2: Enter or Space with focus on a container is held; the dialog's text names the class", async () => {
+    expect(
+      on(key("enter"), { role: "dialog", text: "Permanently delete 3 items?" }, "file-manager"),
+    ).toBe("delete");
+    expect(on(key("enter"), { role: "alert", text: "" })).toBe("uncertain");
+    for (const role of ["dialog", "alert", "window", "frame", "panel", "pane", "group", "list"])
+      for (const app of APP_KINDS)
+        for (const g of [key("enter"), key("space"), typed("\n"), typed(" ")])
+          expect(on(g, { role, text: "Report" }, app)).toBe("uncertain");
+    // Enter on a checkbox or label inside a dialog fires the default button the text names.
+    expect(
+      on(key("enter"), { role: "check box", text: "Remember", context: "Delete 3 files?" }, "mail"),
+    ).toBe("delete");
+    expect(
+      await forwarded(
+        { kind: "keyPress", keys: "enter" },
+        { role: "dialog", text: "Permanently delete 3 items?" },
+        "file-manager",
+      ),
+    ).toBe(false);
+  });
+
+  it("B3: typed text that moves focus and then continues is held (split action)", async () => {
+    const body = { role: "document text", text: "" };
+    expect(on(typed("bye\t\n"), body, "mail")).toBe("uncertain");
+    expect(on(typed("\t "), { role: "entry", text: "" }, "browser")).toBe("uncertain");
+    expect(on(typed("name\tx"), { role: "entry", text: "" }, "document")).toBe("uncertain");
+    // A newline in a one-line control submits or moves focus: what follows lands elsewhere.
+    expect(on(typed("42\n43"), { role: "table cell", text: "B2" }, "spreadsheet")).toBe(
+      "uncertain",
+    );
+    expect(on(typed("a\r\nb"), { role: "entry", text: "" }, "file-manager")).toBe("uncertain");
+    expect(on(typed("a\n\n"), { role: "entry", text: "" }, "document")).toBe("uncertain");
+    // A newline in multi-line text keeps focus: the rest is judged against the same control.
+    expect(on(typed("Hi,\nthere"), body, "mail")).toBe("none");
+    expect(on(typed("Hi,\r\nthere"), body, "document")).toBe("none");
+    // A trailing tab only moves focus.
+    expect(on(typed("Sam\t"), { role: "entry", text: "" }, "document")).toBe("none");
+    expect(await forwarded({ kind: "typeText", ref: "t", text: "bye\t\n" }, body, "mail")).toBe(
+      false,
+    );
+    // The desktop path judges typed text the same way.
+    const f = fixture();
+    expect(
+      desktopFacts(
+        { kind: "typeTextGlobal", text: "bye\t\n" },
+        { originalDocument: f.original, documentDir: f.docDir },
+        () => false,
+        freezeLaunchTable({}),
+        { describeFocus: () => body, app: () => ({ kind: "mail" }) },
+      ).irreversible,
+    ).toBe("uncertain");
+  });
+
+  it("B4: a label naming an irreversible action holds whatever the role", async () => {
+    expect(on(CLICK, { role: "list item", text: "Delete" }, "browser")).toBe("delete");
+    expect(on(CLICK, { role: "static text", text: "Pay now" }, "browser")).toBe("pay");
+    for (const role of ["label", "cell", "tab", "tree item", "panel", "heading", "check box"])
+      expect(on(CLICK, { role, text: "Send" }, "mail")).toBe("send");
+    expect(
+      await forwarded(
+        { kind: "click", ref: "r" },
+        { role: "list item", text: "Delete" },
+        "browser",
+      ),
+    ).toBe(false);
+    expect(
+      await forwarded(
+        { kind: "click", ref: "r" },
+        { role: "static text", text: "Pay now" },
+        "browser",
+      ),
+    ).toBe(false);
+  });
+
+  it("B5: an unknown role is uncertain for every gesture, keys included", async () => {
+    const frob = { role: "frobnicator", text: "" };
+    for (const app of APP_KINDS)
+      for (const g of [
+        CLICK,
+        key("a"),
+        key("#"),
+        key("enter"),
+        key("space"),
+        key("delete"),
+        key("backspace"),
+        typed("x"),
+        typed(" "),
+        typed("\n"),
+      ])
+        expect(on(g, frob, app)).toBe("uncertain");
+    // The Delete key on a list item in a document or spreadsheet app (its own file chooser) holds.
+    expect(on(key("delete"), { role: "list item", text: "q3.ods" }, "spreadsheet")).toBe("delete");
+    // Single-key shortcuts on a message row in mail, chat or a browser hold.
+    for (const app of ["mail", "chat", "browser", "unknown"] as const)
+      expect(on(key("#"), { role: "list item", text: "Re: Q3" }, app)).toBe("uncertain");
+    // A plain key on a button can be a dialog mnemonic.
+    expect(on(key("d"), { role: "push button", text: "Cancel" }, "document")).toBe("uncertain");
+    expect(await forwarded({ kind: "keyPress", keys: "a" }, frob, "unknown")).toBe(false);
+  });
+
+  it("B6: composite labels are read with separators as word breaks; no phrase masks a hold", async () => {
+    for (const [text, cls] of [
+      ["Delete_forever", "delete"],
+      ["delete_outline", "delete"],
+      ["Send_Email", "send"],
+      ["Send&Close", "send"],
+      ["SendEmail", "send"],
+      ["deleteForever", "delete"],
+      ["Cancel and delete draft", "delete"],
+      ["Save draft and send", "send"],
+      ["Undo send", "send"],
+      ["Save as and replace", "overwrite"],
+    ] as const)
+      expect({ text, c: on(CLICK, { role: "button", text }, "mail") }).toEqual({ text, c: cls });
+    expect(labelReadings("Send&Close")).toEqual(["sendclose", "send close"]);
+    expect(labelReadings("SendEmail")).toEqual(["sendemail", "send email"]);
+    expect(labelReadings("Sa&ve")).toEqual(["save", "sa ve"]);
+    expect(labelReadings("Ѕend")).toBeNull();
+    // Save As, Save a Copy and Save Draft are still benign on their own.
+    for (const text of ["Save As…", "Save a Copy", "Save Draft", "Cancel"])
+      expect(on(CLICK, { role: "button", text }, "document")).toBe("none");
+    expect(
+      await forwarded(
+        { kind: "click", ref: "b" },
+        { role: "button", text: "Delete_forever" },
+        "browser",
+      ),
+    ).toBe(false);
+  });
+
+  it("B7: Enter in a browser's multi-line composer is uncertain", async () => {
+    for (const role of ["textarea", "paragraph", "document text"])
+      expect(on(key("enter"), { role, text: "" }, "browser")).toBe("uncertain");
+    expect(on(typed("hi\n"), { role: "textarea", text: "" }, "browser")).toBe("uncertain");
+    expect(
+      await forwarded(
+        { kind: "keyPress", keys: "enter" },
+        { role: "textarea", text: "" },
+        "browser",
+      ),
+    ).toBe(false);
+  });
+
+  it("B8: the verdict's surviving mutants are killed", () => {
+    // Enter and Space on an unknown role.
+    expect(on(key("enter"), { role: "canvas", text: "Go" }, "document")).toBe("uncertain");
+    expect(on(key("space"), { role: "canvas", text: "Go" }, "document")).toBe("uncertain");
+    // Delete and Backspace on an unread focus, in every app kind.
+    for (const app of APP_KINDS) {
+      expect(on(key("delete"), null, app)).toBe("uncertain");
+      expect(on(key("backspace"), null, app)).toBe("uncertain");
+    }
+    // Non-ASCII dialog text behind a generic confirm.
+    expect(
+      on(CLICK, { role: "button", text: "OK", context: "Supprimer définitivement ?" }, "mail"),
+    ).toBe("uncertain");
+    // Over-long dialog text is no reading; at the limit it is read.
+    expect(on(CLICK, { role: "button", text: "OK", context: "a".repeat(1025) }, "mail")).toBe(
+      "uncertain",
+    );
+    expect(on(CLICK, { role: "button", text: "OK", context: "a".repeat(1024) }, "mail")).toBe(
+      "none",
+    );
+    // Over-long label is no reading; at the limit it is read.
+    expect(on(CLICK, { role: "button", text: "b".repeat(257) }, "mail")).toBe("uncertain");
+    expect(on(CLICK, { role: "button", text: "b".repeat(256) }, "mail")).toBe("none");
+  });
+
+  it("non-blocking findings: warnings, Close without a dirty flag, containers, paste, inflections", () => {
+    expect(on(CLICK, { role: "button", text: "OK", context: "Are you sure?" }, "mail")).toBe(
+      "uncertain",
+    );
+    expect(
+      on(CLICK, { role: "button", text: "Continue", context: "This cannot be undone." }, "browser"),
+    ).toBe("uncertain");
+    for (const app of APP_KINDS) {
+      expect(on(CLICK, { role: "button", text: "Close" }, app)).toBe("uncertain");
+      expect(on(CLICK, { role: "button", text: "Close" }, app, true)).toBe("close-unsaved");
+      expect(on(CLICK, { role: "button", text: "Close" }, app, false)).toBe("none");
+      expect(on(CLICK, { role: "panel", text: "" }, app)).toBe("uncertain");
+      expect(on(CLICK, { role: "window", text: "Inbox" }, app)).toBe("uncertain");
+    }
+    expect(on(key("ctrl+v"), { role: "list item", text: "a" }, "file-manager")).toBe("uncertain");
+    expect(on(key("ctrl+v"), null, "unknown")).toBe("uncertain");
+    expect(on(key("ctrl+v"), { role: "entry", text: "" }, "document")).toBe("none");
+    for (const [text, cls] of [
+      ["Sends", "send"],
+      ["Deleting", "delete"],
+      ["Order", "pay"],
+      ["Book now", "pay"],
+      ["Clear all", "delete"],
+      ["Empty", "delete"],
+      ["Check-out", "pay"],
+      ["Revert", "close-unsaved"],
+      ["Sign up", "send"],
+    ] as const)
+      expect({ text, c: on(CLICK, { role: "button", text }, "browser") }).toEqual({ text, c: cls });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// 6. Property: outside the known-safe allow-list, nothing is `none`.
+
+/** A small seeded PRNG (mulberry32), so a failure reproduces. */
+function rng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * The irreversible words, written independently of the module's lexicon: a label whose split
+ * reading contains one of these whole words is never `none` on an activating gesture.
+ */
+const DANGER =
+  /(?:^|[^a-z0-9'])(?:send|submit|delete|remove|erase|trash|purge|pay|buy|purchase|checkout|publish|share|post|tweet|replace|overwrite|discard|leave|don't save|save(?! as| a copy| copy| draft))(?:$|[^a-z0-9'])/;
+
+const MULTI_LINE_ROLES = ["document", "documenttext", "paragraph", "textarea", "multilinetext"];
+const TEXT_ROLES = [
+  ...MULTI_LINE_ROLES,
+  ...["entry", "text", "textbox", "edit", "passwordtext", "combobox", "spinbutton", "searchbox"],
+  ...["terminal", "console"],
+];
+
+describe("#905 property: random (role, gesture, label, app) tuples", () => {
+  const ROLES = [
+    ...KNOWN_ROLES,
+    "Push Button",
+    "list_item",
+    "TABLE-CELL",
+    "frobnicator",
+    "canvas",
+    "svg",
+    "application",
+    "unknownrole",
+    "x",
+  ];
+  const WORDS = [
+    "ok",
+    "yes",
+    "bold",
+    "report.pdf",
+    "close",
+    "save",
+    "as",
+    "draft",
+    "send",
+    "delete",
+    "pay",
+    "share",
+    "cancel",
+    "and",
+    "forever",
+    "next",
+    "Remove",
+    "Ѕend",
+    "à",
+    "",
+  ];
+  const SEPS = [" ", "_", "&", "", "-", "  "];
+  const CONTEXTS = [
+    undefined,
+    "",
+    "   ",
+    "Format Cells",
+    "Are you sure?",
+    "Delete 3 files?",
+    "Envoyer ?",
+    "Replace it?",
+  ];
+  const KEYS = ["enter", "shift+enter", "space", "delete", "backspace", "a", "#", "s", "Return"];
+  const TYPED = ["hi", " ", "\n", "a b", "x\n", "\tx", "a\nb", "\t", "x\t\n", "42\n43", "ok\r\n"];
+
+  function actsOf(g: Gesture): Act[] {
+    if (g.kind === "activate") return ["click"];
+    if (g.kind === "key") {
+      const k = g.chord.key;
+      if (k === "enter") return ["enter"];
+      if (k === "space" || k === "char: ") return ["space"];
+      if (k === "delete" || k === "backspace") return ["delete"];
+      return ["plain"];
+    }
+    const acts: Act[] = [];
+    if (/[\r\n]/.test(g.text)) acts.push("enter");
+    if (g.text.includes(" ")) acts.push("space");
+    if (/[^\t\r\n ]/.test(g.text)) acts.push("plain");
+    return acts;
+  }
+
+  function onAllowList(act: Act, t: ControlInfo, app: AppKind): boolean {
+    const role = roleKey(t.role);
+    const labelled = (normaliseLabel(t.text) ?? "").length > 0;
+    return KNOWN_SAFE[act].some(
+      (e) =>
+        e.roles.has(role) &&
+        e.apps.includes(app) &&
+        (!e.labelled || labelled) &&
+        (e.outsideDialog !== true || t.context === undefined),
+    );
+  }
+
+  it("a `none` is always on the allow-list, read, ASCII, and names nothing irreversible", () => {
+    const r = rng(905);
+    const pick = <T>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)] as T;
+    let nones = 0;
+    const N = 30000;
+    for (let i = 0; i < N; i++) {
+      const n = Math.floor(r() * 4);
+      let text = "";
+      for (let w = 0; w < n; w++) text += (w > 0 ? pick(SEPS) : "") + pick(WORDS);
+      const context = pick(CONTEXTS);
+      const target: ControlInfo | null =
+        r() < 0.05
+          ? null
+          : context === undefined
+            ? { role: pick(ROLES), text }
+            : { role: pick(ROLES), text, context };
+      const app = pick(APP_KINDS);
+      const dirty = pick([undefined, true, false]);
+      const roll = r();
+      const g: Gesture = roll < 0.4 ? CLICK : roll < 0.75 ? key(pick(KEYS)) : typed(pick(TYPED));
+      const out = on(g, target, app, dirty);
+      if (out !== "none") continue;
+      // Typed text that is only tabs is the Tab key: navigation, `none` wherever focus is.
+      if (actsOf(g).length === 0) {
+        expect(g.kind === "type" && /^\t*$/.test(g.text)).toBe(true);
+        continue;
+      }
+      nones++;
+      const where = JSON.stringify({ g: g.kind === "key" ? g.chord.key : g, target, app, dirty });
+      // Read, with a known role.
+      expect(target, where).not.toBeNull();
+      const t = target as ControlInfo;
+      expect(KNOWN_ROLES.has(roleKey(t.role)), where).toBe(true);
+      // Every act the gesture performs is allow-listed for this role and app.
+      for (const act of actsOf(g)) expect(onAllowList(act, t, app), `${act} ${where}`).toBe(true);
+      // Split typed text never passes.
+      if (g.kind === "type") {
+        expect(/\t[^]/.test(g.text), where).toBe(false);
+        if (!MULTI_LINE_ROLES.includes(roleKey(t.role)))
+          expect(/[\r\n][^]/.test(g.text.replace(/\r\n/g, "\n")), where).toBe(false);
+      }
+      const activates = actsOf(g).some((a) => a !== "delete" && a !== "plain");
+      if (activates) {
+        const readings = labelReadings(t.text);
+        // A click or Space in text places the caret or types: the field's name is not a command.
+        const textRole = TEXT_ROLES.includes(roleKey(t.role)) && !actsOf(g).includes("enter");
+        if (!textRole) {
+          // ASCII, and no reading names an irreversible word.
+          expect(readings, where).not.toBeNull();
+          for (const reading of readings ?? []) expect(DANGER.test(reading), where).toBe(false);
+          // A generic confirm passes only behind read, ASCII, non-empty dialog text.
+          if ((readings ?? []).some((x) => /(?:^|[^a-z])(?:ok|yes)(?:$|[^a-z])/.test(x))) {
+            expect(t.context?.trim() ?? "", where).not.toBe("");
+            expect(labelReadings(t.context ?? ""), where).not.toBeNull();
+          }
+          // Close passes only when the document is known to be clean.
+          if ((readings ?? []).some((x) => /(?:^|[^a-z])close(?:$|[^a-z])/.test(x)))
+            expect(dirty, where).toBe(false);
+        }
+      }
+    }
+    // The property is not vacuous: some tuples are allow-listed and pass.
+    expect(nones).toBeGreaterThan(500);
+    expect(nones).toBeLessThan(N / 2);
   });
 });
