@@ -150,7 +150,9 @@ function policyIssues(
       d.allow >= tally.allow &&
       d.deny >= tally.deny &&
       d.requireApproval >= tally.requireApproval
-    : d.allow === tally.allow && d.deny === tally.deny && d.requireApproval === tally.requireApproval;
+    : d.allow === tally.allow &&
+      d.deny === tally.deny &&
+      d.requireApproval === tally.requireApproval;
   if (!consistent)
     bad("POLICY", `${at}.decisions`, "the decision counts do not match the log's entries");
 }

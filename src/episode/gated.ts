@@ -181,10 +181,7 @@ export async function runGatedTrialWithEpisode(
     } = capture.harness as EpisodeCapture["harness"] & { readonly policy?: unknown };
     const policy = policyRecord();
     // A guard ran exactly when there is a record: the flag follows it, never the caller.
-    const flags =
-      policy === undefined
-        ? declaredFlags
-        : { ...declaredFlags, policy: true };
+    const flags = policy === undefined ? declaredFlags : { ...declaredFlags, policy: true };
     return capture.store.record(
       {
         outcome: draft.outcome,
