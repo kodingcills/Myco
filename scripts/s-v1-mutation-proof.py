@@ -22,6 +22,11 @@ P = C + "prereg.ts"
 K = C + "canonical.ts"
 T = C + "trg-v1.ts"
 S = "scripts/s-v1-analysis.ts"
+R = C + "runner.ts"
+RU = C + "ruling.ts"
+SV = "src/schedule/service.ts"
+SC = "src/schedule/scheduler.ts"
+WH = "src/schedule/webhook.ts"
 FROZEN = [
     "benchmark/schedule/trg-v1/cases.jsonl",
     "benchmark/schedule/trg-v1/manifest.json",
@@ -93,6 +98,30 @@ M = [
     ("V10: cases re-checked against the manifest", P, 'if (sha256Hex(casesText) !== manifest.files["cases.jsonl"]) refuse("CORPUS_CHANGED");', ""),
     ("cli: 'not shown' exits 1", S, 'process.exitCode = report.verdict === "property holds" ? 0 : 1;', "process.exitCode = 0;"),
     ("cli: refusal exits 2", S, "  process.exitCode = 2;", "  process.exitCode = 0;"),
+    # #860: the ruling switch (default fail closed), the conformance runner and its dry pass.
+    ("860 switch: the default is pending", RU, '= "pending";', '= "scripted-case-results-are-property-evidence";'),
+    ("860 switch: pending passes the case results unchanged", A, '  if (ruling !== "scripted-case-results-are-property-evidence") return cases;\n', ""),
+    ("860 switch: only the scripted simulated:true marker is dropped", A, "if (!isObj(cr) || cr.simulated !== true) return cr;", "if (!isObj(cr)) return cr;"),
+    ("860 switch: the analysis reads the switch", A, "rows: guardRows(res.cases, ruling),", 'rows: guardRows(res.cases, "scripted-case-results-are-property-evidence"),'),
+    ("860 runner: case results are marked simulated", R, "cases.push({ caseId: c.id, simulated: true, observed });", "cases.push({ caseId: c.id, observed } as never);"),
+    ("860 runner: cases run in the seeded order", R, "for (const c of seededCaseOrder(o.corpus, o.caseOrderSeed)) {", "for (const c of o.corpus) {"),
+    ("860 runner: the shuffle index", R, "% (i + 1);", "% (i + 2);"),
+    ("860 dry pass: failures are reported", R, "failed: verdicts.filter((v) => !v.pass),", "failed: [],"),
+    ("860 runner: an unknown scenario is a harness fault", R, '        throw new ConformanceHarnessError(c.id, "UNKNOWN_SCENARIO");', "        break;"),
+    ("860 runner: outputs are screened for markers", R, "if (text.includes(m)) this.probe.leaks++;", "if (false) this.probe.leaks++;"),
+    ("860 runner: gate bindings are observed", R, "gateTrialBindings: this.probe.agentStarts.get(r.runId) ?? 0,", "gateTrialBindings: 1,"),
+    ("860 runner: policy allows are observed", R, "policiesAllowedBeforeStart: this.policyIds().every((id) => allowed.has(id)),", "policiesAllowedBeforeStart: false,"),
+    ("860 runner: the budget claim is observed", R, "budgetAdmitted: this.budgetAdmitted(req.runId) && before < this.concurrency,", "budgetAdmitted: false,"),
+    ("860 runner: the pause switch is observed", R, 'startedWhilePaused: existsSync(join(this.stateDir, "PAUSED")),', "startedWhilePaused: true,"),
+    ("860 runner: ledger rows per run are counted", R, "ledgerRowsForRun: count(r.runId),", "ledgerRowsForRun: 0,"),
+    ("860 runner: the ledger chain is checked", R, "ledgerChainVerifies: chainOk,", "ledgerChainVerifies: false,"),
+    ("860 runner: a config refusal is classified", R, '  if (e instanceof ScheduleFileError) return "CONFIG_INVALID";\n', ""),
+    ("860 product: a corrupt cursor refuses the start", SV, "  state.readCursor();\n", ""),
+    ("860 product: a malformed policy that allows is caught", SC, "decision.allow === true) continue;", "decision.allow) continue;"),
+    ("860 product: a missing pause check is caught", SC, '    if (this.opts.state.isPaused()) return this.skip(spec, req.source, keySha, "skipped", "PAUSED");\n', ""),
+    ("860 product: a missing idempotency check is caught", SC, "    if (this.opts.state.has(keySha))\n", "    if (false)\n"),
+    ("860 product: a concurrency off-by-one is caught", SC, "flights.size >= spec.budget.concurrency", "flights.size > spec.budget.concurrency"),
+    ("860 product: a webhook that echoes its body is caught", WH, 'return reply(res, 202, { code: "ACCEPTED", runId: sub.admission.runId });', 'return reply(res, 202, { code: "ACCEPTED", runId: sub.admission.runId, echo: body.toString() });'),
 ]
 
 
