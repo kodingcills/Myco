@@ -14,12 +14,19 @@ import { describe, expect, it } from "vitest";
 import { scriptedDocument } from "../../src/benchmark/r1-dryrun.ts";
 import { mcpConfigJson } from "../../src/integrity/launch.ts";
 import {
+  AUTH_TEXT,
+  BILLING_TEXT,
+  CLEAN_RESULT_AUTH_TEXT,
+  CLEAN_RESULT_BILLING_TEXT,
   classOfStatus,
   classOfText,
   claudeDriver,
   interpretResult,
   parseClaim,
+  RATE_LIMIT_TEXT,
   type SpawnFn,
+  USAGE_LIMIT_TEXT,
+  vocabularyForms,
 } from "../../src/pilot/claude-transport.ts";
 import {
   ACTUATOR_GRANTS,
@@ -34,12 +41,18 @@ import { HarnessFault, runPilot } from "../../src/pilot/runner.ts";
 import {
   CLEAN_RESULT_FAULT_PHRASES,
   CLEAN_RESULT_TASK_DATA,
+  CONFUSABLE_BROAD_FAULTS,
+  CONFUSABLE_CLAIM_LINES,
+  CONFUSABLE_FAULT_PHRASES,
   config,
   FAULT_WORDING,
   FOLDED_CLAIM_LINES,
+  FOLDED_TASK_TEXT,
+  fullwidth,
   FOLDED_USAGE_PHRASES,
   NBSP,
   NON_CLAIM_LINES,
+  OTHER_SCRIPT_PROSE,
   PUBLISHED,
   ROOT,
   SOURCES,
@@ -670,6 +683,144 @@ describe("headless Claude Code transport (fake spawn)", () => {
     expect(faultOf(() => interpretResult(mapped({ error: "rate_limit" }), "", 1))).toBe(
       "rate-limit",
     );
+  });
+
+  // #648 (F-D from #607): NFKC and look-alike letters are folded before every vocabulary.
+  const ALL_VOCABULARIES = [
+    AUTH_TEXT,
+    BILLING_TEXT,
+    USAGE_LIMIT_TEXT,
+    RATE_LIMIT_TEXT,
+    CLEAN_RESULT_AUTH_TEXT,
+    CLEAN_RESULT_BILLING_TEXT,
+  ];
+  const rawMatch = (t: string) => ALL_VOCABULARIES.some((v) => v.test(t));
+
+  it("#648: quota, billing and auth wording with a look-alike letter or in fullwidth forms is classified as its ASCII spelling on every path; a claim line is never reclassified", () => {
+    for (const [name, t, cls] of CONFUSABLE_FAULT_PHRASES) {
+      // The probe is meaningful: no vocabulary matches the raw text.
+      expect([name, rawMatch(t)]).toEqual([name, false]);
+      const probe = (stdout: string, stderr: string, code: number) =>
+        faultOf(() => interpretResult(stdout, stderr, code));
+      expect([
+        name,
+        classOfText(t),
+        probe("", t, 1), // stderr, no result
+        probe(t, "", 1), // plain stdout
+        probe(t, "", 0), // plain stdout, exit 0
+        probe(result(t, { is_error: true }), "", 1), // error result
+        probe(result("API Error", { is_error: true, errors: [t] }), "", 1), // errors[]
+        probe(JSON.stringify({ api_error_status: 400 }), t, 1), // unmapped structured (B2)
+        probe(result(t), "", 0), // clean claimless result
+        probe(result("Edited."), t, 0), // clean claimless result, stderr
+      ]).toEqual([name, cls, ...Array(8).fill(cls)]);
+      // A claim line keeps the agent's outcome, whatever the text and stderr say.
+      expect([name, interpretResult(result(`${t}\nDONE`), t, 0).claim]).toEqual([name, "done"]);
+      expect([name, interpretResult(result(`${t}\nNOT DONE`), t, 0).claim]).toEqual([
+        name,
+        "not-done",
+      ]);
+    }
+    // A mapped structured limit is refined to usage-limit by folded quota wording.
+    for (const [name, t, cls] of CONFUSABLE_FAULT_PHRASES)
+      if (cls === "usage-limit")
+        expect([
+          name,
+          faultOf(() => interpretResult(JSON.stringify({ error: "rate_limit" }), t, 1)),
+        ]).toEqual([name, "usage-limit"]);
+  });
+
+  it("#648: broad-vocabulary wording in folded forms is classified on a run that did not complete normally, never on a clean result", () => {
+    for (const [name, t, cls] of CONFUSABLE_BROAD_FAULTS) {
+      expect([name, rawMatch(t)]).toEqual([name, false]);
+      expect([
+        name,
+        classOfText(t),
+        faultOf(() => interpretResult("", t, 1)),
+        faultOf(() => interpretResult(result(t, { is_error: true }), "", 1)),
+        faultOf(() => interpretResult(result(t), "", 0)),
+        faultOf(() => interpretResult(result("Edited."), t, 0)),
+      ]).toEqual([name, cls, cls, cls, "none", "none"]);
+    }
+  });
+
+  it("#648 negatives: other-script and fullwidth task text stays the agent's outcome; a look-alike or fullwidth claim line is not a claim", () => {
+    // Other-script prose names nothing once folded, even on a failed run.
+    for (const t of OTHER_SCRIPT_PROSE) {
+      expect([t, classOfText(t)]).toEqual([t, null]);
+      expect([t, faultOf(() => interpretResult(t, "", 1))]).toEqual([t, "transport-error"]);
+    }
+    for (const t of FOLDED_TASK_TEXT) {
+      expect([t, interpretResult(result(t), t, 0).claim]).toEqual([t, "no-claim"]);
+      expect([t, interpretResult(result(`${t}\nDONE`), t, 0).claim]).toEqual([t, "done"]);
+    }
+    for (const line of CONFUSABLE_CLAIM_LINES) {
+      expect([line, parseClaim(`Edited.\n${line}`)]).toEqual([line, "no-claim"]);
+      expect([line, interpretResult(result(`Edited.\n${line}`), "", 0).claim]).toEqual([
+        line,
+        "no-claim",
+      ]);
+      // Not a claim line, so quota, billing or auth wording (folded or not) still stops.
+      for (const [name, t, cls] of CONFUSABLE_FAULT_PHRASES)
+        expect([
+          line,
+          name,
+          faultOf(() => interpretResult(result(`${t}\n${line}`), "", 0)),
+        ]).toEqual([line, name, cls]);
+    }
+  });
+
+  it("#648: the fold is NFKC plus the look-alike map, then the spacing forms; it never adds a match the ASCII rendering lacks", () => {
+    const cyr = (s: string) =>
+      s.replace(/[aceiop]/g, (c) =>
+        String.fromCharCode({ a: 0x430, c: 0x441, e: 0x435, i: 0x456, o: 0x43e, p: 0x440 }[c] ?? 0),
+      );
+    for (const ascii of ["usage limit", "credit balance is too low", "please run /login"]) {
+      expect(vocabularyForms(cyr(ascii))).toEqual([ascii, ascii]);
+      expect(vocabularyForms(fullwidth(ascii))).toEqual([ascii, ascii]);
+    }
+    // Spacing still folds after the letters: fullwidth with a ZWSP inside a word.
+    expect(vocabularyForms(`us${ZWSP}${fullwidth("age limit")}`)).toEqual([
+      "usage limit",
+      "us age limit",
+    ]);
+  });
+
+  // #657 item 1 (R3-F1 from #607's final verdict): errors[] on a success result is errored.
+  it("#657: a success result (is_error false, exit 0) that reports errors[] is an error result: classified by its errors, never the agent's outcome", () => {
+    const withErrors = (text: string, errors: unknown) => result(text, { errors });
+    for (const [t, cls] of FAULT_WORDING)
+      expect([t, faultOf(() => interpretResult(withErrors("Edited.", [t]), "", 0))]).toEqual([
+        t,
+        cls,
+      ]);
+    // The verdict's exact shape: billing or usage wording only in errors[], no claim line.
+    for (const [t, cls] of [
+      ["Credit balance is too low", "billing"],
+      ["usage limit reached", "usage-limit"],
+      ["quota exceeded", "billing"],
+      ["401 Unauthorized", "auth"],
+    ] as const)
+      expect([t, faultOf(() => interpretResult(withErrors("", [t]), "", 0))]).toEqual([t, cls]);
+    // Folded wording in errors[] (#648 and #657 together).
+    for (const [name, t, cls] of CONFUSABLE_FAULT_PHRASES)
+      expect([name, faultOf(() => interpretResult(withErrors("", [t]), "", 0))]).toEqual([
+        name,
+        cls,
+      ]);
+    // Errors the classifier cannot name: error-result (re-run in place), even with a claim line.
+    for (const errors of [["something odd"], [{ code: 1 }], "a string", { a: 1 }, [""], 0, false])
+      for (const text of ["Edited.", "Edited.\nDONE", "Edited.\nNOT DONE"])
+        expect([
+          errors,
+          text,
+          faultOf(() => interpretResult(withErrors(text, errors), "", 0)),
+        ]).toEqual([errors, text, "error-result"]);
+    // No errors reported: the agent's outcome, as before.
+    for (const errors of [[], null, undefined]) {
+      expect(interpretResult(withErrors("Edited.\nDONE", errors), "", 0).claim).toBe("done");
+      expect(interpretResult(withErrors("Edited.", errors), "", 0).claim).toBe("no-claim");
+    }
   });
 
   // #607 round 3, L1: the narrow billing and auth phrases stop a claimless clean result.

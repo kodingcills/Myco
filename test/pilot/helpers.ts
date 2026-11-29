@@ -160,6 +160,96 @@ export const NON_CLAIM_LINES = [
   "N0T DONE",
 ] as const;
 
+/** `s` in fullwidth forms: ASCII U+0021-U+007E to U+FF01-U+FF5E, a space to U+3000. */
+export const fullwidth = (s: string) =>
+  [...s]
+    .map((c) => {
+      const code = c.charCodeAt(0);
+      if (c === " ") return ch(0x3000);
+      return code >= 0x21 && code <= 0x7e ? ch(code + 0xfee0) : c;
+    })
+    .join("");
+
+/**
+ * Quota, billing and auth wording spelled with a look-alike letter of another script or in
+ * compatibility (fullwidth, ligature) forms (#648, F-D from #607), each with the class its
+ * ASCII spelling names. Spelled by code point, so no look-alike sits in the source. None
+ * matches any vocabulary on its raw text (pinned by a test); each matches once folded. Every
+ * phrase is also one the claimless clean-result exception covers (the usage quota or the
+ * narrow L1 sets), so it stops on every shape.
+ */
+export const CONFUSABLE_FAULT_PHRASES: readonly (readonly [string, string, string])[] = [
+  ["Cyrillic i U+0456 in limit (#648)", `You've hit your l${ch(0x0456)}mit`, "usage-limit"],
+  ["Cyrillic e U+0435 in Credit (#648)", `Cr${ch(0x0435)}dit balance is too low`, "billing"],
+  ["fullwidth usage limit (#648)", fullwidth("usage limit"), "usage-limit"],
+  ["fullwidth 5-hour limit reached", fullwidth("5-hour limit reached"), "usage-limit"],
+  ["Cyrillic a U+0430 in extra", `You're out of extr${ch(0x0430)} usage`, "billing"],
+  ["Cyrillic o U+043E in Not", `N${ch(0x043e)}t logged in`, "auth"],
+  [
+    "Greek capital Omicron U+039F and Cyrillic o in OAuth token",
+    `${ch(0x039f)}Auth t${ch(0x043e)}ken has expired`,
+    "auth",
+  ],
+  ["fullwidth solidus U+FF0F in /login", `Please run ${ch(0xff0f)}login`, "auth"],
+  [
+    "Cyrillic capitals I U+0406 and A U+0410 in Invalid API key",
+    `${ch(0x0406)}nvalid ${ch(0x0410)}PI key`,
+    "auth",
+  ],
+  ["Armenian u U+057D in usage", `You're out of extra ${ch(0x057d)}sage`, "billing"],
+  ["dotless i U+0131 in limit", `Weekly l${ch(0x0131)}mit reached`, "usage-limit"],
+  [
+    "Cyrillic e, a fullwidth apostrophe and NBSP together",
+    `You${ch(0xff07)}ve${ch(0x00a0)}hit your usag${ch(0x0435)} limit`,
+    "usage-limit",
+  ],
+  ["ZWSP and Cyrillic i in Opus limit", `Op${ch(0x200b)}us l${ch(0x0456)}mit`, "usage-limit"],
+];
+
+/**
+ * Broad-vocabulary wording in folded forms (#648), classified only on a run that did not
+ * complete normally (the broad vocabulary never touches a clean result). Each misses the
+ * vocabulary on its raw text.
+ */
+export const CONFUSABLE_BROAD_FAULTS: readonly (readonly [string, string, string])[] = [
+  ["ffi ligature U+FB03 in insufficient", `insu${ch(0xfb03)}cient credits`, "billing"],
+  ["fullwidth quota", `${fullwidth("quota")} exceeded`, "billing"],
+  ["fullwidth 401", `HTTP ${fullwidth("401")}`, "auth"],
+  ["Cyrillic o in Too many requests", `T${ch(0x043e)}${ch(0x043e)} many requests`, "rate-limit"],
+  ["fullwidth rate limit", fullwidth("rate limit"), "rate-limit"],
+];
+
+/**
+ * Last lines that are a claim only once letter-folded: a look-alike or fullwidth `DONE` /
+ * `NOT DONE` (#648). The claim parser does not letter-fold, so each stays `no-claim`, and a
+ * claimless result with quota, billing or auth wording still stops (fail closed).
+ */
+export const CONFUSABLE_CLAIM_LINES = [
+  `D${ch(0x041e)}NE`, // Cyrillic capital O
+  `N${ch(0x039f)}T DONE`, // Greek capital Omicron
+  fullwidth("DONE"),
+  fullwidth("NOT DONE"),
+  `DON${ch(0x0415)}`, // Cyrillic capital E
+] as const;
+
+/**
+ * Ordinary agent text in other scripts or in fullwidth forms that names no fault once folded
+ * (#648): always the agent's outcome on a clean result, with or without a claim line.
+ */
+export const OTHER_SCRIPT_PROSE = [
+  // Russian: "Done, the limit was not reached; the table is updated."
+  "Готово, лимит не достигнут; таблица обновлена.",
+  // Greek: "The quota column was updated."
+  "Η στήλη ποσοστού ενημερώθηκε.",
+] as const;
+export const FOLDED_TASK_TEXT = [
+  ...OTHER_SCRIPT_PROSE,
+  // Fullwidth task data that the broad vocabulary matches once folded: only ever applied to a
+  // run that did not complete normally, never to a clean result.
+  fullwidth("qty 429; HTTP 401; billing address updated"),
+  `${fullwidth("credential")} field cleared; ${ch(0x0456)}tem 403 fixed`,
+] as const;
+
 /** Thin space (U+2009). */
 export const THIN_SPACE = ch(0x2009);
 
