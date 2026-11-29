@@ -23,6 +23,7 @@
  */
 import { readFileSync } from "node:fs";
 import type { BaselineRow } from "../src/baseline/index.ts";
+import { isEntryPoint } from "./entry-point.ts";
 
 export interface FalseSuccessAudit {
   rows: number;
@@ -78,7 +79,7 @@ export function auditFalseSuccess(
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isEntryPoint(import.meta.url)) {
   const path = process.argv[2];
   if (!path) throw new Error("usage: audit-false-success.ts <accounting.json> [--json]");
   const ledger = (
