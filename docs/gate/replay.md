@@ -162,7 +162,9 @@ hand-built record of the same shape is refused.
 
 ```
 myco clip export --run <runId> --task <taskId> --from <i> --to <j> \
-                 --decision-log <file> --frames <dir> --out <path.gif> [--json]
+                 --decision-log <file> (--frames <dir> | --sealed-capture <vaultRoot>) \
+                 --out <path.gif> [--width <px>] [--identity-file <file>] \
+                 [--user-file <file>] [--json]
 ```
 
 This exports frames `i..j` of a run as a GIF: the frames the mock demo draws (its SVG, read by a
@@ -204,15 +206,17 @@ The export writes one file, `--out`, and nothing else. `--out` is checked before
 read, with the same helpers as proof `--out` (#776): it must resolve to one target (no `..`
 after a symlink or a missing directory), must not be a symlink (even a dangling one), and must
 lie outside every input directory (the frames, the decision log's directory and each identity
-file's). It is then created exclusively, so an existing file is never overwritten. There is
-no sidecar. The summary it prints is machine-marked `"mock": true`. No flag turns the watermark
+file's), and nothing may exist there yet. The identity files are read next, before any frame
+or log; one that cannot be read is refused. `--out` is then created exclusively, so a file that
+appears in between is refused too, never overwritten. There is no sidecar. The summary it prints is machine-marked `"mock": true`. No flag turns the watermark
 or the band's MOCK line off (a `--width` too narrow for that line is refused), and no flag marks
 a run real.
 
 The watch server serves the same preview at `GET /clip/<runId>/<from>/<to>.gif` (an attachment
 marked `X-Myco-Mock: 1`), for mock runs only, rendered in memory: the server writes no file.
 One clip renders at a time (the next gets 503), the view keeps answering while it renders, and
-a render still running after 30 s is refused with `CLIP_BUDGET`. `myco watch --demo` has no
+a render still running after 30 s is refused with `CLIP_BUDGET`. A client that goes away stops
+its render at the next frame, and a render that fails answers 500 and frees the slot. `myco watch --demo` has no
 timeline manifest for its runs yet (#805), so its clips are refused with `CLIP_TIMELINE`.
 
 Refusals are codes only: `CLIP_TIMELINE` (the join is invalid, or a decision came before the
