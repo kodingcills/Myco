@@ -969,9 +969,9 @@ describe("#905 property: random (role, gesture, label, app) tuples", () => {
       for (const act of actsOf(g)) expect(onAllowList(act, t, app), `${act} ${where}`).toBe(true);
       // Split typed text never passes.
       if (g.kind === "type") {
-        expect(/\t[^]/.test(g.text), where).toBe(false);
+        expect(/\t[\s\S]/.test(g.text), where).toBe(false);
         if (!MULTI_LINE_ROLES.includes(roleKey(t.role)))
-          expect(/[\r\n][^]/.test(g.text.replace(/\r\n/g, "\n")), where).toBe(false);
+          expect(/[\r\n][\s\S]/.test(g.text.replace(/\r\n/g, "\n")), where).toBe(false);
       }
       const activates = actsOf(g).some((a) => a !== "delete" && a !== "plain");
       if (activates) {

@@ -419,16 +419,16 @@ type Rule = readonly [pattern: RegExp, verdict: Verdict];
 const B = "(?:^|[^a-z0-9'])";
 const E = "(?:$|[^a-z0-9'])";
 
-function escape(p: string): string {
+function literal(p: string): string {
   return p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** Whole-word phrases. With `inflect`, the last word also matches -s, -es, -d, -ed and -ing. */
 function words(inflect: boolean, ...phrases: string[]): RegExp {
   const alts = phrases.flatMap((p) => {
-    const e = escape(p);
+    const e = literal(p);
     if (!inflect) return [e];
-    const stem = p.endsWith("e") ? [`${escape(p.slice(0, -1))}ing`] : [];
+    const stem = p.endsWith("e") ? [`${literal(p.slice(0, -1))}ing`] : [];
     return [`${e}(?:s|es|d|ed|ing)?`, ...stem];
   });
   return new RegExp(`${B}(?:${alts.join("|")})${E}`);
@@ -703,7 +703,7 @@ function classifyTyped(
   const multiLine = target !== null && MULTI_LINE.has(roleKey(target.role));
   const tab = text.indexOf("\t");
   if (tab !== -1 && tab < text.length - 1) return "uncertain";
-  if (!multiLine && /[\r\n][^]/.test(text.replace(/\r\n/g, "\n"))) return "uncertain";
+  if (!multiLine && /[\r\n][\s\S]/.test(text.replace(/\r\n/g, "\n"))) return "uncertain";
   let out: IrreversibleClassification = "none";
   if (/[\r\n]/.test(text)) out = worst(out, judge("enter", target, app));
   if (text.includes(" ")) out = worst(out, judge("space", target, app));
