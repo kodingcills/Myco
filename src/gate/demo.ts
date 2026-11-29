@@ -183,6 +183,18 @@ function sizeOf(path: string): number {
   }
 }
 
+/**
+ * What a file gained past `offset`, or nothing when it cannot be read: a gate whose log write
+ * failed answered `AUDIT_FAILED` and logged no line, so its trial gains none either.
+ */
+function appendedSince(path: string, offset: number): string {
+  try {
+    return readFileSync(path).subarray(offset).toString("utf8");
+  } catch {
+    return "";
+  }
+}
+
 /** The fake agent: drive the mock app through the task, then report what the UI said. */
 async function fakeAgentRun(
   taskId: string,
@@ -353,7 +365,7 @@ export async function runMockDemo(
       { taskId: scenario.taskId, runId: scenario.runId },
       { ...named, claim: agentClaim, ...scenario.tamper },
     );
-    trialOf(scenario).addLines(readFileSync(auditLog).subarray(offset).toString("utf8"));
+    trialOf(scenario).addLines(appendedSince(auditLog, offset));
     for (const name of toolNames) tools.add(name);
     rows.push({
       scenario: scenario.name,
