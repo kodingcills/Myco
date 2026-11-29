@@ -757,6 +757,11 @@ substitution attempt (the df-s02 agent names df-s01's passing run) gives
 expected. Every row is labelled `mock`; none
 of it is evidence.
 
+All four gates append to one shared `<out>/gate-decisions.jsonl`. The demo also keeps, in
+memory, one decision log per bound trial: the exact lines that trial's own gate wrote. It
+keeps one timeline per trial as well, for the replay join ([replay.md](replay.md#the-mock-demo)).
+Both appear in the report (`trials`, provenance `mock`).
+
 ## Multi-step Calc (TIF-270)
 
 Plan row M2-07, scorecard R6: several Calc edits with a checkpoint after each, and one

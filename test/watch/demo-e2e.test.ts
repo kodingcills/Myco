@@ -4,9 +4,11 @@
  * log line for line, frames stream for every run, and once the demo is done the view
  * changes no file.
  */
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { request } from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
+import type { DemoReport } from "../../src/gate/demo.ts";
 import { startWatchDemo, type WatchDemo } from "../../src/watch/demo.ts";
 import type { WatchState } from "../../src/watch/server.ts";
 import { raw, tempDir, treeSnapshot } from "./helpers.ts";
@@ -123,6 +125,21 @@ describe.each(["todo-items", "calc-multi-step"] as const)("watch demo %s end to 
       expect(frame.status).toBe(200);
       expect(frame.headers["content-type"]).toBe("image/svg+xml");
       expect(frame.body.toString()).toContain("mock");
+    }
+    // Replay B1: the todo demo's in-memory timeline has one record per frame the view
+    // serves, and each record hashes exactly the bytes served for that frame.
+    if (family === "todo-items") {
+      const { trials } = report as DemoReport;
+      expect(trials.map((t) => t.runId).sort()).toEqual(final.runs.map((r) => r.runId).sort());
+      for (const t of trials) {
+        expect(t.timeline.length, t.runId).toBe(
+          final.runs.find((r) => r.runId === t.runId)?.frames,
+        );
+        for (const record of t.timeline) {
+          const served = await raw(demo.server.port, `/frames/${t.runId}/${record.frame}`);
+          expect(createHash("sha256").update(served.body).digest("hex")).toBe(record.frameSha256);
+        }
+      }
     }
     // Passive after the demo: serving and requests change nothing in the operator dir.
     const before = treeSnapshot(demo.outDir);
