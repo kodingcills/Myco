@@ -14,8 +14,10 @@
  * only: never pinned, never a jump target, and their verdict is not shown.
  *
  * MOCK watermark (§2.6): every frame of a run is overlaid with a diagonal `MOCK` and the band
- * `MOCK · NOT EVIDENCE` unless the server marks the run `mock: false`. A missing or unreadable
- * mark keeps the watermark: it is on by default and only a verified real run turns it off.
+ * `MOCK · NOT EVIDENCE`. It comes off only when both marks say real: the state names the run in
+ * `realRuns`, and that run's `/timeline` has arrived and says `mock: false`. Neither mark alone
+ * is enough. With no timeline for the shown run (still loading, aborted, a non-2xx answer, or
+ * just after a run switch) the watermark stays on, whatever the state says.
  */
 
 export const PAGE_HTML = `<!doctype html>
@@ -147,10 +149,12 @@ export const PAGE_JS = `"use strict";
   }
   function currentTimeline() { return timeline && timeline.runId === selected ? timeline : null; }
   function renderWatermark() {
-    // On unless the state names the run in realRuns and the timeline (when loaded) agrees.
+    // On unless the state names the run in realRuns AND this run's timeline has arrived and
+    // says mock: false. No timeline (still loading, aborted, an error, just after a run
+    // switch) keeps it on.
     var t = currentTimeline();
     var realRuns = Array.isArray(state.realRuns) ? state.realRuns : [];
-    var real = selected !== null && realRuns.indexOf(selected) >= 0 && (t === null || t.mock === false);
+    var real = selected !== null && realRuns.indexOf(selected) >= 0 && t !== null && t.mock === false;
     $("wm").className = real ? "wm off" : "wm";
     $("wmband").className = real ? "wmband off" : "wmband";
   }
