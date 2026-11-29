@@ -70,6 +70,9 @@ import {
   runPilot,
 } from "../../src/pilot/runner.ts";
 import { PUBLISHED, config as pilotCfg, ROOT, SOURCES, tmp } from "./helpers.ts";
+// #676 (Stage 0 as one command): its cases live in a helper module registered here, not in a
+// test file of their own, so src/pilot/runner.ts stays within ci-plan's related-test budget (#798).
+import "./ab-stage0-cases.ts";
 
 const LOADED = loadPrereg(ROOT);
 const BUNDLE = join(ROOT, "benchmark", "false-completion", "fc-v1");
