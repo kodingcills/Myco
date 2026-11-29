@@ -148,7 +148,7 @@ export function readDirNoFollow(path: string, opts: NoFollowDirOptions): NoFollo
     const dir = opendirSync(FD_DIR ? `${FD_DIR}/${fd}` : path);
     try {
       for (let e = dir.readSync(); e !== null; e = dir.readSync()) {
-        if (e.name === "." || e.name === "..") continue;
+        // `.` and `..` never come back: libuv's readdir skips them (the "no . or .." test).
         if (names.length >= opts.maxEntries) return { ok: false, code: "too-many" };
         names.push(e.name);
       }
