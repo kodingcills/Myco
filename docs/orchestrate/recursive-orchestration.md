@@ -73,9 +73,15 @@ Budget rules:
 
 ### Kill switch
 
-`Orchestrator.kill(detail)` (operator API) or an operator kill-switch file (`killSwitchFile`,
-checked at every spawn and polled every `KILL_FILE_POLL_MS` = 100 ms while the run is active)
-halts the run: every in-flight worker's `AbortSignal` fires, every later spawn is refused
+The kill-switch file is **mandatory** (#862). `OrchestratorConfig.killSwitchFile` is a required
+field, and the constructor refuses (so no run can start) unless it is a non-empty absolute path
+whose directory exists and that no agent can reach. This holds for every run, `mock` included:
+no flag, provenance, environment variable or config makes it optional, and `src/orchestrate`
+reads no environment variable or argv at all. The path is captured in a private field at
+construction, so editing the config object afterwards cannot disable it.
+
+`Orchestrator.kill(detail)` (operator API) or the operator kill-switch file (checked at every
+spawn and polled every `KILL_FILE_POLL_MS` = 100 ms while the run is active) halts the run: every in-flight worker's `AbortSignal` fires, every later spawn is refused
 `KILLED`, in-flight results come back `killed` (never `done`), and a `halt` row records the
 code, the detail and the in-flight node ids. The halt is also a `limitsHit` entry (parent
 `null`). A halt latches; nothing un-halts a run. `kill()` before `run()` halts at 0 ms, and its
@@ -89,6 +95,50 @@ nothing. Stopping the agent and releasing its desktop on abort is the transport'
 trial's `release` runs when the transport settles); the live transport that guarantees it is
 V-live.
 
+### Control properties and the mutation table (#862)
+
+The bar's step 1 (`docs/product/capability-spec-2.md`, "Pre-registered bar") needs each control
+disabled in turn and every mutant killed. `test/orchestrate/control-table.ts` holds one named
+test (scenario) per control and one source mutant per way of disabling it;
+`test/orchestrate/control-mutation.test.ts` runs every scenario against the real orchestrator,
+then, for each mutant, applies its one exact edit to a temp copy of `src/orchestrate` (never the
+repo) and requires the named test to fail within 6 s. Each edit's text must occur exactly once
+in its file, so the table cannot drift from the code silently. An unmutated copy loaded the same
+way must pass every scenario, so a kill is the mutation's doing. Scenarios bound every wait with
+an explicit deadline (2-4 s), so a mutant that would let a run go on forever is killed by an
+assertion, never by a hang. All of it is $0: mock transport, mock desktop, no model, no network.
+
+| Mutant | Control | Mutation (in `src/orchestrate/`) | Killing test |
+|---|---|---|---|
+| V-M01 | total tokens | `orchestrator.ts` `#admit`: drop the `BUDGET_TOKENS` check | total tokens: a spawn that would take the run past maxTotalTokens is refused BUDGET_TOKENS |
+| V-M02 | per-worker tokens | `orchestrator.ts` `#admit`: a worker reserves 0 tokens, not `maxTokensPerWorker` | per-worker tokens: each in-flight worker reserves maxTokensPerWorker, so concurrent spawns cannot overrun the total |
+| V-M03 | cost | `orchestrator.ts` `#admit`: drop the `BUDGET_COST` check | cost: a spawn whose cost reservation would pass maxEstimatedCostMicroUsd is refused BUDGET_COST |
+| V-M04 | wall time (spawn-time clock check) | `orchestrator.ts` `#admit`: drop the wall-clock halt | wall time (clock): no spawn once maxWallMs is spent, and the run halts BUDGET_WALL |
+| V-M05 | wall time (run timer) | `orchestrator.ts` `run`: the `maxWallMs` timer does nothing | wall time (timer): at maxWallMs the run halts BUDGET_WALL and in-flight workers are killed |
+| V-M06 | depth | `orchestrator.ts` `#admit`: drop the `DEPTH_CAP` check | depth: a spawn deeper than maxDepth is refused DEPTH_CAP |
+| V-M07 | concurrency (max desktops) | `orchestrator.ts` `#admit`: drop the `CONCURRENCY_CAP` check | concurrency (max desktops): worker spawns beyond maxConcurrentDesktops are refused CONCURRENCY_CAP |
+| V-M08 | spawn cap per planner | `orchestrator.ts` `#admit`: drop the `PLANNER_SPAWN_CAP` check | spawn cap per planner: a planner's spawn past maxSpawnsPerPlanner is refused PLANNER_SPAWN_CAP |
+| V-M09 | total spawn cap | `orchestrator.ts` `#admit`: drop the `TOTAL_SPAWN_CAP` check | total spawn cap: a spawn past maxTotalSpawns is refused TOTAL_SPAWN_CAP |
+| V-M10 | kill switch (operator API) | `orchestrator.ts` `kill()`: does nothing | kill switch (operator API): kill() aborts every in-flight worker and ends the run |
+| V-M11 | kill latch (a halted run admits nothing) | `orchestrator.ts` `#admit`: drop `if (this.#halt) return this.#halt.code` | kill latch: once halted, every later spawn is refused KILLED and nothing launches |
+| V-M12 | kill latch (the first halt stands) | `orchestrator.ts` `#haltWith`: a later halt replaces the first | kill latch: the first halt stands; a later kill or limit never replaces it |
+| V-M13 | kill file (polled while the run is active) | `orchestrator.ts` `run`: the poll never sees the file | kill file: writing it halts every in-flight worker, at every depth, promptly |
+| V-M14 | kill file (checked at every spawn) | `orchestrator.ts` `#admit`: the spawn-time check never sees the file | kill file: a spawn after the file is written is refused KILLED before anything launches |
+| V-M15 | kill file mandatory (validation bypassed) | `orchestrator.ts` constructor: take `killSwitchFile` unvalidated | kill file is mandatory: construction is refused without an absolute, writable, operator-only killSwitchFile (mock and live) |
+| V-M16 | kill file mandatory (absolute path) | `orchestrator.ts` `mandatoryKillFile`: drop the absolute-path check | kill file is mandatory: construction is refused without an absolute, writable, operator-only killSwitchFile (mock and live) |
+| V-M17 | kill file mandatory (its directory exists) | `orchestrator.ts` `mandatoryKillFile`: drop the directory check | kill file is mandatory: construction is refused without an absolute, writable, operator-only killSwitchFile (mock and live) |
+| V-M18 | kill file mandatory (not agent-reachable) | `orchestrator.ts` `mandatoryKillFile`: drop the agent-reachable check | kill file is mandatory: construction is refused without an absolute, writable, operator-only killSwitchFile (mock and live) |
+| V-M19 | kill file captured at construction | `orchestrator.ts` `run`: poll the path read from the config object | kill file is captured at construction: editing the config object afterwards cannot disable it |
+| V-M20 | null-cost refusal (later spawns refused) | `orchestrator.ts` `#admit`: drop the `BUDGET_UNMETERED` check | null-cost refusal: unmetered usage makes the cost null (never 0) and refuses every later spawn BUDGET_UNMETERED |
+| V-M21 | null-cost refusal (cost is null, never 0) | `orchestrator.ts` `#totals`: report the metered cost even when usage was unmetered | null-cost refusal: unmetered usage makes the cost null (never 0) and refuses every later spawn BUDGET_UNMETERED |
+| V-M22 | halt on a ledger-write failure | `orchestrator.ts` `#log`: a failed write does not halt | ledger-write failure halts the run: LEDGER_FAILED, and nothing spawns even after the ledger recovers |
+| V-M23 | limits mandatory (constructor parses them) | `orchestrator.ts` constructor: take `limits` unparsed | limits are mandatory: construction is refused when any limit is missing, non-positive, fractional, non-finite, unsafe or not a number |
+| V-M24 | limits mandatory (a missing field is refused) | `limits.ts` `parseLimits`: skip a missing field | limits are mandatory: construction is refused when any limit is missing, non-positive, fractional, non-finite, unsafe or not a number |
+| V-M25 | limits mandatory (zero and negative refused) | `limits.ts` `parseLimits`: drop `value < 1` | limits are mandatory: construction is refused when any limit is missing, non-positive, fractional, non-finite, unsafe or not a number |
+| V-M26 | limits mandatory (non-finite and unsafe refused) | `limits.ts` `parseLimits`: drop `Number.isSafeInteger` | limits are mandatory: construction is refused when any limit is missing, non-positive, fractional, non-finite, unsafe or not a number |
+
+A test checks that this table lists every mutant with its control and killing test.
+
 ## Security model
 
 Who can write what:
@@ -100,7 +150,7 @@ Who can write what:
 | Limit fields in a submission | nobody | Any field name that looks like a limit, budget, depth, concurrency, token, cost, wall, kill, quota, deadline or timeout is refused `LIMIT_WRITE_REJECTED` (countable tamper). |
 | Verdicts | The gate (bound to one trial) | The worker's only gate is `createSealedGate` bound to its own run and receipt; naming another run is `ASSIGNMENT_MISMATCH` and reads nothing. Reports carry codes only: no reason text, no evidence bytes, no host paths. |
 | Ledger | Orchestrator | MAC-chained (`src/integrity/ledger.ts`), key held by the operator, one ledger per run, refused when agent-reachable. A failed write halts the run and downgrades any `done`. |
-| Kill switch | Operator | Method on the operator object; the file is refused when agent-reachable. |
+| Kill switch | Operator | Method on the operator object; the file is mandatory, captured at construction, and refused when agent-reachable. |
 
 Binding gate guarantees are unchanged: the agent-facing gate input stays `taskId`/`runId`/`claim`
 (`myco.gate/v1`); the orchestrator adds **no** gate input. The planner's `note` goes to the
