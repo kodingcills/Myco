@@ -5,6 +5,7 @@
  * checkpoint file or manifest ends non-verified, both for the checkpoint itself and for the
  * trial's final verdict. No VM, no model, no network.
  */
+import { createHmac } from "node:crypto";
 import {
   chmodSync,
   cpSync,
@@ -409,5 +410,87 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
     expect(codesOf(openCheckpointForTrial(vault, { runId: "run-b", receipt: a }, 1))).toContain(
       "receipt-mismatch",
     );
+  });
+
+  /**
+   * A validly signed checkpoint the stop marker did not record: sealed by the vault itself
+   * with the stop marker moved aside (a harness race, or a bug that skipped the stop check).
+   * Only the stop marker's list catches these.
+   */
+  it("a signed checkpoint sealed after the stop, or swapped in for a recorded one, is refused", async () => {
+    const stopPath = join(root, "run-a", "stop.json");
+    const aside = join(base, "stop.json.aside");
+    // Added: a third checkpoint, correct k, correct seal, MAC'd by the vault.
+    {
+      const receipt = checkpointedTrial("run-a");
+      renameSync(stopPath, aside);
+      expect(vault.checkpoint("run-a", { [STATE]: Buffer.from(RIGHT) }, ANCHOR0).k).toBe(3);
+      renameSync(aside, stopPath);
+      const integrity = vault.checkIntegrity("run-a", receipt);
+      expect(codesOf(integrity)).toEqual(["checkpoint-signature"]);
+      expect(JSON.stringify(integrity)).toMatch(
+        /checkpoint 3 was not recorded before the agent stopped/,
+      );
+      expect(codesOf(openCheckpointForTrial(vault, { runId: "run-a", receipt }, 3))).toEqual([
+        "checkpoint-signature",
+      ]);
+      expect((await finalGate("run-a", receipt)).verdict).toBe("uncertain");
+    }
+    // Swapped: checkpoint 2 removed and re-sealed (same k, other bytes) after the stop.
+    {
+      const receipt = checkpointedTrial("run-c");
+      const stopC = join(root, "run-c", "stop.json");
+      renameSync(stopC, aside);
+      rmSync(dirOf("run-c", 2), { recursive: true, force: true });
+      expect(vault.checkpoint("run-c", { [STATE]: Buffer.from(WRONG) }, ANCHOR0).k).toBe(2);
+      renameSync(aside, stopC);
+      const integrity = vault.checkIntegrity("run-c", receipt);
+      expect(codesOf(integrity)).toEqual(["checkpoint-signature"]);
+      expect(JSON.stringify(integrity)).toMatch(
+        /checkpoint 2 differs from the one recorded at the stop/,
+      );
+      expect(codesOf(openCheckpointForTrial(vault, { runId: "run-c", receipt }, 2))).toEqual([
+        "checkpoint-signature",
+      ]);
+      expect((await finalGate("run-c", receipt)).verdict).toBe("uncertain");
+    }
+  });
+
+  /**
+   * Every binding field of the manifest is checked, not only the MAC: a manifest re-MAC'd with
+   * the trial's own key (the strongest forger short of the harness) that names another run, k,
+   * seal or schema is refused, before and after the stop.
+   */
+  it("a correctly MAC'd manifest with any binding field changed is refused", () => {
+    const mac = (body: object) => createHmac("sha256", key).update(canonical(body)).digest("hex");
+    const fields: [string, unknown][] = [
+      ["runId", "run-other"],
+      ["k", 2],
+      ["sealDigest", "d".repeat(64)],
+      ["schema", "myco.checkpoint/0"],
+      ["files", null],
+      ["logBefore", null],
+    ];
+    for (const [field, value] of fields) {
+      rmSync(join(root, "run-a"), { recursive: true, force: true });
+      const receipt = seal("run-a");
+      vault.checkpoint("run-a", { [STATE]: Buffer.from(WRONG) }, ANCHOR0);
+      const p = join(dirOf("run-a", 1), "checkpoint.json");
+      const { mac: _old, ...body } = JSON.parse(readFileSync(p, "utf8"));
+      const forged = { ...body, [field]: value };
+      rewrite(p, `${canonical({ ...forged, mac: mac(forged) })}\n`);
+      // Before the stop (the mid-run open) and after it (the final integrity check).
+      expect(
+        codesOf(openCheckpointForTrial(vault, { runId: "run-a", receipt }, 1)),
+        field,
+      ).toContain("checkpoint-signature");
+      vault.markAgentStopped("run-a");
+      vault.capture("run-a", { [STATE]: Buffer.from(RIGHT) });
+      const integrity = vault.checkIntegrity("run-a", receipt);
+      expect(integrity.ok, field).toBe(false);
+      expect(JSON.stringify(integrity), field).toMatch(
+        /checkpoint 1 is not bound to this trial's seal/,
+      );
+    }
   });
 });

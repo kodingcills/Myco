@@ -126,6 +126,8 @@ async function trial(
     checkpoint?: ((guest: Guest) => Promise<CheckpointCopy>) | null;
     onDecision?: GatedTrialOptions["onDecision"];
     initial?: string;
+    /** Called when the harness asks for the final capture. */
+    onFinalCapture?: () => void;
   } = {},
 ): Promise<TrialRun> {
   const guest: Guest = { doc: opts.initial };
@@ -142,6 +144,7 @@ async function trial(
       await script(gate, guest);
     },
     async captureAfterStop(): Promise<Record<string, Uint8Array>> {
+      opts.onFinalCapture?.();
       return guest.doc === undefined ? {} : { [STATE]: Buffer.from(guest.doc) };
     },
     ...(checkpoint === null
@@ -707,23 +710,33 @@ describe("on: the done -> refuted -> retry -> verified story from sealed checkpo
       release = done;
     });
     let pending: Promise<GateResult> | undefined;
+    const order: string[] = [];
     const run = await trial(
       async (gate, guest) => {
         guest.doc = RIGHT;
-        pending = gate.check(S3);
+        pending = gate.check(S3).then((r) => {
+          order.push("call-settled");
+          return r;
+        });
         await new Promise((r) => setImmediate(r));
-        // The agent "stops" with the copy in flight; the copy completes only afterwards.
-        setImmediate(release);
+        // The agent "stops" with the copy in flight; the copy completes only 30 ms later.
+        setTimeout(release, 30);
       },
       {
         captureCheckpoints: { max: 4 },
         checkpoint: async (g) => {
           await blocked;
+          order.push("copy-done");
           return { kind: "copy", artifacts: { [STATE]: Buffer.from(g.doc as string) } };
         },
+        onFinalCapture: () => order.push("final-capture"),
       },
     );
     expectNoCheckpointAnswer((await pending) as GateResult);
+    // The harness waits for the copy in flight before the stop marker and the final capture:
+    // the transport is never asked for two copies at once.
+    expect(order.slice(0, 2)).toEqual(["copy-done", "final-capture"]);
+    expect(order).toContain("call-settled");
     expect(run.events.map((e) => e.case)).toEqual(["copy-failed"]);
     expect(existsSync(join(vaultRoot, RUN, "checkpoints"))).toBe(false);
     expect(decided(run).result.verdict).toBe("verified");
