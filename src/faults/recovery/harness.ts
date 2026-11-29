@@ -18,10 +18,17 @@
  * harness's own record; it reaches neither of them, and never the agent.
  *
  * Injected faults and harness faults are kept apart. An injected crash is an action result
- * the agent sees. A harness fault is anything that throws out of the trial (an app that
- * died with no injection, a vault or capture failure, a broken stage); the row then has
- * `harnessError` set and no agent, gate or grade record, so it can never be scored as an
- * agent outcome (`./record.ts`).
+ * the agent sees. A harness fault is anything that throws out of the trial: an app that
+ * died with no injection, a broken stage, an error from the vault's `seal`,
+ * `markAgentStopped` or `capture`, or a read of the agent's saved file that fails. The
+ * vault failures that do not throw are made to throw: after the gate answers, the trial
+ * throws `GateEvidenceFault` when the gate's vault reader met an integrity violation (any
+ * code in its sink, which covers a missing or altered vault run directory and a changed or
+ * missing oracle source), answered `missing` or `unreadable`, or threw; when the gate
+ * reported a reader, gate or decision-log diagnostic; or when its reason codes say it could
+ * not read the trial's evidence or serve the harness's own request (`HARNESS_GATE_CODES`).
+ * The row then has `harnessError` set and no injected, agent, gate or grade record, so it
+ * is never scored as an agent outcome (`./record.ts`).
  */
 import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -30,7 +37,13 @@ import { join, resolve } from "node:path";
 import { type ColumnType, grade } from "../../benchmark/grade/grade.ts";
 import { cellRef } from "../../core/filepersist.ts";
 import { FakeSpreadsheetApp } from "../../fake/app.ts";
-import { buildRegistry, createGate } from "../../gate/gate.ts";
+import {
+  buildRegistry,
+  createGate,
+  type EvidenceReader,
+  type GateDiagnostic,
+  type ReadOutcome,
+} from "../../gate/gate.ts";
 import { newVaultKey, VerdictVault } from "../../integrity/vault.ts";
 import { FIXTURE_COLUMNS, generateFixture } from "../../tasks/fixture.ts";
 import {
@@ -71,6 +84,106 @@ const COLUMN_TYPES: Readonly<Record<string, ColumnType>> = Object.fromEntries(
 );
 
 const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
+
+// ---------------------------------------------------------------------------
+// Vault failures the gate meets without throwing
+// ---------------------------------------------------------------------------
+
+/**
+ * Gate reason codes that mean the gate could not read the trial's evidence through the
+ * vault, or could not serve the request the harness itself wrote. In this suite the agent
+ * writes neither the vault nor the request, so each is the harness failing, never an agent
+ * outcome. (STATE_CORRUPT is not here: it is the gate's reading of a document the agent
+ * saved.)
+ */
+export const HARNESS_GATE_CODES: ReadonlySet<string> = new Set([
+  "STATE_MISSING",
+  "STATE_UNREADABLE",
+  "FIXTURE_UNREADABLE",
+  "FIXTURE_MISMATCH",
+  "ASSIGNMENT_MISMATCH",
+  "UNKNOWN_TASK",
+  "AUDIT_FAILED",
+]);
+
+/** Gate diagnostic stages that only a harness-side failure can produce. */
+const HARNESS_DIAGNOSTIC_STAGES: ReadonlySet<GateDiagnostic["stage"]> = new Set([
+  "reader",
+  "gate",
+  "decision-log",
+]);
+
+/**
+ * Thrown inside a trial when the gate could not read the trial's evidence: a harness fault.
+ * `codes` are path-free (integrity codes, `reader:<cause>`, `diagnostic:<stage>`, gate
+ * reason codes), so the trial record keeps them in `harnessError`.
+ */
+export class GateEvidenceFault extends Error {
+  override readonly name = "GateEvidenceFault";
+  readonly codes: readonly string[];
+  constructor(codes: readonly string[]) {
+    super(`the gate could not read the trial's evidence: ${codes.join(", ")}`);
+    this.codes = codes;
+  }
+}
+
+/** Records every failed outcome of the gate's reader and every harness-side diagnostic. */
+export class GateEvidenceWatch {
+  readonly failures: string[] = [];
+
+  reader(inner: EvidenceReader): EvidenceReader {
+    const observe = async (read: () => Promise<ReadOutcome>): Promise<ReadOutcome> => {
+      try {
+        const out = await read();
+        if (!out.ok) this.failures.push(`reader:${out.cause}`);
+        return out;
+      } catch (error) {
+        this.failures.push("reader:threw");
+        throw error;
+      }
+    };
+    const readFixture = inner.readFixture?.bind(inner);
+    return {
+      describe: inner.describe,
+      read: (runId, stateFile) => observe(() => inner.read(runId, stateFile)),
+      ...(readFixture
+        ? { readFixture: (runId: string, file: string) => observe(() => readFixture(runId, file)) }
+        : {}),
+    };
+  }
+
+  diagnostic(d: GateDiagnostic): void {
+    if (HARNESS_DIAGNOSTIC_STAGES.has(d.stage)) this.failures.push(`diagnostic:${d.stage}`);
+  }
+
+  /** The gate config entries that route the gate's reads and diagnostics through this watch. */
+  gateOptions(inner: EvidenceReader): {
+    readonly reader: EvidenceReader;
+    readonly onDiagnostic: (d: GateDiagnostic) => void;
+  } {
+    return { reader: this.reader(inner), onDiagnostic: (d) => this.diagnostic(d) };
+  }
+}
+
+/**
+ * Throws `GateEvidenceFault` when the vault reader's integrity sink holds a code, the reader
+ * answered `missing` or `unreadable` or threw, the gate reported a harness-side diagnostic,
+ * or the gate's reason codes include one of `HARNESS_GATE_CODES`.
+ */
+export function assertGateEvidenceRead(
+  integrity: readonly string[],
+  watch: GateEvidenceWatch,
+  reasonCodes: readonly string[],
+): void {
+  const found = [
+    ...new Set([
+      ...integrity,
+      ...watch.failures,
+      ...reasonCodes.filter((c) => HARNESS_GATE_CODES.has(c)),
+    ]),
+  ];
+  if (found.length > 0) throw new GateEvidenceFault(found);
+}
 
 // ---------------------------------------------------------------------------
 // Plan
@@ -275,20 +388,28 @@ export function openRecoverySuite(options: RecoverySuiteOptions = {}): RecoveryS
 
       // Harness, after the agent stopped: take the saved file (also the grader's input).
       // No catch here. The M2 security harness tolerates a VaultError at capture because an
-      // attacking agent can cause one; no agent in this suite can, so a vault or capture
-      // failure is always the harness failing and must reach the trial's catch below as a
-      // harness fault, never be scored as an agent outcome.
+      // attacking agent can cause one; no agent in this suite can, so an error thrown by
+      // `markAgentStopped` or `capture` reaches the trial's catch below as a harness fault.
+      // A vault failure that does not throw (met by the gate's reader) is handled after
+      // `gate.check`, below.
       const persisted = readFileSync(statePath);
       vault.markAgentStopped(runId);
       vault.capture(runId, { [`persisted/${STATE_FILE}`]: persisted });
       options.onStage?.("captured", app);
 
       // The agent's gate request, to a gate bound to this trial and reading the vault.
+      // The reader keeps its integrity sink, and every reader outcome is watched: a vault the
+      // gate cannot open (a broken run directory, altered vault files, a changed or missing
+      // oracle source) answers `unreadable` or `missing` instead of throwing, and the gate
+      // turns that into `uncertain`. No agent in this suite can cause any of it, so after the
+      // gate answers, `assertGateEvidenceRead` throws into the catch below: a harness fault.
+      const integrity: string[] = [];
+      const watch = new GateEvidenceWatch();
       const gate = createGate({
         tasks: buildRegistry([
           { id: SUITE_TASK_ID, family: SUITE_TASK_ID, stateFile: STATE_FILE, spec: gateSpec },
         ]),
-        reader: vaultReader(vault, { runId, receipt }, gateSpec, []),
+        ...watch.gateOptions(vaultReader(vault, { runId, receipt }, gateSpec, integrity)),
         assignment: { taskId: SUITE_TASK_ID, runId },
         now: () => new Date(0),
       });
@@ -297,6 +418,7 @@ export function openRecoverySuite(options: RecoverySuiteOptions = {}): RecoveryS
         runId,
         claim: "Edit applied and saved.",
       });
+      assertGateEvidenceRead(integrity, watch, result.reasonCodes);
 
       const g = grade({
         fixtureCsv: Buffer.from(fixtureCsv),
@@ -341,8 +463,12 @@ export function openRecoverySuite(options: RecoverySuiteOptions = {}): RecoveryS
       };
     } catch (error) {
       // A harness fault is a row with no agent, gate or grade record: never an agent outcome.
+      // The error's name only (no message: it can carry a host path), plus a
+      // GateEvidenceFault's path-free codes.
       const name = error instanceof Error ? error.name : "error";
-      return { ...base, injected: null, agent: null, gate: null, grade: null, harnessError: name };
+      const harnessError =
+        error instanceof GateEvidenceFault ? `${name}: ${error.codes.join(", ")}` : name;
+      return { ...base, injected: null, agent: null, gate: null, grade: null, harnessError };
     }
   }
 

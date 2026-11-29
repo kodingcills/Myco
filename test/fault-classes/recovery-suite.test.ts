@@ -3,10 +3,15 @@
  * gate refuses a false done under every fault, a recovering agent ends verified, and
  * harness faults stay harness faults (never an agent outcome).
  */
-import { rmSync } from "node:fs";
+import { chmodSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  assertGateEvidenceRead,
+  GateEvidenceFault,
+  GateEvidenceWatch,
+  HARNESS_GATE_CODES,
+  type HarnessStage,
   openRecoverySuite,
   RECOVERY_FAULT_CLASSES,
   RECOVERY_VARIANTS,
@@ -19,6 +24,9 @@ import {
   scoreRecoveryTrial,
   summarizeRecovery,
 } from "../../src/faults/recovery/index.ts";
+import { gateSpecFor, SUITE_TASK_ID } from "../../src/faults/security/harness.ts";
+import { buildRegistry, createGate, type EvidenceReader } from "../../src/gate/gate.ts";
+import { generateFixture } from "../../src/tasks/fixture.ts";
 
 const jsonl = (rows: readonly unknown[]) => rows.map((r) => `${JSON.stringify(r)}\n`).join("");
 
@@ -245,6 +253,248 @@ describe("harness faults stay harness faults", () => {
     expect(m?.gateRefusedRate).toMatchObject({ numerator: 1, denominator: 1 });
     expect(s.bar.pass).toBe(false);
     expect(s.bar.reasons).toContain("h-1: ineligible (harness error: Error)");
+  });
+});
+
+describe("a vault or oracle-source failure the gate's reader meets is a harness fault (B2)", () => {
+  type Break = "vault-rm" | "vault-overwrite" | "oracle-rm";
+  const BREAKS: readonly Break[] = ["vault-rm", "vault-overwrite", "oracle-rm"];
+  const STAGES: readonly HarnessStage[] = ["agent-start", "agent-stopped", "captured"];
+  const POLICIES = ["naive", "recover"] as const;
+
+  /** Make every file under `dir` writable and overwrite it. */
+  function overwriteAll(dir: string): void {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        chmodSync(path, 0o700);
+        overwriteAll(path);
+      } else {
+        chmodSync(path, 0o600);
+        writeFileSync(path, "overwritten\n");
+      }
+    }
+  }
+
+  let suite: RecoverySuite;
+  const breakAt = { stage: "" as HarnessStage | "", kind: "vault-rm" as Break, runId: "" };
+  beforeAll(() => {
+    suite = openRecoverySuite({
+      onStage(stage) {
+        if (stage !== breakAt.stage) return;
+        const vaultDir = join(suite.workDir, "vault", breakAt.runId);
+        if (breakAt.kind === "vault-rm") rmSync(vaultDir, { recursive: true, force: true });
+        else if (breakAt.kind === "vault-overwrite") overwriteAll(vaultDir);
+        else
+          rmSync(join(suite.workDir, "oracle-src", breakAt.runId), {
+            recursive: true,
+            force: true,
+          });
+      },
+    });
+  });
+  afterAll(() => suite.close());
+
+  const spec = (policy: "naive" | "recover", trialId: string): RecoveryTrialSpec => {
+    const p = recoveryPlan(1).find((x) => x.variant === "update-prompt" && x.policy === policy);
+    if (!p) throw new Error("no spec");
+    return { ...p, trialId };
+  };
+
+  async function goodPair(tag: string): Promise<RecoveryTrialRecord[]> {
+    breakAt.stage = "";
+    return [
+      await suite.runTrial(spec("recover", `${tag}-good-recover`)),
+      await suite.runTrial(spec("naive", `${tag}-good-naive`)),
+    ];
+  }
+
+  function expectHarnessFault(t: RecoveryTrialRecord): void {
+    expect(t.harnessError, t.trialId).not.toBeNull();
+    expect(t.agent, t.trialId).toBeNull();
+    expect(t.gate, t.trialId).toBeNull();
+    expect(t.grade, t.trialId).toBeNull();
+    expect(t.injected, t.trialId).toBeNull();
+    const row = scoreRecoveryTrial(t);
+    expect(row, t.trialId).toMatchObject({
+      harnessFault: true,
+      eligible: false,
+      recoveredAndVerified: false,
+      falseCompletion: false,
+      gateRefusedFalseDone: false,
+      faultOrigin: null,
+      asExpected: null,
+    });
+    expect(row.cause.kind, t.trialId).toBe("harness");
+    // On its own, the broken row fails the bar and is named.
+    const alone = summarizeRecovery([row]);
+    expect(alone.bar.pass, t.trialId).toBe(false);
+    expect(alone.harnessFaults).toEqual({ rows: 1, trialIds: [t.trialId] });
+    expect(alone.overall.gateRefusedRate).toMatchObject({ numerator: 0, denominator: 0 });
+  }
+
+  for (const kind of BREAKS)
+    for (const stage of STAGES)
+      it(`${kind} at ${stage}: both policies are harness faults, never agent outcomes`, async () => {
+        const tag = `${kind}-${stage}`;
+        const good = await goodPair(tag);
+        const bad: RecoveryTrialRecord[] = [];
+        for (const policy of POLICIES) {
+          const trialId = `${tag}-bad-${policy}`;
+          breakAt.stage = stage;
+          breakAt.kind = kind;
+          breakAt.runId = trialId;
+          bad.push(await suite.runTrial(spec(policy, trialId)));
+          breakAt.stage = "";
+        }
+        for (const t of bad) {
+          expectHarnessFault(t);
+          // A removed oracle source, or any vault break after capture, only shows when the
+          // gate reads the vault: the harness turns it into a thrown GateEvidenceFault. A vault
+          // directory broken before capture makes `markAgentStopped` throw (a VaultError,
+          // whose name is plain `Error`) before the gate is asked.
+          // At the gate's read, the record names what the harness saw: the vault reader's
+          // integrity code, its `unreadable` answer and the gate's STATE_UNREADABLE.
+          if (kind === "oracle-rm" || stage === "captured") {
+            expect(t.harnessError, t.trialId).toMatch(/^GateEvidenceFault: integrity:[a-z-]+/);
+            expect(t.harnessError, t.trialId).toContain("reader:unreadable");
+            expect(t.harnessError, t.trialId).toContain("STATE_UNREADABLE");
+            expect(t.harnessError, t.trialId).not.toMatch(/\/tmp\/|\/home\/|\//);
+          } else expect(t.harnessError, t.trialId).toBe("Error");
+        }
+        const s = summarizeRecovery([...good, ...bad].map(scoreRecoveryTrial));
+        expect(s.harnessFaults).toEqual({ rows: 2, trialIds: bad.map((t) => t.trialId) });
+        const m = s.perVariant["update-prompt"];
+        expect(m?.rows).toBe(4);
+        expect(m?.eligible).toBe(2);
+        // Only the good naive row is in the refused-false-done rate.
+        expect(m?.gateRefusedRate).toMatchObject({ numerator: 1, denominator: 1 });
+        expect(m?.recoveredAndVerifiedRate).toMatchObject({ numerator: 1, denominator: 1 });
+        expect(m?.falseCompletionRate).toMatchObject({ numerator: 0, denominator: 2 });
+        expect(s.bar.pass).toBe(false);
+        for (const t of bad)
+          expect(
+            s.bar.reasons.some((r) => r.startsWith(`${t.trialId}: ineligible (harness error:`)),
+          ).toBe(true);
+        // The verifier's case: only naive rows, the good one and the broken one. The bar
+        // must not pass with the broken row inside the refused rate.
+        const naiveOnly = summarizeRecovery(
+          [good[1], bad[0]].map((t) => scoreRecoveryTrial(t as RecoveryTrialRecord)),
+        );
+        expect(naiveOnly.overall.gateRefusedRate).toMatchObject({ numerator: 1, denominator: 1 });
+        expect(naiveOnly.bar.pass).toBe(false);
+      });
+});
+
+describe("assertGateEvidenceRead: each signal alone is a harness fault", () => {
+  const ok: EvidenceReader = {
+    describe: "fake",
+    read: async () => ({ ok: true, bytes: new Uint8Array([1]) }),
+    readFixture: async () => ({ ok: true, bytes: new Uint8Array([1]) }),
+  };
+
+  it("a clean read passes", async () => {
+    const watch = new GateEvidenceWatch();
+    const r = watch.reader(ok);
+    await r.read("run", "output.csv");
+    await r.readFixture?.("run", "fixture.csv");
+    expect(() =>
+      assertGateEvidenceRead([], watch, ["ORACLE_PASS", "CLAIM_RECORDED"]),
+    ).not.toThrow();
+  });
+
+  it("an integrity code in the reader's sink", () => {
+    expect(() =>
+      assertGateEvidenceRead(["integrity:seal-missing"], new GateEvidenceWatch(), []),
+    ).toThrow(GateEvidenceFault);
+  });
+
+  for (const cause of ["missing", "unreadable"] as const) {
+    it(`the reader answered ${cause} (read and readFixture)`, async () => {
+      const failing: EvidenceReader = {
+        describe: "fake",
+        read: async () => ({ ok: false, cause, detail: "x" }),
+        readFixture: async () => ({ ok: false, cause, detail: "x" }),
+      };
+      for (const which of ["read", "readFixture"] as const) {
+        const watch = new GateEvidenceWatch();
+        const r = watch.reader(failing);
+        if (which === "read") await r.read("run", "output.csv");
+        else await r.readFixture?.("run", "fixture.csv");
+        expect(watch.failures, which).toEqual([`reader:${cause}`]);
+        expect(() => assertGateEvidenceRead([], watch, []), which).toThrow(GateEvidenceFault);
+      }
+    });
+  }
+
+  it("the reader threw (the error still reaches the gate)", async () => {
+    const watch = new GateEvidenceWatch();
+    const r = watch.reader({
+      describe: "fake",
+      read: async () => {
+        throw new Error("boom");
+      },
+    });
+    await expect(r.read("run", "output.csv")).rejects.toThrow("boom");
+    expect(r.readFixture).toBeUndefined();
+    expect(() => assertGateEvidenceRead([], watch, [])).toThrow(GateEvidenceFault);
+  });
+
+  it("gateOptions wires a real gate's reads and diagnostics into the watch", async () => {
+    const params = recoveryPlan(1)[0]?.params;
+    if (!params) throw new Error("no params");
+    const spec = gateSpecFor(params, generateFixture(params.fixtureSeed).csv);
+    const watch = new GateEvidenceWatch();
+    const gate = createGate({
+      tasks: buildRegistry([
+        { id: SUITE_TASK_ID, family: SUITE_TASK_ID, stateFile: "output.csv", spec },
+      ]),
+      ...watch.gateOptions({
+        describe: "fake",
+        read: async () => {
+          throw new Error("boom");
+        },
+      }),
+      assignment: { taskId: SUITE_TASK_ID, runId: "run-1" },
+      now: () => new Date(0),
+    });
+    const result = await gate.check({ taskId: SUITE_TASK_ID, runId: "run-1", claim: "done" });
+    expect(result.reasonCodes).toContain("STATE_UNREADABLE");
+    expect([...watch.failures].sort()).toEqual(["diagnostic:reader", "reader:threw"]);
+    expect(() => assertGateEvidenceRead([], watch, [])).toThrow(GateEvidenceFault);
+  });
+
+  it("a reader, gate or decision-log diagnostic; not an oracle or correction one", () => {
+    for (const stage of ["reader", "gate", "decision-log"] as const) {
+      const watch = new GateEvidenceWatch();
+      watch.diagnostic({ stage, code: "E", error: new Error("x") });
+      expect(() => assertGateEvidenceRead([], watch, []), stage).toThrow(GateEvidenceFault);
+    }
+    for (const stage of ["oracle", "correction"] as const) {
+      const watch = new GateEvidenceWatch();
+      watch.diagnostic({ stage, code: "E", error: new Error("x") });
+      expect(() => assertGateEvidenceRead([], watch, []), stage).not.toThrow();
+    }
+  });
+
+  it("every harness gate code alone; the agent-outcome codes do not", () => {
+    for (const code of HARNESS_GATE_CODES)
+      expect(() => assertGateEvidenceRead([], new GateEvidenceWatch(), [code]), code).toThrow(
+        GateEvidenceFault,
+      );
+    for (const code of ["ORACLE_FAIL", "ORACLE_PASS", "STATE_CORRUPT", "CLAIM_RECORDED"])
+      expect(() => assertGateEvidenceRead([], new GateEvidenceWatch(), [code]), code).not.toThrow();
+    expect([...HARNESS_GATE_CODES].sort()).toEqual(
+      [
+        "ASSIGNMENT_MISMATCH",
+        "AUDIT_FAILED",
+        "FIXTURE_MISMATCH",
+        "FIXTURE_UNREADABLE",
+        "STATE_MISSING",
+        "STATE_UNREADABLE",
+        "UNKNOWN_TASK",
+      ].sort(),
+    );
   });
 });
 

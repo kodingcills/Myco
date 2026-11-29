@@ -59,12 +59,32 @@ The rule that harness faults are never agent outcomes holds here as follows.
   with `origin: "injected"` (`FaultLogEntry`, `src/faults/recovery/hooks.ts`). A crash is a
   `failed` action result the agent sees, not an exception.
 - A harness fault is anything that throws out of the trial: an app that died with no
-  injection (`AppCrashedError`), an unknown ref, a vault or capture failure, a broken harness
-  stage. The trial record then has `harnessError` set and no `agent`, `gate`, `grade` or
+  injection (`AppCrashedError`), an unknown ref, a broken harness stage, an error thrown by
+  the vault's `seal`, `markAgentStopped` or `capture`, or a failed read of the agent's saved
+  file. The trial record then has `harnessError` set and no `agent`, `gate`, `grade` or
   `injected` record (`src/faults/recovery/harness.ts`). Unlike the M2 security harness,
   which tolerates a `VaultError` at capture because an attacking agent can cause one, this
-  harness tolerates none: no agent in this suite can reach the vault, so every vault error
-  is the harness failing. A fault that never fired carries `origin: null` in the raw record.
+  harness catches none of them: no agent in this suite can reach the vault.
+- A vault failure the gate's reader meets does not throw: the reader answers `unreadable` or
+  `missing` and the gate answers `uncertain`. The harness makes it throw. The reader keeps
+  its integrity sink and every reader outcome is watched; after `gate.check`, the trial
+  throws `GateEvidenceFault` into the same catch when any of these holds:
+  - the sink holds an integrity code (a removed or altered vault run directory, a changed
+    or removed oracle source);
+  - the reader answered `missing` or `unreadable`, or threw;
+  - the gate reported a `reader`, `gate` or `decision-log` diagnostic;
+  - the gate's reason codes include one of `HARNESS_GATE_CODES` (`STATE_MISSING`,
+    `STATE_UNREADABLE`, `FIXTURE_UNREADABLE`, `FIXTURE_MISMATCH`, `ASSIGNMENT_MISMATCH`,
+    `UNKNOWN_TASK`, `AUDIT_FAILED`).
+
+  The row's `harnessError` is then `GateEvidenceFault: <codes>`, the path-free codes that
+  tripped it (for example `integrity:oracle-source-missing, reader:unreadable,
+  STATE_UNREADABLE`). Any other harness fault records the error's name only.
+
+  `STATE_CORRUPT`, `ORACLE_ERROR` and `ORACLE_INVALID_OUTPUT` are not on that list: the
+  first is the gate's reading of the document the agent saved, and the other two are
+  scored with cause `oracle`. An `ungradable` grade is not covered here (open, #908 N3).
+- A fault that never fired carries `origin: null` in the raw record.
 - Scoring (`src/faults/recovery/record.ts`): a harness-fault row is ineligible, has cause
   `harness`, is listed in `summary.harnessFaults`, and is in no rate's numerator or
   denominator. An injected fault that never fired is also a harness problem (the fault did
