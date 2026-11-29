@@ -455,9 +455,15 @@ describe("runJV1", () => {
   it("a runner that throws halts the pack with a code only; the trial is never re-run", async () => {
     const pack = open();
     const calls: number[] = [];
+    // It throws once only: a loop that retried the trial would get a row the second time and
+    // run on, so a retrying loop fails these assertions instead of spinning.
+    let thrown = false;
     const outcome = await runJV1(pack, (t) => {
       calls.push(t.seq);
-      if (t.seq === 2) throw new Error("secret-looking detail sk-should-not-appear");
+      if (t.seq === 2 && !thrown) {
+        thrown = true;
+        throw new Error("secret-looking detail sk-should-not-appear");
+      }
       return simRow(t);
     });
     expect(outcome).toEqual({ status: "halted", code: "TRIAL_RUNNER_THREW", seq: 2 });
