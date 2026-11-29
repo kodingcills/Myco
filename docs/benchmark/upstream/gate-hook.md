@@ -135,9 +135,10 @@ process at all. `run_probe_process` starts `<runner's python> -I -S -B -c PROBE_
   no object, no handle.
 - **The audit hook:** the program's first statement after its constants and guard functions is
   `sys.addaudithook(_guard)`, deny by default. `_guard` allows only what importing `json`,
-  `socket`, `time` and `encodings.idna` from the standard library needs (named modules, read-only
+  `socket`, `time` and `encodings.idna` from the standard library needs (import events, read-only
   opens and listings under the interpreter's own standard-library directories, and the
-  interpreter's import machinery) and the socket events. After reading its request and
+  interpreter's import machinery) and the socket events. Only the program's own four import
+  statements run in this phase; the seal denies every import after it. After reading its request and
   resolving the address, the program installs a second, stateless hook, `seal`, that allows
   only `socket.__new__`, `socket.connect` to an address resolved before the seal, and
   `time.sleep` (the retry pause). From the seal on, any other audit event ends the process:

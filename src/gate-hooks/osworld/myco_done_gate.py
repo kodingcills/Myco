@@ -401,20 +401,10 @@ class GateError(Exception):
 # Its SHA-256 is pinned in the pre-registration (arms[2].selfCheck.probeProcessSha256).
 PROBE_PROCESS = r"""import posix, sys
 
-STDLIB = tuple(p + "/" for p in sys.path if p.startswith("/") and "/." not in p)
-MODULES = frozenset((
-    "json", "json.decoder", "json.scanner", "json.encoder", "_json", "re", "re._compiler",
-    "re._parser", "re._constants", "re._casefix", "sre_compile", "sre_parse", "sre_constants",
-    "_sre", "enum", "types", "operator", "_operator", "functools", "_functools", "collections",
-    "_collections", "_collections_abc", "collections.abc", "itertools", "keyword", "reprlib",
-    "copyreg", "_weakrefset", "weakref", "_weakref", "warnings", "_warnings", "socket",
-    "_socket", "os", "stat", "_stat", "posixpath", "genericpath", "selectors", "math",
-    "select", "errno", "array", "time", "encodings", "encodings.idna", "stringprep",
-    "unicodedata", "codecs", "_codecs", "abc", "_abc", "io", "_io", "_thread", "_signal",
-    "_locale",
-))
+STDLIB = tuple(p + "/" for p in sys.path if p.startswith("/") and "/./" not in p + "/"
+               and "/../" not in p + "/")
 IMPORT_PHASE = frozenset((
-    "exec", "compile", "marshal.loads", "sys._getframe", "sys._getframemodulename",
+    "import", "exec", "compile", "marshal.loads", "sys._getframe", "sys._getframemodulename",
     "object.__getattr__", "object.__setattr__", "sys.addaudithook",
 ))
 SOCKET = frozenset(("socket.getaddrinfo", "socket.__new__", "socket.connect", "time.sleep"))
@@ -430,14 +420,13 @@ def _deny(event):
 
 
 def _stdlib(path):
-    return (type(path) is str and path.startswith(STDLIB) and "/." not in path) or (
+    return (type(path) is str and path.startswith(STDLIB) and "/./" not in path
+            and "/../" not in path) or (
         type(path) is str and path + "/" in STDLIB)
 
 
 def _guard(event, args):
     if event in IMPORT_PHASE or event in SOCKET:
-        return
-    if event == "import" and args and args[0] in MODULES:
         return
     if event == "open" and len(args) > 1 and _stdlib(args[0]) and args[1] in ("r", "rb") and (
             len(args) < 3 or not args[2] & 3):
