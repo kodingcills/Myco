@@ -7,10 +7,12 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   EXIT,
+  GH_TIMEOUT_MS,
   type GhApi,
+  ghCliWithTimeout,
   judgeJobs,
   main,
   parseArgs,
@@ -301,5 +303,76 @@ describe("ci-required-green.sh end to end (a fake gh on PATH)", () => {
     expect(red.stdout).toContain("NOT_SUCCESS secret scan (gitleaks)=failure");
     expect(sh(fakeGhBin(runs(), jobs()), "8fb1237").status).toBe(2);
     expect(sh(fakeGhBin(runs(run(7)), jobs(), 4), SHA).status).toBe(3);
+  });
+});
+
+describe("ghCli: a hung gh is killed and the lookup fails closed (#676 round 2, N2)", () => {
+  it("the shipped ghCli has a timeout", () => {
+    expect(GH_TIMEOUT_MS).toBeGreaterThan(0);
+    expect(GH_TIMEOUT_MS).toBeLessThanOrEqual(300_000);
+  });
+
+  it("a gh that never answers rejects with GH_FAILED within its timeout", {
+    timeout: 30_000,
+  }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "myco-hung-gh-"));
+    // Sleeps 4 s then answers nothing: without the kill it would end as GH_NOT_JSON after 4 s,
+    // so a missing timeout fails the assertions below promptly, never by a test timeout.
+    writeFileSync(join(dir, "gh"), "#!/bin/sh\nexec sleep 4\n");
+    chmodSync(join(dir, "gh"), 0o755);
+    const saved = process.env.PATH;
+    process.env.PATH = `${dir}:${saved ?? "/usr/bin:/bin"}`;
+    try {
+      const t0 = Date.now();
+      await expect(ghCliWithTimeout(300)("repos/x/y/actions/runs", {})).rejects.toThrow(
+        "GH_FAILED",
+      );
+      expect(Date.now() - t0).toBeLessThan(3_000);
+    } finally {
+      process.env.PATH = saved;
+    }
+  });
+
+  // #676 round 3 (N8, mutant W16): the SHIPPED `ghCli`, the one `stage0` and `main` use, is the
+  // bounded one. A fresh copy of the module is loaded with `execFile` recorded, so the options it
+  // passes are read directly; a 120 s wait is not a unit test.
+  it("the shipped ghCli passes GH_TIMEOUT_MS and SIGKILL to execFile", async () => {
+    const calls: { file: string; args: readonly string[]; options: Record<string, unknown> }[] = [];
+    vi.resetModules();
+    vi.doMock("node:child_process", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("node:child_process")>()),
+      execFile: (
+        file: string,
+        args: readonly string[],
+        options: Record<string, unknown>,
+        done: (err: Error | null, stdout: string) => void,
+      ) => {
+        calls.push({ file, args, options });
+        done(null, "{}");
+      },
+    }));
+    try {
+      const fresh = await import("../scripts/ci-required-green.ts");
+      await expect(fresh.ghCli("repos/x/y/actions/runs", { head_sha: SHA })).resolves.toEqual({});
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.file).toBe("gh");
+      expect(calls[0]?.args).toEqual([
+        "api",
+        "-X",
+        "GET",
+        "repos/x/y/actions/runs",
+        "-f",
+        `head_sha=${SHA}`,
+      ]);
+      expect(calls[0]?.options).toMatchObject({
+        timeout: fresh.GH_TIMEOUT_MS,
+        killSignal: "SIGKILL",
+      });
+      expect(fresh.GH_TIMEOUT_MS).toBe(GH_TIMEOUT_MS);
+      expect(fresh.GH_TIMEOUT_MS).toBeGreaterThan(0);
+    } finally {
+      vi.doUnmock("node:child_process");
+      vi.resetModules();
+    }
   });
 });
