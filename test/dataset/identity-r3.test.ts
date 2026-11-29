@@ -289,18 +289,22 @@ describe("S1 (round 3): an id that looks hashed but is not exactly h-<60 hex> is
     "H-run",
   ];
 
-  it("task.id, provenance.runId, harness.plannerModelId, desktop.backend and desktop.image", () => {
+  it("task.id, provenance.runId, provenance.trialKey, harness.plannerModelId, desktop.backend and desktop.image", () => {
     const ep = candidate().episode;
     for (const v of looksHashed) {
       const closed = closeEpisode({
         ...ep,
         task: { ...ep.task, id: v },
         harness: { ...ep.harness, plannerModelId: v },
-        provenance: { ...ep.provenance, runId: v },
+        provenance: { ...ep.provenance, runId: v, trialKey: v },
       });
       expect(closed.task.id, v).toBe(hashed(v));
       expect(closed.harness.plannerModelId, v).toBe(hashed(v));
       expect(closed.provenance.runId, v).toBe(hashed(v));
+      // #587 item 1: trialKey alone (the other ids plain), so a gap for trialKey only shows.
+      const trialOnly = closeEpisode({ ...ep, provenance: { ...ep.provenance, trialKey: v } });
+      expect(trialOnly.provenance.trialKey, v).toBe(hashed(v));
+      expect(trialOnly.provenance.runId).toBe(ep.provenance.runId);
       const record = closeRecordFields({
         desktop: { backend: v, image: v },
         capture: { path: "doc.csv" },
@@ -322,6 +326,10 @@ describe("S1 (round 3): an id that looks hashed but is not exactly h-<60 hex> is
       expect(openEpisodeStrings({ ...closed, task: { ...closed.task, id: v } }), v).toEqual([
         "$.task.id",
       ]);
+      expect(
+        openEpisodeStrings({ ...closed, provenance: { ...closed.provenance, trialKey: v } }),
+        v,
+      ).toEqual(["$.provenance.trialKey"]);
       expect(
         openRecordStrings({ desktop: { backend: v, image: "img/1" }, capture: { path: exact } }),
         v,
