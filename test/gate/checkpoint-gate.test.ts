@@ -309,8 +309,8 @@ describe("on: the done -> refuted -> retry -> verified story from sealed checkpo
     ]);
     // Sealed beside the final capture; each manifest names its bytes and its logBefore.
     const files = tree();
-    expect(files["checkpoints/1/persisted/" + GATE_STATE_FILE]).toBe(WRONG);
-    expect(files["checkpoints/2/persisted/" + GATE_STATE_FILE]).toBe(RIGHT);
+    expect(files[`checkpoints/1/${STATE}`]).toBe(WRONG);
+    expect(files[`checkpoints/2/${STATE}`]).toBe(RIGHT);
     const m1 = JSON.parse(files["checkpoints/1/checkpoint.json"] as string);
     const m2 = JSON.parse(files["checkpoints/2/checkpoint.json"] as string);
     expect(m1).toMatchObject({ schema: "myco.checkpoint/1", runId: RUN, k: 1 });
