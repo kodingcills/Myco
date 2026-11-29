@@ -392,6 +392,12 @@ export const UNBOUND_R1 =
 /** A row that is not plain JSON-shaped data: the snapshot refuses it (fail closed). */
 class NotPlainData extends Error {}
 
+/** True for an array's own index key below `length` ("0", "1", ...; not "01", "-1", "1.5"). */
+function isIndexKey(key: string, length: number): boolean {
+  const n = Number(key);
+  return Number.isInteger(n) && n >= 0 && n < length && String(n) === key;
+}
+
 function plainCopy(value: unknown, ancestors: Set<object>): unknown {
   if (value === null || value === undefined) return value;
   if (typeof value === "string" || typeof value === "number" || typeof value === "boolean")
@@ -402,6 +408,16 @@ function plainCopy(value: unknown, ancestors: Set<object>): unknown {
   try {
     if (Array.isArray(value)) {
       const length: number = value.length;
+      // #812 round 1, N5: an array is plain only with Array.prototype and no own keys besides
+      // its indices and `length` (JSON.parse never makes anything else). The copy keeps only the
+      // index elements, so an extra named property would otherwise vanish silently.
+      if (Object.getPrototypeOf(value) !== Array.prototype)
+        throw new NotPlainData("array prototype");
+      for (const key of Reflect.ownKeys(value)) {
+        if (typeof key !== "string") throw new NotPlainData("symbol key");
+        if (key !== "length" && !isIndexKey(key, length))
+          throw new NotPlainData("array named key");
+      }
       const out: unknown[] = [];
       for (let i = 0; i < length; i++) out.push(plainCopy(value[i], ancestors));
       return out;
@@ -414,7 +430,18 @@ function plainCopy(value: unknown, ancestors: Set<object>): unknown {
       if (!Object.prototype.propertyIsEnumerable.call(value, key))
         throw new NotPlainData("non-enumerable key");
       // The one read of this field: everything after reads `out`, never `value`.
-      out[key] = plainCopy((value as Record<string, unknown>)[key], ancestors);
+      const field = plainCopy((value as Record<string, unknown>)[key], ancestors);
+      // #812 round 1, B1: DEFINE the key, never assign it. `out[key] = ...` with key
+      // "__proto__" would call the Object.prototype.__proto__ setter: the copy would lose the
+      // own key (which JSON.parse creates) and inherit the nested object's fields, hiding them
+      // from the schema's unexpected-property check and from `plumbingRowsError` (own keys).
+      // Defining it gives the copy the same own data property the input has, as on main.
+      Object.defineProperty(out, key, {
+        value: field,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   } finally {
@@ -436,7 +463,17 @@ function snapshotRows(
 ): { readonly copies: readonly unknown[]; readonly refused: ReadonlySet<number> } {
   const copies: unknown[] = [];
   const refused = new Set<number>();
-  const length = input.length;
+  let length: number;
+  try {
+    // #812 round 1, N4: the container itself is read inside the guard too, so an input whose
+    // `length` (or `Array.isArray`, on a revoked Proxy) throws is refused, never thrown.
+    if (!Array.isArray(input)) throw new NotPlainData("not an array");
+    length = input.length;
+    if (!Number.isSafeInteger(length) || length < 0) throw new NotPlainData("length");
+  } catch {
+    errors.push(`${what} rows: not plain data (snapshot refused)`);
+    return { copies, refused };
+  }
   for (let i = 0; i < length; i++) {
     try {
       copies.push(plainCopy(input[i], new Set()));
