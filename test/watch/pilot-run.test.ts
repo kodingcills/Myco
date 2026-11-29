@@ -1023,6 +1023,32 @@ describe("watch --pilot: #665 S2, ledger end with no start", () => {
       ["r1p-t2-a1", "decided", "agrees"],
     ]);
   });
+
+  it("a #518 ledger with a start but no end for a trial the progress file ended is behind", () => {
+    const dir = tempDir("myco-watch-ledger-noend-");
+    writeProgress(dir, [
+      startLine("r1p-t1-a1"),
+      endLine("r1p-t1-a1"),
+      startLine("r1p-t2-a1"),
+      endLine("r1p-t2-a1"),
+    ]);
+    const ev = (kind: string, trialKey: string, extra: Record<string, unknown> = {}) =>
+      JSON.stringify({ schema: "myco.m2.attempt-event/1", kind, trialKey, ...extra });
+    // t1: the ledger has the start but not yet the end. t2: start and end (the control).
+    writeFileSync(
+      join(dir, ATTEMPT_LEDGER_FILE),
+      `${[
+        ev("start", "r1p-t1-a1"),
+        ev("start", "r1p-t2-a1"),
+        ev("end", "r1p-t2-a1", { outcome: "completed" }),
+      ].join("\n")}\n`,
+    );
+    const v = pilotRunSource(dir).poll();
+    expect(v.trials.map((t) => [t.trialKey, t.state, t.ledger])).toEqual([
+      ["r1p-t1-a1", "decided", "behind"],
+      ["r1p-t2-a1", "decided", "agrees"],
+    ]);
+  });
 });
 
 describe("watch --pilot: #665 S3, bounds", () => {
