@@ -189,6 +189,24 @@ describe("the episode: harness.policy comes from the guard, never the caller", (
     expect(JSON.stringify(ep).includes(MARKER)).toBe(false);
   });
 
+  it("decided: the episode keeps the run record's own snapshot, not a second read of the guard", async () => {
+    const base = dir("ep-once");
+    const store = EpisodeStore.open(join(base, "store"), { simulated: true, host: HOST });
+    const { opts, t } = trialOptions(base, []);
+    let reads = 0;
+    const policy = {
+      record: () => {
+        reads += 1;
+        // Each read answers differently (as a guard would after another decision).
+        return { ...POLICY_RECORD, configSha256: String(reads).repeat(64) };
+      },
+    };
+    const { outcome } = await runGatedTrialWithEpisode({ ...opts, policy }, captureFor(store, t));
+    if (outcome.status !== "decided") throw new Error("not decided");
+    expect(reads).toBe(1);
+    expect(only(store).harness.policy).toEqual(outcome.policy);
+  });
+
   it("a log the caller smuggles into its capture is dropped; without a guard there is none", async () => {
     const base = dir("ep-smuggle");
     const store = EpisodeStore.open(join(base, "store"), { simulated: true, host: HOST });
