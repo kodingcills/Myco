@@ -34,18 +34,36 @@ function codeSnippets(md: string): string[] {
 
 /** A snippet that runs something: it starts with a command word or a script path. */
 const COMMAND_START =
-  /^(?:npx|node|pnpm|env|printenv|test|\[|stat|ls|cat|head|tail|grep|git|sh|bash|claude|cut|wc|find|file|scripts\/|\.\/|\(|\{)/;
+  /^(?:(?:npx|node|pnpm|env|printenv|test|stat|ls|cat|head|tail|grep|git|sh|bash|claude|cut|wc|find|file)(?:\s|$)|\[|scripts\/|\.\/|\(|\{)/;
 const COMPOUND = /&&|\|\||;|\||\$\(|`/;
+/** A bare chaining operator named in prose (the "How to run" paragraph names `&&` and `;`). */
+const BARE_OPERATOR = /^(?:&&|\|\||;|\||\$\(\))$/;
 const TOKEN_FILE = /token/i;
+/** The deploy token file, under each name the runbook gives it. */
+const TOKEN_FILE_NAME = /myco-token|MYCO_TOKEN_OUT|token-file/;
+/** The only shapes in which the preflight may name the token file: the bare names. */
+const TOKEN_FILE_BARE = new Set(["--token-file PATH", "MYCO_TOKEN_OUT", "~/.myco-token"]);
 
-/** Snippets in the preflight that chain more than one command. */
+/**
+ * Snippets in the preflight that chain more than one command. Any snippet holding a chaining
+ * operator counts, whatever its first word, so a command the list above does not know is caught
+ * too; only a bare operator named in prose passes.
+ */
 function compoundCommands(section: string): string[] {
-  return codeSnippets(section).filter((s) => COMMAND_START.test(s) && COMPOUND.test(s));
+  return codeSnippets(section).filter((s) => COMPOUND.test(s) && !BARE_OPERATOR.test(s));
 }
 
-/** Snippets in the preflight that run something on a token file (a probe, in any form). */
+/**
+ * Snippets in the preflight that run something on a token file (a probe, in any form): any
+ * snippet naming the token file other than as one of its bare names, whatever command does it,
+ * and any command snippet mentioning a token at all.
+ */
 function tokenFileProbes(section: string): string[] {
-  return codeSnippets(section).filter((s) => COMMAND_START.test(s) && TOKEN_FILE.test(s));
+  return codeSnippets(section).filter(
+    (s) =>
+      (TOKEN_FILE_NAME.test(s) && !TOKEN_FILE_BARE.has(s)) ||
+      (COMMAND_START.test(s) && TOKEN_FILE.test(s)),
+  );
 }
 
 const flat = (s: string) => s.replace(/\s+/g, " ");
@@ -79,7 +97,9 @@ describe("#659: the pilot runbook's preflight", () => {
 
   it("drops the operator's names-only environment check: `launch` re-checks names, lock and concurrency", () => {
     const text = flat(section);
-    expect(text).toContain("**Nothing to run for this item:** `launch` checks variable **names only**");
+    expect(text).toContain(
+      "**Nothing to run for this item:** `launch` checks variable **names only**",
+    );
     expect(text).toContain(
       "because `launch` re-checks the credential names, the VM lock (item 8) and the concurrency (item 9) itself.",
     );
@@ -95,7 +115,7 @@ describe("#659: the pilot runbook's preflight", () => {
       "2. `env | cut -d= -f1 | grep -E '^ANTHROPIC'`",
       "3. `test -f ~/.myco-token`",
       "```sh\nnpx tsx scripts/m2-r1-pilot.ts config; npx vitest run test/pilot\n```",
-      "4. `ls -l \"$MYCO_TOKEN_OUT\"`",
+      '4. `ls -l "$MYCO_TOKEN_OUT"`',
     ].join("\n");
     expect(compoundCommands(bad)).toEqual([
       "npx tsx scripts/m2-r1-pilot.ts config; npx vitest run test/pilot",
@@ -103,8 +123,26 @@ describe("#659: the pilot runbook's preflight", () => {
       "env | cut -d= -f1 | grep -E '^ANTHROPIC'",
     ]);
     expect(tokenFileProbes(bad)).toEqual(["test -f ~/.myco-token", 'ls -l "$MYCO_TOKEN_OUT"']);
-    // Plain single commands and bare names pass.
-    const good = "`npx tsx scripts/m2-r1-pilot.ts config` `--token-file PATH` `&&` `~/.myco-token`";
+    // Commands whose first word the command list does not know are caught too.
+    const unlisted = [
+      "1. `du -b ~/.myco-token`",
+      '2. `readlink -f "$MYCO_TOKEN_OUT"`',
+      "3. `tsx scripts/m2-r1-pilot.ts config; vitest run test/pilot`",
+      "4. `python3 scripts/check.py || true`",
+    ].join("\n");
+    expect(compoundCommands(unlisted)).toEqual([
+      "tsx scripts/m2-r1-pilot.ts config; vitest run test/pilot",
+      "python3 scripts/check.py || true",
+    ]);
+    expect(tokenFileProbes(unlisted)).toEqual([
+      "du -b ~/.myco-token",
+      'readlink -f "$MYCO_TOKEN_OUT"',
+    ]);
+    // Plain single commands, bare names and bare operators pass, including names that merely
+    // contain "token" or start like a listed command word.
+    const good =
+      "`npx tsx scripts/m2-r1-pilot.ts config` `--token-file PATH` `&&` `;` `~/.myco-token` " +
+      "`MYCO_TOKEN_OUT` `ANTHROPIC_AUTH_TOKEN` `MYCO_AGENT_TOKEN` `testing-notes.md`";
     expect(compoundCommands(good)).toEqual([]);
     expect(tokenFileProbes(good)).toEqual([]);
   });
