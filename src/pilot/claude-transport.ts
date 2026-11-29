@@ -43,8 +43,10 @@ import {
   childEnv,
   HarnessFault,
   interpretResult,
+  parseApiDurationMs,
   type SpawnFn,
 } from "./claude-cli.ts";
+import { NO_TRANSPORT_PHASES } from "./phase-timing.ts";
 import type { AgentReport, AttemptContext, PilotDriver, PilotTransport } from "./runner.ts";
 
 // The classifier and the spawn type live in `claude-cli.ts` (dependency-free, TIF-268: the
@@ -83,6 +85,8 @@ export interface ClaudeDriverOptions {
   readonly capture: (ctx: AttemptContext) => Promise<CaptureInput>;
   /** After SIGTERM on the deadline, wait this long, then SIGKILL. Default 10 s. */
   readonly killGraceMs?: number;
+  /** The clock for #751's `agentMs` (spawn until exit). Default `Date.now`. */
+  readonly now?: () => number;
 }
 
 export const DEFAULT_KILL_GRACE_MS = 10_000;
@@ -106,12 +110,17 @@ export function claudeDriver(opts: ClaudeDriverOptions): PilotDriver {
     simulated: false,
     transport(ctx: AttemptContext): PilotTransport {
       let report: AgentReport | null = null;
+      const now = opts.now ?? Date.now;
+      // #751, measurement only: the agent process's own time and the model's share of it.
+      let agentMs: number | null = null;
+      let modelMs: number | null = null;
       return {
         async runAgent(plan: AgentLaunchPlan) {
           writeFileSync(plan.mcpConfigPath, mcpConfigJson(plan));
           const env = childEnv(opts.env, opts.envAllowlist);
           report = await new Promise<AgentReport>((resolve, reject) => {
             let child: ChildProcess;
+            const spawnedAt = now();
             try {
               child = opts.spawn(opts.command, plan.argv, {
                 cwd: ctx.trialDir,
@@ -152,6 +161,8 @@ export function claudeDriver(opts: ClaudeDriverOptions): PilotDriver {
             });
             child.on("close", (code) => {
               exited = true;
+              agentMs = now() - spawnedAt;
+              modelMs = parseApiDurationMs(stdout);
               clearTimeout(killTimer);
               ctx.signal.removeEventListener("abort", onAbort);
               writeFileSync(join(ctx.trialDir, "transcript.json"), stdout);
@@ -176,6 +187,9 @@ export function claudeDriver(opts: ClaudeDriverOptions): PilotDriver {
           if (report === null)
             throw new Error(`${ctx.trialKey}: no agent report (the agent did not finish)`);
           return report;
+        },
+        phases() {
+          return { ...NO_TRANSPORT_PHASES, agentMs, modelMs };
         },
       };
     },
