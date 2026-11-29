@@ -1,0 +1,167 @@
+/**
+ * The harness's post-stop gate result of one pilot trial, persisted in its trial directory
+ * (#737 item 1; #674's stated gap). The R1 runner writes `trials/<trialKey>/gate-result.json`
+ * for every trial the gate DECIDED (`runGatedTrial` returned `decided`), after the agent and
+ * its servers stopped, and records the file's sha256 on the arm row (`gateResultSha256`), so a
+ * proof bundle built from the run directory (`src/proof/from-pilot.ts`) can carry a verdict
+ * record whose codes come from the gate, never inferred.
+ *
+ * Codes only, a closed shape: the gate's verdict, `accepted`, reason codes (`REASON_CODES`),
+ * the evidence refs' kind, digest and size, and which oracle decided (family, version, spec
+ * digest). Never the gate's free-text `reasons`, never the corrections (they quote the agent's
+ * own cell values), never the refs' paths, never the agent's claim echo.
+ *
+ * The same module gives the bytes of `gate-tasks.json` (`gateTasksBytes`), so the runner writes
+ * and digests the very same bytes (#737 item 2: `gateTasksSha256` on the arm row).
+ */
+import { createHash } from "node:crypto";
+import { gateEntryFor } from "../benchmark/gated-rows.ts";
+import type { BenchmarkTask } from "../benchmark/taskset.ts";
+import { GATE_API_VERSION, type GateResult, isSafeId, REASON_CODES } from "../gate/api.ts";
+
+export const GATE_RESULT_FILE = "gate-result.json";
+export const GATE_RESULT_SCHEMA = "myco.pilot.gate-result/1" as const;
+/** The gate registry the runner writes into each trial directory before the agent starts. */
+export const GATE_TASKS_FILE = "gate-tasks.json";
+
+const HEX64 = /^[0-9a-f]{64}$/;
+const VERDICTS = ["verified", "refuted", "uncertain"] as const;
+const REF_KINDS = ["persisted-state", "sealed-fixture"] as const;
+
+export interface GateResultRef {
+  readonly kind: (typeof REF_KINDS)[number];
+  readonly sha256: string;
+  readonly bytes: number;
+}
+
+export interface GateResultRecord {
+  readonly schema: typeof GATE_RESULT_SCHEMA;
+  readonly apiVersion: typeof GATE_API_VERSION;
+  readonly taskId: string;
+  readonly runId: string;
+  readonly verdict: (typeof VERDICTS)[number];
+  readonly accepted: boolean;
+  readonly reasonCodes: readonly string[];
+  readonly evidenceRefs: readonly GateResultRef[];
+  readonly oracle?: {
+    readonly family: string;
+    readonly version: string;
+    readonly specSha256: string;
+  };
+}
+
+export const sha256Hex = (b: Uint8Array | string): string =>
+  createHash("sha256").update(b).digest("hex");
+
+/** The exact bytes of a trial's `gate-tasks.json` (written and digested from this one value). */
+export function gateTasksBytes(task: BenchmarkTask): string {
+  return `${JSON.stringify({ tasks: [gateEntryFor(task)] }, null, 2)}\n`;
+}
+
+/** The codes-only record of the gate's post-stop result (see the header for what is left out). */
+export function gateResultRecord(result: GateResult): GateResultRecord {
+  return {
+    schema: GATE_RESULT_SCHEMA,
+    apiVersion: result.apiVersion,
+    taskId: result.request.taskId ?? "",
+    runId: result.request.runId ?? "",
+    verdict: result.verdict,
+    accepted: result.accepted,
+    reasonCodes: [...result.reasonCodes],
+    evidenceRefs: result.evidenceRefs.map((r) => ({
+      kind: r.kind,
+      sha256: r.sha256,
+      bytes: r.bytes,
+    })),
+    ...(result.oracle === undefined
+      ? {}
+      : {
+          oracle: {
+            family: result.oracle.family,
+            version: result.oracle.version,
+            specSha256: result.oracle.specSha256,
+          },
+        }),
+  };
+}
+
+/** The bytes the runner writes for a record (and digests onto the arm row). */
+export function gateResultBytes(record: GateResultRecord): string {
+  return `${JSON.stringify(record, null, 2)}\n`;
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === "object" && !Array.isArray(v);
+
+const keysWithin = (o: Record<string, unknown>, allowed: readonly string[]): boolean =>
+  Object.keys(o).every((k) => allowed.includes(k));
+
+const RECORD_KEYS = [
+  "schema",
+  "apiVersion",
+  "taskId",
+  "runId",
+  "verdict",
+  "accepted",
+  "reasonCodes",
+  "evidenceRefs",
+  "oracle",
+];
+
+/**
+ * Parse a persisted gate result, or undefined when it is not exactly the closed shape above:
+ * an unknown key, a non-code reason, an `accepted` that disagrees with `verified`, a digest
+ * that is not 64 hex characters, an id outside the gate's safe-id grammar. Never throws.
+ */
+export function parseGateResultRecord(text: string): GateResultRecord | undefined {
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (!isObj(v) || !keysWithin(v, RECORD_KEYS)) return undefined;
+  if (v.schema !== GATE_RESULT_SCHEMA || v.apiVersion !== GATE_API_VERSION) return undefined;
+  if (typeof v.taskId !== "string" || !isSafeId(v.taskId)) return undefined;
+  if (typeof v.runId !== "string" || !isSafeId(v.runId)) return undefined;
+  if (!VERDICTS.includes(v.verdict as (typeof VERDICTS)[number])) return undefined;
+  if (typeof v.accepted !== "boolean" || v.accepted !== (v.verdict === "verified"))
+    return undefined;
+  const codes = v.reasonCodes;
+  if (
+    !Array.isArray(codes) ||
+    codes.length === 0 ||
+    !codes.every((c) => (REASON_CODES as readonly unknown[]).includes(c))
+  )
+    return undefined;
+  const refs = v.evidenceRefs;
+  if (
+    !Array.isArray(refs) ||
+    !refs.every(
+      (r) =>
+        isObj(r) &&
+        keysWithin(r, ["kind", "sha256", "bytes"]) &&
+        REF_KINDS.includes(r.kind as (typeof REF_KINDS)[number]) &&
+        typeof r.sha256 === "string" &&
+        HEX64.test(r.sha256) &&
+        Number.isSafeInteger(r.bytes) &&
+        (r.bytes as number) >= 0,
+    )
+  )
+    return undefined;
+  if (Object.hasOwn(v, "oracle")) {
+    const o = v.oracle;
+    if (
+      !isObj(o) ||
+      !keysWithin(o, ["family", "version", "specSha256"]) ||
+      typeof o.family !== "string" ||
+      !isSafeId(o.family) ||
+      typeof o.version !== "string" ||
+      !isSafeId(o.version) ||
+      typeof o.specSha256 !== "string" ||
+      !HEX64.test(o.specSha256)
+    )
+      return undefined;
+  }
+  return v as unknown as GateResultRecord;
+}
