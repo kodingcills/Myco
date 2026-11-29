@@ -580,28 +580,39 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
       }
       clipBusy = true;
       const deadline = Date.now() + clipRenderMs;
-      void exportMockPreviewAsync({
-        runId: clipRun,
-        taskId: boundTask ?? "",
-        from: Number(clip[2]),
-        to: Number(clip[3]),
-        join: joinFor(clipRun),
-        frame: (index) => frames.read(clipRun, index),
-        needles,
-        guard,
-        expired: () => Date.now() >= deadline,
-      }).then((preview) => {
-        clipBusy = false;
-        if (res.destroyed) return;
-        if (!preview.ok) {
-          // Codes only: never a path, a name or a value from the inputs.
-          send(res, 422, TEXT, `${preview.code}\n`, { "X-Myco-Mock": "1" });
-          return;
+      // The slot is freed in `finally`: nothing the join or a frame source throws can hold it
+      // (verdict #714 NB3). A client that goes away stops its render at the next frame (NB6).
+      const render = async (): Promise<void> => {
+        try {
+          const preview = await exportMockPreviewAsync({
+            runId: clipRun,
+            taskId: boundTask ?? "",
+            from: Number(clip[2]),
+            to: Number(clip[3]),
+            join: joinFor(clipRun),
+            frame: (index) => frames.read(clipRun, index),
+            needles,
+            guard,
+            expired: () => res.destroyed || Date.now() >= deadline,
+          });
+          if (res.destroyed) return;
+          if (!preview.ok) {
+            // Codes only: never a path, a name or a value from the inputs.
+            send(res, 422, TEXT, `${preview.code}\n`, { "X-Myco-Mock": "1" });
+            return;
+          }
+          send(res, 200, "image/gif", preview.gif, {
+            "Content-Disposition": 'attachment; filename="myco-mock-clip.gif"',
+            "X-Myco-Mock": "1",
+          });
+        } finally {
+          clipBusy = false;
         }
-        send(res, 200, "image/gif", preview.gif, {
-          "Content-Disposition": 'attachment; filename="myco-mock-clip.gif"',
-          "X-Myco-Mock": "1",
-        });
+      };
+      render().catch(() => {
+        if (res.destroyed) return;
+        if (!res.headersSent) send(res, 500, TEXT, "internal error\n");
+        else res.destroy();
       });
       return;
     }

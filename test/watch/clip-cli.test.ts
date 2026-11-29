@@ -6,6 +6,7 @@
  */
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
 import { join, resolve } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
@@ -13,7 +14,11 @@ import { compileIdentity, SHAPES_ONLY } from "../../src/proof/identity.ts";
 import { BAND_H, MOCK_RED, watermarkMask } from "../../src/watch/clip/band.ts";
 import { CLIP_USAGE, clipMain, EXPORT_FLAGS } from "../../src/watch/clip/cli.ts";
 import { exportMockPreview } from "../../src/watch/clip/mock-preview.ts";
-import { directoryFrameSource, renderedFrameSource } from "../../src/watch/frames.ts";
+import {
+  directoryFrameSource,
+  type FrameSource,
+  renderedFrameSource,
+} from "../../src/watch/frames.ts";
 import { todoFrameSvg } from "../../src/watch/render-frame.ts";
 import { startWatchServer, type WatchServer } from "../../src/watch/server.ts";
 import { decodeGif } from "./gif-decode.ts";
@@ -540,6 +545,82 @@ describe("GET /clip/<run>/<from>/<to>.gif (mock previews only)", () => {
       expect(r.body.toString()).toBe("CLIP_BUDGET\n");
     }
   });
+
+  it("a frame source that throws during the join answers 500 and frees the slot (verdict #714 NB3)", async () => {
+    const run = await renderedRun();
+    let fail = true;
+    const frames: FrameSource = {
+      ...run.frames,
+      read: (r, i) => {
+        if (fail) throw new Error("a frame source that throws");
+        return run.frames.read(r, i);
+      },
+    };
+    const server = await serve({ runs: [RUN], tasks: [TASK], decisionLog: run.log, frames });
+    const first = await raw(server.port, `/clip/${RUN}/0/3.gif`);
+    expect([first.status, first.body.toString()]).toEqual([500, "internal error\n"]);
+    fail = false;
+    // The slot was freed: the next clip renders, never 503.
+    const second = await raw(server.port, `/clip/${RUN}/0/3.gif`);
+    expect([second.status, second.headers["content-type"]]).toEqual([200, "image/gif"]);
+  });
+
+  it("a client that goes away stops its render at the next frame, and the slot frees (verdict #714 NB6)", async () => {
+    const steps = [...Array.from({ length: 100 }, (_, i) => ({ frame: `f${i}` })), { call: OWN }];
+    const big = await renderedRun(steps);
+    const small = await renderedRun(undefined, "run-b");
+    // The join reads each of RUN's 100 frames once, then the render reads frame 0, 1, 2...;
+    // the client leaves while the render reads its third frame.
+    let reads = 0;
+    let readsAtAbort = -1;
+    let abort = () => {};
+    const frames: FrameSource = {
+      provenance: "rendered",
+      count: (r) => (r === RUN ? big.frames.count(r) : small.frames.count(r)),
+      read: (r, i) => {
+        if (r !== RUN) return small.frames.read(r, i);
+        reads += 1;
+        if (reads === 103) {
+          readsAtAbort = reads;
+          abort();
+        }
+        return big.frames.read(r, i);
+      },
+      timelineFile: (r) => (r === RUN ? big.manifest : r === "run-b" ? small.manifest : null),
+    };
+    const server = await serve({
+      runs: [RUN, "run-b"],
+      tasks: [TASK],
+      decisionLogs: new Map([
+        [RUN, big.log],
+        ["run-b", small.log],
+      ]),
+      frames,
+    });
+    await new Promise<void>((resolve) => {
+      const req = request({
+        host: "127.0.0.1",
+        port: server.port,
+        path: `/clip/${RUN}/0/99.gif`,
+        headers: { host: `127.0.0.1:${server.port}` },
+      });
+      req.on("error", () => resolve());
+      req.on("close", () => resolve());
+      abort = () => req.destroy();
+      req.end();
+    });
+    expect(readsAtAbort).toBe(103);
+    // Wait for the slot: a clip of the other run stops answering 503 (it is then refused
+    // with CLIP_FRAMES, a span that ends before it starts).
+    let status = 503;
+    for (const until = Date.now() + 60_000; status === 503 && Date.now() < until; ) {
+      status = (await raw(server.port, "/clip/run-b/2/1.gif")).status;
+      if (status === 503) await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(status).toBe(422);
+    // The render stopped within a few frames of the client leaving, not after all 100.
+    expect(reads - readsAtAbort).toBeLessThan(10);
+  }, 120_000);
 
   it("the server hashes an identity-bearing run id on the band (its guard merges the host's and the operator's)", async () => {
     const run = "run-plantedfakeuser";
