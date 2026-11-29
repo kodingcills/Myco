@@ -56,6 +56,7 @@ import {
 } from "../export-guard/provenance.ts";
 import { REASON_CODES } from "../gate/api.ts";
 import { heldIdentities, heldIdentity, type IdentityEntry } from "./identity.ts";
+import { maskPath } from "./masked.ts";
 import type { Episode } from "./types.ts";
 import { episodeIdOf } from "./validate.ts";
 
@@ -306,7 +307,11 @@ export function hashedLeaves(
   visit(ep, "$");
   return out;
 }
-/** Strings of an exported episode that are not in their closed output grammar (path, never value). */
+/**
+ * Strings of an exported episode that are not in their closed output grammar (path, never value).
+ * A path is reported masked (#577 N1, masked.ts): from the first key the episode schema does not
+ * declare, it reads `<unknown key>`, so a hand-edited key is never echoed.
+ */
 export function openStrings(ep: unknown): string[] {
   const out: string[] = [];
   const visit = (node: unknown, path: string): void => {
@@ -322,7 +327,7 @@ export function openStrings(ep: unknown): string[] {
             : t.kind === "token"
               ? t.vocabulary.test(node) || HASHED.test(node)
               : t.grammar.test(node));
-      if (!ok) out.push(path);
+      if (!ok) out.push(maskPath(path));
     } else if (Array.isArray(node)) {
       for (const [i, item] of node.entries()) visit(item, `${path}[${i}]`);
     } else if (node !== null && typeof node === "object")

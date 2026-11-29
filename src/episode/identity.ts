@@ -97,7 +97,8 @@ function identityFileLines(path: string): string[] {
   }
   return text
     .split(/\r?\n/)
-    .map((l) => l.replace(/^﻿/u, "").trim())
+    // `trim()` removes a BOM (U+FEFF is whitespace to String.prototype.trim), so no separate strip.
+    .map((l) => l.trim())
     .filter((l) => l.length > 0 && !l.startsWith("#"));
 }
 

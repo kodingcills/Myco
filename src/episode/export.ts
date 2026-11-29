@@ -43,6 +43,7 @@ import {
   type IdentityOptions,
   identityEntries,
 } from "./identity.ts";
+import { maskPath, schemaIssueText } from "./masked.ts";
 import { blobsFor, EpisodeStore, readStoreDir } from "./store.ts";
 import type { Episode, EpisodeOutcome } from "./types.ts";
 import { canonicalJson, sha256Hex, validateEpisode } from "./validate.ts";
@@ -270,7 +271,45 @@ export function exportDataset(options: {
   return manifest;
 }
 
-/** Validate an exported dataset. Returns problems (empty = valid); never throws on bad data. */
+/** A dataset episode file's path: content-addressed, hex only. */
+const EPISODE_FILE = /^episodes\/[0-9a-f]{64}\.json$/;
+
+/** The blob file extension each observation media type is written under (recorder.ts). */
+const BLOB_EXT: Readonly<Record<string, string>> = {
+  "image/png": "png",
+  "text/csv": "csv",
+  "application/json": "json",
+};
+
+/**
+ * Observations whose `file` is not exactly `blobs/<its own sha256>.<its media type's extension>`
+ * (#577, from #566's verdict). The schema checks each field's grammar alone; this ties the name
+ * to the digest the observation carries. Paths only.
+ */
+export function blobNameIssues(ep: unknown): string[] {
+  const items = (ep as { observations?: { items?: unknown } } | null)?.observations?.items;
+  if (!Array.isArray(items)) return [];
+  const out: string[] = [];
+  for (const [i, o] of items.entries()) {
+    if (o === null || typeof o !== "object") continue;
+    const { file, sha256, mediaType } = o as Record<string, unknown>;
+    if (file === undefined) continue;
+    const ext =
+      typeof mediaType === "string" && Object.hasOwn(BLOB_EXT, mediaType)
+        ? BLOB_EXT[mediaType]
+        : undefined;
+    if (ext === undefined || typeof sha256 !== "string" || file !== `blobs/${sha256}.${ext}`)
+      out.push(`$.observations.items[${i}].file`);
+  }
+  return out;
+}
+
+/**
+ * Validate an exported dataset. Returns problems (empty = valid); never throws on bad data.
+ * Every problem names a location and a class, never a value (#577): paths are masked from the
+ * first undeclared key (masked.ts), schema issues print a fixed text, file names that are not
+ * content-addressed are withheld, and an episode is labelled by its manifest path.
+ */
 export function validateDataset(
   dir: string,
   host: HostFacts = currentHost(),
@@ -284,9 +323,11 @@ export function validateDataset(
   } catch {
     return ["manifest.json is missing or not JSON"];
   }
+  // Location and class, never the value (#577): the validator's message can carry a hand-edited
+  // const value or extra key, so each issue is printed as a masked path and a fixed text.
   const schemaIssues = validateSchema(manifest, episodeDatasetManifestSchema);
   if (schemaIssues.length > 0)
-    return schemaIssues.map((i) => `manifest ${i.path}: ${i.keyword} ${i.message}`);
+    return schemaIssues.map((i) => `manifest ${schemaIssueText(i, episodeDatasetManifestSchema)}`);
   // The manifest's filter is checked as the exporter checks it (#556 round 3, B1): its closed
   // grammars and the identity check. A hand-edited filter cannot carry a path or an identity.
   try {
@@ -305,14 +346,21 @@ export function validateDataset(
       problems.push("blobs/ is present: a dataset is digest-only and carries no blob bytes");
       continue;
     }
+    // A file name in the dataset is hand-editable data too: never echoed (#577).
     if (entry !== "episodes") {
-      problems.push(`unexpected entry ${JSON.stringify(entry)}`);
+      problems.push("unexpected entry at the dataset root (name withheld)");
       continue;
     }
     for (const name of readdirSync(join(dir, entry))) onDisk.add(`${entry}/${name}`);
   }
-  for (const p of onDisk) if (!listed.has(p)) problems.push(`${p} is not in the manifest`);
-  const episodes: Episode[] = [];
+  for (const p of onDisk)
+    if (!listed.has(p))
+      problems.push(
+        `${EPISODE_FILE.test(p) ? p : "episodes/<unknown file> (name withheld)"} is not in the manifest`,
+      );
+  // Each episode is labelled by its manifest path (schema-checked hex above), never by the id
+  // its JSON claims, which is hand-editable.
+  const episodes: { readonly label: string; readonly ep: Episode }[] = [];
   for (const f of manifest.files) {
     if (!onDisk.has(f.path)) {
       problems.push(`${f.path} is listed but missing`);
@@ -327,34 +375,31 @@ export function validateDataset(
         problems.push(`${f.path} holds another episode id`);
       if (Buffer.from(bytes).toString("utf8") !== `${canonicalJson(ep)}\n`)
         problems.push(`${f.path} is not canonical JSON`);
-      episodes.push(ep);
+      episodes.push({ label: f.path.slice("episodes/".length, "episodes/".length + 12), ep });
     } catch {
       problems.push(`${f.path} is not JSON`);
     }
   }
-  for (const ep of episodes) {
+  for (const { label, ep } of episodes) {
     const issues = validateEpisode(ep, { host });
-    for (const i of issues)
-      problems.push(`episode ${String(ep.episodeId).slice(0, 12)}: ${i.code} at ${i.path}`);
+    for (const i of issues) problems.push(`episode ${label}: ${i.code} at ${maskPath(i.path)}`);
     for (const i of joinedIdentity(ep, entries))
-      problems.push(
-        `episode ${String(ep.episodeId).slice(0, 12)}: IDENTITY ${i.class} at ${i.path}`,
-      );
+      problems.push(`episode ${label}: IDENTITY ${i.class} at ${maskPath(i.path)}`);
     for (const path of openStrings(ep))
+      problems.push(`episode ${label}: OPEN_STRING at ${path} (not a closed value)`);
+    for (const path of blobNameIssues(ep))
       problems.push(
-        `episode ${String(ep.episodeId).slice(0, 12)}: OPEN_STRING at ${path} (not a closed value)`,
+        `episode ${label}: BLOB_NAME at ${path} (not blobs/<sha256>.<ext> of its own digest and media type)`,
       );
-    if (ep.simulated !== manifest.simulated)
+    if (typeof ep.simulated === "boolean" && ep.simulated !== manifest.simulated)
       problems.push(
-        `episode ${String(ep.episodeId).slice(0, 12)}: simulated=${ep.simulated} in a ${manifest.simulated ? "simulated" : "real"} dataset`,
+        `episode ${label}: simulated=${ep.simulated} in a ${manifest.simulated ? "simulated" : "real"} dataset`,
       );
     if (!matches(ep, manifest.filter))
-      problems.push(
-        `episode ${String(ep.episodeId).slice(0, 12)} does not match the manifest filter`,
-      );
+      problems.push(`episode ${label} does not match the manifest filter`);
   }
   const expected = manifestFor(
-    [...episodes].sort((a, b) => (a.episodeId < b.episodeId ? -1 : 1)),
+    episodes.map((e) => e.ep).sort((a, b) => (a.episodeId < b.episodeId ? -1 : 1)),
     manifest.files,
     0,
     manifest.simulated,
