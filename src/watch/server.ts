@@ -29,10 +29,18 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { isIP } from "node:net";
 import { DecisionLogTail } from "./decision-log.ts";
 import { projectDecisions, type WatchEvent } from "./events.ts";
-import type { FrameSource } from "./frames.ts";
+import { type FrameSource, isAbsent, readRegular } from "./frames.ts";
 import { PAGE_CSS, PAGE_HTML, PAGE_JS } from "./page.ts";
 import type { PilotRunSource, PilotView } from "./run-dir.ts";
+import { runTrust } from "./run-trust.ts";
 import { frameLeaks, hostNeedles, servableFrame } from "./sanitize-frame.ts";
+import {
+  type JoinedDecision,
+  type JoinedFrame,
+  joinTimeline,
+  readManifest,
+  type TimelineCode,
+} from "./timeline.ts";
 
 export interface WatchServerOptions {
   /** Bind address. Default 127.0.0.1. */
@@ -47,6 +55,13 @@ export interface WatchServerOptions {
   readonly tasks?: readonly string[];
   /** The gate's decision log (`--audit` JSONL). Read-only. */
   readonly decisionLog?: string;
+  /**
+   * Each listed run's own decision log: the audit log of the one gate bound to that trial
+   * (replay B2, spec #589 §1.2). The replay join of a run uses its own log, or `decisionLog`
+   * when exactly one run is listed. With these, the live events of a run come from its own
+   * log only. Read-only.
+   */
+  readonly decisionLogs?: ReadonlyMap<string, string>;
   readonly frames?: FrameSource;
   /** A pilot run directory to follow (`run-dir.ts`), read-only. */
   readonly pilot?: PilotRunSource;
@@ -69,6 +84,12 @@ export interface WatchServerOptions {
 
 export interface WatchState {
   readonly runs: readonly { readonly runId: string; readonly frames: number }[];
+  /**
+   * Machine mark (spec #589 §2.6): the listed runs that are verified real runs (run-trust.ts).
+   * Every other run is mock and the page watermarks every frame of it. Fail closed: a run is
+   * real only by being named here, so a missing or unreadable field leaves every run mock.
+   */
+  readonly realRuns: readonly string[];
   readonly events: readonly WatchEvent[];
   /** Earlier events left out because the state carries at most `maxEvents`. */
   readonly omitted: number;
@@ -79,6 +100,43 @@ export interface WatchState {
   /** The backstop scan found a host needle or path in the projected pilot view: not shown. */
   readonly pilotRefused: boolean;
 }
+
+/**
+ * A decision-log line after the run's last capture (spec #589 §2.2). No anchor covers it: no
+ * record's prefix hash reaches it, so the timeline vouches for neither its place nor its
+ * content (removing or editing it still joins). It carries its position only: no frame, no
+ * verdict and no reason code, so it can never be shown as pinned or verified.
+ */
+export interface UnanchoredDecision {
+  readonly ordinal: number;
+  readonly call: number;
+}
+
+/**
+ * `GET /timeline/<run>` (replay B2): the joined timeline of one listed run. Closed fields only:
+ * frame ordinals, straddle ordinals, decision ordinals and call numbers, verdicts, `REASON_CODES`
+ * members, the "named another trial" flag and `TIMELINE_CODES` members. No digest, no path, no
+ * claim, no reason text. When the join is invalid, `decisions` and `unanchored` are empty:
+ * nothing is pinned.
+ */
+export interface TimelineView {
+  readonly runId: string;
+  /** Machine mark: true unless the run is a verified real run. */
+  readonly mock: boolean;
+  /** The watermark the page draws on every frame (`MOCK · NOT EVIDENCE`), or null. */
+  readonly watermark: string | null;
+  readonly joined: boolean;
+  readonly code: TimelineCode | null;
+  readonly frameCount: number;
+  readonly frames: readonly JoinedFrame[];
+  /** Lines an anchor covers: pinned to a frame, or before the first frame (`frame: null`). */
+  readonly decisions: readonly JoinedDecision[];
+  /** Lines after the last capture, which no anchor covers. Never pinned (see the type). */
+  readonly unanchored: readonly UnanchoredDecision[];
+}
+
+/** `/timeline/<id>` for an id that is not a listed run: the code only, nothing joined. */
+export const TIMELINE_UNLISTED = '{"code":"TL_RUN"}';
 
 /** SSE bookkeeping, for tests and diagnostics. */
 export interface SseStats {
@@ -162,6 +220,7 @@ function send(
 }
 
 const TEXT = "text/plain; charset=utf-8";
+const TIMELINE_ROUTE = /^\/timeline\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/;
 const FRAME_ROUTE = /^\/frames\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/(0|[1-9]\d{0,5})$/;
 
 export async function startWatchServer(opts: WatchServerOptions): Promise<WatchServer> {
@@ -178,12 +237,102 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
   const maxBuffered = opts.sseMaxBufferedBytes ?? 8 * 1024 * 1024;
   const needles = hostNeedles();
   const runs = new Set(opts.runs);
+  /** The listed runs in order, each once (a run listed twice is one run). */
+  const listed = [...runs];
   const tasks = new Set(opts.tasks ?? []);
-  const tail = opts.decisionLog === undefined ? null : new DecisionLogTail(opts.decisionLog);
   const frames = opts.frames;
+  const ownLogs = opts.decisionLogs ?? new Map<string, string>();
+  for (const runId of ownLogs.keys())
+    if (!runs.has(runId)) throw new Error("a per-run decision log names a run that is not listed");
+  const tail =
+    opts.decisionLog === undefined || ownLogs.size > 0
+      ? null
+      : new DecisionLogTail(opts.decisionLog);
+  // With per-run logs, each run's live events come from its own log only.
+  const ownTails = [...ownLogs].map(([runId, path]) => ({
+    runId,
+    tail: new DecisionLogTail(path),
+  }));
+  /** The run's own decision log for the replay join, or null (§1.2: never a shared log). */
+  const ownLogOf = (runId: string): string | null =>
+    ownLogs.get(runId) ??
+    (ownLogs.size === 0 && runs.size === 1 ? (opts.decisionLog ?? null) : null);
+  const trustOf = (runId: string) =>
+    runTrust({ runId, frames: frames?.provenance ?? "rendered", verified: null });
+
+  /** The joined timeline of one listed run, as `/timeline/<run>` serves it. */
+  const timelineView = (runId: string): TimelineView => {
+    const trust = trustOf(runId);
+    const frameCount = frames?.count(runId) ?? 0;
+    const unjoined = (code: TimelineCode): TimelineView => ({
+      runId,
+      mock: trust.mock,
+      watermark: trust.watermark,
+      joined: false,
+      code,
+      frameCount,
+      frames: [],
+      decisions: [],
+      unanchored: [],
+    });
+    const logPath = ownLogOf(runId);
+    const manifestPath = frames?.timelineFile?.(runId) ?? null;
+    if (logPath === null || manifestPath === null || frames === undefined)
+      return unjoined("TL_NO_TIMELINE");
+    // The task the run's gate is bound to comes from the operator, never from the log. With
+    // no single listed task the binding cannot be checked, so the join is refused.
+    const taskId = opts.tasks?.length === 1 ? opts.tasks[0] : undefined;
+    if (taskId === undefined) return unjoined("TL_LOG_BINDING");
+    // A missing own log is an empty one: the gate writes its log at its first decision, so a
+    // run with no call yet has no file (and once a record counts a line, an empty log is
+    // TL_LOG_AHEAD). Something at the path that is not a readable regular file (a symlink, a
+    // FIFO, a directory, a file over the size cap) is never read as empty: no join.
+    const log = readRegular(logPath);
+    if (log === null && !isAbsent(logPath)) return unjoined("TL_NO_TIMELINE");
+    const join = joinTimeline({
+      binding: { taskId, runId },
+      listedRuns: runs,
+      manifest: readManifest(manifestPath),
+      frameCount,
+      frameBytes: (index) => frames.read(runId, index)?.bytes ?? null,
+      log: log ?? Buffer.alloc(0),
+    });
+    if (!join.joined) return unjoined(join.code);
+    // No anchor covers a line after the last capture (§2.2; verdict #721, notes for B2). The
+    // join pins such a line to the last frame, which is exactly the frame no later capture's
+    // `logAfter` closes: pinned(d) is the last frame iff the last frame's `logAfter.lines < d`.
+    // With no frame at all, no line is covered. Those lines are never served as pinned.
+    const lastFrame = join.frames.at(-1)?.frame ?? null;
+    const kept = join.decisions.slice(-maxEvents);
+    return {
+      runId,
+      mock: trust.mock,
+      watermark: trust.watermark,
+      joined: true,
+      code: null,
+      frameCount,
+      // Allowlist: every field rebuilt from the join's closed values, none copied through.
+      frames: join.frames.map((f) => ({ frame: f.frame, straddles: [...f.straddles] })),
+      decisions: kept
+        .filter((d) => d.frame !== lastFrame)
+        .map((d) => ({
+          ordinal: d.ordinal,
+          call: d.call,
+          verdict: d.verdict,
+          accepted: d.accepted,
+          reasonCodes: [...d.reasonCodes],
+          namedAnotherTrial: d.namedAnotherTrial,
+          frame: d.frame,
+        })),
+      unanchored: kept
+        .filter((d) => d.frame === lastFrame)
+        .map((d) => ({ ordinal: d.ordinal, call: d.call })),
+    };
+  };
 
   let current: WatchState = {
     runs: [],
+    realRuns: [],
     events: [],
     omitted: 0,
     skipped: 0,
@@ -207,14 +356,36 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
     pilotRefused = frameLeaks(Buffer.from(JSON.stringify(view)), false, needles);
     pilot = pilotRefused ? null : view;
   };
+  const readLogs = () => {
+    if (tail !== null) {
+      tail.poll();
+      const log = tail.snapshot();
+      const projected = projectDecisions(log.records, { runs, tasks });
+      return { ...projected, malformed: log.malformed, present: log.present };
+    }
+    const events: WatchEvent[] = [];
+    let skipped = 0;
+    let malformed = 0;
+    let present = false;
+    for (const own of ownTails) {
+      own.tail.poll();
+      const log = own.tail.snapshot();
+      const projected = projectDecisions(log.records, { runs: new Set([own.runId]), tasks });
+      for (const event of projected.events) events.push({ ...event, seq: events.length + 1 });
+      skipped += projected.skipped;
+      malformed += log.malformed;
+      present ||= log.present;
+    }
+    return { events, skipped, malformed, present };
+  };
   const refresh = (): boolean => {
-    tail?.poll();
     pollPilot();
-    const log = tail?.snapshot() ?? { present: false, records: [], malformed: 0 };
-    const projected = projectDecisions(log.records, { runs, tasks });
+    const log = readLogs();
+    const projected = log;
     const omitted = Math.max(0, projected.events.length - maxEvents);
     const next: WatchState = {
-      runs: opts.runs.map((runId) => ({ runId, frames: frames?.count(runId) ?? 0 })),
+      runs: listed.map((runId) => ({ runId, frames: frames?.count(runId) ?? 0 })),
+      realRuns: listed.filter((runId) => !trustOf(runId).mock),
       events: omitted === 0 ? projected.events : projected.events.slice(omitted),
       omitted,
       skipped: projected.skipped + log.malformed,
@@ -352,12 +523,29 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
         return;
       }
     }
+    const timeline = TIMELINE_ROUTE.exec(url);
+    if (timeline) {
+      const runId = timeline[1] as string;
+      // The route checks the listing itself: the joiner's `TL_RUN` looks at records only, so a
+      // manifest with no record and a frame count of 0 would join for any run (verdict #721).
+      // An unlisted id gets the code alone: no run id echoed, no frame, no decision.
+      if (!runs.has(runId)) {
+        send(res, 404, "application/json; charset=utf-8", TIMELINE_UNLISTED);
+        return;
+      }
+      send(res, 200, "application/json; charset=utf-8", JSON.stringify(timelineView(runId)));
+      return;
+    }
     const match = FRAME_ROUTE.exec(url);
     if (match && frames !== undefined && runs.has(match[1] as string)) {
       const read = frames.read(match[1] as string, Number(match[2]));
       const frame = read === null ? null : servableFrame(read, needles);
       if (frame !== null) {
-        send(res, 200, frame.contentType, frame.bytes, { "Content-Security-Policy": FRAME_CSP });
+        send(res, 200, frame.contentType, frame.bytes, {
+          "Content-Security-Policy": FRAME_CSP,
+          // Machine mark on every frame of a mock run; the page draws the watermark over it.
+          ...(trustOf(match[1] as string).mock ? { "X-Myco-Mock": "1" } : {}),
+        });
         return;
       }
     }
