@@ -124,11 +124,29 @@ const DIR_FLAGS =
 /** Linux: a dir is listed, and its children reached, through its open fd. */
 const FD_DIR = process.platform === "linux" && existsSync("/proc/self/fd") ? "/proc/self/fd" : null;
 
-/** One dir a by-path walk opened: its path and the dir (device, inode) it named then. */
+/**
+ * How this platform's walks reach a child, and why (#578 F1). `fd` where `/proc/self/fd`
+ * exists (Linux). `path` anywhere else (macOS): Node has no `openat`, and macOS's
+ * `/dev/fd/<n>` can be neither listed nor walked through (ENOTDIR, ENOENT), so there a
+ * child can only be named by path. A `path` walk fails closed on any change to a dir it
+ * walks; `DirScope` says what that does not cover.
+ */
+export const DIR_WALK: { readonly via: "fd" | "path"; readonly reason: string } = FD_DIR
+  ? { via: "fd", reason: "/proc/self/fd: each child is reached through its parent's open fd" }
+  : {
+      via: "path",
+      reason: `no /proc/self/fd on ${process.platform}: each child is reached by path, and every dir from the walk's root is re-checked (dev, ino, ctime) after use`,
+    };
+
+/**
+ * One dir a by-path walk opened: its path and the dir it named then (device, inode), with
+ * its change time then. Read exactly (bigint), never as a rounded number.
+ */
 export interface OpenedLink {
   readonly path: string;
-  readonly dev: number;
-  readonly ino: number;
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly ctimeNs: bigint;
 }
 
 /**
@@ -140,15 +158,24 @@ export interface OpenedLink {
  *   cannot redirect the child's `lstat` or its open. The dir's fd stays open until `close()`.
  * - `path` (no `/proc`: macOS, or a test that asks for it): a child is `<dir path>/<name>`,
  *   looked up by path. `chain` holds every dir from the walk's root to this one as it was
- *   opened, and `intact()` re-`lstat`s each of them: a dir or an ancestor that no longer
- *   names the dir that was opened is caught. This is a check after use: a swap that is made
- *   and undone between the child's open and the `intact()` call is not caught.
+ *   opened, and `intact()` re-`lstat`s each of them against its dev, ino AND ctime then.
+ *   Swapping a dir means a rename, link or unlink in its parent, which moves the parent's
+ *   ctime (APFS also moves the renamed dir's own, which covers the root); undoing the swap
+ *   moves it again, and only root can set a ctime back. So a swap is caught even when it is
+ *   undone before the re-check, as is any other change to a chain dir while it is walked
+ *   (all fail closed: `swapped`). This is still a check after use, and it does not catch:
+ *   - a filesystem mounted over a chain dir and unmounted between a lookup and its re-check
+ *     (a mount moves no ctime; while it is mounted, the dev/ino check catches it);
+ *   - a swap and its undo inside one tick of the filesystem's clock since the dir's last
+ *     change, where timestamps are coarse (HFS+: 1 s; Linux ext4 without multigrain
+ *     timestamps: 1-10 ms). APFS stamps every change with a fresh nanosecond time;
+ *   - a swap of a dir above the walk's root, which is looked up again on every lookup.
  */
 export interface DirScope {
   readonly via: "fd" | "path";
   /** The path the walk `lstat`s and opens for the entry `name` of this dir. */
   readonly child: (name: string) => string;
-  /** `fd`: always true (nothing is reached by path). `path`: every dir in `chain` is unswapped. */
+  /** `fd`: always true (nothing is reached by path). `path`: no dir in `chain` changed. */
   readonly intact: () => boolean;
   /** `path` only: the dirs from the walk's root to this one, as opened. Empty for `fd`. */
   readonly chain: readonly OpenedLink[];
@@ -172,12 +199,21 @@ export type OpenedDir =
     }
   | { readonly ok: false; readonly code: NoFollowDirRefusal; readonly error?: unknown };
 
-/** True when every dir in `chain` is still at its path: a directory with the same dev/ino. */
+/**
+ * True when every dir in `chain` is still at its path, unchanged: a directory with the same
+ * dev, ino and ctime as when it was opened.
+ */
 function chainIntact(chain: readonly OpenedLink[]): boolean {
   for (const link of chain) {
     try {
-      const st = lstatSync(link.path);
-      if (!st.isDirectory() || st.dev !== link.dev || st.ino !== link.ino) return false;
+      const st = lstatSync(link.path, { bigint: true });
+      if (
+        !st.isDirectory() ||
+        st.dev !== link.dev ||
+        st.ino !== link.ino ||
+        st.ctimeNs !== link.ctimeNs
+      )
+        return false;
     } catch {
       return false;
     }
@@ -200,7 +236,7 @@ function chainIntact(chain: readonly OpenedLink[]): boolean {
  *   (`swapped`);
  * - read the entries: `fd` scope, from `/proc/self/fd/<fd>` (the opened dir itself);
  *   `path` scope, by path, then refuse (`swapped`) unless this dir and every ancestor still
- *   names the dir that was opened (see `DirScope` for what that does not catch);
+ *   names the dir that was opened, unchanged since (see `DirScope` for what that misses);
  * - stop after `maxEntries + 1` entries (`too-many`), so a huge tree cannot stall the walk.
  *
  * `.` and `..` are never returned. Every refusal is immediate and carries a code. An `fd`
@@ -226,6 +262,8 @@ export function openDirNoFollow(path: string, opts: OpenDirOptions): OpenedDir {
     if (!stat.isDirectory()) return { ok: false, code: "not-directory" };
     if (opts.expect && (stat.ino !== opts.expect.ino || stat.dev !== opts.expect.dev))
       return { ok: false, code: "swapped" };
+    // By path: pin the dir as opened, BEFORE its entries are read by path.
+    const pinned = via === "path" ? fstatSync(fd, { bigint: true }) : undefined;
     const names: string[] = [];
     const self = `${FD_DIR}/${fd}`;
     const dir = opendirSync(via === "fd" ? self : path);
@@ -238,8 +276,12 @@ export function openDirNoFollow(path: string, opts: OpenDirOptions): OpenedDir {
     } finally {
       dir.closeSync();
     }
-    const chain: readonly OpenedLink[] =
-      via === "path" ? [...(opts.parent?.chain ?? []), { path, dev: stat.dev, ino: stat.ino }] : [];
+    const chain: readonly OpenedLink[] = pinned
+      ? [
+          ...(opts.parent?.chain ?? []),
+          { path, dev: pinned.dev, ino: pinned.ino, ctimeNs: pinned.ctimeNs },
+        ]
+      : [];
     if (via === "path" && !chainIntact(chain)) return { ok: false, code: "swapped" };
     const scope: DirScope =
       via === "fd"

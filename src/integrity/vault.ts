@@ -714,8 +714,9 @@ export class VerdictVault {
  * its `lstat` saw, so a dir swapped for a symlink (to `/usr`, say) is refused, not walked.
  * Each child is reached through its parent's `DirScope`: on Linux the parent's open fd, so
  * a swap of an ancestor that was already listed cannot redirect the walk either; without
- * `/proc` (macOS) by path, with every ancestor re-checked after use (`DirScope` says what
- * that misses). A refused dir, a vanished dir, an ancestor found swapped or more than
+ * `/proc` (macOS) by path, with every ancestor re-checked (dev, ino, ctime) after use, so a
+ * swap is caught even if undone (`DirScope` says what that misses). A refused dir, a
+ * vanished dir, an ancestor found swapped or changed, or more than
  * `VAULT_LIST_LIMIT_ENTRIES` entries adds an `unexpected-file` violation (fail closed)
  * instead of throwing out of the check.
  *
@@ -777,8 +778,8 @@ export function listRunTree(
           if (!walk(child, childAt, st, listed.scope)) return false;
         } else out.push(child);
       }
-      // By path (no /proc): an ancestor swapped while this dir's children were looked up
-      // is caught here, after the fact; see `DirScope`.
+      // By path (no /proc): an ancestor swapped (or changed) while this dir's children were
+      // looked up is caught here, after the fact, even if undone; see `DirScope`.
       if (!listed.scope.intact()) refuse(rel, "swapped");
       return true;
     } finally {

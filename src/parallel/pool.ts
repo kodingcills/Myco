@@ -245,9 +245,9 @@ export type LstatProbe = (path: string, named?: string) => Stats;
  * Each child (its `lstat`, a dir's open, a file's open) is reached through its parent's
  * `DirScope`. On Linux that is the parent's open fd, so a swap of an ancestor dir that was
  * already listed cannot redirect the scan. Without `/proc` (macOS) children are reached by
- * path and every ancestor is re-checked after each dir listing and each file read: a swap
- * still in place then is caught (the scan is incomplete and that file's bytes are not
- * scanned), but a swap made and undone between the open and the re-check is not.
+ * path and every dir from the root down is re-checked (dev, ino, ctime) after each dir
+ * listing and each file read: a swap, even one undone before the re-check, makes the scan
+ * incomplete, and that file's bytes are not scanned. `DirScope` says what that misses.
  *
  * A listed name whose `lstat` throws makes the scan incomplete. At most `SCAN_LIMIT_BYTES`
  * of file content and `SCAN_LIMIT_ENTRIES` entries.
@@ -336,8 +336,9 @@ export function scanTree(
         if (n <= 0) break;
         off += n;
       }
-      // By path (no /proc): if an ancestor no longer names the dir that was opened, the
-      // bytes may be another tree's. Drop them, unscanned, and mark the scan incomplete.
+      // By path (no /proc): if a dir from the root down changed since it was opened (a
+      // swap, even one undone), the bytes may be another tree's. Drop them, unscanned, and
+      // mark the scan incomplete.
       if (parent && !parent.intact()) {
         complete = false;
         return;

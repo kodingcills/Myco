@@ -31,7 +31,11 @@ import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { readDirNoFollow, readRegularNoBlock } from "../../src/integrity/nonblocking-read.ts";
+import {
+  DIR_WALK,
+  readDirNoFollow,
+  readRegularNoBlock,
+} from "../../src/integrity/nonblocking-read.ts";
 import {
   type IntegrityViolation,
   listRunTree,
@@ -54,12 +58,13 @@ import { CALC_ORACLE_SOURCES } from "../../src/parallel/throughput.ts";
 const UNIX = process.platform !== "win32";
 
 /**
- * Both ways a walk reaches a child: through the parent's open fd (Linux), and by path with
- * every ancestor re-checked (no `/proc`, as on macOS). Without `/proc` both rows walk by
- * path, so macOS runs the by-path walk twice.
+ * Both ways a walk reaches a child: the platform's default (`DIR_WALK`: through the parent's
+ * open fd on Linux; by path on macOS) and by path with every ancestor re-checked, forced.
+ * Without `/proc` both rows walk by path, so macOS runs the by-path walk twice; the label
+ * says which walk the first row really ran.
  */
 const MODES = [
-  { name: "via fd", byPath: false },
+  { name: `default walk: ${DIR_WALK.via}`, byPath: false },
   { name: "by path", byPath: true },
 ] as const;
 

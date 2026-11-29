@@ -6,6 +6,10 @@
  * wrapper renames the dir away and puts a symlink to another dir at its path. Listing through
  * `/proc/self/fd/<fd>` still names the original dir (same inode, now renamed), so the
  * original names come back. A listing by path would follow the symlink.
+ *
+ * Without `/proc` (macOS) the listing IS by path; there the same swap is refused (`swapped`)
+ * by the re-check after the listing, never listed. That runs everywhere but Windows, and on
+ * a platform other than Linux it first asserts that by path is the platform's walk.
  */
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -28,7 +32,7 @@ vi.mock("node:fs", async (importOriginal) => {
   return { ...real, default: { ...real, opendirSync }, opendirSync };
 });
 
-const { readDirNoFollow } = await import("../../src/integrity/nonblocking-read.ts");
+const { DIR_WALK, readDirNoFollow } = await import("../../src/integrity/nonblocking-read.ts");
 
 let base: string;
 beforeEach(() => {
@@ -52,5 +56,23 @@ describe.skipIf(process.platform !== "linux")("readDirNoFollow lists the opened 
     const r = readDirNoFollow(dir, { maxEntries: 10 });
     expect(race.path).toBe(""); // the swap really happened, mid-call
     expect(r.ok && [...r.names]).toEqual(["mine"]);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("readDirNoFollow by path (no /proc)", () => {
+  it("the same swap is refused (swapped), never listed", () => {
+    // Off Linux this is not a test-only mode: it is the walk the platform runs.
+    if (process.platform !== "linux") expect(DIR_WALK.via).toBe("path");
+    const dir = join(base, "d");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "mine"), "");
+    mkdirSync(join(base, "other"));
+    writeFileSync(join(base, "other", "theirs"), "");
+    race.path = dir;
+    race.away = join(base, "d-away");
+    race.other = join(base, "other");
+    const r = readDirNoFollow(dir, { maxEntries: 10, byPath: true });
+    expect(race.path).toBe(""); // the swap really happened, mid-call
+    expect(r).toMatchObject({ ok: false, code: "swapped" });
   });
 });
