@@ -146,6 +146,8 @@ function fakeVm(
   const warmupSleeps: number[] = [];
   /** Every fake-HCU event across probes (`hcu-open`, `hcu-screenshot`, `hcu-close`). */
   const hcuLog: string[] = [];
+  /** The snapshot each reset was asked for (#770: the plan's, named explicitly). */
+  const resetSnapshots: string[] = [];
   const backend: VmBackend = {
     async probeHcu(log) {
       probes++;
@@ -159,8 +161,9 @@ function fakeVm(
         },
       });
     },
-    async reset() {
+    async reset(snapshot) {
       events.push("reset");
+      resetSnapshots.push(snapshot);
       if (o.failReset) throw new Error("utm said no");
       return { bootClass: o.bootClass === undefined ? "cold" : o.bootClass };
     },
@@ -199,7 +202,7 @@ function fakeVm(
       };
     },
   };
-  return { backend, guest, events, warmupSleeps, hcuLog, built: 0 };
+  return { backend, guest, events, warmupSleeps, hcuLog, resetSnapshots, built: 0 };
 }
 
 interface SpawnCall {
@@ -529,7 +532,7 @@ describe("VM step failures are code-only harness faults", () => {
     const claude = fakeClaude(() => ({ stdout: resultJson("x\nDONE") }));
     const driver = liveVmDriver(
       { spawn: claude.spawn, command: "claude", env: {}, envAllowlist: CHILD_ENV_ALLOWLIST },
-      { backend: vm.backend, repoRoot: ROOT },
+      { backend: vm.backend, repoRoot: ROOT, trialSnapshot: config().trialSnapshot },
     );
     const ctx = ctxFor("r1p-fc-v1-001-a1");
     const t = driver.transport(ctx);
@@ -2052,7 +2055,7 @@ describe("#691: the live driver deploys the in-guest agent after each reset, bef
     const vm = fakeVm();
     const ac = new AbortController();
     const backend: VmBackend = {
-      reset: () => vm.backend.reset(),
+      reset: (s) => vm.backend.reset(s),
       async deploy() {
         await vm.backend.deploy();
         ac.abort();
@@ -2062,7 +2065,7 @@ describe("#691: the live driver deploys the in-guest agent after each reset, bef
     };
     const trialDir = tmp();
     const step = new VmTrialStep(
-      { backend, repoRoot: ROOT },
+      { backend, repoRoot: ROOT, trialSnapshot: config().trialSnapshot },
       { task: task1(), runId: "k", trialKey: "r1p-fc-v1-001-a1", trialDir, signal: ac.signal },
     );
     const fault = await step.prepare().then(
@@ -2182,7 +2185,7 @@ describe("#733 B1 (lead ruling 13:38Z): the pre-agent HCU check is a harness fau
     const vm = fakeVm();
     const ac = new AbortController();
     const backend: VmBackend = {
-      reset: () => vm.backend.reset(),
+      reset: (s) => vm.backend.reset(s),
       deploy: () => vm.backend.deploy(),
       async open() {
         const ch = await vm.backend.open();
@@ -2200,7 +2203,7 @@ describe("#733 B1 (lead ruling 13:38Z): the pre-agent HCU check is a harness fau
       probeHcu: (log) => vm.backend.probeHcu(log),
     };
     const step = new VmTrialStep(
-      { backend, repoRoot: ROOT },
+      { backend, repoRoot: ROOT, trialSnapshot: config().trialSnapshot },
       {
         task: task1(),
         runId: "k",
@@ -2223,7 +2226,7 @@ describe("#733 B1 (lead ruling 13:38Z): the pre-agent HCU check is a harness fau
     for (const mode of ["unreachable", "no-screenshot"] as const) {
       const vm = fakeVm({ hcu: mode });
       const step = new VmTrialStep(
-        { backend: vm.backend, repoRoot: ROOT },
+        { backend: vm.backend, repoRoot: ROOT, trialSnapshot: config().trialSnapshot },
         {
           task: task1(),
           runId: "k",
@@ -2462,7 +2465,7 @@ describe("#731 (N1 from #698): a deploy is accepted only on exit 0 AND the DEPLO
 
   const prepareOnce = async (vm: ReturnType<typeof vmWithRealDeploy>) => {
     const step = new VmTrialStep(
-      { backend: vm.backend, repoRoot: ROOT },
+      { backend: vm.backend, repoRoot: ROOT, trialSnapshot: config().trialSnapshot },
       {
         task: task1(),
         runId: "k",
@@ -2652,7 +2655,7 @@ describe("#734: the R1 step opens the seeded document in Calc before the agent s
     const vm = fakeVm();
     const ac = new AbortController();
     const backend: VmBackend = {
-      reset: () => vm.backend.reset(),
+      reset: (s) => vm.backend.reset(s),
       deploy: () => vm.backend.deploy(),
       async open() {
         const ch = await vm.backend.open();
@@ -2667,7 +2670,7 @@ describe("#734: the R1 step opens the seeded document in Calc before the agent s
       probeHcu: (log) => vm.backend.probeHcu(log),
     };
     const step = new VmTrialStep(
-      { backend, repoRoot: ROOT },
+      { backend, repoRoot: ROOT, trialSnapshot: config().trialSnapshot },
       {
         task: task1(),
         runId: "k",
@@ -2753,5 +2756,28 @@ describe("#734: the R1 step opens the seeded document in Calc before the agent s
     );
     await expect(p).rejects.toThrow("no listener");
     expect(t).toBeGreaterThanOrEqual(2_000);
+  });
+});
+
+describe("#770: the R1 launch resets onto the plan's snapshot and records it on every row", () => {
+  it("every reset is named the config's trialSnapshot, and every decided row records it", async () => {
+    const vm = fakeVm();
+    const claude = fakeClaude(
+      () => ({ stdout: resultJson("Edited.\nDONE") }),
+      (call) => {
+        const key = call.options.cwd?.toString().split("/").pop() as string;
+        const task = PUBLISHED.find((t) => key.includes(t.taskId));
+        if (task !== undefined) vm.guest.set(guestDoc(key), Buffer.from(scriptedDocument(task)));
+      },
+    );
+    const out = tmp();
+    // Not the script's default: the launch must pass the plan's value, not a constant.
+    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v7" };
+    const r = await launchR1Live(r1Opts(cfg, out), deps(vm, claude));
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(vm.resetSnapshots).toEqual(["trial-base-v7", "trial-base-v7"]);
+    const ends = ledgerEnds(out);
+    expect(ends.map((e) => e.outcome)).toEqual(["decided", "decided"]);
+    expect(ends.map((e) => e.armRow?.trialSnapshot)).toEqual(["trial-base-v7", "trial-base-v7"]);
   });
 });
