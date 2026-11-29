@@ -437,7 +437,17 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
   const SELF_CHECK_FORBIDDEN =
     /\.env\b|\bevaluat|get_file|setup_controller|cache_dir|task_config|\bexample\b|\bgold\b|expected|fixture|oracle|result\.txt|evaluation_examples|\bopen\(|\bos\.(?!rmdir\(cwd\)|getcwd\(\))|glob|urllib|requests|socket(?!\.create_connection\(\(host, port\), timeout=CHECK_TIMEOUT_S\))|__closure__|cell_contents|__globals__|__self__|__dict__|__func__|__code__|__getattribute__|__import__|\bgc\b|\bsys\b(?!\.executable\b)|inspect|ctypes|importlib|\bvars\(|\bglobals\(|\blocals\(|\beval\(|\bexec\(/;
   /** #817: the sandbox's shape (SANDBOX_COMMAND and SANDBOX_SETUP), and no unsandboxed launch. */
-  const SANDBOX_FLAGS = ["--user", "--map-root-user", "--mount", "--net", "--pid", "--ipc", "--uts", "--fork", "--kill-child"];
+  const SANDBOX_FLAGS = [
+    "--user",
+    "--map-root-user",
+    "--mount",
+    "--net",
+    "--pid",
+    "--ipc",
+    "--uts",
+    "--fork",
+    "--kill-child",
+  ];
   const SANDBOX_STEPS = [
     'mount -t tmpfs -o size=1m,mode=0755,nosuid,nodev myco-probe "$root" || fail',
     'case $runner/ in "$r"/*) fail ;; esac',
@@ -456,7 +466,8 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
       if (!command.includes(`"${flag}"`)) out.push(`SANDBOX_COMMAND lacks ${flag}`);
     const setup = raw.match(/SANDBOX_SETUP = r"""([\s\S]*?)"""/)?.[1] ?? "";
     const lines = setup.split("\n").map((l) => l.trim());
-    for (const step of SANDBOX_STEPS) if (!lines.includes(step)) out.push(`SANDBOX_SETUP lacks ${step}`);
+    for (const step of SANDBOX_STEPS)
+      if (!lines.includes(step)) out.push(`SANDBOX_SETUP lacks ${step}`);
     // Binds: only the system directories and the interpreter's prefix.
     const binds = setup.match(/^for d in (.*); do$/m)?.[1];
     if (binds !== '/usr /bin /sbin /lib /lib32 /lib64 /libx32 "$prefix"')
@@ -467,7 +478,8 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
     const runs = [...host.matchAll(/subprocess\.run\(\s*([^,]+),/g)].map((m) => m[1]?.trim());
     if (runs.join(" | ") !== "list(SANDBOX_COMMAND) + [cwd | self.argv")
       out.push(`the hook runs ${runs.join(" | ")}`);
-    if (/sys\.executable,\s*"-I"/.test(host)) out.push("the hook starts the probe interpreter itself");
+    if (/sys\.executable,\s*"-I"/.test(host))
+      out.push("the hook starts the probe interpreter itself");
     return out;
   };
   const GUEST_FORBIDDEN =
@@ -662,9 +674,18 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
           "the hook starts the probe interpreter itself",
         ]),
       );
-      const connect = "        return socket.create_connection((host, port), timeout=CHECK_TIMEOUT_S)";
-      expect(plant(connect, `        socket.create_connection((host, 9), timeout=CHECK_TIMEOUT_S)\n${connect}`)).toEqual(
-        expect.arrayContaining([expect.stringContaining("names socket"), expect.stringContaining("opens other connections")]),
+      const connect =
+        "        return socket.create_connection((host, port), timeout=CHECK_TIMEOUT_S)";
+      expect(
+        plant(
+          connect,
+          `        socket.create_connection((host, 9), timeout=CHECK_TIMEOUT_S)\n${connect}`,
+        ),
+      ).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("names socket"),
+          expect.stringContaining("opens other connections"),
+        ]),
       );
       expect(plant(connect, `        os.listdir("cache")\n${connect}`)).toEqual([
         expect.stringContaining("names os."),

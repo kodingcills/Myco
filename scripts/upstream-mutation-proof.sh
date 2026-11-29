@@ -516,8 +516,12 @@ run_mutant S12-prereg-sandbox-pin-drift "$J" '"probeSandboxSha256": "' '"probeSa
 run_mutant S13-analysis-counts-unisolated-self-check "$P" '    reasons.push("SELF_CHECK_NOT_ISOLATED");' '    void 0;' "$TP"
 run_mutant S14-shape-check-skips-isolation-boundary "$P" '    isolation.boundary !== SELF_CHECK_ISOLATION_BOUNDARY ||' '' "$TP"
 run_mutant S15-shape-check-accepts-a-fallback "$P" '    !isolation.fallback.startsWith("None") ||' '' "$TP"
-run_mutant S16-static-check-misses-network-namespace "$TX" 'const SANDBOX_FLAGS = ["--user", "--map-root-user", "--mount", "--net",' 'const SANDBOX_FLAGS = ["--user", "--map-root-user", "--mount",' "$TX"
-run_mutant S17-static-check-misses-fallback "$TX" 'if (/sys\.executable,\s*"-I"/.test(host)) out.push("the hook starts the probe interpreter itself");' 'void host;' "$TX"
+run_mutant S16-static-check-misses-network-namespace "$TX" '    "--mount",
+    "--net",
+' '    "--mount",
+' "$TX"
+run_mutant S17-static-check-misses-fallback "$TX" '    if (/sys\.executable,\s*"-I"/.test(host))
+      out.push("the hook starts the probe interpreter itself");' '    void host;' "$TX"
 run_mutant S18-rulings-skip-06-29Z "$P" '  "2026-11-29T06:29Z",
 ] as const;' '] as const;' "$TP"
 if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark; then

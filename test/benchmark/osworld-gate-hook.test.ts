@@ -653,7 +653,13 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         // The setup's arguments: its root (the fresh directory), the descriptor, the
         // interpreter, the runner's working directory (for the overlap refusal) and the program.
         const rest = argv.slice(c.sandboxCommand.length);
-        expect(rest).toEqual([s.cwd, String((s.passFds as number[])[0]), c.python, s.runnerCwd, "PROBE_PROCESS"]);
+        expect(rest).toEqual([
+          s.cwd,
+          String((s.passFds as number[])[0]),
+          c.python,
+          s.runnerCwd,
+          "PROBE_PROCESS",
+        ]);
         expect(s.setupSha256).toBe(c.sandboxSetupSha256);
         expect(s.sourceSha256).toBe(c.probeProcessSha256);
         expect(s.env).toEqual({ PATH: c.sandboxPath });
@@ -663,9 +669,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         expect(s.cwdRemoved).toBe(true);
         expect(s.closeFds).toBe(true);
         expect(s.passFds).toHaveLength(1);
-        expect(s.passedPeers).toEqual([
-          { peer: ["127.0.0.1", b.desktopPort], type: 1, family: 2 },
-        ]);
+        expect(s.passedPeers).toEqual([{ peer: ["127.0.0.1", b.desktopPort], type: 1, family: 2 }]);
         expect(s.inputKeys).toEqual(["host", "port", "script"]);
         expect(s.inputScriptIsDump).toBe(true);
         expect((s.input as { host: string }).host).toBe("127.0.0.1");
@@ -709,11 +713,19 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           expect(v.listeners, where).toEqual(NO_LISTENER_HIT);
           const r = v.reply;
           // CPython's own locale coercion sets LC_CTYPE; nothing else crosses (env -i).
-          expect(r.env.filter((k) => k !== "LC_CTYPE"), where).toEqual([]);
+          expect(
+            r.env.filter((k) => k !== "LC_CTYPE"),
+            where,
+          ).toEqual([]);
           expect(r.argv, where).toEqual(["-c"]);
           expect(r.isolated, where).toBe(1);
           expect(r.cwd, where).toBe("/");
-          expect(r.root.filter((e) => !["bin", "sbin", "lib", "lib32", "lib64", "libx32", "usr"].includes(e)), where).toEqual([]);
+          expect(
+            r.root.filter(
+              (e) => !["bin", "sbin", "lib", "lib32", "lib64", "libx32", "usr"].includes(e),
+            ),
+            where,
+          ).toEqual([]);
           expect(r.root, where).toContain("usr");
           expect(r.pid, where).toBe(1);
           expect(r.fds, where).toEqual([0, 1, 2, 3]);
@@ -797,7 +809,11 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           );
           const tc = r[`tupleConnect.${phase}.control`] as Route;
           expect(tc.leak, phase).toBe("connected; connected; connected");
-          expect(tc.listeners, phase).toEqual({ tcp: ["LEAK"], unix: ["LEAK"], abstract: ["LEAK"] });
+          expect(tc.listeners, phase).toEqual({
+            tcp: ["LEAK"],
+            unix: ["LEAK"],
+            abstract: ["LEAK"],
+          });
         }
       });
 

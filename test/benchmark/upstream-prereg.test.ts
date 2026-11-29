@@ -118,7 +118,9 @@ const row = (taskId: string, over: Partial<PublicR1Row> = {}): PublicR1Row => ({
 const allRows = (over: (id: string, i: number) => Partial<PublicR1Row> = () => ({})) => [
   ...[...SUBSET].map((id, i) => row(id, over(id, i))),
   ...[...SUBSET].map((id) => row(id, { arm: "no-gate", gateVerdict: null })),
-  ...[...SUBSET].map((id) => row(id, { arm: "self-check", gateVerdict: null, selfCheckProbe: "ok" })),
+  ...[...SUBSET].map((id) =>
+    row(id, { arm: "self-check", gateVerdict: null, selfCheckProbe: "ok" }),
+  ),
 ];
 
 describe("draft public-R1 pre-registration: the rulings' fields", () => {
@@ -208,23 +210,36 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
       /^src\/gate-hooks\/osworld\/myco_done_gate\.py#PROBE_PROCESS, run inside the sandbox/,
     );
     expect(sc.probeProcess).toMatch(/Defence in depth, not the boundary/);
-    expect(sc.probeProcess).toMatch(/these hooks are not what keeps the probe from ground truth or other addresses: the sandbox is/);
-    expect(sc.probeSandbox).toMatch(/unshare --user --map-root-user --mount --net --pid --ipc --uts --fork --kill-child/);
+    expect(sc.probeProcess).toMatch(
+      /these hooks are not what keeps the probe from ground truth or other addresses: the sandbox is/,
+    );
+    expect(sc.probeSandbox).toMatch(
+      /unshare --user --map-root-user --mount --net --pid --ipc --uts --fork --kill-child/,
+    );
     expect(sc.probeSandbox).toMatch(/setpriv --no-new-privs --inh-caps=-all --bounding-set=-all/);
-    expect(sc.isolation).toMatchObject({ boundary: "operating-system", rowField: "selfCheckProbe" });
+    expect(sc.isolation).toMatchObject({
+      boundary: "operating-system",
+      rowField: "selfCheckProbe",
+    });
     expect((sc.isolation as Obj).fallback).toMatch(/^None\. /);
-    expect(sc.evidenceStatus).toMatch(/^Evidence only when every arm-\(c\) row records that its episode's probe ran in the operating-system sandbox/);
+    expect(sc.evidenceStatus).toMatch(
+      /^Evidence only when every arm-\(c\) row records that its episode's probe ran in the operating-system sandbox/,
+    );
     expect(sc.evidenceStatus).toMatch(/SELF_CHECK_NOT_ISOLATED/);
     expect(sc.enforcedBy).toMatch(/^The operating system \(lead decision 2026-11-29T06:29Z, #817/);
     expect(sc.enforcedBy).toMatch(/_imp\.create_builtin and _posixsubprocess\.fork_exec/);
-    expect(sc.enforcedBy).toMatch(/with the probe's audit hooks kept and with them removed and the SHA-256 pin bypassed/);
+    expect(sc.enforcedBy).toMatch(
+      /with the probe's audit hooks kept and with them removed and the SHA-256 pin bypassed/,
+    );
     expect(sc.enforcedBy).toMatch(/Defence in depth, not the boundary/);
     expect(sc.enforcedBy).toMatch(/V1 to V4/);
     expect(sc.enforcedBy).toMatch(/Not enforced at runtime: the hook's own code/);
     // The #741 round-4 false claims are gone: no "deny-by-default" audit hook that ends the
     // probe on a process launch or another address.
     for (const k of ["transport", "probeProcess", "enforcedBy", "budgetParity", "failClosed"])
-      expect(sc[k], k).not.toMatch(/deny-by-default|process launch, new hook or other address|connecting it to the controller address/);
+      expect(sc[k], k).not.toMatch(
+        /deny-by-default|process launch, new hook or other address|connecting it to the controller address/,
+      );
     expect(sc.enforcedBy).not.toMatch(/imports only json, re, shlex, subprocess and time/);
     expect(sc.when).toMatch(/^On the episode's first DONE/);
     expect(sc.onDone).toMatch(/^The first DONE becomes upstream's own WAIT special action/);
@@ -491,13 +506,37 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
       // #817: the OS boundary is stated, pinned, without fallback, with its row field and
       // evidence status; the 06:29Z decision is cited.
       ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => delete at(p, "arms", 2, "selfCheck").isolation],
-      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => (at(p, "arms", 2, "selfCheck", "isolation").boundary = "python-audit-hook")],
-      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => (at(p, "arms", 2, "selfCheck", "isolation").mechanism = "a deny-by-default audit hook")],
-      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => (at(p, "arms", 2, "selfCheck", "isolation").fallback = "Run unsandboxed when unshare is missing.")],
-      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => (at(p, "arms", 2, "selfCheck", "isolation").rowField = "probe")],
-      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => (at(p, "arms", 2, "selfCheck").probeSandboxSha256 = "PENDING")],
-      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => delete at(p, "arms", 2, "selfCheck").evidenceStatus],
-      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => (at(p, "arms", 2, "selfCheck").evidenceStatus = "Evidence.")],
+      [
+        "SELF_CHECK_ISOLATION_NOT_STATED",
+        (p) => (at(p, "arms", 2, "selfCheck", "isolation").boundary = "python-audit-hook"),
+      ],
+      [
+        "SELF_CHECK_ISOLATION_NOT_STATED",
+        (p) =>
+          (at(p, "arms", 2, "selfCheck", "isolation").mechanism = "a deny-by-default audit hook"),
+      ],
+      [
+        "SELF_CHECK_ISOLATION_NOT_STATED",
+        (p) =>
+          (at(p, "arms", 2, "selfCheck", "isolation").fallback =
+            "Run unsandboxed when unshare is missing."),
+      ],
+      [
+        "SELF_CHECK_ISOLATION_NOT_STATED",
+        (p) => (at(p, "arms", 2, "selfCheck", "isolation").rowField = "probe"),
+      ],
+      [
+        "SELF_CHECK_ISOLATION_NOT_STATED",
+        (p) => (at(p, "arms", 2, "selfCheck").probeSandboxSha256 = "PENDING"),
+      ],
+      [
+        "SELF_CHECK_ISOLATION_NOT_STATED",
+        (p) => delete at(p, "arms", 2, "selfCheck").evidenceStatus,
+      ],
+      [
+        "SELF_CHECK_ISOLATION_NOT_STATED",
+        (p) => (at(p, "arms", 2, "selfCheck").evidenceStatus = "Evidence."),
+      ],
       ["RULINGS_NOT_CITED", (p) => (p.rulings as Obj[]).pop()],
       ["RULINGS_NOT_CITED", (p) => (p.ruling = (p.ruling as string).replace("06:29Z", "06:3xZ"))],
     ];
