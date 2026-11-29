@@ -247,8 +247,7 @@ export class PolicyGuard {
 
   /** An actuator off the closed list is refused before anything is read or logged. */
   #actuator(actuator: ActuatorId): void {
-    if (typeof actuator !== "string" || !ACTUATOR_SET.has(actuator))
-      throw new PolicyActuatorError();
+    if (!ACTUATOR_SET.has(actuator)) throw new PolicyActuatorError();
   }
 
   get configSha256(): string {

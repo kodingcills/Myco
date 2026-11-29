@@ -25,12 +25,12 @@ import {
   POLICY_RULE_KINDS,
   RULE_CODE,
 } from "../../src/policy/codes.ts";
-import type { ActionFacts } from "../../src/policy/engine.ts";
+import { type ActionFacts, createPolicyEngine, PolicyScopeError } from "../../src/policy/engine.ts";
 import {
   MAX_POLICY_RECORD_ENTRIES,
   POLICY_LOG_SCHEMA,
   PolicyActuatorError,
-  type PolicyGuard,
+  PolicyGuard,
   startPolicy,
   UnrecognisedAction,
 } from "../../src/policy/guard.ts";
@@ -242,6 +242,17 @@ describe("#600 round 2: the guard is bound to one trial and its log stays closed
     const ok = startPolicy({ ...base, trial: TRIAL });
     expect(ok.ok).toBe(true);
     if (ok.ok) expect({ runId: ok.guard.runId, taskId: ok.guard.taskId }).toEqual(TRIAL);
+  });
+
+  it("the constructor refuses an unbound guard too (the path tests use)", () => {
+    const f = fixture();
+    const engine = createPolicyEngine("a".repeat(64), null, {
+      originalDocument: f.original,
+      documentDir: f.docDir,
+    });
+    for (const trial of [undefined, {}, { runId: "run-1", taskId: "" }])
+      expect(() => new PolicyGuard(engine, null, 1000, trial as never)).toThrow(PolicyScopeError);
+    expect(new PolicyGuard(engine, null, 1000, TRIAL).runId).toBe(TRIAL.runId);
   });
 
   it("the binding is the guard's own: a caller's trial object edited later changes nothing", () => {
