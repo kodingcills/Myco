@@ -37,8 +37,14 @@
 # Resume (TIF-734, lead ruling 2026-11-27 15:44Z): MYCO_TRIAL_BASE_RESUME_FROM=5b finishes a build
 # that stopped at 5b, on the SAME running guest, with the SAME <evidence-dir>. It refuses unless
 # the earlier run's evidence is there (deny, the cold boot in place, verify, probes, 14b), the VM
-# is running, egress is denied, and the guest is the same instance: the computer-use.exe pid that
-# 14b recorded is still alive in an interactive session and Windows booted before that record.
+# is running, egress is denied, and the guest is the same instance (#749 item 1): 14b holds
+# exactly one computer-use.exe pid in an interactive session with its `pid=`, `pid_start=` and
+# `boot_utc=` markers, and a fresh read-only guest read shows that pid still alive in an
+# interactive session with pid_start and boot_utc EQUAL to the record. No marker, no resume.
+# Nothing compares the guest clock with host time: the guest clock drifts (Windows Time is not
+# running), so only guest values are compared, with guest values. The identity read
+# (scripts/trial-base/guest-identity.ps1) goes in as an encoded command, never as a copied file,
+# and nothing is written to the guest before it passes (#749 item 2).
 # It then re-proves egress (verify + probes) and HCU (5b) and takes the snapshot (6), exactly as
 # a fresh build ends. It never restores, never opens egress and never re-runs maintenance.
 #
@@ -57,6 +63,7 @@ CFG=${VM_SSH_CONFIG:-$HOME/VMs/myco-win11/ssh_config}
 GUEST_PS='C:\Users\myco\trial-base-maintenance.ps1'
 HCU_DIR=${MYCO_TRIAL_BASE_HCU_DIR:-}
 GUEST_HCU_PS='C:\myco\bin\myco-hcu.ps1'
+GUEST_IDENTITY_PS="$REPO/scripts/trial-base/guest-identity.ps1"
 RESUME_FROM=${MYCO_TRIAL_BASE_RESUME_FROM:-}
 # Fixed, not overridable: HCU's first call on a fresh boot can time out (TIF-734 build 1).
 HCU_PROBE_ATTEMPTS=3
@@ -97,17 +104,23 @@ if [ -n "$HCU_DIR" ]; then
   done
   (cd "$HCU_DIR" && shasum -a 256 -c SHA256SUMS >/dev/null 2>&1) || die "MYCO_TRIAL_BASE_HCU_DIR does not match its SHA256SUMS"
   if [ "${MYCO_BUILD_TRIAL_BASE_TEST:-}" = 1 ]; then
-    [ -n "${MYCO_VM_SCRIPTS:-}" ] && [ "$VM" != "$HOME/VMs/myco-win11/scripts" ] \
+    # Fully resolved paths (#760 N2): the default spelled with a trailing slash, or reached
+    # through a symlink, is still the real VM scripts. An unresolvable path is refused.
+    VM_REAL=$(CDPATH='' cd -P -- "$VM" 2>/dev/null && pwd -P) || VM_REAL=""
+    VM_DEFAULT_REAL=$(CDPATH='' cd -P -- "$HOME/VMs/myco-win11/scripts" 2>/dev/null && pwd -P) || VM_DEFAULT_REAL=""
+    [ -n "${MYCO_VM_SCRIPTS:-}" ] && [ -n "$VM_REAL" ] && [ "$VM_REAL" != "$VM_DEFAULT_REAL" ] \
       || die "MYCO_BUILD_TRIAL_BASE_TEST=1 is for the stubbed host test only (MYCO_VM_SCRIPTS must point at stubs)"
     HCU_PIN_CU=${MYCO_TEST_HCU_PIN_CU:-$HCU_PIN_CU}
     HCU_PIN_PROVIDER=${MYCO_TEST_HCU_PIN_PROVIDER:-$HCU_PIN_PROVIDER}
     HCU_RETRY_S=${MYCO_TEST_HCU_RETRY_S:-$HCU_RETRY_S}
     HCU_PROBE_WAIT_S=${MYCO_TEST_HCU_PROBE_WAIT_S:-$HCU_PROBE_WAIT_S}
   fi
-  pin_of() { sed -nE "s/^([0-9a-f]{64})[[:space:]]+\*?$1\$/\1/p" "$HCU_DIR/SHA256SUMS" | head -n 1; }
-  [ "$(pin_of computer-use.exe)" = "$HCU_PIN_CU" ] \
+  # #760 N1: hash each binary itself and compare it with its pin. No lookup in SHA256SUMS by
+  # name, so a decoy line there (e.g. `computer-useXexe` holding the pinned digest) proves nothing.
+  sha_of() { shasum -a 256 "$HCU_DIR/$1" | cut -d ' ' -f 1; }
+  [ "$(sha_of computer-use.exe)" = "$HCU_PIN_CU" ] \
     || die "MYCO_TRIAL_BASE_HCU_DIR: computer-use.exe is not the pinned HCU build ($HCU_PIN_CU)"
-  [ "$(pin_of computer-use-windows-provider.exe)" = "$HCU_PIN_PROVIDER" ] \
+  [ "$(sha_of computer-use-windows-provider.exe)" = "$HCU_PIN_PROVIDER" ] \
     || die "MYCO_TRIAL_BASE_HCU_DIR: computer-use-windows-provider.exe is not the pinned HCU build ($HCU_PIN_PROVIDER)"
 fi
 has_snapshot "$NEW" && die "snapshot '$NEW' already exists; never overwrite a trial base (pick a new version name)"
@@ -228,28 +241,60 @@ for f in 11-egress-deny.log 13-egress-verify.log 14-probe-denied.json 14b-hcu-ve
 done
 grep -q '^step 5 boot in place: class=cold ' "$OUT/boot-classes.log" \
   || die "resume: boot-classes.log records no cold boot in place"
-MARK_PID=$(sed -nE 's/^verify: computer-use\.exe pid ([0-9]+) session [1-9][0-9]*$/\1/p' "$OUT/14b-hcu-verify.log" | tail -n 1)
-[ -n "$MARK_PID" ] || die "resume: 14b-hcu-verify.log holds no instance marker (computer-use.exe pid in an interactive session)"
-# The 5b record's mtime, portable (GNU `stat -f` prints the filesystem block; #746 B1).
-MARK_UTC=$(python3 -c 'import os, sys; print(int(os.stat(sys.argv[1]).st_mtime))' "$OUT/14b-hcu-verify.log")
-[[ "$MARK_UTC" =~ ^[0-9]+$ ]] || die "resume: cannot read the 5b record's time as an integer"
+# The instance markers 5b recorded (#749 item 1): guest-side values only, each on exactly one
+# line. Without all of them (e.g. a 14b from before the markers existed) the resume refuses.
+V14B="$OUT/14b-hcu-verify.log"
+one_marker() { # one_marker <key>: the digits of the one `<key>=` line in 14b; empty if none, several or not digits
+  [ "$(grep -c "^$1=" "$V14B")" = 1 ] || return 0
+  sed -nE "s/^$1=([0-9]+)\$/\1/p" "$V14B"
+}
+MARK_PID=""
+if [ "$(grep -c '^verify: computer-use\.exe pid ' "$V14B")" = 1 ]; then
+  MARK_PID=$(sed -nE 's/^verify: computer-use\.exe pid ([0-9]+) session [1-9][0-9]*$/\1/p' "$V14B")
+fi
+MARK_PID_KV=$(one_marker pid)
+MARK_START=$(one_marker pid_start)
+MARK_BOOT=$(one_marker boot_utc)
+[ -n "$MARK_PID" ] && [ "$MARK_PID_KV" = "$MARK_PID" ] && [ -n "$MARK_START" ] && [ -n "$MARK_BOOT" ] \
+  || die "resume: 14b-hcu-verify.log holds no instance marker (one computer-use.exe pid in an interactive session, with pid=, pid_start= and boot_utc=)"
 [ "$(status)" = started ] || die "resume: the VM is not running (a stopped or restarted guest is not the build's instance)"
 bash "$EGRESS" status > "$OUT/r1-egress-status.log" 2>&1
 grep -q '^utm isolate-from-host: true$' "$OUT/r1-egress-status.log" || die "resume: egress is not denied (see r1-egress-status.log)"
+# Identity first, read-only, through the existing channel (#749 item 2): guest-identity.ps1 goes
+# in as an encoded command with the marker pid prepended; no file is copied and nothing written.
+identity_command() { # identity_command <pid>
+  local b64
+  b64=$({ printf '$ExpectPid = %s\n' "$1"; grep -v -E '^[[:space:]]*(#|$)' "$GUEST_IDENTITY_PS"; } \
+    | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n') || return 1
+  [ -n "$b64" ] || return 1
+  printf 'powershell -NoProfile -NonInteractive -EncodedCommand %s' "$b64"
+}
+ID_CMD=$(identity_command "$MARK_PID") || die "resume: could not encode the identity read"
+"$VSSH" "$ID_CMD" 2>&1 | tr -d '\r' | grep -v -e 'post-quantum' -e 'openssh.com/pq.html' > "$OUT/r2-identity.log"
+[ "${PIPESTATUS[0]}" = 0 ] || die "resume: identity read failed to run (see r2-identity.log)"
+[ "$(grep -c '^identity: ' "$OUT/r2-identity.log")" = 1 ] || die "resume: the identity read printed no single identity line (see r2-identity.log)"
+ID_RE='^identity: pid=([0-9]+) alive=([01]) session=([0-9]+|none) pid_start=([0-9]+|none) boot_utc=([0-9]+)$'
+[[ "$(grep '^identity: ' "$OUT/r2-identity.log")" =~ $ID_RE ]] || die "resume: unreadable identity line (see r2-identity.log)"
+ID_PID=${BASH_REMATCH[1]}
+ID_ALIVE=${BASH_REMATCH[2]}
+ID_SESSION=${BASH_REMATCH[3]}
+ID_START=${BASH_REMATCH[4]}
+ID_BOOT=${BASH_REMATCH[5]}
+[ "$ID_PID" = "$MARK_PID" ] || die "resume: the identity read answered for pid $ID_PID, not the marker pid $MARK_PID"
+[ "$ID_ALIVE" = 1 ] && [ "$ID_SESSION" != none ] && [ "$ID_SESSION" != 0 ] \
+  || die "resume: computer-use.exe pid $MARK_PID is not alive in an interactive session: not the same guest instance (see r2-identity.log)"
+[ "$ID_START" = "$MARK_START" ] \
+  || die "resume: computer-use.exe pid $MARK_PID has pid_start $ID_START, not the 5b record's $MARK_START: not the same process"
+[ "$ID_BOOT" = "$MARK_BOOT" ] \
+  || die "resume: the guest's boot_utc $ID_BOOT is not the 5b record's $MARK_BOOT: not the same boot"
+# Proven: only now is anything written to the guest (the current guest script, for the 5b re-proof).
 scp -q -F "$CFG" -o ConnectTimeout=10 "$REPO/scripts/trial-base/guest-hcu.ps1" "myco-win11:C:/myco/bin/myco-hcu.ps1" \
   || die "resume: could not copy guest-hcu.ps1"
-hcu_guest "identity -ExpectPid $MARK_PID" "$OUT/r2-identity.log" || die "resume: identity check failed to run (see r2-identity.log)"
-ID_LINE=$(grep -E '^identity: ' "$OUT/r2-identity.log" | tail -n 1)
-ID_ALIVE=$(sed -nE 's/.* alive=([01]) .*/\1/p' <<< "$ID_LINE")
-ID_BOOT=$(sed -nE 's/.* boot_utc=([0-9]+)$/\1/p' <<< "$ID_LINE")
-[ "$ID_ALIVE" = 1 ] || die "resume: computer-use.exe pid $MARK_PID is not alive in an interactive session: not the same guest instance (see r2-identity.log)"
-[ -n "$ID_BOOT" ] && [ "$ID_BOOT" -lt "$MARK_UTC" ] \
-  || die "resume: the guest booted after the 5b record (boot_utc ${ID_BOOT:-unreadable} >= $MARK_UTC): not the same instance"
 mkdir -p "$OUT/before-resume"
 for f in 13-egress-verify.log 14-probe-denied.json 14b-hcu-verify.log 14c-hcu-mcp-probe.json 14c-hcu-mcp.raw; do
   [ -e "$OUT/$f" ] && mv "$OUT/$f" "$OUT/before-resume/"
 done
-echo "resume from 5b: same instance (computer-use.exe pid $MARK_PID alive, boot_utc $ID_BOOT < 5b record $MARK_UTC)" >> "$OUT/boot-classes.log"
+echo "resume from 5b: same instance (computer-use.exe pid $MARK_PID alive in session $ID_SESSION; pid_start $ID_START and boot_utc $ID_BOOT equal the 5b record)" >> "$OUT/boot-classes.log"
 fi
 
 # Egress proof, right before HCU and the snapshot, on a fresh build and on a resume alike.

@@ -54,6 +54,11 @@ C:\myco\bin\computer-use.exe mcp --attach C:\Users\myco\AppData\Local\Temp\hcu--
 Without `--attach`, `computer-use.exe mcp` runs in process in session 0 and cannot see the
 desktop. Pass the `--attach` form as `--hcu-command`. A build that stopped at 5b can be finished
 on the same running guest with `MYCO_TRIAL_BASE_RESUME_FROM=5b` (see the script's header).
+The resume proves it is the same guest by guest-side equality only (#749): the pid,
+`pid_start` and `boot_utc` that 5b recorded must equal a fresh read-only guest read. It never
+compares the guest clock with host time, because the guest clock drifts (Windows Time is not
+running). That read is sent as an encoded command, and nothing is copied to the guest before it
+passes. A 14b record without all three markers cannot be resumed; rebuild instead.
 
 ## 2. Run it
 
