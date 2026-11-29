@@ -112,6 +112,10 @@ operator answered). A trial with a human change is the agent's verified task onl
 3. the agent took a desktop action after the last `fixed-it` (#528's condition, kept;
    else `no-agent-action`).
 
+Both open choices take the stricter option (lead ruling 07:1xZ on #808): a `fixed-it` whose
+post-fix snapshot passes is human-completed even when the pre-fix bytes already passed (pre =
+post), and a byte change under an `approve` or a `reject` counts as a human change.
+
 The record fails closed (`incomplete`) on:
 
 - missing `fixSnapshots` on a trial with handoffs;
@@ -122,7 +126,8 @@ The record fails closed (`incomplete`) on:
   `runId` other than any log entry's, or a handoff record whose `runId`/`taskId` differ from its
   log entry's;
 - one address with two grades: across every post-fix snapshot and the post-run bytes (graded
-  `grade`), the same SHA-256 must carry one grade;
+  `grade`), the same SHA-256 must carry one grade (`ungradable` is a grade too: bytes graded
+  once cannot be ungradable another time);
 - document bytes that changed after a `fixed-it` that is the last handoff, with no agent action.
 
 The result reports `fixedItRule` (the CLI's text output names it too) and, under the byte-diff
