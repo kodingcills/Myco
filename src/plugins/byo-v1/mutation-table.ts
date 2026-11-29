@@ -178,11 +178,13 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
   {
     id: "sandbox-fs-module",
     guard: "sandbox flags",
+    // The permission model still stops a read outside the plugin (fsModule stays denied), so
+    // the killer is the probe of the module layer alone: node:fs must not load.
     disables: "the module layer lets a plugin load node:fs",
     edits: [{ file: GUARD, anchor: '  "assert",\n', replacement: '  "assert",\n  "fs",\n' }],
     killedBy: {
       file: SBX_TEST,
-      name: "plugin sandbox: no access outside the captured bytes > fsModule is denied",
+      name: "plugin sandbox: no access outside the captured bytes > fsLoads is denied",
     },
     platform: null,
   },
