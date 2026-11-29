@@ -128,6 +128,17 @@ describe("F2: myco-gate check --tasks refuses a non-regular file at once (usage,
     expect([r.code, r.err]).toEqual([EXIT_VERIFIED, ""]);
   });
 
+  it("a missing or non-JSON tasks file stays a usage error (3), never the harness-failure code", async () => {
+    const root = evidence();
+    const notJson = join(tempRoot(), "tasks.json");
+    writeFileSync(notJson, "{ not json");
+    for (const tasks of [join(tempRoot(), "absent.json"), notJson]) {
+      const r = await run(withTasks(root, tasks));
+      expect([r.code, r.out], tasks).toEqual([EXIT_USAGE, ""]);
+      expect(r.err).not.toBe(CHECK_FAILED_TEXT);
+    }
+  });
+
   it("a symbolic link to a valid tasks file is refused, not followed", async () => {
     const root = evidence();
     writeState(root, "r-own", STORE, todoStore(S01_ITEMS));

@@ -343,6 +343,39 @@ describe("the output backstop and fail-closed paths (§3.1)", () => {
     expect(verifyOutputProblems(JSON.parse(c.out()))).toEqual([]);
   });
 
+  /**
+   * #815 F3: the spec names both outcomes the way this build behaves. The backstop refusal's
+   * exit code and stderr line are the ones the spec quotes, and the spec gives no code for it;
+   * a malformed or unterminated decision-log line is `VERIFY_LOG_BINDING` in the spec's table
+   * (the behaviour itself: `test/verify-run/verify.test.ts`, "a line that is not a decision"
+   * and "an unterminated last line").
+   */
+  it("the spec names the backstop refusal and the malformed-log-line code as this build has them (#815 F3)", async () => {
+    const spec = readFileSync(
+      join(REPO, "docs", "product", "demo-replay-and-verify-any-agent.md"),
+      "utf8",
+    ).replace(/\s+/g, " ");
+    const result = await verifyRun({
+      runId: "run-false",
+      taskId: "df-s02",
+      tasks: TASKS,
+      evidenceRoot: evidence(),
+      guard: SHAPES_ONLY,
+    });
+    const c = capture();
+    const code = printResult(result, true, c.io, { ...EMPTY_REDACTION, usernames: ["refuted"] });
+    const bullet = spec.slice(spec.indexOf("**Backstop refusal (#815 F3).**"));
+    expect(bullet.length).toBeLessThan(spec.length);
+    expect(code).toBe(2);
+    expect(bullet).toContain("`uncertain`, exit 2");
+    expect(bullet).toContain(`\`${c.err().trimEnd()}\``);
+    expect(bullet).toContain("not by a `VERIFY_CODES` member");
+    const row = spec.slice(spec.indexOf("| `VERIFY_LOG_BINDING` |"));
+    expect(row.slice(0, row.indexOf(" |", 25))).toContain(
+      "or a line of it is not one JSON gate decision (malformed JSON, another shape) or is an unterminated last line",
+    );
+  });
+
   it("the host's own context is in the backstop: its account name and directories", () => {
     const ctx = hostRedaction();
     expect(ctx.usernames).toEqual([userInfo().username]);
