@@ -17,6 +17,10 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { describe, expect, it } from "vitest";
+import { buildRegistry } from "../../src/gate/gate.ts";
+import { builtinTasks } from "../../src/gate/tasks.ts";
+import { SHAPES_ONLY } from "../../src/proof/identity.ts";
+import { verifyRun } from "../../src/verify-run/verify.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const GRADER = join(ROOT, "src", "benchmark", "grade");
@@ -233,6 +237,99 @@ describe("plugins never share code with the benchmark grader (track T)", () => {
   it("no plugin module names the grader", () => {
     for (const file of files)
       expect(readFileSync(file, "utf8"), relative(ROOT, file)).not.toMatch(/benchmark\/grade/);
+  });
+});
+
+/**
+ * Spec #589 VA-09 (`myco verify`, build PR V1): verify uses the gate's own oracle, so it is
+ * never the independent grader and never R1 evidence. No import edge between
+ * `src/benchmark/grade/` and the verify module (`src/verify-run/`, its CLI entry), in either
+ * direction, and `myco.verify/1` carries no grade field.
+ */
+describe("myco verify never shares code with the benchmark grader (spec #589 VA-09)", () => {
+  const VERIFY_RUN = join(ROOT, "src", "verify-run");
+  const verifyFiles = [
+    ...readdirSync(VERIFY_RUN)
+      .filter((f) => f.endsWith(".ts"))
+      .map((f) => join(VERIFY_RUN, f)),
+    join(ROOT, "scripts", "myco-verify.ts"),
+  ];
+  const reachesGrader = (entry: string) =>
+    [...walk(entry).keys()].filter((m) => m.startsWith(`${GRADER}/`)).map((m) => relative(ROOT, m));
+
+  it("has verify modules to check, and they reach the gate's own oracle", () => {
+    expect(verifyFiles.length).toBeGreaterThanOrEqual(3);
+    expect([...walk(join(VERIFY_RUN, "verify.ts")).keys()]).toEqual(
+      expect.arrayContaining([
+        join(ROOT, "src", "gate", "gate.ts"),
+        join(ROOT, "src", "gate", "families.ts"),
+      ]),
+    );
+  });
+
+  it("no verify module reaches src/benchmark/grade/ (transitively)", () => {
+    for (const file of verifyFiles) expect(reachesGrader(file), relative(ROOT, file)).toEqual([]);
+  });
+
+  it("no grader module reaches the verify module (transitively)", () => {
+    for (const file of graderFiles)
+      for (const mod of walk(file).keys())
+        expect(mod.startsWith(`${VERIFY_RUN}/`), relative(ROOT, mod)).toBe(false);
+  });
+
+  it("no verify module names the grader, and no grader module names the verify module", () => {
+    for (const file of verifyFiles)
+      expect(readFileSync(file, "utf8"), relative(ROOT, file)).not.toMatch(/benchmark\/grade/);
+    for (const file of graderFiles)
+      expect(readFileSync(file, "utf8"), relative(ROOT, file)).not.toMatch(/verify-run/);
+  });
+
+  it("the check bites: a planted verify-side import of a grader module is reported", () => {
+    const dir = mkdtempSync(join(tmpdir(), "verify-bite-"));
+    try {
+      const planted = join(dir, "planted.ts");
+      const rel = (p: string) => relative(dir, p).split(sep).join("/");
+      writeFileSync(
+        planted,
+        `import { x } from "${rel(join(VERIFY_RUN, "verify.ts"))}";\n` +
+          `import { y } from "${rel(join(GRADER, "row.ts"))}";\nexport { x, y };\n`,
+      );
+      expect(reachesGrader(planted)).toContain("src/benchmark/grade/row.ts");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("myco.verify/1 has no grade field: its fields are exactly the closed set, always mock", async () => {
+    const root = mkdtempSync(join(tmpdir(), "verify-fields-"));
+    try {
+      const result = await verifyRun({
+        runId: "run-x",
+        taskId: "df-s01",
+        tasks: buildRegistry(builtinTasks()),
+        evidenceRoot: root,
+        guard: SHAPES_ONLY,
+      });
+      expect(Object.keys(result).sort()).toEqual(
+        [
+          "agentReported",
+          "bundle",
+          "calls",
+          "oracle",
+          "reasonCodes",
+          "runId",
+          "schema",
+          "simulated",
+          "taskId",
+          "trust",
+          "verdict",
+          "verifyCodes",
+        ].sort(),
+      );
+      expect([result.trust, result.simulated]).toEqual(["mock", true]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
