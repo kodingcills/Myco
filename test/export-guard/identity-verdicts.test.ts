@@ -31,8 +31,8 @@ import {
 } from "../../src/benchmark/release/package.ts";
 import {
   EPISODE_FIELD_TREATMENT,
-  RECORD_FIELD_TREATMENT,
   manifestIdentity,
+  RECORD_FIELD_TREATMENT,
   joinedIdentity as uJoined,
 } from "../../src/dataset/closed.ts";
 import {
