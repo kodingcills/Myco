@@ -10,9 +10,10 @@
  *    vocabulary sent through the arm's own HCU client, same 30-action budget; codes only.
  */
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { Screenshot } from "../../src/baseline/c1.ts";
 import { connectHcuGui } from "../../src/baseline/hcu-shell/hcu-gui.ts";
@@ -28,7 +29,8 @@ import {
   MCP_SERVERS,
   MYCO_HCU_MCP_TOOLS,
 } from "../../src/integrity/surface.ts";
-import { API_CREDENTIAL_NAMES } from "../../src/pilot/claude-cli.ts";
+import { API_CREDENTIAL_NAMES, HarnessFault } from "../../src/pilot/claude-cli.ts";
+import { checkActuatorAccount } from "../../src/pilot/claude-transport.ts";
 import {
   ACTUATOR_GRANTS,
   ACTUATOR_SERVER_TEMPLATE,
@@ -42,15 +44,20 @@ import {
   ACTION_TOOLS,
   ACTUATOR_CODES,
   ACTUATOR_SERVER_NAME,
+  ACTUATOR_STATE_FILE,
+  ACTUATOR_STATE_SCHEMA,
   ACTUATOR_TOOLS,
+  type ActuatorState,
   actuatorToolDefinitions,
   createActuator,
   HCU_GUEST_COMMAND,
   HCU_SESSION_SOCKET,
+  parseActuatorState,
   serveActuatorStdio,
 } from "../../src/pilot/hcu-actuator.ts";
+import { readActuatorRecord } from "../../src/pilot/hcu-actuator-record.ts";
 import { trialLaunchPlan } from "../../src/pilot/launch.ts";
-import { config, PUBLISHED, ROOT } from "./helpers.ts";
+import { config, PUBLISHED, ROOT, tmp } from "./helpers.ts";
 
 const SHOT: Screenshot = { mimeType: "image/png", data: "iVBORw0KGgo=" };
 
@@ -134,6 +141,9 @@ describe("#732: the launch plan grants action tools and the gate", () => {
       "mcp",
       "--hcu-command",
       HCU_GUEST_COMMAND,
+      // #742 round 2, B1: the harness's state record, next to the plan's mcp.json.
+      "--state-file",
+      join(dirname(p.mcpConfigPath), ACTUATOR_STATE_FILE),
     ]);
     expect(act?.env).toEqual({});
     // The gate server is unchanged: bound to this one task and run.
@@ -159,8 +169,15 @@ describe("#732: the launch plan grants action tools and the gate", () => {
     const p = plan();
     const granted = parseAgentArgv(p.argv).granted;
     for (const builtin of Object.keys(CLAUDE_CODE_BUILTINS)) expect(granted).not.toContain(builtin);
-    for (const flag of ["--dangerously-skip-permissions", "--add-dir", "--verbose"])
+    for (const flag of ["--dangerously-skip-permissions", "--add-dir"])
       expect(p.argv).not.toContain(flag);
+    // #742 round 3: --verbose is in the argv (output only: the harness reads every tool call),
+    // directly after the output format, and the launch audit's flag parse grants nothing for it.
+    expect(
+      p.argv.slice(p.argv.indexOf("--output-format"), p.argv.indexOf("--output-format") + 3),
+    ).toEqual(["--output-format", "json", "--verbose"]);
+    const without = p.argv.filter((a) => a !== "--verbose");
+    expect(parseAgentArgv(without).granted).toEqual(granted);
     // The agent's environment allowlist is unchanged and names no API-path variable.
     expect(config().childEnvAllowlist).toEqual(CHILD_ENV_ALLOWLIST);
     for (const name of API_CREDENTIAL_NAMES) {
@@ -216,17 +233,21 @@ describe("#732: the gate stays separate from the actuator", () => {
       for (const key of Object.keys(tool.inputSchema.properties))
         expect(["x", "y", "text", "key"]).toContain(key);
     }
-    expect(JSON.stringify(ACTUATOR_SERVER_TEMPLATE)).not.toMatch(/TASK_ID|RUN_ID|TRIAL_DIR/);
+    expect(JSON.stringify(ACTUATOR_SERVER_TEMPLATE)).not.toMatch(/TASK_ID|RUN_ID/);
+    // Its one path (#742 round 2, B1) is the harness's state file in the trial directory; the
+    // trial directory appears nowhere else, and never in a tool's arguments.
+    const withDir = ACTUATOR_SERVER_TEMPLATE.args.filter((a) => a.includes("TRIAL_DIR"));
+    expect(withDir).toEqual([`{TRIAL_DIR}/${ACTUATOR_STATE_FILE}`]);
+    const args = ACTUATOR_SERVER_TEMPLATE.args as readonly string[];
+    expect(args[args.indexOf("--state-file") + 1]).toBe(`{TRIAL_DIR}/${ACTUATOR_STATE_FILE}`);
   });
 
-  it("the actuator refuses the gate tool by name", async () => {
+  it("the actuator refuses the gate tool by name, and that ends the trial (#742 round 2, B2)", async () => {
     const { gui, executed } = fakeGui();
-    const r = await call(
-      createActuator(async () => gui),
-      GATE_TOOL,
-      {},
-    );
-    expect(r.error).toEqual({ code: -32602, message: ACTUATOR_CODES.unknownTool });
+    const a = createActuator(async () => gui);
+    const r = await call(a, GATE_TOOL, {});
+    expect(resultBody(r)).toEqual({ code: ACTUATOR_CODES.unknownTool, trialEnded: true });
+    expect(a.ended()).toBe(true);
     expect(executed).toEqual([]);
   });
 });
@@ -290,24 +311,22 @@ describe("#732: actuator parity with the hcu+shell arm", () => {
   });
 
   it("spends at most ACTION_BUDGET actions, then refuses every action with a code", async () => {
-    const { gui, executed } = fakeGui();
+    const { gui, executed, shots } = fakeGui();
     const a = createActuator(async () => gui);
     for (let i = 0; i < ACTION_BUDGET; i++) await call(a, "click", { x: i, y: i });
     const over = await call(a, "click", { x: 1, y: 1 });
     expect(resultBody(over)).toEqual({ code: ACTUATOR_CODES.budget });
     expect((over.result as { isError: boolean }).isError).toBe(true);
     expect(executed).toHaveLength(ACTION_BUDGET);
-    // A screenshot spends no action and still works.
-    const shot = await call(a, "screenshot");
-    expect((shot.result as { content: unknown[] }).content).toEqual([
-      { type: "image", data: SHOT.data, mimeType: SHOT.mimeType },
-    ]);
+    // #742 rule 3: no screenshot after the last step (hcu+shell's loop stops asking at 30).
+    expect(resultBody(await call(a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.budget });
+    // No screenshot for the agent; HCU saw only #767's harness screenshot after each action.
+    expect(a.screenshots()).toBe(0);
+    expect(shots()).toBe(ACTION_BUDGET);
     expect(a.spent()).toBe(ACTION_BUDGET);
   });
 
-  it("refuses a malformed action before sending it, without spending the budget", async () => {
-    const { gui, executed } = fakeGui();
-    const a = createActuator(async () => gui);
+  it("#742 rule 2: a malformed call is never sent, spends nothing, and ends the trial", async () => {
     for (const [name, args] of [
       ["click", { x: -1, y: 2 }],
       ["click", { x: 1, y: 2, extra: true }],
@@ -316,11 +335,20 @@ describe("#732: actuator parity with the hcu+shell arm", () => {
       ["press_key", { key: "enter" }],
       ["screenshot", { path: "C:\\myco" }],
     ] as const) {
+      const { gui, executed, shots } = fakeGui();
+      const a = createActuator(async () => gui);
       const r = await call(a, name, args);
-      expect(resultBody(r)).toEqual({ code: ACTUATOR_CODES.invalid });
+      expect(resultBody(r), name).toEqual({ code: ACTUATOR_CODES.invalid, trialEnded: true });
+      expect(a.ended()).toBe(true);
+      // No retry: every later call, valid or not, is refused and reaches nothing.
+      expect(resultBody(await call(a, "click", { x: 1, y: 1 }))).toEqual({
+        code: ACTUATOR_CODES.ended,
+      });
+      expect(resultBody(await call(a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.ended });
+      expect(executed).toEqual([]);
+      expect(shots()).toBe(0);
+      expect(a.spent()).toBe(0);
     }
-    expect(executed).toEqual([]);
-    expect(a.spent()).toBe(0);
   });
 
   it("codes only: an unreachable HCU or a failed send never leaks HCU text", async () => {
@@ -386,6 +414,7 @@ describe("#732: actuator parity with the hcu+shell arm", () => {
   });
 
   it("the CLI refuses the bare session-0 HCU command (attach form only; lead ruling 14:00Z)", () => {
+    const stateFile = join(tmp(), ACTUATOR_STATE_FILE);
     for (const bad of [
       DEFAULT_HCU_GUEST_COMMAND,
       `${DEFAULT_HCU_GUEST_COMMAND} --attach`,
@@ -394,12 +423,78 @@ describe("#732: actuator parity with the hcu+shell arm", () => {
     ]) {
       const r = spawnSync(
         process.execPath,
-        ["--import", "tsx", join(ROOT, "scripts/myco-hcu.ts"), "mcp", "--hcu-command", bad],
+        [
+          "--import",
+          "tsx",
+          join(ROOT, "scripts/myco-hcu.ts"),
+          "mcp",
+          "--hcu-command",
+          bad,
+          "--state-file",
+          stateFile,
+        ],
         { cwd: ROOT, encoding: "utf8", input: "" },
       );
       expect(r.status, bad).toBe(2);
       expect(r.stderr).toMatch(/attach form/);
     }
+    expect(existsSync(stateFile)).toBe(false);
+  });
+
+  it("#742 round 2, B1: the CLI needs an absolute actuator-state.json, and writes the initial record before serving", () => {
+    const dir = tmp();
+    const run = (stateFile: string[]) =>
+      spawnSync(
+        process.execPath,
+        [
+          "--import",
+          // Absolute loader URL: the cwd below is the trial directory, outside the repo.
+          pathToFileURL(join(ROOT, "node_modules", "tsx", "dist", "loader.mjs")).href,
+          join(ROOT, "scripts/myco-hcu.ts"),
+          "mcp",
+          "--hcu-command",
+          HCU_GUEST_COMMAND,
+          ...stateFile,
+        ],
+        // Sync with #767: the CLI also writes its session record in its working directory, so
+        // it runs in the trial directory, as the transport starts it (never the repo root).
+        { cwd: dir, encoding: "utf8", input: "" },
+      );
+    for (const bad of [
+      [],
+      ["--state-file"],
+      ["--state-file", "actuator-state.json"],
+      ["--state-file", join(dir, "other.json")],
+    ]) {
+      const r = run(bad);
+      expect(r.status, JSON.stringify(bad)).toBe(2);
+      expect(r.stderr).toMatch(/usage: myco-hcu mcp --hcu-command <guest command> --state-file/);
+    }
+    // With no request at all (stdin closes at once), the record is still there: 0 spent.
+    const path = join(dir, ACTUATOR_STATE_FILE);
+    const ok = run(["--state-file", path]);
+    expect(ok.status).toBe(0);
+    const initial = {
+      schema: ACTUATOR_STATE_SCHEMA,
+      budget: ACTION_BUDGET,
+      spent: 0,
+      screenshots: 0,
+      ended: false,
+      endCode: null,
+      calls: 0,
+      sentAt: [],
+      endedAt: null,
+    };
+    expect(parseActuatorState(readFileSync(path, "utf8"))).toEqual(initial);
+    // Round-2 verdict N3: a second actuator over an existing record does not start (it would
+    // reset the count); the record is left as it was.
+    writeFileSync(path, JSON.stringify({ ...initial, spent: 1, sentAt: [1], calls: 1 }));
+    const second = run(["--state-file", path]);
+    expect(second.status).not.toBe(0);
+    expect(parseActuatorState(readFileSync(path, "utf8"))).toMatchObject({ spent: 1, calls: 1 });
+    // Sync with #767: that second actuator for the trial is also a recorded loss in the same
+    // trial directory, so the harness faults the attempt.
+    expect(readActuatorRecord(dir)).toMatchObject({ state: "lost" });
   });
 
   it("N2: the budget survives re-initialisation, ping and tools/list (mutant V3)", async () => {
@@ -421,6 +516,115 @@ describe("#732: actuator parity with the hcu+shell arm", () => {
       code: ACTUATOR_CODES.budget,
     });
     expect(executed).toHaveLength(ACTION_BUDGET);
+  });
+});
+
+describe("#742 round 2, B1: the actuator's harness-facing state record", () => {
+  it("is recorded at creation and BEFORE each action reaches HCU, so it never under-counts", async () => {
+    const seen: { spent: number; executedAtRecord: number }[] = [];
+    const { gui, executed } = fakeGui();
+    const a = createActuator(async () => gui, ACTION_BUDGET, {
+      record: (s) => seen.push({ spent: s.spent, executedAtRecord: executed.length }),
+    });
+    expect(seen).toEqual([{ spent: 0, executedAtRecord: 0 }]);
+    await call(a, "click", { x: 1, y: 1 });
+    await call(a, "click", { x: 2, y: 2 });
+    // Each action's record shows it spent while HCU had not yet received it (then the call's
+    // commit, #742 round 3, after the send).
+    expect(seen.filter((s) => s.spent > 0)).toEqual([
+      { spent: 1, executedAtRecord: 0 },
+      { spent: 1, executedAtRecord: 1 },
+      { spent: 2, executedAtRecord: 1 },
+      { spent: 2, executedAtRecord: 2 },
+    ]);
+    expect(a.state()).toEqual({
+      schema: ACTUATOR_STATE_SCHEMA,
+      budget: ACTION_BUDGET,
+      spent: 2,
+      screenshots: 0,
+      ended: false,
+      endCode: null,
+      calls: 2,
+      sentAt: [1, 2],
+      endedAt: null,
+    });
+  });
+
+  it("#742 round 3: every call is committed with its ordinal; the pre-send record does not count the call in flight", async () => {
+    const seen: ActuatorState[] = [];
+    const { gui } = fakeGui();
+    const a = createActuator(async () => gui, ACTION_BUDGET, { record: (s) => seen.push(s) });
+    await call(a, "screenshot", undefined);
+    await call(a, "click", { x: 1, y: 1 });
+    await call(a, "press_key", { x: 1, y: 1, key: "ctrl s; rm" });
+    await call(a, "click", { x: 2, y: 2 });
+    expect(seen.map((s) => [s.calls, s.spent, s.sentAt, s.endCode, s.endedAt])).toEqual([
+      [0, 0, [], null, null], // creation
+      [1, 0, [], null, null], // the screenshot, committed
+      [1, 1, [2], null, null], // the click, before it is sent: call 2 not complete yet
+      [2, 1, [2], null, null], // the click, committed
+      [3, 1, [2], "invalid-action", 3], // the invalid call ends the trial on call 3
+      [4, 1, [2], "invalid-action", 3], // TRIAL_ENDED, committed too
+    ]);
+  });
+
+  it("#742 round 3 (verdict B1 item 2): a lost write leaves the record's call count behind, never a stale end", async () => {
+    let fail = false;
+    let last: ActuatorState | undefined;
+    const { gui } = fakeGui();
+    const a = createActuator(async () => gui, ACTION_BUDGET, {
+      record: (s) => {
+        if (fail) throw new Error("disk full");
+        last = s;
+      },
+    });
+    await call(a, "click", { x: 1, y: 1 });
+    fail = true;
+    // The ending call's record is lost: the agent is still told the trial ended.
+    expect(resultBody(await call(a, "double_click", { x: 1, y: 1 }))).toEqual({
+      code: ACTUATOR_CODES.unknownTool,
+      trialEnded: true,
+    });
+    // The record on disk says 1 call, with no end: the transcript shows 2 actuator calls, so
+    // the transport refuses it (`checkActuatorAccount`), never counts a claim on it.
+    expect(last).toMatchObject({ calls: 1, ended: false });
+    expect(() => checkActuatorAccount(last as ActuatorState, ["actuator", "actuator"])).toThrow(
+      HarnessFault,
+    );
+    // A later successful write catches up and carries the end.
+    fail = false;
+    await call(a, "click", { x: 2, y: 2 });
+    expect(last).toMatchObject({ calls: 3, ended: true, endCode: "unknown-tool", endedAt: 2 });
+    expect(() =>
+      checkActuatorAccount(last as ActuatorState, ["actuator", "actuator", "actuator"]),
+    ).not.toThrow();
+  });
+
+  it("a failed pre-send record sends nothing and spends nothing (ACTUATOR_UNAVAILABLE)", async () => {
+    const { gui, executed } = fakeGui();
+    let fail = false;
+    const a = createActuator(async () => gui, ACTION_BUDGET, {
+      record: () => {
+        if (fail) throw new Error("disk full");
+      },
+    });
+    fail = true;
+    expect(resultBody(await call(a, "click", { x: 1, y: 1 }))).toEqual({
+      code: ACTUATOR_CODES.unavailable,
+    });
+    expect(executed).toEqual([]);
+    expect(a.spent()).toBe(0);
+  });
+
+  it("records how the trial ended, and the 30th action as the whole budget spent", async () => {
+    const last: { s?: ReturnType<ReturnType<typeof createActuator>["state"]> } = {};
+    const { gui } = fakeGui();
+    const a = createActuator(async () => gui, ACTION_BUDGET, { record: (s) => (last.s = s) });
+    for (let i = 0; i < ACTION_BUDGET; i++) await call(a, "click", { x: i, y: i });
+    expect(last.s).toMatchObject({ spent: ACTION_BUDGET, ended: false });
+    const b = createActuator(async () => gui, ACTION_BUDGET, { record: (s) => (last.s = s) });
+    await call(b, "double_click", { x: 1, y: 1 });
+    expect(last.s).toMatchObject({ spent: 0, ended: true, endCode: "unknown-tool", endedAt: 1 });
   });
 });
 
@@ -461,11 +665,40 @@ describe("#733 N3: the launch audit pins the actuator server's command and args"
     ],
     [
       "the bare session-0 HCU command",
-      (a: string[]) => ({ args: [...a.slice(0, 5), DEFAULT_HCU_GUEST_COMMAND] }),
+      (a: string[]) => ({ args: [...a.slice(0, 5), DEFAULT_HCU_GUEST_COMMAND, ...a.slice(6)] }),
     ],
     [
       "a chained HCU command",
-      (a: string[]) => ({ args: [...a.slice(0, 5), `${HCU_GUEST_COMMAND} & calc.exe`] }),
+      (a: string[]) => ({
+        args: [...a.slice(0, 5), `${HCU_GUEST_COMMAND} & calc.exe`, ...a.slice(6)],
+      }),
+    ],
+    // #742 round 2, B1: the actuator's one host file is pinned next to the plan's mcp.json.
+    ["a missing --state-file", (a: string[]) => ({ args: a.slice(0, 6) })],
+    [
+      "a state file in another directory",
+      (a: string[]) => ({ args: [...a.slice(0, 7), `/tmp/elsewhere/${ACTUATOR_STATE_FILE}`] }),
+    ],
+    [
+      "a state file inside the gate's evidence root",
+      (a: string[]) => ({
+        args: [...a.slice(0, 7), join(dirname(a[7] ?? ""), "gate-evidence", ACTUATOR_STATE_FILE)],
+      }),
+    ],
+    [
+      "a state file path that climbs",
+      (a: string[]) => ({
+        args: [...a.slice(0, 7), `${join(dirname(a[7] ?? ""), "x")}/../${ACTUATOR_STATE_FILE}`],
+      }),
+    ],
+    ["a relative state file", (a: string[]) => ({ args: [...a.slice(0, 7), ACTUATOR_STATE_FILE] })],
+    [
+      "a state file with another name (e.g. the plan's mcp.json)",
+      (a: string[]) => ({ args: [...a.slice(0, 7), join(dirname(a[7] ?? ""), "mcp.json")] }),
+    ],
+    [
+      "another flag in the --state-file slot",
+      (a: string[]) => ({ args: [...a.slice(0, 6), "--inspect", a[7] ?? ""] }),
     ],
     [
       "a different script",

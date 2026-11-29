@@ -277,9 +277,14 @@ describe("#743: the actuator judges HCU lost, latches, and reports the cause onc
   it("a malformed call after a loss is still refused as malformed (validation first, codes only)", async () => {
     const w = watched(async () => scriptedGui({ shots: [false] }).gui);
     await call(w.a, "screenshot");
+    // Sync with #769: a malformed call also ends the trial (#742 rule 2), so the reply carries
+    // `trialEnded`; the loss stays latched and reported once.
     expect(body(await call(w.a, "click", { x: -1, y: 0 }))).toEqual({
       code: ACTUATOR_CODES.invalid,
+      trialEnded: true,
     });
+    expect(w.losses).toEqual(["screenshot"]);
+    expect(w.a.spent()).toBe(0);
   });
 });
 
@@ -363,10 +368,30 @@ describe("#743 round 3: the actuator checks the agent's OWN session", () => {
     t.a.sessionEnded();
     t.a.sessionEnded();
     expect(t.events.filter((e) => e.startsWith("lost:"))).toEqual(["lost:session-exit"]);
-    expect(body(await call(t.a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.unavailable });
+    // Sync with #769: no action since the first screenshot, so a second one ends the trial
+    // (#742 rule 3) before the loss is looked at; the call after that is TRIAL_ENDED. Neither
+    // reaches HCU, and the loss stays latched (`lost:session-exit`, once).
+    expect(body(await call(t.a, "screenshot"))).toEqual({
+      code: ACTUATOR_CODES.screenshotLimit,
+      trialEnded: true,
+    });
+    expect(body(await call(t.a, "click", click))).toEqual({ code: ACTUATOR_CODES.ended });
+    expect(t.events.filter((e) => e === "execute")).toEqual([]);
+    expect(t.events.filter((e) => e.startsWith("screenshot"))).toEqual(["screenshot"]);
+    expect(t.events.filter((e) => e.startsWith("lost:"))).toEqual(["lost:session-exit"]);
+    expect(t.a.spent()).toBe(0);
+  });
+
+  it("(sync #769) the session ending after it opened, then a valid click: ACTUATOR_UNAVAILABLE, nothing sent", async () => {
+    // The original #743 case with a call the policy lets through: the loss answers it.
+    const t = traced();
+    await call(t.a, "screenshot");
+    t.a.sessionEnded();
+    expect(body(await call(t.a, "click", click))).toEqual({ code: ACTUATOR_CODES.unavailable });
     expect(body(await call(t.a, "click", click))).toEqual({ code: ACTUATOR_CODES.unavailable });
     expect(t.events.filter((e) => e === "execute")).toEqual([]);
     expect(t.a.spent()).toBe(0);
+    expect(t.a.ended()).toBe(false);
   });
 
   it("the session ending before the handshake finished is a failed connect; the pending call is refused and spends nothing", async () => {

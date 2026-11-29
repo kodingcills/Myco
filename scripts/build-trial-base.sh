@@ -19,7 +19,9 @@
 #   4. remove the script, shut the guest down cleanly.
 #   5. deny egress, boot the same disk in place (no restore), prove the
 #      restriction is live (verify + the TIF-275 probes, every target must fail).
-#   6. shut down cleanly; take the snapshot ($NEW) with the VM stopped.
+#   6. shut down cleanly; take the snapshot ($NEW) with the VM stopped, only if the status record
+#      shows isolate-from-host true, UTM's network config equal to the port-forward allowlist,
+#      and the live line "stopped (expected)" (#772 F3).
 #
 # HCU (TIF-734, optional): with MYCO_TRIAL_BASE_HCU_DIR=<dir> holding computer-use.exe,
 # computer-use-windows-provider.exe, LICENSE, THIRD_PARTY_NOTICES.md and SHA256SUMS (a pinned
@@ -31,7 +33,8 @@
 #       than 0 and its daemon answers (guest-hcu.ps1 verify), and over SSH
 #       `computer-use.exe mcp --attach <socket>` initialises, lists the GUI tool and returns
 #       one screenshot image (up to HCU_PROBE_ATTEMPTS sessions, 10 s apart, every attempt
-#       recorded: HCU's first call on a fresh boot can time out). Any failure stops the build
+#       recorded with its start and end in UTC (#772 F4): HCU's first call on a fresh boot can
+#       time out). Any failure stops the build
 #       before the snapshot.
 #
 # Resume (TIF-734, lead ruling 2026-11-27 15:44Z): MYCO_TRIAL_BASE_RESUME_FROM=5b finishes a build
@@ -75,6 +78,10 @@ HCU_PIN_PROVIDER=09ea7922467bdaba95baad8d56126cb7400321a6caeda8100757ba65720f780
 # host test may shorten them, and only with MYCO_BUILD_TRIAL_BASE_TEST=1 and stub VM scripts.
 HCU_RETRY_S=10
 HCU_PROBE_WAIT_S=25
+# #772 F3: the port-forward allowlist as `guest-egress.sh status` records UTM's network config
+# (its EXPECTED_UTM; a test pins the two equal), and the live line it prints for a stopped VM.
+ALLOWLIST_UTM_CONFIG='nics=1;mode=emulated;isolate=true;pfs=1;pf=TCP|127.0.0.1|2222||22'
+STOPPED_LIVE_LINE='running guest network: FAIL: expected exactly one running guest, found 0'
 # Overridable so the host test can stub them; the defaults are the in-repo scripts.
 EGRESS=${MYCO_EGRESS_SCRIPT:-$REPO/scripts/guest-egress.sh}
 RESET=${MYCO_RESET_SCRIPT:-$REPO/scripts/reset-trial-vm.sh}
@@ -321,8 +328,12 @@ if [ -n "$HCU_DIR" ]; then
       sleep "$HCU_PROBE_WAIT_S"; } \
       | ssh -F "$CFG" -o LogLevel=ERROR -o ConnectTimeout=10 myco-win11 "C:\\myco\\bin\\computer-use.exe mcp --attach $HCU_SOCKET" 2>/dev/null | tr -d '\r' > "$1"
   }
+  # #772 F4: every attempt is timestamped (host UTC, to the second) in boot-classes.log, at its
+  # start and at its result, so the spacing between attempts is readable from the record itself.
+  utc_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
   HCU_OK=0
   for n in $(seq 1 "$HCU_PROBE_ATTEMPTS"); do
+    echo "step 5b: HCU MCP probe attempt $n of $HCU_PROBE_ATTEMPTS: started_utc=$(utc_now)" >> "$OUT/boot-classes.log"
     hcu_session "$OUT/14c-hcu-mcp.raw"
     if python3 - "$OUT/14c-hcu-mcp.raw" "$OUT/14c-hcu-mcp-probe-attempt-$n.json" <<'PY'
 import json, sys
@@ -363,11 +374,11 @@ sys.exit(0 if ok else 1)
 PY
     then
       cp "$OUT/14c-hcu-mcp-probe-attempt-$n.json" "$OUT/14c-hcu-mcp-probe.json"
-      echo "step 5b: HCU MCP probe attempt $n of $HCU_PROBE_ATTEMPTS: ok" >> "$OUT/boot-classes.log"
+      echo "step 5b: HCU MCP probe attempt $n of $HCU_PROBE_ATTEMPTS: ok ended_utc=$(utc_now)" >> "$OUT/boot-classes.log"
       HCU_OK=1
       break
     fi
-    echo "step 5b: HCU MCP probe attempt $n of $HCU_PROBE_ATTEMPTS: failed (see 14c-hcu-mcp-probe-attempt-$n.json)" >> "$OUT/boot-classes.log"
+    echo "step 5b: HCU MCP probe attempt $n of $HCU_PROBE_ATTEMPTS: failed ended_utc=$(utc_now) (see 14c-hcu-mcp-probe-attempt-$n.json)" >> "$OUT/boot-classes.log"
     [ "$n" -lt "$HCU_PROBE_ATTEMPTS" ] && sleep "$HCU_RETRY_S"
   done
   rm -f "$OUT/14c-hcu-mcp.raw"
@@ -377,8 +388,35 @@ fi
 # 6. Snapshot, stopped, egress denied.
 log "step 6: clean shutdown; snapshot $NEW"
 clean_shutdown || die "guest did not shut down cleanly after the probe"
-bash "$EGRESS" status > "$OUT/15-egress-status-at-snapshot.log" 2>&1
-grep -q '^utm isolate-from-host: true$' "$OUT/15-egress-status-at-snapshot.log" || die "egress flag not true at snapshot time"
+# #772 F3: the status record at snapshot time. The VM is stopped here, so the live check finds no
+# running guest; that line, and only that line with vm.sh reporting stopped, is recorded as
+# "stopped (expected)". Every other line is recorded as guest-egress.sh printed it.
+# STOPPED_REWRITTEN counts the rewrites, so the snapshot gate below requires the conjunction
+# itself: a status source that printed "stopped (expected)" on its own is refused (#791 N1).
+STOPPED_REWRITTEN=0
+egress_status_at_snapshot() { # egress_status_at_snapshot <log>
+  local raw vm line
+  raw=$(bash "$EGRESS" status 2>&1)
+  vm=$(status)
+  while IFS= read -r line; do
+    if [ "$line" = "$STOPPED_LIVE_LINE" ] && [ "$vm" = stopped ]; then
+      STOPPED_REWRITTEN=$((STOPPED_REWRITTEN + 1))
+      echo "running guest network: stopped (expected)"
+    else
+      printf '%s\n' "$line"
+    fi
+  done <<< "$raw" > "$1"
+}
+S15="$OUT/15-egress-status-at-snapshot.log"
+egress_status_at_snapshot "$S15"
+[ "$(grep -c '^utm isolate-from-host: ' "$S15")" = 1 ] && grep -q '^utm isolate-from-host: true$' "$S15" \
+  || die "egress flag not true at snapshot time"
+# #772 F3: the recorded UTM network config must BE the port-forward allowlist, on exactly one line.
+[ "$(grep -c '^utm network config: ' "$S15")" = 1 ] && grep -qxF "utm network config: $ALLOWLIST_UTM_CONFIG" "$S15" \
+  || die "the recorded UTM network config is not the port-forward allowlist at snapshot time (see 15-egress-status-at-snapshot.log)"
+[ "$STOPPED_REWRITTEN" = 1 ] && [ "$(grep -c '^running guest network: ' "$S15")" = 1 ] \
+  && grep -qxF 'running guest network: stopped (expected)' "$S15" \
+  || die "the live line does not show a stopped VM at snapshot time (see 15-egress-status-at-snapshot.log)"
 "$VM/vm.sh" snapshot "$NEW" >/dev/null || die "UTM refused to create snapshot $NEW"
 has_snapshot "$NEW" || die "snapshot $NEW not listed after creation"
 has_snapshot "$FROM" || die "source snapshot $FROM is missing after the build"

@@ -57,6 +57,14 @@ import {
 } from "./decision.ts";
 import { createStallRun, HcuLostError } from "./hcu-loss.ts";
 import {
+  type LoopEndCode,
+  loopEndDeviation,
+  loopEndOfDeviations,
+  loopEndOfInvalidDecision,
+  outcomeEndsTrial,
+  screenshotAllowed,
+} from "./loop-policy.ts";
+import {
   boundOutput,
   checkResolvedAccesses,
   checkShellRequest,
@@ -174,6 +182,14 @@ export interface HcuShellRow extends Omit<BaselineRow, "subArm" | "instruction">
   };
 }
 
+/**
+ * How the loop policy ended this trial before the claim turn (#742 round 3, the shared
+ * vocabulary), or null.
+ */
+export function hcuShellLoopEnd(row: Pick<HcuShellRow, "deviations">): LoopEndCode | null {
+  return loopEndOfDeviations(row.deviations);
+}
+
 function actionSignature(action: Action): string {
   return `${action.tool}:${JSON.stringify(Object.entries(record(action.arguments)).sort())}`;
 }
@@ -228,7 +244,17 @@ export async function runHcuShellTrial(
   if (driverReady(prepared.driver)) {
     try {
       const gui = await prepared.connectGui();
-      while (steps < STEP_BUDGET) {
+      // #742: one screenshot per step (`./loop-policy.ts`, shared with the gate arm's
+      // actuator): one before each planner decision, none once the budget is spent.
+      // Every turn below either spends a step or leaves the loop, so each turn starts unviewed.
+      while (
+        screenshotAllowed({
+          spent: steps,
+          viewedThisStep: false,
+          ended: false,
+          budget: STEP_BUDGET,
+        })
+      ) {
         const screenshot = await gui.screenshot();
         const askedAt = clock();
         const result = await planner.act({
@@ -335,9 +361,15 @@ export async function runHcuShellTrial(
         try {
           action = pixelAction(decision);
         } catch {
+          // #742 rule 2 (shared with the gate arm): an invalid action is never sent, spends
+          // no step and ends the trial. Round 3: which end, in the shared vocabulary (a
+          // "screenshot" decision is a look beyond this step's one screenshot, rule 3).
           steps--;
           turn.step = null;
-          deviations.push("planner-invalid-action");
+          deviations.push(
+            "planner-invalid-action",
+            loopEndDeviation(loopEndOfInvalidDecision(record(decision).tool)),
+          );
           break;
         }
         transcript.actions.push(action);
@@ -352,8 +384,9 @@ export async function runHcuShellTrial(
           escalated: delivered.escalated,
           outcome: delivered.outcome,
         });
-        if (delivered.outcome === "routing-refused") {
-          deviations.push("hcu-action-refused");
+        // #742 rule 1 (shared with the gate arm): a refused action spent its step; the trial ends.
+        if (outcomeEndsTrial(delivered.outcome)) {
+          deviations.push("hcu-action-refused", loopEndDeviation("routing-refused"));
           break;
         }
         if (delivered.outcome === "delivered-stalled")
@@ -383,6 +416,10 @@ export async function runHcuShellTrial(
     }
     if (steps === STEP_BUDGET && observation.kind !== "driver-action")
       observation = { kind: "step-budget" };
+    // #742 round 3: the 30th step ends the trial (no turn follows it) unless an end on that
+    // same step came first (the 30th action refused), as in the gate arm (`gateArmLoopEnd`).
+    if (steps === STEP_BUDGET && hcuShellLoopEnd({ deviations }) === null)
+      deviations.push(loopEndDeviation("step-budget"));
   }
 
   // Captured on every trial, including one where the driver was never ready: the grader
