@@ -10,7 +10,9 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   EXIT,
+  GH_TIMEOUT_MS,
   type GhApi,
+  ghCliWithTimeout,
   judgeJobs,
   main,
   parseArgs,
@@ -301,5 +303,31 @@ describe("ci-required-green.sh end to end (a fake gh on PATH)", () => {
     expect(red.stdout).toContain("NOT_SUCCESS secret scan (gitleaks)=failure");
     expect(sh(fakeGhBin(runs(), jobs()), "8fb1237").status).toBe(2);
     expect(sh(fakeGhBin(runs(run(7)), jobs(), 4), SHA).status).toBe(3);
+  });
+});
+
+describe("ghCli: a hung gh is killed and the lookup fails closed (#676 round 2, N2)", () => {
+  it("the shipped ghCli has a timeout", () => {
+    expect(GH_TIMEOUT_MS).toBeGreaterThan(0);
+    expect(GH_TIMEOUT_MS).toBeLessThanOrEqual(300_000);
+  });
+
+  it("a gh that never answers rejects with GH_FAILED within its timeout", {
+    timeout: 30_000,
+  }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "myco-hung-gh-"));
+    writeFileSync(join(dir, "gh"), "#!/bin/sh\nexec sleep 60\n");
+    chmodSync(join(dir, "gh"), 0o755);
+    const saved = process.env.PATH;
+    process.env.PATH = `${dir}:${saved ?? "/usr/bin:/bin"}`;
+    try {
+      const t0 = Date.now();
+      await expect(ghCliWithTimeout(300)("repos/x/y/actions/runs", {})).rejects.toThrow(
+        "GH_FAILED",
+      );
+      expect(Date.now() - t0).toBeLessThan(10_000);
+    } finally {
+      process.env.PATH = saved;
+    }
   });
 });

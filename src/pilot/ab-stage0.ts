@@ -18,17 +18,20 @@
  *     very functions and arguments `launchAbLive` uses.
  *  Only when 1-3 hold (so nothing local is left to refuse, and no API-path credential name is
  *  in the environment), the two gates that reach outside the process:
- *  4. The launch commit: the tracked tree matches HEAD, and `ci-required-green` says the
- *     required checks of HEAD's push-to-main CI run all succeeded (the CLI wires the real
- *     script; tests pass a fake).
- *  5. #604 F1: `claude auth status` with the agent's allowlisted environment and a timeout.
+ *  4. The launch commit: the working tree matches HEAD (no staged, unstaged or untracked file;
+ *     ignored files do not count), and `ci-required-green` says the required checks of HEAD's
+ *     push-to-main CI run all succeeded (the CLI wires the real script and `git`; its tests run
+ *     the CLI's entry point with a fake `gh` and `git` on PATH).
+ *  5. Only when 4 passes, #604 F1: `claude auth status` with the agent's allowlisted environment and a timeout.
  *     Its output is never read or printed (stdio ignored); its reasons are codes only.
  *
  * Stop rules, on top of the runner's own:
  *  - the first `transport-error` fault writes the stage's PAUSE file before the runner sees
  *    the fault, so the runner records it as a harness fault (never an outcome) and re-runs
- *    nothing; the command exits 5. A later invocation is refused until the operator removes
- *    that PAUSE file;
+ *    nothing; the command logs `STOP transport-error` and exits 5 whatever status the runner
+ *    returned (paused, incomplete, repeat-failure, halted or complete), unless the usage limit
+ *    also stopped it (exit 7, `stage0TransportExit`). A later invocation is refused until the
+ *    operator removes that PAUSE file;
  *  - `auth`, `billing` and `api-key` stop the runner at once (exit 5, unchanged);
  *  - the usage limit is a pause for the lead (exit 7, unchanged);
  *  - a gate miss or a non-cold boot halts (exit 4, unchanged).
@@ -91,7 +94,7 @@ export interface Stage0Options {
 export interface LaunchCommit {
   /** HEAD's sha, or null when it cannot be read. */
   readonly sha: string | null;
-  /** Whether the tracked files match HEAD (no staged or unstaged change). */
+  /** Whether the working tree matches HEAD (no staged, unstaged or untracked file). */
   readonly clean: boolean;
 }
 
@@ -233,7 +236,7 @@ export async function launchCommitRefusals(
   const out: string[] = [];
   if (!commit.clean)
     out.push(
-      `STAGE0_TREE_DIRTY: the tracked files differ from ${commit.sha}; launch from a clean checkout of a commit on main`,
+      `STAGE0_TREE_DIRTY: the working tree differs from ${commit.sha} (a staged, unstaged or untracked file); launch from a clean checkout of a commit on main`,
     );
   try {
     const v = await deps.ciRequiredGreen(commit.sha);
@@ -270,7 +273,7 @@ export function pauseOnTransportError(
             try {
               writeFileSync(
                 pausePath,
-                `PAUSE: Stage 0 stopped on a transport-error harness fault (${ctx.trialKey}); the runner re-runs nothing. Find the cause, remove this file, then re-run the same stage0 command (exit 5)\n`,
+                `PAUSE: Stage 0 stopped on a transport-error harness fault (${ctx.trialKey}); the runner re-runs nothing. Find the cause, remove this file, then re-run the same stage0 command (this invocation exits 5, or 7 if the usage limit also stopped it)\n`,
                 { flag: "wx" },
               );
             } catch (e) {
@@ -330,8 +333,10 @@ export async function runStage0(
   );
   if (local.length > 0) return refused(local);
 
-  // 4-5: the commit's required checks, then the agent's login (#604 F1).
+  // 4-5: the commit's required checks, then the agent's login (#604 F1). A refused commit
+  // spawns no `claude` at all.
   const outside = await launchCommitRefusals(deps);
+  if (outside.length > 0) return refused(outside);
   const auth = await claudeAuthPreflight({
     spawn: deps.spawn,
     command: deps.claudeCommand,
@@ -339,8 +344,7 @@ export async function runStage0(
     envAllowlist: on.childEnvAllowlist,
     timeoutMs: deps.authTimeoutMs ?? AUTH_PREFLIGHT_TIMEOUT_MS,
   });
-  if (auth !== null) outside.push(auth);
-  if (outside.length > 0) return refused(outside);
+  if (auth !== null) return refused([auth]);
 
   const stop: { key: string | null } = { key: null };
   const pausePath = join(stageRoot(opts.outRoot, STAGE0), PAUSE_FILE);
@@ -369,11 +373,18 @@ export async function runStage0(
         }),
     },
   );
-  if (stop.key !== null && r.result?.status === "paused" && r.exitCode === EXIT.paused) {
-    deps.log(
-      `STOP transport-error: ${stop.key}; wrote ${pausePath}; exit ${EXIT.subscriptionStop}`,
-    );
-    return { ...r, exitCode: EXIT.subscriptionStop, transportStop: stop.key };
-  }
-  return { ...r, transportStop: stop.key };
+  if (stop.key === null) return { ...r, transportStop: null };
+  const exitCode = stage0TransportExit(r.exitCode);
+  deps.log(`STOP transport-error: ${stop.key}; wrote ${pausePath}; exit ${exitCode}`);
+  return { ...r, exitCode, transportStop: stop.key };
+}
+
+/**
+ * The exit code once a `transport-error` fault stopped the run (its PAUSE file is written): 5,
+ * whatever the runner made of the stop (paused, or incomplete when the faulted attempt was its
+ * trial's last, or repeat-failure when it repeated the previous fault, or halted, or complete).
+ * The one exception is the usage limit (7): it must reach the lead before anything else.
+ */
+export function stage0TransportExit(runnerExit: number): number {
+  return runnerExit === EXIT.usageLimit ? EXIT.usageLimit : EXIT.subscriptionStop;
 }

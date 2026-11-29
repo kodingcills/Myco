@@ -30,6 +30,7 @@ import {
   type Stage0Seams,
   stage0DirRefusals,
   stage0PauseFiles,
+  stage0TransportExit,
 } from "../../src/pilot/ab-stage0.ts";
 import { HarnessFault, type SpawnFn } from "../../src/pilot/claude-cli.ts";
 import { fakeDriver, virtualClock } from "../../src/pilot/dry-run.ts";
@@ -364,7 +365,24 @@ describe("every launch --stage 0 precondition, before the outside gates", () => 
     ["the VM lock not held", {}, { vmLockOwned: () => false }, /VM session lock/],
     ["an API-path name in env", {}, { env: { ANTHROPIC_API_KEY: "" } }, /ANTHROPIC_API_KEY/],
     ["no plumbing directory", { plumbingDir: undefined }, {}, /plumbing/i],
-    ["a plumbing check for another plan", { plumbingDir: plumbingDir("e".repeat(64)) }, {}, /./],
+    [
+      "a plumbing check for another plan",
+      { plumbingDir: plumbingDir("e".repeat(64)) },
+      {},
+      /the plumbing check is for plan e{64}, not this launch's plan/,
+    ],
+    [
+      "a plumbing check on another trial snapshot",
+      { plumbingDir: plumbingDir(SHA, { trialBase: "trial-base-v1" }) },
+      {},
+      /the plumbing check ran on trial base trial-base-v1, not this launch's trial-base-v\d+/,
+    ],
+    [
+      "a failing plumbing check",
+      { plumbingDir: plumbingDir(SHA, { faulted: true }) },
+      {},
+      /the plumbing check does not pass \(/,
+    ],
   ] as const)
     it(`refuses on ${name}, before the commit gate and the auth preflight`, async () => {
       const vm = fakeVm();
@@ -415,7 +433,7 @@ describe("the launch commit: a clean checkout whose required checks are green", 
       /^STAGE0_CI_LOOKUP_FAILED: a{40}$/m,
     ],
   ] as const)
-    it(`refuses on ${name}: no VM, no stage run`, async () => {
+    it(`refuses on ${name}: no claude spawned (N6), no VM, no stage run`, async () => {
       const vm = fakeVm();
       const auth = fakeAuth();
       const { deps } = makeDeps(vm, auth, over as Partial<Stage0Deps>);
@@ -423,6 +441,7 @@ describe("the launch commit: a clean checkout whose required checks are green", 
       const r = await runStage0(opts(liveRunDir()), deps, s);
       expect(r.exitCode).toBe(EXIT.refused);
       expect(r.refusals.join("\n")).toMatch(code);
+      expect(auth.calls).toEqual([]);
       expect(vm.built).toBe(0);
       expect(ran).toEqual([]);
     });
@@ -543,6 +562,138 @@ describe("stop rules", () => {
     expect(r2.exitCode).toBe(EXIT.refused);
     expect(r2.refusals.join("\n")).toMatch(/^STAGE0_PAUSED: .*stage0\/PAUSE/m);
     expectUntouched(vm2, auth2, again.ci, ran);
+  });
+
+  // D1 (round 2): whatever the runner makes of a transport-error stop, the command exits 5 and
+  // logs the STOP line; only the usage limit (7) outranks it. The fault here is real: one attempt
+  // of the live VM driver the launch built, through the real wrapper, whose deploy fails.
+  for (const [name, res, exit] of [
+    ["paused (the PAUSE file)", { status: "paused", reason: "paused: PAUSE" }, 5],
+    [
+      "incomplete (the faulted attempt was its trial's last, no trial queued after it)",
+      { status: "incomplete", reason: "1 trial(s) hit maxAttemptsPerTrial" },
+      5,
+    ],
+    [
+      "repeat-failure (it repeated the previous fault after a resume)",
+      { status: "paused", stopCode: "repeat-failure" },
+      5,
+    ],
+    ["halted", { status: "halted" }, 5],
+    ["complete", { status: "complete" }, 5],
+    ["an auth stop in the same run", { status: "paused", stopCode: "auth" }, 5],
+    [
+      "the usage limit in the same run (it goes to the lead first)",
+      { status: "paused", stopCode: "usage-limit" },
+      7,
+    ],
+  ] as const)
+    it(`a transport-error, then the runner returns ${name}: exit ${exit}, STOP logged, PAUSE kept`, async () => {
+      const out = liveRunDir();
+      const vm = fakeVm({ failDeploy: true });
+      const { deps, lines } = makeDeps(vm, fakeAuth());
+      const task = PUBLISHED.find((t) => t.taskId === ON.trials[0]);
+      if (task === undefined) throw new Error("no first task");
+      const { seams: s } = seams(async (o) => {
+        const ctx = {
+          task,
+          runId: "ab-s0-on-k-a3",
+          trialKey: "ab-s0-on-k-a3",
+          trialDir: tmp(),
+          signal: new AbortController().signal,
+        };
+        mkdirSync(join(ctx.trialDir, "gate-evidence"));
+        const fault = await o.driver
+          .transport(ctx)
+          .runAgent(trialLaunchPlan(ON, task, ctx, ctx.trialDir, ROOT), null)
+          .then(
+            () => null,
+            (e: unknown) => e,
+          );
+        expect((fault as HarnessFault).harnessClass).toBe("transport-error");
+        return done(res as Partial<AbRunResult>);
+      });
+      const r = await runStage0(opts(out), deps, s);
+      expect(r.exitCode).toBe(exit);
+      expect(r.transportStop).toBe("ab-s0-on-k-a3");
+      expect(existsSync(join(stageRoot(out, 0), PAUSE_FILE))).toBe(true);
+      expect(lines.join("\n")).toMatch(
+        new RegExp(`^STOP transport-error: ab-s0-on-k-a3; wrote .*PAUSE; exit ${exit}$`, "m"),
+      );
+    });
+
+  /**
+   * The real `runAbStage` and runner (simulated planner, one chunk), with a driver that sends the
+   * chosen attempt to the live VM driver the launch built (through the real wrapper; its deploy
+   * fails: a transport-error) and every other attempt to the simulated fake.
+   */
+  async function realRunnerStop(
+    pick: (chunk: AbChunk, taskId: string, arm: string, attempt: number) => string | null,
+  ) {
+    const out = join(tmp(), "ab");
+    const vm = fakeVm({ failDeploy: true });
+    const { deps, lines } = makeDeps(vm, fakeAuth());
+    const { seams: s } = seams(async (o) => {
+      const choose = (ctx: { task: { taskId: string }; trialKey: string }) => {
+        const schedule = JSON.parse(
+          readFileSync(join(stageRoot(out, 0), "schedule.json"), "utf8"),
+        ) as AbChunk[];
+        const m = /^ab-s0-(on|off)-.*-a(\d+)$/.exec(ctx.trialKey);
+        if (m === null) return null;
+        return pick(schedule[0] as AbChunk, ctx.task.taskId, m[1] as string, Number(m[2]));
+      };
+      const fake = abFakeDriver(
+        fakeDriver({
+          beforeAgent: (ctx) => {
+            const p = choose(ctx);
+            if (p === "spawn-failed") throw new HarnessFault("spawn-failed", "first");
+            if (p === "timeout") throw new HarnessFault("timeout", "second");
+          },
+        }),
+      );
+      const driver: PilotDriver = {
+        simulated: true,
+        transport: (ctx) => (choose(ctx) === "live" ? o.driver : fake).transport(ctx),
+      };
+      return runAbStage({
+        ...o,
+        driver,
+        plannerModelId: AB_DRY_RUN_PLANNER,
+        maxChunks: 1,
+        load1m: () => 0.25,
+      });
+    });
+    const r = await runStage0(opts(out, { startNew: true }), deps, s);
+    return { r, out, vm, lines };
+  }
+
+  it("on the real runner: a transport-error on its trial's LAST attempt (runner: incomplete) exits 5", async () => {
+    const { r, out, vm, lines } = await realRunnerStop((chunk, taskId, arm, attempt) => {
+      if (arm !== chunk.armOrder[0] || taskId !== chunk.tasks.at(-1)) return null;
+      return attempt === 1 ? "spawn-failed" : attempt === 2 ? "timeout" : "live";
+    });
+    expect(r.result?.status).toBe("incomplete");
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    expect(r.transportStop).toMatch(/-a3$/);
+    expect(vm.events).toEqual(["reset", "deploy"]);
+    expect(existsSync(join(stageRoot(out, 0), PAUSE_FILE))).toBe(true);
+    expect(lines.join("\n")).toMatch(/^STOP transport-error: ab-s0-(on|off)-.*-a3; .* exit 5$/m);
+  }, 120_000);
+
+  it("on the real runner: a transport-error on a first attempt (runner: paused) exits 5", async () => {
+    const { r, vm, lines } = await realRunnerStop((chunk, taskId, arm, attempt) =>
+      arm === chunk.armOrder[0] && taskId === chunk.tasks[0] && attempt === 1 ? "live" : null,
+    );
+    expect(r.result?.status).toBe("paused");
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    expect(r.transportStop).toMatch(/-a1$/);
+    expect(vm.events).toEqual(["reset", "deploy"]);
+    expect(lines.join("\n")).toMatch(/^STOP transport-error: .*-a1; .* exit 5$/m);
+  }, 120_000);
+
+  it("stage0TransportExit: 5 for every runner exit but the usage limit's 7", () => {
+    for (const e of [0, 3, 4, 5, 6]) expect(stage0TransportExit(e)).toBe(5);
+    expect(stage0TransportExit(7)).toBe(7);
   });
 
   for (const [name, res, exit] of [
@@ -754,6 +905,7 @@ describe("the stage0 CLI (trap claude first on PATH, VITEST=1, a timeout)", () =
   it("stage0 refuses --stage (usage, 2)", { timeout: 60_000 }, () => {
     const r = cli(["stage0", "--stage", "1", "--out", tmp()]);
     expect(r.status).toBe(2);
+    expect(r.stderr).toMatch(/stage0 takes no --stage \(it is Stage 0\)/);
     expect(existsSync(TRAP_MARK)).toBe(false);
   });
 });

@@ -592,12 +592,13 @@ is touched. Each failure refuses (exit 3) and names its code.
 3. Every `launch --stage 0` precondition, unchanged: items 1-6 above, the VM session lock,
    concurrency 1, and #756's passing plumbing check for this stage's plan hash and trial base.
    (No A/B plumbing mode exists yet, so this item refuses every live A/B until one does.)
-4. Only when 1-3 pass: the launch commit. The tracked files must match HEAD
-   (`STAGE0_TREE_DIRTY`), and `scripts/ci-required-green.ts` must report every required check
+4. Only when 1-3 pass: the launch commit. The working tree must match HEAD, with no staged,
+   unstaged or untracked file (ignored files such as `runs/` do not count;
+   `STAGE0_TREE_DIRTY`), and `scripts/ci-required-green.ts` must report every required check
    of HEAD's push-to-main CI run green (`STAGE0_CI_NOT_GREEN`, `STAGE0_CI_LOOKUP_FAILED`; see
    "Launch gate" above). The attribution guard is a pull-request check and has no push-to-main
    run, so it is not part of this lookup.
-5. Only when 1-3 pass: `claude auth status` (#604 F1), run with the agent's allowlisted
+5. Only when 1-4 pass: `claude auth status` (#604 F1), run with the agent's allowlisted
    environment and a 30 s timeout. Its output is never read or printed. It refuses with a
    code only: `AUTH_PREFLIGHT_NOT_LOGGED_IN` (a non-zero exit or a signal),
    `AUTH_PREFLIGHT_TIMEOUT` (killed after 30 s) or `AUTH_PREFLIGHT_SPAWN_FAILED`. Log in to the
@@ -608,8 +609,11 @@ is touched. Each failure refuses (exit 3) and names its code.
 - The first `transport-error` fault (a failed deploy, guest channel, seed or read-back, or
   unparseable CLI output) writes `runs/ab/stage0/PAUSE` before the runner sees the fault. The
   runner records that attempt as a harness fault, never as an outcome, and re-runs nothing.
-  The command prints `STOP transport-error: <trialKey>` and exits 5. Find the cause, remove
-  the PAUSE file, then re-run the same command (without `--start-new`).
+  The command prints `STOP transport-error: <trialKey>` and exits 5, whatever the runner made
+  of the stop: paused, incomplete (the faulted attempt was its trial's last and no trial was
+  queued after it), a repeat of the previous fault, halted or complete. The one exception: if
+  the usage limit also stopped the same invocation, it exits 7 (take that to the lead first).
+  Find the cause, remove the PAUSE file, then re-run the same command (without `--start-new`).
 - An `auth`, `billing` or `api-key` fault stops the run at once: exit 5. Fix the cause, then
   re-run.
 - The subscription's usage limit pauses the run: exit 7. Take it to the lead; do not resume
@@ -624,7 +628,7 @@ is touched. Each failure refuses (exit 3) and names its code.
 | 2 | Usage (for example `--stage` passed to `stage0`). |
 | 3 | Refused: a gate above failed; nothing was started. |
 | 4 | Paused (chunk budget, PAUSE file, rate limits), incomplete, or halted (gate miss, non-cold boot). |
-| 5 | Fail-closed stop: the first transport-error (PAUSE file written), auth, billing or API key. |
+| 5 | Fail-closed stop: a transport-error (PAUSE file written; 7 instead if the usage limit also stopped the run), auth, billing or API key. |
 | 6 | Two identical harness failures in a row. |
 | 7 | The subscription's usage limit: take it to the lead. |
 
