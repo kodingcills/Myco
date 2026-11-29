@@ -9,7 +9,9 @@
  *     sources. The receipt stays in this function's memory.
  *  3. Build the gate bound to `{ runId, receipt }` (`createSealedGate`), and start the agent
  *     through the transport with the *same frozen plan object* that was audited. The agent
- *     may call the gate; before capture every call is `uncertain`.
+ *     may call the gate; before capture every call is `uncertain`, unless the trial opted
+ *     into checkpointed mid-run capture (`captureCheckpoints`, #588), where an S3 call is
+ *     decided from a checkpoint sealed for it. The trial's verdict is never a checkpoint's.
  *  4. When the transport reports the agent stopped, `markAgentStopped`, then capture the
  *     host copy of the persisted output (and evidence for audit).
  *  5. The harness's own check on the same gate: the trial's verdict, read only from the

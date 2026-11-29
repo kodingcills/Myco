@@ -16,6 +16,11 @@
  *   `gateGroundTruth(task)`): a registry spec that differs from the sealed one is refused.
  * - Before capture (the agent calling the gate mid-run) the answer is `uncertain`
  *   STATE_UNREADABLE: the gate decides only from the capture taken after the agent stops.
+ * - #588 (demo spec v5 §1.4), only on a trial run with `captureCheckpoints`: a mid-run call
+ *   that reached this reader (an S3 call) is decided from a checkpoint sealed for it in the
+ *   vault and read back through `openCheckpointForTrial`, within the budget and one at a time.
+ *   Every refusal (budget spent, in flight, copy failed, transport not isolated) gives the same
+ *   `could not look: no checkpoint taken`; which case it was goes to `onCheckpoint` only.
  *
  * Agent-facing details carry `integrity:<code>` only (#478/#480): a violation's path can be
  * an absolute host path. The full violations go to the operator through `onIntegrity`.
