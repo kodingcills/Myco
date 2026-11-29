@@ -136,7 +136,11 @@ describe("readQemuCpuSeconds (#575): one bounded `ps`, never rejects", () => {
     const child = fakeChild();
     const spawn = (() => child) as unknown as SpawnFn;
     const t0 = Date.now();
-    expect(await readQemuCpuSeconds(spawn, 20)).toBeNull();
+    const bounded = Promise.race([
+      readQemuCpuSeconds(spawn, 20),
+      new Promise<string>((r) => setTimeout(() => r("did not settle within 500 ms"), 500)),
+    ]);
+    expect(await bounded).toBeNull();
     expect(Date.now() - t0).toBeLessThan(1_000);
     expect(child.killed).toBe("SIGKILL");
   });
