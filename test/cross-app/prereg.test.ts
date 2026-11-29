@@ -40,6 +40,7 @@ import {
   wilson95,
   zeroEventUpper95,
 } from "../../src/benchmark/cross-app-prereg.ts";
+import { CAPABILITY_ANALYSIS_GUARD_PATH } from "../../src/capability/analysis-guard.ts";
 import { XA_V2, xaTaskIds } from "../../src/tasks/cross-app-taskset.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
@@ -105,6 +106,7 @@ describe("p-v1 is frozen and consistent", () => {
       join(dirname(prereg.taskSet.manifest), "tasks.jsonl"),
       P_ANALYSIS_MODULE,
       P_ANALYSIS_SCRIPT,
+      CAPABILITY_ANALYSIS_GUARD_PATH,
     ]) {
       mkdirSync(dirname(join(root, rel)), { recursive: true });
       copyFileSync(join(ROOT, rel), join(root, rel));
@@ -139,13 +141,26 @@ describe("p-v1 is frozen and consistent", () => {
         writeFileSync(join(r, rel), `${lines.slice(0, -1).join("\n")}\n`);
       }),
     ).toEqual(["TASK_IDS", "TASK_COUNT"]);
+    // The shared guard is pinned: editing it, or dropping its pin, is caught.
+    expect(tamper((r) => append(r, CAPABILITY_ANALYSIS_GUARD_PATH, "\n"))).toEqual([
+      `ANALYSIS_MODULES_SHA256 ${CAPABILITY_ANALYSIS_GUARD_PATH}`,
+    ]);
+    const unpinned = (r: string) => {
+      const p = JSON.parse(readFileSync(join(r, P_PREREG_PATH), "utf8"));
+      p.analysis.modules = [];
+      writeFileSync(join(r, P_PREREG_PATH), JSON.stringify(p));
+      writeFileSync(join(r, P_PREREG_HASH_PATH), `${preregHash(p)}\n`);
+    };
+    expect(tamper(unpinned)).toEqual(["ANALYSIS_GUARD_NOT_PINNED"]);
   });
 
-  it("the analysis module imports only node builtins, so its digest covers the analysis", () => {
+  it("the analysis module imports only node builtins and the pinned guard, so digests cover it", () => {
     const src = readFileSync(join(ROOT, P_ANALYSIS_MODULE), "utf8");
-    const imports = [...src.matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]);
+    const imports = [...src.matchAll(/^import [^;]* from "([^"]+)";$/gm)].map((m) => m[1]);
     expect(imports.length).toBeGreaterThan(0);
-    for (const i of imports) expect(i).toMatch(/^node:/);
+    expect(imports).toContain("../capability/analysis-guard.ts");
+    for (const i of imports) expect(i).toMatch(/^(node:|\.\.\/capability\/analysis-guard\.ts$)/);
+    expect(prereg.analysis.modules.map((m) => m.path)).toEqual([CAPABILITY_ANALYSIS_GUARD_PATH]);
   });
 });
 
@@ -293,7 +308,9 @@ function pack(o: {
     trials,
   };
 }
-const analyze = (p: PPack) => analyzePPack(p, ratified, ratifiedHash);
+/** A git stand-in: the commit `COMMIT` holds the pre-registration hashing to `h`. */
+const at = (h: string) => (c: string) => (c === COMMIT ? h : null);
+const analyze = (p: PPack) => analyzePPack(p, ratified, ratifiedHash, at(ratifiedHash));
 
 describe("no decision while a lead ruling is pending", () => {
   it("the committed prereg (rulings pending) never yields shown, however strong the pack", () => {
@@ -307,7 +324,7 @@ describe("no decision while a lead ruling is pending", () => {
       // Under the ratified copy the same pack is shown...
       expect(analyze({ ...p, preregSha256: ratifiedHash }).decision).toBe("shown");
       // ...under the committed prereg it is not decided at all.
-      const r = analyzePPack(p, prereg, hash);
+      const r = analyzePPack(p, prereg, hash, at(hash));
       expect(r.decision).toBe("lead-ruling-pending");
       expect(r.reasons).toEqual([`LEAD_RULING_PENDING ${prereg.leadRulingPending.length}`]);
       expect(r.arms).toBeUndefined();
@@ -319,7 +336,12 @@ describe("no decision while a lead ruling is pending", () => {
     const strong = pack({ pOnly: 8, bOnly: 0 });
     const under = (pending: unknown) => {
       const pr = { ...prereg, leadRulingPending: pending } as unknown as typeof prereg;
-      return analyzePPack({ ...strong, preregSha256: preregHash(pr) }, pr, preregHash(pr));
+      return analyzePPack(
+        { ...strong, preregSha256: preregHash(pr) },
+        pr,
+        preregHash(pr),
+        at(preregHash(pr)),
+      );
     };
     expect(under(["x"])).toMatchObject({
       decision: "lead-ruling-pending",
@@ -336,9 +358,38 @@ describe("no decision while a lead ruling is pending", () => {
 
   it("refusals still come first: a simulated pack under pending rulings is refused", () => {
     const sim = pack({ pOnly: 8, bOnly: 0, edit: (t) => ({ ...t, plannerModelId: "scripted" }) });
-    const r = analyzePPack({ ...sim, preregSha256: hash }, prereg, hash);
+    const r = analyzePPack({ ...sim, preregSha256: hash }, prereg, hash, at(hash));
     expect(r.decision).toBe("refused");
     expect(r.reasons).toEqual(["SIMULATED_ROW"]);
+  });
+});
+
+describe("the shared capability-analysis guard (#652)", () => {
+  const strong = () => pack({ pOnly: 8, bOnly: 0 });
+  it("refuses a pack whose recorded commit does not hold this pre-registration", () => {
+    for (const lookup of [() => null, () => hash]) {
+      const r = analyzePPack(strong(), ratified, ratifiedHash, lookup);
+      expect(r.decision).toBe("refused");
+      expect(r.reasons).toEqual([
+        "PREREG_HASH_MISMATCH: pack 0's frozen commit does not hold this pre-registration",
+      ]);
+    }
+    expect(analyze(strong()).decision).toBe("shown");
+  });
+  it("a pending list only the guard reads (pendingRulings) keeps the pack undecided", () => {
+    const pr = { ...ratified, pendingRulings: ["margin"] } as unknown as typeof prereg;
+    const h = preregHash(pr);
+    const r = analyzePPack({ ...strong(), preregSha256: h }, pr, h, at(h));
+    expect(r).toMatchObject({
+      decision: "lead-ruling-pending",
+      reasons: ["LEAD_RULING_PENDING: margin"],
+    });
+  });
+  it("a row with an own undefined simulated member is not shown, in the guard's words", () => {
+    const p = pack({ pOnly: 8, bOnly: 0, edit: (t) => ({ ...t, simulated: undefined }) });
+    const r = analyze(p);
+    expect(r.decision).toBe("not-shown");
+    expect(r.reasons).toEqual(["SIMULATED: 80 row(s); simulated rows are never evidence"]);
   });
 });
 
@@ -581,8 +632,12 @@ describe("analysis decisions", () => {
 
   it("refuses a pack whose prereg hash, task set or manifest does not match, or whose commit is missing or malformed", () => {
     const good = pack({ pOnly: 8, bOnly: 0 });
-    // The commit is format-checked only: any well-formed 40-hex SHA passes (not looked up in git).
-    expect(analyze({ ...good, preregCommit: "f".repeat(40) }).decision).toBe("shown");
+    // The commit is looked up (#652 rule 3): a well-formed 40-hex SHA that does not hold the
+    // pre-registration is refused, not just format-checked.
+    expect(analyze({ ...good, preregCommit: "f".repeat(40) })).toMatchObject({
+      decision: "refused",
+      reasons: ["PREREG_HASH_MISMATCH: pack 0's frozen commit does not hold this pre-registration"],
+    });
     const cases: [PPack, string][] = [
       [{ ...good, preregSha256: "f".repeat(64) }, "PREREG_HASH_MISMATCH"],
       [{ ...good, preregCommit: "" }, "PREREG_COMMIT_MISSING"],
@@ -702,12 +757,24 @@ describe("the CLI", () => {
     const r = cli("analyze", file);
     expect(r.status).toBe(1);
     expect(JSON.parse(r.stdout).reasons).toEqual(["SIMULATED_ROW"]);
-    // A strong real-model pack under the committed prereg: rulings pending, so not decided.
+    // A strong real-model pack under the committed prereg, recorded at a commit that holds it
+    // (HEAD, true at any committed head of this branch): rulings pending, so not decided.
+    const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" });
     const strong = join(dir, "strong.json");
-    writeFileSync(strong, JSON.stringify({ ...pack({ pOnly: 8, bOnly: 0 }), preregSha256: hash }));
+    const strongPack = { ...pack({ pOnly: 8, bOnly: 0 }), preregSha256: hash };
+    writeFileSync(strong, JSON.stringify({ ...strongPack, preregCommit: head.stdout.trim() }));
     const s = cli("analyze", strong);
     expect(s.status).toBe(1);
     expect(JSON.parse(s.stdout).decision).toBe("lead-ruling-pending");
+    // The same pack recorded at a commit git does not have is refused by the guard (#652).
+    const orphan = join(dir, "orphan.json");
+    writeFileSync(orphan, JSON.stringify(strongPack));
+    const o = cli("analyze", orphan);
+    expect(o.status).toBe(1);
+    expect(JSON.parse(o.stdout)).toMatchObject({
+      decision: "refused",
+      reasons: ["PREREG_HASH_MISMATCH: pack 0's frozen commit does not hold this pre-registration"],
+    });
   });
 
   it("analyze refuses to run under an inconsistent prereg", { timeout: 60_000 }, () => {
@@ -721,6 +788,7 @@ describe("the CLI", () => {
       join(dirname(prereg.taskSet.manifest), "tasks.jsonl"),
       P_ANALYSIS_MODULE,
       P_ANALYSIS_SCRIPT,
+      CAPABILITY_ANALYSIS_GUARD_PATH,
     ]) {
       mkdirSync(dirname(join(root, rel)), { recursive: true });
       copyFileSync(join(ROOT, rel), join(root, rel));
@@ -733,7 +801,9 @@ describe("the CLI", () => {
         encoding: "utf8",
       });
     const before = run();
-    expect(before.stdout).toContain("lead-ruling-pending"); // the copy itself is consistent
+    // The copy itself is consistent, so the pack is judged (refused: the copy is no git repo,
+    // so no commit holds the pre-registration).
+    expect(JSON.parse(before.stdout).decision).toBe("refused");
     writeFileSync(join(root, P_PREREG_HASH_PATH), `${"f".repeat(64)}\n`);
     const r = run();
     expect(r.status).toBe(1);

@@ -259,6 +259,7 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
 const MODULES_REQUIRED = [
+  "src/capability/analysis-guard.ts",
   "src/recovery/analysis.ts",
   "src/recovery/batch.ts",
   "src/recovery/prereg.ts",
