@@ -260,7 +260,10 @@ const FUZZ_CONFIGS: Config[] = [
   ...fuzzNames(1000, 0x6093).map((n): Config => ({ lines: [], account: n })),
 ];
 
-describe("#609 r2 D1: main's verdict implies the head's, on every surface", () => {
+/** The differential and the real exports run thousands of checks: a minute each at most. */
+const HEAVY = { timeout: 60_000 };
+
+describe("#609 r2 D1: main's verdict implies the head's, on every surface", HEAVY, () => {
   it("each closed pattern field is checked on the episode export and U (the probe is not vacuous)", () => {
     const head = headSurfaces({ lines: [FULL] });
     for (const [path, shape] of FIELDS) {
@@ -268,6 +271,21 @@ describe("#609 r2 D1: main's verdict implies the head's, on every surface", () =
       expect(head.u(shape(`${LAST}2`)), path).toBe(true);
       expect(head.u(shape("plain-1")), path).toBe(false);
     }
+  });
+
+  it("U keys: a schema key holding a needle is not itself refused; any other key is, masked", () => {
+    const head = headSurfaces({ lines: ["Sk"] });
+    // `task` holds `sk`: the schema key is the format's vocabulary, not a value.
+    expect(head.u({ task: { taskSetVersion: "plain-1" } })).toBe(false);
+    // A key no schema names (only a hand-edited container has one) is checked, and reported as
+    // `<key>`, never echoed.
+    const strings = identityStrings({
+      hostIdentity: false,
+      identity: { user: "zz", host: "zz" },
+      identityFile: identityFile([FULL]),
+    });
+    const found = uJoined({ task: { [`${LAST}2`]: "plain-1" } }, strings);
+    expect(found.map((f) => f.path)).toEqual(["$.task.<key>"]);
   });
 
   it("schema-key needles: main refuses ⇒ head refuses, [episode, U, release, Q]", () => {
@@ -287,7 +305,7 @@ describe("#609 r2 D1: main's verdict implies the head's, on every surface", () =
   });
 });
 
-describe("#609 r2 N1: the U exporter and validateContainer agree on the manifest", () => {
+describe("#609 r2 N1: the U exporter and validateContainer agree on the manifest", HEAVY, () => {
   const hygieneFor = (lines: readonly string[]) => ({
     hostIdentity: false,
     identity: { user: "zz", host: "zz" },
@@ -300,15 +318,20 @@ describe("#609 r2 N1: the U exporter and validateContainer agree on the manifest
     let exported = 0;
     let refused = 0;
     let disagree = 0;
+    let keyPiecesClean = 0;
     for (const line of TWO) {
       const r = attempt(candidate(), hygieneFor([line]));
       if (r.refused === null) {
         exported++;
         if (r.valid.length > 0) disagree++;
+        else if (PIECES.includes(line.toLowerCase())) keyPiecesClean++;
       } else refused++;
     }
     expect(exported + refused).toBe(676);
     expect(disagree).toBe(0);
+    // A line that sits inside a schema key (and nowhere in the candidate's values) exports and
+    // validates: the key is the format's vocabulary, on episodes, records and the manifest.
+    expect(keyPiecesClean).toBeGreaterThan(10);
     // Lines only inside the exporter's own manifest strings (its version, `records.jsonl`, the
     // episode format) export and validate.
     for (const line of ["Xp", "Js"]) {
@@ -358,67 +381,76 @@ describe("#609 r2 N1: the U exporter and validateContainer agree on the manifest
   });
 });
 
-describe("#609 r2 D1: a real U export refuses what main refused (exportDataset + validateContainer)", () => {
-  const lastLower = LAST.toLowerCase();
-  /** Round 1's table, plus the pre-existing `Ion <Last>` case. */
-  const TABLE: ReadonlyArray<readonly [string, Config, "family" | "taskSetVersion", string]> = [
-    ["dotted line in `task`", { lines: [`as.${lastLower}`] }, "taskSetVersion", `as.${lastLower}`],
-    ["dotted line, hyphen form", { lines: [`as.${lastLower}`] }, "family", `as-${lastLower}`],
-    ["2-character line `as`", { lines: [FULL, "as"] }, "taskSetVersion", `${LAST}2`],
-    ["2-character line `On`", { lines: [FULL, "On"] }, "taskSetVersion", `${LAST}2`],
-    ["hyphen part `set`", { lines: [`${FIRST}-Set ${LAST}`] }, "taskSetVersion", `${LAST}2`],
-    [
-      "host account `si.<last>`",
-      { lines: [], account: `si.${lastLower}` },
-      "taskSetVersion",
-      `si.${lastLower}`,
-    ],
-    ["main's own case `Ion <Last>`", { lines: [`Ion ${LAST}`] }, "taskSetVersion", `${LAST}2`],
-    ["control `<First> <Last>`", { lines: [FULL] }, "taskSetVersion", `${LAST}2`],
-  ];
+describe(
+  "#609 r2 D1: a real U export refuses what main refused (exportDataset + validateContainer)",
+  HEAVY,
+  () => {
+    const lastLower = LAST.toLowerCase();
+    /** Round 1's table, plus the pre-existing `Ion <Last>` case. */
+    const TABLE: ReadonlyArray<readonly [string, Config, "family" | "taskSetVersion", string]> = [
+      [
+        "dotted line in `task`",
+        { lines: [`as.${lastLower}`] },
+        "taskSetVersion",
+        `as.${lastLower}`,
+      ],
+      ["dotted line, hyphen form", { lines: [`as.${lastLower}`] }, "family", `as-${lastLower}`],
+      ["2-character line `as`", { lines: [FULL, "as"] }, "taskSetVersion", `${LAST}2`],
+      ["2-character line `On`", { lines: [FULL, "On"] }, "taskSetVersion", `${LAST}2`],
+      ["hyphen part `set`", { lines: [`${FIRST}-Set ${LAST}`] }, "taskSetVersion", `${LAST}2`],
+      [
+        "host account `si.<last>`",
+        { lines: [], account: `si.${lastLower}` },
+        "taskSetVersion",
+        `si.${lastLower}`,
+      ],
+      ["main's own case `Ion <Last>`", { lines: [`Ion ${LAST}`] }, "taskSetVersion", `${LAST}2`],
+      ["control `<First> <Last>`", { lines: [FULL] }, "taskSetVersion", `${LAST}2`],
+    ];
 
-  function exportWith(cfg: Config, field: "family" | "taskSetVersion", value: string) {
-    const base = candidate().episode;
-    const hygiene = {
-      hostIdentity: false,
-      identity: { user: cfg.account ?? "zz", host: "zz" },
-      identityFile: identityFile(cfg.lines),
-    };
-    const c = candidate({
-      task: {
-        id: "task-1",
-        family: field === "family" ? value : "calc-record-edit",
-        taskSetVersion: field === "taskSetVersion" ? value : null,
-        faultClass: null,
-        instruction: "Set the cell.",
-        instructionSha256: base.task.instructionSha256,
-        fixtureSha256: base.task.fixtureSha256,
-      },
-    });
-    return attempt(c, hygiene);
-  }
-
-  it.each(TABLE)("%s: refused LEAK, the value never written", (_label, cfg, field, value) => {
-    const r = exportWith(cfg, field, value);
-    expect(r.refused?.code).toBe("LEAK");
-    expect(r.written.includes(value)).toBe(false);
-  });
-
-  it("every schema-key piece beside a full name: `<Last>2` in each task field is refused", () => {
-    let exports = 0;
-    let passed = 0;
-    const taskKeys = ["task", "family", "tasksetversion", "faultclass"];
-    for (const s of PIECES.filter((p) => taskKeys.some((k) => k.includes(p)))) {
-      for (const [field, value] of [
-        ["taskSetVersion", `${LAST}2`],
-        ["family", `${lastLower}2`],
-      ] as const) {
-        exports++;
-        const r = exportWith({ lines: [FULL, cap(s)] }, field, value);
-        if (r.refused?.code !== "LEAK" || r.written.includes(value)) passed++;
-      }
+    function exportWith(cfg: Config, field: "family" | "taskSetVersion", value: string) {
+      const base = candidate().episode;
+      const hygiene = {
+        hostIdentity: false,
+        identity: { user: cfg.account ?? "zz", host: "zz" },
+        identityFile: identityFile(cfg.lines),
+      };
+      const c = candidate({
+        task: {
+          id: "task-1",
+          family: field === "family" ? value : "calc-record-edit",
+          taskSetVersion: field === "taskSetVersion" ? value : null,
+          faultClass: null,
+          instruction: "Set the cell.",
+          instructionSha256: base.task.instructionSha256,
+          fixtureSha256: base.task.fixtureSha256,
+        },
+      });
+      return attempt(c, hygiene);
     }
-    expect(exports).toBeGreaterThan(60);
-    expect(passed).toBe(0);
-  });
-});
+
+    it.each(TABLE)("%s: refused LEAK, the value never written", (_label, cfg, field, value) => {
+      const r = exportWith(cfg, field, value);
+      expect(r.refused?.code).toBe("LEAK");
+      expect(r.written.includes(value)).toBe(false);
+    });
+
+    it("every schema-key piece beside a full name: `<Last>2` in each task field is refused", () => {
+      let exports = 0;
+      let passed = 0;
+      const taskKeys = ["task", "family", "tasksetversion", "faultclass"];
+      for (const s of PIECES.filter((p) => taskKeys.some((k) => k.includes(p)))) {
+        for (const [field, value] of [
+          ["taskSetVersion", `${LAST}2`],
+          ["family", `${lastLower}2`],
+        ] as const) {
+          exports++;
+          const r = exportWith({ lines: [FULL, cap(s)] }, field, value);
+          if (r.refused?.code !== "LEAK" || r.written.includes(value)) passed++;
+        }
+      }
+      expect(exports).toBeGreaterThan(60);
+      expect(passed).toBe(0);
+    });
+  },
+);
