@@ -155,9 +155,10 @@ froze the round-3 verifier's whole pool. Every such read goes through `readRegul
   (`MANIFEST_READ_LIMIT_BYTES`), and 16 MiB for an oracle source, both at snapshot and when
   the vault reads the snapshot copies (`ORACLE_SOURCE_READ_LIMIT_BYTES`).
 
-A unix socket fails `open` with ENXIO. It is refused as `not-regular`, the same as a FIFO,
-never as `missing` (#578 N1). So a socket at a snapshot copy gives the next trial
-`oracle-source`, not `agent-error`.
+A unix socket fails `open` (ENXIO on Linux, EOPNOTSUPP on macOS). After any refused `open`,
+a no-follow `lstat` gives the type: anything that exists and is not a regular file is
+refused as `not-regular`, the same as a FIFO, never as `missing` (#578 N1). So a socket at
+a snapshot copy gives the next trial `oracle-source`, not `agent-error`.
 
 A refusal is a code, never a hang: a vault file gives `integrity:sealed-file-not-regular`,
 `captured-file-not-regular`, `seal-malformed` (and the verdict is `uncertain`), an oracle
