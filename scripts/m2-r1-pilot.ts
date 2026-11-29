@@ -6,6 +6,8 @@
  *   npx tsx scripts/m2-r1-pilot.ts dry-run --out DIR       SIMULATED: fake transport, $0, never evidence
  *   npx tsx scripts/m2-r1-pilot.ts status  --out DIR       ledger summary and the cost ESTIMATE
  *   npx tsx scripts/m2-r1-pilot.ts export  --out DIR --to NEW_DIR
+ *   npx tsx scripts/m2-r1-pilot.ts reopen-transient --out DIR --task TASK_ID \
+ *       --lead-decision "<where the lead decided>" --operator "<name>"   (#606 item 5)
  *   scripts/vm-session.sh -- node --import tsx scripts/m2-r1-pilot.ts plumbing --out PDIR \
  *       --launch-real-trials --plan-sha256 SHA [--token-file PATH]
  *   npx tsx scripts/m2-r1-pilot.ts plumbing-check --out PDIR
@@ -52,6 +54,7 @@ import {
 } from "../src/pilot/plumbing.ts";
 import { loadReviewedConfig, publishedTasks } from "../src/pilot/reviewed.ts";
 import { exportRun, runPilot } from "../src/pilot/runner.ts";
+import { reopenTransientTrial, TransientReopenRefusal } from "../src/pilot/transient-reopen.ts";
 
 class UsageError extends Error {}
 
@@ -142,6 +145,38 @@ try {
       if (dir === undefined) throw new UsageError("status needs --out DIR");
       const state = loadLedger(join(dir, PROGRESS_FILE));
       out(`${JSON.stringify(pilotStatus(state), null, 2)}\n`);
+      break;
+    }
+    case "reopen-transient": {
+      // #606 item 5: the lead-approved re-open of a `transientCapped` trial (one more
+      // transient re-run). Refused, with nothing written, unless the trial is capped now.
+      const dir = flag("--out");
+      const task = flag("--task");
+      const leadDecision = flag("--lead-decision");
+      const operator = flag("--operator");
+      if (
+        dir === undefined ||
+        task === undefined ||
+        leadDecision === undefined ||
+        operator === undefined
+      )
+        throw new UsageError(
+          'reopen-transient needs --out DIR --task TASK_ID --lead-decision "<where the lead decided>" --operator "<name>"',
+        );
+      try {
+        const r = reopenTransientTrial({
+          outDir: dir,
+          taskId: task,
+          leadDecision,
+          operator,
+          maxAttemptsPerTrial: loadReviewedConfig(ROOT, published).pacing.maxAttemptsPerTrial,
+        });
+        out(`${JSON.stringify(r)}\n`);
+      } catch (error) {
+        if (!(error instanceof TransientReopenRefusal)) throw error;
+        err(`m2-r1-pilot: ${error.message}\n`);
+        process.exitCode = 3;
+      }
       break;
     }
     case "export": {

@@ -551,7 +551,9 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
       opts.maxTransientRetriesPerTrial ?? (simulated ? Number.POSITIVE_INFINITY : 1);
     // Ledger-durable (PR #598 round 3, F2): the transient faults each trial already had, in
     // this run directory, across every earlier invocation, so `--resume` cannot reset the cap.
-    const transientByTask = transientFaultCounts(state.byTask);
+    // A torn end line that may have recorded a limit counts too (#606 S3); a lead-approved
+    // re-open (`reopenTransientTrial`, #606 item 5) restarts the task's count.
+    const transientByTask = transientFaultCounts(state.byTask, state.tornEnds, state.reopens);
 
     let skipped = 0;
     let ran = 0;

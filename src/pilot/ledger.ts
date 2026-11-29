@@ -12,8 +12,9 @@
  * file, through `runPilot`'s `attemptSink`; the R1 pilot itself still does not.
  *
  * Every attempt is written twice: a `start` line before the agent is launched and an `end`
- * line after the trial is decided or faulted. Lines are only ever appended (`appendFileSync`);
- * nothing is rewritten, so the ledger is the history. Resume reads it back:
+ * line after the trial is decided or faulted. Lines are only ever appended, each fsynced
+ * before the append returns (#604 N4); nothing is rewritten, so the ledger is the history.
+ * Resume reads it back:
  *
  *  - a trial with a `decided` end is done and is skipped (never re-run, never a second row);
  *  - a trial whose last attempt ended in a harness fault is re-run in place as the next
@@ -30,7 +31,7 @@
  * Loading fails closed on anything else: a duplicate start or end, an end with no start, a
  * second decided attempt for a trial, an attempt numbered out of order, a broken link.
  */
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, writeSync } from "node:fs";
 import type { BenchmarkArmRow } from "../benchmark/check.ts";
 import { type CostEstimate, estimatedCostPerVerified } from "./cost.ts";
 
@@ -103,16 +104,79 @@ export function resumeFaultSignature(ends: readonly EndLine[]): string | null {
 }
 
 /**
+ * What a torn `end` line still says (#606 S3): the trial key it was written for (`complete`
+ * false when the tear cut the key itself, so `key` is only its leading part, possibly empty),
+ * and whether it may have recorded a transient rate limit. Only positive evidence clears a torn
+ * end: an `outcome` of `decided`, a null `harnessClass`, or a complete `harnessClass` other than
+ * `rate-limit`. A tear before any of these may hide a limit, so it counts (fail closed).
+ */
+export interface TornEnd {
+  readonly key: string;
+  readonly complete: boolean;
+  readonly mayBeLimit: boolean;
+}
+
+const TORN_END_PREFIX = `{"schema":"${ATTEMPT_SCHEMA}","event":"end","trialKey":"`;
+
+/**
+ * Read a torn line as an `end` line, or null when it is not one. The writer serialises an end
+ * as `{schema, event, trialKey, outcome, harnessClass, ...}` (`AttemptLedger.end`; the order is
+ * pinned by `test/pilot/ledger-durability.test.ts`). A fragment that is still a prefix of the
+ * end prefix (the tear came before `"event":"end"` could be told from a start) is read as an
+ * end of an unknown trial: fail closed.
+ */
+export function readTornEnd(fragment: string): TornEnd | null {
+  if (fragment.length <= TORN_END_PREFIX.length)
+    return TORN_END_PREFIX.startsWith(fragment)
+      ? { key: "", complete: false, mayBeLimit: true }
+      : null;
+  if (!fragment.startsWith(TORN_END_PREFIX)) return null;
+  const rest = fragment.slice(TORN_END_PREFIX.length);
+  const close = /^(?:[^"\\]|\\.)*"/.exec(rest);
+  if (close === null) return { key: rest.replace(/\\$/, ""), complete: false, mayBeLimit: true };
+  const key = JSON.parse(`"${close[0]}`) as string;
+  const after = rest.slice(close[0].length);
+  const cls = /"harnessClass":"([^"\\]*)"/.exec(after);
+  const cleared =
+    after.includes('"outcome":"decided"') ||
+    after.includes('"harnessClass":null') ||
+    (cls !== null && cls[1] !== "rate-limit");
+  return { key, complete: true, mayBeLimit: !cleared };
+}
+
+/**
  * Transient rate-limit faults (429 / 529 / overloaded) per task id, over the whole ledger: every
  * invocation's, so the runner's transient re-run cap is durable across `--resume` (PR #598
  * round 3, F2; lead ruling: at most one extra cold reset per trial in total).
+ *
+ * #606 S3: an attempt with no `end`, or closed on resume as a `crash`, whose own `end` line is
+ * torn in the file and may have recorded a rate limit (`readTornEnd`) counts too: the torn line
+ * is the only record of that limit, and dropping it would let the trial have a second extra
+ * cold reset. A tear that cut the trial key matches every such attempt whose key starts with
+ * what is left (fail closed).
+ *
+ * #606 item 5 (the lead-approved re-open): only the rate limits after the task's last
+ * `transient-reopen` line count; each re-open grants the trial one more transient re-run.
  */
 export function transientFaultCounts(
   byTask: ReadonlyMap<string, readonly AttemptRecord[]>,
+  tornEnds: readonly TornEnd[] = [],
+  reopens: ReadonlyMap<string, number> = new Map(),
 ): Map<string, number> {
+  const limits = tornEnds.filter((t) => t.mayBeLimit);
+  const tornLimit = (key: string) =>
+    limits.some((t) => (t.complete ? t.key === key : key.startsWith(t.key)));
   const counts = new Map<string, number>();
   for (const [taskId, list] of byTask) {
-    const n = list.filter((a) => a.end?.harnessClass === "rate-limit").length;
+    // `list` is in attempt order (attempt n at index n - 1; `loadLedger` enforces it).
+    const from = reopens.get(taskId) ?? 0;
+    const n = list.filter(
+      (a, i) =>
+        i >= from &&
+        (a.end?.harnessClass === "rate-limit" ||
+          ((a.end === null || (a.end.recovered && a.end.harnessClass === "crash")) &&
+            tornLimit(a.start.trialKey))),
+    ).length;
     if (n > 0) counts.set(taskId, n);
   }
   return counts;
@@ -167,6 +231,24 @@ interface TornLine {
   readonly at: string;
 }
 
+/**
+ * The lead-approved re-open of a `transientCapped` trial (#606 item 5): appended by
+ * `reopenTransientTrial` only, never by a run. From this line on, only the rate limits of
+ * attempts after `afterAttempt` count toward the trial's transient cap, so the trial gets one
+ * more transient re-run. The lead's decision reference and the operator are recorded as given;
+ * nothing else changes (the faulted attempts stay, and so does the attempt budget).
+ */
+export interface TransientReopenLine {
+  readonly schema: typeof ATTEMPT_SCHEMA;
+  readonly event: "transient-reopen";
+  readonly taskId: string;
+  /** The task's attempt count when it was re-opened. */
+  readonly afterAttempt: number;
+  readonly leadDecision: string;
+  readonly operator: string;
+  readonly at: string;
+}
+
 export interface AttemptRecord {
   readonly start: StartLine;
   readonly end: EndLine | null;
@@ -180,6 +262,10 @@ export interface LedgerState {
   readonly ends: readonly EndLine[];
   /** The file ends mid-line (a torn write); the next append must close it first. */
   readonly torn: boolean;
+  /** Every torn line that reads as an `end` line (`readTornEnd`), in file order (#606 S3). */
+  readonly tornEnds: readonly TornEnd[];
+  /** Per task id, `afterAttempt` of its last `transient-reopen` line (#606 item 5). */
+  readonly reopens: ReadonlyMap<string, number>;
 }
 
 export const PROGRESS_FILE = "pilot-progress.jsonl";
@@ -187,7 +273,15 @@ export const PROGRESS_FILE = "pilot-progress.jsonl";
 export const R1_ATTEMPT_LEDGER_FILE = "attempts.jsonl";
 
 export function loadLedger(path: string): LedgerState {
-  if (!existsSync(path)) return { header: null, byTask: new Map(), ends: [], torn: false };
+  if (!existsSync(path))
+    return {
+      header: null,
+      byTask: new Map(),
+      ends: [],
+      torn: false,
+      tornEnds: [],
+      reopens: new Map(),
+    };
   const text = readFileSync(path, "utf8");
   const torn = text.length > 0 && !text.endsWith("\n");
   const lines = text.split("\n");
@@ -196,6 +290,8 @@ export function loadLedger(path: string): LedgerState {
   const byTask = new Map<string, AttemptRecord[]>();
   const byKey = new Map<string, { task: string; index: number }>();
   const ends: EndLine[] = [];
+  const tornEnds: TornEnd[] = [];
+  const reopens = new Map<string, number>();
   const fail = (i: number, why: string): never => {
     throw new Error(`${path}:${i + 1}: ${why}`);
   };
@@ -213,6 +309,8 @@ export function loadLedger(path: string): LedgerState {
         // A torn write, kept as is. A torn header (the crash hit line 1) moves the header slot
         // past it and its closing marker: the re-written header is then the next line.
         if (header === null && i === headerAt) headerAt = closed ? i + 2 : i + 1;
+        const tornEnd = readTornEnd(lines[i] as string);
+        if (tornEnd !== null) tornEnds.push(tornEnd);
         continue;
       }
       fail(i, "malformed line");
@@ -265,9 +363,52 @@ export function loadLedger(path: string): LedgerState {
       ends.push(e);
       continue;
     }
+    if (line.event === "transient-reopen") {
+      const r = line as unknown as TransientReopenLine;
+      const list = byTask.get(r.taskId);
+      const last = list?.[list.length - 1];
+      if (list === undefined || last === undefined)
+        fail(i, `transient-reopen for ${String(r.taskId)}, which has no attempt`);
+      if (r.afterAttempt !== list?.length)
+        fail(
+          i,
+          `transient-reopen for ${r.taskId}: afterAttempt ${String(r.afterAttempt)}, expected ${list?.length}`,
+        );
+      if (last?.end?.outcome !== "harness-fault")
+        fail(i, `transient-reopen for ${r.taskId}: its last attempt is not a closed harness fault`);
+      if ((reopens.get(r.taskId) ?? 0) >= r.afterAttempt)
+        fail(i, `transient-reopen for ${r.taskId}: re-opened again with no attempt between`);
+      if (!nonBlank(r.leadDecision) || !nonBlank(r.operator))
+        fail(
+          i,
+          `transient-reopen for ${r.taskId}: the lead decision and the operator are required`,
+        );
+      reopens.set(r.taskId, r.afterAttempt);
+      continue;
+    }
     fail(i, `unknown event ${String(line.event)}`);
   }
-  return { header, byTask, ends, torn };
+  return { header, byTask, ends, torn, tornEnds, reopens };
+}
+
+const nonBlank = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
+
+/**
+ * Append `text` and fsync it before returning (#604 N4; #606 S3). A line is durable once its
+ * write returns, so a host power loss cannot drop an `end` line (and with it the transient
+ * count and the persisted fault signature) after the runner has acted on it: the back-off,
+ * the transient cap and the repeat-failure rule all run after `end` returns. The file is
+ * opened for append only; nothing is ever rewritten.
+ */
+function appendDurably(path: string, text: string): void {
+  const bytes = Buffer.from(text, "utf8");
+  const fd = openSync(path, "a");
+  try {
+    for (let off = 0; off < bytes.length; ) off += writeSync(fd, bytes, off, bytes.length - off);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** Append one line (closing a torn last line first, never rewriting it). */
@@ -278,10 +419,10 @@ function append(path: string, state: { torn: boolean }, value: unknown): void {
       event: "torn-previous-line",
       at: new Date().toISOString(),
     };
-    appendFileSync(path, `\n${JSON.stringify(marker)}\n`);
+    appendDurably(path, `\n${JSON.stringify(marker)}\n`);
     state.torn = false;
   }
-  appendFileSync(path, `${JSON.stringify(value)}\n`);
+  appendDurably(path, `${JSON.stringify(value)}\n`);
 }
 
 /** The writer: append-only, one per runner process (the runner holds a lock file). */
@@ -312,6 +453,15 @@ export class AttemptLedger {
       schema: ATTEMPT_SCHEMA,
       event: "end",
       ...e,
+      at: new Date().toISOString(),
+    });
+  }
+
+  transientReopen(r: Omit<TransientReopenLine, "schema" | "event" | "at">): void {
+    append(this.path, this.state, {
+      schema: ATTEMPT_SCHEMA,
+      event: "transient-reopen",
+      ...r,
       at: new Date().toISOString(),
     });
   }
