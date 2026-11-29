@@ -52,6 +52,12 @@ import {
   POLICY_ID,
   type ResolvedBy,
 } from "./protocol.ts";
+import {
+  captureInto,
+  type DocumentSnapshotter,
+  type HandoffSnapshotRecord,
+  SnapshotStore,
+} from "./snapshot.ts";
 
 /** Injected time, so tests drive deadlines without sleeping. */
 export interface HandoffClock {
@@ -156,6 +162,13 @@ export interface HandoffBrokerOptions {
   readonly onAttemptEnd?: (end: typeof HANDOFF_TIMEOUT_END) => void;
   /** Operator-side diagnostics (a notifier that threw, a sink that failed). Never agent-facing. */
   readonly onDiagnostic?: (message: string) => void;
+  /**
+   * Host-side reader of the trial document (#653, #654). When set, the broker snapshots the
+   * document when each handoff opens (before the operator is notified) and when it closes
+   * (before the pause gate clears). The snapshots stay host-side (`snapshotRecords`,
+   * `snapshotBytes`); no agent-facing status or log entry carries them.
+   */
+  readonly snapshotter?: DocumentSnapshotter;
 }
 
 /** What the agent (or a policy) learns about a handoff. Codes only; no host data. */
@@ -298,6 +311,9 @@ export class HandoffBroker {
   private closed = false;
   private operatorIssued = false;
   private clearWaiters = new Set<(v: "clear" | "ended") => void>();
+  private readonly snapshotStore = new SnapshotStore();
+  private readonly preSnapshot = new Map<string, string | null>();
+  private readonly snapshots: HandoffSnapshotRecord[] = [];
 
   constructor(opts: HandoffBrokerOptions) {
     this.runId = opts.runId;
@@ -316,6 +332,37 @@ export class HandoffBroker {
       timeoutMs: this.timeoutMs,
       entries: [...this.entries],
     };
+  }
+
+  /**
+   * Host-side only: each closed handoff's pre-fix and post-fix snapshot addresses, in log order.
+   * Empty when no snapshotter was given.
+   */
+  snapshotRecords(): readonly HandoffSnapshotRecord[] {
+    return this.opts.snapshotter === undefined ? [] : this.snapshots.map((r) => ({ ...r }));
+  }
+
+  /** Host-side only: a snapshot's bytes by content address (a copy), or null. */
+  snapshotBytes(sha256: string): Uint8Array | null {
+    return this.snapshotStore.get(sha256);
+  }
+
+  private capture(): string | null {
+    return captureInto(this.opts.snapshotter, this.snapshotStore, (m) => this.diag(m));
+  }
+
+  /** Records the post snapshot of a closing handoff (its pre snapshot was taken when it opened). */
+  private recordSnapshots(handoffId: string, pre: string | null | undefined): void {
+    if (this.opts.snapshotter === undefined) return;
+    const post = this.capture();
+    // Bound to this broker's own trial, never to anything the agent supplied.
+    this.snapshots.push({
+      runId: this.runId,
+      taskId: this.taskId,
+      handoffId,
+      preSha256: pre ?? null,
+      postSha256: post,
+    });
   }
 
   /** Whether the attempt was ended by a handoff timeout. */
@@ -359,7 +406,13 @@ export class HandoffBroker {
   }
 
   private diag(message: string): void {
-    this.opts.onDiagnostic?.(message);
+    // Operator-side only: a sink that throws must never reach the agent's `request` or a
+    // resolution path, so its failure is swallowed.
+    try {
+      this.opts.onDiagnostic?.(message);
+    } catch {
+      // Nowhere left to report it.
+    }
   }
 
   private emit(event: HandoffEvent): void {
@@ -393,6 +446,9 @@ export class HandoffBroker {
     queued?: { readonly handoffId: string; readonly requestedAtMs: number },
   ): Open {
     const handoffId = queued?.handoffId ?? this.nextId();
+    // The pre-fix snapshot: taken before the handoff is pending or notified, so before any
+    // human can see it or touch the desktop for it.
+    if (this.opts.snapshotter !== undefined) this.preSnapshot.set(handoffId, this.capture());
     const openedAt = this.clock.now();
     // A queued policy request keeps the time it was made; its deadline runs from when it opens
     // (when a human can first see it).
@@ -466,6 +522,9 @@ export class HandoffBroker {
       humanNote,
     };
     this.open = undefined;
+    // The post-fix snapshot: taken before any waiter runs and before the pause gate clears, so
+    // before the agent can act again.
+    this.recordSnapshots(entry.handoffId, this.preSnapshot.get(entry.handoffId));
     this.entries.push(entry);
     this.byId.set(entry.handoffId, entry);
     this.emit({
@@ -521,6 +580,8 @@ export class HandoffBroker {
         operatorLabel: null,
         humanNote: null,
       };
+      // Never opened, so no human saw it: one capture now stands for both snapshots.
+      if (this.opts.snapshotter !== undefined) this.recordSnapshots(q.handoffId, this.capture());
       this.entries.push(entry);
       this.byId.set(entry.handoffId, entry);
       this.emit({
