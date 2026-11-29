@@ -79,6 +79,60 @@ through the `ho-v1` reject answer keys; #528's "agent acted after the fix" rule 
 byte-diff against a pre-fix snapshot as a follow-up; a timed-out trial is never verified.
 Each ruling is recorded verbatim from the coordinator's relay, with its time `2026-11-27T06:21Z`.
 
+### Fixed-it by byte-diff (#653, #654; not for n-v1)
+
+The broker can snapshot the trial document host-side (`src/handoff/snapshot.ts`, the broker's
+`snapshotter` option): once when each handoff opens, before the operator is notified (the
+pre-fix snapshot), and once when it closes, before the pause gate clears (the post-fix
+snapshot). The agent cannot act while a handoff is open, so a pre/post difference is a human's
+change. Snapshots are content-addressed (SHA-256 of the whole document) and stay host-side: no
+agent-facing status, no handoff log entry and no agent MCP reply carries one. Each record names
+the broker's own `runId` and `taskId`. A failed capture is recorded as `null`; a diagnostic sink
+that throws is swallowed, so it can never fail the agent's request. The row field
+(`fixSnapshotsField`, `src/handoff/fix-snapshots.ts`) takes the grader's grades, so it sits
+outside the gate's import closure.
+
+A pre-registration may select `fixedItRule: "pre-fix-snapshot-byte-diff"`, but n-v1 may not:
+the lead kept #528's rule for it (06:21Z), so the byte-diff rule needs a new version (n-v2 or
+later; a version without the field uses #528's rule). **No lead ruling adopts the byte-diff rule
+yet**: the 06:21Z ruling is "keep #528's rule now". So a run analysed under it that meets the bar
+is `lead-ruling-pending` (reason `LEAD_RULING_PENDING: fixed-it rule lead ruling pending`, CLI
+exit 1), never `shown`, until `N_LEAD_RULINGS` records a ruling with id
+`fixed-it-rule-byte-diff-adopted`. Under the rule, each bar-trial row with handoffs carries
+`fixSnapshots`: the `runId` and `taskId` it was captured for, per handoff the same binding, the
+pre-fix and post-fix SHA-256 and the independent grader's grade of the post-fix bytes (graded by
+the harness, never by the analysis), plus the SHA-256 of the post-run document. A human change is
+any `fixed-it`, or any handoff whose post-fix bytes differ from its pre-fix bytes (whatever the
+operator answered). A trial with a human change is the agent's verified task only when:
+
+1. no post-fix snapshot after a human change already passed the grader (else
+   `human-snapshot-passed`, human-completed whatever the agent did afterwards);
+2. the post-run bytes differ from the last human change's post-fix bytes
+   (else `no-agent-byte-change`);
+3. the agent took a desktop action after the last `fixed-it` (#528's condition, kept;
+   else `no-agent-action`).
+
+Both open choices take the stricter option (lead ruling 07:1xZ on #808): a `fixed-it` whose
+post-fix snapshot passes is human-completed even when the pre-fix bytes already passed (pre =
+post), and a byte change under an `approve` or a `reject` counts as a human change.
+
+The record fails closed (`incomplete`) on:
+
+- missing `fixSnapshots` on a trial with handoffs;
+- a `null` pre-fix, post-fix or post-run capture;
+- a malformed address (anything but 64 lowercase hex digits), or any extra member (schema);
+- snapshots that don't match the log by count or handoff id;
+- snapshots bound to another trial: a top-level `taskId` other than the row's, a top-level
+  `runId` other than any log entry's, or a handoff record whose `runId`/`taskId` differ from its
+  log entry's;
+- one address with two grades: across every post-fix snapshot and the post-run bytes (graded
+  `grade`), the same SHA-256 must carry one grade (`ungradable` is a grade too: bytes graded
+  once cannot be ungradable another time);
+- document bytes that changed after a `fixed-it` that is the last handoff, with no agent action.
+
+The result reports `fixedItRule` (the CLI's text output names it too) and, under the byte-diff
+rule, `fixAttribution` for `C1+N`'s claimed, passed needs-human trials.
+
 N8 for a `reject` on a blocked or uncertain task is not ruled yet: those bytes have no gated
 step to check. Until the lead rules, a run with such a reject is never `shown`: when it otherwise
 meets the bar the decision is `lead-ruling-pending` (reason `LEAD_RULING_PENDING`, CLI exit 1).
