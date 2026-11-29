@@ -9,7 +9,9 @@
  *
  * Inputs are already read-only: frames come from a `FrameSource` and pass the watch view's
  * redaction (`servableFrame`: a PNG is rebuilt from its pixels and scanned; an SVG is served
- * only when this process drew it) before they are decoded; pins come from the replay join only.
+ * only when this process drew it) before they are decoded, and a frame this process did not
+ * draw must then pass the OCR backstop (`OcrBackstop`; none in B5, so it is refused: NB9, #839).
+ * Pins come from the replay join only.
  * The band shows exactly what the scrubber shows: a decision is drawn from the frame it is
  * pinned to, and a line after the last capture (pinned to the last frame, which no later
  * capture's `logAfter` closes) is never drawn (verdict #721, notes for B2). Pure; renders in
@@ -84,6 +86,17 @@ export const CLIP_BUDGET = {
   maxContentHeight: 1080,
 } as const;
 
+/**
+ * The OCR backstop (§2.7): "every exported frame whose source provenance is `file` is OCR'd at
+ * export time", and the export refuses when it recognises a configured identity string or a
+ * generic identity shape. The engine is build PR B6's (spec open question 1). B5 has none, and
+ * neither `myco clip export` nor the watch server passes one, so a recorded screenshot is
+ * refused (CLIP_OCR_UNAVAILABLE), never exported unscanned (verdict #714 NB9, confirmed by the
+ * lead; the unlock is #839). Only a frame this process drew (the demo's rendered SVG) needs no
+ * scan. Anything but "clean" refuses (CLIP_OCR_HIT).
+ */
+export type OcrBackstop = (pixels: Rgba) => "clean" | "hit";
+
 export interface MockPreviewInput {
   readonly runId: string;
   readonly taskId: string;
@@ -98,6 +111,8 @@ export interface MockPreviewInput {
   readonly needles: readonly string[];
   /** The identity guard ids are checked with (`guardWithHost`). */
   readonly guard: IdentityGuard;
+  /** The OCR engine every frame not drawn by this process must pass; absent in B5 (above). */
+  readonly ocr?: OcrBackstop;
   readonly width?: number;
   /**
    * True once the render must stop (the watch server's 30 s render cap, §2.8). Checked before
@@ -128,15 +143,30 @@ function decisionAt(decisions: readonly JoinedDecision[], f: number): JoinedDeci
   return latest;
 }
 
-/** One frame's pixels after the watch view's redaction, or null (CLIP_FRAME_REFUSED). */
-function decodeFrame(raw: Frame | null, needles: readonly string[]): Rgba | null {
-  if (raw === null) return null;
+/**
+ * One frame's pixels after the watch view's redaction and, for a frame this process did not
+ * draw, the OCR backstop; or the code that refuses it.
+ */
+function decodeFrame(
+  raw: Frame | null,
+  needles: readonly string[],
+  ocr: OcrBackstop | undefined,
+): Rgba | ClipCode {
+  if (raw === null) return "CLIP_FRAME_REFUSED";
   const served = servableFrame(raw, needles);
-  if (served === null) return null;
-  if (served.contentType === "image/png") return decodeSanitizedPng(served.bytes);
-  if (served.contentType === "image/svg+xml" && served.provenance === "rendered")
-    return rasterizeRenderedSvg(served.bytes);
-  return null;
+  if (served === null) return "CLIP_FRAME_REFUSED";
+  const drawnHere = served.contentType === "image/svg+xml" && served.provenance === "rendered";
+  let rgba: Rgba | null = null;
+  if (served.contentType === "image/png") rgba = decodeSanitizedPng(served.bytes);
+  else if (drawnHere) rgba = rasterizeRenderedSvg(served.bytes);
+  if (rgba === null) return "CLIP_FRAME_REFUSED";
+  // §2.7: a frame this process did not draw (a recorded screenshot, provenance `file`) is
+  // exported only after the OCR backstop finds nothing; with no engine it is refused.
+  if (!drawnHere) {
+    if (ocr === undefined) return "CLIP_OCR_UNAVAILABLE";
+    if (ocr(rgba) !== "clean") return "CLIP_OCR_HIT";
+  }
+  return rgba;
 }
 
 /**
@@ -171,8 +201,8 @@ function* renderSteps(input: MockPreviewInput): Generator<void, MockPreview, voi
     const anchored = join.decisions.filter((d) => d.frame !== lastFrame);
     const expired = input.expired ?? (() => false);
     if (expired()) return refuse("CLIP_BUDGET");
-    const first = decodeFrame(input.frame(from), input.needles);
-    if (first === null) return refuse("CLIP_FRAME_REFUSED");
+    const first = decodeFrame(input.frame(from), input.needles, input.ocr);
+    if (typeof first === "string") return refuse(first);
     const contentH = Math.max(1, Math.round((width * first.height) / first.width));
     if (contentH < CLIP_BUDGET.minContentHeight || contentH > CLIP_BUDGET.maxContentHeight)
       return refuse("CLIP_BUDGET");
@@ -195,8 +225,8 @@ function* renderSteps(input: MockPreviewInput): Generator<void, MockPreview, voi
         yield;
         if (expired()) return refuse("CLIP_BUDGET");
       }
-      const rgba = f === from ? first : decodeFrame(input.frame(f), input.needles);
-      if (rgba === null) return refuse("CLIP_FRAME_REFUSED");
+      const rgba = f === from ? first : decodeFrame(input.frame(f), input.needles, input.ocr);
+      if (typeof rgba === "string") return refuse(rgba);
       const d = decisionAt(anchored, f);
       const fields: BandFields = {
         run,

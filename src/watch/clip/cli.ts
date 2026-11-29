@@ -33,7 +33,18 @@ import { directoryFrameSource, isAbsent, readRegular } from "../frames.ts";
 import { MOCK_BAND } from "../run-trust.ts";
 import { hostNeedles } from "../sanitize-frame.ts";
 import { joinTimeline, readManifest } from "../timeline.ts";
-import { type ClipCode, exportMockPreview } from "./mock-preview.ts";
+import { type ClipCode, exportMockPreview, type OcrBackstop } from "./mock-preview.ts";
+
+/**
+ * What `clipMain` is wired with. `ocr` is the OCR backstop engine (spec §2.7; build PR B6).
+ * The `myco clip` entry point (`scripts/myco-clip.ts`) passes none, so a recorded run's frames
+ * (`--frames`, `--sealed-capture`: provenance `file`) are refused with CLIP_OCR_UNAVAILABLE
+ * until B6 lands an engine (verdict #714 NB9, confirmed by the lead; the unlock is #839). No
+ * flag sets it.
+ */
+export interface ClipDeps {
+  readonly ocr?: OcrBackstop;
+}
 
 export const EXIT_OK = 0;
 export const EXIT_REFUSED = 1;
@@ -152,7 +163,11 @@ function refuseOut(io: { stdout: Writable; stderr: Writable }, json: boolean): n
   return EXIT_REFUSED;
 }
 
-function runExport(argv: readonly string[], io: { stdout: Writable; stderr: Writable }): number {
+function runExport(
+  argv: readonly string[],
+  io: { stdout: Writable; stderr: Writable },
+  deps: ClipDeps,
+): number {
   const { values, positional, json } = parseFlags(argv, EXPORT_FLAGS);
   if (positional.length > 0) throw new UsageError("export takes no positional argument");
   const need = (flag: string) => {
@@ -220,6 +235,7 @@ function runExport(argv: readonly string[], io: { stdout: Writable; stderr: Writ
     frame: (index) => source.read(runId, index),
     needles: hostNeedles(),
     guard,
+    ...(deps.ocr === undefined ? {} : { ocr: deps.ocr }),
     ...(widthText === undefined ? {} : { width: Number(widthText) }),
   });
   if (!preview.ok) return refuse(io, json, preview.code);
@@ -258,6 +274,7 @@ function runVerify(argv: readonly string[], io: { stdout: Writable; stderr: Writ
 export function clipMain(
   argv: readonly string[],
   io: { readonly stdout: Writable; readonly stderr: Writable },
+  deps: ClipDeps = {},
 ): number {
   const [command, ...rest] = argv;
   if (command === undefined || command === "--help" || command === "-h") {
@@ -265,7 +282,7 @@ export function clipMain(
     return command === undefined ? EXIT_USAGE : EXIT_OK;
   }
   try {
-    if (command === "export") return runExport(rest, io);
+    if (command === "export") return runExport(rest, io, deps);
     if (command === "verify") return runVerify(rest, io);
     throw new UsageError(`unknown command ${command}`);
   } catch (error) {

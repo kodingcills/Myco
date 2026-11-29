@@ -165,10 +165,17 @@ myco clip export --run <runId> --task <taskId> --from <i> --to <j> \
                  --decision-log <file> --frames <dir> --out <path.gif> [--json]
 ```
 
-This exports frames `i..j` of a run as a GIF: the PNG frames of a recorded run, or the frames
-the mock demo draws (its SVG, read by a strict reader of exactly the subset `render-frame.ts`
-writes; anything else in a frame refuses it). Every frame passes the watch view's redaction
-first. The verdict band is burned into every frame: the run, the task, the frame number, the
+This exports frames `i..j` of a run as a GIF: the frames the mock demo draws (its SVG, read by a
+strict reader of exactly the subset `render-frame.ts` writes; anything else in a frame refuses
+it) and, once the OCR backstop lands, the PNG frames of a recorded run (below). Every frame
+passes the watch view's redaction first.
+
+**Recorded screenshots wait for the OCR backstop.** Spec §2.7 OCRs "every exported frame whose
+source provenance is `file`" and never exports one unscanned. The OCR engine is build PR B6's,
+so until it lands every frame this process did not draw is refused with
+`CLIP_OCR_UNAVAILABLE`: the PNG frames that `--frames` and `--sealed-capture` read, and `/clip`
+on a `myco watch --frames` view. Nothing is written. Only the frames this process draws (the
+mock demo's SVG) export. The lead confirmed this; the unlock is tracked in #839. The verdict band is burned into every frame: the run, the task, the frame number, the
 latest decision pinned at or before that frame, and `GATE MYCO.GATE/V1  MOCK · NOT EVIDENCE`
 (the spec's `myco.gate/v1`, upper-cased because the band font has no lower case). A sheared,
 checkered `MOCK` watermark covers the content of every frame, and a 2.5 s end card shows the
@@ -210,7 +217,8 @@ timeline manifest for its runs yet (#805), so its clips are refused with `CLIP_T
 
 Refusals are codes only: `CLIP_TIMELINE` (the join is invalid, or a decision came before the
 first frame), `CLIP_FRAMES`, `CLIP_FRAME_REFUSED` (a frame the watch view would not serve, or a
-demo frame outside the renderer's subset), and `CLIP_BUDGET`.
+demo frame outside the renderer's subset), `CLIP_OCR_UNAVAILABLE` (a recorded frame, with no
+OCR engine yet), and `CLIP_BUDGET`.
 
 `myco clip verify <clip.gif> --sidecar <file> --decision-log <file>` refuses a mock preview
 with `CLIP_NO_SIDECAR`, since it has no sidecar. It never exits 0 in this stack: the evidence

@@ -222,6 +222,8 @@ describe("every exported frame carries the MOCK watermark and its reference band
   it("structurally: the input type has no field that drops the watermark or marks a run real", () => {
     // The exact parameter set of the only export function: nothing like `mock`, `evidence`,
     // `real`, `watermark` or a verified record can be passed, and a result is always `mock: true`.
+    // `ocr` is the OCR engine a recorded frame must pass (B6's; verdict #714 NB9): it can only
+    // refuse a frame, never drop the watermark.
     type Keys =
       | "runId"
       | "taskId"
@@ -231,6 +233,7 @@ describe("every exported frame carries the MOCK watermark and its reference band
       | "frame"
       | "needles"
       | "guard"
+      | "ocr"
       | "width"
       | "expired";
     expectTypeOf<keyof MockPreviewInput>().toEqualTypeOf<Keys>();
@@ -246,8 +249,16 @@ describe("every exported frame carries the MOCK watermark and its reference band
     const contentH = gif.height - BAND_H;
     const mask = watermarkMask(gif.width, contentH);
     const first = gif.frames[0]?.pixels as Uint8Array;
+    // Counted, then one assertion: an expect per pixel (388 800 of them) nears the test timeout.
+    let reserved = 0;
+    let content = 0;
     for (let p = 0; p < gif.width * contentH; p += 1)
-      if (mask[p] === 0) expect(first[p]).toBeGreaterThanOrEqual(8);
+      if (mask[p] === 0) {
+        content += 1;
+        if ((first[p] as number) < 8) reserved += 1;
+      }
+    expect(content).toBeGreaterThan(300_000);
+    expect(reserved).toBe(0);
   });
 
   it("a recorded run with file frames is mock and watermarked: no verified real-run record exists", async () => {

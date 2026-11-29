@@ -16,7 +16,6 @@ import { exportMockPreview } from "../../src/watch/clip/mock-preview.ts";
 import { directoryFrameSource, renderedFrameSource } from "../../src/watch/frames.ts";
 import { todoFrameSvg } from "../../src/watch/render-frame.ts";
 import { startWatchServer, type WatchServer } from "../../src/watch/server.ts";
-import { joinTimeline, readManifest } from "../../src/watch/timeline.ts";
 import { decodeGif } from "./gif-decode.ts";
 import {
   encodePng,
@@ -27,8 +26,23 @@ import {
   tempDir,
   treeSnapshot,
 } from "./helpers.ts";
-import { OWN, pngFrame, RUN, recordedRun, TASK } from "./recorded-run.ts";
+import {
+  OCR_FINDS_NOTHING,
+  OWN,
+  pngFrame,
+  previewInput,
+  RUN,
+  recordedRun,
+  TASK,
+} from "./recorded-run.ts";
+import { renderedInput, renderedRun } from "./rendered-run.ts";
 import { manifestBytes, recordTrial } from "./timeline-fixture.ts";
+
+/**
+ * The CLI wired with a stand-in OCR engine that finds nothing, for the tests of what happens
+ * after a recorded frame passes the backstop. `myco clip` itself is wired with none (NB9).
+ */
+const WITH_OCR = { ocr: OCR_FINDS_NOTHING };
 
 function capture() {
   let out = "";
@@ -76,7 +90,7 @@ describe("myco clip export (RS-14)", () => {
     const outDir = tempDir("myco-clip-out-");
     const out = join(outDir, "clip.gif");
     const c = capture();
-    expect(clipMain(exportArgs(rec.root, rec.log, out, ["--json"]), c.io)).toBe(0);
+    expect(clipMain(exportArgs(rec.root, rec.log, out, ["--json"]), c.io, WITH_OCR)).toBe(0);
     expect(readdirSync(outDir)).toEqual(["clip.gif"]); // no sidecar, nothing else
     const summary = JSON.parse(c.out()) as Record<string, unknown>;
     expect(summary).toMatchObject({
@@ -164,7 +178,8 @@ describe("myco clip export (RS-14)", () => {
     ).toBe(1);
     expect(readdirSync(idDir)).toEqual(["names.txt"]);
     // The control: a fresh name in a separate directory is written, exactly once.
-    expect(clipMain(exportArgs(rec.root, rec.log, join(outside, "ok.gif")), capture().io)).toBe(0);
+    const okOut = join(outside, "ok.gif");
+    expect(clipMain(exportArgs(rec.root, rec.log, okOut), capture().io, WITH_OCR)).toBe(0);
     expect(readdirSync(outside).sort()).toEqual(["dangling.gif", "into-frames", "ok.gif"]);
   });
 
@@ -209,7 +224,8 @@ describe("what the export reads: a tampered input never becomes a clip, metadata
   const exportTo = (rec: { root: string; log: string }) => {
     const outDir = tempDir("myco-clip-out-");
     const c = capture();
-    const code = clipMain(exportArgs(rec.root, rec.log, join(outDir, "c.gif"), ["--json"]), c.io);
+    const args = exportArgs(rec.root, rec.log, join(outDir, "c.gif"), ["--json"]);
+    const code = clipMain(args, c.io, WITH_OCR);
     return { code, out: JSON.parse(c.out()) as unknown, files: readdirSync(outDir) };
   };
   /** Rewrite line `n` (1-based) of a JSONL log through `edit`, keeping the other bytes. */
@@ -351,7 +367,7 @@ describe("what the export reads: a tampered input never becomes a clip, metadata
     expect(readFileSync(join(planted.root, RUN, "frame-000.png")).includes(MARKER)).toBe(true);
     const gifOf = (rec: { root: string; log: string }) => {
       const out = join(tempDir("myco-clip-out-"), "c.gif");
-      expect(clipMain(exportArgs(rec.root, rec.log, out), capture().io)).toBe(0);
+      expect(clipMain(exportArgs(rec.root, rec.log, out), capture().io, WITH_OCR)).toBe(0);
       return readFileSync(out);
     };
     const a = gifOf(plain);
@@ -370,7 +386,7 @@ describe("myco clip verify (RS-08)", () => {
   it("a mock preview has no sidecar: exit 1 with CLIP_NO_SIDECAR, never 0", async () => {
     const rec = await recordedRun();
     const out = join(tempDir(), "clip.gif");
-    expect(clipMain(exportArgs(rec.root, rec.log, out), capture().io)).toBe(0);
+    expect(clipMain(exportArgs(rec.root, rec.log, out), capture().io, WITH_OCR)).toBe(0);
     const c = capture();
     const code = clipMain(
       ["verify", out, "--sidecar", `${out}.myco.json`, "--decision-log", rec.log, "--json"],
@@ -403,13 +419,16 @@ describe("GET /clip/<run>/<from>/<to>.gif (mock previews only)", () => {
   };
 
   it("serves a watermarked attachment, marked mock, and writes nothing", async () => {
-    const rec = await recordedRun();
-    const before = treeSnapshot(rec.root);
+    // Frames this process drew, with a timeline: the demo's case once it records one (#805).
+    const run = await renderedRun();
+    const manifestDir = resolve(run.manifest, "..");
+    const logDir = resolve(run.log, "..");
+    const before = [treeSnapshot(manifestDir), treeSnapshot(logDir)];
     const server = await serve({
       runs: [RUN],
       tasks: [TASK],
-      decisionLog: rec.log,
-      frames: directoryFrameSource(rec.root, "per-run", new Set([RUN])),
+      decisionLog: run.log,
+      frames: run.frames,
     });
     const r = await raw(server.port, `/clip/${RUN}/0/3.gif`);
     expect(r.status).toBe(200);
@@ -423,7 +442,11 @@ describe("GET /clip/<run>/<from>/<to>.gif (mock previews only)", () => {
     for (const frame of gif.frames)
       for (let p = 0; p < mask.length; p += 1)
         if (mask[p] === 1) expect(frame.pixels[p]).toBe(MOCK_RED);
-    expect(treeSnapshot(rec.root)).toEqual(before);
+    // Byte-identical to the function's render of the same run: the route adds nothing.
+    const same = exportMockPreview(renderedInput(run, 0, 3));
+    if (!same.ok) throw new Error(same.code);
+    expect(r.body.equals(same.gif)).toBe(true);
+    expect([treeSnapshot(manifestDir), treeSnapshot(logDir)]).toEqual(before);
   });
 
   it("refuses with a code only (422), 404s unlisted runs, 405s non-GET, 400s traversal", async () => {
@@ -481,21 +504,12 @@ describe("GET /clip/<run>/<from>/<to>.gif (mock previews only)", () => {
   it("one clip renders at a time: the next gets 503 while it renders, and the slot frees after", async () => {
     // 100 frames: a render that yields many times, so the second request lands while it runs.
     const steps = [...Array.from({ length: 100 }, (_, i) => ({ frame: `f${i}` })), { call: OWN }];
-    const trial = await recordTrial({ taskId: TASK, runId: RUN }, steps, {
-      encode: (i) => pngFrame(i % 30),
-    });
-    const root = tempDir("myco-clip-busy-");
-    mkdirSync(join(root, RUN));
-    for (const [i, bytes] of trial.frames.entries())
-      writeFileSync(join(root, RUN, `f${String(i).padStart(3, "0")}.png`), bytes);
-    writeFileSync(join(root, RUN, "timeline.jsonl"), manifestBytes(trial.records));
-    const log = join(tempDir("myco-clip-busy-log-"), "log.jsonl");
-    writeFileSync(log, trial.log);
+    const run = await renderedRun(steps);
     const server = await serve({
       runs: [RUN],
       tasks: [TASK],
-      decisionLog: log,
-      frames: directoryFrameSource(root, "per-run", new Set([RUN])),
+      decisionLog: run.log,
+      frames: run.frames,
     });
     const [a, b] = await Promise.all([
       raw(server.port, `/clip/${RUN}/0/99.gif`, { maxMs: 60_000 }),
@@ -529,35 +543,19 @@ describe("GET /clip/<run>/<from>/<to>.gif (mock previews only)", () => {
 
   it("the server hashes an identity-bearing run id on the band (its guard merges the host's and the operator's)", async () => {
     const run = "run-plantedfakeuser";
-    const rec = await recordedRun(undefined, run);
+    const drawn = await renderedRun(undefined, run);
     const server = await serve({
       runs: [run],
       tasks: [TASK],
-      decisionLog: rec.log,
-      frames: directoryFrameSource(rec.root, "per-run", new Set([run])),
+      decisionLog: drawn.log,
+      frames: drawn.frames,
       identity: { names: ["plantedfakeuser"], homes: [] },
     });
     const r = await raw(server.port, `/clip/${run}/0/3.gif`);
     expect(r.status).toBe(200);
     // The same render with the id as written (a guard without the name) differs, and the one
     // with the name hashed is byte-identical.
-    const source = directoryFrameSource(rec.root, "per-run", new Set([run]));
-    const input = {
-      runId: run,
-      taskId: TASK,
-      from: 0,
-      to: 3,
-      join: joinTimeline({
-        binding: { taskId: TASK, runId: run },
-        listedRuns: new Set([run]),
-        manifest: readManifest(join(rec.root, run, "timeline.jsonl")),
-        frameCount: source.count(run),
-        frameBytes: (i: number) => source.read(run, i)?.bytes ?? null,
-        log: rec.trial.log,
-      }),
-      frame: (i: number) => source.read(run, i),
-      needles: [],
-    };
+    const input = renderedInput(drawn, 0, 3);
     const hashed = exportMockPreview({
       ...input,
       guard: compileIdentity({ names: ["plantedfakeuser"], homes: [] }),
@@ -573,8 +571,8 @@ describe("GET /clip/<run>/<from>/<to>.gif (mock previews only)", () => {
     // verdict and reason codes do not). The GIFs are byte-identical, so no claim byte, host
     // path or marker can reach a pixel.
     const planted = { ...OWN, claim: `${MARKER} ${FAKE_ABS_PATH} done` };
-    const plain = await recordedRun();
-    const marked = await recordedRun([
+    const plain = await renderedRun();
+    const marked = await renderedRun([
       { frame: "a" },
       { call: planted },
       { frame: "b" },
@@ -583,12 +581,12 @@ describe("GET /clip/<run>/<from>/<to>.gif (mock previews only)", () => {
       { frame: "d" },
     ]);
     expect(readFileSync(marked.log, "utf8")).toContain(MARKER);
-    const gifOf = async (rec: typeof plain) => {
+    const gifOf = async (run: typeof plain) => {
       const server = await serve({
         runs: [RUN],
         tasks: [TASK],
-        decisionLog: rec.log,
-        frames: directoryFrameSource(rec.root, "per-run", new Set([RUN])),
+        decisionLog: run.log,
+        frames: run.frames,
       });
       const r = await raw(server.port, `/clip/${RUN}/0/3.gif`);
       expect(r.status).toBe(200);
@@ -666,5 +664,116 @@ describe("GET /clip/<run>/<from>/<to>.gif (mock previews only)", () => {
     const server = readFileSync(resolve(dir, "..", "server.ts"), "utf8");
     expect(server).not.toContain("clip/cli.ts");
     mkdirSync(tempDir(), { recursive: true });
+  });
+});
+
+describe("a recorded screenshot waits for the OCR backstop (verdict #714 NB9; lead-confirmed, unlock #839)", () => {
+  const open: WatchServer[] = [];
+  afterEach(async () => {
+    await Promise.all(open.splice(0).map((s) => s.close()));
+  });
+
+  it("myco clip export --frames: a recorded run's PNG frames are refused with CLIP_OCR_UNAVAILABLE, nothing written", async () => {
+    const rec = await recordedRun();
+    const before = treeSnapshot(rec.root);
+    const outDir = tempDir("myco-clip-out-");
+    const c = capture();
+    expect(clipMain(exportArgs(rec.root, rec.log, join(outDir, "c.gif"), ["--json"]), c.io)).toBe(
+      1,
+    );
+    expect(JSON.parse(c.out())).toEqual({ ok: false, code: "CLIP_OCR_UNAVAILABLE" });
+    expect(readdirSync(outDir)).toEqual([]);
+    expect(treeSnapshot(rec.root)).toEqual(before);
+  });
+
+  it("myco clip export --sealed-capture: refused the same way (the control: past an engine, it exports)", async () => {
+    const trial = await recordTrial(
+      { taskId: TASK, runId: RUN },
+      [{ frame: "a" }, { call: OWN }, { frame: "b" }],
+      { encode: (i) => pngFrame(i) },
+    );
+    const vault = tempDir("myco-clip-vault-");
+    const frames = join(vault, RUN, "captured", "frames");
+    mkdirSync(frames, { recursive: true });
+    for (const [i, bytes] of trial.frames.entries())
+      writeFileSync(join(frames, `f${i}.png`), bytes);
+    writeFileSync(join(frames, "timeline.jsonl"), manifestBytes(trial.records));
+    const log = join(tempDir("myco-clip-vault-log-"), "log.jsonl");
+    writeFileSync(log, trial.log);
+    const args = (out: string) => [
+      ...["export", "--run", RUN, "--task", TASK, "--from", "0", "--to", "1"],
+      ...["--decision-log", log, "--sealed-capture", vault, "--out", out, "--json"],
+    ];
+    const outDir = tempDir("myco-clip-out-");
+    const c = capture();
+    expect(clipMain(args(join(outDir, "a.gif")), c.io)).toBe(1);
+    expect(JSON.parse(c.out())).toEqual({ ok: false, code: "CLIP_OCR_UNAVAILABLE" });
+    expect(readdirSync(outDir)).toEqual([]);
+    expect(clipMain(args(join(outDir, "b.gif")), capture().io, WITH_OCR)).toBe(0);
+    expect(readdirSync(outDir)).toEqual(["b.gif"]);
+  });
+
+  it("the watch server refuses a recorded run's clip with 422 CLIP_OCR_UNAVAILABLE", async () => {
+    const rec = await recordedRun();
+    const server = await startWatchServer({
+      runs: [RUN],
+      tasks: [TASK],
+      decisionLog: rec.log,
+      frames: directoryFrameSource(rec.root, "per-run", new Set([RUN])),
+    });
+    open.push(server);
+    const r = await raw(server.port, `/clip/${RUN}/0/3.gif`);
+    expect([r.status, r.body.toString()]).toEqual([422, "CLIP_OCR_UNAVAILABLE\n"]);
+  });
+
+  it("every recorded frame is scanned, a hit anywhere refuses the clip, and the demo's own frames need no scan", async () => {
+    const rec = await recordedRun();
+    const { ocr: _engine, ...noEngine } = previewInput(rec, 0, 3);
+    expect(exportMockPreview(noEngine)).toEqual({ ok: false, code: "CLIP_OCR_UNAVAILABLE" });
+    let scans = 0;
+    const clean = exportMockPreview({
+      ...previewInput(rec, 0, 3),
+      ocr: () => {
+        scans += 1;
+        return "clean";
+      },
+    });
+    expect(clean.ok).toBe(true);
+    expect(scans).toBe(4); // each of the 4 recorded frames, once
+    // A hit on the third frame refuses the whole clip; that frame is never skipped.
+    let seen = 0;
+    const hit = exportMockPreview({
+      ...previewInput(rec, 0, 3),
+      ocr: () => {
+        seen += 1;
+        return seen === 3 ? "hit" : "clean";
+      },
+    });
+    expect(hit).toEqual({ ok: false, code: "CLIP_OCR_HIT" });
+    // Frames this process drew are not screenshots: exported with no engine, never scanned.
+    const drawn = await renderedRun();
+    let called = 0;
+    const demo = exportMockPreview({
+      ...renderedInput(drawn, 0, 3),
+      ocr: () => {
+        called += 1;
+        return "hit";
+      },
+    });
+    expect(demo.ok).toBe(true);
+    expect(called).toBe(0);
+    expect(exportMockPreview(renderedInput(drawn, 0, 3)).ok).toBe(true);
+  });
+
+  it("no entry point wires an OCR engine: the myco clip script passes none, the server has none, no flag sets one", () => {
+    const root = resolve(import.meta.dirname, "..", "..");
+    const script = readFileSync(join(root, "scripts", "myco-clip.ts"), "utf8");
+    expect(script).toMatch(
+      /clipMain\(process\.argv\.slice\(2\), \{\s*stdout: process\.stdout,\s*stderr: process\.stderr,\s*\}\);/,
+    );
+    expect(script).not.toMatch(/ocr/i);
+    expect(readFileSync(join(root, "src", "watch", "server.ts"), "utf8")).not.toMatch(/ocr/i);
+    expect(EXPORT_FLAGS.filter((f) => /ocr/i.test(f))).toEqual([]);
+    expect(CLIP_USAGE).not.toMatch(/ocr/i);
   });
 });

@@ -6,7 +6,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SHAPES_ONLY } from "../../src/proof/identity.ts";
-import type { MockPreviewInput } from "../../src/watch/clip/mock-preview.ts";
+import type { MockPreviewInput, OcrBackstop } from "../../src/watch/clip/mock-preview.ts";
 import { directoryFrameSource } from "../../src/watch/frames.ts";
 import { joinTimeline, readManifest } from "../../src/watch/timeline.ts";
 import { S02_ITEMS, tempRoot, todoStore, writeState } from "../gate/helpers.ts";
@@ -103,8 +103,16 @@ export function previewInput(rec: RecordedDir, from: number, to: number): MockPr
     frame: (i) => source.read(runId, i),
     needles: [],
     guard: SHAPES_ONLY,
+    ocr: OCR_FINDS_NOTHING,
   };
 }
+
+/**
+ * A stand-in OCR engine that recognises nothing. B5 has no engine (it is B6's), and without one
+ * every recorded (`file`) frame is refused with CLIP_OCR_UNAVAILABLE (verdict #714 NB9). The
+ * tests that exercise the PNG path pass this in place of the engine; no product code does.
+ */
+export const OCR_FINDS_NOTHING: OcrBackstop = () => "clean";
 
 /** A todo store where df-s02's items all persisted, so the bound gate answers `verified`. */
 export function verifiedRoot(runId = RUN): string {
