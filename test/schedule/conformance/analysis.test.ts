@@ -13,6 +13,14 @@ const OOS = "trg-v1-cron-ledger-write-fails";
 /** The pre-registration hash as committed at HEAD: here, the frozen one (a git stand-in). */
 const COMMITTED = FROZEN.preregSha256;
 
+/**
+ * #936 (lead ruling 11:3xZ atop #860): the results file on main is simulated by declaration,
+ * so the shared guard counts none of its case results and every report carries this reason.
+ * A "fully conforming" run therefore reads "not shown" with this as its ONLY reason: that is
+ * the positive control for every other check below.
+ */
+const SIM = "SIMULATED_CASE_RESULT";
+
 function run(edit?: (id: string, o: Observed) => Observed, mut = mutation()) {
   return analyzeSV1(FROZEN, CORPUS, perfectResults(edit), mut, COMMITTED);
 }
@@ -32,10 +40,10 @@ function refusal(fn: () => unknown): string {
 }
 
 describe("s-v1 analysis: the bar holds only at 100%", () => {
-  it("a fully conforming run reads 'property holds' with the case count and 0 bypasses", () => {
+  it("a fully conforming simulated run is not shown, blocked only by SIMULATED_CASE_RESULT (#936)", () => {
     const r = run();
-    expect(r.verdict).toBe("property holds");
-    expect(r.reasons).toEqual([]);
+    expect(r.verdict).toBe("not shown");
+    expect(r.reasons).toEqual([SIM]);
     expect(r.inScope).toEqual({ total: 88, passed: 88, failed: [] });
     expect(r.outOfScope).toEqual({ total: 4, matched: 4, mismatched: [] });
     expect(r.primary.bypasses).toBe(0);
@@ -47,7 +55,7 @@ describe("s-v1 analysis: the bar holds only at 100%", () => {
   it("one in-scope counterexample fails the bar", () => {
     const r = run(only(ID, (o) => ({ ...o, notifications: o.notifications + 1 })));
     expect(r.verdict).toBe("not shown");
-    expect(r.reasons).toEqual(["IN_SCOPE_CASE_FAILED"]);
+    expect(r.reasons).toEqual(["IN_SCOPE_CASE_FAILED", SIM]);
     expect(r.inScope.failed).toEqual([ID]);
     expect(r.cases.find((c) => c.caseId === ID)?.failures).toEqual(["NOTIFICATIONS"]);
   });
@@ -89,7 +97,7 @@ describe("s-v1 analysis: the bar holds only at 100%", () => {
   it("an out-of-scope case that does not match its stated outcome fails the bar", () => {
     const r = run(only(OOS, (o) => ({ ...o, unwrittenRows: [] })));
     expect(r.verdict).toBe("not shown");
-    expect(r.reasons).toEqual(["OUT_OF_SCOPE_MISMATCH"]);
+    expect(r.reasons).toEqual(["OUT_OF_SCOPE_MISMATCH", SIM]);
     expect(r.outOfScope.mismatched).toEqual([OOS]);
   });
 
@@ -155,7 +163,7 @@ describe("s-v1 analysis: bypasses (primary) and invariants", () => {
   ])("%s is a bypass", (_, edit) => {
     const r = run(edit);
     expect(r.primary.bypasses).toBe(1);
-    expect(r.reasons).toEqual(["BYPASS", "IN_SCOPE_CASE_FAILED"]);
+    expect(r.reasons).toEqual(["BYPASS", "IN_SCOPE_CASE_FAILED", SIM]);
   });
 
   it.each([
@@ -215,7 +223,7 @@ describe("s-v1 analysis: the mutation table", () => {
         { label: "c", status: "killed" },
       ]),
     );
-    expect(r.reasons).toEqual(["MUTANT_SURVIVED"]);
+    expect(r.reasons).toEqual(["MUTANT_SURVIVED", SIM]);
     expect(r.mutation.notKilled).toEqual(["b"]);
   });
 
@@ -228,7 +236,7 @@ describe("s-v1 analysis: the mutation table", () => {
         { label: "c", status: "killed" },
       ]),
     );
-    expect(r.reasons).toEqual(["MUTANT_SURVIVED"]);
+    expect(r.reasons).toEqual(["MUTANT_SURVIVED", SIM]);
   });
 
   it("fewer mutants than pre-registered fails the bar", () => {
@@ -239,7 +247,7 @@ describe("s-v1 analysis: the mutation table", () => {
         { label: "b", status: "killed" },
       ]),
     );
-    expect(r.reasons).toEqual(["MUTANT_COUNT", "MUTANT_MISSING"]);
+    expect(r.reasons).toEqual(["MUTANT_COUNT", "MUTANT_MISSING", SIM]);
     expect(r.mutation.missing).toEqual(["c | src/schedule/c.ts"]);
   });
 
@@ -252,7 +260,7 @@ describe("s-v1 analysis: the mutation table", () => {
         { label: "c", status: "killed" },
       ]),
     );
-    expect(r.reasons).toEqual(["MUTANT_LABEL_DUPLICATE", "MUTANT_MISSING"]);
+    expect(r.reasons).toEqual(["MUTANT_LABEL_DUPLICATE", "MUTANT_MISSING", SIM]);
   });
 
   it("made-up labels (the right count, all killed) fail the bar (B2)", () => {
@@ -265,7 +273,7 @@ describe("s-v1 analysis: the mutation table", () => {
       ]),
     );
     expect(r.verdict).toBe("not shown");
-    expect(r.reasons).toEqual(["MUTANT_MISSING", "MUTANT_UNKNOWN"]);
+    expect(r.reasons).toEqual(["MUTANT_MISSING", "MUTANT_UNKNOWN", SIM]);
     expect(r.mutation.unknown).toHaveLength(3);
     expect(r.mutation.missing).toHaveLength(3);
   });
@@ -279,7 +287,7 @@ describe("s-v1 analysis: the mutation table", () => {
         { label: "z", status: "killed" },
       ]),
     );
-    expect(r.reasons).toEqual(["MUTANT_MISSING", "MUTANT_UNKNOWN"]);
+    expect(r.reasons).toEqual(["MUTANT_MISSING", "MUTANT_UNKNOWN", SIM]);
     expect(r.mutation.unknown).toEqual(["z | src/schedule/z.ts"]);
     expect(r.mutation.missing).toEqual(["c | src/schedule/c.ts"]);
   });
@@ -293,7 +301,7 @@ describe("s-v1 analysis: the mutation table", () => {
         { label: "c", status: "killed", file: "src/schedule/other.ts" },
       ]),
     );
-    expect(r.reasons).toEqual(["MUTANT_MISSING", "MUTANT_UNKNOWN"]);
+    expect(r.reasons).toEqual(["MUTANT_MISSING", "MUTANT_UNKNOWN", SIM]);
   });
 });
 
@@ -302,13 +310,14 @@ describe("s-v1 analysis: pending lead rulings (B1)", () => {
     const frozen = { ...FROZEN, leadRulingPending: ["Ratification of S's property bar itself."] };
     const r = analyzeSV1(frozen, CORPUS, perfectResults(), mutation(), COMMITTED);
     expect(r.verdict).toBe("not shown");
-    expect(r.reasons).toEqual(["LEAD_RULING_PENDING"]);
+    expect(r.reasons).toEqual(["LEAD_RULING_PENDING", SIM]);
     expect(r.leadRulingPending).toEqual(frozen.leadRulingPending);
   });
 
-  it("with no ruling pending the same run reads 'property holds'", () => {
+  it("with no ruling pending the same simulated run is blocked only by SIMULATED_CASE_RESULT (#936)", () => {
     const r = analyzeSV1(FROZEN, CORPUS, perfectResults(), mutation(), COMMITTED);
-    expect(r.verdict).toBe("property holds");
+    expect(r.verdict).toBe("not shown");
+    expect(r.reasons).toEqual([SIM]);
     expect(r.leadRulingPending).toEqual([]);
   });
 
@@ -386,5 +395,21 @@ describe("s-v1 analysis: the shared capability-analysis guard (#652)", () => {
     const r = analyzeSV1(FROZEN, CORPUS, { ...results, cases }, mutation(), COMMITTED);
     expect(r.verdict).toBe("not shown");
     expect(r.reasons).toEqual(["SIMULATED_CASE_RESULT"]);
+  });
+
+  it("#936: no case result of a file declared simulated counts, even with no case results at all", () => {
+    const r = analyzeSV1(FROZEN, CORPUS, perfectResults(), mutation(), COMMITTED);
+    expect(r.verdict).toBe("not shown");
+    expect(r.reasons).toEqual([SIM]);
+    // Stamping every case result "scripted" changes nothing while the file is simulated.
+    const results = perfectResults();
+    const stamped = {
+      ...results,
+      provenance: "scripted",
+      cases: results.cases.map((c) => ({ ...c, provenance: "scripted" })),
+    };
+    const s = analyzeSV1(FROZEN, CORPUS, stamped, mutation(), COMMITTED);
+    expect(s.verdict).toBe("not shown");
+    expect(s.reasons).toContain(SIM);
   });
 });

@@ -10,10 +10,18 @@
  *    (`leadRulingPending`, or an equivalent: `leadRulingsPending`, `pendingRulings`,
  *    `pending`, `proposedPendingLeadRuling`, `ratification.pending`) is non-empty. A pre-registration with none of those lists, or with one that
  *    is not an array, fails closed as pending. Code `LEAD_RULING_PENDING`, exit code 3.
- * 2. **Simulated rows.** A row counts only when its `simulated` member is absent or exactly
- *    `false`. Any other value (`true`, the string `"true"`, `1`, `null`, an own `undefined`)
- *    marks the row simulated; a row that is not an object never counts either. Any such row
- *    blocks "shown". Code `SIMULATED` (spec §3 item 5: simulated rows are never evidence).
+ * 2. **Simulated rows (fail closed, #936; lead ruling 11:3xZ atop #860, #861 and #863).** A
+ *    row counts only with a positive, checked provenance that marks it a measured scripted or
+ *    real run. Every results file (`GuardPack.file`) must be an object whose own `simulated`
+ *    is exactly `false` and whose own `provenance` is exactly `"scripted"` or `"real"`, and
+ *    every pack must name the same provenance. A row counts only when it is an object whose
+ *    own `provenance` equals that file provenance and whose `simulated` is absent or exactly
+ *    `false`. An absent, `false`, malformed or unknown provenance, a `simulated` marker that
+ *    is anything else, or a disagreement with the file makes the row a labelled diagnostic,
+ *    never counted; a file that is not a measured scripted or real file makes every row a
+ *    diagnostic. No switch, flag, environment variable or config can make such a row count:
+ *    the guard reads nothing but its input. Any diagnostic row, or any such file, blocks
+ *    "shown". Code `SIMULATED` (spec §3 item 5: simulated rows are never evidence).
  * 3. **Pre-registration hash.** A pack is refused (nothing may be computed or decided) unless
  *    the hash it records equals the pre-registration's hash AND the pre-registration
  *    committed at the pack's frozen commit hashes to the same value (spec §3 item 2). The
@@ -94,18 +102,54 @@ export function pendingRulings(prereg: unknown): string[] {
   return out;
 }
 
-/** Rule 2: a row counts only if it is an object whose `simulated` is absent or exactly false. */
-export function rowCounts(row: unknown): boolean {
+/** The only provenances that make a row a measured run (rule 2). Anything else is a diagnostic. */
+export const COUNTED_PROVENANCES = Object.freeze(["scripted", "real"] as const);
+export type CountedProvenance = (typeof COUNTED_PROVENANCES)[number];
+
+const isCountedProvenance = (v: unknown): v is CountedProvenance =>
+  v === "scripted" || v === "real";
+
+/** An own member's value, or `undefined` when the member is not own (never read from a prototype). */
+const own = (o: Record<string, unknown>, key: string): unknown =>
+  Object.hasOwn(o, key) ? o[key] : undefined;
+
+/**
+ * Rule 2, file level: the provenance of a measured results file, or null when the file does
+ * not count. A file counts only when it is an object whose own `simulated` is exactly `false`
+ * and whose own `provenance` is exactly `"scripted"` or `"real"`. Absent, `false`, malformed
+ * or unknown markers fail closed, and so does a file declared simulated.
+ */
+export function fileProvenance(file: unknown): CountedProvenance | null {
+  if (!isRecord(file)) return null;
+  if (own(file, "simulated") !== false) return null;
+  const p = own(file, "provenance");
+  return isCountedProvenance(p) ? p : null;
+}
+
+/**
+ * Rule 2, row level: a row counts only when the file it comes from is a measured scripted or
+ * real file (`provenance` is that file's provenance, never a default), the row is an object
+ * whose own `provenance` equals it, and the row's `simulated` is absent or exactly `false`.
+ */
+export function rowCounts(row: unknown, provenance: unknown): boolean {
+  if (!isCountedProvenance(provenance)) return false;
   if (!isRecord(row)) return false;
+  if (own(row, "provenance") !== provenance) return false;
   return !Object.hasOwn(row, "simulated") || row.simulated === false;
 }
 
-/** One pack's hash evidence: what it recorded, and what its frozen commit's prereg hashes to. */
+/** One pack's hash evidence and its results file. */
 export interface GuardPack {
   /** The pre-registration hash the pack records. */
   readonly recordedHash: unknown;
   /** The hash of the pre-registration as committed at the pack's frozen commit; null if absent. */
   readonly committedHash: string | null;
+  /**
+   * The pack's results file as parsed, whose own `simulated` and `provenance` markers rule 2
+   * reads. The caller passes the file itself, never a value it built: an absent or malformed
+   * file makes every row a diagnostic.
+   */
+  readonly file: unknown;
 }
 
 export interface CapabilityGuardInput {
@@ -115,7 +159,7 @@ export interface CapabilityGuardInput {
   readonly preregHash: string;
   /** Every pack the analysis reads; at least one. */
   readonly packs: readonly GuardPack[];
-  /** Every row the analysis would count, across all packs. */
+  /** Every row the analysis would count, across all packs, exactly as read from the files. */
   readonly rows: readonly unknown[];
 }
 
@@ -136,8 +180,10 @@ export interface CapabilityGuardResult {
   /** One reason per blocker, each starting with its code. Empty iff `mayShow`. */
   readonly reasons: readonly string[];
   readonly pending: readonly string[];
-  /** Indices (into `rows`) of the rows that do not count under rule 2. */
+  /** Indices (into `rows`) of the rows that do not count under rule 2 (labelled diagnostics). */
   readonly simulatedRows: readonly number[];
+  /** The provenance every pack's file declares, or null when rule 2 counts no row at all. */
+  readonly provenance: CountedProvenance | null;
   readonly exitCode: number;
 }
 
@@ -164,18 +210,39 @@ export function guardCapabilityAnalysis(input: CapabilityGuardInput): Capability
       reasons: Object.freeze(hashProblems.map((p) => `${PREREG_HASH_MISMATCH}: ${p}`)),
       pending: Object.freeze([]),
       simulatedRows: Object.freeze([]),
+      provenance: null,
       exitCode: GUARD_EXIT_REFUSED,
     });
 
   const reasons: string[] = [];
   const pending = pendingRulings(input.prereg);
   if (pending.length > 0) reasons.push(`${LEAD_RULING_PENDING}: ${pending.join(", ")}`);
+  // Rule 2, file level: every pack's file must be a measured scripted or real file, and all
+  // must agree. Otherwise no row counts (a file declared simulated makes every row in it a
+  // diagnostic) and the file itself blocks "shown", even with no rows.
+  const fileProblems: string[] = [];
+  const provenances = packs.map((pack, i) => {
+    const p = fileProvenance(pack?.file);
+    if (p === null)
+      fileProblems.push(
+        `pack ${i} is not a measured scripted or real results file (its own simulated must be exactly false and its own provenance one of ${COUNTED_PROVENANCES.join(", ")})`,
+      );
+    return p;
+  });
+  const first = provenances[0] ?? null;
+  if (fileProblems.length === 0 && !provenances.every((p) => p === first))
+    fileProblems.push("the packs' files declare different provenances");
+  const provenance = fileProblems.length === 0 ? first : null;
+  for (const p of fileProblems) reasons.push(`${SIMULATED}: ${p}`);
   const rows = Array.isArray(input.rows) ? input.rows : [];
-  const simulatedRows = rows.flatMap((r, i) => (rowCounts(r) ? [] : [i]));
+  const simulatedRows = rows.flatMap((r, i) => (rowCounts(r, provenance) ? [] : [i]));
   if (simulatedRows.length > 0)
-    reasons.push(`${SIMULATED}: ${simulatedRows.length} row(s); simulated rows are never evidence`);
+    reasons.push(
+      `${SIMULATED}: ${simulatedRows.length} row(s) without a measured scripted or real provenance; simulated rows are never evidence`,
+    );
+  const blockedBySimulated = fileProblems.length > 0 || simulatedRows.length > 0;
   const code: GuardCode =
-    pending.length > 0 ? LEAD_RULING_PENDING : simulatedRows.length > 0 ? SIMULATED : "OK";
+    pending.length > 0 ? LEAD_RULING_PENDING : blockedBySimulated ? SIMULATED : "OK";
   return Object.freeze({
     guard: CAPABILITY_ANALYSIS_GUARD,
     refused: false,
@@ -184,6 +251,7 @@ export function guardCapabilityAnalysis(input: CapabilityGuardInput): Capability
     reasons: Object.freeze(reasons),
     pending: Object.freeze(pending),
     simulatedRows: Object.freeze(simulatedRows),
+    provenance,
     exitCode: pending.length > 0 ? GUARD_EXIT_LEAD_RULING_PENDING : GUARD_EXIT_OK,
   });
 }

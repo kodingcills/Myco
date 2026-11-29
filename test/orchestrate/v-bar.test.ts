@@ -106,6 +106,7 @@ function row(arm: VArm, taskId: string, ok: boolean, over: Partial<VBarRow> = {}
     arm,
     taskId,
     simulated: false,
+    provenance: "real",
     modelId: MODEL,
     claim: ok ? "done" : "not-done",
     parts,
@@ -135,7 +136,7 @@ function pack(
     prereg: PREREG,
     preregHash: HASH,
     tasks: TASKS,
-    pack: { preregHash: HASH, preregCommit: COMMIT, rows },
+    pack: { preregHash: HASH, preregCommit: COMMIT, rows, simulated: false, provenance: "real" },
     // A git stand-in: `COMMIT` holds the pre-registration hashing to `HASH`.
     preregHashAtCommit: (c) => (c === COMMIT ? HASH : null),
   };
@@ -743,6 +744,36 @@ describe("refusals added in round 2", () => {
     const res = refused(input);
     expect(res.decision).toBe("refused");
     expect(res.reasons).toEqual([`SIMULATED_ROW:H|${TASK_IDS[3]}`]);
+  });
+
+  it("#936: a row without a positive provenance, or a pack not declared real, is never shown", () => {
+    const good = pack(range(0, 30), range(0, 20));
+    expect(analyseV(good).decision).toBe("shown");
+    const rowReason =
+      "SIMULATED: 1 row(s) without a measured scripted or real provenance; simulated rows are never evidence";
+    for (const f of [
+      (r: VBarRow) => {
+        const { provenance: _p, ...rest } = r;
+        return rest;
+      },
+      (r: VBarRow) => ({ ...r, provenance: false }),
+      (r: VBarRow) => ({ ...r, provenance: "scripted" }),
+      (r: VBarRow) => ({ ...r, provenance: "Real" }),
+    ]) {
+      const res = analyseV(editAt("H", 3, f));
+      expect(res.decision).toBe("not-shown");
+      expect(res.reasons).toEqual([rowReason]);
+    }
+    for (const file of [
+      { simulated: true },
+      { simulated: undefined },
+      { provenance: undefined },
+      { provenance: "simulated" },
+    ]) {
+      const res = analyseV({ ...good, pack: { ...good.pack, ...file } });
+      expect(res.decision, JSON.stringify(file)).toBe("not-shown");
+      expect(res.reasons[0]).toMatch(/^SIMULATED: pack 0 is not a measured scripted or real/);
+    }
   });
 
   it("a task map that is not 60 tasks is refused with TASK_SET_SIZE alone (round-1 O5)", () => {

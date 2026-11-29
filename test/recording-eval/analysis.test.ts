@@ -89,6 +89,46 @@ describe("run order (assignment seed)", () => {
   });
 });
 
+describe("#936: only rows with the positive provenance real ever count", () => {
+  const winning = () => buildPack({ ruled: true, planner: MODEL, outcome: discordant(8, 1, 3) });
+  it("control: the winning evidence pack, declared real, is shown", () => {
+    expect(analysed(run(winning())).barShown).toBe(true);
+  });
+  it("a trial or grade row whose provenance is absent, false or unknown is never shown", () => {
+    for (const edit of [
+      (r: Record<string, unknown>) => {
+        const { provenance: _p, ...rest } = r;
+        return rest;
+      },
+      (r: Record<string, unknown>) => ({ ...r, provenance: false }),
+      (r: Record<string, unknown>) => ({ ...r, provenance: "scripted" }),
+    ]) {
+      const b = winning();
+      const grades = b.grades.map((g, i) => (i === 0 ? edit(g) : g));
+      const r = run({ ...b, grades });
+      expect(r.status === "analysed" && r.barShown).toBe(false);
+      const t = winning();
+      const trials = t.trials.map((x, i) =>
+        i === 0 ? edit(x as unknown as Record<string, unknown>) : x,
+      ) as RTrialRow[];
+      const rt = run({ ...t, trials });
+      expect(rt.status === "analysed" && rt.barShown).toBe(false);
+    }
+  });
+  it("a pack not declared a measured real file is never shown", () => {
+    for (const over of [
+      { simulated: true },
+      { simulated: undefined },
+      { provenance: "simulated" },
+      { provenance: undefined },
+    ]) {
+      const b = winning();
+      const r = run({ ...b, pack: { ...b.pack, ...over } as typeof b.pack });
+      expect(r.status === "analysed" && r.barShown, JSON.stringify(over)).toBe(false);
+    }
+  });
+});
+
 describe("the grader decides VERIFIED; the derived gate never does", () => {
   it("evidence pack with 8 vs 1 discordant, every lead ruling made: primary shown, bar shown", () => {
     const b = buildPack({ ruled: true, planner: MODEL, outcome: discordant(8, 1, 3) });

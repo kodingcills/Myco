@@ -37,7 +37,9 @@
  * refused `PREREG_COMMIT_MISMATCH`.
  *
  * **Shared guard** (#652): `guardCapabilityAnalysis` runs before any decision, its pending
- * list joins this track's, and `barShown` goes through `guardedVerdict`.
+ * list joins this track's, and `barShown` goes through `guardedVerdict`. Under its rule 2
+ * (#936) the pack must carry `simulated: false` and `provenance: "real"`, and every trial and
+ * grade row `provenance: "real"`; an absent or false marker never makes a row count.
  */
 import { guardCapabilityAnalysis, guardedVerdict } from "../capability/analysis-guard.ts";
 import { assertClean } from "../recording/scrub.ts";
@@ -218,6 +220,10 @@ export interface RPack {
     readonly recordingSha256: string;
     readonly simulated: boolean;
   }[];
+  /** The file-level marker (#936): exactly `false` for a measured pack. */
+  readonly simulated: unknown;
+  /** The file-level provenance (#936): `"real"` for a measured pack; anything else counts no row. */
+  readonly provenance: unknown;
 }
 
 const PACK_KEYS = [
@@ -227,6 +233,8 @@ const PACK_KEYS = [
   "taskSetVersion",
   "manifestSha256",
   "demonstrations",
+  "simulated",
+  "provenance",
 ];
 
 function isPack(p: unknown): p is RPack {
@@ -278,9 +286,12 @@ export interface RTrialRow {
   readonly cause: { readonly kind: "agent" | "oracle" | "harness"; readonly detail: string } | null;
   /** Workflow use on the R arm (`[]` when the agent never called it); null on base arms. */
   readonly derived: { readonly invocations: readonly RInvocation[] } | null;
+  /** The row's positive provenance (#936): only a row equal to its pack's `"real"` counts. */
+  readonly provenance: unknown;
 }
 
 const TRIAL_KEYS = [
+  "provenance",
   "schema",
   "trialKey",
   "taskId",
@@ -609,7 +620,11 @@ export function analyseRPack(input: RAnalysisInput): RAnalysis {
     prereg: input.prereg,
     preregHash,
     packs: [
-      { recordedHash: pack.preregHash, committedHash: input.preregHashAtCommit(pack.preregCommit) },
+      {
+        recordedHash: pack.preregHash,
+        committedHash: input.preregHashAtCommit(pack.preregCommit),
+        file: input.pack,
+      },
     ],
     rows: [...input.trials, ...input.grades],
   });

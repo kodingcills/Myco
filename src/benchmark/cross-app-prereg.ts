@@ -42,7 +42,9 @@
  *
  * - Shared guard (#652): `guardCapabilityAnalysis` runs before any decision, and the decision
  *   is `shown` only through `guardedVerdict`. A blocker the guard finds that this module's own
- *   checks did not is reported in the guard's words.
+ *   checks did not is reported in the guard's words. Under its rule 2 (#936) the pack must
+ *   carry `simulated: false` and `provenance: "real"`, and every trial `provenance: "real"`;
+ *   an absent or false `simulated` marker alone never makes a row count.
  *
  * Self-contained on purpose: the pre-registration pins this file's SHA-256, so it imports no
  * repo module whose change could alter the analysis without changing that digest, except the
@@ -118,6 +120,11 @@ export interface PTrial {
   readonly plannerModelId: string;
   /** Absent or exactly `false` on a real row; any other value (even `"true"`) is refused. */
   readonly simulated?: boolean;
+  /**
+   * The row's positive provenance (#936): only `"real"`, equal to the pack's, ever counts. An
+   * absent or false `simulated` alone never makes a row count (shared guard rule 2).
+   */
+  readonly provenance?: unknown;
   readonly instructionSha256: string;
   readonly stepBudget: number;
   readonly retryBudget: number;
@@ -144,6 +151,10 @@ export interface PPack {
   readonly taskSetVersion: string;
   readonly manifestSha256: string;
   readonly trials: readonly PTrial[];
+  /** The file-level marker (#936): exactly `false` for a measured pack. */
+  readonly simulated?: unknown;
+  /** The file-level provenance (#936): `"real"` for a measured pack; anything else counts no row. */
+  readonly provenance?: unknown;
 }
 
 export interface PArmSummary {
@@ -590,6 +601,7 @@ export function analyzePPack(
           typeof pack.preregCommit === "string" && /^[0-9a-f]{40}$/.test(pack.preregCommit)
             ? preregHashAtCommit(pack.preregCommit)
             : null,
+        file: pack,
       },
     ],
     rows: Array.isArray(pack.trials) ? pack.trials : [],

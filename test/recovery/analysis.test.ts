@@ -69,6 +69,8 @@ const row = (
   faulted: boolean,
   over: Partial<RecoveryRow> = {},
 ): RecoveryRow => ({
+  // #936: the positive provenance follows the simulated flag unless a test overrides it.
+  provenance: over.simulated === undefined || over.simulated === false ? "real" : "simulated",
   schema: "myco.recovery.arm-row/1",
   taskSetVersion: "ms-long-v1",
   contrast: "K-vs-nothing",
@@ -117,12 +119,16 @@ const complete = (r: RecoveryRow[]): BatchResult => ({
   harnessAttempts: r.reduce((s, x) => s + x.attempts, 0),
 });
 function pack(arm: RecoveryArm, batch: BatchResult, prereg = FROZEN): RecoveryPack {
+  // #936: a pack of real rows is declared a measured real file; a plumbing pack is not.
+  const real = batch.rows.every((r) => r.simulated === false);
   return {
     schema: "myco.recovery.pack/1",
     arm,
     preregistrationHash: prereg.preregistrationHash,
     preregCommit: COMMIT,
     batch,
+    simulated: !real,
+    provenance: real ? "real" : "simulated",
   };
 }
 function inputs(over: Partial<AnalysisInputs> = {}): AnalysisInputs {
@@ -431,6 +437,30 @@ describe("the shared capability-analysis guard (#652) decides shown", () => {
     const r = analyzeRecoveryPacks(inputs());
     expect(r.status === "analyzed" && r.guard).toEqual({ code: "OK", reasons: [] });
     expect(r.shown).toBe(true);
+  });
+  it("#936: a row with simulated: false but no positive provenance is refused, never shown", () => {
+    for (const prov of [undefined, false, "scripted"]) {
+      const k = complete(
+        rows("K").map((r, i) => (i === 0 ? { ...r, provenance: prov } : r)) as RecoveryRow[],
+      );
+      // K's own pack check refuses the row before any decision; the guard would block it too.
+      expect(() => analyzeRecoveryPacks(inputs({ k: pack("K", k) })), String(prov)).toThrow(
+        /provenance does not match the simulated flag/,
+      );
+    }
+  });
+  it("#936: a pack not declared a measured real file is never shown", () => {
+    for (const over of [
+      { simulated: true },
+      { simulated: undefined },
+      { provenance: "simulated" },
+      { provenance: undefined },
+    ]) {
+      const base = inputs();
+      const r = analyzeRecoveryPacks({ ...base, none: { ...base.none, ...over } });
+      expect(r.shown, JSON.stringify(over)).toBe(false);
+      expect(r.status === "analyzed" && r.guard.code).toBe("SIMULATED");
+    }
   });
   it("a pending list only the guard reads (pendingRulings) keeps a winning bar not shown", () => {
     const p = structuredClone(FROZEN);

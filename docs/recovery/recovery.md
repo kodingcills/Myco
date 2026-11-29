@@ -174,8 +174,8 @@ another combination.
   failing its check; a pack whose hash is not the pre-registration's, whose commit is not on
   main (an ancestor of `origin/main`), or whose commit does not hold a pre-registration with
   that hash (`git show`); a draft unless `--plumbing`; a simulated row under evidence and a
-  real row under `--plumbing` (a row is real only when `simulated` is absent or exactly
-  `false`, #652); a complete batch holding a gate miss; rows whose task set or step budget
+  real row under `--plumbing` (by K's own check a row is simulated unless `simulated` is
+  absent or exactly `false`); a complete batch holding a gate miss; rows whose task set or step budget
   differ from it, and, for evidence, whose model, task count or faulted count differ. A halted
   batch is reported as halted (with `frozen`, `evidence: false`, `shown: false`). Otherwise it
   runs `recoveryBar` unchanged and reports `shown`: true only for evidence on a frozen,

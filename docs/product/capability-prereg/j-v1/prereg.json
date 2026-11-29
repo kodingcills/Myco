@@ -214,13 +214,13 @@
   ],
   "analysis": {
     "script": "src/actions/j-v1-analysis.ts",
-    "sha256": "c7bb5fc6110a80a393a16888e60447eec238595cc060fc8da74ddb12e7d180c8",
+    "sha256": "c316d6a24c52b7b6bd5ff01272a42fc4b866b378dda3356977e918f63f33c2fd",
     "entry": "analyzeJV1",
     "modules": [
       {
         "path": "src/capability/analysis-guard.ts",
-        "sha256": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358",
-        "role": "the shared capability-analysis guard (GitHub #652, lead ruling 2026-11-27 06:21Z) the script calls before any decision: a pack hash mismatch is refused; never shown while leadRulingPending is non-empty (LEAD_RULING_PENDING) or a row's simulated is anything but absent or false"
+        "sha256": "0ee642422dabb23fd6a8540172d4a86f21ac04d4c079f56293dacfa79c70fc59",
+        "role": "the shared capability-analysis guard (GitHub #652, lead ruling 2026-11-27 06:21Z; fail closed per #936) the script calls before any decision: a pack hash mismatch is refused; never shown while leadRulingPending is non-empty (LEAD_RULING_PENDING), the pack file is not simulated: false with provenance real, or any row lacks the positive provenance real"
       }
     ],
     "rowSchema": "myco.capability.j-v1.trial/1",

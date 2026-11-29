@@ -241,6 +241,7 @@ function trial(
     taskId,
     ordinal,
     plannerModelId: prereg.model.plannerModelId,
+    provenance: "real",
     instructionSha256: sha256Hex(taskId),
     stepBudget: prereg.stepBudget,
     retryBudget: prereg.retryBudget[arm],
@@ -306,6 +307,8 @@ function pack(o: {
     taskSetVersion: "xa-v2",
     manifestSha256: prereg.taskSet.manifestSha256,
     trials,
+    simulated: false,
+    provenance: "real",
   };
 }
 /** A git stand-in: the commit `COMMIT` holds the pre-registration hashing to `h`. */
@@ -389,7 +392,42 @@ describe("the shared capability-analysis guard (#652)", () => {
     const p = pack({ pOnly: 8, bOnly: 0, edit: (t) => ({ ...t, simulated: undefined }) });
     const r = analyze(p);
     expect(r.decision).toBe("not-shown");
-    expect(r.reasons).toEqual(["SIMULATED: 80 row(s); simulated rows are never evidence"]);
+    expect(r.reasons).toEqual([
+      "SIMULATED: 80 row(s) without a measured scripted or real provenance; simulated rows are never evidence",
+    ]);
+  });
+
+  it("#936: a row without a positive provenance, or a pack not declared real, is never shown", () => {
+    expect(analyze(pack({ pOnly: 8, bOnly: 0 })).decision).toBe("shown");
+    // An absent or false simulated marker alone does not count (the defect #936 fixed).
+    const strip = (t: PTrial) => {
+      const { provenance: _, ...rest } = t;
+      return rest as PTrial;
+    };
+    for (const edit of [
+      strip,
+      (t: PTrial) => ({ ...strip(t), simulated: false }),
+      (t: PTrial) => ({ ...t, provenance: false }),
+      (t: PTrial) => ({ ...t, provenance: "scripted" }),
+      (t: PTrial) => ({ ...t, provenance: "REAL" }),
+    ]) {
+      const r = analyze(pack({ pOnly: 8, bOnly: 0, edit: (t) => (t.ordinal === 5 ? edit(t) : t) }));
+      expect(r.decision).toBe("not-shown");
+      expect(r.reasons).toEqual([
+        "SIMULATED: 1 row(s) without a measured scripted or real provenance; simulated rows are never evidence",
+      ]);
+    }
+    const good = pack({ pOnly: 8, bOnly: 0 });
+    for (const file of [
+      { simulated: true, provenance: "real" },
+      { simulated: undefined, provenance: "real" },
+      { simulated: false, provenance: undefined },
+      { simulated: false, provenance: "simulated" },
+    ]) {
+      const r = analyze({ ...good, ...file } as PPack);
+      expect(r.decision, JSON.stringify(file)).toBe("not-shown");
+      expect(r.reasons[0]).toMatch(/^SIMULATED: pack 0 is not a measured scripted or real/);
+    }
   });
 });
 
@@ -677,7 +715,7 @@ describe("analysis decisions", () => {
       }),
     ) as PPack;
     expect(analyze(viaJson).reasons).toEqual(["SIMULATED_ROW"]);
-    // A real row: no marker, or exactly false.
+    // A real row (its provenance "real", #936): no simulated marker, or exactly false.
     expect(
       analyze(pack({ pOnly: 8, bOnly: 0, edit: (t) => ({ ...t, simulated: false }) })).decision,
     ).toBe("shown");

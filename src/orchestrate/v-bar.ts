@@ -35,7 +35,9 @@
  * - A pack whose commit does not hold this pre-registration is refused
  *   `PREREG_COMMIT_MISMATCH`.
  * - Shared guard (#652): `guardCapabilityAnalysis` runs before any decision, its pending
- *   lists join V's, and the decision is `shown` only through `guardedVerdict`.
+ *   lists join V's, and the decision is `shown` only through `guardedVerdict`. Under its
+ *   rule 2 (#936) the pack must carry `simulated: false` and `provenance: "real"`, and every
+ *   row `provenance: "real"`; an absent or false marker never makes a row count.
  *
  * Limits are read from the pre-registration, never from a row, so a pack cannot loosen them.
  * This module only reads counts and records; it imports nothing from the gate or the grader.
@@ -169,6 +171,8 @@ export interface VBarRow {
   readonly arm: VArm;
   readonly taskId: string;
   readonly simulated: boolean;
+  /** The row's positive provenance (#936): only `"real"`, equal to the pack's, ever counts. */
+  readonly provenance?: unknown;
   readonly modelId: string;
   readonly claim: VClaim;
   readonly parts: readonly VBarPart[];
@@ -188,6 +192,10 @@ export interface VBarPack {
   /** The commit the pre-registration was frozen in (40 hex), Part 1 §3.2. */
   readonly preregCommit: string;
   readonly rows: readonly VBarRow[];
+  /** The file-level marker (#936): exactly `false` for a measured pack. */
+  readonly simulated?: unknown;
+  /** The file-level provenance (#936): `"real"` for a measured pack; anything else counts no row. */
+  readonly provenance?: unknown;
 }
 
 export interface VBarInput {
@@ -481,6 +489,7 @@ export function analyseV(input: VBarInput): VBarResult {
           typeof pack?.preregCommit === "string" && /^[0-9a-f]{40}$/.test(pack.preregCommit)
             ? input.preregHashAtCommit(pack.preregCommit)
             : null,
+        file: pack,
       },
     ],
     rows: Array.isArray(pack?.rows) ? pack.rows : [],
@@ -547,5 +556,8 @@ export function analyseV(input: VBarInput): VBarResult {
   if (parity.length > 0) reasons.push("PARITY_FAILED");
   // A bar nobody has ratified can never be reported as met (Part 1 §3.1).
   if (pending) reasons.push("LEAD_RULING_PENDING");
+  // A blocker only the guard found (#936: a row or pack without a measured provenance) is
+  // reported in the guard's words, so a not-shown decision always says why.
+  if (!guard.mayShow && reasons.length === 0) reasons.push(...guard.reasons);
   return { decision: guardedVerdict(guard, reasons.length === 0), reasons, ...report };
 }

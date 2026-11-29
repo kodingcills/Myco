@@ -12,9 +12,10 @@
  *    pre-registration"; #652 rule 3);
  *  - the pre-registration is a draft and the run is not plumbing: a draft never analyses
  *    evidence (§3.1, frozen before measurement);
- *  - a row is simulated under evidence, or real under plumbing (#652 rule 2: a row is real
- *    only when its `simulated` member is absent or exactly `false`; any other value is
- *    simulated). Plumbing never analyses real rows, so a draft cannot be used to peek at data;
+ *  - a row is simulated under evidence, or real under plumbing (K's own check: a row is
+ *    simulated unless its `simulated` member is absent or exactly `false`; the shared guard is
+ *    stricter, #936: a row counts only with the positive provenance `"real"`). Plumbing never
+ *    analyses real rows, so a draft cannot be used to peek at data;
  *  - a complete batch holds a gate miss (a `verified` verdict the grader did not grade
  *    `pass`): the run should have halted on it (spec K guardrail);
  *  - a row disagrees with the pre-registration: task set version, step budget; and for
@@ -34,7 +35,9 @@
  * The shared capability-analysis guard (`src/capability/analysis-guard.ts`, #652) runs after
  * the pack checks and before any decision: `shown` goes through `guardedVerdict`, and the
  * guard's code and reasons are reported under `guard`. K's own checks are kept; they refuse
- * every pack the guard's rule 3 would (and also a commit that is not on main).
+ * every pack the guard's rule 3 would (and also a commit that is not on main). Under the
+ * guard's rule 2 (#936) each pack must carry `simulated: false` and `provenance: "real"`,
+ * and every row `provenance: "real"`; an absent or false marker never makes a row count.
  */
 import { guardCapabilityAnalysis, guardedVerdict } from "../capability/analysis-guard.ts";
 import {
@@ -68,6 +71,10 @@ export interface RecoveryPack {
   /** The commit the pre-registration was frozen in (40-hex). */
   readonly preregCommit: string;
   readonly batch: BatchResult;
+  /** The file-level marker (#936): exactly `false` for a measured pack. */
+  readonly simulated?: unknown;
+  /** The file-level provenance (#936): `"real"` for a measured pack; anything else counts no row. */
+  readonly provenance?: unknown;
 }
 
 export interface AnalysisInputs {
@@ -112,7 +119,10 @@ export function analysisExitCode(result: AnalysisResult): 0 | 1 {
   return result.status === "analyzed" && result.notShown.includes("LEAD_RULING_PENDING") ? 1 : 0;
 }
 
-/** #652 rule 2: a row is real only when `simulated` is absent or exactly `false`. */
+/**
+ * K's own simulated check (defence in depth): any `simulated` but absent or exactly `false` is
+ * simulated. Not counting is stricter and is the shared guard's (#936): positive provenance.
+ */
 export function isSimulatedRow(row: unknown): boolean {
   if (typeof row !== "object" || row === null) return true;
   return Object.hasOwn(row, "simulated") && (row as { simulated: unknown }).simulated !== false;
@@ -162,6 +172,7 @@ export function analyzeRecoveryPacks(inputs: AnalysisInputs): AnalysisResult {
       committedHash: COMMIT.test(String(p.preregCommit))
         ? inputs.committedPreregHash(p.preregCommit)
         : null,
+      file: p,
     })),
     rows: [inputs.k, inputs.none].flatMap((p) => {
       const rows = (p.batch as { rows?: unknown }).rows;

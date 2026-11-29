@@ -29,7 +29,9 @@
  *
  * - **Shared guard** (#652): `guardCapabilityAnalysis` runs before any decision and the bar
  *   is "shown" only through `guardedVerdict`; this track's own checks above are kept (they are
- *   stricter: an absent `simulated` is refused here).
+ *   stricter: an absent `simulated` is refused here). Under the guard's rule 2 (#936) the
+ *   pack must also carry `simulated: false` and `provenance: "real"`, and every row
+ *   `provenance: "real"`; otherwise the guard's SIMULATED reasons refuse the pack.
  *
  * Pure: no file system, no gate, no grader. The CLI (`scripts/capability-i-analysis.ts`)
  * loads the files and the committed pre-registration.
@@ -53,6 +55,8 @@ export interface ITrialRow {
   readonly arm: IArm;
   readonly taskId: string;
   readonly simulated: boolean;
+  /** The row's positive provenance (#936): only `"real"`, equal to the pack's, ever counts. */
+  readonly provenance?: unknown;
   readonly plannerModelId: string;
   readonly claim: "done" | "not-done" | "no-claim";
   /** The independent grader's grade; null if the trial was never graded. */
@@ -68,6 +72,10 @@ export interface IPack {
   readonly preregSha256: string;
   readonly preregCommit: string;
   readonly rows: readonly ITrialRow[];
+  /** The file-level marker (#936): exactly `false` for a measured pack. */
+  readonly simulated?: unknown;
+  /** The file-level provenance (#936): `"real"` for a measured pack; anything else counts no row. */
+  readonly provenance?: unknown;
 }
 
 /** The fc-v1 task facts the analysis needs, read from the frozen tasks.jsonl. */
@@ -299,6 +307,7 @@ export function analyzeIPack(pack: IPack, ctx: IAnalysisContext): IAnalysis {
         committedHash: /^[0-9a-f]{7,40}$/.test(pack.preregCommit ?? "")
           ? ctx.preregHashAtCommit(pack.preregCommit)
           : null,
+        file: pack,
       },
     ],
     rows,

@@ -100,8 +100,8 @@
     "command": "npx tsx scripts/capability-i-analysis.ts <pack.json>",
     "files": {
       "scripts/capability-i-analysis.ts": "47a73895e0c15a69b20410f68d30188c2e282aa34e2d0fb419d25a7ffe3452fa",
-      "src/state/i-analysis.ts": "36deba755e8bdb78d21cd66742bc951909f29a85b908cde8dc20a244051c9b8d",
-      "src/capability/analysis-guard.ts": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358",
+      "src/state/i-analysis.ts": "247420e9f5face97f0926df606925bdd64b0fae4044ad0578b51ba3dd0ed719b",
+      "src/capability/analysis-guard.ts": "0ee642422dabb23fd6a8540172d4a86f21ac04d4c079f56293dacfa79c70fc59",
       "src/state/i-analysis-cli.ts": "7cf673ef7125b00afbd250474377e4eadc0e4537c0364c3649013d343c823308",
       "src/state/prereg.ts": "d401a27e8c212ec84119453b150dd35f4a65473d920280549762ed91d95699ac"
     }

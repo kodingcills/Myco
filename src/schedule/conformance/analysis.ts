@@ -368,11 +368,15 @@ export function analyzeSV1(
   // The shared capability-analysis guard (#652), before any decision. Rules 1 and 3 apply in
   // full. S's bar is a property bar over scripted conformance runs (spec-2 §1.1): the results
   // file is simulated by declaration and the report is never evidence, so the rows the guard
-  // sees are the case results the bar counts; a case result marked simulated would block it.
+  // sees are the case results the bar counts. Under rule 2 (#936) the guard reads the results
+  // file itself: a file declared simulated makes every case result a labelled diagnostic, so
+  // the verdict is never "property holds" (lead ruling 11:3xZ atop #860).
   const guard = guardCapabilityAnalysis({
     prereg: frozen,
     preregHash: frozen.preregSha256,
-    packs: [{ recordedHash: res.preregSha256, committedHash: committedPreregSha256 }],
+    packs: [
+      { recordedHash: res.preregSha256, committedHash: committedPreregSha256, file: results },
+    ],
     rows: res.cases,
   });
   if (guard.refused) throw new SV1RefusalError("PREREG_NOT_COMMITTED");
@@ -478,7 +482,10 @@ export function analyzeSV1(
   // The bar is not ratified while any lead ruling is pending: the data alone never shows it.
   // The shared guard is the one reading of the pending list (#652 rule 1).
   if (guard.pending.length > 0) reasons.add("LEAD_RULING_PENDING");
-  if (guard.simulatedRows.length > 0) reasons.add("SIMULATED_CASE_RESULT");
+  // #936: a case result counts only as a measured scripted (or real) row of a results file
+  // declared so; this file is simulated by declaration, so no case result here ever counts.
+  if (guard.simulatedRows.length > 0 || guard.provenance === null)
+    reasons.add("SIMULATED_CASE_RESULT");
 
   return {
     schema: REPORT_SCHEMA,

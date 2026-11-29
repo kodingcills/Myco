@@ -27,8 +27,11 @@ const sha256 = (d: string | Uint8Array) => createHash("sha256").update(d).digest
 const raw = readFileSync(join(ROOT, V_PREREG_PATH), "utf8");
 const prereg = JSON.parse(raw) as VPreregFile & Record<string, unknown>;
 
-/** The v-v1 pre-registration hash. Packs record it; it changes only with a new version. */
-const V_V1_PREREG_HASH = "d3f4960e53f593b33d94f4812d8eea2d07ccec526bdfd46ddc9b481e4f624bf7";
+/**
+ * The v-v1 pre-registration hash. Packs record it; after the first run it changes only with a
+ * new version. (Re-pinned before any run, with no run data, for the shared guard fix #936.)
+ */
+const V_V1_PREREG_HASH = "595a46702cfd846b1ee4583c22e731f566baf44102cf02c6c069c7a8a77faa21";
 
 const temps: string[] = [];
 afterAll(() => {
