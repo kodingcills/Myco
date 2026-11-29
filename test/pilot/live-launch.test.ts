@@ -2347,6 +2347,11 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
     readonly claim: "DONE" | "NOT DONE";
     /** false: the actuator never started (no session record). Default true. */
     readonly actuator?: boolean;
+    /**
+     * #743 round 3: the last call is sent but never answered (the actuator was stopped while
+     * it was in flight); the agent stops without its reply.
+     */
+    readonly abandonLast?: boolean;
   }
   /** A healthy HCU; `outcomes[i]` / `shots[i] === false` script failures. */
   const hcu =
@@ -2399,8 +2404,8 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
             onHeld: () => record.markHeld(),
           });
           let id = 0;
-          for (const [name, a] of s.calls) {
-            const line = await actuator.handleLine(
+          for (const [i, [name, a]] of s.calls.entries()) {
+            const pending = actuator.handleLine(
               JSON.stringify({
                 jsonrpc: "2.0",
                 id: ++id,
@@ -2408,7 +2413,8 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
                 params: a === undefined ? { name } : { name, arguments: a },
               }),
             );
-            replies.push(line ?? "");
+            if (s.abandonLast === true && i === s.calls.length - 1) break;
+            replies.push((await pending) ?? "");
           }
         }
         out.write(resultJson(`Finished.\n${s.claim}`));
@@ -2592,6 +2598,25 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
       HCU_FINAL_CHECK_CAUSE,
       { vm: { confirm: (n) => (n === 1 ? "unreachable" : "ok") } },
     );
+  });
+
+  it("round 3: the actuator stopped between sending an action and its own-session screenshot (record unconfirmed): a fault", async () => {
+    const r = await lossOnce(
+      {
+        connect: async () => ({
+          screenshot: async () => SHOT,
+          // The send never comes back: the actuator is stopped with it in flight.
+          execute: () => new Promise(() => {}),
+        }),
+        calls: [["screenshot"], ["press_key", { x: 0, y: 0, key: "ctrl+s" }]],
+        claim: "DONE",
+        abandonLast: true,
+      },
+      "unconfirmed",
+    );
+    expect(readActuatorRecord(join(r.out, "trials", k1))).toEqual({ state: "unconfirmed" });
+    // Decided by the record alone: only the re-run reached the fresh-session backstop.
+    expect(r.vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
   });
 
   it("B1: a post-agent check that hangs is bounded and is the same fault", async () => {

@@ -367,7 +367,8 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
    * The fake `ssh`. Its plan (`ssh-plan.json` next to its -F config) says when the FIRST process
    * dies: `afterGui` = after answering that many GUI calls, or `afterConnect` = right after the
    * MCP handshake. Before dying it writes `ssh-1-died`. Every process appends its environment
-   * NAMES (never a value) to `ssh-env-names.jsonl` and its GUI batches to `ssh-<n>-gui.jsonl`.
+   * NAMES (never a value) to `ssh-env-names.jsonl` and its GUI batches to `ssh-<n>-gui.jsonl`,
+   * each with the state the trial's session record held when the batch arrived.
    */
   const FAKE_SSH = [
     "#!/usr/bin/env node",
@@ -396,7 +397,10 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
     "    return;",
     "  }",
     "  const actions = m.params.arguments.actions;",
-    '  fs.appendFileSync(path.join(dir, "ssh-" + n + "-gui.jsonl"), JSON.stringify(actions) + "\\n");',
+    // The actuator's `ssh` runs in the trial directory: the record's state when the batch came.
+    "  let r = null;",
+    '  try { r = JSON.parse(fs.readFileSync("hcu-actuator.json", "utf8")).state; } catch {}',
+    '  fs.appendFileSync(path.join(dir, "ssh-" + n + "-gui.jsonl"), JSON.stringify({ a: actions, r }) + "\\n");',
     '  if (actions[0].type === "screenshot")',
     '    send(m.id, { content: [{ type: "text", text: "{\\"ok\\":true}" }, { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }] });',
     '  else send(m.id, { content: [{ type: "text", text: "{\\"ok\\":true}" }] });',
@@ -512,11 +516,16 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as string[]);
-    const guiOf = (n: number) =>
+    /** Each GUI batch session `n` received: its first action's type, and the record's state then. */
+    const guiOf = (n: number): { type: string; record: string | null }[] =>
       existsSync(join(vmDir, `ssh-${n}-gui.jsonl`))
         ? readFileSync(join(vmDir, `ssh-${n}-gui.jsonl`), "utf8")
             .trim()
             .split("\n")
+            .map((l) => {
+              const b = JSON.parse(l) as { a: { type: string }[]; r: string | null };
+              return { type: b.a[0]?.type ?? "", record: b.r };
+            })
         : [];
     return { seen, record, verdict, lines, sshNames, guiOf };
   }
@@ -602,11 +611,7 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
       expect(r.record).toEqual({ state: "lost", cause: "session-exit" });
       expect(isOwnSessionFault(r.verdict)).toBe(true);
       // The save key was never sent: the first session saw the type and its confirming screenshot.
-      expect(r.guiOf(1).map((l) => JSON.parse(l)[0].type)).toEqual([
-        "screenshot",
-        "click",
-        "screenshot",
-      ]);
+      expect(r.guiOf(1).map((b) => b.type)).toEqual(["screenshot", "click", "screenshot"]);
     },
   );
 
@@ -661,11 +666,13 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
       expect(r.verdict).toBe("accepted");
       expect(r.lines).toEqual([HCU_FINAL_CHECK_LOG.ok]);
       // Every call of the agent ran on ONE session; the type was followed by its own screenshot.
-      expect(r.guiOf(1).map((l) => JSON.parse(l)[0].type)).toEqual([
-        "screenshot",
-        "click",
-        "screenshot",
-        "screenshot",
+      // The record each batch found: `unconfirmed` was on disk BEFORE anything was sent (the
+      // first screenshot, then the type), `held` after each screenshot that succeeded.
+      expect(r.guiOf(1)).toEqual([
+        { type: "screenshot", record: "unconfirmed" },
+        { type: "click", record: "unconfirmed" },
+        { type: "screenshot", record: "unconfirmed" },
+        { type: "screenshot", record: "held" },
       ]);
       // The backstop was a second, NEW session (one screenshot). Round-2 X2: its `ssh` got the
       // same allowlisted NAMES as the agent's actuator `ssh`.
