@@ -767,6 +767,22 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
     },
   );
 
+  it("the runbook says what is enforced: no 'agent's own channel' claim for the fresh-session backstop", () => {
+    const runbook = readFileSync(join(ROOT, "docs/benchmark/pilot-runbook.md"), "utf8").replace(
+      /\s+/g,
+      " ",
+    );
+    // Round-2 verdict: these two claims were false (the backstop opens a NEW session).
+    expect(runbook).not.toContain("ONE screenshot over the agent's own channel");
+    expect(runbook).not.toMatch(/hcu-loss: final-check`\)\. This matches `hcu\+shell`/);
+    // What is enforced, each pinned by a test above.
+    expect(runbook).toContain("over a NEW session");
+    expect(runbook).toContain("It is NOT a check of the agent's own session");
+    expect(runbook).toContain("only if the record says exactly `held`, or exactly `idle`");
+    expect(runbook).toContain("(`session-exit`");
+    expect(runbook).toContain("Not covered:");
+  });
+
   it("round-2 X3: every record but held or idle is the fault, without the backstop (lost of every cause, unconfirmed, missing)", async () => {
     const records: [string | null, string][] = [
       ...HCU_LOSS_CAUSES.map((cause): [string, string] => [
