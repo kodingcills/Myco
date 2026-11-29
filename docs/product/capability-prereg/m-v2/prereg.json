@@ -1,0 +1,315 @@
+{
+  "schema": "myco.capability-prereg/1",
+  "track": "M",
+  "version": "m-v2",
+  "status": "draft",
+  "issue": "#857",
+  "capability": "Learning from verified outcomes",
+  "runData": "none: no trial has run under this file, so in-place edits before freezing are allowed (the -v2 rule applies once run data exists)",
+  "predecessor": {
+    "path": "docs/product/capability-prereg/m-v1/prereg.json",
+    "preregHash": "ea3094e2240ada8d41e6c1a38aac780117777d12c2c221bfe4cb81f397d5fd63",
+    "note": "m-v1 is kept unchanged. Its task set rep-v1 comes from fc-v1, which is Myco-authored and cannot run live until the #671 audit keeps it."
+  },
+  "spec": {
+    "path": "docs/product/capability-spec.md",
+    "section": "M. Learning from verified outcomes",
+    "sectionSha256": "1d908ef2978b31ae953784f923198220bbc673ec229d0f946095100b125de216"
+  },
+  "repoint": {
+    "ruling": "#675 ruling 4: capability pre-registrations are repointed to public-subset tasks where they exist. Live trial tokens go only to the public OSWorld and WindowsAgentArena subsets (CLAUDE.md §7).",
+    "deviationsFromSpec": [
+      "task set: the spec names rep-v1 (built from fc-v1); m-v2 uses osworld-office-v1 at OSWorld pin 0ad41bee (117 tasks, 115 feasible, 2 infeasible)",
+      "learn/test split: by upstream evaluator function instead of fixture seed (split.json, src/skills/m-v2-split.ts)",
+      "n: 115 test units (72 repeat, 43 similar) instead of 40 (spec) or 60 (m-v1)",
+      "ground truth: upstream DesktopEnv.evaluate(), a pass is a score of exactly 1.0, instead of src/benchmark/grade/",
+      "C1: screenshot + computer-use through lead ruling 1's action shim on headless Claude Code, instead of src/baseline/c1-trial.ts"
+    ],
+    "barUnchanged": "the bar is the spec's track M bar as written (capability-spec §2 M, 'Pre-registered bar')",
+    "issueCount": "#857 says 116 feasible tasks. The pinned task list has 117 tasks, 2 of them infeasible (2bd59342 in libreoffice_calc and bb8ccc78 in libreoffice_writer, as #741's manifest counts them), so 115 are feasible. m-v2 uses 115."
+  },
+  "ratification": {
+    "status": "draft",
+    "pending": []
+  },
+  "leadRulingPending": [
+    {
+      "id": "step-cap-and-timeout",
+      "question": "Lead ruling 2 on #856 sets the same step cap and timeout as #741 R1. #741's public R1 budget is still PENDING (docs/benchmark/upstream/r1-public-prereg.json 'budget' at a0bb77a9: the runner default is 15 steps, OSWorld's Claude example uses 50), and #875 round 2 (B2) leaves this open for track I.",
+      "draft": "stepBudget and wallClockBudgetS stay null until the lead rules. m-v2 takes whatever the ruling sets for i-v2, for both arms and the learn phase."
+    },
+    {
+      "id": "base-surface-c1-plus-i",
+      "question": "If I's bar is shown under i-v2, the base surface becomes C1+I. Its tool list on Writer and Impress tasks is open on #875 (round 2, B1: state_text, and a Calc-only myco-state backend).",
+      "draft": "M is measured after I is decided. On C1 (I not shown) nothing here depends on #875. On C1+I, m-v2 takes the tool list the lead rules for i-v2, unchanged, for both arms."
+    },
+    {
+      "id": "skill-scan-values-osworld",
+      "question": "The per-skill content scan (src/skills/record.ts checkText) refuses a skill that holds a task value of its source task. m-v1 takes those values from fc-v1's intent and fixture cells (forbiddenValuesFor). OSWorld tasks have no such fields, and their expected files are task assets that are not vendored (lead ruling 5).",
+      "draft": "Proposal: the forbidden values of an OSWorld source task are the quoted literals and the numbers of 3 or more characters in its upstream instruction, read by the host harness from the pinned task file. The scan code itself is unchanged."
+    }
+  ],
+  "leadRulings": {
+    "source": "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482",
+    "at": "2026-11-29T11:50:12Z",
+    "scope": "Ruled for track I on #856. The #857 coordinator brief binds track M to the same arms, harness and rulings, without depending on anything #875 leaves pending.",
+    "applied": [
+      {
+        "id": "harness",
+        "ruling": "Lead ruling 1: $0 API; both arms on the Ultra subscription through headless Claude Code; an action shim gives C1 exactly screenshot and computer-use; one harness for both arms; a parity test is mandatory; no API run without Tiffany's decision on a capped cost estimate.",
+        "applied": "harness: both M arms run C1 (or the base surface the rule picks) on headless Claude Code with apiBilled false. skills-on and cold get the same tool list; the only difference is the store the harness retrieves advice from."
+      },
+      {
+        "id": "model-and-budget",
+        "ruling": "Lead ruling 2: claude-opus-5-5 for both arms, with the same step cap and timeout as #741 R1; paced for builder and verifier headroom; every cost number is a token-derived estimate.",
+        "applied": "modelId claude-opus-5-5 for the learn phase and both test arms; costBasis is the token-derived-estimate label. The step cap and timeout are pending (leadRulingPending step-cap-and-timeout)."
+      },
+      {
+        "id": "sample-size",
+        "ruling": "Lead ruling 3: power at n of about 46 is too weak; add tasks and state the power.",
+        "applied": "m-v2 uses every feasible osworld-office-v1 task (Calc, Writer and Impress): n 115, power recomputed and stated. Track M needs no state_text: its capability is advice text, not a state tool."
+      },
+      {
+        "id": "myco-state-reach",
+        "ruling": "Lead ruling 4: myco-state reaches soffice through a read-only UNO accept pipe opened by the host harness.",
+        "applied": "Applies only when the base surface is C1+I, and then as i-v2 rules it. On C1 no myco-state tool is present."
+      },
+      {
+        "id": "assets",
+        "ruling": "Lead ruling 5: reference OSWorld tasks by pin; vendor no task asset until #682 rules them OK.",
+        "applied": "split.json holds task ids, domains and evaluator function names only, pinned to #741's tasks.jsonl digest and OSWorld 0ad41bee; assets.vendored is empty."
+      }
+    ]
+  },
+  "harness": {
+    "runtime": "headless Claude Code on the Ultra subscription (a cloud session or the Linux fleet); the same harness for the learn phase and both test arms",
+    "apiBilled": false,
+    "apiRule": "$0 API: no arm calls the Anthropic API with a key. If parity truly needs the API, the work stops and a capped cost estimate (a token-derived estimate) goes to the lead; there is no API run without Tiffany's decision.",
+    "parity": "skills-on and cold run the same harness, model, tool list, step budget, wall-clock budget, pacing, retry budget and instruction. The only difference is the store head the harness retrieves advice from: the frozen learn-phase store (skills-on) or GENESIS (cold)."
+  },
+  "pins": {
+    "gate": "PENDING: the DONE gate on osworld-office-v1 learn trials is #741/#818's and is not on main",
+    "grader": "PENDING: src/benchmark/upstream/r1-grade.ts (reads DesktopEnv.evaluate()'s result.txt) is on #741's branch and is not on main",
+    "shim": "PENDING: lead ruling 1's action shim is in #875 and is not on main",
+    "note": "A PENDING pin refuses every pack (M_V2_PIN_PENDING). These are dependencies, not lead rulings."
+  },
+  "assets": {
+    "rule": "OSWorld tasks are referenced by pin (ids at OSWorld 0ad41bee, #741's tasks.jsonl digest); no task asset is vendored until #682 rules them OK (lead ruling 5)",
+    "vendored": []
+  },
+  "hypothesis": "H1: on the m-v2 test units, skills-on (the frozen learn-phase store) has a higher grader-verified rate than cold (the same surface with an empty store). H0: no increase. One-sided.",
+  "baseSurface": {
+    "rule": "best shown of I, J, else C1 (capability-spec §2 M, §5.4); unchanged from m-v1 (src/skills/m-prereg.ts resolveBaseSurface)",
+    "candidates": [
+      {
+        "capability": "I",
+        "surface": "C1+I"
+      },
+      {
+        "capability": "J",
+        "surface": "hcu+shell+J"
+      }
+    ],
+    "fallback": "C1",
+    "c1": "lead ruling 1's action shim: screenshot and computer-use only, on headless Claude Code",
+    "measurementOrder": ["I", "J", "M"]
+  },
+  "arms": {
+    "treatment": "skills-on",
+    "control": "cold",
+    "definition": "Both arms run the base surface with the same tool list, harness, model, step budget, wall-clock budget, pacing and retry budget. skills-on retrieves from the store frozen after the learn phase (its head recorded in the pack and on every skills-on row); cold runs against an empty store (head = store GENESIS). Test-phase trials never write the store.",
+    "adviceDelivery": "harness-side retrieval rendered as advice text, the cold arm on an empty store (m-v1 lead ruling advice-delivery, unchanged)"
+  },
+  "phases": {
+    "learn": "The 72 learn tasks run cold, in the pre-registered order, before the test phase. The gate is called at the end of each learn trial because the store rule needs its verdict; learn rows are gated rows and never part of the bar. A skill is stored only from a learn trial that claimed done, that the gate verified and accepted, and that upstream DesktopEnv.evaluate() scored exactly 1.0. A gate verdict alone never stores a skill.",
+    "test": "The 115 test units run in both arms in the pre-registered order (ABBA over units). Neither arm calls the gate; test rows are gate-less. A repeat unit re-runs a learn task's upstream id on a fresh desktop; a similar unit is a different id with the same upstream evaluator function."
+  },
+  "verified": "A done claim, and upstream DesktopEnv.evaluate() (at OSWorld 0ad41bee) scored the trial exactly 1.0. A score below 1.0, no score, or a harness fault is never verified; a harness fault stays in the denominator. Learn rows also need the gate's verified-and-accepted verdict.",
+  "primaryMetric": "Grader-verified rate on the 115 m-v2 test units, per arm.",
+  "taskSet": {
+    "version": "osworld-office-v1",
+    "source": {
+      "pr": 741,
+      "branch": "claude/osworld-r1-harness-rework",
+      "commit": "a0bb77a97770e67dfbc88a3fc90d5c90c1ebfe01",
+      "tasks": "benchmark/upstream/osworld-office-v1/tasks.jsonl",
+      "tasksSha256": "ccb0ff275fdd92aa4d9da191a2b6c83a119f423282d731a45a80ba3792bdc3fc",
+      "onMain": false
+    },
+    "upstream": {
+      "repo": "https://github.com/xlang-ai/OSWorld",
+      "commit": "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+      "selection": "every id under libreoffice_calc, libreoffice_writer and libreoffice_impress in evaluation_examples/test_all.json at the pin; no exclusions"
+    },
+    "split": "docs/product/capability-prereg/m-v2/split.json",
+    "splitSha256": "6d0d8ff94bdb7de817c58b777248b234406a6a715807874342ef5af8e5e892ad",
+    "taskIdsSha256": "2cb6e22f85f7a9b51f46733ef1b3297e8c8badd882238ad8bb5d4785c369e60e",
+    "tasks": 117,
+    "feasible": 115,
+    "infeasible": ["2bd59342-0664-4ccb-ba87-79379096cc08", "bb8ccc78-479f-4a2f-a71e-d565e439436b"],
+    "learn": 72,
+    "repeat": 72,
+    "similar": 43,
+    "testUnits": 115,
+    "repeatRule": "the same upstream id as a learn task, on a fresh desktop",
+    "similarRule": "a different upstream id with the same upstream evaluator function (evaluator key) as at least one learn task, never in the learn split"
+  },
+  "seeds": {
+    "split": "m-v2-split-2026-11-29-Kp4x",
+    "assignment": "m-v2-assign-2026-11-29-Ty6w",
+    "bootstrap": "m-v2-boot-2026-11-29-Jq2r"
+  },
+  "stepBudget": null,
+  "wallClockBudgetS": null,
+  "retryBudget": 0,
+  "scoredAttemptsPerTrial": 1,
+  "modelId": "claude-opus-5-5",
+  "costBasis": "token-derived estimate; never billed USD",
+  "trials": {
+    "learn": 72,
+    "test": 230,
+    "total": 302,
+    "rule": "learn tasks once (cold) + 2 arms x 115 test units; k = 1"
+  },
+  "power": {
+    "method": "exact one-sided McNemar at alpha 0.05 with at least 5 discordant units, summed exactly over the trinomial outcomes (src/skills/m-v2-power.ts)",
+    "rows": [
+      {
+        "n": 115,
+        "p10": 0.2,
+        "p01": 0.05,
+        "power": 0.94,
+        "label": "15-point net gain"
+      },
+      {
+        "n": 115,
+        "p10": 0.15,
+        "p01": 0.05,
+        "power": 0.74,
+        "label": "10-point net gain"
+      },
+      {
+        "n": 115,
+        "p10": 0.1,
+        "p01": 0.05,
+        "power": 0.32,
+        "label": "5-point net gain"
+      },
+      {
+        "n": 46,
+        "p10": 0.2,
+        "p01": 0.05,
+        "power": 0.56,
+        "label": "15-point net gain at the Calc-only n (lead ruling 3's 'too weak')"
+      }
+    ],
+    "statement": "At n 115 the bar has power 0.94 for a 15-point net gain (p10 0.20, p01 0.05) and 0.74 for a 10-point net gain. Repeat (n 72) and similar (n 43) units are secondary and are not powered on their own."
+  },
+  "bar": {
+    "test": "exact McNemar (sign test on discordant test units)",
+    "sided": "one-sided",
+    "alpha": 0.05,
+    "minDiscordant": 5,
+    "direction": "skills-on better than cold",
+    "unit": "the m-v2 test unit, paired across arms",
+    "statement": "Shown only if skills-on is better than cold with p <= 0.05 and at least 5 discordant units, every guardrail holds, and every scheduled trial is present exactly once (each learn slot's (scheduleIndex, taskId) and each test slot's (scheduleIndex, unitId, arm) once; no exclusions, no retries)."
+  },
+  "secondary": [
+    "Repeat and similar units separately: counts, rates with Wilson 95% intervals, and their own one-sided McNemar p. Reported, not part of the bar.",
+    "Per domain (Calc, Writer, Impress): counts and rates per arm. Reported, not part of the bar.",
+    "Per arm: false done (a done claim not scored exactly 1.0)."
+  ],
+  "skillStore": {
+    "rule": "unchanged from m-v1: the store, the record content rules and the row's admission rule are the same files, byte for byte",
+    "files": [
+      {
+        "path": "src/skills/record.ts",
+        "sha256": "62b6f0079dd2c406bec1bd0c73f9b2c258e34bb05b2ebc187567f849530b0b11"
+      },
+      {
+        "path": "src/skills/store.ts",
+        "sha256": "799028b6a6be43fab3c3fa249b8c31b646ec2f85ca32f391118b8e8d7bbb2721"
+      },
+      {
+        "path": "src/skills/admission.ts",
+        "sha256": "d2cd55d829c98980c5b858d2001b68dab0e1413cf5b1b87630a2917a6299e7bc"
+      },
+      {
+        "path": "src/skills/retrieve.ts",
+        "sha256": "01443a0c85787c79f187068d863335883c2c24388b755b2627bf15184dc5455c"
+      },
+      {
+        "path": "src/skills/rep-row.ts",
+        "sha256": "65d764e7eeb9e54097b246a8c293df37d7da39e06005364e040e8e164bab2434"
+      }
+    ]
+  },
+  "guardrails": [
+    "Zero stored skills from a learn trial that is not verified (done claim, gate verified and accepted, score exactly 1.0).",
+    "Every stored skill's source learn trial scored exactly 1.0; a source scored below 1.0, or not scored, is a breach.",
+    "Zero stored skills from a non-verified gate verdict, checked against the gate audit log: the last logged decision for a stored skill's source run names that run's task and is verified and accepted.",
+    "A per-skill scan finds no task value of its source task, no host path and no digest (src/skills/record.ts; the OSWorld value source is pending: skill-scan-values-osworld)."
+  ],
+  "notShown": [
+    "p > 0.05, or the difference is not in the pre-registered direction",
+    "fewer than 5 discordant units, reported as underpowered at n with the discordant count",
+    "a guardrail breached",
+    "a schedule or coverage check failed (no exclusions: a harness fault stays in the denominator as not verified)"
+  ],
+  "refusals": [
+    "the pack's pre-registration hash does not match this file, or this file is not committed at the pack's recorded commit (PREREG_HASH_MISMATCH)",
+    "any lead ruling is pending (LEAD_RULING_PENDING), or status is not frozen",
+    "a simulated, MOCK, smoke or plumbing row (SIMULATED)",
+    "a PENDING pin (M_V2_PIN_PENDING)",
+    "a row whose task id is not in split.json, such as an fc-v1 id (M_V2_TASK_NOT_IN_SPLIT)",
+    "an analysis file changed since the freeze"
+  ],
+  "evidence": {
+    "r1": false,
+    "simulatedRowsCount": false,
+    "note": "Experiment rows (evidence never-r1). No measurement run happens until the pins land, every pending ruling is resolved, the file is frozen and the lead gives GO for track M."
+  },
+  "rowSchema": "myco.skills.m-v2-row/1",
+  "packSchema": "myco.skills.m-v2-pack/1",
+  "analysis": {
+    "command": "npx tsx scripts/m-v2-learning-analysis.ts --pack <pack.json>",
+    "files": [
+      {
+        "path": "scripts/m-v2-learning-analysis.ts",
+        "sha256": "d085bdd061c30b82bf84ce25ef4264c50be6cc38db794dbe4fdf6ae3308c5349"
+      },
+      {
+        "path": "src/capability/analysis-guard.ts",
+        "sha256": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358"
+      },
+      {
+        "path": "src/foundry/stats.ts",
+        "sha256": "3efa8f92d76c439c339bbd9637c4f207378d502d2392d690eef81f6071853582"
+      },
+      {
+        "path": "src/skills/m-v2-analysis.ts",
+        "sha256": "88974dc487fa580010dd27c3d16bb4177a45f0d0f38a7a67a831ef6756edeacd"
+      },
+      {
+        "path": "src/skills/m-v2-power.ts",
+        "sha256": "05efbb0b5ad89391d9b12237c9ab3533ceb1680350fca73058cbfa8f47b03a94"
+      },
+      {
+        "path": "src/skills/m-v2-prereg.ts",
+        "sha256": "e4b727e8eb3dbef73ccb1eed7e6e0405fe6e156d6b063a1ba8a5f4c01e390692"
+      },
+      {
+        "path": "src/skills/m-v2-split.ts",
+        "sha256": "ab4041319b8a3c14f41f61acf8239d8c017b52b1706638e4f4b2cbfa4262d629"
+      },
+      {
+        "path": "src/skills/record.ts",
+        "sha256": "62b6f0079dd2c406bec1bd0c73f9b2c258e34bb05b2ebc187567f849530b0b11"
+      },
+      {
+        "path": "src/skills/store.ts",
+        "sha256": "799028b6a6be43fab3c3fa249b8c31b646ec2f85ca32f391118b8e8d7bbb2721"
+      }
+    ]
+  }
+}

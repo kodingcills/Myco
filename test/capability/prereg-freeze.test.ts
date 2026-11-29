@@ -229,6 +229,8 @@ const HASHERS: Record<string, (parsed: unknown) => string> = {
   "docs/product/capability-prereg/j-v1/prereg.json": jHash,
   "docs/product/capability-prereg/k-v1/prereg.json": (p) => kHash(p as Record<string, unknown>),
   "docs/product/capability-prereg/m-v1/prereg.json": mHash,
+  // m-v2 (#857) uses m-v1's canonical-JSON rule.
+  "docs/product/capability-prereg/m-v2/prereg.json": mHash,
   "docs/product/capability-prereg/p-v1/prereg.json": pHash,
   "docs/product/capability-prereg/r-v1/prereg.json": rHash,
   "docs/product/capability-prereg/s-v1/prereg.json": (p) =>
@@ -271,6 +273,15 @@ describe("the real repository", () => {
       expect(fn, path).toBeDefined();
       expect(fn?.(readJson(path)), path).toBe(hash);
     }
+  });
+
+  it("m-v2's registered function gives the hash in its prereg.sha256", () => {
+    const path = "docs/product/capability-prereg/m-v2/prereg.json";
+    const recorded = readFileSync(
+      join(ROOT, "docs/product/capability-prereg/m-v2/prereg.sha256"),
+      "utf8",
+    ).trim();
+    expect(HASHERS[path]?.(readJson(path))).toBe(recorded);
   });
 
   it("no committed run data references a pre-registration that was edited after it", () => {
