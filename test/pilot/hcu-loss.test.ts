@@ -15,7 +15,7 @@
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { CuaOutcome, Screenshot } from "../../src/baseline/c1.ts";
 import {
@@ -35,7 +35,13 @@ import {
   readActuatorRecord,
   startActuatorRecord,
 } from "../../src/pilot/hcu-actuator-record.ts";
-import { ROOT } from "./helpers.ts";
+
+/**
+ * The repository root, computed here rather than imported from the shared pilot test helper:
+ * that helper imports the pilot's run loop, which this file does not test, so CI's draft
+ * related-test set for that loop stays narrow (the ci-hygiene planner test).
+ */
+const ROOT = resolve(import.meta.dirname, "..", "..");
 
 const SHOT: Screenshot = { mimeType: "image/png", data: "iVBORw0KGgo=" };
 const HCU_TEXT = "HCU internal: C:\\Users\\myco\\secret-path timed out";
