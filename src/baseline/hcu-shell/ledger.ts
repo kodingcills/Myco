@@ -17,6 +17,7 @@
  * its check. Tests validate these rows against the published schema and run the real check.
  */
 import { createHash } from "node:crypto";
+import { loopEndCause, loopEndOfDeviations } from "./loop-policy.ts";
 import type { HcuShellRow } from "./trial.ts";
 
 export const ARM_ROW_SCHEMA = "myco.benchmark.arm-row/1" as const;
@@ -75,15 +76,14 @@ function causeOf(row: HcuShellRow, accepted: boolean): HcuShellArmRow["cause"] {
   if (row.shell.integrity === "violated") return harness("shell boundary violation; trial stopped");
   if (row.shell.integrity === "unaudited") return harness("shell call could not be audited");
   if (row.persistedSha256 === null) return harness("persisted document not captured");
-  if (row.deviations.includes("hcu-action-refused"))
-    return harness("hcu routing refused an action");
+  // #742 round 3: a loop end (routing-refused, invalid action, unknown tool, extra look, the
+  // spent budget) is recorded in the vocabulary and with the cause the gate arm's row uses
+  // (`loopEndCause`); routing-refused stays a harness cause, as before.
+  const end = loopEndOfDeviations(row.deviations);
+  if (end !== null) return loopEndCause(end);
   if (accepted) return null;
   const claim = benchmarkClaim(row);
   if (claim === "not-done") return { kind: "agent", detail: "agent reported not done" };
-  if (row.budgetExhausted)
-    return { kind: "agent", detail: "step budget exhausted without a claim" };
-  if (row.deviations.includes("planner-invalid-action"))
-    return { kind: "agent", detail: "planner returned an invalid action" };
   return { kind: "agent", detail: "planner returned no readable decision" };
 }
 

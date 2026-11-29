@@ -23,7 +23,13 @@ import { apiKeyPathRefusal, claudeDriver, type SpawnFn } from "../../src/pilot/c
 import { CHILD_ENV_ALLOWLIST, configSha256, type PilotConfig } from "../../src/pilot/config.ts";
 import { COST_BASIS } from "../../src/pilot/cost.ts";
 import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../../src/pilot/dry-run.ts";
-import { ACTION_BUDGET, ACTUATOR_CODES, createActuator } from "../../src/pilot/hcu-actuator.ts";
+import {
+  ACTION_BUDGET,
+  ACTUATOR_CODES,
+  ACTUATOR_SERVER_NAME,
+  createActuator,
+  stateFileRecorder,
+} from "../../src/pilot/hcu-actuator.ts";
 import { readActuatorRecord, startActuatorRecord } from "../../src/pilot/hcu-actuator-record.ts";
 import {
   confirmHcuDesktop,
@@ -87,12 +93,14 @@ import {
 } from "../../src/pilot/vm-capture.ts";
 import { type FakeHcuMode, fakeHcuSession, HCU_COLD_TEXT } from "./fake-hcu.ts";
 import {
+  actuatorStatePath,
   CLEAN_RESULT_FAULT_PHRASES,
   CLEAN_RESULT_TASK_DATA,
   config,
   FAULT_WORDING,
   FOLDED_CLAIM_LINES,
   FOLDED_USAGE_PHRASES,
+  fakeActuatorState,
   NBSP,
   NON_CLAIM_LINES,
   PUBLISHED,
@@ -104,6 +112,7 @@ import {
   UNICODE_SPACES,
   UNMAPPED_STRUCTURED,
   USAGE_LIMIT_PHRASES,
+  verboseOutput,
   ZWSP,
 } from "./helpers.ts";
 import { delivered, FIXTURE_TRIAL_BASE, passingGrade, plumbingDir } from "./plumbing-fixture.ts";
@@ -243,15 +252,17 @@ interface SpawnCall {
   options: SpawnOptions;
 }
 
+const resultEvent = (text: string, extra: Record<string, unknown> = {}) => ({
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  result: text,
+  usage: { input_tokens: 10, output_tokens: 5 },
+  ...extra,
+});
+/** The CLI's `--output-format json --verbose` output (#742 round 3) ending in that result. */
 const resultJson = (text: string, extra: Record<string, unknown> = {}) =>
-  JSON.stringify({
-    type: "result",
-    subtype: "success",
-    is_error: false,
-    result: text,
-    usage: { input_tokens: 10, output_tokens: 5 },
-    ...extra,
-  });
+  verboseOutput(JSON.stringify(resultEvent(text, extra)));
 
 /**
  * A fake `claude`: replays `output(n)` (stdout, stderr, exit code) for the n-th spawn, after
@@ -272,6 +283,8 @@ function fakeClaude(
     calls.push(call);
     const n = calls.length;
     if (command !== "claude") throw new Error(`unexpected command ${command}`);
+    // The actuator the real `claude` would start writes its state record (#742 round 2, B1).
+    fakeActuatorState(args);
     startActuatorRecord(String(options.cwd));
     during?.(call, n);
     const child = new EventEmitter() as ChildProcess & EventEmitter;
@@ -668,7 +681,7 @@ describe("auth, credit, billing and quota errors stop the run with a code (no re
   const errorResult = (assistant: Record<string, unknown>) =>
     JSON.stringify([
       { type: "assistant", message: { content: [] }, ...assistant },
-      JSON.parse(resultJson("API Error", { is_error: true, subtype: "error_during_execution" })),
+      resultEvent("API Error", { is_error: true, subtype: "error_during_execution" }),
     ]);
   for (const [name, output, code] of [
     ["billing_error", { stdout: errorResult({ error: "billing_error" }), code: 1 }, "billing"],
@@ -714,7 +727,7 @@ describe("an API-key fallback is refused", () => {
     const claude = fakeClaude(() => ({
       stdout: JSON.stringify([
         { type: "system", subtype: "init", apiKeySource: "ANTHROPIC_API_KEY" },
-        JSON.parse(resultJson("Edited.\nDONE")),
+        resultEvent("Edited.\nDONE"),
       ]),
     }));
     const out = tmp();
@@ -732,7 +745,7 @@ describe("an API-key fallback is refused", () => {
     const claude = fakeClaude(() => ({
       stdout: JSON.stringify([
         { type: "system", subtype: "init", apiKeySource: "none" },
-        JSON.parse(resultJson("Edited.\nNOT DONE")),
+        resultEvent("Edited.\nNOT DONE"),
       ]),
     }));
     const out = tmp();
@@ -1282,7 +1295,7 @@ describe("round 2, D3: the subscription's usage limit stops; transient limits ba
       {
         stdout: JSON.stringify([
           { type: "assistant", error: "overloaded", message: { content: [] } },
-          JSON.parse(resultJson("API Error", { is_error: true })),
+          resultEvent("API Error", { is_error: true }),
         ]),
         code: 1,
       },
@@ -2428,10 +2441,19 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
       const out = new PassThrough();
       const err = new PassThrough();
       Object.assign(child, { stdout: out, stderr: err, kill: () => true });
+      // Sync of #769 with #767: the transcript names each actuator call the agent finished, so
+      // the transport's account check (#742 round 3) matches the actuator's state record.
+      const toolNames: string[] = [];
       const agent = async () => {
+        // Sync of #769 with #767: an actuator that "never started" here still leaves a valid,
+        // empty #769 state record, so the case reaches #743's missing-session-record check
+        // (a missing state record is #769's own fail-closed path, tested in claude-transport).
+        if (s.actuator === false) fakeActuatorState(args);
         if (s.actuator !== false) {
           const record = startActuatorRecord(String(options.cwd));
           const actuator = createActuator(s.connect, ACTION_BUDGET, {
+            // #769: the plan's --state-file, written by the real recorder, as the CLI does.
+            record: stateFileRecorder(actuatorStatePath(args)),
             lostAtStart: record.restarted,
             onLoss: (cause) => record.markLost(cause),
             onUnconfirmed: () => record.markUnconfirmed(),
@@ -2449,9 +2471,10 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
             );
             if (s.abandonLast === true && i === s.calls.length - 1) break;
             replies.push((await pending) ?? "");
+            toolNames.push(`mcp__${ACTUATOR_SERVER_NAME}__${name}`);
           }
         }
-        out.write(resultJson(`Finished.\n${s.claim}`));
+        out.write(verboseOutput(JSON.stringify(resultEvent(`Finished.\n${s.claim}`)), toolNames));
         out.end();
         err.end();
         setImmediate(() => child.emit("close", 0));
@@ -2635,22 +2658,42 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
   });
 
   it("round 3: the actuator stopped between sending an action and its own-session screenshot (record unconfirmed): a fault", async () => {
-    const r = await lossOnce(
-      {
-        connect: async () => ({
-          screenshot: async () => SHOT,
-          // The send never comes back: the actuator is stopped with it in flight.
-          execute: () => new Promise(() => {}),
-        }),
-        calls: [["screenshot"], ["press_key", { x: 0, y: 0, key: "ctrl+s" }]],
-        claim: "DONE",
-        abandonLast: true,
-      },
-      "unconfirmed",
+    // Sync of #769 with #767: the in-flight action was recorded as sent in #769's state record
+    // before it was sent, but its call never completed, so that record no longer accounts for
+    // the transcript and the transport refuses the attempt (#742 round 3) BEFORE #743's session
+    // check runs. Same fault class, same re-run, never scored; #743's own record still says
+    // `unconfirmed`, so its check would refuse the attempt as well.
+    const vm = fakeVm();
+    const claude = actuatorClaude((n) =>
+      n === 1
+        ? {
+            connect: async () => ({
+              screenshot: async () => SHOT,
+              // The send never comes back: the actuator is stopped with it in flight.
+              execute: () => new Promise(() => {}),
+            }),
+            calls: [["screenshot"], ["press_key", { x: 0, y: 0, key: "ctrl+s" }]],
+            claim: "DONE",
+            abandonLast: true,
+          }
+        : healthy,
     );
-    expect(readActuatorRecord(join(r.out, "trials", k1))).toEqual({ state: "unconfirmed" });
-    // Decided by the record alone: only the re-run reached the fresh-session backstop.
-    expect(r.vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
+    const out = tmp();
+    const d = deps(vm, claude);
+    const r = await launchR1Live(r1Opts(one(), out), d);
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(r.result).toMatchObject({ status: "complete", ran: 1, faulted: 1, stopCode: null });
+    const attempts = deployAttempts(out, "fc-v1-001");
+    expect(attempts.map((a) => [a.key, a.outcome, a.harnessClass])).toEqual([
+      [k1, "harness-fault", "transport-error"],
+      [k2, "decided", null],
+    ]);
+    expect(attempts[0]?.faultMessage).toMatch(/^the actuator's record accounts for 1 call\(s\)/);
+    expect(readActuatorRecord(join(out, "trials", k1))).toEqual({ state: "unconfirmed" });
+    // Never captured, so never scored; only the re-run reached the fresh-session backstop.
+    expect(reads(vm, k1)).toBe(1);
+    expect(vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
+    expect(claude.replies.join("\n")).not.toContain("secret-path");
   });
 
   it("B1: a post-agent check that hangs is bounded and is the same fault", async () => {
