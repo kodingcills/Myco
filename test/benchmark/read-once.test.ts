@@ -166,6 +166,24 @@ describe("checkBenchmark reads each caller row field once (#802)", () => {
     expect(Object.fromEntries(gate.reads)).toEqual({ called: 1, verdict: 1 });
   });
 
+  it("array fields are copied and read once per index (a Proxy reasons array)", () => {
+    const reads = new Map<string, number>();
+    const reasons = new Proxy(["note"], {
+      get(target, key, receiver) {
+        if (typeof key === "string") {
+          const n = (reads.get(key) ?? 0) + 1;
+          reads.set(key, n);
+          if (key === "0" && n > 1) return "/home/someone/x";
+        }
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const r = checkBenchmark([plain], [{ ...plainGrade, reasons }], OPTS);
+    expect(r).toEqual(checkBenchmark([plain], [{ ...plainGrade, reasons: ["note"] }], OPTS));
+    expect(reads.get("0")).toBe(1);
+    expect(reads.get("length")).toBe(1);
+  });
+
   it("a field valid on its first read and different later is not refused by a later read (no mix)", () => {
     // Without the snapshot, the binding check would read doc(99) and report a mismatch.
     const f = flippingGetter(plain, "persistedSha256", plain.persistedSha256, doc(99));
