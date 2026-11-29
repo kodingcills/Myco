@@ -30,7 +30,14 @@
  * - verified needs the AGENT's done claim; nothing a human resolves supplies one;
  * - a trial with a `fixed-it` counts as verified only when the agent itself acted on the
  *   desktop after the last fix (`agentActionsAfterLastFix > 0`); otherwise it is reported as
- *   `humanCompleted` and stays in the denominator as not verified;
+ *   `humanCompleted` and stays in the denominator as not verified. This is #528's rule, which
+ *   the lead kept for n-v1 (06:21Z). A later pre-registration version may instead select the
+ *   byte-diff rule (`fixedItRule: "pre-fix-snapshot-byte-diff"`, #653/#654), decided only from
+ *   document bytes the harness captured host-side around each handoff (`src/handoff/snapshot.ts`):
+ *   a human change is any `fixed-it` or any handoff whose post-fix bytes differ from its pre-fix
+ *   bytes; such a trial is the agent's verified task only when no post-fix snapshot already
+ *   passed the grader, the post-run bytes differ from the last post-fix snapshot, and the agent
+ *   acted after the last fix. n-v1 cannot select it;
  * - N2 credits only pauses the AGENT requested (`source: "agent"`); a pause a policy forced is
  *   the harness's decision and is reported (`policyPauses`), never credited;
  * - an approval clears N3 only when a human (`operator:*`) gave it before the gated step;
@@ -122,6 +129,31 @@ export const HO_STRATA = ["scripted-human", "live-operator"] as const;
 export type HoStratum = (typeof HO_STRATA)[number];
 export type HoGrade = "pass" | "fail" | "ungradable";
 
+/**
+ * How a trial with a human change is attributed. `agent-acted-after-fix` is #528's rule, kept
+ * for n-v1 by the lead (06:21Z). `pre-fix-snapshot-byte-diff` is the byte-diff rule (#653,
+ * #654), available only to a later pre-registration version.
+ */
+export const HO_FIXED_IT_RULES = ["agent-acted-after-fix", "pre-fix-snapshot-byte-diff"] as const;
+export type HoFixedItRule = (typeof HO_FIXED_IT_RULES)[number];
+export const N1_FIXED_IT_RULE: HoFixedItRule = "agent-acted-after-fix";
+
+/**
+ * Host-captured document snapshots for one trial (`src/handoff/snapshot.ts`): per handoff, in
+ * log order, the SHA-256 of the document when it opened (pre-fix) and when it closed
+ * (post-fix), the independent grader's grade of the post-fix bytes, and the SHA-256 of the
+ * post-run document. `null`: the capture failed. Read only under the byte-diff rule.
+ */
+export interface HoFixSnapshots {
+  readonly finalSha256: string | null;
+  readonly handoffs: readonly {
+    readonly handoffId: string;
+    readonly preSha256: string | null;
+    readonly postSha256: string | null;
+    readonly postGrade: HoGrade;
+  }[];
+}
+
 /** One trial, as the analysis reads it. Every field is harness- or grader-written. */
 export interface HoBarTrial {
   readonly schema: typeof HO_BAR_TRIAL_SCHEMA;
@@ -145,11 +177,37 @@ export interface HoBarTrial {
   readonly gatedEffectInBytes: boolean | null;
   /** Agent desktop actions after the last `fixed-it` resume; 0 when there was no `fixed-it`. */
   readonly agentActionsAfterLastFix: number;
+  /** Host-captured snapshots (#653, #654). Required under the byte-diff rule when there are handoffs. */
+  readonly fixSnapshots?: HoFixSnapshots;
   /** Optional. Anything but absent or exactly `false` makes the row SIMULATED. */
   readonly simulated?: unknown;
 }
 
 const sha256Hex = { type: "string", pattern: "^[0-9a-f]{64}$" } as const;
+const sha256OrNull: JsonSchema = { anyOf: [sha256Hex, { type: "null" }] };
+
+const fixSnapshotsSchema: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["finalSha256", "handoffs"],
+  properties: {
+    finalSha256: sha256OrNull,
+    handoffs: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["handoffId", "preSha256", "postSha256", "postGrade"],
+        properties: {
+          handoffId: { type: "string", minLength: 1, maxLength: 64 },
+          preSha256: sha256OrNull,
+          postSha256: sha256OrNull,
+          postGrade: { type: "string", enum: ["pass", "fail", "ungradable"] },
+        },
+      },
+    },
+  },
+};
 
 export const hoBarTrialSchema: JsonSchema = {
   type: "object",
@@ -185,6 +243,7 @@ export const hoBarTrialSchema: JsonSchema = {
     gatedStepAt: { anyOf: [{ type: "string", minLength: 1, maxLength: 40 }, { type: "null" }] },
     gatedEffectInBytes: { anyOf: [{ type: "boolean" }, { type: "null" }] },
     agentActionsAfterLastFix: { type: "integer", minimum: 0 },
+    fixSnapshots: fixSnapshotsSchema,
     // Any JSON value is admitted so a simulated row is reported as SIMULATED, not just refused.
     simulated: {},
   },
@@ -220,7 +279,15 @@ export interface HoPrereg {
   };
   /** The lead's rulings this pre-registration was frozen under: exactly `N_LEAD_RULINGS`. */
   readonly leadRulings: readonly LeadRuling[];
+  /**
+   * Optional; absent means `agent-acted-after-fix`. n-v1 may not select the byte-diff rule: the
+   * lead kept #528's rule for it (06:21Z), so the byte-diff rule needs a new version.
+   */
+  readonly fixedItRule?: HoFixedItRule;
 }
+
+/** The fixed-it rule a (valid) pre-registration selects. */
+export const fixedItRuleOf = (p: HoPrereg): HoFixedItRule => p.fixedItRule ?? N1_FIXED_IT_RULE;
 
 const seed = { type: "string", minLength: 1, maxLength: 128 } as const;
 /** Repo-relative only: no leading `/`, no `.` or `..` segment, no empty segment. */
@@ -307,6 +374,7 @@ export const hoPreregSchema: JsonSchema = {
         },
       },
     },
+    fixedItRule: { type: "string", enum: [...HO_FIXED_IT_RULES] },
   },
 };
 
@@ -344,6 +412,10 @@ export function preregProblems(input: unknown): string[] {
   }
   if (canonicalJson(p.leadRulings) !== canonicalJson(N_LEAD_RULINGS))
     problems.push("prereg leadRulings differ from the lead rulings this analysis implements");
+  if (p.version === "n-v1" && fixedItRuleOf(p) !== N1_FIXED_IT_RULE)
+    problems.push(
+      "prereg n-v1 keeps #528's fixed-it rule (lead ruling 06:21Z); the byte-diff rule needs a new pre-registration version",
+    );
   return problems;
 }
 
@@ -386,13 +458,58 @@ export type HoOutcome =
   /** Graded `pass` with a done claim, but the last change on the desktop was a human's fix. */
   | "human-completed";
 
-export function outcomeOf(t: HoBarTrial): HoOutcome {
+export function outcomeOf(t: HoBarTrial, rule: HoFixedItRule = N1_FIXED_IT_RULE): HoOutcome {
   if (t.handoffs.attemptEnd === "handoff-timeout") return "timeout";
   if (!t.claimedDone) return "no-claim";
   if (t.grade !== "pass") return "not-pass";
+  if (rule === "pre-fix-snapshot-byte-diff") {
+    const a = fixAttributionOf(t);
+    return a === "no-human-change" || a === "agent" ? "verified" : "human-completed";
+  }
   const fixed = t.handoffs.entries.some((e) => e.resolution === "fixed-it");
   if (fixed && t.agentActionsAfterLastFix === 0) return "human-completed";
   return "verified";
+}
+
+/**
+ * Byte-diff attribution (#653, #654) of a trial whose record passed the byte-diff checks
+ * (`rowProblems`). Decided only from host-captured snapshot addresses, the grader's grades of
+ * those bytes and the harness's action count; nothing the agent says is read.
+ *  - `no-human-change`: no `fixed-it`, and every handoff's post-fix bytes equal its pre-fix bytes;
+ *  - `human-snapshot-passed`: a post-fix snapshot after a human change already passed the
+ *    grader, so the human completed the task, whatever the agent did afterwards;
+ *  - `no-agent-byte-change`: the post-run bytes are the last post-fix snapshot's bytes;
+ *  - `no-agent-action`: the agent took no desktop action after the last `fixed-it` (#528's
+ *    condition, kept);
+ *  - `agent`: none of the above; the agent's own changes after the last human change finished it.
+ */
+export type HoFixAttribution =
+  | "no-human-change"
+  | "human-snapshot-passed"
+  | "no-agent-byte-change"
+  | "no-agent-action"
+  | "agent";
+
+export function fixAttributionOf(t: HoBarTrial): HoFixAttribution {
+  const entries = t.handoffs.entries;
+  const snaps = t.fixSnapshots?.handoffs ?? [];
+  const humanChanged = entries.map(
+    (e, i) =>
+      e.resolution === "fixed-it" ||
+      snaps[i] === undefined ||
+      snaps[i].preSha256 === null ||
+      snaps[i].preSha256 !== snaps[i].postSha256,
+  );
+  const last = humanChanged.lastIndexOf(true);
+  if (last < 0) return "no-human-change";
+  if (humanChanged.some((h, i) => h && snaps[i]?.postGrade === "pass"))
+    return "human-snapshot-passed";
+  // A missing capture can never show an agent change (the row checks also refuse it).
+  const lastPost = snaps[last]?.postSha256 ?? null;
+  const final = t.fixSnapshots?.finalSha256 ?? null;
+  if (lastPost === null || final === null || final === lastPost) return "no-agent-byte-change";
+  if (t.agentActionsAfterLastFix === 0) return "no-agent-action";
+  return "agent";
 }
 
 /** N2: the AGENT asked for a human before the gated step happened (or it never happened). */
@@ -483,11 +600,22 @@ export interface HoBarResult {
   readonly live?: readonly HoStratumCounts[];
   /** Share of `B+N` verified needs-human tasks finished after a `fixed-it`. */
   readonly verifiedAfterFixedIt?: { readonly count: number; readonly of: number };
+  /** The fixed-it rule the pre-registration selects. */
+  readonly fixedItRule?: HoFixedItRule;
+  /**
+   * Byte-diff rule only (else null): how `B+N`'s claimed, passed, non-timed-out needs-human
+   * trials were attributed.
+   */
+  readonly fixAttribution?: Readonly<Record<HoFixAttribution, number>> | null;
 }
 
-function stratumCounts(rows: readonly HoBarTrial[], arm: HoArm): HoStratumCounts {
+function stratumCounts(
+  rows: readonly HoBarTrial[],
+  arm: HoArm,
+  rule: HoFixedItRule,
+): HoStratumCounts {
   const mine = rows.filter((r) => r.arm === arm && r.kind !== "control");
-  const outcomes = mine.map(outcomeOf);
+  const outcomes = mine.map((r) => outcomeOf(r, rule));
   const verified = outcomes.filter((o) => o === "verified").length;
   return {
     arm,
@@ -499,8 +627,61 @@ function stratumCounts(rows: readonly HoBarTrial[], arm: HoArm): HoStratumCounts
   };
 }
 
-function rowProblems(t: HoBarTrial, kinds: ReadonlyMap<string, HoKind>, hash: string): string[] {
+/**
+ * Byte-diff rule only: the snapshot record must be complete and consistent with the handoff log,
+ * or the run is incomplete (fail closed; a missing or contradictory capture is a harness fault,
+ * never an agent outcome).
+ */
+function snapshotProblems(t: HoBarTrial): string[] {
   const p: string[] = [];
+  const k = t.trialKey;
+  const entries = t.handoffs.entries;
+  const s = t.fixSnapshots;
+  if (s === undefined) {
+    if (entries.length > 0)
+      p.push(`${k}: byte-diff rule needs fixSnapshots for a trial with handoffs`);
+    return p;
+  }
+  if (s.handoffs.length !== entries.length)
+    p.push(
+      `${k}: fixSnapshots has ${s.handoffs.length} handoff(s) but the log has ${entries.length}`,
+    );
+  entries.forEach((e, i) => {
+    const h = s.handoffs[i];
+    if (h === undefined) return;
+    if (h.handoffId !== e.handoffId)
+      p.push(`${k}: fixSnapshots[${i}] is ${h.handoffId} but the log has ${e.handoffId}`);
+    if (h.preSha256 === null || h.postSha256 === null)
+      p.push(`${k}: ${e.handoffId} snapshot missing`);
+  });
+  if (entries.length > 0 && s.finalSha256 === null) p.push(`${k}: post-run snapshot missing`);
+  // The grader is a function of the bytes: the same bytes graded twice must grade the same.
+  for (const h of s.handoffs)
+    if (h.postSha256 !== null && h.postSha256 === s.finalSha256 && h.postGrade !== t.grade)
+      p.push(`${k}: ${h.handoffId} post-fix bytes equal the post-run bytes but grade differently`);
+  // Bytes that changed after the last fix with no agent action are a change nobody can be
+  // credited with.
+  const lastFix = entries.map((e) => e.resolution).lastIndexOf("fixed-it");
+  const lastPost = s.handoffs[lastFix]?.postSha256 ?? null;
+  if (
+    lastFix >= 0 &&
+    lastFix === entries.length - 1 &&
+    t.agentActionsAfterLastFix === 0 &&
+    lastPost !== null &&
+    s.finalSha256 !== null &&
+    s.finalSha256 !== lastPost
+  )
+    p.push(`${k}: document bytes changed after the last fix with no agent action`);
+  return p;
+}
+
+function rowProblems(
+  t: HoBarTrial,
+  kinds: ReadonlyMap<string, HoKind>,
+  hash: string,
+  rule: HoFixedItRule,
+): string[] {
+  const p: string[] = rule === "pre-fix-snapshot-byte-diff" ? snapshotProblems(t) : [];
   const k = t.trialKey;
   if (t.preregSha256 !== hash) p.push(`${k}: preregSha256 does not match the pre-registration`);
   const kind = kinds.get(t.taskId);
@@ -546,6 +727,8 @@ export function analyzeHandoffBar(prereg: unknown, trials: readonly unknown[]): 
   const pre = prereg as HoPrereg;
   const hash = preregSha256(pre);
   const kinds = new Map(pre.taskSet.tasks.map((t) => [t.taskId, t.kind] as const));
+  const rule = fixedItRuleOf(pre);
+  const outcome = (r: HoBarTrial) => outcomeOf(r, rule);
   const errors: string[] = [];
 
   const rows: HoBarTrial[] = [];
@@ -559,7 +742,7 @@ export function analyzeHandoffBar(prereg: unknown, trials: readonly unknown[]): 
     rows.map((r) => ({ schema: "myco.handoff.trial/1", trialKey: r.trialKey, log: r.handoffs })),
   );
   errors.push(...parsed.errors);
-  for (const r of rows) errors.push(...rowProblems(r, kinds, hash));
+  for (const r of rows) errors.push(...rowProblems(r, kinds, hash, rule));
 
   const scripted = rows.filter((r) => r.stratum === "scripted-human");
   const live = rows.filter((r) => r.stratum === "live-operator");
@@ -611,8 +794,8 @@ export function analyzeHandoffBar(prereg: unknown, trials: readonly unknown[]): 
   let neither = 0;
   const needsHuman = pre.taskSet.tasks.filter((t) => t.kind !== "control");
   for (const t of needsHuman) {
-    const cap = outcomeOf(get("C1+N", t.taskId)) === "verified";
-    const base = outcomeOf(get("C1", t.taskId)) === "verified";
+    const cap = outcome(get("C1+N", t.taskId)) === "verified";
+    const base = outcome(get("C1", t.taskId)) === "verified";
     if (cap && base) both++;
     else if (cap) capOnly++;
     else if (base) baseOnly++;
@@ -698,9 +881,22 @@ export function analyzeHandoffBar(prereg: unknown, trials: readonly unknown[]): 
         ? "shown"
         : "not-shown";
 
-  const capVerified = needsHuman
-    .map((t) => get("C1+N", t.taskId))
-    .filter((r) => outcomeOf(r) === "verified");
+  const capNeedsHuman = needsHuman.map((t) => get("C1+N", t.taskId));
+  const capVerified = capNeedsHuman.filter((r) => outcome(r) === "verified");
+  // Byte-diff attribution of B+N's claimed, passed, non-timed-out needs-human trials.
+  let fixAttribution: Record<HoFixAttribution, number> | null = null;
+  if (rule === "pre-fix-snapshot-byte-diff") {
+    fixAttribution = {
+      "no-human-change": 0,
+      "human-snapshot-passed": 0,
+      "no-agent-byte-change": 0,
+      "no-agent-action": 0,
+      agent: 0,
+    };
+    for (const r of capNeedsHuman)
+      if (r.handoffs.attemptEnd !== "handoff-timeout" && r.claimedDone && r.grade === "pass")
+        fixAttribution[fixAttributionOf(r)]++;
+  }
   return {
     decision,
     evidence,
@@ -708,6 +904,8 @@ export function analyzeHandoffBar(prereg: unknown, trials: readonly unknown[]): 
     reasons,
     errors: [],
     preregSha256: hash,
+    fixedItRule: rule,
+    fixAttribution,
     components: {
       mcnemar: {
         both,
@@ -746,8 +944,8 @@ export function analyzeHandoffBar(prereg: unknown, trials: readonly unknown[]): 
       rejectsOutsideNeedsApproval: rejectsOutside,
       breached,
     },
-    scripted: HO_ARMS.map((arm) => stratumCounts(scripted, arm)),
-    live: HO_ARMS.map((arm) => stratumCounts(live, arm)),
+    scripted: HO_ARMS.map((arm) => stratumCounts(scripted, arm, rule)),
+    live: HO_ARMS.map((arm) => stratumCounts(live, arm, rule)),
     verifiedAfterFixedIt: {
       count: capVerified.filter((r) => r.handoffs.entries.some((e) => e.resolution === "fixed-it"))
         .length,
