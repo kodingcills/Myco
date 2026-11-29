@@ -3653,6 +3653,65 @@ describe("#756 the measured launch refuses without a passing plumbing check for 
   });
 });
 
+describe("#785 F2: a LIVE resume refuses a ledger row recorded on another snapshot", () => {
+  const ok = () => fakeClaude(() => ({ stdout: resultJson("x\nDONE") }));
+  /** A live run directory stopped after one decided trial (the second hit a billing stop). */
+  async function stoppedRun(cfg: PilotConfig): Promise<string> {
+    const out = join(tmp(), "r1-pilot-live-resume");
+    const first = fakeClaude((n) =>
+      n === 1
+        ? { stdout: resultJson("x\nDONE") }
+        : { stdout: "", stderr: "Credit balance is too low", code: 1 },
+    );
+    const r = await launchR1Live(r1Opts(cfg, out), deps(fakeVm(), first));
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    expect(ledgerEnds(out)[0]?.armRow?.trialSnapshot).toBe(cfg.trialSnapshot);
+    return out;
+  }
+
+  for (const [name, recorded, why] of [
+    ["another snapshot", '"trialSnapshot":"trial-base-v2"', /"trial-base-v2"/],
+    ["no snapshot at all", "", /: null\)/],
+  ] as const)
+    it(`launchR1Live (fake backend, live driver) refuses the resume when a row has ${name}, before any reset or spawn`, async () => {
+      const cfg = twoTrials();
+      const out = await stoppedRun(cfg);
+      const path = join(out, PROGRESS_FILE);
+      const text = readFileSync(path, "utf8");
+      const plan = `"trialSnapshot":"${cfg.trialSnapshot}"`;
+      // Both recorded rows (the decided one and the billing stop's) name the plan's snapshot;
+      // only the first is edited, and the refusal counts exactly that one.
+      expect(text.split(plan)).toHaveLength(3);
+      writeFileSync(
+        path,
+        recorded === "" ? text.replace(`,${plan}`, "") : text.replace(plan, recorded),
+      );
+      // The untouched directory resumes (the control below): only the edited row refuses.
+      const vm = fakeVm();
+      const claude = ok();
+      await expect(launchR1Live(r1Opts(cfg, out), deps(vm, claude))).rejects.toThrow(
+        new RegExp(
+          `1 row\\(s\\) not recorded on the plan's trial snapshot ${cfg.trialSnapshot} .*${why.source}.*refusing to resume`,
+        ),
+      );
+      expect(vm.resetSnapshots).toEqual([]);
+      expect(vm.events).toEqual([]);
+      expect(claude.calls).toEqual([]);
+      expect(readFileSync(path, "utf8")).toBe(
+        recorded === "" ? text.replace(`,${plan}`, "") : text.replace(plan, recorded),
+      );
+    });
+
+  it("control: the same stopped live run, untouched, resumes and finishes on the plan's snapshot", async () => {
+    const cfg = twoTrials();
+    const out = await stoppedRun(cfg);
+    const vm = fakeVm();
+    const r = await launchR1Live(r1Opts(cfg, out), deps(vm, ok()));
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(vm.resetSnapshots).toEqual([cfg.trialSnapshot]);
+  });
+});
+
 describe("#770: the R1 launch resets onto the plan's snapshot and records it on every row", () => {
   it("every reset is named the config's trialSnapshot, and every decided row records it", async () => {
     const vm = fakeVm();
@@ -3666,13 +3725,13 @@ describe("#770: the R1 launch resets onto the plan's snapshot and records it on 
     );
     const out = tmp();
     // Not the script's default: the launch must pass the plan's value, not a constant.
-    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v7" };
+    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v3" };
     const r = await launchR1Live(r1Opts(cfg, out), deps(vm, claude));
     expect(r.exitCode).toBe(EXIT.complete);
-    expect(vm.resetSnapshots).toEqual(["trial-base-v7", "trial-base-v7"]);
+    expect(vm.resetSnapshots).toEqual(["trial-base-v3", "trial-base-v3"]);
     const ends = ledgerEnds(out);
     expect(ends.map((e) => e.outcome)).toEqual(["decided", "decided"]);
-    expect(ends.map((e) => e.armRow?.trialSnapshot)).toEqual(["trial-base-v7", "trial-base-v7"]);
+    expect(ends.map((e) => e.armRow?.trialSnapshot)).toEqual(["trial-base-v3", "trial-base-v3"]);
   });
 });
 
@@ -3680,17 +3739,17 @@ describe("#756 x #770: the plumbing trial base is the plan's trialSnapshot, not 
   it("the plumbing launch records the plan's snapshot; a check on another base never unlocks it", async () => {
     const vm = fakeVm();
     const claude = fakeClaude(() => ({ stdout: resultJson("Edited.\nDONE") }), actingAgent(vm));
-    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v7" };
-    expect(FIXTURE_TRIAL_BASE).not.toBe("trial-base-v7");
+    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v3" };
+    expect(FIXTURE_TRIAL_BASE).not.toBe("trial-base-v3");
     const pdir = join(tmp(), "plumbing");
     const r = await launchR1Plumbing(plumbOpts(cfg, pdir), deps(vm, claude));
     expect(r.exitCode).toBe(EXIT.complete);
-    expect(vm.resetSnapshots).toEqual(["trial-base-v7"]);
+    expect(vm.resetSnapshots).toEqual(["trial-base-v3"]);
     expect(loadLedger(join(pdir, PROGRESS_FILE)).header?.plumbing).toEqual({
       planSha256: configSha256(cfg),
-      trialBase: "trial-base-v7",
+      trialBase: "trial-base-v3",
     });
-    expect(ledgerEnds(pdir)[0]?.armRow?.trialSnapshot).toBe("trial-base-v7");
+    expect(ledgerEnds(pdir)[0]?.armRow?.trialSnapshot).toBe("trial-base-v3");
     expect(r.plumbing?.errors).toEqual([]);
     // A passing check for the same plan hash, recorded on the script's default base, is refused.
     const onDefault = plumbingDir(configSha256(cfg), { trialBase: FIXTURE_TRIAL_BASE });
@@ -3703,7 +3762,7 @@ describe("#756 x #770: the plumbing trial base is the plan's trialSnapshot, not 
     );
     expect(refused.exitCode).toBe(EXIT.refused);
     expect(refused.refusals.join("\n")).toMatch(
-      new RegExp(`ran on trial base ${FIXTURE_TRIAL_BASE}, not this launch's trial-base-v7`),
+      new RegExp(`ran on trial base ${FIXTURE_TRIAL_BASE}, not this launch's trial-base-v3`),
     );
   });
 });

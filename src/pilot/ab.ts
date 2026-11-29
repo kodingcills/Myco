@@ -54,7 +54,11 @@ import {
 } from "node:fs";
 import { loadavg } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { type BenchmarkArmRow, checkBenchmark } from "../benchmark/check.ts";
+import {
+  type BenchmarkArmRow,
+  checkBenchmark,
+  trialSnapshotRowsError,
+} from "../benchmark/check.ts";
 import { grade } from "../benchmark/grade/grade.ts";
 import { type BenchmarkGradeRow, gradeRow } from "../benchmark/grade/row.ts";
 import type { BenchmarkTask } from "../benchmark/taskset.ts";
@@ -1613,6 +1617,17 @@ export function checkAbPack(
     const unlabelled = rows.filter((r) => canonicalJson(r.experiment ?? null) !== want).length;
     if (rows.length === 0) errors.push(`${arm}: no arm rows`);
     if (unlabelled > 0) errors.push(`${arm}: ${unlabelled} row(s) without the experiment label`);
+    // #785 F4: every row recorded exactly the arm config's trial snapshot (none, or another
+    // base, is refused), simulated or live: the runner writes it on every row.
+    const armCfg = arm === "on" ? on : off;
+    if (armCfg !== null) {
+      if (typeof armCfg.trialSnapshot !== "string")
+        errors.push(`${arm}: run-config.json records no trialSnapshot`);
+      else {
+        const offPlan = trialSnapshotRowsError(rows, armCfg.trialSnapshot);
+        if (offPlan !== null) errors.push(`${arm}: ${offPlan}`);
+      }
+    }
     // A live pack (anything not marked simulated): every row a recorded cold boot.
     if (m.simulated !== true)
       errors.push(
@@ -1725,7 +1740,13 @@ export function analyzeAbPack(packDir: string, repoRoot: string, stage0Pack?: st
 export function evidenceRefusals(packDir: string, arm: AbArm): readonly string[] {
   const rows = readJsonl(join(packDir, arm, "arm.jsonl"));
   const grades = readJsonl(join(packDir, arm, GRADES_FILE));
+  // #785 F4: the rows are checked against the arm config's snapshot (the pack's run-config).
+  const cfgPath = join(packDir, arm, "run-config.json");
+  const snapshot = existsSync(cfgPath)
+    ? (JSON.parse(readFileSync(cfgPath, "utf8")) as { trialSnapshot?: unknown }).trialSnapshot
+    : undefined;
   return checkBenchmark(rows, grades, {
+    ...(typeof snapshot === "string" ? { trialSnapshot: snapshot } : {}),
     expectTrials: { "myco-gate": rows.length },
     expectUnregistrable: {
       "myco-gate": (rows as BenchmarkArmRow[]).filter((r) => r.gate?.unregistrable === true).length,

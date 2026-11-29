@@ -299,7 +299,11 @@ export function checkCorrectionsAb(
     // The shared ledger check per arm: schema, the grade join, hashes, the split, and in
     // Stage 1 the exact fc-v1 binding (not run with `evidence`: it would refuse every
     // corrections-ON row, by its R1 rule).
+    // #785 F4: a run config that records the plan's trial snapshot (the pilot runner's arm
+    // configs do) binds every row of its arm to it.
+    const snap = input.runConfigs[side].trialSnapshot;
     const shared = checkBenchmark(input[side].arm, input[side].grades, {
+      ...(snap === undefined ? {} : { trialSnapshot: typeof snap === "string" ? snap : "" }),
       expectTrials: { "myco-gate": wantPairs },
       expectUnregistrable: { "myco-gate": unreg },
       bindTaskSet: opts.stage === 1,

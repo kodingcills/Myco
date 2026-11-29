@@ -932,6 +932,51 @@ describe("check-pack refuses each tampered pack (survivors M4, M6, M8, M9; N4)",
         );
       }),
     ).toMatch(/on: analysis-config\.json is not derived from run-config\.json/);
+    // #785 F4: every row recorded exactly its arm config's trial snapshot.
+    const plan = String(
+      JSON.parse(readFileSync(join(good, "off", "run-config.json"), "utf8")).trialSnapshot,
+    );
+    expect(jsonl(join(good, "off", "arm.jsonl")).every((r) => r.trialSnapshot === plan)).toBe(true);
+    const editFirstRow = (
+      p: string,
+      edit: (r: Record<string, unknown>) => Record<string, unknown>,
+    ) => {
+      const rows = jsonl(join(p, "off", "arm.jsonl"));
+      writeFileSync(
+        join(p, "off", "arm.jsonl"),
+        [edit(rows[0] as Record<string, unknown>), ...rows.slice(1)]
+          .map((r) => `${JSON.stringify(r)}\n`)
+          .join(""),
+      );
+    };
+    expect(
+      variant("snapother", (p) =>
+        editFirstRow(p, (r) => ({ ...r, trialSnapshot: "trial-base-v2" })),
+      ),
+    ).toMatch(
+      new RegExp(
+        `off: 1 row\\(s\\) not recorded on the arm config's trial snapshot ${plan} \\(.*: "trial-base-v2"\\)`,
+      ),
+    );
+    expect(variant("snapnone", (p) => editFirstRow(p, ({ trialSnapshot: _s, ...r }) => r))).toMatch(
+      new RegExp(
+        `off: 1 row\\(s\\) not recorded on the arm config's trial snapshot ${plan} \\(.*: null\\)`,
+      ),
+    );
+    // A run config without the field cannot bind its rows: refused, never skipped. (It also
+    // no longer hashes to the recorded config, a separate error.)
+    expect(
+      variant("cfgnosnap", (p) => {
+        const f = join(p, "on", "run-config.json");
+        const { trialSnapshot: _s, ...cfg } = JSON.parse(readFileSync(f, "utf8"));
+        writeFileSync(f, JSON.stringify(cfg));
+      }),
+    ).toMatch(/on: run-config\.json records no trialSnapshot/);
+    // The evidence check of the pack's arm reads the run config's snapshot: the rows bind, so
+    // the only refusal left is the experiment label (no "no arm config" refusal).
+    const ev = evidenceRefusals(good, "off").join("; ");
+    expect(ev).toMatch(/experiment-only/);
+    expect(ev).not.toMatch(/trialSnapshot|trial snapshot/);
     // The row marker is #547's shape: the stage, the arm and the stage's seed.
     expect(jsonl(join(good, "off", "arm.jsonl"))[0]?.experiment).toEqual({
       id: "corrections-ab",

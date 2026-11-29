@@ -787,6 +787,28 @@ export function runReset(o: {
   });
 }
 
+/**
+ * The real backend's `reset` (#785 F1): `runReset` with the snapshot the caller named (the
+ * plan's `trialSnapshot`, `VmTrialStep`), never a default. `realVmBackend` uses exactly this
+ * closure, and `realVmBackend` itself refuses to be built under a test runner, so this is
+ * exported for a test to drive through a fake `spawn` and assert the snapshot reaches the
+ * reset's argv.
+ */
+export function realReset(
+  opts: Pick<RealVmBackendOptions, "repoRoot" | "inheritLockFd">,
+  spawn: SpawnFn,
+  env: NodeJS.ProcessEnv = process.env,
+): VmBackend["reset"] {
+  return (snapshot) =>
+    runReset({
+      repoRoot: opts.repoRoot,
+      snapshot,
+      spawn,
+      inheritLockFd: opts.inheritLockFd,
+      env,
+    });
+}
+
 export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
   // A test must never reach the VM (brief: fakes only). Refused, not skipped.
   if (process.env.VITEST !== undefined)
@@ -803,14 +825,7 @@ export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
         ...(opts.deployTimeoutMs === undefined ? {} : { timeoutMs: opts.deployTimeoutMs }),
       });
     },
-    reset: (snapshot) =>
-      runReset({
-        repoRoot: opts.repoRoot,
-        snapshot,
-        spawn,
-        inheritLockFd: opts.inheritLockFd,
-        env: process.env,
-      }),
+    reset: realReset(opts, spawn),
     probeHcu: (log) => realHcuProbe(spawn, homedir(), log),
     confirmHcu: (log) => realHcuConfirm(spawn, homedir(), log),
     async open() {
