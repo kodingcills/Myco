@@ -14,11 +14,17 @@
  * check by leaving the manifest out). `--all` with no pack at all prints an empty list and
  * passes: the scorecard check, not this gate, fails a row that cites no evidence.
  *
+ * An R pack must also have its digest manifest, `<DIR>/pack-digests/<pack>.sha256`, pinning
+ * every file of the pack and its attempt anchor in canonical `sha256sum` form (#814; written by
+ * `scripts/m2-pack-digests.ts write`). It is checked with the benchmark site's own check
+ * (`src/m2/pack-digests.ts` `packDigestErrors`), so this check and the site agree. `--all` also
+ * refuses a manifest with no pack and any stray file in `pack-digests/`.
+ *
  * Prints JSON. Exit 1 when any pack fails a schema, ledger or process check; 2 on usage.
  */
 import { spawnSync } from "node:child_process";
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, join, relative, resolve } from "node:path";
 import { HARNESS_CLASSES } from "../schemas/m2-evidence.ts";
 import { AB_PACK_SCHEMA, checkAbPack, readAbPack } from "../src/m2/ab-pack.ts";
 import { AB_ALPHA, AB_EVIDENCE_USE, AB_STAGES } from "../src/m2/corrections-ab.ts";
@@ -33,6 +39,7 @@ import {
   readPack,
   SIGN_TEST_UNDERPOWERED,
 } from "../src/m2/evidence.ts";
+import { DIGESTS_DIR, packDigestErrors } from "../src/m2/pack-digests.ts";
 import { packProvenanceErrors } from "../src/m2/provenance.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -60,6 +67,8 @@ if (args[0] === "--constants") {
 }
 
 let dirs: string[] = [];
+/** The packs root `--all` read, where stray digest manifests are looked for. */
+let strayRoot: string | null = null;
 if (args[0] === "--all") {
   let root = join(ROOT, "docs/research/experiments");
   if (args[1] === "--root" && args[2] !== undefined) root = resolve(args[2]);
@@ -67,6 +76,7 @@ if (args[0] === "--all") {
     process.stderr.write("usage: m2-evidence-check.ts --all [--root DIR]\n");
     process.exit(2);
   }
+  strayRoot = root;
   dirs = readdirSync(root)
     .filter((e) => e.startsWith("m2-") && statSync(join(root, e)).isDirectory())
     .sort()
@@ -123,14 +133,37 @@ const packs = dirs.map((dir) => {
   const result = checkPack(input);
   // Provenance (src/m2/provenance.ts): simulated rows are never evidence, whatever R1 says.
   const provenance = packProvenanceErrors(dir, input.arm).map((e) => `provenance: ${e}`);
+  // The digest manifest (#814): the site's own check, so this check and the site agree.
+  const digests = packDigestErrors(dir).map((e) => `digests: ${e}`);
+  const extra = [...provenance, ...digests];
   return {
     pack: relative(ROOT, dir) || ".",
     result:
-      provenance.length === 0
-        ? result
-        : { ...result, ok: false, errors: [...result.errors, ...provenance] },
+      extra.length === 0 ? result : { ...result, ok: false, errors: [...result.errors, ...extra] },
   };
 });
+// `--all`: a digest manifest with no pack, or a stray file in pack-digests/, as the site
+// refuses it (#814).
+if (strayRoot !== null) {
+  const digestsDir = join(strayRoot, DIGESTS_DIR);
+  const packNames = new Set(dirs.map((d) => basename(d)));
+  const stray = existsSync(digestsDir)
+    ? readdirSync(digestsDir)
+        .sort()
+        .filter((f) => !(f.endsWith(".sha256") && packNames.has(f.slice(0, -".sha256".length))))
+    : [];
+  if (stray.length > 0)
+    packs.push({
+      pack: relative(ROOT, digestsDir) || ".",
+      result: {
+        ok: false,
+        errors: stray.map(
+          (f) =>
+            `${DIGESTS_DIR}/${f}: ${DIGESTS_DIR}/ holds only one <pack>.sha256 per m2-* pack (a manifest with no pack, or a stray file)`,
+        ),
+      } as unknown as (typeof packs)[number]["result"],
+    });
+}
 process.stdout.write(`${JSON.stringify({ packs }, null, 2)}\n`);
 for (const p of packs)
   for (const e of p.result.errors) process.stderr.write(`ERROR ${p.pack}: ${e}\n`);
