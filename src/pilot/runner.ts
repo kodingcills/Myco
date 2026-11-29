@@ -161,6 +161,22 @@ export function rowClaim(rep: AgentReport): {
 }
 
 /**
+ * #572 N4: a live run must not rest on the driver's own `simulated` flag alone. The live
+ * transport (`claudeDriver`, wrapped by `liveVmDriver`) always reports the actuator's state
+ * and the transcript's tool calls, after checking that the two agree (`checkActuatorAccount`),
+ * and `rowClaim` applies the loop policy only when they are present. A report on a live run
+ * without them came from a driver that calls itself live but is not the live transport, and
+ * its claim would skip the loop policy. The runner treats that as a harness bug: the run
+ * stops before the row is written, and a resume closes the open attempt as a crash. It is
+ * never an agent outcome and never a row. Null when the report has both.
+ */
+export function liveReportProblem(rep: AgentReport): "no-actuator-state" | "no-tool-calls" | null {
+  if (rep.actuator === undefined) return "no-actuator-state";
+  if (rep.toolCalls === undefined) return "no-tool-calls";
+  return null;
+}
+
+/**
  * One attempt's transport. `runAgent` resolves only after the agent process and its servers
  * exited, or throws `HarnessFault`. `gate` is null for an unregistrable task.
  */
@@ -677,6 +693,16 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         plannerModelId: opts.plannerModelId,
         outputCeiling: null,
       };
+      /** The report a decided row is built from; on a live run, only the live transport's (#572 N4). */
+      const decidedReport = (): AgentReport => {
+        const rep = inner.report();
+        const problem = simulated ? null : liveReportProblem(rep);
+        if (problem !== null)
+          throw new Error(
+            `${trialKey}: a live run's agent report is not the live transport's (${problem}); no row is written`,
+          );
+        return rep;
+      };
       const persistedOf = () => {
         const c = captured as CaptureInput | null;
         const bytes = c?.["persisted/doc.csv"];
@@ -688,7 +714,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         if (!reg.ok) {
           await transport.runAgent(plan, null);
           await transport.captureAfterStop();
-          const rep = inner.report();
+          const rep = decidedReport();
           const cost = estimateCost(config.model, rep.usage);
           armRow = label(
             gatedArmRow(
@@ -729,7 +755,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
               join(trialDir, GATE_CHECK_FILE),
               `${JSON.stringify(gateCheckRecord(outcome.result), null, 2)}\n`,
             );
-          const rep = inner.report();
+          const rep = decidedReport();
           const cost = estimateCost(config.model, rep.usage);
           armRow = label(
             gatedArmRow(
