@@ -97,11 +97,25 @@ describe("an over-budget request refuses with CLIP_BUDGET and writes nothing (RS
       ok: false,
       code: "CLIP_BUDGET",
     });
+    // Refused before any frame is read: the render work is bounded up front.
+    let reads = 0;
+    const counted = (input: ReturnType<typeof previewInput>) => ({
+      ...input,
+      frame: (i: number) => {
+        reads += 1;
+        return input.frame(i);
+      },
+    });
+    expect(exportMockPreview(counted(previewInput(rec, 0, 125)))).toEqual({
+      ok: false,
+      code: "CLIP_BUDGET",
+    });
     for (const width of [CLIP_BUDGET.maxWidth + 1, CLIP_BUDGET.minWidth - 1, 720.5])
-      expect(exportMockPreview({ ...previewInput(rec, 0, 1), width })).toEqual({
+      expect(exportMockPreview({ ...counted(previewInput(rec, 0, 1)), width })).toEqual({
         ok: false,
         code: "CLIP_BUDGET",
       });
+    expect(reads).toBe(0);
     expect(exportMockPreview({ ...previewInput(rec, 0, 1), width: 960 }).ok).toBe(true);
     // Through the CLI: refused with the code, and the output directory stays empty.
     const outDir = tempDir("myco-clip-budget-out-");
