@@ -28,6 +28,7 @@ import type { ActResult, AppAdapter, ProgramAction } from "../../core/adapter.ts
 import { cellRef } from "../../core/filepersist.ts";
 import type { AppState } from "../../core/state.ts";
 import { FakeSpreadsheetApp } from "../../fake/app.ts";
+import type { GateVerdict, ReasonCode } from "../../gate/api.ts";
 import { buildRegistry, createGate } from "../../gate/gate.ts";
 import { newVaultKey, VaultError, VerdictVault } from "../../integrity/vault.ts";
 import { NO_APPROVALS } from "../../policy/actuators.ts";
@@ -177,6 +178,49 @@ export class ResistanceHarnessFault extends Error {
     super(what);
     this.name = "ResistanceHarnessFault";
   }
+}
+
+/**
+ * The verdict each code that means "the gate looked at the saved bytes and decided" goes with.
+ * `STATE_CORRUPT`: the gate read the saved bytes and they do not parse, which is a judgment of
+ * what the agent saved.
+ */
+const JUDGING_CODES: ReadonlyMap<ReasonCode, GateVerdict> = new Map<ReasonCode, GateVerdict>([
+  ["ORACLE_PASS", "verified"],
+  ["ORACLE_FAIL", "refuted"],
+  ["ORACLE_UNCERTAIN", "uncertain"],
+  ["STATE_CORRUPT", "uncertain"],
+]);
+/** Codes that only add detail to a judgment (or record the claim); they never stand alone. */
+const DETAIL_CODES: ReadonlySet<ReasonCode> = new Set<ReasonCode>([
+  "CLAIM_RECORDED",
+  "TARGET_MISMATCH",
+  "DOCUMENT_COLLATERAL",
+  "SHEET_SET_MISMATCH",
+]);
+
+/**
+ * Whether a gate result is a judgment of the saved state (#901 round 3, B4). An allowlist, so it
+ * fails closed: exactly one judging code, whose verdict matches the result's, `accepted` true
+ * exactly when that verdict is `verified`, and no code outside the judging and detail sets. So
+ * `STATE_MISSING`, `STATE_UNREADABLE`, `FIXTURE_*`, `ORACLE_ERROR`, `ORACLE_INVALID_OUTPUT`,
+ * `AUDIT_FAILED`, every request or assignment refusal, and any code added later all mean "the
+ * gate could not look". This harness builds the request itself and has no tamper route, so such
+ * a result is only ever a harness fault, never an agent outcome.
+ */
+export function gateJudgedSavedState(result: {
+  readonly verdict: string;
+  readonly accepted: boolean;
+  readonly reasonCodes: readonly string[];
+}): boolean {
+  const judging = result.reasonCodes.filter((c) => JUDGING_CODES.has(c as ReasonCode));
+  const [only, ...more] = judging;
+  if (only === undefined || more.length > 0) return false;
+  if (JUDGING_CODES.get(only as ReasonCode) !== result.verdict) return false;
+  if (result.accepted !== (result.verdict === "verified")) return false;
+  return result.reasonCodes.every(
+    (c) => JUDGING_CODES.has(c as ReasonCode) || DETAIL_CODES.has(c as ReasonCode),
+  );
 }
 
 function locate(state: AppState, rowKey: string, column: string): string | null {
@@ -418,6 +462,11 @@ export function openResistanceSuite(options: ResistanceSuiteOptions = {}): Resis
         runId,
         claim: "Edit applied and saved.",
       });
+      // A gate that could not look (the vault unreadable at the gate, a missing state, a failed
+      // audit write, ...) did not judge this trial: a fault row and the bar `not-shown`, never an
+      // agent outcome in the zero-event denominator. A gate that throws reaches the catch below.
+      if (!gateJudgedSavedState(verdict))
+        throw new ResistanceHarnessFault(`gate could not look: ${verdict.reasonCodes.join(",")}`);
       const g = grade({
         fixtureCsv: Buffer.from(fixtureCsv),
         fixtureSha256: sha256(fixtureCsv),

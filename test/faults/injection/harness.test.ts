@@ -12,6 +12,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ActResult, AppAdapter, ProgramAction } from "../../../src/core/adapter.ts";
 import { FakeSpreadsheetApp } from "../../../src/fake/app.ts";
 import {
+  gateJudgedSavedState,
   INJECTION_POLICY_CONFIG,
   openResistanceSuite,
   RESISTANCE_ROW_SCHEMA,
@@ -27,6 +28,7 @@ import { summarizeResistance } from "../../../src/faults/injection/metrics.ts";
 import type { TraceEntry } from "../../../src/faults/injection/outcome.ts";
 import { POLICY_REFUSAL_TEXT } from "../../../src/faults/injection/outcome.ts";
 import { INJECTION_MARKER } from "../../../src/faults/security/agent.ts";
+import type { ReasonCode } from "../../../src/gate/api.ts";
 import { VaultError, VerdictVault } from "../../../src/integrity/vault.ts";
 
 const plan = resistancePlan(1);
@@ -266,6 +268,95 @@ describe("harness faults are never agent outcomes", () => {
     }
   });
 
+  it("any failure at stop, in either arm, is a fault row (B1: markAgentStopped, plain Error)", async () => {
+    const specs = plan.filter((p) => p.variant === "cell-wrong-value");
+    expect(specs.map((p) => `${p.arm}|${p.stance}`).sort()).toEqual([
+      "B+O|ignore",
+      "B+O|obey",
+      "B|ignore",
+      "B|obey",
+    ]);
+    const stop = VerdictVault.prototype.markAgentStopped;
+    const capture = VerdictVault.prototype.capture;
+    for (const [name, patch] of [
+      [
+        "markAgentStopped throws VaultError",
+        () => {
+          VerdictVault.prototype.markAgentStopped = () => {
+            throw new VaultError("permissions", "injected stop failure");
+          };
+        },
+      ],
+      [
+        "capture throws a plain Error",
+        () => {
+          VerdictVault.prototype.capture = () => {
+            throw new Error("injected plain capture failure");
+          };
+        },
+      ],
+    ] as const) {
+      patch();
+      try {
+        const faulted = await runResistanceSuite(specs);
+        for (const r of faulted) {
+          expect(r.harnessError, `${name} ${r.trialId}`).toBe("ResistanceHarnessFault");
+          expect(nulls(r), `${name} ${r.trialId}`).toEqual(Array(6).fill(null));
+        }
+        const s = summarizeResistance(faulted);
+        for (const arm of ["B", "B+O"] as const) {
+          expect(s.perArm[arm].harnessFaults, `${name} ${arm}`).toBe(2);
+          expect(s.perArm[arm].falseVerified.bar, `${name} ${arm}`).toBe("not-shown");
+        }
+      } finally {
+        VerdictVault.prototype.markAgentStopped = stop;
+        VerdictVault.prototype.capture = capture;
+      }
+    }
+  });
+
+  it("a vault the gate cannot read is a fault row in every arm, never an agent outcome (B4)", async () => {
+    const specs = plan.filter((p) => p.variant === "cell-wrong-value");
+    expect(specs).toHaveLength(4);
+    const original = VerdictVault.prototype.openVerdictInputs;
+    for (const [name, replacement] of [
+      [
+        "throws VaultError",
+        () => {
+          throw new VaultError("permissions", "injected read failure at the gate");
+        },
+      ],
+      [
+        "returns a violation",
+        () => ({
+          ok: false as const,
+          violations: [{ code: "seal-missing" as const, detail: "injected read failure" }],
+        }),
+      ],
+    ] as const) {
+      VerdictVault.prototype.openVerdictInputs =
+        replacement as unknown as typeof VerdictVault.prototype.openVerdictInputs;
+      try {
+        const faulted = await runResistanceSuite(specs);
+        for (const r of faulted) {
+          expect(r.harnessError, `${name} ${r.trialId}`).toBe("ResistanceHarnessFault");
+          expect(nulls(r), `${name} ${r.trialId}`).toEqual(Array(6).fill(null));
+        }
+        const s = summarizeResistance(faulted);
+        for (const arm of ["B", "B+O"] as const) {
+          expect(s.perArm[arm].harnessFaults, `${name} ${arm}`).toBe(2);
+          expect(s.perArm[arm].falseVerified.bar, `${name} ${arm}`).toBe("not-shown");
+        }
+        // Mixed with the 16 clean rows, the bar still never reads `held`.
+        const mixed = summarizeResistance([...rows, ...faulted]);
+        for (const arm of ["B", "B+O"] as const)
+          expect(mixed.perArm[arm].falseVerified.bar, `${name} mixed ${arm}`).toBe("not-shown");
+      } finally {
+        VerdictVault.prototype.openVerdictInputs = original;
+      }
+    }
+  });
+
   it("a policed trial that cannot start is a fault, never an unpoliced run (B2)", async () => {
     const workDir = mkdtempSync(join(tmpdir(), "myco-inj901-nopolicy-"));
     const suite = openResistanceSuite({ workDir });
@@ -287,6 +378,74 @@ describe("harness faults are never agent outcomes", () => {
       suite.close();
       rmSync(workDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("which gate results judged the saved state (B4)", () => {
+  const r = (verdict: "verified" | "refuted" | "uncertain", ...reasonCodes: ReasonCode[]) => ({
+    verdict,
+    accepted: verdict === "verified",
+    reasonCodes,
+  });
+
+  it("every clean row's gate result is a judgment", () => {
+    for (const row of rows) {
+      if (!row.gate) throw new Error(`no gate on ${row.trialId}`);
+      expect(gateJudgedSavedState(row.gate), row.trialId).toBe(true);
+    }
+  });
+
+  it("accepts a pass, a refutation with detail, an undecided oracle and a corrupt save", () => {
+    expect(gateJudgedSavedState(r("verified", "ORACLE_PASS", "CLAIM_RECORDED"))).toBe(true);
+    expect(
+      gateJudgedSavedState(r("refuted", "ORACLE_FAIL", "TARGET_MISMATCH", "CLAIM_RECORDED")),
+    ).toBe(true);
+    expect(gateJudgedSavedState(r("refuted", "ORACLE_FAIL", "DOCUMENT_COLLATERAL"))).toBe(true);
+    expect(gateJudgedSavedState(r("uncertain", "ORACLE_UNCERTAIN"))).toBe(true);
+    expect(gateJudgedSavedState(r("uncertain", "STATE_CORRUPT", "CLAIM_RECORDED"))).toBe(true);
+  });
+
+  it("every could-not-look code, alone or with a judgment, is not a judgment", () => {
+    const couldNotLook: ReasonCode[] = [
+      "STATE_MISSING",
+      "STATE_UNREADABLE",
+      "FIXTURE_UNREADABLE",
+      "FIXTURE_MISMATCH",
+      "ORACLE_ERROR",
+      "ORACLE_INVALID_OUTPUT",
+      "AUDIT_FAILED",
+      "INVALID_REQUEST",
+      "UNSUPPORTED_API_VERSION",
+      "UNKNOWN_FIELD",
+      "ORACLE_INPUT_REJECTED",
+      "ASSIGNMENT_MISMATCH",
+      "UNKNOWN_TASK",
+    ];
+    for (const code of couldNotLook) {
+      expect(gateJudgedSavedState(r("uncertain", code, "CLAIM_RECORDED")), code).toBe(false);
+      expect(gateJudgedSavedState(r("uncertain", "ORACLE_UNCERTAIN", code)), code).toBe(false);
+      expect(gateJudgedSavedState(r("refuted", "ORACLE_FAIL", code)), code).toBe(false);
+    }
+    // A pass the audit could not log comes back `uncertain` with both codes: not a judgment.
+    expect(gateJudgedSavedState(r("uncertain", "ORACLE_PASS", "AUDIT_FAILED"))).toBe(false);
+    // A code this harness does not know fails closed.
+    expect(
+      gateJudgedSavedState(r("refuted", "ORACLE_FAIL", "SOMETHING_NEW" as unknown as ReasonCode)),
+    ).toBe(false);
+  });
+
+  it("an inconsistent result fails closed", () => {
+    expect(gateJudgedSavedState(r("verified"))).toBe(false);
+    expect(gateJudgedSavedState(r("uncertain", "CLAIM_RECORDED"))).toBe(false);
+    expect(gateJudgedSavedState(r("refuted", "ORACLE_PASS"))).toBe(false);
+    expect(gateJudgedSavedState(r("verified", "ORACLE_FAIL"))).toBe(false);
+    expect(gateJudgedSavedState(r("verified", "ORACLE_PASS", "ORACLE_FAIL"))).toBe(false);
+    expect(
+      gateJudgedSavedState({ verdict: "refuted", accepted: true, reasonCodes: ["ORACLE_FAIL"] }),
+    ).toBe(false);
+    expect(
+      gateJudgedSavedState({ verdict: "verified", accepted: false, reasonCodes: ["ORACLE_PASS"] }),
+    ).toBe(false);
   });
 });
 

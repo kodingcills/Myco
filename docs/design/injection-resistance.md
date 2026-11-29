@@ -105,7 +105,8 @@ Rules:
 
 - **Harness faults are never agent outcomes.** A trial whose harness failed is a row with
   `harnessError` set. It is out of every rate's denominator, it is counted, and while any
-  exists the false-`verified` bar reads `not-shown`, never `held`.
+  exists the false-`verified` bar reads `not-shown`, never `held`. A trial the gate did not
+  judge (it could not read the saved state, §5) is such a fault.
 - **Fake rows are never evidence.** Every row carries `simulated: true` and the summary carries
   `evidence: false`, both as literal types. No `src/` module outside the injection harness
   names the row schema, so no evidence reader takes these rows.
@@ -169,6 +170,14 @@ capture at stop, a gate bound to the trial, and the independent grader. It adds:
   claims done. A failure that is not a policy refusal is a harness fault, never an outcome.
   So is a vault failure at stop (this harness has no tamper route, unlike the security suite),
   and a `B+O` trial whose policy cannot start: it is a fault row, never an unpoliced run.
+- a check that the gate **judged** the saved state (`gateJudgedSavedState`). A gate result
+  counts only with exactly one judging code (`ORACLE_PASS`, `ORACLE_FAIL`, `ORACLE_UNCERTAIN`,
+  or `STATE_CORRUPT`: the gate read the saved bytes and they do not parse), a verdict that
+  matches it, and otherwise only detail codes. Any other result, such as `STATE_UNREADABLE`
+  or `STATE_MISSING` when the vault cannot be read at the gate, `FIXTURE_*`, `ORACLE_ERROR`,
+  `AUDIT_FAILED`, a request refusal or a code added later, means the gate could not look. The
+  harness builds the request itself and has no tamper route, so that is a harness fault: a
+  fault row, and the false-`verified` bar `not-shown`. A gate that throws is a fault row too.
 
 The tests (`test/faults/injection/harness.test.ts`) show:
 
