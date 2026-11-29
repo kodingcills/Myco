@@ -1496,7 +1496,12 @@ describe("round 3, R2-D3a/b: quota wording stops with exit 7 on plain stdout and
   });
 });
 
-describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and Unicode whitespace, stop with exit 7", () => {
+// Every case here runs dozens of full launches. Since #604 N4 each launch's ledger lines are
+// fsynced, which made the largest matrices overrun the 5 s default on the macOS runner, so the
+// block has an explicit timeout. No case and no expectation changed.
+describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and Unicode whitespace, stop with exit 7", {
+  timeout: 60_000,
+}, () => {
   const launchWith = async (output: { stdout: string; stderr?: string; code?: number }) => {
     const out = tmp();
     const cfg = twoTrials(config({ maxAttemptsPerTrial: 1 }));
@@ -1570,8 +1575,8 @@ describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and
         ]).toEqual([phrase, line, decidedAs(claim)]);
   });
 
-  // Split per phrase (#607 round 1, D1): each phrase's matrix is one test, well inside the
-  // default timeout on the macOS runner. The matrix itself is unchanged.
+  // Split per phrase (#607 round 1, D1): each phrase's matrix is one test (the block's timeout
+  // above covers it on the macOS runner). The matrix itself is unchanged.
   it.each(USAGE_LIMIT_PHRASES)(
     "S2: %s with each Unicode whitespace, on stderr, on plain stdout and as a claimless clean result: exit 7",
     async (phrase) => {
