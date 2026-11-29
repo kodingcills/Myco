@@ -480,6 +480,17 @@ describe("D1: the dataset README is published by hand, not by an exporter", () =
     );
   });
 
+  it("round 3: the README and linux-scale state the schema-key rule for episodes and records", () => {
+    // Executed by test/export-guard/identity-verdicts.test.ts "#609 r3 D2" (a) and (c).
+    const text = (doc: string) => readFileSync(join(root, doc), "utf8").replace(/\s+/g, " ");
+    expect(text("docs/data/README.md")).toContain(
+      "a key at a path the episode's or record's JSON schema names (of any type: string, number, boolean or object) is not itself checked",
+    );
+    expect(text("docs/product/linux-scale.md")).toContain(
+      "a key at a path the episode's or record's JSON schema names, of any type, is not itself checked; a key at any other path is checked like a value",
+    );
+  });
+
   it("the shared module's comment states the same rule (verdict nit 4)", () => {
     const text = readFileSync(join(root, "src/export-guard/identity-words.ts"), "utf8").replace(
       /\s*\n\s*\*\s*/g,
