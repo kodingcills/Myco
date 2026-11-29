@@ -5,7 +5,6 @@
  * code), V7 (a FIFO is NOT_REGULAR) and V2 (VALIDATOR_ERROR). Every planted value is synthetic.
  */
 
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,6 +25,7 @@ import {
 } from "../../src/dataset/closed.ts";
 import { EXCLUSION_CODES, exportDataset, validateContainer } from "../../src/dataset/export.ts";
 import type { HygieneOptions } from "../../src/dataset/hygiene.ts";
+import { runFifoChild } from "./fifo-run.ts";
 import { attempt, candidate } from "./identity-fixture.ts";
 
 const PLANTED = ["qzv", "planted"].join("");
@@ -232,17 +232,12 @@ describe("should-pins: V22, V7, V2", () => {
   it.skipIf(process.platform === "win32").each(["records.jsonl", "manifest.json"])(
     "V7: a FIFO at %s is NOT_REGULAR at once (never opened, so it cannot block)",
     (name) => {
-      const started = Date.now();
-      const child = spawnSync(
-        process.execPath,
-        ["--import", "tsx", join(import.meta.dirname, "fifo-child.ts"), name],
-        { cwd: join(import.meta.dirname, "..", ".."), encoding: "utf8", timeout: 8_000 },
-      );
+      const { child, ms } = runFifoChild("planted", name as "records.jsonl" | "manifest.json");
       expect(child.signal, "validateContainer blocked on the FIFO and was killed").toBeNull();
       expect(child.status).toBe(0);
       const problems = JSON.parse(child.stdout.trim()) as string[];
       expect(problems).toContain(`NOT_REGULAR ${name}`);
-      expect(Date.now() - started).toBeLessThan(8_000);
+      expect(ms).toBeLessThan(8_000);
     },
     15_000,
   );
