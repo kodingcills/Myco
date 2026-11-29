@@ -15,8 +15,24 @@ elif [ "$1" = "verify" ]; then
   exec npx tsx "$ROOT/scripts/myco-verify.ts" "$@"
 elif [ "$1" = "init" ]; then
   shift
+  # Prerequisite doctor, part 1 (#864): a Node too old to start tsx gets a coded line, not a
+  # stack trace. src/setup/prereq.ts (REQUIRED_NODE_MAJOR) checks the same, plus pnpm.
+  MYCO_MIN_NODE_MAJOR=24
+  if ! command -v node >/dev/null 2>&1; then
+    echo "myco init: PREREQ_NODE_MISSING: node is not on PATH. Install Node $MYCO_MIN_NODE_MAJOR or later (for example 'nvm install $MYCO_MIN_NODE_MAJOR'), then re-run 'myco init'." >&2
+    exit 1
+  fi
+  NODE_VERSION="$(node -e 'process.stdout.write(process.versions.node)' 2>/dev/null || true)"
+  NODE_MAJOR="${NODE_VERSION%%.*}"
+  case "$NODE_MAJOR" in
+    '' | *[!0-9]*) NODE_MAJOR=0 ;;
+  esac
+  if [ "$NODE_MAJOR" -lt "$MYCO_MIN_NODE_MAJOR" ]; then
+    echo "myco init: PREREQ_NODE_TOO_OLD: Node ${NODE_VERSION:-(unknown version)} is older than $MYCO_MIN_NODE_MAJOR (package.json engines). Install Node $MYCO_MIN_NODE_MAJOR or later (for example 'nvm install $MYCO_MIN_NODE_MAJOR'), run 'pnpm install --frozen-lockfile' again, then re-run 'myco init'." >&2
+    exit 1
+  fi
   if [ ! -x "$ROOT/node_modules/.bin/tsx" ]; then
-    echo "myco init: $ROOT/node_modules/.bin/tsx is missing; run 'pnpm install --frozen-lockfile' in $ROOT first" >&2
+    echo "myco init: PREREQ_DEPS_NOT_INSTALLED: $ROOT/node_modules/.bin/tsx is missing; run 'pnpm install --frozen-lockfile' in $ROOT first" >&2
     exit 1
   fi
   exec "$ROOT/node_modules/.bin/tsx" "$ROOT/scripts/myco-init.ts" "$@"

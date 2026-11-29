@@ -125,6 +125,8 @@ interface FakeSpawnOptions {
   soffice?: boolean;
   uno?: boolean;
   gate?: SpawnResult;
+  /** The prerequisite doctor's `pnpm --version` (default: pnpm 10.34.9). */
+  pnpm?: SpawnResult;
 }
 
 function fakeSpawner(calls: SpawnCall[], opts: FakeSpawnOptions = {}): Spawner {
@@ -143,6 +145,8 @@ function fakeSpawner(calls: SpawnCall[], opts: FakeSpawnOptions = {}): Spawner {
       return { status: opts.uno === false ? 1 : 0, stdout: "", stderr: "" };
     if (command === TSX)
       return opts.gate ?? { status: 0, stdout: gateReplies(MISMATCH), stderr: "" };
+    if (command === "pnpm" && args.join(" ") === "--version")
+      return opts.pnpm ?? { status: 0, stdout: "10.34.9\n", stderr: "" };
     throw new Error(`unexpected spawn: ${command}`);
   };
 }
@@ -181,6 +185,8 @@ function deps(
     mycoRoot: REPO,
     stdout: (t) => sb.out.push(t),
     stderr: (t) => sb.err.push(t),
+    // A Node that meets the prerequisite, whatever Node runs the suite.
+    nodeVersion: "24.4.1",
     ...over,
   };
 }
@@ -1116,7 +1122,7 @@ describe("Linux desktop path", () => {
         },
       }),
     ).toBe(EXIT_OK);
-    expect(seen.slice(0, 2)).toEqual(["/opt/lo/soffice", "/opt/py"]);
+    expect(seen.slice(0, 3)).toEqual(["pnpm", "/opt/lo/soffice", "/opt/py"]);
     expect(output()).toContain("attached: run `pnpm myco-linux --demo`");
   });
 
@@ -1125,22 +1131,30 @@ describe("Linux desktop path", () => {
     expect(output()).toContain("skipped: the Linux desktop path runs on Linux (this is darwin)");
     sb.calls.length = 0;
     expect(run(["--skip-desktop"])).toBe(EXIT_OK);
-    expect(sb.calls.map((c) => c.command)).toEqual([TSX]);
+    expect(sb.calls.map((c) => c.command)).toEqual(["pnpm", TSX]);
   });
 
   it("names the missing launcher and writes nothing when this checkout is not installed", () => {
     expect(run([], { mycoRoot: join(sb.project, "no-such-checkout") })).toBe(EXIT_INCOMPLETE);
+    expect(output()).toContain("MISSING  PREREQ_DEPS_NOT_INSTALLED: ");
     expect(output()).toContain("pnpm install --frozen-lockfile");
-    expect(sb.calls).toEqual([]);
+    // Only the prerequisite doctor ran; the gate never started.
+    expect(sb.calls.map((c) => c.command)).toEqual(["pnpm"]);
     expect(readdirSync(sb.project)).toEqual([]);
   });
 });
 
 describe("Windows VM path is out of scope", () => {
-  it("starts only soffice, Python and the gate", () => {
+  it("starts only the doctor's `pnpm --version`, soffice, Python and the gate", () => {
     run([]);
     run(["--global", "--yes"]);
-    expect(new Set(sb.calls.map((c) => c.command))).toEqual(new Set(["soffice", "python3", TSX]));
+    expect(new Set(sb.calls.map((c) => c.command))).toEqual(
+      new Set(["pnpm", "soffice", "python3", TSX]),
+    );
+    expect(sb.calls.filter((c) => c.command === "pnpm").map((c) => c.args)).toEqual([
+      ["--version"],
+      ["--version"],
+    ]);
   });
 
   it("the init sources name no VM lock, emulator, guest port or guest shell", () => {

@@ -32,6 +32,20 @@ not a supported install.
 | 3. gate health check | starts the gate with the **exact launch line it is about to write**, with `PATH` as its only environment variable, and runs an MCP session: `initialize`, `tools/list` (must be exactly `myco_gate_check`), and one `tools/call` naming a task other than the assignment, which must come back `uncertain` / `ASSIGNMENT_MISMATCH` (the gate is bound to its trial and fails closed). The probe reads no evidence. | prints what failed; **writes nothing**; exit 1 |
 | 4. MCP client configs | merges the `myco-gate` entry into `<project>/.mcp.json` (Claude Code) and `<project>/.codex/config.toml` (Codex) | a file that cannot be merged safely is a conflict; **no file is written while any conflict remains** (not even the other one); exit 1 |
 
+Before step 1, a prerequisite doctor checks what the newcomer path needs and prints one
+coded line per unmet prerequisite, with what to run, never a stack trace. Any of the
+first four stops init with exit 1 before the gate starts or a config is read or written:
+
+| Code | Means |
+|---|---|
+| `PREREQ_NODE_MISSING` | no `node` on `PATH` (checked by `bin/myco`) |
+| `PREREQ_NODE_TOO_OLD` | Node older than 24 (`engines` in `package.json`; checked by `bin/myco` before tsx starts, and again by init) |
+| `PREREQ_PNPM_MISSING` / `PREREQ_PNPM_WRONG_MAJOR` | `pnpm --version` cannot run, or is not pnpm 10 |
+| `PREREQ_DEPS_NOT_INSTALLED` | the checkout is not installed (`bin/myco`, and step 1 above): run `pnpm install --frozen-lockfile` |
+| `PREREQ_SOFFICE_MISSING` / `PREREQ_PYTHON_UNO_MISSING` | step 2 on Linux; reported there, with the install line, and the configs are still written |
+
+`git` is needed only to clone; init never runs it, so it does not check it.
+
 The entry is the same launch line as
 [`examples/mcp-clients/claude-code.mcp.json`](../../examples/mcp-clients/claude-code.mcp.json)
 and option 2 of [`codex.config.md`](../../examples/mcp-clients/codex.config.md), with your
