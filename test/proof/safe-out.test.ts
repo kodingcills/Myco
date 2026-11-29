@@ -210,6 +210,16 @@ describe("proof export --out: temp file and rename, never through a hard link (#
     expect(existsSync(out)).toBe(false);
   });
 
+  it("an entry already at the temporary name is left in place: only what the write created is removed (N2)", () => {
+    const l = layout();
+    const out = join(l.outDir, "b.json");
+    const planted = join(l.outDir, `.b.json.${process.pid}.tmp`);
+    writeFileSync(planted, "not mine\n");
+    expect(codeOf(() => replaceFile(out, "abc"))).toMatch(/EEXIST/);
+    expect(readFileSync(planted, "utf8")).toBe("not mine\n");
+    expect(existsSync(out)).toBe(false);
+  });
+
   it("a failed rename leaves no temporary file and no partial --out", () => {
     const l = layout();
     // --out names an existing non-empty directory outside every input: the rename fails.
@@ -340,6 +350,22 @@ describe("symlinked input files: the real path is an input too (#737 item 3, B1)
     const out = join(l.realDir, "b.json");
     expectRefused(["export", l.linkRun, "--out", out], [l.root]);
     expect(existsSync(out)).toBe(false);
+  });
+
+  it("export: the real directory is checked before anything is read (a bad RUN.json still gets PROOF_OUT)", () => {
+    const l = linkedRun();
+    writeFileSync(l.realRun, "{ not json");
+    expectRefused(["export", l.linkRun, "--out", join(l.realDir, "b.json")], [l.root]);
+  });
+
+  it("report: the real directories are checked before anything is read", () => {
+    const l = linkedBundle();
+    writeFileSync(l.bundle, "{ not json");
+    expectRefused(["report", l.bundleLink, "--out", join(l.bundles, "r.html")], [l.root]);
+    expectRefused(
+      ["report", l.bundle, "--episode", l.episodeLink, "--out", join(l.epDir, "r.html")],
+      [l.root],
+    );
   });
 
   it("export: a two-hop symlink chain to RUN.json is followed to its end", () => {

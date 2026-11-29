@@ -82,11 +82,16 @@ export function assertOutOutside(out: string, roots: readonly string[]): void {
  */
 export function replaceFile(out: string, text: string): void {
   const temp = join(dirname(resolve(out)), `.${basename(out)}.${process.pid}.tmp`);
+  // Only an entry this call created is removed: a file or symlink already at the temporary name
+  // (which made the exclusive create fail) is left alone (round 1, N2).
+  let created = false;
   try {
     writeFileSync(temp, text, { flag: "wx" });
+    created = true;
     renameSync(temp, out);
+    created = false;
   } finally {
-    rmSync(temp, { force: true });
+    if (created) rmSync(temp, { force: true });
   }
 }
 
