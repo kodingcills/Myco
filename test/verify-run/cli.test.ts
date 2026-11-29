@@ -431,6 +431,24 @@ describe("a failure anywhere is uncertain (exit 2), with the fixed text and no p
     expectNoPath(c.out() + c.err(), root);
   });
 
+  it("process.cwd() throwing from the start (the working directory deleted before the run)", async () => {
+    const root = evidence();
+    const c = capture();
+    const spy = vi.spyOn(process, "cwd").mockImplementation(() => {
+      throw Object.assign(new Error(`ENOENT: uv_cwd ${MARKER} ${root} ${REPO}`), {
+        code: "ENOENT",
+      });
+    });
+    let code: number;
+    try {
+      code = await verifyMain([...HONEST(root), "--json"], c.io);
+      expect(spy).toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+    expect([code, c.out(), c.err()]).toEqual([2, "", FAILED_TEXT]);
+  });
+
   it("a stdout write that throws: exit 2, not the verdict's code, in both output forms and for --help", async () => {
     const root = evidence();
     for (const argv of [
@@ -468,6 +486,15 @@ describe("a failure anywhere is uncertain (exit 2), with the fixed text and no p
       return 0;
     });
     expect([proc.exitCode, c.err()]).toEqual([2, FAILED_TEXT]);
+    // A stdout error and then a rejection: still one fixed line, never two.
+    const twice = capture();
+    const both = procOf(erroring(root), twice.io.stderr);
+    await verifyProcess(HONEST(root), both, async (_argv, io) => {
+      io.stdout.write("verified\n");
+      await settle();
+      throw new Error(`${MARKER} ${root}`);
+    });
+    expect([both.exitCode, twice.err()]).toEqual([2, FAILED_TEXT]);
   });
 
   it("an error event on stderr: exit 2, not the usage code, and nothing more is written", async () => {
