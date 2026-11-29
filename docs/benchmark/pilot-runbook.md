@@ -288,6 +288,11 @@ start hitting limits, raise `--delay-s`. Override per invocation with `--concurr
   `USAGE LIMIT: ... This must go to the lead`; take it to the lead and do not resume until
   the lead decides. The usage vocabulary has no bare numbers. "You've hit your limit" (any
   apostrophe, or "you have", "hit" or "reached", optional "usage") was added in #607 round 2.
+  The quota wording may also sit only in the `--verbose` assistant message text (#604 N1): on
+  a run that did not complete normally, that text is read with the usage vocabulary alone (never
+  the broad auth, billing or transient vocabulary, since it is the agent's own text), so it
+  turns a structured transient limit, an unmapped error or no class into `usage-limit`. A clean
+  result with a claim line is still never reclassified.
 - **Folding before any text match (#606 S2, #607 round 2):** every vocabulary (auth, billing,
   usage limit, transient limit) is matched on folded text (`vocabularyForms`), on every path:
   stderr, plain stdout, error results, structured limits and the clean-result exception
@@ -523,6 +528,31 @@ after a transport-error stop: see "Stage 0: the one command".)
   evidence.
 - **Deadline.** A trial past `trialTimeoutS` gets SIGTERM, then SIGKILL 10 s later if it is
   still running, and is recorded as a harness `timeout`.
+- **Durable lines (#604 N4).** Every progress-file line is fsynced before the runner acts on it,
+  so a host power loss cannot drop an `end` line (and with it a transient limit or the
+  repeat-failure signature) after the back-off has started.
+- **A torn `end` line still counts a limit (#606 S3).** If a run died while writing an attempt's
+  `end` line, resume closes that attempt as a `crash`. When the torn bytes may have recorded a
+  transient rate limit, that attempt also counts toward the trial's transient cap. Only a torn
+  line that plainly says `decided`, a null class or a class other than `rate-limit` is not
+  counted. So a torn line never buys a trial a second extra cold reset.
+- **Re-opening a `transientCapped` trial (#606 item 5; only on the lead's decision).** A capped
+  trial is not started again in its run directory. When the lead decides it may run again,
+  record that decision with the runner stopped:
+
+  ```bash
+  npx tsx scripts/m2-r1-pilot.ts reopen-transient --out runs/pilot --task <taskId> \
+    --lead-decision "<where the lead decided: comment link or ruling>" --operator "<name>"
+  ```
+
+  This appends one `transient-reopen` line (the task, its attempt count, the decision and the
+  operator) and changes nothing else. The line forgives one counted limit, so the next resume
+  gives the trial exactly one more transient re-run (one more cold reset). A limit on that
+  re-run caps it again. It is refused, exit 3, with nothing written, when the trial is not
+  capped now (decided, crashed, exhausted, not started, or one limit only), when the directory
+  is simulated, a plumbing check or a corrections A/B arm, when the decision or operator is
+  blank, or while a runner holds the directory. The faulted attempts and the attempt budget
+  are unchanged. A harness fault is never an agent outcome, so no row or evidence changes.
 
 ## What counts as evidence
 
