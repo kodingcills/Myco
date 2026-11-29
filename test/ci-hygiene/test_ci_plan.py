@@ -1729,6 +1729,49 @@ class Workflow(unittest.TestCase):
                         with self.assertRaises(subprocess.CalledProcessError, msg=(key, shard, name, k)):
                             self.stubbed_step(key, step, env, k)
 
+    def test_nothing_around_the_pinned_steps_can_mask_a_failure(self):
+        # Round 3 class hunt. The steps are pinned above; these are what else reaches them.
+        # 1. A workflow-level `env` (or `defaults`) is inherited by every job. With
+        #    `BASH_ENV: x.sh` and `trap 'exit 0' EXIT` in x.sh, bash -e exits 0 on a failing
+        #    command: every step of both required checks would go green.
+        # PyYAML reads the bare key `on` as True.
+        self.assertEqual(set(self.doc), {"name", True, "permissions", "concurrency", "jobs"})
+        startup = re.compile(r"\b(BASH_ENV|ENV|SHELLOPTS|BASHOPTS)\b")
+        for wf in ("ci.yml", "attribution-guard.yml"):
+            with open(os.path.join(REPO_ROOT, ".github", "workflows", wf), encoding="utf-8") as fh:
+                self.assertIsNone(startup.search(fh.read()), wf)
+        # 2. `pnpm typecheck|lint|test|build|schema-validate` run package.json scripts: a
+        #    `|| true` there, a pre/post hook, or a pnpm `script-shell` setting would do the
+        #    same. Their commands (tsc, biome, vitest, tsx, node) exit non-zero on failure.
+        import json
+
+        def scripts(path):
+            with open(os.path.join(REPO_ROOT, path), encoding="utf-8") as fh:
+                return json.load(fh)["scripts"]
+
+        root, viewer = scripts("package.json"), scripts("viewer/package.json")
+        self.assertEqual(
+            {k: root[k] for k in ("typecheck", "lint", "test", "build", "schema-validate")},
+            {
+                "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.scripts.json && pnpm --filter viewer typecheck",
+                "lint": "biome check . && pnpm --filter viewer lint",
+                "test": "vitest run --exclude test/discovery/s0-live-launcher.test.ts && vitest run --pool=forks "
+                "--no-file-parallelism test/discovery/s0-live-launcher.test.ts && pnpm schema-validate",
+                "build": "tsc -p tsconfig.build.json",
+                "schema-validate": "tsx schemas/validate-artifacts.ts",
+            },
+        )
+        self.assertEqual(
+            {k: viewer[k] for k in ("typecheck", "lint")},
+            {"typecheck": "tsc -p tsconfig.json", "lint": "node scripts/generate-theme.mjs --check"},
+        )
+        for name, s in (("package.json", root), ("viewer/package.json", viewer)):
+            hooks = [k for k in s if re.fullmatch(r"(pre|post)(typecheck|lint|test|build|schema-validate|install)", k)]
+            self.assertEqual(hooks, [], name)
+        for d in ("", "viewer"):
+            self.assertFalse(os.path.exists(os.path.join(REPO_ROOT, d, ".npmrc")), d or "root")
+        self.assertEqual(load_workflow(os.path.join(REPO_ROOT, "pnpm-workspace.yaml")), {"packages": ["viewer"]})
+
     def test_targeted_steps_run_the_planned_commands(self):
         steps = {s.get("name"): s for s in self.jobs["check"]["steps"]}
         t = steps["Test (targeted, files related to the change)"]
