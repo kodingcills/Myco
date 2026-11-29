@@ -236,6 +236,10 @@ describe("usage errors: exit 3, nothing on stdout, no input value echoed", () =>
     ["--episode (not in this build)", [...base, "--episode", join(dir, MARKER)]],
     ["--ledger (not in this build)", [...base, "--ledger", join(dir, MARKER)]],
     ["a value flag given twice", [...base, "--task", "df-s02"]],
+    // Y09 (#831 item 4): every value flag given twice, --decision-log included.
+    ["--mock-evidence given twice", [...base, "--mock-evidence", root]],
+    ["--tasks given twice", [...base, "--tasks", notJson, "--tasks", notJson]],
+    ["--decision-log given twice", [...base, "--decision-log", realLog, "--decision-log", realLog]],
     ["--json given twice", [...base, "--json", "--json"]],
     ["--no-builtin given twice", [...base, "--no-builtin", "--no-builtin"]],
     ["a value flag with no value", [...base, "--decision-log"]],
@@ -299,6 +303,14 @@ describe("usage errors: exit 3, nothing on stdout, no input value echoed", () =>
       [[...base, "--tasks", ""], "--tasks needs a value"],
       [[...base, "--decision-log", ""], "--decision-log needs a value"],
       [[...base, "--json", "--json"], "--json given twice"],
+      // Y09 (#831 item 4): each value flag twice names that flag; a readable log twice too.
+      [[...base, "--task", "df-s02"], "--task given twice"],
+      [[...base, "--mock-evidence", root], "--mock-evidence given twice"],
+      [[...base, "--tasks", dupTasks, "--tasks", dupTasks], "--tasks given twice"],
+      [
+        [...base, "--decision-log", realLog, "--decision-log", realLog],
+        "--decision-log given twice",
+      ],
       [[...base, ...tasksArgs, "--no-builtin", "--no-builtin"], "--no-builtin given twice"],
     ] as const) {
       const r = await run(argv);
@@ -432,7 +444,9 @@ describe("a failure anywhere is uncertain (exit 2), with the fixed text and no p
     expectNoPath(c.out() + c.err(), root);
   });
 
-  it("process.cwd() throwing from the start (the working directory deleted before the run)", async () => {
+  // Not a working directory deleted before the process starts: that never reaches this code
+  // (npx, tsx and esbuild would fail first); bin/myco's pre-check covers it (#831 item 1).
+  it("process.cwd() throwing inside verify's own code from its first call (the directory deleted after the process started)", async () => {
     const root = evidence();
     const c = capture();
     const spy = vi.spyOn(process, "cwd").mockImplementation(() => {
@@ -465,6 +479,27 @@ describe("a failure anywhere is uncertain (exit 2), with the fixed text and no p
     }
   });
 
+  it("Y02 (#831 item 4): stdout and stderr both throw inside verifyMain: it resolves to 2, never rejects, and writes nothing", async () => {
+    const root = evidence();
+    for (const argv of [
+      HONEST(root),
+      [...FALSE(root), "--json"],
+      ["--help"],
+      // A usage error: its stderr write throws, then the fixed text's write throws too.
+      [...FALSE(root), "--json", "--json"],
+    ]) {
+      const stderr = throwingStdout(root);
+      const writes = vi.spyOn(stderr, "write");
+      const outcome = await verifyMain(argv, { stdout: throwingStdout(root), stderr }).then(
+        (code) => ({ code }),
+        (error: unknown) => ({ rejected: error }),
+      );
+      expect(outcome, argv.join(" ")).toEqual({ code: 2 });
+      // The fixed text was tried on stderr, and its throw was swallowed.
+      expect(writes.mock.calls.map((call) => call[0]), argv.join(" ")).toContain(FAILED_TEXT);
+    }
+  });
+
   it("an error event on stdout (EPIPE, a full disk): exit 2 even after a verified or refuted verdict, the fixed text once", async () => {
     const root = evidence();
     for (const argv of [HONEST(root), [...FALSE(root), "--json"]]) {
@@ -487,6 +522,15 @@ describe("a failure anywhere is uncertain (exit 2), with the fixed text and no p
       return 0;
     });
     expect([proc.exitCode, c.err()]).toEqual([2, FAILED_TEXT]);
+    // Y12 (#831 item 4): the same with a refuted run, whose code is 1, not 0: still exit 2.
+    const refuted = capture();
+    const procRefuted = procOf(erroring(root), refuted.io.stderr);
+    await verifyProcess(FALSE(root), procRefuted, async (_argv, io) => {
+      io.stdout.write("refuted\n");
+      await settle(); // the error event is delivered here
+      return 1;
+    });
+    expect([procRefuted.exitCode, refuted.err()]).toEqual([2, FAILED_TEXT]);
     // A stdout error and then a rejection: still one fixed line, never two.
     const twice = capture();
     const both = procOf(erroring(root), twice.io.stderr);
