@@ -53,7 +53,17 @@ export interface FrameSource {
   count(runId: string): number;
   /** Frame `index` of the run, or null. */
   read(runId: string, index: number): Frame | null;
+  /** Where every frame of this source comes from (decides the MOCK watermark; absent = mock). */
+  readonly provenance?: Frame["provenance"];
+  /**
+   * The run's timeline manifest (replay B2) at its fixed place beside the frames, every
+   * component re-checked (no symlink), or null. The name is fixed, never a request value.
+   */
+  timelineFile?(runId: string): string | null;
 }
+
+/** The manifest's fixed name beside a run's frames (`captured/frames/` in the sealed layout). */
+export const TIMELINE_FILE = "timeline.jsonl";
 
 export type FrameLayout = "per-run" | "sealed";
 
@@ -103,11 +113,20 @@ function listImages(dir: string, skip: ReadonlySet<string>): string[] {
   return out.sort();
 }
 
-/** Read a regular file, refusing a symlink at the last component (O_NOFOLLOW) or a non-file. */
+// O_NONBLOCK (#665 S5): a FIFO planted at a read path opens at once and is then refused by the
+// `fstat` check, instead of blocking `open()` (and the server's event loop) until a writer
+// appears. It changes nothing for a regular file. Not defined on Windows, where no FIFO can be
+// planted at a path.
+const READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0);
+
+/**
+ * Read a regular file, refusing a symlink at the last component (O_NOFOLLOW) or a non-file.
+ * Never blocks in `open()`: a FIFO is refused at once (O_NONBLOCK).
+ */
 export function readRegular(path: string): Buffer | null {
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    fd = openSync(path, READ_FLAGS);
   } catch {
     return null;
   }
@@ -124,6 +143,19 @@ export function readRegular(path: string): Buffer | null {
     return at === stat.size ? bytes : null;
   } finally {
     closeSync(fd);
+  }
+}
+
+/**
+ * True only when nothing at all is at `path`, not even a dangling symbolic link: `lstat` says
+ * ENOENT. Any other answer or error means something is there.
+ */
+export function isAbsent(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT";
   }
 }
 
@@ -166,6 +198,12 @@ export function directoryFrameSource(
     return dir === null ? null : { dir, names: listImages(dir, skip) };
   };
   return {
+    provenance: "file",
+    timelineFile(runId) {
+      const dir = runDir(runId);
+      if (dir === null) return null;
+      return resolveListed(dir, layout === "sealed" ? `frames/${TIMELINE_FILE}` : TIMELINE_FILE);
+    },
     count(runId) {
       return list(runId)?.names.length ?? 0;
     },
@@ -196,6 +234,7 @@ export interface RenderedFrameSource extends FrameSource {
 export function renderedFrameSource(runs: ReadonlySet<string>): RenderedFrameSource {
   const frames = new Map<string, Buffer[]>();
   return {
+    provenance: "rendered",
     push(runId, svg) {
       if (!runs.has(runId)) return;
       const list = frames.get(runId) ?? [];

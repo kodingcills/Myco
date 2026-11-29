@@ -5,7 +5,8 @@
  * none of which runs a model or touches the VM:
  *
  * - `loadJV1Prereg` reads the committed pre-registration, refuses it unless the analysis
- *   script's bytes still hash to the SHA-256 it names, and returns the pre-registration hash
+ *   script's bytes, and the shared analysis guard's (`analysis.modules`), still hash to the
+ *   SHA-256s it names, and returns the pre-registration hash
  *   every pack must record (capability spec §3 items 1-2);
  * - `jV1Schedule` (from the frozen analysis script) is the seeded order the harness runs the
  *   (task, arm) trials in; the analysis refuses a pack that ran in any other order;
@@ -32,11 +33,14 @@ import {
   preregHash,
   preregProblems,
 } from "./j-v1-analysis.ts";
+import { readVerifiedFileAtCommit } from "./j-v1-git.ts";
 
 export { jV1Schedule };
 
 export const J_V1_PREREG_PATH = "docs/product/capability-prereg/j-v1/prereg.json";
 export const J_V1_ANALYSIS_PATH = "src/actions/j-v1-analysis.ts";
+/** The shared capability-analysis guard (#652) the analysis script imports; pinned by SHA-256. */
+export const J_V1_GUARD_PATH = "src/capability/analysis-guard.ts";
 
 export interface LoadedJV1Prereg {
   readonly prereg: JV1Prereg;
@@ -57,7 +61,56 @@ export function loadJV1Prereg(repoRoot: string): LoadedJV1Prereg {
     .digest("hex");
   if (analysis.sha256 !== actual)
     throw new Error("j-v1 pre-registration: the analysis script does not match its SHA-256");
+  // The shared capability-analysis guard (#652) the script imports is pinned beside it.
+  const modules = (raw as { analysis?: { modules?: unknown } }).analysis?.modules;
+  const pinned = Array.isArray(modules)
+    ? modules.find((m) => (m as { path?: unknown })?.path === J_V1_GUARD_PATH)
+    : undefined;
+  if (pinned === undefined)
+    throw new Error("j-v1 pre-registration: analysis.modules does not pin the analysis guard");
+  const guardSha = createHash("sha256")
+    .update(readFileSync(join(repoRoot, J_V1_GUARD_PATH)))
+    .digest("hex");
+  if ((pinned as { sha256?: unknown }).sha256 !== guardSha)
+    throw new Error("j-v1 pre-registration: the analysis guard does not match its SHA-256");
   return { prereg: raw as JV1Prereg, hash: preregHash(raw) };
+}
+
+/** What `jV1PreregAtCommit` found at a commit. */
+export type JV1PreregAtCommit =
+  | { readonly kind: "ok"; readonly hash: string }
+  /** No parseable prereg.json at the commit (or the commit is not 40 lowercase hex). */
+  | { readonly kind: "absent" }
+  /** A git object on the way failed hash verification, or is missing: refuse. */
+  | { readonly kind: "corrupt" };
+
+/**
+ * The one j-v1 frozen-commit lookup (#652 rule 3, #789 B2-a): the pre-registration hash of
+ * prereg.json as committed at `commit`. Git is started hardened and every object read (the
+ * commit, each tree on the path, the blob) is re-hashed against its id
+ * (`readVerifiedFileAtCommit`, `src/actions/j-v1-git.ts`). The pack writer's frozen-commit
+ * check and the analysis's `preregHashAtCommit` both go through it.
+ */
+export function jV1PreregAtCommit(repoRoot: string, commit: string): JV1PreregAtCommit {
+  if (!/^[0-9a-f]{40}$/.test(commit)) return { kind: "absent" };
+  const read = readVerifiedFileAtCommit(repoRoot, commit, J_V1_PREREG_PATH);
+  if (read.kind !== "ok") return read;
+  try {
+    return { kind: "ok", hash: preregHash(JSON.parse(read.bytes.toString("utf8"))) };
+  } catch {
+    return { kind: "absent" };
+  }
+}
+
+/**
+ * The j-v1 pre-registration hash of prereg.json as committed at `commit`, or null when the
+ * commit is not 40 lowercase hex, git does not have it, it holds no parseable prereg.json, or
+ * any object on the way fails hash verification. This is the lookup `analyzeJV1` takes as
+ * `preregHashAtCommit`; it is `jV1PreregAtCommit`, so there is one hardened path.
+ */
+export function jV1PreregHashAtCommit(repoRoot: string, commit: string): string | null {
+  const r = jV1PreregAtCommit(repoRoot, commit);
+  return r.kind === "ok" ? r.hash : null;
 }
 
 /** What the harness itself counted for one J trial, outside the router's log. */

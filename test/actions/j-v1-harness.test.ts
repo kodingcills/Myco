@@ -3,7 +3,11 @@
  * analysis row, with the spec's route-record guardrail applied (capability spec §2 J).
  * Synthetic rows only; nothing here ran a model.
  */
-import { describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
 import {
   type FastPathArmRow,
   type FastPathRunRecord,
@@ -18,7 +22,9 @@ import {
   type JTrialRow,
 } from "../../src/actions/j-v1-analysis.ts";
 import {
+  J_V1_PREREG_PATH,
   jTrialFromFastPathRow,
+  jV1PreregHashAtCommit,
   jV1Schedule,
   loadJV1Prereg,
 } from "../../src/actions/j-v1-harness.ts";
@@ -66,7 +72,45 @@ const row = (over: Partial<FastPathRunRecord> = {}, grade: FastPathArmRow["grade
 
 const INSTRUCTION_SHA = "a".repeat(64);
 const FIXTURE_SHA = "b".repeat(64);
-const COMMIT = "0123456789abcdef0123456789abcdef01234567";
+const PREREG_TEXT = readFileSync(J_V1_PREREG_PATH, "utf8");
+
+/** A throwaway local git repository (no network), removed after the test file. */
+const repos: string[] = [];
+afterAll(() => {
+  for (const r of repos) rmSync(r, { recursive: true, force: true });
+});
+function git(repo: string, ...args: string[]): string {
+  const r = spawnSync(
+    "git",
+    [
+      "-c",
+      "user.name=t",
+      "-c",
+      "user.email=t@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      ...args,
+    ],
+    { cwd: repo, encoding: "utf8" },
+  );
+  if (r.status !== 0) throw new Error(`git ${args[0]} failed: ${r.stderr}`);
+  return r.stdout.trim();
+}
+function tempRepo(): string {
+  const repo = mkdtempSync(join(tmpdir(), "j-v1-prereg-"));
+  repos.push(repo);
+  git(repo, "init", "-q");
+  return repo;
+}
+/** Commit `text` at `path` (optionally removing the j-v1 prereg.json first); the new commit. */
+function commitFile(repo: string, path: string, text: string, dropPrereg = false): string {
+  if (dropPrereg) rmSync(join(repo, J_V1_PREREG_PATH), { force: true });
+  mkdirSync(dirname(join(repo, path)), { recursive: true });
+  writeFileSync(join(repo, path), text);
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "--no-verify", "-m", `commit ${path}`);
+  return git(repo, "rev-parse", "HEAD");
+}
 const counts = {
   seq: 7,
   toolCalls: 5,
@@ -196,7 +240,15 @@ describe("the j-v1 harness pieces fit the frozen analysis", () => {
             outputCeiling: 1024,
           },
     );
-    const r = analyzeJV1({ prereg, packPreregHash: hash, packPreregCommit: COMMIT, rows });
+    const repo = tempRepo();
+    const frozen = commitFile(repo, J_V1_PREREG_PATH, PREREG_TEXT);
+    const r = analyzeJV1({
+      prereg,
+      packPreregHash: hash,
+      packPreregCommit: frozen,
+      preregHashAtCommit: (c) => jV1PreregHashAtCommit(repo, c),
+      rows,
+    });
     expect(r.computed).toBe(true);
     expect(r.preregHash).toBe(hash);
     expect(r.n).toBe(180);
@@ -208,5 +260,43 @@ describe("the j-v1 harness pieces fit the frozen analysis", () => {
         expect.stringMatching(/^PLANNER_MISMATCH/),
       ]),
     );
+    // The same pack, frozen at a commit of that repository that lacks prereg.json, is refused.
+    const bare = commitFile(repo, "README.md", "no pre-registration here\n", true);
+    const refusedPack = analyzeJV1({
+      prereg,
+      packPreregHash: hash,
+      packPreregCommit: bare,
+      preregHashAtCommit: (c) => jV1PreregHashAtCommit(repo, c),
+      rows,
+    });
+    expect(refusedPack.computed).toBe(false);
+    expect(refusedPack.exitCode).toBe(1);
+    expect(refusedPack.reasons).toEqual([
+      "PREREG_HASH_MISMATCH: pack 0's frozen commit does not hold this pre-registration",
+    ]);
+  });
+});
+
+describe("jV1PreregHashAtCommit (#652 rule 3: read the pre-registration at the pack's commit)", () => {
+  it("answers the hash of prereg.json at the commit, or null when that commit lacks it", () => {
+    const { hash } = loadJV1Prereg(process.cwd());
+    const repo = tempRepo();
+    const empty = commitFile(repo, "README.md", "before the freeze\n");
+    const frozen = commitFile(repo, J_V1_PREREG_PATH, PREREG_TEXT);
+    const other = JSON.parse(PREREG_TEXT) as { leadRulingPending: string[] };
+    other.leadRulingPending = ["reopened"];
+    const changed = commitFile(repo, J_V1_PREREG_PATH, JSON.stringify(other));
+    const broken = commitFile(repo, J_V1_PREREG_PATH, "{ not json");
+
+    expect(jV1PreregHashAtCommit(repo, frozen)).toBe(hash);
+    expect(jV1PreregHashAtCommit(repo, empty)).toBeNull();
+    const changedHash = jV1PreregHashAtCommit(repo, changed);
+    expect(changedHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(changedHash).not.toBe(hash);
+    expect(jV1PreregHashAtCommit(repo, broken)).toBeNull();
+    expect(jV1PreregHashAtCommit(repo, "d".repeat(40))).toBeNull();
+    // Only a full 40-hex commit is looked up, never a ref name or an abbreviation.
+    expect(jV1PreregHashAtCommit(repo, frozen.slice(0, 12))).toBeNull();
+    expect(jV1PreregHashAtCommit(repo, "HEAD")).toBeNull();
   });
 });

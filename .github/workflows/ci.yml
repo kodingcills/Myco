@@ -139,6 +139,10 @@ jobs:
     # hand (docs/ci.md, TIF-256). The macOS shards below have the same 15 (#747, #757).
     # Pinned by test/ci-check-timeout.test.ts.
     timeout-minutes: 15
+    # #715 (RS-04): the replay page check runs Chromium under vitest. Browsers live where the
+    # `viewer verdict budget` job keeps them (gitignored), under the same cache key.
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.playwright-browsers
     steps:
       - name: CI plan
         env:
@@ -184,6 +188,16 @@ jobs:
         run: npm install -g pnpm@10
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      # #715 (RS-04): Chromium for test/watch/scrubber-e2e.test.ts, the same install as the
+      # viewer job. No `if:`: any mode can run that file (targeted mode through `--changed`).
+      # Without a browser it fails, never skips (test/watch/scrubber-e2e-browser.test.ts).
+      - name: Cache Playwright browsers
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .playwright-browsers
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Install Chromium (headless shell)
+        run: pnpm exec playwright install --only-shell ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium
       # TIF-265 T: plugin children run in an empty network namespace (unshare --user --net);
       # Ubuntu 24.04 blocks unprivileged user namespaces by default, so lift that here. With no
       # OS network layer every plugin call fails closed (PLUGIN_NO_NET_ISOLATION).
@@ -262,6 +276,9 @@ jobs:
     env:
       SHARD: ${{ matrix.shard }}
       SHARDS: 2
+      # #715: as in `check`. Every shard installs Chromium: vitest's `--shard` picks which one
+      # runs test/watch/scrubber-e2e.test.ts, and the narrow modes run it on both.
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.playwright-browsers
     steps:
       - name: CI plan
         env:
@@ -307,6 +324,15 @@ jobs:
         run: npm install -g pnpm@10
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      # #715 (RS-04): the same two steps as `check`, text for text (the `${{ }}` renders to
+      # nothing on macOS). Without a browser the e2e test fails, never skips.
+      - name: Cache Playwright browsers
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .playwright-browsers
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Install Chromium (headless shell)
+        run: pnpm exec playwright install --only-shell ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium
       - name: Allow user namespaces (plugin sandbox network layer)
         run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
@@ -396,6 +422,8 @@ jobs:
     timeout-minutes: 15
     env:
       ALL: ${{ needs.plan.outputs.affected_all == 'true' }}
+      # #715: as in `check` (its whole-suite and `--changed` runs reach the replay page check).
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.playwright-browsers
     steps:
       - name: Plan lists the guards
         env:
@@ -419,6 +447,13 @@ jobs:
         run: npm install -g pnpm@10
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      - name: Cache Playwright browsers
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .playwright-browsers
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Install Chromium (headless shell)
+        run: pnpm exec playwright install --only-shell ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium
       - name: Allow user namespaces (plugin sandbox network layer)
         run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then

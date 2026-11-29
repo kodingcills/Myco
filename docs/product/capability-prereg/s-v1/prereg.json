@@ -80,12 +80,16 @@
     "analysis": {
       "script": {
         "path": "scripts/s-v1-analysis.ts",
-        "sha256": "084f88ef72ba9a5534342abb410e9bdd15a78cfa95f2b10391a5407c1ccb2115"
+        "sha256": "6e6a6cf0872500989d5b64563a5010ae5c4fdee9c8a723d7f7d10c44d40b8969"
       },
       "modules": [
         {
+          "path": "src/capability/analysis-guard.ts",
+          "sha256": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358"
+        },
+        {
           "path": "src/schedule/conformance/analysis.ts",
-          "sha256": "c181b2337e59c96e4154fd9962d869ecfec44f16be8cc296bea30f62101273c7"
+          "sha256": "881450b983a8e0a197cc3d930f57a3d9939d104dc1949c13fdf836c98991f2f3"
         },
         {
           "path": "src/schedule/conformance/canonical.ts",
@@ -93,7 +97,7 @@
         },
         {
           "path": "src/schedule/conformance/prereg.ts",
-          "sha256": "7bcbc957ccb782a66c7e8bb965f8ddb3cb57028435e2f30a9232a13b25dccf2b"
+          "sha256": "997d326211174767502a1a4e378e2f0fe5c25d6a57ca1e620be0e094d5939bbd"
         }
       ],
       "command": "npx tsx scripts/s-v1-analysis.ts --results <results.json> --mutation-log <mutation-proof output>"
@@ -131,5 +135,5 @@
       "Proposed here: the ledger-write-fails case is out of scope for bar item 1 (no chained row can be written when storage fails); its fail-closed report is still checked."
     ]
   },
-  "preregSha256": "40a4f66e0bc83fafdf3e3d78361da28ccf5632cf7102171153dcc387a25b59e2"
+  "preregSha256": "36535661b98c0e844288b2438269c2f80fc1b2c63b2fc445c8d9b3300a6c87d9"
 }

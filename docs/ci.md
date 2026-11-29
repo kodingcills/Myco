@@ -31,6 +31,13 @@ nothing is skipped or fails for lack of one.
 | `ci.yml` | `viewer verdict budget (…)` | only with the `perf` label | no |
 | `tif-170-race-diagnostics.yml` | `race x1` | only when the PR touches its paths | no |
 
+- **Check: a browser for the replay page check.** `check`, both macOS check shards and
+  `check affected` install
+  Chromium (headless shell) before any test step, in every mode, with the same cache and
+  install as the viewer verdict budget job: `test/watch/scrubber-e2e.test.ts` (RS-04,
+  #715) drives the replay page in a real browser under vitest. Without a browser that file
+  fails, never skips (`test/watch/scrubber-e2e-browser.test.ts` runs it with none and
+  checks). `test/ci-hygiene/test_ci_plan.py` pins the steps.
 - **Secret scan.** gitleaks 8.30.1, downloaded and checked against a pinned SHA-256
   (it matches upstream's `gitleaks_8.30.1_checksums.txt`). It scans only the commits
   the PR adds, with findings redacted in the log. Enable the same check locally with
@@ -341,7 +348,10 @@ the hygiene tests. Each executed step runs under the shell the runner would use:
 `shell:` declared that is `bash -e {0}`, which has no `pipefail` (`cmd | tee log` passes
 when `cmd` fails); only an explicit `shell: bash` adds it. Every `run` step of `check` and
 of each shard is executed once per command it calls (stub `pnpm`, `npm`, `sudo`), with only
-that command failing, and must fail every time. No required job,
+that command failing, and must fail every time. A `${{ }}` in a `run` text (the Chromium
+install's `runner.os` switch) is first replaced by the fixed value GitHub gives it on that
+job's runner (`--with-deps` on ubuntu, nothing on macOS), and the tests assert that
+rendering; an expression with no listed rendering fails them. No required job,
 no job it needs and none of their steps may carry `continue-on-error` or a `shell`
 override, nor may a job or workflow `defaults` set a shell (the same for the `attribution
 guard` workflow): either could turn a failure green. The workflow loader refuses a
@@ -350,6 +360,15 @@ only when every shard succeeded is GitHub's documented behaviour, not something 
 tests can execute; on run 46199769827 both shards failed and the report failed. These
 pins run in `ci hygiene (workflows)`, which is not one of the six required checks: a PR
 that breaks one turns that job red, and a reviewer must not merge past it.
+
+**Not covered: files written at install time (#835, open).** The pins check the
+`package.json` scripts the steps call, their `pre`/`post` hooks (for install, only
+`preinstall` and `postinstall`) and that no `.npmrc` is committed. They do not cover code
+that runs inside the pinned `pnpm install` step: a bare `install`, `prepare`, `preprepare`
+or `postprepare` script in either `package.json`, or a root `.pnpmfile.cjs`, can write an
+`.npmrc` with `script-shell` at install time, and then a failing `pnpm typecheck`, `lint`,
+`test` or `build` exits 0 (round-3 verifier D1, measured). `main` has the same exposure.
+Until #835 closes it, review is the only guard against such a script or file.
 
 **Cost.** A PR now takes two macOS runners instead of one, so it is exposed twice to a
 no-runner cancellation (below). Re-run the cancelled shard; `check (macos-latest)` re-runs

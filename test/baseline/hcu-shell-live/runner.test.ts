@@ -83,6 +83,8 @@ function fakeRun(
     boot?: "cold" | "fast" | null;
     halt?: (task: FcTask) => PlannerHalt | undefined;
     priced?: boolean;
+    /** #743: the n-th prepared trial's HCU stalls every action (lost mid-trial). */
+    hcuLost?: (task: FcTask, n: number) => boolean;
   } = {},
 ): Fake {
   const simulated = opts.simulated ?? true;
@@ -92,10 +94,12 @@ function fakeRun(
   const prepared: string[] = [];
   const released: string[] = [];
   let n = 0;
+  let prepares = 0;
   const env: TrialEnvironment = {
     simulated,
     async prepare(task) {
       prepared.push(task.taskId);
+      const lost = opts.hcuLost?.(task, prepares++) ?? false;
       const failure = opts.fail?.(task, n++);
       if (failure !== undefined) throw failure;
       haltNow = opts.halt?.(task);
@@ -117,8 +121,20 @@ function fakeRun(
           };
       const fake = fakeCalc({ ...t, fixtureCsv: csv });
       current = honest(t.cellRef, task.intent.newValue);
+      const connectGui = lost
+        ? async () => {
+            const gui = await fake.prepared.connectGui();
+            return {
+              screenshot: () => gui.screenshot(),
+              execute: async (action: Parameters<typeof gui.execute>[0]) => ({
+                ...(await gui.execute(action)),
+                outcome: "delivered-stalled" as const,
+              }),
+            };
+          }
+        : fake.prepared.connectGui;
       return {
-        prepared: { ...fake.prepared, fixtureSha256: sha(csv) },
+        prepared: { ...fake.prepared, connectGui, fixtureSha256: sha(csv) },
         params,
         target: t,
         bootClass: opts.boot === undefined ? "cold" : opts.boot,
@@ -314,6 +330,32 @@ describe("resume", () => {
     expect(fake.prepared).toEqual([TASKS[0]?.taskId, TASKS[0]?.taskId, TASKS[1]?.taskId]);
     const starts = readLedger(dir).filter((l) => l.type === "start");
     expect(starts.map((s) => (s as { attempt?: number }).attempt)).toEqual([1, 2, 1]);
+  });
+  it("#743: HCU lost mid-trial (a stall run) is a failed attempt (hcu-lost), re-run in place, never a row", async () => {
+    const dir = tmp();
+    const fake = fakeRun({ hcuLost: (_t, n) => n === 0 });
+    const r = await run(dir, fake, { maxTrials: 1 });
+    const lines = readLedger(dir);
+    const failed = lines.filter((l) => l.type === "failed");
+    expect(failed.map((l) => (l as { code?: string }).code)).toEqual(["hcu-lost"]);
+    expect(r).toMatchObject({ decided: 1, failed: 1, exhausted: [] });
+    expect(fake.prepared).toEqual([TASKS[0]?.taskId, TASKS[0]?.taskId]);
+    // Attempt 1 failed (no row), attempt 2 of the same trial is the one decided row.
+    expect(
+      lines
+        .filter((l) => ["start", "failed", "decided"].includes(String(l.type)))
+        .map((l) => [l.type, (l as { attempt?: number }).attempt ?? null]),
+    ).toEqual([
+      ["start", 1],
+      ["failed", null],
+      ["start", 2],
+      ["decided", null],
+    ]);
+  });
+  it("#743: HCU lost on every attempt: two identical hcu-lost failures abort, nothing decided", async () => {
+    const dir = tmp();
+    const r = await run(dir, fakeRun({ hcuLost: () => true }));
+    expect(r).toMatchObject({ status: "aborted", code: "hcu-lost", decided: 0, failed: 2 });
   });
   it("a trial that spends its 3 attempts is exhausted, and stays closed on resume", async () => {
     const dir = tmp();

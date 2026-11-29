@@ -182,12 +182,16 @@
         "sha256": "bdc71b6d4135901f3d5a9bf05ce4bcad8642b2d1dcb6b30083a42eaf9de7f30c"
       },
       {
+        "path": "src/capability/analysis-guard.ts",
+        "sha256": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358"
+      },
+      {
         "path": "src/foundry/stats.ts",
         "sha256": "3efa8f92d76c439c339bbd9637c4f207378d502d2392d690eef81f6071853582"
       },
       {
         "path": "src/skills/m-analysis.ts",
-        "sha256": "9c991fbc653ca4f42444136dd7551e5dfe915af4b36710a72ded0f851d0859ce"
+        "sha256": "9f1aa81348820a6df7480d3c42e5b2c7540a0df2c60a521a97c37b1f69c8ecef"
       },
       {
         "path": "src/skills/m-prereg.ts",

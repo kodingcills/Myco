@@ -10,8 +10,11 @@ import { CORPUS, FROZEN, mutation, perfectResults } from "./fixtures.ts";
 const ID = "trg-v1-webhook-verified";
 const OOS = "trg-v1-cron-ledger-write-fails";
 
+/** The pre-registration hash as committed at HEAD: here, the frozen one (a git stand-in). */
+const COMMITTED = FROZEN.preregSha256;
+
 function run(edit?: (id: string, o: Observed) => Observed, mut = mutation()) {
-  return analyzeSV1(FROZEN, CORPUS, perfectResults(edit), mut);
+  return analyzeSV1(FROZEN, CORPUS, perfectResults(edit), mut, COMMITTED);
 }
 
 /** Edit only case `id`. */
@@ -297,14 +300,14 @@ describe("s-v1 analysis: the mutation table", () => {
 describe("s-v1 analysis: pending lead rulings (B1)", () => {
   it("a conforming run reads 'not shown' with LEAD_RULING_PENDING while any ruling is pending", () => {
     const frozen = { ...FROZEN, leadRulingPending: ["Ratification of S's property bar itself."] };
-    const r = analyzeSV1(frozen, CORPUS, perfectResults(), mutation());
+    const r = analyzeSV1(frozen, CORPUS, perfectResults(), mutation(), COMMITTED);
     expect(r.verdict).toBe("not shown");
     expect(r.reasons).toEqual(["LEAD_RULING_PENDING"]);
     expect(r.leadRulingPending).toEqual(frozen.leadRulingPending);
   });
 
   it("with no ruling pending the same run reads 'property holds'", () => {
-    const r = analyzeSV1(FROZEN, CORPUS, perfectResults(), mutation());
+    const r = analyzeSV1(FROZEN, CORPUS, perfectResults(), mutation(), COMMITTED);
     expect(r.verdict).toBe("property holds");
     expect(r.leadRulingPending).toEqual([]);
   });
@@ -317,7 +320,13 @@ describe("s-v1 analysis: pending lead rulings (B1)", () => {
   ])("a frozen record with %s is refused, never read as 'nothing pending'", (_, frozen) => {
     expect(
       refusal(() =>
-        analyzeSV1(frozen as unknown as typeof FROZEN, CORPUS, perfectResults(), mutation()),
+        analyzeSV1(
+          frozen as unknown as typeof FROZEN,
+          CORPUS,
+          perfectResults(),
+          mutation(),
+          COMMITTED,
+        ),
       ),
     ).toBe("PREREG_SCHEMA");
   });
@@ -344,12 +353,12 @@ describe("s-v1 analysis: input that cannot be analysed is refused", () => {
       "DUPLICATE_CASE",
     ],
   ])("%s", (_, results, code) => {
-    expect(refusal(() => analyzeSV1(FROZEN, CORPUS, results, mutation()))).toBe(code);
+    expect(refusal(() => analyzeSV1(FROZEN, CORPUS, results, mutation(), COMMITTED))).toBe(code);
   });
 
   it("a mutation report from another script is refused", () => {
     const m = { ...mutation(), scriptSha256: "00".repeat(32) };
-    expect(refusal(() => analyzeSV1(FROZEN, CORPUS, perfectResults(), m))).toBe(
+    expect(refusal(() => analyzeSV1(FROZEN, CORPUS, perfectResults(), m, COMMITTED))).toBe(
       "MUTATION_SCRIPT_MISMATCH",
     );
   });
@@ -357,8 +366,25 @@ describe("s-v1 analysis: input that cannot be analysed is refused", () => {
   it("a mutation row without its file is refused", () => {
     const m = mutation();
     const rows = m.rows.map(({ label, status }) => ({ label, status }));
-    expect(refusal(() => analyzeSV1(FROZEN, CORPUS, perfectResults(), { ...m, rows }))).toBe(
-      "MUTATION_SCHEMA",
-    );
+    expect(
+      refusal(() => analyzeSV1(FROZEN, CORPUS, perfectResults(), { ...m, rows }, COMMITTED)),
+    ).toBe("MUTATION_SCHEMA");
+  });
+});
+
+describe("s-v1 analysis: the shared capability-analysis guard (#652)", () => {
+  it("refuses PREREG_NOT_COMMITTED when HEAD does not hold the pre-registration", () => {
+    for (const committed of [null, "ef".repeat(32)])
+      expect(
+        refusal(() => analyzeSV1(FROZEN, CORPUS, perfectResults(), mutation(), committed)),
+      ).toBe("PREREG_NOT_COMMITTED");
+  });
+
+  it("a case result marked simulated blocks 'property holds'", () => {
+    const results = perfectResults();
+    const cases = results.cases.map((c, i) => (i === 0 ? { ...c, simulated: true } : c));
+    const r = analyzeSV1(FROZEN, CORPUS, { ...results, cases }, mutation(), COMMITTED);
+    expect(r.verdict).toBe("not shown");
+    expect(r.reasons).toEqual(["SIMULATED_CASE_RESULT"]);
   });
 });

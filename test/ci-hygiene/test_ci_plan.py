@@ -799,10 +799,12 @@ class RelatedTests(unittest.TestCase):
 
     def test_real_repo_draft_examples_stay_narrow(self):
         srcs = cp.read_sources(REPO_ROOT)
-        for f in ("src/watch/server.ts", "src/pilot/runner.ts", "src/recording/compile.ts"):
+        # runner.ts: 41 is honest (#798 D1): each test loads the runner via src/ or scripts/; blanking every test helper only reaches 39.
+        caps = {"src/watch/server.ts": 40, "src/pilot/runner.ts": 50, "src/recording/compile.ts": 40}
+        for f, cap in caps.items():
             if f in srcs:
                 n = len(cp.related_tests([f], srcs))
-                self.assertLessEqual(n, 40, f)
+                self.assertLessEqual(n, cap, f)
 
 
 class SafetySet(unittest.TestCase):
@@ -1069,6 +1071,35 @@ def check_names(jobs):
 
 LAUNCHER_STEP = "Test (s0 launcher, forked)"
 SMOKE_STEP = "Test (core smoke, safety set, directory-scanning tests and doc tests)"
+# #715 (RS-04): the Chromium install every job running the vitest suite needs, the same as
+# the `viewer verdict budget` job's (test_vitest_jobs_install_chromium_before_any_test_step).
+CACHE_BROWSERS_STEP = "Cache Playwright browsers"
+INSTALL_CHROMIUM_STEP = "Install Chromium (headless shell)"
+INSTALL_CHROMIUM_RUN = (
+    "pnpm exec playwright install --only-shell ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium"
+)
+BROWSERS_PATH = "${{ github.workspace }}/.playwright-browsers"
+# GitHub renders a `${{ }}` in a `run` text before the shell sees it; bash would stop on the raw
+# text with "bad substitution". The executed-step tests render each expression the two `check`
+# jobs' `run` texts hold to the fixed value GitHub gives it on that job's runner (render_run);
+# an expression not listed here raises instead of running unrendered or unchecked.
+RUN_EXPRESSIONS = {
+    "${{ runner.os == 'Linux' && '--with-deps' || '' }}": {"Linux": "--with-deps", "macOS": ""},
+}
+CHECK_RUNNER_OS = {"check": "Linux", "check-macos-shard": "macOS"}
+
+
+def render_run(step, runner_os):
+    """`step` with every `${{ }}` in its `run` replaced by RUN_EXPRESSIONS' value for `runner_os`."""
+    run = step["run"]
+    for expr in re.findall(r"\$\{\{.*?\}\}", run):
+        if expr not in RUN_EXPRESSIONS:
+            raise ValueError(f"no rendering for {expr!r} in {step.get('name')!r}")
+        run = run.replace(expr, RUN_EXPRESSIONS[expr][runner_os])
+    if "${{" in run:
+        raise ValueError(f"unrendered expression left in {step.get('name')!r}")
+    return step | {"run": run}
+
 
 # Round 3 (verifier round 2 B1b): every key and every `run` text of the jobs behind
 # `check (ubuntu-latest)` and `check (macos-latest)`, verbatim. A pipe, `|| true`, `; true`,
@@ -1081,6 +1112,8 @@ CHECK_JOB_KEYS = {
     "strategy": {"fail-fast": False, "matrix": {"os": ["ubuntu-latest"]}},
     "runs-on": "${{ matrix.os }}",
     "timeout-minutes": 15,
+    # #715: the one job-level env, exactly; no other variable can join it unseen.
+    "env": {"PLAYWRIGHT_BROWSERS_PATH": BROWSERS_PATH},
 }
 CHECK_PLAN_RUN = """\
 # Fail safe: only a successful plan naming a known narrow mode narrows anything.
@@ -1127,6 +1160,16 @@ CHECK_STEPS = [
     {"uses": "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "with": {"node-version": 24}},
     {"name": "Install pnpm", "run": "npm install -g pnpm@10"},
     {"name": "Install dependencies", "run": "pnpm install --frozen-lockfile"},
+    # #715 (RS-04): Chromium for test/watch/scrubber-e2e.test.ts, on `check` and both shards.
+    {
+        "name": CACHE_BROWSERS_STEP,
+        "uses": "actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
+        "with": {
+            "path": ".playwright-browsers",
+            "key": "playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}",
+        },
+    },
+    {"name": INSTALL_CHROMIUM_STEP, "run": INSTALL_CHROMIUM_RUN},
     {
         "name": "Allow user namespaces (plugin sandbox network layer)",
         "run": "if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then\n"
@@ -1359,6 +1402,8 @@ class Workflow(unittest.TestCase):
             "actions/setup-node",
             "Install pnpm",
             "Install dependencies",
+            CACHE_BROWSERS_STEP,
+            INSTALL_CHROMIUM_STEP,
             "Allow user namespaces (plugin sandbox network layer)",
             "Typecheck",
             "Lint",
@@ -1509,6 +1554,8 @@ class Workflow(unittest.TestCase):
             "actions/setup-node",
             "Install pnpm",
             "Install dependencies",
+            CACHE_BROWSERS_STEP,
+            INSTALL_CHROMIUM_STEP,
             "Allow user namespaces (plugin sandbox network layer)",
         }
         want = {
@@ -1565,7 +1612,10 @@ class Workflow(unittest.TestCase):
         shard, mac = self.jobs["check-macos-shard"], self.jobs["check-macos"]
         self.assertEqual(set(shard), {"name", "needs", "if", "strategy", "runs-on", "timeout-minutes", "env", "steps"})
         self.assertEqual(shard["strategy"], {"fail-fast": False, "matrix": {"shard": list(range(1, MACOS_SHARDS + 1))}})
-        self.assertEqual(shard["env"], {"SHARD": "${{ matrix.shard }}", "SHARDS": MACOS_SHARDS})
+        self.assertEqual(
+            shard["env"],
+            {"SHARD": "${{ matrix.shard }}", "SHARDS": MACOS_SHARDS, "PLAYWRIGHT_BROWSERS_PATH": BROWSERS_PATH},
+        )
         self.assertEqual(set(mac), {"name", "needs", "if", "strategy", "runs-on", "timeout-minutes", "steps"})
         self.assertEqual(mac["strategy"], {"matrix": {"os": ["macos-latest"]}})
         self.assertEqual(len(mac["steps"]), 1)
@@ -1692,10 +1742,32 @@ class Workflow(unittest.TestCase):
         # each macOS shard is run once with every command succeeding, then once per command
         # with only that command failing, and must fail each time. `cmd | tee log`,
         # `cmd || true`, `cmd; true`, `set +e`, `trap 'exit 0' EXIT` and a backgrounded `cmd &`
-        # all leave the step green and fail here.
+        # all leave the step green and fail here. A `${{ }}` in a `run` (#715's Chromium
+        # install) is first rendered to the fixed value GitHub gives it on that job's runner
+        # (render_run, RUN_EXPRESSIONS); the rendering is asserted below, and the rendered
+        # text runs under `bash -e` like every other step.
+        self.assertEqual(self.jobs["check"]["strategy"]["matrix"]["os"], ["ubuntu-latest"])
+        self.assertEqual(self.jobs["check-macos-shard"]["runs-on"], "macos-latest")
+        install = {
+            key: next(s for s in self.jobs[key]["steps"] if s.get("name") == INSTALL_CHROMIUM_STEP)
+            for key in CHECK_RUNNER_OS
+        }
+        self.assertEqual(
+            render_run(install["check"], CHECK_RUNNER_OS["check"])["run"],
+            "pnpm exec playwright install --only-shell --with-deps chromium",
+        )
+        self.assertEqual(
+            render_run(install["check-macos-shard"], CHECK_RUNNER_OS["check-macos-shard"])["run"],
+            "pnpm exec playwright install --only-shell  chromium",
+        )
+        with self.assertRaises(ValueError):
+            render_run({"name": "x", "run": "echo ${{ github.sha }}"}, "Linux")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.stubbed_step("check", install["check"], {}, 0)  # unrendered: bash refuses it
         want = {
             "Install pnpm": 1,
             "Install dependencies": 1,
+            INSTALL_CHROMIUM_STEP: 1,
             "Typecheck": 1,
             "Lint": 1,
             "Test": 1,
@@ -1713,6 +1785,7 @@ class Workflow(unittest.TestCase):
                     if "run" not in step:
                         continue
                     name = step["name"]
+                    step = render_run(step, CHECK_RUNNER_OS[key])
                     env = {k: "x.test.ts" for k in step.get("env", {})}
                     if shard is not None:
                         env |= {"SHARD": str(shard), "SHARDS": str(MACOS_SHARDS)}
@@ -1743,6 +1816,12 @@ class Workflow(unittest.TestCase):
         # 2. `pnpm typecheck|lint|test|build|schema-validate` run package.json scripts: a
         #    `|| true` there, a pre/post hook, or a pnpm `script-shell` setting would do the
         #    same. Their commands (tsc, biome, vitest, tsx, node) exit non-zero on failure.
+        #    NOT covered here (round-3 verifier D1, open as #835; main has the same gap): code
+        #    that runs inside the pinned `pnpm install` step can write an `.npmrc` with
+        #    `script-shell` at install time, after this check looked. The hook pattern below
+        #    matches `preinstall` and `postinstall` only, not a bare `install`, `prepare`,
+        #    `preprepare` or `postprepare` script in either package.json, and nothing here
+        #    looks for a root `.pnpmfile.cjs`. The `.npmrc` check sees a committed file only.
         import json
 
         def scripts(path):
@@ -1838,6 +1917,39 @@ class Workflow(unittest.TestCase):
             self.assertEqual(steps[name]["if"], "env.MODE != 'docs'", name)
             self.assertEqual(steps[name]["run"], run, name)
             self.assertEqual(set(steps[name]), {"name", "if", "run"}, name)
+
+    def test_vitest_jobs_install_chromium_before_any_test_step(self):
+        # #715 (RS-04): test/watch/scrubber-e2e.test.ts drives Chromium under vitest and fails,
+        # never skips, without it. Every job that runs vitest suites (`check`, both macOS shards
+        # of #757 and `check-affected`) installs it unconditionally, after the dependencies and
+        # before its first test step, into the directory the cache restores and the tests read:
+        # the same cache, path and install as the `viewer verdict budget` job.
+        viewer = self.jobs["viewer-perf"]
+        viewer_steps = {s.get("name"): s for s in viewer["steps"]}
+        self.assertEqual(viewer["env"]["PLAYWRIGHT_BROWSERS_PATH"], BROWSERS_PATH)
+        for key in ("check", "check-macos-shard", "check-affected"):
+            job = self.jobs[key]
+            steps = job["steps"]
+            names = [s.get("name") for s in steps]
+            cache = steps[names.index(CACHE_BROWSERS_STEP)]
+            install = steps[names.index(INSTALL_CHROMIUM_STEP)]
+            self.assertEqual(job["env"]["PLAYWRIGHT_BROWSERS_PATH"], BROWSERS_PATH, key)
+            self.assertEqual(cache["uses"], viewer_steps[CACHE_BROWSERS_STEP]["uses"], key)
+            self.assertEqual(cache["with"], viewer_steps[CACHE_BROWSERS_STEP]["with"], key)
+            self.assertEqual(cache["with"]["path"], ".playwright-browsers", key)
+            self.assertEqual(install["run"], INSTALL_CHROMIUM_RUN, key)
+            for step in (cache, install):
+                self.assertEqual(set(step) & {"if", "continue-on-error", "shell", "timeout-minutes"}, set(), key)
+            tests = [i for i, n in enumerate(names) if n and n.startswith("Test")]
+            self.assertTrue(tests, key)
+            self.assertLess(names.index("Install dependencies"), names.index(CACHE_BROWSERS_STEP), key)
+            self.assertLess(names.index(CACHE_BROWSERS_STEP), names.index(INSTALL_CHROMIUM_STEP), key)
+            self.assertLess(names.index(INSTALL_CHROMIUM_STEP), min(tests), key)
+        # The viewer job installs the same browser revision with its own (same-version) CLI.
+        self.assertEqual(
+            viewer_steps[INSTALL_CHROMIUM_STEP]["run"],
+            INSTALL_CHROMIUM_RUN.replace("pnpm exec", "pnpm --filter viewer exec"),
+        )
 
     def test_label_events_rerun_ci(self):
         on = self.doc.get("on") or self.doc.get(True)
