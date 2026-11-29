@@ -17,12 +17,19 @@
  *    is a Claude model id; every other row must say simulated;
  *  - COST: an estimate is token-derived, so a non-null `estimateUsd` needs both token counts
  *    (an unmeasured cost is null, never 0);
+ *  - POLICY: track O's decision log (`harness.policy`, #600) is consistent and is one the host
+ *    guard can write (`policyIssues` below);
  *  - the cleanliness scan (`clean.ts`) over every string, and over every blob when given;
  *  - BLOB_*: every observation's file is present, hashes to its name and size, and no blob is
  *    unreferenced.
  */
 import { createHash } from "node:crypto";
-import { EPISODE_SCHEMA, episodeSchema } from "../../schemas/episode.ts";
+import {
+  EPISODE_POLICY_MAX_ENTRIES,
+  EPISODE_POLICY_RULE_CODES,
+  EPISODE_SCHEMA,
+  episodeSchema,
+} from "../../schemas/episode.ts";
 import { validateSchema } from "../../schemas/validate.ts";
 import {
   blobIssues,
@@ -53,6 +60,7 @@ export type EpisodeIssueCode =
   | "GROUND_TRUTH"
   | "SIMULATED"
   | "COST"
+  | "POLICY"
   | "BLOB_MISSING"
   | "BLOB_HASH"
   | "BLOB_UNREFERENCED"
@@ -82,6 +90,69 @@ export const sha256Hex = (bytes: Uint8Array | string): string =>
 export function episodeIdOf(episode: Omit<Episode, "episodeId"> & { episodeId?: string }): string {
   const { episodeId: _ignored, ...rest } = episode;
   return sha256Hex(canonicalJson(rest));
+}
+
+const POLICY_RULE_CODES: ReadonlySet<string> = new Set(EPISODE_POLICY_RULE_CODES);
+/** Fail-closed codes the guard records with no deciding rule (policy id null). */
+const POLICY_NO_RULE_CODES: ReadonlySet<string> = new Set([
+  "POLICY_ACTION_UNRECOGNISED",
+  "POLICY_ENGINE_ERROR",
+  "POLICY_ENGINE_TIMEOUT",
+]);
+
+/**
+ * The POLICY rules over `harness.policy` (track O's decision log, #600) that a schema cannot
+ * say. The record is the host guard's; these refuse one that is garbled or forged:
+ *  - it is present only under `flags.policy: true`, and a gated trial that says policies were on
+ *    carries it;
+ *  - entries are numbered 1..n in order (the guard's own action sequence);
+ *  - `decisions` counts the whole log: equal to the entries' tally when not truncated; when
+ *    truncated, the entries are exactly the cap and the counts cover more than they show;
+ *  - each entry is one the guard can write: `allow` exactly with `POLICY_ALLOWED` and no policy
+ *    id; a rule's code with that rule's opaque id; the no-rule fail-closed codes as a deny with
+ *    no id; an unparseable config as a deny with its id.
+ */
+function policyIssues(
+  ep: Episode,
+  bad: (code: EpisodeIssueCode, path: string, message: string) => void,
+): void {
+  const p = ep.harness.policy;
+  const at = "$.harness.policy";
+  if (p === undefined) {
+    if (ep.provenance.source === "gated-trial" && ep.harness.flags.policy === true)
+      bad("POLICY", at, "a gated trial with policies on carries the guard's decision log");
+    return;
+  }
+  if (ep.harness.flags.policy !== true)
+    bad("POLICY", "$.harness.flags.policy", "a policy decision log needs flags.policy true");
+  const tally = { allow: 0, deny: 0, requireApproval: 0 };
+  for (const [i, e] of p.entries.entries()) {
+    const where = `${at}.entries[${i}]`;
+    if (e.actionSeq !== i + 1) bad("POLICY", where, `actionSeq ${e.actionSeq}, expected ${i + 1}`);
+    if (e.decision === "allow") tally.allow += 1;
+    else if (e.decision === "deny") tally.deny += 1;
+    else tally.requireApproval += 1;
+    const ok =
+      e.code === "POLICY_ALLOWED"
+        ? e.decision === "allow" && e.policyId === null
+        : POLICY_RULE_CODES.has(e.code)
+          ? e.decision !== "allow" && e.policyId !== null
+          : POLICY_NO_RULE_CODES.has(e.code)
+            ? e.decision === "deny" && e.policyId === null
+            : e.decision === "deny" && e.policyId !== null; // POLICY_CONFIG_INVALID
+    if (!ok) bad("POLICY", where, "not a decision the policy guard records");
+  }
+  const d = p.decisions;
+  const total = d.allow + d.deny + d.requireApproval;
+  const consistent = p.truncated
+    ? p.entries.length === EPISODE_POLICY_MAX_ENTRIES &&
+      total > EPISODE_POLICY_MAX_ENTRIES &&
+      d.allow >= tally.allow &&
+      d.deny >= tally.deny &&
+      d.requireApproval >= tally.requireApproval
+    : d.allow === tally.allow && d.deny === tally.deny && d.requireApproval === tally.requireApproval;
+  if (!consistent)
+    bad("POLICY", `${at}.decisions`, "the decision counts do not match the log's entries");
 }
 
 export function validateEpisode(
@@ -219,6 +290,9 @@ export function validateEpisode(
       "$.harness.cost",
       "a cost estimate is token-derived: unmeasured tokens mean null, never 0",
     );
+
+  // POLICY (#600)
+  policyIssues(ep, bad);
 
   // BLOBS
   if (options.blobs !== undefined) {

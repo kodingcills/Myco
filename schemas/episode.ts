@@ -58,6 +58,48 @@ export const MAX_ACTIONS = 1000;
 export const MAX_OBSERVATIONS = 500;
 export const MAX_TEXT = 4000;
 
+/**
+ * Track O's policy decision log (`harness.policy`, #600). These mirror `src/policy/codes.ts` and
+ * `src/policy/guard.ts`, which this file must not import: the gate reaches this file through
+ * `src/episode/`, and the gate never reaches the policy engine (`test/policy/boundary.test.ts`).
+ * `test/episode/policy-record.test.ts` pins every list equal to the engine's.
+ */
+export const EPISODE_POLICY_LOG_SCHEMA = "myco.policy.log/1" as const;
+export const EPISODE_POLICY_MAX_ENTRIES = 1000;
+export const EPISODE_POLICY_DECISIONS = ["allow", "deny", "require-approval"] as const;
+export const EPISODE_POLICY_CODES = [
+  "POLICY_ALLOWED",
+  "POLICY_OVERWRITE_ORIGINAL",
+  "POLICY_WRITE_OUTSIDE_SCOPE",
+  "POLICY_CREDENTIAL_INPUT",
+  "POLICY_APP_NOT_ALLOWED",
+  "POLICY_DESTRUCTIVE_LIMIT",
+  "POLICY_FLAGGED_SCREEN",
+  "POLICY_ACTION_UNRECOGNISED",
+  "POLICY_ENGINE_ERROR",
+  "POLICY_ENGINE_TIMEOUT",
+  "POLICY_CONFIG_INVALID",
+] as const;
+/** The codes a matching declared rule records (one per rule kind); the rest are allow or fail-closed. */
+export const EPISODE_POLICY_RULE_CODES = [
+  "POLICY_OVERWRITE_ORIGINAL",
+  "POLICY_WRITE_OUTSIDE_SCOPE",
+  "POLICY_CREDENTIAL_INPUT",
+  "POLICY_APP_NOT_ALLOWED",
+  "POLICY_DESTRUCTIVE_LIMIT",
+  "POLICY_FLAGGED_SCREEN",
+] as const;
+export const EPISODE_POLICY_ACTUATORS = [
+  "app-adapter.act",
+  "desktop-transport.act",
+  "linux-actuator.act",
+  "cross-app.calc-set",
+  "cross-app.writer-append",
+  "action-router.policy",
+] as const;
+/** The opaque policy id the engine derives (`pol-<12 hex>`); never the rule's own name. */
+export const EPISODE_POLICY_ID_PATTERN = "^pol-[0-9a-f]{12}$";
+
 const sha256Hex: JsonSchema = { type: "string", pattern: "^[0-9a-f]{64}$" };
 const nullableSha: JsonSchema = { anyOf: [sha256Hex, { type: "null" }] };
 const id: JsonSchema = { type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$" };
@@ -376,6 +418,49 @@ export const episodeSchema: JsonSchema = {
               },
             },
           ],
+        },
+        /**
+         * Track O (#600): the host guard's decision log, present exactly when the attempt ran
+         * under a policy guard (absent, not null, otherwise, so an episode written without one
+         * keeps its bytes and id). Closed values only: the agent can neither write into it nor
+         * choose what it holds. `validateEpisode` adds the POLICY rules a schema cannot say.
+         */
+        policy: {
+          type: "object",
+          additionalProperties: false,
+          required: ["schema", "configSha256", "truncated", "decisions", "entries"],
+          properties: {
+            schema: { const: EPISODE_POLICY_LOG_SCHEMA },
+            configSha256: sha256Hex,
+            truncated: { type: "boolean" },
+            decisions: {
+              type: "object",
+              additionalProperties: false,
+              required: ["allow", "deny", "requireApproval"],
+              properties: { allow: nonNegInt, deny: nonNegInt, requireApproval: nonNegInt },
+            },
+            entries: {
+              type: "array",
+              maxItems: EPISODE_POLICY_MAX_ENTRIES,
+              items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["actionSeq", "actuator", "policyId", "decision", "code"],
+                properties: {
+                  actionSeq: { type: "integer", minimum: 1 },
+                  actuator: { type: "string", enum: [...EPISODE_POLICY_ACTUATORS] },
+                  policyId: {
+                    anyOf: [
+                      { type: "string", pattern: EPISODE_POLICY_ID_PATTERN },
+                      { type: "null" },
+                    ],
+                  },
+                  decision: { type: "string", enum: [...EPISODE_POLICY_DECISIONS] },
+                  code: { type: "string", enum: [...EPISODE_POLICY_CODES] },
+                },
+              },
+            },
+          },
         },
       },
     },

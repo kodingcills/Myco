@@ -76,6 +76,12 @@ export interface GuardDecision {
 
 const NO_HOLD: DestructiveHold = Object.freeze({ commit: () => {}, release: () => {} });
 
+export interface PolicyDecisionCounts {
+  readonly allow: number;
+  readonly deny: number;
+  readonly requireApproval: number;
+}
+
 /** The per-trial row a pack is built from (`./pack.ts`). */
 export interface PolicyRow {
   readonly schema: typeof POLICY_ROW_SCHEMA;
@@ -83,11 +89,32 @@ export interface PolicyRow {
   readonly trialKey: string;
   readonly policed: boolean;
   readonly policyConfigSha256: string | null;
-  readonly decisions: {
-    readonly allow: number;
-    readonly deny: number;
-    readonly requireApproval: number;
-  };
+  readonly decisions: PolicyDecisionCounts;
+}
+
+/**
+ * At most this many decisions are written into a `PolicyRecord`. `myco.episode/1` caps
+ * `harness.policy.entries` at the same number (`EPISODE_POLICY_MAX_ENTRIES`, which cannot import
+ * this module); `test/policy/record.test.ts` pins the two equal.
+ */
+export const MAX_POLICY_RECORD_ENTRIES = 1000;
+
+/** One decision as the run record and the episode keep it: the log entry without the hash. */
+export interface PolicyRecordEntry {
+  readonly actionSeq: number;
+  readonly actuator: ActuatorId;
+  readonly policyId: string | null;
+  readonly decision: PolicyDecisionKind;
+  readonly code: PolicyDecisionCode;
+}
+
+/** The trial's policy decision log, `myco.policy.log/1` (`PolicyGuard.record`). */
+export interface PolicyRecord {
+  readonly schema: typeof POLICY_LOG_SCHEMA;
+  readonly configSha256: string;
+  readonly truncated: boolean;
+  readonly decisions: PolicyDecisionCounts;
+  readonly entries: readonly PolicyRecordEntry[];
 }
 
 /** Thrown by a facts reducer for an action it cannot reduce: the action is denied. */
@@ -302,7 +329,7 @@ export class PolicyGuard {
     return Object.freeze([...this.#log]);
   }
 
-  row(arm: string, trialKey: string): PolicyRow {
+  #counts(): PolicyDecisionCounts {
     let allow = 0;
     let deny = 0;
     let requireApproval = 0;
@@ -311,13 +338,45 @@ export class PolicyGuard {
       else if (e.decision === "deny") deny += 1;
       else requireApproval += 1;
     }
+    return Object.freeze({ allow, deny, requireApproval });
+  }
+
+  row(arm: string, trialKey: string): PolicyRow {
     return Object.freeze({
       schema: POLICY_ROW_SCHEMA,
       arm,
       trialKey,
       policed: true,
       policyConfigSha256: this.#engine.configSha256,
-      decisions: Object.freeze({ allow, deny, requireApproval }),
+      decisions: this.#counts(),
+    });
+  }
+
+  /**
+   * The trial's decision log as the run record and the episode keep it (#600): a frozen snapshot
+   * built field by field from the host log, so it holds closed values only (an integer, two
+   * enums, an opaque id, a digest) and nothing the agent sent. The agent has no path to it: the
+   * guard is host-side and this method takes no argument. `decisions` counts the whole log;
+   * `entries` holds its first `MAX_POLICY_RECORD_ENTRIES` decisions, and `truncated` says whether
+   * any were left out.
+   */
+  record(): PolicyRecord {
+    const entries = this.#log.slice(0, MAX_POLICY_RECORD_ENTRIES).map(
+      (e): PolicyRecordEntry =>
+        Object.freeze({
+          actionSeq: e.actionSeq,
+          actuator: e.actuator,
+          policyId: e.policyId,
+          decision: e.decision,
+          code: e.code,
+        }),
+    );
+    return Object.freeze({
+      schema: POLICY_LOG_SCHEMA,
+      configSha256: this.#engine.configSha256,
+      truncated: this.#log.length > MAX_POLICY_RECORD_ENTRIES,
+      decisions: this.#counts(),
+      entries: Object.freeze(entries),
     });
   }
 }

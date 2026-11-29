@@ -29,6 +29,7 @@
  */
 import type { ReasonCode } from "../gate/api.ts";
 import {
+  type GatedPolicyRecord,
   type GatedTrialOptions,
   type GatedTrialOutcome,
   runGatedTrial,
@@ -42,6 +43,7 @@ import type {
   EpisodeFaultClass,
   EpisodeGroundTruth,
   EpisodeHarness,
+  EpisodePolicyRecord,
   EpisodeTask,
 } from "./types.ts";
 
@@ -58,7 +60,11 @@ export interface EpisodeCapture {
   readonly store: EpisodeStore;
   /** The task's public description (ids and hashes; the instruction text when known). */
   readonly task: Omit<EpisodeTask, "family">;
-  readonly harness: Omit<EpisodeHarness, "corrections" | "fault" | "cost" | "flags" | "timing"> & {
+  /** Never `policy`: the decision log comes from the trial's guard (`opts.policy`), not the caller. */
+  readonly harness: Omit<
+    EpisodeHarness,
+    "corrections" | "fault" | "cost" | "flags" | "timing" | "policy"
+  > & {
     readonly cost?: Partial<Omit<EpisodeHarness["cost"], "basis">>;
     readonly flags?: Partial<EpisodeHarness["flags"]>;
     readonly timing?: Partial<EpisodeHarness["timing"]>;
@@ -150,6 +156,14 @@ export async function runGatedTrialWithEpisode(
       return { status: "error", error };
     }
   };
+  // Track O (#600): the guard's decision log. On a decided trial it is the run record's own
+  // snapshot (`outcome.policy`); when the trial threw or was refused there is no such outcome,
+  // so it is read from the guard itself. Never from the capture: the caller cannot supply or
+  // edit it, and the agent has no path to the guard. `validateEpisode` refuses a record off the
+  // closed lists, so the cast below admits nothing the schema would not.
+  let decidedPolicy: GatedPolicyRecord | undefined;
+  const policyRecord = (): EpisodePolicyRecord | undefined =>
+    (decidedPolicy ?? opts.policy?.record()) as EpisodePolicyRecord | undefined;
   const write = (
     draft: Pick<EpisodeDraft, "outcome" | "gate" | "groundTruth"> & {
       fault: EpisodeHarness["fault"];
@@ -157,7 +171,20 @@ export async function runGatedTrialWithEpisode(
     },
   ): WriteResult => {
     const snap = recorder.snapshot();
-    const { cost, flags, timing, ...harness } = capture.harness;
+    // A `policy` the caller smuggles in past the type is dropped, never written.
+    const {
+      cost,
+      flags: declaredFlags,
+      timing,
+      policy: _dropped,
+      ...harness
+    } = capture.harness as EpisodeCapture["harness"] & { readonly policy?: unknown };
+    const policy = policyRecord();
+    // A guard ran exactly when there is a record: the flag follows it, never the caller.
+    const flags =
+      policy === undefined
+        ? declaredFlags
+        : { ...declaredFlags, policy: true };
     return capture.store.record(
       {
         outcome: draft.outcome,
@@ -175,6 +202,7 @@ export async function runGatedTrialWithEpisode(
           ...(cost ? { cost } : {}),
           ...(flags ? { flags } : {}),
           ...(timing ? { timing } : {}),
+          ...(policy === undefined ? {} : { policy }),
         },
         provenance: {
           source: "gated-trial",
@@ -219,6 +247,7 @@ export async function runGatedTrialWithEpisode(
   }
 
   const { result } = outcome;
+  decidedPolicy = outcome.policy;
   const gate = {
     verdict: result.verdict,
     accepted: result.accepted,

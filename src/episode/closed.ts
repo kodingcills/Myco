@@ -44,6 +44,11 @@ import {
   EPISODE_COST_BASIS,
   EPISODE_FAULT_CLASSES,
   EPISODE_OUTCOMES,
+  EPISODE_POLICY_ACTUATORS,
+  EPISODE_POLICY_CODES,
+  EPISODE_POLICY_DECISIONS,
+  EPISODE_POLICY_ID_PATTERN,
+  EPISODE_POLICY_LOG_SCHEMA,
   EPISODE_SCHEMA,
   EPISODE_SOURCES,
 } from "../../schemas/episode.ts";
@@ -193,6 +198,19 @@ export const FIELD_TREATMENT: Readonly<Record<string, Treatment>> = {
   "$.harness.cost.basis": oneOf(EPISODE_COST_BASIS),
   "$.harness.fault.class": oneOf(...EPISODE_FAULT_CLASSES),
   "$.harness.fault.code": closed(/^[A-Z0-9_]{1,64}$/),
+  // Track O's decision log (#600): closed values only, never free text. A value off its
+  // vocabulary refuses the export by path. The opaque policy id is hex from a digest of the host
+  // config, so it is exempt from the identity check like a digest.
+  "$.harness.policy.schema": oneOf(EPISODE_POLICY_LOG_SCHEMA),
+  "$.harness.policy.configSha256": digest,
+  "$.harness.policy.entries[].actuator": oneOf(...EPISODE_POLICY_ACTUATORS),
+  "$.harness.policy.entries[].policyId": {
+    kind: "closed",
+    grammar: new RegExp(EPISODE_POLICY_ID_PATTERN),
+    exempt: true,
+  },
+  "$.harness.policy.entries[].decision": oneOf(...EPISODE_POLICY_DECISIONS),
+  "$.harness.policy.entries[].code": oneOf(...EPISODE_POLICY_CODES),
   "$.provenance.source": oneOf(...EPISODE_SOURCES),
   "$.provenance.runId": id,
   "$.provenance.trialKey": id,

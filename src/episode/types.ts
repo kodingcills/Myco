@@ -6,6 +6,10 @@ import type {
   EPISODE_COST_BASIS,
   EPISODE_FAULT_CLASSES,
   EPISODE_OUTCOMES,
+  EPISODE_POLICY_ACTUATORS,
+  EPISODE_POLICY_CODES,
+  EPISODE_POLICY_DECISIONS,
+  EPISODE_POLICY_LOG_SCHEMA,
   EPISODE_SCHEMA,
   EPISODE_SOURCES,
 } from "../../schemas/episode.ts";
@@ -127,6 +131,30 @@ export interface EpisodeHarness {
     readonly outputTokens: number | null;
   };
   readonly fault: { readonly class: EpisodeFaultClass; readonly code: string | null } | null;
+  /** Track O (#600): the host guard's decision log; absent when no guard ran. */
+  readonly policy?: EpisodePolicyRecord;
+}
+
+/** One policy decision (`myco.policy.log/1` entry): closed values only. */
+export interface EpisodePolicyEntry {
+  readonly actionSeq: number;
+  readonly actuator: (typeof EPISODE_POLICY_ACTUATORS)[number];
+  readonly policyId: string | null;
+  readonly decision: (typeof EPISODE_POLICY_DECISIONS)[number];
+  readonly code: (typeof EPISODE_POLICY_CODES)[number];
+}
+
+/** The host policy guard's decision log for this attempt (`PolicyGuard.record()`). */
+export interface EpisodePolicyRecord {
+  readonly schema: typeof EPISODE_POLICY_LOG_SCHEMA;
+  readonly configSha256: string;
+  readonly truncated: boolean;
+  readonly decisions: {
+    readonly allow: number;
+    readonly deny: number;
+    readonly requireApproval: number;
+  };
+  readonly entries: readonly EpisodePolicyEntry[];
 }
 
 export interface AttemptLedgerRef {

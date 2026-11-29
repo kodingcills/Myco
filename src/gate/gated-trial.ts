@@ -90,6 +90,68 @@ export interface GatedTrialOptions {
    * verdict (docs/handoff/security.md §4).
    */
   readonly handoff?: GatedTrialHandoff;
+  /**
+   * Capability track O (#600): the trial's host policy guard (`PolicyGuard` from `startPolicy`
+   * satisfies it). Once the gate has decided, this function takes one snapshot of the guard's
+   * decision log and puts it on the `decided` outcome as `policy`, so the run record's field
+   * comes from the guard, never from a caller remembering to write it. The guard is never
+   * passed to the gate, the vault or the agent, and its log is read only after the agent
+   * stopped and the gate decided: it cannot change the verdict. Structural on purpose: the gate
+   * never imports the policy engine (`test/policy/boundary.test.ts`).
+   */
+  readonly policy?: GatedTrialPolicy;
+}
+
+/** One policy decision as the run record keeps it (`myco.policy.log/1`; closed values only). */
+export interface GatedPolicyEntry {
+  readonly actionSeq: number;
+  readonly actuator: string;
+  readonly policyId: string | null;
+  readonly decision: string;
+  readonly code: string;
+}
+
+/** The run record's `policy` field: the host guard's decision log for this trial. */
+export interface GatedPolicyRecord {
+  readonly schema: "myco.policy.log/1";
+  readonly configSha256: string;
+  readonly truncated: boolean;
+  readonly decisions: {
+    readonly allow: number;
+    readonly deny: number;
+    readonly requireApproval: number;
+  };
+  readonly entries: readonly GatedPolicyEntry[];
+}
+
+/** The policy side of one gated trial (track O). `PolicyGuard` satisfies it. */
+export interface GatedTrialPolicy {
+  record(): GatedPolicyRecord;
+}
+
+/** A frozen copy of the guard's record, read field by field (nothing else rides along). */
+function policySnapshot(r: GatedPolicyRecord): GatedPolicyRecord {
+  return Object.freeze({
+    schema: r.schema,
+    configSha256: r.configSha256,
+    truncated: r.truncated,
+    decisions: Object.freeze({
+      allow: r.decisions.allow,
+      deny: r.decisions.deny,
+      requireApproval: r.decisions.requireApproval,
+    }),
+    entries: Object.freeze(
+      r.entries.map((e) =>
+        Object.freeze({
+          actionSeq: e.actionSeq,
+          actuator: e.actuator,
+          policyId: e.policyId,
+          decision: e.decision,
+          code: e.code,
+        }),
+      ),
+    ),
+  });
 }
 
 /** The handoff side of one gated trial (track N). `HandoffBroker` satisfies `broker`. */
@@ -119,6 +181,8 @@ export type GatedTrialOutcome =
       readonly corrections: "on" | "off";
       /** Track N: the broker's log, present exactly when the trial ran with `handoff`. */
       readonly handoffs?: HandoffLog;
+      /** Track O (#600): the guard's decision log, present exactly when the trial ran with `policy`. */
+      readonly policy?: GatedPolicyRecord;
     };
 
 function frozenPlan(plan: AgentLaunchPlan): AgentLaunchPlan {
@@ -190,6 +254,8 @@ export async function runGatedTrial(opts: GatedTrialOptions): Promise<GatedTrial
   opts.vault.capture(opts.runId, await opts.transport.captureAfterStop());
   const result = await gate.check({ taskId: task.id, runId: opts.runId });
   const corrections = opts.corrections?.families.includes(task.family.id) ? "on" : "off";
+  // Track O: read only now, after the agent stopped and the gate decided.
+  const policy = opts.policy ? policySnapshot(opts.policy.record()) : undefined;
   return {
     status: "decided",
     audit,
@@ -197,5 +263,6 @@ export async function runGatedTrial(opts: GatedTrialOptions): Promise<GatedTrial
     result,
     corrections,
     ...(handoff ? { handoffs: handoff.broker.log() } : {}),
+    ...(policy ? { policy } : {}),
   };
 }
