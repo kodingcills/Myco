@@ -202,13 +202,13 @@ describe("t-v1 analysis", () => {
   });
 
   it.each([
-    ["another schema", { schema: "x" }, "RESULTS_INVALID"],
-    ["no rows", { rows: undefined }, "RESULTS_INVALID"],
-    ["no mutation results", { mutation: undefined }, "RESULTS_INVALID"],
-    ["results claiming evidence", { evidence: true }, "RESULTS_CLAIM_EVIDENCE"],
-    ["another corpus", { corpus: "byo-v2" }, "CORPUS_MISMATCH"],
-    ["another corpus manifest", { corpusManifestSha256: "0".repeat(64) }, "CORPUS_MISMATCH"],
-  ])("%s: refused %s", (_, patch, code) => {
+    ["another schema", "RESULTS_INVALID", { schema: "x" }],
+    ["no rows", "RESULTS_INVALID", { rows: undefined }],
+    ["no mutation results", "RESULTS_INVALID", { mutation: undefined }],
+    ["results claiming evidence", "RESULTS_CLAIM_EVIDENCE", { evidence: true }],
+    ["another corpus", "CORPUS_MISMATCH", { corpus: "byo-v2" }],
+    ["another corpus manifest", "CORPUS_MISMATCH", { corpusManifestSha256: "0".repeat(64) }],
+  ])("%s: refused %s", (_, code, patch) => {
     expect(refusal(() => analyze({ ...goodResults(), ...patch }))).toBe(code);
   });
 
