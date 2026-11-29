@@ -610,19 +610,23 @@ describe("2. leakage: planted markers never reach agent-facing output", () => {
   /** Additionally never inside a correction (they are in evidenceRefs by the v1 contract). */
   const NEVER_IN_CORRECTIONS = [fixtureSha256, fixtureFile, STATE, "fixture", "sha256", "/"];
 
-  const kinds = new Set<string>();
+  /** Per-test setup (#792): each test writes its own run directory and builds its own gate. */
+  function scenarioGate(runId: string, doc: string | null) {
+    mkdirSync(join(root, runId), { recursive: true });
+    writeFileSync(join(root, runId, fixtureFile), fixture);
+    if (doc !== null) writeFileSync(join(root, runId, STATE), doc);
+    return createGate({
+      tasks: buildRegistry([entry]),
+      reader: fileEvidenceReader(root),
+      assignment: { taskId: TASK, runId },
+      corrections: { families: ["calc-record-edit"] },
+    });
+  }
+
   SCENARIOS.forEach(([name, doc, want], index) => {
     it(`${name}: in process, MCP wire and CLI carry only the allowed fields`, async () => {
       const runId = `leak-${index}`;
-      mkdirSync(join(root, runId), { recursive: true });
-      writeFileSync(join(root, runId, fixtureFile), fixture);
-      if (doc !== null) writeFileSync(join(root, runId, STATE), doc);
-      const gate = createGate({
-        tasks: buildRegistry([entry]),
-        reader: fileEvidenceReader(root),
-        assignment: { taskId: TASK, runId },
-        corrections: { families: ["calc-record-edit"] },
-      });
+      const gate = scenarioGate(runId, doc);
       const request = { taskId: TASK, runId, claim: "done" };
 
       const direct = await gate.check(request);
@@ -666,7 +670,6 @@ describe("2. leakage: planted markers never reach agent-facing output", () => {
         const corrections = result.corrections ?? [];
         expect(corrections.map((c) => c.kind)).toEqual(want);
         expectClosedSchema(corrections);
-        for (const c of corrections) kinds.add(c.kind);
         const inCorrections = JSON.stringify(corrections);
         for (const text of [...FORBIDDEN, ...NEVER_IN_CORRECTIONS])
           expect(inCorrections, `correction carries ${text}`).not.toContain(text);
@@ -680,7 +683,16 @@ describe("2. leakage: planted markers never reach agent-facing output", () => {
     });
   });
 
-  it("every correction kind was exercised by the leakage scenarios", () => {
+  it("every correction kind was exercised by the leakage scenarios", async () => {
+    // Runs every scenario itself (its own run directories), so it holds in any test order.
+    const kinds = new Set<string>();
+    for (const [index, [, doc, want]] of SCENARIOS.entries()) {
+      const runId = `leak-kinds-${index}`;
+      const result = await scenarioGate(runId, doc).check({ taskId: TASK, runId, claim: "done" });
+      const seen = (result.corrections ?? []).map((c) => c.kind);
+      expect(seen).toEqual(want);
+      for (const kind of seen) kinds.add(kind);
+    }
     expect([...kinds].sort()).toEqual([...CORRECTION_KINDS].sort());
   });
 
