@@ -143,7 +143,7 @@ describe("the runner observes, it does not assume", () => {
       expected: { ...c.expected, responses: [{ status: 409, code: "DUPLICATE" }] },
     };
     const observed = await run(wrong);
-    const dry = dryPass([wrong], { cases: [{ caseId: c.id, observed }] });
+    const dry = dryPass([wrong], { cases: [{ caseId: c.id, simulated: true, observed }] });
     expect(dry.failed.map((f) => [f.caseId, f.failures])).toEqual([[c.id, ["RESPONSES"]]]);
   });
 
