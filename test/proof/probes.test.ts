@@ -175,7 +175,8 @@ describe("every probe through the real CLI: export -> verify -> report", () => {
     ].map((s) => (s.kind === "verdict" ? { ...s, evidence: [] } : s));
     const runPath = join(dir, "RUN.json");
     writeFileSync(runPath, JSON.stringify({ ...run, steps }));
-    const bundle = join(dir, "b.json");
+    // Outputs go outside the input directories: export and report refuse those (#737).
+    const bundle = join(mkdtempSync(join(tmpdir(), "proof-probes-bundles-")), "b.json");
     const exp = cliRun(["export", runPath, "--out", bundle]);
     expect(exp.code).toBe(0);
     expectAbsent(exp.out, words, "export stdout");
@@ -183,7 +184,7 @@ describe("every probe through the real CLI: export -> verify -> report", () => {
     const ver = cliRun(["verify", bundle]);
     expect(ver.code).toBe(0);
     expectAbsent(ver.out, words, "verify stdout");
-    const html = join(dir, "r.html");
+    const html = join(mkdtempSync(join(tmpdir(), "proof-probes-reports-")), "r.html");
     const rep = cliRun(["report", bundle, "--out", html]);
     expect(rep.code).toBe(0);
     expectAbsent(rep.out, words, "report stdout");
