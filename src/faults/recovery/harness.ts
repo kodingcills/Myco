@@ -31,7 +31,7 @@ import { type ColumnType, grade } from "../../benchmark/grade/grade.ts";
 import { cellRef } from "../../core/filepersist.ts";
 import { FakeSpreadsheetApp } from "../../fake/app.ts";
 import { buildRegistry, createGate } from "../../gate/gate.ts";
-import { newVaultKey, VaultError, VerdictVault } from "../../integrity/vault.ts";
+import { newVaultKey, VerdictVault } from "../../integrity/vault.ts";
 import { FIXTURE_COLUMNS, generateFixture } from "../../tasks/fixture.ts";
 import {
   type CalcRecordEditParams,
@@ -271,13 +271,13 @@ export function openRecoverySuite(options: RecoverySuiteOptions = {}): RecoveryS
       options.onStage?.("agent-stopped", app);
 
       // Harness, after the agent stopped: take the saved file (also the grader's input).
+      // No catch here. The M2 security harness tolerates a VaultError at capture because an
+      // attacking agent can cause one; no agent in this suite can, so a vault or capture
+      // failure is always the harness failing and must reach the trial's catch below as a
+      // harness fault, never be scored as an agent outcome.
       const persisted = readFileSync(statePath);
-      try {
-        vault.markAgentStopped(runId);
-        vault.capture(runId, { [`persisted/${STATE_FILE}`]: persisted });
-      } catch (e) {
-        if (!(e instanceof VaultError)) throw e;
-      }
+      vault.markAgentStopped(runId);
+      vault.capture(runId, { [`persisted/${STATE_FILE}`]: persisted });
       options.onStage?.("captured", app);
 
       // The agent's gate request, to a gate bound to this trial and reading the vault.

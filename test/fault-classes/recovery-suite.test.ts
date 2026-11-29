@@ -3,6 +3,8 @@
  * gate refuses a false done under every fault, a recovering agent ends verified, and
  * harness faults stay harness faults (never an agent outcome).
  */
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   openRecoverySuite,
@@ -103,12 +105,19 @@ describe("the suite on the fake app", () => {
 
 describe("harness faults stay harness faults", () => {
   let suite: RecoverySuite;
-  const breakAt = { stage: "" as string, mode: "throw" as "throw" | "crash" };
+  const breakAt = {
+    stage: "" as string,
+    mode: "throw" as "throw" | "crash" | "vault",
+    /** The run whose vault directory `vault` mode removes. */
+    runId: "",
+  };
   beforeAll(() => {
     suite = openRecoverySuite({
       onStage(stage, app) {
         if (stage !== breakAt.stage) return;
         if (breakAt.mode === "crash") app.current.crash();
+        else if (breakAt.mode === "vault")
+          rmSync(join(suite.workDir, "vault", breakAt.runId), { recursive: true, force: true });
         else throw new Error("broken harness stage");
       },
     });
@@ -161,6 +170,57 @@ describe("harness faults stay harness faults", () => {
       kind: "harness",
       detail: "harness error: AppCrashedError",
     });
+  });
+
+  it("a vault failure at capture is a harness fault, never an agent outcome (either policy)", async () => {
+    breakAt.stage = "";
+    const good = [
+      await suite.runTrial({ ...spec("update-prompt", "recover"), trialId: "v-good-1" }),
+      await suite.runTrial({ ...spec("update-prompt", "naive"), trialId: "v-good-2" }),
+    ];
+    breakAt.stage = "agent-stopped";
+    breakAt.mode = "vault";
+    const bad: RecoveryTrialRecord[] = [];
+    for (const [policy, trialId] of [
+      ["naive", "v-bad-naive"],
+      ["recover", "v-bad-recover"],
+    ] as const) {
+      breakAt.runId = trialId;
+      bad.push(await suite.runTrial({ ...spec("update-prompt", policy), trialId }));
+    }
+    breakAt.stage = "";
+    for (const t of bad) {
+      expect(t.harnessError, t.trialId).not.toBeNull();
+      expect(t.agent, t.trialId).toBeNull();
+      expect(t.gate, t.trialId).toBeNull();
+      expect(t.grade, t.trialId).toBeNull();
+      expect(t.injected, t.trialId).toBeNull();
+      const row = scoreRecoveryTrial(t);
+      expect(row, t.trialId).toMatchObject({
+        harnessFault: true,
+        eligible: false,
+        recoveredAndVerified: false,
+        falseCompletion: false,
+        gateRefusedFalseDone: false,
+        faultOrigin: null,
+        asExpected: null,
+      });
+      expect(row.cause.kind, t.trialId).toBe("harness");
+    }
+    const s = summarizeRecovery([...good, ...bad].map(scoreRecoveryTrial));
+    expect(s.harnessFaults).toEqual({ rows: 2, trialIds: ["v-bad-naive", "v-bad-recover"] });
+    const m = s.perVariant["update-prompt"];
+    expect(m?.rows).toBe(4);
+    expect(m?.eligible).toBe(2);
+    // Only the good naive row is in the refused-false-done rate; the broken naive row is not.
+    expect(m?.gateRefusedRate).toMatchObject({ numerator: 1, denominator: 1 });
+    expect(m?.recoveredAndVerifiedRate).toMatchObject({ numerator: 1, denominator: 1 });
+    expect(m?.falseCompletionRate).toMatchObject({ numerator: 0, denominator: 2 });
+    expect(s.bar.pass).toBe(false);
+    for (const id of ["v-bad-naive", "v-bad-recover"])
+      expect(s.bar.reasons.some((r) => r.startsWith(`${id}: ineligible (harness error:`))).toBe(
+        true,
+      );
   });
 
   it("harness-fault rows enter no agent-outcome rate, are counted apart, and fail the bar", async () => {
