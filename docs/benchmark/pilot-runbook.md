@@ -283,7 +283,12 @@ start hitting limits, raise `--delay-s`. Override per invocation with `--concurr
   both; an error result: its text, its `errors` (a string, an array's strings, or the
   `message` of an array's objects, since #804 round 2) and stderr; a non-zero or null exit; a
   structured error; and, since #657, a `success` result that reports a non-empty `errors`
-  field, which the CLI only puts on error subtypes), never to a clean result: fc-v1's fixtures hold values such as qty 401,
+  field, which the CLI only puts on error subtypes). Since #804 round 3 each of those fields
+  is classified on its own, so one field's text never runs into the next (`errors: "rate"`
+  beside stderr `limit reached` is the usage quota, not "rate limit reached"), and so is
+  each joined text the classifier read before #804; the strongest class any of them gives
+  wins (auth, billing, usage limit, then rate limit), so no stop made before is lost. The
+  vocabulary is never applied to a clean result: fc-v1's fixtures hold values such as qty 401,
   403 and 429, so a clean result with no `DONE`/`NOT DONE` line is the agent's "no claim",
   decided and never re-run. One narrow, fail-closed exception (PR #598 round 3): a clean
   result with no claim line whose text **or stderr** matches the usage-limit vocabulary (no
