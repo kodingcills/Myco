@@ -19,6 +19,7 @@
 import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { EPISODE_POLICY_MAX_DECISIONS, EPISODE_POLICY_MAX_ENTRIES } from "../../schemas/episode.ts";
 import { runGatedTrialWithEpisode } from "../../src/episode/gated.ts";
 import { EpisodeStore, readStoreDir } from "../../src/episode/store.ts";
 import type { Episode } from "../../src/episode/types.ts";
@@ -426,6 +427,25 @@ describe("round 2, D3: the run record takes only a checked log, refused by code"
         return o;
       }),
     };
+    // An accessor element in `entries` (round 2 finisher): read through its descriptor, never run.
+    const elementAccessor = { ...REC, entries: [...REC.entries] };
+    Object.defineProperty(elementAccessor.entries, 0, {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return REC.entries[0];
+      },
+    });
+    // A proxy that throws when inspected (round 2 finisher): a code, never the proxy's error.
+    const throwingProxy = (trap: "getPrototypeOf" | "ownKeys") =>
+      new Proxy(
+        { ...REC },
+        {
+          [trap]() {
+            throw new TypeError(MARKER);
+          },
+        },
+      );
     class Rec {
       constructor() {
         Object.assign(this, REC);
@@ -449,6 +469,13 @@ describe("round 2, D3: the run record takes only a checked log, refused by code"
       ["a throwing getter", () => getter, "POLICY_RECORD_INVALID"],
       ["an accessor", () => accessor, "POLICY_RECORD_INVALID"],
       ["an accessor in an entry", () => entryAccessor, "POLICY_RECORD_INVALID"],
+      ["an accessor element in entries", () => elementAccessor, "POLICY_RECORD_INVALID"],
+      [
+        "a proxy whose prototype throws",
+        () => throwingProxy("getPrototypeOf"),
+        "POLICY_RECORD_INVALID",
+      ],
+      ["a proxy whose keys throw", () => throwingProxy("ownKeys"), "POLICY_RECORD_INVALID"],
       [
         "record() throws",
         () => {
@@ -511,6 +538,30 @@ describe("round 2, D3: the run record takes only a checked log, refused by code"
       ["a no-rule code with an id", e(3, { policyId: "pol-0123456789ab" })],
       ["a no-rule code as approval", e(3, { decision: "require-approval" })],
       ["config-invalid with no id", e(4, { policyId: null })],
+      // Each entry rule alone, with the counts moved to match, so the tally cannot catch it first
+      // (round 2 finisher).
+      [
+        "POLICY_ALLOWED as a deny, counts matching",
+        { ...e(0, { decision: "deny" }), decisions: { allow: 0, deny: 4, requireApproval: 1 } },
+      ],
+      [
+        "a rule's code as an allow, counts matching",
+        { ...e(1, { decision: "allow" }), decisions: { allow: 2, deny: 2, requireApproval: 1 } },
+      ],
+      [
+        "a no-rule code as approval, counts matching",
+        {
+          ...e(3, { decision: "require-approval" }),
+          decisions: { allow: 1, deny: 2, requireApproval: 2 },
+        },
+      ],
+      [
+        "config-invalid as approval, counts matching",
+        {
+          ...e(4, { decision: "require-approval" }),
+          decisions: { allow: 1, deny: 2, requireApproval: 2 },
+        },
+      ],
       ["counts off the tally", { ...REC, decisions: { allow: 1, deny: 2, requireApproval: 1 } }],
       ["approval counted off", { ...REC, decisions: { allow: 1, deny: 3, requireApproval: 2 } }],
       ["allow counted off", { ...REC, decisions: { allow: 2, deny: 3, requireApproval: 1 } }],
@@ -587,6 +638,37 @@ describe("round 2, D3: the run record takes only a checked log, refused by code"
     ];
     for (const [name, d] of bad)
       expect(read(rec(d)), name).toEqual({ ok: false, code: "POLICY_RECORD_INVALID" });
+  });
+
+  it("truncated logs: a total of exactly the bound is read, one more is refused as too large (round 2 finisher)", () => {
+    const entries = Array.from({ length: EPISODE_POLICY_MAX_ENTRIES }, (_, i) => ({
+      actionSeq: i + 1,
+      actuator: "linux-actuator.act",
+      policyId: null,
+      decision: "allow",
+      code: "POLICY_ALLOWED",
+    }));
+    // The total sums every kind, so the claim is spread across them.
+    const read = (allow: number) =>
+      readGatedPolicy(
+        structural(() => ({
+          ...REC,
+          truncated: true,
+          decisions: { allow, deny: 1, requireApproval: 1 },
+          entries,
+        })),
+        TRIAL,
+      );
+    const atBound = read(EPISODE_POLICY_MAX_DECISIONS - 2);
+    expect(atBound.ok && atBound.record.decisions).toEqual({
+      allow: EPISODE_POLICY_MAX_DECISIONS - 2,
+      deny: 1,
+      requireApproval: 1,
+    });
+    expect(read(EPISODE_POLICY_MAX_DECISIONS - 1)).toEqual({
+      ok: false,
+      code: "POLICY_RECORD_TOO_LARGE",
+    });
   });
 
   it("the harness-fault episode is still written, without the log, whenever the log cannot be read", async () => {
