@@ -74,6 +74,11 @@ import {
   taskStatus,
   transientFaultCounts,
 } from "./ledger.ts";
+import {
+  NO_TRANSPORT_PHASES,
+  type PhaseTimingFields,
+  type TransportPhases,
+} from "./phase-timing.ts";
 
 /**
  * Why a run stopped fail-closed, with no retry loop (TIF-274 live driver). `auth`: the CLI's
@@ -131,6 +136,12 @@ export interface PilotTransport {
   runAgent(plan: AgentLaunchPlan, gate: Gate | null): Promise<void>;
   captureAfterStop(): Promise<CaptureInput>;
   report(): AgentReport;
+  /**
+   * #751: the phases this transport measured itself (reset, deploy, open, seed, agent, model),
+   * as far as the attempt got; unmeasured phases are null. Absent: none measured. Measurement
+   * only: the runner copies them onto the arm row's `cost` and nothing decides on them.
+   */
+  phases?(): TransportPhases;
 }
 
 export interface PilotDriver {
@@ -469,6 +480,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
 
     const runAttempt = async (
       task: BenchmarkTask,
+      start: Pick<PhaseTimingFields, "startWaitMs" | "startSpacingMs">,
     ): Promise<"decided" | "faulted" | "exhausted"> => {
       const st = taskStatus(attempts.get(task.taskId), config.pacing.maxAttemptsPerTrial);
       if (st.kind !== "open") return "exhausted";
@@ -521,14 +533,35 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         signal: controller.signal,
       });
       let captured: CaptureInput | null = null;
+      // #751: the capture's own clock reads; measurement only (nothing below decides on them).
+      let captureStartAt: number | null = null;
+      let captureEndAt: number | null = null;
       const transport = {
         runAgent: (p: AgentLaunchPlan, gate: Gate | null) => inner.runAgent(p, gate),
         captureAfterStop: async () => {
+          captureStartAt = now();
           captured = await inner.captureAfterStop();
+          captureEndAt = now();
           return captured;
         },
       };
       const t0 = now();
+      /** The #751 phase fields for the row whose wall clock ends at `wallEndAt`. */
+      const timing = (wallEndAt: number): PhaseTimingFields => {
+        const s = captureStartAt as number | null;
+        const e = captureEndAt as number | null;
+        return {
+          ...(inner.phases?.() ?? NO_TRANSPORT_PHASES),
+          captureMs: s === null || e === null ? null : e - s,
+          postStopGateMs: e === null ? null : wallEndAt - e,
+          ...start,
+        };
+      };
+      /** The row's cost: the wall clock and the #751 phases read at the same instant. */
+      const costOf = (modelUsd: number | null): BenchmarkArmRow["cost"] => {
+        const wallEndAt = now();
+        return { modelUsd, wallClockS: (wallEndAt - t0) / 1000, vmS: null, ...timing(wallEndAt) };
+      };
       const common = {
         taskId: task.taskId,
         trialKey,
@@ -558,11 +591,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
                 outcome: { status: "unregistrable", reason: reg.reason },
                 agentClaim: rep.claim,
                 persisted: persistedOf(),
-                cost: {
-                  modelUsd: cost.estimatedModelUsd,
-                  wallClockS: (now() - t0) / 1000,
-                  vmS: null,
-                },
+                cost: costOf(cost.estimatedModelUsd),
               },
               opts.published,
             ),
@@ -597,11 +626,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
                 outcome,
                 agentClaim: rep.claim,
                 persisted: persistedOf(),
-                cost: {
-                  modelUsd: cost.estimatedModelUsd,
-                  wallClockS: (now() - t0) / 1000,
-                  vmS: null,
-                },
+                cost: costOf(cost.estimatedModelUsd),
               },
               opts.published,
             ),
@@ -654,11 +679,13 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         if (fault === null) throw error; // A harness bug: stop; resume closes it as a crash.
         const cost = estimateCost(config.model, fault.usage);
         const armRow = label(
-          harnessFaultRow(task, trialKey, opts.plannerModelId, fault.harnessClass, {
-            modelUsd: cost.estimatedModelUsd,
-            wallClockS: (now() - t0) / 1000,
-            vmS: null,
-          }),
+          harnessFaultRow(
+            task,
+            trialKey,
+            opts.plannerModelId,
+            fault.harnessClass,
+            costOf(cost.estimatedModelUsd),
+          ),
         );
         const end = {
           trialKey,
@@ -727,10 +754,14 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
       }
     };
 
+    // #751: the last attempt start of this invocation (any worker), for `startSpacingMs`.
+    let lastStartAt: number | null = null;
     const worker = async () => {
       while (stop === null && fatal === null) {
         const task = queue.shift();
         if (task === undefined) return;
+        // When this worker was free to start the next attempt (#751 `startWaitMs`).
+        let readyAt = now();
         for (;;) {
           if (stop !== null || fatal !== null) {
             queue.unshift(task);
@@ -746,10 +777,16 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
             await sleep(wait);
             continue; // Re-check pause and the (possibly moved) start time.
           }
-          nextStartAt = now() + config.pacing.interTrialDelayS * 1000;
+          const startAt = now();
+          nextStartAt = startAt + config.pacing.interTrialDelayS * 1000;
+          const spacing = {
+            startWaitMs: startAt - readyAt,
+            startSpacingMs: lastStartAt === null ? null : startAt - lastStartAt,
+          };
+          lastStartAt = startAt;
           let r: "decided" | "faulted" | "exhausted";
           try {
-            r = await runAttempt(task);
+            r = await runAttempt(task, spacing);
           } catch (error) {
             fatal ??= error;
             return;
@@ -767,6 +804,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
               exhausted.push(task.taskId);
               break;
             }
+            readyAt = now();
             continue;
           }
           exhausted.push(task.taskId);

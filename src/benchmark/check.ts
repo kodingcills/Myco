@@ -77,6 +77,21 @@ export interface BenchmarkArmRow {
     readonly modelUsd: number | null;
     readonly wallClockS: number | null;
     readonly vmS: number | null;
+    /**
+     * #751 (speed plan L0) per-phase timing, written by the pilot runner. Measurement only:
+     * nothing decides on them. Optional: rows written before #751 carry none, and readers
+     * must accept that. Meanings: `src/pilot/phase-timing.ts`.
+     */
+    readonly resetMs?: number | null;
+    readonly deployMs?: number | null;
+    readonly openMs?: number | null;
+    readonly seedMs?: number | null;
+    readonly agentMs?: number | null;
+    readonly modelMs?: number | null;
+    readonly captureMs?: number | null;
+    readonly postStopGateMs?: number | null;
+    readonly startWaitMs?: number | null;
+    readonly startSpacingMs?: number | null;
   };
   /** Only on rows from an experiment run (the corrections A/B); such rows are never evidence. */
   readonly experiment?: {
