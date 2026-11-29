@@ -623,6 +623,9 @@ describe("the scan guard: argv outside the allowlist, and comparisons with an im
   const KNOWN_GAPS = [
     "const here = fileURLToPath(import.meta.url); if (process.argv.includes(here)) main();",
     "for (let i = 1; i < 2; i++) switch (process.argv[i]) { case fileURLToPath(import.meta.url): main(); }",
+    "for (let i = 1; i < 2; i++) if (new Set([fileURLToPath(import.meta.url)]).has(process.argv[i])) main();",
+    "for (let i = 1; i < 2; i++) if (new RegExp(import.meta.filename).test(process.argv[i])) main();",
+    "for (let i = 1; i < 2; i++) if (!relative(import.meta.filename, process.argv[i])) main();",
     'const { url } = import.meta; if (pathToFileURL(Reflect.get(process, "argv")[1]).href === url) main();',
     "const p = process; const { url } = import.meta; if (pathToFileURL(p.argv[1]).href === url) main();",
     "if (process.mainModule === module) main();",
