@@ -72,6 +72,7 @@ import {
   guestTrialPaths,
   HCU_FINAL_CHECK_CAUSE,
   HCU_LOSS_LOG,
+  HCU_NOT_CLOSED_CAUSE,
   HOST_CAPTURE_FILE,
   liveVmDriver,
   openInCalcVia,
@@ -2458,7 +2459,15 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
         err.end();
         setImmediate(() => child.emit("close", 0));
       };
-      setImmediate(() => void agent());
+      // A fixture that throws still ends `claude` (exit 1), so a broken actuator is an assertion
+      // failure, never a hang.
+      setImmediate(() =>
+        agent().catch(() => {
+          out.end();
+          err.end();
+          setImmediate(() => child.emit("close", 1));
+        }),
+      );
       return child;
     };
     return { spawn, calls, replies };
@@ -2652,6 +2661,23 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
     );
     expect(readActuatorRecord(join(r.out, "trials", k1))).toEqual({ state: "unconfirmed" });
     // Decided by the record alone: only the re-run reached the fresh-session backstop.
+    expect(r.vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
+  });
+
+  it("#796: the actuator killed after a healthy run (record held, no clean shutdown): a fault, kept, re-run in place, never scored", async () => {
+    const r = await lossOnce({ ...healthy, killed: true }, HCU_NOT_CLOSED_CAUSE);
+    expect(readActuatorRecord(join(r.out, "trials", k1))).toEqual({ state: "held" });
+    expect(readActuatorRecord(join(r.out, "trials", k2))).toEqual({ state: "closed" });
+    // Decided by the record alone: only the re-run reached the fresh-session backstop.
+    expect(r.vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
+  });
+
+  it("#796: the actuator killed before any GUI call (record idle): a fault, kept, re-run in place, never scored", async () => {
+    const r = await lossOnce(
+      { ...healthy, calls: [], claim: "NOT DONE", killed: true },
+      HCU_NOT_CLOSED_CAUSE,
+    );
+    expect(readActuatorRecord(join(r.out, "trials", k1))).toEqual({ state: "idle" });
     expect(r.vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
   });
 
