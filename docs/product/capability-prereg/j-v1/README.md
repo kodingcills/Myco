@@ -9,7 +9,9 @@ pre-registration, and no result is claimed.**
 | Pre-registration hash (SHA-256 over canonical JSON) | `2629ab991d4dd726b044ebb4489e268b44aeac455db37dda6ddc0d3dff2453c2` |
 | Analysis script | `src/actions/j-v1-analysis.ts`, entry `analyzeJV1` |
 | Analysis script SHA-256 | `c7bb5fc6110a80a393a16888e60447eec238595cc060fc8da74ddb12e7d180c8` |
-| Harness side (loader, schedule, J row adapter) | `src/actions/j-v1-harness.ts` |
+| Harness side (loader, schedule, J row adapter, frozen-commit lookup) | `src/actions/j-v1-harness.ts` |
+| Hardened, hash-verified git reads | `src/actions/j-v1-git.ts` |
+| Pack writer and runbook | `src/actions/j-v1-pack.ts`, `RUNBOOK.md` (this directory) |
 | Tests | `test/actions/j-v1-prereg.test.ts`, `test/actions/j-v1-analysis.test.ts`, `test/actions/j-v1-harness.test.ts` |
 
 ## The lead's ruling (05:39Z, relayed by the coordinator on PR #636)
@@ -98,7 +100,10 @@ can change any of them before the first run. After it, only a `j-v2` can.
   pre-registration hash of `prereg.json` as committed at the pack's own commit, and hands that
   answer to the shared guard as the committed hash. A commit that does not hold this
   `prereg.json`, or holds a different one, is refused (`PREREG_HASH_MISMATCH`). The harness's
-  `jV1PreregHashAtCommit` (`src/actions/j-v1-harness.ts`) is that lookup, read from git.
+  `jV1PreregHashAtCommit` (`src/actions/j-v1-harness.ts`) is that lookup. It reads git
+  through `src/actions/j-v1-git.ts` (hardened environment, and every object on the way
+  re-hashed against its id), and it is the same lookup the pack writer's frozen-commit check
+  uses (`src/actions/j-v1-pack.ts`, #670).
 - **The shared capability-analysis guard (GitHub #652, lead ruling 2026-11-27 06:21Z).**
   Before any decision the script calls `guardCapabilityAnalysis` from
   `src/capability/analysis-guard.ts`, which imports nothing and is pinned by its own SHA-256
