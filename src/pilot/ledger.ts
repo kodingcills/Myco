@@ -357,7 +357,18 @@ export function measuredUsd(cost: CostEstimate | null | undefined): number | nul
 export function pilotStatus(state: LedgerState) {
   const { armRows, faulted, costs } = ledgerRows(state);
   const acceptedByGate = armRows.filter((r) => r.accepted).length;
+  // #756: a plumbing-check run's numbers are never cited; say so on every status print.
+  const plumbing =
+    (state.header !== null && state.header.plumbing !== undefined) ||
+    armRows.some((r) => (r as { plumbing?: unknown }).plumbing !== undefined);
   return {
+    ...(plumbing
+      ? {
+          plumbing: true as const,
+          plumbingNote:
+            "PLUMBING CHECK run (#756): never evidence; these numbers are never cited or counted",
+        }
+      : {}),
     simulated: state.header?.simulated ?? null,
     decided: armRows.length,
     faultedAttempts: faulted.length,

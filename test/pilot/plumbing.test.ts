@@ -6,19 +6,30 @@
  * live-path plumbing launch and the measured launch's refusal are in `live-launch.test.ts`.
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { checkBenchmark, plumbingRowsError } from "../../src/benchmark/check.ts";
+import { benchmarkArmRowSchema } from "../../schemas/benchmark-ledger.ts";
+import { validateSchema } from "../../schemas/validate.ts";
+import {
+  type BenchmarkArmRow,
+  checkBenchmark,
+  plumbingRowsError,
+} from "../../src/benchmark/check.ts";
+import { REASON_CODES } from "../../src/gate/api.ts";
 import { checkPack } from "../../src/m2/evidence.ts";
 import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../../src/pilot/dry-run.ts";
 import { createActuator } from "../../src/pilot/hcu-actuator.ts";
-import { loadLedger, PROGRESS_FILE } from "../../src/pilot/ledger.ts";
+import { loadLedger, PROGRESS_FILE, pilotStatus } from "../../src/pilot/ledger.ts";
 import {
   actionRecorder,
   evaluatePlumbingRun,
   formatPlumbingReport,
+  GATE_CHECK_FILE,
+  GATE_CODE_CLASS,
+  gateCheckRecord,
   HCU_ACTION_LOG_FILE,
+  PLUMBING_GRADES_FILE,
   type PlumbingPropertyId,
   plumbingLaunchRefusals,
   resolveTrialBase,
@@ -188,6 +199,152 @@ describe("#756 property 2 FAILS: no myco.gate/v1 check recorded with its codes",
     ));
 });
 
+describe("#756 round 1 D1: gate-fired means the gate DECIDED (verified or refuted, with its codes)", () => {
+  const LAUNCH = { planSha256: SHA, trialBase: FIXTURE_TRIAL_BASE };
+  const refutedRow = (cause: BenchmarkArmRow["cause"]): Partial<BenchmarkArmRow> => ({
+    gate: { called: true, verdict: "refuted", corrections: "off" },
+    accepted: false,
+    cause,
+  });
+  const AGENT_CAUSE: BenchmarkArmRow["cause"] = {
+    kind: "agent",
+    detail: "gate refuted the agent's done",
+  };
+  const check = (verdict: string, reasonCodes: string[]) => ({
+    ...passingGateCheck(),
+    verdict,
+    accepted: verdict === "verified",
+    reasonCodes,
+  });
+
+  // The verifier's reproduction: the gate could not read its inputs; the row (as `gatedArmRow`
+  // writes it) blames the harness; `gate-check.json` comes from the real `gateCheckRecord`.
+  for (const code of [
+    "STATE_MISSING",
+    "STATE_UNREADABLE",
+    "AUDIT_FAILED",
+    "FIXTURE_UNREADABLE",
+    "FIXTURE_MISMATCH",
+  ]) {
+    it(`a harness-reason uncertain (${code}) FAILS gate-fired and the measured launch is refused`, () => {
+      const dir = make({
+        row: {
+          gate: { called: true, verdict: "uncertain", corrections: "off" },
+          accepted: false,
+          cause: { kind: "harness", detail: `gate: ${code}` },
+        },
+        gateCheck: gateCheckRecord({
+          apiVersion: "myco.gate/v1",
+          verdict: "uncertain",
+          accepted: false,
+          reasonCodes: [code, "CLAIM_RECORDED"],
+          request: { taskId: FIXTURE_TASK, runId: FIXTURE_KEY },
+        }) as unknown as Record<string, unknown>,
+      });
+      onlyFails(dir, "gate-fired", ["ROW_HARNESS_CAUSE", "GATE_HARNESS_CODE", "GATE_UNDECIDED"]);
+      expect(plumbingLaunchRefusals(dir, { ...LAUNCH, outDir: tmp() })[0]).toMatch(
+        /does not pass .*gate-fired: ROW_HARNESS_CAUSE\+GATE_HARNESS_CODE\+GATE_UNDECIDED/,
+      );
+    });
+  }
+
+  it("any harness, gate-error or request code FAILS it, even beside a decision (GATE_HARNESS_CODE)", () => {
+    const noDecision = Object.entries(GATE_CODE_CLASS)
+      .filter(([, k]) => k === "no-decision")
+      .map(([c]) => c);
+    expect(noDecision.sort()).toEqual(
+      [
+        "ORACLE_ERROR",
+        "ORACLE_INVALID_OUTPUT",
+        "STATE_MISSING",
+        "STATE_UNREADABLE",
+        "FIXTURE_UNREADABLE",
+        "FIXTURE_MISMATCH",
+        "AUDIT_FAILED",
+        "INVALID_REQUEST",
+        "UNSUPPORTED_API_VERSION",
+        "UNKNOWN_FIELD",
+        "ORACLE_INPUT_REJECTED",
+        "ASSIGNMENT_MISMATCH",
+        "UNKNOWN_TASK",
+      ].sort(),
+    );
+    for (const code of noDecision)
+      onlyFails(
+        make({ row: refutedRow(AGENT_CAUSE), gateCheck: check("refuted", ["ORACLE_FAIL", code]) }),
+        "gate-fired",
+        ["GATE_HARNESS_CODE"],
+      );
+  });
+
+  it("an undecidable result (uncertain from the oracle side) FAILS it (GATE_UNDECIDED)", () => {
+    for (const code of ["ORACLE_UNCERTAIN", "STATE_CORRUPT"])
+      onlyFails(
+        make({
+          row: {
+            gate: { called: true, verdict: "uncertain", corrections: "off" },
+            accepted: false,
+            cause: { kind: "oracle", detail: `gate could not decide (${code})` },
+          },
+          gateCheck: check("uncertain", [code]),
+        }),
+        "gate-fired",
+        ["GATE_UNDECIDED"],
+      );
+  });
+
+  it("an arm row whose cause is the harness FAILS it, whatever the gate check says (ROW_HARNESS_CAUSE)", () =>
+    onlyFails(
+      make({
+        row: refutedRow({ kind: "harness", detail: "gate: STATE_MISSING" }),
+        gateCheck: check("refuted", ["ORACLE_FAIL"]),
+      }),
+      "gate-fired",
+      ["ROW_HARNESS_CAUSE"],
+    ));
+
+  it("a verdict without its decision code, or with another verdict's code, FAILS it (GATE_NOT_DECIDED)", () => {
+    for (const reasonCodes of [
+      ["CLAIM_RECORDED"],
+      ["ORACLE_PASS", "ORACLE_FAIL"],
+      ["ORACLE_PASS", "TARGET_MISMATCH"],
+      ["ORACLE_PASS", "ORACLE_UNCERTAIN"],
+    ])
+      onlyFails(make({ gateCheck: check("verified", reasonCodes) }), "gate-fired", [
+        "GATE_NOT_DECIDED",
+      ]);
+    for (const reasonCodes of [["TARGET_MISMATCH"], ["ORACLE_FAIL", "ORACLE_PASS"]])
+      onlyFails(
+        make({ row: refutedRow(AGENT_CAUSE), gateCheck: check("refuted", reasonCodes) }),
+        "gate-fired",
+        ["GATE_NOT_DECIDED"],
+      );
+  });
+
+  it("a real decision passes: verified with ORACLE_PASS, or refuted with ORACLE_FAIL and its details", () => {
+    expect(
+      evaluatePlumbingRun(make({ gateCheck: check("verified", ["ORACLE_PASS", "CLAIM_RECORDED"]) }))
+        .pass,
+    ).toBe(true);
+    const refuted = make({
+      row: refutedRow(AGENT_CAUSE),
+      gateCheck: check("refuted", [
+        "ORACLE_FAIL",
+        "TARGET_MISMATCH",
+        "DOCUMENT_COLLATERAL",
+        "SHEET_SET_MISMATCH",
+        "CLAIM_RECORDED",
+      ]),
+    });
+    expect(evaluatePlumbingRun(refuted).pass).toBe(true);
+    expect(plumbingLaunchRefusals(refuted, { ...LAUNCH, outDir: tmp() })).toEqual([]);
+  });
+
+  it("every myco.gate/v1 reason code is classified", () => {
+    expect(Object.keys(GATE_CODE_CLASS).sort()).toEqual([...REASON_CODES].sort());
+  });
+});
+
 describe("#756 property 3 FAILS: no independent grade of the end state recorded", () => {
   it("no grades file", () =>
     onlyFails(make({ grades: null }), "evaluator-scored", ["GRADE_MISSING"]));
@@ -246,6 +403,20 @@ describe("#756 the run itself must be one valid live plumbing trial", () => {
     runFails({ headerPlumbing: null }, ["NOT_PLUMBING_RUN"]);
     runFails({ headerPlumbing: { planSha256: SHA } }, ["NOT_PLUMBING_RUN"]);
     runFails({ unlabelled: true }, ["ROW_NOT_PLUMBING"]);
+  });
+  it("round 1 N2: the header's configSha256 must be the plumbing identity's plan hash", () => {
+    const other = "c".repeat(64);
+    const dir = make({ headerPlumbing: { planSha256: other, trialBase: FIXTURE_TRIAL_BASE } });
+    expect(evaluatePlumbingRun(dir).errors).toEqual(["PLAN_SHA_MISMATCH"]);
+    expect(evaluatePlumbingRun(dir).pass).toBe(false);
+    // Run as plan C, labelled plan A: refused for a launch of plan A.
+    expect(
+      plumbingLaunchRefusals(dir, {
+        planSha256: other,
+        trialBase: FIXTURE_TRIAL_BASE,
+        outDir: tmp(),
+      })[0],
+    ).toMatch(/does not pass \(PLAN_SHA_MISMATCH/);
   });
   it("a harness fault, an open attempt, or more than one attempt", () => {
     runFails({ faulted: true }, ["HARNESS_FAULT"]);
@@ -314,6 +485,23 @@ describe("#756 the launch refusal, the trial base, and what the check reads", ()
     const r = resolveTrialBase(ROOT, ["PATH", "MYCO_TRIAL_SNAPSHOT"]);
     expect("refusal" in r && r.refusal).toMatch(/MYCO_TRIAL_SNAPSHOT is set/);
     expect("refusal" in resolveTrialBase(tmp(), [])).toBe(true);
+  });
+
+  it("round 1 N3: a symlinked record is never read (action record, gate check, grades)", () => {
+    const swap = (path: string) => {
+      renameSync(path, `${path}.real`);
+      symlinkSync(`${path}.real`, path);
+    };
+    const trial = (dir: string) => join(dir, "trials", FIXTURE_KEY);
+    const a = make();
+    swap(join(trial(a), HCU_ACTION_LOG_FILE));
+    onlyFails(a, "agent-acted", ["HCU_ACTION_LOG_UNREADABLE"]);
+    const g = make();
+    swap(join(trial(g), GATE_CHECK_FILE));
+    onlyFails(g, "gate-fired", ["GATE_CHECK_UNREADABLE"]);
+    const s = make();
+    swap(join(s, PLUMBING_GRADES_FILE));
+    onlyFails(s, "evaluator-scored", ["GRADE_UNREADABLE"]);
   });
 
   it("the check reads no environment and shares no code with the grader", () => {
@@ -475,6 +663,30 @@ describe("#756 the runner's plumbing mode and the CLI", () => {
     expect(bad.status).toBe(8);
     expect(bad.stdout).toMatch(/evaluator-scored: FAIL GRADE_MISSING/);
   }, 60_000);
+
+  it("round 1 N1: status labels a plumbing run's numbers as never evidence", () => {
+    const status = (dir: string) => pilotStatus(loadLedger(join(dir, PROGRESS_FILE)));
+    expect(status(make())).toMatchObject({
+      plumbing: true,
+      plumbingNote: expect.stringMatching(/PLUMBING CHECK run .*never evidence/),
+      decided: 1,
+    });
+    // The label follows the header or any row: either one alone is enough.
+    expect(status(make({ headerPlumbing: null })).plumbing).toBe(true);
+    expect(status(make({ unlabelled: true })).plumbing).toBe(true);
+    // A measured run's status carries no plumbing field at all.
+    const measured = status(make({ headerPlumbing: null, unlabelled: true }));
+    expect("plumbing" in measured).toBe(false);
+    expect("plumbingNote" in measured).toBe(false);
+    // The CLI prints it.
+    const cli = spawnSync(
+      process.execPath,
+      ["--import", "tsx", join(ROOT, "scripts/m2-r1-pilot.ts"), "status", "--out", make()],
+      { cwd: ROOT, encoding: "utf8" },
+    );
+    expect(cli.status).toBe(0);
+    expect(JSON.parse(cli.stdout)).toMatchObject({ plumbing: true });
+  }, 60_000);
 });
 
 describe("#756 plumbing rows are never evidence: every analysis, scorecard and proof path refuses them", () => {
@@ -507,6 +719,12 @@ describe("#756 plumbing rows are never evidence: every analysis, scorecard and p
     expect(r.errors.join("\n")).toMatch(/plumbing-check row/);
     expect(plumbingRowsError([{ trialKey: "k", plumbing: "yes" }])).toMatch(/1 plumbing-check row/);
     expect(plumbingRowsError([{ trialKey: "k" }, null, 3])).toBeNull();
+  });
+
+  it("round 1 N3: the arm-row schema admits only plumbing: true", () => {
+    expect(validateSchema(row(), benchmarkArmRowSchema)).toEqual([]);
+    for (const plumbing of [false, "true", 1, {}, null, [true]])
+      expect(validateSchema({ ...row(), plumbing }, benchmarkArmRowSchema)).not.toEqual([]);
   });
 
   it("checkPack (the M2 scorecard's recompute path) refuses plumbing rows, arm ledger and superseded alike", () => {

@@ -9,7 +9,10 @@
  *     `done`);
  *  2. `gate-fired`: the gate fired: a `myco.gate/v1` check recorded with its reason codes,
  *     bound to this trial's task and run (`gate-check.json`, written by the runner in plumbing
- *     mode from the harness's own post-stop check), agreeing with the arm row's verdict;
+ *     mode from the harness's own post-stop check), agreeing with the arm row's verdict. The
+ *     gate must have DECIDED: `verified` with `ORACLE_PASS` or `refuted` with `ORACLE_FAIL`.
+ *     An `uncertain` verdict, any harness, gate-error or request code (`GATE_CODE_CLASS`), or
+ *     an arm row whose cause is the harness fails the property;
  *  3. `evaluator-scored`: the evaluator scored the end state: an independent grade recorded
  *     (`grades.jsonl` in the plumbing directory, the output of `scripts/benchmark-grade.ts`),
  *     bound to the trial, with a pass/fail status (not `ungradable`) over the very document the
@@ -35,7 +38,7 @@ import { join, resolve } from "node:path";
 import { benchmarkArmRowSchema, benchmarkGradeRowSchema } from "../../schemas/benchmark-ledger.ts";
 import { validateSchema } from "../../schemas/validate.ts";
 import type { BenchmarkArmRow } from "../benchmark/check.ts";
-import { GATE_API_VERSION, REASON_CODES } from "../gate/api.ts";
+import { GATE_API_VERSION, REASON_CODES, type ReasonCode } from "../gate/api.ts";
 import { ACTION_TOOLS, HCU_ACTION_LOG_FILE, HCU_ACTION_SCHEMA } from "./hcu-actuator.ts";
 import { type AttemptRecord, type LedgerState, loadLedger, PROGRESS_FILE } from "./ledger.ts";
 
@@ -196,10 +199,73 @@ function agentActed(trialDir: string, rec: AttemptRecord, row: BenchmarkArmRow):
   return codes;
 }
 
+/**
+ * What each `myco.gate/v1` reason code says about whether the gate DECIDED the trial (#756 round
+ * 1, D1). "The gate fired" means a real oracle decision over the end state: `verified` with
+ * `ORACLE_PASS`, or `refuted` with `ORACLE_FAIL` (and its detail codes). Typed over every
+ * `ReasonCode`, so a code added to the gate's vocabulary must be classified here before this
+ * compiles.
+ *  - `pass` / `fail`: the oracle's decision code for `verified` / `refuted`;
+ *  - `fail-detail`: a detail that accompanies `ORACLE_FAIL` only;
+ *  - `info`: informational, never changes the verdict;
+ *  - `undecided`: the oracle ran but could not decide (the verdict is `uncertain`);
+ *  - `no-decision`: the gate could not decide for a harness, gate-error or request reason (the
+ *    harness codes of `gatedArmRow`, an oracle that threw or answered malformed, a refused
+ *    request). Any of these fails the property, whatever the verdict says.
+ */
+export const GATE_CODE_CLASS = {
+  ORACLE_PASS: "pass",
+  ORACLE_FAIL: "fail",
+  TARGET_MISMATCH: "fail-detail",
+  DOCUMENT_COLLATERAL: "fail-detail",
+  SHEET_SET_MISMATCH: "fail-detail",
+  CLAIM_RECORDED: "info",
+  ORACLE_UNCERTAIN: "undecided",
+  STATE_CORRUPT: "undecided",
+  ORACLE_ERROR: "no-decision",
+  ORACLE_INVALID_OUTPUT: "no-decision",
+  STATE_MISSING: "no-decision",
+  STATE_UNREADABLE: "no-decision",
+  FIXTURE_UNREADABLE: "no-decision",
+  FIXTURE_MISMATCH: "no-decision",
+  AUDIT_FAILED: "no-decision",
+  INVALID_REQUEST: "no-decision",
+  UNSUPPORTED_API_VERSION: "no-decision",
+  UNKNOWN_FIELD: "no-decision",
+  ORACLE_INPUT_REJECTED: "no-decision",
+  ASSIGNMENT_MISMATCH: "no-decision",
+  UNKNOWN_TASK: "no-decision",
+} as const satisfies Record<
+  ReasonCode,
+  "pass" | "fail" | "fail-detail" | "info" | "undecided" | "no-decision"
+>;
+
+/** The codes a real decision may carry, per decided verdict; its decision code is required. */
+const DECISION_CODES = {
+  verified: { required: "pass", allowed: ["pass", "info"] },
+  refuted: { required: "fail", allowed: ["fail", "fail-detail", "info"] },
+} as const;
+
+/** Codes for a gate check whose codes are all in `REASON_CODES`: did the gate decide? */
+function decisionCodes(verdict: unknown, reasonCodes: readonly ReasonCode[]): string[] {
+  const classes = reasonCodes.map((c) => GATE_CODE_CLASS[c]);
+  if (classes.includes("no-decision")) return ["GATE_HARNESS_CODE"];
+  if (verdict !== "verified" && verdict !== "refuted") return [];
+  const want = DECISION_CODES[verdict];
+  if (
+    !classes.includes(want.required) ||
+    classes.some((k) => !(want.allowed as readonly string[]).includes(k))
+  )
+    return ["GATE_NOT_DECIDED"];
+  return [];
+}
+
 function gateFired(trialDir: string, rec: AttemptRecord, row: BenchmarkArmRow): readonly string[] {
   const codes: string[] = [];
   if (row.gate === null || row.gate.called !== true) codes.push("GATE_NOT_CALLED");
   if (row.gate?.unregistrable === true) codes.push("GATE_UNREGISTRABLE");
+  // The row itself says the harness, not the agent or the oracle, failed to deliver (D1).
+  if (row.cause?.kind === "harness") codes.push("ROW_HARNESS_CAUSE");
   const raw = readRegular(join(trialDir, GATE_CHECK_FILE));
   if (raw === null) return [...codes, "GATE_CHECK_MISSING"];
   if (raw === undefined) return [...codes, "GATE_CHECK_UNREADABLE"];
@@ -218,12 +284,17 @@ function gateFired(trialDir: string, rec: AttemptRecord, row: BenchmarkArmRow): 
   if (!Array.isArray(reasonCodes) || reasonCodes.length === 0) codes.push("GATE_CHECK_NO_CODES");
   else if (reasonCodes.some((c) => !(REASON_CODES as readonly unknown[]).includes(c)))
     codes.push("GATE_CHECK_UNKNOWN_CODE");
+  else codes.push(...decisionCodes(g.verdict, reasonCodes as ReasonCode[]));
   if (
     !["verified", "refuted", "uncertain"].includes(g.verdict as string) ||
     g.accepted !== (g.verdict === "verified")
   )
     codes.push("GATE_CHECK_MALFORMED");
-  else if (row.gate === null || g.verdict !== row.gate.verdict) codes.push("GATE_VERDICT_MISMATCH");
+  else {
+    // `uncertain` is the gate saying it could not decide: the gate did not fire (D1).
+    if (g.verdict === "uncertain") codes.push("GATE_UNDECIDED");
+    if (row.gate === null || g.verdict !== row.gate.verdict) codes.push("GATE_VERDICT_MISMATCH");
+  }
   return codes;
 }
 
@@ -310,6 +381,9 @@ export function evaluatePlumbingRun(dir: string): PlumbingResult {
   const plumbing = (header as { plumbing?: unknown } | null)?.plumbing;
   const ident = isPlumbingHeader(plumbing) ? plumbing : null;
   if (header !== null && ident === null) errors.push("NOT_PLUMBING_RUN");
+  // N2: the plan the run was configured with must be the plan the plumbing identity names.
+  if (header !== null && ident !== null && header.configSha256 !== ident.planSha256)
+    errors.push("PLAN_SHA_MISMATCH");
   if (header !== null && header.simulated !== false) errors.push("SIMULATED_RUN");
   if (existsSync(join(root, SIMULATED_MARKER)) && !errors.includes("SIMULATED_RUN"))
     errors.push("SIMULATED_RUN");
