@@ -995,6 +995,9 @@ describe("independent review reproductions", () => {
       const call = fake.calls.at(-1) ?? "";
       if (
         !stalled &&
+        // Stall only under the injected clock, so a run on the system clock fails fast below
+        // instead of waiting out a real 75 s cap.
+        manual.armed.length > 0 &&
         call.startsWith("GET /api/computers/") &&
         fake.calls.some((entry) => entry.endsWith("/suspend"))
       ) {
@@ -1008,6 +1011,7 @@ describe("independent review reproductions", () => {
       fake: () => ({ ...fake, request }),
       clock: manual.clock,
     });
+    expect(manual.armed.length).toBeGreaterThan(0);
     expect(stalled).toMatchObject({ aborted: true });
     expect(raw.errors.join()).toMatch(/Orgo request failed before a response was read/);
     expect(raw.errors.join()).not.toMatch(/run bound/);
