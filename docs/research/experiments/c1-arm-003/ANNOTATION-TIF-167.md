@@ -96,9 +96,11 @@ details matter when checking by hand:
 - **The two sends need not be adjacent.** `save` stalls, `click` stalls, `save` is
   sent again: the second `save` is a duplicate, because the first save's effect was
   never confirmed.
-- **The repeat's own outcome does not matter.** A stalled `save` followed by a
-  `save` that is `delivered` without a stall is still a duplicate: the app may have
-  been asked to save twice.
+- **The repeat's own outcome does not matter, once it was delivered.** A stalled
+  `save` followed by a `save` that is `delivered` without a stall is still a
+  duplicate: the app may have been asked to save twice. The one exception is a
+  repeat that is `routing-refused`: that send never reached the app, and the trial
+  stops there, so it is not a duplicate and the harness does not flag it.
 - **A non-stall outcome for a signature clears it.** Once a send of that signature
   has an outcome other than `delivered-stalled`, its effect is known, and a later
   send of it is not a duplicate. A stall or clear on one signature says nothing
