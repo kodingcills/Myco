@@ -422,6 +422,7 @@ export function fieldSplitSamples(
     (a, b) => ({ text: a, errors: [b], stderr: "" }),
     (a, b) => ({ text: a, errors: undefined, stderr: b }),
     (a, b) => ({ text: a, errors: [], stderr: b }),
+    (a, b) => ({ text: a, errors: ["something odd"], stderr: b }),
     (a, b) => ({ text: "", errors: [a, b], stderr: "" }),
     (a, b) => ({ text: "", errors: [{ message: a }, b], stderr: "" }),
   ];
