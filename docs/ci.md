@@ -191,7 +191,10 @@ documented runner patch, and the DONE gate hook through upstream's real loop wit
 or container is started. The same step runs `osworld-fleet.test.ts` (#741): the Myco fleet
 provider on upstream's real `Provider`/`VMManager` base classes, and the provider registration
 patch applied to upstream's own `desktop_env/providers/__init__.py`; the step also checks that
-patch leaves `DesktopEnv.evaluate` byte-identical. No image is built or pulled.
+patch leaves `DesktopEnv.evaluate` byte-identical. No image is built or pulled. Like the
+`check` jobs, it first lifts Ubuntu's AppArmor restriction on unprivileged user namespaces: the
+DONE gate hook's self-check probe runs in user, mount and network namespaces (#817), and its
+tests must not skip.
 
 See what the planner would do for your branch:
 
