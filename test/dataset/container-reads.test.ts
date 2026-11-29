@@ -62,26 +62,36 @@ describe("#587 item 2: the parent creates and removes the FIFO child's work dire
     20_000,
   );
 
-  it.skipIf(!POSIX)("a child given no work directory refuses (it never makes its own)", () => {
-    const childTmp = tmp();
-    try {
-      const child = spawnSync(
-        process.execPath,
-        ["--import", "tsx", join(import.meta.dirname, "fifo-child.ts"), "planted", "records.jsonl"],
-        {
-          cwd: join(import.meta.dirname, "..", ".."),
-          encoding: "utf8",
-          timeout: 8_000,
-          killSignal: "SIGKILL",
-          env: { ...process.env, TMPDIR: childTmp, TMP: childTmp, TEMP: childTmp },
-        },
-      );
-      expect(child.status).toBe(2);
-      expect(ownEntries(childTmp)).toEqual([]);
-    } finally {
-      rmSync(childTmp, { recursive: true, force: true });
-    }
-  }, 20_000);
+  it.skipIf(!POSIX)(
+    "a child given no work directory refuses (it never makes its own)",
+    () => {
+      const childTmp = tmp();
+      try {
+        const child = spawnSync(
+          process.execPath,
+          [
+            "--import",
+            "tsx",
+            join(import.meta.dirname, "fifo-child.ts"),
+            "planted",
+            "records.jsonl",
+          ],
+          {
+            cwd: join(import.meta.dirname, "..", ".."),
+            encoding: "utf8",
+            timeout: 8_000,
+            killSignal: "SIGKILL",
+            env: { ...process.env, TMPDIR: childTmp, TMP: childTmp, TEMP: childTmp },
+          },
+        );
+        expect(child.status).toBe(2);
+        expect(ownEntries(childTmp)).toEqual([]);
+      } finally {
+        rmSync(childTmp, { recursive: true, force: true });
+      }
+    },
+    20_000,
+  );
 });
 
 describe("#587 item 3: no read between lstat and open can block or read another file", () => {

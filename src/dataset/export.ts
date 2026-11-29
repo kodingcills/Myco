@@ -48,7 +48,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { type NoBlockReadRefusal, readRegularNoBlock } from "../integrity/nonblocking-read.ts";
 import {
   DATASET_EXCLUSION_CODES,
   DATASET_MANIFEST_SCHEMA_ID,
@@ -58,6 +57,7 @@ import {
 } from "../../schemas/dataset-export.ts";
 import { validateSchema } from "../../schemas/validate.ts";
 import type { HashLedger } from "../export-guard/provenance.ts";
+import { type NoBlockReadRefusal, readRegularNoBlock } from "../integrity/nonblocking-read.ts";
 import {
   closeEpisode,
   closeRecordFields,

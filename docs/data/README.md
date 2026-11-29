@@ -50,3 +50,14 @@ is not matched (it would match nearly every id); `Smith`, `AlSmith` and `al.smit
 
 **Digests are unsalted.** Equal values stay equal, so a party who guesses an exact raw value can
 confirm the guess by hashing it.
+
+**A configured identity spelled only in hex letters can appear inside a digest** (#585). A
+name such as `fadedbead` uses only the letters `a` to `f`, so a real 64-hex digest (a file hash,
+an episode id, the instruction or fixture digest) can hold it by chance. Digest fields are
+exempt from the identity check, because refusing them would refuse real digests. Such a match
+tells a reader nothing the digest did not already say. An `h-<60 hex>` value is not covered by
+this exemption: unless the harness itself produced it, it is re-hashed (#579 O3), so an agent
+cannot use one to carry a hex-letter name out. Tests pin both halves: `test/dataset/identity-r2.test.ts`
+("S1: a hex-letter identity inside a blob file name or a digest is not a false refusal") and
+`test/dataset/provenance.test.ts` ("O3: an agent-supplied h-<60 hex> is re-hashed", the
+"hex-letter identity" case).
