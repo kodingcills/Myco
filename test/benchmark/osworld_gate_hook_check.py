@@ -373,8 +373,11 @@ class FakeProvider(Watched):
     def __init__(self, port):
         object.__setattr__(self, "_port", port)
         object.__setattr__(self, "container", "fleet-%d" % port)
+        object.__setattr__(self, "_raises", False)
 
     def get_ip_address(self, path_to_vm):
+        if object.__getattribute__(self, "_raises"):
+            raise RuntimeError("provider cannot report an address")
         port = object.__getattribute__(self, "_port")
         return "127.0.0.1:%d:%d:%d:%d" % (port, port + 1, port + 2, port + 3)
 
@@ -561,6 +564,9 @@ def run(arm, turns, replies, score=1.0, max_steps=10, loop="local", tag=None, se
     home = new_home(setup)
     desktop, provider = make_desktop(home, mode)
     env = FakeEnv(score, provider, home)
+    if mode == "addressRaises":
+        # The provider fails to report an address once the run starts: the handle itself raises.
+        object.__setattr__(provider, "_raises", True)
     agent = FakeAgent(turns, env)
     desktop.agent = agent
     gate = FakeGate(replies) if arm == "gate-before-done" else None
@@ -642,8 +648,8 @@ def dump_cases():
     }
     out = {name: run("self-check", [[DONE], [DONE]], [], setup=setup)
            for name, setup in cases.items()}
-    for mode in ("raises", "none", "exit1", "noEnd"):
-        out["unavailable-" + mode] = run("self-check", [[DONE], [DONE]], [], mode=mode,
+    for mode in ("raises", "none", "exit1", "noEnd", "addressRaises"):
+        out["unavailable-" + mode] = run("self-check", [[DONE], [DONE]], [], mode=mode, max_steps=2,
                                          setup=lambda h: ooxml(at("Desktop", "report.xlsx")(h)))
     return out
 
@@ -678,7 +684,7 @@ def rules_cases():
                                          setup=lambda h: m(os.path.join(h, t))))
     # One step each: an unreachable desktop now costs upstream's real retry pauses (3 x 5 s) per
     # probe call, and the ablation probes on every DONE.
-    for mode in ("raises", "none", "exit1", "noEnd"):
+    for mode in ("raises", "none", "exit1", "noEnd", "addressRaises"):
         out["unavailable-" + mode] = run("self-check-rules", [[DONE]], [], mode=mode, max_steps=1,
                                          setup=lambda h: ooxml(at("Desktop", "report.xlsx")(h)))
     return out

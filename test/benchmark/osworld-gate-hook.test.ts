@@ -92,9 +92,10 @@ type Arms = Record<ArmId, Run>;
 const LINUX = process.platform === "linux";
 const CLEAN: Tripwires = { hostEvents: [], touched: [], guestEvents: [] };
 /** A self-check run's tripwires: nothing recorded but one probe-process launch per probe call (its three pipes wrapped as file objects, then the launch). */
-const cleanSelfCheck = (r: Run, python: string): Tripwires => ({
+const NO_LAUNCH = "unavailable-addressRaises";
+const cleanSelfCheck = (r: Run, python: string, name = ""): Tripwires => ({
   ...CLEAN,
-  hostEvents: r.decisions
+  hostEvents: (name === NO_LAUNCH ? [] : r.decisions)
     .filter((d) => d.probe !== undefined)
     .flatMap(() => ["open fd", "open fd", "open fd", `subprocess.Popen ${python}`]),
 });
@@ -443,15 +444,16 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         expect(c.reverifyUnavailable).toBe(
           `${c.reverify}\n\n<dump>\n(the dump is unavailable: DUMP_UNAVAILABLE)\n</dump>`,
         );
-        for (const mode of ["raises", "none", "exit1", "noEnd"]) {
+        for (const mode of ["raises", "none", "exit1", "noEnd", "addressRaises"]) {
           const r = dumps[`unavailable-${mode}`] as Run;
           expect(r.envActions.map(kind), mode).toEqual(["WAIT", "DONE"]);
-          // The probe process itself ran clean; the desktop was unreachable or answered badly.
+          // The probe process itself ran clean and the desktop was unreachable or answered badly;
+          // or the handle raised before any process started (the provider reported no address).
           expect(r.decisions[0], mode).toEqual({
             selfCheck: "reverify",
             accepted: false,
             reasonCodes: ["DUMP_UNAVAILABLE"],
-            probe: "ok",
+            probe: mode === "addressRaises" ? "failed" : "ok",
           });
           expect(r.feedback, mode).toEqual([c.reverifyUnavailable]);
         }
@@ -471,7 +473,9 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           // command reached the desktop unless the desktop was unreachable (no server listening).
           const launches = r.decisions.filter((d) => d.probe !== undefined).length;
           expect(launches, name).toBe(r.decisions.length > 0 ? 1 : 0);
-          expect(r.probe.scripts.length, name).toBe(name === "unavailable-raises" ? 0 : launches);
+          expect(r.probe.scripts.length, name).toBe(
+            name === "unavailable-raises" || name === NO_LAUNCH ? 0 : launches,
+          );
           for (const t of r.probe.timeouts)
             expect(t + c.controllerMargin, name).toBe(c.checkTimeout);
         }
@@ -535,7 +539,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
       it("never touches the environment, the evaluator, gold, the task config or the score file: no host read and no launch but the probe process, no env, provider or controller attribute but the provider's address getter, no guest read next to the home or of a ground-truth file", () => {
         const ground = report.ground as { gold: string; score: string; taskConfig: string };
         for (const [name, r] of primaryRuns()) {
-          expect(r.tripwires, name).toEqual(cleanSelfCheck(r, c.python));
+          expect(r.tripwires, name).toEqual(cleanSelfCheck(r, c.python, name));
           for (const s of r.probe.scripts)
             for (const p of Object.values(ground)) expect(s, name).not.toContain(p);
         }
@@ -577,7 +581,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
       it("B2 round 4 (00:19Z): every probe process in every self-check run ran clean (no audit denial), and each run's single probe call is what reached the desktop", () => {
         for (const [name, r] of primaryRuns()) {
           const probes = r.decisions.filter((d) => d.selfCheck === "reverify");
-          for (const d of probes) expect(d.probe, name).toBe("ok");
+          for (const d of probes) expect(d.probe, name).toBe(name === NO_LAUNCH ? "failed" : "ok");
           for (const q of r.probe.requests)
             expect(q, name).toEqual({
               path: "/run_bash_script",
@@ -711,6 +715,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           "unavailable-none": ["RECHECK_UNAVAILABLE"],
           "unavailable-exit1": ["RECHECK_UNAVAILABLE"],
           "unavailable-noEnd": ["RECHECK_UNAVAILABLE"],
+          "unavailable-addressRaises": ["RECHECK_UNAVAILABLE"],
         });
         for (const [k, r] of Object.entries(cases))
           expect(kind(r.envActions[0] as string), k).toBe(
@@ -731,14 +736,15 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
             name,
           ).toBe(true);
           expect(r.probe.scripts.length, name).toBe(
-            name === "unavailable-raises" ? 0 : r.decisions.length,
+            name === "unavailable-raises" || name === NO_LAUNCH ? 0 : r.decisions.length,
           );
           for (const t of r.probe.timeouts)
             expect(t + c.controllerMargin, name).toBe(c.checkTimeout);
-          expect(r.tripwires, name).toEqual(cleanSelfCheck(r, c.python));
-          for (const d of r.decisions) expect(d.probe, name).toBe("ok");
+          expect(r.tripwires, name).toEqual(cleanSelfCheck(r, c.python, name));
+          for (const d of r.decisions)
+            expect(d.probe, name).toBe(name === NO_LAUNCH ? "failed" : "ok");
         }
-        for (const mode of ["raises", "none", "exit1", "noEnd"])
+        for (const mode of ["raises", "none", "exit1", "noEnd", "addressRaises"])
           expect((cases[`unavailable-${mode}`] as Run).envActions[0], mode).toBe(WAIT);
       });
 
