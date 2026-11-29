@@ -350,6 +350,99 @@ export function mainClassOfClaimlessCleanResult(v: MainVocabularies, t: string):
   return null;
 }
 
+/** The classes that stop the run at once (never a back-off, a re-run or the agent's outcome). */
+export const STOP_CLASSES: ReadonlySet<string> = new Set(["auth", "billing", "usage-limit"]);
+
+/** One run with a result event, as the field-boundary differential builds it (#804 round 3). */
+export interface ResultRun {
+  readonly text: string;
+  readonly isError: boolean;
+  readonly code: number;
+  /** The result's `errors` field; `undefined` leaves it out. */
+  readonly errors: unknown;
+  /** A structured `error` on the result: `rate_limit` (mapped) or `invalid_request` (unmapped). */
+  readonly error?: "rate_limit" | "invalid_request";
+  readonly stderr: string;
+}
+
+/**
+ * A frozen copy of origin/main's whole decision for a run with a result event, before #804
+ * (`classOfUncleanRun` and `interpretResult` at origin/main e60c2ee5): main joins the result
+ * text, the strings of an `errors` ARRAY (no other shape) and stderr with newlines; it never
+ * reads `errors` on a `success` result with exit 0; a clean claimless result is tested on its
+ * text and stderr. Returns the class, or `none` for the agent's outcome. Never imported by `src/`.
+ */
+export function mainClassOfResultRun(v: MainVocabularies, run: ResultRun): string {
+  const structured =
+    run.error === "rate_limit" ? "rate-limit" : run.error === undefined ? null : "error-result";
+  const errored = run.isError || run.code !== 0 || structured !== null;
+  if (!errored) {
+    const last = run.text.trimEnd().split("\n").pop() ?? "";
+    const forms = mainForms(last).map((f) => f.trim());
+    if (forms.includes("DONE") || forms.includes("NOT DONE")) return "none";
+    return mainClassOfClaimlessCleanResult(v, `${run.text}\n${run.stderr}`) ?? "none";
+  }
+  const strings = Array.isArray(run.errors)
+    ? run.errors.filter((e): e is string => typeof e === "string")
+    : [];
+  const joined = `${run.text}\n${strings.join("\n")}\n${run.stderr}`;
+  if (structured === "rate-limit") return mainMatches(v.usage, joined) ? "usage-limit" : structured;
+  return mainClassOfText(v, joined) ?? structured ?? "error-result";
+}
+
+/**
+ * Seeded field-boundary splits (#804 round 3, B3): each sample cuts a text in two, at a space or
+ * anywhere, and puts the halves in two adjacent fields of a result run: the result text,
+ * `errors` (a string, an array's strings, `[{message}]`, or two array entries) and stderr, on a
+ * `success` result at exit 0, an error result at exit 1, or with a structured error.
+ * Deterministic (mulberry32), so a failure reproduces.
+ */
+export function fieldSplitSamples(
+  seed: number,
+  count: number,
+  texts: readonly string[],
+): ResultRun[] {
+  let s = seed >>> 0;
+  const rand = () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rand() * xs.length)] as T;
+  const shapes: readonly ((
+    a: string,
+    b: string,
+  ) => Pick<ResultRun, "text" | "errors" | "stderr">)[] = [
+    (a, b) => ({ text: "Edited.", errors: a, stderr: b }),
+    (a, b) => ({ text: "Edited.", errors: [a], stderr: b }),
+    (a, b) => ({ text: "Edited.", errors: [{ message: a }], stderr: b }),
+    (a, b) => ({ text: a, errors: b, stderr: "" }),
+    (a, b) => ({ text: a, errors: [b], stderr: "" }),
+    (a, b) => ({ text: a, errors: undefined, stderr: b }),
+    (a, b) => ({ text: a, errors: [], stderr: b }),
+    (a, b) => ({ text: "", errors: [a, b], stderr: "" }),
+    (a, b) => ({ text: "", errors: [{ message: a }, b], stderr: "" }),
+  ];
+  const envelopes: readonly Pick<ResultRun, "isError" | "code" | "error">[] = [
+    { isError: false, code: 0 },
+    { isError: true, code: 1 },
+    { isError: true, code: 1, error: "invalid_request" },
+    { isError: true, code: 1, error: "rate_limit" },
+  ];
+  const out: ResultRun[] = [];
+  for (let n = 0; n < count; n++) {
+    const t = pick(texts);
+    const spaces = [...t.matchAll(/ /g)].map((m) => m.index);
+    const at =
+      spaces.length > 0 && rand() < 0.8 ? pick(spaces) : Math.floor(rand() * (t.length + 1));
+    const [a, b] = rand() < 0.5 ? [t.slice(0, at), t.slice(at)] : [t.slice(0, at), t.slice(at + 1)];
+    out.push({ ...pick(shapes)(a, b), ...pick(envelopes) });
+  }
+  return out;
+}
+
 /**
  * Seeded random edits of fault wording (#804 round 2, N1): one to three inserts or replacements
  * from a pool of look-alikes, other-script letters, combining marks, circled and fullwidth
