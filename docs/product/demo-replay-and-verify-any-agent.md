@@ -449,8 +449,14 @@ last frame of run `r` whose capture finished before line `d` was in the log**:
   is exact, not a guess: no frame was captured between them.
 - A decision with no frame before it is **unpinned** (`TL_NO_FRAME_BEFORE`). The scrubber shows
   it in a "before the first frame" slot. A clip containing it is refused.
-- A decision after the last frame pins to the last frame. On a sealed run, this is where the
-  harness's own post-capture check lands ([§2.3](#23-what-real-runs-show-today)).
+- A decision after the last frame has no anchor after it. The join pins it to the last frame,
+  but no capture's `logAfter` closes that line, so nothing vouches for where it landed. The
+  view serves such a line as **unanchored** (its ordinal and call number only: no frame, no
+  verdict, never pinned) until the sealed checks (B4, B6) cover it. On a sealed run, this is
+  where the harness's own post-capture check lands ([§2.3](#23-what-real-runs-show-today)),
+  so the false-done `refuted` line of §2.3 is such a line: the scrubber cannot show that
+  verdict on a recorded run until B4 and B6 land. A demo that takes a capture after each gate
+  call (the mock demos, issue #805) leaves no decision after its last frame.
 
 **Consistency checks.** The joiner checks the following for the run, every time it is
 computed. Any failure **invalidates the join for that run**: the scrubber shows frames and
@@ -494,8 +500,9 @@ yet")**, and the decision that counts is the harness's own check after the agent
 
 - The agent's mid-run `myco_gate_check` calls pin to the frames they were made on, and show
   `uncertain`.
-- The `refuted` that catches a false done is the post-capture check. It pins to the last frame,
-  after the agent's done claim.
+- The `refuted` that catches a false done is the post-capture check. It lands after the last
+  frame, after the agent's done claim, so the view serves it as unanchored
+  ([§2.2](#22-the-frame--decision-join)) until the sealed checks (B4, B6) cover it.
 
 A mid-run "done → refuted → retry" timeline needs a checkpointed capture. Version 5 specifies
 it ([§1.4](#14-checkpointed-mid-run-capture), issue #588); its build, C1, waits for the trial
@@ -949,8 +956,10 @@ the same PR:
 
 No row is weakened, and no existing test assertion is relaxed. The static import allowlist in
 `test/watch/server-security.test.ts` is **extended, never relaxed**: B2 adds exactly
-`./timeline.ts` and `node:crypto`, B5 adds exactly the pure clip modules; no entry is removed
-and no other assertion changes.
+`./timeline.ts`, `./run-trust.ts` and `node:crypto`, B5 adds exactly the pure clip modules; no
+entry is removed and no other assertion changes. `./run-trust.ts` is the run-trust classifier
+that decides the MOCK watermark B2's `/timeline` route and page carry; it imports only
+`../gate/api.ts` and is in the static write scan.
 
 | `docs/gate/watch.md` row | Status | What changes, and why it is still safe |
 |---|---|---|
@@ -958,7 +967,7 @@ and no other assertion changes.
 | No DNS rebinding | holds unchanged | The `Host` check runs before routing, so it covers the new routes |
 | No CORS | holds unchanged | The new routes set no `Access-Control-Allow-*`; a foreign `Origin` is still 403 |
 | Read-only | text amended (B2, B5) | The route list in the test column gains `/timeline/…` and `/clip/…`. Every non-GET method still gets 405 before routing, and the new routes read no body. The "every non-GET method × every route" matrix covers them |
-| No handle on the gate | text amended (B2, B5) | **B2:** the row's "only inputs are a log path and a frame source" becomes "one log path per listed run (`--decision-log <file>`, or `--decision-log <runId>=<file>` with several runs), a frame source, and the timeline manifest beside the frames". The server imports B1's joiner, `src/watch/timeline.ts`, which hashes frames and log prefixes with `node:crypto`'s `createHash` only (no key, no HMAC, no random) and reads with the same `node:fs` read calls. The joiner has no write call, no process spawn, no network call and no vault or secret-file import. Safe because hashing is a pure function of bytes the server already reads read-only, and each log is still opened `O_RDONLY \| O_NOFOLLOW` by the existing tail. **B5:** the server may also import the pure clip modules: the bitmap font, the band renderer, the GIF encoder and `exportMockPreview`. None has a write call, a process spawn, a network call, a vault import or a key parameter. The vault-reading part (`openSealedTimeline`, `exportEvidenceClip`, sealed `myco clip verify`) is CLI-only, and the static import scan proves it is outside the server's import graph. So after both, the server still holds no handle on the gate, the vault, an oracle, the agent or a key |
+| No handle on the gate | text amended (B2, B5) | **B2:** the row's "only inputs are a log path and a frame source" becomes "one log path per listed run (`--decision-log <file>`, or `--decision-log <runId>=<file>` with several runs), a frame source, and the timeline manifest beside the frames". The server imports B1's joiner, `src/watch/timeline.ts`, which hashes frames and log prefixes with `node:crypto`'s `createHash` only (no key, no HMAC, no random) and reads with the same `node:fs` read calls, and the run-trust classifier `src/watch/run-trust.ts`, which decides the MOCK watermark and imports only `src/gate/api.ts`. Neither has a write call, a process spawn, a network call or a vault or secret-file import. Safe because hashing is a pure function of bytes the server already reads read-only, and each log is still opened `O_RDONLY \| O_NOFOLLOW` by the existing tail. **B5:** the server may also import the pure clip modules: the bitmap font, the band renderer, the GIF encoder and `exportMockPreview`. None has a write call, a process spawn, a network call, a vault import or a key parameter. The vault-reading part (`openSealedTimeline`, `exportEvidenceClip`, sealed `myco clip verify`) is CLI-only, and the static import scan proves it is outside the server's import graph. So after both, the server still holds no handle on the gate, the vault, an oracle, the agent or a key |
 | Passive | text amended (B2) | **B2:** the row's "The log and frames are opened `O_RDONLY \| O_NOFOLLOW`" becomes "The logs, the frames and the timeline manifest (`timeline.jsonl`) are opened `O_RDONLY \| O_NOFOLLOW`". Serving `/timeline` and `/clip` renders in memory and writes nothing. The tree snapshot covers them and the manifest |
 | No path traversal | text amended (B2, B5) | The new routes take a listed run id and decimal frame ordinals checked against the server's own listing, never a name or path. `%`, `?`, `\` and dot segments still get 400. The 23-form traversal corpus runs against both routes. **B2:** the manifest is read only at `timeline.jsonl` in the frame source's directory for the run, a fixed name, never a request value; it is opened `O_RDONLY \| O_NOFOLLOW` and refused like a frame if it is a symlink or not a regular file (the join is then `TL_NO_TIMELINE`) |
 | Frame redaction | holds unchanged | Every frame in a mock preview passes `servableFrame` / `sanitizePng` (or is a frame this process rendered) before it is drawn into the GIF |
@@ -1444,8 +1453,8 @@ means. Test file names are the ones the build PRs must create or extend.
 
 - **Probe:** every existing case in `test/watch/server-security.test.ts`,
   `test/watch/round2.test.ts` and `test/watch/round3.test.ts` passes, unchanged except for
-  one extension: the static import allowlist gains exactly `./timeline.ts` and `node:crypto`
-  in B2 and exactly the pure clip modules in B5, with no entry removed (extended, never
+  one extension: the static import allowlist gains exactly `./timeline.ts`, `./run-trust.ts`
+  and `node:crypto` in B2 and exactly the pure clip modules in B5, with no entry removed (extended, never
   relaxed). The
   "every non-GET method × every route" matrix and the traversal corpus are extended to
   `/timeline/…` and `/clip/…`. The static import/write scan covers the new modules and shows
@@ -1790,7 +1799,7 @@ it is fixed. Then restore the head and confirm the probes pass.
 | PR | Scope | Covers | Tier | VM | Depends on | Revert check |
 |---|---|---|---|---|---|---|
 | B1 | Timeline manifest (`myco.watch-timeline/1`), the shared line-count and prefix function, the binding check, the joiner (`src/watch/timeline.ts`), and the mock demo keeping one in-memory log and timeline per gate | RS-01, RS-02, RS-03 | 2 | No VM | none | Revert `src/watch/timeline.ts` and the demo change: `test/watch/timeline.test.ts` fails |
-| B2 | Scrubber: `GET /timeline/<run>`, page slider, decision jumps, per-run `--decision-log <runId>=<file>`; security matrix extended; the static import allowlist extended by exactly `./timeline.ts` and `node:crypto`; the B2 text of six `docs/gate/watch.md` rows (Read-only, No handle on the gate, Passive, No path traversal, Bounded memory, Redaction by allowlist) and the Limits addition, [§2.8](#28-security-model-what-holds-and-what-changes) | RS-04, RS-13 | 2 | No VM | B1 | Revert the route and page: `test/watch/scrubber-e2e.test.ts` and the extended matrix fail |
+| B2 | Scrubber: `GET /timeline/<run>`, page slider, decision jumps, per-run `--decision-log <runId>=<file>`; security matrix extended; the static import allowlist extended by exactly `./timeline.ts`, `./run-trust.ts` and `node:crypto`; the B2 text of six `docs/gate/watch.md` rows (Read-only, No handle on the gate, Passive, No path traversal, Bounded memory, Redaction by allowlist) and the Limits addition, [§2.8](#28-security-model-what-holds-and-what-changes) | RS-04, RS-13 | 2 | No VM | B1 | Revert the route and page: `test/watch/scrubber-e2e.test.ts` and the extended matrix fail |
 | B3 | Side by side: `--pair`, pair checks against episodes and ledger, align by decision | RS-05 | 2 | No VM | B2 | Revert the pair code: `test/watch/pair.test.ts` fails |
 | B4 | Clip core: bitmap font, band renderer from `BandFields`, deterministic GIF encoder with reserved palette, sidecar, digests, log-only `myco clip verify` (in-memory export only; nothing written) | RS-06, RS-07, RS-12 | 2 | No VM | B1 | Revert `src/watch/clip/`: `test/watch/clip-verify.test.ts` and `test/watch/clip-band.test.ts` fail |
 | B5 | Mock preview export: the watermark on live and exported frames, `exportMockPreview`, `GET /clip/...` for mock runs only, `myco clip export` writing one path, budget; the static import allowlist extended by exactly the pure clip modules; the B5 text of five `docs/gate/watch.md` rows (all of B2's except Passive), [§2.8](#28-security-model-what-holds-and-what-changes) | RS-08, RS-13, RS-14, RS-15 | 2 | No VM | B2, B4 | Revert the export code: `test/watch/mock-watermark.test.ts`, `test/watch/clip-cli.test.ts`, `test/watch/clip-budget.test.ts` and the `/clip` rows of the extended matrix fail |
