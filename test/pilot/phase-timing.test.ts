@@ -30,7 +30,16 @@ import {
 } from "../../src/pilot/phase-timing.ts";
 import { HarnessFault, runPilot } from "../../src/pilot/runner.ts";
 import { type GuestChannel, liveVmDriver, type VmBackend } from "../../src/pilot/vm-capture.ts";
-import { config, dryRun, PUBLISHED, ROOT, SOURCES, tmp } from "./helpers.ts";
+import {
+  config,
+  dryRun,
+  fakeActuatorState,
+  PUBLISHED,
+  ROOT,
+  SOURCES,
+  tmp,
+  verboseOutput,
+} from "./helpers.ts";
 
 type Cost = BenchmarkArmRow["cost"];
 
@@ -253,9 +262,14 @@ function fakeChannel(advance: (ms: number) => void, ms: Record<string, number>):
   };
 }
 
-/** A fake `claude` that spends `agentMs` of clock and prints a clean result. */
+/**
+ * A fake `claude` that spends `agentMs` of clock and prints a clean result. Like the real
+ * one's actuator, it leaves the actuator's state record (#742 round 2): without it the
+ * transport reports a harness fault, never a row.
+ */
 function fakeClaudeSpawn(advance: (ms: number) => void, agentMs: number, stdout: string): SpawnFn {
-  return (_command, _args, options) => {
+  return (_command, args, options) => {
+    fakeActuatorState(args);
     // #743: a real `claude` starts the `myco-hcu` actuator in the trial directory, and the
     // actuator creates its session record there (as `scripts/myco-hcu.ts` does). #796: it then
     // ends cleanly (Claude Code closed its input), so the record says `closed`.
@@ -310,7 +324,7 @@ describe("#751: the live driver measures reset, deploy, open, seed, agent and mo
     };
     const driver = liveVmDriver(
       {
-        spawn: fakeClaudeSpawn(clock.advance, 5_300, cleanResult(durationApiMs)),
+        spawn: fakeClaudeSpawn(clock.advance, 5_300, verboseOutput(cleanResult(durationApiMs))),
         command: "claude",
         env: { PATH: "/bin", HOME: "/h" },
         envAllowlist: CHILD_ENV_ALLOWLIST,

@@ -219,7 +219,7 @@ describe("proof export --out: temp file and rename, never through a hard link (#
     const out = join(l.outDir, "b.json");
     const planted = join(l.outDir, `.b.json.${process.pid}.tmp`);
     writeFileSync(planted, "not mine\n");
-    expect(codeOf(() => replaceFile(out, "abc"))).toMatch(/EEXIST/);
+    expect(codeOf(() => replaceFile(out, "abc", [l.runDir]))).toMatch(/EEXIST/);
     expect(readFileSync(planted, "utf8")).toBe("not mine\n");
     expect(existsSync(out)).toBe(false);
   });
@@ -544,7 +544,7 @@ describe("safe-out on its own", () => {
     expect(codeOf(() => writeOutside(inside, [l.runDir], "{}"))).toBe("PROOF_OUT");
     expect(existsSync(inside)).toBe(false);
     const out = join(l.outDir, "y.json");
-    replaceFile(out, "abc");
+    replaceFile(out, "abc", [l.runDir]);
     expect(readFileSync(out, "utf8")).toBe("abc");
     expect(readdirSync(l.outDir)).toEqual(["y.json"]);
   });
@@ -755,14 +755,16 @@ describe("kernel path resolution on its own (#737 item 3, B2)", () => {
   it("replaceFile writes to the resolved target, its temp file in the target's real directory", () => {
     const l = layout();
     mkdirSync(join(l.outDir, "sub"));
-    replaceFile(`${l.outDir}/sub/../y.json`, "abc");
+    replaceFile(`${l.outDir}/sub/../y.json`, "abc", [l.runDir]);
     expect(readFileSync(join(l.outDir, "y.json"), "utf8")).toBe("abc");
     expect(readdirSync(l.outDir).sort()).toEqual(["sub", "y.json"]);
     // A `..` after a symlink is refused by the write itself, before any byte is written.
     mkdirSync(join(l.runDir, "sub"));
     symlinkSync(join(l.runDir, "sub"), join(l.outDir, "hop"));
     const before = snapshot(l.root);
-    expect(codeOf(() => replaceFile(`${l.outDir}/hop/../RUN.json`, "x"))).toBe("PROOF_OUT");
+    expect(codeOf(() => replaceFile(`${l.outDir}/hop/../RUN.json`, "x", [l.runDir]))).toBe(
+      "PROOF_OUT",
+    );
     expect(snapshot(l.root)).toEqual(before);
   });
 });
