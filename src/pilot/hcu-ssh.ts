@@ -77,6 +77,14 @@ export type HcuSpawn = (
 export interface HcuSession {
   readonly mcp: Mcp;
   close(): void;
+  /**
+   * #743 round 3: `listener` is called once, the moment this session ENDS without the caller
+   * having closed it: the `ssh` child exits or errors, or its stdout ends (the attach client in
+   * the guest exited, or the connection dropped). Called at once if it already ended. Optional
+   * so a test's in-process fake can leave it out; the actuator CLI treats a session without it
+   * as already ended (fail closed).
+   */
+  onEnd?(listener: () => void): void;
 }
 
 /** The `ssh` argv for one HCU session; a non-attach command throws before any spawn. */
@@ -115,19 +123,47 @@ export function openHcuSession(
   // and every later request rejects, so the caller's connect fails and is recorded as `connect`.
   // (Node emits it asynchronously, so `mcp` is always set by then; it is attached before the
   // pipe check so a child thrown away there cannot crash the process either.)
+  //
+  // #743 round 3, B1: the session's own END is observed here, for the actuator to latch a loss
+  // the moment its `ssh` child exits or errors, or its stdout ends (the guest's attach client
+  // exited, or the connection dropped). A `close()` by the caller is not an end.
   let mcp: (Mcp & { close(): void }) | null = null;
-  child.on("error", () => mcp?.close());
+  let closing = false;
+  let ended = false;
+  const listeners: (() => void)[] = [];
+  const end = () => {
+    if (ended) return;
+    ended = true;
+    mcp?.close();
+    if (closing) return;
+    for (const listener of listeners.splice(0)) {
+      try {
+        listener();
+      } catch {
+        // One listener's failure never stops the others.
+      }
+    }
+  };
+  child.on("error", end);
+  child.on("exit", end);
   if (child.stdin === null || child.stdout === null) {
     child.kill();
     throw new Error("ssh started without pipes");
   }
+  child.stdout.on("end", end);
+  child.stdout.on("close", end);
   const open = mcpStdio(child.stdin, child.stdout);
   mcp = open;
   return {
     mcp: open,
     close() {
+      closing = true;
       open.close();
       child.kill();
+    },
+    onEnd(listener) {
+      if (ended && !closing) listener();
+      else if (!ended) listeners.push(listener);
     },
   };
 }
@@ -139,21 +175,20 @@ export const HCU_FINAL_CHECK_LOG = {
 } as const;
 
 /**
- * #743 round 2, B1: the POST-AGENT HCU check. After the agent stopped and before anything is
- * captured or scored, HCU must still produce ONE screenshot over the agent's own channel: open,
- * initialise (GUI tool served), one screenshot, inside one bound. No warm-up: HCU already
- * produced a screenshot in the pre-agent check, so a failure now is a lost HCU (the rule of
- * `../baseline/hcu-shell/hcu-loss.ts`, cause `screenshot`).
+ * #743 round 2, B1: the POST-AGENT HCU BACKSTOP. After the agent stopped and before anything is
+ * captured or scored, HCU must still produce ONE screenshot over a NEW session with the same
+ * command line and `ssh` environment as the actuator's (`openHcuSession`): open, initialise
+ * (GUI tool served), one screenshot, inside one bound. No warm-up: HCU already produced a
+ * screenshot in the pre-agent check, so a failure now is a lost HCU.
  *
- * Why: the actuator's stall run is not the only way HCU can die. A dead channel and an agent
- * that stops within `HCU_STALL_RUN_LIMIT - 1` actions (it gives up after two stalls, its last
- * action is the save key and it stalls, or its budget runs out) left the record `serving`. The
- * `hcu+shell` arm takes a screenshot before every decision, its final claim included, so a dead
- * HCU always throws there before a row is written. This check gives the gate arm the same
- * guarantee: a screenshot strictly after the agent's last action. It is the harness's, not the
- * agent's: the agent never sees it and it spends no step, so it adds nothing to either arm's
- * agent-facing budget. Resolves only on a successful screenshot; anything else rejects with no
- * HCU text. The session is always closed.
+ * It is NOT a check of the agent's own session (round-2 verdict, B1): a new session can work
+ * while the agent's died. The agent's own session is checked by the actuator itself (#743
+ * round 3, `src/pilot/hcu-actuator.ts`: a screenshot on that session after every action, and a
+ * loss latched the moment that session ends), and the harness accepts only the record that
+ * proves it (`held`). This check stays as the backstop for an HCU dead for everyone and for an
+ * actuator that never opened a session (`idle`). It is the harness's, not the agent's: the
+ * agent never sees it and it spends no step. Resolves only on a successful screenshot; anything
+ * else rejects with no HCU text. The session is always closed.
  */
 export async function confirmHcuDesktop(
   open: () => HcuSession,

@@ -2395,6 +2395,8 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
           const actuator = createActuator(s.connect, ACTION_BUDGET, {
             lostAtStart: record.restarted,
             onLoss: (cause) => record.markLost(cause),
+            onUnconfirmed: () => record.markUnconfirmed(),
+            onHeld: () => record.markHeld(),
           });
           let id = 0;
           for (const [name, a] of s.calls) {
@@ -2506,21 +2508,27 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
     };
   }
 
-  /** A B1 loss: the record stays `serving`; only the post-agent check can catch it. */
+  /**
+   * A B1 loss (#743 round 3): the actuator's own screenshot on the agent's session, taken after
+   * the action that met the dead channel and before its reply, fails. The record says `lost`
+   * (screenshot) before the agent can decide anything, so the harness faults the attempt
+   * WITHOUT its fresh-session backstop (only the re-run reaches that).
+   */
   async function lossAfterAgent(connectFor: (g: ReturnType<typeof guestHcu>) => AgentScript) {
     const g = guestHcu();
     const lost = connectFor(g);
-    const r = await lossOnce(lost, HCU_FINAL_CHECK_CAUSE, {
+    const r = await lossOnce(lost, "screenshot", {
       vm: { confirm: () => g.mode() },
       rerun: { ...healthy, connect: g.fresh },
     });
-    // Attempt 1's record still said `serving`: the actuator never saw a loss. The fault came
-    // from the harness's own screenshot, taken after the agent stopped and before the capture.
-    expect(readActuatorRecord(join(r.out, "trials", k1)).state).toBe("serving");
-    expect(r.d.lines).toContain(`${k1}: ${HCU_FINAL_CHECK_LOG.failed}`);
+    expect(readActuatorRecord(join(r.out, "trials", k1))).toEqual({
+      state: "lost",
+      cause: "screenshot",
+    });
+    expect(readActuatorRecord(join(r.out, "trials", k2))).toEqual({ state: "held" });
+    expect(r.d.lines).not.toContain(`${k1}: ${HCU_FINAL_CHECK_LOG.failed}`);
     expect(r.d.lines).toContain(`${k2}: ${HCU_FINAL_CHECK_LOG.ok}`);
-    // One post-agent check per attempt, each after its agent and before any capture.
-    expect(r.vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(2);
+    expect(r.vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
     return r;
   }
 
@@ -2530,9 +2538,13 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
       calls: [["screenshot"], ["click", { x: 1, y: 1 }], ["click", { x: 2, y: 2 }]],
       claim: "NOT DONE",
     }));
+    // The first stall's own-session screenshot failed: the second click is already refused.
     expect(
-      claude.replies.slice(1, 3).map((l) => JSON.parse(l).result.structuredContent.outcome),
-    ).toEqual(["delivered-stalled", "delivered-stalled"]);
+      claude.replies.slice(1, 3).map((l) => {
+        const sc = JSON.parse(l).result.structuredContent;
+        return sc.outcome ?? sc.code;
+      }),
+    ).toEqual(["delivered-stalled", ACTUATOR_CODES.unavailable]);
   });
 
   it("B1: a save key that stalls on a dead HCU, then DONE: the DONE is never scored", async () => {
@@ -2547,7 +2559,7 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
     }));
   });
 
-  it("B1: HCU dies with two steps left: two stalls, STEP_BUDGET_EXHAUSTED, NOT DONE is a fault", async () => {
+  it("B1: HCU dies with two steps left: the first stall is caught on the agent's own session, NOT DONE is a fault", async () => {
     const { claude } = await lossAfterAgent((g) => ({
       connect: g.dyingAfter(ACTION_BUDGET - 2),
       calls: Array(ACTION_BUDGET + 1).fill(["click", { x: 1, y: 1 }]),
@@ -2558,7 +2570,7 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
         const sc = JSON.parse(l).result.structuredContent;
         return sc.outcome ?? sc.code;
       }),
-    ).toEqual(["delivered-stalled", "delivered-stalled", ACTUATOR_CODES.budget]);
+    ).toEqual(["delivered-stalled", ACTUATOR_CODES.unavailable, ACTUATOR_CODES.unavailable]);
   });
 
   it("B1: ssh dies right after the connect, the agent clicks twice and stops: a fault", async () => {

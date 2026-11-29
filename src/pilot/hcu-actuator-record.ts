@@ -7,19 +7,28 @@
  * servers there, and each attempt has its own trial directory (`runner.ts`: one per trial
  * key). The actuator writes ONE fixed-name record there, `HCU_ACTUATOR_RECORD`:
  *
- *  - at start, `{"schema", "state": "serving"}`, created exclusively (`wx`). If the file is
- *    already there, this actuator is a RESTART within the same attempt (the first process died,
- *    and its HCU session and budget count died with it): it records `lost` with cause
- *    `restart` and refuses every call;
- *  - the moment HCU is judged lost (`../baseline/hcu-shell/hcu-loss.ts`), `{"schema", "state":
- *    "lost", "cause"}`. Nothing ever turns `lost` back into `serving`: only the exclusive
- *    create writes `serving`.
+ *  - at start, `{"schema", "state": "idle"}` (no HCU session opened yet), created exclusively
+ *    (`wx`). If the file is already there, this actuator is a RESTART within the same attempt
+ *    (the first process died, and its HCU session and budget count died with it): it records
+ *    `lost` with cause `restart` and refuses every call;
+ *  - #743 round 3, `unconfirmed`: written BEFORE the actuator opens its HCU session and BEFORE
+ *    it sends each action. From that moment nothing has yet shown that the agent's own session
+ *    survived what was sent;
+ *  - #743 round 3, `held`: written only after a screenshot succeeded ON THE AGENT'S OWN SESSION
+ *    (the agent's screenshot, or the one the actuator takes on that session after every action,
+ *    before it replies) and that session was still alive (`HcuSession.alive`). So `held` means
+ *    the agent's own session produced a screenshot strictly after its last action;
+ *  - the moment HCU is judged lost (`../baseline/hcu-shell/hcu-loss.ts`, including the agent's
+ *    own session ending, `session-exit`), `{"schema", "state": "lost", "cause"}`. Nothing ever
+ *    turns `lost` back into anything else: after `markLost` the other writes do nothing.
  *
  * After `claude` exits the harness reads it (`liveVmDriver`, `src/pilot/vm-capture.ts`) and
- * accepts the agent's outcome ONLY when the record is there and says exactly `serving`. A
- * missing record (the actuator never started, or ran somewhere else, so loss could not have
- * been reported) or anything else is a harness fault (`transport-error`) before the capture:
- * the partial run is never scored. Fail closed.
+ * accepts the agent's outcome ONLY when the record is there and says exactly `held`, or
+ * exactly `idle` (the agent never touched the GUI, so it had no session to lose), and then only
+ * after its fresh-session backstop passes too. A missing record (the actuator never started, or
+ * ran somewhere else, so loss could not have been reported), `unconfirmed`, `lost` or anything
+ * else is a harness fault (`transport-error`) before the capture: the partial run is never
+ * scored. Fail closed.
  *
  * The record holds codes only: no HCU text, no path, no value from the environment. The
  * agent cannot write it: its launch grants no host tool (`--tools ""`, `src/pilot/config.ts`).
@@ -35,6 +44,10 @@ export interface ActuatorRecord {
   /** True when this trial's record was already there: the actuator restarted mid-trial. */
   readonly restarted: boolean;
   markLost(cause: HcuLossCause): void;
+  /** #743 round 3: about to open the session or send an action (nothing confirmed yet). */
+  markUnconfirmed(): void;
+  /** #743 round 3: the agent's own, still-alive session just produced a screenshot. */
+  markHeld(): void;
 }
 
 const line = (body: object) =>
@@ -43,16 +56,29 @@ const line = (body: object) =>
 /** The actuator's side: create the record in `dir` (its working directory, the trial dir). */
 export function startActuatorRecord(dir: string): ActuatorRecord {
   const path = join(dir, HCU_ACTUATOR_RECORD);
-  const markLost = (cause: HcuLossCause) => writeFileSync(path, line({ state: "lost", cause }));
+  // Sticky: once `lost` is written, nothing else is ever written again.
+  let lost = false;
+  const markLost = (cause: HcuLossCause) => {
+    lost = true;
+    writeFileSync(path, line({ state: "lost", cause }));
+  };
+  const mark = (state: "unconfirmed" | "held") => {
+    if (!lost) writeFileSync(path, line({ state }));
+  };
   let restarted = false;
   try {
-    writeFileSync(path, line({ state: "serving" }), { flag: "wx" });
+    writeFileSync(path, line({ state: "idle" }), { flag: "wx" });
   } catch (error) {
     if ((error as { code?: unknown }).code !== "EEXIST") throw error;
     restarted = true;
     markLost("restart");
   }
-  return { restarted, markLost };
+  return {
+    restarted,
+    markLost,
+    markUnconfirmed: () => mark("unconfirmed"),
+    markHeld: () => mark("held"),
+  };
 }
 
 /** The slice of `process` the crash latch needs (a test passes an `EventEmitter`). */
@@ -82,14 +108,18 @@ export function latchCrashAsLost(proc: CrashSource, record: ActuatorRecord): voi
   proc.on("unhandledRejection", crash);
 }
 
+/** The record states written without a cause (#743 round 3). */
+const PLAIN_STATES = ["idle", "unconfirmed", "held"] as const;
+
 export type ActuatorRecordReading =
-  | { readonly state: "serving" }
+  | { readonly state: (typeof PLAIN_STATES)[number] }
   | { readonly state: "lost"; readonly cause: HcuLossCause | "unknown" }
   | { readonly state: "missing" };
 
 /**
- * The harness's side: what the trial directory's record says. `serving` only for an exact,
- * well-formed serving record; a record that cannot be read as one is `lost` (cause `unknown`).
+ * The harness's side: what the trial directory's record says. `idle`, `unconfirmed` or `held`
+ * only for an exact, well-formed record of that state; a record that cannot be read as one is
+ * `lost` (cause `unknown`).
  */
 export function readActuatorRecord(dir: string): ActuatorRecordReading {
   let text: string;
@@ -108,12 +138,13 @@ export function readActuatorRecord(dir: string): ActuatorRecordReading {
   } catch {
     return { state: "lost", cause: "unknown" };
   }
-  if (
-    record.schema === HCU_ACTUATOR_RECORD_SCHEMA &&
-    record.state === "serving" &&
-    Object.keys(record).length === 2
-  )
-    return { state: "serving" };
+  for (const state of PLAIN_STATES)
+    if (
+      record.schema === HCU_ACTUATOR_RECORD_SCHEMA &&
+      record.state === state &&
+      Object.keys(record).length === 2
+    )
+      return { state };
   const cause = (HCU_LOSS_CAUSES as readonly unknown[]).includes(record.cause)
     ? (record.cause as HcuLossCause)
     : "unknown";

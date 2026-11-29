@@ -90,7 +90,7 @@ export interface VmBackend {
   open(): Promise<GuestChannel>;
   /**
    * The pre-agent HCU check (lead ruling 13:38Z, B1): resolves only once HCU in the reset guest
-   * answered over the agent's own channel (the actuator's attach command) AND produced one
+   * answered over the actuator's channel command line (its attach command) AND produced one
    * screenshot of the interactive desktop, after at most `HCU_WARMUP_ATTEMPTS` screenshot
    * attempts (the bounded warm-up, lead ruling 15:44Z). Any other result rejects. `log` is the
    * harness log; every line written to it is a code. The real backend runs `probeHcuDesktop`
@@ -98,10 +98,12 @@ export interface VmBackend {
    */
   probeHcu(log: (line: string) => void): Promise<void>;
   /**
-   * The POST-AGENT HCU check (#743 round 2, B1): after the agent stopped, resolves only once HCU
-   * answered over the agent's own channel and produced ONE screenshot (no warm-up). Any other
-   * result rejects, and `assertHcuHeld` turns that into a harness fault. `log` lines are codes.
-   * The real backend runs `confirmHcuDesktop` (`src/pilot/hcu-ssh.ts`).
+   * The POST-AGENT HCU backstop (#743 round 2, B1): after the agent stopped, resolves only once
+   * HCU answered over a NEW session with the actuator's command line and produced ONE
+   * screenshot (no warm-up). It does not check the agent's own session: the actuator's record
+   * does (#743 round 3, `assertHcuHeld`). Any other result rejects, and `assertHcuHeld` turns
+   * that into a harness fault. `log` lines are codes. The real backend runs
+   * `confirmHcuDesktop` (`src/pilot/hcu-ssh.ts`).
    */
   confirmHcu(log: (line: string) => void): Promise<void>;
 }
@@ -188,21 +190,34 @@ export const HCU_LOSS_LOG = (cause: string) => `hcu-loss: ${cause}`;
 export const HCU_FINAL_CHECK_CAUSE = "final-check";
 
 /**
+ * The harness-log cause of a record that says `unconfirmed` (#743 round 3): something was sent
+ * on the agent's own session and that session never showed a screenshot after it.
+ */
+export const HCU_UNCONFIRMED_CAUSE = "unconfirmed";
+
+/**
  * #743: after the agent stopped, and before anything is captured or scored, the actuator's
- * session record (`./hcu-actuator-record.ts`) must say exactly `serving`. HCU lost mid-trial
- * (a failed connect or screenshot, or `HCU_STALL_RUN_LIMIT` stalled deliveries in a row, or an
- * actuator restart) is a HARNESS fault, `transport-error` with a fixed code-only message, the
+ * session record (`./hcu-actuator-record.ts`) decides whether the agent's outcome can stand.
+ * HCU lost mid-trial is a HARNESS fault, `transport-error` with a fixed code-only message, the
  * same mechanism as the pre-agent check: the attempt is kept and re-runs in place under the
- * runner's attempt and abort rules, and the agent's claim is never scored. A missing record is
- * the same fault (fail closed: loss could not have been reported). The agent's token usage is
- * kept on the fault for cost accounting.
+ * runner's attempt and abort rules, and the agent's claim is never scored. The agent's token
+ * usage is kept on the fault for cost accounting.
  *
- * #743 round 2, B1: `serving` alone is not trusted. The record only says the actuator never
- * SAW a loss; a dead channel and an agent that stopped within two actions leave it `serving`.
- * So a `serving` record is followed by the post-agent check (`VmBackend.confirmHcu`: one fresh
- * screenshot over the agent's own channel, strictly after the agent's last action, as
- * hcu+shell's screenshot before its final claim). Only both passing accepts the agent's
- * outcome; a failed check is the same fault (`VM_FAULT.hcuLost`, logged `final-check`).
+ * #743 round 3, B1: the record is checked against the agent's OWN session. Accepted only:
+ *  - `held`: the agent's own session (the actuator's one `ssh` child) produced a screenshot
+ *    after the last thing sent on it, and it never ended while the actuator served (an end is
+ *    latched `lost`/`session-exit` at once); or
+ *  - `idle`: the actuator never opened a session (the agent touched no GUI tool), so there was
+ *    no session of the agent's to lose.
+ * Everything else is the fault: `lost` (any cause, including `session-exit`), `unconfirmed`
+ * (logged `unconfirmed`: the actuator died or was stopped between sending something and its
+ * session showing a screenshot), a missing record (`VM_FAULT.actuatorRecord`: loss could not
+ * have been reported) or an unreadable one. Fail closed.
+ *
+ * Then, for `held` and `idle` alike, the fresh-session backstop (`VmBackend.confirmHcu`, round
+ * 2): one screenshot over a NEW session with the same command line. It cannot vouch for the
+ * agent's session (that is the record's job); it catches an HCU dead for everyone. A failure is
+ * the same fault (`VM_FAULT.hcuLost`, logged `final-check`).
  */
 export async function assertHcuHeld(
   trialDir: string,
@@ -211,8 +226,16 @@ export async function assertHcuHeld(
   log: (line: string) => void,
 ): Promise<void> {
   const record = readActuatorRecord(trialDir);
-  if (record.state !== "serving") {
-    log(HCU_LOSS_LOG(record.state === "missing" ? "no-record" : record.cause));
+  if (record.state !== "held" && record.state !== "idle") {
+    log(
+      HCU_LOSS_LOG(
+        record.state === "lost"
+          ? record.cause
+          : record.state === "unconfirmed"
+            ? HCU_UNCONFIRMED_CAUSE
+            : "no-record",
+      ),
+    );
     throw new HarnessFault(
       "transport-error",
       record.state === "missing" ? VM_FAULT.actuatorRecord : VM_FAULT.hcuLost,

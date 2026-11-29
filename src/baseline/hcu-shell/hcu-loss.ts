@@ -19,6 +19,11 @@
  *     stalls does not: hcu+shell takes a screenshot before every decision, so letting one end
  *     the run would make the rule depend on how often an agent looks, and the arms would part.
  *
+ * The gate arm's actuator adds one cause of its own (#743 round 3): `session-exit`, its OWN HCU
+ * session ended (the `ssh` child exited or errored, or its stdout ended) while it was serving.
+ * hcu+shell needs no such cause: its loop screenshots on its one session before every decision,
+ * so a dead session throws there (`screenshot`).
+ *
  * Losing HCU is a fault of the HARNESS, never an agent outcome: the attempt is kept and
  * re-runs in place under each arm's existing attempt and abort rules, and the partial run is
  * never scored. What the agent sees stays codes only. The limit is a fixed harness constant:
@@ -32,7 +37,14 @@ import type { CuaOutcome } from "../c1.ts";
 export const HCU_STALL_RUN_LIMIT = 3;
 
 /** Why HCU was judged lost. Codes only. */
-export const HCU_LOSS_CAUSES = ["connect", "screenshot", "stall-run", "restart", "crash"] as const;
+export const HCU_LOSS_CAUSES = [
+  "connect",
+  "screenshot",
+  "stall-run",
+  "restart",
+  "crash",
+  "session-exit",
+] as const;
 export type HcuLossCause = (typeof HCU_LOSS_CAUSES)[number];
 
 /** The failure code both arms use for a lost HCU (hcu+shell's runner records `code`). */

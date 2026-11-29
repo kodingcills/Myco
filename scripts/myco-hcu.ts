@@ -17,8 +17,11 @@
  * `src/pilot/hcu-ssh-env.ts`), exactly as the pre-agent probe's `ssh` does.
  *
  * #743: it writes one fixed-name session record, codes only, in its working directory (the
- * trial directory): `serving` at start, `lost` the moment HCU is lost mid-trial
- * (`src/pilot/hcu-actuator-record.ts`). The harness reads it after the agent stopped.
+ * trial directory): `idle` at start, `unconfirmed` before it opens its HCU session and before
+ * each action, `held` after a screenshot succeeds on that same session (it takes one after
+ * every action, before replying), and `lost` the moment HCU is lost mid-trial, including the
+ * moment its own session ends (`src/pilot/hcu-actuator-record.ts`). The harness reads it after
+ * the agent stopped.
  */
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
@@ -55,11 +58,22 @@ latchCrashAsLost(process, record);
 let session: HcuSession | null = null;
 const actuator = createActuator(
   async () => {
-    session = openHcuSession(spawn, hcuCommand, homedir());
-    return connectHcuGui(session.mcp);
+    const opened = openHcuSession(spawn, hcuCommand, homedir());
+    session = opened;
+    // #743 round 3, B1: the agent's OWN session ending (its `ssh` child exits or errors, or
+    // its stdout ends) is a loss at once, recorded `lost` (session-exit). Fail closed: a
+    // session that cannot report its end is treated as already ended.
+    if (opened.onEnd === undefined) actuator.sessionEnded();
+    else opened.onEnd(() => actuator.sessionEnded());
+    return connectHcuGui(opened.mcp);
   },
   ACTION_BUDGET,
-  { lostAtStart: record.restarted, onLoss: (cause) => record.markLost(cause) },
+  {
+    lostAtStart: record.restarted,
+    onLoss: (cause) => record.markLost(cause),
+    onUnconfirmed: () => record.markUnconfirmed(),
+    onHeld: () => record.markHeld(),
+  },
 );
 await serveActuatorStdio(actuator, process.stdin, process.stdout);
 (session as HcuSession | null)?.close();

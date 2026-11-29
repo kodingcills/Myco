@@ -108,6 +108,7 @@ describe("#743: the shared loss rule", () => {
       "stall-run",
       "restart",
       "crash",
+      "session-exit",
     ]);
     expect(HCU_LOST_CODE).toBe("hcu-lost");
     const e = new HcuLostError("stall-run");
@@ -194,7 +195,9 @@ describe("#743: the actuator judges HCU lost, latches, and reports the cause onc
     });
     expect(body(await call(w.a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.unavailable });
     expect(g.actions()).toBe(5);
-    expect(g.screenshots()).toBe(0);
+    // #743 round 3: one own-session screenshot after each of the first 4 actions; none after
+    // the 5th (HCU was already lost) and none after the loss.
+    expect(g.screenshots()).toBe(4);
     expect(w.a.spent()).toBe(5);
   });
 
@@ -232,7 +235,8 @@ describe("#743: the actuator judges HCU lost, latches, and reports the cause onc
   });
 
   it("just before DONE: the agent's last screenshot failing is a loss (screenshot)", async () => {
-    const g = scriptedGui({ shots: [true, true, false] });
+    // Screenshots: agent, own-session after the click, agent, own-session after the key, agent.
+    const g = scriptedGui({ shots: [true, true, true, true, false] });
     const w = watched(async () => g.gui);
     await call(w.a, "screenshot");
     await call(w.a, "click", click);
@@ -277,12 +281,34 @@ describe("#743: the actuator's session record (the harness's only view of a loss
   const dir = () => mkdtempSync(join(tmpdir(), "hcu-record-"));
   const raw = (d: string) => readFileSync(join(d, HCU_ACTUATOR_RECORD), "utf8");
 
-  it("start writes exactly `serving`; the harness reads it as serving", () => {
+  it("start writes exactly `idle`; the harness reads it as idle", () => {
     const d = dir();
     const rec = startActuatorRecord(d);
     expect(rec.restarted).toBe(false);
-    expect(JSON.parse(raw(d))).toEqual({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "serving" });
-    expect(readActuatorRecord(d)).toEqual({ state: "serving" });
+    expect(JSON.parse(raw(d))).toEqual({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "idle" });
+    expect(readActuatorRecord(d)).toEqual({ state: "idle" });
+  });
+
+  it("round 3: unconfirmed and held are written exactly; lost is sticky (nothing is written after it)", () => {
+    const d = dir();
+    const rec = startActuatorRecord(d);
+    rec.markUnconfirmed();
+    expect(JSON.parse(raw(d))).toEqual({
+      schema: HCU_ACTUATOR_RECORD_SCHEMA,
+      state: "unconfirmed",
+    });
+    expect(readActuatorRecord(d)).toEqual({ state: "unconfirmed" });
+    rec.markHeld();
+    expect(JSON.parse(raw(d))).toEqual({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "held" });
+    expect(readActuatorRecord(d)).toEqual({ state: "held" });
+    rec.markLost("session-exit");
+    rec.markHeld();
+    rec.markUnconfirmed();
+    expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "session-exit" });
+    // A restarted actuator's record is lost from the start: held can never be written.
+    const again = startActuatorRecord(d);
+    again.markHeld();
+    expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "restart" });
   });
 
   it("a loss overwrites it with `lost` and the cause; codes only", () => {
@@ -308,16 +334,19 @@ describe("#743: the actuator's session record (the harness's only view of a loss
     expect(readActuatorRecord(d2)).toEqual({ state: "lost", cause: "restart" });
   });
 
-  it("missing, unreadable or not exactly `serving` is never read as serving (fail closed)", () => {
+  it("missing, unreadable or not exactly one known state is never read as held or idle (fail closed)", () => {
     expect(readActuatorRecord(dir())).toEqual({ state: "missing" });
     for (const text of [
       "",
       "not json",
       "[]",
       "null",
-      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "SERVING" }),
-      JSON.stringify({ schema: "other/1", state: "serving" }),
-      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "serving", cause: "x" }),
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "HELD" }),
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "serving" }),
+      JSON.stringify({ schema: "other/1", state: "held" }),
+      JSON.stringify({ schema: "other/1", state: "idle" }),
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "held", cause: "x" }),
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "idle", extra: 1 }),
       JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "lost", cause: "made-up" }),
     ]) {
       const d = dir();
@@ -354,8 +383,10 @@ describe("#743 round 2, B2: an actuator that dies after its record exists record
     it(`${event}: the record says lost (crash), then the process exits 1; no error text is written`, () => {
       const d = dir();
       const p = fakeProcess();
-      latchCrashAsLost(p.proc, startActuatorRecord(d));
-      expect(readActuatorRecord(d)).toEqual({ state: "serving" });
+      const rec = startActuatorRecord(d);
+      latchCrashAsLost(p.proc, rec);
+      rec.markHeld();
+      expect(readActuatorRecord(d)).toEqual({ state: "held" });
       p.emit(event);
       expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "crash" });
       expect(p.exits).toEqual([1]);
@@ -369,6 +400,8 @@ describe("#743 round 2, B2: an actuator that dies after its record exists record
       markLost: () => {
         throw new Error("EROFS");
       },
+      markUnconfirmed: () => {},
+      markHeld: () => {},
     });
     p.emit("uncaughtException");
     expect(p.exits).toEqual([1]);

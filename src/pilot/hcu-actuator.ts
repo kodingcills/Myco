@@ -174,6 +174,12 @@ export interface Actuator {
   handleLine(line: string): Promise<string | undefined>;
   /** Actions sent so far. */
   spent(): number;
+  /**
+   * #743 round 3: the agent's OWN HCU session ended (the CLI wires `HcuSession.onEnd` here: the
+   * `ssh` child exited or errored, or its stdout ended). Latches a loss at once, whatever the
+   * agent does next: `session-exit`, or `connect` when the session had not finished opening.
+   */
+  sessionEnded(): void;
 }
 
 /**
@@ -182,21 +188,37 @@ export interface Actuator {
  * directory for the harness (`./hcu-actuator-record.ts`). `lostAtStart` starts the actuator
  * already lost (the CLI found this trial's record already there: the actuator was restarted
  * mid-trial, so its HCU session and its budget count were lost with the old process).
+ *
+ * #743 round 3: `onUnconfirmed` is told just BEFORE the session is opened and before each
+ * action is sent; `onHeld` just AFTER a screenshot succeeded on the agent's own session (and
+ * never once HCU is lost). The CLI records both, so the record says `held` only when the
+ * agent's own session produced a screenshot after the last thing sent on it.
  */
 export interface ActuatorLossHooks {
   readonly onLoss?: (cause: HcuLossCause) => void;
   readonly lostAtStart?: boolean;
+  readonly onUnconfirmed?: () => void;
+  readonly onHeld?: () => void;
 }
 
 /**
  * One trial's actuator. `connect` opens the HCU session (the CLI: SSH to the guest, then
- * `connectHcuGui`); it is called once, on the first tool call (no reconnect loop).
+ * `connectHcuGui`); it is called once, on the first tool call (no reconnect loop), so every
+ * call of the trial runs on that ONE session.
  *
- * #743, mid-trial HCU loss: a failed connect, a failed screenshot, or `HCU_STALL_RUN_LIMIT`
- * stalled action deliveries in a row mark HCU LOST (the rule both arms share). From then on
- * every tool call is refused with `ACTUATOR_UNAVAILABLE` without touching HCU and without
- * spending a step, and `hooks.onLoss` is told the cause so the harness can fail the attempt as
- * a harness fault. The agent sees codes only, as before.
+ * #743, mid-trial HCU loss: a failed connect, a failed screenshot, `HCU_STALL_RUN_LIMIT`
+ * stalled action deliveries in a row, or (round 3) the session ending (`sessionEnded`) mark HCU
+ * LOST (the rule both arms share). From then on every tool call is refused with
+ * `ACTUATOR_UNAVAILABLE` without touching HCU and without spending a step, and `hooks.onLoss`
+ * is told the cause so the harness can fail the attempt as a harness fault. The agent sees
+ * codes only, as before.
+ *
+ * #743 round 3, B1: after every action that was sent, and BEFORE the reply, the actuator takes
+ * one screenshot on the SAME session (the harness's, never shown to the agent, spending no
+ * step). It fails: HCU lost (`screenshot`). It succeeds: `onHeld`. This is hcu+shell's rule (a
+ * screenshot on its one session before every decision, `../baseline/hcu-shell/trial.ts`): the
+ * agent can decide anything, its claim included, only after a reply, and every reply to an
+ * action comes after its own session showed a screenshot.
  */
 export function createActuator(
   connect: () => Promise<HcuGui>,
@@ -207,8 +229,23 @@ export function createActuator(
   let spent = 0;
   let lost = hooks.lostAtStart === true;
   const stallRun = createStallRun();
+  const tell = (hook: (() => void) | undefined): void => {
+    try {
+      hook?.();
+    } catch {
+      // A hook that throws never un-latches anything.
+    }
+  };
+  // True once the session is open and initialised: an end before that is a failed connect.
+  let connected = false;
   const gui = (): Promise<HcuGui> => {
-    session ??= connect();
+    if (session === null) {
+      tell(hooks.onUnconfirmed);
+      session = connect().then((hcu) => {
+        connected = true;
+        return hcu;
+      });
+    }
     return session;
   };
   const lose = (cause: HcuLossCause): void => {
@@ -220,14 +257,29 @@ export function createActuator(
       // The latch above still holds: every later call is refused.
     }
   };
-  /** The open HCU client, or null (HCU lost on connect). */
+  /** The open HCU client, or null (HCU lost on connect, or the session already ended). */
   const hcuOrLoss = async (): Promise<HcuGui | null> => {
+    let hcu: HcuGui;
     try {
-      return await gui();
+      hcu = await gui();
     } catch {
       lose("connect");
       return null;
     }
+    return lost ? null : hcu;
+  };
+  /** One screenshot on the agent's own session; null (and HCU lost) if it fails. */
+  const ownShot = async (hcu: HcuGui): Promise<Screenshot | null> => {
+    let shot: Screenshot;
+    try {
+      shot = await hcu.screenshot();
+    } catch {
+      lose("screenshot");
+      return null;
+    }
+    if (lost) return null;
+    tell(hooks.onHeld);
+    return shot;
   };
 
   async function screenshot(args: unknown): Promise<RpcResult> {
@@ -237,13 +289,8 @@ export function createActuator(
     if (lost) return refusal(ACTUATOR_CODES.unavailable);
     const hcu = await hcuOrLoss();
     if (hcu === null) return refusal(ACTUATOR_CODES.unavailable);
-    let shot: Screenshot;
-    try {
-      shot = await hcu.screenshot();
-    } catch {
-      lose("screenshot");
-      return refusal(ACTUATOR_CODES.unavailable);
-    }
+    const shot = await ownShot(hcu);
+    if (shot === null) return refusal(ACTUATOR_CODES.unavailable);
     return {
       ok: true,
       result: { content: [{ type: "image", data: shot.data, mimeType: shot.mimeType }] },
@@ -261,8 +308,10 @@ export function createActuator(
     if (spent >= budget) return refusal(ACTUATOR_CODES.budget);
     const hcu = await hcuOrLoss();
     if (hcu === null) return refusal(ACTUATOR_CODES.unavailable);
-    // The action is about to be sent: it spends its step whatever HCU then reports.
+    // The action is about to be sent: it spends its step whatever HCU then reports, and from
+    // here until its own session shows a screenshot again nothing is confirmed.
     spent += 1;
+    tell(hooks.onUnconfirmed);
     let outcome: CuaOutcome;
     try {
       outcome = (await hcu.execute(action)).outcome;
@@ -270,6 +319,8 @@ export function createActuator(
       outcome = "delivered-stalled";
     }
     if (stallRun.delivery(outcome)) lose("stall-run");
+    // #743 round 3: confirm the agent's own session before the agent can decide anything.
+    if (!lost) await ownShot(hcu);
     return codeResult({ outcome, stepsLeft: budget - spent }, outcome !== "delivered");
   }
 
@@ -284,6 +335,7 @@ export function createActuator(
 
   return {
     spent: () => spent,
+    sessionEnded: () => lose(connected ? "session-exit" : "connect"),
     async handleLine(line: string): Promise<string | undefined> {
       let message: unknown;
       try {
