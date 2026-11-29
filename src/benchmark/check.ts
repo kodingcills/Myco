@@ -389,22 +389,90 @@ export function expectedAccepted(row: LedgerArmRow): boolean {
 export const UNBOUND_R1 =
   "not R1 evidence: the task-set binding was not applied (the CLI applies it with --require-r1 or --evidence)";
 
+/** A row that is not plain JSON-shaped data: the snapshot refuses it (fail closed). */
+class NotPlainData extends Error {}
+
+function plainCopy(value: unknown, ancestors: Set<object>): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean")
+    return value;
+  if (typeof value !== "object") throw new NotPlainData(typeof value);
+  if (ancestors.has(value)) throw new NotPlainData("cycle");
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const length: number = value.length;
+      const out: unknown[] = [];
+      for (let i = 0; i < length; i++) out.push(plainCopy(value[i], ancestors));
+      return out;
+    }
+    const proto: unknown = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) throw new NotPlainData("prototype");
+    const out: Record<string, unknown> = {};
+    for (const key of Reflect.ownKeys(value)) {
+      if (typeof key !== "string") throw new NotPlainData("symbol key");
+      if (!Object.prototype.propertyIsEnumerable.call(value, key))
+        throw new NotPlainData("non-enumerable key");
+      // The one read of this field: everything after reads `out`, never `value`.
+      out[key] = plainCopy((value as Record<string, unknown>)[key], ancestors);
+    }
+    return out;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+/**
+ * TIF-140 / #802: take ONE plain-data snapshot of every caller row, reading each field exactly
+ * once, so a field cannot differ between check and use (a getter, a Proxy). `checkBenchmark`
+ * validates and reads only the snapshot. A row that cannot be copied as plain data (a cycle, a
+ * function, a symbol key, a non-plain prototype, a throwing getter, ...) is `null` in the result
+ * and reported as a schema error: fail closed.
+ */
+function snapshotRows(
+  input: readonly unknown[],
+  what: "arm" | "grade",
+  errors: string[],
+): { readonly copies: readonly unknown[]; readonly refused: ReadonlySet<number> } {
+  const copies: unknown[] = [];
+  const refused = new Set<number>();
+  const length = input.length;
+  for (let i = 0; i < length; i++) {
+    try {
+      copies.push(plainCopy(input[i], new Set()));
+    } catch {
+      copies.push(null);
+      refused.add(i);
+      errors.push(`${what} row ${i}: not plain data (snapshot refused)`);
+    }
+  }
+  return { copies, refused };
+}
+
 export function checkBenchmark(
-  armInput: readonly unknown[],
-  gradeInput: readonly unknown[],
+  armCaller: readonly unknown[],
+  gradeCaller: readonly unknown[],
   options: CheckOptions,
 ): CheckResult {
   const errors: string[] = [];
   const armRows: LedgerArmRow[] = [];
   const gradeRows: BenchmarkGradeRow[] = [];
 
+  // #802: from here on, only the snapshots are read; the caller's rows are never touched again.
+  const armSnap = snapshotRows(armCaller, "arm", errors);
+  const gradeSnap = snapshotRows(gradeCaller, "grade", errors);
+  const armInput = armSnap.copies;
+  const gradeInput = gradeSnap.copies;
+
   armInput.forEach((row, i) => {
+    if (armSnap.refused.has(i)) return;
     const issues = validateSchema(row, benchmarkArmRowSchema);
     if (issues.length > 0)
       errors.push(...issues.map((s) => `arm row ${i}: ${s.path} ${s.message}`));
     else armRows.push(row as LedgerArmRow);
   });
   gradeInput.forEach((row, i) => {
+    if (gradeSnap.refused.has(i)) return;
     const issues = validateSchema(row, benchmarkGradeRowSchema);
     if (issues.length > 0)
       errors.push(...issues.map((s) => `grade row ${i}: ${s.path} ${s.message}`));
