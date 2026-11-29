@@ -62,6 +62,7 @@ At `20:29:21Z` (tree `b70cd4ff`), `MYCO_TRIAL_BASE_RESUME_FROM=5b` ran on `build
 - `build/r1-egress-status.log`: `utm isolate-from-host: true`, `running guest network: ok: user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22`.
 - `build/r2-identity.log`: `identity: pid=5364 alive=1 session=1 boot_utc=1795793893`.
 - **Fail-closed stop (`rc=1`, `20:29:31Z`)**: `resume: the guest booted after the 5b record (boot_utc 1795793893 >= 1795793694): not the same instance`. `build/14b-hcu-verify.log` had host mtime `1795793694` (`15:34:54Z`) from before `#746` added `boot_utc=` to `verify`, while the guest's `LastBootUpTime` reported `1795793893` (`15:38:13Z`, +199 s ahead of the host mtime). The resume stopped before any egress re-proof or snapshot; follow-up issue #749 tracks `boot_utc` identity and no-write-before-identity fixes.
+- **Later (#749, PR #764):** the ordering rule was replaced. The resume now requires the recorded pid, `pid_start` and `boot_utc` to EQUAL a fresh read-only guest read, and compares no guest time with host time. A 14b record without all three markers, like this one, cannot be resumed.
 
 ### Build attempt 2 (`build2/`, `build2.log`, `build2-clock-sync.log`, `progress.log`): `trial-base-v4` built at `22:23:09Z`
 
