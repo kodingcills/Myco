@@ -1816,11 +1816,12 @@ esac`,
     expect(r.stderr).toBe(""); // any other command would print "command not found"
     expect(r.status).toBe(0);
     expect(host).toEqual(["-u +%Y-%m-%dT%H:%M:%SZ", "-u +%Y-%m-%dT%H:%M:%SZ"]);
-    expect(tools).toEqual(
+    // A pipeline's members start together, so tr and grep log in either order: compare sorted.
+    expect([...tools].sort()).toEqual(
       READ_ONLY_GUEST.flatMap(() => [
-        "tr -d \\r",
         "grep -v -e post-quantum -e openssh.com/pq.html",
-      ]),
+        "tr -d \\r",
+      ]).sort(),
     );
   });
 
