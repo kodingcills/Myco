@@ -30,10 +30,17 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { HCU_LOSS_CAUSES } from "../../src/baseline/hcu-shell/hcu-loss.ts";
 import { HarnessFault } from "../../src/pilot/claude-cli.ts";
-import { claudeDriver, type SpawnFn } from "../../src/pilot/claude-transport.ts";
+import {
+  checkActuatorAccount,
+  claudeDriver,
+  readActuatorStateFile,
+  type SpawnFn,
+  transcriptToolCalls,
+} from "../../src/pilot/claude-transport.ts";
 import { CHILD_ENV_ALLOWLIST } from "../../src/pilot/config.ts";
 import {
   ACTUATOR_CODES,
+  ACTUATOR_GRANTS,
   ACTUATOR_STATE_FILE,
   HCU_GUEST_COMMAND,
 } from "../../src/pilot/hcu-actuator.ts";
@@ -606,7 +613,7 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
               return { type: b.a[0]?.type ?? "", record: b.r };
             })
         : [];
-    return { seen, record, verdict, lines, sshNames, guiOf };
+    return { seen, record, verdict, lines, sshNames, guiOf, trialDir };
   }
 
   const isOwnSessionFault = (v: "accepted" | HarnessFault) =>
@@ -921,6 +928,80 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
       expect(r.record).toEqual({ state: "lost", cause: "session-exit" });
       expect(isOwnSessionFault(r.verdict)).toBe(true);
       expect(r.guiOf(1).map((b) => b.type)).toEqual(["screenshot", "click", "screenshot"]);
+    },
+  );
+
+  /**
+   * #796 with #769's transcript-accounting rule: an actuator call made AFTER the actuator
+   * process died. The real CLI handles two calls, then is killed; the agent's third actuator
+   * call never reaches it (Claude Code answers it with an error of its own), so the transcript
+   * shows three actuator calls and the actuator's state file accounts for two. Two independent
+   * defences each fault the attempt: #769's account check (`checkActuatorAccount`, the
+   * transport's rule) and #796's missing clean-shutdown marker (`assertHcuHeld`).
+   */
+  const grant = (tool: string) => {
+    const name = ACTUATOR_GRANTS.find((g) => g.endsWith(`__${tool}`));
+    if (name === undefined) throw new Error(tool);
+    return name;
+  };
+  const transcript = (tools: readonly string[]) =>
+    verboseOutput(
+      JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "NOT DONE" }),
+      tools.map(grant),
+    );
+  const account = (trialDir: string, tools: readonly string[]) => {
+    try {
+      checkActuatorAccount(
+        readActuatorStateFile(join(trialDir, ACTUATOR_STATE_FILE)),
+        transcriptToolCalls(transcript(tools)),
+      );
+      return "accounted";
+    } catch (error) {
+      if (!(error instanceof HarnessFault)) throw error;
+      return error;
+    }
+  };
+
+  for (const end of ["SIGTERM", "SIGKILL"] as const)
+    it(
+      `#796 + #769: an actuator call after the actuator died (${end}) is a harness fault twice over: the transcript outruns the record, and no closed marker`,
+      T,
+      async () => {
+        const r = await trial(
+          null,
+          [{ call: "screenshot" }, { call: "type_text", args: { x: 1, y: 1, text: "REVISED-1" } }],
+          { end },
+        );
+        expect(r.seen).toEqual(["image", "delivered"]);
+        // The agent then clicked once more: the call the dead actuator never saw.
+        const fault = account(r.trialDir, ["screenshot", "type_text", "click"]);
+        expect(fault).toBeInstanceOf(HarnessFault);
+        expect((fault as HarnessFault).harnessClass).toBe("transport-error");
+        expect((fault as HarnessFault).message).toBe(
+          "the actuator's record accounts for 2 call(s), the transcript shows 3",
+        );
+        // Independently, the session record never says closed.
+        expect(r.record).toEqual({ state: "held" });
+        expect(isNotClosedFault(r)).toBe(true);
+      },
+    );
+
+  it(
+    "#796 + #769 (control): a clean shutdown whose record accounts for every transcript call is accepted by both checks",
+    T,
+    async () => {
+      const r = await trial(null, [
+        { call: "screenshot" },
+        { call: "type_text", args: { x: 1, y: 1, text: "REVISED-1" } },
+      ]);
+      expect(account(r.trialDir, ["screenshot", "type_text"])).toBe("accounted");
+      expect(r.record).toEqual({ state: "closed" });
+      expect(r.verdict).toBe("accepted");
+      // The shutdown probe is the harness's own screenshot, never a counted agent call.
+      expect(readActuatorStateFile(join(r.trialDir, ACTUATOR_STATE_FILE))).toMatchObject({
+        calls: 2,
+        screenshots: 1,
+      });
     },
   );
 
