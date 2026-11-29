@@ -41,8 +41,10 @@ export function isShellDecision(decision: HcuShellDecision): decision is ShellRe
 
 /**
  * Read one planner reply. Returns undefined for anything that is not exactly a claim, a
- * pixel action, or a shell request; the loop records that as `planner-no-action`, the same
- * outcome the C1 planner produces for an unreadable reply.
+ * pixel action, a shell request, or an action attempt (an object of only `tool` and/or
+ * `arguments`, returned unvalidated so the loop ends the trial with the shared loop end,
+ * #742 round 3); the loop records undefined as `planner-no-action`, the same outcome the C1
+ * planner produces for an unreadable reply.
  *
  * The shell request is checked for SHAPE only here. Whether its path is allowed is the
  * trial loop's decision, against the trial's policy, so a denied request is still recorded
@@ -69,6 +71,12 @@ export function parseHcuShellDecision(text: unknown): HcuShellDecision | undefin
   try {
     return pixelAction(decoded);
   } catch {
+    // #742 round 3: an action ATTEMPT (only `tool` and/or `arguments` keys) that is not a valid
+    // pixel action goes to the loop as it is, so the loop ends the trial with the shared loop
+    // end (`invalid-action`, `unknown-tool`, `screenshot-limit`), as the gate arm records it.
+    // Any other reply is still no decision.
+    if (keys.length > 0 && keys.every((k) => k === "tool" || k === "arguments"))
+      return decoded as unknown as Action;
     return undefined;
   }
 }

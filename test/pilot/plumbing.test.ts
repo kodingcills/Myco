@@ -18,8 +18,9 @@ import {
 } from "../../src/benchmark/check.ts";
 import { REASON_CODES } from "../../src/gate/api.ts";
 import { checkPack } from "../../src/m2/evidence.ts";
+import { ACTUATOR_SERVER_TEMPLATE } from "../../src/pilot/config.ts";
 import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../../src/pilot/dry-run.ts";
-import { createActuator } from "../../src/pilot/hcu-actuator.ts";
+import { ACTUATOR_STATE_FILE, createActuator } from "../../src/pilot/hcu-actuator.ts";
 import { loadLedger, PROGRESS_FILE, pilotStatus } from "../../src/pilot/ledger.ts";
 import {
   actionRecorder,
@@ -529,8 +530,7 @@ describe("#756 the launch refusal, the trial base, and what the check reads", ()
           execute: async () => ({ outcome: "delivered" }),
         }) as never,
       2,
-      {},
-      actionRecorder(path, () => Date.parse("2026-11-28T10:01:00Z")),
+      { onActionSent: actionRecorder(path, () => Date.parse("2026-11-28T10:01:00Z")) },
     );
     const call = (id: number, name: string, args: unknown) =>
       actuator.handleLine(
@@ -543,9 +543,11 @@ describe("#756 the launch refusal, the trial base, and what the check reads", ()
       );
     await call(1, "type_text", { x: 1, y: 1, text: "SECRET-AGENT-TEXT-77" });
     await call(2, "screenshot", {});
-    await call(3, "click", { x: "bad" }); // malformed: refused before sending, not recorded
-    await call(4, "press_key", { x: 1, y: 1, key: "ctrl+s" });
-    await call(5, "click", { x: 2, y: 2 }); // over budget: refused, not recorded
+    await call(3, "press_key", { x: 1, y: 1, key: "ctrl+s" });
+    // #769 sync: a malformed call ends the trial under #742's loop policy, so it comes after the
+    // second action here. Over budget (2 spent): refused, not recorded.
+    await call(4, "click", { x: 2, y: 2 });
+    await call(5, "click", { x: "bad" }); // malformed (and over budget): never sent, not recorded
     const text = readFileSync(path, "utf8");
     expect(text).not.toContain("SECRET-AGENT-TEXT-77");
     expect(
@@ -571,21 +573,25 @@ describe("#756 the launch refusal, the trial base, and what the check reads", ()
     ]);
   });
 
-  it("the actuator CLI records into its working directory (the trial directory the transport starts claude in)", () => {
+  it("the actuator CLI records into the trial directory, beside its --state-file (#769 sync)", () => {
     const cli = readFileSync(join(ROOT, "scripts/myco-hcu.ts"), "utf8");
-    expect(cli).toContain("actionRecorder(join(process.cwd(), HCU_ACTION_LOG_FILE))");
-    // The transport's cwd for `claude` (and so for its MCP servers) is the trial directory.
-    const transport = readFileSync(join(ROOT, "src/pilot/claude-transport.ts"), "utf8");
-    expect(transport).toMatch(/cwd: ctx\.trialDir/);
+    expect(cli).toContain("actionRecorder(join(dirname(stateFile), HCU_ACTION_LOG_FILE))");
+    // Sync with #767: the state recorder is `stateRecord` beside #743's session `record`.
+    expect(cli).toMatch(/\{\n\s+record: stateRecord,\n\s+onActionSent,\n/);
+    // The plan's --state-file is `{TRIAL_DIR}/actuator-state.json`, so its directory is the
+    // trial directory the plumbing check reads the record from.
+    const args = ACTUATOR_SERVER_TEMPLATE.args as readonly string[];
+    expect(args[args.indexOf("--state-file") + 1]).toBe(`{TRIAL_DIR}/${ACTUATOR_STATE_FILE}`);
   });
 
   it("a failing recorder never changes the agent's codes-only reply", async () => {
     const actuator = createActuator(
       async () => ({ execute: async () => ({ outcome: "delivered" }) }) as never,
       30,
-      {},
-      () => {
-        throw new Error("disk full at /some/host/path");
+      {
+        onActionSent: () => {
+          throw new Error("disk full at /some/host/path");
+        },
       },
     );
     const reply = await actuator.handleLine(
