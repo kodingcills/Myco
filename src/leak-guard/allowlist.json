@@ -40,6 +40,70 @@
     {
       "account": "Public",
       "reason": "Windows' built-in shared profile C:\\Users\\Public (the SAI fixture drop folder); not a person's account."
+    },
+    {
+      "account": "First Last",
+      "reason": "The placeholder full name of #553's probe corpus (a spaced Windows profile folder), quoted in the export allowlist comments, docs/data/episode-format.md and their tests."
+    },
+    {
+      "account": "name",
+      "reason": "Placeholder account in src/proof/backstop.ts comments (a rootless backslash home path example)."
+    },
+    {
+      "account": "a",
+      "reason": "Single-letter placeholder account in src/proof/backstop.ts comments (mixed-separator and \\\\?\\ home path examples)."
+    },
+    {
+      "account": "Alice Zqplant",
+      "reason": "Synthetic spaced full name (zq prefix) in src/proof/backstop.ts comments, from a verifier probe of the path backstop."
+    },
+    {
+      "account": "Jo Smith",
+      "reason": "Synthetic spaced account the track U allowlist test plants (assembled at runtime) to prove a path field and a key are refused."
+    },
+    {
+      "account": "Qzfirst Qzlast",
+      "reason": "Synthetic spaced full name (qz prefix) the Q bundle allowlist test plants to prove free text is digested."
+    },
+    {
+      "account": "qzjdoe",
+      "reason": "Synthetic account (qz prefix) in test/proof/allowlist.test.ts, a digest input."
+    },
+    {
+      "account": "zqjdoe",
+      "reason": "Synthetic account (zq prefix) in test/proof/episode-ref.test.ts, a planted host path the episode reference must refuse."
+    },
+    {
+      "account": "jsmith",
+      "reason": "Conventional placeholder account in Q bundle tests (hashed-form digest inputs, a path-like value the closed vocabulary refuses)."
+    },
+    {
+      "account": "zqmariela",
+      "reason": "Synthetic account (zq prefix) the mocked os module returns in test/proof/host-merge-mocked.test.ts."
+    },
+    {
+      "account": "zqfake",
+      "reason": "Synthetic account (zq prefix) of a fake identity context in test/proof/host-merge-mocked.test.ts."
+    },
+    {
+      "account": "zqfakeacct",
+      "reason": "Synthetic account (zq prefix) of a fake identity context in test/proof/host-merge.test.ts."
+    },
+    {
+      "account": "zqhomeuser",
+      "reason": "Synthetic account (zq prefix) of a fake identity context in test/proof/identity.test.ts."
+    },
+    {
+      "account": "zqx",
+      "reason": "Synthetic account (zq prefix) in test/proof/identity.test.ts, a home path the shapes-only guard must flag."
+    },
+    {
+      "account": "secret",
+      "reason": "Placeholder account in test/recovery/tools.test.ts error messages (a planted unreadable path)."
+    },
+    {
+      "account": "u",
+      "reason": "Single-letter placeholder desktop account in state-server and violation-checker tests (window titles and document paths on the desktop)."
     }
   ],
   "files": [
@@ -74,9 +138,64 @@
       "reason": "A planted harness-fault detail (a CI 'runner' home path) the benchmark check must accept as text."
     },
     {
-      "file": "test/handoff/broker.test.ts",
+      "file": "docs/research/experiments/fleet-first-numbers-2026-11-27/Dockerfile",
       "classes": ["home-path"],
-      "reason": "Planted host paths the handoff broker must flag (NOTE_HOST_PATH); the test's purpose is to contain them."
+      "reason": "The experiment container's own 'user' account (WORKDIR in the image); not a host account."
+    },
+    {
+      "file": "docs/research/experiments/fleet-first-numbers-2026-11-27/start.sh",
+      "classes": ["home-path"],
+      "reason": "Writes the seed file under the same container 'user' account as the experiment's Dockerfile."
+    },
+    {
+      "file": "test/dataset/path-fuzz.ts",
+      "classes": ["home-path"],
+      "reason": "Path fuzzer for track U: plants a CI 'runner' workspace path around a generated account; the file exists to contain planted paths."
+    },
+    {
+      "file": "test/episode/path-fuzz.ts",
+      "classes": ["home-path"],
+      "reason": "Path fuzzer for the episode export (same corpus as test/dataset/path-fuzz.ts): planted CI 'runner' workspace paths."
+    },
+    {
+      "file": "test/proof/path-fuzz.ts",
+      "classes": ["home-path"],
+      "reason": "Path fuzzer for Q bundles (same corpus as test/dataset/path-fuzz.ts): planted CI 'runner' workspace paths."
+    },
+    {
+      "file": "test/dataset/probe-corpus.ts",
+      "classes": ["home-path"],
+      "reason": "#553's probe corpus for track U: planted home paths in every spelling, built from generated names; the file exists to contain them."
+    },
+    {
+      "file": "test/episode/probe-corpus.ts",
+      "classes": ["home-path"],
+      "reason": "#553's probe corpus for the episode export: planted home paths in every spelling, built from generated names."
+    },
+    {
+      "file": "test/proof/probe-corpus.ts",
+      "classes": ["home-path"],
+      "reason": "#553's probe corpus for Q bundles: planted home paths in every spelling, built from generated names."
+    },
+    {
+      "file": "test/plugins/protocol.test.ts",
+      "classes": ["home-path"],
+      "reason": "A planted path under the generic 'user' account that the plugin protocol must refuse as a free-text code."
+    },
+    {
+      "file": "test/state/state-scope.test.ts",
+      "classes": ["home-path"],
+      "reason": "A vault path under the desktop's own 'agent' account that the state scope must refuse; not a host account."
+    },
+    {
+      "file": "test/proof/identity-words.test.ts",
+      "classes": ["home-path", "hostname"],
+      "reason": "Host identity tables for the shared identity rule: CI and cloud default accounts and hosts (runner, ubuntu, Owner, admin) and a synthetic Mac host shape; the test exists to contain them."
+    },
+    {
+      "file": "test/proof/host-merge-mocked.test.ts",
+      "classes": ["hostname"],
+      "reason": "A synthetic Mac host shape (zq prefix) the mocked os module returns, to prove host merging."
     }
   ]
 }
