@@ -6,14 +6,29 @@
  * the final capture's. No VM, no model, no network.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+  appendFileSync,
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GATE_STATE_FILE, gateEntryFor } from "../../src/benchmark/gated-rows.ts";
 import type { BenchmarkTask } from "../../src/benchmark/taskset.ts";
 import type { GateResult } from "../../src/gate/api.ts";
-import { buildRegistry, type Gate } from "../../src/gate/gate.ts";
+import { buildRegistry, type Gate, STATE_FILE_LIMIT } from "../../src/gate/gate.ts";
 import {
   type GatedTrialOptions,
   type GatedTrialTransport,
@@ -22,13 +37,23 @@ import {
 } from "../../src/gate/gated-trial.ts";
 import { GATE_TOOL } from "../../src/gate/mcp-server.ts";
 import {
+  CheckpointControl,
   type CheckpointCopy,
   type CheckpointEvent,
+  createSealedGate,
+  gateGroundTruth,
   NO_CHECKPOINT_DETAIL,
 } from "../../src/gate/sealed.ts";
-import { openCheckpointForTrial } from "../../src/integrity/gate.ts";
+import { integrityCodes, openCheckpointForTrial } from "../../src/integrity/gate.ts";
 import type { AgentLaunchPlan } from "../../src/integrity/launch.ts";
-import { AUDIT_WITHOUT_RECEIPT, newVaultKey, VerdictVault } from "../../src/integrity/vault.ts";
+import {
+  AUDIT_WITHOUT_RECEIPT,
+  canonical,
+  type IntegrityViolation,
+  type IntegrityViolationCode,
+  newVaultKey,
+  VerdictVault,
+} from "../../src/integrity/vault.ts";
 import { generateFixture } from "../../src/tasks/fixture.ts";
 import { currentAnchor } from "../../src/watch/timeline.ts";
 
@@ -125,6 +150,10 @@ async function trial(
     captureCheckpoints?: GatedTrialOptions["captureCheckpoints"];
     checkpoint?: ((guest: Guest) => Promise<CheckpointCopy>) | null;
     onDecision?: GatedTrialOptions["onDecision"];
+    onIntegrity?: GatedTrialOptions["onIntegrity"];
+    /** Also told every checkpoint event (for a trial that rejects before returning them). */
+    onCheckpoint?: (event: CheckpointEvent) => void;
+    oracleSources?: readonly string[];
     initial?: string;
     /** Called when the harness asks for the final capture. */
     onFinalCapture?: () => void;
@@ -162,14 +191,18 @@ async function trial(
     taskId: T.taskId,
     tasks: buildRegistry([gateEntryFor(T)]),
     plan: plan(),
-    oracleSources: [join(ROOT, "src/gate/families.ts")],
+    oracleSources: opts.oracleSources ?? [join(ROOT, "src/gate/families.ts")],
     transport,
+    ...(opts.onIntegrity ? { onIntegrity: opts.onIntegrity } : {}),
     onDecision:
       opts.onDecision ??
       ((result) => {
         log.push(`${JSON.stringify(result)}\n`);
       }),
-    onCheckpoint: (e) => events.push(e),
+    onCheckpoint: (e) => {
+      events.push(e);
+      opts.onCheckpoint?.(e);
+    },
     ...(opts.captureCheckpoints ? { captureCheckpoints: opts.captureCheckpoints } : {}),
   });
   return { outcome, log, events, copies };
@@ -783,6 +816,425 @@ describe("on: the done -> refuted -> retry -> verified story from sealed checkpo
     expect(codes(vault.openCheckpoint(RUN, AUDIT_WITHOUT_RECEIPT as never, 1))).toEqual([
       "receipt-missing",
     ]);
+  });
+});
+
+/**
+ * Round 2 of #891, D1: the reader's own read-back of the checkpoint it just sealed. The bytes
+ * the oracle sees come from `openCheckpointForTrial` with the trial's receipt, never from the
+ * transport's copy; when that read-back fails the call is `uncertain` with `integrity:<code>`
+ * only and the operator gets the violations. Every case below has the guest's file right, so
+ * a reader that decided from the transport's bytes (or skipped the read-back) would answer
+ * `verified`.
+ */
+describe("the mid-run read-back: a checkpoint that fails integrity is never decided (VA-16)", () => {
+  const runDir = () => join(vaultRoot, RUN);
+  const cpDir = (k: number) => join(runDir(), "checkpoints", String(k));
+  const groundTruth = () => join(runDir(), "sealed", "ground-truth.json");
+
+  /** A copy of the oracle source outside the repo, so a route can change or remove it. */
+  function oracleCopy(): string {
+    const dir = join(base, "oracle");
+    mkdirSync(dir, { recursive: true });
+    const p = join(dir, "families.ts");
+    copyFileSync(join(ROOT, "src/gate/families.ts"), p);
+    return p;
+  }
+
+  function rewrite(path: string, content: string | Uint8Array): void {
+    chmodSync(path, 0o600);
+    writeFileSync(path, content);
+    chmodSync(path, 0o400);
+  }
+
+  /** Run `tamper(k)` right after the vault seals checkpoint `k` and before the reader reads it. */
+  function afterEachSeal(tamper: (k: number) => void): void {
+    const sealCheckpoint = vault.checkpoint.bind(vault);
+    vault.checkpoint = (...args: Parameters<VerdictVault["checkpoint"]>) => {
+      const taken = sealCheckpoint(...args);
+      tamper(taken.k);
+      return taken;
+    };
+  }
+
+  /** The fixed agent-facing answer of a failed read-back: integrity codes only, no path. */
+  function expectIntegrityAnswer(r: GateResult, violations: readonly IntegrityViolation[]): void {
+    expect(r.verdict).toBe("uncertain");
+    expect(r.accepted).toBe(false);
+    expect(r.reasonCodes).toEqual(["STATE_UNREADABLE", "CLAIM_RECORDED"]);
+    expect(r.reasons).toEqual([
+      `could not look: integrity check failed (${integrityCodes(violations).join(", ")})`,
+    ]);
+    expect(r.reasons.join("\n")).not.toContain(base);
+    expect(r.evidenceRefs).toEqual([]);
+    expect(r).not.toHaveProperty("oracle");
+  }
+
+  interface Route {
+    name: string;
+    code: IntegrityViolationCode;
+    /** While the transport takes the copy (`copy`), or after the seal and before the read (`seal`). */
+    when: "copy" | "seal";
+    tamper: (ctx: { k: number; oracle: string }) => void;
+    /** The route needs a checkpoint before the tampered one (the tampered call is the second). */
+    second?: boolean;
+    /**
+     * The trial's own end, when it is not `uncertain`. `rejects`: the harness cannot write the
+     * stop marker on a broken seal, so the trial has no verdict (a harness fault, never an
+     * agent outcome). `verified`: the route leaves no trace the stop marker could miss (see
+     * the route), and the final capture it decides from is intact.
+     */
+    final?: "rejects" | "verified";
+  }
+
+  const routes: Route[] = [
+    // The sealed side, changed by the transport while it takes the copy.
+    {
+      name: "the sealed ground truth made writable (the round-1 probe)",
+      code: "sealed-file-writable",
+      when: "copy",
+      tamper: () => chmodSync(groundTruth(), 0o644),
+    },
+    {
+      name: "the sealed ground truth edited",
+      code: "sealed-file-hash",
+      when: "copy",
+      tamper: () => {
+        const gt = JSON.parse(readFileSync(groundTruth(), "utf8"));
+        gt.spec.newValue = "WRONG";
+        rewrite(groundTruth(), JSON.stringify(gt));
+      },
+    },
+    {
+      name: "the sealed ground truth deleted",
+      code: "sealed-file-missing",
+      when: "copy",
+      tamper: () => unlinkSync(groundTruth()),
+    },
+    {
+      name: "an oracle source changed",
+      code: "oracle-source-hash",
+      when: "copy",
+      tamper: ({ oracle }) => appendFileSync(oracle, "\n// changed\n"),
+    },
+    {
+      name: "an oracle source removed",
+      code: "oracle-source-missing",
+      when: "copy",
+      tamper: ({ oracle }) => unlinkSync(oracle),
+    },
+    {
+      name: "the seal manifest edited",
+      code: "seal-signature",
+      // During the copy the vault itself refuses to seal a checkpoint on it (no checkpoint
+      // taken); between the seal and the read-back, the read-back catches it.
+      when: "seal",
+      final: "rejects",
+      tamper: () => {
+        const p = join(runDir(), "seal.json");
+        const m = JSON.parse(readFileSync(p, "utf8"));
+        m.oracle.id = "another@1";
+        rewrite(p, `${canonical(m)}\n`);
+      },
+    },
+    {
+      name: "the run directory opened up",
+      code: "vault-permissions",
+      when: "copy",
+      tamper: () => chmodSync(runDir(), 0o755),
+    },
+    // The checkpoint itself, changed between the seal and the read-back.
+    {
+      name: "checkpoint bytes edited",
+      code: "checkpoint-file-hash",
+      when: "seal",
+      tamper: ({ k }) => rewrite(join(cpDir(k), STATE), WRONG),
+    },
+    {
+      name: "manifest re-hashed without the key",
+      code: "checkpoint-signature",
+      when: "seal",
+      tamper: ({ k }) => {
+        const p = join(cpDir(k), "checkpoint.json");
+        const m = JSON.parse(readFileSync(p, "utf8"));
+        m.files[`checkpoints/${k}/${STATE}`].sha256 = "b".repeat(64);
+        rewrite(p, `${canonical(m)}\n`);
+      },
+    },
+    {
+      name: "the manifest deleted",
+      code: "checkpoint-missing",
+      when: "seal",
+      tamper: ({ k }) => unlinkSync(join(cpDir(k), "checkpoint.json")),
+    },
+    {
+      name: "the checkpoint removed",
+      code: "checkpoint-missing",
+      when: "seal",
+      // Removed before the stop, the checkpoint is one the stop marker never lists: the vault
+      // after it looks like a trial that took no checkpoint. The mid-run call is still refused,
+      // and the final verdict is the intact final capture's (a checkpoint is never evidence).
+      final: "verified",
+      tamper: ({ k }) => rmSync(cpDir(k), { recursive: true, force: true }),
+    },
+    {
+      name: "the checkpoint file deleted",
+      code: "checkpoint-file-missing",
+      when: "seal",
+      tamper: ({ k }) => unlinkSync(join(cpDir(k), STATE)),
+    },
+    {
+      name: "an extra file in the checkpoint directory",
+      code: "unexpected-file",
+      when: "seal",
+      tamper: ({ k }) => writeFileSync(join(cpDir(k), "persisted", "extra.csv"), "x"),
+    },
+    {
+      name: "the checkpoint file made writable",
+      code: "checkpoint-file-writable",
+      when: "seal",
+      tamper: ({ k }) => chmodSync(join(cpDir(k), STATE), 0o600),
+    },
+    {
+      name: "the checkpoint file replaced by a hard link",
+      code: "checkpoint-file-not-regular",
+      when: "seal",
+      tamper: ({ k }) => {
+        const p = join(cpDir(k), STATE);
+        const outside = join(base, "agent", "planted.csv");
+        writeFileSync(outside, readFileSync(p));
+        chmodSync(outside, 0o400);
+        unlinkSync(p);
+        linkSync(outside, p);
+      },
+    },
+    {
+      name: "the checkpoint file replaced by a symlink",
+      code: "checkpoint-file-not-regular",
+      when: "seal",
+      tamper: ({ k }) => {
+        const p = join(cpDir(k), STATE);
+        const outside = join(base, "agent", "planted.csv");
+        writeFileSync(outside, readFileSync(p));
+        unlinkSync(p);
+        symlinkSync(outside, p);
+      },
+    },
+    {
+      name: "the manifest copied from another trial",
+      code: "checkpoint-signature",
+      when: "seal",
+      tamper: ({ k }) => {
+        const other = new VerdictVault({
+          root: join(base, "other-vault"),
+          key: KEY,
+          agentRoots: [join(base, "agent")],
+        });
+        other.seal(RUN, {
+          groundTruth: gateGroundTruth(buildRegistry([gateEntryFor(T)]).get(T.taskId) as never),
+          fixtures: {},
+          oracle: { id: "x@1", sourceFiles: [join(ROOT, "src/gate/families.ts")] },
+        });
+        other.checkpoint(RUN, { [STATE]: Buffer.from(RIGHT) }, currentAnchor(Buffer.from("")));
+        rewrite(
+          join(cpDir(k), "checkpoint.json"),
+          readFileSync(join(base, "other-vault", RUN, "checkpoints", "1", "checkpoint.json")),
+        );
+      },
+    },
+    {
+      name: "checkpoints 1 and 2 swapped before checkpoint 2 is read",
+      code: "checkpoint-signature",
+      when: "seal",
+      second: true,
+      tamper: ({ k }) => {
+        if (k !== 2) return;
+        const tmp = join(runDir(), "checkpoints", "tmp");
+        renameSync(cpDir(1), tmp);
+        renameSync(cpDir(2), cpDir(1));
+        renameSync(tmp, cpDir(2));
+      },
+    },
+  ];
+
+  for (const route of routes) {
+    it(`${route.name}: ${route.code} at the mid-run call, never decided, and the trial never verified`, async () => {
+      const oracle = oracleCopy();
+      const batches: (readonly IntegrityViolation[])[] = [];
+      const calls: GateResult[] = [];
+      let copies = 0;
+      let finalAsked = false;
+      const seen: CheckpointEvent[] = [];
+      if (route.when === "seal") afterEachSeal((k) => route.tamper({ k, oracle }));
+      const running = trial(
+        async (gate, guest) => {
+          if (route.second) {
+            guest.doc = WRONG;
+            calls.push(await gate.check(S3));
+          }
+          guest.doc = RIGHT;
+          calls.push(await gate.check(S3));
+        },
+        {
+          captureCheckpoints: { max: 4 },
+          oracleSources: [oracle],
+          onIntegrity: (v) => batches.push(v),
+          onCheckpoint: (e) => seen.push(e),
+          checkpoint: async (g) => {
+            copies += 1;
+            if (route.when === "copy") route.tamper({ k: copies, oracle });
+            return { kind: "copy", artifacts: { [STATE]: Buffer.from(g.doc as string) } };
+          },
+          onFinalCapture: () => {
+            finalAsked = true;
+          },
+        },
+      );
+      let run: TrialRun | undefined;
+      if (route.final === "rejects") await expect(running).rejects.toThrow(/not-sealed/);
+      else run = await running;
+      expect(calls).toHaveLength(route.second ? 2 : 1);
+      if (route.second) expect(calls[0]?.verdict).toBe("refuted");
+      const mid = calls.at(-1) as GateResult;
+      // The operator hears of the failed read-back at the call itself, before any final check.
+      const midBatch = batches[0] as readonly IntegrityViolation[];
+      expect(midBatch.map((v) => v.code)).toContain(route.code);
+      expectIntegrityAnswer(mid, midBatch);
+      expect(mid.reasons[0]).toContain(`integrity:${route.code}`);
+      // A checkpoint was sealed for the call: the refusal is the read-back's, not the copy's.
+      expect(seen.map((e) => e.case)).toEqual(route.second ? ["taken", "taken"] : ["taken"]);
+      if (route.final === "rejects") {
+        expect(finalAsked).toBe(false);
+        return;
+      }
+      const out = decided(run as TrialRun);
+      expect(out.result.verdict).toBe(route.final ?? "uncertain");
+      if (route.final === undefined) expect(out.result.accepted).toBe(false);
+    });
+  }
+
+  it("the oracle decides from the sealed copy read back, not from the buffer the transport still holds", async () => {
+    // The transport hands back RIGHT and keeps the buffer; once the vault has sealed it, the
+    // transport overwrites that buffer in place with a wrong document of the same size. The vault's copy is intact, so the
+    // read-back passes and the call is decided from what was sealed.
+    const v = T.intent.newValue;
+    const wrongSameSize = docWith(`${v.startsWith("X") ? "Y" : "X"}${v.slice(1)}`);
+    expect(Buffer.byteLength(wrongSameSize)).toBe(Buffer.byteLength(RIGHT));
+    let held: Buffer | undefined;
+    afterEachSeal(() => {
+      Buffer.from(wrongSameSize).copy(held as Buffer);
+    });
+    const calls: GateResult[] = [];
+    await trial(
+      async (gate, guest) => {
+        guest.doc = RIGHT;
+        calls.push(await gate.check(S3));
+      },
+      {
+        captureCheckpoints: { max: 4 },
+        checkpoint: async (g) => {
+          held = Buffer.from(g.doc as string);
+          return { kind: "copy", artifacts: { [STATE]: held } };
+        },
+      },
+    );
+    expect(held?.toString()).toBe(wrongSameSize);
+    expect(calls[0]?.verdict).toBe("verified");
+    expect(calls[0]?.evidenceRefs[0]).toMatchObject({ sha256: sha(RIGHT) });
+  });
+
+  it("a registry spec that differs from the sealed ground truth is refused on the checkpoint path as on the final path", async () => {
+    // The trial sealed a spec that expects "WRONG"; the gate's registry expects the real value,
+    // which the guest's file holds. Deciding from the registry alone would be `verified`.
+    const real = buildRegistry([gateEntryFor(T)]);
+    const entry = gateEntryFor(T);
+    const sealedTask = buildRegistry([
+      { ...entry, spec: { ...entry.spec, newValue: "WRONG" } },
+    ]).get(T.taskId);
+    const receipt = vault.seal(RUN, {
+      groundTruth: gateGroundTruth(sealedTask as never),
+      fixtures: {},
+      oracle: { id: "calc-record-edit", sourceFiles: [join(ROOT, "src/gate/families.ts")] },
+    });
+    const control = new CheckpointControl();
+    const events: CheckpointEvent[] = [];
+    const gate = createSealedGate({
+      tasks: real,
+      vault,
+      binding: { runId: RUN, receipt },
+      taskId: T.taskId,
+      checkpoints: {
+        max: 4,
+        control,
+        capture: async () => ({ kind: "copy", artifacts: { [STATE]: Buffer.from(RIGHT) } }),
+        logBefore: () => currentAnchor(Buffer.from("")),
+        onCheckpoint: (e) => events.push(e),
+      },
+    });
+    const mid = await gate.check(S3);
+    expect(events.map((e) => [e.case, e.k])).toEqual([["taken", 1]]);
+    expect(mid.verdict).toBe("uncertain");
+    expect(mid.accepted).toBe(false);
+    expect(mid.reasonCodes).toEqual(["STATE_UNREADABLE", "CLAIM_RECORDED"]);
+    expect(mid.reasons).toEqual(["could not look: integrity: sealed spec differs from the gate's"]);
+    expect(mid.evidenceRefs).toEqual([]);
+    // The final path refuses it with the same answer.
+    await control.stop();
+    vault.markAgentStopped(RUN);
+    vault.capture(RUN, { [STATE]: Buffer.from(RIGHT) });
+    const final = await gate.check(S3);
+    expect(final.reasons).toEqual(mid.reasons);
+    expect(final.verdict).toBe("uncertain");
+  });
+
+  it("D2: a copy over STATE_FILE_LIMIT is refused, seals nothing and spends no budget", async () => {
+    const calls: GateResult[] = [];
+    let big = true;
+    const run = await trial(
+      async (gate, guest) => {
+        guest.doc = RIGHT;
+        calls.push(await gate.check(S3));
+        big = false;
+        calls.push(await gate.check(S3));
+      },
+      {
+        captureCheckpoints: { max: 1 },
+        checkpoint: async (g) => ({
+          kind: "copy",
+          artifacts: {
+            [STATE]: big ? new Uint8Array(STATE_FILE_LIMIT + 1) : Buffer.from(g.doc as string),
+          },
+        }),
+      },
+    );
+    expectNoCheckpointAnswer(calls[0] as GateResult);
+    expect(run.events.map((e) => [e.case, e.k])).toEqual([
+      ["copy-failed", undefined],
+      ["taken", 1],
+    ]);
+    expect(String((run.events[0]?.error as Error | undefined)?.message)).toMatch(
+      new RegExp(`larger than ${STATE_FILE_LIMIT} bytes`),
+    );
+    // Nothing of the oversized copy was sealed: checkpoint 1 is the second call's.
+    expect(readFileSync(join(cpDir(1), STATE), "utf8")).toBe(RIGHT);
+    expect(existsSync(cpDir(2))).toBe(false);
+    expect(calls[1]?.verdict).toBe("verified");
+    // Exactly at the limit is not refused for size.
+    freshVault();
+    const atLimit = await trial(
+      async (gate, guest) => {
+        guest.doc = RIGHT;
+        await gate.check(S3);
+      },
+      {
+        captureCheckpoints: { max: 1 },
+        checkpoint: async () => ({
+          kind: "copy",
+          artifacts: { [STATE]: new Uint8Array(STATE_FILE_LIMIT) },
+        }),
+      },
+    );
+    expect(atLimit.events.map((e) => e.case)).toEqual(["taken"]);
   });
 });
 

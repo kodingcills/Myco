@@ -5,7 +5,7 @@
  * checkpoint file or manifest ends non-verified, both for the checkpoint itself and for the
  * trial's final verdict. No VM, no model, no network.
  */
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import {
   chmodSync,
   cpSync,
@@ -490,6 +490,47 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
       expect(integrity.ok, field).toBe(false);
       expect(JSON.stringify(integrity), field).toMatch(
         /checkpoint 1 is not bound to this trial's seal/,
+      );
+    }
+  });
+
+  /**
+   * Round 2 of #891, D3: a correctly MAC'd manifest that also lists a file outside its own
+   * `checkpoints/<k>/persisted/` directory, with that file's true hash and size (here the
+   * sealed ground truth, a read-only vault file the hash check alone would accept). The
+   * checkpoint's own file is still listed, so nothing else in the check is tripped.
+   */
+  it("a correctly MAC'd manifest listing a file outside its directory is refused", () => {
+    const mac = (body: object) => createHmac("sha256", key).update(canonical(body)).digest("hex");
+    const gtRel = "sealed/ground-truth.json";
+    for (const outside of [gtRel, "checkpoints/2/persisted/gate-state.csv", "checkpoints/1/x"]) {
+      rmSync(join(root, "run-a"), { recursive: true, force: true });
+      const receipt = seal("run-a");
+      vault.checkpoint("run-a", { [STATE]: Buffer.from(WRONG) }, ANCHOR0);
+      // The listed path exists with exactly the hash and size the manifest names.
+      if (outside !== gtRel) {
+        const p = join(root, "run-a", outside);
+        mkdirSync(join(p, ".."), { recursive: true, mode: 0o700 });
+        writeFileSync(p, WRONG, { mode: 0o400 });
+      }
+      const listed = readFileSync(join(root, "run-a", outside));
+      const p = join(dirOf("run-a", 1), "checkpoint.json");
+      const { mac: _old, ...body } = JSON.parse(readFileSync(p, "utf8"));
+      const forged = {
+        ...body,
+        files: {
+          ...body.files,
+          [outside]: {
+            sha256: createHash("sha256").update(listed).digest("hex"),
+            bytes: listed.length,
+          },
+        },
+      };
+      rewrite(p, `${canonical({ ...forged, mac: mac(forged) })}\n`);
+      const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, 1);
+      expect(codesOf(opened), outside).toContain("checkpoint-signature");
+      expect(JSON.stringify(opened), outside).toMatch(
+        /checkpoint 1 lists a file outside its directory/,
       );
     }
   });
