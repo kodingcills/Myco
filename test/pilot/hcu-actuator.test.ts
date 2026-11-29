@@ -278,11 +278,14 @@ describe("#732: actuator parity with the hcu+shell arm", () => {
     const a = createActuator(() => connectHcuGui(mcp as never));
     const r = await call(a, "type_text", { x: 5, y: 6, text: "hi" });
     expect(resultBody(r)).toEqual({ outcome: "delivered", stepsLeft: ACTION_BUDGET - 1 });
+    // The action's one batch, then (#743 round 3) the actuator's own screenshot on the same
+    // session before it replies.
     expect(batches).toEqual([
       [
         { type: "click", x: 5, y: 6 },
         { type: "type", text: "hi" },
       ],
+      [{ type: "screenshot" }],
     ]);
   });
 
