@@ -22,8 +22,6 @@
  * so the default is one of the 16 and every other variant is compared against it.
  */
 
-export const SCREEN_VARIANT_SCHEMA = "myco.desktops.screen-variant/1" as const;
-
 export const RESOLUTIONS = ["1280x800", "1366x768", "1920x1080", "2560x1440"] as const;
 export const DPI_SCALES = [100, 125, 150, 200] as const;
 export const THEMES = ["light", "dark", "high-contrast"] as const;
