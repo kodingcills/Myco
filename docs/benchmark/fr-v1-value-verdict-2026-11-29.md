@@ -268,8 +268,16 @@ they are. `r-v2`'s analysis goes through the same guard.
 
 ## 10. Follow-up issues
 
-One issue per fix or cut in §6, filed as regular issues on kodingcills/Myco. Their numbers
-are listed in the PR that adds this file.
+One issue per fix or cut in §6, filed as regular issues on kodingcills/Myco.
+
+| # | Issue | Fix |
+|---|---|---|
+| 1 | #869 | `fr-v2`: multi-step procedure demonstration families, tests that differ in structure (the 4 cut families) |
+| 2 | #870 | `fr-v2` / `r-v2`: near-replay tasks only as a separately reported control stratum (the 30 fixed tasks) |
+| 3 | #871 | `fr-v2`: real values and the native workbook format |
+| 4 | #872 | `r-v2`: a recording-free control arm with the same one-call edit tool |
+| 5 | #873 | `r-v2`: survey the OSWorld calc tasks the compiler can reach; use them as public test tasks |
+| 6 | #874 | r-v1 README: label r-v1 and fr-v1 plumbing only, never run live |
 
 ## 11. What the reviewer did not do
 
