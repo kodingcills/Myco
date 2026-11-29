@@ -177,7 +177,9 @@ type RawStep =
 
 /**
  * Load RUN.json. Every file it references is pushed onto `reads` (resolved), so `export` can
- * refuse an `--out` inside the directory of any file it read (#737).
+ * refuse an `--out` inside the directory of any file it read (#737). A reference is read at
+ * exactly the string pushed (already normalised by `resolve`, so no `..` is left in it), and
+ * `fileRoots` resolves that same string as the kernel does: the roots are the files read.
  */
 function loadRunInput(path: string, reads: string[]): ProofRunInput {
   const base = dirname(resolve(path));
@@ -254,7 +256,8 @@ export function main(argv: readonly string[], io: CliIo): number {
       const out = flags.get("--out");
       if (out === undefined) throw new UsageError("export needs --out");
       // Refused before anything is read: export never writes into the run directory (#737).
-      // RUN.json's directory as named and, if RUN.json is a symlink, its real directory (B1).
+      // RUN.json's directory as named and, if RUN.json is a symlink, its real directory (B1),
+      // each resolved as the kernel does and as text (B2, `safe-out.ts`).
       const runRoots = fileRoots(input);
       assertOutOutside(out, runRoots);
       const reads: string[] = [];
@@ -302,7 +305,8 @@ export function main(argv: readonly string[], io: CliIo): number {
       const evidenceDir = flags.get("--evidence-dir");
       const episode = flags.get("--episode");
       // Files contribute their directory as named and their real directory (B1); the evidence
-      // directory is resolved, symlinks followed, by the containment check itself.
+      // directory is resolved, symlinks followed, by the containment check itself. Every root is
+      // resolved as the kernel does and as text (B2, `safe-out.ts`).
       reportRoots = [
         ...fileRoots(input),
         ...(evidenceDir === undefined ? [] : [evidenceDir]),

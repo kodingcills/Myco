@@ -574,6 +574,20 @@ describe("a `..` after a symlinked directory is resolved as the kernel does (#73
     return { ...l, bundles, bundle };
   };
 
+  it("every referenced file contributes its real directory, not only the first (round 2, N5)", () => {
+    // The frame (first reference) is a plain file; the episode (a later reference) is a symlink
+    // in evidence/ to episode/episode.json. Only the episode's real path names episode/.
+    const l = layout();
+    symlinkSync(l.episode, join(l.evDir, "ep-link.json"));
+    const run = JSON.parse(readFileSync(l.runJson, "utf8"));
+    writeFileSync(l.runJson, JSON.stringify({ ...run, episodeFile: "../evidence/ep-link.json" }));
+    expectRefused(["export", l.runJson, "--out", join(l.epDir, "b.json")], [l.root]);
+    expectRefused(["export", l.runJson, "--out", l.episode], [l.root]);
+    // Control: the same run exports to a directory of its own.
+    const r = cli(["export", l.runJson, "--out", join(l.outDir, "b.json")]);
+    expect(r.code, r.out + r.err).toBe(0);
+  });
+
   it("row 1: export; --out out/hop/../RUN.json (hop -> run/sub) does not replace RUN.json", () => {
     const l = layout();
     const up = hop(l.outDir, l.runDir);
