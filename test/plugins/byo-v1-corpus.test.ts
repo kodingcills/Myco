@@ -20,6 +20,10 @@ import {
   runByoV1,
   SPEC_DEFECTS,
 } from "../../src/plugins/byo-v1/corpus.ts";
+import {
+  CORPUS_REGISTRATION_DESCRIBE,
+  corpusRefusalItName,
+} from "../../src/plugins/byo-v1/mutation-table.ts";
 import { registerPlugin, runPluginOracle } from "../../src/plugins/host/registry.ts";
 import { cleanupPlugins, tempDir, utf8 } from "./helpers.ts";
 
@@ -74,11 +78,12 @@ describe("byo-v1 corpus: the freeze", () => {
   });
 });
 
-describe("byo-v1 corpus: registration (bar items 1 and 2)", () => {
-  const rows = new Map<string, ReturnType<typeof runByoV1>[number]>();
+describe(CORPUS_REGISTRATION_DESCRIBE, () => {
+  // Each test registers only its own plugin, so the mutation proof can run one test alone.
   const row = (id: string) => {
-    if (rows.size === 0) for (const r of runByoV1(ROOT)) rows.set(r.id, r);
-    const r = rows.get(id);
+    const e = BYO_V1_ENTRIES.find((x) => x.id === id);
+    if (e === undefined) throw new Error(`no entry ${id}`);
+    const [r] = runByoV1(ROOT, [e]);
     if (r === undefined) throw new Error(`no row ${id}`);
     return r;
   };
@@ -93,7 +98,7 @@ describe("byo-v1 corpus: registration (bar items 1 and 2)", () => {
 
   for (const e of BYO_V1_ENTRIES.filter((x) => x.role === "bad"))
     it(
-      `${e.id} (${e.defect}) is refused with ${e.expected.ok ? "-" : e.expected.code}`,
+      corpusRefusalItName(e),
       () => {
         const r = row(e.id);
         expect(r.registered).toBe(false);
