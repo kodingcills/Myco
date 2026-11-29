@@ -520,7 +520,10 @@ describe("a failure anywhere is uncertain (exit 2), with the fixed text and no p
       );
       expect(outcome, argv.join(" ")).toEqual({ code: 2 });
       // The fixed text was tried on stderr, and its throw was swallowed.
-      expect(writes.mock.calls.map((call) => call[0]), argv.join(" ")).toContain(FAILED_TEXT);
+      expect(
+        writes.mock.calls.map((call) => call[0]),
+        argv.join(" "),
+      ).toContain(FAILED_TEXT);
     }
   });
 

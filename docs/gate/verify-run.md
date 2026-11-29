@@ -5,7 +5,11 @@ with what the run's gate logged. It is an operator CLI, never an agent tool, and
 Outside `src/verify-run/`, the one module that imports it is its entry script,
 `scripts/myco-verify.ts`, and no other source file (the gate, the MCP servers, the in-guest
 agent, any language) names that script or the module's directory
-(`test/verify-run/surface.test.ts`). The §3.5 surface extension is later work.
+(`test/verify-run/surface.test.ts`). The same test also reads the import graph, from each
+module's syntax tree: only the entry reaches `src/verify-run/`, at any depth; an `import()` or
+`require()` with a computed specifier fails closed (the modules with one are pinned); and no
+module or other source file names the launcher `bin/myco` or passes it, or a program named
+`myco`, together with `verify`. Not seen: a launcher path that is itself computed.
 Spec: [demo-replay-and-verify-any-agent.md](../product/demo-replay-and-verify-any-agent.md) §3
 (issue #666). This is build PR V1's mock-evidence subset.
 
