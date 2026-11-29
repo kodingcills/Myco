@@ -136,6 +136,8 @@ function pack(
     preregHash: HASH,
     tasks: TASKS,
     pack: { preregHash: HASH, preregCommit: COMMIT, rows },
+    // A git stand-in: `COMMIT` holds the pre-registration hashing to `HASH`.
+    preregHashAtCommit: (c) => (c === COMMIT ? HASH : null),
   };
 }
 const range = (a: number, b: number) => Array.from({ length: b - a }, (_, i) => a + i);
@@ -659,6 +661,22 @@ describe("ratification: never shown while a lead ruling is pending (round-1 B1)"
   it("a ratified prereg (nothing pending, status ratified, timestamped ruling) is not pending", () => {
     expect(leadRulingPending(PREREG)).toBe(false);
     expect(analyseV(shownPack()).leadRulingPending).toBe(false);
+  });
+
+  it("the shared guard (#652): a pending list only the guard reads caps the decision", () => {
+    const prereg = { ...PREREG, pendingRulings: ["margin"] } as unknown as VPrereg;
+    expect(leadRulingPending(prereg)).toBe(false);
+    const res = analyseV({ ...shownPack(), prereg });
+    expect(res.decision).toBe("not-shown");
+    expect(res.reasons).toEqual(["LEAD_RULING_PENDING"]);
+    expect(res.leadRulingPending).toBe(true);
+  });
+
+  it("the shared guard (#652): a pack whose commit does not hold the prereg is refused", () => {
+    for (const lookup of [() => null, () => "b".repeat(64)]) {
+      const res = analyseV({ ...shownPack(), preregHashAtCommit: lookup });
+      expect(res).toEqual({ decision: "refused", reasons: ["PREREG_COMMIT_MISMATCH"] });
+    }
   });
 
   it("void still wins over pending: a control breach under an unratified prereg is void", () => {

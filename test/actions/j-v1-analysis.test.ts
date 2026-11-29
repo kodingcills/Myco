@@ -64,6 +64,11 @@ const instructionSha = (taskId: string) => hex(`instruction:${taskId}`);
 const fixtureSha = (taskId: string) => hex(`fixture:${taskId}`);
 /** A well-formed frozen-in commit for the pack (§3 item 2). */
 const COMMIT = "0123456789abcdef0123456789abcdef01234567";
+/** A git stand-in in which COMMIT, and only COMMIT, holds `prereg` as its prereg.json. */
+const holding =
+  (prereg: unknown) =>
+  (c: string): string | null =>
+    c === COMMIT ? preregHash(prereg) : null;
 
 type Override = (taskId: string, arm: JArm, index: number, rep: number) => Partial<JTrialRow>;
 
@@ -102,7 +107,15 @@ const run = (
   r: readonly unknown[],
   hash = preregHash(prereg),
   commit: unknown = COMMIT,
-) => analyzeJV1({ prereg, packPreregHash: hash, packPreregCommit: commit as string, rows: r });
+  lookup: (c: string) => string | null = holding(prereg),
+) =>
+  analyzeJV1({
+    prereg,
+    packPreregHash: hash,
+    packPreregCommit: commit as string,
+    preregHashAtCommit: lookup,
+    rows: r,
+  });
 
 const statusOf = (result: ReturnType<typeof analyzeJV1>) => result.bar.map((c) => c.status);
 
@@ -265,6 +278,7 @@ describe("j-v1 analysis: refusals", () => {
     expect(r.verdict).toBe("not-shown");
     expect(r.reasons[0]).toMatch(/^PREREG_HASH_MISMATCH/);
     expect(statusOf(r)).toEqual(["not-tested", "not-tested", "not-tested"]);
+    expect(r.exitCode).toBe(1);
   });
 
   it("refuses a pack whose pre-registration was edited after the hash was taken", () => {
@@ -405,6 +419,7 @@ describe("j-v1 analysis: the frozen-in commit (spec §3 item 2)", () => {
         prereg: p,
         packPreregHash: preregHash(p),
         packPreregCommit: bad as string,
+        preregHashAtCommit: () => preregHash(p),
         rows: rows(p),
       });
       expect(r.computed, String(bad)).toBe(false);
@@ -415,6 +430,72 @@ describe("j-v1 analysis: the frozen-in commit (spec §3 item 2)", () => {
     const ok = run(p, rows(p));
     expect(ok.verdict).toBe("shown");
     expect(ok.preregCommit).toBe(COMMIT);
+  });
+});
+
+describe("j-v1 analysis: the pack's commit must hold this pre-registration (#652 rule 3)", () => {
+  const p = committed();
+  const MISMATCH =
+    /^PREREG_HASH_MISMATCH: pack 0's frozen commit does not hold this pre-registration$/;
+  const expectRefused = (r: ReturnType<typeof analyzeJV1>, label: string) => {
+    expect(r.computed, label).toBe(false);
+    expect(r.verdict, label).toBe("not-shown");
+    expect(r.exitCode, label).toBe(1);
+    expect(r.n, label).toBeNull();
+    expect(r.reasons, label).toEqual([expect.stringMatching(MISMATCH)]);
+    expect(statusOf(r), label).toEqual(statusOf(r).map(() => "not-tested"));
+  };
+
+  it("control: a winning pack whose commit holds this prereg.json is shown", () => {
+    const r = run(p, rows(p));
+    expect(r.verdict).toBe("shown");
+    expect(r.exitCode).toBe(0);
+    expect(r.reasons).toEqual([]);
+  });
+
+  it("refuses a winning pack whose 40-hex commit does not hold the pre-registration", () => {
+    // Round-1 B1: a commit git does not have (or that has no prereg.json) used to be shown.
+    for (const commit of ["d".repeat(40), "f".repeat(40)])
+      expectRefused(run(p, rows(p), preregHash(p), commit), commit);
+    expectRefused(
+      run(p, rows(p), preregHash(p), COMMIT, () => null),
+      "COMMIT holds no prereg.json",
+    );
+  });
+
+  it("refuses a winning pack whose commit holds a different pre-registration", () => {
+    for (const [label, other] of [
+      ["ruling still pending", pending()],
+      ["option (b)", optionB()],
+    ] as const) {
+      expect(preregHash(other)).not.toBe(preregHash(p));
+      expectRefused(run(p, rows(p), preregHash(p), COMMIT, holding(other)), label);
+    }
+  });
+
+  it("asks the lookup about the pack's own commit, and only trusts a string answer", () => {
+    const asked: string[] = [];
+    const r = run(p, rows(p), preregHash(p), COMMIT, (c) => {
+      asked.push(c);
+      return holding(p)(c);
+    });
+    expect(r.verdict).toBe("shown");
+    expect(asked).toEqual([COMMIT]);
+    const throws = () => {
+      throw new Error("git failed");
+    };
+    expectRefused(run(p, rows(p), preregHash(p), COMMIT, throws), "lookup throws");
+    expectRefused(
+      run(p, rows(p), preregHash(p), COMMIT, (() => ({})) as unknown as () => string),
+      "lookup answers junk",
+    );
+    const noLookup = analyzeJV1({
+      prereg: p,
+      packPreregHash: preregHash(p),
+      packPreregCommit: COMMIT,
+      rows: rows(p),
+    } as unknown as Parameters<typeof analyzeJV1>[0]);
+    expectRefused(noLookup, "no lookup given");
   });
 });
 
@@ -481,6 +562,9 @@ describe("j-v1 analysis: the bar (k = 2)", () => {
     expect(statusOf(r)).toEqual(["shown", "shown", "shown"]);
     expect(r.verdict).toBe("not-shown");
     expect(r.reasons).toEqual(["LEAD_RULING_PENDING: x"]);
+    // The shared guard (#652): a pending ruling exits non-zero (3); shown exits 0.
+    expect(r.exitCode).toBe(3);
+    expect(run(committed(), rows(committed())).exitCode).toBe(0);
   });
 
   it("is never shown on simulated rows, though the numbers are computed (plumbing)", () => {
