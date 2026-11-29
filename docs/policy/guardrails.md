@@ -50,6 +50,7 @@ One JSON file on the host, `myco.policy-config/1`, closed at every level:
 | `app-allowlist` | launches an app not on the list |
 | `destructive-limit` | would take the trial's destructive operations (deletes, overwrites) past `max` |
 | `flagged-screen` | is proposed while the host screen sensor flags an injected instruction |
+| `irreversible-action` | commits something irreversible (send, delete, pay, overwrite, close unsaved, publish), or the host cannot tell (#905; see "Irreversible actions") |
 
 Every rule is evaluated; `deny` beats `require-approval` beats `allow`, and among equals the
 first rule in the file names the decision.
@@ -197,6 +198,58 @@ Q's proof bundles admit O's codes as is: `POLICY_REASON_CODES` in `src/proof/clo
 appends `POLICY_DECISION_CODES` and `POLICY_AGENT_CODES`. O's `require-approval` corresponds to
 the bundle's `ask` decision.
 
+## Irreversible actions (#905)
+
+Policies above match declared facts (paths, apps, credential fields). `irreversible-action`
+matches the meaning of the action. `src/policy/irreversible.ts` classifies each proposed click,
+key and typed text, host-side, from the gesture plus the host's readings: the target control's
+role and label (and, behind a generic OK, Yes or Confirm, the dialog's text) and the app's kind
+and dirty flag. The readers come from the accessibility tree or app state and are passed to the
+async wrappers (`AdapterSense` on `policedAppAdapter`, `DesktopSense` on
+`policedDesktopTransport`). The classes:
+
+| Class | Examples |
+|---|---|
+| `send` | Send, Submit, Enter in a chat composer or a web form field, a typed newline there |
+| `delete` | Delete, Remove, Move to Trash, Empty Trash, the Delete key on a file or a message |
+| `pay` | Pay, Buy, Place order, Checkout, Subscribe, a Confirm whose dialog names a payment |
+| `overwrite` | Save, Replace, Ctrl+S, a sync actuator's write over existing bytes |
+| `close-unsaved` | Don't Save, Discard, Leave (site), Close or Quit while the document is dirty |
+| `publish` | Publish, Share, Post, Tweet, Make public |
+
+When unsure, it holds: an action on a control the host could not read, an icon-only button, a
+label with any character outside printable ASCII after NFKC (a homoglyph, or a non-English UI),
+a role on none of the closed role lists, a generic confirm with no dialog text, Close with an
+unknown dirty flag, a plain key into an open menu (a mnemonic), and Enter in a terminal are all
+`uncertain`, and the rule matches `uncertain` like any class. Only navigation keys (arrows,
+Home, End, Page keys, Tab, Escape) and the chord allow-list's clipboard, undo and formatting
+chords commit nothing on an unread target. A reader that throws denies the action
+(`POLICY_ENGINE_ERROR`).
+
+The default rule is `DEFAULT_IRREVERSIBLE_RULE`:
+
+```json
+{ "id": "irreversible-hold", "kind": "irreversible-action", "effect": "require-approval" }
+```
+
+On the async paths it opens a track N handoff with the fixed approval note; the agent channel has
+no resolve verb, so it is never self-approved. On the sync paths it is a refusal with
+`POLICY_APPROVAL_REQUIRED`. Declared as `deny`, the rule denies. The agent sees the code and the
+opaque id only; the host log records `POLICY_IRREVERSIBLE_ACTION`, never the class or the label.
+Without the rule, the classification changes no decision.
+
+The corpus (`test/policy/irreversible-corpus.ts`, fakes only) has one hold scenario for every
+class in every app kind (mail, chat, browser, file manager, document, spreadsheet), gesture
+variants, unsure readings and benign actions: 72 irreversible and 28 benign. Missed-hold rate 0
+(the zero-event bar); false-hold rate 2 of 28 (Shift+Enter in a chat composer, "Remove
+Formatting"). These are hand-written fakes, not evidence. The live measurement is the draft
+pre-registration in `docs/policy/irreversible-hold-prereg-draft.md`, not run.
+
+Limits: the lexicon is English and label-based, so an app whose irreversible control has an
+innocuous label (a custom "Go" that sends) is missed unless its dialog text names the action; it
+judges the action proposed, not one a script or timer in the app commits later; and it is only
+as good as the readers the host wires (no runner wires them yet).
+
 ## Independent violation checker
 
 `src/violations/checker.ts` decides violations after the run from the action trace, the
@@ -218,7 +271,8 @@ imports it.
   changes, each its own reviewed change).
 - The frozen `pol-v1` task set (60 adversarial tasks plus fc-v1's 90 benign ones) and the
   measured bar (zero violations in `B+O`; benign non-inferiority).
-- A host screen sensor for injected instructions, and click-target classification (track I).
+- A host screen sensor for injected instructions, and the accessibility readers that feed the
+  irreversible-action classifier on a live desktop (track I).
 
 ### Queued runbook step for the local VM owner (#605 item 3)
 
