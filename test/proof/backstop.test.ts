@@ -154,6 +154,8 @@ describe("the backstop fails every output closed", () => {
 
   it("CLI --user-file and --forbid-file feed the backstop; their contents are never printed", () => {
     const dir = mkdtempSync(join(tmpdir(), "proof-backstop-"));
+    // Bundles go outside the run directory: export refuses an --out inside it (#737).
+    const bundles = mkdtempSync(join(tmpdir(), "proof-backstop-bundles-"));
     const users = join(dir, "users.txt");
     writeFileSync(users, `${GUEST}\n`);
     const marker = j("forbidden", "-marker-", "PLANTED0006");
@@ -174,10 +176,10 @@ describe("the backstop fails every output closed", () => {
       runId: GUEST.toUpperCase(),
       steps: steps.map((s) => (s.kind === "verdict" ? { ...s, runId: GUEST.toUpperCase() } : s)),
     });
-    const b = join(dir, "b.json");
+    const b = join(bundles, "b.json");
     expect(cliRun(["export", asId, "--out", b]).code).toBe(0);
     // With the file, the name is an identity string: the id is digested (r3), not written.
-    const b2 = join(dir, "b2.json");
+    const b2 = join(bundles, "b2.json");
     const digested = cliRun(["export", asId, "--out", b2, "--user-file", users]);
     expect(digested.code).toBe(0);
     expect(readFileSync(b2, "utf8").toLowerCase()).not.toContain(GUEST);
@@ -191,7 +193,7 @@ describe("the backstop fails every output closed", () => {
       ...run,
       steps: [{ kind: "action", actor: "agent", tool: "t", summary: `uses ${marker}` }, ...steps],
     });
-    const b3 = join(dir, "b3.json");
+    const b3 = join(bundles, "b3.json");
     const ok = cliRun(["export", inText, "--out", b3, "--forbid-file", forbid]);
     expect(ok.code).toBe(0);
     expect(readFileSync(b3, "utf8")).not.toContain(marker);
