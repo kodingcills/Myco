@@ -9,11 +9,14 @@ import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from
 import { join, resolve } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
+import { compileIdentity, SHAPES_ONLY } from "../../src/proof/identity.ts";
 import { BAND_H, MOCK_RED, watermarkMask } from "../../src/watch/clip/band.ts";
 import { CLIP_USAGE, clipMain, EXPORT_FLAGS } from "../../src/watch/clip/cli.ts";
+import { exportMockPreview } from "../../src/watch/clip/mock-preview.ts";
 import { directoryFrameSource, renderedFrameSource } from "../../src/watch/frames.ts";
 import { todoFrameSvg } from "../../src/watch/render-frame.ts";
 import { startWatchServer, type WatchServer } from "../../src/watch/server.ts";
+import { joinTimeline, readManifest } from "../../src/watch/timeline.ts";
 import { decodeGif } from "./gif-decode.ts";
 import {
   encodePng,
@@ -522,6 +525,47 @@ describe("GET /clip/<run>/<from>/<to>.gif (mock previews only)", () => {
       expect(r.status).toBe(422);
       expect(r.body.toString()).toBe("CLIP_BUDGET\n");
     }
+  });
+
+  it("the server hashes an identity-bearing run id on the band (its guard merges the host's and the operator's)", async () => {
+    const run = "run-plantedfakeuser";
+    const rec = await recordedRun(undefined, run);
+    const server = await serve({
+      runs: [run],
+      tasks: [TASK],
+      decisionLog: rec.log,
+      frames: directoryFrameSource(rec.root, "per-run", new Set([run])),
+      identity: { names: ["plantedfakeuser"], homes: [] },
+    });
+    const r = await raw(server.port, `/clip/${run}/0/3.gif`);
+    expect(r.status).toBe(200);
+    // The same render with the id as written (a guard without the name) differs, and the one
+    // with the name hashed is byte-identical.
+    const source = directoryFrameSource(rec.root, "per-run", new Set([run]));
+    const input = {
+      runId: run,
+      taskId: TASK,
+      from: 0,
+      to: 3,
+      join: joinTimeline({
+        binding: { taskId: TASK, runId: run },
+        listedRuns: new Set([run]),
+        manifest: readManifest(join(rec.root, run, "timeline.jsonl")),
+        frameCount: source.count(run),
+        frameBytes: (i: number) => source.read(run, i)?.bytes ?? null,
+        log: rec.trial.log,
+      }),
+      frame: (i: number) => source.read(run, i),
+      needles: [],
+    };
+    const hashed = exportMockPreview({
+      ...input,
+      guard: compileIdentity({ names: ["plantedfakeuser"], homes: [] }),
+    });
+    const verbatim = exportMockPreview({ ...input, guard: SHAPES_ONLY });
+    if (!hashed.ok || !verbatim.ok) throw new Error("render refused");
+    expect(r.body.equals(hashed.gif)).toBe(true);
+    expect(r.body.equals(verbatim.gif)).toBe(false);
   });
 
   it("the band is drawn from closed fields only: a planted claim changes no byte of the clip", async () => {
