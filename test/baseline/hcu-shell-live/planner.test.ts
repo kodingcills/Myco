@@ -2,12 +2,14 @@
  * TIF-268: the hcu+shell subscription planner. Injected `spawn` only: no real `claude` (a
  * trap binary is first on PATH), no network (fetch is trapped), no VM.
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { HCU_SHELL_PROMPT } from "../../../src/baseline/hcu-shell/decision.ts";
 import {
   createSubscriptionPlanner,
   HCU_PLANNER_MODEL,
   PLANNER_ARGV,
+  PLANNER_DIFFERENCES,
   PLANNER_FIXED_ENV,
   PlannerHalt,
   PlannerTransient,
@@ -16,6 +18,11 @@ import {
   readPlannerCall,
   SubscriptionPlannerFailure,
 } from "../../../src/baseline/hcu-shell-live/planner.ts";
+import {
+  hcuRunPlan,
+  TRIAL_SNAPSHOT as RUNNER_TRIAL_SNAPSHOT,
+} from "../../../src/baseline/hcu-shell-live/runner.ts";
+import { TRIAL_SNAPSHOT } from "../../../src/baseline/hcu-shell-live/snapshot.ts";
 import { API_CREDENTIAL_NAMES } from "../../../src/pilot/claude-cli.ts";
 import { ARGV_TEMPLATE, CHILD_ENV_ALLOWLIST, PILOT_MODEL } from "../../../src/pilot/config.ts";
 import {
@@ -83,6 +90,35 @@ describe("settings parity with the myco-gate arm", () => {
     expect(Object.keys(call?.env ?? {}).every((k) => allowed.has(k))).toBe(true);
     expect(call?.env.UNRELATED_SETTING).toBeUndefined();
     expect(call?.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe("1024");
+  });
+});
+
+// #771 (#762 F2, mutant M16): the reset difference is hashed into the run plan, so the snapshot
+// it names must be TRIAL_SNAPSHOT, the snapshot the runner actually resets to.
+describe("PLANNER_DIFFERENCES names the trial snapshot from TRIAL_SNAPSHOT (#771)", () => {
+  const SNAPSHOT_NAME = /trial-base-v\d+/g;
+  it("the reset difference names TRIAL_SNAPSHOT and no other trial base", () => {
+    const reset = PLANNER_DIFFERENCES.filter((d) => d.startsWith("the reset is given "));
+    expect(reset).toEqual([
+      `the reset is given ${TRIAL_SNAPSHOT} explicitly and killed after 20 min; the gate arm relies on the script's default and its trial deadline`,
+    ]);
+    const named = PLANNER_DIFFERENCES.flatMap((d) => d.match(SNAPSHOT_NAME) ?? []);
+    expect(named).toEqual([TRIAL_SNAPSHOT]);
+  });
+  it("the runner's TRIAL_SNAPSHOT and the run plan's snapshot are that same constant", () => {
+    expect(RUNNER_TRIAL_SNAPSHOT).toBe(TRIAL_SNAPSHOT);
+    const plan = hcuRunPlan([], { hcuGuestCommand: "hcu", guestShellSha256: "0".repeat(64) });
+    expect(plan.snapshot).toBe(TRIAL_SNAPSHOT);
+    expect(plan.plannerDifferences.join("\n")).toContain(`given ${TRIAL_SNAPSHOT} explicitly`);
+  });
+  it("planner.ts spells no trial snapshot name itself (it is built from the constant)", () => {
+    const source = readFileSync(
+      new URL("../../../src/baseline/hcu-shell-live/planner.ts", import.meta.url),
+      "utf8",
+    );
+    expect(source.match(SNAPSHOT_NAME)).toBeNull();
+    // The interpolation itself, spelled in two parts so this test is not a template string.
+    expect(source).toContain("$" + "{TRIAL_SNAPSHOT}");
   });
 });
 

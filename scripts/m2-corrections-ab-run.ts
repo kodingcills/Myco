@@ -14,7 +14,11 @@
  *   npx tsx scripts/m2-corrections-ab-run.ts ack-incident --out DIR --stage 0|1 --incident ID \
  *       --incident-sha256 SHA --operator NAME --statement TEXT
  *   scripts/vm-session.sh -- node --import tsx scripts/m2-corrections-ab-run.ts launch \
- *       --stage 0|1 --out DIR --launch-real-trials --plan-sha256 SHA [--token-file PATH]
+ *       --stage 0|1 --out DIR --launch-real-trials --plan-sha256 SHA --plumbing-dir PDIR \
+ *       [--token-file PATH]
+ *   (#756: `launch` refuses unless PDIR holds a passing Windows-path plumbing check for this
+ *   stage's plan hash and the trial base; no A/B plumbing mode exists yet, so a live A/B is
+ *   refused until one does.)
  *
  * `simulate` runs one stage on the fake transport (virtual clock, chunk budget honoured, so
  * pause/resume can be practised). `launch` prints the plan, checks every real-run precondition
@@ -237,6 +241,8 @@ try {
           oracleSources: SOURCES,
           launchRealTrials: rest.includes("--launch-real-trials"),
           planSha256: flag("--plan-sha256"),
+          // #756: a passing plumbing check for this stage's plan hash and trial base.
+          plumbingDir: flag("--plumbing-dir"),
         },
         realLiveDeps(ROOT, flag("--token-file"), (l) => err(`${l}\n`)),
       );
