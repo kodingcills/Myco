@@ -557,7 +557,10 @@ describe("demo replay + verify-any-agent spec: checkpointed capture, #596 nits, 
     expect(gate).toMatch(/reasons: \[`could not look: \$\{read\.detail\}`\],/);
     const sealed = read("src/gate/sealed.ts");
     expect(sealed).toContain("The full violations go to the operator through `onIntegrity`.");
-    expect(sealed).not.toContain("onCheckpoint");
+    // C1 (#588) built it: an operator-only callback in the reader's checkpoint options. That it
+    // never changes an answer is pinned by test/gate/checkpoint-gate.test.ts.
+    expect(sealed).toContain("readonly onCheckpoint?: (event: CheckpointEvent) => void;");
+    expect(sealed).toContain("Never reaches the\n * agent, a result, a reason or the decision log.");
     const va16 = flat(criterionText("VA-16"));
     expect(va16).toContain(
       "the budget-spent, in-flight and copy-failed cases give byte-identical agent-facing results (codes, reasons and refs) while `onCheckpoint` tells the operator which case each was",
