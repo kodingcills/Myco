@@ -393,6 +393,10 @@ describe("watch: redaction (planted marker and fake absolute path)", () => {
     }
     for (const method of NON_GET) bodies.push((await raw(s.port, "/", { method })).body);
     bodies.push((await raw(s.port, "/", { headers: { host: "evil:1" } })).body);
+    // Replay B5: /clip is routed (this run has no timeline manifest, so the clip is refused)
+    // and its refusal is one closed code and nothing else.
+    const clip = await raw(s.port, "/clip/run-a/0/1.gif");
+    expect([clip.status, clip.body.toString("utf8")]).toEqual([422, "CLIP_TIMELINE\n"]);
     const all = Buffer.concat(bodies).toString("latin1");
     const forbidden = [
       MARKER,
