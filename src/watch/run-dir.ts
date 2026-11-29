@@ -16,8 +16,9 @@
  * `vault/`, `trials/<key>/gate-evidence/`, `doc.csv`, `gate-tasks.json`, `mcp.json`.
  *
  * Passive by construction: the JSONL files are tailed by `DecisionLogTail` (`O_RDONLY |
- * O_NOFOLLOW`, never created), and the two whole-file reads go through `readRegular` (same
- * flags, size-capped). A transcript is reached through `resolveListed`, so a symlink planted at
+ * O_NOFOLLOW`, never created), and the two whole-file reads go through `readRegular` (the same
+ * flags plus `O_NONBLOCK`, so a FIFO is refused instead of blocking; regular files only;
+ * size-capped). A transcript is reached through `resolveListed`, so a symlink planted at
  * any component under the run directory (the agent's trial directory included) is refused.
  * This module has no write call; the static scan in `test/watch/server-security.test.ts`
  * covers it.
@@ -70,7 +71,11 @@ export const WATCH_STOP_CODES = [
 /** `PilotRunResult["status"]` in `src/pilot/runner.ts`. */
 export const WATCH_RUN_STATUSES = ["complete", "paused", "incomplete", "halted"] as const;
 
-/** Most trials one view carries (30 pilot trials; an A/B stage has a few dozen per arm). */
+/**
+ * Most trials one view carries (30 pilot trials; an A/B stage has a few dozen per arm). Beyond
+ * it the newest are kept (the last started, in progress-file order, `on` before `off`) and the
+ * oldest are counted as `omitted`.
+ */
 export const MAX_TRIALS = 500;
 /** Most gate calls shown per trial. */
 export const MAX_GATE_CALLS = 64;
@@ -377,7 +382,11 @@ export function pilotRunSource(dir: string, opts: PilotSourceOptions = {}): Pilo
         continue;
       }
       if (line.schema === "myco.pilot.header/1") {
-        if (typeof line.simulated === "boolean") simulated = line.simulated;
+        // The shared rule's polarity (#665 S4): real only when `simulated` is exactly false. Any
+        // other value (a string, null, a number) marks the arm SIMULATED, and once a header says
+        // simulated a later one cannot clear it. An absent field says nothing.
+        if (line.simulated !== undefined)
+          simulated = simulated === true || line.simulated !== false;
         continue;
       }
       if (line.schema !== "myco.pilot.attempt/1") {
