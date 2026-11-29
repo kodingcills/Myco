@@ -5,7 +5,7 @@
  * a timeout (#604 F3). No `claude`, no model, no VM.
  */
 import { spawnSync } from "node:child_process";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { HarnessFault } from "../../src/pilot/claude-cli.ts";
@@ -13,7 +13,7 @@ import { configSha256 } from "../../src/pilot/config.ts";
 import { fakeDriver, virtualClock } from "../../src/pilot/dry-run.ts";
 import { PROGRESS_FILE } from "../../src/pilot/ledger.ts";
 import { loadReviewedConfig } from "../../src/pilot/reviewed.ts";
-import { PAUSE_FILE, runPilot } from "../../src/pilot/runner.ts";
+import { LOCK_FILE, PAUSE_FILE, runPilot } from "../../src/pilot/runner.ts";
 import { trapClaude } from "../trap-claude.ts";
 import { PUBLISHED, ROOT, SOURCES, tmp } from "./helpers.ts";
 
@@ -118,5 +118,35 @@ describe("#606 item 5: m2-r1-pilot.ts reopen-transient", () => {
       leadDecision: "lead ruling (link)",
       operator: "vm owner",
     });
+  });
+
+  it("#890 D2: a live runner holding pilot.lock is a refusal (exit 3), ledger and lock bytes unchanged", {
+    timeout: 60_000,
+  }, async () => {
+    const out = await capped();
+    // A live pid (this test process) holds the run directory, as a running `launch` would.
+    const lock = join(out, LOCK_FILE);
+    writeFileSync(lock, `${process.pid}\n`);
+    const before = readFileSync(join(out, PROGRESS_FILE));
+    const files = readdirSync(out).sort();
+    const r = cli([
+      "reopen-transient",
+      "--out",
+      out,
+      "--task",
+      TASK,
+      "--lead-decision",
+      "lead ruling (link)",
+      "--operator",
+      "vm owner",
+    ]);
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toMatch(
+      new RegExp(`refusing to re-open ${TASK}: .*another pilot runner \\(pid ${process.pid}\\)`),
+    );
+    expect(readFileSync(join(out, PROGRESS_FILE)).equals(before)).toBe(true);
+    // The holder's lock is left as it was, and nothing else was written.
+    expect(readFileSync(lock, "utf8")).toBe(`${process.pid}\n`);
+    expect(readdirSync(out).sort()).toEqual(files);
   });
 });

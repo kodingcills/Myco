@@ -35,7 +35,7 @@ import {
   taskStatus,
   transientFaultCounts,
 } from "./ledger.ts";
-import { acquireLock } from "./runner.ts";
+import { acquireLock, RunnerLockHeld } from "./runner.ts";
 
 /** The live default of `maxTransientRetriesPerTrial` (`runPilot`): one transient re-run. */
 export const LIVE_MAX_TRANSIENT_RETRIES = 1;
@@ -72,7 +72,16 @@ export function reopenTransientTrial(o: TransientReopenOptions): TransientReopen
   if (!existsSync(path)) refuse(`${path} does not exist`);
   if (existsSync(join(o.outDir, R1_ATTEMPT_LEDGER_FILE)))
     refuse("this is a corrections A/B arm directory; its re-open is not covered here");
-  const release = acquireLock(o.outDir);
+  let release: () => void;
+  try {
+    release = acquireLock(o.outDir);
+  } catch (error) {
+    // #890 round 1, D2: a live runner holding the directory is a refusal (exit 3, nothing
+    // written), not a run failure. Any other lock error (I/O, a stale lock that could not be
+    // replaced) still propagates as itself.
+    if (error instanceof RunnerLockHeld) refuse(`${error.message}; nothing written`);
+    throw error;
+  }
   try {
     const state = loadLedger(path);
     if (state.header === null) refuse("the progress file has no header");
