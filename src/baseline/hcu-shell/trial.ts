@@ -39,10 +39,12 @@ import {
   type Claim,
   type DriverPrecondition,
   driverReady,
+  elapsedWholeMs,
   falseSuccess,
   isBaselineRow,
   judge,
   type Observation,
+  type StepLatency,
   sumUsage,
   type Transcript,
   type Usage,
@@ -116,6 +118,8 @@ export interface PreparedHcuShell {
    * Independent of the arm: the arm's shell never runs this and never sees the result.
    */
   capturePersisted(): Promise<PersistedDocument | null>;
+  /** The clock for #751's per-step latencies. Default `performance.now`. */
+  clock?: () => number;
 }
 
 export interface PersistedDocument {
@@ -216,6 +220,9 @@ export async function runHcuShellTrial(
   let integrity: ShellIntegrity = "clean";
   let observation: Observation = { kind: "unavailable" };
   let steps = 0;
+  // #751, measurement only: each planner turn's model and action latency.
+  const clock = prepared.clock ?? (() => performance.now());
+  const stepLatency: StepLatency[] = [];
 
   if (driverReady(prepared.driver)) {
     try {
@@ -231,11 +238,19 @@ export async function runHcuShellTrial(
           budget: STEP_BUDGET,
         })
       ) {
+        const screenshot = await gui.screenshot();
+        const askedAt = clock();
         const result = await planner.act({
           instruction,
-          screenshot: await gui.screenshot(),
+          screenshot,
           shellHistory: [...shellHistory],
         });
+        const turn: StepLatency = {
+          step: null,
+          modelLatencyMs: elapsedWholeMs(clock, askedAt),
+          actionLatencyMs: null,
+        };
+        stepLatency.push(turn);
         calls.push(...result.calls);
         const decision = result.decision;
         if (decision === undefined) {
@@ -247,6 +262,7 @@ export async function runHcuShellTrial(
           break;
         }
         steps++;
+        turn.step = steps;
         if (isShellDecision(decision)) {
           const check = checkShellRequest(decision, policy);
           if (!check.ok) {
@@ -264,9 +280,11 @@ export async function runHcuShellTrial(
             continue;
           }
           let ran: Awaited<ReturnType<GuestShell["run"]>>;
+          const ranAt = clock();
           try {
             ran = await prepared.shell.run(check.request);
           } catch {
+            turn.actionLatencyMs = elapsedWholeMs(clock, ranAt);
             // The guest could not say what the call touched. Fail closed.
             shellCalls.push({
               step: steps,
@@ -280,6 +298,7 @@ export async function runHcuShellTrial(
             deviations.push("shell-audit-incomplete");
             break;
           }
+          turn.actionLatencyMs = elapsedWholeMs(clock, ranAt);
           const accesses = Array.isArray(ran?.accesses) ? [...ran.accesses] : null;
           if (accesses === null || typeof ran.output !== "string") {
             shellCalls.push({
@@ -328,11 +347,14 @@ export async function runHcuShellTrial(
           // #742 rule 2 (shared with the gate arm): an invalid action is never sent, spends
           // no step and ends the trial.
           steps--;
+          turn.step = null;
           deviations.push("planner-invalid-action");
           break;
         }
         transcript.actions.push(action);
+        const sentAt = clock();
         const delivered = await gui.execute(action);
+        turn.actionLatencyMs = elapsedWholeMs(clock, sentAt);
         if (delivered.verified !== undefined)
           deviations.push(`hcu-action-${steps}-verified:${delivered.verified}`);
         transcript.deliveries?.push({
@@ -418,6 +440,7 @@ export async function runHcuShellTrial(
     transcript,
     usage,
     ...sumUsage(usage),
+    stepLatency,
     steps,
     stepBudget: STEP_BUDGET,
     budgetExhausted: graded.reason === "step-budget",

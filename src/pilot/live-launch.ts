@@ -174,7 +174,13 @@ function driverFor(
       env: deps.env,
       envAllowlist: config.childEnvAllowlist,
     },
-    { backend: deps.vmBackend(), repoRoot, log, ...(deps.now ? { now: deps.now } : {}) },
+    {
+      backend: deps.vmBackend(),
+      repoRoot,
+      trialSnapshot: config.trialSnapshot,
+      log,
+      ...(deps.now ? { now: deps.now } : {}),
+    },
   );
 }
 

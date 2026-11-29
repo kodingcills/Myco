@@ -22,6 +22,7 @@
  * subscription's limits are not published per minute, so the runbook says how to tune them.
  */
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { HCU_LOOP_POLICY } from "../baseline/hcu-shell/loop-policy.ts";
 import type { BenchmarkTask } from "../benchmark/taskset.ts";
 import { GATE_TOOL, SERVER_NAME } from "../gate/mcp-server.ts";
@@ -239,6 +240,15 @@ export interface PilotConfig {
   /** Child-process environment: only these variable NAMES are passed to `claude`. */
   readonly childEnvAllowlist: readonly string[];
   /**
+   * The trial VM snapshot every trial resets onto (#770): resolved once, from the default of
+   * `scripts/reset-trial-vm.sh` (`resolveTrialSnapshot`), so it is part of the plan hash. The
+   * VM step passes it to the reset as an explicit argument (the script's default and
+   * `MYCO_TRIAL_SNAPSHOT` never choose the base of a planned trial), every arm row records
+   * it, and resume refuses a row recorded on another snapshot. No snapshot manifest digest is
+   * committed in the repository today, so the name is the binding.
+   */
+  readonly trialSnapshot: string;
+  /**
    * Corrections ON/OFF A/B only (`src/pilot/ab.ts`): whether this arm's gate hands the agent
    * agent-safe corrections (#514) for `AB_CORRECTION_FAMILIES`. Absent on the R1 pilot config
    * (corrections off, as R1 evidence requires). The A/B's two arm configs differ in this key
@@ -267,9 +277,46 @@ export function correctionPolicy(
   return config.corrections === "on" ? { families: AB_CORRECTION_FAMILIES } : undefined;
 }
 
+/** The reset script whose default trial snapshot a pilot plan binds (#770). */
+export const RESET_TRIAL_VM_SCRIPT = "scripts/reset-trial-vm.sh";
+
+/** A pilot plan's snapshot is a Myco trial base: never a live, C1 or clean snapshot. */
+export const TRIAL_SNAPSHOT_PATTERN = /^trial-base-v[1-9][0-9]{0,3}$/;
+
+/**
+ * The default snapshot `reset-trial-vm.sh` restores, read from its one
+ * `SNAPSHOT=${1:-${MYCO_TRIAL_SNAPSHOT:-<name>}}` line. Throws unless there is exactly one such
+ * line and its default is a trial base, so a reworded script fails here, not silently.
+ */
+export function trialSnapshotFromResetScript(script: string): string {
+  const found = [
+    ...script.matchAll(/^SNAPSHOT=\$\{1:-\$\{MYCO_TRIAL_SNAPSHOT:-([^}]*)\}\}\s*$/gm),
+  ].map((m) => m[1] as string);
+  if (found.length !== 1)
+    throw new Error(
+      `${RESET_TRIAL_VM_SCRIPT}: expected one SNAPSHOT=\${1:-\${MYCO_TRIAL_SNAPSHOT:-<name>}} default line, found ${found.length}`,
+    );
+  return checkTrialSnapshot(found[0] as string);
+}
+
+/** Validate a plan's trial snapshot name; returns it. */
+export function checkTrialSnapshot(name: string): string {
+  if (!TRIAL_SNAPSHOT_PATTERN.test(name))
+    throw new Error(`trial snapshot ${JSON.stringify(name)} is not a Myco trial base`);
+  return name;
+}
+
+/** The trial snapshot a plan built from this checkout binds: the reset script's default. */
+export function resolveTrialSnapshot(
+  script: string = readFileSync(new URL(`../../${RESET_TRIAL_VM_SCRIPT}`, import.meta.url), "utf8"),
+): string {
+  return trialSnapshotFromResetScript(script);
+}
+
 export function pilotConfig(
   tasks: readonly BenchmarkTask[],
   pacing: PacingConfig = DEFAULT_PACING,
+  trialSnapshot: string = resolveTrialSnapshot(),
 ): PilotConfig {
   return {
     schema: PILOT_CONFIG_SCHEMA,
@@ -283,6 +330,7 @@ export function pilotConfig(
     actuatorLoopPolicy: HCU_LOOP_POLICY,
     systemTemplate: SYSTEM_TEMPLATE,
     childEnvAllowlist: CHILD_ENV_ALLOWLIST,
+    trialSnapshot: checkTrialSnapshot(trialSnapshot),
   };
 }
 

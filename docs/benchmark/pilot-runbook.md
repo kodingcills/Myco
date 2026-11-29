@@ -14,8 +14,9 @@ Per attempt, in order (`liveVmDriver`, `src/pilot/vm-capture.ts`; every failure 
 fault with a fixed, code-only message, never an agent outcome):
 
 1. The runner seals the trial (`runGatedTrial`, #484) and audits the launch plan, as before.
-2. **Cold reset.** `scripts/reset-trial-vm.sh` (default snapshot `trial-base-v4`) runs with the
-   session's lock descriptor. Its `boot class=` line (#546) becomes the attempt's
+2. **Cold reset.** `scripts/reset-trial-vm.sh <trialSnapshot>` runs with the session's lock
+   descriptor. The snapshot is the plan's `trialSnapshot`, named explicitly (#770). It is
+   resolved from the script's default (now `trial-base-v4`) and is part of the plan hash. Its `boot class=` line (#546) becomes the attempt's
    `resetBootClass`. A failed reset is `spawn-failed`.
 3. **Deploy (#691).** `trial-base-v4` holds HCU, not the in-guest `myco-agent`, so every reset wipes the agent. After
    each reset, on every attempt (first attempts, re-runs in place and after `--resume`), the
@@ -395,18 +396,24 @@ npx tsx scripts/benchmark-check.ts --arm runs/r1-pilot-dry-export/arm.jsonl \
 
 # Real launch (lead-approved). Needs the flag AND the configSha256 `plan` printed, under the
 # VM session lock. It prints the plan, then starts real trials or refuses with every reason.
-# The plan hash at the default pacing, since #732 added the action tools, #733 round 2
-# moved HCU to the attach form, its addendum moved the attach socket to the trial base's, and
-# #742 put the actuator's loop policy (actuatorLoopPolicy) in the config, and #742 round 2
-# gave the actuator its --state-file (pinned by test/pilot/config.test.ts):
-#   configSha256 edd23bc7f978ecc9f750bb1945c2183e13fd71d7b117b55e494ccddbf8c1cf52
+# The plan hash at the default pacing, since #770 bound the trial snapshot into the plan
+# (`trialSnapshot`, resolved from scripts/reset-trial-vm.sh's default, now trial-base-v4
+# after #762) and #742 put the actuator's loop policy (actuatorLoopPolicy) and its
+# --state-file in the config (pinned by test/pilot/config.test.ts):
+#   configSha256 7046eb7aa15f26ca73d3b2b2e9b92b5a67b4e89c6a93a1f9c389fb1aae271b29
 # It was 8d774329... before #732, then b9b69348... with the bare session-0 HCU command, then
 # 2127d5b1... with the C:\myco\run socket (stage 0 planSha256 251b7a9f... then), then
-# 92381606... before #742 (stage 0 planSha256 e044098d... then), then 06ead7e5... before
-# #742 round 2 (stage 0 planSha256 74d7a478... then). A run
-# directory started under an older plan cannot be resumed under the new one, so start a fresh
-# --out. The A/B arms' hashes change too: stage 0's
-# planSha256 is now ed1e5c88350e7e529f7ebaa87a83d734ba6ec9202e4f0d46ef67b40ffbb6d18d.
+# 92381606... with the trial base's attach socket and no snapshot in the plan (stage 0
+# planSha256 e044098d... then), then f7a906e3... with the snapshot and before #742 (stage 0
+# planSha256 09b29fe7... then). A run directory started under an older plan cannot be resumed
+# under the new one, so start a fresh --out. The A/B arms' hashes change too: stage 0's
+# planSha256 is now 6ae11c4bafa95986cb4cabcc343171c5dce70223a4c1460f85fb8467e71514e5.
+# The snapshot (#770): every reset is `reset-trial-vm.sh <trialSnapshot>`, named explicitly,
+# so neither the script's default nor MYCO_TRIAL_SNAPSHOT picks a planned trial's base; a
+# change of the script's default changes trialSnapshot and so the plan hash (the committed
+# benchmark/pilot/r1/config.json then refuses as drifted until regenerated and re-reviewed).
+# Every arm row records `trialSnapshot`, and resume refuses a run directory holding a row
+# recorded on any other snapshot (or none).
 scripts/vm-session.sh -- node --import tsx scripts/m2-r1-pilot.ts launch --out runs/r1-pilot \
   --launch-real-trials --plan-sha256 <configSha256 from plan>
 

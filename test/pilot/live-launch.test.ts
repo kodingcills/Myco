@@ -147,6 +147,8 @@ function fakeVm(
   const warmupSleeps: number[] = [];
   /** Every fake-HCU event across probes (`hcu-open`, `hcu-screenshot`, `hcu-close`). */
   const hcuLog: string[] = [];
+  /** The snapshot each reset was asked for (#770: the plan's, named explicitly). */
+  const resetSnapshots: string[] = [];
   const backend: VmBackend = {
     async probeHcu(log) {
       probes++;
@@ -160,8 +162,9 @@ function fakeVm(
         },
       });
     },
-    async reset() {
+    async reset(snapshot) {
       events.push("reset");
+      resetSnapshots.push(snapshot);
       if (o.failReset) throw new Error("utm said no");
       return { bootClass: o.bootClass === undefined ? "cold" : o.bootClass };
     },
@@ -200,7 +203,7 @@ function fakeVm(
       };
     },
   };
-  return { backend, guest, events, warmupSleeps, hcuLog, built: 0 };
+  return { backend, guest, events, warmupSleeps, hcuLog, resetSnapshots, built: 0 };
 }
 
 interface SpawnCall {
@@ -532,7 +535,7 @@ describe("VM step failures are code-only harness faults", () => {
     const claude = fakeClaude(() => ({ stdout: resultJson("x\nDONE") }));
     const driver = liveVmDriver(
       { spawn: claude.spawn, command: "claude", env: {}, envAllowlist: CHILD_ENV_ALLOWLIST },
-      { backend: vm.backend, repoRoot: ROOT },
+      { backend: vm.backend, repoRoot: ROOT, trialSnapshot: config().trialSnapshot },
     );
     const ctx = ctxFor("r1p-fc-v1-001-a1");
     const t = driver.transport(ctx);
@@ -2055,7 +2058,7 @@ describe("#691: the live driver deploys the in-guest agent after each reset, bef
     const vm = fakeVm();
     const ac = new AbortController();
     const backend: VmBackend = {
-      reset: () => vm.backend.reset(),
+      reset: (s) => vm.backend.reset(s),
       async deploy() {
         await vm.backend.deploy();
         ac.abort();
@@ -2065,7 +2068,7 @@ describe("#691: the live driver deploys the in-guest agent after each reset, bef
     };
     const trialDir = tmp();
     const step = new VmTrialStep(
-      { backend, repoRoot: ROOT },
+      { backend, repoRoot: ROOT, trialSnapshot: config().trialSnapshot },
       { task: task1(), runId: "k", trialKey: "r1p-fc-v1-001-a1", trialDir, signal: ac.signal },
     );
     const fault = await step.prepare().then(
@@ -2185,7 +2188,7 @@ describe("#733 B1 (lead ruling 13:38Z): the pre-agent HCU check is a harness fau
     const vm = fakeVm();
     const ac = new AbortController();
     const backend: VmBackend = {
-      reset: () => vm.backend.reset(),
+      reset: (s) => vm.backend.reset(s),
       deploy: () => vm.backend.deploy(),
       async open() {
         const ch = await vm.backend.open();
@@ -2203,7 +2206,7 @@ describe("#733 B1 (lead ruling 13:38Z): the pre-agent HCU check is a harness fau
       probeHcu: (log) => vm.backend.probeHcu(log),
     };
     const step = new VmTrialStep(
-      { backend, repoRoot: ROOT },
+      { backend, repoRoot: ROOT, trialSnapshot: config().trialSnapshot },
       {
         task: task1(),
         runId: "k",
@@ -2226,7 +2229,7 @@ describe("#733 B1 (lead ruling 13:38Z): the pre-agent HCU check is a harness fau
     for (const mode of ["unreachable", "no-screenshot"] as const) {
       const vm = fakeVm({ hcu: mode });
       const step = new VmTrialStep(
-        { backend: vm.backend, repoRoot: ROOT },
+        { backend: vm.backend, repoRoot: ROOT, trialSnapshot: config().trialSnapshot },
         {
           task: task1(),
           runId: "k",
@@ -2397,6 +2400,175 @@ describe("#691: runDeploy runs the M1 sweep's verified deploy, bounded", () => {
   });
 });
 
+describe("#731 (N1 from #698): a deploy is accepted only on exit 0 AND the DEPLOY OK line", () => {
+  /** What the fake `bash deploy-to-vm.sh` does: print `stdout`, then exit `code`, or never exit. */
+  type DeployRun = { stdout: string; code: number | null } | "hang";
+  const MARKED = `==> ping verified:\n\n${DEPLOY_OK_LINE}\n  token : ...\n`;
+  const UNMARKED = "==> registering\n==> ping verified:\n";
+  /** Every combination other than (exit 0, marker) is refused; the timeout is a hang past the bound. */
+  const REFUSED: readonly (readonly [string, DeployRun, RegExp])[] = [
+    ["a non-zero exit that prints DEPLOY OK (V8)", { stdout: MARKED, code: 1 }, /exited 1$/],
+    ["exit 0 without DEPLOY OK", { stdout: UNMARKED, code: 0 }, /exited 0 without DEPLOY OK/],
+    ["a signal exit that prints DEPLOY OK", { stdout: MARKED, code: null }, /exited null$/],
+    ["a deploy past its bound (timeout)", "hang", /exceeded its bound/],
+  ];
+  const DEPLOY_BOUND_MS = 25;
+
+  /** A fake `spawn` for the deploy only: the n-th call (1-based) behaves as `runs(n)`. */
+  function deploySpawn(runs: (n: number) => DeployRun) {
+    const calls: SpawnCall[] = [];
+    const kills: (NodeJS.Signals | number | undefined)[] = [];
+    const spawn: SpawnFn = (command, args, options) => {
+      calls.push({ command, args, options });
+      if (command !== "bash") throw new Error(`unexpected command ${command}`);
+      const run = runs(calls.length);
+      const child = new EventEmitter() as ChildProcess & EventEmitter;
+      const out = new PassThrough();
+      const err = new PassThrough();
+      Object.assign(child, {
+        stdout: out,
+        stderr: err,
+        kill: (s?: NodeJS.Signals | number) => {
+          kills.push(s);
+          return true;
+        },
+      });
+      if (run !== "hang")
+        setImmediate(() => {
+          out.write(run.stdout);
+          out.end();
+          err.end();
+          setImmediate(() => child.emit("close", run.code));
+        });
+      return child;
+    };
+    return { spawn, calls, kills };
+  }
+
+  /** `fakeVm`, but its deploy is the real `runDeploy` over a fake `bash` (the wrapper under test). */
+  function vmWithRealDeploy(runs: (n: number) => DeployRun) {
+    const vm = fakeVm();
+    const bash = deploySpawn(runs);
+    const backend: VmBackend = {
+      ...vm.backend,
+      deploy() {
+        vm.events.push("deploy");
+        return runDeploy({
+          repoRoot: ROOT,
+          spawn: bash.spawn,
+          tokenOut: "/h/private/agent-token",
+          env: { PATH: "/bin" },
+          echo: () => {},
+          timeoutMs: DEPLOY_BOUND_MS,
+        });
+      },
+    };
+    return { ...vm, backend, bash };
+  }
+
+  const prepareOnce = async (vm: ReturnType<typeof vmWithRealDeploy>) => {
+    const step = new VmTrialStep(
+      { backend: vm.backend, repoRoot: ROOT, trialSnapshot: config().trialSnapshot },
+      {
+        task: task1(),
+        runId: "k",
+        trialKey: "r1p-fc-v1-001-a1",
+        trialDir: tmp(),
+        signal: new AbortController().signal,
+      },
+    );
+    try {
+      await step.prepare();
+      return null;
+    } catch (error) {
+      return error;
+    } finally {
+      await step.close();
+    }
+  };
+
+  for (const [name, run, why] of REFUSED)
+    it(`runDeploy refuses ${name}`, async () => {
+      const bash = deploySpawn(() => run);
+      await expect(
+        runDeploy({
+          repoRoot: ROOT,
+          spawn: bash.spawn,
+          tokenOut: "/h/private/agent-token",
+          env: { PATH: "/bin" },
+          echo: () => {},
+          timeoutMs: DEPLOY_BOUND_MS,
+        }),
+      ).rejects.toThrow(why);
+      expect(bash.kills).toEqual(run === "hang" ? ["SIGTERM"] : []);
+    });
+
+  it("runDeploy accepts exit 0 with the DEPLOY OK line", async () => {
+    const bash = deploySpawn(() => ({ stdout: MARKED, code: 0 }));
+    await expect(
+      runDeploy({
+        repoRoot: ROOT,
+        spawn: bash.spawn,
+        tokenOut: "/h/private/agent-token",
+        env: { PATH: "/bin" },
+        echo: () => {},
+        timeoutMs: DEPLOY_BOUND_MS,
+      }),
+    ).resolves.toBeUndefined();
+    expect(bash.calls).toHaveLength(1);
+  });
+
+  for (const [name, run] of REFUSED)
+    it(`the VM step: ${name} is a transport-error harness fault and the guest channel is never opened`, async () => {
+      const vm = vmWithRealDeploy(() => run);
+      const fault = await prepareOnce(vm);
+      expect(fault).toBeInstanceOf(HarnessFault);
+      expect((fault as HarnessFault).harnessClass).toBe("transport-error");
+      expect((fault as HarnessFault).message).toBe(VM_FAULT.deploy);
+      expect(vm.events).toEqual(["reset", "deploy"]);
+      expect(vm.events).not.toContain("open");
+    });
+
+  it("the VM step: exit 0 with DEPLOY OK is accepted and the channel opens after the deploy", async () => {
+    const vm = vmWithRealDeploy(() => ({ stdout: MARKED, code: 0 }));
+    expect(await prepareOnce(vm)).toBeNull();
+    expect(vm.events.slice(0, 3)).toEqual(["reset", "deploy", "open"]);
+  });
+
+  for (const [name, run] of REFUSED)
+    it(`the live driver: ${name} keeps the attempt as a harness fault, never an agent outcome, and re-runs in place`, async () => {
+      const vm = vmWithRealDeploy((n) => (n === 1 ? run : { stdout: MARKED, code: 0 }));
+      const claude = fakeClaude(() => ({ stdout: resultJson("x\nDONE") }));
+      const out = tmp();
+      const cfg = { ...config(), trials: ["fc-v1-001"] };
+      const r = await launchR1Live(r1Opts(cfg, out), deps(vm, claude));
+      expect(r.exitCode).toBe(EXIT.complete);
+      expect(r.result).toMatchObject({ status: "complete", ran: 1, faulted: 1, stopCode: null });
+      // Attempt 1: reset, deploy (refused), nothing else. Attempt 2: a fresh reset, deploy, open.
+      expect(vm.events.slice(0, 5)).toEqual(["reset", "deploy", "reset", "deploy", "open"]);
+      expect(vm.bash.calls).toHaveLength(2);
+      expect(deployAttempts(out, "fc-v1-001")).toEqual([
+        {
+          key: "r1p-fc-v1-001-a1",
+          supersedes: null,
+          outcome: "harness-fault",
+          harnessClass: "transport-error",
+          faultMessage: VM_FAULT.deploy,
+        },
+        {
+          key: "r1p-fc-v1-001-a2",
+          supersedes: "r1p-fc-v1-001-a1",
+          outcome: "decided",
+          harnessClass: null,
+          faultMessage: undefined,
+        },
+      ]);
+      // The refused attempt never started the agent; only the re-run did.
+      expect(claude.calls).toHaveLength(1);
+      expect(claude.calls[0]?.options.cwd?.toString()).toMatch(/r1p-fc-v1-001-a2$/);
+    });
+});
+
 describe("#691: open() reads the token file the deploy just wrote", () => {
   it("one path for both: --token-file, else MYCO_TOKEN_OUT, else ~/.myco-token; never MYCO_AGENT_TOKEN", () => {
     expect(agentTokenFile("/op/tok", { MYCO_TOKEN_OUT: "/env/tok" }, "/h")).toBe("/op/tok");
@@ -2486,7 +2658,7 @@ describe("#734: the R1 step opens the seeded document in Calc before the agent s
     const vm = fakeVm();
     const ac = new AbortController();
     const backend: VmBackend = {
-      reset: () => vm.backend.reset(),
+      reset: (s) => vm.backend.reset(s),
       deploy: () => vm.backend.deploy(),
       async open() {
         const ch = await vm.backend.open();
@@ -2501,7 +2673,7 @@ describe("#734: the R1 step opens the seeded document in Calc before the agent s
       probeHcu: (log) => vm.backend.probeHcu(log),
     };
     const step = new VmTrialStep(
-      { backend, repoRoot: ROOT },
+      { backend, repoRoot: ROOT, trialSnapshot: config().trialSnapshot },
       {
         task: task1(),
         runId: "k",
@@ -2587,5 +2759,28 @@ describe("#734: the R1 step opens the seeded document in Calc before the agent s
     );
     await expect(p).rejects.toThrow("no listener");
     expect(t).toBeGreaterThanOrEqual(2_000);
+  });
+});
+
+describe("#770: the R1 launch resets onto the plan's snapshot and records it on every row", () => {
+  it("every reset is named the config's trialSnapshot, and every decided row records it", async () => {
+    const vm = fakeVm();
+    const claude = fakeClaude(
+      () => ({ stdout: resultJson("Edited.\nDONE") }),
+      (call) => {
+        const key = call.options.cwd?.toString().split("/").pop() as string;
+        const task = PUBLISHED.find((t) => key.includes(t.taskId));
+        if (task !== undefined) vm.guest.set(guestDoc(key), Buffer.from(scriptedDocument(task)));
+      },
+    );
+    const out = tmp();
+    // Not the script's default: the launch must pass the plan's value, not a constant.
+    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v7" };
+    const r = await launchR1Live(r1Opts(cfg, out), deps(vm, claude));
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(vm.resetSnapshots).toEqual(["trial-base-v7", "trial-base-v7"]);
+    const ends = ledgerEnds(out);
+    expect(ends.map((e) => e.outcome)).toEqual(["decided", "decided"]);
+    expect(ends.map((e) => e.armRow?.trialSnapshot)).toEqual(["trial-base-v7", "trial-base-v7"]);
   });
 });

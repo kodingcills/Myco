@@ -107,11 +107,11 @@ describe("pilot config (track E)", () => {
     ]);
   });
 
-  it("#742 round 2: the re-pinned plan hashes (R1 and A/B stage 0) are the ones the runbook states", () => {
+  it("#742 round 3: the re-pinned plan hashes (R1 and A/B stage 0) are the ones the runbook states", () => {
     const r1 = configSha256(config());
     const ab0 = abPlanSha256(loadPrereg(ROOT), 0, PUBLISHED);
-    expect(r1).toBe("edd23bc7f978ecc9f750bb1945c2183e13fd71d7b117b55e494ccddbf8c1cf52");
-    expect(ab0).toBe("ed1e5c88350e7e529f7ebaa87a83d734ba6ec9202e4f0d46ef67b40ffbb6d18d");
+    expect(r1).toBe("7046eb7aa15f26ca73d3b2b2e9b92b5a67b4e89c6a93a1f9c389fb1aae271b29");
+    expect(ab0).toBe("6ae11c4bafa95986cb4cabcc343171c5dce70223a4c1460f85fb8467e71514e5");
     const runbook = readFileSync(join(ROOT, "docs/benchmark/pilot-runbook.md"), "utf8");
     expect(runbook).toContain(`configSha256 ${r1}`);
     expect(runbook).toContain(`planSha256 is now ${ab0}`);
