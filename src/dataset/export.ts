@@ -675,14 +675,14 @@ export const CONTAINER_MAX_FILE_BYTES = 64 * 1024 * 1024;
 export const CONTAINER_MAX_DEPTH = 32;
 
 /**
- * A foreign directory-entry name, never echoed and never digested (#585): `#<n>`, its 1-based
- * position among the directory's entries sorted in code-unit order (JavaScript's default sort).
- * It carries no bit of the name, so no short name can be brute-forced from a problem's text.
+ * The references of a directory's foreign entry names, never echoed and never digested (#585):
+ * `#1` to `#<k>` for the k foreign names, numbered among the foreign names ONLY and never sorted
+ * with the layout names. The caller reports them as one contiguous run, after every fixed-name
+ * problem of that directory, so the problem text is a function of k alone: two directories whose
+ * foreign entries differ only in their names give identical text, and no bit of any name (not
+ * even where it sorts) can be read from it.
  */
-const entryRefs = (names: readonly string[]): ((name: string) => string) => {
-  const position = new Map([...names].sort().map((n, i) => [n, `#${i + 1}`] as const));
-  return (name) => position.get(name) as string;
-};
+const foreignRefs = (foreign: readonly string[]): string[] => foreign.map((_, i) => `#${i + 1}`);
 
 /** Deepest nesting of a parsed JSON value, iteratively (stops once past `limit`). */
 function depthOf(value: unknown, limit: number): number {
@@ -702,7 +702,7 @@ function depthOf(value: unknown, limit: number): number {
  * Validates an exported container directory (TIF-265; #559 round 1, D1-D6). Returns problems,
  * each `CODE location` with a fixed code (`CONTAINER_PROBLEM_CODES`) and a location that is a
  * fixed file name, a record index or a JSON path: never a value, and a foreign entry name only as
- * its sorted position `#<n>`, never a digest of it (#585). Empty means valid. NEVER throws and
+ * `#<n>`, numbered among the foreign names only, never a digest of it (#585). Empty means valid. NEVER throws and
  * never blocks: every read is guarded, a file is read only through a non-blocking open of the
  * file its lstat saw (`readContainerFile`, ./nonblocking-read.ts, #587), nesting is bounded before any recursive check,
  * and anything unexpected is `VALIDATOR_ERROR`.
@@ -849,11 +849,9 @@ function checkContainer(
   } catch {
     return ["CONTAINER_UNREADABLE $"];
   }
-  const rootRef = entryRefs(entries);
-  for (const entry of entries) {
-    if (entry === "blobs") problems.push("BLOBS_PRESENT blobs/");
-    else if (!CONTAINER_ENTRIES.has(entry)) problems.push(`STRAY_ENTRY ${rootRef(entry)}`);
-  }
+  if (entries.includes("blobs")) problems.push("BLOBS_PRESENT blobs/");
+  const strays = entries.filter((e) => e !== "blobs" && !CONTAINER_ENTRIES.has(e));
+  for (const ref of foreignRefs(strays)) problems.push(`STRAY_ENTRY ${ref}`);
 
   // The manifest.
   const manifestText = readText("manifest.json", "manifest.json");
@@ -974,12 +972,13 @@ function checkContainer(
     } catch {
       problems.push("MISSING episodes/");
     }
-    const episodeRef = entryRefs(names);
-    for (const f of names)
-      if (!referenced.has(`episodes/${f}`))
-        problems.push(
-          `UNREFERENCED ${/^[0-9a-f]{64}\.json$/.test(f) ? `episodes/${f}` : `episodes/${episodeRef(f)}`}`,
-        );
+    // A content-addressed name is printed as itself; every other unreferenced name is foreign and
+    // follows, as a run of `episodes/#<n>` numbered among the foreign names only (#585).
+    const unreferenced = names.filter((f) => !referenced.has(`episodes/${f}`));
+    const isAddress = (f: string) => /^[0-9a-f]{64}\.json$/.test(f);
+    for (const f of unreferenced.filter(isAddress)) problems.push(`UNREFERENCED episodes/${f}`);
+    for (const ref of foreignRefs(unreferenced.filter((f) => !isAddress(f))))
+      problems.push(`UNREFERENCED episodes/${ref}`);
   } else if (lines.length === 0 && entries.includes("episodes")) {
     try {
       if (plain("episodes", "dir", "episodes/") && readdirSync(join(dir, "episodes")).length > 0)
