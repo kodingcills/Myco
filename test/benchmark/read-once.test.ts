@@ -275,4 +275,246 @@ describe("checkBenchmark refuses rows that are not plain data (#802, fail closed
       expect(r.errors).toContain("grade row 0: not plain data (snapshot refused)");
     });
   }
+
+  // #812 round 1, N1: a refused row is reported once, by the snapshot, and the schema never sees
+  // the `null` placeholder (no extra schema error on top).
+  it("a refused arm row gets exactly the snapshot error, no schema error for its placeholder", () => {
+    const r = checkBenchmark([{ ...plain, extra: () => null }], [plainGrade], OPTS);
+    expect(r.errors).toEqual([
+      "arm row 0: not plain data (snapshot refused)",
+      "grade row t1 has no arm row",
+      "myco-gate: expected 1 trials, found none",
+    ]);
+  });
+
+  it("a refused grade row gets exactly the snapshot error, no schema error for its placeholder", () => {
+    const r = checkBenchmark([plain], [{ ...plainGrade, extra: () => null }], OPTS);
+    expect(r.errors).toEqual([
+      "grade row 0: not plain data (snapshot refused)",
+      "t1: no grade row",
+    ]);
+  });
+
+  // #812 round 1, N5: an array is plain only with Array.prototype and index keys (plus `length`).
+  // JSON.parse never makes anything else; the copy keeps only the index elements, so these are
+  // refused rather than silently reshaped.
+  for (const [name, make] of [
+    ["an extra named property", () => Object.assign(["note"], { x: 1 })],
+    ["a null prototype", () => Object.setPrototypeOf(["note"], null) as string[]],
+    [
+      "an Array subclass prototype",
+      () => Object.setPrototypeOf(["note"], class extends Array {}.prototype),
+    ],
+    ["a symbol key", () => Object.assign(["note"], { [Symbol("x")]: 1 })],
+    [
+      "a Proxy that reports an index key at or past its length",
+      () => new Proxy(["note"], { ownKeys: () => ["0", "1", "length"] }),
+    ],
+  ] as const) {
+    it(`refuses an array field with ${name}`, () => {
+      const r = checkBenchmark([plain], [{ ...plainGrade, reasons: make() }], OPTS);
+      expect(r.errors).toEqual([
+        "grade row 0: not plain data (snapshot refused)",
+        "t1: no grade row",
+      ]);
+    });
+  }
+
+  it("a sparse array copies its holes as undefined, like a read of each index (not refused)", () => {
+    // biome-ignore lint/suspicious/noSparseArray: the hole is the case under test
+    const sparse = ["note", , "other"];
+    const r = checkBenchmark([plain], [{ ...plainGrade, reasons: sparse }], OPTS);
+    const dense = checkBenchmark(
+      [plain],
+      [{ ...plainGrade, reasons: ["note", undefined, "other"] }],
+      OPTS,
+    );
+    expect(r).toEqual(dense);
+    expect(r.errors.some((e) => e.includes("snapshot refused"))).toBe(false);
+  });
+});
+
+describe("checkBenchmark snapshot keeps the data's shape (#812 round 1)", () => {
+  const plain = arm(1);
+  const plainGrade = gradeOf(plain);
+  const A = JSON.stringify(plain);
+  const G = JSON.stringify(plainGrade);
+  /** A JSON object text with `member` appended as its last member. */
+  const withMember = (json: string, member: string) => `${json.slice(0, -1)},${member}}`;
+  const NO_ARM = ["grade row t1 has no arm row", "myco-gate: expected 1 trials, found none"];
+  const ARM_KEYS = [
+    "schema",
+    "taskSetVersion",
+    "arm",
+    "trialKey",
+    "taskId",
+    "faultClass",
+    "fixtureSha256",
+    "instructionSha256",
+    "plannerModelId",
+    "outputCeiling",
+    "claim",
+    "gate",
+    "accepted",
+    "persistedSha256",
+    "cause",
+    "cost",
+  ];
+  const GRADE_KEYS = [
+    "schema",
+    "trialKey",
+    "taskId",
+    "graderVersion",
+    "status",
+    "reasons",
+    "fixtureSha256",
+    "persistedSha256",
+    "target",
+    "targetSatisfied",
+    "mismatchCount",
+  ];
+  const missing = (what: string, keys: string[]) =>
+    keys.map((k) => `${what} row 0: $ missing required property "${k}"`);
+
+  // B1: each row comes from JSON.parse (the production input), which makes `__proto__` an OWN
+  // data property. Each expected list is exactly what origin/main's check.ts reports for the
+  // same input (checked by running these rows against it); the round-1 head accepted all four.
+  const cases: [string, string, string, string[]][] = [
+    [
+      "a valid arm row plus an own __proto__ holding a plumbing marker",
+      withMember(A, `"__proto__":{"plumbing":true}`),
+      G,
+      ['arm row 0: $ unexpected property "__proto__"', ...NO_ARM],
+    ],
+    [
+      "an arm row whose every field sits under an own __proto__",
+      `{"__proto__":${A}}`,
+      G,
+      [...missing("arm", ARM_KEYS), 'arm row 0: $ unexpected property "__proto__"', ...NO_ARM],
+    ],
+    [
+      "a grade row whose every field sits under an own __proto__",
+      A,
+      `{"__proto__":${G}}`,
+      [
+        ...missing("grade", GRADE_KEYS),
+        'grade row 0: $ unexpected property "__proto__"',
+        "t1: no grade row",
+      ],
+    ],
+    [
+      "an arm row whose gate record sits under an own __proto__",
+      A.replace(
+        `"gate":{"called":true,"verdict":"verified"}`,
+        `"gate":{"__proto__":{"called":true,"verdict":"verified"}}`,
+      ),
+      G,
+      ["arm row 0: $.gate value matches none of the anyOf branches", ...NO_ARM],
+    ],
+    [
+      "an arm row with an own constructor key",
+      withMember(A, `"constructor":{"plumbing":true}`),
+      G,
+      ['arm row 0: $ unexpected property "constructor"', ...NO_ARM],
+    ],
+    [
+      "an arm row with an own prototype key",
+      withMember(A, `"prototype":{"plumbing":true}`),
+      G,
+      ['arm row 0: $ unexpected property "prototype"', ...NO_ARM],
+    ],
+    [
+      "a grade row with an own constructor key",
+      A,
+      withMember(G, `"constructor":1`),
+      ['grade row 0: $ unexpected property "constructor"', "t1: no grade row"],
+    ],
+  ];
+  for (const [name, armJson, gradeJson, expected] of cases) {
+    for (const evidence of [false, true]) {
+      it(`refuses ${name} with main's exact errors (evidence: ${evidence})`, () => {
+        const r = checkBenchmark([JSON.parse(armJson)], [JSON.parse(gradeJson)], {
+          ...OPTS,
+          evidence,
+        });
+        expect(r.ok).toBe(false);
+        expect(r.errors).toEqual(expected);
+      });
+    }
+  }
+
+  it("an own __proto__ plumbing marker is still a plumbing row when the row is otherwise valid", () => {
+    // Own `plumbing` and own `__proto__` together: both the schema and the plumbing scan see own
+    // keys, exactly as they would on the input itself.
+    const row = JSON.parse(withMember(A, `"plumbing":true,"__proto__":{}`));
+    const r = checkBenchmark([row], [JSON.parse(G)], OPTS);
+    expect(r.errors).toContain(
+      "1 plumbing-check row(s) (t1): a plumbing check is never evidence and never cited as a number",
+    );
+  });
+
+  // N2: the cycle guard tracks the current path only; a shared, non-cyclic reference is data.
+  it("a nested object referenced twice (no cycle) is copied, not refused as a cycle", () => {
+    const shared = { a: 1 };
+    const r = checkBenchmark([{ ...plain, extra: [shared, shared] }], [plainGrade], OPTS);
+    const unshared = checkBenchmark(
+      [{ ...plain, extra: [{ a: 1 }, { a: 1 }] }],
+      [plainGrade],
+      OPTS,
+    );
+    expect(r).toEqual(unshared);
+    expect(r.errors).toEqual(['arm row 0: $ unexpected property "extra"', ...NO_ARM]);
+  });
+
+  // N3: `undefined` is copied as `undefined`; the schema decides as on main.
+  it("an own field set to undefined is copied as undefined: an optional-looking extra passes the schema as on main", () => {
+    const r = checkBenchmark([{ ...plain, extra: undefined }], [plainGrade], OPTS);
+    expect(r.errors).toEqual([]);
+    expect(r.ok).toBe(true);
+  });
+
+  it("a required field set to undefined is reported missing by the schema, as on main (not refused by the snapshot)", () => {
+    const r = checkBenchmark([{ ...plain, cause: undefined }], [plainGrade], OPTS);
+    expect(r.errors).toEqual(['arm row 0: $ missing required property "cause"', ...NO_ARM]);
+  });
+
+  // N4: the input container is read inside the guard: a refusal with a code, never a throw.
+  const throwingLength = () =>
+    new Proxy([] as unknown[], {
+      get(target, key, receiver) {
+        if (key === "length") throw new Error("boom");
+        return Reflect.get(target, key, receiver);
+      },
+    });
+  const revoked = () => {
+    const p = Proxy.revocable([] as unknown[], {});
+    p.revoke();
+    return p.proxy;
+  };
+  const notArray = () => ({ length: 1, 0: plain }) as unknown as unknown[];
+  for (const [name, make] of [
+    ["whose length read throws", throwingLength],
+    ["that is a revoked Proxy", revoked],
+    ["that is not an array (an array-like)", notArray],
+  ] as const) {
+    it(`an arm input ${name} is refused with a code, not thrown`, () => {
+      const r = checkBenchmark(make(), [plainGrade], OPTS);
+      expect(r.ok).toBe(false);
+      expect(r.errors).toEqual([
+        "arm rows: not plain data (snapshot refused)",
+        "arm ledger is empty",
+        "grade row t1 has no arm row",
+        "myco-gate: expected 1 trials, found none",
+      ]);
+    });
+    it(`a grade input ${name} is refused with a code, not thrown`, () => {
+      const r = checkBenchmark([plain], make(), OPTS);
+      expect(r.ok).toBe(false);
+      expect(r.errors).toEqual([
+        "grade rows: not plain data (snapshot refused)",
+        "grade ledger is empty",
+        "t1: no grade row",
+      ]);
+    });
+  }
 });

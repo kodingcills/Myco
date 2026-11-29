@@ -415,8 +415,7 @@ function plainCopy(value: unknown, ancestors: Set<object>): unknown {
         throw new NotPlainData("array prototype");
       for (const key of Reflect.ownKeys(value)) {
         if (typeof key !== "string") throw new NotPlainData("symbol key");
-        if (key !== "length" && !isIndexKey(key, length))
-          throw new NotPlainData("array named key");
+        if (key !== "length" && !isIndexKey(key, length)) throw new NotPlainData("array named key");
       }
       const out: unknown[] = [];
       for (let i = 0; i < length; i++) out.push(plainCopy(value[i], ancestors));
