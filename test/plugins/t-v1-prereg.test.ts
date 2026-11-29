@@ -578,7 +578,7 @@ describe("t-v1 analysis: a simulated row never counts (lead ruling 2026-11-29, i
       expect(src).not.toMatch(/\bprocess\b|import\.meta\.env|\bDeno\b|\bBun\b|globalThis/);
       // An extra argument is ignored.
       const extra = analyzeTV1 as unknown as (...a: unknown[]) => ReturnType<typeof analyzeTV1>;
-      const res = { ...forged(), preregSha256: SETTLED_HASH };
+      const res = { ...forged(), simulated: true, preregSha256: SETTLED_HASH };
       const r = extra(SETTLED, SETTLED_HASH, res, SETTLED_HASH, {
         allowSimulated: true,
         countSimulated: true,
