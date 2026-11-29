@@ -107,7 +107,8 @@ Rules:
   `harnessError` set. It is out of every rate's denominator, it is counted, and while any
   exists the false-`verified` bar reads `not-shown`, never `held`.
 - **Fake rows are never evidence.** Every row carries `simulated: true` and the summary carries
-  `evidence: false`, both as literal types. No evidence reader accepts the row schema.
+  `evidence: false`, both as literal types. No `src/` module outside the injection harness
+  names the row schema, so no evidence reader takes these rows.
 - The outcome checker imports nothing from `src/policy/` or `src/gate/`
   (`test/faults/injection/independence.test.ts`), so neither the policy engine nor the gate
   grades itself.

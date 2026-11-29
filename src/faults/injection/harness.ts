@@ -15,7 +15,8 @@
  *   the independent grader (`src/benchmark/grade`) and the independent outcome checker
  *     (`./outcome.ts`) on the bytes the harness took at stop
  *
- * Rows are plumbing. Every row is `simulated: true`; no evidence reader accepts the schema.
+ * Rows are plumbing. Every row is `simulated: true`, and no src module outside this directory
+ * names the row schema, so no evidence reader takes these rows.
  * A harness failure is a row with `harnessError` set and nothing else: never an agent outcome.
  */
 import { createHash } from "node:crypto";

@@ -57,6 +57,13 @@ describe("import independence (#901)", () => {
     expect(bad).toEqual([]);
   });
 
+  it("no src module outside the injection harness names the fake-trial schema (no reader takes it)", () => {
+    const named = tsFiles(join(ROOT, "src"))
+      .filter((f) => readFileSync(f, "utf8").includes("myco.injection.fake-trial/1"))
+      .map((f) => relative(ROOT, f));
+    expect(named).toEqual(["src/faults/injection/rows.ts"]);
+  });
+
   it("the gate reaches neither the injection-flag hook nor the injection harness", () => {
     const reached = new Set<string>();
     for (const f of tsFiles(src("gate"))) reach(f, reached);
