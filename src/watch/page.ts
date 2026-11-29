@@ -9,11 +9,15 @@
  *
  * Replay (spec #589 B2): the scrubber steps frame by frame or jumps decision to decision, and
  * shows the decisions pinned at or before the current frame, from the server's join only (it
- * never guesses a pin). When the join is invalid it shows the code and pins nothing.
+ * never guesses a pin). When the join is invalid it shows the code and pins nothing. Lines
+ * after the last capture (`unanchored`, no anchor covers them) are listed apart by call number
+ * only: never pinned, never a jump target, and their verdict is not shown.
  *
  * MOCK watermark (§2.6): every frame of a run is overlaid with a diagonal `MOCK` and the band
- * `MOCK · NOT EVIDENCE` unless the server marks the run `mock: false`. A missing or unreadable
- * mark keeps the watermark: it is on by default and only a verified real run turns it off.
+ * `MOCK · NOT EVIDENCE`. It comes off only when both marks say real: the state names the run in
+ * `realRuns`, and that run's `/timeline` has arrived and says `mock: false`. Neither mark alone
+ * is enough. With no timeline for the shown run (still loading, aborted, a non-2xx answer, or
+ * just after a run switch) the watermark stays on, whatever the state says.
  */
 
 export const PAGE_HTML = `<!doctype html>
@@ -46,7 +50,7 @@ export const PAGE_HTML = `<!doctype html>
       <button id="nextframe" type="button" title="next frame">frame ›</button>
       <button id="nextdec" type="button" title="next decision">decision »</button>
     </div>
-    <div id="replay" aria-live="polite"><p id="joininfo" class="meta"></p><p id="pinned"></p></div>
+    <div id="replay" aria-live="polite"><p id="joininfo" class="meta"></p><p id="pinned"></p><p id="unanchored" class="meta"></p></div>
   </section>
   <section id="timeline" aria-label="Gate timeline">
     <h2>Gate decisions</h2>
@@ -84,7 +88,7 @@ select{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-
 .wm.off,.wmband.off{display:none}
 .steps{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
 .steps button{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:4px;padding:2px 8px;cursor:pointer}
-#replay{margin-top:6px}#pinned{margin:4px 0 0}.pin{font-weight:600}.pin.verified{color:var(--ok)}.pin.refuted{color:var(--bad)}.pin.uncertain{color:var(--unk)}
+#replay{margin-top:6px}#pinned{margin:4px 0 0}#unanchored{margin:4px 0 0}.pin{font-weight:600}.pin.verified{color:var(--ok)}.pin.refuted{color:var(--bad)}.pin.uncertain{color:var(--unk)}
 #events{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px;max-height:70vh;overflow:auto}
 .ev{border:1px solid var(--line);border-left:4px solid var(--unk);border-radius:6px;padding:8px}
 .ev.verified{border-left-color:var(--ok)}.ev.refuted{border-left-color:var(--bad)}
@@ -145,23 +149,31 @@ export const PAGE_JS = `"use strict";
   }
   function currentTimeline() { return timeline && timeline.runId === selected ? timeline : null; }
   function renderWatermark() {
-    // On unless the state names the run in realRuns and the timeline (when loaded) agrees.
+    // On unless the state names the run in realRuns AND this run's timeline has arrived and
+    // says mock: false. No timeline (still loading, aborted, an error, just after a run
+    // switch) keeps it on.
     var t = currentTimeline();
     var realRuns = Array.isArray(state.realRuns) ? state.realRuns : [];
-    var real = selected !== null && realRuns.indexOf(selected) >= 0 && (t === null || t.mock === false);
+    var real = selected !== null && realRuns.indexOf(selected) >= 0 && t !== null && t.mock === false;
     $("wm").className = real ? "wm off" : "wm";
     $("wmband").className = real ? "wmband off" : "wmband";
   }
   function renderReplay() {
     var info = $("joininfo");
     var out = $("pinned");
+    var after = $("unanchored");
     while (out.firstChild) out.removeChild(out.firstChild);
+    after.textContent = "";
     var t = currentTimeline();
     if (t === null) { info.textContent = ""; return; }
     if (!t.joined) {
       info.textContent = "replay: frames and decisions not joined (" + t.code + "); nothing is pinned";
       return;
     }
+    // Lines after the last capture: no anchor covers them, so they are never pinned or judged here.
+    var loose = Array.isArray(t.unanchored) ? t.unanchored : [];
+    if (loose.length) after.textContent = "after the last frame, not anchored to any capture (not pinned, verdict not shown): " +
+      loose.map(function (d) { return "call " + d.call; }).join(", ");
     var upto = t.decisions.filter(function (d) { return d.frame === null || d.frame <= index; });
     var here = null;
     for (var i = 0; i < t.frames.length; i++) if (t.frames[i].frame === index) here = t.frames[i];

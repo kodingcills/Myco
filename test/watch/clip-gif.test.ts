@@ -1,19 +1,16 @@
 /**
- * Clip GIF encoder and the postable budget (spec #589 §2.7 encoder output, §2.9 budget, RS-15;
- * issue #666). Structure is checked by an independent reader (gif-decode.ts) and by Chromium.
+ * Clip GIF encoder (spec #589 §2.7 encoder output; issue #666) and the mock preview's refusals.
+ * Structure is checked by an independent reader (gif-decode.ts) and by Chromium. The postable
+ * budget (RS-15) is `clip-budget.test.ts`.
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import { type Browser, chromium } from "@playwright/test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PALETTE } from "../../src/watch/clip/band.ts";
 import { encodeGif, GifWriter, lzwEncode } from "../../src/watch/clip/gif.ts";
-import { CLIP_BUDGET, exportMockPreview } from "../../src/watch/clip/mock-preview.ts";
+import { exportMockPreview } from "../../src/watch/clip/mock-preview.ts";
 import { decodeGif } from "./gif-decode.ts";
-import { encodePng, tempDir } from "./helpers.ts";
-import { OWN, previewInput, RUN, recordedRun, TASK } from "./recorded-run.ts";
-import { manifestBytes, recordTrial } from "./timeline-fixture.ts";
+import { OWN, previewInput, recordedRun } from "./recorded-run.ts";
 
 function noise(n: number, seed: number): Uint8Array {
   const out = new Uint8Array(n);
@@ -114,79 +111,16 @@ describe("Chromium decodes the exported preview (independent decoder)", () => {
   }, 60_000);
 });
 
-describe("postable budget (§2.9, RS-15)", () => {
-  it("a caught false-done clip fits: GIF89a, loops, <= 5 MiB, <= 15 s, <= 150 frames, <= 10 fps, 720 px", async () => {
-    const rec = await recordedRun();
-    const preview = exportMockPreview(previewInput(rec, 0, 3));
-    if (!preview.ok) throw new Error(preview.code);
-    const gif = decodeGif(preview.gif);
-    expect(gif.loops).toBe(0);
-    expect(preview.gif.length).toBeLessThanOrEqual(5 * 1024 * 1024);
-    const total = gif.frames.reduce((s, f) => s + f.delayCs, 0);
-    expect(total).toBeLessThanOrEqual(1500);
-    expect(gif.frames.length).toBeLessThanOrEqual(150);
-    for (const f of gif.frames) expect(f.delayCs).toBeGreaterThanOrEqual(10);
-    expect(gif.frames.at(-1)?.delayCs).toBe(250);
-    expect(gif.width).toBe(720);
-  });
-
-  it("refuses over budget with CLIP_BUDGET, never a silent downscale", async () => {
-    const steps = [...Array.from({ length: 126 }, (_, i) => ({ frame: `f${i}` })), { call: OWN }];
-    const rec = await recordedRun(steps);
-    expect(exportMockPreview(previewInput(rec, 0, 125))).toEqual({
-      ok: false,
-      code: "CLIP_BUDGET",
-    });
-    const ok = exportMockPreview(previewInput(rec, 0, 124));
-    expect(ok.ok).toBe(true);
-    if (ok.ok) expect(ok.delaysCs.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(1500);
-    for (const width of [CLIP_BUDGET.maxWidth + 1, CLIP_BUDGET.minWidth - 1, 720.5])
-      expect(exportMockPreview({ ...previewInput(rec, 0, 1), width })).toEqual({
-        ok: false,
-        code: "CLIP_BUDGET",
-      });
-  }, 60_000);
-
-  it("refuses output over 5 MiB (CLIP_BUDGET): full-size noise frames", async () => {
-    const width = 960;
-    const height = 1080;
-    const noisy = (i: number) => {
-      const row = width * 3 + 1;
-      const raw = Buffer.alloc(row * height);
-      // xorshift32: noise the frame backstop accepts and LZW cannot compress.
-      let s = (0x9e3779b1 ^ (i * 7919)) >>> 0 || 1;
-      for (let y = 0; y < height; y += 1)
-        for (let x = 1; x < row; x += 1) {
-          s ^= s << 13;
-          s >>>= 0;
-          s ^= s >>> 17;
-          s ^= s << 5;
-          s >>>= 0;
-          raw[y * row + x] = s & 0xff;
-        }
-      return encodePng({ width, height, colorType: 2, raw, level: 1 });
-    };
-    const steps = [...Array.from({ length: 8 }, (_, i) => ({ frame: `n${i}` })), { call: OWN }];
-    const trial = await recordTrial({ taskId: TASK, runId: RUN }, steps, { encode: noisy });
-    const root = tempDir("myco-clip-noise-");
-    mkdirSync(join(root, RUN));
-    for (const [i, bytes] of trial.frames.entries())
-      writeFileSync(join(root, RUN, `f${i}.png`), bytes);
-    writeFileSync(join(root, RUN, "timeline.jsonl"), manifestBytes(trial.records));
-    const rec = { root, log: join(root, "log"), trial };
-    expect(exportMockPreview({ ...previewInput(rec, 0, 7), width: 960 })).toEqual({
-      ok: false,
-      code: "CLIP_BUDGET",
-    });
-  }, 120_000);
-
+describe("mock preview refusals", () => {
   it("refuses an invalid join (CLIP_TIMELINE), an out-of-range span (CLIP_FRAMES) and a bad frame", async () => {
     const rec = await recordedRun();
     const input = previewInput(rec, 0, 1);
-    expect(exportMockPreview({ ...input, join: { ok: false, code: "TL_LOG_PREFIX" } })).toEqual({
-      ok: false,
-      code: "CLIP_TIMELINE",
-    });
+    expect(exportMockPreview({ ...input, join: { joined: false, code: "TL_LOG_PREFIX" } })).toEqual(
+      {
+        ok: false,
+        code: "CLIP_TIMELINE",
+      },
+    );
     expect(exportMockPreview(previewInput(rec, 2, 9))).toEqual({ ok: false, code: "CLIP_FRAMES" });
     expect(exportMockPreview(previewInput(rec, 3, 2))).toEqual({ ok: false, code: "CLIP_FRAMES" });
     expect(exportMockPreview({ ...input, frame: () => null })).toEqual({

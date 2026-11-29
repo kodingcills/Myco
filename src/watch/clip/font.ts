@@ -69,6 +69,11 @@ const BITS: ReadonlyMap<string, readonly boolean[]> = new Map(
   ]),
 );
 
+/** One character's bitmap, or null when it is outside the glyph set. */
+export function glyphFor(ch: string): readonly boolean[] | null {
+  return BITS.get(ch) ?? null;
+}
+
 /** The glyph bitmaps of `text` (row-major, GLYPH_W x GLYPH_H each), or null if any is missing. */
 export function glyphsFor(text: string): (readonly boolean[])[] | null {
   const out: (readonly boolean[])[] = [];

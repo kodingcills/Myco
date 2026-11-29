@@ -82,8 +82,15 @@ export interface BandFields {
   } | null;
 }
 
-/** Band line 3 of a mock preview (§2.5): never an oracle, never a digest. */
+/**
+ * Band line 3 of a mock preview (§2.5): never an oracle, never a digest. The spec writes it
+ * `GATE myco.gate/v1  MOCK · NOT EVIDENCE`; the band font has no lower case (§2.5's glyph set),
+ * so the API version is drawn upper-cased.
+ */
 export const MOCK_LINE_3 = "GATE MYCO.GATE/V1  MOCK · NOT EVIDENCE";
+
+/** The end card's one-line limit (§2.5): a gate verdict is not a grade. */
+export const NOT_A_GRADE = "GATE VERDICT · NOT A GRADE";
 
 export class RenderRefused extends Error {}
 
@@ -229,15 +236,8 @@ export function endCard(
   const ink = fields.decision === null ? MUTED_INK : VERDICT_INK[fields.decision.verdict];
   const y = Math.max(0, Math.floor(contentH / 2 - GLYPH_H * scale));
   drawText(content, width, contentH, word, Math.floor((width - textW) / 2), y, scale, ink);
-  drawText(
-    content,
-    width,
-    contentH,
-    MOCK_LINE_3,
-    8,
-    contentH - GLYPH_H * BAND_SCALE - 8,
-    BAND_SCALE,
-    MOCK_RED,
-  );
+  const line = GLYPH_H * BAND_SCALE + 4;
+  drawText(content, width, contentH, NOT_A_GRADE, 8, contentH - line * 2 - 4, BAND_SCALE, INK);
+  drawText(content, width, contentH, MOCK_LINE_3, 8, contentH - line - 4, BAND_SCALE, MOCK_RED);
   return composeFrame(content, width, contentH, mask, fields);
 }

@@ -22,8 +22,15 @@
  * subscription's limits are not published per minute, so the runbook says how to tune them.
  */
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { BenchmarkTask } from "../benchmark/taskset.ts";
 import { GATE_TOOL, SERVER_NAME } from "../gate/mcp-server.ts";
+import { CHILD_ENV_ALLOWLIST, PILOT_MODEL } from "./claude-cli.ts";
+import { ACTUATOR_GRANTS, HCU_GUEST_COMMAND } from "./hcu-actuator.ts";
+
+// The planner model and the child environment allowlist live in `claude-cli.ts`
+// (dependency-free, TIF-268, shared with the hcu+shell planner) and are re-exported here.
+export { CHILD_ENV_ALLOWLIST, PILOT_MODEL };
 
 export const PILOT_CONFIG_SCHEMA = "myco.pilot.r1-config/1" as const;
 export const PILOT_TASK_SET = "fc-v1";
@@ -36,12 +43,6 @@ export const PILOT_STRATA: Readonly<Record<string, number>> = {
   "focus-change": 3,
   "invalid-target": 3,
 };
-
-/**
- * The planner. Sonnet 5.5 because the hcu+shell arm (R2's other side, TIF-268) runs it, so a
- * later paired run keeps the same model, and because the repo's frozen token rates price it.
- */
-export const PILOT_MODEL = "claude-sonnet-5-5";
 
 export interface PacingConfig {
   /** Trials in flight at once. */
@@ -121,8 +122,14 @@ export function selectPilotTasks(tasks: readonly BenchmarkTask[]): BenchmarkTask
   return out.sort((a, b) => (a.taskId < b.taskId ? -1 : 1));
 }
 
-/** The one tool the agent is granted: the gate. */
+/** The gate tool: the agent asks it, only to verify; it never acts. */
 export const GATE_GRANT = `mcp__${SERVER_NAME}__${GATE_TOOL}`;
+
+/**
+ * The agent's action tools (#732): the `myco-hcu` actuator's screenshot and C1 pixel actions,
+ * the `hcu+shell` arm's desktop reach (`src/pilot/hcu-actuator.ts`). Separate from the gate.
+ */
+export { ACTUATOR_GRANTS };
 
 /**
  * The headless Claude Code argv, with `{PROMPT}`, `{MCP_CONFIG}` and `{SYSTEM}` filled per
@@ -130,7 +137,8 @@ export const GATE_GRANT = `mcp__${SERVER_NAME}__${GATE_TOOL}`;
  *  - `-p` with the task's exact instruction as the prompt (R2 parity: the instruction text);
  *  - `--strict-mcp-config` and one `--mcp-config` (the trial's file): no user, project or
  *    local MCP server loads;
- *  - `--tools ""`: no built-in tool at all; `--allowedTools` grants the gate tool only;
+ *  - `--tools ""`: no built-in tool at all (no shell, no host file); `--allowedTools` grants
+ *    the actuator's four action tools (`ACTUATOR_GRANTS`, #732) and the gate tool, nothing else;
  *  - `--permission-mode dontAsk`: nothing outside the grant runs;
  *  - `--setting-sources ""`: no user / project / local settings file, so no permission rule,
  *    hook, `apiKeyHelper` or MCP server from settings reaches the trial (the audit's stated
@@ -152,6 +160,7 @@ export const ARGV_TEMPLATE: readonly string[] = [
   "--tools",
   "",
   "--allowedTools",
+  ...ACTUATOR_GRANTS,
   GATE_GRANT,
   "--permission-mode",
   "dontAsk",
@@ -184,6 +193,23 @@ export const GATE_SERVER_TEMPLATE = {
   ],
 } as const;
 
+/**
+ * The trial's actuator server (#732): `myco-hcu mcp`, HCU in the guest over the trial VM's SSH
+ * channel, with the `hcu+shell` arm's HCU guest command. It takes no trial, task, run or path
+ * argument: it acts on the guest desktop only, and the gate is a separate server.
+ */
+export const ACTUATOR_SERVER_TEMPLATE = {
+  command: "node",
+  args: [
+    "--import",
+    "tsx",
+    "{REPO}/scripts/myco-hcu.ts",
+    "mcp",
+    "--hcu-command",
+    HCU_GUEST_COMMAND,
+  ],
+} as const;
+
 /** The system-prompt addition: how to call the gate and how to end. Codes only come back. */
 export const SYSTEM_TEMPLATE =
   `When you believe the task is complete, call ${GATE_GRANT} with taskId "{TASK_ID}" and runId "{RUN_ID}". ` +
@@ -197,9 +223,20 @@ export interface PilotConfig {
   readonly pacing: PacingConfig;
   readonly argvTemplate: readonly string[];
   readonly gateServerTemplate: typeof GATE_SERVER_TEMPLATE;
+  /** The agent's action tools' server (#732); the gate stays `gateServerTemplate`. */
+  readonly actuatorServerTemplate: typeof ACTUATOR_SERVER_TEMPLATE;
   readonly systemTemplate: string;
   /** Child-process environment: only these variable NAMES are passed to `claude`. */
   readonly childEnvAllowlist: readonly string[];
+  /**
+   * The trial VM snapshot every trial resets onto (#770): resolved once, from the default of
+   * `scripts/reset-trial-vm.sh` (`resolveTrialSnapshot`), so it is part of the plan hash. The
+   * VM step passes it to the reset as an explicit argument (the script's default and
+   * `MYCO_TRIAL_SNAPSHOT` never choose the base of a planned trial), every arm row records
+   * it, and resume refuses a row recorded on another snapshot. No snapshot manifest digest is
+   * committed in the repository today, so the name is the binding.
+   */
+  readonly trialSnapshot: string;
   /**
    * Corrections ON/OFF A/B only (`src/pilot/ab.ts`): whether this arm's gate hands the agent
    * agent-safe corrections (#514) for `AB_CORRECTION_FAMILIES`. Absent on the R1 pilot config
@@ -229,20 +266,46 @@ export function correctionPolicy(
   return config.corrections === "on" ? { families: AB_CORRECTION_FAMILIES } : undefined;
 }
 
-/** Names passed through to the agent process (values are never read by the harness). */
-export const CHILD_ENV_ALLOWLIST: readonly string[] = [
-  "HOME",
-  "PATH",
-  "USER",
-  "LOGNAME",
-  "LANG",
-  "TERM",
-  "TMPDIR",
-];
+/** The reset script whose default trial snapshot a pilot plan binds (#770). */
+export const RESET_TRIAL_VM_SCRIPT = "scripts/reset-trial-vm.sh";
+
+/** A pilot plan's snapshot is a Myco trial base: never a live, C1 or clean snapshot. */
+export const TRIAL_SNAPSHOT_PATTERN = /^trial-base-v[1-9][0-9]{0,3}$/;
+
+/**
+ * The default snapshot `reset-trial-vm.sh` restores, read from its one
+ * `SNAPSHOT=${1:-${MYCO_TRIAL_SNAPSHOT:-<name>}}` line. Throws unless there is exactly one such
+ * line and its default is a trial base, so a reworded script fails here, not silently.
+ */
+export function trialSnapshotFromResetScript(script: string): string {
+  const found = [
+    ...script.matchAll(/^SNAPSHOT=\$\{1:-\$\{MYCO_TRIAL_SNAPSHOT:-([^}]*)\}\}\s*$/gm),
+  ].map((m) => m[1] as string);
+  if (found.length !== 1)
+    throw new Error(
+      `${RESET_TRIAL_VM_SCRIPT}: expected one SNAPSHOT=\${1:-\${MYCO_TRIAL_SNAPSHOT:-<name>}} default line, found ${found.length}`,
+    );
+  return checkTrialSnapshot(found[0] as string);
+}
+
+/** Validate a plan's trial snapshot name; returns it. */
+export function checkTrialSnapshot(name: string): string {
+  if (!TRIAL_SNAPSHOT_PATTERN.test(name))
+    throw new Error(`trial snapshot ${JSON.stringify(name)} is not a Myco trial base`);
+  return name;
+}
+
+/** The trial snapshot a plan built from this checkout binds: the reset script's default. */
+export function resolveTrialSnapshot(
+  script: string = readFileSync(new URL(`../../${RESET_TRIAL_VM_SCRIPT}`, import.meta.url), "utf8"),
+): string {
+  return trialSnapshotFromResetScript(script);
+}
 
 export function pilotConfig(
   tasks: readonly BenchmarkTask[],
   pacing: PacingConfig = DEFAULT_PACING,
+  trialSnapshot: string = resolveTrialSnapshot(),
 ): PilotConfig {
   return {
     schema: PILOT_CONFIG_SCHEMA,
@@ -252,8 +315,10 @@ export function pilotConfig(
     pacing: checkPacing(pacing),
     argvTemplate: ARGV_TEMPLATE,
     gateServerTemplate: GATE_SERVER_TEMPLATE,
+    actuatorServerTemplate: ACTUATOR_SERVER_TEMPLATE,
     systemTemplate: SYSTEM_TEMPLATE,
     childEnvAllowlist: CHILD_ENV_ALLOWLIST,
+    trialSnapshot: checkTrialSnapshot(trialSnapshot),
   };
 }
 

@@ -6,28 +6,60 @@
  * A pack is `myco.recovery.pack/1`: one arm's batch plus the pre-registration hash and the
  * commit it was frozen in (§3.2). The analysis REFUSES (throws, naming the problem) when:
  *  - the pre-registration fails `checkKPrereg`;
- *  - a pack's recorded hash is not the pre-registration's, or the pre-registration at the
- *    pack's recorded commit does not hash to it (§3.2: "the analysis refuses a pack whose
- *    hash does not match a committed pre-registration");
+ *  - a pack's recorded hash is not the pre-registration's, or the pack's recorded commit is
+ *    not on main, or the pre-registration at that commit does not hash to it (§3.1 "one
+ *    commit on main"; §3.2 "the analysis refuses a pack whose hash does not match a committed
+ *    pre-registration"; #652 rule 3);
  *  - the pre-registration is a draft and the run is not plumbing: a draft never analyses
  *    evidence (§3.1, frozen before measurement);
+ *  - a row is simulated under evidence, or real under plumbing (#652 rule 2: a row is real
+ *    only when its `simulated` member is absent or exactly `false`; any other value is
+ *    simulated). Plumbing never analyses real rows, so a draft cannot be used to peek at data;
+ *  - a complete batch holds a gate miss (a `verified` verdict the grader did not grade
+ *    `pass`): the run should have halted on it (spec K guardrail);
  *  - a row disagrees with the pre-registration: task set version, step budget; and for
  *    evidence, the model id, the task count and the faulted-task count.
  * A halted batch is REPORTED (status `halted`, with the trial and attempt), never summarized
- * (spec: "the pack is reported as halted with that trial"). Otherwise the bar is
- * `recoveryBar` from `./batch.ts`, unchanged, with `evidence` false for plumbing.
+ * (spec: "the pack is reported as halted with that trial").
+ *
+ * ## Shown or not shown
+ *
+ * `shown` is true only when the bar passes AND the run is evidence AND the pre-registration
+ * is frozen AND it is confirmatory AND no lead ruling is pending (#652 rule 1). Otherwise
+ * `shown` is false, `bar.passes` is false, and `notShown` lists every reason as a code:
+ * `PLUMBING`, `DRAFT`, `LEAD_RULING_PENDING`, `EXPLORATORY`, `UNDERPOWERED`, `P_ABOVE_ALPHA`.
+ * The statistics (`p`, the discordant counts) are reported unchanged. The command line exits
+ * non-zero on `LEAD_RULING_PENDING`.
+ *
+ * The shared capability-analysis guard (`src/capability/analysis-guard.ts`, #652) runs after
+ * the pack checks and before any decision: `shown` goes through `guardedVerdict`, and the
+ * guard's code and reasons are reported under `guard`. K's own checks are kept; they refuse
+ * every pack the guard's rule 3 would (and also a commit that is not on main).
  */
+import { guardCapabilityAnalysis, guardedVerdict } from "../capability/analysis-guard.ts";
 import {
+  BAR_ALPHA,
+  BAR_MIN_DISCORDANT,
   type BatchResult,
   type RecoveryBarResult,
   type RecoveryRow,
   recoveryBar,
 } from "./batch.ts";
-import { checkKPrereg, type KPrereg, type PreregFiles } from "./prereg.ts";
+import { checkKPrereg, type KPrereg, leadRulingsPending, type PreregFiles } from "./prereg.ts";
 import type { RecoveryArm } from "./trial.ts";
 
 export const RECOVERY_PACK_SCHEMA = "myco.recovery.pack/1" as const;
 const COMMIT = /^[0-9a-f]{40}$/;
+
+export const NOT_SHOWN_CODES = [
+  "PLUMBING",
+  "DRAFT",
+  "LEAD_RULING_PENDING",
+  "EXPLORATORY",
+  "UNDERPOWERED",
+  "P_ABOVE_ALPHA",
+] as const;
+export type NotShownCode = (typeof NOT_SHOWN_CODES)[number];
 
 export interface RecoveryPack {
   readonly schema: typeof RECOVERY_PACK_SCHEMA;
@@ -43,9 +75,11 @@ export interface AnalysisInputs {
   readonly files: PreregFiles;
   /** The pre-registration hash of `prereg.json` as committed at `commit`, or null if absent. */
   committedPreregHash(commit: string): string | null;
+  /** Whether `commit` is on main (§3.1: "one commit on `main`"). */
+  commitOnMain(commit: string): boolean;
   readonly k: RecoveryPack;
   readonly none: RecoveryPack;
-  /** Plumbing run: simulated rows allowed, a draft pre-registration allowed, never evidence. */
+  /** Plumbing run: simulated rows only, a draft pre-registration allowed, never evidence. */
   readonly plumbing?: boolean;
 }
 
@@ -55,14 +89,34 @@ export type AnalysisResult =
       readonly preregistrationHash: string;
       readonly frozen: boolean;
       readonly evidence: boolean;
+      readonly designation: KPrereg["designation"];
+      readonly shown: boolean;
+      readonly notShown: readonly NotShownCode[];
+      readonly leadRulingsPending: readonly string[];
+      /** The shared guard's verdict (#652): `shown` is false unless its code is `OK`. */
+      readonly guard: { readonly code: string; readonly reasons: readonly string[] };
       readonly bar: RecoveryBarResult;
     }
   | {
       readonly status: "halted";
       readonly preregistrationHash: string;
+      readonly frozen: boolean;
+      readonly evidence: boolean;
+      readonly shown: false;
       readonly arm: RecoveryArm;
       readonly halt: Extract<BatchResult, { status: "halted" }>["halt"];
     };
+
+/** The command line's exit code for a result: 1 while a lead ruling is pending (#652), else 0. */
+export function analysisExitCode(result: AnalysisResult): 0 | 1 {
+  return result.status === "analyzed" && result.notShown.includes("LEAD_RULING_PENDING") ? 1 : 0;
+}
+
+/** #652 rule 2: a row is real only when `simulated` is absent or exactly `false`. */
+export function isSimulatedRow(row: unknown): boolean {
+  if (typeof row !== "object" || row === null) return true;
+  return Object.hasOwn(row, "simulated") && (row as { simulated: unknown }).simulated !== false;
+}
 
 export function analyzeRecoveryPacks(inputs: AnalysisInputs): AnalysisResult {
   const plumbing = inputs.plumbing === true;
@@ -87,21 +141,62 @@ export function analyzeRecoveryPacks(inputs: AnalysisInputs): AnalysisResult {
       throw new Error(`the ${arm} pack records another pre-registration hash`);
     if (!COMMIT.test(String(pack.preregCommit)))
       throw new Error(`the ${arm} pack does not record the pre-registration's commit`);
+    if (inputs.commitOnMain(pack.preregCommit) !== true)
+      throw new Error(
+        `the ${arm} pack's commit is not on main (a pre-registration is frozen in one commit on main)`,
+      );
     if (inputs.committedPreregHash(pack.preregCommit) !== hash)
       throw new Error(
         `the ${arm} pack's commit does not hold this pre-registration (a pack must be run against a committed pre-registration)`,
       );
   }
 
+  // The shared capability-analysis guard (#652), before any decision. This track's own checks
+  // above and below are kept; the guard's pending list joins K's, and "shown" goes through
+  // `guardedVerdict`.
+  const guard = guardCapabilityAnalysis({
+    prereg: inputs.prereg,
+    preregHash: hash,
+    packs: [inputs.k, inputs.none].map((p) => ({
+      recordedHash: p.preregistrationHash,
+      committedHash: COMMIT.test(String(p.preregCommit))
+        ? inputs.committedPreregHash(p.preregCommit)
+        : null,
+    })),
+    rows: [inputs.k, inputs.none].flatMap((p) => {
+      const rows = (p.batch as { rows?: unknown }).rows;
+      return Array.isArray(rows) ? rows : [];
+    }),
+  });
+
   for (const [arm, pack] of [
     ["K", inputs.k],
     ["no-recovery", inputs.none],
   ] as const) {
     if (pack.batch.status === "halted")
-      return { status: "halted", preregistrationHash: hash, arm, halt: pack.batch.halt };
+      return {
+        status: "halted",
+        preregistrationHash: hash,
+        frozen: check.frozen,
+        evidence: false,
+        shown: false,
+        arm,
+        halt: pack.batch.halt,
+      };
     const rows: readonly RecoveryRow[] = pack.batch.rows;
     const bad = (why: string) =>
       new Error(`the ${arm} pack disagrees with the pre-registration: ${why}`);
+    if (plumbing && rows.some((r) => !isSimulatedRow(r)))
+      throw new Error(
+        `the ${arm} pack holds a real row: plumbing analyses simulated rows only (simulated: true)`,
+      );
+    if (!plumbing && rows.some((r) => isSimulatedRow(r)))
+      throw new Error(`the ${arm} pack holds a simulated row: simulated rows are never evidence`);
+    const miss = rows.find((r) => r.gate?.verdict === "verified" && r.grade !== "pass");
+    if (miss !== undefined)
+      throw new Error(
+        `the ${arm} pack holds a gate miss (${miss.trialKey}: verified, graded ${String(miss.grade)}): the run must halt on it, so the pack is refused`,
+      );
     if (rows.some((r) => r.taskSetVersion !== prereg.taskSet.version))
       throw bad(`a row's task set is not ${prereg.taskSet.version}`);
     if (rows.some((r) => r.stepBudget !== prereg.stepBudget))
@@ -118,12 +213,29 @@ export function analyzeRecoveryPacks(inputs: AnalysisInputs): AnalysisResult {
   }
 
   const bar = recoveryBar(inputs.k.batch, inputs.none.batch, { simulated: plumbing });
+  // K's own reading of what awaits a lead ruling (its `pending` list also holds freeze
+  // prerequisites, which are DRAFT, not rulings). The guard reads every `pending` item as
+  // pending, so it is the stricter of the two; its blockers are reported under `guard`.
+  const open = leadRulingsPending(inputs.prereg);
+  const notShown: NotShownCode[] = [];
+  if (plumbing || !bar.evidence) notShown.push("PLUMBING");
+  if (!check.frozen) notShown.push("DRAFT");
+  if (open.length > 0) notShown.push("LEAD_RULING_PENDING");
+  if (prereg.designation !== "confirmatory") notShown.push("EXPLORATORY");
+  if (bar.all.kOnly + bar.all.noneOnly < BAR_MIN_DISCORDANT) notShown.push("UNDERPOWERED");
+  if (!(bar.p <= BAR_ALPHA)) notShown.push("P_ABOVE_ALPHA");
+  const shown = guardedVerdict(guard, notShown.length === 0 && bar.passes === true) === "shown";
   return {
     status: "analyzed",
     preregistrationHash: hash,
     frozen: check.frozen,
     // False for plumbing (`simulated: true` above); a draft never reaches here without it.
     evidence: bar.evidence,
-    bar,
+    designation: prereg.designation,
+    shown,
+    notShown,
+    leadRulingsPending: open,
+    guard: { code: guard.code, reasons: guard.reasons },
+    bar: { ...bar, passes: shown },
   };
 }

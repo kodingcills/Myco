@@ -61,9 +61,40 @@ events, which must carry the run's task and the run's arm (an anchored run must 
 
 ```
 npx tsx scripts/proof.ts export RUN.json --out bundle.json [--forbid-file F] [--user-file U] [--identity-file I]
+npx tsx scripts/proof.ts export-pilot RUN_DIR --trial KEY --out bundle.json [--forbid-file F] [--user-file U] [--identity-file I]
 npx tsx scripts/proof.ts verify bundle.json [--evidence-dir D] [--episode E] [--expect-head H] [--expect-ledger-head H] [--user-file U] [--identity-file I]
 npx tsx scripts/proof.ts report bundle.json --out report.html [verify flags]
 ```
+
+**Where `--out` may go (#737).** `export` and `report` follow the same rules as
+`export-pilot` (`src/proof/safe-out.ts`). Every path, `--out` and each input, is resolved the
+way the kernel resolves it: one component at a time, each symlink followed when it is reached,
+so a `..` goes up from a symlinked directory's real target, never from the link's own directory.
+The containment check and the write each resolve `--out` this way, but the write re-resolves it
+without re-checking containment, so a path component changed by another process between the
+check and the rename is not detected (a concurrent local writer inside the output path is
+outside the harness trust model; narrowing it is a tracked follow-up). An `--out` with a `..` after a symlinked directory (where the kernel and a textual
+reading of the path disagree) is refused outright, wherever it points, and so is a `..` after a
+directory that does not exist, a path ending in `..`, and one that cannot be resolved (a symlink
+loop, a name under a file). First, `--out` may not lie inside an input directory, and may not
+itself be a symlink (even a dangling one, which a write would follow to create its target).
+Each input directory counts both as the kernel resolves it and as a textual reading of its path
+would reach it. The directory of an intermediate link in a chain of symlinks is not an input
+directory (the link itself is refused as `--out`, being a symlink). For `export`, the input
+directories are the directory of `RUN.json` (checked before anything is read) and the directory
+of every file `RUN.json` references (checked again before the write). For `report`, they are the
+directory of `bundle.json`, the `--evidence-dir` it re-checks and the directory of `--episode`,
+all checked before anything is read. An input file contributes two directories: the one it is
+named through and the one its real path lies in (every symlink followed, a symlink at the file
+itself included), so an `--out` at, or beside, the file a symlinked input points to is refused
+too. A hard link has no real path to find; the second rule covers it. Second, the output is written
+to a new temporary file in the real directory of the resolved `--out` and renamed onto it, so
+an existing `--out` that is a hard link to an input is replaced, never written through. So
+write bundles and reports to a directory of their own.
+
+| Out code | Refused when |
+|---|---|
+| `PROOF_OUT` | `export` or `report`: `--out` is inside an input directory, is a symlink, has a `..` after a symlinked or missing directory, or cannot be resolved (above) |
 
 Exit codes: 0 ok, 1 refused, 2 usage. `RUN.json` is a `ProofRunInput` (`src/proof/bundle.ts`)
 written by the harness, never by the agent. `RUN.json` may name `episodeFile`, the attempt's
@@ -76,6 +107,62 @@ closed. Register the guest's account name in `--user-file`. Neither file's conte
 printed. `--identity-file` lines (a full name, other names) and `--user-file` lines are also
 **identity strings** for the identity guard (below), with the host's account name, hostname
 and home directory.
+
+### From an R1 pilot run directory (#674)
+
+`export-pilot` (`src/proof/from-pilot.ts`, `pilotProofInput`) builds the `ProofRunInput` of one
+trial from what the R1 runner already leaves on disk, so no hand-written `RUN.json` is needed.
+`RUN_DIR` is the R1 pilot's `--out`, or one corrections A/B arm directory (the same runner writes
+both). It only reads; no runner file changes. It has no write path into the run either: an
+`--out` inside `RUN_DIR` or inside the directory of its external #518 anchor, or an `--out`
+that is itself a symlink, is refused before anything is read (`PROOF_PILOT_OUT`). Paths are
+resolved the way the kernel resolves them, with the same refusals as `export` and `report`
+(a `..` after a symlinked or missing directory, an unresolvable path; see "Where `--out` may
+go"). The bundle is written to a temporary file in the real directory of the resolved `--out`
+and renamed onto it, so an existing `--out` that is a hard link to a run file is replaced,
+never written through. The result goes through `exportProofBundle` like any `RUN.json`, so the
+allowlist, the identity guard and the self-verify all still apply.
+
+| Source (in `RUN_DIR`) | Becomes |
+|---|---|
+| `pilot-progress.jsonl` (read by the runner's own `loadLedger`) | `run.runId` and `run.taskId` from the trial's start line, `run.arm` from its end line's arm row, `run.simulated` from the header |
+| `SIMULATED` marker (any entry, even a dangling symlink) | `run.simulated: true`, whatever the header says (fail toward "never evidence") |
+| `trials/<KEY>/gate-tasks.json` | evidence `gate-tasks` (kind `gate-registry`, `application/json`) |
+| `trials/<KEY>/doc.csv` | evidence `persisted-doc` (kind `persisted-document`, `text/csv`); it must hash to the arm row's `persistedSha256`, and must be absent when that is null |
+| `attempts.jsonl` (#518), when present | the ledger, with its head taken from the **external** anchor (`anchorPathFor`, outside `RUN_DIR`) and checked by #518's own `verifyAnchor` |
+
+Evidence paths are relative to the trial directory, so
+`verify bundle.json --evidence-dir RUN_DIR/trials/KEY` re-checks the files. The R1 pilot alone
+writes no #518 ledger (only the A/B arm directories do), so its bundles carry no ledger anchor.
+
+**No verdict record (stated gap).** The runner records the gate's verdict on the arm row, but
+not the reason codes, evidence refs or oracle of its post-stop check. A verdict record needs the
+codes (`verified` requires `ORACLE_PASS`), and codes are never inferred. So a bundle from a
+pilot directory has no verdict record (`verdictCarried: false`) until the runner persists the
+gate result per trial. That change is in `src/pilot/runner.ts`, the critical path, and is left
+to its owner (#674).
+
+**`gate-tasks.json` is bound to nothing the runner recorded (stated gap).** `doc.csv` must match
+the arm row's `persistedSha256`, but the runner records no digest of the gate registry, so the
+`gate-tasks` evidence attests whatever bytes are on disk at export time: a registry replaced
+after the run exports without refusal. Binding it needs the runner to record its digest on the
+arm row (a `src/pilot/runner.ts` change, left to its owner).
+
+`export-pilot` refuses, with a code and a structural message (never a path, a key or a value):
+
+| Export code | Refused when |
+|---|---|
+| `PROOF_PILOT_TRIAL` | the trial key is not a closed id (it names a directory, so no separator and no `..` is ever joined), or it is not in the progress ledger exactly once |
+| `PROOF_PILOT_OUT` | `--out` is inside `RUN_DIR` or inside its external anchor directory, is a symlink, has a `..` after a symlinked or missing directory, or cannot be resolved (checked before anything is read) |
+| `PROOF_PILOT_PROGRESS` | no progress ledger, one that is a symlink, one that does not load, or one with no header (an empty file) |
+| `PROOF_PILOT_OPEN` | the trial has no end, or its end has no arm row (a crash closure) |
+| `PROOF_PILOT_MISMATCH` | the arm row names another trial or task |
+| `PROOF_PILOT_PLUMBING` | the run is a Windows-path plumbing check (#756): its header or arm row carries `plumbing`; a plumbing check is never evidence, so it never becomes a bundle |
+| `PROOF_PILOT_EVIDENCE` | `doc.csv` differs from the arm row's digest, is missing when recorded, or is present when none was recorded; an evidence file is not a regular file (a symlink, even a dangling one); `trials/` or `trials/KEY/` is a symlink; no evidence at all |
+| `PROOF_LEDGER_CHAIN` / `PROOF_LEDGER_ANCHOR` | #518's ledger is not a regular file (a symlink, even a dangling one, is not read as "no ledger"), fails its own check, has no external anchor or disagrees with it (a consistent rewrite that was not re-anchored); a trial whose fault class #518 cannot name has no end there, so its export is refused |
+
+Every bundle built from a pilot directory so far comes from a SIMULATED dry run (the tests).
+Simulated rows are never evidence.
 
 ## The verifier
 
@@ -330,8 +417,11 @@ passes the result of verifying the same bytes.
   records map onto these shapes, never the reverse. TO FILE: once `myco.episode/1` carries the
   handoff log (N, #528's `handoffs` field) and policy decisions (O), the bundle references them
   through the episode instead of restating them.
-- **Live runner wiring.** The live harness must write `RUN.json` as the trial runs. That needs
-  the VM, so it is out of this PR (TO FILE, a local single-owner task under the VM lock).
+- **Live runner wiring.** `export-pilot` (#674) reads `RUN.json`'s content from an R1 run
+  directory after the run, so the runner needs no Q-specific writer. What is still missing is
+  the gate result of each trial's post-stop check (reason codes, evidence refs, oracle), which
+  the runner does not persist; until it does, pilot bundles carry no verdict record (#674's
+  follow-up, for the critical path's owner).
 
 ## Proposed pre-registered measurement bar (for `docs/product/capability-spec.md`)
 

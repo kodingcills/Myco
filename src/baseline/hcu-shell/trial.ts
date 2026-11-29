@@ -39,10 +39,12 @@ import {
   type Claim,
   type DriverPrecondition,
   driverReady,
+  elapsedWholeMs,
   falseSuccess,
   isBaselineRow,
   judge,
   type Observation,
+  type StepLatency,
   sumUsage,
   type Transcript,
   type Usage,
@@ -53,6 +55,7 @@ import {
   OUTPUT_CEILING,
   type ShellObservation,
 } from "./decision.ts";
+import { createStallRun, HcuLostError } from "./hcu-loss.ts";
 import {
   boundOutput,
   checkResolvedAccesses,
@@ -115,6 +118,8 @@ export interface PreparedHcuShell {
    * Independent of the arm: the arm's shell never runs this and never sees the result.
    */
   capturePersisted(): Promise<PersistedDocument | null>;
+  /** The clock for #751's per-step latencies. Default `performance.now`. */
+  clock?: () => number;
 }
 
 export interface PersistedDocument {
@@ -215,16 +220,28 @@ export async function runHcuShellTrial(
   let integrity: ShellIntegrity = "clean";
   let observation: Observation = { kind: "unavailable" };
   let steps = 0;
+  const stallRun = createStallRun();
+  // #751, measurement only: each planner turn's model and action latency.
+  const clock = prepared.clock ?? (() => performance.now());
+  const stepLatency: StepLatency[] = [];
 
   if (driverReady(prepared.driver)) {
     try {
       const gui = await prepared.connectGui();
       while (steps < STEP_BUDGET) {
+        const screenshot = await gui.screenshot();
+        const askedAt = clock();
         const result = await planner.act({
           instruction,
-          screenshot: await gui.screenshot(),
+          screenshot,
           shellHistory: [...shellHistory],
         });
+        const turn: StepLatency = {
+          step: null,
+          modelLatencyMs: elapsedWholeMs(clock, askedAt),
+          actionLatencyMs: null,
+        };
+        stepLatency.push(turn);
         calls.push(...result.calls);
         const decision = result.decision;
         if (decision === undefined) {
@@ -236,6 +253,7 @@ export async function runHcuShellTrial(
           break;
         }
         steps++;
+        turn.step = steps;
         if (isShellDecision(decision)) {
           const check = checkShellRequest(decision, policy);
           if (!check.ok) {
@@ -253,9 +271,11 @@ export async function runHcuShellTrial(
             continue;
           }
           let ran: Awaited<ReturnType<GuestShell["run"]>>;
+          const ranAt = clock();
           try {
             ran = await prepared.shell.run(check.request);
           } catch {
+            turn.actionLatencyMs = elapsedWholeMs(clock, ranAt);
             // The guest could not say what the call touched. Fail closed.
             shellCalls.push({
               step: steps,
@@ -269,6 +289,7 @@ export async function runHcuShellTrial(
             deviations.push("shell-audit-incomplete");
             break;
           }
+          turn.actionLatencyMs = elapsedWholeMs(clock, ranAt);
           const accesses = Array.isArray(ran?.accesses) ? [...ran.accesses] : null;
           if (accesses === null || typeof ran.output !== "string") {
             shellCalls.push({
@@ -315,11 +336,14 @@ export async function runHcuShellTrial(
           action = pixelAction(decision);
         } catch {
           steps--;
+          turn.step = null;
           deviations.push("planner-invalid-action");
           break;
         }
         transcript.actions.push(action);
+        const sentAt = clock();
         const delivered = await gui.execute(action);
+        turn.actionLatencyMs = elapsedWholeMs(clock, sentAt);
         if (delivered.verified !== undefined)
           deviations.push(`hcu-action-${steps}-verified:${delivered.verified}`);
         transcript.deliveries?.push({
@@ -334,6 +358,12 @@ export async function runHcuShellTrial(
         }
         if (delivered.outcome === "delivered-stalled")
           deviations.push(`hcu-action-${steps}-stalled`);
+        // #743: a run of stalled deliveries means HCU was lost mid-trial. That is a harness
+        // failure (the runner re-runs the attempt in place), never this trial's outcome, so it
+        // throws past the judge: the partial run is never scored. Same rule as the gate arm's
+        // actuator (`./hcu-loss.ts`). A failed screenshot or connect already throws out of
+        // this loop, which is the same rule's other half.
+        if (stallRun.delivery(delivered.outcome)) throw new HcuLostError("stall-run");
         const key = actionSignature(action);
         if (unconfirmed.has(key)) deviations.push(`hcu-action-${steps}-resent-after-stall`);
         if (delivered.outcome === "delivered-stalled") unconfirmed.add(key);
@@ -404,6 +434,7 @@ export async function runHcuShellTrial(
     transcript,
     usage,
     ...sumUsage(usage),
+    stepLatency,
     steps,
     stepBudget: STEP_BUDGET,
     budgetExhausted: graded.reason === "step-budget",

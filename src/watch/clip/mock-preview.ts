@@ -8,8 +8,12 @@
  * verified run is exported by the evidence path (build PR B6, receipt-bound), never here.
  *
  * Inputs are already read-only: frames come from a `FrameSource` and pass the watch view's
- * redaction (`servableFrame`, so a PNG is rebuilt from its pixels and scanned) before they are
- * decoded; pins come from the replay join only. Pure; renders in memory and writes nothing.
+ * redaction (`servableFrame`: a PNG is rebuilt from its pixels and scanned; an SVG is served
+ * only when this process drew it) before they are decoded; pins come from the replay join only.
+ * The band shows exactly what the scrubber shows: a decision is drawn from the frame it is
+ * pinned to, and a line after the last capture (pinned to the last frame, which no later
+ * capture's `logAfter` closes) is never drawn (verdict #721, notes for B2). Pure; renders in
+ * memory and writes nothing.
  */
 import type { IdentityGuard } from "../../proof/identity.ts";
 import type { Frame } from "../frames.ts";
@@ -26,7 +30,8 @@ import {
   watermarkMask,
 } from "./band.ts";
 import { GifWriter } from "./gif.ts";
-import { decodeSanitizedPng } from "./png-decode.ts";
+import { decodeSanitizedPng, type Rgba } from "./png-decode.ts";
+import { rasterizeRenderedSvg } from "./svg-raster.ts";
 
 /** The closed clip codes (§1.1). A code used here is a member of exactly this enum. */
 export const CLIP_CODES = [
@@ -56,7 +61,11 @@ export const CLIP_CODES = [
 ] as const;
 export type ClipCode = (typeof CLIP_CODES)[number];
 
-/** The postable budget (§2.9). */
+/**
+ * The postable budget (§2.9): at most 125 span frames plus the end card (<= 150 frames), at
+ * least 10 cs a frame (<= 10 fps), at most 15 s in all with a 2.5 s end card, 720 px wide by
+ * default and 960 px at most, and at most 5 MiB of GIF.
+ */
 export const CLIP_BUDGET = {
   maxBytes: 5 * 1024 * 1024,
   maxSpanFrames: 125,
@@ -85,6 +94,11 @@ export interface MockPreviewInput {
   /** The identity guard ids are checked with (`guardWithHost`). */
   readonly guard: IdentityGuard;
   readonly width?: number;
+  /**
+   * True once the render must stop (the watch server's 30 s render cap, §2.8). Checked before
+   * every frame; a render that runs out refuses with CLIP_BUDGET and returns nothing.
+   */
+  readonly expired?: () => boolean;
 }
 
 export type MockPreview =
@@ -102,18 +116,33 @@ export type MockPreview =
 
 const refuse = (code: ClipCode): MockPreview => ({ ok: false, code });
 
-/** The latest decision pinned at or before frame `f`. */
+/** The latest decision pinned at or before frame `f`, among the anchored ones. */
 function decisionAt(decisions: readonly JoinedDecision[], f: number): JoinedDecision | null {
   let latest: JoinedDecision | null = null;
   for (const d of decisions) if (d.frame !== null && d.frame <= f) latest = d;
   return latest;
 }
 
-/** Render the mock preview, or refuse with a code. Total: never throws. */
-export function exportMockPreview(input: MockPreviewInput): MockPreview {
+/** One frame's pixels after the watch view's redaction, or null (CLIP_FRAME_REFUSED). */
+function decodeFrame(raw: Frame | null, needles: readonly string[]): Rgba | null {
+  if (raw === null) return null;
+  const served = servableFrame(raw, needles);
+  if (served === null) return null;
+  if (served.contentType === "image/png") return decodeSanitizedPng(served.bytes);
+  if (served.contentType === "image/svg+xml" && served.provenance === "rendered")
+    return rasterizeRenderedSvg(served.bytes);
+  return null;
+}
+
+/**
+ * The render, one output frame per step: each step decodes, composes and encodes one frame, so
+ * at most one source frame and one output frame are held, and the writer stops at the first
+ * frame over the byte cap. The generator's return value is the result.
+ */
+function* renderSteps(input: MockPreviewInput): Generator<void, MockPreview, void> {
   try {
     const { join, from, to } = input;
-    if (!join.ok) return refuse("CLIP_TIMELINE");
+    if (!join.joined) return refuse("CLIP_TIMELINE");
     // A decision before the first frame has no frame to stand on: refuse rather than guess.
     if (join.decisions.some((d) => d.frame === null)) return refuse("CLIP_TIMELINE");
     const total = join.frames.length;
@@ -129,15 +158,12 @@ export function exportMockPreview(input: MockPreviewInput): MockPreview {
       width > CLIP_BUDGET.maxWidth
     )
       return refuse("CLIP_BUDGET");
-    // Frames are decoded, composed and encoded one at a time: at most one source frame and one
-    // output frame are held, and the writer stops at the first frame over the byte cap.
-    const decode = (f: number) => {
-      const raw = input.frame(f);
-      if (raw === null || raw.provenance !== "file" || raw.contentType !== "image/png") return null;
-      const served = servableFrame(raw, input.needles);
-      return served === null ? null : decodeSanitizedPng(served.bytes);
-    };
-    const first = decode(from);
+    // Lines after the last capture are not anchored by any frame: never drawn (see header).
+    const lastFrame = join.frames.at(-1)?.frame ?? null;
+    const anchored = join.decisions.filter((d) => d.frame !== lastFrame);
+    const expired = input.expired ?? (() => false);
+    if (expired()) return refuse("CLIP_BUDGET");
+    const first = decodeFrame(input.frame(from), input.needles);
     if (first === null) return refuse("CLIP_FRAME_REFUSED");
     const contentH = Math.max(1, Math.round((width * first.height) / first.width));
     if (contentH > CLIP_BUDGET.maxContentHeight) return refuse("CLIP_BUDGET");
@@ -157,9 +183,13 @@ export function exportMockPreview(input: MockPreviewInput): MockPreview {
     const delaysCs: number[] = [];
     let last: BandFields | null = null;
     for (let f = from; f <= to; f += 1) {
-      const rgba = f === from ? first : decode(f);
+      if (f > from) {
+        yield;
+        if (expired()) return refuse("CLIP_BUDGET");
+      }
+      const rgba = f === from ? first : decodeFrame(input.frame(f), input.needles);
       if (rgba === null) return refuse("CLIP_FRAME_REFUSED");
-      const d = decisionAt(join.decisions, f);
+      const d = decisionAt(anchored, f);
       const fields: BandFields = {
         run,
         task,
@@ -180,6 +210,8 @@ export function exportMockPreview(input: MockPreviewInput): MockPreview {
       delaysCs.push(delay);
     }
     if (last === null) return refuse("CLIP_FRAMES");
+    yield;
+    if (expired()) return refuse("CLIP_BUDGET");
     const card = endCard(width, contentH, mask, last);
     if (!writer.add({ pixels: card, delayCs: CLIP_BUDGET.endCardCs })) return refuse("CLIP_BUDGET");
     delaysCs.push(CLIP_BUDGET.endCardCs);
@@ -188,5 +220,28 @@ export function exportMockPreview(input: MockPreviewInput): MockPreview {
   } catch {
     // A character outside the band font (RenderRefused) or any render failure: refuse.
     return refuse("CLIP_FRAME_REFUSED");
+  }
+}
+
+/** Render the mock preview in one go, or refuse with a code. Total: never throws. */
+export function exportMockPreview(input: MockPreviewInput): MockPreview {
+  const steps = renderSteps(input);
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
+/**
+ * The same render, yielding to the event loop between frames, so the watch server keeps
+ * answering (and refusing a second clip with 503) while one renders. Same bytes as
+ * `exportMockPreview` for the same input. Total: never rejects.
+ */
+export async function exportMockPreviewAsync(input: MockPreviewInput): Promise<MockPreview> {
+  const steps = renderSteps(input);
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+    await new Promise<void>((resolve) => setImmediate(resolve));
   }
 }

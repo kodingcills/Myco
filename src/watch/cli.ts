@@ -145,8 +145,10 @@ export function parseWatchArgs(argv: readonly string[]): ParsedWatchArgs {
     else if (single.has(flag)) throw new WatchUsageError(`${flag} given twice`);
     else single.set(flag, value);
   }
-  const runs = multi.get("--run") ?? [];
-  const tasks = multi.get("--task") ?? [];
+  // A run or task named twice is listed once (`--run a --run a` is one listed run, so a plain
+  // --decision-log is still that run's own log).
+  const runs = [...new Set(multi.get("--run") ?? [])];
+  const tasks = [...new Set(multi.get("--task") ?? [])];
   for (const id of [...runs, ...tasks])
     if (!isSafeId(id)) throw new WatchUsageError(`not a safe id: ${JSON.stringify(id)}`);
   const portText = single.get("--port") ?? String(DEFAULT_PORT);

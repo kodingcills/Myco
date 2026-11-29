@@ -21,8 +21,10 @@
 import { closeSync, constants, openSync, writeSync } from "node:fs";
 import type { Writable } from "node:stream";
 import { isSafeId } from "../../gate/api.ts";
+import { ProofExportError } from "../../proof/bundle.ts";
 import { guardWithHost, readIdentityLines } from "../../proof/identity.ts";
-import { directoryFrameSource, readRegular } from "../frames.ts";
+import { assertOutOutside, fileRoots, refuseSymlinkOut, resolveOut } from "../../proof/safe-out.ts";
+import { directoryFrameSource, isAbsent, readRegular } from "../frames.ts";
 import { MOCK_BAND } from "../run-trust.ts";
 import { hostNeedles } from "../sanitize-frame.ts";
 import { joinTimeline, readManifest } from "../timeline.ts";
@@ -112,9 +114,37 @@ function writeExclusive(path: string, bytes: Buffer): boolean {
   }
 }
 
+/**
+ * The one target `--out` resolves to (`resolveOut`, #776), or null when it is refused: it does
+ * not resolve to one target, it is a symlink (dangling or not), or it lies inside any input
+ * directory (each in its kernel and textual forms). Existing files are refused later, by the
+ * exclusive create.
+ */
+function checkOut(out: string, roots: readonly string[]): string | null {
+  try {
+    assertOutOutside(out, roots);
+    const target = resolveOut(out);
+    refuseSymlinkOut(target, "PROOF_OUT");
+    return target;
+  } catch (error) {
+    if (error instanceof ProofExportError) return null;
+    throw error;
+  }
+}
+
 function refuse(io: { stdout: Writable; stderr: Writable }, json: boolean, code: ClipCode): number {
   if (json) io.stdout.write(`${JSON.stringify({ ok: false, code })}\n`);
   else io.stderr.write(`myco clip: refused: ${code}\n`);
+  return EXIT_REFUSED;
+}
+
+/** `--out` refused: structural text only, never the path. Nothing was written. */
+function refuseOut(io: { stdout: Writable; stderr: Writable }, json: boolean): number {
+  if (json) io.stdout.write(`${JSON.stringify({ ok: false, out: "refused" })}\n`);
+  else
+    io.stderr.write(
+      "myco clip: refused: --out exists, is a symlink, is inside an input directory or cannot be resolved (nothing written)\n",
+    );
   return EXIT_REFUSED;
 }
 
@@ -143,25 +173,38 @@ function runExport(argv: readonly string[], io: { stdout: Writable; stderr: Writ
   const sealed = values.get("--sealed-capture");
   if ((framesDir === undefined) === (sealed === undefined))
     throw new UsageError("give --frames or --sealed-capture (exactly one)");
+  const frameRoot = (framesDir ?? sealed) as string;
+  const identityFiles = [values.get("--identity-file"), values.get("--user-file")].filter(
+    (p): p is string => p !== undefined,
+  );
+  // `--out` is checked before anything is read, as proof `--out` is (#776): it must resolve to
+  // one target, not be a symlink (dangling or not), and lie outside every input directory.
+  const target = checkOut(out, [
+    frameRoot,
+    ...fileRoots(logPath),
+    ...identityFiles.flatMap((p) => fileRoots(p)),
+  ]);
+  if (target === null) return refuseOut(io, json);
   const source = directoryFrameSource(
-    (framesDir ?? sealed) as string,
+    frameRoot,
     framesDir !== undefined ? "per-run" : "sealed",
     new Set([runId]),
   );
   const manifestPath = source.timelineFile?.(runId) ?? null;
+  // As the watch view reads a run's own log: a missing log is an empty one; anything at the path
+  // that is not a readable regular file (a symlink, a FIFO, a directory) is never read as empty.
+  const log = readRegular(logPath);
+  if (log === null && !isAbsent(logPath)) return refuse(io, json, "CLIP_TIMELINE");
   const join = joinTimeline({
     binding: { taskId, runId },
     listedRuns: new Set([runId]),
     manifest: manifestPath === null ? { kind: "absent" } : readManifest(manifestPath),
     frameCount: source.count(runId),
     frameBytes: (index) => source.read(runId, index)?.bytes ?? null,
-    log: readRegular(logPath) ?? Buffer.alloc(0),
+    log: log ?? Buffer.alloc(0),
   });
   const guard = guardWithHost({
-    names: [
-      ...readIdentityLines(values.get("--identity-file")),
-      ...readIdentityLines(values.get("--user-file")),
-    ],
+    names: identityFiles.flatMap((p) => readIdentityLines(p)),
     homes: [],
   });
   const preview = exportMockPreview({
@@ -176,10 +219,7 @@ function runExport(argv: readonly string[], io: { stdout: Writable; stderr: Writ
     ...(widthText === undefined ? {} : { width: Number(widthText) }),
   });
   if (!preview.ok) return refuse(io, json, preview.code);
-  if (!writeExclusive(out, preview.gif)) {
-    io.stderr.write("myco clip: refused: --out exists or cannot be created (nothing written)\n");
-    return EXIT_REFUSED;
-  }
+  if (!writeExclusive(target, preview.gif)) return refuseOut(io, json);
   const summary = {
     schema: "myco.clip-export/1",
     ok: true,
