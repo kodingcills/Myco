@@ -835,7 +835,12 @@ describe("headless Claude Code transport (fake spawn)", () => {
   });
 
   it("#804 B2: every table entry folds to its Latin letter, and a phrase spelled with it gets its class", () => {
-    for (const [code, latin] of LOOKALIKE_LETTERS) {
+    // Driven by the pinned source lines, not by the table, so a dropped entry fails here too.
+    const expected = [...SOURCE_LINES].map(
+      ([code, letter]) => [code, RENDERED_AS_I.has(code) ? "I" : letter] as const,
+    );
+    expect(expected).toHaveLength(66);
+    for (const [code, latin] of expected) {
       const hex = code.toString(16);
       const c = String.fromCodePoint(code);
       expect([hex, vocabularyForms(c)]).toEqual([hex, [latin, latin]]);
