@@ -187,6 +187,33 @@ describe("#609 item 2: hyphens and apostrophes split the words of a full name", 
     }
   });
 
+  it("round 2, N3: every part of a THREE-part word is held on all four, any separator mix", () => {
+    const C = ["Qzx", "marc"].join("");
+    for (const [i, [s1, s2]] of [
+      ["-", "-"],
+      ["'", "-"],
+      ["–", "’"],
+    ].entries()) {
+      const name = `${A}${s1}${B}${s2}${C} ${LAST}`;
+      for (const v of [`${A.toLowerCase()}_t`, `${B}2`, `xx${C.toLowerCase()}`])
+        expect(surfaces(v, { lines: [name] }), `mix ${i}`).toEqual(ALL);
+    }
+  });
+
+  it("round 2, N5: the other apostrophe-like characters split too, on all four", () => {
+    // Grave and acute accents, prime, reversed quote, and the modifier letters and script marks
+    // used as apostrophes: U+0060 U+00B4 U+2032 U+201B U+02BB U+02B9 U+02BE U+02BF U+A78C
+    // U+055A U+05F3. Written as code points so a dropped one is a visible diff here.
+    const more = [0x60, 0xb4, 0x2032, 0x201b, 0x2bb, 0x2b9, 0x2be, 0x2bf, 0xa78c, 0x55a, 0x5f3];
+    for (const cp of more) {
+      const name = `${A}${String.fromCodePoint(cp)}${B} ${LAST}`;
+      for (const v of [`${A.toLowerCase()}_t`, `xx${B.toLowerCase()}`])
+        expect(surfaces(v, { lines: [name] }), `U+${cp.toString(16)}`).toEqual(ALL);
+      // The joined whole stays a needle (the modifier letters are letters the fold keeps).
+      expect(surfaces(`${A}${B}7`, { lines: [name] }), `U+${cp.toString(16)}`).toEqual(ALL);
+    }
+  });
+
   it("the joined whole is still held, and a 2-character part is not looked for alone", () => {
     const name = `${A}-${B} ${LAST}`;
     expect(surfaces(`${A}${B}${LAST}`, { lines: [name] })).toEqual(ALL);
@@ -343,20 +370,46 @@ describe("#609 item 3: one GENERIC_ACCOUNTS, in src/export-guard", () => {
       expect(readFileSync(join(root, f), "utf8").includes('"codespace"'), f).toBe(false);
   });
 
+  /**
+   * Every bracketed list of string literals (a `new Set([...])`, a plain array, any quote style)
+   * that holds 3 or more of the shared names is a generic-account list (round 2, N2: the
+   * round-1 test saw only a `new Set` holding `codespace`).
+   */
+  function accountLists(text: string): string[][] {
+    const out: string[][] = [];
+    for (const m of text.matchAll(/\[([^[\]]*)\]/g)) {
+      const names = [...(m[1] ?? "").matchAll(/(["'`])([^"'`\n]*)\1/g)].map((n) => n[2] ?? "");
+      if (names.filter((n) => GENERIC_ACCOUNTS.has(n)).length >= 3) out.push(names.sort());
+    }
+    return out;
+  }
+
+  it("the parity detector finds a drifted copy in any shape (self-test)", () => {
+    const without = sorted.filter((n) => n !== "codespace");
+    for (const drifted of [
+      `const A = new Set([${without.map((n) => `"${n}"`).join(", ")}, "guest"]);`,
+      `const B = [${sorted.map((n) => `'${n}'`).join(", ")}, "extra"] as const;`,
+      `const C: readonly string[] = [\n  "root",\n  "runner",\n  "admin",\n];`,
+    ]) {
+      const lists = accountLists(drifted);
+      expect(lists.length).toBe(1);
+      expect(lists[0]).not.toEqual(sorted);
+    }
+    // An unrelated list naming one of them (a home path root) is not a generic-account list.
+    expect(accountLists(`["home", "Users", "root", "tmp"]`)).toEqual([]);
+  });
+
   it("parity: any other generic-account list in src holds exactly the shared names", () => {
     // TIF-98's leak guard (#816, `src/leak-guard/detect.ts`) keeps #560's list of its own; any
     // such copy must not drift from the shared one.
-    const lists = new Map<string, string[]>();
+    const lists = new Map<string, string[][]>();
     for (const f of readdirSync(join(root, "src"), { recursive: true, encoding: "utf8" })) {
       if (!f.endsWith(".ts")) continue;
-      const text = readFileSync(join(root, "src", f), "utf8");
-      for (const m of text.matchAll(/new Set(?:<[^>]*>)?\(\[([^\]]*)\]\)/g)) {
-        const names = [...(m[1] ?? "").matchAll(/"([^"]*)"/g)].map((n) => n[1] ?? "");
-        if (names.includes("codespace")) lists.set(f, names.sort());
-      }
+      const found = accountLists(readFileSync(join(root, "src", f), "utf8"));
+      if (found.length > 0) lists.set(f, found);
     }
     expect([...lists.keys()]).toContain(join("export-guard", "identity-words.ts"));
-    for (const [f, names] of lists) expect(names, f).toEqual(sorted);
+    for (const [f, found] of lists) for (const names of found) expect(names, f).toEqual(sorted);
   });
 });
 

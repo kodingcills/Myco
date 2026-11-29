@@ -21,7 +21,7 @@
  *
  * WORDS (#609 item 2). A string with whitespace in it is a full name: each whitespace-separated
  * word is looked for, AND each part of a word split on hyphens (any `\p{Pd}` dash) and
- * apostrophes (`'`, `‘`, `’`, `ʼ`, `＇`), so with `Jean-Luc X` configured, `jean_t` and `luc_t`
+ * apostrophes (`'`, `‘`, `’`, `ʼ`, `＇` and the others in `NAME_APOSTROPHES`), so with `Jean-Luc X` configured, `jean_t` and `luc_t`
  * match, and with `O'Brien X`, `brien_t`. The whole word stays a needle beside its parts, so a
  * word whose parts are each under 3 characters (`Al-Li X`: `alli`) is still looked for, as before
  * #609: the split only adds needles. So does the word with its separators removed, which differs
@@ -70,8 +70,18 @@ export const GENERIC_ACCOUNTS: ReadonlySet<string> = new Set([
   "codespace",
 ]);
 
-/** Part separators inside a word of a full name: any dash, apostrophes (#609 item 2). */
-const NAME_PART_SEPARATORS = /[\p{Pd}'‘’ʼ＇]+/u;
+/**
+ * Apostrophe-like characters that split a word of a full name (#609 item 2; round 2, N5): the
+ * ASCII and typographic apostrophes and quotes, the fullwidth one, the grave and acute accents,
+ * the prime, and the modifier letters and script marks used as apostrophes or glottal stops
+ * (`ʼ` U+02BC, `ʻ` U+02BB, `ʹ` U+02B9, `ʾ` U+02BE, `ʿ` U+02BF, `ꞌ` U+A78C, Armenian `՚`, Hebrew
+ * geresh `׳`). The modifier letters are letters the fold keeps, hence the separators-removed
+ * needle beside the whole word.
+ */
+export const NAME_APOSTROPHES = "'‘’‛ʼ＇`´′ʻʹʾʿꞌ՚׳";
+
+/** Part separators inside a word of a full name: any dash, the apostrophes above (#609 item 2). */
+const NAME_PART_SEPARATORS = new RegExp(`[\\p{Pd}${NAME_APOSTROPHES}]+`, "u");
 
 /** Full Unicode case folding by round trip (see the module comment). */
 export function caseFold(text: string): string {
