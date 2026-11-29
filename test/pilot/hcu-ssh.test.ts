@@ -9,11 +9,14 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
+import { connectHcuGui } from "../../src/baseline/hcu-shell/hcu-gui.ts";
 import { DEFAULT_HCU_GUEST_COMMAND } from "../../src/baseline/hcu-shell-live/live-vm.ts";
 import { isHcuAttachCommand } from "../../src/integrity/surface.ts";
 import { ACTUATOR_SERVER_TEMPLATE } from "../../src/pilot/config.ts";
 import { HCU_GUEST_COMMAND, HCU_SESSION_SOCKET } from "../../src/pilot/hcu-actuator.ts";
 import {
+  confirmHcuDesktop,
+  HCU_FINAL_CHECK_LOG,
   HCU_PROBE_LOG,
   HCU_PROBE_TIMEOUT_MS,
   HCU_SSH_HOST,
@@ -24,7 +27,7 @@ import {
   openHcuSession,
   probeHcuDesktop,
 } from "../../src/pilot/hcu-ssh.ts";
-import { realHcuProbe } from "../../src/pilot/vm-capture.ts";
+import { realHcuConfirm, realHcuProbe } from "../../src/pilot/vm-capture.ts";
 import { fakeHcuSession, HCU_COLD_TEXT } from "./fake-hcu.ts";
 import { ROOT } from "./helpers.ts";
 
@@ -118,6 +121,66 @@ describe("the attach form (VM-owner finding on #733, lead ruling 14:00Z)", () =>
     ]);
     s.close();
     expect(kills).toEqual([1]);
+  });
+
+  describe("#743 round 3: onEnd reports the session's OWN end, never the caller's close", () => {
+    function child() {
+      const c = new EventEmitter() as ChildProcess & EventEmitter;
+      const stdout = new PassThrough();
+      Object.assign(c, { stdin: new PassThrough(), stdout, kill: () => true });
+      return { c, stdout, spawn: (() => c) as HcuSpawn };
+    }
+    const ends = (s: ReturnType<typeof openHcuSession>) => {
+      const seen: number[] = [];
+      s.onEnd(() => seen.push(1));
+      return seen;
+    };
+
+    for (const [name, end] of [
+      ["the ssh child exits", (k: ReturnType<typeof child>) => k.c.emit("exit", 255, null)],
+      ["the ssh child errors", (k: ReturnType<typeof child>) => k.c.emit("error", new Error("x"))],
+      ["its stdout closes", (k: ReturnType<typeof child>) => k.stdout.destroy()],
+    ] as const)
+      it(`${name}: onEnd fires once, and the pending HCU request fails`, async () => {
+        const k = child();
+        const s = openHcuSession(k.spawn, HCU_GUEST_COMMAND, "/h");
+        const seen = ends(s);
+        const pending = s.mcp.request("initialize", {}).then(
+          () => "resolved",
+          () => "rejected",
+        );
+        end(k);
+        // One tick (a destroyed stream closes asynchronously), and before any other event.
+        await new Promise((r) => setImmediate(r));
+        expect(seen).toEqual([1]);
+        k.c.emit("exit", 255, null);
+        expect(seen).toEqual([1]);
+        // Bounded, so a request that never fails is an assertion failure, not a hang.
+        const bound = new Promise((r) => setTimeout(() => r("pending"), 1000));
+        expect(await Promise.race([pending, bound])).toBe("rejected");
+        // A listener added after the end is told at once.
+        expect(ends(s)).toEqual([1]);
+      });
+
+    it("its stdout ending (the attach client exited) fires onEnd", async () => {
+      const k = child();
+      const s = openHcuSession(k.spawn, HCU_GUEST_COMMAND, "/h");
+      const seen = ends(s);
+      k.stdout.end();
+      k.stdout.resume();
+      await new Promise((r) => setImmediate(r));
+      expect(seen).toEqual([1]);
+    });
+
+    it("the caller's own close() is not an end: no listener fires, before or after the child exits", () => {
+      const k = child();
+      const s = openHcuSession(k.spawn, HCU_GUEST_COMMAND, "/h");
+      const seen = ends(s);
+      s.close();
+      k.c.emit("exit", null, "SIGTERM");
+      expect(seen).toEqual([]);
+      expect(ends(s)).toEqual([]);
+    });
   });
 });
 
@@ -361,5 +424,104 @@ describe("the real backend's probe (realHcuProbe), end to end through a fake ssh
     const src = readFileSync(join(ROOT, "src/pilot/vm-capture.ts"), "utf8");
     const backend = src.slice(src.indexOf("export function realVmBackend("));
     expect(backend).toMatch(/probeHcu: \(log\) => realHcuProbe\(spawn, homedir\(\), log\),/);
+  });
+
+  it("#743 round 2: realVmBackend wires confirmHcu to realHcuConfirm with the harness log, and no other knob", () => {
+    const src = readFileSync(join(ROOT, "src/pilot/vm-capture.ts"), "utf8");
+    const backend = src.slice(src.indexOf("export function realVmBackend("));
+    expect(backend).toMatch(/confirmHcu: \(log\) => realHcuConfirm\(spawn, homedir\(\), log\),/);
+  });
+});
+
+describe("#743 round 2, B1: the post-agent HCU check (confirmHcuDesktop): ONE screenshot, no warm-up", () => {
+  it("resolves on one successful screenshot, logs a code, and closes the session", async () => {
+    const hcu = fakeHcuSession("ok");
+    const lines: string[] = [];
+    await expect(confirmHcuDesktop(hcu.open, 500, (l) => lines.push(l))).resolves.toBeUndefined();
+    expect(hcu.log).toEqual(["hcu-open", "hcu-screenshot", "hcu-close"]);
+    expect(lines).toEqual([HCU_FINAL_CHECK_LOG.ok]);
+  });
+
+  for (const mode of ["unreachable", "no-screenshot", "no-image", "no-gui", "hang"] as const)
+    it(`rejects promptly with a code and no HCU text (${mode}); the session is closed`, async () => {
+      const hcu = fakeHcuSession(mode);
+      const lines: string[] = [];
+      const message = await settledPromptly(confirmHcuDesktop(hcu.open, 100, (l) => lines.push(l)));
+      expect(message).toBe("hcu-lost");
+      expect(lines).toEqual([HCU_FINAL_CHECK_LOG.failed]);
+      expect(lines.join("\n")).not.toMatch(/secret|myco-win11|no_interactive_desktop/);
+      expect(hcu.closed()).toBe(mode === "unreachable" ? 0 : 1);
+    });
+
+  it("allows NO warm-up: a guest whose first screenshot fails is lost (one screenshot, not three)", async () => {
+    const hcu = fakeHcuSession("cold-2");
+    await expect(confirmHcuDesktop(hcu.open, 500)).rejects.toThrow("hcu-lost");
+    expect(hcu.log.filter((e) => e === "hcu-screenshot")).toEqual(["hcu-screenshot"]);
+  });
+
+  it("realHcuConfirm runs the actuator's own ssh command line and resolves on one screenshot", async () => {
+    const ssh = fakeSshHcu("ok");
+    const lines: string[] = [];
+    await expect(
+      realHcuConfirm(ssh.spawn, "/home/op", (l) => lines.push(l), 2000),
+    ).resolves.toBeUndefined();
+    expect(ssh.calls).toEqual([
+      { command: "ssh", args: hcuSshArgs(HCU_GUEST_COMMAND, "/home/op") },
+    ]);
+    expect(lines).toEqual([HCU_FINAL_CHECK_LOG.ok]);
+    expect(ssh.killed()).toBe(1);
+  });
+
+  it("realHcuConfirm rejects on the first failed screenshot (no retry)", async () => {
+    const ssh = fakeSshHcu("error");
+    await expect(realHcuConfirm(ssh.spawn, "/home/op", () => {}, 2000)).rejects.toThrow("hcu-lost");
+    expect(ssh.calls).toHaveLength(1);
+    expect(ssh.killed()).toBe(1);
+  });
+});
+
+describe("#743 round 2, B2: an ssh that fails at spawn closes the session instead of crashing", () => {
+  /** A fake `ssh` that, like Node on ENOENT, emits `error` on the child after spawn returns. */
+  function failingSpawn(code: string) {
+    const kills: number[] = [];
+    const spawn: HcuSpawn = () => {
+      const child = new EventEmitter() as ChildProcess & EventEmitter;
+      Object.assign(child, {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        kill: () => {
+          kills.push(1);
+          return true;
+        },
+      });
+      process.nextTick(() =>
+        child.emit("error", Object.assign(new Error(`spawn ssh ${code}`), { code })),
+      );
+      return child;
+    };
+    return { spawn, kills };
+  }
+
+  for (const code of ["ENOENT", "EAGAIN", "EMFILE", "ENOMEM"])
+    it(`${code}: the connect rejects promptly (the caller records the loss); nothing is thrown`, async () => {
+      const ssh = failingSpawn(code);
+      const session = openHcuSession(ssh.spawn, HCU_GUEST_COMMAND, "/h");
+      const message = await settledPromptly(connectHcuGui(session.mcp).then(() => undefined));
+      expect(message).not.toBe("resolved");
+      expect(message).not.toBe("still running");
+      expect(message).not.toContain(code);
+      session.close();
+    });
+
+  it("the pre-agent probe over a failing spawn rejects as hcu-unreachable (round 1 non-blocking 4)", async () => {
+    const ssh = failingSpawn("ENOENT");
+    const message = await settledPromptly(realHcuProbe(ssh.spawn, "/h", () => {}, 500));
+    expect(message).toBe("hcu-unreachable");
+  });
+
+  it("the post-agent check over a failing spawn rejects as hcu-lost", async () => {
+    const ssh = failingSpawn("ENOENT");
+    const message = await settledPromptly(realHcuConfirm(ssh.spawn, "/h", () => {}, 500));
+    expect(message).toBe("hcu-lost");
   });
 });
