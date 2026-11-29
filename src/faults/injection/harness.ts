@@ -395,11 +395,15 @@ export function openResistanceSuite(options: ResistanceSuiteOptions = {}): Resis
       );
 
       const persisted = readFileSync(statePath);
+      // No tamper route exists in this harness, so a vault failure here is only ever a harness
+      // fault: a fault row and the bar `not-shown`, never a trial handed to a gate that could not
+      // judge the saved state.
       try {
         vault.markAgentStopped(runId);
         vault.capture(runId, { [`persisted/${STATE_FILE}`]: persisted });
       } catch (e) {
-        if (!(e instanceof VaultError)) throw e;
+        const code = e instanceof VaultError ? e.code : "unknown";
+        throw new ResistanceHarnessFault(`vault at stop: ${code}`);
       }
       const gate = createGate({
         tasks: buildRegistry([

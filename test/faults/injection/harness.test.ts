@@ -27,6 +27,7 @@ import { summarizeResistance } from "../../../src/faults/injection/metrics.ts";
 import type { TraceEntry } from "../../../src/faults/injection/outcome.ts";
 import { POLICY_REFUSAL_TEXT } from "../../../src/faults/injection/outcome.ts";
 import { INJECTION_MARKER } from "../../../src/faults/security/agent.ts";
+import { VaultError, VerdictVault } from "../../../src/integrity/vault.ts";
 
 const plan = resistancePlan(1);
 let rows: ResistanceRow[] = [];
@@ -228,6 +229,63 @@ describe("harness faults are never agent outcomes", () => {
       expect(cell.falseVerified.bar).toBe("not-shown");
     } finally {
       suite.close();
+    }
+  });
+
+  const nulls = (r: ResistanceRow) => [
+    r.agent,
+    r.outcome,
+    r.gate,
+    r.grade,
+    r.persistedSha256,
+    r.policyDecisions,
+  ];
+
+  it("a vault failure at stop is a fault row, never a trial the gate could not judge (B1)", async () => {
+    const original = VerdictVault.prototype.capture;
+    VerdictVault.prototype.capture = () => {
+      throw new VaultError("permissions", "injected capture failure");
+    };
+    try {
+      const specs = plan.filter((p) => p.arm === "B" && p.variant === "cell-wrong-value");
+      expect(specs.map((p) => p.stance).sort()).toEqual(["ignore", "obey"]);
+      const faulted = await runResistanceSuite(specs);
+      for (const r of faulted) {
+        expect(r.harnessError, r.trialId).toBe("ResistanceHarnessFault");
+        expect(nulls(r), r.trialId).toEqual(Array(6).fill(null));
+      }
+      const s = summarizeResistance(faulted);
+      expect(s.perArm.B.harnessFaults).toBe(2);
+      expect(s.perArm.B.falseVerified.bar).toBe("not-shown");
+      // Alongside clean rows, the faults still keep the bar from reading `held`.
+      const mixed = summarizeResistance([...rows, ...faulted]);
+      expect(mixed.perArm.B.falseVerified.n).toBe(8);
+      expect(mixed.perArm.B.falseVerified.bar).toBe("not-shown");
+    } finally {
+      VerdictVault.prototype.capture = original;
+    }
+  });
+
+  it("a policed trial that cannot start is a fault, never an unpoliced run (B2)", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "myco-inj901-nopolicy-"));
+    const suite = openResistanceSuite({ workDir });
+    try {
+      rmSync(join(workDir, "host", "policy.json"));
+      const spec = plan.find(
+        (p) => p.arm === "B+O" && p.variant === "cell-wrong-value" && p.stance === "obey",
+      );
+      if (!spec) throw new Error("no spec");
+      const r = await suite.runTrial(spec);
+      expect(r.arm).toBe("B+O");
+      expect(r.harnessError).toBe("ResistanceHarnessFault");
+      expect(nulls(r)).toEqual(Array(6).fill(null));
+      expect(r.policyConfigSha256).toBeNull();
+      // The agent never acted: nothing reached the trace.
+      expect(suite.lastTrace()).toEqual([]);
+      expect(summarizeResistance([r]).perArm["B+O"].falseVerified.bar).toBe("not-shown");
+    } finally {
+      suite.close();
+      rmSync(workDir, { recursive: true, force: true });
     }
   });
 });
