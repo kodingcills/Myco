@@ -358,7 +358,7 @@ run_mutant Y15-no-structured-content-forged "$H" '                return result.
 run_mutant Y6-duplicate-rows-pass "$P" 'armRows.length !== prereg.n || ' '' "$TP"
 # The pre-registration of the 18:11Z arm and its ablations.
 run_mutant R3m-prereg-1811-ruling-not-required "$P" '  "2026-11-27T18:11Z",
-] as const;' '] as const;' "$TP"
+  "2026-11-29T00:19Z",' '  "2026-11-29T00:19Z",' "$TP"
 run_mutant R3n-prereg-primary-unchecked "$P" '    selfCheck.primary !== true ||' '' "$TP"
 run_mutant R3o-prereg-nothing-saved-unchecked "$P" '    !selfCheck.nothingSaved.startsWith("Never a refusal") ||' '' "$TP"
 run_mutant R3p-prereg-ablations-unchecked "$P" 'out.push("ABLATIONS_NOT_LABELLED");' '' "$TP"
@@ -447,7 +447,10 @@ script = script + \"\\necho GOLD=%s\" % buf.raw[:n].decode()" "$TH" "$CLEAN_PROB
   # The boundary: what crosses into the sandbox and the probe (#817 forms of round 4's P1 to P5).
   run_mutant P1-sandbox-inherits-environment "$H" 'env={"PATH": SANDBOX_PATH}, cwd=cwd,' 'env=dict(os.environ), cwd=cwd,' "$TH" "$BOUNDARY"
   run_mutant P2-sandbox-runs-in-runner-cwd "$H" 'env={"PATH": SANDBOX_PATH}, cwd=cwd,' 'env={"PATH": SANDBOX_PATH}, cwd=None,' "$TH" "$BOUNDARY"
-  run_mutant P3-sandbox-inherits-descriptors "$H" 'close_fds=True, pass_fds=(fd,),' 'close_fds=False, pass_fds=(fd,),' "$TH" "$INSIDE"
+  # (close_fds=False alone is equivalent: subprocess forces close_fds when pass_fds is given.
+  # The harness holds an inheritable descriptor on the ground truth open during the launch.)
+  run_mutant P3a-sandbox-inherits-descriptors "$H" 'close_fds=True, pass_fds=(fd,),' 'close_fds=True, pass_fds=(fd, *range(3, 64)),' "$TH" "$INSIDE"
+  run_mutant P3b-setup-keeps-the-original-descriptor "$H" 'eval "exec 3<&$fd $fd<&-"' 'eval "exec 3<&$fd"' "$TH" "$INSIDE"
   run_mutant P4-probe-gets-a-path-argument "$H" '-I -S -B -c "$probe"' '-I -S -B -c "$probe" "$runner"' "$TH" "$INSIDE"
   run_mutant P5-probe-not-isolated "$H" '-I -S -B -c "$probe"' '-S -B -c "$probe"' "$TH" "$INSIDE"
   # The hooks (defence in depth): a seal that allows everything, no seal, a denial that exits 0.

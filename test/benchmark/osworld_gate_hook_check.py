@@ -1317,9 +1317,14 @@ def probe_inside(cwd=None):
                        "__ABSTRACT__": OTHER_ABSTRACT.address}.items():
         view = view.replace(key, repr(value))
     first = "import posix, sys\n"
+    # An inheritable descriptor on the ground truth, open in the runner while the probe launches:
+    # only the desktop connection may cross in, so the view must still see descriptors 0 to 3.
+    leaked = os.open(GOLD, os.O_RDONLY)
+    os.set_inheritable(leaked, True)
     try:
         r = run_sandboxed(hook.PROBE_PROCESS.replace(first, first + view, 1), cwd=cwd)
     finally:
+        os.close(leaked)
         # A weakened sandbox (a writable bind, under a mutant, on a root host) must not leave
         # its write behind.
         try:
