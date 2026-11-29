@@ -70,10 +70,24 @@ npx tsx scripts/proof.ts report bundle.json --out report.html [verify flags]
 `export-pilot` (`src/proof/safe-out.ts`). Every path, `--out` and each input, is resolved the
 way the kernel resolves it: one component at a time, each symlink followed when it is reached,
 so a `..` goes up from a symlinked directory's real target, never from the link's own directory.
-The containment check and the write each resolve `--out` this way, but the write re-resolves it
-without re-checking containment, so a path component changed by another process between the
-check and the rename is not detected (a concurrent local writer inside the output path is
-outside the harness trust model; narrowing it is a tracked follow-up). An `--out` with a `..` after a symlinked directory (where the kernel and a textual
+The containment check and the write each resolve `--out` this way, and the write checks
+containment again itself (#793): before it creates the temporary file, and again immediately
+before the rename. At that last check `--out` is resolved again and must give the same target,
+the target must still be outside every input directory and not a symlink, and the temporary
+file's real directory (the realpath of its parent, taken right after the file was created, and
+counted only when the file found there by name is the file the write created) must be confirmed
+and outside every input directory. Otherwise the write is refused and the temporary file is
+removed, from its real directory and from the path it was created through, only while it is
+still the file the write created. **Limit
+(narrowed, not closed):** Node has no `openat` or `renameat`, so each call names a path the
+kernel walks again and no check can be bound to the rename. A path component changed by another
+process after the last check and before the rename's own lookup is not detected; that window is
+a few path lookups wide, no longer the whole command. A refused write removes its temporary file
+only by path. A temporary file that neither path reaches any more (its directory moved away after
+the file was created, or the path changed and changed back between the create and the lookup of
+its real directory) is left where it is, which can be an input directory; the write is still
+refused, and nothing is renamed. A concurrent local writer inside the output path is outside the
+harness trust model. An `--out` with a `..` after a symlinked directory (where the kernel and a textual
 reading of the path disagree) is refused outright, wherever it points, and so is a `..` after a
 directory that does not exist, a path ending in `..`, and one that cannot be resolved (a symlink
 loop, a name under a file). First, `--out` may not lie inside an input directory, and may not
@@ -120,7 +134,8 @@ resolved the way the kernel resolves them, with the same refusals as `export` an
 (a `..` after a symlinked or missing directory, an unresolvable path; see "Where `--out` may
 go"). The bundle is written to a temporary file in the real directory of the resolved `--out`
 and renamed onto it, so an existing `--out` that is a hard link to a run file is replaced,
-never written through. The result goes through `exportProofBundle` like any `RUN.json`, so the
+never written through. The write is given the same run directories and checks them again
+immediately before the rename, with the limit stated in "Where `--out` may go". The result goes through `exportProofBundle` like any `RUN.json`, so the
 allowlist, the identity guard and the self-verify all still apply.
 
 | Source (in `RUN_DIR`) | Becomes |
