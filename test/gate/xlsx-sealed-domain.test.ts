@@ -336,6 +336,21 @@ describe("1904-01-01 in a non-target date cell, in a sealed fixture (kills R2-TA
     await expectRefused(bytes, fixture, "XLSX_DATE_DOMAIN");
   });
 
+  it("with an unjudged number too (B1 = label, B4 = 4242): the date's code is reported (XLSX_DATE_DOMAIN first)", async () => {
+    // Both refusals apply; the order #576 pinned holds (mutant M581-NUMBER-FIRST swaps it).
+    const bytes = workbook({
+      date1904: true,
+      strings: { name: "label" },
+      cells: {
+        B4: '<c r="B4" s="0" t="n"><v>4242</v></c>',
+        D6: '<c r="D6" s="1" t="n"><v>0</v></c>',
+      },
+    });
+    const both = sealedCsv({ B1: "label", B4: "4242", D6: "1904-01-01" });
+    expect(graderSealed(bytes, both, { ...COLUMN_TYPES, label: "integer" })).toBe("fail");
+    await expectRefused(bytes, both, "XLSX_DATE_DOMAIN");
+  });
+
   it("control: D6 = 1904 serial 1 (1904-01-02) with the sealed fixture saying so: verified, grader passes", async () => {
     const bytes = workbook({ date1904: true, cells: { D6: '<c r="D6" s="1" t="n"><v>1</v></c>' } });
     await expectVerifiedAndPass(bytes, sealedCsv({ D6: "1904-01-02" }));
@@ -360,6 +375,26 @@ describe("a refuted document keeps its text reason; the domain codes are verify-
     const gate = await gateSealed(bytes, fixture);
     expect(gate.verdict).toBe("refuted");
     expect(gate.reasons.join(" ")).toContain("DOCUMENT_COLLATERAL: 1 cell(s)");
+    noDomainCode(gate.reasons);
+  });
+
+  it("an unjudged number (unknown header) next to a real mismatch: refuted, the unjudged cell not listed (#581)", async () => {
+    // B1 = label (unknown), B4 the number 4242 matching the sealed text, and the target C4
+    // holds 4243 where qty := 4242 is asked: the target mismatch decides it (mutant
+    // M581-REFUSE-ON-REFUTE refuses instead).
+    const bytes = workbook({
+      strings: { name: "label" },
+      cells: {
+        B4: '<c r="B4" s="0" t="n"><v>4242</v></c>',
+        C4: '<c r="C4" s="0" t="n"><v>4243</v></c>',
+      },
+    });
+    const fixture = sealedCsv({ B1: "label", B4: "4242" });
+    expect(graderSealed(bytes, fixture, { ...COLUMN_TYPES, label: "integer" })).toBe("fail");
+    const gate = await gateSealed(bytes, fixture);
+    expect(gate.verdict).toBe("refuted");
+    expect(gate.reasons.join(" ")).toContain("TARGET_MISMATCH: cell C4");
+    expect(gate.reasons.join(" ")).not.toContain("DOCUMENT_COLLATERAL");
     noDomainCode(gate.reasons);
   });
 
