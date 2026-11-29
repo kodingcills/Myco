@@ -36,6 +36,7 @@ import {
   ACTUATOR_CODES,
   ACTUATOR_STATE_SCHEMA,
   type Actuator,
+  type ActuatorState,
   createActuator,
 } from "../../src/pilot/hcu-actuator.ts";
 import { rowClaim } from "../../src/pilot/runner.ts";
@@ -526,7 +527,7 @@ describe("#742 round 2, B1 (the budget boundary), each arm on its own", () => {
   });
 
   it("gate arm: the runner records no claim once the actuator sent all 30 actions, and keeps it at 29", () => {
-    const state = (spent: number) => ({
+    const state = (spent: number): ActuatorState => ({
       schema: ACTUATOR_STATE_SCHEMA,
       budget: ACTION_BUDGET,
       spent,

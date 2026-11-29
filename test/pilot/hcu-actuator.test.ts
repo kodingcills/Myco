@@ -600,7 +600,7 @@ describe("#733 N3: the launch audit pins the actuator server's command and args"
     [
       "a state file path that climbs",
       (a: string[]) => ({
-        args: [...a.slice(0, 7), join(dirname(a[7] ?? ""), "x") + `/../${ACTUATOR_STATE_FILE}`],
+        args: [...a.slice(0, 7), `${join(dirname(a[7] ?? ""), "x")}/../${ACTUATOR_STATE_FILE}`],
       }),
     ],
     ["a relative state file", (a: string[]) => ({ args: [...a.slice(0, 7), ACTUATOR_STATE_FILE] })],
