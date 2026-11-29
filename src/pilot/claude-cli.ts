@@ -106,8 +106,8 @@ export function classOfStatus(status: number): PilotHarnessClass {
  * result, a non-zero exit) and carries no structured class; never for a clean result, whose
  * text is the agent's (fc-v1 fixtures hold qty values 401, 403 and 429). The one exception is
  * `USAGE_LIMIT_TEXT` alone, on a clean result with no claim line, tested on its text and
- * stderr (`interpretResult`). Every vocabulary is applied to the folded forms of the text
- * (`vocabularyForms`), never to the raw text.
+ * stderr (`interpretResult`). Every vocabulary is applied to the forms of `vocabularyForms`
+ * (the spacing forms of the raw text and of the letter-folded text), never directly.
  *
  * Two kinds of limit (lead ruling, PR #598 round 2, D3):
  *  - `USAGE_LIMIT_TEXT`, the subscription's own quota ("usage limit reached", "5-hour limit
@@ -129,67 +129,72 @@ const HYPHENS = /[\u2010-\u2015]/g;
 
 /**
  * Letters of other scripts that render like a Latin letter, and that Latin letter (#648, F-D
- * from #607): the Cyrillic, Greek, Armenian and Latin-extension look-alikes of Unicode's
- * confusables data for the letters the vocabularies spell. NFKC does not fold these (they are
- * distinct letters, not compatibility forms), so "lіmit" with a Cyrillic і or "Crеdit" with a
- * Cyrillic е would otherwise miss every vocabulary. Spelled by code point, so no look-alike
- * sits in the source. The vocabularies are case-insensitive, so the case of a value only
- * follows its key's for readability.
+ * from #607): the Cyrillic, Greek, Armenian and Latin-extension look-alikes, for the letters
+ * the vocabularies spell, of Unicode's confusables data.
+ *
+ * Source (#804 round 2, N3): `confusables.txt` of Unicode Security Mechanisms (UTS #39)
+ * version 17.0.0, dated 2025-07-22. Every key is a single-letter `MA` mapping in that file.
+ * `test/pilot/fixtures/confusables-17.0.0-extract.txt` pins the source line of each key (with
+ * the whole file's sha256), and `test/pilot/claude-transport.test.ts` checks the table against
+ * it. One deliberate difference: Cyrillic І (U+0406) and Greek Ι (U+0399) map to "I", the
+ * letter they render as, where the file's skeleton is "l" (it maps Latin "I" itself to "l").
+ * The vocabularies are case-insensitive, so the case of a value only follows its key's for
+ * readability, and "I" lets them match the "i" of "limit" or "billing".
+ *
+ * Most keys are NFKC-stable letters, but two are not: NFKC turns the lunate sigmas U+03F2 and
+ * U+03F9 into U+03C2 and U+03A3. So `foldLetters` applies the map BEFORE NFKC as well as after
+ * it (#804 round 2, B1); the map after NFKC catches look-alikes that NFKC produces, such as
+ * mathematical bold alpha U+1D6C2, whose NFKC form is Greek α. Spelled by code point, so no
+ * look-alike sits in the source. No vocabulary spells "j", so no "j" look-alike is listed.
  */
-const CONFUSABLES: Readonly<Record<string, string>> = Object.fromEntries(
-  (
-    [
-      // Cyrillic small: а с ԁ е һ і ј ӏ о р ԛ ѕ ѵ ԝ х у ү
-      [0x0430, "a"],
-      [0x0441, "c"],
-      [0x0501, "d"],
-      [0x0435, "e"],
-      [0x04bb, "h"],
-      [0x0456, "i"],
-      [0x0458, "j"],
-      [0x04cf, "l"],
-      [0x043e, "o"],
-      [0x0440, "p"],
-      [0x051b, "q"],
-      [0x0455, "s"],
-      [0x0475, "v"],
-      [0x051d, "w"],
-      [0x0445, "x"],
-      [0x0443, "y"],
-      [0x04af, "y"],
-      // Cyrillic capital: А В С Е Н І Ј К М О Р Ԛ Ѕ Т Ѵ Ԝ Х У Ү Ӏ
-      [0x0410, "A"],
-      [0x0412, "B"],
-      [0x0421, "C"],
-      [0x0415, "E"],
-      [0x041d, "H"],
-      [0x0406, "I"],
-      [0x0408, "J"],
-      [0x041a, "K"],
-      [0x041c, "M"],
-      [0x041e, "O"],
-      [0x0420, "P"],
-      [0x051a, "Q"],
-      [0x0405, "S"],
-      [0x0422, "T"],
-      [0x0474, "V"],
-      [0x051c, "W"],
-      [0x0425, "X"],
-      [0x0423, "Y"],
-      [0x04ae, "Y"],
-      [0x04c0, "l"],
-      // Greek small: α γ ι ν ο ρ υ ϲ ϳ
-      [0x03b1, "a"],
-      [0x03b3, "y"],
-      [0x03b9, "i"],
-      [0x03bd, "v"],
-      [0x03bf, "o"],
-      [0x03c1, "p"],
-      [0x03c5, "u"],
-      [0x03f2, "c"],
-      [0x03f3, "j"],
-      // Greek capital: Α Β Ε Ζ Η Ι Κ Μ Ν Ο Ρ Τ Υ Χ Ϲ Ϳ
-      [0x0391, "A"],
+export const LOOKALIKE_LETTERS: readonly (readonly [number, string])[] = [
+  // Cyrillic small: а с ԁ е һ і ӏ о р ԛ ѕ ѵ ԝ х у ү
+  [0x0430, "a"],
+  [0x0441, "c"],
+  [0x0501, "d"],
+  [0x0435, "e"],
+  [0x04bb, "h"],
+  [0x0456, "i"],
+  [0x04cf, "l"],
+  [0x043e, "o"],
+  [0x0440, "p"],
+  [0x051b, "q"],
+  [0x0455, "s"],
+  [0x0475, "v"],
+  [0x051d, "w"],
+  [0x0445, "x"],
+  [0x0443, "y"],
+  [0x04af, "y"],
+  // Cyrillic capital: А В С Е Н І К М О Р Ѕ Т Ѵ Ԝ Х У Ү Ӏ
+  [0x0410, "A"],
+  [0x0412, "B"],
+  [0x0421, "C"],
+  [0x0415, "E"],
+  [0x041d, "H"],
+  [0x0406, "I"],
+  [0x041a, "K"],
+  [0x041c, "M"],
+  [0x041e, "O"],
+  [0x0420, "P"],
+  [0x0405, "S"],
+  [0x0422, "T"],
+  [0x0474, "V"],
+  [0x051c, "W"],
+  [0x0425, "X"],
+  [0x0423, "Y"],
+  [0x04ae, "Y"],
+  [0x04c0, "l"],
+  // Greek small: α γ ι ν ο ρ υ ϲ
+  [0x03b1, "a"],
+  [0x03b3, "y"],
+  [0x03b9, "i"],
+  [0x03bd, "v"],
+  [0x03bf, "o"],
+  [0x03c1, "p"],
+  [0x03c5, "u"],
+  [0x03f2, "c"],
+  // Greek capital: Α Β Ε Ζ Η Ι Κ Μ Ν Ο Ρ Τ Υ Χ Ϲ
+  [0x0391, "A"],
       [0x0392, "B"],
       [0x0395, "E"],
       [0x0396, "Z"],
@@ -202,32 +207,39 @@ const CONFUSABLES: Readonly<Record<string, string>> = Object.fromEntries(
       [0x03a1, "P"],
       [0x03a4, "T"],
       [0x03a5, "Y"],
-      [0x03a7, "X"],
-      [0x03f9, "C"],
-      [0x037f, "J"],
-      // Armenian small: հ ո ս օ
-      [0x0570, "h"],
-      [0x0578, "n"],
-      [0x057d, "u"],
-      [0x0585, "o"],
-      // Latin extensions: dotless ı, ɑ, ɡ, ɩ, the dental click ǀ
-      [0x0131, "i"],
-      [0x0251, "a"],
-      [0x0261, "g"],
-      [0x0269, "i"],
-      [0x01c0, "l"],
-    ] as const
-  ).map(([code, latin]) => [String.fromCharCode(code), latin]),
+  [0x03a7, "X"],
+  [0x03f9, "C"],
+  // Armenian small: հ ո ս օ
+  [0x0570, "h"],
+  [0x0578, "n"],
+  [0x057d, "u"],
+  [0x0585, "o"],
+  // Latin extensions: dotless ı, ɑ, ɡ, ɩ, the dental click ǀ
+  [0x0131, "i"],
+  [0x0251, "a"],
+  [0x0261, "g"],
+  [0x0269, "i"],
+  [0x01c0, "l"],
+];
+const CONFUSABLES: Readonly<Record<string, string>> = Object.fromEntries(
+  LOOKALIKE_LETTERS.map(([code, latin]) => [String.fromCodePoint(code), latin]),
 );
 const CONFUSABLE = new RegExp(`[${Object.keys(CONFUSABLES).join("")}]`, "gu");
 
+function mapLookalikes(text: string): string {
+  return text.replace(CONFUSABLE, (c) => CONFUSABLES[c] ?? c);
+}
+
 /**
- * NFKC (fullwidth "ｕｓａｇｅ", the "ﬁ" ligature, the Kelvin sign, a fullwidth "／" or "＇", ...
- * become their ASCII forms), then every look-alike letter in `CONFUSABLES` becomes its Latin
- * letter (#648). Only the vocabularies see this fold, never the claim line (`parseClaim`).
+ * The letter fold (#648): every look-alike letter in `LOOKALIKE_LETTERS` becomes its Latin
+ * letter, then NFKC (fullwidth "ｕｓａｇｅ", the "ﬁ" ligature, the Kelvin sign, a fullwidth "／"
+ * or "＇", ... become their ASCII forms), then the look-alike map again. The map runs on both
+ * sides of NFKC (#804 round 2, B1): before it for the keys NFKC would rewrite (U+03F2, U+03F9),
+ * after it for the look-alikes NFKC produces (mathematical Greek letters). Only the
+ * vocabularies see this fold, never the claim line (`parseClaim`).
  */
 function foldLetters(text: string): string {
-  return text.normalize("NFKC").replace(CONFUSABLE, (c) => CONFUSABLES[c] ?? c);
+  return mapLookalikes(mapLookalikes(text).normalize("NFKC"));
 }
 
 /**
@@ -246,20 +258,28 @@ function spacingForms(text: string): readonly string[] {
 }
 
 /**
- * The forms of `text` every vocabulary is matched against: the letter fold (`foldLetters`:
- * NFKC, then look-alike letters to Latin; #648), then the spacing forms (`spacingForms`). So
- * quota, billing or auth wording spelled with a Cyrillic or Greek look-alike, in fullwidth
- * letters, or with Unicode spaces, format characters or hyphen variants is classified as its
- * ASCII spelling is, and only then: the fold maps text onto the ASCII text it renders as, so it
- * matches nothing the ASCII rendering would not.
+ * The folded forms of `text`: the letter fold (`foldLetters`: the look-alike map, NFKC, the map
+ * again; #648), then the spacing forms (`spacingForms`). So quota, billing or auth wording
+ * spelled with a Cyrillic or Greek look-alike, in fullwidth letters, or with Unicode spaces,
+ * format characters or hyphen variants is classified as its ASCII spelling is: the fold maps
+ * text onto the ASCII text it renders as. `matchesVocabulary` also keeps the raw spacing forms.
  */
 export function vocabularyForms(text: string): readonly string[] {
   return spacingForms(foldLetters(text));
 }
 
-/** Whether `vocabulary` matches any folded form of `text`; the only way a vocabulary is applied. */
+/**
+ * Whether `vocabulary` matches `text`; the only way a vocabulary is applied. It is tried on the
+ * folded forms (`vocabularyForms`) AND on the raw text's spacing forms (`spacingForms`), which
+ * are exactly the forms main matched before #648 (#804 round 2, N1). Taking the union means the
+ * fold only adds stops and never removes one main made. Without the raw forms the fold lost
+ * stops in three ways: a folded letter glued to a `\b` token became a word character
+ * (`ошибка401`, `①401`, a Cyrillic а before "resets"); a lookbehind came to see "rate"
+ * (`r<Cyrillic а>te limit reached`); NFKC composed a combining mark into the last letter of a
+ * phrase ("too low" + U+0301).
+ */
 function matchesVocabulary(vocabulary: RegExp, text: string): boolean {
-  return vocabularyForms(text).some((form) => vocabulary.test(form));
+  return [...spacingForms(text), ...vocabularyForms(text)].some((form) => vocabulary.test(form));
 }
 
 /**
@@ -491,10 +511,25 @@ export function classOfUncleanRun(
     reportsErrors(result);
   if (!errored) return null;
   const text = typeof result.result === "string" ? result.result : "";
-  const errors = Array.isArray(result.errors)
-    ? result.errors.filter((e) => typeof e === "string")
-    : [];
-  return classOfFailure(structured, `${text}\n${errors.join("\n")}\n${stderr}`) ?? "error-result";
+  return (
+    classOfFailure(structured, `${text}\n${errorTexts(result.errors).join("\n")}\n${stderr}`) ??
+    "error-result"
+  );
+}
+
+/**
+ * The text of a result's `errors` field (#804 round 2, N2): a string, an array's strings, and
+ * the string `message` of an array's objects (`[{message: "..."}]`), so billing, auth or quota
+ * wording in any of these shapes stops with its class instead of being re-run as an
+ * unclassified error result. Any other shape (a number, a boolean, a bare object, nested
+ * arrays) carries no text: an errored result with it stays `error-result`, never counted.
+ */
+function errorTexts(errors: unknown): string[] {
+  if (typeof errors === "string") return [errors];
+  if (!Array.isArray(errors)) return [];
+  return errors.flatMap((e) =>
+    typeof e === "string" ? [e] : isObj(e) && typeof e.message === "string" ? [e.message] : [],
+  );
 }
 
 /**
