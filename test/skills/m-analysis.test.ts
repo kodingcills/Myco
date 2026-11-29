@@ -458,13 +458,20 @@ describe("refusals (capability-spec §3.2, §3.5)", () => {
     // #936: an absent file-level marker, or an absent or unknown provenance, never counts.
     const { simulated: _s, ...absent } = p.meta;
     expect(analyze({ ...p, meta: absent as RepPackMeta }).result).not.toBe("shown");
-    for (const provenance of [undefined, "simulated", "scripted", false]) {
+    for (const provenance of [undefined, "simulated", false]) {
       const r = analyze({ ...p, meta: { ...p.meta, provenance } });
       expect(r.result, String(provenance)).toBe("not-shown");
       expect(
         r.notShown.some((x) => /^SIMULATED: pack 0 is not a measured scripted or real/.test(x)),
+        JSON.stringify(r.notShown),
       ).toBe(true);
     }
+    // A file declared scripted whose rows say real: every row disagrees, none counts.
+    const scripted = analyze({ ...p, meta: { ...p.meta, provenance: "scripted" } });
+    expect(scripted.result).toBe("not-shown");
+    expect(scripted.notShown).toContain(
+      `SIMULATED: ${p.rows.length} row(s) without a measured scripted or real provenance; simulated rows are never evidence`,
+    );
   });
 
   it("refuses a pack whose pre-registration hash does not match", () => {
