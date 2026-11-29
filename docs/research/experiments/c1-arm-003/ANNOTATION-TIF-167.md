@@ -78,3 +78,52 @@ outcome is the judge's `modified`, per row.
 "Document left open, unsaved (`c1-judge.ts:32`)". arm-003d's save rows must stay
 comparable to those, which is why the vocabulary is not being changed to fuse the
 transport and document layers.
+
+## Note for the arm-003d operator (TIF-169)
+
+**Check duplicate stalls BY HAND in any arm-003d trial run on the round-3-frozen
+harness.** That harness (#327) was frozen before TIF-169, so nothing in its rows
+names a duplicate send. A `Ctrl+S` that stalls and is then sent again by the
+planner shows up only by comparing the `deliveries` list against the action list.
+A `deliveries` entry carries `step`, `mode`, `escalated` and `outcome`, not the
+key, so match each entry to `Transcript.actions` by step.
+
+**The duplicate condition is not "two consecutive stalls".** An action counts as a
+duplicate when its signature matches an earlier action whose most recent outcome
+was `delivered-stalled`, so that earlier action's effect is still unconfirmed. Three
+details matter when checking by hand:
+
+- **The two sends need not be adjacent.** `save` stalls, `click` stalls, `save` is
+  sent again: the second `save` is a duplicate, because the first save's effect was
+  never confirmed.
+- **The repeat's own outcome does not matter, unless it was refused.** A stalled
+  `save` followed by a `save` that is `delivered` without a stall is still a
+  duplicate: the app may have been asked to save twice. The one exception is a
+  repeat that is `routing-refused`: that send never reached the app, and the trial
+  stops there, so it is not a duplicate and the harness does not flag it.
+- **A non-stall outcome for a signature clears it.** Once a send of that signature
+  has an outcome other than `delivered-stalled`, its effect is known, and a later
+  send of it is not a duplicate. A stall or clear on one signature says nothing
+  about any other signature.
+
+This is the rule `src/baseline/c1-trial.ts` implements with its `unconfirmed` set.
+
+**TIF-169 (#330, `28a90419`) adds `cua-action-N-resent-after-stall`** to flag exactly
+that case automatically. It is now merged on `main`, but it landed after the
+round-3 freeze, so the frozen harness does not emit it. The flag does not change
+what the arm measures, only how loudly a duplicate is reported. A run without the
+flag is not invalid; it needs the manual check. A trial run on a build that
+includes `28a90419` carries the flag, and the manual check remains a valid
+cross-check of it.
+
+**What the arm does NOT need to worry about:** TIF-169's other change makes
+`verified` always a boolean. Before it, a `delivered` action could report no
+verification flag at all. This changes how a row is *read*, not how a save is
+scored: a save's success comes from the judge, never from `verified`.
+
+**The transcript does not keep the raw response.** `Transcript` holds only
+`{ actions, claims, deliveries }`. The verification flag is recorded in the row's
+`deviations` as `cua-action-N-verified:<bool>`, and only when the response carried
+one. On the pre-TIF-169 harness, a step whose response omitted `verified` left no
+`cua-action-N-verified:` entry at all. Read a missing entry as "not reported",
+never as `false`; that step's delivery outcome is still in `deliveries`.
