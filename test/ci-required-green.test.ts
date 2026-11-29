@@ -259,6 +259,12 @@ describe("ci-required-green: decisions", () => {
 });
 
 describe("ci-required-green.sh end to end (a fake gh on PATH)", () => {
+  /** The fake gh's calls, one line each (#801). */
+  function ghCalls(dir: string): string[] {
+    const log = join(dir, "calls.log");
+    return existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
+  }
+
   function fakeGhBin(runsPage: unknown, jobsPage: unknown, exitCode = 0): string {
     const dir = mkdtempSync(join(tmpdir(), "myco-fake-gh-"));
     writeFileSync(join(dir, "runs.json"), JSON.stringify(runsPage));
@@ -330,11 +336,6 @@ describe("ci-required-green.sh end to end (a fake gh on PATH)", () => {
       });
     }
 
-    function ghCalls(dir: string): string[] {
-      const log = join(dir, "calls.log");
-      return existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
-    }
-
     it("the path really is a symlink to the repo", () => {
       expect(lstatSync(linkedRoot).isSymbolicLink()).toBe(true);
       expect(realpathSync(linkedScript)).toBe(
@@ -389,5 +390,58 @@ describe("ci-required-green.sh end to end (a fake gh on PATH)", () => {
       expect(noSha.stderr).toContain("USAGE");
       expect(ghCalls(dir)).toEqual([]);
     });
+
+    // N3: `node --import tsx scripts/ci-required-green <sha>` (no extension). argv[1] names no
+    // file; the gate must still look up, never exit 0 without one.
+    for (const [label, script] of [
+      ["the repo", join(ROOT, "scripts", "ci-required-green")],
+      ["the symlink", join(linkedRoot, "scripts", "ci-required-green")],
+    ] as const) {
+      it(`an extensionless path through ${label} looks up`, { timeout: 120_000 }, () => {
+        expect(existsSync(script)).toBe(false);
+        const run1 = (dir: string) =>
+          spawnSync(process.execPath, ["--import", "tsx", script, SHA], {
+            cwd: ROOT,
+            env: { PATH: `${dir}:${process.env.PATH ?? ""}`, HOME: process.env.HOME ?? "" },
+            encoding: "utf8",
+            timeout: 60_000,
+          });
+        const green = fakeGhBin(runs(run(7)), jobs());
+        const g = run1(green);
+        expect([g.status, g.stdout.trim().split("\n").at(-1)]).toEqual([
+          EXIT.green,
+          `REQUIRED_GREEN ${SHA} run 7`,
+        ]);
+        expect(ghCalls(green)).toHaveLength(2);
+        const red = fakeGhBin(runs(run(7, { head_sha: OTHER })), jobs());
+        const r = run1(red);
+        expect(r.status).toBe(EXIT.notGreen);
+        expect(ghCalls(red)).toHaveLength(1);
+      });
+    }
+  });
+
+  // N3: when no real path can be read for argv[1] (an import under `node -e`, with or without an
+  // extra argument where the script path would be), nothing runs and the exit is 1 with
+  // ENTRY_UNDECIDED: never 0, never a lookup.
+  describe("an undecidable entry exits 1, never 0 (#801)", () => {
+    const fixture = join(ROOT, "test", "fixtures", "entry-point", "import-gate-unresolvable.ts");
+    for (const argv of [["no-script"], ["eval-arg", SHA]]) {
+      it(argv.join(" "), { timeout: 120_000 }, () => {
+        const dir = fakeGhBin(runs(run(7)), jobs());
+        const r = spawnSync(process.execPath, ["--import", "tsx", fixture, ...argv], {
+          cwd: ROOT,
+          env: { PATH: `${dir}:${process.env.PATH ?? ""}`, HOME: process.env.HOME ?? "" },
+          encoding: "utf8",
+          timeout: 60_000,
+        });
+        expect([r.status, r.stdout, r.stderr]).toEqual([
+          1,
+          "",
+          "ci-required-green: ENTRY_UNDECIDED: cannot tell whether this file is the entry script (no real path for process.argv[1]); nothing ran. Run it by its path in the repository\n",
+        ]);
+        expect(ghCalls(dir)).toEqual([]);
+      });
+    }
   });
 });

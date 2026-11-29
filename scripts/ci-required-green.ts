@@ -221,8 +221,8 @@ export async function main(
   return unreadable ? EXIT.lookup : EXIT.notGreen;
 }
 
-// Real paths on both sides, and an undecidable answer runs the CLI: a run through a
-// symlinked path must look up, never exit 0 silently (#801).
+// Real paths on both sides (#801): a run through a symlinked or extensionless path looks up;
+// when it cannot be decided, nothing runs and the exit is 1 (ENTRY_UNDECIDED), never 0.
 if (isEntryPoint(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2), {
     out: (s) => process.stdout.write(`${s}\n`),
