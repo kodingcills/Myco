@@ -35,6 +35,17 @@ It refuses input when any of these is true: a file has changed since the freeze;
 
 The **conformance runner** drives `src/schedule` over `trg-v1` with the scripted executor and writes the results file. It is the next step, and no conformance run happens until it exists. If the runner shows that a frozen expectation is wrong before any run, s-v1 may be re-frozen. Once a conformance run has happened, any change is s-v2.
 
+## Lead ruling on the guard's rule 2 (2026-11-29 01:28Z, #716)
+
+The lead confirmed, on the owner's behalf, S's reading of the shared capability-analysis guard's rule 2 (simulated rows):
+
+- S's case results are the rows.
+- The results file must declare `simulated: true`; `simulated: false` is refused as `NOT_SIMULATED`.
+- A simulated case result can never support "property holds" (`SIMULATED_CASE_RESULT`; fail closed).
+- Simulated numbers never count as live evidence.
+
+This ruling is about how the analysis applies the guard, not about S's bar, so it does not move anything out of `leadRulingPending` and `prereg.json` is unchanged by it. The same ruling (item 2) set the rule in capability-spec §3 item 3: once S has any run data, a change to this pre-registration is a new s-v2 file.
+
 ## Lead ruling pending
 
 These are listed in `preregistration.leadRulingPending`:
