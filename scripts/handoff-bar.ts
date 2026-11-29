@@ -77,6 +77,8 @@ else {
   // Tag only rows that are simulated; an incomplete evidence run is not "SIMULATED".
   const simulated = result.provenance === "simulated" || result.provenance === "mixed";
   process.stdout.write(`track N bar: ${result.decision}${simulated ? " (SIMULATED)" : ""}\n`);
+  if (result.fixedItRule !== undefined)
+    process.stdout.write(`  fixed-it rule: ${result.fixedItRule}\n`);
   for (const r of result.reasons) process.stdout.write(`  ${r}\n`);
   for (const e of result.errors.slice(0, 20)) process.stdout.write(`  error: ${e}\n`);
 }
