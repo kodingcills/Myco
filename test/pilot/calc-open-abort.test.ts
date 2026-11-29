@@ -210,7 +210,7 @@ const task1 = () => {
 
 const prepare = async (backend: VmBackend, signal: AbortSignal) => {
   const step = new VmTrialStep(
-    { backend, repoRoot: ROOT },
+    { backend, repoRoot: ROOT, trialSnapshot: "trial-base-v4" },
     { task: task1(), runId: "k", trialKey: "r1p-fc-v1-001-a1", trialDir: tmp(), signal },
   );
   return within(
