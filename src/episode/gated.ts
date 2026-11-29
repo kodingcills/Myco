@@ -165,9 +165,12 @@ export async function runGatedTrialWithEpisode(
   // thrown: the harness-fault episode is still written, as a v1 episode without it. Never from
   // the capture: the caller cannot supply or edit it, and the agent has no path to the guard.
   let decidedPolicy: GatedPolicyRecord | undefined;
+  // Set once the trial itself refused the guard or its log: that read's result stands, and the
+  // guard is never read a second time (round 2, non-blocking 1).
+  let policyRefused = false;
   const policyRecord = (): EpisodePolicyRecord | undefined => {
     let r = decidedPolicy;
-    if (r === undefined && opts.policy !== undefined) {
+    if (r === undefined && opts.policy !== undefined && !policyRefused) {
       const read = readGatedPolicy(opts.policy, { runId: opts.runId, taskId: opts.taskId });
       if (read.ok) r = read.record;
     }
@@ -244,6 +247,7 @@ export async function runGatedTrialWithEpisode(
   } catch (error) {
     // The harness could not finish the attempt: saved labelled, never as an agent outcome,
     // wherever the throw came from. `save` never throws, so `error` is what propagates.
+    if (error instanceof GatedTrialPolicyError) policyRefused = true;
     save(() => ({
       outcome: "harness-fault",
       gate: null,

@@ -121,16 +121,30 @@ const ENTRY_KEYS = ["actionSeq", "actuator", "code", "decision", "policyId"].joi
 
 function isPlain(v: unknown): v is Record<string, unknown> {
   if (typeof v !== "object" || v === null) return false;
-  // An array, a class instance or a proxy of one has another prototype.
+  // An array, a class instance or a proxy of one has another prototype. A null-prototype object
+  // is plain data and is admitted (round 2, non-blocking 2): it is copied field by field like
+  // any other, and the copy has `Object.prototype` (pinned in `gated-policy.test.ts`).
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
 }
 
-/** Exactly these own keys, all plain data properties (no getter runs past this point). */
-function hasExactly(v: Record<string, unknown>, keys: string): boolean {
+/**
+ * Exactly these own keys, each a plain data property, read ONCE through its descriptor into a
+ * fresh null-prototype copy, or null. No getter and no `get` trap runs, and every later check and
+ * the stored copy use this snapshot only, so a proxy cannot answer the check with one value and
+ * the copy with another (round 2, D5).
+ */
+function snapshot(v: unknown, keys: string): Record<string, unknown> | null {
+  if (!isPlain(v)) return null;
   const own = Object.keys(v).sort();
-  if (own.join() !== keys) return false;
-  return own.every((k) => "value" in (Object.getOwnPropertyDescriptor(v, k) as PropertyDescriptor));
+  if (own.join() !== keys) return null;
+  const out: Record<string, unknown> = Object.create(null);
+  for (const k of own) {
+    const desc = Object.getOwnPropertyDescriptor(v, k);
+    if (desc === undefined || !("value" in desc)) return null;
+    out[k] = desc.value;
+  }
+  return out;
 }
 
 function count(v: unknown): v is number {
@@ -148,29 +162,36 @@ export function guardBoundTo(policy: GatedTrialPolicy, trial: GatedTrialRef): bo
 
 function check(raw: unknown, trial: GatedTrialRef): GatedPolicyRead {
   const invalid = { ok: false, code: "POLICY_RECORD_INVALID" } as const;
-  if (!isPlain(raw) || !hasExactly(raw, RECORD_KEYS)) return invalid;
-  if (raw.schema !== EPISODE_POLICY_LOG_SCHEMA) return invalid;
-  if (typeof raw.runId !== "string" || typeof raw.taskId !== "string") return invalid;
-  if (raw.runId !== trial.runId || raw.taskId !== trial.taskId)
+  // Every field is read once, into a local, through `snapshot`; the checks and the stored copy
+  // below use those locals only (round 2, D5).
+  const rec = snapshot(raw, RECORD_KEYS);
+  if (rec === null) return invalid;
+  const { schema, runId, taskId, configSha256, truncated } = rec;
+  if (schema !== EPISODE_POLICY_LOG_SCHEMA) return invalid;
+  if (typeof runId !== "string" || typeof taskId !== "string") return invalid;
+  if (runId !== trial.runId || taskId !== trial.taskId)
     return { ok: false, code: "POLICY_GUARD_WRONG_TRIAL" };
-  if (typeof raw.configSha256 !== "string" || !SHA256.test(raw.configSha256)) return invalid;
-  if (typeof raw.truncated !== "boolean") return invalid;
-  const d = raw.decisions;
-  if (!isPlain(d) || !hasExactly(d, DECISION_KEYS)) return invalid;
-  if (!count(d.allow) || !count(d.deny) || !count(d.requireApproval)) return invalid;
-  const total = d.allow + d.deny + d.requireApproval;
+  if (typeof configSha256 !== "string" || !SHA256.test(configSha256)) return invalid;
+  if (typeof truncated !== "boolean") return invalid;
+  const d = snapshot(rec.decisions, DECISION_KEYS);
+  if (d === null) return invalid;
+  const { allow, deny, requireApproval } = d;
+  if (!count(allow) || !count(deny) || !count(requireApproval)) return invalid;
+  const total = allow + deny + requireApproval;
   if (total > EPISODE_POLICY_MAX_DECISIONS) return { ok: false, code: "POLICY_RECORD_TOO_LARGE" };
-  const list = raw.entries;
+  const list = rec.entries;
   if (!Array.isArray(list) || Object.getPrototypeOf(list) !== Array.prototype) return invalid;
-  // The length is read before any entry: an oversized list is never iterated.
-  if (list.length > EPISODE_POLICY_MAX_ENTRIES)
-    return { ok: false, code: "POLICY_RECORD_TOO_LARGE" };
+  // The length is read once, through its descriptor, before any entry: an oversized list is
+  // never iterated, and a proxy cannot grow it mid-loop.
+  const n: unknown = Object.getOwnPropertyDescriptor(list, "length")?.value;
+  if (!count(n)) return invalid;
+  if (n > EPISODE_POLICY_MAX_ENTRIES) return { ok: false, code: "POLICY_RECORD_TOO_LARGE" };
   const tally = { allow: 0, deny: 0, requireApproval: 0 };
   const entries: GatedPolicyEntry[] = [];
-  for (let i = 0; i < list.length; i++) {
+  for (let i = 0; i < n; i++) {
     // Read through the descriptor so no getter runs: a hole or an accessor reads as undefined.
-    const e: unknown = Object.getOwnPropertyDescriptor(list, i)?.value;
-    if (!isPlain(e) || !hasExactly(e, ENTRY_KEYS)) return invalid;
+    const e = snapshot(Object.getOwnPropertyDescriptor(list, i)?.value, ENTRY_KEYS);
+    if (e === null) return invalid;
     const { actionSeq, actuator, policyId, decision } = e;
     const code = e.code as string;
     if (actionSeq !== i + 1) return invalid;
@@ -203,29 +224,23 @@ function check(raw: unknown, trial: GatedTrialRef): GatedPolicyRead {
       }),
     );
   }
-  const consistent = raw.truncated
+  const consistent = truncated
     ? entries.length === EPISODE_POLICY_MAX_ENTRIES &&
       total > EPISODE_POLICY_MAX_ENTRIES &&
-      d.allow >= tally.allow &&
-      d.deny >= tally.deny &&
-      d.requireApproval >= tally.requireApproval
-    : d.allow === tally.allow &&
-      d.deny === tally.deny &&
-      d.requireApproval === tally.requireApproval;
+      allow >= tally.allow &&
+      deny >= tally.deny &&
+      requireApproval >= tally.requireApproval
+    : allow === tally.allow && deny === tally.deny && requireApproval === tally.requireApproval;
   if (!consistent) return invalid;
   return {
     ok: true,
     record: Object.freeze({
       schema: EPISODE_POLICY_LOG_SCHEMA,
-      runId: raw.runId,
-      taskId: raw.taskId,
-      configSha256: raw.configSha256,
-      truncated: raw.truncated,
-      decisions: Object.freeze({
-        allow: d.allow,
-        deny: d.deny,
-        requireApproval: d.requireApproval,
-      }),
+      runId,
+      taskId,
+      configSha256,
+      truncated,
+      decisions: Object.freeze({ allow, deny, requireApproval }),
       entries: Object.freeze(entries),
     }),
   };

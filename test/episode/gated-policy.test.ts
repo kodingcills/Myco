@@ -494,6 +494,139 @@ describe("round 2, D3: the run record takes only a checked log, refused by code"
     }
   });
 
+  it("round 3, D5: a proxy that swaps a field from its Nth read never lands a value other than the one checked", async () => {
+    // The verifier's probe, widened: one field of the record, of its decisions or of its
+    // entries list answers every read (a `get` or a descriptor read) from the Nth on with a
+    // value that fails the check on its own. A checker that reads each field once either sees
+    // the swap (refused) or never does (the record as given). A checker that reads a field again
+    // after checking it lands the swapped value on the decided outcome.
+    type R = Record<PropertyKey, unknown>;
+    const home = "/home/qzplant/policy.json";
+    function swapping<T extends object>(
+      target: T,
+      field: PropertyKey,
+      swapped: unknown,
+      from: number,
+    ): T {
+      let reads = 0;
+      const pick = () => {
+        reads += 1;
+        return reads >= from ? swapped : (target as R)[field];
+      };
+      return new Proxy(target, {
+        get(t, k, r) {
+          return k === field ? pick() : Reflect.get(t, k, r);
+        },
+        getOwnPropertyDescriptor(t, k) {
+          const desc = Reflect.getOwnPropertyDescriptor(t, k);
+          return k === field && desc !== undefined ? { ...desc, value: pick() } : desc;
+        },
+      });
+    }
+    const entries = () => REC.entries.map((x) => ({ ...x }));
+    const top: [string, unknown][] = [
+      ["schema", "myco.policy.log/2"],
+      ["runId", "run-OTHER"],
+      ["taskId", home],
+      ["configSha256", home],
+      ["truncated", true],
+      ["decisions", { allow: 99, deny: 0, requireApproval: 0 }],
+      ["entries", []],
+    ];
+    const decisions: [string, unknown][] = [
+      ["allow", REC.decisions.allow + 7],
+      ["deny", REC.decisions.deny + 7],
+      ["requireApproval", REC.decisions.requireApproval + 7],
+    ];
+    const list: [PropertyKey, unknown][] = [
+      ["length", REC.entries.length - 1],
+      ["0", { ...REC.entries[0], code: home }],
+    ];
+    const cases: [string, number, () => unknown][] = [];
+    for (let n = 1; n <= 6; n++) {
+      for (const [f, v] of top)
+        cases.push([`record.${f}`, n, () => swapping({ ...REC, entries: entries() }, f, v, n)]);
+      for (const [f, v] of decisions)
+        cases.push([
+          `decisions.${f}`,
+          n,
+          () => ({
+            ...REC,
+            entries: entries(),
+            decisions: swapping({ ...REC.decisions }, f, v, n),
+          }),
+        ]);
+      for (const [f, v] of list)
+        cases.push([
+          `entries.${String(f)}`,
+          n,
+          () => ({ ...REC, entries: swapping(entries(), f, v, n) }),
+        ]);
+    }
+    let landed = 0;
+    for (const [name, n, make] of cases) {
+      const label = `${name} from read ${n}`;
+      const { opts } = trialOptions(dir("swap"), []);
+      let outcome: Awaited<ReturnType<typeof runGatedTrial>>;
+      try {
+        outcome = await runGatedTrial({ ...opts, policy: structural(make) });
+      } catch (e) {
+        expect(e, label).toBeInstanceOf(GatedTrialPolicyError);
+        expect(GATED_POLICY_REFUSALS, label).toContain((e as GatedTrialPolicyError).code);
+        expect(String((e as Error).stack), label).not.toContain("qzplant");
+        // Swapped from the first read: the checker can only ever have seen the swap.
+        continue;
+      }
+      expect(n, `${label}: the swap from the first read was admitted`).toBeGreaterThan(1);
+      if (outcome.status !== "decided") throw new Error(`${label}: not decided`);
+      // What is stored is what was checked: the record as given, never the swapped value.
+      expect(outcome.policy, label).toEqual(REC);
+      expect(JSON.stringify(outcome.policy).includes("qzplant"), label).toBe(false);
+      landed += 1;
+    }
+    // The clean reads did land (the probe is not refusing everything).
+    expect(landed).toBeGreaterThan(0);
+  });
+
+  it("round 3, non-blocking 2: a null-prototype record is plain data and is admitted, copied onto Object.prototype", async () => {
+    const bare = <T extends object>(o: T): T => Object.assign(Object.create(null), o);
+    const rec = bare({
+      ...REC,
+      decisions: bare({ ...REC.decisions }),
+      entries: REC.entries.map((x) => bare({ ...x })),
+    });
+    const { opts } = trialOptions(dir("nullproto"), []);
+    const outcome = await runGatedTrial({ ...opts, policy: structural(() => rec) });
+    if (outcome.status !== "decided") throw new Error("not decided");
+    expect(outcome.policy).toEqual(REC);
+    expect(Object.getPrototypeOf(outcome.policy)).toBe(Object.prototype);
+    expect(Object.getPrototypeOf(outcome.policy?.decisions)).toBe(Object.prototype);
+    expect(Object.getPrototypeOf(outcome.policy?.entries[0])).toBe(Object.prototype);
+  });
+
+  it("round 3, non-blocking 1: once the trial refused the log, the fault episode never reads the guard again", async () => {
+    // Invalid on the first read, valid on any later one: the trial's refusal stands, and the
+    // harness-fault episode is v1 without the log.
+    let calls = 0;
+    const record = () => {
+      calls += 1;
+      return calls === 1 ? { ...REC, configSha256: "/home/qzplant/policy.json" } : REC;
+    };
+    const base = dir("hf-once");
+    const store = EpisodeStore.open(join(base, "store"), { simulated: true, host: HOST });
+    const { opts } = trialOptions(base, []);
+    await expect(
+      runGatedTrialWithEpisode({ ...opts, policy: structural(record) }, captureFor(store, T)),
+    ).rejects.toThrow(GatedTrialPolicyError);
+    expect(calls).toBe(1);
+    const ep = only(store);
+    expect(ep.outcome).toBe("harness-fault");
+    expect(ep.harness.fault).toEqual({ class: "harness-error", code: "POLICY_RECORD_INVALID" });
+    expect(ep.schema).toBe("myco.episode/1");
+    expect("policy" in ep.harness).toBe(false);
+    expect(ep.harness.flags.policy).toBe(true);
+  });
+
   it("the closed shape, field by field: each check refuses alone", () => {
     type R = Record<string, unknown>;
     const e = (i: number, over: R) => ({
