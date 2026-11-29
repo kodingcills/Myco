@@ -1354,7 +1354,8 @@ describe("build-trial-base.sh: #772 F3, the status record at snapshot time", () 
   const s15 = () => readFileSync(join(dir, "evidence", "15-egress-status-at-snapshot.log"), "utf8");
   const noSnapshot = (calls: string[]) =>
     expect(calls.filter((c) => c.startsWith("vm.sh snapshot "))).toEqual([]);
-  const ALLOW_MSG = "the recorded UTM network config is not the port-forward allowlist at snapshot time";
+  const ALLOW_MSG =
+    "the recorded UTM network config is not the port-forward allowlist at snapshot time";
   const LIVE_MSG = "the live line does not show a stopped VM at snapshot time";
 
   it("a stopped VM is recorded as 'stopped (expected)', the config line is the allowlist, and the snapshot is taken", {
@@ -1373,7 +1374,9 @@ describe("build-trial-base.sh: #772 F3, the status record at snapshot time", () 
     expect(s15()).not.toContain("FAIL");
     // The record is read after the clean shutdown and before the snapshot.
     expect(at(r.calls, "egress status")).toBeGreaterThan(at(r.calls, "shutdown.exe"));
-    expect(at(r.calls, "vm.sh snapshot trial-base-v2")).toBeGreaterThan(at(r.calls, "egress status"));
+    expect(at(r.calls, "vm.sh snapshot trial-base-v2")).toBeGreaterThan(
+      at(r.calls, "egress status"),
+    );
   });
 
   for (const [name, egressConfig] of [
@@ -1381,9 +1384,18 @@ describe("build-trial-base.sh: #772 F3, the status record at snapshot time", () 
       "a second port forward",
       "nics=1;mode=emulated;isolate=true;pfs=2;pf=TCP|127.0.0.1|2222||22;pf=TCP|0.0.0.0|8080||80",
     ],
-    ["the SSH forward on every host address", "nics=1;mode=emulated;isolate=true;pfs=1;pf=TCP|0.0.0.0|2222||22"],
-    ["isolate=false in the config line", "nics=1;mode=emulated;isolate=false;pfs=1;pf=TCP|127.0.0.1|2222||22"],
-    ["a second NIC", `nics=2;mode=emulated;isolate=true;pfs=1;pf=TCP|127.0.0.1|2222||22;mode=shared`],
+    [
+      "the SSH forward on every host address",
+      "nics=1;mode=emulated;isolate=true;pfs=1;pf=TCP|0.0.0.0|2222||22",
+    ],
+    [
+      "isolate=false in the config line",
+      "nics=1;mode=emulated;isolate=false;pfs=1;pf=TCP|127.0.0.1|2222||22",
+    ],
+    [
+      "a second NIC",
+      `nics=2;mode=emulated;isolate=true;pfs=1;pf=TCP|127.0.0.1|2222||22;mode=shared`,
+    ],
     ["the allowlist with trailing text", `${ALLOWLIST_UTM};pf=UDP|127.0.0.1|53||53`],
     ["an unreadable config", "unreadable"],
     ["no config line at all", null],
@@ -1411,9 +1423,18 @@ describe("build-trial-base.sh: #772 F3, the status record at snapshot time", () 
   });
 
   for (const [name, live] of [
-    ["one guest still running", "running guest network: FAIL: expected exactly one running guest, found 1"],
-    ["a live netdev answering", "running guest network: ok: user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22"],
-    ["another live failure", "running guest network: FAIL: hostfwd is not exactly tcp:127.0.0.1:2222-:22"],
+    [
+      "one guest still running",
+      "running guest network: FAIL: expected exactly one running guest, found 1",
+    ],
+    [
+      "a live netdev answering",
+      "running guest network: ok: user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22",
+    ],
+    [
+      "another live failure",
+      "running guest network: FAIL: hostfwd is not exactly tcp:127.0.0.1:2222-:22",
+    ],
   ] as const)
     it(`any live line but the stopped one is recorded verbatim and refuses the snapshot: ${name}`, {
       timeout: SLOW,
@@ -1547,7 +1568,10 @@ case "$1" in
   *) echo "unexpected" ;;
 esac`,
     );
-    stub(join(bin, "date"), `printf '%s\\n' "$*" >> "${hostCalls}"\nPATH=/usr/bin:/bin exec date "$@"`);
+    stub(
+      join(bin, "date"),
+      `printf '%s\\n' "$*" >> "${hostCalls}"\nPATH=/usr/bin:/bin exec date "$@"`,
+    );
     const r = spawnSync("bash", [CAPTURE, "start (step 2)"], {
       cwd,
       encoding: "utf8",
