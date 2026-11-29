@@ -8,7 +8,8 @@
  *
  * No VM, no SSH: the real actuator over a fake HCU.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { CuaOutcome, Screenshot } from "../../src/baseline/c1.ts";
@@ -24,7 +25,9 @@ import {
   parseActuatorState,
   stateFileRecorder,
 } from "../../src/pilot/hcu-actuator.ts";
-import { tmp } from "./helpers.ts";
+
+/** A fresh trial directory (local, so this test does not reach the pilot runner). */
+const tmp = () => mkdtempSync(join(tmpdir(), "myco-hcu-record-"));
 
 const SHOT: Screenshot = { mimeType: "image/png", data: "iVBORw0KGgo=" };
 
