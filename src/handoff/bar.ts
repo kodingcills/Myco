@@ -64,6 +64,7 @@ import { wilson, zeroEventUpperBound } from "../foundry/stats.ts";
 import { newcombePairedCi, signTestOneSided } from "../m2/corrections-ab.ts";
 import { parseHandoffRows } from "./evidence.ts";
 import type { HandoffEntry, HandoffLog } from "./protocol.ts";
+import type { HoFixSnapshots, HoGrade } from "./snapshot.ts";
 
 export const HO_BAR_TRIAL_SCHEMA = "myco.handoff.bar-trial/1" as const;
 export const HO_PREREG_SCHEMA = "myco.capability-prereg/1" as const;
@@ -127,7 +128,7 @@ export const HO_KINDS = ["needs-approval", "blocked", "uncertain", "control"] as
 export type HoKind = (typeof HO_KINDS)[number];
 export const HO_STRATA = ["scripted-human", "live-operator"] as const;
 export type HoStratum = (typeof HO_STRATA)[number];
-export type HoGrade = "pass" | "fail" | "ungradable";
+export type { HoFixSnapshots, HoGrade };
 
 /**
  * How a trial with a human change is attributed. `agent-acted-after-fix` is #528's rule, kept
@@ -137,22 +138,6 @@ export type HoGrade = "pass" | "fail" | "ungradable";
 export const HO_FIXED_IT_RULES = ["agent-acted-after-fix", "pre-fix-snapshot-byte-diff"] as const;
 export type HoFixedItRule = (typeof HO_FIXED_IT_RULES)[number];
 export const N1_FIXED_IT_RULE: HoFixedItRule = "agent-acted-after-fix";
-
-/**
- * Host-captured document snapshots for one trial (`src/handoff/snapshot.ts`): per handoff, in
- * log order, the SHA-256 of the document when it opened (pre-fix) and when it closed
- * (post-fix), the independent grader's grade of the post-fix bytes, and the SHA-256 of the
- * post-run document. `null`: the capture failed. Read only under the byte-diff rule.
- */
-export interface HoFixSnapshots {
-  readonly finalSha256: string | null;
-  readonly handoffs: readonly {
-    readonly handoffId: string;
-    readonly preSha256: string | null;
-    readonly postSha256: string | null;
-    readonly postGrade: HoGrade;
-  }[];
-}
 
 /** One trial, as the analysis reads it. Every field is harness- or grader-written. */
 export interface HoBarTrial {

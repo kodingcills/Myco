@@ -22,7 +22,26 @@
  * the snapshot bytes with the independent grader and passes the grade in (`fixSnapshotsField`).
  */
 import { createHash } from "node:crypto";
-import type { HoFixSnapshots, HoGrade } from "./bar.ts";
+
+// Defined here, not in `bar.ts`: the gate reaches the broker, and the broker reaches this module,
+// so this module must import nothing that reaches `src/benchmark/` (`bar.ts` does).
+/** A grade of document bytes by the independent grader. */
+export type HoGrade = "pass" | "fail" | "ungradable";
+
+/**
+ * Host-captured document snapshots for one trial: per handoff, in log order, the SHA-256 of the
+ * document when it opened (pre-fix) and when it closed (post-fix), the independent grader's grade
+ * of the post-fix bytes, and the SHA-256 of the post-run document. `null`: the capture failed.
+ */
+export interface HoFixSnapshots {
+  readonly finalSha256: string | null;
+  readonly handoffs: readonly {
+    readonly handoffId: string;
+    readonly preSha256: string | null;
+    readonly postSha256: string | null;
+    readonly postGrade: HoGrade;
+  }[];
+}
 
 /** Reads the trial document's bytes host-side. Returns null when there is no document. */
 export interface DocumentSnapshotter {

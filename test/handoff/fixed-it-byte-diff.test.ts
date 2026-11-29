@@ -750,4 +750,18 @@ describe("grader and gate independence", () => {
       }
     }
   });
+
+  it("the broker and the snapshot module never import the analysis (it reaches src/benchmark/)", () => {
+    // The gate reaches the broker; the broker reaches the snapshot module. Neither may reach
+    // `bar.ts`, which imports `src/benchmark/check.ts` (and through it the grader's modules).
+    for (const file of ["src/handoff/snapshot.ts", "src/handoff/broker.ts"]) {
+      const imports = [...readFileSync(file, "utf8").matchAll(/from\s+"([^"]+)"/g)].map(
+        (m) => m[1],
+      );
+      for (const i of imports) {
+        expect(i).not.toMatch(/(^|\/)bar\.ts$/);
+        expect(i).not.toMatch(/benchmark\//);
+      }
+    }
+  });
 });
