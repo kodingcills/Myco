@@ -11,6 +11,7 @@ import {
   gradeRequestForTask,
   type PublishedTask,
 } from "../../../src/baseline/hcu-shell/ledger.ts";
+import { loopEndCause } from "../../../src/baseline/hcu-shell/loop-policy.ts";
 import {
   type HcuShellRow,
   isHcuShellRow,
@@ -59,7 +60,8 @@ describe("arm row", () => {
       () => scripted([{ shell: "sha256", path: DOC }], true),
       "no-claim",
       false,
-      { kind: "agent", detail: "step budget exhausted without a claim" },
+      // #742 round 3: the shared loop-end cause (the gate arm's row records the same).
+      loopEndCause("step-budget"),
     ],
     [
       "boundary escape",
