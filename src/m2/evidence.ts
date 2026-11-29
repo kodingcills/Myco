@@ -520,7 +520,7 @@ function ineligibleOf(
 
 function costField(
   rows: readonly BenchmarkArmRow[],
-  key: keyof BenchmarkArmRow["cost"],
+  key: "modelUsd" | "wallClockS" | "vmS",
   verified: number,
 ): CostField {
   let total = 0;
