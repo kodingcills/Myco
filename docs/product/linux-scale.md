@@ -256,10 +256,11 @@ set's declared fixture digest, and U's desktop facts. It writes one directory:
   never as a digest of the name, so a short name cannot be brute-forced from it (#585); a JSON key
   that is not a plain identifier, or that holds an identity, appears as `<key>`; and the
   manifest's `counts.excluded` is closed over the exclusion codes (each a non-negative integer),
-  so no other key can appear there. Every file is read through `readRegularNoBlock`
-  (`src/integrity/nonblocking-read.ts`) on the file its `lstat` saw (#587): a path swapped for a
-  FIFO between the two is `NOT_REGULAR` at once instead of blocking, and one swapped for another
-  file is `SWAPPED`. `containerHashLedger` builds its ledger from the bytes the validation read,
+  so no other key can appear there. Every file is read through `readContainerFile`
+  (`src/dataset/nonblocking-read.ts`) on the file its `lstat` saw (#587). It is the technique of
+  `src/integrity/nonblocking-read.ts`, kept inside the module because the track U import boundary
+  forbids `src/integrity/`. A path swapped for a FIFO between the lstat and the read is
+  `NOT_REGULAR` at once instead of blocking, and one swapped for another file is `SWAPPED`. `containerHashLedger` builds its ledger from the bytes the validation read,
   never reading a file twice. It refuses:
   - links, non-regular files and hard links, and files over 64 MiB;
   - JSON nested deeper than 32;

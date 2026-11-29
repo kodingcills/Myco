@@ -57,7 +57,6 @@ import {
 } from "../../schemas/dataset-export.ts";
 import { validateSchema } from "../../schemas/validate.ts";
 import type { HashLedger } from "../export-guard/provenance.ts";
-import { type NoBlockReadRefusal, readRegularNoBlock } from "../integrity/nonblocking-read.ts";
 import {
   closeEpisode,
   closeRecordFields,
@@ -80,6 +79,7 @@ import {
   sha256Hex,
 } from "./episode.ts";
 import { type HygieneOptions, identityStrings, scanForLeaks } from "./hygiene.ts";
+import { type ContainerReadRefusal, readContainerFile } from "./nonblocking-read.ts";
 
 export { canonicalJson, sha256Hex };
 export const EXPORTER_VERSION = "myco-dataset-exporter/3";
@@ -704,7 +704,7 @@ function depthOf(value: unknown, limit: number): number {
  * fixed file name, a record index or a JSON path: never a value, and a foreign entry name only as
  * its sorted position `#<n>`, never a digest of it (#585). Empty means valid. NEVER throws and
  * never blocks: every read is guarded, a file is read only through a non-blocking open of the
- * file its lstat saw (`readRegularNoBlock`, #587), nesting is bounded before any recursive check,
+ * file its lstat saw (`readContainerFile`, ./nonblocking-read.ts, #587), nesting is bounded before any recursive check,
  * and anything unexpected is `VALIDATOR_ERROR`.
  *
  * Refuses: a root that is missing, not a directory or a link; any entry outside the layout,
@@ -766,7 +766,7 @@ function validateContainerReading(
 }
 
 /** The container problem a refused non-blocking read becomes (#587 item 3). */
-const READ_REFUSAL_PROBLEM: Readonly<Record<NoBlockReadRefusal, ContainerProblemCode>> = {
+const READ_REFUSAL_PROBLEM: Readonly<Record<ContainerReadRefusal, ContainerProblemCode>> = {
   missing: "MISSING",
   "not-regular": "NOT_REGULAR",
   swapped: "SWAPPED",
@@ -826,10 +826,7 @@ function checkContainer(
   const readText = (rel: string, label: string): string | null => {
     const st = plainStat(rel, "file", label);
     if (st === null) return null;
-    const read = readRegularNoBlock(join(dir, rel), {
-      maxBytes: CONTAINER_MAX_FILE_BYTES,
-      expect: st,
-    });
+    const read = readContainerFile(join(dir, rel), CONTAINER_MAX_FILE_BYTES, st);
     if (!read.ok) {
       problems.push(`${READ_REFUSAL_PROBLEM[read.code]} ${label}`);
       return null;
