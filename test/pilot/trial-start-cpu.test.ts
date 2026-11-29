@@ -342,6 +342,68 @@ describe("VmTrialStep: the trial-start CPU reading (#575)", () => {
     expect(step.trialStartCpu).toBeNull();
   });
 
+  it("a fault after the reset keeps its own fault: close() settles silently, logs nothing", async () => {
+    const { backend } = fakeBackend(async () => 471);
+    const log: string[] = [];
+    const step = newStep(
+      {
+        ...backend,
+        deploy: async () => {
+          throw new Error("deploy failed");
+        },
+      },
+      log,
+    );
+    const err = await step.prepare().then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(HarnessFault);
+    expect((err as HarnessFault).message).toBe(VM_FAULT.deploy);
+    await step.close();
+    expect(step.trialStartCpu).toEqual({ status: "missing", reason: "trial-ended-first" });
+    expect(log.filter((l) => l.includes("trial-start-cpu"))).toEqual([]);
+  });
+
+  it("a harness log that throws never escapes: prepare, the reading and capture all stand", async () => {
+    const throwingLog = () => {
+      throw new Error("log write failed");
+    };
+    for (const sampler of [undefined, async () => 471]) {
+      const { backend } = fakeBackend(sampler);
+      const step = new VmTrialStep(
+        { backend, repoRoot: ROOT, trialSnapshot: "trial-base-v4", log: throwingLog },
+        {
+          task: task1(),
+          runId: "k",
+          trialKey: "r1p-fc-v1-001-a1",
+          trialDir: tmp(),
+          signal: new AbortController().signal,
+        },
+      );
+      await step.prepare();
+      await vi.advanceTimersByTimeAsync(TRIAL_START_CPU_DELAY_MS);
+      const hc = await hostCapture(step);
+      expect(hc.trialStartCpu.status).toBe(sampler === undefined ? "missing" : "read");
+    }
+    const { backend } = fakeBackend(async () => 471);
+    const early = new VmTrialStep(
+      { backend, repoRoot: ROOT, trialSnapshot: "trial-base-v4", log: throwingLog },
+      {
+        task: task1(),
+        runId: "k",
+        trialKey: "r1p-fc-v1-001-a1",
+        trialDir: tmp(),
+        signal: new AbortController().signal,
+      },
+    );
+    await early.prepare();
+    expect((await hostCapture(early)).trialStartCpu).toEqual({
+      status: "missing",
+      reason: "trial-ended-first",
+    });
+  });
+
   it("the timer never holds the process open (unref'd)", async () => {
     vi.useRealTimers();
     const spy = vi.spyOn(globalThis, "setTimeout");

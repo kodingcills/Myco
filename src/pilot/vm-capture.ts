@@ -300,6 +300,7 @@ export class VmTrialStep {
   /** #575: the trial-start CPU reading once settled; null while pending or before the reset. */
   private cpuReading: TrialStartCpu | null = null;
   private cpuTimer: ReturnType<typeof setTimeout> | null = null;
+  private cpuLogged = false;
   private readonly paths: { readonly dir: string; readonly persisted: string };
   /** #751, measurement only: each pre-agent phase's duration, set once the phase completed. */
   private readonly timing: {
@@ -325,11 +326,27 @@ export class VmTrialStep {
     return this.cpuReading;
   }
 
-  /** Settle the reading once (the first settlement wins) and log it as a code. */
-  private settleCpu(r: TrialStartCpu): void {
+  /**
+   * Settle the reading once (the first settlement wins). `log`: write it to the harness log now
+   * (as a code); `close()` settles silently, since it also runs on a fault's path, and
+   * `capture()` logs it then.
+   */
+  private settleCpu(r: TrialStartCpu, log: boolean): void {
     if (this.cpuReading !== null) return;
     this.cpuReading = r;
-    (this.opts.log ?? (() => {}))(`${this.ctx.trialKey}: ${trialStartCpuLog(r)}`);
+    if (log) this.logCpu();
+  }
+
+  /** Log the settled reading once. A throwing log never escapes: the reading is optional. */
+  private logCpu(): void {
+    const r = this.cpuReading;
+    if (r === null || this.cpuLogged) return;
+    this.cpuLogged = true;
+    try {
+      (this.opts.log ?? (() => {}))(`${this.ctx.trialKey}: ${trialStartCpuLog(r)}`);
+    } catch {
+      // The reading is a measurement only; a log that fails changes nothing about the trial.
+    }
   }
 
   /**
@@ -340,7 +357,7 @@ export class VmTrialStep {
   private scheduleTrialStartCpu(readyAt: number): void {
     const backend = this.opts.backend;
     if (backend.qemuCpuSeconds === undefined) {
-      this.settleCpu({ status: "missing", reason: "no-sampler" });
+      this.settleCpu({ status: "missing", reason: "no-sampler" }, true);
       return;
     }
     const now = this.opts.now ?? Date.now;
@@ -367,6 +384,7 @@ export class VmTrialStep {
                   secondsSinceReady: Math.max(0, Math.round((at - readyAt) / 1000)),
                 }
               : { status: "missing", reason: "unreadable" },
+            true,
           );
         });
     }, this.opts.trialStartCpuDelayMs ?? TRIAL_START_CPU_DELAY_MS);
@@ -484,6 +502,7 @@ export class VmTrialStep {
       await this.close();
     }
     const persisted = new Uint8Array(bytes);
+    this.logCpu(); // #575: a reading `close()` settled is logged here, on the capture's path
     const provenance = {
       schema: HOST_CAPTURE_SCHEMA,
       trialKey: this.ctx.trialKey,
@@ -511,7 +530,7 @@ export class VmTrialStep {
       this.cpuTimer = null;
     }
     if (this.timing.resetMs !== null)
-      this.settleCpu({ status: "missing", reason: "trial-ended-first" });
+      this.settleCpu({ status: "missing", reason: "trial-ended-first" }, false);
     const c = this.channel;
     this.channel = null;
     if (c !== null) await c.close().catch(() => {});
