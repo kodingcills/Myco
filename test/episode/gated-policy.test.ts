@@ -395,6 +395,25 @@ describe("round 2, D3: the run record takes only a checked log, refused by code"
         throw new Error(MARKER);
       },
     });
+    // A well-behaved accessor is refused too: the record is plain data, read once.
+    let reads = 0;
+    const accessor = { ...REC };
+    Object.defineProperty(accessor, "configSha256", {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return REC.configSha256;
+      },
+    });
+    const entryAccessor = {
+      ...REC,
+      entries: REC.entries.map((x, i) => {
+        if (i !== 0) return x;
+        const o = { ...x };
+        Object.defineProperty(o, "code", { enumerable: true, get: () => x.code });
+        return o;
+      }),
+    };
     class Rec {
       constructor() {
         Object.assign(this, REC);
@@ -416,6 +435,8 @@ describe("round 2, D3: the run record takes only a checked log, refused by code"
       ["decisions null", () => ({ ...REC, decisions: null }), "POLICY_RECORD_INVALID"],
       ["an extra field", () => ({ ...REC, rules: ["keep-original"] }), "POLICY_RECORD_INVALID"],
       ["a throwing getter", () => getter, "POLICY_RECORD_INVALID"],
+      ["an accessor", () => accessor, "POLICY_RECORD_INVALID"],
+      ["an accessor in an entry", () => entryAccessor, "POLICY_RECORD_INVALID"],
       [
         "record() throws",
         () => {
@@ -429,6 +450,8 @@ describe("round 2, D3: the run record takes only a checked log, refused by code"
       expect(await refusal(runGatedTrial({ ...opts, policy: structural(record) })), name).toBe(
         code,
       );
+      // The shape is checked before any value is read: no getter ever runs.
+      expect(reads, name).toBe(0);
     }
   });
 
@@ -447,6 +470,9 @@ describe("round 2, D3: the run record takes only a checked log, refused by code"
       ["taskId missing", (({ taskId: _t, ...r }) => r)(REC)],
       ["configSha256 short", { ...REC, configSha256: "9".repeat(63) }],
       ["configSha256 upper", { ...REC, configSha256: "A".repeat(64) }],
+      // A regular expression would coerce these through toString: refused as not strings.
+      ["configSha256 an object", { ...REC, configSha256: { toString: () => "9".repeat(64) } }],
+      ["policyId an object", e(1, { policyId: { toString: () => "pol-0123456789ab" } })],
       ["truncated not boolean", { ...REC, truncated: "false" }],
       ["decisions extra key", { ...REC, decisions: { ...REC.decisions, other: 0 } }],
       ["decisions negative", { ...REC, decisions: { ...REC.decisions, allow: -1 } }],

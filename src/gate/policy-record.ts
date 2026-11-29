@@ -120,7 +120,8 @@ const DECISION_KEYS = ["allow", "deny", "requireApproval"].join();
 const ENTRY_KEYS = ["actionSeq", "actuator", "code", "decision", "policyId"].join();
 
 function isPlain(v: unknown): v is Record<string, unknown> {
-  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  if (typeof v !== "object" || v === null) return false;
+  // An array, a class instance or a proxy of one has another prototype.
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
 }
@@ -167,17 +168,18 @@ function check(raw: unknown, trial: GatedTrialRef): GatedPolicyRead {
   const tally = { allow: 0, deny: 0, requireApproval: 0 };
   const entries: GatedPolicyEntry[] = [];
   for (let i = 0; i < list.length; i++) {
-    const desc = Object.getOwnPropertyDescriptor(list, i);
-    if (desc === undefined || !("value" in desc)) return invalid;
-    const e: unknown = desc.value;
+    // Read through the descriptor so no getter runs: a hole or an accessor reads as undefined.
+    const e: unknown = Object.getOwnPropertyDescriptor(list, i)?.value;
     if (!isPlain(e) || !hasExactly(e, ENTRY_KEYS)) return invalid;
-    const { actionSeq, actuator, policyId, decision, code } = e;
+    const { actionSeq, actuator, policyId, decision } = e;
+    const code = e.code as string;
     if (actionSeq !== i + 1) return invalid;
-    if (typeof actuator !== "string" || !ACTUATORS.has(actuator)) return invalid;
+    // A Set holds strings and never coerces; a regular expression does, hence `typeof` there.
+    if (!ACTUATORS.has(actuator as string)) return invalid;
     if (policyId !== null && (typeof policyId !== "string" || !POLICY_ID.test(policyId)))
       return invalid;
-    if (typeof decision !== "string" || !DECISIONS.has(decision)) return invalid;
-    if (typeof code !== "string" || !CODES.has(code)) return invalid;
+    if (!DECISIONS.has(decision as string)) return invalid;
+    if (!CODES.has(code)) return invalid;
     // One the guard can write (the same rules as `validateEpisode`'s POLICY check).
     const ok =
       code === "POLICY_ALLOWED"
