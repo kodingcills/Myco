@@ -11,7 +11,7 @@
  * by a host binary fails the test instead of reading the real host.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -198,17 +198,20 @@ let dir = "";
 const SPAWN_TIMEOUT_MS = 20_000;
 
 /**
- * Every spawn of this file. Capped below every test's timeout (verifier D2): spawnSync
- * blocks the event loop, so vitest's own timer cannot fire while the child runs; this cap
- * is what ends a hang, and a killed child throws instead of returning a result.
+ * Every spawn of this file (the `run` helper and the three inline python3 drivers; round 2
+ * B2). Capped below every test's timeout (verifier D2): spawnSync blocks the event loop,
+ * so vitest's own timer cannot fire while the child runs; this cap is what ends a hang,
+ * and a killed child throws instead of returning a result. The source scan below fails if
+ * any other spawnSync call is added.
  */
 function spawnCapped(
   cmd: string,
   args: string[],
   env: Record<string, string>,
   timeout = SPAWN_TIMEOUT_MS,
+  input?: string,
 ) {
-  const r = spawnSync(cmd, args, { encoding: "utf8", env, timeout, killSignal: "SIGKILL" });
+  const r = spawnSync(cmd, args, { encoding: "utf8", env, input, timeout, killSignal: "SIGKILL" });
   if (r.error) throw new Error(`guest-egress spawn failed: ${r.error.message}`);
   return r;
 }
@@ -222,6 +225,17 @@ describe("spawnCapped (verifier D2)", () => {
       spawnCapped("bash", ["-c", "sleep 3; true"], { PATH: "/usr/bin:/bin" }, 300),
     ).toThrow(/guest-egress spawn failed: .*ETIMEDOUT/);
     expect(Date.now() - t0).toBeLessThan(2_500);
+  });
+  it("passes stdin through to the child", () => {
+    const r = spawnCapped("cat", [], { PATH: "/usr/bin:/bin" }, SPAWN_TIMEOUT_MS, "piped");
+    expect(r.stdout).toBe("piped");
+  });
+  it("is the only spawnSync call in this file (round 2 B2, G4)", () => {
+    // Every other spawn goes through the cap. Read from disk, not imported: a new direct
+    // spawnSync call, or execSync/execFileSync, would hang uncapped.
+    const src = readFileSync(import.meta.filename, "utf8");
+    expect(src.match(/\bspawnSync\(/g)).toHaveLength(1);
+    expect(src).not.toMatch(/\bexec(File)?Sync\(/);
   });
 });
 
@@ -863,13 +877,12 @@ for i in range(2, len(argv)):
         if ";" in v and any(M in line for line in g.argv_lines(bad)): leaks.append(("argv", i))
 print(json.dumps({"n": n, "refused": refused, "leaks": leaks[:5]}))
 `;
-    const r = spawnSync(
+    const r = spawnCapped(
       "python3",
       ["-I", "-c", driver, join(import.meta.dirname, "..", "scripts")],
-      {
-        input: JSON.stringify(utmDefaultArgv()),
-        encoding: "utf8",
-      },
+      { PATH: "/usr/bin:/bin" },
+      SPAWN_TIMEOUT_MS,
+      JSON.stringify(utmDefaultArgv()),
     );
     expect(r.stderr).toBe("");
     const out = JSON.parse(r.stdout) as { n: number; refused: number; leaks: unknown[] };
@@ -1092,12 +1105,11 @@ except g.Refused as e:
     print("FAIL:", e)
 `;
   const go = (badExec: string) =>
-    spawnSync(
+    spawnCapped(
       "python3",
       ["-I", "-c", driver(badExec), join(import.meta.dirname, "..", "scripts")],
       {
-        encoding: "utf8",
-        env: { PATH: "/usr/bin:/bin" },
+        PATH: "/usr/bin:/bin",
       },
     );
 
@@ -1125,10 +1137,14 @@ try:
 except g.Refused as e:
     print("FAIL:", e)
 `;
-    const r = spawnSync("python3", ["-I", "-c", code, join(import.meta.dirname, "..", "scripts")], {
-      encoding: "utf8",
-      env: { PATH: "/usr/bin:/bin", MYCO_PROCARGS_DIR: pa },
-    });
+    const r = spawnCapped(
+      "python3",
+      ["-I", "-c", code, join(import.meta.dirname, "..", "scripts")],
+      {
+        PATH: "/usr/bin:/bin",
+        MYCO_PROCARGS_DIR: pa,
+      },
+    );
     expect(r.stderr).toBe("");
     expect(r.stdout).toContain("FAIL: no procargs for pid 2");
   });
