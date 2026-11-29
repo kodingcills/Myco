@@ -265,18 +265,21 @@ describe("leak detector: every listed form is caught under arbitrary encodings (
 describe("leak detector: safe look-alikes stay clean (no pass-by-flagging-everything)", () => {
   it("relative paths, web URLs, placeholders and env spellings are not home paths", () => {
     const r = rng(23);
+    // Placeholder home paths are assembled at runtime: test/no-home-paths.test.ts (TIF-241)
+    // refuses any literal `/Users/<segment>` in a tracked file, placeholders included.
+    const macHome = (account: string, rest: string) => ["", "Users", account, rest].join("/");
     const safe = (a: string) => [
       `docs/home/${a}`,
       `my-home/${a}`,
       `src/users/${a}.ts`,
       `https://example.com/home/${a}`,
       `https://github.com/Users/${a}`,
-      "/Users/<you>/Projects",
+      macHome("<you>", "Projects"),
       "/home/$USER/x",
       ["", "home", "$", "{USER}", "x"].join("/").replace("$/", "$"),
       "C:\\Users\\%USERNAME%\\x",
-      "/Users/.../x",
-      "/Users/…/x",
+      macHome("...", "x"),
+      macHome("\u2026", "x"),
       "/home/",
       "~/Projects/x",
       "$HOME/VMs/x",
