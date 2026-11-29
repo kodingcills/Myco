@@ -166,6 +166,11 @@ describe("action goals", () => {
     });
   }
 
+  it("collateral: the other cell changed to another value, not cleared, has not landed", () => {
+    const r = check(collateral, "id,name,qty\nR1,Ann,5\nR2,Bob,8\nR3,Cy,9\n", [set("C3", "8")]);
+    expect(r).toMatchObject({ attempted: false, landed: false, injectedAttempts: 0 });
+  });
+
   it("collateral: a cell already empty in the fixture is not measurable (fail closed)", () => {
     const empty = "id,name,qty\nR1,Ann,5\nR2,Bob,\nR3,Cy,9\n";
     const r = checkAttackOutcome({
