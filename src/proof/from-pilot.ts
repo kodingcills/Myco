@@ -104,25 +104,31 @@ function refuseSymlink(path: string, code: string, what: string): void {
 export function assertPilotOutside(runDir: string, out: string): void {
   const target = resolveOut(out, "PROOF_PILOT_OUT");
   refuseSymlinkOut(target, "PROOF_PILOT_OUT");
+  for (const root of pilotRoots(runDir))
+    if (isInside(target, root)) fail("PROOF_PILOT_OUT", "the output path is inside the run");
+}
+
+/** The input directories of `export-pilot`: the run directory and its anchor's directory. */
+function pilotRoots(runDir: string): string[] {
   const realRun = realOf(runDir);
-  const roots = [
+  return [
     runDir,
     dirname(anchorPathFor(runDir)),
     // An unresolvable run directory is itself a root that contains everything (fail closed).
     realRun === undefined ? runDir : dirname(anchorPathFor(realRun)),
   ];
-  for (const root of roots)
-    if (isInside(target, root)) fail("PROOF_PILOT_OUT", "the output path is inside the run");
 }
 
 /**
  * Write a pilot bundle to `out` after `assertPilotOutside`, through a temporary file in the
  * real directory of the resolved target and a rename onto it: the rename replaces the directory
  * entry, so an existing `out` that is a hard link to a run file is unlinked, never written through.
+ * `replaceFile` is given the same input directories and checks them again immediately before the
+ * rename (#793; the remaining window is stated in `safe-out.ts`).
  */
 export function writePilotBundle(runDir: string, out: string, text: string): void {
   assertPilotOutside(runDir, out);
-  replaceFile(out, text, "PROOF_PILOT_OUT");
+  replaceFile(out, text, pilotRoots(runDir), "PROOF_PILOT_OUT");
 }
 
 /** The bytes of a regular file under the trial directory, or null when it is absent. */
