@@ -231,10 +231,22 @@ describe("#832 NB3: the row-count cap (LEDGER_ROW_CAP, code ledger-row-cap)", ()
     expect(indexReads()).toBe(0);
   });
 
-  it("a container reporting Number.MAX_SAFE_INTEGER rows is refused at once", () => {
-    const { rows, indexReads } = longProxy(Number.MAX_SAFE_INTEGER);
+  it("a container reporting Number.MAX_SAFE_INTEGER rows is refused at once, before its keys are listed", () => {
+    let indexReads = 0;
+    const rows = new Proxy([] as unknown[], {
+      get(target, key, receiver) {
+        if (key === "length") return Number.MAX_SAFE_INTEGER;
+        if (typeof key === "string" && /^\d+$/.test(key)) indexReads++;
+        return Reflect.get(target, key, receiver);
+      },
+      // The cap is checked before the own keys are read: a snapshot that reached this would
+      // be past the cap (and, without one, would loop until memory ran out).
+      ownKeys() {
+        throw new Error("own keys listed past the cap");
+      },
+    });
     expect(snapshotRowContainer(rows)).toEqual({ kind: "cap", length: Number.MAX_SAFE_INTEGER });
-    expect(indexReads()).toBe(0);
+    expect(indexReads).toBe(0);
   });
 
   it("a container of exactly LEDGER_ROW_CAP rows is read in full (the cap is not off by one)", () => {
