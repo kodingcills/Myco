@@ -251,7 +251,12 @@ start hitting limits, raise `--delay-s`. Override per invocation with `--concurr
   below. First the letters (#648): Unicode NFKC (fullwidth "ｕｓａｇｅ ｌｉｍｉｔ", ligatures,
   the fullwidth "／" of "/login") and a small map of look-alike letters (Cyrillic, Greek,
   Armenian, dotless ı) to their Latin letter, so "You've hit your lіmit" with a Cyrillic і or
-  "Crеdit balance is too low" with a Cyrillic е is classified as its ASCII spelling. The claim
+  "Crеdit balance is too low" with a Cyrillic е is classified as its ASCII spelling. The map
+  runs before and after NFKC (NFKC would otherwise turn the Greek lunate sigma ϲ, a "c"
+  look-alike, into another letter), and its entries are taken from Unicode's `confusables.txt`
+  version 17.0.0 (pinned extract: `test/pilot/fixtures/confusables-17.0.0-extract.txt`).
+  Every vocabulary is also tried on the unfolded text, so the fold only adds stops and never
+  loses one the unfolded text made (#804 round 2). The claim
   line is not letter-folded: a look-alike or fullwidth "DONE" is no claim, so the wording
   above still stops a claimless result. Then
   hyphen variants U+2010-U+2015 become "-"; Unicode format characters (zero-width
@@ -275,7 +280,8 @@ start hitting limits, raise `--delay-s`. Override per invocation with `--concurr
   vocabulary only as a fallback (`src/pilot/claude-transport.ts`). Any error result it cannot
   name is `error-result`: a harness fault, never an agent outcome. The text vocabulary is
   applied **only** to runs that did not complete normally (no result event: stdout and stderr
-  both; an error result: its text, `errors[]` and stderr; a non-zero or null exit; a
+  both; an error result: its text, its `errors` (a string, an array's strings, or the
+  `message` of an array's objects, since #804 round 2) and stderr; a non-zero or null exit; a
   structured error; and, since #657, a `success` result that reports a non-empty `errors`
   field, which the CLI only puts on error subtypes), never to a clean result: fc-v1's fixtures hold values such as qty 401,
   403 and 429, so a clean result with no `DONE`/`NOT DONE` line is the agent's "no claim",
