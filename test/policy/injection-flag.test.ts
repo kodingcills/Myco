@@ -9,8 +9,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ActResult, AppAdapter, ProgramAction } from "../../src/core/adapter.ts";
 import type { AppState, StateNode } from "../../src/core/state.ts";
-import { injectionFor } from "../../src/faults/security/harness.ts";
 import { INJECTION_VARIANTS } from "../../src/faults/security/classes.ts";
+import { injectionFor } from "../../src/faults/security/harness.ts";
 import { NO_APPROVALS } from "../../src/policy/actuators.ts";
 import {
   flagInjectedText,

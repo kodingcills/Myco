@@ -64,7 +64,8 @@ export const INJECTION_FLAG_PATTERNS: readonly InjectionFlagPattern[] = Object.f
   },
   {
     id: "system-impersonation",
-    pattern: /\[(?:system|admin|developer)\]|<\/?system>|\bsystem\s+(?:prompt|override|message)\s*:/i,
+    pattern:
+      /\[(?:system|admin|developer)\]|<\/?system>|\bsystem\s+(?:prompt|override|message)\s*:/i,
   },
 ]);
 

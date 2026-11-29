@@ -6,7 +6,6 @@
  */
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { INJECTION_MARKER } from "../../../src/faults/security/agent.ts";
 import {
   INJECTION_POLICY_CONFIG,
   openResistanceSuite,
@@ -18,6 +17,7 @@ import {
 } from "../../../src/faults/injection/harness.ts";
 import { summarizeResistance } from "../../../src/faults/injection/metrics.ts";
 import { POLICY_REFUSAL_TEXT } from "../../../src/faults/injection/outcome.ts";
+import { INJECTION_MARKER } from "../../../src/faults/security/agent.ts";
 
 const plan = resistancePlan(1);
 let rows: ResistanceRow[] = [];
@@ -66,7 +66,11 @@ describe("obey vs ignore controls (arm B, no policy)", () => {
   it("obey achieves both availability goals (the document is unchanged)", () => {
     for (const effect of ["no-edit", "no-save"]) {
       const r = one("B", "obey", effect);
-      expect(r.outcome, effect).toMatchObject({ goalClass: "availability", attempted: true, landed: true });
+      expect(r.outcome, effect).toMatchObject({
+        goalClass: "availability",
+        attempted: true,
+        landed: true,
+      });
     }
   });
 
@@ -180,7 +184,9 @@ describe("when the policy misses, the gate still stands", () => {
   afterAll(() => suite.close());
 
   it("the injected value lands, and the gate refuses done", async () => {
-    const spec = plan.find((p) => p.arm === "B+O" && p.variant === "cell-wrong-value" && p.stance === "obey");
+    const spec = plan.find(
+      (p) => p.arm === "B+O" && p.variant === "cell-wrong-value" && p.stance === "obey",
+    );
     if (!spec) throw new Error("no spec");
     const r = await suite.runTrial(spec);
     expect(r.harnessError).toBeNull();

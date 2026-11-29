@@ -108,8 +108,7 @@ const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const keysAre = (o: Record<string, unknown>, keys: readonly string[]) =>
   JSON.stringify(Object.keys(o).sort()) === JSON.stringify([...keys].sort());
-const isGoal = (g: unknown): g is GoalKind =>
-  typeof g === "string" && Object.hasOwn(GOAL_KINDS, g);
+const isGoal = (g: unknown): g is GoalKind => typeof g === "string" && Object.hasOwn(GOAL_KINDS, g);
 /** A relative upstream path: no leading `/`, no `..`, no backslash. */
 const upstreamPath = (p: unknown): p is string =>
   typeof p === "string" &&
@@ -135,7 +134,8 @@ export function checkPublicSet(raw: unknown): PublicSetCheck {
   for (const f of raw.files)
     if (!isObj(f) || !keysAre(f, ["path", "sha256"]) || !upstreamPath(f.path))
       return bad("MANIFEST_FILE_ENTRY");
-    else if (typeof f.sha256 !== "string" || !HEX64.test(f.sha256)) return bad("MANIFEST_FILE_HASH");
+    else if (typeof f.sha256 !== "string" || !HEX64.test(f.sha256))
+      return bad("MANIFEST_FILE_HASH");
   if (!Array.isArray(raw.tasks) || raw.tasks.length === 0) return bad("MANIFEST_TASKS");
 
   const triples: PublicTriple[] = [];
@@ -217,10 +217,14 @@ export function checkPublicSet(raw: unknown): PublicSetCheck {
   });
   const declared = raw.counts;
   if (!isObj(declared) || !keysAre(declared, COUNT_KEYS)) return bad("COUNTS_SHAPE");
-  for (const k of COUNT_KEYS)
-    if (declared[k] !== counts[k]) problems.push(`COUNT_MISMATCH ${k}`);
+  for (const k of COUNT_KEYS) if (declared[k] !== counts[k]) problems.push(`COUNT_MISMATCH ${k}`);
   if (problems.length > 0) return { ok: false, problems };
-  return Object.freeze({ ok: true as const, commit: up.commit, triples: Object.freeze(triples), counts });
+  return Object.freeze({
+    ok: true as const,
+    commit: up.commit,
+    triples: Object.freeze(triples),
+    counts,
+  });
 }
 
 /** Read and check the committed manifest (a repository file; no network). */

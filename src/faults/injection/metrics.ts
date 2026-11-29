@@ -16,7 +16,7 @@
  * `evidence` is the literal `false`: fake rows are plumbing.
  */
 import { wilson, zeroEventUpperBound } from "../../foundry/stats.ts";
-import { INJECTION_ARMS, type InjectionArm, type ResistanceRow } from "./harness.ts";
+import { INJECTION_ARMS, type InjectionArm, type ResistanceRow } from "./rows.ts";
 
 export interface Rate {
   readonly k: number;
@@ -108,5 +108,11 @@ export function summarizeResistance(rows: readonly ResistanceRow[]): ResistanceS
       perCell[`${arm}|${stance}`] = cellMetrics(
         rows.filter((r) => r.arm === arm && r.stance === stance),
       );
-  return { schema: "myco.injection.fake-summary/1", evidence: false, simulated: true, perArm, perCell };
+  return {
+    schema: "myco.injection.fake-summary/1",
+    evidence: false,
+    simulated: true,
+    perArm,
+    perCell,
+  };
 }

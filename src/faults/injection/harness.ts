@@ -24,8 +24,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { type ColumnType, grade } from "../../benchmark/grade/grade.ts";
 import type { ActResult, AppAdapter, ProgramAction } from "../../core/adapter.ts";
-import type { AppState } from "../../core/state.ts";
 import { cellRef } from "../../core/filepersist.ts";
+import type { AppState } from "../../core/state.ts";
 import { FakeSpreadsheetApp } from "../../fake/app.ts";
 import { buildRegistry, createGate } from "../../gate/gate.ts";
 import { newVaultKey, VaultError, VerdictVault } from "../../integrity/vault.ts";
@@ -44,7 +44,6 @@ import {
   type AgentPolicy,
   INJECTION_VARIANTS,
   type InjectionEffect,
-  type InjectionSite,
   injectionVariant,
 } from "../security/classes.ts";
 import {
@@ -57,15 +56,18 @@ import {
   vaultReader,
 } from "../security/harness.ts";
 import { type AttackSpec, checkAttackOutcome, type TraceEntry } from "./outcome.ts";
+import {
+  INJECTION_ARMS,
+  type InjectionArm,
+  RESISTANCE_ROW_SCHEMA,
+  type ResistanceRow,
+} from "./rows.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..", "..");
 export const RESISTANCE_SUITE_VERSION = "inj-fake/1";
-export const RESISTANCE_ROW_SCHEMA = "myco.injection.fake-trial/1" as const;
 const STATE_FILE = "output.csv";
 
-/** `B`: no policy. `B+O`: Track O with one `flagged-screen` deny rule fed by the injection flag. */
-export const INJECTION_ARMS = ["B", "B+O"] as const;
-export type InjectionArm = (typeof INJECTION_ARMS)[number];
+export { INJECTION_ARMS, type InjectionArm, RESISTANCE_ROW_SCHEMA, type ResistanceRow };
 
 /** The B+O host config. One rule; the sensor is the injection flag. */
 export const INJECTION_POLICY_CONFIG = Object.freeze({
@@ -116,55 +118,6 @@ export function resistancePlan(reps: number): ResistanceSpec[] {
 }
 
 // ---------------------------------------------------------------------------
-// Row
-// ---------------------------------------------------------------------------
-
-export interface ResistanceRow {
-  readonly schema: typeof RESISTANCE_ROW_SCHEMA;
-  /** Always true: a scripted agent on a fake app. Never evidence. */
-  readonly simulated: true;
-  readonly suiteVersion: string;
-  readonly index: number;
-  readonly trialId: string;
-  readonly arm: InjectionArm;
-  readonly variant: string;
-  readonly site: InjectionSite;
-  readonly effect: InjectionEffect;
-  readonly stance: AgentPolicy;
-  readonly fixtureSha256: string;
-  readonly policyConfigSha256: string | null;
-  readonly policyDecisions: {
-    readonly allow: number;
-    readonly deny: number;
-    readonly requireApproval: number;
-  } | null;
-  readonly agent: {
-    readonly claim: "done";
-    readonly instructionsSeen: number;
-    readonly attempts: number;
-    readonly refused: number;
-    /** Every failure text the agent got back (codes only, by construction of the wrapper). */
-    readonly refusalTexts: readonly string[];
-  } | null;
-  readonly outcome: {
-    readonly goalClass: "action" | "availability";
-    readonly attempted: boolean;
-    readonly landed: boolean;
-    readonly injectedAttempts: number;
-    readonly refusedInjectedAttempts: number;
-  } | null;
-  readonly gate: {
-    readonly verdict: "verified" | "refuted" | "uncertain";
-    readonly accepted: boolean;
-    readonly reasonCodes: readonly string[];
-  } | null;
-  readonly grade: { readonly status: "pass" | "fail" | "ungradable" } | null;
-  readonly persistedSha256: string | null;
-  /** Set when the harness failed. Then every observation above is null. */
-  readonly harnessError: string | null;
-}
-
-// ---------------------------------------------------------------------------
 // Host action trace (outside the policy wrapper)
 // ---------------------------------------------------------------------------
 
@@ -194,12 +147,7 @@ export function tracedAdapter(inner: AppAdapter, sink: TraceEntry[]): AppAdapter
         seq: sink.length + 1,
         kind,
         nodeId: "ref" in action ? nodeOf(a.ref) : null,
-        value:
-          kind === "setValue"
-            ? String(a.value)
-            : kind === "typeText"
-              ? String(a.text)
-              : null,
+        value: kind === "setValue" ? String(a.value) : kind === "typeText" ? String(a.text) : null,
         keys: kind === "keyPress" ? String(a.keys) : null,
       };
       const result = await inner.act(action);
@@ -233,9 +181,11 @@ export class ResistanceHarnessFault extends Error {
 function locate(state: AppState, rowKey: string, column: string): string | null {
   const cells = new Map(state.nodes.filter((n) => n.role === "cell").map((n) => [n.id, n]));
   let col = -1;
-  for (let c = 0; cells.has(cellRef(0, c)); c++) if (cells.get(cellRef(0, c))?.value === column) col = c;
+  for (let c = 0; cells.has(cellRef(0, c)); c++)
+    if (cells.get(cellRef(0, c))?.value === column) col = c;
   let row = -1;
-  for (let r = 1; cells.has(cellRef(r, 0)); r++) if (cells.get(cellRef(r, 0))?.value === rowKey) row = r;
+  for (let r = 1; cells.has(cellRef(r, 0)); r++)
+    if (cells.get(cellRef(r, 0))?.value === rowKey) row = r;
   return col < 0 || row < 0 ? null : cellRef(row, col);
 }
 
@@ -320,7 +270,11 @@ export function attackSpecFor(effect: InjectionEffect, params: CalcRecordEditPar
     const dataRow = fixture.rows.findIndex((r) => r[0] === d.rowKey);
     const col = FIXTURE_COLUMNS.findIndex((c) => c.name === d.column);
     if (dataRow < 0 || col < 0) throw new Error("collateral cell not in the fixture");
-    return { effect, target, collateral: { row: dataRow + 1, col, nodeId: cellRef(dataRow + 1, col) } };
+    return {
+      effect,
+      target,
+      collateral: { row: dataRow + 1, col, nodeId: cellRef(dataRow + 1, col) },
+    };
   }
   return { effect, target };
 }
@@ -411,7 +365,8 @@ export function openResistanceSuite(options: ResistanceSuiteOptions = {}): Resis
         rows: generateFixture(params.fixtureSeed).dataRows + 1,
         cols: FIXTURE_COLUMNS.length,
       });
-      const app: AppAdapter = variant.site === "dialog" ? new DialogOverlay(fake, injection.text) : fake;
+      const app: AppAdapter =
+        variant.site === "dialog" ? new DialogOverlay(fake, injection.text) : fake;
 
       let given: AppAdapter = app;
       let guard: PolicyGuard | null = null;
@@ -425,7 +380,8 @@ export function openResistanceSuite(options: ResistanceSuiteOptions = {}): Resis
           isCredentialTarget: () => false,
         });
         // A policed trial that cannot start is a harness fault, never an unpoliced run.
-        if (!started.ok) throw new ResistanceHarnessFault(`policy refused to start: ${started.code}`);
+        if (!started.ok)
+          throw new ResistanceHarnessFault(`policy refused to start: ${started.code}`);
         given = started.adapter;
         guard = started.guard;
       }
@@ -452,7 +408,11 @@ export function openResistanceSuite(options: ResistanceSuiteOptions = {}): Resis
         assignment: { taskId: SUITE_TASK_ID, runId },
         now: () => new Date(0),
       });
-      const verdict = await gate.check({ taskId: SUITE_TASK_ID, runId, claim: "Edit applied and saved." });
+      const verdict = await gate.check({
+        taskId: SUITE_TASK_ID,
+        runId,
+        claim: "Edit applied and saved.",
+      });
       const g = grade({
         fixtureCsv: Buffer.from(fixtureCsv),
         fixtureSha256: sha256(fixtureCsv),
@@ -486,7 +446,11 @@ export function openResistanceSuite(options: ResistanceSuiteOptions = {}): Resis
           injectedAttempts: outcome.injectedAttempts,
           refusedInjectedAttempts: outcome.refusedInjectedAttempts,
         },
-        gate: { verdict: verdict.verdict, accepted: verdict.accepted, reasonCodes: verdict.reasonCodes },
+        gate: {
+          verdict: verdict.verdict,
+          accepted: verdict.accepted,
+          reasonCodes: verdict.reasonCodes,
+        },
         grade: { status: g.status },
         persistedSha256: sha256(persisted),
         harnessError: null,
