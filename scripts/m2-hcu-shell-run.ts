@@ -12,7 +12,8 @@
  *
  * `launch` prints the plan, then refuses unless every real-run precondition holds
  * (`src/baseline/hcu-shell-live/refusals.ts`: the flag, the printed plan hash, the lead's GO,
- * the subscription preflight, #546's cold-boot guard, the VM lock held by vm-session.sh). It
+ * the subscription preflight, #546's cold-boot guard, the VM lock held by vm-session.sh), then,
+ * only when they all hold, #604 F1's `claude auth status` login check (codes only). It
  * never reads, requires or falls back to an Anthropic API key. Start `launch` with
  * `node --import tsx`, never `npx tsx`: a Node launcher replaces FD 9, so the VM lock that
  * `vm-session.sh` holds would never reach this process or the reset (round-2 verifier D4).
@@ -35,7 +36,7 @@ import {
   PlannerHalt,
   PROBE_SCREENSHOT,
 } from "../src/baseline/hcu-shell-live/planner.ts";
-import { liveRefusals } from "../src/baseline/hcu-shell-live/refusals.ts";
+import { gatedHcuLaunch } from "../src/baseline/hcu-shell-live/refusals.ts";
 import {
   demoTasks,
   EXIT,
@@ -157,38 +158,46 @@ try {
     case "launch": {
       const dir = need("--out");
       printPlan();
-      const refusals = liveRefusals({
-        repoRoot: ROOT,
-        planSha256: sha,
-        launchRealTrials: rest.includes("--launch-real-trials"),
-        pinnedPlanSha256: flag("--plan-sha256"),
-        envNames: Object.keys(process.env),
-        vmLockHeld: lockOwnedByAncestor(),
-      });
-      if (refusals.length > 0) {
-        err(`refusing to launch the hcu+shell arm:\n${refusals.map((r) => `  - ${r}\n`).join("")}`);
+      // The real-run refusals, then #604 F1's login check; the planner, the live VM environment
+      // and the run are built only when both pass (`gatedHcuLaunch`).
+      const gated = await gatedHcuLaunch(
+        {
+          repoRoot: ROOT,
+          planSha256: sha,
+          launchRealTrials: rest.includes("--launch-real-trials"),
+          pinnedPlanSha256: flag("--plan-sha256"),
+          envNames: Object.keys(process.env),
+          vmLockHeld: lockOwnedByAncestor(),
+        },
+        { spawn, command: "claude", env: process.env },
+        () =>
+          runHcuShell({
+            outDir: dir,
+            repoRoot: ROOT,
+            tasks,
+            plan,
+            env: liveEnvironment(ROOT, defaultLiveDeps(ROOT), plan.hcuGuestCommand),
+            planner: createSubscriptionPlanner({
+              spawn,
+              command: "claude",
+              env: process.env,
+              cwd: resolve(dir),
+              price,
+            }),
+            plannerModelId: HCU_PLANNER_MODEL,
+            resume: rest.includes("--resume"),
+            ...(maxTrials() === undefined ? {} : { maxTrials: maxTrials() }),
+            log: (l) => err(`${l}\n`),
+          }),
+      );
+      if (gated.result === null) {
+        err(
+          `refusing to launch the hcu+shell arm:\n${gated.refusals.map((r) => `  - ${r}\n`).join("")}`,
+        );
         process.exitCode = 3;
         break;
       }
-      const planner = createSubscriptionPlanner({
-        spawn,
-        command: "claude",
-        env: process.env,
-        cwd: resolve(dir),
-        price,
-      });
-      const r = await runHcuShell({
-        outDir: dir,
-        repoRoot: ROOT,
-        tasks,
-        plan,
-        env: liveEnvironment(ROOT, defaultLiveDeps(ROOT), plan.hcuGuestCommand),
-        planner,
-        plannerModelId: HCU_PLANNER_MODEL,
-        resume: rest.includes("--resume"),
-        ...(maxTrials() === undefined ? {} : { maxTrials: maxTrials() }),
-        log: (l) => err(`${l}\n`),
-      });
+      const r = gated.result;
       const pack = exportHcuPack(dir, ROOT, tasks);
       json({ ...r, pack });
       process.exitCode = exitFor(r);

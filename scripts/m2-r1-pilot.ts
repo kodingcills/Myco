@@ -28,7 +28,9 @@
  *
  * `launch` starts REAL trials only when every precondition holds (`src/pilot/live-launch.ts`):
  * the subscription preflight (names only), the explicit flag, the sha256 of the plan `plan`
- * printed, the VM session lock held by `scripts/vm-session.sh`, concurrency 1. Otherwise it
+ * printed, the VM session lock held by `scripts/vm-session.sh`, concurrency 1, and then
+ * (#604 F1, `launch` and `plumbing` alike) `claude auth status` under the agent's environment,
+ * before any VM reset, run directory or trial. Otherwise it
  * prints the plan and refuses with every reason. A live trial resets the VM, seeds the task
  * document in the guest, runs headless Claude Code on the subscription, and captures the
  * persisted document host-side over the SSH tunnel (`src/pilot/vm-capture.ts`). Re-run the

@@ -303,6 +303,23 @@ function fakeClaude(
   return { spawn, calls };
 }
 
+/**
+ * #604 F1: every live launch first runs `claude auth status` once its local preconditions hold.
+ * `deps()` answers it here as logged in (exit 0), so the trial fakes' spawn counts are unchanged.
+ * The refusal on a failed check is tested in `test/pilot/auth-preflight-launch.test.ts`.
+ */
+function loggedIn(spawn: SpawnFn): SpawnFn {
+  return (command, args, options) => {
+    if (args[0] === "auth" && args[1] === "status") {
+      const child = new EventEmitter() as ChildProcess & EventEmitter;
+      Object.assign(child, { kill: () => true });
+      setImmediate(() => child.emit("close", 0, null));
+      return child;
+    }
+    return spawn(command, args, options);
+  };
+}
+
 const twoTrials = (c: PilotConfig = config()): PilotConfig => ({
   ...c,
   trials: ["fc-v1-001", "fc-v1-002"],
@@ -322,7 +339,6 @@ function deps(
       vm.built++;
       return vm.backend;
     },
-    spawn: claude.spawn,
     claudeCommand: "claude",
     log: (l) => lines.push(l),
     sleep: clock.sleep,
@@ -330,6 +346,7 @@ function deps(
     heartbeatMs: 3_600_000,
     lines,
     ...over,
+    spawn: loggedIn(over.spawn ?? claude.spawn),
   };
 }
 

@@ -395,7 +395,13 @@ It prints one line per required check plus the verdict, all codes and check name
 ## Preflight checklist (before a real launch)
 
 `launch` checks items 2, 8 and 9 itself and refuses (exit 3, every reason listed) before any VM,
-guest channel or `claude` process is touched. The other items are the operator's.
+guest channel or `claude` process is touched. Only when those pass, it checks item 3 too
+(#604 F1): `claude auth status` under the agent's allowlisted environment, 30 s timeout, output
+never read. A failure refuses (exit 3) with the code alone (`AUTH_PREFLIGHT_NOT_LOGGED_IN`,
+`AUTH_PREFLIGHT_TIMEOUT` or `AUTH_PREFLIGHT_SPAWN_FAILED`), before any VM reset, run directory
+or trial; it is a harness refusal, never an agent outcome. Every live launch command runs this
+check: R1 `launch` and `plumbing`, the A/B `launch --stage N` and `stage0`, and the hcu+shell
+`launch`. The other items are the operator's.
 
 0. The launch gate above exits 0 for the commit you launch from.
 1. The lead has approved the pilot launch. The R1 runner has no GO file of its own; the
@@ -551,7 +557,8 @@ after a transport-error stop: see "Stage 0: the one command".)
   re-run caps it again. It is refused, exit 3, with nothing written, when the trial is not
   capped now (decided, crashed, exhausted, not started, or one limit only), when the directory
   is simulated, a plumbing check or a corrections A/B arm, when the decision or operator is
-  blank, or while a runner holds the directory. The faulted attempts and the attempt budget
+  blank, or while a live runner holds the directory (its `pilot.lock` names a live pid; the
+  lock is left as it is). The faulted attempts and the attempt budget
   are unchanged. A harness fault is never an agent outcome, so no row or evidence changes.
 
 ## What counts as evidence
