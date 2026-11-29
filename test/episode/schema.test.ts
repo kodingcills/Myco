@@ -16,7 +16,7 @@ import {
   REAL_PLANNERS,
   validateEpisode,
 } from "../../src/episode/validate.ts";
-import { draft, HOST } from "./helpers.ts";
+import { draft, HOST, POLICY_RECORD } from "./helpers.ts";
 
 /** Parsed episode JSON, mutated freely by the refusal tests. */
 // biome-ignore lint/suspicious/noExplicitAny: the tests write arbitrary (invalid) shapes on purpose
@@ -58,6 +58,8 @@ function full(): { episode: Episode; blobs: ReadonlyMap<string, Uint8Array> } {
           vmS: 61,
         },
         cost: { estimateUsd: 0.12, inputTokens: 1000, outputTokens: 200 },
+        // #600: policies on, so the guard's decision log rides along.
+        policy: POLICY_RECORD,
       },
       provenance: {
         source: "gated-trial",
@@ -248,6 +250,25 @@ describe("myco.episode/1 schema", () => {
       "attempt ledger",
       (e) => {
         e.provenance.attemptLedger.rows = [];
+      },
+    ],
+    // #600: the policy decision log is closed at every level.
+    [
+      "harness policy",
+      (e) => {
+        e.harness.policy.rules = [];
+      },
+    ],
+    [
+      "harness policy decisions",
+      (e) => {
+        e.harness.policy.decisions.overridden = 0;
+      },
+    ],
+    [
+      "harness policy entry",
+      (e) => {
+        e.harness.policy.entries[0].text = "x";
       },
     ],
   ];

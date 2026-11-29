@@ -172,6 +172,8 @@ describe("policy guard: the host log and the agent surface", () => {
         "decideAsync",
         "handoffPolicy",
         "log",
+        // #600: a read-only snapshot of the host log for the run record and the episode.
+        "record",
         "row",
         "scope",
       ].sort(),
