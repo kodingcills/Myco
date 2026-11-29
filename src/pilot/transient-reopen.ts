@@ -7,8 +7,8 @@
  * the run, and later resumes do not start that trial again: the operator takes it to the lead.
  * When the lead decides the trial may run again, the operator records that decision here. It
  * appends one `transient-reopen` line to the run directory's progress file, naming the lead's
- * decision and the operator. From that line on only the limits of later attempts count, so the
- * trial gets exactly one more transient re-run. Nothing is rewritten or removed. The faulted
+ * decision and the operator. The line forgives one of the trial's counted limits, so the trial
+ * gets exactly one more transient re-run (one more cold reset); a limit on it caps it again. Nothing is rewritten or removed. The faulted
  * attempts stay in the ledger with their rows and costs, and the attempt budget
  * (`maxAttemptsPerTrial`) is unchanged.
  *
@@ -56,7 +56,7 @@ export interface TransientReopenOptions {
 
 export interface TransientReopenResult {
   readonly taskId: string;
-  /** The task's attempt count when it was re-opened; later attempts' limits count. */
+  /** The task's attempt count when it was re-opened. */
   readonly afterAttempt: number;
   /** The transient limits counted before the re-open. */
   readonly transientBefore: number;

@@ -155,8 +155,10 @@ export function readTornEnd(fragment: string): TornEnd | null {
  * cold reset. A tear that cut the trial key matches every such attempt whose key starts with
  * what is left (fail closed).
  *
- * #606 item 5 (the lead-approved re-open): only the rate limits after the task's last
- * `transient-reopen` line count; each re-open grants the trial one more transient re-run.
+ * #606 item 5 (the lead-approved re-open): each `transient-reopen` line of a task forgives
+ * exactly one of its counted limits, so a capped trial gets exactly one more transient re-run
+ * (one more cold reset) per lead decision; a limit on that re-run caps it again. `reopens`
+ * holds the number of re-opens per task id. The count never goes below 0.
  */
 export function transientFaultCounts(
   byTask: ReadonlyMap<string, readonly AttemptRecord[]>,
@@ -168,15 +170,13 @@ export function transientFaultCounts(
     limits.some((t) => (t.complete ? t.key === key : key.startsWith(t.key)));
   const counts = new Map<string, number>();
   for (const [taskId, list] of byTask) {
-    // `list` is in attempt order (attempt n at index n - 1; `loadLedger` enforces it).
-    const from = reopens.get(taskId) ?? 0;
-    const n = list.filter(
-      (a, i) =>
-        i >= from &&
-        (a.end?.harnessClass === "rate-limit" ||
-          ((a.end === null || (a.end.recovered && a.end.harnessClass === "crash")) &&
-            tornLimit(a.start.trialKey))),
+    const counted = list.filter(
+      (a) =>
+        a.end?.harnessClass === "rate-limit" ||
+        ((a.end === null || (a.end.recovered && a.end.harnessClass === "crash")) &&
+          tornLimit(a.start.trialKey)),
     ).length;
+    const n = counted - (reopens.get(taskId) ?? 0);
     if (n > 0) counts.set(taskId, n);
   }
   return counts;
@@ -233,9 +233,10 @@ interface TornLine {
 
 /**
  * The lead-approved re-open of a `transientCapped` trial (#606 item 5): appended by
- * `reopenTransientTrial` only, never by a run. From this line on, only the rate limits of
- * attempts after `afterAttempt` count toward the trial's transient cap, so the trial gets one
- * more transient re-run. The lead's decision reference and the operator are recorded as given;
+ * `reopenTransientTrial` only, never by a run. It forgives one of the trial's counted limits
+ * (`transientFaultCounts`), so the trial gets exactly one more transient re-run. It must follow
+ * the task's latest attempt (`afterAttempt`), and a task is never re-opened twice with no attempt
+ * between. The lead's decision reference and the operator are recorded as given;
  * nothing else changes (the faulted attempts stay, and so does the attempt budget).
  */
 export interface TransientReopenLine {
@@ -264,7 +265,7 @@ export interface LedgerState {
   readonly torn: boolean;
   /** Every torn line that reads as an `end` line (`readTornEnd`), in file order (#606 S3). */
   readonly tornEnds: readonly TornEnd[];
-  /** Per task id, `afterAttempt` of its last `transient-reopen` line (#606 item 5). */
+  /** Per task id, the number of its `transient-reopen` lines (#606 item 5). */
   readonly reopens: ReadonlyMap<string, number>;
 }
 
@@ -292,6 +293,7 @@ export function loadLedger(path: string): LedgerState {
   const ends: EndLine[] = [];
   const tornEnds: TornEnd[] = [];
   const reopens = new Map<string, number>();
+  const lastReopenAt = new Map<string, number>();
   const fail = (i: number, why: string): never => {
     throw new Error(`${path}:${i + 1}: ${why}`);
   };
@@ -376,14 +378,15 @@ export function loadLedger(path: string): LedgerState {
         );
       if (last?.end?.outcome !== "harness-fault")
         fail(i, `transient-reopen for ${r.taskId}: its last attempt is not a closed harness fault`);
-      if ((reopens.get(r.taskId) ?? 0) >= r.afterAttempt)
+      if ((lastReopenAt.get(r.taskId) ?? 0) >= r.afterAttempt)
         fail(i, `transient-reopen for ${r.taskId}: re-opened again with no attempt between`);
       if (!nonBlank(r.leadDecision) || !nonBlank(r.operator))
         fail(
           i,
           `transient-reopen for ${r.taskId}: the lead decision and the operator are required`,
         );
-      reopens.set(r.taskId, r.afterAttempt);
+      lastReopenAt.set(r.taskId, r.afterAttempt);
+      reopens.set(r.taskId, (reopens.get(r.taskId) ?? 0) + 1);
       continue;
     }
     fail(i, `unknown event ${String(line.event)}`);

@@ -15,7 +15,11 @@ import {
   PROGRESS_FILE,
   pilotStatus,
 } from "../../src/pilot/ledger.ts";
+import { trapClaude } from "../trap-claude.ts";
 import { dryRun, ROOT, tmp } from "./helpers.ts";
+
+// #604 F3: the CLI runs with the trap `claude` first on PATH, VITEST=1 and a timeout.
+const trap = trapClaude("myco-cost-trap-");
 
 const usage = {
   inputTokens: 1_000_000,
@@ -123,7 +127,7 @@ describe("pilot cost estimate (track E)", () => {
     const cli = spawnSync(
       "npx",
       ["tsx", join(ROOT, "scripts", "m2-r1-pilot.ts"), "status", "--out", dir],
-      { cwd: ROOT, encoding: "utf8" },
+      { cwd: ROOT, encoding: "utf8", env: trap.env(), timeout: 60_000 },
     );
     expect(cli.status, cli.stderr).toBe(0);
     const printed = JSON.parse(cli.stdout) as { costEstimate: { total: unknown } };

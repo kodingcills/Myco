@@ -45,6 +45,8 @@ function cli(args: string[], extraEnv: Record<string, string> = {}) {
       PATH: `${trap.dir}${delimiter}${process.env.PATH ?? ""}`,
       HOME: process.env.HOME ?? "/tmp",
       ...extraEnv,
+      // #604 F3: VITEST=1 on every test subprocess that can reach a live launch.
+      VITEST: "1",
     },
     timeout: 120_000,
   });

@@ -69,7 +69,14 @@ import {
   type PilotDriver,
   runPilot,
 } from "../../src/pilot/runner.ts";
+import { trapClaude } from "../trap-claude.ts";
 import { PUBLISHED, config as pilotCfg, ROOT, SOURCES, tmp } from "./helpers.ts";
+
+// #604 F3: every CLI subprocess here runs with the trap `claude` first on PATH, VITEST=1, a
+// minimal env and a timeout (`test/subprocess-guard.test.ts`).
+const trap = trapClaude("myco-ab-trap-");
+const CLI_TIMEOUT_MS = 60_000;
+
 // #676 (Stage 0 as one command): its cases live in a helper module registered here, not in a
 // test file of their own, so src/pilot/runner.ts stays within ci-plan's related-test budget (#798).
 import "./ab-stage0-cases.ts";
@@ -245,6 +252,8 @@ describe("corrections A/B pre-registration", () => {
     const r = spawnSync("npx", ["tsx", "scripts/m2-corrections-ab-run.ts", "prereg-hash"], {
       cwd: ROOT,
       encoding: "utf8",
+      env: trap.env(),
+      timeout: CLI_TIMEOUT_MS,
     });
     expect(r.status, r.stderr).toBe(0);
     expect(JSON.parse(r.stdout)).toEqual({
@@ -855,6 +864,8 @@ describe("experiment-only: never R1 evidence, the OFF arm included", () => {
     const cli = spawnSync("npx", ["tsx", "scripts/m2-evidence-check.ts", pack], {
       cwd: ROOT,
       encoding: "utf8",
+      env: trap.env(),
+      timeout: CLI_TIMEOUT_MS,
     });
     expect(cli.status).toBe(1);
     expect(cli.stderr).toMatch(/EXPERIMENT marker/);
@@ -879,6 +890,8 @@ describe("experiment-only: never R1 evidence, the OFF arm included", () => {
       {
         cwd: ROOT,
         encoding: "utf8",
+        env: trap.env(),
+        timeout: CLI_TIMEOUT_MS,
       },
     );
     expect(cli.status).toBe(3);
@@ -943,7 +956,7 @@ describe("check-pack refuses each tampered pack (survivors M4, M6, M8, M9; N4)",
     const cli = spawnSync(
       "npx",
       ["tsx", "scripts/m2-corrections-ab-run.ts", "analyze", "--pack", good],
-      { cwd: ROOT, encoding: "utf8" },
+      { cwd: ROOT, encoding: "utf8", env: trap.env(), timeout: CLI_TIMEOUT_MS },
     );
     expect(cli.status).toBe(existsSync(join(ROOT, "scripts/m2-corrections-ab.ts")) ? 0 : 4);
   });
@@ -997,11 +1010,8 @@ describe("real runs are gated", () => {
   });
 
   it("the CLI's launch prints the plan and refuses (exit 3) without starting anything", () => {
-    const env = Object.fromEntries(
-      Object.entries(process.env).filter(
-        ([k]) => !/^(ANTHROPIC_|CLAUDE_CODE_USE_|AWS_BEARER|MYCO_ANTHROPIC)/.test(k),
-      ),
-    );
+    // A minimal env (#604 F3): no inherited variable, so no API-path name reaches the child.
+    const env = trap.env();
     const sha = abPlanSha256(LOADED, 0, PUBLISHED);
     const r = spawnSync(
       "npx",
@@ -1017,7 +1027,7 @@ describe("real runs are gated", () => {
         "--plan-sha256",
         sha,
       ],
-      { cwd: ROOT, encoding: "utf8", env },
+      { cwd: ROOT, encoding: "utf8", env, timeout: CLI_TIMEOUT_MS },
     );
     expect(r.status).toBe(3);
     expect(JSON.parse(r.stdout).planSha256).toBe(sha);

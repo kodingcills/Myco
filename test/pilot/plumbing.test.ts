@@ -38,6 +38,7 @@ import {
 import { runPilot } from "../../src/pilot/runner.ts";
 import { ProofExportError } from "../../src/proof/bundle.ts";
 import { pilotProofInput } from "../../src/proof/from-pilot.ts";
+import { trapClaude } from "../trap-claude.ts";
 import { config, PUBLISHED, ROOT, SOURCES, tmp } from "./helpers.ts";
 import {
   delivered,
@@ -53,6 +54,8 @@ import {
 
 const SHA = "b".repeat(64);
 const make = (f: PlumbingFixture = {}) => plumbingDir(SHA, f);
+// #604 F3: the CLI runs with the trap `claude` first on PATH, VITEST=1 and a timeout.
+const trap = trapClaude("myco-plumbing-trap-");
 
 /** The property verdicts, as [id, pass, codes]. */
 const verdicts = (dir: string) =>
@@ -664,6 +667,8 @@ describe("#756 the runner's plumbing mode and the CLI", () => {
         {
           cwd: ROOT,
           encoding: "utf8",
+          env: trap.env(),
+          timeout: 45_000,
         },
       );
     const good = make();
@@ -696,7 +701,7 @@ describe("#756 the runner's plumbing mode and the CLI", () => {
     const cli = spawnSync(
       process.execPath,
       ["--import", "tsx", join(ROOT, "scripts/m2-r1-pilot.ts"), "status", "--out", make()],
-      { cwd: ROOT, encoding: "utf8" },
+      { cwd: ROOT, encoding: "utf8", env: trap.env(), timeout: 45_000 },
     );
     expect(cli.status).toBe(0);
     expect(JSON.parse(cli.stdout)).toMatchObject({ plumbing: true });
