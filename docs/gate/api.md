@@ -323,8 +323,8 @@ real LibreOffice workbook of a seed's fixture (`pristine.lo.xlsx`): its cell mod
 cell for cell, and the four LibreOffice workbooks judged against it as a sealed fixture get
 the grader's outcome on the CSV and the same verdict as with the CSV sealed. The pristine
 reading is text only, so it never decides a stored kind: a number the sealed workbook itself
-stores in a text column is still refused on the saved side (`XLSX_NUMBER_DOMAIN`). See
-`test/gate/xlsx-sealed-domain.test.ts`.
+stores in a text column is still judged on the saved side, by the column's type, and refuted
+there (`DOCUMENT_COLLATERAL` at that cell; #581). See `test/gate/xlsx-sealed-domain.test.ts`.
 
 *Row structure is exact.* The gate parses the saved CSV strictly (`parseDocument` in
 `src/gate/calc-document.ts`), not with the M1 reader, which drops empty lines before
@@ -388,7 +388,8 @@ the stored value is exactly the value the text denotes:
 | a date serial no real day has (below 1 in the 1900 system, below 0 in the 1904 system; serial 60 = the phantom 1900-02-29; past 9999-12-31) | the impossible-date marker: equals no expected cell, so `refuted` (R1's impossible-date rule; on the CSV path an impossible date is text that equals nothing) |
 | date with a time of day; boolean; error value; percent, scientific, fraction, time, literal-text or non-dollar currency format; a value not exact at its format's decimals | a marker that equals no expected cell: `refuted` |
 | 1904 serial 0, date-styled: 1904-01-01 in Excel and LibreOffice, a real day the independent grader denies (its bound is serial `>= 1` in both systems) | the ISO day `1904-01-01`, but a real day the gate does not judge: a document that would otherwise verify is `uncertain` `XLSX_DATE_DOMAIN` instead, never refuted as no day (round-1 verdict 7206609374, D1). A document the text comparison refutes stays refuted; with a time of day, the date-with-time marker |
-| a number in a column whose type does not accept it (a text or key column; in an integer column, not digits or date-styled; in a date column, not a date-styled real day; in a currency column, not a `$` amount) | the rendered text as above, but a document that would otherwise verify is `uncertain` `XLSX_NUMBER_DOMAIN` instead: the independent grader compares a stored number by column type and fails it. A document the text comparison refutes stays refuted |
+| a number in a column whose type does not accept it (a text or key column; in an integer column, not digits or date-styled; in a date column, not a date-styled real day; in a currency column, not a `$` amount) | the rendered text as above, with its stored kind; the comparison is column-type-aware (#581, `judgeNumbers` in `calc-document.ts`), so the cell differs from the expected one even where its text matches, exactly as the independent grader's typed comparison fails it: `refuted` (`TARGET_MISMATCH` in the target, `DOCUMENT_COLLATERAL` elsewhere). The column's type is the fixture schema's for the column's header; nothing else |
+| a number in a column whose header the fixture schema does not know (a sealed fixture's own header name, whatever the column's position; or no header) | not judged (fail closed): a document that would otherwise verify is `uncertain` `XLSX_NUMBER_DOMAIN` instead. A document refuted elsewhere stays refuted |
 | a formula (any cell) | a formula marker carrying the formula and its cached value: it equals no literal, so a formula where the pristine fixture holds a literal is `refuted` (`TARGET_MISMATCH` in the target, `DOCUMENT_COLLATERAL` elsewhere), whatever its cached value; a sealed xlsx fixture's own formula cell saved unchanged equals itself. Formulas are never evaluated. With no cached value: `uncertain` `XLSX_FORMULA_UNCACHED` |
 
 Markers begin with U+0000 and a line feed, which no expected cell can hold (XML 1.0 cannot
@@ -408,7 +409,8 @@ pre-scan. That property is TESTED, over those workbooks, round 1's decoy shapes
 the 6,400 variants of `test/gate/xlsx-differential.test.ts`, the value-domain tests
 (`test/gate/xlsx-value-domain.test.ts`) and the sealed-fixture domain tests
 (`test/gate/xlsx-sealed-domain.test.ts`: a stored number off the target row, a header the
-schema does not know, 1904-01-01 in a non-target cell); it is not proved for every
+schema does not know over a text column and over the date column, 1904-01-01 in a
+non-target cell); it is not proved for every
 input. An earlier version of this section said "with no exception": round 1 of the
 gate-integrity PR found six shapes (decoys nested inside elements the reader skipped, and a
 decoy archive in the EOCD comment) that the gate verified and the grader failed, and round 2
@@ -419,8 +421,15 @@ them. #550's round 3 found two more, in value semantics: a stored number whose r
 equals the expected text in a column whose type does not accept a number (the grader
 compares by column type), and 1904 serial 0, which the gate verified as 1904-01-01 while the
 grader's `serial >= 1` bound denies it. The `XLSX_NUMBER_DOMAIN` and `XLSX_DATE_DOMAIN`
-refusals close them: 1904 serial 0 is a real day, so the gate refuses it rather than refuting
-it.
+refusals closed them: 1904 serial 0 is a real day, so the gate refuses it rather than refuting
+it. #581 then replaced the number refusal with a column-type-aware comparison: a number in a
+column of known type that does not accept it is refuted at its cell, and `XLSX_NUMBER_DOMAIN`
+is left for a number whose column type the gate does not know. That refusal never stood in
+front of a grader pass (each refused cell's text equalled the expected text, and for such a
+cell the reader's domain lacks the column's type exactly when the grader fails it), so the
+comparison moves `uncertain` to `refuted` and verifies nothing new. The cell model is
+unchanged: a number the grader accepts whose rendered text is not the expected text (the
+display-format differences listed under "Known differences") is still refuted.
 
 *Raw-byte pre-scan and fixed part names (replaces #503, round 3 D8).* Before any XML is
 parsed, every entry must be one of LibreOffice's fixed part names and every part's bytes must
@@ -554,13 +563,14 @@ fails if a code is added to `XlsxErrorCode` without one):
 | a formula with no cached value | `XLSX_FORMULA_UNCACHED` |
 | a cell style index that is not a canonical number (`s="00"`) or is past `cellXfs`, a `numFmt` without a code or an integer id, an `xf` whose `numFmtId` is not a number | `XLSX_STYLE_MALFORMED` |
 | an unknown built-in number format; a style whose date-ness depends on the section read (round 3, T2: `General;d`, `0;[Red]yyyy`: a day or year token outside the first section, or a first-section date the whole code does not carry) | `XLSX_NUMFMT_UNSUPPORTED` |
-| calc-record-edit only, on a document whose every cell's text matches: a stored number in a column whose type does not accept it (#550 round 3, D3: `name := 4242` stored as a number; `qty := 4242.5`; `salary := 36965.5` in General; `joined := 45000` not date-styled). Raised by the family (`numberDomainRefusal`), not the reader | `XLSX_NUMBER_DOMAIN` |
+| calc-record-edit only, on a document where every cell the gate can judge matches: a stored number in a column whose header the fixture schema does not know, so it has no type to be compared in (a sealed fixture's `label` over column B, or `when` over the schema's date column D). Raised by the family (`judgeNumbers`' unjudged cells), not the reader. Until #581 it was also raised for a number in a known column whose type does not accept it (#550 round 3, D3: `name := 4242` stored as a number; `qty := 4242.5`; `salary := 36965.5` in General; `joined := 45000` not date-styled); those are now `refuted` at the cell | `XLSX_NUMBER_DOMAIN` |
 | calc-record-edit only, on a document whose every cell's text matches: a date-styled 1904 serial 0 (1904-01-01, a real day the grader's `serial >= 1` bound denies; round-1 verdict 7206609374, D1). Raised by the family from the reader's `ungradedDates` | `XLSX_DATE_DOMAIN` |
 
 `XLSX_NUMBER_DOMAIN` and `XLSX_DATE_DOMAIN` are reported only on the verify path, for a
-document whose every cell's text matches. A document that is both text-mismatched and out of
-domain is `refuted` with its text reason (`TARGET_MISMATCH`, `DOCUMENT_COLLATERAL`), never
-with a domain code, so R1's evidence rules decide it. Do not read the absence of a domain
+document where every cell the gate can judge matches. A document that is also mismatched
+(by text, or since #581 by a stored number's column type) is `refuted` with its mismatch
+reason (`TARGET_MISMATCH`, `DOCUMENT_COLLATERAL`; a cell mismatched both ways is listed
+once), never with a domain code, so R1's evidence rules decide it. Do not read the absence of a domain
 code on a refuted document as "every number is in domain". Pinned by
 `test/gate/xlsx-sealed-domain.test.ts` ("a refuted document keeps its text reason").
 
@@ -601,9 +611,15 @@ never verifies a workbook the grader fails):
   fc-v1 they agree: every task's `columnTypes` is the schema and every fixture's header row
   is the schema's names, for the built task set and the committed bundle
   (`test/gate/xlsx-sealed-domain.test.ts`). A sealed fixture may name a header the schema
-  does not know. The gate treats it as text whatever `columnTypes` says, so a stored number
-  under it is `uncertain` `XLSX_NUMBER_DOMAIN`, even where `columnTypes` types the header as
-  integer and the grader passes. (With no type for the header, the grader is `ungradable`.)
+  does not know. The gate does not judge a stored number under it, whatever `columnTypes`
+  says and whatever the column's position, so the document is `uncertain`
+  `XLSX_NUMBER_DOMAIN`, even where `columnTypes` types the header as integer or date and the
+  grader passes. (With no type for the header, the grader is `ungradable`.)
+- A number in a column whose known type does not accept it is refuted at its cell (#581),
+  as the grader fails it. Where a non-fc-v1 task's `columnTypes` gave a schema header
+  another type than the schema's, the gate would still compare by the schema's, so it could
+  refute what that grader passes (never verify what it fails). For fc-v1 the two are pinned
+  equal (above).
 
 The built-in tasks are `myco-run`'s `df-s01` (clean, verifies) and `df-s02` (the app
 silently drops `BUG` items while its status line says "saved 4"; refutes). Their state

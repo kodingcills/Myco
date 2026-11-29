@@ -58,9 +58,10 @@
  *    and is not rendered (the fixture has none);
  *  - a number in a date format: the ISO day "YYYY-MM-DD" (1900 or 1904 date system). A
  *    serial no real day has (below 1 in the 1900 system, below 0 in the 1904 system; the
- *    phantom 1900-02-29 = serial 60; past 9999-12-31) is the impossible-date marker, which equals no expected cell: refuted (R1's
- *    impossible-date rule, as an impossible date written as text is refuted on the CSV
- *    path). A serial with a time of day is not a date and is refuted the same way;
+ *    phantom 1900-02-29 = serial 60; past 9999-12-31) is the impossible-date marker, which
+ *    equals no expected cell: refuted (R1's impossible-date rule, as an impossible date
+ *    written as text is refuted on the CSV path). A serial with a time of day is not a date
+ *    and is refuted the same way;
  *  - booleans, error values, numbers whose format the gate does not render (percent,
  *    scientific, fractions, times, literal text, another currency) and numbers not exact
  *    at their format's decimals become markers that equal no expected cell: refuted.
@@ -73,9 +74,11 @@
  * matches only an integer column (digits, not date-styled), a date column (an ISO day,
  * date-styled) or a currency column (`$` amount, not date-styled), never a text or key
  * column. So the reader also returns, for every literal number cell, the column types its
- * rendered text can stand for (`numberDomain`, `XlsxDocument.numbers`); the family refuses a
- * number cell in any other column (XLSX_NUMBER_DOMAIN, `numberDomainRefusal` in
- * calc-document.ts). Re-derived here from the grader's documented semantics, never imported.
+ * rendered text can stand for (`numberDomain`, `XlsxDocument.numbers`), and the comparison
+ * is column-type-aware (#581: `judgeNumbers` in calc-document.ts): a number cell in a column
+ * of any other type is a mismatch of that cell, refuted; one under a header the schema does
+ * not know is refused (XLSX_NUMBER_DOMAIN). Re-derived here from the grader's documented
+ * semantics, never imported.
  * A date-styled 1904 serial 0 is the real day 1904-01-01, which the grader denies: the
  * reader lists it (`isUngradedDate`, `XlsxDocument.ungradedDates`) and the family refuses
  * it (XLSX_DATE_DOMAIN), never refutes it as no day.
@@ -1350,7 +1353,7 @@ export interface XlsxDocument {
   readonly cells: Readonly<Record<string, string>>;
   /**
    * Every literal number cell of the first worksheet, by A1 ref: the column types its
-   * rendered text can stand for (`numberDomain`; empty: none, so any column refuses it).
+   * rendered text can stand for (`numberDomain`; empty: none, so no column type accepts it).
    */
   readonly numbers: Readonly<Record<string, readonly NumberColumnType[]>>;
   /** Literal number cells of the first worksheet the gate does not judge (`isUngradedDate`). */

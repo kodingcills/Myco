@@ -34,7 +34,12 @@
  * default for these values.
  */
 import { cellRef } from "../core/filepersist.ts";
-import { DATA_COLUMNS, FIXTURE_COLUMNS, generateFixture } from "../tasks/fixture.ts";
+import {
+  type ColumnType,
+  DATA_COLUMNS,
+  FIXTURE_COLUMNS,
+  generateFixture,
+} from "../tasks/fixture.ts";
 import { groundTruth, isAutoCorrectImmune, locateInFixture } from "../tasks/intent.ts";
 import {
   looksLikeZip,
@@ -75,7 +80,8 @@ export interface SavedDocument extends ParsedDocument {
   readonly sheetCount: number;
   /**
    * xlsx only: every literal number cell, by A1 ref, with the column types it can stand for
-   * (`numberDomain`, xlsx-document.ts). CSV has no stored kind: every cell is text.
+   * (`numberDomain`, xlsx-document.ts): its stored kind, which `judgeNumbers` compares by
+   * column type. CSV has no stored kind: every cell is text.
    */
   readonly numbers?: Readonly<Record<string, readonly NumberColumnType[]>>;
   /**
@@ -86,29 +92,59 @@ export interface SavedDocument extends ParsedDocument {
 }
 
 /**
- * True when a saved document holds a stored number in a column whose type does not accept
- * it (verdict 7205644970, D3 VA-VD): a number in a text or key column, a non-integer or
- * date-styled number in an integer column, a number not date-styled as a real day in a date
- * column, a number that is not a `$` amount in a currency column. The independent grader
- * fails every such cell (it compares a stored number by its column's type), while the text
- * the gate renders for it can equal the expected text, so the family refuses a document it
- * would otherwise verify (`XLSX_NUMBER_DOMAIN`); a document the text comparison already
- * refutes stays refuted. A column's type is the fixture schema's
- * type for the column's header in the expected document; a column with no known header is
- * a text column, as the grader treats it.
+ * The fixture schema's type for the column of `ref`, read from the header (row 1) of the
+ * expected document; undefined when that header is absent or not a schema column name. The
+ * gate never takes a type from anything else: not the column's position, not the task's
+ * `columnTypes` (the request carries `taskId`, `runId` and `claim` only).
  */
-export function numberDomainRefusal(
+export function columnTypeOf(
+  ref: string,
+  expected: ReadonlyMap<string, string>,
+): ColumnType | undefined {
+  const letters = /^([A-Z]+)[0-9]+$/.exec(ref)?.[1];
+  if (letters === undefined) return undefined;
+  const header = expected.get(`${letters}1`);
+  return FIXTURE_COLUMNS.find((c) => c.name === header)?.type;
+}
+
+/** How the stored numbers of a saved document compare in their columns' domains (#581). */
+export interface NumberJudgement {
+  /**
+   * Stored numbers whose column type does not accept them: a number in a text or key
+   * column, a non-integer or date-styled number in an integer column, a number not
+   * date-styled as a real day in a date column, a number that is not a `$` amount in a
+   * currency column. Each is a mismatch of its cell, like a text mismatch.
+   */
+  readonly mismatched: readonly string[];
+  /** Stored numbers in a column whose type the gate does not know: not judged. */
+  readonly unjudged: readonly string[];
+}
+
+/**
+ * Compare every stored number of a saved document in its column's domain (#581, follow-up
+ * to #576; verdict 7205644970, D3 VA-VD). The independent grader compares a stored number
+ * by its column's type, so a number whose rendered text equals the expected text can still
+ * fail it. The reader keeps each number's stored kind as the column types its text can
+ * stand for (`numberDomain`, xlsx-document.ts: the grader's acceptance, re-derived); here a
+ * number whose column type is outside that set is a mismatch of its cell. A column's type
+ * is the schema's type for its header (`columnTypeOf`). Fail closed: a number under a
+ * header the schema does not know is not judged, and a date the gate does not judge
+ * (`ungradedDates`: 1904 serial 0) is left to its own refusal, never judged as a number.
+ */
+export function judgeNumbers(
   doc: SavedDocument,
   expected: ReadonlyMap<string, string>,
-): boolean {
+): NumberJudgement {
+  const ungraded = new Set(doc.ungradedDates ?? []);
+  const mismatched: string[] = [];
+  const unjudged: string[] = [];
   for (const [ref, domain] of Object.entries(doc.numbers ?? {})) {
-    const letters = /^([A-Z]+)[0-9]+$/.exec(ref)?.[1];
-    if (letters === undefined) return true;
-    const header = expected.get(`${letters}1`);
-    const type = FIXTURE_COLUMNS.find((c) => c.name === header)?.type ?? "text";
-    if (type === "text" || type === "key" || !domain.includes(type)) return true;
+    if (ungraded.has(ref)) continue;
+    const type = columnTypeOf(ref, expected);
+    if (type === undefined) unjudged.push(ref);
+    else if (!(domain as readonly string[]).includes(type)) mismatched.push(ref);
   }
-  return false;
+  return { mismatched, unjudged };
 }
 
 /** The saved bytes are not a readable document of the declared format. `code` only. */
@@ -238,6 +274,37 @@ export function diffDocument(
     (targets.has(ref) ? targetDiffs : collateral).push(ref);
   }
   return { targets: targetDiffs, collateral };
+}
+
+/** A saved document's diff, column-type-aware, and the numbers it could not judge. */
+export interface SavedDocumentDiff extends DocumentDiff {
+  /** Stored numbers under a header the schema does not know (`judgeNumbers`). */
+  readonly unjudged: readonly string[];
+}
+
+/**
+ * Diff a saved document against the expected one, comparing each stored number in its
+ * column's domain as well as by its text (#581): a cell differs when its text differs, or
+ * when it is a stored number its column's type does not accept (`judgeNumbers`), exactly as
+ * the independent grader's typed comparison fails it. The text comparison stays: a number
+ * the grader accepts whose text is not the expected text still differs (the cell model and
+ * R1 are unchanged, so nothing verifies that did not before). CSV has no stored kind, so its
+ * diff is `diffDocument`'s.
+ */
+export function diffSavedDocument(
+  doc: SavedDocument,
+  expected: ReadonlyMap<string, string>,
+  targets: ReadonlySet<string>,
+): SavedDocumentDiff {
+  const text = diffDocument(doc.cells, expected, targets);
+  const { mismatched, unjudged } = judgeNumbers(doc, expected);
+  const targetDiffs = [...text.targets];
+  const collateral = [...text.collateral];
+  for (const ref of mismatched) {
+    const list = targets.has(ref) ? targetDiffs : collateral;
+    if (!list.includes(ref)) list.push(ref);
+  }
+  return { targets: targetDiffs, collateral, unjudged };
 }
 
 const LISTED = 10;

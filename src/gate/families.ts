@@ -39,10 +39,10 @@ import {
   collateralReason,
   DocumentReadError,
   diffDocument,
+  diffSavedDocument,
   expectedCells,
   fixtureCells,
   listRefs,
-  numberDomainRefusal,
   PERSISTED_FORMATS,
   type PersistedFormat,
   pristineCells,
@@ -301,23 +301,25 @@ export const calcRecordEditFamily: OracleFamily = {
     const { fixtureSeed, rowKey, column, newValue } = recordSpec;
     const edit = { rowKey, column, newValue };
     const doc = readCalcDocument(bytes, recordSpec.persistedFormat ?? "csv");
-    const { cells } = doc;
     const target = targetRef(fixtureSeed, edit);
     const expected = expectedCells(fixtureSeed, [edit], recordEditPristine(recordSpec, inputs));
-    const diff = diffDocument(cells, expected, new Set([target]));
+    // Column-type-aware (#581): a stored number its column's type does not accept differs
+    // from the expected cell even where its text matches (verdict 7205644970, D3 VA-VD), as
+    // the independent grader's typed comparison fails it: refuted at that cell.
+    const diff = diffSavedDocument(doc, expected, new Set([target]));
     const sheets = sheetSetReason(doc);
     if (diff.targets.length === 0 && diff.collateral.length === 0 && sheets === undefined) {
-      // Every cell's text matches, but a stored number whose column type does not accept
-      // it fails the grader whatever text it renders to (verdict 7205644970, D3 VA-VD):
-      // refused, never verified (fail closed). Only the verify path changes: a document the
-      // text comparison already refutes stays refuted (R1's evidence rules are unchanged).
-      // A date the gate does not judge (1904 serial 0: a real day the grader denies) is
-      // refused the same way, never refuted as no day (round-1 verdict 7206609374, D1).
+      // Every cell matches where the gate can judge it. What it cannot judge is refused,
+      // never verified (fail closed); a document refuted elsewhere stays refuted, so R1's
+      // evidence rules decide it. A date the gate does not judge (1904 serial 0: a real day
+      // the grader denies) is never refuted as no day (round-1 verdict 7206609374, D1); a
+      // stored number under a header the schema does not know has no column type to be
+      // compared in.
       if ((doc.ungradedDates ?? []).length > 0)
         throw new StateCorruptError(
           "persisted document holds a date the gate does not judge (XLSX_DATE_DOMAIN)",
         );
-      if (numberDomainRefusal(doc, expected))
+      if (diff.unjudged.length > 0)
         throw new StateCorruptError(
           "persisted document holds a value the gate does not judge (XLSX_NUMBER_DOMAIN)",
         );
