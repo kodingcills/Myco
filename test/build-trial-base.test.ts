@@ -79,7 +79,16 @@ interface Opts {
   vmStatus?: string;
   egressOpen?: boolean;
   egressVerifyFails?: boolean;
+  /** `utm network config:` line(s) the status stub prints (default the allowlist; null: none). */
+  egressConfig?: string | string[] | null;
+  /** The live line the status stub prints while the VM is stopped (default guest-egress.sh's). */
+  egressLiveStopped?: string;
 }
+
+/** guest-egress.sh's EXPECTED_UTM, the port-forward allowlist (#772 F3). */
+const ALLOWLIST_UTM = "nics=1;mode=emulated;isolate=true;pfs=1;pf=TCP|127.0.0.1|2222||22";
+/** What `guest-egress.sh status` prints for the live check when no guest is running. */
+const STOPPED_LIVE = "running guest network: FAIL: expected exactly one running guest, found 0";
 
 function install(opts: Opts = {}): Record<string, string> {
   const vm = join(dir, "vm");
@@ -162,7 +171,20 @@ case "$1" in
       ? `echo '{"dns_pypi_org":"timeout","tcp_1_1_1_1_443":"ok"}'`
       : `echo '{"dns_pypi_org":"timeout","tcp_1_1_1_1_443":"SocketException"}'`
   } ;;
-  status) echo "utm isolate-from-host: ${opts.egressOpen ? "false" : "true"}" ;;
+  status) echo "utm isolate-from-host: ${opts.egressOpen ? "false" : "true"}"
+    ${
+      opts.egressConfig === null
+        ? ":"
+        : [opts.egressConfig ?? ALLOWLIST_UTM]
+            .flat()
+            .map((c) => `echo "utm network config: ${c}"`)
+            .join("; ")
+    }
+    if [ -f "${join(dir, "guest-shut-down")}" ] || [ "${opts.vmStatus ?? "stopped"}" = stopped ]; then
+      echo "${opts.egressLiveStopped ?? STOPPED_LIVE}"
+    else
+      echo "running guest network: ok: user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22"
+    fi ;;
   verify) ${opts.egressVerifyFails ? "exit 1" : "true"} ;;
 esac
 exit 0`,
