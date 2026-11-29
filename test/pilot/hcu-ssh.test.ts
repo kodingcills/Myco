@@ -122,6 +122,58 @@ describe("the attach form (VM-owner finding on #733, lead ruling 14:00Z)", () =>
     s.close();
     expect(kills).toEqual([1]);
   });
+
+  describe("#743 round 3: onEnd reports the session's OWN end, never the caller's close", () => {
+    function child() {
+      const c = new EventEmitter() as ChildProcess & EventEmitter;
+      const stdout = new PassThrough();
+      Object.assign(c, { stdin: new PassThrough(), stdout, kill: () => true });
+      return { c, stdout, spawn: (() => c) as HcuSpawn };
+    }
+    const ends = (s: ReturnType<typeof openHcuSession>) => {
+      const seen: number[] = [];
+      s.onEnd(() => seen.push(1));
+      return seen;
+    };
+
+    for (const [name, end] of [
+      ["the ssh child exits", (k: ReturnType<typeof child>) => k.c.emit("exit", 255, null)],
+      ["the ssh child errors", (k: ReturnType<typeof child>) => k.c.emit("error", new Error("x"))],
+      ["its stdout closes", (k: ReturnType<typeof child>) => k.stdout.destroy()],
+    ] as const)
+      it(`${name}: onEnd fires once, and the pending HCU request fails`, async () => {
+        const k = child();
+        const s = openHcuSession(k.spawn, HCU_GUEST_COMMAND, "/h");
+        const seen = ends(s);
+        const pending = s.mcp.request("initialize", {});
+        end(k);
+        k.c.emit("exit", 255, null);
+        await expect(pending).rejects.toThrow();
+        expect(seen).toEqual([1]);
+        // A listener added after the end is told at once.
+        expect(ends(s)).toEqual([1]);
+      });
+
+    it("its stdout ending (the attach client exited) fires onEnd", async () => {
+      const k = child();
+      const s = openHcuSession(k.spawn, HCU_GUEST_COMMAND, "/h");
+      const seen = ends(s);
+      k.stdout.end();
+      k.stdout.resume();
+      await new Promise((r) => setImmediate(r));
+      expect(seen).toEqual([1]);
+    });
+
+    it("the caller's own close() is not an end: no listener fires, before or after the child exits", () => {
+      const k = child();
+      const s = openHcuSession(k.spawn, HCU_GUEST_COMMAND, "/h");
+      const seen = ends(s);
+      s.close();
+      k.c.emit("exit", null, "SIGTERM");
+      expect(seen).toEqual([]);
+      expect(ends(s)).toEqual([]);
+    });
+  });
 });
 
 describe("probeHcuDesktop: connect plus ONE successful screenshot (lead ruling 13:38Z, B1)", () => {

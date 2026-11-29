@@ -277,6 +277,127 @@ describe("#743: the actuator judges HCU lost, latches, and reports the cause onc
   });
 });
 
+describe("#743 round 3: the actuator checks the agent's OWN session", () => {
+  /** An actuator whose hooks and HCU calls are logged in one ordered list. */
+  function traced(o: { shots?: boolean[]; onConnect?: (a: () => void) => void } = {}) {
+    const events: string[] = [];
+    let shots = 0;
+    let ended: () => void = () => {};
+    const gui: HcuGui = {
+      async screenshot() {
+        const ok = o.shots?.[shots] ?? true;
+        shots += 1;
+        events.push(ok ? "screenshot" : "screenshot-failed");
+        if (!ok) throw new Error(HCU_TEXT);
+        return SHOT;
+      },
+      async execute() {
+        events.push("execute");
+        return { outcome: "delivered", deliveryMode: "foreground", escalated: false };
+      },
+    };
+    const a = createActuator(
+      async () => {
+        events.push("connect");
+        o.onConnect?.(() => ended());
+        return gui;
+      },
+      ACTION_BUDGET,
+      {
+        onLoss: (c) => events.push(`lost:${c}`),
+        onUnconfirmed: () => events.push("unconfirmed"),
+        onHeld: () => events.push("held"),
+      },
+    );
+    ended = () => a.sessionEnded();
+    return { a, events };
+  }
+
+  it("unconfirmed is told BEFORE the session opens and before each action is sent; held only AFTER a screenshot on it", async () => {
+    const t = traced();
+    await call(t.a, "screenshot");
+    await call(t.a, "click", click);
+    await call(t.a, "type_text", { ...click, text: "x" });
+    expect(t.events).toEqual([
+      "unconfirmed",
+      "connect",
+      "screenshot",
+      "held",
+      "unconfirmed",
+      "execute",
+      "screenshot",
+      "held",
+      "unconfirmed",
+      "execute",
+      "screenshot",
+      "held",
+    ]);
+  });
+
+  it("the own-session screenshot after an action failing is a loss (screenshot): never held, later calls refused", async () => {
+    const t = traced({ shots: [true, false] });
+    await call(t.a, "screenshot");
+    const r = await call(t.a, "click", click);
+    // The action's own outcome is still reported (codes only); HCU is lost from here.
+    expect(body(r)).toEqual({ outcome: "delivered", stepsLeft: ACTION_BUDGET - 1 });
+    expect(JSON.stringify(r)).not.toContain("secret-path");
+    expect(body(await call(t.a, "click", click))).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(t.events.slice(4)).toEqual([
+      "unconfirmed",
+      "execute",
+      "screenshot-failed",
+      "lost:screenshot",
+    ]);
+    expect(t.a.spent()).toBe(1);
+  });
+
+  it("the session ending after it opened is a loss at once (session-exit), with no call in flight", async () => {
+    const t = traced();
+    await call(t.a, "screenshot");
+    t.a.sessionEnded();
+    t.a.sessionEnded();
+    expect(t.events.filter((e) => e.startsWith("lost:"))).toEqual(["lost:session-exit"]);
+    expect(body(await call(t.a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(body(await call(t.a, "click", click))).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(t.events.filter((e) => e === "execute")).toEqual([]);
+    expect(t.a.spent()).toBe(0);
+  });
+
+  it("the session ending before the handshake finished is a failed connect; the pending call is refused and spends nothing", async () => {
+    const t = traced({ onConnect: (end) => end() });
+    const r = await call(t.a, "click", click);
+    expect(body(r)).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(t.events).toEqual(["unconfirmed", "connect", "lost:connect"]);
+    expect(t.a.spent()).toBe(0);
+  });
+
+  it("the session ending while a screenshot is in flight: never held, the agent gets a code", async () => {
+    let a: ReturnType<typeof createActuator> | null = null;
+    const events: string[] = [];
+    a = createActuator(
+      async () => ({
+        async screenshot() {
+          a?.sessionEnded();
+          return SHOT;
+        },
+        async execute() {
+          return { outcome: "delivered", deliveryMode: "foreground", escalated: false };
+        },
+      }),
+      ACTION_BUDGET,
+      { onLoss: (c) => events.push(`lost:${c}`), onHeld: () => events.push("held") },
+    );
+    expect(body(await call(a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(events).toEqual(["lost:session-exit"]);
+  });
+
+  it("an actuator that never opened a session tells neither hook (the record stays idle)", async () => {
+    const t = traced();
+    await call(t.a, "click", { x: -1, y: 0 });
+    expect(t.events).toEqual([]);
+  });
+});
+
 describe("#743: the actuator's session record (the harness's only view of a loss)", () => {
   const dir = () => mkdtempSync(join(tmpdir(), "hcu-record-"));
   const raw = (d: string) => readFileSync(join(d, HCU_ACTUATOR_RECORD), "utf8");

@@ -16,8 +16,9 @@
  *    survived what was sent;
  *  - #743 round 3, `held`: written only after a screenshot succeeded ON THE AGENT'S OWN SESSION
  *    (the agent's screenshot, or the one the actuator takes on that session after every action,
- *    before it replies) and that session was still alive (`HcuSession.alive`). So `held` means
- *    the agent's own session produced a screenshot strictly after its last action;
+ *    before it replies) and no loss was latched (an END of that session latches one at once,
+ *    `HcuSession.onEnd`). So `held` means the agent's own session produced a screenshot
+ *    strictly after its last action;
  *  - the moment HCU is judged lost (`../baseline/hcu-shell/hcu-loss.ts`, including the agent's
  *    own session ending, `session-exit`), `{"schema", "state": "lost", "cause"}`. Nothing ever
  *    turns `lost` back into anything else: after `markLost` the other writes do nothing.

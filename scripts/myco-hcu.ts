@@ -61,10 +61,8 @@ const actuator = createActuator(
     const opened = openHcuSession(spawn, hcuCommand, homedir());
     session = opened;
     // #743 round 3, B1: the agent's OWN session ending (its `ssh` child exits or errors, or
-    // its stdout ends) is a loss at once, recorded `lost` (session-exit). Fail closed: a
-    // session that cannot report its end is treated as already ended.
-    if (opened.onEnd === undefined) actuator.sessionEnded();
-    else opened.onEnd(() => actuator.sessionEnded());
+    // its stdout ends) is a loss at once, recorded `lost` (session-exit).
+    opened.onEnd(() => actuator.sessionEnded());
     return connectHcuGui(opened.mcp);
   },
   ACTION_BUDGET,

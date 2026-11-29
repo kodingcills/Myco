@@ -80,11 +80,9 @@ export interface HcuSession {
   /**
    * #743 round 3: `listener` is called once, the moment this session ENDS without the caller
    * having closed it: the `ssh` child exits or errors, or its stdout ends (the attach client in
-   * the guest exited, or the connection dropped). Called at once if it already ended. Optional
-   * so a test's in-process fake can leave it out; the actuator CLI treats a session without it
-   * as already ended (fail closed).
+   * the guest exited, or the connection dropped). Called at once if it already ended.
    */
-  onEnd?(listener: () => void): void;
+  onEnd(listener: () => void): void;
 }
 
 /** The `ssh` argv for one HCU session; a non-attach command throws before any spawn. */
