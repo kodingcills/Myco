@@ -14,8 +14,9 @@ Per attempt, in order (`liveVmDriver`, `src/pilot/vm-capture.ts`; every failure 
 fault with a fixed, code-only message, never an agent outcome):
 
 1. The runner seals the trial (`runGatedTrial`, #484) and audits the launch plan, as before.
-2. **Cold reset.** `scripts/reset-trial-vm.sh` (default snapshot `trial-base-v4`) runs with the
-   session's lock descriptor. Its `boot class=` line (#546) becomes the attempt's
+2. **Cold reset.** `scripts/reset-trial-vm.sh <trialSnapshot>` runs with the session's lock
+   descriptor. The snapshot is the plan's `trialSnapshot`, named explicitly (#770). It is
+   resolved from the script's default (now `trial-base-v4`) and is part of the plan hash. Its `boot class=` line (#546) becomes the attempt's
    `resetBootClass`. A failed reset is `spawn-failed`.
 3. **Deploy (#691).** `trial-base-v4` holds HCU, not the in-guest `myco-agent`, so every reset wipes the agent. After
    each reset, on every attempt (first attempts, re-runs in place and after `--resume`), the
@@ -125,10 +126,57 @@ fault with a fixed, code-only message, never an agent outcome):
     interactive desktop through `MycoHCU` on the socket above (#734;
     `docs/benchmark/hcu-shell-runbook.md` §1 item 3). The SSH setup
     must work with the agent's allowlisted environment (`HOME`, `PATH`, ...; no
-    `SSH_AUTH_SOCK`). Mid-trial HCU loss (after the agent started) is still an agent outcome
-    (`delivered-stalled` / `ACTUATOR_UNAVAILABLE`); that is #743 (#733 N5;
-    Tier 2, out of scope here by the lead's 14:23Z ruling), which must land before any
-    measured Windows-path trial.
+    `SSH_AUTH_SOCK`). Since #750 the pre-agent probe's `ssh` gets exactly that environment
+    too (`hcuSshEnv`, `src/pilot/hcu-ssh-env.ts`, applied by `openHcuSession` for both the
+    probe and the actuator), so an SSH setup that needs the agent socket fails the probe: a
+    harness fault before the agent starts, never the agent's NOT DONE.
+  - **Mid-trial HCU loss is a harness fault (#743; #733 N5).** After the agent started, HCU
+    is lost when a connect fails, a screenshot fails, 3 action deliveries in a row come back
+    `delivered-stalled` (`HCU_STALL_RUN_LIMIT`, fixed; the same rule as `hcu+shell`'s loop,
+    `src/baseline/hcu-shell/hcu-loss.ts`), or (#743 round 3) the agent's own HCU session ends
+    (`session-exit`: the actuator's one `ssh` child exits or errors, or its stdout ends; an
+    end before the MCP handshake finished counts as `connect`). The actuator then refuses
+    every call with `ACTUATOR_UNAVAILABLE` (codes only, no step spent) and writes `lost` to
+    its session record `hcu-actuator.json` in the trial directory
+    (`src/pilot/hcu-actuator-record.ts`). An actuator restarted within an attempt finds the
+    record already there and counts as a loss (`restart`); one that dies on an uncaught error
+    records `lost` (`crash`) before it exits, and an `ssh` that cannot even be spawned is a
+    failed connect (`connect`).
+  - **The agent's own session decides (#743 round 3).** The actuator opens ONE HCU session per
+    trial (one `ssh` child, never reopened) and runs every tool call on it. After every action
+    it sends, and before it replies, it takes one screenshot on that same session (the
+    harness's: the agent never sees it and it spends no step). If that screenshot fails, HCU
+    is lost (`screenshot`). So the agent can decide anything, its DONE included, only after a
+    reply that came after its own session showed a screenshot: the rule `hcu+shell` applies by
+    taking a screenshot on its one session before every decision
+    (`src/baseline/hcu-shell/trial.ts`). The record says `idle` until the session is opened,
+    `unconfirmed` from just before the session is opened or an action is sent, and `held` only
+    after a screenshot succeeded on that session; `lost` is final. After `claude` exits, the
+    live driver (`assertHcuHeld`, `src/pilot/vm-capture.ts`) accepts the agent's outcome only
+    if the record says exactly `held`, or exactly `idle`. Neither state proves the actuator was
+    alive when the agent stopped: `idle` means only that the actuator never opened a session
+    (the agent may have had no GUI tools at all, if the actuator died first or was never
+    started), and `held` is the last state a live actuator wrote, which a later kill leaves in
+    place. OPEN RESIDUAL (#767 round-3 B3, #796): an actuator process that is killed (SIGTERM,
+    SIGKILL) or never started leaves `held` or `idle`, and that record is accepted. Until #796
+    merges, no measured Windows trial counts (the single plumbing trial, #756, is allowed and
+    is never evidence). Anything else (`lost` of any cause, `unconfirmed`, no record,
+    an unreadable record) is a `transport-error` harness fault (`VM_FAULT.hcuLost`, or
+    `VM_FAULT.actuatorRecord` when there is no record), logged as `hcu-loss: <cause>`
+    (`unconfirmed`, `no-record` or the loss cause). The attempt is kept, re-runs in place
+    under the usual attempt and abort rules, and its partial run is never captured or scored.
+    Not covered: a session that dies silently (its `ssh` child stays up) AFTER its last
+    confirming screenshot and before the agent's claim, with no further call; `hcu+shell` has
+    the same gap after its last screenshot.
+  - **The post-agent backstop (#743 round 2).** For a `held` or `idle` record the harness
+    then takes ONE screenshot over a NEW session with the actuator's command line and `ssh`
+    environment (`confirmHcuDesktop`, `src/pilot/hcu-ssh.ts`; no warm-up, bounded by
+    `HCU_PROBE_TIMEOUT_MS`), logged `hcu-final-check: screenshot ok` or
+    `hcu-final-check: failed`. A failure is the same `VM_FAULT.hcuLost` fault (logged
+    `hcu-loss: final-check`). It is NOT a check of the agent's own session (a new session can
+    work while the agent's died; the record above is that check). It catches an HCU that is
+    dead for everyone, and is the only check when the record is `idle`. The agent never sees
+    this screenshot and it spends no step.
 
   No built-in tools
   (`--tools ""`: no shell, no host file), `--strict-mcp-config` with the trial's own `mcp.json`,
@@ -364,15 +412,22 @@ npx tsx scripts/benchmark-check.ts --arm runs/r1-pilot-dry-export/arm.jsonl \
 
 # Real launch (lead-approved). Needs the flag AND the configSha256 `plan` printed, under the
 # VM session lock. It prints the plan, then starts real trials or refuses with every reason.
-# The plan hash at the default pacing, since #732 added the action tools and #733 round 2
-# moved HCU to the attach form, and its addendum moved the attach socket to the trial base's
-# (pinned by test/pilot/config.test.ts):
-#   configSha256 9238160613410c3beb9f0864af596cf519a8b109de09107458f143e934c50882
+# The plan hash at the default pacing, since #770 bound the trial snapshot into the plan
+# (`trialSnapshot`, resolved from scripts/reset-trial-vm.sh's default, now trial-base-v4
+# after #762) (pinned by test/pilot/config.test.ts):
+#   configSha256 f7a906e3cbf77fd0c522bcb6b930d56157756e7dd5a4d0bbaf34ae46f0913eb1
 # It was 8d774329... before #732, then b9b69348... with the bare session-0 HCU command, then
-# 2127d5b1... with the C:\myco\run socket (stage 0 planSha256 251b7a9f... then). A run
-# directory started under an older plan cannot be resumed under the new one, so start a fresh
-# --out. The A/B arms' hashes change too: stage 0's
-# planSha256 is now e044098d58c460a18fcff5cba6b7c8c8000d1a37694bf12688ad70943ab91803.
+# 2127d5b1... with the C:\myco\run socket (stage 0 planSha256 251b7a9f... then), then
+# 92381606... with the trial base's attach socket and no snapshot in the plan (stage 0
+# planSha256 e044098d... then). A run directory started under an older plan cannot be resumed
+# under the new one, so start a fresh --out. The A/B arms' hashes change too: stage 0's
+# planSha256 is now 09b29fe71f7ffd763a7cdd75627a4123927f7fcffef09dde5795b544e605c889.
+# The snapshot (#770): every reset is `reset-trial-vm.sh <trialSnapshot>`, named explicitly,
+# so neither the script's default nor MYCO_TRIAL_SNAPSHOT picks a planned trial's base; a
+# change of the script's default changes trialSnapshot and so the plan hash (the committed
+# benchmark/pilot/r1/config.json then refuses as drifted until regenerated and re-reviewed).
+# Every arm row records `trialSnapshot`, and resume refuses a run directory holding a row
+# recorded on any other snapshot (or none).
 scripts/vm-session.sh -- node --import tsx scripts/m2-r1-pilot.ts launch --out runs/r1-pilot \
   --launch-real-trials --plan-sha256 <configSha256 from plan>
 

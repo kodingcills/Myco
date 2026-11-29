@@ -149,6 +149,7 @@ describe("D2: every case-folded and joined form is digested in every field", () 
 
   it("CLI export --identity-file digests the folded forms (bundle file and stdout)", () => {
     const dir = mkdtempSync(join(tmpdir(), "proof-casefold-"));
+    const bundles = mkdtempSync(join(tmpdir(), "proof-casefold-bundles-"));
     const idFile = join(dir, "identity.txt");
     writeFileSync(idFile, `${CASES.map((c) => c.name).join("\n")}\n`);
     const io = () => {
@@ -174,7 +175,8 @@ describe("D2: every case-folded and joined form is digested in every field", () 
           : st,
       );
       writeFileSync(input, JSON.stringify({ ...run, steps }));
-      const out = join(dir, "bundle.json");
+      // Outside the run directory: export refuses an --out inside it (#737).
+      const out = join(bundles, "bundle.json");
       const c = io();
       const code = main(["export", input, "--out", out, "--identity-file", idFile], c.io);
       expect(code, form).toBe(0);

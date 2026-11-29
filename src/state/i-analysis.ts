@@ -27,9 +27,18 @@
  *   (or not a list of strings), the status is `LEAD_RULING_PENDING` and no bar component is
  *   ever shown, whatever the pack says. A proposed bar is never reported as met.
  *
+ * - **Shared guard** (#652): `guardCapabilityAnalysis` runs before any decision and the bar
+ *   is "shown" only through `guardedVerdict`; this track's own checks above are kept (they are
+ *   stricter: an absent `simulated` is refused here).
+ *
  * Pure: no file system, no gate, no grader. The CLI (`scripts/capability-i-analysis.ts`)
  * loads the files and the committed pre-registration.
  */
+import {
+  LEAD_RULING_PENDING as GUARD_LEAD_RULING_PENDING,
+  guardCapabilityAnalysis,
+  guardedVerdict,
+} from "../capability/analysis-guard.ts";
 import {
   I_BASELINE_ARM,
   I_CAPABILITY_ARM,
@@ -279,6 +288,23 @@ export function analyzeIPack(pack: IPack, ctx: IAnalysisContext): IAnalysis {
   const cells = new Map<string, ITrialRow>();
   const rows: readonly ITrialRow[] = Array.isArray(pack.rows) ? pack.rows : [];
   if (!Array.isArray(pack.rows)) refusals.push("pack rows is not a list");
+  // The shared capability-analysis guard (#652), before any decision. Its pending list joins
+  // this track's (which is stricter on item types); its hash and simulated blockers refuse.
+  const guard = guardCapabilityAnalysis({
+    prereg: p,
+    preregHash: ctx.preregSha256,
+    packs: [
+      {
+        recordedHash: pack.preregSha256,
+        committedHash: /^[0-9a-f]{7,40}$/.test(pack.preregCommit ?? "")
+          ? ctx.preregHashAtCommit(pack.preregCommit)
+          : null,
+      },
+    ],
+    rows,
+  });
+  refusals.push(...guard.reasons.filter((r) => !r.startsWith(GUARD_LEAD_RULING_PENDING)));
+  for (const g of guard.pending) if (!pending.includes(g)) pending.push(g);
   for (const [i, r] of rows.entries()) {
     const shape = rowShapeProblem(r);
     if (shape !== null) {
@@ -390,7 +416,9 @@ export function analyzeIPack(pack: IPack, ctx: IAnalysisContext): IAnalysis {
     }
   }
 
-  const barShown = pending.length === 0 && refusals.length === 0 && c1.shown && c2.shown;
+  const barShown =
+    guardedVerdict(guard, pending.length === 0 && refusals.length === 0 && c1.shown && c2.shown) ===
+    "shown";
   return {
     schema: "myco.capability.i-analysis/1",
     preregSha256: ctx.preregSha256,

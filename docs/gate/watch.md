@@ -81,7 +81,8 @@ arm row's `cause.detail`, `faultClass` or digests, the agent's text or claim tex
 claim echo, corrections or evidence, or the grader's reasons and target. It never opens the
 oracle's inputs or the vault: `vault/`, `gate-evidence/`, `doc.csv`, `gate-tasks.json` and
 `mcp.json` (tested with FIFOs planted at those paths). A transcript is reached only through
-non-symlink components. An id that is not a safe id is dropped; a safe id has no `/` or `\`, so
+non-symlink components, and `transcript.json` and `live-status.json` are opened non-blocking:
+a FIFO planted at either is refused at once instead of stalling the server. An id that is not a safe id is dropped; a safe id has no `/` or `\`, so
 it cannot carry a host path such as the home or temp directory (a bare username inside an id is
 not dropped). Timestamps are shown only when they are strict ISO-8601 UTC. As a backstop, the server refuses the whole pilot view
 (`pilotRefused`) if a host needle, an absolute host path or a key-shaped string survives the
@@ -94,8 +95,19 @@ page shows the turns and the refused tool uses, and per-call gate results only f
 (message array) transcript. Pilot trials have no frames yet. `--pilot` can be combined with
 `--run` / `--decision-log` / `--frames` for a gate decision log and frames you name.
 
+**Bounds.** The view carries at most 500 trials. When a run has more, it keeps the **newest**
+500 (the last started, in progress-file order; for an A/B stage the `on` arm's trials are
+ordered before the `off` arm's, so the oldest `on` trials go first) and counts the rest as
+`omitted`; the running, decided, faulted and accepted counts still
+cover every trial. Each trial shows at most its first 64 gate calls (the tool-call count still
+counts every call). An attempt number is shown only as an integer from 0 to 1000 (anything
+else shows as 0), and wall-clock seconds only from 0 up to, not including, 10,000,000,
+rounded to 0.1 s (anything else shows as null).
+
 Every simulated run is marked `SIMULATED · NOT EVIDENCE` on the page; an A/B stage is marked if
-either arm's header says simulated. The view is a viewer, not
+either arm's header says simulated. A header's `simulated` counts as real only when it is
+exactly `false`: any other value (a string, `null`, a number) marks the run simulated, the
+shared rule's polarity, so a malformed header fails closed. The view is a viewer, not
 a verdict: "accepted by the gate" is not graded.
 
 ## Security model

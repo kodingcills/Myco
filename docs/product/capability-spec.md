@@ -440,6 +440,18 @@ scan finds no fixture value outside the instruction, no host path and no digest.
    pre-registration.
 3. **Changes after the first run** make a new version (`v<k+1>`). Runs under the old version
    stay committed and are reported under it; they are never re-analysed under the new bar.
+   Once a track has ANY run data, any change to its pre-registration must be a new `-v2`
+   file; the old file is kept and never edited. An in-place re-hash is allowed only while no
+   run data exists. (Source: the lead's ruling of 2026-11-29 01:28Z on #716, on the owner's
+   behalf. That ruling accepted #716's in-place re-hash of all eight pre-registrations
+   because no track had run data then.) The check: `src/capability/prereg-freeze.ts`, run
+   over the repository by `test/capability/prereg-freeze.test.ts`. Run data is every
+   committed `.json` or `.jsonl` file outside `docs/product/capability-prereg/` and `test/`.
+   A file references a pre-registration through the member its track's packs use
+   (`preregSha256`, `packPreregHash`, `preregistrationHash` or `preregHash`). Every
+   referenced hash must still be the hash of a pre-registration file in the tree. An
+   in-place edit of a referenced file orphans the reference and is refused
+   (`PREREG_EDITED_AFTER_RUN_DATA`); a `-v2` file leaves the old hash in place and passes.
 4. **Experiment rows, not R1 evidence.** Capability-arm packs are experiment rows. They never
    count as R1 evidence unless the lead rules otherwise. Their `arm` values are not
    `myco-gate`, so the existing R1 path does not read them, and the R1 evidence rules

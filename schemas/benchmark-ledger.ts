@@ -202,6 +202,12 @@ export const benchmarkArmRowSchema: JsonSchema = {
       },
     },
     /**
+     * #770: the trial VM snapshot the trial reset onto, written by the pilot runner (the R1
+     * pilot and the corrections A/B arms) from the plan's `trialSnapshot`. Absent on rows
+     * from other runners.
+     */
+    trialSnapshot: { type: "string", pattern: "^trial-base-v[1-9][0-9]{0,3}$" },
+    /**
      * Present only on rows from an experiment run, never on evidence rows (TIF-274 / track B;
      * #547). Today the one experiment is the corrections ON/OFF A/B: its stage, its arm, and
      * the run's fresh seed (the identity a reused trial cannot shed by changing its key). The
@@ -218,6 +224,11 @@ export const benchmarkArmRowSchema: JsonSchema = {
         seed: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$" },
       },
     },
+    /**
+     * Present only on rows from a Windows-path plumbing check (#756), never on evidence rows.
+     * Every benchmark check and every M2 pack check refuses a row that carries it.
+     */
+    plumbing: { const: true },
   },
 };
 
