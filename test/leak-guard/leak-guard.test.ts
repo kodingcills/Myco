@@ -22,6 +22,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -251,6 +252,62 @@ describe("leak guard: fails closed", () => {
       expect(findings.map((f) => f.class)).toContain("unscannable");
     },
   );
+
+  it("B4: a tracked symlink is scanned as its link text, dangling or live, never followed", () => {
+    const repo = scratch("symlink");
+    const outside = scratch("target");
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    mkdirSync(join(repo, "docs"));
+    // Dangling: a macOS home path of a synthetic account (assembled at runtime, never created).
+    const dangling = ["", "Users", ["zq", "link", "acct"].join(""), "Library", "x.plist"].join("/");
+    symlinkSync(dangling, join(repo, "docs", "a-link"));
+    // Live: the target exists and is clean; only the link TEXT names a path that must not leak.
+    writeFileSync(join(outside, "clean.txt"), "clean\n");
+    symlinkSync(join(outside, "clean.txt"), join(repo, "docs", "b-link"));
+    execFileSync("git", ["add", "."], { cwd: repo });
+    const modes = execFileSync("git", ["ls-files", "-s"], { cwd: repo, encoding: "utf8" });
+    expect(modes.match(/^120000 /gm)?.length).toBe(2);
+    const identity = mergeIdentity(PLANTED, { paths: [outside] });
+    const { findings } = scanTracked(repo, identity, ALLOWLIST, ["docs/a-link", "docs/b-link"]);
+    expect(findings).toEqual([
+      { file: "docs/a-link", line: 1, class: "home-path" },
+      { file: "docs/b-link", line: 1, class: "home-path" },
+    ]);
+    const report = formatFindings(findings);
+    expect(report.includes(dangling)).toBe(false);
+    expect(report.includes(outside)).toBe(false);
+    // The full scan (no `only`) sees them too.
+    const full = scanTracked(repo, identity, ALLOWLIST).findings.filter(
+      (f) => f.class === "home-path",
+    );
+    expect(full.map((f) => f.file)).toEqual(["docs/a-link", "docs/b-link"]);
+  });
+
+  it("B4: a tracked file staged but deleted from the working tree is a finding, not a skip", () => {
+    const repo = scratch("deleted");
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    writeFileSync(join(repo, "gone.md"), `see ${SEED_HOME}\n`);
+    writeFileSync(join(repo, "kept.md"), "clean\n");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    rmSync(join(repo, "gone.md"));
+    expect(scanTracked(repo, PLANTED, ALLOWLIST, ["gone.md", "kept.md"]).findings).toEqual([
+      { file: "gone.md", line: 0, class: "missing" },
+    ]);
+    // A dangling symlink is NOT missing: it is scanned as its link text.
+    symlinkSync("nowhere", join(repo, "gone.md"));
+    expect(scanTracked(repo, PLANTED, ALLOWLIST, ["gone.md"]).findings).toEqual([]);
+  });
+
+  it("a tracked file whose NAME leaks is a finding, with the name withheld (V7)", () => {
+    const repo = scratch("name");
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    const leaky = `notes-${SEED_USER}.md`;
+    writeFileSync(join(repo, leaky), "clean\n");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    const { findings } = scanTracked(repo, PLANTED, ALLOWLIST, [leaky]);
+    expect(findings).toEqual([{ file: "<name withheld #0>", line: 0, class: "username" }]);
+    expectNoValue(formatFindings(findings));
+  });
 
   it("an entry IN USE still needs its justification: without one it is rejected, not honoured", () => {
     const repo = scratch("justify");

@@ -4,11 +4,13 @@
  * file, line and class only, never a matched value. A file name is scanned too: one that
  * leaks is reported as `<name withheld #n>` under its directory.
  *
- * Fail closed: a tracked file that exists but cannot be read, a directory that cannot be
- * walked, and an allowlist that is malformed, unjustified or stale are all findings.
+ * Fail closed: a tracked file that exists but cannot be read, a tracked file missing from the
+ * working tree (`missing`), a directory that cannot be walked, and an allowlist that is
+ * malformed, unjustified or stale are all findings. A tracked symlink is never followed: its
+ * link text (what git stores for mode 120000) is the content scanned, dangling or not.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, readlinkSync, type Stats } from "node:fs";
 import { join, relative, sep } from "node:path";
 import {
   type DetectOptions,
@@ -18,7 +20,7 @@ import {
   scanText,
 } from "./detect.ts";
 
-export type ReportClass = LeakClass | "unscannable" | "allowlist";
+export type ReportClass = LeakClass | "unscannable" | "missing" | "allowlist";
 
 export interface Finding {
   /** Repo-relative (tracked) or `<label>/<relative>` (produced). Never contains a match. */
@@ -152,13 +154,24 @@ export function scanTracked(
   };
   for (const [n, file] of files.entries()) {
     const abs = join(repoRoot, file);
-    if (!existsSync(abs)) continue; // deleted in the working tree, still in the index
     const name = nameFindings(file, base, n);
     findings.push(...name.findings);
+    // Never followed (round 1, B4): `lstat`, so a symlink is looked at as itself.
+    let st: Stats;
+    try {
+      st = lstatSync(abs);
+    } catch {
+      // In the index but gone from the working tree: the tracked content cannot be scanned
+      // here, so it is a finding (stage the deletion, or restore the file), never a skip.
+      findings.push({ file: name.shown, line: 0, class: "missing" });
+      continue;
+    }
     let text: string;
     try {
-      if (statSync(abs).isDirectory()) continue; // a submodule or gitlink
-      text = readText(abs);
+      if (st.isDirectory()) continue; // a submodule or gitlink
+      // A tracked symlink (mode 120000): its LINK TEXT is the tracked content. `readlink`,
+      // never followed, so a dangling link and one to a host home path are both scanned.
+      text = st.isSymbolicLink() ? readlinkSync(abs) : readText(abs);
     } catch {
       findings.push({ file: name.shown, line: 0, class: "unscannable" });
       continue;
@@ -220,7 +233,8 @@ export function scanDir(dir: string, label: string, identity: Identity): Finding
       }
       let text: string;
       try {
-        text = readText(p);
+        // A symlink in produced output is scanned as its link text, never followed.
+        text = e.isSymbolicLink() ? readlinkSync(p) : readText(p);
       } catch {
         findings.push({ file: `${label}/${name.shown}`, line: 0, class: "unscannable" });
         continue;
