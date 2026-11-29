@@ -6,9 +6,9 @@ pre-registration, and no result is claimed.**
 | | |
 |---|---|
 | Pre-registration | `prereg.json` (this directory) |
-| Pre-registration hash (SHA-256 over canonical JSON) | `b5e8c08d3ce6c3e46cf4174200b61793f1a5d7df97c9a995497ed2ad58b4e41e` |
+| Pre-registration hash (SHA-256 over canonical JSON) | `2629ab991d4dd726b044ebb4489e268b44aeac455db37dda6ddc0d3dff2453c2` |
 | Analysis script | `src/actions/j-v1-analysis.ts`, entry `analyzeJV1` |
-| Analysis script SHA-256 | `898456aa5020b5847f29c772e2a0cb15731a6545d0021245706706546c2162f3` |
+| Analysis script SHA-256 | `c7bb5fc6110a80a393a16888e60447eec238595cc060fc8da74ddb12e7d180c8` |
 | Harness side (loader, schedule, J row adapter) | `src/actions/j-v1-harness.ts` |
 | Tests | `test/actions/j-v1-prereg.test.ts`, `test/actions/j-v1-analysis.test.ts`, `test/actions/j-v1-harness.test.ts` |
 
@@ -94,8 +94,11 @@ can change any of them before the first run. After it, only a `j-v2` can.
 - **The frozen-in commit (spec §3 item 2).** A pack records the pre-registration hash and the
   commit on `main` that froze this pre-registration. The analysis refuses a pack without a
   40-hex commit (`PACK_FROZEN_COMMIT`). The script does no I/O (it imports `node:crypto` and
-  the shared guard below), so checking that the commit really holds this `prereg.json` is the
-  pack tooling's job (it has git).
+  the shared guard below), so it takes a lookup, `preregHashAtCommit`, asks it for the
+  pre-registration hash of `prereg.json` as committed at the pack's own commit, and hands that
+  answer to the shared guard as the committed hash. A commit that does not hold this
+  `prereg.json`, or holds a different one, is refused (`PREREG_HASH_MISMATCH`). The harness's
+  `jV1PreregHashAtCommit` (`src/actions/j-v1-harness.ts`) is that lookup, read from git.
 - **The shared capability-analysis guard (GitHub #652, lead ruling 2026-11-27 06:21Z).**
   Before any decision the script calls `guardCapabilityAnalysis` from
   `src/capability/analysis-guard.ts`, which imports nothing and is pinned by its own SHA-256

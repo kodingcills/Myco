@@ -20,6 +20,7 @@
  * `main` yet.
  */
 
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -73,6 +74,25 @@ export function loadJV1Prereg(repoRoot: string): LoadedJV1Prereg {
   if ((pinned as { sha256?: unknown }).sha256 !== guardSha)
     throw new Error("j-v1 pre-registration: the analysis guard does not match its SHA-256");
   return { prereg: raw as JV1Prereg, hash: preregHash(raw) };
+}
+
+/**
+ * The j-v1 pre-registration hash of prereg.json as committed at `commit` (`git show`), or null
+ * when the commit is not 40 lowercase hex, git does not have it, or it holds no parseable
+ * prereg.json (#652 rule 3). This is the lookup `analyzeJV1` takes as `preregHashAtCommit`.
+ */
+export function jV1PreregHashAtCommit(repoRoot: string, commit: string): string | null {
+  if (!/^[0-9a-f]{40}$/.test(commit)) return null;
+  const r = spawnSync("git", ["show", `${commit}:${J_V1_PREREG_PATH}`], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  if (r.status !== 0) return null;
+  try {
+    return preregHash(JSON.parse(r.stdout));
+  } catch {
+    return null;
+  }
 }
 
 /** What the harness itself counted for one J trial, outside the router's log. */

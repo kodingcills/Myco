@@ -9,7 +9,9 @@
  *  - some reached module calls `guardCapabilityAnalysis(...)` and `guardedVerdict(...)`,
  *    imported from the guard (so the verdict goes through the guard);
  *  - the pre-registration pins the guard by its current SHA-256 under `analysis.modules`, so
- *    the pre-registration hash covers it.
+ *    the pre-registration hash covers it;
+ *  - no guard call passes, as a pack's `committedHash`, the same expression it passes as
+ *    `preregHash` (round-1 B1 on #716: that makes rule 3's commit check a tautology).
  * A pre-registration with no identifiable entry point fails: a new track's analysis cannot
  * land without adopting the guard. The detector is itself tested on fixtures.
  */
@@ -82,6 +84,45 @@ function analysisPins(raw: unknown): {
   return { entry, pins };
 }
 
+/** The text of property `name` of an object literal (`name: e` gives e, shorthand gives name). */
+function propertyText(obj: ts.ObjectLiteralExpression, name: string, sf: ts.SourceFile) {
+  for (const p of obj.properties) {
+    if (ts.isShorthandPropertyAssignment(p) && p.name.text === name) return p.name.text;
+    if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === name)
+      return p.initializer.getText(sf).replace(/\s+/g, "");
+  }
+  return undefined;
+}
+
+/**
+ * Round-1 B1 on #716 (track J): a guard call whose `committedHash` is the very expression it
+ * passes as `preregHash` makes rule 3's "the pack's commit holds this pre-registration" check
+ * a tautology. Every `committedHash` inside the call's `packs` is compared, as written, to
+ * `preregHash`; each equal one is returned with its line.
+ */
+function selfSuppliedCommittedHash(
+  call: ts.CallExpression,
+  sf: ts.SourceFile,
+): { line: number; text: string }[] {
+  const arg = call.arguments[0];
+  if (arg === undefined || !ts.isObjectLiteralExpression(arg)) return [];
+  const want = propertyText(arg, "preregHash", sf);
+  if (want === undefined) return [];
+  const out: { line: number; text: string }[] = [];
+  const seek = (n: ts.Node) => {
+    if (ts.isObjectLiteralExpression(n)) {
+      const got = propertyText(n, "committedHash", sf);
+      if (got === want)
+        out.push({ line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1, text: got });
+    }
+    ts.forEachChild(n, seek);
+  };
+  for (const p of arg.properties)
+    if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === "packs")
+      seek(p.initializer);
+  return out;
+}
+
 /** Problems with one pre-registration's adoption of the guard; empty when it adopts it. */
 function adoptionProblems(root: string, preregPath: string): string[] {
   const problems: string[] = [];
@@ -133,6 +174,11 @@ function adoptionProblems(root: string, preregPath: string): string[] {
       if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
         const imported = fromGuard.get(node.expression.text);
         if (imported !== undefined) calls.add(imported);
+        if (imported === "guardCapabilityAnalysis")
+          for (const t of selfSuppliedCommittedHash(node, source))
+            problems.push(
+              `${relative(root, file)}:${t.line}: committedHash is the analysed pre-registration's own hash (${t.text}), not a lookup at the pack's commit`,
+            );
       }
       ts.forEachChild(node, walk);
     };
@@ -239,6 +285,23 @@ describe("the adoption detector", () => {
     const a = "src/x/analysis.ts";
     const text = `function guardCapabilityAnalysis(x: unknown) { return x; }\nfunction guardedVerdict(..._a: unknown[]) { return "shown"; }\n${CALLS}`;
     expect(adoptionProblems(...fixture({ [a]: text }, pinned(a))).length).toBeGreaterThan(0);
+  });
+
+  it("rejects a guard call whose committedHash is its own preregHash (round-1 B1 on #716)", () => {
+    const a = "src/x/analysis.ts";
+    const call = (preregHash: string, committed: string) =>
+      `${imp(rel(a))}declare const hash: string, h: { x: string }, lookup: (c: string) => string | null;\n` +
+      `const g = guardCapabilityAnalysis({ prereg: 1, ${preregHash}, packs: [{ recordedHash: "r", ${committed} }], rows: [] });\n` +
+      "export const v = guardedVerdict(g, true);\n";
+    const run = (text: string) => adoptionProblems(...fixture({ [a]: text }, pinned(a)));
+    expect(run(call("preregHash: hash", "committedHash: hash"))).toEqual([
+      `${a}:3: committedHash is the analysed pre-registration's own hash (hash), not a lookup at the pack's commit`,
+    ]);
+    expect(run(call("preregHash: h.x", "committedHash: h . x"))).toHaveLength(1);
+    expect(run(call("preregHash", "committedHash: preregHash"))).toHaveLength(1);
+    // A lookup at the pack's commit, or a separately derived value, is accepted.
+    expect(run(call("preregHash: hash", 'committedHash: lookup("c")'))).toEqual([]);
+    expect(run(call("preregHash: hash", "committedHash: h.x"))).toEqual([]);
   });
 
   it("rejects a guard that is not pinned, or pinned at another SHA-256", () => {

@@ -517,11 +517,28 @@ export interface JV1Input {
   readonly packPreregHash: string;
   /**
    * The commit on `main` the pack says froze this pre-registration (§3 item 2): 40 lowercase
-   * hex. This script checks its form only; that the commit holds this prereg.json is checked
-   * by the pack tooling, which has git (this script imports node:crypto alone).
+   * hex. Its pre-registration is looked up with `preregHashAtCommit`.
    */
   readonly packPreregCommit: string;
+  /**
+   * The pre-registration hash (this file's canonical-JSON rule) of prereg.json as committed at
+   * `commit`, or null when that commit does not hold it (#652 rule 3). This script does no
+   * I/O, so the caller passes the lookup (the harness's `jV1PreregHashAtCommit` reads git);
+   * the analysis asks it about the pack's own commit and gives the answer to the shared guard.
+   */
+  readonly preregHashAtCommit: (commit: string) => string | null;
   readonly rows: readonly unknown[];
+}
+
+/** The lookup's answer for `commit`, or null when the lookup is missing, throws or answers junk. */
+function committedHashAt(input: JV1Input, commit: string): string | null {
+  if (typeof input.preregHashAtCommit !== "function") return null;
+  try {
+    const h = input.preregHashAtCommit(commit);
+    return typeof h === "string" ? h : null;
+  } catch {
+    return null;
+  }
 }
 
 function refused(hash: string, commit: string | null, reasons: string[]): JV1Result {
@@ -612,20 +629,20 @@ export function analyzeJV1(input: JV1Input): JV1Result {
     problems.push("PREREG_NOT_CANONICAL");
   }
   if (problems.length > 0) return refused(hash, null, problems);
-  // The shared guard (#652), before any decision. `input.prereg` is the committed file (the
-  // harness loader reads it from the repo), so its hash is the committed hash.
-  const guard = guardCapabilityAnalysis({
-    prereg: input.prereg,
-    preregHash: hash,
-    packs: [{ recordedHash: input.packPreregHash, committedHash: hash }],
-    rows: input.rows,
-  });
-  if (guard.refused) return refused(hash, null, [...guard.reasons]);
   if (typeof input.packPreregCommit !== "string" || !COMMIT_SHA.test(input.packPreregCommit))
     return refused(hash, null, [
       "PACK_FROZEN_COMMIT: the pack does not record the commit its pre-registration was frozen in",
     ]);
   const commit = input.packPreregCommit;
+  // The shared guard (#652), before any decision. The committed hash is what the pack's own
+  // frozen commit holds, never `hash` or anything else the pack or caller states.
+  const guard = guardCapabilityAnalysis({
+    prereg: input.prereg,
+    preregHash: hash,
+    packs: [{ recordedHash: input.packPreregHash, committedHash: committedHashAt(input, commit) }],
+    rows: input.rows,
+  });
+  if (guard.refused) return refused(hash, null, [...guard.reasons]);
   const prereg = input.prereg as JV1Prereg;
 
   // Rows: well-formed, and exactly the pre-registered schedule: every seq once, each with the
