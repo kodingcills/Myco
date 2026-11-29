@@ -48,18 +48,32 @@ export interface NoBlockReadOptions {
 // pre-checks still refuse a symlink.
 const FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
+/**
+ * True when `path` names something that exists and is not a regular file. Only reached
+ * after a failed `open`; a dir opens fine (and is then refused by the `fstat`), so this sees
+ * sockets and other special files.
+ */
+function isSpecial(path: string): boolean {
+  try {
+    return !lstatSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 export function readRegularNoBlock(path: string, opts: NoBlockReadOptions): NoBlockRead {
   let fd: number;
   try {
     fd = openSync(path, FLAGS);
   } catch (error) {
-    // ELOOP: the last component is a symlink (O_NOFOLLOW). ENXIO: a unix socket, which
-    // `open` cannot open (#578 N1); like a FIFO it is a special file, not a missing one.
-    // Anything else: unreadable.
+    // ELOOP: the last component is a symlink (O_NOFOLLOW). Any other refused open of a
+    // special file is `not-regular` too, never `missing` (#578 N1): `open` cannot open a unix
+    // socket (ENXIO on Linux, EOPNOTSUPP on macOS, which Node reports as an unknown code), so
+    // the type comes from an `lstat` that does not follow. Anything else: unreadable.
     const code = (error as NodeJS.ErrnoException).code;
     return {
       ok: false,
-      code: code === "ELOOP" || code === "ENXIO" ? "not-regular" : "missing",
+      code: code === "ELOOP" || isSpecial(path) ? "not-regular" : "missing",
       error,
     };
   }

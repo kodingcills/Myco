@@ -8,7 +8,7 @@
  * the vault dir, so no other check fires).
  */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -35,7 +35,9 @@ const { CALC_ORACLE_SOURCES } = await import("../../src/parallel/throughput.ts")
 
 let base: string;
 beforeEach(() => {
-  base = mkdtempSync(join(tmpdir(), "mnl-"));
+  // Real path: the vault reads under its realpath'd root, and macOS's tmpdir is under the
+  // /var -> /private/var symlink, so the race target must be spelled the same way.
+  base = realpathSync(mkdtempSync(join(tmpdir(), "mnl-")));
 });
 afterEach(() => {
   race.target = "";

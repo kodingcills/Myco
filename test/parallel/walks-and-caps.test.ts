@@ -20,6 +20,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   type Stats,
   symlinkSync,
@@ -55,7 +56,9 @@ const UNIX = process.platform !== "win32";
 let base: string;
 const servers: Server[] = [];
 beforeEach(() => {
-  base = mkdtempSync(join(tmpdir(), "mwc-"));
+  // Real path: macOS's tmpdir is under the /var -> /private/var symlink, and the snapshot
+  // takes a real run root (`runRootReal`).
+  base = realpathSync(mkdtempSync(join(tmpdir(), "mwc-")));
 });
 afterEach(async () => {
   for (const s of servers.splice(0)) await new Promise((r) => s.close(() => r(undefined)));
