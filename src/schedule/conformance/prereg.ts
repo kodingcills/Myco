@@ -37,6 +37,7 @@ export const ANALYSIS_MODULES = [
   "src/schedule/conformance/analysis.ts",
   "src/schedule/conformance/canonical.ts",
   "src/schedule/conformance/prereg.ts",
+  "src/schedule/conformance/ruling.ts",
 ] as const;
 export const CORPUS_BUILDER = "src/schedule/conformance/trg-v1.ts";
 export const MUTATION_SCRIPT = "scripts/schedule-mutation-proof.py";
@@ -245,6 +246,7 @@ export function buildSV1Prereg(root: string): SV1PreregFile {
       "Spec-2 §6: property bar for S, with #536's P1/P2 as a secondary experiment rather than part of S's decision.",
       "Proposed here: an out-of-scope case that does not match its stated outcome fails the bar (stricter than 'reported').",
       "Proposed here: the ledger-write-fails case is out of scope for bar item 1 (no chained row can be written when storage fails); its fail-closed report is still checked.",
+      "#860 (shared with tracks T and C): whether scripted conformance runs of this property bar count as the property's evidence (never a capability result, never R1 evidence). Until ruled, the switch in src/schedule/conformance/ruling.ts stays 'pending' and every simulated case result reads SIMULATED_CASE_RESULT ('not shown').",
     ],
   };
   return { schema: PREREG_SCHEMA, preregistration, preregSha256: preregSha256(preregistration) };

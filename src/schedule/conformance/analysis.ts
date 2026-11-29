@@ -23,6 +23,10 @@
  *    shown" with LEAD_RULING_PENDING, whatever the data says (the bar is not yet ratified).
  *    The shared capability-analysis guard (`src/capability/analysis-guard.ts`, #652) reads the
  *    pending list, and the verdict goes through its `guardedVerdict`;
+ *  - no case result is marked simulated (SIMULATED_CASE_RESULT, the guard's rule 2), unless the
+ *    lead has ruled that scripted case results are this property's evidence. That ruling is
+ *    pending (#860); how the analysis reads it is the ONE switch in `ruling.ts`, whose default
+ *    keeps this fail-closed behaviour;
  *  - the pre-registration committed at HEAD is the one the results were checked against
  *    (refused `PREREG_NOT_COMMITTED` otherwise).
  *
@@ -36,6 +40,7 @@
  */
 
 import { guardCapabilityAnalysis, guardedVerdict } from "../../capability/analysis-guard.ts";
+import { SCRIPTED_CASE_RESULTS_RULING, type ScriptedCaseResultsRuling } from "./ruling.ts";
 import type { ExpectedResponse, ExpectedRow, TrgCase } from "./trg-v1.ts";
 
 export const RESULTS_SCHEMA = "myco.schedule.conformance-results/1" as const;
@@ -273,7 +278,11 @@ interface CaseCounts {
   markerLeaks: number;
 }
 
-function judgeCase(
+/**
+ * Judge one case's observation against its frozen expectation. Exported for the conformance
+ * runner's uncommitted dry pass (#860), which checks every frozen expectation reproduces.
+ */
+export function judgeCase(
   c: TrgCase,
   raw: unknown,
 ): { verdict: CaseVerdict; counts: CaseCounts; runIds: ReadonlySet<string> } {
@@ -338,6 +347,25 @@ function judgeCase(
   };
 }
 
+/**
+ * The rows the shared guard sees, under the #860 ruling switch (`ruling.ts`). "pending" (the
+ * default): the case results exactly as the file holds them, so any case result marked
+ * simulated blocks "property holds". Only the ruled "scripted case results are property
+ * evidence" drops the `simulated: true` marker the scripted executor puts on a case result;
+ * any other `simulated` value still marks the row (rule 2 unchanged for it).
+ */
+export function guardRows(
+  cases: readonly unknown[],
+  ruling: ScriptedCaseResultsRuling,
+): readonly unknown[] {
+  if (ruling !== "scripted-case-results-are-property-evidence") return cases;
+  return cases.map((cr) => {
+    if (!isObj(cr) || cr.simulated !== true) return cr;
+    const { simulated: _scripted, ...rest } = cr;
+    return rest;
+  });
+}
+
 const mutantKey = (m: MutantRef) => `${m.label} | ${m.file}`;
 
 function refuseUnless(cond: boolean, code: string): void {
@@ -357,6 +385,7 @@ export function analyzeSV1(
   mutation: unknown,
   committedPreregSha256: string | null,
 ): SV1Report {
+  const ruling: ScriptedCaseResultsRuling = SCRIPTED_CASE_RESULTS_RULING;
   refuseUnless(isObj(results) && results.schema === RESULTS_SCHEMA, "RESULTS_SCHEMA");
   const res = results as unknown as ResultsFile;
   refuseUnless(res.evidence === false, "EVIDENCE_CLAIM_REFUSED");
@@ -369,11 +398,13 @@ export function analyzeSV1(
   // full. S's bar is a property bar over scripted conformance runs (spec-2 §1.1): the results
   // file is simulated by declaration and the report is never evidence, so the rows the guard
   // sees are the case results the bar counts; a case result marked simulated would block it.
+  // How simulated case results are read is the one pending-ruling switch (#860, ruling.ts).
+  // Default "pending": the guard sees the case results as they stand (fail closed).
   const guard = guardCapabilityAnalysis({
     prereg: frozen,
     preregHash: frozen.preregSha256,
     packs: [{ recordedHash: res.preregSha256, committedHash: committedPreregSha256 }],
-    rows: res.cases,
+    rows: guardRows(res.cases, ruling),
   });
   if (guard.refused) throw new SV1RefusalError("PREREG_NOT_COMMITTED");
 

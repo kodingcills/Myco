@@ -89,7 +89,7 @@
         },
         {
           "path": "src/schedule/conformance/analysis.ts",
-          "sha256": "881450b983a8e0a197cc3d930f57a3d9939d104dc1949c13fdf836c98991f2f3"
+          "sha256": "f9e37a71e9ad303a8a04d60b5ce0ddd733b14c81a88d693bcb1551ea38e4952d"
         },
         {
           "path": "src/schedule/conformance/canonical.ts",
@@ -97,7 +97,11 @@
         },
         {
           "path": "src/schedule/conformance/prereg.ts",
-          "sha256": "997d326211174767502a1a4e378e2f0fe5c25d6a57ca1e620be0e094d5939bbd"
+          "sha256": "6d38b1a238e3103f7dddc3d28dd5e7c2a4343e264927d0c2781916e41717acad"
+        },
+        {
+          "path": "src/schedule/conformance/ruling.ts",
+          "sha256": "1d58bae7a0b713527cadd0f8f73523a90441e521361df9866352fa8c29d7220e"
         }
       ],
       "command": "npx tsx scripts/s-v1-analysis.ts --results <results.json> --mutation-log <mutation-proof output>"
@@ -132,8 +136,9 @@
       "Ratification of S's property bar itself (spec-2 status: every bar is a proposal).",
       "Spec-2 §6: property bar for S, with #536's P1/P2 as a secondary experiment rather than part of S's decision.",
       "Proposed here: an out-of-scope case that does not match its stated outcome fails the bar (stricter than 'reported').",
-      "Proposed here: the ledger-write-fails case is out of scope for bar item 1 (no chained row can be written when storage fails); its fail-closed report is still checked."
+      "Proposed here: the ledger-write-fails case is out of scope for bar item 1 (no chained row can be written when storage fails); its fail-closed report is still checked.",
+      "#860 (shared with tracks T and C): whether scripted conformance runs of this property bar count as the property's evidence (never a capability result, never R1 evidence). Until ruled, the switch in src/schedule/conformance/ruling.ts stays 'pending' and every simulated case result reads SIMULATED_CASE_RESULT ('not shown')."
     ]
   },
-  "preregSha256": "36535661b98c0e844288b2438269c2f80fc1b2c63b2fc445c8d9b3300a6c87d9"
+  "preregSha256": "8b7a607b0bf5523d860ed7463c9b5537251a7241508383c209e36ca194fe2c6e"
 }
