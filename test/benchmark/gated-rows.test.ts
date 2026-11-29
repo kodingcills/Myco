@@ -13,6 +13,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { benchmarkArmRowSchema } from "../../schemas/benchmark-ledger.ts";
 import { validateSchema } from "../../schemas/validate.ts";
 import {
+  LOOP_END_CODES,
+  type LoopEndCode,
+  loopEndCause,
+  loopEndOfCause,
+} from "../../src/baseline/hcu-shell/loop-policy.ts";
+import {
   type BenchmarkArmRow,
   type CheckResult,
   checkBenchmark,
@@ -26,7 +32,6 @@ import {
   gatedArmRow,
   gateEntryFor,
   registerTask,
-  STEP_BUDGET_CAUSE,
 } from "../../src/benchmark/gated-rows.ts";
 import { grade } from "../../src/benchmark/grade/grade.ts";
 import { type BenchmarkGradeRow, gradeRow } from "../../src/benchmark/grade/row.ts";
@@ -223,21 +228,29 @@ describe("gatedArmRow", () => {
   it("refuses a verified trial with no captured document", () => {
     expect(() => row({ persisted: null })).toThrow(/record says none was captured/);
   });
-  it("#742 round 2, B1: a spent step budget records no claim; a record that still carries one is refused", () => {
-    const r = row({ agentClaim: "no-claim", stepBudgetSpent: true });
-    expect(r).toMatchObject({
-      claim: "no-claim",
-      accepted: false,
-      cause: { kind: "agent", detail: STEP_BUDGET_CAUSE },
-    });
-    // The gate's own verdict is untouched.
-    expect(r.gate).toMatchObject({ called: true, verdict: "verified" });
-    expect(validateSchema(r, benchmarkArmRowSchema)).toEqual([]);
-    for (const agentClaim of ["done", "not-done"] as const)
-      expect(() => row({ agentClaim, stepBudgetSpent: true }), agentClaim).toThrow(
-        /step budget was spent, so no answer counts/,
-      );
-    // Without the flag the row is as before.
+  it("#742 round 3: every loop end records no claim and the shared cause; a record that still carries a claim is refused", () => {
+    for (const loopEnd of LOOP_END_CODES) {
+      const r = row({ agentClaim: "no-claim", loopEnd });
+      expect(r, loopEnd).toMatchObject({
+        claim: "no-claim",
+        accepted: false,
+        cause: loopEndCause(loopEnd),
+      });
+      expect(loopEndOfCause(r.cause)).toBe(loopEnd);
+      // The gate's own verdict is untouched.
+      expect(r.gate).toMatchObject({ called: true, verdict: "verified" });
+      expect(validateSchema(r, benchmarkArmRowSchema)).toEqual([]);
+      for (const agentClaim of ["done", "not-done"] as const)
+        expect(() => row({ agentClaim, loopEnd }), `${loopEnd} ${agentClaim}`).toThrow(
+          /so no answer counts/,
+        );
+    }
+    // routing-refused is a harness cause in both arms (the hcu+shell arm's long-standing kind).
+    expect(row({ agentClaim: "no-claim", loopEnd: "routing-refused" }).cause?.kind).toBe("harness");
+    expect(() =>
+      row({ agentClaim: "no-claim", loopEnd: "STEP_BUDGET_EXHAUSTED" as LoopEndCode }),
+    ).toThrow(/not a loop-end code/);
+    // Without a loop end the row is as before.
     expect(row({ agentClaim: "no-claim" }).cause).toEqual({
       kind: "agent",
       detail: "agent made no claim",
@@ -428,6 +441,28 @@ describe("gatedArmRow binds the gate result to this trial (#496 D1-D3, D5)", () 
       TASKS,
     );
     expect(r).toMatchObject({ faultClass: "invalid-target", gate: { unregistrable: true } });
+  });
+
+  it("#742 round 3: an unregistrable trial the loop policy ended records no claim and the loop-end cause", () => {
+    const rec = (over: Partial<GatedTrialRecord>) =>
+      record({
+        taskId: INVALID.taskId,
+        instruction: INVALID.instruction,
+        outcome: { status: "unregistrable", reason: "r" },
+        ...over,
+      });
+    const r = gatedArmRow(rec({ agentClaim: "no-claim", loopEnd: "step-budget" }), TASKS);
+    expect(r).toMatchObject({
+      claim: "no-claim",
+      accepted: false,
+      gate: { unregistrable: true },
+      cause: loopEndCause("step-budget"),
+    });
+    expect(() => gatedArmRow(rec({ agentClaim: "done", loopEnd: "step-budget" }), TASKS)).toThrow(
+      /so no answer counts/,
+    );
+    // Without a loop end: the oracle cause, as before.
+    expect(gatedArmRow(rec({ agentClaim: "done" }), TASKS).cause?.kind).toBe("oracle");
   });
 });
 

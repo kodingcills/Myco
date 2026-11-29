@@ -18,7 +18,6 @@
  * operator's own SSH setup.
  */
 import { spawn } from "node:child_process";
-import { renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute } from "node:path";
 import { connectHcuGui } from "../src/baseline/hcu-shell/hcu-gui.ts";
@@ -26,9 +25,9 @@ import { isHcuAttachCommand } from "../src/integrity/surface.ts";
 import {
   ACTION_BUDGET,
   ACTUATOR_STATE_FILE,
-  type ActuatorState,
   createActuator,
   serveActuatorStdio,
+  stateFileRecorder,
 } from "../src/pilot/hcu-actuator.ts";
 import { type HcuSession, openHcuSession } from "../src/pilot/hcu-ssh.ts";
 
@@ -59,14 +58,10 @@ if (!isHcuAttachCommand(hcuCommand)) {
   process.exit(2);
 }
 
-// The harness-facing state record (#742 round 2, B1), replaced whole on every change (write a
-// sibling, then rename), so the harness never reads a half-written record. The first write
-// happens before the server answers anything; if it fails, the actuator does not start.
-const tmp = `${stateFile}.tmp`;
-const record = (state: ActuatorState) => {
-  writeFileSync(tmp, `${JSON.stringify(state)}\n`);
-  renameSync(tmp, stateFile);
-};
+// The harness-facing state record (#742 round 2, B1; `stateFileRecorder`), replaced whole on
+// every change. The first write happens before the server answers anything and creates the file
+// exclusively; if it fails (an existing record included, round-2 N3), the actuator does not start.
+const record = stateFileRecorder(stateFile);
 
 let session: HcuSession | null = null;
 const actuator = createActuator(

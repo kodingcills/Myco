@@ -55,7 +55,14 @@ import {
   OUTPUT_CEILING,
   type ShellObservation,
 } from "./decision.ts";
-import { outcomeEndsTrial, screenshotAllowed } from "./loop-policy.ts";
+import {
+  type LoopEndCode,
+  loopEndDeviation,
+  loopEndOfDeviations,
+  loopEndOfInvalidDecision,
+  outcomeEndsTrial,
+  screenshotAllowed,
+} from "./loop-policy.ts";
 import {
   boundOutput,
   checkResolvedAccesses,
@@ -172,6 +179,14 @@ export interface HcuShellRow extends Omit<BaselineRow, "subArm" | "instruction">
     /** A complete call read the task document: the pre-registration's "checks" measure. */
     storeChecked: boolean;
   };
+}
+
+/**
+ * How the loop policy ended this trial before the claim turn (#742 round 3, the shared
+ * vocabulary), or null.
+ */
+export function hcuShellLoopEnd(row: Pick<HcuShellRow, "deviations">): LoopEndCode | null {
+  return loopEndOfDeviations(row.deviations);
 }
 
 function actionSignature(action: Action): string {
@@ -345,10 +360,14 @@ export async function runHcuShellTrial(
           action = pixelAction(decision);
         } catch {
           // #742 rule 2 (shared with the gate arm): an invalid action is never sent, spends
-          // no step and ends the trial.
+          // no step and ends the trial. Round 3: which end, in the shared vocabulary (a
+          // "screenshot" decision is a look beyond this step's one screenshot, rule 3).
           steps--;
           turn.step = null;
-          deviations.push("planner-invalid-action");
+          deviations.push(
+            "planner-invalid-action",
+            loopEndDeviation(loopEndOfInvalidDecision(record(decision).tool)),
+          );
           break;
         }
         transcript.actions.push(action);
@@ -365,7 +384,7 @@ export async function runHcuShellTrial(
         });
         // #742 rule 1 (shared with the gate arm): a refused action spent its step; the trial ends.
         if (outcomeEndsTrial(delivered.outcome)) {
-          deviations.push("hcu-action-refused");
+          deviations.push("hcu-action-refused", loopEndDeviation("routing-refused"));
           break;
         }
         if (delivered.outcome === "delivered-stalled")
@@ -389,6 +408,10 @@ export async function runHcuShellTrial(
     }
     if (steps === STEP_BUDGET && observation.kind !== "driver-action")
       observation = { kind: "step-budget" };
+    // #742 round 3: the 30th step ends the trial (no turn follows it) unless an end on that
+    // same step came first (the 30th action refused), as in the gate arm (`gateArmLoopEnd`).
+    if (steps === STEP_BUDGET && hcuShellLoopEnd({ deviations }) === null)
+      deviations.push(loopEndDeviation("step-budget"));
   }
 
   // Captured on every trial, including one where the driver was never ready: the grader

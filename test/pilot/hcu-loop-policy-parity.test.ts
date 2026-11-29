@@ -25,24 +25,30 @@ import { STEP_BUDGET } from "../../src/baseline/c1-trial.ts";
 import type { HcuShellDecision } from "../../src/baseline/hcu-shell/decision.ts";
 import {
   HCU_LOOP_POLICY,
+  LOOP_END_CODES,
+  type LoopEndCode,
   outcomeEndsTrial,
   screenshotAllowed,
 } from "../../src/baseline/hcu-shell/loop-policy.ts";
-import { type HcuGui, runHcuShellTrial } from "../../src/baseline/hcu-shell/trial.ts";
+import {
+  type HcuGui,
+  hcuShellLoopEnd,
+  runHcuShellTrial,
+} from "../../src/baseline/hcu-shell/trial.ts";
 import { PLANNER_DIFFERENCES } from "../../src/baseline/hcu-shell-live/planner.ts";
 import type { Action } from "../../src/baseline/index.ts";
 import {
   ACTION_BUDGET,
   ACTUATOR_CODES,
-  ACTUATOR_STATE_SCHEMA,
   type Actuator,
-  type ActuatorState,
   createActuator,
+  gateArmLoopEnd,
+  type TranscriptToolCall,
 } from "../../src/pilot/hcu-actuator.ts";
 import { rowClaim } from "../../src/pilot/runner.ts";
 import { fakeCalc } from "../baseline/hcu-shell/fake-calc.ts";
 import { scripted } from "../baseline/hcu-shell/planners.ts";
-import { config, ROOT } from "./helpers.ts";
+import { actuatorRecord, config, ROOT } from "./helpers.ts";
 
 const SHOT: Screenshot = { mimeType: "image/png", data: "iVBORw0KGgo=" };
 
@@ -73,6 +79,12 @@ type Move =
    * undefined). The gate agent sends it as a `tools/call` with that name (or no name).
    */
   | { kind: "unknown"; tool: string | undefined; arguments: unknown }
+  /**
+   * #742 round 3 (round-2 verdict B2): the same decision, but the gate agent's Claude Code CLI
+   * rejects it itself (a name it was not given), so it never reaches the actuator and the agent
+   * goes ON (the worst case). `hcu+shell` sees an unknown tool, exactly as for `unknown`.
+   */
+  | { kind: "cliUnknown"; tool: string }
   | { kind: "claim" }
   /** Look again before acting: an extra screenshot (gate), a "screenshot" decision (hcu+shell). */
   | { kind: "look" };
@@ -94,6 +106,7 @@ const unknown = (tool: string | undefined, args: unknown = { x: 1, y: 2 }): Move
   tool,
   arguments: args,
 });
+const cliUnknown = (tool: string): Move => ({ kind: "cliUnknown", tool });
 const claim: Move = { kind: "claim" };
 const look: Move = { kind: "look" };
 
@@ -119,17 +132,22 @@ const OUT_OF_VOCABULARY: readonly (string | undefined)[] = [
 ];
 
 interface Trace {
+  /** The actions that reached HCU before the policy ended the trial (if it did). */
   sent: Action[];
+  /** Steps spent by the end (or in all). */
   steps: number;
+  /** Screenshots taken by the end (or in all). */
   screenshots: number;
+  /** The policy ended the trial before the budget (any end code but `step-budget`). */
   ended: boolean;
   /**
-   * #742 round 2, B1: whether an answer of DONE at the end of this behaviour counts (the
-   * `hcu+shell` row's claim; the gate arm's row claim via the runner's `rowClaim`). `null` when
-   * the policy ended the trial: whether a gate-arm answer after the end counts is open for a
-   * lead ruling (round-1 verdict N3), and is pinned on its own below.
+   * #742 round 3 (lead ruling 01:33Z; round-2 verdict B1 item 3): whether an answer of DONE at
+   * the end of this behaviour counts: the `hcu+shell` row's claim; the gate arm's row claim via
+   * the runner's `rowClaim`. Compared for EVERY trial, ended ones included.
    */
-  claimCounted: boolean | null;
+  claimCounted: boolean;
+  /** #742 round 3: the loop end each arm records (`hcuShellLoopEnd`, `gateArmLoopEnd`). */
+  endCode: LoopEndCode | null;
 }
 
 const params = { fixtureSeed: "seed-b", rowKey: "EMP-0023", column: "qty", newValue: "9733" };
@@ -152,19 +170,20 @@ async function runShellArm(moves: readonly Move[], outcomes: readonly CuaOutcome
               ? ((m.tool === undefined
                   ? { arguments: m.arguments }
                   : { tool: m.tool, arguments: m.arguments }) as unknown as Action)
-              : (m.action as Action),
+              : m.kind === "cliUnknown"
+                ? ({ tool: m.tool, arguments: { x: 1, y: 2 } } as unknown as Action)
+                : (m.action as Action),
     ),
   );
   const row = await runHcuShellTrial(target, prepared, planner);
-  const ended =
-    row.deviations.includes("hcu-action-refused") ||
-    row.deviations.includes("planner-invalid-action");
+  const endCode = hcuShellLoopEnd(row);
   const trace: Trace = {
     sent: hcu.sent,
     steps: row.steps,
     screenshots: hcu.shots(),
-    ended,
-    claimCounted: ended ? null : row.claimedDone,
+    ended: endCode !== null && endCode !== "step-budget",
+    claimCounted: row.claimedDone,
+    endCode,
   };
   return { trace, row };
 }
@@ -203,33 +222,67 @@ const stops = (body: Record<string, unknown> | undefined) =>
 async function runGateArm(moves: readonly Move[], outcomes: readonly CuaOutcome[]) {
   const hcu = fakeHcu(outcomes);
   const a = createActuator(async () => hcu.gui);
+  // The transcript's tool calls, in order, as the transport reads them (#742 round 3).
+  const toolCalls: TranscriptToolCall[] = [];
+  const actuatorCall = (name: string | undefined, args?: unknown) => {
+    toolCalls.push("actuator");
+    return callTool(a, name, args);
+  };
+  // What had happened when the CLI rejected the first call itself (the agent goes on after it).
+  let atCliEnd: { sent: number; shots: number } | null = null;
   let lookedAtStep = -1;
   for (const move of moves) {
     if (a.spent() !== lookedAtStep) {
       lookedAtStep = a.spent();
-      const look = await callTool(a, "screenshot");
+      const look = await actuatorCall("screenshot");
       if (!look.image) break;
     }
     if (move.kind === "claim") break;
+    if (move.kind === "cliUnknown") {
+      toolCalls.push("other");
+      atCliEnd ??= { sent: hcu.sent.length, shots: hcu.shots() };
+      // The CLI answers with an error and the agent moves on; the step is not spent, so it
+      // does not look again.
+      continue;
+    }
     const r =
       move.kind === "look"
-        ? await callTool(a, "screenshot")
+        ? await actuatorCall("screenshot")
         : move.kind === "unknown"
-          ? await callTool(a, move.tool, move.arguments)
-          : await callTool(a, move.action.tool, move.action.arguments);
+          ? await actuatorCall(move.tool, move.arguments)
+          : await actuatorCall(move.action.tool, move.action.arguments);
     if (stops(r.body)) break;
   }
-  // The agent then answers DONE; the row records what the runner's rule lets count (B1).
-  const counted = rowClaim({ claim: "done", usage: null, actuator: a.state() }).agentClaim;
+  // The agent then answers DONE; the row records what the runner's rule lets count.
+  const state = a.state();
+  const counted = rowClaim({ claim: "done", usage: null, actuator: state, toolCalls }).agentClaim;
+  const end = gateArmLoopEnd(state, toolCalls);
+  // A CLI-rejected call that ended the trial first: what the agent did after it is not the
+  // trial's (the claim is void); the trace is what had happened by then.
+  const before =
+    toolCalls.indexOf("other") < 0 ? -1 : toolCalls.slice(0, toolCalls.indexOf("other")).length;
+  const cliFirst =
+    atCliEnd !== null &&
+    end?.code === "unknown-tool" &&
+    !(state.endedAt !== null && state.endedAt <= before);
+  if (!cliFirst) {
+    // Every actuator-level end stops HCU: nothing reached it after the end.
+    expect(hcu.sent.length).toBe(end?.steps ?? state.spent);
+  }
   const trace: Trace = {
-    sent: hcu.sent,
-    steps: a.spent(),
-    screenshots: hcu.shots(),
-    ended: a.ended(),
-    claimCounted: a.ended() ? null : counted === "done",
+    sent: cliFirst ? hcu.sent.slice(0, atCliEnd?.sent) : hcu.sent,
+    steps: end?.steps ?? state.spent,
+    screenshots: cliFirst ? (atCliEnd?.shots ?? 0) : hcu.shots(),
+    ended: end !== null && end.code !== "step-budget",
+    claimCounted: counted === "done",
+    endCode: end?.code ?? null,
   };
-  return { trace, actuator: a, hcu };
+  if (cliFirst) expect(end?.steps).toBe(atCliEnd?.sent);
+  return { trace, actuator: a, hcu, toolCalls };
 }
+
+/** A trial the policy ended: no answer counts (#742 round 3), and this end code is recorded. */
+const end = (code: LoopEndCode) => ({ claimCounted: false, endCode: code });
 
 const SCENARIOS: {
   name: string;
@@ -240,72 +293,86 @@ const SCENARIOS: {
   {
     name: "three delivered actions, then an answer",
     moves: [click(1), typeText("9733"), click(2), claim],
-    expected: { sentCount: 3, steps: 3, screenshots: 4, ended: false, claimCounted: true },
+    expected: {
+      sentCount: 3,
+      steps: 3,
+      screenshots: 4,
+      ended: false,
+      claimCounted: true,
+      endCode: null,
+    },
   },
   {
     name: "rule 1: routing-refused on the 2nd action spends its step and ends the trial",
     moves: [click(1), click(2), click(3), typeText("x"), claim],
     outcomes: ["delivered", "routing-refused"],
-    expected: { sentCount: 2, steps: 2, screenshots: 2, ended: true, claimCounted: null },
+    expected: { sentCount: 2, steps: 2, screenshots: 2, ended: true, ...end("routing-refused") },
   },
   {
     name: "rule 1: routing-refused on the first action",
     moves: [click(1), click(2), claim],
     outcomes: ["routing-refused"],
-    expected: { sentCount: 1, steps: 1, screenshots: 1, ended: true, claimCounted: null },
+    expected: { sentCount: 1, steps: 1, screenshots: 1, ended: true, ...end("routing-refused") },
   },
   {
     name: "rule 1: stalled and save-failed do not end the trial",
     moves: [click(1), click(1), click(2), claim],
     outcomes: ["delivered-stalled", "save-failed"],
-    expected: { sentCount: 3, steps: 3, screenshots: 4, ended: false, claimCounted: true },
+    expected: {
+      sentCount: 3,
+      steps: 3,
+      screenshots: 4,
+      ended: false,
+      claimCounted: true,
+      endCode: null,
+    },
   },
   {
     name: "rule 2: an invalid action spends nothing and ends the trial (no retry)",
     moves: [click(1), invalid({ x: -1, y: 2 }), click(2), claim],
-    expected: { sentCount: 1, steps: 1, screenshots: 2, ended: true, claimCounted: null },
+    expected: { sentCount: 1, steps: 1, screenshots: 2, ended: true, ...end("invalid-action") },
   },
   {
     name: "rule 2: an extra argument is invalid",
     moves: [invalid({ x: 1, y: 2, path: "C:\\myco" }), click(2), claim],
-    expected: { sentCount: 0, steps: 0, screenshots: 1, ended: true, claimCounted: null },
+    expected: { sentCount: 0, steps: 0, screenshots: 1, ended: true, ...end("invalid-action") },
   },
   {
     name: "rule 2: an over-long text is invalid",
     moves: [click(1), click(2), invalid({ x: 1, y: 2, text: "x".repeat(257) }, "type_text"), claim],
-    expected: { sentCount: 2, steps: 2, screenshots: 3, ended: true, claimCounted: null },
+    expected: { sentCount: 2, steps: 2, screenshots: 3, ended: true, ...end("invalid-action") },
   },
   {
     name: "rule 2: a key chord outside the grammar is invalid",
     moves: [invalid({ x: 1, y: 2, key: "ctrl s; rm" }, "press_key"), claim],
-    expected: { sentCount: 0, steps: 0, screenshots: 1, ended: true, claimCounted: null },
+    expected: { sentCount: 0, steps: 0, screenshots: 1, ended: true, ...end("invalid-action") },
   },
   {
     // #742 round 2, B2: the verifier's probe. Before the fix the gate arm answered two JSON-RPC
     // errors and then sent the click; hcu+shell ended at the first decision.
     name: "rule 2 (B2): double_click, scroll, then a valid click: the first unknown tool ends the trial",
     moves: [unknown("double_click"), unknown("scroll"), click(1), claim],
-    expected: { sentCount: 0, steps: 0, screenshots: 1, ended: true, claimCounted: null },
+    expected: { sentCount: 0, steps: 0, screenshots: 1, ended: true, ...end("unknown-tool") },
   },
   {
     name: "rule 2 (B2): an unknown tool after two actions ends the trial; the later click is never sent",
     moves: [click(1), click(2), unknown("drag"), click(3), claim],
-    expected: { sentCount: 2, steps: 2, screenshots: 3, ended: true, claimCounted: null },
+    expected: { sentCount: 2, steps: 2, screenshots: 3, ended: true, ...end("unknown-tool") },
   },
   {
     name: "rule 2 (B2): a call naming no tool ends the trial",
     moves: [click(1), unknown(undefined), click(2), claim],
-    expected: { sentCount: 1, steps: 1, screenshots: 2, ended: true, claimCounted: null },
+    expected: { sentCount: 1, steps: 1, screenshots: 2, ended: true, ...end("unknown-tool") },
   },
   {
     name: "rule 3: looking a second time before the next action ends the trial",
     moves: [click(1), look, click(2), claim],
-    expected: { sentCount: 1, steps: 1, screenshots: 2, ended: true, claimCounted: null },
+    expected: { sentCount: 1, steps: 1, screenshots: 2, ended: true, ...end("screenshot-limit") },
   },
   {
     name: "rule 3: looking twice before the first action ends the trial",
     moves: [look, click(1), claim],
-    expected: { sentCount: 0, steps: 0, screenshots: 1, ended: true, claimCounted: null },
+    expected: { sentCount: 0, steps: 0, screenshots: 1, ended: true, ...end("screenshot-limit") },
   },
   {
     name: "rule 3 and the budget: 30 actions, 30 screenshots, none after the last step, and no answer counts",
@@ -316,6 +383,7 @@ const SCENARIOS: {
       screenshots: STEP_BUDGET,
       ended: false,
       claimCounted: false,
+      endCode: "step-budget",
     },
   },
   // #742 round 2, B1, the verifier's probe: the boundary itself. 29 actions leave the planner
@@ -330,6 +398,7 @@ const SCENARIOS: {
         screenshots: n < STEP_BUDGET ? n + 1 : STEP_BUDGET,
         ended: false,
         claimCounted: n < STEP_BUDGET,
+        endCode: n < STEP_BUDGET ? null : ("step-budget" as const),
       },
     }),
   ),
@@ -349,6 +418,7 @@ const SCENARIOS: {
       screenshots: STEP_BUDGET,
       ended: false,
       claimCounted: false,
+      endCode: "step-budget",
     },
   },
   {
@@ -363,7 +433,7 @@ const SCENARIOS: {
       steps: STEP_BUDGET - 1,
       screenshots: STEP_BUDGET,
       ended: true,
-      claimCounted: null,
+      ...end("unknown-tool"),
     },
   },
   {
@@ -375,6 +445,7 @@ const SCENARIOS: {
       screenshots: STEP_BUDGET,
       ended: false,
       claimCounted: false,
+      endCode: "step-budget",
     },
   },
   // #742 round 2, B2's class: every out-of-vocabulary name, first and after an action.
@@ -382,14 +453,73 @@ const SCENARIOS: {
     {
       name: `vocabulary (B2): ${JSON.stringify(tool ?? null)} as the first decision ends the trial`,
       moves: [unknown(tool), click(1), claim],
-      expected: { sentCount: 0, steps: 0, screenshots: 1, ended: true, claimCounted: null },
+      expected: { sentCount: 0, steps: 0, screenshots: 1, ended: true, ...end("unknown-tool") },
     },
     {
       name: `vocabulary (B2): ${JSON.stringify(tool ?? null)} after an action ends the trial`,
       moves: [click(1), unknown(tool, {}), click(2), claim],
-      expected: { sentCount: 1, steps: 1, screenshots: 2, ended: true, claimCounted: null },
+      expected: { sentCount: 1, steps: 1, screenshots: 2, ended: true, ...end("unknown-tool") },
     },
   ]),
+  // #742 round 3 (round-2 verdict B2): a tool name the gate agent's CLI rejects itself. The
+  // agent goes on after it (the worst case); the trial still ended there, in both arms.
+  {
+    name: "CLI-level (B2): a rejected tool as the first decision ends the trial",
+    moves: [cliUnknown("mcp__myco-hcu__double_click"), click(1), click(2), claim],
+    expected: { sentCount: 0, steps: 0, screenshots: 1, ended: true, ...end("unknown-tool") },
+  },
+  {
+    name: "CLI-level (B2): a rejected tool after two actions ends the trial; the agent's later actions do not count",
+    moves: [click(1), click(2), cliUnknown("Bash"), click(3), click(4), typeText("9733"), claim],
+    expected: { sentCount: 2, steps: 2, screenshots: 3, ended: true, ...end("unknown-tool") },
+  },
+  {
+    name: "CLI-level (B2) at the budget boundary: 29 actions, a rejected tool, then the 30th action: unknown-tool, 29 steps",
+    moves: [
+      ...Array.from({ length: STEP_BUDGET - 1 }, (_, i) => click(i)),
+      cliUnknown("scroll"),
+      click(99),
+      claim,
+    ],
+    expected: {
+      sentCount: STEP_BUDGET - 1,
+      steps: STEP_BUDGET - 1,
+      screenshots: STEP_BUDGET,
+      ended: true,
+      ...end("unknown-tool"),
+    },
+  },
+  {
+    name: "CLI-level (B2): a rejected tool, then an invalid call the actuator ends on: the CLI's end came first",
+    moves: [click(1), cliUnknown("drag"), invalid({ x: -1, y: 0 }), claim],
+    expected: { sentCount: 1, steps: 1, screenshots: 2, ended: true, ...end("unknown-tool") },
+  },
+  // #742 round 3: a look with arguments is still a look beyond this step's screenshot.
+  {
+    name: "rule 3: a second look with empty arguments ends the trial (screenshot-limit)",
+    moves: [click(1), invalid({}, "screenshot"), claim],
+    expected: { sentCount: 1, steps: 1, screenshots: 2, ended: true, ...end("screenshot-limit") },
+  },
+  {
+    name: "rule 3: a second look with invalid arguments is screenshot-limit in both arms",
+    moves: [invalid({ region: [0, 0, 1, 1] }, "screenshot"), click(1), claim],
+    expected: { sentCount: 0, steps: 0, screenshots: 1, ended: true, ...end("screenshot-limit") },
+  },
+  {
+    name: "rule 1 at the boundary: the 30th action refused is routing-refused, not step-budget",
+    moves: [...Array.from({ length: STEP_BUDGET }, (_, i) => click(i)), claim],
+    outcomes: [
+      ...Array.from({ length: STEP_BUDGET - 1 }, () => "delivered" as const),
+      "routing-refused",
+    ],
+    expected: {
+      sentCount: STEP_BUDGET,
+      steps: STEP_BUDGET,
+      screenshots: STEP_BUDGET,
+      ended: true,
+      ...end("routing-refused"),
+    },
+  },
 ];
 
 describe("#742 parity matrix: both arms' real code, same scripted behaviour, same trace", () => {
@@ -404,6 +534,14 @@ describe("#742 parity matrix: both arms' real code, same scripted behaviour, sam
       invalidAction: "spends-nothing-and-ends-trial",
       screenshots:
         "one-per-step:before-first-action-and-after-each-sent-action;unused-not-saved;none-after-budget-or-end",
+      afterEnd: "no-claim:any-loop-end-before-the-claim-turn",
+      endCodes: [
+        "routing-refused",
+        "invalid-action",
+        "unknown-tool",
+        "screenshot-limit",
+        "step-budget",
+      ],
     });
     // The shared predicates, as the policy states them.
     expect(outcomeEndsTrial("routing-refused")).toBe(true);
@@ -433,13 +571,22 @@ describe("#742 parity matrix: both arms' real code, same scripted behaviour, sam
             screenshots: trace.screenshots,
             ended: trace.ended,
             claimCounted: trace.claimCounted,
+            endCode: trace.endCode,
           },
           arm,
         ).toEqual(rest);
       }
-      // And to each other: the very same actions reached HCU, and the same answer counts.
+      // And to each other: the very same actions reached HCU, the same answer counts, and the
+      // same end code is recorded.
       expect(gate.trace).toEqual(shell.trace);
     });
+
+  it("#742 round 3: the matrix drives every loop end code through both arms", () => {
+    const covered = new Set(SCENARIOS.map((sc) => sc.expected.endCode));
+    for (const code of LOOP_END_CODES) expect(covered.has(code), code).toBe(true);
+    // ...and the CLI-level unknown tool (B2) as its own path.
+    expect(SCENARIOS.some((sc) => sc.moves.some((m) => m.kind === "cliUnknown"))).toBe(true);
+  });
 });
 
 /** A small seeded PRNG (mulberry32), so the sweep is the same on every run. */
@@ -464,7 +611,9 @@ function randomCase(rand: () => number): { moves: Move[]; outcomes: CuaOutcome[]
   const anyMove = (i: number): Move => {
     const r = rand();
     if (r < 0.04) return invalid(pick([{ x: -1, y: 1 }, { x: 1 }, { x: 1, y: 2, z: 3 }]));
-    if (r < 0.08) return unknown(pick(OUT_OF_VOCABULARY));
+    if (r < 0.07) return unknown(pick(OUT_OF_VOCABULARY));
+    // #742 round 3: a name the gate agent's CLI rejects itself (B2).
+    if (r < 0.09) return cliUnknown(pick(["Bash", "double_click", "mcp__myco-hcu__scroll"]));
     if (r < 0.11) return look;
     if (r < 0.13) return claim;
     if (r < 0.2) return typeText(`v${i}`);
@@ -496,7 +645,8 @@ function randomCase(rand: () => number): { moves: Move[]; outcomes: CuaOutcome[]
 describe("#742 round 2: a seeded random sweep finds no behaviour on which the arms differ", () => {
   it("600 mixed behaviours across the budget boundary and the vocabulary: identical traces", async () => {
     const rand = prng(742);
-    const seen = { ended: 0, budget: 0, counted: 0, unknown: 0 };
+    const seen: Record<string, number> = { counted: 0, cliLevel: 0 };
+    for (const code of LOOP_END_CODES) seen[code] = 0;
     for (let i = 0; i < 600; i++) {
       const { moves, outcomes } = randomCase(rand);
       const shell = await runShellArm(moves, outcomes);
@@ -504,10 +654,11 @@ describe("#742 round 2: a seeded random sweep finds no behaviour on which the ar
       expect(gate.trace, `case ${i}: ${JSON.stringify(moves.map((m) => m.kind))}`).toEqual(
         shell.trace,
       );
-      if (shell.trace.ended) seen.ended++;
-      if (shell.trace.steps === STEP_BUDGET) seen.budget++;
-      if (shell.trace.claimCounted === true) seen.counted++;
-      if (gate.actuator.state().endCode === ACTUATOR_CODES.unknownTool) seen.unknown++;
+      if (shell.trace.endCode !== null)
+        seen[shell.trace.endCode] = (seen[shell.trace.endCode] ?? 0) + 1;
+      if (shell.trace.claimCounted) seen.counted = (seen.counted ?? 0) + 1;
+      if (shell.trace.endCode === "unknown-tool" && !gate.actuator.ended())
+        seen.cliLevel = (seen.cliLevel ?? 0) + 1;
     }
     // The sweep really reaches every class it is meant to cover.
     for (const [k, n] of Object.entries(seen)) expect(n, k).toBeGreaterThan(5);
@@ -527,18 +678,11 @@ describe("#742 round 2, B1 (the budget boundary), each arm on its own", () => {
   });
 
   it("gate arm: the runner records no claim once the actuator sent all 30 actions, and keeps it at 29", () => {
-    const state = (spent: number): ActuatorState => ({
-      schema: ACTUATOR_STATE_SCHEMA,
-      budget: ACTION_BUDGET,
-      spent,
-      screenshots: spent,
-      ended: false,
-      endCode: null,
-    });
+    const state = (spent: number) => actuatorRecord({ spent, screenshots: spent });
     for (const claimed of ["done", "not-done", "no-claim"] as const) {
       expect(rowClaim({ claim: claimed, usage: null, actuator: state(ACTION_BUDGET) })).toEqual({
         agentClaim: "no-claim",
-        stepBudgetSpent: true,
+        loopEnd: "step-budget",
       });
       expect(rowClaim({ claim: claimed, usage: null, actuator: state(ACTION_BUDGET - 1) })).toEqual(
         { agentClaim: claimed },
@@ -573,18 +717,76 @@ describe("#742 round 2, B2 (tool names outside the vocabulary), each arm on its 
   });
 });
 
-describe("#742 round 2: an answer after the policy ended the trial (round-1 verdict N3, open for a lead ruling)", () => {
-  it("pins today's behaviour: hcu+shell records no claim; the gate arm's row keeps the agent's answer", async () => {
-    // When the lead rules, this test changes with the rule: it exists so that the
-    // difference cannot change, or be forgotten, silently.
-    const moves = [click(1), unknown("scroll"), claim];
-    const shell = await runShellArm(moves, []);
-    expect(shell.row.transcript.claims).toEqual([]);
-    const gate = await runGateArm(moves, []);
-    expect(gate.actuator.ended()).toBe(true);
-    expect(rowClaim({ claim: "done", usage: null, actuator: gate.actuator.state() })).toEqual({
-      agentClaim: "done",
+describe("#742 round 3: an answer after the policy ended the trial counts in neither arm (lead ruling 01:33Z)", () => {
+  it("every actuator end voids the gate arm's DONE, with the end code, as hcu+shell records no claim", async () => {
+    for (const [moves, outcomes, code] of [
+      [[click(1), unknown("scroll"), claim], [], "unknown-tool"],
+      [[click(1), invalid({ x: -1, y: 0 }), claim], [], "invalid-action"],
+      [[click(1), look, claim], [], "screenshot-limit"],
+      [[click(1), click(2), claim], ["routing-refused"], "routing-refused"],
+    ] as const) {
+      const shell = await runShellArm(moves, outcomes);
+      expect(shell.row.transcript.claims, code).toEqual([]);
+      const gate = await runGateArm(moves, outcomes);
+      expect(gate.actuator.state()).toMatchObject({ ended: true, endCode: code });
+      for (const claimed of ["done", "not-done", "no-claim"] as const)
+        expect(
+          rowClaim({
+            claim: claimed,
+            usage: null,
+            actuator: gate.actuator.state(),
+            toolCalls: gate.toolCalls,
+          }),
+          `${code} ${claimed}`,
+        ).toEqual({ agentClaim: "no-claim", loopEnd: code });
+    }
+  });
+
+  it("gateArmLoopEnd orders the actuator's end, the budget and a CLI-rejected call", () => {
+    const calls = (n: number): TranscriptToolCall[] => Array.from({ length: n }, () => "actuator");
+    const full = actuatorRecord({ spent: ACTION_BUDGET });
+    // The budget alone.
+    expect(gateArmLoopEnd(full, calls(ACTION_BUDGET))).toEqual({ code: "step-budget", steps: 30 });
+    // A CLI-rejected call after the 30th action: the budget came first.
+    expect(gateArmLoopEnd(full, [...calls(ACTION_BUDGET), "other"])).toEqual({
+      code: "step-budget",
+      steps: 30,
     });
+    // A CLI-rejected call before the 30th action: it came first; 29 steps by then.
+    expect(gateArmLoopEnd(full, [...calls(ACTION_BUDGET - 1), "other", "actuator"])).toEqual({
+      code: "unknown-tool",
+      steps: 29,
+    });
+    // The 30th action refused: the end, not the budget.
+    const refused = actuatorRecord({
+      spent: ACTION_BUDGET,
+      ended: true,
+      endCode: "routing-refused",
+      endedAt: ACTION_BUDGET,
+    });
+    expect(gateArmLoopEnd(refused, calls(ACTION_BUDGET))).toEqual({
+      code: "routing-refused",
+      steps: 30,
+    });
+    // An actuator end on call 3, a CLI-rejected call after it: the actuator's end.
+    const ended = actuatorRecord({
+      spent: 2,
+      ended: true,
+      endCode: "invalid-action",
+      endedAt: 3,
+      calls: 4,
+    });
+    expect(gateArmLoopEnd(ended, [...calls(3), "other", "actuator"])).toEqual({
+      code: "invalid-action",
+      steps: 2,
+    });
+    // ...and before it: the CLI's.
+    expect(gateArmLoopEnd(ended, [...calls(2), "other", ...calls(2)])).toEqual({
+      code: "unknown-tool",
+      steps: 2,
+    });
+    // Gate calls change nothing; no end at all is null.
+    expect(gateArmLoopEnd(actuatorRecord({ spent: 3 }), ["gate", ...calls(3), "gate"])).toBeNull();
   });
 });
 
@@ -732,20 +934,42 @@ describe("#742: PLANNER_DIFFERENCES names the tool set as the only difference in
     expect(tools).toContain("one screenshot per step");
     // #742 round 2, B1.
     expect(tools).toContain("no answer counts after the 30th step");
-    expect(text).not.toMatch(/retry without limit|on demand|may go on/);
+    // #742 round 3: any end before the claim turn, in both arms, with the same end code.
+    expect(tools).toContain("Any end before the claim turn means no claim counts, in both arms");
+    expect(tools).toContain("the same end code");
+    expect(tools).toContain("a tool name the gate arm's Claude Code CLI rejects itself included");
+    expect(text).not.toMatch(/retry without limit|on demand|may go on|agent can continue/);
   });
 
-  it("#742 round 2: records the two differences outside the actuator (B2's CLI-level case, N5)", () => {
-    const cli = PLANNER_DIFFERENCES.find((d) =>
-      d.startsWith("a tool call the gate arm's Claude Code CLI rejects itself"),
-    );
-    expect(cli).toContain("never reaches the myco-hcu actuator");
-    expect(cli).toContain("UNKNOWN_TOOL");
+  it("#742 round 3: the CLI-level case is no longer a difference; one difference remains outside the actuator (N5)", () => {
+    expect(
+      PLANNER_DIFFERENCES.some(
+        (d) => d.includes("rejects itself") && !d.startsWith("the agent's tools:"),
+      ),
+    ).toBe(false);
     const told = PLANNER_DIFFERENCES.find((d) =>
       d.startsWith("what the agent is told after an action"),
     );
     expect(told).toContain("stepsLeft");
     expect(told).toContain("last three shell results");
+  });
+
+  it("#742 round 3: the pilot runbook states the no-claim-after-an-end rule and the CLI-level end", () => {
+    const runbook = readFileSync(join(ROOT, "docs/benchmark/pilot-runbook.md"), "utf8").replace(
+      /\n\s+/g,
+      " ",
+    );
+    for (const text of [
+      "**No answer after an end counts** (#742 round 3, lead ruling 01:33Z)",
+      "row cause `loop-end:step-budget: ...`",
+      "**A tool the CLI rejects itself (#742 round 3, round-2 verdict B2).**",
+      "Output that is not the `--verbose` message list is a harness fault (`transport-error`).",
+      "The actuator refuses to start over an existing record.",
+      "`test/pilot/hcu-policy-end-parity.test.ts`",
+    ])
+      expect(runbook, text).toContain(text);
+    expect(runbook).not.toContain("open for a lead ruling, round-1 verdict N3");
+    expect(runbook).not.toContain("the agent can continue, where such a decision ends");
   });
 
   it("N1: the hcu+shell runbook states the shared policy, the budget boundary and the recorded differences", () => {
@@ -762,6 +986,11 @@ describe("#742: PLANNER_DIFFERENCES names the tool set as the only difference in
       "records no\n  claim once its actuator sent all 30 actions",
       "`test/pilot/hcu-loop-policy-parity.test.ts`",
       "`PLANNER_DIFFERENCES`",
+      // #742 round 3.
+      "Any end before the claim turn\n  means no claim counts, in both arms",
+      "`loop-end:<code>: ...`",
+      "A tool name the gate arm's Claude Code CLI rejects itself\n  ends that trial too",
+      "`test/pilot/hcu-policy-end-parity.test.ts`",
     ])
       expect(item.replace(/\n\s+/g, " "), text).toContain(text.replace(/\n\s+/g, " "));
     expect(item).not.toContain("only difference in what the agent can do");

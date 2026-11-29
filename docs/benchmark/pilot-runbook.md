@@ -120,19 +120,30 @@ fault with a fixed, code-only message, never an agent outcome):
        screenshot; the agent here asks for it, and a second one before the next action
        **ends the trial** (`SCREENSHOT_LIMIT`), as asking for a screenshot is an invalid
        decision in `hcu+shell`.
-    After the trial ended every actuator call returns `TRIAL_ENDED` and nothing reaches HCU;
-    the agent can only give its final answer, which the harness's post-stop check grades on
-    the same captured document (whether such an answer should count is open for a lead
-    ruling, round-1 verdict N3).
+    After the trial ended every actuator call returns `TRIAL_ENDED` and nothing reaches HCU.
+    **No answer after an end counts** (#742 round 3, lead ruling 01:33Z): the harness records
+    no claim for a trial the policy ended before the claim turn, as `hcu+shell` does, and the
+    row's cause is the shared `loop-end:<code>: ...` (`routing-refused` is a harness cause in
+    both arms; the others are agent causes). The gate's own verdict is unchanged.
     4. **Budget boundary (#742 round 2, B1).** `hcu+shell` gives its planner no turn after
        the 30th step and refutes that trial (`step-budget`), so the 30th step can never be
        the one a success rests on. Here the agent can still answer after its 30th action,
        so the harness records **no claim** for a trial whose actuator sent all 30 actions
-       (row cause `step budget spent: ...`; the gate's own verdict is unchanged). The actuator
-       tells the harness its count through its state file, `<trial dir>/actuator-state.json`
-       (`--state-file`, in the reviewed config and pinned by the launch audit), written before
-       each action is sent, so it can only over-count; the agent never sees it. No valid
-       record after the agent stopped is a harness fault (`transport-error`), never a row.
+       (row cause `loop-end:step-budget: ...`; the gate's own verdict is unchanged). The
+       actuator tells the harness its count through its state file,
+       `<trial dir>/actuator-state.json` (`--state-file`, in the reviewed config and pinned by
+       the launch audit), written before each action is sent, so it can only over-count, and
+       committed after every call with the number of calls it handled (#742 round 3); the
+       agent never sees it. The actuator refuses to start over an existing record. No valid
+       record after the agent stopped, or one that does not account for every actuator call in
+       the transcript (a lost write), is a harness fault (`transport-error`), never a row.
+    5. **A tool the CLI rejects itself (#742 round 3, round-2 verdict B2).** The argv has
+       `--verbose`, so the CLI prints every message and the harness sees each tool call in
+       order. A call naming any tool outside the grants (the CLI answers it without reaching a
+       server, and the agent could go on) ends the trial there (`unknown-tool`), as such a
+       decision ends an `hcu+shell` trial: no claim counts, and the steps are those spent
+       before it (`gateArmLoopEnd`). Output that is not the `--verbose` message list is a
+       harness fault (`transport-error`).
     Budget, vocabulary, HCU client and HCU executable match too.
     `test/pilot/hcu-loop-policy-parity.test.ts` drives both arms' code through the same
     scenarios on fakes (the budget boundary, every vocabulary violation, and a seeded random
@@ -140,13 +151,13 @@ fault with a fixed, code-only message, never an agent outcome):
     **What remains different is the tool set itself:** the gate arm's agent has
     Myco's gate tool, where `hcu+shell`'s has the read-only shell. A shell call spends a step;
     a gate call spends none, and the gate's mid-run answer is always `uncertain`
-    (STATE_MISSING), so it gives no information. Two recorded differences sit outside the
-    actuator (both in `PLANNER_DIFFERENCES`): a tool call the Claude Code CLI itself rejects
-    (a name it was not given) never reaches the actuator, so the CLI answers the agent with
-    an error and the agent can continue, where such a decision ends an `hcu+shell` trial
-    (follow-up: detect it from a verbose transcript, or a lead ruling); and the gate
-    arm's agent sees each action's outcome code and `stepsLeft` and keeps its conversation,
-    where the `hcu+shell` planner sees one screenshot and its last three shell results.
+    (STATE_MISSING), so it gives no information. One recorded difference sits outside the
+    actuator (in `PLANNER_DIFFERENCES`): the gate arm's agent sees each action's outcome code
+    and `stepsLeft` and keeps its conversation, where the `hcu+shell` planner sees one
+    screenshot and its last three shell results. `test/pilot/hcu-policy-end-parity.test.ts`
+    runs every end path end to end through both arms' row code (`runPilot` with the live
+    transport and the real actuator; `runHcuShellTrial` and `benchmarkArmRow`) and requires
+    the same claim, acceptance, cause and steps.
     Launch parity (not a loop rule): the actuator uses the HCU attach form; the `hcu+shell`
     arm's default (`DEFAULT_HCU_GUEST_COMMAND`) is still the bare form and its runbook passes
     a command with `--hcu-command`, so an `hcu+shell` R2 run must pass this same attach
@@ -218,9 +229,10 @@ start hitting limits, raise `--delay-s`. Override per invocation with `--concurr
   path (`apiKeySource` other than `none` in the CLI's output; recorded as `auth`). The run
   exits **5** with `stopCode` `auth`, `billing` or `api-key`. These do not spend the attempt
   budget; fix the account, then re-run the same command to resume. The `apiKeySource` check
-  is defence in depth only: under the reviewed argv (`--output-format json`, no `--verbose`)
-  the CLI emits no init message, so it never fires; the active guards are the environment
-  preflight (no API-path name) and the agent's environment allowlist.
+  is defence in depth: since #742 round 3 the reviewed argv has `--verbose`, so the CLI's
+  init message (with `apiKeySource`) is in the output and the check fires on it; the other
+  guards are the environment preflight (no API-path name) and the agent's environment
+  allowlist.
 - **The subscription's usage limit (lead ruling, round 2):** wording such as "usage limit
   reached", "5-hour limit reached", "Weekly limit reached", "Opus limit reached", "resets at
   3pm" or "You've hit your limit" (`USAGE_LIMIT_TEXT`; also when it comes with the structured
@@ -398,16 +410,18 @@ npx tsx scripts/benchmark-check.ts --arm runs/r1-pilot-dry-export/arm.jsonl \
 # VM session lock. It prints the plan, then starts real trials or refuses with every reason.
 # The plan hash at the default pacing, since #770 bound the trial snapshot into the plan
 # (`trialSnapshot`, resolved from scripts/reset-trial-vm.sh's default, now trial-base-v4
-# after #762) and #742 put the actuator's loop policy (actuatorLoopPolicy) and its
-# --state-file in the config (pinned by test/pilot/config.test.ts):
-#   configSha256 7046eb7aa15f26ca73d3b2b2e9b92b5a67b4e89c6a93a1f9c389fb1aae271b29
+# after #762) and #742 put the actuator's loop policy (actuatorLoopPolicy, with round 3's
+# afterEnd rule and end codes) and its --state-file in the config, and #742 round 3 added
+# --verbose to the agent's argv (pinned by test/pilot/config.test.ts):
+#   configSha256 ec977ad2da9711b52cfff84c6a0b4d9afdca9ea67dca167fd7a3826df1503fe0
 # It was 8d774329... before #732, then b9b69348... with the bare session-0 HCU command, then
 # 2127d5b1... with the C:\myco\run socket (stage 0 planSha256 251b7a9f... then), then
 # 92381606... with the trial base's attach socket and no snapshot in the plan (stage 0
 # planSha256 e044098d... then), then f7a906e3... with the snapshot and before #742 (stage 0
-# planSha256 09b29fe7... then). A run directory started under an older plan cannot be resumed
+# planSha256 09b29fe7... then), then 7046eb7a... before #742 round 3 (stage 0 planSha256
+# 6ae11c4b... then). A run directory started under an older plan cannot be resumed
 # under the new one, so start a fresh --out. The A/B arms' hashes change too: stage 0's
-# planSha256 is now 6ae11c4bafa95986cb4cabcc343171c5dce70223a4c1460f85fb8467e71514e5.
+# planSha256 is now abd0767c57d7e06a6823403813112de4323877c215b85385761e6d23b313f6bd.
 # The snapshot (#770): every reset is `reset-trial-vm.sh <trialSnapshot>`, named explicitly,
 # so neither the script's default nor MYCO_TRIAL_SNAPSHOT picks a planned trial's base; a
 # change of the script's default changes trialSnapshot and so the plan hash (the committed

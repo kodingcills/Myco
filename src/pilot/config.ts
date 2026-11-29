@@ -144,7 +144,11 @@ export { ACTUATOR_GRANTS };
  *  - `--setting-sources ""`: no user / project / local settings file, so no permission rule,
  *    hook, `apiKeyHelper` or MCP server from settings reaches the trial (the audit's stated
  *    blind spot);
- *  - `--output-format json`: the harness reads the final message and token usage from it.
+ *  - `--output-format json`: the harness reads the final message and token usage from it;
+ *  - `--verbose` (#742 round 3): the output is then every message of the session, so the
+ *    harness sees each tool call the agent made, in order, including one naming a tool the CLI
+ *    rejects itself (round-2 verdict B2): such a call ends the trial (`gateArmLoopEnd`), as it
+ *    does in `hcu+shell`. It changes no tool, permission or setting (the audit's BOOL_FLAGS).
  */
 export const ARGV_TEMPLATE: readonly string[] = [
   "-p",
@@ -153,6 +157,7 @@ export const ARGV_TEMPLATE: readonly string[] = [
   PILOT_MODEL,
   "--output-format",
   "json",
+  "--verbose",
   "--setting-sources",
   "",
   "--strict-mcp-config",

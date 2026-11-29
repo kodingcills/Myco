@@ -10,7 +10,7 @@
  *    vocabulary sent through the arm's own HCU client, same 30-action budget; codes only.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
@@ -28,7 +28,8 @@ import {
   MCP_SERVERS,
   MYCO_HCU_MCP_TOOLS,
 } from "../../src/integrity/surface.ts";
-import { API_CREDENTIAL_NAMES } from "../../src/pilot/claude-cli.ts";
+import { API_CREDENTIAL_NAMES, HarnessFault } from "../../src/pilot/claude-cli.ts";
+import { checkActuatorAccount } from "../../src/pilot/claude-transport.ts";
 import {
   ACTUATOR_GRANTS,
   ACTUATOR_SERVER_TEMPLATE,
@@ -45,6 +46,7 @@ import {
   ACTUATOR_STATE_FILE,
   ACTUATOR_STATE_SCHEMA,
   ACTUATOR_TOOLS,
+  type ActuatorState,
   actuatorToolDefinitions,
   createActuator,
   HCU_GUEST_COMMAND,
@@ -165,8 +167,15 @@ describe("#732: the launch plan grants action tools and the gate", () => {
     const p = plan();
     const granted = parseAgentArgv(p.argv).granted;
     for (const builtin of Object.keys(CLAUDE_CODE_BUILTINS)) expect(granted).not.toContain(builtin);
-    for (const flag of ["--dangerously-skip-permissions", "--add-dir", "--verbose"])
+    for (const flag of ["--dangerously-skip-permissions", "--add-dir"])
       expect(p.argv).not.toContain(flag);
+    // #742 round 3: --verbose is in the argv (output only: the harness reads every tool call),
+    // directly after the output format, and the launch audit's flag parse grants nothing for it.
+    expect(
+      p.argv.slice(p.argv.indexOf("--output-format"), p.argv.indexOf("--output-format") + 3),
+    ).toEqual(["--output-format", "json", "--verbose"]);
+    const without = p.argv.filter((a) => a !== "--verbose");
+    expect(parseAgentArgv(without).granted).toEqual(granted);
     // The agent's environment allowlist is unchanged and names no API-path variable.
     expect(config().childEnvAllowlist).toEqual(CHILD_ENV_ALLOWLIST);
     for (const name of API_CREDENTIAL_NAMES) {
@@ -455,14 +464,24 @@ describe("#732: actuator parity with the hcu+shell arm", () => {
     const path = join(dir, ACTUATOR_STATE_FILE);
     const ok = run(["--state-file", path]);
     expect(ok.status).toBe(0);
-    expect(parseActuatorState(readFileSync(path, "utf8"))).toEqual({
+    const initial = {
       schema: ACTUATOR_STATE_SCHEMA,
       budget: ACTION_BUDGET,
       spent: 0,
       screenshots: 0,
       ended: false,
       endCode: null,
-    });
+      calls: 0,
+      sentAt: [],
+      endedAt: null,
+    };
+    expect(parseActuatorState(readFileSync(path, "utf8"))).toEqual(initial);
+    // Round-2 verdict N3: a second actuator over an existing record does not start (it would
+    // reset the count); the record is left as it was.
+    writeFileSync(path, JSON.stringify({ ...initial, spent: 1, sentAt: [1], calls: 1 }));
+    const second = run(["--state-file", path]);
+    expect(second.status).not.toBe(0);
+    expect(parseActuatorState(readFileSync(path, "utf8"))).toMatchObject({ spent: 1, calls: 1 });
   });
 
   it("N2: the budget survives re-initialisation, ping and tools/list (mutant V3)", async () => {
@@ -497,10 +516,13 @@ describe("#742 round 2, B1: the actuator's harness-facing state record", () => {
     expect(seen).toEqual([{ spent: 0, executedAtRecord: 0 }]);
     await call(a, "click", { x: 1, y: 1 });
     await call(a, "click", { x: 2, y: 2 });
-    // Each action's record shows it spent while HCU had not yet received it.
+    // Each action's record shows it spent while HCU had not yet received it (then the call's
+    // commit, #742 round 3, after the send).
     expect(seen.filter((s) => s.spent > 0)).toEqual([
       { spent: 1, executedAtRecord: 0 },
+      { spent: 1, executedAtRecord: 1 },
       { spent: 2, executedAtRecord: 1 },
+      { spent: 2, executedAtRecord: 2 },
     ]);
     expect(a.state()).toEqual({
       schema: ACTUATOR_STATE_SCHEMA,
@@ -509,7 +531,60 @@ describe("#742 round 2, B1: the actuator's harness-facing state record", () => {
       screenshots: 0,
       ended: false,
       endCode: null,
+      calls: 2,
+      sentAt: [1, 2],
+      endedAt: null,
     });
+  });
+
+  it("#742 round 3: every call is committed with its ordinal; the pre-send record does not count the call in flight", async () => {
+    const seen: ActuatorState[] = [];
+    const { gui } = fakeGui();
+    const a = createActuator(async () => gui, ACTION_BUDGET, { record: (s) => seen.push(s) });
+    await call(a, "screenshot", undefined);
+    await call(a, "click", { x: 1, y: 1 });
+    await call(a, "press_key", { x: 1, y: 1, key: "ctrl s; rm" });
+    await call(a, "click", { x: 2, y: 2 });
+    expect(seen.map((s) => [s.calls, s.spent, s.sentAt, s.endCode, s.endedAt])).toEqual([
+      [0, 0, [], null, null], // creation
+      [1, 0, [], null, null], // the screenshot, committed
+      [1, 1, [2], null, null], // the click, before it is sent: call 2 not complete yet
+      [2, 1, [2], null, null], // the click, committed
+      [3, 1, [2], "invalid-action", 3], // the invalid call ends the trial on call 3
+      [4, 1, [2], "invalid-action", 3], // TRIAL_ENDED, committed too
+    ]);
+  });
+
+  it("#742 round 3 (verdict B1 item 2): a lost write leaves the record's call count behind, never a stale end", async () => {
+    let fail = false;
+    let last: ActuatorState | undefined;
+    const { gui } = fakeGui();
+    const a = createActuator(async () => gui, ACTION_BUDGET, {
+      record: (s) => {
+        if (fail) throw new Error("disk full");
+        last = s;
+      },
+    });
+    await call(a, "click", { x: 1, y: 1 });
+    fail = true;
+    // The ending call's record is lost: the agent is still told the trial ended.
+    expect(resultBody(await call(a, "double_click", { x: 1, y: 1 }))).toEqual({
+      code: ACTUATOR_CODES.unknownTool,
+      trialEnded: true,
+    });
+    // The record on disk says 1 call, with no end: the transcript shows 2 actuator calls, so
+    // the transport refuses it (`checkActuatorAccount`), never counts a claim on it.
+    expect(last).toMatchObject({ calls: 1, ended: false });
+    expect(() => checkActuatorAccount(last as ActuatorState, ["actuator", "actuator"])).toThrow(
+      HarnessFault,
+    );
+    // A later successful write catches up and carries the end.
+    fail = false;
+    await call(a, "click", { x: 2, y: 2 });
+    expect(last).toMatchObject({ calls: 3, ended: true, endCode: "unknown-tool", endedAt: 2 });
+    expect(() =>
+      checkActuatorAccount(last as ActuatorState, ["actuator", "actuator", "actuator"]),
+    ).not.toThrow();
   });
 
   it("a failed pre-send record sends nothing and spends nothing (ACTUATOR_UNAVAILABLE)", async () => {
@@ -536,7 +611,7 @@ describe("#742 round 2, B1: the actuator's harness-facing state record", () => {
     expect(last.s).toMatchObject({ spent: ACTION_BUDGET, ended: false });
     const b = createActuator(async () => gui, ACTION_BUDGET, { record: (s) => (last.s = s) });
     await call(b, "double_click", { x: 1, y: 1 });
-    expect(last.s).toMatchObject({ spent: 0, ended: true, endCode: ACTUATOR_CODES.unknownTool });
+    expect(last.s).toMatchObject({ spent: 0, ended: true, endCode: "unknown-tool", endedAt: 1 });
   });
 });
 

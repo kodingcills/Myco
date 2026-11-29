@@ -247,11 +247,17 @@ approves them by naming the plan hash.
   outside the vocabulary included) spends nothing and ends the trial; one screenshot per
   step, none after the 30th step or the end. At the budget boundary this loop gives no turn
   after the 30th step and refutes the trial (`step-budget`); the gate arm's harness records no
-  claim once its actuator sent all 30 actions (#742 round 2). This arm's rows are unchanged.
-  `test/pilot/hcu-loop-policy-parity.test.ts` fails if either arm drifts. Outside the loop
-  policy, two differences are recorded in `PLANNER_DIFFERENCES`: a tool call the gate arm's
-  CLI rejects itself never reaches its actuator, and the gate arm's agent sees outcome codes
-  and `stepsLeft` and keeps its conversation.
+  claim once its actuator sent all 30 actions (#742 round 2). Any end before the claim turn
+  means no claim counts, in both arms, and both rows record the same end code as the cause
+  (`loop-end:<code>: ...`, `LOOP_END_CODES`, #742 round 3): `routing-refused` (a harness
+  cause, as before), `invalid-action`, `unknown-tool`, `screenshot-limit` (a "screenshot"
+  decision here) and `step-budget`. A tool name the gate arm's Claude Code CLI rejects itself
+  ends that trial too (its harness reads the `--verbose` transcript). This arm still ends and
+  scores the same trials as before; only the cause text names the end code now.
+  `test/pilot/hcu-loop-policy-parity.test.ts` and `test/pilot/hcu-policy-end-parity.test.ts`
+  fail if either arm drifts. Outside the loop policy, one difference is recorded in
+  `PLANNER_DIFFERENCES`: the gate arm's agent sees outcome codes and `stepsLeft` and keeps
+  its conversation.
 
 **Other remaining differences, and why they remain:**
 

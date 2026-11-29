@@ -33,8 +33,10 @@
  *    `HarnessFault("error-result")` (re-run in place), never an agent outcome. A failure to
  *    start is `spawn-failed`; unparseable output is `transport-error`.
  *  - reads the `myco-hcu` actuator's state record (#742 round 2, B1; `readActuatorStateFile`)
- *    into the report, so the runner can apply the shared step-budget rule; no valid record is
- *    `transport-error`.
+ *    and the agent's tool calls from the `--verbose` transcript (#742 round 3,
+ *    `transcriptToolCalls`) into the report, so the runner can apply the shared loop policy
+ *    (`rowClaim`, `gateArmLoopEnd`); no valid record, no message list, or a record that does
+ *    not account for every actuator call in the transcript is `transport-error`.
  */
 import type { ChildProcess } from "node:child_process";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -49,7 +51,14 @@ import {
   parseApiDurationMs,
   type SpawnFn,
 } from "./claude-cli.ts";
-import { ACTUATOR_STATE_FILE, type ActuatorState, parseActuatorState } from "./hcu-actuator.ts";
+import { GATE_GRANT } from "./config.ts";
+import {
+  ACTUATOR_GRANTS,
+  ACTUATOR_STATE_FILE,
+  type ActuatorState,
+  parseActuatorState,
+  type TranscriptToolCall,
+} from "./hcu-actuator.ts";
 import { NO_TRANSPORT_PHASES } from "./phase-timing.ts";
 import type { AgentReport, AttemptContext, PilotDriver, PilotTransport } from "./runner.ts";
 
@@ -129,6 +138,76 @@ export function readActuatorStateFile(
   return state;
 }
 
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * Every tool call the agent made, in order (#742 round 3), from the `--verbose` output: the
+ * `tool_use` blocks of the assistant messages. A call to one of the actuator's four grants
+ * reached the actuator; the gate grant reached the gate; any other name was answered by the
+ * CLI itself (round-2 verdict B2) and ends the trial (`gateArmLoopEnd`). Output that is not
+ * the message array `--verbose` prints means the harness cannot see the calls: a harness fault
+ * (re-run in place), never an agent outcome.
+ */
+export function transcriptToolCalls(
+  stdout: string,
+  usage: AgentReport["usage"] = null,
+): TranscriptToolCall[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout.trim());
+  } catch {
+    parsed = null;
+  }
+  if (!Array.isArray(parsed) || !parsed.some((m) => isObj(m) && m.type === "result"))
+    throw new HarnessFault(
+      "transport-error",
+      "the CLI output is not the --verbose message list; the agent's tool calls cannot be checked",
+      usage,
+    );
+  const calls: TranscriptToolCall[] = [];
+  for (const m of parsed) {
+    if (!isObj(m) || m.type !== "assistant") continue;
+    const content = isObj(m.message) ? m.message.content : undefined;
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      if (!isObj(part) || part.type !== "tool_use") continue;
+      calls.push(
+        typeof part.name === "string" && ACTUATOR_GRANTS.includes(part.name)
+          ? "actuator"
+          : part.name === GATE_GRANT
+            ? "gate"
+            : "other",
+      );
+    }
+  }
+  return calls;
+}
+
+/**
+ * The actuator's record must account for exactly the actuator calls the transcript shows
+ * (#742 round 3, verdict B1 item 2). Fewer means a write was lost (the end of the trial may be
+ * missing from the record) or the CLI dropped a call to a granted actuator tool: the harness
+ * cannot tell which, so the attempt is a harness fault, never a row whose claim might count.
+ */
+export function checkActuatorAccount(
+  state: ActuatorState,
+  calls: readonly TranscriptToolCall[],
+  usage: AgentReport["usage"] = null,
+): void {
+  const actuatorCalls = calls.filter((c) => c === "actuator").length;
+  if (
+    state.calls !== actuatorCalls ||
+    state.sentAt.some((n) => n > state.calls) ||
+    (state.endedAt !== null && state.endedAt > state.calls)
+  )
+    throw new HarnessFault(
+      "transport-error",
+      `the actuator's record accounts for ${state.calls} call(s), the transcript shows ${actuatorCalls}`,
+      usage,
+    );
+}
+
 export function claudeDriver(opts: ClaudeDriverOptions): PilotDriver {
   const refusal = apiKeyPathRefusal(opts);
   if (refusal !== null) throw new Error(refusal);
@@ -148,6 +227,7 @@ export function claudeDriver(opts: ClaudeDriverOptions): PilotDriver {
           const statePath = join(dirname(plan.mcpConfigPath), ACTUATOR_STATE_FILE);
           rmSync(statePath, { force: true });
           const env = childEnv(opts.env, opts.envAllowlist);
+          let agentStdout = "";
           const agent = await new Promise<AgentReport>((resolve, reject) => {
             let child: ChildProcess;
             const spawnedAt = now();
@@ -196,6 +276,7 @@ export function claudeDriver(opts: ClaudeDriverOptions): PilotDriver {
               clearTimeout(killTimer);
               ctx.signal.removeEventListener("abort", onAbort);
               writeFileSync(join(ctx.trialDir, "transcript.json"), stdout);
+              agentStdout = stdout;
               if (timedOut) {
                 reject(
                   new HarnessFault("timeout", "the trial deadline passed; claude was stopped"),
@@ -209,7 +290,10 @@ export function claudeDriver(opts: ClaudeDriverOptions): PilotDriver {
               }
             });
           });
-          report = { ...agent, actuator: readActuatorStateFile(statePath, agent.usage) };
+          const actuator = readActuatorStateFile(statePath, agent.usage);
+          const toolCalls = transcriptToolCalls(agentStdout, agent.usage);
+          checkActuatorAccount(actuator, toolCalls, agent.usage);
+          report = { ...agent, actuator, toolCalls };
         },
         captureAfterStop() {
           return opts.capture(ctx);

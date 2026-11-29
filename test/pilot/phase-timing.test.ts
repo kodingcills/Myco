@@ -29,7 +29,16 @@ import {
 } from "../../src/pilot/phase-timing.ts";
 import { HarnessFault, runPilot } from "../../src/pilot/runner.ts";
 import { type GuestChannel, liveVmDriver, type VmBackend } from "../../src/pilot/vm-capture.ts";
-import { config, dryRun, fakeActuatorState, PUBLISHED, ROOT, SOURCES, tmp } from "./helpers.ts";
+import {
+  config,
+  dryRun,
+  fakeActuatorState,
+  PUBLISHED,
+  ROOT,
+  SOURCES,
+  tmp,
+  verboseOutput,
+} from "./helpers.ts";
 
 type Cost = BenchmarkArmRow["cost"];
 
@@ -309,7 +318,7 @@ describe("#751: the live driver measures reset, deploy, open, seed, agent and mo
     };
     const driver = liveVmDriver(
       {
-        spawn: fakeClaudeSpawn(clock.advance, 5_300, cleanResult(durationApiMs)),
+        spawn: fakeClaudeSpawn(clock.advance, 5_300, verboseOutput(cleanResult(durationApiMs))),
         command: "claude",
         env: { PATH: "/bin", HOME: "/h" },
         envAllowlist: CHILD_ENV_ALLOWLIST,

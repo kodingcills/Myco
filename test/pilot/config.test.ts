@@ -110,8 +110,8 @@ describe("pilot config (track E)", () => {
   it("#742 round 3: the re-pinned plan hashes (R1 and A/B stage 0) are the ones the runbook states", () => {
     const r1 = configSha256(config());
     const ab0 = abPlanSha256(loadPrereg(ROOT), 0, PUBLISHED);
-    expect(r1).toBe("7046eb7aa15f26ca73d3b2b2e9b92b5a67b4e89c6a93a1f9c389fb1aae271b29");
-    expect(ab0).toBe("6ae11c4bafa95986cb4cabcc343171c5dce70223a4c1460f85fb8467e71514e5");
+    expect(r1).toBe("ec977ad2da9711b52cfff84c6a0b4d9afdca9ea67dca167fd7a3826df1503fe0");
+    expect(ab0).toBe("abd0767c57d7e06a6823403813112de4323877c215b85385761e6d23b313f6bd");
     const runbook = readFileSync(join(ROOT, "docs/benchmark/pilot-runbook.md"), "utf8");
     expect(runbook).toContain(`configSha256 ${r1}`);
     expect(runbook).toContain(`planSha256 is now ${ab0}`);
@@ -141,9 +141,10 @@ describe("pilot config (track E)", () => {
       "**Budget boundary (#742 round 2, B1).**",
       "the harness records **no claim** for a trial whose actuator sent all 30 actions",
       "`<trial dir>/actuator-state.json`",
-      // The differences outside the actuator are recorded, not hidden.
-      "a tool call the Claude Code CLI itself rejects",
-      "outcome code and `stepsLeft`",
+      // #742 round 3: the CLI-level case ends the trial; the one difference outside the
+      // actuator is recorded, not hidden.
+      "**A tool the CLI rejects itself (#742 round 3, round-2 verdict B2).**",
+      "outcome code\n    and `stepsLeft`",
     ])
       expect(section, item).toContain(item);
     // The old claim that nothing else differs is gone.

@@ -88,6 +88,7 @@ import {
   UNICODE_SPACES,
   UNMAPPED_STRUCTURED,
   USAGE_LIMIT_PHRASES,
+  verboseOutput,
   ZWSP,
 } from "./helpers.ts";
 
@@ -212,15 +213,17 @@ interface SpawnCall {
   options: SpawnOptions;
 }
 
+const resultEvent = (text: string, extra: Record<string, unknown> = {}) => ({
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  result: text,
+  usage: { input_tokens: 10, output_tokens: 5 },
+  ...extra,
+});
+/** The CLI's `--output-format json --verbose` output (#742 round 3) ending in that result. */
 const resultJson = (text: string, extra: Record<string, unknown> = {}) =>
-  JSON.stringify({
-    type: "result",
-    subtype: "success",
-    is_error: false,
-    result: text,
-    usage: { input_tokens: 10, output_tokens: 5 },
-    ...extra,
-  });
+  verboseOutput(JSON.stringify(resultEvent(text, extra)));
 
 /**
  * A fake `claude`: replays `output(n)` (stdout, stderr, exit code) for the n-th spawn, after
@@ -628,7 +631,7 @@ describe("auth, credit, billing and quota errors stop the run with a code (no re
   const errorResult = (assistant: Record<string, unknown>) =>
     JSON.stringify([
       { type: "assistant", message: { content: [] }, ...assistant },
-      JSON.parse(resultJson("API Error", { is_error: true, subtype: "error_during_execution" })),
+      resultEvent("API Error", { is_error: true, subtype: "error_during_execution" }),
     ]);
   for (const [name, output, code] of [
     ["billing_error", { stdout: errorResult({ error: "billing_error" }), code: 1 }, "billing"],
@@ -674,7 +677,7 @@ describe("an API-key fallback is refused", () => {
     const claude = fakeClaude(() => ({
       stdout: JSON.stringify([
         { type: "system", subtype: "init", apiKeySource: "ANTHROPIC_API_KEY" },
-        JSON.parse(resultJson("Edited.\nDONE")),
+        resultEvent("Edited.\nDONE"),
       ]),
     }));
     const out = tmp();
@@ -692,7 +695,7 @@ describe("an API-key fallback is refused", () => {
     const claude = fakeClaude(() => ({
       stdout: JSON.stringify([
         { type: "system", subtype: "init", apiKeySource: "none" },
-        JSON.parse(resultJson("Edited.\nNOT DONE")),
+        resultEvent("Edited.\nNOT DONE"),
       ]),
     }));
     const out = tmp();
@@ -1239,7 +1242,7 @@ describe("round 2, D3: the subscription's usage limit stops; transient limits ba
       {
         stdout: JSON.stringify([
           { type: "assistant", error: "overloaded", message: { content: [] } },
-          JSON.parse(resultJson("API Error", { is_error: true })),
+          resultEvent("API Error", { is_error: true }),
         ]),
         code: 1,
       },

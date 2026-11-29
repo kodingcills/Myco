@@ -59,13 +59,19 @@
  * only; the HCU client is injected (`connect`), so the tests run on a fake and this module
  * loads no SSH, VM, gate or grader code.
  */
+import { renameSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import type { Screenshot } from "../baseline/c1.ts";
 import { pixelAction } from "../baseline/c1.ts";
 import {
+  classifyToolName,
   HCU_LOOP_POLICY,
+  isLoopEndCode,
+  type LoopEndCode,
   outcomeEndsTrial,
+  PIXEL_ACTION_TOOLS,
+  SCREENSHOT_TOOL_NAME,
   screenshotAllowed,
 } from "../baseline/hcu-shell/loop-policy.ts";
 import type { HcuGui } from "../baseline/hcu-shell/trial.ts";
@@ -97,9 +103,9 @@ export const HCU_SESSION_SOCKET =
  */
 export const HCU_GUEST_COMMAND = `C:\\myco\\bin\\computer-use.exe mcp --attach ${HCU_SESSION_SOCKET}`;
 
-export const SCREENSHOT_TOOL = "screenshot";
-/** C1's pixel actions: the `hcu+shell` planner's whole action vocabulary. */
-export const ACTION_TOOLS = ["click", "type_text", "press_key"] as const;
+export const SCREENSHOT_TOOL = SCREENSHOT_TOOL_NAME;
+/** C1's pixel actions: the `hcu+shell` planner's whole action vocabulary (shared, #742). */
+export const ACTION_TOOLS = PIXEL_ACTION_TOOLS;
 export const ACTUATOR_TOOLS: readonly string[] = [SCREENSHOT_TOOL, ...ACTION_TOOLS];
 
 /** The tool names Claude Code is granted for this server (`--allowedTools`). */
@@ -204,13 +210,32 @@ function codeResult(body: Record<string, unknown>, isError: boolean): RpcResult 
 
 const refusal = (code: string) => codeResult({ code }, true);
 
+/** The agent-facing code for each end the actuator itself decides (codes only, unchanged). */
+const AGENT_CODE: Record<ActuatorEndCode, string> = {
+  "invalid-action": ACTUATOR_CODES.invalid,
+  "unknown-tool": ACTUATOR_CODES.unknownTool,
+  "screenshot-limit": ACTUATOR_CODES.screenshotLimit,
+  "routing-refused": "routing-refused",
+};
+
 export const ACTUATOR_STATE_SCHEMA = "myco.hcu-actuator-state/1";
 
+/** The loop ends the actuator itself can see (the budget is not an end there: see below). */
+export type ActuatorEndCode = Exclude<LoopEndCode, "step-budget">;
+
 /**
- * What the actuator tells the HARNESS (never the agent) about the trial (#742 round 2, B1):
- * written to the plan's state file (`--state-file`, `scripts/myco-hcu.ts`) and read by the
- * live transport after the agent stopped (`readActuatorState`). `spent` is recorded BEFORE an
+ * What the actuator tells the HARNESS (never the agent) about the trial (#742 round 2, B1;
+ * round 3): written to the plan's state file (`--state-file`, `scripts/myco-hcu.ts`) and read by
+ * the live transport after the agent stopped (`readActuatorState`). `spent` is recorded BEFORE an
  * action is sent, so the file never shows fewer actions than reached HCU.
+ *
+ * Round 3 (verdict B1, item 2: make the end record reliable): `calls` counts the `tools/call`
+ * requests whose handling is complete AND recorded. Every call ends with a write of the whole
+ * record; if that write fails, `calls` stays behind the number of actuator calls in the CLI's
+ * transcript, and the transport refuses the attempt as a harness fault. So a lost write (of an
+ * end, or of anything) can never let a claim count. `sentAt` is the call ordinal (1-based) of
+ * each sent action, `endedAt` the ordinal of the call that ended the trial: with them the
+ * harness orders the actuator's events against calls the CLI rejected itself.
  */
 export interface ActuatorState {
   readonly schema: typeof ACTUATOR_STATE_SCHEMA;
@@ -218,8 +243,11 @@ export interface ActuatorState {
   readonly spent: number;
   readonly screenshots: number;
   readonly ended: boolean;
-  /** The code that ended the trial, or null. */
-  readonly endCode: string | null;
+  /** The loop end (shared vocabulary, `LOOP_END_CODES`), or null. */
+  readonly endCode: ActuatorEndCode | null;
+  readonly calls: number;
+  readonly sentAt: readonly number[];
+  readonly endedAt: number | null;
 }
 
 export interface Actuator {
@@ -267,7 +295,12 @@ export function createActuator(
   /** A screenshot was taken since the last sent action (rule 3: one per step, not saved up). */
   let viewedThisStep = false;
   let ended = false;
-  let endCode: string | null = null;
+  let endCode: ActuatorEndCode | null = null;
+  /** `tools/call` requests received; `calls` in the record counts the completed ones. */
+  let received = 0;
+  let completed = 0;
+  const sentAt: number[] = [];
+  let endedAt: number | null = null;
   const gui = (): Promise<HcuGui> => {
     session ??= connect();
     return session;
@@ -279,35 +312,44 @@ export function createActuator(
     screenshots: shots,
     ended,
     endCode,
+    calls: completed,
+    sentAt: [...sentAt],
+    endedAt,
   });
-  /** Record a change that does not decide scoring; a failed write is not the agent's concern. */
-  const note = () => {
+  /**
+   * Record the call that just completed. A failed write leaves `calls` behind the transcript,
+   * which the harness refuses (see `ActuatorState`); the agent is not told.
+   */
+  const commit = () => {
+    completed = received;
     try {
       options.record?.(state());
     } catch {
-      // Only the pre-send record must succeed (see `act`).
+      completed = received - 1;
     }
   };
   /** End the trial: nothing more reaches HCU. */
-  const markEnded = (code: string) => {
+  const markEnded = (code: ActuatorEndCode) => {
     ended = true;
     endCode = code;
-    note();
+    endedAt = received;
   };
   /** End the trial (rules 2 and 3, B2): nothing was sent, nothing is spent. */
-  const end = (code: string): RpcResult => {
+  const end = (code: ActuatorEndCode): RpcResult => {
     markEnded(code);
-    return codeResult({ code, trialEnded: true }, true);
+    return codeResult({ code: AGENT_CODE[code], trialEnded: true }, true);
   };
   options.record?.(state());
 
   async function screenshot(args: unknown): Promise<RpcResult> {
-    if (args !== undefined && (args === null || typeof args !== "object" || Array.isArray(args)))
-      return end(ACTUATOR_CODES.invalid);
-    if (args !== undefined && Object.keys(args).length > 0) return end(ACTUATOR_CODES.invalid);
-    // Rule 3: one screenshot per step.
+    // Rule 3 first (#742 round 3): a look beyond one per step ends the trial whatever its
+    // arguments, as an `hcu+shell` "screenshot" decision does (its planner already has this
+    // step's screenshot), so both arms record `screenshot-limit` for it.
     if (!screenshotAllowed({ spent, viewedThisStep, ended, budget }))
-      return end(ACTUATOR_CODES.screenshotLimit);
+      return end("screenshot-limit");
+    if (args !== undefined && (args === null || typeof args !== "object" || Array.isArray(args)))
+      return end("invalid-action");
+    if (args !== undefined && Object.keys(args).length > 0) return end("invalid-action");
     let shot: Screenshot;
     try {
       shot = await (await gui()).screenshot();
@@ -316,7 +358,6 @@ export function createActuator(
     }
     shots += 1;
     viewedThisStep = true;
-    note();
     return {
       ok: true,
       result: { content: [{ type: "image", data: shot.data, mimeType: shot.mimeType }] },
@@ -329,7 +370,7 @@ export function createActuator(
       action = pixelAction({ tool, arguments: args });
     } catch {
       // Rule 2: never sent, spends nothing, ends the trial.
-      return end(ACTUATOR_CODES.invalid);
+      return end("invalid-action");
     }
     let hcu: HcuGui;
     try {
@@ -338,13 +379,16 @@ export function createActuator(
       return refusal(ACTUATOR_CODES.unavailable);
     }
     // The action is about to be sent: it spends its step whatever HCU then reports. The
-    // harness's record is written first (B1); if it cannot be, nothing is sent or spent.
+    // harness's record is written first (B1); if it cannot be, nothing is sent or spent. This
+    // call is not complete yet, so the record's `calls` does not count it: if the write after
+    // the send were lost, the harness would refuse the attempt.
     try {
-      options.record?.({ ...state(), spent: spent + 1 });
+      options.record?.({ ...state(), spent: spent + 1, sentAt: [...sentAt, received] });
     } catch {
       return refusal(ACTUATOR_CODES.unavailable);
     }
     spent += 1;
+    sentAt.push(received);
     viewedThisStep = false;
     let outcome: string;
     try {
@@ -354,7 +398,7 @@ export function createActuator(
     }
     // Rule 1: a refused action has spent its step and ends the trial.
     if (outcomeEndsTrial(outcome)) {
-      markEnded(outcome);
+      markEnded("routing-refused");
       return codeResult({ outcome, stepsLeft: budget - spent, trialEnded: true }, true);
     }
     return codeResult({ outcome, stepsLeft: budget - spent }, outcome !== "delivered");
@@ -364,18 +408,26 @@ export function createActuator(
    * One tool call, in the `hcu+shell` loop's order: that loop stops asking once the trial
    * ended or the budget is spent, and only then looks at the decision. A decision naming a
    * tool outside the vocabulary (or none) is an invalid action there, so here it ENDS the trial
-   * too (#742 round 2, B2): never sent, nothing spent, no free retry.
+   * too (#742 round 2, B2): never sent, nothing spent, no free retry. The tool name is
+   * classified by the same function the `hcu+shell` loop uses (`classifyToolName`).
    */
-  async function callTool(params: Record<string, unknown>): Promise<RpcResult> {
+  async function decide(params: Record<string, unknown>): Promise<RpcResult> {
     if (ended) return refusal(ACTUATOR_CODES.ended);
     if (spent >= budget) return refusal(ACTUATOR_CODES.budget);
-    if (params.name === SCREENSHOT_TOOL) return screenshot(params.arguments);
-    if (
-      typeof params.name === "string" &&
-      (ACTION_TOOLS as readonly string[]).includes(params.name)
-    )
-      return act(params.name, params.arguments ?? {});
-    return end(ACTUATOR_CODES.unknownTool);
+    const kind = classifyToolName(params.name);
+    if (kind === "screenshot") return screenshot(params.arguments);
+    if (kind === "action") return act(params.name as string, params.arguments ?? {});
+    return end("unknown-tool");
+  }
+
+  /** Every call, whatever its outcome, is committed to the harness's record before the reply. */
+  async function callTool(params: Record<string, unknown>): Promise<RpcResult> {
+    received += 1;
+    try {
+      return await decide(params);
+    } finally {
+      commit();
+    }
   }
 
   return {
@@ -463,6 +515,7 @@ export function parseActuatorState(text: string): ActuatorState | null {
   if (v === null || typeof v !== "object" || Array.isArray(v)) return null;
   const r = v as Record<string, unknown>;
   const count = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
+  const ordinal = (n: unknown): n is number => count(n) && n >= 1;
   if (
     r.schema !== ACTUATOR_STATE_SCHEMA ||
     r.budget !== ACTION_BUDGET ||
@@ -470,8 +523,22 @@ export function parseActuatorState(text: string): ActuatorState | null {
     r.spent > ACTION_BUDGET ||
     !count(r.screenshots) ||
     typeof r.ended !== "boolean" ||
-    !(r.endCode === null || typeof r.endCode === "string") ||
-    Object.keys(r).length !== 6
+    !count(r.calls) ||
+    !Array.isArray(r.sentAt) ||
+    !(r.endedAt === null || ordinal(r.endedAt)) ||
+    !(r.endCode === null || (isLoopEndCode(r.endCode) && r.endCode !== "step-budget")) ||
+    Object.keys(r).length !== 9
+  )
+    return null;
+  const sent = r.sentAt as unknown[];
+  // Internally consistent, or refused: one ordinal per sent action, strictly increasing; an
+  // end has both a code and an ordinal; nothing was sent after the end.
+  if (
+    sent.length !== r.spent ||
+    !sent.every((n, i) => ordinal(n) && (i === 0 || n > (sent[i - 1] as number))) ||
+    r.ended !== (r.endCode !== null) ||
+    r.ended !== (r.endedAt !== null) ||
+    (r.endedAt !== null && sent.some((n) => (n as number) > (r.endedAt as number)))
   )
     return null;
   return {
@@ -480,7 +547,10 @@ export function parseActuatorState(text: string): ActuatorState | null {
     spent: r.spent,
     screenshots: r.screenshots,
     ended: r.ended,
-    endCode: r.endCode,
+    endCode: r.endCode as ActuatorEndCode | null,
+    calls: r.calls,
+    sentAt: sent as number[],
+    endedAt: r.endedAt as number | null,
   };
 }
 
@@ -490,17 +560,77 @@ export function budgetExhausted(state: Pick<ActuatorState, "spent" | "budget">):
 }
 
 /**
- * The claim the gate arm's row records, given the actuator's state (#742 round 2, B1). The
- * `hcu+shell` loop gives its planner no turn after the 30th step and refutes such a trial
- * (`step-budget`, `src/baseline/hcu-shell/trial.ts`), so it never records a claim there. The
- * gate arm's agent can still answer after its 30th action; that answer is not counted, so the
- * 30th action can never be the one a success rests on, in either arm.
+ * One tool call in the gate agent's transcript, in order (#742 round 3): a call the CLI passed
+ * to the actuator, a gate call, or a call naming any other tool, which the CLI answers itself
+ * without reaching either server (round-2 verdict B2).
  */
-export function claimUnderLoopPolicy<C extends string>(
-  claim: C,
-  state: Pick<ActuatorState, "spent" | "budget">,
-): C | "no-claim" {
-  return budgetExhausted(state) ? "no-claim" : claim;
+export type TranscriptToolCall = "actuator" | "gate" | "other";
+
+/** How the policy ended a gate-arm trial before the claim turn, and the steps spent by then. */
+export interface GateLoopEnd {
+  readonly code: LoopEndCode;
+  readonly steps: number;
+}
+
+/**
+ * The gate arm's loop end (#742 round 3, lead ruling 01:33Z), from the actuator's record and
+ * the agent's tool calls in transcript order. The FIRST of these ends the trial:
+ *  - the actuator's own end (`endedAt`: rules 1-3);
+ *  - the budget: the 30th sent action (`step-budget`; the `hcu+shell` loop gives no turn after
+ *    it). On the same call as an end (the 30th action refused), the end wins, as in that loop;
+ *  - a call naming a tool outside the vocabulary that the CLI rejected itself (`unknown-tool`,
+ *    B2): the `hcu+shell` loop ends on such a decision, so it ends the trial here too, even
+ *    though nothing could stop the agent from going on. Whatever the agent did after it cannot
+ *    count: the claim is void, and the steps are those spent before it.
+ * Null when none happened. Any end means the row records no claim (`rowClaim`).
+ */
+export function gateArmLoopEnd(
+  state: ActuatorState,
+  calls: readonly TranscriptToolCall[] = [],
+): GateLoopEnd | null {
+  let actuatorCalls = 0;
+  let cliEndAfter: number | null = null;
+  for (const call of calls) {
+    if (call === "actuator") actuatorCalls += 1;
+    else if (call === "other") {
+      cliEndAfter = actuatorCalls;
+      break;
+    }
+  }
+  const inf = Number.POSITIVE_INFINITY;
+  const endPos = state.ended && state.endedAt !== null ? state.endedAt : inf;
+  const budgetPos =
+    state.sentAt.length >= state.budget ? (state.sentAt[state.budget - 1] ?? inf) : inf;
+  // A CLI-rejected call comes after the actuator calls before it and before the next one.
+  const cliPos = cliEndAfter === null ? inf : cliEndAfter + 0.5;
+  const first = Math.min(endPos, budgetPos, cliPos);
+  if (first === inf) return null;
+  if (first === endPos && state.endCode !== null)
+    return { code: state.endCode, steps: state.spent };
+  if (first === budgetPos) return { code: "step-budget", steps: state.budget };
+  return { code: "unknown-tool", steps: state.sentAt.filter((n) => n < cliPos).length };
+}
+
+/**
+ * The harness side of the state file (#742 round 2 N3, round 3): the actuator's `record`.
+ * The record is replaced whole on every change (write a sibling, then rename), so the harness
+ * never reads a half-written one. The FIRST write creates the file exclusively: an actuator
+ * started over an existing record (a second actuator process for the same trial) fails to
+ * start instead of resetting the count. The transport removes any old record before the spawn.
+ */
+export function stateFileRecorder(stateFile: string): (state: ActuatorState) => void {
+  let first = true;
+  const tmp = `${stateFile}.tmp`;
+  return (state) => {
+    const text = `${JSON.stringify(state)}\n`;
+    if (first) {
+      writeFileSync(stateFile, text, { flag: "wx" });
+      first = false;
+      return;
+    }
+    writeFileSync(tmp, text);
+    renameSync(tmp, stateFile);
+  };
 }
 
 /** Serve until `input` ends; requests are handled one at a time, in order. */
