@@ -1,9 +1,9 @@
 /** Deterministic host manifest for the M1-014 corrupted suite. */
 import process from "node:process";
-import { pathToFileURL } from "node:url";
 import { LIVE_CORRUPTION_MODES, type LiveCorruptionMode } from "../src/integration/trial.ts";
 import { fixtureFingerprint, generateFixture } from "../src/tasks/fixture.ts";
 import { generateParameterSets, groundTruth } from "../src/tasks/intent.ts";
+import { isEntryPoint } from "./entry-point.ts";
 
 const groups = [
   ...LIVE_CORRUPTION_MODES.map((mode) => ({ name: mode, mode, recovery: false })),
@@ -75,7 +75,7 @@ export function supplementalCorruptionPlan(selection: string, batch: string) {
   );
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta.url)) {
   const [flag, selection, batch, extra] = process.argv.slice(2);
   if (
     flag !== undefined &&
