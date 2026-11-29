@@ -989,7 +989,8 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
     expect(runbook).toContain("It is NOT a check of the agent's own session");
     expect(runbook).toContain("(`session-exit`");
     // #796: the open residual #767 stated is closed, and the runbook says what is enforced now.
-    expect(runbook).not.toContain("OPEN RESIDUAL");
+    expect(runbook).not.toContain("OPEN RESIDUAL (#767 round-3 B3");
+    expect(runbook).not.toMatch(/OPEN RESIDUAL[^.]*#796/);
     expect(runbook).not.toContain("only if the record says exactly `held`, or exactly `idle`");
     expect(runbook).not.toMatch(/Until #796 merges, no measured Windows trial counts/);
     expect(runbook).toContain(
