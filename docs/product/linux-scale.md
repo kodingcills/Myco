@@ -203,7 +203,10 @@ set's declared fixture digest, and U's desktop facts. It writes one directory:
   word of 3 or more characters alone (#580 O1, lead ruling 02:55Z): with `First Last`
   configured, `<first>_trial`, `<Last>2`, `xx<first>` and `<first>Trial` match, as on the
   episode export and in Q bundles (one shared rule, `src/export-guard/identity-words.ts`). A
-  word of 1 or 2 characters is not looked for alone.
+  word of 1 or 2 characters is not looked for alone. In a string with whitespace in it, hyphens
+  and apostrophes also separate words (#609: `Jean-Luc X` catches `jean_t`). A configured
+  identity-file line is matched whole from 2 folded characters, and by its first dotted label
+  from 2 (`first` of `first.last`), as on every export surface.
 
   What happens to a match:
   - an id, token or desktop fact holding one is digested;

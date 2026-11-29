@@ -13,7 +13,8 @@
  *  - `hostname`: the host name's first DNS label (`os.hostname()`), at least 4 characters, not
  *    `localhost`;
  *  - `identity`: each line of an optional identity file passed by path (a full name, another
- *    account), at least 3 characters; CRLF and a byte-order mark are accepted.
+ *    account), at least 2 folded characters (`IDENTITY_WHOLE_MIN_CHARS`, the floor every export
+ *    surface shares for configured strings, #609 item 1); CRLF and a byte-order mark are accepted.
  * The host values are read at export (and validate) time from `os`, never from the environment,
  * and ALWAYS merged into whatever the caller passes (#553's `mergeIdentity(hostIdentity(), ...)`
  * rule): fake host facts, an empty identity or a short or generic extra name never switch them off.
@@ -33,7 +34,15 @@
  */
 import { readFileSync } from "node:fs";
 import { hostname, userInfo } from "node:os";
-import { heldEntries, identityFold } from "../export-guard/identity-words.ts";
+import {
+  GENERIC_ACCOUNTS,
+  heldEntries,
+  IDENTITY_WHOLE_MIN_CHARS,
+  identityFold,
+} from "../export-guard/identity-words.ts";
+
+/** Account names too generic to look for (#560's list; the one copy is in `src/export-guard`). */
+export { GENERIC_ACCOUNTS };
 
 export type IdentityClass = "username" | "hostname" | "identity";
 
@@ -43,19 +52,6 @@ export interface IdentityIssue {
   readonly path: string;
 }
 
-/** Account names too generic to look for (identical to #560's list). */
-export const GENERIC_ACCOUNTS: ReadonlySet<string> = new Set([
-  "root",
-  "user",
-  "runner",
-  "admin",
-  "ubuntu",
-  "node",
-  "nobody",
-  "vscode",
-  "codespace",
-]);
-
 /**
  * The form identity matching compares: full Unicode case folding, then accents stripped (#579
  * O2, `stripAccents`: NFD, combining marks removed, `ø`/`ł`/`æ`… transliterated, so `josé`
@@ -64,7 +60,7 @@ export const GENERIC_ACCOUNTS: ReadonlySet<string> = new Set([
  */
 export const fold = (s: string): string => identityFold(s);
 
-/** The shortest folded identity looked for. */
+/** The shortest folded HOST ACCOUNT looked for (#560's source threshold). */
 export const IDENTITY_MIN_CHARS = 3;
 
 const safe = (get: () => string): string => {
@@ -112,7 +108,9 @@ export function identityEntries(options: IdentityOptions = {}): IdentityEntry[] 
   const configured =
     options.identityFile === undefined
       ? []
-      : identityFileLines(options.identityFile).filter((l) => fold(l).length >= IDENTITY_MIN_CHARS);
+      : identityFileLines(options.identityFile).filter(
+          (l) => fold(l).length >= IDENTITY_WHOLE_MIN_CHARS,
+        );
   return [
     ...[...new Set(users)].map((u): IdentityEntry => ["username", u]),
     ...[...new Set(hosts)].map((h): IdentityEntry => ["hostname", h]),
@@ -134,5 +132,7 @@ export function heldIdentity(
 
 /** Every identity `value` holds (same rule as `heldIdentity`), in order. */
 export function heldIdentities(value: string, entries: readonly IdentityEntry[]): IdentityEntry[] {
-  return heldEntries(value, entries, IDENTITY_MIN_CHARS).map((i) => entries[i] as IdentityEntry);
+  return heldEntries(value, entries, IDENTITY_WHOLE_MIN_CHARS).map(
+    (i) => entries[i] as IdentityEntry,
+  );
 }

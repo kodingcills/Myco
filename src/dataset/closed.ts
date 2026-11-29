@@ -28,7 +28,11 @@
 import { createHash } from "node:crypto";
 import { LOCAL_PROCESS_BACKEND } from "../desktops/local-process.ts";
 import { malformedHash, skipsIdentityCheck } from "../export-guard/hash-like.ts";
-import { heldEntries, identityFold } from "../export-guard/identity-words.ts";
+import {
+  heldEntries,
+  IDENTITY_WHOLE_MIN_CHARS,
+  identityFold,
+} from "../export-guard/identity-words.ts";
 import { episodeScope, HashLedger, keepOrHash, NO_LEDGER } from "../export-guard/provenance.ts";
 import {
   EPISODE_COST_BASIS,
@@ -235,16 +239,14 @@ export const templateOf = (path: string) => path.replace(/\[\d+\]/g, "[]");
  */
 export const fold = (s: string) => identityFold(s);
 
-/** The shortest folded identity string looked for (whole; a word of a full name: also 3). */
-const IDENTITY_MIN_CHARS = 3;
-
 /**
  * Whether `value` holds an identity string anywhere: folded, joined forms included, the whole
- * string or any word of 3 or more characters of a multi-word one (a full name's `First` alone;
- * #580 O1, the rule shared with the episode export and Q, `src/export-guard/identity-words.ts`).
+ * string or its first dotted label from 2 characters, or any word of 3 or more characters of a
+ * multi-word one (a full name's `First` alone; #580 O1, #609; the rule shared with the episode
+ * export, release packaging and Q, `src/export-guard/identity-words.ts`).
  */
 const held = (value: string, joined: readonly JoinedIdentity[]) =>
-  heldEntries(value, joined, IDENTITY_MIN_CHARS).map((i) => joined[i] as JoinedIdentity);
+  heldEntries(value, joined, IDENTITY_WHOLE_MIN_CHARS).map((i) => joined[i] as JoinedIdentity);
 const holds = (value: string, joined: readonly JoinedIdentity[]) => held(value, joined).length > 0;
 
 /** Where a value sits, for the provenance check (#579 O3): the scope and the harness's ledger. */

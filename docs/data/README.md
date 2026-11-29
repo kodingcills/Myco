@@ -21,14 +21,16 @@ Before writing, every id, token and closed field is checked for identity strings
 host's account name and host name (always), and each line of the identity file the exporter was
 given (full names, other accounts). The check folds case and accents and ignores separators, so a
 configured `First Last` is caught as `FirstLast`, `first.last`, `First-Last`, and by each word of
-3 or more characters alone (`<first>_trial`, `<Last>2`, `xx<first>`). An id or token holding one
-is written as a digest (`h-` and 60 hex digits); any other closed field holding one refuses the
-export. The single-word rule (and the fold) is identical on all three surfaces. For whole
-strings, Q proof bundles are stricter: they also match a configured string of 2 characters
-(the episode export and track U start at 3) and the first dotted label of a configured string
-(`first` of `first.last`), and they exempt no account name. The episode export and track U
-exempt a short list of generic account names (`runner`, `root` and the like) from the host
-account check.
+3 or more characters alone (`<first>_trial`, `<Last>2`, `xx<first>`). In a name with a space in
+it, hyphens and apostrophes also separate words, so a configured `Jean-Luc X` catches `jean_t`
+and `O'Brien X` catches `brien_t`. A configured string is caught whole from 2 characters, and so
+is its first dotted label (`first` of `first.last`). An id or token holding one is written as a
+digest (`h-` and 60 hex digits); any other closed field holding one refuses the export. The rule
+for configured strings is the same on every export surface: the episode export, track U, release
+packaging and Q proof bundles. What differs is which host values are added: the episode export,
+track U and release packaging take the host account from 3 characters and exempt a short list of
+generic account names (`runner`, `root` and the like), and the host name's first label from 4;
+Q proof bundles add the host account and host name from 2 characters and exempt no account name.
 
 ## Known limits (accepted residual risk)
 
