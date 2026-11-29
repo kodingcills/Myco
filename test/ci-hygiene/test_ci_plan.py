@@ -1003,6 +1003,14 @@ def check_names(jobs):
 
 LAUNCHER_STEP = "Test (s0 launcher, forked)"
 SMOKE_STEP = "Test (core smoke, safety set, directory-scanning tests and doc tests)"
+# #715 (RS-04): the Chromium install every job running the vitest suite needs, the same as
+# the `viewer verdict budget` job's (test_vitest_jobs_install_chromium_before_any_test_step).
+CACHE_BROWSERS_STEP = "Cache Playwright browsers"
+INSTALL_CHROMIUM_STEP = "Install Chromium (headless shell)"
+INSTALL_CHROMIUM_RUN = (
+    "pnpm exec playwright install --only-shell ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium"
+)
+BROWSERS_PATH = "${{ github.workspace }}/.playwright-browsers"
 
 
 class Workflow(unittest.TestCase):
@@ -1092,6 +1100,8 @@ class Workflow(unittest.TestCase):
             "actions/setup-node",
             "Install pnpm",
             "Install dependencies",
+            CACHE_BROWSERS_STEP,
+            INSTALL_CHROMIUM_STEP,
             "Allow user namespaces (plugin sandbox network layer)",
             "Typecheck",
             "Lint",
@@ -1240,6 +1250,8 @@ class Workflow(unittest.TestCase):
             "actions/setup-node",
             "Install pnpm",
             "Install dependencies",
+            CACHE_BROWSERS_STEP,
+            INSTALL_CHROMIUM_STEP,
             "Allow user namespaces (plugin sandbox network layer)",
         }
         want = {
@@ -1331,6 +1343,39 @@ class Workflow(unittest.TestCase):
         self.assertEqual(steps["Test"]["if"], "env.MODE == 'full'")
         for name in ("Typecheck", "Lint", "Build"):
             self.assertEqual(steps[name]["if"], "env.MODE != 'docs'", name)
+
+    def test_vitest_jobs_install_chromium_before_any_test_step(self):
+        # #715 (RS-04): test/watch/scrubber-e2e.test.ts drives Chromium under vitest and fails,
+        # never skips, without it. Every job that runs vitest suites (the two `check` runners
+        # and `check-affected`) installs it unconditionally, after the dependencies and before
+        # its first test step, into the directory the cache restores and the tests read: the
+        # same cache, path and install as the `viewer verdict budget` job.
+        viewer = self.jobs["viewer-perf"]
+        viewer_steps = {s.get("name"): s for s in viewer["steps"]}
+        self.assertEqual(viewer["env"]["PLAYWRIGHT_BROWSERS_PATH"], BROWSERS_PATH)
+        for key in ("check", "check-affected"):
+            job = self.jobs[key]
+            steps = job["steps"]
+            names = [s.get("name") for s in steps]
+            cache = steps[names.index(CACHE_BROWSERS_STEP)]
+            install = steps[names.index(INSTALL_CHROMIUM_STEP)]
+            self.assertEqual(job["env"]["PLAYWRIGHT_BROWSERS_PATH"], BROWSERS_PATH, key)
+            self.assertEqual(cache["uses"], viewer_steps[CACHE_BROWSERS_STEP]["uses"], key)
+            self.assertEqual(cache["with"], viewer_steps[CACHE_BROWSERS_STEP]["with"], key)
+            self.assertEqual(cache["with"]["path"], ".playwright-browsers", key)
+            self.assertEqual(install["run"], INSTALL_CHROMIUM_RUN, key)
+            for step in (cache, install):
+                self.assertEqual(set(step) & {"if", "continue-on-error", "shell", "timeout-minutes"}, set(), key)
+            tests = [i for i, n in enumerate(names) if n and n.startswith("Test")]
+            self.assertTrue(tests, key)
+            self.assertLess(names.index("Install dependencies"), names.index(CACHE_BROWSERS_STEP), key)
+            self.assertLess(names.index(CACHE_BROWSERS_STEP), names.index(INSTALL_CHROMIUM_STEP), key)
+            self.assertLess(names.index(INSTALL_CHROMIUM_STEP), min(tests), key)
+        # The viewer job installs the same browser revision with its own (same-version) CLI.
+        self.assertEqual(
+            viewer_steps[INSTALL_CHROMIUM_STEP]["run"],
+            INSTALL_CHROMIUM_RUN.replace("pnpm exec", "pnpm --filter viewer exec"),
+        )
 
     def test_label_events_rerun_ci(self):
         on = self.doc.get("on") or self.doc.get(True)
