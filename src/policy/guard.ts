@@ -28,12 +28,13 @@
 
 import type { PolicyPauseRequest } from "../handoff/broker.ts";
 import type { HandoffPolicy, PolicyDenial, ProposedAction } from "../handoff/policy.ts";
-import type {
-  ActuatorId,
-  PolicyAgentCode,
-  PolicyDecisionCode,
-  PolicyDecisionKind,
-  PolicyStartRefusal,
+import {
+  ACTUATOR_IDS,
+  type ActuatorId,
+  type PolicyAgentCode,
+  type PolicyDecisionCode,
+  type PolicyDecisionKind,
+  type PolicyStartRefusal,
 } from "./codes.ts";
 import { loadPolicyConfig } from "./config.ts";
 import {
@@ -43,6 +44,7 @@ import {
   type EngineDecision,
   type EngineVerdict,
   type PolicyEngine,
+  PolicyScopeError,
   type TrialScope,
 } from "./engine.ts";
 import { policedGrantOk } from "./surface.ts";
@@ -111,10 +113,48 @@ export interface PolicyRecordEntry {
 /** The trial's policy decision log, `myco.policy.log/1` (`PolicyGuard.record`). */
 export interface PolicyRecord {
   readonly schema: typeof POLICY_LOG_SCHEMA;
+  /** The trial the guard is bound to (`runGatedTrial` refuses a record of another trial). */
+  readonly runId: string;
+  readonly taskId: string;
   readonly configSha256: string;
   readonly truncated: boolean;
   readonly decisions: PolicyDecisionCounts;
   readonly entries: readonly PolicyRecordEntry[];
+}
+
+/** The trial a guard is bound to, as the gate binds its own (`{ runId, taskId }`). */
+export interface PolicyTrial {
+  readonly runId: string;
+  readonly taskId: string;
+}
+
+/** A closed id (the episode's `id` grammar): a binding is never free text. */
+const TRIAL_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function trialOk(t: unknown): t is PolicyTrial {
+  if (typeof t !== "object" || t === null) return false;
+  const { runId, taskId } = t as { runId?: unknown; taskId?: unknown };
+  return (
+    typeof runId === "string" &&
+    TRIAL_ID.test(runId) &&
+    typeof taskId === "string" &&
+    TRIAL_ID.test(taskId)
+  );
+}
+
+const ACTUATOR_SET: ReadonlySet<string> = new Set(ACTUATOR_IDS);
+
+/**
+ * Thrown by `decide` / `decideAsync` for an actuator off `ACTUATOR_IDS` (a host caller's bug;
+ * the type forbids it). Nothing is logged, so the host log stays closed, and the wrapper's
+ * action does not run. Its message is the code only.
+ */
+export class PolicyActuatorError extends Error {
+  readonly code = "POLICY_ACTION_UNRECOGNISED" as const;
+  constructor() {
+    super("POLICY_ACTION_UNRECOGNISED");
+    this.name = "PolicyActuatorError";
+  }
 }
 
 /** Thrown by a facts reducer for an action it cannot reduce: the action is denied. */
@@ -132,6 +172,12 @@ export interface StartPolicyOptions {
   /** Absolute host path of the policy config. */
   readonly configPath: string;
   readonly scope: TrialScope;
+  /**
+   * The trial this guard belongs to (#600). Required, closed ids only (else
+   * `POLICY_SCOPE_INVALID`): `record()` carries it, and `runGatedTrial` refuses a guard or a
+   * record bound to another trial, so one run never carries another run's decisions.
+   */
+  readonly trial: PolicyTrial;
   /**
    * The exact tools the trial grants the agent (Claude Code names). Required: a trial granting
    * any tool off `POLICED_GRANTABLE_TOOLS` (raw `myco-rt` act, launch or write included) is
@@ -171,15 +217,37 @@ export class PolicyGuard {
   readonly #engine: PolicyEngine;
   readonly #screen: ScreenSensor | null;
   readonly #timeoutMs: number;
+  readonly #trial: PolicyTrial;
   readonly #log: PolicyLogEntry[] = [];
   #seq = 0;
 
   /** Use `startPolicy`; the constructor is for tests that build an engine directly. */
-  constructor(engine: PolicyEngine, screen: ScreenSensor | null, timeoutMs: number) {
+  constructor(
+    engine: PolicyEngine,
+    screen: ScreenSensor | null,
+    timeoutMs: number,
+    trial: PolicyTrial,
+  ) {
+    if (!trialOk(trial)) throw new PolicyScopeError();
     this.#engine = engine;
     this.#screen = screen;
     this.#timeoutMs = timeoutMs;
+    this.#trial = Object.freeze({ runId: trial.runId, taskId: trial.taskId });
     Object.freeze(this);
+  }
+
+  /** The trial this guard is bound to. */
+  get runId(): string {
+    return this.#trial.runId;
+  }
+
+  get taskId(): string {
+    return this.#trial.taskId;
+  }
+
+  /** An actuator off the closed list is refused before anything is read or logged. */
+  #actuator(actuator: ActuatorId): void {
+    if (typeof actuator !== "string" || !ACTUATOR_SET.has(actuator)) throw new PolicyActuatorError();
   }
 
   get configSha256(): string {
@@ -241,6 +309,7 @@ export class PolicyGuard {
 
   /** Synchronous decision (sync actuators). An async sensor reading is a denial. */
   decide(actuator: ActuatorId, reduce: () => ActionFacts): GuardDecision {
+    this.#actuator(actuator);
     const facts = this.#reduce(reduce);
     if ("decision" in facts) return this.#record(actuator, facts);
     let flagged: unknown = false;
@@ -267,6 +336,7 @@ export class PolicyGuard {
    * so a reading that arrives after the timeout reserves nothing.
    */
   async decideAsync(actuator: ActuatorId, reduce: () => ActionFacts): Promise<GuardDecision> {
+    this.#actuator(actuator);
     type Read = { facts: ActionFacts; flagged: boolean } | EngineDecision;
     const work = (async (): Promise<Read> => {
       const facts = this.#reduce(reduce);
@@ -373,6 +443,8 @@ export class PolicyGuard {
     );
     return Object.freeze({
       schema: POLICY_LOG_SCHEMA,
+      runId: this.#trial.runId,
+      taskId: this.#trial.taskId,
       configSha256: this.#engine.configSha256,
       truncated: this.#log.length > MAX_POLICY_RECORD_ENTRIES,
       decisions: this.#counts(),
@@ -400,6 +472,8 @@ export function startPolicy(options: StartPolicyOptions): StartPolicyResult {
   const timeoutMs = options.timeoutMs ?? DEFAULT_POLICY_TIMEOUT_MS;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000)
     return { ok: false, code: "POLICY_SCOPE_INVALID" };
+  // #600: the guard is bound to one trial, by closed ids, before any file is read.
+  if (!trialOk(options.trial)) return { ok: false, code: "POLICY_SCOPE_INVALID" };
   const scope = options.scope;
   if (typeof scope !== "object" || scope === null)
     return { ok: false, code: "POLICY_SCOPE_INVALID" };
@@ -417,5 +491,5 @@ export function startPolicy(options: StartPolicyOptions): StartPolicyResult {
   const screen = options.screenSensor ?? null;
   if (engine.kinds.includes("flagged-screen") && typeof screen !== "function")
     return { ok: false, code: "POLICY_SENSOR_MISSING" };
-  return { ok: true, guard: new PolicyGuard(engine, screen, timeoutMs) };
+  return { ok: true, guard: new PolicyGuard(engine, screen, timeoutMs, options.trial) };
 }

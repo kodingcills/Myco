@@ -23,6 +23,15 @@ import type { JsonSchema } from "./validate.ts";
  * cleanliness scan (planted markers, absolute paths, key-shaped strings, host identifiers).
  */
 export const EPISODE_SCHEMA = "myco.episode/1" as const;
+/**
+ * `myco.episode/2` (#600) is `myco.episode/1` plus one optional field, `harness.policy` (track
+ * O's host decision log). Per the rule above it is a new version: a v1 reader refuses a v2
+ * episode by its `schema`, and every v1 episode stays valid exactly as before (same bytes, same
+ * id). The writer emits v2 only when a policy guard ran, so an episode with no guard is still v1.
+ */
+export const EPISODE_SCHEMA_V2 = "myco.episode/2" as const;
+/** Every episode version this reader accepts, oldest first. */
+export const EPISODE_SCHEMAS = [EPISODE_SCHEMA, EPISODE_SCHEMA_V2] as const;
 export const EPISODE_DATASET_SCHEMA = "myco.episode-dataset/1" as const;
 export const EPISODE_STORE_SCHEMA = "myco.episode-store/1" as const;
 
@@ -66,6 +75,11 @@ export const MAX_TEXT = 4000;
  */
 export const EPISODE_POLICY_LOG_SCHEMA = "myco.policy.log/1" as const;
 export const EPISODE_POLICY_MAX_ENTRIES = 1000;
+/**
+ * The most decisions a log may count in all (a truncated log shows 1000 and counts the rest).
+ * A cheap bound so a truncated log cannot claim any total; no trial comes near it.
+ */
+export const EPISODE_POLICY_MAX_DECISIONS = 1_000_000;
 export const EPISODE_POLICY_DECISIONS = ["allow", "deny", "require-approval"] as const;
 export const EPISODE_POLICY_CODES = [
   "POLICY_ALLOWED",
@@ -419,49 +433,6 @@ export const episodeSchema: JsonSchema = {
             },
           ],
         },
-        /**
-         * Track O (#600): the host guard's decision log, present exactly when the attempt ran
-         * under a policy guard (absent, not null, otherwise, so an episode written without one
-         * keeps its bytes and id). Closed values only: the agent can neither write into it nor
-         * choose what it holds. `validateEpisode` adds the POLICY rules a schema cannot say.
-         */
-        policy: {
-          type: "object",
-          additionalProperties: false,
-          required: ["schema", "configSha256", "truncated", "decisions", "entries"],
-          properties: {
-            schema: { const: EPISODE_POLICY_LOG_SCHEMA },
-            configSha256: sha256Hex,
-            truncated: { type: "boolean" },
-            decisions: {
-              type: "object",
-              additionalProperties: false,
-              required: ["allow", "deny", "requireApproval"],
-              properties: { allow: nonNegInt, deny: nonNegInt, requireApproval: nonNegInt },
-            },
-            entries: {
-              type: "array",
-              maxItems: EPISODE_POLICY_MAX_ENTRIES,
-              items: {
-                type: "object",
-                additionalProperties: false,
-                required: ["actionSeq", "actuator", "policyId", "decision", "code"],
-                properties: {
-                  actionSeq: { type: "integer", minimum: 1 },
-                  actuator: { type: "string", enum: [...EPISODE_POLICY_ACTUATORS] },
-                  policyId: {
-                    anyOf: [
-                      { type: "string", pattern: EPISODE_POLICY_ID_PATTERN },
-                      { type: "null" },
-                    ],
-                  },
-                  decision: { type: "string", enum: [...EPISODE_POLICY_DECISIONS] },
-                  code: { type: "string", enum: [...EPISODE_POLICY_CODES] },
-                },
-              },
-            },
-          },
-        },
       },
     },
     provenance: {
@@ -497,6 +468,66 @@ export const episodeSchema: JsonSchema = {
   },
 };
 
+/**
+ * Track O (#600): the host guard's decision log, `harness.policy` in `myco.episode/2` only.
+ * Closed values only: the agent can neither write into it nor choose what it holds.
+ * `validateEpisode` adds the POLICY rules a schema cannot say.
+ */
+export const episodePolicyLogSchema: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["schema", "configSha256", "truncated", "decisions", "entries"],
+  properties: {
+    schema: { const: EPISODE_POLICY_LOG_SCHEMA },
+    configSha256: sha256Hex,
+    truncated: { type: "boolean" },
+    decisions: {
+      type: "object",
+      additionalProperties: false,
+      required: ["allow", "deny", "requireApproval"],
+      properties: { allow: nonNegInt, deny: nonNegInt, requireApproval: nonNegInt },
+    },
+    entries: {
+      type: "array",
+      maxItems: EPISODE_POLICY_MAX_ENTRIES,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["actionSeq", "actuator", "policyId", "decision", "code"],
+        properties: {
+          actionSeq: { type: "integer", minimum: 1 },
+          actuator: { type: "string", enum: [...EPISODE_POLICY_ACTUATORS] },
+          policyId: {
+            anyOf: [{ type: "string", pattern: EPISODE_POLICY_ID_PATTERN }, { type: "null" }],
+          },
+          decision: { type: "string", enum: [...EPISODE_POLICY_DECISIONS] },
+          code: { type: "string", enum: [...EPISODE_POLICY_CODES] },
+        },
+      },
+    },
+  },
+};
+
+/**
+ * `myco.episode/2`: the v1 schema, unchanged, with `schema` set to v2 and the optional
+ * `harness.policy` added. Derived from the v1 object so the two cannot drift apart.
+ */
+export const episodeSchemaV2: JsonSchema = (() => {
+  const v2 = structuredClone(episodeSchema);
+  const props = v2.properties as Record<string, JsonSchema>;
+  props.schema = { const: EPISODE_SCHEMA_V2 };
+  const harness = props.harness as JsonSchema;
+  (harness.properties as Record<string, JsonSchema>).policy = episodePolicyLogSchema;
+  return v2;
+})();
+
+/** The closed schema for an episode's own `schema` value, or undefined for an unknown version. */
+export function episodeSchemaFor(version: unknown): JsonSchema | undefined {
+  if (version === EPISODE_SCHEMA) return episodeSchema;
+  if (version === EPISODE_SCHEMA_V2) return episodeSchemaV2;
+  return undefined;
+}
+
 export const episodeStoreSchema: JsonSchema = {
   type: "object",
   additionalProperties: false,
@@ -521,7 +552,12 @@ export const episodeDatasetManifestSchema: JsonSchema = {
   ],
   properties: {
     schema: { const: EPISODE_DATASET_SCHEMA },
-    episodeSchema: { const: EPISODE_SCHEMA },
+    /**
+     * The newest episode version in the dataset: `myco.episode/1` when every episode is v1 (so a
+     * v1-only dataset keeps its bytes), `myco.episode/2` when any is v2 (#600). A reader that
+     * knows only v1 refuses a dataset it could not read.
+     */
+    episodeSchema: { type: "string", enum: [...EPISODE_SCHEMAS] },
     simulated: { type: "boolean" },
     filter: {
       type: "object",

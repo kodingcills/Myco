@@ -4,7 +4,7 @@
  * picked by name (clean by construction), free text is redacted, then `validateEpisode`
  * refuses anything that is still not clean.
  */
-import { EPISODE_COST_BASIS, EPISODE_SCHEMA } from "../../schemas/episode.ts";
+import { EPISODE_COST_BASIS, EPISODE_SCHEMA, EPISODE_SCHEMA_V2 } from "../../schemas/episode.ts";
 import { currentHost, type HostFacts, redactText } from "./clean.ts";
 import type { Episode, EpisodeBlobs, EpisodeHarness, EpisodePolicyRecord } from "./types.ts";
 import { type EpisodeIssue, episodeIdOf, validateEpisode } from "./validate.ts";
@@ -55,7 +55,8 @@ export function buildEpisode(
 ): BuildResult {
   const { harness } = draft;
   const body: Omit<Episode, "episodeId"> = {
-    schema: EPISODE_SCHEMA,
+    // v2 exactly when a policy guard ran (#600): an episode with no guard is v1, bytes and id as before.
+    schema: harness.policy === undefined ? EPISODE_SCHEMA : EPISODE_SCHEMA_V2,
     outcome: draft.outcome,
     simulated: draft.simulated,
     task: {

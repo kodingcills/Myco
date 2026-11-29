@@ -17,6 +17,7 @@ import {
   EPISODE_POLICY_RULE_CODES,
 } from "../../schemas/episode.ts";
 import { buildEpisode } from "../../src/episode/build.ts";
+import { readGatedPolicy } from "../../src/gate/policy-record.ts";
 import {
   ACTUATOR_IDS,
   POLICY_DECISION_CODES,
@@ -28,11 +29,22 @@ import type { ActionFacts } from "../../src/policy/engine.ts";
 import {
   MAX_POLICY_RECORD_ENTRIES,
   POLICY_LOG_SCHEMA,
+  PolicyActuatorError,
   type PolicyGuard,
+  startPolicy,
   UnrecognisedAction,
 } from "../../src/policy/guard.ts";
 import { draft, HOST } from "../episode/helpers.ts";
-import { ALL_RULES, fixture, guardFor, MARKER, oneRule } from "./helpers.ts";
+import {
+  ALL_RULES,
+  fixture,
+  guardFor,
+  MARKER,
+  oneRule,
+  POLICED_ARM_TOOLS,
+  TRIAL,
+  writeConfig,
+} from "./helpers.ts";
 
 const NONE: ActionFacts = {
   writes: [],
@@ -83,8 +95,10 @@ describe("PolicyGuard.record(): the decision log for the run record and the epis
   it("carries exactly the closed keys: no hash per entry, no rule name, nothing else", () => {
     const r = busyGuard().guard.record();
     expect(Object.keys(r).sort()).toEqual(
-      ["configSha256", "decisions", "entries", "schema", "truncated"].sort(),
+      ["configSha256", "decisions", "entries", "runId", "schema", "taskId", "truncated"].sort(),
     );
+    // #600 round 2: bound to its trial.
+    expect({ runId: r.runId, taskId: r.taskId }).toEqual(TRIAL);
     for (const e of r.entries)
       expect(Object.keys(e).sort()).toEqual(
         ["actionSeq", "actuator", "code", "decision", "policyId"].sort(),
@@ -168,24 +182,101 @@ describe("a real guard's record is one the episode accepts", () => {
   it("every shape the guard records, an unparseable config's included, validates in an episode", () => {
     const { guard, invalid } = busyGuard();
     for (const g of [guard, invalid]) {
+      // The run record's check (`runGatedTrial`) accepts it as is...
+      const read = readGatedPolicy(g, TRIAL);
+      expect(read).toEqual({ ok: true, record: g.record() });
+      // ...and the episode keeps it without the trial binding, as a myco.episode/2.
+      const { runId: _r, taskId: _t, ...log } = g.record();
       const base = draft();
       const built = buildEpisode(
         draft({
           harness: {
             ...base.harness,
             flags: { policy: true },
-            policy: g.record(),
+            policy: log,
           },
         }),
         new Map(),
         HOST,
       );
       expect(built.ok, JSON.stringify(built.ok ? [] : built.issues)).toBe(true);
-      if (built.ok) expect(built.episode.harness.policy).toEqual(g.record());
+      if (built.ok) {
+        expect(built.episode.schema).toBe("myco.episode/2");
+        expect(built.episode.harness.policy).toEqual(log);
+      }
     }
     expect(invalid.record().entries[0]).toMatchObject({
       decision: "deny",
       code: "POLICY_CONFIG_INVALID",
     });
+  });
+});
+
+describe("#600 round 2: the guard is bound to one trial and its log stays closed", () => {
+  it("startPolicy needs the trial, by closed ids only: anything else refuses the trial", () => {
+    const f = fixture();
+    const base = {
+      configPath: writeConfig(f, ALL_RULES),
+      scope: { originalDocument: f.original, documentDir: f.docDir },
+      grantedTools: POLICED_ARM_TOOLS,
+      screenSensor: () => false,
+    };
+    const home = ["/home/", "qzplant"].join("");
+    const bad: unknown[] = [
+      undefined,
+      null,
+      "run-1",
+      {},
+      { runId: "run-1" },
+      { taskId: "t-1" },
+      { runId: "", taskId: "t-1" },
+      { runId: "run-1", taskId: home },
+      { runId: "r".repeat(129), taskId: "t-1" },
+      { runId: 7, taskId: "t-1" },
+    ];
+    for (const trial of bad)
+      expect(startPolicy({ ...base, trial } as never), JSON.stringify(trial)).toEqual({
+        ok: false,
+        code: "POLICY_SCOPE_INVALID",
+      });
+    const ok = startPolicy({ ...base, trial: TRIAL });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) expect({ runId: ok.guard.runId, taskId: ok.guard.taskId }).toEqual(TRIAL);
+  });
+
+  it("the binding is the guard's own: a caller's trial object edited later changes nothing", () => {
+    const trial = { runId: "run-a", taskId: "task-a" };
+    const g = guardFor(fixture(), ALL_RULES, { trial });
+    trial.runId = "run-b";
+    expect(g.runId).toBe("run-a");
+    expect(g.record().runId).toBe("run-a");
+  });
+
+  it("decide and decideAsync refuse an actuator off ACTUATOR_IDS, by code, and log nothing", async () => {
+    const g = guardFor(fixture(), ALL_RULES);
+    const planted = [["/home/", "qzplant"].join(""), "host.qzplant.example", "", "APP-ADAPTER.ACT"];
+    for (const actuator of planted) {
+      let reduced = false;
+      const reduce = () => {
+        reduced = true;
+        return NONE;
+      };
+      expect(() => g.decide(actuator as never, reduce), actuator).toThrow(PolicyActuatorError);
+      await expect(g.decideAsync(actuator as never, reduce), actuator).rejects.toThrow(
+        PolicyActuatorError,
+      );
+      expect(reduced, "the action is never read").toBe(false);
+    }
+    try {
+      g.decide("x" as never, () => NONE);
+    } catch (e) {
+      expect((e as PolicyActuatorError).code).toBe("POLICY_ACTION_UNRECOGNISED");
+      expect((e as Error).message).toBe("POLICY_ACTION_UNRECOGNISED");
+    }
+    expect(g.log()).toEqual([]);
+    expect(g.record().entries).toEqual([]);
+    // Every closed actuator still decides.
+    for (const a of ACTUATOR_IDS) g.decide(a, () => NONE);
+    expect(g.record().entries.map((e) => e.actuator)).toEqual([...ACTUATOR_IDS]);
   });
 });

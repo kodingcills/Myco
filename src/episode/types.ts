@@ -1,6 +1,7 @@
 /**
- * TypeScript shape of `myco.episode/1` (schemas/episode.ts is the closed JSON Schema; the two
- * are kept in step by `test/episode/schema.test.ts`, which round-trips every variant).
+ * TypeScript shape of `myco.episode/1` and `myco.episode/2` (schemas/episode.ts is the closed
+ * JSON Schema; the two are kept in step by `test/episode/schema.test.ts`, which round-trips every
+ * variant). v2 is v1 plus the optional `harness.policy` (#600).
  */
 import type {
   EPISODE_COST_BASIS,
@@ -11,6 +12,7 @@ import type {
   EPISODE_POLICY_DECISIONS,
   EPISODE_POLICY_LOG_SCHEMA,
   EPISODE_SCHEMA,
+  EPISODE_SCHEMA_V2,
   EPISODE_SOURCES,
 } from "../../schemas/episode.ts";
 import type { ReasonCode } from "../gate/api.ts";
@@ -131,7 +133,7 @@ export interface EpisodeHarness {
     readonly outputTokens: number | null;
   };
   readonly fault: { readonly class: EpisodeFaultClass; readonly code: string | null } | null;
-  /** Track O (#600): the host guard's decision log; absent when no guard ran. */
+  /** Track O (#600): the host guard's decision log, `myco.episode/2` only; absent when no guard ran. */
   readonly policy?: EpisodePolicyRecord;
 }
 
@@ -182,7 +184,8 @@ export interface EpisodeTask {
 }
 
 export interface Episode {
-  readonly schema: typeof EPISODE_SCHEMA;
+  /** v1, or v2 exactly when `harness.policy` is present (the writer's rule, #600). */
+  readonly schema: typeof EPISODE_SCHEMA | typeof EPISODE_SCHEMA_V2;
   readonly episodeId: string;
   readonly outcome: EpisodeOutcome;
   readonly simulated: boolean;

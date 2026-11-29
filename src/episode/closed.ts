@@ -50,6 +50,7 @@ import {
   EPISODE_POLICY_ID_PATTERN,
   EPISODE_POLICY_LOG_SCHEMA,
   EPISODE_SCHEMA,
+  EPISODE_SCHEMA_V2,
   EPISODE_SOURCES,
 } from "../../schemas/episode.ts";
 import { malformedHash, skipsIdentityCheck } from "../export-guard/hash-like.ts";
@@ -132,7 +133,7 @@ const digest: Treatment = { kind: "closed", grammar: HEX64, exempt: true };
  * Paths are JSON paths from the episode root.
  */
 export const FIELD_TREATMENT: Readonly<Record<string, Treatment>> = {
-  "$.schema": oneOf(EPISODE_SCHEMA),
+  "$.schema": oneOf(EPISODE_SCHEMA, EPISODE_SCHEMA_V2),
   "$.episodeId": digest,
   "$.outcome": oneOf(...EPISODE_OUTCOMES),
   "$.task.id": id,
