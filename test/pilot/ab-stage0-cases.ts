@@ -853,6 +853,31 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
   const eacces = (path: string) =>
     Object.assign(new Error(`EACCES: permission denied, open '${path}'`), { code: "EACCES" });
 
+  /** Every attempt line of every arm's ledger, in order: [event, trialKey, outcome/class]. */
+  function ledgerOf(out: string): string[][] {
+    const schedule = JSON.parse(
+      readFileSync(join(stageRoot(out, 0), "schedule.json"), "utf8"),
+    ) as AbChunk[];
+    return (schedule[0] as AbChunk).armOrder.flatMap((arm) => {
+      const p = join(stageRoot(out, 0), arm, PROGRESS_FILE);
+      if (!existsSync(p)) return [];
+      return readFileSync(p, "utf8")
+        .split("\n")
+        .filter((l) => l.trim() !== "")
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+        .filter((l) => l.event === "start" || l.event === "end")
+        .map((l) =>
+          l.event === "start"
+            ? ["start", String(l.trialKey)]
+            : [
+                "end",
+                String(l.trialKey),
+                `${String(l.outcome)}/${String(l.harnessClass)}${l.recovered === true ? "/recovered" : ""}`,
+              ],
+        );
+    });
+  }
+
   /** One `runStage0` invocation; `fail` picks the PAUSE paths whose write fails with EACCES. */
   async function pauseFailRun(o: { afterDeadline: boolean; fail: "all" | "stage" | "none" }) {
     const out = join(tmp(), "ab");
@@ -895,25 +920,7 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
     } finally {
       vi.useRealTimers();
     }
-    const schedule = JSON.parse(
-      readFileSync(join(stageRoot(out, 0), "schedule.json"), "utf8"),
-    ) as AbChunk[];
-    const arms = (schedule[0] as AbChunk).armOrder;
-    /** Every attempt line of every arm's ledger, in order: [event, trialKey, outcome/class]. */
-    const ledger = arms.flatMap((arm) => {
-      const p = join(stageRoot(out, 0), arm, PROGRESS_FILE);
-      if (!existsSync(p)) return [];
-      return readFileSync(p, "utf8")
-        .split("\n")
-        .filter((l) => l.trim() !== "")
-        .map((l) => JSON.parse(l) as Record<string, unknown>)
-        .filter((l) => l.event === "start" || l.event === "end")
-        .map((l) =>
-          l.event === "start"
-            ? ["start", l.trialKey]
-            : ["end", l.trialKey, `${String(l.outcome)}/${String(l.harnessClass)}`],
-        );
-    });
+    const ledger = ledgerOf(out);
     return { r, out, vm, lines, writes, transports, ledger, stagePause, rootPause };
   }
 
@@ -951,6 +958,50 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
       transportStop: key,
     });
     expect(heartbeat(run.out).lastLog).toMatch(stopLine);
+
+    // The run header is simulated here (the stand-in planner), so `stage0` itself refuses to
+    // resume it live. The runner's resume of this directory, with a writable PAUSE: a2's open
+    // start is closed as a crash (`recovered`, never an outcome), a3 is the re-run, and its
+    // transport-error writes the PAUSE file.
+    const a = (n: number) => key.replace(/-a1$/, `-a${n}`);
+    const resumed: string[] = [];
+    const c = virtualClock(0);
+    const res = await runAbStage({
+      repoRoot: ROOT,
+      published: PUBLISHED,
+      loaded: LOADED,
+      stage: 0,
+      outRoot: run.out,
+      driver: pauseOnTransportError(
+        abFakeDriver(
+          fakeDriver({
+            beforeAgent: (ctx) => {
+              resumed.push(ctx.trialKey);
+              throw new HarnessFault("transport-error", "deploy failed");
+            },
+          }),
+        ),
+        stagePause,
+        () => {},
+      ),
+      plannerModelId: AB_DRY_RUN_PLANNER,
+      oracleSources: SOURCES,
+      maxChunks: 1,
+      sleep: c.sleep,
+      now: c.now,
+      load1m: () => 0.25,
+    });
+    expect(res.status).toBe("paused");
+    expect(resumed).toEqual([a(3)]);
+    expect(ledgerOf(run.out)).toEqual([
+      ["start", key],
+      ["end", key, "harness-fault/timeout"],
+      ["start", a(2)],
+      ["end", a(2), "harness-fault/crash/recovered"],
+      ["start", a(3)],
+      ["end", a(3), "harness-fault/transport-error"],
+    ]);
+    expect(existsSync(stagePause)).toBe(true);
   }, 120_000);
 
   it("before the deadline, EACCES on PAUSE: the write error stops the runner at once, exit 5", async () => {
