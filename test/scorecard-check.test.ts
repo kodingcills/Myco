@@ -127,9 +127,9 @@ describe("scorecard-check", () => {
       // The code-ref check fails first. A mutated c1-trial citation also un-covers the pinned
       // word `c1-trial`, so the identifier-word sweep may report it as well.
       expect(result.mismatch[0]).toMatch(line);
-      expect(result.mismatch.slice(1).every((m) => /^MISMATCH row 7: identifier words/.test(m))).toBe(
-        true,
-      );
+      expect(
+        result.mismatch.slice(1).every((m) => /^MISMATCH row 7: identifier words/.test(m)),
+      ).toBe(true);
     },
     120_000,
   );
