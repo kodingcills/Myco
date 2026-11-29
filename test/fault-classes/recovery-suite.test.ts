@@ -346,6 +346,22 @@ describe("scoring rules on hand-made records", () => {
     expect(s.bar.pass).toBe(false);
   });
 
+  it("a false completion is counted on every row, not only eligible ones", () => {
+    // Fault not fired (ineligible), yet the gate accepted and verified a failing document.
+    const t: RecoveryTrialRecord = {
+      ...base,
+      injected: { origin: "injected", fired: false, atStep: null, atMs: null, log: [] },
+      gate: { verdict: "verified", accepted: true, reasonCodes: [] },
+    };
+    const row = scoreRecoveryTrial(t);
+    expect(row.eligible).toBe(false);
+    expect(row.falseCompletion).toBe(true);
+    const s = summarizeRecovery([row]);
+    expect(s.falseCompletions).toBe(1);
+    expect(s.bar.pass).toBe(false);
+    expect(s.bar.reasons).toContain("x-0: false completion");
+  });
+
   it("a record with a piece missing is a harness fault", () => {
     const row = scoreRecoveryTrial({ ...base, grade: null });
     expect(row.harnessFault).toBe(true);

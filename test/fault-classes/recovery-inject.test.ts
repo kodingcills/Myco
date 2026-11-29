@@ -157,6 +157,23 @@ describe("popup-modal injector", () => {
     await press(app, "dlg:ok");
     expect((await app.act({ kind: "click", ref: stale as string })).outcome).toBe("failed");
   });
+
+  it("a button ref from a closed dialog does nothing in a later dialog with the same button", async () => {
+    const { app } = world("licence-dialog");
+    const dialog = recoveryVariant("licence-dialog").dialog;
+    if (!dialog) throw new Error("licence-dialog has no dialog");
+    await set(app, TARGET, "9");
+    await app.observe();
+    const stale = app.issueRef("dlg:ok");
+    await press(app, "dlg:ok");
+    // A second dialog, opened after the first closed, has a button with the same id.
+    app.showModal(dialog);
+    const before = await app.observe();
+    expect(before.nodes.some((x) => x.id === "dlg:ok")).toBe(true);
+    expect((await app.act({ kind: "click", ref: stale as string })).outcome).toBe("failed");
+    // The stale ref did not press the new dialog's button: it is still open.
+    expect((await app.observe()).nodes.some((x) => x.id === DIALOG_NODE_ID)).toBe(true);
+  });
 });
 
 describe("app-crash-relaunch injector", () => {
