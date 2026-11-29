@@ -26,7 +26,7 @@ import type { Writable } from "node:stream";
 import { isSafeId } from "../../gate/api.ts";
 import { ProofExportError } from "../../proof/bundle.ts";
 import { guardWithHost, readIdentityLines } from "../../proof/identity.ts";
-import { assertOutOutside, fileRoots, refuseSymlinkOut, resolveOut } from "../../proof/safe-out.ts";
+import { assertOutOutside, fileRoots, resolveOut } from "../../proof/safe-out.ts";
 import { directoryFrameSource, isAbsent, readRegular } from "../frames.ts";
 import { MOCK_BAND } from "../run-trust.ts";
 import { hostNeedles } from "../sanitize-frame.ts";
@@ -125,10 +125,9 @@ function writeExclusive(path: string, bytes: Buffer): boolean {
  */
 function checkOut(out: string, roots: readonly string[]): string | null {
   try {
+    // Resolves `out` to one target, refuses a symlink there, and refuses a target inside any root.
     assertOutOutside(out, roots);
-    const target = resolveOut(out);
-    refuseSymlinkOut(target, "PROOF_OUT");
-    return target;
+    return resolveOut(out);
   } catch (error) {
     if (error instanceof ProofExportError) return null;
     throw error;

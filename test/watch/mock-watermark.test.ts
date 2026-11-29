@@ -7,15 +7,22 @@ import { beforeAll, describe, expect, expectTypeOf, it } from "vitest";
 import { compileIdentity, SHAPES_ONLY } from "../../src/proof/identity.ts";
 import {
   BAND_H,
+  BAND_SCALE,
   type BandFields,
   bandLines,
   displayId,
   drawBand,
+  INK,
   MOCK_LINE_3,
   MOCK_RED,
+  MUTED_INK,
+  REFUTED_INK,
   RESERVED,
+  UNCERTAIN_INK,
+  VERIFIED_INK,
   watermarkMask,
 } from "../../src/watch/clip/band.ts";
+import { glyphsFor } from "../../src/watch/clip/font.ts";
 import {
   exportMockPreview,
   type MockPreview,
@@ -31,6 +38,32 @@ function referenceBand(width: number, contentH: number, fields: BandFields): Buf
   const px = new Uint8Array(width * (contentH + BAND_H));
   drawBand(px, width, contentH, fields);
   return Buffer.from(px.subarray(width * contentH));
+}
+
+/** Pixels `text` sets in the band font at the band's scale, counted from the glyphs alone. */
+function inkOf(text: string): number {
+  const glyphs = glyphsFor(text);
+  if (glyphs === null) throw new Error(`outside the font: ${text}`);
+  return glyphs.reduce((n, g) => n + g.filter(Boolean).length, 0) * BAND_SCALE * BAND_SCALE;
+}
+
+/**
+ * Independent of `drawBand`: the band holds exactly the ink of its three lines, in their
+ * colours (white line 1, the verdict's colour or muted line 2, MOCK red line 3).
+ */
+function expectBandInk(band: Uint8Array, width: number, fields: BandFields, label: string): void {
+  const count = (index: number) => band.reduce((n, v) => n + (v === index ? 1 : 0), 0);
+  const [l1, l2, l3] = bandLines(fields, width);
+  expect(count(MOCK_RED), `${label}: MOCK line ink`).toBe(inkOf(l3));
+  expect(count(INK), `${label}: line 1 ink`).toBe(inkOf(l1));
+  const ink =
+    fields.decision === null
+      ? MUTED_INK
+      : { verified: VERIFIED_INK, refuted: REFUTED_INK, uncertain: UNCERTAIN_INK }[
+          fields.decision.verdict
+        ];
+  expect(count(ink), `${label}: line 2 ink`).toBe(inkOf(l2));
+  expect(l3).toBe("GATE MYCO.GATE/V1  MOCK · NOT EVIDENCE");
 }
 
 /**
@@ -70,6 +103,7 @@ function checkDemoPreview(run: DemoRunClip, expected: (f: number) => JoinedDecis
       ),
       `${run.runId}: band of frame ${i}`,
     ).toBe(true);
+    expectBandInk(frame.pixels.subarray(width * contentH), width, fields, `${run.runId} ${i}`);
     expect(bandLines(fields, width)[2]).toBe(MOCK_LINE_3);
     if (i < total) {
       // The demo's own content is drawn (rasterized from its SVG), not a blank frame: many
