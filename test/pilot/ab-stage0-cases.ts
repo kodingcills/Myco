@@ -850,8 +850,54 @@ describe("stop rules", () => {
  */
 describe("#825: a failed PAUSE write never lets a further attempt start", () => {
   const TRIAL_TIMEOUT_MS = ON.pacing.trialTimeoutS * 1000;
-  const eacces = (path: string) =>
-    Object.assign(new Error(`EACCES: permission denied, open '${path}'`), { code: "EACCES" });
+  const errno = (code: string, what: string, path: string) =>
+    Object.assign(new Error(`${code}: ${what}, open '${path}'`), { code });
+  const eacces = (path: string) => errno("EACCES", "permission denied", path);
+  /** A genuine ENOENT from the real `wx` writer: the PAUSE file's directory is gone. */
+  const realEnoent = (path: string): unknown => {
+    try {
+      writeFileSync(join(path, "gone", PAUSE_FILE), "", { flag: "wx" });
+    } catch (e) {
+      return e;
+    }
+    throw new Error(`expected ENOENT under ${path}`);
+  };
+  /**
+   * D1 (round 1): the latch holds for ANY failed write but EEXIST, not just EACCES. A full disk
+   * and a read-only remount are the likelier causes in a real run; a writer error may carry no
+   * code at all (reported as UNKNOWN). Each one, before and after the deadline, must latch.
+   */
+  const OTHER_WRITE_FAILURES: readonly {
+    readonly name: string;
+    readonly code: string;
+    readonly error: (path: string) => unknown;
+  }[] = [
+    {
+      name: "ENOSPC (a full disk)",
+      code: "ENOSPC",
+      error: (p) => errno("ENOSPC", "no space left on device", p),
+    },
+    {
+      name: "EROFS (a read-only remount)",
+      code: "EROFS",
+      error: (p) => errno("EROFS", "read-only file system", p),
+    },
+    {
+      name: "an error with no code",
+      code: "UNKNOWN",
+      error: (p) => new Error(`the write failed: ${p}`),
+    },
+    { name: "a genuine ENOENT from the real writer", code: "ENOENT", error: realEnoent },
+  ];
+  /** What `fn` threw (it must throw). */
+  const thrownBy = (fn: () => unknown): unknown => {
+    try {
+      fn();
+    } catch (e) {
+      return e;
+    }
+    throw new Error("expected a throw");
+  };
 
   /** Every attempt line of every arm's ledger, in order: [event, trialKey, outcome/class]. */
   function ledgerOf(out: string): string[][] {
@@ -878,8 +924,16 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
     });
   }
 
-  /** One `runStage0` invocation; `fail` picks the PAUSE paths whose write fails with EACCES. */
-  async function pauseFailRun(o: { afterDeadline: boolean; fail: "all" | "stage" | "none" }) {
+  /**
+   * One `runStage0` invocation; `fail` picks the PAUSE paths whose write fails, with `error`'s
+   * error (EACCES by default).
+   */
+  async function pauseFailRun(o: {
+    afterDeadline: boolean;
+    fail: "all" | "stage" | "none";
+    error?: (path: string) => unknown;
+  }) {
+    const failWith = o.error ?? eacces;
     const out = join(tmp(), "ab");
     const stagePause = join(stageRoot(out, 0), PAUSE_FILE);
     const rootPause = join(out, PAUSE_FILE);
@@ -893,7 +947,7 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
     const writes: string[] = [];
     const writePause = (path: string, body: string) => {
       writes.push(path);
-      if (o.fail === "all" || (o.fail === "stage" && path === stagePause)) throw eacces(path);
+      if (o.fail === "all" || (o.fail === "stage" && path === stagePause)) throw failWith(path);
       writeFileSync(path, body, { flag: "wx" });
     };
     const transports: string[] = [];
@@ -1023,6 +1077,38 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
     expect(heartbeat(run.out)).toMatchObject({ exitCode: 5, runnerExitCode: null });
   }, 120_000);
 
+  for (const w of OTHER_WRITE_FAILURES)
+    it(`after the deadline, ${w.name} on PAUSE: latched like EACCES, one attempt touches the VM, nothing further starts`, async () => {
+      const run = await pauseFailRun({ afterDeadline: true, fail: "all", error: w.error });
+      const { r, vm, lines, writes, transports, ledger, stagePause, rootPause } = run;
+      expect(r.exitCode).toBe(EXIT.subscriptionStop);
+      expect(r.result).toBeNull();
+      expect(r.transportStop).toMatch(/^ab-s0-(on|off)-.*-a1$/);
+      const key = r.transportStop as string;
+      const a2 = key.replace(/-a1$/, "-a2");
+      // a2's transport() threw the latched error: the inner driver never saw it.
+      expect(vm.built).toBe(1);
+      expect(vm.events).toEqual(["reset", "deploy"]);
+      expect(transports).toEqual([key, a2]);
+      expect(ledger).toEqual([
+        ["start", key],
+        ["end", key, "harness-fault/timeout"],
+        ["start", a2],
+      ]);
+      expect(writes).toEqual([stagePause, rootPause]);
+      expect(existsSync(stagePause)).toBe(false);
+      expect(existsSync(rootPause)).toBe(false);
+      const stopLine = new RegExp(
+        `^STOP transport-error: ${key}; could NOT write .*stage0/PAUSE \\(${w.code}\\); exit 5$`,
+      );
+      expect(lines.at(-1)).toMatch(stopLine);
+      expect(heartbeat(run.out)).toMatchObject({
+        exitCode: EXIT.subscriptionStop,
+        runnerExitCode: null,
+        transportStop: key,
+      });
+    }, 120_000);
+
   it("control, after the deadline with a writable PAUSE: one attempt, a transport-error fault, PAUSE written, exit 5", async () => {
     const run = await pauseFailRun({ afterDeadline: true, fail: "none" });
     const { r, vm, lines, writes, transports, ledger, stagePause, rootPause } = run;
@@ -1077,45 +1163,46 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
     expectUntouched(vm2, auth2, again.ci, ran);
   }, 120_000);
 
-  it("the latch alone: after a failed write, every later transport() throws that error and never reaches the inner driver", async () => {
-    let built = 0;
-    const inner: PilotDriver = {
-      simulated: true,
-      transport: () => {
-        built++;
-        return {
-          runAgent: async () => {
-            throw new HarnessFault("transport-error", "deploy failed");
-          },
-          captureAfterStop: async () => ({}),
-          report: () => ({ claim: "no-claim", usage: null }),
-        };
-      },
-    };
-    // A temporary path, so even a wrapper that ignored the writer would write nothing in the repo.
-    const pause = join(tmp(), PAUSE_FILE);
-    const err = eacces(pause);
-    const stops: [string, string | null, string | null][] = [];
-    const wrapped = pauseOnTransportError(inner, pause, (k, e, h) => stops.push([k, e, h]), {
-      writePause: () => {
-        throw err;
-      },
+  for (const w of [{ name: "EACCES", code: "EACCES", error: eacces }, ...OTHER_WRITE_FAILURES])
+    it(`the latch alone, ${w.name}: after the failed write, every later transport() throws that error and never reaches the inner driver`, async () => {
+      let built = 0;
+      const inner: PilotDriver = {
+        simulated: true,
+        transport: () => {
+          built++;
+          return {
+            runAgent: async () => {
+              throw new HarnessFault("transport-error", "deploy failed");
+            },
+            captureAfterStop: async () => ({}),
+            report: () => ({ claim: "no-claim", usage: null }),
+          };
+        },
+      };
+      // A temporary path, so even a wrapper that ignored the writer would write nothing in the repo.
+      const pause = join(tmp(), PAUSE_FILE);
+      const err = w.error(pause);
+      const stops: [string, string | null, string | null][] = [];
+      const wrapped = pauseOnTransportError(inner, pause, (k, e, h) => stops.push([k, e, h]), {
+        writePause: () => {
+          throw err;
+        },
+      });
+      const ctx = (k: string) => ({
+        task: PUBLISHED[0] as never,
+        runId: k,
+        trialKey: k,
+        trialDir: tmp(),
+        signal: new AbortController().signal,
+      });
+      await expect(wrapped.transport(ctx("k-a1")).runAgent({} as never, null)).rejects.toBe(err);
+      expect(built).toBe(1);
+      for (const k of ["k-a2", "k-a3", "other-a1"])
+        expect(thrownBy(() => wrapped.transport(ctx(k)))).toBe(err);
+      expect(built).toBe(1);
+      expect(stops).toEqual([["k-a1", w.code, null]]);
+      expect(existsSync(pause)).toBe(false);
     });
-    const ctx = (k: string) => ({
-      task: PUBLISHED[0] as never,
-      runId: k,
-      trialKey: k,
-      trialDir: tmp(),
-      signal: new AbortController().signal,
-    });
-    await expect(wrapped.transport(ctx("k-a1")).runAgent({} as never, null)).rejects.toBe(err);
-    expect(built).toBe(1);
-    for (const k of ["k-a2", "k-a3", "other-a1"])
-      expect(() => wrapped.transport(ctx(k))).toThrow(err);
-    expect(built).toBe(1);
-    expect(stops).toEqual([["k-a1", "EACCES", null]]);
-    expect(existsSync(pause)).toBe(false);
-  });
 
   it("no latch without a failed write: a written (or existing) PAUSE leaves transport() working", async () => {
     let built = 0;
