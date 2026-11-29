@@ -1249,8 +1249,15 @@ describe("N4: the pack keeps the row it wrote, not the caller's object", () => {
  * Write a raw tree object (git computes its real id) that holds exactly one entry at `path`:
  * `mode` and `id` for the last part, one subtree per directory above it. Built as bytes, so
  * no work tree or index is touched (a case-insensitive file system cannot fold the name).
+ * `parentMode` is the mode of the entry for the directory right above the last part.
  */
-function treeAt(root: string, path: string, mode: string, id: string): string {
+function treeAt(
+  root: string,
+  path: string,
+  mode: string,
+  id: string,
+  parentMode = "40000",
+): string {
   const parts = path.split("/");
   let entry = { mode, name: parts[parts.length - 1] as string, id };
   for (let i = parts.length - 1; i >= 0; i--) {
@@ -1266,7 +1273,8 @@ function treeAt(root: string, path: string, mode: string, id: string): string {
     if (r.status !== 0) throw new Error(`hash-object tree: ${r.stderr}`);
     const tree = r.stdout.toString("latin1").trim();
     if (i === 0) return tree;
-    entry = { mode: "40000", name: parts[i - 1] as string, id: tree };
+    const dirMode = i === parts.length - 1 ? parentMode : "40000";
+    entry = { mode: dirMode, name: parts[i - 1] as string, id: tree };
   }
   throw new Error("unreachable");
 }
@@ -1388,6 +1396,21 @@ describe("#826 S1: the parser properties of the frozen-commit check are held by 
     // Control: the executable regular-file mode is accepted.
     const exec = onMain(repo.root, treeAt(repo.root, J_V1_PREREG_PATH, "100755", frozenBlob()));
     expect(verifyJV1FrozenCommit(repo.root, exec).ok).toBe(true);
+  });
+
+  it("X14 (directories): a gitlink (160000) naming a genuine tree that holds prereg.json is not walked as a directory", () => {
+    const c = onMain(
+      repo.root,
+      treeAt(repo.root, J_V1_PREREG_PATH, "100644", frozenBlob(), "160000"),
+    );
+    const parentDir = J_V1_PREREG_PATH.split("/").slice(0, -1).join("/");
+    expect(git(repo.root, "ls-tree", "-r", c)).toContain(`160000 commit`);
+    expect(git(repo.root, "ls-tree", "-r", c)).toContain(parentDir);
+    expect(readVerifiedFileAtCommit(repo.root, c, J_V1_PREREG_PATH)).toEqual({ kind: "absent" });
+    expect(verifyJV1FrozenCommit(repo.root, c)).toEqual({
+      ok: false,
+      code: "FROZEN_COMMIT_NO_PREREG",
+    });
   });
 });
 
