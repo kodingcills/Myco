@@ -26,9 +26,11 @@ import {
   pbPreregDraftProblems,
 } from "../../src/state/pb-prereg.ts";
 
+// biome-ignore lint/suspicious/noExplicitAny: tests mutate the parsed draft loosely
+type Loose = Record<string, any>;
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const draft = loadPbPreregDraft(ROOT);
-const clone = () => structuredClone(draft) as Record<string, any>;
+const clone = () => structuredClone(draft) as Loose;
 
 describe("the committed pb-v1 draft", () => {
   it("is well-formed", () => {
@@ -50,7 +52,7 @@ describe("the committed pb-v1 draft", () => {
   });
 
   it("inherits i-v2's task set by hash and lists no task id", () => {
-    const ts = draft.taskSet as Record<string, any>;
+    const ts = draft.taskSet as Loose;
     expect(ts.inherits.prereg).toBe(I_V2_PREREG);
     expect(ts.inherits.taskIdsSha256).toBe(
       "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79",
@@ -79,7 +81,7 @@ describe("the committed pb-v1 draft", () => {
 });
 
 describe("pbPreregDraftProblems refuses each broken draft (bite checks)", () => {
-  const cases: [string, (d: Record<string, any>) => void, string][] = [
+  const cases: [string, (d: Loose) => void, string][] = [
     [
       "a tree added to pixels",
       (d) => d.arms.tools.pixels.push("mcp__myco-state__state_ui_tree"),
@@ -259,7 +261,7 @@ describe("pbFreezeBlockers on a fixture repo (fails closed)", () => {
     d.wallClockBudgetS = 1800;
     return d;
   };
-  const hash = (draft.taskSet as Record<string, any>).inherits.taskIdsSha256;
+  const hash = (draft.taskSet as Loose).inherits.taskIdsSha256;
   const filtering = new Set([STATE_SERVER_NAME]);
 
   it("clears only when every piece exists", () => {
