@@ -204,6 +204,9 @@ export const CONFUSABLE_FAULT_PHRASES: readonly (readonly [string, string, strin
     "usage-limit",
   ],
   ["ZWSP and Cyrillic i in Opus limit", `Op${ch(0x200b)}us l${ch(0x0456)}mit`, "usage-limit"],
+  // NFKC turns the small em dash into U+2014, which the hyphen fold then turns into "-": the
+  // letter fold must run before the spacing fold.
+  ["small em dash U+FE58 in 5-hour", `5${ch(0xfe58)}hour limit`, "usage-limit"],
 ];
 
 /**

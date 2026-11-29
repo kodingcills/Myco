@@ -201,7 +201,13 @@ start hitting limits, raise `--delay-s`. Override per invocation with `--concurr
 - **Folding before any text match (#606 S2, #607 round 2):** every vocabulary (auth, billing,
   usage limit, transient limit) is matched on folded text (`vocabularyForms`), on every path:
   stderr, plain stdout, error results, structured limits and the clean-result exception
-  below. Hyphen variants U+2010-U+2015 become "-"; Unicode format characters (zero-width
+  below. First the letters (#648): Unicode NFKC (fullwidth "ｕｓａｇｅ ｌｉｍｉｔ", ligatures,
+  the fullwidth "／" of "/login") and a small map of look-alike letters (Cyrillic, Greek,
+  Armenian, dotless ı) to their Latin letter, so "You've hit your lіmit" with a Cyrillic і or
+  "Crеdit balance is too low" with a Cyrillic е is classified as its ASCII spelling. The claim
+  line is not letter-folded: a look-alike or fullwidth "DONE" is no claim, so the wording
+  above still stops a claimless result. Then
+  hyphen variants U+2010-U+2015 become "-"; Unicode format characters (zero-width
   space U+200B-U+200D, word joiner U+2060, U+FEFF, U+180E) are tried both removed and as a
   space; then every whitespace run (no-break space U+00A0, U+2000-U+200A, U+202F, U+3000,
   tabs, newlines, repeated spaces) becomes one space. So "Credit balance is too low" with
@@ -223,7 +229,8 @@ start hitting limits, raise `--delay-s`. Override per invocation with `--concurr
   name is `error-result`: a harness fault, never an agent outcome. The text vocabulary is
   applied **only** to runs that did not complete normally (no result event: stdout and stderr
   both; an error result: its text, `errors[]` and stderr; a non-zero or null exit; a
-  structured error), never to a clean result: fc-v1's fixtures hold values such as qty 401,
+  structured error; and, since #657, a `success` result that reports a non-empty `errors`
+  field, which the CLI only puts on error subtypes), never to a clean result: fc-v1's fixtures hold values such as qty 401,
   403 and 429, so a clean result with no `DONE`/`NOT DONE` line is the agent's "no claim",
   decided and never re-run. One narrow, fail-closed exception (PR #598 round 3): a clean
   result with no claim line whose text **or stderr** matches the usage-limit vocabulary (no
