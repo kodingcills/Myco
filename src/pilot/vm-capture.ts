@@ -35,8 +35,10 @@ import { resolveRunLiveToken } from "../integration/run-live-token.ts";
 import type { CaptureInput } from "../integrity/vault.ts";
 import { AgentClient, SshTunnel } from "../win/agent-client.ts";
 import { type ClaudeDriverOptions, claudeDriver, type SpawnFn } from "./claude-transport.ts";
+import { checkTrialSnapshot } from "./config.ts";
 import { HCU_GUEST_COMMAND } from "./hcu-actuator.ts";
 import { HCU_PROBE_TIMEOUT_MS, type HcuSpawn, openHcuSession, probeHcuDesktop } from "./hcu-ssh.ts";
+import { NO_TRANSPORT_PHASES, type TransportPhases } from "./phase-timing.ts";
 import {
   type AgentReport,
   type AttemptContext,
@@ -61,8 +63,11 @@ export interface GuestChannel {
 export type BootClass = "cold" | "fast";
 
 export interface VmBackend {
-  /** Cold-reset the trial VM; resolves with the boot class the reset printed (null: none). */
-  reset(): Promise<{ readonly bootClass: BootClass | null }>;
+  /**
+   * Cold-reset the trial VM onto `snapshot`, the plan's `trialSnapshot`, named explicitly
+   * (#770: never the script's default); resolves with the boot class the reset printed.
+   */
+  reset(snapshot: string): Promise<{ readonly bootClass: BootClass | null }>;
   /**
    * Deploy the in-guest agent into the freshly reset guest (TIF-274, #691): the trial snapshot
    * holds no agent, so every reset wipes it. The real backend runs the M1 sweep's verified
@@ -134,6 +139,8 @@ export function taskFixtureBytes(repoRoot: string, task: BenchmarkTask): Buffer 
 export interface VmStepOptions {
   readonly backend: VmBackend;
   readonly repoRoot: string;
+  /** The plan's `trialSnapshot` (#770), passed to every reset as an explicit argument. */
+  readonly trialSnapshot: string;
   readonly guestRoot?: string;
   readonly now?: () => number;
   /** The harness log (the run's log). Lines are codes, prefixed with the trial key. */
@@ -161,6 +168,13 @@ export class VmTrialStep {
   private bootClass: BootClass | null = null;
   private seededSha256: string | null = null;
   private readonly paths: { readonly dir: string; readonly persisted: string };
+  /** #751, measurement only: each pre-agent phase's duration, set once the phase completed. */
+  private readonly timing: {
+    resetMs: number | null;
+    deployMs: number | null;
+    openMs: number | null;
+    seedMs: number | null;
+  } = { resetMs: null, deployMs: null, openMs: null, seedMs: null };
 
   constructor(
     private readonly opts: VmStepOptions,
@@ -173,15 +187,30 @@ export class VmTrialStep {
     return this.bootClass;
   }
 
+  /** #751: the pre-agent phases measured so far (null: not reached or not completed). */
+  get phases(): Pick<TransportPhases, "resetMs" | "deployMs" | "openMs" | "seedMs"> {
+    return { ...this.timing };
+  }
+
   async prepare(): Promise<void> {
     // A harness bug (a missing or altered fixture) is not a fault to retry: it throws plainly.
     const doc = taskFixtureBytes(this.opts.repoRoot, this.ctx.task);
+    const now = this.opts.now ?? Date.now;
+    let at = now();
+    /** Close the phase that started at `at`: its duration, and the next phase starts now. */
+    const lap = (): number => {
+      const t = now();
+      const ms = t - at;
+      at = t;
+      return ms;
+    };
     try {
-      this.bootClass = (await this.opts.backend.reset()).bootClass;
+      this.bootClass = (await this.opts.backend.reset(this.opts.trialSnapshot)).bootClass;
     } catch (error) {
       if (error instanceof HarnessFault) throw error;
       throw new HarnessFault("spawn-failed", VM_FAULT.reset);
     }
+    this.timing.resetMs = lap();
     if (this.ctx.signal.aborted) throw new HarnessFault("timeout", VM_FAULT.timeout);
     // The reset wiped the in-guest agent (the trial snapshot holds none; TIF-274, #691), so it
     // is deployed again before the channel opens, on every attempt. A failed deploy is a fault
@@ -192,12 +221,14 @@ export class VmTrialStep {
     } catch {
       throw new HarnessFault("transport-error", VM_FAULT.deploy);
     }
+    this.timing.deployMs = lap();
     if (this.ctx.signal.aborted) throw new HarnessFault("timeout", VM_FAULT.deployTimeout);
     try {
       this.channel = await this.opts.backend.open();
     } catch {
       throw new HarnessFault("transport-error", VM_FAULT.open);
     }
+    this.timing.openMs = lap();
     let back: Buffer;
     try {
       const written = await this.channel.writeFile(this.paths.persisted, doc);
@@ -244,6 +275,8 @@ export class VmTrialStep {
       await this.close();
       throw new HarnessFault("transport-error", VM_FAULT.hcu);
     }
+    // #751 `seedMs`: the seed write and read-back, Calc open and the HCU check, until the agent.
+    this.timing.seedMs = lap();
   }
 
   /** The host's copy of the persisted document, read from the guest; never the agent's. */
@@ -329,6 +362,9 @@ export function liveVmDriver(
           const r = t.report();
           const boot = step.resetBootClass;
           return boot === null ? r : { ...r, resetBootClass: boot };
+        },
+        phases(): TransportPhases {
+          return { ...(t.phases?.() ?? NO_TRANSPORT_PHASES), ...step.phases };
         },
       };
     },
@@ -512,6 +548,66 @@ export function realHcuProbe(
   });
 }
 
+/**
+ * The reset's `bash` argv (#770): the script and the plan's snapshot as its one explicit
+ * argument, so neither the script's default nor `MYCO_TRIAL_SNAPSHOT` picks the base.
+ */
+export function resetTrialVmArgs(repoRoot: string, snapshot: string): string[] {
+  return [join(repoRoot, "scripts", "reset-trial-vm.sh"), checkTrialSnapshot(snapshot)];
+}
+
+/**
+ * The real backend's reset: `bash reset-trial-vm.sh <snapshot>` (`resetTrialVmArgs`), the
+ * script's stderr echoed and parsed for the boot class. Exported so a test drives it through
+ * a fake `spawn`.
+ */
+export function runReset(o: {
+  readonly repoRoot: string;
+  readonly snapshot: string;
+  readonly spawn: SpawnFn;
+  /** Inherit FD 9 (the `scripts/vm-session.sh` lock) into the reset, so it accepts the lock. */
+  readonly inheritLockFd: boolean;
+  readonly env: NodeJS.ProcessEnv;
+}): Promise<{ readonly bootClass: BootClass | null }> {
+  return new Promise((resolve, reject) => {
+    // stdio[9] = 9 passes the session's lock descriptor through; nothing else is inherited.
+    const stdio = o.inheritLockFd
+      ? ([
+          "ignore",
+          "inherit",
+          "pipe",
+          "ignore",
+          "ignore",
+          "ignore",
+          "ignore",
+          "ignore",
+          "ignore",
+          9,
+        ] as const)
+      : (["ignore", "inherit", "pipe"] as const);
+    let child: ChildProcess;
+    try {
+      child = o.spawn("bash", resetTrialVmArgs(o.repoRoot, o.snapshot), {
+        stdio: [...stdio],
+        env: o.env,
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let stderr = "";
+    child.stderr?.on("data", (d: Buffer) => {
+      stderr += d.toString("utf8");
+      process.stderr.write(d);
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) reject(new Error(`reset-trial-vm.sh exited ${String(code)}`));
+      else resolve({ bootClass: parseBootClass(stderr) });
+    });
+  });
+}
+
 export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
   // A test must never reach the VM (brief: fakes only). Refused, not skipped.
   if (process.env.VITEST !== undefined)
@@ -528,45 +624,14 @@ export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
         ...(opts.deployTimeoutMs === undefined ? {} : { timeoutMs: opts.deployTimeoutMs }),
       });
     },
-    reset() {
-      return new Promise((resolve, reject) => {
-        // stdio[9] = 9 passes the session's lock descriptor through; nothing else is inherited.
-        const stdio = opts.inheritLockFd
-          ? ([
-              "ignore",
-              "inherit",
-              "pipe",
-              "ignore",
-              "ignore",
-              "ignore",
-              "ignore",
-              "ignore",
-              "ignore",
-              9,
-            ] as const)
-          : (["ignore", "inherit", "pipe"] as const);
-        let child: ChildProcess;
-        try {
-          child = spawn("bash", [join(opts.repoRoot, "scripts", "reset-trial-vm.sh")], {
-            stdio: [...stdio],
-            env: process.env,
-          });
-        } catch (error) {
-          reject(error);
-          return;
-        }
-        let stderr = "";
-        child.stderr?.on("data", (d: Buffer) => {
-          stderr += d.toString("utf8");
-          process.stderr.write(d);
-        });
-        child.on("error", reject);
-        child.on("close", (code) => {
-          if (code !== 0) reject(new Error(`reset-trial-vm.sh exited ${String(code)}`));
-          else resolve({ bootClass: parseBootClass(stderr) });
-        });
-      });
-    },
+    reset: (snapshot) =>
+      runReset({
+        repoRoot: opts.repoRoot,
+        snapshot,
+        spawn,
+        inheritLockFd: opts.inheritLockFd,
+        env: process.env,
+      }),
     probeHcu: (log) => realHcuProbe(spawn, homedir(), log),
     async open() {
       // The file the deploy just wrote (`agentTokenFile`), read at the point of use.
