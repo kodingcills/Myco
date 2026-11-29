@@ -1159,7 +1159,7 @@ describe("#918: the policy-record checker in every read order (#809 round-3 verd
     expect(lengthReads).toBe(1);
   });
 
-  it("scope 5, claim :165 (X1-X5, X7): the checks, the consistency rule and the stored copy use the locals only: no field is read by get, each is read once through its descriptor", async () => {
+  it("scope 5, claim :165 (X1-X5, X7): the checks, the consistency rule and the stored copy use the locals only: no field is read by get, and each value is taken once, through its descriptor", async () => {
     const gets: string[] = [];
     const descriptorReads: Record<string, number> = {};
     const counting = <T extends object>(name: string, target: T): T =>
