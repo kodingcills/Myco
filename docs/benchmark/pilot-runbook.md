@@ -552,6 +552,82 @@ harness failures in a row stop it with exit 6. Either way the run is resumable o
 is fixed (re-run the same command). The subscription's usage limit stops it with exit 7; that
 goes to the lead before any resume.
 
+### Stage 0: the one command
+
+For the local VM owner, once the R1 pilot has finished (#676). `stage0` runs Stage 0 as one
+gated, resumable command. It wraps `launch --stage 0` (`launchAbLive`) without changing it,
+so every precondition above still applies, and it adds the gates and stop rules below. Code:
+`src/pilot/ab-stage0.ts`. Tests: `test/pilot/ab-stage0.test.ts`.
+
+```bash
+sha=$(npx tsx scripts/m2-corrections-ab-run.ts plan --stage 0 | jq -r .planSha256)
+
+# The first invocation: --start-new, on an empty or missing directory.
+scripts/vm-session.sh -- node --import tsx scripts/m2-corrections-ab-run.ts stage0 \
+  --out runs/ab --start-new --launch-real-trials --plan-sha256 "$sha" \
+  --plumbing-dir <passing plumbing-check directory for this plan hash>
+
+# Every later invocation: the same command WITHOUT --start-new (it resumes runs/ab).
+scripts/vm-session.sh -- node --import tsx scripts/m2-corrections-ab-run.ts stage0 \
+  --out runs/ab --launch-real-trials --plan-sha256 "$sha" --plumbing-dir <same directory>
+```
+
+**Never from 0.** `--start-new` is accepted only when `--out` is empty or missing. Once a run
+exists, `--start-new` is refused (`STAGE0_START_NEW_NOT_EMPTY`) and the command without it
+resumes the run. Without `--start-new`, a directory that holds no live Stage 0 run header
+(`runs/ab/stage0/ab-run.json`, `simulated: false`) is refused (`STAGE0_NO_RUN`,
+`STAGE0_NOT_LIVE_RUN`): a simulated directory is never resumed live. The command never writes
+or rewrites a ledger; the runner only appends to it. If a first invocation stopped before the
+run header was written, the directory is neither empty nor a run, so both forms are refused:
+look at what is in it, and start again in a new directory.
+
+**The gate.** These are checked in this order, before any VM, guest channel or trial `claude`
+is touched. Each failure refuses (exit 3) and names its code.
+
+1. The directory rule above.
+2. No PAUSE file: `runs/ab/PAUSE`, `runs/ab/stage0/PAUSE`, `runs/ab/stage0/on/PAUSE` or
+   `runs/ab/stage0/off/PAUSE` (`STAGE0_PAUSED`). No unacknowledged integrity incident under
+   `runs/ab/stage0/incidents/` (`STAGE0_UNACKNOWLEDGED_INCIDENT`; see the incident sections
+   below).
+3. Every `launch --stage 0` precondition, unchanged: items 1-6 above, the VM session lock,
+   concurrency 1, and #756's passing plumbing check for this stage's plan hash and trial base.
+   (No A/B plumbing mode exists yet, so this item refuses every live A/B until one does.)
+4. Only when 1-3 pass: the launch commit. The tracked files must match HEAD
+   (`STAGE0_TREE_DIRTY`), and `scripts/ci-required-green.ts` must report every required check
+   of HEAD's push-to-main CI run green (`STAGE0_CI_NOT_GREEN`, `STAGE0_CI_LOOKUP_FAILED`; see
+   "Launch gate" above). The attribution guard is a pull-request check and has no push-to-main
+   run, so it is not part of this lookup.
+5. Only when 1-3 pass: `claude auth status` (#604 F1), run with the agent's allowlisted
+   environment and a 30 s timeout. Its output is never read or printed. It refuses with a
+   code only: `AUTH_PREFLIGHT_NOT_LOGGED_IN` (a non-zero exit or a signal),
+   `AUTH_PREFLIGHT_TIMEOUT` (killed after 30 s) or `AUTH_PREFLIGHT_SPAWN_FAILED`. Log in to the
+   subscription (`claude login`) and re-run.
+
+**Stop rules.**
+
+- The first `transport-error` fault (a failed deploy, guest channel, seed or read-back, or
+  unparseable CLI output) writes `runs/ab/stage0/PAUSE` before the runner sees the fault. The
+  runner records that attempt as a harness fault, never as an outcome, and re-runs nothing.
+  The command prints `STOP transport-error: <trialKey>` and exits 5. Find the cause, remove
+  the PAUSE file, then re-run the same command (without `--start-new`).
+- An `auth`, `billing` or `api-key` fault stops the run at once: exit 5. Fix the cause, then
+  re-run.
+- The subscription's usage limit pauses the run: exit 7. Take it to the lead; do not resume
+  until the lead decides.
+- A gate miss or a reset that is not a recorded cold boot halts the run, as before: exit 4,
+  then the incident procedure below.
+- The per-invocation chunk budget pauses the run: exit 4. Re-run the same command.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Stage 0 complete. |
+| 2 | Usage (for example `--stage` passed to `stage0`). |
+| 3 | Refused: a gate above failed; nothing was started. |
+| 4 | Paused (chunk budget, PAUSE file, rate limits), incomplete, or halted (gate miss, non-cold boot). |
+| 5 | Fail-closed stop: the first transport-error (PAUSE file written), auth, billing or API key. |
+| 6 | Two identical harness failures in a row. |
+| 7 | The subscription's usage limit: take it to the lead. |
+
 ### Pause and resume
 
 - `touch runs/ab/PAUSE` (the whole A/B) or `touch runs/ab/stage<N>/PAUSE` (one stage) stops new
