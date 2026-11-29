@@ -70,8 +70,10 @@ npx tsx scripts/proof.ts report bundle.json --out report.html [verify flags]
 `export-pilot` (`src/proof/safe-out.ts`). Every path, `--out` and each input, is resolved the
 way the kernel resolves it: one component at a time, each symlink followed when it is reached,
 so a `..` goes up from a symlinked directory's real target, never from the link's own directory.
-`--out` is resolved once, and the check, the temporary file and the rename all use that one
-target. An `--out` with a `..` after a symlinked directory (where the kernel and a textual
+The containment check and the write each resolve `--out` this way, but the write re-resolves it
+without re-checking containment, so a path component changed by another process between the
+check and the rename is not detected (a concurrent local writer inside the output path is
+outside the harness trust model; narrowing it is a tracked follow-up). An `--out` with a `..` after a symlinked directory (where the kernel and a textual
 reading of the path disagree) is refused outright, wherever it points, and so is a `..` after a
 directory that does not exist, a path ending in `..`, and one that cannot be resolved (a symlink
 loop, a name under a file). First, `--out` may not lie inside an input directory, and may not

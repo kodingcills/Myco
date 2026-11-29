@@ -11,8 +11,11 @@
  *    An `--out` whose kernel resolution and textual resolution (`path.resolve`) disagree, that is
  *    a `..` after a symlinked directory, is refused outright, as is a `..` after a directory that
  *    does not exist, a final component of `.` or `..`, and a path that cannot be resolved (a
- *    symlink loop, a component under a file, a parent that is a file). The containment check and the write both use the
- *    resolved target, so they cannot reason about different files;
+ *    symlink loop, a component under a file, a parent that is a file). The containment check and
+ *    the write each resolve `--out` this way, but the write re-resolves it without re-checking
+ *    containment. LIMIT: a path component changed by another process between the check and the
+ *    rename is not detected (a concurrent local writer inside the output path is outside the
+ *    harness trust model; the narrowing is tracked as a follow-up issue);
  *  - containment (`assertOutOutside`): an `--out` whose resolved target is a symlink (even a
  *    dangling one, which a write would follow to create its target) is refused, and so is an
  *    `--out` whose resolved target lies inside any input directory. Each input directory is
