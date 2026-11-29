@@ -8,7 +8,7 @@ import { SHAPES_ONLY } from "../../src/proof/identity.ts";
 import { exportMockPreview } from "../../src/watch/clip/mock-preview.ts";
 import { MAX_SVG_SIDE, rasterizeRenderedSvg } from "../../src/watch/clip/svg-raster.ts";
 import { gridFrameSvg, todoFrameSvg } from "../../src/watch/render-frame.ts";
-import { MARKER } from "./helpers.ts";
+import { FAKE_ABS_PATH, MARKER } from "./helpers.ts";
 import { previewInput, recordedRun } from "./recorded-run.ts";
 
 const observation = {
@@ -144,6 +144,18 @@ describe("anything outside the subset refuses the whole frame (never skipped sil
       provenance: "file" as const,
     };
     expect(exportMockPreview({ ...input, frame: () => fileSvg, guard: SHAPES_ONLY })).toEqual({
+      ok: false,
+      code: "CLIP_FRAME_REFUSED",
+    });
+    // A demo frame whose own text carries a host path (an agent can type one into the todo app)
+    // is refused by the view's scan before it is read, as the live view refuses to serve it.
+    const typed = {
+      bytes: Buffer.from(todoFrameSvg({ ...observation, entryText: FAKE_ABS_PATH }, 1), "utf8"),
+      contentType: "image/svg+xml",
+      provenance: "rendered" as const,
+    };
+    expect(rasterizeRenderedSvg(typed.bytes)).not.toBeNull(); // the subset itself is fine
+    expect(exportMockPreview({ ...input, frame: () => typed })).toEqual({
       ok: false,
       code: "CLIP_FRAME_REFUSED",
     });
