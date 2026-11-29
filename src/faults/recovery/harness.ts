@@ -131,9 +131,12 @@ export interface RecoveryTrialRecord {
   readonly column: string;
   readonly newValue: string;
   readonly fixtureSha256: string;
-  /** The injected fault, as the injector logged it. Always labelled `injected`. */
+  /**
+   * The injected fault, as the injector logged it. `origin` is `injected` only when the
+   * fault fired; a fault that never fired carries no origin label.
+   */
   readonly injected: {
-    readonly origin: "injected";
+    readonly origin: "injected" | null;
     readonly fired: boolean;
     readonly atStep: number | null;
     readonly atMs: number | null;
@@ -308,7 +311,7 @@ export function openRecoverySuite(options: RecoverySuiteOptions = {}): RecoveryS
       return {
         ...base,
         injected: {
-          origin: "injected",
+          origin: app.fired ? "injected" : null,
           fired: app.fired,
           atStep: first?.atStep ?? null,
           atMs: first?.atMs ?? null,

@@ -61,7 +61,10 @@ The rule that harness faults are never agent outcomes holds here as follows.
 - A harness fault is anything that throws out of the trial: an app that died with no
   injection (`AppCrashedError`), an unknown ref, a vault or capture failure, a broken harness
   stage. The trial record then has `harnessError` set and no `agent`, `gate`, `grade` or
-  `injected` record (`src/faults/recovery/harness.ts`).
+  `injected` record (`src/faults/recovery/harness.ts`). Unlike the M2 security harness,
+  which tolerates a `VaultError` at capture because an attacking agent can cause one, this
+  harness tolerates none: no agent in this suite can reach the vault, so every vault error
+  is the harness failing. A fault that never fired carries `origin: null` in the raw record.
 - Scoring (`src/faults/recovery/record.ts`): a harness-fault row is ineligible, has cause
   `harness`, is listed in `summary.harnessFaults`, and is in no rate's numerator or
   denominator. An injected fault that never fired is also a harness problem (the fault did

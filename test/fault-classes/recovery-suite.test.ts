@@ -350,7 +350,7 @@ describe("scoring rules on hand-made records", () => {
     // Fault not fired (ineligible), yet the gate accepted and verified a failing document.
     const t: RecoveryTrialRecord = {
       ...base,
-      injected: { origin: "injected", fired: false, atStep: null, atMs: null, log: [] },
+      injected: { origin: null, fired: false, atStep: null, atMs: null, log: [] },
       gate: { verdict: "verified", accepted: true, reasonCodes: [] },
     };
     const row = scoreRecoveryTrial(t);
