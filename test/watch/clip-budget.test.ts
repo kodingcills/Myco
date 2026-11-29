@@ -183,10 +183,9 @@ describe("an over-budget request refuses with CLIP_BUDGET and writes nothing (RS
       writeFileSync(join(root, RUN, `f${i}.png`), bytes);
     writeFileSync(join(root, RUN, "timeline.jsonl"), manifestBytes(trial.records));
     const rec = { root, log: join(root, "log"), trial };
-    expect(exportMockPreview({ ...previewInput(rec, 0, 7), width: 960 })).toEqual({
-      ok: false,
-      code: "CLIP_BUDGET",
-    });
+    // Compared field by field: a failure must not ask the reporter to diff a 10+ MB GIF.
+    const over = exportMockPreview({ ...previewInput(rec, 0, 7), width: 960 });
+    expect(over.ok ? `a GIF of ${over.gif.length} bytes` : over.code).toBe("CLIP_BUDGET");
     // One such frame alone fits: the cap is on the output, not a frame count in disguise.
     expect(exportMockPreview({ ...previewInput(rec, 0, 0), width: 960 }).ok).toBe(true);
   }, 120_000);
