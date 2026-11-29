@@ -304,10 +304,12 @@ function entryCases(): void {
       expect(entryState(pathToFileURL(LINKED_SCRIPT).href, SCRIPT)).toBe("main");
     });
 
-    it("entryState: another script, or none, is an import; an unreadable argv[1] is undecided", () => {
+    // #801: one policy with scripts/entry-point.ts. No argv[1] (`node -e`, a REPL) is undecided,
+    // not imported: an import there must not exit 0 without running.
+    it("entryState: another script is an import; no argv[1] or an unreadable one is undecided", () => {
       expect(entryState(url, join(ROOT, "scripts", "ci-required-green.ts"))).toBe("imported");
-      expect(entryState(url, undefined)).toBe("imported");
-      expect(entryState(url, "")).toBe("imported");
+      expect(entryState(url, undefined)).toBe("undecided");
+      expect(entryState(url, "")).toBe("undecided");
       expect(entryState(url, join(tmp(), "missing", "m2-corrections-ab-run.ts"))).toBe("undecided");
       expect(entryState(pathToFileURL(join(tmp(), "gone.ts")).href, SCRIPT)).toBe("undecided");
     });
