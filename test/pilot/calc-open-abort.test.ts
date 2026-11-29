@@ -101,6 +101,7 @@ describe("openInCalcVia: abort-aware (#749 item 3)", () => {
 
   it("a UNO failure after the abort is still CalcOpenAborted (the deadline wins), not the UNO error", async () => {
     const ac = new AbortController();
+    let waits = 0;
     const p = openInCalcVia(
       {
         launch: async () => 1,
@@ -113,11 +114,16 @@ describe("openInCalcVia: abort-aware (#749 item 3)", () => {
       // The wait yields a macrotask, so a mutant that keeps polling cannot starve `within`'s timer.
       {
         signal: ac.signal,
-        sleep: () => new Promise<void>((r) => setImmediate(r)),
+        sleep: () => {
+          waits++;
+          return new Promise<void>((r) => setImmediate(r));
+        },
         timeoutMs: 60_000,
       },
     );
     await expect(within(p)).rejects.toBeInstanceOf(CalcOpenAborted);
+    // The abort ends the open at once: no poll wait is even scheduled after it.
+    expect(waits).toBe(0);
   });
 
   it("without an abort it still resolves once Calc answers (the signal changes nothing else)", async () => {
