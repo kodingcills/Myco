@@ -976,13 +976,46 @@ def gh_eval(expr, ctx):
     return truthy(v)
 
 
-def run_step(step, env, cwd=None):
-    """Run a step's shell (bash -e, GitHub's default) with stub env; return GITHUB_ENV."""
+# GitHub's default `run` shell on Linux and macOS runners, and its two named shells.
+GH_DEFAULT_SHELL = "bash --noprofile --norc -eo pipefail {0}"
+GH_NAMED_SHELLS = {"bash": GH_DEFAULT_SHELL, "sh": "sh -e {0}"}
+
+
+def shell_argv(shell, script):
+    """The command GitHub runs for a step whose resolved `shell` is `shell` (verifier D1).
+
+    A custom shell is a template with `{0}` for the script file, as on GitHub. Anything
+    else (pwsh, python, a template without `{0}`) is refused, so a step is never run here
+    under a shell it does not declare.
+    """
+    template = GH_NAMED_SHELLS.get(shell, shell)
+    argv = template.split()
+    if "{0}" not in argv:
+        raise ValueError(f"unsupported step shell {shell!r}")
+    return [script if a == "{0}" else a for a in argv]
+
+
+def declared_shell(doc, job, step):
+    """A step's shell as GitHub resolves it: the step's, the job's default, the workflow's."""
+    for scope in (step, (job.get("defaults") or {}).get("run") or {}, (doc.get("defaults") or {}).get("run") or {}):
+        if "shell" in scope:
+            return scope["shell"]
+    return GH_DEFAULT_SHELL
+
+
+def run_step(step, env, cwd=None, shell=None):
+    """Run a step's `run` under its declared shell (GitHub's default when it declares
+    none) with stub env; return GITHUB_ENV. Pass `shell` to apply job or workflow defaults
+    (declared_shell)."""
     with tempfile.TemporaryDirectory() as d:
         gh_env = os.path.join(d, "github_env")
         open(gh_env, "w").close()
+        script = os.path.join(d, "step.sh")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(step["run"])
         full_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GITHUB_ENV": gh_env, **env}
-        subprocess.run(["bash", "-e", "-c", step["run"]], env=full_env, cwd=cwd or d, check=True, capture_output=True)
+        argv = shell_argv(shell or step.get("shell", GH_DEFAULT_SHELL), script)
+        subprocess.run(argv, env=full_env, cwd=cwd or d, check=True, capture_output=True)
         with open(gh_env, encoding="utf-8") as fh:
             return dict(line.split("=", 1) for line in fh.read().splitlines() if line)
 
@@ -1021,6 +1054,67 @@ class Workflow(unittest.TestCase):
 
     def required_jobs(self):
         return {self.names[n] for n in REQUIRED}
+
+    def run_job_step(self, key, step, env, cwd=None):
+        """run_step under the shell GitHub would use for this step of job `key` (D1)."""
+        return run_step(step, env, cwd, shell=declared_shell(self.doc, self.jobs[key], step))
+
+    def required_closure(self):
+        """The required jobs and every job they need, transitively (their results feed them)."""
+        seen, todo = set(), list(self.required_jobs())
+        while todo:
+            key = todo.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            needs = self.jobs[key].get("needs", [])
+            todo += [needs] if isinstance(needs, str) else needs
+        return seen
+
+    def test_no_required_job_can_go_green_on_a_failure(self):
+        # Verifier round 2 D1 (mutants V1, V2, V3, V5, V11): `continue-on-error` turns a
+        # failed step or job into success, and a `shell` override can drop `-e`, so a
+        # failing command mid-script no longer fails the step. Neither key may appear on a
+        # required job, on any job it needs, on any of their steps, or as a job or workflow
+        # default, whatever its value (an expression could be true). The same holds for the
+        # `attribution guard` workflow, the sixth required check.
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "attribution-guard.yml"), encoding="utf-8") as fh:
+            guard = yaml.safe_load(fh)
+        scopes = [(CI, self.doc, sorted(self.required_closure())), ("attribution-guard.yml", guard, sorted(guard["jobs"]))]
+        self.assertIn("check-macos-shard", scopes[0][2])
+        self.assertIn("plan", scopes[0][2])
+        bad = []
+        for where, doc, keys in scopes:
+            if "shell" in ((doc.get("defaults") or {}).get("run") or {}):
+                bad.append((where, "defaults.run.shell"))
+            for key in keys:
+                job = doc["jobs"][key]
+                if "continue-on-error" in job:
+                    bad.append((where, key, "continue-on-error"))
+                if "shell" in ((job.get("defaults") or {}).get("run") or {}):
+                    bad.append((where, key, "defaults.run.shell"))
+                for step in job.get("steps", []):
+                    for k in ("continue-on-error", "shell"):
+                        if k in step:
+                            bad.append((where, key, step.get("name", step.get("uses")), k))
+        self.assertEqual(bad, [])
+
+    def test_steps_run_under_their_declared_shell(self):
+        # The executed-step tests here run each step the way GitHub would (D1, mutant V3):
+        # under `bash -eo pipefail` by default, under the step's own `shell` when it has one.
+        failing_then_ok = {"run": "false\ntrue\n"}
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_step(failing_then_ok, {})
+        run_step(failing_then_ok | {"shell": "bash {0}"}, {})  # no -e: GitHub would go green
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_step({"run": "false | true\n"}, {})  # pipefail, as GitHub's default
+        with self.assertRaises(ValueError):
+            run_step({"run": "true", "shell": "pwsh"}, {})
+        job = {"defaults": {"run": {"shell": "bash {0}"}}}
+        self.assertEqual(declared_shell({}, job, {}), "bash {0}")
+        self.assertEqual(declared_shell({"defaults": {"run": {"shell": "sh"}}}, {}, {}), "sh")
+        self.assertEqual(declared_shell({}, job, {"shell": "bash"}), "bash")
+        self.assertEqual(declared_shell({}, {}, {}), GH_DEFAULT_SHELL)
 
     def test_required_check_names_are_unchanged(self):
         missing = REQUIRED - set(self.names)
@@ -1087,10 +1181,10 @@ class Workflow(unittest.TestCase):
         guard = steps["Plan lists the guards"]
         for scanners, safety, ok in (("a", "b", True), ("", "b", False), ("a", "", False), ("", "", False)):
             if ok:
-                run_step(guard, {"SCANNERS": scanners, "SAFETY": safety})
+                self.run_job_step("check-affected", guard, {"SCANNERS": scanners, "SAFETY": safety})
             else:
                 with self.assertRaises(subprocess.CalledProcessError, msg=(scanners, safety)):
-                    run_step(guard, {"SCANNERS": scanners, "SAFETY": safety})
+                    self.run_job_step("check-affected", guard, {"SCANNERS": scanners, "SAFETY": safety})
         self.assertEqual(self.jobs["check-affected"]["steps"][0], guard, "the guard check runs first")
         t = steps["Test (affected, files related to the change by vitest's import graph)"]
         self.assertIn('--changed "$BASE_SHA"', t["run"])
@@ -1135,9 +1229,9 @@ class Workflow(unittest.TestCase):
             self.assertEqual(ran, want, (all_, launcher_out))
         self.assertEqual(steps["Test (whole suite, ubuntu only)"]["run"], "pnpm test")
         # The whole-suite flavour needs no lists; the narrowed one does.
-        run_step(guard, {"SCANNERS": "", "SAFETY": "", "ALL": "true"})
+        self.run_job_step("check-affected", guard, {"SCANNERS": "", "SAFETY": "", "ALL": "true"})
         with self.assertRaises(subprocess.CalledProcessError):
-            run_step(guard, {"SCANNERS": "", "SAFETY": "", "ALL": "false"})
+            self.run_job_step("check-affected", guard, {"SCANNERS": "", "SAFETY": "", "ALL": "false"})
         launcher = steps["Test (s0 launcher, forked)"]
         check_launcher = next(s for s in self.jobs["check"]["steps"] if s.get("name") == LAUNCHER_STEP)
         self.assertEqual(launcher["run"], check_launcher["run"])
@@ -1193,7 +1287,7 @@ class Workflow(unittest.TestCase):
             "PLAN_SCANNERS": scanners,
             "PLAN_SAFETY": safety,
         }
-        return run_step(step, env)
+        return self.run_job_step("check", step, env)
 
     def steps_that_run(self, key, env):
         ran = []
@@ -1241,7 +1335,7 @@ class Workflow(unittest.TestCase):
             step = self.plan_step(key)
             for result in PLAN_RESULTS:
                 for mode in PLAN_MODES + ("affected",):
-                    env = run_step(step, {"PLAN_RESULT": result, "PLAN_MODE": mode})
+                    env = self.run_job_step(key, step, {"PLAN_RESULT": result, "PLAN_MODE": mode})
                     skip = result == "success" and mode in ("targeted", "docs")
                     self.assertEqual(env["RUN"], "false" if skip else "true", (key, result, mode))
             # Every later step is gated on RUN, so RUN=true runs them all.
@@ -1301,9 +1395,25 @@ class Workflow(unittest.TestCase):
         self.assertEqual([s.get("name", s.get("uses")) for s in mine], [s.get("name", s.get("uses")) for s in theirs])
         for a, b in zip(mine, theirs):
             if b.get("name") == "Test":
+                # Exactly these keys (D1, mutants V2, V3): nothing else can change how the
+                # step's failure reaches the job.
+                self.assertEqual(set(a), {"name", "if", "run"})
                 self.assertEqual(a["if"], b["if"])
                 continue
             self.assertEqual(a, b, b.get("name", b.get("uses")))
+
+    def test_macos_jobs_have_exactly_the_pinned_keys(self):
+        # Verifier round 2 D1 (mutants V1, V5, V10, V11): every key of the two jobs and of
+        # the report step is named here, so a key that could turn a failure green (or skip
+        # the step that reads the result) cannot be added unseen.
+        shard, mac = self.jobs["check-macos-shard"], self.jobs["check-macos"]
+        self.assertEqual(set(shard), {"name", "needs", "if", "strategy", "runs-on", "timeout-minutes", "env", "steps"})
+        self.assertEqual(shard["strategy"], {"fail-fast": False, "matrix": {"shard": list(range(1, MACOS_SHARDS + 1))}})
+        self.assertEqual(shard["env"], {"SHARD": "${{ matrix.shard }}", "SHARDS": MACOS_SHARDS})
+        self.assertEqual(set(mac), {"name", "needs", "if", "strategy", "runs-on", "timeout-minutes", "steps"})
+        self.assertEqual(mac["strategy"], {"matrix": {"os": ["macos-latest"]}})
+        self.assertEqual(len(mac["steps"]), 1)
+        self.assertEqual(set(mac["steps"][0]), {"name", "env", "run"})
 
     def test_macos_shard_matrix_is_a_partition(self):
         # The matrix must list every shard 1..N exactly once for the N the step passes to
@@ -1335,7 +1445,8 @@ class Workflow(unittest.TestCase):
             env = {"PATH": f"{d}:{os.environ.get('PATH', '/usr/bin:/bin')}", "STUB_LOG": log}
             env |= {"SHARD": str(shard), "SHARDS": str(shards)}
             try:
-                subprocess.run(["bash", "-e", "-c", step["run"]], env=env, check=True, capture_output=True)
+                # Under the step's declared shell, as GitHub runs it (D1, mutant V3).
+                self.run_job_step("check-macos-shard", step, env)
             finally:
                 ran = []
                 if os.path.exists(log):
@@ -1378,10 +1489,10 @@ class Workflow(unittest.TestCase):
         self.assertEqual(len(job["steps"]), 1)
         step = job["steps"][0]
         self.assertEqual(step["env"], {"SHARDS_RESULT": "${{ needs.check-macos-shard.result }}"})
-        run_step(step, {"SHARDS_RESULT": "success"})
+        self.run_job_step("check-macos", step, {"SHARDS_RESULT": "success"})
         for bad in ("failure", "cancelled", "skipped", "", "success ", "Success", "neutral"):
             with self.assertRaises(subprocess.CalledProcessError, msg=bad):
-                run_step(step, {"SHARDS_RESULT": bad})
+                self.run_job_step("check-macos", step, {"SHARDS_RESULT": bad})
 
     def test_targeted_steps_run_the_planned_commands(self):
         steps = {s.get("name"): s for s in self.jobs["check"]["steps"]}
