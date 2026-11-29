@@ -214,7 +214,11 @@ set's declared fixture digest, and U's desktop facts. It writes one directory:
     `hostname` or `identity`, with a location, never the value);
   - free text is always digested;
   - enum values, digests and content-addressed names are exempt;
-  - `validateContainer` applies the same check to episodes, records and the manifest.
+  - `validateContainer` applies the same check to episodes, records and the manifest;
+  - a field is looked up by its real path, so a schema key holding a configured string
+    (`task` holds `as`, `taskSetVersion` holds `on`) hides nothing under it (#609 round 2);
+  - in the manifest, the schema's key names and the exporter's own constants are exempt, and the
+    exporter checks every other manifest string by the same rule before writing.
 - **Key and app names** (F1, lead ruling 2026-11-26 22:18Z) are written verbatim only from a
   closed vocabulary: a known key or key combination (`KNOWN_KEYS`) or a registered app id
   (`REGISTERED_APPS`: `localc`, `lowriter`, `soffice`, `libreoffice`, `scalc`, `swriter`).

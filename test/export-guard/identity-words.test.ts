@@ -466,6 +466,20 @@ describe("D1: the dataset README is published by hand, not by an exporter", () =
     );
   });
 
+  it("round 2: the README and linux-scale state the real-path lookup and the manifest exemption", () => {
+    const text = (doc: string) => readFileSync(join(root, doc), "utf8").replace(/\s+/g, " ");
+    const readme = text("docs/data/README.md");
+    expect(readme).toContain(
+      "a schema key that happens to contain a configured string (`task` contains `as`) hides nothing under it",
+    );
+    expect(readme).toContain("so it never writes a manifest its validator refuses");
+    const linux = text("docs/product/linux-scale.md");
+    expect(linux).toContain("a field is looked up by its real path");
+    expect(linux).toContain(
+      "the exporter checks every other manifest string by the same rule before writing",
+    );
+  });
+
   it("the shared module's comment states the same rule (verdict nit 4)", () => {
     const text = readFileSync(join(root, "src/export-guard/identity-words.ts"), "utf8").replace(
       /\s*\n\s*\*\s*/g,
