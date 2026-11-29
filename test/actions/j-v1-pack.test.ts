@@ -24,7 +24,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   canonicalJson,
@@ -34,7 +34,11 @@ import {
   jV1Schedule,
   preregHash,
 } from "../../src/actions/j-v1-analysis.ts";
-import { verifiedIsAncestor } from "../../src/actions/j-v1-git.ts";
+import {
+  jV1Git,
+  readVerifiedFileAtCommit,
+  verifiedIsAncestor,
+} from "../../src/actions/j-v1-git.ts";
 import {
   J_V1_ANALYSIS_PATH,
   J_V1_PREREG_PATH,
@@ -1233,4 +1237,217 @@ describe("N4: the pack keeps the row it wrote, not the caller's object", () => {
     expect(pack.rowCount()).toBe(2);
     expect(existsSync(join(dir, HALT_FILE))).toBe(false);
   });
+});
+
+// ---------------------------------------------------------------------------------------
+// #826: properties of the in-process object parsers that were correct but held by no test
+// (#789 round-3 S1/S2/S3). Every object below is genuine (it hashes to its own id); what is
+// tested is how the verified bytes are read.
+// ---------------------------------------------------------------------------------------
+
+/**
+ * Write a raw tree object (git computes its real id) that holds exactly one entry at `path`:
+ * `mode` and `id` for the last part, one subtree per directory above it. Built as bytes, so
+ * no work tree or index is touched (a case-insensitive file system cannot fold the name).
+ */
+function treeAt(root: string, path: string, mode: string, id: string): string {
+  const parts = path.split("/");
+  let entry = { mode, name: parts[parts.length - 1] as string, id };
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const body = Buffer.concat([
+      Buffer.from(`${entry.mode} ${entry.name}\0`, "utf8"),
+      Buffer.from(entry.id, "hex"),
+    ]);
+    const r = spawnSync("git", ["hash-object", "-w", "-t", "tree", "--stdin"], {
+      cwd: root,
+      env: gitEnv(),
+      input: body,
+    });
+    if (r.status !== 0) throw new Error(`hash-object tree: ${r.stderr}`);
+    const tree = r.stdout.toString("latin1").trim();
+    if (i === 0) return tree;
+    entry = { mode: "40000", name: parts[i - 1] as string, id: tree };
+  }
+  throw new Error("unreachable");
+}
+
+/** A commit on main (child of the freeze, now main's tip) whose whole tree is `tree`. */
+function onMain(root: string, tree: string, message = "on main"): string {
+  const c = git(root, "commit-tree", tree, "-p", repo.frozen, "-m", message);
+  git(root, "update-ref", J_V1_MAIN_REF, c);
+  return c;
+}
+
+const frozenBlob = () => git(repo.root, "rev-parse", `${repo.frozen}:${J_V1_PREREG_PATH}`);
+
+/**
+ * A directory holding a `git` that lies: `rev-list` prints `listing` (and exits 0) and
+ * `merge-base` exits 0; every other call runs the real git. Only `PATH` reaches the hardened
+ * git (the trust boundary in the j-v1-git.ts header), so this is the one way to make git's own
+ * answers lie while every object stays genuine.
+ */
+function lyingGitDir(listing: readonly string[]): string {
+  const realGit = (process.env.PATH ?? "")
+    .split(delimiter)
+    .map((p) => join(p, "git"))
+    .find((p) => existsSync(p));
+  if (realGit === undefined) throw new Error("no git on PATH");
+  const bin = mkdtempSync(join(base, "lying-git-"));
+  const script = [
+    "#!/bin/sh",
+    'for a in "$@"; do',
+    '  case "$a" in',
+    `    rev-list) printf '%s\\n' ${listing.join(" ")}; exit 0 ;;`,
+    "    merge-base) exit 0 ;;",
+    "  esac",
+    "done",
+    `exec '${realGit}' "$@"`,
+    "",
+  ].join("\n");
+  writeFileSync(join(bin, "git"), script);
+  chmodSync(join(bin, "git"), 0o755);
+  return bin;
+}
+
+describe("#826 S1: the parser properties of the frozen-commit check are held by tests", () => {
+  it("G7': a lying, non-empty ancestry listing over genuine objects does not make a side commit an ancestor (N3: git's merge-base is not believed alone)", () => {
+    // offMain is a child of the freeze: genuine, holds the frozen prereg.json, not on main.
+    const listing = [repo.frozen, repo.oldPrereg, repo.beforePrereg];
+    const bin = lyingGitDir(listing);
+    withEnv({ PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` }, () => {
+      // The lie is in place: git's listing is non-empty and its merge-base says yes.
+      const listed = jV1Git(repo.root, [
+        "rev-list",
+        "--ancestry-path",
+        `${repo.offMain}..${repo.frozen}`,
+      ]);
+      expect(listed.status).toBe(0);
+      expect(listed.stdout.toString("latin1").split("\n").filter(Boolean)).toEqual(listing);
+      expect(
+        jV1Git(repo.root, ["merge-base", "--is-ancestor", repo.offMain, J_V1_MAIN_REF]).status,
+      ).toBe(0);
+      // Every listed object verifies, yet no path through verified parents reaches offMain.
+      expect(verifiedIsAncestor(repo.root, repo.offMain, J_V1_MAIN_REF)).toBe("not-ancestor");
+      expect(verifyJV1FrozenCommit(repo.root, repo.offMain)).toEqual({
+        ok: false,
+        code: "FROZEN_COMMIT_NOT_ON_MAIN",
+      });
+      expect(code(() => open({ commit: repo.offMain }))).toBe("FROZEN_COMMIT_NOT_ON_MAIN");
+      // The same lying git still lets the genuine freeze through.
+      expect(verifyJV1FrozenCommit(repo.root, repo.frozen).ok).toBe(true);
+    });
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it("X6: a `parent <side>` line in a main commit's message is not a parent", () => {
+    const frozenTree = git(repo.root, "rev-parse", `${repo.frozen}^{tree}`);
+    const side = git(repo.root, "commit-tree", frozenTree, "-p", repo.beforePrereg, "-m", "side");
+    const tip = onMain(repo.root, frozenTree, `parent ${side}`);
+    expect(git(repo.root, "cat-file", "commit", tip)).toContain(`\n\nparent ${side}`);
+    // Real git agrees the side commit is not on main.
+    expect(rawGit(repo.root, {}, "merge-base", "--is-ancestor", side, J_V1_MAIN_REF).status).toBe(
+      1,
+    );
+    expect(verifiedIsAncestor(repo.root, side, J_V1_MAIN_REF)).toBe("not-ancestor");
+    expect(verifiedIsAncestor(repo.root, repo.frozen, J_V1_MAIN_REF)).toBe("ancestor");
+    expect(verifyJV1FrozenCommit(repo.root, side)).toEqual({
+      ok: false,
+      code: "FROZEN_COMMIT_NOT_ON_MAIN",
+    });
+  });
+
+  it("X5: tree entry names are compared exactly: a commit holding only PREREG.JSON holds no prereg.json", () => {
+    const upper = J_V1_PREREG_PATH.replace(/prereg\.json$/, "PREREG.JSON");
+    expect(upper).not.toBe(J_V1_PREREG_PATH);
+    // Control: the same construction under the exact name is accepted.
+    const exact = onMain(repo.root, treeAt(repo.root, J_V1_PREREG_PATH, "100644", frozenBlob()));
+    expect(verifyJV1FrozenCommit(repo.root, exact).ok).toBe(true);
+
+    const c = onMain(repo.root, treeAt(repo.root, upper, "100644", frozenBlob()));
+    expect(git(repo.root, "ls-tree", "-r", "--name-only", c)).toBe(upper);
+    expect(readVerifiedFileAtCommit(repo.root, c, J_V1_PREREG_PATH)).toEqual({ kind: "absent" });
+    expect(verifyJV1FrozenCommit(repo.root, c)).toEqual({
+      ok: false,
+      code: "FROZEN_COMMIT_NO_PREREG",
+    });
+  });
+
+  it("X14: only a regular-file mode is read: a gitlink (160000) or symlink (120000) naming the frozen blob is no prereg.json", () => {
+    for (const mode of ["160000", "120000"]) {
+      const c = onMain(repo.root, treeAt(repo.root, J_V1_PREREG_PATH, mode, frozenBlob()));
+      expect(git(repo.root, "ls-tree", "-r", c)).toContain(`${mode} `);
+      expect(git(repo.root, "ls-tree", "-r", c)).toContain(frozenBlob());
+      expect(readVerifiedFileAtCommit(repo.root, c, J_V1_PREREG_PATH)).toEqual({
+        kind: "absent",
+      });
+      expect(verifyJV1FrozenCommit(repo.root, c)).toEqual({
+        ok: false,
+        code: "FROZEN_COMMIT_NO_PREREG",
+      });
+    }
+    // Control: the executable regular-file mode is accepted.
+    const exec = onMain(repo.root, treeAt(repo.root, J_V1_PREREG_PATH, "100755", frozenBlob()));
+    expect(verifyJV1FrozenCommit(repo.root, exec).ok).toBe(true);
+  });
+});
+
+describe("#826 S2: the object check is SHA-1 only (the SHA-256 branch is dropped)", () => {
+  it("a SHA-256 repository is corrupt to the verified reads, and its 64-hex commit fails the format check", () => {
+    const root = join(base, "sha256");
+    mkdirSync(root);
+    git(root, "init", "-q", "--object-format=sha256", "-b", "main");
+    write(root, "README.md", "fixture\n");
+    const head = commitAll(root, "sha256 commit");
+    expect(head).toMatch(/^[0-9a-f]{64}$/);
+    // Plain git reads it.
+    expect(git(root, "cat-file", "blob", `${head}:README.md`)).toBe("fixture");
+    expect(readVerifiedFileAtCommit(root, head, "README.md")).toEqual({ kind: "corrupt" });
+    expect(verifiedIsAncestor(root, head, "refs/heads/main")).toBe("corrupt");
+    expect(verifyJV1FrozenCommit(root, head)).toEqual({ ok: false, code: "FROZEN_COMMIT_FORMAT" });
+  });
+
+  it("a 64-hex id in the SHA-1 repository is corrupt, not looked up", () => {
+    const id = hex("not an object");
+    expect(readVerifiedFileAtCommit(repo.root, id, J_V1_PREREG_PATH)).toEqual({
+      kind: "corrupt",
+    });
+    expect(verifiedIsAncestor(repo.root, id, J_V1_MAIN_REF)).toBe("corrupt");
+  });
+});
+
+/** Empty or truncate the loose-object file of `id` (a damaged object, not a forged one). */
+function damageLoose(root: string, id: string, how: "empty" | "truncate") {
+  const path = loosePath(root, id);
+  const bytes = readFileSync(path);
+  chmodSync(path, 0o644);
+  writeFileSync(path, how === "empty" ? Buffer.alloc(0) : bytes.subarray(0, bytes.length >> 1));
+}
+
+describe("#826 S3: a damaged object fails closed under the codes the runbook names", () => {
+  for (const how of ["empty", "truncate"] as const) {
+    it(`a damaged (${how}) frozen commit object -> FROZEN_COMMIT_UNKNOWN`, () => {
+      damageLoose(repo.root, repo.frozen, how);
+      expect(verifyJV1FrozenCommit(repo.root, repo.frozen)).toEqual({
+        ok: false,
+        code: "FROZEN_COMMIT_UNKNOWN",
+      });
+      expect(code(() => open())).toBe("FROZEN_COMMIT_UNKNOWN");
+      expect(existsSync(dir)).toBe(false);
+    });
+
+    it(`a damaged (${how}) commit between main's tip and the freeze -> FROZEN_COMMIT_NOT_ON_MAIN`, () => {
+      const frozenTree = git(repo.root, "rev-parse", `${repo.frozen}^{tree}`);
+      const after1 = git(repo.root, "commit-tree", frozenTree, "-p", repo.frozen, "-m", "after 1");
+      const after2 = git(repo.root, "commit-tree", frozenTree, "-p", after1, "-m", "after 2");
+      git(repo.root, "update-ref", J_V1_MAIN_REF, after2);
+      expect(verifyJV1FrozenCommit(repo.root, repo.frozen).ok).toBe(true);
+      damageLoose(repo.root, after1, how);
+      expect(verifyJV1FrozenCommit(repo.root, repo.frozen)).toEqual({
+        ok: false,
+        code: "FROZEN_COMMIT_NOT_ON_MAIN",
+      });
+      expect(code(() => open())).toBe("FROZEN_COMMIT_NOT_ON_MAIN");
+      expect(existsSync(dir)).toBe(false);
+    });
+  }
 });

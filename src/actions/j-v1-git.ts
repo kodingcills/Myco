@@ -13,9 +13,11 @@
  *    when it reads a tree or walks parents, so a hand-written object stored under the right
  *    id (loose or packed) is believed by `cat-file <commit>:<path>` and by
  *    `merge-base --is-ancestor`. Every object this module returns is therefore read as raw
- *    bytes (`git cat-file --batch`) and re-hashed here: SHA-1 of `"<type> <size>\0" + body`
- *    for a 40-hex id, SHA-256 for a 64-hex id. Any mismatch, a missing object, an object of
- *    the wrong type or a malformed body is `corrupt`, and every caller refuses on `corrupt`.
+ *    bytes (`git cat-file --batch`) and re-hashed here: SHA-1 of `"<type> <size>\0" + body`.
+ *    The check is SHA-1 only (#826): an object id must be 40 lowercase hex, so a SHA-256
+ *    repository (64-hex ids) is `corrupt`, never read. Any mismatch, a missing object, an
+ *    object of the wrong type or a malformed body is `corrupt`, and every caller refuses on
+ *    `corrupt`.
  *    The check does not depend on how git stores the object: loose and packed objects come
  *    out of `cat-file --batch` the same way and are hashed the same way.
  *
@@ -30,8 +32,8 @@
  * the harness itself, and no check inside it can defend against that. The runbook's
  * before-the-run step checks `command -v git`. Ref values are trusted repository state: the
  * check is that the commit is an ancestor of the commit `refs/remotes/origin/main` names. The
- * remaining assumption is SHA-1 (or SHA-256) second-preimage and collision resistance for the
- * objects re-hashed here.
+ * remaining assumption is SHA-1 second-preimage and collision resistance for the objects
+ * re-hashed here.
  */
 
 import { spawnSync } from "node:child_process";
@@ -109,20 +111,19 @@ export function jV1Git(
   }
 }
 
-const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+/** A SHA-1 object id: the only kind this module reads (#826; no SHA-256 branch). */
+const OBJECT_ID = /^[0-9a-f]{40}$/;
+/** Bytes of a raw SHA-1 object id inside a tree entry. */
+const RAW_ID_BYTES = 20;
 
 type ObjectType = "commit" | "tree" | "blob";
 
 /** Thrown inside this module for any object that fails verification; callers see `corrupt`. */
 class Corrupt extends Error {}
 
-/** The id git would give an object of `type` with `body`, in the algorithm `id`'s length names. */
-export function gitObjectId(id: string, type: string, body: Buffer): string {
-  const algorithm = id.length === 64 ? "sha256" : "sha1";
-  return createHash(algorithm)
-    .update(`${type} ${body.length}\0`, "latin1")
-    .update(body)
-    .digest("hex");
+/** The SHA-1 id git would give an object of `type` with `body`. */
+export function gitObjectId(type: string, body: Buffer): string {
+  return createHash("sha1").update(`${type} ${body.length}\0`, "latin1").update(body).digest("hex");
 }
 
 /**
@@ -149,7 +150,7 @@ function readVerified(repoRoot: string, ids: readonly string[], type: ObjectType
     const end = start + size;
     if (end + 1 > out.length || out[end] !== 0x0a) throw new Corrupt();
     const body = Buffer.from(out.subarray(start, end));
-    if (gitObjectId(id, type, body) !== id) throw new Corrupt();
+    if (gitObjectId(type, body) !== id) throw new Corrupt();
     bodies.push(body);
     pos = end + 1;
   }
@@ -158,32 +159,27 @@ function readVerified(repoRoot: string, ids: readonly string[], type: ObjectType
 }
 
 /** The tree and parent ids of a verified commit body. Throws `Corrupt` on a malformed header. */
-function commitLinks(id: string, body: Buffer): { tree: string; parents: string[] } {
+function commitLinks(body: Buffer): { tree: string; parents: string[] } {
   const text = body.toString("latin1");
   const headerEnd = text.indexOf("\n\n");
   const lines = (headerEnd < 0 ? text : text.slice(0, headerEnd)).split("\n");
-  const idPattern = id.length === 64 ? /^[0-9a-f]{64}$/ : /^[0-9a-f]{40}$/;
   const first = lines[0] ?? "";
   if (!first.startsWith("tree ")) throw new Corrupt();
   const tree = first.slice(5);
-  if (!idPattern.test(tree)) throw new Corrupt();
+  if (!OBJECT_ID.test(tree)) throw new Corrupt();
   const parents: string[] = [];
   for (const line of lines.slice(1)) {
     if (!line.startsWith("parent ")) break;
     const parent = line.slice(7);
-    if (!idPattern.test(parent)) throw new Corrupt();
+    if (!OBJECT_ID.test(parent)) throw new Corrupt();
     parents.push(parent);
   }
   return { tree, parents };
 }
 
 /** The entry `name` of a verified tree body: its mode and id, or null when there is none. */
-function treeEntry(
-  idLength: number,
-  body: Buffer,
-  name: string,
-): { mode: string; id: string } | null {
-  const rawLength = idLength / 2;
+function treeEntry(body: Buffer, name: string): { mode: string; id: string } | null {
+  const rawLength = RAW_ID_BYTES;
   let pos = 0;
   while (pos < body.length) {
     const space = body.indexOf(0x20, pos);
@@ -218,11 +214,11 @@ export function readVerifiedFileAtCommit(
   try {
     if (!OBJECT_ID.test(commit)) throw new Corrupt();
     const [commitBody] = readVerified(repoRoot, [commit], "commit");
-    let tree = commitLinks(commit, commitBody as Buffer).tree;
+    let tree = commitLinks(commitBody as Buffer).tree;
     const parts = path.split("/");
     for (const [i, part] of parts.entries()) {
       const [treeBody] = readVerified(repoRoot, [tree], "tree");
-      const entry = treeEntry(commit.length, treeBody as Buffer, part);
+      const entry = treeEntry(treeBody as Buffer, part);
       if (entry === null) return { kind: "absent" };
       const last = i === parts.length - 1;
       if (!last) {
@@ -269,7 +265,7 @@ export function verifiedIsAncestor(
     const bodies = readVerified(repoRoot, ids, "commit");
     const parentsOf = new Map<string, string[]>();
     for (const [i, id] of ids.entries())
-      parentsOf.set(id, commitLinks(id, bodies[i] as Buffer).parents);
+      parentsOf.set(id, commitLinks(bodies[i] as Buffer).parents);
     const seen = new Set<string>([tip]);
     const stack = [tip];
     while (stack.length > 0) {
