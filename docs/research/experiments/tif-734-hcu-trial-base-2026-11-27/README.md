@@ -51,14 +51,14 @@ had timed out while the 176 MB self-contained provider started.
 
 ## What followed (lead ruling 15:44Z): resume stopped fail-closed; `build2` built `trial-base-v4`
 
-PR #746 (merged as `915fbba8`, tested at `b70cd4ff`) added the bounded warm-up to 5b (at most
+PR #746 (merged as commit `915fbba8`, whose tree is `1461b803`; tested at commit `b70cd4ff`, #746's round-2 head) added the bounded warm-up to 5b (at most
 3 MCP sessions, 10 s apart, every attempt recorded, no snapshot without one successful
 screenshot) and the resume entry `MYCO_TRIAL_BASE_RESUME_FROM=5b`. The VM lock stayed held so
 nothing modified the running guest meanwhile.
 
 ### Resume attempt (`resume.log`, `progress.log`, `build/r1-egress-status.log`, `build/r2-identity.log`): stopped at 20:29:31Z
 
-At `20:29:21Z` (tree `b70cd4ff`), `MYCO_TRIAL_BASE_RESUME_FROM=5b` ran on `build/`:
+At `20:29:21Z` (commit `b70cd4ff`, #746's round-2 head), `MYCO_TRIAL_BASE_RESUME_FROM=5b` ran on `build/`:
 - `build/r1-egress-status.log`: `utm isolate-from-host: true`, `running guest network: ok: user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22`.
 - `build/r2-identity.log`: `identity: pid=5364 alive=1 session=1 boot_utc=1795793893`.
 - **Fail-closed stop (`rc=1`, `20:29:31Z`)**: `resume: the guest booted after the 5b record (boot_utc 1795793893 >= 1795793694): not the same instance`. `build/14b-hcu-verify.log` had host mtime `1795793694` (`15:34:54Z`) from before `#746` added `boot_utc=` to `verify`, while the guest's `LastBootUpTime` reported `1795793893` (`15:38:13Z`, +199 s ahead of the host mtime). The resume stopped before any egress re-proof or snapshot; follow-up issue #749 tracks `boot_utc` identity and no-write-before-identity fixes.
@@ -66,7 +66,7 @@ At `20:29:21Z` (tree `b70cd4ff`), `MYCO_TRIAL_BASE_RESUME_FROM=5b` ran on `build
 
 ### Build attempt 2 (`build2/`, `build2.log`, `build2-clock-sync.log`, `progress.log`): `trial-base-v4` built at `22:23:09Z`
 
-With lead go for a full rebuild from `clean-base`, attempt 2 started at `20:31:32Z` on tree `b70cd4ff` and exited `0` at `22:23:09Z` (`MYCO_TRIAL_BASE_NAME=trial-base-v4 MYCO_TRIAL_BASE_HCU_DIR=<pinned build>`).
+With lead go for a full rebuild from `clean-base`, attempt 2 started at `20:31:32Z` on commit `b70cd4ff` (#746's round-2 head) and exited `0` at `22:23:09Z` (`MYCO_TRIAL_BASE_NAME=trial-base-v4 MYCO_TRIAL_BASE_HCU_DIR=<pinned build>`). `progress.log` (kept as recorded) labels `b70cd4ff…` a "tree"; it is that commit, not a tree (#772 F5).
 
 | step | result |
 |---|---|
