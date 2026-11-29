@@ -95,11 +95,13 @@ function identityFileLines(path: string): string[] {
   } catch {
     throw new Error("export refused: the identity file cannot be read");
   }
-  return text
-    .split(/\r?\n/)
-    // `trim()` removes a BOM (U+FEFF is whitespace to String.prototype.trim), so no separate strip.
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.startsWith("#"));
+  return (
+    text
+      .split(/\r?\n/)
+      // `trim()` removes a BOM (U+FEFF is whitespace to String.prototype.trim), so no separate strip.
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.startsWith("#"))
+  );
 }
 
 /** The identity strings: the host's (always), merged with the caller's and the identity file's. */
