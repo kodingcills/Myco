@@ -42,6 +42,7 @@ import {
   outwardDigest,
   placeholder,
   replaceOutwardFile,
+  scalar,
   serializeOutward,
   text,
   textRef,
@@ -250,6 +251,9 @@ const schema: ClosedSchema = {
     "$.counts.*": closed(/^\d+$/),
     "$.free": closed(/^.*$/s),
     "$.doc": blob,
+    "$.n": scalar,
+    "$.ok": scalar,
+    "$.none": scalar,
   },
 };
 
@@ -378,7 +382,7 @@ describe("closeValue: allowlist only, structural replacement, one hashed form", 
     const unlisted = refusal(() =>
       closeValue({ items: [{ kind: "type", note: HOME }] }, schema, opts),
     );
-    expect(unlisted).toMatchObject({ code: "UNLISTED_FIELD", path: "$.items[].note" });
+    expect(unlisted).toMatchObject({ code: "UNLISTED_FIELD", path: "$.items[].<key withheld>" });
     expect(refusal(() => closeValue({ sha: HOME }, schema, opts))).toMatchObject({
       code: "GRAMMAR",
       path: "$.sha",
@@ -398,6 +402,148 @@ describe("closeValue: allowlist only, structural replacement, one hashed form", 
   });
 });
 
+describe("round 2: every key, every closed field and every blob path is closed (B1, B2, B3)", () => {
+  // The verifier's schema: only these paths are listed.
+  const narrow: ClosedSchema = {
+    tag: TAG,
+    fields: {
+      "$.t": text,
+      "$.i": id,
+      "$.b": blob,
+      "$.code": closed(/^[A-Za-z0-9._-]{1,64}$/),
+      "$.m.*": scalar,
+      "$.a.b": scalar,
+    },
+  };
+  const FIRST = ["Zq", "first"].join("");
+  const LAST = ["Zq", "last"].join("");
+  const identityStrings = [`${FIRST} ${LAST}`];
+  const opts = { identity: PLANT, identityStrings };
+  const noKey = (e: OutwardRefused, key: string) => {
+    expectNoValue(e);
+    expect(e.message.includes(key), "the refusal names the key").toBe(false);
+  };
+
+  it("B1: a key at an unlisted path refuses whatever its value (number, boolean, null, {}, [])", () => {
+    const freeText = "agent typed: open the quarterly report";
+    const foreign = ["Users", "zqforeign", "Documents"].join(".");
+    const keys = [freeText, foreign, FIRST, SEED_USER.toUpperCase(), SEED_USER];
+    const values: unknown[] = [1, 0, -2.5, true, false, null, {}, [], { x: 1 }, [1, 2]];
+    for (const key of keys)
+      for (const v of values) {
+        const e = refusal(() => serializeOutward({ [key]: v }, narrow, opts));
+        expect(e.code, `${typeof v}`).toBe("UNLISTED_FIELD");
+        expect(e.path).toBe("$.<key withheld>");
+        noKey(e, key);
+      }
+    // Nested: under a listed ancestor (`$.a`), an unlisted key still refuses.
+    for (const key of keys) {
+      const e = refusal(() => serializeOutward({ a: { [key]: { [freeText]: 0 } } }, narrow, opts));
+      expect(e).toMatchObject({ code: "UNLISTED_FIELD", path: "$.a.<key withheld>" });
+      noKey(e, key);
+    }
+    // The verifier's nested case: an unlisted key holding a `Users.<x>.Documents` key.
+    expect(
+      refusal(() => serializeOutward({ a: { [foreign]: { [freeText]: 0 } } }, narrow, opts)).code,
+    ).toBe("UNLISTED_FIELD");
+    // A key spelled as several listed segments does not pass as them.
+    expect(refusal(() => serializeOutward({ "a.b": 1 }, narrow, opts)).code).toBe("UNLISTED_FIELD");
+    // Listed paths still work: a listed scalar, a map key that is a clean id, an ancestor.
+    expect(serializeOutward({ m: { verified: 2 }, a: { b: null } }, narrow, opts)).toBe(
+      '{"a":{"b":null},"m":{"verified":2}}\n',
+    );
+    // A map key holding an identity or path syntax refuses (BAD_KEY / UNLISTED_FIELD).
+    expect(refusal(() => serializeOutward({ m: { [FIRST]: 1 } }, narrow, opts)).code).toBe(
+      "BAD_KEY",
+    );
+    expect(refusal(() => serializeOutward({ m: { "x.y": 1 } }, narrow, opts)).code).toBe(
+      "UNLISTED_FIELD",
+    );
+    // A non-string leaf at an unlisted array or root path refuses too.
+    expect(refusal(() => closeValue([1], narrow, opts)).code).toBe("UNLISTED_FIELD");
+    expect(refusal(() => closeValue(7, narrow, opts)).code).toBe("UNLISTED_FIELD");
+  });
+
+  it("B2: a closed(grammar) field holding a configured identity refuses (path and class only)", () => {
+    const ten: ReadonlyArray<[string, string]> = [
+      [SEED_USER.toUpperCase(), "username"],
+      [SEED_USER[0]?.toUpperCase() + SEED_USER.slice(1), "username"],
+      [`${SEED_USER}42`, "username"],
+      [`xy${SEED_USER}ab`, "username"],
+      [`build${SEED_HOST}`, "hostname"],
+      [FIRST, "identity"],
+      [`run-${FIRST.toLowerCase()}-7`, "identity"],
+      [`${FIRST}${LAST}`, "identity"],
+      [SEED_USER, "username"],
+      [SEED_HOST, "hostname"],
+    ];
+    for (const [value, cls] of ten) {
+      expect(narrow.fields["$.code"]?.kind).toBe("closed");
+      const e = refusal(() => closeValue({ code: value }, narrow, opts));
+      expect(e, value).toMatchObject({ code: "IDENTITY", path: "$.code", leakClass: cls });
+      noKey(e, value);
+      // Through the serializer and the writer too: nothing is written.
+      expect(refusal(() => serializeOutward({ code: value }, narrow, opts)).code).toBe("IDENTITY");
+    }
+    // A clean closed value is kept; a digest field gets the same check.
+    expect(closeValue({ code: "TIMEOUT_7" }, narrow, opts)).toEqual({ code: "TIMEOUT_7" });
+    expect(
+      refusal(() =>
+        closeValue({ sha: `${"0".repeat(60)}cafe` }, schema, {
+          identity: NOBODY,
+          identityStrings: ["cafe"],
+        }),
+      ).code,
+    ).toBe("IDENTITY");
+    // A detector finding (a key shape) in a closed field refuses as well.
+    expect(refusal(() => closeValue({ code: KEY }, narrow, { identity: NOBODY })).code).toBe(
+      "IDENTITY",
+    );
+  });
+
+  it("B2: a oneOf member is a reviewed constant (F1) and goes out as listed", () => {
+    const vocab: ClosedSchema = { tag: TAG, fields: { "$.k": oneOf("type", "key") } };
+    expect(closeValue({ k: "key" }, vocab, { identity: NOBODY, identityStrings: ["key"] })).toEqual(
+      { k: "key" },
+    );
+    expect(refusal(() => closeValue({ k: "Key" }, vocab, { identity: NOBODY })).code).toBe(
+      "GRAMMAR",
+    );
+  });
+
+  it("B3: a blob path takes only a Uint8Array or Buffer; every other byte carrier refuses", () => {
+    const planted = new TextEncoder().encode(POSIX_HOME);
+    const carriers: ReadonlyArray<[string, unknown]> = [
+      ["Uint8ClampedArray", Uint8ClampedArray.from(planted)],
+      ["Int8Array", Int8Array.from(planted)],
+      ["Uint16Array", Uint16Array.from(planted)],
+      ["number[]", Array.from(planted)],
+      ["ArrayBuffer", planted.slice().buffer],
+      ["DataView", new DataView(planted.slice().buffer)],
+      ["string", POSIX_HOME],
+      ["object", { 0: 47 }],
+      ["number", 47],
+    ];
+    for (const [name, v] of carriers) {
+      const e = refusal(() => closeValue({ b: v }, narrow, opts));
+      expect(e, name).toMatchObject({ code: "NOT_A_BLOB", path: "$.b" });
+      expectNoValue(e);
+    }
+    const sha = createHash("sha256").update(planted).digest("hex");
+    for (const v of [planted, Buffer.from(planted)])
+      expect(closeValue({ b: v }, narrow, opts)).toEqual({
+        b: { sha256: sha, bytes: planted.length },
+      });
+    // A byte carrier at a listed non-blob path, or at an unlisted one, refuses.
+    expect(refusal(() => closeValue({ code: Uint16Array.from(planted) }, narrow, opts)).code).toBe(
+      "GRAMMAR",
+    );
+    expect(
+      refusal(() => closeValue({ zz: new DataView(new ArrayBuffer(2)) }, narrow, opts)).code,
+    ).toBe("UNLISTED_FIELD");
+  });
+});
+
 describe("serializeOutward / writeOutward: canonical JSON, then the backstop", () => {
   it("encodes canonical JSON (sorted keys, no whitespace) plus a newline", () => {
     expect(serializeOutward({ sha: "b".repeat(64), id: "r1" }, schema, { identity: NOBODY })).toBe(
@@ -405,8 +551,15 @@ describe("serializeOutward / writeOutward: canonical JSON, then the backstop", (
     );
   });
 
-  it("the backstop refuses a leak a too-wide closed grammar let through", () => {
+  it("a too-wide closed grammar no longer lets a home path through (the field's own check)", () => {
     const e = refusal(() => serializeOutward({ free: POSIX_HOME }, schema, { identity: NOBODY }));
+    expect(e).toMatchObject({ code: "IDENTITY", path: "$.free", leakClass: "home-path" });
+    expectNoValue(e);
+  });
+
+  it("the backstop refuses a leak a careless vocabulary let through", () => {
+    const careless: ClosedSchema = { tag: TAG, fields: { "$.k": oneOf(POSIX_HOME) } };
+    const e = refusal(() => serializeOutward({ k: POSIX_HOME }, careless, { identity: NOBODY }));
     expect(e).toMatchObject({ code: "BACKSTOP", leakClass: "home-path" });
     expectNoValue(e);
   });

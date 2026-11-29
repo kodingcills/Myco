@@ -20,10 +20,18 @@
  *
  * 2. THE GENERIC ALLOWLIST CLOSER, for a new surface (such as the evidence-clip sidecar, B6 of
  *    `docs/product/demo-replay-and-verify-any-agent.md`). `closeValue(value, schema, options)`:
- *      - every string the output can hold sits at a JSON path listed in the schema (`[]` for any
- *        array index, `*` for any object key), with a treatment. A string at an unlisted path
- *        REFUSES (a new field is a reviewed change), naming the path, never the value;
- *      - `closed(grammar)` / `oneOf(...)`: written as is when it matches, else refused;
+ *      - every value the output can hold sits at a JSON path listed in the schema (`[]` for any
+ *        array index, `*` for any object key), with a treatment. Every object key must lead to a
+ *        listed path (a field or an ancestor of one) WHATEVER its value is: a number, boolean,
+ *        null, `{}` or `[]` under an unlisted key REFUSES like a string does (round 1, B1), and a
+ *        key holding path syntax (`.`, `[`, `]`, `*`) refuses. A refusal names the path template,
+ *        never a value or an unlisted key (a new field is a reviewed change);
+ *      - `closed(grammar)`: written as is when it matches AND holds no configured identity string
+ *        (the shared rule, `heldEntries`: folded, case-insensitive, by substring) and no detector
+ *        finding; a grammar miss refuses (`GRAMMAR`), an identity refuses (`IDENTITY`, lead
+ *        ruling 21:52Z item 1, as #612 D1 and #811 on the other surfaces; round 1, B2);
+ *      - `oneOf(...)`: a closed vocabulary of reviewed constants (F1): a member as is, else refused;
+ *      - `scalar`: a finite number, a boolean or null only;
  *      - `id`: written as is only when it is a closed id (`CLOSED_ID`) that is not a hash
  *        look-alike (`malformedHash`, #612 D2), holds no configured identity string (the shared
  *        rule, `heldEntries`) and has no detector finding; anything else is hashed. `id` is for
@@ -35,10 +43,13 @@
  *        Never pattern-redacted: patterns keep missing path forms (#553's probe corpus);
  *      - `textRef`: `{ sha256, length }` of the raw value (#553's TextRef);
  *      - `placeholder(value)`: always the fixed placeholder;
- *      - `blob`: a byte array becomes `{ sha256, bytes }`. Blob content is never carried
- *        (digest-only, lead ruling 2026-11-26 21:52Z);
- *      - numbers, booleans and null pass through; a non-finite number refuses. Object keys under
- *        a `*` segment must be closed ids holding no identity, else the write refuses.
+ *      - `blob`: a `Uint8Array` (or `Buffer`) becomes `{ sha256, bytes }`. Blob content is never
+ *        carried (digest-only, lead ruling 2026-11-26 21:52Z item 2): anything else at a blob
+ *        path (another typed array, an `ArrayBuffer`, a `DataView`, a `number[]`, a string)
+ *        refuses (`NOT_A_BLOB`, round 1, B3), and a byte array at a non-blob path refuses;
+ *      - numbers, booleans and null pass at a LISTED path only; a non-finite number refuses.
+ *        Object keys under a `*` segment must be closed ids holding no identity, else the write
+ *        refuses.
  *    THE hashed form is the one every surface uses (lead ruling 23:06Z): `h-` plus the first 60
  *    hex of sha256(`<tag>` NUL value). PROVENANCE (#579): an input already in that form is kept
  *    only when the caller's `HashLedger` recorded it at that field's exact scope
@@ -79,15 +90,19 @@ export type RefusalCode =
   | "GRAMMAR"
   | "BAD_KEY"
   | "NOT_A_BLOB"
+  | "IDENTITY"
   | "BAD_PATH"
   | "BACKSTOP";
+
+/** A refusal's class: a detector class, or a configured identity string (`IDENTITY` only). */
+export type OutwardClass = LeakClass | "identity";
 
 /** Refused output: names the path (a JSON path template or a file) and the reason, never a value. */
 export class OutwardRefused extends Error {
   constructor(
     readonly code: RefusalCode,
     readonly path: string,
-    readonly leakClass?: LeakClass,
+    readonly leakClass?: OutwardClass,
   ) {
     super(`outward write refused: ${code} at ${path}${leakClass ? ` (${leakClass})` : ""}`);
     this.name = "OutwardRefused";
@@ -300,26 +315,43 @@ export function replaceOutwardFile(
 /** A closed id (#553): starts alphanumeric, then letters, digits, `.`, `_`, `-`; at most 128. */
 export const CLOSED_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export const HEX64 = /^[0-9a-f]{64}$/;
-/** Configured identity strings are matched from this many folded characters (as track U). */
-export const IDENTITY_WHOLE_MIN = 3;
+/**
+ * A configured string (whole) is matched from this many folded characters. A COPY of #811's
+ * shared `IDENTITY_WHOLE_MIN_CHARS` (2, Q's floor, the strictest), held here only until #811
+ * lands `src/export-guard/identity-words.ts`'s constant on main; then this imports it.
+ */
+export const IDENTITY_WHOLE_MIN_CHARS = 2;
 
 export type Treatment =
   | { readonly kind: "text" }
   | { readonly kind: "textRef" }
   | { readonly kind: "id" }
   | { readonly kind: "closed"; readonly grammar: RegExp }
+  | { readonly kind: "oneOf"; readonly values: ReadonlySet<string> }
   | { readonly kind: "placeholder"; readonly value: string }
+  | { readonly kind: "scalar" }
   | { readonly kind: "blob" };
 
 export const text: Treatment = { kind: "text" };
 export const textRef: Treatment = { kind: "textRef" };
 export const id: Treatment = { kind: "id" };
 export const blob: Treatment = { kind: "blob" };
+/** A path that holds only a finite number, a boolean or null (a string there refuses). */
+export const scalar: Treatment = { kind: "scalar" };
+/**
+ * A short closed field (a code, a token): written as is only when it matches `grammar` AND holds
+ * no configured identity string and no detector finding (lead ruling 21:52Z item 1); a grammar
+ * miss refuses (`GRAMMAR`), an identity refuses (`IDENTITY`), naming the path and class only.
+ */
 export const closed = (grammar: RegExp): Treatment => ({ kind: "closed", grammar });
-export const oneOf = (...values: readonly string[]): Treatment =>
-  closed(
-    new RegExp(`^(?:${values.map((v) => v.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("|")})$`),
-  );
+/**
+ * A closed VOCABULARY (lead ruling F1, 22:18Z): its members are reviewed constants listed in the
+ * schema, so a member goes out as written; anything else refuses (`GRAMMAR`).
+ */
+export const oneOf = (...values: readonly string[]): Treatment => ({
+  kind: "oneOf",
+  values: new Set(values),
+});
 export const digest: Treatment = closed(HEX64);
 export const placeholder = (value: string): Treatment => {
   if (!/^<[a-z0-9.-]{1,32}>$/.test(value)) throw new Error("a placeholder is `<lower-token>`");
@@ -338,7 +370,7 @@ export interface CloseOptions extends BackstopOptions {
   readonly ledger?: HashLedger;
   /** The owning artifact a scope binds to (an episode id, a run id, a clip id). Default `""`. */
   readonly owner?: string;
-  /** Configured identity strings (a full name, a guest account) an id must not hold. */
+  /** Configured identity strings (a full name, a guest account) an id or closed field must not hold. */
   readonly identityStrings?: readonly string[];
 }
 
@@ -356,14 +388,17 @@ export const templateOf = (path: string) => path.replace(/\[\d+\]/g, "[]");
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+/** A schema pattern (`*` = one key) as a regex over a path template. */
+const patternRe = (pattern: string) =>
+  new RegExp(`^${pattern.split("*").map(escapeRe).join("[^.[\\]]+")}$`);
+
 function lookup(schema: ClosedSchema, path: string): Treatment | undefined {
   const t = templateOf(path);
   const exact = schema.fields[t];
   if (exact !== undefined) return exact;
   for (const [pattern, treatment] of Object.entries(schema.fields)) {
     if (!pattern.includes("*")) continue;
-    const re = new RegExp(`^${pattern.split("*").map(escapeRe).join("[^.[\\]]+")}$`);
-    if (re.test(t)) return treatment;
+    if (patternRe(pattern).test(t)) return treatment;
   }
   return undefined;
 }
@@ -375,31 +410,57 @@ function hasWildcardFor(schema: ClosedSchema, path: string): boolean {
   );
 }
 
+/**
+ * Whether `path` is LISTED: a field of the schema, or an ancestor of one (`$.a` when `$.a.b` or
+ * `$.a[].b` is listed). Every object key must lead to a listed path, whatever its value holds
+ * (round 1, B1): a key is written as is, so an unlisted key is free text.
+ */
+function isListed(schema: ClosedSchema, path: string): boolean {
+  if (lookup(schema, path) !== undefined) return true;
+  const t = templateOf(path);
+  for (const pattern of Object.keys(schema.fields))
+    for (let i = 1; i < pattern.length; i++)
+      if ((pattern[i] === "." || pattern[i] === "[") && patternRe(pattern.slice(0, i)).test(t))
+        return true;
+  return false;
+}
+
+/** Path syntax inside a key would let it pose as several listed segments (`a.b`, `x[0]`). */
+const KEY_PATH_SYNTAX = /[.[\]*]/;
+
 interface Guard {
   readonly identity: Identity;
   readonly entries: readonly IdentityPair[];
 }
 
+/**
+ * The class of the first configured identity string (folded, by substring: the shared rule,
+ * `heldEntries`) or detector finding `value` holds, or `undefined` when it holds none.
+ */
+function identityIn(value: string, guard: Guard): OutwardClass | undefined {
+  const held = heldEntries(value, guard.entries, IDENTITY_WHOLE_MIN_CHARS)[0];
+  if (held !== undefined) {
+    const kind = guard.entries[held]?.[0];
+    return kind === "username" || kind === "hostname" ? kind : "identity";
+  }
+  return classesIn(value, { identity: guard.identity })[0];
+}
+
 /** An id may go out as written: a closed id, no hash look-alike, no identity, no detector finding. */
 function verbatimId(value: string, guard: Guard): boolean {
-  return (
-    CLOSED_ID.test(value) &&
-    !malformedHash(value) &&
-    heldEntries(value, guard.entries, IDENTITY_WHOLE_MIN).length === 0 &&
-    classesIn(value, { identity: guard.identity }).length === 0
-  );
+  return CLOSED_ID.test(value) && !malformedHash(value) && identityIn(value, guard) === undefined;
 }
 
 function treatString(
+  t: Treatment,
   schema: ClosedSchema,
   path: string,
+  shown: string,
   value: string,
   guard: Guard,
   ledger: HashLedger,
   owner: string,
 ): unknown {
-  const t = lookup(schema, path);
-  if (t === undefined) throw new OutwardRefused("UNLISTED_FIELD", templateOf(path));
   const hash = (raw: string) => hashedValue(schema.tag, raw);
   switch (t.kind) {
     case "text":
@@ -409,13 +470,22 @@ function treatString(
       return verbatimId(value, guard) ? value : hash(value);
     case "textRef":
       return { sha256: outwardDigest(schema.tag, value), length: value.length };
-    case "closed":
-      if (!t.grammar.test(value)) throw new OutwardRefused("GRAMMAR", templateOf(path));
+    case "closed": {
+      if (!t.grammar.test(value)) throw new OutwardRefused("GRAMMAR", shown);
+      // Ruling 21:52Z item 1 (#612 D1, #811): an identity in a short closed field refuses.
+      const found = identityIn(value, guard);
+      if (found !== undefined) throw new OutwardRefused("IDENTITY", shown, found);
+      return value;
+    }
+    case "oneOf":
+      if (!t.values.has(value)) throw new OutwardRefused("GRAMMAR", shown);
       return value;
     case "placeholder":
       return t.value;
+    case "scalar":
+      throw new OutwardRefused("GRAMMAR", shown);
     case "blob":
-      throw new OutwardRefused("NOT_A_BLOB", templateOf(path));
+      throw new OutwardRefused("NOT_A_BLOB", shown);
   }
 }
 
@@ -435,32 +505,53 @@ export function closeValue(
   const guard: Guard = { identity, entries };
   const ledger = options.ledger ?? NO_LEDGER;
   const owner = options.owner ?? "";
-  const walk = (node: unknown, path: string): unknown => {
-    if (typeof node === "string") return treatString(schema, path, node, guard, ledger, owner);
-    if (node instanceof Uint8Array) {
-      const t = lookup(schema, path);
-      if (t === undefined) throw new OutwardRefused("UNLISTED_FIELD", templateOf(path));
-      if (t.kind !== "blob") throw new OutwardRefused("GRAMMAR", templateOf(path));
+  // `path` is the real path (lookups, ledger scopes); `shown` is what a refusal names: the path
+  // with every key under `*` written as `*` and every index as `[]`, so it holds no value.
+  const walk = (node: unknown, path: string, shown: string): unknown => {
+    const t = lookup(schema, path);
+    // Blobs are digest-only (ruling 21:52Z item 2): a blob path takes a Uint8Array (or Buffer)
+    // and nothing else; any other typed array, ArrayBuffer, DataView or number[] refuses (B3).
+    if (t?.kind === "blob") {
+      if (!(node instanceof Uint8Array)) throw new OutwardRefused("NOT_A_BLOB", shown);
       return { sha256: createHash("sha256").update(node).digest("hex"), bytes: node.length };
     }
-    if (Array.isArray(node)) return node.map((item, i) => walk(item, `${path}[${i}]`));
+    if (ArrayBuffer.isView(node) || node instanceof ArrayBuffer)
+      throw new OutwardRefused(t === undefined ? "UNLISTED_FIELD" : "GRAMMAR", shown);
+    if (typeof node === "string") {
+      if (t === undefined) throw new OutwardRefused("UNLISTED_FIELD", shown);
+      return treatString(t, schema, path, shown, node, guard, ledger, owner);
+    }
+    if (Array.isArray(node))
+      return node.map((item, i) => walk(item, `${path}[${i}]`, `${shown}[]`));
     if (node !== null && typeof node === "object") {
       const wild = hasWildcardFor(schema, path);
       return Object.fromEntries(
         Object.entries(node).map(([k, v]) => {
-          // A key is outward text too: under `*` it must be a closed id holding no identity;
-          // elsewhere the path itself must be listed (an unlisted key refuses at its leaves).
-          if (wild && !verbatimId(k, guard))
-            throw new OutwardRefused("BAD_KEY", `${templateOf(path)}.*`);
-          return [k, walk(v, `${path}.${k}`)];
+          // A key is outward text too (B1): it must lead to a listed path whatever its value is
+          // (a number, a boolean, null, {} or []); under `*` it must also be a closed id holding
+          // no identity. A refusal names the parent and withholds the key.
+          if (wild && !verbatimId(k, guard)) throw new OutwardRefused("BAD_KEY", `${shown}.*`);
+          const child = `${path}.${k}`;
+          if (KEY_PATH_SYNTAX.test(k) || !isListed(schema, child))
+            throw new OutwardRefused("UNLISTED_FIELD", `${shown}.<key withheld>`);
+          return [k, walk(v, child, `${shown}.${wild ? "*" : k}`)];
         }),
       );
     }
-    if (typeof node === "number" && !Number.isFinite(node))
-      throw new OutwardRefused("GRAMMAR", templateOf(path));
-    return node; // number, boolean, null, undefined (dropped by JSON)
+    // A leaf that is not a string: listed paths only (B1), finite numbers, booleans and null.
+    if (node === undefined) return node; // dropped by JSON
+    if (t === undefined) throw new OutwardRefused("UNLISTED_FIELD", shown);
+    if (
+      !(
+        node === null ||
+        typeof node === "boolean" ||
+        (typeof node === "number" && Number.isFinite(node))
+      )
+    )
+      throw new OutwardRefused("GRAMMAR", shown);
+    return node;
   };
-  return walk(value, "$");
+  return walk(value, "$", "$");
 }
 
 /** Canonical JSON: object keys sorted, no whitespace. */
