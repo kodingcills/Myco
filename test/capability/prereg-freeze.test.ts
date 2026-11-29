@@ -91,7 +91,20 @@ describe("checkPreregFreeze: run data locks the pre-registration it references",
     expect(r).toMatchObject({ ok: true, locked: [V1], violations: [] });
   });
 
-  it.each(PREREG_REFERENCE_KEYS)("reads every track's pack member: %s", (key) => {
+  // The member each track's packs record the hash under (written out here, not read from the
+  // module, so a key dropped from the module fails this test).
+  const PACK_MEMBERS = [
+    ["I, P, S", "preregSha256"],
+    ["J", "packPreregHash"],
+    ["K", "preregistrationHash"],
+    ["M, R, V", "preregHash"],
+  ] as const;
+
+  it("the module reads exactly the members the eight tracks' packs use", () => {
+    expect([...PREREG_REFERENCE_KEYS].sort()).toEqual(PACK_MEMBERS.map(([, k]) => k).sort());
+  });
+
+  it.each(PACK_MEMBERS)("reads track %s's pack member %s", (_tracks, key) => {
     const r = checkPreregFreeze({
       preregs: [{ path: V1, hash: H2 }],
       runData: [{ path: "p.json", text: `{"rows":[{"${key}":"${H1}"}]}` }],
