@@ -224,6 +224,11 @@ export const benchmarkArmRowSchema: JsonSchema = {
         seed: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$" },
       },
     },
+    /**
+     * Present only on rows from a Windows-path plumbing check (#756), never on evidence rows.
+     * Every benchmark check and every M2 pack check refuses a row that carries it.
+     */
+    plumbing: { const: true },
   },
 };
 
