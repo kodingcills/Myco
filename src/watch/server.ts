@@ -94,6 +94,10 @@ export interface WatchState {
   /** Earlier events left out because the state carries at most `maxEvents`. */
   readonly omitted: number;
   readonly skipped: number;
+  /**
+   * A decision log is there to show: a regular file at the log path (or, with per-run logs, at
+   * any run's). A FIFO or a directory there is never read, so it is not a log (#824 nit 2).
+   */
   readonly logPresent: boolean;
   /** The followed pilot run, or null (no `pilot` source, or the backstop refused the view). */
   readonly pilot: PilotView | null;
@@ -361,7 +365,7 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
       tail.poll();
       const log = tail.snapshot();
       const projected = projectDecisions(log.records, { runs, tasks });
-      return { ...projected, malformed: log.malformed, present: log.present };
+      return { ...projected, malformed: log.malformed, present: log.regular };
     }
     const events: WatchEvent[] = [];
     let skipped = 0;
@@ -374,7 +378,7 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
       for (const event of projected.events) events.push({ ...event, seq: events.length + 1 });
       skipped += projected.skipped;
       malformed += log.malformed;
-      present ||= log.present;
+      present ||= log.regular;
     }
     return { events, skipped, malformed, present };
   };
