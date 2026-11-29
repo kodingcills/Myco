@@ -10,9 +10,10 @@
  * Export reads the run read-only (frames and manifest `O_RDONLY | O_NOFOLLOW`, through the
  * watch view's frame source and redaction) and writes exactly one file, `--out`. Before anything
  * is read, `--out` is checked with proof's `--out` helpers (#776): it must resolve to one target,
- * must not be a symlink, and must lie outside every input directory (the frames, the decision
- * log's and each identity file's). The resolved target is then created with
- * `O_CREAT | O_EXCL | O_NOFOLLOW` (an existing path is refused, never overwritten). Every
+ * must not be a symlink, must lie outside every input directory (the frames, the decision
+ * log's and each identity file's), and nothing may exist there yet. The identity files are read
+ * next, then the run. The resolved target is created with `O_CREAT | O_EXCL | O_NOFOLLOW`, so a
+ * path that appears in between is refused too, never overwritten. Every
  * exported frame carries the MOCK watermark and, whole, the band line `GATE MYCO.GATE/V1  MOCK ·
  * NOT EVIDENCE`: a `--width` under 462 px, a content area under 58 px, or a line 1 that would
  * not fit is refused with CLIP_BUDGET, never cut (verdict #714 B1). No flag turns the watermark
@@ -23,7 +24,7 @@
  * PR accepts no sidecar at all (the evidence clip and its sidecar are build PR B6), so any
  * sidecar is refused with CLIP_SCHEMA. Nothing here ever exits 0 from verify.
  */
-import { closeSync, constants, openSync, writeSync } from "node:fs";
+import { closeSync, constants, lstatSync, openSync, writeSync } from "node:fs";
 import type { Writable } from "node:stream";
 import { isSafeId } from "../../gate/api.ts";
 import { ProofExportError } from "../../proof/bundle.ts";
@@ -132,15 +133,17 @@ function writeExclusive(path: string, bytes: Buffer): boolean {
 
 /**
  * The one target `--out` resolves to (`resolveOut`, #776), or null when it is refused: it does
- * not resolve to one target, it is a symlink (dangling or not), or it lies inside any input
- * directory (each in its kernel and textual forms). Existing files are refused later, by the
- * exclusive create.
+ * not resolve to one target, it is a symlink (dangling or not), it lies inside any input
+ * directory (each in its kernel and textual forms), or something already exists there. All of
+ * it is checked before any input is read (verdict #714 NB4); the exclusive create at the write
+ * still refuses a path that appears in between.
  */
 function checkOut(out: string, roots: readonly string[]): string | null {
   try {
     // Resolves `out` to one target, refuses a symlink there, and refuses a target inside any root.
     assertOutOutside(out, roots);
-    return resolveOut(out);
+    const target = resolveOut(out);
+    return lstatSync(target, { throwIfNoEntry: false }) === undefined ? target : null;
   } catch (error) {
     if (error instanceof ProofExportError) return null;
     throw error;
@@ -150,6 +153,16 @@ function checkOut(out: string, roots: readonly string[]): string | null {
 function refuse(io: { stdout: Writable; stderr: Writable }, json: boolean, code: ClipCode): number {
   if (json) io.stdout.write(`${JSON.stringify({ ok: false, code })}\n`);
   else io.stderr.write(`myco clip: refused: ${code}\n`);
+  return EXIT_REFUSED;
+}
+
+/** An identity file that cannot be read: fixed text, never the path. Nothing was read or written. */
+function refuseIdentity(io: { stdout: Writable; stderr: Writable }, json: boolean): number {
+  if (json) io.stdout.write(`${JSON.stringify({ ok: false, identity: "unreadable" })}\n`);
+  else
+    io.stderr.write(
+      "myco clip: refused: --identity-file or --user-file cannot be read (nothing written)\n",
+    );
   return EXIT_REFUSED;
 }
 
@@ -204,6 +217,14 @@ function runExport(
     ...identityFiles.flatMap((p) => fileRoots(p)),
   ]);
   if (target === null) return refuseOut(io, json);
+  // The identity files next, before any frame or log is read: the guard must exist first.
+  let names: string[];
+  try {
+    names = identityFiles.flatMap((p) => readIdentityLines(p));
+  } catch {
+    return refuseIdentity(io, json);
+  }
+  const guard = guardWithHost({ names, homes: [] });
   const source = directoryFrameSource(
     frameRoot,
     framesDir !== undefined ? "per-run" : "sealed",
@@ -221,10 +242,6 @@ function runExport(
     frameCount: source.count(runId),
     frameBytes: (index) => source.read(runId, index)?.bytes ?? null,
     log: log ?? Buffer.alloc(0),
-  });
-  const guard = guardWithHost({
-    names: identityFiles.flatMap((p) => readIdentityLines(p)),
-    homes: [],
   });
   const preview = exportMockPreview({
     runId,
@@ -290,7 +307,11 @@ export function clipMain(
       io.stderr.write(`myco clip: ${error.message}\n${CLIP_USAGE}`);
       return EXIT_USAGE;
     }
-    io.stderr.write("myco clip: refused: CLIP_FRAME_REFUSED\n");
+    // Anything else is not a refusal the export decided: fixed text that claims no CLIP_* code
+    // (round 1 printed CLIP_FRAME_REFUSED), and JSON when --json was given (verdict #714 nit 1).
+    if (rest.includes("--json"))
+      io.stdout.write(`${JSON.stringify({ ok: false, error: "internal" })}\n`);
+    else io.stderr.write("myco clip: refused: internal error\n");
     return EXIT_REFUSED;
   }
 }

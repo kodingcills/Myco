@@ -188,6 +188,81 @@ describe("myco clip export (RS-14)", () => {
     expect(readdirSync(outside).sort()).toEqual(["dangling.gif", "into-frames", "ok.gif"]);
   });
 
+  it("an existing --out is refused before any input is read: a tampered or missing input still gets the --out refusal (verdict #714 NB4)", async () => {
+    const rec = await recordedRun();
+    // A tampered frame: read first, it would refuse the clip with CLIP_TIMELINE.
+    writeFileSync(join(rec.root, RUN, "frame-001.png"), MARKER);
+    const outDir = tempDir("myco-clip-out-");
+    const existing = join(outDir, "taken.gif");
+    writeFileSync(existing, MARKER);
+    const c = capture();
+    expect(clipMain(exportArgs(rec.root, rec.log, existing, ["--json"]), c.io, WITH_OCR)).toBe(1);
+    expect(JSON.parse(c.out())).toEqual({ ok: false, out: "refused" });
+    // Inputs that do not exist at all: still the --out refusal, so no input was read first.
+    const nowhere = join(tempDir("myco-clip-none-"), "no-such");
+    const d = capture();
+    const missing = exportArgs(join(nowhere, "frames"), join(nowhere, "log.jsonl"), existing, [
+      "--json",
+    ]);
+    expect(clipMain(missing, d.io, WITH_OCR)).toBe(1);
+    expect(JSON.parse(d.out())).toEqual({ ok: false, out: "refused" });
+    expect(readFileSync(existing, "utf8")).toBe(MARKER);
+    expect(readdirSync(outDir)).toEqual(["taken.gif"]);
+  });
+
+  it("an identity file that cannot be read is refused with fixed text before any frame is read, --json honoured (verdict #714 nit 1)", async () => {
+    const rec = await recordedRun();
+    const outDir = tempDir("myco-clip-out-");
+    const missingFile = join(tempDir("myco-clip-id-"), "missing.txt");
+    // Nested, so the "file's directory" (an input root) is not the system temp directory.
+    const aDirectory = join(tempDir("myco-clip-id-dir-"), "names");
+    mkdirSync(aDirectory);
+    for (const [flag, bad] of [
+      ["--identity-file", missingFile],
+      ["--identity-file", aDirectory],
+      ["--user-file", missingFile],
+    ] as const)
+      for (const json of [true, false]) {
+        const c = capture();
+        const extra = [flag, bad, ...(json ? ["--json"] : [])];
+        const args = exportArgs(rec.root, rec.log, join(outDir, "c.gif"), extra);
+        expect(clipMain(args, c.io, WITH_OCR), `${flag} ${json}`).toBe(1);
+        if (json)
+          expect(JSON.parse(c.out()), `${flag} ${bad.slice(-8)}`).toEqual({
+            ok: false,
+            identity: "unreadable",
+          });
+        else
+          expect(c.err()).toBe(
+            "myco clip: refused: --identity-file or --user-file cannot be read (nothing written)\n",
+          );
+        expect(c.out() + c.err()).not.toMatch(/CLIP_FRAME_REFUSED|missing\.txt|myco-clip-id/);
+      }
+    expect(readdirSync(outDir)).toEqual([]);
+  });
+
+  it("an unexpected failure claims no CLIP code and honours --json (verdict #714 nit 1)", async () => {
+    const rec = await recordedRun();
+    for (const json of [true, false]) {
+      // A stdout whose first write (the success summary) throws: an error the export did not
+      // decide, after the GIF was written.
+      const c = capture();
+      const write = c.io.stdout.write.bind(c.io.stdout);
+      let calls = 0;
+      c.io.stdout.write = ((...args: Parameters<typeof write>) => {
+        calls += 1;
+        if (calls === 1) throw new Error("stdout failed");
+        return write(...args);
+      }) as typeof write;
+      const out = join(tempDir("myco-clip-out-"), "c.gif");
+      const args = exportArgs(rec.root, rec.log, out, json ? ["--json"] : []);
+      expect(clipMain(args, c.io, WITH_OCR)).toBe(1);
+      if (json) expect(JSON.parse(c.out())).toEqual({ ok: false, error: "internal" });
+      else expect(c.err()).toBe("myco clip: refused: internal error\n");
+      expect(c.out() + c.err()).not.toContain("CLIP_");
+    }
+  });
+
   it("refuses with codes only and writes nothing: an edited frame (CLIP_TIMELINE), a bad span", async () => {
     const rec = await recordedRun();
     writeFileSync(join(rec.root, RUN, "frame-001.png"), MARKER);
