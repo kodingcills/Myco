@@ -59,6 +59,7 @@ import { type AgentLaunchPlan, auditAgentLaunch } from "../integrity/launch.ts";
 import type { CaptureInput } from "../integrity/vault.ts";
 import { newVaultKey, VerdictVault } from "../integrity/vault.ts";
 import { AB_EXPERIMENT, loadPrereg, realRunRefusals } from "./ab-prereg.ts";
+import { ApiKeyPathFault, HarnessFault } from "./claude-cli.ts";
 import { backoffS, configSha256, correctionPolicy, type PilotConfig } from "./config.ts";
 import { estimateCost, type TokenUsage } from "./cost.ts";
 import { trialLaunchPlan } from "./launch.ts";
@@ -73,6 +74,12 @@ import {
   taskStatus,
   transientFaultCounts,
 } from "./ledger.ts";
+import {
+  NO_TRANSPORT_PHASES,
+  type PhaseTimingFields,
+  type TransportPhases,
+} from "./phase-timing.ts";
+import { GATE_CHECK_FILE, gateCheckRecord } from "./plumbing.ts";
 
 /**
  * Why a run stopped fail-closed, with no retry loop (TIF-274 live driver). `auth`: the CLI's
@@ -85,30 +92,11 @@ import {
  */
 export type StopCode = "auth" | "billing" | "api-key" | "repeat-failure" | "usage-limit";
 
-/** A fault of the harness, not the agent: the only kind of attempt that is ever re-run. */
-export class HarnessFault extends Error {
-  readonly harnessClass: PilotHarnessClass;
-  /** Tokens the agent used before the fault, when the transport measured them. */
-  readonly usage: TokenUsage | null;
-  constructor(harnessClass: PilotHarnessClass, message: string, usage: TokenUsage | null = null) {
-    super(message);
-    this.name = "HarnessFault";
-    this.harnessClass = harnessClass;
-    this.usage = usage;
-  }
-}
-
 /**
- * The CLI ran (or would run) on an API key instead of the operator's subscription. Recorded as
- * an `auth` fault, and it stops the run at once with code `api-key`: never retried, never an
- * agent outcome.
+ * `HarnessFault` and `ApiKeyPathFault` are defined in `claude-cli.ts` (dependency-free,
+ * TIF-268), so the hcu+shell arm throws the very same fault classes; re-exported unchanged.
  */
-export class ApiKeyPathFault extends HarnessFault {
-  constructor(message: string, usage: TokenUsage | null = null) {
-    super("auth", message, usage);
-    this.name = "ApiKeyPathFault";
-  }
-}
+export { ApiKeyPathFault, HarnessFault };
 
 /** The fail-closed stop a fault demands, or null when the fault is re-run in place. */
 export function stopCodeOf(fault: HarnessFault): Exclude<StopCode, "repeat-failure"> | null {
@@ -149,6 +137,12 @@ export interface PilotTransport {
   runAgent(plan: AgentLaunchPlan, gate: Gate | null): Promise<void>;
   captureAfterStop(): Promise<CaptureInput>;
   report(): AgentReport;
+  /**
+   * #751: the phases this transport measured itself (reset, deploy, open, seed, agent, model),
+   * as far as the attempt got; unmeasured phases are null. Absent: none measured. Measurement
+   * only: the runner copies them onto the arm row's `cost` and nothing decides on them.
+   */
+  phases?(): TransportPhases;
 }
 
 export interface PilotDriver {
@@ -230,6 +224,15 @@ export interface PilotRunOptions {
    * reviewed). Never spends the trial's attempt budget.
    */
   readonly maxTransientRetriesPerTrial?: number;
+  /**
+   * #756 plumbing mode (`src/pilot/plumbing.ts`): run exactly ONE trial (the config's first),
+   * once, in a fresh directory. The header records the plan hash and the trial base, every arm
+   * row carries `plumbing: true` (never evidence), the harness's post-stop gate check is
+   * recorded codes-only beside the trial (`gate-check.json`), and a harness fault stops the run
+   * (a plumbing problem: it blocks the measured run, it is never re-run into a count). A
+   * directory with any attempt already in it is refused: a new check is a new directory.
+   */
+  readonly plumbing?: { readonly trialBase: string };
 }
 
 export interface PilotRunResult {
@@ -324,6 +327,19 @@ export function harnessFaultRow(
   };
 }
 
+/**
+ * The recorded arm rows whose `trialSnapshot` is not the plan's (#770), as
+ * `<trialKey>: <recorded>`; empty when every row ran on it.
+ */
+export function trialSnapshotMismatches(
+  ends: readonly { readonly trialKey: string; readonly armRow: BenchmarkArmRow | null }[],
+  planSnapshot: string,
+): string[] {
+  return ends
+    .filter((e) => e.armRow !== null && e.armRow.trialSnapshot !== planSnapshot)
+    .map((e) => `${e.trialKey}: ${JSON.stringify(e.armRow?.trialSnapshot ?? null)}`);
+}
+
 export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
   const { config, driver } = opts;
   const sleep = opts.sleep ?? realSleep;
@@ -364,13 +380,37 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
   });
   const prefix = opts.trialKeyPrefix ?? "r1p";
   if (!/^[a-z0-9-]{1,32}$/.test(prefix)) throw new Error(`bad trial-key prefix ${prefix}`);
-  const label = (row: BenchmarkArmRow): BenchmarkArmRow =>
-    opts.armRowLabel === undefined ? row : { ...row, ...opts.armRowLabel };
+  const plumbing = opts.plumbing;
+  if (
+    plumbing !== undefined &&
+    (opts.only !== undefined ||
+      opts.armRowLabel !== undefined ||
+      opts.attemptSink !== undefined ||
+      config.experiment !== undefined ||
+      config.corrections !== undefined)
+  )
+    throw new Error(
+      "a plumbing check runs the R1 plan's first trial alone: no chunk, no experiment label, no A/B arm",
+    );
+  if (plumbing !== undefined && !/^[A-Za-z0-9._-]{1,64}$/.test(plumbing.trialBase))
+    throw new Error(`bad plumbing trial base ${plumbing.trialBase}`);
+  // Every arm row records the snapshot its trial ran on (#770): the plan's, the one the VM step
+  // named to the reset. A plumbing row (#756) is also labelled `plumbing: true`.
+  const label = (row: BenchmarkArmRow): BenchmarkArmRow => ({
+    ...row,
+    ...opts.armRowLabel,
+    trialSnapshot: config.trialSnapshot,
+    ...(plumbing === undefined ? {} : { plumbing: true as const }),
+  });
   const inConfig = new Set(config.trials);
   for (const id of opts.only ?? [])
     if (!inConfig.has(id)) throw new Error(`chunk task ${id} is not one of the config's trials`);
   const runnable =
-    opts.only === undefined ? tasks : opts.only.map((id) => byId.get(id) as BenchmarkTask);
+    plumbing !== undefined
+      ? tasks.slice(0, 1)
+      : opts.only === undefined
+        ? tasks
+        : opts.only.map((id) => byId.get(id) as BenchmarkTask);
   const policy = correctionPolicy(config);
 
   mkdirSync(join(outDir, "trials"), { recursive: true });
@@ -397,10 +437,38 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         state.header.plannerModelId !== opts.plannerModelId
       )
         throw new Error(`${ledgerPath} was written by a different run mode or planner`);
+      // #756: a plumbing directory is never resumed as a measured run, nor the reverse.
+      const recorded = state.header.plumbing;
+      if (
+        (recorded === undefined) !== (plumbing === undefined) ||
+        (recorded !== undefined &&
+          (recorded.planSha256 !== sha || recorded.trialBase !== plumbing?.trialBase))
+      )
+        throw new Error(
+          `${ledgerPath}: a plumbing-check directory and a measured run never share a directory (or the plumbing plan or trial base changed)`,
+        );
+      // #770: every recorded row must have run on the plan's snapshot. A row on another base
+      // (or one with none) is never resumed under this plan.
+      const off = trialSnapshotMismatches(state.ends, config.trialSnapshot);
+      if (off.length > 0)
+        throw new Error(
+          `${ledgerPath} holds ${off.length} row(s) not recorded on the plan's trial snapshot ${config.trialSnapshot} (${off.slice(0, 5).join(", ")}): refusing to resume`,
+        );
     }
+    if (plumbing !== undefined && state.byTask.size > 0)
+      throw new Error(
+        `${ledgerPath}: a plumbing check runs one trial once; this directory already holds an attempt, so a new check needs a new directory`,
+      );
     const ledger = new AttemptLedger(ledgerPath, state.torn);
     if (state.header === null)
-      ledger.header({ configSha256: sha, simulated, plannerModelId: opts.plannerModelId });
+      ledger.header({
+        configSha256: sha,
+        simulated,
+        plannerModelId: opts.plannerModelId,
+        ...(plumbing === undefined
+          ? {}
+          : { plumbing: { planSha256: sha, trialBase: plumbing.trialBase } }),
+      });
 
     const attempts = new Map<string, AttemptRecord[]>();
     for (const [k, v] of state.byTask) attempts.set(k, [...v]);
@@ -487,6 +555,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
 
     const runAttempt = async (
       task: BenchmarkTask,
+      start: Pick<PhaseTimingFields, "startWaitMs" | "startSpacingMs">,
     ): Promise<"decided" | "faulted" | "exhausted"> => {
       const st = taskStatus(attempts.get(task.taskId), config.pacing.maxAttemptsPerTrial);
       if (st.kind !== "open") return "exhausted";
@@ -539,14 +608,35 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         signal: controller.signal,
       });
       let captured: CaptureInput | null = null;
+      // #751: the capture's own clock reads; measurement only (nothing below decides on them).
+      let captureStartAt: number | null = null;
+      let captureEndAt: number | null = null;
       const transport = {
         runAgent: (p: AgentLaunchPlan, gate: Gate | null) => inner.runAgent(p, gate),
         captureAfterStop: async () => {
+          captureStartAt = now();
           captured = await inner.captureAfterStop();
+          captureEndAt = now();
           return captured;
         },
       };
       const t0 = now();
+      /** The #751 phase fields for the row whose wall clock ends at `wallEndAt`. */
+      const timing = (wallEndAt: number): PhaseTimingFields => {
+        const s = captureStartAt as number | null;
+        const e = captureEndAt as number | null;
+        return {
+          ...(inner.phases?.() ?? NO_TRANSPORT_PHASES),
+          captureMs: s === null || e === null ? null : e - s,
+          postStopGateMs: e === null ? null : wallEndAt - e,
+          ...start,
+        };
+      };
+      /** The row's cost: the wall clock and the #751 phases read at the same instant. */
+      const costOf = (modelUsd: number | null): BenchmarkArmRow["cost"] => {
+        const wallEndAt = now();
+        return { modelUsd, wallClockS: (wallEndAt - t0) / 1000, vmS: null, ...timing(wallEndAt) };
+      };
       const common = {
         taskId: task.taskId,
         trialKey,
@@ -576,11 +666,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
                 outcome: { status: "unregistrable", reason: reg.reason },
                 agentClaim: rep.claim,
                 persisted: persistedOf(),
-                cost: {
-                  modelUsd: cost.estimatedModelUsd,
-                  wallClockS: (now() - t0) / 1000,
-                  vmS: null,
-                },
+                cost: costOf(cost.estimatedModelUsd),
               },
               opts.published,
             ),
@@ -606,6 +692,12 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
           });
           if (outcome.status === "refused")
             throw new Error(`${trialKey}: the launch audit refused the plan inside runGatedTrial`);
+          // #756: the plumbing check needs the gate's codes, which the arm row does not carry.
+          if (plumbing !== undefined)
+            writeFileSync(
+              join(trialDir, GATE_CHECK_FILE),
+              `${JSON.stringify(gateCheckRecord(outcome.result), null, 2)}\n`,
+            );
           const rep = inner.report();
           const cost = estimateCost(config.model, rep.usage);
           armRow = label(
@@ -615,11 +707,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
                 outcome,
                 agentClaim: rep.claim,
                 persisted: persistedOf(),
-                cost: {
-                  modelUsd: cost.estimatedModelUsd,
-                  wallClockS: (now() - t0) / 1000,
-                  vmS: null,
-                },
+                cost: costOf(cost.estimatedModelUsd),
               },
               opts.published,
             ),
@@ -672,11 +760,13 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         if (fault === null) throw error; // A harness bug: stop; resume closes it as a crash.
         const cost = estimateCost(config.model, fault.usage);
         const armRow = label(
-          harnessFaultRow(task, trialKey, opts.plannerModelId, fault.harnessClass, {
-            modelUsd: cost.estimatedModelUsd,
-            wallClockS: (now() - t0) / 1000,
-            vmS: null,
-          }),
+          harnessFaultRow(
+            task,
+            trialKey,
+            opts.plannerModelId,
+            fault.harnessClass,
+            costOf(cost.estimatedModelUsd),
+          ),
         );
         const end = {
           trialKey,
@@ -705,6 +795,9 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
           `${trialKey}: harness fault (${fault.harnessClass}); the attempt is kept and the trial re-runs in place`,
         );
         const code = stopCodeOf(fault);
+        // #756: in plumbing mode a harness fault is the check's answer: stop, never re-run.
+        if (plumbing !== undefined)
+          stop ??= `plumbing check failed: harness fault (${fault.harnessClass}, ${trialKey}). A harness or plumbing problem: it blocks the measured run and is never counted; fix it and run a new plumbing directory`;
         if (code !== null) {
           // Fail closed: stop at once, no back-off, no retry loop. Resume is the operator's call.
           stopCode ??= code;
@@ -745,10 +838,14 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
       }
     };
 
+    // #751: the last attempt start of this invocation (any worker), for `startSpacingMs`.
+    let lastStartAt: number | null = null;
     const worker = async () => {
       while (stop === null && fatal === null) {
         const task = queue.shift();
         if (task === undefined) return;
+        // When this worker was free to start the next attempt (#751 `startWaitMs`).
+        let readyAt = now();
         for (;;) {
           if (stop !== null || fatal !== null) {
             queue.unshift(task);
@@ -764,10 +861,16 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
             await sleep(wait);
             continue; // Re-check pause and the (possibly moved) start time.
           }
-          nextStartAt = now() + config.pacing.interTrialDelayS * 1000;
+          const startAt = now();
+          nextStartAt = startAt + config.pacing.interTrialDelayS * 1000;
+          const spacing = {
+            startWaitMs: startAt - readyAt,
+            startSpacingMs: lastStartAt === null ? null : startAt - lastStartAt,
+          };
+          lastStartAt = startAt;
           let r: "decided" | "faulted" | "exhausted";
           try {
-            r = await runAttempt(task);
+            r = await runAttempt(task, spacing);
           } catch (error) {
             fatal ??= error;
             return;
@@ -785,6 +888,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
               exhausted.push(task.taskId);
               break;
             }
+            readyAt = now();
             continue;
           }
           exhausted.push(task.taskId);

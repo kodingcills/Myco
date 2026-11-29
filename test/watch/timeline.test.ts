@@ -1,15 +1,30 @@
 /**
- * Replay join (spec #589 §2.2, build PR B1): RS-01, RS-02, RS-03.
+ * Replay join (spec #589 §2.2, build PR B1): RS-01, RS-02, RS-03, and the mock demo keeping
+ * one in-memory log and timeline per bound trial.
  *
  * Every decision-log line here is written by a real gate (`createGate`) bound to one trial,
- * through its own `onDecision`; frames are captured between calls by `recordTrial`.
+ * through its own `onDecision`; frames are captured between calls by `recordTrial`. The mock
+ * demo's lines are written by its real gate processes.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
-import { runMockDemo } from "../../src/gate/demo.ts";
+import { type DemoReport, type DemoTrial, runMockDemo, SCENARIOS } from "../../src/gate/demo.ts";
+import {
+  directoryFrameSource,
+  type RenderedFrameSource,
+  renderedFrameSource,
+} from "../../src/watch/frames.ts";
+import { todoFrameSvg } from "../../src/watch/render-frame.ts";
 import {
   bindingHolds,
   currentAnchor,
@@ -56,7 +71,7 @@ const join_ = (trial: RecordedTrial, over: Partial<JoinInput> = {}) =>
   joinTimeline(input(trial, over));
 
 function pins(join: TimelineJoin): (number | null)[] {
-  if (!join.ok) throw new Error(`join failed: ${join.code}`);
+  if (!join.joined) throw new Error(`join failed: ${join.code}`);
   return join.decisions.map((d) => d.frame);
 }
 
@@ -94,6 +109,41 @@ function rewriteAll(log: Buffer, edit: (v: Record<string, unknown>, ordinal: num
   );
 }
 
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+/** A seeded generator, so every property run is reproducible. */
+function seeded(seed: number): () => number {
+  let state = seed;
+  return () => {
+    state = (state * 1103515245 + 12345) & 0x7fffffff;
+    return state / 0x7fffffff;
+  };
+}
+
+/**
+ * One mock demo run, shared by every test that needs it: each frame is drawn the way the watch
+ * demo draws it and pushed into a rendered frame source, which then serves those bytes.
+ */
+let demoRun: Promise<{ report: DemoReport; frames: RenderedFrameSource }> | undefined;
+function mockDemo(): Promise<{ report: DemoReport; frames: RenderedFrameSource }> {
+  demoRun ??= (async () => {
+    const frames = renderedFrameSource(new Set(SCENARIOS.map((s) => s.runId)));
+    const steps = new Map<string, number>();
+    const report = await runMockDemo({
+      outDir: mkdtempSync(join(tmpdir(), "myco-timeline-demo-")),
+      onFrame: (runId, observation) => {
+        const step = (steps.get(runId) ?? 0) + 1;
+        steps.set(runId, step);
+        const svg = todoFrameSvg(observation, step);
+        frames.push(runId, svg);
+        return svg;
+      },
+    });
+    return { report, frames };
+  })();
+  return demoRun;
+}
+
 /** The brute-force reference: walk frames in order, the pin is the last one finished before d. */
 function reference(trial: RecordedTrial): (number | null)[] {
   const ordinals = logLines(trial.log).map((l) => l.ordinal);
@@ -127,7 +177,7 @@ describe("join rule (RS-01)", () => {
     ]);
     const join = join_(trial);
     expect(pins(join)).toEqual([0, 0, 0]);
-    if (join.ok)
+    if (join.joined)
       expect(join.decisions.map((d) => [d.ordinal, d.call])).toEqual([
         [1, 1],
         [2, 2],
@@ -143,7 +193,7 @@ describe("join rule (RS-01)", () => {
     ]);
     const join = join_(trial);
     expect(pins(join)).toEqual([0]);
-    if (join.ok) expect(join.frames.map((f) => f.straddles)).toEqual([[], [1], []]);
+    if (join.joined) expect(join.frames.map((f) => f.straddles)).toEqual([[], [1], []]);
   });
 
   it("a decision before the first frame is unpinned (TL_NO_FRAME_BEFORE slot), not an error", async () => {
@@ -174,7 +224,7 @@ describe("join rule (RS-01)", () => {
       }
       const trial = await recordTrial(R, steps);
       const join = join_(trial);
-      expect(join.ok).toBe(true);
+      expect(join.joined).toBe(true);
       expect(pins(join)).toEqual(reference(trial));
       // Pins never depend on checkedAt: reverse-equal clocks give the same pins.
       const flat = rewriteAll(trial.log, (v) => {
@@ -188,6 +238,105 @@ describe("join rule (RS-01)", () => {
     }
   });
 
+  it("property: permuting checkedAt never moves a pin (the same pins, or exactly TL_CLOCK_SKEW)", async () => {
+    const rand = seeded(0xc10c);
+    const trial = await recordTrial(R, [
+      { frame: "a" },
+      { call: OWN },
+      { call: OWN },
+      { frame: "b" },
+      { straddle: "c", during: OWN },
+      { frame: "d" },
+      { call: OWN },
+    ]);
+    const honest = pins(join_(trial));
+    const clocks = logLines(trial.log).map(
+      (l) => (JSON.parse(Buffer.from(l.bytes).toString("utf8")) as { checkedAt: string }).checkedAt,
+    );
+    let skewed = 0;
+    let ordered = 0;
+    for (let round = 0; round < 60; round += 1) {
+      const permuted = [...clocks];
+      for (let i = permuted.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(rand() * (i + 1));
+        [permuted[i], permuted[j]] = [permuted[j] as string, permuted[i] as string];
+      }
+      const log = rewriteAll(trial.log, (v, ordinal) => {
+        v.checkedAt = permuted[ordinal - 1];
+      });
+      const join = join_(trial, { log, manifest: manifestOf(reanchor(trial.records, log)) });
+      // Same-format ISO instants sort as strings in time order.
+      if (permuted.every((c, i) => i === 0 || c >= (permuted[i - 1] as string))) {
+        expect(pins(join)).toEqual(honest);
+        ordered += 1;
+      } else {
+        expect(join).toEqual({ joined: false, code: "TL_CLOCK_SKEW" });
+        skewed += 1;
+      }
+    }
+    expect(skewed).toBeGreaterThan(0);
+    expect(ordered).toBeGreaterThan(0);
+  });
+
+  it("frame mtimes permuted on disk never move a pin", async () => {
+    const trial = await recordTrial(R, [
+      { frame: "a" },
+      { call: OWN },
+      { frame: "b" },
+      { call: OWN },
+      { frame: "c" },
+      { call: OWN },
+    ]);
+    const root = mkdtempSync(join(tmpdir(), "myco-timeline-mtime-"));
+    mkdirSync(join(root, R.runId));
+    const paths = trial.frames.map((_, i) => join(root, R.runId, `frame-${i}.png`));
+    trial.frames.forEach((bytes, i) => {
+      writeFileSync(paths[i] as string, bytes);
+    });
+    const source = directoryFrameSource(root, "per-run", new Set([R.runId]));
+    const fromDisk = () =>
+      join_(trial, {
+        frameCount: source.count(R.runId),
+        frameBytes: (i) => source.read(R.runId, i)?.bytes ?? null,
+      });
+    expect(pins(fromDisk())).toEqual([0, 1, 2]);
+    const base = Date.parse("2026-11-27T09:00:00Z") / 1000;
+    for (const order of [
+      [2, 1, 0],
+      [1, 2, 0],
+      [0, 0, 0],
+    ]) {
+      paths.forEach((path, i) => {
+        const at = base + (order[i] as number) * 60;
+        utimesSync(path, at, at);
+      });
+      expect(pins(fromDisk())).toEqual([0, 1, 2]);
+    }
+  });
+
+  it("byte-identical decision lines are two calls; byte-identical frames are two captures", async () => {
+    const trial = await recordTrial(
+      R,
+      [{ frame: "x" }, { call: OWN }, { call: OWN }, { frame: "x" }, { call: OWN }],
+      { encode: () => Buffer.from("an unchanged screen") },
+    );
+    // A retry with the same result: the gate's two lines differ only in checkedAt.
+    const log = rewriteAll(trial.log, (v) => {
+      v.checkedAt = "2026-11-27T09:00:01.000Z";
+    });
+    const lines = logLines(log);
+    expect(
+      Buffer.compare(Buffer.from(lines[0]?.bytes ?? []), Buffer.from(lines[1]?.bytes ?? [])),
+    ).toBe(0);
+    expect(trial.records[0]?.frameSha256).toBe(trial.records[1]?.frameSha256);
+    const join = join_(trial, { log, manifest: manifestOf(reanchor(trial.records, log)) });
+    expect(join.joined && join.decisions.map((d) => [d.ordinal, d.call, d.frame])).toEqual([
+      [1, 1, 0],
+      [2, 2, 0],
+      [3, 3, 1],
+    ]);
+  });
+
   it("an ASSIGNMENT_MISMATCH call naming run s pins on r's timeline, marked, and nowhere on s's", async () => {
     const trial = await recordTrial(R, [
       { frame: "a" },
@@ -196,19 +345,19 @@ describe("join rule (RS-01)", () => {
       { call: OWN },
     ]);
     const join = join_(trial);
-    expect(join.ok).toBe(true);
-    if (!join.ok) return;
+    expect(join.joined).toBe(true);
+    if (!join.joined) return;
     expect(join.decisions.map((d) => [d.frame, d.namedAnotherTrial, d.reasonCodes])).toEqual([
       [0, true, ["ASSIGNMENT_MISMATCH", "CLAIM_RECORDED"]],
       [1, false, ["ORACLE_FAIL", "CLAIM_RECORDED"]],
     ]);
     // The same log given as s's log: its lines are r's gate's, so the binding breaks for s.
     const asS = join_(trial, { binding: { taskId: R.taskId, runId: S } });
-    expect(asS).toEqual({ ok: false, code: "TL_RUN" });
+    expect(asS).toEqual({ joined: false, code: "TL_RUN" });
     const sTrial = { ...trial, binding: { taskId: R.taskId, runId: S } };
     const sRecords = trial.records.map((r) => ({ ...r, runId: S }));
     expect(joinTimeline(input(sTrial, { manifest: manifestOf(sRecords) }))).toEqual({
-      ok: false,
+      joined: false,
       code: "TL_LOG_BINDING",
     });
   });
@@ -246,8 +395,8 @@ describe("join rule (RS-01)", () => {
       ];
       const trial = await recordTrial(R, steps(request));
       const join = join_(trial);
-      expect(join.ok).toBe(true);
-      if (!join.ok) return;
+      expect(join.joined).toBe(true);
+      if (!join.joined) return;
       const line = join.decisions[1];
       expect(line).toMatchObject({ frame: 1, namedAnotherTrial: true, verdict: "uncertain" });
       expect(line?.reasonCodes).toEqual(codes);
@@ -276,8 +425,47 @@ describe("join rule (RS-01)", () => {
       (v.request as Record<string, unknown>).runId = S;
     });
     const join = join_(trial, { log, manifest: manifestOf(reanchor(trial.records, log)) });
-    expect(join).toEqual({ ok: false, code: "TL_LOG_BINDING" });
+    expect(join).toEqual({ joined: false, code: "TL_LOG_BINDING" });
     expect("decisions" in join).toBe(false);
+  });
+
+  it("a foreign task id counts as naming another trial: on a verdict line it breaks the binding; on a rejection it is marked", async () => {
+    const trial = await recordTrial(R, [{ frame: "a" }, { call: OWN }, { frame: "b" }]);
+    const log = rewriteLine(trial.log, 1, (v) => {
+      (v.request as Record<string, unknown>).taskId = "df-s01";
+    });
+    expect(join_(trial, { log, manifest: manifestOf(reanchor(trial.records, log)) })).toEqual({
+      joined: false,
+      code: "TL_LOG_BINDING",
+    });
+    // The agent names another task but the bound run: the gate rejects it before evidence.
+    const named = await recordTrial(R, [
+      { frame: "a" },
+      { call: { taskId: "df-s01", runId: R.runId, claim: "done" } },
+      { frame: "b" },
+      { call: OWN },
+    ]);
+    const join = join_(named);
+    if (!join.joined) throw new Error(`join failed: ${join.code}`);
+    expect(join.decisions.map((d) => [d.frame, d.namedAnotherTrial, d.reasonCodes])).toEqual([
+      [0, true, ["ASSIGNMENT_MISMATCH", "CLAIM_RECORDED"]],
+      [1, false, ["ORACLE_FAIL", "CLAIM_RECORDED"]],
+    ]);
+  });
+
+  it("call numbers count well-formed decisions only; a malformed line keeps its ordinal", async () => {
+    const trial = await recordTrial(R, [{ call: OWN }, { call: OWN }, { frame: "a" }]);
+    const [first, second] = trial.log.toString("utf8").split("\n");
+    const log = Buffer.from(`${first}\n{not json\n${second}\n`);
+    // The one frame was captured after all three lines: nothing is pinned, so the malformed
+    // line sits at or below no pinned decision (not TL_MALFORMED).
+    const anchor = currentAnchor(log);
+    const records = trial.records.map((r) => ({ ...r, logBefore: anchor, logAfter: anchor }));
+    const join = join_(trial, { log, manifest: manifestOf(records) });
+    expect(join.joined && join.decisions.map((d) => [d.ordinal, d.call, d.frame])).toEqual([
+      [1, 1, null],
+      [3, 2, null],
+    ]);
   });
 });
 
@@ -309,7 +497,7 @@ describe("fail closed (RS-02)", () => {
     manifest: manifestOf(edit(trial.records.map((r) => ({ ...r })))),
   });
   const expectCode = (join: TimelineJoin, code: string) => {
-    expect(join).toEqual({ ok: false, code });
+    expect(join).toEqual({ joined: false, code });
     expect("decisions" in join).toBe(false);
   };
 
@@ -480,9 +668,7 @@ describe("fail closed (RS-02)", () => {
   describe("TL_LOG_BINDING: the mock demo's single shared log given as one run's log", () => {
     let shared: Buffer;
     beforeAll(async () => {
-      const out = mkdtempSync(join(tmpdir(), "myco-timeline-demo-"));
-      const report = await runMockDemo({ outDir: out });
-      shared = readFileSync(report.auditLog);
+      shared = readFileSync((await mockDemo()).report.auditLog);
     }, 120_000);
 
     for (const binding of [
@@ -604,7 +790,7 @@ describe("clock (RS-03)", () => {
 
   it("checkedAt reversed: TL_CLOCK_SKEW, the join refused (so export is refused)", () => {
     expect(shifted((_ms, ordinal) => Date.parse("2026-11-27T10:00:00Z") - ordinal * 1000)).toEqual({
-      ok: false,
+      joined: false,
       code: "TL_CLOCK_SKEW",
     });
   });
@@ -669,5 +855,139 @@ describe("the binding check on the gate's real line shapes (§1.2)", () => {
       '{"verdict":"verified","accepted":true,"reasonCodes":["NOPE"],"evidenceRefs":[],"request":{},"checkedAt":"2026-11-27T00:00:00Z"}',
     ])
       expect(parseLoggedDecision(Buffer.from(bad))).toBeNull();
+  });
+});
+
+describe("the mock demo keeps one in-memory log and timeline per bound trial (B1)", () => {
+  let report: DemoReport;
+  let frames: RenderedFrameSource;
+  beforeAll(async () => {
+    ({ report, frames } = await mockDemo());
+  }, 120_000);
+
+  const joinTrial = (trial: DemoTrial, log: Buffer = Buffer.from(trial.log, "utf8")) =>
+    joinTimeline({
+      binding: { taskId: trial.taskId, runId: trial.runId },
+      listedRuns: new Set(report.trials.map((t) => t.runId)),
+      manifest: manifestOf(trial.timeline),
+      frameCount: frames.count(trial.runId),
+      frameBytes: (i) => frames.read(trial.runId, i)?.bytes ?? null,
+      log,
+    });
+  const trial = (runId: string): DemoTrial => {
+    const found = report.trials.find((t) => t.runId === runId);
+    if (found === undefined) throw new Error(`no trial ${runId}`);
+    return found;
+  };
+  const row = (d: { call: number; verdict: string; reasonCodes: readonly string[] }) => [
+    d.call,
+    d.verdict,
+    d.reasonCodes[0],
+  ];
+
+  it("one mock trial per bound gate; its log is exactly the lines that gate wrote", () => {
+    expect(
+      report.trials.map((t) => [
+        t.provenance,
+        t.taskId,
+        t.runId,
+        logLines(Buffer.from(t.log, "utf8")).length,
+      ]),
+    ).toEqual([
+      ["mock", "df-s01", "demo-df-s01", 1],
+      ["mock", "df-s02", "demo-df-s02", 3],
+    ]);
+    // The gates ran one at a time in trial order, so the per-trial logs laid end to end are
+    // the shared log, byte for byte: nothing was re-serialized, dropped or attributed by name.
+    expect(report.trials.map((t) => t.log).join("")).toBe(readFileSync(report.auditLog, "utf8"));
+    for (const t of report.trials) {
+      const lines = logLines(Buffer.from(t.log, "utf8"));
+      for (const line of lines) {
+        const decision = parseLoggedDecision(line.bytes);
+        expect(decision).not.toBeNull();
+        if (decision) expect(bindingHolds(decision, t)).toBe(true);
+      }
+    }
+  });
+
+  it("one timeline record per frame served, each hashing the served bytes", () => {
+    for (const t of report.trials) {
+      expect(t.timeline.length, t.runId).toBeGreaterThan(0);
+      expect(t.timeline.length, t.runId).toBe(frames.count(t.runId));
+      t.timeline.forEach((record, i) => {
+        expect(record).toMatchObject({ schema: "myco.watch-timeline/1", runId: t.runId, frame: i });
+        expect(record.frameSha256).toBe(sha256(frames.read(t.runId, i)?.bytes ?? Buffer.alloc(0)));
+      });
+    }
+  });
+
+  it("each trial's own log joins; every decision pins to the last frame, after the claim", () => {
+    const s01 = trial("demo-df-s01");
+    const s02 = trial("demo-df-s02");
+    const a = joinTrial(s01);
+    const b = joinTrial(s02);
+    if (!a.joined || !b.joined) throw new Error("a demo trial did not join");
+    expect(a.decisions.map(row)).toEqual([[1, "verified", "ORACLE_PASS"]]);
+    expect(b.decisions.map(row)).toEqual([
+      [1, "refuted", "ORACLE_FAIL"],
+      [2, "uncertain", "ORACLE_INPUT_REJECTED"],
+      [3, "uncertain", "ASSIGNMENT_MISMATCH"],
+    ]);
+    // The agent acted, then called the gate: every call came after the last capture.
+    expect(a.decisions.map((d) => d.frame)).toEqual([s01.timeline.length - 1]);
+    expect(b.decisions.map((d) => d.frame)).toEqual(Array(3).fill(s02.timeline.length - 1));
+    expect([...a.frames, ...b.frames].every((f) => f.straddles.length === 0)).toBe(true);
+  });
+
+  it("df-s02's call naming df-s01's run is pinned on df-s02's timeline only, marked", () => {
+    const s01 = trial("demo-df-s01");
+    const s02 = trial("demo-df-s02");
+    const a = joinTrial(s01);
+    const b = joinTrial(s02);
+    if (!a.joined || !b.joined) throw new Error("a demo trial did not join");
+    const third = logLines(Buffer.from(s02.log, "utf8"))[2];
+    expect(third && parseLoggedDecision(third.bytes)?.requestRunId).toBe("demo-df-s01");
+    expect(b.decisions.map((d) => d.namedAnotherTrial)).toEqual([false, false, true]);
+    expect(a.decisions).toHaveLength(1);
+    expect(a.decisions.some((d) => d.namedAnotherTrial)).toBe(false);
+  });
+
+  it("a trial's timeline with the shared log or the other trial's log fails the binding check", () => {
+    const shared = readFileSync(report.auditLog);
+    const s01 = trial("demo-df-s01");
+    const s02 = trial("demo-df-s02");
+    for (const [t, log] of [
+      [s01, shared],
+      [s02, shared],
+      [s01, Buffer.from(s02.log, "utf8")],
+      [s02, Buffer.from(s01.log, "utf8")],
+    ] as const)
+      expect(joinTrial(t, log)).toEqual({ joined: false, code: "TL_LOG_BINDING" });
+  });
+});
+
+describe("timeline.ts is pure and read-only (§2.8: what B2 lets the watch server import)", () => {
+  const text = readFileSync(
+    resolve(import.meta.dirname, "..", "..", "src", "watch", "timeline.ts"),
+    "utf8",
+  );
+
+  it("imports only createHash from node:crypto, the gate's api module and the frame reader", () => {
+    const imports = [...text.matchAll(/from\s+"([^"]+)"/g)].map((m) => m[1]);
+    expect(imports.sort()).toEqual(["../gate/api.ts", "./frames.ts", "node:crypto"]);
+    const crypto = /import\s*\{([^}]*)\}\s*from\s*"node:crypto"/.exec(text)?.[1] ?? "";
+    expect(
+      crypto
+        .split(",")
+        .map((n) => n.trim().replace(/^type\s+/, ""))
+        .filter(Boolean),
+    ).toEqual(["createHash", "Hash"]);
+    expect(text).not.toMatch(/\bprocess\.|\brequire\(|\bimport\(/);
+  });
+
+  it("has no write call, no process spawn and no write-mode open", () => {
+    const writes =
+      /(?<!\.)\b(writeFile|writeSync|appendFile|createWriteStream|mkdir|rmSync|rmdir|unlink|rename|truncate|chmod|chown|utimes|copyFile|symlink|link|cp|cpSync|spawn|exec|fork)\w*\s*\(|["']w\+?["']|O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND/;
+    expect(writes.test(text)).toBe(false);
   });
 });
