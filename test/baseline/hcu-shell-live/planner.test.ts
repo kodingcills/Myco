@@ -282,6 +282,40 @@ describe("auth, credit, billing, quota and usage-limit faults fail closed (round
     );
     expect(codeOf(e)).toBe("planner-api-key-path");
   });
+  // #608 F3: a torn or unparseable stream must not hide a non-none apiKeySource.
+  describe("a stream that does not parse (#608 F3)", () => {
+    // The init line whole, then the result line cut off mid-write.
+    const torn = (source: unknown) =>
+      stream(init({ apiKeySource: source }), result('{"claim":"done"}')).slice(0, -40);
+    it.each(["ANTHROPIC_API_KEY", "apiKeyHelper", "/login managed key", "", null])(
+      "a torn stream whose init names %j halts planner-api-key-path, whatever the exit",
+      async (source) => {
+        for (const code of [0, 1, null]) {
+          const e = await haltOf(torn(source), "", code);
+          expect([source, code, e instanceof PlannerHalt, codeOf(e)]).toEqual([
+            source,
+            code,
+            true,
+            "planner-api-key-path",
+          ]);
+        }
+      },
+    );
+    it("a torn stream whose init names none is a per-trial transport failure", async () => {
+      const e = await haltOf(torn("none"), "", 0);
+      expect(e).toBeInstanceOf(SubscriptionPlannerFailure);
+      expect(codeOf(e)).toBe("planner-transport-error");
+    });
+    it("plain stdout after a non-none init line halts planner-api-key-path", async () => {
+      const out = `${stream(init({ apiKeySource: "ANTHROPIC_API_KEY" }))}something went wrong`;
+      expect(codeOf(await haltOf(out, "", 1))).toBe("planner-api-key-path");
+    });
+    it("the key quoted inside an agent's text is not an API-key halt", async () => {
+      const out = `${stream(init(), result('{"apiKeySource":"ANTHROPIC_API_KEY"}'))}not json`;
+      expect(out).toContain('\\"apiKeySource\\"');
+      expect(codeOf(await haltOf(out, "", 0))).toBe("planner-transport-error");
+    });
+  });
   // Round 3 (verifier N4, mutant V8): "any message" means any, not only system/init.
   it.each([
     [

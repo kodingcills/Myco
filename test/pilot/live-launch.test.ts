@@ -739,6 +739,24 @@ describe("an API-key fallback is refused", () => {
     ]);
   });
 
+  // #608 F3: a torn stream (the array cut off mid-way) must not hide the API-key source.
+  it("a torn stream whose init names an API key source stops (code api-key), never decided", async () => {
+    const vm = fakeVm();
+    const whole = JSON.stringify([
+      { type: "system", subtype: "init", apiKeySource: "ANTHROPIC_API_KEY" },
+      resultEvent("Edited.\nDONE"),
+    ]);
+    const claude = fakeClaude(() => ({ stdout: whole.slice(0, -30), code: 1 }));
+    const out = tmp();
+    const r = await launchR1Live(r1Opts(twoTrials(), out), deps(vm, claude));
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    expect(r.result?.stopCode).toBe("api-key");
+    expect(claude.calls).toHaveLength(1);
+    expect(ledgerEnds(out).map((e) => [e.outcome, e.harnessClass])).toEqual([
+      ["harness-fault", "auth"],
+    ]);
+  });
+
   it("the subscription's own source (none) is the agent's outcome", async () => {
     const vm = fakeVm();
     const claude = fakeClaude(() => ({
