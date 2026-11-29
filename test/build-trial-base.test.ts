@@ -1627,3 +1627,34 @@ esac`,
     );
   });
 });
+
+describe("tif-734 evidence README: #772 F5, b70cd4ff is a commit, 915fbba8's tree is 1461b803", () => {
+  const readme = () =>
+    readFileSync(
+      join(
+        ROOT,
+        "docs",
+        "research",
+        "experiments",
+        "tif-734-hcu-trial-base-2026-11-27",
+        "README.md",
+      ),
+      "utf8",
+    );
+
+  it("never calls b70cd4ff a tree, and names it a commit (#746's round-2 head)", () => {
+    const text = readme();
+    expect(text).not.toMatch(/\btree\s+`?b70cd4ff/i);
+    // Every mention of the hash is either "commit `b70cd4ff`" or the sentence quoting
+    // progress.log's label and correcting it.
+    const mentions = text.match(/.{0,12}`b70cd4ff[^`]*`/g) ?? [];
+    expect(mentions.length).toBeGreaterThan(0);
+    for (const m of mentions) expect(m, m).toMatch(/commit `b70cd4ff`|labels `b70cd4ff…`/);
+    expect(text).toContain("commit `b70cd4ff`, #746's round-2 head");
+    expect(text).toContain("it is that commit, not a tree (#772 F5)");
+  });
+
+  it("gives 915fbba8's tree as 1461b803", () => {
+    expect(readme()).toContain("commit `915fbba8`, whose tree is `1461b803`");
+  });
+});
