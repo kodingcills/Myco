@@ -352,6 +352,13 @@ describe("symlinked input files: the real path is an input too (#737 item 3, B1)
     expect(existsSync(out)).toBe(false);
   });
 
+  it("export: a symlinked RUN.json; --out beside the link (the directory it is named through) is refused too", () => {
+    const l = linkedRun();
+    const out = join(l.linkDir, "b.json");
+    expectRefused(["export", l.linkRun, "--out", out], [l.root]);
+    expect(existsSync(out)).toBe(false);
+  });
+
   it("export: the real directory is checked before anything is read (a bad RUN.json still gets PROOF_OUT)", () => {
     const l = linkedRun();
     writeFileSync(l.realRun, "{ not json");
