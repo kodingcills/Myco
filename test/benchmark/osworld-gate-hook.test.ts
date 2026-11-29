@@ -160,6 +160,10 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
     probeScriptTimeout: number;
   };
 
+  it("the patch-built handle reaches the fake desktop the provider reports (the scenarios' precondition)", () => {
+    expect(report.precondition).toBeUndefined();
+  });
+
   it("speaks the gate's own API: tool name, version and claim limit match src/gate", () => {
     expect(c.tool).toBe(GATE_TOOL);
     expect(c.api).toBe(GATE_API_VERSION);
