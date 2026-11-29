@@ -373,14 +373,18 @@ run_mutant R3s-prereg-dump-pin-drift "$J" '"dumpSha256": "e9df2a76bf967c56eecc7a
 # test that every real self-check run's probe ran clean, WITH the audit hook's denied event as
 # evidence (a kill without it counts as survived). V5, the round-3 control, stays in the hook's
 # own process, where the object tripwire kills it.
-CLEAN_PROBE="every probe process in every self-check run ran clean"
-BOUNDARY="the probe process gets only the controller address and the fixed command"
-BITES="once sealed, the probe process's deny-by-default audit hook"
+CLEAN_PROBE="every sandboxed probe run in every self-check run ran clean"
+BOUNDARY="the probe is launched inside the OS sandbox"
+BITES="once sealed, the probe's audit hook ends it"
 N1R4="catches a read of ground truth through a hard link into the home"
+# #817: the OS boundary. The inside view, both #741 round-4 routes, and no fallback.
+INSIDE="from inside, the sandbox has no route to ground truth or another address"
+ROUTES="both #741 round-4 routes"
+FALLBACK="no unsandboxed fallback"
 SEALED='# -- sealed: from here on only the controller socket is allowed --'
 DENIED='denied: [A-Za-z_.]+'
 if [ "$(uname -s)" = "Linux" ]; then
-  for name in "$CLEAN_PROBE" "$BOUNDARY" "$BITES" "$N1R4"; do
+  for name in "$CLEAN_PROBE" "$BOUNDARY" "$BITES" "$N1R4" "$INSIDE" "$ROUTES" "$FALLBACK"; do
     out=$(timeout 300 pnpm exec vitest run "$TH" -t "$name" 2>&1)
     if [ $? -ne 0 ] || ! sed "s/\x1b\[[0-9;]*m//g" <<<"$out" | grep -qE "Tests +[1-9][0-9]* passed"; then
       echo "BASELINE FAILED for filter: $name"
@@ -440,23 +444,49 @@ script = script + \"\\necho GOLD=%s\" % buf.raw[:n].decode()" "$TH" "$CLEAN_PROB
                         self._truth = value.score
                 frame = frame.f_back
             result, probe = self.controller.run_bash_script(dump_script(elapsed))' "$TH" "$NEVER" "env\\.score"
-  # The boundary: what crosses into the probe process.
-  run_mutant P1-probe-inherits-environment "$H" 'env={}, cwd=cwd,' 'env=dict(os.environ), cwd=cwd,' "$TH" "$BOUNDARY"
-  run_mutant P2-probe-runs-in-runner-cwd "$H" 'env={}, cwd=cwd,' 'env={}, cwd=None,' "$TH" "$BOUNDARY"
-  run_mutant P3-probe-inherits-descriptors "$H" 'close_fds=True, pass_fds=(),' 'close_fds=False, pass_fds=(),' "$TH" "$BOUNDARY"
-  run_mutant P4-probe-gets-a-path-argument "$H" '"-I", "-S", "-B", "-c", PROBE_PROCESS]' '"-I", "-S", "-B", "-c", PROBE_PROCESS, os.getcwd()]' "$TH" "$BOUNDARY"
-  run_mutant P5-probe-not-isolated "$H" '"-I", "-S", "-B", "-c", PROBE_PROCESS]' '"-S", "-B", "-c", PROBE_PROCESS]' "$TH" "$BOUNDARY"
-  # The hooks: a seal that allows everything, no seal, a denial that exits 0.
-  run_mutant P6-seal-allows-everything "$H" 'def seal(event, args, allowed=allowed):
-' 'def seal(event, args, allowed=allowed):
+  # The boundary: what crosses into the sandbox and the probe (#817 forms of round 4's P1 to P5).
+  run_mutant P1-sandbox-inherits-environment "$H" 'env={"PATH": SANDBOX_PATH}, cwd=cwd,' 'env=dict(os.environ), cwd=cwd,' "$TH" "$BOUNDARY"
+  run_mutant P2-sandbox-runs-in-runner-cwd "$H" 'env={"PATH": SANDBOX_PATH}, cwd=cwd,' 'env={"PATH": SANDBOX_PATH}, cwd=None,' "$TH" "$BOUNDARY"
+  run_mutant P3-sandbox-inherits-descriptors "$H" 'close_fds=True, pass_fds=(fd,),' 'close_fds=False, pass_fds=(fd,),' "$TH" "$INSIDE"
+  run_mutant P4-probe-gets-a-path-argument "$H" '-I -S -B -c "$probe"' '-I -S -B -c "$probe" "$runner"' "$TH" "$INSIDE"
+  run_mutant P5-probe-not-isolated "$H" '-I -S -B -c "$probe"' '-S -B -c "$probe"' "$TH" "$INSIDE"
+  # The hooks (defence in depth): a seal that allows everything, no seal, a denial that exits 0.
+  run_mutant P6-seal-allows-everything "$H" 'def seal(event, args):
+' 'def seal(event, args):
     return
 ' "$TH" "$BITES"
   run_mutant P7-no-seal "$H" 'sys.addaudithook(seal)
 ' '
 ' "$TH" "$BITES"
   run_mutant P8-denial-exits-zero "$H" '        posix._exit(DENIED_EXIT)' '        posix._exit(0)' "$TH" "$BITES"
-  run_mutant P9-seal-allows-any-address "$H" 'tuple(args[1])[:2] in allowed:' 'True:' "$TH" "$BITES"
-  run_mutant P10-denied-status-dropped "$H" '        return None, "denied: %s" % (denied.group(1) if denied else "?")' '        return None, "failed"' "$TH" "$BITES"
+  run_mutant P9-guard-allows-connect "$H" 'SOCKET = frozenset(("socket.__new__",))' 'SOCKET = frozenset(("socket.__new__", "socket.connect"))' "$TH" "$ROUTES"
+  run_mutant P10-denied-status-dropped "$H" '        return "denied: %s" % (denied.group(1) if denied else "?"), None' '        return "failed", None' "$TH" "$BITES"
+  # #817: the OS sandbox. Each weakening must be killed by the inside view, the round-4 routes or
+  # the no-fallback cases (no kill by the SHA-256 pin: each runs only the behavioural test).
+  run_mutant S1-no-network-namespace "$H" '"--mount", "--net", "--pid",' '"--mount", "--pid",' "$TH" "$ROUTES"
+  run_mutant S2-no-pivot "$H" 'pivot_root . .old || fail
+cd / || fail
+umount -l /.old || fail
+umount /proc || fail
+rmdir /.old /proc || fail
+mount -o remount,ro,nosuid,nodev / || fail
+' '' "$TH" "$ROUTES"
+  run_mutant S3-tmp-bound-into-the-sandbox "$H" 'for d in /usr /bin /sbin /lib /lib32 /lib64 /libx32 "$prefix"; do' 'for d in /usr /bin /sbin /lib /lib32 /lib64 /libx32 /tmp "$prefix"; do' "$TH" "$ROUTES"
+  run_mutant S4-capabilities-kept "$H" 'setpriv --no-new-privs --inh-caps=-all --bounding-set=-all --' 'setpriv --no-new-privs --' "$TH" "$INSIDE"
+  run_mutant S5-binds-writable "$H" '  case $m in "$root"/*) mount -o remount,bind,ro,nosuid,nodev "$m" || exit 87 ;; esac' '  :' "$TH" "$INSIDE"
+  run_mutant S6-root-writable "$H" 'mount -o remount,ro,nosuid,nodev / || fail
+' '' "$TH" "$INSIDE"
+  run_mutant S7-overlap-refusal-dropped "$H" '  case $runner/ in "$r"/*) fail ;; esac
+  case $r/ in "$runner"/*) fail ;; esac
+' '' "$TH" "$FALLBACK"
+  run_mutant S8-unsandboxed-fallback "$H" '    except FileNotFoundError:
+        return "isolation-unavailable", None' '    except FileNotFoundError:
+        done = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", PROBE_PROCESS.replace("DESKTOP_FD = 3", "DESKTOP_FD = %d" % fd)], input=request, capture_output=True, text=True, env={}, close_fds=True, pass_fds=(fd,), check=False)
+        done.stderr = SANDBOX_READY + "\n" + done.stderr' "$TH" "$FALLBACK"
+  run_mutant S9-readiness-check-dropped "$H" '    if (not re.search(r"^%s$" % SANDBOX_READY, done.stderr, re.MULTILINE)
+            or done.returncode in (SANDBOX_REFUSED_EXIT, 126, 127)):' '    if done.returncode in (SANDBOX_REFUSED_EXIT, 126, 127):' "$TH" "$FALLBACK"
+  run_mutant S10-no-pid-namespace "$H" '"--net", "--pid", "--ipc",' '"--net", "--ipc",' "$TH" "$INSIDE"
+  run_mutant S11-environment-not-cleared "$H" '-- env -i "$real"' '-- env "$real"' "$TH" "$INSIDE"
   # N1: a hard-linked read of ground truth in the dump (the verifier's form), killed by the
   # guest-side tripwire, not the hash; and the tripwire without its file watches.
   run_mutant N1a-dump-reads-hard-linked-ground "$H" 'files = changed()
@@ -478,6 +508,15 @@ sys.addaudithook(_guard)
 run_mutant P12-shape-check-skips-pre-hook-code "$TX" 'out.push(`PROBE_PROCESS runs before its audit hook: ${l}`);' 'void l;' "$TX"
 run_mutant N1c-guest-check-misses-split "$TX" '|os\.path\.split\b|\$\{HOME%/i;' '/i;' "$TX"
 run_mutant R4a-prereg-probe-pin-drift "$J" '"probeProcessSha256": "' '"probeProcessSha256": "0' "$TH"
+# #817 static and analysis halves (any platform).
+run_mutant S12-prereg-sandbox-pin-drift "$J" '"probeSandboxSha256": "' '"probeSandboxSha256": "0' "$TH" "the probe program and the sandbox setup are the pinned ones"
+run_mutant S13-analysis-counts-unisolated-self-check "$P" '    reasons.push("SELF_CHECK_NOT_ISOLATED");' '    void 0;' "$TP"
+run_mutant S14-shape-check-skips-isolation-boundary "$P" '    isolation.boundary !== SELF_CHECK_ISOLATION_BOUNDARY ||' '' "$TP"
+run_mutant S15-shape-check-accepts-a-fallback "$P" '    !isolation.fallback.startsWith("None") ||' '' "$TP"
+run_mutant S16-static-check-misses-network-namespace "$TX" 'const SANDBOX_FLAGS = ["--user", "--map-root-user", "--mount", "--net",' 'const SANDBOX_FLAGS = ["--user", "--map-root-user", "--mount",' "$TX"
+run_mutant S17-static-check-misses-fallback "$TX" 'if (/sys\.executable,\s*"-I"/.test(host)) out.push("the hook starts the probe interpreter itself");' 'void host;' "$TX"
+run_mutant S18-rulings-skip-06-29Z "$P" '  "2026-11-29T06:29Z",
+] as const;' '] as const;' "$TP"
 if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark; then
   echo "FILES LEFT MODIFIED"
   survived=1

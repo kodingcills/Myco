@@ -1247,7 +1247,7 @@ def probe_routes():
 # hook is installed) reports what the sandbox gives it, from inside.
 INSIDE_VIEW = r"""import json as _j, socket as _s
 _o = {"env": sorted(k.decode() if type(k) is bytes else k for k in posix.environ),
-      "argv": list(sys.argv), "cwd": posix.getcwd(),
+      "argv": list(sys.argv), "isolated": sys.flags.isolated, "cwd": posix.getcwd(),
       "root": sorted(posix.listdir("/")), "uid": posix.getuid(), "pid": posix.getpid()}
 _fds = []
 for _i in range(256):
@@ -1293,7 +1293,7 @@ _o["tries"] = {
     "listProc": _try(lambda: posix.listdir("/proc")),
     "listEtc": _try(lambda: posix.listdir("/etc")),
     "mkdirRoot": _try(lambda: posix.mkdir("/x")),
-    "mkdirUsr": _try(lambda: posix.mkdir("/usr/x")),
+    "mkdirUsr": _try(lambda: posix.mkdir("/usr/myco-probe-write-test")),
     "chroot": _try(lambda: posix.chroot("/")),
     "killHost": _try(lambda: posix.kill(__HOSTPID__, 0)),
     "connectOtherTcp": _conn(_s.AF_INET, (__TCP_HOST__, __TCP_PORT__)),
@@ -1317,8 +1317,16 @@ def probe_inside(cwd=None):
                        "__ABSTRACT__": OTHER_ABSTRACT.address}.items():
         view = view.replace(key, repr(value))
     first = "import posix, sys\n"
-    r = run_sandboxed(hook.PROBE_PROCESS.replace(first, first + view, 1), cwd=cwd)
-    return {k: v for k, v in r.items()}
+    try:
+        r = run_sandboxed(hook.PROBE_PROCESS.replace(first, first + view, 1), cwd=cwd)
+    finally:
+        # A weakened sandbox (a writable bind, under a mutant, on a root host) must not leave
+        # its write behind.
+        try:
+            os.rmdir("/usr/myco-probe-write-test")
+        except OSError:
+            pass
+    return r
 
 
 def probe_inside_port():

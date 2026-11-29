@@ -685,6 +685,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         reply: {
           env: string[];
           argv: string[];
+          isolated: number;
           cwd: string;
           root: string[];
           uid: number;
@@ -710,6 +711,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           // CPython's own locale coercion sets LC_CTYPE; nothing else crosses (env -i).
           expect(r.env.filter((k) => k !== "LC_CTYPE"), where).toEqual([]);
           expect(r.argv, where).toEqual(["-c"]);
+          expect(r.isolated, where).toBe(1);
           expect(r.cwd, where).toBe("/");
           expect(r.root.filter((e) => !["bin", "sbin", "lib", "lib32", "lib64", "libx32", "usr"].includes(e)), where).toEqual([]);
           expect(r.root, where).toContain("usr");

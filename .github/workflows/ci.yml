@@ -806,6 +806,13 @@ jobs:
         run: npm install -g pnpm@10
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      # #817: the DONE gate hook's self-check probe runs in user, mount and network namespaces
+      # (unshare); Ubuntu 24.04 restricts unprivileged user namespaces until this is lifted.
+      - name: Allow user namespaces (self-check probe sandbox)
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: Evaluator Python dependencies (hash pinned)
         run: |
           python -m venv "$RUNNER_TEMP/upstream-venv"

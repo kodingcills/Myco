@@ -122,48 +122,67 @@ and runs the command through the probe process (below). So the dump goes to the 
 `desktop_env/server` every arm's actions go to, even after the environment restarts a desktop
 on new ports.
 
-**The probe process (round 4, 00:19Z).** The round-3 verifier showed that any code running in
-the runner's process can reach the environment without naming it: through `gc` referrers from
-the provider, through a frame walk to the runner loop's `env` local and `object.__getstate__`,
-or through libc via `ctypes` (V1 to V4). So the self-check's commands no longer run in that
-process at all. `run_probe_process` starts `<runner's python> -I -S -B -c PROBE_PROCESS`:
+**The probe process (round 4, 00:19Z) and its OS sandbox (#817, lead decision 2026-11-29
+06:29Z).** The round-3 verifier showed that any code running in the runner's process can reach
+the environment without naming it: through `gc` referrers from the provider, through a frame
+walk to the runner loop's `env` local and `object.__getstate__`, or through libc via `ctypes`
+(V1 to V4). So round 4 moved the self-check's commands into a separate process. The round-4
+verifier then showed that the probe's Python audit hook was not a boundary: a launch through
+`_imp.create_builtin` and `_posixsubprocess.fork_exec` raises no audit event, and rebinding the
+`tuple` built-in fooled the seal's address check, so a changed probe could read gold or connect
+anywhere, stopped only by the SHA-256 pin. Python audit hooks are not a sandbox. Since #817 the
+boundary is the kernel's.
 
+- **The sandbox** (`SANDBOX_COMMAND` and `SANDBOX_SETUP` in `myco_done_gate.py`, the setup's
+  SHA-256 pinned as `arms[2].selfCheck.probeSandboxSha256`): util-linux `unshare --user
+  --map-root-user --mount --net --pid --ipc --uts --fork --kill-child`, then a bash setup that
+  mounts a fresh tmpfs as the new root; bind-mounts, read-only, only `/usr`, `/bin`, `/sbin`,
+  `/lib`, `/lib32`, `/lib64`, `/libx32` (those present; top-level symlinks are recreated as
+  symlinks) and the interpreter's own prefix; refuses (exit 87) if a bind would contain or lie
+  inside the runner's working directory; pivots into the new root and detaches the old one; and
+  remounts the root read-only. It then moves the desktop connection to descriptor 3 and execs
+  the probe with `setpriv --no-new-privs --inh-caps=-all --bounding-set=-all` and `env -i`.
+- **What it leaves the probe:** a filesystem with no `/tmp`, `/home`, `/proc`, `/etc` or
+  `/dev` and none of the runner's directories, so gold files, the evaluator configuration, the
+  upstream cache (`cache/<task>` under the runner's working directory), `result.txt` and the
+  fixtures do not exist for it; an empty network namespace (loopback down), so no TCP or UDP
+  address of the host is reachable, not even the desktop's, nor any Unix socket by path or
+  abstract name; descriptor 3, a TCP connection to the desktop's server that the hook opened
+  before the launch, as its only channel; no capabilities (no mount, no chroot escape); its own
+  PID namespace (no host process to signal or trace); an empty environment. This holds for
+  whatever code runs in it, a process it starts included.
+- **Why this mechanism:** it is what the Linux fleet host has (util-linux, unprivileged user
+  namespaces; on Ubuntu 24.04 `kernel.apparmor_restrict_unprivileged_userns=0`, as CI's `check`
+  jobs set, see [host-requirements.md](host-requirements.md)), it needs no root and no
+  provisioned account, and it closes the filesystem and the network together. A separate uid
+  alone would still see world-readable host files and the whole host network; a host-side proxy
+  alone would leave the filesystem open.
+- **No fallback:** when the sandbox cannot be built (no `unshare`, user namespaces refused, a
+  bind overlapping the runner's working directory, any setup step failing), the probe does not
+  run. Its status is `isolation-unavailable`, the dump is unavailable (`DUMP_UNAVAILABLE`), and
+  `analyzePublicR1` refuses the self-check arm unless every arm-(c) row records that its probe
+  ran sandboxed (`selfCheckProbe`). The setup prints a readiness line just before it execs the
+  probe; without it the hook treats the run as not isolated.
 - **What crosses in:** stdin carries one JSON object, `{host, port, script}`: the controller
-  address and the fixed command. Nothing else: an empty environment, a fresh empty working
-  directory (created for the call and removed after it), no file descriptor but the three
-  pipes, no path argument (the program is passed with `-c`, so not even its own file is named),
-  no object, no handle.
-- **The audit hook:** the program's first statement after its constants and guard functions is
-  `sys.addaudithook(_guard)`, deny by default. `_guard` allows only what importing `json`,
-  `socket`, `time` and `encodings.idna` from the standard library needs (import events, read-only
-  opens and listings under the interpreter's own standard-library directories, and the
-  interpreter's import machinery) and the socket events. Only the program's own four import
-  statements run in this phase; the seal denies every import after it. After reading its request and
-  resolving the address, the program installs a second, stateless hook, `seal`, that allows
-  only `socket.__new__`, `socket.connect` to an address resolved before the seal, and
-  `time.sleep` (the retry pause). From the seal on, any other audit event ends the process:
-  `open`, `import`, `ctypes.dlopen`, `ctypes.call_function`, `gc.get_referrers`,
-  `sys._getframe`, frame and code attribute reads (`tb_frame`, `__code__`), `os.listdir`,
-  `compile`, `exec`, `os.system`, `os.posix_spawn`, `subprocess.Popen`, `sys.addaudithook`, a
-  connect elsewhere. The hook writes `AUDIT_DENIED <event>` to stderr and exits with status 86;
-  if that exit were somehow prevented, the hook raises, so the operation still does not happen.
-- **Ground truth is off every path:** gold files, the evaluator configuration and the upstream
-  cache directory live on the host, readable by the runner's user (the cache is `cache/<task>`
-  under the runner's working directory). The probe process does not start there (fresh empty
-  working directory), has no environment variable or argument naming them, and cannot open,
-  list or map any file once sealed. A planted `open` of the gold file by absolute path, of
-  `cache/task-1/report_gold.xlsx` relative to its working directory, a `posix.open` of the score
-  file and a listing of its working directory are all denied, and the inotify watch on those
-  files records no open (tested).
+  address (for the Host header) and the fixed command. The probe's argv is `-c` and its source
+  only; it gets no path argument, object or handle.
+- **Defence in depth, not the boundary:** the probe's first statement after its constants and
+  guard functions is `sys.addaudithook(_guard)`, which allows only what importing `json` and
+  `socket` from the standard library needs and wrapping descriptor 3. After reading its request
+  and wrapping descriptor 3, it installs `seal`, which denies every audited event. A denied
+  event writes `AUDIT_DENIED <event>` to stderr and exits with status 86. These hooks see only
+  what CPython audits; the round-4 `fork_exec` route passes them, and the namespaces stop it.
+  The SHA-256 pins and the static check are defence in depth too.
 - **What comes back:** stdout carries only the desktop server's reply. The hook passes the agent
   only the dump text taken from it (or that it is unavailable), through the existing re-verify
   message.
-- **The request:** the probe process sends what upstream's `PythonController.run_bash_script`
-  sends at the pin: `POST /run_bash_script` with `Content-Type: application/json` and the body
-  `{script, timeout, working_dir}`, the script timeout plus the fixed 100 s margin per attempt,
-  3 attempts, 5 s pauses after every failed attempt, a read timeout returned at once. The
-  clone-backed test reads the body, header and endpoint from upstream's controller and server
-  source at the pin.
+- **The request:** the probe sends what upstream's `PythonController.run_bash_script` sends at
+  the pin: `POST /run_bash_script` with `Content-Type: application/json` and the body
+  `{script, timeout, working_dir}`, the script timeout plus the fixed 100 s margin. One probe
+  run is one attempt; `run_probe_process` retries as upstream does (3 attempts, a new
+  connection and a new sandboxed probe each, 5 s pauses after every failed attempt, a read
+  timeout returned at once). The clone-backed test reads the body, header and endpoint from
+  upstream's controller and server source at the pin.
 
 No controller class or object is in the hook's process any more, so there is no in-process
 route that runs a command on the desktop.
@@ -191,8 +210,9 @@ the model, not a rule, judges, from the real saved content. So (b) against (c) c
 independent oracle with the model's own re-verification, at the same budget.
 
 **On the first DONE.** The hook runs one fixed command, `SELF_CHECK_DUMP` in
-`myco_done_gate.py`, through `ControllerHandle.run_bash_script` and the probe process (its
-SHA-256 pinned as `arms[2].selfCheck.probeProcessSha256`). The command's SHA-256 is pinned in the
+`myco_done_gate.py`, through `ControllerHandle.run_bash_script` and the sandboxed probe process
+(its SHA-256 pinned as `arms[2].selfCheck.probeProcessSha256`, the sandbox's as
+`probeSandboxSha256`). The command's SHA-256 is pinned in the
 pre-registration (`arms[2].selfCheck.dumpSha256`). OSWorld's server runs it in the fleet desktop
 as the guest user. Its only input is `elapsed`, the whole seconds since the episode started,
 measured by the hook from the agent's reset (no guest clock is trusted). It runs `python3 -I`
@@ -237,12 +257,13 @@ On such a task the dump says "NOT SAVED" and a correct DONE passes after the one
   attempt is allowed 120 s: a 20 s script timeout plus the controller's fixed 100 s HTTP margin,
   the gate client's timeout. Upstream's `run_bash_script` retries a non-200 reply or a
   connection error (`retry_times` 3, `retry_interval` 5 s, a pause after every failed attempt),
-  and the probe process retries the same way, so an unreachable desktop can hold the call for
-  at most 3 × (120 + 5) = 375 s before it fails closed to `DUMP_UNAVAILABLE`. A read timeout
-  returns at once, without a retry. The hook kills the probe process at 380 s (that worst case
-  plus 5 s to start the interpreter). The extra time can fall only on arm (c), and only when the
-  desktop is unreachable. The clone-backed test reads these numbers from upstream's source at
-  the pin, and the probe process's own constants are tested equal to them.
+  and the hook retries the same way, so an unreachable desktop can hold the call for at most
+  3 × (120 + 5) = 375 s before it fails closed to `DUMP_UNAVAILABLE`. A read timeout returns at
+  once, without a retry. Each sandboxed probe run is allowed 125 s, and the whole call stops at
+  380 s (that worst case plus 5 s to start the sandbox and the interpreter). The extra time can
+  fall only on arm (c), and only when the desktop is unreachable. The clone-backed test reads
+  these numbers from upstream's source at the pin, and the hook's and the probe's own constants
+  are tested equal to them.
 
 **May read:** the guest home directory as above (names, sizes, modification times, the content
 of documents modified during the episode); the hook's own clock.
@@ -259,31 +280,59 @@ of documents modified during the episode); the hook's own clock.
   getter, the setup controller, or any controller method other than `run_bash_script`.
 
 **Enforcement:**
-- Structurally (round 4, 00:19Z): the commands run only in the probe process described above,
-  which holds nothing of the environment and whose deny-by-default audit hook ends it on any
-  read or escape. `test/benchmark/osworld-gate-hook.test.ts` records what crosses into it at
-  its launch (the pinned program, `-I -S -B -c`, an empty environment, a fresh empty working
-  directory that is not the runner's and is removed afterwards, `close_fds` with no passed
-  descriptor, stdin `{host, port, script}` only, no ground-truth or work-directory path
-  anywhere in the launch); plants 17 reads and escapes right after the seal (opens of the gold
-  file, the relative cache path and the score file, a listing, `import gc`, `import ctypes`,
-  `import subprocess`, a traceback frame, `sys._getframe`, `__code__`, `os.system`,
-  `posix_spawn`, a new audit hook, another address by name and by a direct connect, `compile`, `exec`): each is denied by name,
-  opens no ground-truth file and never reaches the desktop, while the unplanted program gets
-  its reply; and checks every real self-check run's probe process ran clean.
-  `scripts/upstream-mutation-proof.sh` carries the verifier's V1 to V4, adapted to the process
-  boundary (inserted into the probe process after the seal): each is killed, with the denied
-  event printed as evidence.
+- By the operating system (#817): the commands run only in the sandboxed probe process
+  described above, which holds nothing of the environment and has no route to ground truth or
+  another address. `test/benchmark/osworld-gate-hook.test.ts`, against the real
+  `run_probe_process`:
+  - records what crosses into the sandbox at its launch: the sandbox command and the pinned
+    setup and program, a PATH-only setup environment, a fresh empty working directory that is
+    not the runner's and is removed afterwards, `close_fds` with exactly one passed descriptor,
+    a TCP connection to the desktop's server, stdin `{host, port, script}` only, no ground-truth
+    or work-directory path anywhere in the launch;
+  - looks from inside (a program inserted before the probe's first statement, so no audit hook
+    runs), from the runner's directory and from a runner directory that holds the ground truth:
+    gold, the score file, the task configuration and the relative cache path are ENOENT; there
+    is no `/tmp`, `/proc` or `/etc`; the root and binds are read-only; `chroot` is refused; the
+    hook's process is not in its PID namespace; TCP to the other listener and to the desktop's
+    own address is ENETUNREACH; the Unix socket by path is ENOENT and the abstract one
+    ECONNREFUSED; it holds descriptors 0 to 3 only, 3 being the desktop connection;
+  - runs both #741 round-4 routes (a launch through `_imp.create_builtin` and
+    `_posixsubprocess.fork_exec` that reads gold, the score file and the task configuration; a
+    connect to the TCP, Unix-path and abstract listeners after rebinding `tuple`), after the seal
+    and before it, with the SHA-256 pin bypassed and with the probe's audit hooks kept and
+    removed: each fails on the namespaces, with the kernel's error as evidence, while the same
+    programs without the sandbox read all three files and reach all three listeners;
+  - shows there is no fallback: no `unshare`, user namespaces refused, the runner's directory
+    `/`, inside `/usr` or holding the interpreter all give `isolation-unavailable`, the desktop
+    never sees the command, and through the hook the re-verify turn still happens with the dump
+    unavailable;
+  - checks every real self-check run's sandboxed probe ran clean.
+  `scripts/upstream-mutation-proof.sh` carries mutants that weaken the sandbox (no network
+  namespace, no pivot, the runner's directory bound, capabilities kept, binds writable, the
+  overlap refusal dropped, an unsandboxed fallback, the readiness check dropped); each is
+  killed.
+- Defence in depth (round 4, 00:19Z): the probe's audit hooks. The test plants 17 reads and
+  escapes right after the seal (opens of the gold file, the relative cache path and the score
+  file, a listing, `import gc`, `import ctypes`, `import subprocess`, a traceback frame,
+  `sys._getframe`, `__code__`, `os.system`, `posix_spawn`, a new audit hook, another address by
+  name and by a direct connect, `compile`, `exec`): each is denied by name, opens no
+  ground-truth file and never reaches the desktop, while the unplanted program gets its reply.
+  `scripts/upstream-mutation-proof.sh` carries the verifier's V1 to V4, inserted into the probe
+  after the seal: each is killed, with the denied event printed as evidence.
 - Statically, `test/benchmark/independence.test.ts` checks the hook's imports (`json`, `os`,
-  `re`, `shlex`, `subprocess`, `sys`, `tempfile`, `time` only; of `os` only `os.rmdir(cwd)`, of
-  `sys` only `sys.executable`); that its host code names no environment, evaluator, task
+  `re`, `shlex`, `socket`, `subprocess`, `sys`, `tempfile`, `time` only; of `os` only
+  `os.rmdir(cwd)` and `os.getcwd()`, of `sys` only `sys.executable`, of `socket` only the one
+  `socket.create_connection((host, port), timeout=CHECK_TIMEOUT_S)`); the sandbox's shape (the
+  launcher's namespaces; the setup's tmpfs root, binds, overlap refusal, read-only remounts,
+  pivot, detach and capability drop; the hook never starting the probe interpreter itself);
+  that its host code names no environment, evaluator, task
   configuration, gold, fixture, oracle or score file, no host file or network access, and no
   introspection route (`__closure__`, `cell_contents`, `__globals__`, `__self__`, `__dict__`,
   `gc`, `inspect`, `ctypes`, and others); that every controller call is `run_bash_script`; the
   probe process's shape (nothing runs before its audit hook but constants and the guard
   functions, both hooks end in a denial, the seal comes before any request code, and it imports
-  only `posix`, `sys`, `json`, `socket`, `time` and `encodings.idna` and calls nothing else of
-  `posix`, `sys` or `socket`); and that both guest scripts start from `$HOME` and name no ground
+  only `posix`, `sys`, `json` and `socket` and calls nothing else of `posix`, `sys` or
+  `socket`); and that both guest scripts start from `$HOME` and name no ground
   truth, parent hop (`..`, `dirname`, `pardir`, `os.path.split`, `${HOME%`), absolute path or
   network.
 - At runtime, `test/benchmark/osworld-gate-hook.test.ts` also:
@@ -296,7 +345,8 @@ of documents modified during the episode); the hook's own clock.
   - runs the dump under real bash and python3 against prepared homes, through the real probe
     process and a fake desktop server on 127.0.0.1, with a Python audit hook in the hook's
     process recording any host file open, listing, launch or connect (the only events allowed
-    are the probe process's launch and its three pipes); attribute tripwires on the environment
+    are the hook's one connection to the desktop, the sandbox launch and its three pipes);
+    attribute tripwires on the environment
     (every attribute), the provider (all but `get_ip_address`) and the environment's controller
     (every attribute); and an inotify watch on every directory that holds ground truth, on every
     ground-truth file (a watch on a file follows its inode, so a read through a hard link into
@@ -306,20 +356,26 @@ of documents modified during the episode); the hook's own clock.
   - checks every command that reaches the desktop equals the pinned dump with only `elapsed`
     filled in.
 
-**Not enforced at runtime:** the hook's own code (`DoneGate` and `ControllerHandle`, in
-`myco_done_gate.py`) runs in the runner's process, which holds the environment, and the handle
-holds the provider's address getter. A change to that code could reach the environment as a
-change to the runner itself could; it is held by the static check and by review, not by a
-process boundary. In the probe process, CPython does not audit metadata calls such as
-`os.stat`, so a changed probe could learn whether a path exists and its size; it can read no
-file content.
+**Not enforced at runtime:** the hook's own code (`DoneGate`, `ControllerHandle` and
+`run_probe_process`, which builds the sandbox, in `myco_done_gate.py`) runs in the runner's
+process, which holds the environment, and the handle holds the provider's address getter. A
+change to that code could reach the environment, or weaken the sandbox, as a change to the
+runner itself could; it is held by the static check, the pins and review, not by a process
+boundary. Inside the sandbox, metadata calls (`os.stat`, `os.readlink`, `os.getcwd`) see only
+the sandbox's own filesystem. There is no seccomp filter, so socket families the kernel does
+not namespace (AF_VSOCK) are not blocked; they reach no host file and no host TCP, UDP or Unix
+address. The sandbox is tested in CI with user namespaces allowed; it has not yet been built on
+the trial host (follow-up), and until every self-check row records a sandboxed probe the
+analysis refuses the arm.
 
 **Known limits** (pre-registered, not fixed): pdf, xls, doc and ppt content is not dumped (no
-guest tool is assumed for it); unsaved changes in an open document are not in the dump (the
-model still sees the screen); a document saved deeper than 4 levels or in a hidden directory is
-not listed. Each limit can only give the model less to check against; none widens what the
-dump reads. The dump has not yet run on a real fleet desktop; that check belongs with the
-measurement run (follow-up).
+guest tool is assumed for it); the dump carries no formatting (fonts, alignment, styles, number
+formats, charts, slide layout), which many writer and impress tasks are graded on, and only the
+first 2,000 characters of each file (6,000 in all); unsaved changes in an open document are not
+in the dump (the model still sees the screen); a document saved deeper than 4 levels or in a
+hidden directory is not listed. Each limit can only give the model less to check against; none
+widens what the dump reads. The dump has not yet run on a real fleet desktop; that check
+belongs with the measurement run (follow-up).
 
 ## Labelled ablations (lead ruling 18:11Z), never the headline baseline
 

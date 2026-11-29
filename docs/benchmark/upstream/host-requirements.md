@@ -27,6 +27,16 @@ What runs:
   `src/benchmark/upstream/fleet` on `PYTHONPATH`. `MYCO_FLEET_IMAGE` names the image by digest
   (`name@sha256:...`); the provider refuses anything else.
 - **The `myco-gate` MCP server**, for arm (b) only (a Node process, started once per DONE check).
+- **For arm (c), the self-check probe's OS sandbox (#817):** the runner host must be Linux with
+  util-linux (`unshare`, `mount`, `pivot_root`, `umount`, `setpriv`), `/bin/bash`, and
+  unprivileged user namespaces. On Ubuntu 24.04 that means
+  `sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (the same step CI's `check` jobs
+  run); on Ubuntu 22.04 and Debian they are allowed by default. The runner's working directory
+  (the OSWorld checkout, holding `cache/` and `evaluation_examples/`) must not be `/`, inside
+  `/usr`, `/bin`, `/sbin` or `/lib*`, or hold the interpreter's prefix: the sandbox refuses such
+  a layout. If the sandbox cannot be built, every self-check probe reports
+  `isolation-unavailable` and `analyzePublicR1` refuses arm (c). Not yet built on the trial host
+  (follow-up: show it builds there before any live run).
 
 **Runner quirk.** The pinned Claude runner always imports `desktop_env.providers.aws.manager`
 to look up an AMI id, even when the provider is not AWS. So the host needs `boto3` installed,
