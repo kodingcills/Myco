@@ -9,6 +9,9 @@
  * host file system and open sockets. It is the reference for the interface and for $0
  * tests, not a security boundary; the microVM backend (docs/product/linux-scale.md §4,
  * TO FILE) is. Exported runs record the isolation level, so a dataset consumer can tell.
+ *
+ * It has no display, so it cannot apply a screen variant (#903, `appliesScreen: false`): it
+ * accepts only the default variant and refuses any other with `SCREEN_UNSUPPORTED`.
  */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -42,6 +45,7 @@ import {
   safeRelativePath,
   sha256Hex,
 } from "./backend.ts";
+import { isDefaultScreenVariant } from "./screen-variation.ts";
 
 export const LOCAL_PROCESS_BACKEND = "local-process/1";
 
@@ -63,6 +67,7 @@ export class LocalProcessBackend implements DesktopBackend {
   readonly kind = LOCAL_PROCESS_BACKEND;
   readonly isolation = "process" as const;
   readonly enforcesNetworkOff = false;
+  readonly appliesScreen = false;
   readonly #baseDir: string;
   readonly #maxCapture: number;
   readonly #desktops = new Map<string, Desktop>();
@@ -75,6 +80,7 @@ export class LocalProcessBackend implements DesktopBackend {
 
   async create(spec: DesktopSpec): Promise<DesktopHandle> {
     checkSpec(spec);
+    if (!isDefaultScreenVariant(spec.screen)) throw new DesktopError("SCREEN_UNSUPPORTED");
     const root = mkdtempSync(join(this.#baseDir, "d-"));
     const home = join(root, "home");
     mkdirSync(home);
