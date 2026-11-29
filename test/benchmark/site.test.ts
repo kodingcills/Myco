@@ -548,6 +548,14 @@ describe("benchmark site: every pack is digest-verified (round 2, D3)", () => {
       "m2-r1/README.md is not pinned by the digest manifest",
     ],
     [
+      "an extra file deep in the pack",
+      (d) => {
+        mkdirSync(join(d, "runs", "0"), { recursive: true });
+        writeFileSync(join(d, "runs", "0", "result.json"), "{}\n");
+      },
+      "m2-r1/runs/0/result.json is not pinned by the digest manifest",
+    ],
+    [
       "a pinned file that is gone",
       (d) => rmSync(join(d, "ops.jsonl")),
       "the digest manifest pins m2-r1/ops.jsonl, which the commit does not hold",
@@ -634,6 +642,15 @@ describe("benchmark site: labels anywhere in a pack (round 2, N1)", () => {
   });
 
   it.each<[string, () => Map<string, Uint8Array>, string]>([
+    [
+      "a label in a file path",
+      () =>
+        pack("m2-r1", r1Trials(), manifest({ runs: { path: "runs", expect: 100 } }), (d) => {
+          mkdirSync(join(d, "runs", "mock-0"), { recursive: true });
+          writeFileSync(join(d, "runs", "mock-0", "result.json"), "{}\n");
+        }),
+      '1 file path(s) carry a non-result label (first: "mock")',
+    ],
     [
       "a label in the trial keys",
       () =>
@@ -1042,6 +1059,37 @@ describe("benchmark site CLI: the checkout is the commit (round 2, D2)", () => {
   const ADMIT_LINE = "Object.freeze({});";
   const ADMIT_EDIT = 'Object.freeze({ "fc-v1": { source: "myco-authored", reason: "probe" } });';
   const RESULTS_TS = "src/benchmark/site/results.ts";
+
+  it("the test-only admission has no CLI flag and no environment switch", {
+    timeout: 60_000,
+  }, () => {
+    const dir = work();
+    put(dir, pack("m2-r1-live"));
+    commitAll(dir, "a live fc-v1 pack");
+    for (const flag of ["--admit", "--admitted"]) {
+      const r = cli(dir, flag, "fc-v1");
+      expect(r.status, flag).toBe(2);
+      expect(r.wrote).toBe(false);
+    }
+    const out = join(newDir("cli-out"), "site");
+    const r = spawnSync(
+      process.execPath,
+      ["--import", "tsx", join(dir, "scripts", "benchmark-site.ts"), "--out", out],
+      {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          ...SAFE_ENV,
+          ADMITTED_TASK_SETS: "fc-v1",
+          MYCO_ADMITTED_TASK_SETS: "fc-v1",
+          MYCO_SITE_ADMIT: "fc-v1",
+        },
+      },
+    );
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('task set "fc-v1" is not admitted');
+    expect(existsSync(out)).toBe(false);
+  });
 
   it("a clean checkout builds, and says no verified result yet", { timeout: 60_000 }, () => {
     const dir = work();
