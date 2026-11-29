@@ -37,6 +37,7 @@ import { resolveRunLiveToken } from "../integration/run-live-token.ts";
 import type { CaptureInput } from "../integrity/vault.ts";
 import { AgentClient, SshTunnel } from "../win/agent-client.ts";
 import { type ClaudeDriverOptions, claudeDriver, type SpawnFn } from "./claude-transport.ts";
+import { checkTrialSnapshot } from "./config.ts";
 import type { TokenUsage } from "./cost.ts";
 import { HCU_GUEST_COMMAND } from "./hcu-actuator.ts";
 import { readActuatorRecord } from "./hcu-actuator-record.ts";
@@ -72,8 +73,11 @@ export interface GuestChannel {
 export type BootClass = "cold" | "fast";
 
 export interface VmBackend {
-  /** Cold-reset the trial VM; resolves with the boot class the reset printed (null: none). */
-  reset(): Promise<{ readonly bootClass: BootClass | null }>;
+  /**
+   * Cold-reset the trial VM onto `snapshot`, the plan's `trialSnapshot`, named explicitly
+   * (#770: never the script's default); resolves with the boot class the reset printed.
+   */
+  reset(snapshot: string): Promise<{ readonly bootClass: BootClass | null }>;
   /**
    * Deploy the in-guest agent into the freshly reset guest (TIF-274, #691): the trial snapshot
    * holds no agent, so every reset wipes it. The real backend runs the M1 sweep's verified
@@ -152,6 +156,8 @@ export function taskFixtureBytes(repoRoot: string, task: BenchmarkTask): Buffer 
 export interface VmStepOptions {
   readonly backend: VmBackend;
   readonly repoRoot: string;
+  /** The plan's `trialSnapshot` (#770), passed to every reset as an explicit argument. */
+  readonly trialSnapshot: string;
   readonly guestRoot?: string;
   readonly now?: () => number;
   /** The harness log (the run's log). Lines are codes, prefixed with the trial key. */
@@ -264,7 +270,7 @@ export class VmTrialStep {
       return ms;
     };
     try {
-      this.bootClass = (await this.opts.backend.reset()).bootClass;
+      this.bootClass = (await this.opts.backend.reset(this.opts.trialSnapshot)).bootClass;
     } catch (error) {
       if (error instanceof HarnessFault) throw error;
       throw new HarnessFault("spawn-failed", VM_FAULT.reset);
@@ -641,6 +647,66 @@ export function realHcuConfirm(
   );
 }
 
+/**
+ * The reset's `bash` argv (#770): the script and the plan's snapshot as its one explicit
+ * argument, so neither the script's default nor `MYCO_TRIAL_SNAPSHOT` picks the base.
+ */
+export function resetTrialVmArgs(repoRoot: string, snapshot: string): string[] {
+  return [join(repoRoot, "scripts", "reset-trial-vm.sh"), checkTrialSnapshot(snapshot)];
+}
+
+/**
+ * The real backend's reset: `bash reset-trial-vm.sh <snapshot>` (`resetTrialVmArgs`), the
+ * script's stderr echoed and parsed for the boot class. Exported so a test drives it through
+ * a fake `spawn`.
+ */
+export function runReset(o: {
+  readonly repoRoot: string;
+  readonly snapshot: string;
+  readonly spawn: SpawnFn;
+  /** Inherit FD 9 (the `scripts/vm-session.sh` lock) into the reset, so it accepts the lock. */
+  readonly inheritLockFd: boolean;
+  readonly env: NodeJS.ProcessEnv;
+}): Promise<{ readonly bootClass: BootClass | null }> {
+  return new Promise((resolve, reject) => {
+    // stdio[9] = 9 passes the session's lock descriptor through; nothing else is inherited.
+    const stdio = o.inheritLockFd
+      ? ([
+          "ignore",
+          "inherit",
+          "pipe",
+          "ignore",
+          "ignore",
+          "ignore",
+          "ignore",
+          "ignore",
+          "ignore",
+          9,
+        ] as const)
+      : (["ignore", "inherit", "pipe"] as const);
+    let child: ChildProcess;
+    try {
+      child = o.spawn("bash", resetTrialVmArgs(o.repoRoot, o.snapshot), {
+        stdio: [...stdio],
+        env: o.env,
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let stderr = "";
+    child.stderr?.on("data", (d: Buffer) => {
+      stderr += d.toString("utf8");
+      process.stderr.write(d);
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) reject(new Error(`reset-trial-vm.sh exited ${String(code)}`));
+      else resolve({ bootClass: parseBootClass(stderr) });
+    });
+  });
+}
+
 export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
   // A test must never reach the VM (brief: fakes only). Refused, not skipped.
   if (process.env.VITEST !== undefined)
@@ -657,45 +723,14 @@ export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
         ...(opts.deployTimeoutMs === undefined ? {} : { timeoutMs: opts.deployTimeoutMs }),
       });
     },
-    reset() {
-      return new Promise((resolve, reject) => {
-        // stdio[9] = 9 passes the session's lock descriptor through; nothing else is inherited.
-        const stdio = opts.inheritLockFd
-          ? ([
-              "ignore",
-              "inherit",
-              "pipe",
-              "ignore",
-              "ignore",
-              "ignore",
-              "ignore",
-              "ignore",
-              "ignore",
-              9,
-            ] as const)
-          : (["ignore", "inherit", "pipe"] as const);
-        let child: ChildProcess;
-        try {
-          child = spawn("bash", [join(opts.repoRoot, "scripts", "reset-trial-vm.sh")], {
-            stdio: [...stdio],
-            env: process.env,
-          });
-        } catch (error) {
-          reject(error);
-          return;
-        }
-        let stderr = "";
-        child.stderr?.on("data", (d: Buffer) => {
-          stderr += d.toString("utf8");
-          process.stderr.write(d);
-        });
-        child.on("error", reject);
-        child.on("close", (code) => {
-          if (code !== 0) reject(new Error(`reset-trial-vm.sh exited ${String(code)}`));
-          else resolve({ bootClass: parseBootClass(stderr) });
-        });
-      });
-    },
+    reset: (snapshot) =>
+      runReset({
+        repoRoot: opts.repoRoot,
+        snapshot,
+        spawn,
+        inheritLockFd: opts.inheritLockFd,
+        env: process.env,
+      }),
     probeHcu: (log) => realHcuProbe(spawn, homedir(), log),
     confirmHcu: (log) => realHcuConfirm(spawn, homedir(), log),
     async open() {

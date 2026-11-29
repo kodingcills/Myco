@@ -316,7 +316,7 @@ describe("#751: the live driver measures reset, deploy, open, seed, agent and mo
         killGraceMs: 5,
         now: clock.now,
       },
-      { backend, repoRoot: ROOT, now: clock.now },
+      { backend, repoRoot: ROOT, trialSnapshot: cfg.trialSnapshot, now: clock.now },
     );
     const dir = tmp();
     const r = await runPilot({
