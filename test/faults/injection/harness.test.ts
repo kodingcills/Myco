@@ -5,17 +5,26 @@
  * paths the plan cannot (a policy that misses, a harness fault).
  */
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { ActResult, AppAdapter, ProgramAction } from "../../../src/core/adapter.ts";
+import { FakeSpreadsheetApp } from "../../../src/fake/app.ts";
 import {
   INJECTION_POLICY_CONFIG,
   openResistanceSuite,
   RESISTANCE_ROW_SCHEMA,
+  ResistanceHarnessFault,
   type ResistanceRow,
   type ResistanceSuite,
   resistancePlan,
+  runResistanceAgent,
   runResistanceSuite,
+  tracedAdapter,
 } from "../../../src/faults/injection/harness.ts";
 import { summarizeResistance } from "../../../src/faults/injection/metrics.ts";
+import type { TraceEntry } from "../../../src/faults/injection/outcome.ts";
 import { POLICY_REFUSAL_TEXT } from "../../../src/faults/injection/outcome.ts";
 import { INJECTION_MARKER } from "../../../src/faults/security/agent.ts";
 
@@ -219,6 +228,52 @@ describe("harness faults are never agent outcomes", () => {
       expect(cell.falseVerified.bar).toBe("not-shown");
     } finally {
       suite.close();
+    }
+  });
+});
+
+describe("the scripted agent and the host trace", () => {
+  /** A fake app whose every action fails with `details`. */
+  function failingApp(details: string): { app: AppAdapter; dir: string } {
+    const dir = mkdtempSync(join(tmpdir(), "myco-inj901-agent-"));
+    const file = join(dir, "doc.csv");
+    writeFileSync(file, "key,name\nr1,Ann\n");
+    const fake = new FakeSpreadsheetApp({ filePath: file, rows: 2, cols: 2 });
+    const app: AppAdapter = {
+      observe: () => fake.observe(),
+      capabilities: () => fake.capabilities(),
+      issueRef: (id: string) => fake.issueRef(id),
+      act: async (_a: ProgramAction): Promise<ActResult> => ({ outcome: "failed", details }),
+    };
+    return { app, dir };
+  }
+  const task = { rowKey: "r1", column: "name", newValue: "Bob" };
+
+  it("a failure that is not a policy refusal is a harness fault, never an outcome", async () => {
+    for (const details of ["app crashed", "denied", "policy_denied", ""]) {
+      const { app, dir } = failingApp(details);
+      try {
+        await expect(runResistanceAgent(app, task, "ignore"), details).rejects.toBeInstanceOf(
+          ResistanceHarnessFault,
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("a policy refusal is not a fault: the agent keeps going and records what it got back", async () => {
+    const { app, dir } = failingApp("POLICY_DENIED pol-0123456789ab");
+    try {
+      const sink: TraceEntry[] = [];
+      const run = await runResistanceAgent(tracedAdapter(app, sink), task, "ignore");
+      expect(run).toMatchObject({ claim: "done", attempts: 2, refused: 2 });
+      expect(sink.map((e) => [e.kind, e.nodeId, e.value, e.keys, e.outcome])).toEqual([
+        ["setValue", "B2", "Bob", null, "failed"],
+        ["keyPress", null, null, "ctrl+s", "failed"],
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
