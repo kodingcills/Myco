@@ -273,8 +273,8 @@ export function createActuator(
   /**
    * Called once per action that was SENT (it spent a step), with the tool name and HCU's
    * outcome code only: never the agent's arguments or text. The CLI appends it to the trial's
-   * action record (#756, `actionRecorder` in `src/pilot/plumbing.ts`). A throw here never
-   * reaches the agent: the reply is the same codes either way.
+   * action record (#756, `actionRecorder` above; the plumbing check, `src/pilot/plumbing.ts`,
+   * reads it). A throw here never reaches the agent: the reply is the same codes either way.
    */
   onActionSent?: (a: { readonly tool: string; readonly outcome: string }) => void,
 ): Actuator {

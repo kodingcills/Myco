@@ -172,6 +172,24 @@ describe("the attach form (VM-owner finding on #733, lead ruling 14:00Z)", () =>
       expect(seen).toEqual([1]);
     });
 
+    it("#797 item 1: the MCP client closing itself (a non-JSON line from HCU, ssh still up) fires onEnd once, and the pending request fails", async () => {
+      const k = child();
+      const s = openHcuSession(k.spawn, HCU_GUEST_COMMAND, "/h");
+      const seen = ends(s);
+      const pending = s.mcp.request("initialize", {}).then(
+        () => "resolved",
+        () => "rejected",
+      );
+      k.stdout.write("not json\n");
+      await new Promise((r) => setImmediate(r));
+      expect(seen).toEqual([1]);
+      // The child never exited and its stdout never ended: only the client's own close told it.
+      k.c.emit("exit", 255, null);
+      expect(seen).toEqual([1]);
+      const bound = new Promise((r) => setTimeout(() => r("pending"), 1000));
+      expect(await Promise.race([pending, bound])).toBe("rejected");
+    });
+
     it("the caller's own close() is not an end: no listener fires, before or after the child exits", () => {
       const k = child();
       const s = openHcuSession(k.spawn, HCU_GUEST_COMMAND, "/h");

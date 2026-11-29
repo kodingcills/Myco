@@ -2,16 +2,29 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { type Mcp, record } from "./c1.ts";
 
-/** Attach to an operator-provided MCP stdio session. Owns no guest lifecycle. */
-export function mcpStdio(input: Writable, output: Readable): Mcp & { close(): void } {
+/**
+ * Attach to an operator-provided MCP stdio session. Owns no guest lifecycle.
+ *
+ * `onClose` (#797 item 1, with #796) is told once, the first time the client closes for any
+ * reason: a non-JSON line, a stream error or end, a request timeout, or the caller's `close()`.
+ * The HCU session wires it into its end (`src/pilot/hcu-ssh.ts`), so a client that closed
+ * itself is a loss the actuator latches at once. Callers that pass nothing are unchanged.
+ */
+export function mcpStdio(
+  input: Writable,
+  output: Readable,
+  onClose?: () => void,
+): Mcp & { close(): void } {
   const lines = createInterface({ input: output, crlfDelay: Infinity });
   let nextId = 0;
   let closed = false;
   let pending: { id: number; finish(result?: unknown): void } | undefined;
   function close() {
+    const first = !closed;
     closed = true;
     pending?.finish();
     lines.close();
+    if (first) onClose?.();
   }
   lines.on("close", close);
   input.on("error", close);

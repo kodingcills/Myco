@@ -416,6 +416,11 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
     '  else send(m.id, { content: [{ type: "text", text: "{\\"ok\\":true}" }] });',
     "  gui += 1;",
     "  if (plan.afterGui !== undefined && gui >= plan.afterGui) die();",
+    // #797 item 1: after that many GUI calls, one non-JSON line on stdout; `ssh` stays up.
+    "  if (plan.garbageAfter !== undefined && gui === plan.garbageAfter) {",
+    '    process.stdout.write("not json\\n");',
+    '    fs.writeFileSync(path.join(dir, "ssh-1-died"), "");',
+    "  }",
     "});",
     "",
   ].join("\n");
@@ -862,6 +867,42 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
         "screenshot",
       ]);
       expect(r.sshNames).toHaveLength(1);
+    },
+  );
+
+  it(
+    "#797 item 1, H10: the MCP client closes itself (a non-JSON line from HCU) after the last confirming screenshot, no further call: latched at once (session-exit), a harness fault",
+    T,
+    async () => {
+      const r = await trial({ garbageAfter: 3 }, [
+        { call: "screenshot" },
+        { call: "type_text", args: { x: 1, y: 1, text: "REVISED-1" } },
+        { waitDeath: true },
+      ]);
+      expect(r.seen).toEqual(["image", "delivered"]);
+      // Latched by the session's end, not by the shutdown probe: no fourth GUI batch was sent.
+      expect(r.record).toEqual({ state: "lost", cause: "session-exit" });
+      expect(isOwnSessionFault(r.verdict)).toBe(true);
+      expect(r.lines).toEqual([HCU_LOSS_LOG("session-exit")]);
+      expect(r.guiOf(1).map((b) => b.type)).toEqual(["screenshot", "click", "screenshot"]);
+      expect(r.sshNames).toHaveLength(1);
+    },
+  );
+
+  it(
+    "#797 item 1, H11: the same, then one more call: ACTUATOR_UNAVAILABLE, a harness fault",
+    T,
+    async () => {
+      const r = await trial({ garbageAfter: 3 }, [
+        { call: "screenshot" },
+        { call: "type_text", args: { x: 1, y: 1, text: "REVISED-1" } },
+        { waitDeath: true },
+        { call: "press_key", args: { x: 0, y: 0, key: "ctrl+s" } },
+      ]);
+      expect(r.seen).toEqual(["image", "delivered", ACTUATOR_CODES.unavailable]);
+      expect(r.record).toEqual({ state: "lost", cause: "session-exit" });
+      expect(isOwnSessionFault(r.verdict)).toBe(true);
+      expect(r.guiOf(1).map((b) => b.type)).toEqual(["screenshot", "click", "screenshot"]);
     },
   );
 

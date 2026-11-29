@@ -150,7 +150,11 @@ export function openHcuSession(
   }
   child.stdout.on("end", end);
   child.stdout.on("close", end);
-  const open = mcpStdio(child.stdin, child.stdout);
+  // #797 item 1 (with #796): the MCP client closing ITSELF (a non-JSON line from HCU, a stream
+  // error, a request timeout) is an end of the session too, so the actuator latches it at once
+  // (`session-exit`) rather than only at its next call or its shutdown probe. The caller's own
+  // `close()` sets `closing` first, so it is still not an end.
+  const open = mcpStdio(child.stdin, child.stdout, end);
   mcp = open;
   return {
     mcp: open,
