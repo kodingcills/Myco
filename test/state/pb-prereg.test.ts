@@ -8,7 +8,7 @@
  * cannot pass as a frozen pre-registration (not named prereg.json, so the freeze and adoption
  * checks skip it; and `pbFreezeBlockers` lists every missing piece, read from the repo).
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -20,6 +20,7 @@ import {
   loadPbPreregDraft,
   mcnemarOneSidedP,
   mcnemarPower,
+  PB_HARNESS_ID,
   PB_PREREG_DRAFT,
   PERCEIVE_SERVER_SCRIPT,
   pbFreezeBlockers,
@@ -54,9 +55,12 @@ describe("the committed pb-v1 draft", () => {
   it("inherits i-v2's task set by hash and lists no task id", () => {
     const ts = draft.taskSet as Loose;
     expect(ts.inherits.prereg).toBe(I_V2_PREREG);
+    // i-v2's Calc + Writer set (70 ids, n 68) at PR #875 head 071b89b9, after #856 ruling 3.
     expect(ts.inherits.taskIdsSha256).toBe(
-      "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79",
+      "5eaab695e771693f32153c6158995d90a7100b66e01af5084126faaaf1571160",
     );
+    expect(ts.planningN.n).toBe(ts.planningN.calcFeasible + ts.planningN.writerFeasible);
+    expect(ts.planningN.n).toBe(68);
     expect(JSON.stringify(draft)).not.toMatch(
       /"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"/,
     );
@@ -75,8 +79,46 @@ describe("the committed pb-v1 draft", () => {
       "ANALYSIS_MISSING",
       "PERCEIVE_SERVER_NOT_BUILT",
       "STATE_EXPOSURE_FILTER_MISSING",
-      "BUDGET_NOT_PINNED",
     ]);
+  });
+});
+
+describe("the Track I lead rulings (#856) are applied", () => {
+  const rulings = draft.leadRulings as Loose;
+
+  it("cites the ruling comment and applies all five", () => {
+    expect(rulings.source).toBe(
+      "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482",
+    );
+    expect((rulings.applied as Loose[]).map((r) => r.id)).toEqual([
+      "harness",
+      "model-and-budget",
+      "sample-size",
+      "myco-state-reach",
+      "assets",
+    ]);
+  });
+
+  it("ruling 2: the step cap and timeout are #741 R1's, read from the R1 pilot config", () => {
+    const r1 = JSON.parse(
+      readFileSync(join(ROOT, "benchmark/pilot/r1/config.json"), "utf8"),
+    ) as Loose;
+    expect(draft.stepBudget).toBe(r1.actuatorLoopPolicy.stepBudget);
+    expect(draft.wallClockBudgetS).toBe(r1.pacing.trialTimeoutS);
+    expect(draft.stepBudget).toBe(30);
+    expect(draft.wallClockBudgetS).toBe(1800);
+  });
+
+  it("rulings 1 and 3: no arm is granted state_text, and fused holds only the four state tools", () => {
+    const all = Object.values(PB_ARM_TOOLS).flat();
+    expect(all.some((t) => t.endsWith("__state_text"))).toBe(false);
+    expect(PB_ARM_TOOLS.fused.filter((t) => t.startsWith("mcp__myco-state__"))).toHaveLength(4);
+  });
+
+  it("ruling 1: the harness id is pinned, and pending items no longer list resolved rulings", () => {
+    expect((draft.harness as Loose).id).toBe(PB_HARNESS_ID);
+    const pending = (draft.leadRulingPending as string[]).join("\n");
+    expect(pending).not.toMatch(/^budget:|^Writer:|tree source/m);
   });
 });
 
@@ -136,6 +178,13 @@ describe("pbPreregDraftProblems refuses each broken draft (bite checks)", () => 
       "API spend",
       (d) => {
         d.harness.apiSpendUsd = 5;
+      },
+      "PB_DRAFT_HARNESS",
+    ],
+    [
+      "another harness id",
+      (d) => {
+        d.harness.id = "headless-claude-code-ultra/other";
       },
       "PB_DRAFT_HARNESS",
     ],
@@ -263,9 +312,16 @@ describe("pbFreezeBlockers on a fixture repo (fails closed)", () => {
   };
   const hash = (draft.taskSet as Loose).inherits.taskIdsSha256;
   const filtering = new Set([STATE_SERVER_NAME]);
+  const iv2 = (over: Loose = {}) =>
+    JSON.stringify({
+      status: "frozen",
+      taskSet: { taskIdsSha256: hash },
+      harness: { id: PB_HARNESS_ID },
+      ...over,
+    });
 
   it("clears only when every piece exists", () => {
-    put(I_V2_PREREG, JSON.stringify({ status: "frozen", taskSet: { taskIdsSha256: hash } }));
+    put(I_V2_PREREG, iv2());
     put(PERCEIVE_SERVER_SCRIPT, "// fixture");
     expect(pbFreezeBlockers(ready(), root, filtering)).toEqual([]);
   });
@@ -275,17 +331,27 @@ describe("pbFreezeBlockers on a fixture repo (fails closed)", () => {
     const noBudget = ready();
     noBudget.stepBudget = null;
     expect(pbFreezeBlockers(noBudget, root, filtering)).toEqual(["BUDGET_NOT_PINNED"]);
-    put(I_V2_PREREG, JSON.stringify({ status: "draft", taskSet: { taskIdsSha256: hash } }));
+    put(I_V2_PREREG, iv2({ status: "draft" }));
     expect(pbFreezeBlockers(ready(), root, filtering)).toEqual(["I_V2_NOT_FROZEN"]);
-    put(
-      I_V2_PREREG,
-      JSON.stringify({ status: "frozen", taskSet: { taskIdsSha256: "0".repeat(64) } }),
-    );
+    put(I_V2_PREREG, iv2({ taskSet: { taskIdsSha256: "0".repeat(64) } }));
     expect(pbFreezeBlockers(ready(), root, filtering)).toEqual(["I_V2_TASKSET_MISMATCH"]);
     put(I_V2_PREREG, "{not json");
     expect(pbFreezeBlockers(ready(), root, filtering)).toEqual(["I_V2_NOT_ON_MAIN"]);
-    put(I_V2_PREREG, JSON.stringify({ status: "frozen", taskSet: { taskIdsSha256: hash } }));
+    put(I_V2_PREREG, iv2());
     rmSync(join(root, PERCEIVE_SERVER_SCRIPT));
     expect(pbFreezeBlockers(ready(), root, filtering)).toEqual(["PERCEIVE_SERVER_NOT_BUILT"]);
+    put(PERCEIVE_SERVER_SCRIPT, "// fixture");
+  });
+
+  it("i-v2 on another harness blocks (#856 ruling 1: one harness for every Track I arm)", () => {
+    // i-v2's own id at PR #875 head 071b89b9.
+    put(I_V2_PREREG, iv2({ harness: { id: "headless-claude-code-ultra/myco-osworld-shim" } }));
+    expect(pbFreezeBlockers(ready(), root, filtering)).toEqual(["HARNESS_DIFFERS_FROM_I_V2"]);
+    put(I_V2_PREREG, iv2({ harness: undefined }));
+    expect(pbFreezeBlockers(ready(), root, filtering)).toEqual(["HARNESS_DIFFERS_FROM_I_V2"]);
+    const noId = ready();
+    delete noId.harness.id;
+    put(I_V2_PREREG, iv2());
+    expect(pbFreezeBlockers(noId, root, filtering)).toEqual(["HARNESS_DIFFERS_FROM_I_V2"]);
   });
 });

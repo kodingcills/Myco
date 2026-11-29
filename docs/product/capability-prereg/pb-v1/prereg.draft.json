@@ -12,16 +12,49 @@
     "rulings": "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482 (lead rulings 11:5xZ, binding on #909 through its harness clause)",
     "armParity": "#910 (the myco-rt screenshot-only arm received an accessibility tree); pb-v1's arms are built on the Ultra harness, whose pixels arm cannot receive one (test/state/pb-arms.test.ts)"
   },
+  "leadRulings": {
+    "source": "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482",
+    "at": "2026-11-29T11:50:12Z",
+    "note": "The Track I lead rulings bind pb-v1 because pb-v1 runs on Track I's harness and task set. Each is applied here as i-v2 (PR #875) applies it.",
+    "applied": [
+      {
+        "id": "harness",
+        "ruling": "Ruling 1: $0 API; headless Claude Code on the Ultra subscription; an action shim gives the baseline exactly screenshot and computer-use; one harness for every arm; a mandatory parity test.",
+        "applied": "harness.apiSpendUsd 0; every arm is one ultraArgv launch whose only difference is --allowedTools (pbArmParityProblems, auditPbArmPlan). i-v2 has since moved Track I onto its own shim (harness.id headless-claude-code-ultra/myco-osworld-shim, not on main). pb-v1 cannot freeze until its harness.id equals i-v2's (HARNESS_DIFFERS_FROM_I_V2): the follow-up moves the three arms onto that shim so pixels is exactly i-v2's C1."
+      },
+      {
+        "id": "model-and-budget",
+        "ruling": "Ruling 2: claude-opus-5-5, the same step cap and timeout as #741 R1, paced to leave builder and verifier headroom; cost numbers are token-derived estimates.",
+        "applied": "modelId claude-opus-5-5; stepBudget 30 and wallClockBudgetS 1800, read from benchmark/pilot/r1/config.json on main (actuatorLoopPolicy.stepBudget, pacing.trialTimeoutS), the values i-v2 pins; the cost metric is labelled a token-derived estimate. Three-arm pacing stays pending (below)."
+      },
+      {
+        "id": "sample-size",
+        "ruling": "Ruling 3: add Writer through state_text now; WAA stays phase 2; recompute and state the power.",
+        "applied": "taskSet inherits i-v2's 70-task Calc + Writer set (n 68 feasible) by its taskIdsSha256; power is stated at n 68. state_text is not granted to any arm: ruling 1 fixes the Track I tool list at the four myco-state tools, and i-v2 reads it the same strict way."
+      },
+      {
+        "id": "myco-state-reach",
+        "ruling": "Ruling 4: a read-only UNO accept pipe opened by the host harness; the agent cannot reach the grader's inputs through it (a verdict-integrity row, with a test); AT-SPI is a documented fallback only.",
+        "applied": "a11y and fused read myco-state over the host's read-only UNO pipe (MYCO_STATE_PIPE); the a11y arm's tree is state_ui_tree, the app's own XAccessible tree over that pipe; AT-SPI is the fallback only. The grader-inputs row is guardrail grader-inputs-unreachable; auditPbArmPlan refuses a withheld list that does not cover the trial's dir."
+      },
+      {
+        "id": "assets",
+        "ruling": "Ruling 5: reference OSWorld tasks by pin; vendor nothing until #682 rules.",
+        "applied": "taskSet.assets; pb-v1 lists no task id and vendors nothing."
+      }
+    ]
+  },
   "harness": {
+    "id": "headless-claude-code-ultra/myco-c1",
     "kind": "ultra-headless-claude-code",
     "argv": "ultraArgv (src/state/c1-ultra.ts)",
     "apiSpendUsd": 0,
     "rule": "#856 ruling 1: $0 API, headless Claude Code on the owner's Ultra subscription; an action shim (myco-c1) gives every arm the same screenshot and computer-use tools; no API run without the owner's decision"
   },
   "modelId": "claude-opus-5-5",
-  "stepBudget": null,
-  "wallClockBudgetS": null,
-  "budgetSource": "#856 ruling 2: the same step cap and timeout as #741 R1, in all three arms. #741's OSWorld step cap lives on #818 (not on main), so both stay null until it lands; BUDGET_NOT_PINNED blocks freezing",
+  "stepBudget": 30,
+  "wallClockBudgetS": 1800,
+  "budgetSource": "#856 ruling 2: the same step cap and timeout as #741 R1, in all three arms: benchmark/pilot/r1/config.json actuatorLoopPolicy.stepBudget (30) and pacing.trialTimeoutS (1800), as i-v2 pins them",
   "retryBudget": 0,
   "scoredAttemptsPerTrial": 1,
   "gate": "absent-in-all-arms",
@@ -65,22 +98,22 @@
     "definitions": {
       "pixels": "Track I's C1 on the Ultra harness, unchanged: the screenshot plus computer-use (click, type_text, press_key) through myco-c1",
       "a11y": "pixels plus exactly the app's accessibility tree (state_ui_tree over the host's read-only UNO accept pipe)",
-      "fused": "a11y plus the app's own state through its automation API (the myco-state UNO readers; Writer's state_text when i-v2 adds it), the saved document file, process and window state, the OS event feed, and the fused observation (myco-perceive)"
+      "fused": "a11y plus the app's own state through its automation API (the myco-state UNO readers; state_text is not granted, per #856 ruling 1 as i-v2 applies it), the saved document file, process and window state, the OS event feed, and the fused observation (myco-perceive)"
     },
     "parity": "src/state/pb-arms.ts pbArmParityProblems and auditPbArmPlan: identical argv except --allowedTools, identical action tools, nested grants, no source above an arm's tier, no gate, host or network tool. The draft's arms must equal PB_ARM_TOOLS (pbPreregDraftProblems: PB_DRAFT_ARMS_DRIFT)."
   },
   "taskSet": {
     "inherits": {
       "prereg": "docs/product/capability-prereg/i-v2/prereg.json",
-      "taskIdsSha256": "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79",
-      "at": "PR #875 head ebab9f0b (the 47 libreoffice_calc ids of osworld-office-v1 at OSWorld pin 0ad41bee)",
-      "rule": "pb-v1 never lists task ids. At freeze, the hash must equal the frozen i-v2's taskSet.taskIdsSha256 (I_V2_TASKSET_MISMATCH); when i-v2 adds Writer (#856 ruling 3), this hash is updated to i-v2's new one before pb-v1 freezes"
+      "taskIdsSha256": "5eaab695e771693f32153c6158995d90a7100b66e01af5084126faaaf1571160",
+      "at": "PR #875 head 071b89b9 (the 47 libreoffice_calc and 23 libreoffice_writer ids of osworld-office-v1 at OSWorld pin 0ad41bee; 70 tasks, 68 feasible), after i-v2 applied #856 ruling 3",
+      "rule": "pb-v1 never lists task ids. At freeze, the hash must equal the frozen i-v2's taskSet.taskIdsSha256 (I_V2_TASKSET_MISMATCH); if i-v2's set moves again before it freezes, this hash is updated to match"
     },
     "planningN": {
       "calcFeasible": 46,
       "writerFeasible": 22,
       "n": 68,
-      "source": "osworld-office-v1 on #741's branch at a0bb77a9: 47 libreoffice_calc tasks (1 infeasible, i-v2) and 23 libreoffice_writer tasks, of which 1 (bb8ccc78) appears infeasible; i-v2 fixes the Writer count, and the power below is recomputed from the frozen n"
+      "source": "i-v2 at PR #875 head 071b89b9: 47 libreoffice_calc tasks (1 infeasible, 2bd59342) and 23 libreoffice_writer tasks (1 infeasible, bb8ccc78); n 68 feasible"
     },
     "assets": "#856 ruling 5: OSWorld tasks are referenced by pin; no task asset is vendored until #682 rules"
   },
@@ -159,10 +192,7 @@
     "status draft, or any pending lead ruling"
   ],
   "leadRulingPending": [
-    "Writer: pb-v1 inherits i-v2's task set; the hash here is i-v2's Calc-only set until i-v2 adds Writer through state_text (#856 ruling 3)",
-    "budget: the #741 R1 step cap and timeout are not on main (#818)",
-    "three-arm pacing on the Ultra subscription: three runs per task instead of two, leaving builder and verifier headroom (#856 ruling 2)",
-    "the a11y arm's tree source: state_ui_tree over UNO (the app's own XAccessible tree, the one AT-SPI exports) is proposed; an AT-SPI reader is the documented fallback (#856 ruling 4)",
+    "three-arm pacing on the Ultra subscription: three runs per task instead of i-v2's two (204 trials at n 68), and whether they are paced or interleaved, leaving builder and verifier headroom (#856 ruling 2 sets the rule, not the three-arm volume)",
     "a gated replicate (all three arms with the same gate tool) to measure false completion under the gate"
   ],
   "analysis": null,

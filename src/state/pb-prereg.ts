@@ -32,6 +32,13 @@ export const PB_PREREG_DRAFT_SCHEMA = "myco.capability.prereg-draft/1" as const;
 export const I_V2_PREREG = "docs/product/capability-prereg/i-v2/prereg.json";
 /** The `myco-perceive` server entry point (queued follow-up). */
 export const PERCEIVE_SERVER_SCRIPT = "scripts/myco-perceive.ts";
+/**
+ * The harness pb-v1's arms are wired on today: main's Ultra harness (`ultraArgv` and the
+ * `myco-c1` action tools in `./c1-ultra.ts`). #856 ruling 1 puts every Track I arm on one
+ * harness, and i-v2 (PR #875) names its own (`harness.id`). pb-v1 cannot freeze until the two
+ * ids are equal (`HARNESS_DIFFERS_FROM_I_V2`), so its `pixels` arm is exactly i-v2's C1.
+ */
+export const PB_HARNESS_ID = "headless-claude-code-ultra/myco-c1";
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
@@ -144,6 +151,7 @@ export function pbPreregDraftProblems(doc: unknown): PbDraftCode[] {
   const h = isObj(doc.harness) ? doc.harness : {};
   if (
     h.kind !== "ultra-headless-claude-code" ||
+    h.id !== PB_HARNESS_ID ||
     h.apiSpendUsd !== 0 ||
     h.argv !== "ultraArgv (src/state/c1-ultra.ts)"
   )
@@ -186,6 +194,7 @@ export const PB_FREEZE_BLOCKERS = [
   "I_V2_NOT_ON_MAIN",
   "I_V2_NOT_FROZEN",
   "I_V2_TASKSET_MISMATCH",
+  "HARNESS_DIFFERS_FROM_I_V2",
   "ANALYSIS_MISSING",
   "PERCEIVE_SERVER_NOT_BUILT",
   "STATE_EXPOSURE_FILTER_MISSING",
@@ -220,6 +229,10 @@ export function pbFreezeBlockers(
     const theirs = isObj(iv2.taskSet) ? iv2.taskSet.taskIdsSha256 : undefined;
     if (typeof theirs !== "string" || theirs !== ref.taskIdsSha256)
       out.push("I_V2_TASKSET_MISMATCH");
+    const ours = isObj(doc.harness) ? doc.harness.id : undefined;
+    const theirHarness = isObj(iv2.harness) ? iv2.harness.id : undefined;
+    if (typeof theirHarness !== "string" || theirHarness !== ours)
+      out.push("HARNESS_DIFFERS_FROM_I_V2");
   }
   if (doc.analysis === null || doc.analysis === undefined) out.push("ANALYSIS_MISSING");
   if (!existsSync(join(root, PERCEIVE_SERVER_SCRIPT))) out.push("PERCEIVE_SERVER_NOT_BUILT");

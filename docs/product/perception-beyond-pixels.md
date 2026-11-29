@@ -139,10 +139,20 @@ harness the $0-API ruling chose for C1 and C1+I.
 |---|---|---|
 | `pixels` | pixels | `myco-c1` `screenshot`. This is exactly C1's grant |
 | `a11y` | + accessibility | + `myco-state` `state_ui_tree` |
-| `fused` | all six | + `state_list_sheets`, `state_read_range`, `state_document_status` (and Writer's `state_text` once i-v2 adds it), + `myco-perceive` `perceive_observe`, `perceive_document_file`, `perceive_windows`, `perceive_events` |
+| `fused` | all six | + `state_list_sheets`, `state_read_range`, `state_document_status`, + `myco-perceive` `perceive_observe`, `perceive_document_file`, `perceive_windows`, `perceive_events` |
 
 The action tools in every arm are `myco-c1` `click`, `type_text` and `press_key`. `fused`
-holds every C1+I tool.
+holds every C1+I tool. No arm gets Writer's `state_text`: #856 ruling 1 fixes Track I's
+state tools at four, and i-v2 reads ruling 3 the same strict way (Writer tasks run with the
+same four tools as Calc). A test pins this.
+
+**Track I's harness has moved.** i-v2 (PR #875, not on main) now runs C1 and C1+I through
+its own shim (`src/state/i-v2-shim.ts`, harness id
+`headless-claude-code-ultra/myco-osworld-shim`, tools `screenshot` and `computer`). This PR
+cannot build on code that is not on main, so pb-v1's arms stay on main's Ultra harness
+(`PB_HARNESS_ID`, `headless-claude-code-ultra/myco-c1`). Ruling 1 wants one harness for
+every Track I arm, so pb-v1 cannot freeze while the two ids differ
+(`HARNESS_DIFFERS_FROM_I_V2`). Moving the arms onto i-v2's shim is a queued follow-up.
 
 **Why `state_ui_tree` is the a11y arm's tree.** It is LibreOffice's own `XAccessible` tree,
 the same tree its AT-SPI bridge exports, read through the same host-opened UNO pipe as the
@@ -161,8 +171,22 @@ to the screenshot-only arm. That belongs to #910.
 `capability-prereg/pb-v1/prereg.draft.json`. It is a draft, and its file name keeps the
 freeze and guard-adoption checks from treating it as a pre-registration.
 
+- **Track I lead rulings** (#856, comment 7255383482) are applied in the draft's
+  `leadRulings`, as i-v2 applies them:
+  1. Harness: $0 API, one harness, a parity test. Applied, with the harness move above as a
+     freeze blocker.
+  2. Model and budget: `claude-opus-5-5`, 30 steps and 1800 s, read from
+     `benchmark/pilot/r1/config.json` on main (the values i-v2 pins). A test reads that file.
+  3. Sample size: i-v2's Calc + Writer set, n 68. `state_text` is not granted.
+  4. `myco-state` reach: the host's read-only UNO pipe. The a11y tree is `state_ui_tree`
+     over that pipe. AT-SPI is the fallback only.
+  5. Assets: by pin, nothing vendored.
+
+  Two items stay pending: three-arm pacing (204 trials instead of i-v2's 136) and a gated
+  replicate.
 - **Task set:** inherited from i-v2 by path and by i-v2's `taskIdsSha256`. No task id is
-  copied. Today that is i-v2's 47 Calc ids. When i-v2 adds Writer, the hash moves with it.
+  copied. Today that is i-v2's 70 Calc and Writer ids (68 feasible) at PR #875 head
+  071b89b9. If i-v2's set moves again before it freezes, the hash moves with it.
 - **Ground truth:** i-v2's: upstream `DesktopEnv.evaluate()`, pass at exactly 1.0. Never
   the gate, never a perception source.
 - **Hypotheses:** fixed-sequence testing at alpha 0.05 each. H1 is `fused` > `pixels`. Only
@@ -175,9 +199,9 @@ freeze and guard-adoption checks from treating it as a pre-registration.
 - **Metrics:** verified rate; false completion (DONE claimed with a score below 1.0); steps;
   wall time; token-derived cost estimate; fallback counts in `fused`.
 - **Freeze blockers** (`pbFreezeBlockers`, read from the repo): the draft status, the
-  pending rulings, i-v2 not on main or not frozen or with another task hash, no analysis, no
-  `myco-perceive` server, no `myco-state` exposure filter, and no pinned step budget and
-  timeout.
+  pending rulings, i-v2 not on main or not frozen or with another task hash or another
+  harness id, no analysis, no `myco-perceive` server, no `myco-state` exposure filter, and
+  no pinned step budget and timeout.
 
 ## 7. Follow-up PRs (queued)
 
@@ -189,6 +213,8 @@ freeze and guard-adoption checks from treating it as a pre-registration.
    the fallback chain, the budget, the source tags and the reply scan test.
 4. **The event feed.** inotify, window and process events on Linux, as a cursor-based
    change feed.
-5. **The comparison run.** The pb-v1 analysis through the shared guard, freezing
+5. **Move the arms onto i-v2's shim** once PR #875 lands, so `pixels` is exactly i-v2's C1
+   and `fused` contains its C1+I. This clears `HARNESS_DIFFERS_FROM_I_V2`.
+6. **The comparison run.** The pb-v1 analysis through the shared guard, freezing
    `prereg.json`, and then the three-arm run on the public OSWorld subset. It needs GO, a
-   frozen i-v2, the #741 R1 budget on main and the #682 asset ruling.
+   frozen i-v2, the pacing ruling and the #682 asset ruling.
