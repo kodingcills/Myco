@@ -106,9 +106,22 @@ to a new temporary file in the real directory of the resolved `--out` and rename
 an existing `--out` that is a hard link to an input is replaced, never written through. So
 write bundles and reports to a directory of their own.
 
+**Raced writes (#834).** A write raced by another process ends in a refusal (`PROOF_OUT`, or
+`PROOF_PILOT_OUT` for `export-pilot`), never a raw error: a symlink that is removed or replaced
+while the path is resolved makes the path unresolvable (refused), and a failed exclusive create
+or rename of the temporary file (a path component gone or changed type, an entry already at the
+temporary name) is refused with a message that names the error code only, never a path.
+
+**Runbook: leftover temporary files (#834).** The temporary file is named `.<name>.<pid>.tmp`,
+beside `--out`'s resolved target. A refused write can leave it where neither of its paths reaches
+it (Limit, above), which can be an input directory, and the closed-layout readers (the episode
+store, M2 packs) then reject that directory until the file is removed. After a `PROOF_OUT` or
+`PROOF_PILOT_OUT` under a concurrent writer, look for `.*.<pid>.tmp` in the inputs and remove what
+the refused write left.
+
 | Out code | Refused when |
 |---|---|
-| `PROOF_OUT` | `export` or `report`: `--out` is inside an input directory, is a symlink, has a `..` after a symlinked or missing directory, or cannot be resolved (above) |
+| `PROOF_OUT` | `export` or `report`: `--out` is inside an input directory, is a symlink, has a `..` after a symlinked or missing directory, or cannot be resolved (above), or a raced step of the write failed (#834) |
 
 Exit codes: 0 ok, 1 refused, 2 usage. `RUN.json` is a `ProofRunInput` (`src/proof/bundle.ts`)
 written by the harness, never by the agent. `RUN.json` may name `episodeFile`, the attempt's

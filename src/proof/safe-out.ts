@@ -38,7 +38,12 @@
  *    an unconfirmed one is refused. Otherwise the write is refused and the temporary file is
  *    removed (only while it is still the file this call created). So a symlink swapped into the
  *    output path while the command reads its inputs, or while the temporary file is created and
- *    written, is refused before the rename.
+ *    written, is refused before the rename;
+ *  - a raced write ends in a refusal, never a raw error (#834): a symlink that vanishes or stops
+ *    being a symlink while `realOf` reads it makes the path unresolvable (fail closed), each
+ *    "exists, then what is it" check is one `lstat`, and a failed exclusive create or rename
+ *    (a component gone or changed type: `ENOENT`, `ENOTDIR`, `EINVAL`; an entry already at the
+ *    temporary name: `EEXIST`) is refused with `code`, its message naming the errno only.
  *
  * LIMIT (narrowed, not closed): Node has no `openat` or `renameat`, so every call here names a
  * path that the kernel walks again, and a check cannot be bound to the rename. A path component
@@ -127,7 +132,14 @@ export function realOf(p: string): string | undefined {
     }
     links += 1;
     if (links > MAX_LINKS) return undefined;
-    const link = readlinkSync(next);
+    let link: string;
+    try {
+      link = readlinkSync(next);
+    } catch {
+      // The link changed between the `lstat` and here (removed: ENOENT; replaced by something
+      // that is not a link: EINVAL). The path is not one target: unresolvable, fail closed (#834).
+      return undefined;
+    }
     if (isAbsolute(link)) cur = parse(link).root;
     queue.unshift(...components(link).parts);
   }
@@ -190,7 +202,8 @@ export function resolveOut(out: string, code = "PROOF_OUT"): string {
   if (split === undefined) return fail(code, "the output path does not end in a file name");
   const parent = realOf(split.parent);
   if (parent === undefined) return fail(code, "the output path cannot be resolved");
-  if (entryExists(parent) && !lstatSync(parent).isDirectory())
+  const parentStat = lstatOf(parent);
+  if (parentStat !== undefined && !parentStat.isDirectory())
     fail(code, "the output path cannot be resolved");
   const textual = splitLast(resolve(out));
   const textualParent = textual === undefined ? undefined : realOf(textual.parent);
@@ -213,20 +226,37 @@ export function fileRoots(path: string): string[] {
   return [named, real === undefined ? path : dirname(real)];
 }
 
-/** Whether a directory entry exists at `path` (a symlink counts, even a dangling one). */
-function entryExists(path: string): boolean {
+/**
+ * The `lstat` of the entry at `path` (a symlink is not followed, a dangling one counts), or
+ * `undefined` when there is none. One lookup, so an entry removed between "does it exist" and
+ * "what is it" cannot surface as a raw `ENOENT` (#834).
+ */
+function lstatOf(path: string): ReturnType<typeof lstatSync> | undefined {
   try {
-    lstatSync(path);
-    return true;
+    return lstatSync(path);
   } catch {
-    return false;
+    return undefined;
   }
 }
 
 /** Refuse a resolved output target that is a symlink (dangling or not); absent is allowed. */
 export function refuseSymlinkOut(target: string, code: string): void {
-  if (entryExists(target) && lstatSync(target).isSymbolicLink())
-    fail(code, "the output path is a symlink");
+  if (lstatOf(target)?.isSymbolicLink() === true) fail(code, "the output path is a symlink");
+}
+
+/**
+ * Run one file-system step of the write, refusing (`code`) instead of letting a raw error out:
+ * a path component that vanished or changed type mid-write (`ENOENT`, `ENOTDIR`, `EINVAL`), an
+ * entry already at the temporary name (`EEXIST`), or any other failure. The message names the
+ * step and the error code only, never a path (#834).
+ */
+function step<T>(code: string, what: string, f: () => T): T {
+  try {
+    return f();
+  } catch (e) {
+    const errno = (e as NodeJS.ErrnoException).code;
+    return fail(code, `${what} (${typeof errno === "string" ? errno : "error"})`);
+  }
 }
 
 /**
@@ -311,7 +341,7 @@ export function replaceFile(
   let created: { dev: number; ino: number } | undefined;
   let tempDir: string | undefined;
   try {
-    const fd = openSync(temp, "wx");
+    const fd = step(code, "the temporary file cannot be created", () => openSync(temp, "wx"));
     try {
       const st = fstatSync(fd);
       created = { dev: st.dev, ino: st.ino };
@@ -331,7 +361,9 @@ export function replaceFile(
       throw new ProofExportError(code, "the temporary file's directory cannot be confirmed");
     for (const root of roots)
       if (isInside(tempDir, root)) fail(code, "the output path is inside an input directory");
-    renameSync(temp, target);
+    step(code, "the temporary file cannot be renamed onto the output path", () =>
+      renameSync(temp, target),
+    );
     created = undefined;
   } finally {
     if (created !== undefined) {
