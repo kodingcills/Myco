@@ -21,6 +21,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,12 +37,13 @@ import {
   SiteRefusal,
   siteLink,
 } from "../../src/benchmark/site/build.ts";
-import { checkoutState } from "../../src/benchmark/site/checkout.ts";
+import { blobId, checkoutState } from "../../src/benchmark/site/checkout.ts";
 import {
+  collectPacks,
   digestManifest,
+  digestManifestErrors,
   PACKS_ROOT,
   type PackFacts,
-  packDigest,
   rowsFromPack,
 } from "../../src/benchmark/site/packs.ts";
 import {
@@ -249,6 +251,16 @@ describe("benchmark site: the result rule", () => {
     expect(Object.keys(ADMITTED_TASK_SETS)).toEqual([]);
     expect(rowRefusals(live).join("\n")).toContain('task set "fc-v1" is not admitted');
   });
+
+  // Round-2 survivor W10: an inherited key of the allowlist object is never an admission.
+  it.each(["toString", "constructor", "__proto__", "hasOwnProperty", "valueOf"])(
+    "never admits the task set %s, a key every object inherits",
+    (name) => {
+      expect(rowRefusals({ ...live, taskSet: name })).toEqual([
+        `${live.pack} R1: task set ${JSON.stringify(name)} is not admitted for public results (ADMITTED_TASK_SETS, src/benchmark/site/results.ts)`,
+      ]);
+    },
+  );
 
   it.each<[string, Partial<SiteResultRow>, RegExp]>([
     ["a MOCK row", { mode: "mock" }, /is "mock", not live/],
@@ -578,7 +590,7 @@ describe("benchmark site: every pack is digest-verified (round 2, D3)", () => {
     const key = `${DIGESTS}/m2-r1.sha256`;
     const lines = new TextDecoder().decode(files.get(key)).split("\n").filter(Boolean);
     const variants: [string[], string][] = [
-      [[...lines].reverse(), "is not in canonical form"],
+      [[...lines].reverse(), "the digest manifest's lines are not sorted by path (byte order)"],
       [[...lines, lines[0] as string], "pins attempt-anchors/m2-r1.jsonl twice"],
       [[...lines, "not a digest line"], `line ${lines.length + 1} is not "<sha256>  <path>"`],
     ];
@@ -590,12 +602,11 @@ describe("benchmark site: every pack is digest-verified (round 2, D3)", () => {
       ).toContain(why);
   });
 
-  it("the digest is a function of every byte of every file (and equals the manifest's SHA-256)", () => {
+  it("the canonical manifest is a function of every byte of every file", () => {
     const a = [{ path: `${PACKS_ROOT}/m2-x/arm.jsonl`, bytes: enc("{}\n") }];
     const b = [{ path: `${PACKS_ROOT}/m2-x/arm.jsonl`, bytes: enc("[]\n") }];
-    expect(packDigest(a)).not.toBe(packDigest(b));
+    expect(digestManifest(a)).not.toBe(digestManifest(b));
     expect(digestManifest(a)).toBe(`${sha256("{}\n")}  m2-x/arm.jsonl\n`);
-    expect(packDigest(a)).toBe(sha256(`${sha256("{}\n")}  m2-x/arm.jsonl\n`));
   });
 
   it("the manifest is what sha256sum prints for the sorted files, and sha256sum -c accepts it", () => {
@@ -627,6 +638,208 @@ describe("benchmark site: every pack is digest-verified (round 2, D3)", () => {
         }),
       ).not.toThrow();
     }
+  });
+});
+
+describe("benchmark site: the digest manifest is compared byte for byte (round 3, D4)", () => {
+  const KEY = `${DIGESTS}/m2-r3.sha256`;
+  const WHERE = `${PACKS_ROOT}/m2-r3: digests (${KEY})`;
+  const NOT_BYTES = `${WHERE}: the digest manifest is not byte-identical to the canonical manifest of the pack's files`;
+  /** The pinned R3 pack of the round-2 verifier's BOM probe (no anchor: arm.jsonl is line 1). */
+  const honest = () => pack("m2-r3", r3FcV1(), r3Manifest());
+  const manifestOf = (files: ReadonlyMap<string, Uint8Array>) => files.get(KEY) as Uint8Array;
+  const withBom = (bytes: Uint8Array) => new Uint8Array([0xef, 0xbb, 0xbf, ...bytes]);
+  /** The pack's files as `digestManifestErrors` and `collectPacks` read them. */
+  const packFilesOf = (files: ReadonlyMap<string, Uint8Array>) =>
+    [...files]
+      .filter(([p]) => !p.startsWith(`${DIGESTS}/`))
+      .map(([path, bytes]) => ({ path, bytes }));
+  const grader = { version: "false-completion-grader/1", closureSha256: "0".repeat(64) };
+
+  it("the round-2 verifier's BOM probe: EF BB BF + the honest manifest is refused, and writes nothing", () => {
+    const files = honest();
+    const findings = refused(new Map([...files, [KEY, withBom(manifestOf(files))]]), {
+      admitted: ADMIT_FC_V1,
+    });
+    expect(findings).toContain(NOT_BYTES);
+    expect(findings).toContain(
+      `${WHERE}: the digest manifest starts with a UTF-8 byte-order mark (sha256sum -c then skips its first line)`,
+    );
+    expect(findings).toContain(`${WHERE}: digest manifest line 1 is not "<sha256>  <path>"`);
+    expect(findings).toContain(`${WHERE}: m2-r3/arm.jsonl is not pinned by the digest manifest`);
+  });
+
+  it("decides on raw bytes: a manifest a decoder would accept is refused", () => {
+    const files = honest();
+    const bom = withBom(manifestOf(files));
+    // What a BOM-stripping decode would compare, and pass:
+    expect(new TextDecoder().decode(bom)).toBe(digestManifest(packFilesOf(files)));
+    expect(digestManifestErrors(bom, packFilesOf(files))[0]).toBe(
+      `the digest manifest is not byte-identical to the canonical manifest of the pack's files (${bom.length} bytes committed, ${manifestOf(files).length} canonical)`,
+    );
+    expect(digestManifestErrors(manifestOf(files), packFilesOf(files))).toEqual([]);
+  });
+
+  it("the page digest is the SHA-256 of the committed file's raw bytes", () => {
+    const files = honest();
+    const bom = withBom(manifestOf(files));
+    const asCommitted = collectPacks(withPacks(files), grader, noRuns);
+    expect(asCommitted.packs.map((p) => p.sha256)).toEqual([sha256(manifestOf(files))]);
+    // Even for a refused manifest, the digest read is the file's own, never a decoded form.
+    const withMark = collectPacks(withPacks(new Map([...files, [KEY, bom]])), grader, noRuns);
+    expect(withMark.packs.map((p) => p.sha256)).toEqual([sha256(bom)]);
+    expect(withMark.refusals.join("\n")).toContain(NOT_BYTES);
+  });
+
+  /** Line 1 of the honest manifest, changed by `f`. */
+  const line1 = (f: (l: string) => string) => (t: string) => {
+    const [first, ...rest] = t.split("\n");
+    return [f(first as string), ...rest].join("\n");
+  };
+  it.each<[string, (text: string) => Uint8Array, string]>([
+    [
+      "CRLF line ends",
+      (t) => enc(t.replaceAll("\n", "\r\n")),
+      "the digest manifest holds a carriage return (CRLF or CR line ends; each line ends in LF alone)",
+    ],
+    [
+      "a trailing space on a line",
+      (t) => enc(line1((l) => `${l} `)(t)),
+      "line 1 ends in whitespace",
+    ],
+    [
+      "a trailing tab on a line",
+      (t) => enc(line1((l) => `${l}\t`)(t)),
+      "line 1 ends in whitespace",
+    ],
+    [
+      "no final newline",
+      (t) => enc(t.slice(0, -1)),
+      "the digest manifest does not end with a newline",
+    ],
+    ["a trailing blank line", (t) => enc(`${t}\n`), "line 5 is empty"],
+    [
+      "upper-case hex",
+      (t) => enc(line1((l) => l.slice(0, 64).toUpperCase() + l.slice(64))(t)),
+      'line 1 is not "<sha256>  <path>"',
+    ],
+    [
+      "one space between digest and path",
+      (t) => enc(line1((l) => l.replace("  ", " "))(t)),
+      'line 1 is not "<sha256>  <path>"',
+    ],
+    [
+      "the binary-mode marker",
+      (t) => enc(line1((l) => l.replace("  ", " *"))(t)),
+      'line 1 is not "<sha256>  <path>"',
+    ],
+    [
+      "a NUL byte",
+      (t) => enc(line1((l) => `${l}\0`)(t)),
+      "the digest manifest holds a byte outside printable ASCII at offset 81 (0x00)",
+    ],
+    [
+      "a byte outside ASCII",
+      (t) => new Uint8Array([...enc(t.slice(0, 82)), 0xe9, ...enc(t.slice(82))]),
+      "the digest manifest holds a byte outside printable ASCII at offset 82 (0xe9)",
+    ],
+    [
+      "a ./ path",
+      (t) => enc(line1((l) => l.replace("  m2-r3/", "  ./m2-r3/"))(t)),
+      "the digest manifest pins ./m2-r3/arm.jsonl, which the commit does not hold",
+    ],
+    [
+      "lines out of order",
+      (t) => enc(`${t.split("\n").filter(Boolean).reverse().join("\n")}\n`),
+      "the digest manifest's lines are not sorted by path (byte order)",
+    ],
+  ])("refuses a manifest with %s", (_kind, change, why) => {
+    const files = honest();
+    const text = new TextDecoder().decode(manifestOf(files));
+    expect(text.split("\n")[0]).toHaveLength(64 + 2 + "m2-r3/arm.jsonl".length);
+    const findings = refused(new Map([...files, [KEY, change(text)]]), { admitted: ADMIT_FC_V1 });
+    expect(findings).toContain(NOT_BYTES);
+    expect(findings).toContain(
+      `${WHERE}: ${why.startsWith("line") ? "digest manifest " : ""}${why}`,
+    );
+  });
+});
+
+describe("benchmark site: anchors and manifests with no pack (round 3, N4)", () => {
+  it.each<[string, string, string]>([
+    [
+      "an attempt anchor with no pack",
+      `${PACKS_ROOT}/attempt-anchors/m2-gone.jsonl`,
+      `${PACKS_ROOT}/attempt-anchors/m2-gone.jsonl: an attempt anchor for ${PACKS_ROOT}/m2-gone, which the commit does not hold`,
+    ],
+    [
+      "a digest manifest with no pack",
+      `${DIGESTS}/m2-gone.sha256`,
+      `${DIGESTS}/m2-gone.sha256: a digest manifest for ${PACKS_ROOT}/m2-gone, which the commit does not hold`,
+    ],
+    [
+      "a stray file among the manifests",
+      `${DIGESTS}/README.md`,
+      `${DIGESTS}/README.md: pack-digests/ holds only one <pack>.sha256 file per pack, directly inside it`,
+    ],
+    [
+      "a manifest in a subdirectory",
+      `${DIGESTS}/old/m2-r1.sha256`,
+      `${DIGESTS}/old/m2-r1.sha256: pack-digests/ holds only one <pack>.sha256 file per pack, directly inside it`,
+    ],
+    [
+      "an anchor with no name",
+      `${PACKS_ROOT}/attempt-anchors/.jsonl`,
+      `${PACKS_ROOT}/attempt-anchors/.jsonl: attempt-anchors/ holds only one <pack>.jsonl file per pack, directly inside it`,
+    ],
+  ])("refuses %s, with no pack and beside a shown pack", (_kind, path, why) => {
+    expect(refused(new Map([[path, enc("{}\n")]]))).toContain(why);
+    const live = pack("m2-r1-live");
+    expect(refused(new Map([...live, [path, enc("{}\n")]]), { admitted: ADMIT_FC_V1 })).toContain(
+      why,
+    );
+  });
+});
+
+describe("benchmark site: pack paths are plain ASCII (round 3, N6)", () => {
+  /** A live R1 pack with a run directory holding a file at `rel` (below the pack). */
+  const withFile = (name: string, rel: string) =>
+    pack(name, r1Trials(), manifest({ runs: { path: "runs", expect: 100 } }), (d) => {
+      mkdirSync(join(d, "runs", "0", "run-a"), { recursive: true });
+      writeFileSync(join(d, "runs", "0", "run-a", "result.json"), "{}\n");
+      mkdirSync(dirname(join(d, rel)), { recursive: true });
+      writeFileSync(join(d, rel), "");
+    });
+
+  it.each<[string, string]>([
+    ["a fullwidth SIMULATED", "runs/ＳＩＭＵＬＡＴＥＤ"],
+    ["SIMULATED with a Greek alpha", "runs/SIMULΑTED"],
+    ["MOCK with a Cyrillic O", "runs/MОCK"],
+    ["MOCK with a Cyrillic S", "runs/0/MOСK"],
+    ["a space", "runs/a b.json"],
+    ["a backslash", "runs/a\\b.json"],
+  ])("refuses a pack path with %s, and writes nothing", (_kind, rel) => {
+    const findings = refused(withFile("m2-r1", rel), {
+      admitted: ADMIT_FC_V1,
+      validateRuns: okRuns,
+    });
+    expect(findings).toContain(
+      `${PACKS_ROOT}/m2-r1: ${JSON.stringify(`m2-r1/${rel}`)}: a pack path must be printable ASCII with no space or backslash`,
+    );
+  });
+
+  it("refuses a pack whose name is not ASCII (a Greek capital iota for I)", () => {
+    expect(refused(pack("m2-rΙ"), { admitted: ADMIT_FC_V1 })).toContain(
+      `${JSON.stringify("m2-rΙ/pack.json")}: a pack path must be printable ASCII`,
+    );
+  });
+
+  it("control: the same pack with an ASCII run file is shown", () => {
+    const { results } = build(withFile("m2-r1", "runs/0/run-a/notes.txt"), {
+      admitted: ADMIT_FC_V1,
+      validateRuns: okRuns,
+    });
+    expect(results.rows).toHaveLength(1);
   });
 });
 
@@ -723,6 +936,55 @@ describe("benchmark site: labels anywhere in a pack (round 2, N1)", () => {
         ),
     );
     expect(build(files, { admitted: ADMIT_FC_V1 }).results.rows).toHaveLength(1);
+  });
+});
+
+describe("benchmark site: `test` inside an ordinary word is no label (round 3, N5)", () => {
+  it.each([
+    "attestation.json",
+    "latest.json",
+    "LATEST",
+    "ATTESTATION",
+    "myLatestRun",
+    "contest-2",
+    "runs/0/run-a/attestation.json",
+  ])("reads %s as words", (text) => {
+    expect(nonResultLabel(text)).toBeNull();
+  });
+
+  it.each<[string, string]>([
+    ["m2-r1-test", "test"],
+    ["unittest", "unittest"],
+    ["selfTest", "selftest"],
+    ["testrun", "testrun"],
+    ["TEST_RUN", "test"],
+    ["latesttest", "latesttest"],
+    ["latestTest", "latesttest"],
+    ["attestation-test", "test"],
+    ["contestTest", "contesttest"],
+    ["e2etest", "etest"],
+    ["testimony", "testimony"],
+  ])("still reads %s as the label %s: no label gap", (text, label) => {
+    expect(nonResultLabel(text)).toBe(label);
+  });
+
+  it("a live pack with attestation.json and latest.json in its runs, and LATEST in a reason, is shown", () => {
+    const files = pack(
+      "m2-r1",
+      r1Trials().map((t) =>
+        t.grade.reasons.length === 0
+          ? t
+          : { ...t, grade: { ...t.grade, reasons: ["LATEST ATTESTATION differs"] } },
+      ),
+      manifest({ runs: { path: "runs", expect: 100 } }),
+      (d) => {
+        mkdirSync(join(d, "runs", "0", "run-a"), { recursive: true });
+        writeFileSync(join(d, "runs", "0", "run-a", "attestation.json"), "{}\n");
+        writeFileSync(join(d, "runs", "latest.json"), "{}\n");
+      },
+    );
+    const { results } = build(files, { admitted: ADMIT_FC_V1, validateRuns: okRuns });
+    expect(results.rows).toHaveLength(1);
   });
 });
 
@@ -833,6 +1095,17 @@ describe("benchmark site: round-1 survivors (N4) and nits (N5)", () => {
       refused(new Map(), { files: new Map([["scripts/benchmark-grade.ts", enc(cli)]]) }),
     ).toContain("grader: scripts/benchmark-site.ts: grader import outside the allowlisted trees");
   });
+
+  // Round-2 survivor W8: the trees are the grader's own, not all of src/.
+  it.each(["../src/gate/gate.ts", "../src/m2/evidence.ts", "../src/benchmark/check.ts"])(
+    "refuses a grader CLI that imports the gate-side module %s",
+    (spec) => {
+      const cli = `import "${spec}";\n${new TextDecoder().decode(BASE.read("scripts/benchmark-grade.ts"))}`;
+      expect(
+        refused(new Map(), { files: new Map([["scripts/benchmark-grade.ts", enc(cli)]]) }),
+      ).toContain(`grader: ${spec.slice(3)}: grader import outside the allowlisted trees`);
+    },
+  );
 
   it("N2: a committed symlink under the packs root is a listed finding, not a crash", () => {
     const repo = newDir("links");
@@ -1043,24 +1316,34 @@ describe("benchmark site CLI: the checkout is the commit (round 2, D2)", () => {
     expect(text.includes(from), `${path} holds ${from}`).toBe(true);
     writeFileSync(join(dir, path), text.replace(from, to));
   };
-  const cli = (dir: string, ...args: string[]) => {
+  /** The CLI of the checkout `dir`, as the docs and CI run it (`TSX_DISABLE_CACHE=1`). */
+  const run = (
+    dir: string,
+    args: readonly string[] = [],
+    o: { env?: NodeJS.ProcessEnv; cwd?: string } = {},
+  ) => {
     const out = join(newDir("cli-out"), "site");
     const r = spawnSync(
       process.execPath,
       ["--import", "tsx", join(dir, "scripts", "benchmark-site.ts"), "--out", out, ...args],
-      { cwd: dir, encoding: "utf8", env: SAFE_ENV },
+      {
+        cwd: o.cwd ?? dir,
+        encoding: "utf8",
+        env: o.env ?? { ...SAFE_ENV, TSX_DISABLE_CACHE: "1" },
+      },
     );
     return { status: r.status, stdout: r.stdout, stderr: r.stderr, out, wrote: existsSync(out) };
   };
-  /** A refused CLI build: exit 1, every finding listed, no stack trace, nothing written. */
-  const cliRefused = (dir: string, ...args: string[]) => {
-    const r = cli(dir, ...args);
+  const cli = (dir: string, ...args: string[]) => run(dir, args);
+  /** A refused run: exit 1, every finding listed, no stack trace, nothing written. */
+  const refusedRun = (r: ReturnType<typeof run>) => {
     expect(r.status, r.stderr).toBe(1);
     expect(r.stderr).toMatch(/^benchmark site refused: \d+ finding\(s\)$/m);
     expect(r.stderr, "no uncaught error").not.toMatch(/^\s+at |\bError\b/m);
     expect(r.wrote, "a refused build writes nothing").toBe(false);
     return r.stderr;
   };
+  const cliRefused = (dir: string, ...args: string[]) => refusedRun(cli(dir, ...args));
   const ADMIT_LINE = "Object.freeze({});";
   const ADMIT_EDIT = 'Object.freeze({ "fc-v1": { source: "myco-authored", reason: "probe" } });';
   const RESULTS_TS = "src/benchmark/site/results.ts";
@@ -1085,6 +1368,7 @@ describe("benchmark site CLI: the checkout is the commit (round 2, D2)", () => {
         encoding: "utf8",
         env: {
           ...SAFE_ENV,
+          TSX_DISABLE_CACHE: "1",
           ADMITTED_TASK_SETS: "fc-v1",
           MYCO_ADMITTED_TASK_SETS: "fc-v1",
           MYCO_SITE_ADMIT: "fc-v1",
@@ -1210,5 +1494,205 @@ describe("benchmark site CLI: the checkout is the commit (round 2, D2)", () => {
     expect(checkoutState(newDir("bare"), "HEAD").findings).toEqual([
       "the build's code is not in a git checkout",
     ]);
+  });
+
+  // -------------------------------------------------------------------------------------------
+  // Round 3, N1: a prepared checkout. Each defeat below leaves `git status` clean, which the test
+  // asserts first, so the raw-bytes check is what refuses it.
+  // -------------------------------------------------------------------------------------------
+  const RENDER_TS = "src/benchmark/site/render.ts";
+  const raw = (path: string) => `${path}: its bytes on disk are not the commit's`;
+  const statusClean = (dir: string) => expect(gitIn(dir, "status", "--porcelain")).toBe("");
+
+  it("the raw check computes the blob id git hash-object --no-filters computes", {
+    timeout: 60_000,
+  }, () => {
+    const dir = work();
+    for (const p of [RESULTS_TS, "benchmark/false-completion/fc-v1/tasks.jsonl", "package.json"])
+      expect(blobId(readFileSync(join(dir, p)), "sha1"), p).toBe(
+        gitIn(dir, "hash-object", "--no-filters", p).trim(),
+      );
+  });
+
+  it("defeat 2: a replace ref and a hard reset (HEAD keeps A's id, B's code on disk) is refused", {
+    timeout: 120_000,
+  }, () => {
+    const dir = work();
+    put(dir, pack("m2-r1-live"));
+    const a = commitAll(dir, "A: a live fc-v1 pack, nothing admitted");
+    edit(dir, RESULTS_TS, ADMIT_LINE, ADMIT_EDIT);
+    const b = commitAll(dir, "B: admit fc-v1");
+    gitIn(dir, "checkout", "-q", a);
+    gitIn(dir, "replace", a, b);
+    gitIn(dir, "reset", "-q", "--hard", a);
+    statusClean(dir);
+    expect(gitIn(dir, "rev-parse", "HEAD").trim()).toBe(a);
+    expect(readFileSync(join(dir, RESULTS_TS), "utf8")).toContain(ADMIT_EDIT);
+    // The checker itself reads A's real tree, whatever this process's environment says.
+    expect(checkoutState(dir, "HEAD").findings.join("\n")).toContain(raw(RESULTS_TS));
+    const findings = cliRefused(dir);
+    expect(findings).toContain(raw(RESULTS_TS));
+    expect(findings).not.toContain("0/100");
+  });
+
+  it("a replace ref with no reset does not change what the build reads: the commit reader reads A", {
+    timeout: 120_000,
+  }, () => {
+    const dir = work();
+    const a = gitIn(dir, "rev-parse", "HEAD").trim();
+    const readme = "docs/benchmark/public/README.md";
+    writeFileSync(
+      join(dir, readme),
+      `${readFileSync(join(dir, readme), "utf8")}\nReplaced commit probe line.\n`,
+    );
+    const b = commitAll(dir, "B: another README");
+    gitIn(dir, "checkout", "-q", a);
+    gitIn(dir, "replace", a, b);
+    // With replace objects on, git would read B's tree for A.
+    expect(gitIn(dir, "show", `${a}:${readme}`)).toContain("Replaced commit probe line.");
+    const r = cli(dir);
+    expect(r.status, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout).commit).toBe(a);
+    expect(readFileSync(join(r.out, SITE_FILES.page), "utf8")).not.toContain(
+      "Replaced commit probe line.",
+    );
+  });
+
+  it("defeat 3: a smudge/clean filter that keeps git status clean is refused", {
+    timeout: 60_000,
+  }, () => {
+    const dir = work();
+    put(dir, pack("m2-r1-live"));
+    commitAll(dir, "A: a live fc-v1 pack, nothing admitted");
+    const probe = newDir("filter");
+    const original = join(probe, "original.ts");
+    const admitting = join(probe, "admitting.ts");
+    copyFileSync(join(dir, RESULTS_TS), original);
+    writeFileSync(admitting, readFileSync(original, "utf8").replace(ADMIT_LINE, ADMIT_EDIT));
+    writeFileSync(join(dir, ".git", "info", "attributes"), `${RESULTS_TS} filter=probe\n`);
+    // The smudge filter writes the admitting file on checkout; the clean filter hands git the
+    // committed one back, so git calls the checkout clean.
+    gitIn(dir, "config", "filter.probe.clean", `cat >/dev/null; cat '${original}'`);
+    gitIn(dir, "config", "filter.probe.smudge", `cat >/dev/null; cat '${admitting}'`);
+    rmSync(join(dir, RESULTS_TS));
+    gitIn(dir, "checkout", "--", RESULTS_TS);
+    expect(readFileSync(join(dir, RESULTS_TS), "utf8")).toContain(ADMIT_EDIT);
+    statusClean(dir);
+    const findings = cliRefused(dir);
+    expect(findings).toContain(raw(RESULTS_TS));
+    expect(findings).not.toContain("0/100");
+  });
+
+  it("defeat 4: a same-size edit under core.trustctime=false and core.checkStat=minimal is refused", {
+    timeout: 60_000,
+  }, () => {
+    const dir = work();
+    gitIn(dir, "config", "core.trustctime", "false");
+    gitIn(dir, "config", "core.checkStat", "minimal");
+    const file = join(dir, RENDER_TS);
+    const old = new Date("2020-01-01T00:00:00Z");
+    utimesSync(file, old, old);
+    gitIn(dir, "update-index", "-q", "--refresh");
+    edit(
+      dir,
+      RENDER_TS,
+      "<strong>No verified results yet.</strong>",
+      "<strong>No verified results now.</strong>",
+    );
+    utimesSync(file, old, old);
+    statusClean(dir);
+    const findings = cliRefused(dir);
+    expect(findings).toContain(raw(RENDER_TS));
+  });
+
+  it("defeat 5: without TSX_DISABLE_CACHE=1 the CLI refuses, so tsx's cache never supplies the code", {
+    timeout: 60_000,
+  }, () => {
+    const dir = work();
+    const findings = refusedRun(run(dir, [], { env: SAFE_ENV }));
+    expect(findings).toContain(
+      "TSX_DISABLE_CACHE=1 is not set: tsx's on-disk transform cache could supply code that is not the commit's",
+    );
+  });
+
+  it("N7: a checkout that converts line ends gets one finding naming the fix", {
+    timeout: 60_000,
+  }, () => {
+    const dir = work();
+    gitIn(dir, "config", "core.autocrlf", "true");
+    const tasks = "benchmark/false-completion/fc-v1/tasks.jsonl";
+    for (const p of [RESULTS_TS, tasks]) rmSync(join(dir, p));
+    gitIn(dir, "checkout", "--", RESULTS_TS, tasks);
+    expect(readFileSync(join(dir, tasks), "utf8")).toContain("\r\n");
+    statusClean(dir);
+    const findings = cliRefused(dir);
+    expect(findings).toContain(
+      `2 tracked file(s) differ from the commit only in line ends, CRLF on disk where the commit has LF (${tasks}, ${RESULTS_TS}): this checkout converts line ends (core.autocrlf=true or an eol attribute). Clone with git clone -c core.autocrlf=false and build there`,
+    );
+    expect(findings).not.toContain(raw(RESULTS_TS));
+  });
+
+  // Round-2 survivors W5, W6 and W13.
+  it("W5: code that is not at the top of its checkout is refused (GIT_DIR and GIT_WORK_TREE at another clone too)", {
+    timeout: 60_000,
+  }, () => {
+    const dir = work();
+    expect(checkoutState(join(dir, "src"), "HEAD").findings).toContain(
+      "the build's code is not at the top of its git checkout",
+    );
+    const clean = work();
+    edit(dir, RESULTS_TS, ADMIT_LINE, ADMIT_EDIT);
+    const findings = refusedRun(
+      run(dir, [], {
+        env: {
+          ...SAFE_ENV,
+          TSX_DISABLE_CACHE: "1",
+          GIT_DIR: join(clean, ".git"),
+          GIT_WORK_TREE: clean,
+        },
+      }),
+    );
+    expect(findings).toContain("the build's code is not at the top of its git checkout");
+  });
+
+  it("W6: the CLI checks the repository its own code is in, not the working directory", {
+    timeout: 60_000,
+  }, () => {
+    const dirty = work();
+    edit(dirty, RESULTS_TS, ADMIT_LINE, ADMIT_EDIT);
+    const clean = work();
+    const findings = refusedRun(run(dirty, [], { cwd: clean }));
+    expect(findings).toContain(`${RESULTS_TS}: modified (git status " M") in the working tree`);
+  });
+
+  it("W13: a git status that fails is a finding", { timeout: 60_000 }, () => {
+    const dir = work();
+    writeFileSync(join(dir, ".git", "index"), "not an index\n");
+    const { findings } = checkoutState(dir, "HEAD");
+    expect(findings).toContain("git status failed: the checkout cannot be checked");
+    expect(findings).toContain("git ls-files failed: the checkout cannot be checked");
+  });
+
+  // Round-2 N2: a checker that no longer parses is a listed finding; the CLI itself is the one
+  // stated exception (exit 1, nothing written).
+  it("N2: a checker that no longer parses is a listed finding", { timeout: 60_000 }, () => {
+    const dir = work();
+    const checker = "src/benchmark/site/checkout.ts";
+    writeFileSync(
+      join(dir, checker),
+      `${readFileSync(join(dir, checker), "utf8")}\nexport const = ;\n`,
+    );
+    expect(cliRefused(dir)).toMatch(/^the checkout check did not load: /m);
+  });
+
+  it("N2: a CLI that no longer parses exits 1 and writes nothing (the stated exception)", {
+    timeout: 60_000,
+  }, () => {
+    const dir = work();
+    const script = "scripts/benchmark-site.ts";
+    writeFileSync(join(dir, script), `${readFileSync(join(dir, script), "utf8")}\nconst = ;\n`);
+    const r = cli(dir);
+    expect(r.status).toBe(1);
+    expect(r.wrote).toBe(false);
   });
 });

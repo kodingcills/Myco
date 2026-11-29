@@ -10,9 +10,14 @@
  *  - a pack whose files are not ALL pinned by SHA-256 in its committed digest manifest
  *    (`<PACKS_ROOT>/pack-digests/<pack>.sha256`, `digestManifestErrors`). The manifest lists
  *    every file of the pack, at any depth, and its attempt anchor, in `sha256sum` format with
- *    paths relative to `PACKS_ROOT`, so `sha256sum -c` checks it with no Myco code. A pack
- *    without one, or with any file missing, extra or changed, yields no number. The R1 ledger
- *    pin counts in addition (through `checkPack`), never instead;
+ *    paths relative to `PACKS_ROOT`, so `sha256sum -c` checks it with no Myco code. Its RAW
+ *    BYTES must equal the canonical manifest's bytes (no byte-order mark, LF line ends, no
+ *    trailing whitespace, a final newline, sorted), and the page's digest is the SHA-256 of the
+ *    committed file's raw bytes. A pack without one, or with any file missing, extra or changed,
+ *    yields no number. The R1 ledger pin counts in addition (through `checkPack`), never instead;
+ *  - a pack path that is not plain ASCII (`pathErrors`: printable ASCII, no space, no
+ *    backslash), so a look-alike name (a fullwidth or Cyrillic letter) cannot pass as another;
+ *  - an anchor or a digest manifest with no pack, or a stray file among them;
  *  - a marker file that names a non-result run (`NON_RESULT_MARKERS`) ANYWHERE in the pack, at
  *    any depth (`runs/SIMULATED`, `runs/0/SIMULATED`), as a file or a directory, in any case;
  *  - a non-result label in the pack's directory name or in any of its paths, trial keys,
@@ -95,7 +100,7 @@ export interface SiteGrader {
 /** One pack the build read. */
 export interface PackReport {
   readonly pack: string;
-  /** The pack's digest: the SHA-256 of its digest manifest (`packDigest`). */
+  /** The pack's digest: the SHA-256 of its committed digest manifest's raw bytes. */
   readonly sha256: string;
   /** The digest manifest that pins the pack's files. */
   readonly digests: string;
@@ -118,8 +123,25 @@ export interface PackFile {
 
 const byPath = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const belowRoot = (path: string) => path.slice(PACKS_ROOT.length + 1);
-/** A path `sha256sum` lists as written (it escapes a backslash or a newline). */
-const plainPath = (path: string) => !/[\\\n\r]/.test(path);
+
+/**
+ * A pack path as the canonical manifest holds it: printable ASCII, with no space and no
+ * backslash (`sha256sum` escapes a backslash or a newline, and a space would make trailing
+ * whitespace ambiguous). Plain ASCII also means a look-alike name, such as a fullwidth, Greek or
+ * Cyrillic letter in `SIMULATED`, cannot pass as an ordinary file.
+ */
+const PLAIN_PATH = /^[\x21-\x5b\x5d-\x7e]+$/;
+
+/** Every path below `PACKS_ROOT` among `paths` that is not plain ASCII (`PLAIN_PATH`). */
+export function pathErrors(paths: readonly string[]): string[] {
+  return paths
+    .map(belowRoot)
+    .filter((rel) => !PLAIN_PATH.test(rel))
+    .map(
+      (rel) =>
+        `${JSON.stringify(rel)}: a pack path must be printable ASCII with no space or backslash, so a look-alike name cannot pass as another`,
+    );
+}
 
 /**
  * The canonical digest manifest of a pack's files: one `<sha256>  <path>` line per file, the
@@ -133,18 +155,61 @@ export function digestManifest(files: readonly PackFile[]): string {
     .join("");
 }
 
-/** The pack's digest: the SHA-256 of its canonical digest manifest. */
-export function packDigest(files: readonly PackFile[]): string {
-  return sha256Hex(new TextEncoder().encode(digestManifest(files)));
+const MANIFEST_LINE = /^([0-9a-f]{64}) {2}([\x21-\x5b\x5d-\x7e]+)$/;
+const LF = 0x0a;
+const CR = 0x0d;
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
 
-const MANIFEST_LINE = /^([0-9a-f]{64}) {2}([^\\\r]+)$/;
+/**
+ * Why the bytes of `m` are not in the canonical form, byte by byte: a byte-order mark, a
+ * carriage return, a byte outside printable ASCII, an empty line, a line that ends in
+ * whitespace, no final newline. These only explain a refusal; the decision is the raw byte
+ * comparison in `digestManifestErrors`.
+ */
+function manifestByteErrors(m: Uint8Array): string[] {
+  const errors: string[] = [];
+  const bom = m.length >= 3 && m[0] === 0xef && m[1] === 0xbb && m[2] === 0xbf;
+  if (bom)
+    errors.push(
+      "the digest manifest starts with a UTF-8 byte-order mark (sha256sum -c then skips its first line)",
+    );
+  if (m.includes(CR))
+    errors.push(
+      "the digest manifest holds a carriage return (CRLF or CR line ends; each line ends in LF alone)",
+    );
+  const odd = m.findIndex(
+    (b, i) => !(bom && i < 3) && b !== LF && b !== CR && (b < 0x20 || b > 0x7e),
+  );
+  if (odd >= 0)
+    errors.push(
+      `the digest manifest holds a byte outside printable ASCII at offset ${odd} (0x${(m[odd] as number).toString(16).padStart(2, "0")})`,
+    );
+  if (m.length === 0) errors.push("the digest manifest is empty");
+  else if (m[m.length - 1] !== LF) errors.push("the digest manifest does not end with a newline");
+  const lines = new TextDecoder("utf-8", { ignoreBOM: true }).decode(m).split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  lines.forEach((line, i) => {
+    if (line === "" || line === "\r") errors.push(`digest manifest line ${i + 1} is empty`);
+    else if (/[ \t]\r?$/.test(line))
+      errors.push(`digest manifest line ${i + 1} ends in whitespace`);
+  });
+  return errors;
+}
 
 /**
  * Why the committed digest manifest `manifest` does not pin exactly `files` (every file of the
- * pack and its anchor); empty when it does. It must be byte-identical to `digestManifest(files)`,
- * so the digest the page shows is both the manifest's SHA-256 and a function of every byte of
- * every file. Findings name paths and lines, never content.
+ * pack and its anchor); empty when it does. The decision is one comparison of RAW BYTES: the
+ * committed file must equal `digestManifest(files)` byte for byte. No decoding comes first, so a
+ * byte-order mark, CRLF line ends, trailing whitespace or a missing final newline is refused,
+ * and the digest the page shows (the SHA-256 of the committed file's bytes) is the canonical
+ * manifest's SHA-256: a function of every byte of every file, which `sha256sum -c` checks line
+ * by line. The rest of the findings only say why the bytes differ; they name paths and lines,
+ * never content.
  */
 export function digestManifestErrors(
   manifest: Uint8Array | undefined,
@@ -154,27 +219,25 @@ export function digestManifestErrors(
     return [
       "no committed digest manifest: a pack yields a number only when every one of its files is pinned by SHA-256",
     ];
-  const errors: string[] = [];
-  for (const f of files)
-    if (!plainPath(f.path))
-      errors.push(`${belowRoot(f.path)}: a path sha256sum cannot list as written`);
-  let text: string;
-  try {
-    text = new TextDecoder("utf-8", { fatal: true }).decode(manifest);
-  } catch {
-    return [...errors, "the digest manifest is not UTF-8 text"];
-  }
-  const lines = text.split("\n");
-  if (lines.pop() !== "") errors.push("the digest manifest does not end with a newline");
+  const canonical = new TextEncoder().encode(digestManifest(files));
+  if (sameBytes(manifest, canonical)) return [];
+  const errors: string[] = [
+    `the digest manifest is not byte-identical to the canonical manifest of the pack's files (${manifest.length} bytes committed, ${canonical.length} canonical)`,
+  ];
+  const byteErrors = manifestByteErrors(manifest);
+  errors.push(...byteErrors);
+  const lines = new TextDecoder("utf-8", { ignoreBOM: true }).decode(manifest).split("\n");
+  if (lines.at(-1) === "") lines.pop();
   const pinned = new Map<string, string>();
+  const pinErrors: string[] = [];
   lines.forEach((line, i) => {
     const m = MANIFEST_LINE.exec(line);
     if (m === null) {
-      errors.push(`digest manifest line ${i + 1} is not "<sha256>  <path>"`);
+      pinErrors.push(`digest manifest line ${i + 1} is not "<sha256>  <path>"`);
       return;
     }
     const [, digest, path] = m as unknown as [string, string, string];
-    if (pinned.has(path)) errors.push(`the digest manifest pins ${path} twice`);
+    if (pinned.has(path)) pinErrors.push(`the digest manifest pins ${path} twice`);
     pinned.set(path, digest);
   });
   const held = new Set<string>();
@@ -182,17 +245,17 @@ export function digestManifestErrors(
     const path = belowRoot(f.path);
     held.add(path);
     const digest = pinned.get(path);
-    if (digest === undefined) errors.push(`${path} is not pinned by the digest manifest`);
+    if (digest === undefined) pinErrors.push(`${path} is not pinned by the digest manifest`);
     else if (digest !== sha256Hex(f.bytes))
-      errors.push(`${path} does not match its pinned SHA-256`);
+      pinErrors.push(`${path} does not match its pinned SHA-256`);
   }
   for (const path of pinned.keys())
     if (!held.has(path))
-      errors.push(`the digest manifest pins ${path}, which the commit does not hold`);
-  if (errors.length === 0 && text !== digestManifest(files))
-    errors.push(
-      'the digest manifest is not in canonical form: one "<sha256>  <path>" line per file, sorted by path',
-    );
+      pinErrors.push(`the digest manifest pins ${path}, which the commit does not hold`);
+  errors.push(...pinErrors);
+  // Every line is valid and pins the right file, yet the bytes differ: only the order can.
+  if (byteErrors.length === 0 && pinErrors.length === 0)
+    errors.push("the digest manifest's lines are not sorted by path (byte order)");
   return errors;
 }
 
@@ -400,8 +463,9 @@ const firstLine = (e: unknown) =>
 /**
  * Reads every committed pack under `PACKS_ROOT` from `reader`, materialises it (and its
  * anchor) in a private temp directory, and checks it. Returns the packs, their rows and the
- * pack-level findings. A symlink under `PACKS_ROOT` or a pack that cannot be checked is a
- * finding, never an uncaught error.
+ * pack-level findings. A symlink under `PACKS_ROOT`, an anchor or a digest manifest with no
+ * pack, a stray file among them, or a pack that cannot be checked is a finding, never an
+ * uncaught error and never ignored.
  */
 export function collectPacks(
   reader: Pick<CommitReader, "list" | "read">,
@@ -430,12 +494,25 @@ export function collectPacks(
     if (top === ANCHORS_DIR || top === DIGESTS_DIR) {
       const ext = top === ANCHORS_DIR ? ".jsonl" : ".sha256";
       const leaf = rest.join("/");
-      if (rest.length === 1 && leaf.endsWith(ext))
+      if (rest.length === 1 && leaf.endsWith(ext) && leaf.length > ext.length)
         (top === ANCHORS_DIR ? anchors : digests).set(leaf.slice(0, -ext.length), path);
+      else
+        refusals.push(
+          `${path}: ${top}/ holds only one <pack>${ext} file per pack, directly inside it`,
+        );
       continue;
     }
     byPack.set(top, [...(byPack.get(top) ?? []), path]);
   }
+  // An anchor or a manifest with no pack: nothing can come of it, but a pack that was meant
+  // to be there is missing, so it is a finding, never ignored (round 3, N4).
+  for (const [map, what] of [
+    [anchors, "an attempt anchor"],
+    [digests, "a digest manifest"],
+  ] as const)
+    for (const [name, path] of map)
+      if (!byPack.has(name))
+        refusals.push(`${path}: ${what} for ${PACKS_ROOT}/${name}, which the commit does not hold`);
   if (byPack.size === 0) return { packs, rows, refusals };
 
   const tmp = mkdtempSync(join(tmpdir(), "myco-site-packs-"));
@@ -449,17 +526,21 @@ export function collectPacks(
       writeFileSync(dest, f.bytes, { flag: "wx" });
     }
     const manifestPath = digests.get(name);
-    const sha256 = packDigest(files);
-    packs.push({
-      pack: packPath,
-      sha256,
-      digests: digestManifestPath(name),
-      files: files.length,
-    });
-    const errors: string[] = digestManifestErrors(
-      manifestPath === undefined ? undefined : reader.read(manifestPath),
-      files,
-    ).map((e) => `digests (${digestManifestPath(name)}): ${e}`);
+    const manifest = manifestPath === undefined ? undefined : reader.read(manifestPath);
+    // The page's digest is the SHA-256 of the committed manifest's RAW bytes, never of a
+    // decoded or recomputed form (round 3, D4); a pack with no manifest has none.
+    const sha256 = manifest === undefined ? "" : sha256Hex(manifest);
+    if (manifest !== undefined)
+      packs.push({
+        pack: packPath,
+        sha256,
+        digests: digestManifestPath(name),
+        files: files.length,
+      });
+    const errors: string[] = digestManifestErrors(manifest, files).map(
+      (e) => `digests (${digestManifestPath(name)}): ${e}`,
+    );
+    errors.push(...pathErrors(paths));
     const label = nonResultLabel(name);
     if (label !== null)
       errors.push(`the pack's name carries the non-result label "${label}": never a result`);

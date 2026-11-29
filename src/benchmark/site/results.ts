@@ -65,8 +65,8 @@ export interface SiteResultRow {
   /** The pack the number is recomputed from (repo path). */
   readonly pack: string;
   /**
-   * The pack's digest: the SHA-256 of its committed digest manifest, which pins every file of
-   * the pack by SHA-256 (`packDigest`, `./packs.ts`).
+   * The pack's digest: the SHA-256 of its committed digest manifest's raw bytes, which pin
+   * every file of the pack by SHA-256 (`digestManifestErrors`, `./packs.ts`).
    */
   readonly packSha256: string;
 }
@@ -106,19 +106,72 @@ const LABEL_RE = new RegExp(
   "i",
 );
 const isLetter = (c: string | undefined) => c !== undefined && /[a-z]/i.test(c);
+const isLower = (c: string | undefined) => c !== undefined && /[a-z]/.test(c);
+const isUpper = (c: string | undefined) => c !== undefined && /[A-Z]/.test(c);
+
+/**
+ * Ordinary words that hold the letters `test` and are no label (round 3, N5). The label `test`
+ * still counts anywhere in an identifier, glued to anything, EXCEPT where the whole word it sits
+ * in is one of these: `attestation.json`, `latest` and `LATEST` are read as words, while
+ * `m2-r1-test`, `unittest`, `selfTest`, `testrun`, `latesttest` and `latestTest` stay labels. A
+ * word here is a run of letters, split where a lower-case letter meets an upper-case one
+ * (`latestRun` holds `latest`). Any other word that holds `test` is refused: an unlisted word
+ * fails closed, so this list opens no label gap.
+ */
+export const ORDINARY_TEST_WORDS: ReadonlySet<string> = new Set([
+  "latest",
+  "attest",
+  "attests",
+  "attested",
+  "attesting",
+  "attestation",
+  "attestations",
+  "contest",
+  "contests",
+  "contested",
+  "protest",
+  "protests",
+  "protested",
+  "greatest",
+  "fastest",
+  "shortest",
+  "smartest",
+  "strictest",
+]);
+
+/** The word around `text[start, end)`: letters, split where a lower-case letter meets an upper-case one. */
+function wordAround(text: string, start: number, end: number): string {
+  let s = start;
+  while (isLetter(text[s - 1]) && !(isLower(text[s - 1]) && isUpper(text[s]))) s--;
+  let e = end;
+  while (isLetter(text[e]) && !(isLower(text[e - 1]) && isUpper(text[e]))) e++;
+  return text.slice(s, e).toLowerCase();
+}
 
 /**
  * The first non-result label in the identifier `text`, or null. It returns the whole word the
  * label sits in, lower-cased (`m2-smoketest` gives `smoketest`), so a finding shows what matched.
+ * `test` inside an ordinary word (`ORDINARY_TEST_WORDS`) is skipped, and the search goes on from
+ * the next character, so a label that overlaps it is still found.
  */
 export function nonResultLabel(text: string): string | null {
-  const m = LABEL_RE.exec(text);
-  if (m === null) return null;
-  let start = m.index;
-  let end = m.index + m[0].length;
-  while (isLetter(text[start - 1])) start--;
-  while (isLetter(text[end])) end++;
-  return text.slice(start, end).toLowerCase();
+  const re = new RegExp(LABEL_RE.source, "gi");
+  for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+    const at = m.index;
+    if (
+      m[0].toLowerCase() === "test" &&
+      ORDINARY_TEST_WORDS.has(wordAround(text, at, at + m[0].length))
+    ) {
+      re.lastIndex = at + 1;
+      continue;
+    }
+    let start = at;
+    let end = at + m[0].length;
+    while (isLetter(text[start - 1])) start--;
+    while (isLetter(text[end])) end++;
+    return text.slice(start, end).toLowerCase();
+  }
+  return null;
 }
 
 /**
