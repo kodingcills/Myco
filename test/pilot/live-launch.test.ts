@@ -2465,7 +2465,7 @@ describe("#731 (N1 from #698): a deploy is accepted only on exit 0 AND the DEPLO
 
   const prepareOnce = async (vm: ReturnType<typeof vmWithRealDeploy>) => {
     const step = new VmTrialStep(
-      { backend: vm.backend, repoRoot: ROOT },
+      { backend: vm.backend, repoRoot: ROOT, trialSnapshot: config().trialSnapshot },
       {
         task: task1(),
         runId: "k",
