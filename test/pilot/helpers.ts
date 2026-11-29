@@ -33,7 +33,9 @@ export function fakeActuatorState(
     { args: string[] }
   >;
   const args = servers[ACTUATOR_SERVER_NAME]?.args ?? [];
-  const path = args[args.indexOf("--state-file") + 1] ?? "";
+  const at = args.indexOf("--state-file");
+  const path = at < 0 ? undefined : args[at + 1];
+  if (path === undefined) throw new Error("the plan's actuator has no --state-file");
   const body =
     typeof over === "string"
       ? over
