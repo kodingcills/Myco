@@ -35,6 +35,7 @@ import {
   LEAD_RULING_PENDING as GUARD_LEAD_RULING_PENDING,
   guardCapabilityAnalysis,
   guardedVerdict,
+  pendingRulings,
 } from "../capability/analysis-guard.ts";
 import {
   bootstrapRatioUpper95,
@@ -235,7 +236,9 @@ export function analyzeIV2Pack(pack: IV2Pack, ctx: IV2AnalysisContext): IV2Analy
     rows,
   });
   refusals.push(...guard.reasons.filter((r) => !r.startsWith(GUARD_LEAD_RULING_PENDING)));
-  const pending = [...guard.pending];
+  // Read from the pre-registration itself: a guard that refused the pack reports no pending
+  // list, and the output must still name every pending ruling.
+  const pending = pendingRulings(p);
   if (p.status !== "frozen") pending.push(`status: ${String(p.status)} (not frozen)`);
 
   const mock = mockProblem(packObj);

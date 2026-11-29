@@ -236,7 +236,7 @@
     "command": "npx tsx scripts/capability-i-v2-analysis.ts <pack.json>",
     "files": {
       "scripts/capability-i-v2-analysis.ts": "c5b87262ba2bc36fe3d7b3df34eeaf13e6182b3d73b78501d8facb0f51477363",
-      "src/state/i-v2-analysis.ts": "56105ec4a971898020ec261d29f6b3aa7f829e85c10ad180e5b0512c9ae81578",
+      "src/state/i-v2-analysis.ts": "c522b5232a42a45837a62c1b924f5c8d93996487b267e85589023a4be899d7c4",
       "src/state/i-v2-analysis-cli.ts": "7942fad06a4e3a5d967aa587354b9002a8a1f7cf3bb6078c6b8355155d79290b",
       "src/state/i-v2-prereg.ts": "3067f094a7dda1352a81c48b47681818623ad0bf1fd5b539721b2632ebfc85a8",
       "src/capability/analysis-guard.ts": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358",
