@@ -1,0 +1,759 @@
+/**
+ * #676: the corrections A/B's Stage 0 as one gated, resumable command (`src/pilot/ab-stage0.ts`,
+ * `scripts/m2-corrections-ab-run.ts stage0`), and #604 F1 (the `claude auth status` preflight).
+ * Fakes only: a fake spawn for `claude auth status`, a fake VM backend, a fake CI verdict,
+ * simulated stage runs. No model, no `claude` process, no VM, no network, $0.
+ */
+import { type ChildProcess, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  AB_DRY_RUN_PLANNER,
+  type AbChunk,
+  type AbRunResult,
+  abFakeDriver,
+  abPlanSha256,
+  checkedArmConfigs,
+  loadPrereg,
+  runAbStage,
+  stageProgress,
+  stageRoot,
+} from "../../src/pilot/ab.ts";
+import {
+  AB_RUN_HEADER,
+  claudeAuthPreflight,
+  pauseOnTransportError,
+  runStage0,
+  type Stage0Deps,
+  type Stage0Seams,
+  stage0DirRefusals,
+  stage0PauseFiles,
+} from "../../src/pilot/ab-stage0.ts";
+import { HarnessFault, type SpawnFn } from "../../src/pilot/claude-cli.ts";
+import { fakeDriver, virtualClock } from "../../src/pilot/dry-run.ts";
+import { trialLaunchPlan } from "../../src/pilot/launch.ts";
+import { loadLedger, PROGRESS_FILE } from "../../src/pilot/ledger.ts";
+import { EXIT, LIVE_STATUS_FILE } from "../../src/pilot/live-launch.ts";
+import { PAUSE_FILE, type PilotDriver } from "../../src/pilot/runner.ts";
+import type { VmBackend } from "../../src/pilot/vm-capture.ts";
+import { PUBLISHED, ROOT, SOURCES, tmp } from "./helpers.ts";
+import { plumbingDir } from "./plumbing-fixture.ts";
+
+const LOADED = loadPrereg(ROOT);
+const SHA = abPlanSha256(LOADED, 0, PUBLISHED);
+const ON = checkedArmConfigs(LOADED, 0, PUBLISHED, ROOT).on;
+const PLUMBING = plumbingDir(SHA);
+const GREEN_SHA = "a".repeat(40);
+
+/** A fake `claude auth status`: exit code, a signal, never closing, an error, or a throw. */
+type AuthMode =
+  | { readonly code: number }
+  | { readonly signal: NodeJS.Signals }
+  | "hang"
+  | "error"
+  | "throw";
+
+function fakeAuth(mode: AuthMode = { code: 0 }) {
+  const calls: { command: string; args: readonly string[]; options: unknown }[] = [];
+  const kills: (string | number | undefined)[] = [];
+  const spawn: SpawnFn = (command, args, options) => {
+    calls.push({ command, args, options });
+    if (mode === "throw") throw new Error("ENOENT");
+    const child = new EventEmitter() as ChildProcess & EventEmitter;
+    Object.assign(child, {
+      kill: (s?: string | number) => {
+        kills.push(s);
+        return true;
+      },
+    });
+    setImmediate(() => {
+      if (mode === "hang") return;
+      if (mode === "error") child.emit("error", new Error("EACCES"));
+      else if ("signal" in mode) child.emit("close", null, mode.signal);
+      else child.emit("close", mode.code, null);
+    });
+    return child;
+  };
+  return { spawn, calls, kills };
+}
+
+/** A fake VM: the reset is cold; `failDeploy` makes the deploy reject (a transport-error). */
+function fakeVm(o: { failDeploy?: boolean } = {}) {
+  const events: string[] = [];
+  let built = 0;
+  const backend: VmBackend = {
+    async reset() {
+      events.push("reset");
+      return { bootClass: "cold" };
+    },
+    async deploy() {
+      events.push("deploy");
+      if (o.failDeploy) throw new Error("deploy failed");
+    },
+    async open() {
+      events.push("open");
+      throw new Error("not reached in these tests");
+    },
+    async probeHcu() {
+      events.push("hcu-probe");
+    },
+  };
+  return {
+    events,
+    get built() {
+      return built;
+    },
+    build: () => {
+      built++;
+      return backend;
+    },
+  };
+}
+
+function makeDeps(
+  vm: ReturnType<typeof fakeVm>,
+  auth: ReturnType<typeof fakeAuth>,
+  over: Partial<Stage0Deps> = {},
+) {
+  const clock = virtualClock(Date.parse("2026-11-29T00:00:00Z"));
+  const lines: string[] = [];
+  const ci: string[] = [];
+  const deps: Stage0Deps = {
+    env: { PATH: process.env.PATH ?? "", HOME: "/h", NOT_ALLOWLISTED_X: "x" },
+    vmLockOwned: () => true,
+    vmBackend: vm.build,
+    spawn: auth.spawn,
+    claudeCommand: "claude",
+    log: (l) => lines.push(l),
+    sleep: clock.sleep,
+    now: clock.now,
+    heartbeatMs: 3_600_000,
+    launchCommit: () => ({ sha: GREEN_SHA, clean: true }),
+    ciRequiredGreen: async (sha) => {
+      ci.push(sha);
+      return { green: true, codes: [] };
+    },
+    authTimeoutMs: 5_000,
+    ...over,
+  };
+  return { deps, lines, ci };
+}
+
+const opts = (outRoot: string, over: Record<string, unknown> = {}) => ({
+  loaded: LOADED,
+  published: PUBLISHED,
+  outRoot,
+  repoRoot: ROOT,
+  oracleSources: SOURCES,
+  startNew: false,
+  launchRealTrials: true,
+  planSha256: SHA,
+  plumbingDir: PLUMBING,
+  ...over,
+});
+
+const done = (over: Partial<AbRunResult> = {}): AbRunResult => ({
+  status: "complete",
+  reason: null,
+  stage: 0,
+  chunksRun: 1,
+  chunksDone: 1,
+  chunks: 1,
+  stopCode: null,
+  ...over,
+});
+
+/**
+ * The committed-file preconditions stood in for (today's real ones refuse: no lead GO, the gate
+ * format); the flag and the plan sha stay real. `ran` records whether the stage runner ran.
+ */
+function seams(run: Stage0Seams["runStage"] = async () => done()) {
+  const ran: unknown[] = [];
+  const s: Stage0Seams = {
+    refusals: (o) =>
+      [
+        o.launchRealTrials !== true ? "needs --launch-real-trials" : null,
+        o.liveLaunchSha256 !== SHA ? "needs liveLaunchSha256 = abPlanSha256" : null,
+      ].filter((x): x is string => x !== null),
+    runStage: async (o) => {
+      ran.push(o);
+      return (run as NonNullable<Stage0Seams["runStage"]>)(o);
+    },
+  };
+  return { seams: s, ran };
+}
+
+/** A resumable live Stage 0 directory: the run header a live `runAbStage` wrote first. */
+function liveRunDir(simulated: unknown = false): string {
+  const out = tmp("myco-stage0-live-");
+  mkdirSync(stageRoot(out, 0), { recursive: true });
+  writeFileSync(
+    join(stageRoot(out, 0), AB_RUN_HEADER),
+    `${JSON.stringify({ schema: "myco.pilot.corrections-ab-run/1", stage: 0, simulated })}\n`,
+  );
+  return out;
+}
+
+/** Nothing outside the process was touched: no VM, no `claude`, no CI lookup, no stage run. */
+function expectUntouched(
+  vm: ReturnType<typeof fakeVm>,
+  auth: ReturnType<typeof fakeAuth>,
+  ci: string[],
+  ran: unknown[],
+) {
+  expect(vm.built).toBe(0);
+  expect(vm.events).toEqual([]);
+  expect(auth.calls).toEqual([]);
+  expect(ci).toEqual([]);
+  expect(ran).toEqual([]);
+}
+
+describe("never from 0: --start-new only on an empty or missing directory", () => {
+  it("a missing directory without --start-new is refused and nothing is created", async () => {
+    const out = join(tmp(), "never-created");
+    const vm = fakeVm();
+    const auth = fakeAuth();
+    const { deps, ci } = makeDeps(vm, auth);
+    const { seams: s, ran } = seams();
+    const r = await runStage0(opts(out), deps, s);
+    expect(r.exitCode).toBe(EXIT.refused);
+    expect(r.refusals.join("\n")).toMatch(/^STAGE0_NO_RUN: /m);
+    expect(existsSync(out)).toBe(false);
+    expectUntouched(vm, auth, ci, ran);
+  });
+
+  it("an empty directory without --start-new is refused too (no run header)", () => {
+    expect(stage0DirRefusals(tmp(), false).join("\n")).toMatch(/^STAGE0_NO_RUN: /);
+  });
+
+  it("--start-new on a missing or an empty directory starts Stage 0", async () => {
+    for (const out of [join(tmp(), "fresh"), tmp("myco-stage0-empty-")]) {
+      const vm = fakeVm();
+      const auth = fakeAuth();
+      const { deps, ci } = makeDeps(vm, auth);
+      const { seams: s, ran } = seams();
+      const r = await runStage0(opts(out, { startNew: true }), deps, s);
+      expect(r.refusals).toEqual([]);
+      expect(r.exitCode).toBe(EXIT.complete);
+      expect(ran).toHaveLength(1);
+      expect(ci).toEqual([GREEN_SHA]);
+      expect(auth.calls).toHaveLength(1);
+      expect(
+        JSON.parse(readFileSync(join(stageRoot(out, 0), LIVE_STATUS_FILE), "utf8")),
+      ).toMatchObject({ runner: "corrections-ab", state: "finished", exitCode: 0 });
+    }
+  });
+
+  it("--start-new on a directory that holds anything (a run, or one stray file) is refused", async () => {
+    const stray = tmp("myco-stage0-stray-");
+    writeFileSync(join(stray, "notes.txt"), "x");
+    for (const out of [liveRunDir(), stray]) {
+      const vm = fakeVm();
+      const auth = fakeAuth();
+      const { deps, ci } = makeDeps(vm, auth);
+      const { seams: s, ran } = seams();
+      const r = await runStage0(opts(out, { startNew: true }), deps, s);
+      expect(r.exitCode).toBe(EXIT.refused);
+      expect(r.refusals.join("\n")).toMatch(/^STAGE0_START_NEW_NOT_EMPTY: /m);
+      expectUntouched(vm, auth, ci, ran);
+    }
+  });
+
+  it("--start-new on a path that is a file is refused", () => {
+    const f = join(tmp(), "a-file");
+    writeFileSync(f, "x");
+    expect(stage0DirRefusals(f, true).join("\n")).toMatch(/^STAGE0_OUT_NOT_A_DIRECTORY: /);
+  });
+
+  it("a live run directory resumes without --start-new", async () => {
+    const out = liveRunDir();
+    const vm = fakeVm();
+    const auth = fakeAuth();
+    const { deps } = makeDeps(vm, auth);
+    const { seams: s, ran } = seams();
+    const r = await runStage0(opts(out), deps, s);
+    expect(r.refusals).toEqual([]);
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(ran).toHaveLength(1);
+  });
+
+  it("a simulated (or unreadable) run header is never resumed live", async () => {
+    for (const [out, code] of [
+      [liveRunDir(true), /^STAGE0_NOT_LIVE_RUN: /m],
+      [liveRunDir("false"), /^STAGE0_NOT_LIVE_RUN: /m],
+      [
+        (() => {
+          const d = liveRunDir();
+          writeFileSync(join(stageRoot(d, 0), AB_RUN_HEADER), '{"stage":0}\n');
+          return d;
+        })(),
+        /^STAGE0_NOT_LIVE_RUN: /m,
+      ],
+      [
+        (() => {
+          const d = liveRunDir();
+          writeFileSync(join(stageRoot(d, 0), AB_RUN_HEADER), "{torn");
+          return d;
+        })(),
+        /^STAGE0_HEADER_UNREADABLE: /m,
+      ],
+    ] as const) {
+      const vm = fakeVm();
+      const auth = fakeAuth();
+      const { deps, ci } = makeDeps(vm, auth);
+      const { seams: s, ran } = seams();
+      const r = await runStage0(opts(out), deps, s);
+      expect(r.exitCode).toBe(EXIT.refused);
+      expect(r.refusals.join("\n")).toMatch(code);
+      expectUntouched(vm, auth, ci, ran);
+    }
+  });
+});
+
+describe("holds: no PAUSE file, no unacknowledged incident", () => {
+  it("a PAUSE file at the root, the stage or either arm refuses before anything runs", async () => {
+    const paths = stage0PauseFiles("X");
+    expect(paths).toHaveLength(4);
+    for (let i = 0; i < 4; i++) {
+      const out = liveRunDir();
+      const p = stage0PauseFiles(out)[i] as string;
+      mkdirSync(join(p, ".."), { recursive: true });
+      writeFileSync(p, "PAUSE\n");
+      const vm = fakeVm();
+      const auth = fakeAuth();
+      const { deps, ci } = makeDeps(vm, auth);
+      const { seams: s, ran } = seams();
+      const r = await runStage0(opts(out), deps, s);
+      expect(r.exitCode, p).toBe(EXIT.refused);
+      expect(r.refusals.join("\n"), p).toContain(`STAGE0_PAUSED: ${p}`);
+      expectUntouched(vm, auth, ci, ran);
+    }
+  });
+
+  it("an unacknowledged incident refuses before anything runs", async () => {
+    const out = liveRunDir();
+    mkdirSync(join(stageRoot(out, 0), "incidents"));
+    writeFileSync(join(stageRoot(out, 0), "incidents", "incident-x.json"), "{}\n");
+    const vm = fakeVm();
+    const auth = fakeAuth();
+    const { deps, ci } = makeDeps(vm, auth);
+    const { seams: s, ran } = seams();
+    const r = await runStage0(opts(out), deps, s);
+    expect(r.exitCode).toBe(EXIT.refused);
+    expect(r.refusals.join("\n")).toMatch(/^STAGE0_UNACKNOWLEDGED_INCIDENT: .*incident-x\.json/m);
+    expectUntouched(vm, auth, ci, ran);
+  });
+});
+
+describe("every launch --stage 0 precondition, before the outside gates", () => {
+  it("today's real preconditions refuse (no seam): no CI lookup, no claude, no VM", async () => {
+    const vm = fakeVm();
+    const auth = fakeAuth();
+    const { deps, ci } = makeDeps(vm, auth);
+    const r = await runStage0(opts(liveRunDir()), deps);
+    expect(r.exitCode).toBe(EXIT.refused);
+    expect(r.refusals.join("\n")).toMatch(/no lead GO/);
+    expectUntouched(vm, auth, ci, []);
+  });
+
+  for (const [name, over, depOver, why] of [
+    ["no --launch-real-trials", { launchRealTrials: false }, {}, /--launch-real-trials/],
+    ["a wrong plan sha", { planSha256: "f".repeat(64) }, {}, /abPlanSha256/],
+    ["the VM lock not held", {}, { vmLockOwned: () => false }, /VM session lock/],
+    ["an API-path name in env", {}, { env: { ANTHROPIC_API_KEY: "" } }, /ANTHROPIC_API_KEY/],
+    ["no plumbing directory", { plumbingDir: undefined }, {}, /plumbing/i],
+    ["a plumbing check for another plan", { plumbingDir: plumbingDir("e".repeat(64)) }, {}, /./],
+  ] as const)
+    it(`refuses on ${name}, before the commit gate and the auth preflight`, async () => {
+      const vm = fakeVm();
+      const auth = fakeAuth();
+      const { deps, ci } = makeDeps(vm, auth, depOver as Partial<Stage0Deps>);
+      const { seams: s, ran } = seams();
+      const r = await runStage0(opts(liveRunDir(), over), deps, s);
+      expect(r.exitCode).toBe(EXIT.refused);
+      expect(r.refusals.join("\n")).toMatch(why);
+      expectUntouched(vm, auth, ci, ran);
+    });
+});
+
+describe("the launch commit: a clean checkout whose required checks are green", () => {
+  for (const [name, over, code] of [
+    [
+      "a dirty tree",
+      { launchCommit: () => ({ sha: GREEN_SHA, clean: false }) },
+      /^STAGE0_TREE_DIRTY: /m,
+    ],
+    [
+      "an unreadable HEAD",
+      { launchCommit: () => ({ sha: null, clean: true }) },
+      /^STAGE0_COMMIT_UNREADABLE: /m,
+    ],
+    [
+      "a short sha",
+      { launchCommit: () => ({ sha: "abc", clean: true }) },
+      /^STAGE0_COMMIT_UNREADABLE: /m,
+    ],
+    [
+      "required checks not green",
+      {
+        ciRequiredGreen: async () => ({
+          green: false,
+          codes: ["NOT_SUCCESS check (ubuntu-latest)=failure"],
+        }),
+      },
+      /^STAGE0_CI_NOT_GREEN: a{40}: NOT_SUCCESS check \(ubuntu-latest\)=failure$/m,
+    ],
+    [
+      "a failed CI lookup",
+      {
+        ciRequiredGreen: async () => {
+          throw new Error("GH_FAILED");
+        },
+      },
+      /^STAGE0_CI_LOOKUP_FAILED: a{40}$/m,
+    ],
+  ] as const)
+    it(`refuses on ${name}: no VM, no stage run`, async () => {
+      const vm = fakeVm();
+      const auth = fakeAuth();
+      const { deps } = makeDeps(vm, auth, over as Partial<Stage0Deps>);
+      const { seams: s, ran } = seams();
+      const r = await runStage0(opts(liveRunDir()), deps, s);
+      expect(r.exitCode).toBe(EXIT.refused);
+      expect(r.refusals.join("\n")).toMatch(code);
+      expect(vm.built).toBe(0);
+      expect(ran).toEqual([]);
+    });
+});
+
+describe("#604 F1: claude auth status preflight (codes only, output never read)", () => {
+  it("runs `claude auth status` with the agent's allowlisted environment and stdio ignored", async () => {
+    const auth = fakeAuth({ code: 0 });
+    const vm = fakeVm();
+    const { deps } = makeDeps(vm, auth);
+    const { seams: s } = seams();
+    const r = await runStage0(opts(liveRunDir()), deps, s);
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(auth.calls).toHaveLength(1);
+    const call = auth.calls[0] as { command: string; args: string[]; options: never };
+    expect(call.command).toBe("claude");
+    expect(call.args).toEqual(["auth", "status"]);
+    const o = call.options as { env: Record<string, string>; stdio: unknown };
+    expect(o.stdio).toEqual(["ignore", "ignore", "ignore"]);
+    expect(Object.keys(o.env).sort()).toEqual(["HOME", "PATH"]);
+    for (const k of Object.keys(o.env)) expect(ON.childEnvAllowlist).toContain(k);
+  });
+
+  for (const [name, mode, code] of [
+    ["a non-zero exit", { code: 1 }, "AUTH_PREFLIGHT_NOT_LOGGED_IN"],
+    ["a kill by signal", { signal: "SIGTERM" }, "AUTH_PREFLIGHT_NOT_LOGGED_IN"],
+    ["a spawn error event", "error", "AUTH_PREFLIGHT_SPAWN_FAILED"],
+    ["a spawn that throws", "throw", "AUTH_PREFLIGHT_SPAWN_FAILED"],
+  ] as const)
+    it(`refuses with the bare code on ${name}: no VM, no stage run`, async () => {
+      const auth = fakeAuth(mode as AuthMode);
+      const vm = fakeVm();
+      const { deps, lines } = makeDeps(vm, auth);
+      const { seams: s, ran } = seams();
+      const r = await runStage0(opts(liveRunDir()), deps, s);
+      expect(r.exitCode).toBe(EXIT.refused);
+      expect(r.refusals).toEqual([code]);
+      expect(lines).toEqual([]);
+      expect(vm.built).toBe(0);
+      expect(ran).toEqual([]);
+    });
+
+  it("a preflight that never answers times out promptly, is killed, and refuses", async () => {
+    const auth = fakeAuth("hang");
+    const vm = fakeVm();
+    const { deps } = makeDeps(vm, auth, { authTimeoutMs: 25 });
+    const { seams: s, ran } = seams();
+    const t0 = Date.now();
+    const r = await runStage0(opts(liveRunDir()), deps, s);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(r.refusals).toEqual(["AUTH_PREFLIGHT_TIMEOUT"]);
+    expect(auth.kills).toEqual(["SIGKILL"]);
+    expect(vm.built).toBe(0);
+    expect(ran).toEqual([]);
+  });
+
+  it("the preflight alone: exit 0 passes, and only the allowlisted names reach the child", async () => {
+    const auth = fakeAuth({ code: 0 });
+    const code = await claudeAuthPreflight({
+      spawn: auth.spawn,
+      command: "claude",
+      env: { PATH: "/bin", ANTHROPIC_API_KEY: "synthetic-not-a-key" },
+      envAllowlist: ["PATH"],
+      timeoutMs: 1_000,
+    });
+    expect(code).toBeNull();
+    expect(auth.calls).toHaveLength(1);
+    expect(auth.calls[0]?.options).toMatchObject({ env: { PATH: "/bin" } });
+    expect(Object.keys((auth.calls[0]?.options ?? {}) as object)).toContain("env");
+    expect(
+      Object.keys((auth.calls[0]?.options as { env?: object } | undefined)?.env ?? {}),
+    ).toEqual(["PATH"]);
+  });
+});
+
+describe("stop rules", () => {
+  it("the first transport-error writes the stage's PAUSE file and exits 5; the next run is refused", async () => {
+    const out = liveRunDir();
+    const vm = fakeVm({ failDeploy: true });
+    const auth = fakeAuth();
+    const { deps, lines } = makeDeps(vm, auth);
+    const task = PUBLISHED.find((t) => t.taskId === ON.trials[0]);
+    if (task === undefined) throw new Error("no first task");
+    const { seams: s } = seams(async (o) => {
+      // Drive one attempt of the live VM driver the launch built: its deploy fails.
+      const ctx = {
+        task,
+        runId: "ab-s0-on-k-a1",
+        trialKey: "ab-s0-on-k-a1",
+        trialDir: tmp(),
+        signal: new AbortController().signal,
+      };
+      mkdirSync(join(ctx.trialDir, "gate-evidence"));
+      const t = o.driver.transport(ctx);
+      const fault = await t.runAgent(trialLaunchPlan(ON, task, ctx, ctx.trialDir, ROOT), null).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(fault).toBeInstanceOf(HarnessFault);
+      expect((fault as HarnessFault).harnessClass).toBe("transport-error");
+      // The PAUSE file is there before the runner sees the fault.
+      expect(existsSync(join(stageRoot(out, 0), PAUSE_FILE))).toBe(true);
+      return done({ status: "paused", reason: "paused: PAUSE file present", stopCode: null });
+    });
+    const r = await runStage0(opts(out), deps, s);
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    expect(r.transportStop).toBe("ab-s0-on-k-a1");
+    expect(vm.events).toEqual(["reset", "deploy"]);
+    const pause = readFileSync(join(stageRoot(out, 0), PAUSE_FILE), "utf8");
+    expect(pause).toMatch(/transport-error/);
+    expect(lines.join("\n")).toMatch(/^STOP transport-error: ab-s0-on-k-a1; .* exit 5$/m);
+
+    const vm2 = fakeVm();
+    const auth2 = fakeAuth();
+    const again = makeDeps(vm2, auth2);
+    const { seams: s2, ran } = seams();
+    const r2 = await runStage0(opts(out), again.deps, s2);
+    expect(r2.exitCode).toBe(EXIT.refused);
+    expect(r2.refusals.join("\n")).toMatch(/^STAGE0_PAUSED: .*stage0\/PAUSE/m);
+    expectUntouched(vm2, auth2, again.ci, ran);
+  });
+
+  for (const [name, res, exit] of [
+    ["auth", { status: "paused", stopCode: "auth" }, EXIT.subscriptionStop],
+    ["billing", { status: "paused", stopCode: "billing" }, EXIT.subscriptionStop],
+    ["api-key", { status: "paused", stopCode: "api-key" }, EXIT.subscriptionStop],
+    [
+      "the usage limit (a pause for the lead)",
+      { status: "paused", stopCode: "usage-limit" },
+      EXIT.usageLimit,
+    ],
+    [
+      "two identical failures",
+      { status: "paused", stopCode: "repeat-failure" },
+      EXIT.repeatFailure,
+    ],
+    ["a gate miss or non-cold boot (halt)", { status: "halted" }, EXIT.paused],
+    ["the per-invocation chunk budget", { status: "paused" }, EXIT.paused],
+  ] as const)
+    it(`${name}: exit ${exit}, and no transport stop is claimed`, async () => {
+      const vm = fakeVm();
+      const auth = fakeAuth();
+      const { deps } = makeDeps(vm, auth);
+      const { seams: s } = seams(async () => done(res as Partial<AbRunResult>));
+      const r = await runStage0(opts(liveRunDir()), deps, s);
+      expect(r.exitCode).toBe(exit);
+      expect(r.transportStop).toBeNull();
+    });
+});
+
+describe("pauseOnTransportError on a simulated stage: the fault is never an outcome, nothing re-runs", () => {
+  const clock = () => virtualClock(0);
+  const stage = (out: string, driver: PilotDriver, maxChunks = 1) => {
+    const c = clock();
+    return runAbStage({
+      repoRoot: ROOT,
+      published: PUBLISHED,
+      loaded: LOADED,
+      stage: 0,
+      outRoot: out,
+      driver,
+      plannerModelId: AB_DRY_RUN_PLANNER,
+      oracleSources: SOURCES,
+      maxChunks,
+      sleep: c.sleep,
+      now: c.now,
+      load1m: () => 0.25,
+    });
+  };
+  const firstArmDir = (out: string) => {
+    const schedule = JSON.parse(
+      readFileSync(join(stageRoot(out, 0), "schedule.json"), "utf8"),
+    ) as AbChunk[];
+    return join(stageRoot(out, 0), (schedule[0] as AbChunk).armOrder[0] as string);
+  };
+  const ends = (armDir: string) =>
+    [...loadLedger(join(armDir, PROGRESS_FILE)).byTask.values()]
+      .flat()
+      .map((r) => r.end)
+      .filter((e) => e !== undefined && e !== null);
+
+  it("one transport-error attempt, recorded as a harness fault; resume re-runs nothing until PAUSE is removed", async () => {
+    const out = tmp("myco-stage0-sim-");
+    const pause = join(stageRoot(out, 0), PAUSE_FILE);
+    const stops: string[] = [];
+    let faults = 0;
+    const faulty = abFakeDriver(
+      fakeDriver({
+        beforeAgent: () => {
+          faults++;
+          throw new HarnessFault("transport-error", "the guest channel did not open");
+        },
+      }),
+    );
+    const r1 = await stage(
+      out,
+      pauseOnTransportError(faulty, pause, (k) => stops.push(k)),
+    );
+    expect(r1.status).toBe("paused");
+    expect(r1.reason).toMatch(/PAUSE/);
+    expect(faults).toBe(1);
+    expect(stops).toHaveLength(1);
+    expect(existsSync(pause)).toBe(true);
+    const arm = firstArmDir(out);
+    const e1 = ends(arm);
+    expect(e1.map((e) => [e?.outcome, e?.harnessClass])).toEqual([
+      ["harness-fault", "transport-error"],
+    ]);
+    expect(stageProgress(out, 0)).toMatchObject({ decided: 0, faultedAttempts: 1 });
+    const ledger = readFileSync(join(arm, PROGRESS_FILE), "utf8");
+
+    // A resume with the PAUSE file still there starts no attempt and leaves the ledger as is.
+    const r2 = await stage(
+      out,
+      pauseOnTransportError(faulty, pause, (k) => stops.push(k)),
+    );
+    expect(r2.status).toBe("paused");
+    expect(faults).toBe(1);
+    expect(readFileSync(join(arm, PROGRESS_FILE), "utf8")).toBe(ledger);
+
+    // The operator removes it: the run continues, appending; the fault stays a fault.
+    rmSync(pause);
+    const healthy = abFakeDriver(fakeDriver());
+    const r3 = await stage(
+      out,
+      pauseOnTransportError(healthy, pause, (k) => stops.push(k)),
+    );
+    expect(r3.status).not.toBe("halted");
+    expect(readFileSync(join(arm, PROGRESS_FILE), "utf8").startsWith(ledger)).toBe(true);
+    const e3 = ends(arm);
+    expect(e3[0]).toMatchObject({ outcome: "harness-fault", harnessClass: "transport-error" });
+    expect(e3.filter((e) => e?.outcome === "decided").length).toBeGreaterThan(0);
+    expect(stageProgress(out, 0).faultedAttempts).toBe(1);
+    expect(stops).toHaveLength(1);
+  }, 120_000);
+
+  for (const [name, err] of [
+    ["another harness class", new HarnessFault("spawn-failed", "x")],
+    ["a plain error (a harness bug)", new Error("bug")],
+  ] as const)
+    it(`${name} writes no PAUSE file and claims no transport stop`, async () => {
+      const dir = tmp();
+      const pause = join(dir, PAUSE_FILE);
+      const stops: string[] = [];
+      const inner: PilotDriver = {
+        simulated: true,
+        transport: () => ({
+          runAgent: async () => {
+            throw err;
+          },
+          captureAfterStop: async () => {
+            throw err;
+          },
+          report: () => ({ claim: "no-claim", usage: null }),
+        }),
+      };
+      const t = pauseOnTransportError(inner, pause, (k) => stops.push(k)).transport({
+        task: PUBLISHED[0] as never,
+        runId: "k",
+        trialKey: "k",
+        trialDir: dir,
+        signal: new AbortController().signal,
+      });
+      await expect(t.runAgent({} as never, null)).rejects.toBe(err);
+      await expect(t.captureAfterStop()).rejects.toBe(err);
+      expect(existsSync(pause)).toBe(false);
+      expect(stops).toEqual([]);
+    });
+
+  it("a transport-error after capture writes the PAUSE file too, and an existing one is kept", async () => {
+    const dir = tmp();
+    const pause = join(dir, PAUSE_FILE);
+    writeFileSync(pause, "operator's own PAUSE\n");
+    const stops: string[] = [];
+    const inner: PilotDriver = {
+      simulated: true,
+      transport: () => ({
+        runAgent: async () => {},
+        captureAfterStop: async () => {
+          throw new HarnessFault("transport-error", "read back failed");
+        },
+        report: () => ({ claim: "no-claim", usage: null }),
+      }),
+    };
+    const t = pauseOnTransportError(inner, pause, (k) => stops.push(k)).transport({
+      task: PUBLISHED[0] as never,
+      runId: "k",
+      trialKey: "k",
+      trialDir: dir,
+      signal: new AbortController().signal,
+    });
+    await expect(t.captureAfterStop()).rejects.toBeInstanceOf(HarnessFault);
+    expect(readFileSync(pause, "utf8")).toBe("operator's own PAUSE\n");
+    expect(stops).toEqual(["k"]);
+  });
+});
+
+describe("the stage0 CLI (trap claude first on PATH, VITEST=1, a timeout)", () => {
+  const TRAP_DIR = tmp("myco-stage0-trap-");
+  const TRAP_MARK = join(TRAP_DIR, "INVOKED");
+  writeFileSync(join(TRAP_DIR, "claude"), `#!/bin/sh\necho invoked >> "${TRAP_MARK}"\nexit 97\n`);
+  chmodSync(join(TRAP_DIR, "claude"), 0o755);
+  const env = () => ({
+    PATH: `${TRAP_DIR}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+    HOME: tmp("myco-stage0-home-"),
+    VITEST: "1",
+  });
+  const cli = (args: string[]) =>
+    spawnSync("npx", ["tsx", join(ROOT, "scripts", "m2-corrections-ab-run.ts"), ...args], {
+      cwd: ROOT,
+      env: env(),
+      encoding: "utf8",
+      timeout: 45_000,
+      killSignal: "SIGKILL",
+    });
+
+  it("stage0 on a missing directory without --start-new: refused (3) with the code, nothing created", {
+    timeout: 60_000,
+  }, () => {
+    const out = join(tmp(), "missing");
+    const r = cli(["stage0", "--out", out, "--launch-real-trials", "--plan-sha256", SHA]);
+    expect(r.status).toBe(3);
+    expect(r.stderr).toMatch(/STAGE0_NO_RUN: /);
+    expect(r.stderr).toMatch(/the VM session lock is not held/);
+    expect(existsSync(out)).toBe(false);
+    expect(existsSync(TRAP_MARK)).toBe(false);
+  });
+
+  it("stage0 refuses --stage (usage, 2)", { timeout: 60_000 }, () => {
+    const r = cli(["stage0", "--stage", "1", "--out", tmp()]);
+    expect(r.status).toBe(2);
+    expect(existsSync(TRAP_MARK)).toBe(false);
+  });
+});
