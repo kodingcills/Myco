@@ -1,5 +1,5 @@
 /** `myco-gate` CLI contract and the mock end-to-end demo (TIF-265). */
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
@@ -164,5 +164,26 @@ describe("myco-gate demo --transport mock (end to end, no VM, no model)", () => 
     expect(report.ok).toBe(true);
     const logged = readFileSync(report.auditLog, "utf8").trim().split("\n");
     expect(logged).toHaveLength(4);
+    // Replay B1: one in-memory log per bound trial, holding exactly its gate's own lines.
+    // With no frame observer nothing was captured, so every timeline is empty.
+    expect(report.trials.map((t) => [t.provenance, t.runId, t.timeline.length])).toEqual([
+      ["mock", "demo-df-s01", 0],
+      ["mock", "demo-df-s02", 0],
+    ]);
+    expect(report.trials.map((t) => t.log).join("")).toBe(readFileSync(report.auditLog, "utf8"));
+  }, 30_000);
+
+  it("an unwritable decision log fails the demo closed: every call rejected, no trial line kept", async () => {
+    const outDir = tempRoot();
+    // A directory where the shared log should be: every gate's log write fails.
+    mkdirSync(join(outDir, "gate-decisions.jsonl"));
+    const report = await runMockDemo({ outDir });
+    expect(report.ok).toBe(false);
+    expect(new Set(report.rows.map((r) => r.harness))).toEqual(new Set(["DONE rejected"]));
+    expect(report.rows.every((r) => r.reasonCodes.includes("AUDIT_FAILED"))).toBe(true);
+    expect(report.trials.map((t) => [t.runId, t.log])).toEqual([
+      ["demo-df-s01", ""],
+      ["demo-df-s02", ""],
+    ]);
   }, 30_000);
 });
