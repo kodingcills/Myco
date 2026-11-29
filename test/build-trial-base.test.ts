@@ -83,6 +83,8 @@ interface Opts {
   egressConfig?: string | string[] | null;
   /** The live line the status stub prints while the VM is stopped (default guest-egress.sh's). */
   egressLiveStopped?: string;
+  /** vm.sh stops reporting stopped as `egress status` runs (the VM started again under the build). */
+  vmStartsAtStatus?: boolean;
 }
 
 /** guest-egress.sh's EXPECTED_UTM, the port-forward allowlist (#772 F3). */
@@ -184,7 +186,8 @@ case "$1" in
       echo "${opts.egressLiveStopped ?? STOPPED_LIVE}"
     else
       echo "running guest network: ok: user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22"
-    fi ;;
+    fi
+    ${opts.vmStartsAtStatus ? `rm -f "${join(dir, "guest-shut-down")}"` : ":"} ;;
   verify) ${opts.egressVerifyFails ? "exit 1" : "true"} ;;
 esac
 exit 0`,
@@ -1422,6 +1425,17 @@ describe("build-trial-base.sh: #772 F3, the status record at snapshot time", () 
       expect(s15()).not.toContain("stopped (expected)");
       noSnapshot(r.calls);
     });
+
+  it("the found-0 live line is 'stopped (expected)' only while vm.sh reports stopped", {
+    timeout: SLOW,
+  }, async () => {
+    const r = await run(install({ vmStatus: "started", vmStartsAtStatus: true }));
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(LIVE_MSG);
+    expect(s15()).toContain(STOPPED_LIVE);
+    expect(s15()).not.toContain("stopped (expected)");
+    noSnapshot(r.calls);
+  });
 
   it("the allowlist and the stopped live line are guest-egress.sh's own", () => {
     const build = readFileSync(BUILD, "utf8");
