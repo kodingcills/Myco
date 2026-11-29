@@ -32,7 +32,11 @@ import { HCU_LOSS_CAUSES } from "../../src/baseline/hcu-shell/hcu-loss.ts";
 import { HarnessFault } from "../../src/pilot/claude-cli.ts";
 import { claudeDriver, type SpawnFn } from "../../src/pilot/claude-transport.ts";
 import { CHILD_ENV_ALLOWLIST } from "../../src/pilot/config.ts";
-import { ACTUATOR_CODES, HCU_GUEST_COMMAND } from "../../src/pilot/hcu-actuator.ts";
+import {
+  ACTUATOR_CODES,
+  ACTUATOR_STATE_FILE,
+  HCU_GUEST_COMMAND,
+} from "../../src/pilot/hcu-actuator.ts";
 import {
   HCU_ACTUATOR_RECORD,
   HCU_ACTUATOR_RECORD_SCHEMA,
@@ -49,7 +53,7 @@ import {
   realHcuProbe,
   VM_FAULT,
 } from "../../src/pilot/vm-capture.ts";
-import { config, PUBLISHED, ROOT } from "./helpers.ts";
+import { config, fakeActuatorState, PUBLISHED, ROOT, verboseOutput } from "./helpers.ts";
 
 /** Placeholder values only. The point is the NAMES: what the harness has beyond the allowlist. */
 function harnessEnv(over: Record<string, string> = {}): Record<string, string> {
@@ -89,21 +93,26 @@ function capturingSpawn() {
 /** The environment `claudeDriver` really hands the `claude` process (the actuator's parent). */
 async function claudeEnvFor(env: Record<string, string>): Promise<Record<string, string>> {
   let got: SpawnOptions["env"];
-  const spawn: SpawnFn = (_command, _args, options) => {
+  const spawn: SpawnFn = (_command, args, options) => {
     got = options.env;
+    // #769 (sync): the actuator the real `claude` would start leaves its state record, and
+    // `claude` prints its verbose message list (#742 round 3).
+    fakeActuatorState(args);
     const child = new EventEmitter() as ChildProcess & EventEmitter;
     const out = new PassThrough();
     const err = new PassThrough();
     Object.assign(child, { stdout: out, stderr: err, kill: () => true });
     setImmediate(() => {
       out.end(
-        JSON.stringify({
-          type: "result",
-          subtype: "success",
-          is_error: false,
-          result: "x\nNOT DONE",
-          usage: { input_tokens: 1, output_tokens: 1 },
-        }),
+        verboseOutput(
+          JSON.stringify({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            result: "x\nNOT DONE",
+            usage: { input_tokens: 1, output_tokens: 1 },
+          }),
+        ),
       );
       err.end();
       setImmediate(() => child.emit("close", 0));
@@ -234,6 +243,9 @@ describe("#750 end to end: the names a fake ssh received from the real probe and
         "mcp",
         "--hcu-command",
         HCU_GUEST_COMMAND,
+        // #769 (sync): the plan's --state-file, in the same trial directory.
+        "--state-file",
+        join(trialDir, ACTUATOR_STATE_FILE),
       ],
       { cwd: trialDir, env: actuatorEnv, stdio: ["pipe", "pipe", "ignore"] },
     );
@@ -305,6 +317,9 @@ describe("#743 round 2, B2: the real actuator CLI with no ssh to spawn", () => {
           "mcp",
           "--hcu-command",
           HCU_GUEST_COMMAND,
+          // #769 (sync): the plan's --state-file, in the same trial directory.
+          "--state-file",
+          join(trialDir, ACTUATOR_STATE_FILE),
         ],
         // Names only, no value from the harness: an empty PATH directory, so `ssh` is ENOENT.
         { cwd: trialDir, env: { PATH: bin, HOME: home }, stdio: ["pipe", "pipe", "ignore"] },
@@ -442,6 +457,9 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
         "mcp",
         "--hcu-command",
         HCU_GUEST_COMMAND,
+        // #769 (sync): the plan's --state-file, in the same trial directory.
+        "--state-file",
+        join(trialDir, ACTUATOR_STATE_FILE),
       ],
       { cwd: trialDir, env: actuatorEnv, stdio: ["pipe", "pipe", "ignore"] },
     );
@@ -720,6 +738,9 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
           "mcp",
           "--hcu-command",
           HCU_GUEST_COMMAND,
+          // #769 (sync): the plan's --state-file, in the same trial directory.
+          "--state-file",
+          join(trialDir, ACTUATOR_STATE_FILE),
         ],
         {
           cwd: trialDir,
