@@ -518,10 +518,13 @@ describe("#769 x #767: the loop policy, the action record and the HCU-loss latch
     for (const name of [ACTUATOR_STATE_FILE, HCU_ACTION_LOG_FILE, HCU_ACTUATOR_RECORD])
       expect(existsSync(join(t.dir, name)), name).toBe(true);
     const cli = readFileSync(join(import.meta.dirname, "..", "..", "scripts/myco-hcu.ts"), "utf8");
-    // The session record in the working directory (the trial directory), the state file and the
-    // action record beside it: the plan pins `--state-file` to `{TRIAL_DIR}/actuator-state.json`.
-    expect(cli).toContain("startActuatorRecord(process.cwd())");
+    // #833 hardening: all three from `--state-file`, which the plan pins to
+    // `{TRIAL_DIR}/actuator-state.json`: the session record and the action record in its
+    // directory, never the working directory (the real-CLI proof is in hcu-ssh-env.test.ts).
+    expect(cli).toContain("const trialDir = dirname(stateFile);");
+    expect(cli).toContain("startActuatorRecord(trialDir)");
     expect(cli).toContain("stateFileRecorder(stateFile)");
-    expect(cli).toContain("actionRecorder(join(dirname(stateFile), HCU_ACTION_LOG_FILE))");
+    expect(cli).toContain("actionRecorder(join(trialDir, HCU_ACTION_LOG_FILE))");
+    expect(cli).not.toContain("process.cwd()");
   });
 });

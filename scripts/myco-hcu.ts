@@ -19,8 +19,8 @@
  * operator's own SSH setup, and `ssh` gets only the allowlisted environment names (#750,
  * `src/pilot/hcu-ssh-env.ts`), exactly as the pre-agent probe's `ssh` does.
  *
- * #743: it writes one fixed-name session record, codes only, in its working directory (the
- * trial directory): `idle` at start, `unconfirmed` before it opens its HCU session and before
+ * #743: it writes one fixed-name session record, codes only, in the trial directory (the
+ * directory of `--state-file`, #833; not its working directory): `idle` at start, `unconfirmed` before it opens its HCU session and before
  * each action, `held` after a screenshot succeeds on that same session (it takes one after
  * every action, before replying), and `lost` the moment HCU is lost mid-trial, including the
  * moment its own session ends (`src/pilot/hcu-actuator-record.ts`). The harness reads it after
@@ -70,10 +70,13 @@ if (!isHcuAttachCommand(hcuCommand)) {
   process.exit(2);
 }
 
-// #743: the one session record in the working directory (the trial directory Claude Code was
-// started in), so the harness learns of a mid-trial HCU loss. Created at start; a record that
-// is already there means this actuator is a restart within the trial, which is itself a loss.
-const record = startActuatorRecord(process.cwd());
+// #743: the one session record in the trial directory, so the harness learns of a mid-trial HCU
+// loss. Created at start; a record that is already there means this actuator is a restart
+// within the trial, which is itself a loss. #833 hardening: its directory is the directory of
+// `--state-file` (the path the launch audit pins to the trial directory), like the other two
+// records, never the working directory, so a wrong working directory cannot misplace it.
+const trialDir = dirname(stateFile);
+const record = startActuatorRecord(trialDir);
 // #743 round 2, B2: an actuator that dies after this point records `lost` (cause `crash`)
 // before it exits, so the record never says `serving` for a dead actuator.
 latchCrashAsLost(process, record);
@@ -81,12 +84,13 @@ latchCrashAsLost(process, record);
 // every change. The first write happens before the server answers anything and creates the file
 // exclusively; if it fails (an existing record included, round-2 N3), the actuator does not start.
 // (Sync with #767: named `stateRecord` beside #743's session `record`; created after the crash
-// latch, so a second actuator for the trial is already recorded `lost` when this refuses it.)
+// latch, so a second actuator for the trial is already recorded `lost` when this refuses it;
+// #833 D2: with its first cause, `restart`, which the crash latch does not overwrite.)
 const stateRecord = stateFileRecorder(stateFile);
 // #756: every sent action's tool and outcome code goes to the trial's action record, in the
 // trial directory beside the state file (whose path the launch audit pins to the directory of
 // the plan's mcp.json); the plumbing check reads it. No path comes from the agent.
-const onActionSent = actionRecorder(join(dirname(stateFile), HCU_ACTION_LOG_FILE));
+const onActionSent = actionRecorder(join(trialDir, HCU_ACTION_LOG_FILE));
 
 let session: HcuSession | null = null;
 const actuator = createActuator(

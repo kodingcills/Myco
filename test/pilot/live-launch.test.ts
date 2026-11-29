@@ -11,7 +11,7 @@ import { type ChildProcess, type SpawnOptions, spawnSync } from "node:child_proc
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { CuaOutcome } from "../../src/baseline/c1.ts";
@@ -2412,7 +2412,8 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
 
   /**
    * A fake `claude` whose agent drives the REAL actuator, wired as `scripts/myco-hcu.ts` wires
-   * it: the session record created in the working directory at start, `onLoss` writing `lost`.
+   * it: the session record created beside the plan's --state-file at start (#833), `onLoss`
+   * writing `lost`.
    * The agent's tool replies are kept, to check they stay codes only.
    */
   function actuatorClaude(script: (n: number) => AgentScript) {
@@ -2434,7 +2435,8 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
         // (a missing state record is #769's own fail-closed path, tested in claude-transport).
         if (s.actuator === false) fakeActuatorState(args);
         if (s.actuator !== false) {
-          const record = startActuatorRecord(String(options.cwd));
+          // #833 hardening: as the CLI does, beside the plan's --state-file.
+          const record = startActuatorRecord(dirname(actuatorStatePath(args)));
           const actuator = createActuator(s.connect, ACTION_BUDGET, {
             // #769: the plan's --state-file, written by the real recorder, as the CLI does.
             record: stateFileRecorder(actuatorStatePath(args)),
