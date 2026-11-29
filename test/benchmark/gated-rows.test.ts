@@ -26,6 +26,7 @@ import {
   gatedArmRow,
   gateEntryFor,
   registerTask,
+  STEP_BUDGET_CAUSE,
 } from "../../src/benchmark/gated-rows.ts";
 import { grade } from "../../src/benchmark/grade/grade.ts";
 import { type BenchmarkGradeRow, gradeRow } from "../../src/benchmark/grade/row.ts";
@@ -221,6 +222,26 @@ describe("gatedArmRow", () => {
   });
   it("refuses a verified trial with no captured document", () => {
     expect(() => row({ persisted: null })).toThrow(/record says none was captured/);
+  });
+  it("#742 round 2, B1: a spent step budget records no claim; a record that still carries one is refused", () => {
+    const r = row({ agentClaim: "no-claim", stepBudgetSpent: true });
+    expect(r).toMatchObject({
+      claim: "no-claim",
+      accepted: false,
+      cause: { kind: "agent", detail: STEP_BUDGET_CAUSE },
+    });
+    // The gate's own verdict is untouched.
+    expect(r.gate).toMatchObject({ called: true, verdict: "verified" });
+    expect(validateSchema(r, benchmarkArmRowSchema)).toEqual([]);
+    for (const agentClaim of ["done", "not-done"] as const)
+      expect(() => row({ agentClaim, stepBudgetSpent: true }), agentClaim).toThrow(
+        /step budget was spent, so no answer counts/,
+      );
+    // Without the flag the row is as before.
+    expect(row({ agentClaim: "no-claim" }).cause).toEqual({
+      kind: "agent",
+      detail: "agent made no claim",
+    });
   });
   it("keeps the corrections A/B marker on every row it writes, so an A/B row is never R1 evidence (#547 R2-D4)", () => {
     const experiment = {
