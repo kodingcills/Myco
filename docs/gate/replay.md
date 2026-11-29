@@ -149,8 +149,11 @@ nothing.
 Every frame of a mock run carries a diagonal `MOCK` and the band `MOCK · NOT EVIDENCE`, both
 on the live page and in every frame the demo renders. It is machine-marked as well: `mock:
 true` in `/timeline`, `X-Myco-Mock: 1` on every frame response, and the run is absent from the
-state's `realRuns`. Mock is decided by where a run came from (`src/watch/run-trust.ts`), never
-by a flag. Only a verified real-run record removes the watermark. Records are registered by
+state's `realRuns`. On the page the watermark comes off only when both marks say real: the
+state names the run in `realRuns`, and that run's own `/timeline` has arrived saying `mock:
+false`. Until then (the timeline still on its way, aborted, a non-2xx answer, or just after a
+run switch) it stays on, whatever the state says. Mock is decided by where a run came from
+(`src/watch/run-trust.ts`), never by a flag. Only a verified real-run record removes the watermark. Records are registered by
 the module that issues them, and nothing in this stack issues one yet: it will be the
 sealed-capture opener (build PR B6, receipt-bound). Until then every run is mock, and a
 hand-built record of the same shape is refused.
