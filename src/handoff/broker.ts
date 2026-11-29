@@ -355,7 +355,14 @@ export class HandoffBroker {
   private recordSnapshots(handoffId: string, pre: string | null | undefined): void {
     if (this.opts.snapshotter === undefined) return;
     const post = this.capture();
-    this.snapshots.push({ handoffId, preSha256: pre ?? null, postSha256: post });
+    // Bound to this broker's own trial, never to anything the agent supplied.
+    this.snapshots.push({
+      runId: this.runId,
+      taskId: this.taskId,
+      handoffId,
+      preSha256: pre ?? null,
+      postSha256: post,
+    });
   }
 
   /** Whether the attempt was ended by a handoff timeout. */
@@ -399,7 +406,13 @@ export class HandoffBroker {
   }
 
   private diag(message: string): void {
-    this.opts.onDiagnostic?.(message);
+    // Operator-side only: a sink that throws must never reach the agent's `request` or a
+    // resolution path, so its failure is swallowed.
+    try {
+      this.opts.onDiagnostic?.(message);
+    } catch {
+      // Nowhere left to report it.
+    }
   }
 
   private emit(event: HandoffEvent): void {

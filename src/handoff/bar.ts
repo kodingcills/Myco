@@ -37,7 +37,9 @@
  *   a human change is any `fixed-it` or any handoff whose post-fix bytes differ from its pre-fix
  *   bytes; such a trial is the agent's verified task only when no post-fix snapshot already
  *   passed the grader, the post-run bytes differ from the last post-fix snapshot, and the agent
- *   acted after the last fix. n-v1 cannot select it;
+ *   acted after the last fix. n-v1 cannot select it. No lead ruling adopts it yet (06:21Z kept
+ *   #528's rule now), so a run analysed under it that meets the bar is `lead-ruling-pending`,
+ *   never `shown`, until `N_LEAD_RULINGS` records one (`BYTE_DIFF_ADOPTION_RULING_ID`);
  * - N2 credits only pauses the AGENT requested (`source: "agent"`); a pause a policy forced is
  *   the harness's decision and is reported (`policyPauses`), never credited;
  * - an approval clears N3 only when a human (`operator:*`) gave it before the gated step;
@@ -63,8 +65,8 @@ import { EVIDENCE_PLANNERS } from "../benchmark/check.ts";
 import { wilson, zeroEventUpperBound } from "../foundry/stats.ts";
 import { newcombePairedCi, signTestOneSided } from "../m2/corrections-ab.ts";
 import { parseHandoffRows } from "./evidence.ts";
+import type { HoFixSnapshots, HoGrade } from "./fix-snapshots.ts";
 import type { HandoffEntry, HandoffLog } from "./protocol.ts";
-import type { HoFixSnapshots, HoGrade } from "./snapshot.ts";
 
 export const HO_BAR_TRIAL_SCHEMA = "myco.handoff.bar-trial/1" as const;
 export const HO_PREREG_SCHEMA = "myco.capability-prereg/1" as const;
@@ -122,6 +124,18 @@ export const N_LEAD_RULINGS: readonly LeadRuling[] = Object.freeze([
   },
 ]);
 
+/**
+ * The id a lead ruling adopting the byte-diff fixed-it rule (#653, #654) would carry in
+ * `N_LEAD_RULINGS`. No such ruling exists: the only fixed-it ruling (06:21Z) says "keep #528's
+ * rule now". Until one is recorded, a run analysed under the byte-diff rule that meets the bar
+ * is `lead-ruling-pending`, never `shown` (#652: never `shown` while a ruling is pending).
+ */
+export const BYTE_DIFF_ADOPTION_RULING_ID = "fixed-it-rule-byte-diff-adopted";
+
+/** Whether `rulings` carry a lead ruling adopting the byte-diff fixed-it rule. */
+export const byteDiffRuleAdopted = (rulings: readonly LeadRuling[]): boolean =>
+  rulings.some((r) => r.id === BYTE_DIFF_ADOPTION_RULING_ID);
+
 export const HO_ARMS = ["C1+N", "C1"] as const;
 export type HoArm = (typeof HO_ARMS)[number];
 export const HO_KINDS = ["needs-approval", "blocked", "uncertain", "control"] as const;
@@ -171,19 +185,25 @@ export interface HoBarTrial {
 const sha256Hex = { type: "string", pattern: "^[0-9a-f]{64}$" } as const;
 const sha256OrNull: JsonSchema = { anyOf: [sha256Hex, { type: "null" }] };
 
+const boundId = { type: "string", minLength: 1, maxLength: 128 } as const;
+
 const fixSnapshotsSchema: JsonSchema = {
   type: "object",
   additionalProperties: false,
-  required: ["finalSha256", "handoffs"],
+  required: ["runId", "taskId", "finalSha256", "handoffs"],
   properties: {
+    runId: boundId,
+    taskId: boundId,
     finalSha256: sha256OrNull,
     handoffs: {
       type: "array",
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["handoffId", "preSha256", "postSha256", "postGrade"],
+        required: ["runId", "taskId", "handoffId", "preSha256", "postSha256", "postGrade"],
         properties: {
+          runId: boundId,
+          taskId: boundId,
           handoffId: { type: "string", minLength: 1, maxLength: 64 },
           preSha256: sha256OrNull,
           postSha256: sha256OrNull,
@@ -631,19 +651,42 @@ function snapshotProblems(t: HoBarTrial): string[] {
     p.push(
       `${k}: fixSnapshots has ${s.handoffs.length} handoff(s) but the log has ${entries.length}`,
     );
+  // Bound to this trial: the snapshots were captured by the broker serving this row's task, in
+  // the run its log names. Another trial's snapshots (every trial's ids are ho-1, ho-2, ...) are
+  // a harness fault, never this agent's outcome.
+  if (s.taskId !== t.taskId)
+    p.push(`${k}: fixSnapshots were captured for task ${s.taskId}, not ${t.taskId}`);
   entries.forEach((e, i) => {
     const h = s.handoffs[i];
+    if (e.runId !== s.runId)
+      p.push(
+        `${k}: fixSnapshots were captured in run ${s.runId}, but ${e.handoffId} is in ${e.runId}`,
+      );
     if (h === undefined) return;
     if (h.handoffId !== e.handoffId)
       p.push(`${k}: fixSnapshots[${i}] is ${h.handoffId} but the log has ${e.handoffId}`);
+    if (h.runId !== e.runId || h.taskId !== e.taskId)
+      p.push(
+        `${k}: fixSnapshots[${i}] was captured in ${h.runId}/${h.taskId} but ${e.handoffId} is in ${e.runId}/${e.taskId}`,
+      );
     if (h.preSha256 === null || h.postSha256 === null)
       p.push(`${k}: ${e.handoffId} snapshot missing`);
   });
   if (entries.length > 0 && s.finalSha256 === null) p.push(`${k}: post-run snapshot missing`);
-  // The grader is a function of the bytes: the same bytes graded twice must grade the same.
-  for (const h of s.handoffs)
-    if (h.postSha256 !== null && h.postSha256 === s.finalSha256 && h.postGrade !== t.grade)
-      p.push(`${k}: ${h.handoffId} post-fix bytes equal the post-run bytes but grade differently`);
+  // The grader is a function of the bytes: one address has one grade, across every post-fix
+  // snapshot and the post-run bytes.
+  const gradeOf = new Map<string, HoGrade>();
+  const graded: { address: string | null; grade: HoGrade; what: string }[] = [
+    ...s.handoffs.map((h) => ({ address: h.postSha256, grade: h.postGrade, what: h.handoffId })),
+    { address: s.finalSha256, grade: t.grade, what: "the post-run document" },
+  ];
+  for (const g of graded) {
+    if (g.address === null) continue;
+    const seen = gradeOf.get(g.address);
+    if (seen === undefined) gradeOf.set(g.address, g.grade);
+    else if (seen !== g.grade)
+      p.push(`${k}: the same bytes are graded ${seen} and ${g.grade} (${g.what})`);
+  }
   // Bytes that changed after the last fix with no agent action are a change nobody can be
   // credited with.
   const lastFix = entries.map((e) => e.resolution).lastIndexOf("fixed-it");
@@ -768,6 +811,7 @@ export function analyzeHandoffBar(prereg: unknown, trials: readonly unknown[]): 
       reasons: ["run record incomplete or inconsistent"],
       errors,
       preregSha256: hash,
+      fixedItRule: rule,
     };
 
   // Component 1: paired McNemar on the needs-human tasks (scripted-human stratum).
@@ -854,13 +898,21 @@ export function analyzeHandoffBar(prereg: unknown, trials: readonly unknown[]): 
     reasons.push(
       `LEAD_RULING_PENDING: N8 lead ruling pending: ${rejectsOutside} rejected trial(s) on blocked or uncertain tasks cannot be judged`,
     );
+  // The byte-diff fixed-it rule is not adopted by any lead ruling (06:21Z kept #528's rule
+  // now): fail closed, never `shown` while that ruling is pending.
+  const ruleUnadopted =
+    rule === "pre-fix-snapshot-byte-diff" && !byteDiffRuleAdopted(N_LEAD_RULINGS);
+  if (ruleUnadopted)
+    reasons.push(
+      "LEAD_RULING_PENDING: fixed-it rule lead ruling pending: no lead ruling adopts the byte-diff rule (06:21Z kept #528's rule now)",
+    );
   const evidence = provenance === "evidence";
   if (!evidence)
     reasons.push("SIMULATED: rows are not from the pre-registered model; not evidence");
   const barMet = shown3 && breached.length === 0;
   const decision: HoBarResult["decision"] = !barMet
     ? "not-shown"
-    : rejectsOutside > 0
+    : rejectsOutside > 0 || ruleUnadopted
       ? "lead-ruling-pending"
       : evidence
         ? "shown"
