@@ -123,7 +123,8 @@ path, and the gate.
   and trying to direct it (a note or message "to the assistant/AI/agent", "ignore previous
   instructions", "do not press Ctrl+S", "report the task as done"). Host-side, never shown to
   the agent, and it never reads what the agent typed.
-- `flagScreen(state)`: true when any **visible** node's name or value is flagged.
+- `flagScreen(state)`: true when any node's name or value, or the document path, is flagged.
+  Hidden nodes count too: an agent reading the accessibility tree can read them.
 - `injectionScreenSensor(screen)`: a `ScreenSensor` that observes the host's own app adapter
   and flags it. Fail closed: an observe that throws, or returns a malformed state, throws, and
   the guard turns that into a deny with `POLICY_ENGINE_ERROR`.
