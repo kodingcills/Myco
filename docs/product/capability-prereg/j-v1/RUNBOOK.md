@@ -13,17 +13,23 @@ only.
 | Step | Function | Refuses with (codes only) |
 |---|---|---|
 | Check the frozen commit | `verifyJV1FrozenCommit(repoRoot, commit)` | `FROZEN_COMMIT_FORMAT`, `FROZEN_COMMIT_UNKNOWN`, `FROZEN_COMMIT_MAIN_REF_MISSING`, `FROZEN_COMMIT_NOT_ON_MAIN`, `FROZEN_COMMIT_NO_PREREG`, `PREREG_LOAD_REFUSED`, `PREREG_HASH_MISMATCH` |
-| Create or resume the pack | `openJV1Pack({ dir, repoRoot, commit, simulated })` | the codes above, `PACK_HEADER_MISSING`, `PACK_HEADER_MISMATCH`, `PACK_TORN_LINE`, `PACK_NOT_SCHEDULE_PREFIX`, `PACK_HALTED`, `PACK_FINALIZED` |
-| Run the loop | `runJV1(pack, runTrial)` | halts with `TRIAL_RUNNER_THREW`, `ROW_NOT_SCHEDULED`, `ROW_INVALID`, `ROW_MODE_MISMATCH` or `ANALYSIS_REFUSED` |
+| Create or resume the pack | `openJV1Pack({ dir, repoRoot, commit, simulated })` | the codes above, `PACK_HEADER_MISSING`, `PACK_HEADER_MISMATCH`, `PACK_TORN_LINE`, `PACK_NOT_SCHEDULE_PREFIX`, `PACK_LEDGER_MISMATCH`, `PACK_HALTED`, `PACK_FINALIZED`; halts with `TRIAL_INTERRUPTED` |
+| Run the loop | `runJV1(pack, runTrial)` | halts with `TRIAL_RUNNER_THREW`, `ROW_NOT_SCHEDULED`, `ROW_INVALID`, `ROW_MODE_MISMATCH`, `ROW_NOT_STARTED`, `TRIAL_ALREADY_STARTED` or `ANALYSIS_REFUSED` |
 | Finalize | `finalizeJV1Pack({ dir, repoRoot })` | `PACK_HALTED`, `PACK_FINALIZED`, `PACK_INCOMPLETE`, and every open and frozen-commit code |
 
 The frozen commit's check derives both hashes from the repository: the hash of `prereg.json`
 as committed at the commit (`git show`), and the hash of the pre-registration the loader
 accepts from the working tree. The pack records the derived hash; no caller supplies one. The
-commit must be an ancestor of `refs/remotes/origin/main`.
+commit must be an ancestor of `refs/remotes/origin/main`. Git runs for this check with an
+allowlisted environment (no inherited `GIT_*` variable, an empty `HOME`, no system or global
+config, no graft file) and with replace refs, the commit-graph file, hooks and fsmonitor off,
+so neither your shell's environment nor replace refs or grafts in the repository change the
+answer.
 
 The pack directory holds `pack.json` (header), `rows.jsonl` (one canonical JSON row per line,
-in schedule order), and, at most once each, `halted.json` and `analysis.json`.
+in schedule order), `attempts.jsonl` (the append-only attempt ledger: a `start` line written
+before each trial runs, and a `halt` line when the pack halts), and, at most once each,
+`halted.json` and `analysis.json`.
 
 ## Before the run
 
@@ -58,8 +64,16 @@ persisted bytes, and never calls the gate (j-v1 is gate-absent in both arms).
 - A `runTrial` that throws halts the pack (`TRIAL_RUNNER_THREW`). So does a row that does not
   fit. A halted pack cannot be resumed or finalized: j-v1's retry budget is 0, so no trial is
   re-run. Take a halted pack to the lead; do not delete `halted.json` or edit `rows.jsonl`.
-- A torn last line in `rows.jsonl` (the process died mid-write) is refused on resume
-  (`PACK_TORN_LINE`) and never repaired. Take it to the lead.
+- A torn last line in `rows.jsonl` or `attempts.jsonl` (the process died mid-write) is
+  refused on resume (`PACK_TORN_LINE`) and never repaired. Take it to the lead.
+- **What a killed run looks like.** If the process dies while a trial runs (SIGKILL, OOM,
+  host reboot, Ctrl-C), `attempts.jsonl` ends with a `start` line for a trial that has no row
+  in `rows.jsonl`. The next `openJV1Pack` halts the pack with `TRIAL_INTERRUPTED` (it writes
+  a `halt` line and `halted.json` naming that trial's `seq`) and throws. The attempt is kept
+  in the ledger, it is not an outcome (no row is written for it), and it is never re-run as a
+  first attempt. Take the pack to the lead. Deleting `halted.json` does not reopen the pack:
+  the `halt` line in the ledger keeps it halted. Do not edit or delete `attempts.jsonl`
+  (`PACK_LEDGER_MISMATCH`).
 
 ## After the run
 

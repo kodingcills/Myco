@@ -27,12 +27,16 @@ import {
 import { J_V1_ANALYSIS_PATH, J_V1_PREREG_PATH } from "../../src/actions/j-v1-harness.ts";
 import {
   ANALYSIS_FILE,
+  ATTEMPTS_FILE,
   finalizeJV1Pack,
   HALT_FILE,
+  J_V1_GIT_INHERITED_ENV,
+  J_V1_GIT_OPTIONS,
   J_V1_MAIN_REF,
   J_V1_PACK_SCHEMA,
   type JV1Pack,
   JV1PackError,
+  jV1GitEnv,
   jV1PreregHashInCommit,
   openJV1Pack,
   PACK_FILE,
@@ -347,7 +351,7 @@ describe("openJV1Pack", () => {
   it("refuses to resume a pack whose stored row the frozen validator rejects", () => {
     const pack = open();
     put(pack, simRow(SCHEDULE[0] as JScheduledTrial));
-    const bad ={ ...simRow(SCHEDULE[0] as JScheduledTrial), steps: 31 };
+    const bad = { ...simRow(SCHEDULE[0] as JScheduledTrial), steps: 31 };
     writeFileSync(join(dir, ROWS_FILE), `${canonicalJson(bad)}\n`);
     expect(code(() => open())).toBe("PACK_NOT_SCHEDULE_PREFIX");
   });
@@ -355,7 +359,7 @@ describe("openJV1Pack", () => {
   it("refuses a torn last line and leaves the bytes as they are", () => {
     const pack = open();
     put(pack, simRow(SCHEDULE[0] as JScheduledTrial));
-    const torn =`${readFileSync(join(dir, ROWS_FILE), "utf8")}{"arm":"hcu`;
+    const torn = `${readFileSync(join(dir, ROWS_FILE), "utf8")}{"arm":"hcu`;
     writeFileSync(join(dir, ROWS_FILE), torn);
     expect(code(() => open())).toBe("PACK_TORN_LINE");
     expect(readFileSync(join(dir, ROWS_FILE), "utf8")).toBe(torn);
@@ -543,5 +547,423 @@ describe("finalizeJV1Pack", () => {
     );
     expect(code(() => finalizeJV1Pack({ dir, repoRoot: repo.root }))).toBe("PREREG_HASH_MISMATCH");
     expect(existsSync(join(dir, ANALYSIS_FILE))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// Round 2 (#789 round 1 verdict): B1 claimed checks, B2 git redirection, B3 attempt ledger.
+// ---------------------------------------------------------------------------------------
+
+/** Set `vars` in process.env for the duration of `fn`, then restore. Values are never printed. */
+function withEnv<T>(vars: Record<string, string>, fn: () => T): T {
+  const saved = new Map<string, string | undefined>();
+  for (const [k, v] of Object.entries(vars)) {
+    saved.set(k, process.env[k]);
+    process.env[k] = v;
+  }
+  try {
+    return fn();
+  } finally {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+/** Plain git with `extra` added to the environment: shows a route is real before it is defeated. */
+function rawGit(root: string, extra: Record<string, string>, ...args: string[]) {
+  return spawnSync("git", args, { cwd: root, encoding: "utf8", env: { ...gitEnv(), ...extra } });
+}
+
+const lines = (file: string) => readFileSync(join(dir, file), "utf8").split("\n").slice(0, -1);
+const startLine = (t: JScheduledTrial) =>
+  canonicalJson({
+    schema: "myco.capability.j-v1.attempt/1",
+    kind: "start",
+    seq: t.seq,
+    taskId: t.taskId,
+    arm: t.arm,
+  });
+
+describe("B1: the claimed checks are held by tests", () => {
+  it("the main ref is origin/main: a freeze only on the local main branch is refused", () => {
+    expect(J_V1_MAIN_REF).toBe("refs/remotes/origin/main");
+    // Local `main` is at the frozen commit; origin/main is behind it.
+    git(repo.root, "update-ref", "refs/remotes/origin/main", repo.oldPrereg);
+    expect(git(repo.root, "rev-parse", "refs/heads/main")).toBe(repo.frozen);
+    expect(verifyJV1FrozenCommit(repo.root, repo.frozen)).toEqual({
+      ok: false,
+      code: "FROZEN_COMMIT_NOT_ON_MAIN",
+    });
+  });
+
+  it("the id of an annotated tag pointing at the frozen commit is refused", () => {
+    git(repo.root, "tag", "-a", "-m", "tag", "freeze-tag", repo.frozen);
+    const tagObject = git(repo.root, "rev-parse", "refs/tags/freeze-tag");
+    expect(tagObject).not.toBe(repo.frozen);
+    expect(git(repo.root, "cat-file", "-t", tagObject)).toBe("tag");
+    expect(verifyJV1FrozenCommit(repo.root, tagObject)).toEqual({
+      ok: false,
+      code: "FROZEN_COMMIT_UNKNOWN",
+    });
+  });
+
+  it("resume refuses a pack whose rows.jsonl was deleted (it does not restart at seq 0)", () => {
+    const pack = open();
+    for (const t of SCHEDULE.slice(0, 2)) put(pack, simRow(t));
+    rmSync(join(dir, ROWS_FILE));
+    expect(code(() => open())).toBe("PACK_NOT_SCHEDULE_PREFIX");
+  });
+
+  it("resume refuses a pack with more rows than the schedule (361), by code", () => {
+    open();
+    const all = SCHEDULE.map((t) => canonicalJson(simRow(t)));
+    writeFileSync(join(dir, ROWS_FILE), `${[...all, all[359]].join("\n")}\n`);
+    expect(code(() => open())).toBe("PACK_NOT_SCHEDULE_PREFIX");
+  });
+});
+
+describe("B2: neither the environment nor repository state can redirect the frozen-commit check", () => {
+  it("git gets only the allowlisted variables plus the fixed settings (names checked)", () => {
+    const home = join(base, "empty-home");
+    const env = withEnv(
+      {
+        GIT_DIR: "/elsewhere/.git",
+        GIT_WORK_TREE: "/elsewhere",
+        GIT_COMMON_DIR: "/elsewhere/.git",
+        GIT_OBJECT_DIRECTORY: "/elsewhere/objects",
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: "/elsewhere/objects",
+        GIT_INDEX_FILE: "/elsewhere/index",
+        GIT_NAMESPACE: "x",
+        GIT_GRAFT_FILE: "/elsewhere/grafts",
+        GIT_SHALLOW_FILE: "/elsewhere/shallow",
+        GIT_REPLACE_REF_BASE: "refs/alt/",
+        GIT_CONFIG: "/elsewhere/config",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.useReplaceRefs",
+        GIT_CONFIG_VALUE_0: "true",
+        GIT_CONFIG_PARAMETERS: "'core.usereplacerefs'='true'",
+        GIT_CONFIG_SYSTEM: "/elsewhere/system",
+        GIT_EXEC_PATH: "/elsewhere/libexec",
+        XDG_CONFIG_HOME: "/elsewhere/xdg",
+        HOME: "/elsewhere/home",
+      },
+      () => jV1GitEnv(home),
+    );
+    expect(J_V1_GIT_INHERITED_ENV).toEqual(["PATH", "Path", "SystemRoot"]);
+    const inherited = J_V1_GIT_INHERITED_ENV.filter((k) => process.env[k] !== undefined);
+    expect(Object.keys(env).sort()).toEqual(
+      [
+        ...inherited,
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_GRAFT_FILE",
+        "GIT_TERMINAL_PROMPT",
+        "LC_ALL",
+      ].sort(),
+    );
+    for (const k of inherited) expect(env[k] === process.env[k]).toBe(true);
+    expect(env.HOME).toBe(home);
+    expect(env.XDG_CONFIG_HOME).toBe(home);
+    expect(env.GIT_CONFIG_NOSYSTEM).toBe("1");
+    expect(env.GIT_CONFIG_GLOBAL).toBe("/dev/null");
+    expect(env.GIT_NO_REPLACE_OBJECTS).toBe("1");
+    expect(env.GIT_GRAFT_FILE).toBe(join(home, "no-grafts"));
+    expect(env.GIT_TERMINAL_PROMPT).toBe("0");
+    expect(env.LC_ALL).toBe("C");
+    expect(J_V1_GIT_OPTIONS).toEqual([
+      "--no-replace-objects",
+      "-c",
+      "core.useReplaceRefs=false",
+      "-c",
+      "core.commitGraph=false",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "core.fsmonitor=false",
+    ]);
+  });
+
+  it("GIT_GRAFT_FILE grafting a side commit under main does not make it an ancestor", () => {
+    const grafts = join(base, "grafts");
+    writeFileSync(grafts, `${repo.frozen} ${repo.offMain}\n`);
+    const route = rawGit(
+      repo.root,
+      { GIT_GRAFT_FILE: grafts },
+      "merge-base",
+      "--is-ancestor",
+      repo.offMain,
+      J_V1_MAIN_REF,
+    );
+    expect(route.status).toBe(0);
+    withEnv({ GIT_GRAFT_FILE: grafts }, () =>
+      expect(verifyJV1FrozenCommit(repo.root, repo.offMain)).toEqual({
+        ok: false,
+        code: "FROZEN_COMMIT_NOT_ON_MAIN",
+      }),
+    );
+  });
+
+  it("a graft file in the repository (info/grafts) does not make a side commit an ancestor", () => {
+    writeFileSync(join(repo.root, ".git", "info", "grafts"), `${repo.frozen} ${repo.offMain}\n`);
+    const route = rawGit(repo.root, {}, "merge-base", "--is-ancestor", repo.offMain, J_V1_MAIN_REF);
+    expect(route.status).toBe(0);
+    expect(verifyJV1FrozenCommit(repo.root, repo.offMain)).toEqual({
+      ok: false,
+      code: "FROZEN_COMMIT_NOT_ON_MAIN",
+    });
+  });
+
+  it("a replace ref does not lend a pre-registration-less commit the frozen prereg.json", () => {
+    git(repo.root, "replace", repo.beforePrereg, repo.frozen);
+    const route = rawGit(
+      repo.root,
+      {},
+      "cat-file",
+      "blob",
+      `${repo.beforePrereg}:${J_V1_PREREG_PATH}`,
+    );
+    expect(route.status).toBe(0);
+    expect(verifyJV1FrozenCommit(repo.root, repo.beforePrereg)).toEqual({
+      ok: false,
+      code: "FROZEN_COMMIT_NO_PREREG",
+    });
+    // Not even with the repository's config asking for replace refs.
+    git(repo.root, "config", "core.useReplaceRefs", "true");
+    expect(verifyJV1FrozenCommit(repo.root, repo.beforePrereg).ok).toBe(false);
+  });
+
+  it("GIT_REPLACE_REF_BASE pointing at a planted replacement namespace is ignored", () => {
+    git(repo.root, "update-ref", `refs/alt/${repo.beforePrereg}`, repo.frozen);
+    const extra = { GIT_REPLACE_REF_BASE: "refs/alt/" };
+    const route = rawGit(
+      repo.root,
+      extra,
+      "cat-file",
+      "blob",
+      `${repo.beforePrereg}:${J_V1_PREREG_PATH}`,
+    );
+    expect(route.status).toBe(0);
+    withEnv(extra, () =>
+      expect(verifyJV1FrozenCommit(repo.root, repo.beforePrereg)).toEqual({
+        ok: false,
+        code: "FROZEN_COMMIT_NO_PREREG",
+      }),
+    );
+  });
+
+  it("global and environment config cannot re-enable a replace ref", () => {
+    git(repo.root, "replace", repo.beforePrereg, repo.frozen);
+    const home = join(base, "home");
+    mkdirSync(home);
+    writeFileSync(join(home, ".gitconfig"), "[core]\n\tuseReplaceRefs = true\n");
+    const cfg = join(base, "global.gitconfig");
+    writeFileSync(cfg, "[core]\n\tuseReplaceRefs = true\n");
+    for (const extra of [
+      { HOME: home },
+      { XDG_CONFIG_HOME: home },
+      { GIT_CONFIG_GLOBAL: cfg },
+      { GIT_CONFIG_SYSTEM: cfg },
+      {
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.useReplaceRefs",
+        GIT_CONFIG_VALUE_0: "true",
+      },
+      { GIT_CONFIG_PARAMETERS: "'core.usereplacerefs'='true'" },
+    ])
+      withEnv(extra, () =>
+        expect(verifyJV1FrozenCommit(repo.root, repo.beforePrereg)).toEqual({
+          ok: false,
+          code: "FROZEN_COMMIT_NO_PREREG",
+        }),
+      );
+  });
+
+  it("repository-location variables pointing at another repository are ignored", () => {
+    const other = join(base, "other");
+    mkdirSync(other);
+    git(other, "init", "-q", "-b", "main");
+    withEnv(
+      {
+        GIT_DIR: join(other, ".git"),
+        GIT_WORK_TREE: other,
+        GIT_COMMON_DIR: join(other, ".git"),
+        GIT_OBJECT_DIRECTORY: join(other, ".git", "objects"),
+        GIT_NAMESPACE: "elsewhere",
+      },
+      () => expect(verifyJV1FrozenCommit(repo.root, repo.frozen).ok).toBe(true),
+    );
+  });
+});
+
+describe("B3: the attempt ledger records each trial's start before it runs", () => {
+  it("creates an empty attempts.jsonl, and runJV1 writes the start line before calling the runner", async () => {
+    const pack = open();
+    expect(readFileSync(join(dir, ATTEMPTS_FILE), "utf8")).toBe("");
+    let checked = 0;
+    const outcome = await runJV1(pack, (t) => {
+      const ledger = lines(ATTEMPTS_FILE);
+      expect(ledger).toHaveLength(t.seq + 1);
+      expect(ledger[t.seq]).toBe(startLine(t));
+      checked += 1;
+      return simRow(t);
+    });
+    expect(outcome).toEqual({ status: "complete", rows: 360 });
+    expect(checked).toBe(360);
+    expect(lines(ATTEMPTS_FILE)).toEqual(SCHEDULE.map(startLine));
+    expect(code(() => pack.begin())).toBe("PACK_COMPLETE");
+  });
+
+  it("a process that dies mid-trial: the next open halts TRIAL_INTERRUPTED; the trial is never re-run", async () => {
+    const pack = open();
+    const calls: number[] = [];
+    let reached!: () => void;
+    const atTrial2 = new Promise<void>((r) => {
+      reached = r;
+    });
+    // Trial 2 never returns: the process is "killed" while it runs.
+    void runJV1(pack, (t) => {
+      calls.push(t.seq);
+      if (t.seq === 2) {
+        reached();
+        return new Promise(() => {});
+      }
+      return simRow(t);
+    });
+    await atTrial2;
+    expect(lines(ROWS_FILE)).toHaveLength(2);
+    expect(existsSync(join(dir, HALT_FILE))).toBe(false);
+
+    // Resume in a "new process".
+    expect(code(() => open())).toBe("TRIAL_INTERRUPTED");
+    expect(JSON.parse(readFileSync(join(dir, HALT_FILE), "utf8"))).toEqual({
+      schema: "myco.capability.j-v1.halt/1",
+      code: "TRIAL_INTERRUPTED",
+      seq: 2,
+    });
+    // The attempt is kept, and is not an outcome: no row for it.
+    expect(lines(ATTEMPTS_FILE)).toEqual([
+      ...SCHEDULE.slice(0, 3).map(startLine),
+      canonicalJson({
+        schema: "myco.capability.j-v1.attempt/1",
+        kind: "halt",
+        seq: 2,
+        code: "TRIAL_INTERRUPTED",
+      }),
+    ]);
+    expect(lines(ROWS_FILE)).toHaveLength(2);
+    expect(code(() => open())).toBe("PACK_HALTED");
+    expect(code(() => finalizeJV1Pack({ dir, repoRoot: repo.root }))).toBe("PACK_HALTED");
+    expect(calls).toEqual([0, 1, 2]);
+  });
+
+  it("begin, then death before the row: same refusal (the start alone is enough)", () => {
+    const pack = open();
+    put(pack, simRow(SCHEDULE[0] as JScheduledTrial));
+    pack.begin();
+    expect(code(() => open())).toBe("TRIAL_INTERRUPTED");
+    expect(JSON.parse(readFileSync(join(dir, HALT_FILE), "utf8")).seq).toBe(1);
+  });
+
+  it("a deleted halted.json does not reopen a halted pack (the ledger keeps the halt)", async () => {
+    const pack = open();
+    await runJV1(pack, (t) => (t.seq === 1 ? simRow(t, { steps: 31 }) : simRow(t)));
+    expect(existsSync(join(dir, HALT_FILE))).toBe(true);
+    rmSync(join(dir, HALT_FILE));
+    expect(code(() => open())).toBe("PACK_HALTED");
+    expect(code(() => finalizeJV1Pack({ dir, repoRoot: repo.root }))).toBe("PACK_HALTED");
+  });
+
+  it("a deleted halted.json after an interrupted trial does not reopen it either", () => {
+    const pack = open();
+    pack.begin();
+    expect(code(() => open())).toBe("TRIAL_INTERRUPTED");
+    rmSync(join(dir, HALT_FILE));
+    expect(code(() => open())).toBe("PACK_HALTED");
+  });
+
+  it("a ledger deleted while the first trial runs (no rows yet) is refused, not read as empty", () => {
+    const pack = open();
+    pack.begin();
+    rmSync(join(dir, ATTEMPTS_FILE));
+    expect(code(() => open())).toBe("PACK_LEDGER_MISMATCH");
+    expect(existsSync(join(dir, ATTEMPTS_FILE))).toBe(false);
+  });
+
+  const ledgerTamper: [string, (ledger: string[]) => string, string][] = [
+    ["deleted", () => "<delete>", "PACK_LEDGER_MISMATCH"],
+    [
+      "truncated (fewer starts than rows)",
+      (l) => `${l.slice(0, 1).join("\n")}\n`,
+      "PACK_LEDGER_MISMATCH",
+    ],
+    ["emptied", () => "", "PACK_LEDGER_MISMATCH"],
+    [
+      "a start for another arm",
+      (l) => `${[l[0], l[1]?.replace(/"arm":"[^"]+"/, '"arm":"other"')].join("\n")}\n`,
+      "PACK_LEDGER_MISMATCH",
+    ],
+    ["starts reordered", (l) => `${[l[1], l[0]].join("\n")}\n`, "PACK_LEDGER_MISMATCH"],
+    [
+      "two starts past the last row",
+      (l) =>
+        `${[...l, startLine(SCHEDULE[2] as JScheduledTrial), startLine(SCHEDULE[3] as JScheduledTrial)].join("\n")}\n`,
+      "PACK_LEDGER_MISMATCH",
+    ],
+    [
+      "an unknown line kind",
+      (l) => `${[...l, '{"kind":"end","schema":"myco.capability.j-v1.attempt/1"}'].join("\n")}\n`,
+      "PACK_LEDGER_MISMATCH",
+    ],
+    [
+      "a line with another schema",
+      (l) => `${[...l, '{"kind":"halt"}'].join("\n")}\n`,
+      "PACK_LEDGER_MISMATCH",
+    ],
+    ["a non-JSON line", (l) => `${[...l, "not json"].join("\n")}\n`, "PACK_LEDGER_MISMATCH"],
+    ["a torn last line", (l) => `${l.join("\n")}\n{"kind":"st`, "PACK_TORN_LINE"],
+  ];
+  for (const [name, tamper, want] of ledgerTamper)
+    it(`resume refuses an attempt ledger that is ${name} -> ${want}`, () => {
+      const pack = open();
+      for (const t of SCHEDULE.slice(0, 2)) put(pack, simRow(t));
+      const next = tamper(lines(ATTEMPTS_FILE));
+      if (next === "<delete>") rmSync(join(dir, ATTEMPTS_FILE));
+      else writeFileSync(join(dir, ATTEMPTS_FILE), next);
+      expect(code(() => open())).toBe(want);
+    });
+
+  it("a row with no started trial halts ROW_NOT_STARTED; a second start halts TRIAL_ALREADY_STARTED", () => {
+    const pack = open();
+    expect(code(() => pack.append(simRow(SCHEDULE[0] as JScheduledTrial)))).toBe("ROW_NOT_STARTED");
+    expect(JSON.parse(readFileSync(join(dir, HALT_FILE), "utf8")).code).toBe("ROW_NOT_STARTED");
+    expect(lines(ROWS_FILE)).toHaveLength(0);
+    expect(code(() => pack.begin())).toBe("PACK_HALTED");
+
+    rmSync(dir, { recursive: true });
+    const other = open();
+    other.begin();
+    expect(code(() => other.begin())).toBe("TRIAL_ALREADY_STARTED");
+    expect(JSON.parse(readFileSync(join(dir, HALT_FILE), "utf8")).code).toBe(
+      "TRIAL_ALREADY_STARTED",
+    );
+    expect(lines(ATTEMPTS_FILE).filter((l) => l.includes('"kind":"start"'))).toHaveLength(1);
+  });
+});
+
+describe("N4: the pack keeps the row it wrote, not the caller's object", () => {
+  it("a runner mutating a returned row later does not change the next prefix check", () => {
+    const pack = open();
+    const first = simRow(SCHEDULE[0] as JScheduledTrial);
+    put(pack, first);
+    (first as { arm: string }).arm = "mutated";
+    (first as { steps: number }).steps = 999;
+    put(pack, simRow(SCHEDULE[1] as JScheduledTrial));
+    expect(pack.rowCount()).toBe(2);
+    expect(existsSync(join(dir, HALT_FILE))).toBe(false);
   });
 });
