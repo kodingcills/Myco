@@ -12,6 +12,7 @@
  * is never captured or scored, the repeat rule applies) is in `test/pilot/live-launch.test.ts`,
  * "#743".
  */
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,6 +31,7 @@ import { ACTION_BUDGET, ACTUATOR_CODES, createActuator } from "../../src/pilot/h
 import {
   HCU_ACTUATOR_RECORD,
   HCU_ACTUATOR_RECORD_SCHEMA,
+  latchCrashAsLost,
   readActuatorRecord,
   startActuatorRecord,
 } from "../../src/pilot/hcu-actuator-record.ts";
@@ -100,7 +102,13 @@ function watched(connect: () => Promise<HcuGui>, lostAtStart = false) {
 describe("#743: the shared loss rule", () => {
   it("is fixed: 3 stalled deliveries in a row; the causes are codes", () => {
     expect(HCU_STALL_RUN_LIMIT).toBe(3);
-    expect([...HCU_LOSS_CAUSES]).toEqual(["connect", "screenshot", "stall-run", "restart"]);
+    expect([...HCU_LOSS_CAUSES]).toEqual([
+      "connect",
+      "screenshot",
+      "stall-run",
+      "restart",
+      "crash",
+    ]);
     expect(HCU_LOST_CODE).toBe("hcu-lost");
     const e = new HcuLostError("stall-run");
     expect(e.code).toBe("hcu-lost");
@@ -320,5 +328,56 @@ describe("#743: the actuator's session record (the harness's only view of a loss
     const d = dir();
     mkdirSync(join(d, HCU_ACTUATOR_RECORD));
     expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "unknown" });
+  });
+});
+
+describe("#743 round 2, B2: an actuator that dies after its record exists records `lost` (crash) first", () => {
+  const dir = () => mkdtempSync(join(tmpdir(), "hcu-crash-"));
+  /** A stand-in for `process`: the two crash events, and `exit` recorded instead of run. */
+  function fakeProcess() {
+    const events = new EventEmitter();
+    const exits: number[] = [];
+    return {
+      exits,
+      emit: (e: "uncaughtException" | "unhandledRejection") => events.emit(e, new Error(HCU_TEXT)),
+      proc: {
+        on: (e: "uncaughtException" | "unhandledRejection", l: () => void) => events.on(e, l),
+        exit: (code: number) => {
+          exits.push(code);
+          return undefined;
+        },
+      },
+    };
+  }
+
+  for (const event of ["uncaughtException", "unhandledRejection"] as const)
+    it(`${event}: the record says lost (crash), then the process exits 1; no error text is written`, () => {
+      const d = dir();
+      const p = fakeProcess();
+      latchCrashAsLost(p.proc, startActuatorRecord(d));
+      expect(readActuatorRecord(d)).toEqual({ state: "serving" });
+      p.emit(event);
+      expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "crash" });
+      expect(p.exits).toEqual([1]);
+      expect(readFileSync(join(d, HCU_ACTUATOR_RECORD), "utf8")).not.toContain("secret-path");
+    });
+
+  it("a record that cannot be written still exits 1 (the harness's post-agent check is the backstop)", () => {
+    const p = fakeProcess();
+    latchCrashAsLost(p.proc, {
+      restarted: false,
+      markLost: () => {
+        throw new Error("EROFS");
+      },
+    });
+    p.emit("uncaughtException");
+    expect(p.exits).toEqual([1]);
+  });
+
+  it("the actuator CLI installs the latch right after it creates the record", () => {
+    const cli = readFileSync(join(ROOT, "scripts", "myco-hcu.ts"), "utf8");
+    expect(cli).toMatch(
+      /const record = startActuatorRecord\(process\.cwd\(\)\);\n(?:\/\/.*\n)*latchCrashAsLost\(process, record\);/,
+    );
   });
 });

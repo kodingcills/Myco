@@ -32,7 +32,7 @@ import type { CuaOutcome } from "../c1.ts";
 export const HCU_STALL_RUN_LIMIT = 3;
 
 /** Why HCU was judged lost. Codes only. */
-export const HCU_LOSS_CAUSES = ["connect", "screenshot", "stall-run", "restart"] as const;
+export const HCU_LOSS_CAUSES = ["connect", "screenshot", "stall-run", "restart", "crash"] as const;
 export type HcuLossCause = (typeof HCU_LOSS_CAUSES)[number];
 
 /** The failure code both arms use for a lost HCU (hcu+shell's runner records `code`). */

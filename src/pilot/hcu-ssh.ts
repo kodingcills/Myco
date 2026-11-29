@@ -109,18 +109,77 @@ export function openHcuSession(
     stdio: ["pipe", "pipe", "ignore"],
     env: hcuSshEnv(envSource),
   });
+  // #743 round 2, B2: a spawn that fails (ENOENT, EAGAIN, EMFILE, ENOMEM) is reported as an
+  // `error` event on the child. Unhandled, it would crash the actuator before it records the
+  // loss (and crash the harness on the probe path). Handled, it closes the session: the pending
+  // and every later request rejects, so the caller's connect fails and is recorded as `connect`.
+  // (Node emits it asynchronously, so `mcp` is always set by then; it is attached before the
+  // pipe check so a child thrown away there cannot crash the process either.)
+  let mcp: (Mcp & { close(): void }) | null = null;
+  child.on("error", () => mcp?.close());
   if (child.stdin === null || child.stdout === null) {
     child.kill();
     throw new Error("ssh started without pipes");
   }
-  const mcp = mcpStdio(child.stdin, child.stdout);
+  const open = mcpStdio(child.stdin, child.stdout);
+  mcp = open;
   return {
-    mcp,
+    mcp: open,
     close() {
-      mcp.close();
+      open.close();
       child.kill();
     },
   };
+}
+
+/** The post-agent check's harness-log lines (#743 round 2). Codes only: never HCU's text. */
+export const HCU_FINAL_CHECK_LOG = {
+  ok: "hcu-final-check: screenshot ok",
+  failed: "hcu-final-check: failed",
+} as const;
+
+/**
+ * #743 round 2, B1: the POST-AGENT HCU check. After the agent stopped and before anything is
+ * captured or scored, HCU must still produce ONE screenshot over the agent's own channel: open,
+ * initialise (GUI tool served), one screenshot, inside one bound. No warm-up: HCU already
+ * produced a screenshot in the pre-agent check, so a failure now is a lost HCU (the rule of
+ * `../baseline/hcu-shell/hcu-loss.ts`, cause `screenshot`).
+ *
+ * Why: the actuator's stall run is not the only way HCU can die. A dead channel and an agent
+ * that stops within `HCU_STALL_RUN_LIMIT - 1` actions (it gives up after two stalls, its last
+ * action is the save key and it stalls, or its budget runs out) left the record `serving`. The
+ * `hcu+shell` arm takes a screenshot before every decision, its final claim included, so a dead
+ * HCU always throws there before a row is written. This check gives the gate arm the same
+ * guarantee: a screenshot strictly after the agent's last action. It is the harness's, not the
+ * agent's: the agent never sees it and it spends no step, so it adds nothing to either arm's
+ * agent-facing budget. Resolves only on a successful screenshot; anything else rejects with no
+ * HCU text. The session is always closed.
+ */
+export async function confirmHcuDesktop(
+  open: () => HcuSession,
+  timeoutMs: number = HCU_PROBE_TIMEOUT_MS,
+  log: (line: string) => void = () => {},
+): Promise<void> {
+  let session: HcuSession | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bound = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("hcu-final-check-timeout")), timeoutMs);
+  });
+  const check = async () => {
+    session = open();
+    const gui = await connectHcuGui(session.mcp);
+    await gui.screenshot();
+  };
+  try {
+    await Promise.race([check(), bound]);
+  } catch {
+    log(HCU_FINAL_CHECK_LOG.failed);
+    throw new Error("hcu-lost");
+  } finally {
+    clearTimeout(timer);
+    (session as HcuSession | null)?.close();
+  }
+  log(HCU_FINAL_CHECK_LOG.ok);
 }
 
 /**

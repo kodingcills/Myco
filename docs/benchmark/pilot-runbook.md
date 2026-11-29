@@ -140,7 +140,18 @@ fault with a fixed, code-only message, never an agent outcome):
     (`VM_FAULT.hcuLost`, or `VM_FAULT.actuatorRecord` when there is no record), logged as
     `hcu-loss: <cause>`. The attempt is kept, re-runs in place under the usual attempt and
     abort rules, and its partial run is never captured or scored. An actuator restarted
-    within an attempt finds the record already there and counts as a loss (`restart`).
+    within an attempt finds the record already there and counts as a loss (`restart`); one
+    that dies on an uncaught error records `lost` (`crash`) before it exits, and an `ssh` that
+    cannot even be spawned is a failed connect (`connect`).
+  - **The post-agent HCU check (#743 round 2).** A `serving` record only says the actuator
+    never saw a loss: a dead channel and an agent that stops within two actions leave it
+    `serving`. So after `claude` exits and the record says `serving`, the harness itself takes
+    ONE screenshot over the agent's own channel (`confirmHcuDesktop`, `src/pilot/hcu-ssh.ts`;
+    no warm-up, bounded by `HCU_PROBE_TIMEOUT_MS`), logged `hcu-final-check: screenshot ok` or
+    `hcu-final-check: failed`. A failure is the same `VM_FAULT.hcuLost` fault (logged
+    `hcu-loss: final-check`). This matches `hcu+shell`, which takes a screenshot before every
+    decision, its final claim included. The agent never sees this screenshot and it spends no
+    step.
 
   No built-in tools
   (`--tools ""`: no shell, no host file), `--strict-mcp-config` with the trial's own `mcp.json`,

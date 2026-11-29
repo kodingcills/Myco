@@ -25,7 +25,7 @@ import { homedir } from "node:os";
 import { connectHcuGui } from "../src/baseline/hcu-shell/hcu-gui.ts";
 import { isHcuAttachCommand } from "../src/integrity/surface.ts";
 import { ACTION_BUDGET, createActuator, serveActuatorStdio } from "../src/pilot/hcu-actuator.ts";
-import { startActuatorRecord } from "../src/pilot/hcu-actuator-record.ts";
+import { latchCrashAsLost, startActuatorRecord } from "../src/pilot/hcu-actuator-record.ts";
 import { type HcuSession, openHcuSession } from "../src/pilot/hcu-ssh.ts";
 
 const argv = process.argv.slice(2);
@@ -49,6 +49,9 @@ if (!isHcuAttachCommand(hcuCommand)) {
 // started in), so the harness learns of a mid-trial HCU loss. Created at start; a record that
 // is already there means this actuator is a restart within the trial, which is itself a loss.
 const record = startActuatorRecord(process.cwd());
+// #743 round 2, B2: an actuator that dies after this point records `lost` (cause `crash`)
+// before it exits, so the record never says `serving` for a dead actuator.
+latchCrashAsLost(process, record);
 let session: HcuSession | null = null;
 const actuator = createActuator(
   async () => {

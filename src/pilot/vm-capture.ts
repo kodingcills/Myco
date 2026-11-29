@@ -40,7 +40,13 @@ import { type ClaudeDriverOptions, claudeDriver, type SpawnFn } from "./claude-t
 import type { TokenUsage } from "./cost.ts";
 import { HCU_GUEST_COMMAND } from "./hcu-actuator.ts";
 import { readActuatorRecord } from "./hcu-actuator-record.ts";
-import { HCU_PROBE_TIMEOUT_MS, type HcuSpawn, openHcuSession, probeHcuDesktop } from "./hcu-ssh.ts";
+import {
+  confirmHcuDesktop,
+  HCU_PROBE_TIMEOUT_MS,
+  type HcuSpawn,
+  openHcuSession,
+  probeHcuDesktop,
+} from "./hcu-ssh.ts";
 import { NO_TRANSPORT_PHASES, type TransportPhases } from "./phase-timing.ts";
 import {
   type AgentReport,
@@ -87,6 +93,13 @@ export interface VmBackend {
    * (`src/pilot/hcu-ssh.ts`).
    */
   probeHcu(log: (line: string) => void): Promise<void>;
+  /**
+   * The POST-AGENT HCU check (#743 round 2, B1): after the agent stopped, resolves only once HCU
+   * answered over the agent's own channel and produced ONE screenshot (no warm-up). Any other
+   * result rejects, and `assertHcuHeld` turns that into a harness fault. `log` lines are codes.
+   * The real backend runs `confirmHcuDesktop` (`src/pilot/hcu-ssh.ts`).
+   */
+  confirmHcu(log: (line: string) => void): Promise<void>;
 }
 
 export const DEFAULT_GUEST_ROOT = "C:\\myco\\pilot";
@@ -165,6 +178,9 @@ export const VM_FAULT = {
 /** The harness-log line for a mid-trial HCU loss (#743). Codes only. */
 export const HCU_LOSS_LOG = (cause: string) => `hcu-loss: ${cause}`;
 
+/** The harness-log cause of a failed post-agent HCU check (#743 round 2, B1). */
+export const HCU_FINAL_CHECK_CAUSE = "final-check";
+
 /**
  * #743: after the agent stopped, and before anything is captured or scored, the actuator's
  * session record (`./hcu-actuator-record.ts`) must say exactly `serving`. HCU lost mid-trial
@@ -174,20 +190,35 @@ export const HCU_LOSS_LOG = (cause: string) => `hcu-loss: ${cause}`;
  * runner's attempt and abort rules, and the agent's claim is never scored. A missing record is
  * the same fault (fail closed: loss could not have been reported). The agent's token usage is
  * kept on the fault for cost accounting.
+ *
+ * #743 round 2, B1: `serving` alone is not trusted. The record only says the actuator never
+ * SAW a loss; a dead channel and an agent that stopped within two actions leave it `serving`.
+ * So a `serving` record is followed by the post-agent check (`VmBackend.confirmHcu`: one fresh
+ * screenshot over the agent's own channel, strictly after the agent's last action, as
+ * hcu+shell's screenshot before its final claim). Only both passing accepts the agent's
+ * outcome; a failed check is the same fault (`VM_FAULT.hcuLost`, logged `final-check`).
  */
-export function assertHcuHeld(
+export async function assertHcuHeld(
   trialDir: string,
   usage: TokenUsage | null,
+  backend: Pick<VmBackend, "confirmHcu">,
   log: (line: string) => void,
-): void {
+): Promise<void> {
   const record = readActuatorRecord(trialDir);
-  if (record.state === "serving") return;
-  log(HCU_LOSS_LOG(record.state === "missing" ? "no-record" : record.cause));
-  throw new HarnessFault(
-    "transport-error",
-    record.state === "missing" ? VM_FAULT.actuatorRecord : VM_FAULT.hcuLost,
-    usage,
-  );
+  if (record.state !== "serving") {
+    log(HCU_LOSS_LOG(record.state === "missing" ? "no-record" : record.cause));
+    throw new HarnessFault(
+      "transport-error",
+      record.state === "missing" ? VM_FAULT.actuatorRecord : VM_FAULT.hcuLost,
+      usage,
+    );
+  }
+  try {
+    await backend.confirmHcu(log);
+  } catch {
+    log(HCU_LOSS_LOG(HCU_FINAL_CHECK_CAUSE));
+    throw new HarnessFault("transport-error", VM_FAULT.hcuLost, usage);
+  }
 }
 
 /** One attempt's VM step: `prepare` before the agent, `capture` after it stopped. */
@@ -374,9 +405,10 @@ export function liveVmDriver(
           try {
             await step.prepare();
             await t.runAgent(plan, gate);
-            // #743: HCU lost after the agent started is a harness fault, never its outcome.
+            // #743: HCU lost after the agent started is a harness fault, never its outcome:
+            // the actuator's record, then (round 2, B1) one fresh harness screenshot.
             const log = vm.log ?? (() => {});
-            assertHcuHeld(ctx.trialDir, t.report().usage, (line) =>
+            await assertHcuHeld(ctx.trialDir, t.report().usage, vm.backend, (line) =>
               log(`${ctx.trialKey}: ${line}`),
             );
           } catch (error) {
@@ -590,6 +622,25 @@ export function realHcuProbe(
   );
 }
 
+/**
+ * The real backend's post-agent HCU check (#743 round 2, B1): the same channel, command and
+ * `ssh` environment as the probe and the actuator (`openHcuSession`), one screenshot, no
+ * warm-up (`confirmHcuDesktop`). Exported so a test drives it through a fake `ssh`.
+ */
+export function realHcuConfirm(
+  spawn: HcuSpawn,
+  home: string,
+  log: (line: string) => void,
+  timeoutMs: number = HCU_PROBE_TIMEOUT_MS,
+  envSource?: Readonly<Record<string, string | undefined>>,
+): Promise<void> {
+  return confirmHcuDesktop(
+    () => openHcuSession(spawn, HCU_GUEST_COMMAND, home, envSource),
+    timeoutMs,
+    log,
+  );
+}
+
 export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
   // A test must never reach the VM (brief: fakes only). Refused, not skipped.
   if (process.env.VITEST !== undefined)
@@ -646,6 +697,7 @@ export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
       });
     },
     probeHcu: (log) => realHcuProbe(spawn, homedir(), log),
+    confirmHcu: (log) => realHcuConfirm(spawn, homedir(), log),
     async open() {
       // The file the deploy just wrote (`agentTokenFile`), read at the point of use.
       const token = resolveRunLiveToken(["--token-file", tokenOut], process.env, homedir());

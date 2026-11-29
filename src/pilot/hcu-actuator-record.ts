@@ -55,6 +55,33 @@ export function startActuatorRecord(dir: string): ActuatorRecord {
   return { restarted, markLost };
 }
 
+/** The slice of `process` the crash latch needs (a test passes an `EventEmitter`). */
+export interface CrashSource {
+  on(event: "uncaughtException" | "unhandledRejection", listener: () => void): unknown;
+  exit(code: number): never | undefined;
+}
+
+/**
+ * #743 round 2, B2: the actuator's last-resort latch. Any uncaught exception or unhandled
+ * rejection after the record was created (the actuator is about to die, and the agent with it
+ * loses its tools) records `lost` with cause `crash` BEFORE the process exits (exit 1), so the
+ * harness never reads `serving` from a dead actuator. A failure to write the record still exits:
+ * the harness's post-agent check (`confirmHcuDesktop`) is the other line of defence. Nothing of
+ * the error is written anywhere: the record carries the code only.
+ */
+export function latchCrashAsLost(proc: CrashSource, record: ActuatorRecord): void {
+  const crash = () => {
+    try {
+      record.markLost("crash");
+    } catch {
+      // The exit below still happens.
+    }
+    proc.exit(1);
+  };
+  proc.on("uncaughtException", crash);
+  proc.on("unhandledRejection", crash);
+}
+
 export type ActuatorRecordReading =
   | { readonly state: "serving" }
   | { readonly state: "lost"; readonly cause: HcuLossCause | "unknown" }
