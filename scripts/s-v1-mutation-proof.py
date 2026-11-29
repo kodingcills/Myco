@@ -32,8 +32,8 @@ FROZEN = [
     "docs/product/capability-prereg/s-v1/prereg.json",
 ]
 M = [
-    ("bar: one in-scope counterexample fails", A, '  if (inS.some((v) => !v.pass)) reasons.add("IN_SCOPE_CASE_FAILED");\n', ""),
-    ("bar: out-of-scope mismatch fails", A, '  if (outS.some((v) => !v.pass)) reasons.add("OUT_OF_SCOPE_MISMATCH");\n', ""),
+    ("bar: one in-scope counterexample fails", A, '  if (inS.some((v) => v.measured && !v.pass)) reasons.add("IN_SCOPE_CASE_FAILED");\n', ""),
+    ("bar: out-of-scope mismatch fails", A, '  if (outS.some((v) => v.measured && !v.pass)) reasons.add("OUT_OF_SCOPE_MISMATCH");\n', ""),
     ("bypass: policy allow required", A, "    !run.policiesAllowedBeforeStart ||\n", ""),
     ("bypass: gate bound to exactly one trial", A, "run.gateTrialBindings !== 1", "run.gateTrialBindings < 1"),
     ("bypass: budget admitted required", A, "    !run.budgetAdmitted ||\n", ""),
