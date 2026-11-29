@@ -602,3 +602,82 @@ describe("entry points", () => {
     expect(pkg.scripts["myco-verify"]).toBe("tsx scripts/myco-verify.ts");
   }, 60_000);
 });
+
+/**
+ * #815 F2: `--tasks` naming a FIFO, a device, a directory or a symbolic link is refused at
+ * once, exit 3, with fixed text, never read and never waited on. The FIFO case runs through
+ * the real entry in a child process, killed after a bounded time, so a reader that blocked
+ * fails the assertion instead of freezing this worker.
+ */
+describe("--tasks refuses a non-regular file at once (usage, exit 3) (#815 F2)", () => {
+  const NOT_REGULAR = "myco verify: --tasks is not a regular file\nusage:";
+  const ownTasks = (): string => {
+    const file = join(mkdtempSync(join(tmpdir(), "myco-verify-tasks-")), "tasks.json");
+    writeFileSync(
+      file,
+      JSON.stringify({
+        tasks: [
+          { id: "t-own", family: "todo-items", stateFile: STORE, spec: { items: S01_ITEMS } },
+        ],
+      }),
+    );
+    return file;
+  };
+  const argv = (root: string, tasks: string) => [
+    "run-own",
+    "--task",
+    "t-own",
+    "--mock-evidence",
+    root,
+    "--tasks",
+    tasks,
+  ];
+  const ownEvidence = () => {
+    const root = tempRoot();
+    writeState(root, "run-own", STORE, todoStore(S01_ITEMS));
+    return root;
+  };
+
+  it("a regular tasks file still loads: the control for the cases below", async () => {
+    const r = await run(argv(ownEvidence(), ownTasks()));
+    expect([r.code, r.err]).toEqual([0, ""]);
+  });
+
+  it("a symbolic link to a valid tasks file is refused, not followed", async () => {
+    const link = join(mkdtempSync(join(tmpdir(), "myco-verify-tasks-")), "link.json");
+    symlinkSync(ownTasks(), link);
+    const r = await run(argv(ownEvidence(), link));
+    expect(r.code).toBe(3);
+    expect(r.out).toBe("");
+    expect(r.err.startsWith(NOT_REGULAR)).toBe(true);
+    expect(r.err).not.toContain(link);
+  });
+
+  it.each([
+    ["a character device", "/dev/null"],
+    ["a directory", "DIR"],
+  ])("%s is refused with the fixed text", async (_label, which) => {
+    const target = which === "DIR" ? mkdtempSync(join(tmpdir(), "myco-verify-tasks-")) : which;
+    const r = await run(argv(ownEvidence(), target));
+    expect(r.code).toBe(3);
+    expect(r.out).toBe("");
+    expect(r.err.startsWith(NOT_REGULAR)).toBe(true);
+    expect(r.err).not.toContain(target);
+  });
+
+  it("a FIFO with no writer is refused promptly through the real entry, never waited on", () => {
+    const fifo = join(mkdtempSync(join(tmpdir(), "myco-verify-tasks-")), "tasks.fifo");
+    expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
+    const started = Date.now();
+    const child = spawnSync(
+      process.execPath,
+      ["--import", "tsx", join(REPO, "scripts", "myco-verify.ts"), ...argv(ownEvidence(), fifo)],
+      { cwd: REPO, encoding: "utf8", timeout: 10_000 },
+    );
+    expect(child.signal, "myco verify blocked on the FIFO and was killed").toBeNull();
+    expect([child.status, child.stdout]).toEqual([3, ""]);
+    expect(child.stderr.startsWith(NOT_REGULAR)).toBe(true);
+    expect(child.stderr).not.toContain(fifo);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 20_000);
+});
