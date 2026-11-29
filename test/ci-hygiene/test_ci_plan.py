@@ -797,7 +797,8 @@ class RelatedTests(unittest.TestCase):
         caps = {"src/watch/server.ts": 40, "src/pilot/runner.ts": 40, "src/recording/compile.ts": 40}
         for f, cap in caps.items():
             # A renamed or misspelled key must fail, not switch the cap off (#830 F3).
-            self.assertIn(f, srcs, f"capped file {f} is missing; update the cap's key")
+            # assertTrue, not assertIn: assertIn would print every source file in the repo.
+            self.assertTrue(f in srcs, f"capped file {f} is missing; update the cap's key")
             n = len(cp.related_tests([f], srcs))
             self.assertLessEqual(n, cap, f)
 
@@ -819,7 +820,7 @@ class RelatedTests(unittest.TestCase):
             "test/policy/actuators.test.ts": ["src/baseline/hcu-shell-live/refusals.ts"],
         }
         for test, sources in covers.items():
-            self.assertIn(test, srcs, test)
+            self.assertTrue(test in srcs, f"pinned test {test} is missing")
             self.assertNotIn(test, runner, test)
             for src in sources:
                 self.assertIn(test, cp.related_tests([src], srcs), (test, src))
@@ -832,7 +833,10 @@ class RelatedTests(unittest.TestCase):
             "test/proof/from-pilot.test.ts",
         ):
             self.assertIn(test, runner, test)
-        # resume.test.ts spawns crash-child.ts, which runs the dry-run fixture.
+        # resume.test.ts spawns crash-child.ts, which runs the dry-run fixture: a change to
+        # either still selects it. (resume.test.ts also imports the fixture directly, so the
+        # crash-child edge is pinned on its own.)
+        self.assertIn("test/pilot/resume.test.ts", cp.related_tests(["test/pilot/crash-child.ts"], srcs))
         self.assertIn("test/pilot/resume.test.ts", cp.related_tests(["test/pilot/dry-run-helper.ts"], srcs))
 
 
