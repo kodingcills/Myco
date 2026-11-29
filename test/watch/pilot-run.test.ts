@@ -37,6 +37,8 @@ import {
   GATE_TOOL_NAME,
   GRADES_FILE,
   LIVE_STATUS_FILE,
+  MAX_GATE_CALLS,
+  MAX_TRIALS,
   type PilotRunSource,
   type PilotView,
   PROGRESS_FILE,
@@ -616,20 +618,31 @@ describe("watch --pilot: closed-vocabulary and strict-pattern fields (round 1 B1
     const dir = tempDir("myco-watch-closed-");
     // Timestamps that are not strict ISO: free text alone (live startedAt), free text before an
     // ISO value (start at: needs the pattern's ^ anchor), and an ISO value with free text after
-    // it (end at, live updatedAt: need the $ anchor). The attempt number is free text too: it is
-    // shown only as a bounded integer.
+    // it (end at, live updatedAt: need the $ anchor), and an ISO value with free text inside the
+    // fraction (second start at: needs the fraction to be digits only). The attempt number is
+    // free text too: it is shown only as a bounded integer. #665 S1 also plants it in
+    // `supersedes` (a safe id), the end's `recovered` and the gate's `called` (booleans: only
+    // exactly `true` is true), and the header's `simulated` (only exactly `false` is real, so
+    // free text there shows as SIMULATED, never as the text).
     writeProgress(dir, [
-      { schema: "myco.pilot.header/1", simulated: false },
-      startLine("r1p-t1-a1", { at: `${MARKER} ${AT}`, attempt: MARKER }),
+      { schema: "myco.pilot.header/1", simulated: MARKER },
+      // (MARKER alone is safe-id shaped, so `supersedes` carries it as free text with a space.)
+      startLine("r1p-t1-a1", {
+        at: `${MARKER} ${AT}`,
+        attempt: MARKER,
+        supersedes: `${MARKER} r1p-t1-a0`,
+      }),
       endLine("r1p-t1-a1", {
         at: `${AT} ${MARKER}`,
+        recovered: MARKER,
         armRow: {
           claim: MARKER,
-          gate: { called: true, verdict: MARKER, corrections: MARKER },
+          gate: { called: MARKER, verdict: MARKER, corrections: MARKER },
           accepted: true,
           cause: { kind: MARKER, detail: MARKER },
         },
       }),
+      startLine("r1p-t2-a1", { at: `2026-11-27T10:00:00.${MARKER}Z` }),
     ]);
     writeFileSync(join(dir, ATTEMPT_LEDGER_FILE), "");
     writeFileSync(
@@ -650,18 +663,27 @@ describe("watch --pilot: closed-vocabulary and strict-pattern fields (round 1 B1
     );
     const source = pilotRunSource(dir);
     const v = source.poll();
-    expect(v.trials).toHaveLength(1);
+    expect(v.trials).toHaveLength(2);
+    expect(v.simulated).toBe(true);
     expect(v.trials[0]).toMatchObject({
       trialKey: "r1p-t1-a1",
       state: "decided",
       attempt: 0,
+      supersedes: null,
+      recovered: false,
       startedAt: null,
       endedAt: null,
       says: null,
-      gate: { called: true, verdict: null, corrections: null },
+      gate: { called: false, verdict: null, corrections: null },
       accepted: false,
       causeKind: null,
       grade: null,
+    });
+    expect(v.trials[1]).toMatchObject({
+      trialKey: "r1p-t2-a1",
+      state: "running",
+      attempt: 1,
+      startedAt: null,
     });
     expect(v.live).toEqual({
       runner: null,
@@ -678,9 +700,10 @@ describe("watch --pilot: closed-vocabulary and strict-pattern fields (round 1 B1
     const s = await serve({ runs: [], pilot: source });
     await new Promise((r) => setTimeout(r, 80));
     expect(s.state().pilotRefused).toBe(false);
-    expect(s.state().pilot?.trials).toHaveLength(1);
+    expect(s.state().pilot?.trials).toHaveLength(2);
     const served = (await raw(s.port, "/api/state")).body.toString("utf8");
     expect(served).toContain('"attempt":0');
+    expect(served).toContain('"simulated":true');
     expect(served).not.toContain(MARKER);
     expectNoLeak(await allBodies(s.port), [dir]);
   });
@@ -688,9 +711,11 @@ describe("watch --pilot: closed-vocabulary and strict-pattern fields (round 1 B1
   it("valid values of the same fields are carried (so the nulls above are the filter, not a dropped field)", () => {
     const dir = tempDir("myco-watch-closed-ok-");
     writeProgress(dir, [
-      startLine("r1p-t1-a1"),
+      { schema: "myco.pilot.header/1", simulated: false },
+      startLine("r1p-t1-a1", { supersedes: "r1p-t1-a0" }),
       endLine("r1p-t1-a1", {
         at: "2026-11-27T10:01:00Z",
+        recovered: true,
         armRow: {
           claim: "not-done",
           gate: { called: true, verdict: "refuted", corrections: "off" },
@@ -716,12 +741,15 @@ describe("watch --pilot: closed-vocabulary and strict-pattern fields (round 1 B1
       }),
     );
     const v = pilotRunSource(dir).poll();
+    expect(v.simulated).toBe(false);
     expect(v.trials[0]).toMatchObject({
       attempt: 1,
+      supersedes: "r1p-t1-a0",
+      recovered: true,
       startedAt: AT,
       endedAt: "2026-11-27T10:01:00Z",
       says: "not-done",
-      gate: { verdict: "refuted", corrections: "off" },
+      gate: { called: true, verdict: "refuted", corrections: "off" },
       causeKind: "oracle",
       grade: "ungradable",
     });
@@ -966,4 +994,243 @@ describe("watch --pilot: server backstop and CLI", () => {
     expect(started.server.state().pilot?.layout).toBe("ab");
     expectNoLeak(await allBodies(started.server.port), [root]);
   });
+});
+
+describe("watch --pilot: #665 S2, ledger end with no start", () => {
+  it("a #518 ledger with an end but no start for a trial is behind, not agrees", () => {
+    const dir = tempDir("myco-watch-ledger-nostart-");
+    writeProgress(dir, [
+      startLine("r1p-t1-a1"),
+      endLine("r1p-t1-a1"),
+      startLine("r1p-t2-a1"),
+      endLine("r1p-t2-a1"),
+    ]);
+    const ev = (kind: string, trialKey: string, extra: Record<string, unknown> = {}) =>
+      JSON.stringify({ schema: "myco.m2.attempt-event/1", kind, trialKey, ...extra });
+    // t1: an end that matches the progress file's outcome, but no start. t2: start and end
+    // (the control: the same end with a start agrees).
+    writeFileSync(
+      join(dir, ATTEMPT_LEDGER_FILE),
+      `${[
+        ev("end", "r1p-t1-a1", { outcome: "completed" }),
+        ev("start", "r1p-t2-a1"),
+        ev("end", "r1p-t2-a1", { outcome: "completed" }),
+      ].join("\n")}\n`,
+    );
+    const v = pilotRunSource(dir).poll();
+    expect(v.trials.map((t) => [t.trialKey, t.state, t.ledger])).toEqual([
+      ["r1p-t1-a1", "decided", "behind"],
+      ["r1p-t2-a1", "decided", "agrees"],
+    ]);
+  });
+
+  it("a #518 ledger with a start but no end for a trial the progress file ended is behind", () => {
+    const dir = tempDir("myco-watch-ledger-noend-");
+    writeProgress(dir, [
+      startLine("r1p-t1-a1"),
+      endLine("r1p-t1-a1"),
+      startLine("r1p-t2-a1"),
+      endLine("r1p-t2-a1"),
+    ]);
+    const ev = (kind: string, trialKey: string, extra: Record<string, unknown> = {}) =>
+      JSON.stringify({ schema: "myco.m2.attempt-event/1", kind, trialKey, ...extra });
+    // t1: the ledger has the start but not yet the end. t2: start and end (the control).
+    writeFileSync(
+      join(dir, ATTEMPT_LEDGER_FILE),
+      `${[
+        ev("start", "r1p-t1-a1"),
+        ev("start", "r1p-t2-a1"),
+        ev("end", "r1p-t2-a1", { outcome: "completed" }),
+      ].join("\n")}\n`,
+    );
+    const v = pilotRunSource(dir).poll();
+    expect(v.trials.map((t) => [t.trialKey, t.state, t.ledger])).toEqual([
+      ["r1p-t1-a1", "decided", "behind"],
+      ["r1p-t2-a1", "decided", "agrees"],
+    ]);
+  });
+});
+
+describe("watch --pilot: #665 S3, bounds", () => {
+  it(`a transcript with ${MAX_GATE_CALLS + 1} gate calls shows the first ${MAX_GATE_CALLS} and counts all`, () => {
+    expect(MAX_GATE_CALLS).toBe(64);
+    const n = MAX_GATE_CALLS + 1;
+    const verdictAt = (i: number) =>
+      i === MAX_GATE_CALLS - 1 ? "refuted" : i === MAX_GATE_CALLS ? "uncertain" : "verified";
+    const messages: unknown[] = [];
+    for (let i = 0; i < n; i++) {
+      messages.push({
+        type: "assistant",
+        message: { content: [{ type: "tool_use", id: `g${i}`, name: GATE_GRANT, input: {} }] },
+      });
+      messages.push({
+        type: "user",
+        message: {
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: `g${i}`,
+              content: JSON.stringify({ verdict: verdictAt(i), reasonCodes: [] }),
+            },
+          ],
+        },
+      });
+    }
+    const view = projectTranscript(Buffer.from(JSON.stringify(messages)));
+    expect(view?.toolCalls).toEqual({ gate: n, other: 0 });
+    expect(view?.gateCalls).toHaveLength(MAX_GATE_CALLS);
+    // The first 64 are kept, in order: the 64th is the refuted one, the 65th (uncertain) is not.
+    expect(view?.gateCalls[0]?.verdict).toBe("verified");
+    expect(view?.gateCalls[MAX_GATE_CALLS - 1]?.verdict).toBe("refuted");
+    expect(view?.gateCalls.some((c) => c.verdict === "uncertain")).toBe(false);
+  });
+
+  it("wall-clock seconds are shown only from 0 up to 1e7 (exclusive), rounded to 0.1 s", () => {
+    const dir = tempDir("myco-watch-wall-");
+    const cases: [string, string, number | null][] = [
+      ["r1p-w0-a1", "0", 0],
+      ["r1p-w1-a1", "61.27", 61.3],
+      ["r1p-w2-a1", "9999999.94", 9999999.9],
+      ["r1p-w3-a1", "10000000", null],
+      ["r1p-w4-a1", "-0.1", null],
+      ["r1p-w5-a1", '"5"', null],
+      ["r1p-w6-a1", "1e400", null],
+      ["r1p-w7-a1", "null", null],
+    ];
+    // Written as raw text so `1e400` parses to Infinity, which JSON.stringify cannot write.
+    const lines: string[] = [];
+    for (const [key, wall] of cases) {
+      lines.push(JSON.stringify(startLine(key)));
+      lines.push(
+        JSON.stringify(endLine(key, { armRow: { claim: "done", cost: "WALL" } })).replace(
+          '"WALL"',
+          `{"wallClockS":${wall}}`,
+        ),
+      );
+    }
+    writeFileSync(join(dir, PROGRESS_FILE), `${lines.join("\n")}\n`);
+    const v = pilotRunSource(dir).poll();
+    expect(v.skipped).toBe(0);
+    expect(v.trials.map((t) => [t.trialKey, t.wallClockS])).toEqual(
+      cases.map(([key, , want]) => [key, want]),
+    );
+  });
+
+  it("an attempt number is shown only as an integer from 0 to 1000", () => {
+    const dir = tempDir("myco-watch-attempt-");
+    const cases: [string, unknown, number][] = [
+      ["r1p-a0-a1", 0, 0],
+      ["r1p-a1-a1", 1000, 1000],
+      ["r1p-a2-a1", 1001, 0],
+      ["r1p-a3-a1", -1, 0],
+      ["r1p-a4-a1", 1.5, 0],
+      ["r1p-a5-a1", "7", 0],
+    ];
+    writeProgress(
+      dir,
+      cases.map(([key, attempt]) => startLine(key, { attempt })),
+    );
+    const v = pilotRunSource(dir).poll();
+    expect(v.trials.map((t) => [t.trialKey, t.attempt])).toEqual(
+      cases.map(([key, , want]) => [key, want]),
+    );
+  });
+
+  it(`beyond ${MAX_TRIALS} trials the newest are kept and the oldest counted as omitted`, () => {
+    expect(MAX_TRIALS).toBe(500);
+    const dir = tempDir("myco-watch-max-trials-");
+    const key = (i: number) => `r1p-t${i}-a1`;
+    const n = MAX_TRIALS + 2;
+    writeProgress(
+      dir,
+      Array.from({ length: n }, (_, i) => startLine(key(i))),
+    );
+    const v = pilotRunSource(dir).poll();
+    expect(v.omitted).toBe(2);
+    expect(v.trials).toHaveLength(MAX_TRIALS);
+    expect(v.trials[0]?.trialKey).toBe(key(2));
+    expect(v.trials[MAX_TRIALS - 1]?.trialKey).toBe(key(n - 1));
+    // The counts still cover every trial, the omitted ones included.
+    expect(v.counts.running).toBe(n);
+  });
+});
+
+describe("watch --pilot: #665 S4, the header's simulated flag fails closed", () => {
+  const headerCases: [string, unknown, boolean | null][] = [
+    ["exactly false", false, false],
+    ["exactly true", true, true],
+    ["the string false", "false", true],
+    ["free text", MARKER, true],
+    ["null", null, true],
+    ["zero", 0, true],
+    ["an object", {}, true],
+  ];
+  for (const [label, simulated, want] of headerCases)
+    it(`a header whose simulated is ${label} shows simulated=${want}`, () => {
+      const dir = tempDir("myco-watch-sim-");
+      writeProgress(dir, [{ schema: "myco.pilot.header/1", simulated }, startLine("r1p-t1-a1")]);
+      const v = pilotRunSource(dir).poll();
+      expect(v.simulated).toBe(want);
+      expect(JSON.stringify(v)).not.toContain(MARKER);
+    });
+
+  it("a header with no simulated field says nothing (no header yet), and no header is null", () => {
+    const dir = tempDir("myco-watch-sim-absent-");
+    writeProgress(dir, [{ schema: "myco.pilot.header/1" }, startLine("r1p-t1-a1")]);
+    expect(pilotRunSource(dir).poll().simulated).toBeNull();
+    writeProgress(dir, [startLine("r1p-t1-a1")]);
+    expect(pilotRunSource(dir).poll().simulated).toBeNull();
+  });
+
+  it("once a header says simulated, a later header saying false cannot clear it", () => {
+    const dir = tempDir("myco-watch-sim-sticky-");
+    writeProgress(dir, [
+      { schema: "myco.pilot.header/1", simulated: MARKER },
+      { schema: "myco.pilot.header/1", simulated: false },
+      startLine("r1p-t1-a1"),
+    ]);
+    expect(pilotRunSource(dir).poll().simulated).toBe(true);
+  });
+
+  it("the page gets simulated=true for a non-boolean header (the SIMULATED · NOT EVIDENCE pill)", async () => {
+    const dir = tempDir("myco-watch-sim-served-");
+    writeProgress(dir, [
+      { schema: "myco.pilot.header/1", simulated: "yes" },
+      startLine("r1p-t1-a1"),
+    ]);
+    const s = await serve({ runs: [], pilot: pilotRunSource(dir) });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(s.state().pilotRefused).toBe(false);
+    const state = JSON.parse((await raw(s.port, "/api/state")).body.toString("utf8")) as {
+      pilot: { simulated: unknown } | null;
+    };
+    expect(state.pilot?.simulated).toBe(true);
+  });
+});
+
+describe("watch --pilot: #665 S5, a FIFO at a read path never blocks the reader", () => {
+  it("FIFOs planted at trials/<key>/transcript.json and live-status.json are refused at once", () => {
+    const dir = tempDir("myco-watch-fifo-");
+    writeProgress(dir, [startLine("r1p-t1-a1"), endLine("r1p-t1-a1")]);
+    mkdirSync(join(dir, "trials", "r1p-t1-a1"), { recursive: true });
+    for (const path of [
+      join(dir, "trials", "r1p-t1-a1", "transcript.json"),
+      join(dir, LIVE_STATUS_FILE),
+    ])
+      expect(spawnSync("mkfifo", [path]).status).toBe(0);
+    // In a child process: a reader that blocked in open() on a FIFO is killed at the timeout
+    // (the test then fails on the signal) instead of hanging the test worker.
+    const script = join(ROOT, "test", "watch", "poll-run-dir.ts");
+    const r = spawnSync(process.execPath, ["--import", "tsx", script, dir], {
+      cwd: ROOT,
+      encoding: "utf8",
+      timeout: 20_000,
+    });
+    expect(r.signal, r.stderr).toBeNull();
+    expect(r.status, r.stderr).toBe(0);
+    const v = JSON.parse(r.stdout) as PilotView;
+    expect(v.trials).toHaveLength(1);
+    expect(v.trials[0]).toMatchObject({ state: "decided", actions: null });
+    expect(v.live).toBeNull();
+  }, 40_000);
 });
