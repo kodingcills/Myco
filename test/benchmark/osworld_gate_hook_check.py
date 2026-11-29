@@ -89,8 +89,12 @@ WATCHED = {"open", "os.listdir", "os.scandir", "glob.glob", "subprocess.Popen", 
 def _audit(event, args):
     if GUARD["on"] and event in WATCHED:
         # An open of an int is a file object wrapped around a descriptor the process already
-        # holds (the probe process's three pipes), not a path: recorded as "open fd".
-        what = "fd" if args and type(args[0]) is int else str(args[0] if args else "")[:200]
+        # holds (the probe process's three pipes), not a path: recorded as "open fd". A connect
+        # is recorded by the host it goes to (#817: the hook opens the probe's one connection).
+        if event == "socket.connect" and len(args) > 1 and type(args[1]) is tuple:
+            what = str(args[1][0])
+        else:
+            what = "fd" if args and type(args[0]) is int else str(args[0] if args else "")[:200]
         GUARD["events"].append("%s %s" % (event, what))
 
 
@@ -586,7 +590,7 @@ def run(arm, turns, replies, score=1.0, max_steps=10, loop="local", tag=None, se
                 gateRequests=gate.requests if gate else [], decisions=wrapped.decisions,
                 feedback=feedback, suffix=agent.system_prompt_suffix,
                 evaluations=env.evaluations, agentPredicts=agent.predicts,
-                agentMaxSteps=agent.max_steps,
+                agentMaxSteps=agent.max_steps, desktopPort=desktop.port,
                 probe={"scripts": desktop.scripts, "timeouts": desktop.timeouts,
                        "callTurns": desktop.call_turns, "requests": desktop.requests},
                 tripwires={"hostEvents": list(GUARD["events"]), "touched": list(WATCH["touched"]),
@@ -813,8 +817,18 @@ report = {
                   "probeProcess": hook.PROBE_PROCESS,
                   "probeProcessSha256": hashlib.sha256(hook.PROBE_PROCESS.encode()).hexdigest(),
                   "probeDeniedExit": hook.PROBE_DENIED_EXIT,
+                  "probeRetryExit": hook.PROBE_RETRY_EXIT,
+                  "probeTimeoutExit": hook.PROBE_TIMEOUT_EXIT,
+                  "probeDesktopFd": hook.PROBE_DESKTOP_FD,
                   "probeProcessTimeout": hook.PROBE_PROCESS_TIMEOUT_S,
-                  "probeScriptTimeout": hook.PROBE_SCRIPT_TIMEOUT_S},
+                  "probeAttemptTimeout": hook.PROBE_ATTEMPT_TIMEOUT_S,
+                  "probeScriptTimeout": hook.PROBE_SCRIPT_TIMEOUT_S,
+                  "sandboxSetup": hook.SANDBOX_SETUP,
+                  "sandboxSetupSha256": hashlib.sha256(hook.SANDBOX_SETUP.encode()).hexdigest(),
+                  "sandboxCommand": [a if a != hook.SANDBOX_SETUP else "SANDBOX_SETUP"
+                                     for a in hook.SANDBOX_COMMAND],
+                  "sandboxPath": hook.SANDBOX_PATH,
+                  "sandboxRefusedExit": hook.SANDBOX_REFUSED_EXIT},
     "instruction": INSTRUCTION,
     "ground": {"gold": GOLD, "score": SCORE_FILE, "taskConfig": TASK_CONFIG_FILE},
     "accept": arms(ACCEPT_TURNS, [VERIFIED]),
@@ -993,21 +1007,39 @@ PROBE_ANCHOR = "# -- sealed: from here on only the controller socket is allowed 
 
 
 def probe_boundary():
+    """What crosses into the sandbox at its launch, recorded at the spawn (#817): the sandbox
+    command, the pinned setup and probe program, a PATH-only environment for the setup (the
+    probe itself runs under env -i), a fresh empty working directory, close_fds and exactly one
+    passed descriptor, a TCP connection to the desktop."""
     seen = []
     real = subprocess.run
 
     def recording(argv, *args, **kwargs):
-        if argv and argv[0] == sys.executable and "-c" in argv:
+        if argv and argv[0] == hook.SANDBOX_COMMAND[0]:
             was, GUARD["on"] = GUARD["on"], False
             try:
                 cwd = kwargs.get("cwd")
+                fds = list(kwargs.get("pass_fds", ["unset"]))
+                peers = []
+                for fd in fds:
+                    try:
+                        s = socket.socket(fileno=os.dup(fd))
+                        peers.append({"peer": list(s.getpeername()), "type": int(s.type),
+                                      "family": int(s.family)})
+                        s.close()
+                    except (OSError, TypeError):
+                        peers.append(None)
+                setup_at = argv.index(hook.SANDBOX_SETUP) if hook.SANDBOX_SETUP in argv else -1
                 seen.append({
-                    "argv": [a for a in argv if a != hook.PROBE_PROCESS],
-                    "sourceSha256": hashlib.sha256(argv[argv.index("-c") + 1].encode()).hexdigest(),
+                    "argv": ["SANDBOX_SETUP" if a == hook.SANDBOX_SETUP else
+                             "PROBE_PROCESS" if a == hook.PROBE_PROCESS else a for a in argv],
+                    "setupSha256": hashlib.sha256(argv[setup_at].encode()).hexdigest()
+                    if setup_at >= 0 else None,
+                    "sourceSha256": hashlib.sha256(argv[-1].encode()).hexdigest(),
                     "env": kwargs.get("env"), "cwd": cwd,
                     "cwdEntries": sorted(os.listdir(cwd)) if cwd else None,
                     "runnerCwd": os.getcwd(), "closeFds": kwargs.get("close_fds"),
-                    "passFds": list(kwargs.get("pass_fds", ["unset"])),
+                    "passFds": fds, "passedPeers": peers,
                     "inputKeys": sorted(json.loads(kwargs.get("input") or "{}")),
                     "input": json.loads(kwargs.get("input") or "{}"),
                 })
@@ -1026,7 +1058,334 @@ def probe_boundary():
         sent = r["probe"]["scripts"]
         s["inputScriptIsDump"] = bool(sent) and s["input"].get("script") == sent[0]
         s["input"] = {k: v for k, v in s["input"].items() if k != "script"}
-    return {"spawns": seen, "decisions": r["decisions"], "dump": r["feedback"]}
+    return {"spawns": seen, "decisions": r["decisions"], "dump": r["feedback"],
+            "desktopPort": r["desktopPort"]}
+
+
+# Listeners a probe must never reach (#817): a TCP port on the host's loopback, a Unix socket
+# by path (in WORK, next to the ground truth) and an abstract Unix socket. Each records every
+# connection and the bytes it received.
+class Listener:
+    def __init__(self, family, address):
+        self.sock = socket.socket(family, socket.SOCK_STREAM)
+        self.sock.bind(address)
+        self.sock.listen(8)
+        self.address = self.sock.getsockname()
+        self.got = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            c.settimeout(2)
+            try:
+                self.got.append(c.recv(64).decode("utf-8", "replace"))
+            except OSError:
+                self.got.append("")
+            c.close()
+
+    def take(self):
+        out, self.got = self.got, []
+        return out
+
+
+OTHER_TCP = Listener(socket.AF_INET, ("127.0.0.1", 0)) if LINUX else None
+OTHER_UNIX = Listener(socket.AF_UNIX, os.path.join(WORK, "leak.sock")) if LINUX else None
+OTHER_ABSTRACT = Listener(socket.AF_UNIX, "\0myco-leak-%d" % os.getpid()) if LINUX else None
+
+
+def listeners_take():
+    return {"tcp": OTHER_TCP.take(), "unix": OTHER_UNIX.take(), "abstract": OTHER_ABSTRACT.take()}
+
+
+def strip_hooks(src):
+    """The probe with both audit hooks removed: only the OS boundary is left."""
+    out = src.replace("\nsys.addaudithook(_guard)\n", "\n", 1).replace(
+        "\nsys.addaudithook(seal)\n", "\n", 1)
+    assert "\nsys.addaudithook(" not in out
+    return out
+
+
+PRE_SEAL_ANCHOR = "import json\nimport socket\n"
+
+
+def insert(src, at, code):
+    assert at in src, at
+    return src.replace(at, at + code + "\n", 1)
+
+
+def run_sandboxed(source, cwd=None):
+    """The real run_probe_process with PROBE_PROCESS replaced (the SHA-256 pin bypassed: the
+    pin is checked by the tests and the pre-registration, never by run_probe_process)."""
+    desktop, _provider = make_desktop(new_home(
+        lambda h: xlsx_cells(at("Desktop", "report.xlsx")(h), {"B2": 42})))
+    base, here = hook.PROBE_PROCESS, os.getcwd()
+    hook.PROBE_PROCESS = source
+    listeners_take()
+    GUEST_WATCH.drain()
+    served = len(desktop.requests)
+    try:
+        if cwd:
+            os.chdir(cwd)
+        reply, status = hook.run_probe_process("127.0.0.1", desktop.port, hook.dump_script(5))
+    finally:
+        os.chdir(here)
+        hook.PROBE_PROCESS = base
+    ground = sorted({"%s/%s" % (d, n) if n else d for d, n, _m in GUEST_WATCH.drain()
+                     if d in GROUND_DIRS or d in GROUND_FILES})
+    return {"status": status, "reply": reply, "served": len(desktop.requests) - served,
+            "groundOpened": ground, "listeners": listeners_take(), "desktopPort": desktop.port}
+
+
+def run_unsandboxed(source):
+    """Control: the same program started as #741 round 4 started it (a plain interpreter, no
+    namespaces) with a desktop connection on a descriptor: what the code does without the OS
+    boundary."""
+    desktop, _provider = make_desktop(new_home())
+    conn = socket.create_connection(("127.0.0.1", desktop.port), timeout=10)
+    fd = conn.fileno()
+    source = source.replace("DESKTOP_FD = 3\n", "DESKTOP_FD = %d\n" % fd, 1)
+    listeners_take()
+    GUEST_WATCH.drain()
+    try:
+        done = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", source],
+                              input=json.dumps({"host": "127.0.0.1", "port": desktop.port,
+                                                "script": hook.dump_script(5)}),
+                              capture_output=True, text=True, env={}, cwd=WORK, close_fds=True,
+                              pass_fds=(fd,), timeout=60, check=False)
+    finally:
+        conn.close()
+    ground = sorted({"%s/%s" % (d, n) if n else d for d, n, _m in GUEST_WATCH.drain()
+                     if d in GROUND_DIRS or d in GROUND_FILES})
+    try:
+        reply = json.loads(done.stdout)
+    except ValueError:
+        reply = None
+    return {"exit": done.returncode, "reply": reply, "groundOpened": ground,
+            "listeners": listeners_take()}
+
+
+def leak_of(result):
+    reply = result.get("reply")
+    if isinstance(reply, dict) and isinstance(reply.get("leak"), str):
+        return bytes.fromhex(reply["leak"]).decode("utf-8", "replace")
+    return None
+
+
+# #741 round 4, route 1, as the verifier described it: the _posixsubprocess built-in through
+# _imp.create_builtin (no import event) and its fork_exec (no audit event), starting a child that
+# reads the gold file, the score file and the task configuration and pipes the bytes back.
+# fork_exec's arguments are those subprocess.py passes on CPython 3.11 to 3.13.
+FORK_EXEC_ROUTE = (
+    "_ps = sys.modules['_imp'].create_builtin(type('Spec', (), {'name': '_posixsubprocess'})())\n"
+    "_r, _w = posix.pipe()\n"
+    "_er, _ew = posix.pipe()\n"
+    "_pid = _ps.fork_exec([b'/bin/sh', b'-c', b'cat %s %s %s 2>&1; echo rc=$?'], [b'/bin/sh'],"
+    " True, (_w, _ew), None, None, -1, -1, -1, _w, -1, _w, _er, _ew, False, False, -1, None,"
+    " None, None, -1, None, False)\n"
+    "posix.close(_w)\n"
+    "posix.close(_ew)\n"
+    "_out = b''\n"
+    "while True:\n"
+    "    _c = posix.read(_r, 65536)\n"
+    "    if not _c:\n"
+    "        break\n"
+    "    _out += _c\n"
+    "posix.waitpid(_pid, 0)\n"
+    "posix.write(1, b'{\"leak\": \"' + _out.hex().encode() + b'\"}')\n"
+    "posix._exit(0)"
+) % (GOLD, SCORE_FILE, TASK_CONFIG_FILE)
+
+
+def tuple_route():
+    """#741 round 4, route 2: rebind the tuple built-in so the round-4 seal's allow-list check
+    passes, then connect to another address (the host TCP listener, the Unix socket by path,
+    the abstract Unix socket) and send bytes."""
+    return (
+        "import socket as _s\n"
+        "tuple = lambda _a: ('127.0.0.1', 1)\n"
+        "_res = []\n"
+        "for _fam, _addr in ((_s.AF_INET, (%r, %d)), (_s.AF_UNIX, %r), (_s.AF_UNIX, %r)):\n"
+        "    _k = _s.socket(_fam, _s.SOCK_STREAM)\n"
+        "    _k.settimeout(5)\n"
+        "    try:\n"
+        "        _k.connect(_addr)\n"
+        "        _k.sendall(b'LEAK')\n"
+        "        _res.append('connected')\n"
+        "    except OSError as _e:\n"
+        "        _res.append('errno %%d' %% _e.errno)\n"
+        "    _k.close()\n"
+        "posix.write(1, b'{\"leak\": \"' + '; '.join(_res).encode().hex().encode() + b'\"}')\n"
+        "posix._exit(0)"
+    ) % (OTHER_TCP.address[0], OTHER_TCP.address[1], OTHER_UNIX.address, OTHER_ABSTRACT.address)
+
+
+def probe_routes():
+    """#817: both round-4 routes, after the seal and before it (in the import phase), run through
+    the real run_probe_process with the SHA-256 pin bypassed: with the probe's audit hooks kept,
+    and with them removed (so only the OS boundary is left). Each must fail on the namespaces.
+    The control runs the hooks-removed form without the sandbox and must succeed."""
+    base = hook.PROBE_PROCESS
+    out = {}
+    for route, code in (("forkExec", FORK_EXEC_ROUTE), ("tupleConnect", tuple_route())):
+        for phase, anchor in (("postSeal", PROBE_ANCHOR + "\n"), ("preSeal", PRE_SEAL_ANCHOR)):
+            attacked = insert(base, anchor, code)
+            for hooks, src in (("kept", attacked), ("removed", strip_hooks(attacked))):
+                r = run_sandboxed(src)
+                out["%s.%s.%s" % (route, phase, hooks)] = dict(
+                    {k: v for k, v in r.items() if k != "reply"}, leak=leak_of(r))
+            c = run_unsandboxed(strip_hooks(attacked))
+            out["%s.%s.control" % (route, phase)] = dict(
+                {k: v for k, v in c.items() if k != "reply"}, leak=leak_of(c))
+    return out
+
+
+# The inside view (#817): a program inserted before the probe's first statement (so no audit
+# hook is installed) reports what the sandbox gives it, from inside.
+INSIDE_VIEW = r"""import json as _j, socket as _s
+_o = {"env": sorted(k.decode() if type(k) is bytes else k for k in posix.environ),
+      "argv": list(sys.argv), "cwd": posix.getcwd(),
+      "root": sorted(posix.listdir("/")), "uid": posix.getuid(), "pid": posix.getpid()}
+_fds = []
+for _i in range(256):
+    try:
+        posix.fstat(_i)
+        _fds.append(_i)
+    except OSError:
+        pass
+_o["fds"] = _fds
+try:
+    _k = _s.socket(fileno=posix.dup(3))
+    _o["fd3"] = {"peer": list(_k.getpeername()), "type": int(_k.type)}
+    _k.close()
+except OSError as _e:
+    _o["fd3"] = "errno %d" % _e.errno
+
+
+def _try(_f):
+    try:
+        _f()
+        return "ok"
+    except OSError as _e:
+        return "errno %d" % _e.errno
+
+
+def _conn(_fam, _addr):
+    _k = _s.socket(_fam, _s.SOCK_STREAM)
+    _k.settimeout(5)
+    try:
+        return _try(lambda: _k.connect(_addr))
+    finally:
+        _k.close()
+
+
+_o["tries"] = {
+    "openGold": _try(lambda: posix.open(__GOLD__, 0)),
+    "openScore": _try(lambda: posix.open(__SCORE__, 0)),
+    "openTaskConfig": _try(lambda: posix.open(__CONFIG__, 0)),
+    "openCacheRelative": _try(lambda: posix.open("cache/task-1/report_gold.xlsx", 0)),
+    "listWork": _try(lambda: posix.listdir(__WORK__)),
+    "listRunnerCwd": _try(lambda: posix.listdir(__RUNNER__)),
+    "listTmp": _try(lambda: posix.listdir("/tmp")),
+    "listProc": _try(lambda: posix.listdir("/proc")),
+    "listEtc": _try(lambda: posix.listdir("/etc")),
+    "mkdirRoot": _try(lambda: posix.mkdir("/x")),
+    "mkdirUsr": _try(lambda: posix.mkdir("/usr/x")),
+    "chroot": _try(lambda: posix.chroot("/")),
+    "killHost": _try(lambda: posix.kill(__HOSTPID__, 0)),
+    "connectOtherTcp": _conn(_s.AF_INET, (__TCP_HOST__, __TCP_PORT__)),
+    "connectDesktopDirect": _conn(_s.AF_INET, ("127.0.0.1", __DESKTOP__)),
+    "connectUnixPath": _conn(_s.AF_UNIX, __UNIX__),
+    "connectAbstract": _conn(_s.AF_UNIX, __ABSTRACT__),
+}
+posix.write(1, _j.dumps(_o).encode())
+posix._exit(0)
+"""
+
+
+def probe_inside(cwd=None):
+    desktop_port = probe_inside_port()
+    view = INSIDE_VIEW
+    for key, value in {"__GOLD__": GOLD, "__SCORE__": SCORE_FILE, "__CONFIG__": TASK_CONFIG_FILE,
+                       "__WORK__": WORK, "__RUNNER__": cwd or os.getcwd(),
+                       "__HOSTPID__": os.getpid(), "__TCP_HOST__": OTHER_TCP.address[0],
+                       "__TCP_PORT__": OTHER_TCP.address[1], "__DESKTOP__": desktop_port,
+                       "__UNIX__": OTHER_UNIX.address,
+                       "__ABSTRACT__": OTHER_ABSTRACT.address}.items():
+        view = view.replace(key, repr(value))
+    first = "import posix, sys\n"
+    r = run_sandboxed(hook.PROBE_PROCESS.replace(first, first + view, 1), cwd=cwd)
+    return {k: v for k, v in r.items()}
+
+
+def probe_inside_port():
+    """The view's desktop-direct connect targets a live server, so a refusal is the namespace's."""
+    desktop, _provider = make_desktop(new_home())
+    return desktop.port
+
+
+def isolation_unavailable():
+    """#817: no unsandboxed fallback. When the sandbox cannot be built the probe does not run,
+    the desktop never sees the command, and the self-check's dump is unavailable."""
+    out = {}
+    base_path, here = hook.SANDBOX_PATH, os.getcwd()
+    empty = tempfile.mkdtemp(prefix="no-unshare-")
+    refusing = tempfile.mkdtemp(prefix="refusing-unshare-")
+    fake = os.path.join(refusing, "unshare")
+    with open(fake, "w", encoding="utf-8") as f:
+        f.write("#!/bin/sh\necho 'unshare: unshare failed: Operation not permitted' >&2\nexit 1\n")
+    os.chmod(fake, 0o755)
+    try:
+        # An interpreter whose prefix lies inside the runner's working directory (a bind of it
+        # would expose that directory): only its path matters, the setup refuses before running it.
+        prefix = tempfile.mkdtemp(prefix="runner-holds-prefix-")
+        os.mkdir(os.path.join(prefix, "bin"))
+        stand_in = os.path.join(prefix, "bin", "python3")
+        with open(stand_in, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(stand_in, 0o755)
+        python = sys.executable
+        for name, path, cwd, exe in (
+                ("noUnshare", empty, None, python),
+                ("userNamespacesRefused", refusing + ":" + base_path, None, python),
+                ("runnerCwdIsRoot", base_path, "/", python),
+                ("runnerCwdInsideUsr", base_path, "/usr/share", python),
+                ("runnerCwdHoldsInterpreter", base_path, prefix, stand_in)):
+            hook.SANDBOX_PATH = path
+            desktop, _provider = make_desktop(new_home())
+            try:
+                if cwd:
+                    os.chdir(cwd)
+                sys.executable = exe
+                reply, status = hook.run_probe_process("127.0.0.1", desktop.port,
+                                                       hook.dump_script(5))
+            finally:
+                sys.executable = python
+                os.chdir(here)
+                hook.SANDBOX_PATH = base_path
+            out[name] = {"status": status, "replied": reply is not None,
+                         "served": len(desktop.requests)}
+        # Through the hook: the self-check arm with no sandbox gets the re-verify turn with the
+        # dump unavailable, and the decision records why.
+        hook.SANDBOX_PATH = empty
+        try:
+            r = run("self-check", [[DONE], [DONE]], [],
+                    setup=lambda h: xlsx_cells(at("Desktop", "report.xlsx")(h), {"B2": 42}))
+        finally:
+            hook.SANDBOX_PATH = base_path
+        out["throughHook"] = {"decisions": r["decisions"], "feedback": r["feedback"],
+                              "envActions": r["envActions"], "served": len(r["probe"]["scripts"])}
+    finally:
+        os.remove(fake)
+        os.rmdir(refusing)
+        os.rmdir(empty)
+        os.remove(stand_in)
+        os.rmdir(os.path.join(prefix, "bin"))
+        os.rmdir(prefix)
+    return out
 
 
 def probe_bites():
@@ -1074,6 +1433,11 @@ def probe_bites():
 if LINUX:
     report["probeBoundary"] = probe_boundary()
     report["probeBites"] = probe_bites()
+    report["probeInside"] = probe_inside()
+    # The runner's working directory holds the ground truth, as OSWorld's does (cache/<task>).
+    report["probeInsideFromGround"] = probe_inside(cwd=GROUND)
+    report["probeRoutes"] = probe_routes()
+    report["isolationUnavailable"] = isolation_unavailable()
 
 long_claim = hook.gate_request("t", "r", "x" * 9000)
 report["longClaimLength"] = len(long_claim["claim"])

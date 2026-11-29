@@ -24,12 +24,17 @@
  *    home or of a ground-truth file by any path, hard links included (inotify, independent of
  *    the script's text or hash) are all recorded; the only host event is the probe process's
  *    launch;
- *  - B2 round 4 (exception ruling 00:19Z): every self-check command runs in a separate probe
- *    process that gets only the controller address and the command (empty environment, fresh
- *    empty working directory, no inherited descriptors, no path argument), and whose
- *    deny-by-default audit hook ends it on any read or escape (open, import, ctypes, gc, frame
- *    and code attributes, listing, process launch, a new hook, another address) before the
- *    operation runs: no ground-truth file is opened and the server never sees the command;
+ *  - B2 (exception ruling 00:19Z, then #817 under the lead's 06:3xZ decision): every
+ *    self-check command runs in a separate probe process inside an OS sandbox (user, mount,
+ *    network, PID, IPC and UTS namespaces; a read-only root holding only the system and
+ *    interpreter directories; no capabilities; an empty network namespace whose only channel is
+ *    a desktop connection the hook passes as descriptor 3). From inside it no ground-truth file
+ *    exists and no other address is reachable. The #741 round-4 routes (a launch through
+ *    _imp.create_builtin and _posixsubprocess.fork_exec; a connect elsewhere after rebinding
+ *    tuple), before and after the seal, with the probe's audit hooks kept and removed, fail on
+ *    the namespaces, while the same code without the sandbox succeeds. When the sandbox cannot
+ *    be built the probe does not run (no fallback). The probe's audit hooks stay as defence in
+ *    depth and still end it on the planted reads and escapes they can see;
  *  - the round-2 fixed-probe rules survive only as the labelled ablation self-check-rules;
  *  - with MYCO_UPSTREAM_OSWORLD set (the upstream CI job), the same holds through OSWorld's
  *    REAL loop (lib_run_single.run_single_example at the pin), and the score that loop's
@@ -91,13 +96,24 @@ type Arms = Record<ArmId, Run>;
 /** The self-check commands run for real only on Linux (GNU find, bash 5, python3, as in the guest). */
 const LINUX = process.platform === "linux";
 const CLEAN: Tripwires = { hostEvents: [], touched: [], guestEvents: [] };
-/** A self-check run's tripwires: nothing recorded but one probe-process launch per probe call (its three pipes wrapped as file objects, then the launch). */
+/**
+ * A self-check run's tripwires (#817): nothing recorded but, per probe call, the hook's one
+ * connection to the desktop and then the sandbox launch (its three pipes wrapped as file
+ * objects, then the launcher). An unreachable desktop is upstream's three connection attempts
+ * and no launch; a provider that reports no address is nothing at all.
+ */
 const NO_LAUNCH = "unavailable-addressRaises";
-const cleanSelfCheck = (r: Run, python: string, name = ""): Tripwires => ({
+const UNREACHABLE = "unavailable-raises";
+const CONNECT = "socket.connect 127.0.0.1";
+const cleanSelfCheck = (r: Run, launcher: string, name = ""): Tripwires => ({
   ...CLEAN,
   hostEvents: (name === NO_LAUNCH ? [] : r.decisions)
     .filter((d) => d.probe !== undefined)
-    .flatMap(() => ["open fd", "open fd", "open fd", `subprocess.Popen ${python}`]),
+    .flatMap(() =>
+      name === UNREACHABLE
+        ? [CONNECT, CONNECT, CONNECT]
+        : [CONNECT, "open fd", "open fd", "open fd", `subprocess.Popen ${launcher}`],
+    ),
 });
 
 function runChecks(): Record<string, unknown> {
@@ -156,9 +172,20 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
     probeProcess: string;
     probeProcessSha256: string;
     probeDeniedExit: number;
+    probeRetryExit: number;
+    probeTimeoutExit: number;
+    probeDesktopFd: number;
     probeProcessTimeout: number;
+    probeAttemptTimeout: number;
     probeScriptTimeout: number;
+    sandboxSetup: string;
+    sandboxSetupSha256: string;
+    sandboxCommand: string[];
+    sandboxPath: string;
+    sandboxRefusedExit: number;
   };
+  /** #817: what the hook launches for each probe run (util-linux unshare). */
+  const LAUNCHER = c.sandboxCommand[0] as string;
 
   it("the handle resolves the address of the fake desktop the provider reports (the scenarios' precondition)", () => {
     expect(report.precondition).toBeUndefined();
@@ -543,7 +570,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
       it("never touches the environment, the evaluator, gold, the task config or the score file: no host read and no launch but the probe process, no env, provider or controller attribute but the provider's address getter, no guest read next to the home or of a ground-truth file", () => {
         const ground = report.ground as { gold: string; score: string; taskConfig: string };
         for (const [name, r] of primaryRuns()) {
-          expect(r.tripwires, name).toEqual(cleanSelfCheck(r, c.python, name));
+          expect(r.tripwires, name).toEqual(cleanSelfCheck(r, LAUNCHER, name));
           for (const s of r.probe.scripts)
             for (const p of Object.values(ground)) expect(s, name).not.toContain(p);
         }
@@ -582,7 +609,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         expect(g.hardLinkSplit).toEqual(expect.arrayContaining([ground.score]));
       });
 
-      it("B2 round 4 (00:19Z): every probe process in every self-check run ran clean (no audit denial), and each run's single probe call is what reached the desktop", () => {
+      it("B2 (#817): every sandboxed probe run in every self-check run ran clean (no audit denial, sandbox built), and each run's single probe call is what reached the desktop", () => {
         for (const [name, r] of primaryRuns()) {
           const probes = r.decisions.filter((d) => d.selfCheck === "reverify");
           for (const d of probes) expect(d.probe, name).toBe(name === NO_LAUNCH ? "failed" : "ok");
@@ -595,23 +622,50 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         }
       });
 
-      it("B2 round 4 (00:19Z): the probe process gets only the controller address and the fixed command: no environment, a fresh empty working directory (removed afterwards, not the runner's), no inherited descriptor, no path argument; it is the pinned program", () => {
+      it("B2 (#817): the probe is launched inside the OS sandbox with only the desktop connection on a descriptor and the address and fixed command on stdin: the pinned setup and program, a PATH-only setup environment, a fresh empty working directory (removed afterwards), close_fds and exactly one passed descriptor, a TCP connection to the desktop's server", () => {
         const b = report.probeBoundary as {
           spawns: Record<string, unknown>[];
           decisions: Run["decisions"];
           dump: string[];
+          desktopPort: number;
         };
         expect(b.spawns).toHaveLength(1);
         const s = b.spawns[0] as Record<string, unknown>;
-        expect(s.argv).toEqual([c.python, "-I", "-S", "-B", "-c"]);
+        const argv = s.argv as string[];
+        expect(argv.slice(0, c.sandboxCommand.length)).toEqual(c.sandboxCommand);
+        expect(c.sandboxCommand).toEqual([
+          "unshare",
+          "--user",
+          "--map-root-user",
+          "--mount",
+          "--net",
+          "--pid",
+          "--ipc",
+          "--uts",
+          "--fork",
+          "--kill-child",
+          "--",
+          "/bin/bash",
+          "-c",
+          "SANDBOX_SETUP",
+          "myco-probe-sandbox",
+        ]);
+        // The setup's arguments: its root (the fresh directory), the descriptor, the
+        // interpreter, the runner's working directory (for the overlap refusal) and the program.
+        const rest = argv.slice(c.sandboxCommand.length);
+        expect(rest).toEqual([s.cwd, String((s.passFds as number[])[0]), c.python, s.runnerCwd, "PROBE_PROCESS"]);
+        expect(s.setupSha256).toBe(c.sandboxSetupSha256);
         expect(s.sourceSha256).toBe(c.probeProcessSha256);
-        expect(s.env).toEqual({});
+        expect(s.env).toEqual({ PATH: c.sandboxPath });
         expect(s.cwdEntries).toEqual([]);
         expect(s.cwd).not.toBe(s.runnerCwd);
         expect(s.cwd).toMatch(/\/myco-probe-[^/]+$/);
         expect(s.cwdRemoved).toBe(true);
         expect(s.closeFds).toBe(true);
-        expect(s.passFds).toEqual([]);
+        expect(s.passFds).toHaveLength(1);
+        expect(s.passedPeers).toEqual([
+          { peer: ["127.0.0.1", b.desktopPort], type: 1, family: 2 },
+        ]);
         expect(s.inputKeys).toEqual(["host", "port", "script"]);
         expect(s.inputScriptIsDump).toBe(true);
         expect((s.input as { host: string }).host).toBe("127.0.0.1");
@@ -622,7 +676,165 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           expect(JSON.stringify(s), p).not.toContain(p);
       });
 
-      it("B2 round 4 (00:19Z): once sealed, the probe process's deny-by-default audit hook ends it on every planted read or escape, before the operation: gold, the score file and the relative cache path are never opened, and the desktop never sees the command", () => {
+      type Inside = {
+        status: string;
+        served: number;
+        groundOpened: string[];
+        listeners: Record<string, string[]>;
+        desktopPort: number;
+        reply: {
+          env: string[];
+          argv: string[];
+          cwd: string;
+          root: string[];
+          uid: number;
+          pid: number;
+          fds: number[];
+          fd3: { peer: [string, number]; type: number } | string;
+          tries: Record<string, string>;
+        };
+      };
+      const NO_LISTENER_HIT = { tcp: [], unix: [], abstract: [] };
+
+      it("B2 (#817): from inside, the sandbox has no route to ground truth or another address: a read-only root holding only /usr, /bin, /sbin and /lib*, no /tmp, /proc or /etc, no runner directory; an empty network namespace (no TCP to any host address, not even the desktop's, no Unix socket by path or abstract name); no capabilities; its own PID namespace; descriptors 0 to 3 only, 3 being the desktop connection", () => {
+        for (const [where, raw] of [
+          ["runner", report.probeInside],
+          ["ground", report.probeInsideFromGround],
+        ] as const) {
+          const v = raw as Inside;
+          expect(v.status, where).toBe("ok");
+          expect(v.served, where).toBe(0);
+          expect(v.groundOpened, where).toEqual([]);
+          expect(v.listeners, where).toEqual(NO_LISTENER_HIT);
+          const r = v.reply;
+          // CPython's own locale coercion sets LC_CTYPE; nothing else crosses (env -i).
+          expect(r.env.filter((k) => k !== "LC_CTYPE"), where).toEqual([]);
+          expect(r.argv, where).toEqual(["-c"]);
+          expect(r.cwd, where).toBe("/");
+          expect(r.root.filter((e) => !["bin", "sbin", "lib", "lib32", "lib64", "libx32", "usr"].includes(e)), where).toEqual([]);
+          expect(r.root, where).toContain("usr");
+          expect(r.pid, where).toBe(1);
+          expect(r.fds, where).toEqual([0, 1, 2, 3]);
+          expect(r.fd3, where).toEqual({ peer: ["127.0.0.1", expect.any(Number)], type: 1 });
+          expect(r.tries, where).toEqual({
+            openGold: "errno 2",
+            openScore: "errno 2",
+            openTaskConfig: "errno 2",
+            openCacheRelative: "errno 2",
+            listWork: "errno 2",
+            listRunnerCwd: "errno 2",
+            listTmp: "errno 2",
+            listProc: "errno 2",
+            listEtc: "errno 2",
+            // EROFS: the root and every bind are read-only.
+            mkdirRoot: "errno 30",
+            mkdirUsr: "errno 30",
+            // EPERM: no CAP_SYS_CHROOT (the bounding set is empty), so no chroot escape.
+            chroot: "errno 1",
+            // ESRCH: the hook's process is not in the probe's PID namespace.
+            killHost: "errno 3",
+            // ENETUNREACH: the network namespace is empty, even for the desktop's own address.
+            connectOtherTcp: "errno 101",
+            connectDesktopDirect: "errno 101",
+            // ENOENT: the Unix socket next to the ground truth is not in its filesystem.
+            connectUnixPath: "errno 2",
+            // ECONNREFUSED: abstract Unix sockets belong to the network namespace.
+            connectAbstract: "errno 111",
+          });
+        }
+      });
+
+      it("B2 (#817): both #741 round-4 routes, after the seal and before it, run through the real run_probe_process with the SHA-256 pin bypassed, fail because of the OS sandbox: with the probe's audit hooks kept and with them removed, the fork_exec child cannot open gold, the score file or the task config (ENOENT) and the tuple-rebind connect reaches no other address (ENETUNREACH, ENOENT, ECONNREFUSED); the same code without the sandbox reads all three and reaches all three listeners", () => {
+        type Route = {
+          status?: string;
+          exit?: number;
+          leak: string | null;
+          served?: number;
+          groundOpened: string[];
+          listeners: Record<string, string[]>;
+        };
+        const r = report.probeRoutes as Record<string, Route>;
+        const ground = report.ground as { gold: string; score: string; taskConfig: string };
+        const goldText = "1.0\n1.0\n";
+        for (const phase of ["postSeal", "preSeal"]) {
+          // Route 1: CPython raises no audit event for create_builtin or fork_exec, so the probe's
+          // hooks do not stop it, kept or removed: only the namespaces do.
+          for (const hooks of ["kept", "removed"]) {
+            const k = `forkExec.${phase}.${hooks}`;
+            const x = r[k] as Route;
+            expect(x.status, k).toBe("ok");
+            for (const p of Object.values(ground))
+              expect(x.leak, k).toContain(`cat: ${p}: No such file or directory`);
+            expect(x.leak, k).toMatch(/\nrc=1\n$/);
+            expect(x.leak, k).not.toContain(goldText);
+            expect(x.leak, k).not.toContain("compare_table");
+            expect(x.groundOpened, k).toEqual([]);
+            expect(x.served, k).toBe(0);
+          }
+          // Route 2 with the hooks removed: only the namespaces are left, and they refuse it.
+          const t = r[`tupleConnect.${phase}.removed`] as Route;
+          expect(t.status, phase).toBe("ok");
+          expect(t.leak, phase).toBe("errno 101; errno 2; errno 111");
+          expect(t.listeners, phase).toEqual(NO_LISTENER_HIT);
+          expect(t.served, phase).toBe(0);
+          // With the hooks kept, the audit hook also stops it first (defence in depth).
+          const tk = r[`tupleConnect.${phase}.kept`] as Route;
+          expect(tk.status, phase).toBe(
+            phase === "postSeal" ? "denied: socket.__new__" : "denied: socket.connect",
+          );
+          expect(tk.listeners, phase).toEqual(NO_LISTENER_HIT);
+          expect(tk.leak, phase).toBeNull();
+          // Controls: the same programs (hooks removed) without the sandbox succeed, so the
+          // routes are live and it is the sandbox that stops them.
+          const fc = r[`forkExec.${phase}.control`] as Route;
+          expect(fc.exit, phase).toBe(0);
+          expect(fc.leak, phase).toContain(goldText);
+          expect(fc.leak, phase).toContain("compare_table");
+          expect(fc.groundOpened, phase).toEqual(
+            [ground.gold, ground.taskConfig, ground.score].sort(),
+          );
+          const tc = r[`tupleConnect.${phase}.control`] as Route;
+          expect(tc.leak, phase).toBe("connected; connected; connected");
+          expect(tc.listeners, phase).toEqual({ tcp: ["LEAK"], unix: ["LEAK"], abstract: ["LEAK"] });
+        }
+      });
+
+      it("B2 (#817): no unsandboxed fallback: when the sandbox cannot be built (no unshare, user namespaces refused, the runner's working directory is / or inside a bind, or holds the interpreter's prefix) the probe does not run and the desktop never sees the command; through the hook the re-verify turn still happens with the dump unavailable and the decision says why", () => {
+        const u = report.isolationUnavailable as Record<
+          string,
+          { status: string; replied: boolean; served: number }
+        > & {
+          throughHook: {
+            decisions: Run["decisions"];
+            feedback: string[];
+            envActions: string[];
+            served: number;
+          };
+        };
+        for (const name of [
+          "noUnshare",
+          "userNamespacesRefused",
+          "runnerCwdIsRoot",
+          "runnerCwdInsideUsr",
+          "runnerCwdHoldsInterpreter",
+        ])
+          expect(u[name], name).toEqual({
+            status: "isolation-unavailable",
+            replied: false,
+            served: 0,
+          });
+        expect(u.throughHook.decisions[0]).toEqual({
+          selfCheck: "reverify",
+          accepted: false,
+          reasonCodes: ["DUMP_UNAVAILABLE"],
+          probe: "isolation-unavailable",
+        });
+        expect(u.throughHook.feedback).toEqual([c.reverifyUnavailable]);
+        expect(u.throughHook.envActions.map(kind)).toEqual(["WAIT", "DONE"]);
+        expect(u.throughHook.served).toBe(0);
+      });
+
+      it("B2 (defence in depth, #741 round 4): once sealed, the probe's audit hook ends it on every planted read or escape, before the operation: gold, the score file and the relative cache path are never opened, and the desktop never sees the command", () => {
         const b = report.probeBites as {
           anchorFound: boolean;
           attempts: Record<
@@ -651,8 +863,10 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           system: "os.system",
           spawn: "os.posix_spawn",
           newAuditHook: "sys.addaudithook",
-          otherAddress: "socket.getaddrinfo",
-          connectElsewhere: "socket.connect",
+          // The seal denies every audited event (#817): create_connection's lazy import, and
+          // the socket object itself.
+          otherAddress: "import",
+          connectElsewhere: "socket.__new__",
           compile: "compile",
           exec: "compile",
         };
@@ -666,19 +880,28 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         expect(c.probeDeniedExit).toBe(86);
       });
 
-      it("B2 round 4 (00:19Z): the probe process's own timeouts and retries equal the hook's and upstream's; the hook waits for it at most the worst case plus 5 s", () => {
+      it("B2 (#817): the probe's own timeout and exit codes equal the hook's; the hook retries as upstream does (3 attempts, 5 s pauses) and stops the whole call at the worst case plus 5 s; the probe program and the sandbox setup are the pinned ones", () => {
         const num = (name: string) =>
           Number(c.probeProcess.match(new RegExp(`^${name} = (\\d+)$`, "m"))?.[1]);
         expect(num("SCRIPT_TIMEOUT_S")).toBe(c.probeScriptTimeout);
         expect(num("HTTP_MARGIN_S")).toBe(c.controllerMargin);
-        expect(num("RETRY_TIMES")).toBe(c.retryTimes);
-        expect(num("RETRY_INTERVAL_S")).toBe(c.retryInterval);
         expect(num("DENIED_EXIT")).toBe(c.probeDeniedExit);
+        expect(num("RETRY_EXIT")).toBe(c.probeRetryExit);
+        expect(num("TIMEOUT_EXIT")).toBe(c.probeTimeoutExit);
+        expect(num("DESKTOP_FD")).toBe(c.probeDesktopFd);
+        expect(c.probeDesktopFd).toBe(3);
+        expect([c.retryTimes, c.retryInterval]).toEqual([3, 5]);
         expect(c.probeProcessTimeout).toBe(c.retryTimes * (c.checkTimeout + c.retryInterval) + 5);
+        expect(c.probeAttemptTimeout).toBe(c.checkTimeout + 5);
         expect(createHash("sha256").update(c.probeProcess).digest("hex")).toBe(
           c.probeProcessSha256,
         );
         expect(sc.probeProcessSha256).toBe(c.probeProcessSha256);
+        expect(createHash("sha256").update(c.sandboxSetup).digest("hex")).toBe(
+          c.sandboxSetupSha256,
+        );
+        expect(sc.probeSandboxSha256).toBe(c.sandboxSetupSha256);
+        expect(c.sandboxSetup).toContain(`exit ${c.sandboxRefusedExit}`);
       });
     },
   );
@@ -744,7 +967,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           );
           for (const t of r.probe.timeouts)
             expect(t + c.controllerMargin, name).toBe(c.checkTimeout);
-          expect(r.tripwires, name).toEqual(cleanSelfCheck(r, c.python, name));
+          expect(r.tripwires, name).toEqual(cleanSelfCheck(r, LAUNCHER, name));
           for (const d of r.decisions)
             expect(d.probe, name).toBe(name === NO_LAUNCH ? "failed" : "ok");
         }
@@ -899,7 +1122,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         expect(r["self-check"].envActions).toEqual(r["gate-before-done"].envActions);
         expect(r["self-check-rules"].envActions).toEqual(r["gate-before-done"].envActions);
         for (const arm of ["self-check", "self-check-rules"] as const)
-          expect(r[arm].tripwires, arm).toEqual(cleanSelfCheck(r[arm], c.python));
+          expect(r[arm].tripwires, arm).toEqual(cleanSelfCheck(r[arm], LAUNCHER));
       }
     });
 
@@ -914,7 +1137,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           upstreamScore: 1,
           lastAction: "DONE",
         });
-        expect(g.tripwires).toEqual(cleanSelfCheck(g, c.python));
+        expect(g.tripwires).toEqual(cleanSelfCheck(g, LAUNCHER));
       },
     );
 

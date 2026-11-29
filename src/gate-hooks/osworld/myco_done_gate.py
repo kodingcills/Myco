@@ -51,34 +51,54 @@ hold the call for at most 3 x (120 + 5) = 375 s before it fails closed; a read t
 returns at once. The hook kills the process after ``PROBE_PROCESS_TIMEOUT_S`` (380 s). Arm
 ``no-gate`` checks nothing.
 
-Integrity (lead rulings 18:11Z, B2, and the 00:19Z exception ruling of 2026-11-29). What is
-enforced, and how:
+Integrity (lead rulings 18:11Z, B2; the 00:19Z exception ruling of 2026-11-29; and the lead's
+06:3xZ decision of 2026-11-29, #817: B2 closed at the operating-system boundary, because Python
+audit hooks are not a sandbox). What is enforced, and how:
 
 * The self-check's commands run in a separate process, never in this one. ``ControllerHandle``
-  resolves the controller address (the provider's address getter, as DesktopEnv parses it)
-  and ``run_probe_process`` starts ``<python> -I -S -B -c PROBE_PROCESS`` with that address
-  and the fixed command on stdin and nothing else: an empty environment, a fresh empty
-  working directory, no file descriptor but its three pipes, no path argument, no object or
-  handle. That process holds no reference to DesktopEnv, the provider, the evaluator, the task
-  configuration or this hook, so no frame walk, referrer walk or state read in it can reach
-  them (test/benchmark/osworld-gate-hook.test.ts, the probe-boundary case).
-* Its first statement installs a deny-by-default audit hook, then a stateless seal that allows
-  only the controller socket. Opening any file (gold files, the evaluator configuration and
-  the upstream cache directory among them, wherever they are on the host), importing,
-  ``ctypes``, ``gc``, ``sys._getframe``, frame and code attribute reads, listing a directory,
-  starting a process and adding an audit hook all end the process before the operation runs
-  (the probe-bite case, and the verifier's V1 to V4 as regression mutants in
-  scripts/upstream-mutation-proof.sh). The agent gets only the dump text, or that it is
-  unavailable.
+  resolves the controller address (the provider's address getter, as DesktopEnv parses it);
+  ``run_probe_process`` opens one TCP connection to it and starts the probe program
+  (``PROBE_PROCESS``) inside an OS sandbox (``SANDBOX_COMMAND``, ``SANDBOX_SETUP``) with that
+  connection as descriptor 3 and ``{host, port, script}`` on stdin, nothing else. That process
+  holds no reference to DesktopEnv, the provider, the evaluator, the task configuration or this
+  hook, so no frame walk, referrer walk or state read in it can reach them.
+* The boundary is the kernel's, not Python's: fresh user, mount, network, PID, IPC and UTS
+  namespaces; a read-only root that holds only /usr, /bin, /sbin, /lib* and the interpreter's
+  prefix, read-only, with the host root detached (no /tmp, /home, /proc, /etc, no runner
+  working directory: gold files, the evaluator configuration and the upstream cache are not in
+  its filesystem at all, and a bind that would overlap the runner's working directory refuses
+  the run); an empty network namespace, so no TCP, UDP or abstract Unix socket reaches any host
+  address and its only channel is descriptor 3 to the desktop; no capabilities and
+  no_new_privs; an empty environment. Whatever code runs in it, including a process it starts,
+  cannot open a ground-truth file or connect anywhere else (test/benchmark/osworld-gate-hook.
+  test.ts: the inside view, and the #741 round-4 routes, a launch through
+  ``_imp.create_builtin`` and ``_posixsubprocess.fork_exec`` and a connect elsewhere after
+  rebinding ``tuple``, before and after the seal, with the probe's audit hooks kept and with
+  them removed, against the real ``run_probe_process``; each fails on the namespaces, with the
+  kernel's error as evidence, while the same code without the sandbox reads the gold file or
+  reaches the other listener).
+* When the sandbox cannot be built (no util-linux, user namespaces refused, a bind overlapping
+  the runner's working directory), the probe does not run: status ``isolation-unavailable``,
+  the dump is unavailable, and the R1 analysis refuses the self-check arm (prereg.ts). There
+  is no unsandboxed fallback.
+* Defence in depth, not the boundary: the SHA-256 pins of ``PROBE_PROCESS`` and
+  ``SANDBOX_SETUP`` in the pre-registration, the static shape check
+  (test/benchmark/independence.test.ts), and the probe's audit hooks (its first statement
+  installs one that allows only importing json and socket and wrapping descriptor 3, then a
+  seal denies every audited event). The audit hooks do not see events CPython does not raise
+  (the round-4 routes); the namespaces stop those.
 * The handle exposes exactly one call; no controller class or object is in this process.
   Arms ``no-gate`` and ``gate-before-done`` take no handle. Arms are chosen by configuration.
 
-What is not enforced at runtime: this module's own code (``DoneGate`` and the handle) runs in
-the runner's process, which holds the environment, and the handle holds the provider's
-address getter. A change to this module could reach the environment as a change to the runner
-could; that is held by the static check (test/benchmark/independence.test.ts) and review, not
-by a process boundary. Metadata calls CPython does not audit (``os.stat``) are not blocked in
-the probe process; they return no file content.
+What is not enforced at runtime: this module's own code (``DoneGate``, the handle and
+``run_probe_process``) runs in the runner's process, which holds the environment, and the
+handle holds the provider's address getter. A change to this module could reach the environment
+or weaken the sandbox as a change to the runner could; that is held by the static check
+(test/benchmark/independence.test.ts), the pins and review, not by a process boundary. Inside
+the sandbox, metadata calls (``os.stat``, ``os.readlink``, ``os.getcwd``) see only the sandbox's
+own filesystem. There is no seccomp filter, so socket families the kernel does not namespace
+(AF_VSOCK, to a hypervisor or VM peer) are not blocked; they reach no host file and no host TCP,
+UDP or Unix address.
 
 Independence: this file imports only the Python standard library. It never imports
 ``desktop_env`` (the evaluator, getters, metrics), never reads evaluator output, gold
@@ -95,6 +115,7 @@ import json
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -380,24 +401,38 @@ class GateError(Exception):
     """The gate could not be asked or did not answer well-formed. Never an acceptance."""
 
 
-# The probe process (B2, structural; lead exception ruling 2026-11-29T00:19Z). Every
-# self-check command reaches the desktop from THIS program, run as a separate interpreter:
-#   <runner's python> -I -S -B -c PROBE_PROCESS
-# with an empty environment, a fresh empty working directory, no inherited file descriptor
-# beyond its three pipes, and no path argument. Its stdin carries exactly one JSON object,
-# {"host", "port", "script"}: the controller address and the fixed command. Its stdout carries
-# the desktop server's /run_bash_script reply (JSON), nothing else. Before anything else it
-# installs a deny-by-default audit hook (_guard) that allows only what importing json, socket,
-# time and encodings.idna from the standard library needs, plus the controller socket; then a
-# second, stateless hook (seal) that allows only creating a socket, connecting it to the
-# controller address resolved before the seal, and sleeping between retries. Any other audit
-# event (open, import, ctypes.dlopen, ctypes.call_function, gc.get_referrers, sys._getframe, a
-# frame or code attribute read, subprocess, os.listdir, compile, exec, a new audit hook, ...)
-# writes "AUDIT_DENIED <event>" to stderr and ends the process with PROBE_DENIED_EXIT; if that
-# exit is somehow prevented, the hook raises, so the audited operation still does not happen.
-# It speaks the /run_bash_script request exactly as upstream's PythonController.run_bash_script
-# does at the pin (the same JSON body, the script timeout plus the fixed 100 s HTTP margin, 3
-# attempts, 5 s pauses after every failed attempt, a read timeout returns at once).
+# The probe process (B2). Lead exception ruling 2026-11-29T00:19Z put it in a separate process;
+# lead decision 2026-11-29 06:3xZ (#817) moved the boundary to the operating system, because
+# Python audit hooks are not a sandbox (the #741 round-4 verifier ran a process launch through
+# _imp.create_builtin and _posixsubprocess.fork_exec, and a connect to any address by
+# rebinding the tuple built-in, past both hooks).
+#
+# The boundary (SANDBOX_COMMAND and SANDBOX_SETUP, run by run_probe_process): the program runs
+# in fresh user, mount, network, PID, IPC and UTS namespaces. Its filesystem is a read-only
+# tmpfs root holding read-only bind mounts of /usr, /bin, /sbin, /lib* and the interpreter's own
+# prefix, nothing else (no /tmp, /home, /proc, /dev, /etc and never the runner's working
+# directory, where OSWorld keeps cache/<task> and evaluation_examples/; a bind that would
+# overlap it makes the run refuse to start); the host root is detached after pivot_root, so
+# there is no path back to it. Its network namespace is empty (loopback down), so it cannot
+# connect to any TCP or UDP address or any abstract Unix socket of the host; its only channel is
+# descriptor 3, a TCP connection to the desktop's server that the hook opened before the launch.
+# It runs with no capabilities (empty bounding set, no_new_privs), an empty environment, no
+# argument but -I -S -B -c and its source, and its three pipes.
+#
+# Inside it, defence in depth, NOT the boundary: before anything else it installs an audit hook
+# (_guard) that allows only what importing json and socket from the standard library needs and
+# wrapping descriptor 3; after that, a second, stateless hook (seal) denies every audited event.
+# A denied event writes "AUDIT_DENIED <event>" to stderr and ends the process with
+# PROBE_DENIED_EXIT. Routes CPython does not audit (the round-4 routes above) get past both
+# hooks and are stopped by the namespaces (test/benchmark/osworld-gate-hook.test.ts, the
+# round-4 route cases, run against run_probe_process with the hooks kept and with them removed).
+#
+# Its stdin carries exactly one JSON object, {"host", "port", "script"}: the controller address
+# (for the Host header) and the fixed command. One run is one attempt: it sends the request
+# upstream's PythonController.run_bash_script sends at the pin (the same JSON body and header,
+# the script timeout plus the fixed 100 s HTTP margin) on descriptor 3 and writes the server's
+# reply (JSON) to stdout and exits 0; on a non-200 or unreadable reply it exits PROBE_RETRY_EXIT,
+# on a read timeout PROBE_TIMEOUT_EXIT. run_probe_process retries as upstream does.
 # Its SHA-256 is pinned in the pre-registration (arms[2].selfCheck.probeProcessSha256).
 PROBE_PROCESS = r"""import posix, sys
 
@@ -407,8 +442,11 @@ IMPORT_PHASE = frozenset((
     "import", "exec", "compile", "marshal.loads", "sys._getframe", "sys._getframemodulename",
     "object.__getattr__", "object.__setattr__", "sys.addaudithook",
 ))
-SOCKET = frozenset(("socket.getaddrinfo", "socket.__new__", "socket.connect", "time.sleep"))
+SOCKET = frozenset(("socket.__new__",))
 DENIED_EXIT = 86
+RETRY_EXIT = 3
+TIMEOUT_EXIT = 4
+DESKTOP_FD = 3
 
 
 def _deny(event):
@@ -440,13 +478,9 @@ def _guard(event, args):
 sys.addaudithook(_guard)
 import json
 import socket
-import time
-import encodings.idna
 
 SCRIPT_TIMEOUT_S = 20
 HTTP_MARGIN_S = 100
-RETRY_TIMES = 3
-RETRY_INTERVAL_S = 5
 
 request = json.loads(sys.stdin.read())
 if (type(request) is not dict or sorted(request) != ["host", "port", "script"]
@@ -457,19 +491,10 @@ if (type(request) is not dict or sorted(request) != ["host", "port", "script"]
                                            "ABCDEFGHIJKLMNOPQRSTUVWXYZ.:-_[]")):
     posix._exit(2)
 host, port, script = request["host"], request["port"], request["script"]
-try:
-    targets = tuple((i[0], i[4][:2]) for i in socket.getaddrinfo(
-        host.strip("[]"), port, 0, socket.SOCK_STREAM))
-except OSError:
-    targets = ()
-allowed = frozenset(addr for _family, addr in targets)
+conn = socket.socket(fileno=DESKTOP_FD)
 
 
-def seal(event, args, allowed=allowed):
-    if event == "socket.__new__" or event == "time.sleep":
-        return
-    if event == "socket.connect" and len(args) > 1 and tuple(args[1])[:2] in allowed:
-        return
+def seal(event, args):
     _deny(event)
     raise SystemExit(DENIED_EXIT)
 
@@ -504,89 +529,188 @@ def parse(raw):
 
 
 def attempt():
-    for family, addr in targets:
-        s = socket.socket(family, socket.SOCK_STREAM)
-        s.settimeout(SCRIPT_TIMEOUT_S + HTTP_MARGIN_S)
-        try:
-            s.connect(addr)
-        except OSError:
-            s.close()
-            continue
-        try:
-            s.sendall(head + body)
-            chunks = []
-            while True:
-                chunk = s.recv(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-        except socket.timeout:
-            return "timeout", None
-        except OSError:
-            return "retry", None
-        finally:
-            s.close()
-        try:
-            return parse(b"".join(chunks))
-        except (ValueError, IndexError):
-            return "retry", None
-    return "retry", None
+    conn.settimeout(SCRIPT_TIMEOUT_S + HTTP_MARGIN_S)
+    try:
+        conn.sendall(head + body)
+        chunks = []
+        while True:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except socket.timeout:
+        return "timeout", None
+    except OSError:
+        return "retry", None
+    try:
+        return parse(b"".join(chunks))
+    except (ValueError, IndexError):
+        return "retry", None
 
 
-result = {"status": "error", "output": "",
-          "error": "Failed to execute bash script after %d retries" % RETRY_TIMES,
-          "returncode": -1}
-for _ in range(RETRY_TIMES):
-    kind, value = attempt()
-    if kind == "ok":
-        result = value
-        break
-    if kind == "timeout":
-        result = {"status": "error", "output": "", "returncode": -1,
-                  "error": "Script execution timed out after %d seconds" % SCRIPT_TIMEOUT_S}
-        break
-    time.sleep(RETRY_INTERVAL_S)
-sys.stdout.write(json.dumps(result))
-sys.stdout.flush()
-posix._exit(0)
+kind, value = attempt()
+if kind == "ok":
+    sys.stdout.write(json.dumps(value))
+    sys.stdout.flush()
+    posix._exit(0)
+posix._exit(TIMEOUT_EXIT if kind == "timeout" else RETRY_EXIT)
 """
-# The probe process's exit status when its audit hook denied an event.
+# The probe process's exit statuses: its audit hook denied an event; the reply was not a usable
+# 200 (upstream retries); the read timed out (upstream returns at once).
 PROBE_DENIED_EXIT = 86
-# The most the hook waits for the probe process: upstream's worst case (3 x (120 + 5) s) plus
-# 5 s for the interpreter to start. Past it, the process is killed and the dump is unavailable.
+PROBE_RETRY_EXIT = 3
+PROBE_TIMEOUT_EXIT = 4
+# The descriptor the desktop connection has inside the sandbox (DESKTOP_FD in PROBE_PROCESS).
+PROBE_DESKTOP_FD = 3
+# The most one self-check call takes: upstream's worst case (3 x (120 + 5) s) plus 5 s for the
+# sandbox and interpreter to start. Past it, the call stops and the dump is unavailable.
 PROBE_PROCESS_TIMEOUT_S = CONTROLLER_RETRY_TIMES * (
     CHECK_TIMEOUT_S + CONTROLLER_RETRY_INTERVAL_S) + 5
+# One probe run: one attempt's allowance plus 5 s for the sandbox and interpreter to start.
+PROBE_ATTEMPT_TIMEOUT_S = CHECK_TIMEOUT_S + 5
+
+# The OS boundary (lead decision 2026-11-29 06:3xZ, #817). The sandbox is built with util-linux
+# (unshare, mount, pivot_root, umount, setpriv) and needs unprivileged user namespaces, which a
+# Linux fleet host has (Ubuntu 24.04 restricts them through AppArmor until
+# kernel.apparmor_restrict_unprivileged_userns=0, as CI's check jobs set; see
+# docs/benchmark/upstream/host-requirements.md). When the sandbox cannot be built the probe
+# does not run (status ``isolation-unavailable``, the dump is unavailable) and the analysis
+# refuses the self-check arm's rows (src/benchmark/upstream/prereg.ts). There is no fallback
+# to an unsandboxed run. Both are pinned in the pre-registration (probeSandboxSha256).
+SANDBOX_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+SANDBOX_READY = "MYCO_SANDBOX_READY"
+# The setup's own refusal status (an overlap with the runner's working directory, a failed
+# mount, pivot or bind); exec failures are 126 and 127. The setup runs under bash, not sh:
+# dash cannot move a descriptor numbered above 9 to 3.
+SANDBOX_REFUSED_EXIT = 87
+SANDBOX_SETUP = r"""set -u
+fail() { exit 87; }
+root=$1 fd=$2 py=$3 runner=$4 probe=$5
+case $fd in '' | *[!0-9]*) fail ;; esac
+case $runner in /?*) ;; *) fail ;; esac
+real=$(readlink -f -- "$py") || fail
+[ -x "$real" ] || fail
+prefix=${real%/bin/*}
+[ "$prefix" != "$real" ] && [ -n "$prefix" ] || fail
+mount -t tmpfs -o size=1m,mode=0755,nosuid,nodev myco-probe "$root" || fail
+bound=
+for d in /usr /bin /sbin /lib /lib32 /lib64 /libx32 "$prefix"; do
+  if [ -L "$d" ]; then
+    case $d in /*/*) fail ;; esac
+    [ -e "$root$d" ] || [ -L "$root$d" ] || ln -s "$(readlink -- "$d")" "$root$d" || fail
+    continue
+  fi
+  [ -d "$d" ] || continue
+  r=$(readlink -f -- "$d") || fail
+  covered=
+  for b in $bound; do
+    case $r/ in "$b"/*) covered=1 ;; esac
+  done
+  [ -z "$covered" ] || continue
+  case $runner/ in "$r"/*) fail ;; esac
+  case $r/ in "$runner"/*) fail ;; esac
+  mkdir -p "$root$r" || fail
+  mount --rbind "$r" "$root$r" || fail
+  bound="$bound $r"
+done
+while read -r _ _ _ _ m _; do
+  case $m in "$root"/*) mount -o remount,bind,ro,nosuid,nodev "$m" || exit 87 ;; esac
+done </proc/self/mountinfo || fail
+mkdir "$root/.old" "$root/proc" || fail
+mount -t proc -o nosuid,nodev,noexec proc "$root/proc" || fail
+cd "$root" || fail
+pivot_root . .old || fail
+cd / || fail
+umount -l /.old || fail
+umount /proc || fail
+rmdir /.old /proc || fail
+mount -o remount,ro,nosuid,nodev / || fail
+[ "$fd" = 3 ] || eval "exec 3<&$fd $fd<&-" || fail
+echo MYCO_SANDBOX_READY >&2
+exec setpriv --no-new-privs --inh-caps=-all --bounding-set=-all -- env -i "$real" -I -S -B -c "$probe"
+"""
+SANDBOX_COMMAND = ("unshare", "--user", "--map-root-user", "--mount", "--net", "--pid", "--ipc",
+                   "--uts", "--fork", "--kill-child", "--", "/bin/bash", "-c", SANDBOX_SETUP,
+                   "myco-probe-sandbox")
+
+
+def connect_desktop(host, port):
+    """The probe's only channel: one TCP connection to the desktop's server, or None."""
+    try:
+        return socket.create_connection((host, port), timeout=CHECK_TIMEOUT_S)
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+def probe_attempt(conn, request, timeout):
+    """One sandboxed probe run on ``conn``. Returns (kind, reply): kind is ``ok``, ``retry``,
+    ``timeout``, ``denied: <event>``, ``isolation-unavailable`` or ``failed``."""
+    fd = conn.fileno()
+    cwd = tempfile.mkdtemp(prefix="myco-probe-")
+    try:
+        done = subprocess.run(
+            list(SANDBOX_COMMAND) + [cwd, str(fd), sys.executable, os.getcwd(), PROBE_PROCESS],
+            input=request, capture_output=True, text=True, env={"PATH": SANDBOX_PATH}, cwd=cwd,
+            close_fds=True, pass_fds=(fd,), timeout=timeout, check=False)
+    except FileNotFoundError:
+        return "isolation-unavailable", None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "failed", None
+    finally:
+        os.rmdir(cwd)
+    if (not re.search(r"^%s$" % SANDBOX_READY, done.stderr, re.MULTILINE)
+            or done.returncode in (SANDBOX_REFUSED_EXIT, 126, 127)):
+        return "isolation-unavailable", None
+    if done.returncode == PROBE_DENIED_EXIT:
+        denied = re.search(r"^AUDIT_DENIED (\S+)$", done.stderr, re.MULTILINE)
+        return "denied: %s" % (denied.group(1) if denied else "?"), None
+    if done.returncode == PROBE_RETRY_EXIT:
+        return "retry", None
+    if done.returncode == PROBE_TIMEOUT_EXIT:
+        return "timeout", None
+    if done.returncode != 0:
+        return "failed", None
+    try:
+        return "ok", json.loads(done.stdout)
+    except ValueError:
+        return "failed", None
 
 
 def run_probe_process(host, port, script):
-    """Run one command on the desktop through the probe process. Returns (reply, status).
+    """Run one command on the desktop through the sandboxed probe process. Returns (reply, status).
 
-    ``reply`` is the server's /run_bash_script reply, or None; ``status`` is ``ok`` (the
-    process ran and exited 0), ``denied: <event>`` (its audit hook ended it) or ``failed``.
-    The process gets the address and the command on stdin and nothing else: an empty
-    environment, a fresh empty working directory (removed afterwards), no file descriptor but
-    its three pipes, and no path argument.
+    ``reply`` is the server's /run_bash_script reply (or upstream's own failure reply after
+    its retries), or None; ``status`` is ``ok`` (the call completed), ``denied: <event>``
+    (the probe's audit hook ended it), ``isolation-unavailable`` (the OS sandbox could not be
+    built, so the probe did not run) or ``failed``. Retries as upstream's controller does: a
+    connection error or a non-200 reply is retried (``CONTROLLER_RETRY_TIMES`` attempts, a
+    ``CONTROLLER_RETRY_INTERVAL_S`` pause after every failed attempt); a read timeout returns
+    at once. The whole call stops at ``PROBE_PROCESS_TIMEOUT_S``.
     """
     request = json.dumps({"host": host, "port": port, "script": script})
-    cwd = tempfile.mkdtemp(prefix="myco-probe-")
-    try:
-        done = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", PROBE_PROCESS],
-                              input=request, capture_output=True, text=True, env={}, cwd=cwd,
-                              close_fds=True, pass_fds=(), timeout=PROBE_PROCESS_TIMEOUT_S,
-                              check=False)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None, "failed"
-    finally:
-        os.rmdir(cwd)
-    if done.returncode == PROBE_DENIED_EXIT:
-        denied = re.search(r"^AUDIT_DENIED (\S+)$", done.stderr, re.MULTILINE)
-        return None, "denied: %s" % (denied.group(1) if denied else "?")
-    if done.returncode != 0:
-        return None, "failed"
-    try:
-        return json.loads(done.stdout), "ok"
-    except ValueError:
-        return None, "failed"
+    deadline = time.monotonic() + PROBE_PROCESS_TIMEOUT_S
+    for _ in range(CONTROLLER_RETRY_TIMES):
+        conn = connect_desktop(host, port)
+        if conn is not None:
+            try:
+                kind, reply = probe_attempt(
+                    conn, request, min(PROBE_ATTEMPT_TIMEOUT_S, deadline - time.monotonic()))
+            finally:
+                conn.close()
+            if kind == "ok":
+                return reply, "ok"
+            if kind == "timeout":
+                return {"status": "error", "output": "", "returncode": -1,
+                        "error": "Script execution timed out after %d seconds"
+                        % PROBE_SCRIPT_TIMEOUT_S}, "ok"
+            if kind != "retry":
+                return None, kind
+        if deadline - time.monotonic() <= CONTROLLER_RETRY_INTERVAL_S:
+            return None, "failed"
+        time.sleep(CONTROLLER_RETRY_INTERVAL_S)
+    return {"status": "error", "output": "", "returncode": -1,
+            "error": "Failed to execute bash script after %d retries"
+            % CONTROLLER_RETRY_TIMES}, "ok"
 
 
 class ControllerHandle:

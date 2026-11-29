@@ -378,6 +378,8 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
     "os",
     "re",
     "shlex",
+    // #817: the hook opens the probe's one desktop connection (socket.create_connection only).
+    "socket",
     "subprocess",
     "sys",
     "tempfile",
@@ -404,7 +406,7 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
     expect(gateFiles.length).toBeGreaterThan(20);
   });
 
-  it("no gate or hook file imports or names the upstream evaluator, its output or gold files; the hook imports only json, os, re, shlex, subprocess, sys, tempfile and time", () => {
+  it("no gate or hook file imports or names the upstream evaluator, its output or gold files; the hook imports only json, os, re, shlex, socket, subprocess, sys, tempfile and time", () => {
     expect(gateFiles.flatMap(problemsIn)).toEqual([]);
   });
 
@@ -421,15 +423,53 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
    *    parent hop (`..`, dirname, pardir, os.path.split, `${HOME%`) and no network, and start
    *    from $HOME.
    * Round 4 (00:19Z): the host code may name `sys.executable` (the probe process's interpreter)
-   * and `os.rmdir(cwd)` (its empty working directory) and nothing else of `sys` or `os`; the
-   * probe process (PROBE_PROCESS) is checked for its shape: its first statement after the
-   * constants and the guard functions installs the deny-by-default hook, both hooks end in a
-   * denial, the seal comes before any request code, and it imports, calls and names nothing
-   * else.
+   * and `os.rmdir(cwd)` (its empty working directory) and nothing else of `sys` or `os`; #817
+   * adds `os.getcwd()` (the runner's directory, which the sandbox refuses to overlap) and exactly
+   * one `socket.create_connection((host, port), timeout=CHECK_TIMEOUT_S)` (the probe's one
+   * desktop connection). The probe process (PROBE_PROCESS) is checked for its shape: its first
+   * statement after the constants and the guard functions installs its audit hook, both hooks
+   * end in a denial, the seal comes before any request code, and it imports, calls and names
+   * nothing else. The OS sandbox (#817) is checked for its shape too: the launcher's namespaces,
+   * the setup's pivot, detach, read-only remounts, overlap refusal and capability drop, and the
+   * hook never starting the probe interpreter itself (no unsandboxed fallback).
    * The runtime half is test/benchmark/osworld-gate-hook.test.ts.
    */
   const SELF_CHECK_FORBIDDEN =
-    /\.env\b|\bevaluat|get_file|setup_controller|cache_dir|task_config|\bexample\b|\bgold\b|expected|fixture|oracle|result\.txt|evaluation_examples|\bopen\(|\bos\.(?!rmdir\(cwd\))|glob|urllib|requests|socket|__closure__|cell_contents|__globals__|__self__|__dict__|__func__|__code__|__getattribute__|__import__|\bgc\b|\bsys\b(?!\.executable\b)|inspect|ctypes|importlib|\bvars\(|\bglobals\(|\blocals\(|\beval\(|\bexec\(/;
+    /\.env\b|\bevaluat|get_file|setup_controller|cache_dir|task_config|\bexample\b|\bgold\b|expected|fixture|oracle|result\.txt|evaluation_examples|\bopen\(|\bos\.(?!rmdir\(cwd\)|getcwd\(\))|glob|urllib|requests|socket(?!\.create_connection\(\(host, port\), timeout=CHECK_TIMEOUT_S\))|__closure__|cell_contents|__globals__|__self__|__dict__|__func__|__code__|__getattribute__|__import__|\bgc\b|\bsys\b(?!\.executable\b)|inspect|ctypes|importlib|\bvars\(|\bglobals\(|\blocals\(|\beval\(|\bexec\(/;
+  /** #817: the sandbox's shape (SANDBOX_COMMAND and SANDBOX_SETUP), and no unsandboxed launch. */
+  const SANDBOX_FLAGS = ["--user", "--map-root-user", "--mount", "--net", "--pid", "--ipc", "--uts", "--fork", "--kill-child"];
+  const SANDBOX_STEPS = [
+    'mount -t tmpfs -o size=1m,mode=0755,nosuid,nodev myco-probe "$root" || fail',
+    'case $runner/ in "$r"/*) fail ;; esac',
+    'case $r/ in "$runner"/*) fail ;; esac',
+    'mount --rbind "$r" "$root$r" || fail',
+    'case $m in "$root"/*) mount -o remount,bind,ro,nosuid,nodev "$m" || exit 87 ;; esac',
+    "pivot_root . .old || fail",
+    "umount -l /.old || fail",
+    "mount -o remount,ro,nosuid,nodev / || fail",
+    'exec setpriv --no-new-privs --inh-caps=-all --bounding-set=-all -- env -i "$real" -I -S -B -c "$probe"',
+  ];
+  const sandboxProblems = (raw: string) => {
+    const out: string[] = [];
+    const command = raw.match(/^SANDBOX_COMMAND = \(([\s\S]*?)\)\n/m)?.[1] ?? "";
+    for (const flag of SANDBOX_FLAGS)
+      if (!command.includes(`"${flag}"`)) out.push(`SANDBOX_COMMAND lacks ${flag}`);
+    const setup = raw.match(/SANDBOX_SETUP = r"""([\s\S]*?)"""/)?.[1] ?? "";
+    const lines = setup.split("\n").map((l) => l.trim());
+    for (const step of SANDBOX_STEPS) if (!lines.includes(step)) out.push(`SANDBOX_SETUP lacks ${step}`);
+    // Binds: only the system directories and the interpreter's prefix.
+    const binds = setup.match(/^for d in (.*); do$/m)?.[1];
+    if (binds !== '/usr /bin /sbin /lib /lib32 /lib64 /libx32 "$prefix"')
+      out.push(`SANDBOX_SETUP binds ${binds}`);
+    // No fallback: the hook launches only the sandbox; the probe interpreter is started by the
+    // setup's exec, never by the hook.
+    const host = stripComments(raw);
+    const runs = [...host.matchAll(/subprocess\.run\(\s*([^,]+),/g)].map((m) => m[1]?.trim());
+    if (runs.join(" | ") !== "list(SANDBOX_COMMAND) + [cwd | self.argv")
+      out.push(`the hook runs ${runs.join(" | ")}`);
+    if (/sys\.executable,\s*"-I"/.test(host)) out.push("the hook starts the probe interpreter itself");
+    return out;
+  };
   const GUEST_FORBIDDEN =
     /result|gold|cache|evaluation_examples|desktop_env|cloud|expected|oracle|fixture|score|task_config|\bexample|evaluat|urllib|requests|socket|curl|wget|https?:|environ|\.\.|dirname|pardir|os\.path\.split\b|\$\{HOME%/i;
   /** The probe process's source, between its r""" markers. */
@@ -459,7 +499,7 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
     const imports = [...src.matchAll(/^import ([\w., ]+)$/gm)].flatMap((m) =>
       (m[1] as string).split(", "),
     );
-    if (imports.join(" ") !== "posix sys json socket time encodings.idna")
+    if (imports.join(" ") !== "posix sys json socket")
       out.push(`PROBE_PROCESS imports ${imports.join(" ")}`);
     const code = src.replace(/"[^"\n]*"/g, '""');
     const hit = code.match(PROBE_FORBIDDEN);
@@ -467,7 +507,7 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
     for (const [mod, allowed] of [
       ["posix", ["write", "_exit"]],
       ["sys", ["path", "addaudithook", "stdin", "stdout"]],
-      ["socket", ["getaddrinfo", "SOCK_STREAM", "socket", "timeout"]],
+      ["socket", ["socket", "timeout"]],
     ] as const)
       for (const m of code.matchAll(new RegExp(`\\b${mod}\\.(\\w+)`, "g")))
         if (!(allowed as readonly string[]).includes(m[1] as string))
@@ -483,8 +523,11 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
   const selfCheckProblems = (file: string) => {
     const raw = readFileSync(file, "utf8");
     const rel = relative(ROOT, file);
-    const code = stripComments(raw).replace(/^import (os|sys)$/gm, "");
-    const out: string[] = probeProblems(raw, rel);
+    const code = stripComments(raw).replace(/^import (os|socket|sys)$/gm, "");
+    const out: string[] = [...probeProblems(raw, rel), ...sandboxProblems(raw)];
+    // Exactly one desktop connection in the host code.
+    if ((code.match(/socket\.create_connection\(/g) ?? []).length !== 1)
+      out.push(`${rel} opens other connections`);
     const hit = code.match(SELF_CHECK_FORBIDDEN);
     if (hit) out.push(`${rel} names ${hit[0]}`);
     for (const m of code.matchAll(/controller\.(\w+)/g))
@@ -577,8 +620,8 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
       ]);
       expect(
         plant(
-          "        return\n    _deny(event)\n    raise SystemExit(DENIED_EXIT)\n\n\nsys.addaudithook(seal)",
-          "        return\n\n\nsys.addaudithook(seal)",
+          "def seal(event, args):\n    _deny(event)\n    raise SystemExit(DENIED_EXIT)\n\n\nsys.addaudithook(seal)",
+          "def seal(event, args):\n    return\n\n\nsys.addaudithook(seal)",
         ),
       ).toEqual([expect.stringContaining("hooks do not both end in a denial")]);
       expect(
@@ -593,6 +636,39 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
       expect(
         plant("    cwd = tempfile.mkdtemp(", "    sys.modules\n    cwd = tempfile.mkdtemp("),
       ).toEqual([expect.stringContaining("names sys")]);
+      // #817: the sandbox's shape. A launcher without the network namespace, a setup without
+      // the pivot or with the runner's directory bound, an unsandboxed fallback, a second
+      // connection, and the host naming more of os or socket are all reported.
+      expect(plant('"--mount", "--net", "--pid"', '"--mount", "--pid"')).toEqual([
+        "SANDBOX_COMMAND lacks --net",
+      ]);
+      expect(plant("pivot_root . .old || fail\n", "")).toEqual([
+        "SANDBOX_SETUP lacks pivot_root . .old || fail",
+      ]);
+      expect(
+        plant(
+          'for d in /usr /bin /sbin /lib /lib32 /lib64 /libx32 "$prefix"; do',
+          'for d in /usr /bin /sbin /lib /lib32 /lib64 /libx32 "$prefix" "$runner"; do',
+        ),
+      ).toEqual([expect.stringContaining("SANDBOX_SETUP binds")]);
+      expect(
+        plant(
+          '    except FileNotFoundError:\n        return "isolation-unavailable", None',
+          '    except FileNotFoundError:\n        done = subprocess.run([sys.executable, "-I", "-c", PROBE_PROCESS], input=request)',
+        ),
+      ).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("the hook runs"),
+          "the hook starts the probe interpreter itself",
+        ]),
+      );
+      const connect = "        return socket.create_connection((host, port), timeout=CHECK_TIMEOUT_S)";
+      expect(plant(connect, `        socket.create_connection((host, 9), timeout=CHECK_TIMEOUT_S)\n${connect}`)).toEqual(
+        expect.arrayContaining([expect.stringContaining("names socket"), expect.stringContaining("opens other connections")]),
+      );
+      expect(plant(connect, `        os.listdir("cache")\n${connect}`)).toEqual([
+        expect.stringContaining("names os."),
+      ]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -618,8 +694,9 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
       writeFileSync(reader, 'const score = readFileSync(join(dir, "result.txt"), "utf8");\n');
       expect(problemsIn(reader)).toEqual([expect.stringContaining("names result.txt")]);
       const os = join(dir, "os_import.py");
-      writeFileSync(os, "import socket\n");
-      expect(problemsIn(os)).toEqual([expect.stringContaining("imports socket")]);
+      // socket is allowed since #817 (the probe's one desktop connection); http.client is not.
+      writeFileSync(os, "import http.client\n");
+      expect(problemsIn(os)).toEqual([expect.stringContaining("imports http.client")]);
       expect("import myco_done_gate").toMatch(/src\/gate|gate-hooks|myco_done_gate/);
     } finally {
       rmSync(dir, { recursive: true, force: true });

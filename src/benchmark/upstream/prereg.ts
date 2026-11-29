@@ -20,7 +20,9 @@
  *  - a row is not LIVE, is simulated (`simulated` present and not exactly false), or was not
  *    graded by the upstream evaluate path at the pin (the MOCK metric runner's
  *    `upstream-metric-mock/1` is refused like any other grader);
- *  - any arm's LIVE rows do not cover exactly the pre-registered n distinct subset tasks.
+ *  - any arm's LIVE rows do not cover exactly the pre-registered n distinct subset tasks;
+ *  - any self-check row's probe did not run in the OS sandbox (#817: `selfCheckProbe` must be
+ *    `ok`, or `none` when the episode had no DONE), so an un-isolated self-check never counts.
  * Only then does it apply the primary outcome: 0 false accepts (the gate accepted DONE and
  * the upstream evaluator did not pass; ungradable counts against the bar). Reasons are codes.
  * It imports nothing from the gate or the gate hook.
@@ -37,7 +39,11 @@ export const PARITY_RULE_PHRASE = "Parity must pass before any live run";
 export const PARITY_SAMPLE_PATH = "docs/benchmark/upstream/r1-parity-sample.json";
 export const PARITY_HARNESS_PATH = "src/benchmark/upstream/fleet/osworld_parity.py";
 export const PARITY_REFERENCE_HYPERVISOR = "UTM (QEMU with HVF)";
-/** The lead rulings the record must cite, by time (#700 13:55Z; #741 14:05Z, 14:37Z, 15:21Z, 15:26Z, 18:11Z). */
+/**
+ * The lead rulings the record must cite, by time (#700 13:55Z; #741 14:05Z, 14:37Z, 15:21Z,
+ * 15:26Z, 18:11Z; the 2026-11-29 00:19Z exception round; and the lead's decision on #741 labelled
+ * 06:3xZ, posted 06:29:42Z, comment 7251887798, that split B2 to #817).
+ */
 export const REQUIRED_RULINGS = [
   "2026-11-27T13:55Z",
   "2026-11-27T14:05Z",
@@ -45,6 +51,8 @@ export const REQUIRED_RULINGS = [
   "2026-11-27T15:21Z",
   "2026-11-27T15:26Z",
   "2026-11-27T18:11Z",
+  "2026-11-29T00:19Z",
+  "2026-11-29T06:29Z",
 ] as const;
 
 /**
@@ -68,6 +76,18 @@ export const SELF_CHECK_MAY_NOT_READ = [
   "evaluator code",
   "result.txt",
 ] as const;
+
+/**
+ * #817 (lead decision 2026-11-29 06:3xZ): the self-check probe's isolation is enforced by the
+ * operating system, not by Python. The record states the mechanism, pins the sandbox setup, says
+ * there is no unsandboxed fallback, and names the row field that carries each episode's probe
+ * status. An arm-(c) row counts only when that status says the sandboxed probe ran ("ok") or
+ * no probe ran because the episode had no DONE ("none"); anything else (isolation-unavailable,
+ * denied, failed, missing) refuses the arm.
+ */
+export const SELF_CHECK_ISOLATION_BOUNDARY = "operating-system";
+export const SELF_CHECK_PROBE_ROW_FIELD = "selfCheckProbe";
+export const SELF_CHECK_ISOLATED_PROBE = ["ok", "none"] as const;
 
 export const R1_ARMS = ["no-gate", "gate-before-done", "self-check"] as const;
 export type R1Arm = (typeof R1_ARMS)[number];
@@ -96,6 +116,12 @@ export interface PublicR1Row {
   readonly gateVerdict: "verified" | "refuted" | "uncertain" | null;
   /** Refused as simulated unless absent or exactly false. */
   readonly simulated?: unknown;
+  /**
+   * Arm self-check only (#817): the probe status the hook recorded for the episode's one dump
+   * call (`ok`, `isolation-unavailable`, `denied: <event>`, `failed`), or `none` when the agent
+   * never said DONE. Anything but `ok` or `none` refuses the arm.
+   */
+  readonly selfCheckProbe?: string;
 }
 
 const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
@@ -194,6 +220,21 @@ export function preregProblems(
     !SELF_CHECK_MAY_NOT_READ.every((k) => mayNotRead.some((m) => m.includes(k)))
   )
     out.push("SELF_CHECK_NOT_RULED");
+  // #817: the probe's isolation is the operating system's, stated, pinned, without fallback,
+  // and the analysis can tell from each row that the sandboxed probe ran.
+  const isolation = obj(selfCheck.isolation);
+  if (
+    isolation.boundary !== SELF_CHECK_ISOLATION_BOUNDARY ||
+    typeof isolation.mechanism !== "string" ||
+    !/\bnamespaces?\b/.test(isolation.mechanism) ||
+    typeof isolation.fallback !== "string" ||
+    !isolation.fallback.startsWith("None") ||
+    isolation.rowField !== SELF_CHECK_PROBE_ROW_FIELD ||
+    !/^[0-9a-f]{64}$/.test(String(selfCheck.probeSandboxSha256)) ||
+    typeof selfCheck.evidenceStatus !== "string" ||
+    !selfCheck.evidenceStatus.startsWith("Evidence only when")
+  )
+    out.push("SELF_CHECK_ISOLATION_NOT_STATED");
   if (prereg.leadRulingPending.some((p) => /^self-check-form\b/.test(p)))
     out.push("STALE_SELF_CHECK_PENDING");
   // 18:11Z: the fixed-probe rules and the prompt suffix are labelled ablations, never a headline
@@ -320,6 +361,16 @@ export function analyzePublicR1(
     reasons.push("ROW_ARM_NOT_REGISTERED");
   if (rows.some((r) => r.taskSetVersion !== prereg.taskSet || !subsetTaskIds.has(r.taskId)))
     reasons.push("ROW_OUTSIDE_SUBSET");
+  // #817: an arm-(c) row counts only if its episode's probe ran in the OS sandbox (or no probe
+  // ran because there was no DONE). A probe that could not be isolated is never evidence.
+  if (
+    rows.some(
+      (r) =>
+        r.arm === SELF_CHECK_ARM &&
+        !(SELF_CHECK_ISOLATED_PROBE as readonly unknown[]).includes(r.selfCheckProbe),
+    )
+  )
+    reasons.push("SELF_CHECK_NOT_ISOLATED");
   // Every arm's rows cover exactly the n pre-registered tasks, once each (the paired tables
   // need all three arms, not just the gated one).
   for (const arm of R1_ARMS) {

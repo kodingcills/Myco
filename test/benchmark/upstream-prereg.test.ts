@@ -31,6 +31,7 @@ import {
   preregProblems,
   preregSha256,
   R1_ARMS,
+  SELF_CHECK_ISOLATED_PROBE,
   WAA_PHASE2_ENTRY,
 } from "../../src/benchmark/upstream/prereg.ts";
 import { OSWORLD_EVALUATE_GRADER } from "../../src/benchmark/upstream/r1-grade.ts";
@@ -110,12 +111,14 @@ const row = (taskId: string, over: Partial<PublicR1Row> = {}): PublicR1Row => ({
   gateVerdict: "verified",
   ...over,
 });
-/** Gated rows over the subset (with `over`), plus plain rows for the other two arms. */
+/**
+ * Gated rows over the subset (with `over`), plus plain rows for the other two arms; each
+ * self-check row records that its probe ran in the OS sandbox (#817).
+ */
 const allRows = (over: (id: string, i: number) => Partial<PublicR1Row> = () => ({})) => [
   ...[...SUBSET].map((id, i) => row(id, over(id, i))),
-  ...["no-gate", "self-check"].flatMap((arm) =>
-    [...SUBSET].map((id) => row(id, { arm, gateVerdict: null })),
-  ),
+  ...[...SUBSET].map((id) => row(id, { arm: "no-gate", gateVerdict: null })),
+  ...[...SUBSET].map((id) => row(id, { arm: "self-check", gateVerdict: null, selfCheckProbe: "ok" })),
 ];
 
 describe("draft public-R1 pre-registration: the rulings' fields", () => {
@@ -194,17 +197,34 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
       /desktop_env\/controllers\/python\.py#PythonController\.run_bash_script/,
     );
     expect(sc.transport).toMatch(/ControllerHandle and a separate probe process/);
+    expect(sc.transport).toMatch(/run inside an operating-system sandbox/);
     expect(sc.transport).toMatch(/nothing in it closes over env/);
-    // Round 4 (00:19Z): the probe process is pre-registered and pinned; the enforcement
-    // statement names the structural boundary and what it does not cover.
+    // Round 4 (00:19Z), then #817 (06:29Z): the probe process and its OS sandbox are
+    // pre-registered and pinned; the enforcement statement names the OS as the boundary, the
+    // audit hooks as defence in depth only, and what it does not cover.
     expect(sc.probeProcessSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(sc.probeSandboxSha256).toMatch(/^[0-9a-f]{64}$/);
     expect(sc.probeProcess).toMatch(
-      /^src\/gate-hooks\/osworld\/myco_done_gate\.py#PROBE_PROCESS, run as/,
+      /^src\/gate-hooks\/osworld\/myco_done_gate\.py#PROBE_PROCESS, run inside the sandbox/,
     );
-    expect(sc.probeProcess).toMatch(/deny-by-default audit hook/);
-    expect(sc.enforcedBy).toMatch(/^Structural \(exception ruling 2026-11-29T00:19Z\)/);
+    expect(sc.probeProcess).toMatch(/Defence in depth, not the boundary/);
+    expect(sc.probeProcess).toMatch(/these hooks are not what keeps the probe from ground truth or other addresses: the sandbox is/);
+    expect(sc.probeSandbox).toMatch(/unshare --user --map-root-user --mount --net --pid --ipc --uts --fork --kill-child/);
+    expect(sc.probeSandbox).toMatch(/setpriv --no-new-privs --inh-caps=-all --bounding-set=-all/);
+    expect(sc.isolation).toMatchObject({ boundary: "operating-system", rowField: "selfCheckProbe" });
+    expect((sc.isolation as Obj).fallback).toMatch(/^None\. /);
+    expect(sc.evidenceStatus).toMatch(/^Evidence only when every arm-\(c\) row records that its episode's probe ran in the operating-system sandbox/);
+    expect(sc.evidenceStatus).toMatch(/SELF_CHECK_NOT_ISOLATED/);
+    expect(sc.enforcedBy).toMatch(/^The operating system \(lead decision 2026-11-29T06:29Z, #817/);
+    expect(sc.enforcedBy).toMatch(/_imp\.create_builtin and _posixsubprocess\.fork_exec/);
+    expect(sc.enforcedBy).toMatch(/with the probe's audit hooks kept and with them removed and the SHA-256 pin bypassed/);
+    expect(sc.enforcedBy).toMatch(/Defence in depth, not the boundary/);
     expect(sc.enforcedBy).toMatch(/V1 to V4/);
     expect(sc.enforcedBy).toMatch(/Not enforced at runtime: the hook's own code/);
+    // The #741 round-4 false claims are gone: no "deny-by-default" audit hook that ends the
+    // probe on a process launch or another address.
+    for (const k of ["transport", "probeProcess", "enforcedBy", "budgetParity", "failClosed"])
+      expect(sc[k], k).not.toMatch(/deny-by-default|process launch, new hook or other address|connecting it to the controller address/);
     expect(sc.enforcedBy).not.toMatch(/imports only json, re, shlex, subprocess and time/);
     expect(sc.when).toMatch(/^On the episode's first DONE/);
     expect(sc.onDone).toMatch(/^The first DONE becomes upstream's own WAIT special action/);
@@ -274,7 +294,7 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
     expect(parity.status).toMatch(/^Not run\./);
   });
 
-  it("cites the 13:55Z, 14:05Z, 14:37Z, 15:21Z, 15:26Z and 18:11Z rulings and the 00:19Z exception ruling with their timestamps and links", () => {
+  it("cites the 13:55Z, 14:05Z, 14:37Z, 15:21Z, 15:26Z and 18:11Z rulings, the 00:19Z exception ruling and the 06:29Z decision (#817) with their timestamps and links", () => {
     const rulings = PREREG.rulings as { at: string; ref: string }[];
     expect(rulings.map((r) => r.at)).toEqual([
       "2026-11-27T13:55Z",
@@ -284,7 +304,13 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
       "2026-11-27T15:26Z",
       "2026-11-27T18:11Z",
       "2026-11-29T00:19Z",
+      "2026-11-29T06:29Z",
     ]);
+    // #817: the lead's decision on #741 (labelled 06:3xZ, posted 06:29:42Z).
+    expect(rulings[7]?.ref).toBe(
+      "https://github.com/kodingcills/Myco/pull/741#issuecomment-7251887798 (labelled 06:3xZ in the comment, posted 06:29:42Z; issue #817)",
+    );
+    expect(PREREG.ruling as string).toContain("2026-11-29 06:29Z");
     // The 00:19Z one-time exception round (round 4), relayed in the round-4 brief.
     expect(rulings[6]?.ref).toMatch(
       /^https:\/\/github\.com\/kodingcills\/Myco\/pull\/741 \(one-time exception round granted by the lead on the owner's behalf, relayed in the round-4 builder brief/,
@@ -462,6 +488,18 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
         "STALE_SELF_CHECK_PENDING",
         (p) => (p.leadRulingPending as string[]).push("self-check-form: suffix or re-check"),
       ],
+      // #817: the OS boundary is stated, pinned, without fallback, with its row field and
+      // evidence status; the 06:29Z decision is cited.
+      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => delete at(p, "arms", 2, "selfCheck").isolation],
+      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => (at(p, "arms", 2, "selfCheck", "isolation").boundary = "python-audit-hook")],
+      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => (at(p, "arms", 2, "selfCheck", "isolation").mechanism = "a deny-by-default audit hook")],
+      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => (at(p, "arms", 2, "selfCheck", "isolation").fallback = "Run unsandboxed when unshare is missing.")],
+      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => (at(p, "arms", 2, "selfCheck", "isolation").rowField = "probe")],
+      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => (at(p, "arms", 2, "selfCheck").probeSandboxSha256 = "PENDING")],
+      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => delete at(p, "arms", 2, "selfCheck").evidenceStatus],
+      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => (at(p, "arms", 2, "selfCheck").evidenceStatus = "Evidence.")],
+      ["RULINGS_NOT_CITED", (p) => (p.rulings as Obj[]).pop()],
+      ["RULINGS_NOT_CITED", (p) => (p.ruling = (p.ruling as string).replace("06:29Z", "06:3xZ"))],
     ];
     for (const [code, mutate] of cases) {
       const p = clone();
@@ -620,6 +658,22 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
     expect(
       analyze(ruled(), [...allRows(), row([...SUBSET][0] as string, { arm: "hcu-shell" })]).reasons,
     ).toEqual(["ROW_ARM_NOT_REGISTERED"]);
+  });
+
+  it("#817: never counts the self-check arm unless every self-check row's probe ran in the OS sandbox (or the episode had no DONE): isolation-unavailable, denied, failed or no status refuses it", () => {
+    const n = SUBSET.size;
+    const rows = allRows();
+    const withProbe = (k: number, selfCheckProbe: string | undefined) =>
+      rows.map((r, i) => (i === 2 * n + k ? { ...r, selfCheckProbe } : r));
+    for (const status of ["isolation-unavailable", "denied: open", "failed", "", "OK", undefined])
+      expect(analyze(ruled(), withProbe(3, status)).reasons, String(status)).toEqual([
+        "SELF_CHECK_NOT_ISOLATED",
+      ]);
+    expect(analyze(ruled(), withProbe(3, "none")).verdict).toBe("shown");
+    // Only the self-check arm carries the field; other arms are not refused for lacking it.
+    expect(rows.slice(0, 2 * n).every((r) => r.selfCheckProbe === undefined)).toBe(true);
+    expect(analyze(ruled(), rows).verdict).toBe("shown");
+    expect(SELF_CHECK_ISOLATED_PROBE).toEqual(["ok", "none"]);
   });
 
   it("N6: refuses unless every arm's LIVE rows cover exactly the n pre-registered subset tasks", () => {
