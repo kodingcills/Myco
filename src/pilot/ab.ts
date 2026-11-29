@@ -78,6 +78,7 @@ import {
 import { canonicalJson, configSha256, type PilotConfig, pilotConfig } from "./config.ts";
 import { trialLaunchPlan } from "./launch.ts";
 import { loadLedger, PROGRESS_FILE } from "./ledger.ts";
+import type { TransportPhases } from "./phase-timing.ts";
 import { publishedTasks } from "./reviewed.ts";
 import {
   type AttemptSink,
@@ -1305,6 +1306,7 @@ export function abFakeDriver(inner: PilotDriver): PilotDriver {
         runAgent: (p, g) => t.runAgent(p, g),
         captureAfterStop: () => t.captureAfterStop(),
         report: () => ({ ...t.report(), resetBootClass: "cold" }),
+        ...(t.phases === undefined ? {} : { phases: () => (t.phases as () => TransportPhases)() }),
       };
     },
   };
