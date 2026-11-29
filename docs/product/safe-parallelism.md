@@ -166,20 +166,42 @@ source gives `integrity:oracle-source-missing` at verdict time, or `oracle-sourc
 later trial's seal is refused. For a regular file the bytes are exactly what `readFileSync`
 returned, so callers outside the pool see no change.
 
-**Directory walks never follow a swapped dir (#578 F1).** A walk that decides to recurse
+**Directory walks do not follow a swapped dir (#578 F1).** A walk that decides to recurse
 from an `lstat` (or a `readdir` d_type) and then re-opens the child by path can be led
 anywhere. #561's verifier swapped a vault's `captured` dir for a symlink to `/usr`, and one
-`checkIntegrity` then listed 94,313 files. Both walks (`listRunTree` in the vault, `scanTree`
-in the pool) now list each dir through `readDirNoFollow` (`src/integrity/nonblocking-read.ts`):
+`checkIntegrity` then listed 94,313 files. Round 1 of #800 protected only the last path
+component; its verifier swapped an ANCESTOR that was already listed, and the vault listed
+`/usr/bin` as `captured/bin/...` while the scan reported another trial's marker as complete.
+Both walks (`listRunTree` in the vault, `scanTree` in the pool) now open each dir with
+`openDirNoFollow` (`src/integrity/nonblocking-read.ts`) and reach each child through its
+parent's `DirScope`:
 
-- it opens the dir `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`, so a symlink or a non-dir is refused;
-- it checks the fd's device and inode against the walk's `lstat`, so a swapped dir is refused;
-- it reads the entries through the fd itself (`/proc/self/fd/<fd>` on Linux), never the path;
+- each dir is opened `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`, so a symlink or a non-dir is refused;
+- the fd's device and inode must match the walk's `lstat`, so a dir swapped before its open is refused;
 - it stops past an entry cap: 10,000 per vault run dir, 100,000 per scanned tree.
 
-A refusal is a code, never a walk elsewhere. The vault records an `unexpected-file` violation
-(the verdict is `uncertain`), including for a dir that vanished mid-walk, which used to throw
-ENOENT out of the check. The pool marks the scan incomplete (`scan-incomplete`, not counted).
+How a child is reached depends on the platform:
+
+- **Linux (with `/proc`):** the entries are read through the dir's fd (`/proc/self/fd/<fd>`),
+  and each child is looked up, and opened (a dir, or a file the scan reads), as
+  `/proc/self/fd/<parent fd>/<name>`. No ancestor path is looked up again, so swapping the
+  dir or any ancestor (for a symlink, or by renaming another dir over it) cannot redirect the
+  walk: it keeps walking the dirs it opened. Each open dir level holds one fd until its
+  children are done; past the process's fd limit a dir open fails and is refused.
+- **Without `/proc` (macOS):** the entries are read BY PATH, and each child is looked up and
+  opened by path. After each listing, after each dir's children and after each file the scan
+  reads, every dir from the walk's root down is re-`lstat`ed against the dev/ino it had when
+  opened. A swap that is still in place is caught: the dir is refused (`swapped`), and the
+  scan drops that file's bytes unscanned and is incomplete. A swap made and undone between
+  an open and its re-check is NOT caught: the walk can then list, or the scan read, entries
+  of the other tree in place of its own. The gap applies only where `/proc` is missing; the
+  pool's one backend, `linux-plain` (§3), runs on Linux.
+
+A refusal is a code. The vault records an `unexpected-file` violation (the verdict is
+`uncertain`), including for a dir that vanished mid-walk, which used to throw ENOENT out of
+the check. The pool marks the scan incomplete (`scan-incomplete`, not counted), including
+when a listed name cannot be looked up (a name that is not valid UTF-8, or a path past
+PATH_MAX on the by-path walk), which used to be skipped silently.
 
 After all trials finish, the pool scans each trial's evidence root, its vault dir and its
 gate records (the agent-seen result, the final result and the claim) for the other trials'
@@ -282,7 +304,7 @@ defence against it, and the test that proves the defence:
 | Make a later trial seal oracle bytes it did not start with (replace a snapshot copy with other regular bytes) | NOT prevented on `linux-plain` (the snapshot dir is under the run root, same uid). Prevented from being COUNTED: the seal-vs-snapshot check gives `oracle-source`, and the gate refuses a source changed between seal and verdict (`integrity:oracle-source-hash`) | `host-reads.test.ts` "snapshot copy replaced by other regular bytes" |
 | Hang the pool with a FIFO swapped in at a vault sealed file or manifest, including a `setsid` daemon racing the vault's `lstat` and its read | `lstat`, then `readRegularNoBlock` with the same-inode check; coded integrity violation, verdict `uncertain` | `host-reads.test.ts` "a vault file swapped for a FIFO or a /dev/zero link" (each manifest and sealed/captured file; a daemon racing 3000 checks; a daemon from trial 1 racing trial 2's vault in a serial pool) |
 | Deny the whole pool its report | NOT prevented: a FIFO (or anything not a regular file) planted at `pool-report.json` rejects the run, and a source replaced before a later pool starts refuses that pool. Fail closed: no report and no count, never a hang | `pool.test.ts` "B1: … pool-report.json"; `host-reads.test.ts` "before the pool" |
-| Redirect a harness directory walk (swap a dir in its own tree, a vault dir, or a scanned evidence dir for a symlink to `/usr` or into B's root) | `readDirNoFollow`: no-follow open, same dev/ino as the `lstat`, entries read through the fd, entry cap. The vault gives `unexpected-file` (`uncertain`); the scan gives `scan-incomplete` | `walks-and-caps.test.ts` "F1" (deterministic swap through a lying `lstat`, the real vault with `captured` → `/usr`, vanished dir, entry caps) |
+| Redirect a harness directory walk (swap a dir in its own tree, a vault dir, or a scanned evidence dir, or any dir above it, for a symlink to `/usr` or into B's root) | `openDirNoFollow`: no-follow open, same dev/ino as the `lstat`, entry cap. On Linux every child is reached through its parent's fd, so the walk is not redirected. Without `/proc` (macOS) children are reached by path and every ancestor is re-checked after use: a swap still in place gives `unexpected-file` (`uncertain`) or `scan-incomplete`; a swap made and undone between an open and its re-check is NOT caught there | `walks-and-caps.test.ts` "F1" (a dir swapped before its open, through a lying `lstat`; vanished dir; entry caps; each via fd and by path); `ancestor-swap.test.ts` (an ancestor swapped for a symlink or renamed over by a real dir, at the child's `lstat` and at a file's open, in each walk, via fd and by path; a real race against a swapper process, via fd) |
 | Leak something into B that changes B's outcome | Markers are scanned in workspace, evidence, vault and gate records; a hit disqualifies both trials | `pool.test.ts` contamination tests; `linux-backend.test.ts` "planted markers" |
 | Talk to B over the network or a socket | NOT prevented on `linux-plain` (shared network). Covered by the count rule | — |
 | Connect to B's X display (read its screen, inject input) | A blind connect is refused: each Xvfb requires its own random cookie, set only in its own trial's env. NOT prevented against a trial that reads B's cookie file (same uid, B's root is readable on `linux-plain`). Covered by the count rule | `linux-backend.test.ts` "B2: a trial cannot connect to another trial's X display" (A's processes are refused on B's filesystem and abstract sockets, with no cookie and with A's own; B's client is accepted) |
