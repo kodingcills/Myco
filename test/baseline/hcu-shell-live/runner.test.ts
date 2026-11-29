@@ -803,6 +803,98 @@ describe("the transient cap survives --resume (round 3, N3)", () => {
   });
 });
 
+/**
+ * #608 F1: a crash mid-append leaves a torn last ledger line. The next append closes it with a
+ * `torn-previous-line` marker (as `src/pilot/ledger.ts`) instead of gluing a record onto it, so
+ * every later resume still reads the ledger. The torn transient record itself is not counted
+ * (as #598: one extra cold reset at most), and nothing is ever counted or spent for it.
+ */
+describe("a torn ledger tail is closed before the next append (#608 F1)", () => {
+  const FIRST = TASKS[0] as FcTask;
+  const persistent529 = (fake: Fake): HcuShellPlanner => ({
+    paid: true,
+    act: async (turn) => {
+      if (fake.prepared.at(-1) === FIRST.taskId)
+        throw new PlannerTransient("API Error: 529 overloaded");
+      return fake.planner.act(turn);
+    },
+  });
+  /** Cut the ledger in the middle of its n-th transient `failed` line, dropping what follows. */
+  const tearAtTransient = (dir: string, n: number): string => {
+    const path = join(dir, LEDGER_FILE);
+    const text = readFileSync(path, "utf8");
+    let from = 0;
+    let at = -1;
+    for (let k = 0; k < n; k++) {
+      at = text.indexOf('"transient":true', from);
+      expect(at).toBeGreaterThan(-1);
+      from = at + 1;
+    }
+    const lineStart = text.lastIndexOf("\n", at) + 1;
+    const lineEnd = text.indexOf("\n", at);
+    const cut = text.slice(0, lineStart + Math.floor((lineEnd - lineStart) / 2));
+    writeFileSync(path, cut);
+    return cut;
+  };
+
+  it("two consecutive resumes after a torn transient record both read the ledger", async () => {
+    const dir = tmp();
+    const fake = fakeRun({ simulated: false });
+    const planner = persistent529(fake);
+    const first = await run(dir, { ...fake, planner }, { maxTrials: 2 });
+    expect(first).toMatchObject({ status: "paused", code: "rate-limit-repeat", decided: 0 });
+    const torn = tearAtTransient(dir, 2);
+    const tornLine = torn.slice(torn.lastIndexOf("\n") + 1);
+    expect(torn.endsWith("\n")).toBe(false);
+    // The torn transient record is dropped, so the trial is re-run once more (as #598).
+    expect(transientFaultCounts(readLedger(dir)).get(FIRST.taskId)).toBe(1);
+
+    const second = await run(dir, { ...fake, planner }, { resume: true, maxTrials: 2 });
+    expect(second).toMatchObject({ status: "paused", code: "rate-limit-repeat", failed: 0 });
+    // The torn bytes stay in place, closed by the marker; the next record starts a new line.
+    const after = readFileSync(join(dir, LEDGER_FILE), "utf8").split("\n");
+    const i = after.indexOf(tornLine);
+    expect(i).toBeGreaterThan(0);
+    expect(JSON.parse(after[i + 1] as string)).toMatchObject({ type: "torn-previous-line" });
+    expect(JSON.parse(after[i + 2] as string)).toHaveProperty("type");
+    expect(readLedger(dir).some((r) => (r.type as string) === "torn-previous-line")).toBe(false);
+
+    const third = await run(dir, { ...fake, planner }, { resume: true, maxTrials: 2 });
+    expect(third).toMatchObject({
+      status: "paused",
+      code: "rate-limit-capped",
+      decided: 2,
+      failed: 0,
+      transientCapped: [FIRST.taskId],
+    });
+    const fourth = await run(dir, { ...fake, planner }, { resume: true, maxTrials: 2 });
+    expect(fourth).toMatchObject({ code: "rate-limit-capped", decided: 4, failed: 0 });
+    const ledger = readLedger(dir);
+    expect(transientFaultCounts(ledger).get(FIRST.taskId)).toBe(2);
+    expect(attemptsSpent(ledger).size).toBe(0);
+    // Three resets in all: the torn record's reset is the one extra, never a fourth.
+    expect(fake.prepared.filter((id) => id === FIRST.taskId)).toHaveLength(3);
+  });
+  it("a torn header is closed too, and the re-written header is the one read", async () => {
+    const dir = tmp();
+    writeFileSync(join(dir, LEDGER_FILE), '{"type":"head');
+    const r = await run(dir, fakeRun(), { maxTrials: 1 });
+    expect(r).toMatchObject({ decided: 1 });
+    expect(readLedger(dir)[0]).toMatchObject({ type: "header" });
+    expect((await run(dir, fakeRun(), { resume: true, maxTrials: 1 })).decided).toBe(2);
+  });
+  it("a non-JSON line that is neither the torn tail nor closed by a marker is corruption", async () => {
+    const dir = tmp();
+    await run(dir, fakeRun(), { maxTrials: 1 });
+    const path = join(dir, LEDGER_FILE);
+    // A complete (newline-terminated) bad last line is not a torn write.
+    writeFileSync(path, `${readFileSync(path, "utf8")}garbage\n`);
+    await expect(run(dir, fakeRun(), { resume: true })).rejects.toMatchObject({
+      code: "ledger-corrupt",
+    });
+  });
+});
+
 describe("pacing, deadline, load gate and heartbeat match #598 (round 2, D5)", () => {
   it("the pacing is the myco-gate arm's DEFAULT_PACING and the load gate the M2 one", () => {
     expect(HCU_PACING).toEqual(DEFAULT_PACING);
