@@ -34,7 +34,15 @@ import type {
 import type { GateResult } from "./api.ts";
 import type { Gate, GateConfig, TaskRegistry } from "./gate.ts";
 import { GATE_TOOL, SERVER_NAME } from "./mcp-server.ts";
-import { createSealedGate, gateGroundTruth } from "./sealed.ts";
+import { currentAnchor } from "../watch/timeline.ts";
+import {
+  type CheckpointCopy,
+  CheckpointControl,
+  type CheckpointEvent,
+  type CheckpointMode,
+  createSealedGate,
+  gateGroundTruth,
+} from "./sealed.ts";
 
 /** The gate's MCP tool, classified for the surface audit. */
 export const GATE_SERVER_CLASS = {
@@ -56,7 +64,18 @@ export interface GatedTrialTransport {
    * `persisted/<task stateFile>`, plus any evidence kept for audit (`result.json`, …).
    */
   captureAfterStop(): Promise<CaptureInput>;
+  /**
+   * #588 (demo spec §1.4), asked for only on a trial run with `captureCheckpoints`: while the
+   * agent runs, a host copy of `persisted/<task stateFile>` made the same way as
+   * `captureAfterStop()`; `{ kind: "missing" }` when the file does not exist yet. A transport
+   * that is not isolated (`linux-plain`) returns `{ kind: "refused" }`; one without this
+   * method is treated the same way. A failed copy rejects.
+   */
+  captureCheckpoint?(): Promise<CheckpointCopy>;
 }
+
+/** The most checkpoints a trial may ask for: the spec's proposed budget (§8 question 5 (a)). */
+export const MAX_CHECKPOINTS_PER_TRIAL = 4;
 
 export interface GatedTrialOptions {
   readonly vault: VerdictVault;
@@ -90,6 +109,17 @@ export interface GatedTrialOptions {
    * verdict (docs/handoff/security.md §4).
    */
   readonly handoff?: GatedTrialHandoff;
+  /**
+   * #588: checkpointed mid-run capture (demo spec §1.4), off when absent. On, an S3 gate call
+   * made while the agent runs is decided from a checkpoint sealed for it, at most `max`
+   * (1..`MAX_CHECKPOINTS_PER_TRIAL`) per trial, one at a time. The trial's verdict is still the
+   * harness's check on the final capture. The outcome records `captureCheckpoints`, and every
+   * R1 and A/B evidence check refuses a trial recorded "on" (`checkpointsOnError`,
+   * `src/benchmark/check.ts`), as it refuses corrections.
+   */
+  readonly captureCheckpoints?: { readonly max: number };
+  /** #588, operator-only: which case each mid-run call of an opted-in trial was. */
+  readonly onCheckpoint?: (event: CheckpointEvent) => void;
 }
 
 /** The handoff side of one gated trial (track N). `HandoffBroker` satisfies `broker`. */
@@ -117,6 +147,8 @@ export type GatedTrialOutcome =
       readonly result: GateResult;
       /** Whether the gate had corrections on for this trial's task. */
       readonly corrections: "on" | "off";
+      /** #588: whether this trial ran with checkpointed mid-run capture. */
+      readonly captureCheckpoints: "on" | "off";
       /** Track N: the broker's log, present exactly when the trial ran with `handoff`. */
       readonly handoffs?: HandoffLog;
     };
@@ -142,6 +174,21 @@ export async function runGatedTrial(opts: GatedTrialOptions): Promise<GatedTrial
     throw new Error(
       `invalid gate assignment: task ${JSON.stringify(opts.taskId)} is not in the registry`,
     );
+  // #588: a malformed or over-budget setting is refused before anything is sealed.
+  let checkpointMax: number | undefined;
+  if (opts.captureCheckpoints !== undefined) {
+    const max: unknown = opts.captureCheckpoints?.max;
+    if (
+      typeof max !== "number" ||
+      !Number.isInteger(max) ||
+      max < 1 ||
+      max > MAX_CHECKPOINTS_PER_TRIAL
+    )
+      throw new Error(
+        `invalid captureCheckpoints: max must be an integer from 1 to ${MAX_CHECKPOINTS_PER_TRIAL}`,
+      );
+    checkpointMax = max;
+  }
   // One copy, audited and launched: a caller mutating its plan afterwards changes neither.
   const plan = frozenPlan(opts.plan);
   const handoff = opts.handoff;
@@ -167,12 +214,38 @@ export async function runGatedTrial(opts: GatedTrialOptions): Promise<GatedTrial
     fixtures: opts.fixtures ?? {},
     oracle: { id: `${task.family.id}@${task.family.version}`, sourceFiles: opts.oracleSources },
   });
+  // #588: off (absent) builds the gate exactly as before; on adds the checkpoint mode and
+  // keeps the trial's own decision log in memory (the line `myco-gate --audit` writes), so a
+  // checkpoint's `logBefore` is known without reading the log back.
+  const control = new CheckpointControl();
+  let onDecision = opts.onDecision;
+  let checkpoints: CheckpointMode | undefined;
+  if (checkpointMax !== undefined) {
+    const log: Buffer[] = [];
+    const callerOnDecision = opts.onDecision;
+    onDecision = async (result) => {
+      await callerOnDecision?.(result);
+      log.push(Buffer.from(`${JSON.stringify(result)}\n`, "utf8"));
+    };
+    const transport = opts.transport;
+    checkpoints = {
+      max: checkpointMax,
+      control,
+      capture: () =>
+        transport.captureCheckpoint
+          ? transport.captureCheckpoint()
+          : Promise.resolve({ kind: "refused" } as const),
+      logBefore: () => currentAnchor(Buffer.concat(log)),
+      ...(opts.onCheckpoint ? { onCheckpoint: opts.onCheckpoint } : {}),
+    };
+  }
   const gate = createSealedGate({
     tasks: opts.tasks,
     vault: opts.vault,
     binding: { runId: opts.runId, receipt },
     taskId: task.id,
-    ...(opts.onDecision ? { onDecision: opts.onDecision } : {}),
+    ...(onDecision ? { onDecision } : {}),
+    ...(checkpoints ? { checkpoints } : {}),
     ...(opts.onDiagnostic ? { onDiagnostic: opts.onDiagnostic } : {}),
     ...(opts.onIntegrity ? { onIntegrity: opts.onIntegrity } : {}),
     ...(opts.corrections ? { corrections: opts.corrections } : {}),
@@ -185,6 +258,8 @@ export async function runGatedTrial(opts: GatedTrialOptions): Promise<GatedTrial
   } finally {
     // The agent stopped (or the transport failed): no handoff stays open past the attempt.
     handoff?.broker.close();
+    // #588: no checkpoint starts from here on, and one still being taken settles first.
+    await control.stop();
   }
   opts.vault.markAgentStopped(opts.runId);
   opts.vault.capture(opts.runId, await opts.transport.captureAfterStop());
@@ -196,6 +271,7 @@ export async function runGatedTrial(opts: GatedTrialOptions): Promise<GatedTrial
     receipt,
     result,
     corrections,
+    captureCheckpoints: checkpointMax === undefined ? "off" : "on",
     ...(handoff ? { handoffs: handoff.broker.log() } : {}),
   };
 }

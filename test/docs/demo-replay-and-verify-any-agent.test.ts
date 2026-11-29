@@ -427,15 +427,19 @@ describe("demo replay + verify-any-agent spec: checkpointed capture, #596 nits, 
     expect(cp).toContain("`src/gate/*` is held for the R1 pilot and PR #607");
   });
 
-  it("describes main as it is: one capture after the stop, and nothing of §1.4 built yet", () => {
+  it("describes main as it is: one capture after the stop, and §1.4 (C1, #588) opt-in only", () => {
     const trial = read("src/gate/gated-trial.ts");
     expect(trial).toContain("opts.vault.markAgentStopped(opts.runId);");
     expect(trial.indexOf("markAgentStopped(opts.runId)")).toBeLessThan(
       trial.indexOf("await opts.transport.captureAfterStop()"),
     );
-    expect(trial).not.toMatch(/captureCheckpoint|captureCheckpoints/);
+    // C1 built: the option exists, is off when absent, and the final capture is still the
+    // only capture after the stop (behaviour pinned by test/gate/checkpoint-gate.test.ts).
+    expect(trial).toContain("readonly captureCheckpoints?: { readonly max: number };");
+    expect(trial).toContain('captureCheckpoints: checkpointMax === undefined ? "off" : "on"');
     expect(read("src/gate/sealed.ts")).toContain('"integrity:agent-not-stopped"');
-    expect(read("src/integrity/vault.ts")).not.toMatch(/checkpoint\(|openCheckpointForTrial/);
+    expect(read("src/integrity/vault.ts")).toMatch(/checkpoint\(/);
+    expect(read("src/integrity/gate.ts")).toContain("export function openCheckpointForTrial(");
   });
 
   it("the option name does not collide with the oracle's per-step checkpoints result field", () => {
