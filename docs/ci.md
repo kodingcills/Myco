@@ -30,6 +30,12 @@ nothing is skipped or fails for lack of one.
 | `ci.yml` | `viewer verdict budget (…)` | only with the `perf` label | no |
 | `tif-170-race-diagnostics.yml` | `race x1` | only when the PR touches its paths | no |
 
+- **Check: a browser for the replay page check.** `check` and `check affected` install
+  Chromium (headless shell) before any test step, in every mode, with the same cache and
+  install as the viewer verdict budget job: `test/watch/scrubber-e2e.test.ts` (RS-04,
+  #715) drives the replay page in a real browser under vitest. Without a browser that file
+  fails, never skips (`test/watch/scrubber-e2e-browser.test.ts` runs it with none and
+  checks). `test/ci-hygiene/test_ci_plan.py` pins the steps.
 - **Secret scan.** gitleaks 8.30.1, downloaded and checked against a pinned SHA-256
   (it matches upstream's `gitleaks_8.30.1_checksums.txt`). It scans only the commits
   the PR adds, with findings redacted in the log. Enable the same check locally with
