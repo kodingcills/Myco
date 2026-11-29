@@ -79,6 +79,36 @@ through the `ho-v1` reject answer keys; #528's "agent acted after the fix" rule 
 byte-diff against a pre-fix snapshot as a follow-up; a timed-out trial is never verified.
 Each ruling is recorded verbatim from the coordinator's relay, with its time `2026-11-27T06:21Z`.
 
+### Fixed-it by byte-diff (#653, #654; not for n-v1)
+
+The broker can snapshot the trial document host-side (`src/handoff/snapshot.ts`, the broker's
+`snapshotter` option): once when each handoff opens, before the operator is notified (the
+pre-fix snapshot), and once when it closes, before the pause gate clears (the post-fix
+snapshot). The agent cannot act while a handoff is open, so a pre/post difference is a human's
+change. Snapshots are content-addressed and stay host-side: no agent-facing status, no handoff
+log entry and no agent MCP reply carries one. A failed capture is recorded as `null`.
+
+A pre-registration may select `fixedItRule: "pre-fix-snapshot-byte-diff"`, but n-v1 may not:
+the lead kept #528's rule for it (06:21Z), so the byte-diff rule needs a new version (n-v2 or
+later). Under it, each bar-trial row with handoffs carries `fixSnapshots`: per handoff the
+pre-fix and post-fix SHA-256 and the independent grader's grade of the post-fix bytes (graded by
+the harness, never by the analysis), plus the SHA-256 of the post-run document. A human change is
+any `fixed-it`, or any handoff whose post-fix bytes differ from its pre-fix bytes (whatever the
+operator answered). A trial with a human change is the agent's verified task only when:
+
+1. no post-fix snapshot after a human change already passed the grader (else
+   `human-snapshot-passed`, human-completed whatever the agent did afterwards);
+2. the post-run bytes differ from the last human change's post-fix bytes
+   (else `no-agent-byte-change`);
+3. the agent took a desktop action after the last `fixed-it` (#528's condition, kept;
+   else `no-agent-action`).
+
+The record fails closed (`incomplete`): missing snapshots on a trial with handoffs, a `null`
+capture, snapshots that don't match the log by count or handoff id, the same bytes graded two
+ways, or document bytes that changed after the last fix with no agent action. The result
+reports `fixedItRule` and, under the byte-diff rule, `fixAttribution` for `C1+N`'s claimed,
+passed needs-human trials.
+
 N8 for a `reject` on a blocked or uncertain task is not ruled yet: those bytes have no gated
 step to check. Until the lead rules, a run with such a reject is never `shown`: when it otherwise
 meets the bar the decision is `lead-ruling-pending` (reason `LEAD_RULING_PENDING`, CLI exit 1).
