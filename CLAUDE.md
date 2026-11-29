@@ -34,7 +34,7 @@ Read AGENTS.md too; it is imported here:
 
 - Before resuming work on an existing branch, and before any push of a PR you will mark ready: fetch origin and merge origin/main. Merge, never rebase.
 - Before taking over an existing branch, confirm its head is the SHA your brief names. If it has moved, someone else is active: stop and report.
-- Push early (a draft PR in your first work block) and push after each step.
+- Open a draft PR with your first push. After that, commit locally and push in a few larger pushes, at the latest when you are ready for review, not after every fix. Every push queues scarce macOS CI ahead of PRs that are ready to merge.
 
 ## 4. Writing files and GitHub text
 
