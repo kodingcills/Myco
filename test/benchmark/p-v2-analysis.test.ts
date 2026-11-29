@@ -257,6 +257,15 @@ describe("the bar of capability-spec-2 §P, as written", () => {
     expect(r.reasons[0]).toMatch(/^UNDERPOWERED: 4 discordant/);
   });
 
+  it("the minimum discordant count is enforced on its own (not only through alpha)", () => {
+    const strict = { ...RATIFIED, bar: { ...(RATIFIED.bar as object), minDiscordant: 20 } };
+    const h = pV2PreregHash(strict);
+    const r = analyzePV2Pack(strict, pack(WIN, { preregSha256: h }), h);
+    expect(r.component1).toMatchObject({ discordant: 15, shown: false });
+    expect(r.component1?.p).toBeLessThan(0.05);
+    expect(r.decision).toBe("not-shown");
+  });
+
   it("component 1 shown but more steps per verified task: component 2 not shown", () => {
     const slow = trials((id, arm) => {
       const k = IDS.indexOf(id);

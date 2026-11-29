@@ -197,8 +197,11 @@ describe("checkpoint oracles: listed as required work, each needing an R5 self-t
     ]);
   });
 
-  it("every family in the manifest is required work with an R5 self-test, none unmapped", () => {
-    const fams = MANIFEST.checkpointOracleFamilies;
+  it.each([
+    ["the committed manifest", MANIFEST],
+    ["the builder's output", buildManifest(SNAPSHOT)],
+  ])("every family in %s is required work with an R5 self-test, none unmapped", (_n, m) => {
+    const fams = m.checkpointOracleFamilies;
     expect(fams.map((f) => f.id)).toEqual([
       "chrome-state",
       "fs-state",
@@ -215,9 +218,9 @@ describe("checkpoint oracles: listed as required work, each needing an R5 self-t
       expect(f.status).toBe("required work: not built");
       expect(f.r5SelfTest).toMatch(/^required: must pass the R5 oracle-mutation self-test/);
       expect(f.reads).not.toMatch(/^UNMAPPED/);
-      expect(f.tasks).toBe(MANIFEST.tasks.filter((t) => t.checkpointOracles.includes(f.id)).length);
+      expect(f.tasks).toBe(m.tasks.filter((t) => t.checkpointOracles.includes(f.id)).length);
     }
-    for (const t of MANIFEST.tasks) expect(t.checkpointOracles.length).toBeGreaterThan(0);
+    for (const t of m.tasks) expect(t.checkpointOracles.length).toBeGreaterThan(0);
   });
 });
 
