@@ -10,15 +10,17 @@
 #            `C:\myco\bin\computer-use.exe mcp --attach <socket>`.
 #   verify   wait for computer-use.exe in a session other than 0, then ask the daemon for its
 #            status from this (session 0) shell. Prints the socket path on success, and the
-#            instance markers `pid=` (that computer-use.exe) and `boot_utc=` (Windows' last boot,
-#            Unix seconds) that a resume checks.
-#   identity read-only: report whether -ExpectPid is still computer-use.exe in an interactive
-#            session, and Windows' last boot time; for `MYCO_TRIAL_BASE_RESUME_FROM=5b`.
+#            instance markers a resume compares for EQUALITY (#749 item 1): `pid=` (that
+#            computer-use.exe), `pid_start=` (its start time, a Windows FILETIME) and `boot_utc=`
+#            (Windows' last boot, Unix seconds). They are guest-side values only: nothing here or
+#            in the resume compares the guest clock with host time.
+#
+# The resume's identity read is scripts/trial-base/guest-identity.ps1, sent as an encoded command
+# and never copied in (#749 item 2); it prints the same markers with the same expressions.
 #
 # Exit 0 ok, 1 failed. Prints no secret: there is none here.
-param([Parameter(Mandatory)][ValidateSet('install', 'verify', 'identity')][string]$Stage,
-      [string]$Staging = 'C:\myco\hcu-staging',
-      [int]$ExpectPid = 0)
+param([Parameter(Mandatory)][ValidateSet('install', 'verify')][string]$Stage,
+      [string]$Staging = 'C:\myco\hcu-staging')
 $ErrorActionPreference = 'Stop'
 $bin = 'C:\myco\bin'
 $exe = Join-Path $bin 'computer-use.exe'
@@ -60,15 +62,6 @@ if ($Stage -eq 'install') {
   exit 0
 }
 
-function BootUtc { [DateTimeOffset]::new((Get-CimInstance Win32_OperatingSystem).LastBootUpTime).ToUnixTimeSeconds() }
-
-if ($Stage -eq 'identity') {
-  $p = Get-Process -Id $ExpectPid -ErrorAction SilentlyContinue
-  $alive = [int]($null -ne $p -and $p.ProcessName -eq 'computer-use' -and $p.SessionId -ne 0)
-  "identity: pid=$ExpectPid alive=$alive session=$(if ($p) { $p.SessionId } else { 'none' }) boot_utc=$(BootUtc)"
-  exit 0
-}
-
 # verify
 $deadline = (Get-Date).AddSeconds(180)
 $proc = $null
@@ -89,5 +82,8 @@ $socket = ($status | ConvertFrom-Json).socket
 "verify: daemon answers from session 0; socket $socket"
 "socket=$socket"
 "pid=$($proc.Id)"
-"boot_utc=$(BootUtc)"
+$start = $proc.StartTime.ToFileTimeUtc()
+"pid_start=$start"
+$boot = [DateTimeOffset]::new((Get-CimInstance Win32_OperatingSystem).LastBootUpTime).ToUnixTimeSeconds()
+"boot_utc=$boot"
 exit 0
