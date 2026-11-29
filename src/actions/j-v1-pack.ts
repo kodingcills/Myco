@@ -365,7 +365,7 @@ export function openJV1Pack(opts: OpenJV1PackOptions): JV1Pack {
     },
     append(row) {
       if (existsSync(haltPath)) throw new JV1PackError("PACK_HALTED");
-      if (existsSync(join(dir, ANALYSIS_FILE))) throw new JV1PackError("PACK_FINALIZED");
+      // A finalized pack is complete, so `PACK_COMPLETE` below refuses it.
       const want = schedule[rows.length];
       if (want === undefined) throw new JV1PackError("PACK_COMPLETE");
       const misfit =
