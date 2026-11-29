@@ -6,6 +6,11 @@
  * symlink planted at the log path is refused), read from the last offset, and closed. This
  * module has no write, rename, truncate or chmod call, and never creates the file; a log that
  * does not exist yet simply has no records.
+ *
+ * The open is also `O_NONBLOCK` (verifier #715 round 1, N1): opening a FIFO planted at the log
+ * path would otherwise block until a writer appeared, hanging `startWatchServer` (its first
+ * poll is synchronous). It now opens at once, and anything that is not a regular file is
+ * never read. `O_NONBLOCK` has no effect on reads of a regular file.
  */
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 
@@ -32,7 +37,7 @@ export class DecisionLogTail {
   poll(): boolean {
     let fd: number;
     try {
-      fd = openSync(this.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      fd = openSync(this.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     } catch {
       const changed = this.present;
       this.present = false;

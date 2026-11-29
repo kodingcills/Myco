@@ -98,3 +98,62 @@ to the last frame, after the agent's done claim, and no frame straddles a call. 
 
 Not evidence: a replay shows what the gate logged. It never computes a rate or an R1 number.
 Every demo record is mock.
+
+## The scrubber (`myco watch`, build PR B2)
+
+```
+myco watch --run <runId> --task <taskId> --decision-log <file> --frames <dir>
+myco watch --run <a> --run <b> --task <taskId> \
+           --decision-log <a>=<fileA> --decision-log <b>=<fileB> --frames <dir>
+```
+
+A recorded run directory holds the run's PNG frames and its `timeline.jsonl` in
+`<dir>/<runId>/` (`--sealed-capture <vaultRoot>`: `captured/frames/` under the run). The
+page's slider steps frame by frame, and the decision buttons jump to the previous or next
+frame that holds a pinned decision. At each frame the page shows the latest decision pinned at
+or before it, and marks a frame captured while a decision landed. The page takes every pin
+from `GET /timeline/<runId>` and never guesses one. When the join is invalid, it shows the code
+and pins nothing.
+
+A run's own log is required: `--decision-log <runId>=<file>` per run, or a plain
+`--decision-log` when exactly one run is listed (a run named twice with `--run` is listed
+once). The task the run's gate was bound to is the one `--task` given. With no single task the
+join is refused (`TL_LOG_BINDING`). A missing own log is read as empty, because the gate writes
+its log at its first decision: before any call there is no file, and once a record counts a
+line an empty log is `TL_LOG_AHEAD`. Anything else at the log path that is not a readable
+regular file (a symlink, a FIFO, a directory, a file over 16 MiB) is never read as empty: the
+join is refused with `TL_NO_TIMELINE`. With per-run logs, a run's live events come from its own
+log only, even if a plain log is also passed to `startWatchServer` (the CLI refuses the mix).
+
+`GET /timeline/<id>` serves only a listed run. The route checks the listing itself, because
+the joiner's `TL_RUN` looks at manifest records only: an empty manifest with no frame would
+join for any run. Any other id gets 404 with the body `{"code":"TL_RUN"}` and nothing else.
+
+### Lines after the last frame are unanchored
+
+The join pins a line written after the run's last capture to the last frame. No record's
+prefix hash covers such a line, so the timeline vouches for neither its place nor its content:
+removing or editing it still joins. The scrubber therefore never shows it as pinned. The
+`TimelineView` lists it in `unanchored` with its ordinal and call number only (no frame, no
+verdict, no reason code), the page lists it apart ("after the last frame, not anchored to any
+capture"), and it is never a jump target. With no frame at all, every line is unanchored. A
+line that lands while the last frame is captured is covered by that frame's `logAfter`, so it
+stays pinned to the frame before. On a sealed run the post-capture verdict is such a line;
+checking it is the sealed-run work of build PRs B4 and B6.
+
+Everything stays read-only. `/timeline` is GET only, takes only a listed run id, and writes
+nothing.
+
+## MOCK watermark
+
+Every frame of a mock run carries a diagonal `MOCK` and the band `MOCK · NOT EVIDENCE`, both
+on the live page and in every frame the demo renders. It is machine-marked as well: `mock:
+true` in `/timeline`, `X-Myco-Mock: 1` on every frame response, and the run is absent from the
+state's `realRuns`. On the page the watermark comes off only when both marks say real: the
+state names the run in `realRuns`, and that run's own `/timeline` has arrived saying `mock:
+false`. Until then (the timeline still on its way, aborted, a non-2xx answer, or just after a
+run switch) it stays on, whatever the state says. Mock is decided by where a run came from
+(`src/watch/run-trust.ts`), never by a flag. Only a verified real-run record removes the watermark. Records are registered by
+the module that issues them, and nothing in this stack issues one yet: it will be the
+sealed-capture opener (build PR B6, receipt-bound). Until then every run is mock, and a
+hand-built record of the same shape is refused.
