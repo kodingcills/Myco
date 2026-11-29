@@ -3,9 +3,10 @@
  * deadline's signal; the deploy runs as the leader of its own process group, and at the bound
  * or on abort the WHOLE group is killed (SIGTERM, then SIGKILL after a grace), so a hung deploy
  * and its grandchildren cannot outlive the trial deadline. `VmTrialStep` passes its trial
- * signal to the deploy and classifies a deploy the deadline cut short as a `timeout` harness
- * fault. Either way it is a harness fault, never an agent outcome, and the guest channel is
- * never opened. Fakes only: no VM; the one real-process test runs a local stand-in script.
+ * signal to the deploy; a deploy the deadline cut short is the same `transport-error` harness
+ * fault as any failed deploy (the #825 PAUSE latch keys on it), never an agent outcome, and the
+ * guest channel is never opened. Fakes only: no VM; the one real-process test runs a local
+ * stand-in script.
  */
 import { type ChildProcess, execFileSync, spawn as nodeSpawn } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -283,7 +284,7 @@ const prepare = async (backend: VmBackend, signal: AbortSignal) => {
   }
 };
 
-describe("VmTrialStep: a deploy cut short by the deadline is a timeout fault (#783 item 4)", () => {
+describe("VmTrialStep: the deadline stops a hung deploy promptly; still a harness fault (#783 item 4)", () => {
   it("the step passes its own trial signal to the deploy", async () => {
     const ac = new AbortController();
     let seen: AbortSignal | undefined;
@@ -294,7 +295,7 @@ describe("VmTrialStep: a deploy cut short by the deadline is a timeout fault (#7
     expect(seen).toBe(ac.signal);
   });
 
-  it("the deadline passes during a hung deploy (real runDeploy): timeout, deployTimeout, prompt, group killed, channel never opened", async () => {
+  it("the deadline passes during a hung deploy (real runDeploy, 60 s bound): the step settles promptly with the deploy harness fault, the group killed, the channel never opened", async () => {
     const ac = new AbortController();
     const f = fakeDeploy("hang");
     const { backend, events } = fakeBackend((signal) => {
@@ -303,13 +304,13 @@ describe("VmTrialStep: a deploy cut short by the deadline is a timeout fault (#7
     });
     const fault = await prepare(backend, ac.signal);
     expect(fault).toBeInstanceOf(HarnessFault);
-    expect((fault as HarnessFault).harnessClass).toBe("timeout");
-    expect((fault as HarnessFault).message).toBe(VM_FAULT.deployTimeout);
+    expect((fault as HarnessFault).harnessClass).toBe("transport-error");
+    expect((fault as HarnessFault).message).toBe(VM_FAULT.deploy);
     expect(f.groupKills[0]).toEqual([FAKE_PID, "SIGTERM"]);
     expect(events).toEqual(["reset", "deploy"]);
   });
 
-  it("a deploy failure with the deadline not passed stays transport-error (VM_FAULT.deploy)", async () => {
+  it("a deploy failure with the deadline not passed is the same transport-error (VM_FAULT.deploy)", async () => {
     const ac = new AbortController();
     const { backend, events } = fakeBackend(async () => {
       throw new Error("deploy-to-vm.sh exited 1");

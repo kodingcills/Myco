@@ -308,12 +308,13 @@ export class VmTrialStep {
     // is deployed again before the channel opens, on every attempt. A failed deploy is a fault
     // of the harness (re-run in place under the runner's rules), never an agent outcome, and
     // the channel is not opened after it. The deploy gets the trial deadline's signal (#783 item
-    // 4) and stops promptly when it aborts; a deadline that passed during the deploy is a
-    // `timeout` harness fault, not a `transport-error`, and never an agent outcome.
+    // 4): when it aborts, the deploy's process group is killed and the deploy rejects at once,
+    // so a hung deploy cannot outlive the deadline. Its fault class is unchanged: any failed
+    // deploy, one the abort cut short included, is the same `transport-error` harness fault
+    // (the #825 PAUSE latch keys on it), never an agent outcome.
     try {
       await this.opts.backend.deploy(this.ctx.signal);
     } catch {
-      if (this.ctx.signal.aborted) throw new HarnessFault("timeout", VM_FAULT.deployTimeout);
       throw new HarnessFault("transport-error", VM_FAULT.deploy);
     }
     this.timing.deployMs = lap();
