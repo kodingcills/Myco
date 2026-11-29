@@ -630,6 +630,32 @@ describe("watch: passive (changes no file, holds no gate handle)", () => {
         expect(ok, `${file} imports ${spec}`).toBe(true);
       }
     }
+    // Replay B5 (verdict #714 NB5): the shared identity guard the server reaches outside
+    // src/watch/ (pinned exactly by the import-graph test below) gets the same scan: no write
+    // call, node:fs read calls only (`readFileSync` of an identity file besides the list
+    // above), and imports only node:fs, node:os and each other.
+    const guardFsReads = [...FS_READ_ONLY, "readFileSync"];
+    const guardModules: Record<string, readonly string[]> = {
+      "proof/identity.ts": ["../export-guard/identity-words.ts", "./backstop.ts"],
+      "proof/backstop.ts": [],
+      "export-guard/identity-words.ts": ["./fold.ts"],
+      "export-guard/fold.ts": [],
+    };
+    for (const [file, local] of Object.entries(guardModules)) {
+      const text = readFileSync(resolve(dir, "..", file), "utf8");
+      expect(writes.test(text), file).toBe(false);
+      for (const m of text.matchAll(/import\s+(?:type\s+)?\{([^}]*)\}\s+from\s+"node:fs"/g))
+        for (const name of (m[1] as string)
+          .split(",")
+          .map((n) => n.trim())
+          .filter(Boolean))
+          expect(guardFsReads, `${file} imports ${name} from node:fs`).toContain(name);
+      const imports = [...text.matchAll(/from\s+"([^"]+)"/g)].map((m) => m[1] as string);
+      // An allowlist, so no vault, secret-file, process or network import can pass (a comment
+      // in backstop.ts names the vault file, so the text itself is not matched).
+      for (const spec of imports)
+        expect(["node:fs", "node:os", ...local], `${file} imports ${spec}`).toContain(spec);
+    }
     // The two non-gate imports are type-only.
     const render = readFileSync(join(dir, "render-frame.ts"), "utf8");
     expect(render).toMatch(/import type \{ AppState \}/);
