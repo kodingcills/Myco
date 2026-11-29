@@ -258,7 +258,10 @@ describe("the bar of capability-spec-2 §P, as written", () => {
   });
 
   it("the minimum discordant count is enforced on its own (not only through alpha)", () => {
-    const strict = { ...RATIFIED, bar: { ...(RATIFIED.bar as object), minDiscordant: 20 } };
+    const strict = {
+      ...RATIFIED,
+      bar: { ...((RATIFIED as Record<string, unknown>).bar as object), minDiscordant: 20 },
+    };
     const h = pV2PreregHash(strict);
     const r = analyzePV2Pack(strict, pack(WIN, { preregSha256: h }), h);
     expect(r.component1).toMatchObject({ discordant: 15, shown: false });
