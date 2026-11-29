@@ -14,9 +14,11 @@
  * marker so a stub shadowed by a real binary fails the run instead of silently
  * reaching the guest (the negative-control lesson in wait-guest-ready.test.ts).
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
+  accessSync,
   chmodSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -168,11 +170,19 @@ interface DeployRun {
   scpCalls: number;
 }
 
-function runDeploy(extra: Record<string, string> = {}): Promise<DeployRun> {
+/**
+ * Run the real script. `wrap` is an argv prefix the script runs under (e.g. the
+ * setpriv capability drop in `rootHeldToModeBits`); empty runs plain `bash`.
+ */
+function runDeploy(
+  extra: Record<string, string> = {},
+  wrap: readonly string[] = [],
+): Promise<DeployRun> {
   return new Promise((resolve) => {
     // A minimal environment, never an inherited one: an inherited PATH could
     // put the host's real ssh ahead of the stubs.
-    const child = spawn("bash", [DEPLOY, src], {
+    const argv = [...wrap, "bash", DEPLOY, src];
+    const child = spawn(argv[0] as string, argv.slice(1), {
       env: {
         PATH: `${stubDir}:/usr/bin:/bin:/usr/sbin:/sbin`,
         HOME: dir,
@@ -199,6 +209,28 @@ function runDeploy(extra: Record<string, string> = {}): Promise<DeployRun> {
       resolve({ status, stdout, stderr, scpCalls });
     });
   });
+}
+
+/**
+ * #813: root ignores directory mode bits (CAP_DAC_OVERRIDE), so as uid 0 a
+ * mode-0500 directory is writable and the "not writable" refusal cannot fire.
+ * Dropping CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH from the bounding set holds
+ * uid 0 to the mode bits like any other owner: the script still runs as root
+ * and owns every fixture, it just cannot write into a r-x directory.
+ *
+ * Returns the argv prefix that does this, or null when it cannot be done here
+ * (no setpriv, or no CAP_SETPCAP to change the bounding set). The prefix is
+ * returned only after a probe under it confirms `dir` is NOT writable, so a
+ * wrapper that silently drops nothing can never make the test pass vacuously.
+ */
+function rootHeldToModeBits(probeDir: string): string[] | null {
+  const wrap = ["setpriv", "--bounding-set=-dac_override,-dac_read_search"];
+  const probe = spawnSync(
+    wrap[0] as string,
+    [...wrap.slice(1), "bash", "-c", '[ -x "$1" ] && [ ! -w "$1" ]', "probe", probeDir],
+    { env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" }, encoding: "utf8" },
+  );
+  return probe.status === 0 ? wrap : null;
 }
 
 /** Lines a stub appended (register.log / token.log), or [] if it never ran. */
@@ -512,13 +544,27 @@ describe("deploy-to-vm host token file (row-8 H5)", () => {
 
   it("refuses an unwritable MYCO_TOKEN_OUT directory before copying anything", {
     timeout: SLOW,
-  }, async () => {
+  }, async (ctx) => {
     installStubs({ scpDrops: 0 });
     const outDir = join(dir, "readonly");
     mkdirSync(outDir);
     chmodSync(outDir, 0o500);
     try {
-      const r = await runDeploy({ MYCO_TOKEN_OUT: join(outDir, "agent-token") });
+      let wrap: readonly string[] = [];
+      if (process.getuid?.() === 0) {
+        const held = rootHeldToModeBits(outDir);
+        if (held === null) {
+          // The stated reason, asserted: as root with CAP_DAC_OVERRIDE (and no
+          // way to drop it here) the mode-0500 directory IS writable, so the
+          // refusal under test cannot occur. Never a silent skip.
+          expect(() => accessSync(outDir, fsConstants.W_OK)).not.toThrow();
+          ctx.skip(
+            "#813: running as root and CAP_DAC_OVERRIDE cannot be dropped (no usable setpriv), so no directory is unwritable to this process",
+          );
+        }
+        wrap = held ?? [];
+      }
+      const r = await runDeploy({ MYCO_TOKEN_OUT: join(outDir, "agent-token") }, wrap);
       // Zero copies first: a late failure (at mktemp, after the guest token
       // rotated) also exits 1, so the exit code alone cannot tell them apart.
       expect(r.scpCalls).toBe(0);
