@@ -2961,15 +2961,42 @@ describe("#691: runDeploy runs the M1 sweep's verified deploy, bounded", () => {
 
 describe("#731 (N1 from #698): a deploy is accepted only on exit 0 AND the DEPLOY OK line", () => {
   /** What the fake `bash deploy-to-vm.sh` does: print `stdout`, then exit `code`, or never exit. */
-  type DeployRun = { stdout: string; code: number | null } | "hang";
+  type DeployRun = { stdout: string; stderr?: string; code: number | null } | "hang";
   const MARKED = `==> ping verified:\n\n${DEPLOY_OK_LINE}\n  token : ...\n`;
   const UNMARKED = "==> registering\n==> ping verified:\n";
+  /** UNMARKED, then `line` as a line of its own: a near-miss of the exact success line. */
+  const nearMiss = (line: string) => `${UNMARKED}${line}\n  token : ...\n`;
   /** Every combination other than (exit 0, marker) is refused; the timeout is a hang past the bound. */
   const REFUSED: readonly (readonly [string, DeployRun, RegExp])[] = [
     ["a non-zero exit that prints DEPLOY OK (V8)", { stdout: MARKED, code: 1 }, /exited 1$/],
     ["exit 0 without DEPLOY OK", { stdout: UNMARKED, code: 0 }, /exited 0 without DEPLOY OK/],
     ["a signal exit that prints DEPLOY OK", { stdout: MARKED, code: null }, /exited null$/],
     ["a deploy past its bound (timeout)", "hang", /exceeded its bound/],
+    // #783 N1: the success line counts only on stdout; on stderr alone it is refused.
+    [
+      "exit 0 with DEPLOY OK on stderr only (#783 N1)",
+      { stdout: UNMARKED, stderr: MARKED, code: 0 },
+      /exited 0 without DEPLOY OK$/,
+    ],
+    // #783 N2: ANY non-zero exit is refused (#731), not only 1.
+    ["exit 2 that prints DEPLOY OK (#783 N2)", { stdout: MARKED, code: 2 }, /exited 2$/],
+    ["exit 255 that prints DEPLOY OK (#783 N2)", { stdout: MARKED, code: 255 }, /exited 255$/],
+    // #783 N3: the exact line only; padded or prefixed lines are refused.
+    [
+      "exit 0 with a left-padded '  DEPLOY OK' line (#783 N3)",
+      { stdout: nearMiss(`  ${DEPLOY_OK_LINE}`), code: 0 },
+      /exited 0 without DEPLOY OK$/,
+    ],
+    [
+      "exit 0 with a right-padded 'DEPLOY OK ' line (#783 N3)",
+      { stdout: nearMiss(`${DEPLOY_OK_LINE} `), code: 0 },
+      /exited 0 without DEPLOY OK$/,
+    ],
+    [
+      "exit 0 with a prefix line 'DEPLOY OK?' (#783 N3)",
+      { stdout: nearMiss(`${DEPLOY_OK_LINE}?`), code: 0 },
+      /exited 0 without DEPLOY OK$/,
+    ],
   ];
   const DEPLOY_BOUND_MS = 25;
 
@@ -2995,6 +3022,7 @@ describe("#731 (N1 from #698): a deploy is accepted only on exit 0 AND the DEPLO
       if (run !== "hang")
         setImmediate(() => {
           out.write(run.stdout);
+          if (run.stderr !== undefined) err.write(run.stderr);
           out.end();
           err.end();
           setImmediate(() => child.emit("close", run.code));
