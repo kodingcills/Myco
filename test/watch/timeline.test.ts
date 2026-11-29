@@ -428,6 +428,45 @@ describe("join rule (RS-01)", () => {
     expect(join).toEqual({ joined: false, code: "TL_LOG_BINDING" });
     expect("decisions" in join).toBe(false);
   });
+
+  it("a foreign task id counts as naming another trial: on a verdict line it breaks the binding; on a rejection it is marked", async () => {
+    const trial = await recordTrial(R, [{ frame: "a" }, { call: OWN }, { frame: "b" }]);
+    const log = rewriteLine(trial.log, 1, (v) => {
+      (v.request as Record<string, unknown>).taskId = "df-s01";
+    });
+    expect(join_(trial, { log, manifest: manifestOf(reanchor(trial.records, log)) })).toEqual({
+      joined: false,
+      code: "TL_LOG_BINDING",
+    });
+    // The agent names another task but the bound run: the gate rejects it before evidence.
+    const named = await recordTrial(R, [
+      { frame: "a" },
+      { call: { taskId: "df-s01", runId: R.runId, claim: "done" } },
+      { frame: "b" },
+      { call: OWN },
+    ]);
+    const join = join_(named);
+    if (!join.joined) throw new Error(`join failed: ${join.code}`);
+    expect(join.decisions.map((d) => [d.frame, d.namedAnotherTrial, d.reasonCodes])).toEqual([
+      [0, true, ["ASSIGNMENT_MISMATCH", "CLAIM_RECORDED"]],
+      [1, false, ["ORACLE_FAIL", "CLAIM_RECORDED"]],
+    ]);
+  });
+
+  it("call numbers count well-formed decisions only; a malformed line keeps its ordinal", async () => {
+    const trial = await recordTrial(R, [{ call: OWN }, { call: OWN }, { frame: "a" }]);
+    const [first, second] = trial.log.toString("utf8").split("\n");
+    const log = Buffer.from(`${first}\n{not json\n${second}\n`);
+    // The one frame was captured after all three lines: nothing is pinned, so the malformed
+    // line sits at or below no pinned decision (not TL_MALFORMED).
+    const anchor = currentAnchor(log);
+    const records = trial.records.map((r) => ({ ...r, logBefore: anchor, logAfter: anchor }));
+    const join = join_(trial, { log, manifest: manifestOf(records) });
+    expect(join.joined && join.decisions.map((d) => [d.ordinal, d.call, d.frame])).toEqual([
+      [1, 1, null],
+      [3, 2, null],
+    ]);
+  });
 });
 
 describe("the shared line-count and prefix function", () => {
