@@ -8,13 +8,16 @@
  * prints the dry pass: does every frozen expectation reproduce? With `--out`, it also writes
  * the `myco.schedule.conformance-results/1` file there, for `scripts/s-v1-analysis.ts`.
  *
- * Do not commit a results file until the #860 lead ruling is recorded: the first committed run
- * freezes s-v1 (after it, any pre-registration change is s-v2).
+ * Every case result is a measured scripted row (`provenance: "scripted"`, no `simulated`
+ * member; the file declares `simulated: false`), as the #860 lead ruling of 2026-11-29 11:3xZ
+ * (recorded in the s-v1 `leadRulings`) requires. No results file is committed by this PR: the
+ * first committed run freezes s-v1 (after it, any pre-registration change is s-v2).
  *
  * Exit codes: 0 every expectation reproduced; 1 at least one did not (the case ids and codes
  * are printed); 2 refused (the tree does not match the frozen pre-registration) or a harness
  * fault (never recorded as a case outcome). Offline: no model, no VM, no network beyond
- * 127.0.0.1. Rows are simulated and never evidence.
+ * 127.0.0.1. Rows prove the mechanism, never agent capability: never a capability result,
+ * never R1 evidence.
  */
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -47,7 +50,7 @@ try {
   if (out) writeFileSync(out, `${JSON.stringify(results, null, 2)}\n`);
   const dry = dryPass(corpus, results);
   process.stdout.write(
-    `${JSON.stringify({ dryPass: { total: dry.total, reproduced: dry.reproduced, failed: dry.failed }, simulated: true, evidence: false }, null, 2)}\n`,
+    `${JSON.stringify({ dryPass: { total: dry.total, reproduced: dry.reproduced, failed: dry.failed }, provenance: results.provenance, evidence: false }, null, 2)}\n`,
   );
   process.exitCode = dry.failed.length === 0 ? 0 : 1;
 } catch (e) {

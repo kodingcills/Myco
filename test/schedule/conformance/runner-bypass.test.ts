@@ -59,7 +59,7 @@ async function judge(markers = caseMarkers(SEED, CASE.id)) {
   const observed = await runTrgCase(CASE, { tasks: TASKS, markers });
   return {
     observed,
-    dry: dryPass([CASE], { cases: [{ caseId: CASE.id, simulated: true, observed }] }),
+    dry: dryPass([CASE], { cases: [{ caseId: CASE.id, provenance: "scripted", observed }] }),
   };
 }
 

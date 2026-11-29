@@ -37,7 +37,6 @@ export const ANALYSIS_MODULES = [
   "src/schedule/conformance/analysis.ts",
   "src/schedule/conformance/canonical.ts",
   "src/schedule/conformance/prereg.ts",
-  "src/schedule/conformance/ruling.ts",
 ] as const;
 export const CORPUS_BUILDER = "src/schedule/conformance/trg-v1.ts";
 export const MUTATION_SCRIPT = "scripts/schedule-mutation-proof.py";
@@ -114,7 +113,8 @@ export interface SV1Preregistration {
   };
   readonly evidence: {
     readonly evidence: false;
-    readonly simulated: true;
+    readonly provenance: "scripted";
+    readonly simulatedCounts: false;
     readonly r1Evidence: false;
     readonly note: string;
   };
@@ -224,9 +224,10 @@ export function buildSV1Prereg(root: string): SV1PreregFile {
     },
     evidence: {
       evidence: false,
-      simulated: true,
+      provenance: "scripted",
+      simulatedCounts: false,
       r1Evidence: false,
-      note: "Property-bar rows come from scripted runs: they prove the mechanism, never agent capability, are never mixed into a capability statistic and never count as R1 evidence (spec-2 §1.1, §1.5; capability-spec §3.4-3.5).",
+      note: "Property-bar rows come from scripted runs (spec-2 §1.1): the bar counts only measured scripted rows, the case results of actually executing each scripted conformance case (provenance 'scripted', no 'simulated' member, in a file declaring provenance 'scripted' and simulated false). A simulated case result never counts: it is a labelled diagnostic (SIMULATED_CASE_RESULT), excluded from pass/fail (lead ruling 2026-11-29 11:3xZ, #860). The rows prove the mechanism, never agent capability, are never mixed into a capability statistic and never count as R1 evidence (spec-2 §1.1, §1.5; capability-spec §3.4-3.5).",
     },
     constraints: [
       "No real trial, no Windows VM, no VM lock: a trigger never starts a Windows VM run on its own; S-live must check the VM lock and the critical-path window and record a skip.",
@@ -238,15 +239,21 @@ export function buildSV1Prereg(root: string): SV1PreregFile {
       "#536's P1/P2 unattended-completion experiment (spec-2 §2 S: a secondary experiment, not this bar).",
       "The vm-lock-held case: deferred to the corpus version that ships S-live.",
     ],
-    leadRulings: [],
+    leadRulings: [
+      {
+        ruling:
+          "#860 (binding on tracks S, T and C): simulated results never count as evidence; no pre-registered bar is relaxed to fit the analysis; S is measured from scripted runs, as spec-2 §1.1 says; SIMULATED_CASE_RESULT rows stay only as labelled diagnostics, excluded from pass/fail; no switch, flag, environment variable or config may let a simulated row count toward the bar, and a test proves it; a spec that truly contradicts itself is amended in a Tier-0 docs PR before any measurement. Applied here: the analysis counts only measured scripted rows (isMeasuredScriptedRow in analysis.ts); every other case result is a diagnostic and its case reads NOT_MEASURED. This supersedes the 2026-11-29 01:28Z (#716) reading that the results file must declare simulated true.",
+        postedAt: "2026-11-29T11:41:33Z",
+        source: "https://github.com/kodingcills/Myco/issues/860#issuecomment-7255284658",
+      },
+    ],
     leadRulingsNote:
-      "No lead ruling was posted on the freeze PR (#637) before this freeze, so every item below is still pending and the analysis reports LEAD_RULING_PENDING ('not shown') until a ruling moves it here.",
+      "No lead ruling was posted on the freeze PR (#637) before the first freeze. The #860 ruling above was posted before any committed conformance run, and s-v1 was re-frozen to apply it (allowed: no run is committed). Every item below is still pending, and the analysis reports LEAD_RULING_PENDING ('not shown') until a ruling moves it here.",
     leadRulingPending: [
       "Ratification of S's property bar itself (spec-2 status: every bar is a proposal).",
       "Spec-2 §6: property bar for S, with #536's P1/P2 as a secondary experiment rather than part of S's decision.",
       "Proposed here: an out-of-scope case that does not match its stated outcome fails the bar (stricter than 'reported').",
       "Proposed here: the ledger-write-fails case is out of scope for bar item 1 (no chained row can be written when storage fails); its fail-closed report is still checked.",
-      "#860 (shared with tracks T and C): whether scripted conformance runs of this property bar count as the property's evidence (never a capability result, never R1 evidence). Until ruled, the switch in src/schedule/conformance/ruling.ts stays 'pending' and every simulated case result reads SIMULATED_CASE_RESULT ('not shown').",
     ],
   };
   return { schema: PREREG_SCHEMA, preregistration, preregSha256: preregSha256(preregistration) };

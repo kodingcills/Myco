@@ -22,10 +22,12 @@
  *    starts: the transport starts the agent only with the gate `runGatedTrial` built bound to
  *    this run), the chained ledger rows, responses, notifications and planted-marker leaks.
  *
- * Every case result is marked `simulated: true` (scripted executor) and the file declares
- * `simulated: true`, `evidence: false`: these rows prove the mechanism, never agent capability,
- * and are never evidence. A runner failure (a harness fault) aborts the whole pass with
- * `ConformanceHarnessError`: it is never recorded as a case outcome.
+ * Every case result is a MEASURED scripted row (lead ruling 2026-11-29 11:3xZ, #860): it is
+ * produced by actually executing the case, so it carries `provenance: "scripted"` and no
+ * `simulated` member, and the file declares `provenance: "scripted"`, `simulated: false`,
+ * `evidence: false`. These rows prove the mechanism, never agent capability: never a
+ * capability result, never R1 evidence. A runner failure (a harness fault) aborts the whole
+ * pass with `ConformanceHarnessError`: it is never recorded as a case outcome.
  */
 
 import { createHash } from "node:crypto";
@@ -60,6 +62,7 @@ import {
   type Observed,
   type ObservedRun,
   RESULTS_SCHEMA,
+  SCRIPTED_PROVENANCE,
 } from "./analysis.ts";
 import type { ExpectedResponse, ExpectedRow, StartupRefusal, TrgCase } from "./trg-v1.ts";
 
@@ -123,7 +126,7 @@ export function caseMarkers(seed: string, caseId: string) {
 
 export interface ConformanceCaseResult {
   readonly caseId: string;
-  readonly simulated: true;
+  readonly provenance: typeof SCRIPTED_PROVENANCE;
   readonly observed: Observed;
 }
 
@@ -132,7 +135,8 @@ export interface ConformanceResultsFile {
   readonly corpusVersion: string;
   readonly manifestSha256: string;
   readonly preregSha256: string;
-  readonly simulated: true;
+  readonly provenance: typeof SCRIPTED_PROVENANCE;
+  readonly simulated: false;
   readonly evidence: false;
   readonly cases: readonly ConformanceCaseResult[];
 }
@@ -163,14 +167,15 @@ export async function runTrgV1Conformance(o: RunnerOptions): Promise<Conformance
       markers: caseMarkers(o.markerSeed, c.id),
       ...(o.workRoot ? { workRoot: o.workRoot } : {}),
     });
-    cases.push({ caseId: c.id, simulated: true, observed });
+    cases.push({ caseId: c.id, provenance: SCRIPTED_PROVENANCE, observed });
   }
   return {
     schema: RESULTS_SCHEMA,
     corpusVersion: o.corpusVersion,
     manifestSha256: o.manifestSha256,
     preregSha256: o.preregSha256,
-    simulated: true,
+    provenance: SCRIPTED_PROVENANCE,
+    simulated: false,
     evidence: false,
     cases,
   };

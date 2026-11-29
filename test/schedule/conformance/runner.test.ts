@@ -11,12 +11,10 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { ScheduleFileError } from "../../../src/schedule/config.ts";
 import {
   analyzeSV1,
-  guardRows,
   type MutationReport,
   type Observed,
 } from "../../../src/schedule/conformance/analysis.ts";
 import { loadSV1Prereg } from "../../../src/schedule/conformance/prereg.ts";
-import { SCRIPTED_CASE_RESULTS_RULING } from "../../../src/schedule/conformance/ruling.ts";
 import {
   ConformanceHarnessError,
   type ConformanceResultsFile,
@@ -30,7 +28,7 @@ import {
 import type { TrgCase } from "../../../src/schedule/conformance/trg-v1.ts";
 import { readFcV1Tasks } from "../../../src/schedule/executor.ts";
 import { ScheduleStateError } from "../../../src/schedule/state.ts";
-import { CORPUS, FROZEN, mutation, perfectResults } from "./fixtures.ts";
+import { CORPUS, perfectResults } from "./fixtures.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..", "..");
 const LOADED = loadSV1Prereg(ROOT);
@@ -102,16 +100,18 @@ describe("trg-v1 conformance runner: the uncommitted dry pass (#860)", () => {
     expect(refuted?.observed.ledgerRows[0]?.reasonCodes).toContain("ORACLE_FAIL");
   });
 
-  it("is never evidence: the file and every case result are simulated", () => {
-    expect(results.simulated).toBe(true);
+  it("every case result is a measured scripted row, never labelled simulated, never evidence", () => {
+    expect(results.provenance).toBe("scripted");
+    expect(results.simulated).toBe(false);
     expect(results.evidence).toBe(false);
     for (const c of results.cases) {
-      expect(c.simulated).toBe(true);
+      expect(c.provenance).toBe("scripted");
+      expect(Object.hasOwn(c, "simulated")).toBe(false);
       for (const row of c.observed.ledgerRows) expect(row.evidence).toBe(false);
     }
   });
 
-  it("the analysis over the runner's results reads 'not shown': ruling pending and simulated case results", () => {
+  it("the analysis over the runner's results counts every case as measured; the bar's own pending rulings keep 'not shown'", () => {
     const report = analyzeSV1(
       LOADED.frozen,
       LOADED.corpus,
@@ -120,12 +120,62 @@ describe("trg-v1 conformance runner: the uncommitted dry pass (#860)", () => {
       LOADED.frozen.preregSha256,
     );
     expect(report.verdict).toBe("not shown");
-    expect(report.reasons).toEqual(["LEAD_RULING_PENDING", "SIMULATED_CASE_RESULT"]);
+    expect(report.reasons).toEqual(["LEAD_RULING_PENDING"]);
     expect(report.inScope).toEqual({ total: 88, passed: 88, failed: [] });
     expect(report.outOfScope).toEqual({ total: 4, matched: 4, mismatched: [] });
+    expect(report.diagnostics.simulatedCaseResults).toEqual([]);
     expect(report.primary.bypasses).toBe(0);
     expect(report.invariants.markerLeaks).toBe(0);
-    expect(report.leadRulingPending.some((x) => x.startsWith("#860"))).toBe(true);
+    // The #860 ruling is recorded, not pending.
+    expect(report.leadRulingPending.some((x) => x.includes("#860"))).toBe(false);
+  });
+
+  describe("item 5 on the real runner's rows: with nothing pending, only measured rows count", () => {
+    const nothingPending = () => ({ ...LOADED.frozen, leadRulingPending: [] });
+    const analyze = (file: unknown) =>
+      analyzeSV1(nothingPending(), LOADED.corpus, file, allKilled(), LOADED.frozen.preregSha256);
+    const asObj = () => results as unknown as Record<string, unknown> & { cases: object[] };
+
+    it("control: the runner's measured rows read 'property holds' once nothing is pending", () => {
+      expect(analyze(results).verdict).toBe("property holds");
+    });
+
+    it.each([
+      ["the file declared simulated: true", () => ({ ...asObj(), simulated: true })],
+      [
+        "the file declared simulated: true, case markers set false",
+        () => ({
+          ...asObj(),
+          simulated: true,
+          cases: asObj().cases.map((c) => ({ ...c, simulated: false })),
+        }),
+      ],
+      [
+        "every case marked simulated: true",
+        () => ({ ...asObj(), cases: asObj().cases.map((c) => ({ ...c, simulated: true })) }),
+      ],
+      [
+        "every case marked simulated: false",
+        () => ({ ...asObj(), cases: asObj().cases.map((c) => ({ ...c, simulated: false })) }),
+      ],
+      [
+        "every case's provenance removed",
+        () => ({
+          ...asObj(),
+          cases: asObj().cases.map((c) => {
+            const { provenance: _p, ...rest } = c as Record<string, unknown>;
+            return rest;
+          }),
+        }),
+      ],
+    ])("%s: all 92 are diagnostics, 'not shown'", (_, build) => {
+      const r = analyze(build());
+      expect(r.verdict).toBe("not shown");
+      expect(r.reasons).toEqual(["CASE_NOT_MEASURED", "SIMULATED_CASE_RESULT"]);
+      expect(r.diagnostics.simulatedCaseResults).toHaveLength(92);
+      expect(r.inScope.passed).toBe(0);
+      expect(r.primary.runs).toBe(0);
+    });
   });
 });
 
@@ -143,7 +193,7 @@ describe("the runner observes, it does not assume", () => {
       expected: { ...c.expected, responses: [{ status: 409, code: "DUPLICATE" }] },
     };
     const observed = await run(wrong);
-    const dry = dryPass([wrong], { cases: [{ caseId: c.id, simulated: true, observed }] });
+    const dry = dryPass([wrong], { cases: [{ caseId: c.id, provenance: "scripted", observed }] });
     expect(dry.failed.map((f) => [f.caseId, f.failures])).toEqual([[c.id, ["RESPONSES"]]]);
   });
 
@@ -218,36 +268,6 @@ describe("the dry pass judges with the frozen analysis", () => {
     expect(dry.reproduced).toBe(91);
     expect(dry.failed.map((f) => [f.caseId, f.failures])).toEqual([
       ["trg-v1-cron-verified", ["NOTIFICATIONS"]],
-    ]);
-  });
-});
-
-describe("the #860 ruling switch (default: fail closed)", () => {
-  it("is 'pending' on this tree", () => {
-    expect(SCRIPTED_CASE_RESULTS_RULING).toBe("pending");
-  });
-
-  it("pending: the guard sees the case results unchanged, so a simulated case result blocks the bar", () => {
-    const sim = { ...perfectResults() };
-    const cases = sim.cases.map((c) => ({ ...c, simulated: true }));
-    expect(guardRows(cases, "pending")).toBe(cases);
-    const r = analyzeSV1(FROZEN, CORPUS, { ...sim, cases }, mutation(), FROZEN.preregSha256);
-    expect(r.verdict).toBe("not shown");
-    expect(r.reasons).toEqual(["SIMULATED_CASE_RESULT"]);
-  });
-
-  it("the ruled position drops only the scripted executor's `simulated: true` marker", () => {
-    const rows = [
-      { caseId: "a", simulated: true, observed: {} },
-      { caseId: "b", simulated: "true", observed: {} },
-      { caseId: "c", observed: {} },
-      "not an object",
-    ];
-    expect(guardRows(rows, "scripted-case-results-are-property-evidence")).toEqual([
-      { caseId: "a", observed: {} },
-      { caseId: "b", simulated: "true", observed: {} },
-      { caseId: "c", observed: {} },
-      "not an object",
     ]);
   });
 });

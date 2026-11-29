@@ -1,6 +1,6 @@
 # Track S pre-registration, s-v1
 
-Status: **frozen before any conformance run. The bar is the spec's proposal, and the lead has not ruled on it yet (not ratified).** Re-frozen for #860 (the ruling switch module and the pending #860 ruling) before any committed run. Only the runner's uncommitted dry pass has run; no results are committed.
+Status: **frozen before any conformance run. The bar is the spec's proposal, and the lead has not ruled on it yet (not ratified).** Re-frozen for #860 before any committed run, to record the #860 lead ruling (2026-11-29 11:3xZ) and apply it: only measured scripted rows count. Only the runner's uncommitted dry pass has run; no results are committed.
 
 [`prereg.json`](prereg.json) is track S's pre-registration (capability-spec §3). S's bar is a **property bar** (capability-spec-2 §1.1 and §2 S), not an improvement statistic: there is no agent arm, no model and no step budget. `stepBudget` and `modelId` are `null`, and the file says why.
 
@@ -11,7 +11,7 @@ Status: **frozen before any conformance run. The bar is the spec's proposal, and
 | Seeds | case order and marker; no task-build seed (the corpus build has no randomness); no assignment or bootstrap seed (no arms, no statistic) |
 | Analysis | `scripts/s-v1-analysis.ts` and its modules in `src/schedule/conformance/`, each with its SHA-256 |
 | Mutation table (bar item 6) | `scripts/schedule-mutation-proof.py` (#536, 56 mutants), with its SHA-256. The analysis reads the mutant labels and files from this script, so the mutation log must report exactly those mutants |
-| Lead rulings | `leadRulings` (rulings applied before the freeze, with when they were posted; none so far) and `leadRulingPending` |
+| Lead rulings | `leadRulings` (rulings applied before the freeze, with when they were posted: the #860 ruling) and `leadRulingPending` |
 | Pre-registration hash | `preregSha256`: the SHA-256 of the canonical JSON of `preregistration` |
 
 ## Commands
@@ -27,7 +27,7 @@ While `leadRulingPending` lists anything, the analysis never reads "property hol
 
 The mutation log must list exactly the mutants of the frozen `scripts/schedule-mutation-proof.py` (label and file). A made-up row reads `MUTANT_UNKNOWN` and an absent one `MUTANT_MISSING`, both "not shown".
 
-It refuses input when any of these is true: a file has changed since the freeze; the S bar in the spec has changed; or the results come from another corpus or another pre-registration. It also refuses results that claim to be evidence. Rows come from the $0 scripted executor only. They prove the mechanism, never agent capability, and never count as evidence.
+It refuses input when any of these is true: a file has changed since the freeze; the S bar in the spec has changed; or the results come from another corpus or another pre-registration. It also refuses results that claim to be evidence. The bar counts only measured scripted rows from the $0 scripted executor (see "The #860 lead ruling" below). They prove the mechanism, never agent capability: never a capability result, never R1 evidence.
 
 `python3 scripts/s-v1-mutation-proof.py` is the mutation proof for this pre-registration's own analysis. Each mutant re-freezes before the tests run, so the freeze check cannot be what kills it.
 
@@ -37,22 +37,37 @@ It refuses input when any of these is true: a file has changed since the freeze;
 npx tsx scripts/s-v1-conformance.ts [--out <results.json>]   # run every case, print the dry pass
 ```
 
-`src/schedule/conformance/runner.ts` drives every trg-v1 case, in the order the `caseOrder` seed fixes, through the real schedule-file parser, service (state-dir lock, claims, cursor, tick loop, MAC-chained ledger, file notifier), loopback webhook, inbox scan, manual spool and operator CLI, with the $0 scripted executor (the real gated trial on fc-v1 task `fc-v1-001`, scripted agent). Time is a fake clock. The runner adds only the scripted half of each case (what the agent does; for the `executor-*`, `result-*` and `launch-audit-refused` cases, what the executor returns after its real gated trial) and the observation. Every case result is marked `simulated: true`. A harness fault stops the pass; it is never recorded as a case outcome. The script exits 0 when every frozen expectation reproduces, 1 when one does not, 2 on a refusal or a harness fault.
+`src/schedule/conformance/runner.ts` drives every trg-v1 case, in the order the `caseOrder` seed fixes, through the real schedule-file parser, service (state-dir lock, claims, cursor, tick loop, MAC-chained ledger, file notifier), loopback webhook, inbox scan, manual spool and operator CLI, with the $0 scripted executor (the real gated trial on fc-v1 task `fc-v1-001`, scripted agent). Time is a fake clock. The runner adds only the scripted half of each case (what the agent does; for the `executor-*`, `result-*` and `launch-audit-refused` cases, what the executor returns after its real gated trial) and the observation. Every case result is a measured scripted row: `provenance: "scripted"` and no `simulated` member, in a file that declares `provenance: "scripted"`, `simulated: false`, `evidence: false`. A harness fault stops the pass; it is never recorded as a case outcome. The script exits 0 when every frozen expectation reproduces, 1 when one does not, 2 on a refusal or a harness fault.
 
 The uncommitted dry pass reproduces 92 of 92 frozen expectations. It found one gap in the code, not in the corpus: a corrupt `cursor.json` did not refuse the service start (the tick loop logged `TICK_FAILED` and the webhook kept serving), although the schedule README says it does. `startScheduleService` now reads the cursor at start, so the frozen expectation (`CURSOR_CORRUPT`) holds. The corpus and its expectations are unchanged.
 
-**No results are committed** until the #860 lead ruling is recorded. The first committed run freezes s-v1: after it, any change is s-v2.
+**No results are committed** by the #860 runner PR. The first committed run freezes s-v1: after it, any change is s-v2.
 
-## The #860 ruling switch
+## The #860 lead ruling (2026-11-29 11:3xZ, posted 11:41:33Z)
 
-Whether scripted conformance runs of this property bar count as the property's evidence is pending (#860, shared with tracks T and C), and is listed in `leadRulingPending`. How the analysis reads it is one switch, `SCRIPTED_CASE_RESULTS_RULING` in `src/schedule/conformance/ruling.ts`:
+[The ruling](https://github.com/kodingcills/Myco/issues/860#issuecomment-7255284658) is binding on tracks S, T and C, and is recorded in `leadRulings`:
 
-- `"pending"` (the default): the shared guard sees every case result as it stands, so a simulated case result adds `SIMULATED_CASE_RESULT` and the bar reads "not shown". This is the behaviour before #860.
-- `"scripted-case-results-are-property-evidence"`: only once the lead has ruled so. The scripted executor's `simulated: true` marker on a case result stops blocking the bar. The results file must still declare `simulated: true` and `evidence: false`, the report still says `evidence: false`, and any other `simulated` value still blocks.
+1. Simulated results never count as evidence.
+2. No pre-registered bar is relaxed to fit the analysis; the analysis is fixed instead.
+3. S is measured from scripted runs, as spec-2 §1.1 says.
+4. `SIMULATED_CASE_RESULT` rows stay only as labelled diagnostics, excluded from pass/fail.
+5. No switch, flag, environment variable or config may let a simulated row count toward the bar, and a test proves it.
+6. A spec that truly contradicts itself is amended in a Tier-0 docs PR before any measurement.
 
-`ruling.ts` is one of the hashed analysis modules, so flipping it is a re-freeze of s-v1, allowed only before the first committed run.
+How the analysis applies it (`isMeasuredScriptedRow` in `src/schedule/conformance/analysis.ts`, the only reading):
+
+- A case result counts only when it is a **measured scripted row**: the results file's own `simulated` is exactly `false` and its own `provenance` is `"scripted"`, and the case result's own `provenance` is `"scripted"` and it has no `simulated` member at all.
+- A file that declares `simulated: true` (or any value other than `false`, or none) makes **every** row in it a diagnostic, whatever each case result says. A case result with any `simulated` member, `false` included, or without scripted provenance, is a diagnostic.
+- A diagnostic is listed in the report's `diagnostics.simulatedCaseResults` and adds `SIMULATED_CASE_RESULT`. It is never judged or counted, and its case reads `NOT_MEASURED`, so the bar reads "not shown" with `CASE_NOT_MEASURED`: a diagnostic is never a pass.
+- The bar itself is unchanged: every case must have a measured row and hold at 100%.
+
+`test/schedule/conformance/simulated-never-counts.test.ts` proves item 5: with nothing pending, no per-case marker, file declaration, flag in any input, environment variable or switch module makes a simulated row count, and the analysis reads nothing outside its arguments. `scripts/s-v1-mutation-proof.py` breaks each path one at a time.
+
+Spec-2 §1.1 (`capability-spec-2.md:84`) says property-bar rows come from scripted or mock runs; the ruling narrows that to scripted runs, which is stricter, so there is no contradiction for item 6 to fix and no spec amendment.
 
 ## Lead ruling on the guard's rule 2 (2026-11-29 01:28Z, #716)
+
+Partly superseded by the #860 ruling above: S's case results are still the rows, and a simulated case result still never supports "property holds". But a measured results file now declares `simulated: false` (a file declaring `simulated: true` makes every row a diagnostic), so `NOT_SIMULATED` is no longer a refusal. The 01:28Z text, as posted:
 
 The lead confirmed, on the owner's behalf, S's reading of the shared capability-analysis guard's rule 2 (simulated rows):
 
@@ -70,5 +85,6 @@ These are listed in `preregistration.leadRulingPending`:
 - the bar itself;
 - property bar vs #536's P1/P2 (spec-2 §6);
 - an out-of-scope mismatch fails the bar;
-- the ledger-write-fails case is out of scope for bar item 1;
-- #860: whether scripted conformance runs of this property bar count as the property's evidence (see "The #860 ruling switch").
+- the ledger-write-fails case is out of scope for bar item 1.
+
+The #860 question (whether scripted conformance runs count) is no longer pending: it is ruled and recorded in `leadRulings`.

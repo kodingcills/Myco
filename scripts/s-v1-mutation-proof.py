@@ -23,7 +23,6 @@ K = C + "canonical.ts"
 T = C + "trg-v1.ts"
 S = "scripts/s-v1-analysis.ts"
 R = C + "runner.ts"
-RU = C + "ruling.ts"
 SV = "src/schedule/service.ts"
 SC = "src/schedule/scheduler.ts"
 WH = "src/schedule/webhook.ts"
@@ -57,7 +56,6 @@ M = [
     ("mutation: only 'killed' is a kill", A, '(x) => x.status !== "killed"', '(x) => x.status === "SURVIVED"'),
     ("mutation: script bound", A, "mut.scriptSha256 === frozen.mutationScriptSha256", "true"),
     ("refuse: evidence claim", A, "res.evidence === false", "true"),
-    ("refuse: not simulated", A, "res.simulated === true", "true"),
     ("refuse: other prereg", A, "res.preregSha256 === frozen.preregSha256", "true"),
     ("refuse: other manifest", A, "res.manifestSha256 === frozen.manifestSha256", "true"),
     ("refuse: missing case", A, '  for (const id of ids) refuseUnless(byId.has(id), "MISSING_CASE");\n', ""),
@@ -98,12 +96,23 @@ M = [
     ("V10: cases re-checked against the manifest", P, 'if (sha256Hex(casesText) !== manifest.files["cases.jsonl"]) refuse("CORPUS_CHANGED");', ""),
     ("cli: 'not shown' exits 1", S, 'process.exitCode = report.verdict === "property holds" ? 0 : 1;', "process.exitCode = 0;"),
     ("cli: refusal exits 2", S, "  process.exitCode = 2;", "  process.exitCode = 0;"),
-    # #860: the ruling switch (default fail closed), the conformance runner and its dry pass.
-    ("860 switch: the default is pending", RU, '= "pending";', '= "scripted-case-results-are-property-evidence";'),
-    ("860 switch: pending passes the case results unchanged", A, '  if (ruling !== "scripted-case-results-are-property-evidence") return cases;\n', ""),
-    ("860 switch: only the scripted simulated:true marker is dropped", A, "if (!isObj(cr) || cr.simulated !== true) return cr;", "if (!isObj(cr)) return cr;"),
-    ("860 switch: the analysis reads the switch", A, "rows: guardRows(res.cases, ruling),", 'rows: guardRows(res.cases, "scripted-case-results-are-property-evidence"),'),
-    ("860 runner: case results are marked simulated", R, "cases.push({ caseId: c.id, simulated: true, observed });", "cases.push({ caseId: c.id, observed } as never);"),
+    # #860 lead ruling 11:3xZ: only measured scripted rows count; every other case result is a
+    # labelled diagnostic, excluded from pass/fail. One mutant per path that could let a
+    # simulated row count.
+    ("860 measured: a file not declaring simulated false makes every row diagnostic", A, '  if (own(file, "simulated") !== false) return false;\n', ""),
+    ("860 measured: a missing file-level simulated is not false", A, 'if (own(file, "simulated") !== false) return false;', 'if (own(file, "simulated") === true) return false;'),
+    ("860 measured: the file must declare scripted provenance", A, '  if (own(file, "provenance") !== SCRIPTED_PROVENANCE) return false;\n', ""),
+    ("860 measured: any per-case simulated member is a diagnostic", A, '  if (Object.hasOwn(row, "simulated")) return false;\n', ""),
+    ("860 measured: a per-case simulated false is still a diagnostic", A, 'if (Object.hasOwn(row, "simulated")) return false;', 'if (Object.hasOwn(row, "simulated") && row.simulated !== false) return false;'),
+    ("860 measured: the case result must carry scripted provenance", A, "  return own(row, \"provenance\") === SCRIPTED_PROVENANCE;\n", "  return true;\n"),
+    ("860 measured: inherited members never count", A, "Object.hasOwn(o, k) ? o[k] : undefined", "o[k]"),
+    ("860 measured: rows are classified one by one", A, "measured: measured[i] === true", "measured: true"),
+    ("860 guard: a diagnostic is a simulated row for the guard", A, "rows: res.cases.map((cr, i) => (measured[i] ? cr : { simulated: true })),", "rows: res.cases,"),
+    ("860 guard: SIMULATED_CASE_RESULT is reported", A, '  if (guard.simulatedRows.length > 0) reasons.add("SIMULATED_CASE_RESULT");\n', ""),
+    ("860 diagnostics: excluded from pass/fail", A, "    if (row?.measured !== true) {", "    if (false) {"),
+    ("860 diagnostics: a case without a measured row fails the bar", A, '  if (verdicts.some((v) => !v.measured)) reasons.add("CASE_NOT_MEASURED");\n', ""),
+    ("860 runner: case results are measured scripted rows", R, "cases.push({ caseId: c.id, provenance: SCRIPTED_PROVENANCE, observed });", "cases.push({ caseId: c.id, simulated: true, provenance: SCRIPTED_PROVENANCE, observed } as never);"),
+    ("860 runner: the file declares simulated false", R, "    provenance: SCRIPTED_PROVENANCE,\n    simulated: false,\n", "    provenance: SCRIPTED_PROVENANCE,\n    simulated: true as false,\n"),
     ("860 runner: cases run in the seeded order", R, "for (const c of seededCaseOrder(o.corpus, o.caseOrderSeed)) {", "for (const c of o.corpus) {"),
     ("860 runner: the shuffle index", R, "% (i + 1);", "% (i + 2);"),
     ("860 dry pass: failures are reported", R, "failed: verdicts.filter((v) => !v.pass),", "failed: [],"),
