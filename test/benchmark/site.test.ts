@@ -589,6 +589,32 @@ describe("benchmark site: every pack is digest-verified (round 2, D3)", () => {
     expect(digestManifest(a)).toBe(`${sha256("{}\n")}  m2-x/arm.jsonl\n`);
     expect(packDigest(a)).toBe(sha256(`${sha256("{}\n")}  m2-x/arm.jsonl\n`));
   });
+
+  it("the manifest is what sha256sum prints for the sorted files, and sha256sum -c accepts it", () => {
+    const files = pack("m2-r1");
+    const root = newDir("sums");
+    const pinned = [...files.keys()].filter((p) => !p.startsWith(`${DIGESTS}/`));
+    for (const p of pinned) {
+      const dest = join(root, p.slice(PACKS_ROOT.length + 1));
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, files.get(p) as Uint8Array);
+    }
+    const rels = pinned.map((p) => p.slice(PACKS_ROOT.length + 1)).sort();
+    const manifest = digestManifest(
+      pinned.map((p) => ({ path: p, bytes: files.get(p) ?? enc("") })),
+    );
+    // Ubuntu has GNU sha256sum; macOS has its own sha256sum (same output format).
+    const printed = execFileSync("sha256sum", rels, { cwd: root, env: SAFE_ENV }).toString("utf8");
+    expect(manifest).toBe(printed);
+    writeFileSync(join(root, "m2-r1.sha256"), manifest);
+    expect(() =>
+      execFileSync("sha256sum", ["-c", "m2-r1.sha256"], {
+        cwd: root,
+        env: SAFE_ENV,
+        stdio: "pipe",
+      }),
+    ).not.toThrow();
+  });
 });
 
 describe("benchmark site: labels anywhere in a pack (round 2, N1)", () => {
@@ -957,9 +983,14 @@ describe("benchmark site CLI: the checkout is the commit (round 2, D2)", () => {
       .filter((p) => p !== "" && !p.startsWith(`${PACKS_ROOT}/`));
     for (const p of listed) {
       const src = join(ROOT, p);
-      if (!existsSync(src) || !lstatSync(src).isFile()) continue;
-      mkdirSync(dirname(join(base, p)), { recursive: true });
-      copyFileSync(src, join(base, p));
+      // A file deleted in the working tree (or by another test while this runs) is left out.
+      try {
+        if (!lstatSync(src).isFile()) continue;
+        mkdirSync(dirname(join(base, p)), { recursive: true });
+        copyFileSync(src, join(base, p));
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      }
     }
     gitIn(base, "add", "-A");
     gitIn(base, "commit", "-q", "--no-verify", "-m", "base");
