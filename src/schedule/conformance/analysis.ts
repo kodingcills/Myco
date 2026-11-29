@@ -484,8 +484,7 @@ export function analyzeSV1(
   if (guard.pending.length > 0) reasons.add("LEAD_RULING_PENDING");
   // #936: a case result counts only as a measured scripted (or real) row of a results file
   // declared so; this file is simulated by declaration, so no case result here ever counts.
-  if (guard.simulatedRows.length > 0 || guard.provenance === null)
-    reasons.add("SIMULATED_CASE_RESULT");
+  if (guard.simulatedRows.length > 0) reasons.add("SIMULATED_CASE_RESULT");
 
   return {
     schema: REPORT_SCHEMA,

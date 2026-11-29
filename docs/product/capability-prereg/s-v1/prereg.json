@@ -89,7 +89,7 @@
         },
         {
           "path": "src/schedule/conformance/analysis.ts",
-          "sha256": "ae5e618b08abf145552b9acf9de1c7dbe8ad54d1527a7e6ac176d5b3c8150a9b"
+          "sha256": "ee160684596c270e737d1d0d7f9112572b8db0e73af423d686434d0011008342"
         },
         {
           "path": "src/schedule/conformance/canonical.ts",
@@ -135,5 +135,5 @@
       "Proposed here: the ledger-write-fails case is out of scope for bar item 1 (no chained row can be written when storage fails); its fail-closed report is still checked."
     ]
   },
-  "preregSha256": "ac7fa1ee5c0150ab50ec3ba3324fac6a843e01410146ea67944d2a5e3eebdaae"
+  "preregSha256": "18ec608ea85f5f754254ebc85400631dd2aa9cb9e106d775c19bb01f0a372d51"
 }

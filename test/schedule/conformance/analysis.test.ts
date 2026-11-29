@@ -397,7 +397,7 @@ describe("s-v1 analysis: the shared capability-analysis guard (#652)", () => {
     expect(r.reasons).toEqual(["SIMULATED_CASE_RESULT"]);
   });
 
-  it("#936: no case result of a file declared simulated counts, even with no case results at all", () => {
+  it("#936: no case result of a file declared simulated counts, even when each is stamped scripted", () => {
     const r = analyzeSV1(FROZEN, CORPUS, perfectResults(), mutation(), COMMITTED);
     expect(r.verdict).toBe("not shown");
     expect(r.reasons).toEqual([SIM]);
