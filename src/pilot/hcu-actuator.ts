@@ -53,17 +53,23 @@
  * audit) and, beside it, #756's action record (`HCU_ACTION_LOG_FILE`), and runs no host command other than the one fixed SSH channel the CLI opens
  * (`scripts/myco-hcu.ts`). Its tools are classified `guest` in
  * `src/integrity/surface.ts` (`MYCO_HCU_MCP_TOOLS`), so the launch audit accepts them and
- * still refuses every host-reaching tool.
+ * still refuses every host-reaching tool. (The CLI, not this module, writes the one fixed-name
+ * session record in its working directory for the harness, #743: `./hcu-actuator-record.ts`.)
  *
- * Runtime imports: `../baseline/c1.ts` (for `pixelAction`) and the surface classification
- * only; the HCU client is injected (`connect`), so the tests run on a fake and this module
- * loads no SSH, VM, gate or grader code.
+ * Mid-trial HCU loss (#743): see `createActuator`. The rule is shared with hcu+shell
+ * (`../baseline/hcu-shell/hcu-loss.ts`).
+ *
+ * Runtime imports: `../baseline/c1.ts` (for `pixelAction`), the shared loss rule (no runtime
+ * imports of its own) and the surface classification only; the HCU client is injected
+ * (`connect`), so the tests run on a fake and this module loads no SSH, VM, gate or grader
+ * code.
  */
 import { appendFileSync, renameSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import type { Screenshot } from "../baseline/c1.ts";
+import type { CuaOutcome, Screenshot } from "../baseline/c1.ts";
 import { pixelAction } from "../baseline/c1.ts";
+import { createStallRun, type HcuLossCause } from "../baseline/hcu-shell/hcu-loss.ts";
 import {
   classifyToolName,
   HCU_LOOP_POLICY,
@@ -295,9 +301,38 @@ export interface Actuator {
   ended(): boolean;
   /** The harness-facing state record. */
   state(): ActuatorState;
+  /**
+   * #743 round 3: the agent's OWN HCU session ended (the CLI wires `HcuSession.onEnd` here: the
+   * `ssh` child exited or errored, or its stdout ended). Latches a loss at once, whatever the
+   * agent does next: `session-exit`, or `connect` when the session had not finished opening.
+   */
+  sessionEnded(): void;
 }
 
-export interface ActuatorOptions {
+/**
+ * What the CLI hands the actuator about HCU loss (#743). `onLoss` is told, once, the moment HCU
+ * is judged lost (`../baseline/hcu-shell/hcu-loss.ts`); the CLI records it in the trial
+ * directory for the harness (`./hcu-actuator-record.ts`). `lostAtStart` starts the actuator
+ * already lost (the CLI found this trial's record already there: the actuator was restarted
+ * mid-trial, so its HCU session and its budget count were lost with the old process).
+ *
+ * #743 round 3: `onUnconfirmed` is told just BEFORE the session is opened and before each
+ * action is sent; `onHeld` just AFTER a screenshot succeeded on the agent's own session (and
+ * never once HCU is lost). The CLI records both, so the record says `held` only when the
+ * agent's own session produced a screenshot after the last thing sent on it.
+ */
+export interface ActuatorLossHooks {
+  readonly onLoss?: (cause: HcuLossCause) => void;
+  readonly lostAtStart?: boolean;
+  readonly onUnconfirmed?: () => void;
+  readonly onHeld?: () => void;
+}
+
+/**
+ * Sync of #769 with #767: the loop policy's options and #743's loss hooks travel in one
+ * object (the third argument), so neither side's callers change shape.
+ */
+export interface ActuatorOptions extends ActuatorLossHooks {
   /**
    * Persist the harness-facing state (#742 round 2, B1). Called synchronously at creation and
    * on every change; the call made just before an action is sent must succeed, or the action
@@ -315,18 +350,42 @@ export interface ActuatorOptions {
 
 /**
  * One trial's actuator. `connect` opens the HCU session (the CLI: SSH to the guest, then
- * `connectHcuGui`); it is called once, on the first tool call, and a failure makes every
- * later call `ACTUATOR_UNAVAILABLE` (no reconnect loop).
+ * `connectHcuGui`); it is called once, on the first tool call (no reconnect loop), so every
+ * call of the trial runs on that ONE session.
  *
  * The loop policy (#742) is `src/baseline/hcu-shell/loop-policy.ts`, the `hcu+shell` loop's
  * own rules: the order of checks below mirrors that loop, which stops asking once the budget
  * is spent or the trial ended, and only then looks at the decision.
+ *
+ * #743, mid-trial HCU loss: a failed connect, a failed screenshot, `HCU_STALL_RUN_LIMIT`
+ * stalled action deliveries in a row, or (round 3) the session ending (`sessionEnded`) mark HCU
+ * LOST (the rule both arms share). From then on every tool call is refused with
+ * `ACTUATOR_UNAVAILABLE` without touching HCU and without spending a step, and `hooks.onLoss`
+ * is told the cause so the harness can fail the attempt as a harness fault. The agent sees
+ * codes only, as before.
+ *
+ * #743 round 3, B1: after every action that was sent, and BEFORE the reply, the actuator takes
+ * one screenshot on the SAME session (the harness's, never shown to the agent, spending no
+ * step). It fails: HCU lost (`screenshot`). It succeeds: `onHeld`. This is hcu+shell's rule (a
+ * screenshot on its one session before every decision, `../baseline/hcu-shell/trial.ts`): the
+ * agent can decide anything, its claim included, only after a reply, and every reply to an
+ * action comes after its own session showed a screenshot. That screenshot is the harness's
+ * alone: it is not one of the agent's screenshots under rule 3, spends no step, never reaches
+ * `onActionSent`, and is not a `tools/call` (so it is never in the transcript accounting).
+ *
+ * Loss versus trial end (sync of #769 with #767): the two latches are independent. A trial end
+ * never clears or hides a loss (`onLoss` and the CLI's record already said `lost`), and a loss
+ * never ends the trial. A call that arrives when BOTH apply is answered `TRIAL_ENDED` (the
+ * policy's first check, unchanged); a call after a loss while the trial is still running is
+ * answered `ACTUATOR_UNAVAILABLE`, unless the policy ends the trial on it first (an extra
+ * screenshot or an invalid call, which never reach HCU). Either way HCU is not contacted again.
  */
 export function createActuator(
   connect: () => Promise<HcuGui>,
   budget: number = ACTION_BUDGET,
   options: ActuatorOptions = {},
 ): Actuator {
+  const hooks: ActuatorLossHooks = options;
   let session: Promise<HcuGui> | null = null;
   let spent = 0;
   let shots = 0;
@@ -339,8 +398,25 @@ export function createActuator(
   let completed = 0;
   const sentAt: number[] = [];
   let endedAt: number | null = null;
+  let lost = hooks.lostAtStart === true;
+  const stallRun = createStallRun();
+  const tell = (hook: (() => void) | undefined): void => {
+    try {
+      hook?.();
+    } catch {
+      // A hook that throws never un-latches anything.
+    }
+  };
+  // True once the session is open and initialised: an end before that is a failed connect.
+  let connected = false;
   const gui = (): Promise<HcuGui> => {
-    session ??= connect();
+    if (session === null) {
+      tell(hooks.onUnconfirmed);
+      session = connect().then((hcu) => {
+        connected = true;
+        return hcu;
+      });
+    }
     return session;
   };
   const state = (): ActuatorState => ({
@@ -378,6 +454,39 @@ export function createActuator(
     return codeResult({ code: AGENT_CODE[code], trialEnded: true }, true);
   };
   options.record?.(state());
+  const lose = (cause: HcuLossCause): void => {
+    if (lost) return;
+    lost = true;
+    try {
+      hooks.onLoss?.(cause);
+    } catch {
+      // The latch above still holds: every later call is refused.
+    }
+  };
+  /** The open HCU client, or null (HCU lost on connect, or the session already ended). */
+  const hcuOrLoss = async (): Promise<HcuGui | null> => {
+    let hcu: HcuGui;
+    try {
+      hcu = await gui();
+    } catch {
+      lose("connect");
+      return null;
+    }
+    return lost ? null : hcu;
+  };
+  /** One screenshot on the agent's own session; null (and HCU lost) if it fails. */
+  const ownShot = async (hcu: HcuGui): Promise<Screenshot | null> => {
+    let shot: Screenshot;
+    try {
+      shot = await hcu.screenshot();
+    } catch {
+      lose("screenshot");
+      return null;
+    }
+    if (lost) return null;
+    tell(hooks.onHeld);
+    return shot;
+  };
 
   async function screenshot(args: unknown): Promise<RpcResult> {
     // Rule 3 first (#742 round 3): a look beyond one per step ends the trial whatever its
@@ -388,12 +497,11 @@ export function createActuator(
     if (args !== undefined && (args === null || typeof args !== "object" || Array.isArray(args)))
       return end("invalid-action");
     if (args !== undefined && Object.keys(args).length > 0) return end("invalid-action");
-    let shot: Screenshot;
-    try {
-      shot = await (await gui()).screenshot();
-    } catch {
-      return refusal(ACTUATOR_CODES.unavailable);
-    }
+    if (lost) return refusal(ACTUATOR_CODES.unavailable);
+    const hcu = await hcuOrLoss();
+    if (hcu === null) return refusal(ACTUATOR_CODES.unavailable);
+    const shot = await ownShot(hcu);
+    if (shot === null) return refusal(ACTUATOR_CODES.unavailable);
     shots += 1;
     viewedThisStep = true;
     return {
@@ -410,12 +518,9 @@ export function createActuator(
       // Rule 2: never sent, spends nothing, ends the trial.
       return end("invalid-action");
     }
-    let hcu: HcuGui;
-    try {
-      hcu = await gui();
-    } catch {
-      return refusal(ACTUATOR_CODES.unavailable);
-    }
+    if (lost) return refusal(ACTUATOR_CODES.unavailable);
+    const hcu = await hcuOrLoss();
+    if (hcu === null) return refusal(ACTUATOR_CODES.unavailable);
     // The action is about to be sent: it spends its step whatever HCU then reports. The
     // harness's record is written first (B1); if it cannot be, nothing is sent or spent. This
     // call is not complete yet, so the record's `calls` does not count it: if the write after
@@ -428,7 +533,9 @@ export function createActuator(
     spent += 1;
     sentAt.push(received);
     viewedThisStep = false;
-    let outcome: string;
+    // From here until its own session shows a screenshot again nothing is confirmed (#743).
+    tell(hooks.onUnconfirmed);
+    let outcome: CuaOutcome;
     try {
       outcome = (await hcu.execute(action)).outcome;
     } catch {
@@ -440,6 +547,11 @@ export function createActuator(
       // The record is the operator's; a failed write shows up as a missing record in the
       // plumbing check (fail closed there), never as a different reply to the agent.
     }
+    if (stallRun.delivery(outcome)) lose("stall-run");
+    // #743 round 3: confirm the agent's own session before the agent can decide anything,
+    // whatever the outcome (an action that ends the trial included). The harness's screenshot:
+    // not counted in `shots`, `viewedThisStep`, the budget or `onActionSent`.
+    if (!lost) await ownShot(hcu);
     // Rule 1: a refused action has spent its step and ends the trial.
     if (outcomeEndsTrial(outcome)) {
       markEnded("routing-refused");
@@ -479,6 +591,7 @@ export function createActuator(
     screenshots: () => shots,
     ended: () => ended,
     state,
+    sessionEnded: () => lose(connected ? "session-exit" : "connect"),
     async handleLine(line: string): Promise<string | undefined> {
       let message: unknown;
       try {

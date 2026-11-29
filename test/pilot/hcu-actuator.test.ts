@@ -13,6 +13,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { Screenshot } from "../../src/baseline/c1.ts";
 import { connectHcuGui } from "../../src/baseline/hcu-shell/hcu-gui.ts";
@@ -54,6 +55,7 @@ import {
   parseActuatorState,
   serveActuatorStdio,
 } from "../../src/pilot/hcu-actuator.ts";
+import { readActuatorRecord } from "../../src/pilot/hcu-actuator-record.ts";
 import { trialLaunchPlan } from "../../src/pilot/launch.ts";
 import { config, PUBLISHED, ROOT, tmp } from "./helpers.ts";
 
@@ -297,11 +299,14 @@ describe("#732: actuator parity with the hcu+shell arm", () => {
     const a = createActuator(() => connectHcuGui(mcp as never));
     const r = await call(a, "type_text", { x: 5, y: 6, text: "hi" });
     expect(resultBody(r)).toEqual({ outcome: "delivered", stepsLeft: ACTION_BUDGET - 1 });
+    // The action's one batch, then (#743 round 3) the actuator's own screenshot on the same
+    // session before it replies.
     expect(batches).toEqual([
       [
         { type: "click", x: 5, y: 6 },
         { type: "type", text: "hi" },
       ],
+      [{ type: "screenshot" }],
     ]);
   });
 
@@ -315,7 +320,9 @@ describe("#732: actuator parity with the hcu+shell arm", () => {
     expect(executed).toHaveLength(ACTION_BUDGET);
     // #742 rule 3: no screenshot after the last step (hcu+shell's loop stops asking at 30).
     expect(resultBody(await call(a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.budget });
-    expect(shots()).toBe(0);
+    // No screenshot for the agent; HCU saw only #767's harness screenshot after each action.
+    expect(a.screenshots()).toBe(0);
+    expect(shots()).toBe(ACTION_BUDGET);
     expect(a.spent()).toBe(ACTION_BUDGET);
   });
 
@@ -441,14 +448,17 @@ describe("#732: actuator parity with the hcu+shell arm", () => {
         process.execPath,
         [
           "--import",
-          "tsx",
+          // Absolute loader URL: the cwd below is the trial directory, outside the repo.
+          pathToFileURL(join(ROOT, "node_modules", "tsx", "dist", "loader.mjs")).href,
           join(ROOT, "scripts/myco-hcu.ts"),
           "mcp",
           "--hcu-command",
           HCU_GUEST_COMMAND,
           ...stateFile,
         ],
-        { cwd: ROOT, encoding: "utf8", input: "" },
+        // Sync with #767: the CLI also writes its session record in its working directory, so
+        // it runs in the trial directory, as the transport starts it (never the repo root).
+        { cwd: dir, encoding: "utf8", input: "" },
       );
     for (const bad of [
       [],
@@ -482,6 +492,9 @@ describe("#732: actuator parity with the hcu+shell arm", () => {
     const second = run(["--state-file", path]);
     expect(second.status).not.toBe(0);
     expect(parseActuatorState(readFileSync(path, "utf8"))).toMatchObject({ spent: 1, calls: 1 });
+    // Sync with #767: that second actuator for the trial is also a recorded loss in the same
+    // trial directory, so the harness faults the attempt.
+    expect(readActuatorRecord(dir)).toMatchObject({ state: "lost" });
   });
 
   it("N2: the budget survives re-initialisation, ping and tools/list (mutant V3)", async () => {

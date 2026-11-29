@@ -14,6 +14,8 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { CuaOutcome } from "../../src/baseline/c1.ts";
+import type { HcuGui } from "../../src/baseline/hcu-shell/trial.ts";
 import { scriptedDocument } from "../../src/benchmark/r1-dryrun.ts";
 import { AbRefusal, abPlanSha256, loadPrereg, type runAbStage } from "../../src/pilot/ab.ts";
 import { apiKeyPathRefusal, claudeDriver, type SpawnFn } from "../../src/pilot/claude-transport.ts";
@@ -21,6 +23,16 @@ import { CHILD_ENV_ALLOWLIST, configSha256, type PilotConfig } from "../../src/p
 import { COST_BASIS } from "../../src/pilot/cost.ts";
 import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../../src/pilot/dry-run.ts";
 import {
+  ACTION_BUDGET,
+  ACTUATOR_CODES,
+  ACTUATOR_SERVER_NAME,
+  createActuator,
+  stateFileRecorder,
+} from "../../src/pilot/hcu-actuator.ts";
+import { readActuatorRecord, startActuatorRecord } from "../../src/pilot/hcu-actuator-record.ts";
+import {
+  confirmHcuDesktop,
+  HCU_FINAL_CHECK_LOG,
   HCU_PROBE_LOG,
   HCU_WARMUP_ATTEMPTS,
   HCU_WARMUP_SPACING_MS,
@@ -64,6 +76,8 @@ import {
   DEPLOY_OK_LINE,
   DEPLOY_SCRIPT,
   guestTrialPaths,
+  HCU_FINAL_CHECK_CAUSE,
+  HCU_LOSS_LOG,
   HOST_CAPTURE_FILE,
   liveVmDriver,
   openInCalcVia,
@@ -78,6 +92,7 @@ import {
 } from "../../src/pilot/vm-capture.ts";
 import { type FakeHcuMode, fakeHcuSession, HCU_COLD_TEXT } from "./fake-hcu.ts";
 import {
+  actuatorStatePath,
   CLEAN_RESULT_FAULT_PHRASES,
   CLEAN_RESULT_TASK_DATA,
   config,
@@ -146,6 +161,11 @@ function fakeVm(
      * `probeHcuDesktop` and `connectHcuGui`. A mode for every probe, or one per probe (1-based).
      */
     hcu?: FakeHcuMode | ((n: number) => FakeHcuMode);
+    /**
+     * #743 round 2, B1: the guest HCU as the POST-AGENT check finds it, through the real
+     * `confirmHcuDesktop` and `connectHcuGui`. A mode for every check, or one per check (1-based).
+     */
+    confirm?: FakeHcuMode | ((n: number) => FakeHcuMode);
   } = {},
 ) {
   const guest = new Map<string, Buffer>();
@@ -153,6 +173,9 @@ function fakeVm(
   let reads = 0;
   let deploys = 0;
   let probes = 0;
+  let confirms = 0;
+  /** Every fake-HCU event of the post-agent checks (#743 round 2), apart from the probes. */
+  const confirmLog: string[] = [];
   /** The warm-up spacing the probe asked for (a fake clock: it waits one macrotask). */
   const warmupSleeps: number[] = [];
   /** Every fake-HCU event across probes (`hcu-open`, `hcu-screenshot`, `hcu-close`). */
@@ -160,6 +183,12 @@ function fakeVm(
   /** The snapshot each reset was asked for (#770: the plan's, named explicitly). */
   const resetSnapshots: string[] = [];
   const backend: VmBackend = {
+    async confirmHcu(log) {
+      confirms++;
+      events.push("hcu-confirm");
+      const mode = typeof o.confirm === "function" ? o.confirm(confirms) : (o.confirm ?? "ok");
+      await confirmHcuDesktop(fakeHcuSession(mode, confirmLog).open, 200, log);
+    },
     async probeHcu(log) {
       probes++;
       events.push("hcu-probe");
@@ -213,7 +242,7 @@ function fakeVm(
       };
     },
   };
-  return { backend, guest, events, warmupSleeps, hcuLog, resetSnapshots, built: 0 };
+  return { backend, guest, events, warmupSleeps, hcuLog, confirmLog, resetSnapshots, built: 0 };
 }
 
 interface SpawnCall {
@@ -237,6 +266,11 @@ const resultJson = (text: string, extra: Record<string, unknown> = {}) =>
 /**
  * A fake `claude`: replays `output(n)` (stdout, stderr, exit code) for the n-th spawn, after
  * running `during` (what the "agent" does while it runs, e.g. edit the guest document).
+ *
+ * #743: a real `claude` starts the plan's `myco-hcu` actuator in its working directory (the
+ * trial directory), and the actuator creates its session record there at start
+ * (`startActuatorRecord`, as `scripts/myco-hcu.ts` does). The fake does the same, before
+ * `during`, so `during` can play a mid-trial HCU loss through the record.
  */
 function fakeClaude(
   output: (n: number) => { stdout: string; stderr?: string; code?: number },
@@ -250,6 +284,7 @@ function fakeClaude(
     if (command !== "claude") throw new Error(`unexpected command ${command}`);
     // The actuator the real `claude` would start writes its state record (#742 round 2, B1).
     fakeActuatorState(args);
+    startActuatorRecord(String(options.cwd));
     during?.(call, n);
     const child = new EventEmitter() as ChildProcess & EventEmitter;
     const out = new PassThrough();
@@ -422,9 +457,10 @@ describe("R1 launch with every precondition and fakes reaches the live driver", 
       ).toBe(true);
     }
     // The VM step, in order, per trial: reset, deploy (#691), open, seed (write + read back),
-    // open in Calc (#734), the pre-agent HCU check (#733 B1), [agent], capture, close.
+    // open in Calc (#734), the pre-agent HCU check (#733 B1), [agent], the post-agent HCU check
+    // (#743 round 2, B1), capture, close.
     const k1 = guestDoc("r1p-fc-v1-001-a1");
-    expect(vm.events.slice(0, 9)).toEqual([
+    expect(vm.events.slice(0, 10)).toEqual([
       "reset",
       "deploy",
       "open",
@@ -432,6 +468,7 @@ describe("R1 launch with every precondition and fakes reaches the live driver", 
       `read ${k1}`,
       `calc ${k1}`,
       "hcu-probe",
+      "hcu-confirm",
       `read ${k1}`,
       "close",
     ]);
@@ -2085,6 +2122,7 @@ describe("#691: the live driver deploys the in-guest agent after each reset, bef
       },
       open: () => vm.backend.open(),
       probeHcu: (log) => vm.backend.probeHcu(log),
+      confirmHcu: (log) => vm.backend.confirmHcu(log),
     };
     const trialDir = tmp();
     const step = new VmTrialStep(
@@ -2224,6 +2262,7 @@ describe("#733 B1 (lead ruling 13:38Z): the pre-agent HCU check is a harness fau
         };
       },
       probeHcu: (log) => vm.backend.probeHcu(log),
+      confirmHcu: (log) => vm.backend.confirmHcu(log),
     };
     const step = new VmTrialStep(
       { backend, repoRoot: ROOT, trialSnapshot: config().trialSnapshot },
@@ -2322,6 +2361,506 @@ describe("#733 B1 (lead ruling 13:38Z): the pre-agent HCU check is a harness fau
   it("the fault messages are fixed and code-only", () => {
     expect(VM_FAULT.hcu).toMatch(/^hcu-unreachable: /);
     expect(VM_FAULT.hcu).not.toMatch(/[\\/]|myco-win11|ssh/i);
+  });
+});
+
+describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never an agent outcome", () => {
+  const SHOT = { mimeType: "image/png" as const, data: "iVBORw0KGgo=" };
+  const HCU_TEXT = "HCU internal: C:\\Users\\myco\\secret-path";
+  type Call = readonly [string, Record<string, unknown>?];
+  interface AgentScript {
+    /** The HCU the agent's actuator connects to. */
+    readonly connect: () => Promise<HcuGui>;
+    /** The agent's tool calls, in order. */
+    readonly calls: readonly Call[];
+    /** The agent's final claim line. */
+    readonly claim: "DONE" | "NOT DONE";
+    /** false: the actuator never started (no session record). Default true. */
+    readonly actuator?: boolean;
+    /**
+     * #743 round 3: the last call is sent but never answered (the actuator was stopped while
+     * it was in flight); the agent stops without its reply.
+     */
+    readonly abandonLast?: boolean;
+  }
+  /** A healthy HCU; `outcomes[i]` / `shots[i] === false` script failures. */
+  const hcu =
+    (o: { outcomes?: CuaOutcome[]; shots?: boolean[] } = {}) =>
+    async (): Promise<HcuGui> => {
+      let a = 0;
+      let s = 0;
+      return {
+        async screenshot() {
+          const ok = o.shots?.[s] ?? true;
+          s += 1;
+          if (!ok) throw new Error(HCU_TEXT);
+          return SHOT;
+        },
+        async execute() {
+          const outcome = o.outcomes?.[a] ?? "delivered";
+          a += 1;
+          return { outcome, deliveryMode: "foreground", escalated: false };
+        },
+      };
+    };
+  const healthy: AgentScript = {
+    connect: hcu(),
+    calls: [["screenshot"], ["click", { x: 1, y: 1 }], ["screenshot"]],
+    claim: "DONE",
+  };
+
+  /**
+   * A fake `claude` whose agent drives the REAL actuator, wired as `scripts/myco-hcu.ts` wires
+   * it: the session record created in the working directory at start, `onLoss` writing `lost`.
+   * The agent's tool replies are kept, to check they stay codes only.
+   */
+  function actuatorClaude(script: (n: number) => AgentScript) {
+    const calls: SpawnCall[] = [];
+    const replies: string[] = [];
+    const spawn: SpawnFn = (command, args, options) => {
+      calls.push({ command, args, options });
+      const s = script(calls.length);
+      const child = new EventEmitter() as ChildProcess & EventEmitter;
+      const out = new PassThrough();
+      const err = new PassThrough();
+      Object.assign(child, { stdout: out, stderr: err, kill: () => true });
+      // Sync of #769 with #767: the transcript names each actuator call the agent finished, so
+      // the transport's account check (#742 round 3) matches the actuator's state record.
+      const toolNames: string[] = [];
+      const agent = async () => {
+        // Sync of #769 with #767: an actuator that "never started" here still leaves a valid,
+        // empty #769 state record, so the case reaches #743's missing-session-record check
+        // (a missing state record is #769's own fail-closed path, tested in claude-transport).
+        if (s.actuator === false) fakeActuatorState(args);
+        if (s.actuator !== false) {
+          const record = startActuatorRecord(String(options.cwd));
+          const actuator = createActuator(s.connect, ACTION_BUDGET, {
+            // #769: the plan's --state-file, written by the real recorder, as the CLI does.
+            record: stateFileRecorder(actuatorStatePath(args)),
+            lostAtStart: record.restarted,
+            onLoss: (cause) => record.markLost(cause),
+            onUnconfirmed: () => record.markUnconfirmed(),
+            onHeld: () => record.markHeld(),
+          });
+          let id = 0;
+          for (const [i, [name, a]] of s.calls.entries()) {
+            const pending = actuator.handleLine(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: ++id,
+                method: "tools/call",
+                params: a === undefined ? { name } : { name, arguments: a },
+              }),
+            );
+            if (s.abandonLast === true && i === s.calls.length - 1) break;
+            replies.push((await pending) ?? "");
+            toolNames.push(`mcp__${ACTUATOR_SERVER_NAME}__${name}`);
+          }
+        }
+        out.write(verboseOutput(JSON.stringify(resultEvent(`Finished.\n${s.claim}`)), toolNames));
+        out.end();
+        err.end();
+        setImmediate(() => child.emit("close", 0));
+      };
+      setImmediate(() => void agent());
+      return child;
+    };
+    return { spawn, calls, replies };
+  }
+
+  const one = () => ({ ...config(), trials: ["fc-v1-001"] });
+  const k1 = "r1p-fc-v1-001-a1";
+  const k2 = "r1p-fc-v1-001-a2";
+  /** How many times the harness read the attempt's guest document (seed check, capture). */
+  const reads = (vm: ReturnType<typeof fakeVm>, key: string) =>
+    vm.events.filter((e) => e === `read ${guestDoc(key)}`).length;
+
+  /** Loss on attempt 1 only: the attempt is kept as a fault, re-runs in place, and is decided. */
+  async function lossOnce(
+    lost: AgentScript,
+    cause: string,
+    o: { vm?: Parameters<typeof fakeVm>[0]; rerun?: AgentScript } = {},
+  ) {
+    const vm = fakeVm(o.vm);
+    const claude = actuatorClaude((n) => (n === 1 ? lost : (o.rerun ?? healthy)));
+    const out = tmp();
+    const d = deps(vm, claude);
+    const r = await launchR1Live(r1Opts(one(), out), d);
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(r.result).toMatchObject({ status: "complete", ran: 1, faulted: 1, stopCode: null });
+    expect(deployAttempts(out, "fc-v1-001")).toEqual([
+      {
+        key: k1,
+        supersedes: null,
+        outcome: "harness-fault",
+        harnessClass: "transport-error",
+        faultMessage: VM_FAULT.hcuLost,
+      },
+      { key: k2, supersedes: k1, outcome: "decided", harnessClass: null, faultMessage: undefined },
+    ]);
+    // The agent DID run and claim on attempt 1, yet nothing of it is decided or counted.
+    expect(claude.calls).toHaveLength(2);
+    expect(ledgerEnds(out).filter((e) => e.outcome === "decided")).toHaveLength(1);
+    // Never captured, so never scored: attempt 1's document was read once (the seed check), the
+    // re-run's twice (seed check, then the capture after the agent stopped).
+    expect(reads(vm, k1)).toBe(1);
+    expect(reads(vm, k2)).toBe(2);
+    // The harness log names the cause as a code, keyed to the attempt; nothing else of HCU.
+    expect(d.lines.filter((l) => l.includes("hcu-loss:"))).toEqual([
+      `${k1}: ${HCU_LOSS_LOG(cause)}`,
+    ]);
+    // Codes only: no HCU text reached the agent, the log or the ledger.
+    for (const text of [
+      claude.replies.join("\n"),
+      d.lines.join("\n"),
+      JSON.stringify(ledgerEnds(out)),
+    ])
+      expect(text).not.toContain("secret-path");
+    // Round 1 V6: the agent's token usage stays on the fault (cost accounting), on every path.
+    expect(ledgerEnds(out)[0]?.cost?.tokens).toMatchObject({ inputTokens: 10, outputTokens: 5 });
+    return { vm, claude, out, d };
+  }
+
+  /**
+   * #743 round 2, B1: ONE guest HCU that the agent's actuator and the harness's post-agent check
+   * share. `dyingAfter(live)` connects, delivers `live` actions, then the channel dies: every
+   * later action is `delivered-stalled`, and every screenshot fails, the harness's included
+   * (`mode()`). `fresh()` is the re-run's freshly reset guest.
+   */
+  function guestHcu() {
+    let alive = true;
+    return {
+      dyingAfter: (live: number) => async (): Promise<HcuGui> => {
+        alive = true;
+        let a = 0;
+        return {
+          async screenshot() {
+            if (!alive) throw new Error(HCU_TEXT);
+            return SHOT;
+          },
+          async execute() {
+            a += 1;
+            if (a > live) alive = false;
+            const outcome: CuaOutcome = alive ? "delivered" : "delivered-stalled";
+            return { outcome, deliveryMode: "foreground", escalated: false };
+          },
+        };
+      },
+      fresh: async (): Promise<HcuGui> => {
+        alive = true;
+        return hcu()();
+      },
+      mode: (): FakeHcuMode => (alive ? "ok" : "unreachable"),
+    };
+  }
+
+  /**
+   * A B1 loss (#743 round 3): the actuator's own screenshot on the agent's session, taken after
+   * the action that met the dead channel and before its reply, fails. The record says `lost`
+   * (screenshot) before the agent can decide anything, so the harness faults the attempt
+   * WITHOUT its fresh-session backstop (only the re-run reaches that).
+   */
+  async function lossAfterAgent(connectFor: (g: ReturnType<typeof guestHcu>) => AgentScript) {
+    const g = guestHcu();
+    const lost = connectFor(g);
+    const r = await lossOnce(lost, "screenshot", {
+      vm: { confirm: () => g.mode() },
+      rerun: { ...healthy, connect: g.fresh },
+    });
+    expect(readActuatorRecord(join(r.out, "trials", k1))).toEqual({
+      state: "lost",
+      cause: "screenshot",
+    });
+    expect(readActuatorRecord(join(r.out, "trials", k2))).toEqual({ state: "held" });
+    expect(r.d.lines).not.toContain(`${k1}: ${HCU_FINAL_CHECK_LOG.failed}`);
+    expect(r.d.lines).toContain(`${k2}: ${HCU_FINAL_CHECK_LOG.ok}`);
+    expect(r.vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
+    return r;
+  }
+
+  it("B1: a dead HCU and an agent that gives up after two stalled deliveries (NOT DONE) is a fault, not an outcome", async () => {
+    const { claude } = await lossAfterAgent((g) => ({
+      connect: g.dyingAfter(0),
+      calls: [["screenshot"], ["click", { x: 1, y: 1 }], ["click", { x: 2, y: 2 }]],
+      claim: "NOT DONE",
+    }));
+    // The first stall's own-session screenshot failed: the second click is already refused.
+    expect(
+      claude.replies.slice(1, 3).map((l) => {
+        const sc = JSON.parse(l).result.structuredContent;
+        return sc.outcome ?? sc.code;
+      }),
+    ).toEqual(["delivered-stalled", ACTUATOR_CODES.unavailable]);
+  });
+
+  it("B1: a save key that stalls on a dead HCU, then DONE: the DONE is never scored", async () => {
+    await lossAfterAgent((g) => ({
+      connect: g.dyingAfter(1),
+      calls: [
+        ["screenshot"],
+        ["type_text", { x: 1, y: 1, text: "REVISED-1" }],
+        ["press_key", { x: 0, y: 0, key: "ctrl+s" }],
+      ],
+      claim: "DONE",
+    }));
+  });
+
+  it("B1: HCU dies with two steps left: the first stall is caught on the agent's own session, NOT DONE is a fault", async () => {
+    const { claude } = await lossAfterAgent((g) => ({
+      connect: g.dyingAfter(ACTION_BUDGET - 2),
+      calls: Array(ACTION_BUDGET + 1).fill(["click", { x: 1, y: 1 }]),
+      claim: "NOT DONE",
+    }));
+    expect(
+      claude.replies.slice(ACTION_BUDGET - 2, ACTION_BUDGET + 1).map((l) => {
+        const sc = JSON.parse(l).result.structuredContent;
+        return sc.outcome ?? sc.code;
+      }),
+    ).toEqual(["delivered-stalled", ACTUATOR_CODES.unavailable, ACTUATOR_CODES.unavailable]);
+  });
+
+  it("B1: ssh dies right after the connect, the agent clicks twice and stops: a fault", async () => {
+    await lossAfterAgent((g) => ({
+      connect: g.dyingAfter(0),
+      calls: [
+        ["click", { x: 1, y: 1 }],
+        ["click", { x: 2, y: 2 }],
+      ],
+      claim: "NOT DONE",
+    }));
+  });
+
+  it("B1: HCU dies after the agent's last screenshot and it claims DONE with no further call: a fault", async () => {
+    // Nothing the actuator could see (every call it made succeeded): the only witness is the
+    // harness's own screenshot after the agent stopped.
+    await lossOnce(
+      { connect: hcu(), calls: [["screenshot"]], claim: "DONE" },
+      HCU_FINAL_CHECK_CAUSE,
+      { vm: { confirm: (n) => (n === 1 ? "unreachable" : "ok") } },
+    );
+  });
+
+  it("round 3: the actuator stopped between sending an action and its own-session screenshot (record unconfirmed): a fault", async () => {
+    // Sync of #769 with #767: the in-flight action was recorded as sent in #769's state record
+    // before it was sent, but its call never completed, so that record no longer accounts for
+    // the transcript and the transport refuses the attempt (#742 round 3) BEFORE #743's session
+    // check runs. Same fault class, same re-run, never scored; #743's own record still says
+    // `unconfirmed`, so its check would refuse the attempt as well.
+    const vm = fakeVm();
+    const claude = actuatorClaude((n) =>
+      n === 1
+        ? {
+            connect: async () => ({
+              screenshot: async () => SHOT,
+              // The send never comes back: the actuator is stopped with it in flight.
+              execute: () => new Promise(() => {}),
+            }),
+            calls: [["screenshot"], ["press_key", { x: 0, y: 0, key: "ctrl+s" }]],
+            claim: "DONE",
+            abandonLast: true,
+          }
+        : healthy,
+    );
+    const out = tmp();
+    const d = deps(vm, claude);
+    const r = await launchR1Live(r1Opts(one(), out), d);
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(r.result).toMatchObject({ status: "complete", ran: 1, faulted: 1, stopCode: null });
+    const attempts = deployAttempts(out, "fc-v1-001");
+    expect(attempts.map((a) => [a.key, a.outcome, a.harnessClass])).toEqual([
+      [k1, "harness-fault", "transport-error"],
+      [k2, "decided", null],
+    ]);
+    expect(attempts[0]?.faultMessage).toMatch(/^the actuator's record accounts for 1 call\(s\)/);
+    expect(readActuatorRecord(join(out, "trials", k1))).toEqual({ state: "unconfirmed" });
+    // Never captured, so never scored; only the re-run reached the fresh-session backstop.
+    expect(reads(vm, k1)).toBe(1);
+    expect(vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
+    expect(claude.replies.join("\n")).not.toContain("secret-path");
+  });
+
+  it("B1: a post-agent check that hangs is bounded and is the same fault", async () => {
+    await lossOnce(healthy, HCU_FINAL_CHECK_CAUSE, {
+      vm: { confirm: (n) => (n === 1 ? "hang" : "ok") },
+    });
+  });
+
+  it("B1: a recorded loss is a fault WITHOUT the post-agent check (no extra HCU contact)", async () => {
+    const { vm } = await lossOnce(
+      { connect: hcu({ shots: [false] }), calls: [["screenshot"]], claim: "NOT DONE" },
+      "screenshot",
+    );
+    // Only the re-run reached the post-agent check.
+    expect(vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
+  });
+
+  it("loss before the first action (the actuator cannot connect): fault, re-run, never scored", async () => {
+    const { claude } = await lossOnce(
+      {
+        connect: async () => {
+          throw new Error(`ssh: ${HCU_TEXT}`);
+        },
+        calls: [["screenshot"], ["click", { x: 1, y: 1 }]],
+        claim: "NOT DONE",
+      },
+      "connect",
+    );
+    expect(claude.replies.slice(0, 2).map((l) => JSON.parse(l).result.structuredContent)).toEqual([
+      { code: ACTUATOR_CODES.unavailable },
+      { code: ACTUATOR_CODES.unavailable },
+    ]);
+  });
+
+  it("loss before the first action (the first screenshot fails): fault, re-run, never scored", async () => {
+    await lossOnce(
+      { connect: hcu({ shots: [false] }), calls: [["screenshot"]], claim: "NOT DONE" },
+      "screenshot",
+    );
+  });
+
+  it("loss mid-run (3 stalled deliveries in a row): fault, re-run, never scored", async () => {
+    const { claude } = await lossOnce(
+      {
+        connect: hcu({
+          outcomes: ["delivered", "delivered-stalled", "delivered-stalled", "delivered-stalled"],
+        }),
+        calls: [
+          ["screenshot"],
+          ["click", { x: 1, y: 1 }],
+          ["click", { x: 2, y: 2 }],
+          ["click", { x: 3, y: 3 }],
+          ["click", { x: 4, y: 4 }],
+          ["click", { x: 5, y: 5 }],
+        ],
+        claim: "NOT DONE",
+      },
+      "stall-run",
+    );
+    expect(
+      claude.replies.slice(1, 6).map((l) => {
+        const sc = JSON.parse(l).result.structuredContent;
+        return sc.outcome ?? sc.code;
+      }),
+    ).toEqual([
+      "delivered",
+      "delivered-stalled",
+      "delivered-stalled",
+      "delivered-stalled",
+      ACTUATOR_CODES.unavailable,
+    ]);
+  });
+
+  it("loss just before the agent claims DONE (its last screenshot fails): fault, the DONE is never scored", async () => {
+    await lossOnce(
+      {
+        connect: hcu({ shots: [true, true, false] }),
+        calls: [
+          ["screenshot"],
+          ["type_text", { x: 1, y: 1, text: "REVISED-1" }],
+          ["screenshot"],
+          ["press_key", { x: 0, y: 0, key: "ctrl+s" }],
+          ["screenshot"],
+        ],
+        claim: "DONE",
+      },
+      "screenshot",
+    );
+  });
+
+  it("an actuator restarted mid-trial (its record already there) is the same fault (restart)", async () => {
+    const vm = fakeVm();
+    const claude = actuatorClaude(() => healthy);
+    const out = tmp();
+    // The first actuator process "died": its record is in attempt 1's directory before claude
+    // starts the second one there.
+    const spawn: SpawnFn = (command, args, options) => {
+      if (String(options.cwd).endsWith(k1)) startActuatorRecord(String(options.cwd));
+      return claude.spawn(command, args, options);
+    };
+    const d = deps(vm, { spawn, calls: claude.calls });
+    const r = await launchR1Live(r1Opts(one(), out), d);
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(deployAttempts(out, "fc-v1-001").map((a) => [a.outcome, a.faultMessage])).toEqual([
+      ["harness-fault", VM_FAULT.hcuLost],
+      ["decided", undefined],
+    ]);
+    expect(d.lines).toContain(`${k1}: ${HCU_LOSS_LOG("restart")}`);
+  });
+
+  it("no session record (the actuator never started, so a loss could not be reported) fails closed", async () => {
+    const vm = fakeVm();
+    const claude = actuatorClaude((n) => (n === 1 ? { ...healthy, actuator: false } : healthy));
+    const out = tmp();
+    const d = deps(vm, claude);
+    const r = await launchR1Live(r1Opts(one(), out), d);
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(
+      deployAttempts(out, "fc-v1-001").map((a) => [a.outcome, a.harnessClass, a.faultMessage]),
+    ).toEqual([
+      ["harness-fault", "transport-error", VM_FAULT.actuatorRecord],
+      ["decided", null, undefined],
+    ]);
+    expect(reads(vm, k1)).toBe(1);
+    expect(d.lines).toContain(`${k1}: ${HCU_LOSS_LOG("no-record")}`);
+  });
+
+  it("HCU lost on every attempt: nothing decided, and the repeat rule stops the run (exit 6)", async () => {
+    const vm = fakeVm();
+    const claude = actuatorClaude(() => ({
+      connect: hcu({ outcomes: Array(10).fill("delivered-stalled") }),
+      calls: Array(4).fill(["click", { x: 1, y: 1 }]),
+      claim: "DONE",
+    }));
+    const out = tmp();
+    const r = await launchR1Live(r1Opts(twoTrials(), out), deps(vm, claude));
+    expect(r.exitCode).toBe(EXIT.repeatFailure);
+    expect(r.result?.stopCode).toBe("repeat-failure");
+    expect(ledgerEnds(out).map((e) => [e.outcome, e.harnessClass, e.faultMessage])).toEqual([
+      ["harness-fault", "transport-error", VM_FAULT.hcuLost],
+      ["harness-fault", "transport-error", VM_FAULT.hcuLost],
+    ]);
+    expect(ledgerEnds(out).filter((e) => e.outcome === "decided")).toEqual([]);
+    // No attempt was captured: each guest document was read once, for the seed check only.
+    expect(reads(vm, k1)).toBe(1);
+    expect(reads(vm, k2)).toBe(1);
+  });
+
+  /** Stalls that never reach the limit, ending on a TRAILING stall (round 1's B1 shape). */
+  const trailingStall: AgentScript = {
+    connect: hcu({
+      outcomes: ["delivered-stalled", "delivered-stalled", "delivered", "delivered-stalled"],
+    }),
+    calls: Array(4).fill(["click", { x: 1, y: 1 }]),
+    claim: "NOT DONE",
+  };
+
+  it("a healthy run, and one ending on a trailing stall, are the agent's outcome ONLY when the post-agent screenshot shows HCU alive", async () => {
+    const vm = fakeVm({ confirm: "ok" });
+    const claude = actuatorClaude((n) => (n === 1 ? healthy : trailingStall));
+    const out = tmp();
+    const d = deps(vm, claude);
+    const r = await launchR1Live(r1Opts(twoTrials(), out), d);
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(r.result).toMatchObject({ faulted: 0 });
+    expect(ledgerEnds(out).map((e) => e.outcome)).toEqual(["decided", "decided"]);
+    expect(d.lines.filter((l) => l.includes("hcu-loss:"))).toEqual([]);
+    // Each decided attempt was confirmed by the harness's own screenshot after its agent.
+    expect(d.lines.filter((l) => l.endsWith(HCU_FINAL_CHECK_LOG.ok))).toHaveLength(2);
+    expect(vm.confirmLog.filter((e) => e === "hcu-screenshot")).toHaveLength(2);
+  });
+
+  it("B1: the same trailing-stall run on an HCU that is dead after the agent is a fault, not an outcome", async () => {
+    await lossOnce(trailingStall, HCU_FINAL_CHECK_CAUSE, {
+      vm: { confirm: (n) => (n === 1 ? "no-screenshot" : "ok") },
+    });
+  });
+
+  it("the fault messages are fixed and code-only, and the class is the pre-agent check's", () => {
+    for (const m of [VM_FAULT.hcuLost, VM_FAULT.actuatorRecord]) {
+      expect(m).toMatch(/^hcu-lost: /);
+      expect(m).not.toMatch(/[\\/]|myco-win11|ssh/i);
+    }
+    expect(HCU_LOSS_LOG("stall-run")).toBe("hcu-loss: stall-run");
   });
 });
 
@@ -2691,6 +3230,7 @@ describe("#734: the R1 step opens the seeded document in Calc before the agent s
         };
       },
       probeHcu: (log) => vm.backend.probeHcu(log),
+      confirmHcu: (log) => vm.backend.confirmHcu(log),
     };
     const step = new VmTrialStep(
       { backend, repoRoot: ROOT, trialSnapshot: config().trialSnapshot },

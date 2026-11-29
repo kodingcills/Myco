@@ -240,7 +240,7 @@ async function runGateArm(moves: readonly Move[], outcomes: readonly CuaOutcome[
     if (move.kind === "claim") break;
     if (move.kind === "cliUnknown") {
       toolCalls.push("other");
-      atCliEnd ??= { sent: hcu.sent.length, shots: hcu.shots() };
+      atCliEnd ??= { sent: hcu.sent.length, shots: a.screenshots() };
       // The CLI answers with an error and the agent moves on; the step is not spent, so it
       // does not look again.
       continue;
@@ -269,10 +269,15 @@ async function runGateArm(moves: readonly Move[], outcomes: readonly CuaOutcome[
     // Every actuator-level end stops HCU: nothing reached it after the end.
     expect(hcu.sent.length).toBe(end?.steps ?? state.spent);
   }
+  // Sync with #767: after every sent action the actuator takes one screenshot of its own on
+  // the same session (the harness's, never the agent's). HCU sees exactly those on top of the
+  // agent's; the trace compares the agent's screenshots (rule 3) only.
+  expect(hcu.shots()).toBe(a.screenshots() + hcu.sent.length);
+  expect(state.screenshots).toBe(a.screenshots());
   const trace: Trace = {
     sent: cliFirst ? hcu.sent.slice(0, atCliEnd?.sent) : hcu.sent,
     steps: end?.steps ?? state.spent,
-    screenshots: cliFirst ? (atCliEnd?.shots ?? 0) : hcu.shots(),
+    screenshots: cliFirst ? (atCliEnd?.shots ?? 0) : a.screenshots(),
     ended: end !== null && end.code !== "step-budget",
     claimCounted: counted === "done",
     endCode: end?.code ?? null,
@@ -719,7 +724,9 @@ describe("#742 round 2, B2 (tool names outside the vocabulary), each arm on its 
       });
       expect(a.state(), String(name)).toMatchObject({ ended: false, endCode: null, spent: 30 });
       expect(hcu.sent).toHaveLength(ACTION_BUDGET);
-      expect(hcu.shots()).toBe(0);
+      // No agent screenshot; HCU saw only #767's harness screenshot after each sent action.
+      expect(a.screenshots()).toBe(0);
+      expect(hcu.shots()).toBe(ACTION_BUDGET);
       // The row's end is the budget: no claim counts, as in hcu+shell.
       expect(gateArmLoopEnd(a.state())).toEqual({ code: "step-budget", steps: ACTION_BUDGET });
     }
@@ -842,7 +849,9 @@ describe("#742 rule 1 (refused actions), each arm on its own", () => {
     ] as const)
       expect((await callTool(a, name, args)).body, name).toEqual({ code: ACTUATOR_CODES.ended });
     expect(hcu.sent).toHaveLength(1);
-    expect(hcu.shots()).toBe(0);
+    // No agent screenshot; the one HCU saw is #767's harness screenshot after the refused action.
+    expect(a.screenshots()).toBe(0);
+    expect(hcu.shots()).toBe(1);
     expect(a.spent()).toBe(1);
   });
 });
@@ -916,7 +925,9 @@ describe("#742 rule 3 (screenshots: one per step), each arm on its own", () => {
       await callTool(a, "click", { x: i, y: i });
     }
     expect((await callTool(a, "screenshot")).image).toBe(true);
-    expect(hcu.shots()).toBe(4);
+    // 4 for the agent, plus #767's harness screenshot after each of the 3 sent actions.
+    expect(a.screenshots()).toBe(4);
+    expect(hcu.shots()).toBe(4 + 3);
     expect(a.ended()).toBe(false);
   });
 
@@ -930,7 +941,9 @@ describe("#742 rule 3 (screenshots: one per step), each arm on its own", () => {
       code: ACTUATOR_CODES.screenshotLimit,
       trialEnded: true,
     });
-    expect(hcu.shots()).toBe(1);
+    // 1 for the agent, plus #767's harness screenshot after each of the 2 sent actions.
+    expect(a.screenshots()).toBe(1);
+    expect(hcu.shots()).toBe(1 + 2);
   });
 
   it("gate arm: no screenshot once the 30 actions are spent", async () => {
@@ -938,7 +951,9 @@ describe("#742 rule 3 (screenshots: one per step), each arm on its own", () => {
     const a = createActuator(async () => hcu.gui);
     for (let i = 0; i < ACTION_BUDGET; i++) await callTool(a, "click", { x: i, y: i });
     expect((await callTool(a, "screenshot")).body).toEqual({ code: ACTUATOR_CODES.budget });
-    expect(hcu.shots()).toBe(0);
+    // No agent screenshot; HCU saw only #767's harness screenshot after each sent action.
+    expect(a.screenshots()).toBe(0);
+    expect(hcu.shots()).toBe(ACTION_BUDGET);
   });
 });
 

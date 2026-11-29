@@ -55,6 +55,7 @@ import {
   OUTPUT_CEILING,
   type ShellObservation,
 } from "./decision.ts";
+import { createStallRun, HcuLostError } from "./hcu-loss.ts";
 import {
   type LoopEndCode,
   loopEndDeviation,
@@ -235,6 +236,7 @@ export async function runHcuShellTrial(
   let integrity: ShellIntegrity = "clean";
   let observation: Observation = { kind: "unavailable" };
   let steps = 0;
+  const stallRun = createStallRun();
   // #751, measurement only: each planner turn's model and action latency.
   const clock = prepared.clock ?? (() => performance.now());
   const stepLatency: StepLatency[] = [];
@@ -389,6 +391,12 @@ export async function runHcuShellTrial(
         }
         if (delivered.outcome === "delivered-stalled")
           deviations.push(`hcu-action-${steps}-stalled`);
+        // #743: a run of stalled deliveries means HCU was lost mid-trial. That is a harness
+        // failure (the runner re-runs the attempt in place), never this trial's outcome, so it
+        // throws past the judge: the partial run is never scored. Same rule as the gate arm's
+        // actuator (`./hcu-loss.ts`). A failed screenshot or connect already throws out of
+        // this loop, which is the same rule's other half.
+        if (stallRun.delivery(delivered.outcome)) throw new HcuLostError("stall-run");
         const key = actionSignature(action);
         if (unconfirmed.has(key)) deviations.push(`hcu-action-${steps}-resent-after-stall`);
         if (delivered.outcome === "delivered-stalled") unconfirmed.add(key);

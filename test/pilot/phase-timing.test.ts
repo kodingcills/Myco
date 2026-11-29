@@ -20,6 +20,7 @@ import type { BenchmarkArmRow } from "../../src/benchmark/check.ts";
 import { parseApiDurationMs, type SpawnFn } from "../../src/pilot/claude-cli.ts";
 import { CHILD_ENV_ALLOWLIST, configSha256 } from "../../src/pilot/config.ts";
 import { type FakePhaseMs, fakeDriver, virtualClock } from "../../src/pilot/dry-run.ts";
+import { startActuatorRecord } from "../../src/pilot/hcu-actuator-record.ts";
 import { loadLedger, PROGRESS_FILE } from "../../src/pilot/ledger.ts";
 import {
   PHASE_SUM_TOLERANCE_S,
@@ -267,8 +268,11 @@ function fakeChannel(advance: (ms: number) => void, ms: Record<string, number>):
  * transport reports a harness fault, never a row.
  */
 function fakeClaudeSpawn(advance: (ms: number) => void, agentMs: number, stdout: string): SpawnFn {
-  return (_command, args) => {
+  return (_command, args, options) => {
     fakeActuatorState(args);
+    // #743: a real `claude` starts the `myco-hcu` actuator in the trial directory, and the
+    // actuator creates its session record there (as `scripts/myco-hcu.ts` does).
+    startActuatorRecord(String(options.cwd));
     const child = new EventEmitter() as ChildProcess & EventEmitter;
     const out = new PassThrough();
     const err = new PassThrough();
@@ -315,6 +319,7 @@ describe("#751: the live driver measures reset, deploy, open, seed, agent and mo
       async probeHcu() {
         clock.advance(14_000);
       },
+      async confirmHcu() {},
     };
     const driver = liveVmDriver(
       {

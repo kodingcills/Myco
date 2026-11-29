@@ -16,15 +16,22 @@ import type { CuaOutcome, Screenshot } from "../../src/baseline/c1.ts";
 import type { HcuGui } from "../../src/baseline/hcu-shell/trial.ts";
 import {
   ACTION_BUDGET,
+  ACTUATOR_CODES,
   ACTUATOR_STATE_FILE,
   type ActuatorState,
   actionRecorder,
   createActuator,
+  gateArmLoopEnd,
   HCU_ACTION_LOG_FILE,
   HCU_ACTION_SCHEMA,
   parseActuatorState,
   stateFileRecorder,
 } from "../../src/pilot/hcu-actuator.ts";
+import {
+  HCU_ACTUATOR_RECORD,
+  readActuatorRecord,
+  startActuatorRecord,
+} from "../../src/pilot/hcu-actuator-record.ts";
 
 /** A fresh trial directory (local, so this test does not reach the pilot runner). */
 const tmp = () => mkdtempSync(join(tmpdir(), "myco-hcu-record-"));
@@ -246,5 +253,275 @@ describe("#769 sync: one action-record line per SENT action, on every end path",
         expect(await b.handleLine(rpc(i + 1, c)), p.name).toBe(await a.handleLine(rpc(i + 1, c)));
       expect(b.state(), p.name).toEqual(a.state());
     }
+  });
+});
+
+/**
+ * #769 sync with #767 (HCU actuator round 3: one session, latched loss, a harness screenshot
+ * after every sent action, `hcu-actuator.json`). The CLI wires all three records into one trial
+ * directory; `trial()` wires them the same way over a scripted HCU that logs every call.
+ */
+describe("#769 x #767: the loop policy, the action record and the HCU-loss latch together", () => {
+  interface Script {
+    outcomes?: CuaOutcome[];
+    /** HCU screenshot calls (0-based, agent's and harness's alike) that fail. */
+    failShots?: number[];
+    /** A throwing action recorder (#766): it must change no reply. */
+    loudRecorder?: boolean;
+  }
+
+  function trial(s: Script = {}) {
+    const dir = tmp();
+    const hcuLog: string[] = [];
+    let shotCalls = 0;
+    const gui: HcuGui = {
+      async screenshot() {
+        const i = shotCalls++;
+        hcuLog.push("screenshot");
+        if (s.failShots?.includes(i)) throw new Error("hcu text at /secret-path");
+        return SHOT;
+      },
+      async execute(action) {
+        const i = hcuLog.filter((e) => e.startsWith("execute")).length;
+        hcuLog.push(`execute:${action.tool}`);
+        return {
+          outcome: s.outcomes?.[i] ?? "delivered",
+          deliveryMode: "foreground",
+          escalated: false,
+        };
+      },
+    };
+    const record = startActuatorRecord(dir);
+    const sent: string[] = [];
+    const onActionSent = actionRecorder(join(dir, HCU_ACTION_LOG_FILE));
+    const a = createActuator(async () => gui, ACTION_BUDGET, {
+      record: stateFileRecorder(join(dir, ACTUATOR_STATE_FILE)),
+      onActionSent: (x) => {
+        sent.push(x.tool);
+        if (s.loudRecorder === true) throw new Error("disk full at /secret-path");
+        onActionSent(x);
+      },
+      lostAtStart: record.restarted,
+      onLoss: (cause) => record.markLost(cause),
+      onUnconfirmed: () => record.markUnconfirmed(),
+      onHeld: () => record.markHeld(),
+    });
+    let id = 0;
+    let calls = 0;
+    const call = async (c: Call) => {
+      calls += 1;
+      const reply = JSON.parse((await a.handleLine(rpc(++id, c))) as string) as {
+        result: { structuredContent?: Record<string, unknown>; content?: { type: string }[] };
+      };
+      expect(JSON.stringify(reply)).not.toContain("secret-path");
+      return reply.result.structuredContent ?? { image: reply.result.content?.[0]?.type };
+    };
+    const executes = () => hcuLog.filter((e) => e.startsWith("execute")).length;
+    const hcuShots = () => hcuLog.filter((e) => e === "screenshot").length;
+    const logLines = () => {
+      const p = join(dir, HCU_ACTION_LOG_FILE);
+      return existsSync(p)
+        ? readFileSync(p, "utf8")
+            .split("\n")
+            .filter((l) => l !== "")
+        : [];
+    };
+    const state = () => parseActuatorState(readFileSync(join(dir, ACTUATOR_STATE_FILE), "utf8"));
+    return {
+      a,
+      dir,
+      call,
+      calls: () => calls,
+      executes,
+      hcuShots,
+      hcuLog,
+      sent,
+      logLines,
+      state,
+      session: () => readActuatorRecord(dir),
+    };
+  }
+
+  const UNAVAILABLE = { code: ACTUATOR_CODES.unavailable };
+  const ENDED = { code: ACTUATOR_CODES.ended };
+  const IMAGE = { image: "image" };
+
+  // Item 2: the harness screenshot is the harness's, never the agent's.
+  it("item 2: the harness screenshot after each sent action is not an agent screenshot, a step or a recorded action", async () => {
+    const t = trial();
+    expect(await t.call(shot)).toEqual(IMAGE);
+    expect(await t.call(click(1))).toEqual({ outcome: "delivered", stepsLeft: ACTION_BUDGET - 1 });
+    // HCU saw: the agent's look, the action, then the harness's look on the same session.
+    expect(t.hcuLog).toEqual(["screenshot", "execute:click", "screenshot"]);
+    // The harness look did not use up the agent's one look for this step (rule 3)...
+    expect(await t.call(shot)).toEqual(IMAGE);
+    // ...and a second agent look still ends the trial (it was the agent's, not the harness's).
+    expect(await t.call(shot)).toEqual({ code: ACTUATOR_CODES.screenshotLimit, trialEnded: true });
+    expect(t.a.screenshots()).toBe(2);
+    expect(t.hcuShots()).toBe(3);
+    expect(t.state()).toMatchObject({ spent: 1, screenshots: 2, calls: 4, sentAt: [2] });
+    // Transcript accounting: the record counts the agent's 4 tool calls, nothing for the harness.
+    expect(t.state()?.calls).toBe(t.calls());
+    expect(t.logLines()).toHaveLength(1);
+    expect(t.sent).toEqual(["click"]);
+    expect(t.session()).toEqual({ state: "held" });
+  });
+
+  it("item 2: across the whole budget, 30 harness screenshots never shorten the agent's 30 looks or the 30 actions", async () => {
+    const t = trial();
+    for (let i = 0; i < ACTION_BUDGET; i++) {
+      expect(await t.call(shot)).toEqual(IMAGE);
+      expect(await t.call(click(i))).toMatchObject({ outcome: "delivered" });
+    }
+    expect(await t.call(shot)).toEqual({ code: ACTUATOR_CODES.budget });
+    expect(await t.call(click(1))).toEqual({ code: ACTUATOR_CODES.budget });
+    expect(t.a.screenshots()).toBe(ACTION_BUDGET);
+    expect(t.hcuShots()).toBe(2 * ACTION_BUDGET);
+    expect(t.executes()).toBe(ACTION_BUDGET);
+    // Item 4: the last-budget action is recorded once, like every other sent action.
+    expect(t.logLines()).toHaveLength(ACTION_BUDGET);
+    expect(t.state()).toMatchObject({ spent: ACTION_BUDGET, screenshots: ACTION_BUDGET });
+    expect(t.state()?.calls).toBe(t.calls());
+    expect(gateArmLoopEnd(t.state() as ActuatorState)).toEqual({
+      code: "step-budget",
+      steps: ACTION_BUDGET,
+    });
+    expect(t.session()).toEqual({ state: "held" });
+  });
+
+  it("item 2/4: an action that ends the trial is confirmed on its own session, recorded once, and the end stands", async () => {
+    const t = trial({ outcomes: ["delivered", "routing-refused"] });
+    for (const c of step(click(1))) await t.call(c);
+    await t.call(shot);
+    expect(await t.call(click(2))).toEqual({
+      outcome: "routing-refused",
+      stepsLeft: ACTION_BUDGET - 2,
+      trialEnded: true,
+    });
+    expect(t.hcuLog.slice(-2)).toEqual(["execute:click", "screenshot"]);
+    expect(t.sent).toEqual(["click", "click"]);
+    expect(t.logLines()).toHaveLength(2);
+    expect(t.state()).toMatchObject({ ended: true, endCode: "routing-refused", spent: 2 });
+    expect(t.session()).toEqual({ state: "held" });
+  });
+
+  // Item 3: loss versus trial end, both orders, and the reply precedence.
+  it("item 3, loss THEN trial end: the loss stays recorded `lost`; HCU is never contacted again", async () => {
+    const t = trial();
+    for (const c of step(click(1))) await t.call(c);
+    t.a.sessionEnded();
+    expect(t.session()).toEqual({ state: "lost", cause: "session-exit" });
+    const contacts = t.hcuLog.length;
+    // Loss, trial running: a valid call is ACTUATOR_UNAVAILABLE (nothing sent, nothing spent).
+    expect(await t.call(click(2))).toEqual(UNAVAILABLE);
+    // The policy can still end the trial on a call that never reaches HCU (rule 2)...
+    expect(await t.call({ tool: "click", args: { x: -1, y: 0 } })).toEqual({
+      code: ACTUATOR_CODES.invalid,
+      trialEnded: true,
+    });
+    // ...and from then on BOTH apply: the reply is TRIAL_ENDED, for every tool.
+    for (const c of [click(3), shot, type, key]) expect(await t.call(c)).toEqual(ENDED);
+    expect(t.hcuLog.length).toBe(contacts);
+    expect(t.a.spent()).toBe(1);
+    expect(t.state()).toMatchObject({ ended: true, endCode: "invalid-action", spent: 1 });
+    expect(t.state()?.calls).toBe(t.calls());
+    // The trial end did not mask the loss: still `lost`, so the harness faults the attempt.
+    expect(t.session()).toEqual({ state: "lost", cause: "session-exit" });
+    // Item 4: only the one action sent before the loss is in the action record.
+    expect(t.logLines()).toHaveLength(1);
+    expect(t.sent).toEqual(["click"]);
+  });
+
+  it("item 3, loss THEN trial end by an extra look: SCREENSHOT_LIMIT, then TRIAL_ENDED; still `lost`", async () => {
+    const t = trial();
+    await t.call(shot);
+    t.a.sessionEnded();
+    const contacts = t.hcuLog.length;
+    expect(await t.call(shot)).toEqual({ code: ACTUATOR_CODES.screenshotLimit, trialEnded: true });
+    expect(await t.call(click(1))).toEqual(ENDED);
+    expect(t.hcuLog.length).toBe(contacts);
+    expect(t.session()).toEqual({ state: "lost", cause: "session-exit" });
+  });
+
+  it("item 3, trial end THEN loss: the later loss is still recorded `lost`; replies stay TRIAL_ENDED", async () => {
+    const t = trial({ outcomes: ["routing-refused"] });
+    await t.call(shot);
+    expect(await t.call(click(1))).toMatchObject({ trialEnded: true });
+    expect(t.session()).toEqual({ state: "held" });
+    t.a.sessionEnded();
+    expect(t.session()).toEqual({ state: "lost", cause: "session-exit" });
+    const contacts = t.hcuLog.length;
+    // Both apply: TRIAL_ENDED wins, for every tool, valid or not; nothing reaches HCU.
+    for (const c of [click(2), shot, type, key, { tool: "click", args: { x: -1, y: 0 } }])
+      expect(await t.call(c)).toEqual(ENDED);
+    expect(t.hcuLog.length).toBe(contacts);
+    expect(t.state()).toMatchObject({ ended: true, endCode: "routing-refused", spent: 1 });
+    expect(t.session()).toEqual({ state: "lost", cause: "session-exit" });
+    expect(t.logLines()).toHaveLength(1);
+  });
+
+  it("item 3, both on ONE call: the ending action's harness screenshot fails; ended AND lost", async () => {
+    // HCU screenshots: 0 = the agent's look, 1 = the harness's look after the refused action.
+    const t = trial({ outcomes: ["routing-refused"], failShots: [1] });
+    await t.call(shot);
+    expect(await t.call(click(1))).toEqual({
+      outcome: "routing-refused",
+      stepsLeft: ACTION_BUDGET - 1,
+      trialEnded: true,
+    });
+    expect(t.session()).toEqual({ state: "lost", cause: "screenshot" });
+    expect(t.state()).toMatchObject({ ended: true, endCode: "routing-refused", screenshots: 1 });
+    expect(await t.call(click(2))).toEqual(ENDED);
+    expect(t.executes()).toBe(1);
+    expect(t.logLines()).toHaveLength(1);
+  });
+
+  it("item 3: a failed harness screenshot is a loss (`screenshot`), not an agent screenshot; later calls are refused", async () => {
+    const t = trial({ failShots: [1] });
+    await t.call(shot);
+    // The action's own outcome is still the reply (codes only); HCU is lost from here.
+    expect(await t.call(click(1))).toEqual({ outcome: "delivered", stepsLeft: ACTION_BUDGET - 1 });
+    expect(t.session()).toEqual({ state: "lost", cause: "screenshot" });
+    expect(t.a.screenshots()).toBe(1);
+    expect(await t.call(click(2))).toEqual(UNAVAILABLE);
+    expect(t.executes()).toBe(1);
+    expect(t.a.ended()).toBe(false);
+    expect(t.logLines()).toHaveLength(1);
+  });
+
+  // Item 4: onActionSent, once per SENT action, never for refused / unsent / after-loss calls.
+  it("item 4: onActionSent never fires after a loss, and a throwing recorder changes no reply or record", async () => {
+    const script = [shot, click(1), "lose", click(2), shot, type] as const;
+    const run = async (loud: boolean) => {
+      const t = trial({ loudRecorder: loud });
+      const replies: unknown[] = [];
+      for (const c of script) {
+        if (c === "lose") t.a.sessionEnded();
+        else replies.push(await t.call(c));
+      }
+      return { t, replies };
+    };
+    const quiet = await run(false);
+    const loud = await run(true);
+    expect(loud.replies).toEqual(quiet.replies);
+    expect(loud.t.state()).toEqual(quiet.t.state());
+    expect(loud.t.session()).toEqual(quiet.t.session());
+    expect(quiet.t.sent).toEqual(["click"]);
+    expect(loud.t.sent).toEqual(["click"]);
+    expect(quiet.t.logLines()).toHaveLength(1);
+    expect(loud.t.logLines()).toHaveLength(0);
+  });
+
+  it("item 4: the CLI wiring leaves all three records in the one trial directory", async () => {
+    const t = trial();
+    for (const c of step(click(1))) await t.call(c);
+    for (const name of [ACTUATOR_STATE_FILE, HCU_ACTION_LOG_FILE, HCU_ACTUATOR_RECORD])
+      expect(existsSync(join(t.dir, name)), name).toBe(true);
+    const cli = readFileSync(join(import.meta.dirname, "..", "..", "scripts/myco-hcu.ts"), "utf8");
+    // The session record in the working directory (the trial directory), the state file and the
+    // action record beside it: the plan pins `--state-file` to `{TRIAL_DIR}/actuator-state.json`.
+    expect(cli).toContain("startActuatorRecord(process.cwd())");
+    expect(cli).toContain("stateFileRecorder(stateFile)");
+    expect(cli).toContain("actionRecorder(join(dirname(stateFile), HCU_ACTION_LOG_FILE))");
   });
 });
