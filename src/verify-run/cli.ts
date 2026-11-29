@@ -1,132 +1,190 @@
 /**
- * `myco verify` (spec #589 §3.1, build PR V1 subset; issue #666): an operator CLI, never an
- * agent tool. No MCP server exposes it.
+ * `myco verify` (spec #589 §3.1, build PR V1, mock-evidence subset; issue #666): an operator
+ * CLI, never an agent tool. No MCP server exposes it.
  *
  *   myco verify <runId> --task <taskId> --mock-evidence <evidenceRoot>
- *               [--tasks <file> [--no-builtin]] [--decision-log <file>]
- *               [--identity-file <file>] [--user-file <file>] [--json]
+ *               [--tasks <file> [--no-builtin]] [--decision-log <file>] [--json]
  *
- * Exit codes: 0 verified, 1 refuted, 2 uncertain, 3 usage (as `myco-gate check`). The run id
- * and task come from the operator and must be safe ids. Reads only; writes no file. The vault
- * source (`--vault`), the recording source (`--recording`), transcripts and `--out` bundles are
- * not in this build: each is a usage error (exit 3), never a silent fallback.
+ * Exit codes: 0 verified, 1 refuted, 2 uncertain, 3 usage (as `myco-gate check`). Exit 0 means
+ * a verified verdict and nothing else: `--help` exits 0 only as the sole argument. The run id
+ * and task come from the operator and must be safe ids. Reads only; writes no file. Every
+ * other flag of §3.1 (the vault and recording sources, transcripts, episodes, ledgers and
+ * `--out` bundles) is not in this build: each is a usage error (exit 3), never a fallback.
+ * Messages are fixed text: no path, flag value or other input value is ever printed.
  */
+import { homedir, tmpdir, userInfo } from "node:os";
 import type { Writable } from "node:stream";
 import { isSafeId } from "../gate/api.ts";
-import { buildRegistry, type TaskEntry } from "../gate/gate.ts";
+import { buildRegistry, type TaskEntry, type TaskRegistry } from "../gate/gate.ts";
 import { builtinTasks, loadTasksFile } from "../gate/tasks.ts";
-import { guardWithHost, readIdentityLines } from "../proof/identity.ts";
+import { findLeaks, type RedactionContext } from "../proof/backstop.ts";
+import { guardWithHost } from "../proof/identity.ts";
 import { readRegular } from "../watch/frames.ts";
-import { exitCodeFor, verifyRun } from "./verify.ts";
+import { exitCodeFor, type VerifyInput, type VerifyResult, verifyRun } from "./verify.ts";
 
 export const EXIT_USAGE = 3;
+const EXIT_UNCERTAIN = 2;
 
 export const VERIFY_USAGE = `usage:
   myco verify <runId> --task <taskId> --mock-evidence <evidenceRoot>
-              [--tasks <file> [--no-builtin]] [--decision-log <file>]
-              [--identity-file <file>] [--user-file <file>] [--json]
+              [--tasks <file> [--no-builtin]] [--decision-log <file>] [--json]
 
 Re-verifies a recorded run from its captured data with the gate's own code (read-only).
 --mock-evidence results are always trust "mock", simulated: never evidence.
 --decision-log is the audit log of the one gate bound to this run; every line is this run's
-call. Not in this build: --vault, --recording, --transcript, --out.
+call. Not in this build: --vault, --recording, --transcript, --episode, --ledger, --out.
 exit: 0 verified, 1 refuted, 2 uncertain, ${EXIT_USAGE} usage
 `;
 
-const VALUE_FLAGS = [
-  "--task",
-  "--mock-evidence",
-  "--tasks",
-  "--decision-log",
-  "--identity-file",
-  "--user-file",
-];
+const VALUE_FLAGS = ["--task", "--mock-evidence", "--tasks", "--decision-log"];
 const BOOL_FLAGS = ["--no-builtin", "--json"];
-/** Sources and outputs the spec names that this build does not have: usage errors. */
-const NOT_IN_THIS_BUILD = ["--vault", "--recording", "--transcript", "--client", "--out"];
+/** Every other flag of §3.1: sources and outputs this build does not have. Usage errors. */
+export const NOT_IN_THIS_BUILD = [
+  "--vault",
+  "--seal-receipt",
+  "--vault-key-file",
+  "--recording",
+  "--transcript",
+  "--client",
+  "--episode",
+  "--ledger",
+  "--out",
+];
 
-class UsageError extends Error {}
+interface Parsed {
+  readonly runId: string;
+  readonly taskId: string;
+  readonly evidenceRoot: string;
+  readonly tasks: TaskRegistry;
+  readonly decisionLog?: Uint8Array;
+  readonly json: boolean;
+}
+
+/** The parsed invocation, or a fixed usage message that quotes no input value. */
+function parseArgs(argv: readonly string[]): Parsed | string {
+  const values = new Map<string, string>();
+  const flags = new Set<string>();
+  const positional: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] as string;
+    if (NOT_IN_THIS_BUILD.includes(arg)) return `${arg} is not in this build`;
+    if (BOOL_FLAGS.includes(arg)) {
+      flags.add(arg);
+      continue;
+    }
+    if (!arg.startsWith("--")) {
+      positional.push(arg);
+      continue;
+    }
+    if (!VALUE_FLAGS.includes(arg)) return "an unknown option was given";
+    const value = argv[i + 1];
+    if (value === undefined || value.startsWith("--")) return `${arg} needs a value`;
+    if (values.has(arg)) return `${arg} given twice`;
+    values.set(arg, value);
+    i += 1;
+  }
+  const [runId, ...extra] = positional;
+  const taskId = values.get("--task");
+  const evidenceRoot = values.get("--mock-evidence");
+  const tasksFile = values.get("--tasks");
+  if (runId === undefined || extra.length > 0) return "give exactly one <runId>";
+  if (taskId === undefined) return "--task is required";
+  if (!isSafeId(runId) || !isSafeId(taskId)) return "<runId> and --task must be safe ids";
+  if (evidenceRoot === undefined) return "give exactly one source: --mock-evidence";
+  if (flags.has("--no-builtin") && tasksFile === undefined) return "--no-builtin needs --tasks";
+  const entries: TaskEntry[] = flags.has("--no-builtin") ? [] : builtinTasks();
+  let tasks: TaskRegistry;
+  try {
+    if (tasksFile !== undefined) entries.push(...loadTasksFile(tasksFile));
+    tasks = buildRegistry(entries);
+  } catch {
+    return "the --tasks file or the task registry was refused";
+  }
+  // The gate refuses to be built for a task it does not have (`createGate`), as `myco-gate` does.
+  if (!tasks.has(taskId)) return "--task is not a registered task";
+  const logPath = values.get("--decision-log");
+  let decisionLog: Uint8Array | undefined;
+  if (logPath !== undefined) {
+    const bytes = readRegular(logPath);
+    if (bytes === null) return "--decision-log is not a readable regular file";
+    decisionLog = bytes;
+  }
+  return {
+    runId,
+    taskId,
+    evidenceRoot,
+    tasks,
+    ...(decisionLog === undefined ? {} : { decisionLog }),
+    json: flags.has("--json"),
+  };
+}
+
+/** The host's own context for the output backstop: its account name and directories. */
+export function hostRedaction(): RedactionContext {
+  let username = "";
+  try {
+    username = userInfo().username;
+  } catch {
+    username = "";
+  }
+  return {
+    secrets: [],
+    vaultKeys: [],
+    hostPaths: [homedir(), tmpdir(), process.cwd()].filter((p) => p.length > 1),
+    usernames: username === "" ? [] : [username],
+  };
+}
+
+/**
+ * Print the result after the backstop scan of §3.1. If the scan flags anything, none of the
+ * result is printed and the run is uncertain (exit 2).
+ */
+export function printResult(
+  result: VerifyResult,
+  json: boolean,
+  io: { readonly stdout: Writable; readonly stderr: Writable },
+  ctx: RedactionContext,
+): number {
+  const text = json
+    ? `${JSON.stringify(result)}\n`
+    : `${result.verdict} (mock, not evidence): ${[...result.reasonCodes, ...result.verifyCodes].join(", ")}\n`;
+  if (findLeaks(text, ctx).length > 0) {
+    io.stderr.write("myco verify: the output backstop refused the result; no verdict shown\n");
+    return EXIT_UNCERTAIN;
+  }
+  io.stdout.write(text);
+  return exitCodeFor(result);
+}
 
 export async function verifyMain(
   argv: readonly string[],
   io: { readonly stdout: Writable; readonly stderr: Writable },
+  run: (input: VerifyInput) => Promise<VerifyResult> = verifyRun,
 ): Promise<number> {
-  if (argv.length === 0 || argv.includes("--help") || argv.includes("-h")) {
+  if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
     io.stdout.write(VERIFY_USAGE);
-    return argv.length === 0 ? EXIT_USAGE : 0;
+    return 0;
   }
-  try {
-    const values = new Map<string, string>();
-    const flags = new Set<string>();
-    const positional: string[] = [];
-    for (let i = 0; i < argv.length; i += 1) {
-      const arg = argv[i] as string;
-      if (NOT_IN_THIS_BUILD.includes(arg)) throw new UsageError(`${arg} is not in this build`);
-      if (BOOL_FLAGS.includes(arg)) {
-        flags.add(arg);
-        continue;
-      }
-      if (!arg.startsWith("--")) {
-        positional.push(arg);
-        continue;
-      }
-      if (!VALUE_FLAGS.includes(arg)) throw new UsageError(`unknown option ${arg}`);
-      const value = argv[i + 1];
-      if (value === undefined || value.startsWith("--"))
-        throw new UsageError(`${arg} needs a value`);
-      if (values.has(arg)) throw new UsageError(`${arg} given twice`);
-      values.set(arg, value);
-      i += 1;
-    }
-    const [runId, ...extra] = positional;
-    const taskId = values.get("--task");
-    const evidenceRoot = values.get("--mock-evidence");
-    if (runId === undefined || extra.length > 0) throw new UsageError("give exactly one <runId>");
-    if (taskId === undefined) throw new UsageError("--task is required");
-    if (!isSafeId(runId) || !isSafeId(taskId))
-      throw new UsageError("<runId> and --task must be safe ids");
-    if (evidenceRoot === undefined)
-      throw new UsageError("give exactly one source: --mock-evidence");
-    const entries: TaskEntry[] = flags.has("--no-builtin") ? [] : builtinTasks();
-    const tasksFile = values.get("--tasks");
-    if (tasksFile !== undefined) entries.push(...loadTasksFile(tasksFile));
-    if (entries.length === 0)
-      throw new UsageError("no tasks registered (--no-builtin without --tasks)");
-    const logPath = values.get("--decision-log");
-    let decisionLog: Uint8Array | undefined;
-    if (logPath !== undefined) {
-      const bytes = readRegular(logPath);
-      if (bytes === null) throw new UsageError("--decision-log is not a readable regular file");
-      decisionLog = bytes;
-    }
-    const guard = guardWithHost({
-      names: [
-        ...readIdentityLines(values.get("--identity-file")),
-        ...readIdentityLines(values.get("--user-file")),
-      ],
-      homes: [],
-    });
-    const result = await verifyRun({
-      runId,
-      taskId,
-      tasks: buildRegistry(entries),
-      evidenceRoot,
-      ...(decisionLog === undefined ? {} : { decisionLog }),
-      guard,
-    });
-    io.stdout.write(
-      flags.has("--json")
-        ? `${JSON.stringify(result)}\n`
-        : `${result.verdict} (mock, not evidence): ${[...result.reasonCodes, ...result.verifyCodes].join(", ")}\n`,
-    );
-    return exitCodeFor(result);
-  } catch (error) {
-    // Codes and fixed text only: never a path or a value from the inputs.
-    io.stderr.write(
-      error instanceof UsageError
-        ? `myco verify: ${error.message}\n${VERIFY_USAGE}`
-        : "myco verify: the operator's task file or registry was refused\n",
-    );
+  const parsed = argv.length === 0 ? "give exactly one <runId>" : parseArgs(argv);
+  if (typeof parsed === "string") {
+    io.stderr.write(`myco verify: ${parsed}\n${VERIFY_USAGE}`);
     return EXIT_USAGE;
   }
+  let result: VerifyResult;
+  try {
+    result = await run({
+      runId: parsed.runId,
+      taskId: parsed.taskId,
+      tasks: parsed.tasks,
+      evidenceRoot: parsed.evidenceRoot,
+      ...(parsed.decisionLog === undefined ? {} : { decisionLog: parsed.decisionLog }),
+      guard: guardWithHost(),
+    });
+  } catch {
+    // The assignment was checked above, so verifyRun does not throw here; if anything ever
+    // does, the run is uncertain, never 0, 1 or 3.
+    io.stderr.write("myco verify: the run could not be verified; uncertain\n");
+    return EXIT_UNCERTAIN;
+  }
+  return printResult(result, parsed.json, io, hostRedaction());
 }
