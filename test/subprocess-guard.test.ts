@@ -107,19 +107,21 @@ describe("#604 F3: the guard's rules", () => {
       1,
     );
     // Reading one variable is fine.
-    expect(why(good.replace("{ env, ", "{ env: { PATH: process.env.PATH }, "))).toEqual([]);
+    expect(why(good.replace("{ env, ", "{ env: { HOME: process.env.HOME }, "))).toEqual([]);
   });
 
   it("flags a missing VITEST and a missing trap", () => {
     expect(why(good.replace('VITEST: "1"', 'X: "1"'))).toEqual([
       'runs live.ts without VITEST: "1"',
     ]);
-    expect(why(good.replace(`\`${v("TRAP")}:`, `\`${v("process.env.PATH")}:`))).toEqual([
+    // Without the trap first on PATH, or without a complete trap, the call's own PATH is not a
+    // trap-first PATH either.
+    const noTrap = [
+      "spawnSync sets a PATH that does not start with the trap directory",
       "runs live.ts without a trap claude first on PATH",
-    ]);
-    expect(why(good.replace('chmodSync(join(TRAP, "claude"), 0o755);', ""))).toEqual([
-      "runs live.ts without a trap claude first on PATH",
-    ]);
+    ];
+    expect(why(good.replace(`\`${v("TRAP")}:`, `\`${v("process.env.PATH")}:`))).toEqual(noTrap);
+    expect(why(good.replace('chmodSync(join(TRAP, "claude"), 0o755);', ""))).toEqual(noTrap);
     expect(hasTrap(TRAP)).toBe(true);
     expect(hasTrap(TRAP.replace('"claude"), "#!', '"claudex"), "#!'))).toBe(false);
   });
@@ -138,6 +140,27 @@ describe("#604 F3: the guard's rules", () => {
     expect(
       hasInlineTrap(bound.replace(`\`${dir}${delim}${before}\``, `\`${before}:${dir}\``)),
     ).toBe(false);
+  });
+
+  it("a call that sets PATH itself must put the trap directory first", () => {
+    const own = `${TRAP}\nspawnSync("npx", ["tsx", "scripts/live.ts"], { env: { PATH: process.env.PATH ?? "", VITEST: "1" }, timeout: 1 });\n`;
+    expect(why(own)).toEqual(["spawnSync sets a PATH that does not start with the trap directory"]);
+    const later = `${TRAP}\nspawnSync("npx", ["tsx", "scripts/live.ts"], { env: { PATH: \`${v("before")}:${v("TRAP")}\`, VITEST: "1" }, timeout: 1 });\n`;
+    expect(why(later)).toEqual([
+      "spawnSync sets a PATH that does not start with the trap directory",
+    ]);
+    const first = `${TRAP}\nspawnSync("npx", ["tsx", "scripts/live.ts"], { env: { PATH: \`${v("TRAP")}:x\`, VITEST: "1" }, timeout: 1 });\n`;
+    expect(why(first)).toEqual([]);
+    // A trapClaude() result: its env() or `${t.dir}` first.
+    const use = 'import { trapClaude } from "../trap-claude.ts";\nconst t = trapClaude();\n';
+    const viaDir = `${use}spawnSync("npx", ["tsx", "scripts/live.ts"], { env: { PATH: \`${v("t.dir")}:x\`, VITEST: "1" }, timeout: 1 });\n`;
+    expect(why(viaDir)).toEqual([]);
+    expect(why(viaDir.replace(v("t.dir"), v("other")))).toEqual([
+      "spawnSync sets a PATH that does not start with the trap directory",
+    ]);
+    // process.env.PATH is the trap-first PATH only in a file using useClaudeTrap.
+    const hcu = `import { useClaudeTrap } from "./helpers.ts";\nconst h = useClaudeTrap();\nspawnSync("bash", ["-c", s], { env: { PATH: process.env.PATH ?? "", VITEST: "1" }, timeout: 1 });\n// scripts/live.ts\n`;
+    expect(why(hcu)).toEqual([]);
   });
 
   it("a shared helper counts only when imported from its own file and called", () => {
@@ -204,6 +227,16 @@ describe("#604 F3: the guard's rules", () => {
       "/r/src/mid.ts",
     ]);
     expect(relativeImports("/r/a/b.ts", 'import { y } from "../c/d.ts";')).toEqual(["/r/c/d.ts"]);
+  });
+
+  it("a constant resolves to the definition in scope at the call", () => {
+    const scoped = `${TRAP}\nconst cli = (env: Record<string, string>) =>\n  spawnSync("npx", ["tsx", "scripts/live.ts"], { env, timeout: 1 });\nit("x", () => {\n  const env = { PATH: "/bin" };\n});\n`;
+    // The later, indented \`env\` belongs to another test: it is not the call's.
+    expect(why(scoped)).toEqual([]);
+    expect(constDefinition("  const a = 1;\nf(a);\nconst a = 2;\n", "a", 15)?.trim()).toBe("1");
+    expect(constDefinition("f(a);\n  const a = 1;\nconst a = 2;\n", "a", 0)?.trim()).toBe("2");
+    // A comment naming PATH is not a PATH the call sets.
+    expect(why(`${TRAP}\n// PATH: not this one\n${CALL}\n`)).toEqual([]);
   });
 
   it("constDefinition reads one statement", () => {

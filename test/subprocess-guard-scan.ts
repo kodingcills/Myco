@@ -23,9 +23,14 @@ import { dirname, join, relative, resolve } from "node:path";
 /** A string literal naming the `claude` command (in code; comments are stripped first). */
 const CLAUDE_LITERAL = /["']claude["']/;
 
-/** `src` without block comments and `//` line comments (a `//` inside a URL string is kept). */
+/**
+ * `src` without block comments and `//` line comments (a `//` inside a URL string is kept).
+ * Newlines are kept, so line numbers do not move.
+ */
 export function stripComments(src: string): string {
-  return src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[ \t])\/\/.*$/gm, "$1");
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, ""))
+    .replace(/(^|[ \t])\/\/.*$/gm, "$1");
 }
 
 /** Every `.ts` file under `dir`, recursively (no `node_modules`), as absolute paths. */
@@ -87,6 +92,8 @@ export interface SubprocessCall {
   readonly callee: string;
   /** 1-based line of the call. */
   readonly line: number;
+  /** Offset of the call in the text (for `constDefinition`'s scope). */
+  readonly at: number;
   readonly args: string;
 }
 
@@ -122,6 +129,7 @@ export function subprocessCalls(src: string): SubprocessCall[] {
     out.push({
       callee: m[1] as string,
       line: src.slice(0, m.index).split("\n").length,
+      at: m.index,
       args: balanced(src, open),
     });
   }
@@ -132,9 +140,20 @@ export function subprocessCalls(src: string): SubprocessCall[] {
  * The text of `const <id> = ...` in `src` (to the end of that statement), or null. One level
  * of indirection is how the repo's tests pass a script path or the options object
  * (`const CLI = join(ROOT, "scripts", ...)`, `const opts = {...}`).
+ *
+ * With `at` (the offset of the call), the definition in scope is taken: the last one before
+ * `at`, else a top-level (unindented) one after it. A same-named const inside another test
+ * further down is not the call's.
  */
-export function constDefinition(src: string, id: string): string | null {
-  const m = new RegExp(`(?:^|\\n)([ \\t]*)(?:export\\s+)?const\\s+${id}\\b[^=]*=`).exec(src);
+export function constDefinition(src: string, id: string, at = src.length): string | null {
+  const re = new RegExp(`(?:^|\\n)([ \\t]*)(?:export\\s+)?const\\s+${id}\\b[^=]*=`, "g");
+  let before: RegExpExecArray | null = null;
+  let topAfter: RegExpExecArray | null = null;
+  for (let x = re.exec(src); x !== null; x = re.exec(src)) {
+    if (x.index < at) before = x;
+    else if (topAfter === null && (x[1] as string).length === 0) topAfter = x;
+  }
+  const m = before ?? topAfter;
   if (m === null) return null;
   const indent = (m[1] as string).length;
   let depth = 0;
@@ -159,8 +178,11 @@ export function constDefinition(src: string, id: string): string | null {
   return src.slice(start);
 }
 
-/** `args` with the definitions of the identifiers it names appended (two levels). */
-export function resolvedText(src: string, args: string): string {
+/**
+ * `args` (of the call at offset `at`) with the definitions of the identifiers it names
+ * appended (two levels), each the one in scope at the call (`constDefinition`).
+ */
+export function resolvedText(src: string, args: string, at = src.length): string {
   let text = args;
   const seen = new Set<string>();
   for (let level = 0; level < 2; level++) {
@@ -168,7 +190,7 @@ export function resolvedText(src: string, args: string): string {
     for (const id of ids) {
       if (seen.has(id)) continue;
       seen.add(id);
-      const def = constDefinition(src, id);
+      const def = constDefinition(src, id, at);
       if (def !== null) text += `\n${def}`;
     }
   }
@@ -197,16 +219,20 @@ export function guardProblems(
   src: string,
   liveScripts: readonly string[],
 ): GuardProblem[] {
+  // Scope is decided on the raw text (a script named only in a comment still counts); the
+  // calls and their constants are read with comments stripped.
   const named = liveScripts.filter((s) => src.includes(s));
   if (named.length === 0) return [];
+  const code = stripComments(src);
   const problems: GuardProblem[] = [];
-  const calls = subprocessCalls(src).filter((c) => {
-    const text = resolvedText(src, c.args);
+  const calls = subprocessCalls(code).filter((c) => {
+    const text = resolvedText(code, c.args, c.at);
     return RUNNERS.test(c.args) || liveScripts.some((s) => text.includes(s));
   });
   if (calls.length === 0) return [];
+  const refs = trapPathRefs(code);
   for (const c of calls) {
-    const text = resolvedText(src, c.args);
+    const text = resolvedText(code, c.args, c.at);
     if (!/\btimeout\s*:/.test(text))
       problems.push({ file: rel, line: c.line, why: `${c.callee} has no timeout` });
     if (!/\benv\b\s*[:,}]/.test(text))
@@ -217,10 +243,20 @@ export function guardProblems(
         line: c.line,
         why: `${c.callee} passes process.env whole (the trap PATH and VITEST must be what the child gets)`,
       });
+    // A call that sets PATH itself must put a trap directory first on it.
+    for (const m of text.matchAll(/\bPATH\s*:\s*(`[^`]*`|[^,}\n]+)/g)) {
+      const value = (m[1] as string).trim();
+      if (!refs.some((r) => value.startsWith(r)))
+        problems.push({
+          file: rel,
+          line: c.line,
+          why: `${c.callee} sets a PATH that does not start with the trap directory`,
+        });
+    }
   }
-  if (!/\bVITEST\s*:\s*["']1["']/.test(src) && !usesHelper(src, VITEST_HELPERS))
+  if (!/\bVITEST\s*:\s*["']1["']/.test(code) && !usesHelper(code, VITEST_HELPERS))
     problems.push({ file: rel, line: 1, why: `runs ${named.join(", ")} without VITEST: "1"` });
-  if (!hasTrap(src))
+  if (!hasTrap(code))
     problems.push({
       file: rel,
       line: 1,
@@ -254,6 +290,23 @@ function usesHelper(src: string, helpers: Readonly<Record<string, string>>): boo
   });
 }
 
+/**
+ * How a PATH value may start in `src` so the trap is first: `` `${DIR} `` for an inline trap
+ * directory, `` `${t.dir} `` for a `trapClaude()` / `useClaudeTrap()` result `t`, and, in a file
+ * using `useClaudeTrap` (which puts its directory first on `process.env.PATH` for the whole
+ * file), `process.env.PATH`.
+ */
+export function trapPathRefs(src: string): string[] {
+  const refs = inlineTrapDirs(src).map((d) => `\`\${${d}}`);
+  for (const name of Object.keys(TRAP_HELPERS)) {
+    if (!usesHelper(src, { [name]: TRAP_HELPERS[name] as string })) continue;
+    const re = new RegExp(`const\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${name}\\(`, "g");
+    for (let m = re.exec(src); m !== null; m = re.exec(src)) refs.push(`\`\${${m[1]}.dir}`);
+    if (name === "useClaudeTrap") refs.push("process.env.PATH");
+  }
+  return refs;
+}
+
 /** Whether `src` has a trap `claude` (`hasInlineTrap`) or uses a shared trap helper. */
 export function hasTrap(src: string): boolean {
   return hasInlineTrap(src) || usesHelper(src, TRAP_HELPERS);
@@ -266,6 +319,12 @@ export function hasTrap(src: string): boolean {
  * (`` PATH: `${DIR}:... `` or `` PATH = `${DIR}${delimiter}... ``).
  */
 export function hasInlineTrap(src: string): boolean {
+  return inlineTrapDirs(src).length > 0;
+}
+
+/** The directories `DIR` of every complete inline trap in `src` (see `hasInlineTrap`). */
+export function inlineTrapDirs(src: string): string[] {
+  const out: string[] = [];
   const dirs = new Map<string, string[]>(); // DIR -> the path expressions naming DIR/claude
   const joinRe = /join\(\s*([A-Za-z_$][\w$]*)\s*,\s*["']claude["']\s*\)/g;
   for (let m = joinRe.exec(src); m !== null; m = joinRe.exec(src)) {
@@ -283,9 +342,9 @@ export function hasInlineTrap(src: string): boolean {
     const first = new RegExp(`PATH\\s*[:=]\\s*\`\\$\\{${esc(dir)}\\}(?::|\\$\\{delimiter\\})`).test(
       src,
     );
-    if (written && executable && first) return true;
+    if (written && executable && first) out.push(dir);
   }
-  return false;
+  return out;
 }
 
 /**

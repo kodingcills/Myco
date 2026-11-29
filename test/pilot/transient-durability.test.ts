@@ -386,6 +386,35 @@ describe("#606 item 5: the lead-approved re-open of a transientCapped trial", ()
     const last = readFileSync(ledgerPath(out), "utf8").trimEnd().split("\n").pop() as string;
     writeFileSync(ledgerPath(out), `${readFileSync(ledgerPath(out), "utf8")}${last}\n`);
     expect(() => loadLedger(ledgerPath(out))).toThrow(/re-opened again with no attempt between/);
+    // After a decided attempt (an agent outcome is final; nothing to re-open).
+    const decided = tmp();
+    await run(decided, decides);
+    const reopenLine = {
+      schema: ATTEMPT_SCHEMA,
+      event: "transient-reopen",
+      taskId: TASK,
+      afterAttempt: 1,
+      leadDecision: "x",
+      operator: "y",
+      at: "2026-11-29T00:00:00Z",
+    };
+    writeFileSync(
+      ledgerPath(decided),
+      `${readFileSync(ledgerPath(decided), "utf8")}${JSON.stringify(reopenLine)}\n`,
+    );
+    expect(() => loadLedger(ledgerPath(decided))).toThrow(/not a closed harness fault/);
+    // After an attempt with no end yet (the runner died in it).
+    const open = tmp();
+    await expect(
+      run(open, () => {
+        throw new Error("simulated runner crash (not a HarnessFault)");
+      }),
+    ).rejects.toThrow(/simulated runner crash/);
+    writeFileSync(
+      ledgerPath(open),
+      `${readFileSync(ledgerPath(open), "utf8")}${JSON.stringify(reopenLine)}\n`,
+    );
+    expect(() => loadLedger(ledgerPath(open))).toThrow(/not a closed harness fault/);
   });
 
   it("each re-open forgives exactly one counted limit", () => {
