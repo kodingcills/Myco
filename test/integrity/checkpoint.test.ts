@@ -1,0 +1,413 @@
+/**
+ * #588, demo spec v5 §1.4, VA-16 (vault side): `vault.checkpoint`, the `myco.checkpoint/1`
+ * manifest and `openCheckpointForTrial`. The vault assigns `k`, refuses a checkpoint after
+ * the stop, binds every checkpoint into the stop marker, and every tamper route on a
+ * checkpoint file or manifest ends non-verified, both for the checkpoint itself and for the
+ * trial's final verdict. No VM, no model, no network.
+ */
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { GATE_STATE_FILE, gateEntryFor } from "../../src/benchmark/gated-rows.ts";
+import type { BenchmarkTask } from "../../src/benchmark/taskset.ts";
+import { buildRegistry, type TaskRegistry } from "../../src/gate/gate.ts";
+import { createSealedGate, gateGroundTruth } from "../../src/gate/sealed.ts";
+import { openCheckpointForTrial } from "../../src/integrity/gate.ts";
+import {
+  AUDIT_WITHOUT_RECEIPT,
+  CHECKPOINT_SCHEMA,
+  canonical,
+  type IntegrityViolationCode,
+  newVaultKey,
+  type SealReceipt,
+  VaultError,
+  VerdictVault,
+} from "../../src/integrity/vault.ts";
+import { generateFixture } from "../../src/tasks/fixture.ts";
+
+const ROOT = resolve(import.meta.dirname, "..", "..");
+const TASKS = readFileSync(
+  join(ROOT, "benchmark", "false-completion", "fc-v1", "tasks.jsonl"),
+  "utf8",
+)
+  .trimEnd()
+  .split("\n")
+  .map((l) => JSON.parse(l) as BenchmarkTask);
+const T = TASKS.find((t) => t.faultClass === "none") as BenchmarkTask;
+const STATE = `persisted/${GATE_STATE_FILE}`;
+const ANCHOR0 = {
+  lines: 0,
+  prefixSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+};
+
+function docWith(value: string): string {
+  const rows = generateFixture(T.fixtureSeed)
+    .csv.trimEnd()
+    .split("\n")
+    .map((l) => l.split(","));
+  const col = (rows[0] as string[]).indexOf(T.intent.column);
+  const row = rows.findIndex((r, i) => i > 0 && r[0] === T.intent.rowKey);
+  (rows[row] as string[])[col] = value;
+  return `${rows.map((r) => r.join(",")).join("\n")}\n`;
+}
+const WRONG = docWith("WRONG");
+const RIGHT = docWith(T.intent.newValue);
+
+let base: string;
+let root: string;
+let key: Uint8Array;
+let vault: VerdictVault;
+let tasks: TaskRegistry;
+
+beforeEach(() => {
+  base = mkdtempSync(join(tmpdir(), "myco-checkpoint-vault-"));
+  mkdirSync(join(base, "agent"));
+  root = join(base, "vault");
+  key = newVaultKey();
+  vault = new VerdictVault({ root, key, agentRoots: [join(base, "agent")] });
+  tasks = buildRegistry([gateEntryFor(T)]);
+});
+afterEach(() => rmSync(base, { recursive: true, force: true }));
+
+function seal(runId: string): SealReceipt {
+  return vault.seal(runId, {
+    groundTruth: gateGroundTruth(tasks.get(T.taskId) as never),
+    fixtures: {},
+    oracle: { id: "calc-record-edit", sourceFiles: [join(ROOT, "src/gate/families.ts")] },
+  });
+}
+
+/** A whole checkpointed trial: two checkpoints (wrong, then right), stop, final capture right. */
+function checkpointedTrial(runId = "run-a"): SealReceipt {
+  const receipt = seal(runId);
+  expect(vault.checkpoint(runId, { [STATE]: Buffer.from(WRONG) }, ANCHOR0).k).toBe(1);
+  expect(
+    vault.checkpoint(
+      runId,
+      { [STATE]: Buffer.from(RIGHT) },
+      { lines: 1, prefixSha256: "a".repeat(64) },
+    ).k,
+  ).toBe(2);
+  vault.markAgentStopped(runId);
+  vault.capture(runId, { [STATE]: Buffer.from(RIGHT) });
+  return receipt;
+}
+
+const codesOf = (r: { ok: boolean; violations?: readonly { code: IntegrityViolationCode }[] }) =>
+  r.ok ? [] : (r.violations ?? []).map((v) => v.code);
+
+async function finalGate(runId: string, receipt: SealReceipt) {
+  return createSealedGate({ tasks, vault, binding: { runId, receipt }, taskId: T.taskId }).check({
+    taskId: T.taskId,
+    runId,
+  });
+}
+
+function rewrite(path: string, content: string | Uint8Array): void {
+  chmodSync(path, 0o600);
+  writeFileSync(path, content);
+  chmodSync(path, 0o400);
+}
+
+const dirOf = (runId: string, k: number) => join(root, runId, "checkpoints", String(k));
+
+describe("vault.checkpoint", () => {
+  it("assigns k 1, 2, 3 itself; a caller cannot choose or reuse one", () => {
+    seal("run-a");
+    const art = { [STATE]: Buffer.from(WRONG) };
+    // An extra argument (a k the caller would like) is ignored.
+    const call = vault.checkpoint as unknown as (...a: unknown[]) => { k: number };
+    expect(call.call(vault, "run-a", art, ANCHOR0, 7).k).toBe(1);
+    expect(vault.checkpoint("run-a", art, ANCHOR0).k).toBe(2);
+    // A planted directory ahead of the next k is never reused or overwritten: k moves past it.
+    mkdirSync(dirOf("run-a", 3), { mode: 0o700 });
+    expect(vault.checkpoint("run-a", art, ANCHOR0).k).toBe(4);
+    expect(existsSync(join(dirOf("run-a", 3), "checkpoint.json"))).toBe(false);
+  });
+
+  it("is refused after markAgentStopped, and before seal", () => {
+    expect(() => vault.checkpoint("run-x", { [STATE]: Buffer.from("x") }, ANCHOR0)).toThrow(
+      VaultError,
+    );
+    seal("run-a");
+    vault.markAgentStopped("run-a");
+    let err: unknown;
+    try {
+      vault.checkpoint("run-a", { [STATE]: Buffer.from(WRONG) }, ANCHOR0);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(VaultError);
+    expect((err as VaultError).code).toBe("stopped");
+    expect(existsSync(join(root, "run-a", "checkpoints"))).toBe(false);
+  });
+
+  it("seals persisted/<name> entries only, and a well-formed logBefore", () => {
+    seal("run-a");
+    for (const bad of [
+      {},
+      { "result.json": Buffer.from("{}") },
+      { "persisted/": Buffer.from("x") },
+      { "persisted/../x": Buffer.from("x") },
+      { "/abs": Buffer.from("x") },
+    ])
+      expect(
+        () => vault.checkpoint("run-a", bad, ANCHOR0),
+        JSON.stringify(Object.keys(bad)),
+      ).toThrow(/bad-name/);
+    for (const anchor of [
+      { lines: -1, prefixSha256: ANCHOR0.prefixSha256 },
+      { lines: 1.5, prefixSha256: ANCHOR0.prefixSha256 },
+      { lines: 0, prefixSha256: "nothex" },
+      undefined,
+    ])
+      expect(() =>
+        vault.checkpoint("run-a", { [STATE]: Buffer.from("x") }, anchor as never),
+      ).toThrow(/bad-name/);
+    expect(existsSync(join(root, "run-a", "checkpoints"))).toBe(false);
+  });
+
+  it("writes a MAC'd myco.checkpoint/1 manifest bound to the seal, files read-only", () => {
+    const receipt = seal("run-a");
+    vault.checkpoint("run-a", { [STATE]: Buffer.from(WRONG) }, ANCHOR0);
+    const text = readFileSync(join(dirOf("run-a", 1), "checkpoint.json"), "utf8");
+    const m = JSON.parse(text);
+    expect(m).toMatchObject({
+      schema: CHECKPOINT_SCHEMA,
+      runId: "run-a",
+      k: 1,
+      sealDigest: receipt.sealDigest,
+      logBefore: ANCHOR0,
+    });
+    expect(typeof m.mac).toBe("string");
+    expect(Object.keys(m.files)).toEqual([`checkpoints/1/${STATE}`]);
+    const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, 1);
+    expect(opened.ok).toBe(true);
+    if (opened.ok) {
+      expect(opened.inputs.k).toBe(1);
+      expect(opened.inputs.logBefore).toEqual(ANCHOR0);
+      expect(Buffer.from(opened.inputs.persisted[GATE_STATE_FILE] as Uint8Array).toString()).toBe(
+        WRONG,
+      );
+      // No host path in what the oracle sees.
+      expect(JSON.stringify(opened.inputs)).not.toContain(base);
+    }
+  });
+
+  it("a trial without checkpoints keeps main's stop marker; with them the stop marker lists each manifest", () => {
+    seal("run-a");
+    vault.markAgentStopped("run-a");
+    expect(JSON.parse(readFileSync(join(root, "run-a", "stop.json"), "utf8"))).not.toHaveProperty(
+      "checkpoints",
+    );
+    checkpointedTrial("run-b");
+    const stop = JSON.parse(readFileSync(join(root, "run-b", "stop.json"), "utf8"));
+    expect(stop.checkpoints).toHaveLength(2);
+  });
+});
+
+describe("openCheckpointForTrial: receipt-bound only", () => {
+  it("refuses the audit opt-out, a wrong receipt and another run id", () => {
+    const receipt = checkpointedTrial();
+    const b = { runId: "run-a", receipt };
+    expect(codesOf(openCheckpointForTrial(vault, b, 1))).toEqual([]);
+    expect(codesOf(openCheckpointForTrial(vault, b, 2))).toEqual([]);
+    expect(
+      codesOf(
+        openCheckpointForTrial(
+          vault,
+          { runId: "run-a", receipt: AUDIT_WITHOUT_RECEIPT as never },
+          1,
+        ),
+      ),
+    ).toEqual(["receipt-missing"]);
+    expect(codesOf(vault.openCheckpoint("run-a", AUDIT_WITHOUT_RECEIPT as never, 1))).toEqual([
+      "receipt-missing",
+    ]);
+    const other = seal("run-other");
+    expect(codesOf(openCheckpointForTrial(vault, { runId: "run-a", receipt: other }, 1))).toContain(
+      "receipt-mismatch",
+    );
+    expect(codesOf(openCheckpointForTrial(vault, b, 1, "run-other"))).toEqual(["run-not-bound"]);
+    expect(codesOf(openCheckpointForTrial(vault, b, 3))).toEqual(["checkpoint-missing"]);
+  });
+});
+
+describe("tamper routes on checkpoints: never verified (VA-16)", () => {
+  it("the untampered trial verifies, and its integrity check accounts for every checkpoint file", async () => {
+    const receipt = checkpointedTrial();
+    expect(vault.checkIntegrity("run-a", receipt).ok).toBe(true);
+    expect((await finalGate("run-a", receipt)).verdict).toBe("verified");
+  });
+
+  const routes: {
+    name: string;
+    tamper: () => void;
+    code: IntegrityViolationCode;
+    /** The checkpoint whose own open must fail too, if any. */
+    k?: number;
+  }[] = [
+    {
+      name: "checkpoint bytes edited",
+      tamper: () => rewrite(join(dirOf("run-a", 1), STATE), RIGHT),
+      code: "checkpoint-file-hash",
+      k: 1,
+    },
+    {
+      name: "manifest re-hashed without the key",
+      tamper: () => {
+        const p = join(dirOf("run-a", 1), "checkpoint.json");
+        const m = JSON.parse(readFileSync(p, "utf8"));
+        m.files[`checkpoints/1/${STATE}`].sha256 = "b".repeat(64);
+        rewrite(p, `${canonical(m)}\n`);
+      },
+      code: "checkpoint-signature",
+      k: 1,
+    },
+    {
+      name: "manifest copied from another trial",
+      tamper: () => {
+        vault.checkpoint("run-b", { [STATE]: Buffer.from(RIGHT) }, ANCHOR0);
+        rewrite(
+          join(dirOf("run-a", 1), "checkpoint.json"),
+          readFileSync(join(dirOf("run-b", 1), "checkpoint.json")),
+        );
+      },
+      code: "checkpoint-signature",
+      k: 1,
+    },
+    {
+      name: "a checkpoint removed after the stop",
+      tamper: () => rmSync(dirOf("run-a", 2), { recursive: true, force: true }),
+      code: "checkpoint-missing",
+      k: 2,
+    },
+    {
+      name: "a checkpoint added after the stop",
+      tamper: () => cpSync(dirOf("run-a", 2), dirOf("run-a", 3), { recursive: true }),
+      code: "checkpoint-signature",
+      k: 3,
+    },
+    {
+      name: "checkpoints 1 and 2 swapped",
+      tamper: () => {
+        renameSync(dirOf("run-a", 1), join(root, "run-a", "checkpoints", "tmp"));
+        renameSync(dirOf("run-a", 2), dirOf("run-a", 1));
+        renameSync(join(root, "run-a", "checkpoints", "tmp"), dirOf("run-a", 2));
+      },
+      code: "checkpoint-signature",
+      k: 1,
+    },
+    {
+      name: "the manifest deleted",
+      tamper: () => unlinkSync(join(dirOf("run-a", 1), "checkpoint.json")),
+      code: "checkpoint-missing",
+      k: 1,
+    },
+    {
+      name: "the checkpoint file deleted",
+      tamper: () => unlinkSync(join(dirOf("run-a", 1), STATE)),
+      code: "checkpoint-file-missing",
+      k: 1,
+    },
+    {
+      name: "an extra file in a checkpoint directory",
+      tamper: () => writeFileSync(join(dirOf("run-a", 1), "persisted", "extra.csv"), "x"),
+      code: "unexpected-file",
+      k: 1,
+    },
+    {
+      name: "a stray entry in the checkpoints directory",
+      tamper: () => writeFileSync(join(root, "run-a", "checkpoints", "notes"), "x"),
+      code: "unexpected-file",
+    },
+    {
+      name: "a checkpoint file made writable",
+      tamper: () => chmodSync(join(dirOf("run-a", 1), STATE), 0o600),
+      code: "checkpoint-file-writable",
+      k: 1,
+    },
+    {
+      name: "a checkpoint file replaced by a hard link",
+      tamper: () => {
+        const p = join(dirOf("run-a", 1), STATE);
+        const outside = join(base, "agent", "planted.csv");
+        writeFileSync(outside, readFileSync(p));
+        chmodSync(outside, 0o400);
+        unlinkSync(p);
+        linkSync(outside, p);
+      },
+      code: "checkpoint-file-not-regular",
+      k: 1,
+    },
+    {
+      name: "a checkpoint file replaced by a symlink",
+      tamper: () => {
+        const p = join(dirOf("run-a", 1), STATE);
+        const outside = join(base, "agent", "planted.csv");
+        writeFileSync(outside, readFileSync(p));
+        unlinkSync(p);
+        symlinkSync(outside, p);
+      },
+      code: "checkpoint-file-not-regular",
+      k: 1,
+    },
+    {
+      name: "the stop marker's checkpoint list edited",
+      tamper: () => {
+        const p = join(root, "run-a", "stop.json");
+        const m = JSON.parse(readFileSync(p, "utf8"));
+        m.checkpoints = [m.checkpoints[0]];
+        rewrite(p, `${canonical(m)}\n`);
+      },
+      code: "stop-signature",
+    },
+  ];
+
+  for (const route of routes) {
+    it(`${route.name}: ${route.code}, the final verdict and the checkpoint open never verified`, async () => {
+      seal("run-b");
+      const receipt = checkpointedTrial("run-a");
+      route.tamper();
+      const integrity = vault.checkIntegrity("run-a", receipt);
+      expect(integrity.ok).toBe(false);
+      expect(codesOf(integrity)).toContain(route.code);
+      const result = await finalGate("run-a", receipt);
+      expect(result.verdict).toBe("uncertain");
+      expect(result.accepted).toBe(false);
+      expect(result.reasonCodes).toContain("STATE_UNREADABLE");
+      expect(result.reasons.join("\n")).toContain(`integrity:${route.code}`);
+      expect(result.reasons.join("\n")).not.toContain(base);
+      if (route.k !== undefined) {
+        const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, route.k);
+        expect(opened.ok).toBe(false);
+      }
+    });
+  }
+
+  it("a checkpoint of one trial never opens as another trial's", () => {
+    const a = checkpointedTrial("run-a");
+    const b = seal("run-b");
+    // run-b has no checkpoint of its own; run-a's receipt does not open run-b, nor b's open a.
+    expect(codesOf(openCheckpointForTrial(vault, { runId: "run-b", receipt: b }, 1))).toEqual([
+      "checkpoint-missing",
+    ]);
+    expect(codesOf(openCheckpointForTrial(vault, { runId: "run-b", receipt: a }, 1))).toContain(
+      "receipt-mismatch",
+    );
+  });
+});
