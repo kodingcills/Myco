@@ -27,6 +27,8 @@
  */
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { isIP } from "node:net";
+import { guardWithHost, type IdentityContext } from "../proof/identity.ts";
+import { exportMockPreviewAsync } from "./clip/mock-preview.ts";
 import { DecisionLogTail } from "./decision-log.ts";
 import { projectDecisions, type WatchEvent } from "./events.ts";
 import { type FrameSource, isAbsent, readRegular } from "./frames.ts";
@@ -40,6 +42,7 @@ import {
   joinTimeline,
   readManifest,
   type TimelineCode,
+  type TimelineJoin,
 } from "./timeline.ts";
 
 export interface WatchServerOptions {
@@ -65,6 +68,11 @@ export interface WatchServerOptions {
   readonly frames?: FrameSource;
   /** A pilot run directory to follow (`run-dir.ts`), read-only. */
   readonly pilot?: PilotRunSource;
+  /**
+   * Extra identity strings for the clip export's id guard (`--identity-file`, `--user-file`),
+   * merged with the host's own. Never printed or served.
+   */
+  readonly identity?: IdentityContext;
   /** How often the log and frames are re-read. Default 250 ms. */
   readonly pollMs?: number;
   /** Most events the state carries (the latest ones). Default 2000. */
@@ -80,6 +88,11 @@ export interface WatchServerOptions {
    * stops reading a response). Default 60 s; keep it above the 15 s SSE keep-alive.
    */
   readonly idleSocketMs?: number;
+  /**
+   * A mock-preview clip render (`/clip/…`, replay B5) that runs longer than this is stopped and
+   * refused (CLIP_BUDGET). Default 30 s (spec #589 §2.8, Bounded memory).
+   */
+  readonly clipRenderMs?: number;
 }
 
 export interface WatchState {
@@ -225,6 +238,8 @@ function send(
 
 const TEXT = "text/plain; charset=utf-8";
 const TIMELINE_ROUTE = /^\/timeline\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/;
+const CLIP_ROUTE =
+  /^\/clip\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/(0|[1-9]\d{0,5})\/(0|[1-9]\d{0,5})\.gif$/;
 const FRAME_ROUTE = /^\/frames\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/(0|[1-9]\d{0,5})$/;
 
 export async function startWatchServer(opts: WatchServerOptions): Promise<WatchServer> {
@@ -264,6 +279,42 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
   const trustOf = (runId: string) =>
     runTrust({ runId, frames: frames?.provenance ?? "rendered", verified: null });
 
+  /** The task every listed run's gate is bound to: the one listed task, or undefined. */
+  const boundTask = opts.tasks?.length === 1 ? opts.tasks[0] : undefined;
+  /** The identity guard clip ids are checked with: the host's identity plus the operator's. */
+  const guard = guardWithHost(opts.identity);
+  /** One mock-preview render at a time (§2.8, Bounded memory), stopped at the render cap. */
+  let clipBusy = false;
+  const clipRenderMs = opts.clipRenderMs ?? 30_000;
+
+  /**
+   * The replay join of one listed run (§2.2), from its own log, frames and manifest. Shared by
+   * `/timeline` and `/clip`, so a clip pins exactly what the scrubber pins.
+   */
+  const joinFor = (runId: string): TimelineJoin => {
+    const logPath = ownLogOf(runId);
+    const manifestPath = frames?.timelineFile?.(runId) ?? null;
+    if (logPath === null || manifestPath === null || frames === undefined)
+      return { joined: false, code: "TL_NO_TIMELINE" };
+    // The task the run's gate is bound to comes from the operator, never from the log. With
+    // no single listed task the binding cannot be checked, so the join is refused.
+    if (boundTask === undefined) return { joined: false, code: "TL_LOG_BINDING" };
+    // A missing own log is an empty one: the gate writes its log at its first decision, so a
+    // run with no call yet has no file (and once a record counts a line, an empty log is
+    // TL_LOG_AHEAD). Something at the path that is not a readable regular file (a symlink, a
+    // FIFO, a directory, a file over the size cap) is never read as empty: no join.
+    const log = readRegular(logPath);
+    if (log === null && !isAbsent(logPath)) return { joined: false, code: "TL_NO_TIMELINE" };
+    return joinTimeline({
+      binding: { taskId: boundTask, runId },
+      listedRuns: runs,
+      manifest: readManifest(manifestPath),
+      frameCount: frames.count(runId),
+      frameBytes: (index) => frames.read(runId, index)?.bytes ?? null,
+      log: log ?? Buffer.alloc(0),
+    });
+  };
+
   /** The joined timeline of one listed run, as `/timeline/<run>` serves it. */
   const timelineView = (runId: string): TimelineView => {
     const trust = trustOf(runId);
@@ -279,28 +330,7 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
       decisions: [],
       unanchored: [],
     });
-    const logPath = ownLogOf(runId);
-    const manifestPath = frames?.timelineFile?.(runId) ?? null;
-    if (logPath === null || manifestPath === null || frames === undefined)
-      return unjoined("TL_NO_TIMELINE");
-    // The task the run's gate is bound to comes from the operator, never from the log. With
-    // no single listed task the binding cannot be checked, so the join is refused.
-    const taskId = opts.tasks?.length === 1 ? opts.tasks[0] : undefined;
-    if (taskId === undefined) return unjoined("TL_LOG_BINDING");
-    // A missing own log is an empty one: the gate writes its log at its first decision, so a
-    // run with no call yet has no file (and once a record counts a line, an empty log is
-    // TL_LOG_AHEAD). Something at the path that is not a readable regular file (a symlink, a
-    // FIFO, a directory, a file over the size cap) is never read as empty: no join.
-    const log = readRegular(logPath);
-    if (log === null && !isAbsent(logPath)) return unjoined("TL_NO_TIMELINE");
-    const join = joinTimeline({
-      binding: { taskId, runId },
-      listedRuns: runs,
-      manifest: readManifest(manifestPath),
-      frameCount,
-      frameBytes: (index) => frames.read(runId, index)?.bytes ?? null,
-      log: log ?? Buffer.alloc(0),
-    });
+    const join = joinFor(runId);
     if (!join.joined) return unjoined(join.code);
     // No anchor covers a line after the last capture (§2.2; verdict #721, notes for B2). The
     // join pins such a line to the last frame, which is exactly the frame no later capture's
@@ -538,6 +568,56 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
         return;
       }
       send(res, 200, "application/json; charset=utf-8", JSON.stringify(timelineView(runId)));
+      return;
+    }
+    const clip = CLIP_ROUTE.exec(url);
+    const clipRun = clip?.[1] as string;
+    // Mock runs only: the server holds no key and opens no sealed file, so it never renders an
+    // evidence clip (§2.8). Any run that is not mock gets 404, like an unlisted one.
+    if (clip && frames !== undefined && runs.has(clipRun) && trustOf(clipRun).mock) {
+      // At most one clip render at a time; the next gets 503 (§2.8, Bounded memory). The render
+      // yields between frames, so the view keeps answering while it runs, within the §2.9
+      // budget (at most 125 source frames, at most 5 MiB of output) and the render cap.
+      if (clipBusy) {
+        send(res, 503, TEXT, "a clip is already rendering\n", { "X-Myco-Mock": "1" });
+        return;
+      }
+      clipBusy = true;
+      const deadline = Date.now() + clipRenderMs;
+      // The slot is freed in `finally`: nothing the join or a frame source throws can hold it
+      // (verdict #714 NB3). A client that goes away stops its render at the next frame (NB6).
+      const render = async (): Promise<void> => {
+        try {
+          const preview = await exportMockPreviewAsync({
+            runId: clipRun,
+            taskId: boundTask ?? "",
+            from: Number(clip[2]),
+            to: Number(clip[3]),
+            join: joinFor(clipRun),
+            frame: (index) => frames.read(clipRun, index),
+            needles,
+            guard,
+            expired: () => res.destroyed || Date.now() >= deadline,
+          });
+          if (res.destroyed) return;
+          if (!preview.ok) {
+            // Codes only: never a path, a name or a value from the inputs.
+            send(res, 422, TEXT, `${preview.code}\n`, { "X-Myco-Mock": "1" });
+            return;
+          }
+          send(res, 200, "image/gif", preview.gif, {
+            "Content-Disposition": 'attachment; filename="myco-mock-clip.gif"',
+            "X-Myco-Mock": "1",
+          });
+        } finally {
+          clipBusy = false;
+        }
+      };
+      render().catch(() => {
+        if (res.destroyed) return;
+        if (!res.headersSent) send(res, 500, TEXT, "internal error\n");
+        else res.destroy();
+      });
       return;
     }
     const match = FRAME_ROUTE.exec(url);

@@ -5,7 +5,11 @@ with what the run's gate logged. It is an operator CLI, never an agent tool, and
 Outside `src/verify-run/`, the one module that imports it is its entry script,
 `scripts/myco-verify.ts`, and no other source file (the gate, the MCP servers, the in-guest
 agent, any language) names that script or the module's directory
-(`test/verify-run/surface.test.ts`). The §3.5 surface extension is later work.
+(`test/verify-run/surface.test.ts`). The same test also reads the import graph, from each
+module's syntax tree: only the entry reaches `src/verify-run/`, at any depth; an `import()` or
+`require()` with a computed specifier fails closed (the modules with one are pinned); and no
+module or other source file names the launcher `bin/myco` or passes it, or a program named
+`myco`, together with `verify`. Not seen: a launcher path that is itself computed.
 Spec: [demo-replay-and-verify-any-agent.md](../product/demo-replay-and-verify-any-agent.md) §3
 (issue #666). This is build PR V1's mock-evidence subset.
 
@@ -20,12 +24,25 @@ as the sole argument.
 
 A failure is `uncertain`, exit 2, never 0, 1 or 3. That covers anything that throws in
 `myco verify` (a working directory deleted during the run, a stdout write that throws, a reader
-fault), and an `error` on stdout (a full disk, `/dev/full`, a reader that closed the pipe:
-EPIPE) or on stderr, even after the verdict was written. stderr then carries exactly
-`myco verify: the run could not be verified; uncertain` (nothing, if stderr itself failed),
-never the error or Node's crash dump, which name host paths. Not covered: a working directory
-deleted before the start. `npx`, `tsx` and esbuild then fail while loading, before any
-`myco verify` code runs.
+fault), and an `error` on stdout (a write the system refuses outright: `/dev/full`, a disk
+already full, a reader that closed the pipe: EPIPE) or on stderr, even after the verdict was
+written. stderr then carries exactly `myco verify: the run could not be verified; uncertain`
+(nothing, if stderr itself failed), never the error or Node's crash dump, which name host paths.
+
+A working directory deleted before the start is caught by `bin/myco` itself, before `npx`,
+`tsx` or esbuild load (each would crash with a trace naming host paths): `bin/myco verify` exits
+2 with the same fixed line. The shell may print its own `getcwd` notice first; it names no path.
+`pnpm myco-verify` and a direct `tsx scripts/myco-verify.ts` have no such pre-check: `pnpm` and
+`tsx` fail before any `myco verify` code runs. Use `bin/myco verify`.
+
+Not reported: a stdout file that the system cuts short. Under `ulimit -f`, or on a disk that
+fills part-way through the write, the system can accept only part of the output. Node's
+synchronous file stream does not check how much was written, and no `error` follows, so the run
+exits with its verdict's code and the file holds a prefix. `myco verify` cannot check this
+itself: it writes no file and does not touch descriptors (it imports nothing from `node:fs`).
+No wrong verdict can be read from such a file: the exit code is still the run's true verdict,
+a cut-off `--json` object does not parse, and the text form starts with the verdict word. Check
+the exit code, and parse the whole `--json` output.
 
 ## What it does
 
