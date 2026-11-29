@@ -335,13 +335,21 @@ unreported.
 and `test/ci-hygiene/test_ci_plan.py` (the shards' steps equal `check`'s; the `Test` step,
 run with a stub `pnpm` for each shard, adds up to exactly `pnpm test`; the report fails on
 every result but `success`). Both jobs, the shards' `Test` step and the report step have
-an exact key set, and every step is executed under the shell it declares. No required job,
+an exact key set. Every key and every `run` text of `check`, of the shards and of the
+report is pinned verbatim, so a pipe, `|| true` or a new `if:` on any of their steps fails
+the hygiene tests. Each executed step runs under the shell the runner would use: with no
+`shell:` declared that is `bash -e {0}`, which has no `pipefail` (`cmd | tee log` passes
+when `cmd` fails); only an explicit `shell: bash` adds it. Every `run` step of `check` and
+of each shard is executed once per command it calls (stub `pnpm`, `npm`, `sudo`), with only
+that command failing, and must fail every time. No required job,
 no job it needs and none of their steps may carry `continue-on-error` or a `shell`
 override, nor may a job or workflow `defaults` set a shell (the same for the `attribution
 guard` workflow): either could turn a failure green. The workflow loader refuses a
 repeated key, so a second `if:` cannot hide from these pins. That GitHub sets `success`
 only when every shard succeeded is GitHub's documented behaviour, not something these
-tests can execute; on run 46199769827 both shards failed and the report failed.
+tests can execute; on run 46199769827 both shards failed and the report failed. These
+pins run in `ci hygiene (workflows)`, which is not one of the six required checks: a PR
+that breaks one turns that job red, and a reviewer must not merge past it.
 
 **Cost.** A PR now takes two macOS runners instead of one, so it is exposed twice to a
 no-runner cancellation (below). Re-run the cancelled shard; `check (macos-latest)` re-runs
