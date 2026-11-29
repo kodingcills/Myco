@@ -667,7 +667,7 @@ describe("API and live-run gating", () => {
  */
 function manualClock() {
   let now = 0;
-  const armed: { at: number; controller: AbortController }[] = [];
+  const armed: { at: number; ms: number; controller: AbortController }[] = [];
   const fire = (upTo: number) => {
     for (const { at, controller } of armed) {
       if (at <= upTo && !controller.signal.aborted) {
@@ -679,7 +679,7 @@ function manualClock() {
     now: () => now,
     timeout: (ms) => {
       const controller = new AbortController();
-      armed.push({ at: now + ms, controller });
+      armed.push({ at: now + ms, ms, controller });
       fire(now);
       return controller.signal;
     },
@@ -687,6 +687,7 @@ function manualClock() {
   return {
     clock,
     armed,
+    now: () => now,
     /** Move to `to` and fire every signal armed for `to` or earlier. */
     advanceTo: (to: number) => {
       now = to;
@@ -1018,6 +1019,88 @@ describe("independent review reproductions", () => {
     expect(raw.cleanup.finalCount).toBe(0);
     expect(fake.computers.size).toBe(0);
   });
+
+  it("keeps a transport failure near the deadline (no signal fired) a request failure (#582)", async () => {
+    // The run deadline is nearer than the 75 s cap, so the create request's signal is armed at
+    // the deadline, but it never fires: only the deadline signal may make a deadline error.
+    const fake = fakeOrgo({ scenario: "free" });
+    const manual = manualClock();
+    let failed = false;
+    const request: typeof fetch = async (input, init) => {
+      if (!failed && init?.method === "POST" && String(input).endsWith("/api/computers")) {
+        failed = true;
+        throw new TypeError("socket hang up");
+      }
+      return fake.request(input, init);
+    };
+    const raw = await main(["run", "--dry-run", "--out", await newOut(), "--deadline-ms", "450"], {
+      fake: () => ({ ...fake, request }),
+      clock: manual.clock,
+    });
+    expect(failed).toBe(true);
+    expect(manual.armed.some(({ at }) => at === 450)).toBe(true);
+    expect(manual.armed.every(({ controller }) => !controller.signal.aborted)).toBe(true);
+    expect(raw.errors.join()).toMatch(/Orgo request failed before a response was read/);
+    expect(raw.errors.join()).not.toMatch(/bound reached/);
+    expect(raw.cleanup.finalCount).toBe(0);
+  });
+
+  it("reports the 5 s cleanup request cap as a request failure, not the cleanup bound (#582)", async () => {
+    // The 60 s cleanup bound is far away, so the signal that fires at 5 s is the cleanup
+    // per-request cap.
+    const fake = fakeOrgo({ scenario: "free" });
+    const manual = manualClock();
+    let stalled: AbortSignal | null | undefined;
+    const request: typeof fetch = async (input, init) => {
+      if (!stalled && manual.armed.length > 0 && init?.method === "DELETE") {
+        stalled = init.signal;
+        setImmediate(() => manual.advanceTo(manual.now() + 5_000));
+        return new Promise<Response>(() => {});
+      }
+      return fake.request(input, init);
+    };
+    const raw = await main(["run", "--dry-run", "--out", await newOut()], {
+      fake: () => ({ ...fake, request }),
+      clock: manual.clock,
+    });
+    expect(manual.armed.some(({ ms }) => ms === 5_000)).toBe(true);
+    expect(stalled).toMatchObject({ aborted: true });
+    expect(raw.errors.join()).toMatch(/Orgo request failed before a response was read/);
+    expect(raw.errors.join()).not.toMatch(/bound reached/);
+    expect(raw.cleanup.finalCount).toBe(0);
+    expect(fake.computers.size).toBe(0);
+  });
+
+  it.each(["on time", "early"])(
+    "reads the cleanup bound firing %s during a stalled delete as the cleanup bound (#582)",
+    async (timing) => {
+      const fake = fakeOrgo({ scenario: "free" });
+      const manual = manualClock();
+      let stalled: AbortSignal | null | undefined;
+      const request: typeof fetch = async (input, init) => {
+        if (manual.armed.length > 0 && init?.method === "DELETE") {
+          if (!stalled) {
+            stalled = init.signal;
+            const at = manual.now() + 50;
+            setImmediate(() =>
+              timing === "early" ? manual.fireEarly(at, 5) : manual.advanceTo(at),
+            );
+          }
+          return new Promise<Response>(() => {});
+        }
+        return fake.request(input, init);
+      };
+      const raw = await main(["run", "--dry-run", "--out", await newOut()], {
+        fake: () => ({ ...fake, request }),
+        cleanupDeadlineMs: 50,
+        clock: manual.clock,
+      });
+      expect(stalled).toMatchObject({ aborted: true });
+      expect(raw.errors.join()).toMatch(/60 second cleanup bound reached/);
+      expect(raw.errors.join()).not.toMatch(/before a response was read|20 minute run bound/);
+      expect(fake.computers.size).toBe(1);
+    },
+  );
 
   it("bounds cleanup independently and can retry from the journal after it times out", async () => {
     const fake = fakeOrgo({ scenario: "free" });
