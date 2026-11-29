@@ -815,6 +815,30 @@ describe("benchmark site: round-1 survivors (N4) and nits (N5)", () => {
     );
     expect(existsSync(out)).toBe(false);
   });
+
+  it("a pack whose check throws is a listed finding, and the build goes on to list the rest", () => {
+    const files = pack("m2-r1");
+    const broken = withPacks(files);
+    const reader: CommitReader = {
+      ...broken,
+      read: (path) => {
+        if (path === `${PACKS_ROOT}/m2-r1/ops.jsonl`) throw new Error("unreadable blob");
+        return broken.read(path);
+      },
+    };
+    const out = join(newDir("out"), "site");
+    let caught: unknown;
+    try {
+      buildSite({ reader, outDir: out, validateRuns: noRuns, admitted: ADMIT_FC_V1 });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(SiteRefusal);
+    expect((caught as SiteRefusal).findings).toContain(
+      `${PACKS_ROOT}/m2-r1: the pack could not be checked: unreadable blob`,
+    );
+    expect(existsSync(out)).toBe(false);
+  });
 });
 
 describe("benchmark site: rows from each scorecard row", () => {
@@ -1023,6 +1047,16 @@ describe("benchmark site CLI: the checkout is the commit (round 2, D2)", () => {
     const tasks = "benchmark/false-completion/fc-v1/tasks.jsonl";
     writeFileSync(join(dir, tasks), `${readFileSync(join(dir, tasks), "utf8")}\n`);
     expect(cliRefused(dir)).toContain(`${tasks}: modified (git status " M") in the working tree`);
+  });
+
+  it("an uncommitted edit that breaks the site's code is a listed finding: the check runs before the code loads", {
+    timeout: 60_000,
+  }, () => {
+    const dir = work();
+    edit(dir, RESULTS_TS, ADMIT_LINE, "Object.freeze({ broken");
+    expect(cliRefused(dir)).toContain(
+      `${RESULTS_TS}: modified (git status " M") in the working tree`,
+    );
   });
 
   it("--ref another commit (other allowlist, planner list, grader version) is refused; each checkout builds with its own", {
