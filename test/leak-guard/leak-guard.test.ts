@@ -100,6 +100,18 @@ describe("leak guard: the repo and every writer are clean (CI gate, fail closed)
     expect(formatFindings(findings)).toBe("");
   });
 
+  it("…and none leaks under a GitHub-hosted runner's identity either (a workstation run sees what CI sees)", () => {
+    // The detector looks for the scanning host's own home and checkout path in every spelling,
+    // so a tracked file can be clean on a workstation and dirty on a runner (a comment quoting
+    // the runner's home did exactly that). Built at runtime: no literal home path in this file.
+    const runnerPaths = ["home", "Users"].flatMap((root) => {
+      const home = ["", root, "runner"].join("/");
+      return [home, [home, "work", "Myco", "Myco"].join("/")];
+    });
+    const ci = mergeIdentity(hostIdentity(ROOT), { users: ["runner"], paths: runnerPaths });
+    expect(formatFindings(scanTracked(ROOT, ci, ALLOWLIST).findings)).toBe("");
+  });
+
   it("every outward writer, run on fixtures, writes files and a log with no leak", async () => {
     const counts = new Map<string, number>();
     const result = await runProducers(hostIdentity(ROOT), PRODUCERS, (name, p) => {

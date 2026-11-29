@@ -103,7 +103,7 @@ const PATH_SEG = String.raw`[^\s"'\`<>|\\/]+`;
 /**
  * Home roots, with NO lookbehind deny-list (R2-D1). The POSIX shape above skips a path that
  * follows a letter, digit, `.`, `-` or `/`, and each of those was a bypass (`Saving.../home/a`,
- * `../../Users/a`, `v2/Users/a`, `build-/home/runner`). So any home root followed by a
+ * `../../Users/a`, `v2/Users/a`, `build-/home/<runner>`). So any home root followed by a
  * separator and a segment, after any non-alphanumeric character or at the start, is a host
  * path, whatever precedes it and whatever the separators (`/Users\a`, drive-relative
  * `C:Users\a`). The roots are `Users`, `home`, `root`, Windows XP's `Documents and Settings`
