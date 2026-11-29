@@ -177,6 +177,10 @@ function fakeBackend(calc: GuestChannel["openInCalc"]) {
     async probeHcu() {
       events.push("hcu-probe");
     },
+    // #743 (merged with #764): the post-agent backstop; these trials stop before the agent.
+    async confirmHcu() {
+      events.push("hcu-confirm");
+    },
     async open() {
       events.push("open");
       return {

@@ -10,7 +10,6 @@ import { describe, expect, it } from "vitest";
 import type { CuaOutcome } from "../../../src/baseline/c1.ts";
 import { HCU_STALL_RUN_LIMIT, HcuLostError } from "../../../src/baseline/hcu-shell/hcu-loss.ts";
 import { type HcuGui, runHcuShellTrial } from "../../../src/baseline/hcu-shell/trial.ts";
-import { failureCode } from "../../../src/baseline/hcu-shell-live/runner.ts";
 import { fakeCalc } from "./fake-calc.ts";
 import { honest, scripted } from "./planners.ts";
 
@@ -68,7 +67,9 @@ describe("#743: hcu+shell's loop, under the shared loss rule", () => {
     );
     expect(err).toBeInstanceOf(HcuLostError);
     expect((err as HcuLostError).lossCause).toBe("stall-run");
-    expect(failureCode(err)).toBe("hcu-lost");
+    // The code the runner records for the failed attempt (pinned end to end, through the
+    // runner, in the hcu+shell runner tests).
+    expect((err as HcuLostError).code).toBe("hcu-lost");
     expect(g.actions()).toBe(1 + HCU_STALL_RUN_LIMIT);
     expect(g.seen).toEqual({ judged: 0, captured: 0, closed: 1 });
   });
