@@ -278,7 +278,12 @@ it runs inside the required `check (…)` jobs on every PR whatever the plan mod
 name changed. It reports `file:line class` only, never the matched value, and fails closed.
 Builders run the same checks locally with `pnpm leak-guard` before every push (see
 CONTRIBUTING.md, "Before you push"). `test/leak-guard/routing.test.ts` fails if a module
-writes outward dataset, episode or bundle output without `src/leak-guard/serialize.ts`.
+writes outward dataset, episode or bundle output without `src/leak-guard/serialize.ts`, the one
+outward write boundary: the episode export, track U's container and track Q's bundles and
+reports write through it, and its backstop runs the same detector over every byte first
+(`test/leak-guard/surfaces.test.ts` proves each surface refuses through it at run time). The
+writers that do not route yet are listed in `PENDING` (`test/leak-guard/routing.ts`), each with
+its follow-up issue; the list can only shrink.
 
 ## Security posture
 

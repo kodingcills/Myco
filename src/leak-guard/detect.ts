@@ -179,17 +179,32 @@ interface Compiled {
   readonly paths: readonly string[];
 }
 
+/**
+ * The account and host names this detector looks for: generic and short accounts dropped, each
+ * host cut to its first DNS label. Exported so the serialization helper's id check looks for
+ * exactly the same names (`src/leak-guard/serialize.ts`).
+ */
+export function lookedFor(identity: Identity): { users: string[]; hosts: string[] } {
+  const users = [...new Set(identity.users)].filter(
+    (u) => u.length >= 3 && !GENERIC_ACCOUNTS.has(u.toLowerCase()),
+  );
+  const hosts = [
+    ...new Set(
+      identity.hosts
+        .map((h) => h.split(".")[0] ?? "")
+        .filter((h) => h.length >= 4 && h.toLowerCase() !== "localhost"),
+    ),
+  ];
+  return { users, hosts };
+}
+
 function compile(identity: Identity): Compiled {
-  const users = [...new Set(identity.users)]
-    .filter((u) => u.length >= 3 && !GENERIC_ACCOUNTS.has(u.toLowerCase()))
-    // Case-sensitive: an account name leaks in its exact spelling (paths, prompts, logs);
-    // a case-insensitive match would flag a person's first name in prose.
-    .map((u) => wordRe(u));
-  const hosts = [...new Set(identity.hosts)]
-    .map((h) => h.split(".")[0] ?? "")
-    .filter((h) => h.length >= 4 && h.toLowerCase() !== "localhost")
-    // Host names are case-insensitive (DNS).
-    .map((h) => wordRe(h, "i"));
+  const named = lookedFor(identity);
+  // Case-sensitive: an account name leaks in its exact spelling (paths, prompts, logs);
+  // a case-insensitive match would flag a person's first name in prose.
+  const users = named.users.map((u) => wordRe(u));
+  // Host names are case-insensitive (DNS).
+  const hosts = named.hosts.map((h) => wordRe(h, "i"));
   const paths = [...new Set(identity.paths)].map(unifySeparators);
   return { users, hosts, paths };
 }

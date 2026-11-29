@@ -20,29 +20,39 @@ import {
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 
+/** The export surfaces that write through the helper today (episode, track U, track Q). */
+const ROUTED = ["src/dataset/export.ts", "src/episode/export.ts", "src/proof/safe-out.ts"];
+
 describe("routing lint: outward writers route through the shared serialization helper", () => {
-  it("every outward writer under src/ routes through the helper or is a listed TO FILE", () => {
+  it("every outward writer under src/ routes through the helper or is a listed follow-up", () => {
     const modules = analyseTree(ROOT, trackedFiles(ROOT));
     expect(modules.length).toBeGreaterThan(100);
     expect(routingProblems(modules)).toEqual([]);
-    // The writers the lint knows about today (so a silent detector change shows here).
+    // The raw writers the lint knows about today (so a silent detector change shows here):
+    // exactly the pending follow-ups.
     expect(
       modules
         .filter(isOutwardWriter)
         .map((m) => m.file)
         .sort(),
-    ).toEqual([
-      "src/dataset/export.ts",
-      "src/episode/export.ts",
-      "src/foundry/hidden-split/evidence.ts",
-      "src/pilot/runner.ts",
-    ]);
+    ).toEqual(Object.keys(PENDING).sort());
   });
 
-  it("every PENDING entry names its switch-over", () => {
+  it("the episode export, track U's container and Q bundles are outward and routed", () => {
+    const modules = new Map(analyseTree(ROOT, ROUTED).map((m) => [m.file, m]));
+    for (const file of ROUTED) {
+      const m = modules.get(file);
+      expect(m?.reasons.length ?? 0, file).toBeGreaterThan(0);
+      expect(m?.importsHelper, file).toBe(true);
+      expect(m?.rawWrites, file).toBe(0);
+      expect(file in PENDING, file).toBe(false);
+    }
+  });
+
+  it("every PENDING entry names its follow-up issue", () => {
     for (const [file, p] of Object.entries(PENDING)) {
       expect(file.startsWith("src/")).toBe(true);
-      expect(p.toFile.length).toBeGreaterThan(20);
+      expect(p.followUp).toMatch(/^#\d+: .{20,}/);
     }
   });
 });
@@ -115,18 +125,24 @@ describe("routing lint: the AST check catches every way a raw outward write can 
     expect(isOutwardWriter(m)).toBe(false);
   });
 
-  it("the helper itself is exempt; a stale PENDING entry fails; an expected one may be absent", () => {
+  it("the helper itself is exempt; a stale PENDING entry (routed, or gone) fails", () => {
     expect(isOutwardWriter(analyse(HELPER, readHelper()))).toBe(false);
     const routed = analyse("src/dataset/routed.ts", `${helperImport}\nwriteOutward("x", f, v);`);
     expect(
-      routingProblems([routed], { "src/dataset/routed.ts": { toFile: "x".repeat(30) } }),
+      routingProblems([routed], { "src/dataset/routed.ts": { followUp: "#1: x".repeat(10) } }),
     ).toEqual([{ file: "src/dataset/routed.ts", problem: "stale-pending" }]);
-    expect(routingProblems([], { "src/gone.ts": { toFile: "x".repeat(30) } })).toEqual([
+    expect(routingProblems([], { "src/gone.ts": { followUp: "#1: x".repeat(10) } })).toEqual([
       { file: "src/gone.ts", problem: "stale-pending" },
     ]);
-    expect(
-      routingProblems([], { "src/later.ts": { toFile: "x".repeat(30), expected: "#1" } }),
-    ).toEqual([]);
+  });
+
+  it("a writer under src/benchmark/release/ is outward (the release package's area)", () => {
+    const m = analyse(
+      "src/benchmark/release/new.ts",
+      'import { writeFileSync } from "node:fs";\nwriteFileSync("x", "y");',
+    );
+    expect(m.reasons).toContain("area");
+    expect(routingProblems([m], {})).toEqual([{ file: m.file, problem: "unrouted" }]);
   });
 });
 

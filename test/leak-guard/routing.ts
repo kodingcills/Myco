@@ -6,17 +6,16 @@
  * `node:fs/promises` write is still a raw write.
  *
  * A module is an outward writer when it makes a raw fs write AND any of:
- *   (a) it lives in an outward area: `src/dataset/`, `src/proof/`, `src/bundle/`, or its file
- *       name says export/bundle (`src/episode/export.ts`);
+ *   (a) it lives in an outward area: `src/dataset/`, `src/proof/`, `src/bundle/`,
+ *       `src/benchmark/release/`, or its file name says export/bundle (`src/episode/export.ts`);
  *   (b) it defines a function named `export*`, `bundle*` or `publish*` (`exportRun`);
  *   (c) it names an outward artifact file in a string literal (`bundle.json`,
  *       `records.jsonl`, `dataset*.json[l]`). `manifest.json` is not one: local run dirs,
  *       the episode store and grader runs all write one, and none of them leave the machine.
  *
- * `PENDING` lists the writers that do not route yet, each with its TO FILE switch-over; an
- * entry that no longer needs to be there (routed, or not a writer any more) fails as stale,
- * so the list only shrinks. Entries for files not yet on main (`expected`) pre-register an
- * open PR's writer so its merge does not turn main red.
+ * `PENDING` lists the writers that do not route yet, each naming the follow-up issue that moves
+ * it onto the helper. An entry that no longer needs to be there (routed, not a writer any more,
+ * or gone) fails as stale, so the list only shrinks.
  */
 import { readFileSync } from "node:fs";
 import { basename, join, posix } from "node:path";
@@ -40,7 +39,7 @@ const WRITE_APIS = new Set([
   "linkSync",
   "symlinkSync",
 ]);
-const OUTWARD_AREA = /^src\/(?:dataset|proof|bundle)\//;
+const OUTWARD_AREA = /^src\/(?:dataset|proof|bundle|benchmark\/release)\//;
 const OUTWARD_NAME = /(?:^|[-_.])(?:export|bundle)s?(?:[-_.]|$)/i;
 const OUTWARD_FN = /^(?:export|bundle|publish)(?:[A-Z_]|$)/;
 const OUTWARD_FILE = /^(?:bundle\.json|records\.jsonl|dataset[\w.-]*\.jsonl?)$/;
@@ -122,37 +121,33 @@ export const isOutwardWriter = (m: ModuleFacts) =>
 export const isRouted = (m: ModuleFacts) => m.importsHelper && m.rawWrites === 0;
 
 export interface Pending {
-  /** The TO FILE switch-over (the PR or follow-up that moves it onto the helper). */
-  readonly toFile: string;
-  /** Set when the file is not on main yet (an open PR adds it). */
-  readonly expected?: string;
+  /** The follow-up issue (`#<n>`) that moves this writer onto the helper, and what it writes. */
+  readonly followUp: string;
 }
 
 /**
  * Outward writers that do not route through the helper yet. Do not add a NEW writer here:
- * route it through `src/leak-guard/serialize.ts`. Each entry is a TO FILE on TIF-98.
+ * route it through `src/leak-guard/serialize.ts`. Each entry names its follow-up issue.
  */
 export const PENDING: Readonly<Record<string, Pending>> = {
-  "src/episode/export.ts": {
-    toFile:
-      "#556 closes the episode export (src/episode/closed.ts); once merged, port FIELD_TREATMENT to a ClosedSchema and write through writeOutward/writeOutwardBlob",
-  },
-  "src/dataset/export.ts": {
-    toFile:
-      "#559 closes track U's dataset export (src/dataset/closed.ts); once merged, write records/manifest/episodes through writeOutward",
-  },
-  "src/proof/cli.ts": {
-    toFile:
-      "#553 Q3 replayable proof bundle (src/proof/closed.ts); once merged, write bundles through writeOutward",
-    expected: "#553",
+  "src/benchmark/release/package.ts": {
+    followUp:
+      "#819: buildRelease writes the staged tree, the final tree, the .tar and its .sha256 raw (after #811, which edits the same module); assertClean scans every byte first meanwhile",
   },
   "src/pilot/runner.ts": {
-    toFile:
-      "exportRun writes arm.jsonl / faulted-attempts.jsonl / docs/*.csv raw; route through a ClosedSchema for BenchmarkArmRow",
+    followUp:
+      "#820: exportRun writes arm.jsonl, faulted-attempts.jsonl and docs/*.csv raw; needs a ClosedSchema for its rows",
+  },
+  "src/pilot/ab.ts": {
+    followUp: "#820: exportAbPack writes its pack raw; needs a ClosedSchema for its rows",
+  },
+  "src/baseline/hcu-shell-live/runner.ts": {
+    followUp:
+      "#820: exportHcuPack writes arm.jsonl and requests.jsonl raw; needs a ClosedSchema for its rows",
   },
   "src/foundry/hidden-split/evidence.ts": {
-    toFile:
-      "collectEvidence writes bundle.json / screen.json / trace.jsonl raw (Tier 2 hidden split); route through a ClosedSchema",
+    followUp:
+      "#821: collectEvidence writes bundle.json, screen.json, trace.jsonl and state/* raw (Tier 2 hidden split)",
   },
 };
 
@@ -170,13 +165,10 @@ export function routingProblems(
   for (const m of modules)
     if (isOutwardWriter(m) && !isRouted(m) && !(m.file in pending))
       out.push({ file: m.file, problem: "unrouted" });
-  for (const [file, p] of Object.entries(pending)) {
+  for (const file of Object.keys(pending)) {
     const m = byFile.get(file);
-    if (m === undefined) {
-      if (p.expected === undefined) out.push({ file, problem: "stale-pending" });
-      continue;
-    }
-    if (!isOutwardWriter(m) || isRouted(m)) out.push({ file, problem: "stale-pending" });
+    if (m === undefined || !isOutwardWriter(m) || isRouted(m))
+      out.push({ file, problem: "stale-pending" });
   }
   return out;
 }

@@ -6,13 +6,14 @@
  * A writer that cannot produce its output on the fixture is a finding (`unscannable`), not
  * a skip: the guard fails closed.
  *
- * Adding a writer: append a `Producer` to `PRODUCERS`. The Q3 replayable bundle (#553) and
- * the closed episode/dataset exports (#556, #559) register here when they land (TO FILE on
- * TIF-98); `test/leak-guard/routing.test.ts` fails if an outward writer module exists that
- * neither routes through `src/leak-guard/serialize.ts` nor is listed as pending.
+ * The writers: the episode export, track U's container, track Q's bundle and report, and the
+ * shared helper's generic closer. Adding a writer: append a `Producer` to `PRODUCERS` (the
+ * pending writers register here as their follow-ups #819, #820, #821 land);
+ * `test/leak-guard/routing.test.ts` fails if an outward writer module exists that neither
+ * routes through `src/leak-guard/serialize.ts` nor is listed as pending.
  */
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
@@ -27,8 +28,10 @@ import { EpisodeRecorder } from "../../src/episode/recorder.ts";
 import { EpisodeStore } from "../../src/episode/store.ts";
 import type { Identity } from "../../src/leak-guard/detect.ts";
 import { type Finding, scanDir, scanLog } from "../../src/leak-guard/scan.ts";
-import { id, oneOf, text, writeOutward, writeOutwardBlob } from "../../src/leak-guard/serialize.ts";
+import { blob, id, oneOf, text, writeOutward } from "../../src/leak-guard/serialize.ts";
+import { type CliIo, main as proofMain } from "../../src/proof/cli.ts";
 import { draft, HOST } from "../episode/helpers.ts";
+import { sampleRun } from "../proof/fixture.ts";
 
 export interface Produced {
   /** The directory the writer wrote (scanned whole). */
@@ -53,8 +56,22 @@ class Capture extends Writable {
 
 const sha = (s: string | Uint8Array) => createHash("sha256").update(s).digest("hex");
 
+/**
+ * A writer that exited non-zero. `log` is what it printed, for tests that assert WHY it refused;
+ * `runProducers` never prints it (an error text may carry a value).
+ */
+export class WriterFailed extends Error {
+  constructor(
+    message: string,
+    readonly log: string,
+  ) {
+    super(message);
+    this.name = "WriterFailed";
+  }
+}
+
 /** The data-capture episode export (`myco-episodes export`, src/episode/export.ts). */
-const episodeExport: Producer = {
+export const episodeExport: Producer = {
   name: "episode-export",
   async run(scratch) {
     const store = join(scratch, "store");
@@ -82,13 +99,14 @@ const episodeExport: Producer = {
       stdout,
       stderr,
     });
-    if (code !== 0) throw new Error(`episode export exited ${code}`);
+    if (code !== 0)
+      throw new WriterFailed(`episode export exited ${code}`, stdout.text + stderr.text);
     return { outDir: out, log: stdout.text + stderr.text };
   },
 };
 
 /** Track U's dataset export (src/dataset/export.ts). */
-const datasetExport: Producer = {
+export const datasetExport: Producer = {
   name: "dataset-export",
   run(scratch) {
     const doc = Buffer.from("id,qty\nEMP-0001,42\n");
@@ -161,35 +179,78 @@ const datasetExport: Producer = {
 };
 
 /**
- * The shared helper itself (src/leak-guard/serialize.ts), fed agent-style free text that
- * holds this machine's own repo path: the closed output must carry only its digest.
+ * Track Q's proof bundle and its HTML report (`myco verify export` / `report`, src/proof/cli.ts,
+ * written through src/proof/safe-out.ts). Every action summary names this file's directory (an
+ * absolute host path inside the repo): the bundle and the report must carry only its digest.
  */
-const outwardHelper: Producer = {
-  name: "outward-helper",
+export const proofBundle: Producer = {
+  name: "proof-bundle",
   run(scratch) {
-    const out = join(scratch, "bundle");
-    const format = {
-      name: "leak-guard-fixture",
-      schema: {
-        tag: "myco.leak-guard.fixture/1",
-        fields: { "$.id": id, "$.kind": oneOf("note"), "$.text": text },
-      },
-    };
-    writeOutward(join(out, "bundle.json"), format, {
-      id: "fixture-1",
-      kind: "note",
-      text: `agent typed: cd ${scratch} && ls ${import.meta.dirname}`,
+    const runDir = join(scratch, "run");
+    const evDir = join(scratch, "evidence");
+    const out = join(scratch, "out");
+    // The report may not be written inside its input (the bundle's directory): two subdirs.
+    for (const d of [runDir, evDir, out, join(out, "bundle"), join(out, "report")]) mkdirSync(d);
+    const run = sampleRun();
+    const steps = run.steps.map((s) => {
+      // This file's directory is inside the repo, a path the detector looks for.
+      if (s.kind === "action")
+        return { ...s, summary: `${s.summary} (work ${import.meta.dirname})` };
+      if (s.kind !== "evidence") return s;
+      if (typeof s.content !== "string") {
+        writeFileSync(join(evDir, `${s.evidenceId}.bin`), s.content);
+        const { content: _c, ...rest } = s;
+        return { ...rest, contentFile: `../evidence/${s.evidenceId}.bin` };
+      }
+      return s;
     });
-    const ref = writeOutwardBlob(
-      join(out, "blobs"),
-      new TextEncoder().encode("id,v\nA,1\n"),
-      "csv",
-    );
-    return { outDir: out, log: `wrote bundle.json and ${ref.file}` };
+    const runJson = join(runDir, "RUN.json");
+    writeFileSync(runJson, JSON.stringify({ ...run, steps }));
+    let log = "";
+    const io: CliIo = { out: (t) => (log += t), err: (t) => (log += t) };
+    const bundle = join(out, "bundle", "bundle.json");
+    const exported = proofMain(["export", runJson, "--out", bundle], io);
+    if (exported !== 0) throw new WriterFailed(`proof export exited ${exported}`, log);
+    const reported = proofMain(["report", bundle, "--out", join(out, "report", "report.html")], io);
+    if (reported !== 0) throw new WriterFailed(`proof report exited ${reported}`, log);
+    return { outDir: out, log };
   },
 };
 
-export const PRODUCERS: readonly Producer[] = [episodeExport, datasetExport, outwardHelper];
+/**
+ * The shared helper's generic closer (src/leak-guard/serialize.ts), fed agent-style free text
+ * that holds the scratch directory and this file's directory (absolute host paths): the closed
+ * output must carry only their digest.
+ */
+export const outwardHelper: Producer = {
+  name: "outward-helper",
+  run(scratch) {
+    const out = join(scratch, "bundle");
+    const schema = {
+      tag: "myco.leak-guard.fixture/1",
+      fields: { "$.id": id, "$.kind": oneOf("note"), "$.text": text, "$.doc": blob },
+    };
+    writeOutward(
+      out,
+      "bundle.json",
+      {
+        id: "fixture-1",
+        kind: "note",
+        text: `agent typed: cd ${scratch} && ls ${import.meta.dirname}`,
+        doc: new TextEncoder().encode(`id,v\nA,${import.meta.dirname}\n`),
+      },
+      schema,
+    );
+    return { outDir: out, log: "wrote bundle.json" };
+  },
+};
+
+export const PRODUCERS: readonly Producer[] = [
+  episodeExport,
+  datasetExport,
+  proofBundle,
+  outwardHelper,
+];
 
 export interface ProducerScan {
   readonly findings: Finding[];

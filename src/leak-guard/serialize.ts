@@ -1,53 +1,239 @@
 /**
- * The ONE allowlist-only serialization helper for outward-bound output (TIF-98, part 2).
- * Every module that writes a dataset, an episode export or a bundle that leaves the machine
- * serializes through here; `test/leak-guard/routing.test.ts` fails a module that does not.
+ * THE outward serialization helper (TIF-98, part 2). Two halves in one module.
  *
- * It generalises the closed-schema pattern #553 (Q3 proof bundles), #556 (episode export)
- * and #559 (dataset export) each built for one format, with the same vocabulary, so their
- * tables port over unchanged:
+ * 1. THE WRITE BOUNDARY, used by every export surface. Every byte that leaves the machine as an
+ *    episode export, a dataset container or a proof bundle is written by one of three functions:
+ *      - `writeOutwardFiles`: files into a directory, every file created exclusively (`wx`);
+ *      - `writeOutwardTree`: files into a sibling staging directory, then renamed into place;
+ *      - `replaceOutwardFile`: one file, through an exclusive temporary file and a rename.
+ *    Each one first runs THE BACKSTOP over every file's relative name and every byte: the shared
+ *    detector (`src/leak-guard/detect.ts`: host username, home paths in every spelling, host
+ *    names, key-shaped strings, in every decoded form). One finding refuses the whole write, and
+ *    nothing is written. The refusal names the file and the class, never the value.
+ *    `test/leak-guard/routing.test.ts` fails an outward writer module that writes any other way.
  *
- *  - Every string the output can hold sits at a JSON path listed in the schema (`[]` for any
- *    array index, `*` for any object key), with a treatment. A string at an unlisted path
- *    REFUSES the write (a new field is a reviewed change), naming the path, never the value.
- *  - `closed(grammar)` / `oneOf(...)`: written as is when it matches; anything else refuses.
- *  - `id`: written as is when it matches `CLOSED_ID`, else `h-<digest>` (equality survives).
- *  - `token`: as is when it matches `CLOSED_TOKEN`, else `h-<first 60 hex of the digest>`.
- *  - `text` (any free-text or path-capable value): ALWAYS `h-<digest>`, whatever it looks
- *    like. Never pattern-redacted: patterns keep missing path forms (#553's probe corpus).
- *  - `textRef`: `{ sha256, length }` of the raw value (#553's TextRef), for text whose length
- *    is evidence.
- *  - `placeholder(value)`: always the fixed placeholder (a field whose content must not even
- *    be confirmable by guessing).
- *  - `blob`: a byte array becomes `{ sha256, bytes }`; blob CONTENT is never inlined.
- *  - Numbers, booleans and null carry no text and pass through. Object keys under a `*`
- *    segment must be `CLOSED_ID`s (or the write refuses).
+ *    The surfaces that write through it: the episode export (`src/episode/export.ts`), track U's
+ *    container (`src/dataset/export.ts`) and track Q's bundles and reports (`src/proof/safe-out.ts`).
+ *    Each surface keeps its own reviewed allowlist closer (`src/episode/closed.ts`,
+ *    `src/dataset/closed.ts`, `src/proof/closed.ts`) and hands the closed bytes here. The backstop
+ *    is added defence: it never replaces a surface's own checks.
  *
- * Digests are sha256 of `<schema tag> NUL <raw>`, unsalted, exactly as #556's
- * `exportDigest`: a digest does not reveal its input, but someone who guesses the exact
- * input can confirm the guess (the price of checkable equality, as #553 states).
- *
- * BACKSTOP: the closed output is then scanned with the shared detector
- * (`src/leak-guard/detect.ts`); any finding refuses the write (fail closed). It is a
- * backstop: the schema, not the scan, keeps a path out.
+ * 2. THE GENERIC ALLOWLIST CLOSER, for a new surface (such as the evidence-clip sidecar, B6 of
+ *    `docs/product/demo-replay-and-verify-any-agent.md`). `closeValue(value, schema, options)`:
+ *      - every string the output can hold sits at a JSON path listed in the schema (`[]` for any
+ *        array index, `*` for any object key), with a treatment. A string at an unlisted path
+ *        REFUSES (a new field is a reviewed change), naming the path, never the value;
+ *      - `closed(grammar)` / `oneOf(...)`: written as is when it matches, else refused;
+ *      - `id`: written as is only when it is a closed id (`CLOSED_ID`) that is not a hash
+ *        look-alike (`malformedHash`, #612 D2), holds no configured identity string (the shared
+ *        rule, `heldEntries`) and has no detector finding; anything else is hashed. `id` is for
+ *        identifiers the HARNESS chose (run, trial, clip ids). An agent-produced value that is
+ *        not free text goes out verbatim only from a closed vocabulary (`oneOf`, lead ruling F1,
+ *        22:18Z): a foreign account in an id-shaped value (`Users.jsmith.Documents`) is
+ *        invisible to any identity check, because it is not this machine's;
+ *      - `text` (any free-text or path-capable value): ALWAYS hashed, whatever it looks like.
+ *        Never pattern-redacted: patterns keep missing path forms (#553's probe corpus);
+ *      - `textRef`: `{ sha256, length }` of the raw value (#553's TextRef);
+ *      - `placeholder(value)`: always the fixed placeholder;
+ *      - `blob`: a byte array becomes `{ sha256, bytes }`. Blob content is never carried
+ *        (digest-only, lead ruling 2026-11-26 21:52Z);
+ *      - numbers, booleans and null pass through; a non-finite number refuses. Object keys under
+ *        a `*` segment must be closed ids holding no identity, else the write refuses.
+ *    THE hashed form is the one every surface uses (lead ruling 23:06Z): `h-` plus the first 60
+ *    hex of sha256(`<tag>` NUL value). PROVENANCE (#579): an input already in that form is kept
+ *    only when the caller's `HashLedger` recorded it at that field's exact scope
+ *    (`ownerScope(owner, path)`); any other value in that form is re-hashed. The form, the
+ *    ledger and the identity rule come from `src/export-guard/`: this module defines none of its
+ *    own. `serializeOutward` closes and encodes (canonical JSON), then runs the backstop;
+ *    `writeOutward` writes the result through the write boundary.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { classesIn, hostIdentity, type Identity, type LeakClass } from "./detect.ts";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, parse } from "node:path";
+import { malformedHash } from "../export-guard/hash-like.ts";
+import { heldEntries, type IdentityPair } from "../export-guard/identity-words.ts";
+import {
+  type HashLedger,
+  isHashedForm,
+  keepOrHash,
+  NO_LEDGER,
+  ownerScope,
+} from "../export-guard/provenance.ts";
+import { classesIn, hostIdentity, type Identity, type LeakClass, lookedFor } from "./detect.ts";
 
-/** A closed id (#553, #556): starts alphanumeric, then letters, digits, `.`, `_`, `-`; ≤128. */
+export type RefusalCode =
+  | "UNLISTED_FIELD"
+  | "GRAMMAR"
+  | "BAD_KEY"
+  | "NOT_A_BLOB"
+  | "BAD_PATH"
+  | "BACKSTOP";
+
+/** Refused output: names the path (a JSON path template or a file) and the reason, never a value. */
+export class OutwardRefused extends Error {
+  constructor(
+    readonly code: RefusalCode,
+    readonly path: string,
+    readonly leakClass?: LeakClass,
+  ) {
+    super(`outward write refused: ${code} at ${path}${leakClass ? ` (${leakClass})` : ""}`);
+    this.name = "OutwardRefused";
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. The write boundary and its backstop.
+// ---------------------------------------------------------------------------------------------
+
+/** One outward file: a relative path (`/`-separated) and its bytes. */
+export interface OutwardFile {
+  readonly path: string;
+  readonly bytes: string | Uint8Array;
+}
+
+export interface BackstopOptions {
+  /** The identity the backstop looks for. Default: this machine's (`os`, never the environment). */
+  readonly identity?: Identity;
+}
+
+const UTF8 = new TextDecoder("utf-8", { fatal: true });
+
+/** The bytes as text: UTF-8, or latin1 (one char per byte) so ASCII inside a binary is still seen. */
+function asText(bytes: string | Uint8Array): string {
+  if (typeof bytes === "string") return bytes;
+  try {
+    return UTF8.decode(bytes);
+  } catch {
+    return Buffer.from(bytes).toString("latin1");
+  }
+}
+
+/**
+ * A path a directory writer joins under its directory: relative, `/`-separated, every segment
+ * non-empty and neither `.` nor `..`, no backslash and no NUL. Anything else refuses.
+ */
+function checkRelative(files: readonly OutwardFile[]): void {
+  for (const f of files) {
+    const segments = f.path.split("/");
+    if (
+      isAbsolute(f.path) ||
+      /[\\\0]/.test(f.path) ||
+      segments.some((s) => s === "" || s === "." || s === "..")
+    )
+      throw new OutwardRefused("BAD_PATH", "<file name withheld>");
+  }
+}
+
+/**
+ * THE BACKSTOP: every file's name and bytes through the shared detector. The first finding
+ * refuses (fail closed). A file whose name leaks is reported as `<file name withheld>`.
+ */
+export function assertOutwardClean(
+  files: readonly OutwardFile[],
+  options: BackstopOptions = {},
+): void {
+  const identity = options.identity ?? hostIdentity(process.cwd());
+  for (const f of files) {
+    const named = classesIn(f.path, { identity })[0];
+    if (named !== undefined) throw new OutwardRefused("BACKSTOP", "<file name withheld>", named);
+    const found = classesIn(asText(f.bytes), { identity })[0];
+    if (found !== undefined) throw new OutwardRefused("BACKSTOP", f.path, found);
+  }
+}
+
+/**
+ * Backstop every file, then write each one into `dir` with an exclusive create (`wx`: an
+ * existing file is never overwritten). Nothing is written when any file refuses.
+ */
+export function writeOutwardFiles(
+  dir: string,
+  files: readonly OutwardFile[],
+  options: BackstopOptions = {},
+): void {
+  checkRelative(files);
+  assertOutwardClean(files, options);
+  for (const f of files) {
+    const target = join(dir, f.path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, f.bytes, { flag: "wx" });
+  }
+}
+
+export interface TreeOptions extends BackstopOptions {
+  /** The error to throw when `outDir` already exists (a surface's own refusal). */
+  readonly onExists?: () => Error;
+  /** Relative directories the tree always holds, even empty (`episodes`). */
+  readonly directories?: readonly string[];
+}
+
+/**
+ * Backstop every file, write them all into a sibling staging directory, then rename it onto
+ * `outDir`, so a failed write leaves no partial output. `outDir` must not exist.
+ */
+export function writeOutwardTree(
+  outDir: string,
+  files: readonly OutwardFile[],
+  options: TreeOptions = {},
+): void {
+  const directories = options.directories ?? [];
+  checkRelative([...files, ...directories.map((path) => ({ path, bytes: "" }))]);
+  assertOutwardClean(files, options);
+  const staging = mkdtempSync(join(dirname(outDir), `.${basename(outDir)}.tmp-`));
+  try {
+    for (const d of directories) mkdirSync(join(staging, d), { recursive: true });
+    for (const f of files) {
+      const target = join(staging, f.path);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, f.bytes, { flag: "wx" });
+    }
+    if (existsSync(outDir))
+      throw options.onExists?.() ?? new OutwardRefused("BAD_PATH", "<out dir exists>");
+    renameSync(staging, outDir);
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+/**
+ * Backstop `text`, then write it to `target` through a temporary file in the same directory
+ * (`.<name>.<pid>.tmp`, created exclusively) and a rename onto `target`, so the bytes never go
+ * through an existing file or link. Only a temporary file this call created is removed. The
+ * caller resolves `target` (see `src/proof/safe-out.ts`). The target's name is the operator's
+ * own choice (`--out`), not part of the artifact, so only the bytes are scanned.
+ */
+export function replaceOutwardFile(
+  target: string,
+  text: string | Uint8Array,
+  options: BackstopOptions = {},
+): void {
+  assertOutwardClean([{ path: "<out>", bytes: text }], options);
+  const temp = join(dirname(target), `.${parse(target).base}.${process.pid}.tmp`);
+  let created = false;
+  try {
+    writeFileSync(temp, text, { flag: "wx" });
+    created = true;
+    renameSync(temp, target);
+    created = false;
+  } finally {
+    if (created) rmSync(temp, { force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. The generic allowlist closer.
+// ---------------------------------------------------------------------------------------------
+
+/** A closed id (#553): starts alphanumeric, then letters, digits, `.`, `_`, `-`; at most 128. */
 export const CLOSED_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-/** A short closed token (#556): no space, no separator; at most 64. */
-export const CLOSED_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 export const HEX64 = /^[0-9a-f]{64}$/;
-const HASHED = /^h-[0-9a-f]{64}$/;
+/** Configured identity strings are matched from this many folded characters (as track U). */
+export const IDENTITY_WHOLE_MIN = 3;
 
 export type Treatment =
   | { readonly kind: "text" }
   | { readonly kind: "textRef" }
   | { readonly kind: "id" }
-  | { readonly kind: "token" }
   | { readonly kind: "closed"; readonly grammar: RegExp }
   | { readonly kind: "placeholder"; readonly value: string }
   | { readonly kind: "blob" };
@@ -55,7 +241,6 @@ export type Treatment =
 export const text: Treatment = { kind: "text" };
 export const textRef: Treatment = { kind: "textRef" };
 export const id: Treatment = { kind: "id" };
-export const token: Treatment = { kind: "token" };
 export const blob: Treatment = { kind: "blob" };
 export const closed = (grammar: RegExp): Treatment => ({ kind: "closed", grammar });
 export const oneOf = (...values: readonly string[]): Treatment =>
@@ -69,59 +254,42 @@ export const placeholder = (value: string): Treatment => {
 };
 
 export interface ClosedSchema {
-  /** Domain tag for digests, versioned (`myco.episode.export-text/1`): a change is reviewed. */
+  /** Domain tag for digests, versioned (`myco.clip/1/text`): a change is reviewed. */
   readonly tag: string;
   /** Every string (or blob) path the output can hold, and its treatment. */
   readonly fields: Readonly<Record<string, Treatment>>;
 }
 
-/**
- * What #553, #556 and #559 integrate through once they land (TO FILE on TIF-98): each
- * format names its schema here, and its writer calls `writeOutward` / `serializeOutward`
- * instead of `writeFileSync(JSON.stringify(...))`.
- */
-export interface OutwardFormat<T> {
-  readonly name: string;
-  readonly schema: ClosedSchema;
-  /** Format-specific fix-ups after closing (e.g. recompute a content id over closed data). */
-  readonly finish?: (closedValue: unknown) => T;
+export interface CloseOptions extends BackstopOptions {
+  /** Harness-produced hashed values (#579). Default: none, so every `h-<60 hex>` is re-hashed. */
+  readonly ledger?: HashLedger;
+  /** The owning artifact a scope binds to (an episode id, a run id, a clip id). Default `""`. */
+  readonly owner?: string;
+  /** Configured identity strings (a full name, a guest account) an id must not hold. */
+  readonly identityStrings?: readonly string[];
 }
 
-export type RefusalCode = "UNLISTED_FIELD" | "GRAMMAR" | "BAD_KEY" | "NOT_A_BLOB" | "BACKSTOP";
-
-/** Refused input: names the path (template) and the reason, never the value. */
-export class OutwardRefused extends Error {
-  constructor(
-    readonly code: RefusalCode,
-    readonly path: string,
-    readonly leakClass?: LeakClass,
-  ) {
-    super(`outward write refused: ${code} at ${path}${leakClass ? ` (${leakClass})` : ""}`);
-    this.name = "OutwardRefused";
-  }
-}
-
+/** sha256(`<tag>` NUL raw), full hex (a `textRef`, a blob). */
 export function outwardDigest(tag: string, raw: string | Uint8Array): string {
-  const h = createHash("sha256").update(`${tag}\u0000`, "utf8");
-  return h.update(raw).digest("hex");
+  return createHash("sha256").update(`${tag}\u0000`, "utf8").update(raw).digest("hex");
 }
+
+/** THE hashed form: `h-` plus the first 60 hex of `outwardDigest`. */
+export const hashedValue = (tag: string, raw: string): string =>
+  `h-${outwardDigest(tag, raw).slice(0, 60)}`;
 
 /** `$.items[3].k` -> `$.items[].k`. */
 export const templateOf = (path: string) => path.replace(/\[\d+\]/g, "[]");
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 function lookup(schema: ClosedSchema, path: string): Treatment | undefined {
   const t = templateOf(path);
   const exact = schema.fields[t];
   if (exact !== undefined) return exact;
-  // `*` matches one object-key segment.
   for (const [pattern, treatment] of Object.entries(schema.fields)) {
     if (!pattern.includes("*")) continue;
-    const re = new RegExp(
-      `^${pattern
-        .split("*")
-        .map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-        .join("[^.[\\]]+")}$`,
-    );
+    const re = new RegExp(`^${pattern.split("*").map(escapeRe).join("[^.[\\]]+")}$`);
     if (re.test(t)) return treatment;
   }
   return undefined;
@@ -134,21 +302,40 @@ function hasWildcardFor(schema: ClosedSchema, path: string): boolean {
   );
 }
 
-function treatString(schema: ClosedSchema, path: string, value: string): unknown {
+interface Guard {
+  readonly identity: Identity;
+  readonly entries: readonly IdentityPair[];
+}
+
+/** An id may go out as written: a closed id, no hash look-alike, no identity, no detector finding. */
+function verbatimId(value: string, guard: Guard): boolean {
+  return (
+    CLOSED_ID.test(value) &&
+    !malformedHash(value) &&
+    heldEntries(value, guard.entries, IDENTITY_WHOLE_MIN).length === 0 &&
+    classesIn(value, { identity: guard.identity }).length === 0
+  );
+}
+
+function treatString(
+  schema: ClosedSchema,
+  path: string,
+  value: string,
+  guard: Guard,
+  ledger: HashLedger,
+  owner: string,
+): unknown {
   const t = lookup(schema, path);
   if (t === undefined) throw new OutwardRefused("UNLISTED_FIELD", templateOf(path));
+  const hash = (raw: string) => hashedValue(schema.tag, raw);
   switch (t.kind) {
     case "text":
-      // Idempotent: an already-hashed value carries nothing (re-export is byte-identical).
-      return HASHED.test(value) ? value : `h-${outwardDigest(schema.tag, value)}`;
+      return keepOrHash(value, ownerScope(owner, path), ledger, hash);
+    case "id":
+      if (isHashedForm(value)) return keepOrHash(value, ownerScope(owner, path), ledger, hash);
+      return verbatimId(value, guard) ? value : hash(value);
     case "textRef":
       return { sha256: outwardDigest(schema.tag, value), length: value.length };
-    case "id":
-      return CLOSED_ID.test(value) ? value : `h-${outwardDigest(schema.tag, value)}`;
-    case "token":
-      return CLOSED_TOKEN.test(value)
-        ? value
-        : `h-${outwardDigest(schema.tag, value).slice(0, 60)}`;
     case "closed":
       if (!t.grammar.test(value)) throw new OutwardRefused("GRAMMAR", templateOf(path));
       return value;
@@ -160,9 +347,23 @@ function treatString(schema: ClosedSchema, path: string, value: string): unknown
 }
 
 /** The closed form of `value` under `schema` (throws `OutwardRefused`). */
-export function closeValue(value: unknown, schema: ClosedSchema): unknown {
+export function closeValue(
+  value: unknown,
+  schema: ClosedSchema,
+  options: CloseOptions = {},
+): unknown {
+  const identity = options.identity ?? hostIdentity(process.cwd());
+  const named = lookedFor(identity);
+  const entries: IdentityPair[] = [
+    ...named.users.map((u) => ["username", u] as const),
+    ...named.hosts.map((h) => ["hostname", h] as const),
+    ...(options.identityStrings ?? []).map((s) => ["identity", s] as const),
+  ];
+  const guard: Guard = { identity, entries };
+  const ledger = options.ledger ?? NO_LEDGER;
+  const owner = options.owner ?? "";
   const walk = (node: unknown, path: string): unknown => {
-    if (typeof node === "string") return treatString(schema, path, node);
+    if (typeof node === "string") return treatString(schema, path, node, guard, ledger, owner);
     if (node instanceof Uint8Array) {
       const t = lookup(schema, path);
       if (t === undefined) throw new OutwardRefused("UNLISTED_FIELD", templateOf(path));
@@ -174,9 +375,9 @@ export function closeValue(value: unknown, schema: ClosedSchema): unknown {
       const wild = hasWildcardFor(schema, path);
       return Object.fromEntries(
         Object.entries(node).map(([k, v]) => {
-          // A key is outward text too: under `*` it must be a closed id; elsewhere the
-          // path itself must be listed (an unlisted key refuses at its leaves).
-          if (wild && !CLOSED_ID.test(k))
+          // A key is outward text too: under `*` it must be a closed id holding no identity;
+          // elsewhere the path itself must be listed (an unlisted key refuses at its leaves).
+          if (wild && !verbatimId(k, guard))
             throw new OutwardRefused("BAD_KEY", `${templateOf(path)}.*`);
           return [k, walk(v, `${path}.${k}`)];
         }),
@@ -204,68 +405,26 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(norm(value));
 }
 
-export interface OutwardOptions {
-  /** Identity for the backstop scan. Default: this machine (`os`, never the environment). */
-  readonly identity?: Identity;
-}
-
-function backstop(textOut: string, identity: Identity): void {
-  const found = classesIn(textOut, { identity });
-  if (found.length > 0) throw new OutwardRefused("BACKSTOP", "$", found[0]);
-}
-
-/** Closes, finishes and serializes one value (canonical JSON + newline), backstop-scanned. */
-export function serializeOutward<T>(
-  format: OutwardFormat<T>,
+/** Closes `value`, encodes it as canonical JSON plus a newline, and runs the backstop. */
+export function serializeOutward(
   value: unknown,
-  options: OutwardOptions = {},
+  schema: ClosedSchema,
+  options: CloseOptions = {},
 ): string {
-  const closedValue = closeValue(value, format.schema);
-  const finished = format.finish === undefined ? closedValue : format.finish(closedValue);
-  const out = `${canonicalJson(finished)}\n`;
-  backstop(out, options.identity ?? hostIdentity(process.cwd()));
+  const out = `${canonicalJson(closeValue(value, schema, options))}\n`;
+  assertOutwardClean([{ path: "value.json", bytes: out }], options);
   return out;
 }
 
-/** JSON Lines: one closed value per line. */
-export function serializeOutwardLines<T>(
-  format: OutwardFormat<T>,
-  values: readonly unknown[],
-  options: OutwardOptions = {},
-): string {
-  return values.map((v) => serializeOutward(format, v, options)).join("");
-}
-
-/**
- * The single sanctioned write for outward JSON: closes, serializes, backstop-scans, then
- * writes with `wx` (never overwrites). Nothing is written when anything refuses.
- */
-export function writeOutward<T>(
-  file: string,
-  format: OutwardFormat<T>,
-  value: unknown,
-  options: OutwardOptions = {},
-): void {
-  const out = serializeOutward(format, value, options);
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, out, { flag: "wx" });
-}
-
-/**
- * The single sanctioned write for an outward blob: stored content-addressed
- * (`<dir>/<sha256>.<ext>`), its bytes backstop-scanned as text first (a CSV or JSON blob
- * can carry a path). Returns the digest reference, which is all the JSON may hold.
- */
-export function writeOutwardBlob(
+/** `serializeOutward`, then `writeOutwardFiles` (exclusive create) of one file into `dir`. */
+export function writeOutward(
   dir: string,
-  bytes: Uint8Array,
-  ext: "png" | "csv" | "json" | "xlsx" | "bin",
-  options: OutwardOptions = {},
-): { sha256: string; bytes: number; file: string } {
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-  backstop(Buffer.from(bytes).toString("latin1"), options.identity ?? hostIdentity(process.cwd()));
-  const file = `${sha256}.${ext}`;
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, file), bytes, { flag: "wx" });
-  return { sha256, bytes: bytes.length, file };
+  path: string,
+  value: unknown,
+  schema: ClosedSchema,
+  options: CloseOptions = {},
+): string {
+  const out = serializeOutward(value, schema, options);
+  writeOutwardFiles(dir, [{ path, bytes: out }], options);
+  return out;
 }

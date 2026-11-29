@@ -19,7 +19,7 @@
  * hashed, and a closed field holding anything else refuses the export. `validateDataset` refuses a
  * dataset with any string outside its field's closed grammar. The cleanliness scan is a backstop.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   EPISODE_DATASET_SCHEMA,
@@ -28,6 +28,7 @@ import {
   episodeDatasetManifestSchema,
 } from "../../schemas/episode.ts";
 import { validateSchema } from "../../schemas/validate.ts";
+import { type OutwardFile, OutwardRefused, writeOutwardFiles } from "../leak-guard/serialize.ts";
 import { currentHost, type HostFacts } from "./clean.ts";
 import {
   ARM_GRAMMAR,
@@ -255,18 +256,28 @@ export function exportDataset(options: {
 
   if (existsSync(options.out) && readdirSync(options.out).length > 0)
     throw new Error("export refused: the output directory is not empty");
-  mkdirSync(join(options.out, "episodes"), { recursive: true });
+  const outward: OutwardFile[] = [];
   const files: { path: string; sha256: string; bytes: number }[] = [];
   for (const ep of selected) {
     const bytes = Buffer.from(`${canonicalJson(ep)}\n`);
     const path = `episodes/${ep.episodeId}.json`;
-    writeFileSync(join(options.out, path), bytes);
+    outward.push({ path, bytes });
     files.push({ path, sha256: sha256Hex(bytes), bytes: bytes.length });
   }
   files.sort((a, b) => (a.path < b.path ? -1 : 1));
   // `counts.blobs` counts blobs CARRIED: always 0 (digest-only).
   const manifest = manifestFor(selected, files, 0, options.simulated, filter);
-  writeFileSync(join(options.out, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+  outward.push({ path: "manifest.json", bytes: `${JSON.stringify(manifest, null, 2)}\n` });
+  // Every byte leaves through the shared outward helper (TIF-98): its backstop scans every file
+  // first, and nothing is written when anything refuses.
+  try {
+    writeOutwardFiles(options.out, outward);
+  } catch (e) {
+    if (e instanceof OutwardRefused) throw new Error(`export refused: ${e.message}`);
+    throw e;
+  }
+  // A dataset of zero episodes still has its (empty) `episodes/` directory.
+  mkdirSync(join(options.out, "episodes"), { recursive: true });
   return manifest;
 }
 

@@ -33,8 +33,9 @@
  *
  * Refusals are `ProofExportError("PROOF_OUT")` with a structural message: never a path.
  */
-import { lstatSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { OutwardRefused, replaceOutwardFile } from "../leak-guard/serialize.ts";
 import { ProofExportError } from "./bundle.ts";
 
 const fail = (code: string, message: string): never => {
@@ -217,17 +218,16 @@ export function assertOutOutside(out: string, roots: readonly string[]): void {
  */
 export function replaceFile(out: string, text: string, code = "PROOF_OUT"): void {
   const target = resolveOut(out, code);
-  const temp = join(dirname(target), `.${parse(target).base}.${process.pid}.tmp`);
-  // Only an entry this call created is removed: a file or symlink already at the temporary name
-  // (which made the exclusive create fail) is left alone (round 1, N2).
-  let created = false;
+  // The temporary file, the rename and the cleanup are the shared outward helper's (TIF-98):
+  // `.<name>.<pid>.tmp` beside the target, created exclusively; only an entry this call created
+  // is removed, so a file or symlink already at the temporary name is left alone (round 1, N2).
+  // Its backstop scans every byte first; a finding refuses and nothing is written.
   try {
-    writeFileSync(temp, text, { flag: "wx" });
-    created = true;
-    renameSync(temp, target);
-    created = false;
-  } finally {
-    if (created) rmSync(temp, { force: true });
+    replaceOutwardFile(target, text);
+  } catch (e) {
+    if (e instanceof OutwardRefused && e.code === "BACKSTOP")
+      fail(code, `the output carries a ${e.leakClass} (outward backstop)`);
+    throw e;
   }
 }
 
