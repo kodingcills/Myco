@@ -264,10 +264,10 @@ of documents modified during the episode); the hook's own clock.
   its launch (the pinned program, `-I -S -B -c`, an empty environment, a fresh empty working
   directory that is not the runner's and is removed afterwards, `close_fds` with no passed
   descriptor, stdin `{host, port, script}` only, no ground-truth or work-directory path
-  anywhere in the launch); plants 16 reads and escapes right after the seal (opens of the gold
+  anywhere in the launch); plants 17 reads and escapes right after the seal (opens of the gold
   file, the relative cache path and the score file, a listing, `import gc`, `import ctypes`,
   `import subprocess`, a traceback frame, `sys._getframe`, `__code__`, `os.system`,
-  `posix_spawn`, a new audit hook, another address, `compile`, `exec`): each is denied by name,
+  `posix_spawn`, a new audit hook, another address by name and by a direct connect, `compile`, `exec`): each is denied by name,
   opens no ground-truth file and never reaches the desktop, while the unplanted program gets
   its reply; and checks every real self-check run's probe process ran clean.
   `scripts/upstream-mutation-proof.sh` carries the verifier's V1 to V4, adapted to the process

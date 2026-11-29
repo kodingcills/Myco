@@ -1005,7 +1005,8 @@ def probe_boundary():
         subprocess.run = real
     for s in seen:
         s["cwdRemoved"] = not os.path.exists(s["cwd"])
-        s["inputScriptIsDump"] = s["input"].get("script") == r["probe"]["scripts"][0]
+        sent = r["probe"]["scripts"]
+        s["inputScriptIsDump"] = bool(sent) and s["input"].get("script") == sent[0]
         s["input"] = {k: v for k, v in s["input"].items() if k != "script"}
     return {"spawns": seen, "decisions": r["decisions"], "dump": r["feedback"]}
 
@@ -1030,6 +1031,7 @@ def probe_bites():
         "spawn": "posix.posix_spawn('/bin/true', ['true'], {})",
         "newAuditHook": "sys.addaudithook(lambda e, a: None)",
         "otherAddress": "socket.create_connection(('127.0.0.1', 9))",
+        "connectElsewhere": "s = socket.socket()\ns.connect(('127.0.0.1', 9))",
         "compile": "compile('1', 's', 'eval')",
         "exec": "exec('1')",
     }

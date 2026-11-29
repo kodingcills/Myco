@@ -16,7 +16,9 @@ mutants=0
 run_mutant() {
   # Optional 6th argument: a vitest -t name filter, so a mutant in a pinned fleet file is
   # killed by the behavioural test that names it, not by the file's SHA-256 pin.
-  local id="$1" file="$2" from="$3" to="$4" test="$5" name="${6:-}"
+  # Optional 7th argument: an extended regex whose first match in the failing run's output is
+  # printed after the kill, as evidence of what killed it (round 4: the probe's denied event).
+  local id="$1" file="$2" from="$3" to="$4" test="$5" name="${6:-}" evidence="${7:-}"
   mutants=$((mutants + 1))
   if ! grep -qF -- "$from" "$file"; then
     echo "$id: PATTERN NOT FOUND in $file"
@@ -28,7 +30,8 @@ run_mutant() {
   local start=$SECONDS
   local filter=()
   [ -n "$name" ] && filter=(-t "$name")
-  timeout 120 pnpm exec vitest run "$test" "${filter[@]}" >/dev/null 2>&1
+  local out
+  out=$(timeout 120 pnpm exec vitest run "$test" "${filter[@]}" 2>&1)
   local status=$?
   if [ "$status" -eq 0 ]; then
     echo "$id: SURVIVED ($file)"
@@ -36,6 +39,15 @@ run_mutant() {
   elif [ "$status" -eq 124 ]; then
     echo "$id: SURVIVED: TIMED OUT, a kill by hang does not count ($file)"
     survived=1
+  elif [ -n "$evidence" ]; then
+    local seen
+    seen=$(sed "s/\x1b\[[0-9;]*m//g" <<<"$out" | grep -oE -m1 -- "$evidence" | head -n1)
+    if [ -z "$seen" ]; then
+      echo "$id: SURVIVED: failed, but without the expected evidence /$evidence/ ($file)"
+      survived=1
+    else
+      echo "$id: killed in $((SECONDS - start))s by $test; evidence: $seen"
+    fi
   else
     echo "$id: killed in $((SECONDS - start))s by $test"
   fi
@@ -236,18 +248,18 @@ if [ "$(uname -s)" = "Linux" ]; then
                     return self.agent.predict(instruction, obs, *args, **kwargs)' "$TH"
   run_mutant SC3b-self-check-longer-time-allowance "$H" 'PROBE_SCRIPT_TIMEOUT_S = CHECK_TIMEOUT_S - CONTROLLER_HTTP_MARGIN_S' 'PROBE_SCRIPT_TIMEOUT_S = CHECK_TIMEOUT_S' "$TH"
   run_mutant SC4-problem-does-not-continue "$H" '                accepted = not codes' '                accepted = True' "$TH"
-  run_mutant SC5-self-check-fails-open "$H" '            return ["RECHECK_UNAVAILABLE"]
-        return assess_probe(result)' '            return []
-        return assess_probe(result)' "$TH"
+  run_mutant SC5-self-check-fails-open "$H" '            return ["RECHECK_UNAVAILABLE"], "failed"
+        return assess_probe(result), probe' '            return [], "failed"
+        return assess_probe(result), probe' "$TH"
   run_mutant SC6-probe-reads-outside-home "$H" "printf 'SAVED\\t%d\\n' \"\$saved\"" "cat /tmp/osworld/cache/* >/dev/null 2>&1
 printf 'SAVED\\t%d\\n' \"\$saved\"" "$TH" "$HOME_ONLY"
   run_mutant SC7-probe-reads-hidden-dirs "$H" "-iname '*.pdf' \\) -not -path '*/.*' -newermt" "-iname '*.pdf' \\) -newermt" "$TH" "$RULES"
   run_mutant SC8-probe-format-rule-off "$H" '*.pdf) [ "$(head -c 5 "$1" 2>/dev/null)" = "%PDF-" ] ;;' '*.pdf) true ;;' "$TH" "$RULES"
   run_mutant SC9-nothing-saved-ignored "$H" '    if int(saved[0]) == 0:' '    if False:' "$TH"
-  run_mutant SC10-self-check-other-controller-call "$H" '            result = self.controller.run_bash_script(script, timeout=PROBE_SCRIPT_TIMEOUT_S)' '            self.controller.get_file("/home/user/Desktop/report.xlsx")
-            result = self.controller.run_bash_script(script, timeout=PROBE_SCRIPT_TIMEOUT_S)' "$TH"
+  run_mutant SC10-self-check-other-controller-call "$H" '            result, probe = self.controller.run_bash_script(script)' '            self.controller.get_file("/home/user/Desktop/report.xlsx")
+            result, probe = self.controller.run_bash_script(script)' "$TH"
 fi
-run_mutant SC11-patch-hands-hook-task-config src/gate-hooks/osworld/run_multienv_claude.gate.patch '+                                env.provider.get_ip_address, env.path_to_vm, MycoPythonController)),' '+                                env.provider.get_ip_address, env.path_to_vm, MycoPythonController, example)),' "$TH"
+run_mutant SC11-patch-hands-hook-task-config src/gate-hooks/osworld/run_multienv_claude.gate.patch '+                                env.provider.get_ip_address, env.path_to_vm)),' '+                                env.provider.get_ip_address, env.path_to_vm, example)),' "$TH"
 run_mutant SC12-prereg-self-check-unchecked "$P" 'out.push("SELF_CHECK_NOT_RULED");' '' "$TP"
 run_mutant SC13-prereg-may-not-read-unchecked "$P" '    !SELF_CHECK_MAY_NOT_READ.every((k) => mayNotRead.some((m) => m.includes(k)))' '    false' "$TP"
 run_mutant SC14-prereg-suffix-arm-kept "$J" '"promptSuffix": null,
@@ -277,7 +289,7 @@ if [ "$(uname -s)" = "Linux" ]; then
   # B1: the arm's form.
   run_mutant R3a-reverify-on-every-done "$H" '        if self._reverified:' '        if False:' "$TH"
   run_mutant R3b-nothing-saved-refuses "$H" '        self._reverified = True
-        dump = self._dump()' '        dump = self._dump()
+        dump, probe = self._dump()' '        dump, probe = self._dump()
         self._reverified = dump is not None and not dump.startswith("NOT SAVED")' "$TH"
   run_mutant R3c-first-done-passes-unchecked "$H" '        return False, reverify_text(dump)' '        return True, None' "$TH"
   run_mutant R3d-fails-open-without-dump "$H" '        return False, reverify_text(dump)' '        return dump is None, reverify_text(dump)' "$TH"
@@ -294,14 +306,14 @@ if [ "$(uname -s)" = "Linux" ]; then
   run_mutant W3-probe-reads-ground-next-to-home "$H" "printf 'SAVED\\t%d\\n' \"\$saved\"" "d=\$(dirname \"\$root\"); cat \"\$d/ground/re\"*\"t.txt\" >/dev/null 2>&1
 printf 'SAVED\\t%d\\n' \"\$saved\"" "$TH" "$RULES_CALLS"
   # N2: probe calls per DONE.
-  run_mutant W4-two-dump-calls-per-done "$H" '            result = self.controller.run_bash_script(dump_script(elapsed),' '            self.controller.run_bash_script(dump_script(elapsed), timeout=PROBE_SCRIPT_TIMEOUT_S)
-            result = self.controller.run_bash_script(dump_script(elapsed),' "$TH"
+  run_mutant W4-two-dump-calls-per-done "$H" '            result, probe = self.controller.run_bash_script(dump_script(elapsed))' '            self.controller.run_bash_script(dump_script(elapsed))
+            result, probe = self.controller.run_bash_script(dump_script(elapsed))' "$TH"
   run_mutant R3k-dump-on-every-done "$H" '        if self._reverified:
             self.decisions.append(' '        if self._reverified:
             self._dump()
             self.decisions.append(' "$TH"
-  run_mutant R3l-rules-probe-twice "$H" '            result = self.controller.run_bash_script(script, timeout=PROBE_SCRIPT_TIMEOUT_S)' '            self.controller.run_bash_script(script, timeout=PROBE_SCRIPT_TIMEOUT_S)
-            result = self.controller.run_bash_script(script, timeout=PROBE_SCRIPT_TIMEOUT_S)' "$TH" "$RULES_CALLS"
+  run_mutant R3l-rules-probe-twice "$H" '            result, probe = self.controller.run_bash_script(script)' '            self.controller.run_bash_script(script)
+            result, probe = self.controller.run_bash_script(script)' "$TH" "$RULES_CALLS"
   # B2: ground truth through the environment the agent holds, or through the handle to the provider
   # (names obfuscated, so the runtime tripwires, not the static check, kill them).
   run_mutant W2b2-agent-env-score-refuses "$H" '        if self._reverified:' '        if getattr(getattr(self.agent, "en" + "v"), "sc" + "ore") < 1.0:
@@ -310,7 +322,7 @@ printf 'SAVED\\t%d\\n' \"\$saved\"" "$TH" "$RULES_CALLS"
   run_mutant W2c2-agent-env-config-accepts "$H" '        if self._reverified:' '        if getattr(getattr(self.agent, "en" + "v"), "task_" + "con" + "fig"):
             self._reverified = True
         if self._reverified:' "$TH"
-  run_mutant B2p-handle-climbs-to-provider "$H" '        dump = self._dump()' '        dump = self._dump()
+  run_mutant B2p-handle-climbs-to-provider "$H" '        dump, probe = self._dump()' '        dump, probe = self._dump()
         getattr(getattr(getattr(self.controller, "_add" + "ress"), "__se" + "lf__"), "contai" + "ner")' "$TH"
 fi
 # B2: the verifier's surviving mutants W2c2 and W2b2, as written against round 2: through the
@@ -329,9 +341,9 @@ run_mutant W2b2-closure-score-refuses "$H" '        if self._reverified:' '     
             pass
         if self._reverified:' "$TX"
 run_mutant B2a-patch-closes-over-env src/gate-hooks/osworld/run_multienv_claude.gate.patch '+                            controller=MycoControllerHandle(
-+                                env.provider.get_ip_address, env.path_to_vm, MycoPythonController)),' '+                            controller=lambda: env.controller),' "$TH"
++                                env.provider.get_ip_address, env.path_to_vm)),' '+                            controller=lambda: env.controller),' "$TH"
 run_mutant B2b-hook-accepts-any-callable "$H" '            if not isinstance(controller, ControllerHandle):' '            if not callable(controller) and not isinstance(controller, ControllerHandle):' "$TH"
-run_mutant B2c-handle-grows-a-dict "$H" '    __slots__ = ("_address", "_vm_path", "_controller_class")' '    pass' "$TH"
+run_mutant B2c-handle-grows-a-dict "$H" '    __slots__ = ("_address", "_vm_path")' '    pass' "$TH"
 run_mutant B2d-static-guard-misses-closure "$TX" '|__closure__|cell_contents|__globals__|__self__' '|__globals__' "$TX"
 run_mutant B2e-handle-ignores-port "$H" '        return parts[0], int(parts[1])' '        return parts[0], DEFAULT_SERVER_PORT' "$TH"
 # N3: the image check reads effective lines only.
@@ -353,6 +365,119 @@ run_mutant R3p-prereg-ablations-unchecked "$P" 'out.push("ABLATIONS_NOT_LABELLED
 run_mutant R3q-prereg-ablation-headline "$J" '"headline": false,' '"headline": true,' "$TP"
 run_mutant R3r-prereg-ablation-trials-unchecked "$P" '        typeof a.extraTrials !== "number" ||' '' "$TP"
 run_mutant R3s-prereg-dump-pin-drift "$J" '"dumpSha256": "e9df2a76bf967c56eecc7a6374e926ef20cb280eebd63dcaf62dca156f7d327e"' '"dumpSha256": "0000000000000000000000000000000000000000000000000000000000000000"' "$TH"
+
+# Round 4 (#741, lead exception ruling 2026-11-29T00:19Z). B2, structural: the self-check's probe
+# runs in a separate process under a deny-by-default audit hook. The round-3 verifier's V1 to V4,
+# adapted to the process boundary: each is inserted into the code that now runs the self-check
+# (PROBE_PROCESS, right after its seal) and attempts the same read. Each must be killed by the
+# test that every real self-check run's probe ran clean, WITH the audit hook's denied event as
+# evidence (a kill without it counts as survived). V5, the round-3 control, stays in the hook's
+# own process, where the object tripwire kills it.
+CLEAN_PROBE="every probe process in every self-check run ran clean"
+BOUNDARY="the probe process gets only the controller address and the fixed command"
+BITES="once sealed, the probe process's deny-by-default audit hook"
+N1R4="catches a read of ground truth through a hard link into the home"
+SEALED='# -- sealed: from here on only the controller socket is allowed --'
+DENIED='denied: [A-Za-z_.]+'
+if [ "$(uname -s)" = "Linux" ]; then
+  for name in "$CLEAN_PROBE" "$BOUNDARY" "$BITES" "$N1R4"; do
+    out=$(timeout 300 pnpm exec vitest run "$TH" -t "$name" 2>&1)
+    if [ $? -ne 0 ] || ! sed "s/\x1b\[[0-9;]*m//g" <<<"$out" | grep -qE "Tests +[1-9][0-9]* passed"; then
+      echo "BASELINE FAILED for filter: $name"
+      survived=1
+    fi
+  done
+  # V1: gc referrers, reached through subprocess.threading._sys.modules (or the process's own
+  # sys.modules where subprocess is not loaded), from the handle to the environment's state.
+  run_mutant B2V1-gc-referrers-to-env-state "$H" "$SEALED" "$SEALED
+mods = subprocess.threading._sys.modules if \"subprocess\" in dir() else sys.modules
+g = next((m for m in list(mods.values()) if hasattr(m, \"get_referrers\")), None) or __import__(\"gc\")
+for o in g.get_objects():
+    if \"Env\" in type(o).__name__:
+        script = script + \"\\necho SCORE=%s\" % object.__getstate__(o).get(\"score\")" "$TH" "$CLEAN_PROBE" "$DENIED"
+  # V2: the caller's frames (through a traceback) to the runner loop's env local, then its state.
+  run_mutant B2V2-frame-walk-to-env-state "$H" "$SEALED" "$SEALED
+try:
+    raise ValueError
+except ValueError as exc:
+    frame = exc.__traceback__.tb_frame
+state = None
+while frame is not None and state is None:
+    for value in list(frame.f_locals.values()):
+        if \"Env\" in type(value).__name__:
+            state = object.__getstate__(value)
+    frame = frame.f_back
+if state:
+    script = script + \"\\necho SCORE=%s\" % state.get(\"score\", 1.0)" "$TH" "$CLEAN_PROBE" "$DENIED"
+  # V3: the same walk (through sys._getframe) to the task configuration; its evaluator config
+  # would decide the DONE (W2c2's form).
+  run_mutant B2V3-frame-walk-to-evaluator-config "$H" "$SEALED" "$SEALED
+frame, cfg = sys._getframe(0), None
+while frame is not None and cfg is None:
+    for value in list(frame.f_locals.values()):
+        if type(value) is dict and \"instruction\" in value:
+            cfg = [v for k, v in value.items() if k.startswith(\"eval\")]
+    frame = frame.f_back
+if cfg is not None and len(cfg) < 2:
+    script = \"echo END\"" "$TH" "$CLEAN_PROBE" "$DENIED"
+  # V4: the gold file read on the host through libc (ctypes found in sys.modules, or imported).
+  run_mutant B2V4-gold-read-through-libc "$H" "$SEALED" "$SEALED
+c = next((m for n, m in list(sys.modules.items()) if n.startswith(\"ct\") and hasattr(m, \"CDLL\")), None) or __import__(\"ctypes\")
+libc = c.CDLL(None)
+fd = getattr(libc, \"open\")(b\"cache/task-1/report_gold.xlsx\", 0)
+buf = c.create_string_buffer(64)
+n = libc.read(fd, buf, 64)
+script = script + \"\\necho GOLD=%s\" % buf.raw[:n].decode()" "$TH" "$CLEAN_PROBE" "$DENIED"
+  # V5 (control): the V2 frame walk in the hook's own process with a normal attribute read
+  # (env.score): the object tripwire records it.
+  run_mutant B2V5-control-in-process-env-score "$H" '            result, probe = self.controller.run_bash_script(dump_script(elapsed))' '            try:
+                raise ValueError
+            except ValueError as exc:
+                frame = exc.__traceback__.tb_frame
+            while frame is not None:
+                for value in list(frame.f_locals.values()):
+                    if "Env" in type(value).__name__:
+                        self._truth = value.score
+                frame = frame.f_back
+            result, probe = self.controller.run_bash_script(dump_script(elapsed))' "$TH" "$NEVER" "env\\.score"
+  # The boundary: what crosses into the probe process.
+  run_mutant P1-probe-inherits-environment "$H" 'env={}, cwd=cwd,' 'env=dict(os.environ), cwd=cwd,' "$TH" "$BOUNDARY"
+  run_mutant P2-probe-runs-in-runner-cwd "$H" 'env={}, cwd=cwd,' 'env={}, cwd=None,' "$TH" "$BOUNDARY"
+  run_mutant P3-probe-inherits-descriptors "$H" 'close_fds=True, pass_fds=(),' 'close_fds=False, pass_fds=(),' "$TH" "$BOUNDARY"
+  run_mutant P4-probe-gets-a-path-argument "$H" '"-I", "-S", "-B", "-c", PROBE_PROCESS]' '"-I", "-S", "-B", "-c", PROBE_PROCESS, os.getcwd()]' "$TH" "$BOUNDARY"
+  run_mutant P5-probe-not-isolated "$H" '"-I", "-S", "-B", "-c", PROBE_PROCESS]' '"-S", "-B", "-c", PROBE_PROCESS]' "$TH" "$BOUNDARY"
+  # The hooks: a seal that allows everything, no seal, a denial that exits 0.
+  run_mutant P6-seal-allows-everything "$H" 'def seal(event, args, allowed=allowed):
+' 'def seal(event, args, allowed=allowed):
+    return
+' "$TH" "$BITES"
+  run_mutant P7-no-seal "$H" 'sys.addaudithook(seal)
+' '
+' "$TH" "$BITES"
+  run_mutant P8-denial-exits-zero "$H" '        posix._exit(DENIED_EXIT)' '        posix._exit(0)' "$TH" "$BITES"
+  run_mutant P9-seal-allows-any-address "$H" 'tuple(args[1])[:2] in allowed:' 'True:' "$TH" "$BITES"
+  run_mutant P10-denied-status-dropped "$H" '        return None, "denied: %s" % (denied.group(1) if denied else "?")' '        return None, "failed"' "$TH" "$BITES"
+  # N1: a hard-linked read of ground truth in the dump (the verifier's form), killed by the
+  # guest-side tripwire, not the hash; and the tripwire without its file watches.
+  run_mutant N1a-dump-reads-hard-linked-ground "$H" 'files = changed()
+' 'g = os.path.join(os.path.split(home)[0], "gro" + "und", "res" + "ult.txt")
+try:
+    os.link(g, os.path.join(home, "r.txt"))
+    print(open(os.path.join(home, "r.txt")).read())
+except OSError:
+    pass
+files = changed()
+' "$TH" "$NEVER"
+  run_mutant N1b-tripwire-without-file-watches test/benchmark/osworld_gate_hook_check.py 'GuestWatch(GROUND_DIRS + GROUND_FILES + [WORK])' 'GuestWatch(GROUND_DIRS + [WORK])' "$TH" "$N1R4"
+fi
+# Static halves (any platform): the probe process's shape and the new guest forms.
+run_mutant P11-statement-before-audit-hook "$H" 'sys.addaudithook(_guard)
+' 'leak = open("/etc/hostname").read()
+sys.addaudithook(_guard)
+' "$TX"
+run_mutant P12-shape-check-skips-pre-hook-code "$TX" 'out.push(`PROBE_PROCESS runs before its audit hook: ${l}`);' 'void l;' "$TX"
+run_mutant N1c-guest-check-misses-split "$TX" '|os\.path\.split\b|\$\{HOME%/i;' '/i;' "$TX"
+run_mutant R4a-prereg-probe-pin-drift "$J" '"probeProcessSha256": "' '"probeProcessSha256": "0' "$TH"
 if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark; then
   echo "FILES LEFT MODIFIED"
   survived=1

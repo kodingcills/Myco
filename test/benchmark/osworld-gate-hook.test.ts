@@ -644,6 +644,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           spawn: "os.posix_spawn",
           newAuditHook: "sys.addaudithook",
           otherAddress: "socket.getaddrinfo",
+          connectElsewhere: "socket.connect",
           compile: "compile",
           exec: "compile",
         };
