@@ -32,10 +32,15 @@
  *   model id, an unknown or repeated cell, a part list that is not the task's, an unknown value,
  *   a `V` part without a gate verdict, a `V` row without its control record or whose tokens
  *   disagree with it, and a worker-trial count that disagrees with the ledger.
+ * - A pack whose commit does not hold this pre-registration is refused
+ *   `PREREG_COMMIT_MISMATCH`.
+ * - Shared guard (#652): `guardCapabilityAnalysis` runs before any decision, its pending
+ *   lists join V's, and the decision is `shown` only through `guardedVerdict`.
  *
  * Limits are read from the pre-registration, never from a row, so a pack cannot loosen them.
  * This module only reads counts and records; it imports nothing from the gate or the grader.
  */
+import { guardCapabilityAnalysis, guardedVerdict } from "../capability/analysis-guard.ts";
 import { wilson } from "../foundry/stats.ts";
 
 export const V_BAR = {
@@ -192,6 +197,11 @@ export interface VBarInput {
   /** The orch-v1 tasks: id -> its part ids, in order. */
   readonly tasks: ReadonlyMap<string, readonly string[]>;
   readonly pack: VBarPack;
+  /**
+   * The pre-registration hash as committed at a commit, or null when that commit does not
+   * hold it (the CLI reads `git show <commit>:<prereg.json>`; the shared guard's rule 3).
+   */
+  readonly preregHashAtCommit: (commit: string) => string | null;
 }
 
 export interface VArmSummary {
@@ -458,6 +468,29 @@ function packProblems(input: VBarInput): string[] {
 
 export function analyseV(input: VBarInput): VBarResult {
   const refusals = [...preregProblems(input.prereg), ...packProblems(input)];
+  // The shared capability-analysis guard (#652), before any decision. Its refusal is either
+  // the hash mismatch above or a frozen commit that does not hold this pre-registration.
+  const pack = typeof input.pack === "object" && input.pack !== null ? input.pack : null;
+  const guard = guardCapabilityAnalysis({
+    prereg: input.prereg,
+    preregHash: input.preregHash,
+    packs: [
+      {
+        recordedHash: pack?.preregHash,
+        committedHash:
+          typeof pack?.preregCommit === "string" && /^[0-9a-f]{40}$/.test(pack.preregCommit)
+            ? input.preregHashAtCommit(pack.preregCommit)
+            : null,
+      },
+    ],
+    rows: Array.isArray(pack?.rows) ? pack.rows : [],
+  });
+  if (
+    guard.refused &&
+    pack !== null &&
+    !refusals.some((r) => r === "PREREG_HASH_MISMATCH" || r === "PREREG_COMMIT_MISSING")
+  )
+    refusals.push("PREREG_COMMIT_MISMATCH");
   if (refusals.length > 0) return { decision: "refused", reasons: refusals };
 
   const rows = input.pack.rows;
@@ -486,7 +519,8 @@ export function analyseV(input: VBarInput): VBarResult {
   const primary = compare(verifiedMap("V"), verifiedMap("H"));
   const secondary = compare(verifiedMap("V"), verifiedMap("C1"));
   const parity = parityBreaches(rows, input.prereg);
-  const pending = leadRulingPending(input.prereg);
+  // V's own reading (it also requires a recorded ratification) or any list the guard reads.
+  const pending = leadRulingPending(input.prereg) || guard.pending.length > 0;
   const report = {
     controlBreaches: breaches,
     parityBreaches: parity,
@@ -513,5 +547,5 @@ export function analyseV(input: VBarInput): VBarResult {
   if (parity.length > 0) reasons.push("PARITY_FAILED");
   // A bar nobody has ratified can never be reported as met (Part 1 §3.1).
   if (pending) reasons.push("LEAD_RULING_PENDING");
-  return { decision: reasons.length === 0 ? "shown" : "not-shown", reasons, ...report };
+  return { decision: guardedVerdict(guard, reasons.length === 0), reasons, ...report };
 }

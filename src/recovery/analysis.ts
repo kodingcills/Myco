@@ -30,7 +30,13 @@
  * `PLUMBING`, `DRAFT`, `LEAD_RULING_PENDING`, `EXPLORATORY`, `UNDERPOWERED`, `P_ABOVE_ALPHA`.
  * The statistics (`p`, the discordant counts) are reported unchanged. The command line exits
  * non-zero on `LEAD_RULING_PENDING`.
+ *
+ * The shared capability-analysis guard (`src/capability/analysis-guard.ts`, #652) runs after
+ * the pack checks and before any decision: `shown` goes through `guardedVerdict`, and the
+ * guard's code and reasons are reported under `guard`. K's own checks are kept; they refuse
+ * every pack the guard's rule 3 would (and also a commit that is not on main).
  */
+import { guardCapabilityAnalysis, guardedVerdict } from "../capability/analysis-guard.ts";
 import {
   BAR_ALPHA,
   BAR_MIN_DISCORDANT,
@@ -87,6 +93,8 @@ export type AnalysisResult =
       readonly shown: boolean;
       readonly notShown: readonly NotShownCode[];
       readonly leadRulingsPending: readonly string[];
+      /** The shared guard's verdict (#652): `shown` is false unless its code is `OK`. */
+      readonly guard: { readonly code: string; readonly reasons: readonly string[] };
       readonly bar: RecoveryBarResult;
     }
   | {
@@ -143,6 +151,24 @@ export function analyzeRecoveryPacks(inputs: AnalysisInputs): AnalysisResult {
       );
   }
 
+  // The shared capability-analysis guard (#652), before any decision. This track's own checks
+  // above and below are kept; the guard's pending list joins K's, and "shown" goes through
+  // `guardedVerdict`.
+  const guard = guardCapabilityAnalysis({
+    prereg: inputs.prereg,
+    preregHash: hash,
+    packs: [inputs.k, inputs.none].map((p) => ({
+      recordedHash: p.preregistrationHash,
+      committedHash: COMMIT.test(String(p.preregCommit))
+        ? inputs.committedPreregHash(p.preregCommit)
+        : null,
+    })),
+    rows: [inputs.k, inputs.none].flatMap((p) => {
+      const rows = (p.batch as { rows?: unknown }).rows;
+      return Array.isArray(rows) ? rows : [];
+    }),
+  });
+
   for (const [arm, pack] of [
     ["K", inputs.k],
     ["no-recovery", inputs.none],
@@ -187,6 +213,9 @@ export function analyzeRecoveryPacks(inputs: AnalysisInputs): AnalysisResult {
   }
 
   const bar = recoveryBar(inputs.k.batch, inputs.none.batch, { simulated: plumbing });
+  // K's own reading of what awaits a lead ruling (its `pending` list also holds freeze
+  // prerequisites, which are DRAFT, not rulings). The guard reads every `pending` item as
+  // pending, so it is the stricter of the two; its blockers are reported under `guard`.
   const open = leadRulingsPending(inputs.prereg);
   const notShown: NotShownCode[] = [];
   if (plumbing || !bar.evidence) notShown.push("PLUMBING");
@@ -195,7 +224,7 @@ export function analyzeRecoveryPacks(inputs: AnalysisInputs): AnalysisResult {
   if (prereg.designation !== "confirmatory") notShown.push("EXPLORATORY");
   if (bar.all.kOnly + bar.all.noneOnly < BAR_MIN_DISCORDANT) notShown.push("UNDERPOWERED");
   if (!(bar.p <= BAR_ALPHA)) notShown.push("P_ABOVE_ALPHA");
-  const shown = notShown.length === 0 && bar.passes === true;
+  const shown = guardedVerdict(guard, notShown.length === 0 && bar.passes === true) === "shown";
   return {
     status: "analyzed",
     preregistrationHash: hash,
@@ -206,6 +235,7 @@ export function analyzeRecoveryPacks(inputs: AnalysisInputs): AnalysisResult {
     shown,
     notShown,
     leadRulingsPending: open,
+    guard: { code: guard.code, reasons: guard.reasons },
     bar: { ...bar, passes: shown },
   };
 }

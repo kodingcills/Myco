@@ -426,6 +426,30 @@ describe("A7 R1: never shown while a lead ruling is pending, and the exit code i
   });
 });
 
+describe("the shared capability-analysis guard (#652) decides shown", () => {
+  it("a clean frozen evidence run: the guard says OK and the bar is shown", () => {
+    const r = analyzeRecoveryPacks(inputs());
+    expect(r.status === "analyzed" && r.guard).toEqual({ code: "OK", reasons: [] });
+    expect(r.shown).toBe(true);
+  });
+  it("a pending list only the guard reads (pendingRulings) keeps a winning bar not shown", () => {
+    const p = structuredClone(FROZEN);
+    p.pendingRulings = ["margin"];
+    p.preregistrationHash = preregHash(p);
+    const r = analyzeRecoveryPacks(inputs({ prereg: p }));
+    expect(r.status).toBe("analyzed");
+    if (r.status !== "analyzed") return;
+    expect(r.guard.code).toBe("LEAD_RULING_PENDING");
+    expect(r.shown).toBe(false);
+    expect(r.bar.passes).toBe(false);
+  });
+  it("plumbing's simulated rows are reported by the guard as SIMULATED", () => {
+    const r = plumbingOn(DRAFT);
+    expect(r.status === "analyzed" && r.guard.reasons.join("|")).toMatch(/SIMULATED: 20 row/);
+    expect(r.shown).toBe(false);
+  });
+});
+
 describe("A7 R2: a row is real only when simulated is absent or exactly false", () => {
   it("isSimulatedRow", () => {
     const base = row("t", "K", true, false);
