@@ -24,8 +24,8 @@ No peer-reviewed result bears on this question, so none is cited.
 should not be sold as one yet.** They make Myco's verification cheaper and more honest: a fresh,
 identical desktop per trial is what lets a grader trust that state came from this run alone. That
 value stays inside "verify before done". Selling desktops by the hour is a different business,
-crowded, priced by commodity hosts at cents per hour, and blocked for Windows and macOS by
-licence terms that a small team cannot clear on its own (§4).
+crowded, priced by commodity hosts at cents per hour, and restricted for Windows and macOS by
+licence terms that need a lawyer's reading before any hosted offer (§4).
 
 The part worth claiming is narrower: **verified environments**, meaning a desktop plus a gate
 plus an independent grader, that any self-hoster can run. Most of that is already designed as
@@ -37,10 +37,10 @@ Track U (`docs/product/capability-spec-2.md:604-677`), which explicitly excludes
 | | **A. Stay agent-side** | **B. Self-host fast desktops (open core)** | **C. Hosted desktops, later** |
 |---|---|---|---|
 | **What it is** | Fast desktops are internal plumbing for Myco's own trials and the R1 run. Not a product surface. | The desktop backend becomes a documented, Apache-2.0, self-hostable part of Myco: create, fork, verify, destroy, on the user's own hardware. Linux first; Windows as a build recipe the user runs with their own licence. | Myco runs desktops for paying customers, bundled with the paid hosted gate API (`docs/product/vision.md:58-63`). |
-| **Who uses it** | Myco itself. | Agent builders running evals; RL and eval teams (the vision's bet 1, `vision.md:79-80`); Track U's "training and eval environments for labs" (`capability-spec-2.md:605-607`). | Teams that will not run their own fleet. |
+| **Who uses it** | Myco itself. | Agent builders running evals; RL and eval teams (the vision's bet 1, `vision.md:79-80`); Track U's "training and eval environments for labs" (`docs/product/linux-scale.md:8-9`). | Teams that will not run their own fleet. |
 | **What it adds to "verify before done"** | Faster, cleaner trials: the Windows pilot reset is 158 s of a 255 s trial, the Linux fleet reset is 1.09 s **[ours]** (§3.2). | The same, for anyone: every run on a Myco desktop is gated and graded, so exports are verified data, not just screenshots. | Same as B, without the user running hardware. |
 | **Cost to Myco** | Q2's technique work only (already in #895). | Track U as designed, plus public docs, a stable backend interface, a Windows image *recipe* (never an image) and a support load. | Cloud spend, accounts, billing, abuse handling, uptime. All excluded today (`vision.md:62`). |
-| **Licence exposure** | Low. Myco's own Windows VM is one licensed instance (§4.1). | Linux: none found. Windows: the user's own licence; Myco ships no Windows bits. macOS: at most 2 VMs per Mac, development and testing purposes only (§4.3). | **High.** Windows client on shared third-party hosts is restricted (§4.1). macOS hosting purposes are narrow (§4.3). |
+| **Licence exposure** | Low: one Windows trial VM on one Mac. The repo does not record which Windows edition or licence that VM uses (UNVERIFIED; see §4.1, last bullet). | Linux: none found. Windows: the user's own licence; Myco ships no Windows bits. macOS: at most 2 VMs per Mac, development and testing purposes only (§4.3). | **High.** Windows client on shared third-party hosts is restricted (§4.1). macOS hosting purposes are narrow (§4.3). |
 | **Market** | n/a | Free self-host competitors: Cua (MIT/FSL), E2B Desktop (Apache-2.0), OSWorld and WAA harnesses (§4.2, §5). Differentiator: the gate and grader, not the desktop. | Orgo from $0.055/h Linux, Windows 365 for Agents $0.40/VM/h (§5). Myco would compete on price with hosts that own data centres. |
 | **Main risk** | Leaves the "environments for labs" story unclaimed. | Support and scope creep pull from the critical path (§6). | A second company inside the first; licence risk on Windows and macOS. |
 | **What it would need** | Nothing beyond #895. | Tiffany's ruling that B is in scope; Track U shipped; a written licence position for Windows recipes; Q4's fidelity test passing before any claim that results transfer. | Everything in B, plus legal review of Windows hosting (Azure, Windows 365 or an authorized outsourcer) and the hosted gate API phase starting. |
@@ -76,7 +76,7 @@ it) at the cost of documentation, not a hosting business.
 - **RL and data teams.** The vision's first paradigm bet is "software as verifiable RL
   environments", with licensing listed as a killer (`docs/product/vision.md:79-80`). Track U
   names "training and eval environments for labs" as its goal
-  (`docs/product/capability-spec-2.md:605-607`).
+  (`docs/product/linux-scale.md:8-9`; `docs/product/capability-spec-2.md:605-607`).
 - **Hosted customers (option C only).** No evidence in the repo of demand; UNVERIFIED.
 
 ### 3.2 What it adds to "verify before done" [ours]
@@ -111,11 +111,12 @@ None of this needs Myco to *sell* desktops. It needs Myco to *have* them.
 - **C extends the paid side from "hosted gate" to "hosted gate plus hosted desktops".**
   That is a new cost line (compute), not just a new feature, and it is the part that meets
   the Windows and macOS restrictions in §4.
-- A competitor signal: Cua's Spaces moved to FSL-1.1-MIT, "free to use, self-host and build
-  on, with no competing hosted service" [vendor] (`trycua/cua` README, "Licensing", line 277,
-  main @ `5328bc4d5c9f`). Hosting rights are where desktop projects protect revenue. Myco's
-  Apache-2.0 gives no such protection: anyone could host Myco's desktops. That is a reason to
-  make the gate and grader, not the desktop, the paid hosted piece.
+- A competitor signal: Cua licenses Spaces under FSL-1.1-MIT, "free to use, self-host and
+  build on, with no competing hosted service" [vendor] (`trycua/cua` README, "Licensing",
+  line 277, main @ `5328bc4d5c9f`); its Driver Bench was MIT before 11 Oct 2026 (line 278).
+  My inference: hosting rights are where that project protects revenue. Myco's Apache-2.0
+  gives no such protection, so anyone could host Myco's desktops. That is a reason to make
+  the gate and grader, not the desktop, the paid hosted piece.
 
 ## 4. Follow-up 2: licensing
 
@@ -125,7 +126,8 @@ None of this needs Myco to *sell* desktops. It needs Myco to *have* them.
 device, "whether that device is physical or virtual", and each further virtual instance needs
 its own licence. **UNVERIFIED:** the primary pages
 `https://microsoft.com/en-us/UseTerms/OEM/Windows/11/UseTerms_OEM_Windows_11_English.htm` and
-the retail equivalent returned HTTP 404 when fetched; the wording comes from a search summary.
+`https://www.microsoft.com/en-us/Useterms/Retail/Windows/11/UseTerms_Retail_Windows_11_English.htm`
+returned HTTP 404 when fetched; the wording comes from a search summary.
 
 **Virtual desktop rights** [licence], from *Windows 11 Licensing for Virtual Desktops*,
 https://www.microsoft.com/licensing/guidance/Windows-11-Licensing-for-Virtual-Desktops :
@@ -166,11 +168,21 @@ UNVERIFIED.
 - *Self-host (A, B):* disposable clones are licensable per user, up to four VMs each, under
   Enterprise E3/E5, Microsoft 365 or VDA. A restore-from-snapshot is still an instance of a
   licensed VM. Clone count per licensed user, not boot speed, is the constraint.
-- *Hosted (C):* Myco running Windows client desktops for customers on shared cloud hardware
-  is the restricted case. The routes named by Microsoft are Azure (with the multitenant
-  declaration), Windows 365, or dedicated hardware. Windows 365 for Agents exists exactly for
-  this and is priced in §5. A lawyer must read the Product Terms before C includes Windows.
+- *Hosted (C):* the guidance lets an Authorized Outsourcer run customers' Windows 11 VMs "on
+  servers in their data centers (shared or dedicated)" for customers with eligible user
+  licences (section "Desktops virtualized on on-premises servers or outsourcers' servers").
+  On a Listed Provider's servers, only VDA E3/E5 holders are covered, and only on servers
+  "dedicated to the specific customer's use". A hosted Myco built on a large public cloud
+  would most likely sit on a Listed Provider (UNVERIFIED: list not read), so shared-hardware
+  Windows desktops there are the restricted case; the customer, not Myco, must hold the user
+  licence in every route read. Azure (with the multitenant declaration) and Windows 365 are
+  Microsoft's own routes, and Windows 365 for Agents sells exactly this (§5). A lawyer must
+  read the Product Terms before C includes Windows.
 - *Evaluation ISO:* a 90-day, IT-professional evaluation is not a base for a product.
+- *Myco's own trial VM:* I found no record in `docs/env/` or `docs/eval-runbook.md` of which
+  Windows edition or licence the trial VM runs, and its guest has no route to Windows
+  activation (`docs/eval-runbook.md:416`). Before any option ships Windows recipes, the
+  coordinator should write down that VM's licence basis.
 
 ### 4.2 Redistributing images, and the OSWorld and WAA licences
 
@@ -261,9 +273,11 @@ this session (§8).
 | Cua Spaces | "free for individuals. Pro is $18 a month and Teams is $30 per seat a month" | Runs on the user's own machines or cloud account, not hosted desktop-hours | [vendor] `trycua/cua` README line 87, main @ `5328bc4d5c9f` |
 | Myco Linux fleet (self-host) | Licence $0; 87.1 MiB per idle desktop; 28 per 4 GiB VM | Idle, plain X11 | [ours] `results.md:38-39` (path in §3.2) |
 
-**Reading the table:** a hosted Linux desktop-hour lists at roughly five to twenty cents; a
-hosted Windows desktop-hour at roughly ten to forty cents (Orgo Windows, Windows 365 for
-Agents). Microsoft itself sells Windows desktops for agents by the hour. A hosted Myco would
+**Reading the table (arithmetic on the rows above):** a hosted Linux desktop-hour lists at
+roughly $0.06 to $0.17: Orgo Medium $0.055/h, and E2B at 2 vCPU and 4 GiB is
+2 × ($0.000014 × 3,600) + 4 × $0.018 = $0.173/h (UNVERIFIED inputs). A hosted Windows
+desktop-hour lists at roughly $0.10 to $0.40: Orgo Windows Medium $0.10/h, Windows 365 for
+Agents $0.40/VM/h in the US. Microsoft itself sells Windows desktops for agents by the hour. A hosted Myco would
 be a reseller in that market, competing on price against the operating system's owner.
 
 ## 6. Follow-up 4: scope risk
