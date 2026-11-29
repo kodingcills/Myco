@@ -2,15 +2,96 @@
  * Shared fixtures for the pilot tests: the published fc-v1 task set, the reviewed config,
  * a private temp run directory and a dry run on a virtual clock. No model, no `claude`, no VM.
  */
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { PILOT_MODEL } from "../../src/pilot/claude-cli.ts";
 import { DEFAULT_PACING, type PacingConfig, pilotConfig } from "../../src/pilot/config.ts";
 import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../../src/pilot/dry-run.ts";
+import {
+  ACTION_BUDGET,
+  ACTUATOR_SERVER_NAME,
+  ACTUATOR_STATE_SCHEMA,
+  type ActuatorState,
+} from "../../src/pilot/hcu-actuator.ts";
 import { publishedTasks } from "../../src/pilot/reviewed.ts";
 import { type PilotDriver, runPilot } from "../../src/pilot/runner.ts";
 
 export const ROOT = resolve(import.meta.dirname, "..", "..");
+
+/**
+ * What a fake `claude` does for the `myco-hcu` actuator it would start (#742 round 2, B1):
+ * read the MCP config the transport wrote (named by `--mcp-config` in the argv), find the
+ * actuator's `--state-file`, and write a state record there, as the real actuator does.
+ */
+export function fakeActuatorState(
+  argv: readonly string[],
+  over: Partial<ActuatorState> | string = {},
+): string {
+  const path = actuatorStatePath(argv);
+  const body = typeof over === "string" ? over : JSON.stringify(actuatorRecord(over));
+  writeFileSync(path, body);
+  return path;
+}
+
+/** The `--state-file` the plan gives the `myco-hcu` actuator, read from the agent's argv. */
+export function actuatorStatePath(argv: readonly string[]): string {
+  const configPath = argv[argv.indexOf("--mcp-config") + 1] ?? "";
+  const servers = JSON.parse(readFileSync(configPath, "utf8")).mcpServers as Record<
+    string,
+    { args: string[] }
+  >;
+  const args = servers[ACTUATOR_SERVER_NAME]?.args ?? [];
+  const at = args.indexOf("--state-file");
+  const path = at < 0 ? undefined : args[at + 1];
+  if (path === undefined) throw new Error("the plan's actuator has no --state-file");
+  return path;
+}
+
+/**
+ * A consistent actuator state record (#742 round 3): `spent` actions sent on calls 1..spent,
+ * every call recorded, no end, unless `over` says otherwise. Default: no call at all, which
+ * matches a transcript with no actuator call (`verboseOutput`).
+ */
+export function actuatorRecord(over: Partial<ActuatorState> = {}): ActuatorState {
+  const spent = over.spent ?? 0;
+  const sentAt = over.sentAt ?? Array.from({ length: spent }, (_, i) => i + 1);
+  return {
+    schema: ACTUATOR_STATE_SCHEMA,
+    budget: ACTION_BUDGET,
+    spent,
+    screenshots: 0,
+    ended: false,
+    endCode: null,
+    calls: Math.max(spent, sentAt.at(-1) ?? 0),
+    sentAt,
+    endedAt: null,
+    ...over,
+  };
+}
+
+/**
+ * What `claude -p --output-format json --verbose` prints (#742 round 3): the session's messages
+ * as one JSON array, ending in the result event. `toolNames` become one assistant message of
+ * `tool_use` blocks each, in order, before the result. `result` is the result event's JSON text.
+ */
+export function verboseOutput(result: string, toolNames: readonly string[] = []): string {
+  const messages: unknown[] = [
+    { type: "system", subtype: "init", apiKeySource: "none", model: PILOT_MODEL },
+  ];
+  toolNames.forEach((name, i) => {
+    messages.push({
+      type: "assistant",
+      message: { content: [{ type: "tool_use", id: `toolu_${i}`, name, input: {} }] },
+    });
+    messages.push({
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: `toolu_${i}`, content: "ok" }] },
+    });
+  });
+  messages.push(JSON.parse(result));
+  return JSON.stringify(messages);
+}
 export const PUBLISHED = publishedTasks(ROOT);
 export const SOURCES = ["src/gate/families.ts", "src/gate/calc-document.ts"].map((p) =>
   join(ROOT, p),
