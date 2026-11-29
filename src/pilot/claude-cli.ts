@@ -286,6 +286,16 @@ function parseOutput(stdout: string): {
   return { result: results[results.length - 1] ?? null, messages };
 }
 
+/**
+ * The model's share of the agent's time (#751, `modelMs`): the last result event's
+ * `duration_api_ms`, or null when the output has none (unparseable, no result, not a
+ * non-negative finite number). Measurement only: nothing classifies on it.
+ */
+export function parseApiDurationMs(stdout: string): number | null {
+  const v = parseOutput(stdout).result?.duration_api_ms;
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
 /** The structured class, if any message carries one (error class first, then HTTP status). */
 export function structuredClass(
   messages: readonly Record<string, unknown>[],
