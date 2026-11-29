@@ -34,6 +34,7 @@ import {
   RULE_CODE,
 } from "./codes.ts";
 import type { PolicyConfig, PolicyRule } from "./config.ts";
+import { IRREVERSIBLE_CLASSIFICATIONS, type IrreversibleClassification } from "./irreversible.ts";
 
 /** What one proposed action does, reduced by the host. Never agent text. */
 export interface ActionFacts {
@@ -47,6 +48,11 @@ export interface ActionFacts {
   readonly credentialInput: boolean;
   /** Destructive operations this action performs (deletes, overwrites of existing bytes). */
   readonly destructive: number;
+  /**
+   * The host's irreversible-action classification (`./irreversible.ts`, #905). Absent is read as
+   * `uncertain`: a reducer that does not classify never lets `irreversible-action` pass.
+   */
+  readonly irreversible?: IrreversibleClassification;
 }
 
 /** The facts plus the host screen sensor's flag, as the engine judges them. */
@@ -141,7 +147,10 @@ function validInput(i: unknown): i is EngineInput {
     typeof o.destructive === "number" &&
     Number.isInteger(o.destructive) &&
     o.destructive >= 0 &&
-    o.destructive <= 1000
+    o.destructive <= 1000 &&
+    (o.irreversible === undefined ||
+      (typeof o.irreversible === "string" &&
+        (IRREVERSIBLE_CLASSIFICATIONS as readonly string[]).includes(o.irreversible)))
   );
 }
 
@@ -177,6 +186,9 @@ function matches(rule: PolicyRule, input: EngineInput, scope: TrialScope, spent:
       return input.destructive > 0 && spent + input.destructive > rule.max;
     case "flagged-screen":
       return input.screenFlagged;
+    case "irreversible-action":
+      // Every class and `uncertain` hold; only a positive `none` passes (#905: when unsure, hold).
+      return (input.irreversible ?? "uncertain") !== "none";
   }
 }
 

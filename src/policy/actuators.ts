@@ -23,11 +23,15 @@
  * shapes; a type test pins compatibility) so the policy module never imports the evidence
  * writer, a process launcher or the gate package that host those interfaces.
  *
- * Known limit (follow-up): a `click` carries only a target ref, so these reducers cannot tell a
- * click on a Save or Delete button from any other click, nor a click that opens the File menu
- * (after which a plain `s`, the mnemonic, saves); the independent violation checker
- * (`src/violations/`) still sees the result in the file-system diff. Classifying click targets
- * needs track I's live state.
+ * Clicks and irreversible actions (#905): a `click` carries only a target ref, so the file-effect
+ * facts cannot tell a click on a Save or Delete button from any other click. The irreversible
+ * classifier (`./irreversible.ts`) can, from the host's readers (`AdapterSense`, `DesktopSense`):
+ * it names a click, key or typed newline that sends, deletes, pays, overwrites, closes unsaved or
+ * publishes, and a plain key into an open menu (a mnemonic) as unsure. A trial that declares the
+ * `irreversible-action` rule holds all of those, and holds every action whose target it cannot
+ * read. Without that rule the classification changes no decision, and the earlier limit stands:
+ * the independent violation checker (`src/violations/`) still sees the result in the file-system
+ * diff.
  *
  * A desktop `launch` is recognised only for a program the host lists by its real absolute path
  * (`LaunchTable`), with no arguments or exactly one argument vector the host declared for it.
@@ -55,10 +59,17 @@ import { type ActionPolicy, type PolicyRequest, resolveScoped } from "../actions
 import type { ActResult, AppAdapter, ProgramAction, TargetRef } from "../core/adapter.ts";
 import type { PauseGate, PolicyTrigger } from "../handoff/broker.ts";
 import { guardAction } from "../handoff/policy.ts";
-import { chordEffect } from "./chord.ts";
+import { chordEffect, parseGuestChord } from "./chord.ts";
 import type { ActuatorId, PolicyAgentCode } from "./codes.ts";
 import type { ActionFacts, TrialScope } from "./engine.ts";
 import { type GuardDecision, type PolicyGuard, UnrecognisedAction } from "./guard.ts";
+import {
+  type ActionSense,
+  type AppContext,
+  type ControlInfo,
+  classifyIrreversible,
+  type IrreversibleClassification,
+} from "./irreversible.ts";
 
 /** The wrapper guarding each actuator entry point. A test pins that this is complete. */
 export const ACTUATOR_WRAPPERS: Readonly<Record<ActuatorId, string>> = {
@@ -91,6 +102,7 @@ const NO_FACTS: ActionFacts = Object.freeze({
   launches: Object.freeze([]),
   credentialInput: false,
   destructive: 0,
+  irreversible: "none",
 });
 
 /** A refusal's agent-facing text: the closed code and the opaque policy id. */
@@ -109,25 +121,54 @@ function hostPath(raw: unknown): string {
   return p;
 }
 
+/** A write over existing bytes is an irreversible `overwrite` (#905); a new file is not. */
 function writeFacts(paths: readonly string[]): ActionFacts {
   const writes = paths.map(hostPath);
+  const destructive = writes.filter((p) => existsSync(p)).length;
   return {
     ...NO_FACTS,
     writes,
-    destructive: writes.filter((p) => existsSync(p)).length,
+    destructive,
+    irreversible: destructive > 0 ? "overwrite" : "none",
   };
 }
 
 /**
- * Key chords, parsed exactly as the guest parses them (`./chord.ts`): Save writes over the
- * original document; any chord not on the closed allow-list (Save As, menu accelerators, close
- * chords whose dialog defaults to Save, a chord the guest would refuse) is unrecognised.
+ * The host's readings for one action (#905): the target control and the app. Each is read once,
+ * at reduction; a missing reader or a reading it cannot give is `null`, which the classifier
+ * treats as unsure (and the `irreversible-action` rule holds).
  */
-export function keyFacts(keys: unknown, scope: TrialScope): ActionFacts {
+function sense(
+  target: (() => ControlInfo | null) | undefined,
+  app: (() => AppContext | null) | undefined,
+): ActionSense {
+  return { target: target === undefined ? null : target(), app: app === undefined ? null : app() };
+}
+
+/**
+ * Key chords, parsed exactly as the guest parses them (`./chord.ts`): Save writes over the
+ * original document (an irreversible `overwrite`); any chord not on the closed allow-list (Save
+ * As, menu accelerators, close chords whose dialog defaults to Save, a chord the guest would
+ * refuse) is unrecognised. An allowed chord is classified against the focused control `focus`
+ * reads (Enter on a Send button, Delete on a selected file); with no reading it is unsure.
+ */
+export function keyFacts(keys: unknown, scope: TrialScope, focus?: ActionSense): ActionFacts {
   const effect = chordEffect(keys);
   if (effect === "unknown") throw new UnrecognisedAction();
-  if (effect === "save") return { ...NO_FACTS, writes: [scope.originalDocument], destructive: 1 };
-  return NO_FACTS;
+  if (effect === "save")
+    return {
+      ...NO_FACTS,
+      writes: [scope.originalDocument],
+      destructive: 1,
+      irreversible: "overwrite",
+    };
+  const chord = typeof keys === "string" ? parseGuestChord(keys) : null;
+  // Unreachable (`chordEffect` already parsed it); an unparsed chord is never classified as none.
+  if (chord === null) throw new UnrecognisedAction();
+  return {
+    ...NO_FACTS,
+    irreversible: classifyIrreversible({ kind: "key", chord }, focus ?? null),
+  };
 }
 
 // C0 controls other than tab, newline and carriage return, and DEL. Typed through XTest such a
@@ -136,10 +177,35 @@ export function keyFacts(keys: unknown, scope: TrialScope): ActionFacts {
 // biome-ignore lint/suspicious/noControlCharactersInRegex: the control characters are the point.
 const CONTROL_CHAR = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 
-/** Typed text: refuse control characters; otherwise only the credential classifier matters. */
-function typedFacts(text: unknown, credentialInput: () => boolean): ActionFacts {
+/**
+ * Typed text: refuse control characters; otherwise the credential classifier, and the
+ * irreversible classifier (a newline typed is Enter on the focused control, a space presses a
+ * focused button).
+ */
+function typedFacts(
+  text: unknown,
+  credentialInput: () => boolean,
+  target: () => ActionSense,
+): ActionFacts {
   if (typeof text !== "string" || CONTROL_CHAR.test(text)) throw new UnrecognisedAction();
-  return { ...NO_FACTS, credentialInput: credentialInput() };
+  const irreversible: IrreversibleClassification = classifyIrreversible(
+    { kind: "type", text },
+    target(),
+  );
+  return { ...NO_FACTS, credentialInput: credentialInput(), irreversible };
+}
+
+/**
+ * The host's readers for an `AppAdapter` (#905). Each is optional; a missing one reads nothing,
+ * and an action whose classification needs that reading is held as unsure.
+ */
+export interface AdapterSense {
+  /** The control a target ref names: its role, label and (inside a dialog) the dialog's text. */
+  readonly describe?: (ref: TargetRef) => ControlInfo | null;
+  /** The control that has keyboard focus. */
+  readonly focused?: () => ControlInfo | null;
+  /** The app the adapter drives, and whether its document has unsaved changes. */
+  readonly app?: () => AppContext | null;
 }
 
 /** Reduce an `AppAdapter` action. */
@@ -147,18 +213,31 @@ export function adapterFacts(
   action: ProgramAction,
   scope: TrialScope,
   isCredentialTarget: (ref: TargetRef) => boolean,
+  readers: AdapterSense = {},
 ): ActionFacts {
   if (typeof action !== "object" || action === null) throw new UnrecognisedAction();
+  const describe = readers.describe;
+  const at = (ref: TargetRef) =>
+    sense(describe === undefined ? undefined : () => describe(ref), readers.app);
   switch (action.kind) {
-    case "click":
     case "waitFor":
       return NO_FACTS;
+    case "click":
+      return {
+        ...NO_FACTS,
+        irreversible: classifyIrreversible({ kind: "activate" }, at(action.ref)),
+      };
     case "typeText":
-      return typedFacts(action.text, () => isCredentialTarget(action.ref));
+      return typedFacts(
+        action.text,
+        () => isCredentialTarget(action.ref),
+        () => at(action.ref),
+      );
     case "setValue":
+      // Sets a field's value; commits nothing until a later activation (which is classified).
       return { ...NO_FACTS, credentialInput: isCredentialTarget(action.ref) };
     case "keyPress":
-      return keyFacts(action.keys, scope);
+      return keyFacts(action.keys, scope, sense(readers.focused, readers.app));
     default:
       throw new UnrecognisedAction();
   }
@@ -300,6 +379,8 @@ export interface AdapterGuardOptions {
   readonly trigger: PolicyTrigger & PauseGate;
   /** Host classifier: does this target ref name a credential field? */
   readonly isCredentialTarget: (ref: TargetRef) => boolean;
+  /** Host readers for the irreversible-action classifier (#905). */
+  readonly sense?: AdapterSense;
 }
 
 export function policedAppAdapter(
@@ -317,7 +398,9 @@ export function policedAppAdapter(
         guard,
         options.trigger,
         "app-adapter.act",
-        reduceFrozen(frozen, (a) => adapterFacts(a, guard.scope, options.isCredentialTarget)),
+        reduceFrozen(frozen, (a) =>
+          adapterFacts(a, guard.scope, options.isCredentialTarget, options.sense),
+        ),
       );
       if (!r.ok) return { outcome: "failed", details: refusalText(r.code, r.policyId) };
       // Unreachable (a null copy is unrecognised, so denied); kept so nothing else is forwarded.
@@ -479,22 +562,59 @@ export function frozenDesktopAction(action: unknown): GuardedDesktopAction | nul
   }
 }
 
+/**
+ * The host's readers for a desktop session (#905), from its accessibility tree or app state.
+ * Each is optional; a missing one reads nothing, and an action whose classification needs that
+ * reading is held as unsure (a coordinate click with no reader of what lies under it holds).
+ */
+export interface DesktopSense<S> {
+  /** The control at screen point (x, y). */
+  readonly describeAt?: (session: S, x: number, y: number) => ControlInfo | null;
+  /** The control that has keyboard focus. */
+  readonly describeFocus?: (session: S) => ControlInfo | null;
+  /** The foreground app, and whether its document has unsaved changes. */
+  readonly app?: (session: S) => AppContext | null;
+}
+
+/** A session's readers bound to it, as `desktopFacts` takes them. */
+export interface BoundDesktopSense {
+  readonly describeAt?: (x: number, y: number) => ControlInfo | null;
+  readonly describeFocus?: () => ControlInfo | null;
+  readonly app?: () => AppContext | null;
+}
+
+function bindDesktopSense<S>(readers: DesktopSense<S> | undefined, session: S): BoundDesktopSense {
+  if (readers === undefined) return {};
+  const { describeAt, describeFocus, app } = readers;
+  return {
+    ...(describeAt === undefined ? {} : { describeAt: (x, y) => describeAt(session, x, y) }),
+    ...(describeFocus === undefined ? {} : { describeFocus: () => describeFocus(session) }),
+    ...(app === undefined ? {} : { app: () => app(session) }),
+  };
+}
+
 export function desktopFacts(
   action: GuardedDesktopAction,
   scope: TrialScope,
   focusIsCredential: () => boolean,
   launches: ReadonlyMap<string, LaunchEntry>,
+  readers: BoundDesktopSense = {},
 ): ActionFacts {
   if (typeof action !== "object" || action === null) throw new UnrecognisedAction();
+  const focus = () => sense(readers.describeFocus, readers.app);
   switch (action.kind) {
     case "launch":
       return launchFacts(action.command, action.args, launches);
     case "typeTextGlobal":
-      return typedFacts(action.text, focusIsCredential);
-    case "clickAt":
-      return NO_FACTS;
+      return typedFacts(action.text, focusIsCredential, focus);
+    case "clickAt": {
+      const describeAt = readers.describeAt;
+      const { x, y } = action;
+      const at = sense(describeAt === undefined ? undefined : () => describeAt(x, y), readers.app);
+      return { ...NO_FACTS, irreversible: classifyIrreversible({ kind: "activate" }, at) };
+    }
     case "keyPress":
-      return keyFacts(action.keys, scope);
+      return keyFacts(action.keys, scope, focus());
     default:
       throw new UnrecognisedAction();
   }
@@ -506,6 +626,8 @@ export interface DesktopGuardOptions<S> {
   readonly focusIsCredential: (session: S) => boolean;
   /** The programs the agent may launch (`LaunchTable`). Empty: every launch is unrecognised. */
   readonly launches: LaunchTable;
+  /** Host readers for the irreversible-action classifier (#905). */
+  readonly sense?: DesktopSense<S>;
 }
 
 /**
@@ -536,7 +658,13 @@ export function policedDesktopTransport<S>(
         options.trigger,
         "desktop-transport.act",
         reduceFrozen(frozen, (a) =>
-          desktopFacts(a, guard.scope, () => options.focusIsCredential(session), launches),
+          desktopFacts(
+            a,
+            guard.scope,
+            () => options.focusIsCredential(session),
+            launches,
+            bindDesktopSense(options.sense, session),
+          ),
         ),
       );
       if (!r.ok || frozen === null) return "failed";
