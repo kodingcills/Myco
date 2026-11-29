@@ -185,6 +185,7 @@ describe("#770: the VM step names the plan's snapshot to the reset", () => {
       },
       open: () => Promise.reject(new Error("unreached")),
       probeHcu: () => Promise.reject(new Error("unreached")),
+      confirmHcu: () => Promise.reject(new Error("unreached")),
     };
     const task = PUBLISHED.find((t) => t.taskId === "fc-v1-001");
     if (task === undefined) throw new Error("fixture");
