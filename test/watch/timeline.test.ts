@@ -207,6 +207,18 @@ describe("join rule (RS-01)", () => {
     expect(pins(join_(trial))).toEqual([1]);
   });
 
+  it("records are joined in frame order, not manifest line order (#795 gap 1)", async () => {
+    // Two frames on the same anchors (no call between them), then one call: the call pins to
+    // the largest frame. The manifest lists the two records in reverse.
+    const trial = await recordTrial(R, [{ frame: "a" }, { frame: "b" }, { call: OWN }]);
+    const [r0, r1] = trial.records;
+    expect(r0?.logAfter).toEqual(r1?.logAfter);
+    expect(r0?.logBefore).toEqual(r1?.logBefore);
+    const join = join_(trial, { manifest: manifestOf([r1, r0]) });
+    expect(pins(join)).toEqual([1]);
+    if (join.joined) expect(join.frames.map((f) => f.frame)).toEqual([0, 1]);
+  });
+
   it("property: random interleavings agree with the brute-force reference", async () => {
     let seed = 0x5eed;
     const rand = () => {
@@ -480,6 +492,50 @@ describe("the shared line-count and prefix function", () => {
     const k2 = Buffer.from('{"a":1}\n\n   \nnot json\n');
     expect(currentAnchor(k2).prefixSha256).toBe(anchors[2]);
   });
+
+  it("prefixSha256 is the sha256 of the raw prefix bytes, through line k's newline (#795 gap 3)", async () => {
+    // Pinned to digests computed here from the literal prefix bytes, not to the module's own
+    // function: replay B4 and clip verify recompute this definition independently.
+    const log = Buffer.from('{"a":1}\n\n   \nnot json\n{"b":2}\n{"partial"');
+    const prefixes = [
+      "",
+      '{"a":1}\n',
+      '{"a":1}\n\n   \nnot json\n',
+      '{"a":1}\n\n   \nnot json\n{"b":2}\n',
+    ];
+    expect(logAnchors(log)).toEqual(prefixes.map((p) => sha256(Buffer.from(p, "utf8"))));
+    expect(currentAnchor(log)).toEqual({
+      lines: 3,
+      prefixSha256: sha256(Buffer.from(prefixes[3] as string)),
+    });
+    // The empty log's anchor is the sha256 of no bytes.
+    expect(currentAnchor(Buffer.alloc(0)).prefixSha256).toBe(
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    );
+    // Every anchor a real recording wrote hashes the log's bytes up to and including the
+    // newline that ends line `lines`, found here by scanning for newlines.
+    const trial = await recordTrial(R, [
+      { frame: "a" },
+      { call: OWN },
+      { frame: "b" },
+      { straddle: "c", during: OWN },
+      { call: OWN },
+      { frame: "d" },
+    ]);
+    const ends = [0];
+    for (let at = trial.log.indexOf(0x0a); at >= 0; at = trial.log.indexOf(0x0a, at + 1))
+      ends.push(at + 1);
+    expect(ends).toHaveLength(4);
+    for (const r of trial.records)
+      for (const anchor of [r.logBefore, r.logAfter])
+        expect(anchor.prefixSha256).toBe(sha256(trial.log.subarray(0, ends[anchor.lines])));
+    expect(trial.records.map((r) => [r.logBefore.lines, r.logAfter.lines])).toEqual([
+      [0, 0],
+      [1, 1],
+      [1, 2],
+      [3, 3],
+    ]);
+  });
 });
 
 describe("fail closed (RS-02)", () => {
@@ -534,6 +590,21 @@ describe("fail closed (RS-02)", () => {
       join_(
         trial,
         withRecords((r) => [{ ...r[0], frame: -1 }, r[1], r[2]]),
+      ),
+      "TL_SCHEMA",
+    );
+    // An unknown field inside a logBefore or logAfter anchor (#795 gap 4).
+    expectCode(
+      join_(
+        trial,
+        withRecords((r) => [{ ...r[0], logBefore: { ...r[0]?.logBefore, extra: 1 } }, r[1], r[2]]),
+      ),
+      "TL_SCHEMA",
+    );
+    expectCode(
+      join_(
+        trial,
+        withRecords((r) => [r[0], { ...r[1], logAfter: { ...r[1]?.logAfter, extra: 1 } }, r[2]]),
       ),
       "TL_SCHEMA",
     );
@@ -843,6 +914,9 @@ describe("the binding check on the gate's real line shapes (§1.2)", () => {
       { hasOracle: true },
       { hasCheckpoints: true },
       { hasCorrections: true },
+      // §1.2 rule b: a pre-evidence rejection has no evidence refs, even ones naming the bound
+      // run (which pass rule a on their own). #795 gap 2.
+      { evidenceRunIds: [R.runId] },
     ])
       expect(bindingHolds({ ...shape, ...deviation }, R)).toBe(false);
   });
@@ -963,6 +1037,62 @@ describe("the mock demo keeps one in-memory log and timeline per bound trial (B1
       [s02, Buffer.from(s01.log, "utf8")],
     ] as const)
       expect(joinTrial(t, log)).toEqual({ joined: false, code: "TL_LOG_BINDING" });
+  });
+});
+
+describe("the mock demo records a frame only when the observer returns its bytes (#795 gap 5)", () => {
+  // demo-df-s01's observer never returns a frame; demo-df-s02's returns one on odd steps only
+  // (and only those reach its frame source). Nothing returned means no frame was captured.
+  let report: DemoReport;
+  let frames: RenderedFrameSource;
+  const observed = new Map<string, number>();
+  beforeAll(async () => {
+    frames = renderedFrameSource(new Set(SCENARIOS.map((s) => s.runId)));
+    report = await runMockDemo({
+      outDir: mkdtempSync(join(tmpdir(), "myco-timeline-observer-")),
+      onFrame: (runId, observation) => {
+        const step = (observed.get(runId) ?? 0) + 1;
+        observed.set(runId, step);
+        if (runId === "demo-df-s01" || step % 2 === 0) return undefined;
+        const svg = todoFrameSvg(observation, step);
+        frames.push(runId, svg);
+        return svg;
+      },
+    });
+  }, 120_000);
+  const trial = (runId: string): DemoTrial => {
+    const found = report.trials.find((t) => t.runId === runId);
+    if (found === undefined) throw new Error(`no trial ${runId}`);
+    return found;
+  };
+
+  it("an observer that returns nothing for every action leaves the trial's timeline empty", () => {
+    expect(observed.get("demo-df-s01")).toBeGreaterThan(0);
+    expect(trial("demo-df-s01").timeline).toEqual([]);
+    expect(frames.count("demo-df-s01")).toBe(0);
+  });
+
+  it("skipped captures leave no record: one record per returned frame, ordinals 0..n-1, and it joins", () => {
+    const s02 = trial("demo-df-s02");
+    const steps = observed.get("demo-df-s02") ?? 0;
+    expect(steps).toBeGreaterThan(2);
+    expect(s02.timeline).toHaveLength(Math.ceil(steps / 2));
+    expect(s02.timeline).toHaveLength(frames.count("demo-df-s02"));
+    s02.timeline.forEach((record, i) => {
+      expect(record.frame).toBe(i);
+      expect(record.frameSha256).toBe(
+        sha256(frames.read("demo-df-s02", i)?.bytes ?? Buffer.alloc(0)),
+      );
+    });
+    const join = joinTimeline({
+      binding: { taskId: s02.taskId, runId: s02.runId },
+      listedRuns: new Set(report.trials.map((t) => t.runId)),
+      manifest: manifestOf(s02.timeline),
+      frameCount: frames.count(s02.runId),
+      frameBytes: (i) => frames.read(s02.runId, i)?.bytes ?? null,
+      log: Buffer.from(s02.log, "utf8"),
+    });
+    expect(join.joined).toBe(true);
   });
 });
 
