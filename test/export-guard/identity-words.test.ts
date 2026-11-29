@@ -399,6 +399,20 @@ describe("D1: the dataset README is published by hand, not by an exporter", () =
     expect(readme).toContain("exempt no account name");
   });
 
+  it("the episode format and linux-scale docs state the #609 rule (floor 2, dotted label, splits)", () => {
+    const text = (doc: string) => readFileSync(join(root, doc), "utf8").replace(/\s+/g, " ");
+    const episode = text("docs/data/episode-format.md");
+    expect(episode).toContain("at least 2 folded characters");
+    expect(episode).toContain("also on hyphens and apostrophes");
+    expect(episode).toContain("a string without whitespace (`my-box`) is one word");
+    expect(episode).toContain("first dotted label from 2 characters");
+    const linux = text("docs/product/linux-scale.md");
+    expect(linux).toContain("hyphens and apostrophes also separate words");
+    expect(linux).toContain(
+      "matched whole from 2 folded characters, and by its first dotted label",
+    );
+  });
+
   it("the shared module's comment states the same rule (verdict nit 4)", () => {
     const text = readFileSync(join(root, "src/export-guard/identity-words.ts"), "utf8").replace(
       /\s*\n\s*\*\s*/g,
