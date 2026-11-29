@@ -51,7 +51,7 @@ import { SIMULATED_FILE } from "../pilot/runner.ts";
 import { ProofExportError, type ProofRunInput, type ProofStep } from "./bundle.ts";
 import { CLOSED_ID } from "./closed.ts";
 import { parseLedgerJsonl, sha256Hex, verifyLedgerChain } from "./ledger.ts";
-import { isInside, realOf, replaceFile } from "./safe-out.ts";
+import { isInside, realOf, refuseSymlinkOut, replaceFile, resolveOut } from "./safe-out.ts";
 
 /** The #518 ledger file of an arm directory (`R1AttemptSink`, `src/pilot/ab.ts`). */
 export const PILOT_ATTEMPTS_FILE = "attempts.jsonl";
@@ -95,25 +95,34 @@ function refuseSymlink(path: string, code: string, what: string): void {
 
 /**
  * Refuse an output path that would write into the run: inside `runDir` or inside the directory
- * of its external #518 anchor (both as given and as resolved), symlinks followed on the path's
- * existing prefix. A symlink at the output path itself is refused outright (a dangling one
- * would otherwise create its target). `export-pilot` never writes into what it reads.
+ * of its external #518 anchor. The output path is resolved once, the way the kernel resolves it
+ * (`resolveOut`: a `..` after a symlink, or one the kernel could not resolve, is refused); each
+ * root is compared as the kernel and as a textual reader would reach it (`isInside`). A symlink
+ * at the output path itself is refused outright (a dangling one would otherwise create its
+ * target). `export-pilot` never writes into what it reads.
  */
 export function assertPilotOutside(runDir: string, out: string): void {
-  refuseSymlink(out, "PROOF_PILOT_OUT", "the output path");
-  const roots = [runDir, dirname(anchorPathFor(runDir)), dirname(anchorPathFor(realOf(runDir)))];
+  const target = resolveOut(out, "PROOF_PILOT_OUT");
+  refuseSymlinkOut(target, "PROOF_PILOT_OUT");
+  const realRun = realOf(runDir);
+  const roots = [
+    runDir,
+    dirname(anchorPathFor(runDir)),
+    // An unresolvable run directory is itself a root that contains everything (fail closed).
+    realRun === undefined ? runDir : dirname(anchorPathFor(realRun)),
+  ];
   for (const root of roots)
-    if (isInside(out, root)) fail("PROOF_PILOT_OUT", "the output path is inside the run");
+    if (isInside(target, root)) fail("PROOF_PILOT_OUT", "the output path is inside the run");
 }
 
 /**
  * Write a pilot bundle to `out` after `assertPilotOutside`, through a temporary file in the
- * same directory and a rename: the rename replaces the directory entry, so an existing `out`
- * that is a hard link to a run file is unlinked, never written through.
+ * real directory of the resolved target and a rename onto it: the rename replaces the directory
+ * entry, so an existing `out` that is a hard link to a run file is unlinked, never written through.
  */
 export function writePilotBundle(runDir: string, out: string, text: string): void {
   assertPilotOutside(runDir, out);
-  replaceFile(out, text);
+  replaceFile(out, text, "PROOF_PILOT_OUT");
 }
 
 /** The bytes of a regular file under the trial directory, or null when it is absent. */

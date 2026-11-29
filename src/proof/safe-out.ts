@@ -1,58 +1,183 @@
 /**
  * Track Q: where the proof CLI may write its `--out` (#737 item 3). `export-pilot` (#674, #717)
  * already refused an output inside what it reads and wrote through a temporary file and a
- * rename; `export` and `report` adopt the same two rules here:
+ * rename; `export` and `report` adopt the same rules here, and all three share them:
  *
- *  - containment (`assertOutOutside`): an `--out` that is itself a symlink (even a dangling one,
- *    which a write would follow to create its target) is refused, and so is an `--out` inside any
- *    input directory, symlinks followed on the path's existing prefix (so a symlinked parent that
- *    leads into an input directory is refused too). An input file contributes the directory it is
- *    named through and the directory of its real path (`fileRoots`), so a symlinked input file
- *    does not hide the directory it really lives in;
- *  - replace, never write through (`replaceFile`): the bytes go to a new temporary file beside
- *    `--out` (created exclusively, so a planted file or symlink there is not followed) and are
- *    renamed into place. The rename replaces the directory entry, so an existing `--out` that is a
- *    hard link to an input file is unlinked, never written through.
+ *  - kernel resolution (`realOf`): every path is resolved the way the kernel resolves it, one
+ *    component at a time from the left, each symlink followed when it is reached, so a `..` goes
+ *    up from the symlink's real TARGET, never from the link's own directory. No step removes
+ *    `dir/..` textually before `dir` is known not to be a symlink (#737 item 3, round 2 B2);
+ *  - one target (`resolveOut`): `--out` is resolved once to a real directory plus a final name.
+ *    An `--out` whose kernel resolution and textual resolution (`path.resolve`) disagree, that is
+ *    a `..` after a symlinked directory, is refused outright, as is a `..` after a directory that
+ *    does not exist, a final component of `.` or `..`, and a path that cannot be resolved (a
+ *    symlink loop, a component under a file, a parent that is a file). The containment check and the write both use the
+ *    resolved target, so they cannot reason about different files;
+ *  - containment (`assertOutOutside`): an `--out` whose resolved target is a symlink (even a
+ *    dangling one, which a write would follow to create its target) is refused, and so is an
+ *    `--out` whose resolved target lies inside any input directory. Each input directory is
+ *    resolved both ways (kernel and textual, `rootForms`), so a reader that normalises a path
+ *    textually and one that hands it to the kernel are both covered. An input FILE contributes
+ *    the directory it is named through and the directory of its real path (`fileRoots`), so a
+ *    symlinked input file does not hide the directory it really lives in. The directory of an
+ *    intermediate link in a chain of symlinks is not an input directory; the file there is a
+ *    link, and an `--out` at it is refused as a symlink;
+ *  - replace, never write through (`replaceFile`): the bytes go to a new temporary file in the
+ *    resolved target's real directory (created exclusively, so a planted file or symlink there is
+ *    not followed) and are renamed onto the resolved target. The rename replaces the directory
+ *    entry, so an existing `--out` that is a hard link to an input file is unlinked, never
+ *    written through.
  *
  * Refusals are `ProofExportError("PROOF_OUT")` with a structural message: never a path.
  */
-import { existsSync, lstatSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { lstatSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { ProofExportError } from "./bundle.ts";
 
 const fail = (code: string, message: string): never => {
   throw new ProofExportError(code, message);
 };
 
-/**
- * The real path of `p`: symlinks followed on its longest existing prefix, the rest (the parts
- * that do not exist yet, which a write would create) appended as given.
- */
-export function realOf(p: string): string {
-  let at = resolve(p);
-  const rest: string[] = [];
-  while (!existsSync(at) && dirname(at) !== at) {
-    rest.unshift(basename(at));
-    at = dirname(at);
-  }
-  return join(existsSync(at) ? realpathSync.native(at) : at, ...rest);
+/** Linux's limit on symlinks followed in one lookup (`MAXSYMLINKS`); more is ELOOP. */
+const MAX_LINKS = 40;
+
+/** The root of `p` and its components (empty and `.` components dropped, `..` kept). */
+function components(p: string): { root: string; parts: string[] } {
+  const root = parse(p).root;
+  const parts = p
+    .slice(root.length)
+    .split(sep === "\\" ? /[\\/]+/ : "/")
+    .filter((c) => c !== "" && c !== ".");
+  return { root, parts };
 }
 
-/** Whether `target` is `root` or below it, both resolved with `realOf`. */
-export function isInside(target: string, root: string): boolean {
-  const rel = relative(realOf(root), realOf(target));
+/**
+ * The real path of `p` as the kernel resolves it: components walked from the left, each symlink
+ * followed when it is reached (its target spliced in, relative to the link's real directory),
+ * each `..` taken from the real directory reached so far. Components that do not exist yet
+ * (which a write would create) are appended as given. `undefined` when the kernel could not
+ * resolve it either: a `..` after a component that does not exist, more than `MAX_LINKS`
+ * symlinks, or a lookup error other than "does not exist" (a component under a file, say).
+ */
+export function realOf(p: string): string | undefined {
+  const start = isAbsolute(p) ? p : `${realpathSync.native(process.cwd())}${sep}${p}`;
+  const { root, parts } = components(start);
+  const queue = [...parts];
+  let cur = root;
+  let existing: string | undefined; // the last existing directory, once a component is missing
+  const tail: string[] = [];
+  let links = 0;
+  while (queue.length > 0) {
+    const c = queue.shift() as string;
+    if (c === "..") {
+      if (existing !== undefined) return undefined; // the kernel: ENOENT
+      cur = dirname(cur);
+      continue;
+    }
+    if (existing !== undefined) {
+      tail.push(c);
+      continue;
+    }
+    const next = join(cur, c);
+    let isLink: boolean;
+    try {
+      isLink = lstatSync(next).isSymbolicLink();
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+      existing = cur;
+      tail.push(c);
+      continue;
+    }
+    if (!isLink) {
+      cur = next;
+      continue;
+    }
+    links += 1;
+    if (links > MAX_LINKS) return undefined;
+    const link = readlinkSync(next);
+    if (isAbsolute(link)) cur = parse(link).root;
+    queue.unshift(...components(link).parts);
+  }
+  // `cur` (or `existing`) has no symlink left in it; realpath only canonicalises it (the case of
+  // each name on a case-insensitive file system, `/var` -> `/private/var` style roots).
+  try {
+    return join(realpathSync.native(existing ?? cur), ...tail);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The forms one input directory can take: as the kernel resolves it, and as a reader that first
+ * normalises it textually (`path.resolve`, `path.join`) would reach it. Both are roots, so an
+ * `--out` is refused if either reader would read there. `undefined` (unresolvable) is kept, and
+ * `isInside` treats it as containing everything: fail closed.
+ */
+function rootForms(root: string): (string | undefined)[] {
+  return [realOf(root), realOf(resolve(root))];
+}
+
+/** Whether the resolved `target` is `root` or below it. An unresolvable root contains all. */
+function within(target: string, root: string | undefined): boolean {
+  if (root === undefined) return true;
+  const rel = relative(root, target);
   return rel === "" || !(rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel));
+}
+
+/**
+ * Whether `target` is `root` or below it, `target` resolved by the kernel and `root` in both of
+ * its forms (`rootForms`). An unresolvable `target` counts as inside: fail closed.
+ */
+export function isInside(target: string, root: string): boolean {
+  const t = realOf(target);
+  if (t === undefined) return true;
+  return rootForms(root).some((r) => within(t, r));
+}
+
+/**
+ * Split `p` into the path of its parent as written and its final name, without normalising
+ * anything. `undefined` when the final component is not a name (`.`, `..` or none).
+ */
+function splitLast(p: string): { parent: string; name: string } | undefined {
+  const { root, parts } = components(p);
+  const name = parts.at(-1);
+  if (name === undefined || name === "..") return undefined;
+  const parent = `${root}${parts.slice(0, -1).join(sep)}` || ".";
+  return { parent, name };
+}
+
+/**
+ * The single real target of an output path: its parent resolved by the kernel, plus its final
+ * name (the final component is not followed, so a symlink there stays visible to `lstat`).
+ * Refused (`code`) when it cannot be resolved, when its final component is not a name, or when
+ * the kernel and `path.resolve` would put it in different places (a `..` after a symlink).
+ */
+export function resolveOut(out: string, code = "PROOF_OUT"): string {
+  const split = splitLast(out);
+  if (split === undefined) return fail(code, "the output path does not end in a file name");
+  const parent = realOf(split.parent);
+  if (parent === undefined) return fail(code, "the output path cannot be resolved");
+  if (entryExists(parent) && !lstatSync(parent).isDirectory())
+    fail(code, "the output path cannot be resolved");
+  const textual = splitLast(resolve(out));
+  const textualParent = textual === undefined ? undefined : realOf(textual.parent);
+  if (textualParent !== parent || textual?.name !== split.name)
+    fail(code, "the output path has a .. after a symlink");
+  return join(parent, split.name);
 }
 
 /**
  * The input directories one input FILE contributes: the directory it was named through, and the
  * directory of its real path (every symlink followed, the link at the file itself included), so an
  * `--out` at, or beside, the file a symlinked input points to is refused (#737 item 3, round 2 B1).
- * A hard link has no "real" path to find; `replaceFile`'s rename never writes through one.
+ * Both are resolved the way the kernel resolves them (round 3, B2); `isInside` adds the textual
+ * form. A hard link has no "real" path to find; `replaceFile`'s rename never writes through one.
  */
 export function fileRoots(path: string): string[] {
-  const at = resolve(path);
-  return [dirname(at), dirname(realOf(at))];
+  const split = splitLast(path);
+  const named = split === undefined ? path : split.parent;
+  const real = realOf(path);
+  return [named, real === undefined ? path : dirname(real)];
 }
 
 /** Whether a directory entry exists at `path` (a symlink counts, even a dangling one). */
@@ -65,30 +190,38 @@ function entryExists(path: string): boolean {
   }
 }
 
-/**
- * Refuse an `--out` that is a symlink, or that lies inside any of `roots` (the command's input
- * directories), each compared as given and as resolved.
- */
-export function assertOutOutside(out: string, roots: readonly string[]): void {
-  if (entryExists(out) && lstatSync(out).isSymbolicLink())
-    fail("PROOF_OUT", "the output path is a symlink");
-  for (const root of roots)
-    if (isInside(out, root)) fail("PROOF_OUT", "the output path is inside an input directory");
+/** Refuse a resolved output target that is a symlink (dangling or not); absent is allowed. */
+export function refuseSymlinkOut(target: string, code: string): void {
+  if (entryExists(target) && lstatSync(target).isSymbolicLink())
+    fail(code, "the output path is a symlink");
 }
 
 /**
- * Write `text` to `out` through a temporary file in the same directory and a rename (see the
- * header). The temporary file never outlives the call.
+ * Refuse an `--out` that cannot be resolved to one target (`resolveOut`), whose target is a
+ * symlink, or whose target lies inside any of `roots` (the command's input directories, each in
+ * both of its forms).
  */
-export function replaceFile(out: string, text: string): void {
-  const temp = join(dirname(resolve(out)), `.${basename(out)}.${process.pid}.tmp`);
+export function assertOutOutside(out: string, roots: readonly string[]): void {
+  const target = resolveOut(out);
+  refuseSymlinkOut(target, "PROOF_OUT");
+  for (const root of roots)
+    if (isInside(target, root)) fail("PROOF_OUT", "the output path is inside an input directory");
+}
+
+/**
+ * Write `text` to `out` through a temporary file in the real directory of `out`'s resolved target
+ * and a rename onto that target (see the header). The temporary file never outlives the call.
+ */
+export function replaceFile(out: string, text: string, code = "PROOF_OUT"): void {
+  const target = resolveOut(out, code);
+  const temp = join(dirname(target), `.${parse(target).base}.${process.pid}.tmp`);
   // Only an entry this call created is removed: a file or symlink already at the temporary name
   // (which made the exclusive create fail) is left alone (round 1, N2).
   let created = false;
   try {
     writeFileSync(temp, text, { flag: "wx" });
     created = true;
-    renameSync(temp, out);
+    renameSync(temp, target);
     created = false;
   } finally {
     if (created) rmSync(temp, { force: true });

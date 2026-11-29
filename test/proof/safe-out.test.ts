@@ -27,7 +27,10 @@ import { type CliIo, main } from "../../src/proof/cli.ts";
 import {
   assertOutOutside,
   fileRoots,
+  isInside,
+  realOf,
   replaceFile,
+  resolveOut,
   writeOutside,
 } from "../../src/proof/safe-out.ts";
 import { sampleEpisode, sampleRun } from "./fixture.ts";
@@ -73,17 +76,18 @@ function layout() {
 }
 
 /**
- * Every entry below `dir`, for "nothing changed, nothing created": a regular file's bytes, a
- * symlink's target, a directory's kind (symlinks are not followed).
+ * Every entry below `dir`, for "nothing changed, nothing created": each entry's inode, and a
+ * regular file's bytes, a symlink's target, a directory's kind (symlinks are not followed). The
+ * inode makes a file replaced by identical bytes (a rename) count as a change.
  */
 function snapshot(dir: string): Map<string, string> {
   const files = new Map<string, string>();
   for (const name of readdirSync(dir, { recursive: true }) as string[]) {
     const p = join(dir, name);
     const st = lstatSync(p);
-    if (st.isSymbolicLink()) files.set(name, `link:${readlinkSync(p)}`);
-    else if (st.isFile()) files.set(name, readFileSync(p, "base64"));
-    else files.set(name, "dir");
+    if (st.isSymbolicLink()) files.set(name, `${st.ino}:link:${readlinkSync(p)}`);
+    else if (st.isFile()) files.set(name, `${st.ino}:${readFileSync(p, "base64")}`);
+    else files.set(name, `${st.ino}:dir`);
   }
   return files;
 }
@@ -543,5 +547,197 @@ describe("safe-out on its own", () => {
     replaceFile(out, "abc");
     expect(readFileSync(out, "utf8")).toBe("abc");
     expect(readdirSync(l.outDir)).toEqual(["y.json"]);
+  });
+});
+
+/**
+ * Round 2, B2: a `..` after a symlinked directory. The kernel follows `out/hop` to its target
+ * first and goes up from there; `path.resolve` removes `hop/..` as text. Each row of the round-2
+ * verdict's table, through `main()`: refused with PROOF_OUT, the whole tree unchanged (bytes,
+ * link targets, inodes), nothing created. Paths are raw strings: `join` would remove the `..`.
+ */
+describe("a `..` after a symlinked directory is resolved as the kernel does (#737 item 3, B2)", () => {
+  /** `root/out/hop` -> `<dir>/sub`, so `out/hop/..` is `<dir>` to the kernel and `out` as text. */
+  const hop = (outDir: string, dir: string) => {
+    mkdirSync(join(dir, "sub"));
+    symlinkSync(join(dir, "sub"), join(outDir, "hop"));
+    return `${outDir}/hop/..`;
+  };
+  /** A layout with a verified bundle in `root/bundles/b.json`. */
+  const withBundle = () => {
+    const l = layout();
+    const bundles = join(l.root, "bundles");
+    mkdirSync(bundles);
+    const bundle = join(bundles, "b.json");
+    const e = cli(["export", l.runJson, "--out", bundle]);
+    expect(e.code, e.out + e.err).toBe(0);
+    return { ...l, bundles, bundle };
+  };
+
+  it("row 1: export; --out out/hop/../RUN.json (hop -> run/sub) does not replace RUN.json", () => {
+    const l = layout();
+    const up = hop(l.outDir, l.runDir);
+    const ino = statSync(l.runJson).ino;
+    expectRefused(["export", l.runJson, "--out", `${up}/RUN.json`], [l.root]);
+    expect(statSync(l.runJson).ino).toBe(ino);
+  });
+
+  it("row 2: export; --out out/hop/../b.json (hop -> run/sub) writes nothing beside RUN.json", () => {
+    const l = layout();
+    const up = hop(l.outDir, l.runDir);
+    expectRefused(["export", l.runJson, "--out", `${up}/b.json`], [l.root]);
+    expect(existsSync(join(l.runDir, "b.json"))).toBe(false);
+    expect(existsSync(join(l.outDir, "b.json"))).toBe(false);
+  });
+
+  it("row 3: export; --out out/hop/../frame-0001.png (hop -> evidence/sub) keeps the evidence", () => {
+    const l = layout();
+    const up = hop(l.outDir, l.evDir);
+    const ino = statSync(l.frame).ino;
+    expectRefused(["export", l.runJson, "--out", `${up}/frame-0001.png`], [l.root]);
+    expect(statSync(l.frame).ino).toBe(ino);
+  });
+
+  it("row 4: report; --out out/hop/../b.json (hop -> bundles/sub) keeps the bundle", () => {
+    const l = withBundle();
+    const up = hop(l.outDir, l.bundles);
+    const ino = statSync(l.bundle).ino;
+    expectRefused(["report", l.bundle, "--out", `${up}/b.json`], [l.root]);
+    expect(statSync(l.bundle).ino).toBe(ino);
+  });
+
+  it("row 5: export of out/hop/../RUN.json (read from run/); --out run/RUN.json is refused", () => {
+    const l = layout();
+    const up = hop(l.outDir, l.runDir);
+    expectRefused(["export", `${up}/RUN.json`, "--out", l.runJson], [l.root]);
+  });
+
+  it("row 6: export of out/hop/../RUN.json; --out run/b.json is refused", () => {
+    const l = layout();
+    const up = hop(l.outDir, l.runDir);
+    expectRefused(["export", `${up}/RUN.json`, "--out", join(l.runDir, "b.json")], [l.root]);
+    expect(existsSync(join(l.runDir, "b.json"))).toBe(false);
+  });
+
+  it("row 7: report of out/hop/../b.json (read from bundles/); --out bundles/b.json is refused", () => {
+    const l = withBundle();
+    const up = hop(l.outDir, l.bundles);
+    expectRefused(["report", `${up}/b.json`, "--out", l.bundle], [l.root]);
+  });
+
+  it("row 8: report --episode out/hop/../episode.json; --out episode/episode.json is refused", () => {
+    const l = withBundle();
+    const up = hop(l.outDir, l.epDir);
+    const argv = ["report", l.bundle, "--episode", `${up}/episode.json`, "--out", l.episode];
+    expectRefused(argv, [l.root]);
+    // Beside the real episode too.
+    const beside = ["report", l.bundle, "--episode", `${up}/episode.json`, "--out"];
+    expectRefused([...beside, join(l.epDir, "r.html")], [l.root]);
+  });
+
+  it("control: the same hop without `..` is refused (the symlinked directory itself)", () => {
+    const l = layout();
+    hop(l.outDir, l.evDir);
+    expectRefused(["export", l.runJson, "--out", `${l.outDir}/hop/b.json`], [l.root]);
+  });
+
+  it("fail closed: a `..` after a symlink is refused even when both readings are outside every input", () => {
+    const l = layout();
+    const elsewhere = join(l.root, "elsewhere");
+    mkdirSync(elsewhere);
+    const up = hop(l.outDir, elsewhere);
+    expectRefused(["export", l.runJson, "--out", `${up}/b.json`], [l.root]);
+    const r = cli(["export", l.runJson, "--out", `${up}/b.json`]);
+    expect(JSON.parse(r.out).message ?? r.out).not.toContain(l.root);
+  });
+
+  it("fail closed: a `..` after a directory that does not exist is refused (the kernel: ENOENT)", () => {
+    const l = layout();
+    expectRefused(["export", l.runJson, "--out", `${l.outDir}/no-such/../b.json`], [l.root]);
+  });
+
+  it("control: a `..` after a real directory is allowed, and the write lands where the kernel puts it", () => {
+    const l = layout();
+    mkdirSync(join(l.outDir, "sub"));
+    const r = cli(["export", l.runJson, "--out", `${l.outDir}/sub/../b.json`]);
+    expect(r.code, r.out + r.err).toBe(0);
+    expect(existsSync(join(l.outDir, "b.json"))).toBe(true);
+    expect(readdirSync(l.outDir).sort()).toEqual(["b.json", "sub"]);
+    // And an input named with such a `..` exports as usual.
+    const r2 = cli(["export", `${l.runDir}/../run/RUN.json`, "--out", join(l.outDir, "c.json")]);
+    expect(r2.code, r2.out + r2.err).toBe(0);
+  });
+
+  it("an input whose `..` follows a symlink also guards the directory a textual reader would use", () => {
+    // Kernel: `out/hop/..` is run/; as text it is out/. Both are input directories.
+    const l = layout();
+    const up = hop(l.outDir, l.runDir);
+    expectRefused(["export", `${up}/RUN.json`, "--out", join(l.outDir, "b.json")], [l.root]);
+  });
+});
+
+describe("kernel path resolution on its own (#737 item 3, B2)", () => {
+  it("realOf goes up from a symlink's target, not from the link's directory", () => {
+    const l = layout();
+    mkdirSync(join(l.runDir, "sub"));
+    symlinkSync(join(l.runDir, "sub"), join(l.outDir, "hop"));
+    expect(realOf(`${l.outDir}/hop/..`)).toBe(realpathSync.native(l.runDir));
+    expect(realOf(`${l.outDir}/hop/../RUN.json`)).toBe(realpathSync.native(l.runJson));
+    // A relative link target is taken from the link's real directory.
+    symlinkSync("../run/sub", join(l.outDir, "rel"));
+    expect(realOf(`${l.outDir}/rel/../RUN.json`)).toBe(realpathSync.native(l.runJson));
+    // Missing components after the last existing directory are appended as given.
+    expect(realOf(`${l.outDir}/hop/new/x.json`)).toBe(
+      join(realpathSync.native(l.runDir), "sub", "new", "x.json"),
+    );
+    expect(isInside(`${l.outDir}/hop/../b.json`, l.runDir)).toBe(true);
+    expect(isInside(`${l.outDir}/hop/../b.json`, l.outDir)).toBe(false);
+  });
+
+  it("realOf is undefined where the kernel fails: `..` after a missing dir, a loop, a name under a file", () => {
+    const l = layout();
+    expect(realOf(`${l.outDir}/no-such/../x`)).toBeUndefined();
+    symlinkSync(join(l.outDir, "b"), join(l.outDir, "a"));
+    symlinkSync(join(l.outDir, "a"), join(l.outDir, "b"));
+    expect(realOf(join(l.outDir, "a", "x"))).toBeUndefined();
+    expect(realOf(join(l.runJson, "x"))).toBeUndefined();
+  });
+
+  it("unresolvable paths fail closed: refused as --out, and contain everything as a root", () => {
+    const l = layout();
+    symlinkSync(join(l.outDir, "b"), join(l.outDir, "a"));
+    symlinkSync(join(l.outDir, "a"), join(l.outDir, "b"));
+    expect(codeOf(() => resolveOut(join(l.outDir, "a", "x.json")))).toBe("PROOF_OUT");
+    expect(codeOf(() => resolveOut(join(l.runJson, "x.json")))).toBe("PROOF_OUT");
+    expect(codeOf(() => resolveOut(`${l.outDir}/..`))).toBe("PROOF_OUT");
+    // An unresolvable target is inside; an unresolvable root contains any target.
+    expect(isInside(join(l.runJson, "x"), l.outDir)).toBe(true);
+    expect(isInside(join(l.root, "anywhere.json"), join(l.runJson, "x"))).toBe(true);
+    // fileRoots of an unresolvable file falls back to the path itself, which then contains all.
+    const roots = fileRoots(join(l.outDir, "a", "f.json"));
+    expect(codeOf(() => assertOutOutside(join(l.root, "anywhere.json"), roots))).toBe("PROOF_OUT");
+  });
+
+  it("resolveOut gives the real directory plus the final name, the final link not followed", () => {
+    const l = layout();
+    symlinkSync(l.runJson, join(l.outDir, "link.json"));
+    expect(resolveOut(join(l.outDir, "link.json"))).toBe(
+      join(realpathSync.native(l.outDir), "link.json"),
+    );
+    expect(codeOf(() => assertOutOutside(join(l.outDir, "link.json"), []))).toBe("PROOF_OUT");
+  });
+
+  it("replaceFile writes to the resolved target, its temp file in the target's real directory", () => {
+    const l = layout();
+    mkdirSync(join(l.outDir, "sub"));
+    replaceFile(`${l.outDir}/sub/../y.json`, "abc");
+    expect(readFileSync(join(l.outDir, "y.json"), "utf8")).toBe("abc");
+    expect(readdirSync(l.outDir).sort()).toEqual(["sub", "y.json"]);
+    // A `..` after a symlink is refused by the write itself, before any byte is written.
+    mkdirSync(join(l.runDir, "sub"));
+    symlinkSync(join(l.runDir, "sub"), join(l.outDir, "hop"));
+    const before = snapshot(l.root);
+    expect(codeOf(() => replaceFile(`${l.outDir}/hop/../RUN.json`, "x"))).toBe("PROOF_OUT");
+    expect(snapshot(l.root)).toEqual(before);
   });
 });
