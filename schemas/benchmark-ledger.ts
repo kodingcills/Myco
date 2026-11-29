@@ -182,7 +182,24 @@ export const benchmarkArmRowSchema: JsonSchema = {
       type: "object",
       additionalProperties: false,
       required: ["modelUsd", "wallClockS", "vmS"],
-      properties: { modelUsd: nullableNumber, wallClockS: nullableNumber, vmS: nullableNumber },
+      properties: {
+        modelUsd: nullableNumber,
+        wallClockS: nullableNumber,
+        vmS: nullableNumber,
+        // #751 (speed plan L0): per-phase timing in ms, written by the pilot runner. Optional
+        // (rows written before #751 carry none) and measurement only: no check decides on them.
+        // Meanings: `src/pilot/phase-timing.ts`.
+        resetMs: nullableNumber,
+        deployMs: nullableNumber,
+        openMs: nullableNumber,
+        seedMs: nullableNumber,
+        agentMs: nullableNumber,
+        modelMs: nullableNumber,
+        captureMs: nullableNumber,
+        postStopGateMs: nullableNumber,
+        startWaitMs: nullableNumber,
+        startSpacingMs: nullableNumber,
+      },
     },
     /**
      * Present only on rows from an experiment run, never on evidence rows (TIF-274 / track B;
