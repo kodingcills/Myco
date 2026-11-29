@@ -101,7 +101,12 @@ describe("parity (§1.3): C1+I is C1 plus exactly the four state tools", () => {
 
   it("uses the R1 pilot's headless flags, and the pre-registered model", () => {
     const flags = (argv: readonly string[]) => argv.filter((x) => x.startsWith("-")).sort();
-    expect(flags(plan("C1").argv)).toEqual(flags(ARGV_TEMPLATE));
+    // #742 round 3: the R1 pilot added `--verbose` (output only) so its harness can read every
+    // tool call the agent made against the myco-hcu actuator. C1/C1+I have no actuator and
+    // read the single json result, so that one flag is the only, recorded, difference.
+    expect(ARGV_TEMPLATE).toContain("--verbose");
+    expect(plan("C1").argv).not.toContain("--verbose");
+    expect(flags(plan("C1").argv)).toEqual(flags(ARGV_TEMPLATE.filter((f) => f !== "--verbose")));
     const p = plan("C1").argv;
     expect(p[p.indexOf("--model") + 1]).toBe(MODEL);
     expect(p[p.indexOf("--tools") + 1]).toBe("");
