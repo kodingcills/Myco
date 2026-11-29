@@ -1159,7 +1159,18 @@ describe("#918: the policy-record checker in every read order (#809 round-3 verd
     expect(lengthReads).toBe(1);
   });
 
-  it("scope 5, claim :165 (X1-X5, X7): the checks, the consistency rule and the stored copy use the locals only: no field is read by get, and each value is taken once, through its descriptor", async () => {
+  type Rec = typeof REC;
+
+  /**
+   * One trial whose guard returns `rec` with the record, its decisions, its list and every entry
+   * wrapped in a proxy that counts each `get` and each descriptor read. It must land `rec` as
+   * given, with no `get` at all and each value read through its descriptor exactly as often as
+   * `snapshot` reads it: twice per object field (once by the engine inside `Object.keys`, its
+   * enumerability probe, whose value is discarded; once for the copy that every check and the
+   * stored record use), once for the list's length and once per element (the list is never passed
+   * to `Object.keys`). A third read anywhere is a re-read.
+   */
+  async function expectLocalsOnly(rec: Rec): Promise<void> {
     const gets: string[] = [];
     const descriptorReads: Record<string, number> = {};
     const counting = <T extends object>(name: string, target: T): T =>
@@ -1176,32 +1187,219 @@ describe("#918: the policy-record checker in every read order (#809 round-3 verd
       });
     const r = await attempt("counting", () =>
       counting("record", {
-        ...REC,
-        decisions: counting("decisions", { ...REC.decisions }),
+        ...rec,
+        decisions: counting("decisions", { ...rec.decisions }),
         entries: counting(
           "entries",
-          REC.entries.map((x, i) => counting(`entries[${i}]`, { ...x })),
+          rec.entries.map((x, i) => counting(`entries[${i}]`, { ...x })),
         ),
       }),
     );
-    expect(r).toEqual({ policy: REC });
+    expect(r).toEqual({ policy: rec });
     // No value is ever taken by a `get`: not a field of the record, of its decisions or of an
     // entry, not the list's length and not an element.
     expect(gets).toEqual([]);
-    // Each object's field is read through its descriptor exactly twice: once by the engine inside
-    // `Object.keys` (its enumerability probe, whose value is discarded) and once for the copy that
-    // every check and the stored record use. The list's length and each element are read once
-    // (the list is never passed to `Object.keys`). A third read anywhere is a re-read.
     const expected: Record<string, number> = {};
-    for (const k of Object.keys(REC)) expected[`record.${k}`] = 2;
-    for (const k of Object.keys(REC.decisions)) expected[`decisions.${k}`] = 2;
+    for (const k of Object.keys(rec)) expected[`record.${k}`] = 2;
+    for (const k of Object.keys(rec.decisions)) expected[`decisions.${k}`] = 2;
     expected["entries.length"] = 1;
-    for (const [i, x] of REC.entries.entries()) {
+    for (const [i, x] of rec.entries.entries()) {
       expected[`entries.${i}`] = 1;
       for (const k of Object.keys(x)) expected[`entries[${i}].${k}`] = 2;
     }
     expect(descriptorReads).toEqual(expected);
+  }
+
+  it("scope 5, claim :165 on the untruncated record (X1-X5, X7): the field checks, the entry checks, the untruncated arm of the consistency rule and the stored copy take no value by get, and read each value through its descriptor only as often as snapshot does", async () => {
+    expect(REC.truncated).toBe(false);
+    await expectLocalsOnly(REC);
   });
+
+  // Round 2, D1: every record above is untruncated, so under a proxy the checker only ever took
+  // the untruncated arm of the consistency rule. The two records below take the truncated arm:
+  // exactly the cap of valid entries (REC's five, which cover every code rule, then allow
+  // entries), and counts past the cap with no kind below its tally. Two are needed because one
+  // swapped count cannot both keep the total past the cap and drop a kind below its tally, and
+  // also bring the total down to exactly the cap with every kind at or above its tally.
+  /** The cap of valid entries: REC's five, then allow entries numbered 6..cap. */
+  const truncatedEntries = (): Entry[] => [
+    ...REC.entries.map((x) => ({ ...x })),
+    ...Array.from({ length: EPISODE_POLICY_MAX_ENTRIES - REC.entries.length }, (_, i) =>
+      allowAt(i + 1 + REC.entries.length),
+    ),
+  ];
+  /** The tally of `truncatedEntries()`. */
+  const T_TALLY = {
+    allow: REC.decisions.allow + EPISODE_POLICY_MAX_ENTRIES - REC.entries.length,
+    deny: REC.decisions.deny,
+    requireApproval: REC.decisions.requireApproval,
+  };
+  const truncatedRec = (decisions: Rec["decisions"]): Rec => ({
+    ...REC,
+    truncated: true,
+    decisions,
+    entries: truncatedEntries(),
+  });
+
+  interface Truncated {
+    readonly name: string;
+    /** A valid truncated record. */
+    readonly rec: Rec;
+    /** Swapped counts, each refused on its own by the truncated arm (or the size bound). */
+    readonly counts: [string, unknown][];
+  }
+  const TRUNCATED: readonly Truncated[] = [
+    {
+      // One allow counted past the cap: the total is the cap plus one.
+      name: "edge",
+      rec: truncatedRec({ ...T_TALLY, allow: T_TALLY.allow + 1 }),
+      // A total of exactly the cap, every kind at its tally: nothing was dropped. V13 (a total
+      // re-summed from the decisions object) lands this.
+      counts: [["allow", T_TALLY.allow]],
+    },
+    {
+      // Ten of each kind counted past the cap: a kind can fall below its tally while the total
+      // stays past the cap.
+      name: "wide",
+      rec: truncatedRec({
+        allow: T_TALLY.allow + 10,
+        deny: T_TALLY.deny + 10,
+        requireApproval: T_TALLY.requireApproval + 10,
+      }),
+      // A kind counted below its tally. V2 (the three counts re-read from the decisions object)
+      // lands these.
+      counts: [
+        ["allow", T_TALLY.allow - 1],
+        ["deny", T_TALLY.deny - 1],
+        ["requireApproval", T_TALLY.requireApproval - 1],
+        ["allow", EPISODE_POLICY_MAX_DECISIONS],
+      ],
+    },
+  ];
+  const freshOf = (rec: Rec) => (): Rec => ({
+    ...rec,
+    decisions: { ...rec.decisions },
+    entries: truncatedEntries(),
+  });
+
+  // Each swapped value fails on its own, so a checker that saw it refuses, and one that never saw
+  // it lands the record as given.
+  const T_TOP: [string, unknown][] = [
+    ["truncated", false],
+    ["decisions", { ...T_TALLY }],
+    ["decisions", { ...T_TALLY, allow: T_TALLY.allow - 1, deny: T_TALLY.deny + 50 }],
+  ];
+  const T_LIST: [string, unknown][] = [
+    // Fewer entries than the cap. V1 (a `get` of the list's length) lands these.
+    ["length", REC.entries.length],
+    ["length", EPISODE_POLICY_MAX_ENTRIES - 1],
+    ["length", 0],
+    ["length", EPISODE_POLICY_MAX_ENTRIES + 1],
+  ];
+
+  function truncatedCases(t: Truncated, order: Order): Case[] {
+    const fresh = freshOf(t.rec);
+    const out: Case[] = [];
+    for (let n = 1; n <= MAX_N; n++) {
+      const at = `, swapped ${ORDER_TEXT[order]} (N = ${n})`;
+      const mustRefuse = (order === "from" && n === 1) || (order === "until" && n === MAX_N);
+      for (const [j, [f, v]] of T_TOP.entries())
+        out.push({
+          label: `${t.name}: record.${f} #${j}${at}`,
+          mustRefuse,
+          make: () => swapping(fresh(), f, v, order, n),
+        });
+      for (const [j, [f, v]] of t.counts.entries())
+        out.push({
+          label: `${t.name}: decisions.${f} #${j}${at}`,
+          mustRefuse,
+          make: () => {
+            const r = fresh();
+            return { ...r, decisions: swapping(r.decisions, f, v, order, n) };
+          },
+        });
+      for (const [j, [f, v]] of T_LIST.entries())
+        out.push({
+          label: `${t.name}: entries.${f} #${j}${at}`,
+          mustRefuse,
+          make: () => {
+            const r = fresh();
+            return { ...r, entries: swapping(r.entries, f, v, order, n) };
+          },
+        });
+    }
+    return out;
+  }
+
+  it("round 2, D1: both truncated records are read as given, and every swapped value, given plainly, is refused", () => {
+    expect(T_TALLY.deny).toBeGreaterThan(0);
+    expect(T_TALLY.requireApproval).toBeGreaterThan(0);
+    for (const t of TRUNCATED) {
+      expect(t.rec.entries, t.name).toHaveLength(EPISODE_POLICY_MAX_ENTRIES);
+      const { allow, deny, requireApproval } = t.rec.decisions;
+      expect(allow + deny + requireApproval, t.name).toBeGreaterThan(EPISODE_POLICY_MAX_ENTRIES);
+      const fresh = freshOf(t.rec);
+      expect(readGatedPolicy(structural(fresh), TRIAL), t.name).toEqual({
+        ok: true,
+        record: t.rec,
+      });
+      // The probe below compares like with like: each swap alone is a refusal.
+      const plain: [string, () => unknown][] = [
+        ...t.counts.map(([f, v]): [string, () => unknown] => [
+          `decisions.${f} = ${String(v)}`,
+          () => ({ ...fresh(), decisions: { ...t.rec.decisions, [f]: v } }),
+        ]),
+        ...T_TOP.map(([f, v]): [string, () => unknown] => [
+          `record.${f}`,
+          () => ({ ...fresh(), [f]: v }),
+        ]),
+        ...T_LIST.map(([, v]): [string, () => unknown] => [
+          `entries.length = ${String(v)}`,
+          () => {
+            const r = fresh();
+            const len = v as number;
+            const entries =
+              len <= r.entries.length
+                ? r.entries.slice(0, len)
+                : [...r.entries, allowAt(r.entries.length + 1)];
+            return { ...r, entries };
+          },
+        ]),
+      ];
+      for (const [label, make] of plain)
+        expect(readGatedPolicy(structural(make), TRIAL).ok, `${t.name}: ${label}`).toBe(false);
+    }
+  });
+
+  for (const order of ORDERS)
+    it(`round 2, D1 (V1, V2, V13): on a truncated record, a count, \`truncated\`, the decisions object or the list's length swapped ${ORDER_TEXT[order]} is refused by a listed code or lands exactly the record as given`, async () => {
+      for (const t of TRUNCATED) {
+        let landed = 0;
+        let refused = 0;
+        for (const { label, mustRefuse, make } of truncatedCases(t, order)) {
+          const r = await attempt(label, make);
+          if ("refused" in r) {
+            refused += 1;
+            continue;
+          }
+          expect(mustRefuse, `${label}: admitted though every read was swapped`).toBe(false);
+          // What is stored is what was checked: the record as given, never the swapped value.
+          expect(r.policy, label).toEqual(t.rec);
+          expect(Object.isFrozen(r.policy), label).toBe(true);
+          landed += 1;
+        }
+        // The probe is not degenerate: some reads landed and some were refused in this order.
+        expect(landed, t.name).toBeGreaterThan(0);
+        expect(refused, t.name).toBeGreaterThan(0);
+      }
+    }, 120_000);
+
+  it("round 2, D1, claim :165 on both truncated records (V1, V2, V13): the field checks, the entry checks, the truncated arm of the consistency rule and the stored copy take no value by get, and read each value through its descriptor only as often as snapshot does", async () => {
+    for (const t of TRUNCATED) {
+      expect(t.rec.truncated, t.name).toBe(true);
+      await expectLocalsOnly(t.rec);
+    }
+  }, 120_000);
 });
 
 describe("the episode: harness.policy comes from the guard, never the caller", () => {
