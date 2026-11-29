@@ -316,7 +316,9 @@ describe("ghCli: a hung gh is killed and the lookup fails closed (#676 round 2, 
     timeout: 30_000,
   }, async () => {
     const dir = mkdtempSync(join(tmpdir(), "myco-hung-gh-"));
-    writeFileSync(join(dir, "gh"), "#!/bin/sh\nexec sleep 60\n");
+    // Sleeps 4 s then answers nothing: without the kill it would end as GH_NOT_JSON after 4 s,
+    // so a missing timeout fails the assertions below promptly, never by a test timeout.
+    writeFileSync(join(dir, "gh"), "#!/bin/sh\nexec sleep 4\n");
     chmodSync(join(dir, "gh"), 0o755);
     const saved = process.env.PATH;
     process.env.PATH = `${dir}:${saved ?? "/usr/bin:/bin"}`;
@@ -325,7 +327,7 @@ describe("ghCli: a hung gh is killed and the lookup fails closed (#676 round 2, 
       await expect(ghCliWithTimeout(300)("repos/x/y/actions/runs", {})).rejects.toThrow(
         "GH_FAILED",
       );
-      expect(Date.now() - t0).toBeLessThan(10_000);
+      expect(Date.now() - t0).toBeLessThan(3_000);
     } finally {
       process.env.PATH = saved;
     }
