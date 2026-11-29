@@ -16,7 +16,9 @@
  *    one trial; every mid-run call stays `uncertain` (the capture happens after the stop);
  *  - every failure of the VM step (reset, deploy, channel, seed, the pre-agent HCU check, read-back) is a `HarnessFault` with a
  *    fixed, code-only message, never an agent outcome. The read-back never substitutes bytes:
- *    an unreadable document is a fault, not an empty document.
+ *    an unreadable document is a fault, not an empty document;
+ *  - HCU lost AFTER the agent started (#743, `assertHcuHeld`) is the same kind of fault,
+ *    raised after the agent stopped and before the capture, so the partial run is never scored.
  *
  * The reset's boot class (#546's cold-boot guard: `reset-trial-vm: boot class=<cold|fast>`) is
  * reported on the agent report as `resetBootClass`, so the corrections A/B's sticky boot-class
@@ -36,8 +38,16 @@ import type { CaptureInput } from "../integrity/vault.ts";
 import { AgentClient, SshTunnel } from "../win/agent-client.ts";
 import { type ClaudeDriverOptions, claudeDriver, type SpawnFn } from "./claude-transport.ts";
 import { checkTrialSnapshot } from "./config.ts";
+import type { TokenUsage } from "./cost.ts";
 import { HCU_GUEST_COMMAND } from "./hcu-actuator.ts";
-import { HCU_PROBE_TIMEOUT_MS, type HcuSpawn, openHcuSession, probeHcuDesktop } from "./hcu-ssh.ts";
+import { readActuatorRecord } from "./hcu-actuator-record.ts";
+import {
+  confirmHcuDesktop,
+  HCU_PROBE_TIMEOUT_MS,
+  type HcuSpawn,
+  openHcuSession,
+  probeHcuDesktop,
+} from "./hcu-ssh.ts";
 import { NO_TRANSPORT_PHASES, type TransportPhases } from "./phase-timing.ts";
 import {
   type AgentReport,
@@ -81,13 +91,22 @@ export interface VmBackend {
   open(): Promise<GuestChannel>;
   /**
    * The pre-agent HCU check (lead ruling 13:38Z, B1): resolves only once HCU in the reset guest
-   * answered over the agent's own channel (the actuator's attach command) AND produced one
+   * answered over the actuator's channel command line (its attach command) AND produced one
    * screenshot of the interactive desktop, after at most `HCU_WARMUP_ATTEMPTS` screenshot
    * attempts (the bounded warm-up, lead ruling 15:44Z). Any other result rejects. `log` is the
    * harness log; every line written to it is a code. The real backend runs `probeHcuDesktop`
    * (`src/pilot/hcu-ssh.ts`).
    */
   probeHcu(log: (line: string) => void): Promise<void>;
+  /**
+   * The POST-AGENT HCU backstop (#743 round 2, B1): after the agent stopped, resolves only once
+   * HCU answered over a NEW session with the actuator's command line and produced ONE
+   * screenshot (no warm-up). It does not check the agent's own session: the actuator's record
+   * does (#743 round 3, `assertHcuHeld`). Any other result rejects, and `assertHcuHeld` turns
+   * that into a harness fault. `log` lines are codes. The real backend runs
+   * `confirmHcuDesktop` (`src/pilot/hcu-ssh.ts`).
+   */
+  confirmHcu(log: (line: string) => void): Promise<void>;
 }
 
 export const DEFAULT_GUEST_ROOT = "C:\\myco\\pilot";
@@ -162,7 +181,76 @@ export const VM_FAULT = {
   read: "the persisted document could not be read back from the guest",
   hcu: "hcu-unreachable: HCU produced no screenshot of the interactive desktop before the agent",
   hcuTimeout: "the trial deadline passed before the HCU check",
+  hcuLost: "hcu-lost: HCU was lost after the agent started",
+  actuatorRecord: "hcu-lost: the actuator left no session record in the trial directory",
 } as const;
+
+/** The harness-log line for a mid-trial HCU loss (#743). Codes only. */
+export const HCU_LOSS_LOG = (cause: string) => `hcu-loss: ${cause}`;
+
+/** The harness-log cause of a failed post-agent HCU check (#743 round 2, B1). */
+export const HCU_FINAL_CHECK_CAUSE = "final-check";
+
+/**
+ * The harness-log cause of a record that says `unconfirmed` (#743 round 3): something was sent
+ * on the agent's own session and that session never showed a screenshot after it.
+ */
+export const HCU_UNCONFIRMED_CAUSE = "unconfirmed";
+
+/**
+ * #743: after the agent stopped, and before anything is captured or scored, the actuator's
+ * session record (`./hcu-actuator-record.ts`) decides whether the agent's outcome can stand.
+ * HCU lost mid-trial is a HARNESS fault, `transport-error` with a fixed code-only message, the
+ * same mechanism as the pre-agent check: the attempt is kept and re-runs in place under the
+ * runner's attempt and abort rules, and the agent's claim is never scored. The agent's token
+ * usage is kept on the fault for cost accounting.
+ *
+ * #743 round 3, B1: the record is checked against the agent's OWN session. Accepted only:
+ *  - `held`: the agent's own session (the actuator's one `ssh` child) produced a screenshot
+ *    after the last thing sent on it, and it never ended while the actuator served (an end is
+ *    latched `lost`/`session-exit` at once); or
+ *  - `idle`: the actuator never opened a session (the agent touched no GUI tool), so there was
+ *    no session of the agent's to lose.
+ * Everything else is the fault: `lost` (any cause, including `session-exit`), `unconfirmed`
+ * (logged `unconfirmed`: the actuator died or was stopped between sending something and its
+ * session showing a screenshot), a missing record (`VM_FAULT.actuatorRecord`: loss could not
+ * have been reported) or an unreadable one. Fail closed.
+ *
+ * Then, for `held` and `idle` alike, the fresh-session backstop (`VmBackend.confirmHcu`, round
+ * 2): one screenshot over a NEW session with the same command line. It cannot vouch for the
+ * agent's session (that is the record's job); it catches an HCU dead for everyone. A failure is
+ * the same fault (`VM_FAULT.hcuLost`, logged `final-check`).
+ */
+export async function assertHcuHeld(
+  trialDir: string,
+  usage: TokenUsage | null,
+  backend: Pick<VmBackend, "confirmHcu">,
+  log: (line: string) => void,
+): Promise<void> {
+  const record = readActuatorRecord(trialDir);
+  if (record.state !== "held" && record.state !== "idle") {
+    log(
+      HCU_LOSS_LOG(
+        record.state === "lost"
+          ? record.cause
+          : record.state === "unconfirmed"
+            ? HCU_UNCONFIRMED_CAUSE
+            : "no-record",
+      ),
+    );
+    throw new HarnessFault(
+      "transport-error",
+      record.state === "missing" ? VM_FAULT.actuatorRecord : VM_FAULT.hcuLost,
+      usage,
+    );
+  }
+  try {
+    await backend.confirmHcu(log);
+  } catch {
+    log(HCU_LOSS_LOG(HCU_FINAL_CHECK_CAUSE));
+    throw new HarnessFault("transport-error", VM_FAULT.hcuLost, usage);
+  }
+}
 
 /** One attempt's VM step: `prepare` before the agent, `capture` after it stopped. */
 export class VmTrialStep {
@@ -323,7 +411,8 @@ export class VmTrialStep {
 
 /**
  * The live driver: `claudeDriver` (subscription only; API-key paths refused) with the VM step
- * around it. Per attempt: reset, deploy, open, seed, the pre-agent HCU check, run the agent, then capture from the guest. The report
+ * around it. Per attempt: reset, deploy, open, seed, the pre-agent HCU check, run the agent,
+ * the mid-trial HCU check (#743, `assertHcuHeld`), then capture from the guest. The report
  * carries the reset's boot class.
  */
 export function liveVmDriver(
@@ -350,6 +439,12 @@ export function liveVmDriver(
           try {
             await step.prepare();
             await t.runAgent(plan, gate);
+            // #743: HCU lost after the agent started is a harness fault, never its outcome:
+            // the actuator's record, then (round 2, B1) one fresh harness screenshot.
+            const log = vm.log ?? (() => {});
+            await assertHcuHeld(ctx.trialDir, t.report().usage, vm.backend, (line) =>
+              log(`${ctx.trialKey}: ${line}`),
+            );
           } catch (error) {
             await step.close();
             steps.delete(ctx.trialKey);
@@ -586,11 +681,14 @@ export interface RealVmBackendOptions {
 }
 
 /**
- * The real backend's pre-agent HCU check (#733 B1): the actuator's own SSH channel and command
- * (`ACTUATOR_SERVER_TEMPLATE` carries the same `HCU_GUEST_COMMAND`; pinned equal by test), so
- * the probe sees what the agent will see. Connect, initialise, the bounded screenshot warm-up,
- * all inside one bound. Exported so a test drives it through a fake `ssh`
- * (`test/pilot/hcu-ssh.test.ts`).
+ * The real backend's pre-agent HCU check (#733 B1): the actuator's own SSH channel
+ * (`openHcuSession`), command (`ACTUATOR_SERVER_TEMPLATE` carries the same `HCU_GUEST_COMMAND`;
+ * pinned equal by test) and `ssh` environment (#750: `openHcuSession` gives `ssh` only the
+ * allowlisted names, `hcuSshEnv`, the same names the actuator's `ssh` gets under Claude Code's
+ * child allowlist; pinned by `test/pilot/hcu-ssh-env.test.ts`), so the probe sees what the
+ * agent will see. Connect, initialise, the bounded screenshot warm-up, all inside one bound.
+ * `envSource` is the harness's environment (default: this process's); tests pass a fake one.
+ * Exported so a test drives it through a fake `ssh` (`test/pilot/hcu-ssh.test.ts`).
  */
 export function realHcuProbe(
   spawn: HcuSpawn,
@@ -598,11 +696,35 @@ export function realHcuProbe(
   log: (line: string) => void,
   timeoutMs: number = HCU_PROBE_TIMEOUT_MS,
   sleep?: (ms: number) => Promise<void>,
+  envSource?: Readonly<Record<string, string | undefined>>,
 ): Promise<void> {
-  return probeHcuDesktop(() => openHcuSession(spawn, HCU_GUEST_COMMAND, home), timeoutMs, {
+  return probeHcuDesktop(
+    () => openHcuSession(spawn, HCU_GUEST_COMMAND, home, envSource),
+    timeoutMs,
+    {
+      log,
+      ...(sleep === undefined ? {} : { sleep }),
+    },
+  );
+}
+
+/**
+ * The real backend's post-agent HCU check (#743 round 2, B1): the same channel, command and
+ * `ssh` environment as the probe and the actuator (`openHcuSession`), one screenshot, no
+ * warm-up (`confirmHcuDesktop`). Exported so a test drives it through a fake `ssh`.
+ */
+export function realHcuConfirm(
+  spawn: HcuSpawn,
+  home: string,
+  log: (line: string) => void,
+  timeoutMs: number = HCU_PROBE_TIMEOUT_MS,
+  envSource?: Readonly<Record<string, string | undefined>>,
+): Promise<void> {
+  return confirmHcuDesktop(
+    () => openHcuSession(spawn, HCU_GUEST_COMMAND, home, envSource),
+    timeoutMs,
     log,
-    ...(sleep === undefined ? {} : { sleep }),
-  });
+  );
 }
 
 /**
@@ -690,6 +812,7 @@ export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
         env: process.env,
       }),
     probeHcu: (log) => realHcuProbe(spawn, homedir(), log),
+    confirmHcu: (log) => realHcuConfirm(spawn, homedir(), log),
     async open() {
       // The file the deploy just wrote (`agentTokenFile`), read at the point of use.
       const token = resolveRunLiveToken(["--token-file", tokenOut], process.env, homedir());
