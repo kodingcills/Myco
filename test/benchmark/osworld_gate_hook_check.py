@@ -775,17 +775,16 @@ def closure_route():
     }
 
 
-# Precondition: the handle must reach the fake desktop the provider reports. If it does not
-# (say the address parse drops the port), every probe call would pay upstream's real retry
-# pauses and the run would hang; instead the report records the failure and stops here, so the
-# test fails at once.
+# Precondition: the address the handle resolves must be the fake desktop's. If it is not (say
+# the address parse drops the port), every probe call would pay upstream's real retry pauses and
+# the run would hang; instead the report records the failure and stops here, so the test fails
+# at once. It checks the address only (no probe runs), so it never masks a probe failure.
 _pre_desktop, _pre_provider = make_desktop(new_home())
-_pre_reply, _pre_status = patch_handle(FakeEnv(1.0, _pre_provider, _pre_desktop.home)).run_bash_script(
-    "echo END")
-if not (isinstance(_pre_reply, dict) and _pre_reply.get("output") == "END\n"):
+_pre_address = hook.parse_address(_pre_provider.get_ip_address("fleet@sha256:" + "a" * 64))
+if _pre_address != ("127.0.0.1", _pre_desktop.port):
     with open(os.path.join(WORK, "report.json"), "w", encoding="utf-8") as f:
-        json.dump({"precondition": "the handle does not reach the fake desktop: %s %r"
-                   % (_pre_status, _pre_reply)}, f)
+        json.dump({"precondition": "the handle resolves %r, not the fake desktop at %r"
+                   % (_pre_address, ("127.0.0.1", _pre_desktop.port))}, f)
     sys.exit(0)
 
 report = {
