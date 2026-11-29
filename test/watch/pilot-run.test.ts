@@ -47,7 +47,7 @@ import {
   WATCH_HARNESS_CLASSES,
 } from "../../src/watch/run-dir.ts";
 import { startWatchServer, type WatchServer } from "../../src/watch/server.ts";
-import { dryRun } from "../pilot/helpers.ts";
+import { dryRun } from "../pilot/dry-run-helper.ts";
 import { FAKE_ABS_PATH, MARKER, raw, tempDir, treeSnapshot } from "./helpers.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");

@@ -14,7 +14,8 @@ import {
   PROGRESS_FILE,
 } from "../../src/pilot/ledger.ts";
 import { HarnessFault, PAUSE_FILE, type PilotDriver } from "../../src/pilot/runner.ts";
-import { dryRun, tmp } from "./helpers.ts";
+import { dryRun } from "./dry-run-helper.ts";
+import { tmp } from "./helpers.ts";
 
 const attemptsOf = (dir: string) => loadLedger(join(dir, PROGRESS_FILE)).byTask;
 

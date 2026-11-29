@@ -22,7 +22,8 @@ import {
   type PilotDriver,
   runPilot,
 } from "../../src/pilot/runner.ts";
-import { config, dryRun, PUBLISHED, ROOT, SOURCES, tmp } from "./helpers.ts";
+import { dryRun } from "./dry-run-helper.ts";
+import { config, PUBLISHED, ROOT, SOURCES, tmp } from "./helpers.ts";
 
 const ledgerText = (dir: string) => readFileSync(join(dir, PROGRESS_FILE), "utf8");
 

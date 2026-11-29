@@ -793,12 +793,47 @@ class RelatedTests(unittest.TestCase):
 
     def test_real_repo_draft_examples_stay_narrow(self):
         srcs = cp.read_sources(REPO_ROOT)
-        # runner.ts: 41 is honest (#798 D1): each test loads the runner via src/ or scripts/; blanking every test helper only reaches 39.
-        caps = {"src/watch/server.ts": 40, "src/pilot/runner.ts": 50, "src/recording/compile.ts": 40}
+        # runner.ts: 44 before #830, 26 after (#823's raise to 50 was a stopgap).
+        caps = {"src/watch/server.ts": 40, "src/pilot/runner.ts": 40, "src/recording/compile.ts": 40}
         for f, cap in caps.items():
-            if f in srcs:
-                n = len(cp.related_tests([f], srcs))
-                self.assertLessEqual(n, cap, f)
+            # A renamed or misspelled key must fail, not switch the cap off (#830 F3).
+            self.assertIn(f, srcs, f"capped file {f} is missing; update the cap's key")
+            n = len(cp.related_tests([f], srcs))
+            self.assertLessEqual(n, cap, f)
+
+    def test_pilot_runner_reach_stays_cut(self):
+        # #830: these tests do not load src/pilot/runner.ts, so a runner change does not
+        # select them; each is still selected for a change to the code it does cover.
+        srcs = cp.read_sources(REPO_ROOT)
+        runner = set(cp.related_tests(["src/pilot/runner.ts"], srcs))
+        covers = {
+            # The proof exporter reads the simulated marker's name, not the runner.
+            "test/proof/safe-out.test.ts": ["src/proof/from-pilot.ts", "src/pilot/simulated-marker.ts"],
+            "test/proof/e2e-mock.test.ts": ["src/proof/from-pilot.ts", "src/pilot/simulated-marker.ts"],
+            # The shared pilot helpers do not load the runner (the dry run has its own module),
+            # and the reviewed-config check does not name the pilot script.
+            "test/pilot/pack-provenance.test.ts": ["test/pilot/helpers.ts", "src/pilot/reviewed.ts"],
+            "test/pilot/ab-prereg-probe.test.ts": ["test/pilot/helpers.ts", "src/pilot/reviewed.ts"],
+            # The hcu+shell refusals do not name the pilot scripts.
+            "test/baseline/hcu-shell-live/no-api-key.test.ts": ["src/baseline/hcu-shell-live/refusals.ts"],
+            "test/policy/actuators.test.ts": ["src/baseline/hcu-shell-live/refusals.ts"],
+        }
+        for test, sources in covers.items():
+            self.assertIn(test, srcs, test)
+            self.assertNotIn(test, runner, test)
+            for src in sources:
+                self.assertIn(test, cp.related_tests([src], srcs), (test, src))
+        # Tests that run the runner, directly or through the dry-run fixture, still reach it.
+        for test in (
+            "test/pilot/resume.test.ts",
+            "test/pilot/dry-run.test.ts",
+            "test/pilot/cost.test.ts",
+            "test/watch/pilot-run.test.ts",
+            "test/proof/from-pilot.test.ts",
+        ):
+            self.assertIn(test, runner, test)
+        # resume.test.ts spawns crash-child.ts, which runs the dry-run fixture.
+        self.assertIn("test/pilot/resume.test.ts", cp.related_tests(["test/pilot/dry-run-helper.ts"], srcs))
 
 
 class SafetySet(unittest.TestCase):

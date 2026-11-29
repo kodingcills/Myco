@@ -14,7 +14,8 @@ import { estimatedCostPerVerified } from "../../src/pilot/cost.ts";
 import { fakeDriver, PILOT_DRY_RUN_PLANNER } from "../../src/pilot/dry-run.ts";
 import { ledgerRows, loadLedger, PROGRESS_FILE } from "../../src/pilot/ledger.ts";
 import { exportRun, HarnessFault, SIMULATED_FILE } from "../../src/pilot/runner.ts";
-import { dryRun, ROOT, tmp } from "./helpers.ts";
+import { dryRun } from "./dry-run-helper.ts";
+import { ROOT, tmp } from "./helpers.ts";
 
 const BUNDLE = join(ROOT, "benchmark", "false-completion", "fc-v1");
 const tsx = (script: string, args: string[]) =>

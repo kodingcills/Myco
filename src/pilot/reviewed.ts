@@ -37,7 +37,7 @@ export function loadReviewedConfig(
   const expected = pilotConfig(published, pacing);
   if (canonicalJson(committed) !== canonicalJson(expected))
     throw new Error(
-      `${REVIEWED_CONFIG} has drifted from the reviewed code (only pacing may differ): regenerate it with \`npx tsx scripts/m2-r1-pilot.ts config\` and review the diff`,
+      `${REVIEWED_CONFIG} has drifted from the reviewed code (only pacing may differ): regenerate it with the R1 pilot script's \`config\` command (the pilot runbook gives the exact line) and review the diff`,
     );
   return pilotConfig(published, checkPacing({ ...pacing, ...overrides }));
 }

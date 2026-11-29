@@ -5,7 +5,7 @@
  *   npx tsx test/pilot/crash-child.ts <outDir> <n>
  */
 import { fakeDriver } from "../../src/pilot/dry-run.ts";
-import { dryRun } from "./helpers.ts";
+import { dryRun } from "./dry-run-helper.ts";
 
 const [dir, nth] = process.argv.slice(2);
 let n = 0;

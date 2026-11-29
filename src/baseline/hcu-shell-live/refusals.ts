@@ -1,8 +1,9 @@
 /**
  * TIF-268 - why a REAL `hcu+shell` run cannot start. Empty only when every precondition holds;
  * the CLI checks this before it touches the VM or calls a model, and prints every reason.
- * The same real-run refusals as the other live runners (`m2-r1-pilot.ts launch`,
- * `m2-corrections-ab-run.ts launch`), plus the two this arm needs:
+ * The same real-run refusals as the other live runners (the `launch` commands of the R1 pilot
+ * and corrections A/B scripts; not named by file here, since this module loads neither and
+ * the CI planner follows file names, #830), plus the two this arm needs:
  *
  *  - `launch-flag-missing`: the explicit `--launch-real-trials` flag;
  *  - `plan-sha256-mismatch`: `--plan-sha256` equal to the printed plan's hash;

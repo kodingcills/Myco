@@ -32,7 +32,8 @@ import {
   type VmBackend,
   VmTrialStep,
 } from "../../src/pilot/vm-capture.ts";
-import { config, dryRun, PUBLISHED, ROOT, SOURCES, tmp } from "./helpers.ts";
+import { dryRun } from "./dry-run-helper.ts";
+import { config, PUBLISHED, ROOT, SOURCES, tmp } from "./helpers.ts";
 
 const RESET_SCRIPT = readFileSync(join(ROOT, RESET_TRIAL_VM_SCRIPT), "utf8");
 const DEFAULT_LINE = /^SNAPSHOT=\$\{1:-\$\{MYCO_TRIAL_SNAPSHOT:-([^}]*)\}\}$/m;
