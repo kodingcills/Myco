@@ -670,7 +670,9 @@ is touched. Each failure refuses (exit 3) and names its code.
   (`transportStop`) and the STOP line (`lastLog`). That rewrite is best effort: if it fails,
   the file keeps the runner's exit, and the process exit code is the one to trust.
 - If the PAUSE file cannot be written (any error but an existing file, for example a missing
-  or unwritable stage directory), the command writes the A/B root's PAUSE file,
+  or unwritable stage directory, a full disk or a read-only file system; an `EEXIST` on a
+  dangling or looping symlink named `PAUSE` counts as a failed write too, because the runner
+  and the gate see no PAUSE file there), the command writes the A/B root's PAUSE file,
   `runs/ab/PAUSE`, instead when it can (#825 S1), and throws the write error to the runner. The
   write failure is latched (#825): every later attempt's transport throws the same error before
   any VM step, and the runner treats that throw as fatal. So no further VM touch, agent or

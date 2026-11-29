@@ -10,7 +10,16 @@
  */
 import { type ChildProcess, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -932,6 +941,8 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
     afterDeadline: boolean;
     fail: "all" | "stage" | "none";
     error?: (path: string) => unknown;
+    /** Runs during the faulted attempt's deploy, before the fault reaches the wrapper. */
+    onDeploy?: (paths: { stagePause: string; rootPause: string }) => void;
   }) {
     const failWith = o.error ?? eacces;
     const out = join(tmp(), "ab");
@@ -940,6 +951,7 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
     const vm = fakeVm({
       failDeploy: true,
       onDeploy: () => {
+        o.onDeploy?.({ stagePause, rootPause });
         if (o.afterDeadline) vi.advanceTimersByTime(TRIAL_TIMEOUT_MS + 1);
       },
     });
@@ -1163,7 +1175,13 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
     expectUntouched(vm2, auth2, again.ci, ran);
   }, 120_000);
 
-  for (const w of [{ name: "EACCES", code: "EACCES", error: eacces }, ...OTHER_WRITE_FAILURES])
+  for (const w of [
+    { name: "EACCES", code: "EACCES", error: eacces },
+    ...OTHER_WRITE_FAILURES,
+    // N2 (round 1): a writer that throws a bare undefined or null latches too (UNKNOWN).
+    { name: "a thrown undefined", code: "UNKNOWN", error: (): unknown => undefined },
+    { name: "a thrown null", code: "UNKNOWN", error: (): unknown => null },
+  ])
     it(`the latch alone, ${w.name}: after the failed write, every later transport() throws that error and never reaches the inner driver`, async () => {
       let built = 0;
       const inner: PilotDriver = {
@@ -1235,6 +1253,85 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
       HarnessFault,
     );
     expect(built).toBe(2);
+  });
+
+  // N1 (round 1): `wx` fails with EEXIST on a dangling or looping symlink named PAUSE, but the
+  // runner and the gate (existsSync) see no PAUSE file there, so it holds nothing. Such an
+  // EEXIST is a failed write: the root hold is written and the failure is latched.
+  it("N1, after the deadline, a dangling symlink at the stage PAUSE (real writer): the root PAUSE holds, nothing further starts", async () => {
+    const run = await pauseFailRun({
+      afterDeadline: true,
+      fail: "none",
+      onDeploy: ({ stagePause }) => symlinkSync(join(tmp(), "nowhere"), stagePause),
+    });
+    const { r, vm, lines, writes, transports, ledger, stagePause, rootPause } = run;
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    expect(r.result?.status).toBe("paused");
+    const key = r.transportStop as string;
+    expect(vm.events).toEqual(["reset", "deploy"]);
+    expect(transports).toEqual([key]);
+    expect(ledger).toEqual([
+      ["start", key],
+      ["end", key, "harness-fault/timeout"],
+    ]);
+    expect(writes).toEqual([stagePause, rootPause]);
+    expect(lstatSync(stagePause).isSymbolicLink()).toBe(true);
+    expect(existsSync(stagePause)).toBe(false);
+    expect(readFileSync(rootPause, "utf8")).toMatch(/could NOT be written \(EEXIST\)/);
+    expect(lines.at(-1)).toMatch(
+      new RegExp(
+        `^STOP transport-error: ${key}; could NOT write .*stage0/PAUSE \\(EEXIST\\); wrote .*ab/PAUSE; exit 5$`,
+      ),
+    );
+    expect(heartbeat(run.out)).toMatchObject({ exitCode: 5, runnerExitCode: EXIT.paused });
+  }, 120_000);
+
+  it("N1, the latch alone: a looping symlink at PAUSE and a dangling one at the hold (real writer) latch, never hold", async () => {
+    let built = 0;
+    const inner: PilotDriver = {
+      simulated: true,
+      transport: () => {
+        built++;
+        return {
+          runAgent: async () => {
+            throw new HarnessFault("transport-error", "deploy failed");
+          },
+          captureAfterStop: async () => ({}),
+          report: () => ({ claim: "no-claim", usage: null }),
+        };
+      },
+    };
+    const dir = tmp();
+    const pause = join(dir, PAUSE_FILE);
+    const hold = join(dir, "ROOT-PAUSE");
+    symlinkSync(pause, pause);
+    symlinkSync(join(dir, "nowhere"), hold);
+    const stops: [string, string | null, string | null][] = [];
+    const wrapped = pauseOnTransportError(inner, pause, (k, e, h) => stops.push([k, e, h]), {
+      holdPath: hold,
+    });
+    const ctx = (k: string) => ({
+      task: PUBLISHED[0] as never,
+      runId: k,
+      trialKey: k,
+      trialDir: tmp(),
+      signal: new AbortController().signal,
+    });
+    const err = await wrapped
+      .transport(ctx("k-a1"))
+      .runAgent({} as never, null)
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+    expect(err).not.toBeInstanceOf(HarnessFault);
+    expect((err as NodeJS.ErrnoException).code).toBe("EEXIST");
+    expect(stops).toEqual([["k-a1", "EEXIST", null]]);
+    for (const k of ["k-a2", "other-a1"])
+      expect(thrownBy(() => wrapped.transport(ctx(k)))).toBe(err);
+    expect(built).toBe(1);
+    expect(existsSync(pause)).toBe(false);
+    expect(existsSync(hold)).toBe(false);
   });
 });
 

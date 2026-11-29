@@ -33,7 +33,8 @@
  *    also stopped it (exit 7, `stage0TransportExit`). A later invocation is refused until the
  *    operator removes that PAUSE file. The heartbeat (`live-status.json`) is then rewritten
  *    with the command's exit, the runner's (`runnerExitCode`) and the STOP line (N7). If the
- *    PAUSE file cannot be written (any error but an existing file, N10), the A/B root's PAUSE
+ *    PAUSE file cannot be written (any error but an existing file the runner sees, N10; an
+ *    EEXIST on a dangling or looping symlink is a failed write, N1), the A/B root's PAUSE
  *    file is written instead when it can be (#825 S1), the write error is thrown to the runner
  *    and LATCHED (#825), the STOP line says `could NOT write`, and the exit is still 5. Before
  *    the trial deadline the runner stops at once. After it, the runner records the write error
@@ -274,14 +275,23 @@ export type PauseWriter = (path: string, body: string) => void;
 
 const writePauseFile: PauseWriter = (path, body) => writeFileSync(path, body, { flag: "wx" });
 
-/** The errno code of a failed PAUSE write, or null when the file already existed (it holds). */
-function pauseWriteFailure(write: () => void): { code: string; error: unknown } | null {
+/**
+ * The errno code of a failed PAUSE write to `path`, or null when the file already existed (it
+ * holds). An EEXIST counts as existing only when `existsSync` sees the file, as the runner and
+ * the gate do: a dangling or looping symlink there holds nothing, so that write failed (N1).
+ * Anything thrown counts, even a bare `undefined` or `null` (UNKNOWN, N2).
+ */
+function pauseWriteFailure(
+  path: string,
+  write: () => void,
+): { code: string; error: unknown } | null {
   try {
     write();
     return null;
   } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    if (code === "EEXIST") return null;
+    const code =
+      typeof e === "object" && e !== null ? (e as NodeJS.ErrnoException).code : undefined;
+    if (code === "EEXIST" && existsSync(path)) return null;
     return { code: typeof code === "string" ? code : "UNKNOWN", error: e };
   }
 }
@@ -318,8 +328,9 @@ export function pauseOnTransportError(
           return await step();
         } catch (error) {
           if (error instanceof HarnessFault && error.harnessClass === "transport-error") {
-            // An existing PAUSE file holds the run just the same. Anything else (N10) fails.
-            const failed = pauseWriteFailure(() =>
+            // An existing PAUSE file holds the run just the same. Anything else (N10), or an
+            // EEXIST on a path that holds nothing (a dangling symlink, N1), fails.
+            const failed = pauseWriteFailure(pausePath, () =>
               write(
                 pausePath,
                 `PAUSE: Stage 0 stopped on a transport-error harness fault (${ctx.trialKey}); the runner re-runs nothing. Find the cause, remove this file, then re-run the same stage0 command (this invocation exits 5, or 7 if the usage limit also stopped it)\n`,
@@ -333,7 +344,7 @@ export function pauseOnTransportError(
             const holdPath = o.holdPath;
             const held =
               holdPath !== undefined &&
-              pauseWriteFailure(() =>
+              pauseWriteFailure(holdPath, () =>
                 write(
                   holdPath,
                   `PAUSE: Stage 0 stopped on a transport-error harness fault (${ctx.trialKey}), and the stage's PAUSE file ${pausePath} could NOT be written (${failed.code}), so this file holds the run instead. Find both causes, remove this file, then re-run the same stage0 command (this invocation exits 5, or 7 if the usage limit also stopped it)\n`,
