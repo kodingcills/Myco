@@ -136,7 +136,11 @@
     "files": [
       {
         "path": "src/recording-eval/analysis.ts",
-        "sha256": "d113faa5185422a10efda25c326f86f24f41cc9b61b5c076f3fdce9fbae599ed"
+        "sha256": "c684f2f2273f3996f3ab8fd8072aa0ca25ab31618d4b82633f3bd7f26fecb259"
+      },
+      {
+        "path": "src/capability/analysis-guard.ts",
+        "sha256": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358"
       },
       {
         "path": "src/recording-eval/canonical.ts",
@@ -148,7 +152,7 @@
       },
       {
         "path": "scripts/r-v1-analysis.ts",
-        "sha256": "5be28868b480846b84421626bede7dd221004a02d4634fb221b714243b37b054"
+        "sha256": "df39d63bfd463f616fb1770599cc3880e62a1fb1460149c3613aa07fe1a32f71"
       }
     ],
     "packFiles": {

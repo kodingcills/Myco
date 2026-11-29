@@ -34,10 +34,28 @@ const run = (args: string[]) =>
     },
   );
 
-function writePack(name: string, b: ReturnType<typeof buildPack>): string {
+const git = (cwd: string, ...args: string[]) =>
+  spawnSync(
+    "git",
+    [
+      "-c",
+      "user.name=t",
+      "-c",
+      "user.email=t@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      ...args,
+    ],
+    { cwd, encoding: "utf8" },
+  );
+/** This repo's HEAD: it holds the committed pre-registration (true at any committed head). */
+const HEAD = git(ROOT, "rev-parse", "HEAD").stdout.trim();
+
+/** Write a pack directory; the pack records `commit` (default: this repo's HEAD). */
+function writePack(name: string, b: ReturnType<typeof buildPack>, commit = HEAD): string {
   const p = join(dir, name);
   mkdirSync(p);
-  writeFileSync(join(p, "pack.json"), JSON.stringify(b.pack));
+  writeFileSync(join(p, "pack.json"), JSON.stringify({ ...b.pack, preregCommit: commit }));
   writeFileSync(join(p, "trials.jsonl"), `${b.trials.map((t) => JSON.stringify(t)).join("\n")}\n`);
   writeFileSync(join(p, "grades.jsonl"), `${b.grades.map((g) => JSON.stringify(g)).join("\n")}\n`);
   return p;
@@ -59,7 +77,8 @@ describe("r-v1-analysis CLI", () => {
   it("analyse a simulated pack: analysed, labelled SIMULATED, never evidence", () => {
     const p = writePack("sim", buildPack({ outcome: discordant(8, 0) }));
     const r = run(["analyse", "--pack", p]);
-    expect(r.status, r.stdout).toBe(0);
+    // Exit 2: analysed, but the committed prereg has lead rulings pending (#652 rule 1).
+    expect(r.status, r.stdout).toBe(2);
     const out = JSON.parse(r.stdout);
     expect(out).toMatchObject({ status: "analysed", evidence: false, barShown: false });
     expect(out.label).toMatch(/SIMULATED/);
@@ -81,7 +100,8 @@ describe("r-v1-analysis CLI", () => {
       buildPack({ planner: "claude-sonnet-5-5", outcome: discordant(8, 1) }),
     );
     const r = run(["analyse", "--pack", p, "--evidence"]);
-    expect(r.status, r.stdout + r.stderr).toBe(0);
+    // Exit 2 (#652 rule 1): a lead ruling is pending, so the analysis never exits 0.
+    expect(r.status, r.stdout + r.stderr).toBe(2);
     const out = JSON.parse(r.stdout);
     expect(out).toMatchObject({ status: "analysed", evidence: true, barShown: false });
     expect(out.leadRulingPending).toBeGreaterThan(0);
@@ -90,10 +110,15 @@ describe("r-v1-analysis CLI", () => {
     expect(out.reading).not.toMatch(/\bshown\b/);
   }, 60_000);
 
-  /** A copy of the files the CLI reads, so a test can edit one without touching the repo. */
+  /**
+   * A copy of the files the CLI reads, so a test can edit one without touching the repo. It
+   * is its own git repository with one commit holding the copy, so a pack can record a commit
+   * that holds the pre-registration (the shared guard's rule 3).
+   */
   function copyTree(name: string): string {
     const tree = join(dir, `tree-${name.replace(/\W/g, "-")}`);
     const files = [
+      "src/capability/analysis-guard.ts",
       "scripts/r-v1-analysis.ts",
       "src/recording-eval/analysis.ts",
       "src/recording-eval/canonical.ts",
@@ -110,8 +135,17 @@ describe("r-v1-analysis CLI", () => {
       mkdirSync(dirname(join(tree, f)), { recursive: true });
       cpSync(join(ROOT, f), join(tree, f));
     }
+    commitTree(tree);
     return tree;
   }
+  /** Commit everything in the tree; returns the new commit. */
+  function commitTree(tree: string): string {
+    git(tree, "init", "-q");
+    git(tree, "add", "-A");
+    expect(git(tree, "commit", "-q", "-m", "freeze").status).toBe(0);
+    return git(tree, "rev-parse", "HEAD").stdout.trim();
+  }
+  const treeHead = (tree: string) => git(tree, "rev-parse", "HEAD").stdout.trim();
   const runIn = (tree: string, args: string[]) =>
     spawnSync(
       process.execPath,
@@ -129,10 +163,12 @@ describe("r-v1-analysis CLI", () => {
       const p = writePack(
         `pack-${edited.replace(/\W/g, "-")}`,
         buildPack({ outcome: discordant(8, 0) }),
+        treeHead(tree),
       );
-      // Control: the unmodified copy analyses.
+      // Control: the unmodified copy analyses (exit 2: its prereg has rulings pending).
       const ok = runIn(tree, ["--pack", p]);
-      expect(ok.status, ok.stdout + ok.stderr).toBe(0);
+      expect(ok.status, ok.stdout + ok.stderr).toBe(2);
+      expect(JSON.parse(ok.stdout).status).toBe("analysed");
       appendFileSync(join(tree, edited), "\n// edited after freeze\n");
       const r = runIn(tree, ["--pack", p]);
       expect(r.status).toBe(1);
@@ -145,7 +181,7 @@ describe("r-v1-analysis CLI", () => {
     const tree = copyTree("prereg-edited");
     // The verifier's case: empty leadRulingPending in prereg.json and hash the pack against it.
     const b = buildPack({ ruled: true, planner: "claude-sonnet-5-5", outcome: discordant(8, 1) });
-    const p = writePack("pack-prereg-edited", b);
+    const p = writePack("pack-prereg-edited", b, treeHead(tree));
     // Control: against the committed prereg this pack is a hash mismatch, not an analysis.
     const before = runIn(tree, ["--pack", p, "--evidence"]);
     expect(before.status).toBe(1);
@@ -160,12 +196,22 @@ describe("r-v1-analysis CLI", () => {
     const r = runIn(tree, ["--pack", p, "--evidence"]);
     expect(r.status).toBe(1);
     expect(JSON.parse(r.stdout)).toEqual({ status: "refused", codes: ["PREREG_NOT_COMMITTED"] });
-    // Re-pinning prereg.sha256 to the edited file is what a new freeze looks like: then it runs.
+    // Re-pinning prereg.sha256 to the edited file is what a new freeze looks like.
     writeFileSync(
       join(tree, "docs/product/capability-prereg/r-v1/prereg.sha256"),
       `${canonicalSha256(b.prereg)}\n`,
     );
-    const repinned = runIn(tree, ["--pack", p, "--evidence"]);
+    // Uncommitted, the pack's commit still holds the old prereg: refused by the shared guard.
+    const uncommitted = runIn(tree, ["--pack", p, "--evidence"]);
+    expect(uncommitted.status).toBe(1);
+    expect(JSON.parse(uncommitted.stdout)).toEqual({
+      status: "refused",
+      codes: ["PREREG_COMMIT_MISMATCH"],
+    });
+    // Committed, and the pack recording that commit: then it runs.
+    const frozen = commitTree(tree);
+    const p2 = writePack("pack-prereg-refrozen", b, frozen);
+    const repinned = runIn(tree, ["--pack", p2, "--evidence"]);
     expect(repinned.status, repinned.stdout + repinned.stderr).toBe(0);
     expect(JSON.parse(repinned.stdout)).toMatchObject({ status: "analysed", leadRulingPending: 0 });
   }, 60_000);
