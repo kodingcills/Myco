@@ -4,6 +4,7 @@
  * reads the run read-only, and is machine-marked mock; verify refuses a mock preview with
  * CLIP_NO_SIDECAR; the route serves mock previews only, codes only on refusal.
  */
+import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Writable } from "node:stream";
@@ -14,7 +15,15 @@ import { directoryFrameSource, renderedFrameSource } from "../../src/watch/frame
 import { todoFrameSvg } from "../../src/watch/render-frame.ts";
 import { startWatchServer, type WatchServer } from "../../src/watch/server.ts";
 import { decodeGif } from "./gif-decode.ts";
-import { FAKE_ABS_PATH, MARKER, pngChunk, raw, tempDir, treeSnapshot } from "./helpers.ts";
+import {
+  encodePng,
+  FAKE_ABS_PATH,
+  MARKER,
+  pngChunk,
+  raw,
+  tempDir,
+  treeSnapshot,
+} from "./helpers.ts";
 import { OWN, pngFrame, RUN, recordedRun, TASK } from "./recorded-run.ts";
 import { manifestBytes, recordTrial } from "./timeline-fixture.ts";
 
@@ -294,6 +303,29 @@ describe("what the export reads: a tampered input never becomes a clip, metadata
     } finally {
       await server.close();
     }
+  });
+
+  it("a frame the watch view refuses (a host path stored verbatim in its pixels) refuses the clip", async () => {
+    // Noise deflate must store as is, with the fake path spliced into a row: the rebuilt PNG
+    // still carries it, so the view's backstop scan refuses the frame, and so does the clip
+    // (CLIP_FRAME_REFUSED), never drawing it and never skipping it.
+    const width = 64;
+    const height = 48;
+    const row = width * 3 + 1;
+    const raw = Buffer.alloc(row * height);
+    for (let i = 0, block = 0; i < raw.length; block += 1) {
+      createHash("sha256").update(`noise-${block}`).digest().copy(raw, i);
+      i += 32;
+    }
+    for (let y = 0; y < height; y += 1) raw[y * row] = 0;
+    Buffer.from(FAKE_ABS_PATH, "latin1").copy(raw, 10 * row + 1);
+    const leaky = encodePng({ width, height, colorType: 2, raw, level: 0 });
+    const rec = await recordedRun(undefined, RUN, (i) => (i === 1 ? leaky : pngFrame(i)));
+    expect(exportTo(rec)).toEqual({
+      code: 1,
+      out: { ok: false, code: "CLIP_FRAME_REFUSED" },
+      files: [],
+    });
   });
 
   it("PNG text, EXIF, XMP and private chunks and bytes after IEND never reach the GIF", async () => {
