@@ -402,7 +402,8 @@ every log line, with `pid`, `state` (`running` / `finished`), `updatedAt`, the l
 and, once finished, `exitCode`, the run result and the cost estimate. Every cost in it is
 labelled `token-derived estimate at frozen rates; not billed USD`. A watchdog can treat
 `state: running` with a dead `pid`, or an `updatedAt` older than a few minutes, as a dead
-runner. Re-running the same command resumes from the ledger.
+runner. Re-running the same command resumes from the ledger. (`stage0` rewrites it once more
+after a transport-error stop: see "Stage 0: the one command".)
 
 ## Pause and resume
 
@@ -596,8 +597,10 @@ is touched. Each failure refuses (exit 3) and names its code.
    unstaged or untracked file (ignored files such as `runs/` do not count;
    `STAGE0_TREE_DIRTY`), and `scripts/ci-required-green.ts` must report every required check
    of HEAD's push-to-main CI run green (`STAGE0_CI_NOT_GREEN`, `STAGE0_CI_LOOKUP_FAILED`; see
-   "Launch gate" above). The attribution guard is a pull-request check and has no push-to-main
-   run, so it is not part of this lookup.
+   "Launch gate" above). This gate checks the 5 required checks that run on main commits.
+   The sixth required check, `attribution guard`, runs on `pull_request` only, and attribution
+   is already enforced when the PR merges: it is a required PR check, and the squash message is
+   made of the PR's title and body. Leaving it out of this lookup is by design, not a gap.
 5. Only when 1-4 pass: `claude auth status` (#604 F1), run with the agent's allowlisted
    environment and a 30 s timeout. Its output is never read or printed. It refuses with a
    code only: `AUTH_PREFLIGHT_NOT_LOGGED_IN` (a non-zero exit or a signal),
@@ -614,6 +617,16 @@ is touched. Each failure refuses (exit 3) and names its code.
   queued after it), a repeat of the previous fault, halted or complete. The one exception: if
   the usage limit also stopped the same invocation, it exits 7 (take that to the lead first).
   Find the cause, remove the PAUSE file, then re-run the same command (without `--start-new`).
+  The heartbeat, `runs/ab/stage0/live-status.json`, is then rewritten with the command's exit
+  (`exitCode`: 5 or 7), the runner's own (`runnerExitCode`), the stopped trial
+  (`transportStop`) and the STOP line (`lastLog`). That rewrite is best effort: if it fails,
+  the file keeps the runner's exit, and the process exit code is the one to trust.
+- If the PAUSE file cannot be written (any error but an existing file, for example a missing
+  or unwritable stage directory), the write error stops the runner at once and no further
+  attempt starts. The command prints `STOP transport-error: <trialKey>; could NOT write <PAUSE>
+  (<errno>)` and still exits 5. No PAUSE file holds the next invocation, so do not re-run until
+  the cause is fixed. The faulted attempt is left open, and the next invocation closes it as a
+  harness fault (`crash`) and re-runs it.
 - An `auth`, `billing` or `api-key` fault stops the run at once: exit 5. Fix the cause, then
   re-run.
 - The subscription's usage limit pauses the run: exit 7. Take it to the lead; do not resume
@@ -625,10 +638,11 @@ is touched. Each failure refuses (exit 3) and names its code.
 | Exit | Meaning |
 | --- | --- |
 | 0 | Stage 0 complete. |
+| 1 | Nothing ran: `ENTRY_UNDECIDED` (the script could not tell that it was the entry script; run it by its path in the repository), or an unexpected error (a harness bug: the attempt in flight is left open, and the next invocation closes it as a crash). |
 | 2 | Usage (for example `--stage` passed to `stage0`). |
 | 3 | Refused: a gate above failed; nothing was started. |
 | 4 | Paused (chunk budget, PAUSE file, rate limits), incomplete, or halted (gate miss, non-cold boot). |
-| 5 | Fail-closed stop: a transport-error (PAUSE file written; 7 instead if the usage limit also stopped the run), auth, billing or API key. |
+| 5 | Fail-closed stop: a transport-error (PAUSE file written, or `could NOT write` it; 7 instead if the usage limit also stopped the run), auth, billing or API key. |
 | 6 | Two identical harness failures in a row. |
 | 7 | The subscription's usage limit: take it to the lead. |
 

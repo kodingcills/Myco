@@ -31,7 +31,11 @@
  *    nothing; the command logs `STOP transport-error` and exits 5 whatever status the runner
  *    returned (paused, incomplete, repeat-failure, halted or complete), unless the usage limit
  *    also stopped it (exit 7, `stage0TransportExit`). A later invocation is refused until the
- *    operator removes that PAUSE file;
+ *    operator removes that PAUSE file. The heartbeat (`live-status.json`) is then rewritten
+ *    with the command's exit, the runner's (`runnerExitCode`) and the STOP line (N7). If the
+ *    PAUSE file cannot be written (any error but an existing file, N10), the write error stops
+ *    the runner at once, the STOP line says `could NOT write`, and the exit is still 5; that
+ *    attempt is left open, and a resume closes it as a crash (a harness fault) and re-runs it;
  *  - `auth`, `billing` and `api-key` stop the runner at once (exit 5, unchanged);
  *  - the usage limit is a pause for the lead (exit 7, unchanged);
  *  - a gate miss or a non-cold boot halts (exit 4, unchanged).
@@ -41,7 +45,14 @@
  * 7 the usage limit.
  */
 import type { ChildProcess } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import type { BenchmarkTask } from "../benchmark/taskset.ts";
 import {
@@ -57,6 +68,7 @@ import {
 import { childEnv, HarnessFault, type SpawnFn } from "./claude-cli.ts";
 import {
   EXIT,
+  LIVE_STATUS_FILE,
   type LiveDeps,
   type LiveLaunchResult,
   launchAbLive,
@@ -253,12 +265,14 @@ export async function launchCommitRefusals(
 /**
  * Wrap a driver so the FIRST `transport-error` fault writes `pausePath` before the fault reaches
  * the runner. The runner records the attempt as a harness fault (never an outcome), then finds
- * the PAUSE file before any further attempt, so it re-runs nothing. `onStop` gets the trial key.
+ * the PAUSE file before any further attempt, so it re-runs nothing. `onStop` gets the trial key,
+ * and the errno code when the PAUSE file could not be written (an existing one is no failure);
+ * that write error then reaches the runner instead of the fault, and `runStage0` exits 5.
  */
 export function pauseOnTransportError(
   inner: PilotDriver,
   pausePath: string,
-  onStop: (trialKey: string) => void,
+  onStop: (trialKey: string, pauseError: string | null) => void,
 ): PilotDriver {
   return {
     simulated: inner.simulated,
@@ -270,6 +284,8 @@ export function pauseOnTransportError(
           return await step();
         } catch (error) {
           if (error instanceof HarnessFault && error.harnessClass === "transport-error") {
+            let pauseError: string | null = null;
+            let writeError: unknown = null;
             try {
               writeFileSync(
                 pausePath,
@@ -277,10 +293,16 @@ export function pauseOnTransportError(
                 { flag: "wx" },
               );
             } catch (e) {
-              // An existing PAUSE file holds the run just the same; anything else is fatal.
-              if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+              // An existing PAUSE file holds the run just the same. Anything else (N10) is fatal:
+              // the write error reaches the runner, which stops at once (no further attempt).
+              const code = (e as NodeJS.ErrnoException).code;
+              if (code !== "EEXIST") {
+                pauseError = typeof code === "string" ? code : "UNKNOWN";
+                writeError = e;
+              }
             }
-            onStop(ctx.trialKey);
+            onStop(ctx.trialKey, pauseError);
+            if (writeError !== null) throw writeError;
           }
           throw error;
         }
@@ -346,10 +368,10 @@ export async function runStage0(
   });
   if (auth !== null) return refused([auth]);
 
-  const stop: { key: string | null } = { key: null };
+  const stop: { key: string | null; pauseError: string | null } = { key: null, pauseError: null };
   const pausePath = join(stageRoot(opts.outRoot, STAGE0), PAUSE_FILE);
   const inner = seams.runStage ?? runAbStage;
-  const r = await launchAbLive(
+  const launched = launchAbLive(
     {
       loaded: opts.loaded,
       stage: STAGE0,
@@ -367,16 +389,78 @@ export async function runStage0(
       runStage: (o) =>
         inner({
           ...o,
-          driver: pauseOnTransportError(o.driver, pausePath, (key) => {
-            stop.key ??= key;
+          driver: pauseOnTransportError(o.driver, pausePath, (key, pauseError) => {
+            if (stop.key === null) {
+              stop.key = key;
+              stop.pauseError = pauseError;
+            }
           }),
         }),
     },
   );
+  let r: LiveLaunchResult;
+  try {
+    r = await launched;
+  } catch (error) {
+    // N10: the PAUSE file could not be written, so the write error stopped the runner. That is
+    // the transport stop's documented exit 5, never an undocumented exit 1; any other throw is not.
+    if (stop.key === null || stop.pauseError === null) throw error;
+    r = { exitCode: EXIT.subscriptionStop, refusals: [], result: null };
+  }
   if (stop.key === null) return { ...r, transportStop: null };
   const exitCode = stage0TransportExit(r.exitCode);
-  deps.log(`STOP transport-error: ${stop.key}; wrote ${pausePath}; exit ${exitCode}`);
+  const line =
+    stop.pauseError === null
+      ? `STOP transport-error: ${stop.key}; wrote ${pausePath}; exit ${exitCode}`
+      : `STOP transport-error: ${stop.key}; could NOT write ${pausePath} (${stop.pauseError}); exit ${exitCode}`;
+  deps.log(line);
+  rewriteHeartbeat(stageRoot(opts.outRoot, STAGE0), deps.now ?? Date.now, {
+    exitCode,
+    runnerExitCode: stop.pauseError === null ? r.exitCode : null,
+    transportStop: stop.key,
+    lastLog: line,
+  });
   return { ...r, exitCode, transportStop: stop.key };
+}
+
+/**
+ * N7: after a transport stop, `live-status.json` (written by `launchAbLive` with the runner's
+ * exit) is rewritten atomically with the command's exit, the runner's, the stopped trial and the
+ * STOP line, keeping every other field. Best effort: a failed rewrite never changes the exit.
+ */
+export function rewriteHeartbeat(
+  stageDir: string,
+  now: () => number,
+  fields: {
+    readonly exitCode: number;
+    readonly runnerExitCode: number | null;
+    readonly transportStop: string;
+    readonly lastLog: string;
+  },
+): boolean {
+  const path = join(stageDir, LIVE_STATUS_FILE);
+  try {
+    let body: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed))
+        body = parsed as Record<string, unknown>;
+    } catch {
+      // Missing or unreadable: the fields below are written on their own.
+    }
+    const next = {
+      ...body,
+      state: "finished",
+      updatedAt: new Date(now()).toISOString(),
+      ...fields,
+    };
+    const tmp = `${path}.${process.pid}.stop.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`);
+    renameSync(tmp, path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

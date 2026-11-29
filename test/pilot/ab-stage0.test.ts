@@ -25,6 +25,7 @@ import {
   AB_RUN_HEADER,
   claudeAuthPreflight,
   pauseOnTransportError,
+  rewriteHeartbeat,
   runStage0,
   type Stage0Deps,
   type Stage0Seams,
@@ -36,7 +37,7 @@ import { HarnessFault, type SpawnFn } from "../../src/pilot/claude-cli.ts";
 import { fakeDriver, virtualClock } from "../../src/pilot/dry-run.ts";
 import { trialLaunchPlan } from "../../src/pilot/launch.ts";
 import { loadLedger, PROGRESS_FILE } from "../../src/pilot/ledger.ts";
-import { EXIT, LIVE_STATUS_FILE } from "../../src/pilot/live-launch.ts";
+import { EXIT, exitCodeFor, LIVE_STATUS_FILE } from "../../src/pilot/live-launch.ts";
 import { PAUSE_FILE, type PilotDriver } from "../../src/pilot/runner.ts";
 import type { VmBackend } from "../../src/pilot/vm-capture.ts";
 import { stage0CliCases } from "./ab-stage0-cli-cases.ts";
@@ -197,6 +198,17 @@ function liveRunDir(simulated: unknown = false): string {
   );
   return out;
 }
+
+/** The stage's heartbeat file, parsed. */
+const heartbeat = (out: string) =>
+  JSON.parse(readFileSync(join(stageRoot(out, 0), LIVE_STATUS_FILE), "utf8")) as Record<
+    string,
+    unknown
+  >;
+
+/** The runner's own exit for a stage result (`launchAbLive`'s mapping, before stage0's). */
+const runnerExit = (res: Partial<AbRunResult>) =>
+  exitCodeFor({ status: res.status ?? "complete", stopCode: res.stopCode ?? null });
 
 /** Nothing outside the process was touched: no VM, no `claude`, no CI lookup, no stage run. */
 function expectUntouched(
@@ -621,7 +633,89 @@ describe("stop rules", () => {
       expect(lines.join("\n")).toMatch(
         new RegExp(`^STOP transport-error: ab-s0-on-k-a3; wrote .*PAUSE; exit ${exit}$`, "m"),
       );
+      // N7: the heartbeat carries the command's exit, the runner's, and the STOP line.
+      const hb = heartbeat(out);
+      expect(hb.state).toBe("finished");
+      expect(hb.exitCode).toBe(exit);
+      expect(hb.runnerExitCode).toBe(runnerExit(res as Partial<AbRunResult>));
+      expect(hb.transportStop).toBe("ab-s0-on-k-a3");
+      expect(hb.lastLog).toMatch(/^STOP transport-error: ab-s0-on-k-a3; wrote .*PAUSE; exit \d$/);
+      expect(hb.lastLog).toBe(lines.at(-1));
+      expect(hb.runner).toBe("corrections-ab");
+      expect(hb.result).toMatchObject({ status: res.status });
     });
+
+  it("N10: a PAUSE file that cannot be written (not EEXIST) stops the runner and exits 5, never 1", async () => {
+    const out = liveRunDir();
+    const vm = fakeVm({ failDeploy: true });
+    const { deps, lines } = makeDeps(vm, fakeAuth());
+    const task = PUBLISHED.find((t) => t.taskId === ON.trials[0]);
+    if (task === undefined) throw new Error("no first task");
+    let thrown: unknown = null;
+    const { seams: s } = seams(async (o) => {
+      const ctx = {
+        task,
+        runId: "ab-s0-on-k-a1",
+        trialKey: "ab-s0-on-k-a1",
+        trialDir: tmp(),
+        signal: new AbortController().signal,
+      };
+      mkdirSync(join(ctx.trialDir, "gate-evidence"));
+      // The stage directory is gone when the PAUSE file is written: ENOENT, not EEXIST.
+      const stage = stageRoot(out, 0);
+      rmSync(stage, { recursive: true, force: true });
+      thrown = await o.driver
+        .transport(ctx)
+        .runAgent(trialLaunchPlan(ON, task, ctx, ctx.trialDir, ROOT), null)
+        .then(
+          () => null,
+          (e: unknown) => e,
+        );
+      mkdirSync(stage, { recursive: true });
+      // As the runner does with anything but a HarnessFault: stop, and let it propagate.
+      throw thrown;
+    });
+    const r = await runStage0(opts(out), deps, s);
+    expect(thrown).not.toBeInstanceOf(HarnessFault);
+    expect((thrown as NodeJS.ErrnoException).code).toBe("ENOENT");
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    expect(r.transportStop).toBe("ab-s0-on-k-a1");
+    expect(r.result).toBeNull();
+    expect(existsSync(join(stageRoot(out, 0), PAUSE_FILE))).toBe(false);
+    const stopLine =
+      /^STOP transport-error: ab-s0-on-k-a1; could NOT write .*PAUSE \(ENOENT\); exit 5$/;
+    expect(lines.at(-1)).toMatch(stopLine);
+    const hb = heartbeat(out);
+    expect(hb.exitCode).toBe(EXIT.subscriptionStop);
+    expect(hb.runnerExitCode).toBeNull();
+    expect(hb.lastLog).toMatch(stopLine);
+  });
+
+  it("N10: any other throw from the stage, with no transport stop, still propagates", async () => {
+    const { deps } = makeDeps(fakeVm(), fakeAuth());
+    const { seams: s } = seams(async () => {
+      throw new Error("a harness bug");
+    });
+    await expect(runStage0(opts(liveRunDir()), deps, s)).rejects.toThrow("a harness bug");
+  });
+
+  it("N7: rewriteHeartbeat keeps the other fields, and a failed rewrite is reported, never thrown", () => {
+    const dir = tmp();
+    writeFileSync(
+      join(dir, LIVE_STATUS_FILE),
+      `${JSON.stringify({ pid: 1, state: "finished", exitCode: 4, costBasis: "x" })}\n`,
+    );
+    const fields = { exitCode: 5, runnerExitCode: 4, transportStop: "k", lastLog: "STOP k" };
+    expect(rewriteHeartbeat(dir, () => 0, fields)).toBe(true);
+    expect(JSON.parse(readFileSync(join(dir, LIVE_STATUS_FILE), "utf8"))).toEqual({
+      pid: 1,
+      state: "finished",
+      costBasis: "x",
+      updatedAt: "1970-01-01T00:00:00.000Z",
+      ...fields,
+    });
+    expect(rewriteHeartbeat(join(dir, "missing"), () => 0, fields)).toBe(false);
+  });
 
   /**
    * The real `runAbStage` and runner (simulated planner, one chunk), with a driver that sends the
@@ -676,6 +770,14 @@ describe("stop rules", () => {
     expect(r.result?.status).toBe("incomplete");
     expect(r.exitCode).toBe(EXIT.subscriptionStop);
     expect(r.transportStop).toMatch(/-a3$/);
+    // N7: on the real runner, the heartbeat says 5 (the runner's 4 is kept apart).
+    expect(heartbeat(out)).toMatchObject({
+      state: "finished",
+      exitCode: EXIT.subscriptionStop,
+      runnerExitCode: EXIT.paused,
+      transportStop: r.transportStop,
+    });
+    expect(heartbeat(out).lastLog).toMatch(/^STOP transport-error: .*-a3; wrote .*; exit 5$/);
     expect(vm.events).toEqual(["reset", "deploy"]);
     expect(existsSync(join(stageRoot(out, 0), PAUSE_FILE))).toBe(true);
     expect(lines.join("\n")).toMatch(/^STOP transport-error: ab-s0-(on|off)-.*-a3; .* exit 5$/m);
@@ -869,6 +971,36 @@ describe("pauseOnTransportError on a simulated stage: the fault is never an outc
     await expect(t.captureAfterStop()).rejects.toBeInstanceOf(HarnessFault);
     expect(readFileSync(pause, "utf8")).toBe("operator's own PAUSE\n");
     expect(stops).toEqual(["k"]);
+  });
+
+  it("N10: a PAUSE write that fails (not EEXIST) reports its code and throws the write error, not the fault", async () => {
+    const pause = join(tmp(), "missing-dir", PAUSE_FILE);
+    const stops: [string, string | null][] = [];
+    const inner: PilotDriver = {
+      simulated: true,
+      transport: () => ({
+        runAgent: async () => {
+          throw new HarnessFault("transport-error", "deploy failed");
+        },
+        captureAfterStop: async () => ({}),
+        report: () => ({ claim: "no-claim", usage: null }),
+      }),
+    };
+    const t = pauseOnTransportError(inner, pause, (k, e) => stops.push([k, e])).transport({
+      task: PUBLISHED[0] as never,
+      runId: "k",
+      trialKey: "k",
+      trialDir: tmp(),
+      signal: new AbortController().signal,
+    });
+    const thrown = await t.runAgent({} as never, null).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(thrown).not.toBeInstanceOf(HarnessFault);
+    expect((thrown as NodeJS.ErrnoException).code).toBe("ENOENT");
+    expect(stops).toEqual([["k", "ENOENT"]]);
+    expect(existsSync(pause)).toBe(false);
   });
 });
 
