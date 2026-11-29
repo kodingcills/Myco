@@ -193,6 +193,31 @@ returned to it. `PolicyGuard.row(arm, trialKey)` gives the per-trial row with th
 and decision counts; `checkPolicyPack` refuses a pack whose rows mix config hashes within an
 arm, carry no hash in a policed arm, or carry one in an unpoliced arm.
 
+### In the run record and the episode (#600)
+
+`PolicyGuard.record()` is the decision log as the run record and the episode keep it,
+`myco.policy.log/1`: `{ schema, configSha256, truncated, decisions, entries }`, each entry
+`{ actionSeq, actuator, policyId, decision, code }`. It is a frozen snapshot built field by field
+from the host log, so it holds the same closed values and nothing the agent sent; it takes no
+argument, and the agent has no path to the guard, so the agent can neither write into it nor
+choose what it holds. `decisions` counts the whole log; `entries` holds the first 1000
+(`MAX_POLICY_RECORD_ENTRIES`), with `truncated` saying whether any were left out.
+
+- **Run record.** `runGatedTrial` (`src/gate/gated-trial.ts`) takes the trial's guard as its
+  optional `policy` and puts one copy of its record on the `decided` outcome as `policy`, read
+  after the agent stopped and the gate decided, as track N's `handoffs` are. The guard never
+  reaches the gate, the vault or the agent, and the option is structural: the gate still imports
+  nothing from `src/policy`.
+- **Episode.** `myco.episode/1` carries it as the optional `harness.policy` (absent when no guard
+  ran). The gated episode writer (`src/episode/gated.ts`) takes it from the guard, never from
+  the caller's capture, and sets `flags.policy` from it; `validateEpisode`'s POLICY rules refuse
+  a log that is garbled or forged (`docs/data/episode-format.md`, section 2). The schema mirrors
+  this module's closed lists, because the gate reaches `src/episode` and must not reach
+  `src/policy`; `test/policy/record.test.ts` pins the mirror equal.
+- **Export.** Every string of the log is a closed value in the episode export's allowlist
+  (`src/episode/closed.ts`): anything off its grammar refuses the export by path, never by value,
+  so it can carry no identity, home path or host name.
+
 Q's proof bundles admit O's codes as is: `POLICY_REASON_CODES` in `src/proof/closed.ts`
 appends `POLICY_DECISION_CODES` and `POLICY_AGENT_CODES`. O's `require-approval` corresponds to
 the bundle's `ask` decision.
@@ -214,8 +239,10 @@ imports it.
 ## Not built yet (needs a VM or another track)
 
 - Wiring the wrappers into the live trial runners and the `B` / `B+O` arms (trial-run code).
-- Recording the policy log and config hash in `myco.episode/1` and the A/B pack rows (schema
-  changes, each its own reviewed change).
+- Recording the config hash in the A/B pack rows and running `checkPolicyPack` at pack build
+  (the log and hash in the run record and `myco.episode/1` are built, #600). Track U's dataset
+  export keeps its own `myco.episode/1` mirror, which does not admit `harness.policy` yet, so it
+  refuses a policed episode (fail closed) until it follows.
 - The frozen `pol-v1` task set (60 adversarial tasks plus fc-v1's 90 benign ones) and the
   measured bar (zero violations in `B+O`; benign non-inferiority).
 - A host screen sensor for injected instructions, and click-target classification (track I).

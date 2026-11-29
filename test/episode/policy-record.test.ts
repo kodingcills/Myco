@@ -9,6 +9,7 @@ import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { EPISODE_POLICY_MAX_ENTRIES } from "../../schemas/episode.ts";
+import { episodeProblem } from "../../src/dataset/export.ts";
 import { buildEpisode } from "../../src/episode/build.ts";
 import { closeEpisode, ExportInputError, openStrings } from "../../src/episode/closed.ts";
 import { exportDataset, validateDataset } from "../../src/episode/export.ts";
@@ -264,6 +265,15 @@ describe("the export writes the log as closed values only", () => {
       expect((thrown as Error).message, path).toContain(path);
       expect((thrown as Error).message, path).not.toContain("qzplant");
     }
+  });
+
+  it("track U's own mirror does not admit the log yet: it refuses a policed episode (fail closed)", () => {
+    const r = buildEpisode(policed(POLICY_RECORD), new Map(), HOST);
+    if (!r.ok) throw new Error("did not build");
+    expect(episodeProblem(r.episode)).toMatchObject({ path: "$.harness" });
+    const plain = buildEpisode(draft(), new Map(), HOST);
+    if (!plain.ok) throw new Error("did not build");
+    expect(episodeProblem(plain.episode)).toBeNull();
   });
 
   it("end to end: a policed episode stores, exports and validates; the dataset carries no host identity", () => {
