@@ -289,6 +289,10 @@ describe("the export writes the log as closed values only", () => {
     const ep = JSON.parse(text) as Episode;
     expect(ep.harness.policy).toEqual(POLICY_RECORD);
     expect(ep.episodeId).toBe(episodeIdOf(ep));
-    for (const s of [HOST.home, HOST.tmp, HOST.user]) expect(text.includes(s)).toBe(false);
+    for (const s of [HOST.home, HOST.tmp, HOST.user])
+      expect(text.includes(s as string), "a host identity in the dataset").toBe(false);
+    expect(
+      [HOST.home, HOST.tmp, HOST.user].every((s) => typeof s === "string" && s.length > 0),
+    ).toBe(true);
   });
 });
