@@ -370,7 +370,11 @@ export interface AbLaunchOptions {
   readonly plumbingDir: string | undefined;
 }
 
-/** Test seams for the A/B launch; the CLI passes none. */
+/**
+ * Seams for the A/B launch. `launch` passes none; #676's `stage0` (`src/pilot/ab-stage0.ts`)
+ * passes `runStage` only, the real `runAbStage` with its driver wrapped (transport-error stop),
+ * and never `refusals`. Tests pass either.
+ */
 export interface AbLaunchSeams {
   readonly refusals?: typeof liveAbRefusals;
   readonly runStage?: typeof runAbStage;
