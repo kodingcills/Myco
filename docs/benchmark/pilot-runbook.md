@@ -670,11 +670,14 @@ is touched. Each failure refuses (exit 3) and names its code.
   (`transportStop`) and the STOP line (`lastLog`). That rewrite is best effort: if it fails,
   the file keeps the runner's exit, and the process exit code is the one to trust.
 - If the PAUSE file cannot be written (any error but an existing file, for example a missing
-  or unwritable stage directory), the write error stops the runner at once and no further
-  attempt starts. The command prints `STOP transport-error: <trialKey>; could NOT write <PAUSE>
-  (<errno>)` and still exits 5. No PAUSE file holds the next invocation, so do not re-run until
-  the cause is fixed. The faulted attempt is left open, and the next invocation closes it as a
-  harness fault (`crash`) and re-runs it.
+  or unwritable stage directory), the write error is thrown to the runner. Before the trial's
+  deadline that stops the runner at once and no further attempt starts; the faulted attempt is
+  left open, and the next invocation closes it as a harness fault (`crash`) and re-runs it.
+  OPEN RESIDUAL (#788 round-3 D4, #825): when the transport-error lands AFTER the trial's
+  deadline, the runner records the write error as a `timeout` harness fault and KEEPS STARTING
+  attempts. No measured Stage 0 launch until #825 merges. Either way the command prints
+  `STOP transport-error: <trialKey>; could NOT write <PAUSE> (<errno>)` and still exits 5. No
+  PAUSE file holds the next invocation, so do not re-run until the cause is fixed.
 - An `auth`, `billing` or `api-key` fault stops the run at once: exit 5. Fix the cause, then
   re-run.
 - The subscription's usage limit pauses the run: exit 7. Take it to the lead; do not resume

@@ -33,9 +33,11 @@
  *    also stopped it (exit 7, `stage0TransportExit`). A later invocation is refused until the
  *    operator removes that PAUSE file. The heartbeat (`live-status.json`) is then rewritten
  *    with the command's exit, the runner's (`runnerExitCode`) and the STOP line (N7). If the
- *    PAUSE file cannot be written (any error but an existing file, N10), the write error stops
- *    the runner at once, the STOP line says `could NOT write`, and the exit is still 5; that
- *    attempt is left open, and a resume closes it as a crash (a harness fault) and re-runs it;
+ *    PAUSE file cannot be written (any error but an existing file, N10), the write error is
+ *    thrown to the runner, the STOP line says `could NOT write`, and the exit is still 5. Before
+ *    the trial deadline the runner stops at once and a resume closes that attempt as a crash and
+ *    re-runs it. OPEN RESIDUAL (#788 round-3 D4, #825): after the deadline the runner records
+ *    it as a `timeout` harness fault and keeps starting attempts; no measured launch until #825;
  *  - `auth`, `billing` and `api-key` stop the runner at once (exit 5, unchanged);
  *  - the usage limit is a pause for the lead (exit 7, unchanged);
  *  - a gate miss or a non-cold boot halts (exit 4, unchanged).
@@ -293,8 +295,9 @@ export function pauseOnTransportError(
                 { flag: "wx" },
               );
             } catch (e) {
-              // An existing PAUSE file holds the run just the same. Anything else (N10) is fatal:
-              // the write error reaches the runner, which stops at once (no further attempt).
+              // An existing PAUSE file holds the run just the same. Anything else (N10) is thrown
+              // to the runner. Before the trial deadline it stops at once; after the deadline the
+              // runner recasts it as a timeout fault and goes on (OPEN RESIDUAL, #825).
               const code = (e as NodeJS.ErrnoException).code;
               if (code !== "EEXIST") {
                 pauseError = typeof code === "string" ? code : "UNKNOWN";
