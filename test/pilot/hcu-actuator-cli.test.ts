@@ -43,14 +43,21 @@ describe("#743 round 2, B2: the real actuator CLI with no ssh to spawn", () => {
         { cwd: trialDir, env: { PATH: bin, HOME: home }, stdio: ["pipe", "pipe", "ignore"] },
       );
       let stdout = "";
+      const parsed = () =>
+        stdout
+          .split("\n")
+          .filter((l) => l.trim() !== "")
+          .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const exited = new Promise<number | null>((r) => cli.on("close", (code) => r(code)));
+      // Settles on 3 replies OR on the actuator exiting first (a crash fails at once, not by
+      // the test timeout).
       const replies = new Promise<Record<string, unknown>[]>((resolve) => {
         cli.stdout.on("data", (d: Buffer) => {
           stdout += d.toString("utf8");
-          const lines = stdout.split("\n").filter((l) => l.trim() !== "");
-          if (lines.length >= 3) resolve(lines.map((l) => JSON.parse(l)));
+          if (parsed().length >= 3) resolve(parsed());
         });
+        void exited.then(() => resolve(parsed()));
       });
-      const exited = new Promise<number | null>((r) => cli.on("close", (code) => r(code)));
       const call = (id: number, name: string, args?: object) =>
         cli.stdin.write(
           `${JSON.stringify({
@@ -69,6 +76,7 @@ describe("#743 round 2, B2: the real actuator CLI with no ssh to spawn", () => {
       const got = await replies;
       cli.stdin.end();
       expect(await exited).toBe(0);
+      expect(got).toHaveLength(3);
       for (const reply of got.slice(1))
         expect(
           (reply.result as { structuredContent?: unknown } | undefined)?.structuredContent,
