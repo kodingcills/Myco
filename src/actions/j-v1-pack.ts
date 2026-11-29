@@ -10,8 +10,13 @@
  *   ancestor of `J_V1_MAIN_REF`, and the prereg.json committed AT that commit hashes to the
  *   hash of the pre-registration the repository's loader accepts (`loadJV1Prereg`). Both
  *   hashes are derived here, from the repository; the caller cannot supply either one (#716
- *   round 1, the track J blocker). Codes only.
- * - `openJV1Pack`: creates or resumes a pack directory (`pack.json` header + `rows.jsonl`).
+ *   round 1, the track J blocker). Codes only. Git runs with an allowlisted environment
+ *   (`jV1GitEnv`: no inherited `GIT_*`, an empty `HOME`, no system or global config, no graft
+ *   file) and with replace refs, the commit-graph file, hooks and fsmonitor off
+ *   (`J_V1_GIT_OPTIONS`), so neither the environment nor replace refs or grafts in the
+ *   repository can redirect the check (#789 round 1, B2).
+ * - `openJV1Pack`: creates or resumes a pack directory (`pack.json` header + `rows.jsonl` +
+ *   the attempt ledger `attempts.jsonl`).
  *   A row is accepted only if it is the next trial of `jV1Schedule` (seq, task, arm), is a
  *   well-formed row by the frozen analysis's own validator, and matches the pack's declared
  *   mode (simulated or not), so every scheduled trial is written exactly once and in order.
@@ -21,7 +26,12 @@
  *   (`halted.json`, codes only). A halted pack refuses every further row and cannot be opened
  *   or finalized, so no trial is silently re-run (retry budget 0). A thrown runner is a
  *   harness fault, never an agent outcome: no row is written for it.
- * - `runJV1`: the loop (next scheduled trial -> injected `runTrial` -> append).
+ * - Attempt ledger (#789 round 1, B3): `begin` appends a `start` line for the next trial
+ *   before it runs, and every halt appends a `halt` line. On resume, a start with no row (the
+ *   process died mid-trial) halts the pack with `TRIAL_INTERRUPTED`: the attempt is kept, is
+ *   never an outcome, and is never re-run as a first attempt. A `halt` line keeps the pack
+ *   halted even if `halted.json` is deleted.
+ * - `runJV1`: the loop (begin the next scheduled trial -> injected `runTrial` -> append).
  * - `finalizeJV1Pack`: re-checks the frozen commit and the header, refuses a halted or
  *   incomplete pack, runs the frozen `analyzeJV1` on the pack and writes `analysis.json`
  *   once (never overwritten).
@@ -37,10 +47,13 @@ import {
   appendFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   analyzeJV1,
@@ -61,6 +74,7 @@ import {
 export const J_V1_PACK_SCHEMA = "myco.capability.j-v1.pack/1" as const;
 export const J_V1_HALT_SCHEMA = "myco.capability.j-v1.halt/1" as const;
 export const J_V1_PACK_ANALYSIS_SCHEMA = "myco.capability.j-v1.pack-analysis/1" as const;
+export const J_V1_ATTEMPT_SCHEMA = "myco.capability.j-v1.attempt/1" as const;
 
 /**
  * The ref the frozen commit must be an ancestor of. Fixed, not a parameter: a caller-chosen
@@ -71,6 +85,8 @@ export const J_V1_MAIN_REF = "refs/remotes/origin/main";
 export const PACK_FILE = "pack.json";
 export const ROWS_FILE = "rows.jsonl";
 export const HALT_FILE = "halted.json";
+/** The append-only attempt ledger: a `start` line before each trial runs, a `halt` line on halt. */
+export const ATTEMPTS_FILE = "attempts.jsonl";
 export const ANALYSIS_FILE = "analysis.json";
 
 /** Codes `verifyJV1FrozenCommit` returns. */
@@ -90,6 +106,10 @@ export type JV1PackCode =
   | "PACK_HEADER_MISMATCH"
   | "PACK_TORN_LINE"
   | "PACK_NOT_SCHEDULE_PREFIX"
+  | "PACK_LEDGER_MISMATCH"
+  | "TRIAL_INTERRUPTED"
+  | "TRIAL_ALREADY_STARTED"
+  | "ROW_NOT_STARTED"
   | "PACK_HALTED"
   | "PACK_FINALIZED"
   | "PACK_COMPLETE"
@@ -112,35 +132,76 @@ export class JV1PackError extends Error {
 
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
 
-/** Environment for git with every variable that could point it at another repository removed. */
-function gitEnv(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  for (const k of [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_NAMESPACE",
-  ])
-    delete env[k];
+/**
+ * The only variables git inherits from the caller's environment: what is needed to find and
+ * start the git binary. Nothing else passes through, so no `GIT_*` variable (`GIT_DIR`,
+ * `GIT_GRAFT_FILE`, `GIT_REPLACE_REF_BASE`, `GIT_CONFIG_*`, ...) can redirect the check.
+ */
+export const J_V1_GIT_INHERITED_ENV: readonly string[] = ["PATH", "Path", "SystemRoot"];
+
+/**
+ * Options given to every git call ahead of its subcommand. Replace refs are off
+ * (`--no-replace-objects`, and `core.useReplaceRefs=false` so no repository config turns them
+ * back on); the commit-graph file is not read (a forged one could add a parent); no hook and
+ * no fsmonitor runs. Command-line `-c` outranks every config file, the repository's included.
+ */
+export const J_V1_GIT_OPTIONS: readonly string[] = [
+  "--no-replace-objects",
+  "-c",
+  "core.useReplaceRefs=false",
+  "-c",
+  "core.commitGraph=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+];
+
+/**
+ * The whole environment git runs with: the allowlisted variables, `HOME` and
+ * `XDG_CONFIG_HOME` at `emptyHome` (an empty directory, so no user config), no system or
+ * global config, replace refs off, and the graft file pointed at a path that does not exist
+ * (git reads `<git-dir>/info/grafts` even with replace refs off; this setting replaces it).
+ */
+export function jV1GitEnv(emptyHome: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const k of J_V1_GIT_INHERITED_ENV) {
+    const v = process.env[k];
+    if (v !== undefined) env[k] = v;
+  }
+  env.HOME = emptyHome;
+  env.XDG_CONFIG_HOME = emptyHome;
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = "/dev/null";
+  env.GIT_NO_REPLACE_OBJECTS = "1";
+  env.GIT_GRAFT_FILE = join(emptyHome, "no-grafts");
+  env.GIT_TERMINAL_PROMPT = "0";
+  env.LC_ALL = "C";
   return env;
 }
 
 function git(repoRoot: string, args: readonly string[]): { status: number | null; stdout: string } {
-  const r = spawnSync("git", args, { cwd: repoRoot, encoding: "utf8", env: gitEnv() });
-  return { status: r.status, stdout: typeof r.stdout === "string" ? r.stdout : "" };
+  const emptyHome = mkdtempSync(join(tmpdir(), "j-v1-git-home-"));
+  try {
+    const r = spawnSync("git", [...J_V1_GIT_OPTIONS, ...args], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      env: jV1GitEnv(emptyHome),
+    });
+    return { status: r.status, stdout: typeof r.stdout === "string" ? r.stdout : "" };
+  } finally {
+    rmSync(emptyHome, { recursive: true, force: true });
+  }
 }
 
 /**
- * The j-v1 pre-registration hash of prereg.json as committed at `commit` (`git show`), or
- * null when the commit is not 40 lowercase hex, git does not have it there, or it is not
- * parseable JSON.
+ * The j-v1 pre-registration hash of prereg.json as committed at `commit` (`git cat-file
+ * blob`, the raw bytes), or null when the commit is not 40 lowercase hex, git does not have
+ * it there, or it is not parseable JSON.
  */
 export function jV1PreregHashInCommit(repoRoot: string, commit: string): string | null {
   if (!COMMIT_SHA.test(commit)) return null;
-  const r = git(repoRoot, ["show", `${commit}:${J_V1_PREREG_PATH}`]);
+  const r = git(repoRoot, ["cat-file", "blob", `${commit}:${J_V1_PREREG_PATH}`]);
   if (r.status !== 0) return null;
   try {
     return preregHash(JSON.parse(r.stdout));
@@ -219,7 +280,16 @@ export interface JV1Pack {
   rowCount(): number;
   /** The next scheduled trial, or null when every trial has a row. */
   next(): JScheduledTrial | null;
-  /** Append the next trial's row. A row that does not fit halts the pack and throws. */
+  /**
+   * Record that the next scheduled trial is starting (a `start` line in `attempts.jsonl`) and
+   * return it. Call it before the trial runs: a process that dies mid-trial leaves a start
+   * with no row, and the next open halts the pack with `TRIAL_INTERRUPTED`.
+   */
+  begin(): JScheduledTrial;
+  /**
+   * Append the row of the trial `begin` started. A row that does not fit, or a row with no
+   * started trial, halts the pack and throws.
+   */
   append(row: unknown): void;
   /** Halt the pack at the next trial with `code` (codes only). */
   halt(code: JV1PackCode): void;
@@ -315,11 +385,26 @@ export function openJV1Pack(opts: OpenJV1PackOptions): JV1Pack {
   const packPath = join(dir, PACK_FILE);
   const rowsPath = join(dir, ROWS_FILE);
   const haltPath = join(dir, HALT_FILE);
+  const attemptsPath = join(dir, ATTEMPTS_FILE);
 
   if (existsSync(haltPath)) throw new JV1PackError("PACK_HALTED");
   if (existsSync(join(dir, ANALYSIS_FILE))) throw new JV1PackError("PACK_FINALIZED");
 
+  // Halt: the ledger line first, then halted.json. Either one alone halts the pack on open,
+  // so a deleted halted.json does not reopen it. The first halt wins.
+  const haltAt = (code: JV1PackCode, seq: number) => {
+    if (existsSync(haltPath)) return;
+    appendFileSync(
+      attemptsPath,
+      `${canonicalJson({ schema: J_V1_ATTEMPT_SCHEMA, kind: "halt", seq, code })}\n`,
+    );
+    const record: JV1HaltRecord = { schema: J_V1_HALT_SCHEMA, code, seq };
+    writeFileSync(haltPath, `${JSON.stringify(record)}\n`, { flag: "wx" });
+  };
+
   const rows: unknown[] = [];
+  /** Trials with a `start` line in the ledger: equals `rows.length`, or one more mid-trial. */
+  let started = 0;
   if (existsSync(packPath)) {
     const onDisk = readJson(packPath);
     if (onDisk === undefined || canonicalJson(onDisk) !== canonicalJson(header))
@@ -343,13 +428,27 @@ export function openJV1Pack(opts: OpenJV1PackOptions): JV1Pack {
     }
     if (rows.length > 0 && rowMisfit(opts.repoRoot, check, rows) !== null)
       throw new JV1PackError("PACK_NOT_SCHEDULE_PREFIX");
+    started = readLedger(attemptsPath, schedule);
+    if (started === rows.length + 1) {
+      // A trial started and no row was written: the process died mid-trial. The attempt is
+      // kept (the ledger is never edited), is not an outcome (no row), and is never re-run.
+      haltAt("TRIAL_INTERRUPTED", rows.length);
+      throw new JV1PackError("TRIAL_INTERRUPTED");
+    }
+    if (started !== rows.length) throw new JV1PackError("PACK_LEDGER_MISMATCH");
   } else {
     if (existsSync(dir) && readdirSync(dir).length > 0)
       throw new JV1PackError("PACK_HEADER_MISSING");
     mkdirSync(dir, { recursive: true });
     writeFileSync(packPath, `${JSON.stringify(header, null, 2)}\n`, { flag: "wx" });
     writeFileSync(rowsPath, "", { flag: "wx" });
+    writeFileSync(attemptsPath, "", { flag: "wx" });
   }
+
+  const failClosed = (code: JV1PackCode): never => {
+    haltAt(code, rows.length);
+    throw new JV1PackError(code);
+  };
 
   const pack: JV1Pack = {
     dir,
@@ -357,28 +456,78 @@ export function openJV1Pack(opts: OpenJV1PackOptions): JV1Pack {
     schedule,
     rowCount: () => rows.length,
     next: () => schedule[rows.length] ?? null,
-    halt(code) {
-      const record: JV1HaltRecord = { schema: J_V1_HALT_SCHEMA, code, seq: rows.length };
-      // The first halt wins; a second one never rewrites the record.
-      if (!existsSync(haltPath))
-        writeFileSync(haltPath, `${JSON.stringify(record)}\n`, { flag: "wx" });
+    halt: (code) => haltAt(code, rows.length),
+    begin() {
+      if (existsSync(haltPath)) throw new JV1PackError("PACK_HALTED");
+      const want = schedule[rows.length];
+      if (want === undefined) throw new JV1PackError("PACK_COMPLETE");
+      if (started !== rows.length) return failClosed("TRIAL_ALREADY_STARTED");
+      const line = { schema: J_V1_ATTEMPT_SCHEMA, kind: "start", ...trialKey(want) };
+      appendFileSync(attemptsPath, `${canonicalJson(line)}\n`);
+      started += 1;
+      return want;
     },
     append(row) {
       if (existsSync(haltPath)) throw new JV1PackError("PACK_HALTED");
       // A finalized pack is complete, so `PACK_COMPLETE` below refuses it.
       const want = schedule[rows.length];
       if (want === undefined) throw new JV1PackError("PACK_COMPLETE");
+      if (started !== rows.length + 1) return failClosed("ROW_NOT_STARTED");
       const misfit =
         quickMisfit(row, want, header.simulated) ?? rowMisfit(opts.repoRoot, check, [...rows, row]);
-      if (misfit !== null) {
-        pack.halt(misfit);
-        throw new JV1PackError(misfit);
-      }
-      appendFileSync(rowsPath, `${canonicalJson(row)}\n`);
-      rows.push(row);
+      if (misfit !== null) return failClosed(misfit);
+      const line = canonicalJson(row);
+      appendFileSync(rowsPath, `${line}\n`);
+      // Keep what was written, not the caller's object: a later mutation of it cannot change
+      // the prefix the next row is checked against.
+      rows.push(JSON.parse(line));
     },
   };
   return pack;
+}
+
+function trialKey(t: JScheduledTrial) {
+  return { seq: t.seq, taskId: t.taskId, arm: t.arm };
+}
+
+/**
+ * Read the attempt ledger of a pack being resumed and return how many trials it started.
+ * Every `start` line must be the next scheduled trial, in order; a `halt` line halts the pack.
+ * A missing ledger, an unknown line or a start out of order is `PACK_LEDGER_MISMATCH`; a torn
+ * last line is `PACK_TORN_LINE` (never repaired).
+ */
+function readLedger(path: string, schedule: readonly JScheduledTrial[]): number {
+  if (!existsSync(path)) throw new JV1PackError("PACK_LEDGER_MISMATCH");
+  const text = readFileSync(path, "utf8");
+  if (text.length > 0 && !text.endsWith("\n")) throw new JV1PackError("PACK_TORN_LINE");
+  const lines = text.length === 0 ? [] : text.slice(0, -1).split("\n");
+  let started = 0;
+  let halted = false;
+  for (const line of lines) {
+    let ev: Record<string, unknown>;
+    try {
+      ev = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      throw new JV1PackError("PACK_LEDGER_MISMATCH");
+    }
+    if (typeof ev !== "object" || ev === null || ev.schema !== J_V1_ATTEMPT_SCHEMA)
+      throw new JV1PackError("PACK_LEDGER_MISMATCH");
+    if (ev.kind === "halt") {
+      halted = true;
+      continue;
+    }
+    const want = schedule[started];
+    if (
+      ev.kind !== "start" ||
+      want === undefined ||
+      canonicalJson(ev) !==
+        canonicalJson({ schema: J_V1_ATTEMPT_SCHEMA, kind: "start", ...trialKey(want) })
+    )
+      throw new JV1PackError("PACK_LEDGER_MISMATCH");
+    started += 1;
+  }
+  if (halted) throw new JV1PackError("PACK_HALTED");
+  return started;
 }
 
 export type RunJV1Outcome =
@@ -387,14 +536,24 @@ export type RunJV1Outcome =
 
 /**
  * Run every remaining scheduled trial of `pack`, in order, through `runTrial`, appending each
- * row. A runner that throws, or a row that does not fit, halts the pack: the loop stops and
- * the trial is never re-run.
+ * row. Each trial's start is recorded (`pack.begin`) BEFORE `runTrial` is called, so a process
+ * that dies mid-trial is visible on the next open. A runner that throws, or a row that does
+ * not fit, halts the pack: the loop stops and the trial is never re-run.
  */
 export async function runJV1(
   pack: JV1Pack,
   runTrial: (trial: JScheduledTrial) => Promise<unknown> | unknown,
 ): Promise<RunJV1Outcome> {
-  for (let trial = pack.next(); trial !== null; trial = pack.next()) {
+  while (pack.next() !== null) {
+    let trial: JScheduledTrial;
+    try {
+      trial = pack.begin();
+    } catch (e) {
+      // Anything else (a file-system failure) propagates: no trial has run, and a torn start
+      // line is refused on the next open.
+      if (!(e instanceof JV1PackError)) throw e;
+      return { status: "halted", code: e.code, seq: pack.rowCount() };
+    }
     let row: unknown;
     try {
       row = await runTrial(trial);

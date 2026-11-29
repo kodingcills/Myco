@@ -31,6 +31,7 @@ import {
   HALT_FILE,
   J_V1_MAIN_REF,
   J_V1_PACK_SCHEMA,
+  type JV1Pack,
   JV1PackError,
   jV1PreregHashInCommit,
   openJV1Pack,
@@ -148,6 +149,12 @@ function code(fn: () => unknown): string {
     throw e;
   }
   throw new Error("expected a JV1PackError");
+}
+
+/** Start the next trial in the attempt ledger, then append its row (what `runJV1` does). */
+function put(pack: JV1Pack, row: unknown) {
+  pack.begin();
+  pack.append(row);
 }
 
 let base: string;
@@ -304,7 +311,7 @@ describe("openJV1Pack", () => {
 
   it("writes each row as one canonical JSON line, in schedule order", () => {
     const pack = open();
-    for (const t of SCHEDULE.slice(0, 3)) pack.append(simRow(t));
+    for (const t of SCHEDULE.slice(0, 3)) put(pack, simRow(t));
     const lines = readFileSync(join(dir, ROWS_FILE), "utf8").split("\n");
     expect(lines).toEqual([...SCHEDULE.slice(0, 3).map((t) => canonicalJson(simRow(t))), ""]);
     expect(pack.next()).toEqual(SCHEDULE[3]);
@@ -312,11 +319,11 @@ describe("openJV1Pack", () => {
 
   it("resumes at the next scheduled trial", () => {
     const first = open();
-    for (const t of SCHEDULE.slice(0, 5)) first.append(simRow(t));
+    for (const t of SCHEDULE.slice(0, 5)) put(first, simRow(t));
     const again = open();
     expect(again.rowCount()).toBe(5);
     expect(again.next()).toEqual(SCHEDULE[5]);
-    again.append(simRow(SCHEDULE[5] as JScheduledTrial));
+    put(again, simRow(SCHEDULE[5] as JScheduledTrial));
     expect(readFileSync(join(dir, ROWS_FILE), "utf8").split("\n")).toHaveLength(7);
   });
 
@@ -330,7 +337,7 @@ describe("openJV1Pack", () => {
 
   it("refuses to resume a pack whose rows are not a schedule prefix", () => {
     const pack = open();
-    for (const t of SCHEDULE.slice(0, 3)) pack.append(simRow(t));
+    for (const t of SCHEDULE.slice(0, 3)) put(pack, simRow(t));
     const lines = readFileSync(join(dir, ROWS_FILE), "utf8").split("\n");
     // Swap rows 1 and 2.
     writeFileSync(join(dir, ROWS_FILE), [lines[0], lines[2], lines[1], ""].join("\n"));
@@ -339,16 +346,16 @@ describe("openJV1Pack", () => {
 
   it("refuses to resume a pack whose stored row the frozen validator rejects", () => {
     const pack = open();
-    pack.append(simRow(SCHEDULE[0] as JScheduledTrial));
-    const bad = { ...simRow(SCHEDULE[0] as JScheduledTrial), steps: 31 };
+    put(pack, simRow(SCHEDULE[0] as JScheduledTrial));
+    const bad ={ ...simRow(SCHEDULE[0] as JScheduledTrial), steps: 31 };
     writeFileSync(join(dir, ROWS_FILE), `${canonicalJson(bad)}\n`);
     expect(code(() => open())).toBe("PACK_NOT_SCHEDULE_PREFIX");
   });
 
   it("refuses a torn last line and leaves the bytes as they are", () => {
     const pack = open();
-    pack.append(simRow(SCHEDULE[0] as JScheduledTrial));
-    const torn = `${readFileSync(join(dir, ROWS_FILE), "utf8")}{"arm":"hcu`;
+    put(pack, simRow(SCHEDULE[0] as JScheduledTrial));
+    const torn =`${readFileSync(join(dir, ROWS_FILE), "utf8")}{"arm":"hcu`;
     writeFileSync(join(dir, ROWS_FILE), torn);
     expect(code(() => open())).toBe("PACK_TORN_LINE");
     expect(readFileSync(join(dir, ROWS_FILE), "utf8")).toBe(torn);
@@ -392,8 +399,9 @@ describe("rows that do not fit halt the pack", () => {
   for (const [name, make, want] of cases)
     it(`${name} -> ${want}, halted, and every later row refused`, () => {
       const pack = open();
-      pack.append(simRow(SCHEDULE[0] as JScheduledTrial));
+      put(pack, simRow(SCHEDULE[0] as JScheduledTrial));
       const t = SCHEDULE[1] as JScheduledTrial;
+      expect(pack.begin()).toEqual(t);
       expect(code(() => pack.append(make(t)))).toBe(want);
       expect(JSON.parse(readFileSync(join(dir, HALT_FILE), "utf8"))).toEqual({
         schema: "myco.capability.j-v1.halt/1",
@@ -408,6 +416,7 @@ describe("rows that do not fit halt the pack", () => {
 
   it("a simulated row in a non-simulated pack -> ROW_MODE_MISMATCH", () => {
     const pack = open({ simulated: false });
+    pack.begin();
     expect(code(() => pack.append(simRow(SCHEDULE[0] as JScheduledTrial)))).toBe(
       "ROW_MODE_MISMATCH",
     );
@@ -483,7 +492,8 @@ describe("runJV1", () => {
       return simRow(t);
     });
     expect(again).toEqual({ status: "halted", code: "PACK_HALTED", seq: 2 });
-    expect(calls).toEqual([0, 1, 2, 2]);
+    // The start is refused before the runner is called: the trial is not run a second time.
+    expect(calls).toEqual([0, 1, 2]);
     expect(readFileSync(join(dir, ROWS_FILE), "utf8").trim().split("\n")).toHaveLength(2);
   });
 
@@ -505,7 +515,7 @@ describe("runJV1", () => {
 describe("finalizeJV1Pack", () => {
   it("refuses an incomplete pack and writes no analysis.json", () => {
     const pack = open();
-    for (const t of SCHEDULE.slice(0, 10)) pack.append(simRow(t));
+    for (const t of SCHEDULE.slice(0, 10)) put(pack, simRow(t));
     expect(code(() => finalizeJV1Pack({ dir, repoRoot: repo.root }))).toBe("PACK_INCOMPLETE");
     expect(existsSync(join(dir, ANALYSIS_FILE))).toBe(false);
   });

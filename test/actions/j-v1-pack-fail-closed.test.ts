@@ -107,6 +107,7 @@ describe("the pack's row check fails closed on any analysis refusal", () => {
       const dir = join(base, "pack");
       const pack = openJV1Pack({ dir, repoRoot: root, commit, simulated: true });
       fake.reasons = reasons;
+      pack.begin();
       let caught: unknown;
       try {
         pack.append(row);
@@ -122,6 +123,7 @@ describe("the pack's row check fails closed on any analysis refusal", () => {
   it("only the trials not run yet (DESIGN_MISSING) -> the row is accepted", () => {
     const dir = join(base, "pack");
     const pack = openJV1Pack({ dir, repoRoot: root, commit, simulated: true });
+    pack.begin();
     pack.append(row);
     expect(readFileSync(join(dir, ROWS_FILE), "utf8").trim().split("\n")).toHaveLength(1);
   });
