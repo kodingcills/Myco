@@ -7,7 +7,8 @@
  *
  * A module is an outward writer when it makes a raw fs write AND any of:
  *   (a) it lives in an outward area: `src/dataset/`, `src/proof/`, `src/bundle/`,
- *       `src/benchmark/release/`, or its file name says export/bundle (`src/episode/export.ts`);
+ *       `src/benchmark/release/`, or its file name says export/bundle/pack
+ *       (`src/episode/export.ts`, `src/actions/j-v1-pack.ts`);
  *   (b) it defines a function named `export*`, `bundle*` or `publish*` (`exportRun`);
  *   (c) it names an outward artifact file in a string literal (`bundle.json`,
  *       `records.jsonl`, `dataset*.json[l]`). `manifest.json` is not one: local run dirs,
@@ -40,7 +41,7 @@ const WRITE_APIS = new Set([
   "symlinkSync",
 ]);
 const OUTWARD_AREA = /^src\/(?:dataset|proof|bundle|benchmark\/release)\//;
-const OUTWARD_NAME = /(?:^|[-_.])(?:export|bundle)s?(?:[-_.]|$)/i;
+const OUTWARD_NAME = /(?:^|[-_.])(?:export|bundle|pack)s?(?:[-_.]|$)/i;
 const OUTWARD_FN = /^(?:export|bundle|publish)(?:[A-Z_]|$)/;
 const OUTWARD_FILE = /^(?:bundle\.json|records\.jsonl|dataset[\w.-]*\.jsonl?)$/;
 
@@ -140,6 +141,10 @@ export const PENDING: Readonly<Record<string, Pending>> = {
   },
   "src/pilot/ab.ts": {
     followUp: "#820: exportAbPack writes its pack raw; needs a ClosedSchema for its rows",
+  },
+  "src/actions/j-v1-pack.ts": {
+    followUp:
+      "#820: the track J j-v1 pack writer (openJV1Pack) writes pack.json, its rows and halt records raw; needs a ClosedSchema for its rows",
   },
   "src/baseline/hcu-shell-live/runner.ts": {
     followUp:

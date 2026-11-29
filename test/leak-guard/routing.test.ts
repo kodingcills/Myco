@@ -94,6 +94,11 @@ describe("routing lint: the AST check catches every way a raw outward write can 
       'import { renameSync } from "node:fs";\nrenameSync("a", "b");',
     ],
     [
+      "a pack file name (a benchmark pack writer)",
+      "src/actions/x-v2-pack.ts",
+      'import { appendFileSync } from "node:fs";\nappendFileSync("rows.jsonl", "y");',
+    ],
+    [
       "an outward artifact name",
       "src/foo/anything.ts",
       'import { writeFileSync } from "node:fs";\nwriteFileSync(dir + "/x", "y");\nconst f = "records.jsonl";',
