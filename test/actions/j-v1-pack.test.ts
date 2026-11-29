@@ -12,7 +12,17 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -24,7 +34,12 @@ import {
   jV1Schedule,
   preregHash,
 } from "../../src/actions/j-v1-analysis.ts";
-import { J_V1_ANALYSIS_PATH, J_V1_PREREG_PATH } from "../../src/actions/j-v1-harness.ts";
+import { verifiedIsAncestor } from "../../src/actions/j-v1-git.ts";
+import {
+  J_V1_ANALYSIS_PATH,
+  J_V1_PREREG_PATH,
+  jV1PreregHashAtCommit,
+} from "../../src/actions/j-v1-harness.ts";
 import {
   ANALYSIS_FILE,
   ATTEMPTS_FILE,
@@ -624,7 +639,7 @@ describe("B1: the claimed checks are held by tests", () => {
   });
 });
 
-describe("B2: neither the environment nor repository state can redirect the frozen-commit check", () => {
+describe("B2: no GIT_*/config variable and no replace ref, graft or config in the repository redirects the frozen-commit check (PATH is trusted; forged objects: B2-a below)", () => {
   it("git gets only the allowlisted variables plus the fixed settings (names checked)", () => {
     const home = join(base, "empty-home");
     const env = withEnv(
@@ -803,6 +818,215 @@ describe("B2: neither the environment nor repository state can redirect the froz
   });
 });
 
+/** The loose-object file of `id` in `root`'s repository. */
+const loosePath = (root: string, id: string) =>
+  join(root, ".git", "objects", id.slice(0, 2), id.slice(2));
+
+/** Overwrite the stored object `target` with the bytes of `source` (a hand-forged object). */
+function forgeLoose(root: string, target: string, source: string) {
+  const path = loosePath(root, target);
+  expect(existsSync(path)).toBe(true);
+  chmodSync(path, 0o644);
+  copyFileSync(loosePath(root, source), path);
+}
+
+/** Write a raw object of `type` with `body` (git computes its real id) and return the id. */
+function hashObject(root: string, type: string, body: string): string {
+  const r = spawnSync("git", ["hash-object", "-w", "-t", type, "--stdin"], {
+    cwd: root,
+    encoding: "utf8",
+    env: gitEnv(),
+    input: body,
+  });
+  if (r.status !== 0) throw new Error(`hash-object: ${r.stderr}`);
+  return r.stdout.trim();
+}
+
+/**
+ * Main moves on past the freeze (two commits), and a side commit holding the frozen files
+ * hangs off `beforePrereg`. Then the first commit after the freeze is forged so that its
+ * parent is the side commit ("replace", the verifier's probe) or so that the side commit is a
+ * second parent beside the freeze ("add"). Plain git now believes the side commit is on main.
+ */
+function forgeParent(root: string, mode: "replace" | "add" = "replace") {
+  const frozenTree = git(root, "rev-parse", `${repo.frozen}^{tree}`);
+  const after1 = git(root, "commit-tree", frozenTree, "-p", repo.frozen, "-m", "after 1");
+  const after2 = git(root, "commit-tree", frozenTree, "-p", after1, "-m", "after 2");
+  git(root, "update-ref", J_V1_MAIN_REF, after2);
+  const side = git(root, "commit-tree", frozenTree, "-p", repo.beforePrereg, "-m", "side");
+  expect(verifyJV1FrozenCommit(root, side)).toEqual({
+    ok: false,
+    code: "FROZEN_COMMIT_NOT_ON_MAIN",
+  });
+  const body = git(root, "cat-file", "commit", after1).replace(
+    `parent ${repo.frozen}`,
+    mode === "replace" ? `parent ${side}` : `parent ${repo.frozen}\nparent ${side}`,
+  );
+  const forged = hashObject(root, "commit", `${body}\n`);
+  forgeLoose(root, after1, forged);
+  return { side, after1, after2 };
+}
+
+describe("B2-a: every git object the check consumes is hash-verified; a forged one is refused", () => {
+  it("a forged tree (a pre-registration-less commit's tree replaced by the frozen tree) is refused", () => {
+    const beforeTree = git(repo.root, "rev-parse", `${repo.beforePrereg}^{tree}`);
+    const frozenTree = git(repo.root, "rev-parse", `${repo.frozen}^{tree}`);
+    forgeLoose(repo.root, beforeTree, frozenTree);
+    // Plain git believes the forged tree: the commit now "holds" the frozen prereg.json.
+    const route = rawGit(
+      repo.root,
+      {},
+      "cat-file",
+      "blob",
+      `${repo.beforePrereg}:${J_V1_PREREG_PATH}`,
+    );
+    expect(route.status).toBe(0);
+    expect(preregHash(JSON.parse(route.stdout))).toBe(preregHash(PREREG));
+    expect(verifyJV1FrozenCommit(repo.root, repo.beforePrereg)).toEqual({
+      ok: false,
+      code: "FROZEN_COMMIT_OBJECT_CORRUPT",
+    });
+    // The analysis's lookup is the same verified one (#716): it answers nothing.
+    expect(jV1PreregHashAtCommit(repo.root, repo.beforePrereg)).toBeNull();
+    expect(jV1PreregHashInCommit(repo.root, repo.beforePrereg)).toBeNull();
+    expect(code(() => open({ commit: repo.beforePrereg }))).toBe("FROZEN_COMMIT_OBJECT_CORRUPT");
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it("a forged commit parent (a side commit spliced under main) is refused", () => {
+    const { side, after2 } = forgeParent(repo.root);
+    const route = rawGit(repo.root, {}, "merge-base", "--is-ancestor", side, J_V1_MAIN_REF);
+    expect(route.status).toBe(0);
+    expect(verifyJV1FrozenCommit(repo.root, side)).toEqual({
+      ok: false,
+      code: "FROZEN_COMMIT_OBJECT_CORRUPT",
+    });
+    expect(verifiedIsAncestor(repo.root, side, J_V1_MAIN_REF)).toBe("corrupt");
+    expect(git(repo.root, "rev-parse", J_V1_MAIN_REF)).toBe(after2);
+    expect(code(() => open({ commit: side }))).toBe("FROZEN_COMMIT_OBJECT_CORRUPT");
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it("a forged commit that adds the side commit as a second parent is refused, and so is the real freeze behind it", () => {
+    const { side } = forgeParent(repo.root, "add");
+    for (const c of [side, repo.frozen]) {
+      expect(rawGit(repo.root, {}, "merge-base", "--is-ancestor", c, J_V1_MAIN_REF).status).toBe(0);
+      expect(verifyJV1FrozenCommit(repo.root, c)).toEqual({
+        ok: false,
+        code: "FROZEN_COMMIT_OBJECT_CORRUPT",
+      });
+    }
+  });
+
+  it("a forged blob (a draft prereg.json replaced by the frozen bytes) is refused", () => {
+    const draftBlob = git(repo.root, "rev-parse", `${repo.oldPrereg}:${J_V1_PREREG_PATH}`);
+    const frozenBlob = git(repo.root, "rev-parse", `${repo.frozen}:${J_V1_PREREG_PATH}`);
+    expect(verifyJV1FrozenCommit(repo.root, repo.oldPrereg)).toEqual({
+      ok: false,
+      code: "PREREG_HASH_MISMATCH",
+    });
+    forgeLoose(repo.root, draftBlob, frozenBlob);
+    const route = rawGit(
+      repo.root,
+      {},
+      "cat-file",
+      "blob",
+      `${repo.oldPrereg}:${J_V1_PREREG_PATH}`,
+    );
+    expect(preregHash(JSON.parse(route.stdout))).toBe(preregHash(PREREG));
+    expect(verifyJV1FrozenCommit(repo.root, repo.oldPrereg)).toEqual({
+      ok: false,
+      code: "FROZEN_COMMIT_OBJECT_CORRUPT",
+    });
+    expect(jV1PreregHashAtCommit(repo.root, repo.oldPrereg)).toBeNull();
+  });
+
+  it("a forged commit object read for its tree (the draft's tree swapped for the frozen one) is refused", () => {
+    // The draft commit's object is rewritten to name the frozen tree. Plain git's path lookup
+    // believes it; the lookup the analysis uses must not.
+    const body = git(repo.root, "cat-file", "commit", repo.oldPrereg).replace(
+      /^tree [0-9a-f]{40}/,
+      `tree ${git(repo.root, "rev-parse", `${repo.frozen}^{tree}`)}`,
+    );
+    forgeLoose(repo.root, repo.oldPrereg, hashObject(repo.root, "commit", `${body}\n`));
+    const route = rawGit(
+      repo.root,
+      {},
+      "cat-file",
+      "blob",
+      `${repo.oldPrereg}:${J_V1_PREREG_PATH}`,
+    );
+    expect(route.status).toBe(0);
+    expect(preregHash(JSON.parse(route.stdout))).toBe(preregHash(PREREG));
+    expect(jV1PreregHashAtCommit(repo.root, repo.oldPrereg)).toBeNull();
+    // verifyJV1FrozenCommit refuses it as well (git's own rev-parse of the named commit, or
+    // the verified walk, catches it first).
+    expect(verifyJV1FrozenCommit(repo.root, repo.oldPrereg).ok).toBe(false);
+  });
+
+  it("packed objects are verified too: a clean repacked repository verifies; a forged object repacked under its real id is refused", () => {
+    git(repo.root, "repack", "-a", "-d", "-q");
+    expect(existsSync(loosePath(repo.root, repo.frozen))).toBe(false);
+    expect(verifyJV1FrozenCommit(repo.root, repo.frozen).ok).toBe(true);
+
+    // Forge loose objects, then let git pack them: the pack stores the forged bytes under the
+    // genuine ids, and the loose copies are gone.
+    const fresh = mkdtempSync(join(base, "packed-"));
+    const packedRepo = makeRepo(fresh);
+    const beforeTree = git(packedRepo.root, "rev-parse", `${packedRepo.beforePrereg}^{tree}`);
+    const frozenTree = git(packedRepo.root, "rev-parse", `${packedRepo.frozen}^{tree}`);
+    forgeLoose(packedRepo.root, beforeTree, frozenTree);
+    git(packedRepo.root, "repack", "-a", "-d", "-q");
+    expect(existsSync(loosePath(packedRepo.root, beforeTree))).toBe(false);
+    expect(readdirSync(join(packedRepo.root, ".git", "objects", "pack")).length).toBeGreaterThan(0);
+    const route = rawGit(
+      packedRepo.root,
+      {},
+      "cat-file",
+      "blob",
+      `${packedRepo.beforePrereg}:${J_V1_PREREG_PATH}`,
+    );
+    expect(route.status).toBe(0);
+    expect(verifyJV1FrozenCommit(packedRepo.root, packedRepo.beforePrereg)).toEqual({
+      ok: false,
+      code: "FROZEN_COMMIT_OBJECT_CORRUPT",
+    });
+  });
+
+  it("a forged commit parent that git packed is refused too", () => {
+    const { side } = forgeParent(repo.root);
+    git(repo.root, "repack", "-a", "-d", "-q");
+    const route = rawGit(repo.root, {}, "merge-base", "--is-ancestor", side, J_V1_MAIN_REF);
+    expect(route.status).toBe(0);
+    expect(verifyJV1FrozenCommit(repo.root, side)).toEqual({
+      ok: false,
+      code: "FROZEN_COMMIT_OBJECT_CORRUPT",
+    });
+  });
+
+  it("the verified walk finds the freeze through a merge, and refuses a commit that is off main", () => {
+    const frozenTree = git(repo.root, "rev-parse", `${repo.frozen}^{tree}`);
+    const branch = git(repo.root, "commit-tree", frozenTree, "-p", repo.beforePrereg, "-m", "b");
+    const merge = git(
+      repo.root,
+      "commit-tree",
+      frozenTree,
+      "-p",
+      branch,
+      "-p",
+      repo.frozen,
+      "-m",
+      "m",
+    );
+    git(repo.root, "update-ref", J_V1_MAIN_REF, merge);
+    expect(verifiedIsAncestor(repo.root, repo.frozen, J_V1_MAIN_REF)).toBe("ancestor");
+    expect(verifiedIsAncestor(repo.root, merge, J_V1_MAIN_REF)).toBe("ancestor");
+    expect(verifyJV1FrozenCommit(repo.root, repo.frozen).ok).toBe(true);
+    // The walk itself, not only git's merge-base, answers "not an ancestor".
+    expect(verifiedIsAncestor(repo.root, repo.offMain, J_V1_MAIN_REF)).toBe("not-ancestor");
+  });
+});
+
 describe("B3: the attempt ledger records each trial's start before it runs", () => {
   it("creates an empty attempts.jsonl, and runJV1 writes the start line before calling the runner", async () => {
     const pack = open();
@@ -886,6 +1110,46 @@ describe("B3: the attempt ledger records each trial's start before it runs", () 
     pack.begin();
     expect(code(() => open())).toBe("TRIAL_INTERRUPTED");
     rmSync(join(dir, HALT_FILE));
+    expect(code(() => open())).toBe("PACK_HALTED");
+  });
+
+  it("a halt line that is not the last line still halts: later valid starts and rows do not clear it", () => {
+    const pack = open();
+    for (const t of SCHEDULE.slice(0, 2)) put(pack, simRow(t));
+    const halt = canonicalJson({
+      schema: "myco.capability.j-v1.attempt/1",
+      kind: "halt",
+      seq: 2,
+      code: "TRIAL_RUNNER_THREW",
+    });
+    const later = SCHEDULE.slice(2, 4) as JScheduledTrial[];
+    // Starts and rows for trials 2 and 3 written by hand after the halt line; no halted.json.
+    writeFileSync(
+      join(dir, ATTEMPTS_FILE),
+      `${[...SCHEDULE.slice(0, 2).map(startLine), halt, ...later.map(startLine)].join("\n")}\n`,
+    );
+    writeFileSync(
+      join(dir, ROWS_FILE),
+      `${SCHEDULE.slice(0, 4)
+        .map((t) => canonicalJson(simRow(t)))
+        .join("\n")}\n`,
+    );
+    expect(existsSync(join(dir, HALT_FILE))).toBe(false);
+    expect(lines(ATTEMPTS_FILE)).toHaveLength(5);
+    expect(lines(ATTEMPTS_FILE)[2]).toBe(halt);
+    expect(code(() => open())).toBe("PACK_HALTED");
+    expect(code(() => finalizeJV1Pack({ dir, repoRoot: repo.root }))).toBe("PACK_HALTED");
+    expect(existsSync(join(dir, ANALYSIS_FILE))).toBe(false);
+  });
+
+  it("halted.json alone (no halt line in the ledger) halts open", () => {
+    const pack = open();
+    for (const t of SCHEDULE.slice(0, 2)) put(pack, simRow(t));
+    writeFileSync(
+      join(dir, HALT_FILE),
+      `${JSON.stringify({ schema: "myco.capability.j-v1.halt/1", code: "TRIAL_RUNNER_THREW", seq: 2 })}\n`,
+    );
+    expect(lines(ATTEMPTS_FILE).every((l) => !l.includes('"kind":"halt"'))).toBe(true);
     expect(code(() => open())).toBe("PACK_HALTED");
   });
 
