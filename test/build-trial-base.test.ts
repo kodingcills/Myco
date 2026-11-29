@@ -896,6 +896,11 @@ describe("build-trial-base.sh: resume from 5b (TIF-734, lead ruling 15:44Z)", ()
     ["a non-numeric pid_start", v14b({ pidStart: "x1" })],
     ["pid= disagreeing with the session line", v14b({ pid: "5365" })],
     ["two computer-use.exe session lines", `verify: computer-use.exe pid 9 session 1\n${v14b()}`],
+    // Only the line count refuses this one: the session-0 line matches no marker pattern.
+    [
+      "a second computer-use.exe line, in session 0",
+      `verify: computer-use.exe pid 9 session 0\n${v14b()}`,
+    ],
     // #760 N4 (mutant M9): a session-0 computer-use.exe is not an instance marker.
     ["the marker in session 0", v14b({ session: "0" })],
   ] as const)
