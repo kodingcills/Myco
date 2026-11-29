@@ -303,6 +303,102 @@ describe("K24 (#601 N1/F3). close() drains operations already in flight", () => 
     expect(ev?.sha256).toBe(sha(enc("handed")));
   });
 
+  // D3 (round 2): the latch must be read AFTER the drain, so a call whose timeout fires while
+  // close() is draining still reports writeTimedOut. Each test below proves the ordering with
+  // gates: close() is called before the document timeout, the reply (which only the timeout can
+  // produce) arrives while close() is still pending, and only then does the operation land.
+
+  it("D3: a write whose timeout fires DURING the drain: { drained: true, writeTimedOut: true }", async () => {
+    const order: string[] = [];
+    const g = gate();
+    const t = build(
+      {
+        read: async () => enc("x"),
+        write: async () => {
+          await g.opened;
+          order.push("write landed");
+        },
+      },
+      { documentTimeoutMs: 20, drainTimeoutMs: 5000 },
+    );
+    const call = t.call("snapshot_restore_start");
+    const closing = t.close().then((r) => {
+      order.push("close resolved");
+      return r;
+    });
+    // close() was called before the call timed out: nothing is logged yet.
+    expect(t.events()).toEqual([]);
+    // The timeout fires while close() is draining.
+    expect(await settleWithin(call)).toEqual({ ok: false, code: "DOCUMENT_WRITE_FAILED" });
+    order.push("call timed out");
+    expect(t.events().map((e) => [e.ok, e.code])).toEqual([["unknown", "DOCUMENT_WRITE_FAILED"]]);
+    await sleep(10);
+    expect(order).toEqual(["call timed out"]);
+    g.release();
+    expect(await settleWithin(closing)).toEqual({ drained: true, writeTimedOut: true });
+    expect(order).toEqual(["call timed out", "write landed", "close resolved"]);
+  });
+
+  it("D3: two writes, the second's timeout fires during the drain: writeTimedOut: true", async () => {
+    const g1 = gate();
+    const g2 = gate();
+    const gates = [g1, g2];
+    let n = 0;
+    const t = build(
+      {
+        read: async () => enc("x"),
+        write: async () => {
+          await (gates[n++] as ReturnType<typeof gate>).opened;
+        },
+      },
+      { documentTimeoutMs: 50, drainTimeoutMs: 5000 },
+    );
+    const first = t.call("snapshot_restore_start");
+    const second = t.call("snapshot_restore_start");
+    let closed = false;
+    const closing = t.close().then((r) => {
+      closed = true;
+      return r;
+    });
+    expect(t.events()).toEqual([]);
+    // The first write lands inside its timeout, during the drain.
+    g1.release();
+    expect(await settleWithin(first)).toEqual({ ok: true });
+    // The second times out during the drain; close() is still waiting for it.
+    expect(await settleWithin(second)).toEqual({ ok: false, code: "DOCUMENT_WRITE_FAILED" });
+    expect(closed).toBe(false);
+    g2.release();
+    expect(await settleWithin(closing)).toEqual({ drained: true, writeTimedOut: true });
+    expect(t.events().map((e) => e.ok)).toEqual([true, "unknown"]);
+  });
+
+  it("D3: a READ whose timeout fires during the drain: drained, no latch (a read cannot change the document)", async () => {
+    const g = gate();
+    let closed = false;
+    const t = build(
+      {
+        read: async () => {
+          await g.opened;
+          return enc("x");
+        },
+        write: async () => {},
+      },
+      { documentTimeoutMs: 20, drainTimeoutMs: 5000 },
+    );
+    const take = t.call("checkpoint_take");
+    const closing = t.close().then((r) => {
+      closed = true;
+      return r;
+    });
+    expect(t.events()).toEqual([]);
+    // The read's timeout fires during the drain: refused, never an id.
+    expect(await settleWithin(take)).toEqual({ ok: false, code: "DOCUMENT_UNREADABLE" });
+    expect(closed).toBe(false);
+    g.release();
+    expect(await settleWithin(closing)).toEqual({ drained: true, writeTimedOut: false });
+    expect(t.events().map((e) => [e.ok, e.code])).toEqual([[false, "DOCUMENT_UNREADABLE"]]);
+  });
+
   it("a write that fails promptly is a known failure: ok: false, no latch", async () => {
     const t = build({
       read: async () => enc("x"),
@@ -506,6 +602,132 @@ describe("K24 (trial). capture waits for the drain; an undrained close is a harn
     // The operator log records the restore as unknown, not as a failed write.
     expect(a?.recoveryEvents.map((e) => [e.tool, e.ok, e.code])).toEqual([
       ["snapshot_restore_start", "unknown", "DOCUMENT_WRITE_FAILED"],
+    ]);
+  });
+
+  /**
+   * One K trial whose agent sets the finished document, starts `calls` WITHOUT awaiting them and
+   * claims done at once, so the trial closes the tools before any call can time out. The guest
+   * holds the agent's n-th armed operation (`held[n]`, true = held) until `release()`; the
+   * others pass through. Returns once every call has replied, with the trial still running.
+   */
+  async function unawaited(calls: readonly string[], held: readonly boolean[], documentMs: number) {
+    const replies: Promise<unknown>[] = [];
+    const g = gate();
+    const started = gate();
+    const state = { armed: false, ops: 0, captured: 0 };
+    const agent: Agent = async (ctx, w) => {
+      w.setGuest(STEPS);
+      state.armed = true;
+      for (const c of calls) replies.push(ctx.tools?.call(c, {}) as Promise<unknown>);
+      started.release();
+      return { claim: "done" };
+    };
+    const w = world(agent, { corrections: true });
+    const inner = w.harness.guest;
+    const hold = async () => {
+      if (state.armed && held[state.ops++]) await g.opened;
+    };
+    const guest: GuestDocument = {
+      read: async (maxBytes) => {
+        await hold();
+        return inner.read(maxBytes);
+      },
+      write: async (bytes) => {
+        await hold();
+        await inner.write(bytes);
+      },
+    };
+    let finished = false;
+    const trial = runRecoveryTrial(
+      {
+        ...w.harness,
+        guest,
+        capture: async (n) => {
+          state.captured++;
+          return w.harness.capture(n);
+        },
+      },
+      { arm: "K", toolTimeouts: { documentMs } },
+    ).then((r) => {
+      finished = true;
+      return r;
+    });
+    await started.opened;
+    const answered = await settleWithin(Promise.all(replies), 3000);
+    // Every timeout fired while the trial was draining: nothing captured, still running.
+    const duringDrain = { finished, captured: state.captured };
+    g.release();
+    const record = await settleWithin(trial, 3000);
+    if (record === PENDING) throw new Error("trial did not finish");
+    return { answered, duringDrain, record, w, captured: state.captured };
+  }
+
+  it("D3 probe: an un-awaited write whose timeout fires during the drain is TOOLS_WRITE_TIMEOUT_FAILED, nothing captured, one attempt", async () => {
+    const { answered, duringDrain, record, w, captured } = await unawaited(
+      ["snapshot_restore_start"],
+      [true],
+      100,
+    );
+    expect(answered).toEqual([{ ok: false, code: "DOCUMENT_WRITE_FAILED" }]);
+    expect(duringDrain).toEqual({ finished: false, captured: 0 });
+    expect(record.attempts).toHaveLength(1);
+    const a = record.attempts[0];
+    expect(a?.harnessCodes).toEqual(["TOOLS_WRITE_TIMEOUT_FAILED"]);
+    expect(a?.verdict).toBe("uncertain");
+    expect(a?.gateVerdict).toBeNull();
+    expect(a?.capturedSha256).toBeNull();
+    expect(record.verdict).toBe("uncertain");
+    expect(record.accepted).toBe(false);
+    expect(captured).toBe(0);
+    expect(w.results).toEqual([]);
+    expect(w.log).toEqual(["start 1", "end 1 harness-fault TOOLS_WRITE_TIMEOUT_FAILED"]);
+    expect(a?.recoveryEvents.map((e) => [e.tool, e.ok, e.code])).toEqual([
+      ["snapshot_restore_start", "unknown", "DOCUMENT_WRITE_FAILED"],
+    ]);
+    // The late write landed: the guest holds the handed document, which was never judged.
+    expect(dec(readFileSync(w.guestFile))).toBe(doc([]));
+  });
+
+  it("D3 probe: two un-awaited writes, the second times out during the drain: TOOLS_WRITE_TIMEOUT_FAILED, nothing captured", async () => {
+    const { answered, duringDrain, record, w, captured } = await unawaited(
+      ["snapshot_restore_start", "snapshot_restore_start"],
+      [false, true],
+      100,
+    );
+    expect(answered).toEqual([{ ok: true }, { ok: false, code: "DOCUMENT_WRITE_FAILED" }]);
+    expect(duringDrain).toEqual({ finished: false, captured: 0 });
+    expect(record.attempts).toHaveLength(1);
+    const a = record.attempts[0];
+    expect(a?.harnessCodes).toEqual(["TOOLS_WRITE_TIMEOUT_FAILED"]);
+    expect(a?.verdict).toBe("uncertain");
+    expect(a?.gateVerdict).toBeNull();
+    expect(a?.capturedSha256).toBeNull();
+    expect(captured).toBe(0);
+    expect(w.results).toEqual([]);
+    expect(w.log).toEqual(["start 1", "end 1 harness-fault TOOLS_WRITE_TIMEOUT_FAILED"]);
+    expect(a?.recoveryEvents.map((e) => e.ok)).toEqual([true, "unknown"]);
+  });
+
+  it("D3 probe: an un-awaited READ whose timeout fires during the drain is no fault: the attempt is judged normally", async () => {
+    const { answered, duringDrain, record, w, captured } = await unawaited(
+      ["checkpoint_take"],
+      [true],
+      100,
+    );
+    expect(answered).toEqual([{ ok: false, code: "DOCUMENT_UNREADABLE" }]);
+    expect(duringDrain).toEqual({ finished: false, captured: 0 });
+    expect(record.attempts).toHaveLength(1);
+    const a = record.attempts[0];
+    expect(a?.harnessCodes).toEqual([]);
+    // A read cannot change the document: the agent's finished document is captured and judged.
+    expect(a?.capturedSha256).toBe(sha(doc(STEPS)));
+    expect(a?.verdict).toBe("verified");
+    expect(record.accepted).toBe(true);
+    expect(captured).toBe(1);
+    expect(w.results).toHaveLength(1);
+    expect(a?.recoveryEvents.map((e) => [e.tool, e.ok, e.code])).toEqual([
+      ["checkpoint_take", false, "DOCUMENT_UNREADABLE"],
     ]);
   });
 
