@@ -39,6 +39,7 @@ import { loadLedger, PROGRESS_FILE } from "../../src/pilot/ledger.ts";
 import { EXIT, LIVE_STATUS_FILE } from "../../src/pilot/live-launch.ts";
 import { PAUSE_FILE, type PilotDriver } from "../../src/pilot/runner.ts";
 import type { VmBackend } from "../../src/pilot/vm-capture.ts";
+import { stage0CliCases } from "./ab-stage0-cli-cases.ts";
 import { PUBLISHED, ROOT, SOURCES, tmp } from "./helpers.ts";
 import { plumbingDir } from "./plumbing-fixture.ts";
 
@@ -909,3 +910,6 @@ describe("the stage0 CLI (trap claude first on PATH, VITEST=1, a timeout)", () =
     expect(existsSync(TRAP_MARK)).toBe(false);
   });
 });
+
+// D2: the commit gate's wiring, through the CLI's own entry point (`ab-stage0-cli-cases.ts`).
+stage0CliCases();

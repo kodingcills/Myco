@@ -1,5 +1,6 @@
 /**
- * #676 round 2 (D2): the commit gate's wiring in the REAL `stage0` command. These tests call the
+ * #676 round 2 (D2): the commit gate's wiring in the REAL `stage0` command (cases registered by
+ * `test/pilot/ab-stage0.test.ts` through `stage0CliCases`). These tests call the
  * CLI's own entry point (`main` in `scripts/m2-corrections-ab-run.ts`, the function the script
  * runs), so `launchCommit` (real `git` calls) and `ci-required-green` (`requiredGreen` through the
  * real `ghCli`) are the shipped wiring. Only `git` and `gh` themselves are fakes, first on PATH
@@ -108,20 +109,6 @@ function world(
 
 const lines = (p: string) => (existsSync(p) ? readFileSync(p, "utf8").trim().split("\n") : []);
 
-let savedPath: string | undefined;
-beforeAll(() => {
-  savedPath = process.env.PATH;
-  process.env.PATH = `${BIN}:${savedPath ?? "/usr/bin:/bin"}`;
-});
-afterAll(() => {
-  process.env.PATH = savedPath;
-});
-beforeEach(() => {
-  rmSync(F.ghLog, { force: true });
-  rmSync(F.gitLog, { force: true });
-  world();
-});
-
 /** Runs the real `stage0` entry point with seams for everything but the commit gate. */
 async function stage0(extra: { plumbing?: string | null; env?: Record<string, string> } = {}) {
   const out = join(tmp("myco-stage0-cli-"), "ab");
@@ -197,117 +184,146 @@ function expectCommitRefusal(r: Awaited<ReturnType<typeof stage0>>, code: RegExp
   expect(r.ran).toEqual([]);
 }
 
-describe("stage0 CLI: the commit gate is wired to git and ci-required-green", () => {
-  it("green and clean: the gate asks gh about HEAD's sha and lets the stage run", async () => {
-    const r = await stage0();
-    expect(r.code, r.stderr).toBe(EXIT.complete);
-    expect(r.ran).toEqual([0]);
-    expect(r.auth).toEqual([["claude", "auth", "status"]]);
-    expect(lines(F.gitLog)).toEqual([
-      "rev-parse HEAD",
-      "status --porcelain --untracked-files=normal",
-    ]);
-    const gh = lines(F.ghLog);
-    expect(gh).toHaveLength(2);
-    expect(gh[0]).toContain(`head_sha=${HEAD}`);
-    expect(gh[0]).toContain("event=push");
-    expect(gh[0]).toContain("branch=main");
-    expect(gh[1]).toContain("actions/runs/7/jobs");
+/**
+ * The cases, registered by `test/pilot/ab-stage0.test.ts` (a helper module, not a test file of
+ * its own, so the related-test set of `src/pilot/runner.ts` stays within ci-plan's budget). The
+ * fakes go first on PATH for this block only.
+ */
+export function stage0CliCases(): void {
+  describe("the real stage0 entry point, fake gh and git first on PATH (#676 round 2, D2)", () => {
+    let savedPath: string | undefined;
+    beforeAll(() => {
+      savedPath = process.env.PATH;
+      process.env.PATH = `${BIN}:${savedPath ?? "/usr/bin:/bin"}`;
+    });
+    afterAll(() => {
+      process.env.PATH = savedPath;
+    });
+    beforeEach(() => {
+      rmSync(F.ghLog, { force: true });
+      rmSync(F.gitLog, { force: true });
+      world();
+    });
+    commitGateCases();
+    plumbingCases();
   });
+}
 
-  it("refuses when a required check is red", async () => {
-    world({ jobs: jobs({ "check (ubuntu-latest)": "failure" }) });
-    const r = await stage0();
-    expectCommitRefusal(
-      r,
-      new RegExp(`STAGE0_CI_NOT_GREEN: ${HEAD}: NOT_SUCCESS check \\(ubuntu-latest\\)=failure`),
-    );
-  });
+function commitGateCases(): void {
+  describe("stage0 CLI: the commit gate is wired to git and ci-required-green", () => {
+    it("green and clean: the gate asks gh about HEAD's sha and lets the stage run", async () => {
+      const r = await stage0();
+      expect(r.code, r.stderr).toBe(EXIT.complete);
+      expect(r.ran).toEqual([0]);
+      expect(r.auth).toEqual([["claude", "auth", "status"]]);
+      expect(lines(F.gitLog)).toEqual([
+        "rev-parse HEAD",
+        "status --porcelain --untracked-files=normal",
+      ]);
+      const gh = lines(F.ghLog);
+      expect(gh).toHaveLength(2);
+      expect(gh[0]).toContain(`head_sha=${HEAD}`);
+      expect(gh[0]).toContain("event=push");
+      expect(gh[0]).toContain("branch=main");
+      expect(gh[1]).toContain("actions/runs/7/jobs");
+    });
 
-  it("refuses when a required check is missing", async () => {
-    world({ jobs: jobs({}, ["secret scan (gitleaks)"]) });
-    const r = await stage0();
-    expectCommitRefusal(
-      r,
-      new RegExp(`STAGE0_CI_NOT_GREEN: ${HEAD}: MISSING secret scan \\(gitleaks\\)`),
-    );
-  });
-
-  it("refuses when the only CI result is stale (another commit's run)", async () => {
-    world({ runs: runs(run(8, OTHER)) });
-    const r = await stage0();
-    expectCommitRefusal(r, new RegExp(`STAGE0_CI_NOT_GREEN: ${HEAD}: RUN_NOT_FOUND`));
-  });
-
-  it("refuses when there is no CI result at all", async () => {
-    world({ runs: runs() });
-    const r = await stage0();
-    expectCommitRefusal(r, new RegExp(`STAGE0_CI_NOT_GREEN: ${HEAD}: RUN_NOT_FOUND`));
-  });
-
-  it("refuses when the gh lookup fails", async () => {
-    world({ ghExit: 1 });
-    const r = await stage0();
-    expectCommitRefusal(r, new RegExp(`STAGE0_CI_LOOKUP_FAILED: ${HEAD}`));
-  });
-
-  it("refuses a dirty tree: a modified file, a staged file, or an untracked file", async () => {
-    for (const status of [" M src/x.ts\n", "A  src/y.ts\n", "?? notes.txt\n"]) {
-      world({ status });
+    it("refuses when a required check is red", async () => {
+      world({ jobs: jobs({ "check (ubuntu-latest)": "failure" }) });
       const r = await stage0();
       expectCommitRefusal(
         r,
-        new RegExp(`STAGE0_TREE_DIRTY: the working tree differs from ${HEAD}`),
+        new RegExp(`STAGE0_CI_NOT_GREEN: ${HEAD}: NOT_SUCCESS check \\(ubuntu-latest\\)=failure`),
       );
-    }
-  });
-
-  it("refuses when HEAD cannot be read, and asks gh nothing", async () => {
-    world({ headExit: 128 });
-    const r = await stage0();
-    expectCommitRefusal(r, /STAGE0_COMMIT_UNREADABLE: /);
-    expect(lines(F.ghLog)).toEqual([]);
-  });
-});
-
-describe("stage0 CLI: a Windows live stage needs a passing plumbing check for this plan and snapshot", () => {
-  for (const [name, plumbing, why] of [
-    ["no plumbing directory", null, /no plumbing check: run one Windows trial in plumbing mode/],
-    [
-      "a plumbing check for another plan hash",
-      plumbingDir("e".repeat(64)),
-      new RegExp(`the plumbing check is for plan e{64}, not this launch's plan ${SHA}`),
-    ],
-    [
-      "a plumbing check on another trial snapshot",
-      plumbingDir(SHA, { trialBase: "trial-base-v1" }),
-      new RegExp(
-        `the plumbing check ran on trial base trial-base-v1, not this launch's ${FIXTURE_TRIAL_BASE}`,
-      ),
-    ],
-    [
-      "a failing plumbing check",
-      plumbingDir(SHA, { faulted: true }),
-      /the plumbing check does not pass \(/,
-    ],
-  ] as const)
-    it(`refuses on ${name}, before git, gh, claude, the VM or the stage`, async () => {
-      expect(FIXTURE_TRIAL_BASE).not.toBe("trial-base-v1");
-      const r = await stage0({ plumbing });
-      expect(r.code, r.stderr).toBe(EXIT.refused);
-      expect(r.stderr).toMatch(why);
-      expect(lines(F.gitLog)).toEqual([]);
-      expect(lines(F.ghLog)).toEqual([]);
-      expect(r.auth).toEqual([]);
-      expect(r.vmBuilt()).toBe(0);
-      expect(r.ran).toEqual([]);
     });
 
-  it("refuses a snapshot override in the environment (MYCO_TRIAL_SNAPSHOT)", async () => {
-    const r = await stage0({ env: { MYCO_TRIAL_SNAPSHOT: FIXTURE_TRIAL_BASE } });
-    expect(r.code, r.stderr).toBe(EXIT.refused);
-    expect(r.stderr).toMatch(/MYCO_TRIAL_SNAPSHOT is set/);
-    expect(lines(F.ghLog)).toEqual([]);
-    expect(r.ran).toEqual([]);
+    it("refuses when a required check is missing", async () => {
+      world({ jobs: jobs({}, ["secret scan (gitleaks)"]) });
+      const r = await stage0();
+      expectCommitRefusal(
+        r,
+        new RegExp(`STAGE0_CI_NOT_GREEN: ${HEAD}: MISSING secret scan \\(gitleaks\\)`),
+      );
+    });
+
+    it("refuses when the only CI result is stale (another commit's run)", async () => {
+      world({ runs: runs(run(8, OTHER)) });
+      const r = await stage0();
+      expectCommitRefusal(r, new RegExp(`STAGE0_CI_NOT_GREEN: ${HEAD}: RUN_NOT_FOUND`));
+    });
+
+    it("refuses when there is no CI result at all", async () => {
+      world({ runs: runs() });
+      const r = await stage0();
+      expectCommitRefusal(r, new RegExp(`STAGE0_CI_NOT_GREEN: ${HEAD}: RUN_NOT_FOUND`));
+    });
+
+    it("refuses when the gh lookup fails", async () => {
+      world({ ghExit: 1 });
+      const r = await stage0();
+      expectCommitRefusal(r, new RegExp(`STAGE0_CI_LOOKUP_FAILED: ${HEAD}`));
+    });
+
+    it("refuses a dirty tree: a modified file, a staged file, or an untracked file", async () => {
+      for (const status of [" M src/x.ts\n", "A  src/y.ts\n", "?? notes.txt\n"]) {
+        world({ status });
+        const r = await stage0();
+        expectCommitRefusal(
+          r,
+          new RegExp(`STAGE0_TREE_DIRTY: the working tree differs from ${HEAD}`),
+        );
+      }
+    });
+
+    it("refuses when HEAD cannot be read, and asks gh nothing", async () => {
+      world({ headExit: 128 });
+      const r = await stage0();
+      expectCommitRefusal(r, /STAGE0_COMMIT_UNREADABLE: /);
+      expect(lines(F.ghLog)).toEqual([]);
+    });
   });
-});
+}
+
+function plumbingCases(): void {
+  describe("stage0 CLI: a Windows live stage needs a passing plumbing check for this plan and snapshot", () => {
+    for (const [name, plumbing, why] of [
+      ["no plumbing directory", null, /no plumbing check: run one Windows trial in plumbing mode/],
+      [
+        "a plumbing check for another plan hash",
+        plumbingDir("e".repeat(64)),
+        new RegExp(`the plumbing check is for plan e{64}, not this launch's plan ${SHA}`),
+      ],
+      [
+        "a plumbing check on another trial snapshot",
+        plumbingDir(SHA, { trialBase: "trial-base-v1" }),
+        new RegExp(
+          `the plumbing check ran on trial base trial-base-v1, not this launch's ${FIXTURE_TRIAL_BASE}`,
+        ),
+      ],
+      [
+        "a failing plumbing check",
+        plumbingDir(SHA, { faulted: true }),
+        /the plumbing check does not pass \(/,
+      ],
+    ] as const)
+      it(`refuses on ${name}, before git, gh, claude, the VM or the stage`, async () => {
+        expect(FIXTURE_TRIAL_BASE).not.toBe("trial-base-v1");
+        const r = await stage0({ plumbing });
+        expect(r.code, r.stderr).toBe(EXIT.refused);
+        expect(r.stderr).toMatch(why);
+        expect(lines(F.gitLog)).toEqual([]);
+        expect(lines(F.ghLog)).toEqual([]);
+        expect(r.auth).toEqual([]);
+        expect(r.vmBuilt()).toBe(0);
+        expect(r.ran).toEqual([]);
+      });
+
+    it("refuses a snapshot override in the environment (MYCO_TRIAL_SNAPSHOT)", async () => {
+      const r = await stage0({ env: { MYCO_TRIAL_SNAPSHOT: FIXTURE_TRIAL_BASE } });
+      expect(r.code, r.stderr).toBe(EXIT.refused);
+      expect(r.stderr).toMatch(/MYCO_TRIAL_SNAPSHOT is set/);
+      expect(lines(F.ghLog)).toEqual([]);
+      expect(r.ran).toEqual([]);
+    });
+  });
+}
