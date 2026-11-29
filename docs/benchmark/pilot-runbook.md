@@ -151,32 +151,46 @@ fault with a fixed, code-only message, never an agent outcome):
     taking a screenshot on its one session before every decision
     (`src/baseline/hcu-shell/trial.ts`). The record says `idle` until the session is opened,
     `unconfirmed` from just before the session is opened or an action is sent, and `held` only
-    after a screenshot succeeded on that session; `lost` is final. After `claude` exits, the
-    live driver (`assertHcuHeld`, `src/pilot/vm-capture.ts`) accepts the agent's outcome only
-    if the record says exactly `held`, or exactly `idle`. Neither state proves the actuator was
-    alive when the agent stopped: `idle` means only that the actuator never opened a session
-    (the agent may have had no GUI tools at all, if the actuator died first or was never
-    started), and `held` is the last state a live actuator wrote, which a later kill leaves in
-    place. OPEN RESIDUAL (#767 round-3 B3, #796): an actuator process that is killed (SIGTERM,
-    SIGKILL) or never started leaves `held` or `idle`, and that record is accepted. Until #796
-    merges, no measured Windows trial counts (the single plumbing trial, #756, is allowed and
-    is never evidence). Anything else (`lost` of any cause, `unconfirmed`, no record,
-    an unreadable record) is a `transport-error` harness fault (`VM_FAULT.hcuLost`, or
-    `VM_FAULT.actuatorRecord` when there is no record), logged as `hcu-loss: <cause>`
-    (`unconfirmed`, `no-record` or the loss cause). The attempt is kept, re-runs in place
-    under the usual attempt and abort rules, and its partial run is never captured or scored.
-    Not covered: a session that dies silently (its `ssh` child stays up) AFTER its last
-    confirming screenshot and before the agent's claim, with no further call; `hcu+shell` has
-    the same gap after its last screenshot.
-  - **The post-agent backstop (#743 round 2).** For a `held` or `idle` record the harness
-    then takes ONE screenshot over a NEW session with the actuator's command line and `ssh`
+    after a screenshot succeeded on that session; `lost` is final.
+  - **The clean-shutdown marker (#796, closes #767 round-3 B3).** When the actuator's input
+    ends (Claude Code closes its stdin: a clean MCP shutdown) and every request was answered,
+    the actuator writes the final state `closed`, but only when its shutdown is clean: no loss
+    was latched, Claude Code listed its tools (`tools/list` was answered), and, if the agent's
+    own session was ever opened, one more screenshot on that same session succeeded (the
+    shutdown probe; a failure records `lost`, `screenshot`). It writes `closed` only over
+    `held` or `idle`, never over `unconfirmed` or `lost`, and nothing is written after it. No
+    signal or exit handler writes it, so an actuator that is killed (SIGTERM or SIGKILL) or
+    never started never leaves `closed`.
+  - **What the harness accepts.** After `claude` exits, the live driver (`assertHcuHeld`,
+    `src/pilot/vm-capture.ts`) accepts the agent's outcome only if the record says exactly
+    `closed`. Everything else is a `transport-error` harness fault (`VM_FAULT.hcuLost`, or
+    `VM_FAULT.actuatorRecord` when there is no record), logged as `hcu-loss: <cause>`:
+    `held` or `idle` (`not-closed`: the last state a live actuator wrote, with no clean end
+    after it; the actuator was killed, or never cleanly stopped, or `idle` with the agent
+    possibly never having had the tools), `unconfirmed`, `lost` of any cause, an unreadable
+    record (`unknown`), or no record (`no-record`: the actuator never started). The attempt is
+    kept, re-runs in place under the usual attempt and abort rules, and its partial run is
+    never captured or scored. The gate on measured Windows trials that #767 left open is
+    closed: a measured Windows-path trial counts only with a `closed` record and a passing
+    backstop. (The plumbing trial, #756, is still never evidence.)
+  - **What this design assumes, and how it fails closed.** It assumes Claude Code, when the
+    agent stops, closes each MCP server's stdin and waits for the server to exit before
+    `claude` itself exits, and sends no signal first. This is not yet observed live (the
+    Windows plumbing trial, #756, checks it). If Claude Code signals or kills the actuator
+    before its input ends, or exits without waiting for it, the record is not `closed` when the
+    harness reads it, and EVERY trial, healthy ones included, is a harness fault: no outcome is
+    ever accepted on a wrong assumption. It also assumes Claude Code answers nothing for the
+    agent through the actuator without first listing its tools; if it never lists them, every
+    trial faults the same way.
+  - **The post-agent backstop (#743 round 2).** For a `closed` record the harness then takes
+    ONE screenshot over a NEW session with the actuator's command line and `ssh`
     environment (`confirmHcuDesktop`, `src/pilot/hcu-ssh.ts`; no warm-up, bounded by
     `HCU_PROBE_TIMEOUT_MS`), logged `hcu-final-check: screenshot ok` or
     `hcu-final-check: failed`. A failure is the same `VM_FAULT.hcuLost` fault (logged
     `hcu-loss: final-check`). It is NOT a check of the agent's own session (a new session can
-    work while the agent's died; the record above is that check). It catches an HCU that is
-    dead for everyone, and is the only check when the record is `idle`. The agent never sees
-    this screenshot and it spends no step.
+    work while the agent's died; the record and its shutdown probe are that check). It catches
+    an HCU that is dead for everyone, and is the only HCU check when the agent never opened a
+    session. The agent never sees this screenshot and it spends no step.
 
   No built-in tools
   (`--tools ""`: no shell, no host file), `--strict-mcp-config` with the trial's own `mcp.json`,

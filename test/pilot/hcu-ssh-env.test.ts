@@ -946,9 +946,19 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
     // What is enforced, each pinned by a test above.
     expect(runbook).toContain("over a NEW session");
     expect(runbook).toContain("It is NOT a check of the agent's own session");
-    expect(runbook).toContain("only if the record says exactly `held`, or exactly `idle`");
     expect(runbook).toContain("(`session-exit`");
-    expect(runbook).toContain("Not covered:");
+    // #796: the open residual #767 stated is closed, and the runbook says what is enforced now.
+    expect(runbook).not.toContain("OPEN RESIDUAL");
+    expect(runbook).not.toContain("only if the record says exactly `held`, or exactly `idle`");
+    expect(runbook).not.toMatch(/Until #796 merges, no measured Windows trial counts/);
+    expect(runbook).toContain(
+      "accepts the agent's outcome only if the record says exactly `closed`",
+    );
+    expect(runbook).toContain("No signal or exit handler writes it");
+    expect(runbook).toContain("`held` or `idle` (`not-closed`");
+    expect(runbook).toContain("The gate on measured Windows trials that #767 left open is closed");
+    expect(runbook).toContain("EVERY trial, healthy ones included, is a harness fault");
+    expect(runbook).toContain("(the shutdown probe; a failure records `lost`, `screenshot`)");
   });
 
   it("round-2 X3, #796: every record but closed is the fault, without the backstop (held, idle, lost of every cause, unconfirmed, missing)", async () => {
