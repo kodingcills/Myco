@@ -17,9 +17,16 @@
  */
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
+import { join } from "node:path";
 import { connectHcuGui } from "../src/baseline/hcu-shell/hcu-gui.ts";
 import { isHcuAttachCommand } from "../src/integrity/surface.ts";
-import { createActuator, serveActuatorStdio } from "../src/pilot/hcu-actuator.ts";
+import {
+  ACTION_BUDGET,
+  actionRecorder,
+  createActuator,
+  HCU_ACTION_LOG_FILE,
+  serveActuatorStdio,
+} from "../src/pilot/hcu-actuator.ts";
 import { type HcuSession, openHcuSession } from "../src/pilot/hcu-ssh.ts";
 
 const argv = process.argv.slice(2);
@@ -40,9 +47,17 @@ if (!isHcuAttachCommand(hcuCommand)) {
 }
 
 let session: HcuSession | null = null;
-const actuator = createActuator(async () => {
-  session = openHcuSession(spawn, hcuCommand, homedir());
-  return connectHcuGui(session.mcp);
-});
+// #756: every sent action's tool and outcome code goes to the trial's action record. The
+// pilot's Claude transport starts `claude` (and so this server) with the trial directory as its
+// working directory, so the record lands there; the plumbing check reads it. No path comes
+// from the agent or the plan.
+const actuator = createActuator(
+  async () => {
+    session = openHcuSession(spawn, hcuCommand, homedir());
+    return connectHcuGui(session.mcp);
+  },
+  ACTION_BUDGET,
+  actionRecorder(join(process.cwd(), HCU_ACTION_LOG_FILE)),
+);
 await serveActuatorStdio(actuator, process.stdin, process.stdout);
 (session as HcuSession | null)?.close();

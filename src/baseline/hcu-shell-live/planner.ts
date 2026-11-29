@@ -70,6 +70,7 @@ import {
 } from "../hcu-shell/decision.ts";
 import type { HcuShellPlanner } from "../hcu-shell/trial.ts";
 import type { Usage } from "../index.ts";
+import { TRIAL_SNAPSHOT } from "./snapshot.ts";
 import {
   failedCallClass,
   PER_TRIAL_CLASSES,
@@ -125,7 +126,8 @@ export const PLANNER_DIFFERENCES: readonly string[] = [
   "seed check: the guest-made .xlsx is read back, required non-empty and hashed (seededSha256), not compared to host bytes, because the host never holds the .xlsx; the gate arm compares its read-back with the bytes it wrote",
   "repeat-failure signature: the harness's failure code, where the gate arm uses class plus message; both persist it in the ledger and restore it on --resume",
   "load gate: an attempt waits (30 s polls, pause after 1800 s) while host 1-minute load >= 10; the gate arm records the start load and the M2 evidence rule refuses rows at >= 10 (same threshold)",
-  "the reset is given trial-base-v4 explicitly and killed after 20 min; the gate arm relies on the script's default and its trial deadline",
+  // #771: built from TRIAL_SNAPSHOT, so the hashed plan text cannot drift from the snapshot.
+  `the reset is given ${TRIAL_SNAPSHOT} explicitly and killed after 20 min; the gate arm relies on the script's default and its trial deadline`,
   "own ledger, progress and host-capture schemas (myco.hcu-shell.*); live-status.json has the gate arm's shape with runner hcu-shell",
 ];
 
