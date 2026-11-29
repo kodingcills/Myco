@@ -611,17 +611,22 @@ describe("benchmark site: every pack is digest-verified (round 2, D3)", () => {
     const manifest = digestManifest(
       pinned.map((p) => ({ path: p, bytes: files.get(p) ?? enc("") })),
     );
-    // Ubuntu has GNU sha256sum; macOS has its own sha256sum (same output format).
-    const printed = execFileSync("sha256sum", rels, { cwd: root, env: SAFE_ENV }).toString("utf8");
-    expect(manifest).toBe(printed);
     writeFileSync(join(root, "m2-r1.sha256"), manifest);
-    expect(() =>
-      execFileSync("sha256sum", ["-c", "m2-r1.sha256"], {
-        cwd: root,
-        env: SAFE_ENV,
-        stdio: "pipe",
-      }),
-    ).not.toThrow();
+    // `shasum -a 256` is on every runner; GNU `sha256sum` (Ubuntu) is checked wherever it exists.
+    const tools: [string, string[]][] = [["shasum", ["-a", "256"]]];
+    if (spawnSync("sha256sum", ["--version"], { stdio: "ignore" }).error === undefined)
+      tools.push(["sha256sum", []]);
+    for (const [tool, args] of tools) {
+      const printed = execFileSync(tool, [...args, ...rels], { cwd: root, env: SAFE_ENV });
+      expect(printed.toString("utf8"), tool).toBe(manifest);
+      expect(() =>
+        execFileSync(tool, [...args, "-c", "m2-r1.sha256"], {
+          cwd: root,
+          env: SAFE_ENV,
+          stdio: "pipe",
+        }),
+      ).not.toThrow();
+    }
   });
 });
 
