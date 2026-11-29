@@ -445,6 +445,12 @@ describe("benchmark site: Markdown rendering", () => {
     );
   });
 
+  it("keeps bold that wraps inline code, and never formats inside code", () => {
+    expect(markdownToHtml("**A (`x.ts`).** then **b** and `**c**`", plain)).toBe(
+      "<p><strong>A (<code>x.ts</code>).</strong> then <strong>b</strong> and <code>**c**</code></p>",
+    );
+  });
+
   it("renders a fence inside a list item as code, and a pipe inside code as one cell", () => {
     const html = markdownToHtml(
       "1. run:\n   ```sh\n   a | b\n   ```\n\n| h |\n|---|\n| `x|y` |",

@@ -20,16 +20,23 @@ export type LinkFn = (href: string, label: string) => string;
 
 const LINK = /\[((?:`[^`]*`|[^\]`])+)\]\(([^)\s]+)\)/g;
 
-/** Inline code first (its content is never formatted), then bold over the rest. */
+/** A private-use character that marks where an inline code span was taken out. */
+const SLOT = "";
+
+/**
+ * Inline code first (its content is never formatted): each span is set aside behind a
+ * placeholder, the rest is escaped and bold is applied over the whole line (so a bold run may
+ * contain code), then the code goes back.
+ */
 function spans(text: string): string {
-  return text
-    .split(/(`[^`]*`)/)
-    .map((part) =>
-      part.length >= 2 && part.startsWith("`") && part.endsWith("`")
-        ? `<code>${escapeHtml(part.slice(1, -1))}</code>`
-        : escapeHtml(part).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>"),
-    )
-    .join("");
+  const codes: string[] = [];
+  const marked = text.replaceAll(SLOT, "").replace(/`([^`]*)`/g, (_, c: string) => {
+    codes.push(`<code>${escapeHtml(c)}</code>`);
+    return `${SLOT}${codes.length - 1}${SLOT}`;
+  });
+  return escapeHtml(marked)
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(new RegExp(`${SLOT}(\\d+)${SLOT}`, "g"), (_, i: string) => codes[Number(i)] ?? "");
 }
 
 export function inline(text: string, link: LinkFn): string {
