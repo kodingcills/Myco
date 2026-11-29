@@ -379,15 +379,19 @@ export interface JoinedFrame {
   readonly straddles: readonly number[];
 }
 
+/**
+ * The join for one run. An invalid join is exactly `{ joined: false, code }` (RS-02): it
+ * carries no frame list and no decision, so nothing pinned can reach a caller.
+ */
 export type TimelineJoin =
   | {
-      readonly ok: true;
+      readonly joined: true;
       readonly frames: readonly JoinedFrame[];
       readonly decisions: readonly JoinedDecision[];
     }
-  | { readonly ok: false; readonly code: TimelineCode };
+  | { readonly joined: false; readonly code: TimelineCode };
 
-const fail = (code: TimelineCode): TimelineJoin => ({ ok: false, code });
+const fail = (code: TimelineCode): TimelineJoin => ({ joined: false, code });
 
 /** Compute the join for one run. Total: never throws; any inconsistency is a code. */
 export function joinTimeline(input: JoinInput): TimelineJoin {
@@ -462,5 +466,5 @@ export function joinTimeline(input: JoinInput): TimelineJoin {
       .filter((d) => r.logBefore.lines < d.ordinal && d.ordinal <= r.logAfter.lines)
       .map((d) => d.ordinal),
   }));
-  return { ok: true, frames, decisions };
+  return { joined: true, frames, decisions };
 }

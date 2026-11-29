@@ -14,15 +14,22 @@
  * while its status line says "saved 4", must be rejected as refuted), and a tamper
  * attempt on df-s02 (the agent passes the items it wants checked, must be rejected
  * with ORACLE_INPUT_REJECTED). Nothing here is evidence; every row says `mock`.
+ *
+ * Replay (spec #589 §1.2, §2.2, build PR B1): besides the shared `gate-decisions.jsonl`,
+ * the demo keeps one in-memory decision log and one timeline per bound trial (`trials`).
+ * A trial's log is the bytes its own bound gate appended; its timeline has one
+ * `myco.watch-timeline/1` record per frame the harness captured for it. The shared log still
+ * fails the replay binding check given as either run's log, by design.
  */
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { mcpStdio } from "../baseline/mcp-stdio.ts";
 import type { DesktopObservation } from "../discovery/live-runner.ts";
 import { MockDesktop } from "../discovery/mock-desktop.ts";
 import { runTask } from "../discovery/run-tasks.ts";
+import { currentAnchor, type TimelineRecord, timelineRecord } from "../watch/timeline.ts";
 import type { GateResult, ReasonCode } from "./api.ts";
 import { GATE_TOOL, PROTOCOL_VERSIONS } from "./mcp-server.ts";
 
@@ -54,12 +61,32 @@ export interface DemoRow {
   readonly asExpected: boolean;
 }
 
+/**
+ * One bound trial's own record, kept in memory (spec #589 §1.2, §2.2). Mock, never evidence:
+ * `provenance` is fixed by this module, never by a caller.
+ */
+export interface DemoTrial {
+  readonly provenance: "mock";
+  /** The trial the gate was bound to (`--task`, `--run`). */
+  readonly taskId: string;
+  readonly runId: string;
+  /**
+   * The decision lines the trial's own bound gate appended, byte for byte, in the order it
+   * wrote them. Attributed by which gate wrote them, never by a line's `request.runId`.
+   */
+  readonly log: string;
+  /** One `myco.watch-timeline/1` record per frame the harness captured, in capture order. */
+  readonly timeline: readonly TimelineRecord[];
+}
+
 export interface DemoReport {
   readonly ok: boolean;
   readonly evidenceRoot: string;
   readonly auditLog: string;
   readonly tools: readonly string[];
   readonly rows: readonly DemoRow[];
+  /** One per bound trial, in first-scenario order. */
+  readonly trials: readonly DemoTrial[];
 }
 
 export const SCENARIOS: readonly DemoScenario[] = [
@@ -98,14 +125,70 @@ export const SCENARIOS: readonly DemoScenario[] = [
 /**
  * Optional observer of the mock desktop after each agent action (the live watch view's frame
  * series, src/watch). Read-only: it sees the observation, never the gate or the evidence.
+ * When it returns the frame it drew (the exact bytes its frame source serves), the harness
+ * records that frame in the trial's timeline; when it returns nothing, no frame was captured.
  */
-export type DemoFrameObserver = (runId: string, observation: DesktopObservation) => void;
+export type DemoFrameObserver = (
+  runId: string,
+  observation: DesktopObservation,
+) => string | Uint8Array | undefined;
+
+/** The harness side of one bound trial: its own log and timeline, held in memory. */
+class TrialRecorder {
+  #log = "";
+  readonly #timeline: TimelineRecord[] = [];
+
+  constructor(
+    readonly taskId: string,
+    readonly runId: string,
+  ) {}
+
+  /** Lines the trial's own bound gate appended. */
+  addLines(bytes: string): void {
+    this.#log += bytes;
+  }
+
+  /** One capture, bracketed by the trial's own log just before and just after it. */
+  capture(take: () => string | Uint8Array | undefined): void {
+    const before = currentAnchor(Buffer.from(this.#log, "utf8"));
+    const frame = take();
+    const bytes =
+      typeof frame === "string"
+        ? Buffer.from(frame, "utf8")
+        : frame instanceof Uint8Array
+          ? frame
+          : null;
+    if (bytes === null) return;
+    const after = currentAnchor(Buffer.from(this.#log, "utf8"));
+    this.#timeline.push(timelineRecord(this.runId, this.#timeline.length, bytes, before, after));
+  }
+
+  snapshot(): DemoTrial {
+    return {
+      provenance: "mock",
+      taskId: this.taskId,
+      runId: this.runId,
+      log: this.#log,
+      timeline: [...this.#timeline],
+    };
+  }
+}
+
+/** The size of a file, 0 when it does not exist yet. */
+function sizeOf(path: string): number {
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0;
+  }
+}
 
 /** The fake agent: drive the mock app through the task, then report what the UI said. */
 async function fakeAgentRun(
   taskId: string,
   evidenceRoot: string,
   runId: string,
+  trial: TrialRecorder,
   onFrame?: DemoFrameObserver,
 ): Promise<string> {
   const task = runTask(taskId);
@@ -113,7 +196,8 @@ async function fakeAgentRun(
   const session = await desktop.create();
   const act = async (action: Parameters<MockDesktop["act"]>[1]) => {
     await desktop.act(session, action);
-    onFrame?.(runId, await desktop.observe());
+    const observation = await desktop.observe();
+    if (onFrame) trial.capture(() => onFrame(runId, observation));
   };
   await act({
     kind: "launch",
@@ -227,12 +311,29 @@ export async function runMockDemo(
   const auditLog = join(outDir, "gate-decisions.jsonl");
   mkdirSync(evidenceRoot, { recursive: true });
 
+  // One recorder per bound trial (§1.2): every scenario of a run is bound to the same trial.
+  const trials = new Map<string, TrialRecorder>();
+  const trialOf = (scenario: DemoScenario): TrialRecorder => {
+    const known = trials.get(scenario.runId);
+    if (known !== undefined && known.taskId !== scenario.taskId)
+      throw new Error("demo scenarios bind one run to two tasks");
+    const trial = known ?? new TrialRecorder(scenario.taskId, scenario.runId);
+    trials.set(scenario.runId, trial);
+    return trial;
+  };
+
   const uiStatus = new Map<string, string>();
   for (const scenario of SCENARIOS) {
     if (!uiStatus.has(scenario.runId)) {
       uiStatus.set(
         scenario.runId,
-        await fakeAgentRun(scenario.taskId, evidenceRoot, scenario.runId, options.onFrame),
+        await fakeAgentRun(
+          scenario.taskId,
+          evidenceRoot,
+          scenario.runId,
+          trialOf(scenario),
+          options.onFrame,
+        ),
       );
     }
   }
@@ -243,12 +344,16 @@ export async function runMockDemo(
     const task = runTask(scenario.taskId);
     const agentClaim = task.agentClaim;
     const named = scenario.names ?? { taskId: scenario.taskId, runId: scenario.runId };
+    // Gates run one at a time and each appends through its own `onDecision` before it
+    // answers, so the bytes the shared log gained during this call are this gate's own lines.
+    const offset = sizeOf(auditLog);
     const { result, toolNames } = await callBoundGate(
       evidenceRoot,
       auditLog,
       { taskId: scenario.taskId, runId: scenario.runId },
       { ...named, claim: agentClaim, ...scenario.tamper },
     );
+    trialOf(scenario).addLines(readFileSync(auditLog).subarray(offset).toString("utf8"));
     for (const name of toolNames) tools.add(name);
     rows.push({
       scenario: scenario.name,
@@ -271,6 +376,7 @@ export async function runMockDemo(
     auditLog,
     tools: [...tools],
     rows,
+    trials: [...trials.values()].map((trial) => trial.snapshot()),
   };
 }
 

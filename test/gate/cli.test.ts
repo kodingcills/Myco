@@ -164,5 +164,12 @@ describe("myco-gate demo --transport mock (end to end, no VM, no model)", () => 
     expect(report.ok).toBe(true);
     const logged = readFileSync(report.auditLog, "utf8").trim().split("\n");
     expect(logged).toHaveLength(4);
+    // Replay B1: one in-memory log per bound trial, holding exactly its gate's own lines.
+    // With no frame observer nothing was captured, so every timeline is empty.
+    expect(report.trials.map((t) => [t.provenance, t.runId, t.timeline.length])).toEqual([
+      ["mock", "demo-df-s01", 0],
+      ["mock", "demo-df-s02", 0],
+    ]);
+    expect(report.trials.map((t) => t.log).join("")).toBe(readFileSync(report.auditLog, "utf8"));
   }, 30_000);
 });
