@@ -501,9 +501,14 @@ describe("a failure anywhere is uncertain (exit 2), with the fixed text and no p
     const root = evidence();
     const c = capture();
     const proc = procOf(c.io.stdout, erroring(root));
+    const writes = vi.spyOn(proc.stderr, "write");
     await verifyProcess([...FALSE(root), "--json", "--json"], proc);
     await settle();
     expect([proc.exitCode, c.out()]).toEqual([2, ""]);
+    // The usage message was the one write; the fixed text is not tried on a failed stderr.
+    expect(writes.mock.calls.map((call) => String(call[0]).split("\n")[0])).toEqual([
+      "myco verify: --json given twice",
+    ]);
   });
 
   it("a rejected run is caught by the entry: exit 2, the fixed text, no path", async () => {

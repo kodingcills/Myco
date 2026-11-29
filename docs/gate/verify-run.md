@@ -2,6 +2,10 @@
 
 `myco verify` re-runs the gate's own check on a recorded run's captured data and compares it
 with what the run's gate logged. It is an operator CLI, never an agent tool, and it only reads.
+Outside `src/verify-run/`, the one module that imports it is its entry script,
+`scripts/myco-verify.ts`, and no other source file (the gate, the MCP servers, the in-guest
+agent, any language) names that script or the module's directory
+(`test/verify-run/surface.test.ts`). The §3.5 surface extension is later work.
 Spec: [demo-replay-and-verify-any-agent.md](../product/demo-replay-and-verify-any-agent.md) §3
 (issue #666). This is build PR V1's mock-evidence subset.
 
@@ -14,6 +18,15 @@ Also `pnpm myco-verify …`. Exit codes: 0 verified, 1 refuted, 2 uncertain, 3 u
 as `myco-gate check`). Exit 0 means a verified verdict and nothing else: `--help` exits 0 only
 as the sole argument.
 
+A failure is `uncertain`, exit 2, never 0, 1 or 3. That covers anything that throws in
+`myco verify` (a working directory deleted during the run, a stdout write that throws, a reader
+fault), and an `error` on stdout (a full disk, `/dev/full`, a reader that closed the pipe:
+EPIPE) or on stderr, even after the verdict was written. stderr then carries exactly
+`myco verify: the run could not be verified; uncertain` (nothing, if stderr itself failed),
+never the error or Node's crash dump, which name host paths. Not covered: a working directory
+deleted before the start. `npx`, `tsx` and esbuild then fail while loading, before any
+`myco verify` code runs.
+
 ## What it does
 
 1. A fresh gate, bound to the operator's `--task` and `<runId>`, reads the evidence and decides
@@ -25,7 +38,10 @@ as the sole argument.
    `request.runId`. The log must pass the binding check of spec §1.2. A log shared by several
    gates gives `uncertain` with `VERIFY_LOG_BINDING`, and then no call is compared. A line that
    is not a gate decision, or an unterminated last line (a cut-off write), cannot be attributed
-   either and gives the same code.
+   either and gives the same code. An empty or blank-only log is a gate that was never called:
+   no calls, the same result as no log. A blank line is skipped (B1's rule, and the watch
+   view's), and a CR before the LF is JSON whitespace, so a CRLF line is the same decision and
+   is compared as usual. Neither can hide a disagreement, and a log can only lower a result.
 3. Each call is recomputed by its shape. A parse rejection (exactly the S1 shape of §1.2) is
    reported with its logged codes and never compared. Every other line's logged request goes
    through the same bound gate whole, exactly as a live call would: the gate's parser refuses
@@ -44,7 +60,9 @@ path or evidence path. An id that carries an identity string (the host's account
 hostname or home) is written as `h-<60hex>`. Before anything is printed, the line is scanned
 by the leak backstop (`src/proof/backstop.ts`) with the host's account name and directories;
 if it flags anything, nothing of the result is printed and the run is `uncertain` (exit 2).
-Usage messages are fixed text and never quote a path or flag value.
+Usage messages are fixed text and never quote a path or flag value. An empty flag value is no
+value (`--mock-evidence ""` would otherwise read the working directory), and any flag given
+twice is refused.
 
 ## Trust
 
@@ -74,4 +92,6 @@ VA-08, VA-10 to VA-12 and VA-14 to VA-16, the sealed-vault fixtures of VA-02, th
 | VA-13 | `test/verify-run/attribution.test.ts`, on P1's logs (`test/fixtures/verify-run/codex/`) |
 
 `test/verify-run/verify.test.ts` covers the recompute, the comparison set, the binding check's
-fail-closed paths and read-only.
+fail-closed paths, the empty, blank and CRLF log decisions and read-only.
+`test/verify-run/cli.test.ts` also covers the failure paths (exit 2), and
+`test/verify-run/surface.test.ts` that no agent-facing module reaches the command.
