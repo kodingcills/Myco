@@ -14,12 +14,14 @@
  * session wrapper is the real scripts/vm-session.sh on a private lock path.
  */
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -30,6 +32,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 const ROOT = join(import.meta.dirname, "..");
 const BUILD = join(ROOT, "scripts", "build-trial-base.sh");
 const SESSION = join(ROOT, "scripts", "vm-session.sh");
+const IDENTITY_PS = join(ROOT, "scripts", "trial-base", "guest-identity.ps1");
+const HCU_PS = join(ROOT, "scripts", "trial-base", "guest-hcu.ps1");
+/** The 5b record's instance markers in the resume fixtures (#749 item 1): guest-side values. */
+const PID_START = "134088312345678901";
+const BOOT_UTC = "1764257893";
 
 let dir = "";
 let log = "";
@@ -53,10 +60,21 @@ interface Opts {
     imageData?: string;
     /** Per MCP session, in order: o = screenshot ok, f = screenshot runtime error. */
     shots?: string;
-    /** identity stage answers (resume): the marker pid alive, and Windows' boot time. */
+    /**
+     * The read-only identity read's answer (resume, #749): defaults match the evidence that
+     * `resumeEnv` writes (pid 5364, session 1, PID_START, BOOT_UTC).
+     */
     identityAlive?: boolean;
-    bootUtc?: number;
+    identityPid?: number;
+    identitySession?: string;
+    pidStart?: string;
+    bootUtc?: string;
+    /** Replace the identity read's whole output (e.g. no line, two lines). */
+    identityRaw?: string;
+    identityFails?: boolean;
   };
+  /** A `sleep` on PATH that only records its argument (#760 N3: the spacing, behaviourally). */
+  fakeSleep?: boolean;
   /** vm.sh status answer (default stopped). */
   vmStatus?: string;
   egressOpen?: boolean;
@@ -88,13 +106,20 @@ case "$*" in
   *"-Stage check"*) ${opts.checkFails ? 'echo "check: FAIL"; exit 1' : 'echo "check: ok"'} ;;
   *"myco-hcu.ps1 -Stage install"*) ${opts.hcu?.installFails ? 'echo "install: FAIL computer-use.exe sha256"; exit 1' : 'echo "install: MycoHCU task registered"'} ;;
   *"shutdown.exe"*) touch "${join(dir, "guest-shut-down")}"; echo ok ;;
-  *"myco-hcu.ps1 -Stage identity"*) echo "identity: pid=5364 alive=${opts.hcu?.identityAlive === false ? 0 : 1} session=1 boot_utc=${opts.hcu?.bootUtc ?? 1000}" ;;
+  *"-EncodedCommand"*) ${
+    opts.hcu?.identityFails
+      ? 'echo "powershell: cannot run"; exit 1'
+      : opts.hcu?.identityRaw !== undefined
+        ? `printf '%s' '${opts.hcu.identityRaw}'`
+        : `echo "identity: pid=${opts.hcu?.identityPid ?? 5364} alive=${opts.hcu?.identityAlive === false ? 0 : 1} session=${opts.hcu?.identitySession ?? "1"} pid_start=${opts.hcu?.pidStart ?? PID_START} boot_utc=${opts.hcu?.bootUtc ?? BOOT_UTC}"`
+  } ;;
   *"myco-hcu.ps1 -Stage verify"*) ${opts.hcu?.verifyFails ? 'echo "verify: FAIL no computer-use.exe in an interactive session"; exit 1' : 'echo "verify: computer-use.exe pid 7 session 1"; echo "socket=C:\\Users\\myco\\AppData\\Local\\Temp\\hcu--1\\desktop-default.sock"'} ;;
   *) echo ok ;;
 esac
 exit 0`,
   );
   stub(join(bin, "scp"), `echo "scp $*" >> "${log}"\nexit 0`);
+  if (opts.fakeSleep) stub(join(bin, "sleep"), `echo "sleep $*" >> "${log}"\nexit 0`);
   // #746 B1: GNU coreutils semantics for \`stat -f\` (prints the filesystem block, exits 1), so the
   // macOS run exercises what broke on Linux. The script must not depend on stat at all.
   stub(
@@ -661,9 +686,22 @@ describe("build-trial-base.sh: HCU warm-up (TIF-734, lead ruling 15:44Z)", () =>
 
 describe("build-trial-base.sh: resume from 5b (TIF-734, lead ruling 15:44Z)", () => {
   /** The evidence a build leaves when it stopped at 5b, and the resume's environment. */
+  /** A 14b record as guest-hcu.ps1 verify writes it, with the #749 instance markers. */
+  const v14b = (
+    o: { session?: string; pid?: string; pidStart?: string | null; boot?: string | null } = {},
+  ) =>
+    [
+      `verify: computer-use.exe pid 5364 session ${o.session ?? "1"}`,
+      "verify: daemon answers from session 0; socket C:\\x.sock",
+      "socket=C:\\x.sock",
+      `pid=${o.pid ?? "5364"}`,
+      ...(o.pidStart === null ? [] : [`pid_start=${o.pidStart ?? PID_START}`]),
+      ...(o.boot === null ? [] : [`boot_utc=${o.boot ?? BOOT_UTC}`]),
+      "",
+    ].join("\n");
   const resumeEnv = (
     opts: Opts = {},
-    evidence: { marker?: boolean; coldBoot?: boolean; markMtime?: number } = {},
+    evidence: { marker?: boolean; coldBoot?: boolean; markMtime?: number; v14b?: string } = {},
   ) => {
     const out = join(dir, "evidence");
     mkdirSync(out, { recursive: true });
@@ -672,9 +710,7 @@ describe("build-trial-base.sh: resume from 5b (TIF-734, lead ruling 15:44Z)", ()
     writeFileSync(join(out, "14-probe-denied.json"), '{"tcp_1_1_1_1_443":"SocketException"}\n');
     writeFileSync(
       join(out, "14b-hcu-verify.log"),
-      evidence.marker === false
-        ? "verify: daemon answers\n"
-        : "verify: computer-use.exe pid 5364 session 1\nsocket=C:\\x.sock\n",
+      evidence.marker === false ? "verify: daemon answers\n" : (evidence.v14b ?? v14b()),
     );
     if (evidence.markMtime !== undefined)
       utimesSync(join(out, "14b-hcu-verify.log"), evidence.markMtime, evidence.markMtime);
@@ -713,7 +749,8 @@ describe("build-trial-base.sh: resume from 5b (TIF-734, lead ruling 15:44Z)", ()
       expect(r.calls.filter((c) => c.includes(never))).toEqual([]);
     const order = [
       "egress status",
-      "-Stage identity -ExpectPid 5364",
+      "-EncodedCommand",
+      "scp ",
       "egress verify",
       "egress probe",
       "myco-hcu.ps1 -Stage verify",
@@ -723,65 +760,166 @@ describe("build-trial-base.sh: resume from 5b (TIF-734, lead ruling 15:44Z)", ()
     expect(order.every((i) => i >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     // The re-proofs come after the identity check and immediately before the shutdown and snapshot.
-    expect(at(r.calls, "egress verify")).toBeGreaterThan(at(r.calls, "-Stage identity"));
+    expect(at(r.calls, "egress verify")).toBeGreaterThan(at(r.calls, "-EncodedCommand"));
     expect(existsSync(join(dir, "evidence", "before-resume", "14b-hcu-verify.log"))).toBe(true);
-    // #746 B1: the 5b record's time is a plain integer, with a GNU-semantics stat on PATH.
-    expect(readFileSync(join(dir, "evidence", "boot-classes.log"), "utf8")).toMatch(
-      /^resume from 5b: same instance \(computer-use\.exe pid 5364 alive, boot_utc 1000 < 5b record \d+\)$/m,
-    );
-  });
-
-  it("pins the 5b record time exactly: the file's mtime as an integer", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(resumeEnv({}, { markMtime: 1_900_000_000 }));
-    expect(r.status).toBe(0);
     expect(readFileSync(join(dir, "evidence", "boot-classes.log"), "utf8")).toContain(
-      "boot_utc 1000 < 5b record 1900000000)",
+      `resume from 5b: same instance (computer-use.exe pid 5364 alive in session 1; pid_start ${PID_START} and boot_utc ${BOOT_UTC} equal the 5b record)\n`,
     );
   });
 
-  it("V1: a boot time equal to the 5b record is refused (strictly earlier only)", {
+  // #749 item 2: no guest write before identity is proven.
+  it("identity is the first guest contact: no vssh or scp call before it, and the only copy comes after it", {
     timeout: SLOW,
   }, async () => {
-    const r = await run(
-      resumeEnv({ hcu: { bootUtc: 1_900_000_000 } }, { markMtime: 1_900_000_000 }),
-    );
-    expect(r.status).toBe(1);
-    expect(r.stderr).toContain("(boot_utc 1900000000 >= 1900000000): not the same instance");
-    expect(at(r.calls, "egress verify")).toBe(-1);
-    noSnapshot(r.calls);
+    const r = await run(resumeEnv());
+    expect(r.status).toBe(0);
+    const id = at(r.calls, "-EncodedCommand");
+    expect(id).toBeGreaterThan(-1);
+    expect(
+      r.calls.slice(0, id).filter((c) => c.startsWith("vssh ") || c.startsWith("scp ")),
+    ).toEqual([]);
+    const scps = r.calls.filter((c) => c.startsWith("scp "));
+    expect(scps).toHaveLength(1);
+    expect(scps[0]).toContain("myco-win11:C:/myco/bin/myco-hcu.ps1");
+    expect(r.calls.indexOf(scps[0] ?? "")).toBeGreaterThan(id);
+    // The identity read uses no copied script at all.
+    expect(r.calls[id]).not.toContain(".ps1");
   });
 
-  it("refuses a different guest: the marker pid is not alive in an interactive session", {
+  it("the identity read is guest-identity.ps1 itself, sent encoded with the marker pid prepended", {
     timeout: SLOW,
   }, async () => {
-    const r = await run(resumeEnv({ hcu: { identityAlive: false } }));
-    expect(r.status).toBe(1);
-    expect(r.stderr).toContain("not the same guest instance");
-    expect(at(r.calls, "egress verify")).toBe(-1);
-    expect(at(r.calls, "mcp --attach")).toBe(-1);
-    noSnapshot(r.calls);
+    const r = await run(resumeEnv());
+    const call = r.calls[at(r.calls, "-EncodedCommand")] ?? "";
+    const m = /^vssh powershell -NoProfile -NonInteractive -EncodedCommand ([A-Za-z0-9+/=]+)$/.exec(
+      call,
+    );
+    expect(m).not.toBeNull();
+    const decoded = Buffer.from(m?.[1] ?? "", "base64").toString("utf16le");
+    const code = readFileSync(IDENTITY_PS, "utf8")
+      .split("\n")
+      .filter((l) => !/^\s*(#|$)/.test(l));
+    expect(decoded).toBe(`$ExpectPid = 5364\n${code.join("\n")}\n`);
   });
 
-  it("refuses a rebooted guest: Windows booted after the 5b record", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(resumeEnv({ hcu: { bootUtc: 9_999_999_999 } }));
-    expect(r.status).toBe(1);
-    // The right reason: an integer comparison against the record time, not a junk value (#746 B1).
-    expect(r.stderr).toMatch(
-      /the guest booted after the 5b record \(boot_utc 9999999999 >= \d+\): not the same instance/,
-    );
-    noSnapshot(r.calls);
+  for (const [name, hcu, msg] of [
+    [
+      "a different process under the same pid (pid_start differs)",
+      { pidStart: "134088312345678902" },
+      `has pid_start 134088312345678902, not the 5b record's ${PID_START}: not the same process`,
+    ],
+    [
+      "a rebooted guest (boot_utc later than the record)",
+      { bootUtc: "1764257894" },
+      `the guest's boot_utc 1764257894 is not the 5b record's ${BOOT_UTC}: not the same boot`,
+    ],
+    [
+      "a boot_utc earlier than the record (no ordering rule: only equality passes)",
+      { bootUtc: "1764257892" },
+      `the guest's boot_utc 1764257892 is not the 5b record's ${BOOT_UTC}: not the same boot`,
+    ],
+    [
+      "the marker pid not alive in an interactive session",
+      { identityAlive: false, pidStart: "none" },
+      "not alive in an interactive session: not the same guest instance",
+    ],
+    [
+      "alive=1 reported for session 0",
+      { identitySession: "0" },
+      "not alive in an interactive session: not the same guest instance",
+    ],
+    [
+      "an answer for another pid",
+      { identityPid: 77 },
+      "the identity read answered for pid 77, not the marker pid 5364",
+    ],
+    ["an identity read that does not run", { identityFails: true }, "identity read failed to run"],
+    ["no identity line", { identityRaw: "nothing\n" }, "printed no single identity line"],
+    [
+      "two identity lines",
+      {
+        identityRaw: `identity: pid=5364 alive=1 session=1 pid_start=${PID_START} boot_utc=${BOOT_UTC}\nidentity: pid=5364 alive=1 session=1 pid_start=${PID_START} boot_utc=${BOOT_UTC}\n`,
+      },
+      "printed no single identity line",
+    ],
+    [
+      "an identity line in an old shape (no pid_start)",
+      { identityRaw: `identity: pid=5364 alive=1 session=1 boot_utc=${BOOT_UTC}\n` },
+      "unreadable identity line",
+    ],
+  ] as const)
+    it(`refuses ${name}: no guest write, no re-proof, no snapshot`, {
+      timeout: SLOW,
+    }, async () => {
+      const r = await run(resumeEnv({ hcu }));
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(msg);
+      expect(at(r.calls, "-EncodedCommand")).toBeGreaterThan(-1);
+      expect(r.calls.filter((c) => c.startsWith("scp "))).toEqual([]);
+      expect(at(r.calls, "egress verify")).toBe(-1);
+      expect(at(r.calls, "mcp --attach")).toBe(-1);
+      noSnapshot(r.calls);
+    });
+
+  // The live failure on #749: the guest clock drifts, so host time must never enter the decision.
+  for (const mtime of [1, 9_999_999_999])
+    it(`the 14b file's host mtime plays no part (mtime ${mtime}): equal guest markers resume`, {
+      timeout: SLOW,
+    }, async () => {
+      const r = await run(resumeEnv({}, { markMtime: mtime }));
+      expect(r.stderr).not.toContain("build-trial-base: resume");
+      expect(r.status).toBe(0);
+    });
+
+  it("the resume reads no host time: no mtime, stat, date or python in the resume block", () => {
+    const src = readFileSync(BUILD, "utf8");
+    const from = src.indexOf("# Resume from 5b: the same running guest");
+    const to = src.indexOf("# Egress proof, right before HCU and the snapshot", from);
+    expect(from).toBeGreaterThan(-1);
+    expect(to).toBeGreaterThan(from);
+    const block = src.slice(from, to);
+    expect(block).not.toMatch(/mtime|\bstat\b|\bdate\b|python|-lt "\$MARK|-gt "\$MARK|touch/);
+    // The three markers are compared for string equality, each against its own record.
+    expect(block).toContain('[ "$ID_START" = "$MARK_START" ]');
+    expect(block).toContain('[ "$ID_BOOT" = "$MARK_BOOT" ]');
+    expect(block).toContain('[ "$ID_PID" = "$MARK_PID" ]');
   });
+
+  for (const [name, record] of [
+    ["no boot_utc", v14b({ boot: null })],
+    [
+      "the pre-#749 record shape (pid= and boot_utc= only, as the live 2026-11-27 attempt had)",
+      v14b({ pidStart: null }),
+    ],
+    ["two boot_utc lines", `${v14b()}boot_utc=1\n`],
+    ["two pid_start lines", `${v14b()}pid_start=1\n`],
+    ["a non-numeric pid_start", v14b({ pidStart: "x1" })],
+    ["pid= disagreeing with the session line", v14b({ pid: "5365" })],
+    ["two computer-use.exe session lines", `verify: computer-use.exe pid 9 session 1\n${v14b()}`],
+    // Only the line count refuses this one: the session-0 line matches no marker pattern.
+    [
+      "a second computer-use.exe line, in session 0",
+      `verify: computer-use.exe pid 9 session 0\n${v14b()}`,
+    ],
+    // #760 N4 (mutant M9): a session-0 computer-use.exe is not an instance marker.
+    ["the marker in session 0", v14b({ session: "0" })],
+  ] as const)
+    it(`refuses a 14b with ${name}: no instance marker, before any guest contact`, {
+      timeout: SLOW,
+    }, async () => {
+      const r = await run(resumeEnv({}, { v14b: record }));
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("holds no instance marker");
+      expect(r.calls.filter((c) => c.startsWith("vssh ") || c.startsWith("scp "))).toEqual([]);
+      noSnapshot(r.calls);
+    });
 
   it("refuses with egress open, before touching the guest", { timeout: SLOW }, async () => {
     const r = await run(resumeEnv({ egressOpen: true }));
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("resume: egress is not denied");
-    expect(at(r.calls, "-Stage identity")).toBe(-1);
-    expect(r.calls.filter((c) => c.startsWith("scp "))).toEqual([]);
+    expect(at(r.calls, "-EncodedCommand")).toBe(-1);
+    expect(r.calls.filter((c) => c.startsWith("scp ") || c.startsWith("vssh "))).toEqual([]);
     noSnapshot(r.calls);
   });
 
@@ -826,7 +964,7 @@ describe("build-trial-base.sh: resume from 5b (TIF-734, lead ruling 15:44Z)", ()
     expect(r.status).toBe(1);
     // The right reason: past identity, stopped by the probe (#746 B1).
     expect(r.stderr).toContain("a probe target was reachable with egress denied");
-    expect(at(r.calls, "-Stage identity")).toBeGreaterThan(-1);
+    expect(at(r.calls, "-EncodedCommand")).toBeGreaterThan(-1);
     noSnapshot(r.calls);
   });
 
@@ -927,4 +1065,262 @@ describe("build-trial-base.sh: #746 round 2 (pins, real images, the test flag)",
     const r = await run(hcuOn({ hcu: { imageData: "/9j/4AAQSkZJRgABAQ==" } }));
     expect(r.status).toBe(0);
   });
+});
+
+/** The guest scripts' identity half (#749 items 1 and 2), pinned on the source (no PowerShell here). */
+describe("guest-identity.ps1 and guest-hcu.ps1 verify: the instance markers (#749)", () => {
+  const code = (path: string) =>
+    readFileSync(path, "utf8")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith("#"));
+  const identity = code(IDENTITY_PS);
+  const hcu = code(HCU_PS);
+
+  it("the identity read only reads: no cmdlet or operator that writes, starts or stops anything", () => {
+    for (const l of identity)
+      expect(l).not.toMatch(
+        /\b(Set|New|Remove|Add|Clear|Copy|Move|Rename|Start|Stop|Restart|Register|Unregister|Enable|Disable|Invoke|Out)-|>|\bwrite|\bdel\b|\bshutdown\b|\breg\b/i,
+      );
+    // It needs $ExpectPid from the host and defines no param block that would ignore it.
+    expect(identity.some((l) => l.startsWith("param("))).toBe(false);
+    expect(identity).toContain(
+      '"identity: pid=$ExpectPid alive=$alive session=$session pid_start=$start boot_utc=$boot"',
+    );
+  });
+
+  it("alive means computer-use.exe in a session other than 0; pid_start is read only for a live marker", () => {
+    expect(identity).toContain(
+      "$alive = [int]($null -ne $p -and $p.ProcessName -eq 'computer-use' -and $p.SessionId -ne 0)",
+    );
+    expect(identity).toContain(
+      "$start = if ($alive -eq 1) { $p.StartTime.ToFileTimeUtc() } else { 'none' }",
+    );
+  });
+
+  it("verify records pid_start and boot_utc with exactly the expressions the identity read uses", () => {
+    const bootExpr =
+      "[DateTimeOffset]::new((Get-CimInstance Win32_OperatingSystem).LastBootUpTime).ToUnixTimeSeconds()";
+    expect(identity).toContain(`$boot = ${bootExpr}`);
+    expect(hcu).toContain(`$boot = ${bootExpr}`);
+    expect(identity.join("\n")).toContain("$p.StartTime.ToFileTimeUtc()");
+    expect(hcu).toContain("$start = $proc.StartTime.ToFileTimeUtc()");
+    const tail = hcu.slice(hcu.indexOf('"socket=$socket"'));
+    expect(tail).toEqual([
+      '"socket=$socket"',
+      '"pid=$($proc.Id)"',
+      "$start = $proc.StartTime.ToFileTimeUtc()",
+      '"pid_start=$start"',
+      `$boot = ${bootExpr}`,
+      '"boot_utc=$boot"',
+      "exit 0",
+    ]);
+  });
+
+  it("guest-hcu.ps1 no longer has an identity stage (identity never runs from a copied script)", () => {
+    expect(hcu[0]).toBe(
+      "param([Parameter(Mandatory)][ValidateSet('install', 'verify')][string]$Stage,",
+    );
+    expect(hcu.some((l) => l.includes("'identity'"))).toBe(false);
+  });
+});
+
+describe("build-trial-base.sh: #760 follow-ups (pins, test flag, spacing, base64)", () => {
+  const hcuOn = (opts: Opts = {}, d: string = hcuDir()): Record<string, string> => ({
+    ...install({ ...opts, hcu: opts.hcu ?? {} }),
+    MYCO_TRIAL_BASE_NAME: "trial-base-v4",
+    MYCO_TRIAL_BASE_HCU_DIR: d,
+    ...testFlag(),
+  });
+  const noSnapshot = (calls: string[]) =>
+    expect(calls.filter((c) => c.startsWith("vm.sh snapshot "))).toEqual([]);
+  const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+
+  /**
+   * N1: an HCU dir whose SHA256SUMS lists a decoy first (`<name with X for the dot>`, holding the
+   * pinned bytes), then the real file, which is a different build. `shasum -c` passes.
+   */
+  function decoyDir(target: "computer-use.exe" | "computer-use-windows-provider.exe"): string {
+    const d = join(dir, "hcu-decoy");
+    mkdirSync(d);
+    const pinned = `pinned bytes of ${target}`;
+    const decoy = target.replace(/\.exe$/, "Xexe");
+    const files = [
+      "computer-use.exe",
+      "computer-use-windows-provider.exe",
+      "LICENSE",
+      "THIRD_PARTY_NOTICES.md",
+    ];
+    for (const f of files) writeFileSync(join(d, f), `bytes of ${f}`);
+    writeFileSync(join(d, target), "a different build");
+    writeFileSync(join(d, decoy), pinned);
+    const sums = spawnSync("shasum", ["-a", "256", decoy, ...files], {
+      cwd: d,
+      encoding: "utf8",
+    }).stdout;
+    writeFileSync(join(d, "SHA256SUMS"), sums);
+    expect(sums.split("\n")[0]).toBe(`${sha(pinned)}  ${decoy}`);
+    fixturePins = {
+      cu: target === "computer-use.exe" ? sha(pinned) : sha("bytes of computer-use.exe"),
+      provider:
+        target === "computer-use.exe"
+          ? sha("bytes of computer-use-windows-provider.exe")
+          : sha(pinned),
+    };
+    return d;
+  }
+
+  for (const target of ["computer-use.exe", "computer-use-windows-provider.exe"] as const)
+    it(`N1: a decoy SHA256SUMS line holding the pinned digest does not pass ${target}`, {
+      timeout: SLOW,
+    }, async () => {
+      const d = decoyDir(target);
+      const r = await run(hcuOn({}, d));
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(`${target} is not the pinned HCU build`);
+      expect(r.calls.filter((c) => c.startsWith("egress") || c.startsWith("reset"))).toEqual([]);
+    });
+
+  it("N1: the pin is the binary's own sha256, so the right bytes pass whatever SHA256SUMS lists first", {
+    timeout: SLOW,
+  }, async () => {
+    const d = decoyDir("computer-use.exe");
+    writeFileSync(join(d, "computer-use.exe"), "pinned bytes of computer-use.exe");
+    const sums = spawnSync(
+      "shasum",
+      [
+        "-a",
+        "256",
+        "computer-useXexe",
+        "computer-use.exe",
+        "computer-use-windows-provider.exe",
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+      ],
+      { cwd: d, encoding: "utf8" },
+    ).stdout;
+    writeFileSync(join(d, "SHA256SUMS"), sums);
+    const r = await run(hcuOn({}, d));
+    expect(r.stderr).not.toContain("is not the pinned HCU build");
+    expect(r.status).toBe(0);
+  });
+
+  /** N2: the real default VM-scripts dir, holding a copy of the stub vm.sh. */
+  const realDefault = (vars: Record<string, string>) => {
+    const real = join(dir, "VMs", "myco-win11", "scripts");
+    mkdirSync(real, { recursive: true });
+    writeFileSync(join(real, "vm.sh"), readFileSync(join(vars.MYCO_VM_SCRIPTS ?? "", "vm.sh")), {
+      mode: 0o755,
+    });
+    return real;
+  };
+
+  for (const [name, spell] of [
+    ["with a trailing slash", (real: string) => `${real}/`],
+    ["with a doubled separator", (real: string) => real.replace("/myco-win11/", "/myco-win11//")],
+    [
+      "through a symlink",
+      (real: string) => {
+        const link = join(dir, "vm-link");
+        symlinkSync(real, link);
+        return link;
+      },
+    ],
+    [
+      "through a symlinked parent",
+      (real: string) => {
+        const link = join(dir, "vms-link");
+        symlinkSync(join(real, "..", ".."), link);
+        return join(link, "myco-win11", "scripts");
+      },
+    ],
+  ] as const)
+    it(`N2: the test flag is refused for the real VM scripts spelled ${name}`, {
+      timeout: SLOW,
+    }, async () => {
+      const vars = hcuOn();
+      const r = await run({ ...vars, MYCO_VM_SCRIPTS: spell(realDefault(vars)) });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("MYCO_BUILD_TRIAL_BASE_TEST=1 is for the stubbed host test only");
+      expect(r.calls.filter((c) => c.startsWith("egress") || c.startsWith("reset"))).toEqual([]);
+    });
+
+  it("N2: stubs elsewhere are still accepted (the resolved paths differ)", {
+    timeout: SLOW,
+  }, async () => {
+    const vars = hcuOn();
+    realDefault(vars);
+    const r = await run({ ...vars, MYCO_VM_SCRIPTS: `${vars.MYCO_VM_SCRIPTS}/` });
+    expect(r.status).toBe(0);
+  });
+
+  const hcuSleeps = (calls: string[]) =>
+    calls.filter((c) => c.startsWith("sleep ") && c !== "sleep 3"); // sleep 3: clean_shutdown's poll
+
+  it("N3: the warm-up spacing and the per-session wait come only from the constants or the test-flag block (fake sleep)", {
+    timeout: SLOW,
+  }, async () => {
+    // Decoy variables a mutant could read outside the block (M10 read MYCO_HCU_RETRY_S).
+    const r = await run({
+      ...hcuOn({ fakeSleep: true, hcu: { shots: "ffo" } }),
+      MYCO_TEST_HCU_RETRY_S: "7",
+      MYCO_TEST_HCU_PROBE_WAIT_S: "4",
+      MYCO_HCU_RETRY_S: "0",
+      MYCO_HCU_PROBE_WAIT_S: "0",
+      HCU_RETRY_S: "0",
+      HCU_PROBE_WAIT_S: "0",
+      MYCO_RETRY_S: "0",
+    });
+    expect(r.status).toBe(0);
+    expect(hcuSleeps(r.calls)).toEqual(["sleep 4", "sleep 7", "sleep 4", "sleep 7", "sleep 4"]);
+  });
+
+  it("N3: with no test override the spacing is the ruled 10 s and the wait 25 s (fake sleep)", {
+    timeout: SLOW,
+  }, async () => {
+    const vars: Record<string, string> = {
+      ...hcuOn({ fakeSleep: true, hcu: { shots: "fo" } }),
+      MYCO_HCU_RETRY_S: "0",
+      MYCO_HCU_PROBE_WAIT_S: "0",
+    };
+    delete vars.MYCO_TEST_HCU_RETRY_S;
+    delete vars.MYCO_TEST_HCU_PROBE_WAIT_S;
+    const r = await run(vars);
+    expect(r.status).toBe(0);
+    expect(hcuSleeps(r.calls)).toEqual(["sleep 25", "sleep 10", "sleep 25"]);
+  });
+
+  it("N3: the script's sleep lines and the spacing assignments are exactly these", () => {
+    const code = readFileSync(BUILD, "utf8")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith("#"));
+    expect(code.filter((l) => /\bsleep\b/.test(l))).toEqual([
+      "sleep 3",
+      'sleep "$HCU_PROBE_WAIT_S"; } \\',
+      '[ "$n" -lt "$HCU_PROBE_ATTEMPTS" ] && sleep "$HCU_RETRY_S"',
+    ]);
+    expect(code.filter((l) => /\bHCU_(RETRY|PROBE_WAIT)_S=/.test(l))).toEqual([
+      "HCU_RETRY_S=10",
+      "HCU_PROBE_WAIT_S=25",
+      "HCU_RETRY_S=$" + "{MYCO_TEST_HCU_RETRY_S:-$HCU_RETRY_S}",
+      "HCU_PROBE_WAIT_S=$" + "{MYCO_TEST_HCU_PROBE_WAIT_S:-$HCU_PROBE_WAIT_S}",
+    ]);
+  });
+
+  // N5 (mutant M17): strict base64 only. Non-strict decoding drops the stray character and
+  // would read these as the 8 PNG magic bytes.
+  for (const [name, imageData] of [
+    ["a stray '!' inside the base64", "iVBO!Rw0KGgo="],
+    ["a space inside the base64", "iVBO Rw0KGgo="],
+    ["a trailing junk character", "iVBORw0KGgo=*"],
+  ] as const)
+    it(`N5: non-canonical base64 (${name}) is not a screenshot: no snapshot`, {
+      timeout: SLOW,
+    }, async () => {
+      const r = await run(hcuOn({ hcu: { imageData } }));
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("HCU MCP probe failed on all 3 attempts");
+      noSnapshot(r.calls);
+    });
 });
