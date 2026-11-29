@@ -10,11 +10,17 @@
  *   ancestor of `J_V1_MAIN_REF`, and the prereg.json committed AT that commit hashes to the
  *   hash of the pre-registration the repository's loader accepts (`loadJV1Prereg`). Both
  *   hashes are derived here, from the repository; the caller cannot supply either one (#716
- *   round 1, the track J blocker). Codes only. Git runs with an allowlisted environment
- *   (`jV1GitEnv`: no inherited `GIT_*`, an empty `HOME`, no system or global config, no graft
- *   file) and with replace refs, the commit-graph file, hooks and fsmonitor off
- *   (`J_V1_GIT_OPTIONS`), so neither the environment nor replace refs or grafts in the
- *   repository can redirect the check (#789 round 1, B2).
+ *   round 1, the track J blocker). Codes only. Git is read through `src/actions/j-v1-git.ts`:
+ *   it runs with an allowlisted environment (`jV1GitEnv`: no inherited `GIT_*`, an empty
+ *   `HOME`, no system or global config, no graft file) and with replace refs, the commit-graph
+ *   file, hooks and fsmonitor off (`J_V1_GIT_OPTIONS`), so no `GIT_*` or config variable and
+ *   no replace ref, graft or config in the repository redirects the check (#789 round 1, B2).
+ *   Every object the check consumes (each commit walked from main's tip down to the frozen
+ *   commit, each tree on the path to prereg.json, and the blob) is re-hashed against its id,
+ *   loose or packed; a forged object is `FROZEN_COMMIT_OBJECT_CORRUPT` (#789 round 2, B2-a).
+ *   Trusted, not defended: `PATH` (it chooses the `git` binary, as it chooses the `node` that
+ *   runs this file; the runbook checks `command -v git` before a run), the value of
+ *   `refs/remotes/origin/main`, and the hash function's collision resistance.
  * - `openJV1Pack`: creates or resumes a pack directory (`pack.json` header + `rows.jsonl` +
  *   the attempt ledger `attempts.jsonl`).
  *   A row is accepted only if it is the next trial of `jV1Schedule` (seq, task, arm), is a
@@ -42,18 +48,14 @@
  * experiment rows, never R1 evidence (§3 item 4).
  */
 
-import { spawnSync } from "node:child_process";
 import {
   appendFileSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   analyzeJV1,
@@ -62,11 +64,19 @@ import {
   type JTrialRow,
   type JV1Result,
   jV1Schedule,
-  preregHash,
 } from "./j-v1-analysis.ts";
+import {
+  J_V1_GIT_INHERITED_ENV,
+  J_V1_GIT_OPTIONS,
+  jV1Git,
+  jV1GitEnv,
+  verifiedIsAncestor,
+} from "./j-v1-git.ts";
 import {
   J_V1_ANALYSIS_PATH,
   J_V1_PREREG_PATH,
+  jV1PreregAtCommit,
+  jV1PreregHashAtCommit,
   type LoadedJV1Prereg,
   loadJV1Prereg,
 } from "./j-v1-harness.ts";
@@ -96,6 +106,8 @@ export type JV1FrozenCommitCode =
   | "FROZEN_COMMIT_MAIN_REF_MISSING"
   | "FROZEN_COMMIT_NOT_ON_MAIN"
   | "FROZEN_COMMIT_NO_PREREG"
+  /** A git object the check reads (a walked commit, a tree, the blob) fails its hash check. */
+  | "FROZEN_COMMIT_OBJECT_CORRUPT"
   | "PREREG_LOAD_REFUSED"
   | "PREREG_HASH_MISMATCH";
 
@@ -132,83 +144,20 @@ export class JV1PackError extends Error {
 
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
 
-/**
- * The only variables git inherits from the caller's environment: what is needed to find and
- * start the git binary. Nothing else passes through, so no `GIT_*` variable (`GIT_DIR`,
- * `GIT_GRAFT_FILE`, `GIT_REPLACE_REF_BASE`, `GIT_CONFIG_*`, ...) can redirect the check.
- */
-export const J_V1_GIT_INHERITED_ENV: readonly string[] = ["PATH", "Path", "SystemRoot"];
+export { J_V1_GIT_INHERITED_ENV, J_V1_GIT_OPTIONS, jV1GitEnv };
 
-/**
- * Options given to every git call ahead of its subcommand. Replace refs are off
- * (`--no-replace-objects`, and `core.useReplaceRefs=false` so no repository config turns them
- * back on); the commit-graph file is not read (a forged one could add a parent); no hook and
- * no fsmonitor runs. Command-line `-c` outranks every config file, the repository's included.
- */
-export const J_V1_GIT_OPTIONS: readonly string[] = [
-  "--no-replace-objects",
-  "-c",
-  "core.useReplaceRefs=false",
-  "-c",
-  "core.commitGraph=false",
-  "-c",
-  "core.hooksPath=/dev/null",
-  "-c",
-  "core.fsmonitor=false",
-];
-
-/**
- * The whole environment git runs with: the allowlisted variables, `HOME` and
- * `XDG_CONFIG_HOME` at `emptyHome` (an empty directory, so no user config), no system or
- * global config, replace refs off, and the graft file pointed at a path that does not exist
- * (git reads `<git-dir>/info/grafts` even with replace refs off; this setting replaces it).
- */
-export function jV1GitEnv(emptyHome: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const k of J_V1_GIT_INHERITED_ENV) {
-    const v = process.env[k];
-    if (v !== undefined) env[k] = v;
-  }
-  env.HOME = emptyHome;
-  env.XDG_CONFIG_HOME = emptyHome;
-  env.GIT_CONFIG_NOSYSTEM = "1";
-  env.GIT_CONFIG_GLOBAL = "/dev/null";
-  env.GIT_NO_REPLACE_OBJECTS = "1";
-  env.GIT_GRAFT_FILE = join(emptyHome, "no-grafts");
-  env.GIT_TERMINAL_PROMPT = "0";
-  env.LC_ALL = "C";
-  return env;
-}
-
+/** Hardened git, text stdout (see `jV1Git`). */
 function git(repoRoot: string, args: readonly string[]): { status: number | null; stdout: string } {
-  const emptyHome = mkdtempSync(join(tmpdir(), "j-v1-git-home-"));
-  try {
-    const r = spawnSync("git", [...J_V1_GIT_OPTIONS, ...args], {
-      cwd: repoRoot,
-      encoding: "utf8",
-      env: jV1GitEnv(emptyHome),
-    });
-    return { status: r.status, stdout: typeof r.stdout === "string" ? r.stdout : "" };
-  } finally {
-    rmSync(emptyHome, { recursive: true, force: true });
-  }
+  const r = jV1Git(repoRoot, args);
+  return { status: r.status, stdout: r.stdout.toString("utf8") };
 }
 
 /**
- * The j-v1 pre-registration hash of prereg.json as committed at `commit` (`git cat-file
- * blob`, the raw bytes), or null when the commit is not 40 lowercase hex, git does not have
- * it there, or it is not parseable JSON.
+ * The j-v1 pre-registration hash of prereg.json as committed at `commit`, or null. This is
+ * the harness's `jV1PreregHashAtCommit` itself (one hardened, hash-verified lookup), kept
+ * under this name for the pack's callers.
  */
-export function jV1PreregHashInCommit(repoRoot: string, commit: string): string | null {
-  if (!COMMIT_SHA.test(commit)) return null;
-  const r = git(repoRoot, ["cat-file", "blob", `${commit}:${J_V1_PREREG_PATH}`]);
-  if (r.status !== 0) return null;
-  try {
-    return preregHash(JSON.parse(r.stdout));
-  } catch {
-    return null;
-  }
-}
+export const jV1PreregHashInCommit = jV1PreregHashAtCommit;
 
 export type JV1FrozenCommitCheck =
   | {
@@ -236,8 +185,16 @@ export function verifyJV1FrozenCommit(repoRoot: string, commit: string): JV1Froz
   if (main.status !== 0) return { ok: false, code: "FROZEN_COMMIT_MAIN_REF_MISSING" };
   const ancestor = git(repoRoot, ["merge-base", "--is-ancestor", commit, J_V1_MAIN_REF]);
   if (ancestor.status !== 0) return { ok: false, code: "FROZEN_COMMIT_NOT_ON_MAIN" };
-  const committed = jV1PreregHashInCommit(repoRoot, commit);
-  if (committed === null) return { ok: false, code: "FROZEN_COMMIT_NO_PREREG" };
+  // Git's answer above is not believed on its own: every commit from main's tip down to the
+  // frozen commit is re-hashed, and the path is found from those verified objects (B2-a).
+  const walked = verifiedIsAncestor(repoRoot, commit, J_V1_MAIN_REF);
+  if (walked === "corrupt") return { ok: false, code: "FROZEN_COMMIT_OBJECT_CORRUPT" };
+  if (walked !== "ancestor") return { ok: false, code: "FROZEN_COMMIT_NOT_ON_MAIN" };
+  // The commit, each tree on the path and the blob are re-hashed too.
+  const atCommit = jV1PreregAtCommit(repoRoot, commit);
+  if (atCommit.kind === "corrupt") return { ok: false, code: "FROZEN_COMMIT_OBJECT_CORRUPT" };
+  if (atCommit.kind !== "ok") return { ok: false, code: "FROZEN_COMMIT_NO_PREREG" };
+  const committed = atCommit.hash;
   let loaded: LoadedJV1Prereg;
   try {
     loaded = loadJV1Prereg(repoRoot);
@@ -320,20 +277,30 @@ function expectedHeader(check: Extract<JV1FrozenCommitCheck, { ok: true }>, simu
   return header;
 }
 
-/** The analysis input, with the frozen-commit lookup for a guard-adopting `analyzeJV1` (#716). */
+/**
+ * The analysis input, with the frozen-commit lookup the shared guard calls (#716). Finalize
+ * passes the full hardened lookup (`jV1PreregHashAtCommit`); the per-row fit check passes
+ * `cachedLookup`, which reuses the hash this open's `verifyJV1FrozenCommit` just derived for
+ * the pack's own commit instead of re-reading git 360 times.
+ */
 function analysisInput(
-  repoRoot: string,
   check: Extract<JV1FrozenCommitCheck, { ok: true }>,
+  lookup: (commit: string) => string | null,
   rows: readonly unknown[],
 ) {
   const input = {
     prereg: check.loaded.prereg,
     packPreregHash: check.preregHash,
     packPreregCommit: check.commit,
-    preregHashAtCommit: (c: string) => jV1PreregHashInCommit(repoRoot, c),
+    preregHashAtCommit: lookup,
     rows,
   };
   return input;
+}
+
+function cachedLookup(repoRoot: string, check: Extract<JV1FrozenCommitCheck, { ok: true }>) {
+  return (c: string) =>
+    c === check.commit ? check.preregHash : jV1PreregHashAtCommit(repoRoot, c);
 }
 
 /**
@@ -346,7 +313,7 @@ function rowMisfit(
   check: Extract<JV1FrozenCommitCheck, { ok: true }>,
   rows: readonly unknown[],
 ): "ROW_INVALID" | "ROW_NOT_SCHEDULED" | "ANALYSIS_REFUSED" | null {
-  const result = analyzeJV1(analysisInput(repoRoot, check, rows));
+  const result = analyzeJV1(analysisInput(check, cachedLookup(repoRoot, check), rows));
   if (result.computed) return null;
   const { reasons } = result;
   if (reasons.some((r) => r.startsWith("ROW_INVALID"))) return "ROW_INVALID";
@@ -614,7 +581,8 @@ export function finalizeJV1Pack(opts: {
     .slice(0, -1)
     .split("\n")
     .map((line) => JSON.parse(line) as unknown);
-  const result = analyzeJV1(analysisInput(repoRoot, check, rows));
+  // The full hardened lookup, read fresh: the decision the analysis writes never uses a cache.
+  const result = analyzeJV1(analysisInput(check, (c) => jV1PreregHashAtCommit(repoRoot, c), rows));
   const out: JV1PackAnalysis = {
     schema: J_V1_PACK_ANALYSIS_SCHEMA,
     simulated: pack.header.simulated,
