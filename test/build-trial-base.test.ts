@@ -16,9 +16,11 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -1701,12 +1703,30 @@ describe("scripts/trial-base/clock-capture.sh: #772 F4, the read-only clock capt
   const WRITES_OR_SETS =
     /\bSet-|\bw32tm\b(?!\s+\/query\b)|\/(resync|config|register|unregister|update)\b|\b(Start|Stop|Restart|Suspend|Resume)-Service\b|\bnet(\.exe)?\s+(start|stop)\b|\bsc(\.exe)?\s|\btzutil\b|\b(New|Remove|Copy|Move|Rename|Clear)-|Out-File|Add-Content|Tee-Object|>|\|/i;
 
+  /** What the `date` stub appends to the capture's own stdout (the log) at each host clock read. */
+  const READ_MARK = "[date stub: host clock read]";
+  /** The ssh warning the capture filters out of every guest read. */
+  const PQ_WARNING =
+    "** WARNING: connection is not using a post-quantum key exchange algorithm. See https://openssh.com/pq.html";
+
   /**
-   * Runs the capture with a fake vssh. `failOn`: guest commands whose read fails (no output,
-   * exit 255). `onlyStubs`: PATH holds only recording stubs for date, tr and grep, so any other
-   * host command the capture ran would fail with "command not found" on stderr.
+   * Runs the capture (or `script`, a mutated copy of it) with a fake vssh. `failOn`: guest
+   * commands whose read fails (no output, exit 255). `answers`: a guest command's whole stub
+   * answer, overriding the default. `onlyStubs`: PATH holds only recording stubs for date, tr and
+   * grep, and a BASH_ENV sentinel records every simple command the shell runs (`ran`), whether it
+   * was found on PATH or not, given by absolute path, or silenced (#840 item 1). `markReads`: the
+   * capture's stdout is a log file and the `date` stub appends READ_MARK to that same file at each
+   * read, so the log shows where each read really happened (#840 item 2).
    */
-  function capture(o: { failOn?: string[]; onlyStubs?: boolean } = {}) {
+  function capture(
+    o: {
+      failOn?: string[];
+      answers?: Record<string, string>;
+      onlyStubs?: boolean;
+      markReads?: boolean;
+      script?: string;
+    } = {},
+  ) {
     const vm = join(dir, "vm");
     const bin = join(dir, "bin");
     const cwd = join(dir, "cwd");
@@ -1714,7 +1734,11 @@ describe("scripts/trial-base/clock-capture.sh: #772 F4, the read-only clock capt
     const guestCalls = join(dir, "guest-calls");
     const hostCalls = join(dir, "host-calls");
     const toolCalls = join(dir, "tool-calls");
-    const answer = (cmd: string, ok: string) => (o.failOn?.includes(cmd) ? "exit 255" : ok);
+    const ran = join(dir, "ran");
+    const sentinel = join(dir, "sentinel.bash");
+    const logFile = join(dir, "capture-stdout.log");
+    const answer = (cmd: string, ok: string) =>
+      o.answers?.[cmd] ?? (o.failOn?.includes(cmd) ? "exit 255" : ok);
     stub(
       join(vm, "vssh"),
       `[ "$#" = 1 ] || { echo "vssh: want exactly one argument, got $#" >&2; exit 2; }
@@ -1728,22 +1752,106 @@ esac`,
     );
     stub(
       join(bin, "date"),
-      `printf '%s\\n' "$*" >> "${hostCalls}"\nPATH=/usr/bin:/bin exec date "$@"`,
+      `printf '%s\\n' "$*" >> "${hostCalls}"\n${
+        // The read's own stdout goes into the capture's $(...); the mark goes past it, straight
+        // into the log, at the moment of the read.
+        o.markReads ? `printf '%s\\n' '${READ_MARK}' >> "${logFile}"\n` : ""
+      }PATH=/usr/bin:/bin exec date "$@"`,
     );
-    if (o.onlyStubs)
+    if (o.onlyStubs) {
       for (const tool of ["tr", "grep"])
         stub(
           join(bin, tool),
           `printf '%s\\n' "${tool} $*" >> "${toolCalls}"\nPATH=/usr/bin:/bin exec ${tool} "$@"`,
         );
-    const r = spawnSync("/bin/bash", [CAPTURE, "start (step 2)"], {
+      // Bash sources BASH_ENV before the script. The DEBUG trap runs before every simple command
+      // and, with `set -T`, in command substitutions and pipeline subshells too; it is not
+      // inherited by the stubs, and unsetting BASH_ENV keeps them from sourcing it.
+      writeFileSync(
+        sentinel,
+        `unset BASH_ENV\nset -T\ntrap 'printf "%s\\n" "$BASH_COMMAND" >> "${ran}"' DEBUG\n`,
+      );
+    }
+    const out = o.markReads ? openSync(logFile, "a") : "pipe";
+    const r = spawnSync("/bin/bash", [o.script ?? CAPTURE, "start (step 2)"], {
       cwd,
       encoding: "utf8",
-      env: { PATH: o.onlyStubs ? bin : `${bin}:/usr/bin:/bin`, HOME: dir, MYCO_VM_SCRIPTS: vm },
+      stdio: ["ignore", out, "pipe"],
+      env: {
+        PATH: o.onlyStubs ? bin : `${bin}:/usr/bin:/bin`,
+        HOME: dir,
+        MYCO_VM_SCRIPTS: vm,
+        ...(o.onlyStubs ? { BASH_ENV: sentinel } : {}),
+      },
     });
+    if (typeof out === "number") closeSync(out);
     const lines = (f: string) => (existsSync(f) ? readFileSync(f, "utf8").trim().split("\n") : []);
-    return { r, guest: lines(guestCalls), host: lines(hostCalls), tools: lines(toolCalls), cwd };
+    return {
+      r,
+      guest: lines(guestCalls),
+      host: lines(hostCalls),
+      tools: lines(toolCalls),
+      ran: lines(ran),
+      log: o.markReads ? readFileSync(logFile, "utf8") : "",
+      cwd,
+    };
   }
+
+  /**
+   * The command word of one recorded simple command, after any leading assignments. Splits on
+   * whitespace outside quotes, (...), $(...) and ${...}.
+   */
+  function commandWord(rec: string): { assigns: string[]; word: string | undefined } {
+    const words: string[] = [];
+    const stack: string[] = [];
+    let cur = "";
+    for (let i = 0; i < rec.length; i++) {
+      const ch = rec[i] as string;
+      const next = rec[i + 1];
+      const top = stack.at(-1);
+      if (top === "'") {
+        if (ch === "'") stack.pop();
+      } else if (ch === "\\") {
+        cur += ch + (next ?? "");
+        i++;
+        continue;
+      } else if (top === '"' && ch === '"') stack.pop();
+      else if (ch === "$" && (next === "(" || next === "{")) {
+        stack.push(next === "(" ? ")" : "}");
+        cur += ch + next;
+        i++;
+        continue;
+      } else if (top !== '"' && (ch === "'" || ch === '"')) stack.push(ch);
+      else if (top !== '"' && ch === "(") stack.push(")");
+      else if (ch === top) stack.pop();
+      else if (stack.length === 0 && /\s/.test(ch)) {
+        if (cur) words.push(cur);
+        cur = "";
+        continue;
+      }
+      cur += ch;
+    }
+    if (cur) words.push(cur);
+    const assigns: string[] = [];
+    while (words.length > 0 && /^[A-Za-z_]\w*=/.test(words[0] as string))
+      assigns.push((words.shift() as string).split("=")[0] as string);
+    return { assigns, word: words[0] };
+  }
+  /** The names the capture assigns and the commands it runs: builtins, the vssh stub and its tools. */
+  const ASSIGNED = ["LABEL", "VM", "VSSH", "HOST_DATE", "GUEST_COMMANDS", "EXPECTED_TO_FAIL"]
+    .concat(["failed", "rc"])
+    .sort();
+  const HOST_READ = `"${["$", "{"].join("")}HOST_DATE[@]}"`;
+  const COMMAND_WORDS = ["set", "echo", "for", "[", '"$VSSH"', "tr", "grep", HOST_READ].sort();
+  /** The recorded commands outside those names and command words: each one a stray host command. */
+  const strays = (ran: string[]) =>
+    ran.filter((rec) => {
+      const { assigns, word } = commandWord(rec);
+      return (
+        assigns.some((a) => !ASSIGNED.includes(a)) ||
+        (word !== undefined && !COMMAND_WORDS.includes(word) && word !== "exit")
+      );
+    });
 
   it("the matcher flags commands that set time, touch a service or write", () => {
     for (const bad of [
@@ -1812,9 +1920,19 @@ esac`,
   });
 
   it("with only recording stubs on PATH it runs date -u, tr and grep and no other host command", () => {
-    const { r, host, tools } = capture({ onlyStubs: true });
-    expect(r.stderr).toBe(""); // any other command would print "command not found"
+    const { r, host, tools, ran } = capture({ onlyStubs: true });
+    expect(r.stderr).toBe("");
     expect(r.status).toBe(0);
+    // The sentinel saw the run (#840 item 1): every simple command is an assignment to one of the
+    // capture's own names or one of its command words, the vssh pipeline ran once per guest read,
+    // and the host clock was read exactly twice. A stray command shows up here whether or not it
+    // prints anything, and whether it is given by name or by absolute path.
+    expect(strays(ran)).toEqual([]);
+    const words = ran.map((rec) => commandWord(rec).word).filter((w) => w !== undefined);
+    expect([...new Set(words)].sort()).toEqual(COMMAND_WORDS);
+    expect(words.filter((w) => w === HOST_READ)).toHaveLength(2);
+    for (const w of ['"$VSSH"', "tr", "grep"])
+      expect(words.filter((x) => x === w)).toHaveLength(READ_ONLY_GUEST.length);
     expect(host).toEqual(["-u +%Y-%m-%dT%H:%M:%SZ", "-u +%Y-%m-%dT%H:%M:%SZ"]);
     // A pipeline's members start together, so tr and grep log in either order: compare sorted.
     expect([...tools].sort()).toEqual(
@@ -1824,6 +1942,70 @@ esac`,
       ]).sort(),
     );
   });
+
+  // The sentinel itself, on copies of the capture with one extra host command each: silenced, by
+  // absolute path, inside a command substitution, or behind an assignment. None prints anything
+  // or changes the exit status, so only the sentinel can see them (#840 item 1; #791 S8, V12).
+  for (const [extra, expected] of [
+    ["sntp -sS time.apple.com >/dev/null 2>&1", ["sntp"]],
+    ["/usr/bin/true >/dev/null 2>&1", ["/usr/bin/true"]],
+    // Recorded twice: the assignment (x is not one of the capture's names) and what it runs.
+    ["x=$(/usr/bin/true)", ["x=", "/usr/bin/true"]],
+    ["failed=0 /usr/bin/true", ["/usr/bin/true"]],
+  ] as const)
+    it(`the sentinel records an extra host command that stderr and the exit status miss: ${extra}`, () => {
+      const source = readFileSync(CAPTURE, "utf8");
+      const mutated = source.replace("\nfailed=0\n", `\nfailed=0\n${extra}\n`);
+      expect(mutated).not.toBe(source);
+      const script = join(dir, "clock-capture.mutated.sh");
+      writeFileSync(script, mutated);
+      const { r, ran } = capture({ onlyStubs: true, script });
+      expect(r.stderr).toBe("");
+      expect(r.status).toBe(0);
+      const names = strays(ran).map((rec) => {
+        const { assigns, word } = commandWord(rec);
+        return word ?? `${assigns.join(" ")}=`;
+      });
+      expect(names).toEqual(expected);
+    });
+
+  it("reads the host clock only after echoing the host command, and again only after the last guest read: the date stub marks each read in the log itself (#840 item 2)", () => {
+    const { r, log } = capture({ markReads: true });
+    expect(r.status).toBe(0);
+    const out = log.split("\n").filter(Boolean);
+    expect(out.slice(0, 3)).toEqual([
+      "host command: date -u +%Y-%m-%dT%H:%M:%SZ",
+      READ_MARK,
+      expect.stringMatching(/^== start \(step 2\), host \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/),
+    ]);
+    expect(out.filter((l) => l === READ_MARK)).toHaveLength(2);
+    expect(out.slice(-3)).toEqual([
+      "The following error occurred: The service has not been started. (0x80070426)",
+      READ_MARK,
+      expect.stringMatching(/^== host after \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/),
+    ]);
+  });
+
+  // M6 (#840 item 3): with pipefail the pipeline's status is grep's 1 when a read prints nothing,
+  // so only the vssh status itself (PIPESTATUS[0]) tells a read that succeeded with no output
+  // from a failed one. Both cases leave the read's echo line followed directly by the next line.
+  for (const [what, body] of [
+    ["no output at all", "exit 0"],
+    ["only the ssh post-quantum warning", `echo '${PQ_WARNING}'; exit 0`],
+  ] as const)
+    for (const read of READ_ONLY_GUEST.slice(0, 2))
+      it(`a Get-Date read that succeeds with ${what} is not a failed read: exit 0, every line printed (${read})`, () => {
+        const { r, guest } = capture({ answers: { [read]: body } });
+        expect(r.stderr).toBe("");
+        expect(r.status).toBe(0);
+        expect(guest).toEqual(READ_ONLY_GUEST);
+        const out = r.stdout.split("\n");
+        const i = out.indexOf(`guest command (vssh): ${read}`);
+        expect(i).toBeGreaterThan(0);
+        expect(out[i + 1]).toMatch(/^guest command \(vssh\): /);
+        expect(r.stdout).not.toContain("post-quantum");
+        expect(out.filter(Boolean).at(-1)).toMatch(/^== host after /);
+      });
 
   it("its executable lines are exactly these (reads, echoes and the exit status only)", () => {
     const code = readFileSync(CAPTURE, "utf8")
