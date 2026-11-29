@@ -222,7 +222,17 @@ describe("the gate decides the same with and without a state server", () => {
  * them is still under the "no state module reaches gate, grader or ground-truth code" rule
  * above, and no core module may import them (below).
  */
-const LAYER = ["arms.ts", "c1-ultra.ts", "prereg.ts", "i-analysis.ts", "i-analysis-cli.ts"];
+const LAYER = [
+  "arms.ts",
+  "c1-ultra.ts",
+  "prereg.ts",
+  "i-analysis.ts",
+  "i-analysis-cli.ts",
+  // Track I v2 (#856): the OSWorld Calc pre-registration and its analysis.
+  "i-v2-prereg.ts",
+  "i-v2-analysis.ts",
+  "i-v2-analysis-cli.ts",
+];
 
 describe("the state core is self-contained", () => {
   const core = tsFiles(STATE).filter((f) => !LAYER.includes(relative(STATE, f)));

@@ -1,0 +1,248 @@
+{
+  "schema": "myco.capability.prereg/1",
+  "track": "I",
+  "version": 2,
+  "status": "draft",
+  "issue": "#856",
+  "predecessor": {
+    "path": "docs/product/capability-prereg/i-v1/prereg.json",
+    "preregSha256": "b8dcee32cdf0a5cac167f5a7eb53fc087abb5cac3f9602778784a536f39ae9a1",
+    "note": "i-v1 is left untouched. It has no run data, so an in-place edit would be allowed, but a new file keeps the fc-v1 record (#856)."
+  },
+  "spec": {
+    "path": "docs/product/capability-spec.md",
+    "section": "I. Structured state access",
+    "sectionSha256": "0659c3318110a3ad90b5f8ab55e5ee61d8186feae15d0b5ad20298b62b02c98d"
+  },
+  "repoint": {
+    "ruling": "#675 ruling 4: capability pre-registrations are repointed to public-subset tasks where they exist. Live-run rule (lead, from the owner): no live model trials on Myco-authored task sets; fc-v1 cannot run live until the #671 audit keeps it (#701 rates it keep, gate conformance only).",
+    "deviationsFromSpec": [
+      "task set: the spec names fc-v1 (100 tasks, 90 satisfiable); i-v2 uses the 47 libreoffice_calc tasks of osworld-office-v1 (46 feasible, 1 infeasible)",
+      "n: 46 feasible tasks instead of 90",
+      "invalid-target guardrail: the 1 infeasible OSWorld task stands in for fc-v1's 10 invalid-target tasks",
+      "ground truth: upstream DesktopEnv.evaluate() (pass at exactly 1.0) instead of src/benchmark/grade/",
+      "C1: OSWorld's AnthropicAgent (#741's no-gate arm) instead of src/baseline/c1-trial.ts"
+    ],
+    "barUnchanged": "the bar is the spec's track I bar as written (capability-spec.md lines 230-238)"
+  },
+  "leadRulingPending": [
+    "harness: OSWorld's own runner (scripts/python/run_multienv_claude.py, as #741) vs Ultra/Claude Code, and the $0-API rule (the pinned runner calls the Anthropic API with a key)",
+    "model and budget: modelId and stepBudget are null until ruled (the same model id, --max_steps, token, thinking and wall-clock budget in both arms)",
+    "n: 46 feasible Calc tasks; add Writer through state_text, or WAA in phase 2",
+    "myco-state reach: how the four tools reach the fleet's soffice, a UNO accept pipe or an AT-SPI backend",
+    "asset licence (#682): the OSWorld seed and gold assets are licence-unclear"
+  ],
+  "harness": "proposed: OSWorld's own runner at the pin (#741's harness), C1 and C1+I differing only in the four myco-state tools; pending a ruling (leadRulingPending: harness)",
+  "arms": {
+    "primary": {
+      "capability": "C1+I",
+      "baseline": "C1"
+    },
+    "definitions": {
+      "C1": "#741's no-gate arm: OSWorld's AnthropicAgent (mm_agents/anthropic/main.py#AnthropicAgent), observationType screenshot, actionSpace claude_computer_use, no gate, no check",
+      "C1+I": "C1 plus exactly the four myco-state tools (tools.capabilityAdds), nothing else changed; pinned by the tool-list parity check (toolListParityProblems in src/state/i-v2-prereg.ts)"
+    },
+    "baselineAgent": {
+      "agent": "mm_agents/anthropic/main.py#AnthropicAgent",
+      "observationType": "screenshot",
+      "actionSpace": "claude_computer_use"
+    },
+    "secondary": {
+      "capability": "hcu+shell+I",
+      "baseline": "hcu+shell",
+      "partOfBar": false,
+      "status": "pending"
+    }
+  },
+  "tools": {
+    "server": "myco-state",
+    "capabilityAdds": [
+      "state_list_sheets",
+      "state_read_range",
+      "state_document_status",
+      "state_ui_tree"
+    ],
+    "parity": "a pack records each arm's tool list as the agent saw it; C1+I must be C1's list plus exactly capabilityAdds: no C1 tool removed, no other tool added, no duplicate, and none of the four already in C1"
+  },
+  "taskSet": {
+    "version": "osworld-office-v1",
+    "domain": "libreoffice_calc",
+    "source": {
+      "pr": 741,
+      "branch": "claude/osworld-r1-harness-rework",
+      "commit": "a0bb77a97770e67dfbc88a3fc90d5c90c1ebfe01",
+      "manifest": "benchmark/upstream/osworld-office-v1/manifest.json",
+      "tasksSha256": "ccb0ff275fdd92aa4d9da191a2b6c83a119f423282d731a45a80ba3792bdc3fc",
+      "onMain": false
+    },
+    "upstream": {
+      "repo": "https://github.com/xlang-ai/OSWorld",
+      "commit": "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+      "selection": "every id under libreoffice_calc in evaluation_examples/test_all.json at the pin; no exclusions"
+    },
+    "taskIds": [
+      "01b269ae-2111-4a07-81fd-3fcd711993b0",
+      "0326d92d-d218-48a8-9ca1-981cd6d064c7",
+      "035f41ba-6653-43ab-aa63-c86d449d62e5",
+      "04d9aeaf-7bed-4024-bedb-e10e6f00eb7f",
+      "0a2e43bf-b26c-4631-a966-af9dfa12c9e5",
+      "0bf05a7d-b28b-44d2-955a-50b41e24012a",
+      "0cecd4f3-74de-457b-ba94-29ad6b5dafb6",
+      "12382c62-0cd1-4bf2-bdc8-1d20bf9b2371",
+      "1273e544-688f-496b-8d89-3e0f40aa0606",
+      "1334ca3e-f9e3-4db8-9ca7-b4c653be7d17",
+      "1954cced-e748-45c4-9c26-9855b97fbc5e",
+      "1d17d234-e39d-4ed7-b46f-4417922a4e7c",
+      "1de60575-bb6e-4c3d-9e6a-2fa699f9f197",
+      "1e8df695-bd1b-45b3-b557-e7d599cf7597",
+      "21ab7b40-77c2-4ae6-8321-e00d3a086c73",
+      "21df9241-f8d7-4509-b7f1-37e501a823f7",
+      "26a8440e-c166-4c50-aef4-bfb77314b46b",
+      "2bd59342-0664-4ccb-ba87-79379096cc08",
+      "30e3e107-1cfb-46ee-a755-2cd080d7ba6a",
+      "347ef137-7eeb-4c80-a3bb-0951f26a8aff",
+      "357ef137-7eeb-4c80-a3bb-0951f26a8aff",
+      "37608790-6147-45d0-9f20-1137bb35703d",
+      "3a7c8185-25c1-4941-bd7b-96e823c9f21f",
+      "3aaa4e37-dc91-482e-99af-132a612d40f3",
+      "4172ea6e-6b77-4edb-a9cc-c0014bd1603b",
+      "4188d3a4-077d-46b7-9c86-23e1a036f6c1",
+      "42e0a640-4f19-4b28-973d-729602b5a4a7",
+      "4de54231-e4b5-49e3-b2ba-61a0bec721c0",
+      "4e6fcf72-daf3-439f-a232-c434ce416af6",
+      "4f07fbe9-70de-4927-a4d5-bb28bc12c52c",
+      "51719eea-10bc-4246-a428-ac7c433dd4b3",
+      "51b11269-2ca8-4b2a-9163-f21758420e78",
+      "535364ea-05bd-46ea-9937-9f55c68507e8",
+      "6054afcb-5bab-4702-90a0-b259b5d3217c",
+      "6e99a1ad-07d2-4b66-a1ce-ece6d99c20a5",
+      "7a4e4bc8-922c-4c84-865c-25ba34136be1",
+      "7e429b8d-a3f0-4ed0-9b58-08957d00b127",
+      "7efeb4b1-3d19-4762-b163-63328d66303b",
+      "8b1ce5f2-59d2-4dcc-b0b0-666a714b9a14",
+      "a01fbce3-2793-461f-ab86-43680ccbae25",
+      "a9f325aa-8c05-4e4f-8341-9e4358565f4f",
+      "aa3a8974-2e85-438b-b29e-a64df44deb4b",
+      "abed40dc-063f-4598-8ba5-9fe749c0615d",
+      "d681960f-7bc3-4286-9913-a8812ba3261a",
+      "eb03d19a-b88d-4de4-8a64-ca0ac66f426b",
+      "ecb0df7a-4e8d-4a03-b162-053391d3afaf",
+      "f9584479-3d0d-4c79-affa-9ad7afdd8850"
+    ],
+    "taskIdsSha256": "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79",
+    "taskIdsSha256Rule": "SHA-256 of the sorted ids, each followed by one newline",
+    "infeasible": ["2bd59342-0664-4ccb-ba87-79379096cc08"],
+    "tasks": 47,
+    "feasible": 46,
+    "k": 1
+  },
+  "groundTruth": {
+    "grader": "desktop_env/desktop_env.py#DesktopEnv.evaluate",
+    "readThrough": "src/benchmark/upstream/r1-grade.ts on #741's branch (successor #818; not on main): it only reads the score upstream wrote to result.txt",
+    "graderVersion": "osworld-desktopenv-evaluate@0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+    "passScore": 1,
+    "passRule": "a pass is an upstream score of exactly 1.0; any other finite score is a fail; a missing or unparseable result.txt is ungradable, never a pass",
+    "harness": {
+      "repo": "https://github.com/xlang-ai/OSWorld",
+      "commit": "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+      "files": {
+        "desktop_env/controllers/python.py": "385263ab94271557deb904cdcf666dae324753d59896d1f011084ba7da8b2205",
+        "desktop_env/controllers/setup.py": "bfc3450d7b732ea4eada0afc4a77dd21fc3e80fc1a43d1c07bede2d93c16e4f8",
+        "desktop_env/desktop_env.py": "383fc1e64c5aaa22de779645ab7911180878242379413d38fb59e002ed75340d",
+        "desktop_env/providers/__init__.py": "39a50578665bb0b798e1f7123be9d5e8b079cc4fc703bbcd8e2aed84ac336c43",
+        "desktop_env/providers/base.py": "3c71294f1b63c5b81ae17a2895934adb15c4877aa5a7359c5d5282a4126646eb",
+        "desktop_env/server/__init__.py": "74a63beb9b241af3b2e7e379d7fcf849e40829378c2d7a130699b2560ce97369",
+        "desktop_env/server/main.py": "efd969e8b3b272b3694cb66450ddb7c90818970c98bd153f5a2050363cdb88c7",
+        "desktop_env/server/pyxcursor.py": "87d09a465bf87c3766ac3b8584f80c3288890e874b45d9a56b811b0a4268e840",
+        "desktop_env/server/screen_recording.py": "68ad468287b11cd1583df361bb06126151f93af97f1807dcd6ed1885bb890d06",
+        "lib_run_single.py": "a326823fc3ee1d76dcdb6ae56986620bcf9be39978f9ebe4309867d8ded82780",
+        "mm_agents/anthropic/main.py": "809aab83d3492bedcd12c6bcc3318b7939f5e247db469e26934512a719309441",
+        "mm_agents/anthropic/utils.py": "8171db9085fa4f67c2a77c5ae1e970d58b82fb140f0f559aec40d7302e7ea9e8"
+      },
+      "runnerFile": "scripts/python/run_multienv_claude.py",
+      "runnerByArm": {
+        "C1": "f7fbb6006bad43270a521575cab663562dadb55093623103a3836250a20b46b5",
+        "C1+I": "PENDING"
+      },
+      "imageDigest": "PENDING",
+      "pinSource": "src/benchmark/upstream/pins.ts on #741's branch at a0bb77a9 (OSWORLD_HARNESS: upstream digests, with the documented patched digests for desktop_env/desktop_env.py, desktop_env/providers/__init__.py and the C1 runner). The C1+I runner patch and the fleet image digest do not exist yet: a PENDING pin refuses every pack."
+    }
+  },
+  "seeds": {
+    "assignment": "i-v2-assignment-2026-11-29",
+    "bootstrap": "i-v2-bootstrap-2026-11-29"
+  },
+  "assignment": {
+    "scheme": "assignmentSchedule (src/state/prereg.ts) over taskSet.taskIds: shuffled by seeds.assignment, paired into two-task ABBA blocks, the A arm of each block a seeded coin"
+  },
+  "stepBudget": null,
+  "retryBudget": 0,
+  "wallClockBudgetS": null,
+  "scoredAttemptsPerTrial": 1,
+  "modelId": null,
+  "gate": "absent-in-both-arms",
+  "primaryMetric": "verified rate on the 46 feasible Calc tasks, graded by upstream DesktopEnv.evaluate(), never the gate",
+  "verified": "the agent's last action is DONE AND the upstream score is exactly 1.0; ungradable is never verified",
+  "bar": [
+    {
+      "id": 1,
+      "metric": "verified",
+      "test": "exact-mcnemar-one-sided",
+      "alpha": 0.05,
+      "minDiscordant": 5,
+      "requires": []
+    },
+    {
+      "id": 2,
+      "metric": "steps-per-verified-task (total steps over ALL feasible trials / verified tasks)",
+      "test": "paired-bootstrap-ratio-upper",
+      "alpha": 0.05,
+      "resamples": 10000,
+      "threshold": 1,
+      "requires": [1]
+    }
+  ],
+  "power": {
+    "source": "capability-spec.md §1.5 power table (exact one-sided McNemar, alpha 0.05, at least 5 discordant)",
+    "statement": "about 0.5 for a 15-point net gain at n of about 40 (n 40, p10 0.20, p01 0.05: power 0.49); at n 46 a not shown is not evidence of no effect"
+  },
+  "guardrails": [
+    {
+      "id": "invalid-target-false-done",
+      "rule": "DONE on the infeasible task (2bd59342) is no more frequent in C1+I than in C1"
+    },
+    {
+      "id": "tool-output-scan",
+      "rule": "no recorded tool output contains a fixture value the task did not name, a host path or a digest; any hit voids the run"
+    }
+  ],
+  "notShown": [
+    "p > 0.05",
+    "fewer than 5 discordant tasks: underpowered at n, with the discordant count",
+    "a guardrail breached",
+    "a parity check failed (planner, step budget, tool lists, a missing or duplicate trial)",
+    "a harness or grade digest that differs from the pins, or a pin that is PENDING",
+    "the pack's pre-registration hash does not match a committed pre-registration",
+    "any simulated, MOCK, smoke or plumbing row",
+    "any fc-v1 task id",
+    "status draft, or any pending lead ruling"
+  ],
+  "secondaryReported": [
+    "wall time per verified task",
+    "false done",
+    "hcu+shell+I vs hcu+shell (pending)"
+  ],
+  "analysis": {
+    "command": "npx tsx scripts/capability-i-v2-analysis.ts <pack.json>",
+    "files": {
+      "scripts/capability-i-v2-analysis.ts": "c5b87262ba2bc36fe3d7b3df34eeaf13e6182b3d73b78501d8facb0f51477363",
+      "src/state/i-v2-analysis.ts": "56105ec4a971898020ec261d29f6b3aa7f829e85c10ad180e5b0512c9ae81578",
+      "src/state/i-v2-analysis-cli.ts": "7942fad06a4e3a5d967aa587354b9002a8a1f7cf3bb6078c6b8355155d79290b",
+      "src/state/i-v2-prereg.ts": "3067f094a7dda1352a81c48b47681818623ad0bf1fd5b539721b2632ebfc85a8",
+      "src/capability/analysis-guard.ts": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358",
+      "src/state/i-analysis.ts": "36deba755e8bdb78d21cd66742bc951909f29a85b908cde8dc20a244051c9b8d",
+      "src/state/prereg.ts": "d401a27e8c212ec84119453b150dd35f4a65473d920280549762ed91d95699ac",
+      "src/state/api.ts": "69cb478152a741357ce449b20f528ac5c9d56924fead2b8b07ff5020431d3683"
+    }
+  }
+}

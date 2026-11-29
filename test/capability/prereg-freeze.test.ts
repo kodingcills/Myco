@@ -226,6 +226,8 @@ describe("scanPreregFreeze on a throwaway git repository (no real run data exist
 /** Each track's own pre-registration hash rule, by pre-registration file. */
 const HASHERS: Record<string, (parsed: unknown) => string> = {
   "docs/product/capability-prereg/i-v1/prereg.json": iHash,
+  // i-v2 (#856) uses i-v1's canonical-JSON rule.
+  "docs/product/capability-prereg/i-v2/prereg.json": iHash,
   "docs/product/capability-prereg/j-v1/prereg.json": jHash,
   "docs/product/capability-prereg/k-v1/prereg.json": (p) => kHash(p as Record<string, unknown>),
   "docs/product/capability-prereg/m-v1/prereg.json": mHash,
@@ -265,8 +267,12 @@ describe("the real repository", () => {
         }
       ).preregistrationHash,
     };
+    recorded["i-v2"] = readFileSync(
+      join(ROOT, "docs/product/capability-prereg/i-v2/prereg.sha256"),
+      "utf8",
+    ).trim();
     for (const [track, hash] of Object.entries(recorded)) {
-      const path = `docs/product/capability-prereg/${track}-v1/prereg.json`;
+      const path = `docs/product/capability-prereg/${track.includes("-v") ? track : `${track}-v1`}/prereg.json`;
       const fn = HASHERS[path];
       expect(fn, path).toBeDefined();
       expect(fn?.(readJson(path)), path).toBe(hash);
