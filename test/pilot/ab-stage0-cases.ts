@@ -3,6 +3,10 @@
  * `scripts/m2-corrections-ab-run.ts stage0`), and #604 F1 (the `claude auth status` preflight).
  * Fakes only: a fake spawn for `claude auth status`, a fake VM backend, a fake CI verdict,
  * simulated stage runs. No model, no `claude` process, no VM, no network, $0.
+ *
+ * A helper module, not a test file: `test/pilot/ab.test.ts` imports it, so its describes run
+ * there and src/pilot/runner.ts keeps ci-plan's related-test budget (#798). It was
+ * `ab-stage0.test.ts` until round 3, when main reached that budget on its own.
  */
 import { type ChildProcess, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -101,6 +105,9 @@ function fakeVm(o: { failDeploy?: boolean } = {}) {
     },
     async probeHcu() {
       events.push("hcu-probe");
+    },
+    async confirmHcu() {
+      events.push("hcu-confirm");
     },
   };
   return {

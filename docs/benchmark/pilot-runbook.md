@@ -605,7 +605,8 @@ goes to the lead before any resume.
 For the local VM owner, once the R1 pilot has finished (#676). `stage0` runs Stage 0 as one
 gated, resumable command. It wraps `launch --stage 0` (`launchAbLive`) without changing it,
 so every precondition above still applies, and it adds the gates and stop rules below. Code:
-`src/pilot/ab-stage0.ts`. Tests: `test/pilot/ab-stage0.test.ts`.
+`src/pilot/ab-stage0.ts`. Tests: `test/pilot/ab-stage0-cases.ts` and
+`test/pilot/ab-stage0-cli-cases.ts`, run by `test/pilot/ab.test.ts`.
 
 ```bash
 sha=$(npx tsx scripts/m2-corrections-ab-run.ts plan --stage 0 | jq -r .planSha256)

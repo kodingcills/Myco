@@ -1,6 +1,6 @@
 /**
  * #676 round 2 (D2): the commit gate's wiring in the REAL `stage0` command (cases registered by
- * `test/pilot/ab-stage0.test.ts` through `stage0CliCases`). These tests call the
+ * `test/pilot/ab-stage0-cases.ts` (run by `test/pilot/ab.test.ts`) through `stage0CliCases`). These tests call the
  * CLI's own entry point (`main` in `scripts/m2-corrections-ab-run.ts`, the function the script
  * runs), so `launchCommit` (real `git` calls) and `ci-required-green` (`requiredGreen` through the
  * real `ghCli`) are the shipped wiring. Only `git` and `gh` themselves are fakes, first on PATH
@@ -208,7 +208,7 @@ function expectCommitRefusal(r: Awaited<ReturnType<typeof stage0>>, code: RegExp
 }
 
 /**
- * The cases, registered by `test/pilot/ab-stage0.test.ts` (a helper module, not a test file of
+ * The cases, registered by `test/pilot/ab-stage0-cases.ts` (a helper module, not a test file of
  * its own, so the related-test set of `src/pilot/runner.ts` stays within ci-plan's budget). The
  * fakes go first on PATH for this block only.
  */
