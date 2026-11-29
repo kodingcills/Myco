@@ -165,23 +165,45 @@ myco clip export --run <runId> --task <taskId> --from <i> --to <j> \
                  --decision-log <file> --frames <dir> --out <path.gif> [--json]
 ```
 
-This exports frames `i..j` of a recorded run as a GIF. The verdict band is burned into every
-frame: the run, the task, the frame number, the latest decision pinned at or before that frame,
-and `GATE MYCO.GATE/V1  MOCK · NOT EVIDENCE`. A sheared, checkered `MOCK` watermark covers the
-content of every frame, and a 2.5 s end card shows the verdict. The band is drawn in a fixed
-in-repo bitmap font from closed fields only. An id that carries an identity string is shown as
-`H-` and 12 hex digits. The GIF is deterministic, carries no metadata (no comment or other
-extension), and fits the postable budget: at most 5 MiB, at most 15 s, at most 125 source
-frames, 720 px wide by default. Over budget is refused with `CLIP_BUDGET`, never downscaled.
+This exports frames `i..j` of a run as a GIF: the PNG frames of a recorded run, or the frames
+the mock demo draws (its SVG, read by a strict reader of exactly the subset `render-frame.ts`
+writes; anything else in a frame refuses it). Every frame passes the watch view's redaction
+first. The verdict band is burned into every frame: the run, the task, the frame number, the
+latest decision pinned at or before that frame, and `GATE MYCO.GATE/V1  MOCK · NOT EVIDENCE`
+(the spec's `myco.gate/v1`, upper-cased because the band font has no lower case). A sheared,
+checkered `MOCK` watermark covers the content of every frame, and a 2.5 s end card shows the
+verdict and `GATE VERDICT · NOT A GRADE`. The band is drawn in a fixed in-repo bitmap font from
+closed fields only. An id that carries an identity string (the host's, or one from
+`--identity-file` / `--user-file`) is shown as `H-` and 12 hex digits.
 
-The export writes one file, `--out`, created exclusively (an existing path or a symlink is
-refused). There is no sidecar. The summary it prints is machine-marked `"mock": true`. No flag
-turns the watermark off or marks a run real. The watch server serves the same preview at
-`GET /clip/<runId>/<from>/<to>.gif` (an attachment marked `X-Myco-Mock: 1`), for mock runs only.
+The band pins exactly what the scrubber pins. A line after the last capture is never drawn: no
+later frame anchors it, so the scrubber lists it apart and the clip leaves it out. Until the
+demo captures a frame after each call (#805), its calls all land after its last frame, so a
+demo clip shows `NO DECISION YET` on every frame; a recorded run whose harness captured after
+each call shows each verdict from its frame on.
+
+The GIF is deterministic, carries no metadata (no comment or other extension, nothing after the
+trailer), and fits the postable budget: at most 5 MiB, at most 15 s, at most 125 source frames
+(at most 10 fps), 720 px wide by default and 960 at most. Over budget is refused with
+`CLIP_BUDGET`, never downscaled or cut short.
+
+The export writes one file, `--out`, and nothing else. `--out` is checked before anything is
+read, with the same helpers as proof `--out` (#776): it must resolve to one target (no `..`
+after a symlink or a missing directory), must not be a symlink (even a dangling one), and must
+lie outside every input directory (the frames, the decision log's directory and each identity
+file's). It is then created exclusively, so an existing file is never overwritten. There is
+no sidecar. The summary it prints is machine-marked `"mock": true`. No flag turns the watermark
+off or marks a run real.
+
+The watch server serves the same preview at `GET /clip/<runId>/<from>/<to>.gif` (an attachment
+marked `X-Myco-Mock: 1`), for mock runs only, rendered in memory: the server writes no file.
+One clip renders at a time (the next gets 503), the view keeps answering while it renders, and
+a render still running after 30 s is refused with `CLIP_BUDGET`. `myco watch --demo` has no
+timeline manifest for its runs yet (#805), so its clips are refused with `CLIP_TIMELINE`.
 
 Refusals are codes only: `CLIP_TIMELINE` (the join is invalid, or a decision came before the
-first frame), `CLIP_FRAMES`, `CLIP_FRAME_REFUSED` (a frame that is not a PNG the watch view
-serves, such as the demo's SVG frames), and `CLIP_BUDGET`.
+first frame), `CLIP_FRAMES`, `CLIP_FRAME_REFUSED` (a frame the watch view would not serve, or a
+demo frame outside the renderer's subset), and `CLIP_BUDGET`.
 
 `myco clip verify <clip.gif> --sidecar <file> --decision-log <file>` refuses a mock preview
 with `CLIP_NO_SIDECAR`, since it has no sidecar. It never exits 0 in this stack: the evidence

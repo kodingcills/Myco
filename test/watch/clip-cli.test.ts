@@ -384,6 +384,51 @@ describe("GET /clip/<run>/<from>/<to>.gif (mock previews only)", () => {
     expect(b.includes(MARKER)).toBe(false);
   });
 
+  it("docs/gate/watch.md carries the B5 text of its five rows, and no other row changes (§2.8, RS-13)", () => {
+    const doc = readFileSync(
+      resolve(import.meta.dirname, "..", "..", "docs", "gate", "watch.md"),
+      "utf8",
+    );
+    const rows = new Map(
+      [...doc.matchAll(/^\| ([^|]+?) \| (.+)$/gm)].map((m) => [m[1] as string, m[2] as string]),
+    );
+    const b5: Record<string, readonly string[]> = {
+      "Read-only": ["`/clip/<run>/<from>/<to>.gif` (B5)", "405 before routing", "reads no body"],
+      "No handle on the gate": [
+        "the pure clip modules",
+        "`src/proof/identity.ts`",
+        "None has a write call, a process spawn, a network call, a vault import or a key parameter",
+        "`src/watch/clip/cli.ts` (`myco clip export --out`), is outside the server's import graph",
+      ],
+      "No path traversal": [
+        "`/clip/<run>/<from>/<to>.gif` takes a listed run id and two decimal frame ordinals",
+        "`/clip` forms",
+      ],
+      "Bounded memory": [
+        "at most one clip renders at a time (the next gets 503)",
+        "after 30 s is stopped and refused (`CLIP_BUDGET`)",
+        "at most 5 MiB of output",
+      ],
+      "Redaction by allowlist": [
+        "serves only a mock-preview GIF",
+        "no oracle, no digest and no sidecar",
+        "A run that is not mock gets 404",
+      ],
+    };
+    for (const [name, texts] of Object.entries(b5))
+      for (const text of texts) expect(rows.get(name), `${name}: ${text}`).toContain(text);
+    // The rows B5 does not own gain no clip text (spec §2.8: Passive is B2's alone).
+    for (const name of [
+      "Loopback only",
+      "No DNS rebinding",
+      "No CORS",
+      "Passive",
+      "Frame redaction",
+      "Page hardening",
+    ])
+      expect(rows.get(name), name).not.toMatch(/clip/i);
+  });
+
   it("the clip modules are passive: no write call, no spawn, no vault or secret-file import", () => {
     const dir = resolve(import.meta.dirname, "..", "..", "src", "watch", "clip");
     const writes =

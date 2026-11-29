@@ -8,8 +8,11 @@
  *   myco clip verify <clip.gif> --sidecar <clip.myco.json> --decision-log <file> [--json]
  *
  * Export reads the run read-only (frames and manifest `O_RDONLY | O_NOFOLLOW`, through the
- * watch view's frame source and redaction) and writes exactly one file, `--out`, created with
- * `O_CREAT | O_EXCL | O_NOFOLLOW` (an existing path is refused). Every exported frame carries
+ * watch view's frame source and redaction) and writes exactly one file, `--out`. Before anything
+ * is read, `--out` is checked with proof's `--out` helpers (#776): it must resolve to one target,
+ * must not be a symlink, and must lie outside every input directory (the frames, the decision
+ * log's and each identity file's). The resolved target is then created with
+ * `O_CREAT | O_EXCL | O_NOFOLLOW` (an existing path is refused, never overwritten). Every exported frame carries
  * the MOCK watermark and the band `MOCK · NOT EVIDENCE`; no flag turns it off, and no flag
  * marks a run real. The summary it prints is machine-marked `"mock": true`. Paths and identity
  * file contents are never printed. Refusals are codes only.
