@@ -43,7 +43,7 @@ import {
   type IdentityOptions,
   identityEntries,
 } from "./identity.ts";
-import { maskPath, schemaIssueText } from "./masked.ts";
+import { maskPath, maskSegments, schemaIssueText } from "./masked.ts";
 import { blobsFor, EpisodeStore, readStoreDir } from "./store.ts";
 import type { Episode, EpisodeOutcome } from "./types.ts";
 import { canonicalJson, sha256Hex, validateEpisode } from "./validate.ts";
@@ -382,9 +382,14 @@ export function validateDataset(
   }
   for (const { label, ep } of episodes) {
     const issues = validateEpisode(ep, { host });
-    for (const i of issues) problems.push(`episode ${label}: ${i.code} at ${maskPath(i.path)}`);
+    // A walker's location is masked from its segments (#885 B1); a schema or fixed-check path
+    // holds only declared names and real indexes, so it is masked as built.
+    for (const i of issues)
+      problems.push(
+        `episode ${label}: ${i.code} at ${i.at !== undefined ? maskSegments(i.at) : maskPath(i.path)}`,
+      );
     for (const i of joinedIdentity(ep, entries))
-      problems.push(`episode ${label}: IDENTITY ${i.class} at ${maskPath(i.path)}`);
+      problems.push(`episode ${label}: IDENTITY ${i.class} at ${i.path}`);
     for (const path of openStrings(ep))
       problems.push(`episode ${label}: OPEN_STRING at ${path} (not a closed value)`);
     for (const path of blobNameIssues(ep))
