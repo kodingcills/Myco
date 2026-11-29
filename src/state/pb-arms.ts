@@ -204,19 +204,24 @@ export interface PbParityProblem {
   readonly tool?: string;
 }
 
-function classOf(tool: string): ToolClass | undefined {
+type ServerClasses = Readonly<Record<string, Readonly<Record<string, ToolClass>>>>;
+
+function classOf(tool: string, classes: ServerClasses): ToolClass | undefined {
   const m = /^mcp__(.+?)__(.+)$/.exec(tool);
   if (!m) return undefined;
-  const server = PB_SERVER_CLASSES[m[1] ?? ""];
+  const server = Object.hasOwn(classes, m[1] ?? "") ? classes[m[1] ?? ""] : undefined;
   return server && Object.hasOwn(server, m[2] ?? "") ? server[m[2] ?? ""] : undefined;
 }
 
 /**
  * The parity proof over a grant table (the real one is `PB_ARM_TOOLS`): the arms differ only
  * in perception tools, nest in order, and each sees exactly its tier's sources. Empty = parity.
+ * `classes` is the tool classification (default `PB_SERVER_CLASSES`); a test passes another to
+ * show that a reach other than the guest or the trial's app state is refused.
  */
 export function pbArmParityProblems(
   table: Readonly<Record<string, readonly string[]>>,
+  classes: ServerClasses = PB_SERVER_CLASSES,
 ): PbParityProblem[] {
   const out: PbParityProblem[] = [];
   const arms = Object.keys(table);
@@ -232,7 +237,7 @@ export function pbArmParityProblems(
     const allowed = new Set(PB_ARM_SOURCES[arm]);
     const seen = new Set<PerceptionSource>();
     for (const tool of tools) {
-      const cls = classOf(tool);
+      const cls = classOf(tool, classes);
       const isAction = actions.has(tool);
       if (!cls || (!isAction && !Object.hasOwn(PB_TOOL_SOURCES, tool))) {
         out.push({ code: "PB_UNCLASSIFIED_TOOL", arm, tool });

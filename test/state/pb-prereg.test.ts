@@ -213,6 +213,15 @@ describe("exact McNemar power", () => {
     expect(mcnemarOneSidedP(10, 9)).toBeCloseTo(11 / 1024, 12);
   });
 
+  it("the minimum discordant count bites where alpha alone would reject (alpha 0.1, d = 4)", () => {
+    // 4 of 4 discordant has p = 1/16 = 0.0625: below alpha 0.1, but under the 5-task minimum.
+    expect(mcnemarOneSidedP(4, 4)).toBeCloseTo(1 / 16, 12);
+    const at = (minDiscordant: number) =>
+      mcnemarPower({ n: 4, p10: 0.9, p01: 0.05, alpha: 0.1, minDiscordant });
+    expect(at(5)).toBe(0);
+    expect(at(4)).toBeGreaterThan(0.5);
+  });
+
   it("the minimum discordant count bites: below it nothing is rejected", () => {
     expect(mcnemarPower({ n: 4, p10: 0.9, p01: 0.05, alpha: 0.05, minDiscordant: 5 })).toBe(0);
   });

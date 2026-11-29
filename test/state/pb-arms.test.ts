@@ -23,6 +23,7 @@ import {
   PB_ARM_SOURCES,
   PB_ARM_TOOLS,
   PB_ARMS,
+  PB_SERVER_CLASSES,
   PB_TOOL_SOURCES,
   type PbArm,
   PERCEIVE_SERVER_CLASS,
@@ -84,8 +85,10 @@ const withTools = (table: Partial<Record<PbArm, readonly string[]>>) => ({
   ...PB_ARM_TOOLS,
   ...table,
 });
+const parityCodes2 = (problems: readonly { code: string }[]) =>
+  [...new Set(problems.map((p) => p.code))].sort();
 const parityCodes = (t: Readonly<Record<string, readonly string[]>>) =>
-  [...new Set(pbArmParityProblems(t).map((p) => p.code))].sort();
+  parityCodes2(pbArmParityProblems(t));
 
 const SHOT = `mcp__${C1_SERVER_NAME}__screenshot`;
 const TREE = `mcp__${STATE_SERVER_NAME}__state_ui_tree`;
@@ -274,6 +277,28 @@ describe("pbArmParityProblems refuses each broken table (bite checks)", () => {
     expect(parityCodes(withTools({ a11y: [...PB_ARM_TOOLS.a11y, OBSERVE] }))).toEqual([
       "PB_SOURCE_OUTSIDE_ARM",
     ]);
+  });
+
+  it("a classified tool whose reach is the host (the reach check, with a widened class map)", () => {
+    const widened = {
+      ...PB_SERVER_CLASSES,
+      [PERCEIVE_SERVER_NAME]: {
+        ...PERCEIVE_SERVER_CLASS[PERCEIVE_SERVER_NAME],
+        perceive_events: { reach: "host-fs" as const, note: "a host-reaching variant" },
+      },
+    };
+    expect(pbArmParityProblems(PB_ARM_TOOLS, widened)).toEqual([
+      { code: "PB_REACH_FORBIDDEN", arm: "fused", tool: EVENTS },
+    ]);
+    const gated = {
+      ...PB_SERVER_CLASSES,
+      [C1_SERVER_NAME]: {
+        ...PB_SERVER_CLASSES[C1_SERVER_NAME],
+        click: { reach: "gate" as const, note: "a gate-reaching variant" },
+      },
+    };
+    expect(parityCodes2(pbArmParityProblems(PB_ARM_TOOLS, gated))).toEqual(["PB_REACH_FORBIDDEN"]);
+    expect(pbArmParityProblems(PB_ARM_TOOLS, PB_SERVER_CLASSES)).toEqual([]);
   });
 
   it("an action tool missing from one arm", () => {
