@@ -529,6 +529,7 @@ describe("#756 the launch refusal, the trial base, and what the check reads", ()
           execute: async () => ({ outcome: "delivered" }),
         }) as never,
       2,
+      {},
       actionRecorder(path, () => Date.parse("2026-11-28T10:01:00Z")),
     );
     const call = (id: number, name: string, args: unknown) =>
@@ -582,6 +583,7 @@ describe("#756 the launch refusal, the trial base, and what the check reads", ()
     const actuator = createActuator(
       async () => ({ execute: async () => ({ outcome: "delivered" }) }) as never,
       30,
+      {},
       () => {
         throw new Error("disk full at /some/host/path");
       },
