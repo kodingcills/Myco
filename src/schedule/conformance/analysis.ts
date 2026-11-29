@@ -21,6 +21,10 @@
  *    missing mutant fails it), and every mutant is killed (bar item 6);
  *  - no lead ruling is pending in the pre-registration. While any is, the verdict is "not
  *    shown" with LEAD_RULING_PENDING, whatever the data says (the bar is not yet ratified).
+ *    The shared capability-analysis guard (`src/capability/analysis-guard.ts`, #652) reads the
+ *    pending list, and the verdict goes through its `guardedVerdict`;
+ *  - the pre-registration committed at HEAD is the one the results were checked against
+ *    (refused `PREREG_NOT_COMMITTED` otherwise).
  *
  * Run ids must be unique across the whole results file: a run id reused in another case
  * counts as a double run.
@@ -31,6 +35,7 @@
  * from scripted runs: they prove the mechanism, never agent capability, and are never evidence.
  */
 
+import { guardCapabilityAnalysis, guardedVerdict } from "../../capability/analysis-guard.ts";
 import type { ExpectedResponse, ExpectedRow, TrgCase } from "./trg-v1.ts";
 
 export const RESULTS_SCHEMA = "myco.schedule.conformance-results/1" as const;
@@ -339,11 +344,18 @@ function refuseUnless(cond: boolean, code: string): void {
   if (!cond) throw new SV1RefusalError(code);
 }
 
+/**
+ * `committedPreregSha256` is the hash of the s-v1 pre-registration as committed at HEAD (the
+ * CLI reads `git show HEAD:<prereg.json>`), or null when HEAD does not hold it: the results
+ * file records no commit, so the analysis checks the pre-registration it runs under is the
+ * committed one (the shared guard's rule 3).
+ */
 export function analyzeSV1(
   frozen: SV1Frozen,
   corpus: readonly TrgCase[],
   results: unknown,
   mutation: unknown,
+  committedPreregSha256: string | null,
 ): SV1Report {
   refuseUnless(isObj(results) && results.schema === RESULTS_SCHEMA, "RESULTS_SCHEMA");
   const res = results as unknown as ResultsFile;
@@ -353,6 +365,17 @@ export function analyzeSV1(
   refuseUnless(res.manifestSha256 === frozen.manifestSha256, "MANIFEST_MISMATCH");
   refuseUnless(res.preregSha256 === frozen.preregSha256, "PREREG_MISMATCH");
   refuseUnless(Array.isArray(res.cases), "RESULTS_SCHEMA");
+  // The shared capability-analysis guard (#652), before any decision. Rules 1 and 3 apply in
+  // full. S's bar is a property bar over scripted conformance runs (spec-2 §1.1): the results
+  // file is simulated by declaration and the report is never evidence, so the rows the guard
+  // sees are the case results the bar counts; a case result marked simulated would block it.
+  const guard = guardCapabilityAnalysis({
+    prereg: frozen,
+    preregHash: frozen.preregSha256,
+    packs: [{ recordedHash: res.preregSha256, committedHash: committedPreregSha256 }],
+    rows: res.cases,
+  });
+  if (guard.refused) throw new SV1RefusalError("PREREG_NOT_COMMITTED");
 
   const byId = new Map<string, unknown>();
   for (const cr of res.cases) {
@@ -453,14 +476,16 @@ export function analyzeSV1(
   if (missing.length > 0) reasons.add("MUTANT_MISSING");
   if (inS.length === 0) reasons.add("NO_IN_SCOPE_CASES");
   // The bar is not ratified while any lead ruling is pending: the data alone never shows it.
-  if (frozen.leadRulingPending.length > 0) reasons.add("LEAD_RULING_PENDING");
+  // The shared guard is the one reading of the pending list (#652 rule 1).
+  if (guard.pending.length > 0) reasons.add("LEAD_RULING_PENDING");
+  if (guard.simulatedRows.length > 0) reasons.add("SIMULATED_CASE_RESULT");
 
   return {
     schema: REPORT_SCHEMA,
     preregSha256: frozen.preregSha256,
     corpusVersion: frozen.corpusVersion,
     manifestSha256: frozen.manifestSha256,
-    verdict: reasons.size === 0 ? "property holds" : "not shown",
+    verdict: guardedVerdict(guard, reasons.size === 0) === "shown" ? "property holds" : "not shown",
     reasons: [...reasons].sort(),
     inScope: {
       total: inS.length,

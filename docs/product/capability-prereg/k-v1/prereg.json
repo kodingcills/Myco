@@ -149,8 +149,12 @@
     },
     "modules": [
       {
+        "path": "src/capability/analysis-guard.ts",
+        "sha256": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358"
+      },
+      {
         "path": "src/recovery/analysis.ts",
-        "sha256": "342d1b230a240fd13a2357a020af5e357e5f172b1b288aa622d182323d11953a"
+        "sha256": "b2b1dc674b3327879ac51a433b2e7cf4c14df65dee12b63863348f770dd597a0"
       },
       {
         "path": "src/recovery/batch.ts",
@@ -158,7 +162,7 @@
       },
       {
         "path": "src/recovery/prereg.ts",
-        "sha256": "88217d14305ec2d881077c610a7200f3880d9c3dc39391d300dd606066f69252"
+        "sha256": "f767723c3deeaec49fe8014dd67ce40cb0cbb63c6149f923d05fcb0514fe729d"
       },
       {
         "path": "src/recovery/trial.ts",
@@ -168,5 +172,5 @@
     "command": "npx tsx scripts/k-recovery-analysis.ts --prereg docs/product/capability-prereg/k-v1/prereg.json --k <k-pack.json> --none <none-pack.json>"
   },
   "evidence": "experiment rows, never R1 evidence unless the lead rules otherwise (spec §3.4); simulated rows never count (§3.5)",
-  "preregistrationHash": "9e4361c71ef86a4d48f50ddaef9c8a083bf7077d547f687e1d21ac66f49349e4"
+  "preregistrationHash": "4df03d366eb15d9621836704ef915943e834cbe94a0b53eaebab38031b45f7a9"
 }

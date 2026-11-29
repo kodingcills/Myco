@@ -28,7 +28,7 @@ const raw = readFileSync(join(ROOT, V_PREREG_PATH), "utf8");
 const prereg = JSON.parse(raw) as VPreregFile & Record<string, unknown>;
 
 /** The v-v1 pre-registration hash. Packs record it; it changes only with a new version. */
-const V_V1_PREREG_HASH = "253912ab1870175f0962792018ac27af3031741b88a211a87abb68a670aacd7e";
+const V_V1_PREREG_HASH = "d3f4960e53f593b33d94f4812d8eea2d07ccec526bdfd46ddc9b481e4f624bf7";
 
 const temps: string[] = [];
 afterAll(() => {
@@ -95,6 +95,7 @@ describe("v-v1 pre-registration content (Part 1 §3.1)", () => {
   it("every analysis file hashes to its pinned SHA-256", () => {
     expect(prereg.analysis.map((a) => a.path).sort()).toEqual([
       "scripts/orch-v-bar.ts",
+      "src/capability/analysis-guard.ts",
       "src/orchestrate/v-bar.ts",
       "src/orchestrate/v-prereg.ts",
     ]);
@@ -253,11 +254,18 @@ describe("scripts/orch-v-bar.ts", () => {
 
   const COMMIT = "f".repeat(40);
 
-  it("a winning pack under the committed (unratified) pre-registration is NOT shown: LEAD_RULING_PENDING, exit 0, numbers printed", {
+  it("a winning pack under the committed (unratified) pre-registration is NOT shown: LEAD_RULING_PENDING, exit 3, numbers printed", {
     timeout: 60_000,
   }, () => {
-    const r = run({ preregHash: V_V1_PREREG_HASH, preregCommit: COMMIT, rows: rows(false) });
-    expect(r.status, r.stderr).toBe(0);
+    // HEAD holds the committed pre-registration (true at any committed head of this branch).
+    const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" });
+    const r = run({
+      preregHash: V_V1_PREREG_HASH,
+      preregCommit: head.stdout.trim(),
+      rows: rows(false),
+    });
+    // Exit 3 (#652 rule 1): a lead ruling is pending, so the analysis never exits 0.
+    expect(r.status, r.stderr).toBe(3);
     const out = JSON.parse(r.stdout) as {
       decision: string;
       preregHash: string;
@@ -277,6 +285,13 @@ describe("scripts/orch-v-bar.ts", () => {
     const simulated = run({ preregHash: V_V1_PREREG_HASH, preregCommit: COMMIT, rows: rows(true) });
     expect(simulated.status).toBe(2);
     expect(JSON.parse(simulated.stdout).decision).toBe("refused");
+    // The shared guard (#652): a real pack recorded at a commit git does not have is refused.
+    const orphan = run({ preregHash: V_V1_PREREG_HASH, preregCommit: COMMIT, rows: rows(false) });
+    expect(orphan.status).toBe(2);
+    expect(JSON.parse(orphan.stdout)).toMatchObject({
+      decision: "refused",
+      reasons: ["PREREG_COMMIT_MISMATCH"],
+    });
   });
 
   it("a malformed or unreadable pack is a coded refusal (exit 2), never a stack trace", {
