@@ -14,10 +14,11 @@ Per attempt, in order (`liveVmDriver`, `src/pilot/vm-capture.ts`; every failure 
 fault with a fixed, code-only message, never an agent outcome):
 
 1. The runner seals the trial (`runGatedTrial`, #484) and audits the launch plan, as before.
-2. **Cold reset.** `scripts/reset-trial-vm.sh` (default snapshot `trial-base-v3`) runs with the
-   session's lock descriptor. Its `boot class=` line (#546) becomes the attempt's
+2. **Cold reset.** `scripts/reset-trial-vm.sh <trialSnapshot>` runs with the session's lock
+   descriptor. The snapshot is the plan's `trialSnapshot`, named explicitly (#770). It is
+   resolved from the script's default (now `trial-base-v4`) and is part of the plan hash. Its `boot class=` line (#546) becomes the attempt's
    `resetBootClass`. A failed reset is `spawn-failed`.
-3. **Deploy (#691).** `trial-base-v3` holds no in-guest agent, so every reset wipes it. After
+3. **Deploy (#691).** `trial-base-v4` holds HCU, not the in-guest `myco-agent`, so every reset wipes the agent. After
    each reset, on every attempt (first attempts, re-runs in place and after `--resume`), the
    driver runs the M1 sweep's verified deploy, `agent/bootstrap/deploy-to-vm.sh`. That deploy
    copies the agent tree and checks it, installs the agent and its scheduled task, checks
@@ -321,8 +322,8 @@ guest channel or `claude` process is touched. The other items are the operator's
 6. **The VM side (wired by TIF-274, the operator provides the rest).** Wired: the per-trial
    cold reset, the in-guest agent deploy after every reset (#691), the seed and the host-side
    capture over the SSH tunnel (above), and the boot class per trial. You still provide:
-   - a working trial VM: `trial-base-v3` restorable with `scripts/reset-trial-vm.sh` (run it
-     once by hand under `scripts/vm-session.sh` and see `boot class=cold`), and guest egress
+   - a working trial VM: `trial-base-v4` restorable with `scripts/reset-trial-vm.sh` (run it
+     once by hand under `scripts/vm-session.sh` and see `boot class=cold`; `trial-base-v4` has no reset bench or live trial run yet), and guest egress
      closed (the reset checks it, and the deploy refuses without it);
    - what the per-trial deploy (`agent/bootstrap/deploy-to-vm.sh`, eval-runbook §4) needs on
      the host: the VM's ssh config, `nc`, `openssl`, the guest wheels (cached, or
@@ -364,15 +365,22 @@ npx tsx scripts/benchmark-check.ts --arm runs/r1-pilot-dry-export/arm.jsonl \
 
 # Real launch (lead-approved). Needs the flag AND the configSha256 `plan` printed, under the
 # VM session lock. It prints the plan, then starts real trials or refuses with every reason.
-# The plan hash at the default pacing, since #732 added the action tools and #733 round 2
-# moved HCU to the attach form, and its addendum moved the attach socket to the trial base's
-# (pinned by test/pilot/config.test.ts):
-#   configSha256 9238160613410c3beb9f0864af596cf519a8b109de09107458f143e934c50882
+# The plan hash at the default pacing, since #770 bound the trial snapshot into the plan
+# (`trialSnapshot`, resolved from scripts/reset-trial-vm.sh's default, now trial-base-v4
+# after #762) (pinned by test/pilot/config.test.ts):
+#   configSha256 f7a906e3cbf77fd0c522bcb6b930d56157756e7dd5a4d0bbaf34ae46f0913eb1
 # It was 8d774329... before #732, then b9b69348... with the bare session-0 HCU command, then
-# 2127d5b1... with the C:\myco\run socket (stage 0 planSha256 251b7a9f... then). A run
-# directory started under an older plan cannot be resumed under the new one, so start a fresh
-# --out. The A/B arms' hashes change too: stage 0's
-# planSha256 is now e044098d58c460a18fcff5cba6b7c8c8000d1a37694bf12688ad70943ab91803.
+# 2127d5b1... with the C:\myco\run socket (stage 0 planSha256 251b7a9f... then), then
+# 92381606... with the trial base's attach socket and no snapshot in the plan (stage 0
+# planSha256 e044098d... then). A run directory started under an older plan cannot be resumed
+# under the new one, so start a fresh --out. The A/B arms' hashes change too: stage 0's
+# planSha256 is now 09b29fe71f7ffd763a7cdd75627a4123927f7fcffef09dde5795b544e605c889.
+# The snapshot (#770): every reset is `reset-trial-vm.sh <trialSnapshot>`, named explicitly,
+# so neither the script's default nor MYCO_TRIAL_SNAPSHOT picks a planned trial's base; a
+# change of the script's default changes trialSnapshot and so the plan hash (the committed
+# benchmark/pilot/r1/config.json then refuses as drifted until regenerated and re-reviewed).
+# Every arm row records `trialSnapshot`, and resume refuses a run directory holding a row
+# recorded on any other snapshot (or none).
 scripts/vm-session.sh -- node --import tsx scripts/m2-r1-pilot.ts launch --out runs/r1-pilot \
   --launch-real-trials --plan-sha256 <configSha256 from plan>
 
@@ -535,7 +543,7 @@ What the operator must still provide before a real A/B launch:
   the A/B format check and the pilot row mapping are CSV-only while fc-v1 persists xlsx, and #518's vocabulary cannot
   name the pilot's harness classes (now also `billing`). `launch` lists them. They are fixed in
   their own changes, never by an ack or a flag.
-- **The VM side.** The same as the pilot's preflight item 6: a restorable `trial-base-v3`, and
+- **The VM side.** The same as the pilot's preflight item 6: a restorable `trial-base-v4`, and
   what the per-trial agent deploy needs on the host. The A/B shares the live driver, so each of
   its trials also deploys the in-guest agent after its reset, before the channel opens (#691).
 
