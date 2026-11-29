@@ -22,7 +22,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
+import { dirname, isAbsolute } from "node:path";
 import type { GateVerdict, ReasonCode } from "../gate/api.ts";
 import { isSafeId } from "../gate/api.ts";
 import type { TaskRegistry } from "../gate/gate.ts";
@@ -212,8 +213,13 @@ export interface OrchestratorConfig {
     readonly taskId: string;
     readonly runId: string;
   }) => Promise<GradeOutcome>;
-  /** Optional operator kill-switch file: when it exists, the run halts. Outside every agent root. */
-  readonly killSwitchFile?: string;
+  /**
+   * MANDATORY operator kill-switch file: when it exists, the run halts. An absolute path whose
+   * directory exists, outside every agent root. Every run needs one (mock runs too: no flag,
+   * provenance or config makes the kill switch optional); it is captured at construction, so
+   * editing the config object later cannot disable it.
+   */
+  readonly killSwitchFile: string;
   /** Clock (ms); tests inject one. */
   readonly now?: () => number;
   /** Operator diagnostics (full errors); never reaches a planner. */
@@ -366,6 +372,28 @@ interface OpenNode {
 /** How often the kill-switch file is polled while a run is active (it is also checked at every spawn). */
 export const KILL_FILE_POLL_MS = 100;
 
+/**
+ * Validate the mandatory kill-switch file: a non-empty absolute path whose directory exists (so
+ * the operator can actually write the file) and that no agent can reach. Throws otherwise: no
+ * orchestration is constructed, so none can start, without a working kill switch.
+ */
+export function mandatoryKillFile(path: unknown, agentRoots: readonly string[]): string {
+  if (typeof path !== "string" || path.length === 0 || !isAbsolute(path))
+    throw new Error(
+      "orchestrator killSwitchFile is mandatory: an absolute operator path outside every agent root",
+    );
+  let dirOk = false;
+  try {
+    dirOk = statSync(dirname(path)).isDirectory();
+  } catch {
+    dirOk = false;
+  }
+  if (!dirOk) throw new Error("orchestrator killSwitchFile directory does not exist");
+  const clash = agentReachable(path, agentRoots);
+  if (clash) throw new Error(`kill-switch file is agent-reachable: ${clash}`);
+  return path;
+}
+
 /** sha256 and length of agent-authored text, for the ledger (never the text itself). */
 function textDigest(text: string): { readonly sha256: string; readonly length: number } {
   return { sha256: createHash("sha256").update(text, "utf8").digest("hex"), length: text.length };
@@ -374,6 +402,8 @@ function textDigest(text: string): { readonly sha256: string; readonly length: n
 export class Orchestrator {
   readonly #limits: OrchestratorLimits;
   readonly #config: OrchestratorConfig;
+  /** The kill-switch file, validated and captured at construction (never re-read from config). */
+  readonly #killFile: string;
   readonly #now: () => number;
   readonly #nodes: NodeRecord[] = [];
   readonly #limitsHit: LimitHit[] = [];
@@ -417,10 +447,7 @@ export class Orchestrator {
     if (vaultClash) throw new Error(`orchestrator vault is agent-reachable: ${vaultClash}`);
     const ledgerClash = agentReachable(config.ledger.path, roots);
     if (ledgerClash) throw new Error(`orchestrator ledger is agent-reachable: ${ledgerClash}`);
-    if (config.killSwitchFile !== undefined) {
-      const killClash = agentReachable(config.killSwitchFile, roots);
-      if (killClash) throw new Error(`kill-switch file is agent-reachable: ${killClash}`);
-    }
+    this.#killFile = mandatoryKillFile(config.killSwitchFile, roots);
     if (existsSync(config.ledger.path))
       throw new Error("orchestrator ledger already exists: one ledger per run (append-only)");
     this.#config = config;
@@ -452,18 +479,14 @@ export class Orchestrator {
       this.#limits.maxWallMs,
     );
     timer.unref?.();
-    const killFile = this.#config.killSwitchFile;
-    const poll =
-      killFile === undefined
-        ? undefined
-        : setInterval(() => {
-            if (!this.#halt && existsSync(killFile))
-              this.#haltWith("KILLED", "kill-switch file present");
-          }, KILL_FILE_POLL_MS);
-    poll?.unref?.();
+    const killFile = this.#killFile;
+    const poll = setInterval(() => {
+      if (!this.#halt && existsSync(killFile)) this.#haltWith("KILLED", "kill-switch file present");
+    }, KILL_FILE_POLL_MS);
+    poll.unref?.();
     const stopTimers = () => {
       clearTimeout(timer);
-      if (poll) clearInterval(poll);
+      clearInterval(poll);
     };
     // A halt that came before run() (kill() on a new orchestrator) is logged after run-start.
     const earlyHalt = this.#halt;
@@ -594,11 +617,7 @@ export class Orchestrator {
   #admit(parent: PlannerNode, kind: "worker" | "planner"): OrchCode | undefined {
     const l = this.#limits;
     if (this.#state !== "running") return "RUN_NOT_ACTIVE";
-    if (
-      !this.#halt &&
-      this.#config.killSwitchFile !== undefined &&
-      existsSync(this.#config.killSwitchFile)
-    )
+    if (!this.#halt && existsSync(this.#killFile))
       this.#haltWith("KILLED", "kill-switch file present");
     if (!this.#halt && this.#now() - this.#startedAt >= l.maxWallMs)
       this.#haltWith("BUDGET_WALL", "wall budget reached");
