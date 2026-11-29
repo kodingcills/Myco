@@ -50,6 +50,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import type { LoopEndCode } from "../baseline/hcu-shell/loop-policy.ts";
 import type { BenchmarkArmRow } from "../benchmark/check.ts";
 import { gatedArmRow, gateEntryFor, registerTask } from "../benchmark/gated-rows.ts";
 import type { BenchmarkTask } from "../benchmark/taskset.ts";
@@ -62,6 +63,7 @@ import { AB_EXPERIMENT, loadPrereg, realRunRefusals } from "./ab-prereg.ts";
 import { ApiKeyPathFault, HarnessFault } from "./claude-cli.ts";
 import { backoffS, configSha256, correctionPolicy, type PilotConfig } from "./config.ts";
 import { estimateCost, type TokenUsage } from "./cost.ts";
+import { type ActuatorState, gateArmLoopEnd, type TranscriptToolCall } from "./hcu-actuator.ts";
 import { trialLaunchPlan } from "./launch.ts";
 import {
   AttemptLedger,
@@ -127,6 +129,35 @@ export interface AgentReport {
    * not measure it (the pilot). The corrections A/B records it for every decided trial.
    */
   readonly resetBootClass?: "cold" | "fast";
+  /**
+   * The `myco-hcu` actuator's harness-facing state after the agent stopped (#742 round 2, B1;
+   * `src/pilot/hcu-actuator.ts`). The live transport always supplies it (and fails closed
+   * without it); a simulated transport may not.
+   */
+  readonly actuator?: ActuatorState;
+  /**
+   * The agent's tool calls in transcript order (#742 round 3; `transcriptToolCalls`). The live
+   * transport always supplies them with the actuator state.
+   */
+  readonly toolCalls?: readonly TranscriptToolCall[];
+}
+
+/**
+ * The claim a row records (#742 round 3, lead ruling 01:33Z): when the loop policy ended the
+ * trial before the claim turn (`gateArmLoopEnd`: a refused action, an invalid action, an
+ * unknown tool at the actuator or at the CLI, an extra screenshot, or the 30th action), NO
+ * claim counts, as in the `hcu+shell` loop, and the row records which end (`loopEnd`, the shared
+ * vocabulary). Every gate-arm row, the A/B arms' and the unregistrable ones included, takes its
+ * claim from here.
+ */
+export function rowClaim(rep: AgentReport): {
+  agentClaim: AgentReport["claim"];
+  loopEnd?: LoopEndCode;
+} {
+  if (rep.actuator === undefined) return { agentClaim: rep.claim };
+  const end = gateArmLoopEnd(rep.actuator, rep.toolCalls ?? []);
+  if (end === null) return { agentClaim: rep.claim };
+  return { agentClaim: "no-claim", loopEnd: end.code };
 }
 
 /**
@@ -664,7 +695,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
               {
                 ...common,
                 outcome: { status: "unregistrable", reason: reg.reason },
-                agentClaim: rep.claim,
+                ...rowClaim(rep),
                 persisted: persistedOf(),
                 cost: costOf(cost.estimatedModelUsd),
               },
@@ -705,7 +736,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
               {
                 ...common,
                 outcome,
-                agentClaim: rep.claim,
+                ...rowClaim(rep),
                 persisted: persistedOf(),
                 cost: costOf(cost.estimatedModelUsd),
               },

@@ -79,7 +79,26 @@ interface Opts {
   vmStatus?: string;
   egressOpen?: boolean;
   egressVerifyFails?: boolean;
+  /** `utm network config:` line(s) the status stub prints (default the allowlist; null: none). */
+  egressConfig?: string | string[] | null;
+  /** The live line the status stub prints while the VM is stopped (default guest-egress.sh's). */
+  egressLiveStopped?: string;
+  /** vm.sh stops reporting stopped as `egress status` runs (the VM started again under the build). */
+  vmStartsAtStatus?: boolean;
+  /** The exact bytes `guest-egress.sh status` prints, in place of the lines built above (#791). */
+  egressStatusRaw?: string;
+  /** vm.sh status's answer once `egress status` has run (the snapshot-time read, #791 S4/N1). */
+  vmStatusAfterEgressStatus?: string;
+  /** The fake ssh appends `ssh session <n> begin|end` to boot-classes.log around each session. */
+  sshMarks?: boolean;
+  /** Real seconds the fake ssh takes per session (#791 S6/S7). */
+  sshDelayS?: string;
 }
+
+/** guest-egress.sh's EXPECTED_UTM, the port-forward allowlist (#772 F3). */
+const ALLOWLIST_UTM = "nics=1;mode=emulated;isolate=true;pfs=1;pf=TCP|127.0.0.1|2222||22";
+/** What `guest-egress.sh status` prints for the live check when no guest is running. */
+const STOPPED_LIVE = "running guest network: FAIL: expected exactly one running guest, found 0";
 
 function install(opts: Opts = {}): Record<string, string> {
   const vm = join(dir, "vm");
@@ -92,7 +111,12 @@ function install(opts: Opts = {}): Record<string, string> {
     join(vm, "vm.sh"),
     `echo "vm.sh $*" >> "${log}"
 case "$1" in
-  status) if [ -f "${join(dir, "guest-shut-down")}" ]; then echo stopped; else echo ${opts.vmStatus ?? "stopped"}; fi ;;
+  status) ${
+    opts.vmStatusAfterEgressStatus !== undefined
+      ? `if [ -f "${join(dir, "egress-status-ran")}" ]; then printf '%s\\n' '${opts.vmStatusAfterEgressStatus}'; exit 0; fi`
+      : ":"
+  }
+    if [ -f "${join(dir, "guest-shut-down")}" ]; then echo stopped; else echo ${opts.vmStatus ?? "stopped"}; fi ;;
   snapshots) cat "${snaps}" ;;
   snapshot) printf ', %s' "$2" >> "${snaps}" ;;
 esac
@@ -146,6 +170,9 @@ exec /usr/bin/stat "$@"`,
     `echo "ssh $*" >> "${log}"
 cat > /dev/null
 n=$(( $(cat "${counter}" 2>/dev/null || echo 0) + 1 )); echo $n > "${counter}"
+${opts.sshMarks ? `echo "ssh session $n begin" >> "${join(dir, "evidence", "boot-classes.log")}"` : ":"}
+${opts.sshDelayS ? `/bin/sleep ${opts.sshDelayS}` : ":"}
+${opts.sshMarks ? `echo "ssh session $n end" >> "${join(dir, "evidence", "boot-classes.log")}"` : ":"}
 s="${shots}"; c="\${s:$((n-1)):1}"
 echo '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"computer-use","version":"1.0.1"}}}'
 echo '{"jsonrpc":"2.0","id":2,"result":{"tools":${tools}}}'
@@ -162,11 +189,29 @@ case "$1" in
       ? `echo '{"dns_pypi_org":"timeout","tcp_1_1_1_1_443":"ok"}'`
       : `echo '{"dns_pypi_org":"timeout","tcp_1_1_1_1_443":"SocketException"}'`
   } ;;
-  status) echo "utm isolate-from-host: ${opts.egressOpen ? "false" : "true"}" ;;
+  status) touch "${join(dir, "egress-status-ran")}"
+    ${opts.egressStatusRaw !== undefined ? `cat "${join(dir, "egress-status.raw")}"; exit 0` : ":"}
+    echo "utm isolate-from-host: ${opts.egressOpen ? "false" : "true"}"
+    ${
+      opts.egressConfig === null
+        ? ":"
+        : [opts.egressConfig ?? ALLOWLIST_UTM]
+            .flat()
+            .map((c) => `echo "utm network config: ${c}"`)
+            .join("; ")
+    }
+    if [ -f "${join(dir, "guest-shut-down")}" ] || [ "${opts.vmStatus ?? "stopped"}" = stopped ]; then
+      echo "${opts.egressLiveStopped ?? STOPPED_LIVE}"
+    else
+      echo "running guest network: ok: user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22"
+    fi
+    ${opts.vmStartsAtStatus ? `rm -f "${join(dir, "guest-shut-down")}"` : ":"} ;;
   verify) ${opts.egressVerifyFails ? "exit 1" : "true"} ;;
 esac
 exit 0`,
   );
+  if (opts.egressStatusRaw !== undefined)
+    writeFileSync(join(dir, "egress-status.raw"), opts.egressStatusRaw);
   const reset = join(dir, "reset.sh");
   // The real reset prints its boot class (TIF-98 cold-boot check); a cold boot here.
   stub(
@@ -1323,4 +1368,529 @@ describe("build-trial-base.sh: #760 follow-ups (pins, test flag, spacing, base64
       expect(r.stderr).toContain("HCU MCP probe failed on all 3 attempts");
       noSnapshot(r.calls);
     });
+});
+
+describe("build-trial-base.sh: #772 F3, the status record at snapshot time", () => {
+  const s15 = () => readFileSync(join(dir, "evidence", "15-egress-status-at-snapshot.log"), "utf8");
+  const noSnapshot = (calls: string[]) =>
+    expect(calls.filter((c) => c.startsWith("vm.sh snapshot "))).toEqual([]);
+  const ALLOW_MSG =
+    "the recorded UTM network config is not the port-forward allowlist at snapshot time";
+  const LIVE_MSG = "the live line does not show a stopped VM at snapshot time";
+
+  it("a stopped VM is recorded as 'stopped (expected)', the config line is the allowlist, and the snapshot is taken", {
+    timeout: SLOW,
+  }, async () => {
+    const r = await run(install());
+    expect(r.status).toBe(0);
+    expect(s15()).toBe(
+      [
+        "utm isolate-from-host: true",
+        `utm network config: ${ALLOWLIST_UTM}`,
+        "running guest network: stopped (expected)",
+        "",
+      ].join("\n"),
+    );
+    expect(s15()).not.toContain("FAIL");
+    // The record is read after the clean shutdown and before the snapshot.
+    expect(at(r.calls, "egress status")).toBeGreaterThan(at(r.calls, "shutdown.exe"));
+    expect(at(r.calls, "vm.sh snapshot trial-base-v2")).toBeGreaterThan(
+      at(r.calls, "egress status"),
+    );
+  });
+
+  for (const [name, egressConfig] of [
+    [
+      "a second port forward",
+      "nics=1;mode=emulated;isolate=true;pfs=2;pf=TCP|127.0.0.1|2222||22;pf=TCP|0.0.0.0|8080||80",
+    ],
+    [
+      "the SSH forward on every host address",
+      "nics=1;mode=emulated;isolate=true;pfs=1;pf=TCP|0.0.0.0|2222||22",
+    ],
+    [
+      "isolate=false in the config line",
+      "nics=1;mode=emulated;isolate=false;pfs=1;pf=TCP|127.0.0.1|2222||22",
+    ],
+    [
+      "a second NIC",
+      `nics=2;mode=emulated;isolate=true;pfs=1;pf=TCP|127.0.0.1|2222||22;mode=shared`,
+    ],
+    ["the allowlist with trailing text", `${ALLOWLIST_UTM};pf=UDP|127.0.0.1|53||53`],
+    ["an unreadable config", "unreadable"],
+    ["no config line at all", null],
+    ["the allowlist line plus a second config line", [ALLOWLIST_UTM, "nics=0"]],
+  ] as const)
+    it(`refuses the snapshot on an allowlist mismatch: ${name}`, { timeout: SLOW }, async () => {
+      const r = await run(install({ egressConfig: egressConfig as string | string[] | null }));
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(ALLOW_MSG);
+      noSnapshot(r.calls);
+    });
+
+  it("refuses the snapshot on an allowlist mismatch with HCU too (the trial-base-v4 path)", {
+    timeout: SLOW,
+  }, async () => {
+    const r = await run({
+      ...install({ hcu: {}, egressConfig: `${ALLOWLIST_UTM.replace("2222", "2223")}` }),
+      MYCO_TRIAL_BASE_NAME: "trial-base-v4",
+      MYCO_TRIAL_BASE_HCU_DIR: hcuDir(),
+      ...testFlag(),
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(ALLOW_MSG);
+    noSnapshot(r.calls);
+  });
+
+  for (const [name, live] of [
+    [
+      "one guest still running",
+      "running guest network: FAIL: expected exactly one running guest, found 1",
+    ],
+    [
+      "a live netdev answering",
+      "running guest network: ok: user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22",
+    ],
+    [
+      "another live failure",
+      "running guest network: FAIL: hostfwd is not exactly tcp:127.0.0.1:2222-:22",
+    ],
+  ] as const)
+    it(`any live line but the stopped one is recorded verbatim and refuses the snapshot: ${name}`, {
+      timeout: SLOW,
+    }, async () => {
+      const r = await run(install({ egressLiveStopped: live }));
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(LIVE_MSG);
+      expect(s15()).toContain(live);
+      expect(s15()).not.toContain("stopped (expected)");
+      noSnapshot(r.calls);
+    });
+
+  it("the found-0 live line is 'stopped (expected)' only while vm.sh reports stopped", {
+    timeout: SLOW,
+  }, async () => {
+    const r = await run(install({ vmStatus: "started", vmStartsAtStatus: true }));
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(LIVE_MSG);
+    expect(s15()).toContain(STOPPED_LIVE);
+    expect(s15()).not.toContain("stopped (expected)");
+    noSnapshot(r.calls);
+  });
+
+  for (const vm of ["started", "paused", "", "Stopped"])
+    it(`the found-0 line is not 'stopped (expected)' while vm.sh status says ${JSON.stringify(vm)}`, {
+      timeout: SLOW,
+    }, async () => {
+      const r = await run(install({ vmStatusAfterEgressStatus: vm }));
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(LIVE_MSG);
+      expect(s15()).toContain(STOPPED_LIVE);
+      expect(s15()).not.toContain("stopped (expected)");
+      noSnapshot(r.calls);
+    });
+
+  // #791: the record as exact bytes. ISO, CFG and STOPPED_LIVE are each guest-egress.sh's own line.
+  const ISO = "utm isolate-from-host: true";
+  const CFG = `utm network config: ${ALLOWLIST_UTM}`;
+  const ISO_MSG = "egress flag not true at snapshot time";
+  const bytes = (...lines: string[]) => `${lines.join("\n")}\n`;
+
+  it("the exact record (as bytes) is accepted and snapshots", { timeout: SLOW }, async () => {
+    const r = await run(install({ egressStatusRaw: bytes(ISO, CFG, STOPPED_LIVE) }));
+    expect(r.status).toBe(0);
+    expect(s15()).toBe(bytes(ISO, CFG, "running guest network: stopped (expected)"));
+    expect(at(r.calls, "vm.sh snapshot trial-base-v2")).toBeGreaterThan(-1);
+  });
+
+  for (const [name, raw, msg] of [
+    ["lowercase tcp in the config", bytes(ISO, CFG.replace("TCP", "tcp"), STOPPED_LIVE), ALLOW_MSG],
+    ["CRLF on the config line", `${ISO}\n${CFG}\r\n${STOPPED_LIVE}\n`, ALLOW_MSG],
+    ["a trailing space on the config line", bytes(ISO, `${CFG} `, STOPPED_LIVE), ALLOW_MSG],
+    ["a trailing tab on the config line", bytes(ISO, `${CFG}\t`, STOPPED_LIVE), ALLOW_MSG],
+    ["CR on the live line", `${ISO}\n${CFG}\n${STOPPED_LIVE}\r\n`, LIVE_MSG],
+    ["a trailing space on the live line", bytes(ISO, CFG, `${STOPPED_LIVE} `), LIVE_MSG],
+    ["CRLF on every line", `${ISO}\r\n${CFG}\r\n${STOPPED_LIVE}\r\n`, ISO_MSG],
+    ["a trailing space on the isolate line", bytes(`${ISO} `, CFG, STOPPED_LIVE), ISO_MSG],
+    ["the found-0 line twice", bytes(ISO, CFG, STOPPED_LIVE, STOPPED_LIVE), LIVE_MSG],
+    [
+      "the found-0 line and an ok live line",
+      bytes(
+        ISO,
+        CFG,
+        STOPPED_LIVE,
+        "running guest network: ok: user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22",
+      ),
+      LIVE_MSG,
+    ],
+    ["found 00", bytes(ISO, CFG, `${STOPPED_LIVE}0`), LIVE_MSG],
+    [
+      "the source printing 'stopped (expected)' itself (vm.sh stopped)",
+      bytes(ISO, CFG, "running guest network: stopped (expected)"),
+      LIVE_MSG,
+    ],
+    [
+      "isolate true and isolate false both",
+      bytes(ISO, "utm isolate-from-host: false", CFG, STOPPED_LIVE),
+      ISO_MSG,
+    ],
+  ] as const)
+    it(`refuses the snapshot on an inexact record: ${name}`, { timeout: SLOW }, async () => {
+      const r = await run(install({ egressStatusRaw: raw }));
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(msg);
+      noSnapshot(r.calls);
+    });
+
+  it("a source printing 'stopped (expected)' itself is refused while vm.sh says started (#791 N1)", {
+    timeout: SLOW,
+  }, async () => {
+    const r = await run(
+      install({
+        egressStatusRaw: bytes(ISO, CFG, "running guest network: stopped (expected)"),
+        vmStatusAfterEgressStatus: "started",
+      }),
+    );
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(LIVE_MSG);
+    noSnapshot(r.calls);
+  });
+
+  it("the allowlist and the stopped live line are guest-egress.sh's own", () => {
+    const build = readFileSync(BUILD, "utf8");
+    const egress = readFileSync(join(ROOT, "scripts", "guest-egress.sh"), "utf8");
+    const check = readFileSync(join(ROOT, "scripts", "guest_egress_check.py"), "utf8");
+    const expected = /^EXPECTED_UTM='([^']*)'$/m.exec(egress)?.[1];
+    const allow = /^ALLOWLIST_UTM_CONFIG='([^']*)'$/m.exec(build)?.[1];
+    expect(expected).toBe(ALLOWLIST_UTM);
+    expect(allow).toBe(expected);
+    expect(/^STOPPED_LIVE_LINE='([^']*)'$/m.exec(build)?.[1]).toBe(STOPPED_LIVE);
+    expect(egress).toContain('echo "running guest network: $live"');
+    expect(check).toContain('f"expected exactly one running guest, found {len(guests)}"');
+  });
+});
+
+describe("build-trial-base.sh: #772 F4, timestamped warm-up attempts", () => {
+  const ATTEMPT =
+    /^step 5b: HCU MCP probe attempt (\d) of 3: (?:started_utc=(\S+)|(ok|failed) ended_utc=(\S+)(?: \(see 14c-hcu-mcp-probe-attempt-\d\.json\))?)$/;
+  const UTC = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/;
+  const env = (
+    hcu: NonNullable<Opts["hcu"]>,
+    extra: Record<string, string> = {},
+    more: Opts = {},
+  ) => ({
+    ...install({ ...more, hcu }),
+    MYCO_TRIAL_BASE_NAME: "trial-base-v4",
+    MYCO_TRIAL_BASE_HCU_DIR: hcuDir(),
+    ...testFlag(),
+    ...extra,
+  });
+  /** The attempt lines of boot-classes.log, parsed: [attempt, "start" | result, epoch ms]. */
+  const attempts = () =>
+    readFileSync(join(dir, "evidence", "boot-classes.log"), "utf8")
+      .split("\n")
+      .filter((l) => l.startsWith("step 5b: HCU MCP probe attempt "))
+      .map((l) => {
+        const m = ATTEMPT.exec(l);
+        expect(m, l).not.toBeNull();
+        const ts = (m?.[2] ?? m?.[4]) as string;
+        expect(ts, l).toMatch(UTC);
+        return [Number(m?.[1]), m?.[3] ?? "start", Date.parse(ts)] as const;
+      });
+
+  it("every attempt has a UTC start and a UTC end with its result, in order", {
+    timeout: SLOW,
+  }, async () => {
+    const r = await run(env({ shots: "ffo" }));
+    expect(r.status).toBe(0);
+    const a = attempts();
+    expect(a.map(([n, what]) => `${n} ${what}`)).toEqual([
+      "1 start",
+      "1 failed",
+      "2 start",
+      "2 failed",
+      "3 start",
+      "3 ok",
+    ]);
+    for (let i = 1; i < a.length; i++) expect(a[i]?.[2]).toBeGreaterThanOrEqual(a[i - 1]?.[2] ?? 0);
+  });
+
+  it("three failed attempts are all timestamped too (no snapshot)", { timeout: SLOW }, async () => {
+    const r = await run(env({ shots: "fff" }));
+    expect(r.status).toBe(1);
+    expect(attempts().map(([n, what]) => `${n} ${what}`)).toEqual([
+      "1 start",
+      "1 failed",
+      "2 start",
+      "2 failed",
+      "3 start",
+      "3 failed",
+    ]);
+  });
+
+  it("the spacing is readable from the record: the next start is at least the spacing after the last end (real sleep)", {
+    timeout: SLOW,
+  }, async () => {
+    const r = await run(env({ shots: "fo" }, { MYCO_TEST_HCU_RETRY_S: "2" }));
+    expect(r.status).toBe(0);
+    const a = attempts();
+    const end1 = a.find(([n, what]) => n === 1 && what === "failed")?.[2] ?? Number.NaN;
+    const start2 = a.find(([n, what]) => n === 2 && what === "start")?.[2] ?? Number.NaN;
+    // Whole seconds: floor(b) - floor(a) >= floor(b - a), so 2 s of real sleep shows as >= 2 s.
+    expect(start2 - end1).toBeGreaterThanOrEqual(2000);
+  });
+
+  it("each start is written before its session and each end after it (a 1.2 s session shows as >= 1 s)", {
+    timeout: SLOW,
+  }, async () => {
+    const r = await run(env({ shots: "fo" }, {}, { sshMarks: true, sshDelayS: "1.2" }));
+    expect(r.status).toBe(0);
+    const order = readFileSync(join(dir, "evidence", "boot-classes.log"), "utf8")
+      .split("\n")
+      .map((l) => {
+        const s = /^ssh session (\d) (begin|end)$/.exec(l);
+        if (s) return `ssh ${s[1]} ${s[2]}`;
+        const m = ATTEMPT.exec(l);
+        return m ? `attempt ${m[1]} ${m[3] ?? "start"}` : null;
+      })
+      .filter(Boolean);
+    expect(order).toEqual([
+      "attempt 1 start",
+      "ssh 1 begin",
+      "ssh 1 end",
+      "attempt 1 failed",
+      "attempt 2 start",
+      "ssh 2 begin",
+      "ssh 2 end",
+      "attempt 2 ok",
+    ]);
+    // The end stamp is its own read after the session, not the start's: floor(b) - floor(a) >=
+    // floor(b - a) = 1 s for a session of 1.2 s.
+    const a = attempts();
+    for (const n of [1, 2]) {
+      const start = a.find(([k, what]) => k === n && what === "start")?.[2] ?? Number.NaN;
+      const end = a.find(([k, what]) => k === n && what !== "start")?.[2] ?? Number.NaN;
+      expect(end - start, `attempt ${n}`).toBeGreaterThanOrEqual(1000);
+    }
+  });
+
+  it("the stamps are UTC whatever the host's time zone (TZ=Asia/Kolkata, +05:30)", {
+    timeout: SLOW,
+  }, async () => {
+    const before = Math.floor(Date.now() / 1000) * 1000;
+    const r = await run(env({ shots: "fo" }, { TZ: "Asia/Kolkata" }));
+    const after = Date.now();
+    expect(r.status).toBe(0);
+    const a = attempts();
+    expect(a).toHaveLength(4);
+    for (const [n, what, ts] of a) {
+      expect(ts, `attempt ${n} ${what}`).toBeGreaterThanOrEqual(before);
+      expect(ts, `attempt ${n} ${what}`).toBeLessThanOrEqual(after);
+    }
+  });
+});
+
+describe("scripts/trial-base/clock-capture.sh: #772 F4, the read-only clock capture", () => {
+  const CAPTURE = join(ROOT, "scripts", "trial-base", "clock-capture.sh");
+  const READ_ONLY_GUEST = [
+    "Get-Date -Format o",
+    "(Get-Date).ToUniversalTime().ToString('o')",
+    "w32tm /query /status",
+  ];
+  /** Anything that sets time, touches a service or writes a file. */
+  const WRITES_OR_SETS =
+    /\bSet-|\bw32tm\b(?!\s+\/query\b)|\/(resync|config|register|unregister|update)\b|\b(Start|Stop|Restart|Suspend|Resume)-Service\b|\bnet(\.exe)?\s+(start|stop)\b|\bsc(\.exe)?\s|\btzutil\b|\b(New|Remove|Copy|Move|Rename|Clear)-|Out-File|Add-Content|Tee-Object|>|\|/i;
+
+  /**
+   * Runs the capture with a fake vssh. `failOn`: guest commands whose read fails (no output,
+   * exit 255). `onlyStubs`: PATH holds only recording stubs for date, tr and grep, so any other
+   * host command the capture ran would fail with "command not found" on stderr.
+   */
+  function capture(o: { failOn?: string[]; onlyStubs?: boolean } = {}) {
+    const vm = join(dir, "vm");
+    const bin = join(dir, "bin");
+    const cwd = join(dir, "cwd");
+    for (const d of [vm, bin, cwd]) mkdirSync(d);
+    const guestCalls = join(dir, "guest-calls");
+    const hostCalls = join(dir, "host-calls");
+    const toolCalls = join(dir, "tool-calls");
+    const answer = (cmd: string, ok: string) => (o.failOn?.includes(cmd) ? "exit 255" : ok);
+    stub(
+      join(vm, "vssh"),
+      `[ "$#" = 1 ] || { echo "vssh: want exactly one argument, got $#" >&2; exit 2; }
+printf '%s\\n' "$1" >> "${guestCalls}"
+case "$1" in
+  "Get-Date -Format o") ${answer("Get-Date -Format o", 'echo "2026-11-27T15:36:43.2153723-05:00"')} ;;
+  "(Get-Date).ToUniversalTime().ToString('o')") ${answer("(Get-Date).ToUniversalTime().ToString('o')", 'echo "2026-11-27T20:36:43.4453463Z"')} ;;
+  "w32tm /query /status") ${answer("w32tm /query /status", 'echo "The following error occurred: The service has not been started. (0x80070426)"; exit 1')} ;;
+  *) echo "unexpected" ;;
+esac`,
+    );
+    stub(
+      join(bin, "date"),
+      `printf '%s\\n' "$*" >> "${hostCalls}"\nPATH=/usr/bin:/bin exec date "$@"`,
+    );
+    if (o.onlyStubs)
+      for (const tool of ["tr", "grep"])
+        stub(
+          join(bin, tool),
+          `printf '%s\\n' "${tool} $*" >> "${toolCalls}"\nPATH=/usr/bin:/bin exec ${tool} "$@"`,
+        );
+    const r = spawnSync("/bin/bash", [CAPTURE, "start (step 2)"], {
+      cwd,
+      encoding: "utf8",
+      env: { PATH: o.onlyStubs ? bin : `${bin}:/usr/bin:/bin`, HOME: dir, MYCO_VM_SCRIPTS: vm },
+    });
+    const lines = (f: string) => (existsSync(f) ? readFileSync(f, "utf8").trim().split("\n") : []);
+    return { r, guest: lines(guestCalls), host: lines(hostCalls), tools: lines(toolCalls), cwd };
+  }
+
+  it("the matcher flags commands that set time, touch a service or write", () => {
+    for (const bad of [
+      "Set-Date -Date '2026-11-27'",
+      "w32tm /resync",
+      "w32tm /config /syncfromflags:manual /update",
+      "w32tm /register",
+      "net start w32time",
+      "Start-Service w32time",
+      "sc.exe config w32time start= auto",
+      "tzutil /s UTC",
+      "Get-Date > C:\\x.txt",
+      "Get-Date | Out-File C:\\x.txt",
+      "New-Item C:\\x",
+    ])
+      expect(bad, bad).toMatch(WRITES_OR_SETS);
+    for (const ok of READ_ONLY_GUEST) expect(ok).not.toMatch(WRITES_OR_SETS);
+  });
+
+  it("runs exactly the three read-only guest reads and host `date -u` reads, nothing that sets or writes", () => {
+    const { r, guest, host, cwd } = capture();
+    expect(r.status).toBe(0);
+    expect(guest).toEqual(READ_ONLY_GUEST);
+    for (const c of guest) expect(c).not.toMatch(WRITES_OR_SETS);
+    expect(host.length).toBeGreaterThan(0);
+    for (const h of host) expect(h).toBe("-u +%Y-%m-%dT%H:%M:%SZ");
+    // No file written on the host either: the capture's only output is stdout.
+    expect(spawnSync("ls", ["-A", cwd], { encoding: "utf8" }).stdout).toBe("");
+  });
+
+  it("echoes every command it runs into the log, verbatim, before its output: the host command once, first; each guest command just before its own", () => {
+    const { r, guest } = capture();
+    const out = r.stdout.split("\n");
+    const echoed = out
+      .filter((l) => l.startsWith("guest command (vssh): "))
+      .map((l) => l.slice("guest command (vssh): ".length));
+    expect(echoed).toEqual(guest);
+    expect(out[0]).toBe("host command: date -u +%Y-%m-%dT%H:%M:%SZ");
+    expect(out.filter((l) => l.startsWith("host command: "))).toHaveLength(1);
+    expect(out[1]).toMatch(/^== start \(step 2\), host \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+    expect(out.filter(Boolean).at(-1)).toMatch(/^== host after \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+    const i = out.indexOf("guest command (vssh): w32tm /query /status");
+    expect(out[i + 1]).toContain("0x80070426");
+    expect(out.indexOf("guest command (vssh): Get-Date -Format o") + 1).toBe(
+      out.indexOf("2026-11-27T15:36:43.2153723-05:00"),
+    );
+  });
+
+  for (const failed of [
+    ["Get-Date -Format o"],
+    ["(Get-Date).ToUniversalTime().ToString('o')"],
+    READ_ONLY_GUEST,
+  ])
+    it(`exits 1 when a Get-Date read fails, after printing every line (${failed.join(", ")}) (#791 N3)`, () => {
+      const { r, guest } = capture({ failOn: failed });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("clock-capture: FAIL: a guest clock read failed");
+      expect(guest).toEqual(READ_ONLY_GUEST);
+      expect(r.stdout.trim().split("\n").at(-1)).toMatch(/^== host after /);
+    });
+
+  it("a failed w32tm query alone is expected: exit 0 and nothing on stderr", () => {
+    const { r } = capture();
+    expect(r.status).toBe(0);
+    expect(r.stderr).toBe("");
+  });
+
+  it("with only recording stubs on PATH it runs date -u, tr and grep and no other host command", () => {
+    const { r, host, tools } = capture({ onlyStubs: true });
+    expect(r.stderr).toBe(""); // any other command would print "command not found"
+    expect(r.status).toBe(0);
+    expect(host).toEqual(["-u +%Y-%m-%dT%H:%M:%SZ", "-u +%Y-%m-%dT%H:%M:%SZ"]);
+    // A pipeline's members start together, so tr and grep log in either order: compare sorted.
+    expect([...tools].sort()).toEqual(
+      READ_ONLY_GUEST.flatMap(() => [
+        "grep -v -e post-quantum -e openssh.com/pq.html",
+        "tr -d \\r",
+      ]).sort(),
+    );
+  });
+
+  it("its executable lines are exactly these (reads, echoes and the exit status only)", () => {
+    const code = readFileSync(CAPTURE, "utf8")
+      .split("\n")
+      .filter((l) => l.trim() !== "" && !l.trim().startsWith("#"));
+    // Bash's "${" is written "$<" below (the linter reads "${" in a string as a template slip).
+    const OPEN = ["$", "{"].join("");
+    const expected = [
+      "set -uo pipefail",
+      "LABEL=$<1:?usage: clock-capture.sh <label>}",
+      "VM=$<MYCO_VM_SCRIPTS:-$HOME/VMs/myco-win11/scripts}",
+      'VSSH="$VM/vssh"',
+      "HOST_DATE=(date -u +%Y-%m-%dT%H:%M:%SZ)",
+      "GUEST_COMMANDS=(",
+      "  'Get-Date -Format o'",
+      `  "(Get-Date).ToUniversalTime().ToString('o')"`,
+      "  'w32tm /query /status'",
+      ")",
+      "EXPECTED_TO_FAIL='w32tm /query /status'",
+      'echo "host command: $<HOST_DATE[*]}"',
+      'echo "== $LABEL, host $("$<HOST_DATE[@]}")"',
+      "failed=0",
+      'for c in "$<GUEST_COMMANDS[@]}"; do',
+      '  echo "guest command (vssh): $c"',
+      `  "$VSSH" "$c" 2>&1 | tr -d '\\r' | grep -v -e 'post-quantum' -e 'openssh.com/pq.html'`,
+      "  rc=$<PIPESTATUS[0]}",
+      '  if [ "$rc" != 0 ] && [ "$c" != "$EXPECTED_TO_FAIL" ]; then',
+      "    failed=1",
+      "  fi",
+      "done",
+      'echo "== host after $("$<HOST_DATE[@]}")"',
+      'if [ "$failed" != 0 ]; then',
+      '  echo "clock-capture: FAIL: a guest clock read failed (see above)" >&2',
+      "  exit 1",
+      "fi",
+    ].map((l) => l.replaceAll("$<", OPEN));
+    expect(code).toEqual(expected);
+  });
+});
+
+describe("tif-734 evidence README: #772 F5, b70cd4ff is a commit, 915fbba8's tree is 1461b803", () => {
+  const readme = () =>
+    readFileSync(
+      join(
+        ROOT,
+        "docs",
+        "research",
+        "experiments",
+        "tif-734-hcu-trial-base-2026-11-27",
+        "README.md",
+      ),
+      "utf8",
+    );
+
+  it("never calls b70cd4ff a tree, and names it a commit (#746's round-2 head)", () => {
+    const text = readme();
+    expect(text).not.toMatch(/\btree\s+`?b70cd4ff/i);
+    // Every mention of the hash is either "commit `b70cd4ff`" or the sentence quoting
+    // progress.log's label and correcting it.
+    const mentions = text.match(/.{0,12}`b70cd4ff[^`]*`/g) ?? [];
+    expect(mentions.length).toBeGreaterThan(0);
+    for (const m of mentions) expect(m, m).toMatch(/commit `b70cd4ff`|labels `b70cd4ff…`/);
+    expect(text).toContain("commit `b70cd4ff`, #746's round-2 head");
+    expect(text).toContain("it is that commit, not a tree (#772 F5)");
+  });
+
+  it("gives 915fbba8's tree as 1461b803", () => {
+    expect(readme()).toContain("commit `915fbba8`, whose tree is `1461b803`");
+  });
 });
