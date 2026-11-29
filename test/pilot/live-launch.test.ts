@@ -76,6 +76,7 @@ import {
   FAULT_WORDING,
   FOLDED_CLAIM_LINES,
   FOLDED_USAGE_PHRASES,
+  fakeActuatorState,
   NBSP,
   NON_CLAIM_LINES,
   PUBLISHED,
@@ -232,6 +233,8 @@ function fakeClaude(
     calls.push(call);
     const n = calls.length;
     if (command !== "claude") throw new Error(`unexpected command ${command}`);
+    // The actuator the real `claude` would start writes its state record (#742 round 2, B1).
+    fakeActuatorState(args);
     during?.(call, n);
     const child = new EventEmitter() as ChildProcess & EventEmitter;
     const out = new PassThrough();

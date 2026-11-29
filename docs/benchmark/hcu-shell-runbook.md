@@ -243,10 +243,15 @@ approves them by naming the plan hash.
   `docs/research/m2-hcu-shell-arm.md`.
 - The desktop loop policy is NOT a difference (#742): this loop and the gate arm's `myco-hcu`
   actuator share `HCU_LOOP_POLICY` (`src/baseline/hcu-shell/loop-policy.ts`). A
-  `routing-refused` action spends its step and ends the trial; an invalid action spends
-  nothing and ends the trial; one screenshot per step, none after the 30th step or the end.
-  `test/pilot/hcu-loop-policy-parity.test.ts` fails if either arm drifts. The tool set above is the
-  only difference in what the agent can do.
+  `routing-refused` action spends its step and ends the trial; an invalid action (a tool name
+  outside the vocabulary included) spends nothing and ends the trial; one screenshot per
+  step, none after the 30th step or the end. At the budget boundary this loop gives no turn
+  after the 30th step and refutes the trial (`step-budget`); the gate arm's harness records no
+  claim once its actuator sent all 30 actions (#742 round 2). This arm's rows are unchanged.
+  `test/pilot/hcu-loop-policy-parity.test.ts` fails if either arm drifts. Outside the loop
+  policy, two differences are recorded in `PLANNER_DIFFERENCES`: a tool call the gate arm's
+  CLI rejects itself never reaches its actuator, and the gate arm's agent sees outcome codes
+  and `stepsLeft` and keeps its conversation.
 
 **Other remaining differences, and why they remain:**
 

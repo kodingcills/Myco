@@ -107,17 +107,17 @@ describe("pilot config (track E)", () => {
     ]);
   });
 
-  it("#742: the re-pinned plan hashes (R1 and A/B stage 0) are the ones the runbook states", () => {
+  it("#742 round 2: the re-pinned plan hashes (R1 and A/B stage 0) are the ones the runbook states", () => {
     const r1 = configSha256(config());
     const ab0 = abPlanSha256(loadPrereg(ROOT), 0, PUBLISHED);
-    expect(r1).toBe("06ead7e5d50c1c32e1719a4cec10211dc9579254809fe8b7310e2f4d9f0e14b6");
-    expect(ab0).toBe("74d7a478266f2bbc64bdc260c847fb98e9aa1d4ab5e85e14de3eb900feb70d53");
+    expect(r1).toBe("edd23bc7f978ecc9f750bb1945c2183e13fd71d7b117b55e494ccddbf8c1cf52");
+    expect(ab0).toBe("ed1e5c88350e7e529f7ebaa87a83d734ba6ec9202e4f0d46ef67b40ffbb6d18d");
     const runbook = readFileSync(join(ROOT, "docs/benchmark/pilot-runbook.md"), "utf8");
     expect(runbook).toContain(`configSha256 ${r1}`);
     expect(runbook).toContain(`planSha256 is now ${ab0}`);
   });
 
-  it("#742: the runbook states the aligned loop policy, and the tool set as the only remaining difference", () => {
+  it("#742: the runbook states the aligned loop policy, the budget boundary, and every recorded difference", () => {
     const runbook = readFileSync(join(ROOT, "docs/benchmark/pilot-runbook.md"), "utf8");
     // The old "recorded asymmetries" section is gone: nothing says the agent may go on or retry.
     expect(runbook).not.toContain("**Recorded loop-policy asymmetries with `hcu+shell`");
@@ -135,9 +135,19 @@ describe("pilot config (track E)", () => {
       "`TRIAL_ENDED`",
       "`actuatorLoopPolicy`",
       "test/pilot/hcu-loop-policy-parity.test.ts",
-      "**The only remaining difference is the tool set itself:**",
+      "**What remains different is the tool set itself:**",
+      // #742 round 2, B2 and B1.
+      "A tool name outside the\n       four, or none, is the same (`UNKNOWN_TOOL`",
+      "**Budget boundary (#742 round 2, B1).**",
+      "the harness records **no claim** for a trial whose actuator sent all 30 actions",
+      "`<trial dir>/actuator-state.json`",
+      // The differences outside the actuator are recorded, not hidden.
+      "a tool call the Claude Code CLI itself rejects",
+      "outcome code and `stepsLeft`",
     ])
       expect(section, item).toContain(item);
+    // The old claim that nothing else differs is gone.
+    expect(section).not.toContain("The only remaining difference");
     expect(runbook).toMatch(/Mid-trial HCU loss[\s\S]{0,200}#743/);
   });
 

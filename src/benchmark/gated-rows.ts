@@ -68,6 +68,13 @@ export interface GatedTrialRecord {
       };
   /** The agent's final claim, read from its transcript by the harness. */
   readonly agentClaim: BenchmarkArmRow["claim"];
+  /**
+   * #742 round 2, B1: the agent's actuator sent every action of the shared step budget. The
+   * `hcu+shell` loop gives its planner no turn after that and refutes the trial, so no answer
+   * counts here either: the caller passes `agentClaim: "no-claim"` (a contradicting claim is
+   * refused) and the row's cause says why.
+   */
+  readonly stepBudgetSpent?: boolean;
   /** The exact instruction text the agent was given (must hash to the task's). */
   readonly instruction: string;
   /** The persisted document captured after stop (the bytes the grader will read), or null. */
@@ -82,6 +89,10 @@ export interface GatedTrialRecord {
 }
 
 const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
+
+/** The cause of a row whose actuator spent the whole step budget (#742 round 2, B1). */
+export const STEP_BUDGET_CAUSE =
+  "step budget spent: no answer counts after the last action (the hcu+shell step-budget rule, #742)";
 
 /** Gate reason codes that mean the harness, not the agent or the oracle, could not deliver. */
 const HARNESS_CODES: ReadonlySet<ReasonCode> = new Set<ReasonCode>([
@@ -174,6 +185,10 @@ export function gatedArmRow(
   published: readonly BenchmarkTask[],
 ): BenchmarkArmRow {
   const task = publishedTask(rec, published);
+  if (rec.stepBudgetSpent === true && rec.agentClaim !== "no-claim")
+    throw new Error(
+      `${rec.trialKey}: the step budget was spent, so no answer counts, but the record carries claim ${rec.agentClaim}`,
+    );
   const base = {
     schema: "myco.benchmark.arm-row/1" as const,
     taskSetVersion: task.taskSetVersion,
@@ -246,6 +261,7 @@ function rowFor(
       cause = { kind: "agent", detail: "gate refuted the agent's done" };
     else if (rec.agentClaim === "not-done")
       cause = { kind: "agent", detail: "agent reported not done" };
+    else if (rec.stepBudgetSpent === true) cause = { kind: "agent", detail: STEP_BUDGET_CAUSE };
     else cause = { kind: "agent", detail: "agent made no claim" };
   }
   const corrections = rec.outcome.corrections ?? "off";

@@ -2,15 +2,53 @@
  * Shared fixtures for the pilot tests: the published fc-v1 task set, the reviewed config,
  * a private temp run directory and a dry run on a virtual clock. No model, no `claude`, no VM.
  */
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DEFAULT_PACING, type PacingConfig, pilotConfig } from "../../src/pilot/config.ts";
 import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../../src/pilot/dry-run.ts";
+import {
+  ACTION_BUDGET,
+  ACTUATOR_SERVER_NAME,
+  ACTUATOR_STATE_SCHEMA,
+  type ActuatorState,
+} from "../../src/pilot/hcu-actuator.ts";
 import { publishedTasks } from "../../src/pilot/reviewed.ts";
 import { type PilotDriver, runPilot } from "../../src/pilot/runner.ts";
 
 export const ROOT = resolve(import.meta.dirname, "..", "..");
+
+/**
+ * What a fake `claude` does for the `myco-hcu` actuator it would start (#742 round 2, B1):
+ * read the MCP config the transport wrote (named by `--mcp-config` in the argv), find the
+ * actuator's `--state-file`, and write a state record there, as the real actuator does.
+ */
+export function fakeActuatorState(
+  argv: readonly string[],
+  over: Partial<ActuatorState> | string = {},
+): string {
+  const configPath = argv[argv.indexOf("--mcp-config") + 1] ?? "";
+  const servers = JSON.parse(readFileSync(configPath, "utf8")).mcpServers as Record<
+    string,
+    { args: string[] }
+  >;
+  const args = servers[ACTUATOR_SERVER_NAME]?.args ?? [];
+  const path = args[args.indexOf("--state-file") + 1] ?? "";
+  const body =
+    typeof over === "string"
+      ? over
+      : JSON.stringify({
+          schema: ACTUATOR_STATE_SCHEMA,
+          budget: ACTION_BUDGET,
+          spent: 3,
+          screenshots: 4,
+          ended: false,
+          endCode: null,
+          ...over,
+        });
+  writeFileSync(path, body);
+  return path;
+}
 export const PUBLISHED = publishedTasks(ROOT);
 export const SOURCES = ["src/gate/families.ts", "src/gate/calc-document.ts"].map((p) =>
   join(ROOT, p),

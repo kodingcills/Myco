@@ -62,6 +62,7 @@ import { AB_EXPERIMENT, loadPrereg, realRunRefusals } from "./ab-prereg.ts";
 import { ApiKeyPathFault, HarnessFault } from "./claude-cli.ts";
 import { backoffS, configSha256, correctionPolicy, type PilotConfig } from "./config.ts";
 import { estimateCost, type TokenUsage } from "./cost.ts";
+import { type ActuatorState, budgetExhausted, claimUnderLoopPolicy } from "./hcu-actuator.ts";
 import { trialLaunchPlan } from "./launch.ts";
 import {
   AttemptLedger,
@@ -121,6 +122,23 @@ export interface AgentReport {
    * not measure it (the pilot). The corrections A/B records it for every decided trial.
    */
   readonly resetBootClass?: "cold" | "fast";
+  /**
+   * The `myco-hcu` actuator's harness-facing state after the agent stopped (#742 round 2, B1;
+   * `src/pilot/hcu-actuator.ts`). The live transport always supplies it (and fails closed
+   * without it); a simulated transport may not. When it shows the whole step budget spent, the
+   * row records no claim (`claimUnderLoopPolicy`), as the `hcu+shell` loop does.
+   */
+  readonly actuator?: ActuatorState;
+}
+
+/** The claim a row records, and whether the step budget voided it (#742 round 2, B1). */
+export function rowClaim(rep: AgentReport): {
+  agentClaim: AgentReport["claim"];
+  stepBudgetSpent?: true;
+} {
+  if (rep.actuator === undefined || !budgetExhausted(rep.actuator))
+    return { agentClaim: rep.claim };
+  return { agentClaim: claimUnderLoopPolicy(rep.claim, rep.actuator), stepBudgetSpent: true };
 }
 
 /**
@@ -556,7 +574,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
               {
                 ...common,
                 outcome: { status: "unregistrable", reason: reg.reason },
-                agentClaim: rep.claim,
+                ...rowClaim(rep),
                 persisted: persistedOf(),
                 cost: {
                   modelUsd: cost.estimatedModelUsd,
@@ -595,7 +613,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
               {
                 ...common,
                 outcome,
-                agentClaim: rep.claim,
+                ...rowClaim(rep),
                 persisted: persistedOf(),
                 cost: {
                   modelUsd: cost.estimatedModelUsd,

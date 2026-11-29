@@ -32,10 +32,13 @@
  *    text vocabulary only as a fallback; an error the classifier cannot name is
  *    `HarnessFault("error-result")` (re-run in place), never an agent outcome. A failure to
  *    start is `spawn-failed`; unparseable output is `transport-error`.
+ *  - reads the `myco-hcu` actuator's state record (#742 round 2, B1; `readActuatorStateFile`)
+ *    into the report, so the runner can apply the shared step-budget rule; no valid record is
+ *    `transport-error`.
  */
 import type { ChildProcess } from "node:child_process";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { type AgentLaunchPlan, mcpConfigJson } from "../integrity/launch.ts";
 import type { CaptureInput } from "../integrity/vault.ts";
 import {
@@ -45,6 +48,7 @@ import {
   interpretResult,
   type SpawnFn,
 } from "./claude-cli.ts";
+import { ACTUATOR_STATE_FILE, type ActuatorState, parseActuatorState } from "./hcu-actuator.ts";
 import type { AgentReport, AttemptContext, PilotDriver, PilotTransport } from "./runner.ts";
 
 // The classifier and the spawn type live in `claude-cli.ts` (dependency-free, TIF-268: the
@@ -99,6 +103,28 @@ export function apiKeyPathRefusal(opts: Pick<ClaudeDriverOptions, "envAllowlist"
   return `refusing the live driver: API-path credential name(s) ${named.join(", ")} in the agent's environment allowlist; the pilot runs on the Claude subscription only`;
 }
 
+/**
+ * The actuator's state after the agent stopped (#742 round 2, B1). The actuator writes it
+ * before it answers anything and before each action is sent, so a clean run always leaves
+ * one. Missing or not a valid record: the harness cannot apply the shared step-budget rule,
+ * so the attempt is a harness fault (re-run in place), never an agent outcome.
+ */
+export function readActuatorStateFile(
+  path: string,
+  usage: AgentReport["usage"] = null,
+): ActuatorState {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    throw new HarnessFault("transport-error", "the actuator left no state record", usage);
+  }
+  const state = parseActuatorState(text);
+  if (state === null)
+    throw new HarnessFault("transport-error", "the actuator's state record is not valid", usage);
+  return state;
+}
+
 export function claudeDriver(opts: ClaudeDriverOptions): PilotDriver {
   const refusal = apiKeyPathRefusal(opts);
   if (refusal !== null) throw new Error(refusal);
@@ -109,8 +135,12 @@ export function claudeDriver(opts: ClaudeDriverOptions): PilotDriver {
       return {
         async runAgent(plan: AgentLaunchPlan) {
           writeFileSync(plan.mcpConfigPath, mcpConfigJson(plan));
+          // #742 round 2, B1: the actuator's state record (the launch audit pins it next to
+          // mcp.json). A stale one is removed first, so only this attempt's actuator can write it.
+          const statePath = join(dirname(plan.mcpConfigPath), ACTUATOR_STATE_FILE);
+          rmSync(statePath, { force: true });
           const env = childEnv(opts.env, opts.envAllowlist);
-          report = await new Promise<AgentReport>((resolve, reject) => {
+          const agent = await new Promise<AgentReport>((resolve, reject) => {
             let child: ChildProcess;
             try {
               child = opts.spawn(opts.command, plan.argv, {
@@ -168,6 +198,7 @@ export function claudeDriver(opts: ClaudeDriverOptions): PilotDriver {
               }
             });
           });
+          report = { ...agent, actuator: readActuatorStateFile(statePath, agent.usage) };
         },
         captureAfterStop() {
           return opts.capture(ctx);

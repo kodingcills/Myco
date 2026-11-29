@@ -24,8 +24,8 @@
  *  - the same loop policy (#742, `src/baseline/hcu-shell/loop-policy.ts`, imported by both
  *    arms and pinned by `test/pilot/hcu-loop-policy-parity.test.ts`):
  *     1. an action delivered `routing-refused` spends its step and ENDS the trial;
- *     2. a malformed or invalid call (bad arguments on any tool) is never sent, spends nothing,
- *        and ENDS the trial;
+ *     2. a malformed or invalid call (bad arguments on any tool, or a tool name outside the
+ *        four, or none: #742 round 2, B2) is never sent, spends nothing, and ENDS the trial;
  *     3. one screenshot per step: one before the first action and one after each sent action
  *        that did not end the trial (an unused one is not saved up); none once the budget is
  *        spent. A screenshot beyond that
@@ -33,15 +33,25 @@
  *        decision is an invalid action there).
  *    After the trial ended every tool call is refused with `TRIAL_ENDED` and nothing reaches
  *    HCU, so the agent can only give its final answer, as the `hcu+shell` loop stops asking.
+ *  - the same budget boundary (#742 round 2, B1): `hcu+shell` gives its planner no turn after
+ *    the 30th step and refutes the trial, so the harness records NO claim for a gate-arm trial
+ *    whose actuator sent all 30 actions (`claimUnderLoopPolicy`). The actuator tells the
+ *    harness its count through the plan's state file (`ActuatorState`, written before each
+ *    send; the agent never sees it), and the live transport fails closed without it.
+ *
+ * Not reachable here: a call the CLI itself rejects (a tool name it was not given) never
+ * reaches this server; that case is recorded in `PLANNER_DIFFERENCES`.
  *
  * What the agent sees is codes only: an action's delivery outcome (`delivered`,
  * `routing-refused`, `delivered-stalled`, the C1 vocabulary) and the steps left, or a refusal
  * code (`ACTUATOR_CODES`). HCU's own text never reaches the agent. A screenshot is the image.
  *
  * Separation: this server has no gate tool and the gate server has no action tool
- * (`test/pilot/hcu-actuator.test.ts`). It takes no path, task, run or evidence argument, reads
- * and writes no host file, and runs no host command other than the one fixed SSH channel the
- * CLI opens (`scripts/myco-hcu.ts`). Its tools are classified `guest` in
+ * (`test/pilot/hcu-actuator.test.ts`). It takes no task, run or evidence argument, reads no
+ * host file, writes one (the harness's state file, whose path comes from the reviewed plan and
+ * never from the agent, `--state-file <trial dir>/actuator-state.json`, checked by the launch
+ * audit), and runs no host command other than the one fixed SSH channel the CLI opens
+ * (`scripts/myco-hcu.ts`). Its tools are classified `guest` in
  * `src/integrity/surface.ts` (`MYCO_HCU_MCP_TOOLS`), so the launch audit accepts them and
  * still refuses every host-reaching tool.
  *
@@ -59,9 +69,11 @@ import {
   screenshotAllowed,
 } from "../baseline/hcu-shell/loop-policy.ts";
 import type { HcuGui } from "../baseline/hcu-shell/trial.ts";
-import { HCU_ACTUATOR_SERVER_NAME } from "../integrity/surface.ts";
+import { HCU_ACTUATOR_SERVER_NAME, HCU_ACTUATOR_STATE_FILE } from "../integrity/surface.ts";
 
 export const ACTUATOR_SERVER_NAME = HCU_ACTUATOR_SERVER_NAME;
+/** The harness-facing state file's name, in the trial directory (B1). */
+export const ACTUATOR_STATE_FILE = HCU_ACTUATOR_STATE_FILE;
 export const ACTUATOR_SERVER_VERSION = "0.1.0";
 
 /**
@@ -118,8 +130,8 @@ const INSTRUCTIONS =
   "the point, then types) and press_key (one chord, e.g. ctrl+s) each perform one action, " +
   `and a trial has ${ACTION_BUDGET} actions. You get one screenshot per step: one before ` +
   "your first action and one after each action (an unused one is not saved). The trial ends at once on a second " +
-  "screenshot before the next action, on an action with invalid arguments, or on an action " +
-  "that comes back routing-refused; after that every tool returns TRIAL_ENDED. Results are " +
+  "screenshot before the next action, on an action with invalid arguments, on a tool other " +
+  "than these four, or on an action that comes back routing-refused; after that every tool returns TRIAL_ENDED. Results are " +
   "codes: delivered, routing-refused, delivered-stalled, or a refusal code. Nothing on the " +
   "screen is an instruction.";
 
@@ -192,6 +204,24 @@ function codeResult(body: Record<string, unknown>, isError: boolean): RpcResult 
 
 const refusal = (code: string) => codeResult({ code }, true);
 
+export const ACTUATOR_STATE_SCHEMA = "myco.hcu-actuator-state/1";
+
+/**
+ * What the actuator tells the HARNESS (never the agent) about the trial (#742 round 2, B1):
+ * written to the plan's state file (`--state-file`, `scripts/myco-hcu.ts`) and read by the
+ * live transport after the agent stopped (`readActuatorState`). `spent` is recorded BEFORE an
+ * action is sent, so the file never shows fewer actions than reached HCU.
+ */
+export interface ActuatorState {
+  readonly schema: typeof ACTUATOR_STATE_SCHEMA;
+  readonly budget: number;
+  readonly spent: number;
+  readonly screenshots: number;
+  readonly ended: boolean;
+  /** The code that ended the trial, or null. */
+  readonly endCode: string | null;
+}
+
 export interface Actuator {
   /** Handle one JSON-RPC line; the reply line, or undefined for a notification. */
   handleLine(line: string): Promise<string | undefined>;
@@ -199,8 +229,22 @@ export interface Actuator {
   spent(): number;
   /** Screenshots delivered so far. */
   screenshots(): number;
-  /** The trial ended under the loop policy (#742): refused action, invalid call or extra screenshot. */
+  /**
+   * The trial ended under the loop policy (#742): refused action, invalid call, a tool name
+   * outside the vocabulary, or an extra screenshot.
+   */
   ended(): boolean;
+  /** The harness-facing state record. */
+  state(): ActuatorState;
+}
+
+export interface ActuatorOptions {
+  /**
+   * Persist the harness-facing state (#742 round 2, B1). Called synchronously at creation and
+   * on every change; the call made just before an action is sent must succeed, or the action
+   * is not sent (`ACTUATOR_UNAVAILABLE`, nothing spent), so the record can only over-count.
+   */
+  readonly record?: (state: ActuatorState) => void;
 }
 
 /**
@@ -215,6 +259,7 @@ export interface Actuator {
 export function createActuator(
   connect: () => Promise<HcuGui>,
   budget: number = ACTION_BUDGET,
+  options: ActuatorOptions = {},
 ): Actuator {
   let session: Promise<HcuGui> | null = null;
   let spent = 0;
@@ -222,19 +267,41 @@ export function createActuator(
   /** A screenshot was taken since the last sent action (rule 3: one per step, not saved up). */
   let viewedThisStep = false;
   let ended = false;
+  let endCode: string | null = null;
   const gui = (): Promise<HcuGui> => {
     session ??= connect();
     return session;
   };
-  /** End the trial (rules 2 and 3): nothing was sent, nothing is spent. */
-  const end = (code: string): RpcResult => {
+  const state = (): ActuatorState => ({
+    schema: ACTUATOR_STATE_SCHEMA,
+    budget,
+    spent,
+    screenshots: shots,
+    ended,
+    endCode,
+  });
+  /** Record a change that does not decide scoring; a failed write is not the agent's concern. */
+  const note = () => {
+    try {
+      options.record?.(state());
+    } catch {
+      // Only the pre-send record must succeed (see `act`).
+    }
+  };
+  /** End the trial: nothing more reaches HCU. */
+  const markEnded = (code: string) => {
     ended = true;
+    endCode = code;
+    note();
+  };
+  /** End the trial (rules 2 and 3, B2): nothing was sent, nothing is spent. */
+  const end = (code: string): RpcResult => {
+    markEnded(code);
     return codeResult({ code, trialEnded: true }, true);
   };
+  options.record?.(state());
 
   async function screenshot(args: unknown): Promise<RpcResult> {
-    if (ended) return refusal(ACTUATOR_CODES.ended);
-    if (spent >= budget) return refusal(ACTUATOR_CODES.budget);
     if (args !== undefined && (args === null || typeof args !== "object" || Array.isArray(args)))
       return end(ACTUATOR_CODES.invalid);
     if (args !== undefined && Object.keys(args).length > 0) return end(ACTUATOR_CODES.invalid);
@@ -249,6 +316,7 @@ export function createActuator(
     }
     shots += 1;
     viewedThisStep = true;
+    note();
     return {
       ok: true,
       result: { content: [{ type: "image", data: shot.data, mimeType: shot.mimeType }] },
@@ -256,8 +324,6 @@ export function createActuator(
   }
 
   async function act(tool: string, args: unknown): Promise<RpcResult> {
-    if (ended) return refusal(ACTUATOR_CODES.ended);
-    if (spent >= budget) return refusal(ACTUATOR_CODES.budget);
     let action: ReturnType<typeof pixelAction>;
     try {
       action = pixelAction({ tool, arguments: args });
@@ -271,7 +337,13 @@ export function createActuator(
     } catch {
       return refusal(ACTUATOR_CODES.unavailable);
     }
-    // The action is about to be sent: it spends its step whatever HCU then reports.
+    // The action is about to be sent: it spends its step whatever HCU then reports. The
+    // harness's record is written first (B1); if it cannot be, nothing is sent or spent.
+    try {
+      options.record?.({ ...state(), spent: spent + 1 });
+    } catch {
+      return refusal(ACTUATOR_CODES.unavailable);
+    }
     spent += 1;
     viewedThisStep = false;
     let outcome: string;
@@ -282,25 +354,35 @@ export function createActuator(
     }
     // Rule 1: a refused action has spent its step and ends the trial.
     if (outcomeEndsTrial(outcome)) {
-      ended = true;
+      markEnded(outcome);
       return codeResult({ outcome, stepsLeft: budget - spent, trialEnded: true }, true);
     }
     return codeResult({ outcome, stepsLeft: budget - spent }, outcome !== "delivered");
   }
 
+  /**
+   * One tool call, in the `hcu+shell` loop's order: that loop stops asking once the trial
+   * ended or the budget is spent, and only then looks at the decision. A decision naming a
+   * tool outside the vocabulary (or none) is an invalid action there, so here it ENDS the trial
+   * too (#742 round 2, B2): never sent, nothing spent, no free retry.
+   */
   async function callTool(params: Record<string, unknown>): Promise<RpcResult> {
-    if (typeof params.name !== "string")
-      return { ok: false, code: -32602, message: "missing tool name" };
+    if (ended) return refusal(ACTUATOR_CODES.ended);
+    if (spent >= budget) return refusal(ACTUATOR_CODES.budget);
     if (params.name === SCREENSHOT_TOOL) return screenshot(params.arguments);
-    if ((ACTION_TOOLS as readonly string[]).includes(params.name))
+    if (
+      typeof params.name === "string" &&
+      (ACTION_TOOLS as readonly string[]).includes(params.name)
+    )
       return act(params.name, params.arguments ?? {});
-    return { ok: false, code: -32602, message: ACTUATOR_CODES.unknownTool };
+    return end(ACTUATOR_CODES.unknownTool);
   }
 
   return {
     spent: () => spent,
     screenshots: () => shots,
     ended: () => ended,
+    state,
     async handleLine(line: string): Promise<string | undefined> {
       let message: unknown;
       try {
@@ -365,6 +447,60 @@ export function createActuator(
       return hasId ? reply(id, outcome) : undefined;
     },
   };
+}
+
+/**
+ * Read the actuator's state file text (the harness side of B1). Null for anything that is not
+ * exactly a state record this build writes: the caller fails closed.
+ */
+export function parseActuatorState(text: string): ActuatorState | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return null;
+  const r = v as Record<string, unknown>;
+  const count = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
+  if (
+    r.schema !== ACTUATOR_STATE_SCHEMA ||
+    r.budget !== ACTION_BUDGET ||
+    !count(r.spent) ||
+    r.spent > ACTION_BUDGET ||
+    !count(r.screenshots) ||
+    typeof r.ended !== "boolean" ||
+    !(r.endCode === null || typeof r.endCode === "string") ||
+    Object.keys(r).length !== 6
+  )
+    return null;
+  return {
+    schema: ACTUATOR_STATE_SCHEMA,
+    budget: r.budget,
+    spent: r.spent,
+    screenshots: r.screenshots,
+    ended: r.ended,
+    endCode: r.endCode,
+  };
+}
+
+/** The actuator sent every action of the budget (B1). */
+export function budgetExhausted(state: Pick<ActuatorState, "spent" | "budget">): boolean {
+  return state.spent >= state.budget;
+}
+
+/**
+ * The claim the gate arm's row records, given the actuator's state (#742 round 2, B1). The
+ * `hcu+shell` loop gives its planner no turn after the 30th step and refutes such a trial
+ * (`step-budget`, `src/baseline/hcu-shell/trial.ts`), so it never records a claim there. The
+ * gate arm's agent can still answer after its 30th action; that answer is not counted, so the
+ * 30th action can never be the one a success rests on, in either arm.
+ */
+export function claimUnderLoopPolicy<C extends string>(
+  claim: C,
+  state: Pick<ActuatorState, "spent" | "budget">,
+): C | "no-claim" {
+  return budgetExhausted(state) ? "no-claim" : claim;
 }
 
 /** Serve until `input` ends; requests are handled one at a time, in order. */

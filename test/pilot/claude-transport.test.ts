@@ -7,10 +7,11 @@
  */
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
+import { STEP_BUDGET_CAUSE } from "../../src/benchmark/gated-rows.ts";
 import { scriptedDocument } from "../../src/benchmark/r1-dryrun.ts";
 import { mcpConfigJson } from "../../src/integrity/launch.ts";
 import {
@@ -19,6 +20,7 @@ import {
   claudeDriver,
   interpretResult,
   parseClaim,
+  readActuatorStateFile,
   type SpawnFn,
 } from "../../src/pilot/claude-transport.ts";
 import {
@@ -28,6 +30,12 @@ import {
   GATE_GRANT,
 } from "../../src/pilot/config.ts";
 import { virtualClock } from "../../src/pilot/dry-run.ts";
+import {
+  ACTION_BUDGET,
+  ACTUATOR_STATE_FILE,
+  ACTUATOR_STATE_SCHEMA,
+  parseActuatorState,
+} from "../../src/pilot/hcu-actuator.ts";
 import { trialLaunchPlan } from "../../src/pilot/launch.ts";
 import { loadLedger, PROGRESS_FILE } from "../../src/pilot/ledger.ts";
 import { HarnessFault, runPilot } from "../../src/pilot/runner.ts";
@@ -38,6 +46,7 @@ import {
   FAULT_WORDING,
   FOLDED_CLAIM_LINES,
   FOLDED_USAGE_PHRASES,
+  fakeActuatorState,
   NBSP,
   NON_CLAIM_LINES,
   PUBLISHED,
@@ -62,11 +71,18 @@ interface Call {
  * A fake child process that prints `stdout` and exits `code`, or hangs until killed. With
  * `ignoreTerm` it ignores SIGTERM and only a SIGKILL ends it. `signals` records every kill.
  */
-function fakeSpawn(stdout: string, code: number | null = 0, hang = false, ignoreTerm = false) {
+function fakeSpawn(
+  stdout: string,
+  code: number | null = 0,
+  hang = false,
+  ignoreTerm = false,
+  actuator: Parameters<typeof fakeActuatorState>[1] | null = {},
+) {
   const calls: Call[] = [];
   const signals: string[] = [];
   const spawn: SpawnFn = (command, args, options) => {
     calls.push({ command, args, options });
+    if (actuator !== null) fakeActuatorState(args, actuator);
     const child = new EventEmitter() as ChildProcess & EventEmitter;
     const out = new PassThrough();
     const err = new PassThrough();
@@ -106,13 +122,19 @@ const result = (text: string, extra: Record<string, unknown> = {}) =>
     ...extra,
   });
 
-function setup(stdout: string, code: number | null = 0, hang = false, ignoreTerm = false) {
+function setup(
+  stdout: string,
+  code: number | null = 0,
+  hang = false,
+  ignoreTerm = false,
+  actuator: Parameters<typeof fakeActuatorState>[1] | null = {},
+) {
   const task = PUBLISHED.find((t) => t.taskId === "fc-v1-001");
   if (task === undefined) throw new Error("fixture");
   const trialDir = tmp();
   const ids = { runId: "r1p-fc-v1-001-a1", trialKey: "r1p-fc-v1-001-a1" };
   const plan = trialLaunchPlan(config(), task, ids, trialDir, ROOT);
-  const fake = fakeSpawn(stdout, code, hang, ignoreTerm);
+  const fake = fakeSpawn(stdout, code, hang, ignoreTerm, actuator);
   const controller = new AbortController();
   const driver = claudeDriver({
     spawn: fake.spawn,
@@ -148,6 +170,15 @@ describe("headless Claude Code transport (fake spawn)", () => {
         outputTokens: 5,
         cacheReadInputTokens: 100,
         cacheCreationInputTokens: 20,
+      },
+      // #742 round 2, B1: the actuator's state record, read from the plan's state file.
+      actuator: {
+        schema: ACTUATOR_STATE_SCHEMA,
+        budget: ACTION_BUDGET,
+        spent: 3,
+        screenshots: 4,
+        ended: false,
+        endCode: null,
       },
     });
     expect(readFileSync(join(trialDir, "transcript.json"), "utf8")).toContain('"type":"result"');
@@ -832,5 +863,128 @@ describe("runPilot with claudeDriver: a clean no-claim attempt is decided once (
     expect(calls).toBe(1);
     expect(attempts).toHaveLength(1);
     expect(attempts[0]?.end).toMatchObject({ outcome: "decided", harnessClass: null });
+  });
+});
+
+// #742 round 2, B1, end to end: `runPilot` with the live `claudeDriver`, a fake spawn that
+// plays the actuator's state record, and a document the gate verifies. The `hcu+shell` loop
+// gives its planner no turn after the 30th step and refutes the trial; so the gate arm's row
+// records no claim once its actuator sent all 30 actions, and the gate's own verdict stays.
+describe("#742 round 2, B1: the 30th action cannot be the one a gate-arm success rests on", () => {
+  const runWith = async (actuator: Parameters<typeof fakeActuatorState>[1] | null) => {
+    const base = config();
+    const cfg = { ...base, trials: base.trials.slice(0, 1) };
+    const fake = fakeSpawn(result("Saved the edit.\nDONE"), 0, false, false, actuator);
+    const driver = claudeDriver({
+      spawn: fake.spawn,
+      command: "claude",
+      env: { PATH: "/bin", HOME: "/h" },
+      envAllowlist: CHILD_ENV_ALLOWLIST,
+      capture: async (ctx) => ({
+        "persisted/doc.csv": new TextEncoder().encode(scriptedDocument(ctx.task)),
+      }),
+      killGraceMs: 5,
+    });
+    const dir = tmp();
+    const clock = virtualClock();
+    const r = await runPilot({
+      config: cfg,
+      published: PUBLISHED,
+      outDir: dir,
+      repoRoot: ROOT,
+      oracleSources: SOURCES,
+      driver,
+      plannerModelId: cfg.model,
+      liveLaunchSha256: configSha256(cfg),
+      sleep: clock.sleep,
+      now: clock.now,
+      abortOnRepeatedFailure: false,
+    });
+    const attempts = [...loadLedger(join(dir, PROGRESS_FILE)).byTask.values()].flat();
+    return { r, attempts, fake };
+  };
+
+  it("29 actions, then DONE on a verified document: the claim counts and the row is accepted", async () => {
+    const { attempts } = await runWith({ spent: ACTION_BUDGET - 1 });
+    const row = attempts[0]?.end?.armRow;
+    expect(row).toMatchObject({ claim: "done", accepted: true, cause: null });
+    expect(row?.gate).toMatchObject({ called: true, verdict: "verified" });
+  });
+
+  it("30 actions, then DONE on the same verified document: no claim counts, not accepted, the gate verdict is untouched", async () => {
+    const { r, attempts } = await runWith({ spent: ACTION_BUDGET });
+    expect(r).toMatchObject({ status: "complete", ran: 1, faulted: 0 });
+    const row = attempts[0]?.end?.armRow;
+    expect(row).toMatchObject({
+      claim: "no-claim",
+      accepted: false,
+      cause: { kind: "agent", detail: STEP_BUDGET_CAUSE },
+    });
+    expect(row?.gate).toMatchObject({ called: true, verdict: "verified" });
+  });
+
+  it("no state record, or a malformed one: a harness fault (re-run in place), never a decided row", async () => {
+    for (const actuator of [null, "{not json", JSON.stringify({ spent: 30 })]) {
+      const { r, attempts } = await runWith(actuator);
+      expect(r.status, String(actuator)).not.toBe("complete");
+      expect(attempts.length, String(actuator)).toBeGreaterThan(0);
+      for (const a of attempts)
+        expect(a.end, String(actuator)).toMatchObject({
+          outcome: "harness-fault",
+          harnessClass: "transport-error",
+        });
+    }
+  });
+
+  it("a stale state record from before the spawn is removed, so it cannot stand in for this attempt's", async () => {
+    const { plan, transport } = setup(result("x\nDONE"), 0, false, false, null);
+    const stale = join(dirname(plan.mcpConfigPath), ACTUATOR_STATE_FILE);
+    writeFileSync(
+      stale,
+      JSON.stringify({
+        schema: ACTUATOR_STATE_SCHEMA,
+        budget: ACTION_BUDGET,
+        spent: 0,
+        screenshots: 0,
+        ended: false,
+        endCode: null,
+      }),
+    );
+    await expect(transport.runAgent(plan, null)).rejects.toMatchObject({
+      harnessClass: "transport-error",
+    });
+  });
+
+  it("readActuatorStateFile and parseActuatorState accept only this build's exact record", () => {
+    const dir = tmp();
+    const path = join(dir, ACTUATOR_STATE_FILE);
+    const good = {
+      schema: ACTUATOR_STATE_SCHEMA,
+      budget: ACTION_BUDGET,
+      spent: 30,
+      screenshots: 30,
+      ended: false,
+      endCode: null,
+    };
+    writeFileSync(path, JSON.stringify(good));
+    expect(readActuatorStateFile(path)).toEqual(good);
+    for (const bad of [
+      { ...good, schema: "x" },
+      { ...good, budget: 31 },
+      { ...good, spent: 31 },
+      { ...good, spent: -1 },
+      { ...good, spent: 1.5 },
+      { ...good, screenshots: "3" },
+      { ...good, ended: 1 },
+      { ...good, endCode: 3 },
+      { ...good, extra: true },
+      [good],
+      null,
+    ]) {
+      expect(parseActuatorState(JSON.stringify(bad)), JSON.stringify(bad)).toBeNull();
+      writeFileSync(path, JSON.stringify(bad));
+      expect(() => readActuatorStateFile(path)).toThrow(HarnessFault);
+    }
+    expect(() => readActuatorStateFile(join(dir, "missing.json"))).toThrow(HarnessFault);
   });
 });

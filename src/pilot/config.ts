@@ -26,7 +26,7 @@ import { HCU_LOOP_POLICY } from "../baseline/hcu-shell/loop-policy.ts";
 import type { BenchmarkTask } from "../benchmark/taskset.ts";
 import { GATE_TOOL, SERVER_NAME } from "../gate/mcp-server.ts";
 import { CHILD_ENV_ALLOWLIST, PILOT_MODEL } from "./claude-cli.ts";
-import { ACTUATOR_GRANTS, HCU_GUEST_COMMAND } from "./hcu-actuator.ts";
+import { ACTUATOR_GRANTS, ACTUATOR_STATE_FILE, HCU_GUEST_COMMAND } from "./hcu-actuator.ts";
 
 // The planner model and the child environment allowlist live in `claude-cli.ts`
 // (dependency-free, TIF-268, shared with the hcu+shell planner) and are re-exported here.
@@ -195,8 +195,10 @@ export const GATE_SERVER_TEMPLATE = {
 
 /**
  * The trial's actuator server (#732): `myco-hcu mcp`, HCU in the guest over the trial VM's SSH
- * channel, with the `hcu+shell` arm's HCU guest command. It takes no trial, task, run or path
- * argument: it acts on the guest desktop only, and the gate is a separate server.
+ * channel, with the `hcu+shell` arm's HCU guest command. It takes no trial, task or run
+ * argument: it acts on the guest desktop only, and the gate is a separate server. Its one path
+ * is the harness's state file in the trial directory (#742 round 2, B1: how many actions it
+ * sent, so the harness can apply the shared budget rule; `ACTUATOR_STATE_FILE`).
  */
 export const ACTUATOR_SERVER_TEMPLATE = {
   command: "node",
@@ -207,6 +209,8 @@ export const ACTUATOR_SERVER_TEMPLATE = {
     "mcp",
     "--hcu-command",
     HCU_GUEST_COMMAND,
+    "--state-file",
+    `{TRIAL_DIR}/${ACTUATOR_STATE_FILE}`,
   ],
 } as const;
 
