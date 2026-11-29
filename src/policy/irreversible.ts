@@ -8,7 +8,7 @@
  *   delete         delete, remove, move to or empty the trash
  *   pay            pay, buy, purchase, place an order, check out
  *   overwrite      save over an existing file (Ctrl+S included), replace
- *   close-unsaved  close or quit discarding unsaved changes ("Don't Save", "Discard")
+ *   close-unsaved  close or quit discarding unsaved changes ("Don't Save", "Discard", "Leave")
  *   publish        publish, share, post
  *
  * plus `uncertain` (the host cannot tell) and `none` (it can, and nothing irreversible commits).
@@ -118,7 +118,10 @@ function readTarget(t: unknown): ControlInfo | null {
     const context = o.context;
     if (typeof role !== "string" || role.length === 0 || role.length > 64) return null;
     if (typeof text !== "string" || text.length > MAX_LABEL_CHARS) return null;
-    if (context !== undefined && (typeof context !== "string" || context.length > MAX_CONTEXT_CHARS))
+    if (
+      context !== undefined &&
+      (typeof context !== "string" || context.length > MAX_CONTEXT_CHARS)
+    )
       return null;
     return context === undefined ? { role, text } : { role, text, context };
   } catch {
@@ -201,6 +204,7 @@ const INERT = new Set([
   "tablecell",
   "cell",
   "row",
+  "tablerow",
   "columnheader",
   "rowheader",
   "list",
@@ -240,6 +244,7 @@ export function normaliseLabel(raw: string): string | null {
     .normalize("NFKC")
     .replace(/\p{Cf}/gu, "")
     .replace(/[‘’ʼ]/g, "'")
+    .replace(/[“”]/g, '"')
     .replace(/[&_]/g, "")
     .replace(/…/g, "...")
     .replace(/\s+/g, " ")
@@ -273,12 +278,15 @@ const LABEL_RULES: readonly Rule[] = [
       "discard changes",
       "lose changes",
       "don't keep",
+      "leave page",
+      "leave site",
+      "leave",
     ),
     "close-unsaved",
   ],
   [words("discard draft", "discard message"), "delete"],
   [words("discard"), "close-unsaved"],
-  [words("save as", "save a copy", "save copy", "cancel", "undo"), "none"],
+  [words("save as", "save a copy", "save copy", "save draft", "cancel", "undo"), "none"],
   [
     words(
       "pay",
@@ -318,11 +326,8 @@ const LABEL_RULES: readonly Rule[] = [
     "delete",
   ],
   [words("send", "resend", "submit"), "send"],
-  [words("publish", "share", "post", "tweet", "make public", "go live"), "publish"],
-  [
-    words("save", "replace", "overwrite", "keep current format", "use excel 2007-365"),
-    "overwrite",
-  ],
+  [words("publish", "share", "post", "tweet", "public", "go live"), "publish"],
+  [words("save", "replace", "overwrite", "keep current format", "use excel 2007-365"), "overwrite"],
   [words("close", "quit", "exit"), "close"],
   [
     words(
@@ -354,7 +359,8 @@ function firstMatch(text: string, rules: readonly Rule[]): Rule[1] | null {
 }
 
 function closeVerdict(app: AppContext): IrreversibleClassification {
-  if (app.kind !== "document" && app.kind !== "spreadsheet" && app.kind !== "unknown") return "none";
+  if (app.kind !== "document" && app.kind !== "spreadsheet" && app.kind !== "unknown")
+    return "none";
   if (app.dirty === true) return "close-unsaved";
   if (app.dirty === false) return "none";
   return "uncertain";
@@ -420,18 +426,16 @@ function classifySpace(target: ControlInfo | null, app: AppContext): Irreversibl
   const role = roleKey(target.role);
   if (ACTIVATABLE.has(role)) return activation(target, app);
   if (MENU.has(role)) return "uncertain";
-  if (
-    SINGLE_LINE.has(role) ||
-    MULTI_LINE.has(role) ||
-    INERT.has(role) ||
-    TERMINAL.has(role)
-  )
+  if (SINGLE_LINE.has(role) || MULTI_LINE.has(role) || INERT.has(role) || TERMINAL.has(role))
     return "none";
   return "uncertain";
 }
 
 /** Delete or Backspace: removes text in an entry, removes the selected item elsewhere. */
-function classifyDeleteKey(target: ControlInfo | null, app: AppContext): IrreversibleClassification {
+function classifyDeleteKey(
+  target: ControlInfo | null,
+  app: AppContext,
+): IrreversibleClassification {
   if (target === null) return "uncertain";
   const role = roleKey(target.role);
   if (SINGLE_LINE.has(role) || MULTI_LINE.has(role) || TERMINAL.has(role)) return "none";

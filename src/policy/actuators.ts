@@ -216,9 +216,9 @@ export function adapterFacts(
   readers: AdapterSense = {},
 ): ActionFacts {
   if (typeof action !== "object" || action === null) throw new UnrecognisedAction();
-  const describe = readers.describe;
+  const readRef = readers.describe;
   const at = (ref: TargetRef) =>
-    sense(describe === undefined ? undefined : () => describe(ref), readers.app);
+    sense(readRef === undefined ? undefined : () => readRef(ref), readers.app);
   switch (action.kind) {
     case "waitFor":
       return NO_FACTS;
