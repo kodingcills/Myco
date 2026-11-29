@@ -307,6 +307,10 @@ describe("checkBenchmark refuses rows that are not plain data (#802, fail closed
     ],
     ["a symbol key", () => Object.assign(["note"], { [Symbol("x")]: 1 })],
     [
+      'a non-canonical index key ("01", below length)',
+      () => Object.assign(["note", "other"], { "01": "x" }),
+    ],
+    [
       "a Proxy that reports an index key at or past its length",
       () => new Proxy(["note"], { ownKeys: () => ["0", "1", "length"] }),
     ],
@@ -492,8 +496,16 @@ describe("checkBenchmark snapshot keeps the data's shape (#812 round 1)", () => 
     return p.proxy;
   };
   const notArray = () => ({ length: 1, 0: plain }) as unknown as unknown[];
+  const badLength = (length: unknown) => () =>
+    new Proxy([] as unknown[], {
+      get: (target, key, receiver) =>
+        key === "length" ? length : Reflect.get(target, key, receiver),
+    });
   for (const [name, make] of [
     ["whose length read throws", throwingLength],
+    ["whose length is negative", badLength(-1)],
+    ["whose length is not an integer", badLength(0.5)],
+    ["whose length is a string", badLength("1")],
     ["that is a revoked Proxy", revoked],
     ["that is not an array (an array-like)", notArray],
   ] as const) {
