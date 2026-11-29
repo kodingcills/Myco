@@ -1893,4 +1893,16 @@ describe("tif-734 evidence README: #772 F5, b70cd4ff is a commit, 915fbba8's tre
   it("gives 915fbba8's tree as 1461b803", () => {
     expect(readme()).toContain("commit `915fbba8`, whose tree is `1461b803`");
   });
+
+  it("never calls 461525c7 a tree: attempt 1 ran on commit 461525c7, whose tree is 53af7f9f (#840 item 4)", () => {
+    const text = readme();
+    expect(text).not.toMatch(/\btree\s+`?461525c7/i);
+    // Every mention of the hash is "commit `461525c7`" or the sentence quoting the logs' label
+    // and correcting it.
+    const mentions = text.match(/.{0,12}`?461525c7\b`?/g) ?? [];
+    expect(mentions.length).toBeGreaterThan(0);
+    for (const m of mentions) expect(m, m).toMatch(/commit `461525c7`|label `461525c7`/);
+    expect(text).toContain("commit `461525c7`\n(whose tree is `53af7f9f`)");
+    expect(text).toContain("it is that commit, not a tree (#840)");
+  });
 });
