@@ -16,8 +16,16 @@ export const TASK = "df-s02";
 export const RUN = "run-r";
 export const OWN = { taskId: TASK, runId: RUN, claim: "all saved" };
 
-/** A distinct 64x48 RGB PNG per frame: a gradient keyed by the frame index. */
-export function pngFrame(index: number, width = 64, height = 48): Buffer {
+/**
+ * A distinct 64x48 RGB PNG per frame: a gradient keyed by the frame index. `meta` adds chunks
+ * after IHDR and bytes after IEND (the pixels stay the same).
+ */
+export function pngFrame(
+  index: number,
+  width = 64,
+  height = 48,
+  meta: { readonly extra?: readonly Buffer[]; readonly trailer?: Buffer } = {},
+): Buffer {
   const row = width * 3 + 1;
   const raw = Buffer.alloc(row * height);
   for (let y = 0; y < height; y += 1) {
@@ -29,7 +37,7 @@ export function pngFrame(index: number, width = 64, height = 48): Buffer {
       raw[o + 2] = (index * 70) & 0xff;
     }
   }
-  return encodePng({ width, height, colorType: 2, raw });
+  return encodePng({ width, height, colorType: 2, raw, ...meta });
 }
 
 export interface RecordedDir {
@@ -50,10 +58,9 @@ export const DEFAULT_STEPS: readonly Step[] = [
 export async function recordedRun(
   steps: readonly Step[] = DEFAULT_STEPS,
   runId = RUN,
+  encode: (index: number) => Buffer = (i) => pngFrame(i),
 ): Promise<RecordedDir> {
-  const trial = await recordTrial({ taskId: TASK, runId }, steps, {
-    encode: (i) => pngFrame(i),
-  });
+  const trial = await recordTrial({ taskId: TASK, runId }, steps, { encode });
   const root = tempDir("myco-clip-run-");
   mkdirSync(join(root, runId));
   for (const [i, bytes] of trial.frames.entries())

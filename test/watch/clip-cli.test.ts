@@ -14,7 +14,7 @@ import { directoryFrameSource, renderedFrameSource } from "../../src/watch/frame
 import { todoFrameSvg } from "../../src/watch/render-frame.ts";
 import { startWatchServer, type WatchServer } from "../../src/watch/server.ts";
 import { decodeGif } from "./gif-decode.ts";
-import { FAKE_ABS_PATH, MARKER, raw, tempDir, treeSnapshot } from "./helpers.ts";
+import { FAKE_ABS_PATH, MARKER, pngChunk, raw, tempDir, treeSnapshot } from "./helpers.ts";
 import { OWN, pngFrame, RUN, recordedRun, TASK } from "./recorded-run.ts";
 import { manifestBytes, recordTrial } from "./timeline-fixture.ts";
 
@@ -189,6 +189,145 @@ describe("myco clip export (RS-14)", () => {
     }
     expect(clipMain([], capture().io)).toBe(3);
     expect(clipMain(["export", "--run", RUN], capture().io)).toBe(3);
+  });
+});
+
+describe("what the export reads: a tampered input never becomes a clip, metadata never reaches one", () => {
+  /** Run the export into a fresh directory; return the exit, the JSON line and the listing. */
+  const exportTo = (rec: { root: string; log: string }) => {
+    const outDir = tempDir("myco-clip-out-");
+    const c = capture();
+    const code = clipMain(exportArgs(rec.root, rec.log, join(outDir, "c.gif"), ["--json"]), c.io);
+    return { code, out: JSON.parse(c.out()) as unknown, files: readdirSync(outDir) };
+  };
+  /** Rewrite line `n` (1-based) of a JSONL log through `edit`, keeping the other bytes. */
+  const editLine = (path: string, n: number, edit: (v: Record<string, unknown>) => void) => {
+    const lines = readFileSync(path, "utf8").split("\n");
+    const value = JSON.parse(lines[n - 1] as string) as Record<string, unknown>;
+    edit(value);
+    lines[n - 1] = JSON.stringify(value);
+    writeFileSync(path, lines.join("\n"));
+  };
+  const refusedTimeline = { code: 1, out: { ok: false, code: "CLIP_TIMELINE" }, files: [] };
+
+  it("the honest run exports (the control for every case below)", async () => {
+    const rec = await recordedRun();
+    expect(exportTo(rec)).toMatchObject({ code: 0, files: ["c.gif"] });
+  });
+
+  it("a frame replaced by another valid PNG after capture: refused (TL_FRAME_DIGEST), nothing written", async () => {
+    const rec = await recordedRun();
+    writeFileSync(join(rec.root, RUN, "frame-001.png"), pngFrame(9));
+    expect(exportTo(rec)).toEqual(refusedTimeline);
+  });
+
+  it("frames reordered on disk (two frame files swapped): refused, nothing written", async () => {
+    const rec = await recordedRun();
+    const a = readFileSync(join(rec.root, RUN, "frame-001.png"));
+    const b = readFileSync(join(rec.root, RUN, "frame-002.png"));
+    writeFileSync(join(rec.root, RUN, "frame-001.png"), b);
+    writeFileSync(join(rec.root, RUN, "frame-002.png"), a);
+    expect(exportTo(rec)).toEqual(refusedTimeline);
+  });
+
+  it("the timeline reordered (two records' frame labels, or their log anchors, swapped): refused", async () => {
+    // Each record names its own frame, so the order of lines in the file carries nothing; a
+    // reorder means relabelling which capture came when.
+    for (const swap of [
+      (a: Record<string, unknown>, b: Record<string, unknown>) =>
+        ([a.frame, b.frame] = [b.frame, a.frame]),
+      (a: Record<string, unknown>, b: Record<string, unknown>) => {
+        [a.logBefore, b.logBefore] = [b.logBefore, a.logBefore];
+        [a.logAfter, b.logAfter] = [b.logAfter, a.logAfter];
+      },
+    ]) {
+      const rec = await recordedRun();
+      const path = join(rec.root, RUN, "timeline.jsonl");
+      const records = readFileSync(path, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      swap(records[0] as Record<string, unknown>, records[2] as Record<string, unknown>);
+      writeFileSync(path, records.map((r) => `${JSON.stringify(r)}\n`).join(""));
+      expect(exportTo(rec)).toEqual(refusedTimeline);
+    }
+  });
+
+  it("a verdict rewritten in the log (refuted to verified, accepted): refused, nothing written", async () => {
+    const rec = await recordedRun();
+    editLine(rec.log, 1, (v) => {
+      v.verdict = "verified";
+      v.accepted = true;
+    });
+    expect(exportTo(rec)).toEqual(refusedTimeline);
+  });
+
+  it("a decision's reason codes rewritten in the log: refused, nothing written", async () => {
+    const rec = await recordedRun();
+    editLine(rec.log, 2, (v) => {
+      v.reasonCodes = ["ORACLE_PASS"];
+    });
+    expect(exportTo(rec)).toEqual(refusedTimeline);
+  });
+
+  it("two log lines swapped, or one removed: refused, nothing written", async () => {
+    const rec = await recordedRun();
+    const lines = readFileSync(rec.log, "utf8").split("\n");
+    writeFileSync(rec.log, [lines[1], lines[0], ""].join("\n"));
+    expect(exportTo(rec)).toEqual(refusedTimeline);
+    writeFileSync(rec.log, [lines[1], ""].join("\n"));
+    expect(exportTo(rec)).toEqual(refusedTimeline);
+  });
+
+  it("the server refuses a tampered run the same way (422 CLIP_TIMELINE)", async () => {
+    const rec = await recordedRun();
+    writeFileSync(join(rec.root, RUN, "frame-002.png"), pngFrame(9));
+    const server = await startWatchServer({
+      runs: [RUN],
+      tasks: [TASK],
+      decisionLog: rec.log,
+      frames: directoryFrameSource(rec.root, "per-run", new Set([RUN])),
+    });
+    try {
+      const r = await raw(server.port, `/clip/${RUN}/0/3.gif`);
+      expect([r.status, r.body.toString()]).toEqual([422, "CLIP_TIMELINE\n"]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("PNG text, EXIF, XMP and private chunks and bytes after IEND never reach the GIF", async () => {
+    const plant = Buffer.from(`${MARKER} ${FAKE_ABS_PATH}`, "latin1");
+    const meta = {
+      extra: [
+        pngChunk("tEXt", Buffer.concat([Buffer.from("Comment\0", "latin1"), plant])),
+        pngChunk("zTXt", Buffer.concat([Buffer.from("Source\0\0", "latin1"), plant])),
+        pngChunk(
+          "iTXt",
+          Buffer.concat([Buffer.from("XML:com.adobe.xmp\0\0\0\0\0", "latin1"), plant]),
+        ),
+        pngChunk("eXIf", Buffer.concat([Buffer.from("MM\0*", "latin1"), plant])),
+        pngChunk("prVt", plant),
+      ],
+      trailer: plant,
+    };
+    const plain = await recordedRun();
+    const planted = await recordedRun(undefined, RUN, (i) => pngFrame(i, 64, 48, meta));
+    expect(readFileSync(join(planted.root, RUN, "frame-000.png")).includes(MARKER)).toBe(true);
+    const gifOf = (rec: { root: string; log: string }) => {
+      const out = join(tempDir("myco-clip-out-"), "c.gif");
+      expect(clipMain(exportArgs(rec.root, rec.log, out), capture().io)).toBe(0);
+      return readFileSync(out);
+    };
+    const a = gifOf(plain);
+    const b = gifOf(planted);
+    // Byte-identical to the clip of the same pixels without metadata: the PNG is rebuilt from
+    // its pixels (sanitizePng) before it is decoded, and the GIF carries only the header, the
+    // palette, one loop extension, and a graphic control and an image per frame.
+    expect(b.equals(a)).toBe(true);
+    expect(b.includes(MARKER)).toBe(false);
+    expect(b.includes(Buffer.from(FAKE_ABS_PATH))).toBe(false);
+    expect(() => decodeGif(b)).not.toThrow();
   });
 });
 

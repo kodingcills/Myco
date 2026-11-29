@@ -3,7 +3,7 @@
  * demo runs the spec names and recorded runs, each frame's band equal to its reference render,
  * the diagonal mark burned over the content, and no input that drops either.
  */
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, expectTypeOf, it } from "vitest";
 import { compileIdentity, SHAPES_ONLY } from "../../src/proof/identity.ts";
 import {
   BAND_H,
@@ -16,7 +16,11 @@ import {
   RESERVED,
   watermarkMask,
 } from "../../src/watch/clip/band.ts";
-import { exportMockPreview, type MockPreviewInput } from "../../src/watch/clip/mock-preview.ts";
+import {
+  exportMockPreview,
+  type MockPreview,
+  type MockPreviewInput,
+} from "../../src/watch/clip/mock-preview.ts";
 import type { JoinedDecision } from "../../src/watch/timeline.ts";
 import { type DemoRunClip, demoInput, multiStepDemoRun, todoDemoRun } from "./demo-clip.ts";
 import { decodeGif } from "./gif-decode.ts";
@@ -179,6 +183,25 @@ describe("every exported frame carries the MOCK watermark and its reference band
     for (const frame of gif.frames)
       for (let p = 0; p < mask.length; p += 1)
         if (mask[p] === 1) expect(frame.pixels[p]).toBe(MOCK_RED);
+  });
+
+  it("structurally: the input type has no field that drops the watermark or marks a run real", () => {
+    // The exact parameter set of the only export function: nothing like `mock`, `evidence`,
+    // `real`, `watermark` or a verified record can be passed, and a result is always `mock: true`.
+    type Keys =
+      | "runId"
+      | "taskId"
+      | "from"
+      | "to"
+      | "join"
+      | "frame"
+      | "needles"
+      | "guard"
+      | "width"
+      | "expired";
+    expectTypeOf<keyof MockPreviewInput>().toEqualTypeOf<Keys>();
+    expectTypeOf<Extract<MockPreview, { ok: true }>["mock"]>().toEqualTypeOf<true>();
+    expectTypeOf(exportMockPreview).parameters.toEqualTypeOf<[MockPreviewInput]>();
   });
 
   it("source content never uses the reserved palette indices 0-7", async () => {
