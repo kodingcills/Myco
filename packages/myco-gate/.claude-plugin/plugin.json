@@ -1,0 +1,43 @@
+{
+  "name": "myco-gate",
+  "version": "0.1.0",
+  "description": "Myco's completion gate as an MCP tool: the task counts as done only on a verified verdict read from the app's persisted state.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/kodingcills/Myco",
+  "userConfig": {
+    "evidence_root": {
+      "type": "directory",
+      "title": "Evidence root",
+      "description": "Directory the gate reads persisted state from: <evidence root>/<run id>/<task state file>.",
+      "required": true
+    },
+    "task_id": {
+      "type": "string",
+      "title": "Task id",
+      "description": "The one task this gate serves. Any other task id is answered ASSIGNMENT_MISMATCH.",
+      "required": true
+    },
+    "run_id": {
+      "type": "string",
+      "title": "Run id",
+      "description": "The one run this gate serves. Any other run id is answered ASSIGNMENT_MISMATCH.",
+      "required": true
+    }
+  },
+  "mcpServers": {
+    "myco-gate": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/dist/myco-gate.mjs",
+        "mcp",
+        "--evidence-root",
+        "${user_config.evidence_root}",
+        "--task",
+        "${user_config.task_id}",
+        "--run",
+        "${user_config.run_id}"
+      ]
+    }
+  }
+}

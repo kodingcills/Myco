@@ -1,0 +1,19 @@
+{
+  "name": "myco",
+  "owner": {
+    "name": "kodingcills",
+    "url": "https://github.com/kodingcills/Myco"
+  },
+  "description": "Myco's completion gate for Claude Code, installed from the myco-gate npm package.",
+  "plugins": [
+    {
+      "name": "myco-gate",
+      "description": "Myco's completion gate as an MCP tool: the task counts as done only on a verified verdict read from the app's persisted state.",
+      "source": {
+        "source": "npm",
+        "package": "myco-gate",
+        "version": "0.1.0"
+      }
+    }
+  ]
+}

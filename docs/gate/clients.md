@@ -19,6 +19,16 @@ Codex (`.codex/config.toml`) entries below with your paths filled in, after star
 once to check it answers ([docs/product/setup.md](../product/setup.md)). The rest of this page
 is what that entry means and how to write it by hand for any other client.
 
+**Without a checkout (#740):** the gate is also packaged as the `myco-gate` npm package.
+It is one bundled file with no dependencies. `pnpm pack:myco-gate` builds the tarball, and
+`npm install -g myco-gate-<version>.tgz` installs it. After that, `command` is `myco-gate`,
+and `args` start at `mcp`. Claude Code users can run `/plugin marketplace add kodingcills/Myco`.
+The marketplace entry (`.claude-plugin/marketplace.json`) installs the npm package. The
+plugin asks for the evidence root, task and run when it is enabled. The package is not on
+the registry yet; see [packages/myco-gate/README.md](../../packages/myco-gate/README.md).
+`test/packaging/myco-gate-package.test.ts` checks the package offline: it installs the
+tarball outside the repo, then starts the gate as the bin and as the plugin's server.
+
 ## 1. Launching the server
 
 Every MCP client needs the same three things: a command, its arguments, and (optionally)

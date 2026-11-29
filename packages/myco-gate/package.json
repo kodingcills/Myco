@@ -1,0 +1,25 @@
+{
+  "name": "myco-gate",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Myco's completion gate as a stdio MCP server and CLI: verified, refuted or uncertain from the app's persisted state.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kodingcills/Myco.git",
+    "directory": "packages/myco-gate"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "myco-gate": "dist/myco-gate.mjs"
+  },
+  "files": [
+    "dist/myco-gate.mjs",
+    ".claude-plugin/plugin.json",
+    "README.md",
+    "LICENSE"
+  ]
+}

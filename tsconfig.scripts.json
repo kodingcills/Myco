@@ -31,6 +31,7 @@
     "scripts/calc-xlsx-writer-fixtures.ts",
     "scripts/linux-run.ts",
     "scripts/myco-gate.ts",
+    "scripts/pack-myco-gate.ts",
     "scripts/myco-state.ts",
     "scripts/capability-i-analysis.ts",
     "scripts/m2-fault-suite.ts",

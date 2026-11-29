@@ -60,6 +60,7 @@ once before you open the PR. CI does the same split: see
 | anything (what CI's targeted mode runs) | `pnpm exec vitest run --changed origin/main` |
 | one file or one test | `pnpm exec vitest run test/benchmark/taskset.test.ts`, `pnpm exec vitest run -t "accepts a battery row"`, `pnpm exec vitest related --run src/baseline/planner.ts` (without `--run` it watches) |
 | `src/gate/`, `src/integrity/` | `pnpm exec vitest run test/gate test/integrity` |
+| `packages/myco-gate/`, `scripts/pack-myco-gate.ts`, `.claude-plugin/` (needs `npm`) | `pnpm exec vitest run test/packaging test/gate/mcp-server.test.ts` |
 | `src/benchmark/` | `pnpm exec vitest run test/benchmark` |
 | `src/baseline/` | `pnpm exec vitest run test/baseline` |
 | `src/foundry/`, `src/tasks/`, `tasks/` | `pnpm exec vitest run test/foundry test/tasks` |
