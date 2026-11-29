@@ -171,23 +171,38 @@ export async function requiredGreen(sha: string, repo: string, gh: GhApi): Promi
   };
 }
 
-/** `gh api -X GET <path> -f k=v ...`, no shell; a non-zero exit or non-JSON answer throws. */
-export const ghCli: GhApi = (path, fields) =>
-  new Promise((resolve, reject) => {
-    const args = ["api", "-X", "GET", path];
-    for (const [k, v] of Object.entries(fields)) args.push("-f", `${k}=${v}`);
-    execFile("gh", args, { maxBuffer: 32 * 1024 * 1024 }, (err, stdout) => {
-      if (err) {
-        reject(new Error("GH_FAILED"));
-        return;
-      }
-      try {
-        resolve(JSON.parse(stdout));
-      } catch {
-        reject(new Error("GH_NOT_JSON"));
-      }
+/** How long one `gh api` call may take before it is killed and the lookup fails (GH_FAILED). */
+export const GH_TIMEOUT_MS = 120_000;
+
+/**
+ * `gh api -X GET <path> -f k=v ...`, no shell; a non-zero exit, a non-JSON answer or a call that
+ * outlives `timeoutMs` (killed with SIGKILL) throws, so a hung `gh` fails closed and promptly.
+ */
+export const ghCliWithTimeout =
+  (timeoutMs: number): GhApi =>
+  (path, fields) =>
+    new Promise((resolve, reject) => {
+      const args = ["api", "-X", "GET", path];
+      for (const [k, v] of Object.entries(fields)) args.push("-f", `${k}=${v}`);
+      execFile(
+        "gh",
+        args,
+        { maxBuffer: 32 * 1024 * 1024, timeout: timeoutMs, killSignal: "SIGKILL" },
+        (err, stdout) => {
+          if (err) {
+            reject(new Error("GH_FAILED"));
+            return;
+          }
+          try {
+            resolve(JSON.parse(stdout));
+          } catch {
+            reject(new Error("GH_NOT_JSON"));
+          }
+        },
+      );
     });
-  });
+
+export const ghCli: GhApi = ghCliWithTimeout(GH_TIMEOUT_MS);
 
 export async function main(
   argv: string[],

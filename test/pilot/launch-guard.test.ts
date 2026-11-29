@@ -47,6 +47,27 @@ const cli = (args: string[], env: Record<string, string>) =>
     killSignal: "SIGKILL",
   });
 
+/**
+ * The argument text of every spawnSync call in `src`, in source order: from just after the
+ * opening parenthesis to its matching close. The needle is assembled at run time, so this
+ * helper is not one of the calls it finds.
+ */
+function spawnSyncCallBlocks(src: string): string[] {
+  const needle = ["spawnSync", "("].join("");
+  const blocks: string[] = [];
+  for (let at = src.indexOf(needle); at >= 0; at = src.indexOf(needle, at + 1)) {
+    const open = at + needle.length;
+    let depth = 1;
+    let i = open;
+    for (; i < src.length && depth > 0; i++) {
+      if (src[i] === "(") depth++;
+      else if (src[i] === ")") depth--;
+    }
+    blocks.push(src.slice(open, i - 1));
+  }
+  return blocks;
+}
+
 describe("subscription preflight (names only)", () => {
   it("refuses when any API-path credential name is configured, even empty", () => {
     // Pinned independently of the list itself (verifier round 1, V3): dropping any name from
@@ -154,11 +175,17 @@ describe("the runner CLI refuses a real launch unless every precondition holds",
       timeout: 10_000,
     });
     expect(which.stdout.trim()).toBe(join(TRAP_DIR, "claude"));
-    // No other spawnSync in this file: every CLI run goes through `cli` (a timeout each).
+    // No other spawnSync in this file: every CLI run goes through `cli`, plus the `command -v`
+    // probe above. #604 N3: each call's own argument block is cut out of the source and pinned
+    // to its timeout, so no pattern below can match itself (none sits inside a call block).
     const src = readFileSync(join(ROOT, "test", "pilot", "launch-guard.test.ts"), "utf8");
-    const calls = src.match(/spawnSync\(/g) ?? [];
-    expect(calls.length).toBe(2); // `cli` and the `command -v` probe above, each with a timeout
-    expect(src.match(/timeout: CLI_TIMEOUT_MS,/g)?.length).toBe(2); // `cli`, and this line
+    const blocks = spawnSyncCallBlocks(src);
+    expect(blocks).toHaveLength(2);
+    const [cliCall, probeCall] = blocks as [string, string];
+    expect(cliCall).toMatch(/^\s*"npx",/);
+    expect(cliCall).toMatch(/\btimeout: CLI_TIMEOUT_MS,/);
+    expect(probeCall).toMatch(/^\s*"sh", \["-c", "command -v claude"\]/);
+    expect(probeCall).toMatch(/\btimeout: 10_000,/);
   });
 
   it("the CLI wires no live transport and spawns no process", () => {
