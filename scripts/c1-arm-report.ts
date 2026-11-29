@@ -15,6 +15,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BaselineRow } from "../src/baseline/index.ts";
+import { isEntryPoint } from "./entry-point.ts";
 
 interface Entry {
   status: "scored" | "omitted" | "reserved";
@@ -90,7 +91,7 @@ export function buildReport(directory: string): ArmReport {
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isEntryPoint(import.meta.url)) {
   const directory = process.argv[2];
   if (!directory) throw new Error("usage: c1-arm-report.ts <arm-dir> [--json]");
   if (!existsSync(join(directory, "accounting.json")))

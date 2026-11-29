@@ -33,11 +33,15 @@
  *    also stopped it (exit 7, `stage0TransportExit`). A later invocation is refused until the
  *    operator removes that PAUSE file. The heartbeat (`live-status.json`) is then rewritten
  *    with the command's exit, the runner's (`runnerExitCode`) and the STOP line (N7). If the
- *    PAUSE file cannot be written (any error but an existing file, N10), the write error is
- *    thrown to the runner, the STOP line says `could NOT write`, and the exit is still 5. Before
- *    the trial deadline the runner stops at once and a resume closes that attempt as a crash and
- *    re-runs it. OPEN RESIDUAL (#788 round-3 D4, #825): after the deadline the runner records
- *    it as a `timeout` harness fault and keeps starting attempts; no measured launch until #825;
+ *    PAUSE file cannot be written (any error but an existing file the runner sees, N10; an
+ *    EEXIST on a dangling or looping symlink is a failed write, N1), the A/B root's PAUSE
+ *    file is written instead when it can be (#825 S1), the write error is thrown to the runner
+ *    and LATCHED (#825), the STOP line says `could NOT write`, and the exit is still 5. Before
+ *    the trial deadline the runner stops at once. After it, the runner records the write error
+ *    as a `timeout` harness fault; then either the root PAUSE file stops it before the next
+ *    attempt, or the next attempt's `transport()` throws the latched error, which is fatal
+ *    outside the runner's try. Either way no further VM touch, agent or attempt runs in this
+ *    invocation, and a resume closes an attempt left open as a crash (never an outcome);
  *  - `auth`, `billing` and `api-key` stop the runner at once (exit 5, unchanged);
  *  - the usage limit is a pause for the lead (exit 7, unchanged);
  *  - a gate miss or a non-cold boot halts (exit 4, unchanged).
@@ -125,6 +129,8 @@ export interface Stage0Deps extends LiveDeps {
 export interface Stage0Seams {
   readonly refusals?: typeof liveAbRefusals;
   readonly runStage?: typeof runAbStage;
+  /** The PAUSE-file writer (default: an exclusive `writeFileSync`); tests inject `EACCES`. */
+  readonly writePause?: PauseWriter;
 }
 
 export interface Stage0Result extends LiveLaunchResult {
@@ -264,21 +270,57 @@ export async function launchCommitRefusals(
   return out;
 }
 
+/** Writes one PAUSE file; it must fail when the file already exists (`EEXIST`). */
+export type PauseWriter = (path: string, body: string) => void;
+
+const writePauseFile: PauseWriter = (path, body) => writeFileSync(path, body, { flag: "wx" });
+
+/**
+ * The errno code of a failed PAUSE write to `path`, or null when the file already existed (it
+ * holds). An EEXIST counts as existing only when `existsSync` sees the file, as the runner and
+ * the gate do: a dangling or looping symlink there holds nothing, so that write failed (N1).
+ * Anything thrown counts, even a bare `undefined` or `null` (UNKNOWN, N2).
+ */
+function pauseWriteFailure(
+  path: string,
+  write: () => void,
+): { code: string; error: unknown } | null {
+  try {
+    write();
+    return null;
+  } catch (e) {
+    const code =
+      typeof e === "object" && e !== null ? (e as NodeJS.ErrnoException).code : undefined;
+    if (code === "EEXIST" && existsSync(path)) return null;
+    return { code: typeof code === "string" ? code : "UNKNOWN", error: e };
+  }
+}
+
 /**
  * Wrap a driver so the FIRST `transport-error` fault writes `pausePath` before the fault reaches
  * the runner. The runner records the attempt as a harness fault (never an outcome), then finds
  * the PAUSE file before any further attempt, so it re-runs nothing. `onStop` gets the trial key,
- * and the errno code when the PAUSE file could not be written (an existing one is no failure);
- * that write error then reaches the runner instead of the fault, and `runStage0` exits 5.
+ * the errno code when the PAUSE file could not be written (an existing one is no failure), and
+ * the second hold it wrote instead (`holdPath`, #825 S1), if any.
+ *
+ * #825: a failed write is LATCHED. The write error reaches the runner instead of the fault, and
+ * every later `transport()` call of this wrapper throws that same error before the inner driver
+ * is asked for anything. The runner calls `transport()` outside its try, so that throw is fatal:
+ * no further VM touch, agent or attempt in this invocation, even when the trial deadline had
+ * already passed and the runner recorded the write error as a `timeout` harness fault.
  */
 export function pauseOnTransportError(
   inner: PilotDriver,
   pausePath: string,
-  onStop: (trialKey: string, pauseError: string | null) => void,
+  onStop: (trialKey: string, pauseError: string | null, heldBy: string | null) => void,
+  o: { readonly writePause?: PauseWriter; readonly holdPath?: string } = {},
 ): PilotDriver {
+  const write = o.writePause ?? writePauseFile;
+  let latched: { readonly error: unknown } | null = null;
   return {
     simulated: inner.simulated,
     transport(ctx) {
+      if (latched !== null) throw latched.error;
       const t = inner.transport(ctx);
       const phases = t.phases;
       const guard = async <T>(step: () => Promise<T>): Promise<T> => {
@@ -286,26 +328,34 @@ export function pauseOnTransportError(
           return await step();
         } catch (error) {
           if (error instanceof HarnessFault && error.harnessClass === "transport-error") {
-            let pauseError: string | null = null;
-            let writeError: unknown = null;
-            try {
-              writeFileSync(
+            // An existing PAUSE file holds the run just the same. Anything else (N10), or an
+            // EEXIST on a path that holds nothing (a dangling symlink, N1), fails.
+            const failed = pauseWriteFailure(pausePath, () =>
+              write(
                 pausePath,
                 `PAUSE: Stage 0 stopped on a transport-error harness fault (${ctx.trialKey}); the runner re-runs nothing. Find the cause, remove this file, then re-run the same stage0 command (this invocation exits 5, or 7 if the usage limit also stopped it)\n`,
-                { flag: "wx" },
-              );
-            } catch (e) {
-              // An existing PAUSE file holds the run just the same. Anything else (N10) is thrown
-              // to the runner. Before the trial deadline it stops at once; after the deadline the
-              // runner recasts it as a timeout fault and goes on (OPEN RESIDUAL, #825).
-              const code = (e as NodeJS.ErrnoException).code;
-              if (code !== "EEXIST") {
-                pauseError = typeof code === "string" ? code : "UNKNOWN";
-                writeError = e;
-              }
+              ),
+            );
+            if (failed === null) {
+              onStop(ctx.trialKey, null, null);
+              throw error;
             }
-            onStop(ctx.trialKey, pauseError);
-            if (writeError !== null) throw writeError;
+            // #825 S1: hold the run in a second place the runner and the gate both read.
+            const holdPath = o.holdPath;
+            const held =
+              holdPath !== undefined &&
+              pauseWriteFailure(holdPath, () =>
+                write(
+                  holdPath,
+                  `PAUSE: Stage 0 stopped on a transport-error harness fault (${ctx.trialKey}), and the stage's PAUSE file ${pausePath} could NOT be written (${failed.code}), so this file holds the run instead. Find both causes, remove this file, then re-run the same stage0 command (this invocation exits 5, or 7 if the usage limit also stopped it)\n`,
+                ),
+              ) === null;
+            onStop(ctx.trialKey, failed.code, held ? (holdPath as string) : null);
+            // #825: latch it, then throw it to the runner. Before the trial deadline the runner
+            // stops at once (not a HarnessFault). After it, the runner records it as a `timeout`
+            // harness fault, and the next `transport()` call throws the latched error (fatal).
+            latched ??= { error: failed.error };
+            throw failed.error;
           }
           throw error;
         }
@@ -371,8 +421,14 @@ export async function runStage0(
   });
   if (auth !== null) return refused([auth]);
 
-  const stop: { key: string | null; pauseError: string | null } = { key: null, pauseError: null };
+  const stop: { key: string | null; pauseError: string | null; heldBy: string | null } = {
+    key: null,
+    pauseError: null,
+    heldBy: null,
+  };
   const pausePath = join(stageRoot(opts.outRoot, STAGE0), PAUSE_FILE);
+  // #825 S1: the A/B root's PAUSE, which the runner (`pauseFiles`) and the gate both read.
+  const holdPath = join(resolve(opts.outRoot), PAUSE_FILE);
   const inner = seams.runStage ?? runAbStage;
   const launched = launchAbLive(
     {
@@ -392,34 +448,46 @@ export async function runStage0(
       runStage: (o) =>
         inner({
           ...o,
-          driver: pauseOnTransportError(o.driver, pausePath, (key, pauseError) => {
-            if (stop.key === null) {
-              stop.key = key;
-              stop.pauseError = pauseError;
-            }
-          }),
+          driver: pauseOnTransportError(
+            o.driver,
+            pausePath,
+            (key, pauseError, heldBy) => {
+              if (stop.key === null) {
+                stop.key = key;
+                stop.pauseError = pauseError;
+                stop.heldBy = heldBy;
+              }
+            },
+            {
+              holdPath,
+              ...(seams.writePause === undefined ? {} : { writePause: seams.writePause }),
+            },
+          ),
         }),
     },
   );
   let r: LiveLaunchResult;
+  let runnerReturned = true;
   try {
     r = await launched;
   } catch (error) {
-    // N10: the PAUSE file could not be written, so the write error stopped the runner. That is
-    // the transport stop's documented exit 5, never an undocumented exit 1; any other throw is not.
+    // N10: the PAUSE file could not be written, so the write error (or, #825, its latched rethrow
+    // at the next attempt's `transport()`) stopped the runner. That is the transport stop's
+    // documented exit 5, never an undocumented exit 1; any other throw is not.
     if (stop.key === null || stop.pauseError === null) throw error;
     r = { exitCode: EXIT.subscriptionStop, refusals: [], result: null };
+    runnerReturned = false;
   }
   if (stop.key === null) return { ...r, transportStop: null };
   const exitCode = stage0TransportExit(r.exitCode);
   const line =
     stop.pauseError === null
       ? `STOP transport-error: ${stop.key}; wrote ${pausePath}; exit ${exitCode}`
-      : `STOP transport-error: ${stop.key}; could NOT write ${pausePath} (${stop.pauseError}); exit ${exitCode}`;
+      : `STOP transport-error: ${stop.key}; could NOT write ${pausePath} (${stop.pauseError})${stop.heldBy === null ? "" : `; wrote ${stop.heldBy}`}; exit ${exitCode}`;
   deps.log(line);
   rewriteHeartbeat(stageRoot(opts.outRoot, STAGE0), deps.now ?? Date.now, {
     exitCode,
-    runnerExitCode: stop.pauseError === null ? r.exitCode : null,
+    runnerExitCode: runnerReturned ? r.exitCode : null,
     transportStop: stop.key,
     lastLog: line,
   });
