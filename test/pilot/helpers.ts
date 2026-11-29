@@ -28,6 +28,14 @@ export function fakeActuatorState(
   argv: readonly string[],
   over: Partial<ActuatorState> | string = {},
 ): string {
+  const path = actuatorStatePath(argv);
+  const body = typeof over === "string" ? over : JSON.stringify(actuatorRecord(over));
+  writeFileSync(path, body);
+  return path;
+}
+
+/** The `--state-file` the plan gives the `myco-hcu` actuator, read from the agent's argv. */
+export function actuatorStatePath(argv: readonly string[]): string {
   const configPath = argv[argv.indexOf("--mcp-config") + 1] ?? "";
   const servers = JSON.parse(readFileSync(configPath, "utf8")).mcpServers as Record<
     string,
@@ -37,8 +45,6 @@ export function fakeActuatorState(
   const at = args.indexOf("--state-file");
   const path = at < 0 ? undefined : args[at + 1];
   if (path === undefined) throw new Error("the plan's actuator has no --state-file");
-  const body = typeof over === "string" ? over : JSON.stringify(actuatorRecord(over));
-  writeFileSync(path, body);
   return path;
 }
 
