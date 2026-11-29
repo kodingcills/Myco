@@ -489,9 +489,15 @@ function reportsErrors(result: Record<string, unknown>): boolean {
  *  - No result event: nothing here is an agent outcome, so plain (non-JSON) stdout is classified
  *    with stderr (PR #598 round 3, R2-D3a: quota wording on stdout must stop the run, not be
  *    re-run as a transport error that spends attempts); nothing named is `transport-error`.
- *  - An error result: its text, `errors[]` and stderr; nothing named is `error-result`.
- * Both go through `classOfFailure` (#607 round 3, B2). A result that reports errors
- * (`reportsErrors`) is an error result whatever its subtype, flag and exit status say (#657).
+ *  - An error result: the result's `result` text, each text of its `errors` field
+ *    (`errorTexts`) and stderr; nothing named is `error-result`.
+ * A result that reports errors (`reportsErrors`) is an error result whatever its subtype, flag
+ * and exit status say (#657). Both cases go through `classOfFields` (#804 round 3, B3): each
+ * field is classified on its own, so no field's text runs into the next (`errors: "rate"` beside
+ * stderr `limit reached` must not read as "rate limit reached"), and so is each text main read
+ * before #804 (its fields joined with newlines: stdout and stderr; or the result text, the
+ * strings of an `errors` array and stderr; or, on main's clean path, the result text and
+ * stderr). The strongest class any of them gives wins, so no stop main made is lost.
  */
 export function classOfUncleanRun(
   messages: readonly Record<string, unknown>[],
@@ -502,7 +508,9 @@ export function classOfUncleanRun(
 ): PilotHarnessClass | null {
   const structured = structuredClass(messages);
   if (result === null)
-    return classOfFailure(structured, `${stdout}\n${stderr}`) ?? "transport-error";
+    return (
+      classOfFields(structured, [`${stdout}\n${stderr}`], [stdout, stderr]) ?? "transport-error"
+    );
   const errored =
     result.is_error !== false ||
     result.subtype !== "success" ||
@@ -511,10 +519,38 @@ export function classOfUncleanRun(
     reportsErrors(result);
   if (!errored) return null;
   const text = typeof result.result === "string" ? result.result : "";
+  const mainErrors = Array.isArray(result.errors)
+    ? result.errors.filter((e): e is string => typeof e === "string")
+    : [];
+  const mainReadings = [`${text}\n${mainErrors.join("\n")}\n${stderr}`, `${text}\n${stderr}`];
   return (
-    classOfFailure(structured, `${text}\n${errorTexts(result.errors).join("\n")}\n${stderr}`) ??
+    classOfFields(structured, mainReadings, [text, ...errorTexts(result.errors), stderr]) ??
     "error-result"
   );
+}
+
+/** The text classes, strongest first: a stop (auth, billing, the usage quota), then a back-off. */
+const CLASS_STRENGTH: readonly PilotHarnessClass[] = [
+  "auth",
+  "billing",
+  "usage-limit",
+  "rate-limit",
+];
+
+/**
+ * The class of a failed run from several readings of its text (#804 round 3, B3): main's
+ * readings (`mainReadings`, the joined texts main classified before #804) and each field alone
+ * (`fields`). Each goes through `classOfFailure`; the strongest class any reading gives wins
+ * (`CLASS_STRENGTH`, the order `classOfText` checks in). With none of those, every reading gives
+ * the same answer (the structured class, or null), and that is returned.
+ */
+function classOfFields(
+  structured: PilotHarnessClass | null,
+  mainReadings: readonly string[],
+  fields: readonly string[],
+): PilotHarnessClass | null {
+  const found = [...mainReadings, ...fields].map((t) => classOfFailure(structured, t));
+  return CLASS_STRENGTH.find((c) => found.includes(c)) ?? found[0] ?? null;
 }
 
 /**
