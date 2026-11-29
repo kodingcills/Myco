@@ -785,3 +785,19 @@ describe("on: the done -> refuted -> retry -> verified story from sealed checkpo
     ]);
   });
 });
+
+describe("the linux-plain gated transport refuses checkpoints (directory-scanning)", () => {
+  // The pool (`src/parallel/pool.ts`) is the only `linux-plain` gated-trial transport. It never
+  // opts in, and its transport refuses `captureCheckpoint()` outright; the refusal's behaviour
+  // (every call STATE_UNREADABLE, a missing file included) is the linux-plain case above.
+  it("the pool's transport answers captureCheckpoint with refused and never opts a trial in", () => {
+    const pool = readFileSync(join(ROOT, "src/parallel/pool.ts"), "utf8");
+    const trialCall = pool.slice(pool.indexOf("await runGatedTrial({"));
+    const transportEnd = trialCall.indexOf("\n      });");
+    const call = trialCall.slice(0, transportEnd);
+    expect(call).toMatch(
+      /async captureCheckpoint\(\) \{\s*return \{ kind: "refused" \} as const;\s*\}/,
+    );
+    expect(call).not.toMatch(/captureCheckpoints/);
+  });
+});
