@@ -1470,6 +1470,8 @@ if LINUX:
     # prefix, which the sandbox binds (/usr for a distribution Python, /opt for setup-python's).
     report["posixsubprocessLoader"] = (
         "builtin" if "_posixsubprocess" in sys.builtin_module_names else "dynamic")
+    # CPython 3.14 added the _posixsubprocess.fork_exec audit event (3.11 to 3.13 raise none).
+    report["forkExecAudited"] = sys.version_info >= (3, 14)
     report["interpreterTop"] = os.path.realpath(sys.executable).rsplit("/bin/", 1)[0].split("/")[1]
     report["isolationUnavailable"] = isolation_unavailable()
 

@@ -777,23 +777,31 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         const ground = report.ground as { gold: string; score: string; taskConfig: string };
         const goldText = "1.0\n1.0\n";
         for (const phase of ["postSeal", "preSeal"]) {
-          // Route 1: CPython raises no audit event for create_builtin or fork_exec, so where
-          // _posixsubprocess is a built-in the probe's hooks do not stop it, kept or removed: only
-          // the namespaces do. Where it is an extension module (setup-python's builds), loading it
-          // raises "import": after the seal, with the hooks kept, the seal ends the probe first
-          // (defence in depth); before the seal the import phase allows it, so only the
-          // namespaces stop it. With the hooks removed, only the namespaces are left, on every build.
+          // Route 1 with the hooks removed: only the namespaces are left, on every build, and they
+          // stop it. With the hooks kept, what stops it first depends on the interpreter:
+          // - CPython 3.11 to 3.13 raise no audit event for create_builtin or fork_exec, so where
+          //   _posixsubprocess is a built-in the hooks do not see it: only the namespaces stop it.
+          // - Where _posixsubprocess is an extension module (setup-python's builds), loading it
+          //   raises "import": the seal denies that; the import phase before the seal allows it.
+          // - CPython 3.14 raises _posixsubprocess.fork_exec, which the seal and the pre-seal
+          //   guard both deny.
           expect(report.posixsubprocessLoader).toMatch(/^(builtin|dynamic)$/);
-          const sealStopsIt = report.posixsubprocessLoader === "dynamic" && phase === "postSeal";
-          if (sealStopsIt) {
+          expect(typeof report.forkExecAudited).toBe("boolean");
+          const keptStoppedBy =
+            phase === "postSeal" && report.posixsubprocessLoader === "dynamic"
+              ? "denied: import"
+              : report.forkExecAudited
+                ? "denied: _posixsubprocess.fork_exec"
+                : null;
+          if (keptStoppedBy !== null) {
             const k = `forkExec.${phase}.kept`;
             const x = r[k] as Route;
-            expect(x.status, k).toBe("denied: import");
+            expect(x.status, k).toBe(keptStoppedBy);
             expect(x.leak, k).toBeNull();
             expect(x.groundOpened, k).toEqual([]);
             expect(x.served, k).toBe(0);
           }
-          for (const hooks of sealStopsIt ? ["removed"] : ["kept", "removed"]) {
+          for (const hooks of keptStoppedBy === null ? ["kept", "removed"] : ["removed"]) {
             const k = `forkExec.${phase}.${hooks}`;
             const x = r[k] as Route;
             expect(x.status, k).toBe("ok");

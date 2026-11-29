@@ -128,7 +128,9 @@ the environment without naming it: through `gc` referrers from the provider, thr
 walk to the runner loop's `env` local and `object.__getstate__`, or through libc via `ctypes`
 (V1 to V4). So round 4 moved the self-check's commands into a separate process. The round-4
 verifier then showed that the probe's Python audit hook was not a boundary: a launch through
-`_imp.create_builtin` and `_posixsubprocess.fork_exec` raises no audit event, and rebinding the
+`_imp.create_builtin` and `_posixsubprocess.fork_exec` raises no audit event on CPython 3.11 to
+3.13 (3.14 added a `fork_exec` event; where `_posixsubprocess` is an extension module its load
+raises `import`), and rebinding the
 `tuple` built-in fooled the seal's address check, so a changed probe could read gold or connect
 anywhere, stopped only by the SHA-256 pin. Python audit hooks are not a sandbox. Since #817 the
 boundary is the kernel's.
