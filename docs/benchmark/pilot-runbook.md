@@ -731,14 +731,30 @@ is touched. Each failure refuses (exit 3) and names its code.
   (`transportStop`) and the STOP line (`lastLog`). That rewrite is best effort: if it fails,
   the file keeps the runner's exit, and the process exit code is the one to trust.
 - If the PAUSE file cannot be written (any error but an existing file, for example a missing
-  or unwritable stage directory), the write error is thrown to the runner. Before the trial's
-  deadline that stops the runner at once and no further attempt starts; the faulted attempt is
-  left open, and the next invocation closes it as a harness fault (`crash`) and re-runs it.
-  OPEN RESIDUAL (#788 round-3 D4, #825): when the transport-error lands AFTER the trial's
-  deadline, the runner records the write error as a `timeout` harness fault and KEEPS STARTING
-  attempts. No measured Stage 0 launch until #825 merges. Either way the command prints
-  `STOP transport-error: <trialKey>; could NOT write <PAUSE> (<errno>)` and still exits 5. No
-  PAUSE file holds the next invocation, so do not re-run until the cause is fixed.
+  or unwritable stage directory, a full disk or a read-only file system; an `EEXIST` on a
+  dangling or looping symlink named `PAUSE` counts as a failed write too, because the runner
+  and the gate see no PAUSE file there), the command writes the A/B root's PAUSE file,
+  `runs/ab/PAUSE`, instead when it can (#825 S1), and throws the write error to the runner. The
+  write failure is latched (#825): every later attempt's transport throws the same error before
+  any VM step, and the runner treats that throw as fatal. So no further VM touch, agent or
+  attempt runs in this invocation, whether the transport-error landed before or after the
+  trial's deadline. Enforced by the `#825: a failed PAUSE write never lets a further attempt
+  start` tests in `test/pilot/ab-stage0-cases.ts`, on the real runner.
+  - Before the deadline the runner stops at once. The faulted attempt is left open, and the
+    next invocation closes it as a harness fault (`crash`) and re-runs it.
+  - After the deadline the runner records the write error as a `timeout` harness fault (never
+    an outcome). If `runs/ab/PAUSE` was written, the runner finds it and starts nothing more.
+    If it was not, the runner writes the next attempt's start line, and that attempt's
+    transport throws the latched error before any VM step: the start line is left open, and
+    the next invocation closes it as a crash and re-runs it.
+  - The command prints `STOP transport-error: <trialKey>; could NOT write <stage PAUSE>
+    (<errno>)`, followed by `; wrote runs/ab/PAUSE` when the root PAUSE file holds the run, and
+    still exits 5. The heartbeat's `runnerExitCode` is the runner's own exit when it returned,
+    and null when the write error stopped it. With `runs/ab/PAUSE` written, the next invocation
+    is refused (`STAGE0_PAUSED`). Without it, no PAUSE file holds the next invocation, so do not
+    re-run until the cause is fixed.
+  - The launch gate this item held is closed: #825 merged, and measured Stage 0 launches are no
+    longer blocked on it (the other preconditions above still apply).
 - An `auth`, `billing` or `api-key` fault stops the run at once: exit 5. Fix the cause, then
   re-run.
 - The subscription's usage limit pauses the run: exit 7. Take it to the lead; do not resume
@@ -750,7 +766,7 @@ is touched. Each failure refuses (exit 3) and names its code.
 | Exit | Meaning |
 | --- | --- |
 | 0 | Stage 0 complete. |
-| 1 | Nothing ran: `ENTRY_UNDECIDED` (the script could not tell that it was the entry script; run it by its path in the repository), or an unexpected error (a harness bug: the attempt in flight is left open, and the next invocation closes it as a crash). |
+| 1 | `ENTRY_UNDECIDED`: nothing ran (the script could not tell that it was the entry script; run it by its path in the repository). Or an unexpected error (a harness bug), which can stop a run midway: the attempt in flight, if any, is left open, and the next invocation closes it as a crash. |
 | 2 | Usage (for example `--stage` passed to `stage0`). |
 | 3 | Refused: a gate above failed; nothing was started. |
 | 4 | Paused (chunk budget, PAUSE file, rate limits), incomplete, or halted (gate miss, non-cold boot). |
