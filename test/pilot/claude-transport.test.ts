@@ -1143,6 +1143,41 @@ describe("headless Claude Code transport (fake spawn)", () => {
     expect(rateBoundaryStops).toBeGreaterThan(30);
   });
 
+  it("#804 B3: with no result event, fault wording split at any space across stdout and stderr keeps main's stop (main read the two joined)", () => {
+    const texts = [
+      "usage limit reached",
+      "please run /login",
+      "credit balance is too low",
+      ...USAGE_LIMIT_PHRASES,
+      ...FAULT_WORDING.map(([t]) => t),
+      ...CLEAN_RESULT_FAULT_PHRASES.map(([t]) => t),
+    ];
+    let mainStops = 0;
+    let onlyJoined = 0;
+    for (const t of texts) {
+      const words = t.split(" ");
+      for (let i = 1; i < words.length; i++) {
+        const stdout = words.slice(0, i).join(" ");
+        const stderr = words.slice(i).join(" ");
+        const main = mainClassOfText(MAIN_VOCABULARIES, `${stdout}\n${stderr}`);
+        if (main === null || !STOP_CLASSES.has(main)) continue;
+        mainStops++;
+        // Neither half alone is a stop: only main's joined reading keeps it.
+        if (![stdout, stderr].some((f) => STOP_CLASSES.has(String(classOfText(f))))) onlyJoined++;
+        const head = faultOf(() => interpretResult(stdout, stderr, 1));
+        expect([stdout, stderr, main, STOP_CLASSES.has(head)]).toEqual([
+          stdout,
+          stderr,
+          main,
+          true,
+        ]);
+      }
+    }
+    // Not vacuous: many main stops, and some that no single field makes.
+    expect(mainStops).toBeGreaterThan(50);
+    expect(onlyJoined).toBeGreaterThan(5);
+  });
+
   it("#804 N4 (W5): a format character as the space keeps main's stop through the raw spacing form", () => {
     const t = `r${String.fromCharCode(0x0430)}te limit${String.fromCharCode(0x2060)}reached`;
     // Only the raw form with U+2060 as a space names the quota: folded, the lookbehind sees "rate".
