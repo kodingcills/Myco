@@ -586,6 +586,18 @@ describe("the /timeline route keeps the watch security model (RS-13, B2 rows)", 
     const view2 = await timeline(server2, RUN);
     expect(view2.decisions.map((d) => d.call)).toEqual([3]);
     expect(view2.unanchored.map((d) => d.call)).toEqual([4, 5, 6]);
+    // More unanchored lines than the cap: the cap holds for them too (the latest four).
+    const tail = await recordedRun([{ frame: "a" }, ...calls(1), { frame: "b" }, ...calls(5)]);
+    const server3 = await serve({
+      runs: [RUN],
+      tasks: [TASK],
+      maxEvents: 4,
+      decisionLog: tail.log,
+      frames: directoryFrameSource(tail.root, "per-run", new Set([RUN])),
+    });
+    const view3 = await timeline(server3, RUN);
+    expect(view3.decisions).toEqual([]);
+    expect(view3.unanchored.map((d) => d.call)).toEqual([3, 4, 5, 6]);
   });
 
   it("one listening socket: the server adds exactly one, and src/watch/ has no other listen", async () => {
