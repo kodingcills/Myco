@@ -13,6 +13,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -646,6 +647,46 @@ describe("export-pilot has no write path into the run (round-1 B1)", () => {
     refused(dir, join(dirname(anchorPathFor(via)), "b.json"), via);
     // The anchor directory beside the REAL run directory, which the path as given does not name.
     refused(dir, join(dirname(anchorPathFor(dir)), "b.json"), via);
+  });
+
+  it("a `..` after a symlinked directory is resolved as the kernel does (#737 item 3, B2)", () => {
+    const dir = copyRun(withLedger.dir);
+    const parent = tmp();
+    // `parent/hop` -> `<run>/trials`, so `parent/hop/..` is the run to the kernel, `parent` as text.
+    symlinkSync(join(dir, "trials"), join(parent, "hop"));
+    const progress = join(dir, PROGRESS_FILE);
+    const ino = statSync(progress).ino;
+    refused(dir, `${parent}/hop/../${PROGRESS_FILE}`);
+    expect(statSync(progress).ino).toBe(ino);
+    refused(dir, `${parent}/hop/../b.json`);
+    expect(existsSync(join(dir, "b.json"))).toBe(false);
+    expect(existsSync(join(parent, "b.json"))).toBe(false);
+    expect(codeOf(() => assertPilotOutside(dir, `${parent}/hop/../b.json`))).toBe(
+      "PROOF_PILOT_OUT",
+    );
+    // Fail closed: refused even when the hop leads nowhere near the run.
+    const other = tmp();
+    mkdirSync(join(other, "sub"));
+    symlinkSync(join(other, "sub"), join(parent, "away"));
+    refused(dir, `${parent}/away/../b.json`);
+    expect(existsSync(join(other, "b.json"))).toBe(false);
+    // And before anything is read: a broken run still gets PROOF_PILOT_OUT for such an --out.
+    rmSync(join(dir, PROGRESS_FILE));
+    const r = run(["export-pilot", dir, "--trial", key(), "--out", `${parent}/away/../b.json`]);
+    expect(JSON.parse(r.out)).toMatchObject({ ok: false, code: "PROOF_PILOT_OUT" });
+  });
+
+  it("a run directory named with a `..` after a symlink guards what a textual reader reads (B2)", () => {
+    // The reader joins paths onto the run directory as text (`dir/hop/..` -> `dir`); the kernel
+    // reads `other`. Both are the run: an --out in either is refused.
+    const dir = copyRun(withLedger.dir);
+    const other = tmp();
+    mkdirSync(join(other, "sub"));
+    symlinkSync(join(other, "sub"), join(dir, "hop"));
+    refused(dir, join(dir, "b.json"), `${dir}/hop/..`);
+    expect(existsSync(join(dir, "b.json"))).toBe(false);
+    refused(dir, join(other, "b.json"), `${dir}/hop/..`);
+    expect(existsSync(join(other, "b.json"))).toBe(false);
   });
 
   it("the refusal comes before anything is read: a broken run still gets PROOF_PILOT_OUT", () => {
