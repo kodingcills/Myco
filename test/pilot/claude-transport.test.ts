@@ -13,6 +13,7 @@ import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { scriptedDocument } from "../../src/benchmark/r1-dryrun.ts";
 import { mcpConfigJson } from "../../src/integrity/launch.ts";
+import { LOOKALIKE_LETTERS } from "../../src/pilot/claude-cli.ts";
 import {
   AUTH_TEXT,
   BILLING_TEXT,
@@ -45,16 +46,22 @@ import {
   CONFUSABLE_CLAIM_LINES,
   CONFUSABLE_FAULT_PHRASES,
   config,
+  editedFaultSamples,
   FAULT_WORDING,
   FOLDED_CLAIM_LINES,
   FOLDED_TASK_TEXT,
   FOLDED_USAGE_PHRASES,
   fullwidth,
+  MAIN_STOPS_THE_FOLD_LOST,
+  mainClassOfClaimlessCleanResult,
+  mainClassOfText,
   NBSP,
   NON_CLAIM_LINES,
   OTHER_SCRIPT_PROSE,
+  PHRASE_FOR_LETTER,
   PUBLISHED,
   ROOT,
+  RUSSIAN_LIMIT_PROSE,
   SOURCES,
   spaced,
   THIN_SPACE,
@@ -784,6 +791,204 @@ describe("headless Claude Code transport (fake spawn)", () => {
       "usage limit",
       "us age limit",
     ]);
+  });
+
+  // #804 round 2 (B1, B2, N1, N2, N3): the look-alike table, pinned entry by entry.
+  const FIXTURE = readFileSync(
+    join(import.meta.dirname, "fixtures", "confusables-17.0.0-extract.txt"),
+    "utf8",
+  );
+  const SOURCE_LINES = new Map(
+    [...FIXTURE.matchAll(/^([0-9A-F]{4,5}) ;\t([0-9A-F]{4,5}) ;\tMA\t# /gm)].map((m) => [
+      Number.parseInt(m[1] ?? "", 16),
+      String.fromCodePoint(Number.parseInt(m[2] ?? "", 16)),
+    ]),
+  );
+  // Capital I look-alikes map to the letter they render as; the source's skeleton is "l".
+  const RENDERED_AS_I = new Set([0x0406, 0x0399]);
+  const MAIN_VOCABULARIES = {
+    auth: AUTH_TEXT,
+    billing: BILLING_TEXT,
+    usage: USAGE_LIMIT_TEXT,
+    rate: RATE_LIMIT_TEXT,
+    cleanAuth: CLEAN_RESULT_AUTH_TEXT,
+    cleanBilling: CLEAN_RESULT_BILLING_TEXT,
+  };
+
+  it("#804 B2/N3: the table's exact key set and letters are the pinned Unicode 17.0.0 confusables lines", () => {
+    expect(FIXTURE).toMatch(/^# {3}Version: 17\.0\.0$/m);
+    expect(FIXTURE).toMatch(
+      /sha256 of the whole file: 091c7f82fc39ef208faf8f94d29c244de99254675e09de163160c810d13ef22a/,
+    );
+    expect(SOURCE_LINES.size).toBe(66);
+    expect(LOOKALIKE_LETTERS).toHaveLength(66);
+    // The exact key set: an entry added to or removed from the table (or the fixture) fails.
+    expect([...LOOKALIKE_LETTERS.map(([code]) => code)].sort((a, b) => a - b)).toEqual(
+      [...SOURCE_LINES.keys()].sort((a, b) => a - b),
+    );
+    for (const [code, latin] of LOOKALIKE_LETTERS) {
+      const hex = code.toString(16);
+      if (RENDERED_AS_I.has(code))
+        expect([hex, latin, SOURCE_LINES.get(code)]).toEqual([hex, "I", "l"]);
+      else expect([hex, latin]).toEqual([hex, SOURCE_LINES.get(code)]);
+    }
+  });
+
+  it("#804 B2: every table entry folds to its Latin letter, and a phrase spelled with it gets its class", () => {
+    for (const [code, latin] of LOOKALIKE_LETTERS) {
+      const hex = code.toString(16);
+      const c = String.fromCodePoint(code);
+      expect([hex, vocabularyForms(c)]).toEqual([hex, [latin, latin]]);
+      const lower = latin.toLowerCase();
+      const entry = PHRASE_FOR_LETTER[lower];
+      if (entry === undefined) throw new Error(`no phrase for ${hex} ${latin}`);
+      const [phrase, cls] = entry;
+      // The phrase needs the letter: with it knocked out, nothing is named.
+      expect([hex, classOfText(phrase), classOfText(phrase.replaceAll(lower, "#"))]).toEqual([
+        hex,
+        cls,
+        null,
+      ]);
+      const spelled = phrase.replaceAll(lower, c);
+      expect(spelled).not.toBe(phrase);
+      expect([
+        hex,
+        classOfText(spelled),
+        faultOf(() => interpretResult("", spelled, 1)),
+        faultOf(() => interpretResult(result(spelled, { is_error: true }), "", 1)),
+      ]).toEqual([hex, cls, cls, cls]);
+    }
+  });
+
+  it("#804 B1: the lunate sigmas U+03F2 and U+03F9 fold to c and C (the map runs before NFKC), and NFKC's look-alikes fold too (the map runs after it)", () => {
+    // NFKC alone rewrites both keys into other sigmas, which the map never sees.
+    expect(String.fromCodePoint(0x03f2).normalize("NFKC")).toBe(String.fromCodePoint(0x03c2));
+    expect(String.fromCodePoint(0x03f9).normalize("NFKC")).toBe(String.fromCodePoint(0x03a3));
+    expect(vocabularyForms(String.fromCodePoint(0x03f2))).toEqual(["c", "c"]);
+    expect(vocabularyForms(String.fromCodePoint(0x03f9))).toEqual(["C", "C"]);
+    // Mathematical bold alpha U+1D6C2: NFKC gives Greek alpha, which the second map folds.
+    expect(String.fromCodePoint(0x1d6c2).normalize("NFKC")).toBe(String.fromCodePoint(0x03b1));
+    expect(vocabularyForms(String.fromCodePoint(0x1d6c2))).toEqual(["a", "a"]);
+    // The verdict's exact input, on every path: a stop, never the agent's outcome.
+    for (const t of [
+      `${String.fromCodePoint(0x03f2)}redit balance is too low`,
+      `${String.fromCodePoint(0x03f9)}REDIT BALANCE IS TOO LOW`,
+    ])
+      expect([
+        t,
+        faultOf(() => interpretResult(result(t), "", 0)), // clean claimless result
+        faultOf(() => interpretResult(result("Edited."), t, 0)), // clean, stderr
+        faultOf(() => interpretResult("", t, 1)), // stderr at exit 1
+      ]).toEqual([t, "billing", "billing", "billing"]);
+    const alpha = `us${String.fromCodePoint(0x1d6c2)}ge limit`;
+    expect([classOfText(alpha), faultOf(() => interpretResult(result(alpha), "", 0))]).toEqual([
+      "usage-limit",
+      "usage-limit",
+    ]);
+  });
+
+  it("#804 B2 (V5): Russian prose beside ASCII limit wording is never a stop; ordinary Cyrillic letters are not folded", () => {
+    for (const t of RUSSIAN_LIMIT_PROSE) {
+      expect([t, classOfText(t)]).toEqual([t, null]);
+      expect([t, interpretResult(result(t), "", 0).claim]).toEqual([t, "no-claim"]);
+      expect([t, interpretResult(result("Edited."), t, 0).claim]).toEqual([t, "no-claim"]);
+      expect([t, faultOf(() => interpretResult("", t, 1))]).toEqual([t, "transport-error"]);
+    }
+    // л, и, м, т stay themselves in the folded forms.
+    expect(vocabularyForms(String.fromCharCode(0x43b, 0x438, 0x43c, 0x438, 0x442))).toEqual([
+      String.fromCharCode(0x43b, 0x438, 0x43c, 0x438, 0x442),
+      String.fromCharCode(0x43b, 0x438, 0x43c, 0x438, 0x442),
+    ]);
+  });
+
+  it("#804 N1: the verifier's examples keep main's stop on every path", () => {
+    for (const [name, t, cls] of MAIN_STOPS_THE_FOLD_LOST) {
+      expect([name, mainClassOfText(MAIN_VOCABULARIES, t)]).toEqual([name, cls]);
+      expect([
+        name,
+        classOfText(t),
+        faultOf(() => interpretResult("", t, 1)), // stderr at exit 1
+        faultOf(() => interpretResult(t, "", 1)), // plain stdout
+        faultOf(() => interpretResult(result(t, { is_error: true }), "", 1)), // error result
+      ]).toEqual([name, cls, cls, cls, cls]);
+      // On a clean claimless result, main's stop stays a stop.
+      const clean = mainClassOfClaimlessCleanResult(MAIN_VOCABULARIES, t);
+      if (clean !== null)
+        expect([name, faultOf(() => interpretResult(result(t), "", 0))]).toEqual([name, clean]);
+    }
+  });
+
+  it("#804 N1 property: no input main classifies as a stop is no-claim or transport-error here", () => {
+    const bases = [
+      ...FAULT_WORDING.map(([t]) => t),
+      ...CLEAN_RESULT_FAULT_PHRASES.map(([t]) => t),
+      ...USAGE_LIMIT_PHRASES,
+      "HTTP 401",
+      "error 403 forbidden",
+      "resets tomorrow",
+      "Credit balance is too low",
+    ];
+    const samples = [
+      ...MAIN_STOPS_THE_FOLD_LOST.map(([, t]) => t),
+      ...editedFaultSamples(648, 3000, bases),
+    ];
+    let failedRunStops = 0;
+    let cleanStops = 0;
+    for (const t of samples) {
+      if (mainClassOfText(MAIN_VOCABULARIES, t) !== null) {
+        failedRunStops++;
+        expect([t, classOfText(t) === null]).toEqual([t, false]);
+        expect([t, faultOf(() => interpretResult("", t, 1))]).not.toEqual([t, "transport-error"]);
+        expect([
+          t,
+          faultOf(() => interpretResult(result(t, { is_error: true }), "", 1)),
+        ]).not.toEqual([t, "error-result"]);
+      }
+      if (
+        parseClaim(t) === "no-claim" &&
+        mainClassOfClaimlessCleanResult(MAIN_VOCABULARIES, t) !== null
+      ) {
+        cleanStops++;
+        expect([t, faultOf(() => interpretResult(result(t), "", 0))]).not.toEqual([t, "none"]);
+        expect([t, faultOf(() => interpretResult(result("Edited."), t, 0))]).not.toEqual([
+          t,
+          "none",
+        ]);
+      }
+    }
+    // The property is not vacuous: a third or more of the samples are stops main made.
+    expect(failedRunStops).toBeGreaterThan(1000);
+    expect(cleanStops).toBeGreaterThan(1000);
+  });
+
+  it("#804 N2: fault wording in a string errors field or in [{message}] stops with its class; other shapes stay error-result", () => {
+    const withErrors = (text: string, errors: unknown) => result(text, { errors });
+    for (const [t, cls] of FAULT_WORDING)
+      for (const errors of [t, [{ message: t }], [{ message: t, type: "x" }, "something odd"]])
+        for (const text of ["Edited.", "Edited.\nDONE", ""]) {
+          expect([
+            t,
+            errors,
+            text,
+            faultOf(() => interpretResult(withErrors(text, errors), "", 0)),
+          ]).toEqual([t, errors, text, cls]);
+          expect([
+            t,
+            errors,
+            faultOf(() => interpretResult(result(text, { is_error: true, errors }), "", 1)),
+          ]).toEqual([t, errors, cls]);
+        }
+    // Shapes with no text the classifier reads: an errored result, unclassified.
+    for (const errors of [
+      { message: "Credit balance is too low" },
+      [["Credit balance is too low"]],
+      [{ message: 7 }],
+      [{ msg: "usage limit reached" }],
+    ])
+      expect([
+        errors,
+        faultOf(() => interpretResult(withErrors("Edited.", errors), "", 0)),
+      ]).toEqual([errors, "error-result"]);
   });
 
   // #657 item 1 (R3-F1 from #607's final verdict): errors[] on a success result is errored.
