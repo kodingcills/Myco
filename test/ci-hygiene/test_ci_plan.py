@@ -212,6 +212,17 @@ class Decisions(unittest.TestCase):
         ):
             self.assertEqual(pr([f]).mode, "full", f)
 
+    def test_shared_leak_guard_is_tier2(self):
+        # TIF-98 (#816 round 1, V18): the detector, its allowlist and the guard tests are Tier 2.
+        for f in (
+            "src/leak-guard/detect.ts",
+            "src/leak-guard/serialize.ts",
+            "src/leak-guard/scan.ts",
+            "src/leak-guard/allowlist.json",
+            "test/leak-guard/serialize.test.ts",
+        ):
+            self.assertEqual(cp.classify(f), "tier2", f)
+
     def test_unknown_kinds_force_full(self):
         for f in ("tasks/todo-save.yaml", "scripts/vm-lock.sh", "test/fixtures/x.xlsx", "Makefile"):
             self.assertEqual(pr([f]).mode, "full", f)

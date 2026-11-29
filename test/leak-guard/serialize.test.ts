@@ -179,6 +179,20 @@ describe("writeOutwardTree: staged, renamed into place, all or nothing", () => {
     expect(readdirSync(base)).toEqual([]);
   });
 
+  it("an always-present directory whose NAME leaks refuses, name withheld, nothing written", () => {
+    const base = scratch();
+    const out = join(base, "dataset");
+    const e = refusal(() =>
+      writeOutwardTree(out, [{ path: "manifest.json", bytes: "{}\n" }], {
+        identity: PLANT,
+        directories: [`episodes-${SEED_USER}`],
+      }),
+    );
+    expect(e).toMatchObject({ code: "BACKSTOP", path: "<file name withheld>" });
+    expectNoValue(e);
+    expect(readdirSync(base)).toEqual([]);
+  });
+
   it("an existing output throws the surface's own error and removes the staging directory", () => {
     const base = scratch();
     const out = join(base, "dataset");

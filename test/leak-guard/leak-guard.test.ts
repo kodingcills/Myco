@@ -283,6 +283,21 @@ describe("leak guard: fails closed", () => {
     expect(full.map((f) => f.file)).toEqual(["docs/a-link", "docs/b-link"]);
   });
 
+  // Root reads any file, so this runs on CI's non-root runners only (V17).
+  it.skipIf(process.getuid?.() === 0)(
+    "a tracked file that cannot be read is a finding, not a skip (V17)",
+    () => {
+      const repo = scratch("unreadable");
+      execFileSync("git", ["init", "-q"], { cwd: repo });
+      writeFileSync(join(repo, "locked.md"), `see ${SEED_HOME}\n`);
+      execFileSync("git", ["add", "."], { cwd: repo });
+      chmodSync(join(repo, "locked.md"), 0o000);
+      const { findings } = scanTracked(repo, PLANTED, ALLOWLIST, ["locked.md"]);
+      chmodSync(join(repo, "locked.md"), 0o600);
+      expect(findings).toEqual([{ file: "locked.md", line: 0, class: "unscannable" }]);
+    },
+  );
+
   it("B4: a tracked file staged but deleted from the working tree is a finding, not a skip", () => {
     const repo = scratch("deleted");
     execFileSync("git", ["init", "-q"], { cwd: repo });

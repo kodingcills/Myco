@@ -204,8 +204,10 @@ export function writeOutwardTree(
   options: TreeOptions = {},
 ): void {
   const directories = options.directories ?? [];
-  checkRelative([...files, ...directories.map((path) => ({ path, bytes: "" }))]);
-  assertOutwardClean(files, options);
+  const dirEntries = directories.map((path) => ({ path, bytes: "" }));
+  checkRelative([...files, ...dirEntries]);
+  // The always-present directories' names go out too, so they are scanned like file names.
+  assertOutwardClean([...files, ...dirEntries], options);
   const staging = mkdtempSync(join(dirname(outDir), `.${basename(outDir)}.tmp-`));
   try {
     for (const d of directories) mkdirSync(join(staging, d), { recursive: true });
