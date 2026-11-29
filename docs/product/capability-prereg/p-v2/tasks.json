@@ -1,0 +1,1333 @@
+{
+  "schema": "myco.p-v2.tasks/1",
+  "taskSetVersion": "osworld-multi-apps-lo-v1",
+  "upstream": {
+    "repo": "https://github.com/xlang-ai/OSWorld",
+    "commit": "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+    "license": "Apache-2.0",
+    "licenseSha256": "a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec",
+    "testAll": "evaluation_examples/test_all.json",
+    "testAllSha256": "47c54203369bd438abf279f6b9836bffc5aa43de6cbaccdfed546993f3fe9149",
+    "domain": "multi_apps"
+  },
+  "snapshotSha256": "6b725b9db788fc639c05c6f24ad6a54ea4e2b847ca91d5b9d82d3cbda743f72c",
+  "selectionRule": "Every task id that evaluation_examples/test_all.json lists under multi_apps at OSWorld 0ad41bee56565efe7bb3c3a5ebc67590a1b8276f whose task config's related_apps, each entry trimmed, lower-cased and mapped through the alias table (libreoffice_calc|calc -> calc, libreoffice_writer|writer -> writer, libreoffice_impress|impress -> impress, libreoffice -> unspecified), names at least one LibreOffice app. Nothing else is looked at: no task is dropped for difficulty, feasibility, evaluator, the other apps it needs, its assets or its placement. The exclusion list is empty; any entry must be decided before any run, with a reason code, never for difficulty or outcome.",
+  "exclusions": {},
+  "counts": {
+    "multiApps": 101,
+    "selected": 56,
+    "infeasible": 1,
+    "perLibreOfficeApp": {
+      "calc": 31,
+      "impress": 8,
+      "unspecified": 1,
+      "writer": 27
+    },
+    "multipleLibreOfficeApps": 9,
+    "perPlacement": {
+      "fleet": 4,
+      "vm": 52
+    }
+  },
+  "checkpointOracleFamilies": [
+    {
+      "id": "chrome-state",
+      "reads": "the browser's persisted state the task names (open tabs, bookmarks, settings)",
+      "status": "required work: not built",
+      "r5SelfTest": "required: must pass the R5 oracle-mutation self-test on its claimed classes before any B+P trial uses it",
+      "tasks": 20
+    },
+    {
+      "id": "fs-state",
+      "reads": "the files and directories the task names (existence, names, bytes) after the step",
+      "status": "required work: not built",
+      "r5SelfTest": "required: must pass the R5 oracle-mutation self-test on its claimed classes before any B+P trial uses it",
+      "tasks": 33
+    },
+    {
+      "id": "image-file-state",
+      "reads": "the image files the task names after the step",
+      "status": "required work: not built",
+      "r5SelfTest": "required: must pass the R5 oracle-mutation self-test on its claimed classes before any B+P trial uses it",
+      "tasks": 4
+    },
+    {
+      "id": "lo-calc-saved-state",
+      "reads": "the spreadsheet as saved on disk after the step (xlsx, ods or csv: cells, formulas, sheets)",
+      "status": "required work: not built",
+      "r5SelfTest": "required: must pass the R5 oracle-mutation self-test on its claimed classes before any B+P trial uses it",
+      "tasks": 32
+    },
+    {
+      "id": "lo-impress-saved-state",
+      "reads": "the presentation as saved on disk after the step (pptx or odp: slides, text, media the task names)",
+      "status": "required work: not built",
+      "r5SelfTest": "required: must pass the R5 oracle-mutation self-test on its claimed classes before any B+P trial uses it",
+      "tasks": 9
+    },
+    {
+      "id": "lo-writer-saved-state",
+      "reads": "the text document as saved on disk after the step (docx or odt: paragraphs, tables, styles the task names)",
+      "status": "required work: not built",
+      "r5SelfTest": "required: must pass the R5 oracle-mutation self-test on its claimed classes before any B+P trial uses it",
+      "tasks": 28
+    },
+    {
+      "id": "pdf-file-state",
+      "reads": "the PDF files the task names after the step",
+      "status": "required work: not built",
+      "r5SelfTest": "required: must pass the R5 oracle-mutation self-test on its claimed classes before any B+P trial uses it",
+      "tasks": 2
+    },
+    {
+      "id": "thunderbird-state",
+      "reads": "the mail client's persisted state the task names (messages, folders)",
+      "status": "required work: not built",
+      "r5SelfTest": "required: must pass the R5 oracle-mutation self-test on its claimed classes before any B+P trial uses it",
+      "tasks": 4
+    },
+    {
+      "id": "vlc-state",
+      "reads": "the media player's persisted state the task names (playlist, settings)",
+      "status": "required work: not built",
+      "r5SelfTest": "required: must pass the R5 oracle-mutation self-test on its claimed classes before any B+P trial uses it",
+      "tasks": 3
+    },
+    {
+      "id": "vscode-state",
+      "reads": "the editor's persisted state the task names (files, settings, extensions)",
+      "status": "required work: not built",
+      "r5SelfTest": "required: must pass the R5 oracle-mutation self-test on its claimed classes before any B+P trial uses it",
+      "tasks": 3
+    }
+  ],
+  "tasks": [
+    {
+      "taskId": "2b9493d7-49b8-493a-a71b-56cd1f4d6908",
+      "taskFile": "evaluation_examples/examples/multi_apps/2b9493d7-49b8-493a-a71b-56cd1f4d6908.json",
+      "taskFileSha256": "67e6e8a512387aed0021b1aad48209116fae02ca77eaeb366c11640ddb68d0d0",
+      "relatedApps": ["libreoffice_writer", "terminal"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["terminal"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:terminal",
+          "PROGRAM_NOT_ON_FLEET:/bin/bash",
+          "PROGRAM_NOT_ON_FLEET:export",
+          "GETTER_NOT_ON_FLEET:vm_command_line"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "3680a5ee-6870-426a-a997-eba929a0d25c",
+      "taskFile": "evaluation_examples/examples/multi_apps/3680a5ee-6870-426a-a997-eba929a0d25c.json",
+      "taskFileSha256": "8da6e5b54a47d475b0e93dd498cfd4729c637706a016ca76d8946b2de06e53f9",
+      "relatedApps": ["libreoffice_calc", "terminal"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["terminal"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:terminal",
+          "PROGRAM_NOT_ON_FLEET:export",
+          "GETTER_NOT_ON_FLEET:vm_command_line"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "4e9f0faf-2ecc-4ae8-a804-28c9a75d1ddc",
+      "taskFile": "evaluation_examples/examples/multi_apps/4e9f0faf-2ecc-4ae8-a804-28c9a75d1ddc.json",
+      "taskFileSha256": "15be01d3fbb9f2660d36466f0eb3f88589a1cf687fb9281eaf0d61c8c7a611ff",
+      "relatedApps": ["libreoffice_calc", "chrome"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["chrome"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:chrome",
+          "STEP_NOT_ON_FLEET:chrome_open_tabs",
+          "STEP_NOT_ON_FLEET:googledrive",
+          "STEP_NOT_ON_FLEET:login",
+          "PROGRAM_NOT_ON_FLEET:google-chrome",
+          "PROGRAM_NOT_ON_FLEET:socat"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "51f5801c-18b3-4f25-b0c3-02f85507a078",
+      "taskFile": "evaluation_examples/examples/multi_apps/51f5801c-18b3-4f25-b0c3-02f85507a078.json",
+      "taskFileSha256": "1edf2e9713675e3b5eb6007d6dc6645a79ca3e072bf8db4240daea2c6560ae63",
+      "relatedApps": ["libreoffice_impress", "libreoffice_writer"],
+      "libreOfficeApps": ["impress", "writer"],
+      "otherApps": [],
+      "infeasible": false,
+      "placement": {
+        "target": "fleet",
+        "reasons": []
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["lo-impress-saved-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "897e3b53-5d4d-444b-85cb-2cdc8a97d903",
+      "taskFile": "evaluation_examples/examples/multi_apps/897e3b53-5d4d-444b-85cb-2cdc8a97d903.json",
+      "taskFileSha256": "badad00d2b6d7942ec415d35783a3792f8a5446ad85577161fbe0cefd53502eb",
+      "relatedApps": ["libreoffice_writer", "chrome"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["chrome"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:chrome",
+          "STEP_NOT_ON_FLEET:chrome_open_tabs",
+          "STEP_NOT_ON_FLEET:googledrive",
+          "STEP_NOT_ON_FLEET:login",
+          "PROGRAM_NOT_ON_FLEET:google-chrome",
+          "PROGRAM_NOT_ON_FLEET:socat",
+          "GETTER_NOT_ON_FLEET:googledrive_file"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "c867c42d-a52d-4a24-8ae3-f75d256b5618",
+      "taskFile": "evaluation_examples/examples/multi_apps/c867c42d-a52d-4a24-8ae3-f75d256b5618.json",
+      "taskFileSha256": "db6057fcb01dfd5f75d8acdce24fe89a6e2a9464d9a9f23c0558c2e328a01ee6",
+      "relatedApps": ["thunderbird", "libreoffice_calc"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["thunderbird"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:thunderbird",
+          "PROGRAM_NOT_ON_FLEET:/usr/bin/thunderbird",
+          "PROGRAM_NOT_ON_FLEET:tar"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["lo-calc-saved-state", "thunderbird-state"]
+    },
+    {
+      "taskId": "d9b7c649-c975-4f53-88f5-940b29c47247",
+      "taskFile": "evaluation_examples/examples/multi_apps/d9b7c649-c975-4f53-88f5-940b29c47247.json",
+      "taskFileSha256": "17c4dd23e9ae7673818f0b6fd473b98f6708f625dfcd6ded8ff183a97d7ba973",
+      "relatedApps": ["thunderbird", "libreoffice_calc"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["thunderbird"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:thunderbird",
+          "PROGRAM_NOT_ON_FLEET:/usr/bin/thunderbird",
+          "PROGRAM_NOT_ON_FLEET:tar"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["lo-calc-saved-state", "thunderbird-state"]
+    },
+    {
+      "taskId": "ee9a3c83-f437-4879-8918-be5efbb9fac7",
+      "taskFile": "evaluation_examples/examples/multi_apps/ee9a3c83-f437-4879-8918-be5efbb9fac7.json",
+      "taskFileSha256": "a09e3c8d8ef9e0df2b5f182c338e59b82eaf6593fe460ecc784f8a66e1267419",
+      "relatedApps": ["libreoffice_calc", "terminal"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["terminal"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:terminal",
+          "PROGRAM_NOT_ON_FLEET:/bin/bash",
+          "PROGRAM_NOT_ON_FLEET:export",
+          "GETTER_NOT_ON_FLEET:vm_command_line"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "f7dfbef3-7697-431c-883a-db8583a4e4f9",
+      "taskFile": "evaluation_examples/examples/multi_apps/f7dfbef3-7697-431c-883a-db8583a4e4f9.json",
+      "taskFileSha256": "b27d852e5cb57eb26dc8403a19d5340401401c71453de47c6b017b7d2f3ee8eb",
+      "relatedApps": ["libreoffice_writer", "terminal"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["terminal"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:terminal",
+          "PROGRAM_NOT_ON_FLEET:/bin/bash",
+          "PROGRAM_NOT_ON_FLEET:export",
+          "GETTER_NOT_ON_FLEET:vm_command_line"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "f8cfa149-d1c1-4215-8dac-4a0932bad3c2",
+      "taskFile": "evaluation_examples/examples/multi_apps/f8cfa149-d1c1-4215-8dac-4a0932bad3c2.json",
+      "taskFileSha256": "9c5172cd3b9e401f25264d2c7fe162b14549df1cb75015c1f00c37aa863232a9",
+      "relatedApps": ["libreoffice_calc", "chrome"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["chrome"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:chrome",
+          "STEP_NOT_ON_FLEET:chrome_open_tabs",
+          "PROGRAM_NOT_ON_FLEET:google-chrome",
+          "PROGRAM_NOT_ON_FLEET:socat",
+          "GETTER_NOT_ON_FLEET:active_tab_info"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "6d72aad6-187a-4392-a4c4-ed87269c51cf",
+      "taskFile": "evaluation_examples/examples/multi_apps/6d72aad6-187a-4392-a4c4-ed87269c51cf.json",
+      "taskFileSha256": "ee5e35a3ab544ac585663d04a06bbca3123af14f8ce84fa8f0d80c9f98f0552a",
+      "relatedApps": ["libreoffice_calc", "libreoffice_impress", "libreoffice_writer", "vlc"],
+      "libreOfficeApps": ["calc", "impress", "writer"],
+      "otherApps": ["vlc"],
+      "infeasible": true,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:vlc"]
+      },
+      "assets": {
+        "sources": [],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "none: the task names no asset"
+      },
+      "checkpointOracles": [
+        "lo-calc-saved-state",
+        "lo-impress-saved-state",
+        "lo-writer-saved-state",
+        "vlc-state"
+      ]
+    },
+    {
+      "taskId": "da52d699-e8d2-4dc5-9191-a2199e0b6a9b",
+      "taskFile": "evaluation_examples/examples/multi_apps/da52d699-e8d2-4dc5-9191-a2199e0b6a9b.json",
+      "taskFileSha256": "8f692ca1aab95f07b8e4f85672e7340156e0157936aa773118f0a882906eccf6",
+      "relatedApps": ["libreoffice_calc", "chrome", "libreoffice_writer"],
+      "libreOfficeApps": ["calc", "writer"],
+      "otherApps": ["chrome"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:chrome"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "lo-calc-saved-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "bc2b57f3-686d-4ec9-87ce-edf850b7e442",
+      "taskFile": "evaluation_examples/examples/multi_apps/bc2b57f3-686d-4ec9-87ce-edf850b7e442.json",
+      "taskFileSha256": "f899e89893ad060587a0824191d404a11d7cefee91d0e875b455d3ae4e3499b3",
+      "relatedApps": ["libreoffice_calc", "libreoffice_writer"],
+      "libreOfficeApps": ["calc", "writer"],
+      "otherApps": [],
+      "infeasible": false,
+      "placement": {
+        "target": "fleet",
+        "reasons": []
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["lo-calc-saved-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "b5062e3e-641c-4e3a-907b-ac864d2e7652",
+      "taskFile": "evaluation_examples/examples/multi_apps/b5062e3e-641c-4e3a-907b-ac864d2e7652.json",
+      "taskFileSha256": "f00b6360f7a0673a486adb7c8f6b6780fb9cb7ac32ed09060a4027d60113fdff",
+      "relatedApps": ["libreoffice_calc", "os"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:os", "PROGRAM_NOT_ON_FLEET:nautilus"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "00fa164e-2612-4439-992e-157d019a8436",
+      "taskFile": "evaluation_examples/examples/multi_apps/00fa164e-2612-4439-992e-157d019a8436.json",
+      "taskFileSha256": "75a6700342fdba1339c781a0491b8b1aec7dfd1717e9e52e238109d8acb14ab7",
+      "relatedApps": ["libreoffice_writer", "libreoffice_calc", "os"],
+      "libreOfficeApps": ["calc", "writer"],
+      "otherApps": ["os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-calc-saved-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "68a25bd4-59c7-4f4d-975e-da0c8509c848",
+      "taskFile": "evaluation_examples/examples/multi_apps/68a25bd4-59c7-4f4d-975e-da0c8509c848.json",
+      "taskFileSha256": "214b37fbc19ff3877bcf4cdb751d72854250322336c1539b42e8866b67de6ecc",
+      "relatedApps": ["libreoffice_calc", "chrome"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["chrome"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:chrome",
+          "PROGRAM_NOT_ON_FLEET:google-chrome",
+          "PROGRAM_NOT_ON_FLEET:socat"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "eb303e01-261e-4972-8c07-c9b4e7a4922a",
+      "taskFile": "evaluation_examples/examples/multi_apps/eb303e01-261e-4972-8c07-c9b4e7a4922a.json",
+      "taskFileSha256": "d5a85d2e1c9fb50581ab56f434b48ea8db9ec9e416004cda8dad938262c5c833",
+      "relatedApps": ["libreoffice_impress", "libreoffice_writer"],
+      "libreOfficeApps": ["impress", "writer"],
+      "otherApps": [],
+      "infeasible": false,
+      "placement": {
+        "target": "fleet",
+        "reasons": []
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["lo-impress-saved-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "0c825995-5b70-4526-b663-113f4c999dd2",
+      "taskFile": "evaluation_examples/examples/multi_apps/0c825995-5b70-4526-b663-113f4c999dd2.json",
+      "taskFileSha256": "769aa8395e5ecc5a4f7d9305c8a110b9d169d59998358a4cf4830fbfcad976ff",
+      "relatedApps": ["libreoffice_calc", "chrome", "os"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["chrome", "os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:chrome",
+          "APP_NOT_ON_FLEET:os",
+          "STEP_NOT_ON_FLEET:googledrive",
+          "STEP_NOT_ON_FLEET:login",
+          "PROGRAM_NOT_ON_FLEET:google-chrome",
+          "PROGRAM_NOT_ON_FLEET:socat",
+          "GETTER_NOT_ON_FLEET:googledrive_file"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "fs-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "c7c1e4c3-9e92-4eba-a4b8-689953975ea4",
+      "taskFile": "evaluation_examples/examples/multi_apps/c7c1e4c3-9e92-4eba-a4b8-689953975ea4.json",
+      "taskFileSha256": "6f5537bd536bf3320538724c97f85deb99259a1be6f356e0b848e11329ca15de",
+      "relatedApps": ["libreoffice_calc", "chrome"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["chrome"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:chrome",
+          "PROGRAM_NOT_ON_FLEET:google-chrome",
+          "PROGRAM_NOT_ON_FLEET:socat"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "d1acdb87-bb67-4f30-84aa-990e56a09c92",
+      "taskFile": "evaluation_examples/examples/multi_apps/d1acdb87-bb67-4f30-84aa-990e56a09c92.json",
+      "taskFileSha256": "993658835ec96d628ad6e47ed015c7ed4fd6af186086407662e9286ecaa541d9",
+      "relatedApps": ["os", "chrome", "libreoffice_calc"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["chrome", "os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:chrome", "APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "fs-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "deec51c9-3b1e-4b9e-993c-4776f20e8bb2",
+      "taskFile": "evaluation_examples/examples/multi_apps/deec51c9-3b1e-4b9e-993c-4776f20e8bb2.json",
+      "taskFileSha256": "361bb26ff05bea836e82664b33356af010b56fe50a29bc1ec428793694e81149",
+      "relatedApps": ["libreoffice_calc", "chrome", "os"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["chrome", "os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:chrome", "APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "fs-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "8e116af7-7db7-4e35-a68b-b0939c066c78",
+      "taskFile": "evaluation_examples/examples/multi_apps/8e116af7-7db7-4e35-a68b-b0939c066c78.json",
+      "taskFileSha256": "fbb059f20c0254f955839906d6e78b2dbc617623a62a2d8801bae0c17e31d5d1",
+      "relatedApps": ["libreoffice_calc", "os", "image", "pdf"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["image", "os", "pdf"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:image", "APP_NOT_ON_FLEET:os", "APP_NOT_ON_FLEET:pdf"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "image-file-state", "lo-calc-saved-state", "pdf-file-state"]
+    },
+    {
+      "taskId": "185f29bd-5da0-40a6-b69c-ba7f4e0324ef",
+      "taskFile": "evaluation_examples/examples/multi_apps/185f29bd-5da0-40a6-b69c-ba7f4e0324ef.json",
+      "taskFileSha256": "c91b92296bd6ce44014b409144d3c696dccf5af36976ba885542632e526cac8c",
+      "relatedApps": ["libreoffice_calc", "os", "pdf"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["os", "pdf"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:os", "APP_NOT_ON_FLEET:pdf"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-calc-saved-state", "pdf-file-state"]
+    },
+    {
+      "taskId": "869de13e-bef9-4b91-ba51-f6708c40b096",
+      "taskFile": "evaluation_examples/examples/multi_apps/869de13e-bef9-4b91-ba51-f6708c40b096.json",
+      "taskFileSha256": "a6ba3f8f836a5a5c2b2674d9ff4b403c9225c643d12c702affea3466bc89a4d8",
+      "relatedApps": ["libreoffice_writer", "libreoffice_calc", "os", "libreoffice_impress"],
+      "libreOfficeApps": ["calc", "impress", "writer"],
+      "otherApps": ["os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:os",
+          "PROGRAM_NOT_ON_FLEET:/bin/bash",
+          "GETTER_NOT_ON_FLEET:vm_command_line"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": [
+        "fs-state",
+        "lo-calc-saved-state",
+        "lo-impress-saved-state",
+        "lo-writer-saved-state"
+      ]
+    },
+    {
+      "taskId": "3a93cae4-ad3e-403e-8c12-65303b271818",
+      "taskFile": "evaluation_examples/examples/multi_apps/3a93cae4-ad3e-403e-8c12-65303b271818.json",
+      "taskFileSha256": "335ae7f44d7da6e603f54a88886edd657b03bf272e50bc309691c980eab579ee",
+      "relatedApps": ["os", "libreoffice_calc"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "1f18aa87-af6f-41ef-9853-cdb8f32ebdea",
+      "taskFile": "evaluation_examples/examples/multi_apps/1f18aa87-af6f-41ef-9853-cdb8f32ebdea.json",
+      "taskFileSha256": "6563d3f355cf4cf99d65939d42f70f5fc14533d41ff8ac88fdb37acc1d3ef353",
+      "relatedApps": ["os", "libreoffice_writer"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "881deb30-9549-4583-a841-8270c65f2a17",
+      "taskFile": "evaluation_examples/examples/multi_apps/881deb30-9549-4583-a841-8270c65f2a17.json",
+      "taskFileSha256": "d5977eb52b26c4ab148e26a6574939ecb473e54c1fdcdd829a5d65590eb0b832",
+      "relatedApps": ["libreoffice_calc", "os"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "7e287123-70ca-47b9-8521-47db09b69b14",
+      "taskFile": "evaluation_examples/examples/multi_apps/7e287123-70ca-47b9-8521-47db09b69b14.json",
+      "taskFileSha256": "51889a730d879d0ea99427e6723d6b0270bbcdfd1ae9bb96c02a1b41fb5f50f4",
+      "relatedApps": ["libreoffice_calc", "os"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "5bc63fb9-276a-4439-a7c1-9dc76401737f",
+      "taskFile": "evaluation_examples/examples/multi_apps/5bc63fb9-276a-4439-a7c1-9dc76401737f.json",
+      "taskFileSha256": "ee3f35a58f218a9d14552ee168348a463c8f55cef01ac8ccdc51981543bcae23",
+      "relatedApps": ["libreoffice_writer"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": [],
+      "infeasible": false,
+      "placement": {
+        "target": "fleet",
+        "reasons": []
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["lo-writer-saved-state"]
+    },
+    {
+      "taskId": "873cafdd-a581-47f6-8b33-b9696ddb7b05",
+      "taskFile": "evaluation_examples/examples/multi_apps/873cafdd-a581-47f6-8b33-b9696ddb7b05.json",
+      "taskFileSha256": "d844f286123e3862cfc644de31f618fe45711583f5d4479942217ab838daa73c",
+      "relatedApps": ["os", "chrome", "Writer"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["chrome", "os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:chrome",
+          "APP_NOT_ON_FLEET:os",
+          "PROGRAM_NOT_ON_FLEET:google-chrome",
+          "PROGRAM_NOT_ON_FLEET:socat",
+          "GETTER_NOT_ON_FLEET:find_installed_extension_name"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "fs-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a",
+      "taskFile": "evaluation_examples/examples/multi_apps/6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a.json",
+      "taskFileSha256": "638c8f7c4fee554adca83d627f726864dac8ad9b984b3cd9c640eb250833d85a",
+      "relatedApps": ["calc", "chrome", "os"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["chrome", "os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:chrome", "APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "fs-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "2373b66a-092d-44cb-bfd7-82e86e7a3b4d",
+      "taskFile": "evaluation_examples/examples/multi_apps/2373b66a-092d-44cb-bfd7-82e86e7a3b4d.json",
+      "taskFileSha256": "8e44ef59de314fad8f0e68fb68eae1ebd23c16633c55e946511e52cce64a4063",
+      "relatedApps": ["os", "calc"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": [],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "none: the task names no asset"
+      },
+      "checkpointOracles": ["fs-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "81c425f5-78f3-4771-afd6-3d2973825947",
+      "taskFile": "evaluation_examples/examples/multi_apps/81c425f5-78f3-4771-afd6-3d2973825947.json",
+      "taskFileSha256": "933d8c24b34c87ee5e6f13bca078e06bc6746a2c3fab53226d466b32f820a315",
+      "relatedApps": ["libreoffice_writer", "libreoffice_calc", "os"],
+      "libreOfficeApps": ["calc", "writer"],
+      "otherApps": ["os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-calc-saved-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "bb83cab4-e5c7-42c7-a67b-e46068032b86",
+      "taskFile": "evaluation_examples/examples/multi_apps/bb83cab4-e5c7-42c7-a67b-e46068032b86.json",
+      "taskFileSha256": "b9c47a918d8731545e7571ff1aa6dd15971eae389dbf7414452a89532513f2aa",
+      "relatedApps": ["libreoffice_writer", "libreoffice_impress", "os"],
+      "libreOfficeApps": ["impress", "writer"],
+      "otherApps": ["os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-impress-saved-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "227d2f97-562b-4ccb-ae47-a5ec9e142fbb",
+      "taskFile": "evaluation_examples/examples/multi_apps/227d2f97-562b-4ccb-ae47-a5ec9e142fbb.json",
+      "taskFileSha256": "227b0aa19cb5001b2fa5bfbd1cd25f078b3309da43fee11d1f52def842b06054",
+      "relatedApps": ["libreoffice_writer", "gimp", "os"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["gimp", "os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:gimp", "APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "image-file-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "20236825-b5df-46e7-89bf-62e1d640a897",
+      "taskFile": "evaluation_examples/examples/multi_apps/20236825-b5df-46e7-89bf-62e1d640a897.json",
+      "taskFileSha256": "2dd95448e9e0618a345464e2651655febbce2c8f23b73e697170b0ed93d1cc64",
+      "relatedApps": ["vscode", "libreoffice_writer", "os"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["os", "vscode"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:os",
+          "APP_NOT_ON_FLEET:vscode",
+          "PROGRAM_NOT_ON_FLEET:/bin/bash"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-writer-saved-state", "vscode-state"]
+    },
+    {
+      "taskId": "8df7e444-8e06-4f93-8a1a-c5c974269d82",
+      "taskFile": "evaluation_examples/examples/multi_apps/8df7e444-8e06-4f93-8a1a-c5c974269d82.json",
+      "taskFileSha256": "947232c27d3c8ed3068826932e9a51d957d97304a4470dc9d61c05c993a94019",
+      "relatedApps": ["libreoffice_writer", "os"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "02ce9a50-7af2-47ed-8596-af0c230501f8",
+      "taskFile": "evaluation_examples/examples/multi_apps/02ce9a50-7af2-47ed-8596-af0c230501f8.json",
+      "taskFileSha256": "ea03ce5f41f2d6af82b0cda821f6d7399d77f0a748a0018b95d3fd34c47f9c0e",
+      "relatedApps": ["libreoffice_writer", "os"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:os", "PROGRAM_NOT_ON_FLEET:python"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "4c26e3f3-3a14-4d86-b44a-d3cedebbb487",
+      "taskFile": "evaluation_examples/examples/multi_apps/4c26e3f3-3a14-4d86-b44a-d3cedebbb487.json",
+      "taskFileSha256": "1973f54cab5f1e995c3a1bbf2a7234e4cdf1799710c2c8107d7fb3aa9848b01f",
+      "relatedApps": ["gimp", "libreoffice_impress", "os"],
+      "libreOfficeApps": ["impress"],
+      "otherApps": ["gimp", "os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:gimp", "APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "image-file-state", "lo-impress-saved-state"]
+    },
+    {
+      "taskId": "09a37c51-e625-49f4-a514-20a773797a8a",
+      "taskFile": "evaluation_examples/examples/multi_apps/09a37c51-e625-49f4-a514-20a773797a8a.json",
+      "taskFileSha256": "47f51d759674a58a29c923fbf4d7d16438edd5a67792c62d7d42e161c3360e5f",
+      "relatedApps": ["libreoffice_writer", "gimp", "os"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["gimp", "os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:gimp", "APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "image-file-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "3e3fc409-bff3-4905-bf16-c968eee3f807",
+      "taskFile": "evaluation_examples/examples/multi_apps/3e3fc409-bff3-4905-bf16-c968eee3f807.json",
+      "taskFileSha256": "e7d692a748638f40cad01f7b1dc69451a0a6daf16259f77921f8b2ba969d6eb6",
+      "relatedApps": ["libreoffice_calc", "chrome"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["chrome"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:chrome",
+          "STEP_NOT_ON_FLEET:chrome_open_tabs",
+          "PROGRAM_NOT_ON_FLEET:google-chrome",
+          "PROGRAM_NOT_ON_FLEET:socat"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "f5c13cdd-205c-4719-a562-348ae5cd1d91",
+      "taskFile": "evaluation_examples/examples/multi_apps/f5c13cdd-205c-4719-a562-348ae5cd1d91.json",
+      "taskFileSha256": "687b4fbd12f021c4243650d81de7bdd49568e1ef58d41fe3a5459144235e15a7",
+      "relatedApps": ["thunderbird", "os", "libreoffice_calc"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["os", "thunderbird"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:os",
+          "APP_NOT_ON_FLEET:thunderbird",
+          "PROGRAM_NOT_ON_FLEET:/usr/bin/thunderbird",
+          "PROGRAM_NOT_ON_FLEET:nautilus",
+          "PROGRAM_NOT_ON_FLEET:tar",
+          "GETTER_NOT_ON_FLEET:accessibility_tree"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-calc-saved-state", "thunderbird-state"]
+    },
+    {
+      "taskId": "5990457f-2adb-467b-a4af-5c857c92d762",
+      "taskFile": "evaluation_examples/examples/multi_apps/5990457f-2adb-467b-a4af-5c857c92d762.json",
+      "taskFileSha256": "08506eeb229896ae63a270e252f9bd5c3ce73e3ba044e9c88b416eab6ea3d847",
+      "relatedApps": ["chrome", "libreoffice_calc"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["chrome"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:chrome",
+          "PROGRAM_NOT_ON_FLEET:google-chrome",
+          "PROGRAM_NOT_ON_FLEET:nautilus",
+          "PROGRAM_NOT_ON_FLEET:socat",
+          "GETTER_NOT_ON_FLEET:info_from_website"
+        ]
+      },
+      "assets": {
+        "sources": [
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+          "scholar.google.com/citations"
+        ],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "lo-calc-saved-state"]
+    },
+    {
+      "taskId": "415ef462-bed3-493a-ac36-ca8c6d23bf1b",
+      "taskFile": "evaluation_examples/examples/multi_apps/415ef462-bed3-493a-ac36-ca8c6d23bf1b.json",
+      "taskFileSha256": "45996df46ecce886b7f979ad0410f7e53c051c48b6301a9f2877b546ce21e9c8",
+      "relatedApps": ["thunderbird", "libreoffice_calc", "os"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["os", "thunderbird"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:os",
+          "APP_NOT_ON_FLEET:thunderbird",
+          "PROGRAM_NOT_ON_FLEET:nautilus",
+          "PROGRAM_NOT_ON_FLEET:tar",
+          "PROGRAM_NOT_ON_FLEET:thunderbird"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-calc-saved-state", "thunderbird-state"]
+    },
+    {
+      "taskId": "7ff48d5b-2df2-49da-b500-a5150ffc7f18",
+      "taskFile": "evaluation_examples/examples/multi_apps/7ff48d5b-2df2-49da-b500-a5150ffc7f18.json",
+      "taskFileSha256": "22a705766872e96b937dd5a56f88b7909afa39bde28f99a5e6156b08c2ec04db",
+      "relatedApps": ["chrome", "os", "writer"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["chrome", "os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:chrome", "APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "fs-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "dd60633f-2c72-42ba-8547-6f2c8cb0fdb0",
+      "taskFile": "evaluation_examples/examples/multi_apps/dd60633f-2c72-42ba-8547-6f2c8cb0fdb0.json",
+      "taskFileSha256": "ba5d1313e4239278db2cb1b24ec5ec1faeea8fd57732d3db8f8b34e19dca3abc",
+      "relatedApps": ["chrome", "os", "writer"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["chrome", "os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:chrome",
+          "APP_NOT_ON_FLEET:os",
+          "STEP_NOT_ON_FLEET:chrome_open_tabs",
+          "PROGRAM_NOT_ON_FLEET:google-chrome",
+          "PROGRAM_NOT_ON_FLEET:socat"
+        ]
+      },
+      "assets": {
+        "sources": [],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "none: the task names no asset"
+      },
+      "checkpointOracles": ["chrome-state", "fs-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "e1fc0df3-c8b9-4ee7-864c-d0b590d3aa56",
+      "taskFile": "evaluation_examples/examples/multi_apps/e1fc0df3-c8b9-4ee7-864c-d0b590d3aa56.json",
+      "taskFileSha256": "0e228c0fd541a2d3523d18da9a6eb00fa626bed181763913cfe389f32821b583",
+      "relatedApps": ["chrome", "libreoffice", "os"],
+      "libreOfficeApps": ["unspecified"],
+      "otherApps": ["chrome", "os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:chrome", "APP_NOT_ON_FLEET:os"]
+      },
+      "assets": {
+        "sources": [],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "none: the task names no asset"
+      },
+      "checkpointOracles": [
+        "chrome-state",
+        "fs-state",
+        "lo-calc-saved-state",
+        "lo-impress-saved-state",
+        "lo-writer-saved-state"
+      ]
+    },
+    {
+      "taskId": "778efd0a-153f-4842-9214-f05fc176b877",
+      "taskFile": "evaluation_examples/examples/multi_apps/778efd0a-153f-4842-9214-f05fc176b877.json",
+      "taskFileSha256": "02ef293a7ca202aab9c837cc75bdd4902d15de3efaa2c9290609be6751355f0c",
+      "relatedApps": ["libreoffice_impress", "vlc"],
+      "libreOfficeApps": ["impress"],
+      "otherApps": ["vlc"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:vlc",
+          "PROGRAM_NOT_ON_FLEET:VLC_VERBOSE=-1",
+          "GETTER_NOT_ON_FLEET:audio_in_slide"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["lo-impress-saved-state", "vlc-state"]
+    },
+    {
+      "taskId": "47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5",
+      "taskFile": "evaluation_examples/examples/multi_apps/47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5.json",
+      "taskFileSha256": "d5ff7f2939679bb1e32f6c0750645170265655e82c9f75373e5647b59a699ea3",
+      "relatedApps": ["libreoffice_impress", "vlc"],
+      "libreOfficeApps": ["impress"],
+      "otherApps": ["vlc"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:vlc",
+          "PROGRAM_NOT_ON_FLEET:vlc",
+          "GETTER_NOT_ON_FLEET:background_image_in_slide"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["lo-impress-saved-state", "vlc-state"]
+    },
+    {
+      "taskId": "7f35355e-02a6-45b5-b140-f0be698bcf85",
+      "taskFile": "evaluation_examples/examples/multi_apps/7f35355e-02a6-45b5-b140-f0be698bcf85.json",
+      "taskFileSha256": "f558c11047d967923de2091816e8117dad4c7f3f9329a58de2426c5b896024f3",
+      "relatedApps": ["libreoffice_calc", "vs_code"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["vs_code"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:vs_code"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["lo-calc-saved-state", "vscode-state"]
+    },
+    {
+      "taskId": "98e8e339-5f91-4ed2-b2b2-12647cb134f4",
+      "taskFile": "evaluation_examples/examples/multi_apps/98e8e339-5f91-4ed2-b2b2-12647cb134f4.json",
+      "taskFileSha256": "ade3ffccf98fb30ab83f975f257d66b3889a33161a327de9b17cd85678f91725",
+      "relatedApps": ["vs_code", "libreoffice_writer"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["vs_code"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": ["APP_NOT_ON_FLEET:vs_code", "PROGRAM_NOT_ON_FLEET:code"]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["lo-writer-saved-state", "vscode-state"]
+    },
+    {
+      "taskId": "df67aebb-fb3a-44fd-b75b-51b6012df509",
+      "taskFile": "evaluation_examples/examples/multi_apps/df67aebb-fb3a-44fd-b75b-51b6012df509.json",
+      "taskFileSha256": "251bbe40cfd9918577f18a93c50c6d301d232c436ebd1f8284e625aa186cdecc",
+      "relatedApps": ["chrome", "libreoffice_writer"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["chrome"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:chrome",
+          "STEP_NOT_ON_FLEET:chrome_open_tabs",
+          "PROGRAM_NOT_ON_FLEET:code",
+          "PROGRAM_NOT_ON_FLEET:google-chrome",
+          "PROGRAM_NOT_ON_FLEET:socat"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "5df7b33a-9f77-4101-823e-02f863e1c1ae",
+      "taskFile": "evaluation_examples/examples/multi_apps/5df7b33a-9f77-4101-823e-02f863e1c1ae.json",
+      "taskFileSha256": "0f7240b14418a71e36f08a8423762c54381f558b0c358561110a57386d484d3c",
+      "relatedApps": ["os", "libreoffice_writer"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["os"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:os",
+          "PROGRAM_NOT_ON_FLEET:/bin/bash",
+          "PROGRAM_NOT_ON_FLEET:nautilus"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["fs-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "22a4636f-8179-4357-8e87-d1743ece1f81",
+      "taskFile": "evaluation_examples/examples/multi_apps/22a4636f-8179-4357-8e87-d1743ece1f81.json",
+      "taskFileSha256": "46ac3741d55402ac967b66960ed18edef758f461ceff5e1d99f1e74a709129c7",
+      "relatedApps": ["libreoffice_writer", "chrome"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["chrome"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:chrome",
+          "STEP_NOT_ON_FLEET:chrome_open_tabs",
+          "STEP_NOT_ON_FLEET:googledrive",
+          "STEP_NOT_ON_FLEET:login",
+          "PROGRAM_NOT_ON_FLEET:google-chrome",
+          "PROGRAM_NOT_ON_FLEET:socat",
+          "GETTER_NOT_ON_FLEET:googledrive_file"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "236833a3-5704-47fc-888c-4f298f09f799",
+      "taskFile": "evaluation_examples/examples/multi_apps/236833a3-5704-47fc-888c-4f298f09f799.json",
+      "taskFileSha256": "90d235cb7c84329eb6dcd4b3c34e79352d2284e75e686711a5fa20115755b234",
+      "relatedApps": ["chrome", "libreoffice_writer"],
+      "libreOfficeApps": ["writer"],
+      "otherApps": ["chrome"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:chrome",
+          "STEP_NOT_ON_FLEET:chrome_open_tabs",
+          "PROGRAM_NOT_ON_FLEET:google-chrome",
+          "PROGRAM_NOT_ON_FLEET:socat"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "lo-writer-saved-state"]
+    },
+    {
+      "taskId": "67890eb6-6ce5-4c00-9e3d-fb4972699b06",
+      "taskFile": "evaluation_examples/examples/multi_apps/67890eb6-6ce5-4c00-9e3d-fb4972699b06.json",
+      "taskFileSha256": "160556cd1a0227c40637f20207f4f731d34f89d5d6d7a4925d5fbad220410318",
+      "relatedApps": ["libreoffice_calc", "chrome"],
+      "libreOfficeApps": ["calc"],
+      "otherApps": ["chrome"],
+      "infeasible": false,
+      "placement": {
+        "target": "vm",
+        "reasons": [
+          "APP_NOT_ON_FLEET:chrome",
+          "STEP_NOT_ON_FLEET:chrome_open_tabs",
+          "PROGRAM_NOT_ON_FLEET:google-chrome",
+          "PROGRAM_NOT_ON_FLEET:socat"
+        ]
+      },
+      "assets": {
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
+      },
+      "checkpointOracles": ["chrome-state", "lo-calc-saved-state"]
+    }
+  ]
+}

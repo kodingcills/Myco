@@ -17,6 +17,7 @@ import { dirname, join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { preregHash as jHash } from "../../src/actions/j-v1-analysis.ts";
 import { preregHash as pHash } from "../../src/benchmark/cross-app-prereg.ts";
+import { pV2PreregHash as pV2Hash } from "../../src/benchmark/p-v2-analysis.ts";
 import {
   checkPreregFreeze,
   findReferences,
@@ -230,6 +231,7 @@ const HASHERS: Record<string, (parsed: unknown) => string> = {
   "docs/product/capability-prereg/k-v1/prereg.json": (p) => kHash(p as Record<string, unknown>),
   "docs/product/capability-prereg/m-v1/prereg.json": mHash,
   "docs/product/capability-prereg/p-v1/prereg.json": pHash,
+  "docs/product/capability-prereg/p-v2/prereg.json": pV2Hash,
   "docs/product/capability-prereg/r-v1/prereg.json": rHash,
   "docs/product/capability-prereg/s-v1/prereg.json": (p) =>
     sHash((p as SV1PreregFile).preregistration),

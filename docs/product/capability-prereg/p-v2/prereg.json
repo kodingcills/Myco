@@ -1,0 +1,237 @@
+{
+  "schema": "myco.capability-prereg/1",
+  "track": "P",
+  "version": "p-v2",
+  "capability": "Cross-app workflows",
+  "draftedOn": "2026-11-29",
+  "status": "draft. Not frozen and not ratified. Nothing has run under it and no result is claimed. While leadRulingPending is not empty the analysis decides nothing (lead-ruling-pending, never shown). p-v1 (docs/product/capability-prereg/p-v1/) is kept unchanged; runs under p-v1, if any, stay reported under p-v1.",
+  "supersedes": {
+    "version": "p-v1",
+    "path": "docs/product/capability-prereg/p-v1/prereg.json",
+    "preregSha256": "8e1290bf4a3a2596a91d77cd21c3fcf528ca4a010395125d19e025efde0fcfa1",
+    "kept": "unchanged; p-v1's task set xa-v2 is Myco-authored (the #701 audit's 'forty copies' of one template), and under the live-run rule own-authored task sets do not run live before a #671 keep verdict",
+    "changes": "task set (OSWorld multi_apps LibreOffice subset in place of xa-v2), grader (OSWorld's own evaluator on the end state in place of src/benchmark/grade/cross-app.ts), harness-fault rule, seeds, step budget and planner model id pending"
+  },
+  "spec": {
+    "bar": "docs/product/capability-spec-2.md §P, 'Pre-registered bar (fixed sequence)', lines 326-331, as written",
+    "sharedRules": "docs/product/capability-spec.md §1, §3, §4; docs/product/capability-spec-2.md §1, §4",
+    "issue": "GitHub #858 (refs #682, #675, #741, #818)"
+  },
+  "hypothesis": "H1: on OSWorld multi_apps tasks that involve LibreOffice, B+P (per-step gate checkpoints plus one retry from the last verified checkpoint) verifies more tasks than B (one end-state gate check, no checkpoints, no retry). H0: no increase. One-sided.",
+  "arms": {
+    "B+P": {
+      "surface": "B plus per-step gate checkpoints (the checkpoint oracles listed in tasks.json checkpointOracleFamilies, all still required work) and #514's one retry from the last verified checkpoint",
+      "gated": true,
+      "retryBudget": 1
+    },
+    "B": {
+      "surface": "base surface B = C1: the same tasks, one gate check on the end state only, no checkpoints, no retry",
+      "gated": true,
+      "retryBudget": 0
+    },
+    "baseSurface": "C1 (capability-spec-2 §1.3). Both arms run in OSWorld's own harness at the pin (DesktopEnv, controller, runner, as #741 / #818 set it up), with the same prompt, action space and step budget; their tool lists differ by exactly the treatment.",
+    "grading": "Both arms are graded on the END STATE by OSWorld's own evaluator, DesktopEnv.evaluate() at the pin, with the task's own evaluator config. A trial passes iff the score upstream writes is exactly 1.0. The pack field is upstreamScore; reading result.txt into it is #741 / #818's src/benchmark/upstream/r1-grade.ts, which is not on main (pending)."
+  },
+  "taskSet": {
+    "version": "osworld-multi-apps-lo-v1",
+    "source": "OSWorld https://github.com/xlang-ai/OSWorld at 0ad41bee56565efe7bb3c3a5ebc67590a1b8276f (Apache-2.0), evaluation_examples/test_all.json, domain multi_apps",
+    "selectionRule": "Every task id that evaluation_examples/test_all.json lists under multi_apps at OSWorld 0ad41bee56565efe7bb3c3a5ebc67590a1b8276f whose task config's related_apps, each entry trimmed, lower-cased and mapped through the alias table (libreoffice_calc|calc -> calc, libreoffice_writer|writer -> writer, libreoffice_impress|impress -> impress, libreoffice -> unspecified), names at least one LibreOffice app. Nothing else is looked at: no task is dropped for difficulty, feasibility, evaluator, the other apps it needs, its assets or its placement. The exclusion list is empty; any entry must be decided before any run, with a reason code, never for difficulty or outcome.",
+    "n": 56,
+    "span": "calc 31, writer 27, impress 8, unspecified LibreOffice 1; 9 tasks name two or more LibreOffice apps; 1 task is infeasible (6d72aad6)",
+    "snapshot": "docs/product/capability-prereg/p-v2/upstream-snapshot.json",
+    "snapshotSha256": "6b725b9db788fc639c05c6f24ad6a54ea4e2b847ca91d5b9d82d3cbda743f72c",
+    "manifest": "docs/product/capability-prereg/p-v2/tasks.json",
+    "manifestSha256": "8920cdd9b0fa1809a83fb55c7c8286836c592711ff42a88e45b4af5915b63f56",
+    "digestRule": "snapshotSha256 and manifestSha256 are SHA-256 over the canonical JSON (keys sorted, no whitespace) of the parsed file, so reformatting does not change them; module and script digests are over file bytes",
+    "builder": "scripts/p-v2.ts snapshot <osworld-checkout> (refuses a checkout not at the pin) then scripts/p-v2.ts manifest (src/benchmark/p-v2-select.ts)",
+    "perTask": "tasks.json records, per task: the task config path and SHA-256, related apps, placement (fleet or vm) with reason codes, asset sources and licence status, and the checkpoint oracle families it needs",
+    "taskIds": [
+      "2b9493d7-49b8-493a-a71b-56cd1f4d6908",
+      "3680a5ee-6870-426a-a997-eba929a0d25c",
+      "4e9f0faf-2ecc-4ae8-a804-28c9a75d1ddc",
+      "51f5801c-18b3-4f25-b0c3-02f85507a078",
+      "897e3b53-5d4d-444b-85cb-2cdc8a97d903",
+      "c867c42d-a52d-4a24-8ae3-f75d256b5618",
+      "d9b7c649-c975-4f53-88f5-940b29c47247",
+      "ee9a3c83-f437-4879-8918-be5efbb9fac7",
+      "f7dfbef3-7697-431c-883a-db8583a4e4f9",
+      "f8cfa149-d1c1-4215-8dac-4a0932bad3c2",
+      "6d72aad6-187a-4392-a4c4-ed87269c51cf",
+      "da52d699-e8d2-4dc5-9191-a2199e0b6a9b",
+      "bc2b57f3-686d-4ec9-87ce-edf850b7e442",
+      "b5062e3e-641c-4e3a-907b-ac864d2e7652",
+      "00fa164e-2612-4439-992e-157d019a8436",
+      "68a25bd4-59c7-4f4d-975e-da0c8509c848",
+      "eb303e01-261e-4972-8c07-c9b4e7a4922a",
+      "0c825995-5b70-4526-b663-113f4c999dd2",
+      "c7c1e4c3-9e92-4eba-a4b8-689953975ea4",
+      "d1acdb87-bb67-4f30-84aa-990e56a09c92",
+      "deec51c9-3b1e-4b9e-993c-4776f20e8bb2",
+      "8e116af7-7db7-4e35-a68b-b0939c066c78",
+      "185f29bd-5da0-40a6-b69c-ba7f4e0324ef",
+      "869de13e-bef9-4b91-ba51-f6708c40b096",
+      "3a93cae4-ad3e-403e-8c12-65303b271818",
+      "1f18aa87-af6f-41ef-9853-cdb8f32ebdea",
+      "881deb30-9549-4583-a841-8270c65f2a17",
+      "7e287123-70ca-47b9-8521-47db09b69b14",
+      "5bc63fb9-276a-4439-a7c1-9dc76401737f",
+      "873cafdd-a581-47f6-8b33-b9696ddb7b05",
+      "6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a",
+      "2373b66a-092d-44cb-bfd7-82e86e7a3b4d",
+      "81c425f5-78f3-4771-afd6-3d2973825947",
+      "bb83cab4-e5c7-42c7-a67b-e46068032b86",
+      "227d2f97-562b-4ccb-ae47-a5ec9e142fbb",
+      "20236825-b5df-46e7-89bf-62e1d640a897",
+      "8df7e444-8e06-4f93-8a1a-c5c974269d82",
+      "02ce9a50-7af2-47ed-8596-af0c230501f8",
+      "4c26e3f3-3a14-4d86-b44a-d3cedebbb487",
+      "09a37c51-e625-49f4-a514-20a773797a8a",
+      "3e3fc409-bff3-4905-bf16-c968eee3f807",
+      "f5c13cdd-205c-4719-a562-348ae5cd1d91",
+      "5990457f-2adb-467b-a4af-5c857c92d762",
+      "415ef462-bed3-493a-ac36-ca8c6d23bf1b",
+      "7ff48d5b-2df2-49da-b500-a5150ffc7f18",
+      "dd60633f-2c72-42ba-8547-6f2c8cb0fdb0",
+      "e1fc0df3-c8b9-4ee7-864c-d0b590d3aa56",
+      "778efd0a-153f-4842-9214-f05fc176b877",
+      "47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5",
+      "7f35355e-02a6-45b5-b140-f0be698bcf85",
+      "98e8e339-5f91-4ed2-b2b2-12647cb134f4",
+      "df67aebb-fb3a-44fd-b75b-51b6012df509",
+      "5df7b33a-9f77-4101-823e-02f863e1c1ae",
+      "22a4636f-8179-4357-8e87-d1743ece1f81",
+      "236833a3-5704-47fc-888c-4f298f09f799",
+      "67890eb6-6ce5-4c00-9e3d-fb4972699b06"
+    ]
+  },
+  "placement": {
+    "rule": "fleet iff every related app is a LibreOffice app, every config step type is in {download, open, sleep, activate_window, launch, execute, command}, every launched program is in {libreoffice, soffice, mkdir, touch, echo} (a shell or interpreter never is: its script is not read), and every evaluator getter is in {vm_file, cloud_file, cache_file, local_file, content_from_vm_file, rule}; otherwise vm, with one reason code per cause (fail closed)",
+    "fleet": "#741's Myco Linux fleet image (LibreOffice calc, writer and impress on the GTK3 VCL plugin, openbox; no terminal, file manager, browser or mail client). Fleet placement is eligibility only: #741's parity check against OSWorld's reference VM has not run.",
+    "counts": {
+      "fleet": 4,
+      "vm": 52
+    }
+  },
+  "assets": {
+    "taskConfigs": "Apache-2.0: OSWorld's LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec",
+    "files": "Per-task sources in tasks.json (huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache for 52 of 56 tasks; one task names scholar.google.com). No per-file licence is stated at the pin; every asset file is UNVERIFIED and covered by #741's pending asset-license ruling. No asset was downloaded for this pre-registration."
+  },
+  "checkpointOracles": {
+    "status": "required work: none is built",
+    "families": "tasks.json checkpointOracleFamilies (10 families: one per app a task touches) and each task's checkpointOracles",
+    "r5": "Every checkpoint oracle must pass the R5 oracle-mutation self-test on its claimed classes before any B+P trial uses it (capability-spec-2 §P guardrails).",
+    "stepSplits": "required work: OSWorld tasks define no steps. Each task needs a pre-declared step split, decided before any run, whose per-step expected state the checkpoint oracles check."
+  },
+  "harnessFaults": "A trial with a harnessFault code (environment, controller, evaluator or runner failure) is a harness fault, never an agent outcome: it is not counted as a pass, a fail or a step, and the pack is not decided (harness-fault-rerun) until that (task, arm) is re-run.",
+  "seeds": {
+    "assignment": null,
+    "bootstrap": null
+  },
+  "assignment": "One scored trial per (task, arm). Tasks shuffled by the assignment seed (Fisher-Yates over mulberry32 seeded from sha256(seed)), then arms in ABBA blocks over consecutive tasks (p-v1's assignmentSchedule). A trial's ordinal must equal its slot in that schedule.",
+  "stepBudget": null,
+  "retryBudget": {
+    "B+P": 1,
+    "B": 0
+  },
+  "wallClockBudget": null,
+  "model": {
+    "plannerModelId": null
+  },
+  "primaryMetric": "Verified rate (Part 1 §1.1, gated rows): a done claim, the gate's end-state verdict verified (and, in B+P, the final checkpoint verified), and OSWorld's evaluator score exactly 1.0 on the end state. A score of 1.0 the gate did not verify is reported as 'correct, not accepted'.",
+  "bar": {
+    "alpha": 0.05,
+    "sided": "one-sided",
+    "direction": "B+P better than B",
+    "minDiscordant": 5,
+    "bootstrapResamples": 10000,
+    "ratioUpperBoundBelow": 1,
+    "components": [
+      {
+        "order": 1,
+        "metric": "verified",
+        "test": "exact one-sided McNemar (sign test on discordant tasks)",
+        "shownIf": "p <= 0.05 with at least 5 discordant tasks"
+      },
+      {
+        "order": 2,
+        "onlyIf": "component 1 shown",
+        "metric": "steps per verified task (total steps over ALL trials / verified trials)",
+        "test": "paired bootstrap over tasks, 10,000 resamples, bootstrap seed",
+        "shownIf": "one-sided 95% upper bound of B+P/B below 1.0"
+      }
+    ],
+    "guardrails": [
+      "Zero gate false-verifieds over all B+P trials (the gate's end verdict or final checkpoint verified while OSWorld's evaluator score is not exactly 1.0); one fails the bar.",
+      "Every checkpoint oracle passes R5's self-test on its claimed classes before use.",
+      "Masked-step tasks: OSWorld grades the end state only, so a step that is wrong in its own snapshot and fixed later is not graded independently (pending ruling)."
+    ],
+    "decision": "shown only if component 1 and component 2 are both shown and no guardrail is breached; each component's result is reported on its own",
+    "notShown": [
+      "p > 0.05",
+      "component 2 not shown (component 1 is still reported as shown)",
+      "fewer than 5 discordant tasks ('underpowered at n', with the discordant count)",
+      "a guardrail breached"
+    ],
+    "refused": [
+      "the shared guard refuses: the pack's pre-registration hash does not match, or the pre-registration committed at its preregCommit does not hash to it",
+      "the pack's task set or manifest digest differs",
+      "a malformed row",
+      "any simulated row (planner not the pre-registered model id, or a simulated marker present and not exactly false)"
+    ],
+    "notDecided": [
+      "any harness fault (harness-fault-rerun)",
+      "a task not covered exactly once per arm, or an ordinal out of schedule (incomplete)",
+      "any pending lead ruling (lead-ruling-pending)"
+    ]
+  },
+  "secondary": [
+    "verified rate per placement (fleet, vm) and per LibreOffice app",
+    "false done (a done claim while the upstream score is not 1.0)",
+    "correct, not accepted",
+    "steps per verified task"
+  ],
+  "notInAnalysis": "Wall time and cost per verified task (capability-spec-2 §P secondaries): the pack carries no such fields; adding them is a change to this draft before it is frozen.",
+  "evidence": "Experiment rows only, never R1 evidence (capability-spec-2 §1.5). Simulated, MOCK, smoke and plumbing rows never count. No live run: the live-run rule sends live trial tokens only to the public OSWorld / WindowsAgentArena subsets after #675's import lands, and no run starts before the lead's GO for track P.",
+  "analysis": {
+    "module": "src/benchmark/p-v2-analysis.ts",
+    "moduleSha256": "1aecff0cde22ae41d8561f9f2804d0252a838842d9b5832874f5f8078bb9c072",
+    "script": "scripts/p-v2.ts",
+    "scriptSha256": "651d2034cf9566b52082b54fa573602409762132ff222b46aab3370d30fea9e4",
+    "modules": [
+      {
+        "path": "src/capability/analysis-guard.ts",
+        "sha256": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358"
+      },
+      {
+        "path": "src/benchmark/cross-app-prereg.ts",
+        "sha256": "927e79cfd6ce0d9cc88e8ea21bc9448db340de8ea50e7bc1412cf70ef15c43da"
+      },
+      {
+        "path": "src/benchmark/p-v2-select.ts",
+        "sha256": "544733dc37cec66924b2246136dd87ef789d0696a477b18a5373fd3ed6182861"
+      }
+    ],
+    "guard": "the shared capability-analysis guard (#716) runs first; the verdict is shown only through guardedVerdict",
+    "packSchema": "myco.cross-app.p-v2-pack/1",
+    "command": "npx tsx scripts/p-v2.ts analyze <pack.json>"
+  },
+  "requiredWork": [
+    "The per-step checkpoint oracles in tasks.json checkpointOracleFamilies, each with an R5 self-test before use",
+    "A pre-declared step split per task (OSWorld defines no steps)",
+    "The run harness that writes p-v2 packs: OSWorld's runner with the gate hook (#741 / #818), upstreamScore from r1-grade.ts, plannerModelId stamped from the planner the run reports and simulated: true for any simulated planner",
+    "#741's fleet parity check, before any fleet placement is used",
+    "VM placement for the 52 vm tasks (queues under the VM lock)"
+  ],
+  "leadRulingPending": [
+    "selection reading: 'spans LibreOffice apps' read as 'names at least one LibreOffice app' (n = 56); the narrower reading 'names two or more LibreOffice apps' gives n = 9, which cannot reach 5 discordant tasks with useful power",
+    "planner model id (#741's pending model and model-access rulings)",
+    "step budget (OSWorld's runner default or a stated value)",
+    "assignment and bootstrap seeds (set at freeze)",
+    "asset licence for the huggingface.co file cache and the one live-web task (#741's asset-license)",
+    "per-step grading: OSWorld grades the end state only, so intermediate checkpoints and masked steps have no independent grade; rule whether the end-state guardrail suffices or a per-step grader is required",
+    "step splits and checkpoint oracles on public tasks are Myco-authored content: rule whether they need the #671 value audit",
+    "the infeasible task 6d72aad6: how a done claim and the gate apply when the correct answer is that the task cannot be done",
+    "52 of 56 tasks need VM placement (apps or getters not on the fleet); rule whether the bar runs on all 56 or on a placement stratum",
+    "power: at n = 56 the bar is underpowered for net gains below about 10-15 points (Part 1 §1.5 power table)"
+  ]
+}
