@@ -17,7 +17,12 @@ import type { Planner } from "./planner.ts";
 export const STEP_BUDGET = 30;
 export const RESET_SNAPSHOT = "cua-c1-base";
 
+/** One planner turn's timing (#751; `StepLatency` in `./index.ts`). */
+type StepLatency = NonNullable<BaselineRow["stepLatency"]>[number];
+
 export interface PreparedC1 {
+  /** The clock for #751's per-step latencies. Default `performance.now`. */
+  clock?: () => number;
   driver: DriverPrecondition;
   resetMs: number;
   acPower: boolean;
@@ -206,15 +211,4 @@ export async function runC1Trial(
         : []),
     ],
   };
-}
-
-// #751 additions, declared down here so the lines `docs/m1-scorecard.md` row 7 cites
-// (`STEP_BUDGET` at line 17, `step-budget-asymmetry` at line 63) do not move.
-
-/** One planner turn's timing (`StepLatency` in `./index.ts`). */
-type StepLatency = NonNullable<BaselineRow["stepLatency"]>[number];
-
-export interface PreparedC1 {
-  /** The clock for #751's per-step latencies. Default `performance.now`. */
-  clock?: () => number;
 }

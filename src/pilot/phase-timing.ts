@@ -15,6 +15,13 @@
  * `modelMs` is the CLI's own `duration_api_ms` (the model's share of `agentMs`), so it is NOT
  * one of the summed phases.
  *
+ * `unphasedMs` (#784, N5) is the explicit residual: the row's wall clock minus the summed phases,
+ * read at the same instant as the wall clock. It is the time the attempt spent outside every
+ * phase (for example the runner's own work between phases), so the #751 1 s sum rule can be
+ * read straight off a real row: `|unphasedMs| <= 1000`. It is signed (a phase clock that runs
+ * ahead of the wall clock shows as a negative residual, never as 0) and null when any summed
+ * phase was not measured.
+ *
  * Every field is optional on a row (rows written before #751 carry none) and null when the phase
  * was not measured (a driver with no VM step, or a fault before the phase ran). Readers must
  * accept a row without them.
@@ -42,6 +49,11 @@ export interface PhaseTimingFields extends TransportPhases {
   readonly startWaitMs: number | null;
   /** The gap from the previous attempt's start (any worker) to this one; null for the first. */
   readonly startSpacingMs: number | null;
+  /**
+   * #784 (N5): wall clock minus the summed phases, in ms; signed; null when any summed phase is
+   * null. See the module doc.
+   */
+  readonly unphasedMs: number | null;
 }
 
 export const NO_TRANSPORT_PHASES: TransportPhases = {
@@ -80,6 +92,19 @@ export function phaseSumMs(cost: CostLike): number | null {
     sum += v;
   }
   return sum;
+}
+
+/**
+ * #784 (N5): the time outside every phase, `wallMs` minus the summed phases; null when any summed
+ * phase is absent or null. `wallMs` is the row's wall clock in ms, from the same clock reads as
+ * the phases (not recomputed from the rounded `wallClockS`).
+ */
+export function unphasedMs(
+  phases: Partial<Record<(typeof SUMMED_PHASES)[number], number | null>>,
+  wallMs: number,
+): number | null {
+  const sum = phaseSumMs({ ...phases, wallClockS: null });
+  return sum === null ? null : wallMs - sum;
 }
 
 /**

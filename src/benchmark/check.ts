@@ -92,6 +92,8 @@ export interface BenchmarkArmRow {
     readonly postStopGateMs?: number | null;
     readonly startWaitMs?: number | null;
     readonly startSpacingMs?: number | null;
+    /** #784 (N5): wall clock minus the summed phases, in ms; signed. Measurement only. */
+    readonly unphasedMs?: number | null;
   };
   /**
    * The trial VM snapshot the trial reset onto (#770): written by the pilot runner on every

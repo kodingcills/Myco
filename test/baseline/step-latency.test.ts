@@ -102,7 +102,10 @@ describe("#751: hcu+shell rows carry each turn's model and action latency", () =
   const params = { fixtureSeed: "seed-b", rowKey: "EMP-0023", column: "qty", newValue: "9733" };
   const target = { index: 0, params, cellRef: "C3", expected: "9733", previousValue: "120" };
 
-  async function hcuRun(script: (HcuShellDecision | undefined)[]) {
+  async function hcuRun(
+    script: (HcuShellDecision | undefined)[],
+    opts: { shellThrows?: boolean } = {},
+  ) {
     const clock = manualClock();
     const fake = fakeCalc({ cellRef: "C3", previousValue: "120", expected: "9733" });
     const gui = await fake.prepared.connectGui();
@@ -123,6 +126,8 @@ describe("#751: hcu+shell rows carry each turn's model and action latency", () =
       shell: {
         run: async (r: Parameters<typeof fake.prepared.shell.run>[0]) => {
           clock.advance(SHELL_MS);
+          // The guest transport dropped after the call had already spent its time.
+          if (opts.shellThrows === true) throw new Error("guest shell transport dropped");
           return fake.prepared.shell.run(r);
         },
       },
@@ -153,6 +158,17 @@ describe("#751: hcu+shell rows carry each turn's model and action latency", () =
       { step: 2, modelLatencyMs: MODEL_MS, actionLatencyMs: SHELL_MS },
       { step: 3, modelLatencyMs: MODEL_MS, actionLatencyMs: null },
       { step: null, modelLatencyMs: MODEL_MS, actionLatencyMs: null },
+    ]);
+    expect(isBaselineRow(row)).toBe(true);
+  });
+
+  it("a shell call that throws is still timed: the time it spent before failing (V4)", async () => {
+    const row = await hcuRun([{ shell: "sha256", path: DOC }, "done"], { shellThrows: true });
+    // The failed call ends the trial fail-closed (unaudited); the claim turn never comes.
+    expect(row.steps).toBe(1);
+    expect(row.deviations).toContain("shell-audit-incomplete");
+    expect(row.stepLatency).toEqual([
+      { step: 1, modelLatencyMs: MODEL_MS, actionLatencyMs: SHELL_MS },
     ]);
     expect(isBaselineRow(row)).toBe(true);
   });

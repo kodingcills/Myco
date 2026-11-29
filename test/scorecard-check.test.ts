@@ -101,6 +101,39 @@ describe("scorecard-check", () => {
     );
   }, 120_000);
 
+  // #784: row 7 cites code by symbol. Each citation is a checked claim: going back to a line
+  // number (or naming another symbol) fails, so the citation cannot silently drift.
+  it.each([
+    [
+      "(`falseSuccess` in `src/baseline/index.ts`)",
+      "(`src/baseline/index.ts:84`)",
+      /^MISMATCH row 7: code ref \(`falseSuccess` in `src\/baseline\/index\.ts`\)/,
+    ],
+    [
+      "(`runC1Trial` in `src/baseline/c1-trial.ts`)",
+      "(`src/baseline/c1-trial.ts:63`)",
+      /^MISMATCH row 7: code ref \(`runC1Trial` in `src\/baseline\/c1-trial\.ts`\)/,
+    ],
+    [
+      "(`STEP_BUDGET` in `src/baseline/c1-trial.ts`)",
+      "(`STEP_BUDGETS` in `src/baseline/c1-trial.ts`)",
+      /^MISMATCH row 7: code ref \(`STEP_BUDGET` in `src\/baseline\/c1-trial\.ts`\)/,
+    ],
+  ])(
+    "fails when row 7's symbol citation %s changes",
+    (from, to, line) => {
+      const result = checkMutated(mutate(readFileSync(SCORECARD, "utf8"), from, to));
+      expect(result.status).toBe(1);
+      // The code-ref check fails first. A mutated c1-trial citation also un-covers the pinned
+      // word `c1-trial`, so the identifier-word sweep may report it as well.
+      expect(result.mismatch[0]).toMatch(line);
+      expect(result.mismatch.slice(1).every((m) => /^MISMATCH row 7: identifier words/.test(m))).toBe(
+        true,
+      );
+    },
+    120_000,
+  );
+
   // TIF-211: row7-compare --check reads only the `| 7 |` row. These figures outside it
   // (the slots table, the cap total, the unruled-row count) are guarded here instead.
   it.each([

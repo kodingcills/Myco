@@ -63,6 +63,7 @@ import { configSha256, PILOT_MODEL, type PilotConfig } from "../../src/pilot/con
 import { fakeDriver, virtualClock } from "../../src/pilot/dry-run.ts";
 import { correctionsArgs } from "../../src/pilot/launch.ts";
 import { loadLedger, PROGRESS_FILE } from "../../src/pilot/ledger.ts";
+import { phasesMatchWallClock } from "../../src/pilot/phase-timing.ts";
 import {
   HarnessFault,
   liveExperimentRefusals,
@@ -95,9 +96,10 @@ function run(
     liveLaunchSha256?: string;
     launchRealTrials?: boolean;
     crashPoint?: (step: RecordStep, trialKey: string) => void;
+    clock?: ReturnType<typeof virtualClock>;
   } = {},
 ) {
-  const clock = virtualClock(0);
+  const clock = extra.clock ?? virtualClock(0);
   return runAbStage({
     repoRoot: ROOT,
     published: PUBLISHED,
@@ -774,6 +776,36 @@ describe("pacing, resume, #518 ledger and anchor", () => {
     const m = exportAbPack(out, 0, pack, ROOT);
     const counts = Object.values(m.attemptLedgers).map((l) => l.unclassifiedFaultEnds);
     expect(counts.reduce((a, b) => a + b, 0)).toBe(1);
+  });
+
+  // #784 (V10): the A/B's simulated driver passes the inner transport's phases through, so an
+  // A/B dry-run row carries the same #751 per-phase timing as a pilot row, in both arms.
+  it("an A/B dry-run row carries the #751 phases, in both arms (V10)", {
+    timeout: 60_000,
+  }, async () => {
+    const out = tmp("myco-ab-phases-");
+    const clock = virtualClock(0);
+    const phaseMs = {
+      resetMs: 158_000,
+      deployMs: 61_000,
+      openMs: 9_000,
+      seedMs: 22_000,
+      agentMs: 5_300,
+      modelMs: 5_220,
+      captureMs: 1_100,
+    };
+    const driver = abFakeDriver(fakeDriver({ phaseMs, advance: clock.advance }));
+    expect(await run(out, 0, { driver, clock, maxChunks: 1 })).toMatchObject({ chunksRun: 1 });
+    const root = stageRoot(out, 0);
+    for (const arm of ["on", "off"]) {
+      const ends = loadLedger(join(root, arm, PROGRESS_FILE)).ends;
+      expect(ends.length).toBeGreaterThan(0);
+      for (const e of ends) {
+        expect(e.outcome).toBe("decided");
+        expect(e.armRow?.cost).toMatchObject({ ...phaseMs, postStopGateMs: 0, unphasedMs: 0 });
+        expect(phasesMatchWallClock(e.armRow?.cost as BenchmarkArmRow["cost"])).toBe(true);
+      }
+    }
   });
 
   it("closes a crashed attempt in #518's ledger, starting it first if needed", () => {

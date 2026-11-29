@@ -80,6 +80,7 @@ import {
   NO_TRANSPORT_PHASES,
   type PhaseTimingFields,
   type TransportPhases,
+  unphasedMs,
 } from "./phase-timing.ts";
 import { GATE_CHECK_FILE, gateCheckRecord } from "./plumbing.ts";
 
@@ -656,12 +657,13 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
       const timing = (wallEndAt: number): PhaseTimingFields => {
         const s = captureStartAt as number | null;
         const e = captureEndAt as number | null;
-        return {
+        const phases = {
           ...(inner.phases?.() ?? NO_TRANSPORT_PHASES),
           captureMs: s === null || e === null ? null : e - s,
           postStopGateMs: e === null ? null : wallEndAt - e,
-          ...start,
         };
+        // #784 (N5): the explicit residual, from the same clock reads as the wall clock.
+        return { ...phases, ...start, unphasedMs: unphasedMs(phases, wallEndAt - t0) };
       };
       /** The row's cost: the wall clock and the #751 phases read at the same instant. */
       const costOf = (modelUsd: number | null): BenchmarkArmRow["cost"] => {

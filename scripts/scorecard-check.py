@@ -878,13 +878,24 @@ def check_row_7(r: Report, doc: Path, scorecard, row7, v3: dict) -> None:
     r.quote("7", "falseSuccess and audited", "falseSuccess {}/{}, but {} of {} audited", false_n, len(rows), audited, len(rows),
             source=src + " falseSuccess, audited")
     r.quote("7", "ledger sha256", "(sha256 `{}…{}`)", ext["sourceSha256"][:8], ext["sourceSha256"][-6:], source=src + " sourceSha256")
-    for path, line, needle, label in (
-        ("src/baseline/index.ts", 84, "falseSuccess", "`src/baseline/index.ts:84`"),
-        ("src/baseline/c1-trial.ts", 63, "step-budget-asymmetry", "`src/baseline/c1-trial.ts:63`"),
-        ("src/baseline/c1-trial.ts", 17, "STEP_BUDGET", "`c1-trial.ts:17`"),
+    # #784: row 7 cites code by symbol, not by line, so an unrelated edit cannot move a citation.
+    # Each check finds the symbol's declaration in the cited file (and, for runC1Trial, the
+    # deviation inside that function's own body).
+    index_ts = (ROOT / "src/baseline/index.ts").read_text()
+    c1_ts = (ROOT / "src/baseline/c1-trial.ts").read_text()
+    run_c1 = re.search(r"^export async function runC1Trial\(.*?^}$", c1_ts, re.S | re.M)
+    for label, ok, source in (
+        ("(`falseSuccess` in `src/baseline/index.ts`)",
+         re.search(r"^export function falseSuccess\(", index_ts, re.M) is not None,
+         "src/baseline/index.ts declares export function falseSuccess"),
+        ("(`runC1Trial` in `src/baseline/c1-trial.ts`)",
+         run_c1 is not None and '"step-budget-asymmetry"' in run_c1.group(0),
+         "src/baseline/c1-trial.ts: runC1Trial's body records \"step-budget-asymmetry\""),
+        ("(`STEP_BUDGET` in `src/baseline/c1-trial.ts`)",
+         re.search(r"^export const STEP_BUDGET = \d+;", c1_ts, re.M) is not None,
+         "src/baseline/c1-trial.ts declares export const STEP_BUDGET"),
     ):
-        text = (ROOT / path).read_text().splitlines()
-        r.check("7", f"code ref {label}", len(text) >= line and needle in text[line - 1], f"{path} line {line} contains {needle!r}", doc=label)
+        r.check("7", f"code ref {label}", ok, source, doc=label)
     micros = sum(x["micros"] for x in rows.values())
     budget = BUDGET_NOTE.read_text()
     prior_micros = int(grab(r"prior committed\s+([\d,]+) u\$", budget, default="0").replace(",", ""))

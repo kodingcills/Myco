@@ -27,6 +27,7 @@ import {
   phaseSumMs,
   phasesMatchWallClock,
   SUMMED_PHASES,
+  unphasedMs,
 } from "../../src/pilot/phase-timing.ts";
 import { HarnessFault, runPilot } from "../../src/pilot/runner.ts";
 import { type GuestChannel, liveVmDriver, type VmBackend } from "../../src/pilot/vm-capture.ts";
@@ -88,6 +89,8 @@ describe("#751 done-when: on a simulated run the phase fields sum to wallClockS 
         modelMs: PHASES.modelMs,
         captureMs: PHASES.captureMs,
         postStopGateMs: 0,
+        // #784 (N5): the explicit residual; no time is spent outside a phase here.
+        unphasedMs: 0,
       });
       const wallMs = (c.wallClockS as number) * 1000;
       expect(wallMs).toBeGreaterThan(250_000);
@@ -124,6 +127,8 @@ describe("#751 done-when: on a simulated run the phase fields sum to wallClockS 
     const c = decidedCosts(dir)[0] as Cost;
     expect((c.wallClockS as number) * 1000 - (phaseSumMs(c) as number)).toBeCloseTo(2_000, 6);
     expect(phasesMatchWallClock(c)).toBe(false);
+    // #784 (N5): the row itself names the 2 s that no phase covers.
+    expect(c.unphasedMs).toBe(2_000);
   });
 
   it("phasesMatchWallClock: the tolerance is 1 s, and an incomplete phase set is null", () => {
@@ -185,8 +190,61 @@ describe("#751: a faulted attempt keeps the phases it reached", () => {
       modelMs: null,
       captureMs: null,
       postStopGateMs: null,
+      // #784 (N5): a phase was not reached, so there is no residual to state.
+      unphasedMs: null,
     });
     expect(phasesMatchWallClock(faulted?.row.cost as Cost)).toBeNull();
+  });
+});
+
+describe("#784 (N5): an explicit residual for time outside every phase", () => {
+  it("unphasedMs is wall minus the summed phases, signed, and null when a phase is missing", () => {
+    const phases = {
+      resetMs: 4_000,
+      deployMs: 2_000,
+      openMs: 1_000,
+      seedMs: 1_000,
+      agentMs: 1_000,
+      captureMs: 500,
+      postStopGateMs: 500,
+    };
+    expect(unphasedMs(phases, 10_000)).toBe(0);
+    expect(unphasedMs(phases, 12_345)).toBe(2_345);
+    // A phase clock ahead of the wall clock shows as a negative residual, never clamped.
+    expect(unphasedMs(phases, 9_000)).toBe(-1_000);
+    // modelMs is inside agentMs: it does not count.
+    expect(unphasedMs({ ...phases, modelMs: 7_000 } as typeof phases, 10_000)).toBe(0);
+    for (const k of SUMMED_PHASES) {
+      expect(unphasedMs({ ...phases, [k]: null }, 10_000)).toBeNull();
+      const { [k]: _gone, ...rest } = phases;
+      expect(unphasedMs(rest, 10_000)).toBeNull();
+    }
+  });
+
+  it("on every row the residual and the 1 s rule agree: |unphasedMs| <= 1000 iff the sum matches", async () => {
+    for (const extraMs of [0, 999, 1_000, 1_001, 2_500]) {
+      const dir = tmp();
+      const clock = virtualClock();
+      const inner = fakeDriver({ phaseMs: PHASES, advance: clock.advance });
+      const driver = {
+        ...inner,
+        transport: (ctx: Parameters<typeof inner.transport>[0]) => {
+          const t = inner.transport(ctx);
+          return {
+            ...t,
+            runAgent: async (...a: Parameters<typeof t.runAgent>) => {
+              await t.runAgent(...a);
+              // Unmeasured time after the agent phase ended, before the capture.
+              clock.advance(extraMs);
+            },
+          };
+        },
+      };
+      await dryRun(dir, { clock, pacing: { interTrialDelayS: 0 }, driver });
+      const c = decidedCosts(dir)[0] as Cost;
+      expect(c.unphasedMs).toBe(extraMs);
+      expect(phasesMatchWallClock(c)).toBe(Math.abs(c.unphasedMs as number) <= 1_000);
+    }
   });
 });
 
@@ -215,6 +273,48 @@ describe("#751: the effective trial-start spacing shows whether interTrialDelayS
     expect(costs[0]).toMatchObject({ startWaitMs: 0, startSpacingMs: null });
     for (const c of costs.slice(1))
       expect(c).toMatchObject({ startWaitMs: 0, startSpacingMs: 120_000 });
+  });
+
+  // #784 (V3): the retry of a faulted attempt waits from the fault, not from when the worker
+  // first picked the task up. Every attempt spends 10 s; the first attempt of the first task
+  // faults at its agent start (t = 10 s).
+  const faultOnce = async (fault: HarnessFault) => {
+    const dir = tmp();
+    const clock = virtualClock();
+    let first = true;
+    await dryRun(dir, {
+      clock,
+      pacing: { interTrialDelayS: 90, concurrency: 1 },
+      driver: fakeDriver({
+        phaseMs: { resetMs: 10_000 },
+        advance: clock.advance,
+        beforeAgent: () => {
+          if (!first) return;
+          first = false;
+          throw fault;
+        },
+      }),
+    });
+    const rows = rowsOf(dir);
+    expect(rows[0]?.outcome).toBe("harness-fault");
+    expect(rows[1]?.outcome).toBe("decided");
+    expect(rows[1]?.row.taskId).toBe(rows[0]?.row.taskId);
+    return { faulted: rows[0]?.row.cost as Cost, retry: rows[1]?.row.cost as Cost };
+  };
+
+  it("a retry after a fault: startWaitMs is the wait since the fault (V3)", async () => {
+    const { faulted, retry } = await faultOnce(new HarnessFault("transport-error", "simulated"));
+    expect(faulted).toMatchObject({ startWaitMs: 0, startSpacingMs: null });
+    // Ready again at 10 s (the fault); the 90 s spacing from the start at 0 holds it to 90 s.
+    // Measured from the first pick-up (t = 0), the wait would read 90 000.
+    expect(retry).toMatchObject({ startWaitMs: 80_000, startSpacingMs: 90_000 });
+  });
+
+  it("a retry after a rate-limit back-off: startWaitMs is the back-off (V3)", async () => {
+    const { retry } = await faultOnce(new HarnessFault("rate-limit", "simulated"));
+    // The back-off (300 s, the default `rateLimitBackoffS`) starts at the fault (10 s), so the
+    // retry starts at 310 s after waiting exactly the back-off from the fault.
+    expect(retry).toMatchObject({ startWaitMs: 300_000, startSpacingMs: 310_000 });
   });
 
   it("across workers: with 3 workers and 10 s trials no two starts are under 90 s apart", async () => {
@@ -362,6 +462,8 @@ describe("#751: the live driver measures reset, deploy, open, seed, agent and mo
       // The capture is the host's read-back of the persisted document (0.5 s).
       captureMs: 500,
       postStopGateMs: 0,
+      // #784 (N5): the live driver's phases cover the whole attempt.
+      unphasedMs: 0,
     });
     expect(phaseSumMs(c)).toBe((c.wallClockS as number) * 1000);
     expect(phasesMatchWallClock(c)).toBe(true);
@@ -413,6 +515,17 @@ describe("#751: the fields are additive and optional; old rows stay valid", () =
       expect(validateSchema({ cost: { ...base, [k]: -1 } }, costSchema)).not.toEqual([]);
       expect(validateSchema({ cost: { ...base, [k]: "12" } }, costSchema)).not.toEqual([]);
     }
+    // #784 (N5): the residual is signed (a negative one must show, not be refused).
+    for (const v of [0, 12, -1, null]) {
+      const base = { modelUsd: null, wallClockS: 1, vmS: null };
+      expect(validateSchema({ cost: { ...base, unphasedMs: v } }, costSchema)).toEqual([]);
+    }
+    expect(
+      validateSchema(
+        { cost: { modelUsd: null, wallClockS: 1, vmS: null, unphasedMs: "0" } },
+        costSchema,
+      ),
+    ).not.toEqual([]);
     // Still closed: an unknown cost field is refused.
     expect(
       validateSchema({ cost: { modelUsd: null, wallClockS: 1, vmS: null, fooMs: 1 } }, costSchema),

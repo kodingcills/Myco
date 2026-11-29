@@ -199,6 +199,9 @@ export const benchmarkArmRowSchema: JsonSchema = {
         postStopGateMs: nullableNumber,
         startWaitMs: nullableNumber,
         startSpacingMs: nullableNumber,
+        // #784 (N5): wall clock minus the summed phases, in ms. Signed on purpose: a phase
+        // clock running ahead of the wall clock must show, not be refused or clamped to 0.
+        unphasedMs: { anyOf: [{ type: "number" }, { type: "null" }] },
       },
     },
     /**
