@@ -193,6 +193,17 @@ describe("D3 VE: serial 0 in the 1904 date system is a real day the gate refuses
     expect((await gateOn(bytes, EDIT("joined", "2024-01-01"))).verdict).toBe("refuted");
   });
 
+  it("a fractional 1904 serial 0 (0.5, date-styled) for joined := 1904-01-01: refuted, grader fails", async () => {
+    // #576 round-2 nit 2: through the gate, not only the renderNumber unit row. A serial with
+    // a time of day is not a day, so D4 renders the date-with-time marker and the text diff
+    // refutes it (mutant R2-FRACTION-AS-DAY renders it 1904-01-01 and would verify it).
+    const bytes = variant("D4", '<c r="D4" s="1" t="n"><v>0.5</v></c>', 1904);
+    expect(graderOn(bytes, EDIT("joined", "1904-01-01"))).toBe("fail");
+    const gate = await gateOn(bytes, EDIT("joined", "1904-01-01"));
+    expect(gate.verdict).toBe("refuted");
+    expect(gate.reasons.join(" ")).toContain("TARGET_MISMATCH: cell D4");
+  });
+
   it("1904 serial 0 renders as the day 1904-01-01 and is flagged; 1900 serial 0 stays no day", () => {
     const date = { kind: "date" } as const;
     expect(renderNumber(0, date, 1904)).toBe("1904-01-01");

@@ -41,16 +41,16 @@
  * #547 itself is refused.
  *
  * `main` is the whole command; the file runs it when executed, by any path, a symlinked one
- * included (`entryState` compares real paths). When it cannot tell, it exits 1 with
- * `ENTRY_UNDECIDED` and runs nothing; it never exits 0 without running. Tests call `main` with
+ * included (`scripts/entry-point.ts` compares real paths). When it cannot tell (no
+ * `process.argv[1]` as under `node -e`, or no real path), it exits 1 with `ENTRY_UNDECIDED` and
+ * runs nothing; it never exits 0 without running. Tests call `main` with
  * `Stage0CliSeams` for `stage0` only: they may stand in for the VM, its lock, `claude`, the
  * environment, the committed-file preconditions and the stage runner, never for the commit gate
  * (`launchCommit` and `ci-required-green` always run here, against `git` and `gh` on PATH).
  */
 import { execFileSync } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   AB_DRY_RUN_PLANNER,
   AbRefusal,
@@ -83,6 +83,12 @@ import { realLiveDeps } from "../src/pilot/live-deps.ts";
 import { type LiveDeps, launchAbLive } from "../src/pilot/live-launch.ts";
 import { publishedTasks } from "../src/pilot/reviewed.ts";
 import { DEFAULT_REPO, ghCli, requiredGreen } from "./ci-required-green.ts";
+import {
+  currentEntryState,
+  type EntryState,
+  entryState,
+  entryUndecidedLine,
+} from "./entry-point.ts";
 
 class UsageError extends Error {}
 
@@ -369,51 +375,27 @@ export async function main(
 }
 
 /**
- * #676 round 3 (D3): whether this file is the process's entry script. Node loads a module at its
- * REAL path, while `process.argv[1]` keeps the path as typed (through any symlinked directory),
- * so both sides are compared as real paths (`argv[1]` also with `.ts` added, for an extensionless
- * path). `undecided` when `argv[1]` names a script but no real path can be read for it or for this
- * module: the caller then fails closed (`entryExit`), never exits 0 without running.
+ * #676 round 3 (D3), on the shared helper since #801: whether this file is the process's entry
+ * script comes from `scripts/entry-point.ts` (`entryState`, re-exported here for the tests): real
+ * paths on both sides, `.ts` tried for an extensionless path. `undecided` (no `argv[1]`, or no real
+ * path for either side) fails closed here (`entryExit`): nothing runs, exit 1, never 0.
  */
-export function entryState(
-  moduleUrl: string,
-  argv1: string | undefined,
-): "main" | "imported" | "undecided" {
-  // No script at all (`node -e`, a REPL): this file was imported, not executed.
-  if (argv1 === undefined || argv1 === "") return "imported";
-  const real = (p: string) => {
-    try {
-      return realpathSync(p);
-    } catch {
-      return null;
-    }
-  };
-  const self = real(fileURLToPath(moduleUrl));
-  if (self === null) return "undecided";
-  const typed = resolve(argv1);
-  for (const candidate of [typed, `${typed}.ts`]) {
-    const r = real(candidate);
-    if (r !== null) return r === self ? "main" : "imported";
-  }
-  return "undecided";
-}
+export { entryState };
 
 /** The process exit for an entry state: `main`'s code, none when imported, 1 when undecided. */
 export async function entryExit(
-  state: ReturnType<typeof entryState>,
+  state: EntryState,
   run: () => Promise<number>,
   err: (s: string) => void,
 ): Promise<number | undefined> {
   if (state === "main") return run();
   if (state === "imported") return undefined;
-  err(
-    "m2-corrections-ab-run: ENTRY_UNDECIDED: cannot tell whether this file is the entry script (no real path for process.argv[1]); nothing ran. Run it by its path in the repository\n",
-  );
+  err(entryUndecidedLine("m2-corrections-ab-run"));
   return 1;
 }
 
 const entryCode = await entryExit(
-  entryState(import.meta.url, process.argv[1]),
+  currentEntryState(import.meta.url),
   () => main(process.argv.slice(2)),
   PROCESS_IO.err,
 );
