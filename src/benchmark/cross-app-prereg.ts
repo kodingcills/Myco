@@ -29,8 +29,8 @@
  *   guardrail breached; a parity or assignment check failed; component 2 not shown.
  * - Refused (Part 1 §3 items 2 and 5): a pack whose pre-registration hash, task set or
  *   manifest digest does not match the committed pre-registration, whose prereg commit is
- *   missing or malformed (its format only: the commit is not looked up in git history), or
- *   any simulated row (a planner that is not the pre-registered model id, or a `simulated`
+ *   missing or malformed, whose prereg commit does not hold this pre-registration (the
+ *   caller looks it up in git; the shared guard's rule 3, #652), or any simulated row (a planner that is not the pre-registered model id, or a `simulated`
  *   marker that is present and not exactly `false`).
  * - Lead ruling pending: while the pre-registration's `leadRulingPending` is not an empty
  *   array, nothing is analysed and the decision is `lead-ruling-pending`, never `shown`.
@@ -40,13 +40,23 @@
  * Not in p-v1's pack or analysis: wall time and cost per verified task (spec-2 §P lists them
  * as secondary). Steps per verified task is computed; the prereg says the other two are not.
  *
+ * - Shared guard (#652): `guardCapabilityAnalysis` runs before any decision, and the decision
+ *   is `shown` only through `guardedVerdict`. A blocker the guard finds that this module's own
+ *   checks did not is reported in the guard's words.
+ *
  * Self-contained on purpose: the pre-registration pins this file's SHA-256, so it imports no
- * repo module whose change could alter the analysis without changing that digest. It reads
- * counts only; it imports nothing from the gate or the grader.
+ * repo module whose change could alter the analysis without changing that digest, except the
+ * shared guard, which the pre-registration pins too (`analysis.modules`). It reads counts
+ * only; it imports nothing from the gate or the grader.
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import {
+  CAPABILITY_ANALYSIS_GUARD_PATH,
+  guardCapabilityAnalysis,
+  guardedVerdict,
+} from "../capability/analysis-guard.ts";
 
 export const P_PREREG_SCHEMA = "myco.capability-prereg/1" as const;
 export const P_PACK_SCHEMA = "myco.cross-app.p-pack/1" as const;
@@ -89,6 +99,8 @@ export interface PPrereg {
     readonly moduleSha256: string;
     readonly script: string;
     readonly scriptSha256: string;
+    /** Further modules the analysis imports, each pinned (the shared guard, #652). */
+    readonly modules: readonly { readonly path: string; readonly sha256: string }[];
   };
   /**
    * Values proposed but not yet ratified by the lead. The analysis refuses to decide (decision
@@ -534,6 +546,19 @@ export function loadPPrereg(repoRoot: string): LoadedPPrereg {
     problems.push("ANALYSIS_MODULE_SHA256");
   if (sha256Hex(read(P_ANALYSIS_SCRIPT)) !== prereg.analysis.scriptSha256)
     problems.push("ANALYSIS_SCRIPT_SHA256");
+  const modules = Array.isArray(prereg.analysis.modules) ? prereg.analysis.modules : [];
+  const guardPin = modules.find((m) => m?.path === CAPABILITY_ANALYSIS_GUARD_PATH);
+  if (guardPin === undefined) problems.push("ANALYSIS_GUARD_NOT_PINNED");
+  for (const m of modules) {
+    let bytes: Buffer | null = null;
+    try {
+      bytes = typeof m?.path === "string" ? read(m.path) : null;
+    } catch {
+      bytes = null;
+    }
+    if (bytes === null || sha256Hex(bytes) !== m.sha256)
+      problems.push(`ANALYSIS_MODULES_SHA256 ${String(m?.path)}`);
+  }
   return { prereg, hash, problems };
 }
 
@@ -544,10 +569,32 @@ const EVIDENCE_USE = "experiment-only (never R1 evidence)" as const;
 /**
  * Judge a pack against pre-registration p-v1. `committedHash` is the pre-registration hash of
  * the committed `prereg.json` (computed by the caller from the file, never taken from the
- * pack).
+ * pack). `preregHashAtCommit` returns the pre-registration hash as committed at a commit, or
+ * null when that commit does not hold it (the command line reads `git show`).
  */
-export function analyzePPack(pack: PPack, prereg: PPrereg, committedHash: string): PResult {
+export function analyzePPack(
+  pack: PPack,
+  prereg: PPrereg,
+  committedHash: string,
+  preregHashAtCommit: (commit: string) => string | null,
+): PResult {
   const refused = refusals(pack, prereg, committedHash);
+  // The shared capability-analysis guard (#652), before any decision.
+  const guard = guardCapabilityAnalysis({
+    prereg,
+    preregHash: committedHash,
+    packs: [
+      {
+        recordedHash: pack.preregSha256,
+        committedHash:
+          typeof pack.preregCommit === "string" && /^[0-9a-f]{40}$/.test(pack.preregCommit)
+            ? preregHashAtCommit(pack.preregCommit)
+            : null,
+      },
+    ],
+    rows: Array.isArray(pack.trials) ? pack.trials : [],
+  });
+  if (guard.refused && refused.length === 0) refused.push(...guard.reasons);
   if (refused.length > 0)
     return { decision: "refused", reasons: refused, evidenceUse: EVIDENCE_USE };
   // No decision while any pre-registered value awaits the lead (fail closed on a bad field).
@@ -558,6 +605,12 @@ export function analyzePPack(pack: PPack, prereg: PPrereg, committedHash: string
       reasons: [
         Array.isArray(pending) ? `LEAD_RULING_PENDING ${pending.length}` : "LEAD_RULING_FIELD",
       ],
+      evidenceUse: EVIDENCE_USE,
+    };
+  if (guard.pending.length > 0)
+    return {
+      decision: "lead-ruling-pending",
+      reasons: [...guard.reasons],
       evidenceUse: EVIDENCE_USE,
     };
   const design = designProblems(pack, prereg);
@@ -604,8 +657,9 @@ export function analyzePPack(pack: PPack, prereg: PPrereg, committedHash: string
     component2 = ratioUpper95 < prereg.bar.ratioUpperBoundBelow ? "shown" : "not-shown";
     if (component2 === "not-shown") reasons.push(`RATIO_UPPER95 ${ratioUpper95}`);
   }
+  if (!guard.mayShow && reasons.length === 0) reasons.push(...guard.reasons);
   return {
-    decision: component1 === "shown" && component2 === "shown" ? "shown" : "not-shown",
+    decision: guardedVerdict(guard, component1 === "shown" && component2 === "shown"),
     reasons,
     evidenceUse: EVIDENCE_USE,
     arms,

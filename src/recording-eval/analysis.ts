@@ -33,8 +33,13 @@
  * other bytes; when a workflow came from an undeclared recording; and, with `evidence`, when
  * any planner or demonstration is simulated (capability-spec §3.5). A trial or grade row that
  * carries a `simulated` field other than exactly `false` is refused `ROW_SIMULATED`, with or
- * without `evidence`.
+ * without `evidence`. A pack whose recorded commit does not hold this pre-registration is
+ * refused `PREREG_COMMIT_MISMATCH`.
+ *
+ * **Shared guard** (#652): `guardCapabilityAnalysis` runs before any decision, its pending
+ * list joins this track's, and `barShown` goes through `guardedVerdict`.
  */
+import { guardCapabilityAnalysis, guardedVerdict } from "../capability/analysis-guard.ts";
 import { assertClean } from "../recording/scrub.ts";
 import { canonicalSha256, sha256Hex } from "./canonical.ts";
 
@@ -56,6 +61,7 @@ const pendingText = (n: number) =>
 export const REFUSAL_CODES = [
   "PREREG_SHAPE",
   "PREREG_HASH_MISMATCH",
+  "PREREG_COMMIT_MISMATCH",
   "MANIFEST_SHAPE",
   "MANIFEST_HASH_MISMATCH",
   "PACK_SHAPE",
@@ -460,6 +466,11 @@ export interface RAnalysisInput {
   readonly evidence: boolean;
   /** Extra exact-substring markers for the planted-marker scan. */
   readonly markers?: readonly string[];
+  /**
+   * The pre-registration hash as committed at a commit, or null when that commit does not
+   * hold it (the CLI reads `git show <commit>:<prereg.json>`; the shared guard's rule 3).
+   */
+  readonly preregHashAtCommit: (commit: string) => string | null;
 }
 
 export interface ArmRate {
@@ -592,6 +603,17 @@ export function analyseRPack(input: RAnalysisInput): RAnalysis {
   const pack = input.pack;
   const codes = new Set<RRefusalCode>();
   if (pack.preregHash !== preregHash) codes.add("PREREG_HASH_MISMATCH");
+  // The shared capability-analysis guard (#652), before any decision. Its refusal is either
+  // the hash mismatch above or a frozen commit that does not hold this pre-registration.
+  const guard = guardCapabilityAnalysis({
+    prereg: input.prereg,
+    preregHash,
+    packs: [
+      { recordedHash: pack.preregHash, committedHash: input.preregHashAtCommit(pack.preregCommit) },
+    ],
+    rows: [...input.trials, ...input.grades],
+  });
+  if (guard.refused && !codes.has("PREREG_HASH_MISMATCH")) codes.add("PREREG_COMMIT_MISMATCH");
   if (
     pack.taskSetVersion !== prereg.taskSetVersion ||
     pack.manifestSha256 !== prereg.manifestSha256
@@ -770,7 +792,8 @@ export function analyseRPack(input: RAnalysisInput): RAnalysis {
   const simulatedPack = simulated.length > 0 || anySimDemo;
   const isEvidence = input.evidence && !simulatedPack;
   const label = simulatedPack ? SIMULATED_LABEL : input.evidence ? null : NOT_EVIDENCE_LABEL;
-  const pending = prereg.leadRulingPending.length;
+  // Every pending item, this track's list and any other list the shared guard reads.
+  const pending = new Set([...prereg.leadRulingPending, ...guard.pending]).size;
   // What keeps a computed comparison from being a result: never "shown" while any applies.
   const blockers = [label, pending > 0 ? pendingText(pending) : null].filter(
     (b): b is string => b !== null,
@@ -785,12 +808,15 @@ export function analyseRPack(input: RAnalysisInput): RAnalysis {
         };
   const markersClean = markerFinding === null;
   const barShown =
-    isEvidence &&
-    pending === 0 &&
-    prerequisiteHeld &&
-    falseAccepts === 0 &&
-    markersClean &&
-    primary?.shown === true;
+    guardedVerdict(
+      guard,
+      isEvidence &&
+        pending === 0 &&
+        prerequisiteHeld &&
+        falseAccepts === 0 &&
+        markersClean &&
+        primary?.shown === true,
+    ) === "shown";
   const primaryOut = withheld(primary);
   const breach = !prerequisiteHeld
     ? "not shown: prerequisite failed (an uncertified derived oracle verified or was not refused)"

@@ -152,9 +152,15 @@
   "evidence": "Experiment rows only, never R1 evidence (capability-spec-2 §1.5). Simulated rows never count. No run until the lead's GO for track P.",
   "analysis": {
     "module": "src/benchmark/cross-app-prereg.ts",
-    "moduleSha256": "d73c61334115edbeab1de7bcbb62a66bdfe5271512a7e47a18ae7ea9c463fe73",
+    "moduleSha256": "927e79cfd6ce0d9cc88e8ea21bc9448db340de8ea50e7bc1412cf70ef15c43da",
     "script": "scripts/cross-app-prereg.ts",
-    "scriptSha256": "40eddedea96d2d4842b4431addc132eb996e3cc71bbca445845166137bcd0fcf",
+    "scriptSha256": "c32099739a8798f72ee4f0069024343b3c677b65c3f27a6ee31db8598baf9b4c",
+    "modules": [
+      {
+        "path": "src/capability/analysis-guard.ts",
+        "sha256": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358"
+      }
+    ],
     "packSchema": "myco.cross-app.p-pack/1",
     "command": "npx tsx scripts/cross-app-prereg.ts analyze <pack.json>"
   },

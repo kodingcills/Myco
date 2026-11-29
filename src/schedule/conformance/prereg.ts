@@ -33,6 +33,7 @@ export const CASES_PATH = `${CORPUS_DIR}/cases.jsonl`;
 export const MANIFEST_PATH = `${CORPUS_DIR}/manifest.json`;
 export const ANALYSIS_SCRIPT = "scripts/s-v1-analysis.ts";
 export const ANALYSIS_MODULES = [
+  "src/capability/analysis-guard.ts",
   "src/schedule/conformance/analysis.ts",
   "src/schedule/conformance/canonical.ts",
   "src/schedule/conformance/prereg.ts",
