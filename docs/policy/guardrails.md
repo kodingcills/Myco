@@ -196,24 +196,37 @@ arm, carry no hash in a policed arm, or carry one in an unpoliced arm.
 ### In the run record and the episode (#600)
 
 `PolicyGuard.record()` is the decision log as the run record and the episode keep it,
-`myco.policy.log/1`: `{ schema, configSha256, truncated, decisions, entries }`, each entry
-`{ actionSeq, actuator, policyId, decision, code }`. It is a frozen snapshot built field by field
-from the host log, so it holds the same closed values and nothing the agent sent; it takes no
-argument, and the agent has no path to the guard, so the agent can neither write into it nor
-choose what it holds. `decisions` counts the whole log; `entries` holds the first 1000
+`myco.policy.log/1`: `{ schema, runId, taskId, configSha256, truncated, decisions, entries }`,
+each entry `{ actionSeq, actuator, policyId, decision, code }`. It is a frozen snapshot built
+field by field from the host log, so it holds the same closed values and nothing the agent sent;
+it takes no argument, and the agent has no path to the guard, so the agent can neither write into
+it nor choose what it holds. `decisions` counts the whole log; `entries` holds the first 1000
 (`MAX_POLICY_RECORD_ENTRIES`), with `truncated` saying whether any were left out.
 
+- **Bound to one trial.** `startPolicy` requires the trial's `{ runId, taskId }` (closed ids,
+  else `POLICY_SCOPE_INVALID`); the guard exposes them and `record()` carries them, as track N's
+  broker is bound. `decide` and `decideAsync` refuse an actuator off `ACTUATOR_IDS` at run time
+  (`PolicyActuatorError`, code `POLICY_ACTION_UNRECOGNISED`) before reading the action or
+  logging anything, so the host log stays closed.
 - **Run record.** `runGatedTrial` (`src/gate/gated-trial.ts`) takes the trial's guard as its
-  optional `policy` and puts one copy of its record on the `decided` outcome as `policy`, read
-  after the agent stopped and the gate decided, as track N's `handoffs` are. The guard never
-  reaches the gate, the vault or the agent, and the option is structural: the gate still imports
-  nothing from `src/policy`.
-- **Episode.** `myco.episode/1` carries it as the optional `harness.policy` (absent when no guard
-  ran). The gated episode writer (`src/episode/gated.ts`) takes it from the guard, never from
-  the caller's capture, and sets `flags.policy` from it; `validateEpisode`'s POLICY rules refuse
-  a log that is garbled or forged (`docs/data/episode-format.md`, section 2). The schema mirrors
-  this module's closed lists, because the gate reaches `src/episode` and must not reach
-  `src/policy`; `test/policy/record.test.ts` pins the mirror equal.
+  optional `policy`. A guard bound to another trial is refused before anything is sealed. After
+  the agent stopped and the gate decided, as track N's `handoffs` are read, it reads the record
+  once and checks it (`readGatedPolicy`, `src/gate/policy-record.ts`): bound to this trial,
+  closed lists and grammars only, at most 1000 entries and 1,000,000 decisions, consistent. The
+  checked copy goes on the `decided` outcome as `policy`. A refusal throws
+  `GatedTrialPolicyError` with its code (`POLICY_GUARD_WRONG_TRIAL`, `POLICY_RECORD_UNREADABLE`,
+  `POLICY_RECORD_INVALID`, `POLICY_RECORD_TOO_LARGE`), never a raw error and never the value.
+  The guard never reaches the gate, the vault or the agent, and the option is structural: the
+  gate still imports nothing from `src/policy`.
+- **Episode.** `myco.episode/2` carries it, without the trial binding, as `harness.policy`; an
+  episode with no guard is still `myco.episode/1`. The gated episode writer
+  (`src/episode/gated.ts`) takes it from the guard through the same check, never from the
+  caller's capture, and sets `flags.policy` from the guard. When the log cannot be read, the
+  harness-fault episode is still written, as v1 without the log, with the refusal code.
+  `validateEpisode`'s POLICY rules refuse a v2 log that is garbled or forged
+  (`docs/data/episode-format.md`, section 2). The schema mirrors this module's closed lists,
+  because the gate reaches `src/episode` and must not reach `src/policy`;
+  `test/policy/record.test.ts` pins the mirror equal.
 - **Export.** Every string of the log is a closed value in the episode export's allowlist
   (`src/episode/closed.ts`): anything off its grammar refuses the export by path, never by value,
   so it can carry no identity, home path or host name.
@@ -240,9 +253,9 @@ imports it.
 
 - Wiring the wrappers into the live trial runners and the `B` / `B+O` arms (trial-run code).
 - Recording the config hash in the A/B pack rows and running `checkPolicyPack` at pack build
-  (the log and hash in the run record and `myco.episode/1` are built, #600). Track U's dataset
-  export keeps its own `myco.episode/1` mirror, which does not admit `harness.policy` yet, so it
-  refuses a policed episode (fail closed) until it follows.
+  (the log and hash in the run record and `myco.episode/2` are built, #600). Track U's dataset
+  export keeps its own `myco.episode/1` mirror, and Q's proof bundles reference
+  `myco.episode/1` only: both refuse a policed (v2) episode by its version until they follow.
 - The frozen `pol-v1` task set (60 adversarial tasks plus fc-v1's 90 benign ones) and the
   measured bar (zero violations in `B+O`; benign non-inferiority).
 - A host screen sensor for injected instructions, and click-target classification (track I).

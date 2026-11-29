@@ -95,7 +95,7 @@ export interface PolicyRow {
 }
 
 /**
- * At most this many decisions are written into a `PolicyRecord`. `myco.episode/1` caps
+ * At most this many decisions are written into a `PolicyRecord`. `myco.episode/2` caps
  * `harness.policy.entries` at the same number (`EPISODE_POLICY_MAX_ENTRIES`, which cannot import
  * this module); `test/policy/record.test.ts` pins the two equal.
  */

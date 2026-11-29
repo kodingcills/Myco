@@ -3,7 +3,7 @@ import { HARNESS_CLASSES } from "./m2-evidence.ts";
 import type { JsonSchema } from "./validate.ts";
 
 /**
- * The canonical episode format, `myco.episode/1` (data capture track; docs/data/episode-format.md).
+ * The canonical episode format, `myco.episode/1` and `myco.episode/2` (data capture track; docs/data/episode-format.md).
  *
  * One episode is one attempt at one task, saved after it ends: the task (by id and hashes),
  * the agent's ordered actions, what was observed (screenshots and structured state as
