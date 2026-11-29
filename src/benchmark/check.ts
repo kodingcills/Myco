@@ -105,6 +105,12 @@ export interface BenchmarkArmRow {
     readonly arm: "on" | "off";
     readonly seed: string;
   };
+  /**
+   * Only on rows from a Windows-path plumbing check (#756): one trial run to show the agent
+   * acted, the gate fired and the evaluator scored. Never evidence, never cited as a number:
+   * `plumbingRowsError` refuses them in every check and every pack.
+   */
+  readonly plumbing?: true;
 }
 
 /** Any row `myco.benchmark.arm-row/1` admits: an R1-path row or a capability-arm row. */
@@ -298,6 +304,22 @@ export function experimentRowsError(rows: readonly LedgerArmRow[]): string | nul
 }
 
 /**
+ * Rows from a Windows-path plumbing check (#756; `src/pilot/plumbing.ts`) carry
+ * `plumbing: true`. They show the plumbing works, nothing more: never evidence, never cited as a
+ * number. `checkBenchmark` refuses them in EVERY mode (not only under `evidence: true`), and
+ * `checkPack` refuses them in every pack. The input is read raw, so a row that fails the schema
+ * (`plumbing: false`, a string, ...) still counts as marked: any `plumbing` key refuses the row.
+ */
+export function plumbingRowsError(rows: readonly unknown[]): string | null {
+  const marked = rows.filter(
+    (r) => r !== null && typeof r === "object" && Object.hasOwn(r as object, "plumbing"),
+  ) as { trialKey?: unknown }[];
+  if (marked.length === 0) return null;
+  const keys = marked.slice(0, 5).map((r) => String(r.trialKey));
+  return `${marked.length} plumbing-check row(s) (${keys.join(", ")}${marked.length > 5 ? ", ..." : ""}): a plumbing check is never evidence and never cited as a number`;
+}
+
+/**
  * R1 evidence is measured with the gate's agent-safe corrections OFF (M2 scope add B; #514
  * round 1, D1). A row whose gate had corrections on ran a different gate (it hands the agent
  * typed notes and invites a retry), so it never counts as evidence: `checkBenchmark` refuses
@@ -400,6 +422,9 @@ export function checkBenchmark(
     const signalled = agentCheckRowsError(rows, what);
     if (signalled !== null) errors.push(signalled);
   }
+  // #756: plumbing-check rows are never evidence and never cited as numbers, in any mode.
+  const plumbingRows = plumbingRowsError(armInput);
+  if (plumbingRows !== null) errors.push(plumbingRows);
   if (armInput.length === 0) errors.push("arm ledger is empty");
   if (options.evidence === true) {
     const unproven = armRows.filter((r) => !EVIDENCE_PLANNERS.has(r.plannerModelId));
