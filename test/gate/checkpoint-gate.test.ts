@@ -469,7 +469,7 @@ describe("on: the done -> refuted -> retry -> verified story from sealed checkpo
     expect(calls[0]?.reasons.join("\n")).not.toContain(base);
     expect(calls[1]?.verdict).toBe("verified");
     expect(run.events[0]).toMatchObject({ case: "copy-failed" });
-    expect(String((run.events[0]?.error as Error).message)).toContain("secret/path");
+    expect(String((run.events[0]?.error as Error | undefined)?.message)).toContain("secret/path");
   });
 
   it("a copy without the state file, or of the wrong type, is a copy failure", async () => {
