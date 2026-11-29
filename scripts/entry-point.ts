@@ -14,11 +14,13 @@
  * - `undecided`: anything else: no `argv[1]` or an empty one (`node -e`, a REPL), a module URL
  *   that is not a file, no real path for either side. Nothing runs; `ENTRY_UNDECIDED` is
  *   printed on stderr and the exit code is 1. So importing one of these scripts under
- *   `node -e` (no `argv[1]`, or an extra argument in its place) now exits 1 with
- *   `ENTRY_UNDECIDED` instead of doing nothing and exiting 0.
+ *   `node -e` (no `argv[1]`, or an extra argument that names no file) now exits 1 with
+ *   `ENTRY_UNDECIDED` instead of doing nothing and exiting 0. An extra argument that names an
+ *   existing file is `imported`: nothing runs and the exit code is untouched.
  *
  * Scripts call `isEntryPoint(import.meta.url)` (or `currentEntryState` when they own the exit
- * code); none reads `process.argv[1]` itself. `test/entry-point.test.ts` pins that.
+ * code); none reads `process.argv[1]` itself. `test/entry-point.test.ts` scans `scripts/` and
+ * `.github/scripts/` for hand-written checks; its doc comment says which ones it cannot see.
  */
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
