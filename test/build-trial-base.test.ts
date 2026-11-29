@@ -591,7 +591,10 @@ describe("guest-maintenance.ps1 error mode and idle loop (exact)", () => {
  *   - M10/M11/M16: a deadline pushed out by a suffix or a later reassignment.
  *   - M12/M13 (check), M3 (scan), M4 (disable), M14 (ngen): stages that were never pinned.
  * Each stage runs as its own `powershell -File ... -Stage <name>` process and exits at its end, so
- * only the code before the first stage runs for every stage; it is pinned exactly here too.
+ * only the code before the first stage runs for every stage; it is pinned exactly here too. #886
+ * round 1 D1: the read-only `state` stage is the first stage, so code placed in its region after an
+ * early closing brace would run for every later stage; it is pinned exactly as well. With the preamble
+ * and all seven stages pinned, every comment-stripped code line of the script is pinned.
  */
 describe("guest-maintenance.ps1 preambles, helpers and every build stage (exact, #571)", () => {
   const ps = readFileSync(join(ROOT, "scripts", "trial-base", "guest-maintenance.ps1"), "utf8");
@@ -626,8 +629,9 @@ describe("guest-maintenance.ps1 preambles, helpers and every build stage (exact,
         (s) => `if ($Stage -eq '${s}') {`,
       ),
     );
-    // Nothing sits between one stage's closing brace and the next stage (or after the last one),
-    // so no top-level code can run after a stage's own exit path is reached.
+    // Each stage region ends with its own exit and closing brace. This alone does not stop code from
+    // closing a stage early and sitting before that tail; the exact pin of each of the seven stages
+    // below does, so together with the preamble pin every code line of the script is pinned.
     for (const name of ["state", "signatures", "idle", "scan", "disable", "check"]) {
       expect(stageLines(name).slice(-2)).toEqual(["exit 0", "}"]);
     }
@@ -726,6 +730,63 @@ describe("guest-maintenance.ps1 preambles, helpers and every build stage (exact,
     const alias = /(?<![\w$:.-])(sv|set|nv|clv|rv|gv)(?![\w-])/i;
     const reflective = /\[ref\]|\bPSVariable\b|\$ExecutionContext\b|\b(Invoke-Expression|iex)\b/i;
     expect(code.filter((l) => cmdlet.test(l) || alias.test(l) || reflective.test(l))).toEqual([]);
+  });
+
+  // #886 D1: the read-only diagnostics stage. It is the first stage, so a line added to its region (a
+  // function shadowing a cmdlet, `$Stage = ...`, an `if ($Stage -ne 'state') { exit 0 }`) would run for
+  // every later stage; pinning it exactly leaves no code line of the script unpinned.
+  it("state stage is exactly this (read-only diagnostics JSON)", () => {
+    expect(stageLines("state")).toEqual([
+      "if ($Stage -eq 'state') {",
+      "$mp = Get-MpComputerStatus",
+      "$pref = Get-MpPreference",
+      "$os = Get-CimInstance Win32_OperatingSystem",
+      String.raw`$tasks = @(Get-ScheduledTask -TaskPath '\Microsoft\Windows\*' -ErrorAction SilentlyContinue)`,
+      "$info = $tasks | ForEach-Object { $_ | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue }",
+      "$neverRun = @($info | Where-Object { -not $_.LastRunTime -or $_.LastRunTime.Year -lt 2000 }).Count",
+      "$ngen = foreach ($n in NgenExes) {",
+      "$out = (Native { & $n queue status 2>&1 } | Out-String).Trim()",
+      "[ordered]@{ ngen = $n.Substring(11); queue_status = $out }",
+      "}",
+      "$mk = Get-ItemProperty -LiteralPath $maintKey -ErrorAction SilentlyContinue",
+      "$wp = Get-ItemProperty -LiteralPath $wuPolicy -ErrorAction SilentlyContinue",
+      "[ordered]@{",
+      "taken_utc = (Get-Date).ToUniversalTime().ToString('o')",
+      "uptime_s = [int]((Get-Date) - $os.LastBootUpTime).TotalSeconds",
+      "os_build = $os.BuildNumber",
+      "defender = [ordered]@{",
+      "am_service_enabled = $mp.AMServiceEnabled",
+      "realtime_protection_enabled = $mp.RealTimeProtectionEnabled",
+      "antivirus_enabled = $mp.AntivirusEnabled",
+      "signature_version = $mp.AntivirusSignatureVersion",
+      "signature_last_updated_utc = Iso $mp.AntivirusSignatureLastUpdated",
+      "quick_scan_end_utc = Iso $mp.QuickScanEndTime",
+      "full_scan_end_utc = Iso $mp.FullScanEndTime",
+      "disable_realtime_monitoring_pref = $pref.DisableRealtimeMonitoring",
+      "exclusion_path = @($pref.ExclusionPath | Where-Object { $_ })",
+      "exclusion_process = @($pref.ExclusionProcess | Where-Object { $_ })",
+      "exclusion_extension = @($pref.ExclusionExtension | Where-Object { $_ })",
+      "}",
+      "ngen = @($ngen)",
+      "scheduled_tasks = [ordered]@{",
+      "windows_tasks = $tasks.Count",
+      "running = RunningWindowsTasks",
+      "never_run = $neverRun",
+      "disabled = @($tasks | Where-Object State -eq 'Disabled').Count",
+      "}",
+      "automatic_maintenance = [ordered]@{",
+      "maintenance_disabled = $mk.MaintenanceDisabled",
+      "last_start_raw = if ($mk.LastStartTime) { $mk.LastStartTime } else { $null }",
+      "}",
+      "windows_update = [ordered]@{",
+      "wuauserv_start_type = (Get-Service wuauserv).StartType.ToString()",
+      "wuauserv_status = (Get-Service wuauserv).Status.ToString()",
+      "policy_no_auto_update = $wp.NoAutoUpdate",
+      "}",
+      "} | ConvertTo-Json -Depth 5",
+      "exit 0",
+      "}",
+    ]);
   });
 
   it("signatures stage is exactly this (preamble, retry loop, report)", () => {
