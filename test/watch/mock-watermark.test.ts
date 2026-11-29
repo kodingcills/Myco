@@ -1,4 +1,9 @@
-import { describe, expect, it } from "vitest";
+/**
+ * The MOCK watermark on every exported frame (spec #589 RS-08, build PR B5; issue #666): the
+ * demo runs the spec names and recorded runs, each frame's band equal to its reference render,
+ * the diagonal mark burned over the content, and no input that drops either.
+ */
+import { beforeAll, describe, expect, it } from "vitest";
 import { compileIdentity, SHAPES_ONLY } from "../../src/proof/identity.ts";
 import {
   BAND_H,
@@ -8,11 +13,111 @@ import {
   drawBand,
   MOCK_LINE_3,
   MOCK_RED,
+  RESERVED,
   watermarkMask,
 } from "../../src/watch/clip/band.ts";
 import { exportMockPreview, type MockPreviewInput } from "../../src/watch/clip/mock-preview.ts";
+import type { JoinedDecision } from "../../src/watch/timeline.ts";
+import { type DemoRunClip, demoInput, multiStepDemoRun, todoDemoRun } from "./demo-clip.ts";
 import { decodeGif } from "./gif-decode.ts";
-import { previewInput, RUN, recordedRun, TASK } from "./recorded-run.ts";
+import { OWN, previewInput, RUN, recordedRun, TASK } from "./recorded-run.ts";
+
+/** The band a frame must carry: drawn by the reference renderer from the expected fields. */
+function referenceBand(width: number, contentH: number, fields: BandFields): Buffer {
+  const px = new Uint8Array(width * (contentH + BAND_H));
+  drawBand(px, width, contentH, fields);
+  return Buffer.from(px.subarray(width * contentH));
+}
+
+/**
+ * Check every frame of a demo run's full-span preview: watermark pixels set, band equal to its
+ * reference render with `expected(f)` as the decision, line 3 the MOCK line, and content drawn.
+ */
+function checkDemoPreview(run: DemoRunClip, expected: (f: number) => JoinedDecision | null): void {
+  if (!run.join.joined) throw new Error(`${run.runId} did not join`);
+  const total = run.join.frames.length;
+  expect(total, run.runId).toBeGreaterThan(1);
+  const preview = exportMockPreview(demoInput(run, 0, total - 1));
+  if (!preview.ok) throw new Error(`${run.runId}: ${preview.code}`);
+  expect(preview.mock).toBe(true);
+  const gif = decodeGif(preview.gif);
+  expect(gif.frames).toHaveLength(total + 1); // every frame and the end card
+  const width = gif.width;
+  const contentH = gif.height - BAND_H;
+  const mask = watermarkMask(width, contentH);
+  expect(mask.reduce((n, v) => n + v, 0)).toBeGreaterThan(500);
+  gif.frames.forEach((frame, i) => {
+    const f = Math.min(i, total - 1);
+    for (let p = 0; p < mask.length; p += 1)
+      if (mask[p] === 1)
+        expect(frame.pixels[p], `${run.runId} frame ${i} pixel ${p}`).toBe(MOCK_RED);
+    const d = expected(f);
+    const fields: BandFields = {
+      run: displayId(run.runId, SHAPES_ONLY),
+      task: displayId(run.taskId, SHAPES_ONLY),
+      frame: f,
+      frames: total,
+      decision:
+        d === null ? null : { call: d.call, verdict: d.verdict, reasonCodes: d.reasonCodes },
+    };
+    expect(
+      Buffer.from(frame.pixels.subarray(width * contentH)).equals(
+        referenceBand(width, contentH, fields),
+      ),
+      `${run.runId}: band of frame ${i}`,
+    ).toBe(true);
+    expect(bandLines(fields, width)[2]).toBe(MOCK_LINE_3);
+    if (i < total) {
+      // The demo's own content is drawn (rasterized from its SVG), not a blank frame: many
+      // content-cube colours outside the watermark.
+      const colours = new Set<number>();
+      for (let p = 0; p < width * contentH; p += 1)
+        if (mask[p] === 0) colours.add(frame.pixels[p] as number);
+      expect(colours.size, `${run.runId} frame ${i} colours`).toBeGreaterThan(4);
+      for (const c of colours) expect(c).toBeGreaterThanOrEqual(RESERVED);
+    }
+  });
+  // Successive demo frames show successive steps: the content changes.
+  const [a, b] = gif.frames;
+  expect(Buffer.from(a?.pixels ?? []).equals(Buffer.from(b?.pixels ?? []))).toBe(false);
+}
+
+describe("the demo runs the spec names: every exported frame watermarked, band = reference (RS-08)", () => {
+  let todo: DemoRunClip;
+  let multi: DemoRunClip;
+  beforeAll(async () => {
+    [todo, multi] = await Promise.all([todoDemoRun(), multiStepDemoRun()]);
+  }, 180_000);
+
+  it("demo-df-s02: every call lands after the last capture, so no frame shows a verdict", () => {
+    if (!todo.join.joined) throw new Error("demo-df-s02 did not join");
+    const last = todo.join.frames.at(-1)?.frame;
+    // B1's demo captures before its calls (#805 item 1): each call is pinned to the last frame,
+    // which no later capture closes, so the band shows none of them, as the scrubber does.
+    expect(todo.join.decisions.length).toBe(3);
+    for (const d of todo.join.decisions) expect(d.frame).toBe(last);
+    checkDemoPreview(todo, () => null);
+  });
+
+  it("ms-slip-then-repair-retry: the refuted first call is shown from its frame on; the late verified call never", () => {
+    if (!multi.join.joined) throw new Error("ms-slip-then-repair-retry did not join");
+    const last = multi.join.frames.at(-1)?.frame as number;
+    const [first, second] = multi.join.decisions;
+    if (first === undefined || second === undefined) throw new Error("two calls expected");
+    expect([first.call, first.verdict, second.call, second.verdict]).toEqual([
+      1,
+      "refuted",
+      2,
+      "verified",
+    ]);
+    // The retry's frames were captured after call 1, so it is anchored; call 2 is after the
+    // last capture.
+    expect(first.frame).not.toBeNull();
+    expect(first.frame as number).toBeLessThan(last);
+    expect(second.frame).toBe(last);
+    checkDemoPreview(multi, (f) => (f >= (first.frame as number) ? first : null));
+  });
+});
 
 describe("every exported frame carries the MOCK watermark and its reference band (RS-08)", () => {
   it("every frame, end card included: watermark pixels set, band equal to its reference render", async () => {
@@ -86,6 +191,52 @@ describe("every exported frame carries the MOCK watermark and its reference band
     const first = gif.frames[0]?.pixels as Uint8Array;
     for (let p = 0; p < gif.width * contentH; p += 1)
       if (mask[p] === 0) expect(first[p]).toBeGreaterThanOrEqual(8);
+  });
+
+  it("a recorded run with file frames is mock and watermarked: no verified real-run record exists", async () => {
+    // RS-08: a run is mock when it has no sealed run provenance (§2.6); nothing in B5 can
+    // build one, so a recorded run's PNG frames are watermarked like the demo's.
+    const rec = await recordedRun();
+    const input = previewInput(rec, 0, 3);
+    expect(input.frame(0)?.provenance).toBe("file");
+    const preview = exportMockPreview(input);
+    if (!preview.ok) throw new Error(preview.code);
+    const gif = decodeGif(preview.gif);
+    const mask = watermarkMask(gif.width, gif.height - BAND_H);
+    for (const frame of gif.frames)
+      for (let p = 0; p < mask.length; p += 1)
+        if (mask[p] === 1) expect(frame.pixels[p]).toBe(MOCK_RED);
+  });
+
+  it("a line after the last capture is never drawn, as the scrubber never pins it (#721 verdict)", async () => {
+    // Call 1 lands between frames 0 and 1 (pinned to 0); call 2 after the last frame.
+    const rec = await recordedRun([{ frame: "a" }, { call: OWN }, { frame: "b" }, { call: OWN }]);
+    const input = previewInput(rec, 0, 1);
+    if (!input.join.joined) throw new Error("no join");
+    expect(input.join.decisions.map((d) => [d.call, d.frame])).toEqual([
+      [1, 0],
+      [2, 1],
+    ]);
+    const preview = exportMockPreview(input);
+    if (!preview.ok) throw new Error(preview.code);
+    const gif = decodeGif(preview.gif);
+    const contentH = gif.height - BAND_H;
+    const call1 = input.join.decisions[0] as JoinedDecision;
+    gif.frames.forEach((frame, i) => {
+      const fields: BandFields = {
+        run: displayId(RUN, SHAPES_ONLY),
+        task: displayId(TASK, SHAPES_ONLY),
+        frame: Math.min(i, 1),
+        frames: 2,
+        decision: { call: 1, verdict: call1.verdict, reasonCodes: call1.reasonCodes },
+      };
+      expect(
+        Buffer.from(frame.pixels.subarray(gif.width * contentH)).equals(
+          referenceBand(gif.width, contentH, fields),
+        ),
+        `band of frame ${i} shows call 1, never call 2`,
+      ).toBe(true);
+    });
   });
 
   it("an id carrying an identity is shown hashed on the band, never as written", () => {

@@ -589,7 +589,7 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
         frame: (index) => frames.read(clipRun, index),
         needles,
         guard,
-        expired: () => Date.now() > deadline,
+        expired: () => Date.now() >= deadline,
       }).then((preview) => {
         clipBusy = false;
         if (res.destroyed) return;

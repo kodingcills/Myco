@@ -14,8 +14,9 @@ import { directoryFrameSource, renderedFrameSource } from "../../src/watch/frame
 import { todoFrameSvg } from "../../src/watch/render-frame.ts";
 import { startWatchServer, type WatchServer } from "../../src/watch/server.ts";
 import { decodeGif } from "./gif-decode.ts";
-import { MARKER, raw, tempDir, treeSnapshot } from "./helpers.ts";
-import { RUN, recordedRun, TASK } from "./recorded-run.ts";
+import { FAKE_ABS_PATH, MARKER, raw, tempDir, treeSnapshot } from "./helpers.ts";
+import { OWN, pngFrame, RUN, recordedRun, TASK } from "./recorded-run.ts";
+import { manifestBytes, recordTrial } from "./timeline-fixture.ts";
 
 function capture() {
   let out = "";
@@ -102,6 +103,57 @@ describe("myco clip export (RS-14)", () => {
     expect(readFileSync(target, "utf8")).toBe(MARKER);
     expect(readdirSync(outDir).sort()).toEqual(["link.gif", "taken.gif", "target.txt"]);
     expect(c.err()).not.toContain(outDir);
+  });
+
+  it("refuses an --out inside an input directory, through a symlink, or not resolvable, before reading (as proof --out, #776)", async () => {
+    const rec = await recordedRun();
+    const logDir = resolve(rec.log, "..");
+    const outside = tempDir("myco-clip-out-");
+    const linkedDir = join(outside, "into-frames");
+    symlinkSync(rec.root, linkedDir); // a directory symlink into the frames
+    const dangling = join(outside, "dangling.gif");
+    symlinkSync(join(outside, "nowhere", "x.gif"), dangling);
+    const beforeRoot = treeSnapshot(rec.root);
+    const beforeLog = treeSnapshot(logDir);
+    const refused = [
+      join(rec.root, "c.gif"), // in the frames directory
+      join(rec.root, RUN, "c.gif"), // in the run's frame directory
+      join(logDir, "c.gif"), // beside the decision log
+      join(linkedDir, "c.gif"), // into the frames, through a symlinked directory
+      // Written as text, never through path.join, which would drop the `..` before the CLI sees it.
+      `${linkedDir}/../c.gif`, // a .. after a symlink: two readings, never trusted
+      dangling, // a dangling symlink a write would follow
+      `${outside}/no-such-dir/../c.gif`, // a .. after a missing directory
+      `${outside}/..`, // not a file name
+    ];
+    for (const out of refused) {
+      const c = capture();
+      expect(clipMain(exportArgs(rec.root, rec.log, out, ["--json"]), c.io), out).toBe(1);
+      expect(JSON.parse(c.out()), out).toEqual({ ok: false, out: "refused" });
+      expect(c.out() + c.err(), out).not.toContain(outside);
+      expect(c.out() + c.err(), out).not.toContain(rec.root);
+    }
+    // Nothing was written anywhere: the inputs are byte-identical and the output directory
+    // holds only the two symlinks the test made.
+    expect(treeSnapshot(rec.root)).toEqual(beforeRoot);
+    expect(treeSnapshot(logDir)).toEqual(beforeLog);
+    expect(readdirSync(outside).sort()).toEqual(["dangling.gif", "into-frames"]);
+    // An identity file's directory is an input too.
+    const idDir = tempDir("myco-clip-id-");
+    writeFileSync(join(idDir, "names.txt"), "planted-fake-user\n");
+    expect(
+      clipMain(
+        exportArgs(rec.root, rec.log, join(idDir, "c.gif"), [
+          "--identity-file",
+          join(idDir, "names.txt"),
+        ]),
+        capture().io,
+      ),
+    ).toBe(1);
+    expect(readdirSync(idDir)).toEqual(["names.txt"]);
+    // The control: a fresh name in a separate directory is written, exactly once.
+    expect(clipMain(exportArgs(rec.root, rec.log, join(outside, "ok.gif")), capture().io)).toBe(0);
+    expect(readdirSync(outside).sort()).toEqual(["dangling.gif", "into-frames", "ok.gif"]);
   });
 
   it("refuses with codes only and writes nothing: an edited frame (CLIP_TIMELINE), a bad span", async () => {
@@ -228,7 +280,7 @@ describe("GET /clip/<run>/<from>/<to>.gif (mock previews only)", () => {
     ).toBe(403);
   });
 
-  it("an invalid join refuses the clip (CLIP_TIMELINE); demo SVG frames refuse (CLIP_FRAME_REFUSED)", async () => {
+  it("an invalid join refuses the clip (CLIP_TIMELINE), including a demo run the server has no timeline for", async () => {
     const rec = await recordedRun();
     const server = await serve({
       runs: [RUN],
@@ -239,21 +291,111 @@ describe("GET /clip/<run>/<from>/<to>.gif (mock previews only)", () => {
     expect((await raw(server.port, `/clip/${RUN}/0/1.gif`)).body.toString()).toBe(
       "CLIP_TIMELINE\n",
     );
+    // `myco watch --demo` serves rendered frames with no timeline manifest yet (#805 item 1), so
+    // its runs do not join and their clip is refused, never drawn unjoined.
     const frames = renderedFrameSource(new Set(["demo"]));
     frames.push(
       "demo",
       todoFrameSvg({ stateVersion: 1, entryText: "", listRows: [], statusText: "" }, 1),
     );
-    const demo = await serve({ runs: ["demo"], frames });
+    const demo = await serve({ runs: ["demo"], tasks: ["df-s02"], frames });
     const r = await raw(demo.port, "/clip/demo/0/0.gif");
     expect(r.status).toBe(422);
+    expect(r.body.toString()).toBe("CLIP_TIMELINE\n");
+  });
+
+  it("one clip renders at a time: the next gets 503 while it renders, and the slot frees after", async () => {
+    // 100 frames: a render that yields many times, so the second request lands while it runs.
+    const steps = [...Array.from({ length: 100 }, (_, i) => ({ frame: `f${i}` })), { call: OWN }];
+    const trial = await recordTrial({ taskId: TASK, runId: RUN }, steps, {
+      encode: (i) => pngFrame(i % 30),
+    });
+    const root = tempDir("myco-clip-busy-");
+    mkdirSync(join(root, RUN));
+    for (const [i, bytes] of trial.frames.entries())
+      writeFileSync(join(root, RUN, `f${String(i).padStart(3, "0")}.png`), bytes);
+    writeFileSync(join(root, RUN, "timeline.jsonl"), manifestBytes(trial.records));
+    const log = join(tempDir("myco-clip-busy-log-"), "log.jsonl");
+    writeFileSync(log, trial.log);
+    const server = await serve({
+      runs: [RUN],
+      tasks: [TASK],
+      decisionLog: log,
+      frames: directoryFrameSource(root, "per-run", new Set([RUN])),
+    });
+    const [a, b] = await Promise.all([
+      raw(server.port, `/clip/${RUN}/0/99.gif`, { maxMs: 60_000 }),
+      raw(server.port, `/clip/${RUN}/0/99.gif`, { maxMs: 60_000 }),
+    ]);
+    expect([a.status, b.status].sort()).toEqual([200, 503]);
+    const busy = a.status === 503 ? a : b;
+    expect(busy.body.toString()).toBe("a clip is already rendering\n");
+    // The view keeps answering while a clip renders, and the slot is free once it is done,
+    // after a success and after a refusal alike.
+    expect((await raw(server.port, "/api/state")).status).toBe(200);
+    expect((await raw(server.port, `/clip/${RUN}/2/1.gif`)).status).toBe(422);
+    expect((await raw(server.port, `/clip/${RUN}/0/1.gif`)).status).toBe(200);
+  }, 120_000);
+
+  it("a render past the cap is stopped and refused with CLIP_BUDGET, and the slot frees", async () => {
+    const rec = await recordedRun();
+    const server = await serve({
+      runs: [RUN],
+      tasks: [TASK],
+      decisionLog: rec.log,
+      frames: directoryFrameSource(rec.root, "per-run", new Set([RUN])),
+      clipRenderMs: 0,
+    });
+    for (let i = 0; i < 2; i += 1) {
+      const r = await raw(server.port, `/clip/${RUN}/0/3.gif`);
+      expect(r.status).toBe(422);
+      expect(r.body.toString()).toBe("CLIP_BUDGET\n");
+    }
+  });
+
+  it("the band is drawn from closed fields only: a planted claim changes no byte of the clip", async () => {
+    // Two recordings that differ only in the agent's free-text claim (the log line differs; its
+    // verdict and reason codes do not). The GIFs are byte-identical, so no claim byte, host
+    // path or marker can reach a pixel.
+    const planted = { ...OWN, claim: `${MARKER} ${FAKE_ABS_PATH} done` };
+    const plain = await recordedRun();
+    const marked = await recordedRun([
+      { frame: "a" },
+      { call: planted },
+      { frame: "b" },
+      { frame: "c" },
+      { call: planted },
+      { frame: "d" },
+    ]);
+    expect(readFileSync(marked.log, "utf8")).toContain(MARKER);
+    const gifOf = async (rec: typeof plain) => {
+      const server = await serve({
+        runs: [RUN],
+        tasks: [TASK],
+        decisionLog: rec.log,
+        frames: directoryFrameSource(rec.root, "per-run", new Set([RUN])),
+      });
+      const r = await raw(server.port, `/clip/${RUN}/0/3.gif`);
+      expect(r.status).toBe(200);
+      return r.body;
+    };
+    const [a, b] = [await gifOf(plain), await gifOf(marked)];
+    expect(a.equals(b)).toBe(true);
+    expect(b.includes(MARKER)).toBe(false);
   });
 
   it("the clip modules are passive: no write call, no spawn, no vault or secret-file import", () => {
     const dir = resolve(import.meta.dirname, "..", "..", "src", "watch", "clip");
     const writes =
       /(?<!\.)\b(writeFile|writeSync|appendFile|createWriteStream|mkdir|rmSync|rmdir|unlink|rename|truncate|chmod|chown|utimes|copyFile|symlink|link|cp|cpSync|spawn|exec|fork)\w*\s*\(|O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND/;
-    for (const file of ["band.ts", "font.ts", "gif.ts", "png-decode.ts", "mock-preview.ts"]) {
+    for (const file of [
+      "band.ts",
+      "font.ts",
+      "gif.ts",
+      "png-decode.ts",
+      "mock-preview.ts",
+      "svg-raster.ts",
+    ]) {
       const text = readFileSync(join(dir, file), "utf8");
       expect(writes.test(text), file).toBe(false);
       expect(text, file).not.toMatch(
