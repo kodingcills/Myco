@@ -347,7 +347,10 @@ describe("CLI: RUN.json episodeFile and verify --episode", () => {
       const code = main(args, { out: (t) => (out += t), err: (t) => (out += t) });
       return { code, out };
     };
-    const bundle = join(dir, "bundle.json");
+    // Outputs go outside the input directories: export and report refuse those (#737).
+    const outDir = mkdtempSync(join(tmpdir(), "proof-episode-out-"));
+    const reportDir = mkdtempSync(join(tmpdir(), "proof-episode-report-"));
+    const bundle = join(outDir, "bundle.json");
     expect(call(["export", join(dir, "RUN.json"), "--out", bundle]).code).toBe(0);
     const ok = call(["verify", bundle, "--episode", join(dir, "episode.json")]);
     expect(ok.code).toBe(0);
@@ -361,10 +364,12 @@ describe("CLI: RUN.json episodeFile and verify --episode", () => {
       "report",
       bundle,
       "--out",
-      join(dir, "r.html"),
+      join(reportDir, "r.html"),
       "--episode",
       join(dir, "other.json"),
     ]);
     expect(report.code).toBe(1);
+    // Refused by the episode cross-check, not by the --out guard.
+    expect(report.out).toContain("PROOF_EPISODE");
   });
 });
