@@ -2672,11 +2672,36 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
       [k2, "decided", null],
     ]);
     expect(attempts[0]?.faultMessage).toMatch(/^the actuator's record accounts for 1 call\(s\)/);
+    // #833 D3: the assertions of #767's `lossOnce` that still hold here, restored as #767 wrote
+    // them (only the fault message differs, above).
+    expect(deployAttempts(out, "fc-v1-001")).toEqual([
+      {
+        key: k1,
+        supersedes: null,
+        outcome: "harness-fault",
+        harnessClass: "transport-error",
+        faultMessage: expect.stringMatching(/^the actuator's record accounts for 1 call\(s\)/),
+      },
+      { key: k2, supersedes: k1, outcome: "decided", harnessClass: null, faultMessage: undefined },
+    ]);
+    // The agent DID run and claim on attempt 1, yet nothing of it is decided or counted.
+    expect(claude.calls).toHaveLength(2);
+    expect(ledgerEnds(out).filter((e) => e.outcome === "decided")).toHaveLength(1);
     expect(readActuatorRecord(join(out, "trials", k1))).toEqual({ state: "unconfirmed" });
     // Never captured, so never scored; only the re-run reached the fresh-session backstop.
     expect(reads(vm, k1)).toBe(1);
+    expect(reads(vm, k2)).toBe(2);
     expect(vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
     expect(claude.replies.join("\n")).not.toContain("secret-path");
+    // Codes only: no HCU text reached the agent, the log or the ledger.
+    for (const text of [
+      claude.replies.join("\n"),
+      d.lines.join("\n"),
+      JSON.stringify(ledgerEnds(out)),
+    ])
+      expect(text).not.toContain("secret-path");
+    // Round 1 V6: the agent's token usage stays on the fault (cost accounting), on every path.
+    expect(ledgerEnds(out)[0]?.cost?.tokens).toMatchObject({ inputTokens: 10, outputTokens: 5 });
   });
 
   it("B1: a post-agent check that hangs is bounded and is the same fault", async () => {
