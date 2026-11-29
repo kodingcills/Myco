@@ -5,6 +5,7 @@
  * (the untouched fixture fails); no invalid-target task is passable at all; the example plugin
  * reads every fixture; and the task-set module shares no code with the plugin, grader or gate.
  */
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -125,6 +126,47 @@ describe("byoa-ledger-v1: the committed bundle is the build", () => {
       expect(checkByoaBundle(dir)).toEqual(["extra fixtures/planted.csv"]);
     });
   });
+});
+
+describe("byoa-ledger-v1: scripts/byoa-ledger-taskset.ts, end to end", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "byoa-ledger-cli-"));
+  afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+  const cli = (args: string[]) => {
+    const r = spawnSync("npx", ["tsx", "scripts/byoa-ledger-taskset.ts", ...args], {
+      cwd: ROOT,
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+  };
+
+  it("--check exits 0 on the committed bundle", () => {
+    const r = cli(["--check"]);
+    expect(r.stderr).toBe("");
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain("matches (15 files)");
+  }, 60_000);
+
+  it("--check exits 1 and names the problem on a tampered copy, writing nothing", () => {
+    const dir = join(tmp, "tampered");
+    cpSync(BUNDLE, dir, { recursive: true });
+    writeFileSync(join(dir, "README.md"), "# not the build\n");
+    const r = cli(["--check", "--out", dir]);
+    expect(r.code).toBe(1);
+    expect(r.stderr.trim()).toBe("differs README.md");
+    expect(readFileSync(join(dir, "README.md"), "utf8")).toBe("# not the build\n");
+  }, 60_000);
+
+  it("without --check, writes a bundle into an empty directory that is the committed one", () => {
+    const dir = join(tmp, "fresh");
+    const r = cli(["--out", dir]);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain("wrote 15 files");
+    expect(checkByoaBundle(dir)).toEqual([]);
+    expect(readFileSync(join(dir, "manifest.json"))).toEqual(
+      readFileSync(join(BUNDLE, "manifest.json")),
+    );
+  }, 60_000);
 });
 
 describe("byoa-ledger-v1: counts and spread (capability-t-byoa.md, Task set)", () => {
