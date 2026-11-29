@@ -19,17 +19,27 @@
  *   (#756: `launch` refuses unless PDIR holds a passing Windows-path plumbing check for this
  *   stage's plan hash and the trial base; no A/B plumbing mode exists yet, so a live A/B is
  *   refused until one does.)
+ *   scripts/vm-session.sh -- node --import tsx scripts/m2-corrections-ab-run.ts stage0 \
+ *       --out DIR [--start-new] --launch-real-trials --plan-sha256 SHA --plumbing-dir PDIR \
+ *       [--token-file PATH]
+ *   (#676: Stage 0 as one gated, resumable command, `src/pilot/ab-stage0.ts`. `--start-new`
+ *   only on an empty or missing DIR, then the same command without it resumes; every `launch
+ *   --stage 0` precondition plus no PAUSE file, no unacknowledged incident, a clean checkout
+ *   whose required checks are green (`scripts/ci-required-green.ts`) and `claude auth status`.
+ *   The first transport-error writes the stage's PAUSE file and exits 5.)
  *
  * `simulate` runs one stage on the fake transport (virtual clock, chunk budget honoured, so
  * pause/resume can be practised). `launch` prints the plan, checks every real-run precondition
  * (`liveAbRefusals`, plus the VM session lock and concurrency 1) and refuses with the reasons;
  * when all hold it runs the stage on the live VM driver (`src/pilot/live-launch.ts`).
  * Exit: 0 ok / complete, 1 failed, 2 usage, 3 refused, 4 paused / incomplete / halted,
- * 5 fail-closed stop (auth, billing/credit/quota, API key), 6 two identical failures in a row,
+ * 5 fail-closed stop (auth, billing/credit/quota, API key; for `stage0` also the first
+ * transport-error), 6 two identical failures in a row,
  * 7 the subscription's usage limit (stops at once; take it to the lead before resuming).
  * `analyze` exits with #547's code once it ran, 3 when the pack, the pre-registered command or
  * #547 itself is refused.
  */
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
@@ -56,12 +66,14 @@ import {
   stageTasks,
 } from "../src/pilot/ab.ts";
 import { abDryRun } from "../src/pilot/ab-dry-run.ts";
+import { type LaunchCommit, runStage0 } from "../src/pilot/ab-stage0.ts";
 import { configSha256 } from "../src/pilot/config.ts";
 import { fakeDriver, virtualClock } from "../src/pilot/dry-run.ts";
 import { preflightRefusal, subscriptionPreflight } from "../src/pilot/launch.ts";
 import { realLiveDeps } from "../src/pilot/live-deps.ts";
 import { launchAbLive } from "../src/pilot/live-launch.ts";
 import { publishedTasks } from "../src/pilot/reviewed.ts";
+import { DEFAULT_REPO, ghCli, requiredGreen } from "./ci-required-green.ts";
 
 class UsageError extends Error {}
 
@@ -86,6 +98,20 @@ const err = (s: string) => process.stderr.write(s);
 const json = (v: unknown) => out(`${JSON.stringify(v, null, 2)}\n`);
 const SOURCES = ["src/gate/families.ts", "src/gate/calc-document.ts"].map((p) => join(ROOT, p));
 const exitFor = (status: string) => (status === "complete" ? 0 : 4);
+
+/** #676's commit gate: HEAD and whether the tracked files match it (git, no shell, a timeout). */
+function launchCommit(): LaunchCommit {
+  const git = (args: string[]) =>
+    execFileSync("git", args, { cwd: ROOT, encoding: "utf8", timeout: 10_000 }).trim();
+  try {
+    return {
+      sha: git(["rev-parse", "HEAD"]),
+      clean: git(["status", "--porcelain", "--untracked-files=no"]) === "",
+    };
+  } catch {
+    return { sha: null, clean: false };
+  }
+}
 
 function printPlan(stage: AbStage) {
   const published = publishedTasks(ROOT);
@@ -251,6 +277,43 @@ try {
           `refusing to launch the corrections A/B:\n${r.refusals.map((x) => `  - ${x}\n`).join("")}`,
         );
       else out(`LIVE corrections A/B, Stage ${stage}: ${JSON.stringify(r.result)}\n`);
+      process.exitCode = r.exitCode;
+      break;
+    }
+    case "stage0": {
+      if (rest.includes("--stage")) throw new UsageError("stage0 takes no --stage (it is Stage 0)");
+      const pre = subscriptionPreflight(Object.keys(process.env));
+      if (!pre.ok) {
+        err(`${preflightRefusal(pre)}\n`);
+        process.exitCode = 3;
+        break;
+      }
+      const dir = need("--out");
+      const { loaded, published } = printPlan(0);
+      const r = await runStage0(
+        {
+          loaded,
+          published,
+          outRoot: dir,
+          repoRoot: ROOT,
+          oracleSources: SOURCES,
+          startNew: rest.includes("--start-new"),
+          launchRealTrials: rest.includes("--launch-real-trials"),
+          planSha256: flag("--plan-sha256"),
+          plumbingDir: flag("--plumbing-dir"),
+        },
+        {
+          ...realLiveDeps(ROOT, flag("--token-file"), (l) => err(`${l}\n`)),
+          launchCommit,
+          ciRequiredGreen: (sha) => requiredGreen(sha, DEFAULT_REPO, ghCli),
+        },
+      );
+      if (r.refusals.length > 0)
+        err(`refusing Stage 0:\n${r.refusals.map((x) => `  - ${x}\n`).join("")}`);
+      else
+        out(
+          `LIVE corrections A/B, Stage 0: ${JSON.stringify({ ...r.result, transportStop: r.transportStop })}\n`,
+        );
       process.exitCode = r.exitCode;
       break;
     }
