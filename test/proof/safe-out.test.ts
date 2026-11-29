@@ -665,6 +665,17 @@ describe("a `..` after a symlinked directory is resolved as the kernel does (#73
     expect(JSON.parse(r.out).message ?? r.out).not.toContain(l.root);
   });
 
+  it("a `..` after a symlink is refused before anything is read (export and report)", () => {
+    const l = withBundle();
+    const elsewhere = join(l.root, "elsewhere");
+    mkdirSync(elsewhere);
+    const up = hop(l.outDir, elsewhere);
+    writeFileSync(l.runJson, "{ not json");
+    expectRefused(["export", l.runJson, "--out", `${up}/b.json`], [l.root]);
+    writeFileSync(l.bundle, "{ not json");
+    expectRefused(["report", l.bundle, "--out", `${up}/r.html`], [l.root]);
+  });
+
   it("fail closed: a `..` after a directory that does not exist is refused (the kernel: ENOENT)", () => {
     const l = layout();
     expectRefused(["export", l.runJson, "--out", `${l.outDir}/no-such/../b.json`], [l.root]);

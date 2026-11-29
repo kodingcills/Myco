@@ -670,6 +670,10 @@ describe("export-pilot has no write path into the run (round-1 B1)", () => {
     symlinkSync(join(other, "sub"), join(parent, "away"));
     refused(dir, `${parent}/away/../b.json`);
     expect(existsSync(join(other, "b.json"))).toBe(false);
+    // And before anything is read: a broken run still gets PROOF_PILOT_OUT for such an --out.
+    rmSync(join(dir, PROGRESS_FILE));
+    const r = run(["export-pilot", dir, "--trial", key(), "--out", `${parent}/away/../b.json`]);
+    expect(JSON.parse(r.out)).toMatchObject({ ok: false, code: "PROOF_PILOT_OUT" });
   });
 
   it("a run directory named with a `..` after a symlink guards what a textual reader reads (B2)", () => {
