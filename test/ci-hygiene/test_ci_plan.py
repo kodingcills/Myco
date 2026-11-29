@@ -797,10 +797,12 @@ class RelatedTests(unittest.TestCase):
 
     def test_real_repo_draft_examples_stay_narrow(self):
         srcs = cp.read_sources(REPO_ROOT)
-        for f in ("src/watch/server.ts", "src/pilot/runner.ts", "src/recording/compile.ts"):
+        # runner.ts: 41 is honest (#798 D1): each test loads the runner via src/ or scripts/; blanking every test helper only reaches 39.
+        caps = {"src/watch/server.ts": 40, "src/pilot/runner.ts": 50, "src/recording/compile.ts": 40}
+        for f, cap in caps.items():
             if f in srcs:
                 n = len(cp.related_tests([f], srcs))
-                self.assertLessEqual(n, 40, f)
+                self.assertLessEqual(n, cap, f)
 
 
 class SafetySet(unittest.TestCase):

@@ -48,7 +48,20 @@
  *    `writeOutward` writes the result through the write boundary.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, isAbsolute, join, parse } from "node:path";
 import { malformedHash } from "../export-guard/hash-like.ts";
 import { heldEntries, type IdentityPair } from "../export-guard/identity-words.ts";
@@ -195,28 +208,88 @@ export function writeOutwardTree(
   }
 }
 
+export interface ReplaceOptions extends BackstopOptions {
+  /**
+   * Runs after the temporary file is written and closed, IMMEDIATELY before the rename (the
+   * caller's re-check, #793): throw to refuse, and the temporary file is removed. `tempDir` is the
+   * temporary file's confirmed real directory, or `undefined` when it cannot be confirmed.
+   */
+  readonly beforeRename?: (tempDir: string | undefined) => void;
+}
+
+/** The real path of the directory holding `path`, or `undefined` when it cannot be resolved. */
+function realDirOf(path: string): string | undefined {
+  try {
+    return realpathSync.native(dirname(path));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether `path` (not followed) is now the file this call created: same device and inode. */
+function isCreated(path: string, created: { dev: number; ino: number }): boolean {
+  try {
+    const st = lstatSync(path);
+    return st.isFile() && st.dev === created.dev && st.ino === created.ino;
+  } catch {
+    // Gone, or no longer reachable at this path.
+    return false;
+  }
+}
+
+/** Remove `path` only while it is still the file this call created (same device and inode). */
+function unlinkIfCreated(path: string, created: { dev: number; ino: number }): void {
+  if (!isCreated(path, created)) return;
+  try {
+    unlinkSync(path);
+  } catch {
+    // Gone in the meantime: nothing this call may remove is there.
+  }
+}
+
 /**
  * Backstop `text`, then write it to `target` through a temporary file in the same directory
  * (`.<name>.<pid>.tmp`, created exclusively) and a rename onto `target`, so the bytes never go
- * through an existing file or link. Only a temporary file this call created is removed. The
- * caller resolves `target` (see `src/proof/safe-out.ts`). The target's name is the operator's
- * own choice (`--out`), not part of the artifact, so only the bytes are scanned.
+ * through an existing file or link. The temporary file's real directory (the realpath of its
+ * parent) is taken right after the create and kept only when the file found there by name is the
+ * file just created (same device and inode); it is handed to `beforeRename`. Only a temporary
+ * file this call created is removed (compared by device and inode first), from its real directory
+ * and from the path it was created through. The caller resolves `target` (see
+ * `src/proof/safe-out.ts`). The target's name is the operator's own choice (`--out`), not part of
+ * the artifact, so only the bytes are scanned.
  */
 export function replaceOutwardFile(
   target: string,
   text: string | Uint8Array,
-  options: BackstopOptions = {},
+  options: ReplaceOptions = {},
 ): void {
   assertOutwardClean([{ path: "<out>", bytes: text }], options);
-  const temp = join(dirname(target), `.${parse(target).base}.${process.pid}.tmp`);
-  let created = false;
+  const base = `.${parse(target).base}.${process.pid}.tmp`;
+  const temp = join(dirname(target), base);
+  // A file or symlink already at the temporary name (which made the exclusive create fail) is
+  // left alone (round 1, N2), and so is a different file found at the temporary name later.
+  let created: { dev: number; ino: number } | undefined;
+  let tempDir: string | undefined;
   try {
-    writeFileSync(temp, text, { flag: "wx" });
-    created = true;
+    const fd = openSync(temp, "wx");
+    try {
+      const st = fstatSync(fd);
+      created = { dev: st.dev, ino: st.ino };
+      // A path swapped between the create and this lookup is not taken for the file's directory.
+      const dir = realDirOf(temp);
+      if (dir !== undefined && isCreated(join(dir, base), created)) tempDir = dir;
+      writeFileSync(fd, text);
+    } finally {
+      closeSync(fd);
+    }
+    options.beforeRename?.(tempDir);
     renameSync(temp, target);
-    created = false;
+    created = undefined;
   } finally {
-    if (created) rmSync(temp, { force: true });
+    if (created !== undefined) {
+      if (tempDir !== undefined) unlinkIfCreated(join(tempDir, base), created);
+      unlinkIfCreated(temp, created);
+    }
   }
 }
 
