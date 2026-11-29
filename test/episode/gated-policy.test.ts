@@ -260,8 +260,20 @@ describe("round 2, D2: the guard is bound to its trial", () => {
 
   it("a guard of the same run but another task is refused too", async () => {
     const guard = boundGuard({ runId: RUN, taskId: "another-task" });
-    const { opts } = trialOptions(dir("other-task"), [], { guard });
+    const calls: string[] = [];
+    const { opts } = trialOptions(dir("other-task"), calls, { guard });
     expect(await refusal(runGatedTrial(opts))).toBe("POLICY_GUARD_WRONG_TRIAL");
+    // Refused before the agent started, not after the decision.
+    expect(calls).toEqual([]);
+  });
+
+  it("readGatedPolicy checks the guard's own binding, not only its record's", () => {
+    // A guard claiming another trial whose record claims this one is still not this trial's.
+    const lying = structural(() => REC, { runId: "run-A", taskId: T.taskId });
+    expect(readGatedPolicy(lying, TRIAL)).toEqual({
+      ok: false,
+      code: "POLICY_GUARD_WRONG_TRIAL",
+    });
   });
 
   it("a record of another trial is refused after the decision, even from a guard claiming this one", async () => {
@@ -474,6 +486,7 @@ describe("round 2, D3: the run record takes only a checked log, refused by code"
       ["configSha256 an object", { ...REC, configSha256: { toString: () => "9".repeat(64) } }],
       ["policyId an object", e(1, { policyId: { toString: () => "pol-0123456789ab" } })],
       ["truncated not boolean", { ...REC, truncated: "false" }],
+      ["truncated a falsy number", { ...REC, truncated: 0 }],
       ["decisions extra key", { ...REC, decisions: { ...REC.decisions, other: 0 } }],
       ["decisions negative", { ...REC, decisions: { ...REC.decisions, allow: -1 } }],
       ["decisions fractional", { ...REC, decisions: { ...REC.decisions, deny: 2.5 } }],
@@ -489,6 +502,8 @@ describe("round 2, D3: the run record takes only a checked log, refused by code"
       ["policyId a rule name", e(1, { policyId: "keep-original" })],
       ["policyId upper hex", e(1, { policyId: "pol-0123456789AB" })],
       ["decision off the list", e(1, { decision: "ask" })],
+      // Off the list where the tally would not notice (it counts as a require-approval).
+      ["decision off the list, tally intact", e(2, { decision: "ask" })],
       ["code off the list", e(1, { code: "POLICY_SOMETHING" })],
       ["allow with an id", e(0, { policyId: "pol-0123456789ab" })],
       ["a rule's code as an allow", e(1, { decision: "allow" })],
@@ -559,6 +574,11 @@ describe("round 2, D3: the run record takes only a checked log, refused by code"
       );
     expect(read(rec({ allow: cap, deny: 1, requireApproval: 1 })).ok).toBe(true);
     expect(read(rec({ allow: cap - 2, deny: 1, requireApproval: 1 }, false)).ok).toBe(true);
+    // Counts that satisfy every inequality but are not whole numbers are refused.
+    expect(read(rec({ allow: cap + 0.5, deny: 1, requireApproval: 1 }))).toEqual({
+      ok: false,
+      code: "POLICY_RECORD_INVALID",
+    });
     const bad: [string, R3][] = [
       ["no more counted than shown", { allow: cap - 2, deny: 1, requireApproval: 1 }],
       ["allow below its tally", { allow: cap - 3, deny: 10, requireApproval: 1 }],
