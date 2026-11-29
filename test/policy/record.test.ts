@@ -233,6 +233,7 @@ describe("#600 round 2: the guard is bound to one trial and its log stays closed
       { runId: "run-1", taskId: home },
       { runId: "r".repeat(129), taskId: "t-1" },
       { runId: 7, taskId: "t-1" },
+      { runId: "run-1", taskId: 7 },
     ];
     for (const trial of bad)
       expect(startPolicy({ ...base, trial } as never), JSON.stringify(trial)).toEqual({
