@@ -12,7 +12,15 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import fs, {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -134,6 +142,47 @@ describe("#587 item 3: no read between lstat and open can block or read another 
       expect(validateContainer(dir, NOBODY)).toEqual([]);
       expect(() => containerHashLedger(dir, NOBODY)).not.toThrow();
     } finally {
+      rmSync(b, { recursive: true, force: true });
+    }
+  });
+
+  it("containerHashLedger opens each container file once, non-blocking, and never re-reads it", () => {
+    const b = tmp();
+    const realOpen = fs.openSync;
+    const realReadFile = fs.readFileSync;
+    try {
+      const dir = join(b, "ds");
+      exportDataset([candidate()], { outDir: dir, hygiene: NOBODY });
+      const opens = new Map<string, number[]>();
+      let plainReads = 0;
+      const under = (p: unknown) => typeof p === "string" && p.startsWith(dir);
+      Object.assign(fs, {
+        openSync: ((p: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
+          if (under(p)) opens.set(String(p), [...(opens.get(String(p)) ?? []), Number(flags)]);
+          return realOpen(p, flags, mode);
+        }) as typeof fs.openSync,
+        readFileSync: ((p: fs.PathOrFileDescriptor, o?: unknown) => {
+          if (under(p)) plainReads++;
+          return (realReadFile as (a: unknown, b?: unknown) => unknown)(p, o);
+        }) as typeof fs.readFileSync,
+      });
+      syncBuiltinESMExports();
+      containerHashLedger(dir, NOBODY);
+      Object.assign(fs, { openSync: realOpen, readFileSync: realReadFile });
+      syncBuiltinESMExports();
+      expect(plainReads, "no plain readFileSync of a container file").toBe(0);
+      const files = [...opens.keys()].map((p) => p.slice(dir.length + 1)).sort();
+      expect(files).toEqual(expect.arrayContaining(["manifest.json", "records.jsonl"]));
+      expect(files.some((f) => f.startsWith("episodes/"))).toBe(true);
+      for (const [p, flags] of opens) {
+        expect(flags.length, `${p} opened once`).toBe(1);
+        expect(flags[0]! & fs.constants.O_NONBLOCK, `${p} opened non-blocking`).toBe(
+          fs.constants.O_NONBLOCK,
+        );
+      }
+    } finally {
+      Object.assign(fs, { openSync: realOpen, readFileSync: realReadFile });
+      syncBuiltinESMExports();
       rmSync(b, { recursive: true, force: true });
     }
   });
