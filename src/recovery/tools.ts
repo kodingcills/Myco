@@ -22,6 +22,10 @@
  *
  * Replies are codes only: `{ ok: true, id? }` or `{ ok: false, code }`. `call` is total: it
  * never throws and never rejects; anything unexpected fails closed with a code.
+ *
+ * Bounded document access (#601 N1, N3, F2): the size cap is handed to the reader before it
+ * reads; every read and write has a hard timeout; and `close()` waits (bounded) for operations
+ * already in flight, reporting `drained: false` when one outlives the deadline.
  */
 import { createHash, randomBytes } from "node:crypto";
 import type { ToolClass } from "../integrity/surface.ts";
@@ -138,10 +142,45 @@ export class StepMeter {
   }
 }
 
-/** The agent's own guest document, as the harness reaches it. */
+/**
+ * The agent's own guest document, as the harness reaches it.
+ *
+ * `read(maxBytes)`: the caller's size cap, passed BEFORE anything is read (#601 N3). An
+ * implementation must not read more than `maxBytes + 1` bytes: it returns the document when it
+ * fits, or at most `maxBytes + 1` bytes (enough for the caller to see it is too large), or
+ * throws. `RecoveryTools` still refuses anything longer than `maxBytes` after the read, so an
+ * implementation that ignores the cap costs memory, never correctness.
+ */
 export interface GuestDocument {
-  read(): Promise<Uint8Array>;
+  read(maxBytes: number): Promise<Uint8Array>;
   write(bytes: Uint8Array): Promise<void>;
+}
+
+/**
+ * Hard timeout on one guest-document read or write (#601 F2). A read that takes longer is
+ * `DOCUMENT_UNREADABLE`, a write `DOCUMENT_WRITE_FAILED`; the call returns, it does not hang.
+ */
+export const DOCUMENT_TIMEOUT_MS = 30_000;
+/**
+ * How long `close()` waits for document operations already in flight to settle (#601 N1/F3).
+ * Past it, `close()` reports `drained: false` and the trial fails closed as a harness fault.
+ */
+export const DRAIN_TIMEOUT_MS = 30_000;
+
+/** Settles to `"timeout"` after `ms` unless `p` settles first; the timer never outlives it. */
+function within<T>(p: Promise<T>, ms: number): Promise<{ value: T } | "timeout"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), ms);
+    timer.unref?.();
+  });
+  return Promise.race([p.then((value) => ({ value })), expired]).finally(() => clearTimeout(timer));
+}
+
+function positiveMs(name: string, ms: number): number {
+  if (!Number.isSafeInteger(ms) || ms < 1)
+    throw new Error(`${name} must be a positive integer of milliseconds, got ${String(ms)}`);
+  return ms;
 }
 
 /** Operator-side record of one tool call (never shown to the agent). */
@@ -182,6 +221,15 @@ export interface RecoveryToolsOptions {
   readonly meter: StepMeter;
   readonly maxCheckpoints?: number;
   readonly maxBytes?: number;
+  /** Per-operation hard timeout on the guest document (default `DOCUMENT_TIMEOUT_MS`). */
+  readonly documentTimeoutMs?: number;
+  /** How long `close()` waits for in-flight operations (default `DRAIN_TIMEOUT_MS`). */
+  readonly drainTimeoutMs?: number;
+}
+
+/** What `close()` found: `drained` is false when an operation was still in flight at the deadline. */
+export interface RecoveryClose {
+  readonly drained: boolean;
 }
 
 /** One attempt's recovery tools. Build a fresh instance per attempt; `close()` when it ends. */
@@ -191,8 +239,12 @@ export class RecoveryTools {
   readonly #meter: StepMeter;
   readonly #maxCheckpoints: number;
   readonly #maxBytes: number;
+  readonly #documentTimeoutMs: number;
+  readonly #drainTimeoutMs: number;
   readonly #store = new Map<string, Uint8Array>();
   readonly #events: RecoveryEvent[] = [];
+  /** Guest-document operations started and not yet settled (each settles, never rejects). */
+  readonly #inflight = new Set<Promise<void>>();
   #closed = false;
 
   constructor(opts: RecoveryToolsOptions) {
@@ -201,6 +253,11 @@ export class RecoveryTools {
     this.#meter = opts.meter;
     this.#maxCheckpoints = opts.maxCheckpoints ?? MAX_CHECKPOINTS;
     this.#maxBytes = opts.maxBytes ?? RECOVERY_DOCUMENT_LIMIT;
+    this.#documentTimeoutMs = positiveMs(
+      "documentTimeoutMs",
+      opts.documentTimeoutMs ?? DOCUMENT_TIMEOUT_MS,
+    );
+    this.#drainTimeoutMs = positiveMs("drainTimeoutMs", opts.drainTimeoutMs ?? DRAIN_TIMEOUT_MS);
   }
 
   /** The operator-side log of every call, in order. */
@@ -208,10 +265,41 @@ export class RecoveryTools {
     return [...this.#events];
   }
 
-  /** End the attempt: every later call is `TOOLS_CLOSED`, and the checkpoints are dropped. */
-  close(): void {
+  /**
+   * End the attempt. Synchronously, before the first await: every later call is
+   * `TOOLS_CLOSED` and the checkpoints are dropped. Then it waits, up to the drain timeout, for
+   * every guest-document operation already in flight to settle (#601 N1/F3), so a restore that
+   * started before the close cannot land after the harness has moved on (capture, or the next
+   * attempt's handed document). Never rejects. `drained: false` means an operation was still in
+   * flight at the deadline: the caller must treat the guest document as unknown.
+   */
+  async close(): Promise<RecoveryClose> {
     this.#closed = true;
     this.#store.clear();
+    const pending = [...this.#inflight];
+    if (pending.length === 0) return { drained: true };
+    const settled = await within(Promise.all(pending), this.#drainTimeoutMs);
+    return { drained: settled !== "timeout" };
+  }
+
+  /** Start a guest-document operation now, tracked until it settles. */
+  #track<T>(op: () => Promise<T>): Promise<T> {
+    let p: Promise<T>;
+    try {
+      p = Promise.resolve(op());
+    } catch (e) {
+      p = Promise.reject(e);
+    }
+    const settled: Promise<void> = p.then(
+      () => {
+        this.#inflight.delete(settled);
+      },
+      () => {
+        this.#inflight.delete(settled);
+      },
+    );
+    this.#inflight.add(settled);
+    return p;
   }
 
   #log(tool: string, reply: RecoveryReply, bytes?: Uint8Array): RecoveryReply {
@@ -234,14 +322,23 @@ export class RecoveryTools {
       if (name === "checkpoint_take") {
         if (!isEmptyArgs(args)) return fail("ARGS_INVALID");
         if (this.#store.size >= this.#maxCheckpoints) return fail("CHECKPOINT_LIMIT");
-        let bytes: Uint8Array;
+        let raw: Uint8Array;
         try {
-          bytes = Uint8Array.from(await this.#document.read());
+          // The cap goes to the reader before anything is read (#601 N3).
+          const read = await within(
+            this.#track(() => this.#document.read(this.#maxBytes)),
+            this.#documentTimeoutMs,
+          );
+          if (read === "timeout") return fail("DOCUMENT_UNREADABLE");
+          raw = read.value;
         } catch {
           return fail("DOCUMENT_UNREADABLE");
         }
-        if (bytes.byteLength > this.#maxBytes) return fail("DOCUMENT_TOO_LARGE");
+        if (!(raw instanceof Uint8Array)) return fail("DOCUMENT_UNREADABLE");
+        // Checked on the reader's own result, before any copy is made.
+        if (raw.byteLength > this.#maxBytes) return fail("DOCUMENT_TOO_LARGE");
         if (this.#closed) return fail("TOOLS_CLOSED");
+        const bytes = Uint8Array.from(raw);
         const id = `ckpt_${randomBytes(16).toString("hex")}`;
         this.#store.set(id, bytes);
         return this.#log(tool, { ok: true, id }, bytes);
@@ -263,10 +360,18 @@ export class RecoveryTools {
     }
   }
 
-  /** Called only from `call`, after its closed check and with no await in between. */
+  /**
+   * Called only from `call`, after its closed check and with no await in between: the write is
+   * started (and tracked for `close()`) synchronously, so it either begins before a close and
+   * is drained by it, or is refused as `TOOLS_CLOSED`.
+   */
   async #write(tool: string, bytes: Uint8Array): Promise<RecoveryReply> {
     try {
-      await this.#document.write(Uint8Array.from(bytes));
+      const done = await within(
+        this.#track(() => this.#document.write(Uint8Array.from(bytes))),
+        this.#documentTimeoutMs,
+      );
+      if (done === "timeout") return this.#log(tool, { ok: false, code: "DOCUMENT_WRITE_FAILED" });
     } catch {
       return this.#log(tool, { ok: false, code: "DOCUMENT_WRITE_FAILED" });
     }

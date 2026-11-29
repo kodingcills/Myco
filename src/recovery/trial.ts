@@ -20,7 +20,9 @@
  *     (`GATE_BINDING_MISMATCH`); `accepted` disagrees with `verdict` (`GATE_RESULT_INCONSISTENT`);
  *     the document the gate read is not this attempt's fresh capture (`EVIDENCE_NOT_FRESH`); the
  *     no-recovery arm received corrections (`ARM_CORRECTIONS_MISMATCH`); or a harness step threw
- *     (`RESTORE_FAILED`, `AGENT_RUN_FAILED`, `CAPTURE_FAILED`, `GATE_CALL_FAILED`).
+ *     (`RESTORE_FAILED`, `AGENT_RUN_FAILED`, `CAPTURE_FAILED`, `GATE_CALL_FAILED`), or the
+ *     recovery tools could not drain a document operation still in flight when they closed
+ *     (`TOOLS_DRAIN_FAILED`).
  *
  * The verdict is the gate's result for the last attempt, after those checks. The agent's only
  * input to it is its claim string; nothing a recovery tool returns or records reaches it.
@@ -54,6 +56,7 @@ export const HARNESS_CODES = [
   "AGENT_RUN_FAILED",
   "CAPTURE_FAILED",
   "GATE_CALL_FAILED",
+  "TOOLS_DRAIN_FAILED",
   "GATE_BINDING_MISMATCH",
   "GATE_RESULT_INCONSISTENT",
   "EVIDENCE_NOT_FRESH",
@@ -157,7 +160,12 @@ export function harnessChecks(
 
 export async function runRecoveryTrial(
   harness: RecoveryHarness,
-  options: { readonly arm: RecoveryArm; readonly stepBudget?: number },
+  options: {
+    readonly arm: RecoveryArm;
+    readonly stepBudget?: number;
+    /** Recovery-tool timeouts (defaults `DOCUMENT_TIMEOUT_MS`, `DRAIN_TIMEOUT_MS`). */
+    readonly toolTimeouts?: { readonly documentMs?: number; readonly drainMs?: number };
+  },
 ): Promise<RecoveryTrialRecord> {
   if (!Object.hasOwn(ARM_CONFIG, options.arm))
     throw new Error(`unknown recovery arm ${JSON.stringify(options.arm)}`);
@@ -185,7 +193,17 @@ export async function runRecoveryTrial(
       const handed = await harness.handedDocument(from);
       await harness.guest.write(handed);
       tools = config.recoveryTools
-        ? new RecoveryTools({ document: harness.guest, handed, meter })
+        ? new RecoveryTools({
+            document: harness.guest,
+            handed,
+            meter,
+            ...(options.toolTimeouts?.documentMs === undefined
+              ? {}
+              : { documentTimeoutMs: options.toolTimeouts.documentMs }),
+            ...(options.toolTimeouts?.drainMs === undefined
+              ? {}
+              : { drainTimeoutMs: options.toolTimeouts.drainMs }),
+          })
         : null;
     } catch {
       harnessCodes.push("RESTORE_FAILED");
@@ -208,8 +226,14 @@ export async function runRecoveryTrial(
         harnessCodes.push("AGENT_RUN_FAILED");
       }
     }
-    // The agent stopped: its tools end here, before anything is captured.
-    tools?.close();
+    // The agent stopped: its tools end here, before anything is captured. `close()` waits for
+    // any document write already in flight (#601 N1/F3); if one is still running at the drain
+    // deadline, the guest document is unknown, so the attempt is a harness fault and nothing is
+    // captured from it.
+    if (tools !== null) {
+      const { drained } = await tools.close();
+      if (!drained) harnessCodes.push("TOOLS_DRAIN_FAILED");
+    }
     if (harnessCodes.length === 0) {
       try {
         const cap = await harness.capture(attempt);
