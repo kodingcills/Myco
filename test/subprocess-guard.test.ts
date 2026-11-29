@@ -236,7 +236,8 @@ describe("#604 F3: the guard's rules", () => {
     expect(constDefinition("  const a = 1;\nf(a);\nconst a = 2;\n", "a", 15)?.trim()).toBe("1");
     expect(constDefinition("f(a);\n  const a = 1;\nconst a = 2;\n", "a", 0)?.trim()).toBe("2");
     // A comment naming PATH is not a PATH the call sets.
-    expect(why(`${TRAP}\n// PATH: not this one\n${CALL}\n`)).toEqual([]);
+    const commented = `${TRAP}\nspawnSync("npx", ["tsx", "scripts/live.ts"], {\n  env,\n  // PATH: "/bin" was the old value\n  timeout: 1,\n});\n`;
+    expect(why(commented)).toEqual([]);
   });
 
   it("constDefinition reads one statement", () => {
