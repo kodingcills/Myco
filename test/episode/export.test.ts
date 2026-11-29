@@ -400,5 +400,16 @@ describe("import and the CLI", () => {
     ).toBe(1);
     expect(readFileSync(sealPathOf(out2), "utf8")).toBe("keep\n");
     expect(existsSync(out2)).toBe(false);
+    // A key file that cannot be used refuses the export before anything is written.
+    const out3 = join(dir("cso3"), "ds");
+    const missingKey = join(dir("nokey"), "absent.key");
+    expect(
+      await episodesMain(
+        ["export", "--from", a, "--out", out3, "--simulated", "--seal-key-file", missingKey],
+        io(),
+      ),
+    ).toBe(1);
+    expect(existsSync(out3)).toBe(false);
+    expect(existsSync(sealPathOf(out3))).toBe(false);
   });
 });

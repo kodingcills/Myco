@@ -88,6 +88,8 @@ export async function main(
         const keyFile = one(flags, "--seal-key-file");
         if (keyFile !== null && existsSync(sealPathOf(out)))
           throw new Error("export refused: the seal file already exists");
+        // Loaded before anything is written: a bad key file refuses the export outright.
+        const key = keyFile === null ? null : loadSealKey(keyFile);
         const manifest = exportDataset({
           stores,
           out,
@@ -95,10 +97,7 @@ export async function main(
           filter,
           ...(identityFile === null ? {} : { identity: { identityFile } }),
         });
-        if (keyFile !== null)
-          writeFileSync(sealPathOf(out), `${sealDataset(out, loadSealKey(keyFile))}\n`, {
-            flag: "wx",
-          });
+        if (key !== null) writeFileSync(sealPathOf(out), `${sealDataset(out, key)}\n`);
         io.stdout.write(
           `exported ${manifest.counts.episodes} episode(s), ${manifest.counts.blobs} blob(s); dataset ${manifest.datasetSha256}\n`,
         );
