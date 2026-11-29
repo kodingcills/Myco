@@ -317,7 +317,14 @@ file); that is never accepted, and the code records the tamper.
 seed). The sealed fixture may be CSV or a one-sheet xlsx workbook (zip bytes are read as
 xlsx): an xlsx fixture is read into the same cell model as the saved document, so the
 comparison is cell model to cell model. A fixture workbook with another sheet count, or one
-the reader refuses, is `ORACLE_ERROR` (an operator error).
+the reader refuses, is `ORACLE_ERROR` (an operator error). The independent grader reads the
+pristine side from the task's fixture CSV instead. The two readings are cross-checked on the
+real LibreOffice workbook of a seed's fixture (`pristine.lo.xlsx`): its cell model is the CSV's
+cell for cell, and the four LibreOffice workbooks judged against it as a sealed fixture get
+the grader's outcome on the CSV and the same verdict as with the CSV sealed. The pristine
+reading is text only, so it never decides a stored kind: a number the sealed workbook itself
+stores in a text column is still refused on the saved side (`XLSX_NUMBER_DOMAIN`). See
+`test/gate/xlsx-sealed-domain.test.ts`.
 
 *Row structure is exact.* The gate parses the saved CSV strictly (`parseDocument` in
 `src/gate/calc-document.ts`), not with the M1 reader, which drops empty lines before
@@ -398,8 +405,10 @@ in both systems.
 #503's one exception, a prefixed root the grader cannot read, is refused by the raw-byte
 pre-scan. That property is TESTED, over those workbooks, round 1's decoy shapes
 (`test/gate/xlsx-decoys.test.ts`), round 2's T1-T3 (`test/gate/xlsx-round3-probes.test.ts`),
-the 6,400 variants of `test/gate/xlsx-differential.test.ts` and the value-domain tests
-(`test/gate/xlsx-value-domain.test.ts`); it is not proved for every
+the 6,400 variants of `test/gate/xlsx-differential.test.ts`, the value-domain tests
+(`test/gate/xlsx-value-domain.test.ts`) and the sealed-fixture domain tests
+(`test/gate/xlsx-sealed-domain.test.ts`: a stored number off the target row, a header the
+schema does not know, 1904-01-01 in a non-target cell); it is not proved for every
 input. An earlier version of this section said "with no exception": round 1 of the
 gate-integrity PR found six shapes (decoys nested inside elements the reader skipped, and a
 decoy archive in the EOCD comment) that the gate verified and the grader failed, and round 2
@@ -548,6 +557,13 @@ fails if a code is added to `XlsxErrorCode` without one):
 | calc-record-edit only, on a document whose every cell's text matches: a stored number in a column whose type does not accept it (#550 round 3, D3: `name := 4242` stored as a number; `qty := 4242.5`; `salary := 36965.5` in General; `joined := 45000` not date-styled). Raised by the family (`numberDomainRefusal`), not the reader | `XLSX_NUMBER_DOMAIN` |
 | calc-record-edit only, on a document whose every cell's text matches: a date-styled 1904 serial 0 (1904-01-01, a real day the grader's `serial >= 1` bound denies; round-1 verdict 7206609374, D1). Raised by the family from the reader's `ungradedDates` | `XLSX_DATE_DOMAIN` |
 
+`XLSX_NUMBER_DOMAIN` and `XLSX_DATE_DOMAIN` are reported only on the verify path, for a
+document whose every cell's text matches. A document that is both text-mismatched and out of
+domain is `refuted` with its text reason (`TARGET_MISMATCH`, `DOCUMENT_COLLATERAL`), never
+with a domain code, so R1's evidence rules decide it. Do not read the absence of a domain
+code on a refuted document as "every number is in domain". Pinned by
+`test/gate/xlsx-sealed-domain.test.ts` ("a refuted document keeps its text reason").
+
 **Independence.** The gate's xlsx reader shares no code with the independent grader's
 (`src/benchmark/grade/zip.ts`, `sheet.ts`): its own zip walk, XML tokenizer and date
 arithmetic. `test/gate/xlsx-independence.test.ts` walks both import graphs and shows, by
@@ -580,6 +596,14 @@ never verifies a workbook the grader fails):
   FILE.
 - Cell or string structure outside the accepted shapes is `uncertain`; the grader reads some
   of it (c01 and c02, an `inlineStr` cell with a stray `<v>`, pass there).
+- Column types come from two sources. The gate types a column from the fixture schema
+  (`FIXTURE_COLUMNS`) by its header; the grader types it from the task's `columnTypes`. For
+  fc-v1 they agree: every task's `columnTypes` is the schema and every fixture's header row
+  is the schema's names, for the built task set and the committed bundle
+  (`test/gate/xlsx-sealed-domain.test.ts`). A sealed fixture may name a header the schema
+  does not know. The gate treats it as text whatever `columnTypes` says, so a stored number
+  under it is `uncertain` `XLSX_NUMBER_DOMAIN`, even where `columnTypes` types the header as
+  integer and the grader passes. (With no type for the header, the grader is `ungradable`.)
 
 The built-in tasks are `myco-run`'s `df-s01` (clean, verifies) and `df-s02` (the app
 silently drops `BUG` items while its status line says "saved 4"; refutes). Their state
