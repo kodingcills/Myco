@@ -31,6 +31,8 @@ const hooks = vi.hoisted(() => ({
   /** Every temporary path the write opened. */
   opened: [] as string[],
   tempFd: undefined as number | undefined,
+  /** Makes the next `realpathSync.native` call fail while the temporary file is open. */
+  failRealpathWhileTempOpen: false,
 }));
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -56,7 +58,19 @@ vi.mock("node:fs", async (importOriginal) => {
       h?.();
     }
   }) as typeof real.closeSync;
-  return { ...real, default: { ...real, openSync, closeSync }, openSync, closeSync };
+  const native = ((...args: unknown[]) => {
+    if (hooks.failRealpathWhileTempOpen && hooks.tempFd !== undefined) {
+      hooks.failRealpathWhileTempOpen = false;
+      throw Object.assign(new Error("injected ENOENT"), { code: "ENOENT" });
+    }
+    return (real.realpathSync.native as (...a: unknown[]) => string)(...args);
+  }) as typeof real.realpathSync.native;
+  const realpathSync = Object.assign(
+    (...args: unknown[]) => (real.realpathSync as (...a: unknown[]) => string)(...args),
+    { native },
+  ) as typeof real.realpathSync;
+  const fs = { openSync, closeSync, realpathSync };
+  return { ...real, default: { ...real, ...fs }, ...fs };
 });
 
 const { ProofExportError } = await import("../../src/proof/bundle.ts");
@@ -89,6 +103,7 @@ function snapshot(dir: string): Map<string, string> {
 function layout() {
   hooks.beforeTempOpen = undefined;
   hooks.afterTempClose = undefined;
+  hooks.failRealpathWhileTempOpen = false;
   hooks.opened = [];
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "proof-safe-out-race-")));
   const runDir = join(root, "run");
@@ -221,6 +236,18 @@ describe("replaceFile re-checks containment immediately before the rename (#793)
     expect(snapshot(l.runDir)).toEqual(before);
     // Stated limit: the temporary file in the moved directory cannot be reached by its path.
     expect(readdirSync(`${l.d}-real`)).toEqual([`.b.json.${process.pid}.tmp`]);
+  });
+
+  it("a temporary file whose real directory cannot be resolved is refused (fail closed) and removed", () => {
+    const l = layout();
+    const out = join(l.d, "b.json");
+    const before = snapshot(l.runDir);
+    hooks.failRealpathWhileTempOpen = true;
+    expect(codeOf(() => writeOutside(out, [l.runDir], "{}"))).toBe("PROOF_OUT");
+    expect(hooks.failRealpathWhileTempOpen).toBe(false);
+    // Removed through the path it was created at: nothing is left, and --out was not written.
+    expect(readdirSync(l.d)).toEqual([]);
+    expect(snapshot(l.runDir)).toEqual(before);
   });
 
   it("an undisturbed write still succeeds and leaves only --out", () => {
