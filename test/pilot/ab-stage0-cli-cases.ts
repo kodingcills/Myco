@@ -9,13 +9,27 @@
  * lead GO) and the stage runner. The plumbing check (#756) is the real one, against hand-built
  * plumbing directories. No VM, no model, no network, $0.
  */
-import type { ChildProcess } from "node:child_process";
+import { type ChildProcess, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { REQUIRED_CHECKS } from "../../scripts/ci-required-green.ts";
-import { main, type Stage0CliSeams } from "../../scripts/m2-corrections-ab-run.ts";
+import {
+  entryExit,
+  entryState,
+  main,
+  type Stage0CliSeams,
+} from "../../scripts/m2-corrections-ab-run.ts";
 import { abPlanSha256, loadPrereg } from "../../src/pilot/ab.ts";
 import type { SpawnFn } from "../../src/pilot/claude-cli.ts";
 import { EXIT } from "../../src/pilot/live-launch.ts";
@@ -110,7 +124,14 @@ function world(
 const lines = (p: string) => (existsSync(p) ? readFileSync(p, "utf8").trim().split("\n") : []);
 
 /** Runs the real `stage0` entry point with seams for everything but the commit gate. */
-async function stage0(extra: { plumbing?: string | null; env?: Record<string, string> } = {}) {
+async function stage0(
+  extra: {
+    plumbing?: string | null;
+    env?: Record<string, string>;
+    /** N9: extra (green) fields spread into `deps` and the seams, cast past the type. */
+    bypass?: Record<string, unknown>;
+  } = {},
+) {
   const out = join(tmp("myco-stage0-cli-"), "ab");
   const auth: unknown[] = [];
   const ran: unknown[] = [];
@@ -123,6 +144,7 @@ async function stage0(extra: { plumbing?: string | null; env?: Record<string, st
     return child;
   };
   const seams: Stage0CliSeams = {
+    ...(extra.bypass as object),
     deps: {
       env: { PATH: process.env.PATH ?? "", HOME: "/h", ...extra.env },
       vmLockOwned: () => true,
@@ -131,6 +153,7 @@ async function stage0(extra: { plumbing?: string | null; env?: Record<string, st
         return {} as VmBackend;
       },
       spawn,
+      ...(extra.bypass as object),
     },
     // Today's committed preconditions refuse (no lead GO); the flag and plan sha stay checked.
     refusals: (o) =>
@@ -205,7 +228,113 @@ export function stage0CliCases(): void {
       world();
     });
     commitGateCases();
+    seamBypassCases();
     plumbingCases();
+  });
+  entryCases();
+}
+
+/**
+ * N9 (round 2's seam-bypass probe, mutant W17): seams that try to replace the commit gate, cast
+ * past the type, under `deps` and at the top level. The gate still asks the fake `git` and `gh`.
+ */
+function seamBypassCases(): void {
+  describe("stage0 CLI: no seam replaces the commit gate (N9)", () => {
+    const green = {
+      launchCommit: () => ({ sha: "a".repeat(40), clean: true }),
+      ciRequiredGreen: async () => ({ green: true, codes: [] }),
+      requiredGreen: async () => ({ green: true, codes: [], runId: 1, checks: {} }),
+    };
+    for (const [name, world_, code] of [
+      [
+        "a red check",
+        { jobs: jobs({ "check (ubuntu-latest)": "failure" }) },
+        new RegExp(`STAGE0_CI_NOT_GREEN: ${HEAD}: NOT_SUCCESS check \\(ubuntu-latest\\)=failure`),
+      ],
+      ["a dirty tree", { status: " M src/x.ts\n" }, /STAGE0_TREE_DIRTY: /],
+      ["an unreadable HEAD", { headExit: 128 }, /STAGE0_COMMIT_UNREADABLE: /],
+      ["a failed gh", { ghExit: 1 }, new RegExp(`STAGE0_CI_LOOKUP_FAILED: ${HEAD}`)],
+    ] as const)
+      it(`green seams under deps and at the top level still refuse on ${name}`, async () => {
+        world(world_);
+        const r = await stage0({ bypass: green });
+        expectCommitRefusal(r, code);
+        expect(lines(F.gitLog)[0]).toBe("rev-parse HEAD");
+      });
+  });
+}
+
+/** A symlink to the repository: a path through a symlinked directory (D3). */
+const LINK = join(tmp("myco-stage0-link-"), "repo");
+symlinkSync(ROOT, LINK, "dir");
+const SCRIPT = join(ROOT, "scripts", "m2-corrections-ab-run.ts");
+const LINKED_SCRIPT = join(LINK, "scripts", "m2-corrections-ab-run.ts");
+
+/** `node --import tsx <path> ...args`, the runbook's form, with a timeout. */
+const nodeCli = (script: string, args: string[]) =>
+  spawnSync(process.execPath, ["--import", "tsx", script, ...args], {
+    cwd: ROOT,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmp("myco-stage0-home-"), VITEST: "1" },
+    encoding: "utf8",
+    timeout: 45_000,
+    killSignal: "SIGKILL",
+  });
+
+/**
+ * D3 (round 3): the script runs `main` when executed by any path, a symlinked one included, and
+ * never exits 0 without running when it cannot tell.
+ */
+function entryCases(): void {
+  describe("the script runs when executed through a symlinked directory (D3)", () => {
+    const url = pathToFileURL(SCRIPT).href;
+
+    it("entryState: the real path, a symlinked path and an extensionless path are the entry", () => {
+      expect(realpathSync(LINKED_SCRIPT)).toBe(realpathSync(SCRIPT));
+      expect(LINKED_SCRIPT).not.toBe(SCRIPT);
+      expect(entryState(url, SCRIPT)).toBe("main");
+      expect(entryState(url, LINKED_SCRIPT)).toBe("main");
+      expect(entryState(url, LINKED_SCRIPT.replace(/\.ts$/, ""))).toBe("main");
+      // A module reached through the symlink is the same file as well.
+      expect(entryState(pathToFileURL(LINKED_SCRIPT).href, SCRIPT)).toBe("main");
+    });
+
+    it("entryState: another script, or none, is an import; an unreadable argv[1] is undecided", () => {
+      expect(entryState(url, join(ROOT, "scripts", "ci-required-green.ts"))).toBe("imported");
+      expect(entryState(url, undefined)).toBe("imported");
+      expect(entryState(url, "")).toBe("imported");
+      expect(entryState(url, join(tmp(), "missing", "m2-corrections-ab-run.ts"))).toBe("undecided");
+      expect(entryState(pathToFileURL(join(tmp(), "gone.ts")).href, SCRIPT)).toBe("undecided");
+    });
+
+    it("entryExit: runs main for the entry, nothing for an import, and exits 1 (never 0) when undecided", async () => {
+      const ran: string[] = [];
+      const errs: string[] = [];
+      const run = async () => {
+        ran.push("main");
+        return 4;
+      };
+      expect(await entryExit("main", run, (s) => errs.push(s))).toBe(4);
+      expect(ran).toEqual(["main"]);
+      expect(await entryExit("imported", run, (s) => errs.push(s))).toBeUndefined();
+      expect(errs).toEqual([]);
+      expect(await entryExit("undecided", run, (s) => errs.push(s))).toBe(1);
+      expect(ran).toEqual(["main"]);
+      expect(errs.join("")).toMatch(/^m2-corrections-ab-run: ENTRY_UNDECIDED: .*nothing ran/);
+    });
+
+    it("stage0 through a symlinked directory runs: usage, exit 2", { timeout: 60_000 }, () => {
+      const r = nodeCli(LINKED_SCRIPT, ["stage0", "--stage", "1", "--out", tmp()]);
+      expect(r.status, r.stderr).toBe(2);
+      expect(r.stderr).toMatch(/stage0 takes no --stage \(it is Stage 0\)/);
+    });
+
+    it("check-pack on a nonexistent pack through a symlinked directory: refused, exit 3", {
+      timeout: 60_000,
+    }, () => {
+      const r = nodeCli(LINKED_SCRIPT, ["check-pack", join(tmp(), "nonexistent")]);
+      expect(r.status, r.stderr).toBe(3);
+      expect(JSON.parse(r.stdout).ok).toBe(false);
+    });
   });
 }
 
