@@ -24,6 +24,14 @@
  * reported on the agent report as `resetBootClass`, so the corrections A/B's sticky boot-class
  * halt (#563) sees exactly what the reset measured (null when the line is missing).
  *
+ * The optional trial-start CPU reading (#575, TIF-98): about 3 minutes after the reset reported
+ * the guest ready (`TRIAL_START_CPU_DELAY_MS`), the step reads the QEMU guest process's
+ * cumulative CPU seconds once (`VmBackend.qemuCpuSeconds`) and records it with the seconds since
+ * ready on `host-capture.json` (`trialStartCpu`). It is a measurement only: it never delays,
+ * fails or faults a trial and is never an agent outcome. A reading that could not be taken is
+ * recorded as `missing` with a code (`TRIAL_START_CPU_MISSING`). It is not the reset's
+ * first-ssh guest CPU (#546's boot class), which stays as it was.
+ *
  * Tests never build `realVmBackend` (it refuses under vitest): they inject a fake `VmBackend`.
  */
 import { type ChildProcess, spawn as nodeSpawn } from "node:child_process";
@@ -107,6 +115,36 @@ export interface VmBackend {
    * `confirmHcuDesktop` (`src/pilot/hcu-ssh.ts`).
    */
   confirmHcu(log: (line: string) => void): Promise<void>;
+  /**
+   * Optional (#575): the QEMU guest process's cumulative CPU seconds on the host now, or null
+   * when it cannot be read. Never consulted for anything but the trial-start CPU reading; a
+   * backend without it records the reading as `missing` (`no-sampler`). The real backend reads
+   * `ps` (`readQemuCpuSeconds`).
+   */
+  qemuCpuSeconds?(): Promise<number | null>;
+}
+
+/** #575: how long after ready the trial-start CPU reading is taken (about 3 minutes). */
+export const TRIAL_START_CPU_DELAY_MS = 180_000;
+
+/** #575: why a trial-start CPU reading is missing. Codes only. */
+export const TRIAL_START_CPU_MISSING = ["no-sampler", "unreadable", "trial-ended-first"] as const;
+export type TrialStartCpuMissing = (typeof TRIAL_START_CPU_MISSING)[number];
+
+/**
+ * #575 (TIF-98): the optional trial-start CPU reading. `read`: the QEMU guest process's
+ * cumulative CPU seconds, taken `secondsSinceReady` seconds after the reset reported ready.
+ * `missing`: no reading, with the code saying why. Never an agent outcome, never a fault.
+ */
+export type TrialStartCpu =
+  | { readonly status: "read"; readonly qemuCpuS: number; readonly secondsSinceReady: number }
+  | { readonly status: "missing"; readonly reason: TrialStartCpuMissing };
+
+/** The harness-log line for the trial-start CPU reading (#575). Codes and numbers only. */
+export function trialStartCpuLog(r: TrialStartCpu): string {
+  return r.status === "read"
+    ? `trial-start-cpu: read qemu_cpu_s=${r.qemuCpuS} seconds_since_ready=${r.secondsSinceReady}`
+    : `trial-start-cpu: missing ${r.reason}`;
 }
 
 export const DEFAULT_GUEST_ROOT = "C:\\myco\\pilot";
@@ -165,6 +203,8 @@ export interface VmStepOptions {
   readonly now?: () => number;
   /** The harness log (the run's log). Lines are codes, prefixed with the trial key. */
   readonly log?: (line: string) => void;
+  /** #575: the trial-start CPU reading's delay after ready. Default `TRIAL_START_CPU_DELAY_MS`. */
+  readonly trialStartCpuDelayMs?: number;
 }
 
 /** Fixed, code-only fault messages: the same failure always reads the same (repeat rule). */
@@ -257,6 +297,9 @@ export class VmTrialStep {
   private channel: GuestChannel | null = null;
   private bootClass: BootClass | null = null;
   private seededSha256: string | null = null;
+  /** #575: the trial-start CPU reading once settled; null while pending or before the reset. */
+  private cpuReading: TrialStartCpu | null = null;
+  private cpuTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly paths: { readonly dir: string; readonly persisted: string };
   /** #751, measurement only: each pre-agent phase's duration, set once the phase completed. */
   private readonly timing: {
@@ -275,6 +318,60 @@ export class VmTrialStep {
 
   get resetBootClass(): BootClass | null {
     return this.bootClass;
+  }
+
+  /** #575: the trial-start CPU reading; null while it is pending or before the reset. */
+  get trialStartCpu(): TrialStartCpu | null {
+    return this.cpuReading;
+  }
+
+  /** Settle the reading once (the first settlement wins) and log it as a code. */
+  private settleCpu(r: TrialStartCpu): void {
+    if (this.cpuReading !== null) return;
+    this.cpuReading = r;
+    (this.opts.log ?? (() => {}))(`${this.ctx.trialKey}: ${trialStartCpuLog(r)}`);
+  }
+
+  /**
+   * #575: schedule the one trial-start CPU reading, `trialStartCpuDelayMs` after ready. Nothing
+   * here throws or awaits: a sampler that throws, rejects or answers anything but a finite,
+   * non-negative number settles `missing` (`unreadable`). The timer never holds the process.
+   */
+  private scheduleTrialStartCpu(readyAt: number): void {
+    const backend = this.opts.backend;
+    if (backend.qemuCpuSeconds === undefined) {
+      this.settleCpu({ status: "missing", reason: "no-sampler" });
+      return;
+    }
+    const now = this.opts.now ?? Date.now;
+    const timer = setTimeout(() => {
+      this.cpuTimer = null;
+      const at = now();
+      let sample: Promise<number | null>;
+      try {
+        sample = Promise.resolve(backend.qemuCpuSeconds?.() ?? null);
+      } catch {
+        sample = Promise.resolve(null);
+      }
+      void sample
+        .then(
+          (v) => v,
+          () => null,
+        )
+        .then((v) => {
+          this.settleCpu(
+            typeof v === "number" && Number.isFinite(v) && v >= 0
+              ? {
+                  status: "read",
+                  qemuCpuS: v,
+                  secondsSinceReady: Math.max(0, Math.round((at - readyAt) / 1000)),
+                }
+              : { status: "missing", reason: "unreadable" },
+          );
+        });
+    }, this.opts.trialStartCpuDelayMs ?? TRIAL_START_CPU_DELAY_MS);
+    timer.unref?.();
+    this.cpuTimer = timer;
   }
 
   /** #751: the pre-agent phases measured so far (null: not reached or not completed). */
@@ -301,6 +398,8 @@ export class VmTrialStep {
       throw new HarnessFault("spawn-failed", VM_FAULT.reset);
     }
     this.timing.resetMs = lap();
+    // #575: ready is when the reset resolved; the optional reading runs beside the trial.
+    this.scheduleTrialStartCpu(at);
     if (this.ctx.signal.aborted) throw new HarnessFault("timeout", VM_FAULT.timeout);
     // The reset wiped the in-guest agent (the trial snapshot holds none; TIF-274, #691), so it
     // is deployed again before the channel opens, on every attempt. A failed deploy is a fault
@@ -394,6 +493,8 @@ export class VmTrialStep {
       persistedBytes: persisted.length,
       seededSha256: this.seededSha256,
       resetBootClass: this.bootClass,
+      // #575: settled by `close()` above; `missing` (with its code) when it was not taken.
+      trialStartCpu: this.cpuReading ?? { status: "missing", reason: "trial-ended-first" },
       capturedAt: new Date((this.opts.now ?? Date.now)()).toISOString(),
     };
     return {
@@ -403,6 +504,14 @@ export class VmTrialStep {
   }
 
   async close(): Promise<void> {
+    // #575: the trial is over; a reading not yet taken never will be (the reset happened, so
+    // the timer was scheduled or the reading already settled).
+    if (this.cpuTimer !== null) {
+      clearTimeout(this.cpuTimer);
+      this.cpuTimer = null;
+    }
+    if (this.timing.resetMs !== null)
+      this.settleCpu({ status: "missing", reason: "trial-ended-first" });
     const c = this.channel;
     this.channel = null;
     if (c !== null) await c.close().catch(() => {});
@@ -787,6 +896,84 @@ export function runReset(o: {
   });
 }
 
+/**
+ * #575: the guest's QEMU process, as `scripts/load-gate-sample.sh` identifies it: the
+ * executable's basename (`ps -o comm=`) is `QEMULauncher`.
+ */
+export const QEMU_EXECUTABLE = "QEMULauncher";
+/** #575: the `ps` argv for the reading: pid, cumulative CPU time and executable, every process. */
+export const QEMU_PS_ARGS = ["-Ao", "pid=,time=,comm="] as const;
+/** #575: the `ps` call's bound; past it the reading is `unreadable`. */
+export const QEMU_PS_TIMEOUT_MS = 5_000;
+
+/**
+ * A `ps -o time=` value as whole seconds, or null when it is not one: `[[DD-]HH:]MM:SS[.cc]`
+ * (macOS prints `M:SS.cc` with minutes past 59; Linux `[DD-]HH:MM:SS`). Fractions are dropped.
+ */
+export function parsePsCpuTime(text: string): number | null {
+  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)(?:\.\d+)?$/.exec(text.trim());
+  if (m === null) return null;
+  const [days, hours, minutes, seconds] = [m[1], m[2], m[3], m[4]].map((v) =>
+    v === undefined ? 0 : Number(v),
+  ) as [number, number, number, number];
+  if (seconds >= 60) return null;
+  if (m[2] !== undefined && minutes >= 60) return null;
+  return ((days * 24 + hours) * 60 + minutes) * 60 + seconds;
+}
+
+/**
+ * The QEMU guest process's cumulative CPU seconds from `ps -Ao pid=,time=,comm=` output, or
+ * null: exactly one process whose executable basename is `QEMULauncher` (none, or more than
+ * one, cannot name the trial guest's process), with a readable time.
+ */
+export function qemuCpuSecondsFromPs(out: string): number | null {
+  const times: string[] = [];
+  for (const line of out.split(/\r?\n/)) {
+    const m = /^\s*\d+\s+(\S+)\s+(.+?)\s*$/.exec(line);
+    if (m === null) continue;
+    const comm = m[2] as string;
+    if (comm.slice(comm.lastIndexOf("/") + 1) === QEMU_EXECUTABLE) times.push(m[1] as string);
+  }
+  return times.length === 1 ? parsePsCpuTime(times[0] as string) : null;
+}
+
+/**
+ * #575: run `ps` once (`QEMU_PS_ARGS`) and read the QEMU guest's CPU seconds. Never rejects: a
+ * spawn error, a non-zero exit, the bound or unreadable output all resolve null.
+ */
+export function readQemuCpuSeconds(
+  spawn: SpawnFn,
+  timeoutMs: number = QEMU_PS_TIMEOUT_MS,
+): Promise<number | null> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v: number | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(v);
+    };
+    let child: ChildProcess | undefined;
+    const timer = setTimeout(() => {
+      child?.kill("SIGKILL");
+      finish(null);
+    }, timeoutMs);
+    timer.unref?.();
+    try {
+      child = spawn("ps", [...QEMU_PS_ARGS], { stdio: ["ignore", "pipe", "ignore"] });
+    } catch {
+      finish(null);
+      return;
+    }
+    let out = "";
+    child.stdout?.on("data", (d: Buffer) => {
+      out += d.toString("utf8");
+    });
+    child.on("error", () => finish(null));
+    child.on("close", (code) => finish(code === 0 ? qemuCpuSecondsFromPs(out) : null));
+  });
+}
+
 export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
   // A test must never reach the VM (brief: fakes only). Refused, not skipped.
   if (process.env.VITEST !== undefined)
@@ -813,6 +1000,7 @@ export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
       }),
     probeHcu: (log) => realHcuProbe(spawn, homedir(), log),
     confirmHcu: (log) => realHcuConfirm(spawn, homedir(), log),
+    qemuCpuSeconds: () => readQemuCpuSeconds(spawn),
     async open() {
       // The file the deploy just wrote (`agentTokenFile`), read at the point of use.
       const token = resolveRunLiveToken(["--token-file", tokenOut], process.env, homedir());
