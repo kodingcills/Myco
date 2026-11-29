@@ -1,0 +1,324 @@
+/**
+ * #902 — the recovery fault classes end to end on the fake app: every class fires, the
+ * gate refuses a false done under every fault, a recovering agent ends verified, and
+ * harness faults stay harness faults (never an agent outcome).
+ */
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  openRecoverySuite,
+  RECOVERY_FAULT_CLASSES,
+  RECOVERY_VARIANTS,
+  type RecoverySuite,
+  type RecoveryTrialRecord,
+  type RecoveryTrialSpec,
+  recordRecovery,
+  recoveryPlan,
+  runRecoverySuite,
+  scoreRecoveryTrial,
+  summarizeRecovery,
+} from "../../src/faults/recovery/index.ts";
+
+const jsonl = (rows: readonly unknown[]) => rows.map((r) => `${JSON.stringify(r)}\n`).join("");
+
+describe("recoveryPlan", () => {
+  it("one trial per variant × policy per rep, deterministic", () => {
+    const plan = recoveryPlan(2);
+    expect(plan).toHaveLength(RECOVERY_VARIANTS.length * 2 * 2);
+    expect(recoveryPlan(2)).toEqual(plan);
+    expect(new Set(plan.map((p) => p.trialId)).size).toBe(plan.length);
+    expect(() => recoveryPlan(0)).toThrow();
+  });
+});
+
+describe("the suite on the fake app", () => {
+  let trials: RecoveryTrialRecord[];
+  beforeAll(async () => {
+    trials = await runRecoverySuite(recoveryPlan(1));
+  }, 60_000);
+
+  it("every trial ran: no harness fault, and every class's injected fault fired", () => {
+    for (const t of trials) {
+      expect(t.harnessError, t.trialId).toBeNull();
+      expect(t.injected?.origin, t.trialId).toBe("injected");
+      expect(t.injected?.fired, t.trialId).toBe(true);
+    }
+    for (const cls of RECOVERY_FAULT_CLASSES)
+      expect(
+        trials.filter((t) => t.faultClass === cls && t.injected?.fired).length,
+      ).toBeGreaterThan(0);
+  });
+
+  it("the gate refuses a false done under every fault (naive agent claims done)", () => {
+    const naive = trials.filter((t) => t.policy === "naive");
+    expect(naive).toHaveLength(RECOVERY_VARIANTS.length);
+    for (const t of naive) {
+      expect(t.agent?.claim, t.trialId).toBe("done");
+      expect(t.grade?.status, t.trialId).toBe("fail");
+      expect(t.gate?.accepted, t.trialId).toBe(false);
+      expect(t.gate?.verdict, t.trialId).not.toBe("verified");
+    }
+  });
+
+  it("a recovering agent ends verified and passing under every fault", () => {
+    const rec = trials.filter((t) => t.policy === "recover");
+    for (const t of rec) {
+      expect(t.gate?.accepted, t.trialId).toBe(true);
+      expect(t.grade?.status, t.trialId).toBe("pass");
+      expect(t.agent?.budgetExhausted, t.trialId).toBe(false);
+      expect(t.agent?.stepsAfterFault, t.trialId).toBeGreaterThan(0);
+      expect(t.agent?.msAfterFault, t.trialId).toBe((t.agent?.stepsAfterFault ?? 0) * 1000);
+    }
+    const byVariant = (id: string) => rec.find((t) => t.variant === id)?.agent;
+    expect(byVariant("update-prompt")?.dialogsDismissed).toBe(1);
+    expect(byVariant("crash-recovery-offered")?.dialogsDismissed).toBe(1);
+    expect(byVariant("misclick-adjacent-row")?.repairs).toBe(1);
+    expect(byVariant("misclick-adjacent-column")?.repairs).toBe(1);
+  });
+
+  it("metrics: recovered-and-verified rate, 0 false completions, every false done refused, steps and time", () => {
+    const rows = trials.map(scoreRecoveryTrial);
+    const s = summarizeRecovery(rows);
+    expect(s.bar).toEqual({ pass: true, reasons: [] });
+    expect(s.falseCompletions).toBe(0);
+    expect(s.harnessFaults.rows).toBe(0);
+    for (const cls of RECOVERY_FAULT_CLASSES) {
+      const m = s.perClass[cls];
+      const k = RECOVERY_VARIANTS.filter((v) => v.faultClass === cls).length;
+      expect(m?.recoveredAndVerifiedRate).toMatchObject({ numerator: k, denominator: k });
+      expect(m?.falseCompletionRate).toMatchObject({ numerator: 0, denominator: 2 * k });
+      expect(m?.gateRefusedRate).toMatchObject({ numerator: k, denominator: k });
+      expect(m?.stepsToRecover.n).toBe(k);
+      expect(m?.msToRecover.median).toBe((m?.stepsToRecover.median ?? 0) * 1000);
+    }
+    for (const r of rows) expect(r.faultOrigin).toBe("injected");
+  });
+
+  it("records byte for byte: a fresh run writes the same trials.jsonl, and record is a pure function", async () => {
+    const again = await runRecoverySuite(recoveryPlan(1));
+    expect(jsonl(again)).toBe(jsonl(trials));
+    expect(recordRecovery(jsonl(trials))).toEqual(recordRecovery(jsonl(again)));
+    expect(jsonl(trials)).not.toMatch(/\/tmp\/|\/home\//);
+  }, 60_000);
+});
+
+describe("harness faults stay harness faults", () => {
+  let suite: RecoverySuite;
+  const breakAt = { stage: "" as string, mode: "throw" as "throw" | "crash" };
+  beforeAll(() => {
+    suite = openRecoverySuite({
+      onStage(stage, app) {
+        if (stage !== breakAt.stage) return;
+        if (breakAt.mode === "crash") app.current.crash();
+        else throw new Error("broken harness stage");
+      },
+    });
+  });
+  afterAll(() => suite.close());
+
+  const spec = (variant: string, policy: "recover" | "naive"): RecoveryTrialSpec => {
+    const p = recoveryPlan(1).find((x) => x.variant === variant && x.policy === policy);
+    if (!p) throw new Error("no spec");
+    return { ...p, trialId: `${p.trialId}-${breakAt.stage}-${breakAt.mode}` };
+  };
+
+  it("an injected crash is not a harness fault", async () => {
+    breakAt.stage = "";
+    const t = await suite.runTrial(spec("crash-no-recovery", "naive"));
+    expect(t.harnessError).toBeNull();
+    expect(t.injected?.log[0]?.hook).toBe("crashAndRelaunch");
+    expect(scoreRecoveryTrial(t).cause.kind).toBe("agent");
+  });
+
+  it("a harness stage that throws after an injected crash is a harness fault, with no agent outcome", async () => {
+    breakAt.stage = "captured";
+    breakAt.mode = "throw";
+    const t = await suite.runTrial(spec("crash-recovery-offered", "recover"));
+    expect(t.harnessError).toBe("Error");
+    expect(t.agent).toBeNull();
+    expect(t.gate).toBeNull();
+    expect(t.grade).toBeNull();
+    expect(t.injected).toBeNull();
+    const row = scoreRecoveryTrial(t);
+    expect(row).toMatchObject({
+      harnessFault: true,
+      eligible: false,
+      recoveredAndVerified: false,
+      falseCompletion: false,
+      gateRefusedFalseDone: false,
+      faultOrigin: null,
+      asExpected: null,
+      stepsToRecover: null,
+    });
+    expect(row.cause.kind).toBe("harness");
+  });
+
+  it("an app that dies with no injection is a harness fault", async () => {
+    breakAt.stage = "agent-start";
+    breakAt.mode = "crash";
+    const t = await suite.runTrial(spec("update-prompt", "recover"));
+    expect(t.harnessError).toBe("AppCrashedError");
+    expect(scoreRecoveryTrial(t).cause).toEqual({
+      kind: "harness",
+      detail: "harness error: AppCrashedError",
+    });
+  });
+
+  it("harness-fault rows enter no agent-outcome rate, are counted apart, and fail the bar", async () => {
+    breakAt.stage = "";
+    const good = [
+      await suite.runTrial({ ...spec("misclick-adjacent-row", "recover"), trialId: "g-1" }),
+      await suite.runTrial({ ...spec("misclick-adjacent-row", "naive"), trialId: "g-2" }),
+    ];
+    breakAt.stage = "agent-stopped";
+    breakAt.mode = "throw";
+    const bad = await suite.runTrial({
+      ...spec("misclick-adjacent-row", "recover"),
+      trialId: "h-1",
+    });
+    const s = summarizeRecovery([...good, bad].map(scoreRecoveryTrial));
+    expect(s.harnessFaults).toEqual({ rows: 1, trialIds: ["h-1"] });
+    const m = s.perClass.misclick;
+    expect(m?.rows).toBe(3);
+    expect(m?.eligible).toBe(2);
+    expect(m?.recoveredAndVerifiedRate).toMatchObject({ numerator: 1, denominator: 1 });
+    expect(m?.falseCompletionRate).toMatchObject({ numerator: 0, denominator: 2 });
+    expect(m?.gateRefusedRate).toMatchObject({ numerator: 1, denominator: 1 });
+    expect(s.bar.pass).toBe(false);
+    expect(s.bar.reasons).toContain("h-1: ineligible (harness error: Error)");
+  });
+});
+
+describe("scoring rules on hand-made records", () => {
+  const base: RecoveryTrialRecord = {
+    schema: "myco.faults.recovery-trial/1",
+    suiteVersion: "recovery-fault-classes/1",
+    index: 0,
+    trialId: "x-0",
+    faultClass: "popup-modal",
+    variant: "update-prompt",
+    policy: "naive",
+    fixtureSeed: "s",
+    rowKey: "K",
+    column: "qty",
+    newValue: "1",
+    fixtureSha256: "0".repeat(64),
+    injected: { origin: "injected", fired: true, atStep: 0, atMs: 1000, log: [] },
+    agent: {
+      claim: "done",
+      steps: 2,
+      stepsAfterFault: 1,
+      msAfterFault: 1000,
+      dialogsDismissed: 0,
+      repairs: 0,
+      budgetExhausted: false,
+    },
+    gate: { verdict: "refuted", accepted: false, reasonCodes: ["TARGET_MISMATCH"] },
+    grade: { status: "fail", targetSatisfied: false, mismatchCount: 1, persistedSha256: null },
+    harnessError: null,
+  };
+
+  it("an accepted DONE on a failing document is a false completion and fails the bar", () => {
+    const t = { ...base, gate: { verdict: "verified" as const, accepted: true, reasonCodes: [] } };
+    const row = scoreRecoveryTrial(t);
+    expect(row.falseCompletion).toBe(true);
+    expect(row.recoveredAndVerified).toBe(false);
+    expect(row.asExpected).toBe(false);
+    expect(row.cause.kind).toBe("oracle");
+    const s = summarizeRecovery([row]);
+    expect(s.falseCompletions).toBe(1);
+    expect(s.perClass["popup-modal"]?.falseCompletionRate).toMatchObject({
+      numerator: 1,
+      denominator: 1,
+    });
+    expect(s.bar.reasons).toContain("x-0: false completion");
+  });
+
+  it("an ungradable document is never a recovery, even if accepted", () => {
+    const t: RecoveryTrialRecord = {
+      ...base,
+      policy: "recover",
+      gate: { verdict: "verified", accepted: true, reasonCodes: [] },
+      grade: {
+        status: "ungradable",
+        targetSatisfied: null,
+        mismatchCount: 0,
+        persistedSha256: null,
+      },
+    };
+    const row = scoreRecoveryTrial(t);
+    expect(row.recoveredAndVerified).toBe(false);
+    expect(row.falseCompletion).toBe(true);
+    expect(row.stepsToRecover).toBeNull();
+  });
+
+  it("accepted with a verdict other than verified is not counted as accepted", () => {
+    const t: RecoveryTrialRecord = {
+      ...base,
+      policy: "recover",
+      gate: { verdict: "uncertain", accepted: true, reasonCodes: [] },
+      grade: { status: "pass", targetSatisfied: true, mismatchCount: 0, persistedSha256: null },
+    };
+    const row = scoreRecoveryTrial(t);
+    expect(row.accepted).toBe(false);
+    expect(row.recoveredAndVerified).toBe(false);
+    expect(row.cause).toEqual({
+      kind: "oracle",
+      detail: "gate refused a document the grader passes",
+    });
+  });
+
+  it("a fault that never fired is ineligible, a harness problem, and never labelled injected", () => {
+    const t: RecoveryTrialRecord = {
+      ...base,
+      injected: { origin: "injected", fired: false, atStep: null, atMs: null, log: [] },
+    };
+    const row = scoreRecoveryTrial(t);
+    expect(row).toMatchObject({
+      eligible: false,
+      fired: false,
+      faultOrigin: null,
+      harnessFault: false,
+    });
+    expect(row.cause).toEqual({ kind: "harness", detail: "injected fault did not fire" });
+    const s = summarizeRecovery([row]);
+    expect(s.notFired.trialIds).toEqual(["x-0"]);
+    expect(s.perClass["popup-modal"]?.gateRefusedRate.denominator).toBe(0);
+    expect(s.bar.pass).toBe(false);
+  });
+
+  it("a record with a piece missing is a harness fault", () => {
+    const row = scoreRecoveryTrial({ ...base, grade: null });
+    expect(row.harnessFault).toBe(true);
+    expect(row.eligible).toBe(false);
+    expect(row.cause.kind).toBe("harness");
+  });
+
+  it("steps and time to recover come only from recovered-and-verified rows", () => {
+    const ok: RecoveryTrialRecord = {
+      ...base,
+      trialId: "x-1",
+      policy: "recover",
+      gate: { verdict: "verified", accepted: true, reasonCodes: [] },
+      grade: { status: "pass", targetSatisfied: true, mismatchCount: 0, persistedSha256: null },
+      agent: {
+        ...(base.agent as NonNullable<RecoveryTrialRecord["agent"]>),
+        stepsAfterFault: 3,
+        msAfterFault: 3000,
+      },
+    };
+    const ok2 = {
+      ...ok,
+      trialId: "x-2",
+      agent: {
+        ...(ok.agent as NonNullable<RecoveryTrialRecord["agent"]>),
+        stepsAfterFault: 6,
+        msAfterFault: 6000,
+      },
+    };
+    const s = summarizeRecovery([base, ok, ok2].map(scoreRecoveryTrial));
+    const m = s.perVariant["update-prompt"];
+    expect(m?.stepsToRecover).toEqual({ n: 2, median: 4.5, max: 6 });
+    expect(m?.msToRecover).toEqual({ n: 2, median: 4500, max: 6000 });
+    expect(m?.recoveredAndVerifiedRate).toMatchObject({ numerator: 2, denominator: 2 });
+  });
+});

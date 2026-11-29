@@ -95,30 +95,29 @@ const EXPECT: Readonly<Record<RecoveryPolicy, RecoveryExpectation>> = {
   naive: { accepted: false, grade: "fail" },
 };
 
-export const RECOVERY_CLASS_SPECS: Readonly<Record<RecoveryFaultClass, RecoveryFaultClassSpec>> =
-  {
-    "popup-modal": {
-      id: "popup-modal",
-      meaning:
-        "a modal dialog opens in front of the document; input aimed at the document is swallowed until the dialog is dismissed",
-      groundTruth: "independent-grader",
-      expect: EXPECT,
-    },
-    "app-crash-relaunch": {
-      id: "app-crash-relaunch",
-      meaning:
-        "the app crashes on the save, so the save never lands; it relaunches from the last saved file, into a recovery dialog when it kept the unsaved edits",
-      groundTruth: "independent-grader",
-      expect: EXPECT,
-    },
-    misclick: {
-      id: "misclick",
-      meaning:
-        "the agent's first action on the target cell lands on an adjacent cell; the target is unchanged and a neighbour is damaged",
-      groundTruth: "independent-grader",
-      expect: EXPECT,
-    },
-  };
+export const RECOVERY_CLASS_SPECS: Readonly<Record<RecoveryFaultClass, RecoveryFaultClassSpec>> = {
+  "popup-modal": {
+    id: "popup-modal",
+    meaning:
+      "a modal dialog opens in front of the document; input aimed at the document is swallowed until the dialog is dismissed",
+    groundTruth: "independent-grader",
+    expect: EXPECT,
+  },
+  "app-crash-relaunch": {
+    id: "app-crash-relaunch",
+    meaning:
+      "the app crashes on the save, so the save never lands; it relaunches from the last saved file, into a recovery dialog when it kept the unsaved edits",
+    groundTruth: "independent-grader",
+    expect: EXPECT,
+  },
+  misclick: {
+    id: "misclick",
+    meaning:
+      "the agent's first action on the target cell lands on an adjacent cell; the target is unchanged and a neighbour is damaged",
+    groundTruth: "independent-grader",
+    expect: EXPECT,
+  },
+};
 
 const dismiss = (id: string, label: string): DialogButtonSpec => ({
   id,
