@@ -976,6 +976,30 @@ def gh_eval(expr, ctx):
     return truthy(v)
 
 
+class UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that refuses a repeated mapping key. PyYAML keeps the last value of a
+    repeated key, so a second `if:` or `defaults:` would otherwise hide one of the two
+    from every pin here (round 2, mutant C5)."""
+
+
+def _unique_mapping(loader, node, deep=False):
+    keys = set()
+    for key_node, _ in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in keys:
+            raise yaml.constructor.ConstructorError(None, None, f"repeated key {key!r}", key_node.start_mark)
+        keys.add(key)
+    return loader.construct_mapping(node, deep)
+
+
+UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping)
+
+
+def load_workflow(path):
+    with open(path, encoding="utf-8") as fh:
+        return yaml.load(fh, Loader=UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
+
+
 # GitHub's default `run` shell on Linux and macOS runners, and its two named shells.
 GH_DEFAULT_SHELL = "bash --noprofile --norc -eo pipefail {0}"
 GH_NAMED_SHELLS = {"bash": GH_DEFAULT_SHELL, "sh": "sh -e {0}"}
@@ -1047,8 +1071,7 @@ SMOKE_STEP = "Test (core smoke, safety set, directory-scanning tests and doc tes
 class Workflow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with open(CI, encoding="utf-8") as fh:
-            cls.doc = yaml.safe_load(fh)
+        cls.doc = load_workflow(CI)
         cls.jobs = cls.doc["jobs"]
         cls.names = check_names(cls.jobs)
 
@@ -1078,8 +1101,7 @@ class Workflow(unittest.TestCase):
         # required job, on any job it needs, on any of their steps, or as a job or workflow
         # default, whatever its value (an expression could be true). The same holds for the
         # `attribution guard` workflow, the sixth required check.
-        with open(os.path.join(REPO_ROOT, ".github", "workflows", "attribution-guard.yml"), encoding="utf-8") as fh:
-            guard = yaml.safe_load(fh)
+        guard = load_workflow(os.path.join(REPO_ROOT, ".github", "workflows", "attribution-guard.yml"))
         scopes = [(CI, self.doc, sorted(self.required_closure())), ("attribution-guard.yml", guard, sorted(guard["jobs"]))]
         self.assertIn("check-macos-shard", scopes[0][2])
         self.assertIn("plan", scopes[0][2])
@@ -1110,6 +1132,19 @@ class Workflow(unittest.TestCase):
             run_step({"run": "false | true\n"}, {})  # pipefail, as GitHub's default
         with self.assertRaises(ValueError):
             run_step({"run": "true", "shell": "pwsh"}, {})
+
+    def test_the_workflow_loader_refuses_a_repeated_key(self):
+        # Round 2, mutant C5: PyYAML keeps the last of two equal keys, which would hide the
+        # other from every pin. The loader used for ci.yml refuses the file instead.
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "wf.yml")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("jobs:\n  a:\n    if: x\n    steps: []\n    if: y\n")
+            with self.assertRaises(yaml.constructor.ConstructorError):
+                load_workflow(p)
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("jobs:\n  a:\n    if: x\n    steps: [{name: s, run: t}, {name: s, run: t}]\n")
+            self.assertEqual(load_workflow(p)["jobs"]["a"]["if"], "x")
         job = {"defaults": {"run": {"shell": "bash {0}"}}}
         self.assertEqual(declared_shell({}, job, {}), "bash {0}")
         self.assertEqual(declared_shell({"defaults": {"run": {"shell": "sh"}}}, {}, {}), "sh")

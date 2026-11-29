@@ -334,7 +334,14 @@ unreported.
 **Pinned by** `test/ci-check-timeout.test.ts` (names, matrices, timeouts, the shard count)
 and `test/ci-hygiene/test_ci_plan.py` (the shards' steps equal `check`'s; the `Test` step,
 run with a stub `pnpm` for each shard, adds up to exactly `pnpm test`; the report fails on
-every result but `success`).
+every result but `success`). Both jobs, the shards' `Test` step and the report step have
+an exact key set, and every step is executed under the shell it declares. No required job,
+no job it needs and none of their steps may carry `continue-on-error` or a `shell`
+override, nor may a job or workflow `defaults` set a shell (the same for the `attribution
+guard` workflow): either could turn a failure green. The workflow loader refuses a
+repeated key, so a second `if:` cannot hide from these pins. That GitHub sets `success`
+only when every shard succeeded is GitHub's documented behaviour, not something these
+tests can execute; on run 46199769827 both shards failed and the report failed.
 
 **Cost.** A PR now takes two macOS runners instead of one, so it is exposed twice to a
 no-runner cancellation (below). Re-run the cancelled shard; `check (macos-latest)` re-runs
