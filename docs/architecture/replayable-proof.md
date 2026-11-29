@@ -74,9 +74,10 @@ The containment check and the write each resolve `--out` this way, and the write
 containment again itself (#793): before it creates the temporary file, and again immediately
 before the rename. At that last check `--out` is resolved again and must give the same target,
 the target must still be outside every input directory and not a symlink, and the temporary
-file's real directory (the realpath of its parent, after the file was created) must be the
-target's directory and outside every input directory. Otherwise the write is refused and the
-temporary file is removed (only while it is still the file the write created). **Limit
+file's real directory (the realpath of its parent, taken right after the file was created) must
+be outside every input directory. Otherwise the write is refused and the temporary file is
+removed, from its real directory and from the path it was created through, only while it is
+still the file the write created. **Limit
 (narrowed, not closed):** Node has no `openat` or `renameat`, so each call names a path the
 kernel walks again and no check can be bound to the rename. A path component changed by another
 process after the last check and before the rename's own lookup is not detected; that window is

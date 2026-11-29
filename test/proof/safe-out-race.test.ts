@@ -139,13 +139,18 @@ describe("replaceFile re-checks containment immediately before the rename (#793)
   it("a symlink planted at the final name after the temporary file was written is refused, not replaced", () => {
     const l = layout();
     const out = join(l.d, "b.json");
-    const before = snapshot(l.runDir);
-    hooks.afterTempClose = () => symlinkSync(l.runJson, out);
+    // The link leads away from every input, so only the symlink refusal can catch it.
+    const elsewhere = join(l.root, "elsewhere.txt");
+    writeFileSync(elsewhere, "keep\n");
+    const before = snapshot(l.root);
+    hooks.afterTempClose = () => symlinkSync(elsewhere, out);
     expect(codeOf(() => writeOutside(out, [l.runDir], "{}"))).toBe("PROOF_OUT");
-    expect(snapshot(l.runDir)).toEqual(before);
-    // The planted link is left as it is; the temporary file is gone.
-    expect(readlinkSync(out)).toBe(l.runJson);
+    // The planted link is left as it is; the temporary file is gone; nothing else changed.
+    expect(readlinkSync(out)).toBe(elsewhere);
     expect(readdirSync(l.d)).toEqual(["b.json"]);
+    const after = snapshot(l.root);
+    after.delete(join("out", "d", "b.json"));
+    expect(after).toEqual(before);
   });
 
   it("an input root re-pointed at the output directory during the write is refused (the roots are re-checked)", () => {
@@ -153,12 +158,55 @@ describe("replaceFile re-checks containment immediately before the rename (#793)
     const lnk = join(l.root, "lnk");
     symlinkSync(l.runDir, lnk);
     const out = join(l.d, "b.json");
-    expect(codeOf(() => assertOutOutside(out, [lnk]))).toBeUndefined();
     hooks.afterTempClose = () => {
       rmSync(lnk);
       symlinkSync(l.d, lnk);
     };
+    expect(codeOf(() => writeOutside(out, [lnk], "{}"))).toBe("PROOF_OUT");
+    expect(readdirSync(l.d)).toEqual([]);
+  });
+
+  it("an input root re-pointed at the target itself during the write is refused (the target is re-checked)", () => {
+    const l = layout();
+    const lnk = join(l.root, "lnk");
+    symlinkSync(l.runDir, lnk);
+    const out = join(l.d, "b.json");
+    hooks.afterTempClose = () => {
+      rmSync(lnk);
+      symlinkSync(out, lnk);
+    };
     expect(codeOf(() => replaceFile(out, "{}", [lnk]))).toBe("PROOF_OUT");
+    expect(readdirSync(l.d)).toEqual([]);
+  });
+
+  it("--out named through a link that is re-pointed during the write is refused (the same target is required)", () => {
+    const l = layout();
+    const via = join(l.root, "via");
+    symlinkSync(l.d, via);
+    const out = join(via, "b.json");
+    expect(codeOf(() => assertOutOutside(out, [l.runDir]))).toBeUndefined();
+    const before = snapshot(l.runDir);
+    hooks.afterTempClose = () => {
+      rmSync(via);
+      symlinkSync(l.runDir, via);
+    };
+    expect(codeOf(() => writeOutside(out, [l.runDir], "{}"))).toBe("PROOF_OUT");
+    expect(snapshot(l.runDir)).toEqual(before);
+    expect(readdirSync(l.d)).toEqual([]);
+  });
+
+  it("a temporary file created in the input, its path swapped back before the re-check, is refused and removed (its real directory is checked)", () => {
+    const l = layout();
+    const out = join(l.d, "b.json");
+    const before = snapshot(l.runDir);
+    hooks.beforeTempOpen = () => swapToLink(l.d, l.runDir);
+    hooks.afterTempClose = () => {
+      rmSync(l.d);
+      renameSync(`${l.d}-real`, l.d);
+    };
+    expect(codeOf(() => writeOutside(out, [l.runDir], "{}"))).toBe("PROOF_OUT");
+    // The temporary file really lay in the input; it was removed from there.
+    expect(snapshot(l.runDir)).toEqual(before);
     expect(readdirSync(l.d)).toEqual([]);
   });
 

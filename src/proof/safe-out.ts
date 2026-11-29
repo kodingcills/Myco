@@ -32,11 +32,11 @@
  *    the resolved target against them before it creates the temporary file and again
  *    IMMEDIATELY before the rename: `--out` is resolved again and must give the same target, the
  *    target must still be outside every input directory (and not a symlink), and the temporary
- *    file's real directory (the realpath of its parent, taken after the file was created) must be
- *    the target's directory and outside every input directory. Otherwise the write is refused and
- *    the temporary file is removed (only while it is still the file this call created). So a
- *    symlink swapped into the output path while the command reads its inputs, or while the
- *    temporary file is created and written, is refused, and nothing is left in an input.
+ *    file's real directory (the realpath of its parent, taken right after the file was created)
+ *    must be outside every input directory. Otherwise the write is refused and the temporary file
+ *    is removed (only while it is still the file this call created). So a symlink swapped into
+ *    the output path while the command reads its inputs, or while the temporary file is created
+ *    and written, is refused, and the temporary file is not left in an input.
  *
  * LIMIT (narrowed, not closed): Node has no `openat` or `renameat`, so every call here names a
  * path that the kernel walks again, and a check cannot be bound to the rename. A path component
@@ -269,12 +269,15 @@ function unlinkIfCreated(path: string, created: { dev: number; ino: number }): v
 /**
  * Write `text` to `out` through a temporary file in the real directory of `out`'s resolved target
  * and a rename onto that target (see the header). `roots` are the command's input directories:
- * the target is checked against them before the temporary file is created and, IMMEDIATELY before
- * the rename, `out` is resolved again and must give the same target, that target must still be
- * outside every root (and not a symlink), and the temporary file's real directory (the realpath of
- * its parent, after it was created) must be the target's directory and outside every root (#793).
- * Otherwise the write is refused with `code` and the temporary file is removed. The temporary file
- * never outlives the call at the path it was created through.
+ * the target is checked against them before the temporary file is created. The temporary file's
+ * real directory (the realpath of its parent) is taken right after the file is created. Then,
+ * IMMEDIATELY before the rename (#793): `out` is resolved again and must give the same target;
+ * that target must not be a symlink and must be outside every root (each root resolved again);
+ * and the temporary file's real directory must be outside every root. Otherwise the write is
+ * refused with `code` and the temporary file is removed, from its real directory and from the
+ * path it was created through, only while it is still the file this call created. A temporary
+ * file whose directory was moved away after it was created can be left there (see LIMIT in the
+ * header).
  */
 export function replaceFile(
   out: string,
@@ -284,16 +287,19 @@ export function replaceFile(
 ): void {
   const target = resolveOut(out, code);
   assertTargetOutside(target, roots, code);
-  const temp = join(dirname(target), `.${parse(target).base}.${process.pid}.tmp`);
+  const base = `.${parse(target).base}.${process.pid}.tmp`;
+  const temp = join(dirname(target), base);
   // Only an entry this call created is removed: a file or symlink already at the temporary name
   // (which made the exclusive create fail) is left alone (round 1, N2), and so is a different
   // file found at the temporary name later (its device and inode are compared first).
   let created: { dev: number; ino: number } | undefined;
+  let tempDir: string | undefined;
   try {
     const fd = openSync(temp, "wx");
     try {
       const st = fstatSync(fd);
       created = { dev: st.dev, ino: st.ino };
+      tempDir = realDirOf(temp);
       writeFileSync(fd, text);
     } finally {
       closeSync(fd);
@@ -301,16 +307,17 @@ export function replaceFile(
     // The pre-rename re-check (#793): nothing but the rename follows it.
     if (resolveOut(out, code) !== target) fail(code, "the output path changed during the write");
     assertTargetOutside(target, roots, code);
-    const tempDir = realDirOf(temp);
-    if (tempDir === undefined || tempDir !== dirname(target))
-      fail(code, "the output path changed during the write");
+    if (tempDir === undefined)
+      throw new ProofExportError(code, "the output path cannot be resolved");
     for (const root of roots)
-      if (isInside(tempDir as string, root))
-        fail(code, "the output path is inside an input directory");
+      if (isInside(tempDir, root)) fail(code, "the output path is inside an input directory");
     renameSync(temp, target);
     created = undefined;
   } finally {
-    if (created !== undefined) unlinkIfCreated(temp, created);
+    if (created !== undefined) {
+      if (tempDir !== undefined) unlinkIfCreated(join(tempDir, base), created);
+      unlinkIfCreated(temp, created);
+    }
   }
 }
 
