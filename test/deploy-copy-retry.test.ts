@@ -18,8 +18,8 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   accessSync,
   chmodSync,
-  constants as fsConstants,
   existsSync,
+  constants as fsConstants,
   lstatSync,
   mkdirSync,
   mkdtempSync,
