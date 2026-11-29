@@ -78,6 +78,7 @@ import {
   guestTrialPaths,
   HCU_FINAL_CHECK_CAUSE,
   HCU_LOSS_LOG,
+  HCU_UNCONFIRMED_CAUSE,
   HOST_CAPTURE_FILE,
   liveVmDriver,
   openInCalcVia,
@@ -2645,7 +2646,8 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
     // before it was sent, but its call never completed, so that record no longer accounts for
     // the transcript and the transport refuses the attempt (#742 round 3) BEFORE #743's session
     // check runs. Same fault class, same re-run, never scored; #743's own record still says
-    // `unconfirmed`, so its check would refuse the attempt as well.
+    // `unconfirmed`, so its check would refuse the attempt as well. #833 D3: the harness still
+    // logs that record's cause (`logRecordedLoss`), so the loss is in the log beside the fault.
     const vm = fakeVm();
     const claude = actuatorClaude((n) =>
       n === 1
@@ -2688,6 +2690,12 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
     expect(claude.calls).toHaveLength(2);
     expect(ledgerEnds(out).filter((e) => e.outcome === "decided")).toHaveLength(1);
     expect(readActuatorRecord(join(out, "trials", k1))).toEqual({ state: "unconfirmed" });
+    // #833 D3 ("log both"): the account check's fault stands, and the harness log still names
+    // the record's loss cause, keyed to the attempt, as the runbook promises (`hcu-loss:
+    // unconfirmed`); nothing else of HCU.
+    expect(d.lines.filter((l) => l.includes("hcu-loss:"))).toEqual([
+      `${k1}: ${HCU_LOSS_LOG(HCU_UNCONFIRMED_CAUSE)}`,
+    ]);
     // Never captured, so never scored; only the re-run reached the fresh-session backstop.
     expect(reads(vm, k1)).toBe(1);
     expect(reads(vm, k2)).toBe(2);

@@ -207,6 +207,11 @@ fault with a fixed, code-only message, never an agent outcome):
     `VM_FAULT.actuatorRecord` when there is no record), logged as `hcu-loss: <cause>`
     (`unconfirmed`, `no-record` or the loss cause). The attempt is kept, re-runs in place
     under the usual attempt and abort rules, and its partial run is never captured or scored.
+    When the agent's run itself already failed (#833 D3; for example an action still in flight
+    when the agent stopped: its call never completed, so the actuator's state record no longer
+    accounts for the transcript and the transport refuses the attempt first, "the actuator's
+    record accounts for N call(s)"), that fault stands unchanged, and a record that says `lost`
+    or `unconfirmed` is still logged `hcu-loss: <cause>` beside it (`logRecordedLoss`).
     Not covered: a session that dies silently (its `ssh` child stays up) AFTER its last
     confirming screenshot and before the agent's claim, with no further call; `hcu+shell` has
     the same gap after its last screenshot.
