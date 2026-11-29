@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { type FindingCode, scanText } from "../../.github/scripts/attribution-guard.ts";
 
@@ -309,5 +310,44 @@ describe("attribution-guard CLI", () => {
     const c = runGuard(clean.cwd, cleanPr(clean.base, clean.head), linked);
     expect(c.out).toContain("ATTRIBUTION GUARD OK");
     expect(c.status).toBe(0);
+  });
+
+  // #855 S2: the guard's own entry check, not only the helper, never exits 0 unrun. The guard
+  // is imported under `node -e`, so process.argv[1] is missing, empty or names no file. The
+  // range and PR text are clean, so a guard that ran (or an entry check that set exit 0 when
+  // it did not run) would exit 0; it must instead run nothing and exit 1 with ENTRY_UNDECIDED.
+  it.each([
+    ["no argv[1]", []],
+    ["an empty argv[1]", [""]],
+    ["an argv[1] that names no file", ["/no/such/attribution-guard-entry.ts"]],
+  ])("imported with %s: nothing runs, ENTRY_UNDECIDED, exit 1, never 0", (_label, extra) => {
+    const { cwd, base, head } = repoWith(CLEAN_COMMITS);
+    expect(runGuard(cwd, cleanPr(base, head)).status).toBe(0);
+    const res = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `await import(${JSON.stringify(pathToFileURL(SCRIPT).href)});`,
+        ...extra,
+      ],
+      {
+        cwd,
+        env: {
+          PATH: GIT_ENV.PATH,
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_CONFIG_NOSYSTEM: "1",
+          ...cleanPr(base, head),
+        },
+        encoding: "utf8",
+        timeout: 20_000,
+      },
+    );
+    expect(res.error).toBeUndefined();
+    expect(res.stderr).toBe(
+      "attribution-guard: ENTRY_UNDECIDED: cannot tell whether this file is the entry script (no real path for process.argv[1]); nothing ran. Run it by its path in the repository\n",
+    );
+    expect(res.stdout).toBe("");
+    expect(res.status).toBe(1);
   });
 });

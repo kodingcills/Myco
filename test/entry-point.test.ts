@@ -199,13 +199,19 @@ describe("scripts run through a symlinked directory run their CLI (#801)", () =>
 });
 
 /**
- * The scan guard (B1, round 3). It parses each file (TypeScript syntax tree; no type checker, no
- * scopes, names matched as text) and reports four codes.
+ * The scan guard (B1, round 3; respellings #855). It parses each file (TypeScript syntax tree; no
+ * type checker, no scopes, names matched as text) and reports four codes.
  *
- * `argv`: any use of `process.argv` outside a short allowlist. An `.argv` or `["argv"]` read counts
- * as `process.argv` when its left side is `process`, `<anything>.process` or `<anything>["process"]`
- * (`globalThis.process`), or a name imported from `process` / `node:process` (default, namespace,
- * `{ default as p }`). The allowed uses, which are the shapes the real tree needs:
+ * Spelling is normalised first (#855): parentheses, `!`, `as`/`satisfies`/`<T>` assertions and
+ * comma lists (`(0, x)` is `x`) are looked through, and a member read by a literal name in any
+ * quotes (`o["m"]`, `` o[`m`] ``) is the same as `o.m`, for every name below (`argv`, `process`,
+ * `default`, the comparison methods, `import.meta`'s names, `require.main`).
+ *
+ * `argv`: any use of `process.argv` outside a short allowlist. An `.argv` read counts as
+ * `process.argv` when its left side is `process`, `<anything>.process` (`globalThis.process`), a
+ * name imported from `process` / `node:process` (default, namespace, `{ default as p }`),
+ * `require("process")`, `await import("process")` (either specifier), or `.default` of those two.
+ * The allowed uses, which are the shapes the real tree needs:
  * - `.length`, `.includes(...)`, `.indexOf(...)`;
  * - `.slice(k, ...)` or `.at(k)` with a literal k >= 2 (the slice result is then free to use);
  * - `[k]` with a literal k >= 2;
@@ -215,12 +221,16 @@ describe("scripts run through a symlinked directory run their CLI (#801)", () =>
  * - an array pattern in a declaration whose first two slots are holes (`const [, , a] = ...`).
  * Anything else is a hit: `[1]`, `[0]`, `.at(1)`, `.slice(1)`, `.slice()`, `.find(...)`, spreading,
  * storing or passing it (`Reflect.get(process.argv, 1)`), `for...of`, a non-literal index outside
- * the two index rules. Also a hit: `argv` imported by name, and `{ argv }` destructured.
+ * the two index rules. Also a hit: `argv` imported by name, and a property named `argv` (shorthand,
+ * renamed or quoted) in an object pattern: in a declaration (`const { argv } = process`,
+ * `const { "argv": a } = process`) or in a destructuring assignment (`({ argv } = process)`,
+ * `({ argv: a } = process)`, `for ({ argv } of xs)`), whatever is on the right.
  *
  * `meta-compare`: a comparison where an operand, receiver or argument mentions (anywhere inside it)
  * `import.meta.url`, `.filename`, `.dirname`, `.resolve` or `import.meta[...]`. Comparisons:
- * `===`, `!==`, `==`, `!=`, `Object.is(...)`, and the methods `endsWith`, `startsWith`, `includes`,
- * `indexOf`, `lastIndexOf`, `localeCompare`, `equals`.
+ * `===`, `!==`, `==`, `!=`, and a call of a method named `is` (`Object.is`, `globalThis.Object.is`,
+ * `Object["is"]`), `endsWith`, `startsWith`, `includes`, `indexOf`, `lastIndexOf`, `localeCompare`
+ * or `equals`, on any receiver.
  *
  * `meta-main`: `import.meta.main`. `require-main`: `require.main`.
  *
@@ -231,7 +241,8 @@ describe("scripts run through a symlinked directory run their CLI (#801)", () =>
  *    `path.relative`), reached through an allowed index rule:
  *    `for (let i = 1; i < 2; i++) switch (process.argv[i]) { case fileURLToPath(import.meta.url): main(); }`
  * 3. argv reached without a recognised process read (`Reflect.get(process, "argv")`, an alias
- *    `const p = process`), compared with a module path not named as above (`const { url } = import.meta`):
+ *    `const p = process`, a computed name `process["ar" + "gv"]`), compared with a module path
+ *    not named as above (`const { url } = import.meta`, an alias `const m = import.meta`):
  *    `const { url } = import.meta; if (pathToFileURL(Reflect.get(process, "argv")[1]).href === url) main();`
  * These are examples, not a complete list: the guard is a syntax scan, so it can only promise the
  * cases above. Anything it does not name (for example `process.mainModule`) is not caught.
@@ -245,17 +256,51 @@ function rawEntryChecks(source: string, fileName = "probe.ts"): string[] {
     ts.isParenthesizedExpression(n) ||
     ts.isNonNullExpression(n) ||
     ts.isAsExpression(n) ||
-    ts.isSatisfiesExpression(n);
+    ts.isSatisfiesExpression(n) ||
+    ts.isTypeAssertionExpression(n);
+  /** `(a, b)`: its value is `b`. */
+  const isComma = (n: ts.Node): n is ts.BinaryExpression =>
+    ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.CommaToken;
+  /** The value node under parentheses, `!`, type assertions and comma lists. */
   const strip = (n: ts.Expression): ts.Expression => {
     let e = n;
-    while (isWrapper(e)) e = e.expression;
-    return e;
+    for (;;) {
+      if (isWrapper(e)) e = e.expression;
+      else if (isComma(e)) e = e.right;
+      else return e;
+    }
   };
-  /** The first parent that is not a parenthesis, `!` or type assertion. */
+  /** The first parent that is not one of `strip`'s wrappers around `n`. */
   const up = (n: ts.Node): ts.Node => {
+    let child = n;
     let p = n.parent;
-    while (p && isWrapper(p)) p = p.parent;
+    while (p && (isWrapper(p) || (isComma(p) && p.right === child))) {
+      child = p;
+      p = p.parent;
+    }
     return p;
+  };
+  /** A literal name: `a`, `"a"`, `'a'`, `` `a` ``, `["a"]`; undefined for anything computed. */
+  const nameText = (n: ts.Node | undefined): string | undefined => {
+    if (n === undefined) return undefined;
+    if (ts.isIdentifier(n) || ts.isPrivateIdentifier(n)) return n.text;
+    if (ts.isStringLiteralLike(n) || ts.isNumericLiteral(n)) return n.text;
+    if (ts.isComputedPropertyName(n)) return nameText(strip(n.expression));
+    return undefined;
+  };
+  /**
+   * A member read by name: `o.m`, or `o["m"]` (any quotes, in parentheses or not) where the
+   * name is not all digits (`o["1"]` is an index). Returns the object and the name.
+   */
+  const member = (n: ts.Node): { obj: ts.Expression; name: string } | undefined => {
+    if (ts.isPropertyAccessExpression(n)) return { obj: n.expression, name: n.name.text };
+    if (ts.isElementAccessExpression(n)) {
+      const a = strip(n.argumentExpression);
+      if (ts.isStringLiteralLike(a) && !/^\d+$/.test(a.text)) {
+        return { obj: n.expression, name: a.text };
+      }
+    }
+    return undefined;
   };
   const literalInt = (n: ts.Expression | undefined): number | undefined => {
     if (n === undefined) return undefined;
@@ -290,32 +335,50 @@ function rawEntryChecks(source: string, fileName = "probe.ts"): string[] {
       }
     }
   }
-  /** `process`, a name imported from the process module, or `<anything>.process`. */
+  const isProcessSpecifier = (n: ts.Expression | undefined): boolean => {
+    if (n === undefined) return false;
+    const e = strip(n);
+    return ts.isStringLiteralLike(e) && ["process", "node:process"].includes(e.text);
+  };
+  /** `require("process")` or `await import("process")` (either specifier). */
+  const isProcessModule = (n: ts.Expression): boolean => {
+    let e = strip(n);
+    if (ts.isAwaitExpression(e)) {
+      e = strip(e.expression);
+      return (
+        ts.isCallExpression(e) &&
+        e.expression.kind === ts.SyntaxKind.ImportKeyword &&
+        isProcessSpecifier(e.arguments[0])
+      );
+    }
+    if (!ts.isCallExpression(e)) return false;
+    const callee = strip(e.expression);
+    return (
+      ts.isIdentifier(callee) && callee.text === "require" && isProcessSpecifier(e.arguments[0])
+    );
+  };
+  /**
+   * `process`, a name imported from the process module, `<anything>.process` (either member
+   * spelling), `require("process")`, `await import("process")`, or `.default` of those two.
+   */
   const isProcess = (n: ts.Expression): boolean => {
     const e = strip(n);
     if (ts.isIdentifier(e)) return processNames.has(e.text);
-    if (ts.isPropertyAccessExpression(e)) return e.name.text === "process";
-    return (
-      ts.isElementAccessExpression(e) &&
-      ts.isStringLiteralLike(e.argumentExpression) &&
-      e.argumentExpression.text === "process"
-    );
+    if (isProcessModule(e)) return true;
+    const m = member(e);
+    if (m === undefined) return false;
+    return m.name === "process" || (m.name === "default" && isProcessModule(m.obj));
   };
   /** An `.argv` or `["argv"]` read on a process object. */
-  const isArgv = (n: ts.Node): n is ts.Expression =>
-    (ts.isPropertyAccessExpression(n) && n.name.text === "argv" && isProcess(n.expression)) ||
-    (ts.isElementAccessExpression(n) &&
-      ts.isStringLiteralLike(n.argumentExpression) &&
-      n.argumentExpression.text === "argv" &&
-      isProcess(n.expression));
+  const isArgv = (n: ts.Node): n is ts.Expression => {
+    const m = member(n);
+    return m !== undefined && m.name === "argv" && isProcess(m.obj);
+  };
   const isArgvCall = (n: ts.Expression, method: string): n is ts.CallExpression => {
     const e = strip(n);
-    return (
-      ts.isCallExpression(e) &&
-      ts.isPropertyAccessExpression(e.expression) &&
-      e.expression.name.text === method &&
-      isArgv(strip(e.expression.expression))
-    );
+    if (!ts.isCallExpression(e)) return false;
+    const m = member(strip(e.expression));
+    return m !== undefined && m.name === method && isArgv(strip(m.obj));
   };
   // Names declared `const i = <argv>.indexOf(...)` anywhere in the file.
   const indexOfConsts = new Set<string>();
@@ -366,8 +429,9 @@ function rawEntryChecks(source: string, fileName = "probe.ts"): string[] {
   };
   const allowedArgvUse = (argv: ts.Expression): boolean => {
     const p = up(argv);
-    if (ts.isPropertyAccessExpression(p) && strip(p.expression) === argv) {
-      const method = p.name.text;
+    const m = member(p);
+    if (m !== undefined && strip(m.obj) === argv) {
+      const method = m.name;
       if (method === "length") return true;
       const call = up(p);
       if (!ts.isCallExpression(call) || strip(call.expression) !== p) return false;
@@ -397,12 +461,20 @@ function rawEntryChecks(source: string, fileName = "probe.ts"): string[] {
     }
     return false;
   };
-  const isImportMeta = (n: ts.Node): boolean =>
-    ts.isMetaProperty(n) &&
-    n.keywordToken === ts.SyntaxKind.ImportKeyword &&
-    n.name.text === "meta";
-  const isMetaProp = (n: ts.Node, names: string[]): boolean =>
-    ts.isPropertyAccessExpression(n) && isImportMeta(n.expression) && names.includes(n.name.text);
+  /** `import.meta`, also in parentheses, behind a type assertion or at the end of a comma list. */
+  const isImportMeta = (n: ts.Expression): boolean => {
+    const e = strip(n);
+    return (
+      ts.isMetaProperty(e) &&
+      e.keywordToken === ts.SyntaxKind.ImportKeyword &&
+      e.name.text === "meta"
+    );
+  };
+  /** `import.meta.<name>` or `import.meta["<name>"]` for one of `names`. */
+  const isMetaProp = (n: ts.Node, names: string[]): boolean => {
+    const m = member(n);
+    return m !== undefined && isImportMeta(m.obj) && names.includes(m.name);
+  };
   const META_PATHS = ["url", "filename", "dirname", "resolve"];
   const mentionsMetaPath = (n: ts.Node): boolean =>
     isMetaProp(n, META_PATHS) ||
@@ -422,49 +494,79 @@ function rawEntryChecks(source: string, fileName = "probe.ts"): string[] {
     "lastIndexOf",
     "localeCompare",
     "equals",
+    // `Object.is`, whatever the receiver is spelled as (`globalThis.Object`, `Object["is"]`).
+    "is",
   ];
+  /**
+   * A destructuring assignment target (`({ argv } = process)`, `[{ argv }] = x`,
+   * `for ({ argv } of xs)`): the object literal sits, through literals, spreads and
+   * parentheses, on the left of an `=` or as the head of a `for...of` / `for...in`.
+   */
+  const isAssignmentPattern = (lit: ts.ObjectLiteralExpression): boolean => {
+    let child: ts.Node = lit;
+    for (let p = lit.parent; p; child = p, p = p.parent) {
+      if (
+        ts.isParenthesizedExpression(p) ||
+        ts.isArrayLiteralExpression(p) ||
+        ts.isObjectLiteralExpression(p) ||
+        ts.isSpreadElement(p) ||
+        ts.isSpreadAssignment(p) ||
+        (ts.isPropertyAssignment(p) && p.initializer === child)
+      ) {
+        continue;
+      }
+      if (
+        ts.isBinaryExpression(p) &&
+        p.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        p.left === child
+      ) {
+        return true;
+      }
+      return (ts.isForOfStatement(p) || ts.isForInStatement(p)) && p.initializer === child;
+    }
+    return false;
+  };
 
   const visit = (node: ts.Node): void => {
     if (isArgv(node) && !allowedArgvUse(node)) hit("argv", node);
     if (ts.isImportSpecifier(node) && (node.propertyName ?? node.name).text === "argv") {
       hit("argv", node);
     }
+    // `{ argv }`, `{ argv: a }`, `{ "argv": a }`, `{ ["argv"]: a }` in a declaration pattern.
     if (
       ts.isBindingElement(node) &&
       ts.isObjectBindingPattern(node.parent) &&
-      (node.propertyName ?? node.name).getText(sf) === "argv"
+      nameText(node.propertyName ?? node.name) === "argv"
+    ) {
+      hit("argv", node);
+    }
+    // The same names in a destructuring assignment: `({ argv } = process)`, `({ argv: a } = p)`.
+    if (
+      (ts.isShorthandPropertyAssignment(node) || ts.isPropertyAssignment(node)) &&
+      nameText(node.name) === "argv" &&
+      ts.isObjectLiteralExpression(node.parent) &&
+      isAssignmentPattern(node.parent)
     ) {
       hit("argv", node);
     }
     if (ts.isBinaryExpression(node) && EQUALITY.includes(node.operatorToken.kind)) {
       if (mentionsMetaPath(node.left) || mentionsMetaPath(node.right)) hit("meta-compare", node);
     }
-    if (
-      ts.isCallExpression(node) &&
-      ts.isPropertyAccessExpression(node.expression) &&
-      COMPARE_METHODS.includes(node.expression.name.text) &&
-      (mentionsMetaPath(node.expression.expression) || node.arguments.some(mentionsMetaPath))
-    ) {
-      hit("meta-compare", node);
-    }
-    if (
-      ts.isCallExpression(node) &&
-      ts.isPropertyAccessExpression(node.expression) &&
-      node.expression.name.text === "is" &&
-      ts.isIdentifier(node.expression.expression) &&
-      node.expression.expression.text === "Object" &&
-      node.arguments.some(mentionsMetaPath)
-    ) {
-      hit("meta-compare", node);
+    if (ts.isCallExpression(node)) {
+      const m = member(strip(node.expression));
+      if (
+        m !== undefined &&
+        COMPARE_METHODS.includes(m.name) &&
+        (mentionsMetaPath(m.obj) || node.arguments.some(mentionsMetaPath))
+      ) {
+        hit("meta-compare", node);
+      }
     }
     if (isMetaProp(node, ["main"])) hit("meta-main", node);
-    if (
-      ts.isPropertyAccessExpression(node) &&
-      node.name.text === "main" &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === "require"
-    ) {
-      hit("require-main", node);
+    const req = member(node);
+    if (req !== undefined && req.name === "main") {
+      const obj = strip(req.obj);
+      if (ts.isIdentifier(obj) && obj.text === "require") hit("require-main", node);
     }
     ts.forEachChild(node, visit);
   };
@@ -505,6 +607,13 @@ describe("the scan guard: argv outside the allowlist, and comparisons with an im
     ],
     ["Reflect.get", "const self = Reflect.get(process.argv, 1);", ["argv"]],
     ["spread", "const self = [...process.argv][1];", ["argv"]],
+    // #855 S1: the #810 round-3 verifier's plant (it passed the scan before #855).
+    [
+      "#855",
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: the template is source text under test
+      "let argv801: string[] = []; ({ argv: argv801 } = process); if ((import.meta).url === `file://${argv801[1]}`) main();",
+      ["argv", "meta-compare"],
+    ],
   ];
   for (const [name, source, expected] of PLANTED) {
     it(`${name}: ${source}`, () => {
@@ -554,6 +663,25 @@ describe("the scan guard: argv outside the allowlist, and comparisons with an im
     'let i = process.argv.indexOf("--x"); const v = process.argv[i + 1];',
     'const i = other.indexOf("--x"); const v = process.argv[i + 1];',
     'const i = process.argv.indexOf("--x"); const v = process.argv[i + 0];',
+    // #855 S1, argv side: respellings of the forms above.
+    "let argv; ({ argv } = process);",
+    "let a; ({ argv: a } = process);",
+    'let a; ({ "argv": a } = process);',
+    'let a; ({ ["argv"]: a } = process);',
+    "let argv; ({ argv = [] } = process);",
+    "let a; [{ argv: a }] = [process];",
+    "let argv; for ({ argv } of [process]) use(argv);",
+    'const { "argv": a } = process;',
+    "const { ['argv']: a } = process;",
+    "const self = (<any>process).argv[1];",
+    "const self = (0, process).argv[1];",
+    "const self = (0, process.argv)[1];",
+    "const self = process[`argv`][1];",
+    'const self = process.argv["at"](1);',
+    'const self = require("node:process").argv[1];',
+    'const self = require("process")["argv"][1];',
+    'const self = (await import("node:process")).argv[1];',
+    'const self = (await import("process")).default.argv[1];',
   ];
   for (const source of ARGV) {
     it(`argv: ${source}`, () => {
@@ -582,6 +710,18 @@ describe("the scan guard: argv outside the allowlist, and comparisons with an im
     ["if (!import.meta.url.localeCompare(u)) main();", "meta-compare"],
     ["if (import.meta.main) main();", "meta-main"],
     ["if (require.main === module) main();", "require-main"],
+    // #855 S1, module side: respellings of the forms above.
+    ["if ((import.meta).url === u) main();", "meta-compare"],
+    ["if ((0, import.meta).url === u) main();", "meta-compare"],
+    ['if ((import.meta)["filename"] === p) main();', "meta-compare"],
+    ['if (p["endsWith"](import.meta.filename)) main();', "meta-compare"],
+    ["if ((p.endsWith)(import.meta.filename)) main();", "meta-compare"],
+    ['if (Object["is"](import.meta.url, u)) main();', "meta-compare"],
+    ["if (globalThis.Object.is(import.meta.url, u)) main();", "meta-compare"],
+    ['if (import.meta["main"]) main();', "meta-main"],
+    ["if ((import.meta).main) main();", "meta-main"],
+    ['if (require["main"] === module) main();', "require-main"],
+    ["if ((require).main === module) main();", "require-main"],
   ];
   for (const [source, code] of ONLY) {
     it(`${code}: ${source}`, () => {
@@ -611,6 +751,15 @@ describe("the scan guard: argv outside the allowlist, and comparisons with an im
     "const dir = dirname(fileURLToPath(import.meta.url));",
     "if (isEntryPoint(import.meta.url)) main();",
     "const s = currentEntryState(import.meta.url);",
+    // #855: the normalisation does not widen what counts as a hit.
+    "let o; o = { argv: example.argv };",
+    "const o = { ...{ argv: 1 } };",
+    "use({ argv: example.argv });",
+    "const args = (0, process.argv).slice(2);",
+    'const args = process.argv["slice"](2);',
+    "const args = (<string[]>process.argv).slice(2);",
+    'const args = require("node:process").argv.slice(2);',
+    "if (a.is(b)) main();",
   ];
   for (const source of CLEAN) {
     it(`clean: ${source}`, () => {
@@ -629,6 +778,7 @@ describe("the scan guard: argv outside the allowlist, and comparisons with an im
     'const { url } = import.meta; if (pathToFileURL(Reflect.get(process, "argv")[1]).href === url) main();',
     "const p = process; const { url } = import.meta; if (pathToFileURL(p.argv[1]).href === url) main();",
     "if (process.mainModule === module) main();",
+    'const m = import.meta; if (pathToFileURL(process["ar" + "gv"][1]).href === m.url) main();',
   ];
   for (const source of KNOWN_GAPS) {
     it(`known gap, not caught: ${source}`, () => {
