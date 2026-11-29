@@ -518,5 +518,8 @@ describe("no entry point under scripts/ or .github/scripts/ checks by hand (#801
     const guard = readFileSync(join(ROOT, ".github", "scripts", "attribution-guard.ts"), "utf8");
     expect(guard).toContain('from "../../scripts/entry-point.ts"');
     expect(guard).toMatch(/^if \(isEntryPoint\(import\.meta\.url\)\)/m);
+    const ab = readFileSync(join(ROOT, "scripts", "m2-corrections-ab-run.ts"), "utf8");
+    expect(ab).toContain('from "./entry-point.ts"');
+    expect(ab).toMatch(/^ {2}currentEntryState\(import\.meta\.url\),$/m);
   });
 });
