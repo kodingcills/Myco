@@ -2,7 +2,8 @@
  * `myco-hcu`: the R1 / A/B live agent's actuator, a stdio MCP server for Claude Code (#732).
  *
  *   node --import tsx scripts/myco-hcu.ts mcp \
- *     --hcu-command 'C:\myco\bin\computer-use.exe mcp --attach C:\Users\myco\AppData\Local\Temp\hcu--1\desktop-default.sock'
+ *     --hcu-command 'C:\myco\bin\computer-use.exe mcp --attach C:\Users\myco\AppData\Local\Temp\hcu--1\desktop-default.sock' \
+ *     --state-file <trial dir>/actuator-state.json
  *
  * The pilot's launch plan starts it (`ACTUATOR_SERVER_TEMPLATE`, `src/pilot/config.ts`); an
  * operator never runs it by hand. On the first tool call it opens ONE fixed channel
@@ -12,7 +13,9 @@
  * form (`computer-use.exe mcp --attach <session socket>`, the interactive-session HCU of #734);
  * a bare session-0 `mcp` is refused at start (exit 2). Every tool, its budget and its codes are
  * `src/pilot/hcu-actuator.ts`. The agent supplies no part of the SSH command line: the HCU
- * command comes from the reviewed plan. No secret is read here; SSH authenticates with the
+ * command comes from the reviewed plan. So does `--state-file`, the host file it writes:
+ * its step count for the harness (#742 round 2, B1), never shown to the agent; beside it, in the
+ * same trial directory, #756's action record. No secret is read here; SSH authenticates with the
  * operator's own SSH setup, and `ssh` gets only the allowlisted environment names (#750,
  * `src/pilot/hcu-ssh-env.ts`), exactly as the pre-agent probe's `ssh` does.
  *
@@ -25,15 +28,17 @@
  */
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { connectHcuGui } from "../src/baseline/hcu-shell/hcu-gui.ts";
 import { isHcuAttachCommand } from "../src/integrity/surface.ts";
 import {
   ACTION_BUDGET,
+  ACTUATOR_STATE_FILE,
   actionRecorder,
   createActuator,
   HCU_ACTION_LOG_FILE,
   serveActuatorStdio,
+  stateFileRecorder,
 } from "../src/pilot/hcu-actuator.ts";
 import { latchCrashAsLost, startActuatorRecord } from "../src/pilot/hcu-actuator-record.ts";
 import { type HcuSession, openHcuSession } from "../src/pilot/hcu-ssh.ts";
@@ -44,8 +49,18 @@ const flag = (name: string): string | undefined => {
   return i >= 0 ? argv[i + 1] : undefined;
 };
 const hcuCommand = flag("--hcu-command");
-if (argv[0] !== "mcp" || hcuCommand === undefined || hcuCommand === "") {
-  process.stderr.write("usage: myco-hcu mcp --hcu-command <guest command>\n");
+const stateFile = flag("--state-file");
+if (
+  argv[0] !== "mcp" ||
+  hcuCommand === undefined ||
+  hcuCommand === "" ||
+  stateFile === undefined ||
+  !isAbsolute(stateFile) ||
+  basename(stateFile) !== ACTUATOR_STATE_FILE
+) {
+  process.stderr.write(
+    `usage: myco-hcu mcp --hcu-command <guest command> --state-file <trial dir>/${ACTUATOR_STATE_FILE}\n`,
+  );
   process.exit(2);
 }
 if (!isHcuAttachCommand(hcuCommand)) {
@@ -62,11 +77,18 @@ const record = startActuatorRecord(process.cwd());
 // #743 round 2, B2: an actuator that dies after this point records `lost` (cause `crash`)
 // before it exits, so the record never says `serving` for a dead actuator.
 latchCrashAsLost(process, record);
+// The harness-facing state record (#742 round 2, B1; `stateFileRecorder`), replaced whole on
+// every change. The first write happens before the server answers anything and creates the file
+// exclusively; if it fails (an existing record included, round-2 N3), the actuator does not start.
+// (Sync with #767: named `stateRecord` beside #743's session `record`; created after the crash
+// latch, so a second actuator for the trial is already recorded `lost` when this refuses it.)
+const stateRecord = stateFileRecorder(stateFile);
+// #756: every sent action's tool and outcome code goes to the trial's action record, in the
+// trial directory beside the state file (whose path the launch audit pins to the directory of
+// the plan's mcp.json); the plumbing check reads it. No path comes from the agent.
+const onActionSent = actionRecorder(join(dirname(stateFile), HCU_ACTION_LOG_FILE));
+
 let session: HcuSession | null = null;
-// #756: every sent action's tool and outcome code goes to the trial's action record. The
-// pilot's Claude transport starts `claude` (and so this server) with the trial directory as its
-// working directory, so the record lands there; the plumbing check reads it. No path comes
-// from the agent or the plan.
 const actuator = createActuator(
   async () => {
     const opened = openHcuSession(spawn, hcuCommand, homedir());
@@ -78,12 +100,13 @@ const actuator = createActuator(
   },
   ACTION_BUDGET,
   {
+    record: stateRecord,
+    onActionSent,
     lostAtStart: record.restarted,
     onLoss: (cause) => record.markLost(cause),
     onUnconfirmed: () => record.markUnconfirmed(),
     onHeld: () => record.markHeld(),
   },
-  actionRecorder(join(process.cwd(), HCU_ACTION_LOG_FILE)),
 );
 await serveActuatorStdio(actuator, process.stdin, process.stdout);
 (session as HcuSession | null)?.close();

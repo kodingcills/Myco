@@ -23,10 +23,11 @@
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { HCU_LOOP_POLICY } from "../baseline/hcu-shell/loop-policy.ts";
 import type { BenchmarkTask } from "../benchmark/taskset.ts";
 import { GATE_TOOL, SERVER_NAME } from "../gate/mcp-server.ts";
 import { CHILD_ENV_ALLOWLIST, PILOT_MODEL } from "./claude-cli.ts";
-import { ACTUATOR_GRANTS, HCU_GUEST_COMMAND } from "./hcu-actuator.ts";
+import { ACTUATOR_GRANTS, ACTUATOR_STATE_FILE, HCU_GUEST_COMMAND } from "./hcu-actuator.ts";
 
 // The planner model and the child environment allowlist live in `claude-cli.ts`
 // (dependency-free, TIF-268, shared with the hcu+shell planner) and are re-exported here.
@@ -143,7 +144,11 @@ export { ACTUATOR_GRANTS };
  *  - `--setting-sources ""`: no user / project / local settings file, so no permission rule,
  *    hook, `apiKeyHelper` or MCP server from settings reaches the trial (the audit's stated
  *    blind spot);
- *  - `--output-format json`: the harness reads the final message and token usage from it.
+ *  - `--output-format json`: the harness reads the final message and token usage from it;
+ *  - `--verbose` (#742 round 3): the output is then every message of the session, so the
+ *    harness sees each tool call the agent made, in order, including one naming a tool the CLI
+ *    rejects itself (round-2 verdict B2): such a call ends the trial (`gateArmLoopEnd`), as it
+ *    does in `hcu+shell`. It changes no tool, permission or setting (the audit's BOOL_FLAGS).
  */
 export const ARGV_TEMPLATE: readonly string[] = [
   "-p",
@@ -152,6 +157,7 @@ export const ARGV_TEMPLATE: readonly string[] = [
   PILOT_MODEL,
   "--output-format",
   "json",
+  "--verbose",
   "--setting-sources",
   "",
   "--strict-mcp-config",
@@ -195,8 +201,10 @@ export const GATE_SERVER_TEMPLATE = {
 
 /**
  * The trial's actuator server (#732): `myco-hcu mcp`, HCU in the guest over the trial VM's SSH
- * channel, with the `hcu+shell` arm's HCU guest command. It takes no trial, task, run or path
- * argument: it acts on the guest desktop only, and the gate is a separate server.
+ * channel, with the `hcu+shell` arm's HCU guest command. It takes no trial, task or run
+ * argument: it acts on the guest desktop only, and the gate is a separate server. Its one path
+ * is the harness's state file in the trial directory (#742 round 2, B1: how many actions it
+ * sent, so the harness can apply the shared budget rule; `ACTUATOR_STATE_FILE`).
  */
 export const ACTUATOR_SERVER_TEMPLATE = {
   command: "node",
@@ -207,6 +215,8 @@ export const ACTUATOR_SERVER_TEMPLATE = {
     "mcp",
     "--hcu-command",
     HCU_GUEST_COMMAND,
+    "--state-file",
+    `{TRIAL_DIR}/${ACTUATOR_STATE_FILE}`,
   ],
 } as const;
 
@@ -225,6 +235,12 @@ export interface PilotConfig {
   readonly gateServerTemplate: typeof GATE_SERVER_TEMPLATE;
   /** The agent's action tools' server (#732); the gate stays `gateServerTemplate`. */
   readonly actuatorServerTemplate: typeof ACTUATOR_SERVER_TEMPLATE;
+  /**
+   * The actuator's loop policy (#742): the `hcu+shell` loop's rules for refused actions,
+   * invalid actions and screenshots (`src/baseline/hcu-shell/loop-policy.ts`). In the config
+   * so a policy change re-pins the plan hash and a resume across it is refused.
+   */
+  readonly actuatorLoopPolicy: typeof HCU_LOOP_POLICY;
   readonly systemTemplate: string;
   /** Child-process environment: only these variable NAMES are passed to `claude`. */
   readonly childEnvAllowlist: readonly string[];
@@ -316,6 +332,7 @@ export function pilotConfig(
     argvTemplate: ARGV_TEMPLATE,
     gateServerTemplate: GATE_SERVER_TEMPLATE,
     actuatorServerTemplate: ACTUATOR_SERVER_TEMPLATE,
+    actuatorLoopPolicy: HCU_LOOP_POLICY,
     systemTemplate: SYSTEM_TEMPLATE,
     childEnvAllowlist: CHILD_ENV_ALLOWLIST,
     trialSnapshot: checkTrialSnapshot(trialSnapshot),
