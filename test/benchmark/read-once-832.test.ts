@@ -158,9 +158,7 @@ describe("#832 NB2: the top-level container is held to the nested-array rules", 
   ];
   for (const [name, make] of cases) {
     it(`an arm container with ${name} is refused with a code`, () => {
-      expect(checkBenchmark(make(plain), [plainGrade], OPTS).errors).toEqual(
-        ARM_CONTAINER_REFUSED,
-      );
+      expect(checkBenchmark(make(plain), [plainGrade], OPTS).errors).toEqual(ARM_CONTAINER_REFUSED);
     });
     it(`a grade container with ${name} is refused with a code`, () => {
       expect(checkBenchmark([plain], make(plainGrade), OPTS).errors).toEqual(
@@ -260,7 +258,10 @@ describe("#832 NB3: the row-count cap (LEDGER_ROW_CAP, code ledger-row-cap)", ()
   it("a nested array reporting more than the cap refuses its row, without reading an element", () => {
     const { rows: reasons, indexReads } = longProxy(LEDGER_ROW_CAP + 1);
     const r = checkBenchmark([plain], [{ ...plainGrade, reasons }], OPTS);
-    expect(r.errors).toEqual(["grade row 0: not plain data (snapshot refused)", "t1: no grade row"]);
+    expect(r.errors).toEqual([
+      "grade row 0: not plain data (snapshot refused)",
+      "t1: no grade row",
+    ]);
     expect(indexReads()).toBe(0);
   });
 
@@ -293,7 +294,10 @@ describe("#832 NB4: an array index key must be enumerable, as an object key must
 
   it("a nested array with a non-enumerable index refuses its row", () => {
     const r = checkBenchmark([plain], [{ ...plainGrade, reasons: hidden(["note"]) }], OPTS);
-    expect(r.errors).toEqual(["grade row 0: not plain data (snapshot refused)", "t1: no grade row"]);
+    expect(r.errors).toEqual([
+      "grade row 0: not plain data (snapshot refused)",
+      "t1: no grade row",
+    ]);
   });
 
   it("a top-level container with a non-enumerable index is refused", () => {
@@ -320,17 +324,34 @@ describe("#832 item 5: checkPack reads its caller's input once", () => {
   it("each field of the input object is read exactly once", () => {
     const { proxy, reads } = counting(packInput(r1Trials()));
     expect(checkPack(proxy)).toEqual(baseline);
-    readOnce(reads, ["manifest", "arm", "grades", "ops", "attempts", "anchor", "readErrors", "runs"]);
+    readOnce(reads, [
+      "manifest",
+      "arm",
+      "grades",
+      "ops",
+      "attempts",
+      "anchor",
+      "readErrors",
+      "runs",
+    ]);
   });
 
   const rowCases: [string, (i: PackInput, row: object) => PackInput, (i: PackInput) => object][] = [
-    ["an arm row", (i, row) => ({ ...i, arm: [row, ...i.arm.slice(1)] }), (i) => i.arm[0] as object],
+    [
+      "an arm row",
+      (i, row) => ({ ...i, arm: [row, ...i.arm.slice(1)] }),
+      (i) => i.arm[0] as object,
+    ],
     [
       "a grade row",
       (i, row) => ({ ...i, grades: [row, ...i.grades.slice(1)] }),
       (i) => i.grades[0] as object,
     ],
-    ["an ops row", (i, row) => ({ ...i, ops: [row, ...i.ops.slice(1)] }), (i) => i.ops[0] as object],
+    [
+      "an ops row",
+      (i, row) => ({ ...i, ops: [row, ...i.ops.slice(1)] }),
+      (i) => i.ops[0] as object,
+    ],
     [
       "an attempt-ledger event",
       (i, row) => ({ ...i, attempts: [row, ...(i.attempts ?? []).slice(1)] }),
@@ -362,7 +383,10 @@ describe("#832 item 5: checkPack reads its caller's input once", () => {
 
   it("a refused ops row is reported once, by the snapshot (no schema error for its placeholder)", () => {
     const base = packInput(r1Trials());
-    const r = checkPack({ ...base, ops: [{ ...(base.ops[0] as object), x: 1n }, ...base.ops.slice(1)] });
+    const r = checkPack({
+      ...base,
+      ops: [{ ...(base.ops[0] as object), x: 1n }, ...base.ops.slice(1)],
+    });
     expect(r.errors).toContain("ops row 0: not plain data (snapshot refused)");
     expect(r.errors.some((e) => e.startsWith("ops row 0: $"))).toBe(false);
   });
@@ -410,7 +434,9 @@ describe("#832 item 5: checkPack reads its caller's input once", () => {
     const flipping = new Proxy(row, {
       ownKeys(target) {
         ownKeysReads++;
-        return ownKeysReads === 1 ? Reflect.ownKeys(target) : [...Reflect.ownKeys(target), "plumbing"];
+        return ownKeysReads === 1
+          ? Reflect.ownKeys(target)
+          : [...Reflect.ownKeys(target), "plumbing"];
       },
       getOwnPropertyDescriptor(target, key) {
         if (key === "plumbing")

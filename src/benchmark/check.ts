@@ -34,11 +34,7 @@ import { validateSchema } from "../../schemas/validate.ts";
 import { agentCheckRowsError } from "../agent-checks/label.ts";
 import { wilson } from "../foundry/stats.ts";
 import type { BenchmarkGradeRow } from "./grade/row.ts";
-import {
-  LEDGER_ROW_CAP_CODE,
-  snapshotRowContainer,
-  snapshotRows,
-} from "./plain-data.ts";
+import { LEDGER_ROW_CAP_CODE, snapshotRowContainer, snapshotRows } from "./plain-data.ts";
 import { bindToTaskSet } from "./taskset-binding.ts";
 
 /** The arms the R1 and A/B evidence paths read (`R1_PATH_ARMS`). */

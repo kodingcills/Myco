@@ -65,7 +65,11 @@ export function carriesAgentCheckSignal(value: unknown): boolean {
       // A marker key the object does not own is read from its (built-in) prototype, as `o.kind`
       // did; never from the object again.
       for (const key of Object.keys(MARKERS))
-        if (!own.has(key) && proto !== null && (proto as Record<string, unknown>)[key] === MARKERS[key])
+        if (
+          !own.has(key) &&
+          proto !== null &&
+          (proto as Record<string, unknown>)[key] === MARKERS[key]
+        )
           return true;
       return fields.some((x) => scan(x, depth + 1));
     } catch {
