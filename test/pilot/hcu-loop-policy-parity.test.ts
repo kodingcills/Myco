@@ -701,6 +701,30 @@ describe("#742 round 2, B2 (tool names outside the vocabulary), each arm on its 
     expect(trace.sent).toHaveLength(1);
   });
 
+  it("round-2 verdict N2 (V14): after 30 actions an unknown tool, a look or an action is refused for the budget, and nothing ends or is sent", async () => {
+    // The matrix's agent stops at the refused look, so it never sends these; here they are sent.
+    for (const [name, args] of [
+      ["scroll", { x: 1, y: 2 }],
+      [undefined, { x: 1, y: 2 }],
+      ["screenshot", undefined],
+      ["screenshot", { region: 1 }],
+      ["click", { x: 1, y: 1 }],
+      ["click", { x: -1, y: 1 }],
+    ] as const) {
+      const hcu = fakeHcu();
+      const a = createActuator(async () => hcu.gui);
+      for (let i = 0; i < ACTION_BUDGET; i++) await callTool(a, "click", { x: i, y: i });
+      expect((await callTool(a, name, args)).body, String(name)).toEqual({
+        code: ACTUATOR_CODES.budget,
+      });
+      expect(a.state(), String(name)).toMatchObject({ ended: false, endCode: null, spent: 30 });
+      expect(hcu.sent).toHaveLength(ACTION_BUDGET);
+      expect(hcu.shots()).toBe(0);
+      // The row's end is the budget: no claim counts, as in hcu+shell.
+      expect(gateArmLoopEnd(a.state())).toEqual({ code: "step-budget", steps: ACTION_BUDGET });
+    }
+  });
+
   it("gate arm: an unknown or missing tool name ends the trial with a code; nothing is sent, nothing spent", async () => {
     for (const tool of OUT_OF_VOCABULARY) {
       const hcu = fakeHcu();

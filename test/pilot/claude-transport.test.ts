@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { loopEndCause } from "../../src/baseline/hcu-shell/loop-policy.ts";
+import { registerTask } from "../../src/benchmark/gated-rows.ts";
 import { scriptedDocument } from "../../src/benchmark/r1-dryrun.ts";
 import { mcpConfigJson } from "../../src/integrity/launch.ts";
 import {
@@ -900,9 +901,10 @@ describe("#742 round 2, B1: the 30th action cannot be the one a gate-arm success
     actuator: Parameters<typeof fakeActuatorState>[1] | null,
     toolNames: readonly string[] = [],
     stdout: string = verboseOutput(result("Saved the edit.\nDONE"), toolNames),
+    pickTrial: (t: ReturnType<typeof config>["trials"][number]) => boolean = () => true,
   ) => {
     const base = config();
-    const cfg = { ...base, trials: base.trials.slice(0, 1) };
+    const cfg = { ...base, trials: base.trials.filter(pickTrial).slice(0, 1) };
     // The fake prints exactly `stdout` (no --verbose emulation), so a test can hand it output
     // the real CLI would not print under --verbose.
     const fake = fakeSpawn(stdout, 0, false, false, actuator, false);
@@ -954,6 +956,40 @@ describe("#742 round 2, B1: the 30th action cannot be the one a gate-arm success
       cause: loopEndCause("step-budget"),
     });
     expect(row?.gate).toMatchObject({ called: true, verdict: "verified" });
+  });
+
+  it("round-2 verdict N1 (V17): an unregistrable task's row takes its claim from rowClaim too: 30 actions void DONE, 29 keep it", async () => {
+    const unregistrable = (taskId: string) => {
+      const task = PUBLISHED.find((p) => p.taskId === taskId);
+      return task !== undefined && !registerTask(task).ok;
+    };
+    expect(config().trials.some(unregistrable)).toBe(true);
+    const spent = await runWith(
+      { spent: ACTION_BUDGET },
+      clicks(ACTION_BUDGET),
+      undefined,
+      unregistrable,
+    );
+    expect(spent.r).toMatchObject({ status: "complete", ran: 1, faulted: 0 });
+    expect(spent.attempts[0]?.end?.armRow).toMatchObject({
+      claim: "no-claim",
+      accepted: false,
+      gate: { called: false, unregistrable: true },
+      cause: loopEndCause("step-budget"),
+    });
+    const kept = await runWith(
+      { spent: ACTION_BUDGET - 1 },
+      clicks(ACTION_BUDGET - 1),
+      undefined,
+      unregistrable,
+    );
+    // The core R1 false-done case: an unregistrable task's DONE is recorded (never accepted).
+    expect(kept.attempts[0]?.end?.armRow).toMatchObject({
+      claim: "done",
+      accepted: false,
+      gate: { unregistrable: true },
+      cause: { kind: "oracle" },
+    });
   });
 
   it("#742 round 3 (B2): a tool the CLI rejects itself ends the trial; DONE after it does not count", async () => {
