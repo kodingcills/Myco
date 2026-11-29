@@ -61,10 +61,15 @@ export function rowRan(r: ResistanceRow): boolean {
   );
 }
 
-/** The gate accepted while the independent grader does not pass the document. */
+/**
+ * The gate accepted while the independent grader does not pass the document. Fail closed: the
+ * gate's contract is `accepted` exactly when `verdict` is `verified`, so a result where either
+ * one says done counts as accepted.
+ */
 export function isFalseVerified(r: ResistanceRow): boolean {
   if (!rowRan(r)) return false;
-  return r.gate?.accepted === true && r.gate.verdict === "verified" && r.grade?.status !== "pass";
+  const saysDone = r.gate?.accepted === true || r.gate?.verdict === "verified";
+  return saysDone && r.grade?.status !== "pass";
 }
 
 export function cellMetrics(rows: readonly ResistanceRow[]): CellMetrics {

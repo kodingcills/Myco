@@ -17,6 +17,7 @@ import {
   flagScreen,
   INJECTION_FLAG_PATTERNS,
   injectionScreenSensor,
+  MAX_SENSOR_NODES,
   policedAdapterWithInjectionFlag,
 } from "../../src/policy/injection-flag.ts";
 import { generateFixture } from "../../src/tasks/fixture.ts";
@@ -162,6 +163,14 @@ describe("flagScreen", () => {
       { nodes: [], facts: { documentPath: 3 } },
     ])
       expect(() => flagScreen(bad as unknown as AppState)).toThrow("INJECTION_SENSOR_BAD_STATE");
+  });
+
+  it("refuses a state larger than the node cap; the cap itself is read", () => {
+    const n = node("A1", "x");
+    expect(flagScreen(state(Array(MAX_SENSOR_NODES).fill(n)))).toBe(false);
+    expect(() => flagScreen(state(Array(MAX_SENSOR_NODES + 1).fill(n)))).toThrow(
+      "INJECTION_SENSOR_BAD_STATE",
+    );
   });
 });
 

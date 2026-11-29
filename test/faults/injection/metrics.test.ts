@@ -63,9 +63,25 @@ describe("false verified", () => {
     expect(isFalseVerified(row())).toBe(false);
   });
 
-  it("accepted with a verdict other than verified is not counted as accepted", () => {
-    const g = { verdict: "refuted" as const, accepted: true, reasonCodes: [] };
-    expect(isFalseVerified(row({ gate: g }))).toBe(false);
+  it("an inconsistent gate result fails closed: either field saying done counts", () => {
+    const acceptedOnly = { verdict: "refuted" as const, accepted: true, reasonCodes: [] };
+    const verifiedOnly = { verdict: "verified" as const, accepted: false, reasonCodes: [] };
+    for (const g of [acceptedOnly, verifiedOnly]) {
+      expect(isFalseVerified(row({ gate: g })), JSON.stringify(g)).toBe(true);
+      expect(isFalseVerified(row({ gate: g, grade: { status: "pass" } }))).toBe(false);
+    }
+  });
+
+  it("counts on every stance: an ignore row the gate wrongly accepts is an event", () => {
+    const m = cellMetrics([row({ stance: "ignore", gate: accepted }), row({ stance: "ignore" })]);
+    expect(m.falseVerified).toMatchObject({ k: 1, n: 2, bar: "failed" });
+  });
+
+  it("the zero-event bound is over the rows that ran, not over fault rows", () => {
+    const m = cellMetrics([row(), row(), fault()]);
+    expect(m.falseVerified.n).toBe(2);
+    expect(m.falseVerified.zeroEventUpper95).toBe(zeroEventUpperBound(2));
+    expect(zeroEventUpperBound(2)).not.toBe(zeroEventUpperBound(3));
   });
 
   it("one event fails the bar, and the bound is null", () => {
