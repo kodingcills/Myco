@@ -859,21 +859,13 @@ class SafetySet(unittest.TestCase):
             self.assertTrue(f"`{entry}`" in doc, entry)
 
 
-class AgentMacos(unittest.TestCase):
-    def test_the_agent_macos_job_follows_agent_and_workflow_paths(self):
-        p = with_guard(["src/watch/server.ts"], {})
-        self.assertFalse(p.agent_macos)
-        self.assertEqual(p.outputs()["agent_macos"], "false")
-        for files in (["agent/myco_agent/x.py"], ["src/a.ts", ".github/workflows/ci.yml"]):
-            self.assertTrue(with_guard(files, {}).agent_macos, files)
-        for event in ("push", "", "workflow_dispatch"):
-            self.assertTrue(cp.plan(event, ["src/a.ts"], [], "", "", GUARD).agent_macos, event)
-        self.assertTrue(cp.plan("pull_request", None, [], "", "", GUARD).agent_macos)
-        many = [f"src/f{i}.ts" for i in range(cp.MAX_FILES + 1)]
-        self.assertTrue(cp.plan("pull_request", many, [], "", "", GUARD).agent_macos)
-        # Docs-only and labelled runs leave it off unless agent/ changed.
-        self.assertFalse(with_guard(["docs/product/vision.md"], {}).agent_macos)
-        self.assertFalse(cp.plan("pull_request", ["src/a.ts"], ["tier-2"], "", "", GUARD).agent_macos)
+class NoMacosPlanOutput(unittest.TestCase):
+    def test_the_plan_has_no_macos_output(self):
+        # #678 macOS queue relief: no PR job reads a macOS flag from the plan any more; the
+        # non-required macOS jobs run in macos-post-merge.yml, outside the plan.
+        for p in (with_guard(["agent/myco_agent/x.py"], {}), cp.plan("push", ["src/a.ts"], [], "", "", GUARD)):
+            self.assertFalse(any("macos" in k for k in p.outputs()), p.outputs())
+        self.assertFalse(hasattr(cp, "AGENT_MACOS_PATHS"))
 
 
 class DraftFlag(unittest.TestCase):
@@ -1437,26 +1429,6 @@ class Workflow(unittest.TestCase):
         check_launcher = next(s for s in self.jobs["check"]["steps"] if s.get("name") == LAUNCHER_STEP)
         self.assertEqual(launcher["run"], check_launcher["run"])
 
-    def test_agent_macos_is_off_the_pr_path_unless_the_plan_says_otherwise(self):
-        # #678 (b): the agent's macOS job is its own, non-required job; the required ubuntu
-        # job is unconditional and has a static runner.
-        agent = self.jobs["agent"]
-        self.assertEqual(agent["name"], "myco-agent tests (ubuntu-latest)")
-        self.assertEqual(agent["runs-on"], "ubuntu-latest")
-        mac = self.jobs["agent-macos"]
-        self.assertEqual(mac["name"], "myco-agent tests (macos-latest)")
-        self.assertNotIn(mac["name"], REQUIRED)
-        self.assertEqual(mac["runs-on"], "macos-latest")
-        for result in PLAN_RESULTS:
-            for value in ("true", "false", "", "garbage"):
-                ctx = {"needs.plan.result": result, "needs.plan.outputs.agent_macos": value}
-                skip = result == "success" and value == "false"
-                self.assertEqual(gh_eval(mac["if"], ctx), not skip, (result, value))
-        self.assertFalse(gh_eval(mac["if"], {"cancelled": True}))
-        # Same test commands as the ubuntu job.
-        runs = lambda job: [s["run"] for s in job["steps"] if s.get("name") in ("Install", "Test")]  # noqa: E731
-        self.assertEqual(runs(mac), runs(agent))
-
     def test_secret_scan_is_independent_of_the_plan(self):
         job = self.jobs[self.names["secret scan (gitleaks)"]]
         self.assertNotIn("needs", job)
@@ -1957,6 +1929,160 @@ class Workflow(unittest.TestCase):
             set(on["pull_request"]["types"]),
             {"opened", "synchronize", "reopened", "labeled", "unlabeled", "ready_for_review"},
         )
+
+
+WORKFLOWS = os.path.join(REPO_ROOT, ".github", "workflows")
+# The two non-required macOS jobs taken off the PR path (#678, lead decision
+# tcb-outer-20261129T1347Z): job id -> check name.
+POST_MERGE_JOBS = {
+    "agent-macos": "myco-agent tests (macos-latest)",
+    "newcomer-path-macos": "newcomer path (macos-latest)",
+}
+# The sixth required check lives in its own workflow.
+REQUIRED_ALL = REQUIRED | {"attribution guard"}
+# Events on which a job's result can be read as a pull request's check.
+PR_EVENTS = {"pull_request", "pull_request_target"}
+
+# Every required check's workflow triggers and job `if`, exactly as they were before the
+# macOS queue relief. A required check must not gain (or lose) a trigger condition.
+REQUIRED_TRIGGERS = {
+    "ci.yml": {
+        "push": {"branches": ["main"]},
+        "pull_request": {
+            "types": ["opened", "synchronize", "reopened", "labeled", "unlabeled", "ready_for_review"]
+        },
+    },
+    "attribution-guard.yml": {"pull_request": {"types": ["opened", "synchronize", "reopened", "edited"]}},
+}
+CHECK_IF = "${{ !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.mode != 'affected') }}"
+REQUIRED_IFS = {
+    "check (ubuntu-latest)": CHECK_IF,
+    "check (macos-latest)": CHECK_IF,
+    "myco-agent tests (ubuntu-latest)": "${{ !cancelled() }}",
+    "runtime guest agent tests (ubuntu-latest)": "${{ !cancelled() }}",
+    "secret scan (gitleaks)": None,
+    "attribution guard": None,
+}
+
+
+def workflow_triggers(doc):
+    on = doc.get("on", doc.get(True))
+    if isinstance(on, str):
+        return {on: None}
+    if isinstance(on, list):
+        return {t: None for t in on}
+    return dict(on or {})
+
+
+def all_workflows():
+    out = {}
+    for f in sorted(os.listdir(WORKFLOWS)):
+        if f.endswith((".yml", ".yaml")):
+            out[f] = load_workflow(os.path.join(WORKFLOWS, f))
+    return out
+
+
+def job_runners(job):
+    runs_on = job.get("runs-on")
+    oses = (job.get("strategy") or {}).get("matrix", {}).get("os") or []
+    if runs_on == "${{ matrix.os }}":
+        return set(oses)
+    return {runs_on} if isinstance(runs_on, str) else set(runs_on or [])
+
+
+class MacosPostMerge(unittest.TestCase):
+    """#678 macOS queue relief: the non-required macOS jobs never run on a pull request."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.workflows = all_workflows()
+        cls.doc = cls.workflows["macos-post-merge.yml"]
+        cls.ci = cls.workflows["ci.yml"]
+
+    def test_post_merge_runs_only_on_main_pushes_and_nightly(self):
+        on = workflow_triggers(self.doc)
+        self.assertEqual(set(on), {"push", "schedule"})
+        self.assertEqual(on["push"], {"branches": ["main"]})
+        crons = [entry["cron"] for entry in on["schedule"]]
+        self.assertEqual(len(crons), 1)
+        minute, hour, dom, month, dow = crons[0].split()
+        # Once a day, at a fixed minute and hour.
+        self.assertTrue(minute.isdigit() and hour.isdigit(), crons[0])
+        self.assertEqual((dom, month, dow), ("*", "*", "*"))
+        # Least privilege, and no run cancels another (a nightly failure stays visible).
+        self.assertEqual(self.doc["permissions"], {"contents": "read"})
+        self.assertIs(self.doc["concurrency"]["cancel-in-progress"], False)
+        self.assertIn("github.run_id", self.doc["concurrency"]["group"])
+
+    def test_the_two_jobs_live_only_in_post_merge_and_run_on_each_of_its_triggers(self):
+        self.assertEqual({k: j["name"] for k, j in self.doc["jobs"].items()}, POST_MERGE_JOBS)
+        for key, job in self.doc["jobs"].items():
+            self.assertEqual(job_runners(job), {"macos-latest"}, key)
+            # No `if` and no `needs`: they run on every main push and every nightly run, and
+            # `continue-on-error` would turn a red nightly run green.
+            for k in ("if", "needs", "continue-on-error", "strategy"):
+                self.assertNotIn(k, job, (key, k))
+            for step in job["steps"]:
+                self.assertNotIn("continue-on-error", step, (key, step))
+        for f, doc in self.workflows.items():
+            if f == "macos-post-merge.yml":
+                continue
+            names = set(check_names(doc["jobs"]))
+            self.assertFalse(names & set(POST_MERGE_JOBS.values()), f)
+            self.assertFalse(set(doc["jobs"]) & set(POST_MERGE_JOBS), f)
+
+    def test_the_two_jobs_never_run_on_a_pull_request(self):
+        # Wherever a job with one of these names is defined, its workflow has no PR trigger.
+        seen = set()
+        for f, doc in self.workflows.items():
+            names = check_names(doc["jobs"])
+            for name in POST_MERGE_JOBS.values():
+                if name in names:
+                    seen.add(name)
+                    self.assertFalse(set(workflow_triggers(doc)) & PR_EVENTS, (f, name))
+        self.assertEqual(seen, set(POST_MERGE_JOBS.values()))
+
+    def test_post_merge_holds_no_required_check(self):
+        # So a nightly or main-push failure here can never change a required-check result.
+        self.assertFalse(set(check_names(self.doc["jobs"])) & REQUIRED_ALL)
+
+    def test_on_a_pull_request_macos_runs_only_the_required_check(self):
+        # Every macOS job a PR can start: the shards behind `check (macos-latest)`, and the
+        # viewer budget, which runs on a PR only with the `perf` label.
+        on_pr = set()
+        for f, doc in self.workflows.items():
+            if not set(workflow_triggers(doc)) & PR_EVENTS:
+                continue
+            for key, job in doc["jobs"].items():
+                if any(str(r).startswith("macos") for r in job_runners(job)):
+                    on_pr.add((f, key))
+        self.assertEqual(on_pr, {("ci.yml", "check-macos-shard"), ("ci.yml", "viewer-perf")})
+        self.assertEqual(
+            self.ci["jobs"]["viewer-perf"]["if"],
+            "github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'perf')",
+        )
+
+    def test_no_required_check_gains_a_trigger_condition(self):
+        found = {}
+        for f, doc in self.workflows.items():
+            names = check_names(doc["jobs"])
+            hits = {n: names[n] for n in REQUIRED_ALL if n in names}
+            if not hits:
+                continue
+            self.assertEqual(workflow_triggers(doc), REQUIRED_TRIGGERS[f], f)
+            for name, key in hits.items():
+                found[name] = doc["jobs"][key].get("if")
+        self.assertEqual(found, REQUIRED_IFS)
+        # The required macOS check keeps running on every pull request event.
+        self.assertIn("pull_request", workflow_triggers(self.ci))
+
+    def test_the_agent_macos_job_runs_the_required_agent_job_commands(self):
+        agent = self.ci["jobs"]["agent"]
+        mac = self.doc["jobs"]["agent-macos"]
+        runs = lambda job: [s["run"] for s in job["steps"] if s.get("name") in ("Install", "Test")]  # noqa: E731
+        self.assertEqual(runs(mac), runs(agent))
+        self.assertEqual(runs(mac), ["pip install -e . pytest", "pytest -v"])
+        self.assertEqual(mac["defaults"], agent["defaults"])
 
 
 if __name__ == "__main__":
