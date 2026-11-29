@@ -16,6 +16,7 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -584,6 +585,119 @@ describe("a failure anywhere is uncertain (exit 2), with the fixed text and no p
     },
     60_000,
   );
+});
+
+/**
+ * #831 item 1: `bin/myco` run from a working directory that was deleted before it started.
+ * Without its pre-check, `npx`, `tsx` or esbuild crash while loading and print stack traces that
+ * name host paths. The directory is made and removed only by this test's own Node calls
+ * (`mkdtempSync`, `rmSync`), never by a shell command. A `/bin/sh` stand-in for the operator's
+ * shell starts in the directory and waits on stdin; the test removes the directory, then lets
+ * the shell `exec` the launcher, which therefore starts in a directory that no longer exists.
+ */
+describe("bin/myco from a working directory deleted before the start (#831 item 1)", () => {
+  const launchInGoneDir = (
+    argv: readonly string[],
+  ): Promise<{ status: number | null; stdout: string; stderr: string; dir: string }> =>
+    new Promise((resolve, reject) => {
+      const dir = mkdtempSync(join(tmpdir(), `myco-gone-cwd-${MARKER}-`));
+      const env = Object.fromEntries(
+        Object.entries(process.env).filter(([k]) => !k.toLowerCase().startsWith("npm_config_")),
+      );
+      const child = spawn(
+        "/bin/sh",
+        ["-c", 'read _ready && exec "$0" "$@"', join(REPO, "bin", "myco"), ...argv],
+        { cwd: dir, env: { ...env, PWD: dir }, stdio: ["pipe", "pipe", "pipe"] },
+      );
+      let out = "";
+      let err = "";
+      child.stdout.setEncoding("utf8").on("data", (s: string) => {
+        out += s;
+      });
+      child.stderr.setEncoding("utf8").on("data", (s: string) => {
+        err += s;
+      });
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stdout: out, stderr: err, dir }));
+      // The shell has started in `dir` (its chdir happens before `spawn` fires): remove it.
+      child.on("spawn", () => {
+        try {
+          rmSync(dir, { recursive: true, force: false });
+          expect(existsSync(dir)).toBe(false);
+        } catch (e) {
+          child.kill();
+          reject(e);
+          return;
+        }
+        child.stdin.end("go\n");
+      });
+    });
+
+  /**
+   * The shells' own start-up notice (bash: "shell-init: error retrieving current directory:
+   * getcwd: cannot access parent directories: …"; dash: "sh: 0: getcwd() failed: …") is printed
+   * before `bin/myco`'s first line runs, so no launcher can suppress it. It names no path. Every
+   * other stderr line is the launcher's own, and stderr holds no `/` at all: no path, and none of
+   * the `npx`, `tsx` or esbuild traces (each names the repository's or npm's files).
+   */
+  const launcherLines = (stderr: string): string[] => {
+    expect(stderr).not.toContain("/");
+    return stderr
+      .split("\n")
+      .filter((line) => line !== "" && !/getcwd/.test(line))
+      .map((line) => `${line}\n`);
+  };
+
+  it("bin/myco verify exits 2 with the fixed text as its one line: no path, no npx, tsx or esbuild trace", async () => {
+    const root = evidence();
+    for (const argv of [
+      ["verify", "run-honest", "--task", "df-s01", "--mock-evidence", root, "--json"],
+      ["verify", "run-false", "--task", "df-s02", "--mock-evidence", root],
+      ["verify", "--help"],
+    ]) {
+      const r = await launchInGoneDir(argv);
+      expect([r.status, r.stdout], argv.join(" ")).toEqual([2, ""]);
+      expect(launcherLines(r.stderr), argv.join(" ")).toEqual([FAILED_TEXT]);
+      for (const p of [r.dir, root, REPO, homedir(), tmpdir(), MARKER])
+        expect(r.stderr).not.toContain(p);
+    }
+  }, 60_000);
+
+  it("every other command stops there too: exit 2, one fixed line, no path", async () => {
+    for (const argv of [["test", "task.yaml"], ["watch", "--run", "r1"], ["init"], ["--help"]]) {
+      const r = await launchInGoneDir(argv);
+      expect([r.status, r.stdout], argv.join(" ")).toEqual([2, ""]);
+      expect(launcherLines(r.stderr), argv.join(" ")).toEqual([
+        "myco: the working directory does not exist; uncertain\n",
+      ]);
+      for (const p of [r.dir, REPO, homedir(), tmpdir(), MARKER]) expect(r.stderr).not.toContain(p);
+    }
+  }, 60_000);
+
+  it("the control: the same stand-in shell, with the directory kept, runs verify as usual", async () => {
+    const root = evidence();
+    const dir = mkdtempSync(join(tmpdir(), "myco-kept-cwd-"));
+    try {
+      const r = spawnSync(
+        "/bin/sh",
+        [
+          "-c",
+          'read _ready && exec "$0" "$@"',
+          join(REPO, "bin", "myco"),
+          "verify",
+          "run-false",
+          "--task",
+          "df-s02",
+          "--mock-evidence",
+          root,
+        ],
+        { cwd: dir, input: "go\n", encoding: "utf8" },
+      );
+      expect([r.status, r.stdout]).toEqual([1, "refuted (mock, not evidence): ORACLE_FAIL\n"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
 
 describe("entry points", () => {
