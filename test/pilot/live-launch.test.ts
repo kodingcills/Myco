@@ -3094,6 +3094,8 @@ describe("#756 the measured launch refuses without a passing plumbing check for 
       [undefined, /no plumbing check/],
       [plumbingDir(sha), /not this launch's plan/],
       [plumbingDir(abSha, { gateCheck: null }), /gate-fired: GATE_CHECK_MISSING/],
+      // #770: the arm's own trialSnapshot is the base the check must have run on.
+      [plumbingDir(abSha, { trialBase: "trial-base-v2" }), /ran on trial base trial-base-v2/],
     ] as const) {
       const vm = fakeVm();
       const r = await launchAbLive({ ...base, plumbingDir: pd }, deps(vm, ok()), seams);
