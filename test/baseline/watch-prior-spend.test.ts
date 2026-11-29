@@ -126,9 +126,10 @@ function spawnLauncher(
   runDir: string,
   extraArgs: string[] = [],
   overrides: Record<string, string | undefined> = {},
+  goArgs: string[] = ["--coordinator-go"],
 ) {
   const env = launcherEnvFor(overrides);
-  return spawnSync("bash", ["scripts/c1-baseline.sh", runDir, "--coordinator-go", ...extraArgs], {
+  return spawnSync("bash", ["scripts/c1-baseline.sh", runDir, ...goArgs, ...extraArgs], {
     cwd: process.cwd(),
     encoding: "utf8",
     timeout: 20_000,
@@ -242,6 +243,61 @@ describe("a missing prior spend is refused, not defaulted", () => {
     expect(run.status).toBe(6);
     expect(`${run.stdout}${run.stderr}`).toMatch(/MYCO_PRIOR_SPEND_MICROS is unset/);
   });
+});
+
+/**
+ * The GO check must not be decided by a pipe (#935).
+ *
+ * Every refusal above is measured as exit 6, and every one of them first passes the
+ * launcher's `--coordinator-go` check. That check was
+ *
+ *     printf '%s\n' "$@" | grep -qx -- '--coordinator-go'
+ *
+ * under `set -o pipefail`. `grep -q` exits on its first match; `printf` writes one line per
+ * argument, so a write that lands after grep has gone dies of SIGPIPE (141). pipefail
+ * reports the 141, the `!` reads it as "no GO", and the launcher exits 1 with "Coordinator
+ * GO required" before the prior-spend guard runs. That is the CI flake: exit 1 instead of 6
+ * in files no PR touched. It needs grep to win a scheduling race between two writes, so it
+ * appeared only under load (measured: 0 in 5,000 idle, 7 in 20,000 under CPU load).
+ *
+ * The race is made DETERMINISTIC here with the real grep rather than a stub: the GO comes
+ * first, followed by enough arguments to overflow the pipe buffer, so grep matches on line 1
+ * and exits while printf still has writes to make. The old pipeline fails this every time.
+ */
+describe("the GO check is decided in the shell, not by a pipe", () => {
+  it("a launch WITH the GO reaches the prior-spend guard even when grep would exit early", () => {
+    const dir = ledgerDir({ "0": scored(100_000) });
+    // ~270 KB of `--resume\n` after the GO: far past a pipe's 64 KB buffer plus grep's
+    // read, so under the old check printf is still writing when grep exits.
+    const flood = Array.from({ length: 30_000 }, () => "--resume");
+    const run = spawnLauncher(dir, flood, { MYCO_PRIOR_SPEND_MICROS: "" });
+    expect(`${run.stdout}${run.stderr}`).not.toMatch(/Coordinator GO required/);
+    expect(run.status).toBe(6);
+    expect(`${run.stdout}${run.stderr}`).toMatch(/MYCO_PRIOR_SPEND_MICROS is unset or empty/);
+  });
+
+  it("a launch WITHOUT the GO is still refused with exit 1", () => {
+    const dir = ledgerDir({ "0": scored(100_000) });
+    const run = spawnLauncher(dir, ["--resume"], { MYCO_PRIOR_SPEND_MICROS: "0" }, []);
+    expect(run.status).toBe(1);
+    expect(`${run.stdout}${run.stderr}`).toMatch(/Coordinator GO required/);
+  });
+
+  // Only the exact argument counts. Each near miss would, if accepted, fall through to the
+  // empty prior spend and exit 6 instead, so acceptance cannot hide behind a later check.
+  for (const nearMiss of [
+    "--coordinator-go=1",
+    "--coordinator-goo",
+    "x--coordinator-go",
+    "--coordinator-go\n--resume",
+  ]) {
+    it(`refuses the near miss ${JSON.stringify(nearMiss)} as no GO`, () => {
+      const dir = ledgerDir({ "0": scored(100_000) });
+      const run = spawnLauncher(dir, ["--resume"], { MYCO_PRIOR_SPEND_MICROS: "" }, [nearMiss]);
+      expect(run.status).toBe(1);
+      expect(`${run.stdout}${run.stderr}`).toMatch(/Coordinator GO required/);
+    });
+  }
 });
 
 /**
