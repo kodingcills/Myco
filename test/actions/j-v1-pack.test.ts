@@ -761,9 +761,11 @@ describe("B2: neither the environment nor repository state can redirect the froz
     const home = join(base, "home");
     mkdirSync(home);
     writeFileSync(join(home, ".gitconfig"), "[core]\n\tuseReplaceRefs = true\n");
+    mkdirSync(join(home, "git"));
+    writeFileSync(join(home, "git", "config"), "[core]\n\tuseReplaceRefs = true\n");
     const cfg = join(base, "global.gitconfig");
     writeFileSync(cfg, "[core]\n\tuseReplaceRefs = true\n");
-    for (const extra of [
+    const routes: Record<string, string>[] = [
       { HOME: home },
       { XDG_CONFIG_HOME: home },
       { GIT_CONFIG_GLOBAL: cfg },
@@ -774,7 +776,8 @@ describe("B2: neither the environment nor repository state can redirect the froz
         GIT_CONFIG_VALUE_0: "true",
       },
       { GIT_CONFIG_PARAMETERS: "'core.usereplacerefs'='true'" },
-    ])
+    ];
+    for (const extra of routes)
       withEnv(extra, () =>
         expect(verifyJV1FrozenCommit(repo.root, repo.beforePrereg)).toEqual({
           ok: false,
