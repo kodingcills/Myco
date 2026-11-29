@@ -29,7 +29,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { isIP } from "node:net";
 import { DecisionLogTail } from "./decision-log.ts";
 import { projectDecisions, type WatchEvent } from "./events.ts";
-import { type FrameSource, readRegular } from "./frames.ts";
+import { type FrameSource, isAbsent, readRegular } from "./frames.ts";
 import { PAGE_CSS, PAGE_HTML, PAGE_JS } from "./page.ts";
 import type { PilotRunSource, PilotView } from "./run-dir.ts";
 import { runTrust } from "./run-trust.ts";
@@ -237,6 +237,8 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
   const maxBuffered = opts.sseMaxBufferedBytes ?? 8 * 1024 * 1024;
   const needles = hostNeedles();
   const runs = new Set(opts.runs);
+  /** The listed runs in order, each once (a run listed twice is one run). */
+  const listed = [...runs];
   const tasks = new Set(opts.tasks ?? []);
   const frames = opts.frames;
   const ownLogs = opts.decisionLogs ?? new Map<string, string>();
@@ -254,7 +256,7 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
   /** The run's own decision log for the replay join, or null (§1.2: never a shared log). */
   const ownLogOf = (runId: string): string | null =>
     ownLogs.get(runId) ??
-    (ownLogs.size === 0 && opts.runs.length === 1 ? (opts.decisionLog ?? null) : null);
+    (ownLogs.size === 0 && runs.size === 1 ? (opts.decisionLog ?? null) : null);
   const trustOf = (runId: string) =>
     runTrust({ runId, frames: frames?.provenance ?? "rendered", verified: null });
 
@@ -281,13 +283,19 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
     // no single listed task the binding cannot be checked, so the join is refused.
     const taskId = opts.tasks?.length === 1 ? opts.tasks[0] : undefined;
     if (taskId === undefined) return unjoined("TL_LOG_BINDING");
+    // A missing own log is an empty one: the gate writes its log at its first decision, so a
+    // run with no call yet has no file (and once a record counts a line, an empty log is
+    // TL_LOG_AHEAD). Something at the path that is not a readable regular file (a symlink, a
+    // FIFO, a directory, a file over the size cap) is never read as empty: no join.
+    const log = readRegular(logPath);
+    if (log === null && !isAbsent(logPath)) return unjoined("TL_NO_TIMELINE");
     const join = joinTimeline({
       binding: { taskId, runId },
       listedRuns: runs,
       manifest: readManifest(manifestPath),
       frameCount,
       frameBytes: (index) => frames.read(runId, index)?.bytes ?? null,
-      log: readRegular(logPath) ?? Buffer.alloc(0),
+      log: log ?? Buffer.alloc(0),
     });
     if (!join.joined) return unjoined(join.code);
     // No anchor covers a line after the last capture (§2.2; verdict #721, notes for B2). The
@@ -376,8 +384,8 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
     const projected = log;
     const omitted = Math.max(0, projected.events.length - maxEvents);
     const next: WatchState = {
-      runs: opts.runs.map((runId) => ({ runId, frames: frames?.count(runId) ?? 0 })),
-      realRuns: opts.runs.filter((runId) => !trustOf(runId).mock),
+      runs: listed.map((runId) => ({ runId, frames: frames?.count(runId) ?? 0 })),
+      realRuns: listed.filter((runId) => !trustOf(runId).mock),
       events: omitted === 0 ? projected.events : projected.events.slice(omitted),
       omitted,
       skipped: projected.skipped + log.malformed,

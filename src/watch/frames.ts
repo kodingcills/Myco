@@ -147,6 +147,19 @@ export function readRegular(path: string): Buffer | null {
 }
 
 /**
+ * True only when nothing at all is at `path`, not even a dangling symbolic link: `lstat` says
+ * ENOENT. Any other answer or error means something is there.
+ */
+export function isAbsent(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+/**
  * Join a listed relative name onto `dir`, re-checking every component: nothing may have
  * become a symlink since the listing. Null if any component is a symlink or is missing.
  */

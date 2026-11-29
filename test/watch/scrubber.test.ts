@@ -5,6 +5,7 @@
  * A recorded run here is what a trusted harness leaves: PNG frames and `timeline.jsonl` in
  * `<root>/<runId>/`, and the run's own decision log written by a real gate bound to the trial.
  */
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   mkdirSync,
@@ -467,6 +468,131 @@ describe("GET /timeline/<run> (RS-04 on a recorded run)", () => {
     expect(events.filter((e) => e.runId === OTHER)).toHaveLength(1);
     expect(events.filter((e) => e.runId === RUN)).toHaveLength(2);
   });
+
+  it("per-run logs win over a plain log passed beside them: live events come from own logs only", async () => {
+    // Verifier round 1, N2 (mutant V5). The CLI refuses the mix; an API caller can pass both.
+    const r = await recordedRun();
+    const s = await recordedRun(
+      [{ frame: "x" }, { call: { taskId: TASK, runId: OTHER } }, { frame: "y" }],
+      OTHER,
+    );
+    const busy = await recordedRun([{ call: OWN }, { call: OWN }, { call: OWN }, { call: OWN }]);
+    // The plain log: four calls for run-r and run-s's one call. Neither run's own log.
+    const plain = join(tempDir("myco-replay-plain-"), "shared.jsonl");
+    writeFileSync(plain, Buffer.concat([busy.trial.log, s.trial.log]));
+    const root = tempDir("myco-replay-mix-");
+    mkdirSync(join(root, RUN));
+    for (const [i, bytes] of r.trial.frames.entries())
+      writeFileSync(join(root, RUN, `frame-${String(i).padStart(3, "0")}.png`), bytes);
+    writeFileSync(join(root, RUN, "timeline.jsonl"), manifestBytes(r.trial.records));
+    const server = await serve({
+      runs: [RUN, OTHER],
+      tasks: [TASK],
+      decisionLog: plain,
+      decisionLogs: new Map([[RUN, r.log]]),
+      frames: directoryFrameSource(root, "per-run", new Set([RUN, OTHER])),
+    });
+    // run-r's two own calls only (not the plain log's four); run-s has no own log: nothing.
+    const events = server.state().events;
+    expect(events.map((e) => [e.runId, e.call])).toEqual([
+      [RUN, 1],
+      [RUN, 2],
+    ]);
+    expect(server.state().logPresent).toBe(true);
+    // The join follows the same rule: run-r from its own log; run-s has none (TL_NO_TIMELINE).
+    expect((await timeline(server, RUN)).decisions.map((d) => d.frame)).toEqual([0, 1]);
+    expect(await timeline(server, OTHER)).toMatchObject({ joined: false, code: "TL_NO_TIMELINE" });
+  });
+
+  it("a run listed twice is one listed run: a plain log is still its own log", async () => {
+    // Verifier round 1 nit: `--run a --run a` counted two runs, so the plain log was no run's
+    // own log and the join was TL_NO_TIMELINE.
+    const twice = parseWatchArgs(["--run", RUN, "--run", RUN, "--decision-log", "/x"]);
+    expect(twice.runs).toEqual([RUN]);
+    const rec = await recordedRun();
+    const server = await serve({
+      runs: [RUN, RUN],
+      tasks: [TASK],
+      decisionLog: rec.log,
+      frames: directoryFrameSource(rec.root, "per-run", new Set([RUN])),
+    });
+    expect(server.state().runs).toEqual([{ runId: RUN, frames: 3 }]);
+    expect(await timeline(server, RUN)).toMatchObject({ joined: true, code: null });
+  });
+
+  it("a missing own log is an empty one; anything else unreadable at its path is refused", async () => {
+    // Verifier round 1 nit. Frames captured before any call: no record counts a log line.
+    const quiet = await recordedRun([{ frame: "a" }, { frame: "b" }]);
+    const at = (log: string) =>
+      serve({
+        runs: [RUN],
+        tasks: [TASK],
+        decisionLog: log,
+        frames: directoryFrameSource(quiet.root, "per-run", new Set([RUN])),
+      });
+    // The gate writes its log at its first decision: no file yet means no decision yet.
+    const missing = join(tempDir("myco-replay-nolog-"), "audit.jsonl");
+    expect(await timeline(await at(missing), RUN)).toMatchObject({
+      joined: true,
+      code: null,
+      decisions: [],
+      unanchored: [],
+    });
+    // Once a record counts a line, a missing log is behind it: TL_LOG_AHEAD.
+    const busy = await recordedRun();
+    unlinkSync(busy.log);
+    const behind = await serve({
+      runs: [RUN],
+      tasks: [TASK],
+      decisionLog: busy.log,
+      frames: directoryFrameSource(busy.root, "per-run", new Set([RUN])),
+    });
+    expect(await timeline(behind, RUN)).toMatchObject({ joined: false, code: "TL_LOG_AHEAD" });
+    // Something at the path that is not a readable regular file is never read as empty, even
+    // where an empty log would join: a directory, a symlink (to a real, empty log, and
+    // dangling), and a file over the 16 MiB read cap.
+    const base = tempDir("myco-replay-badlog-");
+    const dir = join(base, "dir.jsonl");
+    mkdirSync(dir);
+    const link = join(base, "link.jsonl");
+    symlinkSync(quiet.log, link);
+    const dangling = join(base, "dangling.jsonl");
+    symlinkSync(join(base, "nowhere.jsonl"), dangling);
+    const big = join(base, "big.jsonl");
+    writeFileSync(big, Buffer.alloc(16 * 1024 * 1024 + 1, 0x78));
+    for (const path of [dir, link, dangling, big])
+      expect(await timeline(await at(path), RUN), path).toMatchObject({
+        joined: false,
+        code: "TL_NO_TIMELINE",
+        decisions: [],
+        unanchored: [],
+      });
+  });
+
+  // Verifier round 1, N1. A blocking open of a FIFO freezes the event loop, so each form runs
+  // in a child (fifo-log-child.ts) killed after a hard limit. A helper there opens the FIFO's
+  // write end after FIFO_UNBLOCK_MS: a blocking open shows as a start that slow, long before
+  // the limit, so a regression fails in seconds instead of hanging.
+  const FIFO_UNBLOCK_MS = 3000;
+  it.each(["plain", "per-run"] as const)(
+    "a FIFO as the %s decision log never hangs the server: it starts at once, reads nothing, joins nothing",
+    async (form) => {
+      const rec = await recordedRun();
+      const fifo = join(tempDir("myco-replay-fifo-"), "audit.jsonl");
+      expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
+      const tsx = resolve(import.meta.dirname, "..", "..", "node_modules", ".bin", "tsx");
+      const r = spawnSync(
+        tsx,
+        [join(import.meta.dirname, "fifo-log-child.ts"), form, fifo, rec.root, RUN, TASK],
+        { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" },
+      );
+      expect(r.status, `child: signal ${String(r.signal)} ${r.stderr}`).toBe(0);
+      const out = JSON.parse(r.stdout.trim().split("\n").pop() ?? "{}") as Record<string, unknown>;
+      expect(out.startMs as number).toBeLessThan(FIFO_UNBLOCK_MS - 1000);
+      expect(out).toMatchObject({ events: 0, status: 200, code: "TL_NO_TIMELINE" });
+    },
+    60_000,
+  );
 
   it("sealed layout: the manifest is read from captured/frames/timeline.jsonl", async () => {
     const trial = await recordTrial(

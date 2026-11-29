@@ -116,8 +116,14 @@ from `GET /timeline/<runId>` and never guesses one. When the join is invalid, it
 and pins nothing.
 
 A run's own log is required: `--decision-log <runId>=<file>` per run, or a plain
-`--decision-log` when exactly one run is listed. The task the run's gate was bound to is the
-one `--task` given. With no single task the join is refused (`TL_LOG_BINDING`).
+`--decision-log` when exactly one run is listed (a run named twice with `--run` is listed
+once). The task the run's gate was bound to is the one `--task` given. With no single task the
+join is refused (`TL_LOG_BINDING`). A missing own log is read as empty, because the gate writes
+its log at its first decision: before any call there is no file, and once a record counts a
+line an empty log is `TL_LOG_AHEAD`. Anything else at the log path that is not a readable
+regular file (a symlink, a FIFO, a directory, a file over 16 MiB) is never read as empty: the
+join is refused with `TL_NO_TIMELINE`. With per-run logs, a run's live events come from its own
+log only, even if a plain log is also passed to `startWatchServer` (the CLI refuses the mix).
 
 `GET /timeline/<id>` serves only a listed run. The route checks the listing itself, because
 the joiner's `TL_RUN` looks at manifest records only: an empty manifest with no frame would
