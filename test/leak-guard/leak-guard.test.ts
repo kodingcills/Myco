@@ -240,6 +240,34 @@ describe("leak guard: fails closed", () => {
     },
   );
 
+  it("an entry IN USE still needs its justification: without one it is rejected, not honoured", () => {
+    const repo = scratch("justify");
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    // A planted placeholder home path (account `zqx`), assembled at runtime.
+    writeFileSync(join(repo, "doc.md"), `see ${["", "home", "zqx", "notes"].join("/")}\n`);
+    execFileSync("git", ["add", "."], { cwd: repo });
+    const run = (allowlist: object) =>
+      scanTracked(repo, PLANTED, JSON.stringify(allowlist))
+        .findings.map((f) => f.class)
+        .sort();
+    const reason = "a documented placeholder account";
+    expect(run({ accounts: [{ account: "zqx", reason }], files: [] })).toEqual([]);
+    expect(run({ accounts: [{ account: "zqx", reason: "" }], files: [] })).toEqual([
+      "allowlist",
+      "home-path",
+    ]);
+    expect(run({ accounts: [{ account: "zqx", reason: "short" }], files: [] })).toEqual([
+      "allowlist",
+      "home-path",
+    ]);
+    const file = { file: "doc.md", classes: ["home-path"] };
+    expect(run({ accounts: [], files: [{ ...file, reason }] })).toEqual([]);
+    expect(run({ accounts: [], files: [{ ...file, reason: "short" }] })).toEqual([
+      "allowlist",
+      "home-path",
+    ]);
+  });
+
   it("a malformed allowlist, an unjustified entry and a stale entry are findings", () => {
     const repo = scratch("allow");
     execFileSync("git", ["init", "-q"], { cwd: repo });
