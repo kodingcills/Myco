@@ -207,6 +207,12 @@ export const MYCO_HCU_MCP_TOOLS: Readonly<Record<string, ToolClass>> = {
 export const HCU_ACTUATOR_SERVER_NAME = "myco-hcu";
 
 /**
+ * The actuator's one host file (#742 round 2, B1): its harness-facing state record, in the
+ * trial directory next to the plan's `mcp.json`. The launch audit accepts exactly that path.
+ */
+export const HCU_ACTUATOR_STATE_FILE = "actuator-state.json";
+
+/**
  * The only HCU guest command the actuator may run (VM-owner finding on #733, lead ruling
  * 14:00Z): the ATTACH form, `<...>\computer-use.exe mcp --attach <session socket>`, which
  * reaches the HCU `serve` process the trial base's `MycoHCU` logon task runs in the
