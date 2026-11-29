@@ -22,6 +22,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { anchorPathFor } from "../../src/m2/attempt-ledger.ts";
 import { R1AttemptSink } from "../../src/pilot/ab.ts";
 import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../../src/pilot/dry-run.ts";
+import { parseGateResultRecord } from "../../src/pilot/gate-result.ts";
 import { loadLedger, PROGRESS_FILE } from "../../src/pilot/ledger.ts";
 import { HarnessFault, runPilot, SIMULATED_FILE } from "../../src/pilot/runner.ts";
 import {
@@ -36,6 +37,7 @@ import {
   PILOT_ATTEMPTS_FILE,
   PILOT_DOC_FILE,
   PILOT_EVIDENCE,
+  PILOT_GATE_RESULT_FILE,
   PILOT_GATE_TASKS_FILE,
   pilotProofInput,
   writePilotBundle,
@@ -110,6 +112,30 @@ const messageOf = (f: () => unknown): string => {
   return "";
 };
 
+type Row = Record<string, unknown>;
+
+/** Rewrite the arm row on `key`'s end line of a run's progress ledger. */
+function editArmRow(dir: string, key: string, edit: (row: Row) => Row): void {
+  const path = join(dir, PROGRESS_FILE);
+  const lines = readFileSync(path, "utf8").trim().split("\n");
+  const edited = lines.map((l) => {
+    const v = JSON.parse(l) as { event?: string; trialKey?: string; armRow?: Row };
+    return v.event === "end" && v.trialKey === key && v.armRow
+      ? JSON.stringify({ ...v, armRow: edit(v.armRow) })
+      : l;
+  });
+  writeFileSync(path, `${edited.join("\n")}\n`);
+}
+
+/** Replace `key`'s gate-result.json with `text` and rebind the arm row to it (a consistent forgery). */
+function rebindGateResult(dir: string, key: string, text: string): void {
+  writeFileSync(join(dir, "trials", key, PILOT_GATE_RESULT_FILE), text);
+  editArmRow(dir, key, (row) => ({ ...row, gateResultSha256: sha256Hex(text) }));
+}
+
+const gateResultOf = (dir: string, key: string): Row =>
+  JSON.parse(readFileSync(join(dir, "trials", key, PILOT_GATE_RESULT_FILE), "utf8")) as Row;
+
 const exportFrom = (dir: string, key: string) =>
   exportProofBundle(pilotProofInput(dir, key).input, hostRedaction());
 
@@ -171,6 +197,9 @@ describe("a bundle from an R1 pilot run directory (SIMULATED dry run)", () => {
     const evidence = bundle.records.filter((r) => r.kind === "evidence").map((r) => r.body);
     const doc = readFileSync(join(trialDir, PILOT_DOC_FILE));
     const gate = readFileSync(join(trialDir, PILOT_GATE_TASKS_FILE));
+    const result = readFileSync(join(trialDir, PILOT_GATE_RESULT_FILE));
+    // #737 item 2: the registry on disk is the one the arm row bound.
+    expect(record?.end?.armRow?.gateTasksSha256).toBe(sha256Hex(gate));
     expect(evidence).toEqual([
       expect.objectContaining({
         evidenceId: PILOT_EVIDENCE.gateTasks.evidenceId,
@@ -186,17 +215,58 @@ describe("a bundle from an R1 pilot run directory (SIMULATED dry run)", () => {
         sha256: record?.end?.armRow?.persistedSha256,
         bytes: doc.byteLength,
       }),
+      expect.objectContaining({
+        evidenceId: PILOT_EVIDENCE.gateResult.evidenceId,
+        kind: PILOT_EVIDENCE.gateResult.evidenceKind,
+        mediaType: "application/json",
+        sha256: record?.end?.armRow?.gateResultSha256,
+        bytes: result.byteLength,
+      }),
     ]);
     // The artifact itself is never inlined.
     expect(serializeProofBundle(bundle)).not.toContain(doc.toString("utf8").split("\n")[1]);
   });
 
-  it("carries no verdict record: the runner does not persist the gate's reason codes", () => {
+  it("carries the gate's verdict record from the bound gate-result.json (#737 item 1)", () => {
     for (const key of plain.keys) {
       const pilot = pilotProofInput(plain.dir, key);
-      expect(pilot.verdictCarried).toBe(false);
-      expect(pilot.input.steps.some((s) => s.kind === "verdict")).toBe(false);
+      expect(pilot.verdictCarried).toBe(true);
+      const record = attemptsOf(plain.dir).find((r) => r.start.trialKey === key);
+      const persisted = parseGateResultRecord(
+        readFileSync(join(plain.dir, "trials", key, PILOT_GATE_RESULT_FILE), "utf8"),
+      );
+      const bundle = exportFrom(plain.dir, key);
+      const verdicts = bundle.records.filter((r) => r.kind === "verdict");
+      expect(verdicts).toHaveLength(1);
+      // The verdict record is the last record before any ledger anchor, after the evidence.
+      expect(bundle.records.at(-1)?.kind).toBe("verdict");
+      expect(verdicts[0]?.body).toMatchObject({
+        taskId: record?.start.taskId,
+        runId: record?.start.runId,
+        verdict: record?.end?.armRow?.gate?.verdict,
+        accepted: persisted?.accepted,
+        reasonCodes: persisted?.reasonCodes,
+        evidence: [PILOT_EVIDENCE.gateResult.evidenceId, PILOT_EVIDENCE.doc.evidenceId],
+        ...(persisted?.oracle === undefined ? {} : { oracle: persisted.oracle }),
+      });
     }
+  });
+
+  it("a row written before #737 (no digests, no gate result) still exports, with no verdict", () => {
+    const dir = copyRun(plain.dir);
+    const key = plain.keys[0] as string;
+    editArmRow(dir, key, (row) => {
+      const { gateTasksSha256: _t, gateResultSha256: _r, ...rest } = row;
+      return rest;
+    });
+    rmSync(join(dir, "trials", key, PILOT_GATE_RESULT_FILE));
+    const pilot = pilotProofInput(dir, key);
+    expect(pilot.verdictCarried).toBe(false);
+    expect(pilot.input.steps.some((s) => s.kind === "verdict")).toBe(false);
+    const bundle = exportProofBundle(pilot.input, hostRedaction());
+    expect(
+      verifyProofBundle(serializeProofBundle(bundle), { evidenceDir: pilot.evidenceDir }).ok,
+    ).toBe(true);
   });
 
   it("a pilot run with no #518 ledger carries none", () => {
@@ -220,11 +290,12 @@ describe("a bundle from an R1 pilot run directory (SIMULATED dry run)", () => {
     }
   });
 
-  it("a harness-faulted trial exports its registry only (no document was captured)", () => {
+  it("a harness-faulted trial exports its registry only (no document, no gate decision)", () => {
     const pilot = pilotProofInput(faulted.dir, faulted.faultedKey);
     expect(pilot.input.steps.map((s) => (s.kind === "evidence" ? s.evidenceId : s.kind))).toEqual([
       PILOT_EVIDENCE.gateTasks.evidenceId,
     ]);
+    expect(pilot.verdictCarried).toBe(false);
     const bundle = exportProofBundle(pilot.input, hostRedaction());
     expect(
       verifyProofBundle(serializeProofBundle(bundle), { evidenceDir: pilot.evidenceDir }).ok,
@@ -472,6 +543,150 @@ describe("refusals (codes and structural messages only)", () => {
   });
 });
 
+describe("the gate registry and the gate result are bound to the arm row (#737 items 1-2)", () => {
+  const key = () => plain.keys[0] as string;
+  const fileOf = (dir: string, name: string) => join(dir, "trials", key(), name);
+
+  it("a gate registry replaced after the run is refused", () => {
+    const dir = copyRun(plain.dir);
+    appendFileSync(fileOf(dir, PILOT_GATE_TASKS_FILE), " ");
+    expect(codeOf(() => pilotProofInput(dir, key()))).toBe("PROOF_PILOT_EVIDENCE");
+    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(
+      "PROOF_PILOT_EVIDENCE: the gate registry on disk is not the one the arm row bound",
+    );
+  });
+
+  it("a bound gate registry missing from disk is refused", () => {
+    const dir = copyRun(plain.dir);
+    rmSync(fileOf(dir, PILOT_GATE_TASKS_FILE));
+    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(
+      "PROOF_PILOT_EVIDENCE: the arm row bound a gate registry that is not on disk",
+    );
+  });
+
+  it("a gate result changed after the run is refused", () => {
+    const dir = copyRun(plain.dir);
+    appendFileSync(fileOf(dir, PILOT_GATE_RESULT_FILE), " ");
+    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(
+      "PROOF_PILOT_EVIDENCE: the gate result on disk is not the one the arm row bound",
+    );
+  });
+
+  it("a bound gate result missing from disk is refused, never exported without its verdict", () => {
+    const dir = copyRun(plain.dir);
+    rmSync(fileOf(dir, PILOT_GATE_RESULT_FILE));
+    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(
+      "PROOF_PILOT_EVIDENCE: the arm row bound a gate result that is not on disk",
+    );
+  });
+
+  it("a gate result on disk that the arm row does not bind is refused", () => {
+    const dir = copyRun(faulted.dir);
+    const record = gateResultOf(plain.dir, key());
+    writeFileSync(
+      join(dir, "trials", faulted.faultedKey, PILOT_GATE_RESULT_FILE),
+      JSON.stringify(record),
+    );
+    expect(messageOf(() => pilotProofInput(dir, faulted.faultedKey))).toBe(
+      "PROOF_PILOT_EVIDENCE: a gate result is on disk but the arm row bound none",
+    );
+  });
+
+  it("a symlinked gate result, even one to the right bytes, and a dangling one", () => {
+    const dir = copyRun(plain.dir);
+    const path = fileOf(dir, PILOT_GATE_RESULT_FILE);
+    const real = join(tmp(), PILOT_GATE_RESULT_FILE);
+    cpSync(path, real);
+    rmSync(path);
+    symlinkSync(real, path);
+    expect(codeOf(() => pilotProofInput(dir, key()))).toBe("PROOF_PILOT_EVIDENCE");
+    rmSync(real);
+    expect(codeOf(() => pilotProofInput(dir, key()))).toBe("PROOF_PILOT_EVIDENCE");
+  });
+
+  it("a consistently rebound result that is not the closed codes-only shape", () => {
+    const record = gateResultOf(plain.dir, key());
+    for (const [name, text] of [
+      ["free text", JSON.stringify({ ...record, reasons: ["looks fine"] })],
+      ["a non-code reason", JSON.stringify({ ...record, reasonCodes: ["LOOKS_FINE"] })],
+      ["not JSON", "{torn"],
+    ] as const) {
+      const dir = copyRun(plain.dir);
+      rebindGateResult(dir, key(), text);
+      expect(
+        codeOf(() => pilotProofInput(dir, key())),
+        name,
+      ).toBe("PROOF_PILOT_VERDICT");
+    }
+  });
+
+  it("a rebound result for another task or run", () => {
+    const record = gateResultOf(plain.dir, key());
+    for (const field of ["taskId", "runId"] as const) {
+      const dir = copyRun(plain.dir);
+      rebindGateResult(dir, key(), JSON.stringify({ ...record, [field]: "other-trial" }));
+      expect(
+        messageOf(() => pilotProofInput(dir, key())),
+        field,
+      ).toBe("PROOF_PILOT_VERDICT: the gate result is for another task or run");
+    }
+  });
+
+  it("a rebound result whose verdict differs from the arm row's gate verdict", () => {
+    const record = gateResultOf(plain.dir, key());
+    expect(record.verdict).toBe("verified");
+    const dir = copyRun(plain.dir);
+    const flipped = {
+      ...record,
+      verdict: "refuted",
+      accepted: false,
+      reasonCodes: ["ORACLE_FAIL"],
+    };
+    rebindGateResult(dir, key(), JSON.stringify(flipped));
+    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(
+      "PROOF_PILOT_VERDICT: the gate result disagrees with the arm row's gate verdict",
+    );
+    // And an arm row that says the gate was never called carries no verdict either.
+    const dir2 = copyRun(plain.dir);
+    editArmRow(dir2, key(), (row) => ({ ...row, gate: { called: false, verdict: null } }));
+    expect(codeOf(() => pilotProofInput(dir2, key()))).toBe("PROOF_PILOT_VERDICT");
+  });
+
+  it("a rebound result whose persisted-state ref is not the captured document", () => {
+    const record = gateResultOf(plain.dir, key());
+    const refs = record.evidenceRefs as Row[];
+    expect(refs.some((r) => r.kind === "persisted-state")).toBe(true);
+    const dir = copyRun(plain.dir);
+    const forged = {
+      ...record,
+      evidenceRefs: refs.map((r) =>
+        r.kind === "persisted-state" ? { ...r, sha256: "0".repeat(64) } : r,
+      ),
+    };
+    rebindGateResult(dir, key(), JSON.stringify(forged));
+    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(
+      "PROOF_PILOT_VERDICT: the gate result's document is not the one the arm row recorded",
+    );
+  });
+
+  it("a gate result swapped after export is refused by verify --evidence-dir", () => {
+    const dir = copyRun(plain.dir);
+    const pilot = pilotProofInput(dir, key());
+    const text = serializeProofBundle(exportProofBundle(pilot.input, hostRedaction()));
+    appendFileSync(fileOf(dir, PILOT_GATE_RESULT_FILE), " ");
+    const result = verifyProofBundle(text, { evidenceDir: pilot.evidenceDir });
+    expect(result.ok).toBe(false);
+    expect(result.errors.map((e) => e.code)).toContain("PROOF_EVIDENCE_DIGEST");
+  });
+
+  it("no refusal message quotes the run directory, the trial key or a value", () => {
+    const dir = copyRun(plain.dir);
+    rebindGateResult(dir, key(), JSON.stringify({ ...gateResultOf(dir, key()), runId: "zz-9" }));
+    const message = messageOf(() => pilotProofInput(dir, key()));
+    for (const leak of [dir, key(), "zz-9"]) expect(message, leak).not.toContain(leak);
+  });
+});
+
 describe("the simulated flag fails toward never-evidence", () => {
   const setHeaderSimulated = (dir: string, simulated: boolean) => {
     const path = join(dir, PROGRESS_FILE);
@@ -531,8 +746,9 @@ describe("CLI: proof.ts export-pilot", () => {
       ok: true,
       simulated: true,
       ledger: false,
-      verdictCarried: false,
-      records: 2,
+      verdictCarried: true,
+      // gate-tasks, persisted-doc and gate-result evidence, then the verdict record.
+      records: 4,
     });
     expect(r.out).not.toContain(plain.dir);
     const v = run(["verify", out, "--evidence-dir", join(plain.dir, "trials", key)]);

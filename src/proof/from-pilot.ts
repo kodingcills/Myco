@@ -21,18 +21,28 @@
  *    reads): evidence records, by digest only, with their paths relative to the trial
  *    directory, so `verify --evidence-dir <run>/trials/<trialKey>` re-checks the files.
  *    `doc.csv` must hash to the arm row's `persistedSha256`, and must be absent when that is
- *    null. Each must be a regular file (a symlink is refused).
+ *    null. `gate-tasks.json` must hash to the arm row's `gateTasksSha256` when the row records
+ *    one (#737 item 2; rows written before #737 record none). Each must be a regular file (a
+ *    symlink is refused).
+ *  - `trials/<trialKey>/gate-result.json` (#737 item 1, `src/pilot/gate-result.ts`): the gate's
+ *    post-stop result, codes only, which the runner writes exactly when the gate decided and
+ *    binds by `gateResultSha256` on the arm row. It becomes an evidence record and a verdict
+ *    record (see below).
  *  - `attempts.jsonl` (#518), when present: the ledger, with the head taken from its EXTERNAL
  *    anchor (`anchorPathFor`, outside the run directory), checked by #518's own `verifyAnchor`.
  *    A ledger with no anchor, or one that disagrees with it, is refused. The R1 pilot alone
  *    does not write #518's ledger (only the A/B arm directories do), so its bundles carry none.
  *
- * NOT carried: a verdict record. The runner records the gate's verdict on the arm row but not
- * the reason codes, evidence refs or oracle of its post-stop check, and a Q verdict record needs
- * them (`verified` requires `ORACLE_PASS`). Codes are never inferred or invented, so a bundle
- * from a pilot directory has no verdict record until the runner persists the gate result per
- * trial (a change to `src/pilot/runner.ts`, the critical path: #674's follow-up for its owner).
- * `pilotProofInput` reports this as `verdictCarried: false`.
+ * The verdict record (#737 item 1). A Q verdict record needs the gate's reason codes, evidence
+ * refs and oracle (`verified` requires `ORACLE_PASS`), and codes are never inferred or invented.
+ * So it is carried only from a `gate-result.json` the arm row binds (`gateResultSha256`): the
+ * file must hash to that digest, parse as the closed codes-only shape (`parseGateResultRecord`),
+ * name this trial's task and run, agree with the arm row's gate verdict, and any persisted-state
+ * ref in it must be the arm row's `persistedSha256`. The record cites the `gate-result` evidence
+ * and, when its persisted-state ref is the captured document, `persisted-doc`. A row with no
+ * `gateResultSha256` (the gate did not decide, or a row written before #737) carries no verdict
+ * record, and a `gate-result.json` on disk that the row does not bind is refused.
+ * `pilotProofInput` reports which as `verdictCarried`.
  *
  * Every refusal is a `ProofExportError` with a code and a structural message: never a path, a
  * key or a value from the directory (the loader's own errors, which quote the path, are
@@ -41,6 +51,12 @@
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { anchorPathFor, type LedgerHead, verifyAnchor } from "../m2/attempt-ledger.ts";
+import {
+  GATE_RESULT_FILE,
+  GATE_TASKS_FILE,
+  type GateResultRecord,
+  parseGateResultRecord,
+} from "../pilot/gate-result.ts";
 import {
   type AttemptRecord,
   type LedgerState,
@@ -55,8 +71,10 @@ import { isInside, realOf, refuseSymlinkOut, replaceFile, resolveOut } from "./s
 
 /** The #518 ledger file of an arm directory (`R1AttemptSink`, `src/pilot/ab.ts`). */
 export const PILOT_ATTEMPTS_FILE = "attempts.jsonl";
-/** The gate registry the runner writes into each trial directory. */
-export const PILOT_GATE_TASKS_FILE = "gate-tasks.json";
+/** The gate registry the runner writes into each trial directory (the runner's own name). */
+export const PILOT_GATE_TASKS_FILE = GATE_TASKS_FILE;
+/** The gate's post-stop result, codes only, the runner writes when the gate decided (#737). */
+export const PILOT_GATE_RESULT_FILE = GATE_RESULT_FILE;
 /** The captured document the runner writes into each trial directory (`GATE_STATE_FILE`). */
 export const PILOT_DOC_FILE = "doc.csv";
 
@@ -64,14 +82,15 @@ export const PILOT_DOC_FILE = "doc.csv";
 export const PILOT_EVIDENCE = {
   gateTasks: { evidenceId: "gate-tasks", evidenceKind: "gate-registry" },
   doc: { evidenceId: "persisted-doc", evidenceKind: "persisted-document" },
+  gateResult: { evidenceId: "gate-result", evidenceKind: "gate-result" },
 } as const;
 
 export interface PilotProofInput {
   readonly input: ProofRunInput;
   /** Where `verify --evidence-dir` re-checks this bundle's evidence: the trial directory. */
   readonly evidenceDir: string;
-  /** Always false today: the runner does not persist the gate's reason codes (see header). */
-  readonly verdictCarried: false;
+  /** Whether the bundle carries a verdict record from a bound `gate-result.json` (see header). */
+  readonly verdictCarried: boolean;
 }
 
 const fail = (code: string, message: string): never => {
@@ -229,6 +248,13 @@ export function pilotProofInput(runDir: string, trialKey: string): PilotProofInp
   refuseSymlink(trialDir, "PROOF_PILOT_EVIDENCE", "the trial directory");
   const steps: ProofStep[] = [];
   const gateTasks = regularFile(join(trialDir, PILOT_GATE_TASKS_FILE), PILOT_GATE_TASKS_FILE);
+  // #737 item 2: a row that binds the registry must find exactly those bytes on disk.
+  if (row.gateTasksSha256 !== undefined) {
+    if (gateTasks === null)
+      fail("PROOF_PILOT_EVIDENCE", "the arm row bound a gate registry that is not on disk");
+    else if (sha256Hex(gateTasks) !== row.gateTasksSha256)
+      fail("PROOF_PILOT_EVIDENCE", "the gate registry on disk is not the one the arm row bound");
+  }
   if (gateTasks !== null)
     steps.push({
       kind: "evidence",
@@ -256,6 +282,8 @@ export function pilotProofInput(runDir: string, trialKey: string): PilotProofInp
     });
   }
   if (steps.length === 0) fail("PROOF_PILOT_EVIDENCE", "the trial directory holds no evidence");
+  const verdictSteps = gateResultSteps(trialDir, row, record, doc !== null);
+  steps.push(...verdictSteps);
 
   const simulated =
     // Any entry counts as the marker, even a dangling symlink (fail toward "never evidence").
@@ -271,6 +299,63 @@ export function pilotProofInput(runDir: string, trialKey: string): PilotProofInp
       ...(ledger === undefined ? {} : { ledger }),
     },
     evidenceDir: trialDir,
-    verdictCarried: false,
+    verdictCarried: verdictSteps.length > 0,
   };
+}
+
+/**
+ * The `gate-result` evidence record and the verdict record of a trial whose arm row binds a
+ * persisted gate result (#737 item 1), or none when it binds none (see the header for every
+ * check). `docRecorded` says whether `persisted-doc` is already an evidence record.
+ */
+function gateResultSteps(
+  trialDir: string,
+  row: NonNullable<NonNullable<AttemptRecord["end"]>["armRow"]>,
+  record: AttemptRecord,
+  docRecorded: boolean,
+): ProofStep[] {
+  const bytes = regularFile(join(trialDir, PILOT_GATE_RESULT_FILE), PILOT_GATE_RESULT_FILE);
+  if (row.gateResultSha256 === undefined) {
+    // An unbound result could say anything: it never becomes a verdict record.
+    if (bytes !== null)
+      fail("PROOF_PILOT_EVIDENCE", "a gate result is on disk but the arm row bound none");
+    return [];
+  }
+  if (bytes === null)
+    return fail("PROOF_PILOT_EVIDENCE", "the arm row bound a gate result that is not on disk");
+  if (sha256Hex(bytes) !== row.gateResultSha256)
+    fail("PROOF_PILOT_EVIDENCE", "the gate result on disk is not the one the arm row bound");
+  const result: GateResultRecord | undefined = parseGateResultRecord(
+    new TextDecoder("utf-8", { fatal: false }).decode(bytes),
+  );
+  if (result === undefined)
+    return fail("PROOF_PILOT_VERDICT", "the gate result is not the closed codes-only shape");
+  if (result.taskId !== record.start.taskId || result.runId !== record.start.runId)
+    fail("PROOF_PILOT_VERDICT", "the gate result is for another task or run");
+  if (row.gate === null || !row.gate.called || row.gate.verdict !== result.verdict)
+    fail("PROOF_PILOT_VERDICT", "the gate result disagrees with the arm row's gate verdict");
+  const persisted = result.evidenceRefs.filter((r) => r.kind === "persisted-state");
+  if (persisted.some((r) => r.sha256 !== row.persistedSha256))
+    fail("PROOF_PILOT_VERDICT", "the gate result's document is not the one the arm row recorded");
+  const evidence: string[] = [PILOT_EVIDENCE.gateResult.evidenceId];
+  if (docRecorded && persisted.length > 0) evidence.push(PILOT_EVIDENCE.doc.evidenceId);
+  return [
+    {
+      kind: "evidence",
+      ...PILOT_EVIDENCE.gateResult,
+      mediaType: "application/json",
+      path: PILOT_GATE_RESULT_FILE,
+      content: bytes,
+    },
+    {
+      kind: "verdict",
+      taskId: result.taskId,
+      runId: result.runId,
+      verdict: result.verdict,
+      accepted: result.accepted,
+      reasonCodes: [...result.reasonCodes],
+      evidence,
+      ...(result.oracle === undefined ? {} : { oracle: { ...result.oracle } }),
+    },
+  ];
 }

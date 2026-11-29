@@ -142,26 +142,35 @@ allowlist, the identity guard and the self-verify all still apply.
 |---|---|
 | `pilot-progress.jsonl` (read by the runner's own `loadLedger`) | `run.runId` and `run.taskId` from the trial's start line, `run.arm` from its end line's arm row, `run.simulated` from the header |
 | `SIMULATED` marker (any entry, even a dangling symlink) | `run.simulated: true`, whatever the header says (fail toward "never evidence") |
-| `trials/<KEY>/gate-tasks.json` | evidence `gate-tasks` (kind `gate-registry`, `application/json`) |
+| `trials/<KEY>/gate-tasks.json` | evidence `gate-tasks` (kind `gate-registry`, `application/json`); it must hash to the arm row's `gateTasksSha256` when the row records one (#737 item 2) |
 | `trials/<KEY>/doc.csv` | evidence `persisted-doc` (kind `persisted-document`, `text/csv`); it must hash to the arm row's `persistedSha256`, and must be absent when that is null |
+| `trials/<KEY>/gate-result.json` (#737 item 1), exactly when the arm row records `gateResultSha256` | evidence `gate-result` (kind `gate-result`, `application/json`), then a **verdict record** from its codes (below) |
 | `attempts.jsonl` (#518), when present | the ledger, with its head taken from the **external** anchor (`anchorPathFor`, outside `RUN_DIR`) and checked by #518's own `verifyAnchor` |
 
 Evidence paths are relative to the trial directory, so
 `verify bundle.json --evidence-dir RUN_DIR/trials/KEY` re-checks the files. The R1 pilot alone
 writes no #518 ledger (only the A/B arm directories do), so its bundles carry no ledger anchor.
 
-**No verdict record (stated gap).** The runner records the gate's verdict on the arm row, but
-not the reason codes, evidence refs or oracle of its post-stop check. A verdict record needs the
-codes (`verified` requires `ORACLE_PASS`), and codes are never inferred. So a bundle from a
-pilot directory has no verdict record (`verdictCarried: false`) until the runner persists the
-gate result per trial. That change is in `src/pilot/runner.ts`, the critical path, and is left
-to its owner (#674).
+**The verdict record (#737 item 1).** A verdict record needs the gate's reason codes
+(`verified` requires `ORACLE_PASS`), and codes are never inferred. The runner now persists the
+harness's post-stop gate result for every trial the gate decided, codes only
+(`src/pilot/gate-result.ts`, schema `myco.pilot.gate-result/1`): verdict, `accepted`, reason
+codes, each evidence ref's kind, digest and size, and the oracle's family, version and spec
+digest. It never holds the gate's free-text reasons, corrections, ref paths or the agent's
+claim. The runner writes it after the agent has stopped, removes whatever the agent left at
+that name first (a file or a symlink is never written through), creates it exclusively, and
+records its digest on the arm row (`gateResultSha256`) in the same `end` line. `export-pilot`
+carries a verdict record only from that bound file: the file must hash to the digest, parse as
+the closed shape, name this trial's task and run, agree with the arm row's gate verdict, and any
+persisted-state ref in it must be the arm row's `persistedSha256`. The record cites `gate-result`
+and, when the gate's persisted-state ref is the captured document, `persisted-doc`. A row with
+no `gateResultSha256` (the gate did not decide, or a row written before #737) carries no verdict
+record (`verdictCarried: false`). A `gate-result.json` that the row does not bind is refused.
 
-**`gate-tasks.json` is bound to nothing the runner recorded (stated gap).** `doc.csv` must match
-the arm row's `persistedSha256`, but the runner records no digest of the gate registry, so the
-`gate-tasks` evidence attests whatever bytes are on disk at export time: a registry replaced
-after the run exports without refusal. Binding it needs the runner to record its digest on the
-arm row (a `src/pilot/runner.ts` change, left to its owner).
+**`gate-tasks.json` is bound by the arm row (#737 item 2).** The runner writes and digests the
+same bytes (`gateTasksBytes`) and records `gateTasksSha256` on every arm row it writes, so a
+registry replaced after the run is refused. Rows written before #737 record no digest. For
+those, the `gate-tasks` evidence still attests whatever bytes are on disk at export time.
 
 `export-pilot` refuses, with a code and a structural message (never a path, a key or a value):
 
@@ -173,7 +182,8 @@ arm row (a `src/pilot/runner.ts` change, left to its owner).
 | `PROOF_PILOT_OPEN` | the trial has no end, or its end has no arm row (a crash closure) |
 | `PROOF_PILOT_MISMATCH` | the arm row names another trial or task |
 | `PROOF_PILOT_PLUMBING` | the run is a Windows-path plumbing check (#756): its header or arm row carries `plumbing`; a plumbing check is never evidence, so it never becomes a bundle |
-| `PROOF_PILOT_EVIDENCE` | `doc.csv` differs from the arm row's digest, is missing when recorded, or is present when none was recorded; an evidence file is not a regular file (a symlink, even a dangling one); `trials/` or `trials/KEY/` is a symlink; no evidence at all |
+| `PROOF_PILOT_EVIDENCE` | `doc.csv` differs from the arm row's digest, is missing when recorded, or is present when none was recorded; `gate-tasks.json` or `gate-result.json` differs from the digest the arm row bound or is missing when bound; a `gate-result.json` the arm row does not bind; an evidence file is not a regular file (a symlink, even a dangling one); `trials/` or `trials/KEY/` is a symlink; no evidence at all |
+| `PROOF_PILOT_VERDICT` | the bound `gate-result.json` is not the closed codes-only shape, names another task or run, disagrees with the arm row's gate verdict (or the row says the gate was not called), or its persisted-state ref is not the arm row's `persistedSha256` |
 | `PROOF_LEDGER_CHAIN` / `PROOF_LEDGER_ANCHOR` | #518's ledger is not a regular file (a symlink, even a dangling one, is not read as "no ledger"), fails its own check, has no external anchor or disagrees with it (a consistent rewrite that was not re-anchored); a trial whose fault class #518 cannot name has no end there, so its export is refused |
 
 Every bundle built from a pilot directory so far comes from a SIMULATED dry run (the tests).
@@ -433,10 +443,9 @@ passes the result of verifying the same bytes.
   handoff log (N, #528's `handoffs` field) and policy decisions (O), the bundle references them
   through the episode instead of restating them.
 - **Live runner wiring.** `export-pilot` (#674) reads `RUN.json`'s content from an R1 run
-  directory after the run, so the runner needs no Q-specific writer. What is still missing is
-  the gate result of each trial's post-stop check (reason codes, evidence refs, oracle), which
-  the runner does not persist; until it does, pilot bundles carry no verdict record (#674's
-  follow-up, for the critical path's owner).
+  directory after the run. The runner persists each decided trial's post-stop gate result,
+  codes only (`gate-result.json`), and binds it and `gate-tasks.json` by digest on the arm row
+  (#737 items 1-2), so pilot bundles from runs written after #737 carry a verdict record.
 
 ## Proposed pre-registered measurement bar (for `docs/product/capability-spec.md`)
 
