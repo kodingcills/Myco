@@ -12,7 +12,7 @@ import { type ChildProcess, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   AB_DRY_RUN_PLANNER,
   type AbChunk,
@@ -86,8 +86,11 @@ function fakeAuth(mode: AuthMode = { code: 0 }) {
   return { spawn, calls, kills };
 }
 
-/** A fake VM: the reset is cold; `failDeploy` makes the deploy reject (a transport-error). */
-function fakeVm(o: { failDeploy?: boolean } = {}) {
+/**
+ * A fake VM: the reset is cold; `failDeploy` makes the deploy reject (a transport-error);
+ * `onDeploy` runs first in every deploy (#825: it moves fake timers past the trial deadline).
+ */
+function fakeVm(o: { failDeploy?: boolean; onDeploy?: () => void } = {}) {
   const events: string[] = [];
   let built = 0;
   const backend: VmBackend = {
@@ -97,6 +100,7 @@ function fakeVm(o: { failDeploy?: boolean } = {}) {
     },
     async deploy() {
       events.push("deploy");
+      o.onDeploy?.();
       if (o.failDeploy) throw new Error("deploy failed");
     },
     async open() {
@@ -689,8 +693,10 @@ describe("stop rules", () => {
     expect(r.transportStop).toBe("ab-s0-on-k-a1");
     expect(r.result).toBeNull();
     expect(existsSync(join(stageRoot(out, 0), PAUSE_FILE))).toBe(false);
+    // #825 S1: the A/B root's PAUSE file holds the run instead.
+    expect(readFileSync(join(out, PAUSE_FILE), "utf8")).toMatch(/could NOT be written \(ENOENT\)/);
     const stopLine =
-      /^STOP transport-error: ab-s0-on-k-a1; could NOT write .*PAUSE \(ENOENT\); exit 5$/;
+      /^STOP transport-error: ab-s0-on-k-a1; could NOT write .*stage0\/PAUSE \(ENOENT\); wrote .*\/PAUSE; exit 5$/;
     expect(lines.at(-1)).toMatch(stopLine);
     const hb = heartbeat(out);
     expect(hb.exitCode).toBe(EXIT.subscriptionStop);
@@ -832,6 +838,263 @@ describe("stop rules", () => {
       expect(r.exitCode).toBe(exit);
       expect(r.transportStop).toBeNull();
     });
+});
+
+/**
+ * #825 (#788 round-3 D4): a PAUSE write that fails must never let a further attempt start, even
+ * when the transport-error lands after the trial deadline (the runner then recasts the write error
+ * as a `timeout` harness fault and would otherwise go on). The real `runStage0`, `runAbStage` and
+ * runner; every attempt goes through the wrapper `runStage0` built, to the live VM driver the
+ * launch built, whose fake deploy fails (a transport-error). Fake `setTimeout` only: the deploy
+ * moves it past the runner's own trial deadline timer when `afterDeadline` is set.
+ */
+describe("#825: a failed PAUSE write never lets a further attempt start", () => {
+  const TRIAL_TIMEOUT_MS = ON.pacing.trialTimeoutS * 1000;
+  const eacces = (path: string) =>
+    Object.assign(new Error(`EACCES: permission denied, open '${path}'`), { code: "EACCES" });
+
+  /** One `runStage0` invocation; `fail` picks the PAUSE paths whose write fails with EACCES. */
+  async function pauseFailRun(o: { afterDeadline: boolean; fail: "all" | "stage" | "none" }) {
+    const out = join(tmp(), "ab");
+    const stagePause = join(stageRoot(out, 0), PAUSE_FILE);
+    const rootPause = join(out, PAUSE_FILE);
+    const vm = fakeVm({
+      failDeploy: true,
+      onDeploy: () => {
+        if (o.afterDeadline) vi.advanceTimersByTime(TRIAL_TIMEOUT_MS + 1);
+      },
+    });
+    const { deps, lines } = makeDeps(vm, fakeAuth());
+    const writes: string[] = [];
+    const writePause = (path: string, body: string) => {
+      writes.push(path);
+      if (o.fail === "all" || (o.fail === "stage" && path === stagePause)) throw eacces(path);
+      writeFileSync(path, body, { flag: "wx" });
+    };
+    const transports: string[] = [];
+    const { seams: s } = seams(async (so) =>
+      runAbStage({
+        ...so,
+        // Every attempt goes through the wrapper (so.driver), never around it.
+        driver: {
+          simulated: true,
+          transport: (ctx) => {
+            transports.push(ctx.trialKey);
+            return so.driver.transport(ctx);
+          },
+        },
+        plannerModelId: AB_DRY_RUN_PLANNER,
+        maxChunks: 1,
+        load1m: () => 0.25,
+      }),
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let r: Awaited<ReturnType<typeof runStage0>>;
+    try {
+      r = await runStage0(opts(out, { startNew: true }), deps, { ...s, writePause });
+    } finally {
+      vi.useRealTimers();
+    }
+    const schedule = JSON.parse(
+      readFileSync(join(stageRoot(out, 0), "schedule.json"), "utf8"),
+    ) as AbChunk[];
+    const arms = (schedule[0] as AbChunk).armOrder;
+    /** Every attempt line of every arm's ledger, in order: [event, trialKey, outcome/class]. */
+    const ledger = arms.flatMap((arm) => {
+      const p = join(stageRoot(out, 0), arm, PROGRESS_FILE);
+      if (!existsSync(p)) return [];
+      return readFileSync(p, "utf8")
+        .split("\n")
+        .filter((l) => l.trim() !== "")
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+        .filter((l) => l.event === "start" || l.event === "end")
+        .map((l) =>
+          l.event === "start"
+            ? ["start", l.trialKey]
+            : ["end", l.trialKey, `${String(l.outcome)}/${String(l.harnessClass)}`],
+        );
+    });
+    return { r, out, vm, lines, writes, transports, ledger, stagePause, rootPause };
+  }
+
+  it("after the deadline, EACCES on PAUSE: one attempt touches the VM, exit 5, `could NOT write`, nothing further starts", async () => {
+    const run = await pauseFailRun({ afterDeadline: true, fail: "all" });
+    const { r, vm, lines, writes, transports, ledger, stagePause, rootPause } = run;
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    expect(r.result).toBeNull();
+    expect(r.transportStop).toMatch(/^ab-s0-(on|off)-.*-a1$/);
+    const key = r.transportStop as string;
+    // Exactly one attempt reached the VM. The runner asked the wrapper once more (a2, the same
+    // trial re-run in place), and that `transport()` threw the latched write error: fatal, so
+    // the inner driver never saw it and no agent, VM step or further attempt followed.
+    expect(vm.built).toBe(1);
+    expect(vm.events).toEqual(["reset", "deploy"]);
+    expect(transports).toEqual([key, key.replace(/-a1$/, "-a2")]);
+    // The runner recorded the write error as a `timeout` harness fault (never an outcome); a2's
+    // start line is left open, so a resume closes it as a crash. Nothing after it.
+    expect(ledger).toEqual([
+      ["start", key],
+      ["end", key, "harness-fault/timeout"],
+      ["start", key.replace(/-a1$/, "-a2")],
+    ]);
+    // Both holds were tried and neither could be written.
+    expect(writes).toEqual([stagePause, rootPause]);
+    expect(existsSync(stagePause)).toBe(false);
+    expect(existsSync(rootPause)).toBe(false);
+    const stopLine = new RegExp(
+      `^STOP transport-error: ${key}; could NOT write .*stage0/PAUSE \\(EACCES\\); exit 5$`,
+    );
+    expect(lines.at(-1)).toMatch(stopLine);
+    expect(heartbeat(run.out)).toMatchObject({
+      exitCode: EXIT.subscriptionStop,
+      runnerExitCode: null,
+      transportStop: key,
+    });
+    expect(heartbeat(run.out).lastLog).toMatch(stopLine);
+  }, 120_000);
+
+  it("before the deadline, EACCES on PAUSE: the write error stops the runner at once, exit 5", async () => {
+    const run = await pauseFailRun({ afterDeadline: false, fail: "all" });
+    const { r, vm, lines, transports, ledger, stagePause, rootPause } = run;
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    const key = r.transportStop as string;
+    expect(key).toMatch(/^ab-s0-(on|off)-.*-a1$/);
+    expect(vm.events).toEqual(["reset", "deploy"]);
+    expect(transports).toEqual([key]);
+    expect(ledger).toEqual([["start", key]]);
+    expect(existsSync(stagePause)).toBe(false);
+    expect(existsSync(rootPause)).toBe(false);
+    expect(lines.at(-1)).toMatch(
+      new RegExp(
+        `^STOP transport-error: ${key}; could NOT write .*stage0/PAUSE \\(EACCES\\); exit 5$`,
+      ),
+    );
+    expect(heartbeat(run.out)).toMatchObject({ exitCode: 5, runnerExitCode: null });
+  }, 120_000);
+
+  it("control, after the deadline with a writable PAUSE: one attempt, a transport-error fault, PAUSE written, exit 5", async () => {
+    const run = await pauseFailRun({ afterDeadline: true, fail: "none" });
+    const { r, vm, lines, writes, transports, ledger, stagePause, rootPause } = run;
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    expect(r.result?.status).toBe("paused");
+    const key = r.transportStop as string;
+    expect(vm.events).toEqual(["reset", "deploy"]);
+    expect(transports).toEqual([key]);
+    expect(ledger).toEqual([
+      ["start", key],
+      ["end", key, "harness-fault/transport-error"],
+    ]);
+    expect(writes).toEqual([stagePause]);
+    expect(existsSync(stagePause)).toBe(true);
+    expect(existsSync(rootPause)).toBe(false);
+    expect(lines.at(-1)).toMatch(
+      new RegExp(`^STOP transport-error: ${key}; wrote .*stage0/PAUSE; exit 5$`),
+    );
+    expect(heartbeat(run.out)).toMatchObject({ exitCode: 5, runnerExitCode: EXIT.paused });
+  }, 120_000);
+
+  it("S1, after the deadline with only the stage PAUSE unwritable: the A/B root's PAUSE holds this run and the next", async () => {
+    const run = await pauseFailRun({ afterDeadline: true, fail: "stage" });
+    const { r, vm, lines, writes, transports, ledger, stagePause, rootPause } = run;
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    // The runner returned: it found the root PAUSE before a2 and started nothing more.
+    expect(r.result?.status).toBe("paused");
+    const key = r.transportStop as string;
+    expect(vm.events).toEqual(["reset", "deploy"]);
+    expect(transports).toEqual([key]);
+    expect(ledger).toEqual([
+      ["start", key],
+      ["end", key, "harness-fault/timeout"],
+    ]);
+    expect(writes).toEqual([stagePause, rootPause]);
+    expect(existsSync(stagePause)).toBe(false);
+    expect(readFileSync(rootPause, "utf8")).toMatch(/could NOT be written \(EACCES\)/);
+    const stopLine = new RegExp(
+      `^STOP transport-error: ${key}; could NOT write .*stage0/PAUSE \\(EACCES\\); wrote .*ab/PAUSE; exit 5$`,
+    );
+    expect(lines.at(-1)).toMatch(stopLine);
+    expect(heartbeat(run.out)).toMatchObject({ exitCode: 5, runnerExitCode: EXIT.paused });
+
+    // The next invocation is refused by the root PAUSE before anything outside is touched.
+    const vm2 = fakeVm();
+    const auth2 = fakeAuth();
+    const again = makeDeps(vm2, auth2);
+    const { seams: s2, ran } = seams();
+    const r2 = await runStage0(opts(run.out), again.deps, s2);
+    expect(r2.exitCode).toBe(EXIT.refused);
+    expect(r2.refusals.join("\n")).toMatch(/^STAGE0_PAUSED: .*ab\/PAUSE is present/m);
+    expectUntouched(vm2, auth2, again.ci, ran);
+  }, 120_000);
+
+  it("the latch alone: after a failed write, every later transport() throws that error and never reaches the inner driver", async () => {
+    let built = 0;
+    const inner: PilotDriver = {
+      simulated: true,
+      transport: () => {
+        built++;
+        return {
+          runAgent: async () => {
+            throw new HarnessFault("transport-error", "deploy failed");
+          },
+          captureAfterStop: async () => ({}),
+          report: () => ({ claim: "no-claim", usage: null }),
+        };
+      },
+    };
+    const err = eacces("PAUSE");
+    const stops: [string, string | null, string | null][] = [];
+    const wrapped = pauseOnTransportError(inner, "PAUSE", (k, e, h) => stops.push([k, e, h]), {
+      writePause: () => {
+        throw err;
+      },
+    });
+    const ctx = (k: string) => ({
+      task: PUBLISHED[0] as never,
+      runId: k,
+      trialKey: k,
+      trialDir: tmp(),
+      signal: new AbortController().signal,
+    });
+    await expect(wrapped.transport(ctx("k-a1")).runAgent({} as never, null)).rejects.toBe(err);
+    expect(built).toBe(1);
+    for (const k of ["k-a2", "k-a3", "other-a1"])
+      expect(() => wrapped.transport(ctx(k))).toThrow(err);
+    expect(built).toBe(1);
+    expect(stops).toEqual([["k-a1", "EACCES", null]]);
+  });
+
+  it("no latch without a failed write: a written (or existing) PAUSE leaves transport() working", async () => {
+    let built = 0;
+    const inner: PilotDriver = {
+      simulated: true,
+      transport: () => {
+        built++;
+        return {
+          runAgent: async () => {
+            throw new HarnessFault("transport-error", "deploy failed");
+          },
+          captureAfterStop: async () => ({}),
+          report: () => ({ claim: "no-claim", usage: null }),
+        };
+      },
+    };
+    const pause = join(tmp(), PAUSE_FILE);
+    const wrapped = pauseOnTransportError(inner, pause, () => {});
+    const ctx = {
+      task: PUBLISHED[0] as never,
+      runId: "k",
+      trialKey: "k",
+      trialDir: tmp(),
+      signal: new AbortController().signal,
+    };
+    await expect(wrapped.transport(ctx).runAgent({} as never, null)).rejects.toBeInstanceOf(
+      HarnessFault,
+    );
+    await expect(wrapped.transport(ctx).runAgent({} as never, null)).rejects.toBeInstanceOf(
+      HarnessFault,
+    );
+    expect(built).toBe(2);
+  });
 });
 
 describe("pauseOnTransportError on a simulated stage: the fault is never an outcome, nothing re-runs", () => {

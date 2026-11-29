@@ -447,7 +447,10 @@ export async function runStage0(
                 stop.heldBy = heldBy;
               }
             },
-            { holdPath, ...(seams.writePause === undefined ? {} : { writePause: seams.writePause }) },
+            {
+              holdPath,
+              ...(seams.writePause === undefined ? {} : { writePause: seams.writePause }),
+            },
           ),
         }),
     },
