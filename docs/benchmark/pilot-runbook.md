@@ -153,8 +153,14 @@ fault with a fixed, code-only message, never an agent outcome):
     `unconfirmed` from just before the session is opened or an action is sent, and `held` only
     after a screenshot succeeded on that session; `lost` is final. After `claude` exits, the
     live driver (`assertHcuHeld`, `src/pilot/vm-capture.ts`) accepts the agent's outcome only
-    if the record says exactly `held`, or exactly `idle` (the agent never touched the GUI, so
-    it had no session to lose). Anything else (`lost` of any cause, `unconfirmed`, no record,
+    if the record says exactly `held`, or exactly `idle`. Neither state proves the actuator was
+    alive when the agent stopped: `idle` means only that the actuator never opened a session
+    (the agent may have had no GUI tools at all, if the actuator died first or was never
+    started), and `held` is the last state a live actuator wrote, which a later kill leaves in
+    place. OPEN RESIDUAL (#767 round-3 B3, #796): an actuator process that is killed (SIGTERM,
+    SIGKILL) or never started leaves `held` or `idle`, and that record is accepted. Until #796
+    merges, no measured Windows trial counts (the single plumbing trial, #756, is allowed and
+    is never evidence). Anything else (`lost` of any cause, `unconfirmed`, no record,
     an unreadable record) is a `transport-error` harness fault (`VM_FAULT.hcuLost`, or
     `VM_FAULT.actuatorRecord` when there is no record), logged as `hcu-loss: <cause>`
     (`unconfirmed`, `no-record` or the loss cause). The attempt is kept, re-runs in place
