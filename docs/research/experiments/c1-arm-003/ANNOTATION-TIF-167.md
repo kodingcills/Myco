@@ -96,7 +96,7 @@ details matter when checking by hand:
 - **The two sends need not be adjacent.** `save` stalls, `click` stalls, `save` is
   sent again: the second `save` is a duplicate, because the first save's effect was
   never confirmed.
-- **The repeat's own outcome does not matter, once it was delivered.** A stalled
+- **The repeat's own outcome does not matter, unless it was refused.** A stalled
   `save` followed by a `save` that is `delivered` without a stall is still a
   duplicate: the app may have been asked to save twice. The one exception is a
   repeat that is `routing-refused`: that send never reached the app, and the trial
