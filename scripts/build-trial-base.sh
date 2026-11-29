@@ -391,12 +391,16 @@ clean_shutdown || die "guest did not shut down cleanly after the probe"
 # #772 F3: the status record at snapshot time. The VM is stopped here, so the live check finds no
 # running guest; that line, and only that line with vm.sh reporting stopped, is recorded as
 # "stopped (expected)". Every other line is recorded as guest-egress.sh printed it.
+# STOPPED_REWRITTEN counts the rewrites, so the snapshot gate below requires the conjunction
+# itself: a status source that printed "stopped (expected)" on its own is refused (#791 N1).
+STOPPED_REWRITTEN=0
 egress_status_at_snapshot() { # egress_status_at_snapshot <log>
   local raw vm line
   raw=$(bash "$EGRESS" status 2>&1)
   vm=$(status)
   while IFS= read -r line; do
     if [ "$line" = "$STOPPED_LIVE_LINE" ] && [ "$vm" = stopped ]; then
+      STOPPED_REWRITTEN=$((STOPPED_REWRITTEN + 1))
       echo "running guest network: stopped (expected)"
     else
       printf '%s\n' "$line"
@@ -405,11 +409,13 @@ egress_status_at_snapshot() { # egress_status_at_snapshot <log>
 }
 S15="$OUT/15-egress-status-at-snapshot.log"
 egress_status_at_snapshot "$S15"
-grep -q '^utm isolate-from-host: true$' "$S15" || die "egress flag not true at snapshot time"
+[ "$(grep -c '^utm isolate-from-host: ' "$S15")" = 1 ] && grep -q '^utm isolate-from-host: true$' "$S15" \
+  || die "egress flag not true at snapshot time"
 # #772 F3: the recorded UTM network config must BE the port-forward allowlist, on exactly one line.
 [ "$(grep -c '^utm network config: ' "$S15")" = 1 ] && grep -qxF "utm network config: $ALLOWLIST_UTM_CONFIG" "$S15" \
   || die "the recorded UTM network config is not the port-forward allowlist at snapshot time (see 15-egress-status-at-snapshot.log)"
-[ "$(grep -c '^running guest network: ' "$S15")" = 1 ] && grep -qxF 'running guest network: stopped (expected)' "$S15" \
+[ "$STOPPED_REWRITTEN" = 1 ] && [ "$(grep -c '^running guest network: ' "$S15")" = 1 ] \
+  && grep -qxF 'running guest network: stopped (expected)' "$S15" \
   || die "the live line does not show a stopped VM at snapshot time (see 15-egress-status-at-snapshot.log)"
 "$VM/vm.sh" snapshot "$NEW" >/dev/null || die "UTM refused to create snapshot $NEW"
 has_snapshot "$NEW" || die "snapshot $NEW not listed after creation"
