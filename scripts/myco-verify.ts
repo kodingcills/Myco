@@ -4,11 +4,10 @@
  *
  *   pnpm myco-verify <runId> --task <taskId> --mock-evidence <evidenceRoot> --decision-log <file>
  *
- * See docs/gate/verify-run.md. All logic lives in src/verify-run/cli.ts.
+ * See docs/gate/verify-run.md. All logic lives in src/verify-run/cli.ts. `verifyProcess` never
+ * rejects: it catches any failure, and listens for `error` on stdout and stderr, so a failure
+ * exits 2 with fixed text and never with Node's crash dump (which names host paths).
  */
-import { verifyMain } from "../src/verify-run/cli.ts";
+import { verifyProcess } from "../src/verify-run/cli.ts";
 
-process.exitCode = await verifyMain(process.argv.slice(2), {
-  stdout: process.stdout,
-  stderr: process.stderr,
-});
+await verifyProcess(process.argv.slice(2), process);

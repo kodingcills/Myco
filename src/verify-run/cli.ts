@@ -1,6 +1,7 @@
 /**
  * `myco verify` (spec #589 §3.1, build PR V1, mock-evidence subset; issue #666): an operator
- * CLI, never an agent tool. No MCP server exposes it.
+ * CLI, never an agent tool. Outside `src/verify-run/`, only its entry script imports it, and no
+ * source file names that script (`test/verify-run/surface.test.ts`).
  *
  *   myco verify <runId> --task <taskId> --mock-evidence <evidenceRoot>
  *               [--tasks <file> [--no-builtin]] [--decision-log <file>] [--json]
@@ -10,7 +11,9 @@
  * and task come from the operator and must be safe ids. Reads only; writes no file. Every
  * other flag of §3.1 (the vault and recording sources, transcripts, episodes, ledgers and
  * `--out` bundles) is not in this build: each is a usage error (exit 3), never a fallback.
- * Messages are fixed text: no path, flag value or other input value is ever printed.
+ * A failure (anything that throws, or an error on stdout or stderr) is uncertain, exit 2, with
+ * `FAILED_TEXT`. Messages are fixed text: no path, flag value or other input value, and no
+ * error message or stack, is ever printed.
  */
 import { homedir, tmpdir, userInfo } from "node:os";
 import type { Writable } from "node:stream";
@@ -24,6 +27,8 @@ import { exitCodeFor, type VerifyInput, type VerifyResult, verifyRun } from "./v
 
 export const EXIT_USAGE = 3;
 const EXIT_UNCERTAIN = 2;
+/** The one message for a run that failed: it quotes nothing, so it names no host path. */
+export const FAILED_TEXT = "myco verify: the run could not be verified; uncertain\n";
 
 export const VERIFY_USAGE = `usage:
   myco verify <runId> --task <taskId> --mock-evidence <evidenceRoot>
@@ -69,6 +74,7 @@ function parseArgs(argv: readonly string[]): Parsed | string {
     const arg = argv[i] as string;
     if (NOT_IN_THIS_BUILD.includes(arg)) return `${arg} is not in this build`;
     if (BOOL_FLAGS.includes(arg)) {
+      if (flags.has(arg)) return `${arg} given twice`;
       flags.add(arg);
       continue;
     }
@@ -78,7 +84,9 @@ function parseArgs(argv: readonly string[]): Parsed | string {
     }
     if (!VALUE_FLAGS.includes(arg)) return "an unknown option was given";
     const value = argv[i + 1];
-    if (value === undefined || value.startsWith("--")) return `${arg} needs a value`;
+    // An empty value is no value: `--mock-evidence ""` would otherwise read the working directory.
+    if (value === undefined || value === "" || value.startsWith("--"))
+      return `${arg} needs a value`;
     if (values.has(arg)) return `${arg} given twice`;
     values.set(arg, value);
     i += 1;
@@ -155,23 +163,28 @@ export function printResult(
   return exitCodeFor(result);
 }
 
+/**
+ * One invocation, resolved to its exit code; it never rejects. Everything runs inside the
+ * `try`, the backstop context and the print included: a throw anywhere (a deleted working
+ * directory under `hostRedaction`, a stdout write, a reader fault) is uncertain, exit 2, with
+ * `FAILED_TEXT`, never 0, 1 or 3, and the error itself is never printed (it names host paths).
+ */
 export async function verifyMain(
   argv: readonly string[],
   io: { readonly stdout: Writable; readonly stderr: Writable },
   run: (input: VerifyInput) => Promise<VerifyResult> = verifyRun,
 ): Promise<number> {
-  if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
-    io.stdout.write(VERIFY_USAGE);
-    return 0;
-  }
-  const parsed = argv.length === 0 ? "give exactly one <runId>" : parseArgs(argv);
-  if (typeof parsed === "string") {
-    io.stderr.write(`myco verify: ${parsed}\n${VERIFY_USAGE}`);
-    return EXIT_USAGE;
-  }
-  let result: VerifyResult;
   try {
-    result = await run({
+    if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
+      io.stdout.write(VERIFY_USAGE);
+      return 0;
+    }
+    const parsed = argv.length === 0 ? "give exactly one <runId>" : parseArgs(argv);
+    if (typeof parsed === "string") {
+      io.stderr.write(`myco verify: ${parsed}\n${VERIFY_USAGE}`);
+      return EXIT_USAGE;
+    }
+    const result = await run({
       runId: parsed.runId,
       taskId: parsed.taskId,
       tasks: parsed.tasks,
@@ -179,11 +192,55 @@ export async function verifyMain(
       ...(parsed.decisionLog === undefined ? {} : { decisionLog: parsed.decisionLog }),
       guard: guardWithHost(),
     });
+    return printResult(result, parsed.json, io, hostRedaction());
   } catch {
-    // The assignment was checked above, so verifyRun does not throw here; if anything ever
-    // does, the run is uncertain, never 0, 1 or 3.
-    io.stderr.write("myco verify: the run could not be verified; uncertain\n");
+    try {
+      io.stderr.write(FAILED_TEXT);
+    } catch {
+      // stderr is gone too: the exit code still says uncertain.
+    }
     return EXIT_UNCERTAIN;
   }
-  return printResult(result, parsed.json, io, hostRedaction());
+}
+
+/** What the entry script hands over of its process: the two streams and the exit code. */
+export interface VerifyProcess {
+  readonly stdout: Writable;
+  readonly stderr: Writable;
+  exitCode: number | string | null | undefined;
+}
+
+/**
+ * The entry script's whole run (`scripts/myco-verify.ts`): sets `proc.exitCode` and never
+ * rejects. A rejected `main`, or an `error` event on stdout (a full disk, `/dev/full`, a reader
+ * that closed its end: EPIPE) or on stderr, makes the run uncertain, exit 2, never 0, 1 or 3,
+ * and never Node's crash dump, which names host paths. A stdout error prints `FAILED_TEXT` once
+ * on stderr; a stderr error prints nothing. An error that arrives after the verdict was written
+ * still sets exit 2: the verdict was not delivered.
+ */
+export async function verifyProcess(
+  argv: readonly string[],
+  proc: VerifyProcess,
+  main: typeof verifyMain = verifyMain,
+): Promise<void> {
+  let failed = false;
+  const fail = (say: boolean) => {
+    proc.exitCode = EXIT_UNCERTAIN;
+    if (failed) return;
+    failed = true;
+    if (!say) return;
+    try {
+      proc.stderr.write(FAILED_TEXT);
+    } catch {
+      // stderr is gone too: the exit code still says uncertain.
+    }
+  };
+  proc.stdout.on("error", () => fail(true));
+  proc.stderr.on("error", () => fail(false));
+  try {
+    const code = await main(argv, { stdout: proc.stdout, stderr: proc.stderr });
+    if (!failed) proc.exitCode = code;
+  } catch {
+    fail(true);
+  }
 }

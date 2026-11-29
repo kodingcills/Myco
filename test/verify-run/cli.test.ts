@@ -9,21 +9,33 @@
  * `myco.verify/1` object. Not in this subset: the `--vault` and `--recording` forms parsing
  * (both are refused here as not in this build).
  */
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
+import { spawn, spawnSync } from "node:child_process";
+import {
+  closeSync,
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { Writable } from "node:stream";
+import { describe, expect, it, vi } from "vitest";
 import { isSafeId } from "../../src/gate/api.ts";
 import { buildRegistry } from "../../src/gate/gate.ts";
 import { loadTasksFile } from "../../src/gate/tasks.ts";
 import { EMPTY_REDACTION } from "../../src/proof/backstop.ts";
 import { SHAPES_ONLY } from "../../src/proof/identity.ts";
 import {
+  FAILED_TEXT,
   hostRedaction,
   NOT_IN_THIS_BUILD,
   printResult,
+  type VerifyProcess,
   verifyMain,
+  verifyProcess,
 } from "../../src/verify-run/cli.ts";
 import { verifyRun } from "../../src/verify-run/verify.ts";
 import { S01_ITEMS, S02_PERSISTED, tempRoot, todoStore, writeState } from "../gate/helpers.ts";
@@ -223,7 +235,11 @@ describe("usage errors: exit 3, nothing on stdout, no input value echoed", () =>
     ["--episode (not in this build)", [...base, "--episode", join(dir, MARKER)]],
     ["--ledger (not in this build)", [...base, "--ledger", join(dir, MARKER)]],
     ["a value flag given twice", [...base, "--task", "df-s02"]],
+    ["--json given twice", [...base, "--json", "--json"]],
+    ["--no-builtin given twice", [...base, "--no-builtin", "--no-builtin"]],
     ["a value flag with no value", [...base, "--decision-log"]],
+    ["an empty --mock-evidence", ["run-false", "--task", "df-s02", "--mock-evidence", ""]],
+    ["an empty --decision-log", [...base, "--decision-log", ""]],
     [
       "a value flag followed by a flag",
       ["run-false", "--task", "df-s02", "--mock-evidence", "--json"],
@@ -252,12 +268,43 @@ describe("usage errors: exit 3, nothing on stdout, no input value echoed", () =>
     expect(readFileSync(existing, "utf8")).toBe("keep me");
   });
 
-  it("names every other §3.1 flag as not in this build", async () => {
-    for (const flag of NOT_IN_THIS_BUILD) {
+  it("names each of the nine other §3.1 flags as not in this build (written out here, not read from the code)", async () => {
+    const nine = [
+      "--vault",
+      "--seal-receipt",
+      "--vault-key-file",
+      "--recording",
+      "--transcript",
+      "--client",
+      "--episode",
+      "--ledger",
+      "--out",
+    ];
+    expect([...NOT_IN_THIS_BUILD]).toEqual(nine);
+    for (const flag of nine) {
       const r = await run([...base, flag, join(dir, "x")]);
       expect([r.code, r.err.split("\n")[0]], flag).toEqual([
         3,
         `myco verify: ${flag} is not in this build`,
+      ]);
+    }
+  });
+
+  it("an empty value is no value, and a boolean flag given twice is refused, as a value flag is", async () => {
+    const tasksArgs = ["--tasks", dupTasks];
+    for (const [argv, message] of [
+      [["run-false", "--task", "df-s02", "--mock-evidence", ""], "--mock-evidence needs a value"],
+      [["run-false", "--task", "", "--mock-evidence", root], "--task needs a value"],
+      [[...base, "--tasks", ""], "--tasks needs a value"],
+      [[...base, "--decision-log", ""], "--decision-log needs a value"],
+      [[...base, "--json", "--json"], "--json given twice"],
+      [[...base, ...tasksArgs, "--no-builtin", "--no-builtin"], "--no-builtin given twice"],
+    ] as const) {
+      const r = await run(argv);
+      expect([r.code, r.out, r.err.split("\n")[0]], message).toEqual([
+        3,
+        "",
+        `myco verify: ${message}`,
       ]);
     }
   });
@@ -313,7 +360,8 @@ describe("the output backstop and fail-closed paths (§3.1)", () => {
       },
     );
     expect([code, c.out()]).toEqual([2, ""]);
-    expect(c.err()).toBe("myco verify: the run could not be verified; uncertain\n");
+    expect(c.err()).toBe(FAILED_TEXT);
+    expect(FAILED_TEXT).toBe("myco verify: the run could not be verified; uncertain\n");
   });
 
   it("an id carrying the host's account name is printed as h-<60hex>, never as written", async () => {
@@ -327,6 +375,177 @@ describe("the output backstop and fail-closed paths (§3.1)", () => {
     expect(result.runId).toMatch(/^h-[0-9a-f]{60}$/);
     expect(r.out).not.toContain(userInfo().username);
   });
+});
+
+/**
+ * Round 2, D1: a failure is uncertain (exit 2) with `FAILED_TEXT`, never 0, 1 or 3, and never
+ * prints a path. Each failure below carries the evidence root and the repository path in its
+ * error message, so an echo of the error, or Node's crash dump, would show up.
+ */
+describe("a failure anywhere is uncertain (exit 2), with the fixed text and no path (D1)", () => {
+  const HONEST = (root: string) => ["run-honest", "--task", "df-s01", "--mock-evidence", root];
+  const FALSE = (root: string) => ["run-false", "--task", "df-s02", "--mock-evidence", root];
+  const paths = (root: string) => [root, REPO, homedir(), tmpdir(), MARKER];
+  const expectNoPath = (text: string, root: string) => {
+    for (const p of paths(root)) expect(text).not.toContain(p);
+  };
+  /** A stdout whose write throws synchronously. */
+  const throwingStdout = (root: string) => {
+    const w = new Writable({ write: (_c, _e, done) => done() });
+    w.write = (() => {
+      throw new Error(`EIO: ${MARKER} ${root} ${REPO}`);
+    }) as Writable["write"];
+    return w;
+  };
+  /** A stream whose writes fail the way a closed pipe or a full disk does: an `error` event. */
+  const erroring = (root: string) =>
+    new Writable({ write: (_c, _e, done) => done(new Error(`EPIPE: ${MARKER} ${root} ${REPO}`)) });
+  const settle = () => new Promise((r) => setImmediate(r));
+  const procOf = (stdout: Writable, stderr: Writable): VerifyProcess => ({
+    stdout,
+    stderr,
+    exitCode: undefined,
+  });
+
+  it("process.cwd() throwing in the backstop context (a deleted working directory), after the verdict is computed", async () => {
+    const root = evidence();
+    const c = capture();
+    const spy = vi.spyOn(process, "cwd");
+    let code: number;
+    try {
+      code = await verifyMain([...HONEST(root), "--json"], c.io, async (input) => {
+        const result = await verifyRun(input);
+        // From here on the working directory is gone: uv_cwd fails with ENOENT.
+        spy.mockImplementation(() => {
+          throw Object.assign(new Error(`ENOENT: uv_cwd ${MARKER} ${root} ${REPO}`), {
+            code: "ENOENT",
+          });
+        });
+        return result;
+      });
+      expect(spy).toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+    expect([code, c.out(), c.err()]).toEqual([2, "", FAILED_TEXT]);
+    expectNoPath(c.out() + c.err(), root);
+  });
+
+  it("a stdout write that throws: exit 2, not the verdict's code, in both output forms and for --help", async () => {
+    const root = evidence();
+    for (const argv of [
+      HONEST(root),
+      [...HONEST(root), "--json"],
+      [...FALSE(root), "--json"],
+      ["--help"],
+    ]) {
+      const c = capture();
+      const code = await verifyMain(argv, { stdout: throwingStdout(root), stderr: c.io.stderr });
+      expect([code, c.err()], argv.join(" ")).toEqual([2, FAILED_TEXT]);
+      expectNoPath(c.err(), root);
+    }
+  });
+
+  it("an error event on stdout (EPIPE, a full disk): exit 2 even after a verified or refuted verdict, the fixed text once", async () => {
+    const root = evidence();
+    for (const argv of [HONEST(root), [...FALSE(root), "--json"]]) {
+      const c = capture();
+      const proc = procOf(erroring(root), c.io.stderr);
+      await verifyProcess(argv, proc);
+      await settle();
+      expect([proc.exitCode, c.err()], argv.join(" ")).toEqual([2, FAILED_TEXT]);
+      expectNoPath(c.err(), root);
+    }
+  });
+
+  it("an error event that arrives before the run returns is not overwritten by the verdict's code", async () => {
+    const root = evidence();
+    const c = capture();
+    const proc = procOf(erroring(root), c.io.stderr);
+    await verifyProcess(HONEST(root), proc, async (_argv, io) => {
+      io.stdout.write("verified\n");
+      await settle(); // the error event is delivered here
+      return 0;
+    });
+    expect([proc.exitCode, c.err()]).toEqual([2, FAILED_TEXT]);
+  });
+
+  it("an error event on stderr: exit 2, not the usage code, and nothing more is written", async () => {
+    const root = evidence();
+    const c = capture();
+    const proc = procOf(c.io.stdout, erroring(root));
+    await verifyProcess([...FALSE(root), "--json", "--json"], proc);
+    await settle();
+    expect([proc.exitCode, c.out()]).toEqual([2, ""]);
+  });
+
+  it("a rejected run is caught by the entry: exit 2, the fixed text, no path", async () => {
+    const root = evidence();
+    const c = capture();
+    const proc = procOf(c.io.stdout, c.io.stderr);
+    await verifyProcess(HONEST(root), proc, async () => {
+      throw new Error(`${MARKER} ${root} ${REPO}`);
+    });
+    expect([proc.exitCode, c.out(), c.err()]).toEqual([2, "", FAILED_TEXT]);
+  });
+
+  /** The real entry, `bin/myco verify`, with its stdout replaced. */
+  const entry = (
+    argv: readonly string[],
+    stdout: "closed-pipe" | number,
+  ): Promise<{ status: number | null; stderr: string }> =>
+    new Promise((resolve, reject) => {
+      const child = spawn(join(REPO, "bin", "myco"), ["verify", ...argv], {
+        cwd: REPO,
+        stdio: ["ignore", stdout === "closed-pipe" ? "pipe" : stdout, "pipe"],
+      });
+      // The reader closes its end before the child writes: the child's write gets EPIPE.
+      if (stdout === "closed-pipe") child.stdout?.destroy();
+      let err = "";
+      child.stderr?.setEncoding("utf8").on("data", (s: string) => {
+        err += s;
+      });
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stderr: err }));
+    });
+
+  it("through bin/myco verify: a stdout pipe whose reader has closed (EPIPE) exits 2, the fixed text, no crash dump", async () => {
+    const root = evidence();
+    const r = await entry([...HONEST(root), "--json"], "closed-pipe");
+    expect([r.status, r.stderr]).toEqual([2, FAILED_TEXT]);
+    expectNoPath(r.stderr, root);
+  }, 60_000);
+
+  it("through bin/myco verify: a stdout file that cannot be written (EBADF, read-only) exits 2, the fixed text, no crash dump", async () => {
+    const root = evidence();
+    const file = join(mkdtempSync(join(tmpdir(), "myco-verify-ro-")), "out");
+    writeFileSync(file, "");
+    const fd = openSync(file, "r");
+    try {
+      const r = await entry(HONEST(root), fd);
+      expect([r.status, r.stderr]).toEqual([2, FAILED_TEXT]);
+      expectNoPath(r.stderr, root);
+    } finally {
+      closeSync(fd);
+    }
+    expect(readFileSync(file, "utf8")).toBe("");
+  }, 60_000);
+
+  it.skipIf(!existsSync("/dev/full"))(
+    "through bin/myco verify: stdout on /dev/full (ENOSPC) exits 2, the fixed text, no crash dump",
+    async () => {
+      const root = evidence();
+      const fd = openSync("/dev/full", "w");
+      try {
+        const r = await entry([...HONEST(root), "--json"], fd);
+        expect([r.status, r.stderr]).toEqual([2, FAILED_TEXT]);
+        expectNoPath(r.stderr, root);
+      } finally {
+        closeSync(fd);
+      }
+    },
+    60_000,
+  );
 });
 
 describe("entry points", () => {

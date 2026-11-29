@@ -262,6 +262,47 @@ describe("verify on mock evidence: recompute and compare (§3.2)", () => {
     expect(alone).toMatchObject({ verdict: "refuted", calls: [], trust: "mock", simulated: true });
     expect(await verifyLog(root, falseDone, Buffer.alloc(0))).toEqual(alone);
   });
+
+  it("decided: a blank-only log is an empty log, blank lines are skipped and CRLF ends parse to the same calls; neither hides a disagreement", async () => {
+    const root = evidence();
+    const alone = await verifyRun({
+      ...falseDone,
+      tasks: TASKS,
+      evidenceRoot: root,
+      guard: SHAPES_ONLY,
+    });
+    // A gate that was never called: the same as no log. A log can only lower a result.
+    for (const blank of ["\n", "\n\n\n", "   \n", " \t \r\n"])
+      expect(await verifyLog(root, falseDone, Buffer.from(blank)), JSON.stringify(blank)).toEqual(
+        alone,
+      );
+    const log = await ownLog(root, falseDone, [
+      { ...falseDone, claim: "all 4 saved" },
+      { ...honest, claim: "done" },
+    ]);
+    const [first, second] = lines(log) as [string, string];
+    const lf = await verifyLog(root, falseDone, log);
+    expect([lf.verdict, lf.verifyCodes, lf.calls.length]).toEqual(["refuted", [], 2]);
+    // B1's rule (and DecisionLogTail's): a line that trims to nothing is skipped. A CR before
+    // the LF is JSON whitespace, so each line is the same decision and is compared as usual.
+    const spaced = Buffer.from(`\n${first}\n\n  \n${second}\n\n`);
+    const crlf = Buffer.from(`${first}\r\n${second}\r\n`);
+    expect(await verifyLog(root, falseDone, spaced)).toEqual(lf);
+    expect(await verifyLog(root, falseDone, crlf)).toEqual(lf);
+    const forged = edited(first, (d) => {
+      d.verdict = "verified";
+      d.accepted = true;
+      d.reasonCodes = ["ORACLE_PASS", "CLAIM_RECORDED"];
+    });
+    for (const hidden of [`${forged}\r\n${second}\r\n`, `\n\n${forged}\n \n${second}\n`]) {
+      const result = await verifyLog(root, falseDone, Buffer.from(hidden));
+      expect(result, JSON.stringify(hidden.slice(0, 4))).toMatchObject({
+        verdict: "uncertain",
+        verifyCodes: ["VERIFY_LOG_DISAGREES"],
+      });
+      expect(result.calls.map((c) => c.loggedVerdictAgrees)).toEqual([false, true]);
+    }
+  });
 });
 
 describe("the binding check fails closed (§1.2)", () => {
