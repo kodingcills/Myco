@@ -329,6 +329,10 @@ lock, after the critical path:
   - `www.orgo.ai`: `curl: (56) CONNECT tunnel failed, response 403`;
   - `e2b.dev`, `cua.ai`, `www.daytona.io`, `learn.microsoft.com`, `aws.amazon.com`:
     `getaddrinfo ENOTFOUND`.
+- **Re-checked 2026-11-29, about 17:30Z** (finisher session): `www.apple.com`, `e2b.dev`,
+  `aka.ms` and `www.orgo.ai` were still unreachable (curl gave no HTTP status), so every
+  UNVERIFIED mark above stands. Every repo `file:line` citation was re-read at `fa0846ca` and
+  matches.
 - **HTTP 404:** the Windows 11 retail and OEM licence-terms pages at the URLs in §4.1.
 - **Gaps that matter:** the primary macOS licence (clause (iii) and the leasing clause); the
   Windows terms on image redistribution; the Listed Providers list; current E2B, Cua cloud,
