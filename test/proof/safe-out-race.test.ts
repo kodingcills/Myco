@@ -17,11 +17,12 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 const hooks = vi.hoisted(() => ({
   /** Runs once, inside the `openSync` of the temporary file, before the file is created. */
@@ -33,6 +34,8 @@ const hooks = vi.hoisted(() => ({
   tempFd: undefined as number | undefined,
   /** Makes the next `realpathSync.native` call fail while the temporary file is open. */
   failRealpathWhileTempOpen: false,
+  /** Runs once, inside the first `realpathSync.native` call while the temporary file is open. */
+  beforeTempRealpath: undefined as undefined | (() => void),
 }));
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -62,6 +65,11 @@ vi.mock("node:fs", async (importOriginal) => {
     if (hooks.failRealpathWhileTempOpen && hooks.tempFd !== undefined) {
       hooks.failRealpathWhileTempOpen = false;
       throw Object.assign(new Error("injected ENOENT"), { code: "ENOENT" });
+    }
+    if (hooks.tempFd !== undefined) {
+      const h = hooks.beforeTempRealpath;
+      hooks.beforeTempRealpath = undefined;
+      h?.();
     }
     return (real.realpathSync.native as (...a: unknown[]) => string)(...args);
   }) as typeof real.realpathSync.native;
@@ -99,13 +107,21 @@ function snapshot(dir: string): Map<string, string> {
   return files;
 }
 
+/** Every temporary root a test made; each is removed after its test. */
+const made: string[] = [];
+afterEach(() => {
+  for (const root of made.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
 /** `root/run/RUN.json` (the input) and `root/out/d` (a real output directory, no input). */
 function layout() {
   hooks.beforeTempOpen = undefined;
   hooks.afterTempClose = undefined;
   hooks.failRealpathWhileTempOpen = false;
+  hooks.beforeTempRealpath = undefined;
   hooks.opened = [];
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "proof-safe-out-race-")));
+  made.push(root);
   const runDir = join(root, "run");
   const outDir = join(root, "out");
   const d = join(outDir, "d");
@@ -174,7 +190,7 @@ describe("replaceFile re-checks containment immediately before the rename (#793)
     symlinkSync(l.runDir, lnk);
     const out = join(l.d, "b.json");
     hooks.afterTempClose = () => {
-      rmSync(lnk);
+      unlinkSync(lnk);
       symlinkSync(l.d, lnk);
     };
     expect(codeOf(() => writeOutside(out, [lnk], "{}"))).toBe("PROOF_OUT");
@@ -187,7 +203,7 @@ describe("replaceFile re-checks containment immediately before the rename (#793)
     symlinkSync(l.runDir, lnk);
     const out = join(l.d, "b.json");
     hooks.afterTempClose = () => {
-      rmSync(lnk);
+      unlinkSync(lnk);
       symlinkSync(out, lnk);
     };
     expect(codeOf(() => replaceFile(out, "{}", [lnk]))).toBe("PROOF_OUT");
@@ -202,7 +218,7 @@ describe("replaceFile re-checks containment immediately before the rename (#793)
     expect(codeOf(() => assertOutOutside(out, [l.runDir]))).toBeUndefined();
     const before = snapshot(l.runDir);
     hooks.afterTempClose = () => {
-      rmSync(via);
+      unlinkSync(via);
       symlinkSync(l.runDir, via);
     };
     expect(codeOf(() => writeOutside(out, [l.runDir], "{}"))).toBe("PROOF_OUT");
@@ -216,13 +232,35 @@ describe("replaceFile re-checks containment immediately before the rename (#793)
     const before = snapshot(l.runDir);
     hooks.beforeTempOpen = () => swapToLink(l.d, l.runDir);
     hooks.afterTempClose = () => {
-      rmSync(l.d);
+      unlinkSync(l.d);
       renameSync(`${l.d}-real`, l.d);
     };
     expect(codeOf(() => writeOutside(out, [l.runDir], "{}"))).toBe("PROOF_OUT");
     // The temporary file really lay in the input; it was removed from there.
     expect(snapshot(l.runDir)).toEqual(before);
     expect(readdirSync(l.d)).toEqual([]);
+  });
+
+  it("a temporary file created in the input, its path swapped back before its real directory is taken, is refused (the directory is confirmed by inode)", () => {
+    const l = layout();
+    const out = join(l.d, "b.json");
+    const tmp = `.b.json.${process.pid}.tmp`;
+    const before = snapshot(l.runDir);
+    hooks.beforeTempOpen = () => swapToLink(l.d, l.runDir);
+    hooks.beforeTempRealpath = () => {
+      unlinkSync(l.d);
+      renameSync(`${l.d}-real`, l.d);
+    };
+    expect(codeOf(() => writeOutside(out, [l.runDir], "{}"))).toBe("PROOF_OUT");
+    expect(hooks.beforeTempRealpath).toBeUndefined();
+    // Refused before the rename: --out was not written and no input was replaced.
+    expect(readdirSync(l.d)).toEqual([]);
+    // Stated limit: the temporary file lies in the input, and neither the path it was created
+    // through nor a confirmed real directory reaches it, so it is left there.
+    const after = snapshot(l.runDir);
+    expect(readFileSync(join(l.runDir, tmp), "utf8")).toBe("{}");
+    after.delete(tmp);
+    expect(after).toEqual(before);
   });
 
   it("the cleanup removes only the file it created: a planted file at the temporary name in the input is kept", () => {
@@ -278,7 +316,7 @@ describe("writePilotBundle re-checks its run roots immediately before the rename
     symlinkSync(l.runDir, lnk);
     const out = join(l.d, "bundle.json");
     hooks.afterTempClose = () => {
-      rmSync(lnk);
+      unlinkSync(lnk);
       symlinkSync(l.d, lnk);
     };
     expect(codeOf(() => writePilotBundle(lnk, out, "{}"))).toBe("PROOF_PILOT_OUT");

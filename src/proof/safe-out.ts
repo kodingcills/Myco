@@ -32,20 +32,24 @@
  *    the resolved target against them before it creates the temporary file and again
  *    IMMEDIATELY before the rename: `--out` is resolved again and must give the same target, the
  *    target must still be outside every input directory (and not a symlink), and the temporary
- *    file's real directory (the realpath of its parent, taken right after the file was created)
- *    must be outside every input directory. Otherwise the write is refused and the temporary file
- *    is removed (only while it is still the file this call created). So a symlink swapped into
- *    the output path while the command reads its inputs, or while the temporary file is created
- *    and written, is refused, and the temporary file is not left in an input.
+ *    file's real directory must be outside every input directory. That real directory is the
+ *    realpath of the file's parent, taken right after the file was created, and it counts only
+ *    when the file found there by name is the file this call created (same device and inode);
+ *    an unconfirmed one is refused. Otherwise the write is refused and the temporary file is
+ *    removed (only while it is still the file this call created). So a symlink swapped into the
+ *    output path while the command reads its inputs, or while the temporary file is created and
+ *    written, is refused before the rename.
  *
  * LIMIT (narrowed, not closed): Node has no `openat` or `renameat`, so every call here names a
  * path that the kernel walks again, and a check cannot be bound to the rename. A path component
  * changed by another process in the remaining window, after the last re-check and before the
  * rename's own lookup, is not detected. The window is now a few path lookups wide, not the whole
- * command. Also, a temporary file whose directory is moved away after the file was created can no
- * longer be reached by its path, so it cannot be removed and is left in the moved directory (the
- * write is still refused). A concurrent local writer inside the output path is outside the
- * harness trust model.
+ * command. Also, a refused write can remove its temporary file only by path: the path it was
+ * created through, or its confirmed real directory. A temporary file that neither path reaches
+ * any more (its directory moved away after the file was created, or the path changed and changed
+ * back between the create and the lookup of its real directory) is left where it is, which can be
+ * an input directory; the write is still refused, and nothing is renamed. A concurrent local
+ * writer inside the output path is outside the harness trust model.
  *
  * Refusals are `ProofExportError("PROOF_OUT")` with a structural message: never a path.
  */
@@ -256,13 +260,24 @@ function realDirOf(path: string): string | undefined {
   }
 }
 
-/** Remove `path` only while it is still the file this call created (same device and inode). */
-function unlinkIfCreated(path: string, created: { dev: number; ino: number }): void {
+/** Whether `path` (not followed) is now the file this call created: same device and inode. */
+function isCreated(path: string, created: { dev: number; ino: number }): boolean {
   try {
     const st = lstatSync(path);
-    if (st.isFile() && st.dev === created.dev && st.ino === created.ino) unlinkSync(path);
+    return st.isFile() && st.dev === created.dev && st.ino === created.ino;
   } catch {
-    // Gone, or no longer reachable at this path: nothing this call may remove is there.
+    // Gone, or no longer reachable at this path.
+    return false;
+  }
+}
+
+/** Remove `path` only while it is still the file this call created (same device and inode). */
+function unlinkIfCreated(path: string, created: { dev: number; ino: number }): void {
+  if (!isCreated(path, created)) return;
+  try {
+    unlinkSync(path);
+  } catch {
+    // Gone in the meantime: nothing this call may remove is there.
   }
 }
 
@@ -270,14 +285,15 @@ function unlinkIfCreated(path: string, created: { dev: number; ino: number }): v
  * Write `text` to `out` through a temporary file in the real directory of `out`'s resolved target
  * and a rename onto that target (see the header). `roots` are the command's input directories:
  * the target is checked against them before the temporary file is created. The temporary file's
- * real directory (the realpath of its parent) is taken right after the file is created. Then,
- * IMMEDIATELY before the rename (#793): `out` is resolved again and must give the same target;
- * that target must not be a symlink and must be outside every root (each root resolved again);
- * and the temporary file's real directory must be outside every root. Otherwise the write is
- * refused with `code` and the temporary file is removed, from its real directory and from the
- * path it was created through, only while it is still the file this call created. A temporary
- * file whose directory was moved away after it was created can be left there (see LIMIT in the
- * header).
+ * real directory (the realpath of its parent) is taken right after the file is created, and is
+ * kept only when the file found there by name is the file just created (same device and inode).
+ * Then, IMMEDIATELY before the rename (#793): `out` is resolved again and must give the same
+ * target; that target must not be a symlink and must be outside every root (each root resolved
+ * again); and the temporary file's real directory must be confirmed and outside every root.
+ * Otherwise the write is refused with `code` and the temporary file is removed, from its real
+ * directory and from the path it was created through, only while it is still the file this call
+ * created. A temporary file that neither path reaches any more is left where it is (see LIMIT in
+ * the header).
  */
 export function replaceFile(
   out: string,
@@ -299,7 +315,11 @@ export function replaceFile(
     try {
       const st = fstatSync(fd);
       created = { dev: st.dev, ino: st.ino };
-      tempDir = realDirOf(temp);
+      // The real directory counts only when the file found there by name is the file just
+      // created: a path swapped between the create and this lookup is not taken for the file's
+      // directory. An unconfirmed directory stays `undefined`, and the re-check refuses it.
+      const dir = realDirOf(temp);
+      if (dir !== undefined && isCreated(join(dir, base), created)) tempDir = dir;
       writeFileSync(fd, text);
     } finally {
       closeSync(fd);
@@ -308,7 +328,7 @@ export function replaceFile(
     if (resolveOut(out, code) !== target) fail(code, "the output path changed during the write");
     assertTargetOutside(target, roots, code);
     if (tempDir === undefined)
-      throw new ProofExportError(code, "the output path cannot be resolved");
+      throw new ProofExportError(code, "the temporary file's directory cannot be confirmed");
     for (const root of roots)
       if (isInside(tempDir, root)) fail(code, "the output path is inside an input directory");
     renameSync(temp, target);
