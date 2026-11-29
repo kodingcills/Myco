@@ -21,7 +21,8 @@
  *    under `core.trustctime`/`core.checkStat` are each listed findings, though `git status`
  *    calls such a checkout clean;
  *  - `git status` lists no change (staged or not) and no untracked file anywhere in the
- *    repository (fsmonitor and the untracked cache off, so git walks the disk itself);
+ *    repository (run with fsmonitor and the untracked cache off, as defense in depth: no test
+ *    drives a lying fsmonitor hook);
  *  - no tracked file is marked assume-unchanged or skip-worktree.
  *
  * Then the code that runs and every file the build reads are the commit's, and the same commit

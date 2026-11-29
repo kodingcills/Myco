@@ -63,8 +63,9 @@ nothing is skipped or fails for lack of one.
   grader with plain Node; the regraded rows must equal the bundle's expected rows. See
   `docs/benchmark/release.md`.
 - **Benchmark site.** Track G (#667). Builds the static false-completion site twice with
-  `scripts/benchmark-site.ts` from the checked-out commit (the build refuses unless the checkout
-  is exactly that commit), requires byte-identical output and checks its `SHA256SUMS`. The
+  `TSX_DISABLE_CACHE=1 scripts/benchmark-site.ts` from a fresh clone of the commit (the build
+  refuses unless the checkout is that commit, byte for byte), requires byte-identical output and
+  checks its `SHA256SUMS`. The
   build fails on any refused row or pack: a MOCK, simulated, smoke, plumbing, experiment or
   test-fixture number, a pack that is not digest-pinned or fails the M2 evidence check, a task
   set not admitted for results, or a leak in the output. With no verified result the page says

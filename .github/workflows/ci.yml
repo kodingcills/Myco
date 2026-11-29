@@ -513,11 +513,13 @@ jobs:
         run: scripts/benchmark-release-repro.sh "$RUNNER_TEMP/release-a/myco-false-completion-fc-v1.tar"
 
   # Track G (#667): the static false-completion site, verified results only. Builds the site
-  # twice from the checked-out commit and requires byte-identical output. The build exits
+  # twice from a fresh clone of the commit and requires byte-identical output. The build exits
   # non-zero on ANY refused row or pack: a MOCK, simulated, smoke, plumbing, experiment or
   # test-fixture number, a pack that fails the M2 evidence check, an unadmitted task set, or
-  # a leak in the output. With no verified result the page says so and shows no number. No
-  # deploy and no upload: nothing is published. Not required. No VM, no model, no secrets.
+  # a leak in the output. With no verified result the page says so and shows no number.
+  # TSX_DISABLE_CACHE=1: the CLI refuses without it, so tsx's transform cache never supplies
+  # the code. No deploy and no upload: nothing is published. Not required. No VM, no model,
+  # no secrets.
   benchmark-site:
     name: benchmark site (verified results only)
     runs-on: ubuntu-latest
@@ -534,6 +536,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Build the site twice (fails on any refused row)
+        env:
+          TSX_DISABLE_CACHE: "1"
         run: |
           pnpm exec tsx scripts/benchmark-site.ts --out "$RUNNER_TEMP/site-a"
           pnpm exec tsx scripts/benchmark-site.ts --out "$RUNNER_TEMP/site-b"
