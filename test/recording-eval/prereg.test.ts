@@ -55,8 +55,10 @@ describe("r-v1 pre-registration hash", () => {
   it("every analysis file still hashes to its frozen SHA-256", () => {
     const files = prereg.analysis.files as { path: string; sha256: string }[];
     // N5 (round 1): the planted-marker scanner the analysis imports is frozen with it.
+    // The shared capability-analysis guard (#652) it imports is frozen with it too.
     expect(files.map((f) => f.path)).toEqual([
       "src/recording-eval/analysis.ts",
+      "src/capability/analysis-guard.ts",
       "src/recording-eval/canonical.ts",
       "src/recording/scrub.ts",
       "scripts/r-v1-analysis.ts",

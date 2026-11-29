@@ -364,15 +364,45 @@ describe("s-v1: the mutation log and the CLI", () => {
     (_, i) => `fake${i} | nowhere | killed`,
   ).join("\n");
 
-  /** A copy of the tree with no lead ruling pending, re-hashed: the bar can hold there. */
-  function ruledRoot() {
+  /**
+   * A copy of the tree with no lead ruling pending, re-hashed and committed in its own git
+   * repository (the shared guard's rule 3: HEAD must hold the pre-registration): the bar can
+   * hold there. `commit: false` leaves the re-hashed copy uncommitted.
+   */
+  function ruledRoot(commit = true) {
     const dir = copyRoot();
     rehash(dir, (p) => {
       p.leadRulingPending = [];
     });
+    if (commit) {
+      const git = (...args: string[]) =>
+        spawnSync(
+          "git",
+          [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+          ].concat(args),
+          { cwd: dir, encoding: "utf8" },
+        );
+      git("init", "-q");
+      git("add", "-A");
+      expect(git("commit", "-q", "-m", "freeze").status).toBe(0);
+    }
     const sha = JSON.parse(readFileSync(join(dir, PREREG_PATH), "utf8")).preregSha256 as string;
     return { dir, results: { ...perfectResults(), preregSha256: sha } };
   }
+
+  it("exits 2 PREREG_NOT_COMMITTED when HEAD does not hold the pre-registration (#652)", () => {
+    const { dir, results } = ruledRoot(false);
+    const r = cli(results, `${allKilled}\n`, dir);
+    expect(r.status).toBe(2);
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toContain("PREREG_NOT_COMMITTED");
+  }, 60_000);
 
   it("on this tree, a conforming run exits 1 'not shown' with LEAD_RULING_PENDING (B1)", () => {
     const ok = { ...perfectResults(), preregSha256: committed.preregSha256 };
