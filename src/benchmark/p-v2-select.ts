@@ -408,9 +408,12 @@ export function taskFacts(taskId: string, taskFile: string, bytes: string): Upst
  * checkout whose LICENSE bytes differ from the pin's; the caller checks the commit
  * (`scripts/p-v2.ts snapshot` runs `git rev-parse HEAD` there).
  */
-export function extractSnapshot(checkout: string): UpstreamSnapshot {
+export function extractSnapshot(
+  checkout: string,
+  licenseSha256: string = OSWORLD_LICENSE_SHA256,
+): UpstreamSnapshot {
   const licence = readFileSync(join(checkout, "LICENSE"));
-  if (sha256Hex(licence) !== OSWORLD_LICENSE_SHA256)
+  if (sha256Hex(licence) !== licenseSha256)
     throw new Error("LICENSE_MISMATCH: the checkout's LICENSE is not the pinned one");
   const testAllBytes = readFileSync(join(checkout, TEST_ALL_PATH), "utf8");
   const testAll: unknown = JSON.parse(testAllBytes);
@@ -423,7 +426,7 @@ export function extractSnapshot(checkout: string): UpstreamSnapshot {
       repo: OSWORLD_REPO,
       commit: OSWORLD_COMMIT,
       license: OSWORLD_LICENSE,
-      licenseSha256: OSWORLD_LICENSE_SHA256,
+      licenseSha256,
       testAll: TEST_ALL_PATH,
       testAllSha256: sha256Hex(testAllBytes),
       domain: MULTI_APPS,

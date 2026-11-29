@@ -208,7 +208,7 @@
       },
       {
         "path": "src/benchmark/p-v2-select.ts",
-        "sha256": "544733dc37cec66924b2246136dd87ef789d0696a477b18a5373fd3ed6182861"
+        "sha256": "2fc1fb58a7836b4aa41f5336d5c523fd456f8f78e7c9aac432ff2833f032da37"
       }
     ],
     "guard": "the shared capability-analysis guard (#716) runs first; the verdict is shown only through guardedVerdict",
