@@ -11,3 +11,4 @@ export * from "./notifier.ts";
 export * from "./operator-server.ts";
 export * from "./policy.ts";
 export * from "./protocol.ts";
+export * from "./snapshot.ts";
