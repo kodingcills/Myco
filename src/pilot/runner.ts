@@ -327,6 +327,19 @@ export function harnessFaultRow(
   };
 }
 
+/**
+ * The recorded arm rows whose `trialSnapshot` is not the plan's (#770), as
+ * `<trialKey>: <recorded>`; empty when every row ran on it.
+ */
+export function trialSnapshotMismatches(
+  ends: readonly { readonly trialKey: string; readonly armRow: BenchmarkArmRow | null }[],
+  planSnapshot: string,
+): string[] {
+  return ends
+    .filter((e) => e.armRow !== null && e.armRow.trialSnapshot !== planSnapshot)
+    .map((e) => `${e.trialKey}: ${JSON.stringify(e.armRow?.trialSnapshot ?? null)}`);
+}
+
 export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
   const { config, driver } = opts;
   const sleep = opts.sleep ?? realSleep;
@@ -381,10 +394,14 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
     );
   if (plumbing !== undefined && !/^[A-Za-z0-9._-]{1,64}$/.test(plumbing.trialBase))
     throw new Error(`bad plumbing trial base ${plumbing.trialBase}`);
-  const label = (row: BenchmarkArmRow): BenchmarkArmRow => {
-    const labelled = opts.armRowLabel === undefined ? row : { ...row, ...opts.armRowLabel };
-    return plumbing === undefined ? labelled : { ...labelled, plumbing: true };
-  };
+  // Every arm row records the snapshot its trial ran on (#770): the plan's, the one the VM step
+  // named to the reset. A plumbing row (#756) is also labelled `plumbing: true`.
+  const label = (row: BenchmarkArmRow): BenchmarkArmRow => ({
+    ...row,
+    ...opts.armRowLabel,
+    trialSnapshot: config.trialSnapshot,
+    ...(plumbing === undefined ? {} : { plumbing: true as const }),
+  });
   const inConfig = new Set(config.trials);
   for (const id of opts.only ?? [])
     if (!inConfig.has(id)) throw new Error(`chunk task ${id} is not one of the config's trials`);
@@ -429,6 +446,13 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
       )
         throw new Error(
           `${ledgerPath}: a plumbing-check directory and a measured run never share a directory (or the plumbing plan or trial base changed)`,
+        );
+      // #770: every recorded row must have run on the plan's snapshot. A row on another base
+      // (or one with none) is never resumed under this plan.
+      const off = trialSnapshotMismatches(state.ends, config.trialSnapshot);
+      if (off.length > 0)
+        throw new Error(
+          `${ledgerPath} holds ${off.length} row(s) not recorded on the plan's trial snapshot ${config.trialSnapshot} (${off.slice(0, 5).join(", ")}): refusing to resume`,
         );
     }
     if (plumbing !== undefined && state.byTask.size > 0)

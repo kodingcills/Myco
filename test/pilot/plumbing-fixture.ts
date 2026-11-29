@@ -89,6 +89,7 @@ export function fixtureRow(over: PlumbingFixture["row"] = {}): BenchmarkArmRow {
     persistedSha256: sha256(FIXTURE_DOC),
     cause: null,
     cost: { modelUsd: 0.1, wallClockS: 240, vmS: null },
+    trialSnapshot: FIXTURE_TRIAL_BASE,
     plumbing: true,
     ...over,
   } as BenchmarkArmRow;
@@ -143,7 +144,10 @@ export function plumbingDir(planSha256: string, f: PlumbingFixture = {}, dir = t
       planSha256: sha,
       trialBase: f.trialBase ?? FIXTURE_TRIAL_BASE,
     };
-  let row: Record<string, unknown> = { ...fixtureRow(f.row) };
+  // The row records the snapshot the trial ran on (#770): the fixture's trial base by default.
+  let row: Record<string, unknown> = {
+    ...fixtureRow({ trialSnapshot: f.trialBase ?? FIXTURE_TRIAL_BASE, ...f.row }),
+  };
   if (f.unlabelled) {
     const { plumbing: _drop, ...rest } = row;
     row = rest;

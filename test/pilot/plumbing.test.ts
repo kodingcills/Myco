@@ -404,6 +404,17 @@ describe("#756 the run itself must be one valid live plumbing trial", () => {
     runFails({ headerPlumbing: { planSha256: SHA } }, ["NOT_PLUMBING_RUN"]);
     runFails({ unlabelled: true }, ["ROW_NOT_PLUMBING"]);
   });
+  it("#770 merge: the row's recorded trialSnapshot must be the plumbing identity's trial base", () => {
+    const runFailsWith = (row: Record<string, unknown>) => {
+      const r = evaluatePlumbingRun(make({ row }));
+      expect(r.errors).toEqual(["TRIAL_BASE_MISMATCH"]);
+      expect(r.pass).toBe(false);
+    };
+    runFailsWith({ trialSnapshot: "trial-base-v2" });
+    runFailsWith({ trialSnapshot: undefined });
+    // A consistent check on another base passes on its own (and a launch compares the base).
+    expect(evaluatePlumbingRun(make({ trialBase: "trial-base-v2" })).pass).toBe(true);
+  });
   it("round 1 N2: the header's configSha256 must be the plumbing identity's plan hash", () => {
     const other = "c".repeat(64);
     const dir = make({ headerPlumbing: { planSha256: other, trialBase: FIXTURE_TRIAL_BASE } });
@@ -469,22 +480,17 @@ describe("#756 the launch refusal, the trial base, and what the check reads", ()
     expect(plumbingLaunchRefusals(dir, want)[0]).toMatch(/gate-fired: GATE_CHECK_MISSING/);
   });
 
-  it("resolveTrialBase: the reset script's default; names only, and MYCO_TRIAL_SNAPSHOT set refuses", () => {
-    expect(resolveTrialBase(ROOT, ["PATH", "HOME"])).toEqual({ trialBase: FIXTURE_TRIAL_BASE });
-    // It follows the script: another default in a copy of the script is what it returns.
-    const other = tmp();
-    mkdirSync(join(other, "scripts"));
-    writeFileSync(
-      join(other, "scripts", "reset-trial-vm.sh"),
-      readFileSync(join(ROOT, "scripts", "reset-trial-vm.sh"), "utf8").replace(
-        `:-${FIXTURE_TRIAL_BASE}}}`,
-        ":-trial-base-v9}}",
-      ),
-    );
-    expect(resolveTrialBase(other, [])).toEqual({ trialBase: "trial-base-v9" });
-    const r = resolveTrialBase(ROOT, ["PATH", "MYCO_TRIAL_SNAPSHOT"]);
+  it("resolveTrialBase: the plan's trialSnapshot (#770); names only, and MYCO_TRIAL_SNAPSHOT set refuses", () => {
+    // A plan built from this checkout binds the reset script's default.
+    expect(resolveTrialBase(config().trialSnapshot, ["PATH", "HOME"])).toEqual({
+      trialBase: FIXTURE_TRIAL_BASE,
+    });
+    // It follows the plan, not a constant or the script: another plan snapshot is what it returns.
+    expect(resolveTrialBase("trial-base-v9", [])).toEqual({ trialBase: "trial-base-v9" });
+    const r = resolveTrialBase(FIXTURE_TRIAL_BASE, ["PATH", "MYCO_TRIAL_SNAPSHOT"]);
     expect("refusal" in r && r.refusal).toMatch(/MYCO_TRIAL_SNAPSHOT is set/);
-    expect("refusal" in resolveTrialBase(tmp(), [])).toBe(true);
+    expect("refusal" in resolveTrialBase("../x", [])).toBe(true);
+    expect("refusal" in resolveTrialBase("", [])).toBe(true);
   });
 
   it("round 1 N3: a symlinked record is never read (action record, gate check, grades)", () => {

@@ -180,7 +180,13 @@ function driverFor(
       env: deps.env,
       envAllowlist: config.childEnvAllowlist,
     },
-    { backend: deps.vmBackend(), repoRoot, log, ...(deps.now ? { now: deps.now } : {}) },
+    {
+      backend: deps.vmBackend(),
+      repoRoot,
+      trialSnapshot: config.trialSnapshot,
+      log,
+      ...(deps.now ? { now: deps.now } : {}),
+    },
   );
 }
 
@@ -200,20 +206,20 @@ export interface R1LaunchOptions {
 }
 
 /**
- * #756: the measured run's plumbing precondition. The trial base is resolved from the reset
- * script and the environment's variable NAMES; the plumbing directory is re-evaluated from its
+ * #756: the measured run's plumbing precondition. The trial base is the plan's `trialSnapshot`
+ * (#770), checked with the environment's variable NAMES; the plumbing directory is re-evaluated from its
  * recorded files (`plumbingLaunchRefusals`).
  */
 export function measuredPlumbingRefusals(
   plumbingDir: string | undefined,
   o: {
     readonly planSha256: string;
-    readonly repoRoot: string;
+    readonly trialSnapshot: string;
     readonly outDir: string;
     readonly env: LiveDeps["env"];
   },
 ): string[] {
-  const base = resolveTrialBase(o.repoRoot, Object.keys(o.env));
+  const base = resolveTrialBase(o.trialSnapshot, Object.keys(o.env));
   if ("refusal" in base) return [base.refusal];
   return plumbingLaunchRefusals(plumbingDir, {
     planSha256: o.planSha256,
@@ -236,7 +242,7 @@ export async function launchR1Live(
   refusals.push(
     ...measuredPlumbingRefusals(opts.plumbingDir, {
       planSha256: configSha256(opts.config),
-      repoRoot: opts.repoRoot,
+      trialSnapshot: opts.config.trialSnapshot,
       outDir: opts.outDir,
       env: deps.env,
     }),
@@ -310,7 +316,7 @@ export async function launchR1Plumbing(
       "a real launch needs --launch-real-trials and --plan-sha256 <the configSha256 printed above>",
     );
   refusals.push(...vmLaunchRefusals(deps, opts.config));
-  const base = resolveTrialBase(opts.repoRoot, Object.keys(deps.env));
+  const base = resolveTrialBase(opts.config.trialSnapshot, Object.keys(deps.env));
   if ("refusal" in base) refusals.push(base.refusal);
   if (refusals.length > 0 || "refusal" in base)
     return { exitCode: EXIT.refused, refusals, result: null, plumbing: null };
@@ -389,7 +395,7 @@ export async function launchAbLive(
   refusals.push(
     ...measuredPlumbingRefusals(opts.plumbingDir, {
       planSha256: opts.planSha256 ?? "",
-      repoRoot: opts.repoRoot,
+      trialSnapshot: on.trialSnapshot,
       outDir: stageRoot(opts.outRoot, opts.stage),
       env: deps.env,
     }),

@@ -407,6 +407,10 @@ export function evaluatePlumbingRun(dir: string): PlumbingResult {
         if (r.plumbing !== true) errors.push("ROW_NOT_PLUMBING");
         if (r.trialKey !== rec.start.trialKey || r.taskId !== rec.start.taskId)
           errors.push("ROW_UNBOUND");
+        // #770: the row records the snapshot the trial reset onto; it must be the base the
+        // plumbing identity names (or the check would vouch for another base than it ran on).
+        if (ident !== null && r.trialSnapshot !== ident.trialBase)
+          errors.push("TRIAL_BASE_MISMATCH");
         if (r.plannerModelId.startsWith(SIMULATED_PREFIX) && !errors.includes("SIMULATED_RUN"))
           errors.push("SIMULATED_RUN");
         row = r;
@@ -458,32 +462,25 @@ export function formatPlumbingReport(r: PlumbingResult): string {
 }
 
 /**
- * The trial base the per-trial reset restores: `scripts/reset-trial-vm.sh`'s default snapshot.
- * `envNames` are environment variable NAMES only (never a value): when
- * `MYCO_TRIAL_SNAPSHOT` is set the reset may restore another snapshot than the recorded
- * default, so the trial base is unknown and a launch is refused.
+ * The trial base the per-trial reset restores: the plan's `trialSnapshot` (#770), which every
+ * reset is given as an explicit argument and which the plan hash binds. (A plan built from this
+ * checkout takes it from `scripts/reset-trial-vm.sh`'s default, `resolveTrialSnapshot`.)
+ * `envNames` are environment variable NAMES only (never a value): when `MYCO_TRIAL_SNAPSHOT`
+ * is set, a launch is still refused (fail closed: a snapshot override in the operator's
+ * environment is never part of a plumbing-checked or measured run).
  */
 export function resolveTrialBase(
-  repoRoot: string,
+  trialSnapshot: string,
   envNames: readonly string[],
 ): { readonly trialBase: string } | { readonly refusal: string } {
   if (envNames.includes("MYCO_TRIAL_SNAPSHOT"))
     return {
       refusal:
-        "MYCO_TRIAL_SNAPSHOT is set: the reset may restore a snapshot other than the reset script's default, so the trial base is not the recorded one; unset it",
+        "MYCO_TRIAL_SNAPSHOT is set: a snapshot override in the environment is never part of a plumbing-checked or measured run; unset it",
     };
-  let script: string;
-  try {
-    script = readFileSync(join(repoRoot, "scripts", "reset-trial-vm.sh"), "utf8");
-  } catch {
-    return { refusal: "scripts/reset-trial-vm.sh is unreadable: the trial base is unknown" };
-  }
-  const m = /^SNAPSHOT=\$\{1:-\$\{MYCO_TRIAL_SNAPSHOT:-([A-Za-z0-9._-]{1,64})\}\}$/m.exec(script);
-  if (m === null)
-    return {
-      refusal: "scripts/reset-trial-vm.sh names no default snapshot: the trial base is unknown",
-    };
-  return { trialBase: m[1] as string };
+  if (!TRIAL_BASE.test(trialSnapshot))
+    return { refusal: "the plan names no valid trial snapshot: the trial base is unknown" };
+  return { trialBase: trialSnapshot };
 }
 
 /**
