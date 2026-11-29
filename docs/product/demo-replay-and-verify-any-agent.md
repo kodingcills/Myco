@@ -500,9 +500,8 @@ yet")**, and the decision that counts is the harness's own check after the agent
 
 - The agent's mid-run `myco_gate_check` calls pin to the frames they were made on, and show
   `uncertain`.
-- The `refuted` that catches a false done is the post-capture check. It lands after the last
-  frame, after the agent's done claim, so the view serves it as unanchored
-  ([§2.2](#22-the-frame--decision-join)) until the sealed checks (B4, B6) cover it.
+- The `refuted` that catches a false done is the post-capture check. It pins to the last frame,
+  after the agent's done claim.
 
 A mid-run "done → refuted → retry" timeline needs a checkpointed capture. Version 5 specifies
 it ([§1.4](#14-checkpointed-mid-run-capture), issue #588); its build, C1, waits for the trial
