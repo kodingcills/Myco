@@ -67,7 +67,10 @@ const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 const IMAGE_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
 
 /** Build the plan for these tasks on this image: every task under every design variant. */
-export function screenVariationPlan(image: string, taskIds: readonly string[]): ScreenVariationPlan {
+export function screenVariationPlan(
+  image: string,
+  taskIds: readonly string[],
+): ScreenVariationPlan {
   if (typeof image !== "string" || !IMAGE_ID.test(image)) {
     throw new ScreenPlanError("PLAN_INVALID");
   }

@@ -9,6 +9,11 @@
  * and `FleetResult.clean` is false. Duplicate trial keys, run ids or canaries refuse the
  * batch before any desktop starts (fail closed).
  *
+ * Screen variation (#903): every trial states its screen variant and every row records it,
+ * with whether the backend applied it. A trial with no valid variant refuses the batch
+ * (`BAD_SPEC`), and so does a non-default variant on a backend that cannot apply it
+ * (`SCREEN_UNSUPPORTED`), both before any desktop starts.
+ *
  * Rows a scripted agent produces here are simulated: they are never evidence of agent
  * capability (capability spec §3.5).
  */
@@ -21,7 +26,11 @@ import {
   type RunResult,
   type SeedFile,
 } from "./backend.ts";
-import { checkScreenVariant, isDefaultScreenVariant, type ScreenVariant } from "./screen-variation.ts";
+import {
+  checkScreenVariant,
+  isDefaultScreenVariant,
+  type ScreenVariant,
+} from "./screen-variation.ts";
 
 export const CANARY_FILE = "myco-canary.txt";
 const CANARY = /^[A-Za-z0-9-]{16,128}$/;
