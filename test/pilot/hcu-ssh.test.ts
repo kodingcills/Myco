@@ -145,11 +145,19 @@ describe("the attach form (VM-owner finding on #733, lead ruling 14:00Z)", () =>
         const k = child();
         const s = openHcuSession(k.spawn, HCU_GUEST_COMMAND, "/h");
         const seen = ends(s);
-        const pending = s.mcp.request("initialize", {});
+        const pending = s.mcp.request("initialize", {}).then(
+          () => "resolved",
+          () => "rejected",
+        );
         end(k);
-        k.c.emit("exit", 255, null);
-        await expect(pending).rejects.toThrow();
+        // One tick (a destroyed stream closes asynchronously), and before any other event.
+        await new Promise((r) => setImmediate(r));
         expect(seen).toEqual([1]);
+        k.c.emit("exit", 255, null);
+        expect(seen).toEqual([1]);
+        // Bounded, so a request that never fails is an assertion failure, not a hang.
+        const bound = new Promise((r) => setTimeout(() => r("pending"), 1000));
+        expect(await Promise.race([pending, bound])).toBe("rejected");
         // A listener added after the end is told at once.
         expect(ends(s)).toEqual([1]);
       });
