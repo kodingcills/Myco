@@ -48,9 +48,9 @@
  *
  * Separation: this server has no gate tool and the gate server has no action tool
  * (`test/pilot/hcu-actuator.test.ts`). It takes no task, run or evidence argument, reads no
- * host file, writes one (the harness's state file, whose path comes from the reviewed plan and
+ * host file, writes the harness's state file (whose path comes from the reviewed plan and
  * never from the agent, `--state-file <trial dir>/actuator-state.json`, checked by the launch
- * audit), and runs no host command other than the one fixed SSH channel the CLI opens
+ * audit) and, beside it, #756's action record (`HCU_ACTION_LOG_FILE`), and runs no host command other than the one fixed SSH channel the CLI opens
  * (`scripts/myco-hcu.ts`). Its tools are classified `guest` in
  * `src/integrity/surface.ts` (`MYCO_HCU_MCP_TOOLS`), so the launch audit accepts them and
  * still refuses every host-reaching tool.
@@ -59,7 +59,7 @@
  * only; the HCU client is injected (`connect`), so the tests run on a fake and this module
  * loads no SSH, VM, gate or grader code.
  */
-import { renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, renameSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import type { Screenshot } from "../baseline/c1.ts";
@@ -115,6 +115,37 @@ export const ACTUATOR_GRANTS: readonly string[] = ACTUATOR_TOOLS.map(
 
 /** Actions per trial: the shared loop policy's budget, the `hcu+shell` arm's `STEP_BUDGET`. */
 export const ACTION_BUDGET = HCU_LOOP_POLICY.stepBudget;
+
+/**
+ * #756: the trial's action record, read by the Windows-path plumbing check
+ * (`src/pilot/plumbing.ts`). `scripts/myco-hcu.ts` writes it in the trial directory, next to
+ * the state file (`--state-file <trial dir>/actuator-state.json`).
+ */
+export const HCU_ACTION_LOG_FILE = "hcu-actions.jsonl";
+export const HCU_ACTION_SCHEMA = "myco.pilot.hcu-action/1" as const;
+
+/**
+ * The actuator's action recorder (`createActuator`'s `onActionSent`): appends one
+ * `myco.pilot.hcu-action/1` line per sent action to `path`, numbered from 1, with the tool and
+ * HCU's outcome code only (never the agent's text or coordinates).
+ */
+export function actionRecorder(
+  path: string,
+  now: () => number = Date.now,
+): (a: { readonly tool: string; readonly outcome: string }) => void {
+  let seq = 0;
+  return (a) => {
+    seq += 1;
+    const line = {
+      schema: HCU_ACTION_SCHEMA,
+      seq,
+      tool: a.tool,
+      outcome: a.outcome,
+      at: new Date(now()).toISOString(),
+    };
+    appendFileSync(path, `${JSON.stringify(line)}\n`);
+  };
+}
 
 /** Every refusal the agent can see. Codes only. */
 export const ACTUATOR_CODES = {
@@ -273,6 +304,13 @@ export interface ActuatorOptions {
    * is not sent (`ACTUATOR_UNAVAILABLE`, nothing spent), so the record can only over-count.
    */
   readonly record?: (state: ActuatorState) => void;
+  /**
+   * Called once per action that was SENT (it spent a step), with the tool name and HCU's
+   * outcome code only: never the agent's arguments or text. The CLI appends it to the trial's
+   * action record (#756, `actionRecorder`). A throw here never reaches the agent: the reply is
+   * the same codes either way.
+   */
+  readonly onActionSent?: (a: { readonly tool: string; readonly outcome: string }) => void;
 }
 
 /**
@@ -395,6 +433,12 @@ export function createActuator(
       outcome = (await hcu.execute(action)).outcome;
     } catch {
       outcome = "delivered-stalled";
+    }
+    try {
+      options.onActionSent?.({ tool, outcome });
+    } catch {
+      // The record is the operator's; a failed write shows up as a missing record in the
+      // plumbing check (fail closed there), never as a different reply to the agent.
     }
     // Rule 1: a refused action has spent its step and ends the trial.
     if (outcomeEndsTrial(outcome)) {

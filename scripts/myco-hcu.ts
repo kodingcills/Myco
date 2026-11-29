@@ -13,19 +13,22 @@
  * form (`computer-use.exe mcp --attach <session socket>`, the interactive-session HCU of #734);
  * a bare session-0 `mcp` is refused at start (exit 2). Every tool, its budget and its codes are
  * `src/pilot/hcu-actuator.ts`. The agent supplies no part of the SSH command line: the HCU
- * command comes from the reviewed plan. So does `--state-file`, the one host file it writes:
- * its step count for the harness (#742 round 2, B1), never shown to the agent. No secret is read here; SSH authenticates with the
+ * command comes from the reviewed plan. So does `--state-file`, the host file it writes:
+ * its step count for the harness (#742 round 2, B1), never shown to the agent; beside it, in the
+ * same trial directory, #756's action record. No secret is read here; SSH authenticates with the
  * operator's own SSH setup.
  */
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
-import { basename, isAbsolute } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { connectHcuGui } from "../src/baseline/hcu-shell/hcu-gui.ts";
 import { isHcuAttachCommand } from "../src/integrity/surface.ts";
 import {
   ACTION_BUDGET,
   ACTUATOR_STATE_FILE,
+  actionRecorder,
   createActuator,
+  HCU_ACTION_LOG_FILE,
   serveActuatorStdio,
   stateFileRecorder,
 } from "../src/pilot/hcu-actuator.ts";
@@ -62,6 +65,10 @@ if (!isHcuAttachCommand(hcuCommand)) {
 // every change. The first write happens before the server answers anything and creates the file
 // exclusively; if it fails (an existing record included, round-2 N3), the actuator does not start.
 const record = stateFileRecorder(stateFile);
+// #756: every sent action's tool and outcome code goes to the trial's action record, in the
+// trial directory beside the state file (whose path the launch audit pins to the directory of
+// the plan's mcp.json); the plumbing check reads it. No path comes from the agent.
+const onActionSent = actionRecorder(join(dirname(stateFile), HCU_ACTION_LOG_FILE));
 
 let session: HcuSession | null = null;
 const actuator = createActuator(
@@ -70,7 +77,7 @@ const actuator = createActuator(
     return connectHcuGui(session.mcp);
   },
   ACTION_BUDGET,
-  { record },
+  { record, onActionSent },
 );
 await serveActuatorStdio(actuator, process.stdin, process.stdout);
 (session as HcuSession | null)?.close();
