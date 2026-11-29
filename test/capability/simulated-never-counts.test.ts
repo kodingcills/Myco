@@ -53,7 +53,7 @@ import {
 } from "../../src/benchmark/cross-app-prereg.ts";
 import { guardCapabilityAnalysis as realGuard } from "../../src/capability/analysis-guard.ts";
 import { analyseV, type VBarInput } from "../../src/orchestrate/v-bar.ts";
-import { loadVPrereg } from "../../src/orchestrate/v-prereg.ts";
+import { preregHashOf as vPreregHash } from "../../src/orchestrate/v-prereg.ts";
 import { analyseRPack } from "../../src/recording-eval/analysis.ts";
 import { canonicalSha256 } from "../../src/recording-eval/canonical.ts";
 import { analyzeRecoveryPacks, type RecoveryPack } from "../../src/recovery/analysis.ts";
@@ -68,7 +68,8 @@ import { analyzeMPack, type RepPack } from "../../src/skills/m-analysis.ts";
 import { readMPrereg, repoFileSha256 } from "../../src/skills/m-prereg.ts";
 import type { RepRow } from "../../src/skills/rep-row.ts";
 import { analyzeIPack, type IPack } from "../../src/state/i-analysis.ts";
-import { loadIPrereg } from "../../src/state/prereg.ts";
+import type { IPrereg } from "../../src/state/prereg.ts";
+import { preregHash as iPreregHash } from "../../src/state/prereg.ts";
 import { buildPack } from "../recording-eval/helpers.ts";
 import { CORPUS, FROZEN, mutation, perfectResults } from "../schedule/conformance/fixtures.ts";
 
@@ -100,6 +101,17 @@ const quietly = (f: () => unknown) => {
 };
 
 const readJson = (p: string) => JSON.parse(readFileSync(join(ROOT, p), "utf8"));
+
+// The drivers read each pre-registration directly (never through a loader that re-checks the
+// pinned file hashes), so a mutated analysis file is caught by W1-W3, not by a pin check.
+const iPrereg = () => {
+  const prereg = readJson(`${PREREG_DIR}/i-v1/prereg.json`) as IPrereg;
+  return { prereg, hash: iPreregHash(prereg) };
+};
+const vPrereg = () => {
+  const prereg = readJson(`${PREREG_DIR}/v-v1/prereg.json`);
+  return { prereg, preregHash: vPreregHash(prereg), tasks: new Map<string, string[]>() };
+};
 
 // ---------------------------------------------------------------------------------- drivers
 
@@ -200,7 +212,7 @@ const S: Driver = {
 const I: Driver = {
   measured: "real",
   make() {
-    const { prereg, hash } = loadIPrereg(ROOT);
+    const { prereg, hash } = iPrereg();
     return {
       file: {
         schema: "myco.capability.i-pack/1",
@@ -223,7 +235,7 @@ const I: Driver = {
     };
   },
   run(file, rows) {
-    const { prereg, hash } = loadIPrereg(ROOT);
+    const { prereg, hash } = iPrereg();
     const pack = Object.assign(file, { rows }) as unknown as IPack;
     quietly(() =>
       analyzeIPack(pack, { prereg, preregSha256: hash, tasks: [], preregHashAtCommit: () => hash }),
@@ -232,8 +244,23 @@ const I: Driver = {
   },
 };
 
+/**
+ * The K pre-registration's file reader. For the analysis modules k-v1 pins, it answers the
+ * pinned hash (the pin check has its own tests in test/recovery/prereg.test.ts); everything
+ * else is read from disk. So a mutated analysis module still reaches the guard and is caught
+ * here by W1-W3, not by the pin check.
+ */
+const kPinned = (): Map<string, string> => {
+  const modules = (readJson(K_PREREG_PATH).analysis?.modules ?? []) as {
+    path: string;
+    sha256: string;
+  }[];
+  return new Map(modules.map((m) => [m.path, m.sha256]));
+};
 const kDisk: PreregFiles = {
   sha256: (p) => {
+    const pinned = kPinned().get(p);
+    if (pinned !== undefined) return pinned;
     try {
       return repoFileSha256(ROOT)(p);
     } catch {
@@ -295,7 +322,7 @@ const K: Driver = {
 const V: Driver = {
   measured: "real",
   make() {
-    const loaded = loadVPrereg(ROOT);
+    const loaded = vPrereg();
     return {
       file: {
         preregHash: loaded.preregHash,
@@ -313,7 +340,7 @@ const V: Driver = {
     };
   },
   run(file, rows) {
-    const loaded = loadVPrereg(ROOT);
+    const loaded = vPrereg();
     const pack = Object.assign(file, { rows });
     quietly(() =>
       analyseV({
