@@ -158,7 +158,7 @@ describe("vault.checkpoint", () => {
 
   it("seals persisted/<name> entries only, and a well-formed logBefore", () => {
     seal("run-a");
-    for (const bad of [
+    for (const bad of <Record<string, Uint8Array>[]>[
       {},
       { "result.json": Buffer.from("{}") },
       { "persisted/": Buffer.from("x") },

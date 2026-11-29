@@ -141,7 +141,7 @@ async function trial(
     async runAgent(_plan, gate) {
       await script(gate, guest);
     },
-    async captureAfterStop() {
+    async captureAfterStop(): Promise<Record<string, Uint8Array>> {
       return guest.doc === undefined ? {} : { [STATE]: Buffer.from(guest.doc) };
     },
     ...(checkpoint === null
