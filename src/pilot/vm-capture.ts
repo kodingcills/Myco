@@ -38,6 +38,7 @@ import { type ClaudeDriverOptions, claudeDriver, type SpawnFn } from "./claude-t
 import { checkTrialSnapshot } from "./config.ts";
 import { HCU_GUEST_COMMAND } from "./hcu-actuator.ts";
 import { HCU_PROBE_TIMEOUT_MS, type HcuSpawn, openHcuSession, probeHcuDesktop } from "./hcu-ssh.ts";
+import { NO_TRANSPORT_PHASES, type TransportPhases } from "./phase-timing.ts";
 import {
   type AgentReport,
   type AttemptContext,
@@ -167,6 +168,13 @@ export class VmTrialStep {
   private bootClass: BootClass | null = null;
   private seededSha256: string | null = null;
   private readonly paths: { readonly dir: string; readonly persisted: string };
+  /** #751, measurement only: each pre-agent phase's duration, set once the phase completed. */
+  private readonly timing: {
+    resetMs: number | null;
+    deployMs: number | null;
+    openMs: number | null;
+    seedMs: number | null;
+  } = { resetMs: null, deployMs: null, openMs: null, seedMs: null };
 
   constructor(
     private readonly opts: VmStepOptions,
@@ -179,15 +187,30 @@ export class VmTrialStep {
     return this.bootClass;
   }
 
+  /** #751: the pre-agent phases measured so far (null: not reached or not completed). */
+  get phases(): Pick<TransportPhases, "resetMs" | "deployMs" | "openMs" | "seedMs"> {
+    return { ...this.timing };
+  }
+
   async prepare(): Promise<void> {
     // A harness bug (a missing or altered fixture) is not a fault to retry: it throws plainly.
     const doc = taskFixtureBytes(this.opts.repoRoot, this.ctx.task);
+    const now = this.opts.now ?? Date.now;
+    let at = now();
+    /** Close the phase that started at `at`: its duration, and the next phase starts now. */
+    const lap = (): number => {
+      const t = now();
+      const ms = t - at;
+      at = t;
+      return ms;
+    };
     try {
       this.bootClass = (await this.opts.backend.reset(this.opts.trialSnapshot)).bootClass;
     } catch (error) {
       if (error instanceof HarnessFault) throw error;
       throw new HarnessFault("spawn-failed", VM_FAULT.reset);
     }
+    this.timing.resetMs = lap();
     if (this.ctx.signal.aborted) throw new HarnessFault("timeout", VM_FAULT.timeout);
     // The reset wiped the in-guest agent (the trial snapshot holds none; TIF-274, #691), so it
     // is deployed again before the channel opens, on every attempt. A failed deploy is a fault
@@ -198,12 +221,14 @@ export class VmTrialStep {
     } catch {
       throw new HarnessFault("transport-error", VM_FAULT.deploy);
     }
+    this.timing.deployMs = lap();
     if (this.ctx.signal.aborted) throw new HarnessFault("timeout", VM_FAULT.deployTimeout);
     try {
       this.channel = await this.opts.backend.open();
     } catch {
       throw new HarnessFault("transport-error", VM_FAULT.open);
     }
+    this.timing.openMs = lap();
     let back: Buffer;
     try {
       const written = await this.channel.writeFile(this.paths.persisted, doc);
@@ -250,6 +275,8 @@ export class VmTrialStep {
       await this.close();
       throw new HarnessFault("transport-error", VM_FAULT.hcu);
     }
+    // #751 `seedMs`: the seed write and read-back, Calc open and the HCU check, until the agent.
+    this.timing.seedMs = lap();
   }
 
   /** The host's copy of the persisted document, read from the guest; never the agent's. */
@@ -335,6 +362,9 @@ export function liveVmDriver(
           const r = t.report();
           const boot = step.resetBootClass;
           return boot === null ? r : { ...r, resetBootClass: boot };
+        },
+        phases(): TransportPhases {
+          return { ...(t.phases?.() ?? NO_TRANSPORT_PHASES), ...step.phases };
         },
       };
     },

@@ -187,6 +187,44 @@ export function checkPurity(arm: SubArm, transcript: Transcript): PurityResult {
   }
   return { ok: true };
 }
+/** One planner turn's timing (#751): the model's answer, then the action it produced, if any. */
+export interface StepLatency {
+  /** The step this turn became (1-based, as `steps` counts), or null: a claim, no action, or an invalid action. */
+  step: number | null;
+  /** The planner call (`planner.act`), screenshot excluded, in whole ms. */
+  modelLatencyMs: number;
+  /** Delivering the action (GUI input or guest shell call), in whole ms; null when none ran. */
+  actionLatencyMs: number | null;
+}
+
+/** Whole ms since `startedAt` on `clock` (`performance.now` by default in the trials). */
+export function elapsedWholeMs(clock: () => number, startedAt: number): number {
+  return Math.max(0, Math.round(clock() - startedAt));
+}
+
+/**
+ * Whether a row's optional `stepLatency` (#751) is well formed: absent, or at most
+ * `stepBudget + 1` turns (every step plus the final claim), each with whole-ms latencies and a
+ * step within 1..`steps`, steps strictly increasing.
+ */
+export function stepLatencyOk(x: {
+  stepLatency?: unknown;
+  steps: number;
+  stepBudget: number;
+}): boolean {
+  if (x.stepLatency === undefined) return true;
+  if (!Array.isArray(x.stepLatency) || x.stepLatency.length > x.stepBudget + 1) return false;
+  let last = 0;
+  for (const t of x.stepLatency as unknown[]) {
+    if (!object(t) || !count(t.modelLatencyMs)) return false;
+    if (t.actionLatencyMs !== null && !count(t.actionLatencyMs)) return false;
+    if (t.step === null) continue;
+    if (!count(t.step) || t.step <= last || t.step > x.steps) return false;
+    last = t.step;
+  }
+  return true;
+}
+
 export interface BaselineRow {
   subArm: BaselineEvidenceArm;
   index: number;
@@ -225,6 +263,11 @@ export interface BaselineRow {
   independentValuePresent: boolean | null;
   usage: Usage[];
   elapsedMs: number;
+  /**
+   * #751 (speed plan L0): one entry per planner turn, in order. Measurement only: nothing
+   * scores on it. Optional: rows written before #751 carry none, and readers must accept that.
+   */
+  stepLatency?: StepLatency[];
   steps: number;
   stepBudget: number;
   budgetExhausted: boolean;
@@ -314,6 +357,7 @@ export function isBaselineRow(x: unknown): x is BaselineRow {
     count(x.stepBudget) &&
     x.stepBudget > 0 &&
     x.steps <= x.stepBudget &&
+    stepLatencyOk({ stepLatency: x.stepLatency, steps: x.steps, stepBudget: x.stepBudget }) &&
     typeof x.budgetExhausted === "boolean" &&
     (x.verdictReason !== "driver-action" || x.verdict === "refuted") &&
     (x.verdictReason !== "driver-action" || !x.budgetExhausted) &&
