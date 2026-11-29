@@ -315,6 +315,120 @@ describe("scrubber page", () => {
     }, 60_000);
   }
 
+  // Issue #824 NB1: the page's own fail-closed checks on what it is given. Each case names the
+  // run real in the state unless it forges realRuns itself, waits until the forged /timeline
+  // answer has been given and one more state applied, and the watermark must still be on.
+  const malformed: readonly {
+    label: string;
+    timeline: (view: Record<string, unknown>) => { status: number; json: unknown };
+    realRuns?: unknown;
+    /** The answer is a 200 the page takes as the run's timeline (its replay line is drawn). */
+    drawn: boolean;
+  }[] = [
+    {
+      label: "a 500 whose body is JSON saying mock: false",
+      timeline: (view) => ({ status: 500, json: { ...view, mock: false, watermark: null } }),
+      drawn: false,
+    },
+    {
+      label: "a 200 timeline with no mock field",
+      drawn: true,
+      timeline: (view) => {
+        const { mock: _mock, ...rest } = view;
+        return { status: 200, json: { ...rest, watermark: null } };
+      },
+    },
+    {
+      label: "a 200 timeline with mock: 0",
+      timeline: (view) => ({ status: 200, json: { ...view, mock: 0, watermark: null } }),
+      drawn: true,
+    },
+    {
+      label: "realRuns forged as a string naming the run, with a timeline saying mock: false",
+      timeline: (view) => ({ status: 200, json: { ...view, mock: false, watermark: null } }),
+      realRuns: RUN,
+      drawn: true,
+    },
+  ];
+  for (const { label, timeline, realRuns, drawn } of malformed) {
+    it(`MOCK and the band stay on for ${label}`, async () => {
+      const page = await (await browser()).newPage();
+      let answered = 0;
+      await forgeState(page, (s) => {
+        s.realRuns = realRuns === undefined ? [RUN] : realRuns;
+      });
+      await page.route("**/timeline/**", async (route) => {
+        const response = await route.fetch();
+        const view = (await response.json()) as Record<string, unknown>;
+        const { status, json } = timeline(view);
+        await route.fulfill({ response, status, json });
+        answered += 1;
+      });
+      await page.goto(server.url);
+      await page.locator("#frameinfo").filter({ hasText: "frame" }).waitFor();
+      await expect.poll(() => answered, { timeout: 10_000 }).toBeGreaterThan(0);
+      if (drawn) {
+        // The answer was taken as this run's timeline: the replay line is drawn from it.
+        await page.locator("#joininfo").filter({ hasText: "replay:" }).waitFor({ timeout: 10_000 });
+      }
+      await page.waitForRequest("**/api/state", { timeout: 10_000 });
+      await page.waitForTimeout(100);
+      expect(await watermark(page)).toEqual([true, true]);
+      expect(await page.locator("#wmband").textContent()).toBe("MOCK · NOT EVIDENCE");
+      await page.close();
+    }, 60_000);
+  }
+
+  // Issue #824 NB2: a failed refresh drops the held timeline, so an earlier mock: false can
+  // never keep the watermark off. The state's events are trimmed until `trim` is cleared,
+  // which changes the page's timeline key and so makes it fetch /timeline again.
+  const refreshFailures: readonly { label: string; answer: (route: Route) => Promise<void> }[] = [
+    {
+      label: "answers 500 (body saying mock: false)",
+      answer: async (route) => {
+        const response = await route.fetch();
+        const view = (await response.json()) as Record<string, unknown>;
+        await route.fulfill({ response, status: 500, json: { ...view, mock: false } });
+      },
+    },
+    { label: "is aborted", answer: (route) => route.abort() },
+  ];
+  for (const { label, answer } of refreshFailures) {
+    it(`a run shown real goes back to MOCK when its next /timeline ${label}`, async () => {
+      const page = await (await browser()).newPage();
+      let trim = true;
+      let failing = false;
+      let failed = 0;
+      await forgeState(page, (s) => {
+        s.realRuns = [RUN];
+        if (trim) s.events = [];
+      });
+      await page.route("**/timeline/**", async (route) => {
+        if (failing) {
+          await answer(route);
+          failed += 1;
+          return;
+        }
+        const response = await route.fetch();
+        const view = (await response.json()) as Record<string, unknown>;
+        await route.fulfill({ response, json: { ...view, mock: false, watermark: null } });
+      });
+      await page.goto(server.url);
+      // Control: both marks say real, so it is off.
+      await page.locator("#wm").waitFor({ state: "hidden", timeout: 10_000 });
+      expect(await watermark(page)).toEqual([false, false]);
+      // The next refresh fails: the held mock: false is dropped and the watermark is back on.
+      failing = true;
+      trim = false;
+      await expect.poll(() => failed, { timeout: 10_000 }).toBeGreaterThan(0);
+      await page.locator("#wm").waitFor({ state: "visible", timeout: 5_000 });
+      await page.waitForRequest("**/api/state", { timeout: 10_000 });
+      await page.waitForTimeout(100);
+      expect(await watermark(page)).toEqual([true, true]);
+      await page.close();
+    }, 60_000);
+  }
+
   it("between the state and the timeline arriving the watermark stays on; it comes off only once both say real", async () => {
     const page = await (await browser()).newPage();
     await forgeState(page, (s) => {
@@ -413,6 +527,42 @@ describe("scrubber page, two runs", () => {
       expect(await watermark(page)).toEqual([true, true]);
       timeline.release();
       await page.locator("#wm").waitFor({ state: "hidden", timeout: 10_000 });
+    } finally {
+      timeline.release();
+      await page.close();
+    }
+  }, 60_000);
+
+  it("switching away and back drops the held timeline: run-p's earlier mock: false never takes the watermark off", async () => {
+    // Issue #824 NB2: run-p is shown real; the view switches to run-q, whose timeline never
+    // arrives; switching back to run-p must not reuse run-p's earlier view.
+    const page = await (await browser()).newPage();
+    await forgeState(page, (s) => {
+      s.realRuns = [RUN_P, RUN_Q];
+    });
+    const timeline = await timelineSaysRealWhenReleased(page);
+    try {
+      await page.goto(twoRuns.url);
+      await page.locator("#frameinfo").filter({ hasText: "frame" }).waitFor();
+      // Control: run-p's timeline arrives saying real and the state names it: it comes off.
+      timeline.release();
+      await page.locator("#wm").waitFor({ state: "hidden", timeout: 10_000 });
+      // To run-q, whose timeline is held and never answered while we look.
+      timeline.hold();
+      await page.locator("#run").selectOption(RUN_Q);
+      await expect.poll(timeline.pending, { timeout: 10_000 }).toBe(1);
+      expect(await watermark(page)).toEqual([true, true]);
+      // Back to run-p: run-q's answer never came, and run-p's earlier view must not count.
+      await page.locator("#run").selectOption(RUN_P);
+      expect(await watermark(page)).toEqual([true, true]);
+      await expect.poll(timeline.pending, { timeout: 10_000 }).toBe(2);
+      await page.waitForRequest("**/api/state", { timeout: 10_000 });
+      await page.waitForTimeout(100);
+      expect(await watermark(page)).toEqual([true, true]);
+      // run-p's fresh timeline arrives saying real: only now does it come off again.
+      timeline.release();
+      await page.locator("#wm").waitFor({ state: "hidden", timeout: 10_000 });
+      expect(await page.locator("#run").inputValue()).toBe(RUN_P);
     } finally {
       timeline.release();
       await page.close();
