@@ -61,7 +61,11 @@ import type { TaskRegistry } from "../gate/gate.ts";
 import { runGatedTrial } from "../gate/gated-trial.ts";
 import { GATE_TOOL, handleLine, SERVER_NAME } from "../gate/mcp-server.ts";
 import { type AgentLaunchPlan, mcpConfigJson } from "../integrity/launch.ts";
-import { readDirNoFollow, readRegularNoBlock } from "../integrity/nonblocking-read.ts";
+import {
+  type DirScope,
+  openDirNoFollow,
+  readRegularNoBlock,
+} from "../integrity/nonblocking-read.ts";
 import { rtSessionIdFor } from "../integrity/surface.ts";
 import {
   MANIFEST_READ_LIMIT_BYTES,
@@ -230,47 +234,76 @@ interface ScanResult {
  * reported as a regular file) to stand in, deterministically, for a file the trial swaps
  * between the `lstat` and the `open`: what is then opened must still never block.
  */
-export type LstatProbe = (path: string) => Stats;
+export type LstatProbe = (path: string, named?: string) => Stats;
 
 /**
  * Which markers occur in the regular files under `dir`. Symlinks are not followed, and a
- * dir is listed only through `readDirNoFollow` with its `lstat` as the expected inode
+ * dir is listed only through `openDirNoFollow` with its `lstat` as the expected inode
  * (#578 F1): a dir the trial swaps for a symlink (into another trial's root, or `/usr`)
- * between the `lstat` and the listing is refused, which makes the scan incomplete, never
- * redirected. At most `SCAN_LIMIT_BYTES` of file content and `SCAN_LIMIT_ENTRIES` entries.
+ * between the `lstat` and the listing is refused, which makes the scan incomplete.
+ *
+ * Each child (its `lstat`, a dir's open, a file's open) is reached through its parent's
+ * `DirScope`. On Linux that is the parent's open fd, so a swap of an ancestor dir that was
+ * already listed cannot redirect the scan. Without `/proc` (macOS) children are reached by
+ * path and every ancestor is re-checked after each dir listing and each file read: a swap
+ * still in place then is caught (the scan is incomplete and that file's bytes are not
+ * scanned), but a swap made and undone between the open and the re-check is not.
+ *
+ * A listed name whose `lstat` throws makes the scan incomplete. At most `SCAN_LIMIT_BYTES`
+ * of file content and `SCAN_LIMIT_ENTRIES` entries.
+ *
+ * `lstat` (tests only) gets the path the scan really looks up and the entry's path under
+ * `dir`; `limits` lowers the caps, and `limits.byPath` scans as without `/proc`.
  */
 export function scanTree(
   dir: string,
   markers: ReadonlyMap<string, string>,
-  lstat: LstatProbe = lstatSync,
-  /** Tests only: lower the caps. */
-  limits: { readonly bytes?: number; readonly entries?: number } = {},
+  lstat: LstatProbe = (path) => lstatSync(path),
+  /** Tests only: lower the caps; scan by path as without `/proc`. */
+  limits: { readonly bytes?: number; readonly entries?: number; readonly byPath?: boolean } = {},
 ): ScanResult {
   const found = new Set<string>();
   let budget = limits.bytes ?? SCAN_LIMIT_BYTES;
   let entries = limits.entries ?? SCAN_LIMIT_ENTRIES;
   let complete = true;
-  const walk = (path: string) => {
+  /**
+   * `at` is the path looked up (the root, or the parent scope's path for a child: on Linux
+   * through the parent's open fd); `named` is the same entry's path under `dir`.
+   */
+  const walk = (at: string, named: string, parent: DirScope | undefined) => {
     let st: Stats;
     try {
-      st = lstat(path);
+      st = lstat(at, named);
     } catch {
+      // A listed name that cannot be looked up (a non-UTF-8 name decoded lossily, a path
+      // too long, a name gone mid-scan) may hold a marker: the scan is not complete. A
+      // missing root is not a listed name and stays as it was (nothing to scan).
+      if (parent) complete = false;
       return;
     }
     if (st.isSymbolicLink()) {
-      scanBytes(Buffer.from(path), markers, found);
+      scanBytes(Buffer.from(named), markers, found);
       return;
     }
     if (st.isDirectory()) {
-      const listed = readDirNoFollow(path, { maxEntries: Math.max(entries, 0), expect: st });
+      const listed = openDirNoFollow(at, {
+        maxEntries: Math.max(entries, 0),
+        expect: st,
+        ...(parent ? { parent } : {}),
+        ...(limits.byPath ? { byPath: true } : {}),
+      });
       if (!listed.ok) {
         complete = false;
         return;
       }
-      entries -= listed.names.length;
-      for (const name of listed.names) {
-        scanBytes(Buffer.from(name), markers, found);
-        walk(join(path, name));
+      try {
+        entries -= listed.names.length;
+        for (const name of listed.names) {
+          scanBytes(Buffer.from(name), markers, found);
+          walk(listed.scope.child(name), join(named, name), listed.scope);
+        }
+      } finally {
+        listed.close();
       }
       return;
     }
@@ -282,9 +315,10 @@ export function scanTree(
     }
     // The trial's processes may still run: the file can be swapped for a FIFO after the
     // lstat. Open without blocking, re-check on the fd, and read at most what was budgeted.
+    // The open goes through the parent's scope too (on Linux its open fd).
     let fd: number;
     try {
-      fd = openNoBlock(path);
+      fd = openNoBlock(at);
     } catch {
       complete = false;
       return;
@@ -302,6 +336,12 @@ export function scanTree(
         if (n <= 0) break;
         off += n;
       }
+      // By path (no /proc): if an ancestor no longer names the dir that was opened, the
+      // bytes may be another tree's. Drop them, unscanned, and mark the scan incomplete.
+      if (parent && !parent.intact()) {
+        complete = false;
+        return;
+      }
       scanBytes(buf.subarray(0, off), markers, found);
     } catch {
       complete = false;
@@ -309,7 +349,7 @@ export function scanTree(
       closeSync(fd);
     }
   };
-  walk(dir);
+  walk(dir, dir, undefined);
   return { found, complete };
 }
 
@@ -379,7 +419,7 @@ export function openNoBlock(path: string): number {
 export function captureRegularFile(
   workspaceReal: string,
   rel: string,
-  lstat: LstatProbe = lstatSync,
+  lstat: LstatProbe = (p) => lstatSync(p),
 ): Buffer {
   const path = join(workspaceReal, rel);
   let realParent: string;

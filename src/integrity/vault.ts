@@ -41,7 +41,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { readDirNoFollow, readRegularNoBlock } from "./nonblocking-read.ts";
+import { type DirScope, openDirNoFollow, readRegularNoBlock } from "./nonblocking-read.ts";
 
 export const VAULT_FORMAT_VERSION = 1;
 
@@ -711,52 +711,80 @@ export class VerdictVault {
 /**
  * Every non-directory entry under `dir`, as `/`-joined relative paths. Symlinks are listed,
  * not followed (#578 F1): each dir is opened `O_DIRECTORY | O_NOFOLLOW` and must be the dir
- * its `lstat` saw, so a dir swapped for a symlink (to `/usr`, say) is refused, not walked. A
- * refused dir, a vanished dir or more than `VAULT_LIST_LIMIT_ENTRIES` entries adds an
- * `unexpected-file` violation (fail closed) instead of throwing out of the check.
+ * its `lstat` saw, so a dir swapped for a symlink (to `/usr`, say) is refused, not walked.
+ * Each child is reached through its parent's `DirScope`: on Linux the parent's open fd, so
+ * a swap of an ancestor that was already listed cannot redirect the walk either; without
+ * `/proc` (macOS) by path, with every ancestor re-checked after use (`DirScope` says what
+ * that misses). A refused dir, a vanished dir, an ancestor found swapped or more than
+ * `VAULT_LIST_LIMIT_ENTRIES` entries adds an `unexpected-file` violation (fail closed)
+ * instead of throwing out of the check.
  *
- * Exported for tests only: `opts.lstat` may lie (stand in, deterministically, for a dir the
- * agent swaps between the `lstat` and the open), and `opts.limit` lowers the entry cap.
+ * Exported for tests only: `opts.lstat` may lie or act (stand in, deterministically, for a
+ * dir the agent swaps); it gets the path the walk really looks up and the child's path
+ * under `dir`. `opts.limit` lowers the entry cap; `opts.byPath` walks as without `/proc`.
  */
 export function listRunTree(
   dir: string,
   violations: IntegrityViolation[],
-  opts: { readonly lstat?: (path: string) => Stats; readonly limit?: number } = {},
+  opts: {
+    readonly lstat?: (path: string, named: string) => Stats;
+    readonly limit?: number;
+    readonly byPath?: boolean;
+  } = {},
 ): string[] {
-  const lstat = opts.lstat ?? lstatSync;
+  const lstat = opts.lstat ?? ((path: string) => lstatSync(path));
   const out: string[] = [];
   let budget = opts.limit ?? VAULT_LIST_LIMIT_ENTRIES;
-  const walk = (rel: string, expect: Stats | undefined): boolean => {
-    const listed = readDirNoFollow(rel ? join(dir, rel) : dir, {
+  const refuse = (rel: string, code: string) =>
+    violations.push({
+      code: "unexpected-file",
+      path: rel || ".",
+      detail: `directory refused (${code})`,
+    });
+  /** `at` is the path to open: the run dir, or the parent scope's path for this child. */
+  const walk = (
+    rel: string,
+    at: string,
+    expect: Stats | undefined,
+    parent: DirScope | undefined,
+  ): boolean => {
+    const listed = openDirNoFollow(at, {
       maxEntries: budget,
       ...(expect ? { expect } : {}),
+      ...(parent ? { parent } : {}),
+      ...(opts.byPath ? { byPath: true } : {}),
     });
     if (!listed.ok) {
-      violations.push({
-        code: "unexpected-file",
-        path: rel || ".",
-        detail: `directory refused (${listed.code})`,
-      });
+      refuse(rel, listed.code);
       // A refused dir is recorded and its siblings are still listed; only the entry cap
       // stops the whole walk (so the listing never depends on readdir order).
       return listed.code !== "too-many";
     }
-    budget -= listed.names.length;
-    for (const name of listed.names) {
-      const child = rel ? `${rel}/${name}` : name;
-      let st: Stats;
-      try {
-        st = lstat(join(dir, child));
-      } catch {
-        out.push(child); // vanished mid-walk: listed, so an unaccounted name still fails
-        continue;
+    try {
+      budget -= listed.names.length;
+      for (const name of listed.names) {
+        const child = rel ? `${rel}/${name}` : name;
+        // Through this dir's scope: on Linux its open fd, so no ancestor is looked up again.
+        const childAt = listed.scope.child(name);
+        let st: Stats;
+        try {
+          st = lstat(childAt, join(dir, child));
+        } catch {
+          out.push(child); // vanished mid-walk: listed, so an unaccounted name still fails
+          continue;
+        }
+        if (st.isDirectory()) {
+          if (!walk(child, childAt, st, listed.scope)) return false;
+        } else out.push(child);
       }
-      if (st.isDirectory()) {
-        if (!walk(child, st)) return false;
-      } else out.push(child);
+      // By path (no /proc): an ancestor swapped while this dir's children were looked up
+      // is caught here, after the fact; see `DirScope`.
+      if (!listed.scope.intact()) refuse(rel, "swapped");
+      return true;
+    } finally {
+      listed.close();
     }
-    return true;
   };
-  walk("", undefined);
+  walk("", dir, undefined, undefined);
   return out;
 }

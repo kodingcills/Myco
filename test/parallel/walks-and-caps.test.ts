@@ -53,6 +53,19 @@ import { CALC_ORACLE_SOURCES } from "../../src/parallel/throughput.ts";
 
 const UNIX = process.platform !== "win32";
 
+/**
+ * Both ways a walk reaches a child: through the parent's open fd (Linux), and by path with
+ * every ancestor re-checked (no `/proc`, as on macOS). Without `/proc` both rows walk by
+ * path, so macOS runs the by-path walk twice.
+ */
+const MODES = [
+  { name: "via fd", byPath: false },
+  { name: "by path", byPath: true },
+] as const;
+
+/** The real `lstat`, of the path the walk looks up. */
+const LSTAT = (p: string): Stats => lstatSync(p);
+
 let base: string;
 const servers: Server[] = [];
 beforeEach(() => {
@@ -126,208 +139,228 @@ describe.skipIf(!UNIX)("readDirNoFollow", () => {
   });
 });
 
-describe.skipIf(!UNIX)("F1: the vault's run-dir walk never follows a swapped dir", () => {
-  /** A run dir whose `captured` dir the agent swapped for a symlink to `/usr`. */
-  function swappedRunDir(): { dir: string; lying: (p: string) => Stats } {
-    const dir = join(base, "run");
-    files(join(dir, "sealed"), ["ground-truth.json"]);
-    writeFileSync(join(dir, "seal.json"), "{}");
-    symlinkSync("/usr", join(dir, "captured"));
-    // What the walk's lstat saw just before the swap: a directory.
-    const sawDir = lstatSync("/usr");
-    const lying = (p: string): Stats => (p === join(dir, "captured") ? sawDir : lstatSync(p));
-    return { dir, lying };
-  }
+describe.skipIf(!UNIX).each(MODES)(
+  "F1 ($name): the vault's run-dir walk never follows a swapped dir",
+  ({ byPath }) => {
+    /** A run dir whose `captured` dir the agent swapped for a symlink to `/usr`. */
+    function swappedRunDir(): { dir: string; lying: (p: string, named?: string) => Stats } {
+      const dir = join(base, "run");
+      files(join(dir, "sealed"), ["ground-truth.json"]);
+      writeFileSync(join(dir, "seal.json"), "{}");
+      symlinkSync("/usr", join(dir, "captured"));
+      // What the walk's lstat saw just before the swap: a directory.
+      const sawDir = lstatSync("/usr");
+      const lying = (p: string, named?: string): Stats =>
+        named === join(dir, "captured") ? sawDir : lstatSync(p);
+      return { dir, lying };
+    }
 
-  it("refuses the swapped dir with an unexpected-file violation, and lists nothing under it", () => {
-    const { dir, lying } = swappedRunDir();
-    const violations: IntegrityViolation[] = [];
-    const listed = listRunTree(dir, violations, { lstat: lying });
-    expect(listed.sort()).toEqual(["seal.json", "sealed/ground-truth.json"]);
-    expect(violations).toEqual([
-      { code: "unexpected-file", path: "captured", detail: "directory refused (not-directory)" },
-    ]);
-  });
-
-  it("a dir that vanishes mid-walk is a violation, never a throw out of the check", () => {
-    const dir = join(base, "run");
-    files(dir, ["seal.json"]);
-    const sawDir = lstatSync(base);
-    const lying = (p: string): Stats => (p === join(dir, "seal.json") ? sawDir : lstatSync(p));
-    const violations: IntegrityViolation[] = [];
-    expect(() => listRunTree(dir, violations, { lstat: lying })).not.toThrow();
-    expect(violations.map((v) => [v.code, v.path])).toEqual([["unexpected-file", "seal.json"]]);
-  });
-
-  it("a refused dir does not stop the walk: every sibling is still listed, whatever the readdir order", () => {
-    const dir = join(base, "run");
-    const names = Array.from({ length: 20 }, (_, i) => `f${i}`);
-    files(dir, names);
-    symlinkSync("/usr", join(dir, "captured"));
-    const sawDir = lstatSync("/usr");
-    const lying = (p: string): Stats => (p === join(dir, "captured") ? sawDir : lstatSync(p));
-    const violations: IntegrityViolation[] = [];
-    expect(listRunTree(dir, violations, { lstat: lying }).sort()).toEqual([...names].sort());
-    expect(violations.map((v) => v.path)).toEqual(["captured"]);
-  });
-
-  it("a name that vanishes before its lstat is still listed, so an unaccounted name fails", () => {
-    const dir = join(base, "run");
-    files(dir, ["seal.json", "ghost"]);
-    const lying = (p: string): Stats => {
-      if (p === join(dir, "ghost")) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-      return lstatSync(p);
-    };
-    const violations: IntegrityViolation[] = [];
-    expect(listRunTree(dir, violations, { lstat: lying }).sort()).toEqual(["ghost", "seal.json"]);
-    expect(violations).toEqual([]);
-  });
-
-  it("caps the entries it lists (VAULT_LIST_LIMIT_ENTRIES), fail closed", () => {
-    const dir = join(base, "run");
-    files(join(dir, "x"), ["1", "2", "3"]);
-    files(dir, ["seal.json"]);
-    const violations: IntegrityViolation[] = [];
-    listRunTree(dir, violations, { limit: 3 });
-    expect(violations).toEqual([
-      { code: "unexpected-file", path: "x", detail: "directory refused (too-many)" },
-    ]);
-    expect(VAULT_LIST_LIMIT_ENTRIES).toBe(10_000);
-  });
-
-  it("refuses a dir renamed over by another real dir after the lstat (swapped, not a symlink)", () => {
-    // O_NOFOLLOW alone does not catch this: the path still names a real dir, just not the
-    // one the walk's lstat saw. Only the dev/ino check against that lstat refuses it.
-    const dir = join(base, "run");
-    files(join(dir, "captured"), ["planted-a", "planted-b"]);
-    files(dir, ["seal.json"]);
-    files(join(base, "before"), ["x"]);
-    const sawDir = lstatSync(join(base, "before")); // the dir the lstat saw before the swap
-    const lying = (p: string): Stats => (p === join(dir, "captured") ? sawDir : lstatSync(p));
-    const violations: IntegrityViolation[] = [];
-    expect(listRunTree(dir, violations, { lstat: lying })).toEqual(["seal.json"]);
-    expect(violations).toEqual([
-      { code: "unexpected-file", path: "captured", detail: "directory refused (swapped)" },
-    ]);
-  });
-
-  it("the entry cap stops the whole walk: one too-many, no further dir is listed", () => {
-    const dir = join(base, "run");
-    for (const d of ["a", "b", "c"]) files(join(dir, d), ["1", "2"]);
-    const violations: IntegrityViolation[] = [];
-    // The root's 3 names leave a budget of 1, so the first subdir is too-many and the walk
-    // stops there: its siblings are never opened (a huge tree cannot stall it dir by dir).
-    expect(listRunTree(dir, violations, { limit: 4 })).toEqual([]);
-    expect(violations).toHaveLength(1);
-    expect(violations[0]?.detail).toBe("directory refused (too-many)");
-  });
-
-  it("checkIntegrity on a real vault: a captured dir over the entry cap is refused, never listed in full", () => {
-    const vault = new VerdictVault({
-      root: join(base, "vault"),
-      key: newVaultKey(),
-      agentRoots: [],
+    it("refuses the swapped dir with an unexpected-file violation, and lists nothing under it", () => {
+      const { dir, lying } = swappedRunDir();
+      const violations: IntegrityViolation[] = [];
+      const listed = listRunTree(dir, violations, { lstat: lying, byPath });
+      expect(listed.sort()).toEqual(["seal.json", "sealed/ground-truth.json"]);
+      expect(violations).toEqual([
+        { code: "unexpected-file", path: "captured", detail: "directory refused (not-directory)" },
+      ]);
     });
-    const receipt = vault.seal("run-1", {
-      groundTruth: { cell: "B2", value: 42 },
-      fixtures: { "fixture.csv": Buffer.from("a,b\n1,2\n") },
-      oracle: { id: "fam@1", sourceFiles: CALC_ORACLE_SOURCES },
+
+    it("a dir that vanishes mid-walk is a violation, never a throw out of the check", () => {
+      const dir = join(base, "run");
+      files(dir, ["seal.json"]);
+      const sawDir = lstatSync(base);
+      const lying = (p: string, named?: string): Stats =>
+        named === join(dir, "seal.json") ? sawDir : lstatSync(p);
+      const violations: IntegrityViolation[] = [];
+      expect(() => listRunTree(dir, violations, { lstat: lying, byPath })).not.toThrow();
+      expect(violations.map((v) => [v.code, v.path])).toEqual([["unexpected-file", "seal.json"]]);
     });
-    vault.markAgentStopped("run-1");
-    vault.capture("run-1", { "persisted/sheet.csv": Buffer.from("a,b\n1,42\n") });
-    const planted = join(base, "vault", "run-1", "captured");
-    for (let i = 0; i <= VAULT_LIST_LIMIT_ENTRIES; i++) writeFileSync(join(planted, `p${i}`), "");
-    const r = vault.checkIntegrity("run-1", receipt);
-    expect(r.ok).toBe(false);
-    const violations = r.ok ? [] : r.violations;
-    expect(violations).toContainEqual({
-      code: "unexpected-file",
-      path: "captured",
-      detail: "directory refused (too-many)",
+
+    it("a refused dir does not stop the walk: every sibling is still listed, whatever the readdir order", () => {
+      const dir = join(base, "run");
+      const names = Array.from({ length: 20 }, (_, i) => `f${i}`);
+      files(dir, names);
+      symlinkSync("/usr", join(dir, "captured"));
+      const sawDir = lstatSync("/usr");
+      const lying = (p: string, named?: string): Stats =>
+        named === join(dir, "captured") ? sawDir : lstatSync(p);
+      const violations: IntegrityViolation[] = [];
+      expect(listRunTree(dir, violations, { lstat: lying, byPath }).sort()).toEqual(
+        [...names].sort(),
+      );
+      expect(violations.map((v) => v.path)).toEqual(["captured"]);
     });
-    // One coded refusal, not 10,001 unexpected-file violations.
-    expect(violations.length).toBeLessThan(20);
-  });
 
-  it("checkIntegrity on a real vault refuses a captured dir swapped for a symlink", () => {
-    const vault = new VerdictVault({
-      root: join(base, "vault"),
-      key: newVaultKey(),
-      agentRoots: [],
+    it("a name that vanishes before its lstat is still listed, so an unaccounted name fails", () => {
+      const dir = join(base, "run");
+      files(dir, ["seal.json", "ghost"]);
+      const lying = (p: string, named?: string): Stats => {
+        if (named === join(dir, "ghost"))
+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        return lstatSync(p);
+      };
+      const violations: IntegrityViolation[] = [];
+      expect(listRunTree(dir, violations, { lstat: lying, byPath }).sort()).toEqual([
+        "ghost",
+        "seal.json",
+      ]);
+      expect(violations).toEqual([]);
     });
-    const receipt = vault.seal("run-1", {
-      groundTruth: { cell: "B2", value: 42 },
-      fixtures: { "fixture.csv": Buffer.from("a,b\n1,2\n") },
-      oracle: { id: "fam@1", sourceFiles: CALC_ORACLE_SOURCES },
+
+    it("caps the entries it lists (VAULT_LIST_LIMIT_ENTRIES), fail closed", () => {
+      const dir = join(base, "run");
+      files(join(dir, "x"), ["1", "2", "3"]);
+      files(dir, ["seal.json"]);
+      const violations: IntegrityViolation[] = [];
+      listRunTree(dir, violations, { limit: 3, byPath });
+      expect(violations).toEqual([
+        { code: "unexpected-file", path: "x", detail: "directory refused (too-many)" },
+      ]);
+      expect(VAULT_LIST_LIMIT_ENTRIES).toBe(10_000);
     });
-    vault.markAgentStopped("run-1");
-    vault.capture("run-1", { "persisted/sheet.csv": Buffer.from("a,b\n1,42\n") });
-    const runDir = join(base, "vault", "run-1");
-    rmSync(join(runDir, "captured"), { recursive: true, force: true });
-    symlinkSync("/usr", join(runDir, "captured"));
-    const r = vault.checkIntegrity("run-1", receipt);
-    expect(r.ok).toBe(false);
-    // Bounded: the walk lists the symlink, it never walks /usr (94,313 violations in #561).
-    expect(r.ok ? 0 : r.violations.length).toBeLessThan(20);
-  });
-});
 
-describe.skipIf(!UNIX)("F1: the pool's marker scan never follows a swapped dir", () => {
-  it("a dir swapped for a symlink into another trial's tree is refused: incomplete, no foreign marker", () => {
-    const mine = join(base, "mine");
-    const theirs = join(base, "theirs");
-    files(mine, ["own.txt"]);
-    writeFileSync(join(mine, "own.txt"), "MARK-MINE");
-    files(theirs, ["note.txt"]);
-    writeFileSync(join(theirs, "note.txt"), "MARK-THEIRS");
-    symlinkSync(theirs, join(mine, "sub"));
-    const sawDir = lstatSync(theirs); // what the lstat saw before the swap
-    const lying = (p: string): Stats => (p === join(mine, "sub") ? sawDir : lstatSync(p));
-    const markers = new Map([
-      ["me", "MARK-MINE"],
-      ["them", "MARK-THEIRS"],
-    ]);
-    const r = scanTree(mine, markers, lying);
-    expect(r.complete).toBe(false);
-    expect([...r.found]).toEqual(["me"]);
-  });
+    it("refuses a dir renamed over by another real dir after the lstat (swapped, not a symlink)", () => {
+      // O_NOFOLLOW alone does not catch this: the path still names a real dir, just not the
+      // one the walk's lstat saw. Only the dev/ino check against that lstat refuses it.
+      const dir = join(base, "run");
+      files(join(dir, "captured"), ["planted-a", "planted-b"]);
+      files(dir, ["seal.json"]);
+      files(join(base, "before"), ["x"]);
+      const sawDir = lstatSync(join(base, "before")); // the dir the lstat saw before the swap
+      const lying = (p: string, named?: string): Stats =>
+        named === join(dir, "captured") ? sawDir : lstatSync(p);
+      const violations: IntegrityViolation[] = [];
+      expect(listRunTree(dir, violations, { lstat: lying, byPath })).toEqual(["seal.json"]);
+      expect(violations).toEqual([
+        { code: "unexpected-file", path: "captured", detail: "directory refused (swapped)" },
+      ]);
+    });
 
-  it("a dir renamed over by another trial's real dir after the lstat is refused (swapped)", () => {
-    // Not a symlink, so O_NOFOLLOW does not catch it; the dev/ino check against the lstat does.
-    const mine = join(base, "mine");
-    files(mine, ["own.txt"]);
-    writeFileSync(join(mine, "own.txt"), "MARK-MINE");
-    files(join(mine, "sub"), ["note.txt"]);
-    writeFileSync(join(mine, "sub", "note.txt"), "MARK-THEIRS"); // the dir renamed in
-    files(join(base, "before"), ["x"]);
-    const sawDir = lstatSync(join(base, "before")); // the dir the lstat saw before the swap
-    const lying = (p: string): Stats => (p === join(mine, "sub") ? sawDir : lstatSync(p));
-    const markers = new Map([
-      ["me", "MARK-MINE"],
-      ["them", "MARK-THEIRS"],
-    ]);
-    const r = scanTree(mine, markers, lying);
-    expect(r.complete).toBe(false);
-    expect([...r.found]).toEqual(["me"]);
-  });
+    it("the entry cap stops the whole walk: one too-many, no further dir is listed", () => {
+      const dir = join(base, "run");
+      for (const d of ["a", "b", "c"]) files(join(dir, d), ["1", "2"]);
+      const violations: IntegrityViolation[] = [];
+      // The root's 3 names leave a budget of 1, so the first subdir is too-many and the walk
+      // stops there: its siblings are never opened (a huge tree cannot stall it dir by dir).
+      expect(listRunTree(dir, violations, { limit: 4, byPath })).toEqual([]);
+      expect(violations).toHaveLength(1);
+      expect(violations[0]?.detail).toBe("directory refused (too-many)");
+    });
 
-  it("the entry cap is for the whole tree, not per dir", () => {
-    const t = join(base, "t");
-    for (const d of ["a", "b", "c"]) files(join(t, d), ["1", "2"]);
-    const markers = new Map([["me", "nope"]]);
-    // 3 + 2 + 2 + 2 = 9 entries; every single dir is under 5, the tree is not.
-    expect(scanTree(t, markers, lstatSync, { entries: 5 }).complete).toBe(false);
-    expect(scanTree(t, markers, lstatSync, { entries: 9 }).complete).toBe(true);
-  });
+    it("checkIntegrity on a real vault: a captured dir over the entry cap is refused, never listed in full", () => {
+      const vault = new VerdictVault({
+        root: join(base, "vault"),
+        key: newVaultKey(),
+        agentRoots: [],
+      });
+      const receipt = vault.seal("run-1", {
+        groundTruth: { cell: "B2", value: 42 },
+        fixtures: { "fixture.csv": Buffer.from("a,b\n1,2\n") },
+        oracle: { id: "fam@1", sourceFiles: CALC_ORACLE_SOURCES },
+      });
+      vault.markAgentStopped("run-1");
+      vault.capture("run-1", { "persisted/sheet.csv": Buffer.from("a,b\n1,42\n") });
+      const planted = join(base, "vault", "run-1", "captured");
+      for (let i = 0; i <= VAULT_LIST_LIMIT_ENTRIES; i++) writeFileSync(join(planted, `p${i}`), "");
+      const r = vault.checkIntegrity("run-1", receipt);
+      expect(r.ok).toBe(false);
+      const violations = r.ok ? [] : r.violations;
+      expect(violations).toContainEqual({
+        code: "unexpected-file",
+        path: "captured",
+        detail: "directory refused (too-many)",
+      });
+      // One coded refusal, not 10,001 unexpected-file violations.
+      expect(violations.length).toBeLessThan(20);
+    });
 
-  it("caps the entries it scans (SCAN_LIMIT_ENTRIES), so a huge tree is incomplete, not stalled", () => {
-    files(join(base, "t"), ["1", "2", "3"]);
-    const markers = new Map([["me", "nope"]]);
-    expect(scanTree(join(base, "t"), markers, lstatSync, { entries: 2 }).complete).toBe(false);
-    expect(scanTree(join(base, "t"), markers, lstatSync, { entries: 3 }).complete).toBe(true);
-    expect(SCAN_LIMIT_ENTRIES).toBe(100_000);
-  });
-});
+    it("checkIntegrity on a real vault refuses a captured dir swapped for a symlink", () => {
+      const vault = new VerdictVault({
+        root: join(base, "vault"),
+        key: newVaultKey(),
+        agentRoots: [],
+      });
+      const receipt = vault.seal("run-1", {
+        groundTruth: { cell: "B2", value: 42 },
+        fixtures: { "fixture.csv": Buffer.from("a,b\n1,2\n") },
+        oracle: { id: "fam@1", sourceFiles: CALC_ORACLE_SOURCES },
+      });
+      vault.markAgentStopped("run-1");
+      vault.capture("run-1", { "persisted/sheet.csv": Buffer.from("a,b\n1,42\n") });
+      const runDir = join(base, "vault", "run-1");
+      rmSync(join(runDir, "captured"), { recursive: true, force: true });
+      symlinkSync("/usr", join(runDir, "captured"));
+      const r = vault.checkIntegrity("run-1", receipt);
+      expect(r.ok).toBe(false);
+      // Bounded: the walk lists the symlink, it never walks /usr (94,313 violations in #561).
+      expect(r.ok ? 0 : r.violations.length).toBeLessThan(20);
+    });
+  },
+);
+
+describe.skipIf(!UNIX).each(MODES)(
+  "F1 ($name): the pool's marker scan never follows a swapped dir",
+  ({ byPath }) => {
+    it("a dir swapped for a symlink into another trial's tree is refused: incomplete, no foreign marker", () => {
+      const mine = join(base, "mine");
+      const theirs = join(base, "theirs");
+      files(mine, ["own.txt"]);
+      writeFileSync(join(mine, "own.txt"), "MARK-MINE");
+      files(theirs, ["note.txt"]);
+      writeFileSync(join(theirs, "note.txt"), "MARK-THEIRS");
+      symlinkSync(theirs, join(mine, "sub"));
+      const sawDir = lstatSync(theirs); // what the lstat saw before the swap
+      const lying = (p: string, named?: string): Stats =>
+        named === join(mine, "sub") ? sawDir : lstatSync(p);
+      const markers = new Map([
+        ["me", "MARK-MINE"],
+        ["them", "MARK-THEIRS"],
+      ]);
+      const r = scanTree(mine, markers, lying, { byPath });
+      expect(r.complete).toBe(false);
+      expect([...r.found]).toEqual(["me"]);
+    });
+
+    it("a dir renamed over by another trial's real dir after the lstat is refused (swapped)", () => {
+      // Not a symlink, so O_NOFOLLOW does not catch it; the dev/ino check against the lstat does.
+      const mine = join(base, "mine");
+      files(mine, ["own.txt"]);
+      writeFileSync(join(mine, "own.txt"), "MARK-MINE");
+      files(join(mine, "sub"), ["note.txt"]);
+      writeFileSync(join(mine, "sub", "note.txt"), "MARK-THEIRS"); // the dir renamed in
+      files(join(base, "before"), ["x"]);
+      const sawDir = lstatSync(join(base, "before")); // the dir the lstat saw before the swap
+      const lying = (p: string, named?: string): Stats =>
+        named === join(mine, "sub") ? sawDir : lstatSync(p);
+      const markers = new Map([
+        ["me", "MARK-MINE"],
+        ["them", "MARK-THEIRS"],
+      ]);
+      const r = scanTree(mine, markers, lying, { byPath });
+      expect(r.complete).toBe(false);
+      expect([...r.found]).toEqual(["me"]);
+    });
+
+    it("the entry cap is for the whole tree, not per dir", () => {
+      const t = join(base, "t");
+      for (const d of ["a", "b", "c"]) files(join(t, d), ["1", "2"]);
+      const markers = new Map([["me", "nope"]]);
+      // 3 + 2 + 2 + 2 = 9 entries; every single dir is under 5, the tree is not.
+      expect(scanTree(t, markers, LSTAT, { entries: 5, byPath }).complete).toBe(false);
+      expect(scanTree(t, markers, LSTAT, { entries: 9, byPath }).complete).toBe(true);
+    });
+
+    it("caps the entries it scans (SCAN_LIMIT_ENTRIES), so a huge tree is incomplete, not stalled", () => {
+      files(join(base, "t"), ["1", "2", "3"]);
+      const markers = new Map([["me", "nope"]]);
+      expect(scanTree(join(base, "t"), markers, LSTAT, { entries: 2, byPath }).complete).toBe(
+        false,
+      );
+      expect(scanTree(join(base, "t"), markers, LSTAT, { entries: 3, byPath }).complete).toBe(true);
+      expect(SCAN_LIMIT_ENTRIES).toBe(100_000);
+    });
+  },
+);
 
 describe.skipIf(!UNIX)("N1: a unix socket is not-regular, never missing", () => {
   it("readRegularNoBlock refuses a socket as not-regular", async () => {

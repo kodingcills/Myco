@@ -98,7 +98,7 @@ export function readRegularNoBlock(path: string, opts: NoBlockReadOptions): NoBl
   }
 }
 
-/** Why a directory read was refused (#578 F1). */
+/** Why a directory read was refused (#578 F1). `missing` covers every other open error. */
 export type NoFollowDirRefusal = "missing" | "not-directory" | "swapped" | "too-many";
 
 export type NoFollowDir =
@@ -121,27 +121,94 @@ const DIR_FLAGS =
   (constants.O_NOFOLLOW ?? 0) |
   (constants.O_NONBLOCK ?? 0);
 
-/** Linux: list the dir through its open fd, so a later swap of the path cannot redirect it. */
+/** Linux: a dir is listed, and its children reached, through its open fd. */
 const FD_DIR = process.platform === "linux" && existsSync("/proc/self/fd") ? "/proc/self/fd" : null;
 
+/** One dir a by-path walk opened: its path and the dir (device, inode) it named then. */
+export interface OpenedLink {
+  readonly path: string;
+  readonly dev: number;
+  readonly ino: number;
+}
+
 /**
- * List a directory without following a symlink at its path, and without being redirected by
- * a swap (#578 F1). A walk that decides to recurse from an `lstat` (or a `readdir` d_type)
- * and then re-opens the child by path can be led anywhere: a same-uid agent that swaps a dir
- * for a symlink to `/usr` between the two steps makes the walk list all of `/usr`.
+ * Where a walk reaches the entries of a dir it opened (#578 F1, round 2).
  *
- * - open the path `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`: a symlink or a non-dir is refused
- *   at once (`not-directory`), and nothing that could block is opened;
+ * - `fd` (Linux, `/proc` mounted): a child is `/proc/self/fd/<dirfd>/<name>`. That path
+ *   resolves through the open fd of the dir that was listed, so no ancestor path is ever
+ *   looked up again: a swap of the dir, or of any ancestor, for a symlink (or another dir)
+ *   cannot redirect the child's `lstat` or its open. The dir's fd stays open until `close()`.
+ * - `path` (no `/proc`: macOS, or a test that asks for it): a child is `<dir path>/<name>`,
+ *   looked up by path. `chain` holds every dir from the walk's root to this one as it was
+ *   opened, and `intact()` re-`lstat`s each of them: a dir or an ancestor that no longer
+ *   names the dir that was opened is caught. This is a check after use: a swap that is made
+ *   and undone between the child's open and the `intact()` call is not caught.
+ */
+export interface DirScope {
+  readonly via: "fd" | "path";
+  /** The path the walk `lstat`s and opens for the entry `name` of this dir. */
+  readonly child: (name: string) => string;
+  /** `fd`: always true (nothing is reached by path). `path`: every dir in `chain` is unswapped. */
+  readonly intact: () => boolean;
+  /** `path` only: the dirs from the walk's root to this one, as opened. Empty for `fd`. */
+  readonly chain: readonly OpenedLink[];
+}
+
+export interface OpenDirOptions extends NoFollowDirOptions {
+  /** The scope of the dir this one was listed in. Its `via` is kept; its chain extended. */
+  readonly parent?: DirScope;
+  /** Tests only: reach children by path (`via: "path"`), as without `/proc`. */
+  readonly byPath?: boolean;
+}
+
+export type OpenedDir =
+  | {
+      readonly ok: true;
+      readonly names: readonly string[];
+      readonly stat: Stats;
+      readonly scope: DirScope;
+      /** Closes the dir's fd (`fd` scope). Call it once the dir's children are done. */
+      readonly close: () => void;
+    }
+  | { readonly ok: false; readonly code: NoFollowDirRefusal; readonly error?: unknown };
+
+/** True when every dir in `chain` is still at its path: a directory with the same dev/ino. */
+function chainIntact(chain: readonly OpenedLink[]): boolean {
+  for (const link of chain) {
+    try {
+      const st = lstatSync(link.path);
+      if (!st.isDirectory() || st.dev !== link.dev || st.ino !== link.ino) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Open and list a directory without following a symlink at its path, and without being
+ * redirected by a swap (#578 F1). A walk that decides to recurse from an `lstat` and then
+ * re-opens the child by its full path can be led anywhere: a same-uid agent that swaps the
+ * child, or any dir above it, for a symlink to `/usr` between the two steps makes the walk
+ * list all of `/usr`.
+ *
+ * - open `path` `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`: a symlink or a non-dir is refused
+ *   at once (`not-directory`), and nothing that could block is opened. A walk passes the
+ *   path its parent's scope gives (`parent.child(name)`), so with an `fd` scope the open
+ *   goes through the parent's fd, never through an ancestor's path;
  * - `fstat` the fd: a directory, and the same dir as the caller's `lstat` when one is given
  *   (`swapped`);
- * - read the entries from that fd (Linux: `/proc/self/fd/<fd>`, which names the opened dir
- *   itself, never the path); elsewhere read by path and re-`lstat` afterwards, refusing a
- *   path that no longer names the opened dir (`swapped`);
+ * - read the entries: `fd` scope, from `/proc/self/fd/<fd>` (the opened dir itself);
+ *   `path` scope, by path, then refuse (`swapped`) unless this dir and every ancestor still
+ *   names the dir that was opened (see `DirScope` for what that does not catch);
  * - stop after `maxEntries + 1` entries (`too-many`), so a huge tree cannot stall the walk.
  *
- * `.` and `..` are never returned. Every refusal is immediate and carries a code.
+ * `.` and `..` are never returned. Every refusal is immediate and carries a code. An `fd`
+ * scope holds one fd per open dir level; past the process's fd limit the open fails and is
+ * refused (`missing`), so a too-deep tree is refused, never walked by path.
  */
-export function readDirNoFollow(path: string, opts: NoFollowDirOptions): NoFollowDir {
+export function openDirNoFollow(path: string, opts: OpenDirOptions): OpenedDir {
+  const via = opts.parent?.via ?? (opts.byPath || !FD_DIR ? "path" : "fd");
   let fd: number;
   try {
     fd = openSync(path, DIR_FLAGS);
@@ -153,13 +220,15 @@ export function readDirNoFollow(path: string, opts: NoFollowDirOptions): NoFollo
       error,
     };
   }
+  let keep = false;
   try {
     const stat = fstatSync(fd);
     if (!stat.isDirectory()) return { ok: false, code: "not-directory" };
     if (opts.expect && (stat.ino !== opts.expect.ino || stat.dev !== opts.expect.dev))
       return { ok: false, code: "swapped" };
     const names: string[] = [];
-    const dir = opendirSync(FD_DIR ? `${FD_DIR}/${fd}` : path);
+    const self = `${FD_DIR}/${fd}`;
+    const dir = opendirSync(via === "fd" ? self : path);
     try {
       for (let e = dir.readSync(); e !== null; e = dir.readSync()) {
         // `.` and `..` never come back: libuv's readdir skips them (the "no . or .." test).
@@ -169,15 +238,38 @@ export function readDirNoFollow(path: string, opts: NoFollowDirOptions): NoFollo
     } finally {
       dir.closeSync();
     }
-    if (!FD_DIR) {
-      const after = lstatSync(path);
-      if (!after.isDirectory() || after.ino !== stat.ino || after.dev !== stat.dev)
-        return { ok: false, code: "swapped" };
-    }
-    return { ok: true, names, stat };
+    const chain: readonly OpenedLink[] =
+      via === "path" ? [...(opts.parent?.chain ?? []), { path, dev: stat.dev, ino: stat.ino }] : [];
+    if (via === "path" && !chainIntact(chain)) return { ok: false, code: "swapped" };
+    const scope: DirScope =
+      via === "fd"
+        ? { via, chain, child: (name) => `${self}/${name}`, intact: () => true }
+        : { via, chain, child: (name) => `${path}/${name}`, intact: () => chainIntact(chain) };
+    keep = via === "fd";
+    const opened = fd;
+    return {
+      ok: true,
+      names,
+      stat,
+      scope,
+      close: () => {
+        if (!keep) return;
+        keep = false;
+        closeSync(opened);
+      },
+    };
   } catch (error) {
+    keep = false;
     return { ok: false, code: "missing", error };
   } finally {
-    closeSync(fd);
+    if (!keep) closeSync(fd);
   }
+}
+
+/** `openDirNoFollow` for one dir: list it and close it. */
+export function readDirNoFollow(path: string, opts: OpenDirOptions): NoFollowDir {
+  const r = openDirNoFollow(path, opts);
+  if (!r.ok) return r;
+  r.close();
+  return { ok: true, names: r.names, stat: r.stat };
 }
