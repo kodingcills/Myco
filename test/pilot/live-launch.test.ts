@@ -2727,6 +2727,51 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
         : `${sc.outcome ?? sc.code}${sc.trialEnded ? "+ended" : ""}`;
     });
 
+  it("#833 D3: a recorded LOSS (stall-run) on a call the agent never saw answered: the account check's fault stands and the log names the loss cause", async () => {
+    const vm = fakeVm();
+    const claude = actuatorClaude((n) =>
+      n === 1
+        ? {
+            connect: hcu({
+              outcomes: ["delivered-stalled", "delivered-stalled", "delivered-stalled"],
+            }),
+            calls: [
+              ["screenshot"],
+              ["click", { x: 1, y: 1 }],
+              ["click", { x: 2, y: 2 }],
+              // The third stall latches the loss; the agent stops before reading its reply.
+              ["click", { x: 3, y: 3 }],
+            ],
+            claim: "NOT DONE",
+            abandonLast: true,
+          }
+        : healthy,
+    );
+    const out = tmp();
+    const d = deps(vm, claude);
+    const r = await launchR1Live(r1Opts(one(), out), d);
+    expect(r.result).toMatchObject({ status: "complete", ran: 1, faulted: 1, stopCode: null });
+    expect(deployAttempts(out, "fc-v1-001")).toEqual([
+      {
+        key: k1,
+        supersedes: null,
+        outcome: "harness-fault",
+        harnessClass: "transport-error",
+        faultMessage: expect.stringMatching(/^the actuator's record accounts for 4 call\(s\)/),
+      },
+      { key: k2, supersedes: k1, outcome: "decided", harnessClass: null, faultMessage: undefined },
+    ]);
+    expect(readActuatorRecord(join(out, "trials", k1))).toEqual({
+      state: "lost",
+      cause: "stall-run",
+    });
+    expect(d.lines.filter((l) => l.includes("hcu-loss:"))).toEqual([
+      `${k1}: ${HCU_LOSS_LOG("stall-run")}`,
+    ]);
+    expect(reads(vm, k1)).toBe(1);
+    expect(d.lines.join("\n")).not.toContain("secret-path");
+  });
+
   it("#833 D4: a loss THEN a policy end (invalid call), then DONE: the trial end never masks the loss, a fault", async () => {
     const { claude, out } = await lossOnce(
       {
