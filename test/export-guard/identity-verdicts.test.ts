@@ -618,7 +618,12 @@ describe("#609 r3 D2: U's schema keys come from the JSON schemas, every type", H
     ...stringValues(clean.record),
     ...stringValues(clean.manifest),
     ...stringValues(candidate().episode),
-  ].map(identityFold);
+  ]
+    // A digest is not checked (a content address, never input), so it excludes no line.
+    .filter(
+      (v) => !/^(h-[0-9a-f]{60}|[0-9a-f]{64}|(episodes|blobs)\/[0-9a-f]{64}\.[a-z]+)$/.test(v),
+    )
+    .map(identityFold);
   const heldByValue = (line: string) => CLEAN_VALUES.some((v) => v.includes(identityFold(line)));
 
   /** The same value with every string leaf blanked: only a key can hold a configured string. */
@@ -631,17 +636,19 @@ describe("#609 r3 D2: U's schema keys come from the JSON schemas, every type", H
   }
 
   it("(a) every key path of both schemas: its name and each piece, clean candidate exports AND validates", () => {
-    const keyOnly = KEY_LINES.filter((l) => !heldByValue(l));
+    // A line with a digit (`56` of `sha256`) can sit in the manifest's `createdAt`, which is the
+    // clock's time, so it is left to the keys-only test below.
+    const keyOnly = KEY_LINES.filter((l) => !heldByValue(l) && !/[0-9]/.test(l));
     const failed: string[] = [];
     for (const line of keyOnly) {
       const r = attempt(candidate(), hygieneFor([line]));
       if (r.refused !== null || r.valid.length > 0) failed.push(line);
     }
     expect(KEY_LINES.length).toBeGreaterThan(300);
-    // Lines that also sit in a clean VALUE (`ORACLE_PASS`, `calc-record-edit`, the grader's
-    // version, the arm) are refused for that value, as before: a value is checked. The rest
-    // sit only in schema keys, and every one of them exports and validates.
-    expect(keyOnly.length).toBeGreaterThan(250);
+    // Lines that also sit in a clean checked VALUE (`ORACLE_PASS`, `calc-record-edit`, the
+    // grader's version, the arm) are refused for that value, as before: a value is checked. The
+    // rest sit only in schema keys, and every one of them exports and validates.
+    expect(keyOnly.length).toBeGreaterThan(700);
     expect(failed).toEqual([]);
   });
 
