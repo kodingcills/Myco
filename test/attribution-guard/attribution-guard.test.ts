@@ -3,7 +3,7 @@
 // throwaway git repository under the OS temp directory (never this checkout).
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -140,8 +140,9 @@ function repoWith(commitFixtures: readonly string[]): { cwd: string; base: strin
 function runGuard(
   cwd: string,
   env: Record<string, string>,
+  script: string = SCRIPT,
 ): { status: number | null; out: string } {
-  const res = spawnSync(process.execPath, [SCRIPT], {
+  const res = spawnSync(process.execPath, [script], {
     cwd,
     env: { PATH: GIT_ENV.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", ...env },
     encoding: "utf8",
@@ -286,5 +287,27 @@ describe("attribution-guard CLI", () => {
     const r = runGuard(cwd, cleanPr("0".repeat(40), head));
     expect(r.out).toContain("ATTRIBUTION GUARD ERROR");
     expect(r.status).toBe(2);
+  });
+
+  // #801 (N4): node runs the module from its real path while process.argv[1] keeps the
+  // symlinked one, so the old raw comparison skipped the check and exited 0 for any input.
+  it("run through a symlinked directory it still checks: dirty exit 1, clean exit 0", () => {
+    const linkDir = mkdtempSync(join(tmpdir(), "attribution-guard-link-"));
+    tmpDirs.push(linkDir);
+    const repoRoot = join(import.meta.dirname, "..", "..");
+    symlinkSync(repoRoot, join(linkDir, "repo"), "dir");
+    const linked = join(linkDir, "repo", ".github", "scripts", "attribution-guard.ts");
+    expect(realpathSync(linked)).toBe(realpathSync(SCRIPT));
+    expect(linked).not.toBe(realpathSync(linked));
+
+    const dirty = repoWith([...CLEAN_COMMITS.slice(0, 1), "dirty-trailer-claude"]);
+    const d = runGuard(dirty.cwd, cleanPr(dirty.base, dirty.head), linked);
+    expect(d.out).toContain("ATTRIBUTION GUARD FAILED: 1 finding(s)");
+    expect(d.status).toBe(1);
+
+    const clean = repoWith(CLEAN_COMMITS);
+    const c = runGuard(clean.cwd, cleanPr(clean.base, clean.head), linked);
+    expect(c.out).toContain("ATTRIBUTION GUARD OK");
+    expect(c.status).toBe(0);
   });
 });
