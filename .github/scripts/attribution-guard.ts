@@ -20,7 +20,7 @@
 // writes nothing but its report on stdout/stderr.
 
 import { spawnSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { isEntryPoint } from "../../scripts/entry-point.ts";
 
 export type FindingCode =
   | "co-author-trailer"
@@ -146,6 +146,8 @@ export function main(env: NodeJS.ProcessEnv, cwd: string): number {
   return 0;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Real paths on both sides (#801): a run through a symlinked path still checks; when it cannot
+// be decided, nothing runs and the exit is 1 (ENTRY_UNDECIDED), never a silent 0.
+if (isEntryPoint(import.meta.url)) {
   process.exitCode = main(process.env, process.cwd());
 }
