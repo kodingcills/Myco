@@ -26,6 +26,7 @@
  * values stay equal; a guessed exact input can be confirmed (as in #553).
  */
 import { createHash } from "node:crypto";
+import { datasetRecordSchema } from "../../schemas/dataset-export.ts";
 import { LOCAL_PROCESS_BACKEND } from "../desktops/local-process.ts";
 import { malformedHash, skipsIdentityCheck } from "../export-guard/hash-like.ts";
 import {
@@ -44,6 +45,7 @@ import {
   EPISODE_WRITER,
   type Episode,
   episodeIdOf,
+  episodeMirrorSchema,
 } from "./episode.ts";
 
 export const CLOSED_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -449,22 +451,15 @@ function stringLeaves(value: unknown, joined: readonly JoinedIdentity[] = []): L
   return out;
 }
 
-/** The templated paths of a field table and every object path above them (its schema keys). */
-const schemaPathsCache = new WeakMap<object, ReadonlySet<string>>();
-function schemaPaths(table: Readonly<Record<string, Treatment>>): ReadonlySet<string> {
-  let s = schemaPathsCache.get(table);
-  if (s === undefined) {
-    const all = new Set<string>();
-    for (const p of Object.keys(table)) {
-      // `$.a.b[].c` gives `$.a`, `$.a.b`, `$.a.b[]` and `$.a.b[].c`.
-      for (let i = 1; i <= p.length; i++)
-        if (i === p.length || p[i] === "." || p[i] === "[") all.add(p.slice(0, i));
-    }
-    s = all;
-    schemaPathsCache.set(table, s);
-  }
-  return s;
-}
+/**
+ * Track U's schema keys (#609 round 3, D2): every key path the episode mirror's and the record's
+ * JSON schemas name (templated, `[]` for an array item), taken from the SCHEMAS, as the manifest's
+ * are. Not from the field tables: those list string fields only, so the key of a number, boolean
+ * or object field (`$.harness.cost.outputTokens`, `$.desktop.networkEnforced`) was checked as
+ * input and a clean export was refused for a configured name inside it.
+ */
+export const EPISODE_SCHEMA_KEYS: ReadonlySet<string> = schemaKeyPaths(episodeMirrorSchema);
+export const RECORD_SCHEMA_KEYS: ReadonlySet<string> = schemaKeyPaths(datasetRecordSchema);
 
 /** Strings of a closed episode outside their closed output grammar (paths, never values). */
 export function openEpisodeStrings(ep: unknown): string[] {
@@ -502,12 +497,15 @@ export function joinedIdentity(
   table: "episode" | "record" = "episode",
 ): Array<{ readonly kind: string; readonly path: string }> {
   const fields = table === "episode" ? EPISODE_FIELD_TREATMENT : RECORD_FIELD_TREATMENT;
-  const keys = schemaPaths(fields);
+  const keys = table === "episode" ? EPISODE_SCHEMA_KEYS : RECORD_SCHEMA_KEYS;
   const out: Array<{ kind: string; path: string }> = [];
   for (const { path, real, value: v, key } of stringLeaves(value, joined)) {
     if (key) {
-      // A schema key is the format's own fixed vocabulary, never input; any other key (only a
-      // hand-edited container has one) is checked like a value and reported masked.
+      // A key at a path the episode or record JSON schema names (EPISODE_SCHEMA_KEYS /
+      // RECORD_SCHEMA_KEYS, every key of every type, not only string fields) is skipped here: the
+      // exporter writes it on every export. The values under it are still checked, by their real
+      // path, below. Any other key (only a hand-edited container has one) is checked like a value
+      // and reported as `<key>` (#609 round 3, D2).
       if (!keys.has(templateOf(real)))
         for (const [kind] of held(v, joined)) out.push({ kind, path });
       continue;
@@ -536,19 +534,28 @@ export interface ManifestFixed {
   readonly values: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
-/** The key paths a JSON schema's `properties` and `items` name (templated, `$`-rooted). */
+/**
+ * The key paths a JSON schema's `properties` and `items` name (templated, `$`-rooted), through
+ * every `anyOf` / `oneOf` branch (the episode mirror's variants and nullable objects).
+ */
 export function schemaKeyPaths(schema: unknown): Set<string> {
   const out = new Set<string>();
   const stack: Array<readonly [unknown, string]> = [[schema, "$"]];
   while (stack.length > 0) {
     const [s, path] = stack.pop() as readonly [unknown, string];
     if (s === null || typeof s !== "object") continue;
-    const node = s as { properties?: Record<string, unknown>; items?: unknown };
+    const node = s as {
+      properties?: Record<string, unknown>;
+      items?: unknown;
+      anyOf?: readonly unknown[];
+      oneOf?: readonly unknown[];
+    };
     for (const [name, sub] of Object.entries(node.properties ?? {})) {
       out.add(`${path}.${name}`);
       stack.push([sub, `${path}.${name}`]);
     }
     if (node.items !== undefined) stack.push([node.items, `${path}[]`]);
+    for (const branch of [...(node.anyOf ?? []), ...(node.oneOf ?? [])]) stack.push([branch, path]);
   }
   return out;
 }

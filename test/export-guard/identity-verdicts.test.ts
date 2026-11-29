@@ -21,10 +21,19 @@
  * "Main refuses ⇒ head refuses" must hold on all four surfaces for every check. Every configured
  * value is a fake word built at run time; nothing is printed but counts.
  */
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { datasetRecordSchema } from "../../schemas/dataset-export.ts";
 import {
   identityEntries as releaseEntries,
   scanFile,
@@ -32,14 +41,18 @@ import {
 import {
   EPISODE_FIELD_TREATMENT,
   manifestIdentity,
+  openEpisodeStrings,
   RECORD_FIELD_TREATMENT,
+  schemaKeyPaths,
   joinedIdentity as uJoined,
 } from "../../src/dataset/closed.ts";
+import { episodeMirrorSchema } from "../../src/dataset/episode.ts";
 import {
   EXPORTER_VERSION,
   ExportRefused,
   exportDataset,
   MANIFEST_FIXED,
+  validateContainer,
 } from "../../src/dataset/export.ts";
 import { identityStrings } from "../../src/dataset/hygiene.ts";
 import { joinedIdentity as eJoined } from "../../src/episode/closed.ts";
@@ -69,6 +82,14 @@ const FIELDS: ReadonlyArray<readonly [string, (v: string) => unknown]> = [
   ["$.gate.oracle.family", (v) => ({ gate: { oracle: { family: v } } })],
   ["$.gate.oracle.version", (v) => ({ gate: { oracle: { version: v } } })],
 ];
+
+/**
+ * Every key path of the episode mirror's and the record's JSON SCHEMAS (round 3, D2), read from
+ * the schemas here, not from `closed.ts`'s sets, so a wrong set in `closed.ts` cannot hide itself:
+ * every key of every type (number, boolean and object fields too), not only the string fields.
+ */
+const EPISODE_KEYS = [...schemaKeyPaths(episodeMirrorSchema)].sort();
+const RECORD_KEYS = [...schemaKeyPaths(datasetRecordSchema)].sort();
 
 interface Config {
   readonly lines: readonly string[];
@@ -136,6 +157,8 @@ function headSurfaces(cfg: Config) {
   return {
     episode: (shape: unknown) => eJoined(shape, eEntries).length > 0,
     u: (shape: unknown) => uJoined(shape, uStrings).length > 0,
+    uRecord: (shape: unknown) => uJoined(shape, uStrings, "record").length > 0,
+    uStrings,
     release: (v: string) =>
       scanFile({ path: "f.txt", bytes: new TextEncoder().encode(v) }, rEntries, { hygiene })
         .length > 0,
@@ -159,14 +182,65 @@ function valuesFor(cfg: Config, needles: readonly string[]): string[] {
 
 type Counts = [number, number, number, number];
 
-/** Runs the differential over `configs`: checks, main refusals, and main-refuses/head-passes. */
+/**
+ * A clean object holding every key path of a schema, with no string value at all (every leaf is
+ * `0`, an array holds one item), so only a key can match. Main never refused a schema key (its
+ * key mask skipped every key it masked), so main passes it under every configuration.
+ */
+function skeleton(paths: readonly string[]): Record<string, unknown> {
+  const rootObj: Record<string, unknown> = {};
+  for (const p of paths) {
+    const parts = p
+      .slice(2)
+      .replace(/\[\]/g, ".[]")
+      .split(".")
+      .filter((s) => s !== "");
+    let node = rootObj as Record<string, unknown> | unknown[];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i] as string;
+      const last = i === parts.length - 1;
+      const nextIsArray = parts[i + 1] === "[]";
+      if (part === "[]") {
+        const arr = node as unknown[];
+        if (last) {
+          if (arr.length === 0) arr.push(0);
+          break;
+        }
+        if (typeof arr[0] !== "object" || arr[0] === null) arr[0] = nextIsArray ? [] : {};
+        node = arr[0] as Record<string, unknown>;
+        continue;
+      }
+      const obj = node as Record<string, unknown>;
+      if (last) {
+        if (!(part in obj)) obj[part] = 0;
+        break;
+      }
+      if (typeof obj[part] !== "object" || obj[part] === null) obj[part] = nextIsArray ? [] : {};
+      node = obj[part] as Record<string, unknown>;
+    }
+  }
+  return rootObj;
+}
+const EPISODE_SKELETON = skeleton(EPISODE_KEYS);
+const RECORD_SKELETON = skeleton(RECORD_KEYS);
+
+/**
+ * Runs the differential over `configs`: checks, main refusals, main-refuses/head-passes (`lost`),
+ * and main-passes/head-refuses on clean content (`gained`, round 3 D2): the episode and record
+ * skeletons above, `[episode export on the episode skeleton, U on both skeletons]`.
+ */
 function differential(configs: readonly Config[]) {
   let checks = 0;
   const mainRefuses: Counts = [0, 0, 0, 0];
   const lost: Counts = [0, 0, 0, 0];
+  const gained: [number, number] = [0, 0];
   for (const cfg of configs) {
     const main = mainNeedles(cfg);
     const head = headSurfaces(cfg);
+    checks += 3;
+    if (head.episode(EPISODE_SKELETON)) gained[0]++;
+    if (head.u(EPISODE_SKELETON)) gained[1]++;
+    if (head.uRecord(RECORD_SKELETON)) gained[1]++;
     for (const v of valuesFor(cfg, [...main.exporters, ...main.q])) {
       const mainExp = holdsAny(v, main.exporters);
       const mainQ = holdsAny(v, main.q);
@@ -190,13 +264,18 @@ function differential(configs: readonly Config[]) {
       }
     }
   }
-  return { checks, mainRefuses, lost };
+  return { checks, mainRefuses, lost, gained };
 }
 
 /** Every 2- to 4-letter piece of every key name of the episode and record schemas. */
 function keyPieces(): string[] {
   const keys = new Set<string>();
-  for (const p of [...Object.keys(EPISODE_FIELD_TREATMENT), ...Object.keys(RECORD_FIELD_TREATMENT)])
+  for (const p of [
+    ...Object.keys(EPISODE_FIELD_TREATMENT),
+    ...Object.keys(RECORD_FIELD_TREATMENT),
+    ...EPISODE_KEYS,
+    ...RECORD_KEYS,
+  ])
     for (const k of p.replace(/\[\]/g, "").split(".")) if (k !== "$") keys.add(k.toLowerCase());
   const out = new Set<string>();
   for (const k of keys)
@@ -295,6 +374,8 @@ describe("#609 r2 D1: main's verdict implies the head's, on every surface", HEAV
     expect(r.checks).toBeGreaterThan(50_000);
     for (const n of r.mainRefuses) expect(n).toBeGreaterThan(0);
     expect(r.lost).toEqual([0, 0, 0, 0]);
+    // Round 3, D2: and nothing clean that main passed is refused for a schema key's name.
+    expect(r.gained).toEqual([0, 0]);
   });
 
   it("2,000 fuzzed names from schema-key letters (lines and host accounts): no loss", () => {
@@ -302,6 +383,41 @@ describe("#609 r2 D1: main's verdict implies the head's, on every surface", HEAV
     expect(r.checks).toBeGreaterThan(100_000);
     for (const n of r.mainRefuses) expect(n).toBeGreaterThan(0);
     expect(r.lost).toEqual([0, 0, 0, 0]);
+    expect(r.gained).toEqual([0, 0]);
+  });
+
+  it("the clean skeletons hold every schema key path (the `gained` probe is not vacuous)", () => {
+    const paths = (v: unknown) => {
+      const out = new Set<string>();
+      const walk = (n: unknown, p: string) => {
+        if (Array.isArray(n)) for (const x of n) walk(x, `${p}[]`);
+        else if (n !== null && typeof n === "object")
+          for (const [k, x] of Object.entries(n)) {
+            out.add(`${p}.${k}`);
+            walk(x, `${p}.${k}`);
+          }
+      };
+      walk(v, "$");
+      return out;
+    };
+    expect([...paths(EPISODE_SKELETON)].sort()).toEqual(EPISODE_KEYS);
+    expect([...paths(RECORD_SKELETON)].sort()).toEqual(RECORD_KEYS);
+    // Number, boolean and object keys are there, under arrays too (round 3, D2).
+    for (const p of [
+      "$.harness.cost.outputTokens",
+      "$.harness.cost.estimateUsd",
+      "$.harness.timing.wallClockS",
+      "$.actions.items[].seq",
+      "$.observations.items[].afterAction",
+      "$.simulated",
+    ])
+      expect(EPISODE_KEYS, p).toContain(p);
+    for (const p of ["$.desktop.networkEnforced", "$.capture.size", "$.episode.file", "$.label"])
+      expect(RECORD_KEYS, p).toContain(p);
+    // With a key outside the schema, the same probe refuses (the probe can fail).
+    const head = headSurfaces({ lines: [FULL] });
+    expect(head.u({ ...EPISODE_SKELETON, [`${LAST}2`]: 0 })).toBe(true);
+    expect(head.uRecord({ ...RECORD_SKELETON, desktop: { [`x${LAST}`]: 0 } })).toBe(true);
   });
 });
 
@@ -454,3 +570,218 @@ describe(
     });
   },
 );
+
+describe("#609 r3 D2: U's schema keys come from the JSON schemas, every type", HEAVY, () => {
+  const hygieneFor = (lines: readonly string[]) => ({
+    hostIdentity: false,
+    identity: { user: "zz", host: "zz" },
+    identityFile: identityFile(lines),
+  });
+
+  /** Each key name of both schemas, and each 2- to 4-letter piece of it, as a line. */
+  const KEY_LINES = (() => {
+    const out = new Set<string>();
+    for (const p of [...EPISODE_KEYS, ...RECORD_KEYS]) {
+      const k = p.replace(/\[\]/g, "").split(".").at(-1) as string;
+      out.add(k);
+      const f = k.toLowerCase();
+      for (let len = 2; len <= 4; len++)
+        for (let i = 0; i + len <= f.length; i++) out.add(cap(f.slice(i, i + len)));
+    }
+    return [...out].sort();
+  })();
+
+  /** The clean candidate's container, exported with nothing configured. */
+  const clean = (() => {
+    const base = mkdtempSync(join(root, "u-clean-"));
+    const dir = join(base, "ds");
+    exportDataset([candidate()], { outDir: dir, hygiene: hygieneFor([]) });
+    const file = readdirSync(join(dir, "episodes"))[0] as string;
+    return {
+      dir,
+      episode: JSON.parse(readFileSync(join(dir, "episodes", file), "utf8")) as unknown,
+      record: JSON.parse(readFileSync(join(dir, "records.jsonl"), "utf8").trim()) as unknown,
+      manifest: JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8")) as unknown,
+    };
+  })();
+
+  /** Every string VALUE (not key) of a JSON value, and of the raw candidate episode. */
+  function stringValues(v: unknown, into: string[] = []): string[] {
+    if (typeof v === "string") into.push(v);
+    else if (Array.isArray(v)) for (const x of v) stringValues(x, into);
+    else if (v !== null && typeof v === "object")
+      for (const x of Object.values(v)) stringValues(x, into);
+    return into;
+  }
+  const CLEAN_VALUES = [
+    ...stringValues(clean.episode),
+    ...stringValues(clean.record),
+    ...stringValues(clean.manifest),
+    ...stringValues(candidate().episode),
+  ].map(identityFold);
+  const heldByValue = (line: string) => CLEAN_VALUES.some((v) => v.includes(identityFold(line)));
+
+  /** The same value with every string leaf blanked: only a key can hold a configured string. */
+  function blanked(v: unknown): unknown {
+    if (typeof v === "string") return "";
+    if (Array.isArray(v)) return v.map(blanked);
+    if (v !== null && typeof v === "object")
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, blanked(x)]));
+    return v;
+  }
+
+  it("(a) every key path of both schemas: its name and each piece, clean candidate exports AND validates", () => {
+    const keyOnly = KEY_LINES.filter((l) => !heldByValue(l));
+    const failed: string[] = [];
+    for (const line of keyOnly) {
+      const r = attempt(candidate(), hygieneFor([line]));
+      if (r.refused !== null || r.valid.length > 0) failed.push(line);
+    }
+    expect(KEY_LINES.length).toBeGreaterThan(300);
+    // Lines that also sit in a clean VALUE (`ORACLE_PASS`, `calc-record-edit`, the grader's
+    // version, the arm) are refused for that value, as before: a value is checked. The rest
+    // sit only in schema keys, and every one of them exports and validates.
+    expect(keyOnly.length).toBeGreaterThan(250);
+    expect(failed).toEqual([]);
+  });
+
+  it("(a) every line, keys only: nothing in the clean container's schema keys is refused", () => {
+    const ep = blanked(clean.episode);
+    const rec = blanked(clean.record);
+    const man = blanked(clean.manifest);
+    const failed: string[] = [];
+    for (const line of KEY_LINES) {
+      const joined = identityStrings(hygieneFor([line]));
+      if (
+        uJoined(ep, joined).length > 0 ||
+        uJoined(rec, joined, "record").length > 0 ||
+        manifestIdentity(man, joined, MANIFEST_FIXED).length > 0
+      )
+        failed.push(line);
+    }
+    expect(failed).toEqual([]);
+    // Not vacuous: the same lines are found in a key the schema does not name.
+    const joined = identityStrings(hygieneFor(["outputTokens"]));
+    expect(uJoined({ ...(ep as object), harness: { cost: { outputTokens: 0 } } }, joined)).toEqual(
+      [],
+    );
+    // At a path the schema does not name, the same key name is not a schema key.
+    expect(uJoined({ ...(ep as object), harness: { outputTokens: 0 } }, joined)).toEqual([
+      { kind: expect.any(String), path: "$.harness.<key>" },
+    ]);
+    expect(uJoined({ ...(ep as object), extra: { outputTokens: 0 } }, joined)).toEqual([
+      { kind: expect.any(String), path: "$.extra.<key>" },
+    ]);
+  });
+
+  it("(b) a full name whose given name sits in a non-string key exports and validates", () => {
+    const lastLower = LAST.toLowerCase();
+    for (const given of ["Ken", "Tim", "Wall", "Clock", "Seq", "Flag"]) {
+      const line = `${given} ${LAST}`;
+      const r = attempt(candidate(), hygieneFor([line]));
+      expect(r.refused, line).toBeNull();
+      expect(r.valid, line).toEqual([]);
+      // ...and the values under those keys are still checked: the surname still refuses.
+      const base = candidate().episode;
+      const leaked = attempt(
+        candidate({
+          task: {
+            id: "task-1",
+            family: "calc-record-edit",
+            taskSetVersion: `${lastLower}2`,
+            faultClass: null,
+            instruction: "Set the cell.",
+            instructionSha256: base.task.instructionSha256,
+            fixtureSha256: base.task.fixtureSha256,
+          },
+        }),
+        hygieneFor([line]),
+      );
+      expect(leaked.refused?.code, line).toBe("LEAK");
+      expect(leaked.written.includes(`${lastLower}2`), line).toBe(false);
+    }
+  });
+
+  it("(c) a hand-edited key NOT in the schema that holds a configured string is still refused", () => {
+    const joined = identityStrings(hygieneFor([`Ken ${LAST}`]));
+    const ep = clean.episode as Record<string, Record<string, unknown>>;
+    const rec = clean.record as Record<string, Record<string, unknown>>;
+    // Next to a non-string schema key, under an array item, at the top, and in a record.
+    const harness = ep.harness as Record<string, Record<string, unknown>>;
+    const editedCost = {
+      ...ep,
+      harness: { ...harness, cost: { ...harness.cost, [`${LAST}Tokens`]: 1 } },
+    };
+    expect(uJoined(editedCost, joined).map((x) => x.path)).toEqual(["$.harness.cost.<key>"]);
+    const actions = ep.actions as { items: Array<Record<string, unknown>> };
+    const editedItem = {
+      ...ep,
+      actions: { ...actions, items: [{ ...actions.items[0], [`ken${LAST}`]: 0 }] },
+    };
+    expect(uJoined(editedItem, joined).map((x) => x.path)).toEqual(["$.actions.items[0].<key>"]);
+    expect(uJoined({ ...ep, [LAST]: 0 }, joined).map((x) => x.path)).toEqual(["$.<key>"]);
+    const editedRec = { ...rec, desktop: { ...rec.desktop, [`${LAST}Enforced`]: true } };
+    expect(uJoined(editedRec, joined, "record").map((x) => x.path)).toEqual(["$.desktop.<key>"]);
+    // A schema key in the WRONG place (a record key inside an episode) is not a schema key there.
+    expect(
+      uJoined({ ...ep, networkEnforced: 0 }, identityStrings(hygieneFor(["Enforced"]))),
+    ).toEqual([{ kind: expect.any(String), path: "$.<key>" }]);
+    // And `validateContainer` refuses the hand-edited container.
+    const edited = join(clean.dir, "..", "edited");
+    cpSync(clean.dir, edited, { recursive: true });
+    const file = readdirSync(join(edited, "episodes"))[0] as string;
+    writeFileSync(join(edited, "episodes", file), JSON.stringify(editedCost));
+    expect(validateContainer(edited, hygieneFor([`Ken ${LAST}`])).length).toBeGreaterThan(0);
+  });
+});
+
+describe("#609 r3 N7, N8: the dotted-key guard and the manifest's key and constant rules", () => {
+  const hygieneFor = (lines: readonly string[]) => ({
+    hostIdentity: false,
+    identity: { user: "zz", host: "zz" },
+    identityFile: identityFile(lines),
+  });
+
+  it("N7: a dotted key spelling a schema path is an open string (the key guard holds)", () => {
+    // Its text fits the schema path's own pattern, so without the key guard it would pass.
+    expect(openEpisodeStrings({ "gate.oracle.version": "v1" })).toEqual(["$.<key>"]);
+  });
+
+  it("N8: a manifest key the schema does not name, holding a configured string, is refused", () => {
+    const joined = identityStrings(hygieneFor([`Ken ${LAST}`]));
+    expect(
+      manifestIdentity({ [`${LAST}s`]: 1 }, joined, MANIFEST_FIXED).map((x) => x.path),
+    ).toEqual(["$.<key>"]);
+    expect(
+      manifestIdentity({ counts: { [`x${LAST}`]: 1 } }, joined, MANIFEST_FIXED).map((x) => x.path),
+    ).toEqual(["$.counts.<key>"]);
+  });
+
+  it("N8: a manifest schema key under `records[]` is exempt by its templated path", () => {
+    // `Ep` sits in `episodeId`, `abe` in `label`: both are keys of `records[]` items.
+    for (const line of ["Ep", "Abe"]) {
+      const joined = identityStrings(hygieneFor([line]));
+      const m = {
+        records: [{ episodeId: "0".repeat(64), label: "positive", sha256: "0".repeat(64) }],
+      };
+      expect(manifestIdentity(m, joined, MANIFEST_FIXED), line).toEqual([]);
+      // The same key outside `records[]` is not a schema key there.
+      expect(manifestIdentity({ episodeIdx: 1, labels: 1 }, joined, MANIFEST_FIXED).length).toBe(1);
+    }
+  });
+
+  it("N8: a fixed manifest constant is exempt only at its own path", () => {
+    const joined = identityStrings(hygieneFor(["Xp"]));
+    // At its own path, the exporter's version is fixed vocabulary.
+    expect(manifestIdentity({ exporter: EXPORTER_VERSION }, joined, MANIFEST_FIXED)).toEqual([]);
+    // At another path it is checked like any string.
+    expect(
+      manifestIdentity({ schema: EXPORTER_VERSION }, joined, MANIFEST_FIXED).map((x) => x.path),
+    ).toEqual(["$.schema"]);
+    expect(
+      manifestIdentity({ episodeFormat: { schema: EXPORTER_VERSION } }, joined, MANIFEST_FIXED).map(
+        (x) => x.path,
+      ),
+    ).toEqual(["$.episodeFormat.schema"]);
+  });
+});
