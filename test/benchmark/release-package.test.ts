@@ -22,6 +22,7 @@ import { dirname, join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { checkReleaseArchive } from "../../src/benchmark/release/archive-check.ts";
 import {
+  assertClean,
   type BuildResult,
   buildRelease,
   CODE_HOST_PATH_EXEMPT_LINES,
@@ -281,6 +282,37 @@ describe("leak scan", () => {
     );
     expect(msg).toMatch(/docs\/benchmark\/public\/task-set-card\.md:\d+ host-path/);
     expect(msg).not.toContain("zelphine");
+  });
+
+  // #738 (#724 mutant M_OWN_5): the host-path check covers code files too. Only the exact
+  // listed grader lines are exempt; any other line of a .ts file with a host path refuses.
+  it("refuses a host path in a packaged .ts file of the grader closure (#738)", () => {
+    const dir = fixtureRepo((d) => {
+      const p = join(d, "src/benchmark/grade/sheet.ts");
+      writeFileSync(
+        p,
+        `${readFileSync(p, "utf8")}// fixture from ${homePath("Users", "x.xlsx")}\n`,
+      );
+    });
+    const msg = refusal(() =>
+      buildRelease({ repoDir: dir, ref: "HEAD", outDir: join(newDir("o"), "x") }),
+    );
+    expect(msg).toMatch(/src\/benchmark\/grade\/sheet\.ts:\d+ host-path/);
+    expect(msg).not.toContain("zelphine");
+  });
+
+  it("scans every non-exempt line of a .ts file for host paths (#738)", () => {
+    for (const root of ["Users", "home"]) {
+      const line = `const p = "${homePath(root, "runs", "x")}";`;
+      expect(CODE_HOST_PATH_EXEMPT_LINES.has(line)).toBe(false);
+      const file = { path: "scripts/benchmark-grade.ts", bytes: new TextEncoder().encode(line) };
+      expect(scanFile(file, [], { hygiene: { hostIdentity: false } }), root).toEqual([
+        "scripts/benchmark-grade.ts:1 host-path",
+      ]);
+      expect(() => assertClean([file], { hygiene: { hostIdentity: false } })).toThrow(
+        ReleaseRefusal,
+      );
+    }
   });
 
   const idFile = () => {
