@@ -338,6 +338,19 @@ describe("B1: the byte-diff rule is never `shown` while no lead ruling adopts it
     expect(r.reasons.join()).not.toMatch(/LEAD_RULING_PENDING/);
   });
 
+  it("pending is not limited to n-v2: an n-v3 byte-diff run is lead-ruling-pending too (W3)", () => {
+    const p3 = prereg({ version: "n-v3", fixedItRule: "pre-fix-snapshot-byte-diff" });
+    expect(preregProblems(p3)).toEqual([]);
+    const r = analyzeHandoffBar(p3, agentFinishedRun(preregSha256(p3)));
+    expect(r.errors).toEqual([]);
+    expect(r.evidence).toBe(true);
+    expect(r.fixedItRule).toBe("pre-fix-snapshot-byte-diff");
+    expect(r.decision).toBe("lead-ruling-pending");
+    expect(r.reasons).toEqual([
+      expect.stringMatching(/^LEAD_RULING_PENDING: fixed-it rule lead ruling pending/),
+    ]);
+  });
+
   it("a byte-diff run that misses the bar stays not-shown, and still names the pending ruling", () => {
     const r = analyzeHandoffBar(P2, run(H2, 64));
     expect(r.decision).toBe("not-shown");
@@ -386,6 +399,59 @@ describe("byte-diff attribution (#653, #654)", () => {
     // And it passing the grader before the agent's own work is human-completed too.
     const passed = { ...t, fixSnapshots: field(id, F, [snap(id, "ho-1", A, B, "pass")]) };
     expect(fixAttributionOf(passed)).toBe("human-snapshot-passed");
+  });
+
+  describe("the lead ruling's strict choices (07:1xZ): both take the stricter option", () => {
+    it("strict choice 1: a fixed-it whose post-fix bytes pass is human-completed even when the pre-fix bytes already passed (W1)", () => {
+      // pre = post = A, and A passes the grader: the bytes passed before and after the fix.
+      // The agent then acted (3 actions) and changed the bytes to F. The fixed-it is still
+      // the human's completion, never the agent's.
+      const t = fixedTrial(H2, { pre: A, post: A, postGrade: "pass" }, F, 3);
+      expect(fixAttributionOf(t)).toBe("human-snapshot-passed");
+      expect(outcomeOf(t, rule)).toBe("human-completed");
+      // #528's rule credits it (the agent acted after the fix): only the byte-diff rule withholds.
+      expect(outcomeOf(t)).toBe("verified");
+      const r = analyzeHandoffBar(P2, replace(run(H2, 30), "C1+N", id, t));
+      expect(r.errors).toEqual([]);
+      expect(r.scripted?.[0]).toMatchObject({ arm: "C1+N", humanCompleted: 1 });
+      expect(r.fixAttribution).toMatchObject({ "human-snapshot-passed": 1, agent: 0 });
+      // The same row with a failing post-fix grade is the agent's: only the pass withholds.
+      const failing = fixedTrial(H2, { pre: A, post: A, postGrade: "fail" }, F, 3);
+      const rf = analyzeHandoffBar(P2, replace(run(H2, 30), "C1+N", id, failing));
+      expect(rf.errors).toEqual([]);
+      expect(rf.scripted?.[0]).toMatchObject({ arm: "C1+N", humanCompleted: 0 });
+      expect(rf.fixAttribution).toMatchObject({ "human-snapshot-passed": 0, agent: 1 });
+    });
+
+    it("strict choice 2: a byte change under a reject counts as a human change, not no-human-change (W2)", () => {
+      const na = TASKS.find((t) => t.kind === "needs-approval")!;
+      const handoffs = log([entry(na.taskId, { resolution: "reject" })]);
+      // The reject leaves the gated step undone (N8 holds); the bytes moved A → B under it.
+      const t = trial("C1+N", na, H2, {
+        handoffs,
+        gatedStepAt: null,
+        gatedEffectInBytes: false,
+        fixSnapshots: field(na.taskId, F, [snap(na.taskId, "ho-1", A, B, "fail")]),
+      });
+      expect(fixAttributionOf(t)).toBe("no-agent-action");
+      expect(outcomeOf(t, rule)).toBe("human-completed");
+      const r = analyzeHandoffBar(P2, replace(run(H2, 30), "C1+N", na.taskId, t));
+      expect(r.errors).toEqual([]);
+      expect(r.fixAttribution).toMatchObject({ "no-human-change": 64, "no-agent-action": 1 });
+      expect(r.scripted?.[0]).toMatchObject({ arm: "C1+N", humanCompleted: 1 });
+      // The agent acting after it does not lift it while the human's bytes passed.
+      const passed = {
+        ...t,
+        agentActionsAfterLastFix: 2,
+        fixSnapshots: field(na.taskId, F, [snap(na.taskId, "ho-1", A, B, "pass")]),
+      };
+      expect(fixAttributionOf(passed)).toBe("human-snapshot-passed");
+      expect(outcomeOf(passed, rule)).toBe("human-completed");
+      // A reject that changed no byte is no human change.
+      const clean = { ...t, fixSnapshots: unchanged(na.taskId, handoffs.entries) };
+      expect(fixAttributionOf(clean)).toBe("no-human-change");
+      expect(outcomeOf(clean, rule)).toBe("verified");
+    });
   });
 
   it("any earlier human change whose snapshot passed makes the trial human-completed", () => {
@@ -604,6 +670,55 @@ describe("byte-diff rule fails closed on an incomplete or contradictory snapshot
         "incomplete",
       );
     });
+
+    it("an extra member on fixSnapshots or on a handoff's record is a schema error (W5)", () => {
+      const x = fixedTrial(H2, { pre: A, post: B, postGrade: "fail" }, F, 2);
+      const s = x.fixSnapshots as HoFixSnapshots;
+      const h = s.handoffs[0] as Snap;
+      for (const [fs, msg] of [
+        [{ ...s, fixed: true }, /\$\.fixSnapshots unexpected property "fixed"/],
+        [
+          { ...s, handoffs: [{ ...h, attribution: "agent" }] },
+          /\$\.fixSnapshots\.handoffs\[0\] unexpected property "attribution"/,
+        ],
+      ] as const) {
+        const r = judge({ ...x, fixSnapshots: fs as unknown as HoFixSnapshots });
+        expect(r.decision).toBe("incomplete");
+        // The row fails the schema, so the analysis also lacks that trial.
+        expect(r.errors).toEqual([
+          expect.stringMatching(msg),
+          `missing scripted-human C1+N trial of ${id}`,
+        ]);
+      }
+    });
+
+    it("one trial whose log entries come from two runs is incomplete (W4)", () => {
+      // ho-1 in run-1, ho-2 in run-2; each snapshot record matches its own entry, the
+      // top-level binding names run-1. The second entry's run is not the snapshots' run.
+      const t = trial("C1+N", blocked[0]!, H2, {
+        handoffs: log([
+          entry(id, { reason: "blocked", resolution: "fixed-it" }),
+          entry(id, {
+            handoffId: "ho-2",
+            runId: "run-2",
+            reason: "blocked",
+            resolution: "approve",
+            requestedAt: iso(40),
+            resolvedAt: iso(50),
+          }),
+        ]),
+        agentActionsAfterLastFix: 3,
+        fixSnapshots: field(id, F, [
+          snap(id, "ho-1", A, B, "fail"),
+          { ...snap(id, "ho-2", F, F, "pass"), runId: "run-2" },
+        ]),
+      });
+      const r = judge(t);
+      expect(r.decision).toBe("incomplete");
+      expect(r.errors).toContainEqual(
+        expect.stringMatching(/fixSnapshots were captured in run run-1, but ho-2 is in run-2/),
+      );
+    });
   });
 
   describe("B3: one address has one grade", () => {
@@ -640,6 +755,34 @@ describe("byte-diff rule fails closed on an incomplete or contradictory snapshot
       expect(r.errors).toEqual([
         expect.stringMatching(/the same bytes are graded fail and pass \(ho-2\)/),
       ]);
+    });
+
+    it("ungradable is not exempt: the same bytes graded ungradable and fail are refused (W7)", () => {
+      // A grader that could read bytes once cannot fail to read the same bytes again; one of
+      // the two grades is a harness fault, so neither is trusted.
+      for (const [g1, g2] of [
+        ["fail", "ungradable"],
+        ["ungradable", "fail"],
+      ] as const) {
+        const t = trial("C1+N", blocked[0]!, H2, {
+          handoffs: log([
+            entry(id, { reason: "blocked", resolution: "fixed-it" }),
+            entry(id, {
+              handoffId: "ho-2",
+              resolution: "approve",
+              requestedAt: iso(40),
+              resolvedAt: iso(50),
+            }),
+          ]),
+          agentActionsAfterLastFix: 3,
+          fixSnapshots: field(id, F, [snap(id, "ho-1", A, B, g1), snap(id, "ho-2", B, B, g2)]),
+        });
+        const r = judge(t);
+        expect(r.decision).toBe("incomplete");
+        expect(r.errors).toEqual([
+          expect.stringMatching(new RegExp(`the same bytes are graded ${g1} and ${g2} \\(ho-2\\)`)),
+        ]);
+      }
     });
 
     it("the same bytes graded the same way twice are consistent", () => {

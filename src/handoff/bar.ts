@@ -36,8 +36,8 @@
  *   document bytes the harness captured host-side around each handoff (`src/handoff/snapshot.ts`):
  *   a human change is any `fixed-it` or any handoff whose post-fix bytes differ from its pre-fix
  *   bytes; such a trial is the agent's verified task only when no post-fix snapshot already
- *   passed the grader, the post-run bytes differ from the last post-fix snapshot, and the agent
- *   acted after the last fix. n-v1 cannot select it. No lead ruling adopts it yet (06:21Z kept
+ *   passed the grader, the post-run bytes differ from the last human change's post-fix snapshot,
+ *   and the agent acted after the last fix. n-v1 cannot select it. No lead ruling adopts it yet (06:21Z kept
  *   #528's rule now), so a run analysed under it that meets the bar is `lead-ruling-pending`,
  *   never `shown`, until `N_LEAD_RULINGS` records one (`BYTE_DIFF_ADOPTION_RULING_ID`);
  * - N2 credits only pauses the AGENT requested (`source: "agent"`); a pause a policy forced is
@@ -483,7 +483,7 @@ export function outcomeOf(t: HoBarTrial, rule: HoFixedItRule = N1_FIXED_IT_RULE)
  *  - `no-human-change`: no `fixed-it`, and every handoff's post-fix bytes equal its pre-fix bytes;
  *  - `human-snapshot-passed`: a post-fix snapshot after a human change already passed the
  *    grader, so the human completed the task, whatever the agent did afterwards;
- *  - `no-agent-byte-change`: the post-run bytes are the last post-fix snapshot's bytes;
+ *  - `no-agent-byte-change`: the post-run bytes are the last human change's post-fix bytes;
  *  - `no-agent-action`: the agent took no desktop action after the last `fixed-it` (#528's
  *    condition, kept);
  *  - `agent`: none of the above; the agent's own changes after the last human change finished it.
