@@ -334,6 +334,40 @@ describe("K24 (trial). capture waits for the drain; an undrained close is a harn
     expect(dec(readFileSync(w.guestFile))).toBe(doc(STEPS));
   });
 
+  it("the trial hands toolTimeouts.documentMs to the tools: a read slower than it is refused, a faster one is not", async () => {
+    /** One K trial whose agent takes a checkpoint through a guest read lasting `readMs`. */
+    async function take(readMs: number, documentMs: number) {
+      const replies: unknown[] = [];
+      const agent: Agent = async (ctx, w) => {
+        replies.push(await ctx.tools?.call("checkpoint_take", {}));
+        w.setGuest(STEPS);
+        return { claim: "done" };
+      };
+      const w = world(agent, { corrections: true });
+      const inner = w.harness.guest;
+      const guest: GuestDocument = {
+        read: async (maxBytes) => {
+          await sleep(readMs);
+          return inner.read(maxBytes);
+        },
+        write: (bytes) => inner.write(bytes),
+      };
+      const record = await settleWithin(
+        runRecoveryTrial({ ...w.harness, guest }, { arm: "K", toolTimeouts: { documentMs } }),
+        3000,
+      );
+      if (record === PENDING) throw new Error("trial did not finish");
+      return { replies, record };
+    }
+    const slow = await take(200, 20);
+    expect(slow.replies).toEqual([{ ok: false, code: "DOCUMENT_UNREADABLE" }]);
+    // The read finished well inside the default drain window, so the attempt is not a fault.
+    expect(slow.record.attempts[0]?.harnessCodes).toEqual([]);
+    const fast = await take(30, 5000);
+    expect(fast.replies).toEqual([expect.objectContaining({ ok: true })]);
+    expect(fast.record.attempts[0]?.harnessCodes).toEqual([]);
+  });
+
   it("the no-recovery arm has no tools to drain and is unaffected", async () => {
     const agent: Agent = async (_ctx, w) => {
       w.setGuest(STEPS);
