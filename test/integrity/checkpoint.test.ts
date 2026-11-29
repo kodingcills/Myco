@@ -259,8 +259,17 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
     name: string;
     tamper: () => void;
     code: IntegrityViolationCode;
-    /** The checkpoint whose own open must fail too, if any. */
-    k?: number;
+    /**
+     * The checkpoint opened after the tamper (round 3 of #891: every route checks an open).
+     * It is refused with `code`, unless `opens` is set.
+     */
+    k: number;
+    /**
+     * Round 3, D8: today's answer, pinned. The open reads checkpoint `k` and the sealed side
+     * only, not the rest of `checkpoints/`, so this tamper does not stop it. The final
+     * verdict above still refuses the trial.
+     */
+    opens?: true;
   }[] = [
     {
       name: "checkpoint bytes edited",
@@ -335,6 +344,8 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
       name: "a stray entry in the checkpoints directory",
       tamper: () => writeFileSync(join(root, "run-a", "checkpoints", "notes"), "x"),
       code: "unexpected-file",
+      k: 1,
+      opens: true,
     },
     {
       name: "a checkpoint file made writable",
@@ -376,11 +387,12 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
         rewrite(p, `${canonical(m)}\n`);
       },
       code: "stop-signature",
+      k: 1,
     },
   ];
 
   for (const route of routes) {
-    it(`${route.name}: ${route.code}, the final verdict and the checkpoint open never verified`, async () => {
+    it(`${route.name}: ${route.code}, the final verdict never verified, and checkpoint ${route.k} ${route.opens ? "still opens (D8)" : `refused with ${route.code}`}`, async () => {
       seal("run-b");
       const receipt = checkpointedTrial("run-a");
       route.tamper();
@@ -393,9 +405,11 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
       expect(result.reasonCodes).toContain("STATE_UNREADABLE");
       expect(result.reasons.join("\n")).toContain(`integrity:${route.code}`);
       expect(result.reasons.join("\n")).not.toContain(base);
-      if (route.k !== undefined) {
-        const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, route.k);
+      const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, route.k);
+      if (route.opens) expect(codesOf(opened)).toEqual([]);
+      else {
         expect(opened.ok).toBe(false);
+        expect(codesOf(opened)).toContain(route.code);
       }
     });
   }
@@ -533,5 +547,82 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
         /checkpoint 1 lists a file outside its directory/,
       );
     }
+  });
+
+  /**
+   * Round 3 of #891, D7: once a stop marker exists, the checkpoint open checks it before it
+   * trusts its list. Each forged stop marker below still lists both true checkpoint manifests,
+   * so the stop-marker check alone can refuse it: skipping it (W18) or the seal binding (W19)
+   * makes the open succeed.
+   */
+  describe("after the stop, the checkpoint open checks the stop marker itself", () => {
+    const mac = (body: object) => createHmac("sha256", key).update(canonical(body)).digest("hex");
+    const stopPath = () => join(root, "run-a", "stop.json");
+    const stopBody = () => {
+      const { mac: _old, ...body } = JSON.parse(readFileSync(stopPath(), "utf8"));
+      return body as { sealDigest: string; checkpoints: string[] };
+    };
+
+    it("the untampered stop marker opens both checkpoints", () => {
+      const receipt = checkpointedTrial();
+      for (const k of [1, 2])
+        expect(codesOf(openCheckpointForTrial(vault, { runId: "run-a", receipt }, k))).toEqual([]);
+    });
+
+    const forgeries: { name: string; forge: () => string | Uint8Array; detail: RegExp }[] = [
+      {
+        name: "its list edited without the key",
+        forge: () => {
+          const m = JSON.parse(readFileSync(stopPath(), "utf8"));
+          m.checkpoints = [...m.checkpoints].reverse();
+          return `${canonical(m)}\n`;
+        },
+        detail: /stop\.json MAC does not verify/,
+      },
+      {
+        name: "an unsigned stop marker (MAC removed)",
+        forge: () => `${canonical(stopBody())}\n`,
+        detail: /stop\.json MAC does not verify/,
+      },
+      {
+        name: "garbage bytes",
+        forge: () => "not a stop marker\n",
+        detail: /stop\.json is not JSON/,
+      },
+      {
+        name: "correctly MAC'd and bound to a different seal",
+        forge: () => {
+          const body = { ...stopBody(), sealDigest: "d".repeat(64) };
+          return `${canonical({ ...body, mac: mac(body) })}\n`;
+        },
+        detail: /stop marker is bound to a different seal/,
+      },
+      {
+        name: "correctly MAC'd and copied from another trial's stop marker",
+        forge: () => {
+          checkpointedTrial("run-b");
+          // run-b's own list, but run-a's checkpoints in it, so only the seal binding differs.
+          const { mac: _old, ...body } = JSON.parse(
+            readFileSync(join(root, "run-b", "stop.json"), "utf8"),
+          );
+          const forged = { ...body, runId: "run-a", checkpoints: stopBody().checkpoints };
+          return `${canonical({ ...forged, mac: mac(forged) })}\n`;
+        },
+        detail: /stop marker is bound to a different seal/,
+      },
+    ];
+
+    for (const f of forgeries)
+      it(`${f.name}: both checkpoint opens refused with exactly stop-signature`, () => {
+        const receipt = checkpointedTrial();
+        rewrite(stopPath(), f.forge());
+        for (const k of [1, 2]) {
+          const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, k);
+          expect(opened.ok, `k=${k}`).toBe(false);
+          expect(codesOf(opened), `k=${k}`).toEqual(["stop-signature"]);
+          expect(JSON.stringify(opened), `k=${k}`).toMatch(f.detail);
+          expect(JSON.stringify(opened), `k=${k}`).not.toContain(base);
+        }
+      });
   });
 });

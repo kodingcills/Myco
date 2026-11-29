@@ -5,7 +5,7 @@
  * checkpoint sealed for it, within a budget, one at a time, and the trial's verdict is still
  * the final capture's. No VM, no model, no network.
  */
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import {
   appendFileSync,
   chmodSync,
@@ -52,6 +52,7 @@ import {
   type IntegrityViolation,
   type IntegrityViolationCode,
   newVaultKey,
+  VAULT_FORMAT_VERSION,
   VerdictVault,
 } from "../../src/integrity/vault.ts";
 import { generateFixture } from "../../src/tasks/fixture.ts";
@@ -885,6 +886,32 @@ describe("the mid-run read-back: a checkpoint that fails integrity is never deci
      * the route), and the final capture it decides from is intact.
      */
     final?: "rejects" | "verified";
+    /** With `final: "rejects"`: what the trial rejects with (default: the broken seal's). */
+    rejectsWith?: RegExp;
+  }
+
+  const sha256 = (b: string | Uint8Array) => createHash("sha256").update(b).digest("hex");
+
+  /**
+   * Round 3 of #891, D7: a stop marker planted between the seal of checkpoint `k` and its
+   * read-back. Its list names the checkpoint's true manifest and, unless `sealDigest` is
+   * given, the trial's true seal, so the stop-marker check alone can refuse it. `mac`: sign
+   * it with the trial's key (`true`) or not (`false`: an all-zero MAC).
+   */
+  function plantStop(k: number, mac: boolean, sealDigest?: string): void {
+    const seal = readFileSync(join(runDir(), "seal.json"));
+    const body = {
+      version: VAULT_FORMAT_VERSION,
+      runId: RUN,
+      stoppedAt: new Date().toISOString(),
+      sealDigest: sealDigest ?? sha256(seal),
+      checkpoints: [sha256(readFileSync(join(cpDir(k), "checkpoint.json")))],
+    };
+    const signed = {
+      ...body,
+      mac: mac ? createHmac("sha256", KEY).update(canonical(body)).digest("hex") : "0".repeat(64),
+    };
+    writeFileSync(join(runDir(), "stop.json"), `${canonical(signed)}\n`, { mode: 0o400 });
   }
 
   const routes: Route[] = [
@@ -1055,6 +1082,34 @@ describe("the mid-run read-back: a checkpoint that fails integrity is never deci
         renameSync(tmp, cpDir(2));
       },
     },
+    // Round 3, D7: a stop marker planted between the seal and the read-back. The open must
+    // check it (kills W18 and W19). The harness then cannot write its own stop marker over it,
+    // so the trial rejects with no verdict (a harness fault, never an agent outcome).
+    {
+      name: "a garbage stop marker planted",
+      code: "stop-signature",
+      when: "seal",
+      final: "rejects",
+      rejectsWith: /EEXIST/,
+      tamper: () =>
+        writeFileSync(join(runDir(), "stop.json"), "not a stop marker\n", { mode: 0o400 }),
+    },
+    {
+      name: "an unsigned stop marker planted",
+      code: "stop-signature",
+      when: "seal",
+      final: "rejects",
+      rejectsWith: /EEXIST/,
+      tamper: ({ k }) => plantStop(k, false),
+    },
+    {
+      name: "a correctly MAC'd stop marker bound to another seal planted",
+      code: "stop-signature",
+      when: "seal",
+      final: "rejects",
+      rejectsWith: /EEXIST/,
+      tamper: ({ k }) => plantStop(k, true, "d".repeat(64)),
+    },
   ];
 
   for (const route of routes) {
@@ -1091,7 +1146,8 @@ describe("the mid-run read-back: a checkpoint that fails integrity is never deci
         },
       );
       let run: TrialRun | undefined;
-      if (route.final === "rejects") await expect(running).rejects.toThrow(/not-sealed/);
+      if (route.final === "rejects")
+        await expect(running).rejects.toThrow(route.rejectsWith ?? /not-sealed/);
       else run = await running;
       expect(calls).toHaveLength(route.second ? 2 : 1);
       if (route.second) expect(calls[0]?.verdict).toBe("refuted");
@@ -1112,6 +1168,81 @@ describe("the mid-run read-back: a checkpoint that fails integrity is never deci
       if (route.final === undefined) expect(out.result.accepted).toBe(false);
     });
   }
+
+  /**
+   * Round 3 of #891, D8: today's answers, pinned, for a tamper outside checkpoint `k` and the
+   * sealed files the seal lists. The mid-run open reads only the seal, the sealed files, the
+   * oracle sources, the stop marker and checkpoint `k` (spec §1.4: "the checkpoint just taken,
+   * and nothing else"), so the bytes the oracle decides from are all checked and the call is
+   * decided. The whole-vault check at the end still makes the trial `uncertain`, and a
+   * checkpoint-on trial is never evidence. Whether the mid-run open should run the whole-vault
+   * check is a lead ruling (a product change); if it does, these pins flip on purpose.
+   */
+  const outside: {
+    name: string;
+    code: IntegrityViolationCode;
+    second?: true;
+    tamper: (copy: number) => void;
+  }[] = [
+    {
+      name: "a stray file in checkpoints/",
+      code: "unexpected-file",
+      tamper: () => {
+        mkdirSync(join(runDir(), "checkpoints"), { recursive: true, mode: 0o700 });
+        writeFileSync(join(runDir(), "checkpoints", "junk"), "x");
+      },
+    },
+    {
+      name: "an extra file under sealed/",
+      code: "unexpected-file",
+      tamper: () => writeFileSync(join(runDir(), "sealed", "extra.json"), "{}"),
+    },
+    {
+      name: "checkpoint 1's bytes edited while the copy for call 2 is taken",
+      code: "checkpoint-file-hash",
+      second: true,
+      tamper: (copy) => {
+        if (copy === 2) rewrite(join(cpDir(1), STATE), RIGHT);
+      },
+    },
+  ];
+
+  for (const route of outside)
+    it(`D8 pin: ${route.name}: the mid-run call is decided from checkpoint k; the trial ends uncertain (${route.code})`, async () => {
+      const batches: (readonly IntegrityViolation[])[] = [];
+      const calls: GateResult[] = [];
+      let copies = 0;
+      const run = await trial(
+        async (gate, guest) => {
+          if (route.second) {
+            guest.doc = WRONG;
+            calls.push(await gate.check(S3));
+          }
+          guest.doc = RIGHT;
+          calls.push(await gate.check(S3));
+        },
+        {
+          captureCheckpoints: { max: 4 },
+          onIntegrity: (v) => batches.push(v),
+          checkpoint: async (g) => {
+            copies += 1;
+            route.tamper(copies);
+            return { kind: "copy", artifacts: { [STATE]: Buffer.from(g.doc as string) } };
+          },
+        },
+      );
+      if (route.second) expect(calls[0]?.verdict).toBe("refuted");
+      expect(calls.at(-1)?.verdict).toBe("verified");
+      // No violation reported at any mid-run call; only the final check sees the tamper.
+      expect(batches).toHaveLength(1);
+      expect((batches[0] as readonly IntegrityViolation[]).map((v) => v.code)).toContain(
+        route.code,
+      );
+      const out = decided(run);
+      expect(out.result.verdict).toBe("uncertain");
+      expect(out.result.accepted).toBe(false);
+      expect(out.result.reasons.join("\n")).toContain(`integrity:${route.code}`);
+    });
 
   it("the oracle decides from the sealed copy read back, not from the buffer the transport still holds", async () => {
     // The transport hands back RIGHT and keeps the buffer; once the vault has sealed it, the
