@@ -529,6 +529,7 @@ describe("#743 round 2, B2: an actuator that dies after its record exists record
       },
       markUnconfirmed: () => {},
       markHeld: () => {},
+      markClosed: () => false,
     });
     p.emit("uncaughtException");
     expect(p.exits).toEqual([1]);
@@ -539,5 +540,143 @@ describe("#743 round 2, B2: an actuator that dies after its record exists record
     expect(cli).toMatch(
       /const record = startActuatorRecord\(process\.cwd\(\)\);\n(?:\/\/.*\n)*latchCrashAsLost\(process, record\);/,
     );
+  });
+});
+
+describe("#796: the clean-shutdown marker `closed` (the harness accepts only that)", () => {
+  const dir = () => mkdtempSync(join(tmpdir(), "hcu-closed-"));
+  const raw = (d: string) => readFileSync(join(d, HCU_ACTUATOR_RECORD), "utf8");
+  const listTools = (a: ReturnType<typeof createActuator>) =>
+    a.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ++nextId, method: "tools/list" }));
+
+  it("closed is written from idle and from held, exactly, and reads back as closed", () => {
+    for (const before of ["idle", "held"] as const) {
+      const d = dir();
+      const rec = startActuatorRecord(d);
+      if (before === "held") rec.markHeld();
+      expect(rec.markClosed()).toBe(true);
+      expect(JSON.parse(raw(d))).toEqual({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "closed" });
+      expect(readActuatorRecord(d)).toEqual({ state: "closed" });
+    }
+  });
+
+  it("closed is never written after unconfirmed or lost (any cause, including a restart)", () => {
+    const d1 = dir();
+    const r1 = startActuatorRecord(d1);
+    r1.markUnconfirmed();
+    expect(r1.markClosed()).toBe(false);
+    expect(readActuatorRecord(d1)).toEqual({ state: "unconfirmed" });
+    for (const cause of HCU_LOSS_CAUSES) {
+      const d = dir();
+      const rec = startActuatorRecord(d);
+      rec.markHeld();
+      rec.markLost(cause);
+      expect(rec.markClosed()).toBe(false);
+      expect(readActuatorRecord(d)).toEqual({ state: "lost", cause });
+    }
+    const d2 = dir();
+    startActuatorRecord(d2).markHeld();
+    const again = startActuatorRecord(d2);
+    expect(again.markClosed()).toBe(false);
+    expect(readActuatorRecord(d2)).toEqual({ state: "lost", cause: "restart" });
+  });
+
+  it("closed is final: nothing written after it changes the record", () => {
+    const d = dir();
+    const rec = startActuatorRecord(d);
+    rec.markHeld();
+    rec.markClosed();
+    rec.markUnconfirmed();
+    rec.markHeld();
+    rec.markLost("session-exit");
+    expect(rec.markClosed()).toBe(false);
+    expect(readActuatorRecord(d)).toEqual({ state: "closed" });
+  });
+
+  it("a malformed closed record is not closed", () => {
+    for (const text of [
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "closed", after: "held" }),
+      JSON.stringify({ schema: "other/1", state: "closed" }),
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "Closed" }),
+    ]) {
+      const d = dir();
+      writeFileSync(join(d, HCU_ACTUATOR_RECORD), text);
+      expect(readActuatorRecord(d), text).toEqual({ state: "lost", cause: "unknown" });
+    }
+  });
+
+  it("shutdown: tools listed and no session ever opened is clean, with no screenshot and no connect", async () => {
+    const g = scriptedGui();
+    const w = watched(async () => g.gui);
+    await listTools(w.a);
+    expect(await w.a.shutdown()).toBe(true);
+    expect(w.connects()).toBe(0);
+    expect(g.screenshots()).toBe(0);
+  });
+
+  it("shutdown: tools never listed is not clean (Claude Code never took the tools)", async () => {
+    const g = scriptedGui();
+    const w = watched(async () => g.gui);
+    expect(await w.a.shutdown()).toBe(false);
+    // A tools/list sent as a notification (no id) is not an answered listing either.
+    await w.a.handleLine(JSON.stringify({ jsonrpc: "2.0", method: "tools/list" }));
+    expect(await w.a.shutdown()).toBe(false);
+    expect(w.losses).toEqual([]);
+  });
+
+  it("shutdown probe: an opened session takes ONE more screenshot on that same session; ok is clean and held", async () => {
+    const g = scriptedGui();
+    const held: string[] = [];
+    let connects = 0;
+    const a = createActuator(
+      async () => {
+        connects += 1;
+        return g.gui;
+      },
+      ACTION_BUDGET,
+      { onHeld: () => held.push("held") },
+    );
+    await listTools(a);
+    await call(a, "screenshot");
+    await call(a, "click", click);
+    expect(g.screenshots()).toBe(2);
+    expect(await a.shutdown()).toBe(true);
+    expect(g.screenshots()).toBe(3);
+    expect(connects).toBe(1);
+    expect(held).toHaveLength(3);
+    expect(a.spent()).toBe(1);
+  });
+
+  it("shutdown probe: its screenshot failing is a loss (screenshot), not clean", async () => {
+    const g = scriptedGui({ shots: [true, true, false] });
+    const w = watched(async () => g.gui);
+    await listTools(w.a);
+    await call(w.a, "screenshot");
+    await call(w.a, "click", click);
+    expect(await w.a.shutdown()).toBe(false);
+    expect(w.losses).toEqual(["screenshot"]);
+  });
+
+  it("shutdown: after a loss (or a restart) it is never clean and HCU is not touched again", async () => {
+    const g = scriptedGui({ shots: [false] });
+    const w = watched(async () => g.gui);
+    await listTools(w.a);
+    await call(w.a, "screenshot");
+    expect(w.losses).toEqual(["screenshot"]);
+    expect(await w.a.shutdown()).toBe(false);
+    expect(g.screenshots()).toBe(1);
+    const r = watched(async () => g.gui, true);
+    await listTools(r.a);
+    expect(await r.a.shutdown()).toBe(false);
+    expect(r.connects()).toBe(0);
+  });
+
+  it("the CLI writes closed ONLY on the normal end of its stdio loop, before closing its session; no signal or exit handler", () => {
+    const cli = readFileSync(join(ROOT, "scripts", "myco-hcu.ts"), "utf8");
+    expect(cli).toMatch(
+      /await serveActuatorStdio\(actuator, process\.stdin, process\.stdout\);\n(?:\/\/.*\n)*if \(await actuator\.shutdown\(\)\) record\.markClosed\(\);\n\(session as HcuSession \| null\)\?\.close\(\);\n$/,
+    );
+    expect(cli.match(/markClosed/g)).toHaveLength(1);
+    expect(cli).not.toMatch(/process\.(on|once|prependListener)\(\s*["'](SIG|exit|beforeExit)/);
   });
 });

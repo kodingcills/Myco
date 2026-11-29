@@ -45,6 +45,8 @@ import { trialLaunchPlan } from "../../src/pilot/launch.ts";
 import {
   assertHcuHeld,
   HCU_LOSS_LOG,
+  HCU_NOT_CLOSED_CAUSE,
+  HCU_UNCONFIRMED_CAUSE,
   realHcuConfirm,
   realHcuProbe,
   VM_FAULT,
@@ -401,6 +403,14 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
     "  let r = null;",
     '  try { r = JSON.parse(fs.readFileSync("hcu-actuator.json", "utf8")).state; } catch {}',
     '  fs.appendFileSync(path.join(dir, "ssh-" + n + "-gui.jsonl"), JSON.stringify({ a: actions, r }) + "\\n");',
+    // #796: `hangAction` never answers an action (the actuator is killed with it in flight);
+    // `failGuiAfter` answers every GUI call after that many with an HCU error while `ssh` and
+    // stdout stay up (a session that died silently).
+    '  if (plan.hangAction && actions[0].type !== "screenshot") return;',
+    "  if (plan.failGuiAfter !== undefined && gui >= plan.failGuiAfter) {",
+    "    gui += 1;",
+    '    return send(m.id, { content: [{ type: "text", text: "{\\"ok\\":false}" }], isError: true });',
+    "  }",
     '  if (actions[0].type === "screenshot")',
     '    send(m.id, { content: [{ type: "text", text: "{\\"ok\\":true}" }, { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }] });',
     '  else send(m.id, { content: [{ type: "text", text: "{\\"ok\\":true}" }] });',
@@ -413,10 +423,26 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
   type Step =
     | { readonly call: string; readonly args?: object }
     /** Wait until the first `ssh` died, then a little longer (the agent is "thinking"). */
-    | { readonly waitDeath: true };
+    | { readonly waitDeath: true }
+    /**
+     * #796: send this action and do NOT wait for its reply; wait only until the first `ssh`
+     * received it (with `hangAction` it is never answered: the action is in flight).
+     */
+    | { readonly inflight: string; readonly args: object };
+
+  /**
+   * #796: how the agent's end reaches the actuator. `close`: Claude Code closes its stdin (a
+   * clean MCP shutdown). `SIGTERM` / `SIGKILL`: the actuator process is killed instead, and its
+   * input never ends cleanly.
+   */
+  type End = "close" | "SIGTERM" | "SIGKILL";
 
   /** One trial: the real CLI driven by `steps`, then the real harness check. */
-  async function trial(plan: object | null, steps: readonly Step[]) {
+  async function trial(
+    plan: object | null,
+    steps: readonly Step[],
+    o: { readonly end?: End; readonly listTools?: boolean } = {},
+  ) {
     const root = mkdtempSync(join(tmpdir(), "hcu-own-"));
     const bin = join(root, "bin");
     const home = join(root, "home");
@@ -467,8 +493,26 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
       });
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     await request("initialize", {});
+    // Claude Code takes the server's tools before the agent starts (#796: an actuator whose
+    // tools were never listed never writes `closed`).
+    if (o.listTools !== false) await request("tools/list", {});
     const seen: unknown[] = [];
+    const gui1 = join(vmDir, "ssh-1-gui.jsonl");
     for (const step of steps) {
+      if ("inflight" in step) {
+        cli.stdin.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: step.inflight, arguments: step.args } })}\n`,
+        );
+        const sent = () =>
+          existsSync(gui1) &&
+          readFileSync(gui1, "utf8")
+            .trim()
+            .split("\n")
+            .some((l) => (JSON.parse(l) as { a: { type: string }[] }).a[0]?.type !== "screenshot");
+        for (let i = 0; i < 200 && !sent(); i++) await sleep(25);
+        expect(sent()).toBe(true);
+        continue;
+      }
       if ("waitDeath" in step) {
         for (let i = 0; i < 200 && !existsSync(join(vmDir, "ssh-1-died")); i++) await sleep(25);
         expect(existsSync(join(vmDir, "ssh-1-died"))).toBe(true);
@@ -489,9 +533,18 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
           result.content?.[0]?.type,
       );
     }
-    // The agent stopped: Claude Code closes the actuator's stdin.
-    cli.stdin.end();
-    expect(await exited).toBe(0);
+    // The agent stopped: Claude Code closes the actuator's stdin (a clean MCP shutdown), or
+    // (#796) the actuator process is killed instead.
+    const end = o.end ?? "close";
+    if (end === "close") {
+      cli.stdin.end();
+      expect(await exited).toBe(0);
+    } else {
+      cli.kill(end);
+      expect(await exited).toBe(null);
+      // Its `ssh` child got end-of-input and exited; nothing is left to write anything.
+      await sleep(300);
+    }
     const record = readActuatorRecord(trialDir);
     // The harness, after `claude` exited: the REAL check, with the REAL fresh-session backstop
     // through the same fake `ssh` (a LATER process, so healthy).
@@ -512,10 +565,13 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
       if (!(error instanceof HarnessFault)) throw error;
       verdict = error;
     }
-    const sshNames = readFileSync(join(vmDir, "ssh-env-names.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as string[]);
+    const namesFile = join(vmDir, "ssh-env-names.jsonl");
+    const sshNames = existsSync(namesFile)
+      ? readFileSync(namesFile, "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l) as string[])
+      : [];
     /** Each GUI batch session `n` received: its first action's type, and the record's state then. */
     const guiOf = (n: number): { type: string; record: string | null }[] =>
       existsSync(join(vmDir, `ssh-${n}-gui.jsonl`))
@@ -662,16 +718,19 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
         { call: "screenshot" },
       ]);
       expect(r.seen).toEqual(["image", "delivered", "image"]);
-      expect(r.record).toEqual({ state: "held" });
+      // #796: the clean shutdown wrote the final state; only that is accepted.
+      expect(r.record).toEqual({ state: "closed" });
       expect(r.verdict).toBe("accepted");
       expect(r.lines).toEqual([HCU_FINAL_CHECK_LOG.ok]);
       // Every call of the agent ran on ONE session; the type was followed by its own screenshot.
       // The record each batch found: `unconfirmed` was on disk BEFORE anything was sent (the
-      // first screenshot, then the type), `held` after each screenshot that succeeded.
+      // first screenshot, then the type), `held` after each screenshot that succeeded. The last
+      // batch is the #796 shutdown screenshot on the same session, after the input ended.
       expect(r.guiOf(1)).toEqual([
         { type: "screenshot", record: "unconfirmed" },
         { type: "click", record: "unconfirmed" },
         { type: "screenshot", record: "unconfirmed" },
+        { type: "screenshot", record: "held" },
         { type: "screenshot", record: "held" },
       ]);
       // The backstop was a second, NEW session (one screenshot). Round-2 X2: its `ssh` got the
@@ -687,12 +746,121 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
   );
 
   it(
-    "E2 (control): the agent never touched the GUI: idle, the backstop decides, accepted",
+    "E2 (control): the agent never touched the GUI, clean shutdown: closed, the backstop decides, accepted",
     T,
     async () => {
       const r = await trial(null, []);
-      expect(r.record).toEqual({ state: "idle" });
+      expect(r.record).toEqual({ state: "closed" });
       expect(r.verdict).toBe("accepted");
+      expect(r.lines).toEqual([HCU_FINAL_CHECK_LOG.ok]);
+      // No session of the agent's was opened, so no shutdown screenshot: only the backstop's ssh.
+      expect(r.sshNames).toHaveLength(1);
+      expect(r.guiOf(1)).toHaveLength(1);
+    },
+  );
+
+  // #796 (#767 round-3 B3, the verifier's H12-H15): the actuator PROCESS dies. Before #796 the
+  // record kept the last state a live actuator wrote (`held`, `idle`) and the harness accepted
+  // it. Now only the clean-shutdown `closed` is accepted, and nothing writes it on a kill.
+  const isNotClosedFault = (r: { verdict: "accepted" | HarnessFault; lines: string[] }) =>
+    isOwnSessionFault(r.verdict) && r.lines.join("|") === HCU_LOSS_LOG(HCU_NOT_CLOSED_CAUSE);
+
+  it(
+    "H12: screenshot, type (confirmed), then the actuator gets SIGTERM: held, a harness fault",
+    T,
+    async () => {
+      const r = await trial(
+        null,
+        [{ call: "screenshot" }, { call: "type_text", args: { x: 1, y: 1, text: "REVISED-1" } }],
+        { end: "SIGTERM" },
+      );
+      expect(r.seen).toEqual(["image", "delivered"]);
+      expect(r.record).toEqual({ state: "held" });
+      expect(isNotClosedFault(r)).toBe(true);
+      // Decided by the record alone: the fresh-session backstop never ran.
+      expect(r.sshNames).toHaveLength(1);
+    },
+  );
+
+  it("H13: the same with SIGKILL: held, a harness fault", T, async () => {
+    const r = await trial(
+      null,
+      [{ call: "screenshot" }, { call: "type_text", args: { x: 1, y: 1, text: "REVISED-1" } }],
+      { end: "SIGKILL" },
+    );
+    expect(r.seen).toEqual(["image", "delivered"]);
+    expect(r.record).toEqual({ state: "held" });
+    expect(isNotClosedFault(r)).toBe(true);
+    expect(r.sshNames).toHaveLength(1);
+  });
+
+  it(
+    "H14 (still a fault): SIGKILL while an action is in flight: unconfirmed, a harness fault",
+    T,
+    async () => {
+      const r = await trial(
+        { hangAction: true },
+        [{ call: "screenshot" }, { inflight: "press_key", args: { x: 0, y: 0, key: "ctrl+s" } }],
+        { end: "SIGKILL" },
+      );
+      expect(r.record).toEqual({ state: "unconfirmed" });
+      expect(isOwnSessionFault(r.verdict)).toBe(true);
+      expect(r.lines).toEqual([HCU_LOSS_LOG(HCU_UNCONFIRMED_CAUSE)]);
+      expect(r.sshNames).toHaveLength(1);
+    },
+  );
+
+  it("H15: the actuator gets SIGTERM before any GUI call: idle, a harness fault", T, async () => {
+    const r = await trial(null, [], { end: "SIGTERM" });
+    expect(r.record).toEqual({ state: "idle" });
+    expect(isNotClosedFault(r)).toBe(true);
+    // No ssh at all: neither the agent's (never opened) nor the backstop's (never reached).
+    expect(r.sshNames).toEqual([]);
+  });
+
+  it(
+    "H15, SIGKILL: the actuator killed before any GUI call: idle, a harness fault",
+    T,
+    async () => {
+      const r = await trial(null, [], { end: "SIGKILL" });
+      expect(r.record).toEqual({ state: "idle" });
+      expect(isNotClosedFault(r)).toBe(true);
+      expect(r.sshNames).toEqual([]);
+    },
+  );
+
+  it(
+    "#796: an actuator whose tools were never listed (Claude Code never took them) closes its input cleanly: idle, a harness fault",
+    T,
+    async () => {
+      const r = await trial(null, [], { listTools: false });
+      expect(r.record).toEqual({ state: "idle" });
+      expect(isNotClosedFault(r)).toBe(true);
+      expect(r.sshNames).toEqual([]);
+    },
+  );
+
+  it(
+    "#796 shutdown probe: the agent's session dies silently after its last confirming screenshot (ssh up, no further call): a harness fault",
+    T,
+    async () => {
+      // GUI calls 1-3 (screenshot, the type, its confirming screenshot) are answered; from then
+      // on every GUI call gets an HCU error while `ssh` and its stdout stay up. Nothing the agent
+      // did can see it: only the shutdown screenshot on its own session does.
+      const r = await trial({ failGuiAfter: 3 }, [
+        { call: "screenshot" },
+        { call: "type_text", args: { x: 1, y: 1, text: "REVISED-1" } },
+      ]);
+      expect(r.seen).toEqual(["image", "delivered"]);
+      expect(r.record).toEqual({ state: "lost", cause: "screenshot" });
+      expect(isOwnSessionFault(r.verdict)).toBe(true);
+      expect(r.lines).toEqual([HCU_LOSS_LOG("screenshot")]);
+      expect(r.guiOf(1).map((b) => b.type)).toEqual([
+        "screenshot",
+        "click",
+        "screenshot",
+        "screenshot",
+      ]);
       expect(r.sshNames).toHaveLength(1);
     },
   );
@@ -783,14 +951,23 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
     expect(runbook).toContain("Not covered:");
   });
 
-  it("round-2 X3: every record but held or idle is the fault, without the backstop (lost of every cause, unconfirmed, missing)", async () => {
+  it("round-2 X3, #796: every record but closed is the fault, without the backstop (held, idle, lost of every cause, unconfirmed, missing)", async () => {
     const records: [string | null, string][] = [
       ...HCU_LOSS_CAUSES.map((cause): [string, string] => [
         JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "lost", cause }),
         cause,
       ]),
       [JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "unconfirmed" }), "unconfirmed"],
+      // #796: the last states a LIVE actuator wrote, with no clean end after them.
+      [JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "held" }), "not-closed"],
+      [JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "idle" }), "not-closed"],
       [JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "serving" }), "unknown"],
+      [JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "CLOSED" }), "unknown"],
+      [
+        JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "closed", after: "held" }),
+        "unknown",
+      ],
+      [JSON.stringify({ schema: "other/1", state: "closed" }), "unknown"],
       [null, "no-record"],
     ];
     for (const [text, cause] of records) {
@@ -821,8 +998,8 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
       expect(lines).toEqual([HCU_LOSS_LOG(cause)]);
       expect(confirms).toBe(0);
     }
-    // held and idle reach the backstop, and its failure is the same fault.
-    for (const state of ["held", "idle"]) {
+    // Only closed reaches the backstop, and its failure is the same fault.
+    for (const state of ["closed"]) {
       const d = mkdtempSync(join(tmpdir(), "hcu-held-"));
       writeFileSync(
         join(d, HCU_ACTUATOR_RECORD),

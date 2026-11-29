@@ -257,8 +257,9 @@ function fakeChannel(advance: (ms: number) => void, ms: Record<string, number>):
 function fakeClaudeSpawn(advance: (ms: number) => void, agentMs: number, stdout: string): SpawnFn {
   return (_command, _args, options) => {
     // #743: a real `claude` starts the `myco-hcu` actuator in the trial directory, and the
-    // actuator creates its session record there (as `scripts/myco-hcu.ts` does).
-    startActuatorRecord(String(options.cwd));
+    // actuator creates its session record there (as `scripts/myco-hcu.ts` does). #796: it then
+    // ends cleanly (Claude Code closed its input), so the record says `closed`.
+    startActuatorRecord(String(options.cwd)).markClosed();
     const child = new EventEmitter() as ChildProcess & EventEmitter;
     const out = new PassThrough();
     const err = new PassThrough();

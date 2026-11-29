@@ -21,15 +21,21 @@
  *    strictly after its last action;
  *  - the moment HCU is judged lost (`../baseline/hcu-shell/hcu-loss.ts`, including the agent's
  *    own session ending, `session-exit`), `{"schema", "state": "lost", "cause"}`. Nothing ever
- *    turns `lost` back into anything else: after `markLost` the other writes do nothing.
+ *    turns `lost` back into anything else: after `markLost` the other writes do nothing;
+ *  - #796, `closed`: written once, when the actuator's input ENDED (Claude Code closed its
+ *    stdin, a clean MCP shutdown), every request was answered, and `Actuator.shutdown` judged
+ *    the end clean (no loss, the tools were listed, and the shutdown screenshot on the agent's
+ *    own session succeeded if one was opened). Only from `held` or `idle`. Final: nothing is
+ *    written after it. No signal or exit handler writes it, so an actuator that is killed
+ *    (SIGTERM, SIGKILL) or never started leaves `held`, `idle`, `unconfirmed` or no record.
  *
  * After `claude` exits the harness reads it (`liveVmDriver`, `src/pilot/vm-capture.ts`) and
- * accepts the agent's outcome ONLY when the record is there and says exactly `held`, or
- * exactly `idle` (the agent never touched the GUI, so it had no session to lose), and then only
- * after its fresh-session backstop passes too. A missing record (the actuator never started, or
- * ran somewhere else, so loss could not have been reported), `unconfirmed`, `lost` or anything
- * else is a harness fault (`transport-error`) before the capture: the partial run is never
- * scored. Fail closed.
+ * accepts the agent's outcome ONLY when the record is there and says exactly `closed`, and
+ * then only after its fresh-session backstop passes too. `held` and `idle` are the last
+ * states a LIVE actuator wrote; a later kill leaves them in place, so they are faults (#796).
+ * A missing record (the actuator never started, or ran somewhere else, so loss could not have
+ * been reported), `unconfirmed`, `lost` or anything else is a harness fault (`transport-error`)
+ * before the capture: the partial run is never scored. Fail closed.
  *
  * The record holds codes only: no HCU text, no path, no value from the environment. The
  * agent cannot write it: its launch grants no host tool (`--tools ""`, `src/pilot/config.ts`).
@@ -49,6 +55,17 @@ export interface ActuatorRecord {
   markUnconfirmed(): void;
   /** #743 round 3: the agent's own, still-alive session just produced a screenshot. */
   markHeld(): void;
+  /**
+   * #796: the actuator's input ended cleanly (Claude Code closed the MCP server's stdin) and
+   * the actuator judged its shutdown clean (`Actuator.shutdown`). Writes the FINAL state
+   * `closed`, and only when the record's current state is exactly `held` or `idle`: never
+   * after `unconfirmed` or `lost`. After `closed` nothing is ever written again. Returns true
+   * when `closed` was written.
+   *
+   * Called ONLY from the normal end of the stdio loop (`scripts/myco-hcu.ts`), never from a
+   * signal or exit handler: a killed actuator (SIGTERM, SIGKILL) must leave no `closed`.
+   */
+  markClosed(): boolean;
 }
 
 const line = (body: object) =>
@@ -57,14 +74,25 @@ const line = (body: object) =>
 /** The actuator's side: create the record in `dir` (its working directory, the trial dir). */
 export function startActuatorRecord(dir: string): ActuatorRecord {
   const path = join(dir, HCU_ACTUATOR_RECORD);
-  // Sticky: once `lost` is written, nothing else is ever written again.
-  let lost = false;
+  // What this process last wrote. `lost` and `closed` are final: once either is written,
+  // nothing else is ever written again (#796: a loss after `closed` is after the agent's end).
+  let state: "idle" | "unconfirmed" | "held" | "lost" | "closed" = "idle";
+  const final = () => state === "lost" || state === "closed";
   const markLost = (cause: HcuLossCause) => {
-    lost = true;
+    if (state === "closed") return;
+    state = "lost";
     writeFileSync(path, line({ state: "lost", cause }));
   };
-  const mark = (state: "unconfirmed" | "held") => {
-    if (!lost) writeFileSync(path, line({ state }));
+  const mark = (next: "unconfirmed" | "held") => {
+    if (final()) return;
+    state = next;
+    writeFileSync(path, line({ state: next }));
+  };
+  const markClosed = (): boolean => {
+    if (state !== "held" && state !== "idle") return false;
+    state = "closed";
+    writeFileSync(path, line({ state: "closed" }));
+    return true;
   };
   let restarted = false;
   try {
@@ -79,6 +107,7 @@ export function startActuatorRecord(dir: string): ActuatorRecord {
     markLost,
     markUnconfirmed: () => mark("unconfirmed"),
     markHeld: () => mark("held"),
+    markClosed,
   };
 }
 
@@ -92,9 +121,9 @@ export interface CrashSource {
  * #743 round 2, B2: the actuator's last-resort latch. Any uncaught exception or unhandled
  * rejection after the record was created (the actuator is about to die, and the agent with it
  * loses its tools) records `lost` with cause `crash` BEFORE the process exits (exit 1), so the
- * harness never reads `serving` from a dead actuator. A failure to write the record still exits:
- * the harness's post-agent check (`confirmHcuDesktop`) is the other line of defence. Nothing of
- * the error is written anywhere: the record carries the code only.
+ * harness never reads `held` or `idle` from a crashed actuator. A failure to write the record
+ * still exits: the record then never says `closed` (#796), so the harness faults the attempt.
+ * Nothing of the error is written anywhere: the record carries the code only.
  */
 export function latchCrashAsLost(proc: CrashSource, record: ActuatorRecord): void {
   const crash = () => {
@@ -109,8 +138,8 @@ export function latchCrashAsLost(proc: CrashSource, record: ActuatorRecord): voi
   proc.on("unhandledRejection", crash);
 }
 
-/** The record states written without a cause (#743 round 3). */
-const PLAIN_STATES = ["idle", "unconfirmed", "held"] as const;
+/** The record states written without a cause (#743 round 3; `closed`, #796). */
+const PLAIN_STATES = ["idle", "unconfirmed", "held", "closed"] as const;
 
 export type ActuatorRecordReading =
   | { readonly state: (typeof PLAIN_STATES)[number] }
@@ -118,8 +147,8 @@ export type ActuatorRecordReading =
   | { readonly state: "missing" };
 
 /**
- * The harness's side: what the trial directory's record says. `idle`, `unconfirmed` or `held`
- * only for an exact, well-formed record of that state; a record that cannot be read as one is
+ * The harness's side: what the trial directory's record says. `idle`, `unconfirmed`, `held` or
+ * `closed` only for an exact, well-formed record of that state; a record that cannot be read as one is
  * `lost` (cause `unknown`).
  */
 export function readActuatorRecord(dir: string): ActuatorRecordReading {

@@ -212,6 +212,20 @@ export interface Actuator {
    * agent does next: `session-exit`, or `connect` when the session had not finished opening.
    */
   sessionEnded(): void;
+  /**
+   * #796: the actuator's input ended (a clean MCP shutdown) and every request was answered.
+   * True ONLY when the end is clean, so the CLI may write the final `closed` record:
+   *  - HCU was never judged lost (`lost` is sticky; a restart starts lost);
+   *  - the tools were listed (`tools/list` was answered), so Claude Code had this server's
+   *    tools: an actuator Claude Code started but never took the tools from is not clean;
+   *  - and, if the agent's own session was ever opened, ONE more screenshot on that same
+   *    session succeeded now (the shutdown probe). A failure latches the loss (`screenshot`).
+   *    This catches a session that died silently after the last confirming screenshot (the
+   *    `ssh` child still up, no further call). It is never shown to the agent and spends no
+   *    step. An actuator that never opened a session takes no screenshot (nothing to probe).
+   * Called once, after the input ended; no tool call can follow it.
+   */
+  shutdown(): Promise<boolean>;
 }
 
 /**
@@ -378,9 +392,19 @@ export function createActuator(
     return { ok: false, code: -32602, message: ACTUATOR_CODES.unknownTool };
   }
 
+  // #796: true once `tools/list` was answered (Claude Code took this server's tools).
+  let toolsListed = false;
+
   return {
     spent: () => spent,
     sessionEnded: () => lose(connected ? "session-exit" : "connect"),
+    async shutdown(): Promise<boolean> {
+      if (lost || !toolsListed) return false;
+      if (session === null) return true;
+      const hcu = await hcuOrLoss();
+      if (hcu === null) return false;
+      return (await ownShot(hcu)) !== null;
+    },
     async handleLine(line: string): Promise<string | undefined> {
       let message: unknown;
       try {
@@ -435,6 +459,7 @@ export function createActuator(
           break;
         case "tools/list":
           outcome = { ok: true, result: { tools: actuatorToolDefinitions() } };
+          if (hasId) toolsListed = true;
           break;
         case "tools/call":
           outcome = await callTool(params);
