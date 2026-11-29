@@ -1,0 +1,197 @@
+/**
+ * The Linux desktop fleet's committed throughput measurement (#668; docs/product/linux-fleet.md
+ * §8). Track L's throughput harness (`runThroughput`) runs K desktops in parallel for each K;
+ * this module turns one run into a recomputable artifact and checks a committed one.
+ *
+ * An artifact holds, per K, the caps the pool ran under, the measured wall time and peak, and
+ * one raw row per trial (behaviour, expected verdict, gate verdict, disqualifiers, counted,
+ * start and elapsed time). Its summary (`points`) is derived from those raw facts by the same
+ * function the live run uses (`pointFromRows`), so `checkThroughputArtifact` recomputes it and
+ * refuses any difference.
+ *
+ * Every artifact is MOCK/SIMULATED: scripted agents, `simulated: true`, `evidence: false`, no
+ * cost. It proves plumbing and throughput only. It is never a result, never R1 evidence and
+ * never a fleet success (lead rulings on #668 and #675); the check refuses one not labelled so.
+ */
+
+import { arch, availableParallelism, platform, totalmem } from "node:os";
+import type { ResourceCaps } from "./caps.ts";
+import {
+  pointFromRows,
+  type ThroughputLevel,
+  type ThroughputPoint,
+  type ThroughputReport,
+  type ThroughputTrialRow,
+} from "./throughput.ts";
+
+export const ARTIFACT_SCHEMA = "myco.fleet.sim-throughput/1" as const;
+export const ARTIFACT_LABEL = "MOCK/SIMULATED" as const;
+export const ARTIFACT_NOTICE =
+  "MOCK/SIMULATED: scripted agents, no model. Plumbing and throughput only; " +
+  "never a result, never evidence, never a fleet success (#668, #675).";
+/** The K values the first fleet PR measures (#668 scope item 2). */
+export const FLEET_KS: readonly number[] = [1, 2, 4];
+
+export interface ArtifactLevel {
+  readonly n: number;
+  readonly caps: ResourceCaps;
+  readonly wallMs: number;
+  readonly peakConcurrent: number;
+  readonly rows: readonly ThroughputTrialRow[];
+}
+
+export interface ThroughputArtifact {
+  readonly schema: typeof ARTIFACT_SCHEMA;
+  readonly label: typeof ARTIFACT_LABEL;
+  readonly simulated: true;
+  readonly evidence: false;
+  readonly costEstimate: null;
+  readonly notice: typeof ARTIFACT_NOTICE;
+  readonly backend: string;
+  /** The scripted agent and display, e.g. `calc/xvfb`. */
+  readonly agent: string | null;
+  readonly trialsPerN: number;
+  /** Platform facts only: no host name, user name or path. */
+  readonly host: {
+    readonly platform: string;
+    readonly arch: string;
+    readonly cpus: number;
+    readonly memoryMb: number;
+    readonly node: string;
+  };
+  readonly levels: readonly ArtifactLevel[];
+  /** Derived from `levels` (`recomputePoints`). */
+  readonly points: readonly ThroughputPoint[];
+}
+
+export function hostFacts(): ThroughputArtifact["host"] {
+  return {
+    platform: platform(),
+    arch: arch(),
+    cpus: availableParallelism(),
+    memoryMb: Math.floor(totalmem() / (1024 * 1024)),
+    node: process.version,
+  };
+}
+
+/** The summary, recomputed from an artifact's raw levels. */
+export function recomputePoints(levels: readonly ArtifactLevel[]): ThroughputPoint[] {
+  const points: ThroughputPoint[] = [];
+  for (const l of levels) {
+    const first = points.length === 0 ? null : (points[0] as ThroughputPoint).trialsPerHour;
+    points.push(pointFromRows(l.n, l.rows, l.wallMs, l.peakConcurrent, first));
+  }
+  return points;
+}
+
+export function buildArtifact(
+  report: ThroughputReport,
+  levels: readonly ThroughputLevel[],
+  host: ThroughputArtifact["host"] = hostFacts(),
+): ThroughputArtifact {
+  const raw: ArtifactLevel[] = levels.map((l) => ({
+    n: l.n,
+    caps: l.caps,
+    wallMs: l.wallMs,
+    peakConcurrent: l.point.peakConcurrent,
+    rows: l.rows,
+  }));
+  return {
+    schema: ARTIFACT_SCHEMA,
+    label: ARTIFACT_LABEL,
+    simulated: true,
+    evidence: false,
+    costEstimate: null,
+    notice: ARTIFACT_NOTICE,
+    backend: report.backend,
+    agent: report.label,
+    trialsPerN: report.trialsPerN,
+    host,
+    levels: raw,
+    points: recomputePoints(raw),
+  };
+}
+
+export const ARTIFACT_PROBLEM_CODES = [
+  "SCHEMA",
+  "NOT_LABELLED_SIMULATED",
+  "LEVELS",
+  "CAP_BREACH",
+  "SUMMARY_MISMATCH",
+  "WRONG_VERDICT",
+  "CONTAMINATED",
+] as const;
+export type ArtifactProblem = (typeof ARTIFACT_PROBLEM_CODES)[number];
+
+/**
+ * Checks an artifact. Returns problem codes; empty means it holds. Never throws.
+ *  - `NOT_LABELLED_SIMULATED`: any of the MOCK/SIMULATED labels is missing or changed.
+ *  - `LEVELS`: the levels are not exactly `expectedKs` in order, or a level's rows are not
+ *    `trialsPerN` trials.
+ *  - `CAP_BREACH`: a level ran outside its caps (its K above the pool's `maxConcurrent`, a peak
+ *    above K, or K desktops' memory above the pool's memory budget).
+ *  - `SUMMARY_MISMATCH`: `points` differs from the recomputation from the raw levels.
+ *  - `WRONG_VERDICT`, `CONTAMINATED`: a trial's gate verdict was not its expected one (or it
+ *    carried a blocking disqualifier), or a trial was contaminated. A measurement with either
+ *    is not committed.
+ */
+export function checkThroughputArtifact(
+  value: unknown,
+  expectedKs: readonly number[] = FLEET_KS,
+): ArtifactProblem[] {
+  if (value === null || typeof value !== "object") return ["SCHEMA"];
+  const a = value as Partial<ThroughputArtifact>;
+  if (
+    a.schema !== ARTIFACT_SCHEMA ||
+    !Array.isArray(a.levels) ||
+    !Array.isArray(a.points) ||
+    a.levels.some((l) => l === null || typeof l !== "object" || !Array.isArray(l.rows))
+  ) {
+    return ["SCHEMA"];
+  }
+  const problems: ArtifactProblem[] = [];
+  if (
+    a.label !== ARTIFACT_LABEL ||
+    a.simulated !== true ||
+    a.evidence !== false ||
+    a.costEstimate !== null ||
+    a.notice !== ARTIFACT_NOTICE
+  ) {
+    problems.push("NOT_LABELLED_SIMULATED");
+  }
+  const levels = a.levels;
+  if (
+    JSON.stringify(levels.map((l) => l.n)) !== JSON.stringify(expectedKs) ||
+    levels.some((l) => l.rows.length !== a.trialsPerN)
+  ) {
+    problems.push("LEVELS");
+  }
+  if (
+    levels.some(
+      (l) =>
+        l.caps === null ||
+        typeof l.caps !== "object" ||
+        l.n > l.caps.maxConcurrent ||
+        l.peakConcurrent > l.n ||
+        l.n * l.caps.memoryMbPerTrial > l.caps.memoryBudgetMb,
+    )
+  ) {
+    problems.push("CAP_BREACH");
+  }
+  let recomputed: ThroughputPoint[] | null;
+  try {
+    recomputed = recomputePoints(levels);
+  } catch {
+    recomputed = null;
+  }
+  if (recomputed === null || JSON.stringify(recomputed) !== JSON.stringify(a.points)) {
+    problems.push("SUMMARY_MISMATCH");
+  }
+  const rows = levels.flatMap((l) => l.rows);
+  if (recomputed === null || recomputed.some((p) => p.mismatches.length > 0)) {
+    problems.push("WRONG_VERDICT");
+  }
+  if (rows.some((r) => !Array.isArray(r.disqualifiers) || r.disqualifiers.includes("contaminated")))
+    problems.push("CONTAMINATED");
+  return problems;
+}
