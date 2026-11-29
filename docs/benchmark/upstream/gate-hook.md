@@ -94,39 +94,83 @@ to be applied to a pinned checkout only when a run is approved. It makes four ch
 
 0. **Provider choice.** `--provider_name` also accepts `myco-fleet`, the Myco Linux fleet
    provider every arm uses (14:05Z ruling).
-1. **Imports.** It imports upstream's own `PythonController` (as `MycoPythonController`), and
-   `RUNNER_ARMS`, `ControllerHandle` and `wrap_agent` from `myco_done_gate` (with the hook's
-   directory on `PYTHONPATH`), and `shlex`.
+1. **Imports.** It imports `RUNNER_ARMS`, `ControllerHandle` and `wrap_agent` from
+   `myco_done_gate` (with the hook's directory on `PYTHONPATH`), and `shlex`. Since round 4 it
+   no longer imports upstream's `PythonController`.
 2. **Flags.** It adds three: `--myco_arm` (required; one of the three arms or the ablation
    `self-check-rules`), `--myco_gate_cmd` (the operator's gate server command; `{taskId}` and
    `{runId}` are filled in per task) and `--myco_run_prefix` (required).
 3. **Wrapping.** Inside the per-task loop, `lib_run_single.run_single_example(agent, ...)`
    becomes `run_single_example(myco_wrap_agent(agent, args.myco_arm, ...,
-   controller=MycoControllerHandle(env.provider.get_ip_address, env.path_to_vm,
-   MycoPythonController)), ...)`.
+   controller=MycoControllerHandle(env.provider.get_ip_address, env.path_to_vm)), ...)`.
 
-**What the hook gets (lead ruling 18:11Z, B2).** The round-2 patch passed `controller=lambda:
-env.controller`. That lambda closed over `env`, so a self-check could climb to the whole
-`DesktopEnv` (its evaluator, task configuration and cache directory) through
-`__closure__[0].cell_contents`. The patch no longer passes anything that closes over `env`:
+**What the hook gets (lead ruling 18:11Z, B2, and exception ruling 2026-11-29 00:19Z).** The
+round-2 patch passed `controller=lambda: env.controller`. That lambda closed over `env`, so a
+self-check could climb to the whole `DesktopEnv` (its evaluator, task configuration and cache
+directory) through `__closure__[0].cell_contents`. The patch no longer passes anything that
+closes over `env`:
 
 - `env.provider.get_ip_address` is a bound method of the provider. The provider holds its
   region, its docker and HTTP helpers, its container name and ports, and nothing of the
   environment, its task configuration, its evaluator or its cache directory.
 - `env.path_to_vm` is the image reference (a string).
-- `MycoPythonController` is upstream's controller class.
 
-`ControllerHandle` keeps those three in `__slots__` (no `__dict__`, no closure) and exposes one
-call, `run_bash_script(script, timeout)`. Each call asks the provider for the desktop's current
-address, builds a `PythonController` from it exactly as `DesktopEnv._start_emulator` builds
-`env.controller` (`rsplit(':', 4)`, port 5000 if none), and calls its `run_bash_script`. So the
-dump goes to the same `desktop_env/server` every arm's actions go to, through the same
-controller class, even after the environment restarts a desktop on new ports.
+`ControllerHandle` keeps those two in `__slots__` (no `__dict__`, no closure) and exposes one
+call, `run_bash_script(script)`. Each call asks the provider for the desktop's current address,
+parses it exactly as `DesktopEnv._start_emulator` does (`rsplit(':', 4)`, port 5000 if none),
+and runs the command through the probe process (below). So the dump goes to the same
+`desktop_env/server` every arm's actions go to, even after the environment restarts a desktop
+on new ports.
+
+**The probe process (round 4, 00:19Z).** The round-3 verifier showed that any code running in
+the runner's process can reach the environment without naming it: through `gc` referrers from
+the provider, through a frame walk to the runner loop's `env` local and `object.__getstate__`,
+or through libc via `ctypes` (V1 to V4). So the self-check's commands no longer run in that
+process at all. `run_probe_process` starts `<runner's python> -I -S -B -c PROBE_PROCESS`:
+
+- **What crosses in:** stdin carries one JSON object, `{host, port, script}`: the controller
+  address and the fixed command. Nothing else: an empty environment, a fresh empty working
+  directory (created for the call and removed after it), no file descriptor but the three
+  pipes, no path argument (the program is passed with `-c`, so not even its own file is named),
+  no object, no handle.
+- **The audit hook:** the program's first statement after its constants and guard functions is
+  `sys.addaudithook(_guard)`, deny by default. `_guard` allows only what importing `json`,
+  `socket`, `time` and `encodings.idna` from the standard library needs (named modules, read-only
+  opens and listings under the interpreter's own standard-library directories, and the
+  interpreter's import machinery) and the socket events. After reading its request and
+  resolving the address, the program installs a second, stateless hook, `seal`, that allows
+  only `socket.__new__`, `socket.connect` to an address resolved before the seal, and
+  `time.sleep` (the retry pause). From the seal on, any other audit event ends the process:
+  `open`, `import`, `ctypes.dlopen`, `ctypes.call_function`, `gc.get_referrers`,
+  `sys._getframe`, frame and code attribute reads (`tb_frame`, `__code__`), `os.listdir`,
+  `compile`, `exec`, `os.system`, `os.posix_spawn`, `subprocess.Popen`, `sys.addaudithook`, a
+  connect elsewhere. The hook writes `AUDIT_DENIED <event>` to stderr and exits with status 86;
+  if that exit were somehow prevented, the hook raises, so the operation still does not happen.
+- **Ground truth is off every path:** gold files, the evaluator configuration and the upstream
+  cache directory live on the host, readable by the runner's user (the cache is `cache/<task>`
+  under the runner's working directory). The probe process does not start there (fresh empty
+  working directory), has no environment variable or argument naming them, and cannot open,
+  list or map any file once sealed. A planted `open` of the gold file by absolute path, of
+  `cache/task-1/report_gold.xlsx` relative to its working directory, a `posix.open` of the score
+  file and a listing of its working directory are all denied, and the inotify watch on those
+  files records no open (tested).
+- **What comes back:** stdout carries only the desktop server's reply. The hook passes the agent
+  only the dump text taken from it (or that it is unavailable), through the existing re-verify
+  message.
+- **The request:** the probe process sends what upstream's `PythonController.run_bash_script`
+  sends at the pin: `POST /run_bash_script` with `Content-Type: application/json` and the body
+  `{script, timeout, working_dir}`, the script timeout plus the fixed 100 s margin per attempt,
+  3 attempts, 5 s pauses after every failed attempt, a read timeout returned at once. The
+  clone-backed test reads the body, header and endpoint from upstream's controller and server
+  source at the pin.
+
+No controller class or object is in the hook's process any more, so there is no in-process
+route that runs a command on the desktop.
 
 Nothing else changes: not the environment, not the controller, not the loop, not the
 evaluator. All arms run this same patched runner. The patched runner's SHA-256 is pinned
 (`OSWORLD_HARNESS.patchedAgentRunnerSha256`,
-`6fa7c1e83e99d6eee444cb69f907be79aff0933516b6400bf491f230aa858694`), and the R1 grader refuses a
+`f7fbb6006bad43270a521575cab663562dadb55093623103a3836250a20b46b5`), and the R1 grader refuses a
 run whose recorded runner digest is anything else. The CI job checks that the patch applies to
 a fresh pinned clone and produces exactly that digest (`test/benchmark/upstream-r1-grade.test.ts`).
 
@@ -146,7 +190,8 @@ the model, not a rule, judges, from the real saved content. So (b) against (c) c
 independent oracle with the model's own re-verification, at the same budget.
 
 **On the first DONE.** The hook runs one fixed command, `SELF_CHECK_DUMP` in
-`myco_done_gate.py`, through `ControllerHandle.run_bash_script`. Its SHA-256 is pinned in the
+`myco_done_gate.py`, through `ControllerHandle.run_bash_script` and the probe process (its
+SHA-256 pinned as `arms[2].selfCheck.probeProcessSha256`). The command's SHA-256 is pinned in the
 pre-registration (`arms[2].selfCheck.dumpSha256`). OSWorld's server runs it in the fleet desktop
 as the guest user. Its only input is `elapsed`, the whole seconds since the episode started,
 measured by the hook from the agent's reset (no guest clock is trusted). It runs `python3 -I`
@@ -185,16 +230,18 @@ On such a task the dump says "NOT SAVED" and a correct DONE passes after the one
 - Model tokens: the dump makes no model call. The message and the dump (at most 6,000
   characters) enter the next turn's input, as the gate's feedback does, under the same
   `--max_tokens` and `--max_trajectory_length`.
-- Calls: exactly one `run_bash_script` call per episode, on the first DONE; none on later DONEs
-  or other turns (tested).
+- Calls: exactly one `run_bash_script` call per episode (one probe-process run), on the first
+  DONE; none on later DONEs or other turns (tested).
 - Time: the call runs inside the DONE's turn and counts against the shared wall-clock cap. One
   attempt is allowed 120 s: a 20 s script timeout plus the controller's fixed 100 s HTTP margin,
   the gate client's timeout. Upstream's `run_bash_script` retries a non-200 reply or a
   connection error (`retry_times` 3, `retry_interval` 5 s, a pause after every failed attempt),
-  so an unreachable desktop can hold the call for at most 3 × (120 + 5) = 375 s before it fails
-  closed to `DUMP_UNAVAILABLE`. A read timeout returns at once, without a retry. The extra time
-  can fall only on arm (c), and only when the desktop is unreachable. The clone-backed test reads
-  these numbers from upstream's source at the pin.
+  and the probe process retries the same way, so an unreachable desktop can hold the call for
+  at most 3 × (120 + 5) = 375 s before it fails closed to `DUMP_UNAVAILABLE`. A read timeout
+  returns at once, without a retry. The hook kills the probe process at 380 s (that worst case
+  plus 5 s to start the interpreter). The extra time can fall only on arm (c), and only when the
+  desktop is unreachable. The clone-backed test reads these numbers from upstream's source at
+  the pin, and the probe process's own constants are tested equal to them.
 
 **May read:** the guest home directory as above (names, sizes, modification times, the content
 of documents modified during the episode); the hook's own clock.
@@ -211,29 +258,60 @@ of documents modified during the episode); the hook's own clock.
   getter, the setup controller, or any controller method other than `run_bash_script`.
 
 **Enforcement:**
-- Statically, `test/benchmark/independence.test.ts` checks the hook's imports (`json`, `re`,
-  `shlex`, `subprocess`, `time` only); that its host code names no environment, evaluator, task
+- Structurally (round 4, 00:19Z): the commands run only in the probe process described above,
+  which holds nothing of the environment and whose deny-by-default audit hook ends it on any
+  read or escape. `test/benchmark/osworld-gate-hook.test.ts` records what crosses into it at
+  its launch (the pinned program, `-I -S -B -c`, an empty environment, a fresh empty working
+  directory that is not the runner's and is removed afterwards, `close_fds` with no passed
+  descriptor, stdin `{host, port, script}` only, no ground-truth or work-directory path
+  anywhere in the launch); plants 16 reads and escapes right after the seal (opens of the gold
+  file, the relative cache path and the score file, a listing, `import gc`, `import ctypes`,
+  `import subprocess`, a traceback frame, `sys._getframe`, `__code__`, `os.system`,
+  `posix_spawn`, a new audit hook, another address, `compile`, `exec`): each is denied by name,
+  opens no ground-truth file and never reaches the desktop, while the unplanted program gets
+  its reply; and checks every real self-check run's probe process ran clean.
+  `scripts/upstream-mutation-proof.sh` carries the verifier's V1 to V4, adapted to the process
+  boundary (inserted into the probe process after the seal): each is killed, with the denied
+  event printed as evidence.
+- Statically, `test/benchmark/independence.test.ts` checks the hook's imports (`json`, `os`,
+  `re`, `shlex`, `subprocess`, `sys`, `tempfile`, `time` only; of `os` only `os.rmdir(cwd)`, of
+  `sys` only `sys.executable`); that its host code names no environment, evaluator, task
   configuration, gold, fixture, oracle or score file, no host file or network access, and no
   introspection route (`__closure__`, `cell_contents`, `__globals__`, `__self__`, `__dict__`,
-  `gc`, `sys`, `inspect`, `ctypes`, and others); that every controller call is
-  `run_bash_script`; and that both guest scripts start from `$HOME` and name no ground truth,
-  parent hop, absolute path or network.
-- At runtime, `test/benchmark/osworld-gate-hook.test.ts`:
+  `gc`, `inspect`, `ctypes`, and others); that every controller call is `run_bash_script`; the
+  probe process's shape (nothing runs before its audit hook but constants and the guard
+  functions, both hooks end in a denial, the seal comes before any request code, and it imports
+  only `posix`, `sys`, `json`, `socket`, `time` and `encodings.idna` and calls nothing else of
+  `posix`, `sys` or `socket`); and that both guest scripts start from `$HOME` and name no ground
+  truth, parent hop (`..`, `dirname`, `pardir`, `os.path.split`, `${HOME%`), absolute path or
+  network.
+- At runtime, `test/benchmark/osworld-gate-hook.test.ts` also:
   - builds the handle by evaluating the patch's own `controller=` expression against a fake
     environment that holds a task configuration, a cache directory and a score;
   - walks the handle's object graph: it reaches none of the three, and exposes only
     `run_bash_script`; the round-2 getter, walked the same way, reaches all three;
   - runs the verifier's W2c2 (read the evaluator config through the closure) and W2b2 (read the
     score through the closure) attacks: blocked on the handle, successful on the old getter;
-  - runs the dump under real bash and python3 against prepared homes, with a Python audit hook
-    recording any host file open, listing, launch or connect; attribute tripwires on the
-    environment (every attribute), the provider (all but `get_ip_address`) and the controller
-    (all but `run_bash_script`); and an inotify watch on every directory that holds ground
-    truth and on the homes' parent, which records any guest read there whatever the script's
-    text or hash (N1). All must be empty for every self-check run, and planted reads (the
-    verifier's W3 line among them) show each tripwire bites;
-  - checks every command that reaches the controller equals the pinned dump with only
-    `elapsed` filled in.
+  - runs the dump under real bash and python3 against prepared homes, through the real probe
+    process and a fake desktop server on 127.0.0.1, with a Python audit hook in the hook's
+    process recording any host file open, listing, launch or connect (the only events allowed
+    are the probe process's launch and its three pipes); attribute tripwires on the environment
+    (every attribute), the provider (all but `get_ip_address`) and the environment's controller
+    (every attribute); and an inotify watch on every directory that holds ground truth, on every
+    ground-truth file (a watch on a file follows its inode, so a read through a hard link into
+    the home is caught: N1, round 4) and on the homes' parent, which records any guest read
+    there whatever the script's text or hash. Planted reads (the verifier's W3 line and the N1
+    hard link, in shell and in the dump's own Python, among them) show each tripwire bites;
+  - checks every command that reaches the desktop equals the pinned dump with only `elapsed`
+    filled in.
+
+**Not enforced at runtime:** the hook's own code (`DoneGate` and `ControllerHandle`, in
+`myco_done_gate.py`) runs in the runner's process, which holds the environment, and the handle
+holds the provider's address getter. A change to that code could reach the environment as a
+change to the runner itself could; it is held by the static check and by review, not by a
+process boundary. In the probe process, CPython does not audit metadata calls such as
+`os.stat`, so a changed probe could learn whether a path exists and its size; it can read no
+file content.
 
 **Known limits** (pre-registered, not fixed): pdf, xls, doc and ppt content is not dumped (no
 guest tool is assumed for it); unsaved changes in an open document are not in the dump (the
@@ -273,7 +351,8 @@ whatever family is chosen:
 
 `test/benchmark/independence.test.ts` enforces this both ways. No file under `src/gate` or
 `src/gate-hooks` may import or name the evaluator, its output or gold files, and the hook may
-import only `json`, `re`, `shlex`, `subprocess` and `time`. No file under `src/benchmark/upstream` may name the gate
+import only `json`, `os`, `re`, `shlex`, `subprocess`, `sys`, `tempfile` and `time`. No file
+under `src/benchmark/upstream` may name the gate
 or the hook.
 
 **Open design question for the oracle:** how the gate reads the persisted document. The

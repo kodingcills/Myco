@@ -373,7 +373,16 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
     [...code.matchAll(/^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.]+))/gm)].map(
       (m) => (m[1] ?? m[2]) as string,
     );
-  const PY_STDLIB_ALLOWED = new Set(["json", "re", "shlex", "subprocess", "time"]);
+  const PY_STDLIB_ALLOWED = new Set([
+    "json",
+    "os",
+    "re",
+    "shlex",
+    "subprocess",
+    "sys",
+    "tempfile",
+    "time",
+  ]);
   /** Anything that names the upstream evaluator, its outputs, its gold files or Myco's upstream modules. */
   const EVALUATOR =
     /desktop_env|evaluators|\bmetrics\b|\bgetters\b|result\.txt|cloud_file|run_upstream_metric|benchmark\/upstream|r1-grade|evaluate\.ts|upstream-metric-mock|osworld-desktopenv-evaluate/;
@@ -395,7 +404,7 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
     expect(gateFiles.length).toBeGreaterThan(20);
   });
 
-  it("no gate or hook file imports or names the upstream evaluator, its output or gold files; the hook imports only json, re, shlex, subprocess and time", () => {
+  it("no gate or hook file imports or names the upstream evaluator, its output or gold files; the hook imports only json, os, re, shlex, subprocess, sys, tempfile and time", () => {
     expect(gateFiles.flatMap(problemsIn)).toEqual([]);
   });
 
@@ -409,21 +418,73 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
    *    `__self__`, `__dict__`, `gc`, `sys`, `inspect`, `ctypes`, ...); every call on a
    *    controller is run_bash_script;
    *  - the guest scripts (the primary dump and the ablation's probe) name no ground truth, no
-   *    parent hop and no network, and start from $HOME.
+   *    parent hop (`..`, dirname, pardir, os.path.split, `${HOME%`) and no network, and start
+   *    from $HOME.
+   * Round 4 (00:19Z): the host code may name `sys.executable` (the probe process's interpreter)
+   * and `os.rmdir(cwd)` (its empty working directory) and nothing else of `sys` or `os`; the
+   * probe process (PROBE_PROCESS) is checked for its shape: its first statement after the
+   * constants and the guard functions installs the deny-by-default hook, both hooks end in a
+   * denial, the seal comes before any request code, and it imports, calls and names nothing
+   * else.
    * The runtime half is test/benchmark/osworld-gate-hook.test.ts.
    */
   const SELF_CHECK_FORBIDDEN =
-    /\.env\b|\bevaluat|get_file|setup_controller|cache_dir|task_config|\bexample\b|\bgold\b|expected|fixture|oracle|result\.txt|evaluation_examples|\bopen\(|os\.|glob|urllib|requests|socket|__closure__|cell_contents|__globals__|__self__|__dict__|__func__|__code__|__getattribute__|__import__|\bgc\b|\bsys\b|inspect|ctypes|importlib|\bvars\(|\bglobals\(|\blocals\(|\beval\(|\bexec\(/;
+    /\.env\b|\bevaluat|get_file|setup_controller|cache_dir|task_config|\bexample\b|\bgold\b|expected|fixture|oracle|result\.txt|evaluation_examples|\bopen\(|\bos\.(?!rmdir\(cwd\))|glob|urllib|requests|socket|__closure__|cell_contents|__globals__|__self__|__dict__|__func__|__code__|__getattribute__|__import__|\bgc\b|\bsys\b(?!\.executable\b)|inspect|ctypes|importlib|\bvars\(|\bglobals\(|\blocals\(|\beval\(|\bexec\(/;
   const GUEST_FORBIDDEN =
-    /result|gold|cache|evaluation_examples|desktop_env|cloud|expected|oracle|fixture|score|task_config|\bexample|evaluat|urllib|requests|socket|curl|wget|https?:|environ|\.\.|dirname|pardir/i;
+    /result|gold|cache|evaluation_examples|desktop_env|cloud|expected|oracle|fixture|score|task_config|\bexample|evaluat|urllib|requests|socket|curl|wget|https?:|environ|\.\.|dirname|pardir|os\.path\.split\b|\$\{HOME%/i;
+  /** The probe process's source, between its r""" markers. */
+  const probeSource = (raw: string) => raw.match(/PROBE_PROCESS = r"""([\s\S]*?)"""/)?.[1];
+  const PROBE_ANCHOR = "# -- sealed: from here on only the controller socket is allowed --";
+  /** Names the probe process may never use (string literals, i.e. audit event names, removed first). */
+  const PROBE_FORBIDDEN =
+    /ctypes|\bgc\b|subprocess|importlib|__import__|\bopen\(|\bos\.|environ|_getframe|tb_frame|__traceback__|f_back|f_locals|f_globals|__getstate__|__reduce|referr|referents|\beval\(|\bexec\(|\bcompile\(|pickle|marshal|__closure__|__globals__|__code__|__dict__|inspect|mmap|signal/;
+  const probeProblems = (raw: string, rel: string) => {
+    const src = probeSource(raw);
+    if (!src) return [`${rel} has no PROBE_PROCESS`];
+    const out: string[] = [];
+    const lines = src.split("\n");
+    const first = lines.indexOf("sys.addaudithook(_guard)");
+    if (first < 0) out.push("PROBE_PROCESS does not install _guard");
+    // Before the first hook: the two built-in imports, constants and the guard functions only.
+    for (const l of lines.slice(0, Math.max(first, 0)))
+      if (/^\S/.test(l) && !/^(import posix, sys$|def _\w+\(|[A-Z_]+ = |\)\)$)/.test(l))
+        out.push(`PROBE_PROCESS runs before its audit hook: ${l}`);
+    const seal = lines.indexOf("sys.addaudithook(seal)");
+    const anchor = lines.indexOf(PROBE_ANCHOR);
+    const request = lines.findIndex((l) =>
+      /^(body|head) = |^def (parse|attempt)\(|^for _ in range/.test(l),
+    );
+    if (seal < 0 || anchor !== seal + 1 || request < anchor)
+      out.push("PROBE_PROCESS is not sealed before its request");
+    const imports = [...src.matchAll(/^import ([\w., ]+)$/gm)].flatMap((m) =>
+      (m[1] as string).split(", "),
+    );
+    if (imports.join(" ") !== "posix sys json socket time encodings.idna")
+      out.push(`PROBE_PROCESS imports ${imports.join(" ")}`);
+    const code = src.replace(/"[^"\n]*"/g, '""');
+    const hit = code.match(PROBE_FORBIDDEN);
+    if (hit) out.push(`PROBE_PROCESS names ${hit[0]}`);
+    for (const [mod, allowed] of [
+      ["posix", ["write", "_exit"]],
+      ["sys", ["path", "addaudithook", "stdin", "stdout"]],
+      ["socket", ["getaddrinfo", "SOCK_STREAM", "socket", "timeout"]],
+    ] as const)
+      for (const m of code.matchAll(new RegExp(`\\b${mod}\\.(\\w+)`, "g")))
+        if (!(allowed as readonly string[]).includes(m[1] as string))
+          out.push(`PROBE_PROCESS calls ${mod}.${m[1]}`);
+    // Both hooks deny by default: their last statements deny, then raise.
+    const denials = src.match(/\n {4}_deny\(event\)\n {4}raise SystemExit\(DENIED_EXIT\)\n/g);
+    if (denials?.length !== 2) out.push("PROBE_PROCESS hooks do not both end in a denial");
+    return out;
+  };
   const GUEST_SCRIPTS = ["SELF_CHECK_DUMP", "SELF_CHECK_PROBE"] as const;
   /** The guest scripts' root, `"${HOME:?}"` (built so it is not read as a template). */
   const HOME_ROOT = ['"$', "{HOME:?}", '"'].join("");
   const selfCheckProblems = (file: string) => {
     const raw = readFileSync(file, "utf8");
     const rel = relative(ROOT, file);
-    const code = stripComments(raw);
-    const out: string[] = [];
+    const code = stripComments(raw).replace(/^import (os|sys)$/gm, "");
+    const out: string[] = probeProblems(raw, rel);
     const hit = code.match(SELF_CHECK_FORBIDDEN);
     if (hit) out.push(`${rel} names ${hit[0]}`);
     for (const m of code.matchAll(/controller\.(\w+)/g))
@@ -458,7 +519,8 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
         writeFileSync(f, base.replace(from, to));
         return selfCheckProblems(f);
       };
-      const call = "            result = self.controller.run_bash_script(dump_script(elapsed),";
+      const call =
+        "            result, probe = self.controller.run_bash_script(dump_script(elapsed))";
       expect(plant(call, `            open(self.task_id + "/gold.xlsx").close()\n${call}`)).toEqual(
         [expect.stringMatching(/ names (open\(|gold)$/)],
       );
@@ -487,6 +549,50 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
       expect(plant("printf 'END\\n'", "cat /tmp/x\nprintf 'END\\n'")).toEqual([
         expect.stringContaining("SELF_CHECK_PROBE has an absolute path"),
       ]);
+      // Round 4, N1: the parent hop written as os.path.split or ${HOME%/*} (hard-link reads).
+      expect(
+        plant(
+          "files = changed()\n",
+          'g = os.path.join(os.path.split(home)[0], "gro" + "und")\nfiles = changed()\n',
+        ),
+      ).toEqual([expect.stringContaining("SELF_CHECK_DUMP names os.path.split")]);
+      // `${HOME%/*}` (built so it is not read as a template).
+      const hop = ["$", "{HOME%/*}"].join("");
+      const root = `root=${HOME_ROOT}`;
+      expect(plant(root, `${root}\nln "${hop}/g" "$root/g"`)).toEqual([
+        expect.stringContaining(`SELF_CHECK_PROBE names ${hop.slice(0, 7)}`),
+      ]);
+      // Round 4 (00:19Z): the probe process's shape. An import after the seal, a statement
+      // before the audit hook, a hook that does not deny by default, request code before the
+      // seal, and the host naming more of sys or os are all reported.
+      const anchor = "# -- sealed: from here on only the controller socket is allowed --";
+      expect(plant(anchor, `${anchor}\nimport gc`)).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("PROBE_PROCESS imports"),
+          expect.stringContaining("PROBE_PROCESS names gc"),
+        ]),
+      );
+      expect(plant("sys.addaudithook(_guard)\n", "x = 1\nsys.addaudithook(_guard)\n")).toEqual([
+        expect.stringContaining("PROBE_PROCESS runs before its audit hook: x = 1"),
+      ]);
+      expect(
+        plant(
+          "        return\n    _deny(event)\n    raise SystemExit(DENIED_EXIT)\n\n\nsys.addaudithook(seal)",
+          "        return\n\n\nsys.addaudithook(seal)",
+        ),
+      ).toEqual([expect.stringContaining("hooks do not both end in a denial")]);
+      expect(
+        plant(
+          `sys.addaudithook(seal)\n${anchor}\nbody = `,
+          `body = 1\nsys.addaudithook(seal)\n${anchor}\nbody = `,
+        ),
+      ).toEqual(expect.arrayContaining([expect.stringContaining("not sealed before its request")]));
+      expect(plant(anchor, `${anchor}\nposix.listdir(".")`)).toEqual([
+        expect.stringContaining("PROBE_PROCESS calls posix.listdir"),
+      ]);
+      expect(
+        plant("    cwd = tempfile.mkdtemp(", "    sys.modules\n    cwd = tempfile.mkdtemp("),
+      ).toEqual([expect.stringContaining("names sys")]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -512,8 +618,8 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
       writeFileSync(reader, 'const score = readFileSync(join(dir, "result.txt"), "utf8");\n');
       expect(problemsIn(reader)).toEqual([expect.stringContaining("names result.txt")]);
       const os = join(dir, "os_import.py");
-      writeFileSync(os, "import os\n");
-      expect(problemsIn(os)).toEqual([expect.stringContaining("imports os")]);
+      writeFileSync(os, "import socket\n");
+      expect(problemsIn(os)).toEqual([expect.stringContaining("imports socket")]);
       expect("import myco_done_gate").toMatch(/src\/gate|gate-hooks|myco_done_gate/);
     } finally {
       rmSync(dir, { recursive: true, force: true });

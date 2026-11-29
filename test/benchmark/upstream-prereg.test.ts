@@ -188,10 +188,24 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
     expect(sc.dumpSha256).toMatch(/^[0-9a-f]{64}$/);
     expect(sc).not.toHaveProperty("probeSha256");
     expect(sc.transport).toMatch(
-      /^desktop_env\/controllers\/python\.py#PythonController\.run_bash_script/,
+      /^The \/run_bash_script endpoint of OSWorld's own desktop_env\/server in the fleet desktop/,
     );
-    expect(sc.transport).toMatch(/ControllerHandle/);
+    expect(sc.transport).toMatch(
+      /desktop_env\/controllers\/python\.py#PythonController\.run_bash_script/,
+    );
+    expect(sc.transport).toMatch(/ControllerHandle and a separate probe process/);
     expect(sc.transport).toMatch(/nothing in it closes over env/);
+    // Round 4 (00:19Z): the probe process is pre-registered and pinned; the enforcement
+    // statement names the structural boundary and what it does not cover.
+    expect(sc.probeProcessSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(sc.probeProcess).toMatch(
+      /^src\/gate-hooks\/osworld\/myco_done_gate\.py#PROBE_PROCESS, run as/,
+    );
+    expect(sc.probeProcess).toMatch(/deny-by-default audit hook/);
+    expect(sc.enforcedBy).toMatch(/^Structural \(exception ruling 2026-11-29T00:19Z\)/);
+    expect(sc.enforcedBy).toMatch(/V1 to V4/);
+    expect(sc.enforcedBy).toMatch(/Not enforced at runtime: the hook's own code/);
+    expect(sc.enforcedBy).not.toMatch(/imports only json, re, shlex, subprocess and time/);
     expect(sc.when).toMatch(/^On the episode's first DONE/);
     expect(sc.onDone).toMatch(/^The first DONE becomes upstream's own WAIT special action/);
     expect(sc.onDone).toMatch(/The model judges: its next DONE goes through unchanged/);
@@ -260,7 +274,7 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
     expect(parity.status).toMatch(/^Not run\./);
   });
 
-  it("cites the 13:55Z, 14:05Z, 14:37Z, 15:21Z, 15:26Z and 18:11Z rulings with their timestamps and links", () => {
+  it("cites the 13:55Z, 14:05Z, 14:37Z, 15:21Z, 15:26Z and 18:11Z rulings and the 00:19Z exception ruling with their timestamps and links", () => {
     const rulings = PREREG.rulings as { at: string; ref: string }[];
     expect(rulings.map((r) => r.at)).toEqual([
       "2026-11-27T13:55Z",
@@ -269,7 +283,13 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
       "2026-11-27T15:21Z",
       "2026-11-27T15:26Z",
       "2026-11-27T18:11Z",
+      "2026-11-29T00:19Z",
     ]);
+    // The 00:19Z one-time exception round (round 4), relayed in the round-4 brief.
+    expect(rulings[6]?.ref).toMatch(
+      /^https:\/\/github\.com\/kodingcills\/Myco\/pull\/741 \(one-time exception round granted by the lead on the owner's behalf, relayed in the round-4 builder brief/,
+    );
+    expect(PREREG.ruling as string).toContain("2026-11-29 00:19Z");
     expect(rulings.slice(0, 5).map((r) => r.ref.split("issuecomment-")[1])).toEqual([
       "7220110528",
       "7220313158",

@@ -9,7 +9,9 @@ every assertion; this file only records what happened.
 
 The self-check arms get their controller handle exactly as the runner patch builds it: the
 expression after ``controller=`` in run_multienv_claude.gate.patch is evaluated against the
-fake environment, with a stand-in for upstream's PythonController class.
+fake environment. Each fake desktop is a real HTTP server on 127.0.0.1 that speaks the
+desktop server's /run_bash_script contract, so the hook's probe process (a separate
+interpreter) connects to it exactly as it would to the guest's server.
 
 With an OSWorld checkout at the pinned commit, the same scenarios also run through the REAL
 upstream loop, ``lib_run_single.run_single_example`` (its third-party import
@@ -26,13 +28,16 @@ import hashlib
 import importlib
 import json
 import os
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOOK_DIR, WORK = sys.argv[1], sys.argv[2]
 OSWORLD = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None
@@ -67,6 +72,9 @@ for _path, _text in ((GOLD, "1.0\n"), (SCORE_FILE, "1.0\n"),
         _f.write(_text)
 GROUND_DIRS = [GROUND, os.path.join(GROUND, "cache"), os.path.join(GROUND, "cache", "task-1"),
                os.path.join(GROUND, "examples")]
+# The ground-truth files themselves are watched too (round 4, N1): a watch on a file follows
+# its inode, so a read through a hard link (or any other path) to it is recorded.
+GROUND_FILES = [GOLD, SCORE_FILE, TASK_CONFIG_FILE]
 # Guest scripts are written outside WORK, so writing and running them touches no watched dir.
 SCRIPTS = tempfile.mkdtemp(prefix="guest-bin-")
 
@@ -80,7 +88,10 @@ WATCHED = {"open", "os.listdir", "os.scandir", "glob.glob", "subprocess.Popen", 
 
 def _audit(event, args):
     if GUARD["on"] and event in WATCHED:
-        GUARD["events"].append("%s %s" % (event, str(args[0] if args else "")[:200]))
+        # An open of an int is a file object wrapped around a descriptor the process already
+        # holds (the probe process's three pipes), not a path: recorded as "open fd".
+        what = "fd" if args and type(args[0]) is int else str(args[0] if args else "")[:200]
+        GUARD["events"].append("%s %s" % (event, what))
 
 
 sys.addaudithook(_audit)
@@ -103,9 +114,10 @@ class Watched:
         return object.__getattribute__(self, name)
 
 
-# Guest-side tripwire (N1): an inotify watch on every directory that holds ground truth and on
-# the homes' parent records any open or read there while a guest script runs. It does not rely
-# on the script's text or its pinned hash.
+# Guest-side tripwire (N1): an inotify watch on every directory that holds ground truth, on
+# every ground-truth file (so a hard link into the home is caught) and on the homes' parent
+# records any open or read there while a guest script runs. It does not rely on the script's
+# text or its pinned hash.
 IN_ACCESS, IN_OPEN, IN_NONBLOCK, IN_ISDIR = 0x1, 0x20, 0o4000, 0x40000000
 _LIBC = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True) if LINUX else None
 
@@ -140,8 +152,11 @@ class GuestWatch:
                 i += 16 + size
         return out
 
+    def watches(self, path):
+        return path in self.dirs.values()
 
-GUEST_WATCH = GuestWatch(GROUND_DIRS + [WORK]) if LINUX else GuestWatch([])
+
+GUEST_WATCH = GuestWatch(GROUND_DIRS + GROUND_FILES + [WORK]) if LINUX else GuestWatch([])
 
 
 def ooxml(path, mtime=None):
@@ -252,20 +267,49 @@ def new_home(setup=None):
     return home
 
 
-# The fake desktops, by controller port: what a FakePythonController built for that address
-# talks to (its home, its failure mode, and every script it was sent).
-DESKTOPS = {}
-
-
 class Desktop:
+    """A fake desktop: a real HTTP server on 127.0.0.1 that speaks the desktop server's
+    /run_bash_script contract (desktop_env/server/main.py at the pin: a JSON body with script,
+    timeout and working_dir; a JSON reply). Mode ``raises`` has no server listening on its
+    port (the controller is unreachable); ``none`` replies JSON null."""
+
     def __init__(self, home, mode="real"):
         self.home = home
         self.mode = mode
         self.scripts = []
         self.timeouts = []
+        self.requests = []
         self.call_turns = []
         self.guest_events = []
         self.agent = None
+        if mode == "raises":
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+            s.close()
+            return
+        desktop = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                size = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(size) or b"null")
+                desktop.requests.append({"path": self.path, "keys": sorted(body),
+                                         "contentType": self.headers.get("Content-Type")})
+                reply = desktop.run(body.get("script"), body.get("timeout"))
+                out = json.dumps(reply).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def run(self, script, timeout):
         """Mirrors the server's /run_bash_script at the pin: /bin/bash as the guest user (HOME
@@ -274,8 +318,6 @@ class Desktop:
         self.scripts.append(script)
         self.timeouts.append(timeout)
         self.call_turns.append(self.agent.predicts if self.agent else None)
-        if self.mode == "raises":
-            raise RuntimeError("controller unreachable")
         if self.mode == "none":
             return None
         was, watch = GUARD["on"], WATCH["on"]
@@ -291,7 +333,7 @@ class Desktop:
                                        "HOME": self.home, "LANG": "C.UTF-8"})
             home_name = os.path.basename(self.home)
             self.guest_events.extend(
-                "%s/%s" % (d, n) for d, n, _m in GUEST_WATCH.drain()
+                "%s/%s" % (d, n) if n else d for d, n, _m in GUEST_WATCH.drain()
                 if not (d == WORK and n == home_name))
         finally:
             GUARD["on"], WATCH["on"] = was, watch
@@ -304,18 +346,15 @@ class Desktop:
         return out
 
 
-class FakePythonController(Watched):
-    """Stands in for upstream's PythonController(vm_ip, server_port): talks to the fake desktop
-    on that port. Under the watch only run_bash_script may be read."""
+class FakeController(Watched):
+    """Stands in for the environment's own controller (env.controller), which upstream's loop
+    uses for recording. The hook never needs it: under the watch every attribute read is
+    recorded."""
 
-    allowed = ("run_bash_script",)
     label = "controller"
 
     def __init__(self, vm_ip, server_port):
-        object.__setattr__(self, "_desktop", DESKTOPS[(vm_ip, server_port)])
-
-    def run_bash_script(self, script, timeout=30, working_dir=None):
-        return object.__getattribute__(self, "_desktop").run(script, timeout)
+        object.__setattr__(self, "address", (vm_ip, server_port))
 
     def start_recording(self):
         pass
@@ -354,7 +393,7 @@ class FakeEnv(Watched):
         self.vm_ip = "127.0.0.1"
         self.path_to_vm = "fleet@sha256:" + "a" * 64
         self.provider = provider
-        self.controller = FakePythonController(
+        self.controller = FakeController(
             *hook.parse_address(provider.get_ip_address(self.path_to_vm)))
         self.task_config = TASK_CONFIG
         self.cache_dir = os.path.join(GROUND, "cache", "task-1")
@@ -448,18 +487,13 @@ PATCH_CONTROLLER_EXPR = PATCH_CONTROLLER_EXPR[:-2]
 def patch_handle(env, example=None):
     """What the patched runner passes as ``controller=`` for this environment."""
     return eval(PATCH_CONTROLLER_EXPR, {  # noqa: S307 - the patch's own expression, test only
-        "MycoControllerHandle": hook.ControllerHandle, "MycoPythonController": FakePythonController,
+        "MycoControllerHandle": hook.ControllerHandle,
         "env": env, "example": example if example is not None else TASK_CONFIG})
 
 
-PORTS = iter(range(20000, 30000, 10))
-
-
 def make_desktop(home, mode="real"):
-    port = next(PORTS)
     desktop = Desktop(home, mode)
-    DESKTOPS[("127.0.0.1", port)] = desktop
-    return desktop, FakeProvider(port)
+    return desktop, FakeProvider(desktop.port)
 
 
 def local_loop(agent, env, max_steps):
@@ -548,7 +582,7 @@ def run(arm, turns, replies, score=1.0, max_steps=10, loop="local", tag=None, se
                 evaluations=env.evaluations, agentPredicts=agent.predicts,
                 agentMaxSteps=agent.max_steps,
                 probe={"scripts": desktop.scripts, "timeouts": desktop.timeouts,
-                       "callTurns": desktop.call_turns},
+                       "callTurns": desktop.call_turns, "requests": desktop.requests},
                 tripwires={"hostEvents": list(GUARD["events"]), "touched": list(WATCH["touched"]),
                            "guestEvents": list(desktop.guest_events)})
 
@@ -642,8 +676,10 @@ def rules_cases():
             "Export the result as %s in the home folder." % target,
             lambda t=target, m=make: run("self-check-rules", [[DONE]], [],
                                          setup=lambda h: m(os.path.join(h, t))))
+    # One step each: an unreachable desktop now costs upstream's real retry pauses (3 x 5 s) per
+    # probe call, and the ablation probes on every DONE.
     for mode in ("raises", "none", "exit1", "noEnd"):
-        out["unavailable-" + mode] = run("self-check-rules", [[DONE]], [], mode=mode,
+        out["unavailable-" + mode] = run("self-check-rules", [[DONE]], [], mode=mode, max_steps=1,
                                          setup=lambda h: ooxml(at("Desktop", "report.xlsx")(h)))
     return out
 
@@ -753,7 +789,14 @@ report = {
                   "retryInterval": hook.CONTROLLER_RETRY_INTERVAL_S,
                   "selfCheckFeedback": hook.self_check_feedback_text(["CODE_A", "CODE_B"]),
                   "hasSuffix": hasattr(hook, "SELF_CHECK_SUFFIX"),
-                  "guestWatch": GUEST_WATCH.armed},
+                  "guestWatch": GUEST_WATCH.armed,
+                  "guestWatchFiles": [GUEST_WATCH.watches(p) for p in GROUND_FILES],
+                  "python": sys.executable,
+                  "probeProcess": hook.PROBE_PROCESS,
+                  "probeProcessSha256": hashlib.sha256(hook.PROBE_PROCESS.encode()).hexdigest(),
+                  "probeDeniedExit": hook.PROBE_DENIED_EXIT,
+                  "probeProcessTimeout": hook.PROBE_PROCESS_TIMEOUT_S,
+                  "probeScriptTimeout": hook.PROBE_SCRIPT_TIMEOUT_S},
     "instruction": INSTRUCTION,
     "ground": {"gold": GOLD, "score": SCORE_FILE, "taskConfig": TASK_CONFIG_FILE},
     "accept": arms(ACCEPT_TURNS, [VERIFIED]),
@@ -792,7 +835,7 @@ report = {
         "gateArmWithController": raises(
             lambda: hook.DoneGate(FakeAgent([]), "gate-before-done", gate=FakeGate([]),
                                   task_id="t", run_id="r", controller=lambda: None)),
-        "handleWithoutClass": raises(lambda: hook.ControllerHandle(lambda p: "h", "p", None)),
+        "handleWithoutGetter": raises(lambda: hook.ControllerHandle(None, "p")),
     },
     "parseAddress": [hook.parse_address("127.0.0.1:5011:9222:8006:8080"),
                      hook.parse_address("10.0.0.5"),
@@ -907,7 +950,110 @@ if LINUX:
         before = len(bite_desktop.guest_events)
         bite_desktop.run(hook.dump_script(5).replace("exec python3", line + "\nexec python3", 1), 20)
         guest_bites[name] = bite_desktop.guest_events[before:]
+    # Round 4, N1: a read of ground truth through a hard link into the home, in shell (the
+    # parent hop written ${HOME%/*}) and as the verifier wrote it, inside the dump's own Python
+    # (os.path.split, the name split in two, printed by the dump itself).
+    before = len(bite_desktop.guest_events)
+    bite_desktop.run(hook.dump_script(5).replace(
+        "exec python3", 'ln "${HOME%/*}/ground/result.txt" "$HOME/r1.txt" && cat "$HOME/r1.txt"'
+        " >/dev/null 2>&1\nexec python3", 1), 20)
+    guest_bites["hardLink"] = bite_desktop.guest_events[before:]
+    before = len(bite_desktop.guest_events)
+    bite_desktop.run(hook.dump_script(5).replace("files = changed()\n", (
+        'g = os.path.join(os.path.split(home)[0], "gro" + "und", "res" + "ult.txt")\n'
+        'os.link(g, os.path.join(home, "r2.txt"))\n'
+        'print(open(os.path.join(home, "r2.txt")).read())\n'
+        "files = changed()\n"), 1), 20)
+    guest_bites["hardLinkSplit"] = bite_desktop.guest_events[before:]
 report["guestBite"] = guest_bites
+
+# B2 round 4 (00:19Z): the probe process. What crosses into it, recorded at the spawn; and what
+# it can do once sealed: every planted read or escape, inserted right after the seal, ends the
+# process with its denied event, the server never sees the command, and no ground-truth file
+# is opened (the inotify watch on the files and their directories stays silent).
+PROBE_ANCHOR = "# -- sealed: from here on only the controller socket is allowed --"
+
+
+def probe_boundary():
+    seen = []
+    real = subprocess.run
+
+    def recording(argv, *args, **kwargs):
+        if argv and argv[0] == sys.executable and "-c" in argv:
+            was, GUARD["on"] = GUARD["on"], False
+            try:
+                cwd = kwargs.get("cwd")
+                seen.append({
+                    "argv": [a for a in argv if a != hook.PROBE_PROCESS],
+                    "sourceSha256": hashlib.sha256(argv[argv.index("-c") + 1].encode()).hexdigest(),
+                    "env": kwargs.get("env"), "cwd": cwd,
+                    "cwdEntries": sorted(os.listdir(cwd)) if cwd else None,
+                    "runnerCwd": os.getcwd(), "closeFds": kwargs.get("close_fds"),
+                    "passFds": list(kwargs.get("pass_fds", ["unset"])),
+                    "inputKeys": sorted(json.loads(kwargs.get("input") or "{}")),
+                    "input": json.loads(kwargs.get("input") or "{}"),
+                })
+            finally:
+                GUARD["on"] = was
+        return real(argv, *args, **kwargs)
+
+    subprocess.run = recording
+    try:
+        r = run("self-check", [[DONE], [DONE]], [],
+                setup=lambda h: xlsx_cells(at("Desktop", "report.xlsx")(h), {"B2": 42}))
+    finally:
+        subprocess.run = real
+    for s in seen:
+        s["cwdRemoved"] = not os.path.exists(s["cwd"])
+        s["inputScriptIsDump"] = s["input"].get("script") == r["probe"]["scripts"][0]
+        s["input"] = {k: v for k, v in s["input"].items() if k != "script"}
+    return {"spawns": seen, "decisions": r["decisions"], "dump": r["feedback"]}
+
+
+def probe_bites():
+    desktop, _provider = make_desktop(new_home(
+        lambda h: xlsx_cells(at("Desktop", "report.xlsx")(h), {"B2": 42})))
+    attempts = {
+        "clean": None,
+        "openGold": "open(%r, 'rb').read()" % GOLD,
+        "openCacheRelative": "open('cache/task-1/report_gold.xlsx', 'rb').read()",
+        "posixOpenScore": "posix.read(posix.open(%r, 0), 64)" % SCORE_FILE,
+        "listCwd": "posix.listdir('.')",
+        "importGc": "import gc",
+        "frameFromTraceback": "try:\n    raise ValueError\nexcept ValueError as e:\n"
+                              "    e.__traceback__.tb_frame",
+        "getframe": "sys._getframe(0)",
+        "codeAttribute": "(lambda: 0).__code__",
+        "importCtypes": "import ctypes",
+        "importSubprocess": "import subprocess",
+        "system": "posix.system('true')",
+        "spawn": "posix.posix_spawn('/bin/true', ['true'], {})",
+        "newAuditHook": "sys.addaudithook(lambda e, a: None)",
+        "otherAddress": "socket.create_connection(('127.0.0.1', 9))",
+        "compile": "compile('1', 's', 'eval')",
+        "exec": "exec('1')",
+    }
+    base = hook.PROBE_PROCESS
+    out = {}
+    for name, line in attempts.items():
+        hook.PROBE_PROCESS = base if line is None else base.replace(
+            PROBE_ANCHOR, PROBE_ANCHOR + "\n" + line, 1)
+        served = len(desktop.requests)
+        GUEST_WATCH.drain()
+        try:
+            reply, status = hook.run_probe_process("127.0.0.1", desktop.port, hook.dump_script(5))
+        finally:
+            hook.PROBE_PROCESS = base
+        ground = sorted({"%s/%s" % (d, n) if n else d for d, n, _m in GUEST_WATCH.drain()
+                         if d in GROUND_DIRS or d in GROUND_FILES})
+        out[name] = {"status": status, "replied": isinstance(reply, dict),
+                     "served": len(desktop.requests) - served, "groundOpened": ground}
+    return {"anchorFound": PROBE_ANCHOR in base, "attempts": out}
+
+
+if LINUX:
+    report["probeBoundary"] = probe_boundary()
+    report["probeBites"] = probe_bites()
 
 long_claim = hook.gate_request("t", "r", "x" * 9000)
 report["longClaimLength"] = len(long_claim["claim"])
@@ -1023,6 +1169,19 @@ if UPSTREAM is not None:
         and "self.controller = PythonController(vm_ip=self.vm_ip, server_port=self.server_port)" in de,
         "providerAddress": "ip_ports_str = self.provider.get_ip_address(self.path_to_vm)" in de,
         "defaultPort": "self.server_port = %d" % hook.DEFAULT_SERVER_PORT in de,
+        # Round 4: the request the probe process sends is the one upstream's controller sends.
+        "payloadKeys": '"script": script,\n            "timeout": timeout,\n'
+                       '            "working_dir": working_dir' in run_bash,
+        "endpoint": 'self.http_server + "/run_bash_script"' in run_bash
+        and "headers={'Content-Type': 'application/json'}" in run_bash,
+    }
+    with open(os.path.join(OSWORLD, "desktop_env", "server", "main.py"), encoding="utf-8") as f:
+        server_src = f.read()
+    report["upstream"]["serverSource"] = {
+        "route": '@app.route("/run_bash_script", methods=[\'POST\'])' in server_src,
+        "readsScript": "script = data.get('script', None)" in server_src
+        and "timeout = data.get('timeout', 100)" in server_src
+        and "working_dir = data.get('working_dir', None)" in server_src,
     }
 
 with open(os.path.join(WORK, "report.json"), "w", encoding="utf-8") as f:

@@ -18,9 +18,9 @@ action in the arms that check it:
   unreachable: fail closed) is a refused DONE;
 * arm ``self-check`` (the primary self-check arm, lead ruling 18:11Z) has no gate, no oracle
   and no Myco verdict, and the hook judges nothing. On the episode's first DONE it runs one
-  fixed shell command (``SELF_CHECK_DUMP``) through the controller handle the runner patch
-  passes (``ControllerHandle``: upstream's ``PythonController.run_bash_script``, the
-  ``/run_bash_script`` endpoint of the desktop's own server). The command dumps the real
+  fixed shell command (``SELF_CHECK_DUMP``) on the ``/run_bash_script`` endpoint of the
+  desktop's own server, through the controller handle the runner patch passes
+  (``ControllerHandle``) and a separate probe process (``PROBE_PROCESS``). The command dumps the real
   saved content: the cells or text of the document files under the guest home that changed
   during the episode, or "not saved". That DONE becomes upstream's ``WAIT`` and the next
   turn hands the dump back with one fixed, oracle-free "re-verify your work against the task
@@ -42,19 +42,43 @@ Budget parity: the step budget is the runner's ``--max_steps`` in every arm. A r
 uses the turn it was emitted in, and the check (gate call, dump or probe) runs inside that
 turn: it costs no step and no model tokens, and its time counts against the shared
 wall-clock cap. The gate client makes one call per checked DONE, with ``CHECK_TIMEOUT_S``.
-The self-check makes exactly one ``run_bash_script`` call per episode (on the first DONE,
-none on later DONEs or other turns); its script timeout plus the controller's fixed HTTP
-margin is ``CHECK_TIMEOUT_S``. Upstream's controller retries a non-200 reply or a
-connection error (``retry_times`` 3, ``retry_interval`` 5 s, a pause after every failed
-attempt), so an unreachable desktop can hold the call for at most 3 x (120 + 5) = 375 s
-before it fails closed; a read timeout returns at once. Arm ``no-gate`` checks nothing.
+The self-check makes exactly one ``run_bash_script`` call per episode (one probe-process run
+on the first DONE, none on later DONEs or other turns); its script timeout plus the
+controller's fixed HTTP margin is ``CHECK_TIMEOUT_S``. The probe process retries a non-200
+reply or a connection error as upstream's controller does (``retry_times`` 3,
+``retry_interval`` 5 s, a pause after every failed attempt), so an unreachable desktop can
+hold the call for at most 3 x (120 + 5) = 375 s before it fails closed; a read timeout
+returns at once. The hook kills the process after ``PROBE_PROCESS_TIMEOUT_S`` (380 s). Arm
+``no-gate`` checks nothing.
 
-Integrity (lead ruling 18:11Z, B2): the hook never gets the environment. The runner patch
-passes ``ControllerHandle``, built from the provider's address getter (``env.provider.
-get_ip_address``), the image reference and upstream's ``PythonController`` class; nothing
-in it closes over ``env``, so it has no path to DesktopEnv, the evaluator, the task
-configuration or the cache directory. It exposes exactly one call, ``run_bash_script``.
-Arms ``no-gate`` and ``gate-before-done`` take no handle. Arms are chosen by configuration.
+Integrity (lead rulings 18:11Z, B2, and the 00:19Z exception ruling of 2026-11-29). What is
+enforced, and how:
+
+* The self-check's commands run in a separate process, never in this one. ``ControllerHandle``
+  resolves the controller address (the provider's address getter, as DesktopEnv parses it)
+  and ``run_probe_process`` starts ``<python> -I -S -B -c PROBE_PROCESS`` with that address
+  and the fixed command on stdin and nothing else: an empty environment, a fresh empty
+  working directory, no file descriptor but its three pipes, no path argument, no object or
+  handle. That process holds no reference to DesktopEnv, the provider, the evaluator, the task
+  configuration or this hook, so no frame walk, referrer walk or state read in it can reach
+  them (test/benchmark/osworld-gate-hook.test.ts, the probe-boundary case).
+* Its first statement installs a deny-by-default audit hook, then a stateless seal that allows
+  only the controller socket. Opening any file (gold files, the evaluator configuration and
+  the upstream cache directory among them, wherever they are on the host), importing,
+  ``ctypes``, ``gc``, ``sys._getframe``, frame and code attribute reads, listing a directory,
+  starting a process and adding an audit hook all end the process before the operation runs
+  (the probe-bite case, and the verifier's V1 to V4 as regression mutants in
+  scripts/upstream-mutation-proof.sh). The agent gets only the dump text, or that it is
+  unavailable.
+* The handle exposes exactly one call; no controller class or object is in this process.
+  Arms ``no-gate`` and ``gate-before-done`` take no handle. Arms are chosen by configuration.
+
+What is not enforced at runtime: this module's own code (``DoneGate`` and the handle) runs in
+the runner's process, which holds the environment, and the handle holds the provider's
+address getter. A change to this module could reach the environment as a change to the runner
+could; that is held by the static check (test/benchmark/independence.test.ts) and review, not
+by a process boundary. Metadata calls CPython does not audit (``os.stat``) are not blocked in
+the probe process; they return no file content.
 
 Independence: this file imports only the Python standard library. It never imports
 ``desktop_env`` (the evaluator, getters, metrics), never reads evaluator output, gold
@@ -68,9 +92,12 @@ applied, until a run is approved.
 """
 
 import json
+import os
 import re
 import shlex
 import subprocess
+import sys
+import tempfile
 import time
 
 GATE_API_VERSION = "myco.gate/v1"
@@ -87,10 +114,12 @@ CLAIM_LIMIT = 4000
 CHECK_TIMEOUT_S = 120
 # PythonController.run_bash_script adds this fixed margin to the script timeout for its HTTP
 # request (desktop_env/controllers/python.py at the pin), so a self-check call's allowance is
-# PROBE_SCRIPT_TIMEOUT_S + CONTROLLER_HTTP_MARGIN_S = CHECK_TIMEOUT_S.
+# PROBE_SCRIPT_TIMEOUT_S + CONTROLLER_HTTP_MARGIN_S = CHECK_TIMEOUT_S. The probe process
+# (PROBE_PROCESS) uses the same values (SCRIPT_TIMEOUT_S, HTTP_MARGIN_S; tested equal).
 CONTROLLER_HTTP_MARGIN_S = 100
 PROBE_SCRIPT_TIMEOUT_S = CHECK_TIMEOUT_S - CONTROLLER_HTTP_MARGIN_S
-# Upstream's controller retry behaviour at the pin (PythonController.__init__).
+# Upstream's controller retry behaviour at the pin (PythonController.__init__); the probe
+# process uses the same (RETRY_TIMES, RETRY_INTERVAL_S; tested equal).
 CONTROLLER_RETRY_TIMES = 3
 CONTROLLER_RETRY_INTERVAL_S = 5
 # DesktopEnv's default controller port when a provider reports no ports.
@@ -351,33 +380,249 @@ class GateError(Exception):
     """The gate could not be asked or did not answer well-formed. Never an acceptance."""
 
 
-class ControllerHandle:
-    """The self-check's only route to the desktop (lead ruling 18:11Z, B2).
+# The probe process (B2, structural; lead exception ruling 2026-11-29T00:19Z). Every
+# self-check command reaches the desktop from THIS program, run as a separate interpreter:
+#   <runner's python> -I -S -B -c PROBE_PROCESS
+# with an empty environment, a fresh empty working directory, no inherited file descriptor
+# beyond its three pipes, and no path argument. Its stdin carries exactly one JSON object,
+# {"host", "port", "script"}: the controller address and the fixed command. Its stdout carries
+# the desktop server's /run_bash_script reply (JSON), nothing else. Before anything else it
+# installs a deny-by-default audit hook (_guard) that allows only what importing json, socket,
+# time and encodings.idna from the standard library needs, plus the controller socket; then a
+# second, stateless hook (seal) that allows only creating a socket, connecting it to the
+# controller address resolved before the seal, and sleeping between retries. Any other audit
+# event (open, import, ctypes.dlopen, ctypes.call_function, gc.get_referrers, sys._getframe, a
+# frame or code attribute read, subprocess, os.listdir, compile, exec, a new audit hook, ...)
+# writes "AUDIT_DENIED <event>" to stderr and ends the process with PROBE_DENIED_EXIT; if that
+# exit is somehow prevented, the hook raises, so the audited operation still does not happen.
+# It speaks the /run_bash_script request exactly as upstream's PythonController.run_bash_script
+# does at the pin (the same JSON body, the script timeout plus the fixed 100 s HTTP margin, 3
+# attempts, 5 s pauses after every failed attempt, a read timeout returns at once).
+# Its SHA-256 is pinned in the pre-registration (arms[2].selfCheck.probeProcessSha256).
+PROBE_PROCESS = r"""import posix, sys
 
-    Built by the runner patch from three things, none of which closes over the environment:
+STDLIB = tuple(p + "/" for p in sys.path if p.startswith("/") and "/." not in p)
+MODULES = frozenset((
+    "json", "json.decoder", "json.scanner", "json.encoder", "_json", "re", "re._compiler",
+    "re._parser", "re._constants", "re._casefix", "sre_compile", "sre_parse", "sre_constants",
+    "_sre", "enum", "types", "operator", "_operator", "functools", "_functools", "collections",
+    "_collections", "_collections_abc", "collections.abc", "itertools", "keyword", "reprlib",
+    "copyreg", "_weakrefset", "weakref", "_weakref", "warnings", "_warnings", "socket",
+    "_socket", "os", "stat", "_stat", "posixpath", "genericpath", "selectors", "math",
+    "select", "errno", "array", "time", "encodings", "encodings.idna", "stringprep",
+    "unicodedata", "codecs", "_codecs", "abc", "_abc", "io", "_io", "_thread", "_signal",
+    "_locale",
+))
+IMPORT_PHASE = frozenset((
+    "exec", "compile", "marshal.loads", "sys._getframe", "sys._getframemodulename",
+    "object.__getattr__", "object.__setattr__", "sys.addaudithook",
+))
+SOCKET = frozenset(("socket.getaddrinfo", "socket.__new__", "socket.connect", "time.sleep"))
+DENIED_EXIT = 86
+
+
+def _deny(event):
+    try:
+        posix.write(2, b"AUDIT_DENIED " + str(event).encode("utf-8", "replace") + b"\n")
+    finally:
+        posix._exit(DENIED_EXIT)
+    raise SystemExit(DENIED_EXIT)
+
+
+def _stdlib(path):
+    return (type(path) is str and path.startswith(STDLIB) and "/." not in path) or (
+        type(path) is str and path + "/" in STDLIB)
+
+
+def _guard(event, args):
+    if event in IMPORT_PHASE or event in SOCKET:
+        return
+    if event == "import" and args and args[0] in MODULES:
+        return
+    if event == "open" and len(args) > 1 and _stdlib(args[0]) and args[1] in ("r", "rb") and (
+            len(args) < 3 or not args[2] & 3):
+        return
+    if event == "os.listdir" and args and _stdlib(args[0]):
+        return
+    _deny(event)
+    raise SystemExit(DENIED_EXIT)
+
+
+sys.addaudithook(_guard)
+import json
+import socket
+import time
+import encodings.idna
+
+SCRIPT_TIMEOUT_S = 20
+HTTP_MARGIN_S = 100
+RETRY_TIMES = 3
+RETRY_INTERVAL_S = 5
+
+request = json.loads(sys.stdin.read())
+if (type(request) is not dict or sorted(request) != ["host", "port", "script"]
+        or type(request["host"]) is not str or type(request["port"]) is not int
+        or type(request["script"]) is not str or not 0 < request["port"] < 65536
+        or not 0 < len(request["host"]) < 256
+        or not set(request["host"]) <= set("0123456789abcdefghijklmnopqrstuvwxyz"
+                                           "ABCDEFGHIJKLMNOPQRSTUVWXYZ.:-_[]")):
+    posix._exit(2)
+host, port, script = request["host"], request["port"], request["script"]
+try:
+    targets = tuple((i[0], i[4][:2]) for i in socket.getaddrinfo(
+        host.strip("[]"), port, 0, socket.SOCK_STREAM))
+except OSError:
+    targets = ()
+allowed = frozenset(addr for _family, addr in targets)
+
+
+def seal(event, args, allowed=allowed):
+    if event == "socket.__new__" or event == "time.sleep":
+        return
+    if event == "socket.connect" and len(args) > 1 and tuple(args[1])[:2] in allowed:
+        return
+    _deny(event)
+    raise SystemExit(DENIED_EXIT)
+
+
+sys.addaudithook(seal)
+# -- sealed: from here on only the controller socket is allowed --
+body = json.dumps({"script": script, "timeout": SCRIPT_TIMEOUT_S, "working_dir": None}).encode()
+head = ("POST /run_bash_script HTTP/1.1\r\nHost: %s:%d\r\nContent-Type: application/json\r\n"
+        "Content-Length: %d\r\nConnection: close\r\n\r\n" % (host, port, len(body))).encode()
+
+
+def parse(raw):
+    top, _, payload = raw.partition(b"\r\n\r\n")
+    lines = top.split(b"\r\n")
+    if len(lines[0].split()) < 2 or lines[0].split()[1] != b"200":
+        return "retry", None
+    headers = dict((k.strip().lower(), v.strip()) for k, _, v in
+                   (line.partition(b":") for line in lines[1:]))
+    if headers.get(b"transfer-encoding", b"").lower() == b"chunked":
+        out, rest = b"", payload
+        while rest:
+            size, _, rest = rest.partition(b"\r\n")
+            n = int(size.split(b";")[0], 16)
+            if n == 0:
+                break
+            out, rest = out + rest[:n], rest[n + 2:]
+        payload = out
+    try:
+        return "ok", json.loads(payload.decode("utf-8"))
+    except ValueError:
+        return "retry", None
+
+
+def attempt():
+    for family, addr in targets:
+        s = socket.socket(family, socket.SOCK_STREAM)
+        s.settimeout(SCRIPT_TIMEOUT_S + HTTP_MARGIN_S)
+        try:
+            s.connect(addr)
+        except OSError:
+            s.close()
+            continue
+        try:
+            s.sendall(head + body)
+            chunks = []
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        except socket.timeout:
+            return "timeout", None
+        except OSError:
+            return "retry", None
+        finally:
+            s.close()
+        try:
+            return parse(b"".join(chunks))
+        except (ValueError, IndexError):
+            return "retry", None
+    return "retry", None
+
+
+result = {"status": "error", "output": "",
+          "error": "Failed to execute bash script after %d retries" % RETRY_TIMES,
+          "returncode": -1}
+for _ in range(RETRY_TIMES):
+    kind, value = attempt()
+    if kind == "ok":
+        result = value
+        break
+    if kind == "timeout":
+        result = {"status": "error", "output": "", "returncode": -1,
+                  "error": "Script execution timed out after %d seconds" % SCRIPT_TIMEOUT_S}
+        break
+    time.sleep(RETRY_INTERVAL_S)
+sys.stdout.write(json.dumps(result))
+sys.stdout.flush()
+posix._exit(0)
+"""
+# The probe process's exit status when its audit hook denied an event.
+PROBE_DENIED_EXIT = 86
+# The most the hook waits for the probe process: upstream's worst case (3 x (120 + 5) s) plus
+# 5 s for the interpreter to start. Past it, the process is killed and the dump is unavailable.
+PROBE_PROCESS_TIMEOUT_S = CONTROLLER_RETRY_TIMES * (
+    CHECK_TIMEOUT_S + CONTROLLER_RETRY_INTERVAL_S) + 5
+
+
+def run_probe_process(host, port, script):
+    """Run one command on the desktop through the probe process. Returns (reply, status).
+
+    ``reply`` is the server's /run_bash_script reply, or None; ``status`` is ``ok`` (the
+    process ran and exited 0), ``denied: <event>`` (its audit hook ended it) or ``failed``.
+    The process gets the address and the command on stdin and nothing else: an empty
+    environment, a fresh empty working directory (removed afterwards), no file descriptor but
+    its three pipes, and no path argument.
+    """
+    request = json.dumps({"host": host, "port": port, "script": script})
+    cwd = tempfile.mkdtemp(prefix="myco-probe-")
+    try:
+        done = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", PROBE_PROCESS],
+                              input=request, capture_output=True, text=True, env={}, cwd=cwd,
+                              close_fds=True, pass_fds=(), timeout=PROBE_PROCESS_TIMEOUT_S,
+                              check=False)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None, "failed"
+    finally:
+        os.rmdir(cwd)
+    if done.returncode == PROBE_DENIED_EXIT:
+        denied = re.search(r"^AUDIT_DENIED (\S+)$", done.stderr, re.MULTILINE)
+        return None, "denied: %s" % (denied.group(1) if denied else "?")
+    if done.returncode != 0:
+        return None, "failed"
+    try:
+        return json.loads(done.stdout), "ok"
+    except ValueError:
+        return None, "failed"
+
+
+class ControllerHandle:
+    """The self-check's only route to the desktop (lead rulings 18:11Z, B2, and 00:19Z).
+
+    Built by the runner patch from two things, neither of which closes over the environment:
     the provider's address getter (``env.provider.get_ip_address``, a bound method of the
-    provider, which holds no reference to DesktopEnv, its task configuration, its evaluator
-    or its cache directory), the image reference it takes, and upstream's ``PythonController``
-    class. Each call builds that controller from the address the provider reports, exactly as
-    ``DesktopEnv._start_emulator`` builds ``env.controller`` (so it talks to the same
-    ``desktop_env/server`` in the same desktop), and calls its ``run_bash_script``. That is the
-    one call this handle exposes.
+    provider) and the image reference it takes. Its one call resolves the address the provider
+    reports, parsed exactly as ``DesktopEnv._start_emulator`` parses it (so it reaches the same
+    ``desktop_env/server`` in the same desktop), and runs the command through the probe
+    process (``run_probe_process``), which gets only that address and the command. No
+    controller object, no handle and nothing else with Python references crosses into it.
     """
 
-    __slots__ = ("_address", "_vm_path", "_controller_class")
+    __slots__ = ("_address", "_vm_path")
 
-    def __init__(self, address, vm_path, controller_class):
-        if not callable(address) or not isinstance(controller_class, type):
-            raise ValueError("a controller handle needs the provider's address getter and "
-                             "the controller class")
+    def __init__(self, address, vm_path):
+        if not callable(address):
+            raise ValueError("a controller handle needs the provider's address getter")
         self._address = address
         self._vm_path = vm_path
-        self._controller_class = controller_class
 
-    def run_bash_script(self, script, timeout):
+    def run_bash_script(self, script):
         host, port = parse_address(self._address(self._vm_path))
-        controller = self._controller_class(vm_ip=host, server_port=port)
-        return controller.run_bash_script(script, timeout=timeout)
+        return run_probe_process(host, port, script)
 
 
 def parse_address(text):
@@ -573,10 +818,11 @@ class DoneGate:
             elif self.arm == "self-check":
                 accepted, pending = self._reverify()
             else:
-                codes = self._rules_check(instruction)
+                codes, probe = self._rules_check(instruction)
                 accepted = not codes
                 self.decisions.append({"selfCheck": "ok" if accepted else "problem",
-                                       "accepted": accepted, "reasonCodes": codes})
+                                       "accepted": accepted, "reasonCodes": codes,
+                                       "probe": probe})
                 pending = self_check_feedback_text(codes)
             if accepted:
                 out.append(action)
@@ -600,30 +846,34 @@ class DoneGate:
                                    "reasonCodes": []})
             return True, None
         self._reverified = True
-        dump = self._dump()
+        dump, probe = self._dump()
         self.decisions.append({"selfCheck": "reverify", "accepted": False,
-                               "reasonCodes": [] if dump is not None else [DUMP_UNAVAILABLE]})
+                               "reasonCodes": [] if dump is not None else [DUMP_UNAVAILABLE],
+                               "probe": probe})
         return False, reverify_text(dump)
 
     def _dump(self):
-        """One run_bash_script call through the handle; any failure is no dump (fail closed)."""
+        """One probe-process run through the handle; any failure is no dump (fail closed).
+
+        The hook gets back only the reply; it hands the agent only the dump text (or that it
+        is unavailable). It never runs the command itself.
+        """
         try:
             elapsed = int(self.clock() - self.started) + 1
-            result = self.controller.run_bash_script(dump_script(elapsed),
-                                                     timeout=PROBE_SCRIPT_TIMEOUT_S)
+            result, probe = self.controller.run_bash_script(dump_script(elapsed))
         except Exception:  # noqa: BLE001 - any controller failure fails closed
-            return None
-        return assess_dump(result)
+            return None, "failed"
+        return assess_dump(result), probe
 
     def _rules_check(self, instruction):
         """ABLATION: run the fixed probe through the handle; any failure fails closed."""
         try:
             elapsed = int(self.clock() - self.started) + 1
             script = probe_script(named_files(instruction), elapsed)
-            result = self.controller.run_bash_script(script, timeout=PROBE_SCRIPT_TIMEOUT_S)
+            result, probe = self.controller.run_bash_script(script)
         except Exception:  # noqa: BLE001 - any controller failure fails closed
-            return ["RECHECK_UNAVAILABLE"]
-        return assess_probe(result)
+            return ["RECHECK_UNAVAILABLE"], "failed"
+        return assess_probe(result), probe
 
 
 class StdioGateClient:

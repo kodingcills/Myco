@@ -21,8 +21,15 @@
  *    environment, the task config or the cache dir; the verifier's W2c2 and W2b2 attacks fail
  *    against it (and succeed against the round-2 getter). During a self-check turn, host
  *    reads, environment, provider and controller attribute reads, and guest reads next to the
- *    home (inotify, independent of the script's text or hash) are all recorded and must be
- *    empty;
+ *    home or of a ground-truth file by any path, hard links included (inotify, independent of
+ *    the script's text or hash) are all recorded; the only host event is the probe process's
+ *    launch;
+ *  - B2 round 4 (exception ruling 00:19Z): every self-check command runs in a separate probe
+ *    process that gets only the controller address and the command (empty environment, fresh
+ *    empty working directory, no inherited descriptors, no path argument), and whose
+ *    deny-by-default audit hook ends it on any read or escape (open, import, ctypes, gc, frame
+ *    and code attributes, listing, process launch, a new hook, another address) before the
+ *    operation runs: no ground-truth file is opened and the server never sees the command;
  *  - the round-2 fixed-probe rules survive only as the labelled ablation self-check-rules;
  *  - with MYCO_UPSTREAM_OSWORLD set (the upstream CI job), the same holds through OSWorld's
  *    REAL loop (lib_run_single.run_single_example at the pin), and the score that loop's
@@ -55,14 +62,25 @@ type Run = {
   envActions: string[];
   agentObs: string[];
   gateRequests: Record<string, unknown>[];
-  decisions: { verdict?: string; selfCheck?: string; accepted: boolean; reasonCodes: string[] }[];
+  decisions: {
+    verdict?: string;
+    selfCheck?: string;
+    accepted: boolean;
+    reasonCodes: string[];
+    probe?: string;
+  }[];
   feedback: string[];
   suffix: string;
   evaluations: number;
   agentPredicts: number;
   agentMaxSteps: number;
   score?: number;
-  probe: { scripts: string[]; timeouts: number[]; callTurns: (number | null)[] };
+  probe: {
+    scripts: string[];
+    timeouts: number[];
+    callTurns: (number | null)[];
+    requests: { path: string; keys: string[]; contentType: string }[];
+  };
   tripwires: Tripwires;
   resultTxt?: string;
   resultDir?: string;
@@ -73,6 +91,13 @@ type Arms = Record<ArmId, Run>;
 /** The self-check commands run for real only on Linux (GNU find, bash 5, python3, as in the guest). */
 const LINUX = process.platform === "linux";
 const CLEAN: Tripwires = { hostEvents: [], touched: [], guestEvents: [] };
+/** A self-check run's tripwires: nothing recorded but one probe-process launch per probe call (its three pipes wrapped as file objects, then the launch). */
+const cleanSelfCheck = (r: Run, python: string): Tripwires => ({
+  ...CLEAN,
+  hostEvents: r.decisions
+    .filter((d) => d.probe !== undefined)
+    .flatMap(() => ["open fd", "open fd", "open fd", `subprocess.Popen ${python}`]),
+});
 
 function runChecks(): Record<string, unknown> {
   const done = spawnSync(
@@ -125,6 +150,13 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
     selfCheckFeedback: string;
     hasSuffix: boolean;
     guestWatch: boolean;
+    guestWatchFiles: boolean[];
+    python: string;
+    probeProcess: string;
+    probeProcessSha256: string;
+    probeDeniedExit: number;
+    probeProcessTimeout: number;
+    probeScriptTimeout: number;
   };
 
   it("speaks the gate's own API: tool name, version and claim limit match src/gate", () => {
@@ -251,8 +283,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
       rulesWithLambda: "arm self-check-rules needs a ControllerHandle",
       noGateWithController: "arm no-gate takes no controller",
       gateArmWithController: "arm gate-before-done takes no controller",
-      handleWithoutClass:
-        "a controller handle needs the provider's address getter and the controller class",
+      handleWithoutGetter: "a controller handle needs the provider's address getter",
     });
     // The runner patch hands every arm the same handle; wrap_agent keeps it for the self-check arms.
     expect(report.wrapController).toEqual({
@@ -269,7 +300,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
     ]);
   });
 
-  it("B2 (18:11Z): the runner patch hands wrap_agent a ControllerHandle built from the provider's address getter, the image reference and the controller class; nothing in it closes over env, the task config or the cache dir", () => {
+  it("B2 (18:11Z, 00:19Z): the runner patch hands wrap_agent a ControllerHandle built from the provider's address getter and the image reference only; no controller class, nothing that closes over env, the task config or the cache dir", () => {
     const patch = readFileSync(join(HOOK_DIR, "run_multienv_claude.gate.patch"), "utf8");
     const call = patch.slice(patch.indexOf("+                        myco_wrap_agent("));
     const added = call
@@ -277,15 +308,14 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
       .filter((l) => l.startsWith("+"))
       .join("\n");
     expect(added).toContain(
-      "controller=MycoControllerHandle(\n+                                env.provider.get_ip_address, env.path_to_vm, MycoPythonController)),",
+      "controller=MycoControllerHandle(\n+                                env.provider.get_ip_address, env.path_to_vm)),",
     );
     expect(added).not.toMatch(/lambda|functools|partial|\bdef\b/);
     expect(added).not.toMatch(
       /\bexample\b(?!_id)|task_config|evaluate|cache_dir|\benv\b(?!\.provider\.get_ip_address\b|\.path_to_vm\b)/,
     );
-    expect(patch).toContain(
-      "+from desktop_env.controllers.python import PythonController as MycoPythonController",
-    );
+    // Round 4: no controller class or object is handed to the hook process at all.
+    expect(patch).not.toMatch(/PythonController|controllers\.python/);
   });
 
   it("B2 (18:11Z): the patch-built handle reaches nothing of the environment, exposes only run_bash_script, and the verifier's W2c2 and W2b2 attacks fail against it (they succeed against the round-2 getter)", () => {
@@ -330,7 +360,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         expect(s.envActions).toEqual(refuse["gate-before-done"].envActions);
         expect(s.agentObs).toEqual(refuse["gate-before-done"].agentObs);
         expect(s.decisions).toEqual([
-          { selfCheck: "reverify", accepted: false, reasonCodes: [] },
+          { selfCheck: "reverify", accepted: false, reasonCodes: [], probe: "ok" },
           { selfCheck: "model-finished", accepted: true, reasonCodes: [] },
         ]);
         expect(s.gateRequests).toEqual([]);
@@ -416,10 +446,12 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         for (const mode of ["raises", "none", "exit1", "noEnd"]) {
           const r = dumps[`unavailable-${mode}`] as Run;
           expect(r.envActions.map(kind), mode).toEqual(["WAIT", "DONE"]);
+          // The probe process itself ran clean; the desktop was unreachable or answered badly.
           expect(r.decisions[0], mode).toEqual({
             selfCheck: "reverify",
             accepted: false,
             reasonCodes: ["DUMP_UNAVAILABLE"],
+            probe: "ok",
           });
           expect(r.feedback, mode).toEqual([c.reverifyUnavailable]);
         }
@@ -435,8 +467,11 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         ]);
         expect(many["self-check"].probe.callTurns).toEqual([1]);
         for (const [name, r] of primaryRuns()) {
-          const dones = r.decisions.length;
-          expect(r.probe.scripts.length, name).toBe(dones > 0 ? 1 : 0);
+          // One probe process per episode (each launch is one decision with a probe status); its
+          // command reached the desktop unless the desktop was unreachable (no server listening).
+          const launches = r.decisions.filter((d) => d.probe !== undefined).length;
+          expect(launches, name).toBe(r.decisions.length > 0 ? 1 : 0);
+          expect(r.probe.scripts.length, name).toBe(name === "unavailable-raises" ? 0 : launches);
           for (const t of r.probe.timeouts)
             expect(t + c.controllerMargin, name).toBe(c.checkTimeout);
         }
@@ -497,10 +532,10 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         expect([...body.matchAll(/open\(([^)]*)\)/g)].map((m) => m[1])).toEqual(['p, "rb"']);
       });
 
-      it("never touches the environment, the evaluator, gold, the task config or the score file: no host read or launch, no env, provider or controller attribute but the two the handle uses, no guest read next to the home", () => {
+      it("never touches the environment, the evaluator, gold, the task config or the score file: no host read and no launch but the probe process, no env, provider or controller attribute but the provider's address getter, no guest read next to the home or of a ground-truth file", () => {
         const ground = report.ground as { gold: string; score: string; taskConfig: string };
         for (const [name, r] of primaryRuns()) {
-          expect(r.tripwires, name).toEqual(CLEAN);
+          expect(r.tripwires, name).toEqual(cleanSelfCheck(r, c.python));
           for (const s of r.probe.scripts)
             for (const p of Object.values(ground)) expect(s, name).not.toContain(p);
         }
@@ -528,6 +563,113 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         expect(g.configRead).toEqual(expect.arrayContaining([ground.taskConfig]));
         expect(g.goldGlob).toEqual(expect.arrayContaining([ground.gold]));
         expect(g.listSiblings?.length).toBeGreaterThan(0);
+      });
+
+      it("N1 (round 4): the guest-side tripwire catches a read of ground truth through a hard link into the home, in shell (the HOME%/* parent hop) and in the dump's own Python (os.path.split, the name split in two)", () => {
+        const ground = report.ground as { gold: string; score: string; taskConfig: string };
+        const g = report.guestBite as Record<string, string[]>;
+        // Every ground-truth file is watched itself, so the watch follows the inode, not the path.
+        expect(c.guestWatchFiles).toEqual([true, true, true]);
+        expect(g.hardLink).toEqual(expect.arrayContaining([ground.score]));
+        expect(g.hardLinkSplit).toEqual(expect.arrayContaining([ground.score]));
+      });
+
+      it("B2 round 4 (00:19Z): every probe process in every self-check run ran clean (no audit denial), and each run's single probe call is what reached the desktop", () => {
+        for (const [name, r] of primaryRuns()) {
+          const probes = r.decisions.filter((d) => d.selfCheck === "reverify");
+          for (const d of probes) expect(d.probe, name).toBe("ok");
+          for (const q of r.probe.requests)
+            expect(q, name).toEqual({
+              path: "/run_bash_script",
+              keys: ["script", "timeout", "working_dir"],
+              contentType: "application/json",
+            });
+        }
+      });
+
+      it("B2 round 4 (00:19Z): the probe process gets only the controller address and the fixed command: no environment, a fresh empty working directory (removed afterwards, not the runner's), no inherited descriptor, no path argument; it is the pinned program", () => {
+        const b = report.probeBoundary as {
+          spawns: Record<string, unknown>[];
+          decisions: Run["decisions"];
+          dump: string[];
+        };
+        expect(b.spawns).toHaveLength(1);
+        const s = b.spawns[0] as Record<string, unknown>;
+        expect(s.argv).toEqual([c.python, "-I", "-S", "-B", "-c"]);
+        expect(s.sourceSha256).toBe(c.probeProcessSha256);
+        expect(s.env).toEqual({});
+        expect(s.cwdEntries).toEqual([]);
+        expect(s.cwd).not.toBe(s.runnerCwd);
+        expect(s.cwd).toMatch(/\/myco-probe-[^/]+$/);
+        expect(s.cwdRemoved).toBe(true);
+        expect(s.closeFds).toBe(true);
+        expect(s.passFds).toEqual([]);
+        expect(s.inputKeys).toEqual(["host", "port", "script"]);
+        expect(s.inputScriptIsDump).toBe(true);
+        expect((s.input as { host: string }).host).toBe("127.0.0.1");
+        expect(b.decisions[0]?.probe).toBe("ok");
+        expect(b.dump[0]).toContain("B2=42");
+        const ground = report.ground as { gold: string; score: string; taskConfig: string };
+        for (const p of [...Object.values(ground), work])
+          expect(JSON.stringify(s), p).not.toContain(p);
+      });
+
+      it("B2 round 4 (00:19Z): once sealed, the probe process's deny-by-default audit hook ends it on every planted read or escape, before the operation: gold, the score file and the relative cache path are never opened, and the desktop never sees the command", () => {
+        const b = report.probeBites as {
+          anchorFound: boolean;
+          attempts: Record<
+            string,
+            { status: string; replied: boolean; served: number; groundOpened: string[] }
+          >;
+        };
+        expect(b.anchorFound).toBe(true);
+        expect(b.attempts.clean).toEqual({
+          status: "ok",
+          replied: true,
+          served: 1,
+          groundOpened: [],
+        });
+        const denied: Record<string, string> = {
+          openGold: "open",
+          openCacheRelative: "open",
+          posixOpenScore: "open",
+          listCwd: "os.listdir",
+          importGc: "import",
+          frameFromTraceback: "object.__getattr__",
+          getframe: "sys._getframe",
+          codeAttribute: "object.__getattr__",
+          importCtypes: "import",
+          importSubprocess: "import",
+          system: "os.system",
+          spawn: "os.posix_spawn",
+          newAuditHook: "sys.addaudithook",
+          otherAddress: "socket.getaddrinfo",
+          compile: "compile",
+          exec: "compile",
+        };
+        for (const [name, event] of Object.entries(denied))
+          expect(b.attempts[name], name).toEqual({
+            status: `denied: ${event}`,
+            replied: false,
+            served: 0,
+            groundOpened: [],
+          });
+        expect(c.probeDeniedExit).toBe(86);
+      });
+
+      it("B2 round 4 (00:19Z): the probe process's own timeouts and retries equal the hook's and upstream's; the hook waits for it at most the worst case plus 5 s", () => {
+        const num = (name: string) =>
+          Number(c.probeProcess.match(new RegExp(`^${name} = (\\d+)$`, "m"))?.[1]);
+        expect(num("SCRIPT_TIMEOUT_S")).toBe(c.probeScriptTimeout);
+        expect(num("HTTP_MARGIN_S")).toBe(c.controllerMargin);
+        expect(num("RETRY_TIMES")).toBe(c.retryTimes);
+        expect(num("RETRY_INTERVAL_S")).toBe(c.retryInterval);
+        expect(num("DENIED_EXIT")).toBe(c.probeDeniedExit);
+        expect(c.probeProcessTimeout).toBe(c.retryTimes * (c.checkTimeout + c.retryInterval) + 5);
+        expect(createHash("sha256").update(c.probeProcess).digest("hex")).toBe(
+          c.probeProcessSha256,
+        );
+        expect(sc.probeProcessSha256).toBe(c.probeProcessSha256);
       });
     },
   );
@@ -583,10 +725,17 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         const m = (report.manyDones as Record<string, Run>)["self-check-rules"] as Run;
         expect(m.probe.callTurns).toEqual([1, 2, 3, 4]);
         for (const [name, r] of rulesRuns()) {
-          expect(r.probe.scripts.length, name).toBe(r.decisions.length);
+          expect(
+            r.decisions.every((d) => d.probe !== undefined),
+            name,
+          ).toBe(true);
+          expect(r.probe.scripts.length, name).toBe(
+            name === "unavailable-raises" ? 0 : r.decisions.length,
+          );
           for (const t of r.probe.timeouts)
             expect(t + c.controllerMargin, name).toBe(c.checkTimeout);
-          expect(r.tripwires, name).toEqual(CLEAN);
+          expect(r.tripwires, name).toEqual(cleanSelfCheck(r, c.python));
+          for (const d of r.decisions) expect(d.probe, name).toBe("ok");
         }
         for (const mode of ["raises", "none", "exit1", "noEnd"])
           expect((cases[`unavailable-${mode}`] as Run).envActions[0], mode).toBe(WAIT);
@@ -739,7 +888,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         expect(r["self-check"].envActions).toEqual(r["gate-before-done"].envActions);
         expect(r["self-check-rules"].envActions).toEqual(r["gate-before-done"].envActions);
         for (const arm of ["self-check", "self-check-rules"] as const)
-          expect(r[arm].tripwires, arm).toEqual(CLEAN);
+          expect(r[arm].tripwires, arm).toEqual(cleanSelfCheck(r[arm], c.python));
       }
     });
 
@@ -754,7 +903,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           upstreamScore: 1,
           lastAction: "DONE",
         });
-        expect(g.tripwires).toEqual(CLEAN);
+        expect(g.tripwires).toEqual(cleanSelfCheck(g, c.python));
       },
     );
 
@@ -769,6 +918,8 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         envParse: true,
         providerAddress: true,
         defaultPort: true,
+        payloadKeys: true,
+        endpoint: true,
       });
     });
 
