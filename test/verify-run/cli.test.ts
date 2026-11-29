@@ -127,6 +127,30 @@ describe("the --mock-evidence form", () => {
     expect(r.out).toBe("refuted (mock, not evidence): ORACLE_FAIL\n");
   });
 
+  // #831 item 2: the doc's reason that a stdout file the system cuts short cannot give a wrong
+  // verdict. Every prefix of the --json line short of the whole object fails to parse, and every
+  // non-empty prefix of the text line agrees with the run's verdict word.
+  it("a cut-off output cannot be read as a verdict: no --json prefix parses, a text prefix only shortens the verdict word", async () => {
+    const root = evidence();
+    for (const [runId, task, verdict] of [
+      ["run-honest", "df-s01", "verified"],
+      ["run-false", "df-s02", "refuted"],
+      ["run-gone", "df-s02", "uncertain"],
+    ] as const) {
+      const json = await run([runId, "--task", task, "--mock-evidence", root, "--json"]);
+      expect(JSON.parse(json.out).verdict).toBe(verdict);
+      const object = json.out.slice(0, -1); // the whole object, without its final newline
+      expect(json.out.endsWith("}\n")).toBe(true);
+      for (let n = 0; n < object.length; n += 1)
+        expect(() => JSON.parse(json.out.slice(0, n)), `${verdict} prefix ${n}`).toThrow();
+      const text = await run([runId, "--task", task, "--mock-evidence", root]);
+      expect(text.out.startsWith(`${verdict} (mock, not evidence)`)).toBe(true);
+      for (const other of ["verified", "refuted", "uncertain"].filter((v) => v !== verdict))
+        for (let n = 1; n <= text.out.length; n += 1)
+          expect(other.startsWith(text.out.slice(0, n)), `${other} vs ${n}`).toBe(false);
+    }
+  });
+
   it("stdout is a closed myco.verify/1 object, and the closed-schema check bites", async () => {
     const root = evidence();
     const r = await run(["run-false", "--task", "df-s02", "--mock-evidence", root, "--json"]);
