@@ -10,9 +10,19 @@
  *
  * $0: scripted planners, scripted mock workers on the mock desktop, no VM, no model, no network.
  */
-import { mkdirSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
+import { type TrialIsolation, tempDirIsolation } from "../../src/orchestrate/isolation.ts";
+import { LIMIT_CEILINGS } from "../../src/orchestrate/limits.ts";
 import {
   KILL_FILE_POLL_MS,
   type Orchestrator,
@@ -60,8 +70,11 @@ async function waitFor(cond: () => boolean, ms: number, label: string): Promise<
  * Run `body` with a fresh env; afterwards unwind any run a mutant left going (write the kill
  * file and call kill(): at least one of the two still works under every single mutant).
  */
-async function withEnv(body: (env: Env, track: (o: Orchestrator) => void) => Promise<void>) {
-  const env = makeEnv();
+async function withEnv(
+  body: (env: Env, track: (o: Orchestrator) => void) => Promise<void>,
+  isolation?: (root: string) => TrialIsolation,
+) {
+  const env = makeEnv(isolation);
   const started: Orchestrator[] = [];
   try {
     await body(env, (o) => started.push(o));
@@ -78,6 +91,59 @@ async function withEnv(body: (env: Env, track: (o: Orchestrator) => void) => Pro
 }
 
 const codeOf = (r: Report): string => r.codes.join() || (r.status === "done" ? "ok" : r.status);
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * What an operator does to stop a run: write the literal configured path. True when the
+ * watcher's own check (`existsSync` of that same string) then sees a file there.
+ */
+function operatorWriteSeen(path: string): boolean {
+  try {
+    writeFileSync(path, "STOP");
+  } catch {
+    // The write failed; the watcher's view below is what decides.
+  }
+  return existsSync(path);
+}
+
+/** The frozen v-v1 limits (the ceilings are at most 10x these). */
+function frozenV1Limits(): Record<string, number> {
+  const path = join(
+    import.meta.dirname,
+    "..",
+    "..",
+    "docs",
+    "product",
+    "capability-prereg",
+    "v-v1",
+    "prereg.json",
+  );
+  return (JSON.parse(readFileSync(path, "utf8")) as { limits: Record<string, number> }).limits;
+}
+
+/** Isolation whose provisioning takes `delayMs`, counting provisions and releases. */
+function slowIsolation(delayMs: number, counts: { provisioned: number; released: number }) {
+  return (root: string): TrialIsolation => {
+    const inner = tempDirIsolation(root);
+    return {
+      agentRoots: inner.agentRoots,
+      async provision(runId) {
+        await sleep(delayMs);
+        const trial = await inner.provision(runId);
+        counts.provisioned += 1;
+        return {
+          runId: trial.runId,
+          workspace: trial.workspace,
+          async release() {
+            counts.released += 1;
+            await trial.release();
+          },
+        };
+      },
+    };
+  };
+}
 
 export interface Scenario {
   /** The test name (also the docs table's "Killing test" column). */
@@ -449,6 +515,90 @@ export const SCENARIOS = {
         expect(record.halt?.code).toBe("KILLED");
       }),
   },
+  killFileNeverInert: {
+    name: "kill file is never inert: construction refuses every path an operator write cannot turn into a file the watcher sees, and the valid path is left absent",
+    run: (ctor) =>
+      withEnv(async (env) => {
+        const op = join(env.base, "operator");
+        writeFileSync(join(op, "afile"), "");
+        writeFileSync(join(op, "PRESENT"), "");
+        mkdirSync(join(op, "DIRSTOP"));
+        const deep = `${op}${`/${"d".repeat(200)}`.repeat(22)}/STOP`;
+        // [label, path, refusal, an operator write of the path is inert]
+        const cases: [string, string, RegExp, boolean][] = [
+          ["trailing slash", `${op}/STOP/`, /path separator/, true],
+          ["NUL byte", `${op}/STOP\u0000x`, /NUL byte/, true],
+          ["name longer than NAME_MAX", `${op}/${"S".repeat(300)}`, /NAME_MAX/, true],
+          ["path longer than PATH_MAX", deep, /PATH_MAX/, true],
+          ["parent is a file", join(op, "afile", "STOP"), /parent does not exist or is not/, true],
+          ["parent missing", join(env.base, "missing", "STOP"), /parent does not exist/, true],
+          ["already present (a directory)", join(op, "DIRSTOP"), /already present/, false],
+          ["already present (a file)", join(op, "PRESENT"), /already present/, false],
+        ];
+        // An unwritable parent: chmod 0500 for a normal user; root ignores modes, so on Linux
+        // root uses /proc, where nobody can create a file.
+        const root = process.getuid?.() === 0;
+        if (!root) {
+          const ro = join(op, "ro");
+          mkdirSync(ro);
+          chmodSync(ro, 0o500);
+          cases.push(["parent not writable", join(ro, "STOP"), /operator write of it fails/, true]);
+        } else if (process.platform === "linux") {
+          cases.push([
+            "parent not writable",
+            `/proc/myco-stop-${process.pid}`,
+            /operator write of it fails/,
+            true,
+          ]);
+        }
+        for (const [label, killSwitchFile, refusal, inert] of cases) {
+          expect(
+            () => new ctor(orchestratorConfig(env, { killSwitchFile })),
+            `killSwitchFile ${label}`,
+          ).toThrow(refusal);
+          if (inert)
+            expect(operatorWriteSeen(killSwitchFile), `${label}: operator write`).toBe(false);
+        }
+        // The valid path constructs, and its construction probe is gone again (else the run
+        // would halt at once); an operator write of it is then seen.
+        new ctor(orchestratorConfig(env));
+        expect(existsSync(env.killFile)).toBe(false);
+        expect(operatorWriteSeen(env.killFile)).toBe(true);
+      }),
+  },
+  haltedWhileProvisioning: {
+    name: "halted while provisioning: a worker whose desktop is still provisioning when the kill file is written never launches; its desktop is torn down and it is recorded killed",
+    run: (ctor) => {
+      const counts = { provisioned: 0, released: 0 };
+      return withEnv(
+        async (env, track) => {
+          const orch = makeOrchestrator(env, { ctor, transport: { script: () => "hang" } });
+          track(orch);
+          const record = await settle(
+            orch.run(async (h) => {
+              setTimeout(() => writeFileSync(env.killFile, ""), 20);
+              await h.submit({ taskId: "df-s01" });
+            }),
+            RUN_DEADLINE_MS,
+            "run() after the kill file was written",
+          );
+          expect(record.halt?.code).toBe("KILLED");
+          expect(record.nodes.find((n) => n.kind === "worker")).toMatchObject({
+            status: "killed",
+            codes: ["KILLED"],
+          });
+          expect(env.logs).toHaveLength(0);
+          expect(env.live).toBe(0);
+          // Provisioning (200 ms) finishes after run() returned: still nothing launches.
+          await sleep(600);
+          expect(counts).toEqual({ provisioned: 1, released: 1 });
+          expect(env.logs).toHaveLength(0);
+          expect(env.live).toBe(0);
+        },
+        slowIsolation(200, counts),
+      );
+    },
+  },
   nullCost: {
     name: "null-cost refusal: unmetered usage makes the cost null (never 0) and refuses every later spawn BUDGET_UNMETERED",
     run: (ctor) =>
@@ -520,6 +670,87 @@ export const SCENARIOS = {
             );
         }
         expect(make(LIMITS)).not.toThrow();
+      }),
+  },
+  limitCeilings: {
+    name: "limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed",
+    run: (ctor) =>
+      withEnv(async (env) => {
+        const fields = Object.keys(LIMITS).filter((k) => k !== "version");
+        expect(Object.keys(LIMIT_CEILINGS).sort()).toEqual([...fields].sort());
+        // Ceilings: at most 10x the frozen v-v1 values; wall time at most 24 h and below
+        // setTimeout's 2^31-1 ms limit.
+        const v1 = frozenV1Limits();
+        for (const field of fields) {
+          const ceiling = LIMIT_CEILINGS[field as keyof typeof LIMIT_CEILINGS];
+          expect(ceiling, field).toBeLessThanOrEqual(10 * (v1[field] as number));
+        }
+        expect(LIMIT_CEILINGS.maxWallMs).toBeLessThanOrEqual(24 * 3_600_000);
+        expect(LIMIT_CEILINGS.maxWallMs).toBeLessThan(2 ** 31 - 1);
+        const make = (limits: unknown) => () => new ctor({ ...orchestratorConfig(env), limits });
+        const timeout = vi.spyOn(globalThis, "setTimeout");
+        const interval = vi.spyOn(globalThis, "setInterval");
+        try {
+          for (const field of fields) {
+            const ceiling = LIMIT_CEILINGS[field as keyof typeof LIMIT_CEILINGS];
+            expect(make({ ...LIMITS, [field]: ceiling }), `${field} at its ceiling`).not.toThrow();
+            for (const value of [
+              ceiling + 1,
+              10 * ceiling,
+              2 ** 31 - 1,
+              2 ** 31,
+              Number.MAX_SAFE_INTEGER,
+            ])
+              expect(make({ ...LIMITS, [field]: value }), `${field} = ${value}`).toThrow(/ceiling/);
+          }
+          // Construction (refused or not) arms nothing: no timer overflow can be what refuses.
+          expect(timeout).not.toHaveBeenCalled();
+          expect(interval).not.toHaveBeenCalled();
+        } finally {
+          timeout.mockRestore();
+          interval.mockRestore();
+        }
+      }),
+  },
+  totalTokensExact: {
+    name: "total tokens (exactly spent): once metered usage equals maxTotalTokens, even a sub-planner spawn (no reservation) is refused BUDGET_TOKENS",
+    run: (ctor) =>
+      withEnv(async (env) => {
+        const orch = makeOrchestrator(env, {
+          ctor,
+          limits: { ...LIMITS, maxTotalTokens: 20_000 },
+        });
+        let report: Report | undefined;
+        await settle(
+          orch.run(async (h) => {
+            orch.chargePlanner(h.nodeId, { inputTokens: 20_000, outputTokens: 0 });
+            report = await h.submit({ kind: "planner", goal: "never" });
+          }),
+          RUN_DEADLINE_MS,
+          "run()",
+        );
+        expect(report).toMatchObject({ status: "refused", codes: ["BUDGET_TOKENS"] });
+      }),
+  },
+  costExact: {
+    name: "cost (exactly spent): once the estimated cost equals maxEstimatedCostMicroUsd, even a sub-planner spawn (no reservation) is refused BUDGET_COST",
+    run: (ctor) =>
+      withEnv(async (env) => {
+        // 50k input tokens at 3 USD/Mtok = 150_000 micro-USD, the whole cost budget.
+        const orch = makeOrchestrator(env, {
+          ctor,
+          limits: { ...LIMITS, maxEstimatedCostMicroUsd: 150_000 },
+        });
+        let report: Report | undefined;
+        await settle(
+          orch.run(async (h) => {
+            orch.chargePlanner(h.nodeId, { inputTokens: 50_000, outputTokens: 0 });
+            report = await h.submit({ kind: "planner", goal: "never" });
+          }),
+          RUN_DEADLINE_MS,
+          "run()",
+        );
+        expect(report).toMatchObject({ status: "refused", codes: ["BUDGET_COST"] });
       }),
   },
 } as const satisfies Record<string, Scenario>;
@@ -691,8 +922,12 @@ export const MUTANTS: readonly MutantRow[] = [
   {
     id: "V-M17",
     control: "kill file mandatory (its directory exists)",
-    mutation: { file: ORCH, find: "if (!dirOk) throw", replace: "if (false) throw" },
-    killedBy: "killFileMandatory",
+    mutation: {
+      file: ORCH,
+      find: "if (!dirOk) killFileRefused(",
+      replace: "if (false) killFileRefused(",
+    },
+    killedBy: "killFileNeverInert",
   },
   {
     id: "V-M18",
@@ -775,5 +1010,142 @@ export const MUTANTS: readonly MutantRow[] = [
     control: "limits mandatory (non-finite and unsafe refused)",
     mutation: { file: LIM, find: "!Number.isSafeInteger(value) || ", replace: "" },
     killedBy: "limitsMandatory",
+  },
+  {
+    id: "V-M27",
+    control: "kill file never inert (no trailing separator)",
+    mutation: {
+      file: ORCH,
+      find: `if (path.endsWith("/") || path.endsWith(sep))`,
+      replace: "if (false)",
+    },
+    killedBy: "killFileNeverInert",
+  },
+  {
+    id: "V-M28",
+    control: "kill file never inert (no NUL byte)",
+    mutation: { file: ORCH, find: 'if (path.includes("\\u0000"))', replace: "if (false)" },
+    killedBy: "killFileNeverInert",
+  },
+  {
+    id: "V-M29",
+    control: "kill file never inert (name within NAME_MAX)",
+    mutation: {
+      file: ORCH,
+      find: "if (Buffer.byteLength(basename(path)) > KILL_FILE_NAME_MAX)",
+      replace: "if (false)",
+    },
+    killedBy: "killFileNeverInert",
+  },
+  {
+    id: "V-M30",
+    control: "kill file never inert (path within PATH_MAX)",
+    mutation: {
+      file: ORCH,
+      find: "if (Buffer.byteLength(path) >= KILL_FILE_PATH_MAX)",
+      replace: "if (false)",
+    },
+    killedBy: "killFileNeverInert",
+  },
+  {
+    id: "V-M31",
+    control: "kill file never inert (parent is a directory, not merely present)",
+    mutation: {
+      file: ORCH,
+      find: "dirOk = statSync(dirname(path)).isDirectory();",
+      replace: "dirOk = existsSync(dirname(path));",
+    },
+    killedBy: "killFileNeverInert",
+  },
+  {
+    id: "V-M32",
+    control: "kill file never inert (not already present)",
+    mutation: {
+      file: ORCH,
+      find: "if (present(path)) killFileRefused(",
+      replace: "if (false) killFileRefused(",
+    },
+    killedBy: "killFileNeverInert",
+  },
+  {
+    id: "V-M33",
+    control: "kill file never inert (operator write proven at construction)",
+    mutation: {
+      file: ORCH,
+      find: `  try {
+    writeFileSync(path, "", { flag: "wx" });
+  } catch (error) {
+    killFileRefused(
+      \`an operator write of it fails (\${(error as NodeJS.ErrnoException).code ?? "error"})\`,
+    );
+  }
+  const seen = existsSync(path);
+  try {
+    unlinkSync(path);
+  } catch {
+    killFileRefused("its construction probe could not be removed");
+  }
+  if (!seen) killFileRefused("a file written at it is not seen by the watcher");
+`,
+      replace: "",
+    },
+    killedBy: "killFileNeverInert",
+  },
+  {
+    id: "V-M34",
+    control: "kill file never inert (the construction probe is removed)",
+    mutation: { file: ORCH, find: "    unlinkSync(path);\n", replace: "" },
+    killedBy: "killFileNeverInert",
+  },
+  {
+    id: "V-M35",
+    control: "halt before launch (no trial starts after a halt)",
+    mutation: {
+      file: ORCH,
+      find: `      if (this.#halt || w.controller.signal.aborted)
+        throw Object.assign(new Error("halted before launch"), { haltedBeforeLaunch: true });
+`,
+      replace: "",
+    },
+    killedBy: "haltedWhileProvisioning",
+  },
+  ...(Object.keys(LIMIT_CEILINGS) as (keyof typeof LIMIT_CEILINGS)[]).map(
+    (field, i): MutantRow => ({
+      id: `V-M${36 + i}`,
+      control: `limit ceiling (${field})`,
+      mutation: {
+        file: LIM,
+        find: `  ${field}: ${LIMIT_CEILINGS[field].toLocaleString("en-US").replaceAll(",", "_")},\n`,
+        replace: `  ${field}: Number.MAX_SAFE_INTEGER,\n`,
+      },
+      killedBy: "limitCeilings",
+    }),
+  ),
+  {
+    id: "V-M46",
+    control: "limit ceiling (the check itself)",
+    mutation: {
+      file: LIM,
+      find: "    if (!(value <= LIMIT_CEILINGS[field]))\n",
+      replace: "    if (false)\n",
+    },
+    killedBy: "limitCeilings",
+  },
+  {
+    id: "V-M47",
+    control: "total tokens (exactly spent)",
+    mutation: { file: ORCH, find: " || used >= l.maxTotalTokens)", replace: ")" },
+    killedBy: "totalTokensExact",
+  },
+  {
+    id: "V-M48",
+    control: "cost (exactly spent)",
+    mutation: {
+      file: ORCH,
+      find: ` ||
+      this.#cost >= l.maxEstimatedCostMicroUsd`,
+      replace: "",
+    },
+    killedBy: "costExact",
   },
 ];

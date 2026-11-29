@@ -36,7 +36,7 @@ export const LIMITS = {
   version: ORCHESTRATOR_LIMITS_VERSION,
   maxTotalTokens: 1_000_000,
   maxTokensPerWorker: 10_000,
-  maxEstimatedCostMicroUsd: 100_000_000,
+  maxEstimatedCostMicroUsd: 40_000_000,
   estimateMicroUsdPerMInputTokens: 3_000_000,
   estimateMicroUsdPerMOutputTokens: 15_000_000,
   maxWallMs: 600_000,

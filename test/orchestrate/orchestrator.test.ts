@@ -349,10 +349,10 @@ describe("limits are operator config, mandatory and fail closed", () => {
     const orch = makeOrchestrator(env, {
       limits: {
         ...LIMITS,
-        maxDepth: 50,
+        maxDepth: 20,
         maxTotalSpawns: 7,
         maxSpawnsPerPlanner: 50,
-        maxConcurrentDesktops: 50,
+        maxConcurrentDesktops: 40,
       },
       subPlanners: { storm },
     });
@@ -368,7 +368,7 @@ describe("limits are operator config, mandatory and fail closed", () => {
       await h.submit({ kind: "planner", goal: "storm" });
     };
     const orch = makeOrchestrator(env, {
-      limits: { ...LIMITS, maxDepth: 4, maxTotalSpawns: 1000 },
+      limits: { ...LIMITS, maxDepth: 4, maxTotalSpawns: 120 },
       subPlanners: { storm },
     });
     const record = await orch.run(storm);

@@ -51,7 +51,21 @@ describe("mutation table: each control disabled in turn, each mutant killed by i
       "null-cost refusal",
       "halt on a ledger-write failure",
       "kill file",
+      "kill file never inert",
+      "halt before launch",
       "limits mandatory",
+      ...[
+        "maxTotalTokens",
+        "maxTokensPerWorker",
+        "maxEstimatedCostMicroUsd",
+        "estimateMicroUsdPerMInputTokens",
+        "estimateMicroUsdPerMOutputTokens",
+        "maxWallMs",
+        "maxDepth",
+        "maxConcurrentDesktops",
+        "maxSpawnsPerPlanner",
+        "maxTotalSpawns",
+      ].map((field) => `limit ceiling (${field})`),
     ];
     for (const control of named)
       expect(

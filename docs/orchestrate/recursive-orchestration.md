@@ -45,7 +45,28 @@ recorded tree. Spawn before you return.
 ## Limits (mandatory, host-side, fail closed)
 
 `OrchestratorLimits` (`src/orchestrate/limits.ts`, `myco.orchestrate.limits/v1`). Every field is
-required and must be a positive integer; unknown fields are refused. There is no "unlimited".
+required and must be a positive integer no larger than its absolute ceiling; unknown fields
+are refused. There is no "unlimited", and no huge value makes a cap effectively unbounded.
+
+The ceilings are defined in one place, `LIMIT_CEILINGS` in `src/orchestrate/limits.ts`, at 10x
+the frozen v-v1 values. They are PROPOSED, pending the lead's confirmation:
+
+| Limit | Ceiling | v-v1 value |
+|---|---|---|
+| `maxTotalTokens` | 4 000 000 | 400 000 |
+| `maxTokensPerWorker` | 800 000 | 80 000 |
+| `maxEstimatedCostMicroUsd` | 40 000 000 | 4 000 000 |
+| `estimateMicroUsdPerMInputTokens` | 20 000 000 | 2 000 000 |
+| `estimateMicroUsdPerMOutputTokens` | 100 000 000 | 10 000 000 |
+| `maxWallMs` | 18 000 000 (5 h) | 1 800 000 |
+| `maxDepth` | 20 | 2 |
+| `maxConcurrentDesktops` | 40 | 4 |
+| `maxSpawnsPerPlanner` | 80 | 8 |
+| `maxTotalSpawns` | 120 | 12 |
+
+`maxWallMs` stays far below 24 h and below `setTimeout`'s 2^31-1 ms limit, so the wall timer is
+always armed with the real budget; a value above the ceiling is refused at construction, before
+any timer is armed (a timer overflow is never what stops a run).
 
 | Limit | Meaning | Refusal code |
 |---|---|---|
@@ -75,7 +96,13 @@ Budget rules:
 
 The kill-switch file is **mandatory** (#862). `OrchestratorConfig.killSwitchFile` is a required
 field, and the constructor refuses (so no run can start) unless it is a non-empty absolute path
-whose directory exists and that no agent can reach. This holds for every run, `mock` included:
+that no agent can reach, with no NUL byte and no trailing separator, a file name of at most
+NAME_MAX (255) bytes and a whole path under PATH_MAX (1024, the macOS value) bytes, in a parent
+that exists and is a directory, and that is not already present. The constructor then proves
+the switch works: it creates the literal path exclusively (so an operator can write it: a
+missing, non-directory or unwritable parent fails here), checks that the watcher's own test
+(`existsSync` of the same string) sees it, and removes it again. A path an operator write
+cannot turn into a file the watcher sees is therefore never accepted. This holds for every run, `mock` included:
 no flag, provenance, environment variable or config makes it optional, and `src/orchestrate`
 reads no environment variable or argv at all. The path is captured in a private field at
 construction, so editing the config object afterwards cannot disable it.
@@ -84,7 +111,10 @@ construction, so editing the config object afterwards cannot disable it.
 spawn and polled every `KILL_FILE_POLL_MS` = 100 ms while the run is active) halts the run: every in-flight worker's `AbortSignal` fires, every later spawn is refused
 `KILLED`, in-flight results come back `killed` (never `done`), and a `halt` row records the
 code, the detail and the in-flight node ids. The halt is also a `limitsHit` entry (parent
-`null`). A halt latches; nothing un-halts a run. `kill()` before `run()` halts at 0 ms, and its
+`null`). A halt latches; nothing un-halts a run. A worker admitted before the halt but
+still provisioning its desktop when the halt lands never launches: after `provision` returns,
+and before any transport is created, the orchestrator checks the halt, tears the desktop down
+and records the worker `killed` (a harness outcome, with zero usage since no agent ran). `kill()` before `run()` halts at 0 ms, and its
 `halt` row follows `run-start`.
 
 A halt (kill switch, wall budget or ledger failure) ends the run **whenever it lands**: no
@@ -126,7 +156,7 @@ assertion, never by a hang. All of it is $0: mock transport, mock desktop, no mo
 | V-M14 | kill file (checked at every spawn) | `orchestrator.ts` `#admit`: the spawn-time check never sees the file | kill file: a spawn after the file is written is refused KILLED before anything launches |
 | V-M15 | kill file mandatory (validation bypassed) | `orchestrator.ts` constructor: take `killSwitchFile` unvalidated | kill file is mandatory: construction is refused without an absolute, writable, operator-only killSwitchFile (mock and live) |
 | V-M16 | kill file mandatory (absolute path) | `orchestrator.ts` `mandatoryKillFile`: drop the absolute-path check | kill file is mandatory: construction is refused without an absolute, writable, operator-only killSwitchFile (mock and live) |
-| V-M17 | kill file mandatory (its directory exists) | `orchestrator.ts` `mandatoryKillFile`: drop the directory check | kill file is mandatory: construction is refused without an absolute, writable, operator-only killSwitchFile (mock and live) |
+| V-M17 | kill file mandatory (its directory exists) | `orchestrator.ts` `mandatoryKillFile`: drop the directory check | kill file is never inert: construction refuses every path an operator write cannot turn into a file the watcher sees, and the valid path is left absent |
 | V-M18 | kill file mandatory (not agent-reachable) | `orchestrator.ts` `mandatoryKillFile`: drop the agent-reachable check | kill file is mandatory: construction is refused without an absolute, writable, operator-only killSwitchFile (mock and live) |
 | V-M19 | kill file captured at construction | `orchestrator.ts` `run`: poll the path read from the config object | kill file is captured at construction: editing the config object afterwards cannot disable it |
 | V-M20 | null-cost refusal (later spawns refused) | `orchestrator.ts` `#admit`: drop the `BUDGET_UNMETERED` check | null-cost refusal: unmetered usage makes the cost null (never 0) and refuses every later spawn BUDGET_UNMETERED |
@@ -136,6 +166,28 @@ assertion, never by a hang. All of it is $0: mock transport, mock desktop, no mo
 | V-M24 | limits mandatory (a missing field is refused) | `limits.ts` `parseLimits`: skip a missing field | limits are mandatory: construction is refused when any limit is missing, non-positive, fractional, non-finite, unsafe or not a number |
 | V-M25 | limits mandatory (zero and negative refused) | `limits.ts` `parseLimits`: drop `value < 1` | limits are mandatory: construction is refused when any limit is missing, non-positive, fractional, non-finite, unsafe or not a number |
 | V-M26 | limits mandatory (non-finite and unsafe refused) | `limits.ts` `parseLimits`: drop `Number.isSafeInteger` | limits are mandatory: construction is refused when any limit is missing, non-positive, fractional, non-finite, unsafe or not a number |
+| V-M27 | kill file never inert (no trailing separator) | `orchestrator.ts` `mandatoryKillFile`: drop the trailing-separator check | kill file is never inert: construction refuses every path an operator write cannot turn into a file the watcher sees, and the valid path is left absent |
+| V-M28 | kill file never inert (no NUL byte) | `orchestrator.ts` `mandatoryKillFile`: drop the NUL check | kill file is never inert: construction refuses every path an operator write cannot turn into a file the watcher sees, and the valid path is left absent |
+| V-M29 | kill file never inert (name within NAME_MAX) | `orchestrator.ts` `mandatoryKillFile`: drop the NAME_MAX check | kill file is never inert: construction refuses every path an operator write cannot turn into a file the watcher sees, and the valid path is left absent |
+| V-M30 | kill file never inert (path within PATH_MAX) | `orchestrator.ts` `mandatoryKillFile`: drop the PATH_MAX check | kill file is never inert: construction refuses every path an operator write cannot turn into a file the watcher sees, and the valid path is left absent |
+| V-M31 | kill file never inert (parent is a directory, not merely present) | `orchestrator.ts` `mandatoryKillFile`: `statSync(dirname).isDirectory()` becomes `existsSync(dirname)` | kill file is never inert: construction refuses every path an operator write cannot turn into a file the watcher sees, and the valid path is left absent |
+| V-M32 | kill file never inert (not already present) | `orchestrator.ts` `mandatoryKillFile`: drop the already-present check | kill file is never inert: construction refuses every path an operator write cannot turn into a file the watcher sees, and the valid path is left absent |
+| V-M33 | kill file never inert (operator write proven at construction) | `orchestrator.ts` `mandatoryKillFile`: drop the create, see and remove probe | kill file is never inert: construction refuses every path an operator write cannot turn into a file the watcher sees, and the valid path is left absent |
+| V-M34 | kill file never inert (the construction probe is removed) | `orchestrator.ts` `mandatoryKillFile`: the probe file is left in place | kill file is never inert: construction refuses every path an operator write cannot turn into a file the watcher sees, and the valid path is left absent |
+| V-M35 | halt before launch (no trial starts after a halt) | `orchestrator.ts` `#runWorker`: drop the halt check between `provision` and the transport | halted while provisioning: a worker whose desktop is still provisioning when the kill file is written never launches; its desktop is torn down and it is recorded killed |
+| V-M36 | limit ceiling (maxTotalTokens) | `limits.ts` `LIMIT_CEILINGS`: this field's ceiling becomes `Number.MAX_SAFE_INTEGER` | limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed |
+| V-M37 | limit ceiling (maxTokensPerWorker) | `limits.ts` `LIMIT_CEILINGS`: this field's ceiling becomes `Number.MAX_SAFE_INTEGER` | limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed |
+| V-M38 | limit ceiling (maxEstimatedCostMicroUsd) | `limits.ts` `LIMIT_CEILINGS`: this field's ceiling becomes `Number.MAX_SAFE_INTEGER` | limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed |
+| V-M39 | limit ceiling (estimateMicroUsdPerMInputTokens) | `limits.ts` `LIMIT_CEILINGS`: this field's ceiling becomes `Number.MAX_SAFE_INTEGER` | limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed |
+| V-M40 | limit ceiling (estimateMicroUsdPerMOutputTokens) | `limits.ts` `LIMIT_CEILINGS`: this field's ceiling becomes `Number.MAX_SAFE_INTEGER` | limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed |
+| V-M41 | limit ceiling (maxWallMs) | `limits.ts` `LIMIT_CEILINGS`: this field's ceiling becomes `Number.MAX_SAFE_INTEGER` | limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed |
+| V-M42 | limit ceiling (maxDepth) | `limits.ts` `LIMIT_CEILINGS`: this field's ceiling becomes `Number.MAX_SAFE_INTEGER` | limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed |
+| V-M43 | limit ceiling (maxConcurrentDesktops) | `limits.ts` `LIMIT_CEILINGS`: this field's ceiling becomes `Number.MAX_SAFE_INTEGER` | limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed |
+| V-M44 | limit ceiling (maxSpawnsPerPlanner) | `limits.ts` `LIMIT_CEILINGS`: this field's ceiling becomes `Number.MAX_SAFE_INTEGER` | limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed |
+| V-M45 | limit ceiling (maxTotalSpawns) | `limits.ts` `LIMIT_CEILINGS`: this field's ceiling becomes `Number.MAX_SAFE_INTEGER` | limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed |
+| V-M46 | limit ceiling (the check itself) | `limits.ts` `parseLimits`: drop the ceiling check | limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed |
+| V-M47 | total tokens (exactly spent) | `orchestrator.ts` `#admit`: drop `used >= maxTotalTokens` | total tokens (exactly spent): once metered usage equals maxTotalTokens, even a sub-planner spawn (no reservation) is refused BUDGET_TOKENS |
+| V-M48 | cost (exactly spent) | `orchestrator.ts` `#admit`: drop `cost >= maxEstimatedCostMicroUsd` | cost (exactly spent): once the estimated cost equals maxEstimatedCostMicroUsd, even a sub-planner spawn (no reservation) is refused BUDGET_COST |
 
 A test checks that this table lists every mutant with its control and killing test.
 

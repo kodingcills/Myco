@@ -22,8 +22,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
-import { dirname, isAbsolute } from "node:path";
+import { existsSync, lstatSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, sep } from "node:path";
 import type { GateVerdict, ReasonCode } from "../gate/api.ts";
 import { isSafeId } from "../gate/api.ts";
 import type { TaskRegistry } from "../gate/gate.ts";
@@ -214,8 +214,8 @@ export interface OrchestratorConfig {
     readonly runId: string;
   }) => Promise<GradeOutcome>;
   /**
-   * MANDATORY operator kill-switch file: when it exists, the run halts. An absolute path whose
-   * directory exists, outside every agent root. Every run needs one (mock runs too: no flag,
+   * MANDATORY operator kill-switch file: when it exists, the run halts. An absolute path outside
+   * every agent root, proven writable and visible at construction (see `mandatoryKillFile`). Every run needs one (mock runs too: no flag,
    * provenance or config makes the kill switch optional); it is captured at construction, so
    * editing the config object later cannot disable it.
    */
@@ -372,25 +372,72 @@ interface OpenNode {
 /** How often the kill-switch file is polled while a run is active (it is also checked at every spawn). */
 export const KILL_FILE_POLL_MS = 100;
 
+/** NAME_MAX on Linux and macOS: the longest file name, in bytes. */
+export const KILL_FILE_NAME_MAX = 255;
+/** PATH_MAX on macOS, the smaller of Linux (4096) and macOS (1024): bytes, counting the NUL. */
+export const KILL_FILE_PATH_MAX = 1024;
+
+function killFileRefused(why: string): never {
+  throw new Error(`orchestrator killSwitchFile refused: ${why}`);
+}
+
+/** True unless `path` is certainly absent (anything but ENOENT counts as present). */
+function present(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
 /**
- * Validate the mandatory kill-switch file: a non-empty absolute path whose directory exists (so
- * the operator can actually write the file) and that no agent can reach. Throws otherwise: no
- * orchestration is constructed, so none can start, without a working kill switch.
+ * Validate the mandatory kill-switch file, refusing (so no orchestration is constructed, and
+ * none can start, without a working kill switch) unless it is:
+ *  - a non-empty absolute path, with no NUL byte and no trailing separator, whose file name is
+ *    at most NAME_MAX bytes and whose whole path is under PATH_MAX bytes;
+ *  - in a parent that exists and is a directory, and outside every agent root;
+ *  - not already present (a run would halt at once, and a directory there could never be a file);
+ *  - proven at construction: an exclusive create of the literal path succeeds (so the operator
+ *    can write it: a missing, non-directory or unwritable parent fails here), the watcher's own
+ *    check (`existsSync` of the same string) then sees it, and the probe is removed again.
  */
 export function mandatoryKillFile(path: unknown, agentRoots: readonly string[]): string {
   if (typeof path !== "string" || path.length === 0 || !isAbsolute(path))
     throw new Error(
       "orchestrator killSwitchFile is mandatory: an absolute operator path outside every agent root",
     );
+  if (path.includes("\u0000")) killFileRefused("it contains a NUL byte");
+  if (path.endsWith("/") || path.endsWith(sep))
+    killFileRefused("it ends in a path separator (that names a directory, never a file)");
+  if (Buffer.byteLength(basename(path)) > KILL_FILE_NAME_MAX)
+    killFileRefused(`its file name is longer than NAME_MAX (${KILL_FILE_NAME_MAX} bytes)`);
+  if (Buffer.byteLength(path) >= KILL_FILE_PATH_MAX)
+    killFileRefused(`it is longer than PATH_MAX (${KILL_FILE_PATH_MAX} bytes)`);
   let dirOk = false;
   try {
     dirOk = statSync(dirname(path)).isDirectory();
   } catch {
     dirOk = false;
   }
-  if (!dirOk) throw new Error("orchestrator killSwitchFile directory does not exist");
+  if (!dirOk) killFileRefused("its parent does not exist or is not a directory");
   const clash = agentReachable(path, agentRoots);
   if (clash) throw new Error(`kill-switch file is agent-reachable: ${clash}`);
+  if (present(path)) killFileRefused("it is already present (remove it before a run)");
+  try {
+    writeFileSync(path, "", { flag: "wx" });
+  } catch (error) {
+    killFileRefused(
+      `an operator write of it fails (${(error as NodeJS.ErrnoException).code ?? "error"})`,
+    );
+  }
+  const seen = existsSync(path);
+  try {
+    unlinkSync(path);
+  } catch {
+    killFileRefused("its construction probe could not be removed");
+  }
+  if (!seen) killFileRefused("a file written at it is not seen by the watcher");
   return path;
 }
 
@@ -857,6 +904,10 @@ export class Orchestrator {
         ...(w.note !== undefined ? { note: w.note } : {}),
         signal: w.controller.signal,
       });
+      // Halted while provisioning (kill switch, wall budget, ledger failure): launch nothing.
+      // No transport is created; the desktop is torn down in `finally`. A harness outcome.
+      if (this.#halt || w.controller.signal.aborted)
+        throw Object.assign(new Error("halted before launch"), { haltedBeforeLaunch: true });
       const transport = this.#config.worker.transport(assignment);
       try {
         const outcome = await runGatedTrial({
@@ -897,19 +948,29 @@ export class Orchestrator {
         }
       }
     } catch (error) {
-      this.#diag("isolation", error);
-      const tag = error as { overlap?: unknown; uncontained?: unknown } | null;
-      result = {
-        status: "unverified",
-        gateCodes: [],
-        codes: [
-          tag?.overlap === true
-            ? "ISOLATION_OVERLAP"
-            : tag?.uncontained === true
-              ? "ISOLATION_UNCONTAINED"
-              : "ISOLATION_FAILED",
-        ],
-      };
+      const tag = error as {
+        overlap?: unknown;
+        uncontained?: unknown;
+        haltedBeforeLaunch?: unknown;
+      } | null;
+      if (tag?.haltedBeforeLaunch === true) {
+        // No agent ever ran: its usage is known to be zero, and the outcome is the halt's.
+        usage = { inputTokens: 0, outputTokens: 0 };
+        result = { status: "killed", gateCodes: [], codes: ["KILLED"] };
+      } else {
+        this.#diag("isolation", error);
+        result = {
+          status: "unverified",
+          gateCodes: [],
+          codes: [
+            tag?.overlap === true
+              ? "ISOLATION_OVERLAP"
+              : tag?.uncontained === true
+                ? "ISOLATION_UNCONTAINED"
+                : "ISOLATION_FAILED",
+          ],
+        };
+      }
     } finally {
       try {
         await trial?.release();
