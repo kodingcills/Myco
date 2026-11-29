@@ -20,7 +20,6 @@
  * `main` yet.
  */
 
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -34,6 +33,7 @@ import {
   preregHash,
   preregProblems,
 } from "./j-v1-analysis.ts";
+import { readVerifiedFileAtCommit } from "./j-v1-git.ts";
 
 export { jV1Schedule };
 
@@ -76,23 +76,41 @@ export function loadJV1Prereg(repoRoot: string): LoadedJV1Prereg {
   return { prereg: raw as JV1Prereg, hash: preregHash(raw) };
 }
 
+/** What `jV1PreregAtCommit` found at a commit. */
+export type JV1PreregAtCommit =
+  | { readonly kind: "ok"; readonly hash: string }
+  /** No parseable prereg.json at the commit (or the commit is not 40 lowercase hex). */
+  | { readonly kind: "absent" }
+  /** A git object on the way failed hash verification, or is missing: refuse. */
+  | { readonly kind: "corrupt" };
+
 /**
- * The j-v1 pre-registration hash of prereg.json as committed at `commit` (`git show`), or null
- * when the commit is not 40 lowercase hex, git does not have it, or it holds no parseable
- * prereg.json (#652 rule 3). This is the lookup `analyzeJV1` takes as `preregHashAtCommit`.
+ * The one j-v1 frozen-commit lookup (#652 rule 3, #789 B2-a): the pre-registration hash of
+ * prereg.json as committed at `commit`. Git is started hardened and every object read (the
+ * commit, each tree on the path, the blob) is re-hashed against its id
+ * (`readVerifiedFileAtCommit`, `src/actions/j-v1-git.ts`). The pack writer's frozen-commit
+ * check and the analysis's `preregHashAtCommit` both go through it.
+ */
+export function jV1PreregAtCommit(repoRoot: string, commit: string): JV1PreregAtCommit {
+  if (!/^[0-9a-f]{40}$/.test(commit)) return { kind: "absent" };
+  const read = readVerifiedFileAtCommit(repoRoot, commit, J_V1_PREREG_PATH);
+  if (read.kind !== "ok") return read;
+  try {
+    return { kind: "ok", hash: preregHash(JSON.parse(read.bytes.toString("utf8"))) };
+  } catch {
+    return { kind: "absent" };
+  }
+}
+
+/**
+ * The j-v1 pre-registration hash of prereg.json as committed at `commit`, or null when the
+ * commit is not 40 lowercase hex, git does not have it, it holds no parseable prereg.json, or
+ * any object on the way fails hash verification. This is the lookup `analyzeJV1` takes as
+ * `preregHashAtCommit`; it is `jV1PreregAtCommit`, so there is one hardened path.
  */
 export function jV1PreregHashAtCommit(repoRoot: string, commit: string): string | null {
-  if (!/^[0-9a-f]{40}$/.test(commit)) return null;
-  const r = spawnSync("git", ["show", `${commit}:${J_V1_PREREG_PATH}`], {
-    cwd: repoRoot,
-    encoding: "utf8",
-  });
-  if (r.status !== 0) return null;
-  try {
-    return preregHash(JSON.parse(r.stdout));
-  } catch {
-    return null;
-  }
+  const r = jV1PreregAtCommit(repoRoot, commit);
+  return r.kind === "ok" ? r.hash : null;
 }
 
 /** What the harness itself counted for one J trial, outside the router's log. */
