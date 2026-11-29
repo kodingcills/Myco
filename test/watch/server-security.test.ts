@@ -123,6 +123,8 @@ const ROUTES = [
   "/api/state",
   "/api/events",
   "/frames/run-a/0",
+  // Replay B2 (spec #589 §2.8, RS-13): the route list gains /timeline; extended, never relaxed.
+  "/timeline/run-a",
   "/nope",
 ];
 const NON_GET = ["POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "PROPFIND", "MKCOL"];
@@ -258,6 +260,41 @@ describe("watch: path traversal on the frame route", () => {
       expect([400, 404], path).toContain(r.status);
       expect(r.body.includes(secretBytes), path).toBe(false);
       expect(r.body.includes(MARKER), path).toBe(false);
+    }
+    // Replay B2 (RS-13): the same corpus against /timeline. It takes only a listed run id, so
+    // every form is refused and none serves a join.
+    const timelineAttacks = [
+      "/timeline/../secret.png",
+      "/timeline/run-a/../../secret.png",
+      "/timeline/run-a/../../../../etc/passwd",
+      "/timeline/%2e%2e",
+      "/timeline/run-a%2f..%2fsecret.png",
+      "/timeline/..%2f..%2fsecret.png",
+      "/timeline/run-a/0/../2",
+      "/timeline/run-a\\..\\secret.png",
+      "/timeline/./run-a",
+      "//timeline/run-a",
+      "/timeline/run-a?x=../secret.png",
+      "/timeline/-1",
+      "/timeline/.run-a",
+      "/timeline/run-a.png", // not a listed run
+      "/timeline/0003-link.png", // the symlink's name, not a run
+      "/timeline/run-a/0",
+      "/timeline/run-a/",
+      "/timeline/run-b", // not a listed run
+      "/timeline/secret.png",
+      "/timeline",
+      "/timeline/",
+      "/timeline/run-a/../run-a",
+      "/api/state/../../timeline/run-a",
+    ];
+    expect(timelineAttacks).toHaveLength(attacks.length);
+    for (const path of timelineAttacks) {
+      const r = await raw(s.port, path);
+      expect([400, 404], path).toContain(r.status);
+      expect(r.body.includes(secretBytes), path).toBe(false);
+      expect(r.body.includes(MARKER), path).toBe(false);
+      expect(r.body.toString("utf8"), path).not.toMatch(/decisions|frameCount|runId/);
     }
     // The first layer refuses encoded, query, backslash and dot-segment forms outright (400),
     // before any route is matched; exact routing and the listing are the second and third.
@@ -535,5 +572,31 @@ describe("watch: passive (changes no file, holds no gate handle)", () => {
     const render = readFileSync(join(dir, "render-frame.ts"), "utf8");
     expect(render).toMatch(/import type \{ AppState \}/);
     expect(render).toMatch(/import type \{ DesktopObservation \}/);
+  });
+
+  it("no module the server imports reaches the vault or the secret-file loader (replay B2, RS-13)", () => {
+    // Follow every import from server.ts, type-only ones included (stricter than runtime).
+    const src = resolve(import.meta.dirname, "..", "..", "src");
+    const seen = new Set<string>();
+    const stack = [join(src, "watch", "server.ts")];
+    while (stack.length > 0) {
+      const file = stack.pop() as string;
+      if (seen.has(file)) continue;
+      seen.add(file);
+      const text = readFileSync(file, "utf8");
+      const specs = [
+        ...text.matchAll(/\b(?:import|export)\b[^;]*?\bfrom\s+"([^"]+)"/g),
+        ...text.matchAll(/\bimport\s*\(?\s*"([^"]+)"/g),
+      ].map((m) => m[1] as string);
+      for (const spec of specs)
+        if (spec.startsWith(".")) stack.push(resolve(file, "..", spec));
+        else expect(spec, `${file} imports ${spec}`).toMatch(/^node:/);
+    }
+    const reached = [...seen].map((f) => f.slice(src.length + 1)).sort();
+    for (const module of ["watch/timeline.ts", "watch/run-trust.ts", "watch/frames.ts"])
+      expect(reached).toContain(module);
+    for (const forbidden of ["integrity/vault.ts", "baseline/secret-file.ts"])
+      expect(reached).not.toContain(forbidden);
+    expect(reached.filter((f) => !f.startsWith("watch/"))).toEqual(["gate/api.ts"]);
   });
 });

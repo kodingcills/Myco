@@ -1,7 +1,9 @@
 /**
- * Replay scrubber page (spec #589 RS-04 page check, issue #666), in a real browser: the MOCK
- * watermark is on every frame of a mock run, and stepping or jumping by decision shows each
- * decision only from its pinned frame on, never before.
+ * Replay scrubber page (spec #589 RS-04 page check on a recorded run, issue #666), in a real
+ * browser: the MOCK watermark is on every frame of a mock run, and stepping or jumping by
+ * decision shows each decision only from its pinned frame on, never before. A line after the
+ * last capture is listed apart as unanchored: never shown as pinned, never a jump target, and
+ * its verdict is not shown.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -30,7 +32,8 @@ function pngFrame(index: number): Buffer {
 }
 
 beforeAll(async () => {
-  // Frame 0, call 1 (refuted), frames 1-2, call 2 (named another run), frame 3, call 3.
+  // Frame 0, call 1 (refuted), frames 1-2, call 2 (named another run), frame 3, then call 3
+  // (refuted) after the last capture: no anchor covers it.
   const trial = await recordTrial(
     { taskId: TASK, runId: RUN },
     [
@@ -77,6 +80,7 @@ describe("scrubber page", () => {
       band: await page.locator("#wmband").textContent(),
       bandVisible: await page.locator("#wmband").isVisible(),
       pinned: (await page.locator("#pinned").textContent()) ?? "",
+      unanchored: (await page.locator("#unanchored").textContent()) ?? "",
       frame: (await page.locator("#frameinfo").textContent()) ?? "",
     });
     // Drag the slider to each frame and read what is shown.
@@ -88,24 +92,34 @@ describe("scrubber page", () => {
       expect(s.wmText).toBe("MOCK");
       expect(s.bandVisible).toBe(true);
       expect(s.band).toBe("MOCK · NOT EVIDENCE");
+      // Call 3 is never shown as pinned, on any frame; it is listed apart, without a verdict.
+      expect(s.pinned, `frame ${i}`).not.toContain("call 3");
+      expect(s.unanchored, `frame ${i}`).toBe(
+        "after the last frame, not anchored to any capture (not pinned, verdict not shown): call 3",
+      );
       seen.push({ frame: s.frame, pinned: s.pinned });
     }
     expect(seen).toEqual([
       { frame: "frame 1 / 4", pinned: expect.stringContaining("call 1: refuted") },
       { frame: "frame 2 / 4", pinned: expect.stringContaining("call 1: refuted") },
       { frame: "frame 3 / 4", pinned: expect.stringContaining("call 2: uncertain") },
-      { frame: "frame 4 / 4", pinned: expect.stringContaining("call 3: refuted") },
+      { frame: "frame 4 / 4", pinned: expect.stringContaining("call 2: uncertain") },
     ]);
     expect(seen[2]?.pinned).toContain("named another trial");
-    // Jump by decision from the start: frames 1, 3 and 4 hold the pins.
+    expect(seen[3]?.pinned).toContain("pinned to frame 3");
+    // Jump by decision from the start: frames 1 and 3 hold the pins; call 3 is no target.
     await page.locator("#scrub").fill("0");
     await page.locator("#nextdec").click();
     expect(await page.locator("#frameinfo").textContent()).toBe("frame 3 / 4");
     await page.locator("#nextdec").click();
+    expect(await page.locator("#frameinfo").textContent()).toBe("frame 3 / 4");
+    await page.locator("#nextframe").click();
     expect(await page.locator("#frameinfo").textContent()).toBe("frame 4 / 4");
     await page.locator("#prevdec").click();
     expect(await page.locator("#frameinfo").textContent()).toBe("frame 3 / 4");
-    await page.locator("#prevframe").click();
+    await page.locator("#prevdec").click();
+    expect(await page.locator("#frameinfo").textContent()).toBe("frame 1 / 4");
+    await page.locator("#nextframe").click();
     expect(await page.locator("#pinned").textContent()).toContain("call 1: refuted");
     await page.close();
   }, 60_000);

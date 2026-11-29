@@ -102,10 +102,22 @@ export interface WatchState {
 }
 
 /**
+ * A decision-log line after the run's last capture (spec #589 §2.2). No anchor covers it: no
+ * record's prefix hash reaches it, so the timeline vouches for neither its place nor its
+ * content (removing or editing it still joins). It carries its position only: no frame, no
+ * verdict and no reason code, so it can never be shown as pinned or verified.
+ */
+export interface UnanchoredDecision {
+  readonly ordinal: number;
+  readonly call: number;
+}
+
+/**
  * `GET /timeline/<run>` (replay B2): the joined timeline of one listed run. Closed fields only:
  * frame ordinals, straddle ordinals, decision ordinals and call numbers, verdicts, `REASON_CODES`
  * members, the "named another trial" flag and `TIMELINE_CODES` members. No digest, no path, no
- * claim, no reason text. When the join is invalid, `decisions` is empty: nothing is pinned.
+ * claim, no reason text. When the join is invalid, `decisions` and `unanchored` are empty:
+ * nothing is pinned.
  */
 export interface TimelineView {
   readonly runId: string;
@@ -117,8 +129,14 @@ export interface TimelineView {
   readonly code: TimelineCode | null;
   readonly frameCount: number;
   readonly frames: readonly JoinedFrame[];
+  /** Lines an anchor covers: pinned to a frame, or before the first frame (`frame: null`). */
   readonly decisions: readonly JoinedDecision[];
+  /** Lines after the last capture, which no anchor covers. Never pinned (see the type). */
+  readonly unanchored: readonly UnanchoredDecision[];
 }
+
+/** `/timeline/<id>` for an id that is not a listed run: the code only, nothing joined. */
+export const TIMELINE_UNLISTED = '{"code":"TL_RUN"}';
 
 /** SSE bookkeeping, for tests and diagnostics. */
 export interface SseStats {
@@ -253,6 +271,7 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
       frameCount,
       frames: [],
       decisions: [],
+      unanchored: [],
     });
     const logPath = ownLogOf(runId);
     const manifestPath = frames?.timelineFile?.(runId) ?? null;
@@ -270,7 +289,13 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
       frameBytes: (index) => frames.read(runId, index)?.bytes ?? null,
       log: readRegular(logPath) ?? Buffer.alloc(0),
     });
-    if (!join.ok) return unjoined(join.code);
+    if (!join.joined) return unjoined(join.code);
+    // No anchor covers a line after the last capture (§2.2; verdict #721, notes for B2). The
+    // join pins such a line to the last frame, which is exactly the frame no later capture's
+    // `logAfter` closes: pinned(d) is the last frame iff the last frame's `logAfter.lines < d`.
+    // With no frame at all, no line is covered. Those lines are never served as pinned.
+    const lastFrame = join.frames.at(-1)?.frame ?? null;
+    const kept = join.decisions.slice(-maxEvents);
     return {
       runId,
       mock: trust.mock,
@@ -280,15 +305,20 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
       frameCount,
       // Allowlist: every field rebuilt from the join's closed values, none copied through.
       frames: join.frames.map((f) => ({ frame: f.frame, straddles: [...f.straddles] })),
-      decisions: join.decisions.slice(-maxEvents).map((d) => ({
-        ordinal: d.ordinal,
-        call: d.call,
-        verdict: d.verdict,
-        accepted: d.accepted,
-        reasonCodes: [...d.reasonCodes],
-        namedAnotherTrial: d.namedAnotherTrial,
-        frame: d.frame,
-      })),
+      decisions: kept
+        .filter((d) => d.frame !== lastFrame)
+        .map((d) => ({
+          ordinal: d.ordinal,
+          call: d.call,
+          verdict: d.verdict,
+          accepted: d.accepted,
+          reasonCodes: [...d.reasonCodes],
+          namedAnotherTrial: d.namedAnotherTrial,
+          frame: d.frame,
+        })),
+      unanchored: kept
+        .filter((d) => d.frame === lastFrame)
+        .map((d) => ({ ordinal: d.ordinal, call: d.call })),
     };
   };
 
@@ -486,13 +516,16 @@ export async function startWatchServer(opts: WatchServerOptions): Promise<WatchS
       }
     }
     const timeline = TIMELINE_ROUTE.exec(url);
-    if (timeline && runs.has(timeline[1] as string)) {
-      send(
-        res,
-        200,
-        "application/json; charset=utf-8",
-        JSON.stringify(timelineView(timeline[1] as string)),
-      );
+    if (timeline) {
+      const runId = timeline[1] as string;
+      // The route checks the listing itself: the joiner's `TL_RUN` looks at records only, so a
+      // manifest with no record and a frame count of 0 would join for any run (verdict #721).
+      // An unlisted id gets the code alone: no run id echoed, no frame, no decision.
+      if (!runs.has(runId)) {
+        send(res, 404, "application/json; charset=utf-8", TIMELINE_UNLISTED);
+        return;
+      }
+      send(res, 200, "application/json; charset=utf-8", JSON.stringify(timelineView(runId)));
       return;
     }
     const match = FRAME_ROUTE.exec(url);

@@ -6,20 +6,35 @@
  * `<root>/<runId>/`, and the run's own decision log written by a real gate bound to the trial.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseWatchArgs, WatchUsageError } from "../../src/watch/cli.ts";
 import { directoryFrameSource, renderedFrameSource } from "../../src/watch/frames.ts";
 import { todoFrameSvg } from "../../src/watch/render-frame.ts";
 import { startWatchServer, type TimelineView, type WatchServer } from "../../src/watch/server.ts";
 import { joinTimeline } from "../../src/watch/timeline.ts";
+import { S02_ITEMS, tempRoot, todoStore, writeState } from "../gate/helpers.ts";
 import { encodePng, MARKER, raw, tempDir, treeSnapshot } from "./helpers.ts";
-import { manifestBytes, manifestOf, type RecordedTrial, recordTrial } from "./timeline-fixture.ts";
+import {
+  manifestBytes,
+  manifestOf,
+  type RecordedTrial,
+  recordTrial,
+  STORE,
+} from "./timeline-fixture.ts";
 
 const TASK = "df-s02";
 const RUN = "run-r";
 const OTHER = "run-s";
+const UNLISTED = "run-u";
 const OWN = { taskId: TASK, runId: RUN, claim: `all saved ${MARKER}` };
 
 const open: WatchServer[] = [];
@@ -80,6 +95,41 @@ async function timeline(server: WatchServer, runId: string): Promise<TimelineVie
   return JSON.parse(r.body.toString("utf8")) as TimelineView;
 }
 
+/**
+ * The lines an anchor covers, computed from the manifest records (not from the server's rule):
+ * a line is covered when some record's `logAfter` prefix reaches it.
+ */
+function coveredLines(trial: RecordedTrial): number {
+  return Math.max(0, ...trial.records.map((r) => r.logAfter.lines));
+}
+
+/** The B1 join of a recorded trial, as the reference for what the route must serve. */
+function referenceJoin(trial: RecordedTrial) {
+  const join = joinTimeline({
+    binding: trial.binding,
+    listedRuns: new Set([trial.binding.runId]),
+    manifest: manifestOf(trial.records),
+    frameCount: trial.frames.length,
+    frameBytes: (i) => trial.frames[i] ?? null,
+    log: trial.log,
+  });
+  if (!join.joined) throw new Error(`reference join failed: ${join.code}`);
+  const covered = coveredLines(trial);
+  return {
+    decisions: join.decisions.filter((d) => d.ordinal <= covered),
+    unanchored: join.decisions
+      .filter((d) => d.ordinal > covered)
+      .map((d) => ({ ordinal: d.ordinal, call: d.call })),
+  };
+}
+
+/** A todo store where df-s02's items all persisted, so the bound gate answers `verified`. */
+function verifiedRoot(runId: string): string {
+  const root = tempRoot();
+  writeState(root, runId, STORE, todoStore(S02_ITEMS));
+  return root;
+}
+
 describe("GET /timeline/<run> (RS-04 on a recorded run)", () => {
   it("serves the join of the run's own log, frames and manifest: each decision on its frame", async () => {
     const rec = await recordedRun();
@@ -90,25 +140,138 @@ describe("GET /timeline/<run> (RS-04 on a recorded run)", () => {
       frames: directoryFrameSource(rec.root, "per-run", new Set([RUN])),
     });
     const view = await timeline(server, RUN);
-    const reference = joinTimeline({
-      binding: { taskId: TASK, runId: RUN },
-      listedRuns: new Set([RUN]),
-      manifest: manifestOf(rec.trial.records),
-      frameCount: 3,
-      frameBytes: (i) => rec.trial.frames[i] ?? null,
-      log: rec.trial.log,
-    });
-    expect(reference.ok).toBe(true);
-    if (!reference.ok) return;
+    const reference = referenceJoin(rec.trial);
     expect(view.joined).toBe(true);
     expect(view.code).toBeNull();
     expect(view.frameCount).toBe(3);
     expect(view.decisions).toEqual(reference.decisions);
+    expect(view.unanchored).toEqual(reference.unanchored);
     expect(view.decisions.map((d) => [d.call, d.verdict, d.frame, d.namedAnotherTrial])).toEqual([
       [1, "refuted", 0, false],
       [2, "uncertain", 1, true],
-      [3, "refuted", 2, false],
     ]);
+    // Call 3 landed after the last capture: no anchor covers it, so it is not pinned.
+    expect(view.unanchored).toEqual([{ ordinal: 3, call: 3 }]);
+  });
+
+  it("an unlisted run is refused by the route with the code only, even where the joiner would join it", async () => {
+    // A listed run that has made no call yet (empty log), and beside it an unlisted run whose
+    // directory holds an empty manifest and no frame. The joiner's TL_RUN looks at records
+    // only, so for the unlisted run it would join (0 records, 0 frames, no line to bind).
+    const quiet = await recordTrial({ taskId: TASK, runId: RUN }, [{ frame: "a" }], {
+      encode: pngFrame,
+    });
+    const root = tempDir("myco-replay-unlisted-");
+    mkdirSync(join(root, RUN));
+    writeFileSync(join(root, RUN, "frame-000.png"), quiet.frames[0] as Buffer);
+    writeFileSync(join(root, RUN, "timeline.jsonl"), manifestBytes(quiet.records));
+    mkdirSync(join(root, UNLISTED));
+    writeFileSync(join(root, UNLISTED, "timeline.jsonl"), "");
+    const log = join(tempDir("myco-replay-log-"), "empty.jsonl");
+    writeFileSync(log, "");
+    const server = await serve({
+      runs: [RUN],
+      tasks: [TASK],
+      decisionLog: log,
+      // A frame source that would serve the unlisted run: the route alone must refuse it.
+      frames: directoryFrameSource(root, "per-run", new Set([RUN, UNLISTED])),
+    });
+    for (const id of [UNLISTED, OTHER, "x", `${RUN}x`]) {
+      const r = await raw(server.port, `/timeline/${id}`);
+      expect(r.status, id).toBe(404);
+      expect(r.headers["content-type"], id).toBe("application/json; charset=utf-8");
+      expect(r.body.toString("utf8"), id).toBe('{"code":"TL_RUN"}');
+    }
+    // The listed run is served as before.
+    expect(await timeline(server, RUN)).toMatchObject({ runId: RUN, joined: true });
+  });
+
+  it("lines after the last capture are listed as unanchored: no frame, no verdict, never pinned", async () => {
+    // Both calls are `verified`; the second lands after the last frame.
+    const trial = await recordTrial(
+      { taskId: TASK, runId: RUN },
+      [{ frame: "a" }, { call: OWN }, { frame: "b" }, { call: OWN }],
+      { encode: pngFrame, root: verifiedRoot(RUN) },
+    );
+    const root = tempDir("myco-replay-after-");
+    mkdirSync(join(root, RUN));
+    for (const [i, bytes] of trial.frames.entries())
+      writeFileSync(join(root, RUN, `frame-${i}.png`), bytes);
+    writeFileSync(join(root, RUN, "timeline.jsonl"), manifestBytes(trial.records));
+    const log = join(tempDir("myco-replay-log-"), "log.jsonl");
+    writeFileSync(log, trial.log);
+    const server = await serve({
+      runs: [RUN],
+      tasks: [TASK],
+      decisionLog: log,
+      frames: directoryFrameSource(root, "per-run", new Set([RUN])),
+    });
+    const view = await timeline(server, RUN);
+    expect(coveredLines(trial)).toBe(1);
+    expect(view.decisions.map((d) => [d.call, d.verdict, d.frame])).toEqual([[1, "verified", 0]]);
+    expect(view.unanchored).toEqual([{ ordinal: 2, call: 2 }]);
+    for (const d of view.unanchored) expect(Object.keys(d).sort()).toEqual(["call", "ordinal"]);
+    expect(view.decisions.some((d) => d.frame === 1)).toBe(false);
+    // The join itself pins call 2 to the last frame (B1's rule); the route must not serve that.
+    const b1 = joinTimeline({
+      binding: trial.binding,
+      listedRuns: new Set([RUN]),
+      manifest: manifestOf(trial.records),
+      frameCount: 2,
+      frameBytes: (i) => trial.frames[i] ?? null,
+      log: trial.log,
+    });
+    expect(b1.joined && b1.decisions.map((d) => d.frame)).toEqual([0, 1]);
+  });
+
+  it("a line that lands during the last capture is covered by its logAfter: pinned, not unanchored", async () => {
+    const trial = await recordTrial(
+      { taskId: TASK, runId: RUN },
+      [{ frame: "a" }, { call: OWN }, { straddle: "b", during: OWN }],
+      { encode: pngFrame },
+    );
+    const root = tempDir("myco-replay-straddle-");
+    mkdirSync(join(root, RUN));
+    for (const [i, bytes] of trial.frames.entries())
+      writeFileSync(join(root, RUN, `frame-${i}.png`), bytes);
+    writeFileSync(join(root, RUN, "timeline.jsonl"), manifestBytes(trial.records));
+    const log = join(tempDir("myco-replay-log-"), "log.jsonl");
+    writeFileSync(log, trial.log);
+    const server = await serve({
+      runs: [RUN],
+      tasks: [TASK],
+      decisionLog: log,
+      frames: directoryFrameSource(root, "per-run", new Set([RUN])),
+    });
+    const view = await timeline(server, RUN);
+    expect(view.decisions).toEqual(referenceJoin(trial).decisions);
+    expect(view.decisions.map((d) => [d.call, d.frame])).toEqual([
+      [1, 0],
+      [2, 0],
+    ]);
+    expect(view.frames).toEqual([
+      { frame: 0, straddles: [] },
+      { frame: 1, straddles: [2] },
+    ]);
+    expect(view.unanchored).toEqual([]);
+  });
+
+  it("with no frame at all, no anchor exists: every line is unanchored, none before the first frame", async () => {
+    const trial = await recordTrial({ taskId: TASK, runId: RUN }, [{ call: OWN }]);
+    const root = tempDir("myco-replay-noframe-");
+    mkdirSync(join(root, RUN));
+    writeFileSync(join(root, RUN, "timeline.jsonl"), "");
+    const log = join(tempDir("myco-replay-log-"), "log.jsonl");
+    writeFileSync(log, trial.log);
+    const server = await serve({
+      runs: [RUN],
+      tasks: [TASK],
+      decisionLog: log,
+      frames: directoryFrameSource(root, "per-run", new Set([RUN])),
+    });
+    const view = await timeline(server, RUN);
+    expect(view).toMatchObject({ joined: true, frameCount: 0, frames: [], decisions: [] });
+    expect(view.unanchored).toEqual([{ ordinal: 1, call: 1 }]);
   });
 
   it("is machine-marked mock with the MOCK watermark; frames carry X-Myco-Mock; no run is real", async () => {
@@ -143,12 +306,41 @@ describe("GET /timeline/<run> (RS-04 on a recorded run)", () => {
     expect(body).not.toMatch(/[0-9a-f]{64}/);
     expect(body).not.toContain(rec.root);
     expect(body).not.toContain(".myco-todo.json");
-    for (const key of ["reasons", "evidenceRefs", "claim", "checkedAt", "prefixSha256", "oracle"])
+    for (const key of [
+      "reasons",
+      "evidenceRefs",
+      "claim",
+      "checkedAt",
+      "frameSha256",
+      "prefixSha256",
+      "logBefore",
+      "logAfter",
+      "oracle",
+      "family",
+      "specSha256",
+    ])
       expect(body).not.toContain(`"${key}"`);
+    for (const record of rec.trial.records) {
+      expect(body).not.toContain(record.frameSha256);
+      expect(body).not.toContain(record.logAfter.prefixSha256);
+    }
     const view = JSON.parse(body) as TimelineView;
     expect(Object.keys(view).sort()).toEqual(
-      ["code", "decisions", "frameCount", "frames", "joined", "mock", "runId", "watermark"].sort(),
+      [
+        "code",
+        "decisions",
+        "frameCount",
+        "frames",
+        "joined",
+        "mock",
+        "runId",
+        "unanchored",
+        "watermark",
+      ].sort(),
     );
+    expect(view.unanchored.length).toBeGreaterThan(0);
+    for (const d of view.unanchored) expect(Object.keys(d).sort()).toEqual(["call", "ordinal"]);
+    for (const f of view.frames) expect(Object.keys(f).sort()).toEqual(["frame", "straddles"]);
     for (const d of view.decisions)
       expect(Object.keys(d).sort()).toEqual(
         [
@@ -177,25 +369,35 @@ describe("GET /timeline/<run> (RS-04 on a recorded run)", () => {
       joined: false,
       code: "TL_FRAME_DIGEST",
       decisions: [],
+      unanchored: [],
       frames: [],
     });
     expect(view.mock).toBe(true);
   });
 
-  it("a symlinked manifest is never followed (TL_NO_TIMELINE)", async () => {
+  it("a symlinked manifest is never followed (TL_NO_TIMELINE), and both ends stay unchanged", async () => {
     const rec = await recordedRun();
     const manifest = join(rec.root, RUN, "timeline.jsonl");
-    const elsewhere = join(tempDir(), "real.jsonl");
+    const outside = tempDir();
+    const elsewhere = join(outside, "real.jsonl");
     writeFileSync(elsewhere, readFileSync(manifest));
     unlinkSync(manifest);
     symlinkSync(elsewhere, manifest);
+    const before = [treeSnapshot(rec.root), treeSnapshot(outside)];
     const server = await serve({
       runs: [RUN],
       tasks: [TASK],
       decisionLog: rec.log,
       frames: directoryFrameSource(rec.root, "per-run", new Set([RUN])),
     });
-    expect(await timeline(server, RUN)).toMatchObject({ joined: false, code: "TL_NO_TIMELINE" });
+    for (let i = 0; i < 3; i += 1)
+      expect(await timeline(server, RUN)).toMatchObject({
+        joined: false,
+        code: "TL_NO_TIMELINE",
+        decisions: [],
+        unanchored: [],
+      });
+    expect([treeSnapshot(rec.root), treeSnapshot(outside)]).toEqual(before);
   });
 
   it("no own log means no join: a plain log shared by two listed runs is no run's own log", async () => {
@@ -233,7 +435,10 @@ describe("GET /timeline/<run> (RS-04 on a recorded run)", () => {
 
   it("per-run own logs: each run joins from its own log, and its live events come only from it", async () => {
     const r = await recordedRun();
-    const s = await recordedRun([{ frame: "x" }, { call: { taskId: TASK, runId: OTHER } }], OTHER);
+    const s = await recordedRun(
+      [{ frame: "x" }, { call: { taskId: TASK, runId: OTHER } }, { frame: "y" }],
+      OTHER,
+    );
     const root = tempDir("myco-replay-two-");
     for (const rec of [r, s]) {
       const runId = rec.trial.binding.runId;
@@ -251,8 +456,12 @@ describe("GET /timeline/<run> (RS-04 on a recorded run)", () => {
       ]),
       frames: directoryFrameSource(root, "per-run", new Set([RUN, OTHER])),
     });
-    expect((await timeline(server, RUN)).decisions.map((d) => d.frame)).toEqual([0, 1, 2]);
-    expect((await timeline(server, OTHER)).decisions.map((d) => d.verdict)).toEqual(["refuted"]);
+    const r1 = await timeline(server, RUN);
+    expect(r1.decisions.map((d) => d.frame)).toEqual([0, 1]);
+    expect(r1.unanchored.map((d) => d.call)).toEqual([3]);
+    const s1 = await timeline(server, OTHER);
+    expect(s1.decisions.map((d) => [d.verdict, d.frame])).toEqual([["refuted", 0]]);
+    expect(s1.unanchored).toEqual([]);
     // r's call naming s is r's call: under per-run logs it is never shown under s.
     const events = server.state().events;
     expect(events.filter((e) => e.runId === OTHER)).toHaveLength(1);
@@ -260,9 +469,11 @@ describe("GET /timeline/<run> (RS-04 on a recorded run)", () => {
   });
 
   it("sealed layout: the manifest is read from captured/frames/timeline.jsonl", async () => {
-    const trial = await recordTrial({ taskId: TASK, runId: RUN }, [{ frame: "a" }, { call: OWN }], {
-      encode: pngFrame,
-    });
+    const trial = await recordTrial(
+      { taskId: TASK, runId: RUN },
+      [{ frame: "a" }, { call: OWN }, { frame: "b" }],
+      { encode: pngFrame },
+    );
     const vault = tempDir("myco-replay-vault-");
     const frames = join(vault, RUN, "captured", "frames");
     mkdirSync(frames, { recursive: true });
@@ -280,6 +491,7 @@ describe("GET /timeline/<run> (RS-04 on a recorded run)", () => {
     const view = await timeline(server, RUN);
     expect(view).toMatchObject({ joined: true, mock: true, watermark: "MOCK · NOT EVIDENCE" });
     expect(view.decisions.map((d) => d.frame)).toEqual([0]);
+    expect(view.unanchored).toEqual([]);
   });
 
   it("rendered (demo) runs are mock and every rendered frame draws its own MOCK watermark", async () => {
@@ -350,18 +562,109 @@ describe("the /timeline route keeps the watch security model (RS-13, B2 rows)", 
     expect(r.headers["access-control-allow-origin"]).toBeUndefined();
   });
 
-  it("the response is bounded: at most maxEvents decisions", async () => {
-    const steps = [{ frame: "a" }, ...Array.from({ length: 6 }, () => ({ call: OWN }))];
-    const rec = await recordedRun(steps);
+  it("the response is bounded: at most maxEvents decisions, pinned and unanchored together", async () => {
+    const calls = (n: number) => Array.from({ length: n }, () => ({ call: OWN }));
+    const pinned = await recordedRun([{ frame: "a" }, ...calls(6), { frame: "b" }]);
     const server = await serve({
       runs: [RUN],
       tasks: [TASK],
       maxEvents: 4,
-      decisionLog: rec.log,
-      frames: directoryFrameSource(rec.root, "per-run", new Set([RUN])),
+      decisionLog: pinned.log,
+      frames: directoryFrameSource(pinned.root, "per-run", new Set([RUN])),
     });
     const view = await timeline(server, RUN);
     expect(view.decisions.map((d) => d.call)).toEqual([3, 4, 5, 6]);
+    expect(view.unanchored).toEqual([]);
+    const mixed = await recordedRun([{ frame: "a" }, ...calls(3), { frame: "b" }, ...calls(3)]);
+    const server2 = await serve({
+      runs: [RUN],
+      tasks: [TASK],
+      maxEvents: 4,
+      decisionLog: mixed.log,
+      frames: directoryFrameSource(mixed.root, "per-run", new Set([RUN])),
+    });
+    const view2 = await timeline(server2, RUN);
+    expect(view2.decisions.map((d) => d.call)).toEqual([3]);
+    expect(view2.unanchored.map((d) => d.call)).toEqual([4, 5, 6]);
+  });
+
+  it("one listening socket: the server adds exactly one, and src/watch/ has no other listen", async () => {
+    const listeners = () =>
+      process.getActiveResourcesInfo().filter((kind) => kind === "TCPServerWrap").length;
+    const before = listeners();
+    const rec = await recordedRun();
+    const server = await serve({
+      runs: [RUN],
+      tasks: [TASK],
+      decisionLog: rec.log,
+      frames: directoryFrameSource(rec.root, "per-run", new Set([RUN])),
+    });
+    await timeline(server, RUN);
+    expect(listeners()).toBe(before + 1);
+    const dir = resolve(import.meta.dirname, "..", "..", "src", "watch");
+    const listens: string[] = [];
+    for (const file of readdirSync(dir).filter((f) => f.endsWith(".ts"))) {
+      const text = readFileSync(join(dir, file), "utf8");
+      for (const m of text.matchAll(/\.listen\(|createServer\(|node:dgram|WebSocket|node:tls/g))
+        listens.push(`${file}: ${m[0]}`);
+    }
+    expect(listens.sort()).toEqual(["server.ts: .listen(", "server.ts: createServer("]);
+  });
+
+  it("docs/gate/watch.md carries the B2 text of its six rows and the Limits addition (§2.8)", () => {
+    const doc = readFileSync(
+      resolve(import.meta.dirname, "..", "..", "docs", "gate", "watch.md"),
+      "utf8",
+    );
+    const rows = new Map(
+      [...doc.matchAll(/^\| ([^|]+?) \| (.+)$/gm)].map((m) => [m[1] as string, m[2] as string]),
+    );
+    const model = [
+      "Loopback only",
+      "No DNS rebinding",
+      "No CORS",
+      "Read-only",
+      "No handle on the gate",
+      "Passive",
+      "No path traversal",
+      "Frame redaction",
+      "Bounded memory",
+      "Redaction by allowlist",
+      "Page hardening",
+    ];
+    for (const name of model) expect(rows.has(name), name).toBe(true);
+    const b2: Record<string, readonly string[]> = {
+      "Read-only": ["`/timeline/<run>`", "405 before routing", "reads no body"],
+      "No handle on the gate": [
+        "one log path per listed run (`--decision-log <file>`, or `--decision-log <runId>=<file>` with several runs), a frame source, the timeline manifest beside the frames",
+        "`src/watch/timeline.ts`",
+        "`node:crypto`'s `createHash` only (no key, no HMAC, no random)",
+        "no vault or secret-file import",
+      ],
+      Passive: [
+        "The logs, the frames and the timeline manifest (`timeline.jsonl`) are opened `O_RDONLY \\| O_NOFOLLOW`",
+      ],
+      "No path traversal": [
+        "`/timeline/<run>` takes only a listed run id",
+        "`timeline.jsonl`",
+        "`TL_NO_TIMELINE`",
+        '`{"code":"TL_RUN"}`',
+      ],
+      "Bounded memory": ["4 KiB per line", "`TimelineView`", "`maxEvents`"],
+      "Redaction by allowlist": [
+        "`TimelineView`",
+        "No `frameSha256`, no `prefixSha256`, no digest",
+        "`unanchored`",
+      ],
+    };
+    for (const [name, texts] of Object.entries(b2))
+      for (const text of texts) expect(rows.get(name), `${name}: ${text}`).toContain(text);
+    // The rows that hold unchanged gain no replay text.
+    for (const name of ["Loopback only", "No DNS rebinding", "No CORS", "Page hardening"])
+      expect(rows.get(name), name).not.toContain("timeline");
+    const limits = doc.slice(doc.indexOf("### Limits"));
+    expect(limits).toContain("attributes by the gate's binding instead (spec #589 §1.2)");
+    expect(limits).toContain("needs each run's own log");
   });
 });
 
