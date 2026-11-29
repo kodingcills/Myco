@@ -78,6 +78,8 @@ const LAST = "Zqlastname";
 const FULL_NAME = `${FIRST} ${LAST}`;
 
 const DIR = mkdtempSync(join(tmpdir(), "proof-identity-"));
+const BUNDLES = mkdtempSync(join(tmpdir(), "proof-identity-bundles-"));
+const REPORTS = mkdtempSync(join(tmpdir(), "proof-identity-reports-"));
 const IDENTITY_FILE = join(DIR, "identity.txt");
 writeFileSync(IDENTITY_FILE, `${FULL_NAME}\n`);
 
@@ -476,8 +478,9 @@ describe("CLI: the host's identity is guarded with no flag; --identity-file adds
   };
   const roundTrip = (name: string, run: ProofRunInput) => {
     const runPath = writeRun(name, run);
-    const bundle = join(DIR, `${name}.bundle.json`);
-    const html = join(DIR, `${name}.html`);
+    // Outputs go outside the input directories: export and report refuse those (#737).
+    const bundle = join(BUNDLES, `${name}.bundle.json`);
+    const html = join(REPORTS, `${name}.html`);
     const episodeArgs =
       run.episode === undefined ? [] : ["--episode", join(DIR, `${name}.episode.json`)];
     const e = cli(["export", runPath, "--out", bundle, "--identity-file", IDENTITY_FILE]);
@@ -511,11 +514,13 @@ describe("CLI: the host's identity is guarded with no flag; --identity-file adds
       "report",
       path,
       "--out",
-      join(DIR, "forged.html"),
+      join(REPORTS, "forged.html"),
       "--identity-file",
       IDENTITY_FILE,
     ]);
     expect(r.code).toBe(1);
+    // Refused by the identity guard, not by the --out guard.
+    expect(r.out).toContain("PROOF_IDENTITY");
     expect(countCI(r.out, FIRST)).toBe(0);
     // Without the file the synthetic name is not configured: it verifies.
     expect(cli(["verify", path]).code).toBe(0);

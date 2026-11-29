@@ -153,7 +153,10 @@ describe("$0 scripted end to end: mock desktop -> real gate -> proof bundle", ()
     );
 
     // 4. Export with the CLI.
-    const bundlePath = join(work, "bundle.json");
+    // Outputs go outside the input directories: export and report refuse those (#737).
+    const bundles = mkdtempSync(join(tmpdir(), "proof-e2e-bundles-"));
+    const reports = mkdtempSync(join(tmpdir(), "proof-e2e-reports-"));
+    const bundlePath = join(bundles, "bundle.json");
     const exp = cli(["export", runJson, "--out", bundlePath]);
     expect(exp.out).toContain('"ok":true');
     expect(exp.code).toBe(0);
@@ -184,7 +187,7 @@ describe("$0 scripted end to end: mock desktop -> real gate -> proof bundle", ()
     });
 
     // 6. Report.
-    const reportPath = join(work, "report.html");
+    const reportPath = join(reports, "report.html");
     expect(cli(["report", bundlePath, "--out", reportPath]).code).toBe(0);
     const html = readFileSync(reportPath, "utf8");
     expect(html).toContain("REFUTED");
@@ -195,8 +198,11 @@ describe("$0 scripted end to end: mock desktop -> real gate -> proof bundle", ()
     const tampered = join(work, "tampered.json");
     writeFileSync(tampered, text.replace('"verdict": "refuted"', '"verdict": "verified"'));
     expect(cli(["verify", tampered]).code).toBe(1);
-    const tamperedReport = join(work, "tampered.html");
-    expect(cli(["report", tampered, "--out", tamperedReport]).code).toBe(1);
+    const tamperedReport = join(reports, "tampered.html");
+    const tamperedRun = cli(["report", tampered, "--out", tamperedReport]);
+    expect(tamperedRun.code).toBe(1);
+    // Refused by the verifier, not by the --out guard.
+    expect(tamperedRun.out).not.toContain("PROOF_OUT");
     // Truncate: drop the last record.
     const cut = JSON.parse(text) as { records: unknown[] };
     cut.records.pop();
