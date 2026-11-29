@@ -57,6 +57,7 @@ import {
 } from "../../schemas/dataset-export.ts";
 import { validateSchema } from "../../schemas/validate.ts";
 import type { HashLedger } from "../export-guard/provenance.ts";
+import { type SealKey, sealArtifact, sealHolds } from "../export-guard/seal.ts";
 import {
   closeEpisode,
   closeRecordFields,
@@ -708,14 +709,74 @@ function depthOf(value: unknown, limit: number): number {
  * scan finds (this machine's identity and the identity file always included, joined forms too).
  */
 /**
- * The hash ledger of a container this harness wrote (#579 O3), for re-exporting its episodes:
- * the container must validate first (`validateContainer`, same hygiene), then every
- * `h-<60 hex>` of its episodes and records is recorded, bound to its episode id and path. A
- * container that does not validate throws (codes only). The container is TRUSTED as harness
- * output: one written before #579 may hold an agent's verbatim `h-<60 hex>`; re-export it from
- * its source episodes instead.
+ * The seal domain of a track U container (#599 follow-up 2; `src/export-guard/seal.ts`): a seal
+ * made for another surface (a proof bundle, an episode dataset) never holds here.
  */
-export function containerHashLedger(dir: string, hygiene?: HygieneOptions): HashLedger {
+export const CONTAINER_SEAL_DOMAIN = "myco.dataset-container.seal/1";
+
+/** A refusal of the container seal: a code only, never a value, a path or key material. */
+export class ContainerSealError extends Error {
+  constructor(
+    readonly code: "CONTAINER_SEAL" | "CONTAINER_SEAL_INVALID",
+    message: string,
+  ) {
+    super(`${code}: ${message}`);
+    this.name = "ContainerSealError";
+  }
+}
+
+/**
+ * The harness's keyed provenance seal over a container it just wrote (#599 follow-up 2):
+ * `HMAC-SHA256(key, domain \0 sha256(manifest.json bytes))`. The manifest holds the hash of
+ * `records.jsonl` and `schema.json`, each record line's digest, and each record the digest of
+ * its episode file, and `validateContainer` refuses any mismatch or any extra entry, so sealing
+ * the manifest bytes binds the whole container. The container must validate first
+ * (`CONTAINER_SEAL_INVALID`, same hygiene). Store the seal apart from the container;
+ * `containerHashLedger` requires it. The key is loaded at the point of use (`loadSealKey(path)`).
+ */
+export function sealContainer(dir: string, key: SealKey, hygiene?: HygieneOptions): string {
+  if (validateContainer(dir, hygiene).length > 0)
+    throw new ContainerSealError(
+      "CONTAINER_SEAL_INVALID",
+      "seal refused: the container is invalid",
+    );
+  return sealArtifact(key, CONTAINER_SEAL_DOMAIN, readFileSync(join(dir, "manifest.json")));
+}
+
+/** The harness key and the seal it wrote for the container (`sealContainer`). */
+export interface ContainerSeal {
+  readonly key: SealKey;
+  readonly seal: string;
+}
+
+/**
+ * The hash ledger of a container this harness wrote (#579 O3), for re-exporting its episodes.
+ *
+ * THE IMPORTER TRUST BOUNDARY (#599 follow-up 2): the container's seal must hold under the
+ * harness key FIRST (`CONTAINER_SEAL`), before the container is validated or any value in it is
+ * read: a hand-edited container, even one whose hashes were recomputed so that it validates, is
+ * refused. Then the container must validate (`validateContainer`, same hygiene), and every
+ * `h-<60 hex>` of its episodes and records is recorded, bound to its episode id and path.
+ * Refusals are codes only. A sealed
+ * container is TRUSTED as harness output. A container written before #579 was never sealed, so
+ * it is refused here; re-export it from its source episodes.
+ */
+export function containerHashLedger(
+  dir: string,
+  seal: ContainerSeal,
+  hygiene?: HygieneOptions,
+): HashLedger {
+  let sealedBytes: Buffer | null = null;
+  try {
+    sealedBytes = readFileSync(join(dir, "manifest.json"));
+  } catch {
+    sealedBytes = null;
+  }
+  if (
+    sealedBytes === null ||
+    !sealHolds(seal.key, CONTAINER_SEAL_DOMAIN, sealedBytes, String(seal.seal))
+  )
+    throw new ContainerSealError("CONTAINER_SEAL", "hash ledger refused: the seal does not hold");
   const problems = validateContainer(dir, hygiene);
   if (problems.length > 0)
     throw new Error(`hash ledger refused: the container is invalid (${problems[0]})`);

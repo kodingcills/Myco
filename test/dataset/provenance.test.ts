@@ -10,6 +10,7 @@
  *
  * Every planted value is a fake word built at run time; no real identity value is printed.
  */
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,16 +25,26 @@ import {
   joinedIdentity,
   RECORD_SCOPE,
 } from "../../src/dataset/closed.ts";
-import type { Episode } from "../../src/dataset/episode.ts";
+import { canonicalJson, type Episode, episodeIdOf } from "../../src/dataset/episode.ts";
 import {
+  CONTAINER_SEAL_DOMAIN,
+  ContainerSealError,
   containerHashLedger,
   type ExportCandidate,
   exportDataset,
+  sealContainer,
+  sha256Hex,
   validateContainer,
 } from "../../src/dataset/export.ts";
 import { identityStrings } from "../../src/dataset/hygiene.ts";
+import { DATASET_SEAL_DOMAIN } from "../../src/episode/export.ts";
 import { episodeScope, HashLedger } from "../../src/export-guard/provenance.ts";
+import { SealKey, sealArtifact } from "../../src/export-guard/seal.ts";
+import { PROOF_SEAL_DOMAIN } from "../../src/proof/bundle.ts";
 import { attempt, candidate } from "./identity-fixture.ts";
+
+/** The harness key of these tests: random bytes made at run time (no key literal is committed). */
+const KEY = new SealKey(randomBytes(32));
 
 const made: string[] = [];
 const tmp = (p: string) => {
@@ -54,6 +65,8 @@ const AGENT_HEX = `h-${SMUGGLED.padEnd(60, "0").slice(0, 60)}`;
 const CAFE = `h-${"cafe".repeat(15)}`;
 const NO_HOST = { hostIdentity: false, identity: { user: "zz", host: "zz" } } as const;
 const NOW = () => new Date("2026-11-27T00:00:00.000Z");
+/** The seal the harness writes for a container it wrote (`sealContainer`). */
+const sealed = (dir: string) => ({ key: KEY, seal: sealContainer(dir, KEY, NO_HOST) });
 
 /** A candidate carrying `v` in every hashed field of its episode and record. */
 function everywhere(v: string, ids = { taskId: v, runId: v }): ExportCandidate {
@@ -178,8 +191,148 @@ describe("O3: a harness-produced h-<60 hex> is kept, only where the harness prod
       hygiene: NO_HOST,
       now: NOW,
     });
+    // Sealed while it validated; the stray entry after it leaves the manifest (and the seal)
+    // intact, so it is the validator that refuses.
+    const seal = sealed(out);
     writeFileSync(join(out, "stray.txt"), "x");
-    expect(() => containerHashLedger(out, NO_HOST)).toThrow(/hash ledger refused/);
+    expect(() => containerHashLedger(out, seal, NO_HOST)).toThrow(
+      /hash ledger refused: the container is invalid/,
+    );
+  });
+
+  it("#602 N-b: hashLedgerOf never records a CLOSED path, even holding an exact h-<60 hex>", () => {
+    const c = everywhere(AGENT_HEX);
+    const rec = { ...recordOf(c), capture: { path: AGENT_HEX } };
+    const plain = hashLedgerOf([c.episode], [rec]);
+    const planted = {
+      ...c.episode,
+      task: { ...c.episode.task, family: AGENT_HEX },
+    } as unknown as Episode;
+    const ledger = hashLedgerOf([planted], [rec]);
+    expect(ledger.holds(episodeScope(c.episode.episodeId, "$.task.family"), AGENT_HEX)).toBe(false);
+    expect(ledger.size).toBe(plain.size);
+    // The open paths of the same episode are still recorded (the walk did reach it).
+    expect(ledger.holds(episodeScope(c.episode.episodeId, "$.task.instruction"), AGENT_HEX)).toBe(
+      true,
+    );
+  });
+});
+
+describe("#599 follow-up 2: the container importer trust boundary (keyed seal)", () => {
+  /**
+   * A container the harness wrote, forged as one who controls every byte would: an agent hex
+   * planted in the episode's hashed fields, the content-addressed episode id, its file name, the
+   * record and every manifest hash recomputed.
+   */
+  function handEdited(dir: string): void {
+    const recordsPath = join(dir, "records.jsonl");
+    const oldLine = readFileSync(recordsPath, "utf8").trim();
+    const record = JSON.parse(oldLine);
+    const oldId: string = record.episode.id;
+    const oldFile = join(dir, record.episode.file);
+    const planted = JSON.parse(
+      readFileSync(oldFile, "utf8").split(hashed(CAFE)).join(AGENT_HEX),
+    ) as Episode;
+    const newId = episodeIdOf(planted);
+    const epText = `${canonicalJson({ ...planted, episodeId: newId })}\n`;
+    rmSync(oldFile);
+    writeFileSync(join(dir, String(record.episode.file).split(oldId).join(newId)), epText);
+    const line = oldLine
+      .split(oldId)
+      .join(newId)
+      .split(record.episode.sha256)
+      .join(sha256Hex(epText));
+    writeFileSync(recordsPath, `${line}\n`);
+    const manifestPath = join(dir, "manifest.json");
+    const m = JSON.parse(readFileSync(manifestPath, "utf8").split(oldId).join(newId));
+    m.records[0].sha256 = sha256Hex(line);
+    m.files["records.jsonl"] = sha256Hex(`${line}\n`);
+    writeFileSync(manifestPath, `${JSON.stringify(m, null, 2)}\n`);
+  }
+
+  /** The code `containerHashLedger` refuses with, or null when it builds a ledger. */
+  function refusal(dir: string, seal: { key: SealKey; seal: string }): string | null {
+    try {
+      containerHashLedger(dir, seal, NO_HOST);
+      return null;
+    } catch (e) {
+      const msg = String((e as Error).message);
+      expect(msg.includes(SMUGGLED.slice(0, 20))).toBe(false);
+      if (seal.seal.length > 0) expect(msg.includes(seal.seal)).toBe(false);
+      return e instanceof ContainerSealError ? e.code : "OTHER";
+    }
+  }
+
+  const harnessContainer = (name: string) => {
+    const out = join(tmp(name), "ds");
+    exportDataset([everywhere(CAFE, { taskId: "task-1", runId: "run-1" })], {
+      outDir: out,
+      hygiene: NO_HOST,
+      now: NOW,
+    });
+    return out;
+  };
+
+  it("a HAND-EDITED container that still validates is refused: its seal does not hold", () => {
+    const out = harnessContainer("he");
+    const seal = sealed(out);
+    expect(refusal(out, seal)).toBeNull();
+    handEdited(out);
+    // The forgery validates: no validator can tell who wrote the agent's hex.
+    expect(validateContainer(out, NO_HOST)).toEqual([]);
+    expect(readFileSync(join(out, "records.jsonl"), "utf8").length).toBeGreaterThan(0);
+    expect(refusal(out, seal)).toBe("CONTAINER_SEAL");
+    // Sealed by the harness key it would build a ledger keeping the agent's hex: the seal is
+    // the only thing that refuses it.
+    const forgedId = JSON.parse(readFileSync(join(out, "records.jsonl"), "utf8").trim()).episode.id;
+    expect(
+      containerHashLedger(out, sealed(out), NO_HOST).holds(
+        episodeScope(forgedId, "$.task.instruction"),
+        AGENT_HEX,
+      ),
+    ).toBe(true);
+  });
+
+  it("refused: another key, another surface's domain, malformed, empty, upper-case, one bit flipped", () => {
+    const out = harnessContainer("mx");
+    const good = sealContainer(out, KEY, NO_HOST);
+    const manifest = readFileSync(join(out, "manifest.json"));
+    const otherKey = new SealKey(randomBytes(32));
+    expect(refusal(out, { key: KEY, seal: good })).toBeNull();
+    expect(refusal(out, { key: otherKey, seal: good })).toBe("CONTAINER_SEAL");
+    for (const domain of [PROOF_SEAL_DOMAIN, DATASET_SEAL_DOMAIN])
+      expect(refusal(out, { key: KEY, seal: sealArtifact(KEY, domain, manifest) })).toBe(
+        "CONTAINER_SEAL",
+      );
+    const flipped = `${good.slice(0, 63)}${good.endsWith("0") ? "1" : "0"}`;
+    for (const bad of ["", "zz", good.toUpperCase(), good.slice(0, 63), `${good}0`, flipped])
+      expect(refusal(out, { key: KEY, seal: bad }), bad.slice(0, 8)).toBe("CONTAINER_SEAL");
+    expect(CONTAINER_SEAL_DOMAIN).not.toBe(PROOF_SEAL_DOMAIN);
+    expect(CONTAINER_SEAL_DOMAIN).not.toBe(DATASET_SEAL_DOMAIN);
+  });
+
+  it("the seal is checked FIRST: an invalid container with a wrong seal is refused by its seal", () => {
+    const out = harnessContainer("or");
+    writeFileSync(join(out, "stray.txt"), "x");
+    expect(validateContainer(out, NO_HOST).length).toBeGreaterThan(0);
+    expect(refusal(out, { key: new SealKey(randomBytes(32)), seal: "0".repeat(64) })).toBe(
+      "CONTAINER_SEAL",
+    );
+    // A container with no manifest at all is refused by its seal too.
+    rmSync(join(out, "manifest.json"));
+    expect(refusal(out, { key: KEY, seal: "0".repeat(64) })).toBe("CONTAINER_SEAL");
+  });
+
+  it("sealContainer refuses a container that does not validate (CONTAINER_SEAL_INVALID)", () => {
+    const out = harnessContainer("si");
+    writeFileSync(join(out, "stray.txt"), "x");
+    let code: string | null = null;
+    try {
+      sealContainer(out, KEY, NO_HOST);
+    } catch (e) {
+      code = (e as ContainerSealError).code;
+    }
+    expect(code).toBe("CONTAINER_SEAL_INVALID");
   });
 });
 
@@ -211,7 +364,7 @@ describe("O3: export -> import -> export is byte-identical", () => {
     expect(validateContainer(first, NO_HOST)).toEqual([]);
 
     // Import: the container's ledger, and its episodes and records back as candidates.
-    const ledger = containerHashLedger(first, NO_HOST);
+    const ledger = containerHashLedger(first, sealed(first), NO_HOST);
     expect(ledger.size).toBeGreaterThan(0);
     const record = JSON.parse(readFileSync(join(first, "records.jsonl"), "utf8").trim());
     const ep = JSON.parse(readFileSync(join(first, record.episode.file), "utf8")) as Episode;

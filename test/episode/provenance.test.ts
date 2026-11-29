@@ -11,14 +11,19 @@
  *
  * Every planted value is a fake word built at run time; no real identity value is printed.
  */
-import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { cpSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { CONTAINER_SEAL_DOMAIN } from "../../src/dataset/export.ts";
 import { closeEpisode, hashed, hashedLeaves, joinedIdentity } from "../../src/episode/closed.ts";
 import {
+  DATASET_SEAL_DOMAIN,
+  DatasetSealError,
   exportDataset,
   importDataset,
   NO_FILTER,
+  sealDataset,
   validateDataset,
 } from "../../src/episode/export.ts";
 import { fold, heldIdentity, identityEntries } from "../../src/episode/identity.ts";
@@ -32,7 +37,9 @@ import {
 import type { Episode } from "../../src/episode/types.ts";
 import { canonicalJson } from "../../src/episode/validate.ts";
 import { episodeScope, HashLedger } from "../../src/export-guard/provenance.ts";
-import { draft, HOST, ledgerOf, scratch } from "./helpers.ts";
+import { SealKey, sealArtifact } from "../../src/export-guard/seal.ts";
+import { PROOF_SEAL_DOMAIN } from "../../src/proof/bundle.ts";
+import { draft, HOST, ledgerOf, SEAL_KEY, scratch, sealOf } from "./helpers.ts";
 
 const made: string[] = [];
 const dir = (p: string) => {
@@ -244,7 +251,9 @@ describe("O3: export -> import -> export is byte-identical", () => {
     const first = join(dir("rt-1"), "ds");
     exportDataset({ stores: [a], out: first, simulated: true, host: HOST, identity });
     const b = join(dir("rt-b"), "s");
-    expect(importDataset(first, b, HOST).every((r) => r.status === "written")).toBe(true);
+    expect(importDataset(first, b, sealOf(first), HOST).every((r) => r.status === "written")).toBe(
+      true,
+    );
     expect(readdirSync(b)).toContain(HASH_LEDGER_FILE);
     const second = join(dir("rt-2"), "ds");
     exportDataset({ stores: [b], out: second, simulated: true, host: HOST, identity });
@@ -258,7 +267,7 @@ describe("O3: export -> import -> export is byte-identical", () => {
     expect(bytes(second)).toBe(bytes(first));
     // A third round (import the re-export, export again) is still identical.
     const c = join(dir("rt-c"), "s");
-    importDataset(second, c, HOST);
+    importDataset(second, c, sealOf(second), HOST);
     const third = join(dir("rt-3"), "ds");
     exportDataset({ stores: [c], out: third, simulated: true, host: HOST, identity });
     expect(bytes(third)).toBe(bytes(first));
@@ -276,7 +285,7 @@ describe("O3: export -> import -> export is byte-identical", () => {
     const first = join(dir("nl-1"), "ds");
     exportDataset({ stores: [a], out: first, simulated: true, host: HOST });
     const b = join(dir("nl-b"), "s");
-    importDataset(first, b, HOST);
+    importDataset(first, b, sealOf(first), HOST);
     rmSync(join(b, HASH_LEDGER_FILE));
     const second = join(dir("nl-2"), "ds");
     exportDataset({ stores: [b], out: second, simulated: true, host: HOST });
@@ -393,5 +402,121 @@ describe("O2: accent folding (NFD, combining marks removed) on both sides", () =
         identity: { identityFile: file },
       }),
     ).toThrow(/identity string \(identity at \$\.filter\.taskSetVersion\)/);
+  });
+});
+
+describe("#599 follow-up 2: the dataset importer trust boundary (keyed seal)", () => {
+  const TEXT = "$.actions.items[0].text";
+
+  /** A store holding one episode whose action text is the agent's hex (raw, as recorded). */
+  function agentStore(name: string): { root: string; id: string } {
+    const root = join(dir(name), "s");
+    const store = EpisodeStore.open(root, { simulated: true, host: HOST });
+    const rec = new EpisodeRecorder({ host: HOST });
+    rec.action({ kind: "type", text: AGENT_HEX });
+    const snap = rec.snapshot();
+    store.record(draft({ actions: snap.actions, observations: snap.observations }), snap.blobs);
+    return { root, id: (readStoreDir(root).episodes[0] as Episode).episodeId };
+  }
+
+  /** The genuine dataset of `agentStore` (the agent's hex re-hashed) and its harness seal. */
+  function genuine(name: string): { out: string; seal: { key: SealKey; seal: string } } {
+    const out = join(dir(`${name}-out`), "ds");
+    exportDataset({ stores: [agentStore(name).root], out, simulated: true, host: HOST });
+    return { out, seal: sealOf(out) };
+  }
+
+  /**
+   * Replace a dataset's bytes with a forgery that VALIDATES and carries the agent's hex verbatim:
+   * the export of a store whose ledger was hand-planted to keep it (a forger who controls every
+   * byte of the dataset can write exactly this; validateDataset cannot tell).
+   */
+  function forge(out: string, name: string): void {
+    const { root, id } = agentStore(name);
+    EpisodeStore.open(root, { simulated: true, host: HOST }).recordHashed(id, [
+      { path: TEXT, value: AGENT_HEX },
+    ]);
+    const forged = join(dir(`${name}-forged`), "ds");
+    exportDataset({ stores: [root], out: forged, simulated: true, host: HOST });
+    rmSync(out, { recursive: true });
+    cpSync(forged, out, { recursive: true });
+  }
+
+  /** The code `importDataset` refuses with ("OTHER" for a non-seal refusal), or null. */
+  function refusal(out: string, into: string, seal: { key: SealKey; seal: string }): string | null {
+    try {
+      importDataset(out, into, seal, HOST);
+      return null;
+    } catch (e) {
+      const msg = String((e as Error).message);
+      expect(msg.includes(SMUGGLED.slice(0, 20))).toBe(false);
+      if (seal.seal.length > 0) expect(msg.includes(seal.seal)).toBe(false);
+      return e instanceof DatasetSealError ? e.code : "OTHER";
+    }
+  }
+
+  it("a HAND-EDITED dataset that still validates is refused by its seal, and nothing is written", () => {
+    const { out, seal } = genuine("he");
+    forge(out, "he-f");
+    // The forgery validates and carries the agent's hex verbatim.
+    expect(validateDataset(out, HOST)).toEqual([]);
+    const text = readdirSync(join(out, "episodes"))
+      .map((f) => readFileSync(join(out, "episodes", f), "utf8"))
+      .join("");
+    expect(text.includes(AGENT_HEX)).toBe(true);
+    const into = join(dir("he-into"), "s");
+    expect(refusal(out, into, seal)).toBe("DATASET_SEAL");
+    expect(existsSync(into)).toBe(false);
+    // Under a seal the harness key made for these bytes, the import would record the agent's
+    // hex in the store's ledger: the seal is the only thing that refuses the forgery.
+    const trusted = join(dir("he-trusted"), "s");
+    expect(refusal(out, trusted, sealOf(out))).toBeNull();
+    const ep = readStoreDir(trusted).episodes[0] as Episode;
+    expect(readHashLedger(trusted).holds(episodeScope(ep.episodeId, TEXT), AGENT_HEX)).toBe(true);
+  });
+
+  it("refused: another key, another surface's domain, malformed, empty, upper-case, one bit flipped", () => {
+    const { out, seal } = genuine("mx");
+    const into = () => join(dir("mx-into"), "s");
+    const manifest = readFileSync(join(out, "manifest.json"));
+    const otherKey = new SealKey(randomBytes(32));
+    expect(refusal(out, into(), { key: otherKey, seal: seal.seal })).toBe("DATASET_SEAL");
+    for (const domain of [PROOF_SEAL_DOMAIN, CONTAINER_SEAL_DOMAIN])
+      expect(
+        refusal(out, into(), { key: SEAL_KEY, seal: sealArtifact(SEAL_KEY, domain, manifest) }),
+      ).toBe("DATASET_SEAL");
+    const good = seal.seal;
+    const flipped = `${good.slice(0, 63)}${good.endsWith("0") ? "1" : "0"}`;
+    for (const bad of ["", "zz", good.toUpperCase(), good.slice(0, 63), `${good}0`, flipped])
+      expect(refusal(out, into(), { key: SEAL_KEY, seal: bad }), bad.slice(0, 8)).toBe(
+        "DATASET_SEAL",
+      );
+    expect(refusal(out, into(), seal)).toBeNull();
+    expect(DATASET_SEAL_DOMAIN).not.toBe(PROOF_SEAL_DOMAIN);
+    expect(DATASET_SEAL_DOMAIN).not.toBe(CONTAINER_SEAL_DOMAIN);
+  });
+
+  it("the seal is checked FIRST: an invalid dataset with a wrong seal is refused by its seal", () => {
+    const { out, seal } = genuine("or");
+    writeFileSync(join(out, "stray.txt"), "x");
+    expect(validateDataset(out, HOST).length).toBeGreaterThan(0);
+    const wrong = { key: new SealKey(randomBytes(32)), seal: "0".repeat(64) };
+    expect(refusal(out, join(dir("or-a"), "s"), wrong)).toBe("DATASET_SEAL");
+    // With the right seal (the manifest is unchanged) it is the validator that refuses.
+    expect(refusal(out, join(dir("or-b"), "s"), seal)).toBe("OTHER");
+    rmSync(join(out, "manifest.json"));
+    expect(refusal(out, join(dir("or-c"), "s"), seal)).toBe("DATASET_SEAL");
+  });
+
+  it("sealDataset refuses a dataset that does not validate (DATASET_SEAL_INVALID)", () => {
+    const { out } = genuine("si");
+    writeFileSync(join(out, "stray.txt"), "x");
+    let code: string | null = null;
+    try {
+      sealDataset(out, SEAL_KEY, HOST);
+    } catch (e) {
+      code = (e as DatasetSealError).code;
+    }
+    expect(code).toBe("DATASET_SEAL_INVALID");
   });
 });

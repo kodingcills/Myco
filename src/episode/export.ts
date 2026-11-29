@@ -28,6 +28,7 @@ import {
   episodeDatasetManifestSchema,
 } from "../../schemas/episode.ts";
 import { validateSchema } from "../../schemas/validate.ts";
+import { type SealKey, sealArtifact, sealHolds } from "../export-guard/seal.ts";
 import { currentHost, type HostFacts } from "./clean.ts";
 import {
   ARM_GRAMMAR,
@@ -366,20 +367,78 @@ export function validateDataset(
 }
 
 /**
+ * The seal domain of an episode dataset (#599 follow-up 2; `src/export-guard/seal.ts`): a seal
+ * made for another surface (a proof bundle, a track U container) never holds here.
+ */
+export const DATASET_SEAL_DOMAIN = "myco.episode-dataset.seal/1";
+
+/** A refusal of the dataset seal: a code only, never a value, a path or key material. */
+export class DatasetSealError extends Error {
+  constructor(
+    readonly code: "DATASET_SEAL" | "DATASET_SEAL_INVALID",
+    message: string,
+  ) {
+    super(`${code}: ${message}`);
+    this.name = "DatasetSealError";
+  }
+}
+
+/**
+ * The harness's keyed provenance seal over a dataset it just wrote (#599 follow-up 2):
+ * `HMAC-SHA256(key, domain \0 sha256(manifest.json bytes))`. The manifest lists every file's
+ * sha256 and `validateDataset` refuses a file that does not match or is not listed, so sealing
+ * the manifest bytes binds the whole dataset. The dataset must validate first
+ * (`DATASET_SEAL_INVALID`), so the harness never seals a dataset it would refuse. Store the seal
+ * apart from the dataset; `importDataset` requires it. The key is loaded at the point of use
+ * (`loadSealKey(path)`).
+ */
+export function sealDataset(dir: string, key: SealKey, host: HostFacts = currentHost()): string {
+  if (validateDataset(dir, host).length > 0)
+    throw new DatasetSealError("DATASET_SEAL_INVALID", "seal refused: the dataset is invalid");
+  return sealArtifact(key, DATASET_SEAL_DOMAIN, readFileSync(join(dir, "manifest.json")));
+}
+
+/** The harness key and the seal it wrote for the dataset (`sealDataset`). */
+export interface DatasetSeal {
+  readonly key: SealKey;
+  readonly seal: string;
+}
+
+/**
  * Validate a dataset, then copy its episodes into a store of the same kind. A dataset is
  * digest-only, so an episode that references a blob cannot be restored: the store refuses it
  * (`BLOB_MISSING`) and the result says so; blob-free episodes round-trip.
  *
- * Each stored episode's hashed values are recorded in the store's hash ledger (#579 O3), bound to
- * its id and path, so a re-export keeps exactly them (byte-identical). The dataset is TRUSTED as
- * harness output here: a dataset written before #579 may hold an agent's verbatim `h-<60 hex>`,
- * so it must be re-exported from its source store, not re-imported.
+ * THE IMPORTER TRUST BOUNDARY (#599 follow-up 2): the dataset's seal must hold under the harness
+ * key FIRST (`DATASET_SEAL`), before the dataset is validated or any value in it is read: a
+ * hand-edited dataset, even one whose manifest hashes were recomputed so that it validates, is
+ * refused, and nothing is written. Each stored episode's hashed values are then recorded in the
+ * store's hash ledger (#579 O3), bound to its id and path, so a re-export keeps exactly them
+ * (byte-identical). A sealed dataset is TRUSTED as harness output. A dataset written before #579
+ * was never sealed, so it is refused here; re-export it from its source store.
  */
-export function importDataset(dir: string, storeRoot: string, host: HostFacts = currentHost()) {
+export function importDataset(
+  dir: string,
+  storeRoot: string,
+  seal: DatasetSeal,
+  host: HostFacts = currentHost(),
+) {
+  let sealedBytes: Buffer | null = null;
+  try {
+    sealedBytes = readFileSync(join(dir, "manifest.json"));
+  } catch {
+    sealedBytes = null;
+  }
+  if (
+    sealedBytes === null ||
+    !sealHolds(seal.key, DATASET_SEAL_DOMAIN, sealedBytes, String(seal.seal))
+  )
+    throw new DatasetSealError("DATASET_SEAL", "import refused: the seal does not hold");
   const problems = validateDataset(dir, host);
   if (problems.length > 0)
     throw new Error(`import refused: ${problems.length} problem(s): ${problems[0]}`);
-  const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8")) as DatasetManifest;
+  // The manifest the seal holds for (not re-read after the check).
+  const manifest = JSON.parse(sealedBytes.toString("utf8")) as DatasetManifest;
   const store = EpisodeStore.open(storeRoot, { simulated: manifest.simulated, host });
   return manifest.files
     .filter((f) => f.path.startsWith("episodes/"))
