@@ -1000,9 +1000,12 @@ def load_workflow(path):
         return yaml.load(fh, Loader=UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
 
 
-# GitHub's default `run` shell on Linux and macOS runners, and its two named shells.
-GH_DEFAULT_SHELL = "bash --noprofile --norc -eo pipefail {0}"
-GH_NAMED_SHELLS = {"bash": GH_DEFAULT_SHELL, "sh": "sh -e {0}"}
+# The shell GitHub runs a `run` step under on Linux and macOS runners when neither the step,
+# the job nor the workflow declares one: `bash -e {0}`, with NO pipefail (the job logs print
+# `shell: /bin/bash -e {0}`), so `cmd | tee log` exits with tee's status, not cmd's
+# (verifier round 2 B1). Only a declared `shell: bash` gets `-o pipefail`.
+GH_DEFAULT_SHELL = "bash -e {0}"
+GH_NAMED_SHELLS = {"bash": "bash --noprofile --norc -eo pipefail {0}", "sh": "sh -e {0}"}
 
 
 def shell_argv(shell, script):
@@ -1123,13 +1126,17 @@ class Workflow(unittest.TestCase):
 
     def test_steps_run_under_their_declared_shell(self):
         # The executed-step tests here run each step the way GitHub would (D1, mutant V3):
-        # under `bash -eo pipefail` by default, under the step's own `shell` when it has one.
+        # under `bash -e {0}` when no shell is declared, under the declared one otherwise.
         failing_then_ok = {"run": "false\ntrue\n"}
         with self.assertRaises(subprocess.CalledProcessError):
             run_step(failing_then_ok, {})
         run_step(failing_then_ok | {"shell": "bash {0}"}, {})  # no -e: GitHub would go green
+        # Round 2 B1: GitHub's default has no pipefail, so a pipe hides a failure, exactly as
+        # it does on the runner. Only an explicit `shell: bash` adds pipefail.
+        run_step({"run": "false | true\n"}, {})
         with self.assertRaises(subprocess.CalledProcessError):
-            run_step({"run": "false | true\n"}, {})  # pipefail, as GitHub's default
+            run_step({"run": "false | true\n", "shell": "bash"}, {})
+        self.assertEqual(shell_argv(GH_DEFAULT_SHELL, "s.sh"), ["bash", "-e", "s.sh"])
         with self.assertRaises(ValueError):
             run_step({"run": "true", "shell": "pwsh"}, {})
 
