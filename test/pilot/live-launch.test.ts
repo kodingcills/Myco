@@ -26,6 +26,7 @@ import {
   ACTION_BUDGET,
   ACTUATOR_CODES,
   ACTUATOR_SERVER_NAME,
+  ACTUATOR_STATE_FILE,
   createActuator,
   stateFileRecorder,
 } from "../../src/pilot/hcu-actuator.ts";
@@ -2712,6 +2713,62 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
       expect(text).not.toContain("secret-path");
     // Round 1 V6: the agent's token usage stays on the fault (cost accounting), on every path.
     expect(ledgerEnds(out)[0]?.cost?.tokens).toMatchObject({ inputTokens: 10, outputTokens: 5 });
+  });
+
+  /** Attempt `key`'s actuator state record (#769), as the real recorder wrote it. */
+  const stateOf = (out: string, key: string) =>
+    JSON.parse(readFileSync(join(out, "trials", key, ACTUATOR_STATE_FILE), "utf8"));
+  /** Each reply's outcome or refusal code (codes only), and whether it ended the trial. */
+  const codesOf = (replies: readonly string[]) =>
+    replies.map((l) => {
+      const sc = JSON.parse(l).result.structuredContent;
+      return sc === undefined
+        ? "image"
+        : `${sc.outcome ?? sc.code}${sc.trialEnded ? "+ended" : ""}`;
+    });
+
+  it("#833 D4: a loss THEN a policy end (invalid call), then DONE: the trial end never masks the loss, a fault", async () => {
+    const { claude, out } = await lossOnce(
+      {
+        // The first screenshot fails: HCU lost (screenshot). Then an invalid call ends the trial.
+        connect: hcu({ shots: [false] }),
+        calls: [["screenshot"], ["click", { x: -1, y: 0 }], ["click", { x: 1, y: 1 }]],
+        claim: "DONE",
+      },
+      "screenshot",
+    );
+    expect(codesOf(claude.replies.slice(0, 3))).toEqual([
+      ACTUATOR_CODES.unavailable,
+      `${ACTUATOR_CODES.invalid}+ended`,
+      ACTUATOR_CODES.ended,
+    ]);
+    // The policy end is in the state record, the loss in the session record: both stand.
+    expect(stateOf(out, k1)).toMatchObject({ ended: true, endCode: "invalid-action", spent: 0 });
+    expect(readActuatorRecord(join(out, "trials", k1))).toEqual({
+      state: "lost",
+      cause: "screenshot",
+    });
+  });
+
+  it("#833 D4: a policy end and a loss on the SAME call (a routing-refused action whose own-session screenshot fails), then DONE: a fault", async () => {
+    const { claude, out } = await lossOnce(
+      {
+        connect: hcu({ outcomes: ["routing-refused"], shots: [true, false] }),
+        calls: [["screenshot"], ["click", { x: 1, y: 1 }], ["screenshot"]],
+        claim: "DONE",
+      },
+      "screenshot",
+    );
+    expect(codesOf(claude.replies.slice(0, 3))).toEqual([
+      "image",
+      "routing-refused+ended",
+      ACTUATOR_CODES.ended,
+    ]);
+    expect(stateOf(out, k1)).toMatchObject({ ended: true, endCode: "routing-refused", spent: 1 });
+    expect(readActuatorRecord(join(out, "trials", k1))).toEqual({
+      state: "lost",
+      cause: "screenshot",
+    });
   });
 
   it("B1: a post-agent check that hangs is bounded and is the same fault", async () => {
