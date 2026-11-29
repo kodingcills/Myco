@@ -159,7 +159,7 @@ describe("#587 item 3: no read between lstat and open can block or read another 
       Object.assign(fs, {
         openSync: ((p: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
           if (under(p)) opens.set(String(p), [...(opens.get(String(p)) ?? []), Number(flags)]);
-          return realOpen(p, flags, mode);
+          return (realOpen as (a: unknown, b?: unknown, c?: unknown) => number)(p, flags, mode);
         }) as typeof fs.openSync,
         readFileSync: ((p: fs.PathOrFileDescriptor, o?: unknown) => {
           if (under(p)) plainReads++;
