@@ -13,16 +13,23 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
 import { ProofExportError } from "../../src/proof/bundle.ts";
 import { type CliIo, main } from "../../src/proof/cli.ts";
-import { assertOutOutside, replaceFile, writeOutside } from "../../src/proof/safe-out.ts";
+import {
+  assertOutOutside,
+  fileRoots,
+  replaceFile,
+  writeOutside,
+} from "../../src/proof/safe-out.ts";
 import { sampleEpisode, sampleRun } from "./fixture.ts";
 
 const cli = (argv: string[]) => {
@@ -300,7 +307,184 @@ describe("proof report --out: temp file and rename, never through a hard link (#
   });
 });
 
+/**
+ * Round 2, B1: an input FILE that is a symlink contributes its real directory as an input
+ * directory, so an `--out` at the real file, or beside it, is refused. Each row is one of the
+ * verifier's six reproductions (all exited 0 and replaced the real input before the fix).
+ */
+describe("symlinked input files: the real path is an input too (#737 item 3, B1)", () => {
+  /** `root/real/RUN.json` (evidence in `root/evidence/`), named through `root/linkrun/RUN.json`. */
+  const linkedRun = () => {
+    const l = layout();
+    const realDir = join(l.root, "real");
+    mkdirSync(realDir);
+    const realRun = join(realDir, "RUN.json");
+    // The frame is referenced relative to the directory RUN.json is named through.
+    writeFileSync(realRun, readFileSync(l.runJson));
+    const linkDir = join(l.root, "linkrun");
+    mkdirSync(linkDir);
+    const linkRun = join(linkDir, "RUN.json");
+    symlinkSync(realRun, linkRun);
+    return { ...l, realDir, realRun, linkDir, linkRun };
+  };
+
+  it("export: a symlinked RUN.json; --out at the real RUN.json is refused, the file kept", () => {
+    const l = linkedRun();
+    const ino = statSync(l.realRun).ino;
+    expectRefused(["export", l.linkRun, "--out", l.realRun], [l.root]);
+    expect(statSync(l.realRun).ino).toBe(ino);
+  });
+
+  it("export: a symlinked RUN.json; --out beside the real RUN.json is refused", () => {
+    const l = linkedRun();
+    const out = join(l.realDir, "b.json");
+    expectRefused(["export", l.linkRun, "--out", out], [l.root]);
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it("export: a two-hop symlink chain to RUN.json is followed to its end", () => {
+    const l = linkedRun();
+    const hop = join(l.outDir, "hop.json");
+    symlinkSync(l.linkRun, hop);
+    // `hop` is named in outDir, links to linkrun/RUN.json, which links to real/RUN.json.
+    const second = join(l.root, "second");
+    mkdirSync(second);
+    const start = join(second, "RUN.json");
+    symlinkSync(hop, start);
+    expectRefused(["export", start, "--out", join(l.realDir, "b.json")], [l.root]);
+  });
+
+  /** RUN.json whose `contentFile` is `evidence/frame-0001.png` -> `root/store/frame.bin`. */
+  const linkedEvidence = () => {
+    const l = layout();
+    const store = join(l.root, "store");
+    mkdirSync(store);
+    const real = join(store, "frame.bin");
+    writeFileSync(real, readFileSync(l.frame));
+    rmSync(l.frame);
+    symlinkSync(real, l.frame);
+    return { ...l, store, real };
+  };
+
+  it("export: a symlinked contentFile; --out at its real file is refused, the evidence kept", () => {
+    const l = linkedEvidence();
+    expectRefused(["export", l.runJson, "--out", l.real], [l.root]);
+  });
+
+  it("export: a symlinked contentFile; --out beside its real file is refused", () => {
+    const l = linkedEvidence();
+    const out = join(l.store, "b.json");
+    expectRefused(["export", l.runJson, "--out", out], [l.root]);
+    expect(existsSync(out)).toBe(false);
+    // The same run exports to a directory that is no input, through the symlinked evidence.
+    const ok = cli(["export", l.runJson, "--out", join(l.outDir, "b.json")]);
+    expect(ok.code, ok.out + ok.err).toBe(0);
+  });
+
+  /** A verified bundle in `root/bundles/b.json` and an episode, each named through `root/out`. */
+  const linkedBundle = () => {
+    const l = layout();
+    const bundles = join(l.root, "bundles");
+    mkdirSync(bundles);
+    const bundle = join(bundles, "b.json");
+    const e = cli(["export", l.runJson, "--out", bundle]);
+    expect(e.code, e.out + e.err).toBe(0);
+    const bundleLink = join(l.outDir, "b-link.json");
+    symlinkSync(bundle, bundleLink);
+    const episodeLink = join(l.outDir, "e-link.json");
+    symlinkSync(l.episode, episodeLink);
+    return { ...l, bundles, bundle, bundleLink, episodeLink };
+  };
+
+  it("report: a symlinked bundle; --out at, or beside, the real bundle is refused", () => {
+    const l = linkedBundle();
+    expectRefused(["report", l.bundleLink, "--out", l.bundle], [l.root]);
+    const out = join(l.bundles, "r.html");
+    expectRefused(["report", l.bundleLink, "--out", out], [l.root]);
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it("report: a symlinked --episode; --out at, or beside, the real episode is refused", () => {
+    const l = linkedBundle();
+    // The bundle is named directly (not through outDir), so outDir holds only the episode link.
+    const base = ["report", l.bundle, "--episode", l.episodeLink, "--out"];
+    expectRefused([...base, l.episode], [l.root]);
+    const out = join(l.epDir, "r.html");
+    expectRefused([...base, out], [l.root]);
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it("an input named through a symlinked DIRECTORY: --out in the real directory is refused", () => {
+    const l = layout();
+    const viaRun = join(l.root, "via-run");
+    symlinkSync(l.runDir, viaRun);
+    expectRefused(
+      ["export", join(viaRun, "RUN.json"), "--out", join(l.runDir, "b.json")],
+      [l.root],
+    );
+    const viaEv = join(l.root, "via-ev");
+    symlinkSync(l.evDir, viaEv);
+    const bundles = join(l.root, "bundles");
+    mkdirSync(bundles);
+    const bundle = join(bundles, "b.json");
+    expect(cli(["export", l.runJson, "--out", bundle]).code).toBe(0);
+    expectRefused(
+      ["report", bundle, "--evidence-dir", viaEv, "--out", join(l.evDir, "r.html")],
+      [l.root],
+    );
+  });
+
+  it("a hard link to the real RUN.json, used as --out, is replaced; the real RUN.json is kept", () => {
+    const l = linkedRun();
+    const before = readFileSync(l.realRun);
+    const out = join(l.outDir, "hard.json");
+    linkSync(l.realRun, out);
+    const r = cli(["export", l.linkRun, "--out", out]);
+    expect(r.code, r.out + r.err).toBe(0);
+    expect(readFileSync(l.realRun).equals(before)).toBe(true);
+    expect(statSync(out).ino).not.toBe(statSync(l.realRun).ino);
+  });
+
+  it("a hard-linked input inside an input directory is still refused there", () => {
+    const l = layout();
+    // RUN.json named through a hard link in outDir: the directory it is named through is an
+    // input directory, so an --out beside the hard link is refused like one beside RUN.json.
+    const hard = join(l.outDir, "RUN.json");
+    linkSync(l.runJson, hard);
+    expectRefused(["export", hard, "--out", join(l.outDir, "b.json")], [l.root]);
+  });
+});
+
+/** N1: forms the code handled at round 1 but no test executed. */
+describe("containment through `..`, a relative --out and a symlinked directory (#737 item 3)", () => {
+  it("refuses an --out that reaches the run directory through `..`, even via a missing dir", () => {
+    const l = layout();
+    // Raw strings: `join` would normalise the `..` away before the CLI saw it.
+    expectRefused(["export", l.runJson, "--out", `${l.outDir}/../run/b.json`], [l.root]);
+    const raw = `${l.outDir}/no-such-dir/../../run/b.json`;
+    expectRefused(["export", l.runJson, "--out", raw], [l.root]);
+    expect(existsSync(join(l.outDir, "no-such-dir"))).toBe(false);
+  });
+
+  it("refuses a relative --out (relative to the working directory) inside the run", () => {
+    const l = layout();
+    const rel = relative(process.cwd(), join(l.runDir, "b.json"));
+    expect(rel.startsWith("/")).toBe(false);
+    expectRefused(["export", l.runJson, "--out", rel], [l.root]);
+    const relInput = relative(process.cwd(), l.runJson);
+    expectRefused(["export", relInput, "--out", rel], [l.root]);
+  });
+});
+
 describe("safe-out on its own", () => {
+  it("fileRoots gives the directory as named and the real directory of a symlinked file", () => {
+    const l = layout();
+    const link = join(l.outDir, "run-link.json");
+    symlinkSync(l.runJson, link);
+    expect(fileRoots(link)).toEqual([l.outDir, realpathSync.native(l.runDir)]);
+    expect(codeOf(() => assertOutOutside(join(l.runDir, "x"), fileRoots(link)))).toBe("PROOF_OUT");
+  });
+
   it("assertOutOutside refuses with a structural message (no path), and allows outside", () => {
     const l = layout();
     const inside = join(l.runDir, "x.json");

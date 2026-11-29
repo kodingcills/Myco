@@ -51,7 +51,7 @@ import { assertPilotOutside, pilotProofInput, writePilotBundle } from "./from-pi
 import { hostIdentity, type IdentityContext } from "./identity.ts";
 import { parseLedgerJsonl } from "./ledger.ts";
 import { ProofReportError, renderProofReport } from "./report.ts";
-import { assertOutOutside, writeOutside } from "./safe-out.ts";
+import { assertOutOutside, fileRoots, writeOutside } from "./safe-out.ts";
 
 export interface CliIo {
   readonly out: (text: string) => void;
@@ -254,13 +254,15 @@ export function main(argv: readonly string[], io: CliIo): number {
       const out = flags.get("--out");
       if (out === undefined) throw new UsageError("export needs --out");
       // Refused before anything is read: export never writes into the run directory (#737).
-      const runDir = dirname(resolve(input));
-      assertOutOutside(out, [runDir]);
+      // RUN.json's directory as named and, if RUN.json is a symlink, its real directory (B1).
+      const runRoots = fileRoots(input);
+      assertOutOutside(out, runRoots);
       const reads: string[] = [];
       const run = loadRunInput(input, reads);
       const bundle = exportProofBundle(run, hostRedaction(forbid, users), identity);
-      // Nor into the directory of any file RUN.json referenced (one may sit outside runDir).
-      writeOutside(out, [runDir, ...reads.map((p) => dirname(p))], serializeProofBundle(bundle));
+      // Nor into the directory of any file RUN.json referenced (one may sit outside runDir),
+      // as named or real (a referenced file may be a symlink out of its directory).
+      writeOutside(out, [...runRoots, ...reads.flatMap(fileRoots)], serializeProofBundle(bundle));
       emit(io, { ok: true, head: bundle.head, records: bundle.records.length }, outCtx);
       return 0;
     }
@@ -299,10 +301,12 @@ export function main(argv: readonly string[], io: CliIo): number {
       if (out === undefined) throw new UsageError("report needs --out");
       const evidenceDir = flags.get("--evidence-dir");
       const episode = flags.get("--episode");
+      // Files contribute their directory as named and their real directory (B1); the evidence
+      // directory is resolved, symlinks followed, by the containment check itself.
       reportRoots = [
-        dirname(resolve(input)),
+        ...fileRoots(input),
         ...(evidenceDir === undefined ? [] : [evidenceDir]),
-        ...(episode === undefined ? [] : [dirname(resolve(episode))]),
+        ...(episode === undefined ? [] : fileRoots(episode)),
       ];
       assertOutOutside(out, reportRoots);
     }

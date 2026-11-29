@@ -6,7 +6,9 @@
  *  - containment (`assertOutOutside`): an `--out` that is itself a symlink (even a dangling one,
  *    which a write would follow to create its target) is refused, and so is an `--out` inside any
  *    input directory, symlinks followed on the path's existing prefix (so a symlinked parent that
- *    leads into an input directory is refused too);
+ *    leads into an input directory is refused too). An input file contributes the directory it is
+ *    named through and the directory of its real path (`fileRoots`), so a symlinked input file
+ *    does not hide the directory it really lives in;
  *  - replace, never write through (`replaceFile`): the bytes go to a new temporary file beside
  *    `--out` (created exclusively, so a planted file or symlink there is not followed) and are
  *    renamed into place. The rename replaces the directory entry, so an existing `--out` that is a
@@ -40,6 +42,17 @@ export function realOf(p: string): string {
 export function isInside(target: string, root: string): boolean {
   const rel = relative(realOf(root), realOf(target));
   return rel === "" || !(rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel));
+}
+
+/**
+ * The input directories one input FILE contributes: the directory it was named through, and the
+ * directory of its real path (every symlink followed, the link at the file itself included), so an
+ * `--out` at, or beside, the file a symlinked input points to is refused (#737 item 3, round 2 B1).
+ * A hard link has no "real" path to find; `replaceFile`'s rename never writes through one.
+ */
+export function fileRoots(path: string): string[] {
+  const at = resolve(path);
+  return [dirname(at), dirname(realOf(at))];
 }
 
 /** Whether a directory entry exists at `path` (a symlink counts, even a dangling one). */

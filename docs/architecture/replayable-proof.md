@@ -73,7 +73,10 @@ dangling one, which a write would follow to create its target). For `export`, th
 directories are the directory of `RUN.json` (checked before anything is read) and the directory
 of every file `RUN.json` references (checked again before the write). For `report`, they are the
 directory of `bundle.json`, the `--evidence-dir` it re-checks and the directory of `--episode`,
-all checked before anything is read. Second, the output is written to a new temporary file beside
+all checked before anything is read. An input file contributes two directories: the one it is
+named through and the one its real path lies in (every symlink followed, a symlink at the file
+itself included), so an `--out` at, or beside, the file a symlinked input points to is refused
+too. A hard link has no real path to find; the second rule covers it. Second, the output is written to a new temporary file beside
 `--out` and renamed into place, so an existing `--out` that is a hard link to an input is
 replaced, never written through. So write bundles and reports to a directory of their own.
 
