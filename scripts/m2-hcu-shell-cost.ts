@@ -19,6 +19,7 @@ import { readFileSync } from "node:fs";
 import { STEP_BUDGET } from "../src/baseline/c1-trial.ts";
 import { OUTPUT_CEILING, SHELL_HISTORY } from "../src/baseline/hcu-shell/decision.ts";
 import { MAX_SHELL_OUTPUT } from "../src/baseline/hcu-shell/shell-tool.ts";
+import { isEntryPoint } from "./entry-point.ts";
 
 export const EXTRACT = "docs/research/experiments/c1-arm-003/r6/ledger-extract.json";
 export const DOC = "docs/research/m2-hcu-shell-arm.md";
@@ -114,4 +115,4 @@ function main() {
   process.stdout.write(`${result.block}\n`);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) main();
+if (isEntryPoint(import.meta.url)) main();
