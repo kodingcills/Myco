@@ -1346,7 +1346,7 @@ class Workflow(unittest.TestCase):
     def test_macos_shard_test_step_is_pnpm_test_split(self):
         # Executed, not grepped: over all shards the step runs exactly `pnpm test`, with its
         # first command's files split by `--shard k/N`, one k per shard, and the other two
-        # commands once, on the last shard.
+        # commands once, on shard 1 (vitest's split gives shard 2 the heavier files).
         import json
 
         with open(os.path.join(REPO_ROOT, "package.json"), encoding="utf-8") as fh:
@@ -1359,13 +1359,15 @@ class Workflow(unittest.TestCase):
             ran = self.shard_commands(k)
             self.assertEqual(ran[0], f"exec {first} --shard {k}/{MACOS_SHARDS}", k)
             seen += ran[1:]
-            if k < MACOS_SHARDS:
+            if k != 1:
                 self.assertEqual(ran[1:], [], k)
         self.assertEqual(seen, [r if r.startswith("schema-validate") else f"exec {r}" for r in rest])
         # A failing command fails the step (bash -e): a red shard is never reported green.
         for needle in ("--shard", "--pool=forks", "schema-validate"):
             with self.assertRaises(subprocess.CalledProcessError, msg=needle):
-                self.shard_commands(MACOS_SHARDS, fail_on=needle)
+                self.shard_commands(1, fail_on=needle)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shard_commands(MACOS_SHARDS, fail_on="--shard")
 
     def test_check_macos_reports_only_when_every_shard_succeeded(self):
         job = self.jobs["check-macos"]

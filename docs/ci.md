@@ -321,8 +321,9 @@ macOS. No test leaves macOS.
 **How.** `check-macos-shard` (`check shard 1/2 (macos-latest)`, `check shard 2/2
 (macos-latest)`) runs every step of `check`, unchanged, except the full-suite `Test`: there
 `vitest run --shard k/2` gives each shard half of the same test files (a partition: each
-file runs in exactly one shard), and the last shard also runs the rest of `pnpm test` (the
-forked s0 launcher test and `pnpm schema-validate`). Narrow modes run their small sets in
+file runs in exactly one shard), and shard 1 also runs the rest of `pnpm test` (the forked
+s0 launcher test and `pnpm schema-validate`), because vitest's split gives shard 2 the
+heavier files. Narrow modes run their small sets in
 full on both shards. `check-macos` reports the required `check (macos-latest)` on an ubuntu
 runner: it passes only when `needs.check-macos-shard.result` is exactly `success`, which
 GitHub sets only when every shard succeeded, so a failed, cancelled, timed-out or skipped

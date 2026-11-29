@@ -241,8 +241,9 @@ jobs:
   # to 17 min.
   # Each shard runs every step of `check` above, unchanged, except the full-suite `Test`:
   # there vitest's `--shard N/2` gives each shard half of the same test files (a
-  # partition: every file runs in exactly one shard), and the last shard also runs the
-  # rest of `pnpm test` (the forked s0 launcher test and schema validation). Narrow modes
+  # partition: every file runs in exactly one shard), and shard 1 also runs the rest of
+  # `pnpm test` (the forked s0 launcher test and schema validation): vitest's split gave
+  # shard 2 the heavier files (728 s of test time vs 565 s, run 46200205061). Narrow modes
   # run their small sets in full on both shards. No test leaves macOS. Not required by
   # name: `check-macos` below reports `check (macos-latest)` from these results.
   # Pinned by test/ci-check-timeout.test.ts and test/ci-hygiene/test_ci_plan.py.
@@ -318,13 +319,13 @@ jobs:
         if: env.MODE != 'docs'
         run: pnpm lint
       # `pnpm test` (package.json), split: the first command's files by `--shard`, the
-      # other two on the last shard only. test/ci-hygiene/test_ci_plan.py runs this step
+      # other two on shard 1 only. test/ci-hygiene/test_ci_plan.py runs this step
       # for each shard with a stub pnpm and compares the commands with `pnpm test`.
       - name: Test
         if: env.MODE == 'full'
         run: |
           pnpm exec vitest run --exclude test/discovery/s0-live-launcher.test.ts --shard "$SHARD/$SHARDS"
-          if [ "$SHARD" = "$SHARDS" ]; then
+          if [ "$SHARD" = 1 ]; then
             pnpm exec vitest run --pool=forks --no-file-parallelism test/discovery/s0-live-launcher.test.ts
             pnpm schema-validate
           fi
