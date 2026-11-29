@@ -31,13 +31,13 @@ import type {
   SealReceipt,
   VerdictVault,
 } from "../integrity/vault.ts";
+import { currentAnchor } from "../watch/timeline.ts";
 import type { GateResult } from "./api.ts";
 import type { Gate, GateConfig, TaskRegistry } from "./gate.ts";
 import { GATE_TOOL, SERVER_NAME } from "./mcp-server.ts";
-import { currentAnchor } from "../watch/timeline.ts";
 import {
-  type CheckpointCopy,
   CheckpointControl,
+  type CheckpointCopy,
   type CheckpointEvent,
   type CheckpointMode,
   createSealedGate,

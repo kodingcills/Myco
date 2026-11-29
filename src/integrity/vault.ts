@@ -474,7 +474,10 @@ export class VerdictVault {
     for (const [name] of entries) {
       safeName(name);
       if (!name.startsWith(PERSISTED_PREFIX) || name.length === PERSISTED_PREFIX.length)
-        throw new VaultError("bad-name", `checkpoint entry ${JSON.stringify(name)} is not persisted/<name>`);
+        throw new VaultError(
+          "bad-name",
+          `checkpoint entry ${JSON.stringify(name)} is not persisted/<name>`,
+        );
     }
     if (
       !Number.isSafeInteger(logBefore?.lines) ||
@@ -673,7 +676,11 @@ export class VerdictVault {
         continue;
       }
       if (sha256(read.bytes) !== want)
-        violations.push({ code: "oracle-source-hash", path, detail: "oracle source changed since seal" });
+        violations.push({
+          code: "oracle-source-hash",
+          path,
+          detail: "oracle source changed since seal",
+        });
     }
     // Once the agent stopped, the checkpoint must be one the stop marker recorded.
     let recorded: readonly string[] | undefined;
@@ -681,15 +688,24 @@ export class VerdictVault {
       const stop = this.readSigned<StopManifest>(dir, STOP);
       if (!stop.ok) violations.push({ ...stop.violation, code: "stop-signature" });
       else if (!sameHex(stop.body.sealDigest, sealDigest))
-        violations.push({ code: "stop-signature", detail: "stop marker is bound to a different seal" });
+        violations.push({
+          code: "stop-signature",
+          detail: "stop marker is bound to a different seal",
+        });
       else recorded = stop.body.checkpoints ?? [];
     }
     const cp = this.checkCheckpoint(dir, runId, sealDigest, k, recorded, violations);
     if (cp) {
       const expected = new Set(cp.rels);
-      for (const rel of listTree(join(dir, checkpointDir(k))).map((r) => `${checkpointDir(k)}/${r}`))
+      for (const rel of listTree(join(dir, checkpointDir(k))).map(
+        (r) => `${checkpointDir(k)}/${r}`,
+      ))
         if (!expected.has(rel))
-          violations.push({ code: "unexpected-file", path: rel, detail: "file not in any manifest" });
+          violations.push({
+            code: "unexpected-file",
+            path: rel,
+            detail: "file not in any manifest",
+          });
     }
     if (violations.length > 0 || !cp) return { ok: false, violations };
     const gt = sealedBytes.get(GROUND_TRUTH);

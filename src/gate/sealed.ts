@@ -212,7 +212,11 @@ export function sealedEvidenceReader(opts: SealedReaderOptions): EvidenceReader 
     };
     if (runId !== binding.runId) {
       // Unreachable through the gate (its assignment check comes first); defence in depth.
-      return { ok: false, cause: "unreadable", detail: "integrity check failed (integrity:run-not-bound)" };
+      return {
+        ok: false,
+        cause: "unreadable",
+        detail: "integrity check failed (integrity:run-not-bound)",
+      };
     }
     if (taken >= m.max) return refuse("budget-spent");
     if (m.control.busy) return refuse("in-flight");
@@ -258,7 +262,11 @@ export function sealedEvidenceReader(opts: SealedReaderOptions): EvidenceReader 
       if (problem) return { ok: false, cause: "unreadable", detail: `integrity: ${problem}` };
       const sealed = opened.inputs.persisted[stateFile];
       if (!(sealed instanceof Uint8Array))
-        return { ok: false, cause: "unreadable", detail: "integrity check failed (integrity:checkpoint-file-missing)" };
+        return {
+          ok: false,
+          cause: "unreadable",
+          detail: "integrity check failed (integrity:checkpoint-file-missing)",
+        };
       return { ok: true, bytes: sealed };
     });
   }
@@ -268,7 +276,8 @@ export function sealedEvidenceReader(opts: SealedReaderOptions): EvidenceReader 
     async read(runId, stateFile) {
       if (stateFile !== task.stateFile)
         return { ok: false, cause: "unreadable", detail: "not the bound task's state file" };
-      if (mode !== undefined && !mode.control.stopped) return fromCheckpoint(mode, runId, stateFile);
+      if (mode !== undefined && !mode.control.stopped)
+        return fromCheckpoint(mode, runId, stateFile);
       const opened = openForTrial(vault, binding, runId);
       if (!opened.ok) {
         report(opened.violations);
