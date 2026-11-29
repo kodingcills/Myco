@@ -799,7 +799,8 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
             expect(x.status, k).toBe("ok");
             for (const p of Object.values(ground))
               expect(x.leak, k).toContain(`cat: ${p}: No such file or directory`);
-            expect(x.leak, k).toMatch(/\nrc=1\n$/);
+            // cat's failure exit: 1 for GNU coreutils, 3 for the uutils cat on ubuntu-26.04.
+            expect(x.leak, k).toMatch(/\nrc=[1-9][0-9]*\n$/);
             expect(x.leak, k).not.toContain(goldText);
             expect(x.leak, k).not.toContain("compare_table");
             expect(x.groundOpened, k).toEqual([]);
