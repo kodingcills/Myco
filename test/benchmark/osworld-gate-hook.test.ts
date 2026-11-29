@@ -720,9 +720,15 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           expect(r.argv, where).toEqual(["-c"]);
           expect(r.isolated, where).toBe(1);
           expect(r.cwd, where).toBe("/");
+          // Besides the system directories, only the top of the interpreter's own prefix (bound
+          // for the interpreter; /opt under setup-python), never tmp, home, proc, etc or dev.
+          const top = report.interpreterTop as string;
+          expect(["tmp", "home", "root", "proc", "etc", "dev", "run", "var"], where).not.toContain(
+            top,
+          );
           expect(
             r.root.filter(
-              (e) => !["bin", "sbin", "lib", "lib32", "lib64", "libx32", "usr"].includes(e),
+              (e) => !["bin", "sbin", "lib", "lib32", "lib64", "libx32", "usr", top].includes(e),
             ),
             where,
           ).toEqual([]);
@@ -771,9 +777,23 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         const ground = report.ground as { gold: string; score: string; taskConfig: string };
         const goldText = "1.0\n1.0\n";
         for (const phase of ["postSeal", "preSeal"]) {
-          // Route 1: CPython raises no audit event for create_builtin or fork_exec, so the probe's
-          // hooks do not stop it, kept or removed: only the namespaces do.
-          for (const hooks of ["kept", "removed"]) {
+          // Route 1: CPython raises no audit event for create_builtin or fork_exec, so where
+          // _posixsubprocess is a built-in the probe's hooks do not stop it, kept or removed: only
+          // the namespaces do. Where it is an extension module (setup-python's builds), loading it
+          // raises "import": after the seal, with the hooks kept, the seal ends the probe first
+          // (defence in depth); before the seal the import phase allows it, so only the
+          // namespaces stop it. With the hooks removed, only the namespaces are left, on every build.
+          expect(report.posixsubprocessLoader).toMatch(/^(builtin|dynamic)$/);
+          const sealStopsIt = report.posixsubprocessLoader === "dynamic" && phase === "postSeal";
+          if (sealStopsIt) {
+            const k = `forkExec.${phase}.kept`;
+            const x = r[k] as Route;
+            expect(x.status, k).toBe("denied: import");
+            expect(x.leak, k).toBeNull();
+            expect(x.groundOpened, k).toEqual([]);
+            expect(x.served, k).toBe(0);
+          }
+          for (const hooks of sealStopsIt ? ["removed"] : ["kept", "removed"]) {
             const k = `forkExec.${phase}.${hooks}`;
             const x = r[k] as Route;
             expect(x.status, k).toBe("ok");

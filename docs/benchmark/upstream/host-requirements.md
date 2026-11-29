@@ -35,8 +35,12 @@ What runs:
   (the OSWorld checkout, holding `cache/` and `evaluation_examples/`) must not be `/`, inside
   `/usr`, `/bin`, `/sbin` or `/lib*`, or hold the interpreter's prefix: the sandbox refuses such
   a layout. If the sandbox cannot be built, every self-check probe reports
-  `isolation-unavailable` and `analyzePublicR1` refuses arm (c). Not yet built on the trial host
-  (follow-up: show it builds there before any live run).
+  `isolation-unavailable` and `analyzePublicR1` refuses arm (c). The sandbox has no `/dev`, so
+  the interpreter must seed itself with the `getrandom()` system call, as distribution Pythons
+  (3.11 to 3.14) do. A build that falls back to `/dev/urandom` (seen with a uv-managed CPython
+  3.14) stops at start-up inside the sandbox: every probe reports `failed`, which fails closed
+  but leaves arm (c) without a dump. Not yet built on the trial host (follow-up: show it builds
+  there before any live run).
 
 **Runner quirk.** The pinned Claude runner always imports `desktop_env.providers.aws.manager`
 to look up an AMI id, even when the provider is not AWS. So the host needs `boto3` installed,

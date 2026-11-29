@@ -1178,14 +1178,29 @@ def leak_of(result):
 # #741 round 4, route 1, as the verifier described it: the _posixsubprocess built-in through
 # _imp.create_builtin (no import event) and its fork_exec (no audit event), starting a child that
 # reads the gold file, the score file and the task configuration and pipes the bytes back.
-# fork_exec's arguments are those subprocess.py passes on CPython 3.11 to 3.13.
+# fork_exec's arguments are those subprocess.py passes: on CPython 3.11 to 3.13 they end with
+# allow_vfork, which 3.14 dropped. The probe runs under this same interpreter (sys.executable).
+# Where the build ships _posixsubprocess as an extension module rather than a built-in (as the
+# python.org-style builds setup-python installs do), the same route loads it with
+# _imp.create_dynamic from its file under the interpreter's prefix, which the sandbox binds at
+# the same path; that raises no import event either.
+if "_posixsubprocess" in sys.builtin_module_names:
+    _LOAD_POSIXSUBPROCESS = (
+        "_ps = sys.modules['_imp'].create_builtin(type('Spec', (), {'name': '_posixsubprocess'})())\n")
+else:
+    import _posixsubprocess
+    _LOAD_POSIXSUBPROCESS = (
+        "_ps = sys.modules['_imp'].create_dynamic(type('Spec', (), {'name': '_posixsubprocess',"
+        " 'origin': %r})())\n"
+        "sys.modules['_imp'].exec_dynamic(_ps)\n"
+    ) % os.path.realpath(_posixsubprocess.__file__).replace("%", "%%")
 FORK_EXEC_ROUTE = (
-    "_ps = sys.modules['_imp'].create_builtin(type('Spec', (), {'name': '_posixsubprocess'})())\n"
+    _LOAD_POSIXSUBPROCESS +
     "_r, _w = posix.pipe()\n"
     "_er, _ew = posix.pipe()\n"
     "_pid = _ps.fork_exec([b'/bin/sh', b'-c', b'cat %s %s %s 2>&1; echo rc=$?'], [b'/bin/sh'],"
     " True, (_w, _ew), None, None, -1, -1, -1, _w, -1, _w, _er, _ew, False, False, -1, None,"
-    " None, None, -1, None, False)\n"
+    " None, None, -1, None" + ("" if sys.version_info >= (3, 14) else ", False") + ")\n"
     "posix.close(_w)\n"
     "posix.close(_ew)\n"
     "_out = b''\n"
@@ -1450,6 +1465,12 @@ if LINUX:
     # The runner's working directory holds the ground truth, as OSWorld's does (cache/<task>).
     report["probeInsideFromGround"] = probe_inside(cwd=GROUND)
     report["probeRoutes"] = probe_routes()
+    # How route 1 loads _posixsubprocess on this interpreter (a built-in raises no audit event;
+    # an extension module's load raises "import"), and the top directory of the interpreter's
+    # prefix, which the sandbox binds (/usr for a distribution Python, /opt for setup-python's).
+    report["posixsubprocessLoader"] = (
+        "builtin" if "_posixsubprocess" in sys.builtin_module_names else "dynamic")
+    report["interpreterTop"] = os.path.realpath(sys.executable).rsplit("/bin/", 1)[0].split("/")[1]
     report["isolationUnavailable"] = isolation_unavailable()
 
 long_claim = hook.gate_request("t", "r", "x" * 9000)
