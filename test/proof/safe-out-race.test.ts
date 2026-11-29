@@ -1,0 +1,220 @@
+/**
+ * #793: the proof `--out` write re-checks containment IMMEDIATELY before the rename
+ * (`replaceFile`, `src/proof/safe-out.ts`; `writePilotBundle`, `src/proof/from-pilot.ts`). The
+ * race of the #776 round-3 verdict (B3) is made deterministic here: `openSync` and `closeSync`
+ * are wrapped so a test can change the output path at an exact point of the write, before the
+ * temporary file is created or after it was written. Each refusal must leave every input
+ * unchanged (bytes, link targets, inodes) and create nothing in it. Local only: no network.
+ */
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+
+const hooks = vi.hoisted(() => ({
+  /** Runs once, inside the `openSync` of the temporary file, before the file is created. */
+  beforeTempOpen: undefined as undefined | (() => void),
+  /** Runs once, after the temporary file was written and closed, before the re-check. */
+  afterTempClose: undefined as undefined | (() => void),
+  /** Every temporary path the write opened. */
+  opened: [] as string[],
+  tempFd: undefined as number | undefined,
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs")>();
+  const openSync = ((...args: unknown[]) => {
+    const isTemp = String(args[0]).endsWith(".tmp");
+    if (isTemp) {
+      hooks.opened.push(String(args[0]));
+      const h = hooks.beforeTempOpen;
+      hooks.beforeTempOpen = undefined;
+      h?.();
+    }
+    const fd = (real.openSync as (...a: unknown[]) => number)(...args);
+    if (isTemp) hooks.tempFd = fd;
+    return fd;
+  }) as typeof real.openSync;
+  const closeSync = ((fd: number) => {
+    real.closeSync(fd);
+    if (fd === hooks.tempFd) {
+      hooks.tempFd = undefined;
+      const h = hooks.afterTempClose;
+      hooks.afterTempClose = undefined;
+      h?.();
+    }
+  }) as typeof real.closeSync;
+  return { ...real, default: { ...real, openSync, closeSync }, openSync, closeSync };
+});
+
+const { ProofExportError } = await import("../../src/proof/bundle.ts");
+const { assertOutOutside, replaceFile, writeOutside } = await import("../../src/proof/safe-out.ts");
+const { assertPilotOutside, writePilotBundle } = await import("../../src/proof/from-pilot.ts");
+
+const codeOf = (f: () => void): string | undefined => {
+  try {
+    f();
+  } catch (e) {
+    return e instanceof ProofExportError ? e.code : `other:${String(e)}`;
+  }
+  return undefined;
+};
+
+/** Every entry below `dir`: inode plus bytes, link target or kind (symlinks not followed). */
+function snapshot(dir: string): Map<string, string> {
+  const files = new Map<string, string>();
+  for (const name of readdirSync(dir, { recursive: true }) as string[]) {
+    const p = join(dir, name);
+    const st = lstatSync(p);
+    if (st.isSymbolicLink()) files.set(name, `${st.ino}:link:${readlinkSync(p)}`);
+    else if (st.isFile()) files.set(name, `${st.ino}:${readFileSync(p, "base64")}`);
+    else files.set(name, `${st.ino}:dir`);
+  }
+  return files;
+}
+
+/** `root/run/RUN.json` (the input) and `root/out/d` (a real output directory, no input). */
+function layout() {
+  hooks.beforeTempOpen = undefined;
+  hooks.afterTempClose = undefined;
+  hooks.opened = [];
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "proof-safe-out-race-")));
+  const runDir = join(root, "run");
+  const outDir = join(root, "out");
+  const d = join(outDir, "d");
+  mkdirSync(runDir);
+  mkdirSync(d, { recursive: true });
+  const runJson = join(runDir, "RUN.json");
+  writeFileSync(runJson, '{"run":true}\n');
+  return { root, runDir, outDir, d, runJson };
+}
+
+/** Move the real directory `dir` aside (to `<dir>-real`) and put a symlink to `target` there. */
+function swapToLink(dir: string, target: string): void {
+  renameSync(dir, `${dir}-real`);
+  symlinkSync(target, dir);
+}
+
+const inside = (p: string, dir: string) => p.startsWith(`${dir}/`) || p.startsWith(`${dir}-`);
+
+describe("replaceFile re-checks containment immediately before the rename (#793)", () => {
+  for (const name of ["b.json", "RUN.json"]) {
+    it(`a symlink swapped into --out after the check and before the temporary file is created is refused (${name})`, () => {
+      const l = layout();
+      const out = join(l.d, name);
+      expect(codeOf(() => assertOutOutside(out, [l.runDir]))).toBeUndefined();
+      const before = snapshot(l.runDir);
+      hooks.beforeTempOpen = () => swapToLink(l.d, l.runDir);
+      expect(codeOf(() => writeOutside(out, [l.runDir], "{}"))).toBe("PROOF_OUT");
+      // The temporary file was created in the input, then removed: nothing is left there.
+      expect(hooks.opened.some((p) => p.includes(`${l.d}/`))).toBe(true);
+      expect(snapshot(l.runDir)).toEqual(before);
+      expect(readdirSync(`${l.d}-real`)).toEqual([]);
+    });
+  }
+
+  it("row 1 swapped before the write starts: refused before any temporary file is created in the input", () => {
+    const l = layout();
+    const out = join(l.d, "b.json");
+    expect(codeOf(() => assertOutOutside(out, [l.runDir]))).toBeUndefined();
+    swapToLink(l.d, l.runDir);
+    const before = snapshot(l.runDir);
+    expect(codeOf(() => replaceFile(out, "{}", [l.runDir]))).toBe("PROOF_OUT");
+    expect(hooks.opened).toEqual([]);
+    expect(snapshot(l.runDir)).toEqual(before);
+  });
+
+  it("a symlink planted at the final name after the temporary file was written is refused, not replaced", () => {
+    const l = layout();
+    const out = join(l.d, "b.json");
+    const before = snapshot(l.runDir);
+    hooks.afterTempClose = () => symlinkSync(l.runJson, out);
+    expect(codeOf(() => writeOutside(out, [l.runDir], "{}"))).toBe("PROOF_OUT");
+    expect(snapshot(l.runDir)).toEqual(before);
+    // The planted link is left as it is; the temporary file is gone.
+    expect(readlinkSync(out)).toBe(l.runJson);
+    expect(readdirSync(l.d)).toEqual(["b.json"]);
+  });
+
+  it("an input root re-pointed at the output directory during the write is refused (the roots are re-checked)", () => {
+    const l = layout();
+    const lnk = join(l.root, "lnk");
+    symlinkSync(l.runDir, lnk);
+    const out = join(l.d, "b.json");
+    expect(codeOf(() => assertOutOutside(out, [lnk]))).toBeUndefined();
+    hooks.afterTempClose = () => {
+      rmSync(lnk);
+      symlinkSync(l.d, lnk);
+    };
+    expect(codeOf(() => replaceFile(out, "{}", [lnk]))).toBe("PROOF_OUT");
+    expect(readdirSync(l.d)).toEqual([]);
+  });
+
+  it("the cleanup removes only the file it created: a planted file at the temporary name in the input is kept", () => {
+    const l = layout();
+    const out = join(l.d, "b.json");
+    const planted = join(l.runDir, `.b.json.${process.pid}.tmp`);
+    writeFileSync(planted, "not mine\n");
+    const before = snapshot(l.runDir);
+    hooks.afterTempClose = () => swapToLink(l.d, l.runDir);
+    expect(codeOf(() => writeOutside(out, [l.runDir], "{}"))).toBe("PROOF_OUT");
+    expect(snapshot(l.runDir)).toEqual(before);
+    // Stated limit: the temporary file in the moved directory cannot be reached by its path.
+    expect(readdirSync(`${l.d}-real`)).toEqual([`.b.json.${process.pid}.tmp`]);
+  });
+
+  it("an undisturbed write still succeeds and leaves only --out", () => {
+    const l = layout();
+    const out = join(l.d, "b.json");
+    writeOutside(out, [l.runDir], "{}");
+    expect(readFileSync(out, "utf8")).toBe("{}");
+    expect(readdirSync(l.d)).toEqual(["b.json"]);
+    expect(hooks.opened.every((p) => !inside(p, l.runDir))).toBe(true);
+  });
+});
+
+describe("writePilotBundle re-checks its run roots immediately before the rename (#793)", () => {
+  it("a symlink into the run swapped into --out before the temporary file is created is refused", () => {
+    const l = layout();
+    const out = join(l.d, "bundle.json");
+    expect(codeOf(() => assertPilotOutside(l.runDir, out))).toBeUndefined();
+    const before = snapshot(l.runDir);
+    hooks.beforeTempOpen = () => swapToLink(l.d, l.runDir);
+    expect(codeOf(() => writePilotBundle(l.runDir, out, "{}"))).toBe("PROOF_PILOT_OUT");
+    expect(snapshot(l.runDir)).toEqual(before);
+    expect(readdirSync(`${l.d}-real`)).toEqual([]);
+  });
+
+  it("a run directory named through a link re-pointed at the output directory during the write is refused", () => {
+    const l = layout();
+    const lnk = join(l.root, "lnk");
+    symlinkSync(l.runDir, lnk);
+    const out = join(l.d, "bundle.json");
+    hooks.afterTempClose = () => {
+      rmSync(lnk);
+      symlinkSync(l.d, lnk);
+    };
+    expect(codeOf(() => writePilotBundle(lnk, out, "{}"))).toBe("PROOF_PILOT_OUT");
+    expect(readdirSync(l.d)).toEqual([]);
+  });
+
+  it("an undisturbed pilot write still succeeds", () => {
+    const l = layout();
+    const out = join(l.d, "bundle.json");
+    writePilotBundle(l.runDir, out, "{}");
+    expect(readFileSync(out, "utf8")).toBe("{}");
+    expect(readdirSync(l.d)).toEqual(["bundle.json"]);
+  });
+});
