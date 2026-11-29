@@ -1041,9 +1041,11 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
         };
       },
     };
-    const err = eacces("PAUSE");
+    // A temporary path, so even a wrapper that ignored the writer would write nothing in the repo.
+    const pause = join(tmp(), PAUSE_FILE);
+    const err = eacces(pause);
     const stops: [string, string | null, string | null][] = [];
-    const wrapped = pauseOnTransportError(inner, "PAUSE", (k, e, h) => stops.push([k, e, h]), {
+    const wrapped = pauseOnTransportError(inner, pause, (k, e, h) => stops.push([k, e, h]), {
       writePause: () => {
         throw err;
       },
@@ -1061,6 +1063,7 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
       expect(() => wrapped.transport(ctx(k))).toThrow(err);
     expect(built).toBe(1);
     expect(stops).toEqual([["k-a1", "EACCES", null]]);
+    expect(existsSync(pause)).toBe(false);
   });
 
   it("no latch without a failed write: a written (or existing) PAUSE leaves transport() working", async () => {
