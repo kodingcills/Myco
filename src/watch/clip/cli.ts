@@ -12,10 +12,12 @@
  * is read, `--out` is checked with proof's `--out` helpers (#776): it must resolve to one target,
  * must not be a symlink, and must lie outside every input directory (the frames, the decision
  * log's and each identity file's). The resolved target is then created with
- * `O_CREAT | O_EXCL | O_NOFOLLOW` (an existing path is refused, never overwritten). Every exported frame carries
- * the MOCK watermark and the band `MOCK · NOT EVIDENCE`; no flag turns it off, and no flag
- * marks a run real. The summary it prints is machine-marked `"mock": true`. Paths and identity
- * file contents are never printed. Refusals are codes only.
+ * `O_CREAT | O_EXCL | O_NOFOLLOW` (an existing path is refused, never overwritten). Every
+ * exported frame carries the MOCK watermark and, whole, the band line `GATE MYCO.GATE/V1  MOCK ·
+ * NOT EVIDENCE`: a `--width` under 462 px, a content area under 58 px, or a line 1 that would
+ * not fit is refused with CLIP_BUDGET, never cut (verdict #714 B1). No flag turns the watermark
+ * or that line off, and no flag marks a run real. The summary it prints is machine-marked
+ * `"mock": true`. Paths and identity file contents are never printed. Refusals are codes only.
  *
  * Verify: a mock preview has no sidecar, so it is refused with CLIP_NO_SIDECAR (exit 1). This
  * PR accepts no sidecar at all (the evidence clip and its sidecar are build PR B6), so any

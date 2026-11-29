@@ -90,7 +90,7 @@ describe("a caught false-done mock preview fits the postable budget (RS-15)", ()
 });
 
 describe("an over-budget request refuses with CLIP_BUDGET and writes nothing (RS-15)", () => {
-  it("more than 125 frames, or a width outside 160-960 or not whole: refused, never downscaled", async () => {
+  it("more than 125 frames, or a width outside 462-960 or not whole: refused, never downscaled", async () => {
     const steps = [...Array.from({ length: 126 }, (_, i) => ({ frame: `f${i}` })), { call: OWN }];
     const rec = await recordedRun(steps);
     expect(exportMockPreview(previewInput(rec, 0, 125))).toEqual({

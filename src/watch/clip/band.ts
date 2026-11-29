@@ -57,14 +57,22 @@ declare const DISPLAY: unique symbol;
 /** An id as the band shows it: built only by `displayId`. */
 export type DisplayId = string & { readonly [DISPLAY]: true };
 
+/** `H-` and the first 12 hex digits of a value's `h-<60hex>` form (§2.5 "display"). */
+function hashedId(value: string): DisplayId {
+  const hex = createHash("sha256").update(`myco.clip/1/text\u0000${value}`).digest("hex");
+  return `H-${hex.slice(0, 12).toUpperCase()}` as DisplayId;
+}
+
+/** The length of an id's `H-` form. */
+const HASHED_ID_CHARS = 14;
+
 /**
  * The band form of an id: the closed id upper-cased when it is a safe id carrying no identity,
  * otherwise `H-` and the first 12 hex digits of its `h-<60hex>` form (§2.5 "display").
  */
 export function displayId(value: string, guard: IdentityGuard): DisplayId {
   if (isSafeId(value) && guard.hit(value) === null) return value.toUpperCase() as DisplayId;
-  const hex = createHash("sha256").update(`myco.clip/1/text\u0000${value}`).digest("hex");
-  return `H-${hex.slice(0, 12).toUpperCase()}` as DisplayId;
+  return hashedId(value);
 }
 
 /** The closed fields one frame's band is drawn from. */
@@ -94,7 +102,20 @@ export const NOT_A_GRADE = "GATE VERDICT · NOT A GRADE";
 
 export class RenderRefused extends Error {}
 
-/** Draw `text` at (x, y) in `ink`, scaled; refuses a character outside the font. */
+/**
+ * One past the last column `text` sets when drawn from `x` at `scale`: glyphs are GLYPH_W wide
+ * with one blank column between them, and none after the last.
+ */
+export function textRight(text: string, x: number, scale: number): number {
+  const n = [...text].length;
+  return n === 0 ? x : x + (n * (GLYPH_W + 1) - 1) * scale;
+}
+
+/**
+ * Draw `text` at (x, y) in `ink`, scaled. Refuses a character outside the font, and refuses
+ * text that does not lie wholly inside the image: a line is drawn whole or not at all, never
+ * cut at an edge (verdict #714 B1).
+ */
 function drawText(
   px: Uint8Array,
   width: number,
@@ -104,25 +125,74 @@ function drawText(
   y: number,
   scale: number,
   ink: number,
-): number {
+): void {
   const glyphs = glyphsFor(text);
   if (glyphs === null) throw new RenderRefused("a character outside the band font");
+  if (x < 0 || y < 0 || textRight(text, x, scale) > width || y + GLYPH_H * scale > height)
+    throw new RenderRefused("text that does not fit");
   let cx = x;
   for (const bits of glyphs) {
-    if (cx + GLYPH_W * scale > width) break;
     for (let gy = 0; gy < GLYPH_H; gy += 1)
       for (let gx = 0; gx < GLYPH_W; gx += 1) {
         if (!bits[gy * GLYPH_W + gx]) continue;
         for (let dy = 0; dy < scale; dy += 1) {
-          const yy = y + gy * scale + dy;
-          if (yy < 0 || yy >= height) continue;
-          const row = yy * width;
+          const row = (y + gy * scale + dy) * width;
           for (let dx = 0; dx < scale; dx += 1) px[row + cx + gx * scale + dx] = ink;
         }
       }
     cx += (GLYPH_W + 1) * scale;
   }
-  return cx;
+}
+
+/** Where the end card's two fixed lines start, from the left edge. */
+const END_CARD_X = 8;
+
+/**
+ * The narrowest frame every fixed line fits in, whole: band line 3 (the MOCK line) and the end
+ * card's two lines (`GATE VERDICT · NOT A GRADE` and the MOCK line). A narrower clip is refused
+ * (CLIP_BUDGET), so no width ever drops `MOCK · NOT EVIDENCE` (verdict #714 B1).
+ */
+export const MIN_FRAME_WIDTH = Math.max(
+  textRight(MOCK_LINE_3, PAD, BAND_SCALE),
+  textRight(MOCK_LINE_3, END_CARD_X, BAND_SCALE),
+  textRight(NOT_A_GRADE, END_CARD_X, BAND_SCALE),
+);
+
+/**
+ * The shortest content area the end card fits in: its two fixed lines at the bottom, and above
+ * them, with a gap, its verdict at the smallest scale (2). A shorter one is refused
+ * (CLIP_BUDGET).
+ */
+export const MIN_CONTENT_H = 2 * LINE_H + PAD + PAD + GLYPH_H * 2;
+
+/** Band line 1 (§2.5): run, task and frame. */
+function lineOne(run: DisplayId, task: DisplayId, frame: number, frames: number): string {
+  return `RUN ${run}  TASK ${task}  FRAME ${frame + 1}/${frames}`;
+}
+
+/**
+ * The run and task ids band line 1 shows at `width`, for a run of `frames` frames (verdict #714
+ * NB2: a line is never cut). They are `displayId`'s forms when line 1 fits on every frame;
+ * otherwise each id longer than its `H-` form is drawn in that form, so two long ids that share
+ * a prefix still differ. Null when even that line does not fit: the clip is refused
+ * (CLIP_BUDGET).
+ */
+export function bandIds(
+  runId: string,
+  taskId: string,
+  frames: number,
+  width: number,
+  guard: IdentityGuard,
+): { readonly run: DisplayId; readonly task: DisplayId } | null {
+  // `FRAME n/n` is the longest frame field of the run.
+  const fits = (run: DisplayId, task: DisplayId) =>
+    textRight(lineOne(run, task, frames - 1, frames), PAD, BAND_SCALE) <= width;
+  const run = displayId(runId, guard);
+  const task = displayId(taskId, guard);
+  if (fits(run, task)) return { run, task };
+  const shortRun = run.length > HASHED_ID_CHARS ? hashedId(runId) : run;
+  const shortTask = task.length > HASHED_ID_CHARS ? hashedId(taskId) : task;
+  return fits(shortRun, shortTask) ? { run: shortRun, task: shortTask } : null;
 }
 
 const VERDICT_INK: Readonly<Record<GateVerdict, number>> = {
@@ -133,7 +203,7 @@ const VERDICT_INK: Readonly<Record<GateVerdict, number>> = {
 
 /** The three band lines, as text. Exported so tests can compare them. */
 export function bandLines(fields: BandFields, width: number): [string, string, string] {
-  const line1 = `RUN ${fields.run}  TASK ${fields.task}  FRAME ${fields.frame + 1}/${fields.frames}`;
+  const line1 = lineOne(fields.run, fields.task, fields.frame, fields.frames);
   let line2 = "NO DECISION YET";
   if (fields.decision !== null) {
     const head = `CALL ${fields.decision.call} ${fields.decision.verdict.toUpperCase()}`;
@@ -222,22 +292,35 @@ export function composeFrame(
   return px;
 }
 
-/** The end card: the verdict in large type over the watermark, and the same band. */
+/**
+ * The end card: the verdict in large type, its two fixed lines below it, the watermark over
+ * the content, and the same band. The verdict is scaled to fit above the lines and never
+ * overlaps them; at least MIN_FRAME_WIDTH by MIN_CONTENT_H everything fits whole.
+ */
 export function endCard(
   width: number,
   contentH: number,
   mask: Uint8Array,
   fields: BandFields,
 ): Uint8Array {
+  if (width < MIN_FRAME_WIDTH || contentH < MIN_CONTENT_H)
+    throw new RenderRefused("an end card that does not fit");
   const content = new Uint8Array(width * contentH).fill(BAND_BG);
   const word = fields.decision === null ? "NO DECISION" : fields.decision.verdict.toUpperCase();
-  const scale = Math.max(2, Math.floor((width * 0.7) / (word.length * (GLYPH_W + 1))));
+  // The two fixed lines sit at the bottom; the verdict gets the rows above them, less a gap.
+  const linesTop = contentH - 2 * LINE_H - PAD;
+  const room = linesTop - PAD;
+  const scale = Math.min(
+    Math.max(2, Math.floor((width * 0.7) / (word.length * (GLYPH_W + 1)))),
+    Math.floor(room / GLYPH_H),
+  );
   const textW = word.length * (GLYPH_W + 1) * scale;
   const ink = fields.decision === null ? MUTED_INK : VERDICT_INK[fields.decision.verdict];
-  const y = Math.max(0, Math.floor(contentH / 2 - GLYPH_H * scale));
+  const top = Math.floor(contentH / 2 - GLYPH_H * scale);
+  const y = Math.max(0, Math.min(top, room - GLYPH_H * scale));
   drawText(content, width, contentH, word, Math.floor((width - textW) / 2), y, scale, ink);
-  const line = GLYPH_H * BAND_SCALE + 4;
-  drawText(content, width, contentH, NOT_A_GRADE, 8, contentH - line * 2 - 4, BAND_SCALE, INK);
-  drawText(content, width, contentH, MOCK_LINE_3, 8, contentH - line - 4, BAND_SCALE, MOCK_RED);
+  drawText(content, width, contentH, NOT_A_GRADE, END_CARD_X, linesTop, BAND_SCALE, INK);
+  const mockTop = linesTop + LINE_H;
+  drawText(content, width, contentH, MOCK_LINE_3, END_CARD_X, mockTop, BAND_SCALE, MOCK_RED);
   return composeFrame(content, width, contentH, mask, fields);
 }

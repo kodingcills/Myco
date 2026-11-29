@@ -22,9 +22,11 @@ import type { JoinedDecision, TimelineJoin } from "../timeline.ts";
 import {
   BAND_H,
   type BandFields,
+  bandIds,
   composeFrame,
-  displayId,
   endCard,
+  MIN_CONTENT_H,
+  MIN_FRAME_WIDTH,
   PALETTE,
   quantizeScaled,
   watermarkMask,
@@ -64,7 +66,9 @@ export type ClipCode = (typeof CLIP_CODES)[number];
 /**
  * The postable budget (§2.9): at most 125 span frames plus the end card (<= 150 frames), at
  * least 10 cs a frame (<= 10 fps), at most 15 s in all with a 2.5 s end card, 720 px wide by
- * default and 960 px at most, and at most 5 MiB of GIF.
+ * default and 960 px at most, and at most 5 MiB of GIF. The least width and content height are
+ * the band's and the end card's (`MIN_FRAME_WIDTH`, 462 px; `MIN_CONTENT_H`, 58 px): below
+ * them a fixed line would not fit whole, so the clip is refused rather than cut.
  */
 export const CLIP_BUDGET = {
   maxBytes: 5 * 1024 * 1024,
@@ -74,8 +78,9 @@ export const CLIP_BUDGET = {
   minDelayCs: 10,
   maxDelayCs: 50,
   defaultWidth: 720,
-  minWidth: 160,
+  minWidth: MIN_FRAME_WIDTH,
   maxWidth: 960,
+  minContentHeight: MIN_CONTENT_H,
   maxContentHeight: 1080,
 } as const;
 
@@ -158,6 +163,9 @@ function* renderSteps(input: MockPreviewInput): Generator<void, MockPreview, voi
       width > CLIP_BUDGET.maxWidth
     )
       return refuse("CLIP_BUDGET");
+    // Band line 1 must fit whole on every frame (a long id is drawn in its H- form), or refuse.
+    const ids = bandIds(input.runId, input.taskId, total, width, input.guard);
+    if (ids === null) return refuse("CLIP_BUDGET");
     // Lines after the last capture are not anchored by any frame: never drawn (see header).
     const lastFrame = join.frames.at(-1)?.frame ?? null;
     const anchored = join.decisions.filter((d) => d.frame !== lastFrame);
@@ -166,7 +174,8 @@ function* renderSteps(input: MockPreviewInput): Generator<void, MockPreview, voi
     const first = decodeFrame(input.frame(from), input.needles);
     if (first === null) return refuse("CLIP_FRAME_REFUSED");
     const contentH = Math.max(1, Math.round((width * first.height) / first.width));
-    if (contentH > CLIP_BUDGET.maxContentHeight) return refuse("CLIP_BUDGET");
+    if (contentH < CLIP_BUDGET.minContentHeight || contentH > CLIP_BUDGET.maxContentHeight)
+      return refuse("CLIP_BUDGET");
     const delay = Math.max(
       CLIP_BUDGET.minDelayCs,
       Math.min(
@@ -175,8 +184,7 @@ function* renderSteps(input: MockPreviewInput): Generator<void, MockPreview, voi
       ),
     );
     if (span * delay + CLIP_BUDGET.endCardCs > CLIP_BUDGET.maxTotalCs) return refuse("CLIP_BUDGET");
-    const run = displayId(input.runId, input.guard);
-    const task = displayId(input.taskId, input.guard);
+    const { run, task } = ids;
     const mask = watermarkMask(width, contentH);
     const height = contentH + BAND_H;
     const writer = new GifWriter(width, height, PALETTE, CLIP_BUDGET.maxBytes);

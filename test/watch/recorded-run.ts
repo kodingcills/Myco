@@ -9,8 +9,15 @@ import { SHAPES_ONLY } from "../../src/proof/identity.ts";
 import type { MockPreviewInput } from "../../src/watch/clip/mock-preview.ts";
 import { directoryFrameSource } from "../../src/watch/frames.ts";
 import { joinTimeline, readManifest } from "../../src/watch/timeline.ts";
+import { S02_ITEMS, tempRoot, todoStore, writeState } from "../gate/helpers.ts";
 import { encodePng, tempDir } from "./helpers.ts";
-import { manifestBytes, type RecordedTrial, recordTrial, type Step } from "./timeline-fixture.ts";
+import {
+  manifestBytes,
+  type RecordedTrial,
+  recordTrial,
+  STORE,
+  type Step,
+} from "./timeline-fixture.ts";
 
 export const TASK = "df-s02";
 export const RUN = "run-r";
@@ -59,8 +66,13 @@ export async function recordedRun(
   steps: readonly Step[] = DEFAULT_STEPS,
   runId = RUN,
   encode: (index: number) => Buffer = (i) => pngFrame(i),
+  /** The trial's evidence root (default: a fresh one where df-s02's calls are refuted). */
+  evidenceRoot?: string,
 ): Promise<RecordedDir> {
-  const trial = await recordTrial({ taskId: TASK, runId }, steps, { encode });
+  const trial = await recordTrial({ taskId: TASK, runId }, steps, {
+    encode,
+    ...(evidenceRoot === undefined ? {} : { root: evidenceRoot }),
+  });
   const root = tempDir("myco-clip-run-");
   mkdirSync(join(root, runId));
   for (const [i, bytes] of trial.frames.entries())
@@ -72,23 +84,31 @@ export async function recordedRun(
 }
 
 export function previewInput(rec: RecordedDir, from: number, to: number): MockPreviewInput {
-  const source = directoryFrameSource(rec.root, "per-run", new Set([RUN]));
+  const runId = rec.trial.binding.runId;
+  const source = directoryFrameSource(rec.root, "per-run", new Set([runId]));
   const join_ = joinTimeline({
-    binding: { taskId: TASK, runId: RUN },
-    listedRuns: new Set([RUN]),
-    manifest: readManifest(join(rec.root, RUN, "timeline.jsonl")),
-    frameCount: source.count(RUN),
-    frameBytes: (i) => source.read(RUN, i)?.bytes ?? null,
+    binding: { taskId: TASK, runId },
+    listedRuns: new Set([runId]),
+    manifest: readManifest(join(rec.root, runId, "timeline.jsonl")),
+    frameCount: source.count(runId),
+    frameBytes: (i) => source.read(runId, i)?.bytes ?? null,
     log: rec.trial.log,
   });
   return {
-    runId: RUN,
+    runId,
     taskId: TASK,
     from,
     to,
     join: join_,
-    frame: (i) => source.read(RUN, i),
+    frame: (i) => source.read(runId, i),
     needles: [],
     guard: SHAPES_ONLY,
   };
+}
+
+/** A todo store where df-s02's items all persisted, so the bound gate answers `verified`. */
+export function verifiedRoot(runId = RUN): string {
+  const root = tempRoot();
+  writeState(root, runId, STORE, todoStore(S02_ITEMS));
+  return root;
 }

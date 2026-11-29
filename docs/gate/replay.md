@@ -176,6 +176,12 @@ verdict and `GATE VERDICT · NOT A GRADE`. The band is drawn in a fixed in-repo 
 closed fields only. An id that carries an identity string (the host's, or one from
 `--identity-file` / `--user-file`) is shown as `H-` and 12 hex digits.
 
+Every line of the band and the end card is drawn whole, or the clip is refused with
+`CLIP_BUDGET`; text is never cut at an edge. So a clip narrower than 462 px (where the MOCK line
+would not fit) is refused, and so is a content area under 58 px high (where the end card's two
+lines would not fit). An id too long for line 1 is drawn as `H-` and 12 hex digits, so two long
+ids that share a prefix still differ; a run whose line 1 does not fit even then is refused.
+
 The band pins exactly what the scrubber pins. A line after the last capture is never drawn: no
 later frame anchors it, so the scrubber lists it apart and the clip leaves it out. Until the
 demo captures a frame after each call (#805), its calls all land after its last frame, so a
@@ -184,8 +190,8 @@ each call shows each verdict from its frame on.
 
 The GIF is deterministic, carries no metadata (no comment or other extension, nothing after the
 trailer), and fits the postable budget: at most 5 MiB, at most 15 s, at most 125 source frames
-(at most 10 fps), 720 px wide by default and 960 at most. Over budget is refused with
-`CLIP_BUDGET`, never downscaled or cut short.
+(at most 10 fps), 720 px wide by default, 462 at least and 960 at most. Over budget is refused
+with `CLIP_BUDGET`, never downscaled or cut short.
 
 The export writes one file, `--out`, and nothing else. `--out` is checked before anything is
 read, with the same helpers as proof `--out` (#776): it must resolve to one target (no `..`
@@ -193,7 +199,8 @@ after a symlink or a missing directory), must not be a symlink (even a dangling 
 lie outside every input directory (the frames, the decision log's directory and each identity
 file's). It is then created exclusively, so an existing file is never overwritten. There is
 no sidecar. The summary it prints is machine-marked `"mock": true`. No flag turns the watermark
-off or marks a run real.
+or the band's MOCK line off (a `--width` too narrow for that line is refused), and no flag marks
+a run real.
 
 The watch server serves the same preview at `GET /clip/<runId>/<from>/<to>.gif` (an attachment
 marked `X-Myco-Mock: 1`), for mock runs only, rendered in memory: the server writes no file.
