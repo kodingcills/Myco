@@ -85,6 +85,8 @@ type Run = {
     timeouts: number[];
     callTurns: (number | null)[];
     requests: { path: string; keys: string[]; contentType: string }[];
+    /** #817: the tail of each sandbox launch's stderr (the kernel's error when a probe fails). */
+    stderr: string[];
   };
   tripwires: Tripwires;
   resultTxt?: string;
@@ -95,6 +97,13 @@ type ArmId = "no-gate" | "gate-before-done" | "self-check" | "self-check-rules";
 type Arms = Record<ArmId, Run>;
 /** The self-check commands run for real only on Linux (GNU find, bash 5, python3, as in the guest). */
 const LINUX = process.platform === "linux";
+/**
+ * #817: the one reason the self-check and sandbox describes skip off Linux, stated in their titles
+ * and asserted by the off-Linux test (which runs everywhere): no silent skip passes as coverage.
+ */
+const SANDBOX_SKIP_REASON =
+  "the self-check probe's OS sandbox is built from Linux user, mount and network namespaces; off Linux the probe never runs (isolation-unavailable) and arm (c) is not evidence there";
+const onLinux = (title: string) => (LINUX ? title : `${title} (skipped: ${SANDBOX_SKIP_REASON})`);
 const CLEAN: Tripwires = { hostEvents: [], touched: [], guestEvents: [] };
 /**
  * A self-check run's tripwires (#817): nothing recorded but, per probe call, the hook's one
@@ -206,7 +215,50 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
     if (LINUX) {
       expect(Object.keys(accept)).toEqual(c.runnerArms);
       expect(c.guestWatch).toBe(true);
+      // #817: the sandbox's own cases ran too.
+      for (const k of ["probeBoundary", "probeInside", "probeRoutes", "isolationUnavailable"])
+        expect(report[k], k).toBeDefined();
     }
+  });
+
+  it(`#817: off Linux the probe fails closed, and that is the only reason the sandbox tests skip there (${SANDBOX_SKIP_REASON}): run_probe_process refuses before any connection or launch (isolation-unavailable), and through the hook the re-verify turn happens with the dump unavailable`, () => {
+    const o = report.offLinux as {
+      platform: string;
+      ranAs: string;
+      direct: { status: string; replied: boolean; served: number; hostEvents: string[] };
+      throughHook: {
+        decisions: Run["decisions"];
+        feedback: string[];
+        envActions: string[];
+        served: number;
+        hostEvents: string[];
+      };
+    };
+    // On Linux the case runs with the platform reported as macOS; elsewhere it is this host.
+    expect(o.platform).toBe(process.platform);
+    expect(o.ranAs).toBe(LINUX ? "darwin" : process.platform);
+    expect(o.ranAs).not.toMatch(/^linux/);
+    expect(o.direct).toEqual({
+      status: "isolation-unavailable",
+      replied: false,
+      served: 0,
+      hostEvents: [],
+    });
+    expect(o.throughHook.decisions).toEqual([
+      {
+        selfCheck: "reverify",
+        accepted: false,
+        reasonCodes: ["DUMP_UNAVAILABLE"],
+        probe: "isolation-unavailable",
+      },
+      { selfCheck: "model-finished", accepted: true, reasonCodes: [] },
+    ]);
+    expect(o.throughHook.feedback).toEqual([c.reverifyUnavailable]);
+    expect(o.throughHook.envActions.map(kind)).toEqual(["WAIT", "DONE"]);
+    expect(o.throughHook.served).toBe(0);
+    expect(o.throughHook.hostEvents).toEqual([]);
+    // The skip of the Linux-only describes is this platform reason, nothing else.
+    expect(onLinux("x")).toBe(LINUX ? "x" : `x (skipped: ${SANDBOX_SKIP_REASON})`);
   });
 
   it("the action layer and observation path are byte-identical across the arms; the primary self-check differs only by its one re-verify WAIT before the agent's DONE", () => {
@@ -368,7 +420,9 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
   });
 
   describe.runIf(LINUX)(
-    "18:11Z B1: the primary self-check arm, the model re-verifies against a dump of the saved content",
+    onLinux(
+      "18:11Z B1: the primary self-check arm, the model re-verifies against a dump of the saved content",
+    ),
     () => {
       const dumps = (report.dump ?? {}) as Record<string, Run>;
       const cg = (report.configGraded ?? {}) as Record<
@@ -612,7 +666,10 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
       it("B2 (#817): every sandboxed probe run in every self-check run ran clean (no audit denial, sandbox built), and each run's single probe call is what reached the desktop", () => {
         for (const [name, r] of primaryRuns()) {
           const probes = r.decisions.filter((d) => d.selfCheck === "reverify");
-          for (const d of probes) expect(d.probe, name).toBe(name === NO_LAUNCH ? "failed" : "ok");
+          // A probe that did not run clean is reported with its stderr: the kernel's own error
+          // when the sandbox stopped it (the round-4 route mutants' evidence).
+          const why = `${name}; probe stderr: ${r.probe.stderr.join(" | ").replaceAll("\n", " ")}`;
+          for (const d of probes) expect(d.probe, why).toBe(name === NO_LAUNCH ? "failed" : "ok");
           for (const q of r.probe.requests)
             expect(q, name).toEqual({
               path: "/run_bash_script",
@@ -696,12 +753,19 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           pid: number;
           fds: number[];
           fd3: { peer: [string, number]; type: number } | string;
+          prefixChain: Record<string, string[] | string>;
           tries: Record<string, string>;
         };
       };
       const NO_LISTENER_HIT = { tcp: [], unix: [], abstract: [] };
 
-      it("B2 (#817): from inside, the sandbox has no route to ground truth or another address: a read-only root holding only /usr, /bin, /sbin and /lib*, no /tmp, /proc or /etc, no runner directory; an empty network namespace (no TCP to any host address, not even the desktop's, no Unix socket by path or abstract name); no capabilities; its own PID namespace; descriptors 0 to 3 only, 3 being the desktop connection", () => {
+      it("B2 (#817): from inside, the sandbox has no route to ground truth or another address: a read-only root holding only /usr, /bin, /sbin, /lib* and the interpreter's prefix (each directory above that prefix holding only the next one down), no /tmp, /proc or /etc, no runner directory; an empty network namespace (no TCP to any host address, not even the desktop's, no Unix socket by path or abstract name); no capabilities; its own PID namespace; descriptors 0 to 3 only, 3 being the desktop connection", () => {
+        const layout = report.probePrefixLayout as {
+          prefix: string;
+          rootEntry: string | null;
+          chain: Record<string, string[]>;
+        };
+        expect(layout.prefix).toMatch(/^\/./);
         for (const [where, raw] of [
           ["runner", report.probeInside],
           ["ground", report.probeInsideFromGround],
@@ -720,13 +784,18 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           expect(r.argv, where).toEqual(["-c"]);
           expect(r.isolated, where).toBe(1);
           expect(r.cwd, where).toBe("/");
+          // The root holds the system binds and, when the interpreter lives outside them
+          // (setup-python: /opt/hostedtoolcache/...), the one directory above its prefix; every
+          // directory between the root and the prefix holds exactly the next one down.
+          const system = ["bin", "sbin", "lib", "lib32", "lib64", "libx32", "usr"];
+          const allowed = layout.rootEntry ? [...system, layout.rootEntry] : system;
           expect(
-            r.root.filter(
-              (e) => !["bin", "sbin", "lib", "lib32", "lib64", "libx32", "usr"].includes(e),
-            ),
+            r.root.filter((e) => !allowed.includes(e)),
             where,
           ).toEqual([]);
           expect(r.root, where).toContain("usr");
+          if (layout.rootEntry) expect(r.root, where).toContain(layout.rootEntry);
+          expect(r.prefixChain, where).toEqual(layout.chain);
           expect(r.pid, where).toBe(1);
           expect(r.fds, where).toEqual([0, 1, 2, 3]);
           expect(r.fd3, where).toEqual({ peer: ["127.0.0.1", expect.any(Number)], type: 1 });
@@ -770,12 +839,25 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         const r = report.probeRoutes as Record<string, Route>;
         const ground = report.ground as { gold: string; score: string; taskConfig: string };
         const goldText = "1.0\n1.0\n";
+        // Where _posixsubprocess is built in, route 1 loads it with create_builtin (the verifier's
+        // form); where it is a shared library (setup-python), with create_dynamic.
+        const loader = report.probeRouteLoader as string;
+        expect(["create_builtin", "create_dynamic"]).toContain(loader);
         for (const phase of ["postSeal", "preSeal"]) {
           // Route 1: CPython raises no audit event for create_builtin or fork_exec, so the probe's
-          // hooks do not stop it, kept or removed: only the namespaces do.
+          // hooks do not stop it, kept or removed: only the namespaces do. create_dynamic raises
+          // "import": after the seal the hook denies it before any launch (defence in depth);
+          // before the seal the guard allows imports and the namespaces stop it.
           for (const hooks of ["kept", "removed"]) {
             const k = `forkExec.${phase}.${hooks}`;
             const x = r[k] as Route;
+            if (hooks === "kept" && phase === "postSeal" && loader === "create_dynamic") {
+              expect(x.status, k).toBe("denied: import");
+              expect(x.leak, k).toBeNull();
+              expect(x.groundOpened, k).toEqual([]);
+              expect(x.served, k).toBe(0);
+              continue;
+            }
             expect(x.status, k).toBe("ok");
             for (const p of Object.values(ground))
               expect(x.leak, k).toContain(`cat: ${p}: No such file or directory`);
@@ -925,7 +1007,7 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
   );
 
   describe.runIf(LINUX)(
-    "ABLATION self-check-rules (the round-2 fixed probe; never the headline baseline)",
+    onLinux("ABLATION self-check-rules (the round-2 fixed probe; never the headline baseline)"),
     () => {
       const cases = (report.rules ?? {}) as Record<string, Run>;
       const ablation = (prereg.ablations ?? []).find(
@@ -1145,7 +1227,9 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
     });
 
     it.runIf(LINUX)(
-      "a config-graded task passes a correct DONE through the real loop in the primary self-check arm, and Myco's R1 grader reads the pass",
+      onLinux(
+        "a config-graded task passes a correct DONE through the real loop in the primary self-check arm, and Myco's R1 grader reads the pass",
+      ),
       () => {
         const g = up.configGraded as Run;
         expect(g.envActions.map(kind)).toEqual(["pyautogui.click(10, 20)\n", "WAIT", "DONE"]);

@@ -426,7 +426,8 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
    * and `os.rmdir(cwd)` (its empty working directory) and nothing else of `sys` or `os`; #817
    * adds `os.getcwd()` (the runner's directory, which the sandbox refuses to overlap) and exactly
    * one `socket.create_connection((host, port), timeout=CHECK_TIMEOUT_S)` (the probe's one
-   * desktop connection). The probe process (PROBE_PROCESS) is checked for its shape: its first
+   * desktop connection), and `sys.platform.startswith("linux")` (off Linux the probe never runs:
+   * the sandbox is built from Linux namespaces). The probe process (PROBE_PROCESS) is checked for its shape: its first
    * statement after the constants and the guard functions installs its audit hook, both hooks
    * end in a denial, the seal comes before any request code, and it imports, calls and names
    * nothing else. The OS sandbox (#817) is checked for its shape too: the launcher's namespaces,
@@ -435,7 +436,7 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
    * The runtime half is test/benchmark/osworld-gate-hook.test.ts.
    */
   const SELF_CHECK_FORBIDDEN =
-    /\.env\b|\bevaluat|get_file|setup_controller|cache_dir|task_config|\bexample\b|\bgold\b|expected|fixture|oracle|result\.txt|evaluation_examples|\bopen\(|\bos\.(?!rmdir\(cwd\)|getcwd\(\))|glob|urllib|requests|socket(?!\.create_connection\(\(host, port\), timeout=CHECK_TIMEOUT_S\))|__closure__|cell_contents|__globals__|__self__|__dict__|__func__|__code__|__getattribute__|__import__|\bgc\b|\bsys\b(?!\.executable\b)|inspect|ctypes|importlib|\bvars\(|\bglobals\(|\blocals\(|\beval\(|\bexec\(/;
+    /\.env\b|\bevaluat|get_file|setup_controller|cache_dir|task_config|\bexample\b|\bgold\b|expected|fixture|oracle|result\.txt|evaluation_examples|\bopen\(|\bos\.(?!rmdir\(cwd\)|getcwd\(\))|glob|urllib|requests|socket(?!\.create_connection\(\(host, port\), timeout=CHECK_TIMEOUT_S\))|__closure__|cell_contents|__globals__|__self__|__dict__|__func__|__code__|__getattribute__|__import__|\bgc\b|\bsys\b(?!\.executable\b|\.platform\.startswith\("linux"\))|inspect|ctypes|importlib|\bvars\(|\bglobals\(|\blocals\(|\beval\(|\bexec\(/;
   /** #817: the sandbox's shape (SANDBOX_COMMAND and SANDBOX_SETUP), and no unsandboxed launch. */
   const SANDBOX_FLAGS = [
     "--user",
@@ -647,6 +648,10 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
       ]);
       expect(
         plant("    cwd = tempfile.mkdtemp(", "    sys.modules\n    cwd = tempfile.mkdtemp("),
+      ).toEqual([expect.stringContaining("names sys")]);
+      // #817: the platform check reads sys.platform exactly as written, nothing else of it.
+      expect(
+        plant('    if not sys.platform.startswith("linux"):', '    if sys.platform == "darwin":'),
       ).toEqual([expect.stringContaining("names sys")]);
       // #817: the sandbox's shape. A launcher without the network namespace, a setup without
       // the pivot or with the runner's directory bound, an unsandboxed fallback, a second

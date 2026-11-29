@@ -70,23 +70,29 @@ audit hooks are not a sandbox). What is enforced, and how:
   the run); an empty network namespace, so no TCP, UDP or abstract Unix socket reaches any host
   address and its only channel is descriptor 3 to the desktop; no capabilities and
   no_new_privs; an empty environment. Whatever code runs in it, including a process it starts,
-  cannot open a ground-truth file or connect anywhere else (test/benchmark/osworld-gate-hook.
-  test.ts: the inside view, and the #741 round-4 routes, a launch through
-  ``_imp.create_builtin`` and ``_posixsubprocess.fork_exec`` and a connect elsewhere after
-  rebinding ``tuple``, before and after the seal, with the probe's audit hooks kept and with
-  them removed, against the real ``run_probe_process``; each fails on the namespaces, with the
+  cannot open a ground-truth file kept under the runner's working directory (OSWorld's layout)
+  and cannot connect to any address but the desktop it was handed (test/benchmark/
+  osworld-gate-hook.test.ts: the inside view, and the #741 round-4 routes, a launch through
+  ``_imp.create_builtin`` (``_imp.create_dynamic`` where ``_posixsubprocess`` is a shared
+  library) and ``_posixsubprocess.fork_exec`` and a connect elsewhere after rebinding
+  ``tuple``, before and after the seal, with the probe's audit hooks kept and with them
+  removed, against the real ``run_probe_process``; each fails on the namespaces, with the
   kernel's error as evidence, while the same code without the sandbox reads the gold file or
   reaches the other listener).
-* When the sandbox cannot be built (no util-linux, user namespaces refused, a bind overlapping
-  the runner's working directory), the probe does not run: status ``isolation-unavailable``,
-  the dump is unavailable, and the R1 analysis refuses the self-check arm (prereg.ts). There
-  is no unsandboxed fallback.
+* When the sandbox cannot be built (not Linux, no util-linux, user namespaces refused, a bind
+  overlapping the runner's working directory), the probe does not run: status
+  ``isolation-unavailable``, the dump is unavailable, and the R1 analysis refuses the
+  self-check arm (prereg.ts). Off Linux (macOS, Windows) ``run_probe_process`` refuses before
+  it opens any connection. There is no unsandboxed fallback. The sandbox has not been built on
+  the R1 trial host, so the pre-registration records the self-check arm as NON-EVIDENCE this
+  milestone and the analysis refuses it (SELF_CHECK_NON_EVIDENCE).
 * Defence in depth, not the boundary: the SHA-256 pins of ``PROBE_PROCESS`` and
   ``SANDBOX_SETUP`` in the pre-registration, the static shape check
   (test/benchmark/independence.test.ts), and the probe's audit hooks (its first statement
   installs one that allows only importing json and socket and wrapping descriptor 3, then a
   seal denies every audited event). The audit hooks do not see events CPython does not raise
-  (the round-4 routes); the namespaces stop those.
+  (``create_builtin`` and ``fork_exec`` raise none; ``create_dynamic`` raises ``import``, which
+  the seal denies); the namespaces stop every round-4 route either way.
 * The handle exposes exactly one call; no controller class or object is in this process.
   Arms ``no-gate`` and ``gate-before-done`` take no handle. Arms are chosen by configuration.
 
@@ -98,7 +104,12 @@ or weaken the sandbox as a change to the runner could; that is held by the stati
 the sandbox, metadata calls (``os.stat``, ``os.readlink``, ``os.getcwd``) see only the sandbox's
 own filesystem. There is no seccomp filter, so socket families the kernel does not namespace
 (AF_VSOCK, to a hypervisor or VM peer) are not blocked; they reach no host file and no host TCP,
-UDP or Unix address.
+UDP or Unix address. The binds are read-only but readable: ground truth kept under /usr, /bin,
+/sbin, /lib* or the interpreter's prefix would be readable (OSWorld keeps its cache, task
+configurations and results under the runner's working directory, which the setup refuses to
+overlap; the host requirements keep them there). Descriptor 3 reaches the desktop's own server,
+which runs whatever command it is sent, as it does for every arm's actions; the guest holds no
+ground truth.
 
 Independence: this file imports only the Python standard library. It never imports
 ``desktop_env`` (the evaluator, getters, metrics), never reads evaluator output, gold
@@ -423,9 +434,11 @@ class GateError(Exception):
 # (_guard) that allows only what importing json and socket from the standard library needs and
 # wrapping descriptor 3; after that, a second, stateless hook (seal) denies every audited event.
 # A denied event writes "AUDIT_DENIED <event>" to stderr and ends the process with
-# PROBE_DENIED_EXIT. Routes CPython does not audit (the round-4 routes above) get past both
-# hooks and are stopped by the namespaces (test/benchmark/osworld-gate-hook.test.ts, the
-# round-4 route cases, run against run_probe_process with the hooks kept and with them removed).
+# PROBE_DENIED_EXIT. Routes CPython does not audit (create_builtin and fork_exec, route 1 above)
+# get past both hooks and are stopped by the namespaces (test/benchmark/osworld-gate-hook.test.ts,
+# the round-4 route cases, run against run_probe_process with the hooks kept and with them
+# removed). Where _posixsubprocess is a shared library, route 1 loads it with create_dynamic,
+# which raises "import": after the seal that is denied, before it the namespaces stop it.
 #
 # Its stdin carries exactly one JSON object, {"host", "port", "script"}: the controller address
 # (for the Host header) and the fixed command. One run is one attempt: it sends the request
@@ -573,8 +586,9 @@ PROBE_ATTEMPT_TIMEOUT_S = CHECK_TIMEOUT_S + 5
 # (unshare, mount, pivot_root, umount, setpriv) and needs unprivileged user namespaces, which a
 # Linux fleet host has (Ubuntu 24.04 restricts them through AppArmor until
 # kernel.apparmor_restrict_unprivileged_userns=0, as CI's check jobs set; see
-# docs/benchmark/upstream/host-requirements.md). When the sandbox cannot be built the probe
-# does not run (status ``isolation-unavailable``, the dump is unavailable) and the analysis
+# docs/benchmark/upstream/host-requirements.md). When the sandbox cannot be built, and always
+# off Linux, the probe does not run (status ``isolation-unavailable``, the dump is unavailable)
+# and the analysis
 # refuses the self-check arm's rows (src/benchmark/upstream/prereg.ts). There is no fallback
 # to an unsandboxed run. Both are pinned in the pre-registration (probeSandboxSha256).
 SANDBOX_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
@@ -682,11 +696,16 @@ def run_probe_process(host, port, script):
     ``reply`` is the server's /run_bash_script reply (or upstream's own failure reply after
     its retries), or None; ``status`` is ``ok`` (the call completed), ``denied: <event>``
     (the probe's audit hook ended it), ``isolation-unavailable`` (the OS sandbox could not be
-    built, so the probe did not run) or ``failed``. Retries as upstream's controller does: a
+    built, so the probe did not run; always off Linux, before any connection) or ``failed``.
+    Retries as upstream's controller does: a
     connection error or a non-200 reply is retried (``CONTROLLER_RETRY_TIMES`` attempts, a
     ``CONTROLLER_RETRY_INTERVAL_S`` pause after every failed attempt); a read timeout returns
     at once. The whole call stops at ``PROBE_PROCESS_TIMEOUT_S``.
     """
+    if not sys.platform.startswith("linux"):
+        # #817: the sandbox is built from Linux namespaces. Off Linux (macOS, Windows) the probe
+        # never runs: no connection to the desktop, no launch, and the dump is unavailable.
+        return None, "isolation-unavailable"
     request = json.dumps({"host": host, "port": port, "script": script})
     deadline = time.monotonic() + PROBE_PROCESS_TIMEOUT_S
     for _ in range(CONTROLLER_RETRY_TIMES):

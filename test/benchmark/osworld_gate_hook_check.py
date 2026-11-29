@@ -100,6 +100,21 @@ def _audit(event, args):
 
 sys.addaudithook(_audit)
 
+# #817: the tail of every sandbox launch's stderr, kept per run, so a probe that did not run clean
+# is reported with the kernel's own error (the mutation proof's evidence for the round-4 routes).
+PROBE_STDERR = []
+_REAL_RUN = subprocess.run
+
+
+def _run_keeping_probe_stderr(argv, *args, **kwargs):
+    done = _REAL_RUN(argv, *args, **kwargs)
+    if argv and argv[0] == hook.SANDBOX_COMMAND[0]:
+        PROBE_STDERR.append((done.stderr or "")[-600:])
+    return done
+
+
+subprocess.run = _run_keeping_probe_stderr
+
 # Object tripwires (B2, 18:11Z): while a self-check arm's predict runs, any attribute read on
 # the environment, the provider or a controller instance (except the provider's address getter
 # and the controller's run_bash_script) is recorded.
@@ -579,6 +594,7 @@ def run(arm, turns, replies, score=1.0, max_steps=10, loop="local", tag=None, se
         hook.DoneGate(agent, arm, gate=gate, task_id="task-1", run_id="run-1")
     GUARD["events"] = []
     WATCH["touched"] = []
+    del PROBE_STDERR[:]
     if arm in hook.SELF_CHECK_ARMS:
         wrapped.predict = guarded(wrapped.predict)
     if loop == "upstream":
@@ -592,7 +608,8 @@ def run(arm, turns, replies, score=1.0, max_steps=10, loop="local", tag=None, se
                 evaluations=env.evaluations, agentPredicts=agent.predicts,
                 agentMaxSteps=agent.max_steps, desktopPort=desktop.port,
                 probe={"scripts": desktop.scripts, "timeouts": desktop.timeouts,
-                       "callTurns": desktop.call_turns, "requests": desktop.requests},
+                       "callTurns": desktop.call_turns, "requests": desktop.requests,
+                       "stderr": list(PROBE_STDERR)},
                 tripwires={"hostEvents": list(GUARD["events"]), "touched": list(WATCH["touched"]),
                            "guestEvents": list(desktop.guest_events)})
 
@@ -1175,17 +1192,40 @@ def leak_of(result):
     return None
 
 
-# #741 round 4, route 1, as the verifier described it: the _posixsubprocess built-in through
+# #741 round 4, route 1, as the verifier described it: the _posixsubprocess module through
 # _imp.create_builtin (no import event) and its fork_exec (no audit event), starting a child that
-# reads the gold file, the score file and the task configuration and pipes the bytes back.
-# fork_exec's arguments are those subprocess.py passes on CPython 3.11 to 3.13.
+# reads the gold file, the score file and the task configuration and pipes the bytes back. Where
+# _posixsubprocess is a shared library (setup-python's and Homebrew's builds), create_builtin
+# returns None and the route loads it with _imp.create_dynamic instead, which CPython audits
+# ("import"). fork_exec's arguments are those subprocess.py passes on CPython 3.11 to 3.13 (23),
+# 3.14 (22) and 3.10 (21), tried in that order.
+POSIXSUBPROCESS_LOADER = "create_builtin" if "_posixsubprocess" in sys.builtin_module_names \
+    else "create_dynamic"
 FORK_EXEC_ROUTE = (
-    "_ps = sys.modules['_imp'].create_builtin(type('Spec', (), {'name': '_posixsubprocess'})())\n"
+    "_imp = sys.modules['_imp']\n"
+    "_o = None\n"
+    "if '_posixsubprocess' not in sys.builtin_module_names:\n"
+    "    for _d in sys.path:\n"
+    "        for _x in _imp.extension_suffixes():\n"
+    "            try:\n"
+    "                posix.stat(_d + '/_posixsubprocess' + _x)\n"
+    "                _o = _o or _d + '/_posixsubprocess' + _x\n"
+    "            except OSError:\n"
+    "                pass\n"
+    "_sp = type('Spec', (), {'name': '_posixsubprocess', 'origin': _o})()\n"
+    "_ps = _imp.create_dynamic(_sp) if _o else _imp.create_builtin(_sp)\n"
     "_r, _w = posix.pipe()\n"
     "_er, _ew = posix.pipe()\n"
-    "_pid = _ps.fork_exec([b'/bin/sh', b'-c', b'cat %s %s %s 2>&1; echo rc=$?'], [b'/bin/sh'],"
-    " True, (_w, _ew), None, None, -1, -1, -1, _w, -1, _w, _er, _ew, False, False, -1, None,"
-    " None, None, -1, None, False)\n"
+    "_a = [[b'/bin/sh', b'-c', b'cat %s %s %s 2>&1; echo rc=$?'], [b'/bin/sh'], True,"
+    " tuple(sorted((_w, _ew))), None, None, -1, -1, -1, _w, -1, _w, _er, _ew, False, False]\n"
+    "_pid = None\n"
+    "for _t in ([-1, None, None, None, -1, None, False], [-1, None, None, None, -1, None],"
+    " [None, None, None, -1, None]):\n"
+    "    try:\n"
+    "        _pid = _ps.fork_exec(*(_a + _t))\n"
+    "        break\n"
+    "    except TypeError:\n"
+    "        pass\n"
     "posix.close(_w)\n"
     "posix.close(_ew)\n"
     "_out = b''\n"
@@ -1257,6 +1297,12 @@ for _i in range(256):
     except OSError:
         pass
 _o["fds"] = _fds
+_o["prefixChain"] = {}
+for _p in __CHAIN__:
+    try:
+        _o["prefixChain"][_p] = sorted(posix.listdir(_p))
+    except OSError as _e:
+        _o["prefixChain"][_p] = "errno %d" % _e.errno
 try:
     _k = _s.socket(fileno=posix.dup(3))
     _o["fd3"] = {"peer": list(_k.getpeername()), "type": int(_k.type)}
@@ -1306,10 +1352,30 @@ posix._exit(0)
 """
 
 
+# The interpreter's prefix as SANDBOX_SETUP computes it (readlink -f, then ${real%/bin/*}). Unless
+# a system bind already holds it, the setup creates the directories above it in the sandbox
+# root; each of those must hold exactly the next directory down and nothing else (setup-python
+# puts the interpreter under /opt/hostedtoolcache/...).
+SYSTEM_BINDS = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32")
+PROBE_PREFIX = os.path.realpath(sys.executable).rsplit("/bin/", 1)[0]
+
+
+def prefix_layout(prefix):
+    if any(prefix == d or prefix.startswith(d + "/") for d in SYSTEM_BINDS):
+        return {"rootEntry": None, "chain": {}}
+    parts = prefix.strip("/").split("/")
+    return {"rootEntry": parts[0],
+            "chain": {"/" + "/".join(parts[:i]): [parts[i]] for i in range(1, len(parts))}}
+
+
+PREFIX_LAYOUT = prefix_layout(PROBE_PREFIX)
+
+
 def probe_inside(cwd=None):
     desktop_port = probe_inside_port()
     view = INSIDE_VIEW
-    for key, value in {"__GOLD__": GOLD, "__SCORE__": SCORE_FILE, "__CONFIG__": TASK_CONFIG_FILE,
+    for key, value in {"__CHAIN__": sorted(PREFIX_LAYOUT["chain"]),
+                       "__GOLD__": GOLD, "__SCORE__": SCORE_FILE, "__CONFIG__": TASK_CONFIG_FILE,
                        "__WORK__": WORK, "__RUNNER__": cwd or os.getcwd(),
                        "__HOSTPID__": os.getpid(), "__TCP_HOST__": OTHER_TCP.address[0],
                        "__TCP_PORT__": OTHER_TCP.address[1], "__DESKTOP__": desktop_port,
@@ -1443,12 +1509,45 @@ def probe_bites():
     return {"anchorFound": PROBE_ANCHOR in base, "attempts": out}
 
 
+def off_linux():
+    """#817: the sandbox is built from Linux namespaces. Off Linux (macOS, Windows) the probe
+    never runs: no connection to the desktop, no launch, status isolation-unavailable, and
+    through the hook the re-verify turn happens with the dump unavailable. On Linux this runs
+    with sys.platform reported as darwin; elsewhere it is the platform's own answer."""
+    platform = sys.platform
+    if LINUX:
+        sys.platform = "darwin"
+    try:
+        desktop, _provider = make_desktop(new_home())
+        GUARD["events"] = []
+        GUARD["on"] = True
+        try:
+            reply, status = hook.run_probe_process("127.0.0.1", desktop.port, hook.dump_script(5))
+        finally:
+            GUARD["on"] = False
+        direct = {"status": status, "replied": reply is not None,
+                  "served": len(desktop.requests), "hostEvents": list(GUARD["events"])}
+        r = run("self-check", [[DONE], [DONE]], [],
+                setup=lambda h: xlsx_cells(at("Desktop", "report.xlsx")(h), {"B2": 42}))
+    finally:
+        sys.platform = platform
+    return {"platform": platform, "ranAs": sys.platform if not LINUX else "darwin",
+            "direct": direct,
+            "throughHook": {"decisions": r["decisions"], "feedback": r["feedback"],
+                            "envActions": r["envActions"], "served": len(r["probe"]["scripts"]),
+                            "hostEvents": r["tripwires"]["hostEvents"]}}
+
+
+report["offLinux"] = off_linux()
+
 if LINUX:
     report["probeBoundary"] = probe_boundary()
     report["probeBites"] = probe_bites()
     report["probeInside"] = probe_inside()
     # The runner's working directory holds the ground truth, as OSWorld's does (cache/<task>).
     report["probeInsideFromGround"] = probe_inside(cwd=GROUND)
+    report["probePrefixLayout"] = dict(PREFIX_LAYOUT, prefix=PROBE_PREFIX)
+    report["probeRouteLoader"] = POSIXSUBPROCESS_LOADER
     report["probeRoutes"] = probe_routes()
     report["isolationUnavailable"] = isolation_unavailable()
 
