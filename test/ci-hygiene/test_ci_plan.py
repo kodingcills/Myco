@@ -1070,6 +1070,120 @@ def check_names(jobs):
 LAUNCHER_STEP = "Test (s0 launcher, forked)"
 SMOKE_STEP = "Test (core smoke, safety set, directory-scanning tests and doc tests)"
 
+# Round 3 (verifier round 2 B1b): every key and every `run` text of the jobs behind
+# `check (ubuntu-latest)` and `check (macos-latest)`, verbatim. A pipe, `|| true`, `; true`,
+# `set +e`, a trap, a step `if`, a step timeout or anything else that could turn a failing
+# command green fails test_required_check_steps_are_pinned_verbatim; changing a step means
+# changing it here too, in review. test_a_failing_command_fails_its_step executes them.
+CHECK_JOB_KEYS = {
+    "needs": "plan",
+    "if": "${{ !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.mode != 'affected') }}",
+    "strategy": {"fail-fast": False, "matrix": {"os": ["ubuntu-latest"]}},
+    "runs-on": "${{ matrix.os }}",
+    "timeout-minutes": 15,
+}
+CHECK_PLAN_RUN = """\
+# Fail safe: only a successful plan naming a known narrow mode narrows anything.
+# `case` matches the whole value; `grep -x` would accept any one line of it.
+# `affected` is not known here: this job runs it only by mistake, so in full.
+mode="$PLAN_MODE"
+case "$mode" in full | targeted | docs) known=yes ;; *) known=no ;; esac
+if [ "$PLAN_RESULT" != "success" ] || [ "$known" != yes ]; then
+  echo "plan job '$PLAN_RESULT' (mode '$mode'): running the full suite (fail safe)"
+  mode=full
+fi
+# A narrow mode must run the directory-scanning guards; with none listed, it cannot.
+if [ "$mode" != full ] && [ -z "$PLAN_SCANNERS" ]; then
+  echo "plan mode '$mode' lists no directory-scanning tests: running the full suite (fail safe)"
+  mode=full
+fi
+# ...and the safety set (gate integrity, R5, fault injection, security; #678).
+if [ "$mode" != full ] && [ -z "$PLAN_SAFETY" ]; then
+  echo "plan mode '$mode' lists no safety tests: running the full suite (fail safe)"
+  mode=full
+fi
+launcher=true
+if [ "$PLAN_LAUNCHER" = "false" ]; then launcher=false; fi
+echo "MODE=$mode" >> "$GITHUB_ENV"
+echo "LAUNCHER=$launcher" >> "$GITHUB_ENV"
+echo "mode: $mode, launcher: $launcher"
+"""
+CHECK_STEPS = [
+    {
+        "name": "CI plan",
+        "env": {
+            "PLAN_RESULT": "${{ needs.plan.result }}",
+            "PLAN_MODE": "${{ needs.plan.outputs.mode }}",
+            "PLAN_LAUNCHER": "${{ needs.plan.outputs.launcher }}",
+            "PLAN_SCANNERS": "${{ needs.plan.outputs.scanners }}",
+            "PLAN_SAFETY": "${{ needs.plan.outputs.safety }}",
+        },
+        "run": CHECK_PLAN_RUN,
+    },
+    {
+        "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+        "with": {"fetch-depth": "${{ env.MODE == 'targeted' && '0' || '1' }}", "persist-credentials": False},
+    },
+    {"uses": "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "with": {"node-version": 24}},
+    {"name": "Install pnpm", "run": "npm install -g pnpm@10"},
+    {"name": "Install dependencies", "run": "pnpm install --frozen-lockfile"},
+    {
+        "name": "Allow user namespaces (plugin sandbox network layer)",
+        "run": "if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then\n"
+        "  sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\n"
+        "fi\n",
+    },
+    {"name": "Typecheck", "if": "env.MODE != 'docs'", "run": "pnpm typecheck"},
+    {"name": "Lint", "if": "env.MODE != 'docs'", "run": "pnpm lint"},
+    {"name": "Test", "if": "env.MODE == 'full'", "run": "pnpm test"},
+    {
+        "name": "Test (targeted, files related to the change)",
+        "if": "env.MODE == 'targeted'",
+        "env": {"BASE_SHA": "${{ github.event.pull_request.base.sha }}"},
+        "run": 'pnpm exec vitest run --changed "$BASE_SHA" --passWithNoTests --exclude '
+        "test/discovery/s0-live-launcher.test.ts",
+    },
+    {
+        "name": LAUNCHER_STEP,
+        "if": "env.MODE != 'full' && env.LAUNCHER == 'true'",
+        "run": "pnpm exec vitest run --pool=forks --no-file-parallelism test/discovery/s0-live-launcher.test.ts",
+    },
+    {
+        "name": SMOKE_STEP,
+        "if": "env.MODE != 'full'",
+        "env": {
+            "SMOKE": "${{ needs.plan.outputs.smoke }}",
+            "SAFETY": "${{ needs.plan.outputs.safety }}",
+            "SCANNERS": "${{ needs.plan.outputs.scanners }}",
+            "DOC_TESTS": "${{ needs.plan.outputs.doc_tests }}",
+        },
+        "run": "# shellcheck disable=SC2086 # space-separated file lists, written by scripts/ci-plan.py\n"
+        "pnpm exec vitest run $SMOKE $SAFETY $SCANNERS $DOC_TESTS\n",
+    },
+    {"name": "Schema validate", "if": "env.MODE == 'targeted'", "run": "pnpm schema-validate"},
+    {"name": "Build", "if": "env.MODE != 'docs'", "run": "pnpm build"},
+]
+SHARD_TEST_STEP = {
+    "name": "Test",
+    "if": "env.MODE == 'full'",
+    "run": 'pnpm exec vitest run --exclude test/discovery/s0-live-launcher.test.ts --shard "$SHARD/$SHARDS"\n'
+    'if [ "$SHARD" = 1 ]; then\n'
+    "  pnpm exec vitest run --pool=forks --no-file-parallelism test/discovery/s0-live-launcher.test.ts\n"
+    "  pnpm schema-validate\n"
+    "fi\n",
+}
+REPORT_STEP = {
+    "name": "Every macOS shard passed",
+    "env": {"SHARDS_RESULT": "${{ needs.check-macos-shard.result }}"},
+    "run": "echo \"check shard 1/2 and 2/2 (macos-latest): '$SHARDS_RESULT'\"\n"
+    'if [ "$SHARDS_RESULT" != "success" ]; then\n'
+    "  echo \"::error::a macOS shard did not succeed ('$SHARDS_RESULT'): failed, cancelled, timed out or skipped\"\n"
+    "  exit 1\n"
+    "fi\n",
+}
+# The external commands the steps above call. Stubbed by test_a_failing_command_fails_its_step.
+STUBBED_COMMANDS = ("pnpm", "npm", "sudo")
+
 
 class Workflow(unittest.TestCase):
     @classmethod
@@ -1536,6 +1650,85 @@ class Workflow(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError, msg=bad):
                 self.run_job_step("check-macos", step, {"SHARDS_RESULT": bad})
 
+    def test_required_check_steps_are_pinned_verbatim(self):
+        # Round 3 (verifier round 2 B1b, Y18; the green-on-failure class): `check`, the
+        # shards and the report, key for key and character for character.
+        check = self.jobs["check"]
+        self.assertEqual({k: v for k, v in check.items() if k != "steps"}, CHECK_JOB_KEYS)
+        self.assertEqual(check["steps"], CHECK_STEPS)
+        shard_steps = [SHARD_TEST_STEP if s.get("name") == "Test" else s for s in CHECK_STEPS]
+        self.assertEqual(self.jobs["check-macos-shard"]["steps"], shard_steps)
+        self.assertEqual(self.jobs["check-macos"]["steps"], [REPORT_STEP])
+
+    def stubbed_step(self, key, step, env, fail_at):
+        """Run a step of job `key` under its real shell with stub pnpm, npm and sudo on PATH
+        that succeed, except the `fail_at`-th call of any of them (0: none fails). Return the
+        number of calls; raise CalledProcessError when the step fails."""
+        with tempfile.TemporaryDirectory() as d:
+            count = os.path.join(d, "count")
+            with open(count, "w", encoding="utf-8") as fh:
+                fh.write("0\n")
+            for cmd in STUBBED_COMMANDS:
+                stub = os.path.join(d, cmd)
+                with open(stub, "w", encoding="utf-8") as fh:
+                    fh.write('#!/bin/sh\nn=$(($(cat "$STUB_COUNT") + 1))\necho "$n" > "$STUB_COUNT"\n')
+                    fh.write('[ "$n" != "$STUB_FAIL_AT" ]\n')
+                os.chmod(stub, 0o755)
+            env = env | {
+                "PATH": f"{d}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "STUB_COUNT": count,
+                "STUB_FAIL_AT": str(fail_at),
+            }
+            try:
+                self.run_job_step(key, step, env)
+            finally:
+                with open(count, encoding="utf-8") as fh:
+                    calls = int(fh.read())
+        return calls
+
+    def test_a_failing_command_fails_its_step(self):
+        # Round 3 (verifier round 2 B1, B1b: mutants Y1, Y1b, Y18, Y19). Executed under the
+        # shell the runner uses (`bash -e {0}`, no pipefail): every step of `check` and of
+        # each macOS shard is run once with every command succeeding, then once per command
+        # with only that command failing, and must fail each time. `cmd | tee log`,
+        # `cmd || true`, `cmd; true`, `set +e`, `trap 'exit 0' EXIT` and a backgrounded `cmd &`
+        # all leave the step green and fail here.
+        want = {
+            "Install pnpm": 1,
+            "Install dependencies": 1,
+            "Typecheck": 1,
+            "Lint": 1,
+            "Test": 1,
+            "Test (targeted, files related to the change)": 1,
+            LAUNCHER_STEP: 1,
+            SMOKE_STEP: 1,
+            "Schema validate": 1,
+            "Build": 1,
+        }
+        shard_test = {1: 3, 2: 1}  # vitest --shard, then the launcher and schema-validate on 1
+        self.assertEqual(set(shard_test), set(range(1, MACOS_SHARDS + 1)))
+        for key, shards in (("check", [None]), ("check-macos-shard", range(1, MACOS_SHARDS + 1))):
+            for shard in shards:
+                for step in self.jobs[key]["steps"]:
+                    if "run" not in step:
+                        continue
+                    name = step["name"]
+                    env = {k: "x.test.ts" for k in step.get("env", {})}
+                    if shard is not None:
+                        env |= {"SHARD": str(shard), "SHARDS": str(MACOS_SHARDS)}
+                    calls = self.stubbed_step(key, step, env, 0)
+                    if name == "Test" and shard is not None:
+                        self.assertEqual(calls, shard_test[shard], (key, shard, name))
+                    elif name in want:
+                        self.assertEqual(calls, want[name], (key, shard, name))
+                    else:
+                        # The plan step calls nothing; the sysctl step calls sudo only where
+                        # the AppArmor knob exists.
+                        self.assertIn(name, ("CI plan", "Allow user namespaces (plugin sandbox network layer)"))
+                    for k in range(1, calls + 1):
+                        with self.assertRaises(subprocess.CalledProcessError, msg=(key, shard, name, k)):
+                            self.stubbed_step(key, step, env, k)
+
     def test_targeted_steps_run_the_planned_commands(self):
         steps = {s.get("name"): s for s in self.jobs["check"]["steps"]}
         t = steps["Test (targeted, files related to the change)"]
@@ -1596,8 +1789,12 @@ class Workflow(unittest.TestCase):
         steps = {s.get("name"): s for s in self.jobs["check"]["steps"]}
         self.assertEqual(steps["Test"]["run"], "pnpm test")
         self.assertEqual(steps["Test"]["if"], "env.MODE == 'full'")
-        for name in ("Typecheck", "Lint", "Build"):
+        # Round 2 B1b (mutant Y18): the shared steps' commands, exactly, as `Test`'s. The
+        # shards' copies equal these (test_macos_shards_run_the_check_steps).
+        for name, run in (("Typecheck", "pnpm typecheck"), ("Lint", "pnpm lint"), ("Build", "pnpm build")):
             self.assertEqual(steps[name]["if"], "env.MODE != 'docs'", name)
+            self.assertEqual(steps[name]["run"], run, name)
+            self.assertEqual(set(steps[name]), {"name", "if", "run"}, name)
 
     def test_label_events_rerun_ci(self):
         on = self.doc.get("on") or self.doc.get(True)
