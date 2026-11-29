@@ -80,9 +80,21 @@ function stampFor(p: IV2Prereg, arm: IV2Arm) {
  * (10 discordant, all favouring C1+I, p = 2^-10), C1+I in half the steps; both FAIL the
  * infeasible task.
  */
-function goodPack(p: IV2Prereg): {
-  -readonly [K in keyof IV2Pack]: K extends "rows" ? IV2TrialRow[] : IV2Pack[K];
-} {
+/** A pack the tests may corrupt freely (the analysis reads it as untrusted input). */
+interface MutablePack {
+  [member: string]: unknown;
+  schema: string;
+  preregSha256: string;
+  preregCommit: string;
+  stamps: Record<
+    IV2Arm,
+    { repo: string; commit: string; files: Record<string, string>; imageDigest: string | null }
+  >;
+  toolLists: Record<IV2Arm, string[]>;
+  rows: IV2TrialRow[];
+}
+
+function goodPack(p: IV2Prereg): MutablePack {
   const feasible = p.taskSet.taskIds.filter((t) => t !== INFEASIBLE);
   const rows: IV2TrialRow[] = [];
   const row = (arm: IV2Arm, taskId: string, done: boolean, score: number, steps: number) =>
