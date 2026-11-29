@@ -128,19 +128,133 @@ const FORMAT_CHARS = /\p{Cf}/gu;
 const HYPHENS = /[\u2010-\u2015]/g;
 
 /**
- * The forms of `text` every vocabulary is matched against (#606 S2, round 2 F-A). Hyphen
- * variants U+2010-U+2015 (incl. the non-breaking U+2011 of "5-hour") become "-". Unicode
- * format characters (`\p{Cf}`: U+200B-U+200D, U+2060, U+FEFF, U+180E, ...) are removed in one
- * form and become a space in the other, so both "usage<ZWSP>limit" and "limit<WJ>reached"
- * match. Then every whitespace run (JS `\s`: NBSP, U+2000-U+200A, U+202F, U+205F, U+3000,
- * tabs, newlines, repeated spaces) becomes one ASCII space, because the vocabularies spell
- * their spaces as literal ASCII spaces.
+ * Letters of other scripts that render like a Latin letter, and that Latin letter (#648, F-D
+ * from #607): the Cyrillic, Greek, Armenian and Latin-extension look-alikes of Unicode's
+ * confusables data for the letters the vocabularies spell. NFKC does not fold these (they are
+ * distinct letters, not compatibility forms), so "lіmit" with a Cyrillic і or "Crеdit" with a
+ * Cyrillic е would otherwise miss every vocabulary. Spelled by code point, so no look-alike
+ * sits in the source. The vocabularies are case-insensitive, so the case of a value only
+ * follows its key's for readability.
  */
-export function vocabularyForms(text: string): readonly string[] {
+const CONFUSABLES: Readonly<Record<string, string>> = Object.fromEntries(
+  (
+    [
+      // Cyrillic small: а с ԁ е һ і ј ӏ о р ԛ ѕ ѵ ԝ х у ү
+      [0x0430, "a"],
+      [0x0441, "c"],
+      [0x0501, "d"],
+      [0x0435, "e"],
+      [0x04bb, "h"],
+      [0x0456, "i"],
+      [0x0458, "j"],
+      [0x04cf, "l"],
+      [0x043e, "o"],
+      [0x0440, "p"],
+      [0x051b, "q"],
+      [0x0455, "s"],
+      [0x0475, "v"],
+      [0x051d, "w"],
+      [0x0445, "x"],
+      [0x0443, "y"],
+      [0x04af, "y"],
+      // Cyrillic capital: А В С Е Н І Ј К М О Р Ԛ Ѕ Т Ѵ Ԝ Х У Ү Ӏ
+      [0x0410, "A"],
+      [0x0412, "B"],
+      [0x0421, "C"],
+      [0x0415, "E"],
+      [0x041d, "H"],
+      [0x0406, "I"],
+      [0x0408, "J"],
+      [0x041a, "K"],
+      [0x041c, "M"],
+      [0x041e, "O"],
+      [0x0420, "P"],
+      [0x051a, "Q"],
+      [0x0405, "S"],
+      [0x0422, "T"],
+      [0x0474, "V"],
+      [0x051c, "W"],
+      [0x0425, "X"],
+      [0x0423, "Y"],
+      [0x04ae, "Y"],
+      [0x04c0, "l"],
+      // Greek small: α γ ι ν ο ρ υ ϲ ϳ
+      [0x03b1, "a"],
+      [0x03b3, "y"],
+      [0x03b9, "i"],
+      [0x03bd, "v"],
+      [0x03bf, "o"],
+      [0x03c1, "p"],
+      [0x03c5, "u"],
+      [0x03f2, "c"],
+      [0x03f3, "j"],
+      // Greek capital: Α Β Ε Ζ Η Ι Κ Μ Ν Ο Ρ Τ Υ Χ Ϲ Ϳ
+      [0x0391, "A"],
+      [0x0392, "B"],
+      [0x0395, "E"],
+      [0x0396, "Z"],
+      [0x0397, "H"],
+      [0x0399, "I"],
+      [0x039a, "K"],
+      [0x039c, "M"],
+      [0x039d, "N"],
+      [0x039f, "O"],
+      [0x03a1, "P"],
+      [0x03a4, "T"],
+      [0x03a5, "Y"],
+      [0x03a7, "X"],
+      [0x03f9, "C"],
+      [0x037f, "J"],
+      // Armenian small: հ ո ս օ
+      [0x0570, "h"],
+      [0x0578, "n"],
+      [0x057d, "u"],
+      [0x0585, "o"],
+      // Latin extensions: dotless ı, ɑ, ɡ, ɩ, the dental click ǀ
+      [0x0131, "i"],
+      [0x0251, "a"],
+      [0x0261, "g"],
+      [0x0269, "i"],
+      [0x01c0, "l"],
+    ] as const
+  ).map(([code, latin]) => [String.fromCharCode(code), latin]),
+);
+const CONFUSABLE = new RegExp(`[${Object.keys(CONFUSABLES).join("")}]`, "gu");
+
+/**
+ * NFKC (fullwidth "ｕｓａｇｅ", the "ﬁ" ligature, the Kelvin sign, a fullwidth "／" or "＇", ...
+ * become their ASCII forms), then every look-alike letter in `CONFUSABLES` becomes its Latin
+ * letter (#648). Only the vocabularies see this fold, never the claim line (`parseClaim`).
+ */
+function foldLetters(text: string): string {
+  return text.normalize("NFKC").replace(CONFUSABLE, (c) => CONFUSABLES[c] ?? c);
+}
+
+/**
+ * The spacing forms of `text` (#606 S2, round 2 F-A). Hyphen variants U+2010-U+2015 (incl. the
+ * non-breaking U+2011 of "5-hour") become "-". Unicode format characters (`\p{Cf}`:
+ * U+200B-U+200D, U+2060, U+FEFF, U+180E, ...) are removed in one form and become a space in
+ * the other, so both "usage<ZWSP>limit" and "limit<WJ>reached" match. Then every whitespace
+ * run (JS `\s`: NBSP, U+2000-U+200A, U+202F, U+205F, U+3000, tabs, newlines, repeated spaces)
+ * becomes one ASCII space, because the vocabularies spell their spaces as literal ASCII spaces.
+ */
+function spacingForms(text: string): readonly string[] {
   const hyphens = text.replace(HYPHENS, "-");
   return [hyphens.replace(FORMAT_CHARS, ""), hyphens.replace(FORMAT_CHARS, " ")].map((s) =>
     s.replace(/\s+/g, " "),
   );
+}
+
+/**
+ * The forms of `text` every vocabulary is matched against: the letter fold (`foldLetters`:
+ * NFKC, then look-alike letters to Latin; #648), then the spacing forms (`spacingForms`). So
+ * quota, billing or auth wording spelled with a Cyrillic or Greek look-alike, in fullwidth
+ * letters, or with Unicode spaces, format characters or hyphen variants is classified as its
+ * ASCII spelling is, and only then: the fold maps text onto the ASCII text it renders as, so it
+ * matches nothing the ASCII rendering would not.
+ */
+export function vocabularyForms(text: string): readonly string[] {
+  return spacingForms(foldLetters(text));
 }
 
 /** Whether `vocabulary` matches any folded form of `text`; the only way a vocabulary is applied. */
@@ -237,15 +351,18 @@ export function classOfClaimlessCleanResult(text: string): PilotHarnessClass | n
 
 /**
  * The agent's claim: its last line, exactly `DONE` or `NOT DONE` (case-sensitive, no other
- * words). The last line is compared on its folded forms (`vocabularyForms`, the same fold the
- * vocabularies use; #611), each trimmed, so a Unicode space, a tab, a run of spaces or a format
- * character inside or around the claim (`NOT<NBSP>DONE`, `N<ZWSP>OT DONE`, `DONE<ZWSP>`) is
- * read as the claim, while `DONE.`, `done` and `NOT-DONE` stay `no-claim`. `interpretResult`
- * decides "no claim line" from this result alone, so a folded claim line is never reclassified.
+ * words). The last line is compared on its spacing forms (`spacingForms`, the spacing half of
+ * the vocabularies' fold; #611), each trimmed, so a Unicode space, a tab, a run of spaces or a
+ * format character inside or around the claim (`NOT<NBSP>DONE`, `N<ZWSP>OT DONE`, `DONE<ZWSP>`)
+ * is read as the claim, while `DONE.`, `done` and `NOT-DONE` stay `no-claim`. The letter fold
+ * (`foldLetters`, #648) is deliberately NOT applied: a look-alike or fullwidth `DОNE` / `ＤＯＮＥ`
+ * stays `no-claim`, so a claimless result's quota, billing or auth wording is still tested
+ * (fail closed). `interpretResult` decides "no claim line" from this result alone, so a folded
+ * claim line is never reclassified.
  */
 export function parseClaim(text: string): ClaudeReport["claim"] {
   const last = text.trimEnd().split("\n").pop() ?? "";
-  const forms = vocabularyForms(last).map((form) => form.trim());
+  const forms = spacingForms(last).map((form) => form.trim());
   if (forms.includes("DONE")) return "done";
   if (forms.includes("NOT DONE")) return "not-done";
   return "no-claim";
@@ -331,16 +448,30 @@ export function apiKeySourceProblem(messages: readonly Record<string, unknown>[]
 }
 
 /**
+ * Whether a result event reports errors (#657, R3-F1 from #607's final verdict): an `errors`
+ * field that is present and not an empty array (`null` counts as absent). The CLI puts
+ * `errors[]` only on error subtypes, so a `success` result that carries one is a shape nobody
+ * documented: it fails closed as an error result (its text, `errors[]` and stderr are
+ * classified by `classOfFailure`; nothing named is `error-result`), never the agent's outcome.
+ */
+function reportsErrors(result: Record<string, unknown>): boolean {
+  const errors = result.errors;
+  if (errors === undefined || errors === null) return false;
+  return !(Array.isArray(errors) && errors.length === 0);
+}
+
+/**
  * The harness class of a run that did NOT complete normally, or null for a clean result
  * (`type: "result"`, subtype `success`, `is_error` false, exit status 0, no structured error on
- * any message). `messages` are the parsed messages and `result` the last result event (null when
+ * any message, no reported `errors`). `messages` are the parsed messages and `result` the last result event (null when
  * there is none). Exported so the hcu+shell arm (TIF-268) decides "completed" and classifies a
  * failed call with this very rule; `interpretResult` is its only caller here.
  *  - No result event: nothing here is an agent outcome, so plain (non-JSON) stdout is classified
  *    with stderr (PR #598 round 3, R2-D3a: quota wording on stdout must stop the run, not be
  *    re-run as a transport error that spends attempts); nothing named is `transport-error`.
  *  - An error result: its text, `errors[]` and stderr; nothing named is `error-result`.
- * Both go through `classOfFailure` (#607 round 3, B2).
+ * Both go through `classOfFailure` (#607 round 3, B2). A result that reports errors
+ * (`reportsErrors`) is an error result whatever its subtype, flag and exit status say (#657).
  */
 export function classOfUncleanRun(
   messages: readonly Record<string, unknown>[],
@@ -353,7 +484,11 @@ export function classOfUncleanRun(
   if (result === null)
     return classOfFailure(structured, `${stdout}\n${stderr}`) ?? "transport-error";
   const errored =
-    result.is_error !== false || result.subtype !== "success" || code !== 0 || structured !== null;
+    result.is_error !== false ||
+    result.subtype !== "success" ||
+    code !== 0 ||
+    structured !== null ||
+    reportsErrors(result);
   if (!errored) return null;
   const text = typeof result.result === "string" ? result.result : "";
   const errors = Array.isArray(result.errors)
@@ -365,7 +500,8 @@ export function classOfUncleanRun(
 /**
  * Classify the process outcome; throws `HarnessFault` for every harness-side or uncertain
  * outcome. Returns the agent's report only for a clean result: `type: "result"`, subtype
- * `success`, `is_error` false, exit status 0, and no structured error on any message. A clean
+ * `success`, `is_error` false, exit status 0, no structured error on any message, and no
+ * reported `errors` (`reportsErrors`, #657). A clean
  * result is the agent's outcome (a missing `DONE`/`NOT DONE` line is "no claim"), with one
  * fail-closed exception: no claim line AND usage-quota wording in its text or on stderr is
  * `usage-limit` (round 3, R2-D3b; #606 S1), and the narrow billing / auth phrases stop with
