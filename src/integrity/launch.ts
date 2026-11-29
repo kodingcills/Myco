@@ -45,12 +45,13 @@
  * the audit and before the launch, replacing whatever is there.
  */
 
-import { isAbsolute, normalize } from "node:path";
+import { dirname, isAbsolute, join, normalize } from "node:path";
 import {
   type AuditOptions,
   auditToolSurface,
   classifyTool,
   HCU_ACTUATOR_SERVER_NAME,
+  HCU_ACTUATOR_STATE_FILE,
   isHcuAttachCommand,
   MCP_SERVERS,
   MYCO_RT_SESSION_ENV,
@@ -386,8 +387,9 @@ function stateBindingViolations(plan: AgentLaunchPlan, runId: string): SurfaceVi
 
 /**
  * A `myco-hcu` actuator server in the plan (#732, #733 round 2 N3) must be exactly the
- * reviewed actuator: `node --import tsx <abs>/scripts/myco-hcu.ts mcp --hcu-command <attach>`,
- * with no environment. The HCU command must be the attach form (`isHcuAttachCommand`): a bare
+ * reviewed actuator: `node --import tsx <abs>/scripts/myco-hcu.ts mcp --hcu-command <attach>
+ * --state-file <dir of the plan's mcp.json>/actuator-state.json` (#742 round 2, B1), with no
+ * environment. The HCU command must be the attach form (`isHcuAttachCommand`): a bare
  * session-0 `computer-use.exe mcp` sees no desktop. Any other command (e.g. `bash -c ...`
  * under the actuator's name), an extra flag or an env key is refused, as the state server's
  * binding is. Fail closed.
@@ -401,18 +403,30 @@ function actuatorBindingViolations(plan: AgentLaunchPlan): SurfaceViolation[] {
   if (server.command !== "node") violation("the actuator server's command must be `node`");
   const args = server.args;
   const script = args[2] ?? "";
+  const stateFile = args[7] ?? "";
   if (
-    args.length !== 6 ||
+    args.length !== 8 ||
     args[0] !== "--import" ||
     args[1] !== "tsx" ||
     !isAbsolute(script) ||
     normalize(script) !== script ||
     !/[\\/]scripts[\\/]myco-hcu\.ts$/.test(script) ||
     args[3] !== "mcp" ||
-    args[4] !== "--hcu-command"
+    args[4] !== "--hcu-command" ||
+    args[6] !== "--state-file"
   )
     violation(
-      "the actuator server's args must be exactly --import tsx <repo>/scripts/myco-hcu.ts mcp --hcu-command <cmd>",
+      "the actuator server's args must be exactly --import tsx <repo>/scripts/myco-hcu.ts mcp --hcu-command <cmd> --state-file <trial dir>/actuator-state.json",
+    );
+  // #742 round 2, B1: the actuator's one host file is its state record, next to the plan's
+  // own mcp.json; any other path (another directory, a traversal, a relative path) is refused.
+  if (
+    !isAbsolute(stateFile) ||
+    normalize(stateFile) !== stateFile ||
+    stateFile !== join(dirname(plan.mcpConfigPath), HCU_ACTUATOR_STATE_FILE)
+  )
+    violation(
+      `the actuator's state file must be ${HCU_ACTUATOR_STATE_FILE} in the directory of the plan's mcp.json`,
     );
   if (!isHcuAttachCommand(args[5] ?? ""))
     violation(
