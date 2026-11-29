@@ -45,8 +45,16 @@ import {
   LiveStatus,
   launchAbLive,
   launchR1Live,
+  launchR1Plumbing,
   USAGE_LIMIT_REPORT,
 } from "../../src/pilot/live-launch.ts";
+import {
+  actionRecorder,
+  evaluatePlumbingRun,
+  GATE_CHECK_FILE,
+  HCU_ACTION_LOG_FILE,
+  PLUMBING_GRADES_FILE,
+} from "../../src/pilot/plumbing.ts";
 import { HarnessFault, runPilot } from "../../src/pilot/runner.ts";
 import {
   agentTokenFile,
@@ -89,6 +97,7 @@ import {
   USAGE_LIMIT_PHRASES,
   ZWSP,
 } from "./helpers.ts";
+import { delivered, FIXTURE_TRIAL_BASE, passingGrade, plumbingDir } from "./plumbing-fixture.ts";
 
 const sha256 = (b: Uint8Array | string) => createHash("sha256").update(b).digest("hex");
 
@@ -292,6 +301,9 @@ function r1Opts(cfg: PilotConfig, outDir: string, over: Record<string, unknown> 
     oracleSources: SOURCES,
     launchRealTrials: true,
     planSha256: configSha256(cfg),
+    // #756: a passing plumbing check for this plan and its trial base, the plan's snapshot (#770)
+    // (a refusal test drops it).
+    plumbingDir: plumbingDir(configSha256(cfg), { trialBase: cfg.trialSnapshot }),
     ...over,
   };
 }
@@ -888,6 +900,9 @@ describe("A/B launch", () => {
     oracleSources: SOURCES,
     launchRealTrials: true,
     planSha256: sha,
+    // #756: a passing plumbing check for this stage's plan hash (hand-built: no A/B plumbing
+    // mode exists yet).
+    plumbingDir: plumbingDir(sha),
     ...over,
   });
 
@@ -1811,6 +1826,7 @@ describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and
           oracleSources: SOURCES,
           launchRealTrials: true,
           planSha256: abPlanSha256(LOADED, 0, PUBLISHED),
+          plumbingDir: plumbingDir(abPlanSha256(LOADED, 0, PUBLISHED)),
         },
         deps(fakeVm(), claude),
         {
@@ -1868,6 +1884,7 @@ describe("round 3: the A/B launch reports a usage-limit stop to the lead (kills 
         oracleSources: SOURCES,
         launchRealTrials: true,
         planSha256: sha,
+        plumbingDir: plumbingDir(sha),
       },
       d,
       {
@@ -2759,6 +2776,337 @@ describe("#734: the R1 step opens the seeded document in Calc before the agent s
   });
 });
 
+// ---------------------------------------------------------------------------------------------
+// #756: the Windows VM path's single-trial plumbing check, and the measured launch's refusal.
+// ---------------------------------------------------------------------------------------------
+
+/** What the trial's actuator does while the fake agent runs: record one sent action. */
+function actingAgent(vm: ReturnType<typeof fakeVm>, outcome = "delivered") {
+  return (call: SpawnCall) => {
+    const dir = call.options.cwd?.toString() as string;
+    const key = dir.split("/").pop() as string;
+    // scripts/myco-hcu.ts writes this record in its working directory, the trial directory.
+    actionRecorder(join(dir, HCU_ACTION_LOG_FILE))({ tool: "click", outcome });
+    const task = PUBLISHED.find((t) => key.includes(t.taskId));
+    if (task !== undefined) vm.guest.set(guestDoc(key), Buffer.from(scriptedDocument(task)));
+  };
+}
+
+/** A fake independent grader: one pass row over the trial's recorded document. */
+function fakeGrade(dir: string): void {
+  const rec = [...loadLedger(join(dir, PROGRESS_FILE)).byTask.values()].flat()[0];
+  const row = rec?.end?.armRow;
+  if (row === undefined || row === null) throw new Error("no decided row");
+  const grade = {
+    schema: "myco.benchmark.grade-row/1",
+    trialKey: row.trialKey,
+    taskId: row.taskId,
+    graderVersion: "fake-grader-1",
+    status: "pass",
+    reasons: [],
+    fixtureSha256: row.fixtureSha256,
+    persistedSha256: row.persistedSha256,
+    target: null,
+    targetSatisfied: null,
+    mismatchCount: 0,
+  };
+  writeFileSync(join(dir, PLUMBING_GRADES_FILE), `${JSON.stringify(grade)}\n`);
+}
+
+const plumbOpts = (cfg: PilotConfig, outDir: string, over: Record<string, unknown> = {}) => ({
+  config: cfg,
+  published: PUBLISHED,
+  outDir,
+  repoRoot: ROOT,
+  oracleSources: SOURCES,
+  launchRealTrials: true,
+  planSha256: configSha256(cfg),
+  ...over,
+});
+
+describe("#756 plumbing check: exactly one live trial (fakes), recorded fields, then the measured launch", () => {
+  const ok = () => fakeClaude(() => ({ stdout: resultJson("x\nDONE") }));
+
+  it("runs ONE trial, records the three properties' fields, and a graded pass unlocks the measured launch", async () => {
+    const vm = fakeVm();
+    const claude = fakeClaude(() => ({ stdout: resultJson("Edited.\nDONE") }), actingAgent(vm));
+    const cfg = twoTrials();
+    const pdir = join(tmp(), "plumbing");
+    const r = await launchR1Plumbing(plumbOpts(cfg, pdir), deps(vm, claude));
+    expect(r.refusals).toEqual([]);
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(r.result).toMatchObject({ status: "complete", ran: 1, faulted: 0 });
+    // Exactly one trial: the plan's first, though the plan has two.
+    expect(claude.calls).toHaveLength(1);
+    const state = loadLedger(join(pdir, PROGRESS_FILE));
+    expect(state.header?.plumbing).toEqual({
+      planSha256: configSha256(cfg),
+      trialBase: FIXTURE_TRIAL_BASE,
+    });
+    expect([...state.byTask.keys()]).toEqual([cfg.trials[0]]);
+    const row = ledgerEnds(pdir)[0]?.armRow;
+    expect(row?.plumbing).toBe(true);
+    // The gate's own codes, recorded beside the trial (codes only: no reasons text).
+    const gate = JSON.parse(
+      readFileSync(join(pdir, "trials", `r1p-${cfg.trials[0]}-a1`, GATE_CHECK_FILE), "utf8"),
+    );
+    expect(gate.apiVersion).toBe("myco.gate/v1");
+    expect(gate.reasonCodes.length).toBeGreaterThan(0);
+    expect(Object.keys(gate).sort()).toEqual(
+      ["accepted", "apiVersion", "reasonCodes", "runId", "schema", "taskId", "verdict"].sort(),
+    );
+    // Before grading: the agent acted and the gate fired; the evaluator has not scored yet.
+    expect(r.plumbing?.properties.map((p) => [p.id, p.pass, p.codes])).toEqual([
+      ["agent-acted", true, []],
+      ["gate-fired", true, []],
+      ["evaluator-scored", false, ["GRADE_MISSING"]],
+    ]);
+    expect(r.plumbing?.pass).toBe(false);
+    // The measured launch is refused until the check passes.
+    const early = await launchR1Live(
+      r1Opts(cfg, tmp(), { plumbingDir: pdir }),
+      deps(fakeVm(), ok()),
+    );
+    expect(early.exitCode).toBe(EXIT.refused);
+    expect(early.refusals.join("\n")).toMatch(/evaluator-scored: GRADE_MISSING/);
+
+    fakeGrade(pdir);
+    expect(evaluatePlumbingRun(pdir).pass).toBe(true);
+    const vm2 = fakeVm();
+    const measured = tmp();
+    const go = await launchR1Live(
+      r1Opts(cfg, measured, { plumbingDir: pdir }),
+      deps(
+        vm2,
+        fakeClaude(() => ({ stdout: resultJson("x\nDONE") })),
+      ),
+    );
+    expect(go.refusals).toEqual([]);
+    expect(go.exitCode).toBe(EXIT.complete);
+    // Measured rows never carry the plumbing label.
+    for (const e of ledgerEnds(measured)) expect(e.armRow).not.toHaveProperty("plumbing");
+    expect(loadLedger(join(measured, PROGRESS_FILE)).header).not.toHaveProperty("plumbing");
+  });
+
+  it("no delivered HCU action: agent-acted FAILS, and the graded check still blocks the measured launch", async () => {
+    const vm = fakeVm();
+    const claude = fakeClaude(
+      () => ({ stdout: resultJson("Edited.\nDONE") }),
+      actingAgent(vm, "routing-refused"),
+    );
+    const cfg = twoTrials();
+    const pdir = join(tmp(), "plumbing");
+    const r = await launchR1Plumbing(plumbOpts(cfg, pdir), deps(vm, claude));
+    expect(r.exitCode).toBe(EXIT.complete);
+    fakeGrade(pdir);
+    const check = evaluatePlumbingRun(pdir);
+    expect(check.properties.find((p) => p.id === "agent-acted")).toEqual({
+      id: "agent-acted",
+      pass: false,
+      codes: ["NO_DELIVERED_ACTION"],
+    });
+    expect(check.pass).toBe(false);
+    const go = await launchR1Live(r1Opts(cfg, tmp(), { plumbingDir: pdir }), deps(fakeVm(), ok()));
+    expect(go.exitCode).toBe(EXIT.refused);
+    expect(go.refusals.join("\n")).toMatch(/agent-acted: NO_DELIVERED_ACTION/);
+  });
+
+  it("a harness fault is the plumbing check's answer: one attempt, the run stops, the check FAILS (never re-run into a count)", async () => {
+    const vm = fakeVm({ failDeploy: true });
+    const claude = ok();
+    const cfg = twoTrials();
+    const pdir = join(tmp(), "plumbing");
+    const r = await launchR1Plumbing(plumbOpts(cfg, pdir), deps(vm, claude));
+    expect(r.exitCode).toBe(EXIT.paused);
+    expect(r.result?.reason).toMatch(/plumbing check failed: harness fault/);
+    expect(claude.calls).toEqual([]);
+    expect(ledgerEnds(pdir).map((e) => e.outcome)).toEqual(["harness-fault"]);
+    expect(r.plumbing?.errors).toEqual(["HARNESS_FAULT"]);
+    expect(r.plumbing?.pass).toBe(false);
+  });
+
+  it("a plumbing directory runs one trial once: a second plumbing launch into it is refused by the runner", async () => {
+    const vm = fakeVm();
+    const cfg = twoTrials();
+    const pdir = join(tmp(), "plumbing");
+    await launchR1Plumbing(
+      plumbOpts(cfg, pdir),
+      deps(
+        vm,
+        fakeClaude(() => ({ stdout: resultJson("x\nDONE") }), actingAgent(vm)),
+      ),
+    );
+    await expect(launchR1Plumbing(plumbOpts(cfg, pdir), deps(fakeVm(), ok()))).rejects.toThrow(
+      /runs one trial once/,
+    );
+  });
+
+  it("a plumbing directory is never resumed as a measured run, nor a measured run's as a plumbing check", async () => {
+    const cfg = twoTrials();
+    const pdir = plumbingDir(configSha256(cfg));
+    const vm = fakeVm();
+    // The measured launch's own directory holds a plumbing ledger: refused by the runner.
+    await expect(
+      launchR1Live(
+        r1Opts(cfg, pdir, { plumbingDir: plumbingDir(configSha256(cfg)) }),
+        deps(vm, ok()),
+      ),
+    ).rejects.toThrow(/never share a directory/);
+    // A measured run directory taken as a plumbing directory: refused by the runner.
+    const measured = tmp();
+    await launchR1Live(r1Opts(cfg, measured), deps(fakeVm(), ok()));
+    await expect(launchR1Plumbing(plumbOpts(cfg, measured), deps(fakeVm(), ok()))).rejects.toThrow(
+      /never share a directory/,
+    );
+  });
+
+  it("the plumbing launch keeps every live precondition, and refuses an unknown trial base", async () => {
+    for (const [over, depOver, why] of [
+      [{ launchRealTrials: false }, {}, /--launch-real-trials/],
+      [{ planSha256: "0".repeat(64) }, {}, /--plan-sha256/],
+      [{}, { vmLockOwned: () => false }, /VM session lock/],
+      [
+        {},
+        { env: { PATH: "/bin", MYCO_TRIAL_SNAPSHOT: "clean-base" } },
+        /MYCO_TRIAL_SNAPSHOT is set/,
+      ],
+    ] as const) {
+      const vm = fakeVm();
+      const claude = ok();
+      const pdir = join(tmp(), "never");
+      const r = await launchR1Plumbing(
+        plumbOpts(twoTrials(), pdir, over),
+        deps(vm, claude, depOver as Partial<LiveDeps>),
+      );
+      expect(r.exitCode).toBe(EXIT.refused);
+      expect(r.refusals.join("\n")).toMatch(why);
+      expect(r.refusals).toHaveLength(1);
+      expect(vm.built).toBe(0);
+      expect(claude.calls).toEqual([]);
+      expect(existsSync(pdir)).toBe(false);
+      // Names only: the variable's value is never echoed.
+      expect(r.refusals.join("\n")).not.toContain("clean-base");
+    }
+  });
+});
+
+describe("#756 the measured launch refuses without a passing plumbing check for the SAME plan and trial base", () => {
+  const ok = () => fakeClaude(() => ({ stdout: resultJson("x\nDONE") }));
+  const cfg = twoTrials();
+  const sha = configSha256(cfg);
+  const cases: [string, () => Record<string, unknown>, Partial<LiveDeps>, RegExp][] = [
+    ["no --plumbing-dir", () => ({ plumbingDir: undefined }), {}, /no plumbing check/],
+    [
+      "the agent did not act (no delivered HCU action)",
+      () => ({
+        plumbingDir: plumbingDir(sha, {
+          actions: [{ ...delivered(1), outcome: "routing-refused" }],
+        }),
+      }),
+      {},
+      /does not pass \(agent-acted: NO_DELIVERED_ACTION\)/,
+    ],
+    [
+      "the gate did not fire (no recorded gate check)",
+      () => ({ plumbingDir: plumbingDir(sha, { gateCheck: null }) }),
+      {},
+      /does not pass \(gate-fired: GATE_CHECK_MISSING\)/,
+    ],
+    [
+      "the evaluator did not score (ungradable)",
+      () => ({
+        plumbingDir: plumbingDir(sha, { grades: [{ ...passingGrade(), status: "ungradable" }] }),
+      }),
+      {},
+      /does not pass \(evaluator-scored: GRADE_UNSCORED\)/,
+    ],
+    [
+      "a simulated plumbing run",
+      () => ({ plumbingDir: plumbingDir(sha, { simulated: true }) }),
+      {},
+      /does not pass \(SIMULATED_RUN\)/,
+    ],
+    [
+      "a passing check for ANOTHER plan hash",
+      () => ({ plumbingDir: plumbingDir("a".repeat(64)) }),
+      {},
+      new RegExp(`for plan a{64}, not this launch's plan ${sha}`),
+    ],
+    [
+      "a passing check on ANOTHER trial base",
+      () => ({ plumbingDir: plumbingDir(sha, { trialBase: "trial-base-v2" }) }),
+      {},
+      new RegExp(`ran on trial base trial-base-v2, not this launch's ${FIXTURE_TRIAL_BASE}`),
+    ],
+    [
+      "MYCO_TRIAL_SNAPSHOT set (the trial base is not the recorded default)",
+      () => ({}),
+      { env: { PATH: "/bin", MYCO_TRIAL_SNAPSHOT: FIXTURE_TRIAL_BASE } },
+      /MYCO_TRIAL_SNAPSHOT is set/,
+    ],
+  ];
+  for (const [name, over, depOver, why] of cases)
+    it(name, async () => {
+      const vm = fakeVm();
+      const claude = ok();
+      const out = join(tmp(), "never-created");
+      const r = await launchR1Live(r1Opts(cfg, out, over()), deps(vm, claude, depOver));
+      expect(r.exitCode).toBe(EXIT.refused);
+      expect(r.refusals.join("\n")).toMatch(why);
+      expect(r.refusals).toHaveLength(1);
+      expect(r.result).toBeNull();
+      expect(vm.built).toBe(0);
+      expect(claude.calls).toEqual([]);
+      expect(existsSync(out)).toBe(false);
+    });
+
+  it("the plumbing directory is never the measured run's own directory", async () => {
+    const pdir = plumbingDir(sha);
+    const vm = fakeVm();
+    const r = await launchR1Live(r1Opts(cfg, pdir, { plumbingDir: pdir }), deps(vm, ok()));
+    expect(r.exitCode).toBe(EXIT.refused);
+    expect(r.refusals.join("\n")).toMatch(/the measured run's own directory/);
+    expect(vm.built).toBe(0);
+  });
+
+  it("the A/B launch (live Windows-path trials) is held to the same precondition", async () => {
+    const LOADED = loadPrereg(ROOT);
+    const abSha = abPlanSha256(LOADED, 0, PUBLISHED);
+    let ran = 0;
+    const base = {
+      loaded: LOADED,
+      stage: 0 as const,
+      published: PUBLISHED,
+      outRoot: tmp(),
+      repoRoot: ROOT,
+      oracleSources: SOURCES,
+      launchRealTrials: true,
+      planSha256: abSha,
+    };
+    const seams = {
+      refusals: () => [],
+      runStage: (async () => {
+        ran++;
+        throw new Error("must not run");
+      }) as unknown as typeof runAbStage,
+    };
+    for (const [pd, why] of [
+      [undefined, /no plumbing check/],
+      [plumbingDir(sha), /not this launch's plan/],
+      [plumbingDir(abSha, { gateCheck: null }), /gate-fired: GATE_CHECK_MISSING/],
+      // #770: the arm's own trialSnapshot is the base the check must have run on.
+      [plumbingDir(abSha, { trialBase: "trial-base-v2" }), /ran on trial base trial-base-v2/],
+    ] as const) {
+      const vm = fakeVm();
+      const r = await launchAbLive({ ...base, plumbingDir: pd }, deps(vm, ok()), seams);
+      expect(r.exitCode).toBe(EXIT.refused);
+      expect(r.refusals.join("\n")).toMatch(why);
+      expect(vm.built).toBe(0);
+    }
+    expect(ran).toBe(0);
+  });
+});
+
 describe("#770: the R1 launch resets onto the plan's snapshot and records it on every row", () => {
   it("every reset is named the config's trialSnapshot, and every decided row records it", async () => {
     const vm = fakeVm();
@@ -2779,5 +3127,37 @@ describe("#770: the R1 launch resets onto the plan's snapshot and records it on 
     const ends = ledgerEnds(out);
     expect(ends.map((e) => e.outcome)).toEqual(["decided", "decided"]);
     expect(ends.map((e) => e.armRow?.trialSnapshot)).toEqual(["trial-base-v7", "trial-base-v7"]);
+  });
+});
+
+describe("#756 x #770: the plumbing trial base is the plan's trialSnapshot, not the script default", () => {
+  it("the plumbing launch records the plan's snapshot; a check on another base never unlocks it", async () => {
+    const vm = fakeVm();
+    const claude = fakeClaude(() => ({ stdout: resultJson("Edited.\nDONE") }), actingAgent(vm));
+    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v7" };
+    expect(FIXTURE_TRIAL_BASE).not.toBe("trial-base-v7");
+    const pdir = join(tmp(), "plumbing");
+    const r = await launchR1Plumbing(plumbOpts(cfg, pdir), deps(vm, claude));
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(vm.resetSnapshots).toEqual(["trial-base-v7"]);
+    expect(loadLedger(join(pdir, PROGRESS_FILE)).header?.plumbing).toEqual({
+      planSha256: configSha256(cfg),
+      trialBase: "trial-base-v7",
+    });
+    expect(ledgerEnds(pdir)[0]?.armRow?.trialSnapshot).toBe("trial-base-v7");
+    expect(r.plumbing?.errors).toEqual([]);
+    // A passing check for the same plan hash, recorded on the script's default base, is refused.
+    const onDefault = plumbingDir(configSha256(cfg), { trialBase: FIXTURE_TRIAL_BASE });
+    const refused = await launchR1Live(
+      r1Opts(cfg, tmp(), { plumbingDir: onDefault }),
+      deps(
+        fakeVm(),
+        fakeClaude(() => ({ stdout: resultJson("x\nDONE") })),
+      ),
+    );
+    expect(refused.exitCode).toBe(EXIT.refused);
+    expect(refused.refusals.join("\n")).toMatch(
+      new RegExp(`ran on trial base ${FIXTURE_TRIAL_BASE}, not this launch's trial-base-v7`),
+    );
   });
 });
