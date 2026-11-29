@@ -7,12 +7,21 @@
  * (`src/m2/provenance.ts`: SIMULATED and EXPERIMENT markers, experiment rows, planners outside
  * `EVIDENCE_PLANNERS`). On top of that, the site refuses:
  *
+ *  - a pack whose files are not ALL pinned by SHA-256 in its committed digest manifest
+ *    (`<PACKS_ROOT>/pack-digests/<pack>.sha256`, `digestManifestErrors`). The manifest lists
+ *    every file of the pack, at any depth, and its attempt anchor, in `sha256sum` format with
+ *    paths relative to `PACKS_ROOT`, so `sha256sum -c` checks it with no Myco code. A pack
+ *    without one, or with any file missing, extra or changed, yields no number. The R1 ledger
+ *    pin counts in addition (through `checkPack`), never instead;
+ *  - a marker file that names a non-result run (`NON_RESULT_MARKERS`) ANYWHERE in the pack, at
+ *    any depth (`runs/SIMULATED`, `runs/0/SIMULATED`), as a file or a directory, in any case;
+ *  - a non-result label in the pack's directory name or in any of its paths, trial keys,
+ *    cause details, grade reasons or README (`./results.ts`: identifiers are read for a label
+ *    anywhere in them, prose for a label written in upper case);
  *  - a corrections A/B pack (`myco.m2.ab-pack/1`): experiment-only by its manifest;
- *  - a marker file that names a non-result run (`NON_RESULT_MARKERS`) and a pack whose
- *    directory name carries a non-result label (`m2-smoke-...`, `m2-mock-...`);
  *  - grade rows from any grader other than the committed one (`SiteGrader.version`), or from more
  *    than one grader; arm rows from more than one task set or more than one model;
- *  - a pack file that is uncommitted or modified in the working tree (`uncommittedPackPaths`).
+ *  - a symlink or other non-file entry anywhere under `PACKS_ROOT` in the commit.
  *
  * Every pack yields its result rows (`SiteResultRow`), whether or not it passed, so the row
  * rule (`./results.ts`) judges them too; the build refuses on any finding from either.
@@ -21,7 +30,7 @@
  * pack that copies real task rows under a Claude planner id passes these checks; the task-set
  * admission allowlist and review are the guard against that, not this module.
  */
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -29,16 +38,17 @@ import { AB_PACK_SCHEMA } from "../../m2/ab-pack.ts";
 import { checkPack, type PackResult, readPack } from "../../m2/evidence.ts";
 import { EXPERIMENT_FILE, packProvenanceErrors } from "../../m2/provenance.ts";
 import { COST_BASIS } from "../check.ts";
-import { type CommitReader, sha256Hex } from "../release/package.ts";
-import { nonResultLabel, type SiteResultRow } from "./results.ts";
+import { type CommitReader, ReleaseRefusal, sha256Hex } from "../release/package.ts";
+import { nonResultLabel, nonResultMarking, PACKS_ROOT, type SiteResultRow } from "./results.ts";
 
-/** Where the committed packs live (the M2 pack CLI's default root). */
-export const PACKS_ROOT = "docs/research/experiments";
+export { PACKS_ROOT };
 /** A pack is a directory under `PACKS_ROOT` whose name starts with this. */
 export const PACK_PREFIX = "m2-";
 /** The host-side attempt anchors, one `<pack>.jsonl` each (`anchorPathFor`). */
 export const ANCHORS_DIR = "attempt-anchors";
-/** Marker files that make a pack directory a non-result run, whatever its numbers say. */
+/** The per-pack digest manifests, one `<pack>.sha256` each (`digestManifest`). */
+export const DIGESTS_DIR = "pack-digests";
+/** Marker files that make a pack a non-result run, whatever its numbers say, at any depth. */
 export const NON_RESULT_MARKERS: readonly string[] = [
   "SIMULATED",
   EXPERIMENT_FILE,
@@ -62,34 +72,18 @@ export function validateRunsLive(runsDir: string, expect: number) {
   return { ok: out.status === 0, detail: `validate-live exit ${out.status}: ${tail}` };
 }
 
-/** Whether a repo path belongs to a pack or to an attempt anchor. */
+/** Whether a repo path belongs to a pack, an attempt anchor or a digest manifest. */
 export function isPackPath(path: string): boolean {
   if (!path.startsWith(`${PACKS_ROOT}/`)) return false;
   const [top, ...rest] = path.slice(PACKS_ROOT.length + 1).split("/");
-  return rest.length > 0 && (top?.startsWith(PACK_PREFIX) === true || top === ANCHORS_DIR);
+  return (
+    rest.length > 0 &&
+    (top?.startsWith(PACK_PREFIX) === true || top === ANCHORS_DIR || top === DIGESTS_DIR)
+  );
 }
 
-/**
- * Pack and anchor paths that are untracked, modified, staged or deleted in the working tree at
- * `repoDir`: evidence the build cannot read from a commit, so it refuses rather than ignore it.
- */
-export function uncommittedPackPaths(repoDir: string): string[] {
-  const out = execFileSync(
-    "git",
-    ["-C", repoDir, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", PACKS_ROOT],
-    { maxBuffer: 64 * 1024 * 1024 },
-  ).toString("utf8");
-  const items = out.split("\0");
-  const paths: string[] = [];
-  for (let i = 0; i < items.length; i++) {
-    const e = items[i] as string;
-    if (e.length < 4) continue;
-    paths.push(e.slice(3));
-    // A rename or copy is followed by its source path.
-    if (e[0] === "R" || e[0] === "C") i++;
-  }
-  return paths.filter(isPackPath).sort();
-}
+/** The committed digest manifest of pack `name`. */
+export const digestManifestPath = (name: string) => `${PACKS_ROOT}/${DIGESTS_DIR}/${name}.sha256`;
 
 /** The committed grader the site states on every row. */
 export interface SiteGrader {
@@ -101,7 +95,10 @@ export interface SiteGrader {
 /** One pack the build read. */
 export interface PackReport {
   readonly pack: string;
+  /** The pack's digest: the SHA-256 of its digest manifest (`packDigest`). */
   readonly sha256: string;
+  /** The digest manifest that pins the pack's files. */
+  readonly digests: string;
   readonly files: number;
 }
 
@@ -113,16 +110,90 @@ export interface CollectedPacks {
   readonly refusals: readonly string[];
 }
 
+/** A pack file as the build reads it: its repo path and its committed bytes. */
+export interface PackFile {
+  readonly path: string;
+  readonly bytes: Uint8Array;
+}
+
+const byPath = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+const belowRoot = (path: string) => path.slice(PACKS_ROOT.length + 1);
+/** A path `sha256sum` lists as written (it escapes a backslash or a newline). */
+const plainPath = (path: string) => !/[\\\n\r]/.test(path);
+
 /**
- * SHA-256 over a pack's committed files: one `<sha256>  <path>` line per file, sorted by path.
- * Changing, adding or removing any file changes it.
+ * The canonical digest manifest of a pack's files: one `<sha256>  <path>` line per file, the
+ * path relative to `PACKS_ROOT`, sorted by path, each line ending in `\n`. It is what
+ * `cd <PACKS_ROOT> && sha256sum <files sorted by path>` prints, and `sha256sum -c` checks it.
  */
-export function packDigest(files: readonly { path: string; bytes: Uint8Array }[]): string {
-  const lines = [...files]
-    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
-    .map((f) => `${sha256Hex(f.bytes)}  ${f.path}\n`)
+export function digestManifest(files: readonly PackFile[]): string {
+  return [...files]
+    .sort((a, b) => byPath(a.path, b.path))
+    .map((f) => `${sha256Hex(f.bytes)}  ${belowRoot(f.path)}\n`)
     .join("");
-  return sha256Hex(new TextEncoder().encode(lines));
+}
+
+/** The pack's digest: the SHA-256 of its canonical digest manifest. */
+export function packDigest(files: readonly PackFile[]): string {
+  return sha256Hex(new TextEncoder().encode(digestManifest(files)));
+}
+
+const MANIFEST_LINE = /^([0-9a-f]{64}) {2}([^\\\r]+)$/;
+
+/**
+ * Why the committed digest manifest `manifest` does not pin exactly `files` (every file of the
+ * pack and its anchor); empty when it does. It must be byte-identical to `digestManifest(files)`,
+ * so the digest the page shows is both the manifest's SHA-256 and a function of every byte of
+ * every file. Findings name paths and lines, never content.
+ */
+export function digestManifestErrors(
+  manifest: Uint8Array | undefined,
+  files: readonly PackFile[],
+): string[] {
+  if (manifest === undefined)
+    return [
+      "no committed digest manifest: a pack yields a number only when every one of its files is pinned by SHA-256",
+    ];
+  const errors: string[] = [];
+  for (const f of files)
+    if (!plainPath(f.path))
+      errors.push(`${belowRoot(f.path)}: a path sha256sum cannot list as written`);
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(manifest);
+  } catch {
+    return [...errors, "the digest manifest is not UTF-8 text"];
+  }
+  const lines = text.split("\n");
+  if (lines.pop() !== "") errors.push("the digest manifest does not end with a newline");
+  const pinned = new Map<string, string>();
+  lines.forEach((line, i) => {
+    const m = MANIFEST_LINE.exec(line);
+    if (m === null) {
+      errors.push(`digest manifest line ${i + 1} is not "<sha256>  <path>"`);
+      return;
+    }
+    const [, digest, path] = m as unknown as [string, string, string];
+    if (pinned.has(path)) errors.push(`the digest manifest pins ${path} twice`);
+    pinned.set(path, digest);
+  });
+  const held = new Set<string>();
+  for (const f of files) {
+    const path = belowRoot(f.path);
+    held.add(path);
+    const digest = pinned.get(path);
+    if (digest === undefined) errors.push(`${path} is not pinned by the digest manifest`);
+    else if (digest !== sha256Hex(f.bytes))
+      errors.push(`${path} does not match its pinned SHA-256`);
+  }
+  for (const path of pinned.keys())
+    if (!held.has(path))
+      errors.push(`the digest manifest pins ${path}, which the commit does not hold`);
+  if (errors.length === 0 && text !== digestManifest(files))
+    errors.push(
+      'the digest manifest is not in canonical form: one "<sha256>  <path>" line per file, sorted by path',
+    );
+  return errors;
 }
 
 const pct = (x: number) => `${(x * 100).toFixed(1)}%`;
@@ -246,10 +317,91 @@ function manifestSchema(bytes: Uint8Array | undefined): unknown {
   }
 }
 
+/** Every marker (`NON_RESULT_MARKERS`) among the pack-relative `rels`, at any depth, any case. */
+export function markerErrors(rels: readonly string[]): string[] {
+  const errors: string[] = [];
+  for (const rel of rels)
+    for (const segment of rel.split("/")) {
+      const marker = NON_RESULT_MARKERS.find((m) => m === segment.toUpperCase());
+      if (marker !== undefined)
+        errors.push(
+          `the pack holds the marker ${marker} at ${rel}: a non-result run is never a result`,
+        );
+    }
+  return errors;
+}
+
+const field = (row: unknown, key: string): unknown =>
+  row !== null && typeof row === "object" ? (row as Record<string, unknown>)[key] : undefined;
+
+/**
+ * Non-result labels in what a pack carries besides its numbers: its file paths, the trial keys
+ * of its arm and grade rows (identifiers: a label anywhere), and its cause details, grade
+ * reasons and README (prose: a label written in upper case). One finding per place, with the
+ * first label found and how many values carry one.
+ */
+export function labelErrors(
+  rels: readonly string[],
+  arm: readonly unknown[],
+  grades: readonly unknown[],
+  readme: Uint8Array | undefined,
+): string[] {
+  const errors: string[] = [];
+  const tally = (
+    where: string,
+    values: readonly unknown[],
+    find: (text: string) => string | null,
+  ) => {
+    let count = 0;
+    let first: string | null = null;
+    for (const v of values) {
+      const label = typeof v === "string" ? find(v) : null;
+      if (label === null) continue;
+      count++;
+      first ??= label;
+    }
+    if (first !== null)
+      errors.push(
+        `${count} ${where} carry a non-result label (first: "${first}"): such numbers are never results`,
+      );
+  };
+  tally("file path(s)", rels, nonResultLabel);
+  tally(
+    "arm row trial key(s)",
+    arm.map((r) => field(r, "trialKey")),
+    nonResultLabel,
+  );
+  tally(
+    "grade row trial key(s)",
+    grades.map((r) => field(r, "trialKey")),
+    nonResultLabel,
+  );
+  tally(
+    "arm row cause detail(s)",
+    arm.map((r) => field(field(r, "cause"), "detail")),
+    nonResultMarking,
+  );
+  tally(
+    "grade reason(s)",
+    grades.flatMap((r) => {
+      const reasons = field(r, "reasons");
+      return Array.isArray(reasons) ? reasons : [];
+    }),
+    nonResultMarking,
+  );
+  if (readme !== undefined)
+    tally("README.md line(s)", new TextDecoder().decode(readme).split("\n"), nonResultMarking);
+  return errors;
+}
+
+const firstLine = (e: unknown) =>
+  (e instanceof Error ? e.message : String(e)).split("\n")[0] ?? "unknown error";
+
 /**
  * Reads every committed pack under `PACKS_ROOT` from `reader`, materialises it (and its
  * anchor) in a private temp directory, and checks it. Returns the packs, their rows and the
- * pack-level findings.
+ * pack-level findings. A symlink under `PACKS_ROOT` or a pack that cannot be checked is a
+ * finding, never an uncaught error.
  */
 export function collectPacks(
   reader: Pick<CommitReader, "list" | "read">,
@@ -259,85 +411,116 @@ export function collectPacks(
     expect: number,
   ) => { ok: boolean; detail: string } = validateRunsLive,
 ): CollectedPacks {
+  const packs: PackReport[] = [];
+  const rows: SiteResultRow[] = [];
+  const refusals: string[] = [];
+  let listed: string[];
+  try {
+    listed = reader.list(`${PACKS_ROOT}/`);
+  } catch (e) {
+    if (!(e instanceof ReleaseRefusal)) throw e;
+    return { packs, rows, refusals: e.findings.map((f) => `${PACKS_ROOT}: ${f}`) };
+  }
   const byPack = new Map<string, string[]>();
   const anchors = new Map<string, string>();
-  for (const path of reader.list(`${PACKS_ROOT}/`)) {
+  const digests = new Map<string, string>();
+  for (const path of listed) {
     if (!isPackPath(path)) continue;
-    const [top, ...rest] = path.slice(PACKS_ROOT.length + 1).split("/") as [string, ...string[]];
-    if (top === ANCHORS_DIR) {
-      if (rest.length === 1 && (rest[0] as string).endsWith(".jsonl"))
-        anchors.set((rest[0] as string).slice(0, -".jsonl".length), path);
+    const [top, ...rest] = belowRoot(path).split("/") as [string, ...string[]];
+    if (top === ANCHORS_DIR || top === DIGESTS_DIR) {
+      const ext = top === ANCHORS_DIR ? ".jsonl" : ".sha256";
+      const leaf = rest.join("/");
+      if (rest.length === 1 && leaf.endsWith(ext))
+        (top === ANCHORS_DIR ? anchors : digests).set(leaf.slice(0, -ext.length), path);
       continue;
     }
     byPack.set(top, [...(byPack.get(top) ?? []), path]);
   }
-  const packs: PackReport[] = [];
-  const rows: SiteResultRow[] = [];
-  const refusals: string[] = [];
   if (byPack.size === 0) return { packs, rows, refusals };
 
   const tmp = mkdtempSync(join(tmpdir(), "myco-site-packs-"));
+  const collectOne = (name: string, packPath: string, packPaths: readonly string[]): void => {
+    const anchor = anchors.get(name);
+    const paths = [...packPaths, ...(anchor === undefined ? [] : [anchor])];
+    const files: PackFile[] = paths.map((path) => ({ path, bytes: reader.read(path) }));
+    for (const f of files) {
+      const dest = join(tmp, belowRoot(f.path));
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, f.bytes, { flag: "wx" });
+    }
+    const manifestPath = digests.get(name);
+    const sha256 = packDigest(files);
+    packs.push({
+      pack: packPath,
+      sha256,
+      digests: digestManifestPath(name),
+      files: files.length,
+    });
+    const errors: string[] = digestManifestErrors(
+      manifestPath === undefined ? undefined : reader.read(manifestPath),
+      files,
+    ).map((e) => `digests (${digestManifestPath(name)}): ${e}`);
+    const label = nonResultLabel(name);
+    if (label !== null)
+      errors.push(`the pack's name carries the non-result label "${label}": never a result`);
+    const rels = packPaths.map((p) => p.slice(packPath.length + 1));
+    errors.push(...markerErrors(rels));
+    const schema = manifestSchema(files.find((f) => f.path === `${packPath}/pack.json`)?.bytes);
+    if (schema === AB_PACK_SCHEMA) {
+      errors.push(
+        "a corrections A/B pack (myco.m2.ab-pack/1) is experiment-only and never a site result",
+      );
+      refusals.push(...errors.map((e) => `${packPath}: ${e}`));
+      return;
+    }
+    const dir = join(tmp, name);
+    const input = readPack(dir, validateRuns);
+    const result = checkPack(input);
+    errors.push(...result.errors);
+    errors.push(...packProvenanceErrors(dir, input.arm).map((e) => `provenance: ${e}`));
+    errors.push(
+      ...labelErrors(
+        rels,
+        input.arm,
+        input.grades,
+        files.find((f) => f.path === `${packPath}/README.md`)?.bytes,
+      ),
+    );
+
+    const taskSet = single(input.arm, "taskSetVersion");
+    const model = single(input.arm, "plannerModelId");
+    const graded = single(input.grades, "graderVersion");
+    if (taskSet.value === null)
+      errors.push(`arm rows name ${taskSet.seen.length} task sets: a result names exactly one`);
+    if (model.value === null)
+      errors.push(`arm rows name ${model.seen.length} planner models: a result names exactly one`);
+    if (graded.value !== grader.version)
+      errors.push(
+        `grade rows name grader ${graded.seen.join(", ") || "none"}, not the committed ${grader.version}`,
+      );
+    rows.push(
+      ...rowsFromPack(result, {
+        pack: packPath,
+        packSha256: sha256,
+        taskSet: taskSet.value ?? "",
+        model: model.value ?? "",
+        grader:
+          graded.value === grader.version
+            ? `${grader.version}, independent (code sha256 ${grader.closureSha256.slice(0, 16)})`
+            : "",
+        mode: result.benchmark.provenance === "evidence" ? "live" : "mock",
+      }),
+    );
+    refusals.push(...errors.map((e) => `${packPath}: ${e}`));
+  };
   try {
     for (const name of [...byPack.keys()].sort()) {
       const packPath = `${PACKS_ROOT}/${name}`;
-      const anchor = anchors.get(name);
-      const paths = [...(byPack.get(name) as string[]), ...(anchor === undefined ? [] : [anchor])];
-      const files = paths.map((path) => ({ path, bytes: reader.read(path) }));
-      for (const f of files) {
-        const dest = join(tmp, f.path.slice(PACKS_ROOT.length + 1));
-        mkdirSync(dirname(dest), { recursive: true });
-        writeFileSync(dest, f.bytes, { flag: "wx" });
+      try {
+        collectOne(name, packPath, byPack.get(name) as string[]);
+      } catch (e) {
+        refusals.push(`${packPath}: the pack could not be checked: ${firstLine(e)}`);
       }
-      const sha256 = packDigest(files);
-      packs.push({ pack: packPath, sha256, files: files.length });
-      const errors: string[] = [];
-      const label = nonResultLabel(name);
-      if (label !== null)
-        errors.push(`the pack's name carries the non-result label "${label}": never a result`);
-      for (const marker of NON_RESULT_MARKERS)
-        if (paths.includes(`${packPath}/${marker}`))
-          errors.push(`the pack carries a ${marker} marker: a non-result run is never a result`);
-      const schema = manifestSchema(files.find((f) => f.path === `${packPath}/pack.json`)?.bytes);
-      if (schema === AB_PACK_SCHEMA) {
-        errors.push(
-          "a corrections A/B pack (myco.m2.ab-pack/1) is experiment-only and never a site result",
-        );
-        refusals.push(...errors.map((e) => `${packPath}: ${e}`));
-        continue;
-      }
-      const dir = join(tmp, name);
-      const input = readPack(dir, validateRuns);
-      const result = checkPack(input);
-      errors.push(...result.errors);
-      errors.push(...packProvenanceErrors(dir, input.arm).map((e) => `provenance: ${e}`));
-
-      const taskSet = single(input.arm, "taskSetVersion");
-      const model = single(input.arm, "plannerModelId");
-      const graded = single(input.grades, "graderVersion");
-      if (taskSet.value === null)
-        errors.push(`arm rows name ${taskSet.seen.length} task sets: a result names exactly one`);
-      if (model.value === null)
-        errors.push(
-          `arm rows name ${model.seen.length} planner models: a result names exactly one`,
-        );
-      if (graded.value !== grader.version)
-        errors.push(
-          `grade rows name grader ${graded.seen.join(", ") || "none"}, not the committed ${grader.version}`,
-        );
-      rows.push(
-        ...rowsFromPack(result, {
-          pack: packPath,
-          packSha256: sha256,
-          taskSet: taskSet.value ?? "",
-          model: model.value ?? "",
-          grader:
-            graded.value === grader.version
-              ? `${grader.version}, independent (code sha256 ${grader.closureSha256.slice(0, 16)})`
-              : "",
-          mode: result.benchmark.provenance === "evidence" ? "live" : "mock",
-        }),
-      );
-      refusals.push(...errors.map((e) => `${packPath}: ${e}`));
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

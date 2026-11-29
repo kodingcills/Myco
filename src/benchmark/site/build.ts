@@ -13,14 +13,18 @@
  *    (`./packs.ts`) whose rows pass the result rule (`./results.ts`). With none, the table says
  *    "No verified results yet" and shows no number.
  *
- * Fail closed: ANY finding (an uncommitted pack file, a pack that fails its check or carries a
- * non-result marker, a refused row, a task set or grader the release walk refuses, a leak in
- * the output) refuses the whole build, lists every finding, and writes nothing. The output is
- * leak-scanned with the release's scan (`assertClean`: host paths, this machine's user and host
- * names, configured identity strings, secret-shaped strings). The same commit gives the same
- * bytes on any machine.
+ * Fail closed: ANY finding (a pack that is not digest-pinned, fails its check or carries a
+ * non-result marker or label, a refused row, a task set or grader the release walk refuses, a
+ * leak in the output) refuses the whole build, lists every finding, and writes nothing. The
+ * output is leak-scanned with the release's scan (`assertClean`: host paths, this machine's user
+ * and host names, configured identity strings, secret-shaped strings). Every file is written
+ * with mode 0644, whatever the umask.
+ *
+ * Same commit, same bytes: this module reads its data from `o.reader`'s commit, and the CLI
+ * (`scripts/benchmark-site.ts`) runs it only from a clean checkout of that very commit
+ * (`./checkout.ts`), so the rules it runs are that commit's too.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { GRADER_VERSION } from "../grade/grade.ts";
 import { PUBLISHED_TASK_SETS, parsePublishedTasks } from "../published-tasks.ts";
 import {
@@ -45,6 +49,16 @@ import {
 
 /** The grader CLI whose import closure the site digests. */
 export const GRADER_CLI = "scripts/benchmark-grade.ts";
+/**
+ * Where a module of the grader CLI's closure may live: the CLI itself, the grader's own
+ * directory and the schemas. Any other import (another script, a gate module) refuses the
+ * build, which is what lets the page say the grader shares no code with the gate.
+ */
+export const SITE_GRADER_TREES: readonly string[] = [
+  GRADER_CLI,
+  "src/benchmark/grade/",
+  "schemas/",
+];
 /**
  * The public pages rendered as the methodology, in page order: the release bundle's own three
  * (`RELEASE_REPO_FILES`). `reproduce-linux.md` is left out, as the release leaves it out: its
@@ -74,8 +88,6 @@ export interface SiteOptions {
   /** The commit to build from (`gitReader`). */
   readonly reader: CommitReader;
   readonly outDir: string;
-  /** Pack paths uncommitted in the working tree (`uncommittedPackPaths`); each is refused. */
-  readonly uncommitted?: readonly string[];
   /** TEST SEAM: the task-set allowlist. Production callers never pass it. */
   readonly admitted?: Readonly<Record<string, AdmittedTaskSet>>;
   /** validate-live over a pack's run directories (default: the M2 pack CLI's). */
@@ -93,8 +105,11 @@ export interface SiteResult {
 
 const pageId = (file: string) => `doc-${file.replace(/\.md$/, "")}`;
 
-/** In-site links for the public pages; other links keep their label only (no repo URL). */
-function linkFor(href: string, label: string): string {
+/**
+ * In-site links for the public pages, and plain `https:` links; any other link (a repo path,
+ * `javascript:`, `data:`, an href that would break out of the attribute) keeps its label only.
+ */
+export function siteLink(href: string, label: string): string {
   const [file, frag] = href.split("#", 2) as [string, string | undefined];
   if (PUBLIC_PAGES.includes(file)) return `<a href="#${pageId(file)}">${label}</a>`;
   if (file === "" && frag !== undefined) return label;
@@ -106,8 +121,6 @@ function linkFor(href: string, label: string): string {
 function gather(o: SiteOptions) {
   const findings: string[] = [];
   const { reader } = o;
-  for (const p of o.uncommitted ?? [])
-    findings.push(`${p}: uncommitted pack file: commit it or remove it (the site reads a commit)`);
 
   const version = RELEASE_TASK_SET;
   const pub = PUBLISHED_TASK_SETS[version];
@@ -130,7 +143,7 @@ function gather(o: SiteOptions) {
 
   let modules: { path: string; sha256: string }[] = [];
   try {
-    modules = graderClosure(reader, [GRADER_CLI]).map((path) => ({
+    modules = graderClosure(reader, [GRADER_CLI], SITE_GRADER_TREES).map((path) => ({
       path,
       sha256: sha256Hex(reader.read(path)),
     }));
@@ -151,7 +164,7 @@ function gather(o: SiteOptions) {
       continue;
     }
     const md = new TextDecoder().decode(reader.read(path));
-    pages.push({ id: pageId(file), file, html: markdownToHtml(md, linkFor, 1) });
+    pages.push({ id: pageId(file), file, html: markdownToHtml(md, siteLink, 1) });
   }
 
   const collected = collectPacks(
@@ -210,8 +223,12 @@ export function buildSite(o: SiteOptions): SiteResult {
   }
   assertFreshOut(o.outDir);
   mkdirSync(o.outDir, { recursive: true });
-  for (const f of files)
-    writeFileSync(destinationInside(o.outDir, f.path), f.bytes, { flag: "wx" });
+  for (const f of files) {
+    const dest = destinationInside(o.outDir, f.path);
+    writeFileSync(dest, f.bytes, { flag: "wx" });
+    // The umask narrows the mode `writeFileSync` asks for; set it outright.
+    chmodSync(dest, 0o644);
+  }
   return {
     commit: o.reader.commit,
     outDir: o.outDir,

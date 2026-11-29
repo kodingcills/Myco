@@ -179,7 +179,11 @@ export interface SiteView {
     readonly closureSha256: string;
     readonly modules: readonly { readonly path: string; readonly sha256: string }[];
   };
-  readonly packs: readonly { readonly pack: string; readonly sha256: string }[];
+  readonly packs: readonly {
+    readonly pack: string;
+    readonly sha256: string;
+    readonly digests: string;
+  }[];
   readonly admittedTaskSets: readonly string[];
   readonly rows: readonly SiteResultRow[];
   readonly pages: readonly SitePage[];
@@ -208,12 +212,17 @@ function resultsSection(v: SiteView): string {
   const packs =
     v.packs.length === 0
       ? "none committed"
-      : v.packs.map((p) => `${escapeHtml(p.pack)} (<code>${p.sha256}</code>)`).join(", ");
+      : v.packs
+          .map(
+            (p) =>
+              `${escapeHtml(p.pack)} (<code>${escapeHtml(p.sha256)}</code>, the SHA-256 of <code>${escapeHtml(p.digests)}</code>)`,
+          )
+          .join(", ");
   const admitted =
     v.admittedTaskSets.length === 0 ? "none yet" : escapeHtml(v.admittedTaskSets.join(", "));
   const facts = `<ul><li>Evidence packs read: ${packs}</li><li>Task sets admitted for public results: ${admitted}</li></ul>`;
   const rule =
-    "<p>A number appears here only when it is recomputed at build time from a committed, digest-verified M2 evidence pack of live runs, and only for an admitted task set. Every line states its task set, n, model, baseline, grader, and live or mock. Mock, simulated, smoke, plumbing, experiment and test-fixture numbers are refused, and the build fails on any of them.</p>";
+    "<p>A number appears here only when it is recomputed at build time from a committed, digest-verified M2 evidence pack of live runs, and only for an admitted task set. Digest-verified: every file of the pack, and its attempt anchor, is pinned by SHA-256 in the pack's committed digest manifest (<code>docs/research/experiments/pack-digests/&lt;pack&gt;.sha256</code>, checkable with <code>sha256sum -c</code> from <code>docs/research/experiments</code>), and the build refuses a pack with any file missing, extra or changed. The digest shown for a pack is the SHA-256 of that manifest. Every line states its task set, n, model, baseline, grader, and live or mock. Mock, simulated, smoke, plumbing, experiment and test-fixture numbers are refused, and the build fails on any of them.</p>";
   if (v.rows.length === 0)
     return `<div class="pending" role="status"><p><strong>No verified results yet.</strong></p>${rule}${facts}</div>`;
   const head = RESULT_COLUMNS.map(([h]) => `<th>${h}</th>`).join("");
@@ -254,6 +263,7 @@ function graderSection(v: SiteView): string {
     .join("");
   return [
     `<p><code>${escapeHtml(g.version)}</code>, the independent grader. It reads only the saved document, the pristine task file and the task's intent; it never sees the agent's claim, the arm or any gate verdict (grading protocol, section 1, below).</p>`,
+    `<p>It shares no code with the gate. Every module below is <code>${escapeHtml(g.entry)}</code> itself or lies in <code>src/benchmark/grade/</code> or <code>schemas/</code>, and this build refuses any other import. The repository's independence test (<code>test/benchmark/independence.test.ts</code>) also fails if a grader module imports anything outside the grader directory (Node built-ins aside), names a gate module, or reaches a process launcher.</p>`,
     `<p>Code: <code>${escapeHtml(g.entry)}</code> and every module it imports, SHA-256 <code>${g.closureSha256}</code> over the list below.</p>`,
     `<details><summary>Grader modules</summary><div class="scroll"><table><thead><tr><th>Module</th><th>SHA-256</th></tr></thead><tbody>${mods}</tbody></table></div></details>`,
   ].join("\n");

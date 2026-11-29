@@ -22,6 +22,9 @@
  */
 import { EVIDENCE_PLANNERS } from "../check.ts";
 
+/** Where the committed evidence packs live (the M2 pack CLI's default root). */
+export const PACKS_ROOT = "docs/research/experiments";
+
 /** The scorecard rows the site can show (`src/m2/evidence.ts`). */
 export const SITE_ROWS = ["R1", "R2", "R3", "R7"] as const;
 export type SiteRow = (typeof SITE_ROWS)[number];
@@ -61,41 +64,81 @@ export interface SiteResultRow {
   readonly bar: "met" | "not met";
   /** The pack the number is recomputed from (repo path). */
   readonly pack: string;
-  /** SHA-256 over the pack's committed files (`packDigest`). */
+  /**
+   * The pack's digest: the SHA-256 of its committed digest manifest, which pins every file of
+   * the pack by SHA-256 (`packDigest`, `./packs.ts`).
+   */
   readonly packSha256: string;
 }
 
 /**
- * Words that mark a number as not a result. Matched case-insensitively on word boundaries
- * (`-` and `_` count as boundaries, so `m2-smoke-r1` and `SIMULATED_RUN` are caught).
+ * Words that mark a number as not a result, matched case-insensitively ANYWHERE in an
+ * identifier (a pack name, a path, a trial key, a model id, a row field), so a label glued to
+ * other letters or digits is caught too: `m2-mock2`, `m2-smoketest`, `SIMULATED_RUN`,
+ * `fx-synthetic`. `dry-run` also matches `dryrun`, `dry_run` and `dry run`.
  */
 export const NON_RESULT_LABELS: readonly string[] = [
   "mock",
-  "mocked",
-  "simulated",
-  "simulation",
+  "simulat",
   "smoke",
   "plumbing",
   "experiment",
-  "experimental",
   "dry-run",
-  "dryrun",
-  "dry run",
   "fixture",
-  "synthetic",
+  "synth",
   "placeholder",
+  "test",
+  "fake",
+  "stub",
+  "demo",
 ];
+/**
+ * Short labels, matched only as a whole run of letters (digits and punctuation around them are
+ * fine: `m2-r1-sim`, `sim2`, `dry-fc-v1-001`), since they are common inside ordinary words.
+ */
+export const NON_RESULT_TOKENS: readonly string[] = ["sim", "sims", "dry"];
 
 const LABEL_RE = new RegExp(
-  `(?:^|[^a-z0-9])(${NON_RESULT_LABELS.map((l) => l.replace(/[-\s]/g, "[-_\\s]?")).join("|")})(?![a-z0-9])`,
+  [
+    ...NON_RESULT_LABELS.map((l) => l.replace(/-/g, "[-_\\s]?")),
+    `(?<![a-z])(?:${NON_RESULT_TOKENS.join("|")})(?![a-z])`,
+  ].join("|"),
   "i",
 );
+const isLetter = (c: string | undefined) => c !== undefined && /[a-z]/i.test(c);
 
-/** The first non-result label in `text`, or null. */
+/**
+ * The first non-result label in the identifier `text`, or null. It returns the whole word the
+ * label sits in, lower-cased (`m2-smoketest` gives `smoketest`), so a finding shows what matched.
+ */
 export function nonResultLabel(text: string): string | null {
   const m = LABEL_RE.exec(text);
-  return m === null ? null : (m[1] as string).toLowerCase();
+  if (m === null) return null;
+  let start = m.index;
+  let end = m.index + m[0].length;
+  while (isLetter(text[start - 1])) start--;
+  while (isLetter(text[end])) end++;
+  return text.slice(start, end).toLowerCase();
 }
+
+/**
+ * The first non-result label WRITTEN AS A LABEL in prose (a pack README, a grade reason, a
+ * cause detail): a word in upper case, the form REAL-NUMBERS rule 3 requires ("labelled
+ * MOCK/SIMULATED everywhere"), such as `MOCK`, `SIMULATED_RUN`, `DRY RUN`, `SMOKETEST`. Lower-case
+ * prose is not read as a label: the grader's own reasons say "differ from the fixture", and a
+ * live pack's README describes its fixtures and the experiments directory it sits in.
+ */
+export function nonResultMarking(text: string): string | null {
+  for (const word of text.split(/[^A-Za-z0-9_-]+/)) {
+    if (/[a-z]/.test(word) || (word.match(/[A-Z]/g)?.length ?? 0) < 2) continue;
+    if (nonResultLabel(word) !== null) return word;
+  }
+  return null;
+}
+
+/** The part of a row field the label check reads: a pack path is read below `PACKS_ROOT`. */
+const labelText = (field: string, text: string) =>
+  field === "pack" && text.startsWith(`${PACKS_ROOT}/`) ? text.slice(PACKS_ROOT.length + 1) : text;
 
 const TEXT_FIELDS = [
   "metric",
@@ -146,7 +189,7 @@ export function rowRefusals(
       `model ${JSON.stringify(r.model)} is not a Claude model id (EVIDENCE_PLANNERS): only live runs are results`,
     );
   for (const f of TEXT_FIELDS) {
-    const label = typeof r[f] === "string" ? nonResultLabel(r[f] as string) : null;
+    const label = typeof r[f] === "string" ? nonResultLabel(labelText(f, r[f] as string)) : null;
     if (label !== null)
       say(`${f} carries the non-result label "${label}": such numbers are never results`);
   }
