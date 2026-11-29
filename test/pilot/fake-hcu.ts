@@ -79,6 +79,7 @@ export function fakeHcuSession(
         closed += 1;
         log.push("hcu-close");
       },
+      onEnd() {},
     };
   };
   return { open, log, closed: () => closed };

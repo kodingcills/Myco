@@ -22,8 +22,15 @@ import { buildPack, discordant, readManifest, readPrereg, recordingSha } from ".
 
 const MODEL = "claude-sonnet-5-5";
 type Built = ReturnType<typeof buildPack>;
+/** The pack's recorded commit (helpers.ts); a git stand-in where it holds `b.prereg`. */
+const COMMIT = "0".repeat(40);
 const run = (b: Built, evidence = true, markers: string[] = []) =>
-  analyseRPack({ ...b, evidence, markers });
+  analyseRPack({
+    ...b,
+    evidence,
+    markers,
+    preregHashAtCommit: (c) => (c === COMMIT ? canonicalSha256(b.prereg) : null),
+  });
 const analysed = (r: RAnalysis) => {
   if (r.status !== "analysed") throw new Error(`refused: ${r.codes.join(",")}`);
   return r;
@@ -699,5 +706,27 @@ describe("shared rule: a row is simulated unless `simulated` is absent or exactl
     b.trials[0] = { ...(b.trials[0] as RTrialRow), simulated: false } as never;
     b.grades[0] = { ...b.grades[0], simulated: false };
     expect(analysed(run(b)).barShown).toBe(true);
+  });
+});
+
+describe("the shared capability-analysis guard (#652)", () => {
+  const winning = () => buildPack({ ruled: true, planner: MODEL, outcome: discordant(8, 1, 3) });
+  it("refuses PREREG_COMMIT_MISMATCH when the pack's commit does not hold the pre-registration", () => {
+    const b = winning();
+    expect(analysed(run(b)).barShown).toBe(true);
+    for (const lookup of [() => null, () => "f".repeat(64)]) {
+      const r = analyseRPack({ ...b, evidence: true, preregHashAtCommit: lookup });
+      expect(r).toEqual({ status: "refused", codes: ["PREREG_COMMIT_MISMATCH"] });
+    }
+  });
+  it("a pending list only the guard reads (pendingRulings) counts as pending: never shown", () => {
+    const b = winning();
+    const prereg = { ...b.prereg, pendingRulings: ["margin"] };
+    const pack = { ...b.pack, preregHash: canonicalSha256(prereg) };
+    const r = analysed(run({ ...b, prereg, pack }));
+    expect(r.leadRulingPending).toBe(1);
+    expect(r.barShown).toBe(false);
+    expect(r.primary?.shown).toBe(false);
+    expect(r.reading).toMatch(/^LEAD_RULING_PENDING: /);
   });
 });

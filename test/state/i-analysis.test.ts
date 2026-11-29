@@ -164,6 +164,28 @@ describe("analyzeIPack: never shown while a lead ruling is pending", () => {
   });
 });
 
+describe("analyzeIPack: the shared capability-analysis guard (#652)", () => {
+  it("a pending list the guard reads (pendingRulings) blocks the bar though leadRulingPending is empty", () => {
+    const c = { ...ctx, prereg: { ...ctx.prereg, pendingRulings: ["margin"] } as never };
+    const a = analyzeIPack(winning(10), c);
+    expect(a.status).toBe(LEAD_RULING_PENDING);
+    expect(a.barShown).toBe(false);
+    expect(a.leadRulingPending).toEqual(["margin"]);
+    expect(a.components[0]).toMatchObject({ shown: false, reason: LEAD_RULING_PENDING });
+  });
+  it("the guard's hash refusal is reported, coded PREREG_HASH_MISMATCH", () => {
+    const a = analyzeIPack({ ...winning(10), preregSha256: "f".repeat(64) }, ctx);
+    expect(a.barShown).toBe(false);
+    expect(a.status).toBe("not-shown");
+    expect(a.refusals.some((r) => r.startsWith("PREREG_HASH_MISMATCH: "))).toBe(true);
+  });
+  it("the guard's simulated rule is reported, coded SIMULATED", () => {
+    const a = analyzeIPack(rowEdit(winning(10), 2, { simulated: "false" as never }), ctx);
+    expect(a.barShown).toBe(false);
+    expect(a.refusals.some((r) => r.startsWith("SIMULATED: "))).toBe(true);
+  });
+});
+
 describe("analyzeIPack: the fixed sequence (hypothetical ratified pre-registration)", () => {
   it("shows both components when C1+I verifies more with fewer steps", () => {
     const a = analyzeIPack(winning(10), ctx);
