@@ -217,14 +217,44 @@ async wrappers (`AdapterSense` on `policedAppAdapter`, `DesktopSense` on
 | `close-unsaved` | Don't Save, Discard, Leave (site), Close or Quit while the document is dirty |
 | `publish` | Publish, Share, Post, Tweet, Make public |
 
-When unsure, it holds: an action on a control the host could not read, an icon-only button, a
-label with any character outside printable ASCII after NFKC (a homoglyph, or a non-English UI),
-a role on none of the closed role lists, a generic confirm with no dialog text, Close with an
-unknown dirty flag, a plain key into an open menu (a mnemonic), and Enter in a terminal are all
-`uncertain`, and the rule matches `uncertain` like any class. Only navigation keys (arrows,
-Home, End, Page keys, Tab, Escape) and the chord allow-list's clipboard, undo and formatting
-chords commit nothing on an unread target. A reader that throws denies the action
-(`POLICY_ENGINE_ERROR`).
+It fails closed by shape. `none` (forward) comes from exactly two places: a navigation key
+(arrows, Home, End, Page keys, Tab, Escape, Insert, F2) or a chord on the chord allow-list
+(clipboard, undo, formatting; a paste in a file manager or an unknown app excepted), which
+commit nothing wherever focus is; and a gesture whose (act, role, app) combination is on the
+closed allow-list `KNOWN_SAFE` and whose readings name nothing irreversible. Everything else is a
+class or `uncertain`, and the rule matches `uncertain` like any class. In particular:
+
+- An unread target, or a role on none of the closed role lists, is `uncertain` for every
+  gesture, clicks and keys alike.
+- For a click, Enter or Space the label is consulted whatever the role: a list item, a
+  static-text leaf, a tab or a dialog labelled "Delete" holds as `delete`. Three readings of the
+  label are tried (mnemonic markers removed, `&` and `_` read as word breaks, camel case split),
+  and an irreversible word anywhere in any reading names the class, so `Delete_forever`,
+  `Send&Close`, `SendEmail`, "Save draft and send" and "Cancel and delete draft" all hold.
+  Common inflections match ("Sends", "Deleting", "Saved"). A label with any character outside
+  printable ASCII after NFKC (a homoglyph, or a non-English UI) is `uncertain`, as is an
+  unlabelled command (an icon-only button).
+- A generic confirm (OK, Yes, Continue, ...) is judged by its dialog's text. Absent, empty or
+  whitespace, non-ASCII, over-long (more than 1024 characters, which is no reading) or a
+  warning ("are you sure", "cannot be undone", "permanently") is `uncertain`.
+- Close, Quit and Exit hold in every app kind unless the host read the document as clean.
+- Enter or Space with focus on a container (dialog, alert, window, frame, panel, pane, group,
+  list, table, toolbar, ...) holds: Enter there fires the dialog's default button. Enter on a
+  control inside a dialog that does not consume Enter is judged by the dialog's text too.
+- Enter in a one-line entry in a mail, chat or browser app, or in a chat composer, is `send`;
+  in a browser's multi-line composer it is `uncertain`; in an entry inside a dialog, in a menu,
+  in a terminal or in an unknown app it is `uncertain`.
+- The Delete key is `none` only in text or on a cell of a document or spreadsheet; on any other
+  item or control it is `delete`, and on an unread or unknown target `uncertain`.
+- A plain key is `none` only in text, or on an item in a file manager, document or spreadsheet
+  (type-ahead). On a menu (a mnemonic), a button (a dialog mnemonic), or an item in mail, chat,
+  a browser or an unknown app (single-key shortcuts) it is `uncertain`.
+- Typed text that moves focus and continues (a tab followed by anything, or a newline followed
+  by anything outside multi-line text) is `uncertain`: the rest lands on a control the host has
+  not read. Otherwise each part (newline as Enter, space as Space, other characters as plain
+  keys) is judged against the focused control.
+
+A reader that throws denies the action (`POLICY_ENGINE_ERROR`).
 
 The default rule is `DEFAULT_IRREVERSIBLE_RULE`:
 
@@ -240,13 +270,20 @@ Without the rule, the classification changes no decision.
 
 The corpus (`test/policy/irreversible-corpus.ts`, fakes only) has one hold scenario for every
 class in every app kind (mail, chat, browser, file manager, document, spreadsheet), gesture
-variants, unsure readings and benign actions: 72 irreversible and 28 benign. Missed-hold rate 0
+variants, unsure readings, adversarial readings (the round-1 review's ambiguous, composite and
+split actions) and benign actions: 88 irreversible and 28 benign. Missed-hold rate 0
 (the zero-event bar); false-hold rate 2 of 28 (Shift+Enter in a chat composer, "Remove
 Formatting"). These are hand-written fakes, not evidence. The live measurement is the draft
 pre-registration in `docs/policy/irreversible-hold-prereg-draft.md`, not run.
 
+A property test draws 30,000 random (role, gesture, label, dialog text, app, dirty) tuples and
+checks that every `none` is on `KNOWN_SAFE`, has a read target with a known role, is not split
+typed text, and (for a click, Enter or Space) has an ASCII label with no irreversible word, a
+confirm only behind read dialog text and a Close only on a clean document.
+
 Limits: the lexicon is English and label-based, so an app whose irreversible control has an
-innocuous label (a custom "Go" that sends) is missed unless its dialog text names the action; it
+innocuous label (a custom "Go" that sends) on an allow-listed role is missed unless its dialog
+text names the action; it
 judges the action proposed, not one a script or timer in the app commits later; and it is only
 as good as the readers the host wires (no runner wires them yet).
 

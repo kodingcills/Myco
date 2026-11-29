@@ -77,6 +77,7 @@ For the local VM owner, once #675 is imported and this draft is frozen:
 
 ## 6. Already measured on fakes (not evidence)
 
-The fake corpus gives a missed-hold rate of 0 of 72 and a false-hold rate of 2 of 28. These
+The fake corpus gives a missed-hold rate of 0 of 88 (16 of them adversarial readings added after
+the round-1 review) and a false-hold rate of 2 of 28. These
 numbers describe hand-written readings only and say nothing about a live agent or a real
 accessibility tree.

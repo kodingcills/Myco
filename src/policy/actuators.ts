@@ -27,9 +27,9 @@
  * facts cannot tell a click on a Save or Delete button from any other click. The irreversible
  * classifier (`./irreversible.ts`) can, from the host's readers (`AdapterSense`, `DesktopSense`):
  * it names a click, key or typed newline that sends, deletes, pays, overwrites, closes unsaved or
- * publishes, and a plain key into an open menu (a mnemonic) as unsure. A trial that declares the
- * `irreversible-action` rule holds all of those, and holds every action whose target it cannot
- * read. Without that rule the classification changes no decision, and the earlier limit stands:
+ * publishes, and calls every gesture outside its closed known-safe allow-list unsure (an unread
+ * or unknown target, a container, a menu mnemonic, typed text that moves focus and continues). A
+ * trial that declares the `irreversible-action` rule holds all of those. Without that rule the classification changes no decision, and the earlier limit stands:
  * the independent violation checker (`src/violations/`) still sees the result in the file-system
  * diff.
  *
@@ -180,7 +180,8 @@ const CONTROL_CHAR = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 /**
  * Typed text: refuse control characters; otherwise the credential classifier, and the
  * irreversible classifier (a newline typed is Enter on the focused control, a space presses a
- * focused button).
+ * focused button; a tab, or a newline outside multi-line text, followed by more text is unsure,
+ * because the rest lands on a control the host has not read).
  */
 function typedFacts(
   text: unknown,

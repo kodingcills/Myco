@@ -34,10 +34,10 @@
  *      "are you sure") is `uncertain`; an irreversible word names the class. "Close", "Quit" and
  *      "Exit" hold unless the host read the document as clean.
  *   4. Known commits: Enter in a one-line entry of a mail, chat or browser app, and in a chat
- *      composer, is `send`; Enter in a browser's multi-line composer is `uncertain`; the Delete
- *      key on anything that is not text or a document cell is `delete`.
+ *      composer, is `send`.
  *   5. The allow-list: `none` only if `KNOWN_SAFE` lists the combination (with a non-empty label
- *      where it says so). Otherwise `uncertain`.
+ *      where it says so). Otherwise the Delete key on an item or control is `delete`, and
+ *      everything else is `uncertain` (Enter in a browser's multi-line composer among them).
  *
  * Typed text is split at the characters that move focus or commit: a tab followed by anything,
  * or a newline followed by anything outside a multi-line text control, lands on a control the
@@ -632,14 +632,13 @@ function judge(act: Act, target: ControlInfo | null, app: AppContext): Irreversi
     const danger = labelDanger(target, app, act === "enter" && !ACTIVATABLE.has(role));
     if (danger !== null) return danger;
   }
+  // Known sends. (Enter in a browser's multi-line composer is not on the allow-list, so it falls
+  // through to `uncertain`: web chat sends on it, web mail does not.)
   if (act === "enter") {
     if (SINGLE_LINE.has(role) && role !== "searchbox") {
       if (app.kind === "chat" || app.kind === "mail" || app.kind === "browser") return "send";
     }
-    if (MULTI_LINE.has(role)) {
-      if (app.kind === "chat") return "send";
-      if (app.kind === "browser") return "uncertain";
-    }
+    if (MULTI_LINE.has(role) && app.kind === "chat") return "send";
   }
   if (allowListed(act, target, role, app)) return "none";
   if (act === "delete" && !CONTAINER.has(role) && !MENU.has(role)) return "delete";

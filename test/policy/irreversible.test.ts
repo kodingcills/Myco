@@ -738,6 +738,8 @@ describe("#905 round 2: the verdict's blockers hold", () => {
       ["Save draft and send", "send"],
       ["Undo send", "send"],
       ["Save as and replace", "overwrite"],
+      // Only the separated reading matches: stripped is "undelete", camel split is "un de lete".
+      ["Un_DeLete", "delete"],
     ] as const)
       expect({ text, c: on(CLICK, { role: "button", text }, "mail") }).toEqual({ text, c: cls });
     expect(labelReadings("Send&Close")).toEqual(["sendclose", "send close"]);
