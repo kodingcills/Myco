@@ -85,7 +85,7 @@ of four modes (`affected` is for draft PRs only; see
 | --- | --- | --- | --- |
 | `full` | Pushes to `main`; any Tier 2 signal (below); any changed path in a Tier 2 or tooling class; **any change under `src/` or `viewer/src/`**; TypeScript outside `test/` and `viewer/test/`; a test file a script can reach or a source names outside an import (below); any other file kind (yaml, json, py, sh, html, css, fixtures); a doc that a non-test source names; a diff it cannot compute, or over 300 files; no readable test sources | typecheck, lint, `pnpm test`, build: exactly what it ran before the planner existed | run |
 | `targeted` | Only `.md` docs and TypeScript under `test/` or `viewer/test/` | typecheck, lint, `vitest run --changed <PR base>` (the changed test files and every test importing them), the forked s0 launcher test, the core smoke set, **every directory-scanning test**, the doc tests, `pnpm schema-validate`, build | steps skipped, job green |
-| `docs` | Only `.md` docs, none of them named by a non-test source | the forked s0 launcher test, the core smoke set, **every directory-scanning test**, and the test files that name a changed doc | steps skipped, job green |
+| `docs` | Only `.md` docs, none of them named by a non-test source (and `check` confirms the diff itself; below) | the forked s0 launcher test, the core smoke set, **every directory-scanning test**, and the test files that name a changed doc | steps skipped, job green |
 | `affected` | A **draft** PR, any tier, unless it changes a tooling path (below), carries `full-ci`, or its diff is unknown or over 300 files | `check` is skipped; `check affected (ubuntu-latest)` runs typecheck, lint, `vitest run --changed <PR base>`, the related tests, the forked s0 launcher test, the core smoke set, the direct directory-scanning tests, `pnpm schema-validate`, build; past 150 related test files, `pnpm test` instead | run in full |
 
 Every narrow mode also runs the **safety set** (below): the gate-integrity, oracle-mutation
@@ -152,6 +152,37 @@ garbage and multi-line modes), evaluates every step's `if:` and the side jobs' j
 `if:`, and fails if a required name changes, a required job gains a job-level condition
 (beyond `check`'s `affected` skip, evaluated for every plan result and mode), a fallback
 does not reach full, or a mode runs the wrong steps.
+
+**The plan job is pinned, and `check` re-checks docs mode itself (#837).** Docs mode skips
+typecheck, lint, the test suite and build in both `check` jobs, so a plan that names `docs`
+for a code change would turn them green without running anything. Two guards:
+
+- *The plan job is pinned verbatim.* `PLAN_JOB` in `test/ci-hygiene/test_ci_plan.py`
+  holds every key of the `ci plan (path classes)` job: its outputs, its checkout, the
+  `Plan` step's `env` and its `run` text. An added `if:`, `env`, `defaults`, `shell`,
+  `container` or extra step fails the pin too, and a test shows that a step forced to print
+  `mode=docs` fails it. The step runs `python3 -I scripts/ci-plan.py`. Isolated mode keeps
+  `scripts/` off `sys.path`, so a committed `scripts/json.py` (or any file named like a
+  standard module) cannot run inside the planner and print its own mode. It also ignores
+  every `PYTHON*` variable. The planner imports the standard library only. The class-hunt
+  test runs the step both ways on a code change with such a file: with `-I` the mode is
+  `full`, without it `docs`.
+- *`check` refuses a docs mode the diff does not support.* In docs mode, the step
+  `Docs mode only for a docs-only diff` runs right after checkout, which then fetches full
+  history. It runs in `check` and on each macOS shard. It reads no plan output and no file
+  from the repo: it runs `git diff --name-only --no-renames <PR base> HEAD` itself. Docs
+  mode stands only when every changed path is a `.md` file outside `.github/`,
+  `.githooks/`, `src/`, `viewer/src/`, `scripts/`, `schemas/`, `agent/` and `runtime/`.
+  Any other path switches every later step to full mode, with a warning. So do a deleted
+  or moved code file (`--no-renames` lists the old path), a path git quotes (a newline,
+  quote or non-ASCII byte), an empty diff, a base that is not a bare hex SHA, and a diff
+  git cannot compute. The honest planner never names docs mode for any path the step
+  refuses, so the step changes nothing unless the plan is wrong. The tests execute it
+  against real git repos.
+
+Not covered: a plan forced to `targeted` for a source change still narrows `check` to
+`vitest run --changed`, and a plan that names a narrow mode still skips the agent and
+runtime jobs' steps. Only the pin and review guard those.
 
 **Tier 2 always gets the full suite before merge.** Outside a draft, any one of these forces
 `full` (in a draft, only tooling paths and `full-ci` do, and the draft's `affected` run cannot
@@ -342,8 +373,8 @@ unreported.
 and `test/ci-hygiene/test_ci_plan.py` (the shards' steps equal `check`'s; the `Test` step,
 run with a stub `pnpm` for each shard, adds up to exactly `pnpm test`; the report fails on
 every result but `success`). Both jobs, the shards' `Test` step and the report step have
-an exact key set. Every key and every `run` text of `check`, of the shards and of the
-report is pinned verbatim, so a pipe, `|| true` or a new `if:` on any of their steps fails
+an exact key set. Every key and every `run` text of `check`, of the shards, of the
+report and of the plan job they read (#837) is pinned verbatim, so a pipe, `|| true` or a new `if:` on any of their steps fails
 the hygiene tests. Each executed step runs under the shell the runner would use: with no
 `shell:` declared that is `bash -e {0}`, which has no `pipefail` (`cmd | tee log` passes
 when `cmd` fails); only an explicit `shell: bash` adds it. Every `run` step of `check` and
