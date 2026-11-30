@@ -817,6 +817,46 @@ describe("pinned reads: the directory a file was really read from is an input di
     expect(readdirSync(l.d)).toEqual([]);
   });
 
+  it("B5 (#1005): the input directory moved away and another file of the same name put at the pinned real path: --out in the moved directory (the one read) is refused, nothing is created", () => {
+    const l = linked();
+    const moved = `${l.runDir}-moved`;
+    const out = join(moved, "b.json");
+    const { root } = readPinned(l.input, "PROOF_OUT");
+    renameSync(l.runDir, moved);
+    mkdirSync(l.runDir);
+    writeFileSync(l.runJson, '{"run":true}\n');
+    const before = snapshot(moved);
+    // The path roots now name the new run/, not the directory the file was read from.
+    const r = refusal(() => writeOutside(out, [...fileRoots(l.input), root], "{}"));
+    expect(r).toEqual({
+      code: "PROOF_OUT",
+      message: "PROOF_OUT: an input file moved during the write",
+    });
+    expect(hooks.opened).toEqual([]);
+    expect(snapshot(moved)).toEqual(before);
+  });
+
+  it("B5 (#1005): the same, with the swap during the write (after the temporary file was written): refused before the rename, the temporary file removed", () => {
+    const l = linked();
+    const moved = `${l.runDir}-moved`;
+    mkdirSync(moved);
+    const out = join(l.d, "b.json");
+    const { root } = readPinned(l.input, "PROOF_OUT");
+    hooks.afterTempClose = () => {
+      rmSync(moved, { recursive: true });
+      renameSync(l.runDir, moved);
+      mkdirSync(l.runDir);
+      writeFileSync(l.runJson, '{"run":true}\n');
+    };
+    const r = refusal(() => writeOutside(out, [root], "{}"));
+    expect(r).toEqual({
+      code: "PROOF_OUT",
+      message: "PROOF_OUT: an input file moved during the write",
+    });
+    expect(hooks.renamed).toEqual([]);
+    expect(readdirSync(l.d)).toEqual([]);
+  });
+
   it("an undisturbed write against pinned roots still succeeds", () => {
     const l = linked();
     const out = join(l.d, "b.json");

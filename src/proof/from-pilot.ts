@@ -6,10 +6,12 @@
  * and `writePilotBundle` refuses an output path inside the run directory or its external
  * anchor directory (`assertPilotOutside`), so `export-pilot` has no write path into either.
  * `trials/`, `trials/<trialKey>/`, the progress ledger and #518's ledger must not be symlinks.
- * The run directory is resolved to its real path once (pinned by device and inode) and every
- * run file is read through that path, each read pinned too (`readPinned`); `writePilotBundle`
- * is given those directories, so a link to the run that changes during the command cannot
- * narrow what `--out` is checked against (#851 round 2 B3).
+ * The run directory is resolved to its real path once and must be a directory there (else
+ * refused, before anything is read); it is pinned by device and inode, and every run file is
+ * read through that path, each read pinned too (`readPinned`). `writePilotBundle` is given those
+ * directories and the run's anchor directory found from that real path, so a link to the run
+ * that changes during the command cannot narrow what `--out` is checked against (#851 round 2
+ * B3, #1005 B4). The anchor file itself is found from the run as named, and its read is pinned.
  *
  * The run directory is the R1 pilot's `--out`, or one corrections A/B arm directory (the same
  * runner writes both). Read, for one trial key:
@@ -200,9 +202,11 @@ function regularFile(path: string, name: string, roots: FixedRoot[]): Uint8Array
 /**
  * Resolve the run directory once and pin it (#851 round 2 B3): its real path, which must be an
  * existing entry (else refused, `PROOF_PILOT_OUT`), is the directory every run file is read
- * through. A real directory and its anchor's directory are added to `roots` (fixed, the
- * directory pinned by its device and inode). An entry that is not a directory is returned as
- * named and pins nothing: it holds no progress ledger, which is refused as before.
+ * through. That directory and its anchor's directory are added to `roots` (fixed, the
+ * directory pinned by its device and inode). An entry that is not a directory is refused
+ * (`PROOF_PILOT_PROGRESS`, it holds no progress ledger) and nothing is read: reading it as named
+ * would read through a path that pinned nothing, which a raced link can turn back into the real
+ * run, leaving that run's anchor directory uncovered (#1005 B4).
  */
 function pinRunDir(runDir: string, roots: FixedRoot[]): string {
   const real = realOf(runDir);
@@ -214,7 +218,7 @@ function pinRunDir(runDir: string, roots: FixedRoot[]): string {
   }
   if (real === undefined || st === undefined)
     return fail(PIN_CODE, "the run directory cannot be confirmed");
-  if (!st.isDirectory()) return runDir;
+  if (!st.isDirectory()) return fail("PROOF_PILOT_PROGRESS", "the run is not a directory");
   // `real` is an absolute real path, so its anchor's directory is too.
   roots.push(
     { dir: real, pin: { real, dev: st.dev, ino: st.ino } },
@@ -299,8 +303,9 @@ export function pilotProofInput(runDir: string, trialKey: string): PilotProofInp
   // The trial key names a directory: only a closed id (no separator, no `..`) is joined.
   if (!CLOSED_ID.test(trialKey)) fail("PROOF_PILOT_TRIAL", "the trial key is not a closed id");
   const roots: FixedRoot[] = [];
-  // Every run file is read through the run's real path, resolved once: a raced link to the run
-  // cannot send one read to another directory (#851 round 2 B3). The anchor keeps its own path.
+  // Every run file is read through the run's real path, resolved once and a directory there: a
+  // raced link to the run cannot send one read to another directory (#851 round 2 B3, #1005 B4).
+  // The anchor keeps its own path.
   const at = pinRunDir(runDir, roots);
   const state = loadProgress(at, roots);
   if (state.header === null) fail("PROOF_PILOT_PROGRESS", "the progress ledger has no header");

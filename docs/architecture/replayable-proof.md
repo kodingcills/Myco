@@ -122,9 +122,11 @@ and the file found there must be the file read (same device and inode), or the c
 refused (`PROOF_OUT`, `PROOF_PILOT_OUT`). The real directory of every file read is then an input
 directory fixed for the rest of the command, never resolved again, and the file must still be at
 that real path at every check, so an input directory moved away during the command is refused.
-`export-pilot` also resolves the run directory once (it must exist, or the command is refused),
-reads every run file through that real path, and fixes the run's real directory and its anchor's
-directory. So no link to an input, changed before, during or after the read, lets `--out` land
+`export-pilot` also resolves the run directory once: its real path must be an existing directory,
+or the command is refused before any run file is read (a run that is a plain file when it is
+resolved is refused, even if a raced link makes it the real run again later, #1005). It reads
+every run file through that real path, and fixes the run's real directory (pinned by device and
+inode) and the anchor directory of that real path. So no link to an input, changed before, during or after the read, lets `--out` land
 in a directory `export` or `export-pilot` read from. What still holds only as a limit: the
 window after the last check (Limit, above); a file with several hard links counts only under the
 name its path resolves to; and `report` does not pin its reads, so its inputs are covered by

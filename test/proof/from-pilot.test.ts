@@ -13,13 +13,14 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { anchorPathFor } from "../../src/m2/attempt-ledger.ts";
 import { R1AttemptSink } from "../../src/pilot/ab.ts";
 import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../../src/pilot/dry-run.ts";
@@ -44,6 +45,28 @@ import {
 import { sha256Hex } from "../../src/proof/ledger.ts";
 import { config, PUBLISHED, ROOT, SOURCES, tmp } from "../pilot/helpers.ts";
 import { type FlipMode, startFlipper } from "./flipper.ts";
+
+const hooks = vi.hoisted(() => ({
+  /**
+   * One-shot hooks on `existsSync` (#1005 B4): the function for a path runs once, inside the
+   * first `existsSync` of exactly that path, before the real lookup. Every other call passes
+   * through unchanged. Each hook removes itself when it runs.
+   */
+  beforeExists: new Map<string, () => void>(),
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs")>();
+  const existsSync = ((p: unknown) => {
+    const h = hooks.beforeExists.get(String(p));
+    if (h !== undefined) {
+      hooks.beforeExists.delete(String(p));
+      h();
+    }
+    return real.existsSync(p as string);
+  }) as typeof real.existsSync;
+  return { ...real, default: { ...real, existsSync }, existsSync };
+});
 
 /** A small simulated run: the first `n` trials of the reviewed config. */
 async function simulatedRun(opts: { n: number; sink: boolean; faultAt?: number }) {
@@ -816,8 +839,100 @@ describe("export-pilot: a raced link to the run never gets a write into the run 
       progress,
       readFileSync(progress, "utf8").replaceAll(`"runId":"${key()}"`, '"runId":"else-run"'),
     );
-    return { dir, anchorDir, lnk, other, out: join(anchorDir, "bundle.json") };
+    // A plain file that can stand at the link's place (the flipper's `file` mode, #1005 B4).
+    const decoy = join(links, "decoy");
+    writeFileSync(decoy, "not a run\n");
+    return { dir, anchorDir, lnk, other, decoy, out: join(anchorDir, "bundle.json") };
   }
+
+  /** Put a plain file with the decoy's bytes at the link's place, or a link to the real run. */
+  const toFile = (l: ReturnType<typeof raceLayout>) => {
+    rmSync(l.lnk);
+    cpSync(l.decoy, l.lnk);
+  };
+  const toLink = (l: ReturnType<typeof raceLayout>) => {
+    rmSync(l.lnk);
+    symlinkSync(l.dir, l.lnk);
+  };
+
+  it("B4 (#1005): the run a plain file when it is checked and pinned, a link to the real run for the reads, a plain file again for the write: refused before any run file is read, nothing lands", () => {
+    const l = raceLayout();
+    const anchorBefore = readdirSync(l.anchorDir).sort();
+    toFile(l);
+    // The path roots alone pass: a plain file at the link's place names no run.
+    expect(codeOf(() => assertPilotOutside(l.lnk, l.out))).toBe("no refusal");
+    // At head before #1005 the progress ledger's lookup saw the real run through the link, and
+    // the last lookup (the external anchor) turned it back into a plain file for the write.
+    hooks.beforeExists.clear();
+    hooks.beforeExists.set(join(l.lnk, PROGRESS_FILE), () => toLink(l));
+    hooks.beforeExists.set(anchorPathFor(l.lnk), () => toFile(l));
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+    const ran = [...hooks.beforeExists.keys()];
+    hooks.beforeExists.clear();
+    expect(JSON.parse(r.out)).toEqual({
+      ok: false,
+      code: "PROOF_PILOT_PROGRESS",
+      message: "PROOF_PILOT_PROGRESS: the run is not a directory",
+    });
+    // Refused when the run was pinned: no run file was looked up through the link.
+    expect(ran).toHaveLength(2);
+    expect(existsSync(l.out)).toBe(false);
+    expect(readdirSync(l.anchorDir).sort()).toEqual(anchorBefore);
+  });
+
+  it("B4 (#1005): the run files are read through the pinned real path, not the link: a link re-pointed after the pin does not change what is read", () => {
+    const l = raceLayout();
+    // Re-point the link at the other run right before the progress ledger would be looked up
+    // through it. Read through the pinned real path, that lookup never happens.
+    hooks.beforeExists.clear();
+    hooks.beforeExists.set(join(l.lnk, PROGRESS_FILE), () => {
+      rmSync(l.lnk);
+      symlinkSync(l.other, l.lnk);
+    });
+    const pilot = pilotProofInput(l.lnk, key());
+    const ran = [...hooks.beforeExists.keys()];
+    hooks.beforeExists.clear();
+    expect(ran).toHaveLength(1);
+    expect(pilot.input.runId).not.toBe("else-run");
+    expect(pilot.roots.map((r) => r.dir)).not.toContain(realpathSync.native(l.other));
+  });
+
+  it("B4 (#1005): the pinned run directory replaced by another run after the pin (same real path, another directory): the reads see the other run, and the write is refused by identity", () => {
+    const l = raceLayout();
+    const real = realpathSync.native(l.dir);
+    const free = join(tmp("myco-proof-pilot-free-"), "bundle.json");
+    // Right before the progress ledger is looked up through the pinned real path, move the run
+    // away and put the other run at that path: same name, another directory.
+    hooks.beforeExists.clear();
+    hooks.beforeExists.set(join(real, PROGRESS_FILE), () => {
+      renameSync(real, `${real}-moved`);
+      cpSync(l.other, real, { recursive: true });
+    });
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", free]);
+    const ran = [...hooks.beforeExists.keys()];
+    hooks.beforeExists.clear();
+    expect(ran).toHaveLength(0);
+    expect(JSON.parse(r.out)).toEqual({
+      ok: false,
+      code: "PROOF_PILOT_OUT",
+      message: "PROOF_PILOT_OUT: an input file moved during the write",
+    });
+    expect(existsSync(free)).toBe(false);
+  });
+
+  it("B4 (#1005): a run that is a plain file is refused by pilotProofInput as not a directory, before anything is read", () => {
+    const l = raceLayout();
+    toFile(l);
+    expect(messageOf(() => pilotProofInput(l.lnk, key()))).toBe(
+      "PROOF_PILOT_PROGRESS: the run is not a directory",
+    );
+    // A run named through a link to a plain file is the same refusal.
+    rmSync(l.lnk);
+    symlinkSync(l.decoy, l.lnk);
+    expect(messageOf(() => pilotProofInput(l.lnk, key()))).toBe(
+      "PROOF_PILOT_PROGRESS: the run is not a directory",
+    );
+  });
 
   it("undisturbed: --out in the real run's anchor directory is refused via the link, and allowed for the other run", () => {
     const l = raceLayout();
@@ -862,27 +977,35 @@ describe("export-pilot: a raced link to the run never gets a write into the run 
     );
   });
 
-  // Each mode flat out and with each state held up to 2 ms (long enough for a whole read).
+  /** Runs per `file`-mode flipper test (the verifier saw 2-5 landings in 3000 at head). */
+  const FILE_MODE_RUNS = 1500;
+  // Each mode flat out and with each state held up to 2 ms (long enough for a whole read). The
+  // `file` mode (#1005 B4, the round-3 verifier's) alternates the link with a plain file; it is
+  // run at 1 and 2 ms, where the verifier saw bundles from the real run land, and for more runs.
   const modes: [FlipMode, number, string][] = [
     ["absent", 0, "the link alternates with no entry"],
     ["absent", 2, "the link alternates with no entry, each held up to 2 ms"],
     ["elsewhere", 0, "the link alternates with a link to another run"],
     ["elsewhere", 2, "the link alternates with a link to another run, each held up to 2 ms"],
+    ["file", 1, "the link alternates with a plain file, each held up to 1 ms (#1005 B4)"],
+    ["file", 2, "the link alternates with a plain file, each held up to 2 ms (#1005 B4)"],
   ];
   for (const [mode, dwellMs, what] of modes) {
     it(`real concurrent flipper, ${what}: every write into the real run's anchor directory read only the other run`, async () => {
       const l = raceLayout();
       const anchorBefore = readdirSync(l.anchorDir).sort();
       const stop = join(l.anchorDir, "..", "stop");
-      const flipper = await startFlipper(l.lnk, mode, l.dir, l.other, stop, dwellMs);
+      const b = mode === "file" ? l.decoy : l.other;
+      const runs = mode === "file" ? FILE_MODE_RUNS : 400;
+      const flipper = await startFlipper(l.lnk, mode, l.dir, b, stop, dwellMs);
       const tally = new Map<string, number>();
       const landed: string[] = [];
       try {
-        // At least 400 runs, and on until 20 reached the coded refusal (under load the flipper
-        // can sit in one state for a long time), within a time cap.
+        // At least `runs` runs, and on until 20 reached the coded refusal (under load the
+        // flipper can sit in one state for a long time), within a time cap.
         const deadline = Date.now() + 30_000;
         const live = () => tally.get("PROOF_PILOT_OUT") ?? 0;
-        for (let i = 0; i < 400 || (live() < 20 && Date.now() < deadline); i++) {
+        for (let i = 0; i < runs || (live() < 20 && Date.now() < deadline); i++) {
           const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
           let k = `exit ${r.code}`;
           if (r.out !== "") {
