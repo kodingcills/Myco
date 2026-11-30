@@ -17,6 +17,7 @@ import {
 import { fakeOrgo, type Scenario } from "../../scripts/orgo/fake.ts";
 import {
   allow,
+  type Clock,
   DeadlineError,
   fetchHistory,
   liveApproved,
@@ -24,6 +25,7 @@ import {
   main,
   parseArgs,
   renderResults,
+  systemClock,
   until,
 } from "../../scripts/orgo/run.ts";
 
@@ -391,7 +393,11 @@ describe("E5 guards and documented codes (P1-2)", () => {
 
 describe("run bound (P2-1)", () => {
   it("until throws once the deadline has passed", async () => {
-    const ctx = { sleep: async () => undefined, deadlineAt: performance.now() - 1 };
+    const ctx = {
+      sleep: async () => undefined,
+      deadlineAt: performance.now() - 1,
+      clock: systemClock,
+    };
     await expect(
       until(
         ctx,
@@ -477,6 +483,7 @@ describe("probe spend and inventory guard", () => {
       lastCents: 300,
       lowestCents: 300,
       deadlineAt: performance.now() + 10_000,
+      clock: systemClock,
       workspaceId: "workspace",
       api: async (_method: string, path: string) => ({
         status: 200,
@@ -629,6 +636,20 @@ describe("API and live-run gating", () => {
     },
   );
 
+  it("ignores an injected clock outside a dry run: live bounds use the system clock (#582)", async () => {
+    const fake = fakeOrgo({ scenario: "free" });
+    const manual = manualClock();
+    const raw = await main(["run", "--out", await mkdtemp(join(tmpdir(), "orgo-clock-"))], {
+      env: {},
+      loadKey: async () => key,
+      fetch: fake.request,
+      clock: manual.clock,
+    });
+    expect(raw.errors.join()).toContain("Live run refused");
+    expect(fake.calls.length).toBeGreaterThan(0);
+    expect(manual.armed).toEqual([]);
+  });
+
   it.each([
     ["--scenario", "free"],
     ["--charge-cents", "0"],
@@ -638,6 +659,55 @@ describe("API and live-run gating", () => {
     expect(() => parseArgs(["run", ...flags])).toThrow(/require --dry-run/),
   );
 });
+
+/**
+ * A dry-run clock that moves only when a test moves it (#582). Every run and cleanup bound
+ * reads `now()` and arms its abort signal with `timeout()`, so a test decides when a deadline
+ * fires instead of racing a wall-clock bound under CI load.
+ */
+function manualClock() {
+  let now = 0;
+  const armed: { at: number; ms: number; controller: AbortController }[] = [];
+  const fire = (upTo: number) => {
+    for (const { at, controller } of armed) {
+      if (at <= upTo && !controller.signal.aborted) {
+        controller.abort(new DOMException("bound reached", "TimeoutError"));
+      }
+    }
+  };
+  const clock: Clock = {
+    now: () => now,
+    timeout: (ms) => {
+      const controller = new AbortController();
+      armed.push({ at: now + ms, ms, controller });
+      fire(now);
+      return controller.signal;
+    },
+  };
+  return {
+    clock,
+    armed,
+    now: () => now,
+    /** Move to `to` and fire every signal armed for `to` or earlier. */
+    advanceTo: (to: number) => {
+      now = to;
+      fire(to);
+    },
+    /**
+     * Fire the signals armed for `to` while `now()` still reads `lagMs` before it, then let the
+     * clock catch up on the next macrotask. This is the ubuntu CI failure: Node arms timers
+     * against the event loop's cached time, so under load a timer fires before
+     * `performance.now()` reaches the instant it was armed for.
+     */
+    fireEarly: (to: number, lagMs: number) => {
+      now = to - lagMs;
+      fire(to);
+      setImmediate(() => {
+        now = to;
+      });
+    },
+  };
+}
 
 describe("independent review reproductions", () => {
   const newOut = () => mkdtemp(join(tmpdir(), "orgo-review-"));
@@ -852,10 +922,21 @@ describe("independent review reproductions", () => {
     },
   );
 
-  it.each(["create balance", "E0 running poll", "E5 detail", "final balance"])(
-    "aborts an in-flight %s at the experiment deadline and still cleans up",
-    async (target) => {
+  // #582: the deadline is driven by a manual clock that stands still until the target request
+  // is in flight, so the stall provably comes first and the deadline provably fires during it.
+  // "fires early" is the ubuntu CI race: the deadline signal fires while now() still reads
+  // 5 ms before the deadline. Each case must end in the run bound either way.
+  const DEADLINE_MS = 450;
+  it.each(
+    ["create balance", "E0 running poll", "E5 detail", "final balance"].flatMap((target) => [
+      { target, timing: "fires on time" },
+      { target, timing: "fires early" },
+    ]),
+  )(
+    "aborts an in-flight $target at the experiment deadline ($timing) and still cleans up",
+    async ({ target, timing }) => {
       const fake = fakeOrgo({ scenario: "free" });
+      const manual = manualClock();
       let stalled: AbortSignal | null | undefined;
       const request: typeof fetch = async (input, init) => {
         const reply = await fake.request(input, init);
@@ -875,6 +956,12 @@ describe("independent review reproductions", () => {
               fake.calls.some((call) => call.endsWith("/suspend"))))
         ) {
           stalled = init?.signal;
+          expect(stalled).toMatchObject({ aborted: false });
+          setImmediate(() =>
+            timing === "fires early"
+              ? manual.fireEarly(DEADLINE_MS, 5)
+              : manual.advanceTo(DEADLINE_MS),
+          );
           // Ignore AbortSignal to model a transport with a stalled request/body.
           if (target === "create balance") return new Response(new ReadableStream());
           return new Promise<Response>(() => {});
@@ -882,13 +969,136 @@ describe("independent review reproductions", () => {
         return reply;
       };
       const dir = await newOut();
-      const raw = await runFake(dir, { ...fake, request }, ["--deadline-ms", "450"]);
+      const raw = await main(
+        ["run", "--dry-run", "--out", dir, "--deadline-ms", String(DEADLINE_MS)],
+        { fake: () => ({ ...fake, request }), clock: manual.clock },
+      );
+      // The injected clock armed the bounds (a dry run honours it).
+      expect(manual.armed.length).toBeGreaterThan(0);
       expect(stalled).toMatchObject({ aborted: true });
       expect(raw.errors.join()).toMatch(/run bound/);
+      expect(raw.errors.join()).not.toMatch(/before a response was read/);
       expect(raw.experiments.E5?.n ?? 0).toBe(target === "final balance" ? 1 : 0);
       expect(raw.cleanup.finalCount).toBe(0);
       expect(fake.computers.size).toBe(0);
       if (target === "create balance") expect((await recoveryAt(dir)).created).toHaveLength(1);
+    },
+  );
+
+  it("reports the 75 s per-request cap as a request failure, not the run bound (#582)", async () => {
+    // With the 20 minute run bound far away, the signal that fires at 75 s is the per-request
+    // cap, so attributing aborts by signal must not turn it into a run-bound error.
+    const fake = fakeOrgo({ scenario: "free" });
+    const manual = manualClock();
+    let stalled: AbortSignal | null | undefined;
+    const request: typeof fetch = async (input, init) => {
+      const reply = await fake.request(input, init);
+      const call = fake.calls.at(-1) ?? "";
+      if (
+        !stalled &&
+        // Stall only under the injected clock, so a run on the system clock fails fast below
+        // instead of waiting out a real 75 s cap.
+        manual.armed.length > 0 &&
+        call.startsWith("GET /api/computers/") &&
+        fake.calls.some((entry) => entry.endsWith("/suspend"))
+      ) {
+        stalled = init?.signal;
+        setImmediate(() => manual.advanceTo(75_000));
+        return new Promise<Response>(() => {});
+      }
+      return reply;
+    };
+    const raw = await main(["run", "--dry-run", "--out", await newOut()], {
+      fake: () => ({ ...fake, request }),
+      clock: manual.clock,
+    });
+    expect(manual.armed.length).toBeGreaterThan(0);
+    expect(stalled).toMatchObject({ aborted: true });
+    expect(raw.errors.join()).toMatch(/Orgo request failed before a response was read/);
+    expect(raw.errors.join()).not.toMatch(/run bound/);
+    expect(raw.cleanup.finalCount).toBe(0);
+    expect(fake.computers.size).toBe(0);
+  });
+
+  it("keeps a transport failure near the deadline (no signal fired) a request failure (#582)", async () => {
+    // The run deadline is nearer than the 75 s cap, so the create request's signal is armed at
+    // the deadline, but it never fires: only the deadline signal may make a deadline error.
+    const fake = fakeOrgo({ scenario: "free" });
+    const manual = manualClock();
+    let failed = false;
+    const request: typeof fetch = async (input, init) => {
+      if (!failed && init?.method === "POST" && String(input).endsWith("/api/computers")) {
+        failed = true;
+        throw new TypeError("socket hang up");
+      }
+      return fake.request(input, init);
+    };
+    const raw = await main(["run", "--dry-run", "--out", await newOut(), "--deadline-ms", "450"], {
+      fake: () => ({ ...fake, request }),
+      clock: manual.clock,
+    });
+    expect(failed).toBe(true);
+    expect(manual.armed.some(({ at }) => at === 450)).toBe(true);
+    expect(manual.armed.every(({ controller }) => !controller.signal.aborted)).toBe(true);
+    expect(raw.errors.join()).toMatch(/Orgo request failed before a response was read/);
+    expect(raw.errors.join()).not.toMatch(/bound reached/);
+    expect(raw.cleanup.finalCount).toBe(0);
+  });
+
+  it("reports the 5 s cleanup request cap as a request failure, not the cleanup bound (#582)", async () => {
+    // The 60 s cleanup bound is far away, so the signal that fires at 5 s is the cleanup
+    // per-request cap.
+    const fake = fakeOrgo({ scenario: "free" });
+    const manual = manualClock();
+    let stalled: AbortSignal | null | undefined;
+    const request: typeof fetch = async (input, init) => {
+      if (!stalled && manual.armed.length > 0 && init?.method === "DELETE") {
+        stalled = init.signal;
+        setImmediate(() => manual.advanceTo(manual.now() + 5_000));
+        return new Promise<Response>(() => {});
+      }
+      return fake.request(input, init);
+    };
+    const raw = await main(["run", "--dry-run", "--out", await newOut()], {
+      fake: () => ({ ...fake, request }),
+      clock: manual.clock,
+    });
+    expect(manual.armed.some(({ ms }) => ms === 5_000)).toBe(true);
+    expect(stalled).toMatchObject({ aborted: true });
+    expect(raw.errors.join()).toMatch(/Orgo request failed before a response was read/);
+    expect(raw.errors.join()).not.toMatch(/bound reached/);
+    expect(raw.cleanup.finalCount).toBe(0);
+    expect(fake.computers.size).toBe(0);
+  });
+
+  it.each(["on time", "early"])(
+    "reads the cleanup bound firing %s during a stalled delete as the cleanup bound (#582)",
+    async (timing) => {
+      const fake = fakeOrgo({ scenario: "free" });
+      const manual = manualClock();
+      let stalled: AbortSignal | null | undefined;
+      const request: typeof fetch = async (input, init) => {
+        if (manual.armed.length > 0 && init?.method === "DELETE") {
+          if (!stalled) {
+            stalled = init.signal;
+            const at = manual.now() + 50;
+            setImmediate(() =>
+              timing === "early" ? manual.fireEarly(at, 5) : manual.advanceTo(at),
+            );
+          }
+          return new Promise<Response>(() => {});
+        }
+        return fake.request(input, init);
+      };
+      const raw = await main(["run", "--dry-run", "--out", await newOut()], {
+        fake: () => ({ ...fake, request }),
+        cleanupDeadlineMs: 50,
+        clock: manual.clock,
+      });
+      expect(stalled).toMatchObject({ aborted: true });
+      expect(raw.errors.join()).toMatch(/60 second cleanup bound reached/);
+      expect(raw.errors.join()).not.toMatch(/before a response was read|20 minute run bound/);
+      expect(fake.computers.size).toBe(1);
     },
   );
 
