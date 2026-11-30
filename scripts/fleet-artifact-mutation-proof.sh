@@ -41,6 +41,14 @@
 #   a14: --check-artifact exits 0 on a refused artifact.
 #   b14: --artifact writes without checking the artifact first (B4 v4).
 #   b15: --artifact writes with flag "w", overwriting a file that appeared mid-run (B4 v5).
+# Round 3 (#952 round-2 verdict B1, N1, N2):
+#   c1: pointFromRows compares the gate with a placeholder string for an unknown behaviour
+#       (the round-2 sentinel), so a gate equal to it counts as correct (B1).
+#   c2: a row's behaviour need not be the one scripted for its trial index (N1).
+#   c3: c1, and the behaviour binding skips unknown behaviours: the round-2 fail-open, which
+#       the check itself must refuse (B1, the verifier's repro).
+#   c4: a linux-plain row may be counted or lack shared-host-dirs (N2).
+#   c5: a linux-plain row may lack shared-host-dirs if it is not counted (N2).
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -90,17 +98,26 @@ mutate() {
     b8) sed -i.bak 's# || l.peakConcurrent !== l.n)#)#' "$A" ;;
     b9) sed -i.bak 's# || r.disqualifiers.length > 0))#))#' "$A" ;;
     b10) sed -i.bak 's#    new Set(runIds).size !== runIds.length#    false#' "$A" ;;
-    b11) sed -i.bak 's#const expected = expectedFor(t) ?? "unknown behaviour";#const expected = t.expected;#' "$T" ;;
-    b12) sed -i.bak 's#const expected = expectedFor(t) ?? "unknown behaviour";#const expected = expectedFor(t) ?? t.expected;#' "$T" ;;
+    b11) sed -i.bak 's#const expected = expectedFor(t);#const expected = t.expected;#' "$T" ;;
+    b12) sed -i.bak 's#const expected = expectedFor(t);#const expected = expectedFor(t) ?? t.expected;#' "$T" ;;
     b13) sed -i.bak 's#contaminated: rows.filter((t) => t.disqualifiers.includes("contaminated")).length,#contaminated: 0,#' "$T" ;;
     b14) sed -i.bak 's#const problems = checkThroughputArtifact(artifact, args.ns);#const problems: string[] = [];#' "$C" ;;
     b15) sed -i.bak 's#{ flag: "wx" }#{ flag: "w" }#' "$C" ;;
+    c1) sed -i.bak 's#if (expected !== null \&\& got === expected \&\&#if (got === (expected ?? "unknown behaviour") \&\&#' "$T" ;;
+    c2) sed -i.bak 's#r.behaviour !== behaviourFor(i)#false#' "$A" ;;
+    c3)
+      sed -i.bak 's#if (expected !== null \&\& got === expected \&\&#if (got === (expected ?? "unknown behaviour") \&\&#' "$T"
+      sed -i.bak 's#r.behaviour !== behaviourFor(i)#(expectedFor(r) !== null \&\& r.behaviour !== behaviourFor(i))#' "$A"
+      ;;
+    c4) sed -i.bak 's#(a.backend === "linux-plain" \&\&#(false \&\&#' "$A" ;;
+    c5) sed -i.bak 's#!r.disqualifiers.includes("shared-host-dirs")))#false))#' "$A" ;;
   esac
   rm -f "$A.bak" "$T.bak" "$C.bak" "$K.bak"
 }
 
 MUTANTS=(a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17
-  b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15)
+  b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
+  c1 c2 c3 c4 c5)
 failed=0
 for m in "${MUTANTS[@]}"; do
   mutate "$m"

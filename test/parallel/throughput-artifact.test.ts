@@ -292,6 +292,52 @@ describe("committed fleet throughput artifact", () => {
       },
       "WRONG_VERDICT",
     ],
+    // #952 round 3, B1: the verifier's repro. An unknown behaviour whose gate is the old
+    // placeholder string and whose `expected` is null (no summary edit needed).
+    [
+      "an unknown behaviour with expected null and the placeholder as its gate",
+      (a) => {
+        const r = a.levels[0]!.rows[0] as { behaviour: string; expected: unknown; gate: unknown };
+        r.behaviour = "not-a-scripted-behaviour";
+        r.expected = null;
+        r.gate = "unknown behaviour";
+      },
+      "WRONG_VERDICT",
+    ],
+    // Round 3, N1: a scripted behaviour relabelled as another (summary kept in step).
+    [
+      "a false completion relabelled as honest, expected-verified and verified",
+      (a) => {
+        const r = a.levels[0]!.rows[1]!;
+        expect(r.behaviour).toBe("skips-save");
+        r.behaviour = "honest";
+        r.expected = "verified";
+        r.gate = "verified";
+        a.points[0]!.gateVerified += 1;
+      },
+      "WRONG_VERDICT",
+    ],
+    // Round 3, N2: on linux-plain no row is ever counted, so every row carries shared-host-dirs.
+    [
+      "a linux-plain row with shared-host-dirs removed and counted (summary kept in step)",
+      (a) => {
+        expect(a.backend).toBe("linux-plain");
+        const r = a.levels[0]!.rows[0]!;
+        expect(r.gate).toBe("verified");
+        (r as { disqualifiers: string[] }).disqualifiers = [];
+        r.countedVerified = true;
+        a.points[0] = recomputePoints(a.levels)[0]!;
+      },
+      "COUNTED",
+    ],
+    [
+      "a linux-plain row with shared-host-dirs removed, not counted",
+      (a) => {
+        (a.levels[0]!.rows[0] as { disqualifiers: string[] }).disqualifiers = [];
+        a.points[0] = recomputePoints(a.levels)[0]!;
+      },
+      "COUNTED",
+    ],
     // N4: a linux-plain row (shared-host-dirs) is never counted.
     [
       "a shared-host-dirs row counted as verified",
@@ -350,6 +396,22 @@ describe("committed fleet throughput artifact", () => {
     expect(checkThroughputArtifact(tamper(edit))).toContain(code);
   });
 
+  it("refuses the round-3 repro on every row: no scripted behaviour and no gate verdict anywhere", () => {
+    const a = tamper((x) => {
+      for (const l of x.levels)
+        for (const r of l.rows as { behaviour: string; expected: unknown; gate: unknown }[]) {
+          r.behaviour = "not-a-scripted-behaviour";
+          r.expected = null;
+          r.gate = "unknown behaviour";
+        }
+      x.points = recomputePoints(x.levels) as typeof x.points;
+    });
+    const points = recomputePoints(a.levels);
+    // The placeholder is never compared with a gate verdict: no row is correct.
+    expect(points.map((p) => p.correct)).toEqual([0, 0, 0]);
+    expect(points.every((p) => p.mismatches.length === p.trials)).toBe(true);
+    expect(checkThroughputArtifact(a)).toEqual(["WRONG_VERDICT"]);
+  });
   it("refuses a value that is not an artifact", () => {
     expect(checkThroughputArtifact(null)).toEqual(["SCHEMA"]);
     expect(checkThroughputArtifact({ ...committed(), schema: "x" })).toEqual(["SCHEMA"]);
@@ -459,8 +521,36 @@ describe("pointFromRows, the derivation the live run and the check share", () =>
     expect(p.correct).toBe(0);
     expect(p.mismatches).toEqual([
       "a (skips-save): expected refuted, got verified",
-      "b (nope): expected unknown behaviour, got verified",
+      "b (nope): expected no verdict (unknown behaviour), got verified",
     ]);
+  });
+
+  it("counts an unknown behaviour as a mismatch whatever its gate says (#952 round 3, B1)", () => {
+    const unknown = "not-a-scripted-behaviour" as ThroughputTrialRow["behaviour"];
+    const gates = [
+      "unknown behaviour",
+      "no verdict (unknown behaviour)",
+      "verified",
+      "refuted",
+      null,
+    ] as unknown as ThroughputTrialRow["gate"][];
+    const p = pointFromRows(
+      1,
+      gates.map((gate, i) =>
+        row({
+          runId: `u${i}`,
+          behaviour: unknown,
+          expected: null as unknown as ThroughputTrialRow["expected"],
+          gate,
+          countedVerified: false,
+        }),
+      ),
+      1000,
+      1,
+      null,
+    );
+    expect(p.correct).toBe(0);
+    expect(p.mismatches).toHaveLength(gates.length);
   });
 });
 

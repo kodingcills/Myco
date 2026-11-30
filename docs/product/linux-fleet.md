@@ -192,13 +192,17 @@ It refuses the artifact on any difference (`SUMMARY_MISMATCH`). It also refuses:
   desktops in parallel), or run ids that are not distinct (`LEVELS`);
 - a level outside its caps (`CAP_BREACH`);
 - a wrong gate verdict or a blocking disqualifier (`WRONG_VERDICT`). The expected verdict is
-  derived from each row's scripted behaviour, never read from the row's own `expected` field;
-  an unknown behaviour, or a row whose `expected` field disagrees, is refused;
-- a row counted as verified without a `verified` gate verdict or with any disqualifier
-  (`COUNTED`; a `linux-plain` row is never counted, §3);
+  derived from each row's scripted behaviour, never read from the row's own `expected` field.
+  Each row's behaviour must be the one the run scripted for its trial index, so every unknown
+  behaviour is refused whatever its gate verdict or `expected` field says, and a row whose
+  `expected` field disagrees is refused too;
+- a row counted as verified without a `verified` gate verdict or with any disqualifier, or a
+  `linux-plain` row that is counted or lacks `shared-host-dirs` (`COUNTED`; §3);
 - a contaminated trial (`CONTAMINATED`).
 
-The check never throws: a malformed field is refused with a code.
+The check never throws: a malformed field is refused with a code. It checks that the file is
+consistent with how the run writes one. It cannot prove that a file which is consistent in
+every field was not edited.
 
 **To make a new one** (the file must not exist yet):
 

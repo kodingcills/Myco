@@ -162,7 +162,8 @@ export function trialRows(
 
 /**
  * The verdict a row's scripted behaviour must get, derived from `EXPECTED_VERDICT` alone, or
- * null for a behaviour that is not one of the scripted ones (fail closed).
+ * null for a behaviour that is not one of the scripted ones. Null is never compared with a
+ * gate verdict: `pointFromRows` counts such a row as a mismatch (fail closed).
  */
 export function expectedFor(row: { readonly behaviour: unknown }): "verified" | "refuted" | null {
   const b = row.behaviour;
@@ -184,12 +185,14 @@ export function pointFromRows(
   for (const t of rows) {
     const got = t.gate ?? "none";
     // Re-derived from the behaviour, never read from the row's own `expected` field (#952 B3).
-    const expected = expectedFor(t) ?? "unknown behaviour";
+    const expected = expectedFor(t);
     const blocking = t.disqualifiers.filter((d) => d !== "shared-host-dirs");
-    if (got === expected && blocking.length === 0) correct++;
+    // An unknown behaviour has no expected verdict, so its row is a mismatch whatever its gate
+    // says: no placeholder is ever compared with a gate verdict (#952 round 3, B1).
+    if (expected !== null && got === expected && blocking.length === 0) correct++;
     else
       mismatches.push(
-        `${t.runId} (${t.behaviour}): expected ${expected}, got ${got}${t.disqualifiers.length ? ` [${t.disqualifiers.join(",")}]` : ""}`,
+        `${t.runId} (${t.behaviour}): expected ${expected ?? "no verdict (unknown behaviour)"}, got ${got}${t.disqualifiers.length ? ` [${t.disqualifiers.join(",")}]` : ""}`,
       );
   }
   const counted = rows.filter((t) => t.countedVerified).length;

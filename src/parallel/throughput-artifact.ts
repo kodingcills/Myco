@@ -17,6 +17,7 @@
 import { arch, availableParallelism, platform, totalmem } from "node:os";
 import { type HostResources, type ResourceCaps, resolveCaps } from "./caps.ts";
 import {
+  behaviourFor,
   expectedFor,
   pointFromRows,
   type ThroughputLevel,
@@ -139,11 +140,12 @@ export type ArtifactProblem = (typeof ARTIFACT_PROBLEM_CODES)[number];
  *    desktops' memory is then within the budget.
  *  - `SUMMARY_MISMATCH`: `points` differs from the recomputation from the raw levels.
  *  - `WRONG_VERDICT`: a trial's gate verdict was not the one its behaviour must get (derived
- *    from `EXPECTED_VERDICT`, never from the row's own `expected` field; an unknown behaviour
- *    is refused), a row's `expected` field disagrees with that derivation, or a trial carried
- *    a blocking disqualifier.
+ *    from `EXPECTED_VERDICT`, never from the row's own `expected` field), a row's behaviour is
+ *    not the one the run scripted for its trial index (`behaviourFor`; so every unknown
+ *    behaviour is refused, whatever its gate or `expected` field says), a row's `expected`
+ *    field disagrees with the derivation, or a trial carried a blocking disqualifier.
  *  - `COUNTED`: a row counted as verified without a `verified` gate verdict, or with any
- *    disqualifier (on `linux-plain`, `shared-host-dirs` means it is never counted).
+ *    disqualifier; or, on `linux-plain`, a row counted at all or missing `shared-host-dirs`.
  *  - `CONTAMINATED`: a trial was contaminated.
  * A measurement with any problem is not committed.
  */
@@ -211,7 +213,14 @@ export function checkThroughputArtifact(
   if (
     recomputed === null ||
     recomputed.some((p) => p.mismatches.length > 0) ||
-    rows.some((r) => r === null || typeof r !== "object" || r.expected !== expectedFor(r))
+    rows.some((r) => r === null || typeof r !== "object" || r.expected !== expectedFor(r)) ||
+    // Each row's behaviour must be the one the run scripted for that trial index. This refuses
+    // every unknown behaviour (behaviourFor only returns scripted ones, so a row whose
+    // expectedFor is null never passes) and a scripted behaviour relabelled as another
+    // (#952 round 3, B1 and N1).
+    levels.some((l) =>
+      l.rows.some((r, i) => r === null || typeof r !== "object" || r.behaviour !== behaviourFor(i)),
+    )
   ) {
     problems.push("WRONG_VERDICT");
   }
@@ -221,6 +230,12 @@ export function checkThroughputArtifact(
         r === null ||
         typeof r !== "object" ||
         typeof r.countedVerified !== "boolean" ||
+        // linux-plain hides no host dir, so the pool marks every trial `shared-host-dirs` and
+        // never counts it (src/parallel/pool.ts; #952 round 2, N2).
+        (a.backend === "linux-plain" &&
+          (r.countedVerified ||
+            !Array.isArray(r.disqualifiers) ||
+            !r.disqualifiers.includes("shared-host-dirs"))) ||
         (r.countedVerified &&
           (r.gate !== "verified" || !Array.isArray(r.disqualifiers) || r.disqualifiers.length > 0)),
     )
