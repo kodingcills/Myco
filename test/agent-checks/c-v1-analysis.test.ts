@@ -27,17 +27,21 @@ import {
 import { type PcV1Expectation, pcV1Expectations } from "../../src/agent-checks/c-v1/corpus.ts";
 import { MUTANTS, PROVENANCE_DESCRIBE } from "../../src/agent-checks/c-v1/mutation-table.ts";
 import {
+  CV1_PREREG_PATH,
+  type CV1PreregFile,
   type CV1Preregistration,
   CV1Refusal,
   cv1PreregSha256,
-  loadCV1Prereg,
 } from "../../src/agent-checks/c-v1/prereg.ts";
 import { AGENT_CHECK_EVIDENCE_CLASS } from "../../src/agent-checks/label.ts";
 import { pendingRulings } from "../../src/capability/analysis-guard.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
-const { file, hash: REAL_HASH } = loadCV1Prereg(ROOT);
+// Parsed, not `loadCV1Prereg`: the pinned-file check is `c-v1-prereg.test.ts`'s job, and the
+// mutation proof edits the pinned analysis, so these tests must still load under a mutant.
+const file = JSON.parse(readFileSync(join(ROOT, CV1_PREREG_PATH), "utf8")) as CV1PreregFile;
 const REAL = file.preregistration;
+const REAL_HASH = cv1PreregSha256(REAL);
 const CORPUS = pcV1Expectations(
   readFileSync(join(ROOT, REAL.corpus.cases.path), "utf8"),
   REAL.corpus.cases.sha256,

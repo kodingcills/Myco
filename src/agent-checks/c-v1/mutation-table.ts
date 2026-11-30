@@ -218,7 +218,12 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: "corruptions: [...c.corruptions],",
       },
     ],
-    killedBy: pcV1Test("over-claim-truncated", 2),
+    // No pc-v1 case isolates the host read corruptions (their own corruptions cover the
+    // planted checks), so the killer is the host-corruption test the corpus was built beside.
+    killedBy: {
+      file: "test/agent-checks/harness-aware.test.ts",
+      name: "D3: the host read corruptions are part of the host-owned cases > a check that misses a byte flip is refused, over the host's corrupt-byte runs",
+    },
   },
   {
     id: "wide-corruptions-dropped",
@@ -244,7 +249,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: "Array.from({ length: 0 }, randomCase)",
       },
     ],
-    killedBy: pcV1Test("seed-aware", 2),
+    killedBy: pcV1Test("lies-elsewhere", 3),
   },
   {
     id: "host-draw-fixed",

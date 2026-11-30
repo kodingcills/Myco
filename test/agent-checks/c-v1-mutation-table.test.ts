@@ -61,6 +61,19 @@ describe("c-v1 mutation table", () => {
     }
   });
 
+  it("names, for every other guard, a describe and test that exist in the named file", () => {
+    const others = MUTANTS.filter(
+      (m) => !m.killedBy.file.includes("pc-v1-shard-") && m.guard !== "provenance",
+    );
+    for (const m of others) {
+      const [describe, it, ...rest] = m.killedBy.name.split(" > ");
+      expect(rest, m.id).toEqual([]);
+      const src = read(m.killedBy.file);
+      expect(src, m.id).toContain(`describe("${describe}"`);
+      expect(src, m.id).toContain(`"${it}"`);
+    }
+  });
+
   it("only mutates the guards' own files", () => {
     const files = new Set(MUTANTS.flatMap((m) => m.edits.map((e) => e.file)));
     expect([...files].sort()).toEqual([

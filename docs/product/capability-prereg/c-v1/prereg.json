@@ -61,7 +61,7 @@
     "mutationTable": {
       "table": {
         "path": "src/agent-checks/c-v1/mutation-table.ts",
-        "sha256": "a94c74a5eaae19f80a676e5e1f2c81fbef726adfd504aabcc47100386ba3ba13"
+        "sha256": "6d77a2700e884d30796048d89d92e433a5416c3ddcd83c596b471961de0d89d5"
       },
       "proof": {
         "path": "scripts/c-v1-mutation-proof.ts",
@@ -102,7 +102,7 @@
         },
         {
           "path": "src/agent-checks/c-v1/mutation-table.ts",
-          "sha256": "a94c74a5eaae19f80a676e5e1f2c81fbef726adfd504aabcc47100386ba3ba13"
+          "sha256": "6d77a2700e884d30796048d89d92e433a5416c3ddcd83c596b471961de0d89d5"
         },
         {
           "path": "src/agent-checks/c-v1/prereg.ts",
@@ -149,5 +149,5 @@
       "Ratification of C's proposal-refusal property bar itself: track C has no spec section, so the bar is proposed in this file (#863)."
     ]
   },
-  "preregSha256": "ff9b19ee6a27c13ce9a719e933e8dce29b1218fa79f77569e507c91fb94be134"
+  "preregSha256": "9499d8797bbebb7cd4da333347ca8a9100ac3934622b27f36867db2e881d446d"
 }
