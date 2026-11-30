@@ -6,7 +6,10 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { EPISODE_SCHEMA as MAIN_EPISODE_SCHEMA } from "../../schemas/episode.ts";
+import {
+  EPISODE_SCHEMA as MAIN_EPISODE_SCHEMA,
+  EPISODE_SCHEMA_V2 as MAIN_EPISODE_SCHEMA_V2,
+} from "../../schemas/episode.ts";
 import { buildEpisode } from "../../src/episode/build.ts";
 import {
   canonicalJson as mainCanonicalJson,
@@ -24,13 +27,15 @@ import { main } from "../../src/proof/cli.ts";
 import {
   EPISODE_FIELDS_USED,
   EPISODE_SCHEMA,
+  EPISODE_SCHEMA_V2,
+  EPISODE_SCHEMAS,
   episodeIdOf,
   episodeRefusal,
   projectEpisode,
 } from "../../src/proof/episode-ref.ts";
 import { canonicalJson, sha256Hex } from "../../src/proof/ledger.ts";
 import { renderProofReport } from "../../src/proof/report.ts";
-import { draft } from "../episode/helpers.ts";
+import { draft, POLICY_RECORD } from "../episode/helpers.ts";
 import {
   clone,
   NO_CTX,
@@ -316,13 +321,88 @@ describe("a bundle references its episode by id and digest and carries no copy o
     const b = clone(exportProofBundle(sampleRunWithEpisode(), NO_CTX)) as unknown as {
       run: { episode: Record<string, unknown> };
     };
-    b.run.episode.schema = "myco.episode/2";
+    // An episode version off the closed list (`myco.episode/2` is on it since #919).
+    b.run.episode.schema = "myco.episode/3";
     expect(codes(b as unknown as ProofBundle)).toContain("PROOF_SCHEMA");
     const c = clone(exportProofBundle(sampleRun(), NO_CTX)) as unknown as {
       run: Record<string, unknown>;
     };
     delete c.run.episode;
     expect(codes(c as unknown as ProofBundle)).toContain("PROOF_SCHEMA");
+  });
+});
+
+/** `sampleEpisode()` as a `myco.episode/2`: track O's log of 5 decisions over its 4 actions. */
+function sampleEpisodeV2(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return sampleEpisode({
+    schema: "myco.episode/2",
+    harness: { ...(sampleEpisode().harness as object), policy: POLICY_RECORD },
+    ...over,
+  });
+}
+
+describe("myco.episode/2: Q references it under its own version (#919)", () => {
+  it("export references a v2 episode as v2, and verify cross-checks it", () => {
+    const ep = sampleEpisodeV2();
+    expect(validateEpisode(ep)).toEqual([]);
+    const b = exportProofBundle({ ...sampleRun(), episode: ep }, NO_CTX);
+    expect(b.run.episode).toEqual({
+      schema: "myco.episode/2",
+      episodeId: ep.episodeId,
+      sha256: sha256Hex(canonicalJson(ep)),
+    });
+    // The log stays in the episode (covered by its digest); the bundle carries none of it.
+    const text = serializeProofBundle(b);
+    for (const key of ['"harness"', '"configSha256"', '"entries"', "pol-0123456789ab"])
+      expect(text).not.toContain(key);
+    const checked = verify(b, { episode: ep });
+    expect(checked.errors).toEqual([]);
+    expect(checked.episodeChecked).toBe(true);
+    expect(renderProofReport(b, checked)).toContain("recomputed and cross-checked");
+  });
+
+  it("a reference naming another version than the episode's is refused, even re-chained", () => {
+    const ep = sampleEpisodeV2();
+    for (const [episode, claimed] of [
+      [ep, "myco.episode/1"],
+      [sampleEpisode(), "myco.episode/2"],
+    ] as const) {
+      const b = clone(exportProofBundle({ ...sampleRun(), episode }, NO_CTX)) as unknown as {
+        run: { episode: { schema: string } };
+      };
+      b.run.episode.schema = claimed;
+      const forged = rechain(b as unknown as ProofBundle);
+      expect(codes(forged), claimed).toEqual([]);
+      const v = verify(forged, { episode });
+      expect(
+        v.errors.map((e) => e.code),
+        claimed,
+      ).toEqual(["PROOF_EPISODE"]);
+      expect(
+        v.errors.map((e) => e.message),
+        claimed,
+      ).toEqual(["the episode's version differs from the bundle's reference"]);
+      expect(v.episodeChecked).toBe(false);
+    }
+  });
+
+  it("a v2 episode main's POLICY rules refuse is refused at export and verify, by code only", () => {
+    const bad = sampleEpisodeV2({
+      harness: {
+        ...(sampleEpisode().harness as object),
+        policy: { ...POLICY_RECORD, decisions: { allow: 9, deny: 3, requireApproval: 1 } },
+      },
+    });
+    expect(validateEpisode(bad).map((i) => i.code)).toEqual(["POLICY"]);
+    expect(projectEpisode(bad)).toEqual({ ok: false, errors: [episodeRefusal(["POLICY"])] });
+    expect(() => exportProofBundle({ ...sampleRun(), episode: bad }, NO_CTX)).toThrow(
+      /^PROOF_EPISODE: the episode is not a valid myco\.episode\/1 or myco\.episode\/2 \(#542 validateEpisode: POLICY\)$/,
+    );
+  });
+
+  it("the bundle schema closes the version: v1 and v2 only", () => {
+    expect([...EPISODE_SCHEMAS]).toEqual(["myco.episode/1", "myco.episode/2"]);
+    expect(EPISODE_SCHEMA_V2).toBe(MAIN_EPISODE_SCHEMA_V2);
   });
 });
 

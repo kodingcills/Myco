@@ -16,7 +16,7 @@ import { exportDataset, validateDataset } from "../../src/episode/export.ts";
 import { EpisodeStore } from "../../src/episode/store.ts";
 import type { Episode, EpisodePolicyEntry, EpisodePolicyRecord } from "../../src/episode/types.ts";
 import { canonicalJson, episodeIdOf, validateEpisode } from "../../src/episode/validate.ts";
-import { EPISODE_VERSION_UNSUPPORTED, projectEpisode } from "../../src/proof/episode-ref.ts";
+import { projectEpisode } from "../../src/proof/episode-ref.ts";
 import { draft, HOST, POLICY_RECORD, scratch } from "./helpers.ts";
 
 const made: string[] = [];
@@ -204,24 +204,25 @@ describe("myco.episode/2: the log is a new version, and every v1 episode is vali
     expect(found).toContain("SCHEMA $.harness");
   });
 
-  it("the v1 readers refuse a v2 episode by its version, never by a field they do not know", () => {
+  it("Track U's mirror and Q's bundle read a v2 episode as v2 (#919), and refuse a version neither knows", () => {
     const pol = buildEpisode(policed(POLICY_RECORD), new Map(), HOST);
     if (!pol.ok) throw new Error("did not build");
-    // Track U's dataset mirror (a v1 reader).
-    expect(episodeProblem(pol.episode)).toEqual({
-      path: "$.schema",
-      detail: "EPISODE_VERSION_UNSUPPORTED",
-    });
-    // Q's proof bundle references myco.episode/1 only.
-    expect(projectEpisode(pol.episode)).toEqual({
-      ok: false,
-      errors: [EPISODE_VERSION_UNSUPPORTED],
-    });
-    // A v1 episode still reads in both.
+    // Track U's dataset mirror reads v2 (its schema and main's POLICY rules).
+    expect(episodeProblem(pol.episode)).toBeNull();
+    // Q's proof bundle references it under its own version.
+    const projected = projectEpisode(pol.episode);
+    expect(projected.ok && projected.projection.ref.schema).toBe("myco.episode/2");
+    // A v1 episode still reads in both, as v1.
     const plain = buildEpisode(draft(), new Map(), HOST);
     if (!plain.ok) throw new Error("did not build");
     expect(episodeProblem(plain.episode)).toBeNull();
-    expect(projectEpisode(plain.episode).ok).toBe(true);
+    const v1 = projectEpisode(plain.episode);
+    expect(v1.ok && v1.projection.ref.schema).toBe("myco.episode/1");
+    // A version neither reader knows is refused by its version, never read as another one.
+    const relabelled = { ...pol.episode, schema: "myco.episode/3" as never };
+    const v3 = { ...relabelled, episodeId: episodeIdOf(relabelled) };
+    expect(episodeProblem(v3)).toEqual({ path: "$.schema", detail: "const" });
+    expect(projectEpisode(v3).ok).toBe(false);
   });
 
   it("an export's manifest names v1 unless it holds a v2 episode, and validateDataset holds it to that", () => {
