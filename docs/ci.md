@@ -320,8 +320,10 @@ a workflow change that breaks one fails CI. Rule list and rationale:
   `.github/workflows/`, in one matrix combination. A second job or workflow that
   reports a required name, even a trivially green one, fails the check. Matrix values,
   `include`, `exclude` and `${{ matrix.<key> }}` name templates are expanded; any other
-  expression in a job name, or a matrix that is not literal, counts as matching any
-  text, so a job whose name could render to a required name fails too. Names compare
+  expression in a job name, or a matrix that is not literal (an expression anywhere in
+  its values, `include` or `exclude`, or an `exclude` entry that names no axis), counts
+  as matching any text, so a job whose name could render to a required name fails too.
+  A job whose `name` is missing, null or blank is named by its job id. Names compare
   case-insensitively. Like the other rules here it runs in `ci hygiene (workflows)`,
   which is not a required check: a reviewer must not merge past it red.
 

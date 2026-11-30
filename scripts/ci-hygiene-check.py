@@ -230,9 +230,20 @@ def scalar_text(value: object) -> object:
     return ANY
 
 
+def holds_expression(value: object) -> bool:
+    """True when `${{` appears anywhere in the value: a key, a scalar, or nested inside."""
+    if isinstance(value, dict):
+        return any(holds_expression(k) or holds_expression(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(holds_expression(v) for v in value)
+    return isinstance(value, str) and "${{" in value
+
+
 def matrix_combos(job: dict) -> list[dict] | None:
     """The job's matrix combinations as GitHub expands them, [{}] for no matrix, or None
-    when the matrix is not literal (an expression, or an expression among its values)."""
+    when the matrix is not literal (an expression, or an expression among its values, its
+    `include` or its `exclude`), or has an `exclude` entry that names no axis. None fails
+    closed: every value is then read as able to render any text."""
     if "strategy" not in job:
         return [{}]
     strategy = job["strategy"]
@@ -241,7 +252,7 @@ def matrix_combos(job: dict) -> list[dict] | None:
     if "matrix" not in strategy:
         return [{}]
     matrix = strategy["matrix"]
-    if not isinstance(matrix, dict):
+    if not isinstance(matrix, dict) or holds_expression(matrix):
         return None
     include = matrix.get("include") or []
     exclude = matrix.get("exclude") or []
@@ -252,19 +263,25 @@ def matrix_combos(job: dict) -> list[dict] | None:
     axes = {k: v for k, v in matrix.items() if k not in ("include", "exclude")}
     if not all(isinstance(v, list) for v in axes.values()):
         return None
-    combos = [dict(zip(axes, vals)) for vals in itertools.product(*axes.values())] if axes else []
-    combos = [c for c in combos if not any(all(c.get(k) == v for k, v in e.items()) for e in exclude)]
-    # `include`: an entry extends every combination none of whose original values it would
-    # overwrite; an entry that extends none is a new combination.
+    # An empty exclude entry, or one naming a key that is not an axis, has no reading this
+    # checker can trust (it would otherwise drop every combination): fail closed.
+    if any(not e or any(k not in axes for k in e) for e in exclude):
+        return None
+    originals = [dict(zip(axes, vals)) for vals in itertools.product(*axes.values())] if axes else []
+    originals = [c for c in originals if not any(all(c.get(k) == v for k, v in e.items()) for e in exclude)]
+    # `include`: an entry extends every ORIGINAL combination none of whose original values it
+    # would overwrite (values an earlier entry added may be overwritten); an entry that
+    # extends none is a new combination, which later entries never extend.
+    added: list[dict] = []
     for entry in include:
         hit = False
-        for c in combos:
-            if all(c[k] == v for k, v in entry.items() if k in axes and k in c):
-                c.update(entry)
+        for c in originals:
+            if all(c[k] == v for k, v in entry.items() if k in axes):
+                c.update({k: v for k, v in entry.items() if k not in axes})
                 hit = True
         if not hit:
-            combos.append(dict(entry))
-    return combos
+            added.append(dict(entry))
+    return originals + added
 
 
 def name_parts(template: str, combo: dict | None) -> list:
@@ -286,8 +303,10 @@ def name_parts(template: str, combo: dict | None) -> list:
 def job_check_runs(jid: str, job: dict, where: str) -> list[CheckRun]:
     """Every check run the job reports. A matrix job whose name has no expression gets its
     combination's values appended as ` (v1, v2)`, as GitHub names it. A reusable-workflow
-    call reports `<name> / <called job>`."""
-    template = str(job.get("name", jid))
+    call reports `<name> / <called job>`. A missing, null or blank `name` falls back to the
+    job id, the reading that keeps the most names in view."""
+    name = job.get("name")
+    template = jid if name is None or not str(name).strip() else str(name)
     combos = matrix_combos(job)
     templated = EXPR.search(template) is not None
     if combos is None:  # an unresolvable matrix: every value is unknown
