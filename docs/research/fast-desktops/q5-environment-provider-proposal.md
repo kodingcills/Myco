@@ -6,7 +6,7 @@
 Date: 2026-11-29. Every web source was read on that date (UTC). Repo claims cite
 `file:line` at commit **`fa0846ca`** (main when this memo was written).
 
-**Three kinds of claim, kept apart.** Each claim carries one of these labels:
+**Four kinds of claim, kept apart.** Each claim carries one of these labels:
 
 - **[ours]** a measurement already committed in this repo;
 - **[vendor]** a vendor's own pricing page, licence text or documentation;
