@@ -16,11 +16,13 @@ import {
   liveCapable,
   liveScripts,
   relativeImports,
+  stripComments,
   subprocessCalls,
   TRAP_HELPERS,
   tsFiles,
   VITEST_HELPERS,
 } from "./subprocess-guard-scan.ts";
+import { trapClaude } from "./trap-claude.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const SELF = new Set(
@@ -49,8 +51,26 @@ describe("#604 F3: the repo's tests", () => {
       expect(src, file).toMatch(new RegExp(`export function ${name}\\(`));
       expect(hasInlineTrap(src), file).toBe(true);
     }
+    // In code, not in a comment (#890 VF-16: the doc comment alone used to satisfy this).
     for (const file of Object.values(VITEST_HELPERS))
-      expect(readFileSync(join(ROOT, file), "utf8")).toMatch(/\bVITEST: "1"/);
+      expect(stripComments(readFileSync(join(ROOT, file), "utf8"))).toMatch(/\bVITEST: "1"/);
+  });
+
+  it("#890 VF-16, N-5: trapClaude().env() always has VITEST=1 and the trap first on PATH", () => {
+    const t = trapClaude("myco-guard-trap-");
+    const overs: Record<string, string>[] = [
+      {},
+      { VITEST: "0" },
+      { PATH: "/elsewhere" },
+      { HOME: "/h", X: "y" },
+    ];
+    for (const over of overs) {
+      const env = t.env(over);
+      expect(env.VITEST, JSON.stringify(over)).toBe("1");
+      expect(env.PATH?.split(":")[0], JSON.stringify(over)).toBe(t.dir);
+    }
+    expect(t.env({ PATH: "/elsewhere" }).PATH).toBe(`${t.dir}:/elsewhere`);
+    expect(t.env({ HOME: "/h", X: "y" })).toMatchObject({ HOME: "/h", X: "y" });
   });
 
   it("the scan reaches the files that run those scripts (not vacuous)", () => {
@@ -65,7 +85,7 @@ describe("#604 F3: the repo's tests", () => {
       "test/pilot/launch-guard.test.ts",
       "test/pilot/ab-stage0-cases.ts",
       "test/baseline/hcu-shell-live/cli.test.ts",
-      "test/pilot/transient-reopen-cli.test.ts",
+      "test/pilot/transient-durability.test.ts",
     ])
       expect(inScope).toContain(f);
   });

@@ -292,7 +292,10 @@ start hitting limits, raise `--delay-s`. Override per invocation with `--concurr
   a run that did not complete normally, that text is read with the usage vocabulary alone (never
   the broad auth, billing or transient vocabulary, since it is the agent's own text), so it
   turns a structured transient limit, an unmapped error or no class into `usage-limit`. A clean
-  result with a claim line is still never reclassified.
+  result with a claim line is still never reclassified. This fails closed: on an errored run,
+  task wording the agent wrote (for example "the session limit column resets on Monday") can
+  stop the run as `usage-limit`. Before taking an exit 7 to the lead, check whether the wording
+  came from the CLI or from the task.
 - **Folding before any text match (#606 S2, #607 round 2):** every vocabulary (auth, billing,
   usage limit, transient limit) is matched on folded text (`vocabularyForms`), on every path:
   stderr, plain stdout, error results, structured limits and the clean-result exception

@@ -18,7 +18,7 @@ import {
   interpretResult,
   PILOT_MODEL,
 } from "../../src/pilot/claude-cli.ts";
-import { NBSP, spaced, USAGE_LIMIT_PHRASES, ZWSP } from "./helpers.ts";
+import { NBSP, spaced, USAGE_LIMIT_PHRASES, ZWSP } from "./quota-wording.ts";
 
 /** A `--verbose` message array: init, one assistant message with `blocks`, then `result`. */
 function verbose(blocks: unknown, result: Record<string, unknown>): string {
@@ -142,6 +142,12 @@ describe("#604 N1: quota wording only in the verbose assistant content", () => {
     ];
     expect(faultOf(verbose(blocks, result))).toBe("error-result");
     expect(assistantText([{ type: "assistant", message: { content: blocks } }])).toBe("");
+    // #890 N1-7 variant: a non-text block that carries a `text` field is still not read.
+    const withText = [
+      { type: "tool_use", id: "t2", name: "x", input: {}, text: "weekly limit reached" },
+    ];
+    expect(faultOf(verbose(withText, result))).toBe("error-result");
+    expect(assistantText([{ type: "assistant", message: { content: withText } }])).toBe("");
     // A user message's text is not assistant text either.
     expect(
       assistantText([{ type: "user", message: { content: text("usage limit reached") } }]),
@@ -156,6 +162,23 @@ describe("#604 N1: quota wording only in the verbose assistant content", () => {
     expect(interpretResult(verbose(text("usage limit reached"), notDone), "", 0).claim).toBe(
       "not-done",
     );
+  });
+
+  it("#890 VF-7: with no result event, quota wording read from the parsed assistant text stops as usage-limit", () => {
+    // The run's stdout escapes each NBSP as ` ` (valid JSON), so only the parsed assistant
+    // text holds the wording with its spaces; the raw stdout does not.
+    for (const phrase of USAGE_LIMIT_PHRASES) {
+      const messages = [
+        { type: "system", subtype: "init", apiKeySource: "none", model: PILOT_MODEL },
+        { type: "assistant", message: { content: text(spaced(phrase, NBSP)) } },
+      ];
+      const stdout = JSON.stringify(messages).replaceAll(NBSP, "\\u00a0");
+      expect(stdout).not.toContain(NBSP);
+      expect(classOfUncleanRun(messages, null, stdout, "", 1), phrase).toBe("usage-limit");
+    }
+    // Without the wording, a run with no result event is a transport error, as before.
+    const plain = [{ type: "assistant", message: { content: text("working") } }];
+    expect(classOfUncleanRun(plain, null, JSON.stringify(plain), "", 1)).toBe("transport-error");
   });
 
   it("classOfUncleanRun (the hcu+shell arm's rule) refines the same way", () => {

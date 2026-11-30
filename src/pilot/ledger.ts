@@ -32,6 +32,7 @@
  * second decided attempt for a trial, an attempt numbered out of order, a broken link.
  */
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, writeSync } from "node:fs";
+import { dirname } from "node:path";
 import type { BenchmarkArmRow } from "../benchmark/check.ts";
 import { type CostEstimate, estimatedCostPerVerified } from "./cost.ts";
 
@@ -401,16 +402,27 @@ const nonBlank = (v: unknown): v is string => typeof v === "string" && v.trim() 
  * write returns, so a host power loss cannot drop an `end` line (and with it the transient
  * count and the persisted fault signature) after the runner has acted on it: the back-off,
  * the transient cap and the repeat-failure rule all run after `end` returns. The file is
- * opened for append only; nothing is ever rewritten.
+ * opened for append only; nothing is ever rewritten. The append that creates the file also
+ * fsyncs its directory (#890 round 1, N-2), so the new file's entry is durable too: a power loss
+ * right after the header cannot lose the progress file itself.
  */
 function appendDurably(path: string, text: string): void {
   const bytes = Buffer.from(text, "utf8");
+  const created = !existsSync(path);
   const fd = openSync(path, "a");
   try {
     for (let off = 0; off < bytes.length; ) off += writeSync(fd, bytes, off, bytes.length - off);
     fsyncSync(fd);
   } finally {
     closeSync(fd);
+  }
+  if (created) {
+    const dirFd = openSync(dirname(path), "r");
+    try {
+      fsyncSync(dirFd);
+    } finally {
+      closeSync(dirFd);
+    }
   }
 }
 

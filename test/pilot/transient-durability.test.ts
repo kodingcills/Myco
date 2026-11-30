@@ -8,11 +8,18 @@
  *  - S3: a torn `end` line that may have recorded a rate limit still counts after resume closes
  *    the attempt as a `crash`; a torn end that positively names another outcome does not.
  *  - Item 5: the lead-approved re-open (`reopenTransientTrial`) grants exactly one more
- *    transient re-run, and refuses (writing nothing) unless the trial is capped now.
+ *    transient re-run, and refuses (writing nothing) unless the trial is capped now; and the
+ *    same through the CLI the runbook names, `m2-r1-pilot.ts reopen-transient` (usage errors
+ *    exit 2, a refusal exits 3 and writes nothing). The CLI cases were a file of their own
+ *    before #890 round 3 (B2: the draft CI plan's related-test cap for `src/pilot/runner.ts`).
+ *  - #604 N4 / #606 S3: a rate-limit `end` line is in the file before the back-off sleep starts
+ *    (`ledger-fsync.test.ts` pins that every append is fsynced before it returns).
  *
- * Every run is a non-simulated fake driver on a virtual clock: no `claude`, no model, no VM.
+ * Every run is a non-simulated fake driver on a virtual clock: no `claude`, no model, no VM. The
+ * CLI runs with the trap `claude` first on PATH, VITEST=1, a minimal env and a timeout (#604 F3).
  */
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { HarnessFault } from "../../src/pilot/claude-cli.ts";
@@ -27,8 +34,10 @@ import {
   readTornEnd,
   transientFaultCounts,
 } from "../../src/pilot/ledger.ts";
-import { PAUSE_FILE, type PilotDriver, runPilot } from "../../src/pilot/runner.ts";
+import { loadReviewedConfig } from "../../src/pilot/reviewed.ts";
+import { LOCK_FILE, PAUSE_FILE, type PilotDriver, runPilot } from "../../src/pilot/runner.ts";
 import { reopenTransientTrial, TransientReopenRefusal } from "../../src/pilot/transient-reopen.ts";
+import { trapClaude } from "../trap-claude.ts";
 import { config, dryRun, PUBLISHED, ROOT, SOURCES, tmp } from "./helpers.ts";
 
 const TASK = "fc-v1-001";
@@ -100,6 +109,46 @@ describe("#606 S4: one transient limit, PAUSE, resume with default pacing (kills
     expect(third.launched).toEqual([]);
     expect(third.result).toMatchObject({ status: "paused", transientCapped: [TASK] });
     expect(keys(out)).toEqual([`r1p-${TASK}-a1`, `r1p-${TASK}-a2`]);
+  });
+});
+
+describe("#604 N4 / #606 S3: the rate-limit end line is written before the back-off", () => {
+  it("when the back-off sleep starts, the ledger's last line is a1's rate-limit end", async () => {
+    const out = tmp();
+    const cfg = config();
+    const clock = virtualClock();
+    const atSleep: string[] = [];
+    let n = 0;
+    await runPilot({
+      config: cfg,
+      published: PUBLISHED,
+      outDir: out,
+      repoRoot: ROOT,
+      oracleSources: SOURCES,
+      driver: liveDriver(
+        () => {
+          if (++n === 1) throw new HarnessFault("rate-limit", "API Error: 429");
+        },
+        out,
+        [],
+      ),
+      plannerModelId: MODEL,
+      liveLaunchSha256: configSha256(cfg),
+      only: [TASK],
+      sleep: async (ms) => {
+        // The file as it stands when the back-off begins (each append fsyncs before returning).
+        atSleep.push(readFileSync(ledgerPath(out), "utf8"));
+        await clock.sleep(ms);
+      },
+      now: clock.now,
+    });
+    expect(atSleep.length).toBeGreaterThan(0);
+    const last = (atSleep[0] as string).trimEnd().split("\n").pop() as string;
+    expect(JSON.parse(last)).toMatchObject({
+      event: "end",
+      trialKey: `r1p-${TASK}-a1`,
+      harnessClass: "rate-limit",
+    });
   });
 });
 
@@ -355,6 +404,51 @@ describe("#606 item 5: the lead-approved re-open of a transientCapped trial", ()
     expect(() => reopen(out)).toThrow(/another pilot runner/);
   });
 
+  it("#890 VF-1: refuses a plumbing-check directory even when its trial reads as capped", async () => {
+    const out = await cappedRun();
+    // The same capped ledger, its header marked as a plumbing check (#756).
+    const [head, ...rest] = readFileSync(ledgerPath(out), "utf8").split("\n");
+    const header = {
+      ...JSON.parse(head as string),
+      plumbing: { planSha256: "0".repeat(64), trialBase: "b" },
+    };
+    writeFileSync(ledgerPath(out), [JSON.stringify(header), ...rest].join("\n"));
+    const before = readFileSync(ledgerPath(out), "utf8");
+    expect(() => reopen(out)).toThrow(TransientReopenRefusal);
+    expect(() => reopen(out)).toThrow(/a plumbing check never re-runs a trial/);
+    expect(readFileSync(ledgerPath(out), "utf8")).toBe(before);
+  });
+
+  it("#890 VF-11: a trial capped through a torn end re-opens; its count includes the torn limit", async () => {
+    const out = tmp();
+    await run(out, rateLimitThenPause);
+    tearLastLine(out, at('"outcome"'));
+    unpause(out);
+    const r = await run(out, rateLimit);
+    expect(r.launched).toEqual([`r1p-${TASK}-a2`]);
+    expect(r.result).toMatchObject({ transientCapped: [TASK] });
+    // One torn (possible) limit plus a2's limit: 2 counted, so the trial is capped and re-opens.
+    expect(reopen(out)).toEqual({ taskId: TASK, afterAttempt: 2, transientBefore: 2 });
+    expect((await run(out, decides)).launched).toEqual([`r1p-${TASK}-a3`]);
+  });
+
+  it("#890 D2: a lock error that is not a live holder is not a refusal; it propagates, nothing written", async () => {
+    const out = await cappedRun();
+    // The lock path is a directory: acquiring it fails, but no runner holds the run directory.
+    mkdirSync(join(out, LOCK_FILE));
+    const before = readFileSync(ledgerPath(out), "utf8");
+    let thrown: unknown = null;
+    try {
+      reopen(out);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect(thrown).not.toBeInstanceOf(TransientReopenRefusal);
+    expect(String((thrown as Error).message)).not.toMatch(/refusing to re-open/);
+    expect(readFileSync(ledgerPath(out), "utf8")).toBe(before);
+  });
+
   it("the loader refuses a hand-written re-open that breaks the rules", async () => {
     const bad: readonly (readonly [Record<string, unknown>, RegExp])[] = [
       [{ afterAttempt: 1 }, /afterAttempt 1, expected 2/],
@@ -424,5 +518,141 @@ describe("#606 item 5: the lead-approved re-open of a transientCapped trial", ()
     expect(transientFaultCounts(byTask, [], new Map([[TASK, 1]])).get(TASK)).toBe(2);
     expect(transientFaultCounts(byTask, [], new Map([[TASK, 3]])).has(TASK)).toBe(false);
     expect(transientFaultCounts(byTask, [], new Map([[TASK, 5]])).has(TASK)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// #606 item 5 through the CLI the runbook names: `m2-r1-pilot.ts reopen-transient`
+// ---------------------------------------------------------------------------------------------
+
+const trap = trapClaude("myco-reopen-trap-");
+const CLI = join(ROOT, "scripts", "m2-r1-pilot.ts");
+const cli = (args: string[]) =>
+  spawnSync(process.execPath, ["--import", "tsx", CLI, ...args], {
+    cwd: ROOT,
+    env: trap.env(),
+    encoding: "utf8",
+    timeout: 45_000,
+    killSignal: "SIGKILL",
+  });
+
+/** A live run directory (the reviewed config, a fake live driver) whose trial is capped. */
+async function cappedReviewed(): Promise<string> {
+  const out = tmp();
+  const cfg = loadReviewedConfig(ROOT, PUBLISHED);
+  for (const pause of [true, false]) {
+    const clock = virtualClock();
+    await runPilot({
+      config: cfg,
+      published: PUBLISHED,
+      outDir: out,
+      repoRoot: ROOT,
+      oracleSources: SOURCES,
+      driver: {
+        ...fakeDriver({
+          beforeAgent: () => {
+            if (pause) writeFileSync(join(out, PAUSE_FILE), "");
+            throw new HarnessFault("rate-limit", "API Error: 429");
+          },
+        }),
+        simulated: false,
+      },
+      plannerModelId: cfg.model,
+      liveLaunchSha256: configSha256(cfg),
+      only: [TASK],
+      sleep: clock.sleep,
+      now: clock.now,
+    });
+    rmSync(join(out, PAUSE_FILE), { force: true });
+  }
+  return out;
+}
+
+describe("#606 item 5: m2-r1-pilot.ts reopen-transient", () => {
+  it("usage: every flag is required (exit 2)", { timeout: 60_000 }, () => {
+    const r = cli(["reopen-transient", "--out", tmp(), "--task", TASK]);
+    expect(r.status, r.stderr).toBe(2);
+    expect(r.stderr).toMatch(/reopen-transient needs --out DIR --task TASK_ID --lead-decision/);
+  });
+
+  it("refuses a trial that is not capped (exit 3), writing nothing", {
+    timeout: 60_000,
+  }, async () => {
+    const out = await cappedReviewed();
+    const before = readFileSync(join(out, PROGRESS_FILE), "utf8");
+    const r = cli([
+      "reopen-transient",
+      "--out",
+      out,
+      "--task",
+      "fc-v1-002",
+      "--lead-decision",
+      "ruling",
+      "--operator",
+      "owner",
+    ]);
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toMatch(/refusing to re-open fc-v1-002: the trial is not started/);
+    expect(readFileSync(join(out, PROGRESS_FILE), "utf8")).toBe(before);
+  });
+
+  it("re-opens a capped trial: one transient-reopen line, exit 0", {
+    timeout: 60_000,
+  }, async () => {
+    const out = await cappedReviewed();
+    const before = readFileSync(join(out, PROGRESS_FILE), "utf8");
+    const r = cli([
+      "reopen-transient",
+      "--out",
+      out,
+      "--task",
+      TASK,
+      "--lead-decision",
+      "lead ruling (link)",
+      "--operator",
+      "vm owner",
+    ]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual({ taskId: TASK, afterAttempt: 2, transientBefore: 2 });
+    const after = readFileSync(join(out, PROGRESS_FILE), "utf8");
+    expect(after.startsWith(before)).toBe(true);
+    const added = after.slice(before.length).trimEnd().split("\n");
+    expect(added).toHaveLength(1);
+    expect(JSON.parse(added[0] as string)).toMatchObject({
+      event: "transient-reopen",
+      taskId: TASK,
+      leadDecision: "lead ruling (link)",
+      operator: "vm owner",
+    });
+  });
+
+  it("#890 D2: a live runner holding pilot.lock is a refusal (exit 3), ledger and lock bytes unchanged", {
+    timeout: 60_000,
+  }, async () => {
+    const out = await cappedReviewed();
+    // A live pid (this test process) holds the run directory, as a running `launch` would.
+    const lock = join(out, LOCK_FILE);
+    writeFileSync(lock, `${process.pid}\n`);
+    const before = readFileSync(join(out, PROGRESS_FILE));
+    const files = readdirSync(out).sort();
+    const r = cli([
+      "reopen-transient",
+      "--out",
+      out,
+      "--task",
+      TASK,
+      "--lead-decision",
+      "lead ruling (link)",
+      "--operator",
+      "vm owner",
+    ]);
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toMatch(
+      new RegExp(`refusing to re-open ${TASK}: .*another pilot runner \\(pid ${process.pid}\\)`),
+    );
+    expect(readFileSync(join(out, PROGRESS_FILE)).equals(before)).toBe(true);
+    // The holder's lock is left as it was, and nothing else was written.
+    expect(readFileSync(lock, "utf8")).toBe(`${process.pid}\n`);
+    expect(readdirSync(out).sort()).toEqual(files);
   });
 });

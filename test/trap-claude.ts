@@ -15,7 +15,10 @@ import { afterAll, expect } from "vitest";
 export interface ClaudeTrap {
   readonly dir: string;
   readonly marker: string;
-  /** The child environment: the trap first on PATH, a private HOME, VITEST=1, plus `over`. */
+  /**
+   * The child environment: a private HOME, then `over`, then the trap first on PATH (before any
+   * PATH in `over`) and VITEST=1, which `over` cannot replace.
+   */
   env(over?: Record<string, string>): Record<string, string>;
   invoked(): boolean;
 }
@@ -34,11 +37,13 @@ export function trapClaude(prefix = "myco-trap-claude-"): ClaudeTrap {
   return {
     dir,
     marker,
+    // `over` cannot drop the trap or VITEST (#890 round 1, N-5): a PATH in `over` is put after
+    // the trap directory, and VITEST is always "1".
     env: (over = {}) => ({
-      PATH: `${dir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
       HOME: mkdtempSync(join(tmpdir(), "myco-trap-home-")),
-      VITEST: "1",
       ...over,
+      PATH: `${dir}:${over.PATH ?? process.env.PATH ?? "/usr/bin:/bin"}`,
+      VITEST: "1",
     }),
     invoked: () => existsSync(marker),
   };
