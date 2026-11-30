@@ -49,7 +49,14 @@ for (let i = 0; i < args.length; i++) {
   else if (a === "--grades") gradesPath = args[++i];
   else if (a === "--require-r1") requireR1 = true;
   else if (a === "--evidence") evidence = true;
-  else if (a === "--run-config") runConfigPath = args[++i];
+  else if (a === "--run-config") {
+    // A flag with no path is a usage error, never a silently skipped snapshot check.
+    runConfigPath = args[++i];
+    if (runConfigPath === undefined || runConfigPath.startsWith("--")) {
+      process.stderr.write("--run-config needs a run-config.json path\n");
+      process.exit(2);
+    }
+  }
   else if (a === "--expect" || a === "--expect-unregistrable") {
     const [arm, n] = (args[++i] ?? "").split("=");
     const count = a === "--expect" ? /^[1-9][0-9]*$/ : /^(?:0|[1-9][0-9]*)$/;

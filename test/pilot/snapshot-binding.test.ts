@@ -519,6 +519,12 @@ describe("#785 F4: exported rows are checked against the arm config's snapshot",
       expect(r.status, content).toBe(2);
       expect(r.stderr).toMatch(why);
     }
+    // A bare --run-config (no path, or another flag where the path goes) exits 2 too.
+    for (const extra of [["--run-config"], ["--run-config", "--evidence"]]) {
+      const r = cli(good, extra);
+      expect(r.status, extra.join(" ")).toBe(2);
+      expect(r.stderr).toMatch(/--run-config needs a run-config\.json path/);
+    }
   }, 60_000);
 
   it("the corrections A/B analysis binds each arm's rows to its run config's snapshot", () => {
