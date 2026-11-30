@@ -326,16 +326,19 @@ a workflow change that breaks one fails CI. Rule list and rationale:
   string runs to the last `}}` in the name), and a matrix that is not literal (an
   expression anywhere in its values, `include` or `exclude`, an `exclude` entry that names
   no axis, keys that differ only in letter case, or values a comparison could confuse,
-  such as `1` and `true`) count as matching any text, so a job whose name could render to
-  a required name fails too. A job GitHub skips reports one check run named before its
+  such as `1` and `true`, at any depth: `{a: 1}` and `{a: true}` too) count as matching
+  any text, so a job whose name could render to a required name fails too. A values
+  suffix holding an empty or null value matches any text after the name, since how
+  GitHub renders it is not certain. A job GitHub skips reports one check run named before its
   matrix is applied (#1008), so a matrix job or a reusable-workflow call also counts for
   its skipped name: a name with no expression bare, a name made only of
   `${{ matrix.<key> }}` references as the raw template or with empty values, and any other
   expression as any text. Job ids, names and matrices are read so that a plain scalar
   YAML 1.1 and YAML 1.2 read differently (`on`, `yes`, `010`, `1_000`, `1e3`), a float, a
-  number that may not render as written, or an explicitly tagged scalar is never trusted:
-  such a name or job id matches any text and such a matrix is not literal. Quote a value
-  to keep it text.
+  number that may not render as written, or a node with any explicit tag (`!` and `!!`
+  alike) is never trusted, and neither is a mapping with a duplicate key: such a name, job
+  id or key under `jobs:` matches any text and such a matrix is not literal. Quote a value
+  to keep it text. Workflow files are found by extension in any letter case.
   A job whose `name` is missing, null or blank is named by its job id. Names compare
   case-insensitively. Like the other rules here it runs in `ci hygiene (workflows)`,
   which is not a required check: a reviewer must not merge past it red.

@@ -56,9 +56,14 @@ Rules:
                         names and matrices are read with every plain scalar that
                         YAML 1.1 (PyYAML) and YAML 1.2 (GitHub) read differently
                         (`on`, `yes`, `010`, `1_000`, `1e3`, any float or
-                        timestamp) or that carries an explicit tag marked unsure;
-                        an unsure name or job id matches any text and an unsure
-                        matrix is unresolvable.
+                        timestamp) or that carries an explicit tag (`!` and `!!`
+                        alike, on a scalar, mapping or sequence) marked unsure, and
+                        a mapping with a duplicate key gets an unsure key; an unsure
+                        name, job id or key under `jobs:` matches any text and an
+                        unsure matrix is unresolvable. Matrix values are compared
+                        at every depth (`{a: 1}` against `{a: true}`), and a
+                        values suffix holding an empty or null value matches any
+                        text after the name.
 
 Exit 0 with `CI HYGIENE OK: ...` when there is no violation, 1 with
 `CI HYGIENE FAILED: <n> violations` otherwise, and 2 when there is nothing to check
@@ -142,15 +147,39 @@ class Yaml12SureLoader(yaml.SafeLoader):
             return tag
         return UNSURE_TAG
 
+    # Any explicit tag, the non-specific `!` included, makes the node unsure. PyYAML resolves
+    # `! "true"` as the boolean true, where YAML 1.2 reads the text `true` (round-2 D1); a
+    # tagged mapping or sequence (`!!omap`, `!!set`, `!`) has no reading this checker trusts.
     def compose_scalar_node(self, anchor):
-        explicit = self.peek_event().tag not in (None, "!")
-        node = super().compose_scalar_node(anchor)
+        return self._mark_tagged(super().compose_scalar_node, anchor)
+
+    def compose_sequence_node(self, anchor):
+        return self._mark_tagged(super().compose_sequence_node, anchor)
+
+    def compose_mapping_node(self, anchor):
+        return self._mark_tagged(super().compose_mapping_node, anchor)
+
+    def _mark_tagged(self, compose, anchor):
+        explicit = self.peek_event().tag is not None
+        node = compose(anchor)
         if explicit:
             node.tag = UNSURE_TAG
         return node
 
+    def construct_mapping(self, node, deep=False):
+        """A mapping with a duplicate key (PyYAML keeps the last one; `1` and `true` collide
+        in a Python dict too) gets an `Unsure` key, so no reading of it is trusted."""
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) < len(node.value):
+            mapping[Unsure("<duplicate key>")] = None
+        return mapping
 
-Yaml12SureLoader.add_constructor(UNSURE_TAG, lambda loader, node: Unsure(str(node.value)))
+
+def _construct_unsure(loader: yaml.SafeLoader, node: yaml.Node) -> Unsure:
+    return Unsure(str(node.value) if isinstance(node, yaml.ScalarNode) else f"<tagged {node.id}>")
+
+
+Yaml12SureLoader.add_constructor(UNSURE_TAG, _construct_unsure)
 
 
 @dataclass
@@ -329,11 +358,46 @@ def keys_are_ambiguous(matrix: dict, entries: list[dict]) -> bool:
     return any(str(k).casefold() in ("include", "exclude") and k not in ("include", "exclude") for k in matrix)
 
 
+def identical(a: object, b: object) -> bool:
+    """Same type and value at every depth, mapping keys in the same order: equal under any
+    comparison GitHub could make."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return len(a) == len(b) and all(
+            identical(ka, kb) and identical(va, vb) for (ka, va), (kb, vb) in zip(a.items(), b.items()))
+    if isinstance(a, list):
+        return len(a) == len(b) and all(identical(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def loosely_equal(a: object, b: object) -> bool:
+    """True when some comparison could call the values equal: Python `==` (`1 == true`,
+    `1 == 1.0`), the rendered text in any letter case (`1` and `'1'`, `x` and `X`), and, at
+    any depth, mappings whose keys match in any order and letter case (round-2 D2)."""
+    if isinstance(a, dict) or isinstance(b, dict):
+        if not (isinstance(a, dict) and isinstance(b, dict)):
+            return False
+        ak = {str(k).casefold(): v for k, v in a.items()}
+        bk = {str(k).casefold(): v for k, v in b.items()}
+        if len(ak) < len(a) or len(bk) < len(b):  # keys that differ only in letter case
+            return True
+        return ak.keys() == bk.keys() and all(loosely_equal(v, bk[k]) for k, v in ak.items())
+    if isinstance(a, list) or isinstance(b, list):
+        return (isinstance(a, list) and isinstance(b, list) and len(a) == len(b)
+                and all(loosely_equal(x, y) for x, y in zip(a, b)))
+    if a == b:
+        return True
+    ta, tb = scalar_text(a), scalar_text(b)
+    return ta is not ANY and tb is not ANY and str(ta).casefold() == str(tb).casefold()
+
+
 def values_are_ambiguous(axes: dict, entries: list[dict]) -> bool:
-    """True when one key holds two scalar values that are not identical but that some
-    comparison could still call equal: `1` and `true`, `1` and `1.0`, `1` and `'1'`, or two
-    strings that differ only in letter case. Include and exclude match values, and how GitHub
-    compares these is not certain, so the matrix fails closed."""
+    """True when one key holds two values that are not identical but that some comparison
+    could still call equal (`loosely_equal`): `1` and `true`, `1` and `1.0`, `1` and `'1'`,
+    two strings that differ only in letter case, and the same inside a mapping or a list
+    (`{a: 1}` and `{a: true}`). Include and exclude match values, and how GitHub compares
+    these is not certain, so the matrix fails closed."""
     by_key: dict[str, list] = {}
     for key, values in axes.items():
         by_key.setdefault(str(key).casefold(), []).extend(values)
@@ -341,11 +405,8 @@ def values_are_ambiguous(axes: dict, entries: list[dict]) -> bool:
         for key, value in entry.items():
             by_key.setdefault(str(key).casefold(), []).append(value)
     for values in by_key.values():
-        scalars = [v for v in values if scalar_text(v) is not ANY]
-        for a, b in itertools.combinations(scalars, 2):
-            identical = type(a) is type(b) and a == b
-            loose = a == b or str(scalar_text(a)).casefold() == str(scalar_text(b)).casefold()
-            if loose and not identical:
+        for a, b in itertools.combinations(values, 2):
+            if loosely_equal(a, b) and not identical(a, b):
                 return True
     return False
 
@@ -538,6 +599,12 @@ def job_check_runs(jid: object, job: dict, where: str) -> list[CheckRun]:
             parts = name_parts(template, combo)
             if combo and not templated:
                 values = [scalar_text(v) for v in combo.values()]
+                if any(v is not ANY and not v.strip() for v in values):
+                    # Round-2 D3: how GitHub renders an empty or null value in the suffix
+                    # (kept as an empty segment, dropped, or the whole suffix dropped) is
+                    # not certain, so the suffix could be any text.
+                    runs.append(CheckRun(where, parts + [ANY]))
+                    continue
                 suffix: list = [" ("]
                 for i, v in enumerate(values):
                     suffix += ([", "] if i else []) + [v]
@@ -665,10 +732,17 @@ def workflow_check_runs(text: str, rel: str) -> list[CheckRun]:
     if any(isinstance(k, Unsure) and k.text != "on" for k in doc):
         return [CheckRun(rel, [ANY])]
     jobs = doc.get("jobs")
+    if jobs is not None and not isinstance(jobs, dict):  # a tagged mapping, say
+        return [CheckRun(f"{rel} jobs", [ANY])]
     runs: list[CheckRun] = []
-    for jid, job in (jobs if isinstance(jobs, dict) else {}).items():
-        if isinstance(job, dict):
-            runs += job_check_runs(jid, job, f"{rel} job {jid}")
+    for jid, job in (jobs or {}).items():
+        where = f"{rel} job {jid}"
+        # An unsure key under `jobs:` (a merge key `<<` whatever its value, a duplicate job
+        # id) or a job that is not a plain mapping could report any name (round-2 N4, N5).
+        if isinstance(jid, Unsure) or not isinstance(job, dict):
+            runs.append(CheckRun(where, [ANY]))
+            continue
+        runs += job_check_runs(jid, job, where)
     return runs
 
 
@@ -688,7 +762,7 @@ def discover(root: str) -> tuple[list[str], list[str]]:
     wf_dir = os.path.join(root, ".github", "workflows")
     workflows = sorted(
         os.path.join(wf_dir, f) for f in (os.listdir(wf_dir) if os.path.isdir(wf_dir) else [])
-        if f.endswith((".yml", ".yaml"))
+        if f.lower().endswith((".yml", ".yaml"))  # `extra.YML` too: refuse, never skip
     )
     actions: list[str] = []
     act_dir = os.path.join(root, ".github", "actions")

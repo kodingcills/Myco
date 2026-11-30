@@ -741,6 +741,131 @@ class RequiredCheckUnique(unittest.TestCase):
         code, res, _ = check_tree({"ci.yml": CLEAN, "extra.yml": wf})
         self.assertEqual(unique_violations(res), [])
 
+    # #1012 round 2 (verdict D1 to D3, N1 to N5, coordinator follow-up on `.YML`).
+
+    def test_a_node_with_the_non_specific_tag_is_never_trusted(self):
+        # D1: PyYAML resolves `! "true"` as the boolean true; YAML 1.2 reads the text `true`.
+        shapes = {
+            "! \"true\" vs true": "        f: [true]\n        exclude:\n          - f: ! \"true\"\n",
+            "! \"8\" vs 8": "        n: [8]\n        exclude:\n          - n: ! \"8\"\n",
+            "! 'null' vs null": "        f: [null]\n        exclude:\n          - f: ! 'null'\n",
+            "plain ! true vs true": "        f: [true]\n        exclude:\n          - f: ! true\n",
+        }
+        for shape, rest in shapes.items():
+            with self.subTest(shape=shape):
+                wf = matrix_job("check (${{ matrix.os }})", "        os: [ubuntu-latest]\n" + rest)
+                v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+                self.assertIn("could be by 1 more", v)
+
+        def read(text: str) -> object:
+            return chk.yaml.load(text, Loader=chk.Yaml12SureLoader)
+        self.assertEqual(read('k: ! "true"\n'), {"k": chk.Unsure("true")})
+        self.assertEqual(read("k: ! 8\n"), {"k": chk.Unsure("8")})
+        self.assertEqual(read("k: ! [a]\n"), {"k": chk.Unsure("<tagged sequence>")})
+        self.assertEqual(read("k: !!map {a: b}\n"), {"k": chk.Unsure("<tagged mapping>")})
+        # A tagged job or `jobs:` mapping could report any name.
+        for shape, wf in {"tagged job": green("x").replace("  fake:\n", "  fake: !!map\n"),
+                          "tagged jobs": green("x").replace("jobs:\n", "jobs: !\n")}.items():
+            with self.subTest(shape=shape):
+                self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "lint")
+
+    def test_nested_matrix_values_a_comparison_could_confuse_are_unresolvable(self):
+        # D2: Python reads `{a: 1} == {a: true}`; whether GitHub's exclude does is not certain.
+        shapes = {
+            "mapping, 1 vs true": "        cfg: [{a: 1}]\n        exclude:\n          - cfg: {a: true}\n",
+            "list, 1 vs true": "        cfg: [[1]]\n        exclude:\n          - cfg: [true]\n",
+            "mapping key case": "        cfg: [{a: x}]\n        exclude:\n          - cfg: {A: x}\n",
+            "mapping value case": "        cfg: [{a: x}]\n        exclude:\n          - cfg: {a: X}\n",
+            "mapping key order": "        cfg: [{a: 1, b: 2}]\n        exclude:\n          - cfg: {b: 2, a: 1}\n",
+            "deeper": "        cfg: [{a: [{b: 1}]}]\n        exclude:\n          - cfg: {a: [{b: true}]}\n",
+        }
+        for shape, rest in shapes.items():
+            with self.subTest(shape=shape):
+                wf = matrix_job("check (${{ matrix.os }})", "        os: [ubuntu-latest]\n" + rest)
+                v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+                self.assertIn("could be by 1 more", v)
+        self.assertIsNone(chk.matrix_combos({"strategy": {"matrix": {"cfg": [{"a": 1}],
+                                                                     "exclude": [{"cfg": {"a": True}}]}}}))
+        # Identical nested values are read exactly: excluding every combination reports nothing.
+        wf = matrix_job("check (${{ matrix.os }})",
+                        "        os: [ubuntu-latest]\n        cfg: [{a: 1}]\n        exclude:\n          - cfg: {a: 1}\n")
+        code, res, _ = check_tree({"ci.yml": CLEAN, "extra.yml": wf})
+        self.assertEqual(unique_violations(res), [])
+        self.assertTrue(chk.loosely_equal({"a": 1, "A": 1}, {"a": 1, "A": 1}))
+
+    def test_an_empty_or_null_value_in_the_values_suffix_could_render_any_text(self):
+        # D3: GitHub may keep an empty segment, drop it, or drop the suffix: not certain.
+        shapes = {
+            "empty string": (None, "        os: [ubuntu-latest]\n        e: ['']\n"),
+            "null": ("check", "        os: [ubuntu-latest]\n        e: [null]\n"),
+            "blank": ("check", "        os: [ubuntu-latest]\n        e: [' ']\n"),
+            "added by include": ("check", "        os: [ubuntu-latest]\n        include:\n          - e: ''\n"),
+            "empty axis first": (None, "        e: ['']\n        os: [ubuntu-latest]\n"),
+        }
+        for shape, (name, matrix) in shapes.items():
+            with self.subTest(shape=shape):
+                v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": matrix_job(name, matrix, jid="check")},
+                                         "check (ubuntu-latest)")
+                self.assertIn("could be by 1 more", v)
+        runs = chk.job_check_runs("j", {"name": "check", "strategy": {"matrix": {"os": ["u"], "e": [""]}}}, "w")
+        self.assertEqual([r.text() for r in runs], ["check<any>", "check"])
+        # A value that renders as text keeps the exact suffix.
+        wf = matrix_job("check", "        os: [ubuntu-latest]\n        e: [x]\n")
+        code, res, _ = check_tree({"ci.yml": CLEAN, "extra.yml": wf})
+        self.assertEqual(unique_violations(res), [])
+
+    def test_matrix_keys_in_other_letter_case_make_the_values_suffix_unresolvable(self):
+        # N1 (T4, Z4): an unnamed job's suffix holds every value, so only the key check refuses.
+        shapes = {
+            "two axes": "        os: [ubuntu-latest]\n        OS: [ubuntu-latest]\n",
+            "include key": "        os: [ubuntu-latest]\n        include:\n          - OS: ubuntu-latest\n",
+        }
+        for shape, matrix in shapes.items():
+            with self.subTest(shape=shape):
+                v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": matrix_job(None, matrix, jid="check")},
+                                         "check (ubuntu-latest)")
+                self.assertIn("could be by 1 more", v)
+        # N1 (Z9): two keys in one combination that differ only in letter case read ANY.
+        self.assertIs(chk.combo_value({"os": "a", "OS": "b"}, "os"), chk.ANY)
+
+    def test_a_strategy_that_is_an_expression_reports_the_bare_name_if_skipped(self):
+        # N2 (S4): `strategy:` as an expression is a matrix the checker cannot resolve.
+        wf = green("check (ubuntu-latest)").replace(
+            "    runs-on: ubuntu-latest\n", "    strategy: ${{ fromJSON(needs.a.outputs.s) }}\n    runs-on: ubuntu-latest\n")
+        v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+        self.assertIn("job fake, if skipped", v)
+
+    def test_unsure_keys_anywhere_a_job_could_hide_are_refused(self):
+        shapes = {
+            # N3 (X6): any unsure top-level key, not only `<<`.
+            "unsure top-level key": green("x") + "yes: {}\n",
+            # N4: a merge key under `jobs:` whatever its value.
+            "merge key under jobs, list": green("x").replace("jobs:\n", "jobs:\n  <<: []\n"),
+            "merge key under jobs, named mapping": green("x").replace(
+                "jobs:\n", "jobs:\n  <<: {name: x, runs-on: ubuntu-latest}\n"),
+            "unsure job id with a name": green("x").replace("  fake:\n", "  yes:\n"),
+            # N5: a duplicate key keeps the last value in PyYAML.
+            "duplicate name": green("x").replace("    name: \"x\"\n", "    name: lint\n    name: x\n"),
+            "duplicate job id": green("x").replace(
+                "jobs:\n", "jobs:\n  fake:\n    name: lint\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n"),
+        }
+        for shape, wf in shapes.items():
+            with self.subTest(shape=shape):
+                self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "lint")
+        self.assertEqual(chk.yaml.load("k: 1\nk: 2\n", Loader=chk.Yaml12SureLoader),
+                         {"k": 2, chk.Unsure("<duplicate key>"): None})
+        # N3 (X12): an unsure value elsewhere in `strategy` makes the matrix unresolvable.
+        wf = matrix_job("check (${{ matrix.os }})", "        os: [windows-2022]\n").replace(
+            "    strategy:\n", "    strategy:\n      fail-fast: off\n")
+        v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+        self.assertIn("could be by 1 more", v)
+
+    def test_a_workflow_file_with_an_upper_case_extension_counts_too(self):
+        # Coordinator follow-up: `discover()` read only lower-case `.yml` and `.yaml`.
+        for ext in ("YML", "Yaml"):
+            with self.subTest(ext=ext):
+                self.assertDuplicate({"ci.yml": CLEAN, f"extra.{ext}": green("lint")}, "lint")
+
     def test_a_missing_or_malformed_required_list_is_an_error_not_a_pass(self):
         for required in (None, "{not json", "[]", '{"required": []}', '{"required": "lint"}',
                          '{"required": [1]}', '{"required": [" "]}'):
