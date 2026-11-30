@@ -60,6 +60,8 @@ export function scriptedLaunchPlan(base: string): AgentLaunchPlan {
     argv: [
       "-p",
       "scheduled scripted run",
+      "--setting-sources",
+      "",
       "--strict-mcp-config",
       "--tools",
       "",

@@ -73,6 +73,8 @@ function gatedPlan(runId: string, extraTools: readonly string[] = []): AgentLaun
     argv: [
       "-p",
       "add the items, save, then call the gate",
+      "--setting-sources",
+      "",
       "--strict-mcp-config",
       "--tools",
       "",

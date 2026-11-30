@@ -107,6 +107,8 @@ export function workerPlan(a: WorkerAssignment): AgentLaunchPlan {
     argv: [
       "-p",
       `do task ${a.taskId}, save, then call the gate`,
+      "--setting-sources",
+      "",
       "--strict-mcp-config",
       "--tools",
       "",

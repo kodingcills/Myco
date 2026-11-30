@@ -187,6 +187,8 @@ export function trialPlan(runId: string, mcpConfigPath: string): AgentLaunchPlan
     argv: [
       "-p",
       "edit the record, save, then call the gate",
+      "--setting-sources",
+      "",
       "--strict-mcp-config",
       "--tools",
       "",

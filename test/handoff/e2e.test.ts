@@ -81,6 +81,8 @@ function plan(runId: string): AgentLaunchPlan {
     argv: [
       "-p",
       "add the items, save, then call the gate",
+      "--setting-sources",
+      "",
       "--strict-mcp-config",
       "--tools",
       "",

@@ -154,6 +154,8 @@ describe("the agent cannot resolve a handoff", () => {
       argv: [
         "-p",
         "do the task",
+        "--setting-sources",
+        "",
         "--strict-mcp-config",
         "--tools",
         "",

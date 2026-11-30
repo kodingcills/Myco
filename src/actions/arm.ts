@@ -126,6 +126,8 @@ export function fastPathLaunchPlan(options: FastPathPlanOptions): AgentLaunchPla
     argv: [
       "-p",
       options.prompt,
+      "--setting-sources",
+      "",
       "--strict-mcp-config",
       "--tools",
       "",

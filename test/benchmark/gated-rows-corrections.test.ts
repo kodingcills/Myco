@@ -70,6 +70,8 @@ describe("R1 arm rows record gate.corrections", () => {
     argv: [
       "-p",
       "edit the cell, save, then call the gate",
+      "--setting-sources",
+      "",
       "--strict-mcp-config",
       "--tools",
       "",
