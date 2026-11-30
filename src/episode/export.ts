@@ -25,6 +25,7 @@ import {
   EPISODE_DATASET_SCHEMA,
   EPISODE_OUTCOMES,
   EPISODE_SCHEMA,
+  EPISODE_SCHEMA_V2,
   episodeDatasetManifestSchema,
 } from "../../schemas/episode.ts";
 import { validateSchema } from "../../schemas/validate.ts";
@@ -66,7 +67,8 @@ export const NO_FILTER: EpisodeFilter = {
 
 export interface DatasetManifest {
   readonly schema: typeof EPISODE_DATASET_SCHEMA;
-  readonly episodeSchema: typeof EPISODE_SCHEMA;
+  /** The newest episode version in the dataset (v1 unless any episode is v2, #600). */
+  readonly episodeSchema: typeof EPISODE_SCHEMA | typeof EPISODE_SCHEMA_V2;
   readonly simulated: boolean;
   readonly filter: EpisodeFilter;
   readonly counts: {
@@ -127,7 +129,11 @@ function manifestFor(
   }
   return {
     schema: EPISODE_DATASET_SCHEMA,
-    episodeSchema: EPISODE_SCHEMA,
+    // v1 unless an episode is v2: a v1-only dataset keeps its bytes, and a v1 reader refuses a
+    // dataset holding an episode it cannot read (#600).
+    episodeSchema: episodes.some((e) => e.schema === EPISODE_SCHEMA_V2)
+      ? EPISODE_SCHEMA_V2
+      : EPISODE_SCHEMA,
     simulated,
     filter,
     counts: {
