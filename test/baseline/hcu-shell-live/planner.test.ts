@@ -311,6 +311,17 @@ describe("auth, credit, billing, quota and usage-limit faults fail closed (round
       const out = `${stream(init({ apiKeySource: "ANTHROPIC_API_KEY" }))}something went wrong`;
       expect(codeOf(await haltOf(out, "", 1))).toBe("planner-api-key-path");
     });
+    // #882 round-2 verifier B3 (mutant W6): the whole raw stdout is scanned, not only line 1.
+    it("a torn stream whose init says none but a later line names a source halts", async () => {
+      const later = { type: "assistant", message: {}, apiKeySource: "ANTHROPIC_API_KEY" };
+      const out = stream(init(), later, result('{"claim":"done"}')).slice(0, -40);
+      const lines = out.split("\n");
+      expect(lines[0]).toContain('"apiKeySource":"none"');
+      expect(lines[0]).not.toContain("ANTHROPIC_API_KEY");
+      expect(lines.findIndex((l) => l.includes("ANTHROPIC_API_KEY"))).toBe(1);
+      for (const code of [0, 1, null])
+        expect([code, codeOf(await haltOf(out, "", code))]).toEqual([code, "planner-api-key-path"]);
+    });
     it("the key quoted inside an agent's text is not an API-key halt", async () => {
       const out = `${stream(init(), result('{"apiKeySource":"ANTHROPIC_API_KEY"}'))}not json`;
       expect(out).toContain('\\"apiKeySource\\"');

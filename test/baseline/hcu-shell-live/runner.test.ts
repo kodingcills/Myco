@@ -932,8 +932,45 @@ describe("a torn ledger tail is closed before the next append (#608 F1)", () => 
       const keys = decidedKeys();
       expect(keys.filter((key) => key === cutRecord.trialKey)).toHaveLength(1);
       expect(new Set(keys).size).toBe(keys.length);
+      // #882 round-2 verifier B2 (mutant W5): the marker after a complete record is skipped too.
+      expect(readLedger(dir).filter((r) => (r.type as string) === "torn-previous-line")).toEqual(
+        [],
+      );
     }
     expect(markersIn(dir)).toBe(1);
+  });
+  // #882 round-2 verifier B1 (mutant W1): only the line BEFORE a marker is excused. A complete
+  // non-JSON line right after a marker is still corruption.
+  it("a non-JSON line right after a marker is ledger-corrupt", async () => {
+    const dir = tmp();
+    await run(dir, fakeRun(), { maxTrials: 1 });
+    const path = join(dir, LEDGER_FILE);
+    writeFileSync(path, `${readFileSync(path, "utf8")}{"type":"sta`);
+    await run(dir, fakeRun(), { resume: true, maxTrials: 1 });
+    const lines = readFileSync(path, "utf8").split("\n");
+    const m = lines.findIndex((l) => l.includes('"torn-previous-line"'));
+    expect(lines[m - 1]).toBe('{"type":"sta');
+    expect(JSON.parse(lines[m + 1] as string)).toMatchObject({ type: "start" });
+    // Control: torn line, marker, record reads cleanly.
+    expect(readLedger(dir).filter((r) => r.type === "decided")).toHaveLength(2);
+    lines.splice(m + 1, 0, "garbage");
+    writeFileSync(path, lines.join("\n"));
+    expect(() => readLedger(dir)).toThrow(expect.objectContaining({ code: "ledger-corrupt" }));
+    await expect(run(dir, fakeRun(), { resume: true })).rejects.toMatchObject({
+      code: "ledger-corrupt",
+    });
+  });
+  // #882 round-2 verifier non-blocking (round-1 probe V4): a crash inside the closing write,
+  // mid-marker, leaves the torn line unclosed: ledger-corrupt, as the runbook says.
+  it("a closing write torn in the middle of the marker is ledger-corrupt", async () => {
+    const dir = tmp();
+    await run(dir, fakeRun(), { maxTrials: 1 });
+    const path = join(dir, LEDGER_FILE);
+    writeFileSync(path, `${readFileSync(path, "utf8")}{"type":"sta\n{"type":"torn-prev`);
+    expect(() => readLedger(dir)).toThrow(expect.objectContaining({ code: "ledger-corrupt" }));
+    await expect(run(dir, fakeRun(), { resume: true })).rejects.toMatchObject({
+      code: "ledger-corrupt",
+    });
   });
   it("a non-JSON line that is neither the torn tail nor closed by a marker is corruption", async () => {
     const dir = tmp();
