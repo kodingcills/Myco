@@ -558,6 +558,118 @@ describe("round 2: every key, every closed field and every blob path is closed (
   });
 });
 
+describe("round 3: every key under any `*` at any depth is a closed id with no identity (D1)", () => {
+  const FIRST = ["Zq", "first"].join("");
+  const LAST = ["Zq", "last"].join("");
+  const opts = { identity: PLANT, identityStrings: [`${FIRST} ${LAST}`] };
+  // The verifier's planted keys: each one was written verbatim under a `*` below another `*`.
+  const planted: readonly string[] = [
+    "agent typed: open the quarterly report",
+    SEED_USER.toUpperCase(),
+    `xy${SEED_USER}ab`,
+    `build${SEED_HOST}`,
+    FIRST,
+    `${FIRST}${LAST}`,
+    `h-${"a".repeat(59)}`,
+    SEED_USER,
+  ];
+  // Each shape: its schema pattern, the value with `key` at the deepest `*`, and the template
+  // a refusal there names.
+  const shapes: ReadonlyArray<{
+    pattern: string;
+    put: (key: string, leaf: unknown) => unknown;
+    shown: string;
+  }> = [
+    { pattern: "$.m.*.*", put: (k, v) => ({ m: { run1: { [k]: v } } }), shown: "$.m.*.*" },
+    { pattern: "$.*.*", put: (k, v) => ({ run1: { [k]: v } }), shown: "$.*.*" },
+    {
+      pattern: "$.runs.*.counts.*",
+      put: (k, v) => ({ runs: { run1: { counts: { [k]: v } } } }),
+      shown: "$.runs.*.counts.*",
+    },
+    {
+      pattern: "$.rows[].*.*",
+      put: (k, v) => ({ rows: [{ run1: { [k]: v } }] }),
+      shown: "$.rows[].*.*",
+    },
+    {
+      pattern: "$.m.*.x.*",
+      put: (k, v) => ({ m: { run1: { x: { [k]: v } } } }),
+      shown: "$.m.*.x.*",
+    },
+  ];
+  const noValue = (e: OutwardRefused, ...keys: string[]) => {
+    expectNoValue(e);
+    for (const k of keys) expect(e.message.includes(k), "the refusal names a key").toBe(false);
+  };
+
+  for (const { pattern, put, shown } of shapes) {
+    it(`${pattern}: a planted key refuses BAD_KEY at ${shown}, the key withheld`, () => {
+      const schema: ClosedSchema = { tag: TAG, fields: { [pattern]: scalar } };
+      for (const key of planted) {
+        const e = refusal(() => serializeOutward(put(key, 1), schema, opts));
+        expect(e, key).toMatchObject({ code: "BAD_KEY", path: shown });
+        noValue(e, key);
+      }
+      // A clean id key still goes out, as written.
+      expect(JSON.parse(serializeOutward(put("verified", 2), schema, opts))).toEqual(
+        put("verified", 2),
+      );
+    });
+
+    it(`${pattern}: a refusal below the keys names them as *, never as written (GRAMMAR)`, () => {
+      const schema: ClosedSchema = { tag: TAG, fields: { [pattern]: closed(/^\d+$/) } };
+      const key = "zqkeyone";
+      const e = refusal(() => closeValue(put(key, "not-digits"), schema, opts));
+      expect(e).toMatchObject({ code: "GRAMMAR", path: shown });
+      noValue(e, key, "run1");
+      expect(closeValue(put(key, "17"), schema, opts)).toEqual(put(key, "17"));
+    });
+  }
+
+  it("a planted key at the outer `*` still refuses, and a literal path under a `*` map counts", () => {
+    const schema: ClosedSchema = { tag: TAG, fields: { "$.m.*.*": scalar } };
+    const e = refusal(() => serializeOutward({ m: { [FIRST]: { ok: 1 } } }, schema, opts));
+    expect(e).toMatchObject({ code: "BAD_KEY", path: "$.m.*" });
+    noValue(e, FIRST);
+    // `$.m.*` beside `$.m.special.*`: the keys under the literal `special` are closed ids too.
+    const mixed: ClosedSchema = { tag: TAG, fields: { "$.m.*": scalar, "$.m.special.*": scalar } };
+    for (const key of planted)
+      expect(refusal(() => closeValue({ m: { special: { [key]: 1 } } }, mixed, opts)).code).toBe(
+        "BAD_KEY",
+      );
+    // A `*` followed by an index (`$.m.*[]`, `$.*.*[].v`) is a map too.
+    const list: ClosedSchema = { tag: TAG, fields: { "$.m.*[]": scalar } };
+    const lists: ClosedSchema = { tag: TAG, fields: { "$.*.*[].v": scalar } };
+    for (const key of planted) {
+      expect(refusal(() => closeValue({ m: { [key]: [1] } }, list, opts))).toMatchObject({
+        code: "BAD_KEY",
+        path: "$.m.*",
+      });
+      expect(refusal(() => closeValue({ g: { [key]: [{ v: 1 }] } }, lists, opts))).toMatchObject({
+        code: "BAD_KEY",
+        path: "$.*.*",
+      });
+    }
+    expect(closeValue({ g: { run1: [{ v: 1 }] } }, lists, opts)).toEqual({
+      g: { run1: [{ v: 1 }] },
+    });
+  });
+
+  it("W2, W8: a string at a scalar path refuses; a two-character identity string is looked for", () => {
+    const schema: ClosedSchema = { tag: TAG, fields: { "$.n": scalar, "$.c": closed(/^\w+$/) } };
+    expect(refusal(() => closeValue({ n: "7" }, schema, { identity: NOBODY }))).toMatchObject({
+      code: "GRAMMAR",
+      path: "$.n",
+    });
+    const two = { identity: NOBODY, identityStrings: ["Qz"] };
+    expect(refusal(() => closeValue({ c: "aqzb" }, schema, two))).toMatchObject({
+      code: "IDENTITY",
+      path: "$.c",
+    });
+  });
+});
+
 describe("serializeOutward / writeOutward: canonical JSON, then the backstop", () => {
   it("encodes canonical JSON (sorted keys, no whitespace) plus a newline", () => {
     expect(serializeOutward({ sha: "b".repeat(64), id: "r1" }, schema, { identity: NOBODY })).toBe(

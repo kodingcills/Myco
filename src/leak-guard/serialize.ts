@@ -405,11 +405,21 @@ function lookup(schema: ClosedSchema, path: string): Treatment | undefined {
   return undefined;
 }
 
+/**
+ * Whether the keys of the object at `path` sit under a `*` segment of some schema pattern: the
+ * pattern's part before that `*` matches `path`. The match is a pattern match over the path
+ * template, not a text compare, so a parent that was itself reached through a `*` (`$.m.*.*`,
+ * `$.*.*`, `$.rows[].*.*`, `$.m.*.x.*`) counts too (round 2, D1).
+ */
 function hasWildcardFor(schema: ClosedSchema, path: string): boolean {
-  const prefix = `${templateOf(path)}.*`;
-  return Object.keys(schema.fields).some(
-    (k) => k === prefix || k.startsWith(`${prefix}.`) || k.startsWith(`${prefix}[`),
-  );
+  const t = templateOf(path);
+  for (const pattern of Object.keys(schema.fields))
+    for (let i = pattern.indexOf(".*"); i !== -1; i = pattern.indexOf(".*", i + 1)) {
+      const next = pattern[i + 2];
+      if (next !== undefined && next !== "." && next !== "[") continue;
+      if (patternRe(pattern.slice(0, i)).test(t)) return true;
+    }
+  return false;
 }
 
 /**
