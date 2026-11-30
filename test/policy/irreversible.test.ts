@@ -638,6 +638,16 @@ describe("#905 round 2: the verdict's blockers hold", () => {
     expect(
       on(key("enter"), { role: "check box", text: "Remember", context: "Delete 3 files?" }, "mail"),
     ).toBe("delete");
+    // A dialog text the host cannot read (non-ASCII) behind Enter on an item holds, though Enter
+    // on the same item outside a dialog is allow-listed.
+    expect(on(key("enter"), { role: "list item", text: "Inbox" }, "mail")).toBe("none");
+    expect(
+      on(
+        key("enter"),
+        { role: "list item", text: "Inbox", context: "Supprimer définitivement ?" },
+        "mail",
+      ),
+    ).toBe("uncertain");
     expect(
       await forwarded(
         { kind: "keyPress", keys: "enter" },
