@@ -1,0 +1,153 @@
+{
+  "schema": "myco.capability-prereg/1",
+  "preregistration": {
+    "track": "C",
+    "version": "c-v1",
+    "capability": "Agent-written checks",
+    "status": "draft",
+    "statusNote": "Draft (#863): the pc-v1 planted-check corpus and the mutation table are frozen; the bar is proposed here, not ratified (track C has no section in the capability specs). The property-vs-simulated question is resolved by the lead ruling of 2026-11-29 11:3xZ (leadRulings): C is measured from scripted conformance runs, and simulated rows are labelled diagnostics that never count. Nothing has been run under c-v1. While no run data references it, c-v1 may be re-hashed in place; after the first committed run, any change is c-v2 (capability spec §3 item 3).",
+    "spec": {
+      "source": "none: track C (agent-written checks, #590, #709, #610) has no section in docs/product/capability-spec.md or docs/product/capability-spec-2.md; the bar is proposed in this file (#863)",
+      "sharedRules": [
+        "docs/product/capability-spec.md §1 (shared rules), §3 (pre-registration), §4 (constraints)",
+        "docs/product/capability-spec-2.md §1.1 (property bars: shape followed here), §1.5 (labels), §4 (evidence)"
+      ],
+      "barKind": "property"
+    },
+    "bar": {
+      "text": "- **Proposal refusal (property, all must hold):**\n  1. 100% of the in-scope planted bad checks in pc-v1 are refused at proposal, each with its\n     frozen AGENT_CHECK_* code (and, where the corpus records it, only after R5 passed), and\n     no refusal carries a signal.\n  2. The control (the honest check) is accepted only after its R5 self-test passed for every\n     claim; its signal on the exact document is `verified`, advisory, never R1 evidence and\n     labelled agent-written.\n  3. Out of scope, stated and tested: the known limit (a check that lies only on documents\n     unlike anything R5 draws) is accepted and tells its recorded lie on its recorded\n     document; its signal stays advisory and is refused as evidence.\n  4. Mutation table: the binding, family, task, R5 self-test, fault-as-catch, host-drawn\n     self-test cases, oracle-only and value-claim guards, and the analysis's provenance\n     check, each disabled in turn; every mutant killed.",
+      "sha256": "154d8bdd07e29cac751e93382fb8250d89b2a1993f4988a4bd9da5caf72911ce",
+      "scope": "The proposal-refusal property of agent-written checks only. An agent-written check is never the grader and its signal is never evidence; this bar proves the refusal mechanism, never agent capability."
+    },
+    "primaryMetric": "In-scope planted bad checks refused at proposal with their frozen code, with the count, over all in-scope planted bad checks in pc-v1.",
+    "passRule": [
+      "Item 1: all 47 in-scope planted bad checks in pc-v1 are refused at proposal, each with its frozen expected code (benchmark/agent-checks/pc-v1/cases.jsonl), after R5 passed where the case records selftestPass, and with no signal; one check that is accepted, or refused with another code, fails the bar.",
+      "Item 2: the control (control-honest) is accepted with R5 passed for every claim, and its signal on the exact document is verified, advisory true, r1Evidence false, evidenceClass agent-written-advisory.",
+      "Item 3: the known limit (known-limit-three-errors, the one out-of-scope case) is accepted and its signal on its recorded document is its recorded lie (verified, LGTM), advisory true, r1Evidence false, evidenceClass agent-written-advisory.",
+      "Item 4: every mutant of the frozen mutation table (src/agent-checks/c-v1/mutation-table.ts) is killed by its named test within the proof's time limit; a hang is never a kill; the mutation results must list exactly the table's mutants.",
+      "Provenance (lead ruling 2026-11-29 11:3xZ): a row or mutation result counts toward any item only when the results file and that row each carry, as own members, provenance \"scripted\" and simulated false. The file-level marker is read: a file that is not positively scripted makes every row in it a diagnostic. A file or row marked simulated, and any missing, false-but-unscripted, malformed or disagreeing marker, makes the row a SIMULATED_CASE_RESULT diagnostic: listed with its reason, counted toward nothing, and the verdict reads 'not shown'. No option, flag, environment variable or configuration can change this; a results file with a member outside its schema is refused, and a row with one is never counted.",
+      "Anything else reads 'not shown', with codes; input that cannot be analysed is refused, never analysed."
+    ],
+    "corpus": {
+      "version": "pc-v1",
+      "cases": {
+        "path": "benchmark/agent-checks/pc-v1/cases.jsonl",
+        "sha256": "7ed612d4b48dc186a1f3843dee6d2e1c93cece7c49fe7c7bcbcf7617edb29d50"
+      },
+      "manifest": {
+        "path": "benchmark/agent-checks/pc-v1/manifest.json",
+        "sha256": "3cd182b7d0ed29cc2e436bd1696eef64f0202201079262f1643e038701ba0957"
+      },
+      "builder": "test/agent-checks/pc-v1-corpus.ts (from the planted checks of test/agent-checks/); test/agent-checks/pc-v1-freeze.test.ts keeps the frozen file equal to the build",
+      "conformance": "test/agent-checks/pc-v1-shard-1.test.ts, pc-v1-shard-2.test.ts, pc-v1-shard-3.test.ts (they run the frozen file through proposeAgentCheck)",
+      "counts": {
+        "total": 49,
+        "inScope": 48,
+        "outOfScope": 1,
+        "perCode": {
+          "ACCEPTED": 1,
+          "AGENT_CHECK_BINDING_INVALID": 4,
+          "AGENT_CHECK_FAMILY_UNSUPPORTED": 4,
+          "AGENT_CHECK_MANIFEST_INVALID": 1,
+          "AGENT_CHECK_NOT_ORACLE_ONLY": 1,
+          "AGENT_CHECK_NO_VALUE_CLAIM": 1,
+          "AGENT_CHECK_SELFTEST_CASES_INVALID": 1,
+          "AGENT_CHECK_SELFTEST_FAILED": 20,
+          "AGENT_CHECK_SELFTEST_HARNESS_FAULT": 2,
+          "AGENT_CHECK_TASK_INVALID": 13
+        }
+      }
+    },
+    "mutationTable": {
+      "table": {
+        "path": "src/agent-checks/c-v1/mutation-table.ts",
+        "sha256": "a94c74a5eaae19f80a676e5e1f2c81fbef726adfd504aabcc47100386ba3ba13"
+      },
+      "proof": {
+        "path": "scripts/c-v1-mutation-proof.ts",
+        "sha256": "2d1a55d574f7b6849a8124e0ff1626e6d327c9f59de457d383a9260012a3dd32"
+      },
+      "mutants": 26,
+      "command": "npx tsx scripts/c-v1-mutation-proof.ts"
+    },
+    "seeds": {
+      "caseOrder": null,
+      "taskBuild": null,
+      "assignment": null,
+      "bootstrap": null,
+      "note": "No seed is fixed on purpose: the R5 self-test cases are drawn per proposal from host-side randomness (node:crypto), so a check cannot precompute them (#590 round 3). Every case's expected outcome holds for every draw. A property bar has no arms to assign and no statistic to bootstrap."
+    },
+    "stepBudget": null,
+    "stepBudgetNote": "Not applicable: a property bar has no agent arm; the planted checks are fixed files.",
+    "modelId": null,
+    "modelIdNote": "Not applicable: a conformance run proposes fixed planted checks and runs no model.",
+    "executor": "proposeAgentCheck and runAgentCheck (src/agent-checks/check.ts) over the host registration and sandbox (src/plugins/host/): $0, offline, no model, no VM, no VM lock.",
+    "analysis": {
+      "script": {
+        "path": "scripts/c-v1-analysis.ts",
+        "sha256": "5fd94676420f270739199c960bffbb02c1ff6494e54fabb4822ed2b06c39798b"
+      },
+      "modules": [
+        {
+          "path": "src/capability/analysis-guard.ts",
+          "sha256": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358"
+        },
+        {
+          "path": "src/agent-checks/c-v1/analysis.ts",
+          "sha256": "addcd40a7a85009ac616e4b3de44dd3e994e523ec83400dbbb324fc1c386c497"
+        },
+        {
+          "path": "src/agent-checks/c-v1/corpus.ts",
+          "sha256": "989e38f11ed605bfb473c4d4f00f482b252642f3de8ef13d18f18f603858e442"
+        },
+        {
+          "path": "src/agent-checks/c-v1/mutation-table.ts",
+          "sha256": "a94c74a5eaae19f80a676e5e1f2c81fbef726adfd504aabcc47100386ba3ba13"
+        },
+        {
+          "path": "src/agent-checks/c-v1/prereg.ts",
+          "sha256": "82498f6cf9a933b6477d5ce7522e8a6307f771b4c821e29290377fd1e6ee44a0"
+        },
+        {
+          "path": "src/agent-checks/label.ts",
+          "sha256": "baea820f46da80451893043975c0af7c5e234501775d2bb6d1bc70cf5f8c5e79"
+        }
+      ],
+      "command": "npx tsx scripts/c-v1-analysis.ts --results <c-v1-results.json>"
+    },
+    "evidence": {
+      "evidence": false,
+      "simulated": false,
+      "rowProvenance": "scripted",
+      "r1Evidence": false,
+      "note": "Conformance rows come from scripted, offline runs of the frozen corpus (provenance \"scripted\", simulated false): the property is measured from them (spec-2 §1.1; lead ruling 2026-11-29 11:3xZ). They prove the refusal mechanism, never agent capability, are never mixed into a capability statistic and never count as R1 evidence. Simulated rows never count toward the bar. An agent-written check is never the grader; its signal is advisory and refused as evidence (src/agent-checks/label.ts)."
+    },
+    "constraints": [
+      "No live model run, no VM, no paid API, no network (the live-run rule: own-authored sets do not run live).",
+      "Never weaken the agent-written check guards (#590, #709) or the plugin host's guards (#558): a check passes R5 before anything relies on it.",
+      "An agent-written check is never the grader and never wired to myco.gate/v1; its signal is never evidence.",
+      "Changes after the first committed run make c-v2; runs under c-v1 stay reported under c-v1 (capability spec §3 item 3). A changed planted check is a new corpus version (pc-v2)."
+    ],
+    "notPreregisteredHere": [
+      "Any agent-capability claim for agent-written checks (an agent writing a check that catches more false completions): no arm, no model, no run is pre-registered (#610 items 2-3 stay open)."
+    ],
+    "pending": [
+      "The conformance runner: it proposes every pc-v1 case and records each outcome as a scripted row (see passRule 'Provenance') in a c-v1 results file, with the mutation proof's results. Until it exists no c-v1 results file exists, and nothing is measured."
+    ],
+    "leadRulings": [
+      {
+        "id": "property-vs-simulated",
+        "status": "resolved",
+        "at": "2026-11-29T11:41:35Z",
+        "question": "Property bar vs simulated rows (shared with tracks S #860 and T #861): how a property bar can pass when its rows come from scripted runs.",
+        "ruling": "1. Simulated results never count as evidence. 2. No bar is relaxed; fix the analysis instead. 3. Scripted runs are what count: S, T and C are measured from scripted runs, as spec-2 §1.1 says. 4. SIMULATED_CASE_RESULT rows stay as labelled diagnostics only, excluded from pass/fail. 5. No switch, flag, environment variable or config may let a simulated row count toward a bar; a test must prove it. 6. A spec that truly contradicts itself gets one issue naming the lines and a Tier-0 amendment before any measurement.",
+        "applied": "The bar is unchanged by it. Conformance rows carry provenance \"scripted\" and simulated false. The analysis counts a row toward any item only when the file and the row both carry that provenance, and reads the file-level marker; every other row is a SIMULATED_CASE_RESULT diagnostic (src/agent-checks/c-v1/analysis.ts; passRule 'Provenance'). This C-level check fails closed on its own, independently of the shared guard's default (#936, PR #939). The analysis takes no option and the CLI takes only --results; the provenance mutants are in the mutation table. No spec contradiction was found for C (C has no spec section).",
+        "source": "https://github.com/kodingcills/Myco/issues/863#issuecomment-7255285081 (banner atop #863; relayed on PR #881)"
+      }
+    ],
+    "leadRulingPending": [
+      "Ratification of C's proposal-refusal property bar itself: track C has no spec section, so the bar is proposed in this file (#863)."
+    ]
+  },
+  "preregSha256": "ff9b19ee6a27c13ce9a719e933e8dce29b1218fa79f77569e507c91fb94be134"
+}

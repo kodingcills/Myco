@@ -80,9 +80,16 @@ describe("pc-v1: the planted-check corpus is frozen", () => {
     const ids = frozen.map((c) => c.id);
     expect(new Set(ids).size).toBe(ids.length);
     for (const c of frozen) {
-      expect(c.id, c.id).toMatch(/^[a-z0-9][a-z0-9-]*$/);
+      // Lower-case kebab ids; one keeps the JS member name it attacks (`family-toString`).
+      expect(c.id, c.id).toMatch(/^[a-z0-9][a-zA-Z0-9-]*$/);
       // The origin test exists, under that title, in that file.
-      expect(read(c.origin.file), `${c.id}: ${c.origin.test}`).toContain(c.origin.test);
+      // A title built per attack (`${name}, lies on ${a.what}: ...`) is found by the literal
+      // tail of its template.
+      const src = read(c.origin.file);
+      const title = c.origin.test;
+      const at = title.lastIndexOf(": ");
+      const found = src.includes(title) || (at > 0 && src.includes(`}: ${title.slice(at + 2)}\``));
+      expect(found, `${c.id}: ${title}`).toBe(true);
       if (c.expect.outcome === "refused")
         expect(AGENT_CHECK_REFUSALS as readonly string[], c.id).toContain(c.expect.code);
       expect(c.entry, c.id).toBe("check.mjs");
