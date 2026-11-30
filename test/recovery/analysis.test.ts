@@ -490,16 +490,23 @@ describe("the shared capability-analysis guard (#652) decides shown", () => {
         ),
       ),
     });
-    let r: AnalysisResult | null = null;
-    try {
-      r = analyzeRecoveryPacks({ ...base, k: scripted(base.k), none: scripted(base.none) });
-    } catch {
-      // K's own row check refuses it first: never evidence either.
-    }
-    if (r !== null) {
-      expect(r.shown).toBe(false);
-      expect(r.evidence).toBe(false);
-    }
+    // PR #1009 round 1 (non-blocking): each outcome is asserted, never caught and skipped.
+    // Packs and rows all "scripted": K's own row check refuses it before any decision.
+    expect(() =>
+      analyzeRecoveryPacks({ ...base, k: scripted(base.k), none: scripted(base.none) }),
+    ).toThrow(/provenance does not match the simulated flag/);
+    // Packs declared "scripted" over real rows: analysed, never shown, never evidence.
+    const r = analyzeRecoveryPacks({
+      ...base,
+      k: { ...base.k, provenance: "scripted" },
+      none: { ...base.none, provenance: "scripted" },
+    });
+    expect(r.status).toBe("analyzed");
+    if (r.status !== "analyzed") return;
+    expect(r.shown).toBe(false);
+    expect(r.evidence).toBe(false);
+    expect(r.bar.evidence).toBe(false);
+    expect(r.notShown).toContain("SIMULATED");
   });
   it("a pending list only the guard reads (pendingRulings) keeps a winning bar not shown", () => {
     const p = structuredClone(FROZEN);

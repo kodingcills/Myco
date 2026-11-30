@@ -23,20 +23,30 @@
  *    (lead ruling, #1004: simulated never counts, and there is no switch). Any diagnostic row,
  *    or any such file, blocks "shown". Code `SIMULATED` (spec §3 item 5: simulated rows are
  *    never evidence).
- *
- * **What the guard reads.** Its input (only the documented members of the input, the
- * pre-registration's pending lists, each pack, each file and each row), and otherwise only
- * state nothing can change: this module's string and number constants, its two frozen lists
- * (`PENDING_LIST_FIELDS`, `COUNTED_PROVENANCES`), its regular-expression literal, calls to its
- * own functions, and five built-ins (`Object.hasOwn`, `Object.freeze`, `Array.isArray`,
- * `JSON.stringify`, `String`) and the value `undefined`. `test/capability/analysis-guard.test.ts` (G5) pins exactly that
- * read surface from the source, and a recording proxy pins the members of the input it reads.
  * 3. **Pre-registration hash.** A pack is refused (nothing may be computed or decided) unless
  *    the hash it records equals the pre-registration's hash AND the pre-registration
  *    committed at the pack's frozen commit hashes to the same value (spec §3 item 2). The
  *    caller supplies both hashes (each track has its own canonical-JSON rule); the guard
  *    compares them, fail closed on anything that is not 64 lowercase hex. Code
  *    `PREREG_HASH_MISMATCH`, exit code 1.
+ *
+ * **What the guard reads.** Its input (only the documented members of the input, the
+ * pre-registration's pending lists, each pack, each file and each row), and otherwise only
+ * state nothing can change: this module's string and number constants, its two frozen lists
+ * (`PENDING_LIST_FIELDS`, `COUNTED_PROVENANCES`), its regular-expression literal, calls to its
+ * own functions, and five built-ins (`Object.hasOwn`, `Object.freeze`, `Array.isArray`,
+ * `JSON.stringify`, `String`) and the value `undefined`. Every marker is read as an own member
+ * (`Object.hasOwn`), never from a prototype.
+ *
+ * **What proves it.** A recording proxy pins the members of the input the guard reads.
+ * `test/capability/analysis-guard.test.ts` (G5) pins, from the source: the text of every
+ * member read, every use of a module-level name and every built-in; every function's parameter
+ * list and every local declaration, by the function it is in; every member read by the
+ * function it is in; and each exported function's arity. So a new input flag (a parameter), a
+ * new local object, or a listed read moved to another function fails G5. G5 does not pin
+ * which value a listed read returns at run time: a change to `Object.prototype` made outside
+ * this module is not tested. Every other edit to this file is caught by the SHA-256 pin in each
+ * adopting pre-registration.
  *
  * This module imports nothing (in particular nothing from `src/gate`: the grader-side
  * analysis never shares code with the gate), so a track's pre-registration pins it with one

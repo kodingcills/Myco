@@ -183,7 +183,7 @@
       },
       {
         "path": "src/capability/analysis-guard.ts",
-        "sha256": "1db67e685c956cc00a9d541e66820e362ed7c0ad8f1cb42409e6834b751ce18c"
+        "sha256": "0d88bd8c8f79e9c9bfc09fcf3b1f73460d580d14e6605af3908fd28739a8e72c"
       },
       {
         "path": "src/foundry/stats.ts",

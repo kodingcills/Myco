@@ -32,7 +32,7 @@ const prereg = JSON.parse(raw) as VPreregFile & Record<string, unknown>;
  * new version. (Re-pinned before any run, with no run data, for the shared guard fixes #936
  * and #1004.)
  */
-const V_V1_PREREG_HASH = "d1fcc1869e2fad8e123ff8e839b6210b200b5a450e9203c9c8b808a667c311e0";
+const V_V1_PREREG_HASH = "3fa935999061508f2a224819c7ee908353706e41422a0e912714300c6ec9144a";
 
 const temps: string[] = [];
 afterAll(() => {

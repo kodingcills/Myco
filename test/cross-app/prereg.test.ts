@@ -460,6 +460,41 @@ describe("the shared capability-analysis guard (#652)", () => {
     expect(pending.reasons[0]).toMatch(/^LEAD_RULING_PENDING/);
     expect(pending.reasons.some((x) => x.startsWith("SIMULATED: pack 0"))).toBe(true);
   });
+  it("#1004 (PR #1009 round 1): a row-level marker alone is named too, on every path", () => {
+    const ROW = /^SIMULATED: 1 row\(s\) without a measured scripted or real provenance/;
+    // One trial without a provenance; the pack file itself is a measured real file.
+    const rowEdit = (t: PTrial) => {
+      if (t.ordinal !== 5) return t;
+      const { provenance: _, ...rest } = t;
+      return rest as PTrial;
+    };
+    const weak = analyze(pack({ pOnly: 1, bOnly: 0, edit: rowEdit }));
+    expect(weak.decision).toBe("not-shown");
+    expect(weak.reasons.some((x) => x.startsWith("UNDERPOWERED"))).toBe(true);
+    expect(
+      weak.reasons.some((x) => ROW.test(x)),
+      JSON.stringify(weak.reasons),
+    ).toBe(true);
+    const good = pack({ pOnly: 8, bOnly: 0, edit: rowEdit });
+    const gap = analyze({ ...good, trials: good.trials.filter((t) => t.ordinal !== 0) } as PPack);
+    expect(gap.decision).toBe("incomplete");
+    expect(
+      gap.reasons.some((x) => ROW.test(x)),
+      JSON.stringify(gap.reasons),
+    ).toBe(true);
+    const h = preregHash(prereg);
+    const pending = analyzePPack(
+      { ...pack({ pOnly: 8, bOnly: 0, edit: rowEdit }), preregSha256: h } as PPack,
+      prereg,
+      h,
+      at(h),
+    );
+    expect(pending.decision).toBe("lead-ruling-pending");
+    expect(
+      pending.reasons.some((x) => ROW.test(x)),
+      JSON.stringify(pending.reasons),
+    ).toBe(true);
+  });
   it("#936 round 2: a pack and every trial all 'scripted' is never shown; only 'real' counts on P", () => {
     const p = pack({ pOnly: 8, bOnly: 0, edit: (t) => ({ ...t, provenance: "scripted" }) });
     const r = analyze({ ...p, provenance: "scripted" } as PPack);

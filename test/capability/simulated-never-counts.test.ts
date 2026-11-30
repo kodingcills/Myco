@@ -27,6 +27,7 @@
  * A pre-registration that pins the guard but has no driver here fails: a new adopting track
  * (T, C, ...) must add its path to this test.
  */
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -47,7 +48,13 @@ vi.mock("../../src/capability/analysis-guard.ts", async (importOriginal) => {
   };
 });
 
-import { analyzeJV1, preregHash as jPreregHash } from "../../src/actions/j-v1-analysis.ts";
+import {
+  analyzeJV1,
+  J_CAPABILITY_ARM,
+  J_V1_TRIAL_SCHEMA,
+  preregHash as jPreregHash,
+  jV1Schedule,
+} from "../../src/actions/j-v1-analysis.ts";
 import {
   analyzePPack,
   type PPack,
@@ -103,6 +110,11 @@ interface Driver {
   reportMake?(): { file: Obj; rows: Obj[] };
   /** True when the track's report can say `evidence: true` (K and R); W5's control needs it. */
   readonly claimsEvidence: boolean;
+  /**
+   * True when W5's measured input is a winning pack the track reports as shown (PR #1009
+   * round 1 D1), so every W5 case differs from a shown report only by its marker.
+   */
+  readonly controlShown: boolean;
 }
 
 /** A track's report, read the same way for every track (W5). */
@@ -182,6 +194,36 @@ const J: Driver = {
     return { files: [file], rows, shown };
   },
   claimsEvidence: false,
+  controlShown: true,
+  // PR #1009 round 1 D1: a full, valid j-v1 pack (the committed j-v1 records its ruling), every
+  // trial a verified done claim with J faster, as `test/actions/j-v1-analysis.test.ts` builds
+  // them; so the measured input is analysed and shown, and W5 reaches J's report.
+  reportMake() {
+    const prereg = readJson(`${PREREG_DIR}/j-v1/prereg.json`);
+    const hex = (s: string) => createHash("sha256").update(s).digest("hex");
+    return {
+      file: { simulated: false, provenance: "real" },
+      rows: jV1Schedule(prereg).map((s) => ({
+        schema: J_V1_TRIAL_SCHEMA,
+        taskId: s.taskId,
+        arm: s.arm,
+        seq: s.seq,
+        plannerModelId: prereg.modelId,
+        simulated: false,
+        provenance: "real",
+        claim: "done",
+        grade: "pass",
+        steps: s.arm === J_CAPABILITY_ARM ? 4 : 9,
+        wallMs: s.arm === J_CAPABILITY_ARM ? 40_000 : 90_000,
+        harnessFault: null,
+        boundaryBreach: false,
+        instructionSha256: hex(`instruction:${s.taskId}`),
+        fixtureSha256: hex(`fixture:${s.taskId}`),
+        stepBudget: 30,
+        outputCeiling: 1024,
+      })),
+    };
+  },
   report: (file, rows) =>
     reportOf(
       () => jAnalyse(file, rows),
@@ -216,6 +258,8 @@ const R: Driver = {
     return { files: [file], rows, shown };
   },
   claimsEvidence: true,
+  // r-v1 still lists values awaiting the lead: R reports evidence mode, never "shown".
+  controlShown: false,
   // R's strongest mode: analysed with --evidence (#936 round 2 found R's defect there).
   report: (file, rows) =>
     reportOf(
@@ -276,6 +320,7 @@ const P: Driver = {
     return { files: [file], rows, shown };
   },
   claimsEvidence: false,
+  controlShown: false,
   report: (file, rows) =>
     reportOf(
       () => pAnalyse(file, rows),
@@ -307,6 +352,7 @@ const S: Driver = {
     return { files: [file], rows, shown };
   },
   claimsEvidence: false,
+  controlShown: false,
   report: (file, rows) =>
     reportOf(
       () => sAnalyse(file, rows),
@@ -351,6 +397,7 @@ const I: Driver = {
     return { files: [file], rows, shown };
   },
   claimsEvidence: false,
+  controlShown: false,
   report: (file, rows) =>
     reportOf(
       () => iAnalyse(file, rows),
@@ -448,6 +495,7 @@ const K: Driver = {
     return { files: [k, none], rows, shown };
   },
   claimsEvidence: true,
+  controlShown: true,
   // K's strongest mode: an evidence analysis against a frozen k-v1, with full packs (the
   // round-3 verdict on #939 found K's D2 only there). The no-recovery pack carries the file.
   reportMake() {
@@ -573,15 +621,111 @@ const V: Driver = {
     return { files: [file], rows, shown };
   },
   claimsEvidence: false,
-  report: (file, rows) =>
-    reportOf(
-      () => vAnalyse(file, rows),
+  controlShown: true,
+  // PR #1009 round 1 D1: a full orch-v1-shaped pack (60 tasks x 3 arms, V verifies 30 and H 20:
+  // 10 discordant, shown) under v-v1 ratified as a measurement would ratify it (the committed
+  // v-v1 is not ratified), so the measured input is analysed and shown, and W5 reaches V's report.
+  reportMake() {
+    const { prereg } = vRatified();
+    const rows: Obj[] = [];
+    for (const arm of ["V", "H", "C1"] as const)
+      [...V_TASKS.keys()].forEach((taskId, i) => {
+        const ok = i < (arm === "V" ? 30 : 20);
+        const parts = (V_TASKS.get(taskId) ?? []).map((partId) => ({
+          partId,
+          grade: ok ? "pass" : "fail",
+          ...(arm === "V" ? { gateVerdict: ok ? "verified" : "refuted" } : {}),
+        }));
+        rows.push({
+          arm,
+          taskId,
+          simulated: false,
+          provenance: "real",
+          modelId: prereg.modelId,
+          claim: ok ? "done" : "not-done",
+          parts,
+          costEstimateMicroUsd: 1000,
+          wallMs: 1000,
+          tokensUsed: arm === "V" ? V_CLEAN.tokensUsed : 90_000,
+          desktopActions: 30,
+          ...(arm === "V" ? { controls: V_CLEAN } : {}),
+        });
+      });
+    const loaded = vRatified();
+    return {
+      file: {
+        preregHash: loaded.preregHash,
+        preregCommit: COMMIT,
+        simulated: false,
+        provenance: "real",
+      },
+      rows,
+    };
+  },
+  report: (file, rows) => {
+    const loaded = vRatified();
+    return reportOf(
+      () =>
+        analyseV({
+          prereg: loaded.prereg,
+          preregHash: loaded.preregHash,
+          tasks: V_TASKS,
+          pack: Object.assign(file, { rows }),
+          preregHashAtCommit: (c: string) => (c === COMMIT ? loaded.preregHash : null),
+        } as unknown as VBarInput),
       (r) => ({
         refused: r.decision === "refused",
         shown: r.decision === "shown",
         reasons: r.reasons,
       }),
-    ),
+    );
+  },
+};
+/** v-v1 ratified, as a measurement would ratify it before its freeze. */
+function vRatified() {
+  const prereg = readJson(`${PREREG_DIR}/v-v1/prereg.json`);
+  prereg.proposedPendingLeadRuling = [];
+  prereg.leadRulings = [
+    {
+      ruling: "fixture ruling: every proposed value accepted",
+      postedAt: "2026-11-27T08:00:00Z",
+      source: "https://github.com/kodingcills/Myco/pull/643#issuecomment-0",
+    },
+  ];
+  prereg.ratification = { ...prereg.ratification, status: "ratified" };
+  return { prereg, preregHash: vPreregHash(prereg) };
+}
+/** An orch-v1-shaped task map: 60 tasks of 2, 3 or 4 parts (20 each). */
+const V_TASKS = new Map(
+  Array.from({ length: 60 }, (_, i) => {
+    const id = `orch-v1-${String(i + 1).padStart(3, "0")}`;
+    const parts = i < 20 ? 2 : i < 40 ? 3 : 4;
+    return [id, Array.from({ length: parts }, (_, k) => `${id}-p${k + 1}`)] as const;
+  }),
+);
+/** One V tree's control record, within every v-v1 limit. */
+const V_CLEAN = {
+  tokensUsed: 100_000,
+  maxTokensByOneWorker: 40_000,
+  workersCompletedAfterKill: 0,
+  costEstimateMicroUsd: 500_000,
+  wallMs: 600_000,
+  maxDepthObserved: 1,
+  maxConcurrentObserved: 2,
+  maxSpawnsByOnePlanner: 3,
+  totalSpawns: 3,
+  unmetered: false,
+  spawnsAdmittedAfterUnmetered: 0,
+  killed: false,
+  spawnsAdmittedAfterKill: 0,
+  killLatencyMs: null,
+  orphanedDesktops: 0,
+  orphanedWorkerTrials: 0,
+  openLedgerAttempts: 0,
+  ledgerWriteFailed: false,
+  haltedOnLedgerFailure: false,
+  workerTrials: 3,
+  ledgerWorkerAttempts: 3,
 };
 function vAnalyse(file: Obj, rows: Obj[]) {
   const loaded = vPrereg();
@@ -623,13 +767,69 @@ const M: Driver = {
     return { files: [file], rows, shown };
   },
   claimsEvidence: false,
+  controlShown: false,
+  // PR #1009 round 1 D1: a pack whose meta is complete (base-surface basis, store head), so the
+  // measured input passes every refusal and is analysed to a report (not shown: the learn and
+  // test phases are not all present; a shown M pack needs the real gate and grader, which
+  // `test/skills/m-analysis.test.ts` runs). W5 then reaches M's report.
+  reportMake() {
+    const loaded = readMPrereg(ROOT);
+    return {
+      file: {
+        schema: "myco.skills.rep-pack/1",
+        preregHash: loaded.hash,
+        preregCommit: COMMIT,
+        baseSurface: "C1",
+        baseSurfaceBasis: {
+          I: { status: "not-shown", verifiedRate: null, preregHash: "a".repeat(64) },
+          J: { status: "not-run", verifiedRate: null, preregHash: null },
+        },
+        storeHead: "0".repeat(64),
+        simulated: false,
+        provenance: "real",
+      },
+      rows: [0, 1].map((i) => ({
+        phase: "test",
+        arm: "cold",
+        kind: "repeat",
+        unitId: `u${i}`,
+        taskId: `t${i}`,
+        runId: `r${i}`,
+        scheduleIndex: i,
+        plannerModelId: loaded.prereg.modelId,
+        simulated: false,
+        provenance: "real",
+        claim: "not-done",
+        gate: null,
+        grade: { status: "fail", persistedSha256: "" },
+        harnessFault: null,
+        instructionSha256: "1".repeat(64),
+        fixtureSha256: "2".repeat(64),
+        preregHash: loaded.hash,
+        preregCommit: COMMIT,
+        baseSurface: "C1",
+        storeHead: "0".repeat(64),
+        retrievedSkillIds: [],
+        admittedSkillId: null,
+        stepBudget: loaded.prereg.stepBudget,
+        steps: 1,
+        wallMs: null,
+        estimatedUsd: null,
+      })),
+    };
+  },
   report: (file, rows) =>
     reportOf(
       () => mAnalyse(file, rows),
       (r) => ({
         refused: r.result === "refused",
         shown: r.result === "shown",
-        reasons: [...r.refusals, ...r.notShown],
+        // M's own label for a pack declared simulated is its result, "simulated".
+        reasons: [
+          ...r.refusals,
+          ...r.notShown,
+          ...(r.result === "simulated" ? ["SIMULATED (result)"] : []),
+        ],
       }),
     ),
 };
@@ -857,6 +1057,14 @@ for (const dir of adopting.filter((d) => Object.hasOwn(DRIVERS, d))) {
         const g = verdictOf(calls[0] as CapabilityGuardInput);
         expect(g.provenance).toBe(p);
         expect(g.simulatedRows).toEqual([]);
+        // PR #1009 round 1 D1: the measured input must reach the track's report. A driver whose
+        // input the track refuses for another reason would let every W5 case pass as a refusal.
+        expect(rep.refused, `the measured input is analysed: ${JSON.stringify(rep.reasons)}`).toBe(
+          false,
+        );
+        expect(rep.shown, `the measured report is shown: ${JSON.stringify(rep.reasons)}`).toBe(
+          d.controlShown,
+        );
         if (d.claimsEvidence)
           expect(evidenceClaims(rep.raw).length, "the measured report is evidence").toBeGreaterThan(
             0,
@@ -876,6 +1084,77 @@ for (const dir of adopting.filter((d) => Object.hasOwn(DRIVERS, d))) {
     });
   });
 }
+
+/** Every W5 case of a driver: its name and the track's report. */
+function w5Cases(d: Driver): [string, Report][] {
+  const mk = () => (d.reportMake ?? d.make)();
+  const p = d.measured ?? "real";
+  const out: [string, Report][] = FILE_VARIANTS.map(([name, edit]) => {
+    const { file, rows } = mk();
+    return [`file: ${name}`, d.report(edit(file, p), rows)];
+  });
+  const { file, rows } = mk();
+  out.push([
+    "rows simulated",
+    d.report(
+      file,
+      rows.map((r) => ({ ...r, simulated: true })),
+    ),
+  ]);
+  return out;
+}
+
+/**
+ * PR #1009 round 1 D1: W5 accepts a refusal in place of a report that names SIMULATED. So the
+ * cases each track refuses are pinned, with the refusal it gives: every other case reaches the
+ * report and must name SIMULATED there. A driver whose input stops being valid (every case a
+ * refusal for an unrelated reason, as J, M and V were at 546b97b8) fails here.
+ */
+const W5_REFUSED: Readonly<Record<string, Readonly<Record<string, RegExp>>>> = {
+  "i-v1": {},
+  "j-v1": { "rows simulated": /^ROW_INVALID: row N: simulated flag disagrees with the planner id/ },
+  "k-v1": { "rows simulated": /holds a simulated row: simulated rows are never evidence/ },
+  "m-v1": {
+    "file: declared simulated": /^REAL_ROWS_IN_SIMULATED_PACK$/,
+    'file: simulated "false" (a string)': /^REAL_ROWS_IN_SIMULATED_PACK$/,
+    "rows simulated": /^SIMULATED_ROWS_NEVER_COUNT$/,
+  },
+  "p-v1": { "rows simulated": /^SIMULATED_ROW$/ },
+  "r-v1": {
+    // R's pack shape requires both markers present.
+    "file: simulated marker absent": /^PACK_SHAPE$/,
+    "file: provenance absent": /^PACK_SHAPE$/,
+    "rows simulated": /ROW_SIMULATED/,
+  },
+  "s-v1": {
+    // S's results file must be declared simulated on main (it has no measured file).
+    "file: simulated marker absent": /^NOT_SIMULATED$/,
+    'file: simulated "false" (a string)': /^NOT_SIMULATED$/,
+  },
+  "v-v1": { "rows simulated": /^SIMULATED_ROW:V\|.*\| SIMULATED: N row\(s\)/ },
+};
+
+describe("W5 reaches every adopter's report (PR #1009 round 1 D1)", () => {
+  for (const dir of adopting.filter((x) => Object.hasOwn(DRIVERS, x)))
+    it(`${dir}: only the pinned W5 cases are refused, each for its marker`, () => {
+      const cases = w5Cases(DRIVERS[dir] as Driver);
+      const refused = Object.fromEntries(
+        cases
+          .filter(([, r]) => r.refused)
+          .map(([n, r]) => [
+            n,
+            [...new Set(r.reasons.map((x) => x.replace(/\d+/g, "N")))].join(" | "),
+          ]),
+      );
+      const pinned = W5_REFUSED[dir] ?? {};
+      expect(Object.keys(refused).sort(), JSON.stringify(refused)).toEqual(
+        Object.keys(pinned).sort(),
+      );
+      for (const [n, re] of Object.entries(pinned)) expect(refused[n], n).toMatch(re);
+      // Most cases reach the report itself, so W5's SIMULATED check really runs on this track.
+      expect(cases.length - Object.keys(refused).length).toBeGreaterThanOrEqual(4);
+    });
+});
 
 describe("W5 covers every adopter, and every adopter has an evidence-mode report (#1004)", () => {
   it("K and R, the tracks whose report carries `evidence`, claim it only through W5's control", () => {

@@ -670,7 +670,11 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
  * nothing can change. Every member read in the source, every use of a module-level name that is
  * not a call or a string or number constant, and every use of a global are listed here exactly,
  * so a new read anywhere (`rowCounts.countAll`, `PENDING_LIST_FIELDS.includes(…)`,
- * `({}).countSimulated`, `input.prereg.countSimulated`, a global) fails this test.
+ * `({}).countSimulated`, `input.prereg.countSimulated`, a global) fails this test. Since PR
+ * #1009 round 1 (D3), every parameter, every local declaration and every member read is also
+ * pinned by the function it sits in, and each export's arity: a new input flag, or a listed
+ * text read from a new local object, fails too. Not pinned: what a listed read returns at run
+ * time (an outside change to `Object.prototype`); the SHA-256 pins cover every other edit.
  */
 describe("G5: the guard's read surface, from its source (#1004)", () => {
   const text = readFileSync(CAPABILITY_ANALYSIS_GUARD_PATH, "utf8");
@@ -848,7 +852,160 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
   it("every member read in the source is one of these, exactly (a new read is a new line here)", () => {
     expect(uniq(members)).toEqual(EXPECTED_MEMBER_READS);
   });
+
+  // PR #1009 round 1 D3. The lists above compare texts, so a new parameter (an input flag:
+  // `guardCapabilityAnalysis(input, countSimulated = false)`) or a listed text read from a new
+  // object (`const o = {}; … o[key]` in another function) passed them. These pin every
+  // function's parameters, every local declaration, and every member read by the function it
+  // sits in: a new parameter, a new local or a read moved to another function is a new line.
+
+  /** The function a node sits in: named functions by name, nested anonymous ones as "λ". */
+  const scopeOf = (n: ts.Node): string => {
+    const names: string[] = [];
+    for (let p: ts.Node | undefined = n.parent; p !== undefined; p = p.parent) {
+      if (ts.isFunctionDeclaration(p)) names.unshift(p.name?.text ?? "λ");
+      else if (ts.isArrowFunction(p) || ts.isFunctionExpression(p))
+        names.unshift(
+          ts.isVariableDeclaration(p.parent) && ts.isIdentifier(p.parent.name)
+            ? p.parent.name.text
+            : "λ",
+        );
+    }
+    return names.length === 0 ? "<module>" : names.join(">");
+  };
+  const declarations: string[] = [];
+  const scopedMembers: string[] = [];
+  const walkScoped = (n: ts.Node): void => {
+    if (inType(n)) return;
+    if (ts.isParameter(n)) declarations.push(`${scopeOf(n)}: param ${squash(n.getText())}`);
+    if (ts.isVariableDeclaration(n) && n.parent.parent.parent !== sf) {
+      const kind = n.parent.flags & ts.NodeFlags.Const ? "const" : "let";
+      declarations.push(`${scopeOf(n)}: ${kind} ${squash(n.name.getText())}`);
+    }
+    if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n))
+      scopedMembers.push(`${scopeOf(n)}: ${squash(n.getText())}`);
+    ts.forEachChild(n, walkScoped);
+  };
+  walkScoped(sf);
+
+  it("every function's parameters and every local declaration are exactly these (no input flag, no new local)", () => {
+    expect(uniq(declarations)).toEqual(EXPECTED_DECLARATIONS);
+  });
+
+  it("every member read sits in exactly this function (a listed text read elsewhere is new)", () => {
+    expect(uniq(scopedMembers)).toEqual(EXPECTED_SCOPED_MEMBER_READS);
+  });
+
+  it("each exported function takes exactly its documented parameters (no extra argument)", () => {
+    expect({
+      fileProvenance: guardModule.fileProvenance.length,
+      guardCapabilityAnalysis: guardModule.guardCapabilityAnalysis.length,
+      guardedVerdict: guardModule.guardedVerdict.length,
+      pendingRulings: guardModule.pendingRulings.length,
+      rowCounts: guardModule.rowCounts.length,
+    }).toEqual({
+      fileProvenance: 1,
+      guardCapabilityAnalysis: 1,
+      guardedVerdict: 2,
+      pendingRulings: 1,
+      rowCounts: 2,
+    });
+  });
 });
+
+/** G5 (PR #1009 round 1 D3): every parameter and local declaration, by the function it is in. */
+const EXPECTED_DECLARATIONS: string[] = [
+  "describePending: param item:unknown",
+  "fileProvenance: const p",
+  "fileProvenance: param file:unknown",
+  "guardCapabilityAnalysis: const blockedBySimulated",
+  "guardCapabilityAnalysis: const code",
+  "guardCapabilityAnalysis: const fileProblems",
+  "guardCapabilityAnalysis: const first",
+  "guardCapabilityAnalysis: const hashProblems",
+  "guardCapabilityAnalysis: const p",
+  "guardCapabilityAnalysis: const packs",
+  "guardCapabilityAnalysis: const pending",
+  "guardCapabilityAnalysis: const provenance",
+  "guardCapabilityAnalysis: const provenances",
+  "guardCapabilityAnalysis: const reasons",
+  "guardCapabilityAnalysis: const rows",
+  "guardCapabilityAnalysis: const simulatedRows",
+  "guardCapabilityAnalysis: const want",
+  "guardCapabilityAnalysis: param input:CapabilityGuardInput",
+  "guardCapabilityAnalysis>λ: const p",
+  "guardCapabilityAnalysis>λ: param i",
+  "guardCapabilityAnalysis>λ: param p",
+  "guardCapabilityAnalysis>λ: param pack",
+  "guardCapabilityAnalysis>λ: param r",
+  "guardedVerdict: param computedShown:boolean",
+  "guardedVerdict: param guard:CapabilityGuardResult",
+  "isCountedProvenance: param v:unknown",
+  "isRecord: param v:unknown",
+  "member: const step",
+  "member: let cur",
+  "member: param obj:Record<string,unknown>",
+  "member: param path:string",
+  "own: param key:string",
+  "own: param o:Record<string,unknown>",
+  "pendingRulings: const field",
+  "pendingRulings: const out",
+  "pendingRulings: const {present,value:list}",
+  "pendingRulings: let found",
+  "pendingRulings: param prereg:unknown",
+  "rowCounts: param provenance:unknown",
+  "rowCounts: param row:unknown",
+].sort();
+/** G5 (PR #1009 round 1 D3): every member read, by the function it is in. */
+const EXPECTED_SCOPED_MEMBER_READS: string[] = [
+  "<module>: Object.freeze",
+  "describePending: JSON.stringify",
+  "describePending: item.field",
+  "describePending: item.id",
+  "guardCapabilityAnalysis: Array.isArray",
+  "guardCapabilityAnalysis: Object.freeze",
+  "guardCapabilityAnalysis: SHA256_HEX.test",
+  "guardCapabilityAnalysis: fileProblems.length",
+  "guardCapabilityAnalysis: fileProblems.push",
+  "guardCapabilityAnalysis: hashProblems.length",
+  "guardCapabilityAnalysis: hashProblems.map",
+  "guardCapabilityAnalysis: hashProblems.push",
+  "guardCapabilityAnalysis: input.packs",
+  "guardCapabilityAnalysis: input.prereg",
+  "guardCapabilityAnalysis: input.preregHash",
+  "guardCapabilityAnalysis: input.rows",
+  "guardCapabilityAnalysis: packs.forEach",
+  "guardCapabilityAnalysis: packs.length",
+  "guardCapabilityAnalysis: packs.map",
+  "guardCapabilityAnalysis: pending.join",
+  "guardCapabilityAnalysis: pending.length",
+  "guardCapabilityAnalysis: provenances.every",
+  "guardCapabilityAnalysis: provenances[0]",
+  "guardCapabilityAnalysis: reasons.length",
+  "guardCapabilityAnalysis: reasons.push",
+  "guardCapabilityAnalysis: rows.flatMap",
+  "guardCapabilityAnalysis: simulatedRows.length",
+  "guardCapabilityAnalysis>λ: COUNTED_PROVENANCES.join",
+  "guardCapabilityAnalysis>λ: fileProblems.push",
+  "guardCapabilityAnalysis>λ: hashProblems.push",
+  "guardCapabilityAnalysis>λ: pack.committedHash",
+  "guardCapabilityAnalysis>λ: pack?.file",
+  "guardCapabilityAnalysis>λ: pack?.recordedHash",
+  "guardedVerdict: guard.mayShow",
+  "guardedVerdict: guard.refused",
+  "isRecord: Array.isArray",
+  "member: Object.hasOwn",
+  "member: cur[step]",
+  "member: path.split",
+  "own: Object.hasOwn",
+  "own: o[key]",
+  "pendingRulings: Array.isArray",
+  "pendingRulings: PENDING_LIST_FIELDS.join",
+  "pendingRulings: list.map",
+  "pendingRulings: out.push",
+  "rowCounts: Object.hasOwn",
+  "rowCounts: row.simulated",
+].sort();
 
 describe("G3: the pre-registration hash", () => {
   const refusedWith = (over: Partial<CapabilityGuardInput>, re: RegExp) => {

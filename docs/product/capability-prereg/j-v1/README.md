@@ -6,7 +6,7 @@ pre-registration, and no result is claimed.**
 | | |
 |---|---|
 | Pre-registration | `prereg.json` (this directory) |
-| Pre-registration hash (SHA-256 over canonical JSON) | `c5c4af2bfd22e427ea1ebbfa3d9315e531dc2a409d71b2b0c9afe41c83b9e433` |
+| Pre-registration hash (SHA-256 over canonical JSON) | `2f06e916bbe7054014af3b5cb6ad304f59116d21819dbc7e8c6aa606f401564f` |
 | Analysis script | `src/actions/j-v1-analysis.ts`, entry `analyzeJV1` |
 | Analysis script SHA-256 | `c316d6a24c52b7b6bd5ff01272a42fc4b866b378dda3356977e918f63f33c2fd` |
 | Harness side (loader, schedule, J row adapter, frozen-commit lookup) | `src/actions/j-v1-harness.ts` |
