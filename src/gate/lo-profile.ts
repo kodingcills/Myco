@@ -34,9 +34,14 @@
  *  - no entry: the declared default decides; with no default the setting is unknown;
  *  - anything the gate cannot judge (two entries, the group written through a parent's
  *    `node`, a path into the component in any form but its plain one (a quoted segment, a
- *    trailing or doubled slash, spaces, another letter case), `oor:op` other than fuse or
- *    replace, a nil or localized value, a value not of the declared type, an attribute
- *    LibreOffice does not write there): unknown.
+ *    trailing or doubled slash, spaces), an `oor:op` other than fuse or replace, an `oor:type`
+ *    that disagrees with the declared type, a nil or localized value, a value not of the
+ *    declared type, an attribute LibreOffice does not write there): unknown;
+ *  - default refuse (#990 B1): any item whose path the gate does not positively resolve to
+ *    the setting's component or to another component (no leading slash, the root `/`, a
+ *    malformed first segment, the component's name in another letter case) makes every
+ *    setting unknown. Only the component name is compared without regard to case; group
+ *    and property names are LibreOffice's, case-sensitive.
  *  The task is `refuted` when any setting provably differs, else `uncertain` when any is
  *  unknown, else `verified`. Bytes that are not a well-formed profile (not UTF-8, not XML, a
  *  DTD, another root, an element LibreOffice does not write) are `uncertain` STATE_CORRUPT.
@@ -166,6 +171,11 @@ function readItems(bytes: Uint8Array): XmlElement[] {
 type Outcome = "holds" | "differs" | "unknown";
 
 const PROP_ATTRS = new Set([`{${OOR_NS}}name`, `{${OOR_NS}}op`, `{${OOR_NS}}type`]);
+/** The `oor:type` values that agree with each declared setting type (#990 round-2 N1). */
+const XS_TYPES: Record<SettingType, ReadonlySet<string>> = {
+  boolean: new Set(["xs:boolean"]),
+  int: new Set(["xs:short", "xs:int", "xs:long"]),
+};
 
 /**
  * One `prop` entry's value, or undefined when the gate cannot judge it. The attribute
@@ -175,6 +185,8 @@ function entryValue(prop: XmlElement, type: SettingType): boolean | number | und
   if (!expandedAttrs(prop).every((name) => PROP_ATTRS.has(name))) return undefined;
   const op = nsAttr(prop, OOR_NS, "op");
   if (op !== undefined && !SETTING_OPS.has(op)) return undefined;
+  const declared = nsAttr(prop, OOR_NS, "type");
+  if (declared !== undefined && !XS_TYPES[type].has(declared)) return undefined;
   if (!onlyWhitespaceText(prop)) return undefined;
   const values = elements(prop);
   if (values.length !== 1) return undefined;
@@ -196,6 +208,29 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/** A component name as LibreOffice writes it: dot-separated plain names. */
+const COMPONENT_NAME = new RegExp(`^${SEGMENT}(\\.${SEGMENT})+$`);
+
+/**
+ * Where an item's path points, relative to the setting's component `home` (#990 B1). The
+ * only paths the gate resolves are absolute and start with one well-formed component name:
+ * that component is `home`, or it is provably another one. Every other form (no leading
+ * slash, the root `/`, an empty or doubled first segment, spaces, a quoted or otherwise
+ * malformed component, `home` in another letter case) is unresolved, and an unresolved
+ * path can name any setting, so it is never read past.
+ */
+function placeOf(path: string, home: string): "home" | "other" | "unresolved" {
+  if (!path.startsWith("/")) return "unresolved";
+  const end = path.indexOf("/", 1);
+  const first = end < 0 ? path : path.slice(0, end);
+  if (!COMPONENT_NAME.test(first.slice(1))) return "unresolved";
+  if (first === home) return "home";
+  // LibreOffice's names are case-sensitive, but the gate does not rely on that for the
+  // component it judges: the setting's component in another letter case is not resolved.
+  if (first.toLowerCase() === home.toLowerCase()) return "unresolved";
+  return "other";
+}
+
 const ITEM_ATTRS = new Set([`{${OOR_NS}}path`]);
 
 /** Decide one setting against every item of the profile. */
@@ -203,15 +238,16 @@ function decideSetting(items: readonly XmlElement[], setting: ProfileSetting): O
   const home = component(setting.path);
   // The component's own path, or it followed by plain segments: the one form the gate reads.
   const plain = new RegExp(`^${escapeRegExp(home)}(/${SEGMENT})*$`);
-  // Any path that names the component in another form, in any letter case (#990 B1).
-  const names = new RegExp(`${escapeRegExp(home)}(?![A-Za-z0-9.])`, "i");
   const entries: XmlElement[] = [];
   for (const item of items) {
     const path = nsAttr(item, OOR_NS, "path") as string;
-    if (!names.test(path)) continue;
+    // Default refuse: only a path positively resolved to another component is skipped.
+    const place = placeOf(path, home);
+    if (place === "unresolved") return "unknown";
+    if (place === "other") continue;
     // Another spelling of a path into the component (a trailing or doubled slash, a quoted
-    // segment, spaces, another letter case) can name the same group: the gate does not
-    // resolve it, so the setting cannot be judged.
+    // segment, spaces) can name the same group: the gate does not resolve it, so the
+    // setting cannot be judged.
     if (!plain.test(path)) return "unknown";
     // An attribute LibreOffice does not write on an item (it writes only `oor:path`).
     if (!expandedAttrs(item).every((name) => ITEM_ATTRS.has(name))) return "unknown";

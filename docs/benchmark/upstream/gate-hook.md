@@ -427,10 +427,21 @@ fixture. A setting with no default and no entry cannot be judged.
 setting provably differs, otherwise `uncertain` if any cannot be judged, otherwise
 `verified`. Cannot be judged: two entries for the setting; the group set through a parent
 item's `node`; a path into the component in any form but its plain one (a quoted segment, a
-trailing or doubled slash, spaces, another letter case: the gate does not resolve another
-spelling, #990 B1); `oor:op` other than `fuse` or `replace`; a nil, localized, repeated or
-missing value; a value not of the declared type (`true`/`false`; a plain integer, no padding
-or leading zero); an attribute LibreOffice does not write there (on the item or the property). Bytes that are not a well-formed profile (not UTF-8, not XML, a DTD, another
+trailing or doubled slash, spaces: the gate does not resolve another spelling, #990 B1);
+`oor:op` other than `fuse` or `replace`; an `oor:type` that disagrees with the declared type
+(`xs:boolean`; `xs:short`, `xs:int` or `xs:long`); a nil, localized, repeated or missing
+value; a value not of the declared type (`true`/`false`; a plain integer, no padding or
+leading zero); an attribute LibreOffice does not write there (on any item in the component,
+or on the property).
+
+**Default refuse (#990 round 3).** The gate skips an item only when it positively resolves
+the item's path to another component: the path starts with one `/` and a well-formed
+component name (dot-separated plain names, such as `org.openoffice.Office.Common`) that is
+not the setting's. Any other path (no leading slash, the root `/`, an empty, quoted or
+malformed first segment, the setting's component name in another letter case) could name
+the setting, so every setting of the task is unjudged. Only the component name is compared
+without regard to letter case; group and property names are LibreOffice's, case-sensitive,
+so `…/SlideSorterBar/visible` is another group. Bytes that are not a well-formed profile (not UTF-8, not XML, a DTD, another
 root, an element LibreOffice does not write) are `uncertain` STATE_CORRUPT; no copy is
 `uncertain` STATE_MISSING. The agent gets the verdict and codes only (the hook, above).
 
@@ -468,6 +479,12 @@ same decision is #954's.
   refuses, never accepts; the plumbing trial records how often it happens (#990 N2).
 - A profile the agent edits by hand while LibreOffice runs can be overwritten by LibreOffice
   before OSWorld grades it.
+- The gate does not model how LibreOffice loads a hand-written profile. If LibreOffice
+  refuses an item the gate resolves (one in another component, for example) and stops
+  reading the file there, a later entry the gate accepts is never loaded. Only a hand-written
+  profile can do this, and only through an item the gate positively resolves; any path the
+  gate does not resolve is refused (above). Noted: it can turn a wrong state into `verified`
+  (#990 round-2 N2).
 
 The constraint, for this family and any later one:
 

@@ -280,6 +280,73 @@ describe("fail closed: anything the oracle cannot read or judge is uncertain, ne
       ),
     ],
     ["a value with text, then markup", profile(interval("3<it/>"))],
+    // #990 round-2 B1 (verifier's forms): the component named without its leading slash.
+    [
+      "the group again with no leading slash, AutoRecovery off there",
+      profile(interval("3"), item(SAVE_PATH.slice(1), "Enabled", "false")),
+    ],
+    [
+      "the group again with no leading slash, before the right entry",
+      profile(item(SAVE_PATH.slice(1), "Enabled", "false"), interval("3")),
+    ],
+    [
+      "the group again with no leading slash, another interval there",
+      profile(interval("3"), item(SAVE_PATH.slice(1), "TimeIntervall", "10")),
+    ],
+    // #990 round-2 B1 (verifier's forms): the root item, with node children down to the group.
+    [
+      "the root item with node children down to the group, AutoRecovery off there",
+      profile(
+        interval("3"),
+        `<item oor:path="/"><node oor:name="org.openoffice.Office.Recovery" oor:op="fuse"><node oor:name="AutoSave" oor:op="fuse"><prop oor:name="Enabled" oor:op="fuse"><value>false</value></prop></node></node></item>`,
+      ),
+    ],
+    // #990 round-3 default refuse: a path the gate does not positively resolve, whatever it
+    // names, is never read past.
+    ["an empty item path", profile(interval("3"), item("", "TimeIntervall", "10"))],
+    [
+      "an item path that names no component",
+      profile(interval("3"), item("AutoSave", "TimeIntervall", "10")),
+    ],
+    [
+      "another component with no leading slash",
+      profile(
+        interval("3"),
+        item("org.openoffice.Office.Common/Misc", "UseSystemFileDialog", "false"),
+      ),
+    ],
+    [
+      "a doubled leading slash",
+      profile(interval("3"), item(`/${SAVE_PATH}`, "TimeIntervall", "10")),
+    ],
+    [
+      "a first segment that is not a component name",
+      profile(interval("3"), item("/Recovery/AutoSave", "TimeIntervall", "10")),
+    ],
+    [
+      "a quoted first segment",
+      profile(
+        interval("3"),
+        item("/['org.openoffice.Office.Recovery']/AutoSave", "TimeIntervall", "10"),
+      ),
+    ],
+    // #990 round-2 W2: the item attribute check covers every item in the component.
+    [
+      "an attribute LibreOffice does not write, on another item in the component",
+      profile(
+        interval("3"),
+        `<item oor:path="/org.openoffice.Office.Recovery/RecoveryList" oor:finalized="true"><node oor:name="recovery_item_1" oor:op="replace"><prop oor:name="DocumentState" oor:op="fuse"><value>0</value></prop></node></item>`,
+      ),
+    ],
+    // #990 round-2 N1: an oor:type that disagrees with the declared type.
+    [
+      "an oor:type that is not an integer type",
+      profile(item(SAVE_PATH, "TimeIntervall", "3", ' oor:type="xs:string"')),
+    ],
+    [
+      "an oor:type of boolean on the integer",
+      profile(item(SAVE_PATH, "TimeIntervall", "3", ' oor:type="xs:boolean"')),
+    ],
   ];
   for (const [name, content] of unjudgeable)
     it(`${name}: uncertain ORACLE_UNCERTAIN`, async () => {
@@ -335,6 +402,65 @@ describe("fail closed: anything the oracle cannot read or judge is uncertain, ne
     const hidden = item(`${PANE_PATH}/`, "ImpressView", "false");
     const result = await check(SLIDE_PANE, profile(pane("true"), hidden));
     expect(result).toMatchObject({ verdict: "uncertain", reasonCodes: ["ORACLE_UNCERTAIN"] });
+  });
+
+  // #990 round-2 B1 on the slide-pane task: no leading slash, and the root item.
+  it("#990 round-2 B1: the slide pane hidden with no leading slash is uncertain, never verified", async () => {
+    const hidden = item(PANE_PATH.slice(1), "ImpressView", "false");
+    for (const content of [profile(pane("true"), hidden), profile(hidden, pane("true"))]) {
+      const result = await check(SLIDE_PANE, content);
+      expect(result).toMatchObject({ verdict: "uncertain", reasonCodes: ["ORACLE_UNCERTAIN"] });
+    }
+  });
+
+  it("#990 round-2 B1: the slide pane hidden through the root item is uncertain, never verified", async () => {
+    const root = `<item oor:path="/"><node oor:name="org.openoffice.Office.Impress" oor:op="fuse"><node oor:name="MultiPaneGUI" oor:op="fuse"><node oor:name="SlideSorterBar" oor:op="fuse"><node oor:name="Visible" oor:op="fuse"><prop oor:name="ImpressView" oor:op="fuse"><value>false</value></prop></node></node></node></node></item>`;
+    const result = await check(SLIDE_PANE, profile(pane("true"), root));
+    expect(result).toMatchObject({ verdict: "uncertain", reasonCodes: ["ORACLE_UNCERTAIN"] });
+  });
+
+  // #990 round-2 W3, W4: guards above the group's parent, on the four-deep slide-pane path.
+  it("#990 round-2 W3: a parent between the component and the group, with node children, is uncertain", async () => {
+    const parent = `<item oor:path="/org.openoffice.Office.Impress/MultiPaneGUI"><node oor:name="SlideSorterBar" oor:op="fuse"><node oor:name="Visible" oor:op="fuse"><prop oor:name="ImpressView" oor:op="fuse"><value>false</value></prop></node></node></item>`;
+    const result = await check(SLIDE_PANE, profile(pane("true"), parent));
+    expect(result).toMatchObject({ verdict: "uncertain", reasonCodes: ["ORACLE_UNCERTAIN"] });
+  });
+
+  it("#990 round-2 W4: a non-plain form above the group's parent is uncertain", async () => {
+    for (const path of [
+      "/org.openoffice.Office.Impress//MultiPaneGUI/SlideSorterBar/Visible",
+      "/org.openoffice.Office.Impress/['MultiPaneGUI']/SlideSorterBar/Visible",
+    ]) {
+      const result = await check(
+        SLIDE_PANE,
+        profile(pane("true"), item(path, "ImpressView", "false")),
+      );
+      expect(result).toMatchObject({ verdict: "uncertain", reasonCodes: ["ORACLE_UNCERTAIN"] });
+    }
+  });
+
+  it("a default-refused path elsewhere makes the slide-pane task uncertain too", async () => {
+    const stray = item("org.openoffice.Office.Common/Misc", "UseSystemFileDialog", "false");
+    const result = await check(SLIDE_PANE, profile(pane("true"), stray));
+    expect(result).toMatchObject({ verdict: "uncertain", reasonCodes: ["ORACLE_UNCERTAIN"] });
+  });
+
+  it("positively resolved paths stay live: other components, quoted paths there, matching oor:type", async () => {
+    const others = [
+      item("/org.openoffice.Office.Common/Misc", "UseSystemFileDialog", "false"),
+      item(
+        "/org.openoffice.Office.Histories/Histories/org.openoffice.Office.Histories:HistoryInfo['PickList']/OrderList/org.openoffice.Office.Histories:HistoryOrder['0']",
+        "HistoryItemRef",
+        "x",
+      ),
+      item("/org.openoffice.VCL/Settings", "Theme", "x"),
+    ];
+    const typedInterval = item(SAVE_PATH, "TimeIntervall", "3", ' oor:type="xs:int"');
+    const typedEnabled = item(SAVE_PATH, "Enabled", "true", ' oor:type="xs:boolean"');
+    expect((await check(AUTOSAVE, profile(...others, typedEnabled, typedInterval))).verdict).toBe(
+      "verified",
+    );
+    expect((await check(SLIDE_PANE, profile(...others, pane("true")))).verdict).toBe("verified");
   });
 
   it("a component whose name only starts the same is another component, and is not read", async () => {
