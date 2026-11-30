@@ -327,6 +327,17 @@ describe("harness faults are never agent outcomes (#954 item 1)", () => {
     },
   );
 
+  it("a relayed call that names another trial's run id is answered with a code and never reaches the desktop", () => {
+    const r: ArmRun = R.wrongRun;
+    expect(r.error).toBeNull();
+    expect(kinds(r)).toEqual(["DONE"]);
+    const results = r.fake.filter((e) => e.kind === "result");
+    expect(results.map((e) => e.content)).toEqual([
+      [{ text: "SHIM_ERROR RELAY_REQUEST_INVALID" }],
+      [{ text: "SHIM_ERROR RELAY_REQUEST_INVALID" }],
+    ]);
+  });
+
   it("an adapter not bound to a trial by the hook refuses to predict", () => {
     expect(R.unboundPredict).toBe("TRIAL_NOT_BOUND");
   });

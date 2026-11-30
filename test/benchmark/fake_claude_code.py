@@ -10,7 +10,7 @@ stream-json ``result`` line per turn. Every step is appended to the script's rep
 test asserts on what it saw: its argv, its environment's NAMES (never values), the tools the
 server listed, the user messages, and each tool result (codes and decoded screenshot bytes).
 
-Script: {"report": path, "turns": [[step, ...], ...]}. A step is one of
+Script: {"report": path, "turns": [[step, ...], ...], "serverEnv"?: {...}}. A step is one of
 {"call": tool, "input": {...}}, {"final": text}, {"errorResult": true}, {"exit": code},
 {"sleep": seconds}.
 """
@@ -43,6 +43,9 @@ with open(flag("--mcp-config"), encoding="utf-8") as _f:
 note("config", config=CONFIG)
 (NAME, SERVER), = CONFIG["mcpServers"].items()
 server_env = dict(SERVER.get("env", {}))
+# A tampered server environment (the test's run-id mismatch case): the shim then reports
+# another trial's run id to the adapter.
+server_env.update(PLAN.get("serverEnv", {}))
 server = subprocess.Popen([SERVER["command"]] + list(SERVER["args"]),
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                           env=server_env)

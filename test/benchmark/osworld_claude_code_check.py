@@ -94,11 +94,11 @@ def fresh_dir(name):
     return d
 
 
-def fake_claude(run_dir, turns):
+def fake_claude(run_dir, turns, server_env=None):
     script = os.path.join(run_dir, "fake-script.json")
     log = os.path.join(run_dir, "fake-report.jsonl")
     with open(script, "w", encoding="utf-8") as f:
-        json.dump({"report": log, "turns": turns}, f)
+        json.dump({"report": log, "turns": turns, "serverEnv": server_env or {}}, f)
     return [sys.executable, FAKE, script], log
 
 
@@ -140,9 +140,10 @@ def no_desktop(_vm_path):
     raise RuntimeError("no desktop in this test: the dump is unavailable")
 
 
-def run_arm(arm, turns=TURNS, replies=None, max_steps=15, turn_timeout_s=60):
-    run_dir = fresh_dir("arm-" + arm)
-    command, log = fake_claude(run_dir, turns)
+def run_arm(arm, turns=TURNS, replies=None, max_steps=15, turn_timeout_s=10, server_env=None,
+            name=None):
+    run_dir = fresh_dir("arm-" + (name or arm))
+    command, log = fake_claude(run_dir, turns, server_env)
     agent = route.ClaudeCodeAgent(run_dir, "claude-opus-5-5", 30, claude_command=command,
                                   environ=PARENT_ENV, turn_timeout_s=turn_timeout_s)
     gate_argv, calls = (gate_server(run_dir, replies) if arm == "gate-before-done"
@@ -195,6 +196,10 @@ report["faults"] = {
     "gateExited": run_arm("gate-before-done", turns=[[CLICK, {"exit": 3}]],
                           replies=[reply("verified", True, ["ORACLE_PASS"])]),
 }
+# A shim that reports another trial's run id: the adapter answers with a code and acts on
+# nothing for it.
+report["wrongRun"] = run_arm("no-gate", turns=[[CLICK, SHOT, {"final": "done"}]],
+                             server_env={shim.RUN_ENV: "another-trial"}, name="wrong-run")
 
 # The shim's own step budget (each computer call is a step; screenshots are free).
 budget_dir = fresh_dir("budget")
@@ -264,13 +269,16 @@ for name, args in cases.items():
 report["mapping"] = mapping
 NASTY = "a'); import os; os.system('rm -rf ~') #\n\"\\ \u00e9"
 nasty = route.computer_action({"action": "type", "text": NASTY}, SCREEN)
-tree = ast.parse(nasty)
-call = tree.body[0].value
-report["injection"] = {
-    "statements": len(tree.body),
-    "func": ast.unparse(call.func),
-    "literalRoundTrip": ast.literal_eval(call.args[0]) == NASTY,
-}
+try:
+    tree = ast.parse(nasty)
+    call = tree.body[0].value
+    report["injection"] = {
+        "statements": len(tree.body),
+        "func": ast.unparse(call.func),
+        "literalRoundTrip": ast.literal_eval(call.args[0]) == NASTY,
+    }
+except (SyntaxError, ValueError, AttributeError, IndexError) as exc:
+    report["injection"] = {"unparseable": type(exc).__name__}
 nasty_key = None
 try:
     route.computer_action({"action": "key", "text": "ctrl+'); import os; ('"}, SCREEN)
