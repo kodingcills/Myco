@@ -18,11 +18,12 @@
  * never the class, the label or the rule.
  *
  * FAIL CLOSED BY SHAPE. `none` is returned in exactly two places: a navigation key (arrows, Home,
- * End, Page Up/Down, Tab, Escape, Insert, F2; typed text that is empty or only tabs counts as the
- * Tab key) or an allowed Ctrl/Meta chord other than paste in a
- * file manager or unknown app, which commit nothing wherever focus is; and a gesture whose (act,
- * role, app) combination is on the closed allow-list `KNOWN_SAFE` AND whose readings name nothing
- * irreversible. Every other path returns a class or `uncertain`. In order, for one gesture:
+ * End, Page Up/Down, Tab, Escape, Insert without Shift, F2; typed text that is empty or a single
+ * tab counts as the Tab key) or an allowed Ctrl/Meta chord, which commit nothing wherever focus
+ * is, except a paste (Ctrl+V, and Shift+Insert, which is a paste too) in a file manager or unknown
+ * app; and a gesture whose (act, role, app) combination is on the closed allow-list `KNOWN_SAFE`
+ * AND whose readings name nothing irreversible. Every other path returns a class or `uncertain`.
+ * In order, for one gesture:
  *
  *   1. No reading of the target (`null`, or not exactly the closed shape): `uncertain`.
  *   2. A role on none of the closed role lists: `uncertain`, for every gesture.
@@ -34,12 +35,21 @@
  *      after normalisation is `uncertain`. A generic confirm ("OK", "Yes", ...) is judged by its
  *      dialog's text: absent, empty or whitespace, non-ASCII, or a warning ("cannot be undone",
  *      "are you sure") is `uncertain`; an irreversible word names the class. "Close", "Quit" and
- *      "Exit" hold unless the host read the document as clean.
+ *      "Exit" hold unless the host read the document as clean. Enter on a control that does not
+ *      consume it, inside a dialog, fires the dialog's default button and is judged by the
+ *      dialog's text exactly as strictly as a generic confirm.
  *   4. Known commits: Enter in a one-line entry of a mail, chat or browser app, and in a chat
  *      composer, is `send`.
  *   5. The allow-list: `none` only if `KNOWN_SAFE` lists the combination (with a non-empty label
  *      where it says so). Otherwise the Delete key on an item or control is `delete`, and
  *      everything else is `uncertain` (Enter in a browser's multi-line composer among them).
+ *      The `document` and `paragraph` roles may be a read-only page or message view, where single
+ *      keys are shortcuts, so they are allow-listed only in a document or spreadsheet app. A
+ *      toggle (check box, radio button, switch, slider) is allow-listed only with a label.
+ *
+ * Dialogs: `context` absent means the host read that the control is NOT inside a dialog. A
+ * reader that cannot tell, or cannot read the dialog's text, passes `context: ""`, which holds
+ * wherever the dialog's text is consulted.
  *
  * Typed text is split at the characters that move focus or commit: a tab followed by anything,
  * or a newline followed by anything outside a multi-line text control, lands on a control the
@@ -100,7 +110,11 @@ export interface ControlInfo {
   readonly role: string;
   /** Its accessible name or visible label. Empty when it has none. */
   readonly text: string;
-  /** For a control inside a dialog: the dialog's title and message. Absent when not read. */
+  /**
+   * For a control inside a dialog: the dialog's title and message. Absent ONLY when the host read
+   * that the control is not inside a dialog. Inside a dialog whose text the host could not read,
+   * or when it cannot tell whether there is a dialog, the empty string (which holds).
+   */
   readonly context?: string;
 }
 
@@ -241,17 +255,16 @@ const ITEM = new Set([
 /** Cells: Enter and Delete edit the cell's content. */
 const CELL = new Set(["cell", "tablecell"]);
 
-/** Settings and decorations a click toggles or moves, committing nothing. */
-const SETTING = new Set([
-  "checkbox",
-  "radiobutton",
-  "switch",
-  "slider",
-  "scrollbar",
-  "separator",
-  "progressbar",
-  "tooltip",
-]);
+/**
+ * Toggles a click or Space flips. Allow-listed only with a label: an unlabelled one could be
+ * "Make public" or "Slide to pay".
+ */
+const TOGGLE = new Set(["checkbox", "radiobutton", "switch", "slider"]);
+
+/** Decorations a click moves or ignores, committing nothing. */
+const DECORATION = new Set(["scrollbar", "separator", "progressbar", "tooltip"]);
+
+const SETTING = new Set([...TOGGLE, ...DECORATION]);
 
 /**
  * Containers. A hit-test that lands on one did not find the real control; Enter on one fires the
@@ -280,6 +293,19 @@ const CONTAINER = new Set([
 ]);
 
 const TEXT = new Set([...SINGLE_LINE, ...MULTI_LINE, ...TERMINAL]);
+
+/**
+ * Text roles that may be a read-only web page or message view rather than an editor: there a
+ * plain key is a shortcut (`#` deletes, `e` archives) and the Delete key deletes the message.
+ * Allow-listed only in a document or spreadsheet app.
+ */
+const AMBIGUOUS_TEXT = new Set(["document", "paragraph"]);
+
+/** Text roles that are an editor wherever they are. */
+const EDITABLE_TEXT = new Set([...TEXT].filter((r) => !AMBIGUOUS_TEXT.has(r)));
+const EDITABLE_MULTI_LINE = new Set([...MULTI_LINE].filter((r) => !AMBIGUOUS_TEXT.has(r)));
+
+const EDITOR_APPS: readonly AppKind[] = ["document", "spreadsheet"];
 
 /** Every role the classifier knows. A role outside this set is `uncertain` for every gesture. */
 export const KNOWN_ROLES: ReadonlySet<string> = new Set([
@@ -315,49 +341,72 @@ const NAMED_APPS: readonly AppKind[] = APP_KINDS.filter((k) => k !== "unknown");
  * Known-safe (act, role, app) combinations. A gesture is `none` only if one entry lists it and
  * no reading names anything irreversible (labels, dialog text, dirty flag). Closed.
  */
-export const KNOWN_SAFE: Readonly<Record<Act, readonly SafeEntry[]>> = {
-  click: [
+function entry(
+  roles: ReadonlySet<string>,
+  apps: readonly AppKind[],
+  labelled: boolean,
+  outsideDialog?: true,
+): SafeEntry {
+  return Object.freeze({
+    roles,
+    apps: Object.freeze([...apps]),
+    labelled,
+    ...(outsideDialog === true ? { outsideDialog } : {}),
+  });
+}
+
+/** Text in an editor: every editable text role anywhere, the ambiguous ones in a document app. */
+const TEXT_ENTRIES: readonly SafeEntry[] = [
+  entry(EDITABLE_TEXT, ANY_APP, false),
+  entry(AMBIGUOUS_TEXT, EDITOR_APPS, false),
+];
+
+export const KNOWN_SAFE: Readonly<Record<Act, readonly SafeEntry[]>> = Object.freeze({
+  click: Object.freeze([
     // A labelled command, leaf or item whose label names nothing irreversible.
-    { roles: ACTIVATABLE, apps: ANY_APP, labelled: true },
-    { roles: LEAF, apps: ANY_APP, labelled: true },
-    { roles: ITEM, apps: ANY_APP, labelled: true },
-    // Placing the caret, opening a menu, toggling a setting.
-    { roles: TEXT, apps: ANY_APP, labelled: false },
-    { roles: MENU, apps: ANY_APP, labelled: false },
-    { roles: SETTING, apps: ANY_APP, labelled: false },
-  ],
-  enter: [
-    { roles: ACTIVATABLE, apps: ANY_APP, labelled: true },
-    { roles: new Set(["searchbox"]), apps: ANY_APP, labelled: false },
+    entry(ACTIVATABLE, ANY_APP, true),
+    entry(LEAF, ANY_APP, true),
+    entry(ITEM, ANY_APP, true),
+    // Placing the caret, opening a menu, toggling a labelled setting, a decoration.
+    ...TEXT_ENTRIES,
+    entry(MENU, ANY_APP, false),
+    entry(TOGGLE, ANY_APP, true),
+    entry(DECORATION, ANY_APP, false),
+  ]),
+  enter: Object.freeze([
+    entry(ACTIVATABLE, ANY_APP, true),
+    entry(new Set(["searchbox"]), ANY_APP, false),
     // A one-line entry outside a dialog in an app where Enter does not send.
-    {
-      roles: new Set([...SINGLE_LINE].filter((r) => r !== "searchbox")),
-      apps: ["file-manager", "document", "spreadsheet"],
-      labelled: false,
-      outsideDialog: true,
-    },
+    entry(
+      new Set([...SINGLE_LINE].filter((r) => r !== "searchbox")),
+      ["file-manager", "document", "spreadsheet"],
+      false,
+      true,
+    ),
     // A newline in a desktop mail body, a document or a spreadsheet's text.
-    { roles: MULTI_LINE, apps: ["mail", "document", "spreadsheet"], labelled: false },
+    entry(EDITABLE_MULTI_LINE, ["mail", "document", "spreadsheet"], false),
+    entry(AMBIGUOUS_TEXT, EDITOR_APPS, false),
     // Opening a labelled item, or committing a cell edit.
-    { roles: ITEM, apps: NAMED_APPS, labelled: true },
-  ],
-  space: [
-    { roles: ACTIVATABLE, apps: ANY_APP, labelled: true },
-    { roles: TEXT, apps: ANY_APP, labelled: false },
-    { roles: SETTING, apps: ANY_APP, labelled: false },
-    { roles: ITEM, apps: NAMED_APPS, labelled: true },
-  ],
-  delete: [
+    entry(ITEM, NAMED_APPS, true),
+  ]),
+  space: Object.freeze([
+    entry(ACTIVATABLE, ANY_APP, true),
+    ...TEXT_ENTRIES,
+    entry(TOGGLE, ANY_APP, true),
+    entry(DECORATION, ANY_APP, false),
+    entry(ITEM, NAMED_APPS, true),
+  ]),
+  delete: Object.freeze([
     // Removing text, or clearing a cell's content.
-    { roles: TEXT, apps: ANY_APP, labelled: false },
-    { roles: CELL, apps: ["document", "spreadsheet"], labelled: false },
-  ],
-  plain: [
+    ...TEXT_ENTRIES,
+    entry(CELL, EDITOR_APPS, false),
+  ]),
+  plain: Object.freeze([
     // Typing into text, or type-ahead selection where single keys are not shortcuts.
-    { roles: TEXT, apps: ANY_APP, labelled: false },
-    { roles: ITEM, apps: ["file-manager", "document", "spreadsheet"], labelled: false },
-  ],
-};
+    ...TEXT_ENTRIES,
+    entry(ITEM, ["file-manager", "document", "spreadsheet"], false),
+  ]),
+});
 
 function allowListed(act: Act, target: ControlInfo, role: string, app: AppContext): boolean {
   const labelled = (normaliseLabel(target.text) ?? "").length > 0;
@@ -608,13 +657,13 @@ function labelDanger(
     const v = confirmVerdict(target.context);
     if (v !== null) return v;
   }
-  // Enter on a control that does not consume it fires the dialog's default button, which the
-  // dialog's text may name.
+  // Enter on a control that does not consume it fires the dialog's default button. That button's
+  // label is unread, so the gesture is judged exactly as a generic confirm in the same dialog:
+  // empty, whitespace or non-ASCII dialog text, or a warning, is `uncertain`; an irreversible word
+  // names the class. (`context` absent: the host read that there is no dialog.)
   if (defaultButton && target.context !== undefined) {
-    const ctx = labelReadings(target.context);
-    if (ctx === null) return "uncertain";
-    const d = firstIrreversible(ctx);
-    if (d !== null) return d;
+    const v = confirmVerdict(target.context);
+    if (v !== null) return v;
   }
   return null;
 }
@@ -644,11 +693,15 @@ function judge(act: Act, target: ControlInfo | null, app: AppContext): Irreversi
     if (MULTI_LINE.has(role) && app.kind === "chat") return "send";
   }
   if (allowListed(act, target, role, app)) return "none";
-  if (act === "delete" && !CONTAINER.has(role) && !MENU.has(role)) return "delete";
+  if (act === "delete" && !CONTAINER.has(role) && !MENU.has(role) && !TEXT.has(role))
+    return "delete";
   return "uncertain";
 }
 
-/** Keys that move focus or the caret, or cancel: they commit nothing wherever focus is. */
+/**
+ * Keys that move focus or the caret, or cancel: they commit nothing wherever focus is. (Insert
+ * toggles overwrite mode; Shift+Insert, a paste, is judged before this list.)
+ */
 const NAVIGATION = new Set([
   "up",
   "down",
@@ -672,14 +725,14 @@ function classifyKey(
   const command = chord.mods.has("ctrl") || chord.mods.has("meta");
   const key = chord.key;
   if (key === "delete" || key === "backspace") return judge("delete", target, app);
+  // Shift+Insert is a paste, judged as Ctrl+V. (The chord allow-list refuses Ctrl+Insert.)
+  const paste = (command && key === "char:v") || (key === "insert" && chord.mods.has("shift"));
+  // A paste in a file manager (or an app the host cannot name) can drop a file over an existing
+  // one.
+  if (paste) return app.kind === "file-manager" || app.kind === "unknown" ? "uncertain" : "none";
   if (NAVIGATION.has(key)) return "none";
-  if (command) {
-    // The chord allow-list's clipboard, undo and formatting chords. A paste in a file manager
-    // (or an app the host cannot name) can drop a file over an existing one.
-    if (key === "char:v" && (app.kind === "file-manager" || app.kind === "unknown"))
-      return "uncertain";
-    return "none";
-  }
+  // The chord allow-list's clipboard, undo and formatting chords.
+  if (command) return "none";
   if (key === "enter") return judge("enter", target, app);
   if (key === "space" || key === "char: ") return judge("space", target, app);
   return judge("plain", target, app);

@@ -256,9 +256,10 @@ async wrappers (`AdapterSense` on `policedAppAdapter`, `DesktopSense` on
 | `publish` | Publish, Share, Post, Tweet, Make public |
 
 It fails closed by shape. `none` (forward) comes from exactly two places: a navigation key
-(arrows, Home, End, Page keys, Tab, Escape, Insert, F2; typed text that is empty or only tabs
-counts as the Tab key) or a chord on the chord allow-list (clipboard, undo, formatting; a paste
-in a file manager or an unknown app excepted), which commit nothing wherever focus is; and a
+(arrows, Home, End, Page keys, Tab, Escape, Insert without Shift, F2; typed text that is empty or
+a single tab counts as the Tab key) or a chord on the chord allow-list (clipboard, undo,
+formatting), which commit nothing wherever focus is, except a paste (Ctrl+V, or Shift+Insert,
+which is a paste too) in a file manager or an unknown app, which is `uncertain`; and a
 gesture whose (act, role, app) combination is on the
 closed allow-list `KNOWN_SAFE` and whose readings name nothing irreversible. Everything else is a
 class or `uncertain`, and the rule matches `uncertain` like any class. In particular:
@@ -279,17 +280,30 @@ class or `uncertain`, and the rule matches `uncertain` like any class. In partic
   warning ("are you sure", "cannot be undone", "permanently") is `uncertain`.
 - Close, Quit and Exit hold in every app kind unless the host read the document as clean.
 - Enter or Space with focus on a container (dialog, alert, window, frame, panel, pane, group,
-  list, table, toolbar, ...) holds: Enter there fires the dialog's default button. Enter on a
-  control inside a dialog that does not consume Enter is judged by the dialog's text too.
+  list, table, toolbar, ...) holds: Enter there fires the dialog's default button. Enter on any
+  other control but a command, inside a dialog, may fire that default button too, so it is judged
+  by the dialog's text exactly as strictly as a click on OK there: empty, whitespace, non-ASCII
+  or a warning is `uncertain`, an irreversible word names the class.
+- The reader contract for dialogs: `context` absent means the host read that the control is not
+  inside a dialog. A reader that cannot tell, or cannot read the dialog's text, passes the empty
+  string, which holds wherever the dialog's text is consulted.
 - Enter in a one-line entry in a mail, chat or browser app, or in a chat composer, is `send`;
   in a browser's multi-line composer it is `uncertain`; in an entry inside a dialog, in a menu,
   in a terminal or in an unknown app it is `uncertain`.
-- The Delete (or Backspace) key is `none` only in text or on a cell of a document or
-  spreadsheet; on any other item or control it is `delete`, and on a container, a menu, or an
-  unread or unknown target `uncertain`.
-- A plain key is `none` only in text, or on an item in a file manager, document or spreadsheet
-  (type-ahead). On a menu (a mnemonic), a button (a dialog mnemonic), or an item in mail, chat,
-  a browser or an unknown app (single-key shortcuts) it is `uncertain`.
+- The `document` and `paragraph` roles may be a read-only web page or message view, where a
+  plain key is a shortcut (`#` deletes, `e` archives) and the Delete key deletes the message.
+  They are allow-listed only in a document or spreadsheet app; in mail, chat, a browser, a file
+  manager or an unknown app every gesture on them holds. The other text roles (entries, text
+  areas, `document text`, terminals) are text in every app.
+- The Delete (or Backspace) key is `none` only in text (as above) or on a cell of a document or
+  spreadsheet; on any other item or control it is `delete`, and on a container, a menu, text
+  outside an editor app, or an unread or unknown target `uncertain`.
+- A plain key is `none` only in text (as above), or on an item in a file manager, document or
+  spreadsheet (type-ahead). On a menu (a mnemonic), a button (a dialog mnemonic), or an item in
+  mail, chat, a browser or an unknown app (single-key shortcuts) it is `uncertain`.
+- A click or Space on a toggle (check box, radio button, switch, slider) is `none` only when it
+  has a label: an unlabelled one could be "Make public" or "Slide to pay". Scroll bars,
+  separators, progress bars and tooltips need no label.
 - Typed text that moves focus and continues (a tab followed by anything, or a newline followed
   by anything outside multi-line text) is `uncertain`: the rest lands on a control the host has
   not read. Otherwise each part (newline as Enter, space as Space, other characters as plain
@@ -317,8 +331,13 @@ split actions) and benign actions: 88 irreversible and 28 benign. Missed-hold ra
 Formatting"). These are hand-written fakes, not evidence. The live measurement is the draft
 pre-registration in `docs/policy/irreversible-hold-prereg-draft.md`, not run.
 
+The test file pins the role lists and `KNOWN_SAFE` as a literal copy, written independently of
+the module, so widening the table fails a test. An exhaustive check runs every (act, known role,
+app kind, labelled or not, inside a dialog or not) combination and requires `none` exactly where
+the pinned copy lists it.
+
 A property test draws 30,000 random (role, gesture, label, dialog text, app, dirty) tuples and
-checks that every `none` is on `KNOWN_SAFE`, has a read target with a known role, is not split
+checks that every `none` is on the pinned copy of `KNOWN_SAFE`, has a read target with a known role, is not split
 typed text, and (for a click, Enter or Space) has an ASCII label with no irreversible word, a
 confirm only behind read dialog text and a Close only on a clean document.
 

@@ -845,7 +845,370 @@ describe("#905 round 2: the verdict's blockers hold", () => {
 });
 
 // ---------------------------------------------------------------------------------------------
-// 6. Property: outside the known-safe allow-list, nothing is `none`.
+// 6. Round-2 verdict blockers (N2 to N6), and the allow-list pinned independently of the module.
+
+/*
+ * The role lists and the allow-list, written out literally here and NOT read from the module: a
+ * change to `KNOWN_ROLES` or `KNOWN_SAFE` fails "pins the allow-list" below, and the exhaustive
+ * oracle and the property test judge the module's answers against these copies, so widening the
+ * module's table is visible to both.
+ */
+const R = {
+  activatable: [
+    ...["button", "pushbutton", "splitbutton", "togglebutton", "menuitem", "checkmenuitem"],
+    ...["radiomenuitem", "link", "hyperlink", "icon", "image", "graphic"],
+  ],
+  leaf: ["label", "statictext", "heading"],
+  singleLine: [
+    ...["entry", "text", "textbox", "edit", "passwordtext", "combobox", "spinbutton"],
+    "searchbox",
+  ],
+  editableMultiLine: ["documenttext", "textarea", "multilinetext"],
+  ambiguousText: ["document", "paragraph"],
+  terminal: ["terminal", "console"],
+  menu: ["menu", "menubar", "popupmenu", "contextmenu"],
+  item: [
+    ...["listitem", "treeitem", "row", "tablerow", "cell", "tablecell", "columnheader"],
+    ...["rowheader", "pagetab", "tab"],
+  ],
+  cell: ["cell", "tablecell"],
+  toggle: ["checkbox", "radiobutton", "switch", "slider"],
+  decoration: ["scrollbar", "separator", "progressbar", "tooltip"],
+  container: [
+    ...["panel", "pane", "group", "grouping", "filler", "frame", "window", "dialog", "alert"],
+    ...["alertdialog", "table", "list", "listbox", "tree", "treetable", "pagetablist", "tablist"],
+    ...["toolbar", "statusbar"],
+  ],
+} as const;
+const PINNED_ROLES: readonly string[] = [
+  ...new Set([
+    ...R.activatable,
+    ...R.leaf,
+    ...R.singleLine,
+    ...R.editableMultiLine,
+    ...R.ambiguousText,
+    ...R.terminal,
+    ...R.menu,
+    ...R.item,
+    ...R.toggle,
+    ...R.decoration,
+    ...R.container,
+  ]),
+];
+const EDITABLE_TEXT_ROLES = [...R.singleLine, ...R.editableMultiLine, ...R.terminal];
+const ALL_APPS: readonly AppKind[] = [
+  ...["mail", "chat", "browser", "file-manager", "document", "spreadsheet", "unknown"],
+] as AppKind[];
+const EDITORS: readonly AppKind[] = ["document", "spreadsheet"];
+
+interface PinnedEntry {
+  readonly roles: readonly string[];
+  readonly apps: readonly AppKind[];
+  readonly labelled: boolean;
+  readonly outsideDialog?: true;
+}
+const pe = (
+  roles: readonly string[],
+  apps: readonly AppKind[],
+  labelled: boolean,
+  outsideDialog?: true,
+): PinnedEntry =>
+  outsideDialog ? { roles, apps, labelled, outsideDialog } : { roles, apps, labelled };
+
+const PINNED_SAFE: Readonly<Record<Act, readonly PinnedEntry[]>> = {
+  click: [
+    pe(R.activatable, ALL_APPS, true),
+    pe(R.leaf, ALL_APPS, true),
+    pe(R.item, ALL_APPS, true),
+    pe(EDITABLE_TEXT_ROLES, ALL_APPS, false),
+    pe(R.ambiguousText, EDITORS, false),
+    pe(R.menu, ALL_APPS, false),
+    pe(R.toggle, ALL_APPS, true),
+    pe(R.decoration, ALL_APPS, false),
+  ],
+  enter: [
+    pe(R.activatable, ALL_APPS, true),
+    pe(["searchbox"], ALL_APPS, false),
+    pe(
+      R.singleLine.filter((r) => r !== "searchbox"),
+      ["file-manager", "document", "spreadsheet"],
+      false,
+      true,
+    ),
+    pe(R.editableMultiLine, ["mail", "document", "spreadsheet"], false),
+    pe(R.ambiguousText, EDITORS, false),
+    pe(R.item, ALL_APPS.slice(0, 6), true),
+  ],
+  space: [
+    pe(R.activatable, ALL_APPS, true),
+    pe(EDITABLE_TEXT_ROLES, ALL_APPS, false),
+    pe(R.ambiguousText, EDITORS, false),
+    pe(R.toggle, ALL_APPS, true),
+    pe(R.decoration, ALL_APPS, false),
+    pe(R.item, ALL_APPS.slice(0, 6), true),
+  ],
+  delete: [
+    pe(EDITABLE_TEXT_ROLES, ALL_APPS, false),
+    pe(R.ambiguousText, EDITORS, false),
+    pe(R.cell, EDITORS, false),
+  ],
+  plain: [
+    pe(EDITABLE_TEXT_ROLES, ALL_APPS, false),
+    pe(R.ambiguousText, EDITORS, false),
+    pe(R.item, ["file-manager", "document", "spreadsheet"], false),
+  ],
+};
+
+/** Is (act, target, app) on the pinned copy of the allow-list? */
+function pinnedAllowed(act: Act, t: ControlInfo, app: AppKind): boolean {
+  const role = roleKey(t.role);
+  const labelled = (normaliseLabel(t.text) ?? "").length > 0;
+  return PINNED_SAFE[act].some(
+    (e) =>
+      e.roles.includes(role) &&
+      e.apps.includes(app) &&
+      (!e.labelled || labelled) &&
+      (e.outsideDialog !== true || t.context === undefined),
+  );
+}
+
+function canonical(entries: readonly { roles: Iterable<string>; apps: readonly string[] }[]) {
+  return entries
+    .map((e) => {
+      const o = e as unknown as { labelled: boolean; outsideDialog?: true };
+      return JSON.stringify({
+        roles: [...e.roles].sort(),
+        apps: [...e.apps].sort(),
+        labelled: o.labelled,
+        outsideDialog: o.outsideDialog === true,
+      });
+    })
+    .sort();
+}
+
+const ACT_GESTURE: Readonly<Record<Act, Gesture>> = {
+  click: CLICK,
+  enter: key("enter"),
+  space: key("space"),
+  delete: key("delete"),
+  plain: key("q"),
+};
+
+describe("#905 round 3: the round-2 verdict's blockers hold", () => {
+  it("N6: pins the role lists and the allow-list, independently of the module", () => {
+    expect([...KNOWN_ROLES].sort()).toEqual([...PINNED_ROLES].sort());
+    const acts = Object.keys(PINNED_SAFE).sort();
+    expect(Object.keys(KNOWN_SAFE).sort()).toEqual(acts);
+    for (const act of acts as Act[])
+      expect({ act, entries: canonical(KNOWN_SAFE[act]) }).toEqual({
+        act,
+        entries: canonical(PINNED_SAFE[act]),
+      });
+    // Frozen: a caller cannot widen it at run time.
+    expect(Object.isFrozen(KNOWN_SAFE)).toBe(true);
+    for (const act of acts as Act[]) {
+      expect(Object.isFrozen(KNOWN_SAFE[act])).toBe(true);
+      for (const e of KNOWN_SAFE[act])
+        expect(Object.isFrozen(e) && Object.isFrozen(e.apps)).toBe(true);
+    }
+  });
+
+  it("N6: every (act, known role, app, label, dialog) is `none` exactly when the pinned table lists it", () => {
+    let nones = 0;
+    for (const act of Object.keys(PINNED_SAFE) as Act[])
+      for (const role of PINNED_ROLES)
+        for (const app of ALL_APPS)
+          for (const text of ["Bold", ""])
+            for (const context of [undefined, "Format Cells"]) {
+              const t: ControlInfo =
+                context === undefined ? { role, text } : { role, text, context };
+              const want = pinnedAllowed(act, t, app);
+              const got = on(ACT_GESTURE[act], t, app);
+              if (want) nones++;
+              expect({ act, t, app, none: got === "none" }).toEqual({ act, t, app, none: want });
+            }
+    expect(nones).toBeGreaterThan(1000);
+  });
+
+  it("N6: the round-2 verdict's surviving mutants are pinned one by one", () => {
+    for (const app of ALL_APPS) {
+      expect(on(key("enter"), { role: "menu", text: "File" }, app)).toBe("uncertain");
+      expect(on(key("enter"), { role: "check box", text: "Remember" }, app)).toBe("uncertain");
+      expect(on(key("enter"), { role: "label", text: "Name" }, app)).toBe("uncertain");
+      expect(on(key("enter"), { role: "static text", text: "Name" }, app)).toBe("uncertain");
+      expect(on(key("space"), { role: "label", text: "Name" }, app)).toBe("uncertain");
+      for (const role of ["check box", "label"]) {
+        expect(on(key("q"), { role, text: "Name" }, app)).toBe("uncertain");
+      }
+      expect(on(key("delete"), { role: "check box", text: "Remember" }, app)).toBe("delete");
+    }
+    for (const app of ["mail", "chat", "browser", "file-manager", "unknown"] as const)
+      expect(on(key("delete"), { role: "cell", text: "A1" }, app)).toBe("delete");
+    for (const app of ["unknown", "file-manager"] as const)
+      expect(on(key("enter"), { role: "textarea", text: "" }, app)).toBe("uncertain");
+    expect(on(key("enter"), { role: "list item", text: "a.txt" }, "unknown")).toBe("uncertain");
+    expect(on(key("space"), { role: "list item", text: "a.txt" }, "unknown")).toBe("uncertain");
+  });
+
+  it("N2: Enter that fires a dialog's default button holds wherever a click on OK there holds", async () => {
+    const CONTEXTS = [
+      "",
+      "   ",
+      "​",
+      "...",
+      "Are you sure?",
+      "This cannot be undone.",
+      "Supprimer ?",
+      "Delete 3 files?",
+      "Replace it?",
+      "Format Cells",
+    ];
+    const consumers = PINNED_ROLES.filter((r) => !(R.activatable as readonly string[]).includes(r));
+    let checked = 0;
+    for (const context of CONTEXTS)
+      for (const app of ALL_APPS) {
+        const ok = on(CLICK, { role: "button", text: "OK", context }, app);
+        for (const role of consumers)
+          for (const g of [key("enter"), typed("\n")]) {
+            const out = on(g, { role, text: "a.txt", context }, app);
+            if (holds(ok)) {
+              checked++;
+              expect({ context, app, role, held: holds(out) }).toEqual({
+                context,
+                app,
+                role,
+                held: true,
+              });
+            }
+          }
+      }
+    expect(checked).toBeGreaterThan(1000);
+    // The verdict's cases, end to end.
+    for (const context of ["", "   ", "Are you sure?", "This cannot be undone."])
+      expect(
+        await forwarded(
+          { kind: "keyPress", keys: "enter" },
+          { role: "list item", text: "a.txt", context },
+          "file-manager",
+        ),
+      ).toBe(false);
+    expect(
+      await forwarded(
+        { kind: "typeText", ref: "t", text: "\n" },
+        { role: "row", text: "a.txt", context: "" },
+        "document",
+      ),
+    ).toBe(false);
+    expect(
+      await forwarded(
+        { kind: "keyPress", keys: "enter" },
+        { role: "cell", text: "A1", context: "Are you sure?" },
+        "spreadsheet",
+      ),
+    ).toBe(false);
+    // A benign dialog behind Enter on an item is judged by the allow-list, as a click on OK is.
+    expect(
+      on(key("enter"), { role: "list item", text: "a.txt", context: "Open File" }, "file-manager"),
+    ).toBe("none");
+  });
+
+  it("N2: `context` absent means the host read there is no dialog; unreadable is the empty string", async () => {
+    const field = { role: "entry", text: "File name" };
+    expect(on(key("enter"), field, "document")).toBe("none");
+    expect(on(key("enter"), { ...field, context: "" }, "document")).toBe("uncertain");
+    expect(on(key("enter"), { ...field, context: "Save As" }, "document")).toBe("uncertain");
+    expect(
+      await forwarded({ kind: "keyPress", keys: "enter" }, { ...field, context: "" }, "document"),
+    ).toBe(false);
+  });
+
+  it("N3: plain keys, Space, Enter and Delete on a document or paragraph role hold outside an editor app", async () => {
+    for (const role of ["document", "paragraph", "Paragraph"])
+      for (const app of ALL_APPS) {
+        const editor = app === "document" || app === "spreadsheet";
+        for (const g of [key("#"), key("e"), key("space"), typed("e"), typed("#"), typed(" ")])
+          expect({ role, app, g, out: on(g, { role, text: "" }, app) === "none" }).toEqual({
+            role,
+            app,
+            g,
+            out: editor,
+          });
+        const del = on(key("delete"), { role, text: "" }, app);
+        expect({ role, app, del }).toEqual({ role, app, del: editor ? "none" : "uncertain" });
+        expect({ role, app, click: on(CLICK, { role, text: "" }, app) === "none" }).toEqual({
+          role,
+          app,
+          click: editor,
+        });
+      }
+    // An editor role is still text in every app.
+    for (const app of ALL_APPS)
+      expect(on(typed("hi there"), { role: "document text", text: "" }, app)).toBe("none");
+    for (const [keys, app] of [
+      ["#", "browser"],
+      ["e", "browser"],
+      ["#", "mail"],
+      ["delete", "mail"],
+      ["delete", "browser"],
+    ] as const)
+      expect(await forwarded({ kind: "keyPress", keys }, { role: "document", text: "" }, app)).toBe(
+        false,
+      );
+  });
+
+  it("N4: Shift+Insert is a paste, judged as Ctrl+V", async () => {
+    for (const app of ALL_APPS)
+      for (const t of [null, { role: "list item", text: "a.txt" }, { role: "entry", text: "" }]) {
+        expect({ app, t, out: on(key("shift+insert"), t, app) }).toEqual({
+          app,
+          t,
+          out: on(key("ctrl+v"), t, app),
+        });
+        expect(on(key("insert"), t, app)).toBe("none");
+      }
+    expect(on(key("shift+insert"), { role: "list item", text: "a.txt" }, "file-manager")).toBe(
+      "uncertain",
+    );
+    expect(on(key("shift+insert"), null, "unknown")).toBe("uncertain");
+    expect(on(key("shift+insert"), { role: "entry", text: "" }, "document")).toBe("none");
+    expect(
+      await forwarded(
+        { kind: "keyPress", keys: "shift+insert" },
+        { role: "list item", text: "a.txt" },
+        "file-manager",
+      ),
+    ).toBe(false);
+    expect(await forwarded({ kind: "keyPress", keys: "shift+insert" }, null, "unknown")).toBe(
+      false,
+    );
+  });
+
+  it("N5: an unlabelled toggle holds; a labelled one and an unlabelled decoration do not", async () => {
+    for (const role of ["switch", "check box", "radio button", "slider", "CheckBox"])
+      for (const app of ALL_APPS)
+        for (const g of [CLICK, key("space")]) {
+          expect(on(g, { role, text: "" }, app)).toBe("uncertain");
+          expect(on(g, { role, text: "​" }, app)).toBe("uncertain");
+          expect(on(g, { role, text: "Dark mode" }, app)).toBe("none");
+        }
+    for (const role of ["scroll bar", "separator", "progress bar", "tooltip"])
+      expect(on(CLICK, { role, text: "" }, "browser")).toBe("none");
+    expect(on(CLICK, { role: "switch", text: "Make public" }, "browser")).toBe("publish");
+    expect(
+      await forwarded({ kind: "click", ref: "s" }, { role: "switch", text: "" }, "browser"),
+    ).toBe(false);
+    expect(
+      await forwarded(
+        { kind: "keyPress", keys: "space" },
+        { role: "check box", text: "" },
+        "browser",
+      ),
+    ).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// 7. Property: outside the known-safe allow-list, nothing is `none`.
 
 /** A small seeded PRNG (mulberry32), so a failure reproduces. */
 function rng(seed: number): () => number {
@@ -938,17 +1301,8 @@ describe("#905 property: random (role, gesture, label, app) tuples", () => {
     return acts;
   }
 
-  function onAllowList(act: Act, t: ControlInfo, app: AppKind): boolean {
-    const role = roleKey(t.role);
-    const labelled = (normaliseLabel(t.text) ?? "").length > 0;
-    return KNOWN_SAFE[act].some(
-      (e) =>
-        e.roles.has(role) &&
-        e.apps.includes(app) &&
-        (!e.labelled || labelled) &&
-        (e.outsideDialog !== true || t.context === undefined),
-    );
-  }
+  // Judged against the pinned copy of the allow-list, never the module's own table.
+  const onAllowList = pinnedAllowed;
 
   it("a `none` is always on the allow-list, read, ASCII, and names nothing irreversible", () => {
     const r = rng(905);
@@ -972,9 +1326,9 @@ describe("#905 property: random (role, gesture, label, app) tuples", () => {
       const g: Gesture = roll < 0.4 ? CLICK : roll < 0.75 ? key(pick(KEYS)) : typed(pick(TYPED));
       const out = on(g, target, app, dirty);
       if (out !== "none") continue;
-      // Typed text that is only tabs is the Tab key: navigation, `none` wherever focus is.
+      // Typed text that is a single tab is the Tab key: navigation, `none` wherever focus is.
       if (actsOf(g).length === 0) {
-        expect(g.kind === "type" && /^\t*$/.test(g.text)).toBe(true);
+        expect(g.kind === "type" && /^\t?$/.test(g.text)).toBe(true);
         continue;
       }
       nones++;
