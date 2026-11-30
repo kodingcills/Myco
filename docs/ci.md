@@ -290,7 +290,9 @@ shows red under `macOS post-merge` in the Actions tab (GitHub also notifies on a
 scheduled run), and the jobs keep their check names on each `main` commit. A red
 non-required job on `main` does not block the R1 pilot launch gate,
 `scripts/ci-required-green.sh` (see `docs/benchmark/pilot-runbook.md`), which reads only
-`ci.yml`'s push run.
+`ci.yml`'s push run. GitHub switches off a public repository's scheduled workflows after
+60 days without repository activity; if that happens, the Actions tab shows the workflow as
+disabled and it must be re-enabled there for the nightly run to resume.
 
 **Pins.** `test/ci-hygiene/test_ci_plan.py` (`MacosPostMerge`, run by
 `ci hygiene (workflows)`): the post-merge workflow's triggers are exactly a `main` push and
@@ -305,7 +307,8 @@ resolved through `runs-on` literals, label lists and every `matrix` key and `inc
 entry, and a `runs-on` that cannot be resolved to literal labels fails the test.
 The post-merge workflow holds no required check; and each required check's
 workflow triggers and job `if` are pinned verbatim, so no required check gains a trigger
-condition.
+condition. The required `myco-agent tests (ubuntu-latest)` job keeps its name and a
+static `ubuntu-latest` runner.
 
 ## Security posture
 

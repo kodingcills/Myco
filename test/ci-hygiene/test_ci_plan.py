@@ -2184,6 +2184,14 @@ class MacosPostMerge(unittest.TestCase):
     def test_the_agent_macos_job_runs_the_required_agent_job_commands(self):
         agent = self.ci["jobs"]["agent"]
         mac = self.doc["jobs"]["agent-macos"]
+        # Kept from main's #678 test (round-2 D3): the required ubuntu job keeps its name and
+        # a static ubuntu-latest runner, so a required "(ubuntu-latest)" check cannot run on
+        # another OS, version or matrix with every test green.
+        self.assertEqual(agent["name"], "myco-agent tests (ubuntu-latest)")
+        self.assertEqual(agent["runs-on"], "ubuntu-latest")
+        self.assertEqual(mac["name"], "myco-agent tests (macos-latest)")
+        self.assertNotIn(mac["name"], REQUIRED)
+        self.assertEqual(mac["runs-on"], "macos-latest")
         runs = lambda job: [s["run"] for s in job["steps"] if s.get("name") in ("Install", "Test")]  # noqa: E731
         self.assertEqual(runs(mac), runs(agent))
         self.assertEqual(runs(mac), ["pip install -e . pytest", "pytest -v"])
