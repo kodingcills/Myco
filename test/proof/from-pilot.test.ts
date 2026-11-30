@@ -867,6 +867,27 @@ describe("what a row must bind comes from the header, never from the row (round-
     expect(messageOf(() => pilotProofInput(dir, key()))).toBe(NO_DECISION);
   });
 
+  it("each clause of 'a registrable task binds a gate decision' refuses on its own", () => {
+    // The end alone says harness fault; the row and its bound result are untouched.
+    const dir = copyRun(plain.dir);
+    editEnd(dir, key(), (end) => ({
+      ...end,
+      outcome: "harness-fault",
+      harnessClass: "transport-error",
+    }));
+    expect(
+      messageOf(() => pilotProofInput(dir, key())),
+      "outcome",
+    ).toBe(NO_DECISION);
+    // The row says not called, but still binds the result (the result file kept).
+    const dir2 = copyRun(plain.dir);
+    editArmRow(dir2, key(), (row) => ({ ...row, gate: { called: false, verdict: "verified" } }));
+    expect(
+      messageOf(() => pilotProofInput(dir2, key())),
+      "called",
+    ).toBe(NO_DECISION);
+  });
+
   it("a registry swapped on disk and rebound on the row is refused by the header's digest", () => {
     const dir = copyRun(plain.dir);
     appendFileSync(fileOf(dir, PILOT_GATE_TASKS_FILE), " ");
@@ -911,6 +932,7 @@ describe("what a row must bind comes from the header, never from the row (round-
   it("an unregistrable task's row that disagrees with the header is refused", () => {
     for (const [name, gate] of [
       ["called", { called: true, verdict: "refuted" }],
+      ["called, still unregistrable", { called: true, verdict: null, unregistrable: true }],
       ["unregistrable dropped", { called: false, verdict: null }],
       ["null gate", null],
     ] as const) {
