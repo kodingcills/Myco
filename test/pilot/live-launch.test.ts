@@ -3837,6 +3837,8 @@ describe("#945 the Windows plumbing launch runs on ONE pinned public task, never
       [`microsoft/WindowsAgentArena@${sha}:inf-${WAA_TASK}`, /not an upstream/],
       // The repository is matched verbatim, case included.
       [`microsoft/windowsagentarena@${sha}:${WAA_TASK}`, /not a Windows-path public benchmark/],
+      // The owner is matched too: a fork never stands in for the public task.
+      [`someone/WindowsAgentArena@${sha}:${WAA_TASK}`, /not a Windows-path public benchmark/],
       [`microsoft/WindowsAgentArena:${WAA_TASK}`, /a public task pin is/],
       [`microsoft/WindowsAgentArena@${sha}:${WAA_TASK}:extra`, /a public task pin is/],
       [` ${WAA_PIN}`, /a public task pin is/],
