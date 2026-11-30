@@ -31,7 +31,7 @@ import {
   capabilityArmPlan,
   GATE_CLASS,
 } from "../../src/state/arms.ts";
-import { ALL_RULES, fixture, POLICED_ARM_TOOLS, writeConfig } from "./helpers.ts";
+import { ALL_RULES, fixture, POLICED_ARM_TOOLS, TRIAL, writeConfig } from "./helpers.ts";
 
 const RT_TOOLS = Object.keys(MYCO_RT_MCP_TOOLS).map((t) => `mcp__myco-rt__${t}`);
 const RT_ACTING = RT_TOOLS.filter((t) => !(POLICED_RT_READ_TOOLS as readonly string[]).includes(t));
@@ -41,6 +41,7 @@ function start(grantedTools: unknown, configPath?: string) {
   return startPolicy({
     configPath: configPath ?? writeConfig(f, ALL_RULES),
     scope: { originalDocument: f.original, documentDir: f.docDir },
+    trial: TRIAL,
     screenSensor: () => false,
     grantedTools: grantedTools as readonly string[],
   });
