@@ -709,10 +709,10 @@ function depthOf(value: unknown, limit: number): number {
  * Validates an exported container directory (TIF-265; #559 round 1, D1-D6). Returns problems,
  * each `CODE location` with a fixed code (`CONTAINER_PROBLEM_CODES`) and a location that is a
  * fixed file name, a record index or a JSON path: never a value, and a foreign entry name only as
- * `#<n>`, numbered among the foreign names only, never a digest of it (#585). Empty means valid. NEVER throws and
- * never blocks: every read is guarded, a file is read only through a non-blocking open of the
- * file its lstat saw (`readContainerFile`, ./nonblocking-read.ts, #587), nesting is bounded before any recursive check,
- * and anything unexpected is `VALIDATOR_ERROR`.
+ * `#<n>`, numbered among the foreign names only, never a digest of it (#585). Empty means valid.
+ * NEVER throws and never blocks: every read is guarded, a file is read only through a
+ * non-blocking open of the file its lstat saw (`readContainerFile`, ./nonblocking-read.ts, #587),
+ * nesting is bounded before any recursive check, and anything unexpected is `VALIDATOR_ERROR`.
  *
  * Refuses: a root that is missing, not a directory or a link; any entry outside the layout,
  * `blobs/` by name (digest-only); a link, a non-regular file, a hard link (`nlink > 1`) or a file
