@@ -108,9 +108,10 @@ export function headerTrialOf(
   const prefix = header.trialKeyPrefix;
   if (typeof prefix !== "string" || !TRIAL_KEY_PREFIX.test(prefix)) return undefined;
   const m = /^(.+)-a([1-9][0-9]{0,8})$/.exec(trialKey);
-  if (m === null || !(m[1] as string).startsWith(`${prefix}-`)) return undefined;
+  if (m === null) return undefined;
   const taskId = (m[1] as string).slice(prefix.length + 1);
   const attempt = Number(m[2]);
+  // The round trip refuses another prefix, a missing separator and a leading-zero attempt.
   if (taskId === "" || trialKeyFor(prefix, taskId, attempt) !== trialKey) return undefined;
   return { taskId, attempt };
 }
