@@ -108,11 +108,27 @@ write bundles and reports to a directory of their own.
 
 **Raced writes (#834).** A write raced by another process ends in a refusal (`PROOF_OUT`, or
 `PROOF_PILOT_OUT` for `export-pilot`), never a raw error: a symlink that is removed or replaced
-while the path is resolved makes the path unresolvable (refused; an input whose real directory
-was not found counts as containing every path for the rest of the command, even once the link
-is back, so it never narrows to the path as named), and a failed exclusive create
-or rename of the temporary file (a path component gone or changed type, an entry already at the
-temporary name) is refused with a message that names the error code only, never a path.
+between the lookup that finds it and the read of its target makes the path unresolvable
+(refused; an input whose real path was not found then counts as containing every path), and a
+failed exclusive create or rename of the temporary file (a path component gone or changed type,
+an entry already at the temporary name) is refused with a message that names the error code
+only, never a path.
+
+**Raced inputs (#851).** An input directory named by a path is checked as that path resolves at
+the moment of the check, so a link to an input that is absent, or points elsewhere, at that
+moment does not name the directory actually read. `export` and `export-pilot` therefore pin
+their reads: each input file is read from one file descriptor, then its path is resolved again
+and the file found there must be the file read (same device and inode), or the command is
+refused (`PROOF_OUT`, `PROOF_PILOT_OUT`). The real directory of every file read is then an input
+directory fixed for the rest of the command, never resolved again, and the file must still be at
+that real path at every check, so an input directory moved away during the command is refused.
+`export-pilot` also resolves the run directory once (it must exist, or the command is refused),
+reads every run file through that real path, and fixes the run's real directory and its anchor's
+directory. So no link to an input, changed before, during or after the read, lets `--out` land
+in a directory `export` or `export-pilot` read from. What still holds only as a limit: the
+window after the last check (Limit, above); a file with several hard links counts only under the
+name its path resolves to; and `report` does not pin its reads, so its inputs are covered by
+their paths at the moments those are checked.
 
 **Runbook: leftover temporary files (#834).** The temporary file is named `.<name>.<pid>.tmp`,
 beside `--out`'s resolved target. A refused write can leave it where neither of its paths reaches

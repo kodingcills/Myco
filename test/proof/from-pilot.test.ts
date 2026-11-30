@@ -12,6 +12,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -42,6 +43,7 @@ import {
 } from "../../src/proof/from-pilot.ts";
 import { sha256Hex } from "../../src/proof/ledger.ts";
 import { config, PUBLISHED, ROOT, SOURCES, tmp } from "../pilot/helpers.ts";
+import { type FlipMode, startFlipper } from "./flipper.ts";
 
 /** A small simulated run: the first `n` trials of the reviewed config. */
 async function simulatedRun(opts: { n: number; sink: boolean; faultAt?: number }) {
@@ -779,4 +781,132 @@ describe("symlinks above the evidence files are refused (round-1 N3)", () => {
     symlinkSync(join(tmp(), "gone"), join(dir, SIMULATED_FILE));
     expect(pilotProofInput(dir, plain.keys[0] as string).input.simulated).toBe(true);
   });
+});
+
+/**
+ * #851 round 2 B3: a run named through a link that changes while export-pilot runs. The path
+ * roots (`assertPilotOutside`) cover the run only as its path names it when they are resolved;
+ * the run actually read is covered by `pilotProofInput`'s pinned roots, which `writePilotBundle`
+ * is given. Layout: `parent/run` (with #518's ledger) and its anchor in `parent/attempt-anchors`,
+ * named through `links/lnk`, with a copy of the anchor where the reader looks for it
+ * (`links/attempt-anchors/lnk.jsonl`); `--out` is in the REAL run's anchor directory, which the
+ * path as named does not name. `else` is another run (no ledger, run id `else-run`).
+ */
+describe("export-pilot: a raced link to the run never gets a write into the run it read (#851 round 2 B3)", () => {
+  const cliRun = (argv: string[]) => {
+    const out: string[] = [];
+    const io: CliIo = { out: (t) => out.push(t), err: () => {} };
+    return { code: main(argv, io), out: out.join("") };
+  };
+  const key = () => withLedger.keys[0] as string;
+
+  function raceLayout() {
+    const dir = copyRun(withLedger.dir);
+    const anchorDir = dirname(anchorPathFor(dir));
+    const links = tmp("myco-proof-pilot-links-");
+    const lnk = join(links, "lnk");
+    symlinkSync(dir, lnk);
+    mkdirSync(dirname(anchorPathFor(lnk)), { recursive: true });
+    cpSync(anchorPathFor(dir), anchorPathFor(lnk));
+    // Another run holding the same trial key, its progress ledger under another run id.
+    const other = copyRun(plain.dir);
+    expect(plain.keys).toContain(key());
+    const progress = join(other, PROGRESS_FILE);
+    writeFileSync(
+      progress,
+      readFileSync(progress, "utf8").replaceAll(`"runId":"${key()}"`, '"runId":"else-run"'),
+    );
+    return { dir, anchorDir, lnk, other, out: join(anchorDir, "bundle.json") };
+  }
+
+  it("undisturbed: --out in the real run's anchor directory is refused via the link, and allowed for the other run", () => {
+    const l = raceLayout();
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+    expect(JSON.parse(r.out)).toMatchObject({ ok: false, code: "PROOF_PILOT_OUT" });
+    const ok = cliRun(["export-pilot", l.other, "--trial", key(), "--out", l.out]);
+    expect(ok.code, ok.out).toBe(0);
+    expect(JSON.parse(readFileSync(l.out, "utf8")).run.runId).toBe("else-run");
+  });
+
+  it("pilotProofInput pins the run it read: its real directory and anchor directory are fixed roots", () => {
+    const l = raceLayout();
+    const pilot = pilotProofInput(l.lnk, key());
+    const dirs = pilot.roots.map((r) => r.dir);
+    expect(dirs).toContain(realpathSync.native(l.dir));
+    expect(dirs).toContain(realpathSync.native(l.anchorDir));
+    // The run directory itself is pinned by its device and inode.
+    const runRoot = pilot.roots.find((r) => r.dir === realpathSync.native(l.dir));
+    expect(runRoot?.pin?.ino).toBe(statSync(l.dir).ino);
+  });
+
+  it("D3: link absent for both path checks, present for the read: the write is refused by the pinned roots, and nothing lands", () => {
+    const l = raceLayout();
+    const anchorBefore = readdirSync(l.anchorDir).sort();
+    rmSync(l.lnk);
+    // The path roots alone pass: the link names nothing, so they do not name the real run.
+    expect(codeOf(() => assertPilotOutside(l.lnk, l.out))).toBe("no refusal");
+    symlinkSync(l.dir, l.lnk);
+    const pilot = pilotProofInput(l.lnk, key());
+    rmSync(l.lnk);
+    // Without the pinned roots the write would land inside the real run's anchor directory.
+    expect(codeOf(() => writePilotBundle(l.lnk, l.out, "{}", pilot.roots))).toBe("PROOF_PILOT_OUT");
+    expect(readdirSync(l.anchorDir).sort()).toEqual(anchorBefore);
+  });
+
+  it("a run whose link is gone when it is pinned is refused as PROOF_PILOT_OUT, before any file is read", () => {
+    const l = raceLayout();
+    rmSync(l.lnk);
+    expect(codeOf(() => pilotProofInput(l.lnk, key()))).toBe("PROOF_PILOT_OUT");
+    expect(messageOf(() => pilotProofInput(l.lnk, key()))).toBe(
+      "PROOF_PILOT_OUT: the run directory cannot be confirmed",
+    );
+  });
+
+  // Each mode flat out and with each state held up to 2 ms (long enough for a whole read).
+  const modes: [FlipMode, number, string][] = [
+    ["absent", 0, "the link alternates with no entry"],
+    ["absent", 2, "the link alternates with no entry, each held up to 2 ms"],
+    ["elsewhere", 0, "the link alternates with a link to another run"],
+    ["elsewhere", 2, "the link alternates with a link to another run, each held up to 2 ms"],
+  ];
+  for (const [mode, dwellMs, what] of modes) {
+    it(`real concurrent flipper, ${what}: every write into the real run's anchor directory read only the other run`, async () => {
+      const l = raceLayout();
+      const anchorBefore = readdirSync(l.anchorDir).sort();
+      const stop = join(l.anchorDir, "..", "stop");
+      const flipper = await startFlipper(l.lnk, mode, l.dir, l.other, stop, dwellMs);
+      const tally = new Map<string, number>();
+      const landed: string[] = [];
+      try {
+        // At least 400 runs, and on until 20 reached the coded refusal (under load the flipper
+        // can sit in one state for a long time), within a time cap.
+        const deadline = Date.now() + 30_000;
+        const live = () => tally.get("PROOF_PILOT_OUT") ?? 0;
+        for (let i = 0; i < 400 || (live() < 20 && Date.now() < deadline); i++) {
+          const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+          let k = `exit ${r.code}`;
+          if (r.out !== "") {
+            const parsed = JSON.parse(r.out) as { ok: boolean; code?: string };
+            k = parsed.ok ? "written" : String(parsed.code);
+          }
+          tally.set(k, (tally.get(k) ?? 0) + 1);
+          if (existsSync(l.out)) {
+            landed.push(JSON.parse(readFileSync(l.out, "utf8")).run.runId as string);
+            rmSync(l.out);
+          }
+        }
+      } finally {
+        await flipper.stop().then((flips) => tally.set("flips", flips));
+      }
+      const summary = JSON.stringify([...tally, ["landed", landed.length]]);
+      expect(tally.get("flips") ?? 0, summary).toBeGreaterThan(0);
+      expect(tally.get("PROOF_PILOT_OUT") ?? 0, summary).toBeGreaterThan(0);
+      expect(
+        landed.filter((id) => id !== "else-run"),
+        summary,
+      ).toEqual([]);
+      // No temporary file is left in the anchor directory.
+      expect(readdirSync(l.anchorDir).sort(), summary).toEqual(anchorBefore);
+    }, 120_000);
+  }
 });

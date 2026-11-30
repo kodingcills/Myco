@@ -40,18 +40,33 @@
  *    output path while the command reads its inputs, or while the temporary file is created and
  *    written, is refused before the rename;
  *  - a raced write ends in a refusal, never a raw error (#834): a symlink that vanishes or stops
- *    being a symlink while `realOf` reads it makes the path unresolvable (fail closed: an `--out`
- *    is refused, and an input whose real directory was not found contributes `UNRESOLVABLE_ROOT`,
- *    never the path itself, so a link that is back by the next lookup cannot narrow it), each
- *    "exists, then what is it" check is one `lstat`, and a failed exclusive create or rename
- *    (a component gone or changed type: `ENOENT`, `ENOTDIR`, `EINVAL`; an entry already at the
- *    temporary name: `EEXIST`) is refused with `code`, its message naming the errno only.
+ *    being a symlink between `realOf`'s `lstat` of it and its `readlink` makes the path
+ *    unresolvable (fail closed: an `--out` is refused, and an input whose real path was not found
+ *    contributes `UNRESOLVABLE_ROOT` instead of a directory), each "exists, then what is it"
+ *    check is one `lstat`, and a failed exclusive create or rename (a component gone or changed
+ *    type: `ENOENT`, `ENOTDIR`, `EINVAL`; an entry already at the temporary name: `EEXIST`) is
+ *    refused with `code`, its message naming the errno only;
+ *  - a root named by a path is only as good as the moment it is resolved: `isInside` resolves it
+ *    again at each check, and a link that is absent, or points elsewhere, at that moment narrows
+ *    it to what the path names then. So a path root alone does not cover the directory a file
+ *    was READ from. That is what pinned reads are for (#851 round 2 B3);
+ *  - pinned reads (`readPinned`): `export` and `export-pilot` read every input file through one
+ *    file descriptor, then resolve the path's real path and require the entry there to be the
+ *    file that was read (same device and inode); otherwise the command is refused with `code`.
+ *    The directory of that real path becomes a `FixedRoot`: compared as given, never resolved
+ *    again, so no link changed before, during or after the read can narrow it, and the file must
+ *    still be at that real path at every check (`assertRootsStable`), so an input directory moved
+ *    away during the command is refused, not missed. The directory of every file actually read
+ *    is therefore an input directory, whatever the paths named while it was read.
  *
  * LIMIT (narrowed, not closed): Node has no `openat` or `renameat`, so every call here names a
  * path that the kernel walks again, and a check cannot be bound to the rename. A path component
  * changed by another process in the remaining window, after the last re-check and before the
  * rename's own lookup, is not detected. The window is now a few path lookups wide, not the whole
- * command. Also, a refused write can remove its temporary file only by path: the path it was
+ * command. A pinned file is identified by device and inode only, so of a file with several hard
+ * links only the name its path resolves to counts. `report` and `watch clip` do not pin their
+ * reads: their inputs are covered by path roots, at the moments those are resolved. Also, a
+ * refused write can remove its temporary file only by path: the path it was
  * created through, or its confirmed real directory. A temporary file that neither path reaches
  * any more (its directory moved away after the file was created, or the path changed and changed
  * back between the create and the lookup of its real directory) is left where it is, which can be
@@ -65,6 +80,7 @@ import {
   fstatSync,
   lstatSync,
   openSync,
+  readFileSync,
   readlinkSync,
   realpathSync,
   renameSync,
@@ -171,15 +187,48 @@ export function realOf(p: string): string | undefined {
  */
 export const UNRESOLVABLE_ROOT = "\0unresolvable";
 
+/** The file a `FixedRoot` was pinned by: its real path, device and inode when it was read. */
+export interface PinnedFile {
+  readonly real: string;
+  readonly dev: number;
+  readonly ino: number;
+}
+
+/**
+ * An input directory fixed when an input file was read (`readPinned`, #851 round 2 B3). `dir` is
+ * a real path, compared as given and never resolved again, so a link changed afterwards cannot
+ * narrow it (it is also compared as the kernel resolves it now). `pin`, when set, is the file
+ * read there: it must still be at its real path at every check (`assertRootsStable`).
+ */
+export interface FixedRoot {
+  readonly dir: string;
+  readonly pin?: PinnedFile;
+}
+
+/** An input directory: a path, resolved again at each check, or a root fixed by a read. */
+export type InputRoot = string | FixedRoot;
+
+/** `path.resolve(p)`, or `undefined` when the working directory cannot be read (#851 N2). */
+function resolveOrUndefined(p: string): string | undefined {
+  try {
+    return resolve(p);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The forms one input directory can take: as the kernel resolves it, and as a reader that first
  * normalises it textually (`path.resolve`, `path.join`) would reach it. Both are roots, so an
- * `--out` is refused if either reader would read there. `undefined` (unresolvable) is kept, and
- * `isInside` treats it as containing everything: fail closed.
+ * `--out` is refused if either reader would read there. A `FixedRoot` is its `dir` as given plus
+ * that `dir` as the kernel resolves it now. `undefined` (unresolvable) is kept, and `isInside`
+ * treats it as containing everything: fail closed.
  */
-function rootForms(root: string): (string | undefined)[] {
+function rootForms(root: InputRoot): (string | undefined)[] {
+  if (typeof root !== "string") return [root.dir, realOf(root.dir)];
   if (root === UNRESOLVABLE_ROOT) return [undefined];
-  return [realOf(root), realOf(resolve(root))];
+  const textual = resolveOrUndefined(root);
+  return [realOf(root), textual === undefined ? undefined : realOf(textual)];
 }
 
 /** Whether the resolved `target` is `root` or below it. An unresolvable root contains all. */
@@ -193,7 +242,7 @@ function within(target: string, root: string | undefined): boolean {
  * Whether `target` is `root` or below it, `target` resolved by the kernel and `root` in both of
  * its forms (`rootForms`). An unresolvable `target` counts as inside: fail closed.
  */
-export function isInside(target: string, root: string): boolean {
+export function isInside(target: string, root: InputRoot): boolean {
   const t = realOf(target);
   if (t === undefined) return true;
   return rootForms(root).some((r) => within(t, r));
@@ -238,8 +287,10 @@ export function resolveOut(out: string, code = "PROOF_OUT"): string {
  * `--out` at, or beside, the file a symlinked input points to is refused (#737 item 3, round 2 B1).
  * Both are resolved the way the kernel resolves them (round 3, B2); `isInside` adds the textual
  * form. A hard link has no "real" path to find; `replaceFile`'s rename never writes through one.
- * A path whose real path cannot be resolved (even for a moment: a link that vanishes while it is
- * read) contributes `UNRESOLVABLE_ROOT`, which contains everything.
+ * A path whose real path cannot be resolved (a link that vanishes between its `lstat` and its
+ * `readlink`, say) contributes `UNRESOLVABLE_ROOT`, which contains everything. These are path
+ * roots, good for the moment they are resolved; the directory a file was read from is fixed by
+ * `readPinned` instead.
  */
 export function fileRoots(path: string): string[] {
   const split = splitLast(path);
@@ -258,6 +309,44 @@ function lstatOf(path: string): ReturnType<typeof lstatSync> | undefined {
     return lstatSync(path);
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Read an input file and fix the directory it was read from (#851 round 2 B3). The bytes come
+ * from one file descriptor; then `path`'s real path is resolved (`realOf`) and the entry there
+ * must be that same file (device and inode), or the command is refused with `code`: a link
+ * changed between the open and the lookup is caught by identity, not by timing. The returned
+ * root is that real path's directory, pinned by the file. A failed open is not a refusal: its
+ * error is the one a plain read would raise.
+ */
+export function readPinned(path: string, code: string): { bytes: Buffer; root: FixedRoot } {
+  const fd = openSync(path, "r");
+  let st: ReturnType<typeof fstatSync>;
+  let bytes: Buffer;
+  try {
+    st = fstatSync(fd);
+    bytes = readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  const real = realOf(path);
+  const now = real === undefined ? undefined : lstatOf(real);
+  if (real === undefined || now === undefined || now.dev !== st.dev || now.ino !== st.ino)
+    return fail(code, "an input file's real directory cannot be confirmed");
+  return { bytes, root: { dir: dirname(real), pin: { real, dev: st.dev, ino: st.ino } } };
+}
+
+/**
+ * Refuse (`code`) when the file a `FixedRoot` was pinned by is no longer at its real path (gone,
+ * or another file there): the input directory moved, so its fixed `dir` no longer names it.
+ */
+function assertRootsStable(roots: readonly InputRoot[], code: string): void {
+  for (const root of roots) {
+    if (typeof root === "string" || root.pin === undefined) continue;
+    const now = lstatOf(root.pin.real);
+    if (now === undefined || now.dev !== root.pin.dev || now.ino !== root.pin.ino)
+      fail(code, "an input file moved during the write");
   }
 }
 
@@ -284,21 +373,24 @@ function step<T>(code: string, what: string, f: () => T): T {
 /**
  * Refuse an `--out` that cannot be resolved to one target (`resolveOut`), whose target is a
  * symlink, or whose target lies inside any of `roots` (the command's input directories, each in
- * both of its forms).
+ * both of its forms), or when a pinned input has moved (`assertRootsStable`).
  */
-export function assertOutOutside(out: string, roots: readonly string[]): void {
+export function assertOutOutside(out: string, roots: readonly InputRoot[]): void {
   const target = resolveOut(out);
   refuseSymlinkOut(target, "PROOF_OUT");
+  assertRootsStable(roots, "PROOF_OUT");
   for (const root of roots)
     if (isInside(target, root)) fail("PROOF_OUT", "the output path is inside an input directory");
 }
 
 /**
  * Refuse (`code`) a resolved output target that is a symlink or lies inside any of `roots`, each
- * root in both of its forms (`isInside`, which resolves every root again when it is called).
+ * root in both of its forms (`isInside`, which resolves every path root again when it is called),
+ * or when a pinned input has moved (`assertRootsStable`).
  */
-function assertTargetOutside(target: string, roots: readonly string[], code: string): void {
+function assertTargetOutside(target: string, roots: readonly InputRoot[], code: string): void {
   refuseSymlinkOut(target, code);
+  assertRootsStable(roots, code);
   for (const root of roots)
     if (isInside(target, root)) fail(code, "the output path is inside an input directory");
 }
@@ -335,8 +427,9 @@ function unlinkIfCreated(path: string, created: { dev: number; ino: number }): v
 
 /**
  * Write `text` to `out` through a temporary file in the real directory of `out`'s resolved target
- * and a rename onto that target (see the header). `roots` are the command's input directories:
- * the target is checked against them before the temporary file is created. The temporary file's
+ * and a rename onto that target (see the header). `roots` are the command's input directories
+ * (paths, and `FixedRoot`s from pinned reads): the target is checked against them before the
+ * temporary file is created. The temporary file's
  * real directory (the realpath of its parent) is taken right after the file is created, and is
  * kept only when the file found there by name is the file just created (same device and inode).
  * Then, IMMEDIATELY before the rename (#793): `out` is resolved again and must give the same
@@ -350,7 +443,7 @@ function unlinkIfCreated(path: string, created: { dev: number; ino: number }): v
 export function replaceFile(
   out: string,
   text: string,
-  roots: readonly string[],
+  roots: readonly InputRoot[],
   code = "PROOF_OUT",
 ): void {
   const target = resolveOut(out, code);
@@ -396,7 +489,7 @@ export function replaceFile(
 }
 
 /** `assertOutOutside`, then `replaceFile`: the one write path of `export` and `report`. */
-export function writeOutside(out: string, roots: readonly string[], text: string): void {
+export function writeOutside(out: string, roots: readonly InputRoot[], text: string): void {
   assertOutOutside(out, roots);
   replaceFile(out, text, roots);
 }
