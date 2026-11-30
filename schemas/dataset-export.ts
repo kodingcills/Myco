@@ -2,7 +2,8 @@ import type { JsonSchema } from "./validate.ts";
 
 /**
  * Exported dataset (track U, docs/product/linux-scale.md §6): a CONTAINER over canonical
- * `myco.episode/1` records (#538 §3, #542). An export is one directory:
+ * `myco.episode/1` and `myco.episode/2` records (#538 §3, #542; v2: #600, #919). An export is one
+ * directory:
  *
  *  - `episodes/<episodeId>.json`  each exported episode in its CLOSED form (src/dataset/closed.ts,
  *                                 TIF-265): canonical JSON with no free text (typed text,
@@ -31,6 +32,15 @@ import type { JsonSchema } from "./validate.ts";
  * only labelled `negative`. A dataset is never evidence for a scorecard row
  * (`evidence: false`). The exporter is `src/dataset/export.ts`.
  */
+
+/**
+ * The episode versions a record may reference (#919): `myco.episode/1`, and `myco.episode/2`
+ * (track O's policy log, #600). A record names its episode's own version; the manifest names the
+ * newest version it holds (v1 unless any episode is v2, so a v1-only export keeps its bytes and a
+ * v1-only reader refuses a v2 export by its manifest). Mirrors `EPISODE_SCHEMAS` in
+ * src/dataset/episode.ts (test/dataset/episode-mirror.test.ts pins the two equal).
+ */
+export const DATASET_EPISODE_SCHEMAS = ["myco.episode/1", "myco.episode/2"] as const;
 
 const sha256: JsonSchema = { type: "string", pattern: "^[0-9a-f]{64}$" };
 const safeId: JsonSchema = {
@@ -82,7 +92,8 @@ export const datasetRecordSchema: JsonSchema = {
       additionalProperties: false,
       required: ["schema", "id", "sha256", "file"],
       properties: {
-        schema: { const: "myco.episode/1" },
+        /** The episode's own version. */
+        schema: { type: "string", enum: [...DATASET_EPISODE_SCHEMAS] },
         /** The episode's content address (`episodeId`). */
         id: sha256,
         /** sha256 of the episode file's bytes (canonical JSON plus a newline). */
@@ -148,7 +159,8 @@ export const datasetManifestSchema: JsonSchema = {
       additionalProperties: false,
       required: ["schema", "mirrorPinnedAt"],
       properties: {
-        schema: { const: "myco.episode/1" },
+        /** The newest episode version the records reference; the pin is that version's mirror. */
+        schema: { type: "string", enum: [...DATASET_EPISODE_SCHEMAS] },
         mirrorPinnedAt: { type: "string", pattern: "^[0-9a-f]{40}$" },
       },
     },

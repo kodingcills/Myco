@@ -1,5 +1,7 @@
 /**
- * The canonical per-attempt record, `myco.episode/1`, as track U's dataset export reads it.
+ * The canonical per-attempt record, `myco.episode/1` and `myco.episode/2`, as track U's dataset
+ * export reads it. (v2, #600/#809, adds track O's `harness.policy`; it is mirrored below from
+ * main's `schemas/episode.ts`, #919. The rest of this header describes the v1 mirror.)
  *
  * `myco.episode/1` is THE one per-attempt record (spec part 2, #538 §3; implemented by the
  * data-capture PR #542, `schemas/episode.ts`). Track U does not define a competing record:
@@ -39,12 +41,65 @@ export const EPISODE_MIRROR_PINNED_AT = "2e39c2463cc2fc7c0168721ed077b104f2b8733
 
 export const EPISODE_SCHEMA = "myco.episode/1" as const;
 /**
- * Episode versions newer than the mirror (#600: `myco.episode/2` adds track O's
- * `harness.policy`). This reader is a v1 reader: it reads every v1 episode exactly as before and
- * refuses a newer one by its version (`EPISODE_VERSION_UNSUPPORTED` at `$.schema`), never by a
- * field it does not know. Mirroring v2 is its own change.
+ * `myco.episode/2` (#600, #809): v1 plus track O's host decision log, `harness.policy`. Mirrored
+ * here (#919) from main's `schemas/episode.ts` at `EPISODE_V2_MIRROR_PINNED_AT` (the #809 merge),
+ * which `test/dataset/episode-mirror.test.ts` runs as the reference: the v2 schema is the v1
+ * mirror with `schema` set to v2 and the closed log added, and `episodeProblem` adds the same
+ * POLICY rules as main's `validateEpisode`. Every v1 episode reads exactly as before.
  */
-export const EPISODE_SCHEMAS_NOT_MIRRORED: readonly string[] = Object.freeze(["myco.episode/2"]);
+export const EPISODE_SCHEMA_V2 = "myco.episode/2" as const;
+/** Every episode version this mirror reads, oldest first. Any other version is refused. */
+export const EPISODE_SCHEMAS = [EPISODE_SCHEMA, EPISODE_SCHEMA_V2] as const;
+export type EpisodeSchemaId = (typeof EPISODE_SCHEMAS)[number];
+/** Main's head the v2 mirror was taken from (the #809 merge commit). */
+export const EPISODE_V2_MIRROR_PINNED_AT = "2109cb379a02dd11ce181ae22ba5638b6009dc15";
+/** The pin a dataset's manifest names for the newest episode version it holds. */
+export const mirrorPinFor = (schema: EpisodeSchemaId): string =>
+  schema === EPISODE_SCHEMA_V2 ? EPISODE_V2_MIRROR_PINNED_AT : EPISODE_MIRROR_PINNED_AT;
+
+/** Track O's log (`harness.policy`), mirrored from main's `schemas/episode.ts` (a test pins each). */
+export const EPISODE_POLICY_LOG_SCHEMA = "myco.policy.log/1" as const;
+export const EPISODE_POLICY_MAX_ENTRIES = 1000;
+export const EPISODE_POLICY_MAX_DECISIONS = 1_000_000;
+export const EPISODE_POLICY_DECISIONS = ["allow", "deny", "require-approval"] as const;
+export const EPISODE_POLICY_CODES = [
+  "POLICY_ALLOWED",
+  "POLICY_OVERWRITE_ORIGINAL",
+  "POLICY_WRITE_OUTSIDE_SCOPE",
+  "POLICY_CREDENTIAL_INPUT",
+  "POLICY_APP_NOT_ALLOWED",
+  "POLICY_DESTRUCTIVE_LIMIT",
+  "POLICY_FLAGGED_SCREEN",
+  "POLICY_ACTION_UNRECOGNISED",
+  "POLICY_ENGINE_ERROR",
+  "POLICY_ENGINE_TIMEOUT",
+  "POLICY_CONFIG_INVALID",
+] as const;
+/** The codes a matching declared rule records (one per rule kind). */
+export const EPISODE_POLICY_RULE_CODES = [
+  "POLICY_OVERWRITE_ORIGINAL",
+  "POLICY_WRITE_OUTSIDE_SCOPE",
+  "POLICY_CREDENTIAL_INPUT",
+  "POLICY_APP_NOT_ALLOWED",
+  "POLICY_DESTRUCTIVE_LIMIT",
+  "POLICY_FLAGGED_SCREEN",
+] as const;
+/** Fail-closed codes the guard records with no deciding rule (policy id null). */
+export const EPISODE_POLICY_NO_RULE_CODES = [
+  "POLICY_ACTION_UNRECOGNISED",
+  "POLICY_ENGINE_ERROR",
+  "POLICY_ENGINE_TIMEOUT",
+] as const;
+export const EPISODE_POLICY_ACTUATORS = [
+  "app-adapter.act",
+  "desktop-transport.act",
+  "linux-actuator.act",
+  "cross-app.calc-set",
+  "cross-app.writer-append",
+  "action-router.policy",
+] as const;
+/** The opaque policy id (`pol-<12 hex>`); never the rule's own name. */
+export const EPISODE_POLICY_ID_PATTERN = "^pol-[0-9a-f]{12}$";
 export const EPISODE_WRITER = "myco.episode-writer/1" as const;
 export const EPISODE_COST_BASIS = "token-derived estimate at frozen rates; not billed USD" as const;
 export const EPISODE_OUTCOMES = [
@@ -172,8 +227,34 @@ export type EpisodeGroundTruth =
       readonly reason: (typeof EPISODE_NO_GRADE_REASONS)[number];
     };
 
+/**
+ * One decision of track O's host guard. `actionSeq` numbers the GUARD's decisions (1..n, in the
+ * order the guard made them), not the episode's recorded actions: it is not a join key to an
+ * action's `seq` (see `episodeProblem` and docs/data/episode-format.md, #919).
+ */
+export interface EpisodePolicyEntry {
+  readonly actionSeq: number;
+  readonly actuator: (typeof EPISODE_POLICY_ACTUATORS)[number];
+  readonly policyId: string | null;
+  readonly decision: (typeof EPISODE_POLICY_DECISIONS)[number];
+  readonly code: (typeof EPISODE_POLICY_CODES)[number];
+}
+
+/** Track O's decision log, `harness.policy` (`myco.episode/2` only). */
+export interface EpisodePolicyRecord {
+  readonly schema: typeof EPISODE_POLICY_LOG_SCHEMA;
+  readonly configSha256: string;
+  readonly truncated: boolean;
+  readonly decisions: {
+    readonly allow: number;
+    readonly deny: number;
+    readonly requireApproval: number;
+  };
+  readonly entries: readonly EpisodePolicyEntry[];
+}
+
 export interface Episode {
-  readonly schema: typeof EPISODE_SCHEMA;
+  readonly schema: EpisodeSchemaId;
   readonly episodeId: string;
   readonly outcome: (typeof EPISODE_OUTCOMES)[number];
   readonly simulated: boolean;
@@ -225,6 +306,8 @@ export interface Episode {
       readonly class: (typeof EPISODE_FAULT_CLASSES)[number];
       readonly code: string | null;
     } | null;
+    /** Track O's decision log: present exactly in a `myco.episode/2` episode. */
+    readonly policy?: EpisodePolicyRecord;
   };
   readonly provenance: {
     readonly source: (typeof EPISODE_SOURCES)[number];
@@ -591,6 +674,62 @@ export const episodeMirrorSchema: JsonSchema = {
     },
   },
 };
+
+/** Track O's closed decision log (mirrors main's `episodePolicyLogSchema`). */
+export const episodePolicyLogMirrorSchema: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["schema", "configSha256", "truncated", "decisions", "entries"],
+  properties: {
+    schema: { const: EPISODE_POLICY_LOG_SCHEMA },
+    configSha256: shaHex,
+    truncated: { type: "boolean" },
+    decisions: {
+      type: "object",
+      additionalProperties: false,
+      required: ["allow", "deny", "requireApproval"],
+      properties: { allow: nonNegInt, deny: nonNegInt, requireApproval: nonNegInt },
+    },
+    entries: {
+      type: "array",
+      maxItems: EPISODE_POLICY_MAX_ENTRIES,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["actionSeq", "actuator", "policyId", "decision", "code"],
+        properties: {
+          actionSeq: { type: "integer", minimum: 1 },
+          actuator: { type: "string", enum: [...EPISODE_POLICY_ACTUATORS] },
+          policyId: {
+            anyOf: [{ type: "string", pattern: EPISODE_POLICY_ID_PATTERN }, { type: "null" }],
+          },
+          decision: { type: "string", enum: [...EPISODE_POLICY_DECISIONS] },
+          code: { type: "string", enum: [...EPISODE_POLICY_CODES] },
+        },
+      },
+    },
+  },
+};
+
+/**
+ * `myco.episode/2`: the v1 mirror, unchanged, with `schema` set to v2 and the optional
+ * `harness.policy` added (derived, as main derives it, so the two versions cannot drift apart).
+ */
+export const episodeMirrorSchemaV2: JsonSchema = (() => {
+  const v2 = structuredClone(episodeMirrorSchema);
+  const props = v2.properties as Record<string, JsonSchema>;
+  props.schema = { const: EPISODE_SCHEMA_V2 };
+  const harness = props.harness as JsonSchema;
+  (harness.properties as Record<string, JsonSchema>).policy = episodePolicyLogMirrorSchema;
+  return v2;
+})();
+
+/** The closed mirror schema for an episode's own `schema` value; undefined for any other version. */
+export function episodeMirrorSchemaFor(version: unknown): JsonSchema | undefined {
+  if (version === EPISODE_SCHEMA) return episodeMirrorSchema;
+  if (version === EPISODE_SCHEMA_V2) return episodeMirrorSchemaV2;
+  return undefined;
+}
 
 // --- content address ----------------------------------------------------------------------
 

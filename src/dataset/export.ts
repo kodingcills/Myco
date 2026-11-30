@@ -69,13 +69,20 @@ import {
 } from "./closed.ts";
 import {
   canonicalJson,
-  EPISODE_MIRROR_PINNED_AT,
+  EPISODE_POLICY_MAX_DECISIONS,
+  EPISODE_POLICY_MAX_ENTRIES,
+  EPISODE_POLICY_NO_RULE_CODES,
+  EPISODE_POLICY_RULE_CODES,
   EPISODE_REAL_PLANNERS,
   EPISODE_SCHEMA,
-  EPISODE_SCHEMAS_NOT_MIRRORED,
+  EPISODE_SCHEMA_V2,
   type Episode,
+  type EpisodeSchemaId,
   episodeIdOf,
   episodeMirrorSchema,
+  episodeMirrorSchemaFor,
+  episodeMirrorSchemaV2,
+  mirrorPinFor,
   persistedBlobFile,
   sha256Hex,
 } from "./episode.ts";
@@ -223,25 +230,80 @@ function mustBeSimulated(ep: Episode): boolean {
   );
 }
 
+const POLICY_RULE_CODES: ReadonlySet<string> = new Set(EPISODE_POLICY_RULE_CODES);
+const POLICY_NO_RULE_CODES: ReadonlySet<string> = new Set(EPISODE_POLICY_NO_RULE_CODES);
+
 /**
- * Checks an episode against the mirrored `myco.episode/1` contract: #542's closed schema and
- * every rule of #542's `validateEpisode` at `EPISODE_MIRROR_PINNED_AT` (ID_MISMATCH, SEQ,
- * OUTCOME, GROUND_TRUTH incl. the document-observation binding, SIMULATED, COST, BLOB_*),
- * plus U's own blob limit (only a persisted CSV document is carried). Returns the first
- * problem's JSON path and code, or null. #542's cleanliness scan is covered by the
- * exporter's leak scan, which runs over every output file (blobs included).
+ * Main's POLICY rules (`src/episode/validate.ts` `policyIssues`, #600) over track O's log, for a
+ * `myco.episode/2` episode only (a v1 episode has no log and no POLICY rule): the log is present
+ * under `flags.policy: true`; entries are numbered 1..n; each entry is one the guard can write;
+ * `decisions` counts the whole log (equal to the tally, or, when truncated, exactly the cap shown,
+ * more counted, no kind below its tally, at most `EPISODE_POLICY_MAX_DECISIONS`).
+ *
+ * No join to the episode's actions (#919): an entry's `actionSeq` numbers the guard's decisions,
+ * the actions' `seq` numbers what the recorder saw, and neither determines the other. A denied
+ * actuator call never reaches the desktop (a decision with no recorded action); an `observe`,
+ * `wait` or `gate-check` action never reaches the guard (an action with no decision); one
+ * `cross-app.*` decision covers a whole cell write. A join rule would refuse episodes the writer
+ * makes correctly, so there is none, here or in main's validator.
+ */
+function policyProblem(e: Episode): { path: string; detail: string } | null {
+  if (e.schema !== EPISODE_SCHEMA_V2) return null;
+  const p = e.harness.policy;
+  const at = "$.harness.policy";
+  if (p === undefined) return { path: at, detail: "POLICY" };
+  if (e.harness.flags.policy !== true) return { path: "$.harness.flags.policy", detail: "POLICY" };
+  const tally = { allow: 0, deny: 0, requireApproval: 0 };
+  for (const [i, x] of p.entries.entries()) {
+    if (x.actionSeq !== i + 1) return { path: `${at}.entries[${i}]`, detail: "POLICY" };
+    if (x.decision === "allow") tally.allow += 1;
+    else if (x.decision === "deny") tally.deny += 1;
+    else tally.requireApproval += 1;
+    const ok =
+      x.code === "POLICY_ALLOWED"
+        ? x.decision === "allow" && x.policyId === null
+        : POLICY_RULE_CODES.has(x.code)
+          ? x.decision !== "allow" && x.policyId !== null
+          : POLICY_NO_RULE_CODES.has(x.code)
+            ? x.decision === "deny" && x.policyId === null
+            : x.decision === "deny" && x.policyId !== null; // POLICY_CONFIG_INVALID
+    if (!ok) return { path: `${at}.entries[${i}]`, detail: "POLICY" };
+  }
+  const d = p.decisions;
+  const total = d.allow + d.deny + d.requireApproval;
+  const consistent = p.truncated
+    ? p.entries.length === EPISODE_POLICY_MAX_ENTRIES &&
+      total > EPISODE_POLICY_MAX_ENTRIES &&
+      total <= EPISODE_POLICY_MAX_DECISIONS &&
+      d.allow >= tally.allow &&
+      d.deny >= tally.deny &&
+      d.requireApproval >= tally.requireApproval
+    : d.allow === tally.allow &&
+      d.deny === tally.deny &&
+      d.requireApproval === tally.requireApproval;
+  return consistent ? null : { path: `${at}.decisions`, detail: "POLICY" };
+}
+
+/**
+ * Checks an episode against the mirrored `myco.episode/1` and `myco.episode/2` contract: the
+ * closed schema of the episode's own version and every rule of #542's `validateEpisode` at
+ * `EPISODE_MIRROR_PINNED_AT` (ID_MISMATCH, SEQ, OUTCOME, GROUND_TRUTH incl. the
+ * document-observation binding, SIMULATED, COST, BLOB_*), plus main's POLICY rules for v2 at
+ * `EPISODE_V2_MIRROR_PINNED_AT` (#919), plus U's own blob limit (only a persisted CSV document is
+ * carried). Returns the first problem's JSON path and code, or null. #542's cleanliness scan is
+ * covered by the exporter's leak scan, which runs over every output file (blobs included).
  */
 export function episodeProblem(
   ep: unknown,
   blobs?: ReadonlyMap<string, Uint8Array>,
 ): { path: string; detail: string } | null {
-  // A newer episode version (#600's `myco.episode/2`) is refused by its version, not by the
-  // field this v1 mirror does not know.
+  // The episode's own version picks its closed schema (v1 or v2, #919). Any other version is
+  // checked against v1's, which refuses it at `$.schema` (`const`).
   const version =
-    typeof ep === "object" && ep !== null ? (ep as { schema?: unknown }).schema : undefined;
-  if (typeof version === "string" && EPISODE_SCHEMAS_NOT_MIRRORED.includes(version))
-    return { path: "$.schema", detail: "EPISODE_VERSION_UNSUPPORTED" };
-  const issues = validateSchema(ep, episodeMirrorSchema);
+    typeof ep === "object" && ep !== null && !Array.isArray(ep)
+      ? (ep as { schema?: unknown }).schema
+      : undefined;
+  const issues = validateSchema(ep, episodeMirrorSchemaFor(version) ?? episodeMirrorSchema);
   if (issues.length > 0) return { path: issues[0]!.path, detail: issues[0]!.keyword };
   const e = ep as Episode;
   if (episodeIdOf(e) !== e.episodeId) return { path: "$.episodeId", detail: "ID_MISMATCH" };
@@ -316,6 +378,9 @@ export function episodeProblem(
   const cost = e.harness.cost;
   if (cost.estimateUsd !== null && (cost.inputTokens === null || cost.outputTokens === null))
     return { path: "$.harness.cost", detail: "COST" };
+  // POLICY (`myco.episode/2` only, #919): main's `validateEpisode` rules over track O's log.
+  const policy = policyProblem(e);
+  if (policy !== null) return policy;
   // BLOB_* (when a consumer supplies the blobs, e.g. re-validating an export). A capture the
   // episode does not reference is not an error here: such an episode is not graded on it, so
   // classify() excludes it (MISSING_GRADE / GRADE_NOT_BOUND) and the capture is never written.
@@ -431,6 +496,7 @@ export function exportDataset(
 
   const exported: Array<{
     episodeId: string;
+    schema: EpisodeSchemaId;
     label: "positive" | "negative";
     simulated: boolean;
     episodeText: string;
@@ -487,7 +553,8 @@ export function exportDataset(
       schema: DATASET_RECORD_SCHEMA_ID,
       label: decision.label,
       episode: {
-        schema: EPISODE_SCHEMA,
+        // The episode's own version (#919): a record never names v1 over a v2 episode.
+        schema: c.episode.schema,
         id: c.episode.episodeId,
         sha256: sha256Hex(rawEpisodeText),
         file: episodeFile(c.episode.episodeId),
@@ -504,7 +571,7 @@ export function exportDataset(
       {
         ...rawRecord,
         episode: {
-          schema: EPISODE_SCHEMA,
+          schema: closedEp.schema,
           id: closedEp.episodeId,
           sha256: sha256Hex(episodeText),
           file: episodeFile(closedEp.episodeId),
@@ -533,6 +600,7 @@ export function exportDataset(
     }
     exported.push({
       episodeId: closedEp.episodeId,
+      schema: closedEp.schema,
       label: decision.label,
       simulated: c.episode.simulated,
       episodeText,
@@ -566,10 +634,16 @@ export function exportDataset(
   const blobFiles = [...blobs.keys()].sort();
 
   const recordsJsonl = exported.map((r) => `${r.line}\n`).join("");
+  // The newest episode version exported (#919): v1 unless a v2 episode is exported, so a v1-only
+  // export keeps its bytes (schema.json and manifest), and a v1-only reader refuses a v2 one.
+  const newest: EpisodeSchemaId = exported.some((r) => r.schema === EPISODE_SCHEMA_V2)
+    ? EPISODE_SCHEMA_V2
+    : EPISODE_SCHEMA;
   const schemaJson = `${canonicalJson({
     [DATASET_RECORD_SCHEMA_ID]: datasetRecordSchema,
     [DATASET_MANIFEST_SCHEMA_ID]: datasetManifestSchema,
     [EPISODE_SCHEMA]: episodeMirrorSchema,
+    ...(newest === EPISODE_SCHEMA_V2 ? { [EPISODE_SCHEMA_V2]: episodeMirrorSchemaV2 } : {}),
   })}\n`;
   const excludedCounts: Record<string, number> = {};
   for (const e of excluded) excludedCounts[e.code] = (excludedCounts[e.code] ?? 0) + 1;
@@ -579,7 +653,7 @@ export function exportDataset(
     createdAt: (options.now ?? (() => new Date()))().toISOString(),
     evidence: false,
     negativesIncluded: includeNegatives,
-    episodeFormat: { schema: EPISODE_SCHEMA, mirrorPinnedAt: EPISODE_MIRROR_PINNED_AT },
+    episodeFormat: { schema: newest, mirrorPinnedAt: mirrorPinFor(newest) },
     counts: {
       candidates: candidates.length,
       records: exported.length,
@@ -669,6 +743,7 @@ export const CONTAINER_PROBLEM_CODES = [
   "OPEN_STRING",
   "UNREFERENCED",
   "COUNTS",
+  "EPISODE_FORMAT",
   "LEAK",
   "VALIDATOR_ERROR",
 ] as const;
@@ -813,6 +888,7 @@ function checkContainer(dir: string, hygiene?: HygieneOptions): string[] {
   const manifestText = readText("manifest.json", "manifest.json");
   if (manifestText === null) return problems;
   let manifest: {
+    episodeFormat: { schema: string; mirrorPinnedAt: string };
     files: Record<string, string>;
     records: { episodeId: string; label: string; sha256: string }[];
     counts: {
@@ -857,13 +933,15 @@ function checkContainer(dir: string, hygiene?: HygieneOptions): string[] {
   let positive = 0;
   let negative = 0;
   let simulated = 0;
+  /** The newest episode version among the records (#919); the manifest must name it. */
+  let newestSeen: EpisodeSchemaId = EPISODE_SCHEMA;
   for (const [i, line] of lines.entries()) {
     const at = `records.jsonl#${i + 1}`;
     const listed = manifest.records[i];
     if (sha256Hex(line) !== listed?.sha256) problems.push(`RECORD_HASH ${at}`);
     let record: {
       label: string;
-      episode: { id: string; file: string; sha256: string };
+      episode: { schema: string; id: string; file: string; sha256: string };
     };
     try {
       record = JSON.parse(line);
@@ -907,15 +985,24 @@ function checkContainer(dir: string, hygiene?: HygieneOptions): string[] {
       problems.push(`EPISODE_DEPTH ${file}`);
       continue;
     }
-    const eIssues = validateSchema(episode, episodeMirrorSchema);
+    const version =
+      episode !== null && typeof episode === "object" && !Array.isArray(episode)
+        ? (episode as { schema?: unknown }).schema
+        : undefined;
+    const eIssues = validateSchema(episode, episodeMirrorSchemaFor(version) ?? episodeMirrorSchema);
     if (eIssues.length > 0) {
       problems.push(`EPISODE_SCHEMA ${file}:${eIssues[0]!.path} ${eIssues[0]!.keyword}`);
       continue;
     }
     const rule = episodeProblem(episode);
     if (rule !== null) problems.push(`EPISODE_RULE ${file}:${rule.path} ${rule.detail}`);
-    if ((episode as Episode).episodeId !== record.episode.id)
+    // The record names the episode's own version (#919), so a v1 reader is never handed a v2.
+    if (
+      (episode as Episode).episodeId !== record.episode.id ||
+      (episode as Episode).schema !== record.episode.schema
+    )
       problems.push(`RECORD_MISMATCH ${at}`);
+    if ((episode as Episode).schema === EPISODE_SCHEMA_V2) newestSeen = EPISODE_SCHEMA_V2;
     if ((episode as Episode).simulated) simulated++;
     for (const path of openEpisodeStrings(episode)) problems.push(`OPEN_STRING ${file}:${path}`);
     for (const leak of leaksOf(episode, "episode"))
@@ -962,5 +1049,13 @@ function checkContainer(dir: string, hygiene?: HygieneOptions): string[] {
     c.candidates !== c.records + excludedSum
   )
     problems.push("COUNTS manifest.json");
+  // The manifest names the newest episode version it holds and that version's mirror pin (#919):
+  // a manifest saying v1 over a v2 episode would let a v1-only reader take a dataset it cannot read.
+  if (
+    episodesOk &&
+    (manifest.episodeFormat.schema !== newestSeen ||
+      manifest.episodeFormat.mirrorPinnedAt !== mirrorPinFor(newestSeen))
+  )
+    problems.push("EPISODE_FORMAT manifest.json");
   return problems;
 }
