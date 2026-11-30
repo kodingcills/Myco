@@ -939,42 +939,54 @@ describe("check-pack refuses each tampered pack (survivors M4, M6, M8, M9; N4)",
     expect(jsonl(join(good, "off", "arm.jsonl")).every((r) => r.trialSnapshot === plan)).toBe(true);
     // The FIRST, a MIDDLE and the LAST row are each tampered alone (#948 rounds 1 and 2, D1):
     // every row is checked, not a prefix or a suffix, and each refusal names exactly that row's key.
-    const offRows = jsonl(join(good, "off", "arm.jsonl"));
-    expect(offRows.length).toBeGreaterThanOrEqual(3);
+    // Both arms (#1018, mutant Y2): a check that skipped the ON arm's rows must fail here.
     const editRow = (
       p: string,
+      arm: "on" | "off",
       at: number,
       edit: (r: Record<string, unknown>) => Record<string, unknown>,
     ) => {
-      const rows = jsonl(join(p, "off", "arm.jsonl"));
+      const rows = jsonl(join(p, arm, "arm.jsonl"));
       writeFileSync(
-        join(p, "off", "arm.jsonl"),
+        join(p, arm, "arm.jsonl"),
         rows
           .map((r, i) => (i === at ? edit(r as Record<string, unknown>) : r))
           .map((r) => `${JSON.stringify(r)}\n`)
           .join(""),
       );
     };
-    const positions = {
-      first: 0,
-      middle: Math.floor(offRows.length / 2),
-      last: offRows.length - 1,
-    };
-    expect(new Set(Object.values(positions)).size).toBe(3);
-    for (const [where, at] of Object.entries(positions)) {
-      const key = String(offRows[at]?.trialKey);
-      const other = variant(`snapother-${where}`, (p) =>
-        editRow(p, at, (r) => ({ ...r, trialSnapshot: "trial-base-v2" })),
+    for (const arm of ["on", "off"] as const) {
+      const armPlan = String(
+        JSON.parse(readFileSync(join(good, arm, "run-config.json"), "utf8")).trialSnapshot,
       );
-      expect(other, where).toContain(
-        `off: 1 row(s) not recorded on the arm config's trial snapshot ${plan} (${key}: "trial-base-v2")`,
-      );
-      const none = variant(`snapnone-${where}`, (p) =>
-        editRow(p, at, ({ trialSnapshot: _s, ...r }) => r),
-      );
-      expect(none, where).toContain(
-        `off: 1 row(s) not recorded on the arm config's trial snapshot ${plan} (${key}: null)`,
-      );
+      expect(armPlan, arm).toBe(plan);
+      const armRows = jsonl(join(good, arm, "arm.jsonl"));
+      expect(armRows.length, arm).toBeGreaterThanOrEqual(3);
+      expect(
+        armRows.every((r) => r.trialSnapshot === plan),
+        arm,
+      ).toBe(true);
+      const positions = {
+        first: 0,
+        middle: Math.floor(armRows.length / 2),
+        last: armRows.length - 1,
+      };
+      expect(new Set(Object.values(positions)).size).toBe(3);
+      for (const [where, at] of Object.entries(positions)) {
+        const key = String(armRows[at]?.trialKey);
+        const other = variant(`snapother-${arm}-${where}`, (p) =>
+          editRow(p, arm, at, (r) => ({ ...r, trialSnapshot: "trial-base-v2" })),
+        );
+        expect(other, `${arm} ${where}`).toContain(
+          `${arm}: 1 row(s) not recorded on the arm config's trial snapshot ${plan} (${key}: "trial-base-v2")`,
+        );
+        const none = variant(`snapnone-${arm}-${where}`, (p) =>
+          editRow(p, arm, at, ({ trialSnapshot: _s, ...r }) => r),
+        );
+        expect(none, `${arm} ${where}`).toContain(
+          `${arm}: 1 row(s) not recorded on the arm config's trial snapshot ${plan} (${key}: null)`,
+        );
+      }
     }
     // A run config without the field cannot bind its rows: refused, never skipped. (It also
     // no longer hashes to the recorded config, a separate error.)
