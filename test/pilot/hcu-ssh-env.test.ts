@@ -1297,6 +1297,21 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
     expect(runbook).toContain("The gate on measured Windows trials that #767 left open is closed");
     expect(runbook).toContain("EVERY trial, healthy ones included, is a harness fault");
     expect(runbook).toContain("(the shutdown probe; a failure records `lost`, `screenshot`)");
+    // #799 round 2, B1 (round-1 verdict): "`lost` is final" and "never over `lost`" held only
+    // in one process's memory. The runbook now states the on-disk rule the B1 tests above run.
+    expect(runbook).not.toContain("`lost` is final.");
+    expect(runbook).not.toContain(
+      "never over `unconfirmed` or `lost`, and nothing is written after it",
+    );
+    expect(runbook).toContain("A loss is final on disk, across actuator processes (#799 round 2)");
+    expect(runbook).toContain(
+      "an older actuator's later `held` or `closed` never replaces a newer one's `lost`",
+    );
+    expect(runbook).toContain(
+      "`closed` and there is no loss marker (a marker in any form is `lost`)",
+    );
+    // Round-1 verdict N2: the one direction that does not fail closed is stated, not hidden.
+    expect(runbook).toContain("One direction does NOT fail closed: an EARLY close.");
   });
 
   it("round-2 X3, #796: every record but closed is the fault, without the backstop (held, idle, lost of every cause, unconfirmed, missing)", async () => {
