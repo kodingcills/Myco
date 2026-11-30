@@ -23,11 +23,7 @@ import { join } from "node:path";
 import { expect, vi } from "vitest";
 import { type TrialIsolation, tempDirIsolation } from "../../src/orchestrate/isolation.ts";
 import { LIMIT_CEILINGS } from "../../src/orchestrate/limits.ts";
-import {
-  KILL_FILE_POLL_MS,
-  type Orchestrator,
-  type Report,
-} from "../../src/orchestrate/orchestrator.ts";
+import type { Orchestrator, Report } from "../../src/orchestrate/orchestrator.ts";
 import {
   type Env,
   LIMITS,
@@ -42,8 +38,11 @@ type Ctor = typeof Orchestrator;
 
 /** Deadline for a run that a working control ends; a disabled control fails it. */
 export const RUN_DEADLINE_MS = 2_000;
-/** "Promptly": the kill file must end the run within this long after it is written. */
-export const KILL_FILE_MAX_LATENCY_MS = 10 * KILL_FILE_POLL_MS;
+/**
+ * "Promptly": the kill file must end the run within this long after it is written. An absolute
+ * bound, not a multiple of `KILL_FILE_POLL_MS`, so raising the poll interval cannot loosen it.
+ */
+export const KILL_FILE_MAX_LATENCY_MS = 1_000;
 
 /** Race `promise` against a deadline; on expiry throw (an assertion failure, not a hang). */
 export async function settle<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
