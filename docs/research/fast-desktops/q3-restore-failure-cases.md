@@ -21,8 +21,7 @@ from them was run.
 
 Technique names (W1, W2, L1, L3 and so on) are the ones Q2 uses in its memo, PR #916
 (`docs/research/fast-desktops/q2-techniques.md`, open, not merged). Q1 (#896) owns the baseline
-boot-time table; its PR was not open when this memo was written, and no boot time here depends
-on it.
+boot-time table (PR #949); no boot time here depends on it.
 
 ## 1. Answer in one paragraph
 
@@ -59,7 +58,8 @@ snapshot** (L3, Firecracker style).
 - **n/a:** cannot happen on that path.
 - **Today:** also affects the current R1 path (disk-only restore and cold boot).
 
-Tests T1–T12 are specified in §4. All of them are read-only guest reads or host-side checks.
+Tests T1–T12 are specified in §4. All of them are non-destructive. T1–T10 are read-only guest
+reads or host-side checks; T11 moves the pointer and clicks, and T12 launches Calc.
 
 ### 2.1 Clock and time (follow-up 1)
 
@@ -75,7 +75,7 @@ Tests T1–T12 are specified in §4. All of them are read-only guest reads or ho
 | # | case | symptom | Windows | Linux | fix | test |
 |---|---|---|---|---|---|---|
 | N1 | **Open connections** captured in the snapshot | The guest still holds sockets whose host ends are gone (ssh, the `ssh -L` tunnel to the agent's port 8765). Half-open sessions, a single-client server that refuses the new client, `scp: Connection closed` | **High** on W2/W1: every host connection rides a slirp port forward, and the restoring QEMU is a new process **[I]**. The wedge sequence on the live path began with `scp: Connection closed` (`docs/eval-runbook.md:389`) **[M]** | **High** on L3: connection state is "not guaranteed" to survive, and vsock connections are closed on resume (`snapshot-support.md:62-67, 734-746`) **[V]**. n/a for L1 | Take the template with **no** host session open; the agent re-binds and re-authenticates after restore; never reuse a template that captured an authenticated session | **T3** |
-| N2 | **DHCP lease and IP reuse** across parallel clones | Two clones claim one IP; gateway or ARP conflicts; a lease that "expired" during the gap renews after the clock jump | **Low**: each QEMU has its own private slirp network, which always hands out 10.0.2.15 (QEMU `docs/system/devices/net.rst:50-65`) **[V]**, so clones never share a segment. Parallel clones need distinct host forward ports | **Low** on the runtime guest (slirp) and L1 (per-container network). **High** on L3 with TAP: clones resume with the same TAP name and the same guest IP (Firecracker `network-for-clones.md:13-20`) **[V]** | slirp or one network namespace per clone, with NAT (`network-for-clones.md:18-20`) **[V]** | **T4** |
+| N2 | **DHCP lease and IP reuse** across parallel clones | Two clones claim one IP; gateway or ARP conflicts; a lease that "expired" during the gap renews after the clock jump | **Low**: each QEMU has its own private slirp network, whose DHCP server assigns addresses "starting from 10.0.2.15", so a lone guest gets 10.0.2.15 (QEMU `docs/system/devices/net.rst:50-65`) **[V]**, so clones never share a segment. Parallel clones need distinct host forward ports | **Low** on the runtime guest (slirp) and L1 (per-container network). **High** on L3 with TAP: clones resume with the same TAP name and the same guest IP (Firecracker `network-for-clones.md:13-20`) **[V]** | slirp or one network namespace per clone, with NAT (`network-for-clones.md:18-20`) **[V]** | **T4** |
 | N3 | **MAC address reuse** | Clones on one L2 segment share a MAC: frames go to the wrong clone | **Low** on slirp. QEMU's own example shows the default MAC `52:54:00:12:34:56` on a NIC given no `macaddr` (`net.rst:144`) **[V]**, so separate QEMU processes started the same way share it **[I]**; a RAM template clones the MAC too (`docs/system/vm-templating.rst:22-31`) **[V]** | **Low** (slirp, L1); **High** on a shared bridge | Unique `macaddr` per clone **and** a NIC hot-unplug and re-plug after restore, since the resumed guest has the old MAC configured (`vm-templating.rst:30-31` names hot-plug as a mitigation) **[V]** | **T4** |
 | N4 | **ARP and DNS caches** | Stale entries for hosts that moved or changed address | **Low**: the slirp gateway and DNS addresses are fixed, and egress is closed **[V]/[M]** | **Low** (slirp); **Medium** on a bridge | Flush after restore (`ipconfig /flushdns`, `arp -d *`; `ip neigh flush all`) | **T4** |
 | N5 | **Egress state** differs from the restoring host's settings | A template taken with egress open carries open-egress state (caches, sessions) into a clone | **Low**: every reset re-verifies egress closed before "ready" (`scripts/reset-trial-vm.sh:219-230`) **[M]**. **Today** | **Low** if the same check runs | Never take a template with egress open; keep the egress verify after every restore | existing `scripts/guest-egress.sh verify` |
@@ -103,7 +103,7 @@ Tests T1–T12 are specified in §4. All of them are read-only guest reads or ho
 
 | # | case | symptom | Windows | Linux | fix | test |
 |---|---|---|---|---|---|---|
-| D1 | **Resolution and DPI** differ from the template, or the screen is black | The restored guest keeps its framebuffer setup; a different display device or size at restore gives a black, cropped or rescaled desktop. Reports: ramfb showed a blank screen after migration until its state was made migratable; virtio-gpu went black after S3 resume (QEMU issue 1860); a Windows guest came back at 640×480 after S4 resume **[B]** | **Medium**. ramfb now saves its config (`hw/display/ramfb.c:129-137`; `hw/display/ramfb-standalone.c:19, 48-59`) **[V]**. Our display is a ramfb variant (`docs/security/guest-egress.md:162`) **[M]**; UTM's host capture of it returns a placeholder, so screenshots are in-guest only (`docs/env/windows.md:61`) **[M]**. The live snapshot was impossible with `virtio-ramfb-gl` (`docs/env/windows.md:270-280`) **[M]** | **Low** for L1 (Xvfb size is set at start); **Medium** for L3 | Pin display device, resolution and scaling in the VM config; never change them between template and restore | **T10** |
+| D1 | **Resolution and DPI** differ from the template, or the screen is black | The restored guest keeps its framebuffer setup; a different display device or size at restore gives a black, cropped or rescaled desktop. ramfb's config was not migrated until QEMU commit `303c33e6` ("ramfb: add migration support", 2023-10-18) **[V]**. Reports: virtio-gpu went black after S3 resume (QEMU issue 1860); a Windows guest came back at 640×480 after S4 resume **[B]** | **Medium**. ramfb now saves its config (`hw/display/ramfb.c:129-137`; `hw/display/ramfb-standalone.c:19, 48-59`) **[V]**. Our display is a ramfb variant (`docs/security/guest-egress.md:162`) **[M]**; UTM's host capture of it returns a placeholder, so screenshots are in-guest only (`docs/env/windows.md:61`) **[M]**. The live snapshot was impossible with `virtio-ramfb-gl` (`docs/env/windows.md:270-280`) **[M]** | **Low** for L1 (Xvfb size is set at start); **Medium** for L3 | Pin display device, resolution and scaling in the VM config; never change them between template and restore | **T10** |
 | D2 | **Compositor and GPU driver** state | Desktop window manager or display driver resets after restore; transient black frames; a driver "stopped responding and has recovered" event | **Medium**, UNVERIFIED: no source found for our device. The accelerated `-gl` path is the one live snapshots could not handle (`docs/env/windows.md:270-283`) **[M]** | n/a for L1 (no GPU); L3 has no display device (Q2 §5.1) | Unaccelerated display for any memory-restore path; wait for a stable screenshot before "ready" | **T10** |
 | D3 | **Input devices** | Mouse offset or dead input after restore. QEMU: "a few device drivers still have incomplete snapshot support … (in particular USB)" (`docs/system/images.rst:77-83`) **[V]** | **Medium** if input is USB (whether UTM's Windows VM uses USB tablet input: UNVERIFIED) | **Low** for L1 (`xdotool` on Xvfb) | Prefer virtio input; re-check input after restore | **T11** |
 | D4 | **TPM and firmware variables** out of step with the disk | Windows sees TPM or UEFI state from a different moment than its disk | **Medium**, mechanism UNVERIFIED. QEMU's TPM emulator does save state into snapshots (`docs/specs/tpm.rst:432-440`) **[V]**; UTM restores the UEFI variables image with the disk (`docs/research/findings/m2-05-fast-vm-reset.md:48`) **[M]**. Whether UTM snapshots the swtpm state directory: UNVERIFIED | n/a (no TPM) | Keep TPM state with the snapshot, or no TPM for templates | existing boot classifier; **T12** |
@@ -112,7 +112,7 @@ Tests T1–T12 are specified in §4. All of them are read-only guest reads or ho
 
 | # | case | symptom | Windows | Linux | fix | test |
 |---|---|---|---|---|---|---|
-| A1 | **Identical starting observation** | Every clone shows the same pixels, window positions, clock and process IDs. An agent tuned on clones can rely on fixed coordinates or on a dialog never appearing | **High** on any memory restore **[I]** | **High** on L3; **Medium** on L1 (same image, but each start is a real start) | Keep R1 on cold boots (rule C, `docs/eval-runbook.md:303`) until Q4 passes and the lead rules; label every row with its start mode | **T7**; Q4's paired test |
+| A1 | **Identical starting observation** | Every clone shows the same pixels, window positions, clock and process IDs. An agent tuned on clones can rely on fixed coordinates or on a dialog never appearing | **High** on any memory restore **[I]** | **High** on L3; **Medium** on L1 (same image, but each start is a real start) | Keep R1 on cold boots (the runbook rule "Every boot must be a full cold boot (TIF-98)", `docs/eval-runbook.md:303`) until Q4 passes and the lead rules; label every row with its start mode | **T7**; Q4's paired test |
 | A2 | **Warm caches** | Apps start faster on a clone, because the file cache is warm. A cold convert right after a reset took 30.8 s and once 169.4 s (`docs/eval-runbook.md:1931`) **[M]**; a clone would not pay that. Timing-sensitive agent behaviour learned on clones fails on cold machines | **High** **[I]** | **High** on L3; L1 shares the host page cache **[I]** | Compare first-launch latency, cold vs restored (Q4); never tune timeouts on clones alone | **T12** |
 | A3 | **Environment fingerprint** | An identical, pristine image is itself detectable. Malware tells analysis sandboxes from real machines with simple decision trees over wear-and-tear artifacts (Miramirkhani et al., "Spotless Sandboxes", IEEE S&P 2017) **[P, UNVERIFIED]**. The same signals let an agent tell a restored desktop from a used one | **Medium** **[I]** | **Medium** **[I]** | Do not train or score on features that only exist on clones; Q4 should include a restored-vs-cold distinguishability check (§4, T12) | **T12** |
 | A4 | **Uptime and boot timestamps** disagree with the wall clock | After C1's resync, "last boot" and uptime counters describe the template's boot, not now | **High** on W2/W1 **[I]**; Windows' exact behaviour after `Set-Date`: UNVERIFIED | **High** on L3 (`boot_id`, uptime) **[I]** | Report start mode to the trial record; do not let tasks depend on uptime | **T2** |
@@ -127,10 +127,22 @@ Tests T1–T12 are specified in §4. All of them are read-only guest reads or ho
   On x86 it can advance the clock at restore with `clock_realtime: true`, warning that the guest
   then sees a sudden jump (`:535-542`) **[V]**. QEMU's guest agent documents the same gap after a
   load from file, and offers `guest-set-time`; on Windows the caller must pass the time (`qga/qapi-schema.json:140-162`) **[V]**.
-- **Bug reports agree.** Red Hat and Proxmox reports describe Windows guests whose clocks are
-  wrong after `loadvm` or a RAM-snapshot rollback, fixed by a guest-agent resync **[B]**
-  (bugzilla 700731, 705254, 1115340; Proxmox forum threads; a 2026 Proxmox patch that resyncs
-  through the agent after a RAM restore). Read through search summaries only.
+- **Bug reports describe the same gap, for guests in general.** All of these are **[B,
+  UNVERIFIED]**: `bugzilla.redhat.com`, `forum.proxmox.com` and `lore.proxmox.com` were refused by
+  the proxy (§7), so titles and details below come from search results, not the pages.
+  - Red Hat 705254, title per search: "Time drift on rhel5.7 guest when savevm/loadvm". A RHEL
+    5.7 guest. Search snippets say it was closed as not critical, with no fix.
+  - Red Hat 1115340, title per search: "[RFE] Clock in KVM guest is not up-to-date after
+    save-to-disk/restore". A feature request that names no guest OS.
+  - Red Hat 700731: title not confirmed. Search snippets disagree on the guest OS; they say the
+    guest was checked with `ntpdate` and that its clock recovered by itself after a few seconds.
+  - Proxmox forum thread 119831 (wrong time after a rollback) and a 2026 Proxmox patch for
+    Proxmox bug 5032 that syncs guest time through the QEMU guest agent. Of all these sources,
+    only this patch is a guest-agent resync.
+
+  None of the three Red Hat bugs is cited here as a Windows report or as a guest-agent fix. They
+  support only "a guest's clock can be wrong after a savevm/loadvm or save/restore", which
+  applies to Linux guests too.
 - **Our guest has no self-correction at all.** Windows Time is not running on the trial base
   (`scripts/trial-base/clock-capture.sh:13-14`; `build2-clock-sync.log:4, 9`) **[M]**, and NTP is
   blocked with all egress (`docs/eval-runbook.md:416`) **[M]**. So the only correction is Myco's
@@ -212,8 +224,8 @@ desktops, an agent can learn to rely on the difference. T12 turns that into a ch
 
 ## 4. Detection tests
 
-None of these was written or run. Each is a read-only guest read or a host-side check, in the
-style of `scripts/trial-base/clock-capture.sh`, which prints each command before its output.
+None of these was written or run. Each is non-destructive: T1–T10 are read-only guest reads or
+host-side checks, T11 moves the pointer and clicks, and T12 launches Calc. All follow the style of `scripts/trial-base/clock-capture.sh`, which prints each command before its output.
 Windows commands are PowerShell over `vssh`; Linux commands are shell.
 
 | test | checks | how | pass |
@@ -268,6 +280,8 @@ These would change what Myco builds, so they are proposals only.
     paper hosts (`www.usenix.org`, `pages.cs.wisc.edu`, `www3.cs.stonybrook.edu`,
     `eprint.iacr.org`) returned no response code to the same probe, so I treated them as refused
     too.
+  - `bugzilla.redhat.com`, `forum.proxmox.com` and `lore.proxmox.com` (round 3, one probe
+    each): `curl: (56) CONNECT tunnel failed, response 403`.
   - Q2's memo reports `arxiv.org` refused the same way, so I made no arXiv request. No arXiv
     number is quoted in this memo.
 - So every Microsoft and peer-reviewed claim here comes from WebSearch result summaries. Each is
@@ -306,7 +320,7 @@ These would change what Myco builds, so they are proposals only.
 - QEMU, disk images, "VM snapshots" limitations: https://gitlab.com/qemu-project/qemu/-/blob/9751c62358073580cbf330a4df22077a7c6a407c/docs/system/images.rst, lines 38-45, 77-83.
 - QEMU, network emulation (user mode, default MAC): https://gitlab.com/qemu-project/qemu/-/blob/9751c62358073580cbf330a4df22077a7c6a407c/docs/system/devices/net.rst, lines 50-65, 144.
 - QEMU, TPM emulator migration: https://gitlab.com/qemu-project/qemu/-/blob/9751c62358073580cbf330a4df22077a7c6a407c/docs/specs/tpm.rst, lines 432-440.
-- QEMU, ramfb state: https://gitlab.com/qemu-project/qemu/-/blob/9751c62358073580cbf330a4df22077a7c6a407c/hw/display/ramfb.c, lines 129-137; `hw/display/ramfb-standalone.c`, lines 19, 48-59.
+- QEMU, ramfb state: https://gitlab.com/qemu-project/qemu/-/blob/9751c62358073580cbf330a4df22077a7c6a407c/hw/display/ramfb.c, lines 129-137; `hw/display/ramfb-standalone.c`, lines 19, 48-59; commit "ramfb: add migration support": https://gitlab.com/qemu-project/qemu/-/commit/303c33e606f629c7467b457a19c53698b114ee0f.
 - QEMU guest agent, `guest-set-time`: https://gitlab.com/qemu-project/qemu/-/blob/9751c62358073580cbf330a4df22077a7c6a407c/qga/qapi-schema.json, lines 140-162.
 - Microsoft, "Virtual machine generation identifier": https://learn.microsoft.com/en-us/windows/win32/hyperv_v2/virtual-machine-generation-identifier (refused by the proxy; search summary only).
 - Microsoft, "Virtualized domain controller architecture": https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/get-started/virtual-dc/virtualized-domain-controller-architecture (search summary only).
@@ -315,10 +329,10 @@ These would change what Myco builds, so they are proposals only.
 - Microsoft, Windows 10 RNG whitepaper, as quoted in the Linux vmgenid discussion: https://lore.kernel.org/lkml/20220223131231.403386-3-Jason@zx2c4.com/ (search summary only).
 
 **Bug reports and mailing lists [B]** (all read through search summaries)
-- Red Hat bugzilla, Windows guest clock after savevm/loadvm: https://bugzilla.redhat.com/show_bug.cgi?id=700731, https://bugzilla.redhat.com/show_bug.cgi?id=705254, https://bugzilla.redhat.com/show_bug.cgi?id=1115340.
-- Proxmox forum, wrong time after rollback: https://forum.proxmox.com/threads/wrong-time-after-rollback-quick-sync-possible.119831/; Proxmox patch, clock resync after RAM restore: https://lore.proxmox.com/all/20260703141232.272895-4-j.klocker@proxmox.com/.
+- Red Hat bugzilla, guest clock after savevm/loadvm or save/restore (705254 a RHEL 5.7 guest; 1115340 no guest OS named; 700731 guest OS not confirmed; all UNVERIFIED, §3.1): https://bugzilla.redhat.com/show_bug.cgi?id=700731, https://bugzilla.redhat.com/show_bug.cgi?id=705254, https://bugzilla.redhat.com/show_bug.cgi?id=1115340.
+- Proxmox forum, wrong time after rollback: https://forum.proxmox.com/threads/wrong-time-after-rollback-quick-sync-possible.119831/; Proxmox patch for bug 5032, guest time sync through the guest agent (UNVERIFIED, §3.1): https://lore.proxmox.com/all/20260703141232.272895-4-j.klocker@proxmox.com/.
 - QEMU issue 1860, virtio-gpu black screen after S3 resume: https://gitlab.com/qemu-project/qemu/-/issues/1860.
-- Red Hat bugzilla, Windows guest resolution after S4 resume: https://bugzilla.redhat.com/show_bug.cgi?id=947305 (which of the summarized reports this ID is: UNVERIFIED).
+- Red Hat bugzilla, Windows guest resolution after S4 resume: https://bugzilla.redhat.com/show_bug.cgi?id=947305 (UNVERIFIED: the host was refused; the ID and its 640×480 report come from search results).
 - libvirt, regenerate genid on snapshot revert: https://listman.redhat.com/archives/libvir-list/2018-May/166465.html.
 - UTM issue 7989, live snapshots on the wizard-default Windows VM: https://github.com/utmapp/UTM/issues/7989 (as quoted in `docs/env/windows.md:270-280`).
 
