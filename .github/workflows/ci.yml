@@ -30,6 +30,9 @@ jobs:
   # changed paths, labels and stated tier. Required jobs never skip at the job level:
   # they always start, report under their unchanged names, and run everything when this
   # job fails or is skipped (fail safe). Path classes: scripts/ci-plan.py, docs/ci.md.
+  # #837: every key and step of this job is pinned verbatim in test/ci-hygiene/test_ci_plan.py
+  # (PLAN_JOB). `python3 -I` keeps scripts/ off sys.path, so a file there named like a
+  # standard module (scripts/json.py) cannot run inside the planner and print `mode=docs`.
   plan:
     name: ci plan (path classes)
     runs-on: ubuntu-latest
@@ -60,7 +63,7 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
-        run: python3 scripts/ci-plan.py
+        run: python3 -I scripts/ci-plan.py
 
   # TIF-206: a key must never reach the repo. Scans only the commits this PR or push
   # adds (older history predates the scanner), with findings REDACTED in the log.
@@ -178,9 +181,44 @@ jobs:
           echo "mode: $mode, launcher: $launcher"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          # targeted mode diffs against the PR base (`vitest run --changed`).
-          fetch-depth: ${{ env.MODE == 'targeted' && '0' || '1' }}
+          # targeted mode diffs against the PR base (`vitest run --changed`), and docs mode
+          # checks the diff itself in the next step (#837).
+          fetch-depth: ${{ (env.MODE == 'targeted' || env.MODE == 'docs') && '0' || '1' }}
           persist-credentials: false
+      # #837, defence in depth: docs mode skips typecheck, lint, the test suite and build, so
+      # this job reads the diff itself, without the plan's outputs or any repo file. Docs
+      # mode stands only when every changed path is a `.md` file outside the code roots;
+      # anything else, an empty diff, or a diff it cannot read runs the full suite.
+      - name: Docs mode only for a docs-only diff
+        if: env.MODE == 'docs'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # The base must be a bare hex SHA before git sees it (no option, no second line).
+          # Line output, not -z: git quotes a path holding a newline, a quote or a non-ASCII
+          # byte, so such a path ends in `"` and never passes as `.md`. --no-renames lists
+          # both sides of a move, so `src/x.ts` -> `docs/x.md` shows `src/x.ts`.
+          mode=docs
+          changed=""
+          if ! [[ "$BASE_SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
+            mode=full
+          elif ! changed=$(git diff --name-only --no-renames "$BASE_SHA" HEAD); then
+            mode=full
+          fi
+          if [ "$mode" = docs ]; then
+            while IFS= read -r path; do
+              case "$path" in
+                .github/* | .githooks/* | src/* | viewer/src/* | scripts/* | schemas/* | agent/* | runtime/*) mode=full ;;
+                *.md) ;;
+                *) mode=full ;;
+              esac
+            done <<< "$changed"
+          fi
+          if [ "$mode" != docs ]; then
+            echo "::warning::plan mode 'docs', but the diff is not docs only or cannot be read: running the full suite (fail safe)"
+            echo "MODE=full" >> "$GITHUB_ENV"
+          fi
+          echo "docs-only diff check: $mode"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
@@ -314,9 +352,44 @@ jobs:
           echo "mode: $mode, launcher: $launcher"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          # targeted mode diffs against the PR base (`vitest run --changed`).
-          fetch-depth: ${{ env.MODE == 'targeted' && '0' || '1' }}
+          # targeted mode diffs against the PR base (`vitest run --changed`), and docs mode
+          # checks the diff itself in the next step (#837).
+          fetch-depth: ${{ (env.MODE == 'targeted' || env.MODE == 'docs') && '0' || '1' }}
           persist-credentials: false
+      # #837, defence in depth: docs mode skips typecheck, lint, the test suite and build, so
+      # this job reads the diff itself, without the plan's outputs or any repo file. Docs
+      # mode stands only when every changed path is a `.md` file outside the code roots;
+      # anything else, an empty diff, or a diff it cannot read runs the full suite.
+      - name: Docs mode only for a docs-only diff
+        if: env.MODE == 'docs'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # The base must be a bare hex SHA before git sees it (no option, no second line).
+          # Line output, not -z: git quotes a path holding a newline, a quote or a non-ASCII
+          # byte, so such a path ends in `"` and never passes as `.md`. --no-renames lists
+          # both sides of a move, so `src/x.ts` -> `docs/x.md` shows `src/x.ts`.
+          mode=docs
+          changed=""
+          if ! [[ "$BASE_SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
+            mode=full
+          elif ! changed=$(git diff --name-only --no-renames "$BASE_SHA" HEAD); then
+            mode=full
+          fi
+          if [ "$mode" = docs ]; then
+            while IFS= read -r path; do
+              case "$path" in
+                .github/* | .githooks/* | src/* | viewer/src/* | scripts/* | schemas/* | agent/* | runtime/*) mode=full ;;
+                *.md) ;;
+                *) mode=full ;;
+              esac
+            done <<< "$changed"
+          fi
+          if [ "$mode" != docs ]; then
+            echo "::warning::plan mode 'docs', but the diff is not docs only or cannot be read: running the full suite (fail safe)"
+            echo "MODE=full" >> "$GITHUB_ENV"
+          fi
+          echo "docs-only diff check: $mode"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
