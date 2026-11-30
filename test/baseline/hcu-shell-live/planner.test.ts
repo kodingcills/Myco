@@ -322,6 +322,17 @@ describe("auth, credit, billing, quota and usage-limit faults fail closed (round
       for (const code of [0, 1, null])
         expect([code, codeOf(await haltOf(out, "", code))]).toEqual([code, "planner-api-key-path"]);
     });
+    // #997 B2 (#882 round-3 verifier, mutant Z4): the raw scan includes the unterminated last
+    // line, so a stream torn inside its only line, right after the source value, still halts.
+    it("a stream torn inside its only line, after a non-none source, halts", async () => {
+      const line = stream(init({ apiKeySource: "ANTHROPIC_API_KEY" }));
+      const value = '"apiKeySource":"ANTHROPIC_API_KEY"';
+      const out = line.slice(0, line.indexOf(value) + value.length);
+      expect(out.endsWith(value)).toBe(true);
+      expect(out).not.toContain("\n");
+      for (const code of [0, 1, null])
+        expect([code, codeOf(await haltOf(out, "", code))]).toEqual([code, "planner-api-key-path"]);
+    });
     it("the key quoted inside an agent's text is not an API-key halt", async () => {
       const out = `${stream(init(), result('{"apiKeySource":"ANTHROPIC_API_KEY"}'))}not json`;
       expect(out).toContain('\\"apiKeySource\\"');

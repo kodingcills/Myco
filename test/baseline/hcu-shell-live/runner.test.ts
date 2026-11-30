@@ -960,6 +960,31 @@ describe("a torn ledger tail is closed before the next append (#608 F1)", () => 
       code: "ledger-corrupt",
     });
   });
+  // #997 B1 (#882 round-3 verifier, mutant Z1): only the line DIRECTLY before a marker is
+  // excused. A non-JSON line two lines before a marker is still corruption.
+  it("a non-JSON line two lines before a marker is ledger-corrupt", async () => {
+    const dir = tmp();
+    await run(dir, fakeRun(), { maxTrials: 1 });
+    const path = join(dir, LEDGER_FILE);
+    writeFileSync(path, `${readFileSync(path, "utf8")}{"type":"sta`);
+    await run(dir, fakeRun(), { resume: true, maxTrials: 1 });
+    const lines = readFileSync(path, "utf8").split("\n");
+    const m = lines.findIndex((l) => l.includes('"torn-previous-line"'));
+    expect(lines[m - 1]).toBe('{"type":"sta');
+    // Control: torn line, marker reads cleanly.
+    expect(readLedger(dir).filter((r) => r.type === "decided")).toHaveLength(2);
+    lines.splice(m - 1, 0, "garbage");
+    expect(lines.slice(m - 1, m + 2)).toEqual([
+      "garbage",
+      '{"type":"sta',
+      expect.stringContaining('"torn-previous-line"'),
+    ]);
+    writeFileSync(path, lines.join("\n"));
+    expect(() => readLedger(dir)).toThrow(expect.objectContaining({ code: "ledger-corrupt" }));
+    await expect(run(dir, fakeRun(), { resume: true })).rejects.toMatchObject({
+      code: "ledger-corrupt",
+    });
+  });
   // #882 round-2 verifier non-blocking (round-1 probe V4): a crash inside the closing write,
   // mid-marker, leaves the torn line unclosed: ledger-corrupt, as the runbook says.
   it("a closing write torn in the middle of the marker is ledger-corrupt", async () => {
