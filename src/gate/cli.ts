@@ -34,6 +34,15 @@ export const EXIT_REFUTED = 1;
 export const EXIT_UNCERTAIN = 2;
 export const EXIT_USAGE = 3;
 
+/**
+ * `check`'s one message for a harness failure (#815 F4): stdout could not be written (a full
+ * disk, `/dev/full`, a reader that closed its end: EPIPE), the working directory is gone
+ * (`process.cwd()` throws), or anything else threw outside the gate's own decision. It is
+ * `uncertain`, exit 2, never 1 (an outcome code) and never 3; it quotes nothing, so it names
+ * no host path, and Node's crash dump is never printed.
+ */
+export const CHECK_FAILED_TEXT = "myco-gate: the check could not be completed; uncertain\n";
+
 export const USAGE = `usage:
   myco-gate check --evidence-root <dir> --task <id> --run <id> [--claim <text>] [options]
   myco-gate mcp   --evidence-root <dir> --task <id> --run <id> [options]
@@ -53,7 +62,7 @@ operator options (check, mcp):
                          evidence refuses rows recorded with corrections on
   --json                 check: print the GateResult as JSON
 
-exit (check): 0 verified, 1 refuted, 2 uncertain, 3 usage
+exit (check): 0 verified, 1 refuted, 2 uncertain (also a harness failure), 3 usage
 exit (mcp):   0 when stdin closes, 3 usage
 exit (demo):  0 when every scenario behaves as expected, 1 otherwise, 3 usage
 
@@ -123,7 +132,14 @@ function operatorGate(flags: Flags, stderr: Writable) {
   if (root === undefined) throw new UsageError("--evidence-root is required");
   const entries: TaskEntry[] = flags.has("--no-builtin") ? [] : builtinTasks();
   const tasksFile = str(flags, "--tasks");
-  if (tasksFile !== undefined) entries.push(...loadTasksFile(tasksFile));
+  if (tasksFile !== undefined) {
+    // An operator input error, as before; a non-regular file (#815 F2) is refused at once.
+    try {
+      entries.push(...loadTasksFile(tasksFile));
+    } catch (error) {
+      throw new UsageError(error instanceof Error ? error.message : String(error));
+    }
+  }
   if (entries.length === 0)
     throw new UsageError("no tasks registered (--no-builtin without --tasks)");
   const audit = str(flags, "--audit");
@@ -271,7 +287,64 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
       io.stderr.write(`myco-gate: ${error.message}\n`);
       return EXIT_USAGE;
     }
+    if (command === "check") {
+      // #815 F4: a harness failure is uncertain with fixed text; the error names host paths.
+      try {
+        io.stderr.write(CHECK_FAILED_TEXT);
+      } catch {
+        // stderr is gone too: the exit code still says uncertain.
+      }
+      return EXIT_UNCERTAIN;
+    }
     io.stderr.write(`myco-gate: ${String(error)}\n`);
     return EXIT_USAGE;
+  }
+}
+
+/** What the entry script hands over of its process: the streams and the exit code. */
+export interface GateProcess {
+  readonly stdin: Readable;
+  readonly stdout: Writable;
+  readonly stderr: Writable;
+  exitCode: number | string | null | undefined;
+}
+
+/**
+ * The entry script's whole run (`scripts/myco-gate.ts`): sets `proc.exitCode`. For `check`
+ * (#815 F4) it never rejects: an `error` event on stdout (a full disk, `/dev/full`, EPIPE)
+ * or on stderr, or a rejected `main`, makes the run uncertain, exit 2, never 1 and never
+ * Node's crash dump, which names host paths. A stdout error prints `CHECK_FAILED_TEXT` once
+ * on stderr; a stderr error prints nothing. An error after the verdict was written still
+ * sets exit 2: the verdict was not delivered. `mcp` and `demo` are unchanged.
+ */
+export async function gateProcess(
+  argv: readonly string[],
+  proc: GateProcess,
+  run: typeof main = main,
+): Promise<void> {
+  const io = { stdin: proc.stdin, stdout: proc.stdout, stderr: proc.stderr };
+  if (argv[0] !== "check") {
+    proc.exitCode = await run(argv, io);
+    return;
+  }
+  let failed = false;
+  const fail = (say: boolean) => {
+    proc.exitCode = EXIT_UNCERTAIN;
+    if (failed) return;
+    failed = true;
+    if (!say) return;
+    try {
+      proc.stderr.write(CHECK_FAILED_TEXT);
+    } catch {
+      // stderr is gone too: the exit code still says uncertain.
+    }
+  };
+  proc.stdout.on("error", () => fail(true));
+  proc.stderr.on("error", () => fail(false));
+  try {
+    const code = await run(argv, io);
+    if (!failed) proc.exitCode = code;
+  } catch {
+    fail(true);
   }
 }
