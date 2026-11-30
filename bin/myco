@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 set -e
 
+# A working directory deleted before the start (#831 item 1): npx, tsx and esbuild would crash
+# while loading, with stack traces that name host paths. Exit 2 (uncertain) with fixed text
+# instead, before any of them runs. The text names no path: not the working directory, not $0.
+# `pwd -P` asks the system for the physical directory (getcwd), which fails once it is deleted.
+if ! pwd -P >/dev/null 2>&1; then
+  if [ "$1" = "verify" ]; then
+    echo "myco verify: the run could not be verified; uncertain" >&2
+  else
+    echo "myco: the working directory does not exist; uncertain" >&2
+  fi
+  exit 2
+fi
+
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$DIR/.." && pwd)"
 
