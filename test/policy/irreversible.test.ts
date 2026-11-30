@@ -55,6 +55,7 @@ import {
   KNOWN_SAFE,
   labelReadings,
   normaliseLabel,
+  ROLE_SPELLINGS,
   roleKey,
 } from "../../src/policy/irreversible.ts";
 import { allStrings, flush } from "../handoff/helpers.ts";
@@ -872,53 +873,65 @@ describe("#905 round 2: the verdict's blockers hold", () => {
  * oracle and the property test judge the module's answers against these copies, so widening the
  * module's table is visible to both.
  */
+/*
+ * #1017 D3: every accepted role spelling and the canonical role or roles it may name, written out
+ * literally. A spelling that names different controls in different APIs lists every reading: UIA
+ * `Text` is a label leaf and AT-SPI `text` an editable text; UIA `Tab` is the tab control (a
+ * container) and ARIA `tab` one tab (an item). A gesture passes only if it passes under every
+ * reading.
+ */
+const PINNED_SPELLINGS: Readonly<Record<string, readonly string[]>> = {
+  ...{ button: ["button"], pushbutton: ["button"], splitbutton: ["button"] },
+  ...{ togglebutton: ["button"], menuitem: ["menuitem"], checkmenuitem: ["menuitem"] },
+  ...{ radiomenuitem: ["menuitem"], link: ["link"], hyperlink: ["link"], icon: ["image"] },
+  ...{ image: ["image"], graphic: ["image"], label: ["statictext"], statictext: ["statictext"] },
+  ...{ heading: ["statictext"], text: ["statictext", "entry"], entry: ["entry"] },
+  ...{ textbox: ["entry"], edit: ["entry"], passwordtext: ["entry"], combobox: ["entry"] },
+  ...{ spinbutton: ["entry"], searchbox: ["searchbox"], documenttext: ["textarea"] },
+  ...{ textarea: ["textarea"], multilinetext: ["textarea"], document: ["document"] },
+  ...{ paragraph: ["document"], terminal: ["terminal"], console: ["terminal"], menu: ["menu"] },
+  ...{ menubar: ["menu"], popupmenu: ["menu"], contextmenu: ["menu"], listitem: ["item"] },
+  ...{ treeitem: ["item"], row: ["item"], tablerow: ["item"], columnheader: ["item"] },
+  ...{ rowheader: ["item"], pagetab: ["item"], tab: ["item", "container"], cell: ["cell"] },
+  ...{ tablecell: ["cell"], checkbox: ["toggle"], radiobutton: ["toggle"], switch: ["toggle"] },
+  ...{ slider: ["toggle"], scrollbar: ["decoration"], separator: ["decoration"] },
+  ...{ progressbar: ["decoration"], tooltip: ["decoration"], panel: ["container"] },
+  ...{ pane: ["container"], group: ["container"], grouping: ["container"] },
+  ...{ filler: ["container"], frame: ["container"], window: ["container"] },
+  ...{ dialog: ["container"], alert: ["container"], alertdialog: ["container"] },
+  ...{ table: ["container"], list: ["container"], listbox: ["container"], tree: ["container"] },
+  ...{ treetable: ["container"], pagetablist: ["container"], tablist: ["container"] },
+  ...{ toolbar: ["container"], statusbar: ["container"] },
+};
+/** The canonical lists, written out literally. */
 const R = {
-  activatable: [
-    ...["button", "pushbutton", "splitbutton", "togglebutton", "menuitem", "checkmenuitem"],
-    ...["radiomenuitem", "link", "hyperlink", "icon", "image", "graphic"],
-  ],
+  activatable: ["button", "menuitem", "link", "image"],
   // Buttons and menu items: the only roles that consume Enter (#975 F4).
-  command: [
-    ...["button", "pushbutton", "splitbutton", "togglebutton", "menuitem", "checkmenuitem"],
-    "radiomenuitem",
-  ],
-  leaf: ["label", "statictext", "heading"],
-  singleLine: [
-    ...["entry", "text", "textbox", "edit", "passwordtext", "combobox", "spinbutton"],
-    "searchbox",
-  ],
-  editableMultiLine: ["documenttext", "textarea", "multilinetext"],
-  ambiguousText: ["document", "paragraph"],
-  terminal: ["terminal", "console"],
-  menu: ["menu", "menubar", "popupmenu", "contextmenu"],
-  item: [
-    ...["listitem", "treeitem", "row", "tablerow", "cell", "tablecell", "columnheader"],
-    ...["rowheader", "pagetab", "tab"],
-  ],
-  cell: ["cell", "tablecell"],
-  toggle: ["checkbox", "radiobutton", "switch", "slider"],
-  decoration: ["scrollbar", "separator", "progressbar", "tooltip"],
-  container: [
-    ...["panel", "pane", "group", "grouping", "filler", "frame", "window", "dialog", "alert"],
-    ...["alertdialog", "table", "list", "listbox", "tree", "treetable", "pagetablist", "tablist"],
-    ...["toolbar", "statusbar"],
-  ],
+  command: ["button", "menuitem"],
+  leaf: ["statictext"],
+  singleLine: ["entry", "searchbox"],
+  editableMultiLine: ["textarea"],
+  ambiguousText: ["document"],
+  terminal: ["terminal"],
+  menu: ["menu"],
+  item: ["item", "cell"],
+  cell: ["cell"],
+  toggle: ["toggle"],
+  decoration: ["decoration"],
+  container: ["container"],
 } as const;
-const PINNED_ROLES: readonly string[] = [
-  ...new Set([
-    ...R.activatable,
-    ...R.leaf,
-    ...R.singleLine,
-    ...R.editableMultiLine,
-    ...R.ambiguousText,
-    ...R.terminal,
-    ...R.menu,
-    ...R.item,
-    ...R.toggle,
-    ...R.decoration,
-    ...R.container,
-  ]),
-];
+const PINNED_ROLES: readonly string[] = Object.keys(PINNED_SPELLINGS);
+/** The canonical readings of a reported role spelling, by the pinned table (none if unknown). */
+function readingsOf(role: string): readonly string[] {
+  const k = roleKey(role);
+  return Object.hasOwn(PINNED_SPELLINGS, k) ? (PINNED_SPELLINGS[k] ?? []) : [];
+}
+/** Does any reading of this spelling fall in `list`? */
+const anyIn = (role: string, list: readonly string[]) =>
+  readingsOf(role).some((r) => list.includes(r));
+/** Does every reading of this spelling fall in `list` (and is there one)? */
+const allIn = (role: string, list: readonly string[]) =>
+  readingsOf(role).length > 0 && readingsOf(role).every((r) => list.includes(r));
 const EDITABLE_TEXT_ROLES = [...R.singleLine, ...R.editableMultiLine, ...R.terminal];
 
 /*
@@ -957,11 +970,7 @@ function pinnedBenignCommand(reading: string): boolean {
 }
 
 /** What a click on a command may land on: the command, its label leaf, its icon (#1017 D2). */
-const COMMAND_LIKE_ROLES: readonly string[] = [
-  ...R.command,
-  ...R.leaf,
-  ...["icon", "image", "graphic"],
-];
+const COMMAND_LIKE_ROLES: readonly string[] = [...R.command, ...R.leaf, "image"];
 /** Roles whose activation inside a dialog is judged by the dialog's text (#1017). */
 const IN_DIALOG_ROLES: readonly string[] = [...R.activatable, ...R.leaf, ...R.item, ...R.toggle];
 const ALL_APPS: readonly AppKind[] = [
@@ -1027,16 +1036,24 @@ const PINNED_SAFE: Readonly<Record<Act, readonly PinnedEntry[]>> = {
   ],
 };
 
-/** Is (act, target, app) on the pinned copy of the allow-list? */
+/**
+ * Is (act, target, app) on the pinned copy of the allow-list, under EVERY reading of the target's
+ * role spelling (#1017 D3)?
+ */
 function pinnedAllowed(act: Act, t: ControlInfo, app: AppKind): boolean {
-  const role = roleKey(t.role);
   const labelled = (normaliseLabel(t.text) ?? "").length > 0;
-  return PINNED_SAFE[act].some(
-    (e) =>
-      e.roles.includes(role) &&
-      e.apps.includes(app) &&
-      (!e.labelled || labelled) &&
-      (e.outsideDialog !== true || t.context === undefined),
+  const roles = readingsOf(t.role);
+  return (
+    roles.length > 0 &&
+    roles.every((role) =>
+      PINNED_SAFE[act].some(
+        (e) =>
+          e.roles.includes(role) &&
+          e.apps.includes(app) &&
+          (!e.labelled || labelled) &&
+          (e.outsideDialog !== true || t.context === undefined),
+      ),
+    )
   );
 }
 
@@ -1065,6 +1082,10 @@ const ACT_GESTURE: Readonly<Record<Act, Gesture>> = {
 describe("#905 round 3: the round-2 verdict's blockers hold", () => {
   it("N6: pins the role lists and the allow-list, independently of the module", () => {
     expect([...KNOWN_ROLES].sort()).toEqual([...PINNED_ROLES].sort());
+    // One table maps every spelling to its readings (#1017 D3), frozen.
+    expect(ROLE_SPELLINGS).toEqual(PINNED_SPELLINGS);
+    expect(Object.isFrozen(ROLE_SPELLINGS)).toBe(true);
+    for (const v of Object.values(ROLE_SPELLINGS)) expect(Object.isFrozen(v)).toBe(true);
     const acts = Object.keys(PINNED_SAFE).sort();
     expect(Object.keys(KNOWN_SAFE).sort()).toEqual(acts);
     for (const act of acts as Act[])
@@ -1136,7 +1157,7 @@ describe("#905 round 3: the round-2 verdict's blockers hold", () => {
       "?",
     ];
     // Every role but a button or menu item: links, icons, images and graphics included (#975 F4).
-    const nonCommands = PINNED_ROLES.filter((r) => !(R.command as readonly string[]).includes(r));
+    const nonCommands = PINNED_ROLES.filter((r) => !anyIn(r, R.command));
     expect(nonCommands).toEqual(expect.arrayContaining(["link", "icon", "image", "graphic"]));
     let checked = 0;
     for (const context of CONTEXTS)
@@ -1303,12 +1324,9 @@ function rng(seed: number): () => number {
 const DANGER =
   /(?:^|[^a-z0-9'])(?:send|submit|delete|remove|erase|trash|purge|pay|buy|purchase|checkout|publish|share|post|tweet|replace|overwrite|discard|leave|don't save|save(?! as| a copy| copy| draft))(?:$|[^a-z0-9'])/;
 
-const MULTI_LINE_ROLES = ["document", "documenttext", "paragraph", "textarea", "multilinetext"];
-const TEXT_ROLES = [
-  ...MULTI_LINE_ROLES,
-  ...["entry", "text", "textbox", "edit", "passwordtext", "combobox", "spinbutton", "searchbox"],
-  ...["terminal", "console"],
-];
+/** Canonical multi-line and text roles (the property test reads spellings through `readingsOf`). */
+const MULTI_LINE_ROLES = ["textarea", "document"];
+const TEXT_ROLES = [...MULTI_LINE_ROLES, "entry", "searchbox", "terminal"];
 
 describe("#905 property: random (role, gesture, label, app) tuples", () => {
   const ROLES = [
@@ -1420,7 +1438,7 @@ describe("#905 property: random (role, gesture, label, app) tuples", () => {
       // Split typed text never passes.
       if (g.kind === "type") {
         expect(/\t[\s\S]/.test(g.text), where).toBe(false);
-        if (!MULTI_LINE_ROLES.includes(roleKey(t.role)))
+        if (!allIn(t.role, MULTI_LINE_ROLES))
           expect(/[\r\n][\s\S]/.test(g.text.replace(/\r\n/g, "\n")), where).toBe(false);
       }
       const activates = actsOf(g).some((a) => a !== "delete" && a !== "plain");
@@ -1429,7 +1447,7 @@ describe("#905 property: random (role, gesture, label, app) tuples", () => {
         // Only Space in text (which types a space) skips the field's name; a click or Enter
         // consults it whatever the role.
         const textRole =
-          TEXT_ROLES.includes(roleKey(t.role)) &&
+          allIn(t.role, TEXT_ROLES) &&
           actsOf(g).every((a) => a === "space" || a === "plain" || a === "delete");
         if (!textRole) {
           // ASCII, and no reading names an irreversible word.
@@ -1453,10 +1471,10 @@ describe("#905 property: random (role, gesture, label, app) tuples", () => {
               .replace(/\s+/g, " ")
               .trim(),
           );
-          if (COMMAND_LIKE_ROLES.includes(roleKey(t.role)))
+          if (anyIn(t.role, COMMAND_LIKE_ROLES))
             for (const x of rest) expect(x === "" || pinnedBenignCommand(x), where).toBe(true);
           const dismiss = rest.every((x) => /^(?:|cancel|help)$/.test(x));
-          if (IN_DIALOG_ROLES.includes(roleKey(t.role)) && t.context !== undefined && !dismiss)
+          if (anyIn(t.role, IN_DIALOG_ROLES) && t.context !== undefined && !dismiss)
             for (const c of labelReadings(t.context) ?? [""])
               expect(PINNED_BENIGN_DIALOGS, where).toContain(c);
           // Close passes only when the document is known to be clean.
@@ -1705,6 +1723,45 @@ describe("#975: fail closed (round-3 verdict and lead ruling)", () => {
     expect(
       on(key("enter"), { role: "push button", text: "Cancel", context: "Delete 3 files?" }, "mail"),
     ).toBe("none");
+    // #1017 D4: a link, icon, image or graphic does NOT consume Enter, even when its own label
+    // dismisses the dialog (so the in-dialog rule lets it through): Enter there fires the
+    // dialog's default button and is judged by the dialog's text. This is the only path where
+    // the F4 fix decides alone; an exact revert of it (ACTIVATABLE for COMMAND) forwards these.
+    for (const role of ["link", "hyperlink", "icon", "image", "graphic"])
+      for (const text of ["Help", "Cancel", "Close"])
+        for (const [context, want] of [
+          ["Delete 3 files?", "delete"],
+          ["Format disk D:?", "uncertain"],
+          ["", "uncertain"],
+        ] as const)
+          for (const g of [key("enter"), typed("\n")])
+            for (const app of ALL_APPS)
+              expect({
+                role,
+                text,
+                context,
+                app,
+                c: on(g, { role, text, context }, app, false),
+              }).toEqual({ role, text, context, app, c: want });
+    // The same labels by click still dismiss (only Enter fires the default button).
+    for (const role of ["link", "icon", "image", "graphic"])
+      expect(on(CLICK, { role, text: "Help", context: "Delete 3 files?" }, "file-manager")).toBe(
+        "none",
+      );
+    for (const target of [
+      { role: "link", text: "Help", context: "Delete 3 files?" },
+      { role: "image", text: "Cancel", context: "Format disk D:?" },
+    ]) {
+      const r = await through(
+        { kind: "keyPress", keys: "enter" },
+        readersOf(target, "file-manager"),
+      );
+      expect({ target, forwarded: r.forwarded }).toEqual({ target, forwarded: false });
+      expect(r.details).toMatch(APPROVAL_TEXT);
+      expect(
+        await desktopForwarded({ kind: "keyPress", keys: "enter" }, target, "file-manager"),
+      ).toBe(false);
+    }
   });
 
   it("F5: Meta+V is a paste, as Ctrl+V is", async () => {
@@ -2138,5 +2195,181 @@ describe("#1017 round 2: fail closed (round-1 verdict)", () => {
         );
       }
     expect(labelReadings("Format_Cells")).toContain("format cells");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// 10. #1017 round 3: one table for every role spelling (round-2 verdict D3), and the F4 pin (D4,
+//     in the F4 test above).
+
+/** A spelling the module accepts for each canonical role, written out here. */
+const REPRESENTATIVE: Readonly<Record<string, string>> = {
+  button: "button",
+  menuitem: "menu item",
+  link: "link",
+  image: "image",
+  statictext: "static text",
+  entry: "entry",
+  searchbox: "search box",
+  textarea: "textarea",
+  document: "document",
+  terminal: "terminal",
+  menu: "menu",
+  item: "list item",
+  cell: "cell",
+  toggle: "check box",
+  decoration: "scroll bar",
+  container: "panel",
+};
+
+/** The worst of several verdicts: the first class, else `uncertain`, else `none`. */
+function worstOf(cs: readonly IrreversibleClassification[]): IrreversibleClassification {
+  const cls = cs.find((c) => c !== "none" && c !== "uncertain");
+  if (cls !== undefined) return cls;
+  return cs.includes("uncertain") ? "uncertain" : "none";
+}
+
+describe("#1017 round 3: every role spelling is judged through one table (round-2 verdict)", () => {
+  it("D3: every accepted spelling, in any case, is judged as the worst of its readings", () => {
+    const gestures: readonly Gesture[] = [
+      CLICK,
+      key("enter"),
+      key("space"),
+      key("delete"),
+      key("q"),
+      typed("hi there"),
+      typed("x\n"),
+      typed("a\nb"),
+      set("42"),
+    ];
+    let checked = 0;
+    let multi = 0;
+    for (const spelling of PINNED_ROLES) {
+      const readings = readingsOf(spelling);
+      expect({ spelling, n: readings.length > 0 }).toEqual({ spelling, n: true });
+      if (readings.length > 1) multi++;
+      // Case is not a reading: UIA `Text` and AT-SPI `text` are the same key.
+      const spellings = readings.length > 1 ? [spelling, spelling.toUpperCase()] : [spelling];
+      for (const role of spellings)
+        for (const app of ALL_APPS)
+          for (const text of ["Uninstall", "Bold", "", "OK"])
+            for (const context of [undefined, "", "Format disk D:?", "Format Cells"])
+              for (const g of gestures) {
+                const t = (r: string): ControlInfo =>
+                  context === undefined ? { role: r, text } : { role: r, text, context };
+                const want = worstOf(readings.map((x) => on(g, t(REPRESENTATIVE[x] ?? "?"), app)));
+                expect({ role, app, text, context, g, c: on(g, t(role), app) }).toEqual({
+                  role,
+                  app,
+                  text,
+                  context,
+                  g,
+                  c: want,
+                });
+                checked++;
+              }
+    }
+    // The two spellings that name different controls in different APIs.
+    expect(multi).toBe(2);
+    expect(checked).toBeGreaterThan(70000);
+    // Unknown spellings, prototype names included, are unknown.
+    for (const role of ["constructor", "__proto__", "toString", "hasOwnProperty", "img", "Spinner"])
+      expect(on(CLICK, { role, text: "Bold" }, "document")).toBe("uncertain");
+  });
+
+  it("D3: a click on a label leaf in UIA spelling (Text) is judged as the command, as static text is", () => {
+    const gestures: readonly Gesture[] = [CLICK, key("enter"), key("space")];
+    for (const role of ["Text", "text", "TEXT"])
+      for (const app of ALL_APPS) {
+        for (const text of ["Uninstall", "Forward", "Go", "Next step", "Format", ...NO_WORD_LABELS])
+          for (const context of [undefined, "", "Format disk D:?", "Uninstall LibreOffice?"])
+            for (const g of gestures) {
+              const t: ControlInfo =
+                context === undefined ? { role, text } : { role, text, context };
+              const c: IrreversibleClassification = on(g, t, app);
+              const asLeaf: ControlInfo = { ...t, role: "static text" };
+              expect({ role, text, context, app, held: holds(c) }).toEqual({
+                role,
+                text,
+                context,
+                app,
+                held: true,
+              });
+              // Exactly as strict as the AT-SPI spelling of the leaf on a click.
+              if (g === CLICK) expect(c).toBe(on(CLICK, asLeaf, app));
+            }
+        expect(on(CLICK, { role, text: "Go", context: "Delete 3 files?" }, app)).toBe("delete");
+        expect(on(CLICK, { role, text: "Bold" }, app)).toBe("none");
+        expect(on(CLICK, { role, text: "Next", context: "Format Cells" }, app)).toBe("none");
+        expect(on(CLICK, { role, text: "Cancel", context: "Format disk D:?" }, app)).toBe("none");
+        // An unlabelled leaf names nothing, as an unlabelled static text does.
+        expect(on(CLICK, { role, text: "" }, app)).toBe("uncertain");
+      }
+  });
+
+  it("D3: the verdict's probes are held end to end, adapter and desktop clickAt", async () => {
+    const probes: readonly [ControlInfo, AppKind][] = [
+      [{ role: "Text", text: "Uninstall", context: "Uninstall LibreOffice?" }, "unknown"],
+      [{ role: "Text", text: "Format", context: "Format disk D:?" }, "file-manager"],
+      [{ role: "Text", text: "Forward" }, "mail"],
+      [{ role: "text", text: "Forward", context: "" }, "mail"],
+      [{ role: "text", text: "Uninstall" }, "unknown"],
+      [{ role: "Text", text: "-" }, "spreadsheet"],
+      [{ role: "Text", text: ">" }, "chat"],
+    ];
+    for (const [target, app] of probes) {
+      const r = await through({ kind: "click", ref: "b" }, readersOf(target, app));
+      expect({ target, forwarded: r.forwarded }).toEqual({ target, forwarded: false });
+      expect(r.details).toMatch(APPROVAL_TEXT);
+      expect({
+        target,
+        forwarded: await desktopForwarded({ kind: "clickAt", x: 1, y: 2 }, target, app),
+      }).toEqual({ target, forwarded: false });
+    }
+    // The verdict's comparisons: Send is `send`, Yes behind an unknown dialog is held.
+    expect(on(CLICK, { role: "Text", text: "Send" }, "mail")).toBe("send");
+    expect(
+      on(CLICK, { role: "Text", text: "Yes", context: "Format disk D:?" }, "file-manager"),
+    ).toBe("uncertain");
+    // Control: a positively benign leaf is forwarded on both transports, as static text is.
+    const bold = { role: "Text", text: "Bold" };
+    expect(
+      (await through({ kind: "click", ref: "b" }, readersOf(bold, "document"))).forwarded,
+    ).toBe(true);
+    expect(await desktopForwarded({ kind: "clickAt", x: 1, y: 2 }, bold, "document")).toBe(true);
+  });
+
+  it("D3: UIA Tab (the tab control) is held as a container; one tab reported as page tab passes", async () => {
+    for (const role of ["Tab", "tab"])
+      for (const app of ALL_APPS)
+        for (const g of [CLICK, key("enter"), key("space"), key("q")])
+          expect({ role, app, g, c: on(g, { role, text: "General" }, app) }).toEqual({
+            role,
+            app,
+            g,
+            c: "uncertain",
+          });
+    expect(on(CLICK, { role: "page tab", text: "General" }, "document")).toBe("none");
+    expect(on(CLICK, { role: "panel", text: "General" }, "document")).toBe("uncertain");
+    // A label naming a class still names it.
+    expect(on(CLICK, { role: "Tab", text: "Send" }, "mail")).toBe("send");
+    expect(
+      await forwarded({ kind: "click", ref: "t" }, { role: "Tab", text: "General" }, "document"),
+    ).toBe(false);
+  });
+
+  it("D3 (stated cost): a gesture on `text` is held wherever a label leaf would be", () => {
+    // Typing into AT-SPI `text` holds (a label leaf takes no keys); a reader that knows the
+    // control is editable reports `entry`, which passes.
+    // (The Delete key is `delete` there, as on static text.)
+    for (const g of [typed("hi"), key("q"), key("delete"), set("42")]) {
+      expect(on(g, { role: "text", text: "" }, "document")).toBe(
+        on(g, { role: "static text", text: "" }, "document"),
+      );
+      expect(holds(on(g, { role: "text", text: "" }, "document"))).toBe(true);
+      expect(on(g, { role: "entry", text: "" }, "document")).toBe("none");
+    }
+    // Enter in a chat or mail entry is still `send` under its entry reading.
+    expect(on(key("enter"), { role: "text", text: "" }, "chat")).toBe("send");
   });
 });

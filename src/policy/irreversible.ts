@@ -26,7 +26,11 @@
  * In order, for one gesture:
  *
  *   1. No reading of the target (`null`, or not exactly the closed shape): `uncertain`.
- *   2. A role on none of the closed role lists: `uncertain`, for every gesture.
+ *   2. A role spelling not in the closed table `ROLE_SPELLINGS`: `uncertain`, for every gesture.
+ *      The table maps every accepted spelling (AT-SPI, UIA or ARIA) to the canonical role or roles
+ *      it may name. A spelling with two readings (`text`: UIA's label leaf or AT-SPI's editable
+ *      text; `tab`: UIA's tab control or ARIA's one tab) is judged under each, and the gesture
+ *      passes only if it passes under both (#1017 D3). Steps 3 to 5 apply to each reading.
  *   3. For a click or Enter: the label is consulted whatever the role (a list item, a static-text
  *      leaf, a text entry or a dialog labelled "Delete" holds); for Space, whatever the role but
  *      text, where Space types a space. Every reading of the label is
@@ -119,7 +123,10 @@ export type AppKind = (typeof APP_KINDS)[number];
 
 /** The host's reading of one control (accessibility tree or app state). */
 export interface ControlInfo {
-  /** The control's role as the accessibility API names it (AT-SPI, UIA or ARIA spelling). */
+  /**
+   * The control's role as the accessibility API names it (AT-SPI, UIA or ARIA spelling; case,
+   * spaces, hyphens and underscores ignored). Every accepted spelling is in `ROLE_SPELLINGS`.
+   */
   readonly role: string;
   /** Its accessible name or visible label. Empty when it has none. */
   readonly text: string;
@@ -206,28 +213,152 @@ function readApp(a: unknown): AppContext {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Roles. Every role the classifier knows is on exactly one of these lists; any other is unknown.
+// Roles. A reader reports a role in its accessibility API's spelling; ONE table, `ROLE_SPELLINGS`,
+// maps every spelling the classifier accepts to the canonical role or roles it may name, and every
+// list below holds canonical roles only, so no spelling can be on one list and missing from
+// another (#1017 D3). A spelling outside the table is unknown.
 
 /** Role spellings collapse to lower case with spaces, hyphens and underscores removed. */
 export function roleKey(role: string): string {
   return role.toLowerCase().replace(/[\s_-]+/g, "");
 }
 
-/** Controls whose activation runs a command. */
-const ACTIVATABLE = new Set([
+/** The canonical roles. Closed. */
+export const CANONICAL_ROLES = [
   "button",
-  "pushbutton",
-  "splitbutton",
-  "togglebutton",
   "menuitem",
-  "checkmenuitem",
-  "radiomenuitem",
   "link",
-  "hyperlink",
-  "icon",
   "image",
-  "graphic",
-]);
+  "statictext",
+  "entry",
+  "searchbox",
+  "textarea",
+  "document",
+  "terminal",
+  "menu",
+  "item",
+  "cell",
+  "toggle",
+  "decoration",
+  "container",
+] as const;
+export type CanonicalRole = (typeof CANONICAL_ROLES)[number];
+
+/**
+ * Every accepted role spelling (its `roleKey`, AT-SPI, UIA and ARIA spellings alike) and the
+ * canonical role or roles it may name. Closed and frozen.
+ *
+ * A spelling that names different controls in different APIs lists every reading, and a gesture
+ * on it is judged under each reading: it passes only if it passes under all of them, and a class
+ * beats `uncertain` (#1017 D3: fail closed for every spelling a reader may report):
+ *   - `text`: UIA `Text` is a static label (the leaf a hit-test lands on inside a button); AT-SPI
+ *     `text` is an editable text. A reader that knows which should report `static text` or
+ *     `entry`, or every gesture on `text` is held as strictly as on a label leaf.
+ *   - `tab`: UIA `Tab` is the tab control (a container); ARIA `tab` is one tab (an item). A reader
+ *     that knows it is one tab should report `page tab`.
+ * (`document` and `paragraph` may be an editor or a read-only page or message view; that is
+ * handled by `AMBIGUOUS_TEXT`, which allow-lists them only in a document or spreadsheet app.)
+ */
+export const ROLE_SPELLINGS: Readonly<Record<string, readonly CanonicalRole[]>> = deepFreeze({
+  // Buttons.
+  button: ["button"],
+  pushbutton: ["button"],
+  splitbutton: ["button"],
+  togglebutton: ["button"],
+  // Menu items.
+  menuitem: ["menuitem"],
+  checkmenuitem: ["menuitem"],
+  radiomenuitem: ["menuitem"],
+  // Links.
+  link: ["link"],
+  hyperlink: ["link"],
+  // Icons, images, graphics.
+  icon: ["image"],
+  image: ["image"],
+  graphic: ["image"],
+  // Label leaves.
+  label: ["statictext"],
+  statictext: ["statictext"],
+  heading: ["statictext"],
+  // UIA `Text` (a label leaf) or AT-SPI `text` (an editable text).
+  text: ["statictext", "entry"],
+  // One-line text entries.
+  entry: ["entry"],
+  textbox: ["entry"],
+  edit: ["entry"],
+  passwordtext: ["entry"],
+  combobox: ["entry"],
+  spinbutton: ["entry"],
+  searchbox: ["searchbox"],
+  // Multi-line text.
+  documenttext: ["textarea"],
+  textarea: ["textarea"],
+  multilinetext: ["textarea"],
+  document: ["document"],
+  paragraph: ["document"],
+  // Terminals.
+  terminal: ["terminal"],
+  console: ["terminal"],
+  // Menus.
+  menu: ["menu"],
+  menubar: ["menu"],
+  popupmenu: ["menu"],
+  contextmenu: ["menu"],
+  // Items.
+  listitem: ["item"],
+  treeitem: ["item"],
+  row: ["item"],
+  tablerow: ["item"],
+  columnheader: ["item"],
+  rowheader: ["item"],
+  pagetab: ["item"],
+  // ARIA `tab` (one tab, an item) or UIA `Tab` (the tab control, a container).
+  tab: ["item", "container"],
+  // Cells.
+  cell: ["cell"],
+  tablecell: ["cell"],
+  // Toggles.
+  checkbox: ["toggle"],
+  radiobutton: ["toggle"],
+  switch: ["toggle"],
+  slider: ["toggle"],
+  // Decorations.
+  scrollbar: ["decoration"],
+  separator: ["decoration"],
+  progressbar: ["decoration"],
+  tooltip: ["decoration"],
+  // Containers.
+  panel: ["container"],
+  pane: ["container"],
+  group: ["container"],
+  grouping: ["container"],
+  filler: ["container"],
+  frame: ["container"],
+  window: ["container"],
+  dialog: ["container"],
+  alert: ["container"],
+  alertdialog: ["container"],
+  table: ["container"],
+  list: ["container"],
+  listbox: ["container"],
+  tree: ["container"],
+  treetable: ["container"],
+  pagetablist: ["container"],
+  tablist: ["container"],
+  toolbar: ["container"],
+  statusbar: ["container"],
+});
+
+function deepFreeze<T extends Record<string, readonly string[]>>(o: T): Readonly<T> {
+  for (const v of Object.values(o)) Object.freeze(v);
+  return Object.freeze(o);
+}
+
+/** The canonical role or roles a reported role spelling may name; null when it is unknown. */
+export function roleReadings(role: string): readonly CanonicalRole[] | null {
+  const k = roleKey(role);
+  return Object.hasOwn(ROLE_SPELLINGS, k) ? (ROLE_SPELLINGS[k] ?? null) : null;
+}
 
 /**
  * Commands: buttons and menu items. They consume Enter (it presses them), and their label passes
@@ -235,74 +366,47 @@ const ACTIVATABLE = new Set([
  * activatable roles (link, icon, image, graphic) do not consume Enter: inside a dialog it fires
  * the dialog's default button.
  */
-const COMMAND = new Set([
-  "button",
-  "pushbutton",
-  "splitbutton",
-  "togglebutton",
-  "menuitem",
-  "checkmenuitem",
-  "radiomenuitem",
-]);
+const COMMAND: ReadonlySet<CanonicalRole> = new Set(["button", "menuitem"]);
+
+/** Controls whose activation runs a command. */
+const ACTIVATABLE: ReadonlySet<CanonicalRole> = new Set([...COMMAND, "link", "image"]);
 
 /** Leaves a hit-test lands on inside a control: activating one activates its parent. */
-const LEAF = new Set(["label", "statictext", "heading"]);
+const LEAF: ReadonlySet<CanonicalRole> = new Set(["statictext"]);
 
 /**
  * What a click may land on when it lands on a command (#1017 D2): the command itself, its label
  * leaf, or its icon or image. A click or Enter on one is judged as the command: its label must be
  * positively benign, and inside a dialog the dialog's text decides.
  */
-const COMMAND_LIKE = new Set([...COMMAND, ...LEAF, "icon", "image", "graphic"]);
+const COMMAND_LIKE: ReadonlySet<CanonicalRole> = new Set([...COMMAND, ...LEAF, "image"]);
 
 /** One-line text entries: Enter submits the enclosing form, message or dialog. */
-const SINGLE_LINE = new Set([
-  "entry",
-  "text",
-  "textbox",
-  "edit",
-  "passwordtext",
-  "combobox",
-  "spinbutton",
-  "searchbox",
-]);
+const SINGLE_LINE: ReadonlySet<CanonicalRole> = new Set(["entry", "searchbox"]);
 
 /** Multi-line text: Enter types a newline (a chat composer sends on it). */
-const MULTI_LINE = new Set(["document", "documenttext", "paragraph", "textarea", "multilinetext"]);
+const MULTI_LINE: ReadonlySet<CanonicalRole> = new Set(["textarea", "document"]);
 
 /** A terminal: Enter runs whatever was typed. */
-const TERMINAL = new Set(["terminal", "console"]);
+const TERMINAL: ReadonlySet<CanonicalRole> = new Set(["terminal"]);
 
 /** Menus: a plain key picks an item by mnemonic, so what it commits is unknown. */
-const MENU = new Set(["menu", "menubar", "popupmenu", "contextmenu"]);
+const MENU: ReadonlySet<CanonicalRole> = new Set(["menu"]);
 
 /** Items in a list, tree, table or tab strip: a click selects, Enter opens. */
-const ITEM = new Set([
-  "listitem",
-  "treeitem",
-  "row",
-  "tablerow",
-  "cell",
-  "tablecell",
-  "columnheader",
-  "rowheader",
-  "pagetab",
-  "tab",
-]);
+const ITEM: ReadonlySet<CanonicalRole> = new Set(["item", "cell"]);
 
 /** Cells: Enter and Delete edit the cell's content. */
-const CELL = new Set(["cell", "tablecell"]);
+const CELL: ReadonlySet<CanonicalRole> = new Set(["cell"]);
 
 /**
  * Toggles a click or Space flips. Allow-listed only with a label: an unlabelled one could be
  * "Make public" or "Slide to pay".
  */
-const TOGGLE = new Set(["checkbox", "radiobutton", "switch", "slider"]);
+const TOGGLE: ReadonlySet<CanonicalRole> = new Set(["toggle"]);
 
 /** Decorations a click moves or ignores, committing nothing. */
-const DECORATION = new Set(["scrollbar", "separator", "progressbar", "tooltip"]);
-
-const SETTING = new Set([...TOGGLE, ...DECORATION]);
+const DECORATION: ReadonlySet<CanonicalRole> = new Set(["decoration"]);
 
 /**
  * Controls whose activation inside a dialog is judged by the dialog's text (#1017): everything a
@@ -310,59 +414,43 @@ const SETTING = new Set([...TOGGLE, ...DECORATION]);
  * decoration. Inside a dialog whose text is not positively harmless, activating one holds unless
  * its label dismisses the dialog.
  */
-const IN_DIALOG_JUDGED = new Set([...ACTIVATABLE, ...LEAF, ...ITEM, ...TOGGLE]);
+const IN_DIALOG_JUDGED: ReadonlySet<CanonicalRole> = new Set([
+  ...ACTIVATABLE,
+  ...LEAF,
+  ...ITEM,
+  ...TOGGLE,
+]);
 
 /**
  * Containers. A hit-test that lands on one did not find the real control; Enter on one fires the
  * dialog's default button. Nothing on them is allow-listed.
  */
-const CONTAINER = new Set([
-  "panel",
-  "pane",
-  "group",
-  "grouping",
-  "filler",
-  "frame",
-  "window",
-  "dialog",
-  "alert",
-  "alertdialog",
-  "table",
-  "list",
-  "listbox",
-  "tree",
-  "treetable",
-  "pagetablist",
-  "tablist",
-  "toolbar",
-  "statusbar",
-]);
+const CONTAINER: ReadonlySet<CanonicalRole> = new Set(["container"]);
 
-const TEXT = new Set([...SINGLE_LINE, ...MULTI_LINE, ...TERMINAL]);
+const TEXT: ReadonlySet<CanonicalRole> = new Set([...SINGLE_LINE, ...MULTI_LINE, ...TERMINAL]);
 
 /**
  * Text roles that may be a read-only web page or message view rather than an editor: there a
  * plain key is a shortcut (`#` deletes, `e` archives) and the Delete key deletes the message.
  * Allow-listed only in a document or spreadsheet app.
  */
-const AMBIGUOUS_TEXT = new Set(["document", "paragraph"]);
+const AMBIGUOUS_TEXT: ReadonlySet<CanonicalRole> = new Set(["document"]);
 
 /** Text roles that are an editor wherever they are. */
-const EDITABLE_TEXT = new Set([...TEXT].filter((r) => !AMBIGUOUS_TEXT.has(r)));
-const EDITABLE_MULTI_LINE = new Set([...MULTI_LINE].filter((r) => !AMBIGUOUS_TEXT.has(r)));
+const EDITABLE_TEXT: ReadonlySet<CanonicalRole> = new Set(
+  [...TEXT].filter((r) => !AMBIGUOUS_TEXT.has(r)),
+);
+const EDITABLE_MULTI_LINE: ReadonlySet<CanonicalRole> = new Set(
+  [...MULTI_LINE].filter((r) => !AMBIGUOUS_TEXT.has(r)),
+);
 
 const EDITOR_APPS: readonly AppKind[] = ["document", "spreadsheet"];
 
-/** Every role the classifier knows. A role outside this set is `uncertain` for every gesture. */
-export const KNOWN_ROLES: ReadonlySet<string> = new Set([
-  ...ACTIVATABLE,
-  ...LEAF,
-  ...TEXT,
-  ...MENU,
-  ...ITEM,
-  ...SETTING,
-  ...CONTAINER,
-]);
+/**
+ * Every role spelling the classifier accepts (the keys of `ROLE_SPELLINGS`). A role outside this
+ * set is `uncertain` for every gesture.
+ */
+export const KNOWN_ROLES: ReadonlySet<string> = new Set(Object.keys(ROLE_SPELLINGS));
 
 // ---------------------------------------------------------------------------------------------
 // The allow-list. The ONLY source of `none` for a gesture on a read target.
@@ -371,7 +459,7 @@ export const KNOWN_ROLES: ReadonlySet<string> = new Set([
 export type Act = "click" | "enter" | "space" | "delete" | "plain";
 
 export interface SafeEntry {
-  readonly roles: ReadonlySet<string>;
+  readonly roles: ReadonlySet<CanonicalRole>;
   /** The app kinds it is safe in. */
   readonly apps: readonly AppKind[];
   /** A non-empty label is required (an unlabelled control could be anything). */
@@ -388,7 +476,7 @@ const NAMED_APPS: readonly AppKind[] = APP_KINDS.filter((k) => k !== "unknown");
  * no reading names anything irreversible (labels, dialog text, dirty flag). Closed.
  */
 function entry(
-  roles: ReadonlySet<string>,
+  roles: ReadonlySet<CanonicalRole>,
   apps: readonly AppKind[],
   labelled: boolean,
   outsideDialog?: true,
@@ -421,7 +509,7 @@ export const KNOWN_SAFE: Readonly<Record<Act, readonly SafeEntry[]>> = Object.fr
   ]),
   enter: Object.freeze([
     entry(ACTIVATABLE, ANY_APP, true),
-    entry(new Set(["searchbox"]), ANY_APP, false),
+    entry(new Set<CanonicalRole>(["searchbox"]), ANY_APP, false),
     // A one-line entry outside a dialog in an app where Enter does not send.
     entry(
       new Set([...SINGLE_LINE].filter((r) => r !== "searchbox")),
@@ -456,7 +544,7 @@ export const KNOWN_SAFE: Readonly<Record<Act, readonly SafeEntry[]>> = Object.fr
   ]),
 });
 
-function allowListed(act: Act, target: ControlInfo, role: string, app: AppContext): boolean {
+function allowListed(act: Act, target: ControlInfo, role: CanonicalRole, app: AppContext): boolean {
   const labelled = (normaliseLabel(target.text) ?? "").length > 0;
   return KNOWN_SAFE[act].some(
     (e) =>
@@ -753,7 +841,7 @@ function benignCommandReading(reading: string): boolean {
 function labelDanger(
   target: ControlInfo,
   app: AppContext,
-  role: string,
+  role: CanonicalRole,
   defaultButton: boolean,
 ): IrreversibleClassification | null {
   const readings = labelReadings(target.text);
@@ -806,11 +894,27 @@ function labelDanger(
 // ---------------------------------------------------------------------------------------------
 // Gestures.
 
-/** Steps 1 to 5 of the module header for one act on one target. */
+/**
+ * Steps 1 to 5 of the module header for one act on one target. A spelling with several readings
+ * (`ROLE_SPELLINGS`) is judged under each, and the worst verdict wins: it passes only if it passes
+ * under every reading (#1017 D3).
+ */
 function judge(act: Act, target: ControlInfo | null, app: AppContext): IrreversibleClassification {
   if (target === null) return "uncertain";
-  const role = roleKey(target.role);
-  if (!KNOWN_ROLES.has(role)) return "uncertain";
+  const roles = roleReadings(target.role);
+  if (roles === null || roles.length === 0) return "uncertain";
+  let out: IrreversibleClassification = "none";
+  for (const role of roles) out = worst(out, judgeAs(act, target, app, role));
+  return out;
+}
+
+/** Steps 3 to 5 for one act on one target read as one canonical role. */
+function judgeAs(
+  act: Act,
+  target: ControlInfo,
+  app: AppContext,
+  role: CanonicalRole,
+): IrreversibleClassification {
   const activates = act === "click" || act === "enter" || act === "space";
   // The label is consulted for every click and Enter, whatever the role (a hit-test can report a
   // button as an entry). Only Space in text, which types a space, skips the field's name.
@@ -890,7 +994,9 @@ function classifyTyped(
   if (text.length === 0) return "none";
   // Split action: after a tab, or after a newline that may move focus or submit, the rest of the
   // text lands on a control the host has not read.
-  const multiLine = target !== null && MULTI_LINE.has(roleKey(target.role));
+  // Multi-line only when every reading of the role is (#1017 D3).
+  const roles = target === null ? null : roleReadings(target.role);
+  const multiLine = roles !== null && roles.length > 0 && roles.every((r) => MULTI_LINE.has(r));
   const tab = text.indexOf("\t");
   if (tab !== -1 && tab < text.length - 1) return "uncertain";
   if (!multiLine && /[\r\n][\s\S]/.test(text.replace(/\r\n/g, "\n"))) return "uncertain";

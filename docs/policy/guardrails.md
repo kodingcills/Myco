@@ -264,8 +264,18 @@ gesture whose (act, role, app) combination is on the
 closed allow-list `KNOWN_SAFE` and whose readings name nothing irreversible. Everything else is a
 class or `uncertain`, and the rule matches `uncertain` like any class. In particular:
 
-- An unread target, or a role on none of the closed role lists, is `uncertain` for every
-  gesture, clicks and keys alike.
+- An unread target, or a role spelling not in the closed table `ROLE_SPELLINGS`, is `uncertain`
+  for every gesture, clicks and keys alike. That one table maps every accepted spelling (AT-SPI,
+  UIA or ARIA; case, spaces, hyphens and underscores ignored) to the canonical role or roles it
+  may name, and every rule below is written on canonical roles, so no spelling can be judged by
+  one rule and missed by another (#1017 D3). Two spellings name different controls in different
+  APIs, and a gesture on them is judged under both readings and passes only if it passes under
+  both: `text` (UIA's `Text` is a label leaf, AT-SPI's `text` an editable text) and `tab` (UIA's
+  `Tab` is the tab control, a container; ARIA's `tab` is one tab, an item). So a click on UIA
+  `Text` labelled `Uninstall` holds exactly as static text `Uninstall` does. The stated cost: a
+  gesture on `text` holds wherever a label leaf's would (typing into it among them), and every
+  gesture on `tab` holds. A reader that knows the control should report `entry`, `static text`
+  or `page tab`.
 - For a click or Enter the label is consulted whatever the role: a list item, a static-text
   leaf, a tab, a text entry or a dialog labelled "Delete" holds as `delete`. For Space it is
   consulted on every role but text, where Space types a space. Three readings of the
@@ -291,9 +301,9 @@ class or `uncertain`, and the rule matches `uncertain` like any class. In partic
   all", look-alikes such as `DeIete`, `'Delete'` or `P a y`, and a label with no letter or digit
   (`-`, `+`, `>`, `->`, `$`, `OK -`), which names nothing (#1017 D1).
 - A click lands on whatever lies under the point, which for a button is often its label leaf or
-  icon. So a label leaf (static text, label, heading), an icon, an image or a graphic is judged
-  as the command it belongs to (#1017 D2): static text `Uninstall`, or an icon `Go`, holds as the
-  `Uninstall` or `Go` button does.
+  icon. So a label leaf (static text, label, heading, UIA `Text`), an icon, an image or a
+  graphic is judged as the command it belongs to (#1017 D2): static text `Uninstall`, or an icon
+  `Go`, holds as the `Uninstall` or `Go` button does.
 - Inside a dialog whose text is not positively harmless, activating anything but text, a menu
   or a decoration (a command or its leaf or icon, a link, a list item or other item, a toggle)
   is judged by the dialog's text unless its label is Cancel, Help, a bare confirm or a bare
@@ -363,8 +373,11 @@ icon, judged as a command since #1017). These are hand-written fakes, not eviden
 measurement is the draft
 pre-registration in `docs/policy/irreversible-hold-prereg-draft.md`, not run.
 
-The test file pins the role lists and `KNOWN_SAFE` as a literal copy, written independently of
-the module, so widening the table fails a test. An exhaustive check runs every (act, known role,
+The test file pins `ROLE_SPELLINGS`, the canonical role lists and `KNOWN_SAFE` as a literal copy,
+written independently of the module, so widening the table fails a test. A second exhaustive
+check runs every accepted spelling (both cases for the two with two readings) through every
+gesture, app kind and dialog state and requires the verdict to be the worst of its readings'
+verdicts. An exhaustive check runs every (act, known role,
 app kind, labelled or not, inside a dialog or not) combination and requires `none` exactly where
 the pinned copy lists it. The benign dialog texts, command words and command labels, and the
 irreversible lexicon phrase by phrase, are pinned the same way.
