@@ -1,0 +1,87 @@
+name: macOS post-merge
+
+# CI speed, macOS queue relief (#678, lead decision tcb-outer-20261129T1347Z). macOS
+# runners are the merge bottleneck (about 3 at once, 39 jobs queued), so the two macOS
+# jobs that are NOT required checks run here, never on a pull request: on every push to
+# main and nightly. The required checks, `check (macos-latest)` among them, stay in
+# ci.yml with their names, triggers and steps unchanged.
+#
+# This workflow holds no required check, so nothing it runs can change a required-check
+# result: a failure here is a red `macOS post-merge` run on main (and, for the nightly
+# run, GitHub's failed-scheduled-run notice), never a red required check on a PR.
+# test/ci-hygiene/test_ci_plan.py (MacosPostMerge) pins the triggers and the job set.
+on:
+  push:
+    branches: [main]
+  # Nightly, 06:17 UTC (off the hour, outside the busiest queue hours).
+  schedule:
+    - cron: "17 6 * * *"
+
+permissions:
+  contents: read
+
+# Every run is its own group: a main push or a nightly run is never cancelled by another.
+concurrency:
+  group: ${{ github.workflow }}-run-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  # CI speed (#678): on PRs it waited up to 19.5 min for a macOS runner (PR #642's run
+  # 45970632580, then 17 s of tests) and was the last job to finish. The required
+  # `myco-agent tests (ubuntu-latest)` in ci.yml runs the same commands on every PR.
+  agent-macos:
+    name: myco-agent tests (macos-latest)
+    runs-on: macos-latest
+    # TIF-256: macOS runs took at most 0.9 min once a runner had them.
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -e . pytest
+      - name: Test
+        run: pytest -v
+
+  # TIF-265 track D: the newcomer path on macOS (#672). The same live test as
+  # `newcomer path (ubuntu-latest)` in ci.yml, on a clean macOS runner with only the
+  # documented prerequisites (Node 24, pnpm 10; no LibreOffice, which init skips off
+  # Linux): setup.md's `macos` clone block, the setup.md quickstart and the README
+  # quickstart as written, with a fresh HOME; then a simulated df-s01 task on the mock
+  # desktop must get verified / refuted through the written .mcp.json. Timed, same budget.
+  # $0: no model, no secrets, no VM. Not required.
+  newcomer-path-macos:
+    name: newcomer path (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      MYCO_NEWCOMER_PATH_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install pnpm
+        run: npm install -g pnpm@10
+      # The harness side only (vitest, the MCP client). The product under test is the fresh
+      # clone the test makes and installs from its own docs.
+      - name: Install the harness
+        run: pnpm install --frozen-lockfile
+      - name: Newcomer path (fresh clone, documented commands only, timed)
+        env:
+          MYCO_NEWCOMER_REPORT: ${{ runner.temp }}/newcomer-path-macos/report.json
+        run: pnpm exec vitest run test/init/newcomer-path.test.ts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: newcomer-path-macos
+          path: ${{ runner.temp }}/newcomer-path-macos
+          if-no-files-found: ignore

@@ -228,7 +228,8 @@ written, every command of the blocks marked `<!-- newcomer-path: ... -->`:
    `verified` for the honest save and `refuted` for the unsaved edit.
 
 The `newcomer path (macos-latest)` job (not required either) runs the same test on a clean
-macOS runner with only Node 24 and pnpm 10 installed:
+macOS runner with only Node 24 and pnpm 10 installed. It runs on pushes to `main` and
+nightly, not on pull requests (`.github/workflows/macos-post-merge.yml`, #678):
 
 1. the [macOS](#macos) block above, from an empty directory (the same clone URL rewrite);
 2. the quickstart block, with the same checks as step 2 above. In addition, step 2 of init's
