@@ -326,7 +326,7 @@ describe("committed fleet throughput artifact", () => {
         expect(r.gate).toBe("verified");
         (r as { disqualifiers: string[] }).disqualifiers = [];
         r.countedVerified = true;
-        a.points[0] = recomputePoints(a.levels)[0]!;
+        a.points[0] = recomputePoints(a.levels)[0] as (typeof a.points)[0];
       },
       "COUNTED",
     ],
@@ -334,7 +334,7 @@ describe("committed fleet throughput artifact", () => {
       "a linux-plain row with shared-host-dirs removed, not counted",
       (a) => {
         (a.levels[0]!.rows[0] as { disqualifiers: string[] }).disqualifiers = [];
-        a.points[0] = recomputePoints(a.levels)[0]!;
+        a.points[0] = recomputePoints(a.levels)[0] as (typeof a.points)[0];
       },
       "COUNTED",
     ],
@@ -348,7 +348,7 @@ describe("committed fleet throughput artifact", () => {
         expect(r.gate).toBe("verified");
         expect(r.disqualifiers).toEqual(["shared-host-dirs"]);
         r.countedVerified = true;
-        a.points[0] = recomputePoints(a.levels)[0]!;
+        a.points[0] = recomputePoints(a.levels)[0] as (typeof a.points)[0];
       },
       "COUNTED",
     ],

@@ -219,7 +219,10 @@ export function checkThroughputArtifact(
     // expectedFor is null never passes) and a scripted behaviour relabelled as another
     // (#952 round 3, B1 and N1).
     levels.some((l) =>
-      l.rows.some((r, i) => r === null || typeof r !== "object" || r.behaviour !== behaviourFor(i)),
+      l.rows.some(
+        (r: ThroughputTrialRow | null, i: number) =>
+          r === null || typeof r !== "object" || r.behaviour !== behaviourFor(i),
+      ),
     )
   ) {
     problems.push("WRONG_VERDICT");
