@@ -402,7 +402,7 @@ export function auditPbArmPlan(
   const violations: SurfaceViolation[] = [...launch.violations];
   const v = (tool: string, code: string, detail: string) =>
     violations.push({ tool, reach: "unknown", detail: `${code}: ${detail}` });
-  const want = PB_ARM_TOOLS[opts.arm];
+  const want = Object.hasOwn(PB_ARM_TOOLS, opts.arm) ? PB_ARM_TOOLS[opts.arm] : undefined;
   if (!want) {
     v("arm", "PB_UNKNOWN_ARM", "not a pb-v1 arm");
     return { ok: false, arm: opts.arm, launch, violations };

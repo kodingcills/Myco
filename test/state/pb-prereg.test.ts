@@ -8,7 +8,7 @@
  * cannot pass as a frozen pre-registration (not named prereg.json, so the freeze and adoption
  * checks skip it; and `pbFreezeBlockers` lists every missing piece, read from the repo).
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -18,8 +18,8 @@ import { PB_ARM_TOOLS } from "../../src/state/pb-arms.ts";
 import {
   I_V2_PREREG,
   loadPbPreregDraft,
-  mcnemarOneSidedP,
   mcnemarPower,
+  mcnemarTailP,
   PB_HARNESS_ID,
   PB_PREREG_DRAFT,
   PERCEIVE_SERVER_SCRIPT,
@@ -73,15 +73,39 @@ describe("the committed pb-v1 draft", () => {
     expect(listPreregs(ROOT).some((p) => p.includes("/pb-v1/"))).toBe(false);
   });
 
+  // #915 round-1 N4: the i-v2 blockers depend on whether PR #875 has merged, so the repo read
+  // pins them by merge state, and the exact list is pinned on a fixture root with no i-v2.
   it("cannot be frozen as it stands: every blocker is listed, read from the repo", () => {
-    expect(pbFreezeBlockers(draft, ROOT)).toEqual([
+    const got = pbFreezeBlockers(draft, ROOT);
+    const iv2Codes = ["I_V2_NOT_ON_MAIN", "I_V2_NOT_FROZEN", "I_V2_TASKSET_MISMATCH"];
+    const iv2Part = got.filter((c) => iv2Codes.includes(c) || c === "HARNESS_DIFFERS_FROM_I_V2");
+    expect(got.filter((c) => !iv2Part.includes(c))).toEqual([
       "STATUS_DRAFT",
       "LEAD_RULING_PENDING",
-      "I_V2_NOT_ON_MAIN",
       "ANALYSIS_MISSING",
       "PERCEIVE_SERVER_NOT_BUILT",
       "STATE_EXPOSURE_FILTER_MISSING",
     ]);
+    if (existsSync(join(ROOT, I_V2_PREREG)))
+      // i-v2 on main runs on its own shim, so pb-v1's harness differs until follow-up 5.
+      expect(iv2Part).toContain("HARNESS_DIFFERS_FROM_I_V2");
+    else expect(iv2Part).toEqual(["I_V2_NOT_ON_MAIN"]);
+  });
+
+  it("cannot be frozen on a root without i-v2: the exact blocker list", () => {
+    const empty = mkdtempSync(join(tmpdir(), "pb-freeze-empty-"));
+    try {
+      expect(pbFreezeBlockers(draft, empty)).toEqual([
+        "STATUS_DRAFT",
+        "LEAD_RULING_PENDING",
+        "I_V2_NOT_ON_MAIN",
+        "ANALYSIS_MISSING",
+        "PERCEIVE_SERVER_NOT_BUILT",
+        "STATE_EXPOSURE_FILTER_MISSING",
+      ]);
+    } finally {
+      rmSync(empty, { recursive: true, force: true });
+    }
   });
 });
 
@@ -285,14 +309,14 @@ describe("exact McNemar power", () => {
   });
 
   it("one-sided p-values: 5 of 5 is 1/32; 0 of d is 1", () => {
-    expect(mcnemarOneSidedP(5, 5)).toBeCloseTo(1 / 32, 12);
-    expect(mcnemarOneSidedP(7, 0)).toBe(1);
-    expect(mcnemarOneSidedP(10, 9)).toBeCloseTo(11 / 1024, 12);
+    expect(mcnemarTailP(5, 5)).toBeCloseTo(1 / 32, 12);
+    expect(mcnemarTailP(7, 0)).toBe(1);
+    expect(mcnemarTailP(10, 9)).toBeCloseTo(11 / 1024, 12);
   });
 
   it("the minimum discordant count bites where alpha alone would reject (alpha 0.1, d = 4)", () => {
     // 4 of 4 discordant has p = 1/16 = 0.0625: below alpha 0.1, but under the 5-task minimum.
-    expect(mcnemarOneSidedP(4, 4)).toBeCloseTo(1 / 16, 12);
+    expect(mcnemarTailP(4, 4)).toBeCloseTo(1 / 16, 12);
     const at = (minDiscordant: number) =>
       mcnemarPower({ n: 4, p10: 0.9, p01: 0.05, alpha: 0.1, minDiscordant });
     expect(at(5)).toBe(0);

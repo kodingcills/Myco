@@ -8,7 +8,7 @@
   "notAPreregistration": "This file is a draft, named prereg.draft.json so that the freeze check (src/capability/prereg-freeze.ts) and the guard-adoption check (#652) do not treat it as a pre-registration. Freezing writes prereg.json with a guarded analysis (#716) once every pbFreezeBlockers code (src/state/pb-prereg.ts) clears.",
   "liveRuns": "forbidden",
   "builtOn": {
-    "iV2": "#856 / PR #875 (i-v2, Track I on OSWorld Calc); pb-v1 inherits its task set, grader, assignment scheme and harness, and adds one arm",
+    "iV2": "#856 / PR #875 (i-v2, Track I on OSWorld Calc); pb-v1 inherits its task set, grader and assignment scheme, and adds one arm; its arms run on the Ultra harness (harness.id) until they move to i-v2's shim (freeze blocker HARNESS_DIFFERS_FROM_I_V2)",
     "rulings": "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482 (lead rulings 11:5xZ, binding on #909 through its harness clause), as amended for i-v2 by https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317 (lead rulings 17:2xZ: B1 Calc-only, B2 budget provenance, B3 full-argv parity)",
     "armParity": "#910 (the myco-rt screenshot-only arm received an accessibility tree); pb-v1's arms are built on the Ultra harness, whose pixels arm cannot receive one (test/state/pb-arms.test.ts)"
   },

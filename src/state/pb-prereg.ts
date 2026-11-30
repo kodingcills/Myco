@@ -53,8 +53,13 @@ const binomPmf = (n: number, k: number, p: number): number => {
   return Math.exp(logChoose(n, k) + k * Math.log(p) + (n - k) * Math.log(1 - p));
 };
 
-/** One-sided exact McNemar p-value: P(X >= x) for X ~ Bin(d, 1/2). */
-export function mcnemarOneSidedP(d: number, x: number): number {
+/**
+ * One-sided exact McNemar p-value: P(X >= x) for X ~ Bin(d, 1/2), where d is the total
+ * discordant count and x the discordant pairs favouring the capability. Not
+ * `mcnemarOneSidedP(favouring, against)` in `src/orchestrate/v-bar.ts`, whose second
+ * argument is the opposing count, not the total.
+ */
+export function mcnemarTailP(d: number, x: number): number {
   let p = 0;
   for (let k = x; k <= d; k += 1) p += binomPmf(d, k, 0.5);
   return Math.min(1, p);
@@ -79,8 +84,7 @@ export function mcnemarPower(input: {
   for (let d = minDiscordant; d <= n; d += 1) {
     const pD = binomPmf(n, d, pd);
     let reject = 0;
-    for (let x = 0; x <= d; x += 1)
-      if (mcnemarOneSidedP(d, x) <= alpha) reject += binomPmf(d, x, q);
+    for (let x = 0; x <= d; x += 1) if (mcnemarTailP(d, x) <= alpha) reject += binomPmf(d, x, q);
     power += pD * reject;
   }
   return power;

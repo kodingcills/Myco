@@ -11,7 +11,7 @@
  */
 import { describe, expect, it } from "vitest";
 import type { AgentLaunchPlan } from "../../src/integrity/launch.ts";
-import { STATE_SERVER_NAME } from "../../src/integrity/surface.ts";
+import { MYCO_STATE_WITHHELD_ENV, STATE_SERVER_NAME } from "../../src/integrity/surface.ts";
 import { STATE_TOOL_NAMES } from "../../src/state/api.ts";
 import { C1_SERVER_NAME, ULTRA_ARM_TOOLS, ultraArmPlan } from "../../src/state/c1-ultra.ts";
 import {
@@ -427,6 +427,11 @@ describe("auditPbArmPlan", () => {
       m.mcpServers[C1_SERVER_NAME].env = { MYCO_C1_RUN_ID: "run-other" };
     });
     expect(codes(audit(other, "pixels"))).toEqual(["PB_C1_BINDING"]);
+    // #915 round-1 N1: the run pin must be the only key; an extra key alone is refused.
+    const extraKey = mutate(plan("pixels"), (m) => {
+      m.mcpServers[C1_SERVER_NAME].env.MYCO_C1_ORACLE = "/srv/oracle";
+    });
+    expect(codes(audit(extraKey, "pixels"))).toEqual(["PB_C1_BINDING"]);
     const flag = mutate(plan("pixels"), (m) => {
       m.mcpServers[C1_SERVER_NAME].args = ["--inspect", "mcp"];
     });
@@ -446,6 +451,45 @@ describe("auditPbArmPlan", () => {
       m.mcpServers[PERCEIVE_SERVER_NAME].args = ["mcp", "--debug"];
     });
     expect(codes(audit(flag, "fused"))).toEqual(["PB_PERCEIVE_BINDING"]);
+    // #915 round-1 N2: a flag before `mcp` is refused, not only a trailing one.
+    const lead = mutate(plan("fused"), (m) => {
+      m.mcpServers[PERCEIVE_SERVER_NAME].args = ["--debug", "mcp"];
+    });
+    expect(codes(audit(lead, "fused"))).toEqual(["PB_PERCEIVE_BINDING"]);
+  });
+
+  // #915 round-1 B1: the myco-state withheld check, isolated from the myco-perceive one.
+  it("refuses a myco-state withheld list that does not cover the trial, on its own", () => {
+    const stateOnly = mutate(plan("fused"), (m) => {
+      m.mcpServers[STATE_SERVER_NAME].env[MYCO_STATE_WITHHELD_ENV] = JSON.stringify([
+        "/srv/myco/vault",
+      ]);
+    });
+    // The myco-perceive list still covers the trial, so only the myco-state check can fire.
+    expect(stateOnly.mcpServers[PERCEIVE_SERVER_NAME]?.env[MYCO_PERCEIVE_WITHHELD_ENV]).toBe(
+      JSON.stringify(PERCEIVE.withheld),
+    );
+    const a = audit(stateOnly, "fused");
+    expect(a.ok).toBe(false);
+    expect(codes(a)).toEqual(["PB_WITHHELD_UNCOVERED"]);
+    expect(a.violations.map((v) => v.tool)).toEqual([STATE_SERVER_NAME]);
+  });
+
+  it("a11y (no myco-perceive server): a trial outside the withheld list is refused", () => {
+    const a = audit(plan("a11y"), "a11y", { trialDir: "/srv/other/trial" });
+    expect(codes(a)).toEqual(["PB_SERVER_OVEREXPOSES", "PB_WITHHELD_UNCOVERED"]);
+    expect(a.violations.find((v) => v.detail.startsWith("PB_WITHHELD_UNCOVERED"))?.tool).toBe(
+      STATE_SERVER_NAME,
+    );
+  });
+
+  // #915 round-1 N5: an Object.prototype key is not an arm, and is refused, not thrown on.
+  it("refuses an arm named after an Object.prototype key without throwing", () => {
+    for (const arm of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      const a = audit(plan("pixels"), arm as PbArm);
+      expect(a.ok, arm).toBe(false);
+      expect(codes(a), arm).toEqual(["PB_UNKNOWN_ARM"]);
+    }
   });
 
   it("refuses withheld lists that do not cover the trial (myco-perceive and myco-state)", () => {
