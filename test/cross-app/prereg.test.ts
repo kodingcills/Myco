@@ -443,6 +443,11 @@ describe("the shared capability-analysis guard (#652)", () => {
     expect(weak.decision).toBe("not-shown");
     expect(weak.reasons.some((x) => x.startsWith("UNDERPOWERED"))).toBe(true);
     expect(weak.reasons.some((x) => x.startsWith("SIMULATED: pack 0"))).toBe(true);
+    // Incomplete (a missing cell): still named.
+    const good = pack({ pOnly: 8, bOnly: 0 });
+    const gap = analyze({ ...good, ...sim, trials: good.trials.slice(1) } as PPack);
+    expect(gap.decision).toBe("incomplete");
+    expect(gap.reasons.some((x) => x.startsWith("SIMULATED: pack 0"))).toBe(true);
     // A lead ruling pending (the committed p-v1): still named.
     const h = preregHash(prereg);
     const pending = analyzePPack(
