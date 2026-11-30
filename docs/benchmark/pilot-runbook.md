@@ -415,8 +415,8 @@ What stops on that first fault: the one plumbing trial (#756), which `launch` re
 any measured trial (`--plumbing-dir`), stops on its first harness fault of any class,
 `transport-error` included (a bad token file shows up as a `transport-error`). The measured
 `launch` itself stops at once only on `auth`, `billing` or `api-key` (exit 5), or on
-`usage-limit` (exit 7); a `transport-error` re-runs the trial in place and stops the run only when the next fault is
-identical (exit 6, `repeat-failure`). On the measured run, an abort on the first
+`usage-limit` (exit 7); a `transport-error` re-runs the trial in place and stops the run only
+when the next fault is identical (exit 6, `repeat-failure`). On the measured run, an abort on the first
 `transport-error` is the operator's watchdog (lead ruling 08:19Z on #659), not `launch`. If a
 check exits non-zero, the preflight has failed: do not launch. If a tool or the harness refuses
 a preflight command, stop and report the refusal verbatim. Never reword, split or encode the
