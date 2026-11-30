@@ -518,10 +518,88 @@ describe("#769 x #767: the loop policy, the action record and the HCU-loss latch
     for (const name of [ACTUATOR_STATE_FILE, HCU_ACTION_LOG_FILE, HCU_ACTUATOR_RECORD])
       expect(existsSync(join(t.dir, name)), name).toBe(true);
     const cli = readFileSync(join(import.meta.dirname, "..", "..", "scripts/myco-hcu.ts"), "utf8");
-    // The session record in the working directory (the trial directory), the state file and the
-    // action record beside it: the plan pins `--state-file` to `{TRIAL_DIR}/actuator-state.json`.
-    expect(cli).toContain("startActuatorRecord(process.cwd())");
+    // #833 hardening: all three from `--state-file`, which the plan pins to
+    // `{TRIAL_DIR}/actuator-state.json`: the session record and the action record in its
+    // directory, never the working directory (the real-CLI proof is in hcu-ssh-env.test.ts).
+    expect(cli).toContain("const trialDir = dirname(stateFile);");
+    expect(cli).toContain("startActuatorRecord(trialDir)");
     expect(cli).toContain("stateFileRecorder(stateFile)");
-    expect(cli).toContain("actionRecorder(join(dirname(stateFile), HCU_ACTION_LOG_FILE))");
+    expect(cli).toContain("actionRecorder(join(trialDir, HCU_ACTION_LOG_FILE))");
+    expect(cli).not.toContain("process.cwd()");
   });
+});
+
+describe("#833 D4: the agent's session dies while an action is in flight", () => {
+  /**
+   * The CLI's wiring (state, action and session records in one trial directory), over an HCU
+   * whose session ends DURING the send: `execute` latches the end (`sessionEnded`, as the CLI's
+   * `HcuSession.onEnd` would) and then reports `outcome`, or throws when `outcome` is null.
+   */
+  async function dyingMidAction(outcome: CuaOutcome | null) {
+    const dir = tmp();
+    const record = startActuatorRecord(dir);
+    let screenshots = 0;
+    let a: ReturnType<typeof createActuator> | null = null;
+    const gui: HcuGui = {
+      async screenshot() {
+        screenshots += 1;
+        return SHOT;
+      },
+      async execute() {
+        a?.sessionEnded();
+        if (outcome === null) throw new Error("C:\\Users\\myco\\secret-path: pipe closed");
+        return { outcome, deliveryMode: "foreground", escalated: false };
+      },
+    };
+    a = createActuator(async () => gui, ACTION_BUDGET, {
+      record: stateFileRecorder(join(dir, ACTUATOR_STATE_FILE)),
+      onActionSent: actionRecorder(join(dir, HCU_ACTION_LOG_FILE)),
+      lostAtStart: record.restarted,
+      onLoss: (cause) => record.markLost(cause),
+      onUnconfirmed: () => record.markUnconfirmed(),
+      onHeld: () => record.markHeld(),
+    });
+    const replies: Record<string, unknown>[] = [];
+    for (const [i, c] of [shot, click(1), click(2)].entries())
+      replies.push(
+        JSON.parse(
+          (await a.handleLine(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: i + 1,
+              method: "tools/call",
+              params: { name: c.tool, arguments: c.args },
+            }),
+          )) as string,
+        ),
+      );
+    const lines = readFileSync(join(dir, HCU_ACTION_LOG_FILE), "utf8")
+      .split("\n")
+      .filter((l) => l !== "")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const sc = (r: Record<string, unknown>) =>
+      (r.result as { structuredContent?: unknown }).structuredContent;
+    return { a, dir, lines, replies: replies.map(sc), screenshots: () => screenshots };
+  }
+
+  for (const [label, outcome, recorded] of [
+    ["the send still reports delivered", "delivered", "delivered"],
+    ["the send throws", null, "delivered-stalled"],
+  ] as const)
+    it(`${label}: the sent action is recorded exactly once, no harness screenshot is taken, the record says lost (session-exit)`, async () => {
+      const t = await dyingMidAction(outcome);
+      expect(t.lines.map((l) => [l.seq, l.tool, l.outcome])).toEqual([[1, "click", recorded]]);
+      // Only the agent's first screenshot: nothing reached HCU after the session ended.
+      expect(t.screenshots()).toBe(1);
+      expect(readActuatorRecord(t.dir)).toEqual({ state: "lost", cause: "session-exit" });
+      expect(t.replies[1]).toEqual({
+        outcome: recorded,
+        stepsLeft: ACTION_BUDGET - 1,
+      });
+      // The next action is refused after the loss and never recorded.
+      expect(t.replies[2]).toEqual({ code: ACTUATOR_CODES.unavailable });
+      expect(t.a.spent()).toBe(1);
+      expect(JSON.stringify(t.replies)).not.toContain("secret-path");
+      expect(readFileSync(join(t.dir, HCU_ACTION_LOG_FILE), "utf8")).not.toContain("secret-path");
+    });
 });
