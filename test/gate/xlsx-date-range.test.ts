@@ -317,9 +317,15 @@ describe("lead ruling 2 on #961: 1900 serial 59 (Excel 1900-02-28, LibreOffice 1
     await expectRefused(saved(), sealedBook({ cells: { D6: dateCell("D6", 58) } }), AMBIGUOUS);
   });
 
-  it("against the same serial in the other date system (fixture 1904, saved 1900): fails closed", async () => {
+  it("against serial 59 in a 1904-system fixture (a plain day there, 1904-03-01): fails closed", async () => {
     const fixture = sealedBook({ date1904: true, cells: { D6: dateCell("D6", 59) } });
     await expectRefused(saved(), fixture, AMBIGUOUS);
+  });
+
+  it("the other way round: a sealed fixture's serial 59 against a saved plain day (serial 61): fails closed", async () => {
+    // The ambiguous side is the expected one; the saved cell is an ordinary day.
+    const bytes = book({ cells: { D6: dateCell("D6", 61) } });
+    await expectRefused(bytes, sealedBook({ cells: { D6: dateCell("D6", 59) } }), AMBIGUOUS);
   });
 });
 
@@ -446,6 +452,11 @@ describe("lead ruling 2 on #961: the ambiguity code beside other outcomes", () =
   it("a fraction of an ambiguous day (59.5) is its raw serial too: fails closed against a day", async () => {
     const bytes = book({ cells: { D6: dateCell("D6", 59.5) } });
     await expectRefused(bytes, sealedCsv({ D6: "1900-02-28" }), AMBIGUOUS);
+  });
+
+  it("a fraction of the phantom day (60.5) counts by its day, 60: fails closed, never the date-with-time refutation", async () => {
+    const bytes = book({ cells: { D6: dateCell("D6", 60.5) } });
+    await expectRefused(bytes, sealedCsv({ D6: "1900-02-29" }), AMBIGUOUS);
   });
 
   it("an ambiguous serial in the target cell fails closed, never verified", async () => {
