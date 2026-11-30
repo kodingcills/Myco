@@ -42,20 +42,6 @@ nothing is skipped or fails for lack of one.
   (it matches upstream's `gitleaks_8.30.1_checksums.txt`). It scans only the commits
   the PR adds, with findings redacted in the log. Enable the same check locally with
   `git config core.hooksPath .githooks`.
-- **Secret scan: a false positive in a PR commit** (lead ruling 2026-11-27 02:18Z, #599).
-  A pushed commit cannot be changed (no force-push), and a later commit cannot clear a
-  finding the scan reports for an earlier one. Once a reviewer has verified that the finding
-  is a test fixture and not a secret:
-  - add to `.gitleaksignore` exactly the verified fingerprints
-    (`<commit sha>:<path>:<rule id>:<line>`, the form gitleaks prints), each block under a
-    `#` comment naming the PR and why the value is not a secret;
-  - in the same PR, change the fixture so later commits build the value at run time (the
-    `fakeKey()` pattern) or use a low-entropy value, so nothing new is ignored;
-  - change nothing else: no rule, allowlist, config or workflow edit, no path or rule
-    wildcard. Only test fixtures qualify; a finding in any other file is treated as a real
-    secret (rotate it).
-
-  `test/ci-gitleaksignore.test.ts` holds the file to that form.
 - **Linux path.** Installs LibreOffice Calc and Python-UNO from Ubuntu's archive, runs
   `test/linux` with `MYCO_LINUX_PATH_REQUIRED=1` (a missing prerequisite fails the suite
   instead of skipping it), then `pnpm myco-linux --demo`, which exits non-zero unless

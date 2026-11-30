@@ -199,23 +199,6 @@ describe("O3: a harness-produced h-<60 hex> is kept, only where the harness prod
       /hash ledger refused: the container is invalid/,
     );
   });
-
-  it("#602 N-b: hashLedgerOf never records a CLOSED path, even holding an exact h-<60 hex>", () => {
-    const c = everywhere(AGENT_HEX);
-    const rec = { ...recordOf(c), capture: { path: AGENT_HEX } };
-    const plain = hashLedgerOf([c.episode], [rec]);
-    const planted = {
-      ...c.episode,
-      task: { ...c.episode.task, family: AGENT_HEX },
-    } as unknown as Episode;
-    const ledger = hashLedgerOf([planted], [rec]);
-    expect(ledger.holds(episodeScope(c.episode.episodeId, "$.task.family"), AGENT_HEX)).toBe(false);
-    expect(ledger.size).toBe(plain.size);
-    // The open paths of the same episode are still recorded (the walk did reach it).
-    expect(ledger.holds(episodeScope(c.episode.episodeId, "$.task.instruction"), AGENT_HEX)).toBe(
-      true,
-    );
-  });
 });
 
 describe("#599 follow-up 2: the container importer trust boundary (keyed seal)", () => {

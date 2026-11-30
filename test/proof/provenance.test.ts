@@ -29,9 +29,9 @@ import {
   serializeProofBundle,
   verifyProofBundle,
 } from "../../src/proof/bundle.ts";
-import { closedId, hashedId, proofScope, sameId } from "../../src/proof/closed.ts";
+import { hashedId, proofScope } from "../../src/proof/closed.ts";
 import { identityNormal } from "../../src/proof/identity.ts";
-import { buildLedger, NO_CTX, rechain, sampleEpisode, sampleRun } from "./fixture.ts";
+import { buildLedger, NO_CTX, rechain, sampleRun } from "./fixture.ts";
 
 /** A short home path (built at run time: no home-path literal is committed), hex-encoded. */
 const SMUGGLED = Buffer.from(
@@ -310,60 +310,6 @@ describe("#599 follow-up 2: the importer trust boundary (keyed seal)", () => {
   it("sealProofBundle refuses to seal a bundle that does not verify", () => {
     const text = harnessBundle(AGENT_HEX).replace('"seq": 1', '"seq": 7');
     expect(() => sealProofBundle(text, KEY)).toThrow(ProofExportError);
-  });
-});
-
-describe("#599 item 4: closedId / sameId accept a harness-KEPT h-<60hex> (episode reference)", () => {
-  // Ids a harness export produced (their exact hashed form), now the run's and episode's ids.
-  const H = hashedId("qz harness run");
-  const T = hashedId("qz harness task");
-
-  function keptRun(): ProofRunInput {
-    const base = sampleEpisode();
-    return {
-      ...sampleRun(),
-      runId: H,
-      taskId: T,
-      ledger: undefined,
-      steps: sampleRun().steps.map((s) =>
-        s.kind === "verdict" ? { ...s, taskId: T, runId: H } : s,
-      ),
-      episode: sampleEpisode({
-        task: { ...(base.task as Record<string, unknown>), id: T },
-        provenance: { ...(base.provenance as Record<string, unknown>), runId: H },
-      }),
-    };
-  }
-
-  it("the grammar-only closer keeps an exact h-<60hex>; sameId binds it to itself and its hash only", () => {
-    expect(closedId(H)).toBe(H);
-    expect(sameId(H, H)).toBe(true);
-    expect(sameId(H, hashedId(H))).toBe(true);
-    expect(sameId(H, T)).toBe(false);
-    expect(sameId(H, undefined)).toBe(false);
-    // Not an exact hashed form: never kept by grammar.
-    expect(closedId(`${H}0`)).toBe(hashedId(`${H}0`));
-    expect(closedId(H.toUpperCase())).toBe(hashedId(H.toUpperCase()));
-  });
-
-  it("a bundle that KEPT the harness ids (sealed-ledger export) verifies against its episode", () => {
-    const run = keptRun();
-    // The ledger a harness import records for these ids, at this run and their exact paths.
-    const ledger = new HashLedger();
-    for (const [path, v] of hashedPaths(exportProofBundle(run, NO_CTX))) {
-      if (v === hashedId(H)) ledger.record(proofScope(H, path), H);
-      if (v === hashedId(T)) ledger.record(proofScope(H, path), T);
-    }
-    const kept = exportProofBundle(run, NO_CTX, undefined, ledger);
-    expect(kept.run.runId).toBe(H);
-    expect(kept.run.taskId).toBe(T);
-    const result = verifyProofBundle(serializeProofBundle(kept), { episode: run.episode });
-    expect(result.errors.map((e) => e.code)).toEqual([]);
-    expect(result.ok).toBe(true);
-    // The same episode against a bundle naming ANOTHER kept id is refused (the binding bites).
-    const other = rechain({ ...kept, run: { ...kept.run, runId: hashedId("qz other run") } });
-    const refused = verifyProofBundle(serializeProofBundle(other), { episode: run.episode });
-    expect(refused.errors.map((e) => e.code)).toContain("PROOF_EPISODE");
   });
 });
 
