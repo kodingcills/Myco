@@ -140,7 +140,9 @@ describe("#936: only rows with the positive provenance real ever count", () => {
       }),
     );
     expect(r.barShown).toBe(false);
-    expect(r.reading).toMatch(/not shown: PROVENANCE_NOT_REAL: the pack declares provenance "scripted"$/);
+    expect(r.reading).toMatch(
+      /not shown: PROVENANCE_NOT_REAL: the pack declares provenance "scripted"$/,
+    );
   });
 });
 
