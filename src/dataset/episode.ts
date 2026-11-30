@@ -38,6 +38,13 @@ import type { JsonSchema } from "../../schemas/validate.ts";
 export const EPISODE_MIRROR_PINNED_AT = "2e39c2463cc2fc7c0168721ed077b104f2b8733f";
 
 export const EPISODE_SCHEMA = "myco.episode/1" as const;
+/**
+ * Episode versions newer than the mirror (#600: `myco.episode/2` adds track O's
+ * `harness.policy`). This reader is a v1 reader: it reads every v1 episode exactly as before and
+ * refuses a newer one by its version (`EPISODE_VERSION_UNSUPPORTED` at `$.schema`), never by a
+ * field it does not know. Mirroring v2 is its own change.
+ */
+export const EPISODE_SCHEMAS_NOT_MIRRORED: readonly string[] = Object.freeze(["myco.episode/2"]);
 export const EPISODE_WRITER = "myco.episode-writer/1" as const;
 export const EPISODE_COST_BASIS = "token-derived estimate at frozen rates; not billed USD" as const;
 export const EPISODE_OUTCOMES = [
