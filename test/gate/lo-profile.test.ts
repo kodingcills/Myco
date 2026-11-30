@@ -234,7 +234,17 @@ describe("fail closed: anything the oracle cannot read or judge is uncertain, ne
       "another root element",
       `<?xml version="1.0" encoding="UTF-8"?>\n<items>${interval("3")}</items>`,
     ],
+    [
+      "a root in LibreOffice's namespace that is not items",
+      `<?xml version="1.0" encoding="UTF-8"?>\n<oor:component-data xmlns:oor="http://openoffice.org/2001/registry">${interval("3")}</oor:component-data>`,
+    ],
     ["an element LibreOffice does not write", profile(`<extra/>`, interval("3"))],
+    [
+      "a setting under an element that is not item",
+      profile(
+        `<entry oor:path="${SAVE_PATH}"><prop oor:name="TimeIntervall" oor:op="fuse"><value>3</value></prop></entry>`,
+      ),
+    ],
     [
       "an item without a path",
       profile(`<item><prop oor:name="TimeIntervall"><value>3</value></prop></item>`),
@@ -443,6 +453,15 @@ describe("independence: the oracle cannot read OSWorld's evaluator inputs or the
     expect(loProfileFamily.decide(bytes, spec, `r1/${STATE}`).status).toBe("verified");
   });
 
+  /**
+   * Every module specifier a file names: `from "x"`, a side-effect `import "x"`, a dynamic
+   * `import("x")` and `require("x")`.
+   */
+  const specifiers = (code: string): string[] =>
+    [...code.matchAll(/(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'`]([^"'`]+)["'`]/g)].map(
+      (m) => m[1] as string,
+    );
+
   /** Relative imports of a TS module, resolved, transitively; node builtins listed by name. */
   function importClosure(entry: string): { files: string[]; builtins: string[] } {
     const files = new Set<string>();
@@ -450,9 +469,8 @@ describe("independence: the oracle cannot read OSWorld's evaluator inputs or the
     const walk = (file: string) => {
       if (files.has(file)) return;
       files.add(file);
-      const code = readFileSync(file, "utf8");
-      for (const m of code.matchAll(/^\s*(?:import|export)\s[^;]*?from\s+"([^"]+)"/gms)) {
-        const spec = m[1] as string;
+      const code = readFileSync(file, "utf8").replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, "");
+      for (const spec of specifiers(code)) {
         if (spec.startsWith(".")) walk(resolve(dirname(file), spec));
         else builtins.add(spec);
       }
@@ -463,7 +481,7 @@ describe("independence: the oracle cannot read OSWorld's evaluator inputs or the
 
   it("statically: the family imports only gate code, and nothing it reaches is grader, upstream or hook code", () => {
     const entry = join(ROOT, "src", "gate", "lo-profile.ts");
-    const own = [...readFileSync(entry, "utf8").matchAll(/from\s+"([^"]+)"/g)].map((m) => m[1]);
+    const own = specifiers(readFileSync(entry, "utf8").replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, ""));
     expect(own.sort()).toEqual(["./families.ts", "./state-corrupt.ts", "./xlsx-document.ts"]);
     const { files } = importClosure(entry);
     expect(files.length).toBeGreaterThan(3);
@@ -485,6 +503,10 @@ describe("independence: the oracle cannot read OSWorld's evaluator inputs or the
     writeFileSync(planted, 'import { x } from "./src/benchmark/grade/x.ts";\nexport { x };\n');
     const { files } = importClosure(planted);
     expect(files.some((f) => f.includes("src/benchmark/grade/x.ts"))).toBe(true);
+    // Side-effect and dynamic imports are seen too.
+    expect(
+      specifiers('import "../benchmark/grade/grade.ts";\nawait import("node:fs");\nrequire("x");'),
+    ).toEqual(["../benchmark/grade/grade.ts", "node:fs", "x"]);
   });
 });
 

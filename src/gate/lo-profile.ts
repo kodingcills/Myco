@@ -48,8 +48,6 @@ import { parseXml, XlsxError, type XmlElement } from "./xlsx-document.ts";
 
 /** The namespace of LibreOffice's configuration files (`oor:`). */
 export const OOR_NS = "http://openoffice.org/2001/registry";
-/** The namespace of `xsi:nil`. */
-export const XSI_NS = "http://www.w3.org/2001/XMLSchema-instance";
 /** The file name every task of this family reads (inside the run's evidence location). */
 export const PROFILE_FILE = "registrymodifications.xcu";
 export const MAX_SETTINGS = 16;
@@ -166,12 +164,14 @@ type Outcome = "holds" | "differs" | "unknown";
 
 const PROP_ATTRS = new Set([`{${OOR_NS}}name`, `{${OOR_NS}}op`, `{${OOR_NS}}type`]);
 
-/** One `prop` entry's value, or undefined when the gate cannot judge it. */
+/**
+ * One `prop` entry's value, or undefined when the gate cannot judge it. The attribute
+ * allowlist also refuses `xsi:nil` (a nil value) and any attribute LibreOffice does not write.
+ */
 function entryValue(prop: XmlElement, type: SettingType): boolean | number | undefined {
   if (!expandedAttrs(prop).every((name) => PROP_ATTRS.has(name))) return undefined;
   const op = nsAttr(prop, OOR_NS, "op");
   if (op !== undefined && !SETTING_OPS.has(op)) return undefined;
-  if (nsAttr(prop, XSI_NS, "nil") !== undefined) return undefined;
   if (!onlyWhitespaceText(prop)) return undefined;
   const values = elements(prop);
   if (values.length !== 1) return undefined;
