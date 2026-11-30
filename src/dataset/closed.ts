@@ -52,6 +52,7 @@ import {
   type Episode,
   episodeIdOf,
   episodeMirrorSchema,
+  episodeMirrorSchemaV2,
 } from "./episode.ts";
 
 export const CLOSED_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -476,9 +477,14 @@ function stringLeaves(value: unknown, joined: readonly JoinedIdentity[] = []): L
  * JSON schemas name (templated, `[]` for an array item), taken from the SCHEMAS, as the manifest's
  * are. Not from the field tables: those list string fields only, so the key of a number, boolean
  * or object field (`$.harness.cost.outputTokens`, `$.desktop.networkEnforced`) was checked as
- * input and a clean export was refused for a configured name inside it.
+ * input and a clean export was refused for a configured name inside it. Both episode versions'
+ * mirrors (#919 round 2, D3): built from v1 alone, every `harness.policy` key of a v2 episode
+ * was checked as input, so a configured name such as `act` or `deny` refused a clean v2 export.
  */
-export const EPISODE_SCHEMA_KEYS: ReadonlySet<string> = schemaKeyPaths(episodeMirrorSchema);
+export const EPISODE_SCHEMA_KEYS: ReadonlySet<string> = new Set([
+  ...schemaKeyPaths(episodeMirrorSchema),
+  ...schemaKeyPaths(episodeMirrorSchemaV2),
+]);
 export const RECORD_SCHEMA_KEYS: ReadonlySet<string> = schemaKeyPaths(datasetRecordSchema);
 
 /** Strings of a closed episode outside their closed output grammar (paths, never values). */

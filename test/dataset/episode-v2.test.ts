@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { DATASET_EPISODE_SCHEMAS } from "../../schemas/dataset-export.ts";
 import * as main from "../../schemas/episode.ts";
+import { EPISODE_SCHEMA_KEYS } from "../../src/dataset/closed.ts";
 import {
   draftEpisode,
   EPISODE_MIRROR_PINNED_AT,
@@ -653,5 +654,81 @@ describe("the export and the container read v2 (#919)", () => {
     expect(problems).toContain(
       `EPISODE_RULE ${record!.episode.file}:$.harness.policy.decisions POLICY`,
     );
+  });
+});
+
+describe("#919 round 2, D3: a configured identity inside a v2 key is not a leak", () => {
+  // Each name is held (joined) in a key only the v2 mirror names: `harness.policy` and its log.
+  // Built from the v1 mirror alone, the key set checked these keys as input and refused a clean
+  // v2 export (`LEAK … .<key> (username)`), the #609 round 3 D2 defect again.
+  const users = [
+    "polic",
+    "entrie",
+    "decisio",
+    "truncate",
+    "actionSe",
+    "actuato",
+    "configSha",
+    "requireApprova",
+  ];
+
+  it("U's schema key set names every v2 key", () => {
+    for (const key of [
+      "$.harness.policy",
+      "$.harness.policy.schema",
+      "$.harness.policy.configSha256",
+      "$.harness.policy.truncated",
+      "$.harness.policy.decisions.requireApproval",
+      "$.harness.policy.entries[].actionSeq",
+      "$.harness.policy.entries[].actuator",
+      "$.harness.policy.entries[].decision",
+    ])
+      expect(EPISODE_SCHEMA_KEYS.has(key), key).toBe(true);
+  });
+
+  for (const user of users) {
+    it(`identity user ${JSON.stringify(user)}: the v2 episode exports and validates, as the v1 one does`, () => {
+      const hygiene = { identity: { user, host: "nohost-u" } };
+      for (const ep of [v1(1), v2(1)]) {
+        const r = exportDataset([candidate(ep)], { outDir: out(), now: NOW, hygiene });
+        const records = readFileSync(join(r.outDir, "records.jsonl"), "utf8").trim().split("\n");
+        expect(records.length, `${user} ${ep.schema}`).toBe(1);
+        expect(validateContainer(r.outDir, hygiene), `${user} ${ep.schema}`).toEqual([]);
+      }
+    });
+  }
+
+  it("a name that IS a whole word of the written vocabulary is refused by the backstop scan, v1 and v2 alike", () => {
+    // Not a v2 rule: the output leak scan (hygiene.ts) matches a configured name as a whole word
+    // in every key and value it writes, so v1 refuses `outcome` (a key) and `verified` (a value)
+    // just as v2 refuses `deny` (a key and a value) and `act` (a word of `app-adapter.act`).
+    // It fails closed; the paths are codes and schema keys, never the name.
+    const refusal = (ep: Episode, user: string) => {
+      try {
+        exportDataset([candidate(ep)], {
+          outDir: out(),
+          now: NOW,
+          hygiene: { identity: { user, host: "nohost-u" } },
+        });
+        return null;
+      } catch (e) {
+        if (!(e instanceof ExportRefused)) throw e;
+        return e.message;
+      }
+    };
+    for (const [ep, user] of [
+      [v1(1), "outcome"],
+      [v1(1), "verified"],
+      [v2(1), "deny"],
+      [v2(1), "act"],
+    ] as const) {
+      const message = refusal(ep, user);
+      expect(message, `${ep.schema} ${user}`).toMatch(/^LEAK at .* \(username\)$/);
+      expect(message?.replace(/^LEAK at /, "").replace(/ \(username\)$/, "")).not.toMatch(
+        new RegExp(`\\.${user}\\b`),
+      );
+    }
+    // The same two names export a v1 episode, which writes neither word.
+    for (const user of ["deny", "act"]) expect(refusal(v1(1), user), user).toBeNull();
   });
 });
