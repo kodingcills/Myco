@@ -25,6 +25,9 @@
  *                          step's own snapshot of every task document (whole-document rule
  *                          per document); the verdict needs every checkpoint and the end
  *                          state, so a later step never masks an earlier failure.
+ *  - `libreoffice-profile`: public OSWorld tasks whose end state is a LibreOffice setting
+ *                          (#956, the arm (b) oracle of the R1 public path), decided from the
+ *                          persisted user profile (`lo-profile.ts`).
  * M2-08 (Writer) adds a family here.
  */
 
@@ -51,6 +54,7 @@ import {
   targetRef,
 } from "./calc-document.ts";
 import { crossAppFamily } from "./cross-app.ts";
+import { loProfileFamily } from "./lo-profile.ts";
 import { errorCode } from "./reasons.ts";
 import { StateCorruptError } from "./state-corrupt.ts";
 
@@ -433,8 +437,7 @@ export const calcMultiStepFamily: OracleFamily = {
 };
 
 export const FAMILIES: ReadonlyMap<string, OracleFamily> = new Map(
-  [todoItemsFamily, calcRecordEditFamily, calcMultiStepFamily, crossAppFamily].map((family) => [
-    family.id,
-    family,
-  ]),
+  [todoItemsFamily, calcRecordEditFamily, calcMultiStepFamily, crossAppFamily, loProfileFamily].map(
+    (family) => [family.id, family],
+  ),
 );

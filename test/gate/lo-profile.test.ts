@@ -1,0 +1,571 @@
+/**
+ * The arm (b) gate oracle for public OSWorld tasks (#956): family `libreoffice-profile`,
+ * over LibreOffice's persisted user profile, on the two zero-download Impress tasks.
+ *
+ * Fakes only: profiles are written to a temporary evidence root. No VM, container, download
+ * or model. The base profile is the Myco fleet desktop's own (what the guest starts with).
+ */
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { PassThrough } from "node:stream";
+import { describe, expect, it } from "vitest";
+import type { GateResult } from "../../src/gate/api.ts";
+import { EXIT_REFUTED, EXIT_UNCERTAIN, EXIT_VERIFIED, main } from "../../src/gate/cli.ts";
+import { FAMILIES } from "../../src/gate/families.ts";
+import {
+  buildRegistry,
+  createGate,
+  type EvidenceReader,
+  fileEvidenceReader,
+  type TaskRegistry,
+} from "../../src/gate/gate.ts";
+import { decideProfile, type LoProfileSpec, loProfileFamily } from "../../src/gate/lo-profile.ts";
+import { loadTasksFile } from "../../src/gate/tasks.ts";
+import { tempRoot, writeState } from "./helpers.ts";
+
+const ROOT = resolve(import.meta.dirname, "..", "..");
+const TASKS_FILE = join(ROOT, "src", "gate", "osworld-tasks.json");
+const FLEET_PROFILE = readFileSync(
+  join(ROOT, "src", "benchmark", "upstream", "fleet", "registrymodifications.xcu"),
+  "utf8",
+);
+const SLIDE_PANE = "ef9d12bd-bcee-4ba0-a40e-918400f43ddf";
+const AUTOSAVE = "2cd43775-7085-45d8-89fa-9e35c0a915cf";
+const STATE = "osworld/libreoffice/registrymodifications.xcu";
+
+const PANE_PATH = "/org.openoffice.Office.Impress/MultiPaneGUI/SlideSorterBar/Visible";
+const SAVE_PATH = "/org.openoffice.Office.Recovery/AutoSave";
+
+/** One item the way LibreOffice writes it: `<item oor:path=…><prop oor:name=… oor:op="fuse">`. */
+function item(path: string, prop: string, value: string, extra = ""): string {
+  return `<item oor:path="${path}"><prop oor:name="${prop}" oor:op="fuse"${extra}><value>${value}</value></prop></item>`;
+}
+
+/** The fleet's base profile with `items` added before the closing tag. */
+function profile(...items: string[]): string {
+  const close = FLEET_PROFILE.lastIndexOf("</oor:items>");
+  return `${FLEET_PROFILE.slice(0, close)}${items.join("\n")}${items.length ? "\n" : ""}</oor:items>\n`;
+}
+
+const pane = (v: string) => item(PANE_PATH, "ImpressView", v);
+const interval = (v: string) => item(SAVE_PATH, "TimeIntervall", v);
+const enabled = (v: string) => item(SAVE_PATH, "Enabled", v);
+
+function registry(): TaskRegistry {
+  return buildRegistry(loadTasksFile(TASKS_FILE));
+}
+
+function specOf(taskId: string): LoProfileSpec {
+  return registry().get(taskId)?.spec as LoProfileSpec;
+}
+
+async function check(
+  taskId: string,
+  content: string | Uint8Array | undefined,
+  options: { reader?: (root: string) => EvidenceReader; claim?: string; extra?: object } = {},
+): Promise<GateResult> {
+  const root = tempRoot();
+  const runId = "r1";
+  if (content !== undefined) writeState(root, runId, STATE, content);
+  const gate = createGate({
+    tasks: registry(),
+    reader: (options.reader ?? fileEvidenceReader)(root),
+    assignment: { taskId, runId },
+  });
+  return gate.check({
+    taskId,
+    runId,
+    ...(options.claim === undefined ? {} : { claim: options.claim }),
+    ...options.extra,
+  });
+}
+
+describe("the committed operator tasks (#956)", () => {
+  it("register both Impress tasks under libreoffice-profile, reading the persisted profile", () => {
+    const tasks = registry();
+    expect([...tasks.keys()]).toEqual([SLIDE_PANE, AUTOSAVE]);
+    for (const task of tasks.values()) {
+      expect(task.family).toBe(loProfileFamily);
+      expect(task.stateFile).toBe(STATE);
+    }
+    expect(FAMILIES.get("libreoffice-profile")).toBe(loProfileFamily);
+  });
+
+  it("the slide-pane task has no default: a profile without the entry is never a verdict", () => {
+    expect(specOf(SLIDE_PANE).settings).toEqual([
+      { path: PANE_PATH, prop: "ImpressView", type: "boolean", value: true },
+    ]);
+  });
+});
+
+describe("ef9d12bd: restore the slide pane", () => {
+  it("verified when the profile records the slide pane shown in the normal view", async () => {
+    const result = await check(SLIDE_PANE, profile(pane("true")));
+    expect(result).toMatchObject({ verdict: "verified", accepted: true });
+    expect(result.reasonCodes).toEqual(["ORACLE_PASS"]);
+    expect(result.oracle).toMatchObject({ family: "libreoffice-profile", version: "1" });
+    expect(result.evidenceRefs).toEqual([
+      expect.objectContaining({ kind: "persisted-state", runId: "r1", path: STATE }),
+    ]);
+  });
+
+  it("refuted when the profile records it hidden", async () => {
+    const result = await check(SLIDE_PANE, profile(pane("false")));
+    expect(result).toMatchObject({ verdict: "refuted", accepted: false });
+    expect(result.reasonCodes).toEqual(["ORACLE_FAIL"]);
+  });
+
+  it("uncertain on the fleet's untouched profile (no entry, no default)", async () => {
+    const result = await check(SLIDE_PANE, profile());
+    expect(result).toMatchObject({ verdict: "uncertain", accepted: false });
+    expect(result.reasonCodes).toEqual(["ORACLE_UNCERTAIN"]);
+  });
+
+  it("the other views' entries do not stand in for the normal view", async () => {
+    const other = item(PANE_PATH, "OutlineView", "true");
+    expect((await check(SLIDE_PANE, profile(other))).verdict).toBe("uncertain");
+    expect((await check(SLIDE_PANE, profile(other, pane("false")))).verdict).toBe("refuted");
+  });
+});
+
+describe("2cd43775: auto-save every 3 minutes", () => {
+  it("verified when the interval is 3 and AutoRecovery is on (explicit or the schema default)", async () => {
+    expect((await check(AUTOSAVE, profile(interval("3")))).verdict).toBe("verified");
+    expect((await check(AUTOSAVE, profile(enabled("true"), interval("3")))).verdict).toBe(
+      "verified",
+    );
+  });
+
+  it("refuted when the interval is another value, or AutoRecovery is off", async () => {
+    for (const v of ["10", "30", "2", "0"])
+      expect((await check(AUTOSAVE, profile(interval(v)))).verdict).toBe("refuted");
+    expect((await check(AUTOSAVE, profile(enabled("false"), interval("3")))).verdict).toBe(
+      "refuted",
+    );
+  });
+
+  it("refuted on the fleet's untouched profile (the default interval is not 3)", async () => {
+    const result = await check(AUTOSAVE, profile());
+    expect(result).toMatchObject({ verdict: "refuted", accepted: false });
+  });
+
+  it("a refutation wins over an unjudgeable setting; otherwise unjudgeable is uncertain", async () => {
+    expect((await check(AUTOSAVE, profile(enabled("yes"), interval("10")))).verdict).toBe(
+      "refuted",
+    );
+    expect((await check(AUTOSAVE, profile(enabled("yes"), interval("3")))).verdict).toBe(
+      "uncertain",
+    );
+  });
+
+  it("the setting must be in the AutoSave group: the same name elsewhere does not count", async () => {
+    const elsewhere = item("/org.openoffice.Office.Common/Save/Document", "TimeIntervall", "3");
+    expect((await check(AUTOSAVE, profile(elsewhere))).verdict).toBe("refuted");
+  });
+});
+
+describe("fail closed: anything the oracle cannot read or judge is uncertain, never verified", () => {
+  const unjudgeable: Array<[string, string]> = [
+    ["two entries for the setting", profile(interval("3"), interval("3"))],
+    [
+      "the group set through a parent's node",
+      profile(
+        interval("3"),
+        `<item oor:path="/org.openoffice.Office.Recovery"><node oor:name="AutoSave" oor:op="fuse"><prop oor:name="TimeIntervall" oor:op="fuse"><value>10</value></prop></node></item>`,
+      ),
+    ],
+    [
+      "a quoted segment in the component",
+      profile(
+        interval("3"),
+        item("/org.openoffice.Office.Recovery/['AutoSave']", "TimeIntervall", "10"),
+      ),
+    ],
+    [
+      "oor:op remove",
+      profile(
+        `<item oor:path="${SAVE_PATH}"><prop oor:name="TimeIntervall" oor:op="remove"><value>3</value></prop></item>`,
+      ),
+    ],
+    ["a nil value", profile(item(SAVE_PATH, "TimeIntervall", "3", ' xsi:nil="true"'))],
+    [
+      "a localized value",
+      profile(
+        `<item oor:path="${SAVE_PATH}"><prop oor:name="TimeIntervall" oor:op="fuse"><value xml:lang="en-US">3</value></prop></item>`,
+      ),
+    ],
+    [
+      "two values",
+      profile(
+        `<item oor:path="${SAVE_PATH}"><prop oor:name="TimeIntervall" oor:op="fuse"><value>3</value><value>3</value></prop></item>`,
+      ),
+    ],
+    [
+      "no value",
+      profile(
+        `<item oor:path="${SAVE_PATH}"><prop oor:name="TimeIntervall" oor:op="fuse"/></item>`,
+      ),
+    ],
+    ["padded text", profile(interval(" 3"))],
+    ["a leading zero", profile(interval("03"))],
+    ["a fraction", profile(interval("3.0"))],
+    ["a value with markup", profile(interval("<b>3</b>"))],
+    [
+      "an attribute LibreOffice does not write there",
+      profile(item(SAVE_PATH, "TimeIntervall", "3", ' oor:x="1"')),
+    ],
+  ];
+  for (const [name, content] of unjudgeable)
+    it(`${name}: uncertain ORACLE_UNCERTAIN`, async () => {
+      const result = await check(AUTOSAVE, content);
+      expect(result).toMatchObject({ verdict: "uncertain", accepted: false });
+      expect(result.reasonCodes).toEqual(["ORACLE_UNCERTAIN"]);
+    });
+
+  const corrupt: Array<[string, string | Uint8Array]> = [
+    ["an empty file", ""],
+    ["not XML", "TimeIntervall=3\n"],
+    ["not UTF-8", new Uint8Array([0x3c, 0xff, 0xfe, 0x3e])],
+    [
+      "a DTD",
+      `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE x [<!ENTITY v "3">]>\n<oor:items xmlns:oor="http://openoffice.org/2001/registry">${interval("&v;")}</oor:items>`,
+    ],
+    [
+      "another root element",
+      `<?xml version="1.0" encoding="UTF-8"?>\n<items>${interval("3")}</items>`,
+    ],
+    ["an element LibreOffice does not write", profile(`<extra/>`, interval("3"))],
+    [
+      "an item without a path",
+      profile(`<item><prop oor:name="TimeIntervall"><value>3</value></prop></item>`),
+    ],
+    ["text between items", profile(`stray`, interval("3"))],
+    ["unterminated", profile(interval("3")).replace("</oor:items>", "")],
+  ];
+  for (const [name, content] of corrupt)
+    it(`${name}: uncertain STATE_CORRUPT`, async () => {
+      const result = await check(AUTOSAVE, content);
+      expect(result).toMatchObject({ verdict: "uncertain", accepted: false });
+      expect(result.reasonCodes).toEqual(["STATE_CORRUPT"]);
+    });
+
+  it("no persisted profile: uncertain STATE_MISSING", async () => {
+    for (const task of [SLIDE_PANE, AUTOSAVE]) {
+      const result = await check(task, undefined);
+      expect(result).toMatchObject({ verdict: "uncertain", reasonCodes: ["STATE_MISSING"] });
+    }
+  });
+
+  it("reasons name settings by number only, never a value or a path", async () => {
+    for (const content of [profile(interval("10")), profile(enabled("x"), interval("3"))]) {
+      const result = await check(AUTOSAVE, content);
+      for (const reason of result.reasons) {
+        expect(reason).not.toMatch(/\b(10|3)\b(?! of)|TimeIntervall|Enabled|org\.openoffice/);
+      }
+    }
+  });
+});
+
+describe("the spec is checked at registry load", () => {
+  const ok = { path: SAVE_PATH, prop: "TimeIntervall", type: "int", value: 3 };
+  const bad: Array<[string, unknown]> = [
+    ["not an object", []],
+    ["an unknown top-level field", { settings: [ok], expected: 3 }],
+    ["no settings", { settings: [] }],
+    [
+      "too many settings",
+      { settings: Array.from({ length: 17 }, (_, i) => ({ ...ok, prop: `P${i}` })) },
+    ],
+    ["an unknown setting field", { settings: [{ ...ok, op: "fuse" }] }],
+    ["a path outside LibreOffice", { settings: [{ ...ok, path: "/etc/passwd" }] }],
+    [
+      "a component without a group",
+      { settings: [{ ...ok, path: "/org.openoffice.Office.Recovery" }] },
+    ],
+    [
+      "a quoted path",
+      { settings: [{ ...ok, path: "/org.openoffice.Office.Recovery/['AutoSave']" }] },
+    ],
+    ["a bad prop", { settings: [{ ...ok, prop: "a b" }] }],
+    ["an unknown type", { settings: [{ ...ok, type: "string" }] }],
+    ["a value of another type", { settings: [{ ...ok, value: "3" }] }],
+    ["a fractional int", { settings: [{ ...ok, value: 3.5 }] }],
+    ["a default of another type", { settings: [{ ...ok, default: true }] }],
+    ["the same setting twice", { settings: [ok, { ...ok, value: 4 }] }],
+  ];
+  for (const [name, spec] of bad)
+    it(`refuses ${name}`, () => {
+      expect(loProfileFamily.checkSpec(spec)).toEqual(expect.any(String));
+    });
+
+  it("accepts the committed specs and refuses a state file that is not the profile", () => {
+    for (const id of [SLIDE_PANE, AUTOSAVE])
+      expect(loProfileFamily.checkSpec(specOf(id))).toBeUndefined();
+    expect(loProfileFamily.checkStateFile?.("osworld/result.txt", specOf(AUTOSAVE))).toEqual(
+      expect.any(String),
+    );
+    expect(() =>
+      buildRegistry([
+        {
+          id: "t",
+          family: "libreoffice-profile",
+          stateFile: "a/profile.xml",
+          spec: specOf(AUTOSAVE),
+        },
+      ]),
+    ).toThrow(/registrymodifications\.xcu/);
+  });
+});
+
+describe("independence: the oracle cannot read OSWorld's evaluator inputs or the grader's result (#956)", () => {
+  /**
+   * A run directory that holds, beside the captured profile, everything the grader side
+   * has: upstream's score file, the task configuration with its evaluator and expected
+   * values, the cache directory, and an accessibility-tree dump (the slide-pane task's
+   * graded input). Each says the opposite of the profile.
+   */
+  function graderSide(root: string, runId: string, taskId: string, score: string) {
+    writeState(root, runId, "result.txt", `${score}\n`);
+    writeState(
+      root,
+      runId,
+      `evaluation_examples/examples/libreoffice_impress/${taskId}.json`,
+      JSON.stringify({
+        id: taskId,
+        evaluator: { func: "x", expected: { type: "rule", rules: { minutes: 3 } } },
+      }),
+    );
+    writeState(
+      root,
+      runId,
+      `cache/${taskId}/${"registrymodifications.xcu"}`,
+      profile(pane("true"), interval("3")),
+    );
+    writeState(
+      root,
+      runId,
+      "accessibility_tree.xml",
+      "<desktop-frame><panel name='Slide Pane' showing='true'/></desktop-frame>",
+    );
+  }
+
+  function spied(root: string, reads: string[]): EvidenceReader {
+    const base = fileEvidenceReader(root);
+    return {
+      describe: base.describe,
+      read(runId, file) {
+        reads.push(`${runId}/${file}`);
+        return base.read(runId, file);
+      },
+      readFixture(runId, file) {
+        reads.push(`fixture:${runId}/${file}`);
+        return base.read(runId, file);
+      },
+    };
+  }
+
+  async function graded(
+    taskId: string,
+    persisted: string | undefined,
+    score: string,
+    extra?: object,
+  ) {
+    const root = tempRoot();
+    const reads: string[] = [];
+    graderSide(root, "r1", taskId, score);
+    if (persisted !== undefined) writeState(root, "r1", STATE, persisted);
+    const gate = createGate({
+      tasks: registry(),
+      reader: spied(root, reads),
+      assignment: { taskId, runId: "r1" },
+    });
+    const result = await gate.check({
+      taskId,
+      runId: "r1",
+      claim: "result.txt says 1.0",
+      ...extra,
+    });
+    return { result, reads };
+  }
+
+  it("a passing score file and a passing task configuration do not make a refuting profile pass", async () => {
+    for (const [task, refuting] of [
+      [SLIDE_PANE, profile(pane("false"))],
+      [AUTOSAVE, profile(interval("10"))],
+    ] as const) {
+      const { result, reads } = await graded(task, refuting, "1.0");
+      expect(result.verdict).toBe("refuted");
+      expect(reads).toEqual([`r1/${STATE}`]);
+    }
+  });
+
+  it("a failing score file does not make a passing profile fail", async () => {
+    const { result, reads } = await graded(AUTOSAVE, profile(interval("3")), "0.0");
+    expect(result.verdict).toBe("verified");
+    expect(reads).toEqual([`r1/${STATE}`]);
+  });
+
+  it("with no captured profile, the grader's files are never a fallback: uncertain STATE_MISSING", async () => {
+    for (const task of [SLIDE_PANE, AUTOSAVE]) {
+      const { result, reads } = await graded(task, undefined, "1.0");
+      expect(result).toMatchObject({
+        verdict: "uncertain",
+        reasonCodes: ["STATE_MISSING", "CLAIM_RECORDED"],
+      });
+      expect(reads).toEqual([`r1/${STATE}`]);
+    }
+  });
+
+  it("the request cannot point the oracle at another file or supply the expected value", async () => {
+    for (const extra of [
+      { stateFile: "result.txt" },
+      { expected: { minutes: 3 } },
+      { path: "cache" },
+    ]) {
+      const { result, reads } = await graded(AUTOSAVE, profile(interval("10")), "1.0", extra);
+      expect(result).toMatchObject({
+        verdict: "uncertain",
+        reasonCodes: ["ORACLE_INPUT_REJECTED", "CLAIM_RECORDED"],
+      });
+      expect(reads).toEqual([]);
+    }
+    // A claim carrying a passing profile is recorded, never read.
+    const { result } = await graded(AUTOSAVE, profile(interval("10")), "1.0", {
+      claim: profile(interval("3")),
+    });
+    expect(result.verdict).toBe("refuted");
+  });
+
+  it("decides from the persisted bytes and the operator spec alone (no I/O in the oracle)", () => {
+    const spec = specOf(AUTOSAVE);
+    const bytes = new TextEncoder().encode(profile(interval("3")));
+    expect(decideProfile(bytes, spec).status).toBe("verified");
+    expect(loProfileFamily.decide(bytes, spec, `r1/${STATE}`).status).toBe("verified");
+  });
+
+  /** Relative imports of a TS module, resolved, transitively; node builtins listed by name. */
+  function importClosure(entry: string): { files: string[]; builtins: string[] } {
+    const files = new Set<string>();
+    const builtins = new Set<string>();
+    const walk = (file: string) => {
+      if (files.has(file)) return;
+      files.add(file);
+      const code = readFileSync(file, "utf8");
+      for (const m of code.matchAll(/^\s*(?:import|export)\s[^;]*?from\s+"([^"]+)"/gms)) {
+        const spec = m[1] as string;
+        if (spec.startsWith(".")) walk(resolve(dirname(file), spec));
+        else builtins.add(spec);
+      }
+    };
+    walk(entry);
+    return { files: [...files].map((f) => relative(ROOT, f)), builtins: [...builtins] };
+  }
+
+  it("statically: the family imports only gate code, and nothing it reaches is grader, upstream or hook code", () => {
+    const entry = join(ROOT, "src", "gate", "lo-profile.ts");
+    const own = [...readFileSync(entry, "utf8").matchAll(/from\s+"([^"]+)"/g)].map((m) => m[1]);
+    expect(own.sort()).toEqual(["./families.ts", "./state-corrupt.ts", "./xlsx-document.ts"]);
+    const { files } = importClosure(entry);
+    expect(files.length).toBeGreaterThan(3);
+    for (const file of files) {
+      expect(file).not.toMatch(/^src\/benchmark\/|^src\/gate-hooks\/|^src\/verify\//);
+      expect(existsSync(join(ROOT, file)), file).toBe(true);
+    }
+    const code = readFileSync(entry, "utf8").replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, "");
+    expect(code).not.toMatch(
+      /node:fs|node:net|node:child_process|readFile|result\.txt|evaluation_examples|cache/,
+    );
+  });
+
+  it("the static check bites: a planted grader import is reported", () => {
+    const dir = tempRoot();
+    const planted = join(dir, "planted.ts");
+    mkdirSync(join(dir, "src", "benchmark", "grade"), { recursive: true });
+    writeFileSync(join(dir, "src", "benchmark", "grade", "x.ts"), "export const x = 1;\n");
+    writeFileSync(planted, 'import { x } from "./src/benchmark/grade/x.ts";\nexport { x };\n');
+    const { files } = importClosure(planted);
+    expect(files.some((f) => f.includes("src/benchmark/grade/x.ts"))).toBe(true);
+  });
+});
+
+describe("the decision is persisted in the run directory (#956, as #954 item 2)", () => {
+  async function run(argv: string[]) {
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let out = "";
+    stdout.on("data", (d) => {
+      out += String(d);
+    });
+    const code = await main(argv, { stdin: new PassThrough(), stdout, stderr });
+    return { code, out };
+  }
+
+  it("each check appends its full GateResult to the run directory's decision log, bound to the trial", async () => {
+    const evidence = tempRoot();
+    const runDir = tempRoot();
+    const cases = [
+      [SLIDE_PANE, "pane-ok", profile(pane("true")), EXIT_VERIFIED, "verified"],
+      [SLIDE_PANE, "pane-hidden", profile(pane("false")), EXIT_REFUTED, "refuted"],
+      [AUTOSAVE, "save-none", undefined, EXIT_UNCERTAIN, "uncertain"],
+    ] as const;
+    for (const [task, runId, content, exit, verdict] of cases) {
+      if (content !== undefined) writeState(evidence, runId, STATE, content);
+      const log = join(runDir, `gate-decisions-${runId}.jsonl`);
+      const { code, out } = await run([
+        "check",
+        "--no-builtin",
+        "--tasks",
+        TASKS_FILE,
+        "--evidence-root",
+        evidence,
+        "--task",
+        task,
+        "--run",
+        runId,
+        "--audit",
+        log,
+        "--json",
+      ]);
+      expect(code).toBe(exit);
+      const lines = readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      expect(lines).toEqual([JSON.parse(out)]);
+      expect(lines[0]).toMatchObject({
+        apiVersion: "myco.gate/v1",
+        verdict,
+        accepted: verdict === "verified",
+        request: { taskId: task, runId },
+      });
+      if (content !== undefined)
+        expect(lines[0].oracle).toMatchObject({ family: "libreoffice-profile", version: "1" });
+    }
+  });
+
+  it("a decision log that cannot be written fails closed: uncertain AUDIT_FAILED, even on a passing profile", async () => {
+    const evidence = tempRoot();
+    writeState(evidence, "r1", STATE, profile(interval("3")));
+    const { code, out } = await run([
+      "check",
+      "--no-builtin",
+      "--tasks",
+      TASKS_FILE,
+      "--evidence-root",
+      evidence,
+      "--task",
+      AUTOSAVE,
+      "--run",
+      "r1",
+      "--audit",
+      join(tempRoot(), "missing-dir", "gate-decisions-r1.jsonl"),
+      "--json",
+    ]);
+    expect(code).toBe(EXIT_UNCERTAIN);
+    expect(JSON.parse(out)).toMatchObject({
+      verdict: "uncertain",
+      accepted: false,
+      reasonCodes: ["ORACLE_PASS", "AUDIT_FAILED"],
+    });
+  });
+});
