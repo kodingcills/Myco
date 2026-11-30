@@ -57,16 +57,29 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import {
   LIVE_STATE_NOTICE,
+  type Parsed,
   parseStateRequest,
   STATE_API_VERSION,
   STATE_CAPS,
   STATE_INPUT_SCHEMAS,
-  STATE_TOOLS,
   type StateCode,
   type StateRequest,
-  type StateToolName,
 } from "./api.ts";
 import type { BackendResult, StateBackend, UiNode } from "./backend.ts";
+import {
+  type AnyStateToolName,
+  parseTextRequest,
+  STATE_TEXT_TOOL,
+  STATE_TOOLSET_DEFAULT,
+  STATE_TOOLSETS,
+  type StateToolset,
+  TEXT_ALIGNMENTS,
+  TEXT_CAPS,
+  TEXT_INPUT_SCHEMA,
+  type TextAlignment,
+  type TextBlock,
+  type TextRequest,
+} from "./text-api.ts";
 
 export const STATE_SERVER_NAME = "myco-state";
 export const STATE_SERVER_VERSION = "0.1.0";
@@ -80,7 +93,24 @@ export const STATE_INSTRUCTIONS =
   "you see here is not saved until the document status says modified=false after you save, " +
   "and only the completion gate decides whether the task is done.";
 
-const DESCRIPTIONS: Readonly<Record<StateToolName, string>> = {
+/**
+ * Added to the instructions only by a server whose toolset includes `state_text` (i-v3); a
+ * `sheets` server's instructions are exactly `STATE_INSTRUCTIONS`, as before.
+ */
+export const STATE_TEXT_INSTRUCTIONS =
+  " In a text document, state_text reads the body text and structure (paragraphs with their " +
+  "style, heading level and alignment, and tables with their cell text); the sheet tools " +
+  "apply only to a spreadsheet.";
+
+/** The `initialize` instructions a server with `toolset` sends. */
+export function stateInstructions(toolset: StateToolset = STATE_TOOLSET_DEFAULT): string {
+  return (STATE_TOOLSETS[toolset] as readonly string[]).includes(STATE_TEXT_TOOL)
+    ? STATE_INSTRUCTIONS + STATE_TEXT_INSTRUCTIONS
+    : STATE_INSTRUCTIONS;
+}
+
+const DESCRIPTIONS: Readonly<Record<AnyStateToolName, string>> = {
+  state_text: `Read the open text document's body: paragraphs (style, heading level, alignment, text) and tables (cell text), at most ${TEXT_CAPS.maxBlocks} blocks per call, from block index "from". Withheld while the document shows its own file name or template name in a field, runs a macro or script field, or links to another file or data source (linked sections, DDE, database fields). Read-only live state; not proof the document was saved.`,
   state_list_sheets:
     "List the open document's sheets with each sheet's used range (A1). Read-only live state.",
   state_read_range: `Read a cell or range (A1, at most ${STATE_CAPS.maxCells} cells): each cell's kind, value, displayed text and formula as the app holds them now. Withheld while any formula in the document (cells, named expressions, validation) calls CELL, INFO or a non-built-in function such as a macro, and while the document links to or references another file (external references, INDIRECT, DDE, linked sheets or areas). Read-only live state; not proof the document was saved.`,
@@ -89,12 +119,13 @@ const DESCRIPTIONS: Readonly<Record<StateToolName, string>> = {
   state_ui_tree: `A bounded summary of the app window's accessibility tree (depth <= ${STATE_CAPS.maxTreeDepth}, nodes <= ${STATE_CAPS.maxTreeNodes}, ${STATE_CAPS.maxChildrenPerNode} children per node). Read-only.`,
 };
 
-export function stateToolDefinitions(): object[] {
-  return Object.values(STATE_TOOLS).map((name) => ({
+/** The `tools/list` entries a server with `toolset` serves, in toolset order. */
+export function stateToolDefinitions(toolset: StateToolset = STATE_TOOLSET_DEFAULT): object[] {
+  return STATE_TOOLSETS[toolset].map((name: AnyStateToolName) => ({
     name,
     title: name.replace(/_/g, " "),
     description: DESCRIPTIONS[name],
-    inputSchema: STATE_INPUT_SCHEMAS[name],
+    inputSchema: name === STATE_TEXT_TOOL ? TEXT_INPUT_SCHEMA : STATE_INPUT_SCHEMAS[name],
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -108,7 +139,7 @@ export type StateReply =
   | {
       readonly api: typeof STATE_API_VERSION;
       readonly ok: true;
-      readonly tool: StateToolName;
+      readonly tool: AnyStateToolName;
       readonly backend: StateBackend["kind"];
       readonly notice: typeof LIVE_STATE_NOTICE;
       readonly data: unknown;
@@ -116,13 +147,18 @@ export type StateReply =
   | {
       readonly api: typeof STATE_API_VERSION;
       readonly ok: false;
-      readonly tool: StateToolName | null;
+      readonly tool: AnyStateToolName | null;
       readonly code: StateCode;
     };
 
 export interface StateServiceOptions {
   /** The backend bound to this trial's live document. */
   readonly backend: StateBackend;
+  /**
+   * The tools this server serves, fixed by the harness at launch (`./text-api.ts`). Default
+   * `sheets`: exactly the four Calc tools, as before `state_text` existed.
+   */
+  readonly toolset?: StateToolset;
   /**
    * Strings that must never appear in a reply (host paths of the trial dir, vault, fixture,
    * oracle config, other trials). A reply containing one is replaced by OUTPUT_WITHHELD.
@@ -133,8 +169,13 @@ export interface StateServiceOptions {
 }
 
 export interface StateService {
+  /** The toolset this service serves. */
+  readonly toolset: StateToolset;
   call(tool: unknown, args: unknown): Promise<StateReply>;
 }
+
+/** One parsed call, to a Calc tool or to `state_text`. */
+type AnyRequest = StateRequest | TextRequest;
 
 /**
  * Path-like text. A file URL runs to the next quote or line end (Calc's `CELL("filename")`
@@ -172,10 +213,18 @@ export const PATH_FUNCTION = /(?:CELL|INFO)\s*\(/i;
 export const FOREIGN_REFERENCE = /'\s*#|#\s*\$|(?:INDIRECT|DDE|WEBSERVICE)\s*\(/i;
 
 /** The tools whose replies carry document content and so need the foreign-content flag. */
-const CONTENT_TOOLS: ReadonlySet<StateToolName> = new Set([
+const CONTENT_TOOLS: ReadonlySet<AnyStateToolName> = new Set([
   "state_list_sheets",
   "state_read_range",
   "state_ui_tree",
+  STATE_TEXT_TOOL,
+]);
+
+/** The tools whose replies need the document-wide path-function flag (layer 1). */
+const PATH_FLAG_TOOLS: ReadonlySet<AnyStateToolName> = new Set([
+  "state_read_range",
+  "state_ui_tree",
+  STATE_TEXT_TOOL,
 ]);
 
 /** Letters and digits only, NFKC-folded and lowercased: the separator-insensitive form. */
@@ -289,7 +338,7 @@ function scrubCell(cell: unknown): unknown {
     : value;
 }
 
-function refuse(tool: StateToolName | null, code: StateCode): StateReply {
+function refuse(tool: AnyStateToolName | null, code: StateCode): StateReply {
   return { api: STATE_API_VERSION, ok: false, tool, code };
 }
 
@@ -338,8 +387,100 @@ type Checked =
  * path-like text. BACKEND_ERROR when the backend broke a bound (fail closed),
  * OUTPUT_WITHHELD when its raw strings carry a withheld string.
  */
+const nonNegativeInt = (n: unknown): n is number =>
+  typeof n === "number" && Number.isInteger(n) && n >= 0;
+
+/** Writer's cell names: `A1`, or `B2.1.1` inside a split cell. */
+const TEXT_CELL_REF = /^[A-Za-z]{1,3}[0-9]{1,5}(?:\.[0-9]{1,3}){0,6}$/;
+
+/**
+ * One `state_text` block, rebuilt from its known fields only (anything else the backend
+ * added is dropped), or null when it breaks a bound or is not block `index`.
+ */
+function checkTextBlock(block: unknown, index: number): TextBlock | null {
+  if (typeof block !== "object" || block === null || Array.isArray(block)) return null;
+  const b = block as Record<string, unknown>;
+  if (b.index !== index) return null;
+  if (b.truncated !== undefined && b.truncated !== true) return null;
+  if (b.kind === "paragraph") {
+    if (
+      typeof b.style !== "string" ||
+      b.style.length > TEXT_CAPS.maxNameChars ||
+      !nonNegativeInt(b.outlineLevel) ||
+      b.outlineLevel > TEXT_CAPS.maxOutlineLevel ||
+      !(TEXT_ALIGNMENTS as readonly unknown[]).includes(b.alignment) ||
+      typeof b.text !== "string" ||
+      b.text.length > TEXT_CAPS.maxTextChars
+    )
+      return null;
+    return {
+      index,
+      kind: "paragraph",
+      style: b.style,
+      outlineLevel: b.outlineLevel,
+      alignment: b.alignment as TextAlignment,
+      text: b.text,
+      ...(b.truncated === true ? { truncated: true as const } : {}),
+    };
+  }
+  if (b.kind === "table") {
+    if (
+      typeof b.name !== "string" ||
+      b.name.length > TEXT_CAPS.maxNameChars ||
+      !nonNegativeInt(b.rows) ||
+      !nonNegativeInt(b.columns) ||
+      !nonNegativeInt(b.cellsOmitted) ||
+      b.truncated !== undefined ||
+      !Array.isArray(b.cells) ||
+      b.cells.length > TEXT_CAPS.maxTableCells
+    )
+      return null;
+    const cells = [];
+    for (const raw of b.cells as unknown[]) {
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+      const c = raw as Record<string, unknown>;
+      if (
+        typeof c.ref !== "string" ||
+        !TEXT_CELL_REF.test(c.ref) ||
+        typeof c.text !== "string" ||
+        c.text.length > TEXT_CAPS.maxTextChars ||
+        (c.truncated !== undefined && c.truncated !== true)
+      )
+        return null;
+      cells.push({
+        ref: c.ref,
+        text: c.text,
+        ...(c.truncated === true ? { truncated: true as const } : {}),
+      });
+    }
+    return {
+      index,
+      kind: "table",
+      name: b.name,
+      rows: b.rows,
+      columns: b.columns,
+      cells,
+      cellsOmitted: b.cellsOmitted,
+    };
+  }
+  return null;
+}
+
+/** Scrub a checked block; text that changed says so (`pathScrubbed: true`). */
+function scrubTextBlock(block: TextBlock): unknown {
+  if (block.kind === "paragraph") {
+    const style = scrubDeep(block.style, TEXT_CAPS.maxNameChars).value;
+    return { ...(scrubCell(block) as object), style };
+  }
+  return {
+    ...block,
+    name: scrubDeep(block.name, TEXT_CAPS.maxNameChars).value,
+    cells: block.cells.map(scrubCell),
+  };
+}
+
 function checkData(
-  request: StateRequest,
+  request: AnyRequest,
   data: unknown,
   forms: readonly string[],
   folded: FoldedForms,
@@ -354,7 +495,7 @@ function checkData(
     if (typeof foreign !== "boolean") return broken;
     if (foreign) return withheld;
   }
-  if (request.tool === "state_read_range" || request.tool === "state_ui_tree") {
+  if (PATH_FLAG_TOOLS.has(request.tool)) {
     // Layer 1: the document-wide path-function flag is mandatory (fail closed).
     const flag = (data as { documentPathFunctions?: unknown }).documentPathFunctions;
     if (typeof flag !== "boolean") return broken;
@@ -365,6 +506,36 @@ function checkData(
     if (containsFolded(data, folded)) return withheld;
   }
   switch (request.tool) {
+    case "state_text": {
+      const d = data as Record<string, unknown>;
+      const blocks = d.blocks;
+      if (
+        !Array.isArray(blocks) ||
+        blocks.length > request.maxBlocks ||
+        !nonNegativeInt(d.blockCount) ||
+        d.from !== request.from ||
+        typeof d.truncated !== "boolean" ||
+        // A page past the end is empty; a non-empty page must lie inside the document.
+        (blocks.length > 0 && request.from + blocks.length > d.blockCount) ||
+        d.truncated !== request.from + blocks.length < d.blockCount
+      )
+        return broken;
+      const checked: TextBlock[] = [];
+      for (const [i, block] of blocks.entries()) {
+        const c = checkTextBlock(block, request.from + i);
+        if (c === null) return broken;
+        checked.push(c);
+      }
+      return {
+        ok: true,
+        data: {
+          blockCount: d.blockCount,
+          from: request.from,
+          truncated: d.truncated,
+          blocks: checked.map(scrubTextBlock),
+        },
+      };
+    }
     case "state_read_range": {
       const rows = (data as { rows?: unknown }).rows;
       const [c0, r0, c1, r1] = request.range;
@@ -429,9 +600,11 @@ function checkData(
 
 async function dispatch(
   backend: StateBackend,
-  request: StateRequest,
+  request: AnyRequest,
 ): Promise<BackendResult<unknown>> {
   switch (request.tool) {
+    case "state_text":
+      return backend.text({ from: request.from, maxBlocks: request.maxBlocks });
     case "state_list_sheets":
       return backend.listSheets();
     case "state_document_status":
@@ -447,13 +620,25 @@ export function createStateService(options: StateServiceOptions): StateService {
   const forms = withheldForms(options.withheld ?? []);
   const folded = foldedForms(options.withheld ?? []);
   const diag = (tool: string, detail: string) => options.onDiagnostic?.({ tool, detail });
+  const toolset = options.toolset ?? STATE_TOOLSET_DEFAULT;
+  if (!Object.hasOwn(STATE_TOOLSETS, toolset))
+    throw new Error("myco-state: unknown toolset (fail closed)");
+  const served: readonly string[] = STATE_TOOLSETS[toolset];
   return {
+    toolset,
     async call(tool, args) {
-      const parsed = parseStateRequest(tool, args);
+      // `state_text` exists only in a toolset that serves it; elsewhere it is an unknown
+      // tool, exactly as before it existed.
+      const parsed: Parsed<AnyRequest> =
+        tool === STATE_TEXT_TOOL
+          ? served.includes(tool)
+            ? parseTextRequest(args)
+            : { ok: false, code: "UNKNOWN_TOOL" }
+          : parseStateRequest(tool, args);
       const name =
         typeof tool === "string" && !parsed.ok && parsed.code === "UNKNOWN_TOOL"
           ? null
-          : (tool as StateToolName);
+          : (tool as AnyStateToolName);
       if (!parsed.ok) return refuse(name, parsed.code);
       const request = parsed.value;
       let result: BackendResult<unknown>;
@@ -566,7 +751,7 @@ export async function handleStateLine(
           protocolVersion,
           capabilities: { tools: {} },
           serverInfo: { name: STATE_SERVER_NAME, version: STATE_SERVER_VERSION },
-          instructions: STATE_INSTRUCTIONS,
+          instructions: stateInstructions(service.toolset),
         },
       };
       break;
@@ -577,7 +762,7 @@ export async function handleStateLine(
       outcome = { ok: true, result: {} };
       break;
     case "tools/list":
-      outcome = { ok: true, result: { tools: stateToolDefinitions() } };
+      outcome = { ok: true, result: { tools: stateToolDefinitions(service.toolset) } };
       break;
     case "tools/call":
       outcome = await callTool(service, params);

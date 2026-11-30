@@ -32,7 +32,9 @@
  *   environment must pin `MYCO_STATE_RUN_ID` to this trial's run id and name a harness-issued
  *   UNO pipe, carry a non-empty withheld list of absolute host paths
  *   (`stateWithheldListValid`), carry no other keys than `MYCO_STATE_ENV_KEYS`, and its args
- *   must end in `mcp` with no flag anywhere.
+ *   must end in `mcp` with no flag anywhere. Its toolset (`MYCO_STATE_TOOLSET`, absent meaning
+ *   the four Calc tools) must be a known one and agree with the grant: no granted state tool
+ *   it does not serve, and `state_text` served only when granted (i-v3, #942).
  *   The server is classified only when the caller passes `STATE_SERVER_CLASS` (the
  *   capability-arm audit does; the R1 gated harness does not, so it refuses the server);
  * - derives `mycoRtSessionPinned` from the `myco-rt` server's real environment
@@ -59,6 +61,8 @@ import {
   MYCO_STATE_ENV_KEYS,
   MYCO_STATE_PIPE_ENV,
   MYCO_STATE_RUN_ENV,
+  MYCO_STATE_TOOLSET_ENV,
+  MYCO_STATE_TOOLSETS,
   MYCO_STATE_WITHHELD_ENV,
   rtSessionIdFor,
   STATE_SERVER_NAME,
@@ -382,6 +386,58 @@ function stateBindingViolations(plan: AgentLaunchPlan, runId: string): SurfaceVi
   if (server.args.at(-1) !== "mcp") violation("server args must end in `mcp`");
   if (server.args.some((a) => looksLikeOption(a)))
     violation("server args must carry no flags (e.g. --inspect)");
+  if (Object.hasOwn(env, MYCO_STATE_TOOLSET_ENV)) {
+    const toolset = env[MYCO_STATE_TOOLSET_ENV] ?? "";
+    if (!Object.hasOwn(MYCO_STATE_TOOLSETS, toolset))
+      violation(`${MYCO_STATE_TOOLSET_ENV} ${JSON.stringify(toolset)} is not a myco-state toolset`);
+  }
+  return out;
+}
+
+/**
+ * The `myco-state` tools the plan's server serves: its toolset (`MYCO_STATE_TOOLSET`, absent
+ * meaning `sheets`), or null when the plan starts no state server or names an unknown
+ * toolset (refused by `stateBindingViolations`).
+ */
+function servedStateTools(plan: AgentLaunchPlan): readonly string[] | null {
+  if (!Object.hasOwn(plan.mcpServers, STATE_SERVER_NAME)) return null;
+  const env = (plan.mcpServers[STATE_SERVER_NAME] as McpServerLaunch).env ?? {};
+  const toolset = Object.hasOwn(env, MYCO_STATE_TOOLSET_ENV)
+    ? (env[MYCO_STATE_TOOLSET_ENV] ?? "")
+    : "sheets";
+  return Object.hasOwn(MYCO_STATE_TOOLSETS, toolset)
+    ? (MYCO_STATE_TOOLSETS[toolset] as readonly string[])
+    : null;
+}
+
+/**
+ * The grant and the state server's toolset must agree (i-v3, #942): a granted
+ * `mcp__myco-state__<tool>` the toolset does not serve is refused (the agent would be told it
+ * has a tool the server refuses), and so is a server that serves `state_text` without the
+ * launch granting it (the agent would see a tool its arm does not have).
+ */
+function stateToolsetViolations(
+  plan: AgentLaunchPlan,
+  granted: readonly string[],
+): SurfaceViolation[] {
+  const served = servedStateTools(plan);
+  if (served === null) return [];
+  const out: SurfaceViolation[] = [];
+  const prefix = `mcp__${STATE_SERVER_NAME}__`;
+  for (const tool of granted)
+    if (tool.startsWith(prefix) && !served.includes(tool.slice(prefix.length)))
+      out.push({
+        tool,
+        reach: "unknown",
+        detail: `granted, but the server's ${MYCO_STATE_TOOLSET_ENV} does not serve it`,
+      });
+  const text = `${prefix}state_text`;
+  if (served.includes("state_text") && !granted.includes(text))
+    out.push({
+      tool: text,
+      reach: "unknown",
+      detail: `served (${MYCO_STATE_TOOLSET_ENV} includes it) but not granted: the arm's surface would differ from its grant`,
+    });
   return out;
 }
 
@@ -454,6 +510,7 @@ export function auditAgentLaunch(plan: AgentLaunchPlan, opts: LaunchAuditOptions
   };
   const serverNames = Object.keys(plan.mcpServers);
   violations.push(...stateBindingViolations(plan, opts.runId));
+  violations.push(...stateToolsetViolations(plan, granted));
   violations.push(...actuatorBindingViolations(plan));
   for (const name of serverNames)
     if (!Object.hasOwn(servers, name))

@@ -32,6 +32,7 @@ MYCO_STATE_RUN_ID=<run id> MYCO_STATE_UNO_PIPE=<pipe> MYCO_STATE_DOC_UID=<uid> \
 | `MYCO_STATE_UNO_PIPE` | harness | The UNO pipe of the trial's live soffice (`statePipeFor(runId)`, shape `myco-state-<hex>-<hex>`). Not a path. |
 | `MYCO_STATE_DOC_UID` | harness | The trial document's `RuntimeUID` in that soffice (`LiveCalc.docUid`, read right after the document loads; decimal, `^[1-9][0-9]{0,9}$`). Calc assigns it per load and no client can set it, so the reader refuses any other document, including the trial's own reopened (`DOCUMENT_UNAVAILABLE`). Not a path. |
 | `MYCO_STATE_WITHHELD` | harness, required | JSON array of 1 to 64 absolute host paths (trial dir, vault, fixture, oracle config, other trials) that no reply may contain. The server does not start without it. |
+| `MYCO_STATE_TOOLSET` | harness, optional | `sheets` (the default when absent): the four Calc tools below, exactly as before i-v3. `sheets+text` (track I i-v3, #942): those four plus `state_text`. Any other value: the server does not start. The launch audit refuses a grant of `state_text` without `sheets+text`, and `sheets+text` without a grant of `state_text`. |
 | `MYCO_PYTHON` | operator, optional | Python with LibreOffice's UNO bridge (default `python3`). |
 
 `myco-state` takes no argument except `mcp`. With a missing or malformed binding, or any
@@ -138,6 +139,42 @@ or `width`. The document's file name (window titles carry it) is replaced with
 implementation behind the window; where it does not (some headless LibreOffice builds),
 the tool returns `UI_TREE_UNAVAILABLE`.
 
+### `state_text` (toolset `sheets+text` only)
+
+Served only by a server launched with `MYCO_STATE_TOOLSET=sheets+text` (track I i-v3,
+#942). Elsewhere it is an unknown tool.
+
+| Argument | Type | Default | Maximum |
+|---|---|---|---|
+| `from` | integer >= 0 | 0 | 100000 |
+| `maxBlocks` | integer >= 1 | 30 | 60 |
+
+Returns the open text document's body blocks from index `from`: paragraphs and tables, in
+document order.
+
+```json
+{ "blockCount": 4, "from": 0, "truncated": false,
+  "blocks": [
+    { "index": 0, "kind": "paragraph", "style": "Heading 1", "outlineLevel": 1,
+      "alignment": "center", "text": "Quarterly report" },
+    { "index": 1, "kind": "table", "name": "Table1", "rows": 2, "columns": 2,
+      "cells": [{ "ref": "A1", "text": "Region" }, { "ref": "B1", "text": "Total" }],
+      "cellsOmitted": 2 } ] }
+```
+
+- **Paragraphs** carry the style's programmatic name, the outline level (0 for body text,
+  1 to 10 for headings) and the alignment (`left`, `right`, `justify`, `center`,
+  `stretch`).
+- **Tables** list at most 60 cells in Writer's cell-name order and count the rest in
+  `cellsOmitted`.
+- **Text** longer than 512 characters is cut and marked `truncated: true`. Path-like text is
+  replaced with `[path]` and the block or cell is marked `pathScrubbed: true`.
+
+It reads the body only: not headers, footers, frames or notes. On a spreadsheet it returns
+`DOCUMENT_UNAVAILABLE`, as the four sheet tools do on a text document. The reader is
+`scripts/linux/writer_state.py`, on the same harness-opened pipe and document binding as
+the Calc reader.
+
 ## Replies and codes
 
 A successful reply:
@@ -161,11 +198,11 @@ A refusal has `isError: true` and carries a code only:
 | `INVALID_RANGE` | `range` is not an A1 cell or range. |
 | `RANGE_TOO_LARGE` | More than 400 cells, or more than 200 rows or columns. |
 | `UNKNOWN_SHEET` | No sheet with that index or name. |
-| `LIMIT_OUT_OF_RANGE` | `maxDepth` or `maxNodes` is outside its bounds. |
+| `LIMIT_OUT_OF_RANGE` | `maxDepth`, `maxNodes`, `from` or `maxBlocks` is outside its bounds. |
 | `OUTPUT_TOO_LARGE` | The serialized reply would exceed 64 KiB. |
-| `OUTPUT_WITHHELD` | The document holds a formula calling `CELL`, `INFO` or a non-built-in function (cell reads and the UI tree only); or it holds or can pull in content from another file (cell reads, the sheet list and the UI tree); or the reply would contain a harness-withheld host path, including a re-spelling of one (separators, case or prefix changed). |
+| `OUTPUT_WITHHELD` | The document holds a formula calling `CELL`, `INFO` or a non-built-in function (cell reads and the UI tree only); or it holds or can pull in content from another file (cell reads, the sheet list and the UI tree); or, for `state_text`, a text document holds a file-name, template-name, macro or script field, or a linked or DDE section, or a DDE or database field; or the reply would contain a harness-withheld host path, including a re-spelling of one (separators, case or prefix changed). |
 | `UI_TREE_UNAVAILABLE` | The backend has no accessibility tree for the window. |
-| `DOCUMENT_UNAVAILABLE` | The trial's app has no single open spreadsheet, the one open is not the trial's document as the harness bound it (another file, or the trial's closed and reopened), or the app cannot be reached. |
+| `DOCUMENT_UNAVAILABLE` | The trial's app has no single open spreadsheet (for `state_text`: no single open text document), the one open is not the trial's document as the harness bound it (another file, or the trial's closed and reopened), or the app cannot be reached. |
 | `BACKEND_ERROR` | The backend failed, timed out, or returned something over a cap. The detail goes to the operator's log, never to the agent. |
 
 JSON-RPC framing follows `myco-gate`. A parse error gets -32700, and the server keeps
@@ -174,12 +211,12 @@ echoing the method. A notification gets no reply.
 
 ## Backends
 
-`StateBackend` (`src/state/backend.ts`) has four read methods and no other method. It has
-no write, open or path argument.
+`StateBackend` (`src/state/backend.ts`) has five read methods (the four Calc reads and
+`text`) and no other method. It has no write, open or path argument.
 
 | Backend | Status | Reads |
 |---|---|---|
-| `linux-uno` | shipped | A live headless LibreOffice Calc over Python-UNO (`src/state/linux/uno.ts`, `scripts/linux/calc_state.py`). |
+| `linux-uno` | shipped | A live headless LibreOffice Calc over Python-UNO (`src/state/linux/uno.ts`, `scripts/linux/calc_state.py`), and a live Writer for `state_text` (`scripts/linux/writer_state.py`). |
 | `windows-uia` | not built | Planned: the guest's Calc over UIA/UNO, through the guest agent. It implements the same four methods. The VM work is local and single-owner, so it comes later. |
 | `fake` | tests | An in-memory grid (`test/state/fake-backend.ts`). |
 
@@ -187,4 +224,6 @@ no write, open or path argument.
 
 `src/state/arms.ts` builds and audits the launch plans for the measurement
 (`screenshot-only`, `hcu+shell`, `structured-state`). See
-[measurement-plan.md](measurement-plan.md).
+[measurement-plan.md](measurement-plan.md). Track I i-v3's two arms (C1, and C1+I with the
+five tools on `sheets+text`) are built and audited by `src/state/i-v3-shim.ts`; see
+`docs/product/capability-prereg/i-v3/`.

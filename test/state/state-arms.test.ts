@@ -41,6 +41,7 @@ import {
 import { STATE_ENV } from "../../src/state/cli.ts";
 import { DOC_UID, linuxUnoBackend, UNO_PIPE_NAME } from "../../src/state/linux/uno.ts";
 import { STATE_SERVER_NAME } from "../../src/state/server.ts";
+import { ALL_STATE_TOOL_NAMES } from "../../src/state/text-api.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: JSON-RPC replies are read loosely in tests
 type Json = any;
@@ -423,7 +424,9 @@ describe("surface classification matches the server", () => {
   });
 
   it("names exactly the server's tools, all app-state reach", () => {
-    expect(Object.keys(MYCO_STATE_MCP_TOOLS).sort()).toEqual([...STATE_TOOL_NAMES].sort());
+    // Every tool any toolset serves: the four Calc tools plus i-v3's state_text (#942).
+    expect(Object.keys(MYCO_STATE_MCP_TOOLS).sort()).toEqual([...ALL_STATE_TOOL_NAMES].sort());
+    expect(ALL_STATE_TOOL_NAMES).toEqual([...STATE_TOOL_NAMES, "state_text"]);
     for (const cls of Object.values(MYCO_STATE_MCP_TOOLS)) expect(cls.reach).toBe("app-state");
     expect(Object.keys(STATE_SERVER_CLASS)).toEqual([STATE_SERVER_NAME]);
   });

@@ -8,10 +8,13 @@ import type {
   BackendResult,
   CellState,
   StateBackend,
+  TextRead,
+  TextWindow,
   UiNode,
   UiTree,
   UiTreeLimits,
 } from "../../src/state/backend.ts";
+import type { TextBlock } from "../../src/state/text-api.ts";
 
 export interface FakeDoc {
   sheets: { name: string; rows: string[][] }[];
@@ -19,6 +22,13 @@ export interface FakeDoc {
   tree?: UiNode;
   /** The document holds a link to another file (external doc, DDE, area or sheet link). */
   links?: boolean;
+  /**
+   * A text document's body (i-v3 `state_text`), with the Writer reader's two taints:
+   * `pathFields` (a file-name, template-name, macro or script field) and `foreign` (a
+   * linked section, DDE or database field). Absent: the document has no text body, and
+   * `text()` refuses it like the real reader refuses a spreadsheet.
+   */
+  text?: { blocks: TextBlock[]; pathFields?: boolean; foreign?: boolean };
 }
 
 function cell(text: string | undefined, ref: string): CellState {
@@ -123,6 +133,24 @@ export function fakeBackend(doc: FakeDoc): StateBackend & { calls: string[] } {
         },
       };
     },
+    async text(window: TextWindow): Promise<BackendResult<TextRead>> {
+      calls.push(`text:${window.from}:${window.maxBlocks}`);
+      // A spreadsheet has no text body: the Writer reader refuses it the same way.
+      if (!doc.text) return { ok: false, code: "DOCUMENT_UNAVAILABLE" };
+      const all = doc.text.blocks;
+      const blocks = all.slice(window.from, window.from + window.maxBlocks);
+      return {
+        ok: true,
+        data: {
+          blockCount: all.length,
+          from: window.from,
+          blocks,
+          truncated: window.from + blocks.length < all.length,
+          documentPathFunctions: doc.text.pathFields === true,
+          documentForeignContent: doc.text.foreign === true || doc.links === true,
+        },
+      };
+    },
     async uiTree(limits: UiTreeLimits): Promise<BackendResult<UiTree>> {
       calls.push(`uiTree:${limits.maxDepth}:${limits.maxNodes}`);
       if (!doc.tree) return { ok: false, code: "UI_TREE_UNAVAILABLE" };
@@ -157,7 +185,14 @@ export function rawBackend(
   if (isObject && !opts.omitForeignFlag && !Object.hasOwn(data, "documentForeignContent"))
     body = { ...(body as object), documentForeignContent: false };
   const give = async () => ({ ok: true as const, data: body as never });
-  return { kind: "fake", listSheets: give, readRange: give, documentStatus: give, uiTree: give };
+  return {
+    kind: "fake",
+    listSheets: give,
+    readRange: give,
+    documentStatus: give,
+    uiTree: give,
+    text: give,
+  };
 }
 
 /** A backend whose every method throws `message`. */
@@ -165,5 +200,12 @@ export function throwingBackend(message: string): StateBackend {
   const fail = async (): Promise<never> => {
     throw new Error(message);
   };
-  return { kind: "fake", listSheets: fail, readRange: fail, documentStatus: fail, uiTree: fail };
+  return {
+    kind: "fake",
+    listSheets: fail,
+    readRange: fail,
+    documentStatus: fail,
+    uiTree: fail,
+    text: fail,
+  };
 }

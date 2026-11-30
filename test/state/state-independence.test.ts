@@ -222,7 +222,18 @@ describe("the gate decides the same with and without a state server", () => {
  * them is still under the "no state module reaches gate, grader or ground-truth code" rule
  * above, and no core module may import them (below).
  */
-const LAYER = ["arms.ts", "c1-ultra.ts", "prereg.ts", "i-analysis.ts", "i-analysis-cli.ts"];
+const LAYER = [
+  "arms.ts",
+  "c1-ultra.ts",
+  "prereg.ts",
+  "i-analysis.ts",
+  "i-analysis-cli.ts",
+  // Track I v3 (#942): the action shim with state_text as the fifth tool, the
+  // pre-registration checker and its analysis.
+  "i-v3-shim.ts",
+  "i-v3-prereg.ts",
+  "i-v3-analysis.ts",
+];
 
 describe("the state core is self-contained", () => {
   const core = tsFiles(STATE).filter((f) => !LAYER.includes(relative(STATE, f)));
