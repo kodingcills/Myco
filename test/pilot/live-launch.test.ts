@@ -11,7 +11,7 @@ import { type ChildProcess, type SpawnOptions, spawnSync } from "node:child_proc
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getCurrentTest } from "vitest/suite";
@@ -27,6 +27,7 @@ import {
   ACTION_BUDGET,
   ACTUATOR_CODES,
   ACTUATOR_SERVER_NAME,
+  ACTUATOR_STATE_FILE,
   createActuator,
   stateFileRecorder,
 } from "../../src/pilot/hcu-actuator.ts";
@@ -79,6 +80,7 @@ import {
   guestTrialPaths,
   HCU_FINAL_CHECK_CAUSE,
   HCU_LOSS_LOG,
+  HCU_UNCONFIRMED_CAUSE,
   HOST_CAPTURE_FILE,
   liveVmDriver,
   openInCalcVia,
@@ -2499,7 +2501,8 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
 
   /**
    * A fake `claude` whose agent drives the REAL actuator, wired as `scripts/myco-hcu.ts` wires
-   * it: the session record created in the working directory at start, `onLoss` writing `lost`.
+   * it: the session record created beside the plan's --state-file at start (#833), `onLoss`
+   * writing `lost`.
    * The agent's tool replies are kept, to check they stay codes only.
    */
   function actuatorClaude(script: (n: number) => AgentScript) {
@@ -2521,7 +2524,8 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
         // (a missing state record is #769's own fail-closed path, tested in claude-transport).
         if (s.actuator === false) fakeActuatorState(args);
         if (s.actuator !== false) {
-          const record = startActuatorRecord(String(options.cwd));
+          // #833 hardening: as the CLI does, beside the plan's --state-file.
+          const record = startActuatorRecord(dirname(actuatorStatePath(args)));
           const actuator = createActuator(s.connect, ACTION_BUDGET, {
             // #769: the plan's --state-file, written by the real recorder, as the CLI does.
             record: stateFileRecorder(actuatorStatePath(args)),
@@ -2733,7 +2737,8 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
     // before it was sent, but its call never completed, so that record no longer accounts for
     // the transcript and the transport refuses the attempt (#742 round 3) BEFORE #743's session
     // check runs. Same fault class, same re-run, never scored; #743's own record still says
-    // `unconfirmed`, so its check would refuse the attempt as well.
+    // `unconfirmed`, so its check would refuse the attempt as well. #833 D3: the harness still
+    // logs that record's cause (`logRecordedLoss`), so the loss is in the log beside the fault.
     const vm = fakeVm();
     const claude = actuatorClaude((n) =>
       n === 1
@@ -2760,11 +2765,143 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
       [k2, "decided", null],
     ]);
     expect(attempts[0]?.faultMessage).toMatch(/^the actuator's record accounts for 1 call\(s\)/);
+    // #833 D3: the assertions of #767's `lossOnce` that still hold here, restored as #767 wrote
+    // them (only the fault message differs, above).
+    expect(deployAttempts(out, "fc-v1-001")).toEqual([
+      {
+        key: k1,
+        supersedes: null,
+        outcome: "harness-fault",
+        harnessClass: "transport-error",
+        faultMessage: expect.stringMatching(/^the actuator's record accounts for 1 call\(s\)/),
+      },
+      { key: k2, supersedes: k1, outcome: "decided", harnessClass: null, faultMessage: undefined },
+    ]);
+    // The agent DID run and claim on attempt 1, yet nothing of it is decided or counted.
+    expect(claude.calls).toHaveLength(2);
+    expect(ledgerEnds(out).filter((e) => e.outcome === "decided")).toHaveLength(1);
     expect(readActuatorRecord(join(out, "trials", k1))).toEqual({ state: "unconfirmed" });
+    // #833 D3 ("log both"): the account check's fault stands, and the harness log still names
+    // the record's loss cause, keyed to the attempt, as the runbook promises (`hcu-loss:
+    // unconfirmed`); nothing else of HCU.
+    expect(d.lines.filter((l) => l.includes("hcu-loss:"))).toEqual([
+      `${k1}: ${HCU_LOSS_LOG(HCU_UNCONFIRMED_CAUSE)}`,
+    ]);
     // Never captured, so never scored; only the re-run reached the fresh-session backstop.
     expect(reads(vm, k1)).toBe(1);
+    expect(reads(vm, k2)).toBe(2);
     expect(vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
     expect(claude.replies.join("\n")).not.toContain("secret-path");
+    // Codes only: no HCU text reached the agent, the log or the ledger.
+    for (const text of [
+      claude.replies.join("\n"),
+      d.lines.join("\n"),
+      JSON.stringify(ledgerEnds(out)),
+    ])
+      expect(text).not.toContain("secret-path");
+    // Round 1 V6: the agent's token usage stays on the fault (cost accounting), on every path.
+    expect(ledgerEnds(out)[0]?.cost?.tokens).toMatchObject({ inputTokens: 10, outputTokens: 5 });
+  });
+
+  /** Attempt `key`'s actuator state record (#769), as the real recorder wrote it. */
+  const stateOf = (out: string, key: string) =>
+    JSON.parse(readFileSync(join(out, "trials", key, ACTUATOR_STATE_FILE), "utf8"));
+  /** Each reply's outcome or refusal code (codes only), and whether it ended the trial. */
+  const codesOf = (replies: readonly string[]) =>
+    replies.map((l) => {
+      const sc = JSON.parse(l).result.structuredContent;
+      return sc === undefined
+        ? "image"
+        : `${sc.outcome ?? sc.code}${sc.trialEnded ? "+ended" : ""}`;
+    });
+
+  it("#833 D3: a recorded LOSS (stall-run) on a call the agent never saw answered: the account check's fault stands and the log names the loss cause", async () => {
+    const vm = fakeVm();
+    const claude = actuatorClaude((n) =>
+      n === 1
+        ? {
+            connect: hcu({
+              outcomes: ["delivered-stalled", "delivered-stalled", "delivered-stalled"],
+            }),
+            calls: [
+              ["screenshot"],
+              ["click", { x: 1, y: 1 }],
+              ["click", { x: 2, y: 2 }],
+              // The third stall latches the loss; the agent stops before reading its reply.
+              ["click", { x: 3, y: 3 }],
+            ],
+            claim: "NOT DONE",
+            abandonLast: true,
+          }
+        : healthy,
+    );
+    const out = tmp();
+    const d = deps(vm, claude);
+    const r = await launchR1Live(r1Opts(one(), out), d);
+    expect(r.result).toMatchObject({ status: "complete", ran: 1, faulted: 1, stopCode: null });
+    expect(deployAttempts(out, "fc-v1-001")).toEqual([
+      {
+        key: k1,
+        supersedes: null,
+        outcome: "harness-fault",
+        harnessClass: "transport-error",
+        faultMessage: expect.stringMatching(/^the actuator's record accounts for 4 call\(s\)/),
+      },
+      { key: k2, supersedes: k1, outcome: "decided", harnessClass: null, faultMessage: undefined },
+    ]);
+    expect(readActuatorRecord(join(out, "trials", k1))).toEqual({
+      state: "lost",
+      cause: "stall-run",
+    });
+    expect(d.lines.filter((l) => l.includes("hcu-loss:"))).toEqual([
+      `${k1}: ${HCU_LOSS_LOG("stall-run")}`,
+    ]);
+    expect(reads(vm, k1)).toBe(1);
+    expect(d.lines.join("\n")).not.toContain("secret-path");
+  });
+
+  it("#833 D4: a loss THEN a policy end (invalid call), then DONE: the trial end never masks the loss, a fault", async () => {
+    const { claude, out } = await lossOnce(
+      {
+        // The first screenshot fails: HCU lost (screenshot). Then an invalid call ends the trial.
+        connect: hcu({ shots: [false] }),
+        calls: [["screenshot"], ["click", { x: -1, y: 0 }], ["click", { x: 1, y: 1 }]],
+        claim: "DONE",
+      },
+      "screenshot",
+    );
+    expect(codesOf(claude.replies.slice(0, 3))).toEqual([
+      ACTUATOR_CODES.unavailable,
+      `${ACTUATOR_CODES.invalid}+ended`,
+      ACTUATOR_CODES.ended,
+    ]);
+    // The policy end is in the state record, the loss in the session record: both stand.
+    expect(stateOf(out, k1)).toMatchObject({ ended: true, endCode: "invalid-action", spent: 0 });
+    expect(readActuatorRecord(join(out, "trials", k1))).toEqual({
+      state: "lost",
+      cause: "screenshot",
+    });
+  });
+
+  it("#833 D4: a policy end and a loss on the SAME call (a routing-refused action whose own-session screenshot fails), then DONE: a fault", async () => {
+    const { claude, out } = await lossOnce(
+      {
+        connect: hcu({ outcomes: ["routing-refused"], shots: [true, false] }),
+        calls: [["screenshot"], ["click", { x: 1, y: 1 }], ["screenshot"]],
+        claim: "DONE",
+      },
+      "screenshot",
+    );
+    expect(codesOf(claude.replies.slice(0, 3))).toEqual([
+      "image",
+      "routing-refused+ended",
+      ACTUATOR_CODES.ended,
+    ]);
+    expect(stateOf(out, k1)).toMatchObject({ ended: true, endCode: "routing-refused", spent: 1 });
+    expect(readActuatorRecord(join(out, "trials", k1))).toEqual({
+      state: "lost",
+      cause: "screenshot",
+    });
   });
 
   it("B1: a post-agent check that hangs is bounded and is the same fault", async () => {

@@ -177,11 +177,19 @@ fault with a fixed, code-only message, never an agent outcome):
     `delivered-stalled` (`HCU_STALL_RUN_LIMIT`, fixed; the same rule as `hcu+shell`'s loop,
     `src/baseline/hcu-shell/hcu-loss.ts`), or (#743 round 3) the agent's own HCU session ends
     (`session-exit`: the actuator's one `ssh` child exits or errors, or its stdout ends; an
-    end before the MCP handshake finished counts as `connect`). The actuator then refuses
-    every call with `ACTUATOR_UNAVAILABLE` (codes only, no step spent) and writes `lost` to
-    its session record `hcu-actuator.json` in the trial directory
-    (`src/pilot/hcu-actuator-record.ts`). An actuator restarted within an attempt finds the
-    record already there and counts as a loss (`restart`); one that dies on an uncaught error
+    end before the MCP handshake finished counts as `connect`). The actuator then writes
+    `lost` to its session record `hcu-actuator.json` in the trial directory (the directory of
+    its `--state-file`, never its working directory, #833; `src/pilot/hcu-actuator-record.ts`)
+    and never contacts HCU again. Each later call gets a code, never a step (#833 D1, the loop
+    policy of #769 composed with the loss latch): `TRIAL_ENDED` once the trial ended,
+    `STEP_BUDGET_EXHAUSTED` once the budget is spent, `SCREENSHOT_LIMIT`, `INVALID_ACTION` or
+    `UNKNOWN_TOOL` (each also ends the trial) when the loop policy refuses the call before it
+    could reach HCU, and `ACTUATOR_UNAVAILABLE` for every other call. Whichever code answers,
+    the record stays `lost` and the attempt is the harness fault below: a trial end never
+    clears or hides a loss. An actuator restarted within an attempt finds the record already
+    there and counts as a loss (`restart`); in a real restart the first actuator's state file
+    is there too, so the restarted one exits before answering, and its cause stays `restart`
+    (the first `lost` cause written is final, #833 D2). One that dies on an uncaught error
     records `lost` (`crash`) before it exits, and an `ssh` that cannot even be spawned is a
     failed connect (`connect`).
   - **The agent's own session decides (#743 round 3).** The actuator opens ONE HCU session per
@@ -207,6 +215,11 @@ fault with a fixed, code-only message, never an agent outcome):
     `VM_FAULT.actuatorRecord` when there is no record), logged as `hcu-loss: <cause>`
     (`unconfirmed`, `no-record` or the loss cause). The attempt is kept, re-runs in place
     under the usual attempt and abort rules, and its partial run is never captured or scored.
+    When the agent's run itself already failed (#833 D3; for example an action still in flight
+    when the agent stopped: its call never completed, so the actuator's state record no longer
+    accounts for the transcript and the transport refuses the attempt first, "the actuator's
+    record accounts for N call(s)"), that fault stands unchanged, and a record that says `lost`
+    or `unconfirmed` is still logged `hcu-loss: <cause>` beside it (`logRecordedLoss`).
     Not covered: a session that dies silently (its `ssh` child stays up) AFTER its last
     confirming screenshot and before the agent's claim, with no further call; `hcu+shell` has
     the same gap after its last screenshot.
