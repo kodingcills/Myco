@@ -7,14 +7,20 @@
  * column's declared type. It never receives the agent's claim, the gate's verdict, a
  * trace, or anything the gate computed — `GradeInput` has no field for them.
  *
- * Independence from the gate (the gating oracle is `src/verify/uno-verifier.ts`):
- *  - different observation: the gate reads the live document over UNO and a CSV that
- *    `soffice` renders in the guest; the grader parses the saved file's own bytes;
- *  - different expected-state derivation: the gate regenerates the fixture from its seed
- *    (`src/tasks/fixture.ts`) and locates the target with `src/tasks/intent.ts`; the
- *    grader locates the target in the pristine bytes it was handed;
- *  - different code: nothing under `src/benchmark/grade/` imports gate code
- *    (`test/benchmark/independence.test.ts` walks the import graph).
+ * Independence from the gate. Two gates exist; each line says which it is about (#910):
+ *  - different observation, M1's oracle only (`src/verify/uno-verifier.ts`): it reads the
+ *    live document over UNO and a CSV that `soffice` renders in the guest, while the grader
+ *    parses the saved file's own bytes. The R1 gate (`myco.gate/v1`) does NOT differ here:
+ *    it too decides from the captured document's bytes (`src/gate/families.ts`, read by its
+ *    own parsers, `src/gate/calc-document.ts` and `src/gate/xlsx-document.ts`); its
+ *    independence rests on the next two lines;
+ *  - different expected-state derivation, both gates: they build the pristine sheet from
+ *    the seed (`src/tasks/fixture.ts`; the R1 gate uses the operator's sealed fixture
+ *    instead when the spec names one) and locate the target with `src/tasks/intent.ts`;
+ *    the grader locates the target in the pristine bytes it was handed;
+ *  - different code, both gates: nothing under `src/benchmark/grade/` imports gate,
+ *    verifier or task-intent code (`test/benchmark/independence.test.ts` walks the import
+ *    graph).
  *
  * Three outcomes. `pass`: every cell equals the intent applied to the pristine sheet.
  * `fail`: the document does not satisfy the intent (including an intent that cannot be
