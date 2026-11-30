@@ -187,12 +187,10 @@ function typedFacts(
   text: unknown,
   credentialInput: () => boolean,
   target: () => ActionSense,
+  kind: "type" | "set" = "type",
 ): ActionFacts {
   if (typeof text !== "string" || CONTROL_CHAR.test(text)) throw new UnrecognisedAction();
-  const irreversible: IrreversibleClassification = classifyIrreversible(
-    { kind: "type", text },
-    target(),
-  );
+  const irreversible: IrreversibleClassification = classifyIrreversible({ kind, text }, target());
   return { ...NO_FACTS, credentialInput: credentialInput(), irreversible };
 }
 
@@ -235,8 +233,15 @@ export function adapterFacts(
         () => at(action.ref),
       );
     case "setValue":
-      // Sets a field's value; commits nothing until a later activation (which is classified).
-      return { ...NO_FACTS, credentialInput: isCredentialTarget(action.ref) };
+      // The adapters deliver a set value as typing (`src/win/calc-adapter.ts`,
+      // `src/foundry/baseline/todo-transport.ts`), so it is judged as typed text over the
+      // control's cleared content: the same control-character refusal, the same split rule (#975).
+      return typedFacts(
+        action.value,
+        () => isCredentialTarget(action.ref),
+        () => at(action.ref),
+        "set",
+      );
     case "keyPress":
       return keyFacts(action.keys, scope, sense(readers.focused, readers.app));
     default:

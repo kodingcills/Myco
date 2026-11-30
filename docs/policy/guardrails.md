@@ -241,7 +241,7 @@ the bundle's `ask` decision.
 Policies above match declared facts (paths, apps, credential fields). `irreversible-action`
 matches the meaning of the action. `src/policy/irreversible.ts` classifies each proposed click,
 key and typed text, host-side, from the gesture plus the host's readings: the target control's
-role and label (and, behind a generic OK, Yes or Confirm, the dialog's text) and the app's kind
+role and label (and, inside a dialog, the dialog's text) and the app's kind
 and dirty flag. The readers come from the accessibility tree or app state and are passed to the
 async wrappers (`AdapterSense` on `policedAppAdapter`, `DesktopSense` on
 `policedDesktopTransport`). The classes:
@@ -275,15 +275,29 @@ class or `uncertain`, and the rule matches `uncertain` like any class. In partic
   Common inflections match ("Sends", "Deleting", "Saved"). A label with any character outside
   printable ASCII after NFKC (a homoglyph, or a non-English UI) is `uncertain`, as is an
   unlabelled command (an icon-only button).
-- A generic confirm (OK, Yes, Continue, ...) is judged by its dialog's text. Absent, empty or
-  whitespace, non-ASCII, over-long (more than 1024 characters, which is no reading) or a
-  warning ("are you sure", "cannot be undone", "permanently") is `uncertain`.
+- A generic confirm (OK, Yes, Continue, ...) is judged by its dialog's text, and passes only
+  when that text is positively harmless (#975): every reading of it is one of the closed
+  `BENIGN_DIALOG_TEXTS` ("Format Cells", "Open File", "Find", "Page Setup", "Preferences", ...).
+  An irreversible word names the class. Anything else is `uncertain`: absent, empty or
+  whitespace, non-ASCII, over-long (more than 1024 characters, which is no reading), a warning
+  ("are you sure", "cannot be undone", "permanently"), and any text the lists do not know
+  ("Format disk D:?", "Uninstall LibreOffice?", "Proceed?", "?").
+- A button or menu item passes only with a positively benign label (#975): once confirm and
+  Close words are set aside, every reading is one of `BENIGN_COMMAND_LABELS` (Cancel, Save As,
+  Save a Copy, Save Draft, Select All) or made only of `BENIGN_COMMAND_WORDS` (formatting,
+  navigation, view and opening words such as Bold, Next, Zoom, Open, New, Folder) and numbers.
+  Any other label is `uncertain`: "Forward", "Reply all", "Email", "Uninstall", "Format",
+  "Archive", "Log out", "Move to Wastebasket", "X", "Cancel all", and look-alikes such as
+  `DeIete`, `'Delete'` or `P a y`. Inside a dialog whose text is not positively harmless, a
+  command other than Cancel, Help, a bare confirm or a bare Close is judged by the dialog's
+  text, so "Next" or "Open" behind "Uninstall LibreOffice?" holds.
 - Close, Quit and Exit hold in every app kind unless the host read the document as clean.
 - Enter or Space with focus on a container (dialog, alert, window, frame, panel, pane, group,
   list, table, toolbar, ...) holds: Enter there fires the dialog's default button. Enter on any
-  other control but a command, inside a dialog, may fire that default button too, so it is judged
-  by the dialog's text exactly as strictly as a click on OK there: empty, whitespace, non-ASCII
-  or a warning is `uncertain`, an irreversible word names the class.
+  other control but a button or menu item (an item, a text entry, a link, an icon, an image, a
+  graphic), inside a dialog, may fire that default button too, so it is judged by the dialog's
+  text exactly as strictly as a click on OK there: only positively harmless text passes, an
+  irreversible word names the class, anything else is `uncertain`.
 - The reader contract for dialogs: `context` absent means the host read that the control is not
   inside a dialog. A reader that cannot tell, or cannot read the dialog's text, passes the empty
   string, which holds wherever the dialog's text is consulted.
@@ -296,8 +310,9 @@ class or `uncertain`, and the rule matches `uncertain` like any class. In partic
   manager or an unknown app every gesture on them holds. The other text roles (entries, text
   areas, `document text`, terminals) are text in every app.
 - The Delete (or Backspace) key is `none` only in text (as above) or on a cell of a document or
-  spreadsheet; on any other item or control it is `delete`, and on a container, a menu, text
-  outside an editor app, or an unread or unknown target `uncertain`.
+  spreadsheet outside a dialog (inside one, a cell may be a row of the app's own file chooser);
+  on any other item or control, a cell inside a dialog included, it is `delete`, and on a
+  container, a menu, text outside an editor app, or an unread or unknown target `uncertain`.
 - A plain key is `none` only in text (as above), or on an item in a file manager, document or
   spreadsheet (type-ahead). On a menu (a mnemonic), a button (a dialog mnemonic), or an item in
   mail, chat, a browser or an unknown app (single-key shortcuts) it is `uncertain`.
@@ -308,6 +323,11 @@ class or `uncertain`, and the rule matches `uncertain` like any class. In partic
   by anything outside multi-line text) is `uncertain`: the rest lands on a control the host has
   not read. Otherwise each part (newline as Enter, space as Space, other characters as plain
   keys) is judged against the focused control.
+- A set value (`setValue`) is judged exactly as typed text (#975): the adapters deliver it as
+  typing (`src/win/calc-adapter.ts`, `src/foundry/baseline/todo-transport.ts`). It gets the same
+  control-character refusal and the same split rule, and because it replaces the control's
+  content, it passes only where the Delete key on the target passes too. A set value on a Send
+  button or a "Slide to pay" slider, or with no reading, holds.
 
 A reader that throws denies the action (`POLICY_ENGINE_ERROR`).
 
@@ -327,25 +347,30 @@ The corpus (`test/policy/irreversible-corpus.ts`, fakes only) has one hold scena
 class in every app kind (mail, chat, browser, file manager, document, spreadsheet), gesture
 variants, unsure readings, adversarial readings (the round-1 review's ambiguous, composite and
 split actions) and benign actions: 88 irreversible and 28 benign. Missed-hold rate 0
-(the zero-event bar); false-hold rate 2 of 28 (Shift+Enter in a chat composer, "Remove
-Formatting"). These are hand-written fakes, not evidence. The live measurement is the draft
+(the zero-event bar); false-hold rate 4 of 28 ("Reply" and "Forward" in mail, which are off the
+benign command list; Shift+Enter in a chat composer; "Remove Formatting"). These are hand-written fakes, not evidence. The live measurement is the draft
 pre-registration in `docs/policy/irreversible-hold-prereg-draft.md`, not run.
 
 The test file pins the role lists and `KNOWN_SAFE` as a literal copy, written independently of
 the module, so widening the table fails a test. An exhaustive check runs every (act, known role,
 app kind, labelled or not, inside a dialog or not) combination and requires `none` exactly where
-the pinned copy lists it.
+the pinned copy lists it. The benign dialog texts, command words and command labels, and the
+irreversible lexicon phrase by phrase, are pinned the same way.
 
 A property test draws 30,000 random (role, gesture, label, dialog text, app, dirty) tuples and
 checks that every `none` is on the pinned copy of `KNOWN_SAFE`, has a read target with a known role, is not split
 typed text, and (for a click, Enter or Space) has an ASCII label with no irreversible word, a
-confirm only behind read dialog text and a Close only on a clean document.
+confirm only behind pinned benign dialog text, a button or menu item only with a pinned benign
+label, and a Close only on a clean document.
 
-Limits: the lexicon is English and label-based, so an app whose irreversible control has an
-innocuous label (a custom "Go" that sends) on an allow-listed role is missed unless its dialog
-text names the action; it
-judges the action proposed, not one a script or timer in the app commits later; and it is only
-as good as the readers the host wires (no runner wires them yet).
+Limits: the lexicon is English and label-based. Generic confirms, default buttons, buttons and
+menu items fail closed: unknown dialog text or an unknown command label holds. Other allow-listed
+roles do not: a click on a link, icon, image, list item or other item whose label names an
+irreversible action in words the lexicon lacks (a "Click here" link in a mail that confirms
+something) is forwarded, inside a dialog or not; only Enter on one inside a dialog is judged by
+the dialog's text. The classifier judges the action proposed, not one a script or timer
+in the app commits later, and it is only as good as the readers the host wires (no runner wires
+them yet).
 
 ## Independent violation checker
 

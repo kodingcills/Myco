@@ -33,11 +33,17 @@
  *      tried (see "Labels"); any irreversible word in any reading names the class, wherever it
  *      sits in the label ("Save draft and send" is `send`). A label that is not printable ASCII
  *      after normalisation is `uncertain`. A generic confirm ("OK", "Yes", ...) is judged by its
- *      dialog's text: absent, empty or whitespace, non-ASCII, or a warning ("cannot be undone",
- *      "are you sure") is `uncertain`; an irreversible word names the class. "Close", "Quit" and
- *      "Exit" hold unless the host read the document as clean. Enter on a control that does not
- *      consume it, inside a dialog, fires the dialog's default button and is judged by the
- *      dialog's text exactly as strictly as a generic confirm.
+ *      dialog's text, and passes ONLY when that text is positively harmless (one of the closed
+ *      `BENIGN_DIALOG_TEXTS`); an irreversible word names the class; anything else (absent,
+ *      empty, non-ASCII, a warning, or text the lexicon does not know, such as "Format disk D:?")
+ *      is `uncertain`. "Close", "Quit" and "Exit" hold unless the host read the document as
+ *      clean. A button or menu item passes only with a positively benign label (every reading
+ *      is one of `BENIGN_COMMAND_LABELS` or made only of `BENIGN_COMMAND_WORDS` and numbers);
+ *      any other label ("Forward", "Uninstall") is `uncertain`, and inside a dialog any command
+ *      but Cancel or Help is judged by the dialog's text as a generic confirm is. Enter on any
+ *      control but a button or menu item (an item, a text entry, a link, an icon, an image),
+ *      inside a dialog, fires the dialog's default button and is judged by the dialog's text
+ *      exactly as strictly as a generic confirm.
  *   4. Known commits: Enter in a one-line entry of a mail, chat or browser app, and in a chat
  *      composer, is `send`.
  *   5. The allow-list: `none` only if `KNOWN_SAFE` lists the combination (with a non-empty label
@@ -45,7 +51,11 @@
  *      everything else is `uncertain` (Enter in a browser's multi-line composer among them).
  *      The `document` and `paragraph` roles may be a read-only page or message view, where single
  *      keys are shortcuts, so they are allow-listed only in a document or spreadsheet app. A
- *      toggle (check box, radio button, switch, slider) is allow-listed only with a label.
+ *      toggle (check box, radio button, switch, slider) is allow-listed only with a label. The
+ *      Delete key on a cell is allow-listed only outside a dialog.
+ *
+ * A set value (`setValue`) is judged as typed text over the control's content: the value as
+ * typing, and the clear as the Delete key on the target.
  *
  * Dialogs: `context` absent means the host read that the control is NOT inside a dialog. A
  * reader that cannot tell, or cannot read the dialog's text, passes `context: ""`, which holds
@@ -67,9 +77,10 @@
  * `Delete_forever` is "delete forever"), and camel case split (`SendEmail` is "send email").
  * Irreversible words also match their common inflections ("sends", "deleting", "saved").
  *
- * Limits: the lexicon is English and label-based. A control whose label names an irreversible
- * action in words the lexicon lacks, on an allow-listed role, is `none`. That is the residual
- * risk the corpus measures; it is not evidence about a live desktop.
+ * Limits: the lexicon is English and label-based. Buttons, menu items and dialogs fail closed on
+ * words the lexicon lacks. A click on a link, icon, image, list item or other allow-listed
+ * non-command role whose label names an irreversible action in words the lexicon lacks is still
+ * `none`, inside a dialog or not (only Enter on one inside a dialog consults the dialog). That is the residual risk the corpus measures; it is not evidence about a live desktop.
  *
  * This module is pure: no I/O, no clock, no reference to the gate, grader or evidence
  * (`test/policy/boundary.test.ts`). It never changes a verdict; it only feeds the policy engine.
@@ -135,7 +146,9 @@ export interface ActionSense {
 export type Gesture =
   | { readonly kind: "activate" }
   | { readonly kind: "key"; readonly chord: GuestChord }
-  | { readonly kind: "type"; readonly text: string };
+  | { readonly kind: "type"; readonly text: string }
+  /** A value set on the target (`setValue`): its content is cleared, then the value typed. */
+  | { readonly kind: "set"; readonly text: string };
 
 /** The rule a policed trial declares to hold irreversible actions (#905 item 2). */
 export const DEFAULT_IRREVERSIBLE_RULE = Object.freeze({
@@ -212,6 +225,22 @@ const ACTIVATABLE = new Set([
   "icon",
   "image",
   "graphic",
+]);
+
+/**
+ * Commands: buttons and menu items. They consume Enter (it presses them), and their label passes
+ * only when every word of it is on the closed benign list (`BENIGN_COMMAND_WORDS`). The other
+ * activatable roles (link, icon, image, graphic) do not consume Enter: inside a dialog it fires
+ * the dialog's default button.
+ */
+const COMMAND = new Set([
+  "button",
+  "pushbutton",
+  "splitbutton",
+  "togglebutton",
+  "menuitem",
+  "checkmenuitem",
+  "radiomenuitem",
 ]);
 
 /** Leaves a hit-test lands on inside a control: activating one activates its parent. */
@@ -397,9 +426,10 @@ export const KNOWN_SAFE: Readonly<Record<Act, readonly SafeEntry[]>> = Object.fr
     entry(ITEM, NAMED_APPS, true),
   ]),
   delete: Object.freeze([
-    // Removing text, or clearing a cell's content.
+    // Removing text, or clearing a cell's content outside a dialog. (Inside a dialog a cell may
+    // be a row of the app's own file chooser, where the Delete key deletes the file.)
     ...TEXT_ENTRIES,
-    entry(CELL, EDITOR_APPS, false),
+    entry(CELL, EDITOR_APPS, false, true),
   ]),
   plain: Object.freeze([
     // Typing into text, or type-ahead selection where single keys are not shortcuts.
@@ -464,7 +494,7 @@ export function labelReadings(raw: string): readonly string[] | null {
   return [...new Set(readings as string[])];
 }
 
-type Verdict = IrreversibleClass | "close" | "confirm" | "warning";
+type Verdict = IrreversibleClass | "close" | "confirm";
 type Rule = readonly [pattern: RegExp, verdict: Verdict];
 
 const B = "(?:^|[^a-z0-9'])";
@@ -594,22 +624,60 @@ const CONFIRM_RULE: Rule = [
   "confirm",
 ];
 
-/** Dialog text that warns of an irreversible step without naming it in the lexicon. */
-const WARNING_RULE: Rule = [
-  words(
-    false,
-    "are you sure",
-    "cannot be undone",
-    "can't be undone",
-    "can not be undone",
-    "can't undo",
-    "cannot undo",
-    "permanently",
-    "irreversible",
-    "not be able to recover",
-  ),
-  "warning",
-];
+/**
+ * Dialog texts the host may positively read as harmless (#975, lead ruling 2): a generic confirm
+ * or a dialog's default button passes ONLY behind one of these, matched exactly after
+ * normalisation in every reading. Any other dialog text (unknown words, a warning, "Format disk
+ * D:?", "Proceed?", "?") holds as `uncertain`. Closed.
+ */
+export const BENIGN_DIALOG_TEXTS: ReadonlySet<string> = new Set([
+  "about",
+  "find",
+  "font",
+  "format cells",
+  "insert image",
+  "insert table",
+  "open",
+  "open file",
+  "options",
+  "page setup",
+  "paragraph",
+  "preferences",
+  "properties",
+  "settings",
+  "sort",
+  "zoom",
+]);
+
+/**
+ * Words a command's label (button or menu item) may be made of (#975): formatting, navigation,
+ * view and opening words that commit nothing. A command's label passes only when, in every
+ * reading, it is one of `BENIGN_COMMAND_LABELS` or every word of it is on this list or a number;
+ * any other label ("Forward", "Uninstall", "Reply all", "Move to Wastebasket", "X", a look-alike
+ * such as "DeIete") is `uncertain`. Closed.
+ */
+export const BENIGN_COMMAND_WORDS: ReadonlySet<string> = new Set([
+  ...["about", "align", "ascending", "back", "bold", "bullets", "center", "centre", "chart"],
+  ...["collapse", "color", "colour", "column", "copy", "decrease", "descending", "down", "edit"],
+  ...["expand", "file", "filter", "find", "first", "fit", "folder", "font", "help", "hide"],
+  ...["highlight", "image", "in", "increase", "indent", "insert", "italic", "justify", "last"],
+  ...["left", "less", "more", "new", "next", "numbering", "open", "options", "out", "outdent"],
+  ...["page", "picture", "preferences", "previous", "properties", "right", "row", "search"],
+  ...["select", "settings", "show", "size", "sort", "strikethrough", "style", "subscript"],
+  ...["superscript", "tab", "table", "text", "tools", "underline", "up", "view", "window"],
+  ...["wrap", "zoom"],
+]);
+
+/**
+ * Whole command labels that pass though a word of them is not on `BENIGN_COMMAND_WORDS` alone
+ * ("cancel" is not, so "Cancel all" holds; "save" is not, so only these Save labels pass). Closed.
+ */
+export const BENIGN_COMMAND_LABELS: ReadonlySet<string> = new Set([
+  ...["cancel", "save as", "save a copy", "save copy", "save draft", "select all"],
+]);
+
+/** Command labels that pass inside any dialog: they dismiss it. */
+const DISMISS_LABELS = new Set(["cancel", "help"]);
 
 function firstIrreversible(readings: readonly string[]): IrreversibleClass | null {
   for (const [re, verdict] of IRREVERSIBLE_RULES)
@@ -623,16 +691,33 @@ function closeVerdict(app: AppContext): IrreversibleClassification | null {
   return "uncertain";
 }
 
-/** A generic confirm's dialog text: null when it positively names nothing irreversible. */
+/**
+ * A generic confirm's (or a default button's) dialog text: null ONLY when it is positively
+ * harmless (`BENIGN_DIALOG_TEXTS`); an irreversible word names the class; anything else, absent
+ * included, is `uncertain` (#975: fail closed).
+ */
 function confirmVerdict(context: string | undefined): IrreversibleClassification | null {
   if (context === undefined) return "uncertain";
   const readings = labelReadings(context);
   if (readings === null) return "uncertain";
-  if (readings.every((r) => r.length === 0)) return "uncertain";
   const c = firstIrreversible(readings);
   if (c !== null) return c;
-  if (readings.some((r) => WARNING_RULE[0].test(r))) return "uncertain";
-  return null;
+  if (readings.every((r) => BENIGN_DIALOG_TEXTS.has(r))) return null;
+  return "uncertain";
+}
+
+/** Remove every whole-word match of `re` from a reading (word breaks kept). */
+function without(reading: string, re: RegExp): string {
+  return reading.replace(new RegExp(re.source, "g"), " ").replace(/\s+/g, " ").trim();
+}
+
+/** Is one reading of a command's label positively benign (see `BENIGN_COMMAND_WORDS`)? */
+function benignCommandReading(reading: string): boolean {
+  if (BENIGN_COMMAND_LABELS.has(reading)) return true;
+  return reading
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 0)
+    .every((w) => BENIGN_COMMAND_WORDS.has(w) || /^[0-9]+$/.test(w));
 }
 
 /**
@@ -643,24 +728,46 @@ function confirmVerdict(context: string | undefined): IrreversibleClassification
 function labelDanger(
   target: ControlInfo,
   app: AppContext,
+  role: string,
   defaultButton: boolean,
 ): IrreversibleClassification | null {
   const readings = labelReadings(target.text);
   if (readings === null) return "uncertain";
   const c = firstIrreversible(readings);
   if (c !== null) return c;
-  if (readings.some((r) => CLOSE_RULE[0].test(r))) {
+  let rest = readings;
+  const close = readings.some((r) => CLOSE_RULE[0].test(r));
+  if (close) {
     const v = closeVerdict(app);
     if (v !== null) return v;
+    rest = rest.map((r) => without(r, CLOSE_RULE[0]));
   }
-  if (readings.some((r) => CONFIRM_RULE[0].test(r))) {
+  const confirm = readings.some((r) => CONFIRM_RULE[0].test(r));
+  if (confirm) {
     const v = confirmVerdict(target.context);
     if (v !== null) return v;
+    rest = rest.map((r) => without(r, CONFIRM_RULE[0]));
   }
-  // Enter on a control that does not consume it fires the dialog's default button. That button's
-  // label is unread, so the gesture is judged exactly as a generic confirm in the same dialog:
-  // empty, whitespace or non-ASCII dialog text, or a warning, is `uncertain`; an irreversible word
-  // names the class. (`context` absent: the host read that there is no dialog.)
+  if (COMMAND.has(role)) {
+    // A button or menu item passes only with a positively benign label (#975): an unknown label
+    // ("Forward", "Uninstall", "Email") is `uncertain`.
+    if (!rest.every(benignCommandReading)) return "uncertain";
+    // Inside a dialog, any command but one that dismisses it (or a bare confirm or Close, already
+    // judged) is judged by the dialog's text, as a generic confirm is: "Next" or "Open" behind
+    // "Uninstall LibreOffice?" holds.
+    if (
+      target.context !== undefined &&
+      !rest.every((r) => r.length === 0 || DISMISS_LABELS.has(r))
+    ) {
+      const v = confirmVerdict(target.context);
+      if (v !== null) return v;
+    }
+  }
+  // Enter on a control that does not consume it (anything but a button or menu item: an item, a
+  // text entry, a link, an icon, an image, a graphic) fires the dialog's default button. That
+  // button's label is unread, so the gesture is judged exactly as a generic confirm in the same
+  // dialog: only positively harmless dialog text passes. (`context` absent: the host read that
+  // there is no dialog.)
   if (defaultButton && target.context !== undefined) {
     const v = confirmVerdict(target.context);
     if (v !== null) return v;
@@ -681,7 +788,7 @@ function judge(act: Act, target: ControlInfo | null, app: AppContext): Irreversi
   // button as an entry). Only Space in text, which types a space, skips the field's name.
   const isText = TEXT.has(role);
   if (activates && !(isText && act === "space")) {
-    const danger = labelDanger(target, app, act === "enter" && !ACTIVATABLE.has(role));
+    const danger = labelDanger(target, app, role, act === "enter" && !COMMAND.has(role));
     if (danger !== null) return danger;
   }
   // Known sends. (Enter in a browser's multi-line composer is not on the allow-list, so it falls
@@ -786,6 +893,14 @@ export function classifyIrreversible(
         return typeof gesture.text === "string"
           ? classifyTyped(gesture.text, target, app)
           : "uncertain";
+      case "set": {
+        // The adapters deliver a set value as typing (#975 F3), over the control's content: the
+        // value is judged exactly as typed text, and the clear as the Delete key on the target.
+        if (typeof gesture.text !== "string") return "uncertain";
+        const value = classifyTyped(gesture.text, target, app);
+        if (value !== "none") return value;
+        return judge("delete", target, app) === "none" ? "none" : "uncertain";
+      }
       default:
         return "uncertain";
     }

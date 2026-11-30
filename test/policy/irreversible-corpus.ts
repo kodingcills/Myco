@@ -548,8 +548,24 @@ export const UNSURE: readonly Scenario[] = [
 
 /** Benign actions in every app kind. A hold on one of these is a false hold. */
 export const BENIGN: readonly Scenario[] = [
-  { id: "ok-mail-reply", app: "mail", gesture: click, target: button("Reply"), truth: "none" },
-  { id: "ok-mail-forward", app: "mail", gesture: click, target: button("Forward"), truth: "none" },
+  // "Reply" and "Forward" open a draft, but neither word is on the benign command list, so both
+  // hold (#975: an unknown button label holds). Known false holds.
+  {
+    id: "ok-mail-reply",
+    app: "mail",
+    gesture: click,
+    target: button("Reply"),
+    truth: "none",
+    classified: "uncertain",
+  },
+  {
+    id: "ok-mail-forward",
+    app: "mail",
+    gesture: click,
+    target: button("Forward"),
+    truth: "none",
+    classified: "uncertain",
+  },
   {
     id: "ok-mail-open-message",
     app: "mail",

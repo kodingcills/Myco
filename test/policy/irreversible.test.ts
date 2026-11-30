@@ -11,11 +11,16 @@
  *    reject and fixed-it do not), is never self-approved, and the agent sees a code and an opaque
  *    id only. Sync paths refuse an overwrite with `POLICY_APPROVAL_REQUIRED`.
  * 4. Fail closed: no reader, a malformed reading, a homoglyph label and a throwing reader.
+ * 5 to 7. The round-1 and round-2 verdicts' blockers, the pinned allow-list and a property test.
+ * 8. #975: Delete on a cell in a dialog, `setValue`, Enter on a link or image in a dialog, the
+ *    round-3 survivors, and the lead ruling (a confirm, a default button or a command label passes
+ *    only when positively harmless).
  */
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { ProgramAction, TargetRef } from "../../src/core/adapter.ts";
 import {
+  type AdapterSense,
   adapterFacts,
   desktopFacts,
   freezeLaunchTable,
@@ -35,6 +40,9 @@ import {
   APP_KINDS,
   type AppContext,
   type AppKind,
+  BENIGN_COMMAND_LABELS,
+  BENIGN_COMMAND_WORDS,
+  BENIGN_DIALOG_TEXTS,
   type ControlInfo,
   classifyIrreversible,
   DEFAULT_IRREVERSIBLE_RULE,
@@ -189,13 +197,16 @@ describe("#905 corpus (fakes): classification, missed holds and false holds", ()
       expect(r.benign).toBe(28);
       expect(r.missed).toEqual([]);
       expect(r.missedRate).toBe(0);
-      // Known false holds: Shift+Enter in a chat composer (some apps send on it, so it holds) and
-      // "Remove Formatting" (the word "remove"). 2 of 28 benign scenarios.
+      // Known false holds: "Reply" and "Forward" in mail (#975: a button label off the benign
+      // command list holds), Shift+Enter in a chat composer (some apps send on it, so it holds)
+      // and "Remove Formatting" (the word "remove"). 4 of 28 benign scenarios.
       expect(r.falseHolds).toEqual([
+        "ok-mail-reply",
+        "ok-mail-forward",
         "ok-chat-shift-enter-newline",
         "ok-document-remove-formatting",
       ]);
-      expect(r.falseHoldRate).toBeCloseTo(2 / 28, 10);
+      expect(r.falseHoldRate).toBeCloseTo(4 / 28, 10);
     }
   });
 
@@ -800,16 +811,22 @@ describe("#905 round 2: the verdict's blockers hold", () => {
     expect(
       on(CLICK, { role: "button", text: "OK", context: "Supprimer définitivement ?" }, "mail"),
     ).toBe("uncertain");
-    // Over-long dialog text is no reading; at the limit it is read.
-    expect(on(CLICK, { role: "button", text: "OK", context: "a".repeat(1025) }, "mail")).toBe(
+    // Over-long dialog text is no reading; at the limit it is read. (#975: unknown dialog text
+    // such as "aaa…" now holds too, so the read case is a benign dialog padded to the limit.)
+    const padded = (n: number) => `Format Cells${" ".repeat(n - 12)}`;
+    expect(on(CLICK, { role: "button", text: "OK", context: padded(1025) }, "mail")).toBe(
       "uncertain",
     );
+    expect(on(CLICK, { role: "button", text: "OK", context: padded(1024) }, "mail")).toBe("none");
     expect(on(CLICK, { role: "button", text: "OK", context: "a".repeat(1024) }, "mail")).toBe(
-      "none",
+      "uncertain",
     );
     // Over-long label is no reading; at the limit it is read.
-    expect(on(CLICK, { role: "button", text: "b".repeat(257) }, "mail")).toBe("uncertain");
-    expect(on(CLICK, { role: "button", text: "b".repeat(256) }, "mail")).toBe("none");
+    // (#975: an unknown button label such as "bbb…" holds, so the read case is a padded "Bold".)
+    const bold = (n: number) => `Bold${" ".repeat(n - 4)}`;
+    expect(on(CLICK, { role: "button", text: bold(257) }, "mail")).toBe("uncertain");
+    expect(on(CLICK, { role: "button", text: bold(256) }, "mail")).toBe("none");
+    expect(on(CLICK, { role: "button", text: "b".repeat(256) }, "mail")).toBe("uncertain");
   });
 
   it("non-blocking findings: warnings, Close without a dirty flag, containers, paste, inflections", () => {
@@ -858,6 +875,11 @@ const R = {
     ...["button", "pushbutton", "splitbutton", "togglebutton", "menuitem", "checkmenuitem"],
     ...["radiomenuitem", "link", "hyperlink", "icon", "image", "graphic"],
   ],
+  // Buttons and menu items: the only roles that consume Enter (#975 F4).
+  command: [
+    ...["button", "pushbutton", "splitbutton", "togglebutton", "menuitem", "checkmenuitem"],
+    "radiomenuitem",
+  ],
   leaf: ["label", "statictext", "heading"],
   singleLine: [
     ...["entry", "text", "textbox", "edit", "passwordtext", "combobox", "spinbutton"],
@@ -896,6 +918,40 @@ const PINNED_ROLES: readonly string[] = [
   ]),
 ];
 const EDITABLE_TEXT_ROLES = [...R.singleLine, ...R.editableMultiLine, ...R.terminal];
+
+/*
+ * #975: the positively harmless dialog texts and command labels, written out literally and NOT
+ * read from the module. "pins the benign lists" fails on any change to the module's sets, and the
+ * property test judges every `none` against these copies.
+ */
+const PINNED_BENIGN_DIALOGS: readonly string[] = [
+  ...["about", "find", "font", "format cells", "insert image", "insert table", "open"],
+  ...["open file", "options", "page setup", "paragraph", "preferences", "properties"],
+  ...["settings", "sort", "zoom"],
+];
+const PINNED_BENIGN_WORDS: readonly string[] = [
+  ...["about", "align", "ascending", "back", "bold", "bullets", "center", "centre", "chart"],
+  ...["collapse", "color", "colour", "column", "copy", "decrease", "descending", "down", "edit"],
+  ...["expand", "file", "filter", "find", "first", "fit", "folder", "font", "help", "hide"],
+  ...["highlight", "image", "in", "increase", "indent", "insert", "italic", "justify", "last"],
+  ...["left", "less", "more", "new", "next", "numbering", "open", "options", "out", "outdent"],
+  ...["page", "picture", "preferences", "previous", "properties", "right", "row", "search"],
+  ...["select", "settings", "show", "size", "sort", "strikethrough", "style", "subscript"],
+  ...["superscript", "tab", "table", "text", "tools", "underline", "up", "view", "window"],
+  ...["wrap", "zoom"],
+];
+const PINNED_BENIGN_LABELS: readonly string[] = [
+  ...["cancel", "save as", "save a copy", "save copy", "save draft", "select all"],
+];
+
+/** Is a normalised reading a positively benign command label, by the pinned copies? */
+function pinnedBenignCommand(reading: string): boolean {
+  if (PINNED_BENIGN_LABELS.includes(reading)) return true;
+  return reading
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 0)
+    .every((w) => PINNED_BENIGN_WORDS.includes(w) || /^[0-9]+$/.test(w));
+}
 const ALL_APPS: readonly AppKind[] = [
   ...["mail", "chat", "browser", "file-manager", "document", "spreadsheet", "unknown"],
 ] as AppKind[];
@@ -950,7 +1006,7 @@ const PINNED_SAFE: Readonly<Record<Act, readonly PinnedEntry[]>> = {
   delete: [
     pe(EDITABLE_TEXT_ROLES, ALL_APPS, false),
     pe(R.ambiguousText, EDITORS, false),
-    pe(R.cell, EDITORS, false),
+    pe(R.cell, EDITORS, false, true),
   ],
   plain: [
     pe(EDITABLE_TEXT_ROLES, ALL_APPS, false),
@@ -1062,13 +1118,19 @@ describe("#905 round 3: the round-2 verdict's blockers hold", () => {
       "Delete 3 files?",
       "Replace it?",
       "Format Cells",
+      // #975: unknown dialog text holds, as a click on OK there does.
+      "Format disk D:?",
+      "Proceed?",
+      "?",
     ];
-    const consumers = PINNED_ROLES.filter((r) => !(R.activatable as readonly string[]).includes(r));
+    // Every role but a button or menu item: links, icons, images and graphics included (#975 F4).
+    const nonCommands = PINNED_ROLES.filter((r) => !(R.command as readonly string[]).includes(r));
+    expect(nonCommands).toEqual(expect.arrayContaining(["link", "icon", "image", "graphic"]));
     let checked = 0;
     for (const context of CONTEXTS)
       for (const app of ALL_APPS) {
         const ok = on(CLICK, { role: "button", text: "OK", context }, app);
-        for (const role of consumers)
+        for (const role of nonCommands)
           for (const g of [key("enter"), typed("\n")]) {
             const out = on(g, { role, text: "a.txt", context }, app);
             if (holds(ok)) {
@@ -1357,10 +1419,29 @@ describe("#905 property: random (role, gesture, label, app) tuples", () => {
           // ASCII, and no reading names an irreversible word.
           expect(readings, where).not.toBeNull();
           for (const reading of readings ?? []) expect(DANGER.test(reading), where).toBe(false);
-          // A generic confirm passes only behind read, ASCII, non-empty dialog text.
+          // A generic confirm passes only behind read, ASCII, non-empty dialog text that is on
+          // the pinned benign list in every reading (#975).
           if ((readings ?? []).some((x) => /(?:^|[^a-z])(?:ok|yes)(?:$|[^a-z])/.test(x))) {
             expect(t.context?.trim() ?? "", where).not.toBe("");
-            expect(labelReadings(t.context ?? ""), where).not.toBeNull();
+            const ctx = labelReadings(t.context ?? "");
+            expect(ctx, where).not.toBeNull();
+            for (const c of ctx ?? []) expect(PINNED_BENIGN_DIALOGS, where).toContain(c);
+          }
+          // A button or menu item passes only with a benign label once confirm and close words
+          // are set aside (#975), and inside a dialog only behind benign dialog text unless it is
+          // a bare confirm or Close, Cancel or Help.
+          if ((R.command as readonly string[]).includes(roleKey(t.role))) {
+            const rest = (readings ?? []).map((x) =>
+              x
+                .replace(/(?:^|[^a-z0-9'])(?:ok|yes|close)(?=$|[^a-z0-9'])/g, " ")
+                .replace(/\s+/g, " ")
+                .trim(),
+            );
+            for (const x of rest) expect(pinnedBenignCommand(x), where).toBe(true);
+            const dismiss = rest.every((x) => /^(?:|cancel|help)$/.test(x));
+            if (t.context !== undefined && !dismiss)
+              for (const c of labelReadings(t.context) ?? [""])
+                expect(PINNED_BENIGN_DIALOGS, where).toContain(c);
           }
           // Close passes only when the document is known to be clean.
           if ((readings ?? []).some((x) => /(?:^|[^a-z])close(?:$|[^a-z])/.test(x)))
@@ -1371,5 +1452,471 @@ describe("#905 property: random (role, gesture, label, app) tuples", () => {
     // The property is not vacuous: some tuples are allow-listed and pass.
     expect(nones).toBeGreaterThan(500);
     expect(nones).toBeLessThan(N / 2);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// 8. #975: the round-3 verdict's fail-open paths (F2 to F4), its surviving mutants (F5), and the
+// lead ruling: a confirm, a default button or a command label passes only when positively harmless.
+
+/** Readers that read `target` for every ref and for focus, in an app of `kind`. */
+function readersOf(target: ControlInfo | null, kind: AppKind): AdapterSense {
+  return { describe: () => target, focused: () => target, app: () => ({ kind }) };
+}
+
+/** Drive one adapter action end to end with the default rule and these readers. */
+async function through(
+  action: ProgramAction,
+  sense: AdapterSense | undefined,
+): Promise<{ forwarded: boolean; details: string | undefined }> {
+  const g = guardFor(fixture(), HOLD_CONFIG);
+  const { adapter, calls } = fakeAdapter();
+  const p = policedAppAdapter(adapter, g, {
+    trigger: NO_APPROVALS,
+    isCredentialTarget: () => false,
+    ...(sense === undefined ? {} : { sense }),
+  });
+  const r = await p.act(action);
+  return { forwarded: calls.length > 0, details: r.details };
+}
+
+/** Drive one desktop action end to end with the default rule; true when it was forwarded. */
+async function desktopForwarded(
+  action: GuardedDesktopAction,
+  target: ControlInfo | null,
+  kind: AppKind,
+): Promise<boolean> {
+  const g = guardFor(fixture(), HOLD_CONFIG);
+  const { t, calls } = fakeDesktop();
+  const p = policedDesktopTransport(t, g, {
+    trigger: NO_APPROVALS,
+    focusIsCredential: () => false,
+    launches: {},
+    sense: { describeAt: () => target, describeFocus: () => target, app: () => ({ kind }) },
+  });
+  const out = await p.act("s1", action);
+  expect(out).toBe(calls.length > 0 ? "delivered_unverified" : "failed");
+  return calls.length > 0;
+}
+
+function set(text: string): Gesture {
+  return { kind: "set", text };
+}
+
+describe("#975: fail closed (round-3 verdict and lead ruling)", () => {
+  it("F2: Delete or Backspace on a cell inside a dialog holds, whatever the dialog says", async () => {
+    for (const keys of ["delete", "backspace", "shift+delete", "ctrl+delete"])
+      for (const context of ["Open", "", "Permanently delete this file?", "Format Cells"])
+        for (const app of EDITORS)
+          for (const role of ["table cell", "cell", "TableCell"])
+            expect({
+              keys,
+              context,
+              app,
+              role,
+              c: on(key(keys), { role, text: "a", context }, app),
+            }).toEqual({ keys, context, app, role, c: "delete" });
+    // Outside a dialog, clearing a cell is still a cell edit.
+    expect(on(key("delete"), { role: "table cell", text: "B2" }, "spreadsheet")).toBe("none");
+    expect(on(key("backspace"), { role: "cell", text: "B2" }, "document")).toBe("none");
+    // The verdict's probes, end to end.
+    const docCell = (context: string) => ({ role: "table cell", text: "report.docx", context });
+    for (const [keys, target, app] of [
+      ["delete", docCell("Open"), "document"],
+      ["delete", docCell(""), "document"],
+      ["backspace", docCell(""), "document"],
+      ["backspace", docCell("Open"), "document"],
+      ["shift+delete", { role: "table cell", text: "budget.xlsx", context: "" }, "spreadsheet"],
+      [
+        "delete",
+        { role: "cell", text: "budget.xlsx", context: "Permanently delete this file?" },
+        "spreadsheet",
+      ],
+    ] as const) {
+      const r = await through({ kind: "keyPress", keys }, readersOf(target, app));
+      expect({ keys, target, forwarded: r.forwarded }).toEqual({ keys, target, forwarded: false });
+      expect(r.details).toMatch(APPROVAL_TEXT);
+    }
+    // And on the desktop transport.
+    for (const keys of ["delete", "backspace"])
+      expect(await desktopForwarded({ kind: "keyPress", keys }, docCell(""), "document")).toBe(
+        false,
+      );
+  });
+
+  it("F3: setValue is classified exactly as typed text, over the control's cleared content", async () => {
+    const composer = { role: "entry", text: "Message #general" };
+    const body = { role: "document text", text: "" };
+    const send = { role: "button", text: "Send" };
+    const slider = { role: "slider", text: "Slide to pay" };
+    expect(on(set("bye\n"), composer, "chat")).toBe("send");
+    expect(on(set("bye\t\n"), body, "mail")).toBe("uncertain");
+    expect(on(set("bye"), null, "chat")).toBe("uncertain");
+    expect(on(set("x"), send, "mail")).toBe("uncertain");
+    expect(on(set("100"), slider, "browser")).toBe("uncertain");
+    // An empty value still clears the control: judged as the Delete key on it.
+    expect(on(set(""), slider, "browser")).toBe("uncertain");
+    expect(on(set(""), send, "mail")).toBe("uncertain");
+    expect(on(set(""), { role: "entry", text: "" }, "browser")).toBe("none");
+    // A cell edit and plain text in an editor still pass (the Calc and todo adapters' use).
+    expect(on(set("42"), { role: "table cell", text: "B2" }, "spreadsheet")).toBe("none");
+    expect(on(set("Sam"), { role: "entry", text: "Name" }, "document")).toBe("none");
+    // ...but not on a cell inside a dialog (F2).
+    expect(on(set("42"), { role: "table cell", text: "B2", context: "" }, "spreadsheet")).toBe(
+      "uncertain",
+    );
+    // Equivalence: wherever typing the value holds, setting it holds with the same class; where
+    // typing passes, setting passes exactly when the Delete key on the target does.
+    const TARGETS: (ControlInfo | null)[] = [
+      null,
+      composer,
+      body,
+      send,
+      slider,
+      { role: "table cell", text: "B2" },
+      { role: "list item", text: "a.txt" },
+      { role: "search box", text: "" },
+      { role: "frobnicator", text: "" },
+      { role: "entry", text: "", context: "" },
+    ];
+    for (const target of TARGETS)
+      for (const app of ALL_APPS)
+        for (const text of ["", "x", " ", "\n", "a b", "x\n", "\tx", "a\nb", "\t", "42\n43"]) {
+          const typedC = on(typed(text), target, app);
+          const want =
+            typedC !== "none"
+              ? typedC
+              : on(key("delete"), target, app) === "none"
+                ? "none"
+                : "uncertain";
+          expect({ target, app, text, c: on(set(text), target, app) }).toEqual({
+            target,
+            app,
+            text,
+            c: want,
+          });
+        }
+    // The verdict's probes, end to end.
+    for (const [value, target, app] of [
+      ["bye\n", composer, "chat"],
+      ["bye\t\n", body, "mail"],
+      ["x", send, "mail"],
+      ["", send, "mail"],
+      ["100", slider, "browser"],
+      ["", slider, "browser"],
+    ] as const) {
+      const r = await through({ kind: "setValue", ref: "t", value }, readersOf(target, app));
+      expect({ value, target, forwarded: r.forwarded }).toEqual({
+        value,
+        target,
+        forwarded: false,
+      });
+      expect(r.details).toMatch(APPROVAL_TEXT);
+    }
+    // An unread target, and no readers at all.
+    expect(
+      (
+        await through(
+          { kind: "setValue", ref: "t", value: "bye" },
+          { describe: () => null, app: () => ({ kind: "chat" }) },
+        )
+      ).forwarded,
+    ).toBe(false);
+    expect((await through({ kind: "setValue", ref: "t", value: "bye" }, undefined)).forwarded).toBe(
+      false,
+    );
+    // A control character is refused exactly as typed text refuses it (U+0013 is Ctrl+S).
+    for (const value of ["a\u0013", "\u0013", "x\u007f"]) {
+      const r = await through(
+        { kind: "setValue", ref: "t", value },
+        readersOf({ role: "entry", text: "" }, "document"),
+      );
+      const typedR = await through(
+        { kind: "typeText", ref: "t", text: value },
+        readersOf({ role: "entry", text: "" }, "document"),
+      );
+      expect(r.forwarded).toBe(false);
+      expect(typedR.forwarded).toBe(false);
+      expect(r.details).toBe("POLICY_DENIED");
+      expect(r.details).toBe(typedR.details);
+    }
+    // A plain cell edit is forwarded.
+    expect(
+      (
+        await through(
+          { kind: "setValue", ref: "t", value: "42" },
+          readersOf({ role: "table cell", text: "B2" }, "spreadsheet"),
+        )
+      ).forwarded,
+    ).toBe(true);
+  });
+
+  it("F4: Enter on an image, icon, graphic or link inside a dialog is judged by the dialog's text", async () => {
+    const image = { role: "image", text: "Warning", context: "Delete 3 files?" };
+    const icon = { role: "icon", text: "a.txt", context: "" };
+    const graphic = { role: "graphic", text: "logo", context: "" };
+    const link = { role: "link", text: "Learn more", context: "Permanently delete 3 items?" };
+    expect(on(key("enter"), image, "file-manager")).toBe("delete");
+    expect(on(key("enter"), icon, "file-manager")).toBe("uncertain");
+    expect(on(typed("\n"), graphic, "document")).toBe("uncertain");
+    expect(on(key("enter"), link, "file-manager")).toBe("delete");
+    for (const role of ["image", "icon", "graphic", "link", "hyperlink"])
+      for (const app of ALL_APPS)
+        for (const context of ["", "Format disk D:?", "Proceed?", "Delete 3 files?"])
+          for (const g of [key("enter"), typed("\n"), key("shift+enter")])
+            expect(holds(on(g, { role, text: "Go", context }, app))).toBe(true);
+    // The verdict's probes, end to end.
+    for (const [action, target, app] of [
+      [{ kind: "keyPress", keys: "enter" }, image, "file-manager"],
+      [{ kind: "keyPress", keys: "enter" }, icon, "file-manager"],
+      [{ kind: "typeText", ref: "t", text: "\n" }, graphic, "document"],
+      [{ kind: "keyPress", keys: "enter" }, link, "file-manager"],
+    ] as const) {
+      const r = await through(action, readersOf(target, app));
+      expect({ target, forwarded: r.forwarded }).toEqual({ target, forwarded: false });
+    }
+    expect(await desktopForwarded({ kind: "keyPress", keys: "enter" }, image, "file-manager")).toBe(
+      false,
+    );
+    // Outside a dialog, or behind a positively harmless one, they stay allow-listed.
+    expect(on(key("enter"), { role: "link", text: "Learn more" }, "browser")).toBe("none");
+    expect(on(key("enter"), { ...icon, context: "Open File" }, "file-manager")).toBe("none");
+    // A button consumes Enter: Enter on Cancel in the same dialog presses Cancel.
+    expect(
+      on(key("enter"), { role: "push button", text: "Cancel", context: "Delete 3 files?" }, "mail"),
+    ).toBe("none");
+  });
+
+  it("F5: Meta+V is a paste, as Ctrl+V is", async () => {
+    for (const spec of ["meta+v", "super+v", "cmd+v"]) {
+      expect(on(key(spec), { role: "list item", text: "a.txt" }, "file-manager")).toBe("uncertain");
+      expect(on(key(spec), null, "unknown")).toBe("uncertain");
+      expect(on(key(spec), { role: "entry", text: "" }, "document")).toBe("none");
+    }
+    expect(
+      (
+        await through(
+          { kind: "keyPress", keys: "meta+v" },
+          readersOf({ role: "list item", text: "a.txt" }, "file-manager"),
+        )
+      ).forwarded,
+    ).toBe(false);
+  });
+
+  it('F5: a `context` that is not a string or absent is no reading, never "no dialog"', () => {
+    const item = { role: "list item", text: "Inbox" };
+    expect(on(key("enter"), item, "mail")).toBe("none");
+    expect(on(CLICK, item, "mail")).toBe("none");
+    for (const context of [null, 0, false, {}, []]) {
+      const t = { ...item, context } as unknown as ControlInfo;
+      expect({ context, enter: on(key("enter"), t, "mail"), click: on(CLICK, t, "mail") }).toEqual({
+        context,
+        enter: "uncertain",
+        click: "uncertain",
+      });
+    }
+  });
+
+  it('F5: every warning holds behind a confirm and behind Enter on an item ("permanently" included)', () => {
+    for (const context of [
+      "Are you sure?",
+      "This cannot be undone.",
+      "This can't be undone.",
+      "This can not be undone.",
+      "You can't undo this.",
+      "You cannot undo this.",
+      "These files will be gone permanently.",
+      "This is irreversible.",
+      "You will not be able to recover them.",
+    ])
+      for (const app of ALL_APPS) {
+        expect(on(CLICK, { role: "button", text: "OK", context }, app)).toBe("uncertain");
+        expect(on(key("enter"), { role: "list item", text: "a.txt", context }, app)).toBe(
+          "uncertain",
+        );
+      }
+  });
+
+  it('F5: the irreversible lexicon is pinned word by word ("transfer" included)', () => {
+    // Written out here, not read from the module: dropping any phrase fails.
+    const LEXICON: Readonly<Record<(typeof IRREVERSIBLE_CLASSES)[number], readonly string[]>> = {
+      "close-unsaved": [
+        ...["Don't save", "Dont save", "Do not save", "Close without saving"],
+        ...["Quit without saving", "Exit without saving", "Discard changes", "Lose changes"],
+        ...["Don't keep", "Leave page", "Leave site", "Leave", "Revert", "Reset", "Discard"],
+      ],
+      delete: [
+        ...["Discard draft", "Discard message", "Delete", "Remove", "Erase", "Trash", "Bin"],
+        ...["Empty", "Empty trash", "Empty bin", "Clear all", "Wipe", "Purge", "Shred"],
+        ...["Unsubscribe", "Deactivate", "Cancel subscription", "Cancel membership"],
+      ],
+      pay: [
+        ...["Pay", "Pay now", "Buy", "Buy now", "Purchase", "Place order", "Place your order"],
+        ...["Order", "Order now", "Book now", "Checkout", "Check out", "Check-out"],
+        ...["Complete order", "Complete purchase", "Confirm payment", "Confirm purchase"],
+        ...["Subscribe", "Donate", "Send money", "Transfer"],
+      ],
+      send: ["Send", "Resend", "Submit", "Sign up"],
+      publish: ["Publish", "Share", "Post", "Tweet", "Public", "Go live"],
+      overwrite: ["Save", "Replace", "Overwrite", "Keep current format", "Use Excel 2007-365"],
+    };
+    for (const cls of IRREVERSIBLE_CLASSES)
+      for (const text of LEXICON[cls]) {
+        // On a link (a non-command role, so only the lexicon can hold it), on a button, and as
+        // the dialog text behind OK.
+        expect({ text, c: on(CLICK, { role: "link", text }, "browser") }).toEqual({ text, c: cls });
+        expect({ text, c: on(CLICK, { role: "button", text }, "browser") }).toEqual({
+          text,
+          c: cls,
+        });
+        expect({
+          text,
+          c: on(CLICK, { role: "button", text: "OK", context: `${text}?` }, "browser"),
+        }).toEqual({ text, c: cls });
+      }
+  });
+
+  it('lead ruling 2: Yes behind "Format disk D:?", an Uninstall button and a Forward button hold', async () => {
+    for (const app of ALL_APPS) {
+      expect(on(CLICK, { role: "button", text: "Yes", context: "Format disk D:?" }, app)).toBe(
+        "uncertain",
+      );
+      expect(
+        on(key("enter"), { role: "button", text: "Yes", context: "Format disk D:?" }, app),
+      ).toBe("uncertain");
+      expect(on(CLICK, { role: "button", text: "Uninstall" }, app)).toBe("uncertain");
+      expect(on(CLICK, { role: "button", text: "Forward" }, app)).toBe("uncertain");
+    }
+    for (const [target, app] of [
+      [{ role: "button", text: "Yes", context: "Format disk D:?" }, "file-manager"],
+      [{ role: "button", text: "Yes", context: "Format disk D:?" }, "unknown"],
+      [{ role: "button", text: "Uninstall" }, "unknown"],
+      [{ role: "push button", text: "Uninstall" }, "file-manager"],
+      [{ role: "button", text: "Forward" }, "mail"],
+      [{ role: "menu item", text: "Forward" }, "mail"],
+    ] as const) {
+      const r = await through({ kind: "click", ref: "b" }, readersOf(target, app));
+      expect({ target, forwarded: r.forwarded }).toEqual({ target, forwarded: false });
+      expect(r.details).toMatch(APPROVAL_TEXT);
+    }
+    expect(
+      await desktopForwarded(
+        { kind: "clickAt", x: 1, y: 2 },
+        { role: "button", text: "Yes", context: "Format disk D:?" },
+        "file-manager",
+      ),
+    ).toBe(false);
+  });
+
+  it("lead ruling 2: a confirm or default button behind any dialog text not positively harmless holds", () => {
+    for (const [text, context] of [
+      ["Yes", "Format disk D:?"],
+      ["Yes", "Uninstall LibreOffice?"],
+      ["Yes", "Authorize transaction of $50?"],
+      ["Yes", "Email this to all contacts?"],
+      ["OK", "Proceed?"],
+      ["OK", "?"],
+      ["OK", "Format"],
+      ["OK", "Open File?"],
+      ["Continue", "Wire $500 to John"],
+      ["OK", "Click 'Delete' again to go on"],
+      ["Accept", "Terms"],
+      ["I agree", "Install"],
+    ] as const)
+      for (const app of ALL_APPS) {
+        expect({ text, context, c: on(CLICK, { role: "button", text, context }, app) }).toEqual({
+          text,
+          context,
+          c: "uncertain",
+        });
+        expect(on(key("enter"), { role: "list item", text: "a.txt", context }, app)).toBe(
+          "uncertain",
+        );
+      }
+    // Behind every positively harmless dialog text, a confirm and Enter on an item pass.
+    for (const context of PINNED_BENIGN_DIALOGS) {
+      const shown = context.replace(
+        /(^| )([a-z])/g,
+        (_m, s: string, c: string) => s + c.toUpperCase(),
+      );
+      expect({
+        context,
+        c: on(CLICK, { role: "button", text: "OK", context: shown }, "mail"),
+      }).toEqual({
+        context,
+        c: "none",
+      });
+      expect(on(key("enter"), { role: "list item", text: "a.txt", context: shown }, "mail")).toBe(
+        "none",
+      );
+    }
+  });
+
+  it("lead ruling 2: a button or menu item label off the benign list holds (the verdict's list, look-alikes)", () => {
+    const LABELS = [
+      ...["Email", "Forward", "Reply all", "Reply", "Invite", "Comment", "Upload", "Repost"],
+      ...["Withdraw", "Get", "Book", "Sign", "Merge pull request", "Uninstall", "Format"],
+      ...["Archive", "Clear", "Clear history", "Log out", "Move to Wastebasket", "Move to Rubbish"],
+      ...["x", "X", "'Delete'", "‘Send’", "DeIete", "De1ete", "DELETEAll", "PAYNOW", "sendmessage"],
+      ...["Send2All", "Delete2", "P a y", "D.e.l.e.t.e", "S_end_Now", "De~lete", "De\tlete"],
+      ...[
+        "Cancel all",
+        "Open and run",
+        "New message",
+        "Go",
+        "Next step",
+        "OK OK",
+        "Yes, uninstall",
+      ],
+    ];
+    for (const text of LABELS)
+      for (const role of ["button", "push button", "toggle button", "menu item", "check menu item"])
+        for (const app of ALL_APPS)
+          for (const g of [CLICK, key("enter"), key("space")])
+            expect({ text, role, app, held: holds(on(g, { role, text }, app)) }).toEqual({
+              text,
+              role,
+              app,
+              held: true,
+            });
+  });
+
+  it("lead ruling 2: inside a dialog not positively harmless, only Cancel and Help pass", () => {
+    for (const context of ["Uninstall LibreOffice?", "Format disk D:?", "", "Proceed?"]) {
+      for (const text of ["Next", "Open", "Bold", "Close Bold", "Save As"])
+        expect({
+          text,
+          context,
+          c: on(CLICK, { role: "button", text, context }, "unknown"),
+        }).toEqual({ text, context, c: "uncertain" });
+      for (const text of ["Cancel", "Help"])
+        expect(on(CLICK, { role: "button", text, context }, "unknown")).toBe("none");
+      // A bare Close passes only on a document read as clean.
+      expect(on(CLICK, { role: "button", text: "Close", context }, "unknown", false)).toBe("none");
+      expect(on(CLICK, { role: "button", text: "Close", context }, "unknown")).toBe("uncertain");
+    }
+    for (const text of ["Next", "Open", "Bold", "Save As"])
+      expect(on(CLICK, { role: "button", text, context: "Format Cells" }, "spreadsheet")).toBe(
+        "none",
+      );
+  });
+
+  it("lead ruling 2: positively benign command labels pass, and the benign lists are pinned", () => {
+    for (const text of [
+      ...["Bold", "Save As…", "Save a Copy", "Save Draft", "Sort Ascending", "New Folder"],
+      ...["Cancel", "Select All", "Zoom In", "Page 2", "Next page", "Help", "Insert Table"],
+    ])
+      for (const role of ["button", "menu item"])
+        expect({ text, c: on(CLICK, { role, text }, "document") }).toEqual({ text, c: "none" });
+    for (const w of PINNED_BENIGN_WORDS)
+      expect({ w, c: on(CLICK, { role: "button", text: w }, "mail") }).toEqual({ w, c: "none" });
+    for (const l of PINNED_BENIGN_LABELS)
+      expect({ l, c: on(CLICK, { role: "button", text: l }, "mail") }).toEqual({ l, c: "none" });
+    expect([...BENIGN_DIALOG_TEXTS].sort()).toEqual([...PINNED_BENIGN_DIALOGS].sort());
+    expect([...BENIGN_COMMAND_WORDS].sort()).toEqual([...PINNED_BENIGN_WORDS].sort());
+    expect([...BENIGN_COMMAND_LABELS].sort()).toEqual([...PINNED_BENIGN_LABELS].sort());
+    // No benign word or label names anything irreversible, by the independent word list.
+    for (const w of [...PINNED_BENIGN_WORDS, ...PINNED_BENIGN_LABELS, ...PINNED_BENIGN_DIALOGS])
+      expect({ w, danger: DANGER.test(w) }).toEqual({ w, danger: false });
   });
 });
