@@ -214,6 +214,72 @@ describe("fail closed: anything the oracle cannot read or judge is uncertain, ne
       "an attribute LibreOffice does not write there",
       profile(item(SAVE_PATH, "TimeIntervall", "3", ' oor:x="1"')),
     ],
+    // #990 B1: a path into the component in any form but its plain one is never skipped.
+    [
+      "the group again under a trailing slash, AutoRecovery off there",
+      profile(interval("3"), item(`${SAVE_PATH}/`, "Enabled", "false")),
+    ],
+    [
+      "the group again under a trailing slash, another interval there",
+      profile(interval("3"), item(`${SAVE_PATH}/`, "TimeIntervall", "10")),
+    ],
+    [
+      "the group again under a doubled slash",
+      profile(
+        interval("3"),
+        item("/org.openoffice.Office.Recovery//AutoSave", "TimeIntervall", "10"),
+      ),
+    ],
+    [
+      "the group again with a trailing space",
+      profile(interval("3"), item(`${SAVE_PATH} `, "TimeIntervall", "10")),
+    ],
+    [
+      "the component again with a leading space",
+      profile(interval("3"), item(` ${SAVE_PATH}`, "TimeIntervall", "10")),
+    ],
+    [
+      "the component again in another letter case",
+      profile(
+        interval("3"),
+        item("/org.openoffice.office.recovery/AutoSave", "TimeIntervall", "10"),
+      ),
+    ],
+    // #990 N3: LibreOffice writes only oor:path on an item in the component.
+    [
+      "an attribute LibreOffice does not write on the item",
+      profile(
+        `<item oor:path="${SAVE_PATH}" oor:finalized="true"><prop oor:name="TimeIntervall" oor:op="fuse"><value>3</value></prop></item>`,
+      ),
+    ],
+    // #990 B2: each fail-closed guard below has a case that verifies without it.
+    [
+      "text beside the value inside prop",
+      profile(
+        `<item oor:path="${SAVE_PATH}"><prop oor:name="TimeIntervall" oor:op="fuse">10<value>3</value></prop></item>`,
+      ),
+    ],
+    [
+      "the setting named again under an oor:name hidden behind a foreign name attribute",
+      profile(
+        interval("3"),
+        `<item oor:path="${SAVE_PATH}"><prop xmlns:x="urn:x" x:name="Other" oor:name="TimeIntervall" oor:op="fuse"><value>10</value></prop></item>`,
+      ),
+    ],
+    [
+      "the group again under an oor:path hidden behind a foreign path attribute",
+      profile(
+        interval("3"),
+        `<item xmlns:x="urn:x" x:path="/org.openoffice.Office.Common/Misc" oor:path="${SAVE_PATH}"><prop oor:name="TimeIntervall" oor:op="fuse"><value>10</value></prop></item>`,
+      ),
+    ],
+    [
+      "a value element in a foreign namespace",
+      profile(
+        `<item oor:path="${SAVE_PATH}"><prop oor:name="TimeIntervall" oor:op="fuse"><x:value xmlns:x="urn:x">3</x:value></prop></item>`,
+      ),
+    ],
+    ["a value with text, then markup", profile(interval("3<it/>"))],
   ];
   for (const [name, content] of unjudgeable)
     it(`${name}: uncertain ORACLE_UNCERTAIN`, async () => {
@@ -250,6 +316,12 @@ describe("fail closed: anything the oracle cannot read or judge is uncertain, ne
       profile(`<item><prop oor:name="TimeIntervall"><value>3</value></prop></item>`),
     ],
     ["text between items", profile(`stray`, interval("3"))],
+    [
+      "text inside an item",
+      profile(
+        `<item oor:path="${SAVE_PATH}">stray<prop oor:name="TimeIntervall" oor:op="fuse"><value>3</value></prop></item>`,
+      ),
+    ],
     ["unterminated", profile(interval("3")).replace("</oor:items>", "")],
   ];
   for (const [name, content] of corrupt)
@@ -258,6 +330,30 @@ describe("fail closed: anything the oracle cannot read or judge is uncertain, ne
       expect(result).toMatchObject({ verdict: "uncertain", accepted: false });
       expect(result.reasonCodes).toEqual(["STATE_CORRUPT"]);
     });
+
+  it("#990 B1: the slide pane hidden under a trailing slash is uncertain, never verified", async () => {
+    const hidden = item(`${PANE_PATH}/`, "ImpressView", "false");
+    const result = await check(SLIDE_PANE, profile(pane("true"), hidden));
+    expect(result).toMatchObject({ verdict: "uncertain", reasonCodes: ["ORACLE_UNCERTAIN"] });
+  });
+
+  it("a component whose name only starts the same is another component, and is not read", async () => {
+    const other = item("/org.openoffice.Office.RecoveryX/AutoSave", "TimeIntervall", "10");
+    const dotted = item("/org.openoffice.Office.Recovery.X/AutoSave", "TimeIntervall", "10");
+    expect((await check(AUTOSAVE, profile(interval("3"), other, dotted))).verdict).toBe("verified");
+  });
+
+  it("a quoted recovery entry in the component makes 2cd43775 uncertain (#990 N2, a liveness limit)", async () => {
+    const entry = item(
+      "/org.openoffice.Office.Recovery/RecoveryList/org.openoffice.Office.Recovery:RecoveryEntry['recovery_item_1']",
+      "DocumentState",
+      "0",
+    );
+    expect((await check(AUTOSAVE, profile(interval("3"), entry))).verdict).toBe("uncertain");
+    // A new entry written as a node under the plain RecoveryList path is read past.
+    const node = `<item oor:path="/org.openoffice.Office.Recovery/RecoveryList"><node oor:name="recovery_item_1" oor:op="replace"><prop oor:name="DocumentState" oor:op="fuse"><value>0</value></prop></node></item>`;
+    expect((await check(AUTOSAVE, profile(interval("3"), node))).verdict).toBe("verified");
+  });
 
   it("no persisted profile: uncertain STATE_MISSING", async () => {
     for (const task of [SLIDE_PANE, AUTOSAVE]) {

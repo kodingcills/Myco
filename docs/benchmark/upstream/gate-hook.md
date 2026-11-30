@@ -426,10 +426,11 @@ fixture. A setting with no default and no entry cannot be judged.
 **Decision.** A setting holds, differs, or cannot be judged. The task is `refuted` if any
 setting provably differs, otherwise `uncertain` if any cannot be judged, otherwise
 `verified`. Cannot be judged: two entries for the setting; the group set through a parent
-item's `node`; a quoted path segment in the component; `oor:op` other than `fuse` or
-`replace`; a nil, localized, repeated or missing value; a value not of the declared type
-(`true`/`false`; a plain integer, no padding or leading zero); an attribute LibreOffice does
-not write there. Bytes that are not a well-formed profile (not UTF-8, not XML, a DTD, another
+item's `node`; a path into the component in any form but its plain one (a quoted segment, a
+trailing or doubled slash, spaces, another letter case: the gate does not resolve another
+spelling, #990 B1); `oor:op` other than `fuse` or `replace`; a nil, localized, repeated or
+missing value; a value not of the declared type (`true`/`false`; a plain integer, no padding
+or leading zero); an attribute LibreOffice does not write there (on the item or the property). Bytes that are not a well-formed profile (not UTF-8, not XML, a DTD, another
 root, an element LibreOffice does not write) are `uncertain` STATE_CORRUPT; no copy is
 `uncertain` STATE_MISSING. The agent gets the verdict and codes only (the hook, above).
 
@@ -459,8 +460,12 @@ same decision is #954's.
   when Impress closes, a correct DONE on ef9d12bd is refused (never accepted). The plumbing
   trial measures it.
 - The two defaults for 2cd43775 are LibreOffice's schema values; the plumbing trial reads the
-  fleet build's schema to confirm them. A wrong `Enabled` default is the one case that could
-  accept a profile with AutoRecovery off.
+  fleet build's schema to confirm them. A wrong `Enabled` default could accept a profile with
+  AutoRecovery off (noted: it can turn a wrong state into `verified`).
+- Any quoted path in the Recovery component makes 2cd43775 `uncertain`. LibreOffice writes
+  one when it changes an existing recovery entry (`…/RecoveryList/…['recovery_item_1']`); a
+  new entry written as a `node` under the plain `…/RecoveryList` path is read past. This
+  refuses, never accepts; the plumbing trial records how often it happens (#990 N2).
 - A profile the agent edits by hand while LibreOffice runs can be overwritten by LibreOffice
   before OSWorld grades it.
 

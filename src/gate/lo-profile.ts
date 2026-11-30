@@ -33,9 +33,10 @@
  *    it does not;
  *  - no entry: the declared default decides; with no default the setting is unknown;
  *  - anything the gate cannot judge (two entries, the group written through a parent's
- *    `node`, a quoted path segment in the component, `oor:op` other than fuse or replace,
- *    a nil or localized value, a value not of the declared type, an attribute LibreOffice
- *    does not write there): unknown.
+ *    `node`, a path into the component in any form but its plain one (a quoted segment, a
+ *    trailing or doubled slash, spaces, another letter case), `oor:op` other than fuse or
+ *    replace, a nil or localized value, a value not of the declared type, an attribute
+ *    LibreOffice does not write there): unknown.
  *  The task is `refuted` when any setting provably differs, else `uncertain` when any is
  *  unknown, else `verified`. Bytes that are not a well-formed profile (not UTF-8, not XML, a
  *  DTD, another root, an element LibreOffice does not write) are `uncertain` STATE_CORRUPT.
@@ -68,8 +69,10 @@ export interface LoProfileSpec {
 }
 
 const SETTING_KEYS = new Set(["path", "prop", "type", "value", "default"]);
+/** One plain path segment: a group or property name, no quoting. */
+const SEGMENT = "[A-Za-z][A-Za-z0-9_-]*";
 /** A group path: a LibreOffice component, then at least one group, plain segments only. */
-const GROUP_PATH = /^\/org\.openoffice\.[A-Za-z0-9.]+(\/[A-Za-z][A-Za-z0-9_-]*)+$/;
+const GROUP_PATH = new RegExp(`^/org\\.openoffice\\.[A-Za-z0-9.]+(/${SEGMENT})+$`);
 const PROP_NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const INT_TEXT = /^-?(0|[1-9][0-9]{0,9})$/;
 /** The `oor:op` values that set a property's value. */
@@ -189,16 +192,29 @@ function component(path: string): string {
   return path.slice(0, path.indexOf("/", 1));
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const ITEM_ATTRS = new Set([`{${OOR_NS}}path`]);
+
 /** Decide one setting against every item of the profile. */
 function decideSetting(items: readonly XmlElement[], setting: ProfileSetting): Outcome {
   const home = component(setting.path);
+  // The component's own path, or it followed by plain segments: the one form the gate reads.
+  const plain = new RegExp(`^${escapeRegExp(home)}(/${SEGMENT})*$`);
+  // Any path that names the component in another form, in any letter case (#990 B1).
+  const names = new RegExp(`${escapeRegExp(home)}(?![A-Za-z0-9.])`, "i");
   const entries: XmlElement[] = [];
   for (const item of items) {
     const path = nsAttr(item, OOR_NS, "path") as string;
-    const inComponent = path === home || path.startsWith(`${home}/`);
-    if (!inComponent) continue;
-    // A quoted segment can name the same group another way: the gate does not resolve it.
-    if (/[[\]'"]/.test(path)) return "unknown";
+    if (!names.test(path)) continue;
+    // Another spelling of a path into the component (a trailing or doubled slash, a quoted
+    // segment, spaces, another letter case) can name the same group: the gate does not
+    // resolve it, so the setting cannot be judged.
+    if (!plain.test(path)) return "unknown";
+    // An attribute LibreOffice does not write on an item (it writes only `oor:path`).
+    if (!expandedAttrs(item).every((name) => ITEM_ATTRS.has(name))) return "unknown";
     const children = elements(item);
     if (path === setting.path) {
       for (const child of children)
