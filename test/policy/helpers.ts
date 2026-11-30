@@ -60,15 +60,20 @@ export function writeConfig(f: Fixture, config: unknown, name = "policy.json"): 
   return p;
 }
 
+/** The trial these tests bind a guard to (#600). */
+export const TRIAL = Object.freeze({ runId: "run-policy-1", taskId: "task-policy-1" });
+
 export interface GuardOptions {
   readonly screen?: ScreenSensor;
   readonly timeoutMs?: number;
+  readonly trial?: { readonly runId: string; readonly taskId: string };
 }
 
 export function guardFor(f: Fixture, config: unknown, opts: GuardOptions = {}): PolicyGuard {
   const r = startPolicy({
     configPath: writeConfig(f, config),
     scope: { originalDocument: f.original, documentDir: f.docDir },
+    trial: opts.trial ?? TRIAL,
     grantedTools: POLICED_ARM_TOOLS,
     screenSensor: opts.screen ?? (() => false),
     ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
