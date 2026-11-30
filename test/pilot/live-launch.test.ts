@@ -3830,6 +3830,13 @@ describe("#945 the Windows plumbing launch runs on ONE pinned public task, never
       [`microsoft/WindowsAgentArena@${sha.toUpperCase()}:${WAA_TASK}`, /full 40-hex SHA/],
       [`microsoft/WindowsAgentArena@${sha}:${WAA_TASK}.json`, /not an upstream/],
       [`microsoft/WindowsAgentArena@${sha}:${WAA_TASK.replace(/-WOS$/, "")}`, /not an upstream/],
+      // The id must START with the UUID (or one INF-): no Myco prefix can ride in front of it.
+      [`microsoft/WindowsAgentArena@${sha}:fc-v1-001-${WAA_TASK}`, /not an upstream/],
+      [`microsoft/WindowsAgentArena@${sha}:x${WAA_TASK}`, /not an upstream/],
+      [`microsoft/WindowsAgentArena@${sha}:INF-INF-${WAA_TASK}`, /not an upstream/],
+      [`microsoft/WindowsAgentArena@${sha}:inf-${WAA_TASK}`, /not an upstream/],
+      // The repository is matched verbatim, case included.
+      [`microsoft/windowsagentarena@${sha}:${WAA_TASK}`, /not a Windows-path public benchmark/],
       [`microsoft/WindowsAgentArena:${WAA_TASK}`, /a public task pin is/],
       [`microsoft/WindowsAgentArena@${sha}:${WAA_TASK}:extra`, /a public task pin is/],
       [` ${WAA_PIN}`, /a public task pin is/],
