@@ -162,10 +162,26 @@ that name first (a file or a symlink is never written through), creates it exclu
 records its digest on the arm row (`gateResultSha256`) in the same `end` line. `export-pilot`
 carries a verdict record only from that bound file: the file must hash to the digest, parse as
 the closed shape, name this trial's task and run, agree with the arm row's gate verdict, and any
-persisted-state ref in it must be the arm row's `persistedSha256`. The record cites `gate-result`
-and, when the gate's persisted-state ref is the captured document, `persisted-doc`. A row with
-no `gateResultSha256` (the gate did not decide, or a row written before #737) carries no verdict
-record (`verdictCarried: false`). A `gate-result.json` that the row does not bind is refused.
+persisted-state ref in it must be the arm row's `persistedSha256`. A `verified` result must
+carry exactly the codes the gate writes beside it (`ORACLE_PASS`, then `CLAIM_RECORDED` when the
+agent claimed), name its oracle, and cite the captured document by a persisted-state ref. The
+record cites `gate-result` and, when the gate's persisted-state ref is the captured document,
+`persisted-doc`. A row with no `gateResultSha256` (the gate did not decide, or a row written
+before #737) carries no verdict record (`verdictCarried: false`). A `gate-result.json` that the
+row does not bind is refused.
+
+**Runs written after #737 are marked.** The runner's progress header carries
+`gateBinding: "myco.pilot.gate-binding/1"`. In a run whose header carries it, every arm row must
+bind `gate-tasks.json`, and every row whose gate was called must bind `gate-result.json`; a row
+stripped of either digest is refused, and so is any other value of the marker. Runs written
+before #737 have no marker, and their rows are read as above.
+
+**Limit (stated).** These digests live in `pilot-progress.jsonl`, and the R1 pilot alone writes
+no #518 ledger, so that file has no external anchor (the same limit already applies to `doc.csv`
+and `persistedSha256`). A consistent rewrite of the progress ledger together with the trial's
+files (header marker, arm row and files changed in step) is not detected by `export-pilot`. The
+checks above refuse a change to the files alone, a row edited without its files, and any result
+the gate could not have written; they do not make an unanchored ledger tamper-evident.
 
 **`gate-tasks.json` is bound by the arm row (#737 item 2).** The runner writes and digests the
 same bytes (`gateTasksBytes`) and records `gateTasksSha256` on every arm row it writes, so a
@@ -178,12 +194,12 @@ those, the `gate-tasks` evidence still attests whatever bytes are on disk at exp
 |---|---|
 | `PROOF_PILOT_TRIAL` | the trial key is not a closed id (it names a directory, so no separator and no `..` is ever joined), or it is not in the progress ledger exactly once |
 | `PROOF_PILOT_OUT` | `--out` is inside `RUN_DIR` or inside its external anchor directory, is a symlink, has a `..` after a symlinked or missing directory, or cannot be resolved (checked before anything is read) |
-| `PROOF_PILOT_PROGRESS` | no progress ledger, one that is a symlink, one that does not load, or one with no header (an empty file) |
+| `PROOF_PILOT_PROGRESS` | no progress ledger, one that is a symlink, one that does not load, one with no header (an empty file), or a header whose `gateBinding` is not the #737 marker |
 | `PROOF_PILOT_OPEN` | the trial has no end, or its end has no arm row (a crash closure) |
 | `PROOF_PILOT_MISMATCH` | the arm row names another trial or task |
 | `PROOF_PILOT_PLUMBING` | the run is a Windows-path plumbing check (#756): its header or arm row carries `plumbing`; a plumbing check is never evidence, so it never becomes a bundle |
-| `PROOF_PILOT_EVIDENCE` | `doc.csv` differs from the arm row's digest, is missing when recorded, or is present when none was recorded; `gate-tasks.json` or `gate-result.json` differs from the digest the arm row bound or is missing when bound; a `gate-result.json` the arm row does not bind; an evidence file is not a regular file (a symlink, even a dangling one); `trials/` or `trials/KEY/` is a symlink; no evidence at all |
-| `PROOF_PILOT_VERDICT` | the bound `gate-result.json` is not the closed codes-only shape, names another task or run, disagrees with the arm row's gate verdict (or the row says the gate was not called), or its persisted-state ref is not the arm row's `persistedSha256` |
+| `PROOF_PILOT_EVIDENCE` | `doc.csv` differs from the arm row's digest, is missing when recorded, or is present when none was recorded; `gate-tasks.json` or `gate-result.json` differs from the digest the arm row bound or is missing when bound; a `gate-result.json` the arm row does not bind; in a run whose header carries the #737 marker, a row without `gateTasksSha256`, or a row whose gate was called without `gateResultSha256`; an evidence file is not a regular file (a symlink, even a dangling one); `trials/` or `trials/KEY/` is a symlink; no evidence at all |
+| `PROOF_PILOT_VERDICT` | the bound `gate-result.json` is not the closed codes-only shape (a `verified` with any codes but `ORACLE_PASS` and `CLAIM_RECORDED`, or with no oracle, is not), names another task or run, disagrees with the arm row's gate verdict (or the row says the gate was not called), its persisted-state ref is not the arm row's `persistedSha256`, or it is `verified` and cites no captured document |
 | `PROOF_LEDGER_CHAIN` / `PROOF_LEDGER_ANCHOR` | #518's ledger is not a regular file (a symlink, even a dangling one, is not read as "no ledger"), fails its own check, has no external anchor or disagrees with it (a consistent rewrite that was not re-anchored); a trial whose fault class #518 cannot name has no end there, so its export is refused |
 
 Every bundle built from a pilot directory so far comes from a SIMULATED dry run (the tests).

@@ -27,6 +27,15 @@ export const GATE_TASKS_FILE = "gate-tasks.json";
 const HEX64 = /^[0-9a-f]{64}$/;
 const VERDICTS = ["verified", "refuted", "uncertain"] as const;
 const REF_KINDS = ["persisted-state", "sealed-fixture"] as const;
+/** The only reason-code lists the gate writes beside `verified` (joined with commas). */
+const VERIFIED_CODES = ["ORACLE_PASS", "ORACLE_PASS,CLAIM_RECORDED"];
+/**
+ * The progress header's marker that the runner binds `gate-tasks.json` (every arm row) and
+ * `gate-result.json` (every row whose gate was called) by digest (#737). A row of a run whose
+ * header carries it and that lacks a digest was rewritten after the run, so the reader refuses
+ * it. Runs written before #737 have no marker.
+ */
+export const GATE_BINDING = "myco.pilot.gate-binding/1" as const;
 
 export interface GateResultRef {
   readonly kind: (typeof REF_KINDS)[number];
@@ -110,8 +119,9 @@ const RECORD_KEYS = [
 
 /**
  * Parse a persisted gate result, or undefined when it is not exactly the closed shape above:
- * an unknown key, a non-code reason, an `accepted` that disagrees with `verified`, a digest
- * that is not 64 hex characters, an id outside the gate's safe-id grammar. Never throws.
+ * an unknown key, a non-code reason, an `accepted` that disagrees with `verified`, a `verified`
+ * with any code list but `ORACLE_PASS` (and `CLAIM_RECORDED`) or with no oracle, a digest that
+ * is not 64 hex characters, an id outside the gate's safe-id grammar. Never throws.
  */
 export function parseGateResultRecord(text: string): GateResultRecord | undefined {
   let v: unknown;
@@ -132,6 +142,14 @@ export function parseGateResultRecord(text: string): GateResultRecord | undefine
     !Array.isArray(codes) ||
     codes.length === 0 ||
     !codes.every((c) => (REASON_CODES as readonly unknown[]).includes(c))
+  )
+    return undefined;
+  // `verified` comes from the oracle's pass alone (`src/gate/gate.ts`, `finish`): exactly
+  // `ORACLE_PASS`, then `CLAIM_RECORDED` when the agent made a claim, and the oracle that
+  // decided. Any other code beside a `verified` is not a result the gate writes.
+  if (
+    v.verdict === "verified" &&
+    (!VERIFIED_CODES.includes(codes.join(",")) || !Object.hasOwn(v, "oracle"))
   )
     return undefined;
   const refs = v.evidenceRefs;

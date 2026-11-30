@@ -68,6 +68,7 @@ import { ApiKeyPathFault, HarnessFault } from "./claude-cli.ts";
 import { backoffS, configSha256, correctionPolicy, type PilotConfig } from "./config.ts";
 import { estimateCost, type TokenUsage } from "./cost.ts";
 import {
+  GATE_BINDING,
   GATE_RESULT_FILE,
   GATE_TASKS_FILE,
   gateResultBytes,
@@ -517,6 +518,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         configSha256: sha,
         simulated,
         plannerModelId: opts.plannerModelId,
+        gateBinding: GATE_BINDING,
         ...(plumbing === undefined
           ? {}
           : { plumbing: { planSha256: sha, trialBase: plumbing.trialBase } }),

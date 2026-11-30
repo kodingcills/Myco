@@ -38,7 +38,11 @@
  * So it is carried only from a `gate-result.json` the arm row binds (`gateResultSha256`): the
  * file must hash to that digest, parse as the closed codes-only shape (`parseGateResultRecord`),
  * name this trial's task and run, agree with the arm row's gate verdict, and any persisted-state
- * ref in it must be the arm row's `persistedSha256`. The record cites the `gate-result` evidence
+ * ref in it must be the arm row's `persistedSha256`; a `verified` must cite that document. In a
+ * run whose progress header carries `GATE_BINDING`, a row without `gateTasksSha256`, or a row
+ * whose gate was called without `gateResultSha256`, was rewritten and is refused. The progress
+ * ledger has no external anchor, so a consistent rewrite of it and the trial files together is
+ * not detected (stated limit, docs/architecture/replayable-proof.md). The record cites the `gate-result` evidence
  * and, when its persisted-state ref is the captured document, `persisted-doc`. A row with no
  * `gateResultSha256` (the gate did not decide, or a row written before #737) carries no verdict
  * record, and a `gate-result.json` on disk that the row does not bind is refused.
@@ -52,6 +56,7 @@ import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { anchorPathFor, type LedgerHead, verifyAnchor } from "../m2/attempt-ledger.ts";
 import {
+  GATE_BINDING,
   GATE_RESULT_FILE,
   GATE_TASKS_FILE,
   type GateResultRecord,
@@ -246,6 +251,18 @@ export function pilotProofInput(runDir: string, trialKey: string): PilotProofInp
   // The evidence files are read through these directories: neither may be a symlink.
   refuseSymlink(join(runDir, "trials"), "PROOF_PILOT_EVIDENCE", "the trials directory");
   refuseSymlink(trialDir, "PROOF_PILOT_EVIDENCE", "the trial directory");
+  // #737: a run whose header says the runner binds the gate files must carry the digests on
+  // the row (a row stripped of them was rewritten after the run). Runs written before #737
+  // carry no marker; any other value of the marker is refused (fail closed).
+  const binding = (state.header as { gateBinding?: unknown }).gateBinding;
+  if (binding !== undefined) {
+    if (binding !== GATE_BINDING)
+      fail("PROOF_PILOT_PROGRESS", "the progress header names an unknown gate binding");
+    if (row.gateTasksSha256 === undefined)
+      fail("PROOF_PILOT_EVIDENCE", "the run binds the gate registry but the arm row bound none");
+    if (row.gate?.called === true && row.gateResultSha256 === undefined)
+      fail("PROOF_PILOT_EVIDENCE", "the run binds the gate result but the arm row bound none");
+  }
   const steps: ProofStep[] = [];
   const gateTasks = regularFile(join(trialDir, PILOT_GATE_TASKS_FILE), PILOT_GATE_TASKS_FILE);
   // #737 item 2: a row that binds the registry must find exactly those bytes on disk.
@@ -337,6 +354,9 @@ function gateResultSteps(
   const persisted = result.evidenceRefs.filter((r) => r.kind === "persisted-state");
   if (persisted.some((r) => r.sha256 !== row.persistedSha256))
     fail("PROOF_PILOT_VERDICT", "the gate result's document is not the one the arm row recorded");
+  // A `verified` is decided on the persisted document: its record always cites it.
+  if (result.verdict === "verified" && (persisted.length === 0 || !docRecorded))
+    fail("PROOF_PILOT_VERDICT", "a verified gate result cites no captured document");
   const evidence: string[] = [PILOT_EVIDENCE.gateResult.evidenceId];
   if (docRecorded && persisted.length > 0) evidence.push(PILOT_EVIDENCE.doc.evidenceId);
   return [

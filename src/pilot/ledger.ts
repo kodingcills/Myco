@@ -124,6 +124,11 @@ export interface HeaderLine {
   readonly simulated: boolean;
   readonly plannerModelId: string;
   /**
+   * #737: the runner binds `gate-tasks.json` and `gate-result.json` by digest on its arm rows
+   * (`GATE_BINDING`, `src/pilot/gate-result.ts`). Absent on runs written before #737.
+   */
+  readonly gateBinding?: string;
+  /**
    * Present only on a plumbing-check run (#756, `src/pilot/plumbing.ts`): the plan hash and
    * trial base the one trial checks. Such a run is never evidence.
    */

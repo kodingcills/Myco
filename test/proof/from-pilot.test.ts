@@ -22,7 +22,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { anchorPathFor } from "../../src/m2/attempt-ledger.ts";
 import { R1AttemptSink } from "../../src/pilot/ab.ts";
 import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../../src/pilot/dry-run.ts";
-import { parseGateResultRecord } from "../../src/pilot/gate-result.ts";
+import { GATE_BINDING, parseGateResultRecord } from "../../src/pilot/gate-result.ts";
 import { loadLedger, PROGRESS_FILE } from "../../src/pilot/ledger.ts";
 import { HarnessFault, runPilot, SIMULATED_FILE } from "../../src/pilot/runner.ts";
 import {
@@ -131,6 +131,14 @@ function editArmRow(dir: string, key: string, edit: (row: Row) => Row): void {
 function rebindGateResult(dir: string, key: string, text: string): void {
   writeFileSync(join(dir, "trials", key, PILOT_GATE_RESULT_FILE), text);
   editArmRow(dir, key, (row) => ({ ...row, gateResultSha256: sha256Hex(text) }));
+}
+
+/** Rewrite the header line of a run's progress ledger. */
+function editHeader(dir: string, edit: (header: Row) => Row): void {
+  const path = join(dir, PROGRESS_FILE);
+  const [header, ...rest] = readFileSync(path, "utf8").trim().split("\n");
+  const h = JSON.parse(header as string) as Row;
+  writeFileSync(path, `${[JSON.stringify(edit(h)), ...rest].join("\n")}\n`);
 }
 
 const gateResultOf = (dir: string, key: string): Row =>
@@ -255,6 +263,8 @@ describe("a bundle from an R1 pilot run directory (SIMULATED dry run)", () => {
   it("a row written before #737 (no digests, no gate result) still exports, with no verdict", () => {
     const dir = copyRun(plain.dir);
     const key = plain.keys[0] as string;
+    // A run written before #737 has no binding marker in its header either.
+    editHeader(dir, ({ gateBinding: _b, ...h }) => h);
     editArmRow(dir, key, (row) => {
       const { gateTasksSha256: _t, gateResultSha256: _r, ...rest } = row;
       return rest;
@@ -646,11 +656,94 @@ describe("the gate registry and the gate result are bound to the arm row (#737 i
     expect(messageOf(() => pilotProofInput(dir, key()))).toBe(
       "PROOF_PILOT_VERDICT: the gate result disagrees with the arm row's gate verdict",
     );
-    // And an arm row that says the gate was never called carries no verdict either.
+    // And an arm row that says the gate was never called carries no verdict either, even when
+    // its verdict matches the result's (round-1 N1: only the `called` clause refuses this).
     const dir2 = copyRun(plain.dir);
-    editArmRow(dir2, key(), (row) => ({ ...row, gate: { called: false, verdict: null } }));
-    expect(codeOf(() => pilotProofInput(dir2, key()))).toBe("PROOF_PILOT_VERDICT");
+    editArmRow(dir2, key(), (row) => ({ ...row, gate: { called: false, verdict: "verified" } }));
+    expect(messageOf(() => pilotProofInput(dir2, key()))).toBe(
+      "PROOF_PILOT_VERDICT: the gate result disagrees with the arm row's gate verdict",
+    );
   });
+
+  it("a rebound verified result with a code the gate never writes beside verified (round-1 F2)", () => {
+    const record = gateResultOf(plain.dir, key());
+    expect(record.verdict).toBe("verified");
+    const codes = record.reasonCodes as string[];
+    for (const extra of ["STATE_MISSING", "ORACLE_FAIL"]) {
+      const dir = copyRun(plain.dir);
+      rebindGateResult(dir, key(), JSON.stringify({ ...record, reasonCodes: [...codes, extra] }));
+      expect(
+        messageOf(() => pilotProofInput(dir, key())),
+        extra,
+      ).toBe("PROOF_PILOT_VERDICT: the gate result is not the closed codes-only shape");
+    }
+  });
+
+  it("a rebound verified result that cites no captured document (round-1 F3)", () => {
+    const record = gateResultOf(plain.dir, key());
+    expect(record.verdict).toBe("verified");
+    const refs = record.evidenceRefs as Row[];
+    for (const [name, evidenceRefs] of [
+      ["no refs", []],
+      ["the sealed fixture only", refs.filter((r) => r.kind !== "persisted-state")],
+    ] as const) {
+      const dir = copyRun(plain.dir);
+      rebindGateResult(dir, key(), JSON.stringify({ ...record, evidenceRefs }));
+      expect(
+        messageOf(() => pilotProofInput(dir, key())),
+        name,
+      ).toBe("PROOF_PILOT_VERDICT: a verified gate result cites no captured document");
+    }
+  });
+});
+
+describe("a post-#737 row stripped of its digests is refused (round-1 F1)", () => {
+  const key = () => plain.keys[0] as string;
+  const fileOf = (dir: string, name: string) => join(dir, "trials", key(), name);
+
+  it("the run's header carries the binding marker", () => {
+    const header = loadLedger(join(plain.dir, PROGRESS_FILE)).header;
+    expect(header?.gateBinding).toBe(GATE_BINDING);
+  });
+
+  it("a row without gateTasksSha256, with the registry edited", () => {
+    const dir = copyRun(plain.dir);
+    editArmRow(dir, key(), ({ gateTasksSha256: _t, ...row }) => row);
+    appendFileSync(fileOf(dir, PILOT_GATE_TASKS_FILE), " ");
+    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(
+      "PROOF_PILOT_EVIDENCE: the run binds the gate registry but the arm row bound none",
+    );
+  });
+
+  it("a decided row without gateResultSha256, with the result removed", () => {
+    const dir = copyRun(plain.dir);
+    editArmRow(dir, key(), ({ gateResultSha256: _r, ...row }) => row);
+    rmSync(fileOf(dir, PILOT_GATE_RESULT_FILE));
+    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(
+      "PROOF_PILOT_EVIDENCE: the run binds the gate result but the arm row bound none",
+    );
+  });
+
+  it("a harness-faulted row (gate not called) binds no result and still exports", () => {
+    expect(loadLedger(join(faulted.dir, PROGRESS_FILE)).header?.gateBinding).toBe(GATE_BINDING);
+    expect(codeOf(() => pilotProofInput(faulted.dir, faulted.faultedKey))).toBe("no refusal");
+  });
+
+  it("a header that names another gate binding is refused (fail closed)", () => {
+    for (const gateBinding of ["myco.pilot.gate-binding/2", true, null]) {
+      const dir = copyRun(plain.dir);
+      editHeader(dir, (h) => ({ ...h, gateBinding }));
+      expect(
+        messageOf(() => pilotProofInput(dir, key())),
+        String(gateBinding),
+      ).toBe("PROOF_PILOT_PROGRESS: the progress header names an unknown gate binding");
+    }
+  });
+});
+
+describe("the gate result is bound to the captured document and the evidence directory (#737 item 1)", () => {
+  const key = () => plain.keys[0] as string;
+  const fileOf = (dir: string, name: string) => join(dir, "trials", key(), name);
 
   it("a rebound result whose persisted-state ref is not the captured document", () => {
     const record = gateResultOf(plain.dir, key());

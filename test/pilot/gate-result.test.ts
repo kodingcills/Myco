@@ -15,13 +15,15 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
-import { REASON_CODES } from "../../src/gate/api.ts";
+import { GATE_API_VERSION, type GateResult, REASON_CODES } from "../../src/gate/api.ts";
 import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../../src/pilot/dry-run.ts";
 import {
+  GATE_BINDING,
   GATE_RESULT_FILE,
   GATE_RESULT_SCHEMA,
   GATE_TASKS_FILE,
   gateResultBytes,
+  gateResultRecord,
   parseGateResultRecord,
   sha256Hex,
 } from "../../src/pilot/gate-result.ts";
@@ -132,6 +134,127 @@ describe("the runner persists the gate's post-stop result per decided trial (#73
   });
 });
 
+describe("gateResultRecord keeps codes only, on a result that carries everything (round-1 B1)", () => {
+  // Distinct markers, so a leak of any one of these fields shows in the written bytes.
+  const full: GateResult = {
+    apiVersion: GATE_API_VERSION,
+    verdict: "refuted",
+    accepted: false,
+    reasonCodes: ["ORACLE_FAIL", "TARGET_MISMATCH", "CLAIM_RECORDED"],
+    reasons: ["reason-text-marker: B2 holds 41"],
+    evidenceRefs: [
+      {
+        kind: "persisted-state",
+        runId: "run-ref-marker",
+        path: "evidence/path-marker.csv",
+        sha256: "a".repeat(64),
+        bytes: 12,
+      },
+      {
+        kind: "sealed-fixture",
+        runId: "run-ref-marker",
+        path: "fixture/path-marker.csv",
+        sha256: "b".repeat(64),
+        bytes: 34,
+      },
+    ],
+    request: { taskId: "task-1", runId: "run-1", claim: "claim-text-marker" },
+    oracle: { family: "fam", version: "1", specSha256: "c".repeat(64) },
+    checkpoints: {
+      total: 3,
+      lastVerified: 1,
+      verdicts: [
+        { checkpoint: 1, verdict: "verified" },
+        { checkpoint: 2, verdict: "refuted" },
+      ],
+    },
+    corrections: [
+      {
+        kind: "target_value_mismatch",
+        cell: "B2",
+        record: "record-marker",
+        column: "column-marker",
+        expected: "expected-marker",
+        observed: "observed-cell-marker",
+      },
+    ],
+    checkedAt: "2026-11-30T12:34:56.789Z",
+  };
+
+  it("holds exactly the closed key set, and the refs' kind, digest and size", () => {
+    const rec = gateResultRecord(full) as unknown as Record<string, unknown>;
+    expect(Object.keys(rec).sort()).toEqual(
+      [
+        "accepted",
+        "apiVersion",
+        "evidenceRefs",
+        "oracle",
+        "reasonCodes",
+        "runId",
+        "schema",
+        "taskId",
+        "verdict",
+      ].sort(),
+    );
+    expect(rec).toEqual({
+      schema: GATE_RESULT_SCHEMA,
+      apiVersion: GATE_API_VERSION,
+      taskId: "task-1",
+      runId: "run-1",
+      verdict: "refuted",
+      accepted: false,
+      reasonCodes: ["ORACLE_FAIL", "TARGET_MISMATCH", "CLAIM_RECORDED"],
+      evidenceRefs: [
+        { kind: "persisted-state", sha256: "a".repeat(64), bytes: 12 },
+        { kind: "sealed-fixture", sha256: "b".repeat(64), bytes: 34 },
+      ],
+      oracle: { family: "fam", version: "1", specSha256: "c".repeat(64) },
+    });
+    // What it writes parses back as the closed shape.
+    expect(parseGateResultRecord(gateResultBytes(gateResultRecord(full)))).toEqual(rec);
+  });
+
+  it("never writes the reasons, corrections, checkpoints, claim, timestamp or ref paths", () => {
+    const text = gateResultBytes(gateResultRecord(full));
+    for (const leak of [
+      "reasons",
+      "reason-text-marker",
+      "corrections",
+      "observed-cell-marker",
+      "expected-marker",
+      "record-marker",
+      "column-marker",
+      "checkpoints",
+      "lastVerified",
+      "claim",
+      "claim-text-marker",
+      "checkedAt",
+      full.checkedAt,
+      "path",
+      "path-marker",
+      "run-ref-marker",
+    ])
+      expect(text, leak).not.toContain(leak);
+  });
+
+  it("an unusable request (no ids) and no oracle give empty ids and no oracle key", () => {
+    const { oracle: _o, ...noOracle } = full;
+    const rec = gateResultRecord({ ...noOracle, request: {} });
+    expect(rec).toMatchObject({ taskId: "", runId: "" });
+    expect(Object.hasOwn(rec, "oracle")).toBe(false);
+  });
+});
+
+describe("the runner marks its progress header as binding the gate files (round-1 F1)", () => {
+  it("the header carries GATE_BINDING", () => {
+    const header = JSON.parse(
+      readFileSync(join(decided.dir, PROGRESS_FILE), "utf8").split("\n")[0] as string,
+    ) as Record<string, unknown>;
+    expect(header.gateBinding).toBe(GATE_BINDING);
+    expect(loadLedger(join(decided.dir, PROGRESS_FILE)).header?.gateBinding).toBe(GATE_BINDING);
+  });
+});
+
 describe("the runner binds gate-tasks.json on every arm row (#737 item 2)", () => {
   it("decided rows and harness-fault rows record the digest of the bytes on disk", () => {
     const rows = [...decided.attempts, ...faulted.attempts]
@@ -146,23 +269,29 @@ describe("the runner binds gate-tasks.json on every arm row (#737 item 2)", () =
 });
 
 describe("whatever the agent leaves at gate-result.json is replaced, never written through", () => {
-  it("a planted file and a planted symlink to an outside file", async () => {
+  it("a planted file, a planted symlink to an outside file, a planted non-empty directory", async () => {
     const outside = join(tmp(), "outside.json");
     writeFileSync(outside, "keep\n");
     const planted = await simulatedRun({
-      n: 2,
+      n: 3,
       plant: (trialDir, n) => {
         const path = join(trialDir, GATE_RESULT_FILE);
-        rmSync(path, { force: true });
+        rmSync(path, { force: true, recursive: true });
         if (n === 1)
           writeFileSync(
             path,
             JSON.stringify({ verdict: "verified", accepted: true, reasonCodes: ["ORACLE_PASS"] }),
           );
-        else symlinkSync(outside, path);
+        else if (n === 2) symlinkSync(outside, path);
+        else {
+          // Round-1 N2: a directory with a file inside is removed as a whole, then replaced.
+          mkdirSync(path);
+          writeFileSync(join(path, "inside.json"), "{}\n");
+        }
       },
     });
-    expect(planted.result).toMatchObject({ status: "complete", ran: 2 });
+    expect(planted.result).toMatchObject({ status: "complete", ran: 3 });
+    expect(planted.attempts).toHaveLength(3);
     expect(readFileSync(outside, "utf8")).toBe("keep\n");
     for (const a of planted.attempts) {
       const path = join(trialDirOf(planted.dir, a), GATE_RESULT_FILE);
@@ -187,6 +316,23 @@ describe("parseGateResultRecord accepts exactly the closed codes-only shape", ()
     expect(parse(valid())).toEqual(valid());
   });
 
+  it("accepts a verified result with ORACLE_PASS alone or followed by CLAIM_RECORDED", () => {
+    const v = { ...valid(), verdict: "verified", accepted: true };
+    for (const reasonCodes of [["ORACLE_PASS"], ["ORACLE_PASS", "CLAIM_RECORDED"]])
+      expect(parse({ ...v, reasonCodes }), reasonCodes.join(",")).toEqual({ ...v, reasonCodes });
+  });
+
+  it("a non-verified result may carry any closed codes and no oracle", () => {
+    const { oracle: _o, ...v } = valid();
+    const uncertain = {
+      ...v,
+      verdict: "uncertain",
+      accepted: false,
+      reasonCodes: ["STATE_MISSING"],
+    };
+    expect(parse(uncertain)).toEqual(uncertain);
+  });
+
   it("refuses every departure from the shape, and never throws", () => {
     const v = valid();
     const ref = (v.evidenceRefs as object[])[0] ?? { kind: "persisted-state", bytes: 1 };
@@ -199,6 +345,37 @@ describe("parseGateResultRecord accepts exactly the closed codes-only shape", ()
       "an unsafe task id": { ...v, taskId: "../x" },
       "an unsafe run id": { ...v, runId: "a b" },
       "an unknown verdict": { ...v, verdict: "passed" },
+      // Round-1 N3: `accepted: false` agrees with "not verified", so only the enum refuses it.
+      "an unknown verdict, not accepted": { ...v, verdict: "passed", accepted: false },
+      // Round-1 F2: beside `verified`, exactly ORACLE_PASS (then CLAIM_RECORDED), and an oracle.
+      "verified with an extra code": {
+        ...v,
+        verdict: "verified",
+        accepted: true,
+        reasonCodes: ["ORACLE_PASS", "STATE_MISSING"],
+      },
+      "verified with the claim code first": {
+        ...v,
+        verdict: "verified",
+        accepted: true,
+        reasonCodes: ["CLAIM_RECORDED", "ORACLE_PASS"],
+      },
+      "verified with ORACLE_PASS twice": {
+        ...v,
+        verdict: "verified",
+        accepted: true,
+        reasonCodes: ["ORACLE_PASS", "ORACLE_PASS"],
+      },
+      "verified without ORACLE_PASS": {
+        ...v,
+        verdict: "verified",
+        accepted: true,
+        reasonCodes: ["CLAIM_RECORDED"],
+      },
+      "verified with no oracle": (() => {
+        const { oracle: _o, ...rest } = v;
+        return { ...rest, verdict: "verified", accepted: true, reasonCodes: ["ORACLE_PASS"] };
+      })(),
       "accepted without verified": {
         ...v,
         verdict: v.verdict === "verified" ? "refuted" : v.verdict,
