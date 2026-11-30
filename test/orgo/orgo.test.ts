@@ -852,14 +852,74 @@ describe("independent review reproductions", () => {
     },
   );
 
+  /**
+   * A clock that stands still until the test moves it (#1034). Work before the stall takes no
+   * clock time, however slow the runner, and the deadline is reached only when the test
+   * advances the clock to it; every deadline signal the run asked for then fires.
+   */
+  const manualClock = () => {
+    let now = 0;
+    const timers: { at: number; controller: AbortController }[] = [];
+    const due = (at: number) => timers.filter((t) => t.at <= at && !t.controller.signal.aborted);
+    const reason = new DOMException("deadline on the injected clock", "TimeoutError");
+    return {
+      reason,
+      clock: {
+        now: () => now,
+        timeout: (ms: number) => {
+          const controller = new AbortController();
+          timers.push({ at: now + ms, controller });
+          return controller.signal;
+        },
+      },
+      due,
+      advanceTo(at: number) {
+        now = at;
+        for (const t of due(at)) t.controller.abort(reason);
+      },
+    };
+  };
+
+  it("a live run never reads an injected clock", async () => {
+    const fake = fakeOrgo({ scenario: "free" });
+    let reads = 0;
+    const raw = await main(["run", "--out", await newOut()], {
+      env: {},
+      loadKey: async () => key,
+      fetch: fake.request,
+      clock: {
+        now: () => {
+          reads++;
+          return 0;
+        },
+        timeout: () => {
+          reads++;
+          return new AbortController().signal;
+        },
+      },
+    });
+    expect(raw.preflight.ok).toBe(true);
+    expect(fake.calls.length).toBeGreaterThan(0);
+    expect(reads).toBe(0);
+  });
+
   it.each(["create balance", "E0 running poll", "E5 detail", "final balance"])(
     "aborts an in-flight %s at the experiment deadline and still cleans up",
     async (target) => {
+      const deadlineMs = 450;
+      const time = manualClock();
       const fake = fakeOrgo({ scenario: "free" });
       let stalled: AbortSignal | null | undefined;
+      let firesBeforeDeadline = -1;
+      let slowed = false;
       const request: typeof fetch = async (input, init) => {
         const reply = await fake.request(input, init);
         const call = fake.calls.at(-1) ?? "";
+        if (!slowed && call === "POST /api/computers") {
+          // A runner slower than the whole deadline: real time passes, the run's clock does not.
+          slowed = true;
+          await new Promise((resolve) => setTimeout(resolve, deadlineMs + 50));
+        }
         const created = fake.calls.includes("POST /api/computers");
         const poll = call.startsWith("GET /api/computers/");
         if (
@@ -875,6 +935,14 @@ describe("independent review reproductions", () => {
               fake.calls.some((call) => call.endsWith("/suspend"))))
         ) {
           stalled = init?.signal;
+          // Nothing but the deadline may abort the stalled request: no signal fires earlier.
+          firesBeforeDeadline = time.due(deadlineMs - 1).length;
+          // A run that ignores the injected clock fails here at once instead of hanging.
+          if (time.due(deadlineMs).length === 0)
+            return new Response("no deadline signal on the injected clock", { status: 599 });
+          // While the request is in flight, real time passes the deadline (a signal on the real
+          // clock would fire now, with the wrong reason); only then does the run's clock reach it.
+          setTimeout(() => time.advanceTo(deadlineMs), deadlineMs + 50);
           // Ignore AbortSignal to model a transport with a stalled request/body.
           if (target === "create balance") return new Response(new ReadableStream());
           return new Promise<Response>(() => {});
@@ -882,8 +950,13 @@ describe("independent review reproductions", () => {
         return reply;
       };
       const dir = await newOut();
-      const raw = await runFake(dir, { ...fake, request }, ["--deadline-ms", "450"]);
+      const raw = await main(["run", "--dry-run", "--out", dir, "--deadline-ms", `${deadlineMs}`], {
+        fake: () => ({ ...fake, request }),
+        clock: time.clock,
+      });
+      expect(firesBeforeDeadline).toBe(0);
       expect(stalled).toMatchObject({ aborted: true });
+      expect(stalled?.reason).toBe(time.reason);
       expect(raw.errors.join()).toMatch(/run bound/);
       expect(raw.experiments.E5?.n ?? 0).toBe(target === "final balance" ? 1 : 0);
       expect(raw.cleanup.finalCount).toBe(0);
