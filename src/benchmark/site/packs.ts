@@ -505,14 +505,21 @@ export function collectPacks(
     byPack.set(top, [...(byPack.get(top) ?? []), path]);
   }
   // An anchor or a manifest with no pack: nothing can come of it, but a pack that was meant
-  // to be there is missing, so it is a finding, never ignored (round 3, N4).
+  // to be there is missing, so it is a finding, never ignored (round 3, N4). When the commit
+  // holds that directory but its name does not start with `PACK_PREFIX`, the finding says so,
+  // rather than that the directory is missing (#960, N3).
+  const holdsDir = (name: string) => listed.some((p) => p.startsWith(`${PACKS_ROOT}/${name}/`));
   for (const [map, what] of [
     [anchors, "an attempt anchor"],
     [digests, "a digest manifest"],
   ] as const)
     for (const [name, path] of map)
       if (!byPack.has(name))
-        refusals.push(`${path}: ${what} for ${PACKS_ROOT}/${name}, which the commit does not hold`);
+        refusals.push(
+          holdsDir(name)
+            ? `${path}: ${what} for ${PACKS_ROOT}/${name}, a directory that is not a pack: a pack's directory name starts with ${PACK_PREFIX}`
+            : `${path}: ${what} for ${PACKS_ROOT}/${name}, which the commit does not hold`,
+        );
   if (byPack.size === 0) return { packs, rows, refusals };
 
   const tmp = mkdtempSync(join(tmpdir(), "myco-site-packs-"));

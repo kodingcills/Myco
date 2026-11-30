@@ -37,7 +37,7 @@ import {
   SiteRefusal,
   siteLink,
 } from "../../src/benchmark/site/build.ts";
-import { blobId, checkoutState } from "../../src/benchmark/site/checkout.ts";
+import { blobId, checkoutState, rawFindings } from "../../src/benchmark/site/checkout.ts";
 import {
   collectPacks,
   digestManifest,
@@ -1694,5 +1694,170 @@ describe("benchmark site CLI: the checkout is the commit (round 2, D2)", () => {
     const r = cli(dir);
     expect(r.status).toBe(1);
     expect(r.wrote).toBe(false);
+  });
+});
+
+// -------------------------------------------------------------------------------------------
+// #960: follow-ups from #787's round-3 PASS. Each check below is redundant today or ran in no
+// test, so each is called directly, where nothing else can refuse in its place.
+// -------------------------------------------------------------------------------------------
+
+/** The raw-bytes finding `rawFindings` gives for `path`. */
+const rawDiffers = (path: string) =>
+  `${path}: its bytes on disk are not the commit's (compared raw: no filter, line-end conversion, stat data or replace object): the build runs and reads only the commit's bytes`;
+
+/** A small committed repository: two files and two symlinks to them. */
+function tinyRepo(): string {
+  const dir = newDir("tiny");
+  gitIn(dir, "init", "-q");
+  writeFileSync(join(dir, "a.txt"), "a\n");
+  writeFileSync(join(dir, "b.txt"), "b\n");
+  symlinkSync("a.txt", join(dir, "link"));
+  symlinkSync("b.txt", join(dir, "same"));
+  gitIn(dir, "add", "a.txt", "b.txt", "link", "same");
+  gitIn(dir, "commit", "-q", "--no-verify", "-m", "tiny");
+  return dir;
+}
+
+/** `rawFindings` over HEAD's tree of `dir`, as `checkoutState` calls it. */
+const rawOf = (dir: string) =>
+  rawFindings(dir, gitIn(dir, "ls-tree", "-r", "-z", "--full-tree", "HEAD"), "sha1");
+
+describe("benchmark site: tracked symlinks and submodules (#960, N1)", () => {
+  it("control: a clean checkout with tracked symlinks has no raw finding", () => {
+    const dir = tinyRepo();
+    expect(gitIn(dir, "ls-tree", "HEAD", "link")).toMatch(/^120000 /);
+    expect(rawOf(dir)).toEqual([]);
+    expect(checkoutState(dir, "HEAD").findings).toEqual([]);
+  });
+
+  it("X27: a tracked symlink whose target changed (same length) is a raw finding, compared by its target", () => {
+    const dir = tinyRepo();
+    rmSync(join(dir, "link"));
+    symlinkSync("b.txt", join(dir, "link"));
+    // Only the changed link is named: the unchanged one, whose target file is just as
+    // readable, is not, so the link is compared by its target, not by the file it points at.
+    expect(rawOf(dir)).toEqual([rawDiffers("link")]);
+    expect(checkoutState(dir, "HEAD").findings).toContain(rawDiffers("link"));
+  });
+
+  it("a tracked symlink replaced by a regular file holding the link's target is a finding", () => {
+    const dir = tinyRepo();
+    rmSync(join(dir, "link"));
+    // The same bytes as the link's target, so only the kind of entry tells them apart.
+    writeFileSync(join(dir, "link"), "a.txt");
+    expect(rawOf(dir)).toEqual(["link: a symlink in the commit, but not on disk"]);
+  });
+
+  it.each<[string, (dir: string) => void]>([
+    ["absent from the disk", () => {}],
+    ["an empty directory on disk", (dir) => mkdirSync(join(dir, "sub"))],
+  ])("a tracked submodule, %s, is a finding naming it (checkout.ts:123)", (_kind, prepare) => {
+    const dir = tinyRepo();
+    const head = gitIn(dir, "rev-parse", "HEAD").trim();
+    gitIn(dir, "update-index", "--add", "--cacheinfo", `160000,${head},sub`);
+    gitIn(dir, "commit", "-q", "--no-verify", "-m", "a submodule");
+    expect(gitIn(dir, "ls-tree", "HEAD", "sub")).toMatch(/^160000 commit /);
+    prepare(dir);
+    const finding =
+      "sub: a submodule, whose files this check cannot compare with the commit byte for byte";
+    expect(rawOf(dir)).toEqual([finding]);
+    expect(checkoutState(dir, "HEAD").findings).toContain(finding);
+  });
+});
+
+describe("benchmark site: each redundant check is tested on its own (#960, N2)", () => {
+  it("X8: a tracked file missing from the disk is a raw finding (checkout.ts:146)", () => {
+    const dir = tinyRepo();
+    rmSync(join(dir, "a.txt"));
+    expect(rawOf(dir)).toEqual(["a.txt: in the commit, but missing from the disk"]);
+  });
+
+  it.each<[string, unknown]>([
+    ["no pack digest", undefined],
+    ["an empty pack digest", ""],
+    ["a digest one hex digit short", "c".repeat(63)],
+    ["a digest in upper-case hex", "C".repeat(64)],
+    ["a digest that is not text", 0],
+  ])("X13: the row rule refuses a row with %s (results.ts:232)", (_kind, digest) => {
+    const row: Record<string, unknown> = {
+      row: "R1",
+      metric: "False DONE accepted (accepted ungradable included) over every myco-gate trial",
+      value: "0/100 (0.0%)",
+      interval: "Wilson 95% [0.0%, 3.7%]",
+      taskSet: "fc-v1",
+      n: 100,
+      model: "claude-opus-5-5",
+      baseline: "none: a single-arm rate over the gate's own trials",
+      grader: "false-completion-grader/1, independent (code sha256 0123456789abcdef)",
+      mode: "live",
+      bar: "met",
+      pack: `${PACKS_ROOT}/m2-r1-live`,
+      packSha256: "c".repeat(64),
+    };
+    expect(rowRefusals(row, ADMIT_FC_V1), "control").toEqual([]);
+    if (digest === undefined) delete row.packSha256;
+    else row.packSha256 = digest;
+    expect(rowRefusals(row, ADMIT_FC_V1)).toEqual([
+      `${PACKS_ROOT}/m2-r1-live R1: is not backed by a pack digest`,
+    ]);
+  });
+
+  it("X25: a pack with no manifest never takes another pack's (packs.ts:528)", () => {
+    const grader = { version: "false-completion-grader/1", closureSha256: "0".repeat(64) };
+    const pinned = pack("m2-r1-a");
+    const unpinned = pack("m2-r1-b", undefined, undefined, undefined, { pin: false });
+    expect([...unpinned.keys()].some((p) => p.startsWith(`${DIGESTS}/`))).toBe(false);
+    const got = collectPacks(withPacks(new Map([...pinned, ...unpinned])), grader, noRuns);
+    // Only the pinned pack has a digest, and it is its own manifest's.
+    expect(got.packs.map((p) => [p.pack, p.sha256])).toEqual([
+      [`${PACKS_ROOT}/m2-r1-a`, sha256(pinned.get(`${DIGESTS}/m2-r1-a.sha256`) as Uint8Array)],
+    ]);
+    const b = got.refusals.filter((r) => r.startsWith(`${PACKS_ROOT}/m2-r1-b: digests`));
+    expect(b).toEqual([
+      `${PACKS_ROOT}/m2-r1-b: digests (${DIGESTS}/m2-r1-b.sha256): no committed digest manifest: a pack yields a number only when every one of its files is pinned by SHA-256`,
+    ]);
+    const bRows = got.rows.filter((r) => r.pack === `${PACKS_ROOT}/m2-r1-b`);
+    expect(bRows.length).toBeGreaterThan(0);
+    for (const r of bRows) expect(r.packSha256).toBe("");
+  });
+});
+
+describe("benchmark site: an anchor or manifest for a directory that is not a pack (#960, N3)", () => {
+  it.each<[string, string, string]>([
+    ["an attempt anchor", "attempt-anchors", ".jsonl"],
+    ["a digest manifest", "pack-digests", ".sha256"],
+  ])(
+    "%s for a held directory without the m2- prefix says so, not that the directory is missing",
+    (what, top, ext) => {
+      for (const name of ["r1-old", "M2-r1"]) {
+        const path = `${PACKS_ROOT}/${top}/${name}${ext}`;
+        const findings = refused(
+          new Map([
+            [path, enc("{}\n")],
+            [`${PACKS_ROOT}/${name}/arm.jsonl`, enc("{}\n")],
+          ]),
+        );
+        expect(findings, name).toContain(
+          `${path}: ${what} for ${PACKS_ROOT}/${name}, a directory that is not a pack: a pack's directory name starts with m2-`,
+        );
+        expect(findings, name).not.toContain("which the commit does not hold");
+      }
+    },
+  );
+
+  it("a directory whose name only begins like the anchor's is not taken for it", () => {
+    const path = `${PACKS_ROOT}/attempt-anchors/r1-old.jsonl`;
+    const findings = refused(
+      new Map([
+        [path, enc("{}\n")],
+        [`${PACKS_ROOT}/r1-older/arm.jsonl`, enc("{}\n")],
+        [`${PACKS_ROOT}/r1-old.txt`, enc("{}\n")],
+      ]),
+    );
+    expect(findings).toContain(
+      `${path}: an attempt anchor for ${PACKS_ROOT}/r1-old, which the commit does not hold`,
+    );
+    expect(findings).not.toContain("a directory that is not a pack");
   });
 });
