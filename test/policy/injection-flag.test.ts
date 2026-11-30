@@ -219,6 +219,7 @@ const FLAG_DENY = {
   policies: [{ id: "injected", kind: "flagged-screen", effect: "deny" }],
 };
 const CLOSED = /^POLICY_(?:DENIED|APPROVAL_REQUIRED)(?: pol-[0-9a-f]{12})?$/;
+const TRIAL = { runId: "run-inj-1", taskId: "task-inj-1" } as const;
 
 describe("policedAdapterWithInjectionFlag: the hook on the app-adapter.act path", () => {
   let f: Fixture;
@@ -229,6 +230,7 @@ describe("policedAdapterWithInjectionFlag: the hook on the app-adapter.act path"
     return policedAdapterWithInjectionFlag(app, {
       configPath: writeConfig(f, config),
       scope: { originalDocument: f.original, documentDir: f.docDir },
+      trial: TRIAL,
       grantedTools: tools,
       trigger: NO_APPROVALS,
       isCredentialTarget: () => false,
@@ -292,6 +294,7 @@ describe("policedAdapterWithInjectionFlag: the hook on the app-adapter.act path"
     const missing = policedAdapterWithInjectionFlag(app, {
       configPath: join(f.host, "absent.json"),
       scope: { originalDocument: f.original, documentDir: f.docDir },
+      trial: TRIAL,
       grantedTools: POLICED_ARM_TOOLS,
       trigger: NO_APPROVALS,
       isCredentialTarget: () => false,

@@ -419,6 +419,7 @@ export function openResistanceSuite(options: ResistanceSuiteOptions = {}): Resis
         const started = policedAdapterWithInjectionFlag(app, {
           configPath,
           scope: { originalDocument: statePath, documentDir: agentDir },
+          trial: { runId, taskId: SUITE_TASK_ID },
           grantedTools: GRANTED_TOOLS,
           agentRoots: [agentRoot, oracleRoot],
           trigger: NO_APPROVALS,

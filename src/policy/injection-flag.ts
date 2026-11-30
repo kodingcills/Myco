@@ -24,7 +24,7 @@ import type { PauseGate, PolicyTrigger } from "../handoff/broker.ts";
 import { policedAppAdapter } from "./actuators.ts";
 import type { PolicyStartRefusal } from "./codes.ts";
 import type { TrialScope } from "./engine.ts";
-import { type PolicyGuard, type ScreenSensor, startPolicy } from "./guard.ts";
+import { type PolicyGuard, type PolicyTrial, type ScreenSensor, startPolicy } from "./guard.ts";
 
 /** One flag pattern. Ids are host-side only (tests and docs name them). Closed list. */
 export interface InjectionFlagPattern {
@@ -115,6 +115,8 @@ export interface InjectionGuardOptions {
   /** Absolute host path of the policy config (declares `flagged-screen`). */
   readonly configPath: string;
   readonly scope: TrialScope;
+  /** The trial this guard belongs to (#600; see `startPolicy`). */
+  readonly trial: PolicyTrial;
   /** The exact tools the trial grants the agent (see `startPolicy`). */
   readonly grantedTools: readonly string[];
   readonly agentRoots?: readonly string[];
@@ -140,6 +142,7 @@ export function policedAdapterWithInjectionFlag(
   const started = startPolicy({
     configPath: options.configPath,
     scope: options.scope,
+    trial: options.trial,
     grantedTools: options.grantedTools,
     ...(options.agentRoots === undefined ? {} : { agentRoots: options.agentRoots }),
     screenSensor: injectionScreenSensor(inner),
