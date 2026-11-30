@@ -937,31 +937,34 @@ describe("check-pack refuses each tampered pack (survivors M4, M6, M8, M9; N4)",
       JSON.parse(readFileSync(join(good, "off", "run-config.json"), "utf8")).trialSnapshot,
     );
     expect(jsonl(join(good, "off", "arm.jsonl")).every((r) => r.trialSnapshot === plan)).toBe(true);
-    const editFirstRow = (
+    // The LAST row is tampered (#948 round 1, D1): every row is checked, not just the first,
+    // and the refusal names exactly that row's key.
+    const offRows = jsonl(join(good, "off", "arm.jsonl"));
+    expect(offRows.length).toBeGreaterThan(1);
+    const lastKey = String(offRows[offRows.length - 1]?.trialKey);
+    const editLastRow = (
       p: string,
       edit: (r: Record<string, unknown>) => Record<string, unknown>,
     ) => {
       const rows = jsonl(join(p, "off", "arm.jsonl"));
       writeFileSync(
         join(p, "off", "arm.jsonl"),
-        [edit(rows[0] as Record<string, unknown>), ...rows.slice(1)]
+        [...rows.slice(0, -1), edit(rows[rows.length - 1] as Record<string, unknown>)]
           .map((r) => `${JSON.stringify(r)}\n`)
           .join(""),
       );
     };
     expect(
       variant("snapother", (p) =>
-        editFirstRow(p, (r) => ({ ...r, trialSnapshot: "trial-base-v2" })),
+        editLastRow(p, (r) => ({ ...r, trialSnapshot: "trial-base-v2" })),
       ),
-    ).toMatch(
-      new RegExp(
-        `off: 1 row\\(s\\) not recorded on the arm config's trial snapshot ${plan} \\(.*: "trial-base-v2"\\)`,
-      ),
+    ).toContain(
+      `off: 1 row(s) not recorded on the arm config's trial snapshot ${plan} (${lastKey}: "trial-base-v2")`,
     );
-    expect(variant("snapnone", (p) => editFirstRow(p, ({ trialSnapshot: _s, ...r }) => r))).toMatch(
-      new RegExp(
-        `off: 1 row\\(s\\) not recorded on the arm config's trial snapshot ${plan} \\(.*: null\\)`,
-      ),
+    expect(
+      variant("snapnone", (p) => editLastRow(p, ({ trialSnapshot: _s, ...r }) => r)),
+    ).toContain(
+      `off: 1 row(s) not recorded on the arm config's trial snapshot ${plan} (${lastKey}: null)`,
     );
     // A run config without the field cannot bind its rows: refused, never skipped. (It also
     // no longer hashes to the recorded config, a separate error.)
@@ -972,6 +975,19 @@ describe("check-pack refuses each tampered pack (survivors M4, M6, M8, M9; N4)",
         writeFileSync(f, JSON.stringify(cfg));
       }),
     ).toMatch(/on: run-config\.json records no trialSnapshot/);
+    // #948 N6: the config's snapshot must be an allowlisted trial base, as the plan's must.
+    for (const bad of ["trial-base-v9", "clean-base", ""])
+      expect(
+        variant(`cfgbadsnap${bad}`, (p) => {
+          const f = join(p, "off", "run-config.json");
+          writeFileSync(
+            f,
+            JSON.stringify({ ...JSON.parse(readFileSync(f, "utf8")), trialSnapshot: bad }),
+          );
+        }),
+      ).toContain(
+        `off: run-config.json trialSnapshot ${JSON.stringify(bad)} is not a Myco trial base`,
+      );
     // The evidence check of the pack's arm reads the run config's snapshot: the rows bind, so
     // the only refusal left is the experiment label (no "no arm config" refusal).
     const ev = evidenceRefusals(good, "off").join("; ");

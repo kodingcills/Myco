@@ -3833,27 +3833,42 @@ describe("#785 F2: a LIVE resume refuses a ledger row recorded on another snapsh
       const path = join(out, PROGRESS_FILE);
       const text = readFileSync(path, "utf8");
       const plan = `"trialSnapshot":"${cfg.trialSnapshot}"`;
-      // Both recorded rows (the decided one and the billing stop's) name the plan's snapshot;
-      // only the first is edited, and the refusal counts exactly that one.
+      // Both recorded rows (the decided one and the billing stop's) name the plan's snapshot.
+      // Only the LAST is edited (#948 round 1, D1: every row is checked, not just the first),
+      // and the refusal counts and names exactly that one.
       expect(text.split(plan)).toHaveLength(3);
-      writeFileSync(
-        path,
-        recorded === "" ? text.replace(`,${plan}`, "") : text.replace(plan, recorded),
-      );
+      const lines = text.split("\n");
+      const keyOf = (line: string) =>
+        (/"trialKey":"([^"]+)"/.exec(line) as RegExpExecArray)[1] as string;
+      const firstIdx = lines.findIndex((l) => l.includes(plan));
+      const lastIdx = lines.findLastIndex((l) => l.includes(plan));
+      expect(lastIdx).toBeGreaterThan(firstIdx);
+      const firstKey = keyOf(lines[firstIdx] as string);
+      const lastKey = keyOf(lines[lastIdx] as string);
+      expect(lastKey).not.toBe(firstKey);
+      const line = lines[lastIdx] as string;
+      lines[lastIdx] =
+        recorded === "" ? line.replace(`,${plan}`, "") : line.replace(plan, recorded);
+      const edited = lines.join("\n");
+      expect(edited.split(plan)).toHaveLength(2);
+      writeFileSync(path, edited);
       // The untouched directory resumes (the control below): only the edited row refuses.
       const vm = fakeVm();
       const claude = ok();
-      await expect(launchR1Live(r1Opts(cfg, out), deps(vm, claude))).rejects.toThrow(
+      const err = await launchR1Live(r1Opts(cfg, out), deps(vm, claude)).then(
+        () => null,
+        (e: unknown) => (e as Error).message,
+      );
+      expect(err).toMatch(
         new RegExp(
-          `1 row\\(s\\) not recorded on the plan's trial snapshot ${cfg.trialSnapshot} .*${why.source}.*refusing to resume`,
+          `1 row\\(s\\) not recorded on the plan's trial snapshot ${cfg.trialSnapshot} \\(${lastKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: ${why.source.replace(/^: /, "")}.*refusing to resume`,
         ),
       );
+      expect(err).not.toContain(`${firstKey}:`);
       expect(vm.resetSnapshots).toEqual([]);
       expect(vm.events).toEqual([]);
       expect(claude.calls).toEqual([]);
-      expect(readFileSync(path, "utf8")).toBe(
-        recorded === "" ? text.replace(`,${plan}`, "") : text.replace(plan, recorded),
-      );
+      expect(readFileSync(path, "utf8")).toBe(edited);
     });
 
   it("control: the same stopped live run, untouched, resumes and finishes on the plan's snapshot", async () => {

@@ -309,6 +309,17 @@ export function checkCorrectionsAb(
       bindTaskSet: opts.stage === 1,
     });
     errors.push(...shared.errors.map((e) => `corrections-${name} ledger: ${e}`));
+    // #948 N3: rows that record a snapshot, under a run config that records none, cannot be
+    // bound to any base (they could mix bases unseen): refused, never checked unbound.
+    if (snap === undefined) {
+      const recorded = rows.filter(
+        (r) => r !== null && typeof r === "object" && Object.hasOwn(r, "trialSnapshot"),
+      );
+      if (recorded.length > 0)
+        errors.push(
+          `corrections-${name} ledger: ${recorded.length} row(s) record a trialSnapshot (${recorded[0]?.trialKey}), but the ${name} run config records no trial snapshot to bind them to`,
+        );
+    }
     if (opts.stage === 0 && rows.length > 0) {
       const binding = bindToTaskSet(rows, { exactMultiset: false });
       errors.push(...binding.errors.map((e) => `corrections-${name} task set: ${e}`));

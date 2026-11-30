@@ -79,7 +79,13 @@ import {
   sha256File,
   stageTasks,
 } from "./ab-prereg.ts";
-import { canonicalJson, configSha256, type PilotConfig, pilotConfig } from "./config.ts";
+import {
+  canonicalJson,
+  checkTrialSnapshot,
+  configSha256,
+  type PilotConfig,
+  pilotConfig,
+} from "./config.ts";
 import { trialLaunchPlan } from "./launch.ts";
 import { loadLedger, PROGRESS_FILE } from "./ledger.ts";
 import type { TransportPhases } from "./phase-timing.ts";
@@ -1557,6 +1563,16 @@ export function analysisCommand(packDir: string, stage: AbStage, stage0Pack?: st
   return `npx tsx ${ANALYSIS_SCRIPT} ${analysisArgs(packDir, stage, stage0Pack).join(" ")}`;
 }
 
+/** True when `name` is a trial base the plan may name (`checkTrialSnapshot`, #785 nit 3). */
+function isTrialBase(name: string): boolean {
+  try {
+    checkTrialSnapshot(name);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * This runner's own pack check (the interface #547 also enforces): the manifest, the markers,
  * the pre-registration hash against the repository's files (a real run also requires them
@@ -1623,6 +1639,11 @@ export function checkAbPack(
     if (armCfg !== null) {
       if (typeof armCfg.trialSnapshot !== "string")
         errors.push(`${arm}: run-config.json records no trialSnapshot`);
+      else if (!isTrialBase(armCfg.trialSnapshot))
+        // #948 N6: the config names an allowlisted trial base, as the plan must.
+        errors.push(
+          `${arm}: run-config.json trialSnapshot ${JSON.stringify(armCfg.trialSnapshot)} is not a Myco trial base`,
+        );
       else {
         const offPlan = trialSnapshotRowsError(rows, armCfg.trialSnapshot);
         if (offPlan !== null) errors.push(`${arm}: ${offPlan}`);

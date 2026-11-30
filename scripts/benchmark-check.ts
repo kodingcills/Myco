@@ -71,7 +71,7 @@ for (let i = 0; i < args.length; i++) {
 }
 if (armPath === undefined || gradesPath === undefined || Object.keys(expectTrials).length === 0) {
   process.stderr.write(
-    "usage: benchmark-check.ts --arm <jsonl> --grades <jsonl> --expect <arm>=<n> ...\n",
+    "usage: benchmark-check.ts --arm <jsonl> --grades <jsonl> --expect <arm>=<n> ... [--run-config <run-config.json>]\n",
   );
   process.exit(2);
 }

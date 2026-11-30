@@ -403,10 +403,16 @@ describe("#785 F4: exported rows are checked against the arm config's snapshot",
       "myco-gate": arm.filter((r) => (r.gate as { unregistrable?: boolean }).unregistrable).length,
     },
   });
+  /**
+   * Tamper the LAST row (#948 round 1, D1): "every row" must hold beyond row 0, so a check
+   * that reads only the first row fails these tests.
+   */
   const edit = (
     arm: readonly Record<string, unknown>[],
     f: (r: Record<string, unknown>) => Record<string, unknown>,
-  ) => [f(arm[0] as Record<string, unknown>), ...arm.slice(1)];
+  ) => [...arm.slice(0, -1), f(arm[arm.length - 1] as Record<string, unknown>)];
+  const lastKey = (arm: readonly Record<string, unknown>[]) =>
+    String(arm[arm.length - 1]?.trialKey);
 
   it("rows on the arm config's snapshot pass, as plumbing and as evidence", () => {
     const { arm, grades } = offArm(PLAN);
@@ -421,11 +427,17 @@ describe("#785 F4: exported rows are checked against the arm config's snapshot",
     const other = edit(arm, (r) => ({ ...r, trialSnapshot: "trial-base-v2" }));
     const errs = checkBenchmark(other, grades, { ...opts(arm), trialSnapshot: PLAN }).errors;
     expect(errs).toEqual([
-      `1 row(s) not recorded on the arm config's trial snapshot ${PLAN} (${String(arm[0]?.trialKey)}: "trial-base-v2")`,
+      `1 row(s) not recorded on the arm config's trial snapshot ${PLAN} (${lastKey(arm)}: "trial-base-v2")`,
+    ]);
+    // Under evidence too: the off row is refused, and is the only snapshot refusal.
+    expect(
+      checkBenchmark(other, grades, { ...opts(arm), trialSnapshot: PLAN, evidence: true }).errors,
+    ).toEqual([
+      `1 row(s) not recorded on the arm config's trial snapshot ${PLAN} (${lastKey(arm)}: "trial-base-v2")`,
     ]);
     const none = edit(arm, ({ trialSnapshot: _s, ...r }) => r);
     expect(checkBenchmark(none, grades, { ...opts(arm), trialSnapshot: PLAN }).errors).toEqual([
-      `1 row(s) not recorded on the arm config's trial snapshot ${PLAN} (${String(arm[0]?.trialKey)}: null)`,
+      `1 row(s) not recorded on the arm config's trial snapshot ${PLAN} (${lastKey(arm)}: null)`,
     ]);
     // Without an arm config the plumbing check reads neither (unchanged behaviour).
     expect(checkBenchmark(other, grades, opts(arm)).errors).toEqual([]);
@@ -441,6 +453,20 @@ describe("#785 F4: exported rows are checked against the arm config's snapshot",
     ).toBe(
       `3 row(s) not recorded on the arm config's trial snapshot ${PLAN} (undefined: null, undefined: null, k: 4)`,
     );
+    // #948 N1: exact string, never a coercion. A snapshot that stringifies to the plan's name
+    // (an array holding it, a boxed string) is off.
+    expect(
+      trialSnapshotRowsError(
+        [
+          { trialKey: "a", trialSnapshot: PLAN },
+          { trialKey: "b", trialSnapshot: [PLAN] },
+          { trialKey: "c", trialSnapshot: { toString: () => PLAN } },
+        ],
+        PLAN,
+      ),
+    ).toBe(
+      `2 row(s) not recorded on the arm config's trial snapshot ${PLAN} (b: ${JSON.stringify([PLAN])}, c: {})`,
+    );
   });
 
   it("evidence refuses rows that record a snapshot when no arm config's snapshot is given", () => {
@@ -454,6 +480,15 @@ describe("#785 F4: exported rows are checked against the arm config's snapshot",
     expect(
       checkBenchmark(bare.arm, bare.grades, { ...opts(bare.arm), evidence: true }).errors,
     ).toEqual([]);
+    // #948 D1: one row past the first that records a snapshot is enough to refuse.
+    const mid = Math.floor(bare.arm.length / 2);
+    expect(mid).toBeGreaterThan(0);
+    const oneRecorded = bare.arm.map((r, i) => (i === mid ? { ...r, trialSnapshot: PLAN } : r));
+    expect(
+      checkBenchmark(oneRecorded, bare.grades, { ...opts(bare.arm), evidence: true }).errors,
+    ).toEqual([
+      `1 row(s) record a trialSnapshot (${String(bare.arm[mid]?.trialKey)}), but no arm config's snapshot was given to check them against (--run-config): never evidence unchecked`,
+    ]);
   });
 
   it("benchmark-check --run-config binds the rows; --evidence without it refuses snapshot rows", () => {
@@ -504,7 +539,9 @@ describe("#785 F4: exported rows are checked against the arm config's snapshot",
     );
     const refused = cli(bad, ["--run-config", cfgFile]);
     expect(refused.status).toBe(1);
-    expect(refused.stdout).toContain(`not recorded on the arm config's trial snapshot ${PLAN}`);
+    expect(errorsOf(refused)).toContain(
+      `1 row(s) not recorded on the arm config's trial snapshot ${PLAN} (${lastKey(arm)}: "trial-base-v2")`,
+    );
     // A run config that names no trial base is a usage error, never a silent skip.
     for (const [content, why] of [
       ["{not json", /not a readable JSON file/],
@@ -543,25 +580,75 @@ describe("#785 F4: exported rows are checked against the arm config's snapshot",
       r.errors.filter((e) => /trial snapshot/.test(e));
     const good = withSnap(arms.off.arm, PLAN);
     expect(snapErrors(checkCorrectionsAb(input(good, PLAN), { stage: 0 }))).toEqual([]);
-    const other = [{ ...good[0], trialSnapshot: "trial-base-v2" }, ...good.slice(1)];
+    // The LAST row is tampered (#948 round 1, D1): every row is checked, not just the first.
+    const last = good[good.length - 1] as BenchmarkArmRow;
+    const other = [...good.slice(0, -1), { ...last, trialSnapshot: "trial-base-v2" }];
     expect(snapErrors(checkCorrectionsAb(input(other, PLAN), { stage: 0 }))).toEqual([
-      `corrections-OFF ledger: 1 row(s) not recorded on the arm config's trial snapshot ${PLAN} (${good[0]?.trialKey}: "trial-base-v2")`,
+      `corrections-OFF ledger: 1 row(s) not recorded on the arm config's trial snapshot ${PLAN} (${last.trialKey}: "trial-base-v2")`,
     ]);
     // A run config whose snapshot is not a string binds nothing: every row is refused.
     expect(snapErrors(checkCorrectionsAb(input(good, 4), { stage: 0 }))).toHaveLength(2);
     // Not even one that would stringify to the plan's name (an array holding it).
     expect(snapErrors(checkCorrectionsAb(input(good, [PLAN]), { stage: 0 }))).toHaveLength(2);
-    // Run configs that record no snapshot (other producers) are not bound (unchanged).
-    expect(
+    // #948 N3: run configs that record no snapshot cannot bind rows that record one, so such
+    // rows (here mixing bases) are refused per arm, never checked unbound.
+    const unbound = (onRows: readonly unknown[], offRows: readonly unknown[]) =>
       snapErrors(
         checkCorrectionsAb(
           {
-            ...input(other, PLAN),
+            ...input(offRows, PLAN),
+            on: { arm: onRows, grades: arms.on.grades },
             runConfigs: { on: abConfig("on"), off: abConfig("off") },
           },
           { stage: 0 },
         ),
+      );
+    const onSnap = withSnap(arms.on.arm, PLAN);
+    expect(unbound(onSnap, other)).toEqual([
+      `corrections-ON ledger: ${onSnap.length} row(s) record a trialSnapshot (${onSnap[0]?.trialKey}), but the ON run config records no trial snapshot to bind them to`,
+      `corrections-OFF ledger: ${other.length} row(s) record a trialSnapshot (${other[0]?.trialKey}), but the OFF run config records no trial snapshot to bind them to`,
+    ]);
+    // One row past the first is enough.
+    const mid = Math.floor(arms.off.arm.length / 2);
+    const oneOff = arms.off.arm.map((r, i) => (i === mid ? { ...r, trialSnapshot: PLAN } : r));
+    expect(unbound(arms.on.arm, oneOff)).toEqual([
+      `corrections-OFF ledger: 1 row(s) record a trialSnapshot (${arms.off.arm[mid]?.trialKey}), but the OFF run config records no trial snapshot to bind them to`,
+    ]);
+    // Rows and configs that both record none (other producers) are unchanged: no refusal.
+    expect(unbound(arms.on.arm, arms.off.arm)).toEqual([]);
+  });
+
+  it("#948 N2: each arm's rows bind to ITS OWN run config's snapshot, not the other arm's", () => {
+    const arms = stage0Arms();
+    const withSnap = (rows: readonly BenchmarkArmRow[], snap: string) =>
+      rows.map((r) => ({ ...r, trialSnapshot: snap }));
+    const OTHER = "trial-base-v2";
+    expect(OTHER).not.toBe(PLAN);
+    const run = (offRows: readonly unknown[]) =>
+      checkCorrectionsAb(
+        {
+          on: { arm: withSnap(arms.on.arm, PLAN), grades: arms.on.grades },
+          off: { arm: offRows, grades: arms.off.grades },
+          runConfigs: {
+            on: { ...abConfig("on"), trialSnapshot: PLAN },
+            off: { ...abConfig("off"), trialSnapshot: OTHER },
+          },
+        },
+        { stage: 0 },
+      ).errors;
+    // OFF rows on the OFF config's snapshot: no snapshot refusal (the arms' configs still
+    // differ, which the parity check refuses on its own).
+    const offOnOther = run(withSnap(arms.off.arm, OTHER));
+    expect(offOnOther.filter((e) => /trial snapshot/.test(e))).toEqual([]);
+    expect(offOnOther).toContain("the arms ran differently apart from corrections: trialSnapshot");
+    // OFF rows on the ON config's snapshot: every OFF row is refused against OFF's own.
+    const offOnPlan = run(withSnap(arms.off.arm, PLAN));
+    expect(offOnPlan.filter((e) => /trial snapshot/.test(e))).toEqual([
+      expect.stringMatching(
+        new RegExp(
+          `^corrections-OFF ledger: ${arms.off.arm.length} row\\(s\\) not recorded on the arm config's trial snapshot ${OTHER} `,
+        ),
       ),
-    ).toEqual([]);
+    ]);
   });
 });
