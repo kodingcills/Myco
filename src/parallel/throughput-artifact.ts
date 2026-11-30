@@ -15,7 +15,7 @@
  */
 
 import { arch, availableParallelism, platform, totalmem } from "node:os";
-import type { ResourceCaps } from "./caps.ts";
+import { type HostResources, type ResourceCaps, resolveCaps } from "./caps.ts";
 import {
   pointFromRows,
   type ThroughputLevel,
@@ -128,8 +128,10 @@ export type ArtifactProblem = (typeof ARTIFACT_PROBLEM_CODES)[number];
  *  - `NOT_LABELLED_SIMULATED`: any of the MOCK/SIMULATED labels is missing or changed.
  *  - `LEVELS`: the levels are not exactly `expectedKs` in order, or a level's rows are not
  *    `trialsPerN` trials.
- *  - `CAP_BREACH`: a level ran outside its caps (its K above the pool's `maxConcurrent`, a peak
- *    above K, or K desktops' memory above the pool's memory budget).
+ *  - `CAP_BREACH`: a level's recorded caps do not pass `resolveCaps` on the recorded host (the
+ *    hard desktop ceiling, the memory budget within host memory, no memory or CPU
+ *    oversubscription), or it ran outside them (its K above `maxConcurrent`, or a peak above
+ *    K). With K at or below `maxConcurrent`, K desktops' memory is then within the budget.
  *  - `SUMMARY_MISMATCH`: `points` differs from the recomputation from the raw levels.
  *  - `WRONG_VERDICT`, `CONTAMINATED`: a trial's gate verdict was not its expected one (or it
  *    carried a blocking disqualifier), or a trial was contaminated. A measurement with either
@@ -166,14 +168,16 @@ export function checkThroughputArtifact(
   ) {
     problems.push("LEVELS");
   }
+  const host = recordedHost(a.host);
   if (
+    host === null ||
     levels.some(
       (l) =>
         l.caps === null ||
         typeof l.caps !== "object" ||
+        !capsHold(l.caps, host) ||
         l.n > l.caps.maxConcurrent ||
-        l.peakConcurrent > l.n ||
-        l.n * l.caps.memoryMbPerTrial > l.caps.memoryBudgetMb,
+        l.peakConcurrent > l.n,
     )
   ) {
     problems.push("CAP_BREACH");
@@ -191,7 +195,38 @@ export function checkThroughputArtifact(
   if (recomputed === null || recomputed.some((p) => p.mismatches.length > 0)) {
     problems.push("WRONG_VERDICT");
   }
-  if (rows.some((r) => !Array.isArray(r.disqualifiers) || r.disqualifiers.includes("contaminated")))
+  if (
+    rows.some(
+      (r) =>
+        r === null ||
+        typeof r !== "object" ||
+        !Array.isArray(r.disqualifiers) ||
+        r.disqualifiers.includes("contaminated"),
+    )
+  )
     problems.push("CONTAMINATED");
   return problems;
+}
+
+/** The artifact's recorded host memory and CPUs, or null when they are not positive integers. */
+function recordedHost(value: unknown): HostResources | null {
+  if (value === null || typeof value !== "object") return null;
+  const { memoryMb, cpus } = value as { memoryMb?: unknown; cpus?: unknown };
+  const ok = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
+  return ok(memoryMb) && ok(cpus) ? { memoryMb, cpus } : null;
+}
+
+/**
+ * The level's recorded caps pass the same `resolveCaps` the pool runs before any desktop
+ * starts, on the recorded host, unchanged: every cap a positive integer, `maxConcurrent` at or
+ * below `HARD_MAX_CONCURRENT`, the memory budget within host memory, and neither the memory nor
+ * the CPU budget oversubscribed.
+ */
+function capsHold(caps: ResourceCaps, host: HostResources): boolean {
+  const resolved = resolveCaps(caps, host);
+  if (!resolved.ok) return false;
+  const keys = Object.keys(resolved.caps) as (keyof ResourceCaps)[];
+  return (
+    Object.keys(caps).length === keys.length && keys.every((k) => resolved.caps[k] === caps[k])
+  );
 }

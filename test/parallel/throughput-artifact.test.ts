@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { scriptedFileAgent } from "../../src/parallel/agents.ts";
 import { STRICT_REQUIREMENTS } from "../../src/parallel/backend.ts";
+import { HARD_MAX_CONCURRENT } from "../../src/parallel/caps.ts";
 import { main } from "../../src/parallel/cli.ts";
 import { runThroughput, type ThroughputLevel } from "../../src/parallel/throughput.ts";
 import {
@@ -151,6 +152,45 @@ describe("committed fleet throughput artifact", () => {
       "CAP_BREACH",
     ],
     [
+      "K desktops above the hard desktop ceiling, budgets raised to match",
+      (a) => {
+        const l = a.levels[2]!;
+        l.n = l.peakConcurrent = 4;
+        l.caps.maxConcurrent = HARD_MAX_CONCURRENT + 1;
+        l.caps.memoryMbPerTrial = 1;
+        l.caps.cpuBudget = a.host.cpus = HARD_MAX_CONCURRENT + 1;
+      },
+      "CAP_BREACH",
+    ],
+    [
+      "a memory budget above the recorded host memory",
+      (a) => {
+        a.levels[0]!.caps.memoryBudgetMb = a.host.memoryMb + 1;
+      },
+      "CAP_BREACH",
+    ],
+    [
+      "the CPU budget oversubscribed",
+      (a) => {
+        a.levels[2]!.caps.cpusPerTrial = 2;
+      },
+      "CAP_BREACH",
+    ],
+    [
+      "a cap that is not a positive integer",
+      (a) => {
+        a.levels[1]!.caps.trialTimeoutMs = 0;
+      },
+      "CAP_BREACH",
+    ],
+    [
+      "no recorded host",
+      (a) => {
+        (a as { host: unknown }).host = null;
+      },
+      "CAP_BREACH",
+    ],
+    [
       "a wrong gate verdict",
       (a) => {
         a.levels[0]!.rows[1]!.gate = "verified";
@@ -175,6 +215,18 @@ describe("committed fleet throughput artifact", () => {
     expect(checkThroughputArtifact(null)).toEqual(["SCHEMA"]);
     expect(checkThroughputArtifact({ ...committed(), schema: "x" })).toEqual(["SCHEMA"]);
     expect(checkThroughputArtifact({ ...committed(), levels: [null] })).toEqual(["SCHEMA"]);
+  });
+
+  it("never throws on a malformed row: a null row is refused, not a crash", () => {
+    const a = tamper((x) => {
+      (x.levels[0]!.rows as unknown[])[0] = null;
+    });
+    let problems: string[] = [];
+    expect(() => {
+      problems = checkThroughputArtifact(a);
+    }).not.toThrow();
+    expect(problems).toContain("CONTAMINATED");
+    expect(problems).toContain("SUMMARY_MISMATCH");
   });
 });
 

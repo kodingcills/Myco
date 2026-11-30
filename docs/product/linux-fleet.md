@@ -125,9 +125,11 @@ While the pool runs:
 kernel limit (a cgroup, or a microVM's guest RAM size) is the backend's job. `linux-plain`
 has none.
 
-The committed artifact (§8) records the caps each level ran under, and its check refuses a
-level that ran outside them: K above `maxConcurrent`, a peak above K, or K desktops' memory
-above the budget (`CAP_BREACH`).
+The committed artifact (§8) records the caps each level ran under and the host's memory and
+CPUs. Its check re-runs `resolveCaps` on those recorded caps and host, so a level whose caps
+the pool would have refused fails (above the hard ceiling of 64 desktops, a memory budget
+above host memory, memory or CPUs oversubscribed). It also refuses a level that ran outside
+its caps: K above `maxConcurrent` or a peak above K (`CAP_BREACH`).
 
 ## 7. Attempt-ledger semantics
 
