@@ -74,6 +74,7 @@ import {
   EPISODE_MIRROR_PINNED_AT,
   EPISODE_REAL_PLANNERS,
   EPISODE_SCHEMA,
+  EPISODE_SCHEMAS_NOT_MIRRORED,
   type Episode,
   episodeIdOf,
   episodeMirrorSchema,
@@ -254,6 +255,12 @@ export function episodeProblem(
   ep: unknown,
   blobs?: ReadonlyMap<string, Uint8Array>,
 ): { path: string; detail: string } | null {
+  // A newer episode version (#600's `myco.episode/2`) is refused by its version, not by the
+  // field this v1 mirror does not know.
+  const version =
+    typeof ep === "object" && ep !== null ? (ep as { schema?: unknown }).schema : undefined;
+  if (typeof version === "string" && EPISODE_SCHEMAS_NOT_MIRRORED.includes(version))
+    return { path: "$.schema", detail: "EPISODE_VERSION_UNSUPPORTED" };
   const issues = validateSchema(ep, episodeMirrorSchema);
   if (issues.length > 0) return { path: issues[0]!.path, detail: issues[0]!.keyword };
   const e = ep as Episode;

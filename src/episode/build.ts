@@ -4,9 +4,9 @@
  * picked by name (clean by construction), free text is redacted, then `validateEpisode`
  * refuses anything that is still not clean.
  */
-import { EPISODE_COST_BASIS, EPISODE_SCHEMA } from "../../schemas/episode.ts";
+import { EPISODE_COST_BASIS, EPISODE_SCHEMA, EPISODE_SCHEMA_V2 } from "../../schemas/episode.ts";
 import { currentHost, type HostFacts, redactText } from "./clean.ts";
-import type { Episode, EpisodeBlobs, EpisodeHarness } from "./types.ts";
+import type { Episode, EpisodeBlobs, EpisodeHarness, EpisodePolicyRecord } from "./types.ts";
 import { type EpisodeIssue, episodeIdOf, validateEpisode } from "./validate.ts";
 
 export type EpisodeDraft = Omit<Episode, "schema" | "episodeId" | "provenance" | "harness"> & {
@@ -28,6 +28,26 @@ export const NOT_RECORDED = {
   observations: { capture: "not-recorded", withheld: 0, items: [] },
 } as const;
 
+function pickPolicy(p: EpisodePolicyRecord): EpisodePolicyRecord {
+  return {
+    schema: p.schema,
+    configSha256: p.configSha256,
+    truncated: p.truncated,
+    decisions: {
+      allow: p.decisions.allow,
+      deny: p.decisions.deny,
+      requireApproval: p.decisions.requireApproval,
+    },
+    entries: p.entries.map((e) => ({
+      actionSeq: e.actionSeq,
+      actuator: e.actuator,
+      policyId: e.policyId,
+      decision: e.decision,
+      code: e.code,
+    })),
+  };
+}
+
 export function buildEpisode(
   draft: EpisodeDraft,
   blobs: EpisodeBlobs = new Map(),
@@ -35,7 +55,8 @@ export function buildEpisode(
 ): BuildResult {
   const { harness } = draft;
   const body: Omit<Episode, "episodeId"> = {
-    schema: EPISODE_SCHEMA,
+    // v2 exactly when a policy guard ran (#600): an episode with no guard is v1, bytes and id as before.
+    schema: harness.policy === undefined ? EPISODE_SCHEMA : EPISODE_SCHEMA_V2,
     outcome: draft.outcome,
     simulated: draft.simulated,
     task: {
@@ -93,6 +114,9 @@ export function buildEpisode(
       },
       fault:
         harness.fault === null ? null : { class: harness.fault.class, code: harness.fault.code },
+      // Track O (#600): picked field by field from the host guard's record, never spread, so
+      // nothing but the closed log reaches the episode. Absent when no guard ran.
+      ...(harness.policy === undefined ? {} : { policy: pickPolicy(harness.policy) }),
     },
     provenance: {
       source: draft.provenance.source,
