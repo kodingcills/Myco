@@ -268,7 +268,9 @@ describe("myco.episode/1 schema", () => {
 
   it("refuses an unknown schema version and an unbounded action list", () => {
     const { episode } = full();
-    expect(validateEpisode({ ...episode, schema: "myco.episode/2" }, { host: HOST })[0]?.code).toBe(
+    // `myco.episode/2` exists since #600 (it adds track O's policy log), so the unknown version
+    // probed here is the next one.
+    expect(validateEpisode({ ...episode, schema: "myco.episode/3" }, { host: HOST })[0]?.code).toBe(
       "SCHEMA",
     );
     const many = Array.from({ length: 1001 }, (_, i) => ({ seq: i, atMs: null, kind: "observe" }));

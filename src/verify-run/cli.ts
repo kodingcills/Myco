@@ -19,7 +19,7 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import type { Writable } from "node:stream";
 import { isSafeId } from "../gate/api.ts";
 import { buildRegistry, type TaskEntry, type TaskRegistry } from "../gate/gate.ts";
-import { builtinTasks, loadTasksFile } from "../gate/tasks.ts";
+import { builtinTasks, loadTasksFile, TasksFileNotRegular } from "../gate/tasks.ts";
 import { findLeaks, type RedactionContext } from "../proof/backstop.ts";
 import { guardWithHost } from "../proof/identity.ts";
 import { readRegular } from "../watch/frames.ts";
@@ -104,7 +104,9 @@ function parseArgs(argv: readonly string[]): Parsed | string {
   try {
     if (tasksFile !== undefined) entries.push(...loadTasksFile(tasksFile));
     tasks = buildRegistry(entries);
-  } catch {
+  } catch (error) {
+    // #815 F2: a FIFO, device or symbolic link is refused at once, never read or waited on.
+    if (error instanceof TasksFileNotRegular) return "--tasks is not a regular file";
     return "the --tasks file or the task registry was refused";
   }
   // The gate refuses to be built for a task it does not have (`createGate`), as `myco-gate` does.
@@ -212,11 +214,14 @@ export interface VerifyProcess {
 
 /**
  * The entry script's whole run (`scripts/myco-verify.ts`): sets `proc.exitCode` and never
- * rejects. A rejected `main`, or an `error` event on stdout (a full disk, `/dev/full`, a reader
- * that closed its end: EPIPE) or on stderr, makes the run uncertain, exit 2, never 0, 1 or 3,
+ * rejects. A rejected `main`, or an `error` event on stdout (a write refused outright: a disk
+ * already full, `/dev/full`, a reader that closed its end: EPIPE) or on stderr, makes the run
+ * uncertain, exit 2, never 0, 1 or 3,
  * and never Node's crash dump, which names host paths. A stdout error prints `FAILED_TEXT` once
  * on stderr; a stderr error prints nothing. An error that arrives after the verdict was written
- * still sets exit 2: the verdict was not delivered.
+ * still sets exit 2: the verdict was not delivered. A write the system only cuts short (`ulimit
+ * -f`, a disk that fills part-way) raises no error, so it is not seen here; the exit code is
+ * still the true verdict and a cut-off `--json` object does not parse (docs/gate/verify-run.md).
  */
 export async function verifyProcess(
   argv: readonly string[],
