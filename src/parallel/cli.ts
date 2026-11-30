@@ -21,7 +21,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { type AgentBehaviour, calcActuatorAgent, scriptedFileAgent } from "./agents.ts";
-import { type IsolationRequirements, STRICT_REQUIREMENTS } from "./backend.ts";
+import { type DesktopBackend, type IsolationRequirements, STRICT_REQUIREMENTS } from "./backend.ts";
 import { DEFAULT_CAPS } from "./caps.ts";
 import { linuxBackend } from "./linux-backend.ts";
 import { PoolRefused } from "./pool.ts";
@@ -202,6 +202,8 @@ export async function main(
   out: (text: string) => void = (text) => {
     process.stdout.write(`${text}\n`);
   },
+  /** The desktop backend; tests pass the fake one so the artifact write path runs at $0. */
+  makeBackend: () => DesktopBackend = linuxBackend,
 ): Promise<number> {
   let args: CliArgs | "help";
   try {
@@ -228,7 +230,7 @@ export async function main(
     out("artifact file exists; refusing to overwrite it");
     return 1;
   }
-  const backend = linuxBackend();
+  const backend = makeBackend();
   if (args.probe) {
     const probe = await backend.probe();
     out(JSON.stringify(probe, null, 2));
@@ -264,7 +266,14 @@ export async function main(
         out(`artifact not written: ${problems.join(" ")}`);
         return 1;
       }
-      writeFileSync(args.artifact, `${JSON.stringify(artifact, null, 2)}\n`, { flag: "wx" });
+      try {
+        // `wx`: a file that appeared while the desktops ran is still never overwritten.
+        writeFileSync(args.artifact, `${JSON.stringify(artifact, null, 2)}\n`, { flag: "wx" });
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        out("artifact file exists; refusing to overwrite it");
+        return 1;
+      }
       out("artifact written (MOCK/SIMULATED)");
     }
     return report.allCorrect ? 0 : 1;

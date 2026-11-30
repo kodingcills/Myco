@@ -160,6 +160,17 @@ export function trialRows(
   });
 }
 
+/**
+ * The verdict a row's scripted behaviour must get, derived from `EXPECTED_VERDICT` alone, or
+ * null for a behaviour that is not one of the scripted ones (fail closed).
+ */
+export function expectedFor(row: { readonly behaviour: unknown }): "verified" | "refuted" | null {
+  const b = row.behaviour;
+  return typeof b === "string" && Object.hasOwn(EXPECTED_VERDICT, b)
+    ? EXPECTED_VERDICT[b as AgentBehaviour]
+    : null;
+}
+
 /** A level's point, from its raw rows, its measured wall time and peak, and the first rate. */
 export function pointFromRows(
   n: number,
@@ -172,11 +183,13 @@ export function pointFromRows(
   let correct = 0;
   for (const t of rows) {
     const got = t.gate ?? "none";
+    // Re-derived from the behaviour, never read from the row's own `expected` field (#952 B3).
+    const expected = expectedFor(t) ?? "unknown behaviour";
     const blocking = t.disqualifiers.filter((d) => d !== "shared-host-dirs");
-    if (got === t.expected && blocking.length === 0) correct++;
+    if (got === expected && blocking.length === 0) correct++;
     else
       mismatches.push(
-        `${t.runId} (${t.behaviour}): expected ${t.expected}, got ${got}${t.disqualifiers.length ? ` [${t.disqualifiers.join(",")}]` : ""}`,
+        `${t.runId} (${t.behaviour}): expected ${expected}, got ${got}${t.disqualifiers.length ? ` [${t.disqualifiers.join(",")}]` : ""}`,
       );
   }
   const counted = rows.filter((t) => t.countedVerified).length;

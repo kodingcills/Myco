@@ -4,7 +4,7 @@
  * MOCK/SIMULATED and never evidence. Runs on the portable fake backend (no model, no network).
  */
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -12,7 +12,12 @@ import { scriptedFileAgent } from "../../src/parallel/agents.ts";
 import { STRICT_REQUIREMENTS } from "../../src/parallel/backend.ts";
 import { HARD_MAX_CONCURRENT } from "../../src/parallel/caps.ts";
 import { main } from "../../src/parallel/cli.ts";
-import { runThroughput, type ThroughputLevel } from "../../src/parallel/throughput.ts";
+import {
+  pointFromRows,
+  runThroughput,
+  type ThroughputLevel,
+  type ThroughputTrialRow,
+} from "../../src/parallel/throughput.ts";
 import {
   ARTIFACT_LABEL,
   buildArtifact,
@@ -207,6 +212,140 @@ describe("committed fleet throughput artifact", () => {
       (a) => void a.levels[1]!.rows[0]!.disqualifiers.push("contaminated"),
       "CONTAMINATED",
     ],
+    // #952 round 2, B2: a cap check that cannot read the peak refuses (summary kept in step).
+    ...(
+      [
+        ["null", null],
+        ["deleted", undefined],
+        ["negative", -5],
+        ["zero", 0],
+        ["fractional", 3.5],
+        ["a string", "4"],
+      ] as const
+    ).map(([what, peak]): [string, (a: Mutable<ThroughputArtifact>) => void, string] => [
+      `a peak that is ${what}`,
+      (a) => {
+        const l = a.levels[2] as { peakConcurrent?: unknown };
+        const p = a.points[2] as { peakConcurrent?: unknown };
+        if (peak === undefined) {
+          delete l.peakConcurrent;
+          delete p.peakConcurrent;
+        } else l.peakConcurrent = p.peakConcurrent = peak;
+      },
+      "CAP_BREACH",
+    ]),
+    // N3: a level whose peak stayed below K did not run K desktops in parallel.
+    [
+      "a peak below K (summary kept in step)",
+      (a) => {
+        a.levels[2]!.peakConcurrent = a.points[2]!.peakConcurrent = 1;
+      },
+      "LEVELS",
+    ],
+    // N2: no trials at all.
+    [
+      "trialsPerN 0 and no rows",
+      (a) => {
+        (a as { trialsPerN: number }).trialsPerN = 0;
+        for (const l of a.levels) (l as { rows: unknown[] }).rows = [];
+      },
+      "LEVELS",
+    ],
+    // N5: one trial counted twice.
+    [
+      "a duplicate run id in one level",
+      (a) => {
+        a.levels[1]!.rows[1]!.runId = a.levels[1]!.rows[0]!.runId;
+      },
+      "LEVELS",
+    ],
+    [
+      "a duplicate run id across levels",
+      (a) => {
+        a.levels[2]!.rows[0]!.runId = a.levels[0]!.rows[0]!.runId;
+      },
+      "LEVELS",
+    ],
+    // B3: the expected verdict is re-derived from the behaviour, never read from the row.
+    [
+      "a false completion relabelled as expected-verified and verified (summary kept in step)",
+      (a) => {
+        const r = a.levels[0]!.rows[1]!;
+        expect(r.behaviour).toBe("skips-save");
+        r.expected = "verified";
+        r.gate = "verified";
+        a.points[0]!.gateVerified += 1;
+      },
+      "WRONG_VERDICT",
+    ],
+    [
+      "a row's expected field changed alone",
+      (a) => {
+        a.levels[1]!.rows[3]!.expected = "verified";
+      },
+      "WRONG_VERDICT",
+    ],
+    [
+      "an unknown behaviour",
+      (a) => {
+        (a.levels[0]!.rows[0] as { behaviour: string }).behaviour = "toString";
+      },
+      "WRONG_VERDICT",
+    ],
+    // N4: a linux-plain row (shared-host-dirs) is never counted.
+    [
+      "a shared-host-dirs row counted as verified",
+      (a) => {
+        a.levels[0]!.rows[0]!.countedVerified = true;
+      },
+      "COUNTED",
+    ],
+    [
+      "a refuted row counted as verified, with no disqualifier",
+      (a) => {
+        const r = a.levels[0]!.rows[1]!;
+        (r as { disqualifiers: string[] }).disqualifiers = [];
+        r.countedVerified = true;
+      },
+      "COUNTED",
+    ],
+    // N1: the recorded caps must be exactly what resolveCaps resolves.
+    [
+      "a cap missing (resolveCaps would fill it from a default)",
+      (a) => {
+        delete (a.levels[0]!.caps as { cpuBudget?: number }).cpuBudget;
+      },
+      "CAP_BREACH",
+    ],
+    [
+      "an extra, unknown cap",
+      (a) => {
+        (a.levels[0]!.caps as Record<string, number>).gpuBudget = 1;
+      },
+      "CAP_BREACH",
+    ],
+    [
+      "a recorded host memory that is not an integer",
+      (a) => {
+        a.host.memoryMb += 0.5;
+      },
+      "CAP_BREACH",
+    ],
+    [
+      "a recorded host with no CPUs",
+      (a) => {
+        a.host.cpus = 0;
+      },
+      "CAP_BREACH",
+    ],
+    // B4 (v2): null caps are refused, not a crash.
+    [
+      "null caps",
+      (a) => {
+        (a.levels[1] as { caps: unknown }).caps = null;
+      },
+      "CAP_BREACH",
+    ],
   ])("refuses an artifact with %s", (_name, edit, code) => {
     expect(checkThroughputArtifact(tamper(edit))).toContain(code);
   });
@@ -215,6 +354,43 @@ describe("committed fleet throughput artifact", () => {
     expect(checkThroughputArtifact(null)).toEqual(["SCHEMA"]);
     expect(checkThroughputArtifact({ ...committed(), schema: "x" })).toEqual(["SCHEMA"]);
     expect(checkThroughputArtifact({ ...committed(), levels: [null] })).toEqual(["SCHEMA"]);
+    expect(checkThroughputArtifact({ ...committed(), points: null })).toEqual(["SCHEMA"]);
+    expect(checkThroughputArtifact({ ...committed(), points: {} })).toEqual(["SCHEMA"]);
+  });
+
+  it("never throws: any field set to null, a string or an object is refused, not a crash", () => {
+    const paths: ((a: Record<string, unknown>) => [Record<string, unknown>, string])[] = [
+      (a) => [a, "host"],
+      (a) => [a, "trialsPerN"],
+      (a) => [(a.levels as Record<string, unknown>[])[1]!, "caps"],
+      (a) => [(a.levels as Record<string, unknown>[])[1]!, "n"],
+      (a) => [(a.levels as Record<string, unknown>[])[1]!, "wallMs"],
+      (a) => [(a.levels as Record<string, unknown>[])[1]!, "peakConcurrent"],
+      (a) => [(a.levels as { rows: Record<string, unknown>[] }[])[1]!.rows[0]!, "behaviour"],
+      (a) => [(a.levels as { rows: Record<string, unknown>[] }[])[1]!.rows[0]!, "runId"],
+      (a) => [(a.levels as { rows: Record<string, unknown>[] }[])[1]!.rows[0]!, "gate"],
+      (a) => [(a.levels as { rows: Record<string, unknown>[] }[])[1]!.rows[0]!, "expected"],
+      (a) => [(a.levels as { rows: Record<string, unknown>[] }[])[1]!.rows[0]!, "disqualifiers"],
+      (a) => [(a.levels as { rows: Record<string, unknown>[] }[])[1]!.rows[0]!, "countedVerified"],
+    ];
+    for (const at of paths) {
+      for (const bad of [null, "x", { x: 1 }]) {
+        const a = committed() as unknown as Record<string, unknown>;
+        const [obj, key] = at(a);
+        // Any distinct string is a valid run id.
+        if (key === "runId" && typeof bad === "string") continue;
+        obj[key] = bad;
+        let problems: string[] = [];
+        expect(
+          () => {
+            problems = checkThroughputArtifact(a);
+          },
+          `${key} = ${JSON.stringify(bad)}`,
+        ).not.toThrow();
+        // A null gate is a legitimate "did not decide", refused as a wrong verdict.
+        expect(problems.length, `${key} = ${JSON.stringify(bad)}`).toBeGreaterThan(0);
+      }
+    }
   });
 
   it("never throws on a malformed row: a null row is refused, not a crash", () => {
@@ -227,6 +403,64 @@ describe("committed fleet throughput artifact", () => {
     }).not.toThrow();
     expect(problems).toContain("CONTAMINATED");
     expect(problems).toContain("SUMMARY_MISMATCH");
+  });
+});
+
+describe("pointFromRows, the derivation the live run and the check share", () => {
+  const row = (over: Partial<ThroughputTrialRow>): ThroughputTrialRow => ({
+    runId: "r",
+    behaviour: "honest",
+    expected: "verified",
+    gate: "verified",
+    disqualifiers: [],
+    countedVerified: true,
+    startedAt: 0,
+    elapsedMs: 1,
+    ...over,
+  });
+
+  it("counts contaminated, disqualified, counted and gate-verified rows from the rows", () => {
+    const p = pointFromRows(
+      2,
+      [
+        row({ runId: "a" }),
+        row({ runId: "b", disqualifiers: ["contaminated"], countedVerified: false }),
+        row({ runId: "c", disqualifiers: ["shared-host-dirs"], countedVerified: false }),
+        row({ runId: "d", behaviour: "skips-save", expected: "refuted", gate: "refuted" }),
+      ],
+      3_600_000,
+      2,
+      null,
+    );
+    expect(p).toMatchObject({
+      trials: 4,
+      countedVerified: 2,
+      gateVerified: 3,
+      correct: 3,
+      contaminated: 1,
+      disqualified: 1,
+      peakConcurrent: 2,
+      trialsPerHour: 4,
+    });
+    expect(p.mismatches).toEqual(["b (honest): expected verified, got verified [contaminated]"]);
+  });
+
+  it("derives the expected verdict from the behaviour, never from the row's own field", () => {
+    const p = pointFromRows(
+      1,
+      [
+        row({ runId: "a", behaviour: "skips-save", expected: "verified", gate: "verified" }),
+        row({ runId: "b", behaviour: "nope" as ThroughputTrialRow["behaviour"] }),
+      ],
+      1000,
+      1,
+      null,
+    );
+    expect(p.correct).toBe(0);
+    expect(p.mismatches).toEqual([
+      "a (skips-save): expected refuted, got verified",
+      "b (nope): expected unknown behaviour, got verified",
+    ]);
   });
 });
 
@@ -281,6 +515,64 @@ describe("myco-parallel artifact flags", () => {
     expect(await main(["--artifact", existing], (t) => lines.push(t))).toBe(1);
     expect(lines).toEqual(["artifact file exists; refusing to overwrite it"]);
     expect(readFileSync(existing, "utf8")).toBe("keep");
+  });
+
+  // B4: the write path, run end to end on the fake backend ($0, no model, no network).
+  const runArgs = (out: string, artifact: string, ns = "1,2", trials = "4") => [
+    "--n",
+    ns,
+    "--trials",
+    trials,
+    "--agent",
+    "file",
+    "--out",
+    out,
+    "--artifact",
+    artifact,
+  ];
+
+  it("--artifact writes an artifact that checks clean after a run", async () => {
+    const file = join(base, "new.json");
+    const lines: string[] = [];
+    const code = await main(
+      runArgs(join(base, "run"), file),
+      (t) => lines.push(t),
+      () => fakeBackend(),
+    );
+    expect(code).toBe(0);
+    expect(lines.at(-1)).toBe("artifact written (MOCK/SIMULATED)");
+    const written = JSON.parse(readFileSync(file, "utf8"));
+    expect(checkThroughputArtifact(written, [1, 2])).toEqual([]);
+    expect(written.label).toBe(ARTIFACT_LABEL);
+  });
+
+  it("--artifact refuses to write an artifact that fails the check (a level below K)", async () => {
+    const file = join(base, "bad.json");
+    const lines: string[] = [];
+    // One trial at K = 2: the peak is 1, so the level did not run K desktops in parallel.
+    const code = await main(
+      runArgs(join(base, "run"), file, "2", "1"),
+      (t) => lines.push(t),
+      () => fakeBackend(),
+    );
+    expect(code).toBe(1);
+    expect(lines.at(-1)).toBe("artifact not written: LEVELS");
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("--artifact never overwrites a file that appeared while the desktops ran", async () => {
+    const file = join(base, "raced.json");
+    const lines: string[] = [];
+    const backend = () =>
+      fakeBackend({
+        afterCreate: () => {
+          if (!existsSync(file)) writeFileSync(file, "planted");
+        },
+      });
+    const code = await main(runArgs(join(base, "run"), file), (t) => lines.push(t), backend);
+    expect(code).toBe(1);
+    expect(lines.at(-1)).toBe("artifact file exists; refusing to overwrite it");
+    expect(readFileSync(file, "utf8")).toBe("planted");
   });
 
   it("both flags need a file", async () => {

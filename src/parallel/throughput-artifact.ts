@@ -17,6 +17,7 @@
 import { arch, availableParallelism, platform, totalmem } from "node:os";
 import { type HostResources, type ResourceCaps, resolveCaps } from "./caps.ts";
 import {
+  expectedFor,
   pointFromRows,
   type ThroughputLevel,
   type ThroughputPoint,
@@ -119,6 +120,7 @@ export const ARTIFACT_PROBLEM_CODES = [
   "CAP_BREACH",
   "SUMMARY_MISMATCH",
   "WRONG_VERDICT",
+  "COUNTED",
   "CONTAMINATED",
 ] as const;
 export type ArtifactProblem = (typeof ARTIFACT_PROBLEM_CODES)[number];
@@ -126,16 +128,24 @@ export type ArtifactProblem = (typeof ARTIFACT_PROBLEM_CODES)[number];
 /**
  * Checks an artifact. Returns problem codes; empty means it holds. Never throws.
  *  - `NOT_LABELLED_SIMULATED`: any of the MOCK/SIMULATED labels is missing or changed.
- *  - `LEVELS`: the levels are not exactly `expectedKs` in order, or a level's rows are not
- *    `trialsPerN` trials.
+ *  - `LEVELS`: the levels are not exactly `expectedKs` in order, `trialsPerN` is not a
+ *    positive integer, a level's rows are not `trialsPerN` trials, a level's peak is not
+ *    exactly its K (it did not run K desktops in parallel), or the run ids are not distinct
+ *    strings.
  *  - `CAP_BREACH`: a level's recorded caps do not pass `resolveCaps` on the recorded host (the
  *    hard desktop ceiling, the memory budget within host memory, no memory or CPU
- *    oversubscription), or it ran outside them (its K above `maxConcurrent`, or a peak above
- *    K). With K at or below `maxConcurrent`, K desktops' memory is then within the budget.
+ *    oversubscription), or it ran outside them (its K above `maxConcurrent`, or a peak that
+ *    is missing, not a positive integer, or above K). With K at or below `maxConcurrent`, K
+ *    desktops' memory is then within the budget.
  *  - `SUMMARY_MISMATCH`: `points` differs from the recomputation from the raw levels.
- *  - `WRONG_VERDICT`, `CONTAMINATED`: a trial's gate verdict was not its expected one (or it
- *    carried a blocking disqualifier), or a trial was contaminated. A measurement with either
- *    is not committed.
+ *  - `WRONG_VERDICT`: a trial's gate verdict was not the one its behaviour must get (derived
+ *    from `EXPECTED_VERDICT`, never from the row's own `expected` field; an unknown behaviour
+ *    is refused), a row's `expected` field disagrees with that derivation, or a trial carried
+ *    a blocking disqualifier.
+ *  - `COUNTED`: a row counted as verified without a `verified` gate verdict, or with any
+ *    disqualifier (on `linux-plain`, `shared-host-dirs` means it is never counted).
+ *  - `CONTAMINATED`: a trial was contaminated.
+ * A measurement with any problem is not committed.
  */
 export function checkThroughputArtifact(
   value: unknown,
@@ -162,9 +172,14 @@ export function checkThroughputArtifact(
     problems.push("NOT_LABELLED_SIMULATED");
   }
   const levels = a.levels;
+  const rows = levels.flatMap((l) => l.rows);
+  const runIds = rows.map((r) => (r !== null && typeof r === "object" ? r.runId : null));
   if (
     JSON.stringify(levels.map((l) => l.n)) !== JSON.stringify(expectedKs) ||
-    levels.some((l) => l.rows.length !== a.trialsPerN)
+    !positiveInt(a.trialsPerN) ||
+    levels.some((l) => l.rows.length !== a.trialsPerN || l.peakConcurrent !== l.n) ||
+    runIds.some((id) => typeof id !== "string") ||
+    new Set(runIds).size !== runIds.length
   ) {
     problems.push("LEVELS");
   }
@@ -176,7 +191,9 @@ export function checkThroughputArtifact(
         l.caps === null ||
         typeof l.caps !== "object" ||
         !capsHold(l.caps, host) ||
+        !positiveInt(l.n) ||
         l.n > l.caps.maxConcurrent ||
+        !positiveInt(l.peakConcurrent) ||
         l.peakConcurrent > l.n,
     )
   ) {
@@ -191,9 +208,24 @@ export function checkThroughputArtifact(
   if (recomputed === null || JSON.stringify(recomputed) !== JSON.stringify(a.points)) {
     problems.push("SUMMARY_MISMATCH");
   }
-  const rows = levels.flatMap((l) => l.rows);
-  if (recomputed === null || recomputed.some((p) => p.mismatches.length > 0)) {
+  if (
+    recomputed === null ||
+    recomputed.some((p) => p.mismatches.length > 0) ||
+    rows.some((r) => r === null || typeof r !== "object" || r.expected !== expectedFor(r))
+  ) {
     problems.push("WRONG_VERDICT");
+  }
+  if (
+    rows.some(
+      (r) =>
+        r === null ||
+        typeof r !== "object" ||
+        typeof r.countedVerified !== "boolean" ||
+        (r.countedVerified &&
+          (r.gate !== "verified" || !Array.isArray(r.disqualifiers) || r.disqualifiers.length > 0)),
+    )
+  ) {
+    problems.push("COUNTED");
   }
   if (
     rows.some(
@@ -208,12 +240,14 @@ export function checkThroughputArtifact(
   return problems;
 }
 
+const positiveInt = (v: unknown): v is number =>
+  typeof v === "number" && Number.isSafeInteger(v) && v > 0;
+
 /** The artifact's recorded host memory and CPUs, or null when they are not positive integers. */
 function recordedHost(value: unknown): HostResources | null {
   if (value === null || typeof value !== "object") return null;
   const { memoryMb, cpus } = value as { memoryMb?: unknown; cpus?: unknown };
-  const ok = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
-  return ok(memoryMb) && ok(cpus) ? { memoryMb, cpus } : null;
+  return positiveInt(memoryMb) && positiveInt(cpus) ? { memoryMb, cpus } : null;
 }
 
 /**

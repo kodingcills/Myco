@@ -20,11 +20,27 @@
 #   a15: the recorded caps are not re-resolved (hard ceiling, host memory, CPU budget unchecked).
 #   a16: an artifact with no recorded host is not a cap breach.
 #   a17: a null raw row makes the check throw instead of refusing it.
+#   Round 2 (#952 verdict B2, B3, B4, N1 to N5):
+#   b1: a peak that is missing or not a positive integer is not a cap breach (B2).
+#   b2: the row's own `expected` field is not compared with the derivation (B3).
+#   b3: the `caps === null` guard is removed (the check throws; B4 v2).
+#   b4: the recorded caps need not equal the resolved caps (N1 v1).
+#   b5: the recorded host accepts any number (N1 v3).
+#   b6: `points` need not be an array (N1 v15).
+#   b7: trialsPerN need not be a positive integer (N2).
+#   b8: a peak below K is accepted (N3).
+#   b9: a row counted as verified with a disqualifier is accepted (N4).
+#   b10: duplicate run ids are accepted (N5).
 # Shared summary (src/parallel/throughput.ts):
 #   a10: `shared-host-dirs` counts as a blocking disqualifier (linux-plain rows all "wrong").
+#   b11: the expected verdict is read from the row, not derived from the behaviour (B3).
+#   b12: an unknown behaviour's expected verdict is read from the row (B3).
+#   b13: `contaminated` in pointFromRows is fixed at 0 (N1 v19).
 # CLI (src/parallel/cli.ts):
 #   a9: --artifact overwrites an existing file.
 #   a14: --check-artifact exits 0 on a refused artifact.
+#   b14: --artifact writes without checking the artifact first (B4 v4).
+#   b15: --artifact writes with flag "w", overwriting a file that appeared mid-run (B4 v5).
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -64,11 +80,27 @@ mutate() {
     a15) sed -i.bak 's#!capsHold(l.caps, host) ||##' "$A" ;;
     a16) sed -i.bak 's#host === null ||##; s#!capsHold(l.caps, host) ||#(host !== null \&\& !capsHold(l.caps, host)) ||#' "$A" ;;
     a17) sed -i.bak 's#        r === null ||##; s#        typeof r !== "object" ||##' "$A" ;;
+    b1) sed -i.bak 's#        !positiveInt(l.peakConcurrent) ||##; s#l.peakConcurrent !== l.n#l.peakConcurrent < l.n#' "$A" ;;
+    b2) sed -i.bak 's# || r.expected !== expectedFor(r)##' "$A" ;;
+    b3) sed -i.bak 's#        l.caps === null ||##' "$A" ;;
+    b4) sed -i.bak 's#Object.keys(caps).length === keys.length \&\& keys.every((k) => resolved.caps\[k\] === caps\[k\])#true#' "$A" ;;
+    b5) sed -i.bak 's#return positiveInt(memoryMb) \&\& positiveInt(cpus)#return typeof memoryMb === "number" \&\& typeof cpus === "number"#' "$A" ;;
+    b6) sed -i.bak 's#    !Array.isArray(a.points) ||##' "$A" ;;
+    b7) sed -i.bak 's#    !positiveInt(a.trialsPerN) ||##' "$A" ;;
+    b8) sed -i.bak 's# || l.peakConcurrent !== l.n)#)#' "$A" ;;
+    b9) sed -i.bak 's# || r.disqualifiers.length > 0))#))#' "$A" ;;
+    b10) sed -i.bak 's#    new Set(runIds).size !== runIds.length#    false#' "$A" ;;
+    b11) sed -i.bak 's#const expected = expectedFor(t) ?? "unknown behaviour";#const expected = t.expected;#' "$T" ;;
+    b12) sed -i.bak 's#const expected = expectedFor(t) ?? "unknown behaviour";#const expected = expectedFor(t) ?? t.expected;#' "$T" ;;
+    b13) sed -i.bak 's#contaminated: rows.filter((t) => t.disqualifiers.includes("contaminated")).length,#contaminated: 0,#' "$T" ;;
+    b14) sed -i.bak 's#const problems = checkThroughputArtifact(artifact, args.ns);#const problems: string[] = [];#' "$C" ;;
+    b15) sed -i.bak 's#{ flag: "wx" }#{ flag: "w" }#' "$C" ;;
   esac
   rm -f "$A.bak" "$T.bak" "$C.bak" "$K.bak"
 }
 
-MUTANTS=(a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17)
+MUTANTS=(a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17
+  b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15)
 failed=0
 for m in "${MUTANTS[@]}"; do
   mutate "$m"
