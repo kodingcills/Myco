@@ -405,7 +405,7 @@ describe("G2: the file-level marker", () => {
     for (const [a, b] of [
       [REAL_FILE, SCRIPTED_FILE],
       [SCRIPTED_FILE, REAL_FILE],
-    ])
+    ] as const)
       for (const rowsAs of ["real", "scripted"] as const) {
         const why = `${a.provenance}, ${b.provenance}; rows ${rowsAs}`;
         const g = two(a, b, rowsAs);
