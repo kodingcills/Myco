@@ -297,6 +297,16 @@ a workflow change that breaks one fails CI. Rule list and rationale:
   `${{ }}` inside `run:`.
 - **GitHub-hosted runners only.** No self-hosted runner is used, so fork code never
   runs on maintainer hardware.
+- **One source per required check (#836).** Branch protection matches required checks
+  by name, so each required name (`scripts/ci-required-checks.json` plus `attribution
+  guard`) must be reported by exactly one job, in one workflow file under
+  `.github/workflows/`, in one matrix combination. A second job or workflow that
+  reports a required name, even a trivially green one, fails the check. Matrix values,
+  `include`, `exclude` and `${{ matrix.<key> }}` name templates are expanded; any other
+  expression in a job name, or a matrix that is not literal, counts as matching any
+  text, so a job whose name could render to a required name fails too. Names compare
+  case-insensitively. Like the other rules here it runs in `ci hygiene (workflows)`,
+  which is not a required check: a reviewer must not merge past it red.
 
 ## Concurrency
 

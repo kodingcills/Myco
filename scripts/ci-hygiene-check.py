@@ -33,15 +33,29 @@ Rules:
                         moved to new code after review.
   pin-comment           a SHA-pinned `uses:` line carries a trailing `# <version>`
                         comment, so a reviewer can see what the SHA is.
+  required-check-unique (#836) each required check name (`scripts/ci-required-checks.json`
+                        under --root, plus `attribution guard`) is reported by exactly
+                        one check run: one job, in one workflow file, in one matrix
+                        combination. Branch protection matches required checks by name,
+                        so a second job reporting a required name (a trivially green
+                        one, say) could stand in for the real one. Matrix expansions
+                        (values, `include`, `exclude`) and `${{ matrix.<key> }}` name
+                        templates are rendered. Any other expression in a job name, or
+                        a matrix the script cannot resolve, matches any text: a job
+                        whose name could then render to a required name fails. Names
+                        compare case-insensitively, so a case variant also fails.
 
 Exit 0 with `CI HYGIENE OK: ...` when there is no violation, 1 with
 `CI HYGIENE FAILED: <n> violations` otherwise, and 2 when there is nothing to check
-(no workflow file) or a file does not parse.
+(no workflow file), a file does not parse, or the required-check list is missing or
+malformed.
 """
 
 from __future__ import annotations
 
 import argparse
+import itertools
+import json
 import os
 import re
 import sys
@@ -57,6 +71,49 @@ SHA_PIN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[^@\s]+)?@[0-9a-f]{40}$
 DOCKER_PIN = re.compile(r"^docker://[^@\s]+@sha256:[0-9a-f]{64}$")
 USES_LINE = re.compile(r"^\s*(-\s+)?uses:\s*['\"]?([^\s'\"#]+)['\"]?\s*(#.*)?$")
 READ_ONLY = {"read", "none"}
+
+# The required-check list ci.yml's checks come from (scripts/ci-required-green.ts and
+# test/ci-hygiene/test_ci_plan.py read it too), and the sixth required check, which
+# attribution-guard.yml reports.
+REQUIRED_CHECKS_FILE = os.path.join("scripts", "ci-required-checks.json")
+EXTRA_REQUIRED = ("attribution guard",)
+EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+MATRIX_REF = re.compile(r"^\s*matrix\.([A-Za-z0-9_-]+)\s*$")
+# One unresolved part of a job name: it could render to any text.
+ANY = object()
+
+
+@dataclass
+class CheckRun:
+    """One check run a job reports: its name as literal text and ANY parts."""
+
+    where: str
+    parts: list = field(default_factory=list)
+
+    @property
+    def concrete(self) -> bool:
+        return all(p is not ANY for p in self.parts)
+
+    def text(self) -> str:
+        return "".join(p if p is not ANY else "<any>" for p in self.parts)
+
+    def matches(self, name: str) -> bool:
+        pattern = ".*".join(re.escape(p) for p in self._literal_runs())
+        return re.fullmatch(pattern, name.strip(), re.I | re.S) is not None
+
+    def _literal_runs(self) -> list[str]:
+        """The literal text between ANY parts, outer whitespace stripped like GitHub does."""
+        runs, cur = [], ""
+        for p in self.parts:
+            if p is ANY:
+                runs.append(cur)
+                cur = ""
+            else:
+                cur += p
+        runs.append(cur)
+        runs[0] = runs[0].lstrip()
+        runs[-1] = runs[-1].rstrip()
+        return runs
 
 
 @dataclass
@@ -162,6 +219,124 @@ def check_runner(job: dict, where: str, res: Result) -> None:
                 res.add("runner", where, f"`{label}` is not a GitHub-hosted runner label")
 
 
+def scalar_text(value: object) -> object:
+    """A matrix value as GitHub renders it in a name, or ANY when it is not a scalar."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return ""
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    return ANY
+
+
+def matrix_combos(job: dict) -> list[dict] | None:
+    """The job's matrix combinations as GitHub expands them, [{}] for no matrix, or None
+    when the matrix is not literal (an expression, or an expression among its values)."""
+    if "strategy" not in job:
+        return [{}]
+    strategy = job["strategy"]
+    if not isinstance(strategy, dict):
+        return None
+    if "matrix" not in strategy:
+        return [{}]
+    matrix = strategy["matrix"]
+    if not isinstance(matrix, dict):
+        return None
+    include = matrix.get("include") or []
+    exclude = matrix.get("exclude") or []
+    if not isinstance(include, list) or not isinstance(exclude, list):
+        return None
+    if not all(isinstance(e, dict) for e in include + exclude):
+        return None
+    axes = {k: v for k, v in matrix.items() if k not in ("include", "exclude")}
+    if not all(isinstance(v, list) for v in axes.values()):
+        return None
+    combos = [dict(zip(axes, vals)) for vals in itertools.product(*axes.values())] if axes else []
+    combos = [c for c in combos if not any(all(c.get(k) == v for k, v in e.items()) for e in exclude)]
+    # `include`: an entry extends every combination none of whose original values it would
+    # overwrite; an entry that extends none is a new combination.
+    for entry in include:
+        hit = False
+        for c in combos:
+            if all(c[k] == v for k, v in entry.items() if k in axes and k in c):
+                c.update(entry)
+                hit = True
+        if not hit:
+            combos.append(dict(entry))
+    return combos
+
+
+def name_parts(template: str, combo: dict | None) -> list:
+    """Render a job name: `${{ matrix.<key> }}` from the combination, anything else ANY."""
+    parts: list = []
+    pos = 0
+    for m in EXPR.finditer(template):
+        parts.append(template[pos:m.start()])
+        ref = MATRIX_REF.match(m.group(1))
+        if ref and combo is not None:
+            parts.append(scalar_text(combo.get(ref.group(1))))
+        else:
+            parts.append(ANY)
+        pos = m.end()
+    parts.append(template[pos:])
+    return parts
+
+
+def job_check_runs(jid: str, job: dict, where: str) -> list[CheckRun]:
+    """Every check run the job reports. A matrix job whose name has no expression gets its
+    combination's values appended as ` (v1, v2)`, as GitHub names it. A reusable-workflow
+    call reports `<name> / <called job>`."""
+    template = str(job.get("name", jid))
+    combos = matrix_combos(job)
+    templated = EXPR.search(template) is not None
+    if combos is None:  # an unresolvable matrix: every value is unknown
+        parts = name_parts(template, None)
+        runs = [CheckRun(where, parts if templated else parts + [" (", ANY, ")"])]
+    else:
+        runs = []
+        for combo in combos:
+            parts = name_parts(template, combo)
+            if combo and not templated:
+                values = [scalar_text(v) for v in combo.values()]
+                suffix: list = [" ("]
+                for i, v in enumerate(values):
+                    suffix += ([", "] if i else []) + [v]
+                parts = parts + suffix + [")"]
+            runs.append(CheckRun(where, parts))
+    if "uses" in job:
+        for run in runs:
+            run.parts = run.parts + [" / ", ANY]
+    return runs
+
+
+def load_required(root: str) -> list[str]:
+    path = os.path.join(root, REQUIRED_CHECKS_FILE)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{REQUIRED_CHECKS_FILE}: cannot read the required-check list: {exc}") from exc
+    names = cfg.get("required") if isinstance(cfg, dict) else None
+    if not isinstance(names, list) or not names or not all(isinstance(n, str) and n.strip() for n in names):
+        raise ValueError(f"{REQUIRED_CHECKS_FILE}: `required` is not a non-empty list of names")
+    return names + [n for n in EXTRA_REQUIRED if n not in names]
+
+
+def check_required_unique(required: list[str], runs: list[CheckRun], res: Result) -> None:
+    for name in required:
+        concrete = [r for r in runs if r.concrete and r.matches(name)]
+        fuzzy = [r for r in runs if not r.concrete and r.matches(name)]
+        if len(concrete) == 1 and not fuzzy:
+            continue
+        found = ", ".join(f"{r.where} ({r.text()!r})" for r in concrete + fuzzy) or "none"
+        res.add(
+            "required-check-unique",
+            f"`{name}`",
+            f"reported by {len(concrete)} check runs, could be by {len(fuzzy)} more; must be exactly one: {found}",
+        )
+
+
 def check_uses(ref: object, where: str, res: Result) -> None:
     res.uses += 1
     if not isinstance(ref, str):
@@ -204,7 +379,7 @@ def load(path: str, rel: str) -> tuple[dict, str]:
     return doc, text
 
 
-def check_workflow(path: str, rel: str, res: Result) -> None:
+def check_workflow(path: str, rel: str, res: Result, runs: list[CheckRun]) -> None:
     doc, text = load(path, rel)
     res.workflows += 1
     on = triggers(doc)
@@ -226,6 +401,7 @@ def check_workflow(path: str, rel: str, res: Result) -> None:
         if not isinstance(job, dict):
             res.add("runner", where, "job is not a mapping")
             continue
+        runs += job_check_runs(str(jid), job, where)
         check_job_permissions(job, where, res)
         check_runner(job, where, res)
         if "uses" in job:
@@ -264,11 +440,14 @@ def run(root: str) -> tuple[int, Result, str]:
     workflows, actions = discover(root)
     if not workflows:
         return 2, res, f"no workflow files under {os.path.join(root, '.github', 'workflows')}"
+    runs: list[CheckRun] = []
     try:
+        required = load_required(root)
         for path in workflows:
-            check_workflow(path, os.path.relpath(path, root), res)
+            check_workflow(path, os.path.relpath(path, root), res, runs)
         for path in actions:
             check_action(path, os.path.relpath(path, root), res)
+        check_required_unique(required, runs, res)
     except (ValueError, OSError) as exc:
         return 2, res, str(exc)
     return (1 if res.violations else 0), res, ""

@@ -10,7 +10,9 @@ real workflows must pass.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,10 +59,45 @@ jobs:
       - uses: docker://alpine@sha256:{"a" * 64}
   call:
     uses: octo/repo/.github/workflows/reuse.yml@{SHA} # v1.0.0
+  guard:
+    name: attribution guard
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo guard
+"""
+
+# The required-check list write_tree seeds by default (#836). CLEAN reports each of these,
+# plus `attribution guard`, exactly once.
+FIXTURE_REQUIRED = ["check (ubuntu-latest)", "lint"]
+
+# A trivially green job, in a workflow of its own, that reports `name` (#836).
+GREEN = """\
+name: Imposter
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  fake:
+    name: {name}
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"
 """
 
 
-def write_tree(root: str, workflows: dict[str, str], actions: dict[str, str] | None = None) -> None:
+def write_tree(
+    root: str,
+    workflows: dict[str, str],
+    actions: dict[str, str] | None = None,
+    required: object = FIXTURE_REQUIRED,
+) -> None:
+    """Seed a repo tree. `required` is the `required` list of scripts/ci-required-checks.json
+    (a str is written verbatim as the file; None writes no file)."""
+    if required is not None:
+        os.makedirs(os.path.join(root, "scripts"), exist_ok=True)
+        with open(os.path.join(root, "scripts", "ci-required-checks.json"), "w", encoding="utf-8") as fh:
+            fh.write(required if isinstance(required, str) else json.dumps({"required": required}))
     wf = os.path.join(root, ".github", "workflows")
     os.makedirs(wf, exist_ok=True)
     for name, text in workflows.items():
@@ -89,7 +126,7 @@ class CleanInputs(unittest.TestCase):
         code, res, err = check(CLEAN)
         self.assertEqual(res.violations, [])
         self.assertEqual((code, err), (0, ""))
-        self.assertEqual((res.workflows, res.jobs, res.uses), (1, 3, 4))
+        self.assertEqual((res.workflows, res.jobs, res.uses), (1, 4, 4))
 
     def test_this_repo_passes(self):
         code, res, _ = chk.run(REPO_ROOT)
@@ -239,6 +276,212 @@ class Violations(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("VIOLATION pull-request-target .github/workflows/bad.yml", p.stderr)
         self.assertIn("CI HYGIENE FAILED: 1 violations", p.stdout)
+
+
+def green(name: str) -> str:
+    return GREEN.format(name=json.dumps(name))
+
+
+def check_tree(workflows: dict[str, str], required: object = FIXTURE_REQUIRED):
+    with tempfile.TemporaryDirectory() as root:
+        write_tree(root, workflows, required=required)
+        return chk.run(root)
+
+
+def unique_violations(res) -> list[str]:
+    return [v for v in res.violations if v.split()[1] == "required-check-unique"]
+
+
+class RequiredCheckUnique(unittest.TestCase):
+    """#836 (#768 N2): each required check name comes from exactly one check run, so a PR
+    cannot add a trivially green job that reports a required name."""
+
+    def assertDuplicate(self, workflows: dict[str, str], name: str):
+        code, res, err = check_tree(workflows)
+        self.assertEqual((code, err), (1, ""), res.violations)
+        hits = [v for v in unique_violations(res) if f"`{name}`" in v]
+        self.assertEqual(len(hits), 1, res.violations)
+        return hits[0]
+
+    def test_clean_fixture_reports_each_required_name_once(self):
+        code, res, _ = check_tree({"ci.yml": CLEAN})
+        self.assertEqual((code, res.violations), (0, []))
+
+    def test_a_second_workflow_reporting_a_required_name_fails(self):
+        for name in FIXTURE_REQUIRED + ["attribution guard"]:
+            with self.subTest(name=name):
+                v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": green(name)}, name)
+                self.assertIn(".github/workflows/extra.yml job fake", v)
+                self.assertIn(".github/workflows/ci.yml job", v)
+                self.assertIn("reported by 2 check runs", v)
+
+    def test_a_yaml_extension_workflow_counts_too(self):
+        self.assertDuplicate({"ci.yml": CLEAN, "extra.yaml": green("lint")}, "lint")
+
+    def test_a_second_job_in_the_same_workflow_fails(self):
+        wf = CLEAN + "  lint-again:\n    name: lint\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n"
+        v = self.assertDuplicate({"ci.yml": wf}, "lint")
+        self.assertIn("job lint-again", v)
+
+    def test_a_matrix_name_template_is_expanded(self):
+        wf = green("check (${{ matrix.os }})").replace(
+            "    runs-on: ubuntu-latest\n",
+            "    strategy:\n      matrix:\n        os: [ubuntu-latest]\n    runs-on: ${{ matrix.os }}\n",
+        )
+        self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+
+    def test_a_matrix_job_without_a_name_gets_its_values_appended(self):
+        wf = green("x").replace("    name: \"x\"\n", "").replace("  fake:\n", "  check:\n").replace(
+            "    runs-on: ubuntu-latest\n",
+            "    strategy:\n      matrix:\n        os: [ubuntu-latest]\n    runs-on: ${{ matrix.os }}\n",
+        )
+        self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+
+    def test_a_job_id_without_a_name_is_its_check_name(self):
+        wf = green("x").replace("    name: \"x\"\n", "").replace("  fake:\n", "  lint:\n")
+        self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "lint")
+
+    def test_a_matrix_include_entry_is_expanded(self):
+        wf = green("check (${{ matrix.os }})").replace(
+            "    runs-on: ubuntu-latest\n",
+            "    strategy:\n      matrix:\n        os: [windows-2022]\n        include:\n"
+            "          - os: ubuntu-latest\n    runs-on: ${{ matrix.os }}\n",
+        )
+        self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+
+    def test_a_matrix_exclude_entry_is_applied(self):
+        # Excluded combinations report nothing: excluding ubuntu from the real job leaves the
+        # required name unreported, and an imposter whose ubuntu combination is excluded is fine.
+        code, res, _ = check(mutate("          - os: windows-2022\n",
+                                    "          - os: windows-2022\n        exclude:\n"
+                                    "          - os: ubuntu-latest\n"))
+        self.assertEqual(code, 1)
+        self.assertIn("reported by 0 check runs", " ".join(unique_violations(res)))
+        wf = green("check (${{ matrix.os }})").replace(
+            "    runs-on: ubuntu-latest\n",
+            "    strategy:\n      matrix:\n        os: [ubuntu-latest, windows-2022]\n        exclude:\n"
+            "          - os: ubuntu-latest\n    runs-on: ${{ matrix.os }}\n",
+        )
+        code, res, _ = check_tree({"ci.yml": CLEAN, "extra.yml": wf})
+        self.assertEqual(unique_violations(res), [])
+
+    def test_one_job_reporting_a_name_twice_fails(self):
+        v = self.assertDuplicate(
+            {"ci.yml": mutate("[macos-latest, ubuntu-latest]", "[macos-latest, ubuntu-latest, ubuntu-latest]")},
+            "check (ubuntu-latest)",
+        )
+        self.assertIn("reported by 2 check runs", v)
+
+    def test_a_case_or_whitespace_variant_fails(self):
+        self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": green("Check (Ubuntu-Latest)")}, "check (ubuntu-latest)")
+        self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": green(" LINT ")}, "lint")
+
+    def test_a_name_expression_that_could_render_a_required_name_fails(self):
+        for name, target in (("${{ inputs.n }}", "lint"), ("${{ inputs.a }}int", "lint"),
+                             ("check (${{ github.event.x }})", "check (ubuntu-latest)"),
+                             ("check (${{ matrix['os'] }})", "check (ubuntu-latest)")):
+            with self.subTest(name=name):
+                v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": green(name)}, target)
+                self.assertIn("could be by 1 more", v)
+
+    def test_an_unresolvable_matrix_could_report_any_value(self):
+        wf = green("x").replace("    name: \"x\"\n", "").replace("  fake:\n", "  check:\n").replace(
+            "    runs-on: ubuntu-latest\n",
+            "    strategy:\n      matrix:\n        os: ${{ fromJSON(inputs.oses) }}\n    runs-on: ubuntu-latest\n",
+        )
+        self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+
+    def test_an_expression_name_that_cannot_render_a_required_name_passes(self):
+        # tif-170-race-diagnostics.yml's job is named `race x${{ inputs.runs || 1 }}`.
+        code, res, _ = check_tree({"ci.yml": CLEAN, "extra.yml": green("race x${{ inputs.runs || 1 }}")})
+        self.assertEqual((code, res.violations), (0, []))
+
+    def test_a_reusable_call_reports_name_slash_called_job(self):
+        # A reusable-workflow call job reports `<name> / <called job>`, never the bare name.
+        code, res, _ = check_tree({"ci.yml": mutate("  call:\n", "  call:\n    name: lint\n")})
+        self.assertEqual((code, res.violations), (0, []))
+
+    def test_a_required_name_no_job_reports_fails(self):
+        v = self.assertDuplicate({"ci.yml": mutate("  lint:\n", "  lint2:\n")}, "lint")
+        self.assertIn("reported by 0 check runs", v)
+
+    def test_attribution_guard_is_always_required(self):
+        v = self.assertDuplicate({"ci.yml": mutate("    name: attribution guard\n", "")}, "attribution guard")
+        self.assertIn("reported by 0 check runs", v)
+
+    def test_a_missing_or_malformed_required_list_is_an_error_not_a_pass(self):
+        for required in (None, "{not json", "[]", '{"required": []}', '{"required": "lint"}',
+                         '{"required": [1]}', '{"required": [" "]}'):
+            with self.subTest(required=required):
+                code, _, err = check_tree({"ci.yml": CLEAN}, required=required)
+                self.assertEqual(code, 2)
+                self.assertIn("ci-required-checks.json", err)
+
+
+REAL_REQUIRED_SOURCES = {
+    "check (macos-latest)": ".github/workflows/ci.yml job check-macos",
+    "check (ubuntu-latest)": ".github/workflows/ci.yml job check",
+    "myco-agent tests (ubuntu-latest)": ".github/workflows/ci.yml job agent",
+    "runtime guest agent tests (ubuntu-latest)": ".github/workflows/ci.yml job runtime-agent-linux",
+    "secret scan (gitleaks)": ".github/workflows/ci.yml job secret-scan",
+    "attribution guard": ".github/workflows/attribution-guard.yml job attribution-guard",
+}
+
+
+def copy_real_tree(root: str) -> None:
+    shutil.copytree(os.path.join(REPO_ROOT, ".github", "workflows"), os.path.join(root, ".github", "workflows"))
+    os.makedirs(os.path.join(root, "scripts"))
+    shutil.copy(os.path.join(REPO_ROOT, "scripts", "ci-required-checks.json"), os.path.join(root, "scripts"))
+
+
+class RequiredCheckUniqueInThisRepo(unittest.TestCase):
+    def test_each_required_name_has_exactly_one_source(self):
+        self.assertEqual(set(chk.load_required(REPO_ROOT)), set(REAL_REQUIRED_SOURCES))
+        runs = []
+        res = chk.Result()
+        workflows, _ = chk.discover(REPO_ROOT)
+        for path in workflows:
+            chk.check_workflow(path, os.path.relpath(path, REPO_ROOT), res, runs)
+        for name, where in REAL_REQUIRED_SOURCES.items():
+            with self.subTest(name=name):
+                self.assertEqual([r.where for r in runs if r.matches(name)], [where])
+
+    def test_a_green_imposter_of_each_required_check_fails(self):
+        for name in REAL_REQUIRED_SOURCES:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as root:
+                copy_real_tree(root)
+                self.assertEqual(chk.run(root)[0], 0)
+                with open(os.path.join(root, ".github", "workflows", "imposter.yml"), "w", encoding="utf-8") as fh:
+                    fh.write(green(name))
+                code, res, err = chk.run(root)
+                self.assertEqual((code, err), (1, ""))
+                hits = unique_violations(res)
+                self.assertEqual(len(hits), 1, res.violations)
+                self.assertIn(f"`{name}`", hits[0])
+                self.assertIn("imposter.yml job fake", hits[0])
+
+    def test_a_second_job_in_ci_yml_reporting_a_required_name_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            copy_real_tree(root)
+            ci = os.path.join(root, ".github", "workflows", "ci.yml")
+            with open(ci, "a", encoding="utf-8") as fh:
+                fh.write("  imposter:\n    name: secret scan (gitleaks)\n    runs-on: ubuntu-latest\n"
+                         "    steps:\n      - run: \"true\"\n")
+            code, res, _ = chk.run(root)
+            hits = unique_violations(res)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(hits), 1, res.violations)
+        self.assertIn("ci.yml job imposter", hits[0])
+        self.assertIn("ci.yml job secret-scan", hits[0])
+
+    def test_the_cli_fails_an_imposter_workflow(self):
+        with tempfile.TemporaryDirectory() as root:
+            copy_real_tree(root)
+            with open(os.path.join(root, ".github", "workflows", "imposter.yml"), "w", encoding="utf-8") as fh:
+                fh.write(green("check (macos-latest)"))
+            p = subprocess.run([sys.executable, SCRIPT, "--root", root], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("VIOLATION required-check-unique `check (macos-latest)`", p.stderr)
 
 
 if __name__ == "__main__":
