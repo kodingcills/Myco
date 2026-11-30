@@ -27,7 +27,7 @@ import { EpisodeStore, readStoreDir } from "../../src/episode/store.ts";
 import type { Episode } from "../../src/episode/types.ts";
 import { canonicalJson, episodeIdOf, sha256Hex } from "../../src/episode/validate.ts";
 import { runMultiStepMockDemo } from "../../src/gate/multistep-demo.ts";
-import { draft, fakeKey, HOST, ledgerOf, scratch } from "./helpers.ts";
+import { draft, fakeKey, HOST, ledgerOf, POLICY_RECORD, scratch } from "./helpers.ts";
 import { makePathFuzzer } from "./path-fuzz.ts";
 import * as CORPUS from "./probe-corpus.ts";
 
@@ -223,6 +223,8 @@ describe("the field table covers every string path an episode can hold", () => {
           vmS: 1,
         },
         fault: { class: "timeout", code: "APP_KILLED" },
+        flags: { ...base.harness.flags, policy: true },
+        policy: POLICY_RECORD,
       },
       provenance: {
         ...base.provenance,
