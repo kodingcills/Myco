@@ -150,9 +150,12 @@ ledger (`ledger.jsonl`, fsync'd appends) and in `progress.json`. Fix the cause, 
 the same command with `--resume`. Decided trials are kept, exhausted trials stay closed, and
 the other trials run again. A halt spends no attempt, so the trial it stopped re-runs on
 resume. A resume under a different plan, or in a run directory of the other mode (simulated
-or live), is refused. A ledger line torn by a crash mid-append is dropped on read, and the
-next append first closes it with a `torn-previous-line` marker, so later resumes still read
-the ledger. Any other line that is not JSON refuses the resume with `ledger-corrupt`.
+or live), is refused. A ledger line torn by a crash mid-append is dropped on read (a
+complete record that lacks only its newline is kept), and the next append first closes it,
+once, with a `torn-previous-line` marker, so later resumes still read the ledger. Any other
+line that is not JSON refuses the resume with `ledger-corrupt`. That includes a second crash
+inside the closing write itself: the run then stops with `ledger-corrupt` and the ledger
+needs a hand repair before `--resume`.
 
 The repeat-failure rule survives `--resume`. Each failure's signature (its code) is in the
 ledger, and a resumed run starts from the last one, unless a decided trial came after it. A
