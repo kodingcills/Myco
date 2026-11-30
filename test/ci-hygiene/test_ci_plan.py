@@ -2152,13 +2152,17 @@ class InstallTimeCode(unittest.TestCase):
         self.assert_class_hunt_fails("viewer/package.json: install-time script 'prepare'")
 
     def test_root_pnpmfile(self):
-        # C15 (.cjs, what pnpm 10 loads) and C15b (.mjs).
-        for name in PNPMFILES:
+        # C15 (.cjs, what pnpm 10 loads) and C15b (.mjs). Literal names, not PNPMFILES, so a
+        # name dropped there fails here. A workspace package's copy is refused as well.
+        for name in (".pnpmfile.cjs", ".pnpmfile.mjs"):
             with self.subTest(name=name):
                 self.write(name, PNPMFILE_PROBE)
                 self.assert_class_hunt_fails(f"{name}: pnpmfile")
                 os.remove(os.path.join(self.root, name))
-        self.assertEqual(PNPMFILES, (".pnpmfile.cjs", ".pnpmfile.mjs"))
+                rel = os.path.join("viewer", name)
+                self.write(rel, PNPMFILE_PROBE)
+                self.assertEqual(install_time_problems(self.root), [f"{rel}: pnpmfile"])
+                os.remove(os.path.join(self.root, rel))
 
     def test_every_install_time_name_in_each_manifest(self):
         for manifest in ("package.json", "viewer/package.json"):
@@ -2191,10 +2195,15 @@ class InstallTimeCode(unittest.TestCase):
 
     def test_pnpmfile_settings_in_a_committed_rc_file(self):
         for d in ("", "viewer"):
-            for key in ("pnpmfile", "global-pnpmfile", "globalPnpmfile", "configDependencies"):
+            for key, line in (
+                ("pnpmfile", "pnpmfile=elsewhere.cjs"),
+                ("global-pnpmfile", "global-pnpmfile=elsewhere.cjs"),
+                ("globalPnpmfile", "  globalPnpmfile = elsewhere.cjs"),  # ini trims the line
+                ("configDependencies", "\tconfigDependencies=x"),
+            ):
                 with self.subTest(d=d, key=key):
                     rc = os.path.join(d, ".npmrc")
-                    self.write(rc, f"# comment\n{key}=elsewhere.cjs\n")
+                    self.write(rc, f"# comment\n{line}\n")
                     self.assertEqual(
                         install_time_problems(self.root),
                         [f"{rc}: committed", f"{rc}: pnpmfile setting {key!r}"],
