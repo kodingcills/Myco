@@ -41,7 +41,11 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join, posix } from "node:path";
 import { type HygieneOptions, identityStrings, leaksIn } from "../../dataset/hygiene.ts";
-import { heldEntries, type IdentityPair } from "../../export-guard/identity-words.ts";
+import {
+  heldEntries,
+  IDENTITY_WHOLE_MIN_CHARS,
+  type IdentityPair,
+} from "../../export-guard/identity-words.ts";
 import { assertFreshOut, destinationInside } from "../requests.ts";
 
 export const RELEASE_SCHEMA = "myco.benchmark.release/1";
@@ -296,9 +300,6 @@ export const CODE_HOST_PATH_EXEMPT_LINES: ReadonlySet<string> = new Set([
   "return /[yYdD]/.test(stripped);",
 ]);
 
-/** Whole-string identity matches from this many folded characters (the episode/U rule). */
-const IDENTITY_WHOLE_MIN = 3;
-
 /**
  * The scan's identity entries: this machine's account and host name and each configured
  * identity string (`identityStrings`). Computed once per build.
@@ -319,7 +320,7 @@ export function scanFile(
   const hygiene = options.hygiene ?? {};
   const kindsOf = (text: string): string[] => {
     const kinds = new Set<string>(leaksIn(text, hygiene));
-    for (const i of heldEntries(text, identities, IDENTITY_WHOLE_MIN))
+    for (const i of heldEntries(text, identities, IDENTITY_WHOLE_MIN_CHARS))
       kinds.add((identities[i] as IdentityPair)[0]);
     return [...kinds];
   };
