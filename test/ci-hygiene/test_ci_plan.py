@@ -1171,7 +1171,8 @@ CHECK_STEPS = [
         "uses": "actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
         "with": {
             "path": ".playwright-browsers",
-            "key": "playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}",
+            # #1011: per arch, so Intel PR shards never restore arm64 Chromium.
+            "key": "playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}",
         },
     },
     {"name": INSTALL_CHROMIUM_STEP, "run": INSTALL_CHROMIUM_RUN},

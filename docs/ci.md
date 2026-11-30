@@ -397,7 +397,10 @@ to `main` keep `macos-latest` (Apple Silicon): `runs-on: ${{ github.event_name =
 pool was short of capacity, PR shards went unassigned, and verified PRs could not merge; the
 Intel pool is separate. This is Tiffany's decision on #838, option (a). The decision named
 `macos-13`, but GitHub has retired that image (jobs targeting it are never assigned a
-runner), so the current standard Intel label `macos-15-intel` is used instead. The trade-off:
+runner), so the current standard Intel label `macos-15-intel` is used instead. The
+Playwright browser cache key (every cache step in `ci.yml`, which a guard keeps identical)
+includes `runner.arch`, so an Intel
+PR shard never restores the arm64 Chromium that main's shards cached. The trade-off:
 Intel runners are slower and test x86_64 macOS, not arm64 (Myco's Mac target), so a PR's
 macOS result says nothing arm64-specific; every push to `main` still runs the shards on
 arm64. The job names keep `(macos-latest)`, so `check-macos` still reports the required

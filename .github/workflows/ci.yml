@@ -190,11 +190,14 @@ jobs:
       # #715 (RS-04): Chromium for test/watch/scrubber-e2e.test.ts, the same install as the
       # viewer job. No `if:`: any mode can run that file (targeted mode through `--changed`).
       # Without a browser it fails, never skips (test/watch/scrubber-e2e-browser.test.ts).
+      # #1011: the key carries `runner.arch`. The macOS shards run on X64 (PRs) and ARM64
+      # (main); a shared key restored arm64 Chromium on Intel and `playwright install` then
+      # saw the revision as present and skipped the x64 download.
       - name: Cache Playwright browsers
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .playwright-browsers
-          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
       - name: Install Chromium (headless shell)
         run: pnpm exec playwright install --only-shell ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium
       # TIF-265 T: plugin children run in an empty network namespace (unshare --user --net);
@@ -329,12 +332,13 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       # #715 (RS-04): the same two steps as `check`, text for text (the `${{ }}` renders to
-      # nothing on macOS). Without a browser the e2e test fails, never skips.
+      # nothing on macOS). Without a browser the e2e test fails, never skips. The cache key
+      # carries `runner.arch` (#1011): PR shards are X64, main's are ARM64.
       - name: Cache Playwright browsers
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .playwright-browsers
-          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
       - name: Install Chromium (headless shell)
         run: pnpm exec playwright install --only-shell ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium
       - name: Allow user namespaces (plugin sandbox network layer)
@@ -455,7 +459,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .playwright-browsers
-          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
       - name: Install Chromium (headless shell)
         run: pnpm exec playwright install --only-shell ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium
       - name: Allow user namespaces (plugin sandbox network layer)
@@ -881,7 +885,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .playwright-browsers
-          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
       - name: Install Chromium (headless shell)
         run: pnpm --filter viewer exec playwright install --only-shell ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium
       - name: Build viewer
