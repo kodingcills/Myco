@@ -133,7 +133,7 @@ reads or host-side checks; T11 moves the pointer and clicks, and T12 launches Ca
   - Red Hat 705254, title per search: "Time drift on rhel5.7 guest when savevm/loadvm". A RHEL
     5.7 guest. Search snippets say it was closed as not critical, with no fix.
   - Red Hat 1115340, title per search: "[RFE] Clock in KVM guest is not up-to-date after
-    save-to-disk/restore". A feature request that names no guest OS.
+    save-to-disk/restore". A feature request whose title names no guest OS.
   - Red Hat 700731: title not confirmed. Search snippets disagree on the guest OS; they say the
     guest was checked with `ntpdate` and that its clock recovered by itself after a few seconds.
   - Proxmox forum thread 119831 (wrong time after a rollback) and a 2026 Proxmox patch for
@@ -329,7 +329,7 @@ These would change what Myco builds, so they are proposals only.
 - Microsoft, Windows 10 RNG whitepaper, as quoted in the Linux vmgenid discussion: https://lore.kernel.org/lkml/20220223131231.403386-3-Jason@zx2c4.com/ (search summary only).
 
 **Bug reports and mailing lists [B]** (all read through search summaries)
-- Red Hat bugzilla, guest clock after savevm/loadvm or save/restore (705254 a RHEL 5.7 guest; 1115340 no guest OS named; 700731 guest OS not confirmed; all UNVERIFIED, §3.1): https://bugzilla.redhat.com/show_bug.cgi?id=700731, https://bugzilla.redhat.com/show_bug.cgi?id=705254, https://bugzilla.redhat.com/show_bug.cgi?id=1115340.
+- Red Hat bugzilla, guest clock after savevm/loadvm or save/restore (705254 a RHEL 5.7 guest; 1115340 title names no guest OS; 700731 guest OS not confirmed; all UNVERIFIED, §3.1): https://bugzilla.redhat.com/show_bug.cgi?id=700731, https://bugzilla.redhat.com/show_bug.cgi?id=705254, https://bugzilla.redhat.com/show_bug.cgi?id=1115340.
 - Proxmox forum, wrong time after rollback: https://forum.proxmox.com/threads/wrong-time-after-rollback-quick-sync-possible.119831/; Proxmox patch for bug 5032, guest time sync through the guest agent (UNVERIFIED, §3.1): https://lore.proxmox.com/all/20260703141232.272895-4-j.klocker@proxmox.com/.
 - QEMU issue 1860, virtio-gpu black screen after S3 resume: https://gitlab.com/qemu-project/qemu/-/issues/1860.
 - Red Hat bugzilla, Windows guest resolution after S4 resume: https://bugzilla.redhat.com/show_bug.cgi?id=947305 (UNVERIFIED: the host was refused; the ID and its 640×480 report come from search results).
