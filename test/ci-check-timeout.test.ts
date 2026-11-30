@@ -7,7 +7,9 @@
  * `check (macos-latest)` from `check-macos`, so every job is back on a plain integer:
  * 15 for `check (ubuntu-latest)` and each macOS shard, 5 for the reporting job, which
  * only reads a result. This pins those values, the matrices that produce the required
- * names, and the shard count against the `--shard` the test step passes. The workflow
+ * names, and the shard count against the `--shard` the test step passes. #1011 (Tiffany's
+ * #838 decision, option a) moves the shards to Intel `macos-13` on pull_request runs only,
+ * under the unchanged names; this pins that runner expression too. The workflow
  * logic itself (partition, step equality, aggregation) is executed in
  * test/ci-hygiene/test_ci_plan.py.
  */
@@ -54,6 +56,11 @@ function jobField(job: string, key: string): string {
 /** A GitHub Actions expression `${{ body }}`, built so the source has no `${` in a plain string. */
 const gha = (body: string) => `\${{ ${body} }}`;
 
+/** #1011: the shards' runner, Intel `macos-13` on pull_request runs, `macos-latest` otherwise. */
+const MACOS_SHARD_RUNS_ON = gha(
+  "github.event_name == 'pull_request' && 'macos-13' || 'macos-latest'",
+);
+
 describe("required check jobs: names and timeouts (#747, #757)", () => {
   const ubuntu = jobByKey(CI, "check");
   const shards = jobByKey(CI, "check-macos-shard");
@@ -76,11 +83,26 @@ describe("required check jobs: names and timeouts (#747, #757)", () => {
 
   it("each macOS shard is back under the original 15 minutes, and the shard count matches --shard", () => {
     expect(minutes(jobTimeout(shards))).toBe(15);
-    expect(jobField(shards, "runs-on")).toBe("macos-latest");
+    expect(jobField(shards, "runs-on")).toBe(MACOS_SHARD_RUNS_ON);
     expect(jobField(shards, "name")).toBe(`check shard ${gha("matrix.shard")}/2 (macos-latest)`);
     expect(shards).toMatch(/^ {8}shard: \[1, 2\]$/m);
     expect(shards).toMatch(/^ {6}SHARDS: 2$/m);
     expect(shards).toContain('--shard "$SHARD/$SHARDS"');
+  });
+
+  it("runs the shards on Intel macos-13 for pull_request only, keeping the required name (#1011)", () => {
+    // Tiffany's #838 decision, option (a). The runner label never reaches a check name:
+    // the shards keep `(macos-latest)` and `check-macos` reports from its own matrix.
+    expect(jobField(shards, "runs-on")).toBe(MACOS_SHARD_RUNS_ON);
+    expect(jobField(shards, "name")).toContain("(macos-latest)");
+    expect(jobField(shards, "name")).not.toContain("macos-13");
+    expect(jobField(macos, "name")).toBe(`check (${gha("matrix.os")})`);
+    expect(macos).toMatch(/^ {8}os: \[macos-latest\]$/m);
+    // Nothing else in the workflow moves to macos-13.
+    expect(CI.split("macos-13").length - 1).toBe(2);
+    const lines = CI.split("\n");
+    const at = lines.findIndex((l) => l.startsWith("    runs-on: ") && l.includes("macos-13"));
+    expect(lines.slice(Math.max(0, at - 5), at).join("\n")).toContain("#1011");
   });
 
   it("documents the reasons next to the timeouts, pointing at #747 and #757", () => {

@@ -17,7 +17,7 @@ nothing is skipped or fails for lack of one.
 | `ci.yml` | `secret scan (gitleaks)` | yes | yes |
 | `ci.yml` | `ci hygiene (workflows)` | yes | no |
 | `ci.yml` | `check (ubuntu-latest)`, `check (macos-latest)` | yes (every run except a draft's `affected` run) | yes |
-| `ci.yml` | `check shard 1/2 (macos-latest)`, `check shard 2/2 (macos-latest)` | yes (same condition as `check`); `check (macos-latest)` reports their result ([macOS check shards](#macos-check-shards)) | no, by name |
+| `ci.yml` | `check shard 1/2 (macos-latest)`, `check shard 2/2 (macos-latest)` | yes (same condition as `check`); on Intel `macos-13` for `pull_request` runs, `macos-latest` otherwise (#1011); `check (macos-latest)` reports their result ([macOS check shards](#macos-check-shards)) | no, by name |
 | `ci.yml` | `check affected (ubuntu-latest)` | only a draft PR's `affected` run ([Draft PRs](#draft-prs-affected-mode)) | no, by design |
 | `ci.yml` | `myco-agent tests (ubuntu-latest)` | yes | yes |
 | `ci.yml` | `myco-agent tests (macos-latest)` | pushes to `main`; PRs that change `agent/` or `.github/` | no |
@@ -355,7 +355,21 @@ shard fails it. It is a matrix job with the same condition as `check`, so in a d
 `affected` run it is skipped under the unexpanded name and the required name stays
 unreported.
 
-**Pinned by** `test/ci-check-timeout.test.ts` (names, matrices, timeouts, the shard count)
+**Runner (#1011).** On `pull_request` runs the shards run on Intel `macos-13`; pushes to
+`main` keep `macos-latest` (Apple Silicon): `runs-on: ${{ github.event_name ==
+'pull_request' && 'macos-13' || 'macos-latest' }}`. Why: GitHub's hosted macOS arm64 pool
+was short of capacity, PR shards went unassigned, and verified PRs could not merge; the
+Intel pool is separate. This is Tiffany's decision on #838, option (a). The trade-off:
+Intel runners are slower and test x86_64 macOS, not arm64 (Myco's Mac target), so a PR's
+macOS result says nothing arm64-specific; every push to `main` still runs the shards on
+arm64. The job names keep `(macos-latest)`, so `check-macos` still reports the required
+`check (macos-latest)` under its unchanged name and branch protection is untouched. Only
+these two shards moved; `myco-agent tests (macos-latest)` and the other macOS jobs keep
+`macos-latest`. `scripts/ci-hygiene-check.py` resolves exactly this form (a
+`github.event_name ==` test picking one of two literal labels) to both labels and checks
+each is GitHub-hosted; any other runner expression still fails its `runner` rule.
+
+**Pinned by** `test/ci-check-timeout.test.ts` (names, matrices, timeouts, the shard count, the runner)
 and `test/ci-hygiene/test_ci_plan.py` (the shards' steps equal `check`'s; the `Test` step,
 run with a stub `pnpm` for each shard, adds up to exactly `pnpm test`; the report fails on
 every result but `success`). Both jobs, the shards' `Test` step and the report step have

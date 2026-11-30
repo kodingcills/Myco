@@ -47,6 +47,11 @@ REQUIRED = {
 # `check-macos` reports the required name from their result.
 CHECK_JOBS = {"check", "check-macos"}
 MACOS_SHARDS = 2
+# #1011 (Tiffany's #838 decision, option a): the shards run on Intel `macos-13` for
+# pull_request runs only (arm64 `macos-latest` capacity was short); every other event keeps
+# `macos-latest`. The job names, and so the required `check (macos-latest)`, do not change.
+MACOS_SHARD_RUNS_ON = "${{ github.event_name == 'pull_request' && 'macos-13' || 'macos-latest' }}"
+MACOS_SHARD_RUNNER_BY_EVENT = {"pull_request": "macos-13", "push": "macos-latest", "workflow_dispatch": "macos-latest"}
 
 # One directory-scanning guard test: the planner refuses to narrow when it can find none.
 GUARD = {"test/guard.test.ts": 'readdirSync(join(ROOT, "src"), { recursive: true })'}
@@ -903,6 +908,13 @@ EXPR_TOKEN = re.compile(r"\s*(\$\{\{|\}\}|==|!=|&&|\|\||!|\(|\)|'[^']*'|[A-Za-z_
 
 
 def gh_eval(expr, ctx):
+    """Whether `expr` is truthy, as GitHub decides an `if:`."""
+    v = gh_value(expr, ctx)
+    return v not in ("", None, False)
+
+
+def gh_value(expr, ctx):
+    """The value of `expr` (a string or a bool), as GitHub computes a `runs-on` (#1011)."""
     toks, pos = [], 0
     expr = expr.strip()
     while pos < len(expr):
@@ -975,7 +987,7 @@ def gh_eval(expr, ctx):
     v = orexpr()
     if i != len(toks):
         raise ValueError(f"trailing tokens in {expr!r}")
-    return truthy(v)
+    return v
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
@@ -1631,11 +1643,37 @@ class Workflow(unittest.TestCase):
         self.assertIs(job["strategy"]["fail-fast"], False)
         self.assertEqual(job["env"]["SHARD"], "${{ matrix.shard }}")
         self.assertEqual(job["name"], f"check shard ${{{{ matrix.shard }}}}/{n} (macos-latest)")
-        self.assertEqual(job["runs-on"], "macos-latest")
+        self.assertEqual(job["runs-on"], MACOS_SHARD_RUNS_ON)
         self.assertEqual(job["needs"], "plan")
         self.assertEqual(job["if"], self.jobs["check"]["if"])
         for k in range(1, n + 1):
             self.assertNotIn(f"check shard {k}/{n} (macos-latest)", REQUIRED)
+
+    def test_macos_shards_run_on_intel_for_pull_requests_only(self):
+        # #1011: evaluated as GitHub evaluates it. Only pull_request runs pick Intel
+        # `macos-13`; pushes to main (and anything else) keep arm64 `macos-latest`. Both are
+        # macOS, so the shards' `runner.os` rendering (CHECK_RUNNER_OS) is unchanged.
+        runs_on = self.jobs["check-macos-shard"]["runs-on"]
+        for event, label in MACOS_SHARD_RUNNER_BY_EVENT.items():
+            self.assertEqual(gh_value(runs_on, {"github.event_name": event}), label, event)
+        self.assertEqual(gh_value(runs_on, {}), "macos-latest")
+        self.assertEqual(CHECK_RUNNER_OS["check-macos-shard"], "macOS")
+        # The workflow triggers only on push and pull_request; both are covered above.
+        on = self.doc.get("on") or self.doc.get(True)
+        self.assertLessEqual(set(on), set(MACOS_SHARD_RUNNER_BY_EVENT))
+        # The required name is reported by `check-macos` from its matrix, not the runner label.
+        self.assertEqual(self.names["check (macos-latest)"], "check-macos")
+        self.assertEqual(self.jobs["check-macos"]["runs-on"], "ubuntu-latest")
+        # No other job moves: every other macOS job keeps a literal `macos-latest`.
+        for key, job in self.jobs.items():
+            if key != "check-macos-shard" and "macos" in str(job.get("runs-on", "")):
+                self.assertEqual(job["runs-on"], "macos-latest", key)
+
+    def test_gh_value_returns_the_selected_string(self):
+        expr = "${{ github.event_name == 'pull_request' && 'a' || 'b' }}"
+        self.assertEqual(gh_value(expr, {"github.event_name": "pull_request"}), "a")
+        self.assertEqual(gh_value(expr, {"github.event_name": "PUSH"}), "b")
+        self.assertIs(gh_eval(expr, {}), True)
 
     def shard_commands(self, shard, shards=MACOS_SHARDS, fail_on=None):
         """Run the shards' `Test` step with a stub pnpm on PATH; return the commands it ran."""
@@ -1747,7 +1785,7 @@ class Workflow(unittest.TestCase):
         # (render_run, RUN_EXPRESSIONS); the rendering is asserted below, and the rendered
         # text runs under `bash -e` like every other step.
         self.assertEqual(self.jobs["check"]["strategy"]["matrix"]["os"], ["ubuntu-latest"])
-        self.assertEqual(self.jobs["check-macos-shard"]["runs-on"], "macos-latest")
+        self.assertEqual(self.jobs["check-macos-shard"]["runs-on"], MACOS_SHARD_RUNS_ON)
         install = {
             key: next(s for s in self.jobs[key]["steps"] if s.get("name") == INSTALL_CHROMIUM_STEP)
             for key in CHECK_RUNNER_OS
