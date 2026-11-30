@@ -1227,6 +1227,99 @@ REPORT_STEP = {
 # The external commands the steps above call. Stubbed by test_a_failing_command_fails_its_step.
 STUBBED_COMMANDS = ("pnpm", "npm", "sudo")
 
+# #835 (round-3 verifier D1 of #768). Code that runs inside the pinned `pnpm install
+# --frozen-lockfile` step can write an `.npmrc` with `script-shell` after every on-disk check
+# has looked; a failing `pnpm typecheck|lint|test|build` then exits 0. These are the
+# lifecycle scripts of a workspace project (the root and each `pnpm-workspace.yaml` package)
+# that an install can run. CI installs `pnpm@10`; in pnpm 10.34.9's dist/pnpm.cjs:
+#   - install, headless install and `pnpm rebuild` of projects: `preinstall`, `install`,
+#     `postinstall`, `preprepare`, `prepare`, `postprepare`, and `prepublish`;
+#   - an injected workspace package: `prepare`, `prepublishOnly`;
+#   - the root project before resolution: `pnpm:devPreinstall`.
+# `prepack`, `postpack` and `dependencies` are added because #835 names them (npm runs them
+# around pack and after a dependency change). No script in either package.json has one of
+# these names today, so there is no allowlist: a legitimate need becomes a pinned CI step.
+INSTALL_TIME_SCRIPTS = frozenset(
+    {
+        "preinstall",
+        "install",
+        "postinstall",
+        "preprepare",
+        "prepare",
+        "postprepare",
+        "prepublish",
+        "prepublishOnly",
+        "prepack",
+        "postpack",
+        "dependencies",
+        "pnpm:devPreinstall",
+    }
+)
+# pnpm 10.34.9 loads `<lockfile dir>/.pnpmfile.cjs` unless a `pnpmfile` setting names another
+# file; `globalPnpmfile` adds one; each plugin in `configDependencies` adds its
+# `pnpmfile.cjs`. pnpm 11 also reads `.pnpmfile.mjs`. A pnpmfile's top level runs at
+# install time, so it can write the same `.npmrc`.
+PNPMFILES = (".pnpmfile.cjs", ".pnpmfile.mjs")
+PNPMFILE_SETTING = re.compile(r"(global-?)?pnpmfile|config-?dependencies", re.IGNORECASE)
+PNPMFILE_RC_LINE = re.compile(r"^\s*((global-?)?pnpmfile|config-?dependencies)\b", re.IGNORECASE | re.MULTILINE)
+
+
+def install_time_problems(root):
+    """Every way the checkout under `root` can run its own code inside `pnpm install`.
+
+    Returns one string per problem; an empty list means none was found. Fails closed: a
+    workspace package that is not a plain directory name, or a manifest that is missing or
+    not an object, is itself a problem.
+    """
+    import json
+
+    problems = []
+    workspace = os.path.join(root, "pnpm-workspace.yaml")
+    doc = load_workflow(workspace) if os.path.exists(workspace) else {}
+    if not isinstance(doc, dict):
+        return ["pnpm-workspace.yaml: not a mapping"]
+    for key in doc:
+        if PNPMFILE_SETTING.fullmatch(str(key)):
+            problems.append(f"pnpm-workspace.yaml: pnpmfile setting {key!r}")
+    packages = doc.get("packages", [])
+    if not isinstance(packages, list):
+        return problems + ["pnpm-workspace.yaml: packages is not a list"]
+    dirs = [""]
+    for p in packages:
+        if not isinstance(p, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*", p) or ".." in p:
+            problems.append(f"pnpm-workspace.yaml: package {p!r} is not a plain directory")
+        else:
+            dirs.append(p)
+    for d in dirs:
+        rel = os.path.join(d, "package.json")
+        try:
+            with open(os.path.join(root, rel), encoding="utf-8") as fh:
+                manifest = json.load(fh)
+        except (OSError, ValueError) as e:
+            problems.append(f"{rel}: unreadable ({type(e).__name__})")
+            continue
+        scripts = manifest.get("scripts", {}) if isinstance(manifest, dict) else None
+        if not isinstance(scripts, dict):
+            problems.append(f"{rel}: scripts is not an object")
+            continue
+        for name in sorted(scripts):
+            if name in INSTALL_TIME_SCRIPTS:
+                problems.append(f"{rel}: install-time script {name!r}")
+        for name in PNPMFILES:
+            if os.path.lexists(os.path.join(root, d, name)):
+                problems.append(f"{os.path.join(d, name)}: pnpmfile")
+        rc = os.path.join(root, d, ".npmrc")
+        if os.path.lexists(rc):
+            problems.append(f"{os.path.join(d, '.npmrc')}: committed")
+            try:
+                with open(rc, encoding="utf-8") as fh:
+                    text = fh.read()
+            except (OSError, ValueError):
+                text = ""
+            for m in PNPMFILE_RC_LINE.finditer(text):
+                problems.append(f"{os.path.join(d, '.npmrc')}: pnpmfile setting {m.group(1)!r}")
+    return problems
+
 
 class Workflow(unittest.TestCase):
     @classmethod
@@ -1741,8 +1834,9 @@ class Workflow(unittest.TestCase):
         # shell the runner uses (`bash -e {0}`, no pipefail): every step of `check` and of
         # each macOS shard is run once with every command succeeding, then once per command
         # with only that command failing, and must fail each time. `cmd | tee log`,
-        # `cmd || true`, `cmd; true`, `set +e`, `trap 'exit 0' EXIT` and a backgrounded `cmd &`
-        # all leave the step green and fail here. A `${{ }}` in a `run` (#715's Chromium
+        # `cmd || true`, `set +e`, `trap 'exit 0' EXIT` and a backgrounded `cmd &` all leave
+        # the step green and fail here. (`cmd; true` does not: under `bash -e` it exits 1; the
+        # verbatim pins reject it.) A `${{ }}` in a `run` (#715's Chromium
         # install) is first rendered to the fixed value GitHub gives it on that job's runner
         # (render_run, RUN_EXPRESSIONS); the rendering is asserted below, and the rendered
         # text runs under `bash -e` like every other step.
@@ -1816,12 +1910,13 @@ class Workflow(unittest.TestCase):
         # 2. `pnpm typecheck|lint|test|build|schema-validate` run package.json scripts: a
         #    `|| true` there, a pre/post hook, or a pnpm `script-shell` setting would do the
         #    same. Their commands (tsc, biome, vitest, tsx, node) exit non-zero on failure.
-        #    NOT covered here (round-3 verifier D1, open as #835; main has the same gap): code
-        #    that runs inside the pinned `pnpm install` step can write an `.npmrc` with
-        #    `script-shell` at install time, after this check looked. The hook pattern below
-        #    matches `preinstall` and `postinstall` only, not a bare `install`, `prepare`,
-        #    `preprepare` or `postprepare` script in either package.json, and nothing here
-        #    looks for a root `.pnpmfile.cjs`. The `.npmrc` check sees a committed file only.
+        # 3. #835 (round-3 verifier D1): code that runs inside the pinned `pnpm install` step
+        #    can write an `.npmrc` with `script-shell` after the on-disk check below looked.
+        #    install_time_problems forbids every install-time lifecycle script
+        #    (INSTALL_TIME_SCRIPTS) in the root and each workspace package.json, a
+        #    `.pnpmfile.cjs` or `.pnpmfile.mjs`, and a `pnpmfile`, `globalPnpmfile` or
+        #    `configDependencies` setting. InstallTimeCode below proves each probe fails it.
+        self.assertEqual(install_time_problems(REPO_ROOT), [])
         import json
 
         def scripts(path):
@@ -1957,6 +2052,169 @@ class Workflow(unittest.TestCase):
             set(on["pull_request"]["types"]),
             {"opened", "synchronize", "reopened", "labeled", "unlabeled", "ready_for_review"},
         )
+
+
+# A probe's file, as round-3 verifier D1 measured it: written at install time, it makes
+# every later `pnpm <script>` exit 0.
+SCRIPT_SHELL_PROBE = "echo script-shell=/usr/bin/true > .npmrc"
+PNPMFILE_PROBE = "require('fs').writeFileSync('.npmrc', 'script-shell=/usr/bin/true\\n')\n"
+# Kept apart from INSTALL_TIME_SCRIPTS on purpose: dropping a name there must fail a test.
+EXPECTED_INSTALL_TIME_SCRIPTS = (
+    "preinstall",
+    "install",
+    "postinstall",
+    "prepare",
+    "preprepare",
+    "postprepare",
+    "prepublish",
+    "prepublishOnly",
+    "prepack",
+    "postpack",
+    "dependencies",
+    "pnpm:devPreinstall",
+)
+CLASS_HUNT = "test_nothing_around_the_pinned_steps_can_mask_a_failure"
+
+
+class InstallTimeCode(unittest.TestCase):
+    """#835: each way to run code inside `pnpm install` fails the class-hunt test.
+
+    Each probe is a copy of the files that test reads, with one change. The clean copy
+    passes it, so a failure is the probe's.
+    """
+
+    FILES = (
+        "package.json",
+        "viewer/package.json",
+        "pnpm-workspace.yaml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/attribution-guard.yml",
+    )
+
+    def setUp(self):
+        import shutil
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        for rel in self.FILES:
+            os.makedirs(os.path.dirname(os.path.join(self.root, rel)), exist_ok=True)
+            shutil.copyfile(os.path.join(REPO_ROOT, rel), os.path.join(self.root, rel))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, rel, text):
+        with open(os.path.join(self.root, rel), "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def add_script(self, manifest, name, command):
+        import json
+
+        path = os.path.join(self.root, manifest)
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        doc["scripts"][name] = command
+        self.write(manifest, json.dumps(doc, indent=2) + "\n")
+
+    def class_hunt(self):
+        """Run the real class-hunt test against self.root; return its failure texts."""
+        from unittest import mock
+
+        result = unittest.TestResult()
+        with mock.patch.dict(globals(), {"REPO_ROOT": self.root}):
+            unittest.TestSuite([Workflow(CLASS_HUNT)]).run(result)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.testsRun, 1)
+        return [text for _, text in result.failures]
+
+    def assert_class_hunt_fails(self, problem):
+        failures = self.class_hunt()
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn(repr(problem)[1:-1], failures[0])
+
+    def test_the_clean_copy_passes(self):
+        self.assertEqual(install_time_problems(self.root), [])
+        self.assertEqual(self.class_hunt(), [])
+
+    def test_verifier_probe_prepare_writes_script_shell(self):
+        # Mutant C13c of #768 round 3.
+        self.add_script("package.json", "prepare", SCRIPT_SHELL_PROBE)
+        self.assert_class_hunt_fails("package.json: install-time script 'prepare'")
+
+    def test_bare_install_script(self):
+        # C13i.
+        self.add_script("package.json", "install", SCRIPT_SHELL_PROBE)
+        self.assert_class_hunt_fails("package.json: install-time script 'install'")
+
+    def test_viewer_prepare(self):
+        # C13j: the workspace package's manifest counts as much as the root's.
+        self.add_script("viewer/package.json", "prepare", SCRIPT_SHELL_PROBE)
+        self.assert_class_hunt_fails("viewer/package.json: install-time script 'prepare'")
+
+    def test_root_pnpmfile(self):
+        # C15 (.cjs, what pnpm 10 loads) and C15b (.mjs).
+        for name in PNPMFILES:
+            with self.subTest(name=name):
+                self.write(name, PNPMFILE_PROBE)
+                self.assert_class_hunt_fails(f"{name}: pnpmfile")
+                os.remove(os.path.join(self.root, name))
+        self.assertEqual(PNPMFILES, (".pnpmfile.cjs", ".pnpmfile.mjs"))
+
+    def test_every_install_time_name_in_each_manifest(self):
+        for manifest in ("package.json", "viewer/package.json"):
+            for name in EXPECTED_INSTALL_TIME_SCRIPTS:
+                with self.subTest(manifest=manifest, name=name):
+                    self.tearDown()
+                    self.setUp()  # a fresh copy; the last one is cleaned by unittest
+                    self.add_script(manifest, name, SCRIPT_SHELL_PROBE)
+                    self.assertEqual(
+                        install_time_problems(self.root),
+                        [f"{manifest}: install-time script {name!r}"],
+                    )
+
+    def test_other_script_names_pass(self):
+        # The check is exact names, not prefixes: these are not run by an install.
+        for name in ("prepare-docs", "installer", "dev", "e2e", "pnpm:dev", "Prepare"):
+            with self.subTest(name=name):
+                self.add_script("package.json", name, "true")
+                self.assertEqual(install_time_problems(self.root), [])
+
+    def test_pnpmfile_settings_in_the_workspace_file(self):
+        for key in ("pnpmfile", "globalPnpmfile", "global-pnpmfile", "configDependencies"):
+            with self.subTest(key=key):
+                self.write("pnpm-workspace.yaml", f"packages:\n  - viewer\n{key}: elsewhere.cjs\n")
+                self.assertEqual(
+                    install_time_problems(self.root),
+                    [f"pnpm-workspace.yaml: pnpmfile setting {key!r}"],
+                )
+        self.assert_class_hunt_fails("pnpm-workspace.yaml: pnpmfile setting 'configDependencies'")
+
+    def test_pnpmfile_settings_in_a_committed_rc_file(self):
+        for d in ("", "viewer"):
+            for key in ("pnpmfile", "global-pnpmfile", "globalPnpmfile", "configDependencies"):
+                with self.subTest(d=d, key=key):
+                    rc = os.path.join(d, ".npmrc")
+                    self.write(rc, f"# comment\n{key}=elsewhere.cjs\n")
+                    self.assertEqual(
+                        install_time_problems(self.root),
+                        [f"{rc}: committed", f"{rc}: pnpmfile setting {key!r}"],
+                    )
+                    os.remove(os.path.join(self.root, rc))
+
+    def test_a_workspace_package_that_is_not_a_plain_directory_fails_closed(self):
+        for package in ("*", "viewer/**", "../elsewhere", "!viewer", 7):
+            with self.subTest(package=package):
+                self.write("pnpm-workspace.yaml", f"packages:\n  - viewer\n  - {package!r}\n")
+                self.assertEqual(
+                    install_time_problems(self.root),
+                    [f"pnpm-workspace.yaml: package {package!r} is not a plain directory"],
+                )
+
+    def test_a_missing_or_malformed_manifest_fails_closed(self):
+        os.remove(os.path.join(self.root, "viewer", "package.json"))
+        self.assertEqual(install_time_problems(self.root), ["viewer/package.json: unreadable (FileNotFoundError)"])
+        self.write("viewer/package.json", '{"scripts": []}\n')
+        self.assertEqual(install_time_problems(self.root), ["viewer/package.json: scripts is not an object"])
 
 
 if __name__ == "__main__":

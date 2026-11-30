@@ -361,14 +361,26 @@ tests can execute; on run 46199769827 both shards failed and the report failed. 
 pins run in `ci hygiene (workflows)`, which is not one of the six required checks: a PR
 that breaks one turns that job red, and a reviewer must not merge past it.
 
-**Not covered: files written at install time (#835, open).** The pins check the
-`package.json` scripts the steps call, their `pre`/`post` hooks (for install, only
-`preinstall` and `postinstall`) and that no `.npmrc` is committed. They do not cover code
-that runs inside the pinned `pnpm install` step: a bare `install`, `prepare`, `preprepare`
-or `postprepare` script in either `package.json`, or a root `.pnpmfile.cjs`, can write an
-`.npmrc` with `script-shell` at install time, and then a failing `pnpm typecheck`, `lint`,
-`test` or `build` exits 0 (round-3 verifier D1, measured). `main` has the same exposure.
-Until #835 closes it, review is the only guard against such a script or file.
+**Files written at install time (#835).** The pins check the `package.json` scripts the
+steps call, their `pre`/`post` hooks and that no `.npmrc` is committed. They also cover
+code that runs inside the pinned `pnpm install` step, which could otherwise write an
+`.npmrc` with `script-shell` after those checks looked, so that a failing `pnpm typecheck`,
+`lint`, `test` or `build` exits 0 (round-3 verifier D1 of #768, measured). In the root
+`package.json` and in each `pnpm-workspace.yaml` package's, no script may be named
+`preinstall`, `install`, `postinstall`, `preprepare`, `prepare`, `postprepare`,
+`prepublish`, `prepublishOnly`, `prepack`, `postpack`, `dependencies` or
+`pnpm:devPreinstall` (the names pnpm 10, which CI installs, runs for a workspace project
+during an install, plus those #835 names). There is no allowlist: an install-time need
+becomes an explicit, pinned CI step. No `.pnpmfile.cjs` or `.pnpmfile.mjs` may exist, and
+no `pnpmfile`, `globalPnpmfile` or `configDependencies` setting may appear in
+`pnpm-workspace.yaml` or an `.npmrc`. A workspace package that is not a plain directory
+name fails the check. `InstallTimeCode` in `test/ci-hygiene/test_ci_plan.py` runs the
+class-hunt test against a copy of the repo with each probe added (a `prepare` script
+writing `script-shell`, a bare `install` script, the viewer's `prepare`, a root pnpmfile)
+and each must fail it. Not covered: build scripts of third-party dependencies (pnpm 10 runs
+none unless a setting such as `onlyBuiltDependencies` allows it; today it reports
+"Ignored build scripts: esbuild"), and code that a pinned command itself runs (such as
+`scripts/generate-theme.mjs` inside `Lint`).
 
 **Cost.** A PR now takes two macOS runners instead of one, so it is exposed twice to a
 no-runner cancellation (below). Re-run the cancelled shard; `check (macos-latest)` re-runs
