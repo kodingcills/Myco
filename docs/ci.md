@@ -319,10 +319,15 @@ a workflow change that breaks one fails CI. Rule list and rationale:
   guard`) must be reported by exactly one job, in one workflow file under
   `.github/workflows/`, in one matrix combination. A second job or workflow that
   reports a required name, even a trivially green one, fails the check. Matrix values,
-  `include`, `exclude` and `${{ matrix.<key> }}` name templates are expanded; any other
-  expression in a job name, or a matrix that is not literal (an expression anywhere in
-  its values, `include` or `exclude`, or an `exclude` entry that names no axis), counts
-  as matching any text, so a job whose name could render to a required name fails too.
+  `include`, `exclude` and `${{ matrix.<key> }}` name templates are expanded, with the
+  key read in any letter case as GitHub reads it. Wherever the check cannot render a name
+  exactly it fails closed: any other expression in a job name, a matrix key the
+  combination does not hold, an expression whose end is not certain (one holding a quoted
+  string runs to the last `}}` in the name), and a matrix that is not literal (an
+  expression anywhere in its values, `include` or `exclude`, an `exclude` entry that names
+  no axis, keys that differ only in letter case, or values a comparison could confuse,
+  such as `1` and `true`) count as matching any text, so a job whose name could render to
+  a required name fails too.
   A job whose `name` is missing, null or blank is named by its job id. Names compare
   case-insensitively. Like the other rules here it runs in `ci hygiene (workflows)`,
   which is not a required check: a reviewer must not merge past it red.

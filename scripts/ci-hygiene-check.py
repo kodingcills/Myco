@@ -40,8 +40,12 @@ Rules:
                         so a second job reporting a required name (a trivially green
                         one, say) could stand in for the real one. Matrix expansions
                         (values, `include`, `exclude`) and `${{ matrix.<key> }}` name
-                        templates are rendered. Any other expression in a job name, or
-                        a matrix the script cannot resolve, matches any text: a job
+                        templates are rendered (the key in any letter case, as GitHub
+                        reads it). Wherever the script cannot render a name exactly it
+                        fails closed: any other expression in a job name, a matrix key
+                        a combination does not hold, an expression whose end is not
+                        certain (one holding a quoted string runs to the last `}}`), and
+                        a matrix the script cannot resolve all match any text, and a job
                         whose name could then render to a required name fails. Names
                         compare case-insensitively, so a case variant also fails.
 
@@ -77,8 +81,8 @@ READ_ONLY = {"read", "none"}
 # attribution-guard.yml reports.
 REQUIRED_CHECKS_FILE = os.path.join("scripts", "ci-required-checks.json")
 EXTRA_REQUIRED = ("attribution guard",)
-EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
-MATRIX_REF = re.compile(r"^\s*matrix\.([A-Za-z0-9_-]+)\s*$")
+# GitHub's context names ignore letter case: `Matrix.OS` reads `matrix.os`.
+MATRIX_REF = re.compile(r"^\s*matrix\.([A-Za-z0-9_-]+)\s*$", re.IGNORECASE)
 # One unresolved part of a job name: it could render to any text.
 ANY = object()
 
@@ -239,11 +243,45 @@ def holds_expression(value: object) -> bool:
     return isinstance(value, str) and "${{" in value
 
 
+def keys_are_ambiguous(matrix: dict, entries: list[dict]) -> bool:
+    """True when two matrix keys differ only in letter case (GitHub's contexts ignore case),
+    or a key is `include`/`exclude` in other letter case: no reading is certain."""
+    spellings: dict[str, set] = {}
+    for key in list(matrix) + [k for e in entries for k in e]:
+        spellings.setdefault(str(key).casefold(), set()).add(key)
+    if any(len(s) > 1 for s in spellings.values()):
+        return True
+    return any(str(k).casefold() in ("include", "exclude") and k not in ("include", "exclude") for k in matrix)
+
+
+def values_are_ambiguous(axes: dict, entries: list[dict]) -> bool:
+    """True when one key holds two scalar values that are not identical but that some
+    comparison could still call equal: `1` and `true`, `1` and `1.0`, `1` and `'1'`, or two
+    strings that differ only in letter case. Include and exclude match values, and how GitHub
+    compares these is not certain, so the matrix fails closed."""
+    by_key: dict[str, list] = {}
+    for key, values in axes.items():
+        by_key.setdefault(str(key).casefold(), []).extend(values)
+    for entry in entries:
+        for key, value in entry.items():
+            by_key.setdefault(str(key).casefold(), []).append(value)
+    for values in by_key.values():
+        scalars = [v for v in values if scalar_text(v) is not ANY]
+        for a, b in itertools.combinations(scalars, 2):
+            identical = type(a) is type(b) and a == b
+            loose = a == b or str(scalar_text(a)).casefold() == str(scalar_text(b)).casefold()
+            if loose and not identical:
+                return True
+    return False
+
+
 def matrix_combos(job: dict) -> list[dict] | None:
     """The job's matrix combinations as GitHub expands them, [{}] for no matrix, or None
     when the matrix is not literal (an expression, or an expression among its values, its
-    `include` or its `exclude`), or has an `exclude` entry that names no axis. None fails
-    closed: every value is then read as able to render any text."""
+    `include` or its `exclude`), has an `exclude` entry that names no axis, has two keys that
+    differ only in letter case, or has values whose comparison is not certain (see
+    `values_are_ambiguous`). None fails closed: every value is then read as able to render
+    any text."""
     if "strategy" not in job:
         return [{}]
     strategy = job["strategy"]
@@ -262,6 +300,8 @@ def matrix_combos(job: dict) -> list[dict] | None:
         return None
     axes = {k: v for k, v in matrix.items() if k not in ("include", "exclude")}
     if not all(isinstance(v, list) for v in axes.values()):
+        return None
+    if keys_are_ambiguous(matrix, include + exclude) or values_are_ambiguous(axes, include + exclude):
         return None
     # An empty exclude entry, or one naming a key that is not an axis, has no reading this
     # checker can trust (it would otherwise drop every combination): fail closed.
@@ -284,31 +324,75 @@ def matrix_combos(job: dict) -> list[dict] | None:
     return originals + added
 
 
+def expressions(template: str) -> list[tuple[int, int, str | None]]:
+    """Each `${{ ... }}` in a name as (start, end, body). The scan for the closing `}}` skips
+    single-quoted strings (`''` is an escaped quote), as GitHub's does. It fails closed where
+    a reading is not certain: an expression holding a quote runs to the LAST `}}` in the name,
+    and an unterminated one runs to the end; both have body None (render as ANY)."""
+    found: list[tuple[int, int, str | None]] = []
+    pos = 0
+    while (start := template.find("${{", pos)) != -1:
+        i, quoted, end = start + 3, False, -1
+        while i < len(template):
+            if template[i] == "'":
+                if quoted and template.startswith("''", i):
+                    i += 2
+                    continue
+                quoted = not quoted
+            elif not quoted and template.startswith("}}", i):
+                end = i + 2
+                break
+            i += 1
+        if end == -1:
+            found.append((start, len(template), None))
+            break
+        body: str | None = template[start + 3:end - 2]
+        if "'" in body:
+            end, body = max(end, template.rfind("}}") + 2), None
+        found.append((start, end, body))
+        pos = end
+    return found
+
+
+def combo_value(combo: dict, key: str) -> object:
+    """`matrix.<key>` from a combination. Contexts ignore letter case, as GitHub's do. A key
+    the combination does not hold is ANY: what GitHub renders for it is not certain."""
+    hits = [v for k, v in combo.items() if str(k).casefold() == key.casefold()]
+    return scalar_text(hits[0]) if len(hits) == 1 else ANY
+
+
 def name_parts(template: str, combo: dict | None) -> list:
     """Render a job name: `${{ matrix.<key> }}` from the combination, anything else ANY."""
     parts: list = []
     pos = 0
-    for m in EXPR.finditer(template):
-        parts.append(template[pos:m.start()])
-        ref = MATRIX_REF.match(m.group(1))
+    for start, end, body in expressions(template):
+        parts.append(template[pos:start])
+        ref = MATRIX_REF.match(body) if body is not None else None
         if ref and combo is not None:
-            parts.append(scalar_text(combo.get(ref.group(1))))
+            parts.append(combo_value(combo, ref.group(1)))
         else:
             parts.append(ANY)
-        pos = m.end()
+        pos = end
     parts.append(template[pos:])
     return parts
+
+
+def only_matrix_refs(template: str) -> bool:
+    """True when every expression in the name is a plain `matrix.<key>` reference."""
+    return all(body is not None and MATRIX_REF.match(body) for _, _, body in expressions(template))
 
 
 def job_check_runs(jid: str, job: dict, where: str) -> list[CheckRun]:
     """Every check run the job reports. A matrix job whose name has no expression gets its
     combination's values appended as ` (v1, v2)`, as GitHub names it. A reusable-workflow
     call reports `<name> / <called job>`. A missing, null or blank `name` falls back to the
-    job id, the reading that keeps the most names in view."""
+    job id, the reading that keeps the most names in view. A matrix job whose name holds an
+    expression other than `matrix.<key>` may or may not get the suffix (not certain), so its
+    name also matches any trailing text."""
     name = job.get("name")
     template = jid if name is None or not str(name).strip() else str(name)
     combos = matrix_combos(job)
-    templated = EXPR.search(template) is not None
+    templated = "${{" in template
     if combos is None:  # an unresolvable matrix: every value is unknown
         parts = name_parts(template, None)
         runs = [CheckRun(where, parts if templated else parts + [" (", ANY, ")"])]
@@ -322,6 +406,8 @@ def job_check_runs(jid: str, job: dict, where: str) -> list[CheckRun]:
                 for i, v in enumerate(values):
                     suffix += ([", "] if i else []) + [v]
                 parts = parts + suffix + [")"]
+            elif combo and not only_matrix_refs(template):
+                parts = parts + [ANY]
             runs.append(CheckRun(where, parts))
     if "uses" in job:
         for run in runs:

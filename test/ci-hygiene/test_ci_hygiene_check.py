@@ -524,6 +524,114 @@ class RequiredCheckUnique(unittest.TestCase):
         v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
         self.assertIn("could be by 1 more", v)
 
+    # Round 3 (verdict B1, B2, N1 to N3).
+
+    def test_a_matrix_reference_in_other_letter_case_reads_the_key(self):
+        # B1: GitHub's contexts ignore letter case, so `matrix.OS` reads `os`. Never `check ()`.
+        shapes = {
+            "upper key": ("check (${{ matrix.OS }})", "        os: [ubuntu-latest]\n"),
+            "mixed key, include-only": ("check (${{ matrix.Os }})", "        include:\n          - os: ubuntu-latest\n"),
+            "context name": ("check (${{ MATRIX.os }})", "        os: [ubuntu-latest]\n"),
+        }
+        for shape, (name, matrix) in shapes.items():
+            with self.subTest(shape=shape):
+                v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": matrix_job(name, matrix)},
+                                         "check (ubuntu-latest)")
+                self.assertIn("reported by 2 check runs, could be by 0 more", v)
+        self.assertEqual(chk.name_parts("check (${{ matrix.OS }})", {"os": "ubuntu-latest"}),
+                         ["check (", "ubuntu-latest", ")"])
+
+    def test_a_matrix_key_the_combination_lacks_could_render_any_text(self):
+        # B1, failing closed: what GitHub renders for a missing key is not certain.
+        wf = matrix_job("check (${{ matrix.arch }}ubuntu-latest)", "        os: [ubuntu-latest]\n")
+        v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+        self.assertIn("could be by 1 more", v)
+        self.assertIs(chk.name_parts("${{ matrix.arch }}", {"os": "x"})[1], chk.ANY)
+
+    def test_matrix_keys_that_differ_only_in_letter_case_are_unresolvable(self):
+        # B1 and N2: `OS` beside `os` has no certain reading, so the matrix fails closed.
+        shapes = {
+            "include key": "        os: [windows-2022]\n        include:\n          - OS: ubuntu-latest\n",
+            "two axes": "        os: [windows-2022]\n        OS: [ubuntu-latest]\n",
+            "exclude key": "        os: [ubuntu-latest, windows-2022]\n        exclude:\n          - OS: windows-2022\n",
+            "include keyword case": "        os: [windows-2022]\n        Include:\n          - os: ubuntu-latest\n",
+        }
+        for shape, matrix in shapes.items():
+            with self.subTest(shape=shape):
+                v = self.assertDuplicate({"ci.yml": CLEAN,
+                                          "extra.yml": matrix_job("check (${{ matrix.os }})", matrix)},
+                                         "check (ubuntu-latest)")
+                self.assertIn("could be by 1 more", v)
+
+    def test_a_closing_brace_pair_inside_a_string_does_not_end_the_expression(self):
+        # B2: the whole name is one expression; it could render `check (ubuntu-latest)`.
+        shapes = {
+            "string literal": "${{ 'check (ubuntu-latest)' || '}}' }}",
+            "with a matrix": "${{ 'check (ubuntu-latest)' || '}}' }}",
+            "escaped quote": "${{ 'it''s }}' && 'check (ubuntu-latest)' }}",
+            "unterminated": "check (${{ 'ubuntu-latest) }} x",
+            "unterminated, no close": "check (${{ inputs.x ",
+        }
+        for shape, name in shapes.items():
+            with self.subTest(shape=shape):
+                wf = (matrix_job(name, "        os: [ubuntu-latest]\n") if shape == "with a matrix"
+                      else green(name))
+                v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+                self.assertIn("could be by 1 more", v)
+        self.assertEqual(chk.expressions("${{ 'a' || '}}' }}"), [(0, 18, None)])
+        self.assertEqual(chk.expressions("x${{ matrix.os }}y${{ b }}"), [(1, 17, " matrix.os "), (18, 26, " b ")])
+        # A quote makes the expression run to the LAST `}}`, the reading that matches the most.
+        self.assertEqual(chk.name_parts("${{ '}}' }} (${{ matrix.os }})", {"os": "u"}), ["", chk.ANY, ")"])
+
+    def test_a_matrix_name_with_another_expression_may_also_get_the_values_suffix(self):
+        # Whether GitHub appends ` (values)` to a name holding a non-matrix expression is not
+        # certain, so the name also matches any trailing text.
+        wf = matrix_job("${{ inputs.p }}check", "        os: [ubuntu-latest]\n")
+        v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+        self.assertIn("could be by 1 more", v)
+        # Without a matrix there is no suffix to add: tif-170's name still passes.
+        code, res, _ = check_tree({"ci.yml": CLEAN, "extra.yml": green("${{ inputs.p }}check")})
+        self.assertEqual(unique_violations(res), [])
+
+    def test_matrix_values_a_comparison_could_confuse_are_unresolvable(self):
+        # N1: Python reads `1 == True`; whether GitHub's exclude does is not certain.
+        for other in ("true", "1.0", "'1'"):
+            with self.subTest(other=other):
+                wf = matrix_job("check (${{ matrix.os }})",
+                                f"        os: [ubuntu-latest]\n        n: [1]\n        exclude:\n"
+                                f"          - n: {other}\n")
+                v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+                self.assertIn("could be by 1 more", v)
+        wf = matrix_job("check (${{ matrix.os }})",
+                        "        os: [windows-2022, ubuntu-latest]\n        exclude:\n          - os: Ubuntu-Latest\n")
+        self.assertIn("could be by 1 more",
+                      self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)"))
+        self.assertIsNone(chk.matrix_combos({"strategy": {"matrix": {"n": [1], "exclude": [{"n": True}]}}}))
+        # Identical values are fine.
+        self.assertEqual(chk.matrix_combos({"strategy": {"matrix": {"n": [1, 2], "exclude": [{"n": 2}]}}}),
+                         [{"n": 1}])
+
+    def test_an_include_entry_re_adds_an_excluded_combination(self):
+        # N3 (W9): GitHub applies exclude before include.
+        wf = matrix_job("check (${{ matrix.os }})",
+                        "        os: [ubuntu-latest, windows-2022]\n        exclude:\n          - os: ubuntu-latest\n"
+                        "        include:\n          - os: ubuntu-latest\n")
+        self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+
+    def test_a_non_mapping_entry_or_non_list_axis_is_unresolvable(self):
+        # N3 (W10, W11).
+        shapes = {
+            "include entry": "        include:\n          - ubuntu-latest\n",
+            "exclude entry": "        os: [ubuntu-latest, windows-2022]\n        exclude:\n          - ubuntu-latest\n",
+            "axis": "        os: ubuntu-latest\n",
+        }
+        for shape, matrix in shapes.items():
+            with self.subTest(shape=shape):
+                v = self.assertDuplicate({"ci.yml": CLEAN,
+                                          "extra.yml": matrix_job("check (${{ matrix.os }})", matrix)},
+                                         "check (ubuntu-latest)")
+                self.assertIn("could be by 1 more", v)
+
     def test_a_missing_or_malformed_required_list_is_an_error_not_a_pass(self):
         for required in (None, "{not json", "[]", '{"required": []}', '{"required": "lint"}',
                          '{"required": [1]}', '{"required": [" "]}'):
