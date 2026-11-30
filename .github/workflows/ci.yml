@@ -45,7 +45,6 @@ jobs:
       safety: ${{ steps.plan.outputs.safety }}
       related: ${{ steps.plan.outputs.related }}
       affected_all: ${{ steps.plan.outputs.affected_all }}
-      agent_macos: ${{ steps.plan.outputs.agent_macos }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -531,31 +530,8 @@ jobs:
         if: env.RUN == 'true'
         run: pytest -v
 
-  # Not required. CI speed (#678): on PRs it waited up to 19.5 min for a macOS runner (PR
-  # #642's run 45970632580, then 17 s of tests) and was the last job to finish. It runs on
-  # every push to main, and on a PR only when the plan says agent/ or the workflows
-  # changed (or the plan did not succeed). Results stay on every main run.
-  agent-macos:
-    name: myco-agent tests (macos-latest)
-    needs: plan
-    if: ${{ !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.agent_macos != 'false') }}
-    runs-on: macos-latest
-    # TIF-256: macOS runs took at most 0.9 min once a runner had them; see `check`.
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: agent
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: "3.12"
-      - name: Install
-        run: pip install -e . pytest
-      - name: Test
-        run: pytest -v
+  # `myco-agent tests (macos-latest)` (not required) runs in macos-post-merge.yml, on pushes
+  # to main and nightly, never on a PR (macOS queue relief, #678).
 
   # TIF-119: the in-guest agent's file-grant confinement (RT-015 read, RT-017 write)
   # is `cfg(target_os = "linux")`, so on the macOS dev host those tests compile to
@@ -818,43 +794,8 @@ jobs:
           path: ${{ runner.temp }}/newcomer-path
           if-no-files-found: ignore
 
-  # TIF-265 track D: the newcomer path on macOS (#672). The same live test on a clean macOS
-  # runner with only the documented prerequisites (Node 24, pnpm 10; no LibreOffice, which
-  # init skips off Linux): setup.md's `macos` clone block, the setup.md quickstart and the
-  # README quickstart as written, with a fresh HOME; then a simulated df-s01 task on the mock
-  # desktop must get verified / refuted through the written .mcp.json. Timed, same budget.
-  # $0: no model, no secrets, no VM. Not required; same plan condition as the Linux job.
-  newcomer-path-macos:
-    name: newcomer path (macos-latest)
-    needs: plan
-    if: ${{ !cancelled() && (needs.plan.result != 'success' || (needs.plan.outputs.mode != 'targeted' && needs.plan.outputs.mode != 'docs' && needs.plan.outputs.mode != 'affected') || needs.plan.outputs.linux_path != 'false') }}
-    runs-on: macos-latest
-    timeout-minutes: 20
-    env:
-      MYCO_NEWCOMER_PATH_REQUIRED: "1"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 24
-      - name: Install pnpm
-        run: npm install -g pnpm@10
-      # The harness side only (vitest, the MCP client). The product under test is the fresh
-      # clone the test makes and installs from its own docs.
-      - name: Install the harness
-        run: pnpm install --frozen-lockfile
-      - name: Newcomer path (fresh clone, documented commands only, timed)
-        env:
-          MYCO_NEWCOMER_REPORT: ${{ runner.temp }}/newcomer-path-macos/report.json
-        run: pnpm exec vitest run test/init/newcomer-path.test.ts
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: newcomer-path-macos
-          path: ${{ runner.temp }}/newcomer-path-macos
-          if-no-files-found: ignore
+  # `newcomer path (macos-latest)` (not required) runs in macos-post-merge.yml, on pushes to
+  # main and nightly, never on a PR (macOS queue relief, #678).
 
   # Track L (safe parallelism): N disposable Linux desktops in parallel on the unprivileged
   # `linux-plain` backend (private root and HOME, own process group, own Xvfb), real
