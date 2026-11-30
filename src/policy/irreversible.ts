@@ -18,15 +18,17 @@
  * never the class, the label or the rule.
  *
  * FAIL CLOSED BY SHAPE. `none` is returned in exactly two places: a navigation key (arrows, Home,
- * End, Page Up/Down, Tab, Escape, Insert, F2) or an allowed Ctrl/Meta chord other than paste in a
+ * End, Page Up/Down, Tab, Escape, Insert, F2; typed text that is empty or only tabs counts as the
+ * Tab key) or an allowed Ctrl/Meta chord other than paste in a
  * file manager or unknown app, which commit nothing wherever focus is; and a gesture whose (act,
  * role, app) combination is on the closed allow-list `KNOWN_SAFE` AND whose readings name nothing
  * irreversible. Every other path returns a class or `uncertain`. In order, for one gesture:
  *
  *   1. No reading of the target (`null`, or not exactly the closed shape): `uncertain`.
  *   2. A role on none of the closed role lists: `uncertain`, for every gesture.
- *   3. For a click, Enter or Space: the label is consulted whatever the role (a list item, a
- *      static-text leaf or a dialog labelled "Delete" holds). Every reading of the label is
+ *   3. For a click or Enter: the label is consulted whatever the role (a list item, a static-text
+ *      leaf, a text entry or a dialog labelled "Delete" holds); for Space, whatever the role but
+ *      text, where Space types a space. Every reading of the label is
  *      tried (see "Labels"); any irreversible word in any reading names the class, wherever it
  *      sits in the label ("Save draft and send" is `send`). A label that is not printable ASCII
  *      after normalisation is `uncertain`. A generic confirm ("OK", "Yes", ...) is judged by its
@@ -626,9 +628,10 @@ function judge(act: Act, target: ControlInfo | null, app: AppContext): Irreversi
   const role = roleKey(target.role);
   if (!KNOWN_ROLES.has(role)) return "uncertain";
   const activates = act === "click" || act === "enter" || act === "space";
-  // A click or Space in text places the caret or types a space: the field's name is not a command.
+  // The label is consulted for every click and Enter, whatever the role (a hit-test can report a
+  // button as an entry). Only Space in text, which types a space, skips the field's name.
   const isText = TEXT.has(role);
-  if (activates && !(isText && act !== "enter")) {
+  if (activates && !(isText && act === "space")) {
     const danger = labelDanger(target, app, act === "enter" && !ACTIVATABLE.has(role));
     if (danger !== null) return danger;
   }

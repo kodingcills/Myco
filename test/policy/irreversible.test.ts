@@ -684,6 +684,12 @@ describe("#905 round 2: the verdict's blockers hold", () => {
     expect(on(CLICK, { role: "static text", text: "Pay now" }, "browser")).toBe("pay");
     for (const role of ["label", "cell", "tab", "tree item", "panel", "heading", "check box"])
       expect(on(CLICK, { role, text: "Send" }, "mail")).toBe("send");
+    // Text roles too: a hit-test can report a button as an entry, so a click consults the label.
+    for (const role of ["entry", "text", "textarea", "document text", "terminal"])
+      expect(on(CLICK, { role, text: "Send" }, "mail")).toBe("send");
+    expect(on(CLICK, { role: "entry", text: "Delete_forever" }, "browser")).toBe("delete");
+    // Space in text types a space: the field's name is not read as a command.
+    expect(on(key("space"), { role: "entry", text: "Send to" }, "mail")).toBe("none");
     expect(
       await forwarded(
         { kind: "click", ref: "r" },
@@ -978,8 +984,11 @@ describe("#905 property: random (role, gesture, label, app) tuples", () => {
       const activates = actsOf(g).some((a) => a !== "delete" && a !== "plain");
       if (activates) {
         const readings = labelReadings(t.text);
-        // A click or Space in text places the caret or types: the field's name is not a command.
-        const textRole = TEXT_ROLES.includes(roleKey(t.role)) && !actsOf(g).includes("enter");
+        // Only Space in text (which types a space) skips the field's name; a click or Enter
+        // consults it whatever the role.
+        const textRole =
+          TEXT_ROLES.includes(roleKey(t.role)) &&
+          actsOf(g).every((a) => a === "space" || a === "plain" || a === "delete");
         if (!textRole) {
           // ASCII, and no reading names an irreversible word.
           expect(readings, where).not.toBeNull();

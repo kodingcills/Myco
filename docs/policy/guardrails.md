@@ -256,16 +256,18 @@ async wrappers (`AdapterSense` on `policedAppAdapter`, `DesktopSense` on
 | `publish` | Publish, Share, Post, Tweet, Make public |
 
 It fails closed by shape. `none` (forward) comes from exactly two places: a navigation key
-(arrows, Home, End, Page keys, Tab, Escape, Insert, F2) or a chord on the chord allow-list
-(clipboard, undo, formatting; a paste in a file manager or an unknown app excepted), which
-commit nothing wherever focus is; and a gesture whose (act, role, app) combination is on the
+(arrows, Home, End, Page keys, Tab, Escape, Insert, F2; typed text that is empty or only tabs
+counts as the Tab key) or a chord on the chord allow-list (clipboard, undo, formatting; a paste
+in a file manager or an unknown app excepted), which commit nothing wherever focus is; and a
+gesture whose (act, role, app) combination is on the
 closed allow-list `KNOWN_SAFE` and whose readings name nothing irreversible. Everything else is a
 class or `uncertain`, and the rule matches `uncertain` like any class. In particular:
 
 - An unread target, or a role on none of the closed role lists, is `uncertain` for every
   gesture, clicks and keys alike.
-- For a click, Enter or Space the label is consulted whatever the role: a list item, a
-  static-text leaf, a tab or a dialog labelled "Delete" holds as `delete`. Three readings of the
+- For a click or Enter the label is consulted whatever the role: a list item, a static-text
+  leaf, a tab, a text entry or a dialog labelled "Delete" holds as `delete`. For Space it is
+  consulted on every role but text, where Space types a space. Three readings of the
   label are tried (mnemonic markers removed, `&` and `_` read as word breaks, camel case split),
   and an irreversible word anywhere in any reading names the class, so `Delete_forever`,
   `Send&Close`, `SendEmail`, "Save draft and send" and "Cancel and delete draft" all hold.
@@ -282,8 +284,9 @@ class or `uncertain`, and the rule matches `uncertain` like any class. In partic
 - Enter in a one-line entry in a mail, chat or browser app, or in a chat composer, is `send`;
   in a browser's multi-line composer it is `uncertain`; in an entry inside a dialog, in a menu,
   in a terminal or in an unknown app it is `uncertain`.
-- The Delete key is `none` only in text or on a cell of a document or spreadsheet; on any other
-  item or control it is `delete`, and on an unread or unknown target `uncertain`.
+- The Delete (or Backspace) key is `none` only in text or on a cell of a document or
+  spreadsheet; on any other item or control it is `delete`, and on a container, a menu, or an
+  unread or unknown target `uncertain`.
 - A plain key is `none` only in text, or on an item in a file manager, document or spreadsheet
   (type-ahead). On a menu (a mnemonic), a button (a dialog mnemonic), or an item in mail, chat,
   a browser or an unknown app (single-key shortcuts) it is `uncertain`.
