@@ -81,9 +81,17 @@ The rule that harness faults are never agent outcomes holds here as follows.
   tripped it (for example `integrity:oracle-source-missing, reader:unreadable,
   STATE_UNREADABLE`). Any other harness fault records the error's name only.
 
-  `STATE_CORRUPT`, `ORACLE_ERROR` and `ORACLE_INVALID_OUTPUT` are not on that list: the
-  first is the gate's reading of the document the agent saved, and the other two are
-  scored with cause `oracle`. An `ungradable` grade is not covered here (open, #908 N3).
+  `STATE_CORRUPT`, `ORACLE_ERROR` and `ORACLE_INVALID_OUTPUT` are not on that list. The
+  first is the gate's reading of the document the agent saved. The other two are scored
+  with cause `oracle` only when the grader passes the document; when the grader fails it
+  (for example on a naive trial), the row is scored with cause `agent`. An `ungradable`
+  grade is not covered here (open, #908 N3).
+
+  **Known gap:** oracle errors (`ORACLE_ERROR`, `ORACLE_INVALID_OUTPUT`) on naive trials
+  are currently scored as agent outcomes, not harness faults; see #957. It fails closed (the
+  gate refuses, so no false completion results), but until #957 merges nothing from the
+  recovery suite is reported or counted as evidence, and Track K's first measured result
+  waits on it.
 - A fault that never fired carries `origin: null` in the raw record.
 - Scoring (`src/faults/recovery/record.ts`): a harness-fault row is ineligible, has cause
   `harness`, is listed in `summary.harnessFaults`, and is in no rate's numerator or
