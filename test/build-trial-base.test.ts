@@ -595,11 +595,17 @@ describe("guest-maintenance.ps1 error mode and idle loop (exact)", () => {
  * round 1 D1: the read-only `state` stage is the first stage, so code placed in its region after an
  * early closing brace would run for every later stage; it is pinned exactly as well. With the preamble
  * and all seven stages pinned, every comment-stripped code line of the script is pinned.
+ * #886 round 2 D1: "code line" means a line as PowerShell splits them. A lone carriage return ends a
+ * line (and a `#` comment) in PowerShell, so `# text<CR>code` is a comment plus a line of code. The
+ * lines are split on CR, LF and CRLF here, and the script must be plain ASCII with LF line ends only,
+ * so nothing can hide behind a comment. A `#requires` comment is a directive, so it is banned too.
+ * What this proves: no code line can be added, removed or changed (beyond leading and trailing
+ * whitespace) without failing a test. Comment lines that start with `#` are still free text.
  */
 describe("guest-maintenance.ps1 preambles, helpers and every build stage (exact, #571)", () => {
   const ps = readFileSync(join(ROOT, "scripts", "trial-base", "guest-maintenance.ps1"), "utf8");
   const code = ps
-    .split("\n")
+    .split(/\r\n|\r|\n/)
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith("#"));
   const isStage = (l: string) => l.startsWith("if ($Stage -eq");
@@ -622,6 +628,18 @@ describe("guest-maintenance.ps1 preambles, helpers and every build stage (exact,
     "if ($counted.Count -eq 0 -and $cpu -lt 15) { $quiet++ } else { $quiet = 0 }",
     "}",
   ];
+
+  it("the script is plain ASCII with LF line ends only and has no #requires directive (#886 round 2 D1)", () => {
+    // A lone CR is a PowerShell line terminator: `#<CR>code` would hide code from the `#` filter.
+    expect(ps).not.toMatch(/\r/);
+    // Only tab, LF and printable ASCII, so no other line or space character can hide code either.
+    expect(ps).not.toMatch(/[^\t\n\x20-\x7e]/);
+    const requires = ps
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => /^#\s*requires/i.test(l));
+    expect(requires).toEqual([]);
+  });
 
   it("the stages are exactly the seven, in order, and each ends with its exit and closing brace", () => {
     expect(code.filter(isStage)).toEqual(
