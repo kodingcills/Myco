@@ -6,8 +6,9 @@ container, image pull, paid API or model call was used to write it.
 **The short answer.**
 - **Windows, as R1 runs it today:** a pilot trial takes a median 255 s. About 130-150 s of that
   is Windows cold-booting, and about 92 s is redeploying the agent and seeding the document.
-- **Windows floor, cold-boot rule kept:** about 140-165 s per trial plus agent time. The boot
-  is the floor, and baking the agent in (#753) is the only big cut left.
+- **Windows floor, cold-boot rule kept:** about 140-165 s per trial plus agent time [arith,
+  §4 "trial total"]. The boot is the floor, and baking the agent in (#753) is the only big cut
+  left.
 - **Windows floor, with a RAM-state restore:** we have measured about 8 s. That breaks the
   cold-reset rule, it wedged UTM under rapid cycling, and it needs a lead ruling and a Q4
   fidelity pass.
@@ -241,8 +242,12 @@ None of them makes a model call or spends money.
   save/restore API cannot reach our Windows guest. **[vendor]**
 - **Firecracker:** no. It "supports Linux host and guest operating systems as well as OSv guests"
   (<https://github.com/firecracker-microvm/firecracker/blob/e9783a0434caff3137159bc7206c76c8b06057d9/FAQ.md>,
-  "What operating systems are supported by Firecracker?", lines 78-83). It also needs KVM on the
-  host (`README.md:24` at the same commit). **[vendor]**
+  "What operating systems are supported by Firecracker?", lines 78-83). Its VMM "uses the Linux
+  Kernel Virtual Machine (KVM) to create and run microVMs" (`README.md:23-24` at the same
+  commit). The only other mode is a guest run "as a Nitro Sandbox, isolated by the AWS Nitro
+  System instead of KVM" (`README.md:25-26`), which is launched from inside an Amazon EC2
+  instance (Firecracker's `docs/nitro-sandboxes/README.md:3-4`, same commit). That is neither this Mac nor within #895's
+  no-spend rule, so it is out of scope here. **[vendor]**
 - **QEMU (which UTM uses here):** yes. QEMU offers two RAM-state paths. **[vendor]**
   - `savevm`/`loadvm` internal VM snapshots. They hold "CPU state, RAM, device state and the
     content of all the writable disks". The VM state is stored inside the first writable qcow2
@@ -252,11 +257,11 @@ None of them makes a model call or spends money.
     "in particular USB" (`images.rst` L77-L83).
   - Migration to a file and back: `-incoming file:filename[,offset=…]`
     ([`qemu-options.hx` L5487-L5489](https://gitlab.com/qemu-project/qemu/-/blob/9751c62358073580cbf330a4df22077a7c6a407c/qemu-options.hx#L5487-5489)).
-    Optionally with `mapped-ram` and `multifd`, which write RAM pages "to fixed offsets" in the
-    file and allow O_DIRECT. The docs call mapped-ram best for non-live snapshots of large-RAM VMs
+    Optionally with `mapped-ram` and `multifd`, which put pages "at fixed offsets" in the
+    file (L16) and allow O_DIRECT. The docs call mapped-ram best for non-live snapshots of large-RAM VMs
     ([`docs/devel/migration/mapped-ram.rst` L4-L19, L35-L36, L51-L56, L73-L76](https://gitlab.com/qemu-project/qemu/-/blob/9751c62358073580cbf330a4df22077a7c6a407c/docs/devel/migration/mapped-ram.rst#L4-76)).
   - Disk-only alternatives: **internal** qcow2 snapshots, which is today's reset (`docs/eval-runbook.md:340`),
-    and **external** snapshots, an overlay on a read-only `backing_file`
+    and **external** snapshots, an overlay on a `backing_file`, the "File name of a base image"
     ([`qemu-block-drivers.rst.inc` L53-L55](https://gitlab.com/qemu-project/qemu/-/blob/9751c62358073580cbf330a4df22077a7c6a407c/docs/system/qemu-block-drivers.rst.inc#L53-55);
     [`docs/interop/live-block-operations.rst` L47-L63](https://gitlab.com/qemu-project/qemu/-/blob/9751c62358073580cbf330a4df22077a7c6a407c/docs/interop/live-block-operations.rst#L47-63)).
     Either way the restore is already about 2-3 s here. The boot is the cost.
@@ -266,13 +271,14 @@ None of them makes a model call or spends money.
 | path | time | what it assumes | kind |
 |---|---|---|---|
 | cold boot, cold rule kept (today) | reset ~140-165 s; first SSH 122-169 s | disk-only restore + full cold boot on this Mac. No technique in scope beats the boot | [ours] |
-| "fast" boot on the same disk | first SSH 13-19 s; reset 25-34 s | a UTM config write first. Different guest state, mechanism unknown, refused by the guard | [ours] |
+| "fast" boot on the same disk | first SSH 13-19 s; reset 25-34 s (25-27 s: `tif-98-fast-reset-2026-11-26/README.md:18-20`; 27-34 s: `tif-98-trial-base-v2-2026-11-26-run2/README.md:58`) | a UTM config write first. Different guest state, mechanism unknown, refused by the guard | [ours] |
 | RAM-state restore via UTM's live path | 8.3-8.6 s (42-58 s under load) | rule C relaxed by the lead; Q4 fidelity pass; the UTM wedge solved (Q3); clock, entropy and identity fixed after restore (Q3) | [ours] |
 | RAM-state restore on Linux/KVM with lazy page loading | **not measured; no source verified** | a Linux KVM host (not this Mac), Windows guest state restored lazily. Sub-second would rest on Linux-guest serverless results only | UNVERIFIED |
 
 **Verdict:** the credible Windows floor is **about 8 s**, and only with RAM-state restore and its
-three preconditions. Under today's cold rule, the floor is the cold boot, about 130-150 s on this
-Mac. "About 1 s" for Windows has no support in our data or in any source I could verify.
+three preconditions. Under today's cold rule, the floor is the cold boot (122-169 s to the first
+SSH answer over 25 boots on this Mac), which puts a trial at about 140-165 s plus agent once
+#753 removes the deploy [arith, §4 "trial total"]. "About 1 s" for Windows has no support in our data or in any source I could verify.
 
 ### 3.2 Linux
 
@@ -281,7 +287,7 @@ Mac. "About 1 s" for Windows has no support in our data or in any source I could
 | fresh container (fleet today) | **1.09 s** median to Calc painted (1.21 max) | container isolation, not a VM; warm image cache; idle desktop; plain X11 image | [ours] |
 | Firecracker cold boot + same desktop userspace | ≤125 ms to guest `/sbin/init`, plus about 1 s of desktop start ≈ **1.1-1.2 s** | the vendor's ≤125 ms is for a "minimal kernel and root file system" with the serial console disabled ([`SPECIFICATION.md` L37-L42](https://github.com/firecracker-microvm/firecracker/blob/e9783a0434caff3137159bc7206c76c8b06057d9/SPECIFICATION.md#L37-L42)); VMM start 6-60 ms wall, about 12 ms typical (`L13-L17`); a desktop rootfs is bigger; KVM host | [vendor] + [arith] |
 | Firecracker snapshot restore (desktop already up) | **no vendor figure** | the memory file is `MAP_PRIVATE`-mapped and loaded on demand, "very fast snapshot loading times" ([`snapshot-support.md` L83-L91](https://github.com/firecracker-microvm/firecracker/blob/e9783a0434caff3137159bc7206c76c8b06057d9/docs/snapshotting/snapshot-support.md#L83-L91)); "performance depends on the memory size, vCPU count and emulated devices count" (`L115-L119`); high latency on cgroups v1 (`L128-L131`); the clock must be fixed after resume (`L529-L534`); duplicate identity and entropy across clones (`L608-L618`) | [vendor] |
-| restore cost penalties from page faults | REAP (ASPLOS'21, arXiv:2101.09355): a snapshot-started function is slower because of page faults, and prefetching the recorded working set cuts cold starts by an average 3.7× | UNVERIFIED: arxiv.org was refused, so these figures come from a search-result summary, not the page text | [paper] UNVERIFIED |
+| restore cost penalties from page faults | REAP (ASPLOS'21, arXiv:2101.09355, <https://arxiv.org/abs/2101.09355>; arXiv version not checked): a snapshot-started function is slower because of page faults, and prefetching the recorded working set cuts cold starts by an average 3.7× | UNVERIFIED: arxiv.org was refused, so these figures come from a search-result summary, not the page text | [paper] UNVERIFIED |
 | Firecracker NSDI'20 boot and density | (not quoted) | UNVERIFIED: usenix.org was refused | [paper] UNVERIFIED |
 | Apple Virtualization save/restore (Linux guest on the Mac) | **no vendor figure** | macOS 14+. Save works only on a paused VM; restore works only into a stopped VM and leaves it paused; the configuration must pass `validateSaveRestoreSupport()` ([save](https://developer.apple.com/documentation/virtualization/vzvirtualmachine/savemachinestateto(url:completionhandler:).md) L46-L50; [restore](https://developer.apple.com/documentation/virtualization/vzvirtualmachine/restoremachinestatefrom(url:completionhandler:).md) L44-L56; [validate](https://developer.apple.com/documentation/virtualization/vzvirtualmachineconfiguration/validatesaverestoresupport().md) L30-L35) | [vendor] |
 
@@ -308,7 +314,7 @@ otherwise. All targets are projections.
 | fixed sleeps (OSWorld runner, fleet path only) | 60 s + 20 s (`lib_run_single.py` L27, L65); 0 s on the Windows pilot and in WAA's `run_single_example` | **yes** | ~1 s readiness + N s save-stability | readiness and save-stability probes (#752) | parity MATCH; a late save becomes a harness fault, not an agent failure |
 | agent (model) | 5.3 s pilot (not representative); C1 episode 69.0 s median (committed rows) | no (it is the work) | unchanged | out of Q1 scope | — |
 | post (capture, gate, ledger) | ~1.4 s (plan, derived) | no | ~1.4 s | none | — |
-| **trial total** | **255 s** pilot median | — | **cold rule kept: ~150-165 s + agent [arith]. RAM restore: ~8 s + seed + agent [arith]** | #753, then a lead decision on RAM restore | the rows above |
+| **trial total** | **255 s** pilot median | — | **cold rule kept: about 140-165 s + agent [arith]:** reset 140-163 s (pilot 140-161, `trial-base-v2` 140-163 at `eval-runbook.md:537-541`) + post ~1.4 s = 141.4-164.4 s, plus the unmeasured token, `ping`, sha check and seed. **RAM restore: ~8 s + seed + agent [arith]** | #753, then a lead decision on RAM restore | the rows above |
 
 Linux fleet, for comparison: a fresh container to Calc painted takes **1.09 s** median
 (`fleet-first-numbers-2026-11-27/results.md:35`). Deploy is 0. The OSWorld runner adds 80 s of
