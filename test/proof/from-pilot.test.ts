@@ -53,19 +53,33 @@ const hooks = vi.hoisted(() => ({
    * through unchanged. Each hook removes itself when it runs.
    */
   beforeExists: new Map<string, () => void>(),
+  /** The same, on `lstatSync` (#1005 B6: the attempt ledger is looked up with `lstat`). */
+  beforeLstat: new Map<string, () => void>(),
 }));
 
 vi.mock("node:fs", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:fs")>();
-  const existsSync = ((p: unknown) => {
-    const h = hooks.beforeExists.get(String(p));
+  const runHook = (map: Map<string, () => void>, p: unknown) => {
+    const h = map.get(String(p));
     if (h !== undefined) {
-      hooks.beforeExists.delete(String(p));
+      map.delete(String(p));
       h();
     }
+  };
+  const existsSync = ((p: unknown) => {
+    runHook(hooks.beforeExists, p);
     return real.existsSync(p as string);
   }) as typeof real.existsSync;
-  return { ...real, default: { ...real, existsSync }, existsSync };
+  const lstatSync = ((p: unknown, ...rest: unknown[]) => {
+    runHook(hooks.beforeLstat, p);
+    return (real.lstatSync as (...a: unknown[]) => unknown)(p, ...rest);
+  }) as typeof real.lstatSync;
+  return {
+    ...real,
+    default: { ...real, existsSync, lstatSync },
+    existsSync,
+    lstatSync,
+  };
 });
 
 /** A small simulated run: the first `n` trials of the reviewed config. */
@@ -934,6 +948,120 @@ describe("export-pilot: a raced link to the run never gets a write into the run 
     );
   });
 
+  /**
+   * #1005 B6: a real directory at the link's place, renamed there from `parked` (so it keeps its
+   * device and inode), and renamed back to `parked` before a link to the real run is put there.
+   */
+  const toDir = (l: ReturnType<typeof raceLayout>, parked: string) => {
+    rmSync(l.lnk);
+    renameSync(parked, l.lnk);
+  };
+  const toLinkFromDir = (l: ReturnType<typeof raceLayout>, parked: string) => {
+    renameSync(l.lnk, parked);
+    symlinkSync(l.dir, l.lnk);
+  };
+  /** The real path the run is pinned at while a real directory stands at the link's place. */
+  const pinnedAt = (l: ReturnType<typeof raceLayout>) =>
+    join(realpathSync.native(dirname(l.lnk)), basename(l.lnk));
+  const B6_REFUSAL = {
+    ok: false,
+    code: "PROOF_PILOT_OUT",
+    message: "PROOF_PILOT_OUT: an input file was not read from the pinned run directory",
+  };
+
+  it("B6 (#1005): the run an empty real directory when it is checked and pinned, a link to the real run for the progress ledger, the same directory again for the write: refused at that read, nothing lands", () => {
+    const l = raceLayout();
+    const parked = join(dirname(l.lnk), "empty-dir");
+    mkdirSync(parked);
+    const anchorBefore = readdirSync(l.anchorDir).sort();
+    toDir(l, parked);
+    // The path roots alone pass: the directory at the link's place is not the real run.
+    expect(codeOf(() => assertPilotOutside(l.lnk, l.out))).toBe("no refusal");
+    // The verifier's interleaving: at head before B6 the progress ledger was read through the
+    // link from the real run, and the directory was back (same inode) for the write.
+    hooks.beforeExists.clear();
+    hooks.beforeExists.set(join(pinnedAt(l), PROGRESS_FILE), () => toLinkFromDir(l, parked));
+    hooks.beforeExists.set(anchorPathFor(l.lnk), () => toDir(l, parked));
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+    const ran = [...hooks.beforeExists.keys()];
+    hooks.beforeExists.clear();
+    expect(JSON.parse(r.out)).toEqual(B6_REFUSAL);
+    // The read through the link happened (its hook ran) and the command stopped there.
+    expect(ran).toEqual([anchorPathFor(l.lnk)]);
+    expect(existsSync(l.out)).toBe(false);
+    expect(readdirSync(l.anchorDir).sort()).toEqual(anchorBefore);
+  });
+
+  it("B6 (#1005): the run another run's real directory when pinned, a link to the real run for the progress ledger only, the directory again for every later read and the write: refused at that read, nothing lands", () => {
+    const l = raceLayout();
+    const anchorBefore = readdirSync(l.anchorDir).sort();
+    toDir(l, l.other);
+    hooks.beforeExists.clear();
+    hooks.beforeLstat.clear();
+    hooks.beforeExists.set(join(pinnedAt(l), PROGRESS_FILE), () => toLinkFromDir(l, l.other));
+    // Back before the trials directory is looked up: only the progress ledger's own binding
+    // can refuse this interleaving.
+    hooks.beforeLstat.set(join(pinnedAt(l), "trials"), () => toDir(l, l.other));
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+    const ran = [...hooks.beforeExists.keys(), ...hooks.beforeLstat.keys()];
+    hooks.beforeExists.clear();
+    hooks.beforeLstat.clear();
+    expect(JSON.parse(r.out)).toEqual(B6_REFUSAL);
+    expect(ran).toEqual([join(pinnedAt(l), "trials")]);
+    expect(existsSync(l.out)).toBe(false);
+    expect(readdirSync(l.anchorDir).sort()).toEqual(anchorBefore);
+  });
+
+  it("B6 (#1005): the run another run's real directory when pinned (its progress ledger read there), a link to the real run for the trial files only, the directory again for every later read and the write: refused at that read, nothing lands", () => {
+    const l = raceLayout();
+    const anchorBefore = readdirSync(l.anchorDir).sort();
+    toDir(l, l.other);
+    const trialFile = join(pinnedAt(l), "trials", key(), PILOT_GATE_TASKS_FILE);
+    hooks.beforeExists.clear();
+    hooks.beforeLstat.clear();
+    hooks.beforeExists.set(trialFile, () => toLinkFromDir(l, l.other));
+    // Back before the attempt ledger is looked up (the other run has none): only the trial
+    // files' own binding can refuse this interleaving.
+    hooks.beforeLstat.set(join(pinnedAt(l), PILOT_ATTEMPTS_FILE), () => toDir(l, l.other));
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+    // The hooks that did not run (each removes itself when it runs).
+    const ran = [...hooks.beforeExists.keys(), ...hooks.beforeLstat.keys()];
+    hooks.beforeExists.clear();
+    hooks.beforeLstat.clear();
+    expect(JSON.parse(r.out)).toEqual(B6_REFUSAL);
+    expect(ran).toEqual([join(pinnedAt(l), PILOT_ATTEMPTS_FILE)]);
+    expect(existsSync(l.out)).toBe(false);
+    expect(readdirSync(l.anchorDir).sort()).toEqual(anchorBefore);
+  });
+
+  it("B6 (#1005): the same with the link put there right before the attempt ledger is looked up: refused at that read, nothing lands", () => {
+    const l = raceLayout();
+    const anchorBefore = readdirSync(l.anchorDir).sort();
+    toDir(l, l.other);
+    hooks.beforeExists.clear();
+    hooks.beforeLstat.clear();
+    hooks.beforeLstat.set(join(pinnedAt(l), PILOT_ATTEMPTS_FILE), () => toLinkFromDir(l, l.other));
+    hooks.beforeExists.set(anchorPathFor(l.lnk), () => toDir(l, l.other));
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+    const ran = [...hooks.beforeLstat.keys(), ...hooks.beforeExists.keys()];
+    hooks.beforeExists.clear();
+    hooks.beforeLstat.clear();
+    expect(JSON.parse(r.out)).toEqual(B6_REFUSAL);
+    expect(ran).toEqual([anchorPathFor(l.lnk)]);
+    expect(existsSync(l.out)).toBe(false);
+    expect(readdirSync(l.anchorDir).sort()).toEqual(anchorBefore);
+  });
+
+  it("B6 (#1005): undisturbed, another run's real directory at the link's place exports that run (the binding refuses nothing it should not)", () => {
+    const l = raceLayout();
+    toDir(l, l.other);
+    const pilot = pilotProofInput(l.lnk, key());
+    expect(pilot.input.runId).toBe("else-run");
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+    expect(r.code, r.out).toBe(0);
+    expect(JSON.parse(readFileSync(l.out, "utf8")).run.runId).toBe("else-run");
+  });
+
   it("undisturbed: --out in the real run's anchor directory is refused via the link, and allowed for the other run", () => {
     const l = raceLayout();
     const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
@@ -977,7 +1105,10 @@ describe("export-pilot: a raced link to the run never gets a write into the run 
     );
   });
 
-  /** Runs per `file`-mode flipper test (the verifier saw 2-5 landings in 3000 at head). */
+  /**
+   * Runs per `file`- and `dir`-mode flipper test (for `file` the verifier saw 2-5 landings in
+   * 3000 at head; `dir` is rarer, so its deterministic B6 tests above carry the evidence).
+   */
   const FILE_MODE_RUNS = 1500;
   // Each mode flat out and with each state held up to 2 ms (long enough for a whole read). The
   // `file` mode (#1005 B4, the round-3 verifier's) alternates the link with a plain file; it is
@@ -989,6 +1120,19 @@ describe("export-pilot: a raced link to the run never gets a write into the run 
     ["elsewhere", 2, "the link alternates with a link to another run, each held up to 2 ms"],
     ["file", 1, "the link alternates with a plain file, each held up to 1 ms (#1005 B4)"],
     ["file", 2, "the link alternates with a plain file, each held up to 2 ms (#1005 B4)"],
+    // `dir` (#1005 B6, the round-1 verifier's): the link alternates with the other run's real
+    // directory, renamed in and out (same inode), so a pin can see the directory, a read the
+    // link, and the write the directory again.
+    [
+      "dir",
+      0.5,
+      "the link alternates with another run's real directory, each held up to 0.5 ms (#1005 B6)",
+    ],
+    [
+      "dir",
+      1,
+      "the link alternates with another run's real directory, each held up to 1 ms (#1005 B6)",
+    ],
   ];
   for (const [mode, dwellMs, what] of modes) {
     it(`real concurrent flipper, ${what}: every write into the real run's anchor directory read only the other run`, async () => {
@@ -996,7 +1140,7 @@ describe("export-pilot: a raced link to the run never gets a write into the run 
       const anchorBefore = readdirSync(l.anchorDir).sort();
       const stop = join(l.anchorDir, "..", "stop");
       const b = mode === "file" ? l.decoy : l.other;
-      const runs = mode === "file" ? FILE_MODE_RUNS : 400;
+      const runs = mode === "file" || mode === "dir" ? FILE_MODE_RUNS : 400;
       const flipper = await startFlipper(l.lnk, mode, l.dir, b, stop, dwellMs);
       const tally = new Map<string, number>();
       const landed: string[] = [];

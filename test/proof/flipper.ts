@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "link-flipper.mjs");
 
-export type FlipMode = "absent" | "elsewhere" | "file";
+export type FlipMode = "absent" | "elsewhere" | "file" | "dir";
 
 export interface Flipper {
   /** Stop the flipper, wait for it to exit, and return how many flips it made. */
@@ -18,8 +18,9 @@ export interface Flipper {
 }
 
 /**
- * Start flipping `link` (`mode`: `link -> a` alternating with no entry, `link -> b`, or a plain
- * file with `b`'s bytes), each state held for a random time in [0, `dwellMs`] ms. Resolves
+ * Start flipping `link` (`mode`: `link -> a` alternating with no entry, `link -> b`, a plain
+ * file with `b`'s bytes, or the directory `b` renamed into place and back), each state held for
+ * a random time in [0, `dwellMs`] ms. Resolves
  * once the first flip is done. `stopFile` must not exist yet.
  */
 export function startFlipper(

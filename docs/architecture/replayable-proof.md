@@ -125,8 +125,11 @@ that real path at every check, so an input directory moved away during the comma
 `export-pilot` also resolves the run directory once: its real path must be an existing directory,
 or the command is refused before any run file is read (a run that is a plain file when it is
 resolved is refused, even if a raced link makes it the real run again later, #1005). It reads
-every run file through that real path, and fixes the run's real directory (pinned by device and
-inode) and the anchor directory of that real path. So no link to an input, changed before, during or after the read, lets `--out` land
+every run file through that real path, and refuses a run file whose real path is not the path
+it was read by: a directory at that path (the run, or one above it) that was replaced by a link
+after it was resolved sends a read to another directory, and that read is refused (#1005 B6).
+It fixes the run's real directory (pinned by device and inode) and the anchor directory of that
+real path. So no link to an input, changed before, during or after the read, lets `--out` land
 in a directory `export` or `export-pilot` read from. What still holds only as a limit: the
 window after the last check (Limit, above); a file with several hard links counts only under the
 name its path resolves to; and `report` does not pin its reads, so its inputs are covered by

@@ -8,10 +8,12 @@
  * `trials/`, `trials/<trialKey>/`, the progress ledger and #518's ledger must not be symlinks.
  * The run directory is resolved to its real path once and must be a directory there (else
  * refused, before anything is read); it is pinned by device and inode, and every run file is
- * read through that path, each read pinned too (`readPinned`). `writePilotBundle` is given those
- * directories and the run's anchor directory found from that real path, so a link to the run
- * that changes during the command cannot narrow what `--out` is checked against (#851 round 2
- * B3, #1005 B4). The anchor file itself is found from the run as named, and its read is pinned.
+ * read through that path, each read pinned too (`readPinned`) and refused unless the file's real
+ * path is the path it was read by, so a component of that path that was a directory at the pin
+ * and is a link at the read cannot send a read elsewhere (#1005 B6). `writePilotBundle` is given
+ * those directories and the run's anchor directory found from that real path, so a link to the
+ * run that changes during the command cannot narrow what `--out` is checked against (#851 round
+ * 2 B3, #1005 B4). The anchor file itself is found from the run as named, and its read is pinned.
  *
  * The run directory is the R1 pilot's `--out`, or one corrections A/B arm directory (the same
  * runner writes both). Read, for one trial key:
@@ -177,9 +179,25 @@ export function writePilotBundle(
   replaceFile(out, text, [...pilotRoots(runDir), ...read], "PROOF_PILOT_OUT");
 }
 
-/** Read `path` pinned (`readPinned`), adding the directory it was read from to `roots`. */
-function readInto(path: string, roots: FixedRoot[]): Buffer {
+/**
+ * Refuse (`PIN_CODE`) a pinned read of a run file whose real path is not the path it was read
+ * by (#1005 B6). Every run file is read as a path under the pinned real run directory, so the
+ * two are equal unless a component of that path (the run directory itself, or one above it) was
+ * a directory when it was pinned and a link when the file was opened: the file then came from
+ * another directory, whose anchor directory is not a fixed root.
+ */
+function assertReadAt(root: FixedRoot, path: string): void {
+  if (root.pin?.real !== path)
+    fail(PIN_CODE, "an input file was not read from the pinned run directory");
+}
+
+/**
+ * Read `path` pinned (`readPinned`), adding the directory it was read from to `roots`. A run
+ * file (`inRun`) must be read at `path` itself (`assertReadAt`); the anchor lies outside the run.
+ */
+function readInto(path: string, roots: FixedRoot[], inRun: boolean): Buffer {
   const { bytes, root } = readPinned(path, PIN_CODE);
+  if (inRun) assertReadAt(root, path);
   roots.push(root);
   return bytes;
 }
@@ -196,7 +214,7 @@ function regularFile(path: string, name: string, roots: FixedRoot[]): Uint8Array
     return fail("PROOF_PILOT_EVIDENCE", `${name} is not a regular file`);
   }
   if (!lstatSync(path).isFile()) fail("PROOF_PILOT_EVIDENCE", `${name} is not a regular file`);
-  return new Uint8Array(readInto(path, roots));
+  return new Uint8Array(readInto(path, roots, true));
 }
 
 /**
@@ -206,7 +224,9 @@ function regularFile(path: string, name: string, roots: FixedRoot[]): Uint8Array
  * directory pinned by its device and inode). An entry that is not a directory is refused
  * (`PROOF_PILOT_PROGRESS`, it holds no progress ledger) and nothing is read: reading it as named
  * would read through a path that pinned nothing, which a raced link can turn back into the real
- * run, leaving that run's anchor directory uncovered (#1005 B4).
+ * run, leaving that run's anchor directory uncovered (#1005 B4). A directory pinned here can
+ * still be replaced by a link before a read; each read is therefore bound to this path
+ * (`assertReadAt`, #1005 B6).
  */
 function pinRunDir(runDir: string, roots: FixedRoot[]): string {
   const real = realOf(runDir);
@@ -239,6 +259,7 @@ function loadProgress(runDir: string, roots: FixedRoot[]): LedgerState {
     if (e instanceof ProofExportError) throw e;
     return fail("PROOF_PILOT_PROGRESS", "the progress ledger does not load");
   }
+  assertReadAt(read.root, path);
   roots.push(read.root);
   try {
     return parseLedger(read.bytes.toString("utf8"), path);
@@ -257,8 +278,14 @@ function findAttempt(state: LedgerState, trialKey: string): AttemptRecord {
   return found[0] as AttemptRecord;
 }
 
-function readJsonlLines(path: string, code: string, what: string, roots: FixedRoot[]): unknown[] {
-  const parsed = parseLedgerJsonl(readInto(path, roots).toString("utf8"));
+function readJsonlLines(
+  path: string,
+  code: string,
+  what: string,
+  roots: FixedRoot[],
+  inRun: boolean,
+): unknown[] {
+  const parsed = parseLedgerJsonl(readInto(path, roots, inRun).toString("utf8"));
   if (parsed.errors.length > 0) fail(code, `${what} has a line that is not JSON`);
   return parsed.lines;
 }
@@ -276,11 +303,17 @@ function loadAttemptLedger(
   // A symlink (even a dangling one, which `existsSync` would read as "no ledger") is refused.
   if (!lstatSync(path).isFile())
     fail("PROOF_LEDGER_CHAIN", "the attempt ledger is not a regular file");
-  const lines = readJsonlLines(path, "PROOF_LEDGER_CHAIN", "the attempt ledger", roots);
+  const lines = readJsonlLines(path, "PROOF_LEDGER_CHAIN", "the attempt ledger", roots, true);
   const anchorPath = anchorPathFor(runDir);
   if (!existsSync(anchorPath))
     return fail("PROOF_LEDGER_ANCHOR", "the attempt ledger has no external anchor");
-  const anchor = readJsonlLines(anchorPath, "PROOF_LEDGER_ANCHOR", "the external anchor", roots);
+  const anchor = readJsonlLines(
+    anchorPath,
+    "PROOF_LEDGER_ANCHOR",
+    "the external anchor",
+    roots,
+    false,
+  );
   const { events, errors } = verifyLedgerChain(lines);
   if (errors.length > 0) fail("PROOF_LEDGER_CHAIN", errors.join("; "));
   // #518's messages may quote a value: only their count is passed on.

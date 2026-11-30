@@ -12,16 +12,28 @@
  * Modes (`a` is always a symlink target; each change is one atomic rename onto `link`):
  *   absent    link -> a, then no entry;
  *   elsewhere link -> a, then link -> b;
- *   file      link -> a, then a plain file with the bytes of `b`.
+ *   file      link -> a, then a plain file with the bytes of `b`;
+ *   dir       link -> a, then the real directory `b` itself, renamed into place (so it keeps its
+ *             device and inode) and renamed back to `b` before the next link (#1005 B6). A
+ *             rename cannot replace a link with a directory, so each change passes through no
+ *             entry for a moment.
  *
  * Prints `ready` once the first flip is done, and `flips <n>` when `stopFile` appears (checked
  * every 64 flips) or after 60 s, whichever is first; then exits 0.
  */
-import { copyFileSync, existsSync, renameSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+} from "node:fs";
 
 const [link, mode, a, b, stopFile, dwellArg] = process.argv.slice(2);
-if (stopFile === undefined || !["absent", "elsewhere", "file"].includes(mode)) {
-  process.stderr.write("usage: link-flipper.mjs <link> absent|elsewhere|file <a> <b> <stop>\n");
+if (stopFile === undefined || !["absent", "elsewhere", "file", "dir"].includes(mode)) {
+  process.stderr.write("usage: link-flipper.mjs <link> absent|elsewhere|file|dir <a> <b> <stop>\n");
   process.exit(2);
 }
 const dwellMs = Number(dwellArg ?? "0");
@@ -34,8 +46,18 @@ const tmpLink = `${link}.flip-link`;
 const tmpFile = `${link}.flip-file`;
 const deadline = Date.now() + 60_000;
 
-/** Put a symlink to `target` at `link`, atomically. */
+/** Whether the entry at `link` is a real directory (the `dir` mode's second state). */
+function isDir() {
+  try {
+    return lstatSync(link).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Put a symlink to `target` at `link`, atomically (in `dir` mode, `b` is moved back first). */
 function toLink(target) {
+  if (mode === "dir" && isDir()) renameSync(link, b);
   rmSync(tmpLink, { force: true });
   symlinkSync(target, tmpLink);
   renameSync(tmpLink, link);
@@ -50,7 +72,10 @@ function toOther() {
       // Already gone.
     }
   } else if (mode === "elsewhere") toLink(b);
-  else {
+  else if (mode === "dir") {
+    unlinkSync(link);
+    renameSync(b, link);
+  } else {
     copyFileSync(b, tmpFile);
     renameSync(tmpFile, link);
   }
