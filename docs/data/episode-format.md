@@ -1,4 +1,4 @@
-# Episode format: `myco.episode/1`
+# Episode format: `myco.episode/1` and `myco.episode/2`
 
 This is the canonical record of one attempt at one task, saved when the attempt ends.
 Each episode holds the task, the agent's actions, what was observed, the gate's verdict,
@@ -24,9 +24,19 @@ The schema is closed at every level (`additionalProperties: false`), on every ac
 variant and every observation variant too. Adding a field, or adding an enum value that old
 readers would refuse, makes a new version (`myco.episode/2`).
 
+**Versions.** `myco.episode/2` (#600) is `myco.episode/1` plus one optional field,
+`harness.policy` (track O's decision log, below). The v1 schema is unchanged, so every v1
+episode keeps its bytes, its id and its validity. The writer emits v2 exactly when a policy
+guard's log is given, so an episode written without a guard is still v1. `validateEpisode`
+checks each episode against its own version's schema; an unknown version is refused. A v1
+reader refuses a v2 episode by its `schema`: track U's dataset mirror
+(`EPISODE_VERSION_UNSUPPORTED`) and Q's proof bundles (which reference v1 only) do so by
+name. An episode export's manifest names `myco.episode/1` unless it holds a v2 episode, in
+which case it names `myco.episode/2`.
+
 | Field | Content |
 |---|---|
-| `schema` | `"myco.episode/1"` |
+| `schema` | `"myco.episode/1"`, or `"myco.episode/2"` exactly when `harness.policy` is present |
 | `episodeId` | sha256 of the canonical JSON (sorted keys) of the episode without this field. Episodes are content-addressed. |
 | `outcome` | `verified`, `refuted`, `uncertain`, `harness-fault`, `launch-refused` or `unregistrable` |
 | `simulated` | `false` only for a real model on a real gated trial (§3) |
@@ -36,7 +46,7 @@ readers would refuse, makes a new version (`myco.episode/2`).
 | `agentClaim` | `done`, `not-done` or `no-claim` |
 | `gate` | null, or `verdict`, `accepted`, `reasonCodes` (stable `myco.gate/v1` codes; null when the path does not see them) and `oracle` (`family`, `version`, `specSha256`, or null). Gate prose (`reasons`) is never captured. |
 | `groundTruth` | Either the **independent grader**'s result (`src/benchmark/grade`): `graderVersion`, `status` (pass / fail / ungradable), `targetSatisfied`, `mismatchCount`, `fixtureSha256` and `persistedSha256`. Or `{ source: "none", reason }`, where the reason is `no-independent-grader`, `harness-fault`, `agent-never-ran` or `document-withheld` (the captured document was withheld as unclean, so no grade can be bound to it). The gate's verdict is never ground truth. |
-| `harness` | `arm`, `plannerModelId`, `outputCeiling`, `corrections` (on / off), `flags` (`policy`, `handoff`, `assisted`: each a boolean, or null for not applicable), `timing` (`startedAt`, `endedAt`, `wallClockS`, `vmS`), `cost` and `fault` (`class`, `code`, or null). `cost` is `basis` (always *"token-derived estimate at frozen rates; not billed USD"*), `estimateUsd`, `inputTokens` and `outputTokens`. |
+| `harness` | `arm`, `plannerModelId`, `outputCeiling`, `corrections` (on / off), `flags` (`policy`, `handoff`, `assisted`: each a boolean, or null for not applicable), `timing` (`startedAt`, `endedAt`, `wallClockS`, `vmS`), `cost` and `fault` (`class`, `code`, or null). `cost` is `basis` (always *"token-derived estimate at frozen rates; not billed USD"*), `estimateUsd`, `inputTokens` and `outputTokens`. In `myco.episode/2` only, `policy` (track O, #600): the host policy guard's decision log `myco.policy.log/1`, `{ configSha256, truncated, decisions: { allow, deny, requireApproval }, entries: [{ actionSeq, actuator, policyId, decision, code }] }`, closed values only (`policyId` is the opaque `pol-<12 hex>`), at most 1000 entries and at most 1,000,000 decisions counted. Absent when no guard ran (the episode is then v1). |
 | `provenance` | `source` (`gated-trial`, `m2-dry-run`, `demo-mock` or `demo-multistep-mock`), `runId`, `trialKey`, `attemptLedger` (the #518 ledger head, or null) and `writer` (`myco.episode-writer/1`) |
 
 Every timestamp and number field is nullable, and null means *not measured*. A cost is
@@ -65,6 +75,21 @@ these rules fails. Each rule has its own test, and each was mutation-proved (see
   planner id (the same list as R1's `EVIDENCE_PLANNERS`).
 - **Cost.** A non-null `estimateUsd` needs both token counts. The estimate is
   token-derived, never billed USD.
+- **Policy log (#600, `myco.episode/2` only).** A v2 episode carries `harness.policy`, under
+  `flags.policy: true`. A v1 episode has no log and no policy rule, so a v1 episode that was
+  valid before #600 (a `gated-trial` claiming `flags.policy: true` with no log included) is
+  valid now. Entries are numbered 1..n. `decisions` counts the whole log: it equals the
+  entries' tally, or, when `truncated`, the entries are exactly the 1000 cap, the counts
+  cover more, no kind is counted below its tally, and the total is at most 1,000,000. Each
+  entry is one the guard can write:
+  `allow` exactly with `POLICY_ALLOWED` and no id; a rule's code with that rule's id; a
+  no-rule fail-closed code (unrecognised action, engine error, timeout) as a deny with no id;
+  an unparseable config as a deny with its id. The gated writer takes the log from the guard
+  (`runGatedTrial`'s `policy` option, checked by `readGatedPolicy`: bound to the trial's
+  `runId` and `taskId`, closed, bounded, consistent), never from the caller's capture. It
+  sets `flags.policy` from the guard: true when the trial had one, never true without one.
+  When the log cannot be read, the harness-fault episode is still written, as v1 without the
+  log, with the refusal code as its fault code.
 - **Cleanliness and blobs.** The cleanliness scan (§4) runs over every string. Every blob
   must be present and must hash to its name and size. A blob no episode references is
   refused.
@@ -228,7 +253,7 @@ the closed-schema pattern of #553:
 
 | Field kind | Fields | Exported as |
 |---|---|---|
-| Closed value | enums, digests, timestamps, blob file names, reason codes, versions, fault codes, and the arm (a known arm, `myco-gate` or `hcu+shell`, optionally with a `:variant` of lower-case letters, digits and hyphens, such as the multi-step demo's `myco-gate:retry`) | as is when it matches its grammar; anything else **refuses the export**, naming the field, never the value |
+| Closed value | enums, digests, timestamps, blob file names, reason codes, versions, fault codes, every string of `harness.policy` (schema, config digest, actuator, opaque `pol-<12 hex>` id, decision, code), and the arm (a known arm, `myco-gate` or `hcu+shell`, optionally with a `:variant` of lower-case letters, digits and hyphens, such as the multi-step demo's `myco-gate:retry`) | as is when it matches its grammar; anything else **refuses the export**, naming the field, never the value |
 | Id | `task.id`, `harness.plannerModelId`, `provenance.runId`, `provenance.trialKey` | as is when it matches `CLOSED_ID` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`) and does not start like a hash, else `h-<60 hex>`: an id starting `h-` or `H-` that is not exactly `h-<60 hex>` (`H-<60 HEX>`, `h-<64 hex>`, `h-<59 hex>`) is always re-hashed, and `validateDataset` refuses one (#612 D2, `src/export-guard/hash-like.ts`, the rule track U's container already had) |
 | Free text | `task.instruction`, typed text, shell commands, UI status | always `h-<60 hex>` of the raw value |
 | Key and app names (F1, lead ruling 22:18Z) | `keys`, `app` (schema cap 64) | as is ONLY from a closed vocabulary: a known key or key combination (`KNOWN_KEYS`: up to three modifiers plus a named key, any case) or a registered app id (`REGISTERED_APPS`: `localc`, `lowriter`, `soffice`, `libreoffice`, `scalc`, `swriter`); anything else `h-<60 hex>` |

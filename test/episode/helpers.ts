@@ -13,7 +13,7 @@ import { sealDataset } from "../../src/episode/export.ts";
 import type { EpisodeCapture } from "../../src/episode/gated.ts";
 import { gradeCalcRecordEdit } from "../../src/episode/ground-truth.ts";
 import type { EpisodeStore } from "../../src/episode/store.ts";
-import type { Episode } from "../../src/episode/types.ts";
+import type { Episode, EpisodePolicyRecord } from "../../src/episode/types.ts";
 import { episodeScope, HashLedger } from "../../src/export-guard/provenance.ts";
 import { SealKey } from "../../src/export-guard/seal.ts";
 import { GATE_TOOL } from "../../src/gate/mcp-server.ts";
@@ -120,6 +120,55 @@ export function captureFor(
     ...overrides,
   };
 }
+
+/**
+ * A policy decision log as `PolicyGuard.record()` writes it (#600): one entry of each shape the
+ * guard records (an allow, a rule's deny, a rule's require-approval, a no-rule fail-closed deny,
+ * an unparseable-config deny).
+ */
+export const POLICY_RECORD: EpisodePolicyRecord = {
+  schema: "myco.policy.log/1",
+  configSha256: "9".repeat(64),
+  truncated: false,
+  decisions: { allow: 1, deny: 3, requireApproval: 1 },
+  entries: [
+    {
+      actionSeq: 1,
+      actuator: "app-adapter.act",
+      policyId: null,
+      decision: "allow",
+      code: "POLICY_ALLOWED",
+    },
+    {
+      actionSeq: 2,
+      actuator: "desktop-transport.act",
+      policyId: "pol-0123456789ab",
+      decision: "deny",
+      code: "POLICY_OVERWRITE_ORIGINAL",
+    },
+    {
+      actionSeq: 3,
+      actuator: "app-adapter.act",
+      policyId: "pol-ba9876543210",
+      decision: "require-approval",
+      code: "POLICY_FLAGGED_SCREEN",
+    },
+    {
+      actionSeq: 4,
+      actuator: "linux-actuator.act",
+      policyId: null,
+      decision: "deny",
+      code: "POLICY_ACTION_UNRECOGNISED",
+    },
+    {
+      actionSeq: 5,
+      actuator: "action-router.policy",
+      policyId: "pol-ffffffffffff",
+      decision: "deny",
+      code: "POLICY_CONFIG_INVALID",
+    },
+  ],
+};
 
 /** A minimal valid draft (simulated, verified, graded with no document captured = ungradable). */
 export function draft(overrides: Partial<EpisodeDraft> = {}): EpisodeDraft {
