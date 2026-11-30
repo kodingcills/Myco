@@ -12,7 +12,7 @@
  * 3. The guard's other rules: a non-empty pending list (`LEAD_RULING_PENDING`) and any
  *    simulated row (`SIMULATED`) block "shown". A row whose planner is not a Claude model id,
  *    or that carries a MOCK, smoke or plumbing label, counts as simulated.
- * 4. The bar (capability-spec §2 M): exact one-sided McNemar over the 115 test units,
+ * 4. The bar (capability-spec §2 M): exact one-sided McNemar over the 46 Calc test units,
  *    skills-on better than cold, p ≤ 0.05 with at least 5 discordant units; every guardrail,
  *    the coverage of the schedule, the base-surface rule and the frozen status must hold.
  *

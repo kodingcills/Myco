@@ -1,7 +1,7 @@
 /**
  * Track M's m-v2 draft pre-registration (GitHub #857): the committed file is a valid draft,
- * m-v1 is unchanged, the lead rulings of #856 are applied, what #875 leaves open is pending
- * here, the bar and the skill-store rules are m-v1's, the power is recomputed, and the
+ * m-v1 is unchanged, the lead rulings of #856 and #875 (B1 Calc-only, B2 step cap and timeout)
+ * are applied, the bar and the skill-store rules are m-v1's, the power is recomputed, and the
  * analysis files are pinned and are exactly the analysis's runtime import closure.
  */
 import { readFileSync } from "node:fs";
@@ -70,20 +70,78 @@ describe("m-v2 draft pre-registration", () => {
     );
   });
 
-  it("lists what #875 leaves open as pending, so the shared guard reports it", () => {
+  it("leaves only the M-specific skill-scan item pending, so the shared guard reports it", () => {
     expect((LOADED.prereg.leadRulingPending as { id: string }[]).map((x) => x.id)).toEqual([
-      "step-cap-and-timeout",
-      "base-surface-c1-plus-i",
       "skill-scan-values-osworld",
     ]);
-    expect(pendingRulings(LOADED.prereg)).toEqual([
-      "step-cap-and-timeout",
-      "base-surface-c1-plus-i",
-      "skill-scan-values-osworld",
-    ]);
-    expect(LOADED.prereg.stepBudget).toBeNull();
-    expect(LOADED.prereg.wallClockBudgetS).toBeNull();
+    expect(pendingRulings(LOADED.prereg)).toEqual(["skill-scan-values-osworld"]);
     expect(pendingPins(LOADED.prereg)).toEqual(["gate", "grader", "shim"]);
+  });
+
+  it("applies the #875 lead rulings: B1 Calc-only, B2 30 steps and 1800 s from main", () => {
+    const p = LOADED.prereg as P & {
+      trackIRulings: { source: string; applied: { id: string; applied: string }[] };
+      budgetSource: P;
+      taskSet: P;
+    };
+    expect(p.trackIRulings.source).toBe(
+      "https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317",
+    );
+    expect(p.trackIRulings.applied.map((a) => a.id)).toEqual(["calc-only", "step-cap-and-timeout"]);
+    for (const a of p.trackIRulings.applied) expect(a.applied).toMatch(/^RESOLVED\./);
+    expect(p.stepBudget).toBe(30);
+    expect(p.wallClockBudgetS).toBe(1800);
+    expect(p.budgetSource.path).toBe("benchmark/pilot/r1/config.json");
+    expect(p.budgetSource.mainCommit).toMatch(/^[0-9a-f]{40}$/);
+    // The cited file on main holds these values (read here, not through the checker).
+    const cfg = JSON.parse(readFileSync(join(ROOT, "benchmark/pilot/r1/config.json"), "utf8"));
+    expect(cfg.actuatorLoopPolicy.stepBudget).toBe(30);
+    expect(cfg.pacing.trialTimeoutS).toBe(1800);
+    // B2: no "#741 R1" provenance anywhere in the file or the README.
+    const text = readFileSync(join(ROOT, M_V2_PREREG_PATH), "utf8");
+    const readme = readFileSync(
+      join(ROOT, "docs/product/capability-prereg/m-v2/README.md"),
+      "utf8",
+    );
+    for (const t of [text, readme]) {
+      expect(t).not.toMatch(/#741 R1/);
+      expect(t).not.toMatch(/#741's branch at a0bb77a9/);
+    }
+    // B1: the Calc ids only, the same set i-v2 pins.
+    expect(p.taskSet.taskIdsSha256).toBe(
+      "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79",
+    );
+    expect([p.taskSet.tasks, p.taskSet.feasible, p.taskSet.testUnits]).toEqual([47, 46, 46]);
+  });
+
+  it("refuses a step cap or timeout that is not what the cited file on main holds", () => {
+    const cfgText = readFileSync(join(ROOT, "benchmark/pilot/r1/config.json"), "utf8");
+    const withCfg = (text: string | null) => ({
+      ...IO,
+      readText: (p: string) => (p === "benchmark/pilot/r1/config.json" ? text : IO.readText(p)),
+    });
+    const cfg = JSON.parse(cfgText);
+    const STEP = "stepBudget is not benchmark/pilot/r1/config.json actuatorLoopPolicy.stepBudget";
+    const WALL = "wallClockBudgetS is not benchmark/pilot/r1/config.json pacing.trialTimeoutS";
+    // Membership, not equality, so the case stays meaningful whatever else is reported.
+    const step = mV2PreregProblems(
+      LOADED,
+      withCfg(JSON.stringify({ ...cfg, actuatorLoopPolicy: { stepBudget: 15 } })),
+    );
+    expect(step).toContain(STEP);
+    expect(step).not.toContain(WALL);
+    const wall = mV2PreregProblems(
+      LOADED,
+      withCfg(JSON.stringify({ ...cfg, pacing: { trialTimeoutS: 600 } })),
+    );
+    expect(wall).toContain(WALL);
+    expect(wall).not.toContain(STEP);
+    for (const text of [null, "not json"]) {
+      const got = mV2PreregProblems(LOADED, withCfg(text));
+      expect(got).toContain(STEP);
+      expect(got).toContain(WALL);
+    }
+    expect(mV2PreregProblems(LOADED, withCfg(cfgText))).not.toContain(STEP);
   });
 
   it("applies the five #856 lead rulings: $0 API, claude-opus-5-5, nothing vendored", () => {
@@ -215,14 +273,70 @@ describe("mV2PreregProblems refuses a broken draft", () => {
       (p) => (((p.taskSet as P).upstream as P).commit = "f".repeat(40)),
       /upstream.commit/,
     ],
-    ["the issue's 116", (p) => ((p.taskSet as P).feasible = 116), /taskSet.feasible is not 115/],
+    ["the issue's 116", (p) => ((p.taskSet as P).feasible = 116), /taskSet.feasible is not 46/],
+    ["all three domains' 115", (p) => ((p.taskSet as P).testUnits = 115), /testUnits is not 46/],
     ["n", (p) => ((p.taskSet as P).testUnits = 60), /testUnits/],
+    [
+      "the Calc and Writer id hash",
+      (p) =>
+        ((p.taskSet as P).taskIdsSha256 =
+          "2cb6e22f85f7a9b51f46733ef1b3297e8c8badd882238ad8bb5d4785c369e60e"),
+      /Calc id hash i-v2 pins/,
+    ],
+    [
+      "the Writer infeasible id added",
+      (p) =>
+        ((p.taskSet as P).infeasible = [
+          "2bd59342-0664-4ccb-ba87-79379096cc08",
+          "bb8ccc78-479f-4a2f-a71e-d565e439436b",
+        ]),
+      /infeasible Calc id/,
+    ],
     ["equal seeds", (p) => ((p.seeds as P).bootstrap = (p.seeds as P).assignment), /distinct/],
     ["another split seed", (p) => ((p.seeds as P).split = "m-v2-split-other-0000"), /seeds.split/],
+    ["a null step budget", (p) => (p.stepBudget = null), /stepBudget is not 30/],
+    ["a 50-step budget", (p) => (p.stepBudget = 50), /stepBudget is not 30/],
+    ["a null timeout", (p) => (p.wallClockBudgetS = null), /wallClockBudgetS is not 1800/],
+    ["another budget source", (p) => ((p.budgetSource as P).path = "x.json"), /budgetSource.path/],
     [
-      "a step budget null without the pending item",
-      (p) => (p.leadRulingPending = []),
-      /stepBudget is null/,
+      "a budget source without a main SHA",
+      (p) => ((p.budgetSource as P).mainCommit = "main"),
+      /budgetSource.mainCommit/,
+    ],
+    [
+      "a budget source citing #741",
+      (p) => ((p.budgetSource as P).note = "as on #741's branch"),
+      /budgetSource cites #741/,
+    ],
+    [
+      "#741 R1 provenance anywhere",
+      (p) => ((p.leadRulings as P).scope = "the same step cap and timeout as #741 R1"),
+      /still cites #741 R1/,
+    ],
+    [
+      "a #875 ruling dropped",
+      (p) => ((p.trackIRulings as P).applied as unknown[]).pop(),
+      /B1 \(calc-only\) and B2/,
+    ],
+    [
+      "another #875 ruling source",
+      (p) => ((p.trackIRulings as P).source = "https://example.com"),
+      /trackIRulings.source/,
+    ],
+    [
+      "a #875 ruling without applied text",
+      (p) => delete (((p.trackIRulings as P).applied as P[])[0] as P).applied,
+      /#875 ruling calc-only has no ruling or applied text/,
+    ],
+    [
+      "a ruled item still pending",
+      (p) =>
+        (p.leadRulingPending as P[]).unshift({
+          id: "step-cap-and-timeout",
+          question: "q",
+          draft: "d",
+        }),
+      /step-cap-and-timeout is ruled on #875 but still pending/,
     ],
     [
       "a ruling dropped",
@@ -237,9 +351,19 @@ describe("mV2PreregProblems refuses a broken draft", () => {
     [
       "a stated power that does not recompute",
       (p) => ((((p.power as P).rows as P[])[0] as P).power = 0.99),
-      /power at n 115/,
+      /power at n 46/,
     ],
-    ["the main power row dropped", (p) => ((p.power as P).rows = []), /n 115, 15-point/],
+    ["the main power row dropped", (p) => ((p.power as P).rows = []), /n 46, p10 0.2 row/],
+    [
+      "the 10-point row dropped",
+      (p) => ((p.power as P).rows as unknown[]).splice(1, 1),
+      /n 46, p10 0.15 row/,
+    ],
+    [
+      "a statement without the 10-point power",
+      (p) => ((p.power as P).statement = "power 0.56 for a 15-point net gain"),
+      /does not give the n 46 power 0.31/,
+    ],
     [
       "frozen with pending rulings",
       (p) => {
@@ -296,10 +420,11 @@ describe("power (exact one-sided McNemar, at least 5 discordant)", () => {
     expect(pw(68, 0.15, 0.05)).toBeCloseTo(0.491, 4);
   });
 
-  it("gives the stated m-v2 rows at n 115", () => {
+  it("gives the stated m-v2 rows at n 46 (B1 on #875: 0.56 and 0.31)", () => {
+    expect(pw(46, 0.2, 0.05)).toBeCloseTo(0.5622, 4);
+    expect(pw(46, 0.15, 0.05)).toBeCloseTo(0.3138, 4);
+    expect(pw(46, 0.1, 0.05)).toBeCloseTo(0.1074, 4);
     expect(pw(115, 0.2, 0.05)).toBeCloseTo(0.9435, 4);
-    expect(pw(115, 0.15, 0.05)).toBeCloseTo(0.7376, 4);
-    expect(pw(115, 0.1, 0.05)).toBeCloseTo(0.3183, 4);
   });
 
   it("critical counts and p-values", () => {
@@ -338,12 +463,12 @@ describe("base surface and schedule", () => {
       }
   });
 
-  it("the schedule covers 72 learn slots and 115 units x 2 arms in ABBA blocks", () => {
+  it("the schedule covers 24 learn slots and 46 units x 2 arms in ABBA blocks", () => {
     const seed = (LOADED.prereg.seeds as { assignment: string }).assignment;
     const s = mV2Schedule(LOADED.split, seed);
-    expect(s.learn).toHaveLength(72);
-    expect(new Set(s.learn).size).toBe(72);
-    expect(s.test).toHaveLength(230);
+    expect(s.learn).toHaveLength(24);
+    expect(new Set(s.learn).size).toBe(24);
+    expect(s.test).toHaveLength(92);
     for (let i = 0; i < s.test.length; i += 2) {
       expect(s.test[i]?.unitId).toBe(s.test[i + 1]?.unitId);
       expect(s.test[i]?.arm).not.toBe(s.test[i + 1]?.arm);

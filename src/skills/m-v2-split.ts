@@ -1,10 +1,14 @@
 /**
  * Track M's m-v2 learn/test split over the public `osworld-office-v1` task set (GitHub #857).
  *
- * The input is the task list of #741's `benchmark/upstream/osworld-office-v1/tasks.jsonl`
- * (OSWorld pin `0ad41bee`): each task's id, its domain, and its upstream evaluator functions.
- * Nothing else is read, and no task asset is involved (lead ruling 5 on #856: reference by
- * pin, vendor nothing).
+ * The input is the `libreoffice_calc` part of #741's
+ * `benchmark/upstream/osworld-office-v1/tasks.jsonl` (OSWorld pin `0ad41bee`): each task's id,
+ * its domain, and its upstream evaluator functions. Nothing else is read, and no task asset is
+ * involved (lead ruling 5 on #856: reference by pin, vendor nothing).
+ *
+ * Calc only: track M runs on the same base surface as track I, and i-v2 is Calc-only (lead
+ * ruling B1 on #875, comment 7259678317: the myco-state backend is Calc-only). The builder
+ * refuses a task of any other domain.
  *
  * The split rule, seeded and deterministic:
  * - A task whose evaluator is `infeasible` is excluded (it is not part of the bar's n).
@@ -24,11 +28,8 @@ import { canonicalJson, sha256 } from "./record.ts";
 
 export const M_V2_SPLIT_SCHEMA = "myco.skills.m-v2-split/1";
 export const OSWORLD_OFFICE_V1 = "osworld-office-v1";
-export const OSWORLD_DOMAINS = [
-  "libreoffice_calc",
-  "libreoffice_impress",
-  "libreoffice_writer",
-] as const;
+/** The domains m-v2 takes from osworld-office-v1: Calc only (lead ruling B1 on #875). */
+export const OSWORLD_DOMAINS = ["libreoffice_calc"] as const;
 export type OsworldDomain = (typeof OSWORLD_DOMAINS)[number];
 
 /** The upstream evaluator function of an infeasible task. */

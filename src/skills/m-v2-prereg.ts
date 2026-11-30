@@ -5,7 +5,8 @@
  * base surface by the pre-registered rule, and derive the seeded run order.
  *
  * m-v2 repoints m-v1 from rep-v1 (fc-v1, Myco-authored) to the public `osworld-office-v1`
- * task set at OSWorld pin `0ad41bee`. The bar, the arms and the skill-store rules are m-v1's.
+ * task set at OSWorld pin `0ad41bee`, Calc only (lead ruling B1 on #875), with the step cap and
+ * timeout of B2. The bar, the arms and the skill-store rules are m-v1's.
  *
  * This module imports nothing from #875 (track I's i-v2, not on main) and nothing from
  * `src/gate` or `src/benchmark`: the analysis never shares code with the gate or the grader.
@@ -48,23 +49,36 @@ export const APPLIED_RULING_IDS = [
 export const TASK_SOURCE_COMMIT = "a0bb77a97770e67dfbc88a3fc90d5c90c1ebfe01";
 export const TASKS_SHA256 = "ccb0ff275fdd92aa4d9da191a2b6c83a119f423282d731a45a80ba3792bdc3fc";
 export const OSWORLD_COMMIT = "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f";
-export const INFEASIBLE_IDS = [
-  "2bd59342-0664-4ccb-ba87-79379096cc08",
-  "bb8ccc78-479f-4a2f-a71e-d565e439436b",
-] as const;
+/** The one infeasible Calc task at the pin (Calc only: lead ruling B1 on #875). */
+export const INFEASIBLE_IDS = ["2bd59342-0664-4ccb-ba87-79379096cc08"] as const;
 export const COUNTS = {
-  tasks: 117,
-  feasible: 115,
-  learn: 72,
-  repeat: 72,
-  similar: 43,
-  testUnits: 115,
+  tasks: 47,
+  feasible: 46,
+  learn: 24,
+  repeat: 24,
+  similar: 22,
+  testUnits: 46,
 } as const;
 export const TASKS_PER_DOMAIN = {
   libreoffice_calc: 47,
-  libreoffice_impress: 47,
-  libreoffice_writer: 23,
 } as const;
+/** SHA-256 of the sorted Calc ids: the same value i-v2 pins for its Calc subset. */
+export const CALC_IDS_SHA256 = "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79";
+
+/**
+ * Lead rulings on #875 (track I's i-v2), comment 7259678317, applied to track M by the #865
+ * brief: B1, i-v2 is Calc-only; B2, the step cap and timeout are the fc-v1 R1 pilot values on
+ * main. #741's public R1 budget stays PENDING and separate; m-v2 does not cite it.
+ */
+export const TRACK_I_RULINGS_SOURCE =
+  "https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317";
+export const TRACK_I_RULING_IDS = ["calc-only", "step-cap-and-timeout"] as const;
+export const M_V2_STEP_BUDGET = 30;
+export const M_V2_WALL_CLOCK_S = 1800;
+/** Where on main the fc-v1 R1 pilot's step cap and trial timeout live. */
+export const BUDGET_SOURCE_PATH = "benchmark/pilot/r1/config.json";
+/** Text the pre-registration may not carry anywhere: B2 removes the "#741 R1" provenance. */
+export const FORBIDDEN_BUDGET_PROVENANCE = /#741 R1|#741's branch at a0bb77a9/;
 
 export const SKILL_STORE_FILES = [
   "src/skills/record.ts",
@@ -224,14 +238,40 @@ export function mV2PreregProblems(loaded: LoadedMV2Prereg, io: RepoIo): string[]
     out.push("costBasis is not the estimate label");
   if (p.modelId !== M_V2_MODEL) out.push(`modelId is not ${M_V2_MODEL} (lead ruling 2)`);
   if (p.retryBudget !== 0) out.push("retryBudget is not 0");
-  for (const k of ["stepBudget", "wallClockBudgetS"] as const) {
-    const v = p[k];
-    if (v === null) {
-      if (!pending.includes("step-cap-and-timeout"))
-        out.push(`${k} is null but step-cap-and-timeout is not pending`);
-    } else if (!Number.isInteger(v) || (v as number) <= 0)
-      out.push(`${k} is not a positive integer`);
+
+  // Lead rulings on #875 (B1 Calc-only, B2 step cap and timeout), applied.
+  const ti = rec(p.trackIRulings);
+  if (ti.source !== TRACK_I_RULINGS_SOURCE) out.push("trackIRulings.source is not the #875 ruling");
+  const tiApplied = arr(ti.applied).map((a) => rec(a));
+  if (tiApplied.map((a) => a.id).join(",") !== TRACK_I_RULING_IDS.join(","))
+    out.push("trackIRulings.applied is not B1 (calc-only) and B2 (step-cap-and-timeout) in order");
+  for (const a of tiApplied)
+    if (str(a.ruling) === "" || str(a.applied) === "")
+      out.push(`#875 ruling ${str(a.id)} has no ruling or applied text`);
+  for (const id of TRACK_I_RULING_IDS)
+    if (pending.includes(id)) out.push(`${id} is ruled on #875 but still pending`);
+
+  // Step cap and timeout (B2): the fc-v1 R1 pilot values on main, read from the cited file.
+  if (p.stepBudget !== M_V2_STEP_BUDGET) out.push(`stepBudget is not ${M_V2_STEP_BUDGET} (B2)`);
+  if (p.wallClockBudgetS !== M_V2_WALL_CLOCK_S)
+    out.push(`wallClockBudgetS is not ${M_V2_WALL_CLOCK_S} (B2)`);
+  const bsrc = rec(p.budgetSource);
+  if (bsrc.path !== BUDGET_SOURCE_PATH) out.push(`budgetSource.path is not ${BUDGET_SOURCE_PATH}`);
+  if (!/^[0-9a-f]{40}$/.test(str(bsrc.mainCommit))) out.push("budgetSource.mainCommit");
+  if (/#741/.test(canonicalJson(bsrc))) out.push("budgetSource cites #741");
+  const cfgText = io.readText(BUDGET_SOURCE_PATH);
+  let cfg: Record<string, unknown> = {};
+  try {
+    cfg = rec(cfgText === null ? null : JSON.parse(cfgText));
+  } catch {
+    cfg = {};
   }
+  if (rec(cfg.actuatorLoopPolicy).stepBudget !== p.stepBudget)
+    out.push(`stepBudget is not ${BUDGET_SOURCE_PATH} actuatorLoopPolicy.stepBudget`);
+  if (rec(cfg.pacing).trialTimeoutS !== p.wallClockBudgetS)
+    out.push(`wallClockBudgetS is not ${BUDGET_SOURCE_PATH} pacing.trialTimeoutS`);
+  if (FORBIDDEN_BUDGET_PROVENANCE.test(canonicalJson(p)))
+    out.push("the pre-registration still cites #741 R1 for the budget (B2)");
 
   // Assets (ruling 5).
   const assets = rec(p.assets);
@@ -248,7 +288,9 @@ export function mV2PreregProblems(loaded: LoadedMV2Prereg, io: RepoIo): string[]
   for (const [k, v] of Object.entries(COUNTS))
     if (ts[k] !== v) out.push(`taskSet.${k} is not ${v}`);
   if (canonicalJson(ts.infeasible) !== canonicalJson(INFEASIBLE_IDS))
-    out.push("taskSet.infeasible is not the two pinned infeasible ids");
+    out.push("taskSet.infeasible is not the pinned infeasible Calc id");
+  if (ts.taskIdsSha256 !== CALC_IDS_SHA256)
+    out.push("taskSet.taskIdsSha256 is not the Calc id hash i-v2 pins");
   if (ts.split !== M_V2_SPLIT_PATH) out.push("taskSet.split");
   const split = loaded.split;
   if (split?.schema !== M_V2_SPLIT_SCHEMA) out.push("split schema");
@@ -267,7 +309,7 @@ export function mV2PreregProblems(loaded: LoadedMV2Prereg, io: RepoIo): string[]
       out.push(`split has not ${n} ${d} tasks`);
   const excluded = arr(split?.excluded).map((e) => str(rec(e).taskId));
   if (canonicalJson(excluded) !== canonicalJson(INFEASIBLE_IDS))
-    out.push("split.excluded is not the two infeasible ids");
+    out.push("split.excluded is not the infeasible Calc id");
 
   // Seeds.
   const s = rec(p.seeds);
@@ -310,11 +352,12 @@ export function mV2PreregProblems(loaded: LoadedMV2Prereg, io: RepoIo): string[]
     out.push("baseSurface candidates are not I (C1+I), J (hcu+shell+J), fallback C1");
   if (arr(bs.measurementOrder).join(">") !== "I>J>M") out.push("baseSurface.measurementOrder");
 
-  // Power: every stated row recomputes, and the n-115 15-point row is stated.
+  // Power: every stated row recomputes, and the n-46 15- and 10-point rows are stated (B1).
   const pw = rec(p.power);
   const rows = arr(pw.rows).map((r) => rec(r));
-  if (!rows.some((r) => r.n === COUNTS.testUnits && r.p10 === 0.2 && r.p01 === 0.05))
-    out.push("power does not state the n 115, 15-point row");
+  for (const p10 of [0.2, 0.15])
+    if (!rows.some((r) => r.n === COUNTS.testUnits && r.p10 === p10 && r.p01 === 0.05))
+      out.push(`power does not state the n ${COUNTS.testUnits}, p10 ${p10} row`);
   for (const r of rows) {
     const got = round2(
       mcnemarPower({
@@ -327,9 +370,9 @@ export function mV2PreregProblems(loaded: LoadedMV2Prereg, io: RepoIo): string[]
     );
     if (got !== r.power) out.push(`power at n ${r.n}, ${r.p10}/${r.p01} is ${got}, not ${r.power}`);
   }
-  const main = rows.find((r) => r.n === COUNTS.testUnits && r.p10 === 0.2 && r.p01 === 0.05);
-  if (main && !str(pw.statement).includes(`power ${main.power}`))
-    out.push("power.statement does not give the n 115 power");
+  for (const r of rows.filter((x) => x.n === COUNTS.testUnits && x.p01 === 0.05))
+    if (!str(pw.statement).includes(`${r.power}`))
+      out.push(`power.statement does not give the n ${COUNTS.testUnits} power ${r.power}`);
 
   // Skill store: unchanged from m-v1, byte for byte.
   const store = arr(rec(p.skillStore).files).map((f) => rec(f));

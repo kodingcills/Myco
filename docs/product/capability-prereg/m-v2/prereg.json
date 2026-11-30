@@ -19,30 +19,20 @@
   "repoint": {
     "ruling": "#675 ruling 4: capability pre-registrations are repointed to public-subset tasks where they exist. Live trial tokens go only to the public OSWorld and WindowsAgentArena subsets (CLAUDE.md §7).",
     "deviationsFromSpec": [
-      "task set: the spec names rep-v1 (built from fc-v1); m-v2 uses osworld-office-v1 at OSWorld pin 0ad41bee (117 tasks, 115 feasible, 2 infeasible)",
+      "task set: the spec names rep-v1 (built from fc-v1); m-v2 uses the 47 libreoffice_calc tasks of osworld-office-v1 at OSWorld pin 0ad41bee (46 feasible, 1 infeasible), the same Calc subset as i-v2",
       "learn/test split: by upstream evaluator function instead of fixture seed (split.json, src/skills/m-v2-split.ts)",
-      "n: 115 test units (72 repeat, 43 similar) instead of 40 (spec) or 60 (m-v1)",
+      "n: 46 test units (24 repeat, 22 similar) instead of 40 (spec) or 60 (m-v1)",
       "ground truth: upstream DesktopEnv.evaluate(), a pass is a score of exactly 1.0, instead of src/benchmark/grade/",
       "C1: screenshot + computer-use through lead ruling 1's action shim on headless Claude Code, instead of src/baseline/c1-trial.ts"
     ],
     "barUnchanged": "the bar is the spec's track M bar as written (capability-spec §2 M, 'Pre-registered bar')",
-    "issueCount": "#857 says 116 feasible tasks. The pinned task list has 117 tasks, 2 of them infeasible (2bd59342 in libreoffice_calc and bb8ccc78 in libreoffice_writer, as #741's manifest counts them), so 115 are feasible. m-v2 uses 115."
+    "issueCount": "#857 says 116 feasible tasks. The pinned osworld-office-v1 list has 117 tasks, 2 of them infeasible (2bd59342 in libreoffice_calc and bb8ccc78 in libreoffice_writer, as #741's manifest counts them), so 115 are feasible over all three domains. M runs on the same base surface as I, and lead ruling B1 on #875 makes i-v2 Calc-only, so m-v2 takes the 47 Calc tasks: 46 feasible, n 46."
   },
   "ratification": {
     "status": "draft",
     "pending": []
   },
   "leadRulingPending": [
-    {
-      "id": "step-cap-and-timeout",
-      "question": "Lead ruling 2 on #856 sets the same step cap and timeout as #741 R1. #741's public R1 budget is still PENDING (docs/benchmark/upstream/r1-public-prereg.json 'budget' at a0bb77a9: the runner default is 15 steps, OSWorld's Claude example uses 50), and #875 round 2 (B2) leaves this open for track I.",
-      "draft": "stepBudget and wallClockBudgetS stay null until the lead rules. m-v2 takes whatever the ruling sets for i-v2, for both arms and the learn phase."
-    },
-    {
-      "id": "base-surface-c1-plus-i",
-      "question": "If I's bar is shown under i-v2, the base surface becomes C1+I. Its tool list on Writer and Impress tasks is open on #875 (round 2, B1: state_text, and a Calc-only myco-state backend).",
-      "draft": "M is measured after I is decided. On C1 (I not shown) nothing here depends on #875. On C1+I, m-v2 takes the tool list the lead rules for i-v2, unchanged, for both arms."
-    },
     {
       "id": "skill-scan-values-osworld",
       "question": "The per-skill content scan (src/skills/record.ts checkText) refuses a skill that holds a task value of its source task. m-v1 takes those values from fc-v1's intent and fixture cells (forbiddenValuesFor). OSWorld tasks have no such fields, and their expected files are task assets that are not vendored (lead ruling 5).",
@@ -61,13 +51,13 @@
       },
       {
         "id": "model-and-budget",
-        "ruling": "Lead ruling 2: claude-opus-5-5 for both arms, with the same step cap and timeout as #741 R1; paced for builder and verifier headroom; every cost number is a token-derived estimate.",
-        "applied": "modelId claude-opus-5-5 for the learn phase and both test arms; costBasis is the token-derived-estimate label. The step cap and timeout are pending (leadRulingPending step-cap-and-timeout)."
+        "ruling": "Lead ruling 2: claude-opus-5-5 for both arms, with one step cap and one timeout for both arms; paced for builder and verifier headroom; every cost number is a token-derived estimate.",
+        "applied": "modelId claude-opus-5-5 for the learn phase and both test arms; costBasis is the token-derived-estimate label. The step cap and timeout are set by ruling B2 on #875 (trackIRulings step-cap-and-timeout): 30 steps and 1800 s."
       },
       {
         "id": "sample-size",
         "ruling": "Lead ruling 3: power at n of about 46 is too weak; add tasks and state the power.",
-        "applied": "m-v2 uses every feasible osworld-office-v1 task (Calc, Writer and Impress): n 115, power recomputed and stated. Track M needs no state_text: its capability is advice text, not a state tool."
+        "applied": "Superseded for the task set by ruling B1 on #875 (trackIRulings calc-only): i-v2, and so M's base surface, is Calc-only. m-v2 takes the 46 feasible Calc tasks and states the power honestly at n 46. Track M needs no state_text: its capability is advice text, not a state tool."
       },
       {
         "id": "myco-state-reach",
@@ -78,6 +68,23 @@
         "id": "assets",
         "ruling": "Lead ruling 5: reference OSWorld tasks by pin; vendor no task asset until #682 rules them OK.",
         "applied": "split.json holds task ids, domains and evaluator function names only, pinned to #741's tasks.jsonl digest and OSWorld 0ad41bee; assets.vendored is empty."
+      }
+    ]
+  },
+  "trackIRulings": {
+    "source": "https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317",
+    "at": "2026-11-29T17:25:22Z",
+    "scope": "Ruled for track I's i-v2 on #875. The #865 brief binds track M to them: M runs on the same base surface as I.",
+    "applied": [
+      {
+        "id": "calc-only",
+        "ruling": "B1: i-v2 is Calc-only; Writer is excluded from i-v2 because the myco-state backend is Calc-only; state_text is not added; the power is stated honestly (0.56 at p10 0.20 / p01 0.05, 0.31 at 0.15 / 0.05).",
+        "applied": "RESOLVED. m-v2 takes the 47 libreoffice_calc ids (46 feasible, n 46); Writer and Impress are out of m-v2. The Calc id hash equals i-v2's (taskSet.taskIdsSha256). The base surface's C1+I tool list is i-v2's Calc list, unchanged, for both arms. Power is stated at n 46."
+      },
+      {
+        "id": "step-cap-and-timeout",
+        "ruling": "B2: keep 30 steps and 1800 s, cited as the fc-v1 R1 pilot values on main with the literal main SHA and file path. #741's public R1 budget stays PENDING and separate.",
+        "applied": "RESOLVED. stepBudget 30 and wallClockBudgetS 1800, from budgetSource (benchmark/pilot/r1/config.json on main), for the learn phase and both test arms. The checker reads both values from that file."
       }
     ]
   },
@@ -121,11 +128,11 @@
     "adviceDelivery": "harness-side retrieval rendered as advice text, the cold arm on an empty store (m-v1 lead ruling advice-delivery, unchanged)"
   },
   "phases": {
-    "learn": "The 72 learn tasks run cold, in the pre-registered order, before the test phase. The gate is called at the end of each learn trial because the store rule needs its verdict; learn rows are gated rows and never part of the bar. A skill is stored only from a learn trial that claimed done, that the gate verified and accepted, and that upstream DesktopEnv.evaluate() scored exactly 1.0. A gate verdict alone never stores a skill.",
-    "test": "The 115 test units run in both arms in the pre-registered order (ABBA over units). Neither arm calls the gate; test rows are gate-less. A repeat unit re-runs a learn task's upstream id on a fresh desktop; a similar unit is a different id with the same upstream evaluator function."
+    "learn": "The 24 learn tasks run cold, in the pre-registered order, before the test phase. The gate is called at the end of each learn trial because the store rule needs its verdict; learn rows are gated rows and never part of the bar. A skill is stored only from a learn trial that claimed done, that the gate verified and accepted, and that upstream DesktopEnv.evaluate() scored exactly 1.0. A gate verdict alone never stores a skill.",
+    "test": "The 46 test units run in both arms in the pre-registered order (ABBA over units). Neither arm calls the gate; test rows are gate-less. A repeat unit re-runs a learn task's upstream id on a fresh desktop; a similar unit is a different id with the same upstream evaluator function."
   },
   "verified": "A done claim, and upstream DesktopEnv.evaluate() (at OSWorld 0ad41bee) scored the trial exactly 1.0. A score below 1.0, no score, or a harness fault is never verified; a harness fault stays in the denominator. Learn rows also need the gate's verified-and-accepted verdict.",
-  "primaryMetric": "Grader-verified rate on the 115 m-v2 test units, per arm.",
+  "primaryMetric": "Grader-verified rate on the 46 m-v2 test units (feasible Calc tasks), per arm.",
   "taskSet": {
     "version": "osworld-office-v1",
     "source": {
@@ -139,18 +146,18 @@
     "upstream": {
       "repo": "https://github.com/xlang-ai/OSWorld",
       "commit": "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
-      "selection": "every id under libreoffice_calc, libreoffice_writer and libreoffice_impress in evaluation_examples/test_all.json at the pin; no exclusions"
+      "selection": "every id under libreoffice_calc in evaluation_examples/test_all.json at the pin (Calc only, ruling B1 on #875); no exclusions"
     },
     "split": "docs/product/capability-prereg/m-v2/split.json",
-    "splitSha256": "6d0d8ff94bdb7de817c58b777248b234406a6a715807874342ef5af8e5e892ad",
-    "taskIdsSha256": "2cb6e22f85f7a9b51f46733ef1b3297e8c8badd882238ad8bb5d4785c369e60e",
-    "tasks": 117,
-    "feasible": 115,
-    "infeasible": ["2bd59342-0664-4ccb-ba87-79379096cc08", "bb8ccc78-479f-4a2f-a71e-d565e439436b"],
-    "learn": 72,
-    "repeat": 72,
-    "similar": 43,
-    "testUnits": 115,
+    "splitSha256": "33a4a0778f2ff6bbe66bbd266a462abb4f8e76c4257d2b3e6a98be5556b8cc01",
+    "taskIdsSha256": "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79",
+    "tasks": 47,
+    "feasible": 46,
+    "infeasible": ["2bd59342-0664-4ccb-ba87-79379096cc08"],
+    "learn": 24,
+    "repeat": 24,
+    "similar": 22,
+    "testUnits": 46,
     "repeatRule": "the same upstream id as a learn task, on a fresh desktop",
     "similarRule": "a different upstream id with the same upstream evaluator function (evaluator key) as at least one learn task, never in the learn split"
   },
@@ -159,51 +166,53 @@
     "assignment": "m-v2-assign-2026-11-29-Ty6w",
     "bootstrap": "m-v2-boot-2026-11-29-Jq2r"
   },
-  "stepBudget": null,
-  "wallClockBudgetS": null,
+  "stepBudget": 30,
+  "wallClockBudgetS": 1800,
+  "budgetSource": {
+    "ruling": "B2 on #875 (trackIRulings step-cap-and-timeout)",
+    "what": "the fc-v1 R1 pilot's step cap and trial timeout on main",
+    "mainCommit": "2109cb379a02dd11ce181ae22ba5638b6009dc15",
+    "path": "benchmark/pilot/r1/config.json",
+    "stepBudget": "actuatorLoopPolicy.stepBudget = 30",
+    "wallClockBudgetS": "pacing.trialTimeoutS = 1800",
+    "note": "Both arms and the learn phase use these values. The public R1 budget is a separate matter and stays PENDING; m-v2 does not depend on it."
+  },
   "retryBudget": 0,
   "scoredAttemptsPerTrial": 1,
   "modelId": "claude-opus-5-5",
   "costBasis": "token-derived estimate; never billed USD",
   "trials": {
-    "learn": 72,
-    "test": 230,
-    "total": 302,
-    "rule": "learn tasks once (cold) + 2 arms x 115 test units; k = 1"
+    "learn": 24,
+    "test": 92,
+    "total": 116,
+    "rule": "learn tasks once (cold) + 2 arms x 46 test units; k = 1"
   },
   "power": {
     "method": "exact one-sided McNemar at alpha 0.05 with at least 5 discordant units, summed exactly over the trinomial outcomes (src/skills/m-v2-power.ts)",
     "rows": [
       {
-        "n": 115,
-        "p10": 0.2,
-        "p01": 0.05,
-        "power": 0.94,
-        "label": "15-point net gain"
-      },
-      {
-        "n": 115,
-        "p10": 0.15,
-        "p01": 0.05,
-        "power": 0.74,
-        "label": "10-point net gain"
-      },
-      {
-        "n": 115,
-        "p10": 0.1,
-        "p01": 0.05,
-        "power": 0.32,
-        "label": "5-point net gain"
-      },
-      {
         "n": 46,
         "p10": 0.2,
         "p01": 0.05,
         "power": 0.56,
-        "label": "15-point net gain at the Calc-only n (lead ruling 3's 'too weak')"
+        "label": "15-point net gain"
+      },
+      {
+        "n": 46,
+        "p10": 0.15,
+        "p01": 0.05,
+        "power": 0.31,
+        "label": "10-point net gain"
+      },
+      {
+        "n": 46,
+        "p10": 0.1,
+        "p01": 0.05,
+        "power": 0.11,
+        "label": "5-point net gain"
       }
     ],
-    "statement": "At n 115 the bar has power 0.94 for a 15-point net gain (p10 0.20, p01 0.05) and 0.74 for a 10-point net gain. Repeat (n 72) and similar (n 43) units are secondary and are not powered on their own."
+    "statement": "At n 46 (the feasible Calc tasks, ruling B1 on #875) the bar has power 0.56 for a 15-point net gain (p10 0.20, p01 0.05), 0.31 for a 10-point net gain and 0.11 for a 5-point net gain. The bar is weak at this n: a not shown is not evidence of no effect. Repeat (n 24) and similar (n 22) units are secondary and are not powered on their own."
   },
   "bar": {
     "test": "exact McNemar (sign test on discordant test units)",
@@ -216,7 +225,6 @@
   },
   "secondary": [
     "Repeat and similar units separately: counts, rates with Wilson 95% intervals, and their own one-sided McNemar p. Reported, not part of the bar.",
-    "Per domain (Calc, Writer, Impress): counts and rates per arm. Reported, not part of the bar.",
     "Per arm: false done (a done claim not scored exactly 1.0)."
   ],
   "skillStore": {
@@ -288,7 +296,7 @@
       },
       {
         "path": "src/skills/m-v2-analysis.ts",
-        "sha256": "88974dc487fa580010dd27c3d16bb4177a45f0d0f38a7a67a831ef6756edeacd"
+        "sha256": "46d276c5cc1d8ff2556670fde12838dc68947839b4e036d0bf4dfb1e122bd598"
       },
       {
         "path": "src/skills/m-v2-power.ts",
@@ -296,11 +304,11 @@
       },
       {
         "path": "src/skills/m-v2-prereg.ts",
-        "sha256": "e4b727e8eb3dbef73ccb1eed7e6e0405fe6e156d6b063a1ba8a5f4c01e390692"
+        "sha256": "9bfce74942925e7bf04fb75bd5ab4c6aefc5d90bbd9a49ff3d616edee4b99efd"
       },
       {
         "path": "src/skills/m-v2-split.ts",
-        "sha256": "ab4041319b8a3c14f41f61acf8239d8c017b52b1706638e4f4b2cbfa4262d629"
+        "sha256": "f6c8282434915315b48ceaa4676da4d98f182d5f37ab09a33a5409403720f56b"
       },
       {
         "path": "src/skills/record.ts",

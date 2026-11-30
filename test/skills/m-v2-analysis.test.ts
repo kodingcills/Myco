@@ -68,13 +68,11 @@ function variant(edit: (p: P) => void): LoadedMV2Prereg {
   return { ...COMMITTED, prereg, hash: preregHash(prereg) };
 }
 
-/** Frozen, no pending ruling, every pin resolved, step cap and timeout set. */
+/** Frozen, no pending ruling, every pin resolved (the step cap and timeout are already set). */
 const ready = (p: P) => {
   p.status = "frozen";
   (p.ratification as P).status = "frozen";
   p.leadRulingPending = [];
-  p.stepBudget = 30;
-  p.wallClockBudgetS = 1800;
   p.pins = { gate: "fixture-gate", grader: "fixture-grader", shim: "fixture-shim" };
 };
 const READY = variant(ready);
@@ -157,16 +155,12 @@ describe("a ready fixture pack (test-only frozen variant)", () => {
     expect(r.reasons).toEqual([]);
     expect(r.result).toBe("shown");
     expect(r.exitCode).toBe(GUARD_EXIT_OK);
-    expect(r.primary?.n).toBe(115);
+    expect(r.primary?.n).toBe(46);
     expect(r.primary?.coldOnly).toBe(0);
     expect(r.primary?.skillsOnOnly).toBeGreaterThan(5);
-    expect(r.secondary?.repeat.n).toBe(72);
-    expect(r.secondary?.similar.n).toBe(43);
-    expect(Object.keys(r.secondary?.perDomain ?? {})).toEqual([
-      "libreoffice_calc",
-      "libreoffice_impress",
-      "libreoffice_writer",
-    ]);
+    expect(r.secondary?.repeat.n).toBe(24);
+    expect(r.secondary?.similar.n).toBe(22);
+    expect(Object.keys(r.secondary?.perDomain ?? {})).toEqual(["libreoffice_calc"]);
     expect(r.r1Evidence).toBe(false);
   });
 });
@@ -265,6 +259,19 @@ describe("refusals", () => {
     const r = run(READY, pack);
     expect(r.result).toBe("refused");
     expect(r.codes).toContain(M_V2_TASK_NOT_IN_SPLIT);
+  });
+
+  it("refuses a row on a Writer or Impress task id (Calc only, ruling B1 on #875)", () => {
+    // A feasible Writer id and an Impress id from osworld-office-v1 at 0ad41bee.
+    for (const taskId of [
+      "0810415c-bde4-4443-9047-d5f70165a697",
+      "0f84bef9-9790-432e-92b7-eece357603fb",
+    ]) {
+      const pack = edited(READY, (k) => Object.assign(k.rows[30] as MV2Row, { taskId }));
+      const r = run(READY, pack);
+      expect(r.result).toBe("refused");
+      expect(r.codes).toContain(M_V2_TASK_NOT_IN_SPLIT);
+    }
   });
 
   it("refuses an infeasible task id run as a unit (not in any slot) as not shown, never shown", () => {

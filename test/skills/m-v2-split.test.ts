@@ -1,9 +1,9 @@
 /**
- * Track M's m-v2 learn/test split over osworld-office-v1 (GitHub #857): the committed
- * `split.json` is exactly what the seeded rule builds, every feasible id is one test unit,
- * repeat units are learn ids, similar units are other ids with a learn task's evaluator, and
- * the infeasible ids stay out. The id hashes below are written out, not read from the code:
- * the Calc and Writer ones equal the ones i-v2 (#875) pins for the same OSWorld domains.
+ * Track M's m-v2 learn/test split over the Calc part of osworld-office-v1 (GitHub #857; Calc
+ * only by lead ruling B1 on #875): the committed `split.json` is exactly what the seeded rule
+ * builds, every feasible id is one test unit, repeat units are learn ids, similar units are
+ * other ids with a learn task's evaluator, and the infeasible id stays out. The id hashes below
+ * are written out, not read from the code: the Calc one equals the one i-v2 (#875) pins.
  */
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -35,45 +35,37 @@ describe("m-v2 split.json", () => {
     expect(SPLIT.splitSeed).toBe(SEED);
     expect(buildMV2Split(SPLIT.tasks, SEED)).toEqual(SPLIT);
     expect(mV2SplitSha256(SPLIT)).toBe(
-      "6d0d8ff94bdb7de817c58b777248b234406a6a715807874342ef5af8e5e892ad",
+      "33a4a0778f2ff6bbe66bbd266a462abb4f8e76c4257d2b3e6a98be5556b8cc01",
     );
   });
 
-  it("holds the 117 osworld-office-v1 ids at OSWorld 0ad41bee (Calc and Writer equal i-v2's pins)", () => {
-    expect(SPLIT.tasks).toHaveLength(117);
-    expect(taskIdsSha256(ids(SPLIT.tasks))).toBe(
-      "2cb6e22f85f7a9b51f46733ef1b3297e8c8badd882238ad8bb5d4785c369e60e",
-    );
+  it("holds exactly the 47 Calc ids at OSWorld 0ad41bee, the same set i-v2 pins (ruling B1 on #875)", () => {
+    expect(SPLIT.tasks).toHaveLength(47);
     expect(domainIds("libreoffice_calc")).toHaveLength(47);
-    expect(domainIds("libreoffice_writer")).toHaveLength(23);
-    expect(domainIds("libreoffice_impress")).toHaveLength(47);
-    expect(taskIdsSha256(domainIds("libreoffice_calc"))).toBe(
+    expect(taskIdsSha256(ids(SPLIT.tasks))).toBe(
       "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79",
     );
-    expect(taskIdsSha256(domainIds("libreoffice_writer"))).toBe(
-      "b4d6836b5499585bc32c81ad76fd6d366f1b0d9c1c3417d5591c059e9a7de5b1",
-    );
+    // No Writer or Impress task: the Writer infeasible id is not even listed.
+    expect(ids(SPLIT.tasks)).not.toContain("bb8ccc78-479f-4a2f-a71e-d565e439436b");
   });
 
-  it("excludes exactly the two infeasible tasks; 115 feasible tasks are the 115 test units", () => {
+  it("excludes exactly the infeasible Calc task; 46 feasible tasks are the 46 test units", () => {
     expect(SPLIT.excluded).toEqual([
       { taskId: "2bd59342-0664-4ccb-ba87-79379096cc08", reason: EXCLUDED_INFEASIBLE },
-      { taskId: "bb8ccc78-479f-4a2f-a71e-d565e439436b", reason: EXCLUDED_INFEASIBLE },
     ]);
     expect(SPLIT.counts).toEqual({
-      tasks: 117,
-      feasible: 115,
-      infeasible: 2,
-      learn: 72,
-      repeat: 72,
-      similar: 43,
-      testUnits: 115,
-      perDomain: { libreoffice_calc: 46, libreoffice_impress: 47, libreoffice_writer: 22 },
+      tasks: 47,
+      feasible: 46,
+      infeasible: 1,
+      learn: 24,
+      repeat: 24,
+      similar: 22,
+      testUnits: 46,
+      perDomain: { libreoffice_calc: 46 },
     });
     const testIds = ids(SPLIT.test);
-    expect(new Set(testIds).size).toBe(115);
+    expect(new Set(testIds).size).toBe(46);
     expect(testIds).not.toContain("2bd59342-0664-4ccb-ba87-79379096cc08");
-    expect(testIds).not.toContain("bb8ccc78-479f-4a2f-a71e-d565e439436b");
     expect(ids(SPLIT.learn)).not.toContain("2bd59342-0664-4ccb-ba87-79379096cc08");
   });
 
@@ -89,10 +81,10 @@ describe("m-v2 split.json", () => {
       ).toBe(true);
     }
     expect(taskIdsSha256(ids(SPLIT.learn))).toBe(
-      "f71b408cbf9969b3cd2b2a5f36f5c435d91764196a5cbca12c6a0bdf5e5b2135",
+      "11e5ba97ad3925a26ac00584ec67920f7bbbe8072f699d1adb553e26ffb8956b",
     );
     expect(taskIdsSha256(ids(similar))).toBe(
-      "79300694360dacfd635b91ccef59ab35c0b2dc8702f75d89b39d6ad623da9c94",
+      "7bd54fa25277ebb06735d6ac9783e165e13965b7cab8022af5e95cfc104ffe97",
     );
   });
 
@@ -105,8 +97,11 @@ describe("m-v2 split.json", () => {
       const sim = SPLIT.test.filter((u) => u.kind === "similar" && u.evaluatorKey === key);
       expect(sim.length, key).toBe(Math.floor(g / 2));
     }
-    expect(groups.get("compare_table")).toBe(44);
-    expect(groups.get("compare_pptx_files")).toBe(34);
+    expect(Object.fromEntries(groups)).toEqual({
+      compare_table: 44,
+      compare_csv: 1,
+      "check_pdf_pages+compare_pdfs": 1,
+    });
   });
 });
 
@@ -161,6 +156,14 @@ describe("buildMV2Split", () => {
     expect(() =>
       buildMV2Split([{ ...T(1, "f"), domain: "chrome" as MV2Task["domain"] }], "seed-ffffffff"),
     ).toThrow(/domain/);
+    // Calc only (ruling B1 on #875): a Writer or Impress task is refused.
+    for (const d of ["libreoffice_writer", "libreoffice_impress"])
+      expect(() =>
+        buildMV2Split(
+          [T(1, "f"), { ...T(2, "f"), domain: d as MV2Task["domain"] }],
+          "seed-gggggggg",
+        ),
+      ).toThrow(/domain/);
     expect(() => buildMV2Split([T(1, "f")], "short")).toThrow(/seed/);
   });
 });
