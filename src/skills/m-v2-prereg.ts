@@ -44,6 +44,18 @@ export const APPLIED_RULING_IDS = [
   "myco-state-reach",
   "assets",
 ] as const;
+/**
+ * Lead rulings 2 and 3 on #856 in the lead's exact words (bold and bullet markers dropped).
+ * B2 and B1 on #875 supersede their step-cap-and-timeout and Writer clauses; the file's
+ * `applied` text says how. B2 also requires the file to carry no "#741 R1" text, so the one
+ * clause naming that run is elided as "[…]", and `leadRulings.quoting` says so.
+ */
+export const LEAD_RULING_QUOTES: Readonly<Record<string, string>> = {
+  "model-and-budget":
+    "2. Model and budget. `claude-opus-5-5` for both arms, with the same step cap and timeout as […]. Runs are paced to leave builder and verifier headroom on the subscription. Every cost number is labelled a token-derived estimate.",
+  "sample-size":
+    "3. Sample size. Add Writer through `state_text` now. At n≈46, power is about 0.5, which is too weak. WAA stays phase 2. Recompute and state the power for the new n in the pre-registration.",
+};
 
 /** The pins m-v2 takes from #741 and OSWorld. */
 export const TASK_SOURCE_COMMIT = "a0bb77a97770e67dfbc88a3fc90d5c90c1ebfe01";
@@ -77,6 +89,8 @@ export const M_V2_STEP_BUDGET = 30;
 export const M_V2_WALL_CLOCK_S = 1800;
 /** Where on main the fc-v1 R1 pilot's step cap and trial timeout live. */
 export const BUDGET_SOURCE_PATH = "benchmark/pilot/r1/config.json";
+/** The main commit B2 cites for that file (an ancestor of main). */
+export const BUDGET_SOURCE_COMMIT = "2109cb379a02dd11ce181ae22ba5638b6009dc15";
 /** Text the pre-registration may not carry anywhere: B2 removes the "#741 R1" provenance. */
 export const FORBIDDEN_BUDGET_PROVENANCE = /#741 R1|#741's branch at a0bb77a9/;
 
@@ -223,6 +237,9 @@ export function mV2PreregProblems(loaded: LoadedMV2Prereg, io: RepoIo): string[]
   for (const a of applied)
     if (str(a.ruling) === "" || str(a.applied) === "")
       out.push(`ruling ${str(a.id)} has no ruling or applied text`);
+  for (const [id, quote] of Object.entries(LEAD_RULING_QUOTES))
+    if (str(applied.find((a) => a.id === id)?.ruling) !== quote)
+      out.push(`ruling ${id} is not the lead's exact words`);
 
   // Harness (ruling 1) and cost label (ruling 2).
   const h = rec(p.harness);
@@ -257,7 +274,8 @@ export function mV2PreregProblems(loaded: LoadedMV2Prereg, io: RepoIo): string[]
     out.push(`wallClockBudgetS is not ${M_V2_WALL_CLOCK_S} (B2)`);
   const bsrc = rec(p.budgetSource);
   if (bsrc.path !== BUDGET_SOURCE_PATH) out.push(`budgetSource.path is not ${BUDGET_SOURCE_PATH}`);
-  if (!/^[0-9a-f]{40}$/.test(str(bsrc.mainCommit))) out.push("budgetSource.mainCommit");
+  if (bsrc.mainCommit !== BUDGET_SOURCE_COMMIT)
+    out.push(`budgetSource.mainCommit is not ${BUDGET_SOURCE_COMMIT}`);
   if (/#741/.test(canonicalJson(bsrc))) out.push("budgetSource cites #741");
   const cfgText = io.readText(BUDGET_SOURCE_PATH);
   let cfg: Record<string, unknown> = {};
@@ -359,16 +377,18 @@ export function mV2PreregProblems(loaded: LoadedMV2Prereg, io: RepoIo): string[]
     if (!rows.some((r) => r.n === COUNTS.testUnits && r.p10 === p10 && r.p01 === 0.05))
       out.push(`power does not state the n ${COUNTS.testUnits}, p10 ${p10} row`);
   for (const r of rows) {
-    const got = round2(
-      mcnemarPower({
-        n: r.n as number,
-        p10: r.p10 as number,
-        p01: r.p01 as number,
-        alpha: 0.05,
-        minDiscordant: 5,
-      }),
-    );
-    if (got !== r.power) out.push(`power at n ${r.n}, ${r.p10}/${r.p01} is ${got}, not ${r.power}`);
+    const { n, p10, p01 } = r;
+    let got: number | null = null;
+    if (typeof n === "number" && typeof p10 === "number" && typeof p01 === "number") {
+      try {
+        got = round2(mcnemarPower({ n, p10, p01, alpha: 0.05, minDiscordant: 5 }));
+      } catch {
+        got = null;
+      }
+    }
+    if (got === null)
+      out.push(`power row n ${String(n)}, ${String(p10)}/${String(p01)} is invalid`);
+    else if (got !== r.power) out.push(`power at n ${n}, ${p10}/${p01} is ${got}, not ${r.power}`);
   }
   for (const r of rows.filter((x) => x.n === COUNTS.testUnits && x.p01 === 0.05))
     if (!str(pw.statement).includes(`${r.power}`))

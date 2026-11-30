@@ -28,6 +28,7 @@ import {
   resolveBaseSurfaceV2,
   SKILL_STORE_FILES,
 } from "../../src/skills/m-v2-prereg.ts";
+import { mV2SplitSha256 } from "../../src/skills/m-v2-split.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const LOADED = readMV2Prereg(ROOT);
@@ -92,7 +93,7 @@ describe("m-v2 draft pre-registration", () => {
     expect(p.stepBudget).toBe(30);
     expect(p.wallClockBudgetS).toBe(1800);
     expect(p.budgetSource.path).toBe("benchmark/pilot/r1/config.json");
-    expect(p.budgetSource.mainCommit).toMatch(/^[0-9a-f]{40}$/);
+    expect(p.budgetSource.mainCommit).toBe("2109cb379a02dd11ce181ae22ba5638b6009dc15");
     // The cited file on main holds these values (read here, not through the checker).
     const cfg = JSON.parse(readFileSync(join(ROOT, "benchmark/pilot/r1/config.json"), "utf8"));
     expect(cfg.actuatorLoopPolicy.stepBudget).toBe(30);
@@ -163,6 +164,30 @@ describe("m-v2 draft pre-registration", () => {
     expect(p.harness.apiBilled).toBe(false);
     expect(p.modelId).toBe("claude-opus-5-5");
     expect(p.assets.vendored).toEqual([]);
+  });
+
+  it("states lead rulings 2 and 3 in the lead's exact words (written out here)", () => {
+    const applied = (LOADED.prereg.leadRulings as { applied: { id: string; ruling: string }[] })
+      .applied;
+    const ruling = (id: string) => applied.find((a) => a.id === id)?.ruling;
+    // Ruling 2's "[…]" is the one clause ruling B2 on #875 keeps out of this file.
+    expect(ruling("model-and-budget")).toBe(
+      "2. Model and budget. `claude-opus-5-5` for both arms, with the same step cap and timeout as […]. Runs are paced to leave builder and verifier headroom on the subscription. Every cost number is labelled a token-derived estimate.",
+    );
+    expect(ruling("sample-size")).toBe(
+      "3. Sample size. Add Writer through `state_text` now. At n≈46, power is about 0.5, which is too weak. WAA stays phase 2. Recompute and state the power for the new n in the pre-registration.",
+    );
+    expect(LOADED.prereg.leadRulings).toHaveProperty("quoting");
+  });
+
+  it("runs the split's own checks: a split whose digest is re-pinned is still checked", () => {
+    const split = structuredClone(LOADED.split);
+    (split as unknown as P).rule = "another rule";
+    const prereg = structuredClone(LOADED.prereg) as P;
+    (prereg.taskSet as P).splitSha256 = mV2SplitSha256(split);
+    const got = mV2PreregProblems({ ...LOADED, prereg, split, hash: preregHash(prereg) }, IO);
+    expect(got).not.toContain("taskSet.splitSha256 does not match split.json");
+    expect(got).toContain("split: rule text");
   });
 
   it("the bar, arms and base-surface rule are m-v1's", () => {
@@ -277,7 +302,7 @@ describe("mV2PreregProblems refuses a broken draft", () => {
     ["all three domains' 115", (p) => ((p.taskSet as P).testUnits = 115), /testUnits is not 46/],
     ["n", (p) => ((p.taskSet as P).testUnits = 60), /testUnits/],
     [
-      "the Calc and Writer id hash",
+      "the old Calc-and-Writer id hash in place of the Calc-only one",
       (p) =>
         ((p.taskSet as P).taskIdsSha256 =
           "2cb6e22f85f7a9b51f46733ef1b3297e8c8badd882238ad8bb5d4785c369e60e"),
@@ -302,6 +327,48 @@ describe("mV2PreregProblems refuses a broken draft", () => {
       "a budget source without a main SHA",
       (p) => ((p.budgetSource as P).mainCommit = "main"),
       /budgetSource.mainCommit/,
+    ],
+    [
+      "a budget source on another 40-hex commit",
+      (p) => ((p.budgetSource as P).mainCommit = "f".repeat(40)),
+      "budgetSource.mainCommit is not 2109cb379a02dd11ce181ae22ba5638b6009dc15",
+    ],
+    [
+      "a status that is neither draft nor frozen, matched by ratification.status",
+      (p) => {
+        p.status = "pilot";
+        (p.ratification as P).status = "pilot";
+      },
+      "status is not draft or frozen",
+    ],
+    [
+      "lead ruling 2 paraphrased",
+      (p) =>
+        ((((p.leadRulings as P).applied as P[])[1] as P).ruling =
+          "Lead ruling 2: claude-opus-5-5 for both arms, with one step cap and one timeout for both arms."),
+      "ruling model-and-budget is not the lead's exact words",
+    ],
+    [
+      "lead ruling 3 paraphrased",
+      (p) =>
+        ((((p.leadRulings as P).applied as P[])[2] as P).ruling =
+          "Lead ruling 3: power at n of about 46 is too weak; add tasks and state the power."),
+      "ruling sample-size is not the lead's exact words",
+    ],
+    [
+      "a power row whose n is not a number",
+      (p) => ((((p.power as P).rows as P[])[0] as P).n = "46"),
+      "power row n 46, 0.2/0.05 is invalid",
+    ],
+    [
+      "a power row whose p01 is a string the power function would not refuse",
+      (p) => ((((p.power as P).rows as P[])[0] as P).p01 = "0"),
+      "power row n 46, 0.2/0 is invalid",
+    ],
+    [
+      "a power row the power function refuses",
+      (p) => ((((p.power as P).rows as P[])[0] as P).p10 = 0.99),
+      "power row n 46, 0.99/0.05 is invalid",
     ],
     [
       "a budget source citing #741",

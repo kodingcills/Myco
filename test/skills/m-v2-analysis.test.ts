@@ -428,6 +428,75 @@ describe("not shown", () => {
     expect(r.reasons.some((m) => /underpowered: 4 discordant/.test(m))).toBe(true);
   });
 
+  /** Score the test units so that exactly `onOnly` units favour skills-on and `coldOnly` favour cold. */
+  const discordantPack = (onOnly: number, coldOnly: number): Pack =>
+    edited(READY, (k) => {
+      const units = READY.split.test.map((u) => u.unitId);
+      const onWins = new Set(units.slice(0, onOnly));
+      const coldWins = new Set(units.slice(onOnly, onOnly + coldOnly));
+      for (const r of k.rows) {
+        if (r.phase !== "test") continue;
+        const u = r.unitId as string;
+        const win = r.arm === "skills-on" ? onWins.has(u) : coldWins.has(u);
+        Object.assign(r, { score: win ? 1 : 0 });
+      }
+    });
+
+  it.each<[number, number, number]>([
+    [3, 2, 0.5],
+    [6, 3, 0.254],
+    [6, 2, 0.145],
+  ])(
+    "%i skills-on-only against %i cold-only: at least 5 discordant, right direction, p %f > 0.05 is not shown",
+    (onOnly, coldOnly, p) => {
+      const r = run(READY, discordantPack(onOnly, coldOnly));
+      expect(r.primary?.skillsOnOnly).toBe(onOnly);
+      expect(r.primary?.coldOnly).toBe(coldOnly);
+      expect(r.primary?.p).toBeCloseTo(p, 3);
+      expect(r.result).toBe("not-shown");
+      // The significance check is the only thing that blocks it.
+      expect(r.reasons).toEqual([`p ${r.primary?.p} > 0.05`]);
+    },
+  );
+
+  it("6 skills-on-only against 0 cold-only (p 0.016) passes the significance check", () => {
+    const r = run(READY, discordantPack(6, 0));
+    expect(r.primary?.p).toBeCloseTo(1 / 64, 6);
+    expect(r.reasons).toEqual([]);
+    expect(r.result).toBe("shown");
+  });
+
+  it("a second row for one test slot (a retry) is not shown, even when the retry wins", () => {
+    const pack = edited(READY, (k) => {
+      const cold = k.rows.find((r) => r.arm === "cold" && r.score === 0) as MV2Row;
+      k.rows.push({ ...cold, runId: "retry", score: 1 });
+    });
+    const r = run(READY, pack);
+    expect(r.result).toBe("not-shown");
+    expect(r.reasons.some((m) => /^test slot .* unscheduled or repeated$/.test(m))).toBe(true);
+  });
+
+  it("a stored skill whose last gate decision is verified but not accepted breaches the guardrail", () => {
+    const pack = edited(READY, (k) =>
+      k.gateAudit.push({ ...(k.gateAudit[0] as P), verdict: "verified", accepted: false }),
+    );
+    const r = run(READY, pack);
+    expect(r.result).toBe("not-shown");
+    expect(r.reasons).toEqual([
+      "guardrail: skill skill-0 is not verified and accepted in the gate audit log",
+    ]);
+  });
+
+  it("stored skills under a GENESIS store head are not shown", () => {
+    const pack = edited(READY, (k) => {
+      k.storeHead = GENESIS;
+      for (const r of k.rows) if (r.arm === "skills-on") Object.assign(r, { storeHead: GENESIS });
+    });
+    const r = run(READY, pack);
+    expect(r.result).toBe("not-shown");
+    expect(r.reasons).toEqual(["stored skills with a GENESIS store head"]);
+  });
+
   it("cold better than skills-on is not in the pre-registered direction", () => {
     const pack = edited(READY, (k) => {
       for (const r of k.rows)

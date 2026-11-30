@@ -43,6 +43,7 @@
     "source": "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482",
     "at": "2026-11-29T11:50:12Z",
     "scope": "Ruled for track I on #856. The #857 coordinator brief binds track M to the same arms, harness and rulings, without depending on anything #875 leaves pending.",
+    "quoting": "Rulings 2 and 3 are the lead's exact words, with bold and bullet markers dropped. In ruling 2, […] marks the one clause, naming the run whose step cap and timeout it cited, that ruling B2 on #875 requires this file not to carry; B2 supersedes that clause. Rulings 1, 4 and 5 are summaries. The source comment is authoritative.",
     "applied": [
       {
         "id": "harness",
@@ -51,13 +52,13 @@
       },
       {
         "id": "model-and-budget",
-        "ruling": "Lead ruling 2: claude-opus-5-5 for both arms, with one step cap and one timeout for both arms; paced for builder and verifier headroom; every cost number is a token-derived estimate.",
-        "applied": "modelId claude-opus-5-5 for the learn phase and both test arms; costBasis is the token-derived-estimate label. The step cap and timeout are set by ruling B2 on #875 (trackIRulings step-cap-and-timeout): 30 steps and 1800 s."
+        "ruling": "2. Model and budget. `claude-opus-5-5` for both arms, with the same step cap and timeout as […]. Runs are paced to leave builder and verifier headroom on the subscription. Every cost number is labelled a token-derived estimate.",
+        "applied": "modelId claude-opus-5-5 for the learn phase and both test arms; costBasis is the token-derived-estimate label. The step-cap-and-timeout clause is superseded by ruling B2 on #875 (trackIRulings step-cap-and-timeout): 30 steps and 1800 s, the fc-v1 R1 pilot values on main (budgetSource). m-v2 does not take its budget from #741."
       },
       {
         "id": "sample-size",
-        "ruling": "Lead ruling 3: power at n of about 46 is too weak; add tasks and state the power.",
-        "applied": "Superseded for the task set by ruling B1 on #875 (trackIRulings calc-only): i-v2, and so M's base surface, is Calc-only. m-v2 takes the 46 feasible Calc tasks and states the power honestly at n 46. Track M needs no state_text: its capability is advice text, not a state tool."
+        "ruling": "3. Sample size. Add Writer through `state_text` now. At n≈46, power is about 0.5, which is too weak. WAA stays phase 2. Recompute and state the power for the new n in the pre-registration.",
+        "applied": "The Writer clause is superseded by ruling B1 on #875 (trackIRulings calc-only): i-v2, and so M's base surface, is Calc-only, and state_text is not added. m-v2 takes the 46 feasible Calc tasks and states the power honestly at n 46 (power). WAA stays phase 2. Track M needs no state_text: its capability is advice text, not a state tool."
       },
       {
         "id": "myco-state-reach",
@@ -304,7 +305,7 @@
       },
       {
         "path": "src/skills/m-v2-prereg.ts",
-        "sha256": "9bfce74942925e7bf04fb75bd5ab4c6aefc5d90bbd9a49ff3d616edee4b99efd"
+        "sha256": "b183f9bf20090dedcff6716cdd635bb3d3e420ea0b52299b695352fd0d9ca4ae"
       },
       {
         "path": "src/skills/m-v2-split.ts",
