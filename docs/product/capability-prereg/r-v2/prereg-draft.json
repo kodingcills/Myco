@@ -9,11 +9,11 @@
     "version": "fr-v2",
     "builder": "src/recording-eval/fr-v2.ts",
     "manifest": "docs/product/capability-prereg/r-v2/fr-v2-manifest.json",
-    "manifestSha256": "afb00349f39d4cc532dc56baba27efc7c76b533f13ac3b0a8c7caed65d6d7804",
+    "manifestSha256": "36e4f970b0c730dbe7b6eca7aaf19cca836595d8c405f555323b20187c30c379",
     "manifestHash": "SHA-256 over canonical JSON (sorted keys, no whitespace) of the manifest; npx tsx scripts/fr-v2-manifest.ts --hash",
-    "tasks": 38,
+    "tasks": 39,
     "primaryTasks": 30,
-    "repeatTasks": 8,
+    "repeatTasks": 9,
     "families": ["slip-entry", "rule-update"],
     "persistedFormat": "csv",
     "grader": {
@@ -23,9 +23,9 @@
     }
   },
   "strata": {
-    "primary": "tasks whose edit shape (per record, the set of edited columns; as a multiset over records) differs from their family demonstration's, so no single call of the demonstration's workflow produces their edits. Every bar component is computed on these tasks only",
-    "repeat": "tasks whose edit shape equals their family demonstration's: the demonstration with other bindings (#870). Reported apart, with their own per-arm verified rate, and never a bar component. An order-only or condition-only difference does not make a task primary, because a keyed workflow ignores it",
-    "rule": "the stratum is the manifest's label, computed by the builder from the edit shape (test/recording-eval/fr-v2.test.ts re-derives it and checks it against the compiled workflow). The r-v2 analysis passes the task ids it counts toward the primary through assertPrimaryOnly (src/recording-eval/fr-v2.ts), which refuses any repeat-stratum id (REPEAT_STRATUM_IN_PRIMARY), and splits rows with partitionByStratum, which refuses an id the manifest lacks (UNKNOWN_TASK) or one listed twice (DUPLICATE_TASK)"
+    "primary": "tasks for which no binding of one call of their family demonstration's workflow leaves the sheet as the task asks, judged the way the compiler binds and the replay accepts: two record parameters may name one record, and every step must change its cell (a step that writes a cell's own value back fails the replay's R5 self-test). Every bar component is computed on these tasks only",
+    "repeat": "tasks that one call of their family demonstration's workflow can produce under some binding: the demonstration with other bindings, or with two of its records merged into one (#870). An equal edit shape (per record, the set of edited columns; as a multiset over records) is always repeat. Reported apart, with their own per-arm verified rate, and never a bar component. An order-only or condition-only difference does not make a task primary, because a keyed workflow ignores it",
+    "rule": "the stratum is the manifest's label, computed by the builder's oneCallBindable (src/recording-eval/fr-v2.ts). test/recording-eval/fr-v2.test.ts compiles each demonstration with the real compiler, replays every repeat task from one call to a multi-step-grader/1 pass, shows by an exhaustive binding search that no primary task has a one-call binding, and replays each primary task's no-op binding (where one exists) to a SELFTEST_FAILED refusal. The r-v2 analysis passes the task ids it counts toward the primary through assertPrimaryOnly (src/recording-eval/fr-v2.ts), which refuses any repeat-stratum id (REPEAT_STRATUM_IN_PRIMARY), and splits rows with partitionByStratum, which refuses an id the manifest lacks (UNKNOWN_TASK) or one listed twice (DUPLICATE_TASK)"
   },
   "demonstration": {
     "perFamily": 1,
@@ -50,12 +50,12 @@
     {
       "source": "#869",
       "rule": "test tasks differ from the demonstration in structure, not only in record and value",
-      "status": "met for the primary stratum: all 30 primary tasks differ in edit shape (another number of edits, a column the demonstration did not edit, several fields in one record); the 8 tasks that do not are the repeat stratum"
+      "status": "met for the primary stratum: all 30 primary tasks differ in edit shape (another number of edits, a column the demonstration did not edit, several fields in one record, another mix of the demonstration's columns) in a way no one call of the workflow covers; the 9 tasks one call can produce are the repeat stratum"
     },
     {
       "source": "#869",
       "rule": "at least half the primary tasks need values the agent must find in a document, not in the instruction",
-      "status": "met: 23 of 30 primary tasks (every slip-entry task and 7 rule-update tasks whose rule is in the memo)"
+      "status": "met: 23 of 30 primary tasks (every primary slip-entry task and 7 primary rule-update tasks whose rule is in the memo)"
     },
     {
       "source": "#869",

@@ -14,7 +14,7 @@ treat it as frozen. It becomes `prereg.json` only at the freeze, after every ite
 | File | What it is |
 |---|---|
 | `prereg-draft.json` | The draft: the task set and its manifest SHA-256, the strata rule, the demonstration rules, the freeze rules of #869, #870 and #871 with their status, and what blocks the freeze |
-| `fr-v2-manifest.json` | Draft task set `fr-v2`, built by `src/recording-eval/fr-v2.ts`: 38 tasks (30 primary, 8 repeat) in two procedure families, and one demonstration per family |
+| `fr-v2-manifest.json` | Draft task set `fr-v2`, built by `src/recording-eval/fr-v2.ts`: 39 tasks (30 primary, 9 repeat) in two procedure families, and one demonstration per family |
 
 ## Task set fr-v2
 
@@ -32,29 +32,39 @@ support.
 
 ## Strata (#870)
 
-A compiled workflow replays exactly its demonstration's edits. One call of it can produce a
-task's edits only if the task's **edit shape** equals the demonstration's: for each record,
-the set of columns edited, taken as a multiset over the records.
+A compiled workflow has one step per demonstrated cell. Each step writes a fixed column of a
+bound record, and the steps of one demonstrated record share its record parameter. The
+compiler lets two record parameters name one record, and refuses only two steps on one cell.
+Every step must change its cell: a step bound to write a cell's own value back fails the
+replay's R5 self-test, because its "edit missing" corruption equals the correct document. The
+stratum asks whether **one call** of the family's workflow, under some binding, leaves the
+sheet as the task asks (`oneCallBindable` in the builder).
 
-- **Repeat stratum (8 tasks).** The edit shape equals the demonstration's, so the task is the
-  demonstration with other bindings. These tasks are reported apart and are never a bar
-  component. A different line order or rule condition alone does not make a task primary,
-  because a keyed workflow ignores both.
-- **Primary stratum (30 tasks).** The edit shape differs: another number of edits, a column the
-  demonstration did not edit, or several fields in one record. The bar is computed on these
-  tasks only. The r-v2 analysis must pass the ids it counts through `assertPrimaryOnly`, which
-  refuses any repeat-stratum id with `REPEAT_STRATUM_IN_PRIMARY`.
+- **Repeat stratum (9 tasks).** One call can produce the task. That covers an equal **edit
+  shape** (for each record, the set of columns edited, taken as a multiset over the records),
+  and also a task whose cells are the workflow's steps with two demonstrated records merged
+  into one (`fr-v2-005`). These tasks are reported apart and are never a bar component. A
+  different line order or rule condition alone does not make a task primary, because a keyed
+  workflow ignores both.
+- **Primary stratum (30 tasks).** No binding of one call produces the task: it has another
+  number of edits, a column the workflow never writes, another mix of the workflow's columns,
+  or several fields of a record that the workflow writes on separate records only and cannot
+  merge. The bar is computed on these tasks only. The r-v2 analysis must pass the ids it counts
+  through `assertPrimaryOnly`, which refuses any repeat-stratum id with
+  `REPEAT_STRATUM_IN_PRIMARY`.
 
 `test/recording-eval/fr-v2.test.ts` re-derives each stratum. It also checks the strata against
 the real compiler, on a simulated demonstration. Each repeat task replays from one call to a
-grader pass. No primary task has a one-call binding.
+grader pass. An exhaustive search over bindings, done the way the compiler accepts them,
+finds no one-call binding for any primary task. Where a primary task has fewer edits than the
+workflow has steps, its no-op binding is replayed and refused with `SELFTEST_FAILED`.
 
 ## Freeze checklist
 
 | Rule | Source | Status |
 |---|---|---|
 | Families are routines of several dependent steps | #869 | Met: `slip-entry`, `rule-update`; each demonstration makes 3 edits |
-| Test tasks differ from the demonstration in structure | #869 | Met for the 30 primary tasks; the 8 that do not are the repeat stratum |
+| Test tasks differ from the demonstration in structure | #869 | Met for the 30 primary tasks; the 9 that one call can produce are the repeat stratum |
 | At least half the primary tasks need values found in a document | #869 | Met: 23 of 30 |
 | No copy of fr-v1's comment slip (a listed seed no task uses) | #869 | Met: every listed seed is used by exactly one task |
 | Near-replay tasks are a separate repeat stratum, never counted toward the primary | #870 | Met in the task set and the draft; the analysis call is a freeze blocker |

@@ -17,7 +17,7 @@ import {
   MULTI_STEP_GRADER_VERSION,
 } from "../../src/benchmark/grade/multi-step.ts";
 import { buildTaskSet } from "../../src/benchmark/taskset.ts";
-import { compileRecording } from "../../src/recording/compile.ts";
+import { compileRecording, valueMatchesKind } from "../../src/recording/compile.ts";
 import { recordDemonstration } from "../../src/recording/recorder.ts";
 import { hermeticActuator, replayWorkflow, STATE_FILE } from "../../src/recording/replay.ts";
 import { cellFor, scriptedHuman } from "../../src/recording/scripted-human.ts";
@@ -34,6 +34,7 @@ import {
   type FrV2Task,
   frV2ManifestSha256,
   frV2ManifestText,
+  oneCallBindable,
   partitionByStratum,
   SHAPE_DIFFERENCES,
   shapeOf,
@@ -99,9 +100,9 @@ describe("fr-v2 manifest (draft)", () => {
     expect(() => readFileSync(join(R_V2, "prereg.sha256"))).toThrow();
   });
 
-  it("38 tasks with unique ids; every task is graded by the multi-step grader", () => {
-    expect(manifest.tasks).toHaveLength(38);
-    expect(new Set(manifest.tasks.map((t) => t.taskId)).size).toBe(38);
+  it("39 tasks with unique ids; every task is graded by the multi-step grader", () => {
+    expect(manifest.tasks).toHaveLength(39);
+    expect(new Set(manifest.tasks.map((t) => t.taskId)).size).toBe(39);
     for (const t of manifest.tasks) {
       expect(t.grader).toBe(MULTI_STEP_GRADER_VERSION);
       expect(t.persistedFormat).toBe("csv");
@@ -141,14 +142,48 @@ describe("#869: demonstration families are routines of several dependent steps",
 });
 
 describe("#869 / #870: test tasks differ from the demonstration in structure; repeats are a separate stratum", () => {
-  it("the stratum is computed: repeat iff the edit shape equals the demonstration's", () => {
+  it("the stratum is computed: repeat iff one call of the demonstration's workflow can produce the task; an equal shape is always repeat", () => {
     for (const t of manifest.tasks) {
       expect(t.structure.shape, t.taskId).toBe(shapeOf(t.edits));
-      expect(t.stratum, t.taskId).toBe(shapeOf(t.edits) === demoOf(t).shape ? "repeat" : "primary");
+      expect(t.stratum, t.taskId).toBe(
+        oneCallBindable(demoOf(t).edits, t.edits) ? "repeat" : "primary",
+      );
+      if (t.structure.shape === demoOf(t).shape) expect(t.stratum, t.taskId).toBe("repeat");
     }
   });
 
-  it("every primary task differs in shape (count, a new column, fields per record or column mix); no repeat does", () => {
+  it("oneCallBindable: equal shapes and merged records make a binding; a spare step, a missing column step, a column mix or a split record do not", () => {
+    const e = (rowKey: string, column: FrV2Edit["column"]) => ({ rowKey, column });
+    const demo = [e("A", "qty"), e("B", "joined"), e("C", "qty")];
+    expect(oneCallBindable(demo, [e("X", "qty"), e("Y", "joined"), e("Z", "qty")])).toBe(true);
+    // fr-v2-005's case (D1, round 1): the joined record and one qty record merge into one.
+    expect(oneCallBindable(demo, [e("X", "joined"), e("X", "qty"), e("Y", "qty")])).toBe(true);
+    // Both qty records cannot merge: two steps on one cell.
+    expect(oneCallBindable(demo, [e("X", "joined"), e("Y", "qty")])).toBe(false);
+    // One edit fewer: the spare step would be a no-op, which the replay refuses.
+    expect(oneCallBindable(demo, [e("X", "qty"), e("Y", "joined")])).toBe(false);
+    // Two joined edits, one joined step (column mix).
+    expect(oneCallBindable(demo, [e("X", "joined"), e("Y", "joined"), e("Z", "qty")])).toBe(false);
+    // A column the workflow never writes.
+    expect(oneCallBindable(demo, [e("X", "salary"), e("Y", "qty"), e("Z", "joined")])).toBe(false);
+    // One edit more than the steps.
+    expect(
+      oneCallBindable(demo, [e("X", "qty"), e("Y", "joined"), e("Z", "qty"), e("W", "qty")]),
+    ).toBe(false);
+    // Two steps of one demonstrated record never split across two records.
+    const merged = [e("A", "qty"), e("A", "joined")];
+    expect(oneCallBindable(merged, [e("X", "qty"), e("Y", "joined")])).toBe(false);
+    expect(oneCallBindable(merged, [e("X", "qty"), e("X", "joined")])).toBe(true);
+  });
+
+  it("fr-v2-005 (joined+qty on one record, then qty) is in the repeat stratum though its shape differs", () => {
+    const t = manifest.tasks.find((x) => x.taskId === "fr-v2-005") as FrV2Task;
+    expect(t.structure.shape).toBe("joined+qty,qty");
+    expect(t.structure.shape).not.toBe(demoOf(t).shape);
+    expect(t.stratum).toBe("repeat");
+  });
+
+  it("every primary task differs in shape (count, a new column, fields per record or column mix)", () => {
     for (const t of primary) {
       expect(t.structure.shape, t.taskId).not.toBe(demoOf(t).shape);
       expect(
@@ -156,9 +191,6 @@ describe("#869 / #870: test tasks differ from the demonstration in structure; re
         t.taskId,
       ).toBe(true);
     }
-    for (const t of repeat)
-      for (const d of t.structure.differsFromDemonstration)
-        expect(SHAPE_DIFFERENCES.includes(d), `${t.taskId}: ${d}`).toBe(false);
   });
 
   it("an order-only or condition-only difference stays in the repeat stratum (a keyed workflow ignores it)", () => {
@@ -170,15 +202,15 @@ describe("#869 / #870: test tasks differ from the demonstration in structure; re
     expect(conditionOnly.length).toBeGreaterThan(0);
   });
 
-  it("30 primary and 8 repeat tasks; both families have both strata; the primary covers every kind of structural change", () => {
+  it("30 primary and 9 repeat tasks; both families have both strata; the primary covers every kind of structural change", () => {
     expect(primary).toHaveLength(30);
-    expect(repeat).toHaveLength(8);
+    expect(repeat).toHaveLength(9);
     for (const fam of ["slip-entry", "rule-update"]) {
       expect(primary.some((t) => t.demonstrationFamily === fam)).toBe(true);
       expect(repeat.some((t) => t.demonstrationFamily === fam)).toBe(true);
     }
     const kinds = new Set(primary.flatMap((t) => t.structure.differsFromDemonstration));
-    for (const k of ["edit-count", "new-column", "fields-per-record", "order", "condition"])
+    for (const k of [...SHAPE_DIFFERENCES, "order", "condition"])
       expect(kinds.has(k as never), k).toBe(true);
     // Fewer and more edits than the demonstration both occur.
     const counts = primary.map((t) => t.edits.length - demoOf(t).edits.length);
@@ -265,6 +297,32 @@ describe("#869: at least half the primary tasks need values found in a document"
       expect(parsed, t.taskId).toEqual(t.edits);
       expect(new Set(lines.map((l) => l.split(":")[0])).size).toBe(lines.length);
     }
+  });
+
+  it("a `sheet` slip lists its records in sheet order; a `shuffled` slip does not", () => {
+    const slips = [...manifest.demonstrationFamilies, ...manifest.tasks].filter(
+      (x) => x.spec.kind === "slip",
+    );
+    let shuffled = 0;
+    for (const t of slips) {
+      if (t.spec.kind !== "slip") continue;
+      const keys = (t.source?.lines ?? []).slice(2).map((l) => l.split(": ")[0]);
+      const rows = generateFixture(t.fixtureSeed).rows.map((r) => r[0]);
+      const at = keys.map((k) => rows.indexOf(k as string));
+      const id = "taskId" in t ? t.taskId : t.family;
+      expect(
+        at.every((i) => i >= 0),
+        id,
+      ).toBe(true);
+      const ascending = at.every((v, i) => i === 0 || v > (at[i - 1] as number));
+      if (t.spec.order === "sheet") expect(ascending, id).toBe(true);
+      else {
+        expect(at.length, id).toBeGreaterThan(1);
+        expect(ascending, id).toBe(false);
+        shuffled++;
+      }
+    }
+    expect(shuffled).toBeGreaterThan(0);
   });
 
   it("a rule, re-applied to the fixture from its own sentence, selects exactly the edited records", () => {
@@ -379,6 +437,20 @@ describe("the independent multi-step grader grades every task", () => {
       expect(gradeDoc(t, applied(t.fixtureSeed, t.edits.slice(0, -1))).status, t.taskId).toBe(
         "fail",
       );
+      // A collateral edit: every task edit made, plus one cell the task leaves alone.
+      const edited = new Set(t.edits.map((e) => `${e.rowKey}|${e.column}`));
+      const spare = generateFixture(t.fixtureSeed).rows.find(
+        (r) => !edited.has(`${r[0]}|salary`) && r[COL.salary] !== "$12345.67",
+      );
+      expect(spare, t.taskId).toBeDefined();
+      const collateral: FrV2Edit = {
+        rowKey: spare?.[0] as string,
+        column: "salary",
+        newValue: "$12345.67",
+      };
+      expect(gradeDoc(t, applied(t.fixtureSeed, [...t.edits, collateral])).status, t.taskId).toBe(
+        "fail",
+      );
       expect(gradeDoc(t, null).status).toBe("ungradable");
     }
   });
@@ -405,42 +477,96 @@ const workflowShape = (wf: Workflow) =>
     .sort()
     .join(",");
 
-/** Bindings that make one call of the workflow produce exactly the task's edits, or null. */
-function bindingFor(wf: Workflow, edits: readonly FrV2Edit[]): Record<string, string> | null {
-  const taskGroups = new Map<string, FrV2Edit[]>();
-  for (const e of edits) taskGroups.set(e.rowKey, [...(taskGroups.get(e.rowKey) ?? []), e]);
-  const free = [...taskGroups.entries()];
-  const bindings: Record<string, string> = {};
-  for (const [rp, steps] of workflowGroups(wf)) {
-    const want = steps
-      .map((s) => s.column)
-      .sort()
-      .join("+");
-    const i = free.findIndex(
-      ([, es]) =>
-        es
-          .map((e) => e.column)
-          .sort()
-          .join("+") === want,
-    );
-    if (i < 0) return null;
-    const [rowKey, es] = free.splice(i, 1)[0] as [string, FrV2Edit[]];
-    bindings[rp] = rowKey;
-    for (const s of steps) {
-      // Within one record every edited column is distinct, so the column names the edit.
-      const e = es.find((x) => x.column === s.column);
-      if (e === undefined) return null;
-      bindings[s.param] = e.newValue;
+/**
+ * Bindings that make ONE call of the workflow leave the fixture exactly as the task asks, or
+ * null; searched the way `bindWorkflow` accepts them, not the way the builder groups edits.
+ * Every task edit goes to its own step of the same column; record parameters may name one
+ * record (only two steps on one cell are refused). The search tries every such assignment, so
+ * a null is a proof that no binding exists. With `noop`, steps left over write a cell's own
+ * (replayable) value back: the grader could not see them, and the test shows the replay
+ * refuses such a binding.
+ */
+function oneCallBinding(
+  wf: Workflow,
+  edits: readonly FrV2Edit[],
+  seed: string,
+  noop: boolean,
+): Record<string, string> | null {
+  const fx = generateFixture(seed);
+  const kindOf = new Map(wf.parameters.map((p) => [p.name, p.kind]));
+  const steps = wf.steps.flatMap((s) =>
+    s.op === "set-cell"
+      ? [{ rp: s.rowKey.param, vp: s.value.param, column: s.column as FrV2Edit["column"] }]
+      : [],
+  );
+  const pristine = (rowKey: string, column: FrV2Edit["column"]) =>
+    fx.rows.find((r) => r[0] === rowKey)?.[COL[column]] ?? "";
+  const replayable = (v: string, kind: string) =>
+    v !== "" &&
+    !/[,"\r\n]/.test(v) &&
+    valueMatchesKind(v, kind as never) &&
+    isAutoCorrectImmune(v, kind as never);
+  const touched = [...new Set(edits.map((e) => e.rowKey))];
+  const untouched = fx.rows.map((r) => r[0] as string).filter((k) => !touched.includes(k));
+  const rps = [...new Set(steps.map((s) => s.rp))];
+  const record = new Map<string, string>();
+  const editOf = new Map<number, FrV2Edit>();
+
+  const fill = (free: readonly string[]): Record<string, string> | null => {
+    if (free.length > 0) {
+      const [rp, ...rest] = free as [string, ...string[]];
+      for (const k of [...touched, ...untouched]) {
+        record.set(rp, k);
+        const b = fill(rest);
+        if (b !== null) return b;
+      }
+      record.delete(rp);
+      return null;
     }
-  }
-  return free.length === 0 ? bindings : null;
+    const cells = steps.map((s) => `${record.get(s.rp)}|${s.column}`);
+    if (new Set(cells).size !== cells.length) return null;
+    const b: Record<string, string> = {};
+    for (const [i, s] of steps.entries()) {
+      const rowKey = record.get(s.rp) as string;
+      b[s.rp] = rowKey;
+      const e = editOf.get(i);
+      if (e !== undefined) b[s.vp] = e.newValue;
+      else {
+        const v = pristine(rowKey, s.column);
+        if (!replayable(v, kindOf.get(s.vp) ?? "")) return null;
+        b[s.vp] = v;
+      }
+    }
+    return b;
+  };
+  const assign = (ei: number): Record<string, string> | null => {
+    if (ei === edits.length) {
+      if (!noop && editOf.size !== steps.length) return null;
+      return fill(rps.filter((rp) => !record.has(rp)));
+    }
+    const e = edits[ei] as FrV2Edit;
+    for (const [i, s] of steps.entries()) {
+      if (editOf.has(i) || s.column !== e.column) continue;
+      const had = record.get(s.rp);
+      if (had !== undefined && had !== e.rowKey) continue;
+      editOf.set(i, e);
+      record.set(s.rp, e.rowKey);
+      const b = assign(ei + 1);
+      if (b !== null) return b;
+      editOf.delete(i);
+      if (had === undefined) record.delete(s.rp);
+    }
+    return null;
+  };
+  return assign(0);
 }
 
 describe("strata against the real compiler (SIMULATED plumbing, never evidence)", () => {
-  it("each demonstration compiles to a workflow of its shape; repeats replay to a grader pass; no primary task has a one-call binding", async () => {
+  it("each demonstration compiles to a workflow of its shape; every repeat replays from one call to a grader pass; no primary task has a one-call binding, even with merged records or no-op steps", async () => {
     const evidence = mkdtempSync(join(tmpdir(), "myco-fr-v2-"));
     roots.push(evidence);
     const compiled = new Map<string, Awaited<ReturnType<typeof compileRecording>>>();
+    let noopProbes = 0;
     for (const fam of manifest.demonstrationFamilies) {
       const doc = enc(generateFixture(fam.fixtureSeed).csv);
       const steps = fam.edits.flatMap((e) => {
@@ -467,22 +593,33 @@ describe("strata against the real compiler (SIMULATED plumbing, never evidence)"
     for (const t of manifest.tasks) {
       const c = compiled.get(t.demonstrationFamily);
       if (c === undefined) throw new Error("missing family");
-      const bindings = bindingFor(c.workflow, t.edits);
+      const replay = (bindings: Record<string, string>, runId: string) =>
+        replayWorkflow({
+          compiled: c,
+          bindings,
+          fixture: enc(generateFixture(t.fixtureSeed).csv),
+          actuator: hermeticActuator(),
+          evidenceRoot: evidence,
+          runId,
+          taskId: t.taskId,
+          columnTypes: t.columnTypes,
+        });
       if (t.stratum === "primary") {
-        expect(bindings, t.taskId).toBeNull();
+        expect(oneCallBinding(c.workflow, t.edits, t.fixtureSeed, false), t.taskId).toBeNull();
+        // Where spare steps could be left as no-ops, the replay itself refuses the binding.
+        const spare = oneCallBinding(c.workflow, t.edits, t.fixtureSeed, true);
+        if (spare !== null) {
+          noopProbes++;
+          const r = await replay(spare, `${t.taskId}-noop`);
+          expect(r.outcome, t.taskId).toBe("refused");
+          expect(r.refusal?.code, t.taskId).toBe("SELFTEST_FAILED");
+          expect(r.gate, t.taskId).toBeNull();
+        }
         continue;
       }
+      const bindings = oneCallBinding(c.workflow, t.edits, t.fixtureSeed, false);
       expect(bindings, t.taskId).not.toBeNull();
-      const report = await replayWorkflow({
-        compiled: c,
-        bindings: bindings ?? {},
-        fixture: enc(generateFixture(t.fixtureSeed).csv),
-        actuator: hermeticActuator(),
-        evidenceRoot: evidence,
-        runId: t.taskId,
-        taskId: t.taskId,
-        columnTypes: t.columnTypes,
-      });
+      const report = await replay(bindings ?? {}, t.taskId);
       expect(report.outcome, `${t.taskId}: ${report.refusal?.code}`).toBe("replayed");
       expect(report.gate?.verdict, t.taskId).toBe("verified");
       expect(report.simulated).toBe(true);
@@ -490,6 +627,8 @@ describe("strata against the real compiler (SIMULATED plumbing, never evidence)"
       const persisted = new Uint8Array(readFileSync(join(evidence, t.taskId, STATE_FILE)));
       expect(gradeDoc(t, persisted).status, t.taskId).toBe("pass");
     }
+    // fr-v2-001 (qty, joined: one edit fewer than the slip workflow) is among the probes.
+    expect(noopProbes).toBeGreaterThan(0);
   }, 120_000);
 });
 
@@ -514,7 +653,7 @@ describe("r-v2 pre-registration draft", () => {
       builder: "src/recording-eval/fr-v2.ts",
       manifest: "docs/product/capability-prereg/r-v2/fr-v2-manifest.json",
       manifestSha256: frV2ManifestSha256(manifest as FrV2Manifest),
-      tasks: 38,
+      tasks: 39,
       primaryTasks: primary.length,
       repeatTasks: repeat.length,
     });
@@ -530,6 +669,12 @@ describe("r-v2 pre-registration draft", () => {
   it("no demonstration and no live run before fr-v2's own independent verdict", () => {
     expect(draft.demonstration.notBefore).toMatch(/independent #671 value verdict/);
     expect(draft.demonstration.simulated).toBe(false);
+    // The live-run line must forbid, not merely cite #675: it opens with "none" and names the
+    // two conditions (a keep from the value audit, no public benchmark coverage).
+    expect(draft.liveRuns).toMatch(/^none\. /);
+    expect(draft.liveRuns).toMatch(/no live model trial unless/);
+    expect(draft.liveRuns).toMatch(/keep from the independent value audit/);
+    expect(draft.liveRuns).toMatch(/no public benchmark covers the capability/);
     expect(draft.liveRuns).toMatch(/#675/);
     expect(draft.freezeBlockers.some((b) => /#671/.test(b))).toBe(true);
   });

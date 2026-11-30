@@ -16,14 +16,16 @@
  * the fields of a record the sheet already has; appending rows waits for compiler and grader
  * support.
  *
- * **Strata (#870).** A compiled workflow replays exactly its demonstration's edits: one step
- * per demonstrated cell, cells keyed by a bound record and a fixed column. So one call of a
- * family's workflow can produce a task's edits only if the task's edit SHAPE (per record, the
- * set of columns edited; as a multiset over records) equals the demonstration's. Such a task
- * is the demonstration with other bindings: it is in the `repeat` control stratum, reported
- * apart and never a bar component. Every other task is `primary`. Differences a keyed
- * workflow ignores (the order of the slip's lines, the rows' positions, the rule's condition)
- * never make a task primary on their own.
+ * **Strata (#870).** A compiled workflow replays one step per demonstrated cell, each keyed by
+ * a bound record and a fixed column. A task that ONE call of its family's workflow can produce
+ * under some binding is in the `repeat` control stratum, reported apart and never a bar
+ * component; every other task is `primary` (`oneCallBindable`). The binding is judged the way
+ * the compiler and the replay accept it: two record parameters may name one record, and every
+ * step must change its cell. So an equal edit shape (per record, the set of columns edited; as
+ * a multiset over records) is repeat, and so is a task whose cells are the workflow's steps
+ * with two demonstrated records merged into one. Differences a keyed workflow ignores
+ * (the order of the slip's lines, the rows' positions, the rule's condition) never make a task
+ * primary on their own.
  *
  * Seeds: every task fixture seed listed in the manifest is used by exactly one task (fr-v1's
  * builder comment claimed list `b` filled a gap while no task used it, verdict §2; fr-v2 lists
@@ -231,6 +233,9 @@ export const FR_V2_TASK_SPECS: Readonly<Record<FrV2Family, readonly TaskSpec[]>>
     S([["salary"], ["name"]], "sheet"),
     S([["qty"], ["qty"], ["qty"], ["qty"], ["qty"], ["qty"], ["qty"], ["qty"]], "shuffled"),
     S([["joined", "qty", "salary"], ["qty"], ["joined"]], "shuffled"),
+    // Same count, the demonstration's columns, one field per record, but two `joined` lines
+    // where the workflow has one `joined` step: a column-mix difference no one call covers.
+    S([["joined"], ["qty"], ["joined"]], "sheet"),
   ],
   "rule-update": [
     R(JB, ["qty"], 2, "document"),
@@ -260,8 +265,9 @@ export const FR_V2_TASK_SPECS: Readonly<Record<FrV2Family, readonly TaskSpec[]>>
 
 /**
  * The edit shape: for each record, its edited columns sorted and joined by `+`; the records'
- * entries sorted and joined by `,`. Two edit lists have one shape iff one keyed workflow call
- * can produce both (a step per cell, a bound record per step group, a fixed column per step).
+ * entries sorted and joined by `,`. It DESCRIBES a task's structure; it does not decide the
+ * stratum. Equal shapes imply a one-call binding, but a one-call binding also exists for some
+ * other shapes (see `oneCallBindable`), so the stratum is computed by that function.
  */
 export function shapeOf(edits: readonly Pick<FrV2Edit, "rowKey" | "column">[]): string {
   const byRecord = new Map<string, string[]>();
@@ -270,6 +276,44 @@ export function shapeOf(edits: readonly Pick<FrV2Edit, "rowKey" | "column">[]): 
     .map((cols) => [...cols].sort().join("+"))
     .sort()
     .join(",");
+}
+
+/**
+ * Whether ONE call of the workflow compiled from `demo` can leave the sheet exactly as `task`
+ * asks, judged the way the compiler binds and the grader grades, not the way the builder
+ * groups edits. The compiled workflow has one step per demonstrated cell, a record parameter
+ * per demonstrated record (shared by that record's steps) and a value parameter per step.
+ * `bindWorkflow` (`src/recording/compile.ts`) lets two record parameters name ONE record
+ * whenever their columns differ and refuses only two steps on one cell. Every step must
+ * change its cell: a step bound to write a cell's own value back is refused by the replay's
+ * R5 self-test (`derivedSelfTestCases`: its "edit missing" corruption equals the correct
+ * document, so the derived oracle cannot tell them apart and the replay is SELFTEST_FAILED).
+ * So a binding exists iff the demo's record groups can be bound to the task's records such
+ * that the steps land on exactly the task's cells, one step per cell.
+ */
+export function oneCallBindable(
+  demo: readonly Pick<FrV2Edit, "rowKey" | "column">[],
+  task: readonly Pick<FrV2Edit, "rowKey" | "column">[],
+): boolean {
+  const groups = [...new Set(demo.map((e) => e.rowKey))].map((rowKey) =>
+    demo.filter((e) => e.rowKey === rowKey).map((e) => e.column as string),
+  );
+  const taskRecords = [...new Set(task.map((e) => e.rowKey))];
+  const taskCells = new Set(task.map((e) => `${e.rowKey}|${e.column}`));
+  if (demo.length !== taskCells.size) return false;
+  const bound: string[] = [];
+  const search = (gi: number): boolean => {
+    if (gi === groups.length) {
+      const cells = groups.flatMap((cols, i) => cols.map((c) => `${bound[i]}|${c}`));
+      return new Set(cells).size === cells.length && cells.every((c) => taskCells.has(c));
+    }
+    for (const r of taskRecords) {
+      bound[gi] = r;
+      if (search(gi + 1)) return true;
+    }
+    return false;
+  };
+  return search(0);
 }
 
 function maxFieldsPerRecord(edits: readonly FrV2Edit[]): number {
@@ -552,7 +596,7 @@ export function buildFrV2(): FrV2Manifest {
       tasks.push({
         taskId: `${FR_V2_VERSION}-${String(tasks.length + 1).padStart(3, "0")}`,
         demonstrationFamily: family,
-        stratum: shape === demo.shape ? "repeat" : "primary",
+        stratum: oneCallBindable(demo.edits, edits) ? "repeat" : "primary",
         spec,
         structure: { shape, differsFromDemonstration: differences({ spec, edits }, demo) },
         valuesFrom: src !== null && !valuesInInstruction ? "document" : "instruction",
@@ -581,9 +625,9 @@ export function buildFrV2(): FrV2Manifest {
     },
     strata: {
       primary:
-        "tasks whose edit shape differs from their family demonstration's: no single call of the demonstration's workflow produces their edits. The r-v2 bar is computed on these only",
+        "tasks for which no binding of one call of the demonstration's workflow leaves the sheet as the task asks (record parameters may share a record; every step must change its cell). The r-v2 bar is computed on these only",
       repeat:
-        "tasks whose edit shape equals their family demonstration's: the demonstration with other bindings (#870). A separately reported control, never a bar component, never counted toward the primary",
+        "tasks that one call of the demonstration's workflow can produce under some binding: the demonstration with other bindings, or with two of its records merged into one (#870). A separately reported control, never a bar component, never counted toward the primary",
     },
     taskSeeds,
     taskSeedRule:

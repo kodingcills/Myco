@@ -9,8 +9,8 @@
     "status": "pending (#871): the recorder and the derived family are CSV-only (docs/product/task-recording.md, 'Not in this change'). If they support xlsx before the freeze, fr-v2's tasks persist xlsx graded by the multi-step grader's xlsx path; until then every task persists CSV"
   },
   "strata": {
-    "primary": "tasks whose edit shape differs from their family demonstration's: no single call of the demonstration's workflow produces their edits. The r-v2 bar is computed on these only",
-    "repeat": "tasks whose edit shape equals their family demonstration's: the demonstration with other bindings (#870). A separately reported control, never a bar component, never counted toward the primary"
+    "primary": "tasks for which no binding of one call of the demonstration's workflow leaves the sheet as the task asks (record parameters may share a record; every step must change its cell). The r-v2 bar is computed on these only",
+    "repeat": "tasks that one call of the demonstration's workflow can produce under some binding: the demonstration with other bindings, or with two of its records merged into one (#870). A separately reported control, never a bar component, never counted toward the primary"
   },
   "taskSeeds": [
     "fr-v2-slip-02",
@@ -33,6 +33,7 @@
     "fr-v2-slip-19",
     "fr-v2-slip-20",
     "fr-v2-slip-22",
+    "fr-v2-slip-23",
     "fr-v2-rule-01",
     "fr-v2-rule-02",
     "fr-v2-rule-03",
@@ -374,7 +375,7 @@
     {
       "taskId": "fr-v2-005",
       "demonstrationFamily": "slip-entry",
-      "stratum": "primary",
+      "stratum": "repeat",
       "spec": {
         "kind": "slip",
         "lines": [["joined", "qty"], ["qty"]],
@@ -1378,6 +1379,62 @@
     },
     {
       "taskId": "fr-v2-021",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["joined"], ["qty"], ["joined"]],
+        "order": "sheet"
+      },
+      "structure": {
+        "shape": "joined,joined,qty",
+        "differsFromDemonstration": ["column-mix"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-23",
+      "fixtureSha256": "4308e2c4bc69acdd927344d8e8281490ea55187fc399eeafe50c0185dfaac26f",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0013: joined 2020-02-08",
+          "EMP-0040: qty 237",
+          "EMP-0048: joined 2022-04-03"
+        ],
+        "sha256": "82cb2581a059e81a02618066ee51216f044e1147b8950400d49213b2b99c785c"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0013",
+          "column": "joined",
+          "newValue": "2020-02-08"
+        },
+        {
+          "rowKey": "EMP-0040",
+          "column": "qty",
+          "newValue": "237"
+        },
+        {
+          "rowKey": "EMP-0048",
+          "column": "joined",
+          "newValue": "2022-04-03"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-022",
       "demonstrationFamily": "rule-update",
       "stratum": "primary",
       "spec": {
@@ -1431,7 +1488,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-022",
+      "taskId": "fr-v2-023",
       "demonstrationFamily": "rule-update",
       "stratum": "repeat",
       "spec": {
@@ -1490,7 +1547,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-023",
+      "taskId": "fr-v2-024",
       "demonstrationFamily": "rule-update",
       "stratum": "primary",
       "spec": {
@@ -1551,7 +1608,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-024",
+      "taskId": "fr-v2-025",
       "demonstrationFamily": "rule-update",
       "stratum": "primary",
       "spec": {
@@ -1625,7 +1682,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-025",
+      "taskId": "fr-v2-026",
       "demonstrationFamily": "rule-update",
       "stratum": "repeat",
       "spec": {
@@ -1684,7 +1741,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-026",
+      "taskId": "fr-v2-027",
       "demonstrationFamily": "rule-update",
       "stratum": "primary",
       "spec": {
@@ -1735,7 +1792,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-027",
+      "taskId": "fr-v2-028",
       "demonstrationFamily": "rule-update",
       "stratum": "primary",
       "spec": {
@@ -1809,7 +1866,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-028",
+      "taskId": "fr-v2-029",
       "demonstrationFamily": "rule-update",
       "stratum": "primary",
       "spec": {
@@ -1865,7 +1922,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-029",
+      "taskId": "fr-v2-030",
       "demonstrationFamily": "rule-update",
       "stratum": "repeat",
       "spec": {
@@ -1916,7 +1973,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-030",
+      "taskId": "fr-v2-031",
       "demonstrationFamily": "rule-update",
       "stratum": "primary",
       "spec": {
@@ -1975,7 +2032,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-031",
+      "taskId": "fr-v2-032",
       "demonstrationFamily": "rule-update",
       "stratum": "primary",
       "spec": {
@@ -2051,7 +2108,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-032",
+      "taskId": "fr-v2-033",
       "demonstrationFamily": "rule-update",
       "stratum": "primary",
       "spec": {
@@ -2115,7 +2172,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-033",
+      "taskId": "fr-v2-034",
       "demonstrationFamily": "rule-update",
       "stratum": "repeat",
       "spec": {
@@ -2166,7 +2223,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-034",
+      "taskId": "fr-v2-035",
       "demonstrationFamily": "rule-update",
       "stratum": "primary",
       "spec": {
@@ -2227,7 +2284,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-035",
+      "taskId": "fr-v2-036",
       "demonstrationFamily": "rule-update",
       "stratum": "primary",
       "spec": {
@@ -2291,7 +2348,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-036",
+      "taskId": "fr-v2-037",
       "demonstrationFamily": "rule-update",
       "stratum": "primary",
       "spec": {
@@ -2367,7 +2424,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-037",
+      "taskId": "fr-v2-038",
       "demonstrationFamily": "rule-update",
       "stratum": "primary",
       "spec": {
@@ -2441,7 +2498,7 @@
       "grader": "multi-step-grader/1"
     },
     {
-      "taskId": "fr-v2-038",
+      "taskId": "fr-v2-039",
       "demonstrationFamily": "rule-update",
       "stratum": "primary",
       "spec": {
