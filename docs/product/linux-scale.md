@@ -238,7 +238,8 @@ set's declared fixture digest, and U's desktop facts. It writes one directory:
   cannot carry hex-encoded text or a hex-letter identity out. `containerHashLedger(dir, seal)`
   builds the ledger from a container the harness wrote, so re-exporting a container's episodes is
   byte-identical. Its importer trust boundary (#599 follow-up 2; `src/export-guard/seal.ts`): the
-  harness seals each container it writes, `sealContainer(dir, key)` =
+  library seals a container when called with a key (no harness path calls `sealContainer` yet),
+  and an unsealed container cannot feed a ledger. `sealContainer(dir, key)` =
   `HMAC-SHA256(key, "myco.dataset-container.seal/1" NUL sha256(manifest.json bytes))` (the
   manifest binds every file), only after it validates. `containerHashLedger` checks the seal
   FIRST and refuses (`CONTAINER_SEAL`) before it validates or reads anything else, so a

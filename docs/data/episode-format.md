@@ -274,7 +274,9 @@ malformed ledger line refuses the read.
 
 **The importer trust boundary** (#599 follow-up 2; `src/export-guard/seal.ts`). A validator cannot
 tell who wrote a value: a hand-edited dataset with an agent's `h-<60 hex>` planted and every hash
-recomputed still validates. So the harness SEALS each dataset it writes: `sealDataset(dir, key)` is
+recomputed still validates. So the harness seals a dataset when given a key, and an unsealed
+dataset cannot be imported. The seal is optional on export (`export` without `--seal-key-file`
+writes no seal) and required on import. `sealDataset(dir, key)` is
 `HMAC-SHA256(key, "myco.episode-dataset.seal/1" NUL sha256(manifest.json bytes))` (the manifest
 lists every file's sha256, so this binds the whole dataset), and it seals only a dataset that
 validates. `importDataset(dir, store, { key, seal })` checks the seal FIRST and refuses
