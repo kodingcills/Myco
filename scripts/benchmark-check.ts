@@ -56,8 +56,7 @@ for (let i = 0; i < args.length; i++) {
       process.stderr.write("--run-config needs a run-config.json path\n");
       process.exit(2);
     }
-  }
-  else if (a === "--expect" || a === "--expect-unregistrable") {
+  } else if (a === "--expect" || a === "--expect-unregistrable") {
     const [arm, n] = (args[++i] ?? "").split("=");
     const count = a === "--expect" ? /^[1-9][0-9]*$/ : /^(?:0|[1-9][0-9]*)$/;
     if (arm === undefined || !LEDGER_ARMS.has(arm) || !count.test(n ?? "")) {
