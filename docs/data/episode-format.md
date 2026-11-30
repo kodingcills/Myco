@@ -309,7 +309,8 @@ The sources and thresholds are the shared leak guard's (#560):
   list);
 - the host name's first DNS label (`os.hostname()`), at least 4 characters, not `localhost`;
 - each line of an optional identity file (`--identity-file <file>`; CRLF and a byte-order mark
-  accepted; an unreadable file refuses without naming its path), at least 3 characters.
+  accepted; an unreadable file refuses without naming its path), at least 2 folded characters
+  (#609: the floor every export surface shares for configured strings).
 
 The host values are read from `os` at export and validate time and are ALWAYS merged into what the
 caller passes (#553). Fake host facts, or a short or generic extra name, never switch them off.
@@ -324,8 +325,11 @@ matches a configured `Groß`. A configured string of several words is also match
 word of 3 or more characters alone** (#580 O1, lead ruling 02:55Z): with `First Last` configured,
 `<first>_trial`, `<Last>2`, `xx<first>`, `<first>Trial` and `run<First>` are digested in an id or
 token and refused in any other closed field, exactly as Q bundles and the track U container do
-(one shared rule, `src/export-guard/identity-words.ts`). Words are split on whitespace; a word of
-1 or 2 characters is not looked for alone. Enum values, digests and content-addressed blob names are exempt,
+(one shared rule, `src/export-guard/identity-words.ts`). Words are split on whitespace, and, in a
+string with whitespace in it, also on hyphens and apostrophes (#609: `Jean-Luc X` catches
+`jean_t`); a string without whitespace (`my-box`) is one word. A word of 1 or 2 characters is not
+looked for alone. Every configured string, and every host value, is also matched by its first
+dotted label from 2 characters (`first` of `first.last`), as in Q bundles. Enum values, digests and content-addressed blob names are exempt,
 because a match there could only be a false refusal. A harness-produced hashed id or token is kept
 as is (the hash ledger above),
 so a re-export stays byte-identical. On a CI runner the account is the generic `runner`, so CI
