@@ -141,6 +141,8 @@ describe("store refusals carry codes, never the value (#919)", () => {
       [[`${PLANT}Key`], hostPath, "$.{unknown}"],
       [["harness", `${PLANT}Key`], { inner: [hostPath] }, "$.harness.{unknown}.{unknown}[0]"],
       [["task", `${PLANT}Key`], { [`${PLANT}Inner`]: hostPath }, "$.task.{unknown}.{unknown}"],
+      // Below an unknown key nothing is a schema key, even a name the parent's schema has.
+      [["task", `${PLANT}Key`], { instruction: hostPath }, "$.task.{unknown}.{unknown}"],
     ];
     for (const [path, value, expected] of cases) {
       const { issues, log } = refusedBy(planted(v1, path, value));
