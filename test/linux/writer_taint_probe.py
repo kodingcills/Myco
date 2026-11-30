@@ -5,7 +5,8 @@ The Writer state e2e (test/linux/writer-state-e2e.test.ts) uses this as its GUI 
 the trial's soffice pipe:
 
   uid                       the RuntimeUID of the one text document open (the binding)
-  field-filename            Insert > Field > File Name at the end of the body
+  field-filename [FORMAT]   Insert > Field > File Name at the end of the body (FORMAT 3:
+                            name and extension only, so no host path is shown)
   drop-fields               remove every text field
   link-section URL          Insert > Section, Link: a section showing the file at URL, and
                             report the section's text, so the test proves the linked
@@ -80,6 +81,9 @@ def main(argv):
         out["uid"] = str(doc.getPropertyValue("RuntimeUID"))
     elif a.command == "field-filename":
         field = doc.createInstance("com.sun.star.text.TextField.FileName")
+        if a.args:
+            # com.sun.star.text.FilenameDisplayFormat: 0 FULL, 1 PATH, 2 NAME, 3 NAME_AND_EXT
+            field.FileFormat = int(a.args[0])
         text = doc.getText()
         text.insertTextContent(text.getEnd(), field, False)
         out["shown"] = field.getPresentation(False)

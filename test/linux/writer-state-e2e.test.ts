@@ -244,7 +244,17 @@ describe.skipIf(!available)("state_text against a live headless Writer (i-v3)", 
           code: "DOCUMENT_UNAVAILABLE",
         });
 
-        // A file-name field puts the document's own location in the body: withheld.
+        // A file-name field puts the document's own location in the body: withheld. Shown as
+        // name and extension only, so no withheld string or path appears and only the
+        // reader's field flag (layer 1) can catch it; then in full.
+        const named = probe(pipe, "field-filename", "3");
+        expect(named).toMatchObject({ ok: true, shown: "report.docx" });
+        expect(await client.tool("state_text")).toMatchObject({
+          ok: false,
+          code: "OUTPUT_WITHHELD",
+        });
+        expect(probe(pipe, "drop-fields").ok).toBe(true);
+        expect((await client.tool("state_text")).ok).toBe(true);
         expect(probe(pipe, "field-filename").ok).toBe(true);
         expect(await client.tool("state_text")).toMatchObject({
           ok: false,

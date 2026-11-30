@@ -158,6 +158,10 @@ describe("power (exact one-sided McNemar, at least 5 discordant)", () => {
     ]);
     expect(two).toBeCloseTo(one, 12);
     expect(mcnemarExactPower([{ n: 4, p10: 1, p01: 0 }])).toBe(0);
+    // The minimum discordant count is its own rule: at alpha 0.10, 4 of 4 has p 0.0625, so
+    // only the minimum keeps it from counting.
+    expect(mcnemarExactPower([{ n: 4, p10: 1, p01: 0 }], 0.1, 5)).toBe(0);
+    expect(mcnemarExactPower([{ n: 4, p10: 1, p01: 0 }], 0.1, 4)).toBeCloseTo(1, 12);
     expect(mcnemarExactPower([{ n: 5, p10: 1, p01: 0 }])).toBeCloseTo(1, 12);
     expect(() => mcnemarExactPower([{ n: 3, p10: 0.7, p01: 0.5 }])).toThrow();
   });
