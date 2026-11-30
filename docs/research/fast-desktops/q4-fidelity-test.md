@@ -313,8 +313,8 @@ within-arm pairs only, then set the final k. It saves trials when p_d is low, bu
 rate reached 0.078 at alpha 0.05 and 0.067 at alpha 0.04 (117 tasks, p_d 0.03) **[A]**. Its
 alpha would need its own calibration. A fixed design is simpler to pre-register and audit.
 
-**What the components catch** (k = 2 and 4; "a" is the success-rate TOST, "b" the
-excess-disagreement bound) **[A]**:
+**What the components catch** (k = 4, alpha 0.05 per side; "a" is the success-rate TOST, "b"
+the excess-disagreement bound; the script's `break` and `cancel` modes also print k = 2) **[A]**:
 
 | scenario | 117 tasks, p_d 0.10, k = 4: P(pass a) / P(pass b) | 64 tasks, p_d 0.10, k = 4 |
 |---|---|---|
