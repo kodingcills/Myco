@@ -562,7 +562,12 @@ npx tsx scripts/m2-evidence-check.ts docs/research/experiments/m2-<name>
 - **Commit the manifest together with its pack and anchor**, in the same commit. A pack without
   its manifest, or with any file changed, missing or extra, is refused by the site and by
   `scripts/m2-evidence-check.ts`, which runs the site's own manifest check (`--all` also refuses
-  a manifest with no pack and any stray file in `pack-digests/`).
+  a manifest with no pack and any stray file in `pack-digests/`, and either mode refuses a
+  manifest beside an A/B pack).
+- **Run `write` on a clean checkout of the pack.** It pins every file in the working tree, and
+  the site reads the commit, so an untracked or ignored file below the pack is pinned and the
+  site then refuses the pack. `git status --ignored docs/research/experiments` must list nothing
+  below the pack or its anchor.
 - **`write` refuses (exit 3) and writes nothing** for a pack the site must never publish: a
   marker (`SIMULATED`, `EXPERIMENT`, `MOCK`, `SMOKE`, `PLUMBING`, `DRY_RUN`, `FIXTURE`) at any
   depth, a non-result label in its name, paths, trial keys or README, rows from a planner that

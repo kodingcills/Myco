@@ -34,11 +34,14 @@
  *
  * The write is atomic (a temporary file in `pack-digests/`, then a rename). After the rename the
  * pack is read again and the manifest checked against it; if a file changed meanwhile, the
- * manifest is removed and the write refused, so a manifest always pins the finished pack.
+ * manifest is removed and the write refused, so a manifest always pins the finished pack. The
+ * manifest is built from the same read of the pack that the refusals were decided on, so a file
+ * changed after that read is never pinned.
  *
  * A temporary file left by a crash sits in `pack-digests/` under a name that is not
  * `<pack>.sha256`, so the site and `m2-evidence-check --all` refuse it as a stray file.
  */
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -191,9 +194,28 @@ export type DigestWrite =
     }
   | { readonly written: false; readonly path: string; readonly reasons: readonly string[] };
 
+/**
+ * The two file-system steps of the atomic write. A seam for tests only: they record the steps,
+ * fail one, or change a pack file between the rename and the re-read. Production passes nothing
+ * and gets `NODE_WRITE_STEPS`.
+ */
+export interface DigestWriteSteps {
+  /** Creates `path` with `bytes`; fails if it exists. */
+  readonly writeNew: (path: string, bytes: Uint8Array) => void;
+  /** Renames `from` to `to`. */
+  readonly rename: (from: string, to: string) => void;
+}
+
+const NODE_WRITE_STEPS: DigestWriteSteps = {
+  writeNew: (path, bytes) => writeFileSync(path, bytes, { flag: "wx" }),
+  rename: (from, to) => renameSync(from, to),
+};
+
 export interface WriteDigestsOptions {
   /** validate-live over the pack's run directories (`readPack`); tests pass a fake. */
   readonly validateRuns: (runsDir: string, expect: number) => { ok: boolean; detail: string };
+  /** Tests only: the write's file-system steps (default `NODE_WRITE_STEPS`). */
+  readonly steps?: DigestWriteSteps;
 }
 
 /** The pack manifest's `schema`, or null when pack.json is missing or not JSON. */
@@ -230,9 +252,22 @@ export function runControlErrors(rels: readonly string[]): string[] {
  * non-result pack publish.
  */
 export function digestRefusals(packDir: string, opts: WriteDigestsOptions): string[] {
+  return assessPack(packDir, opts).reasons;
+}
+
+/**
+ * `digestRefusals`, and the pack files they were decided on. The manifest is built from these
+ * same files, never from a second read, so a file changed after the refusals were decided is
+ * never pinned: the post-write check finds it and the write is refused.
+ */
+function assessPack(
+  packDir: string,
+  opts: WriteDigestsOptions,
+): { reasons: string[]; files: readonly PackFile[] } {
   const dir = resolve(packDir);
   const name = basename(dir);
-  if (!existsSync(dir) || !lstatSync(dir).isDirectory()) return [`${packDir}: no pack directory`];
+  if (!existsSync(dir) || !lstatSync(dir).isDirectory())
+    return { reasons: [`${packDir}: no pack directory`], files: [] };
   const reasons: string[] = [];
   if (!name.startsWith(PACK_PREFIX))
     reasons.push(`${name}: a pack directory is named ${PACK_PREFIX}<name>`);
@@ -249,14 +284,14 @@ export function digestRefusals(packDir: string, opts: WriteDigestsOptions): stri
     reasons.push(
       `pack.json schema is ${JSON.stringify(schema)}, not ${PUBLISHABLE_PACK_SCHEMA}: only an M2 evidence pack is published (a corrections A/B pack is experiment-only)`,
     );
-    return reasons;
+    return { reasons, files };
   }
   const input = readPack(dir, opts.validateRuns);
   reasons.push(...checkPack(input).errors.map((e) => `pack check: ${e}`));
   reasons.push(...packProvenanceErrors(dir, input.arm).map((e) => `provenance: ${e}`));
   const readme = files.find((f) => f.path === `${PACKS_ROOT}/${name}/README.md`)?.bytes;
   reasons.push(...labelErrors(rels, input.arm, input.grades, readme));
-  return reasons;
+  return { reasons, files };
 }
 
 /**
@@ -270,9 +305,8 @@ export function writePackDigests(packDir: string, opts: WriteDigestsOptions): Di
     path: at,
     reasons,
   });
-  const reasons = digestRefusals(packDir, opts);
+  const { reasons, files } = assessPack(packDir, opts);
   if (reasons.length > 0) return refused(reasons);
-  const { files } = readPackFiles(packDir);
   const bytes = new TextEncoder().encode(digestManifest(files));
   if (existsSync(at) || isLink(at)) {
     const held = readManifest(at);
@@ -284,10 +318,13 @@ export function writePackDigests(packDir: string, opts: WriteDigestsOptions): Di
     return { written: true, path: at, sha256: sha256Hex(held), files: files.length };
   }
   mkdirSync(dirname(at), { recursive: true });
-  const tmp = join(dirname(at), `.${basename(at)}.tmp-${process.pid}`);
-  writeFileSync(tmp, bytes, { flag: "wx" });
+  // A fresh name every time, so a temporary file left by a crashed run (even one that had the
+  // same pid) never blocks the next write; the leftover itself is a stray file the site refuses.
+  const tmp = join(dirname(at), `.${basename(at)}.tmp-${process.pid}-${randomUUID()}`);
+  const steps = opts.steps ?? NODE_WRITE_STEPS;
   try {
-    renameSync(tmp, at);
+    steps.writeNew(tmp, bytes);
+    steps.rename(tmp, at);
   } finally {
     rmSync(tmp, { force: true });
   }

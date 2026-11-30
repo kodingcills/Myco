@@ -14,18 +14,25 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { DIGESTS_DIR, digestManifestErrors, PACKS_ROOT } from "../../src/benchmark/site/packs.ts";
+import {
+  collectPacks,
+  DIGESTS_DIR,
+  digestManifestErrors,
+  PACKS_ROOT,
+} from "../../src/benchmark/site/packs.ts";
 import { AB_PACK_SCHEMA } from "../../src/m2/ab-pack.ts";
 import { anchorPathFor } from "../../src/m2/attempt-ledger.ts";
 import {
+  type DigestWriteSteps,
   digestManifestPathFor,
   packDigestErrors,
   readPackFiles,
@@ -121,6 +128,112 @@ describe("writePackDigests: a finished pack gets its manifest (#814)", () => {
   });
 });
 
+/** Write steps that record each call, then do the real step (or what `over` says). */
+function recordingSteps(over: Partial<DigestWriteSteps> = {}) {
+  const calls: string[][] = [];
+  const steps: DigestWriteSteps = {
+    writeNew: (path, bytes) => {
+      calls.push(["writeNew", path]);
+      (over.writeNew ?? ((p, b) => writeFileSync(p, b, { flag: "wx" })))(path, bytes);
+    },
+    rename: (from, to) => {
+      calls.push(["rename", from, to]);
+      (over.rename ?? renameSync)(from, to);
+    },
+  };
+  return { calls, steps };
+}
+
+describe("writePackDigests: written last, atomically (#814; round-1 verdict B1, V1 and V2)", () => {
+  it("writes a temporary file in pack-digests/, then renames it onto <pack>.sha256", () => {
+    const dir = bare();
+    const at = digestManifestPathFor(dir);
+    const { calls, steps } = recordingSteps();
+    const r = writePackDigests(dir, { ...opts, steps });
+    expect(r.written).toBe(true);
+    expect(calls.map((c) => c[0])).toEqual(["writeNew", "rename"]);
+    const [, tmp] = calls[0] as [string, string];
+    // The temporary file is never the manifest itself, and sits beside it (same file system).
+    expect(tmp).not.toBe(at);
+    expect(dirname(tmp)).toBe(dirname(at));
+    expect(basename(tmp)).toMatch(/^\.m2-r1\.sha256\.tmp-/);
+    expect(calls[1]).toEqual(["rename", tmp, at]);
+    expect(readdirSync(dirname(at))).toEqual(["m2-r1.sha256"]);
+  });
+
+  it("a write that dies before the rename leaves no manifest and no temporary file", () => {
+    const dir = bare();
+    const at = digestManifestPathFor(dir);
+    const { steps } = recordingSteps({
+      rename: () => {
+        throw new Error("killed before the rename");
+      },
+    });
+    expect(() => writePackDigests(dir, { ...opts, steps })).toThrow(/killed before the rename/);
+    expect(existsSync(at)).toBe(false);
+    expect(readdirSync(dirname(at))).toEqual([]);
+    // The next write is unaffected.
+    expect(writePackDigests(dir, opts).written).toBe(true);
+  });
+
+  it("a temporary file left by a crashed run with the same pid does not block the next write", () => {
+    const dir = bare();
+    const at = digestManifestPathFor(dir);
+    mkdirSync(dirname(at), { recursive: true });
+    const stale = join(dirname(at), `.m2-r1.sha256.tmp-${process.pid}`);
+    writeFileSync(stale, "half a manifest");
+    const r = writePackDigests(dir, opts);
+    expect(r.written).toBe(true);
+    expect(readFileSync(stale, "utf8")).toBe("half a manifest");
+  });
+
+  it("a pack file changed between the rename and the re-read: the manifest is removed and the write refused", () => {
+    const dir = bare();
+    const at = digestManifestPathFor(dir);
+    const { steps } = recordingSteps({
+      rename: (from, to) => {
+        renameSync(from, to);
+        writeFileSync(join(dir, "ops.jsonl"), `${readFileSync(join(dir, "ops.jsonl"), "utf8")}\n`);
+      },
+    });
+    const r = writePackDigests(dir, { ...opts, steps });
+    expect(r.written).toBe(false);
+    if (!r.written) {
+      expect(r.reasons[0]).toMatch(/^a pack file changed while its digest manifest was written/);
+      expect(r.reasons.slice(1).some((e) => /m2-r1\/ops\.jsonl/.test(e))).toBe(true);
+    }
+    expect(existsSync(at)).toBe(false);
+    expect(readdirSync(dirname(at))).toEqual([]);
+  });
+
+  it("the manifest pins the pack the refusals were decided on, never a later read of it", () => {
+    // validate-live runs inside the refusal checks, after the pack's files were read. A
+    // SIMULATED marker that appears then must never be pinned.
+    const root = mkdtempSync(join(tmpdir(), "m2-digests-"));
+    const dir = writePack(
+      "m2-r1",
+      r1Trials(),
+      manifest({ runs: { path: "runs", expect: 1 } }),
+      root,
+    );
+    rmSync(join(root, DIGESTS_DIR), { recursive: true, force: true });
+    mkdirSync(join(dir, "runs", "t1"), { recursive: true });
+    writeFileSync(join(dir, "runs", "t1", "result.json"), "{}\n");
+    let calls = 0;
+    const validateRuns = (runsDir: string) => {
+      calls++;
+      writeFileSync(join(runsDir, "SIMULATED"), "");
+      return { ok: true, detail: "validate-live exit 0" };
+    };
+    const r = writePackDigests(dir, { validateRuns });
+    expect(calls).toBe(1);
+    expect(r.written).toBe(false);
+    if (!r.written)
+      expect(r.reasons[0]).toMatch(/^a pack file changed while its digest manifest was written/);
+    expect(existsSync(digestManifestPathFor(dir))).toBe(false);
+  });
+});
+
 describe("a changed, missing or extra pack file fails the manifest (#814)", () => {
   const finished = () => {
     const dir = bare();
@@ -174,14 +287,31 @@ describe("a changed, missing or extra pack file fails the manifest (#814)", () =
       "m2-r1.sha256: the digest manifest is not a regular file",
     ]);
   });
+
+  it("an attempt anchor replaced by a symlink to the same bytes fails it", () => {
+    const dir = finished();
+    const anchor = anchorPathFor(dir);
+    const real = join(dirname(dir), "anchor-elsewhere.jsonl");
+    writeFileSync(real, readFileSync(anchor));
+    unlinkSync(anchor);
+    symlinkSync(real, anchor);
+    expect(packDigestErrors(dir)).toContain(
+      "attempt-anchors/m2-r1.jsonl: not a regular file (a symlink or other entry)",
+    );
+  });
 });
 
 describe("a halted, interrupted, simulated or experiment pack gets no manifest (#814)", () => {
-  /** Refused, with a reason matching `reason`, and nothing written to pack-digests/. */
+  /**
+   * Refused, with a reason matching `reason`, before any write step (not only by the check
+   * after the rename), and nothing written to pack-digests/.
+   */
   const refused = (dir: string, reason: RegExp) => {
-    const r = writePackDigests(dir, opts);
+    const { calls, steps } = recordingSteps();
+    const r = writePackDigests(dir, { ...opts, steps });
     expect(r.written).toBe(false);
     if (!r.written) expect(r.reasons.some((e) => reason.test(e))).toBe(true);
+    expect(calls).toEqual([]);
     expect(existsSync(digestManifestPathFor(dir))).toBe(false);
     const digests = join(dirname(dir), DIGESTS_DIR);
     expect(existsSync(digests) ? readdirSync(digests) : []).toEqual([]);
@@ -254,6 +384,50 @@ describe("a halted, interrupted, simulated or experiment pack gets no manifest (
     refused(dir, /not a regular file/);
   });
 
+  it("an attempt anchor that is a symlink", () => {
+    const dir = bare();
+    const anchor = anchorPathFor(dir);
+    const real = join(dirname(dir), "anchor-elsewhere.jsonl");
+    writeFileSync(real, readFileSync(anchor));
+    unlinkSync(anchor);
+    symlinkSync(real, anchor);
+    refused(dir, /^attempt-anchors\/m2-r1\.jsonl: not a regular file/);
+  });
+
+  it("a pack path that is not printable ASCII", () => {
+    const dir = bare();
+    writeFileSync(join(dir, "notes-é.md"), "x\n");
+    refused(dir, /^"m2-r1\/notes-é\.md": a pack path must be printable ASCII/);
+  });
+
+  it("a non-result label in a README line", () => {
+    const dir = bare();
+    writeFileSync(join(dir, "README.md"), "# R1 pack\n\nThese rows are a MOCK run.\n");
+    refused(dir, /^1 README\.md line\(s\) carry a non-result label \(first: "MOCK"\)/);
+  });
+
+  it("a non-result label in the trial keys", () => {
+    const keyed = r1Trials().map((t, i) =>
+      i === 0
+        ? {
+            ...t,
+            arm: { ...t.arm, trialKey: "g0-mock" },
+            grade: { ...t.grade, trialKey: "g0-mock" },
+            ops: { ...t.ops, trialKey: "g0-mock" },
+          }
+        : t,
+    );
+    const dir = bare("m2-r1", keyed);
+    refused(dir, /^1 arm row trial key\(s\) carry a non-result label \(first: "mock"\)/);
+    refused(dir, /^1 grade row trial key\(s\) carry a non-result label \(first: "mock"\)/);
+  });
+
+  it("a non-result label in a file path below the pack", () => {
+    const dir = bare();
+    writeFileSync(join(dir, "smoke-notes.md"), "x\n");
+    refused(dir, /^1 file path\(s\) carry a non-result label \(first: "smoke"\)/);
+  });
+
   it("runControlErrors names nothing in a finished pack", () => {
     expect(runControlErrors(["pack.json", "arm.jsonl", "runs/t1/attestation.json"])).toEqual([]);
   });
@@ -312,4 +486,116 @@ describe("the CLIs (#814)", () => {
     },
     T,
   );
+
+  it(
+    "m2-evidence-check PACK_DIR (the runbook's finalize command) checks the manifest too",
+    () => {
+      const dir = bare();
+      const missing = tsx("m2-evidence-check.ts", [dir]);
+      expect(missing.status).toBe(1);
+      expect(missing.stderr).toMatch(/ERROR \S*m2-r1: digests: no committed digest manifest/);
+
+      expect(writePackDigests(dir, opts).written).toBe(true);
+      const ok = tsx("m2-evidence-check.ts", [dir]);
+      expect(ok.stderr).toBe("");
+      expect(ok.status).toBe(0);
+
+      writeFileSync(join(dir, "ops.jsonl"), `${readFileSync(join(dir, "ops.jsonl"), "utf8")}\n`);
+      const changed = tsx("m2-evidence-check.ts", [dir]);
+      expect(changed.status).toBe(1);
+      expect(changed.stderr).toMatch(/ERROR \S*m2-r1: digests: /);
+    },
+    T,
+  );
+
+  it(
+    "m2-evidence-check refuses a digest manifest beside a corrections A/B pack, in both modes",
+    () => {
+      const root = mkdtempSync(join(tmpdir(), "m2-digests-ab-"));
+      const dir = join(root, "m2-ab");
+      mkdirSync(dir);
+      writeFileSync(join(dir, "pack.json"), `${JSON.stringify({ schema: AB_PACK_SCHEMA })}\n`);
+      const WHY =
+        /ERROR \S*m2-ab: digests: pack-digests\/m2-ab\.sha256 exists, but a corrections A\/B pack is experiment-only/;
+      expect(tsx("m2-evidence-check.ts", [dir]).stderr).not.toMatch(WHY);
+      mkdirSync(join(root, DIGESTS_DIR));
+      writeFileSync(
+        join(root, DIGESTS_DIR, "m2-ab.sha256"),
+        `${"0".repeat(64)}  m2-ab/pack.json\n`,
+      );
+      for (const args of [[dir], ["--all", "--root", root]]) {
+        const r = tsx("m2-evidence-check.ts", args);
+        expect(r.status).toBe(1);
+        expect(r.stderr).toMatch(WHY);
+      }
+    },
+    T,
+  );
+});
+
+/** A commit reader over a temp packs root, as the site reads `PACKS_ROOT` from a commit. */
+function dirReader(root: string) {
+  const list = (prefix: string): string[] => {
+    const out: string[] = [];
+    const walk = (abs: string, rel: string) => {
+      for (const e of readdirSync(abs, { withFileTypes: true })) {
+        const r = rel === "" ? e.name : `${rel}/${e.name}`;
+        if (e.isDirectory()) walk(join(abs, e.name), r);
+        else out.push(`${PACKS_ROOT}/${r}`);
+      }
+    };
+    walk(root, "");
+    return out.filter((p) => p.startsWith(prefix)).sort();
+  };
+  const read = (path: string) =>
+    new Uint8Array(readFileSync(join(root, path.slice(PACKS_ROOT.length + 1))));
+  return { list, read };
+}
+
+describe("producer to site: the site's accept path takes the producer's manifest (#814)", () => {
+  const grader = { version: "false-completion-grader/1", closureSha256: "0".repeat(64) };
+  const digestRefusalsOf = (refusals: readonly string[]) =>
+    refusals.filter((r) => r.startsWith(`${PACKS_ROOT}/m2-r1: digests (`));
+
+  it("collectPacks finds no digest fault, and its page digest and file count are the producer's", () => {
+    const dir = bare();
+    const r = writePackDigests(dir, opts);
+    if (!r.written) throw new Error("not written");
+    const site = collectPacks(dirReader(dirname(dir)), grader, noRuns);
+    expect(digestRefusalsOf(site.refusals)).toEqual([]);
+    expect(site.packs).toEqual([
+      {
+        pack: `${PACKS_ROOT}/m2-r1`,
+        sha256: r.sha256,
+        digests: `${PACKS_ROOT}/${DIGESTS_DIR}/m2-r1.sha256`,
+        files: r.files,
+      },
+    ]);
+  });
+
+  it.each<[string, (dir: string) => void]>([
+    ["a changed pack file", (dir) => writeFileSync(join(dir, "arm.jsonl"), "{}\n", { flag: "a" })],
+    ["a missing pack file", (dir) => unlinkSync(join(dir, "grades.jsonl"))],
+    [
+      "an extra file two levels deep",
+      (dir) => {
+        mkdirSync(join(dir, "runs", "t1"), { recursive: true });
+        writeFileSync(join(dir, "runs", "t1", "extra.json"), "{}\n");
+      },
+    ],
+    ["a changed anchor", (dir) => writeFileSync(anchorPathFor(dir), "\n", { flag: "a" })],
+  ])("the site refuses the producer's manifest after %s", (_what, change) => {
+    const dir = bare();
+    expect(writePackDigests(dir, opts).written).toBe(true);
+    change(dir);
+    const site = collectPacks(dirReader(dirname(dir)), grader, noRuns);
+    expect(digestRefusalsOf(site.refusals).length).toBeGreaterThan(0);
+  });
+
+  it("the site refuses a pack the producer has not finalized", () => {
+    const dir = bare();
+    const site = collectPacks(dirReader(dirname(dir)), grader, noRuns);
+    expect(site.packs).toEqual([]);
+    expect(digestRefusalsOf(site.refusals).length).toBeGreaterThan(0);
+  });
 });

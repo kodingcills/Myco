@@ -18,12 +18,13 @@
  * every file of the pack and its attempt anchor in canonical `sha256sum` form (#814; written by
  * `scripts/m2-pack-digests.ts write`). It is checked with the benchmark site's own check
  * (`src/m2/pack-digests.ts` `packDigestErrors`), so this check and the site agree. `--all` also
- * refuses a manifest with no pack and any stray file in `pack-digests/`.
+ * refuses a manifest with no pack and any stray file in `pack-digests/`. A corrections A/B pack
+ * is experiment-only: a digest manifest beside it is refused.
  *
  * Prints JSON. Exit 1 when any pack fails a schema, ledger or process check; 2 on usage.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import { HARNESS_CLASSES } from "../schemas/m2-evidence.ts";
 import { AB_PACK_SCHEMA, checkAbPack, readAbPack } from "../src/m2/ab-pack.ts";
@@ -39,7 +40,7 @@ import {
   readPack,
   SIGN_TEST_UNDERPOWERED,
 } from "../src/m2/evidence.ts";
-import { DIGESTS_DIR, packDigestErrors } from "../src/m2/pack-digests.ts";
+import { DIGESTS_DIR, digestManifestPathFor, packDigestErrors } from "../src/m2/pack-digests.ts";
 import { packProvenanceErrors } from "../src/m2/provenance.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -100,6 +101,14 @@ function validateRuns(runsDir: string, expect: number) {
   return { ok: out.status === 0, detail: `validate-live exit ${out.status}: ${tail}` };
 }
 
+function isLink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 /** The manifest's schema id, or null when pack.json is missing or not JSON (the R check says so). */
 function packSchema(dir: string): unknown {
   try {
@@ -121,12 +130,22 @@ const packs = dirs.map((dir) => {
     const provenance = packProvenanceErrors(dir, [...input.on.arm, ...input.off.arm], {
       abPack: true,
     }).map((e) => `provenance: ${e}`);
+    // An A/B pack is experiment-only and never gets a digest manifest (#814): one beside it
+    // would pin a pack the site must never publish.
+    const at = digestManifestPathFor(dir);
+    const digests =
+      existsSync(at) || isLink(at)
+        ? [
+            `digests: ${DIGESTS_DIR}/${basename(at)} exists, but a corrections A/B pack is experiment-only and never has a digest manifest`,
+          ]
+        : [];
+    const extra = [...provenance, ...digests];
     return {
       pack: relative(ROOT, dir) || ".",
       result:
-        provenance.length === 0
+        extra.length === 0
           ? result
-          : { ...result, ok: false, errors: [...result.errors, ...provenance] },
+          : { ...result, ok: false, errors: [...result.errors, ...extra] },
     };
   }
   const input = readPack(dir, validateRuns);
