@@ -172,8 +172,13 @@ describe("policy guard: the host log and the agent surface", () => {
         "decideAsync",
         "handoffPolicy",
         "log",
+        // #600: a read-only snapshot of the host log for the run record and the episode.
+        "record",
         "row",
+        // #600 round 2: the trial the guard is bound to (read-only getters).
+        "runId",
         "scope",
+        "taskId",
       ].sort(),
     );
     expect(g.decide("app-adapter.act", () => ({ ...NONE, credentialInput: true }))).toMatchObject({
