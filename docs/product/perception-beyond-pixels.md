@@ -57,7 +57,8 @@ records the same order, and its checker refuses any drift (`PB_DRAFT_SOURCES_DRI
 | Browsers | DOM over CDP | The browser's accessibility tree over CDP | Downloads, read-only | Process and window list | None |
 | macOS apps (#904) | AppleScript and the app's scripting dictionary | AX | Same parser | `NSWorkspace` notifications, FSEvents | None |
 
-pb-v1 uses only the first row (OSWorld Calc and Writer on the Linux fleet). The other rows
+pb-v1 uses only the first row, and only Calc (OSWorld Calc on the Linux fleet; Writer is out
+under PR #875 lead ruling B1, because the `myco-state` backend is Calc-only). The other rows
 are written down so a later pack can reuse the same arms and the same fusion format.
 
 ### Missing and stale
@@ -142,9 +143,9 @@ harness the $0-API ruling chose for C1 and C1+I.
 | `fused` | all six | + `state_list_sheets`, `state_read_range`, `state_document_status`, + `myco-perceive` `perceive_observe`, `perceive_document_file`, `perceive_windows`, `perceive_events` |
 
 The action tools in every arm are `myco-c1` `click`, `type_text` and `press_key`. `fused`
-holds every C1+I tool. No arm gets Writer's `state_text`: #856 ruling 1 fixes Track I's
-state tools at four, and i-v2 reads ruling 3 the same strict way (Writer tasks run with the
-same four tools as Calc). A test pins this.
+holds every C1+I tool. No arm gets a `state_text` tool: #856 ruling 1 fixes Track I's state
+tools at four, and PR #875 lead ruling B1 takes Writer out of i-v2 and adds no `state_text`
+(a Writer backend with `state_text` is a separate i-v3, phase 2). A test pins this.
 
 **Track I's harness has moved.** i-v2 (PR #875, not on main) now runs C1 and C1+I through
 its own shim (`src/state/i-v2-shim.ts`, harness id
@@ -171,31 +172,37 @@ to the screenshot-only arm. That belongs to #910.
 `capability-prereg/pb-v1/prereg.draft.json`. It is a draft, and its file name keeps the
 freeze and guard-adoption checks from treating it as a pre-registration.
 
-- **Track I lead rulings** (#856, comment 7255383482) are applied in the draft's
-  `leadRulings`, as i-v2 applies them:
+- **Track I lead rulings** (#856, comment 7255383482, as amended for i-v2 by PR #875
+  comment 7259678317) are applied in the draft's `leadRulings`, as i-v2 applies them:
   1. Harness: $0 API, one harness, a parity test. Applied, with the harness move above as a
-     freeze blocker.
-  2. Model and budget: `claude-opus-5-5`, 30 steps and 1800 s, read from
-     `benchmark/pilot/r1/config.json` on main (the values i-v2 pins). A test reads that file.
-  3. Sample size: i-v2's Calc + Writer set, n 68. `state_text` is not granted.
+     freeze blocker. B3: the audit compares the whole argv to the harness's flag for flag, so
+     a second `--allowedTools`, a `--tools` value or a `--disallowedTools` flag is refused.
+     The four verifier cases are tests.
+  2. Model and budget: `claude-opus-5-5`. B2: 30 steps and 1800 s, cited as the fc-v1 R1
+     pilot values on main at 2109cb37 (`benchmark/pilot/r1/config.json`). A test reads that
+     file. The public OSWorld R1 budget stays pending and separate.
+  3. Sample size, replaced by B1: Calc only, n 46. Writer is excluded because the
+     `myco-state` backend is Calc-only (recorded as resolved). `state_text` is not granted.
   4. `myco-state` reach: the host's read-only UNO pipe. The a11y tree is `state_ui_tree`
      over that pipe. AT-SPI is the fallback only.
   5. Assets: by pin, nothing vendored.
 
-  Two items stay pending: three-arm pacing (204 trials instead of i-v2's 136) and a gated
-  replicate.
+  Two items stay pending: three-arm pacing (138 trials at n 46, against i-v2's 92) and a
+  gated replicate.
 - **Task set:** inherited from i-v2 by path and by i-v2's `taskIdsSha256`. No task id is
-  copied. Today that is i-v2's 70 Calc and Writer ids (68 feasible) at PR #875 head
-  071b89b9. If i-v2's set moves again before it freezes, the hash moves with it.
+  copied. Today that is i-v2's 47 Calc ids (46 feasible) at OSWorld pin 0ad41bee, the
+  `libreoffice_calc` hash i-v2 records at PR #875 head 071b89b9. If i-v2's set moves again
+  before it freezes, the hash moves with it.
 - **Ground truth:** i-v2's: upstream `DesktopEnv.evaluate()`, pass at exactly 1.0. Never
   the gate, never a perception source.
 - **Hypotheses:** fixed-sequence testing at alpha 0.05 each. H1 is `fused` > `pixels`. Only
   if H1 is shown, H2 is `fused` > `a11y`. Both use exact one-sided McNemar with at least 5
   discordant tasks. `a11y` vs `pixels` is reported, never claimed.
 - **Power:** computed by `mcnemarPower` (its n 40 row gives the spec's 0.49). At the
-  planning n of 68 (46 Calc + 22 Writer), H1 has power 0.77 for a 15-point net gain. H2 has
-  power 0.49 for 10 points and 0.18 for 5 points. A not-shown H2 is not evidence that fusion
-  adds nothing.
+  planning n of 46 (Calc only), H1 has power 0.56 for a 15-point net gain (p10 0.20, p01
+  0.05) and 0.31 for a 10-point gain (p10 0.15). H2 has power 0.31 for 10 points and 0.11
+  for 5 points. pb-v1 can detect only a large effect. A not-shown H1 or H2 is not evidence
+  that the extra perception adds nothing.
 - **Metrics:** verified rate; false completion (DONE claimed with a score below 1.0); steps;
   wall time; token-derived cost estimate; fallback counts in `fused`.
 - **Freeze blockers** (`pbFreezeBlockers`, read from the repo): the draft status, the

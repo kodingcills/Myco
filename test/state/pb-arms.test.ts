@@ -391,6 +391,29 @@ describe("auditPbArmPlan", () => {
     expect(codes(audit(noPrompt, "pixels"))).toContain("PB_ARGV_NOT_HARNESS");
   });
 
+  // PR #875 lead ruling B3: parity reads the whole argv, not the first --allowedTools. The four
+  // verifier cases, on every arm (the audit compares the argv to the harness's flag for flag).
+  it("B3: refuses a second --allowedTools, a --tools value, and a --disallowedTools flag", () => {
+    const cases: Record<string, (argv: string[]) => void> = {
+      "second --allowedTools mcp__myco-rt__observe": (a) =>
+        a.push("--allowedTools", "mcp__myco-rt__observe"),
+      "second --allowedTools Bash": (a) => a.push("--allowedTools", "Bash"),
+      "--tools Bash": (a) => {
+        a[a.indexOf("--tools") + 1] = "Bash";
+      },
+      "extra --tools Bash": (a) => a.push("--tools", "Bash"),
+      "--disallowedTools screenshot": (a) =>
+        a.push("--disallowedTools", `mcp__${C1_SERVER_NAME}__screenshot`),
+    };
+    for (const arm of PB_ARMS)
+      for (const [name, f] of Object.entries(cases)) {
+        const p = mutate(plan(arm), (m) => f(m.argv));
+        const a = audit(p, arm);
+        expect(a.ok, `${arm}: ${name}`).toBe(false);
+        expect(codes(a), `${arm}: ${name}`).toContain("PB_ARGV_NOT_HARNESS");
+      }
+  });
+
   it("refuses a gate server added to any arm", () => {
     const p = mutate(plan("fused"), (m) => {
       m.mcpServers["myco-gate"] = { command: "myco-gate", args: ["mcp"], env: {} };

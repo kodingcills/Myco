@@ -55,12 +55,14 @@ describe("the committed pb-v1 draft", () => {
   it("inherits i-v2's task set by hash and lists no task id", () => {
     const ts = draft.taskSet as Loose;
     expect(ts.inherits.prereg).toBe(I_V2_PREREG);
-    // i-v2's Calc + Writer set (70 ids, n 68) at PR #875 head 071b89b9, after #856 ruling 3.
+    // i-v2's Calc-only set under PR #875 lead ruling B1: the 47 libreoffice_calc ids (n 46),
+    // the libreoffice_calc taskIdsSha256 i-v2 records at PR #875 head 071b89b9.
     expect(ts.inherits.taskIdsSha256).toBe(
-      "5eaab695e771693f32153c6158995d90a7100b66e01af5084126faaaf1571160",
+      "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79",
     );
-    expect(ts.planningN.n).toBe(ts.planningN.calcFeasible + ts.planningN.writerFeasible);
-    expect(ts.planningN.n).toBe(68);
+    expect(ts.planningN.n).toBe(ts.planningN.calcFeasible);
+    expect(ts.planningN.n).toBe(46);
+    expect(ts.planningN).not.toHaveProperty("writerFeasible");
     expect(JSON.stringify(draft)).not.toMatch(
       /"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"/,
     );
@@ -99,17 +101,41 @@ describe("the Track I lead rulings (#856) are applied", () => {
     ]);
   });
 
-  it("ruling 2: the step cap and timeout are #741 R1's, read from the R1 pilot config", () => {
+  it("cites the 17:2xZ amendments (PR #875 comment 7259678317)", () => {
+    expect(rulings.amendedBy.source).toBe(
+      "https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317",
+    );
+  });
+
+  it("ruling 2 and B2: 30 steps and 1800 s are the fc-v1 R1 pilot values on main", () => {
     const r1 = JSON.parse(
       readFileSync(join(ROOT, "benchmark/pilot/r1/config.json"), "utf8"),
     ) as Loose;
+    expect(r1.taskSetVersion).toBe("fc-v1");
     expect(draft.stepBudget).toBe(r1.actuatorLoopPolicy.stepBudget);
     expect(draft.wallClockBudgetS).toBe(r1.pacing.trialTimeoutS);
     expect(draft.stepBudget).toBe(30);
     expect(draft.wallClockBudgetS).toBe(1800);
+    // B2: cited with the literal main SHA and file path, never as #741's R1 budget.
+    expect(draft.budgetSource).toMatch(
+      /fc-v1 R1 pilot values on main at [0-9a-f]{40}\b.*benchmark\/pilot\/r1\/config\.json/,
+    );
+    expect(JSON.stringify(draft)).not.toMatch(/#741|a0bb77a9/);
   });
 
-  it("rulings 1 and 3: no arm is granted state_text, and fused holds only the four state tools", () => {
+  it("B1: Writer is excluded and recorded as resolved; power is stated at n 46", () => {
+    const size = (rulings.applied as Loose[]).find((r) => r.id === "sample-size") as Loose;
+    expect(size.applied).toMatch(
+      /^RESOLVED: Writer excluded from pb-v1, as from i-v2: the myco-state backend is Calc-only\./,
+    );
+    const rows = (draft.power as Loose).rows as Loose[];
+    const at = (p10: number) => rows.find((r) => r.n === 46 && r.p10 === p10)?.power;
+    expect(at(0.2)).toBeCloseTo(0.56, 2);
+    expect(at(0.15)).toBeCloseTo(0.31, 2);
+    expect(rows.every((r) => r.n <= 46)).toBe(true);
+  });
+
+  it("rulings 1 and B1: no arm is granted state_text, and fused holds only the four state tools", () => {
     const all = Object.values(PB_ARM_TOOLS).flat();
     expect(all.some((t) => t.endsWith("__state_text"))).toBe(false);
     expect(PB_ARM_TOOLS.fused.filter((t) => t.startsWith("mcp__myco-state__"))).toHaveLength(4);

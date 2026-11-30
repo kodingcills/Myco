@@ -9,28 +9,33 @@
   "liveRuns": "forbidden",
   "builtOn": {
     "iV2": "#856 / PR #875 (i-v2, Track I on OSWorld Calc); pb-v1 inherits its task set, grader, assignment scheme and harness, and adds one arm",
-    "rulings": "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482 (lead rulings 11:5xZ, binding on #909 through its harness clause)",
+    "rulings": "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482 (lead rulings 11:5xZ, binding on #909 through its harness clause), as amended for i-v2 by https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317 (lead rulings 17:2xZ: B1 Calc-only, B2 budget provenance, B3 full-argv parity)",
     "armParity": "#910 (the myco-rt screenshot-only arm received an accessibility tree); pb-v1's arms are built on the Ultra harness, whose pixels arm cannot receive one (test/state/pb-arms.test.ts)"
   },
   "leadRulings": {
     "source": "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482",
     "at": "2026-11-29T11:50:12Z",
-    "note": "The Track I lead rulings bind pb-v1 because pb-v1 runs on Track I's harness and task set. Each is applied here as i-v2 (PR #875) applies it.",
+    "amendedBy": {
+      "source": "https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317",
+      "at": "2026-11-29T17:25:22Z",
+      "note": "Lead rulings 17:2xZ, binding on i-v2 and so on pb-v1's inherited task set and budget. B1 replaces ruling 3 (Calc-only, no state_text); B2 replaces ruling 2's budget provenance; B3 tightens ruling 1's parity test."
+    },
+    "note": "The Track I lead rulings bind pb-v1 because pb-v1 runs on Track I's harness and task set. Each is applied here as i-v2 (PR #875) applies it, with the 17:2xZ amendments (amendedBy).",
     "applied": [
       {
         "id": "harness",
         "ruling": "Ruling 1: $0 API; headless Claude Code on the Ultra subscription; an action shim gives the baseline exactly screenshot and computer-use; one harness for every arm; a mandatory parity test.",
-        "applied": "harness.apiSpendUsd 0; every arm is one ultraArgv launch whose only difference is --allowedTools (pbArmParityProblems, auditPbArmPlan). i-v2 has since moved Track I onto its own shim (harness.id headless-claude-code-ultra/myco-osworld-shim, not on main). pb-v1 cannot freeze until its harness.id equals i-v2's (HARNESS_DIFFERS_FROM_I_V2): the follow-up moves the three arms onto that shim so pixels is exactly i-v2's C1."
+        "applied": "harness.apiSpendUsd 0; every arm is one ultraArgv launch whose only difference is --allowedTools (pbArmParityProblems, auditPbArmPlan). B3: auditPbArmPlan compares the whole argv to the harness argv flag for flag, so a second --allowedTools, a --tools value, or a --disallowedTools flag is refused (PB_ARGV_NOT_HARNESS); the four verifier cases are tests. i-v2 has since moved Track I onto its own shim (harness.id headless-claude-code-ultra/myco-osworld-shim, not on main). pb-v1 cannot freeze until its harness.id equals i-v2's (HARNESS_DIFFERS_FROM_I_V2): the follow-up moves the three arms onto that shim so pixels is exactly i-v2's C1."
       },
       {
         "id": "model-and-budget",
-        "ruling": "Ruling 2: claude-opus-5-5, the same step cap and timeout as #741 R1, paced to leave builder and verifier headroom; cost numbers are token-derived estimates.",
-        "applied": "modelId claude-opus-5-5; stepBudget 30 and wallClockBudgetS 1800, read from benchmark/pilot/r1/config.json on main (actuatorLoopPolicy.stepBudget, pacing.trialTimeoutS), the values i-v2 pins; the cost metric is labelled a token-derived estimate. Three-arm pacing stays pending (below)."
+        "ruling": "Ruling 2: claude-opus-5-5 for every arm, paced to leave builder and verifier headroom; cost numbers are token-derived estimates. B2: keep 30 steps and 1800 s, cited as the fc-v1 R1 pilot values on main.",
+        "applied": "modelId claude-opus-5-5; stepBudget 30 and wallClockBudgetS 1800, the fc-v1 R1 pilot values on main at 2109cb379a02dd11ce181ae22ba5638b6009dc15 (benchmark/pilot/r1/config.json: actuatorLoopPolicy.stepBudget, pacing.trialTimeoutS). The public OSWorld R1 budget stays pending and separate (B2). The cost metric is labelled a token-derived estimate. Three-arm pacing stays pending (below)."
       },
       {
         "id": "sample-size",
-        "ruling": "Ruling 3: add Writer through state_text now; WAA stays phase 2; recompute and state the power.",
-        "applied": "taskSet inherits i-v2's 70-task Calc + Writer set (n 68 feasible) by its taskIdsSha256; power is stated at n 68. state_text is not granted to any arm: ruling 1 fixes the Track I tool list at the four myco-state tools, and i-v2 reads it the same strict way."
+        "ruling": "B1 (replaces ruling 3): i-v2 is Calc-only; pre-register the 47 Calc ids (n 46 feasible); Writer excluded from i-v2 because the myco-state backend is Calc-only; no state_text; state the power honestly (0.56 at p10 0.20 / p01 0.05, 0.31 at p10 0.15 / p01 0.05). A Writer backend with state_text is a separate i-v3 (phase 2) with WAA.",
+        "applied": "RESOLVED: Writer excluded from pb-v1, as from i-v2: the myco-state backend is Calc-only. taskSet inherits i-v2's 47-id Calc set (n 46 feasible) by its taskIdsSha256; power is stated at n 46 (H1 0.56 and 0.31). No arm is granted state_text."
       },
       {
         "id": "myco-state-reach",
@@ -54,7 +59,7 @@
   "modelId": "claude-opus-5-5",
   "stepBudget": 30,
   "wallClockBudgetS": 1800,
-  "budgetSource": "#856 ruling 2: the same step cap and timeout as #741 R1, in all three arms: benchmark/pilot/r1/config.json actuatorLoopPolicy.stepBudget (30) and pacing.trialTimeoutS (1800), as i-v2 pins them",
+  "budgetSource": "PR #875 lead ruling B2: the fc-v1 R1 pilot values on main at 2109cb379a02dd11ce181ae22ba5638b6009dc15, in all three arms: benchmark/pilot/r1/config.json actuatorLoopPolicy.stepBudget (30) and pacing.trialTimeoutS (1800). The public OSWorld R1 budget is pending and separate",
   "retryBudget": 0,
   "scoredAttemptsPerTrial": 1,
   "gate": "absent-in-all-arms",
@@ -98,22 +103,21 @@
     "definitions": {
       "pixels": "Track I's C1 on the Ultra harness, unchanged: the screenshot plus computer-use (click, type_text, press_key) through myco-c1",
       "a11y": "pixels plus exactly the app's accessibility tree (state_ui_tree over the host's read-only UNO accept pipe)",
-      "fused": "a11y plus the app's own state through its automation API (the myco-state UNO readers; state_text is not granted, per #856 ruling 1 as i-v2 applies it), the saved document file, process and window state, the OS event feed, and the fused observation (myco-perceive)"
+      "fused": "a11y plus the app's own state through its automation API (the four myco-state UNO readers; state_text does not exist and is not granted, per PR #875 lead ruling B1), the saved document file, process and window state, the OS event feed, and the fused observation (myco-perceive)"
     },
     "parity": "src/state/pb-arms.ts pbArmParityProblems and auditPbArmPlan: identical argv except --allowedTools, identical action tools, nested grants, no source above an arm's tier, no gate, host or network tool. The draft's arms must equal PB_ARM_TOOLS (pbPreregDraftProblems: PB_DRAFT_ARMS_DRIFT)."
   },
   "taskSet": {
     "inherits": {
       "prereg": "docs/product/capability-prereg/i-v2/prereg.json",
-      "taskIdsSha256": "5eaab695e771693f32153c6158995d90a7100b66e01af5084126faaaf1571160",
-      "at": "PR #875 head 071b89b9 (the 47 libreoffice_calc and 23 libreoffice_writer ids of osworld-office-v1 at OSWorld pin 0ad41bee; 70 tasks, 68 feasible), after i-v2 applied #856 ruling 3",
+      "taskIdsSha256": "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79",
+      "at": "the 47 libreoffice_calc ids of osworld-office-v1 at OSWorld pin 0ad41bee, i-v2's Calc-only set under PR #875 lead ruling B1 (the libreoffice_calc taskIdsSha256 i-v2 records at PR #875 head 071b89b9; the sorted ids, each followed by one newline)",
       "rule": "pb-v1 never lists task ids. At freeze, the hash must equal the frozen i-v2's taskSet.taskIdsSha256 (I_V2_TASKSET_MISMATCH); if i-v2's set moves again before it freezes, this hash is updated to match"
     },
     "planningN": {
       "calcFeasible": 46,
-      "writerFeasible": 22,
-      "n": 68,
-      "source": "i-v2 at PR #875 head 071b89b9: 47 libreoffice_calc tasks (1 infeasible, 2bd59342) and 23 libreoffice_writer tasks (1 infeasible, bb8ccc78); n 68 feasible"
+      "n": 46,
+      "source": "i-v2 under PR #875 lead ruling B1: 47 libreoffice_calc tasks, 1 infeasible (2bd59342); n 46 feasible. Writer is excluded (the myco-state backend is Calc-only)"
     },
     "assets": "#856 ruling 5: OSWorld tasks are referenced by pin; no task asset is vendored until #682 rules"
   },
@@ -163,11 +167,10 @@
     "rows": [
       { "n": 40, "p10": 0.2, "p01": 0.05, "alpha": 0.05, "minDiscordant": 5, "power": 0.4854 },
       { "n": 46, "p10": 0.2, "p01": 0.05, "alpha": 0.05, "minDiscordant": 5, "power": 0.5622 },
-      { "n": 68, "p10": 0.2, "p01": 0.05, "alpha": 0.05, "minDiscordant": 5, "power": 0.7676 },
-      { "n": 68, "p10": 0.15, "p01": 0.05, "alpha": 0.05, "minDiscordant": 5, "power": 0.491 },
-      { "n": 68, "p10": 0.1, "p01": 0.05, "alpha": 0.05, "minDiscordant": 5, "power": 0.1775 }
+      { "n": 46, "p10": 0.15, "p01": 0.05, "alpha": 0.05, "minDiscordant": 5, "power": 0.3138 },
+      { "n": 46, "p10": 0.1, "p01": 0.05, "alpha": 0.05, "minDiscordant": 5, "power": 0.1074 }
     ],
-    "statement": "At the planning n of 68 (Calc + Writer), H1 has power 0.77 for a 15-point net gain (p10 0.20, p01 0.05). H2 (fused over a11y) has power 0.49 for a 10-point net gain and 0.18 for a 5-point gain; its power as tested is at most min(H1, H2) because of the fixed sequence. A not-shown H2 is not evidence that fusion adds nothing over the tree. Calc alone (n 46) gives H1 0.56."
+    "statement": "At the planning n of 46 (Calc only, PR #875 lead ruling B1), H1 has power 0.56 for a 15-point net gain (p10 0.20, p01 0.05) and 0.31 for a 10-point net gain (p10 0.15). H2 (fused over a11y) has power 0.31 for a 10-point net gain and 0.11 for a 5-point gain; its power as tested is at most min(H1, H2) because of the fixed sequence. pb-v1 is underpowered for anything but a large effect: a not-shown H1 or H2 is not evidence that the extra perception adds nothing."
   },
   "guardrails": [
     {
@@ -192,7 +195,7 @@
     "status draft, or any pending lead ruling"
   ],
   "leadRulingPending": [
-    "three-arm pacing on the Ultra subscription: three runs per task instead of i-v2's two (204 trials at n 68), and whether they are paced or interleaved, leaving builder and verifier headroom (#856 ruling 2 sets the rule, not the three-arm volume)",
+    "three-arm pacing on the Ultra subscription: three runs per task instead of i-v2's two (138 trials at n 46, against i-v2's 92), and whether they are paced or interleaved, leaving builder and verifier headroom (#856 ruling 2 sets the rule, not the three-arm volume)",
     "a gated replicate (all three arms with the same gate tool) to measure false completion under the gate"
   ],
   "analysis": null,
