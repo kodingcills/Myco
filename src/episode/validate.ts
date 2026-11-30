@@ -1,6 +1,7 @@
 /**
- * `validateEpisode`: the whole `myco.episode/1` contract, failing closed. The closed schema,
- * then the rules a schema cannot say:
+ * `validateEpisode`: the whole `myco.episode/1` and `myco.episode/2` contract, failing closed.
+ * The closed schema of the episode's own version (`episodeSchemaFor`; an unknown version is
+ * refused), then the rules a schema cannot say:
  *
  *  - ID_MISMATCH: `episodeId` is the sha256 of the canonical episode without it;
  *  - SEQ: actions and observations are numbered 0..n-1 in order, an observation follows an
@@ -17,12 +18,22 @@
  *    is a Claude model id; every other row must say simulated;
  *  - COST: an estimate is token-derived, so a non-null `estimateUsd` needs both token counts
  *    (an unmeasured cost is null, never 0);
+ *  - POLICY (`myco.episode/2` only; a v1 episode has no log and no POLICY rule, so every v1
+ *    episode valid before #600 is valid now): track O's decision log (`harness.policy`) is
+ *    present, consistent and one the host guard can write (`policyIssues` below);
  *  - the cleanliness scan (`clean.ts`) over every string, and over every blob when given;
  *  - BLOB_*: every observation's file is present, hashes to its name and size, and no blob is
  *    unreferenced.
  */
 import { createHash } from "node:crypto";
-import { EPISODE_SCHEMA, episodeSchema } from "../../schemas/episode.ts";
+import {
+  EPISODE_POLICY_MAX_DECISIONS,
+  EPISODE_POLICY_MAX_ENTRIES,
+  EPISODE_POLICY_RULE_CODES,
+  EPISODE_SCHEMA_V2,
+  episodeSchema,
+  episodeSchemaFor,
+} from "../../schemas/episode.ts";
 import { validateSchema } from "../../schemas/validate.ts";
 import {
   blobIssues,
@@ -53,6 +64,7 @@ export type EpisodeIssueCode =
   | "GROUND_TRUTH"
   | "SIMULATED"
   | "COST"
+  | "POLICY"
   | "BLOB_MISSING"
   | "BLOB_HASH"
   | "BLOB_UNREFERENCED"
@@ -84,12 +96,86 @@ export function episodeIdOf(episode: Omit<Episode, "episodeId"> & { episodeId?: 
   return sha256Hex(canonicalJson(rest));
 }
 
+const POLICY_RULE_CODES: ReadonlySet<string> = new Set(EPISODE_POLICY_RULE_CODES);
+/** Fail-closed codes the guard records with no deciding rule (policy id null). */
+const POLICY_NO_RULE_CODES: ReadonlySet<string> = new Set([
+  "POLICY_ACTION_UNRECOGNISED",
+  "POLICY_ENGINE_ERROR",
+  "POLICY_ENGINE_TIMEOUT",
+]);
+
+/**
+ * The POLICY rules over `harness.policy` (track O's decision log, #600) that a schema cannot
+ * say. The record is the host guard's; these refuse one that is garbled or forged. They bind
+ * `myco.episode/2` only (the v1 schema has no `harness.policy`, and v1 has no POLICY rule):
+ *  - a v2 episode carries it (the writer emits v2 exactly when a guard ran), under
+ *    `flags.policy: true`;
+ *  - entries are numbered 1..n in order (the guard's own action sequence);
+ *  - `decisions` counts the whole log: equal to the entries' tally when not truncated; when
+ *    truncated, the entries are exactly the cap, the counts cover more than they show, no kind
+ *    is counted below its tally, and the total is at most `EPISODE_POLICY_MAX_DECISIONS`;
+ *  - each entry is one the guard can write: `allow` exactly with `POLICY_ALLOWED` and no policy
+ *    id; a rule's code with that rule's opaque id; the no-rule fail-closed codes as a deny with
+ *    no id; an unparseable config as a deny with its id.
+ */
+function policyIssues(
+  ep: Episode,
+  bad: (code: EpisodeIssueCode, path: string, message: string) => void,
+): void {
+  if (ep.schema !== EPISODE_SCHEMA_V2) return;
+  const p = ep.harness.policy;
+  const at = "$.harness.policy";
+  if (p === undefined) {
+    bad("POLICY", at, "a myco.episode/2 episode carries the guard's decision log");
+    return;
+  }
+  if (ep.harness.flags.policy !== true)
+    bad("POLICY", "$.harness.flags.policy", "a policy decision log needs flags.policy true");
+  const tally = { allow: 0, deny: 0, requireApproval: 0 };
+  for (const [i, e] of p.entries.entries()) {
+    const where = `${at}.entries[${i}]`;
+    if (e.actionSeq !== i + 1) bad("POLICY", where, `actionSeq ${e.actionSeq}, expected ${i + 1}`);
+    if (e.decision === "allow") tally.allow += 1;
+    else if (e.decision === "deny") tally.deny += 1;
+    else tally.requireApproval += 1;
+    const ok =
+      e.code === "POLICY_ALLOWED"
+        ? e.decision === "allow" && e.policyId === null
+        : POLICY_RULE_CODES.has(e.code)
+          ? e.decision !== "allow" && e.policyId !== null
+          : POLICY_NO_RULE_CODES.has(e.code)
+            ? e.decision === "deny" && e.policyId === null
+            : e.decision === "deny" && e.policyId !== null; // POLICY_CONFIG_INVALID
+    if (!ok) bad("POLICY", where, "not a decision the policy guard records");
+  }
+  const d = p.decisions;
+  const total = d.allow + d.deny + d.requireApproval;
+  const consistent = p.truncated
+    ? p.entries.length === EPISODE_POLICY_MAX_ENTRIES &&
+      total > EPISODE_POLICY_MAX_ENTRIES &&
+      total <= EPISODE_POLICY_MAX_DECISIONS &&
+      d.allow >= tally.allow &&
+      d.deny >= tally.deny &&
+      d.requireApproval >= tally.requireApproval
+    : d.allow === tally.allow &&
+      d.deny === tally.deny &&
+      d.requireApproval === tally.requireApproval;
+  if (!consistent)
+    bad("POLICY", `${at}.decisions`, "the decision counts do not match the log's entries");
+}
+
 export function validateEpisode(
   value: unknown,
   options: { readonly blobs?: EpisodeBlobs; readonly host?: HostFacts } = {},
 ): EpisodeIssue[] {
   const host = options.host ?? currentHost();
-  const schemaIssues = validateSchema(value, episodeSchema);
+  // The episode's own version picks its closed schema (#600). An unknown version is checked
+  // against v1's, which refuses it at `$.schema` exactly as before v2 existed.
+  const version =
+    typeof value === "object" && value !== null && !Array.isArray(value)
+      ? (value as { schema?: unknown }).schema
+      : undefined;
+  const schemaIssues = validateSchema(value, episodeSchemaFor(version) ?? episodeSchema);
   const clean = cleanIssues(value, host).map(
     (i): EpisodeIssue => ({ code: i.code, path: i.path, message: `refused: ${i.code}` }),
   );
@@ -110,7 +196,8 @@ export function validateEpisode(
   const bad = (code: EpisodeIssueCode, path: string, message: string) =>
     issues.push({ code, path, message });
 
-  if (ep.schema !== EPISODE_SCHEMA) bad("SCHEMA", "$.schema", "unknown schema version");
+  if (episodeSchemaFor(ep.schema) === undefined)
+    bad("SCHEMA", "$.schema", "unknown schema version");
   if (episodeIdOf(ep) !== ep.episodeId)
     bad("ID_MISMATCH", "$.episodeId", "episodeId is not the hash of the episode's content");
 
@@ -219,6 +306,9 @@ export function validateEpisode(
       "$.harness.cost",
       "a cost estimate is token-derived: unmeasured tokens mean null, never 0",
     );
+
+  // POLICY (#600)
+  policyIssues(ep, bad);
 
   // BLOBS
   if (options.blobs !== undefined) {

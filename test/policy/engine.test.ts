@@ -323,6 +323,20 @@ describe("policy engine: fail closed", () => {
     expect(e.evaluate({ ...NONE, credentialInput: true })).toMatchObject({ decision: "deny" });
   });
 
+  it("#600 nit: the declared kinds are a frozen array, not a live mutable Set", () => {
+    const { e } = engine();
+    expect(Array.isArray(e.kinds)).toBe(true);
+    expect(Object.isFrozen(e.kinds)).toBe(true);
+    const before = [...e.kinds];
+    expect(() => {
+      (e.kinds as unknown as string[]).push("flagged-screen");
+    }).toThrow();
+    expect(() => {
+      (e.kinds as unknown as string[]).length = 0;
+    }).toThrow();
+    expect([...e.kinds]).toEqual(before);
+  });
+
   it("opaque ids reveal neither the declared id nor the config", () => {
     const id = opaquePolicyId(SHA, "keep-original");
     expect(id).toMatch(/^pol-[0-9a-f]{12}$/);
