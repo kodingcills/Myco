@@ -49,6 +49,7 @@
 import { readFileSync } from "node:fs";
 import { homedir, hostname, userInfo } from "node:os";
 import {
+  IDENTITY_WHOLE_MIN_CHARS,
   IDENTITY_WORD_MIN_CHARS,
   identityFold,
   identityNeedles,
@@ -82,8 +83,8 @@ export function mergeIdentity(...ctxs: readonly (IdentityContext | undefined)[])
   return { names: [...names], homes: [...homes] };
 }
 
-/** Needles shorter than this (after normalisation) are not matched. */
-export const MIN_IDENTITY = 2;
+/** Needles shorter than this (after normalisation) are not matched (shared floor, #609 item 1). */
+export const MIN_IDENTITY = IDENTITY_WHOLE_MIN_CHARS;
 /** A word of a multi-word name is matched alone from this length. */
 export const MIN_NAME_PART = IDENTITY_WORD_MIN_CHARS;
 
@@ -121,12 +122,11 @@ export function compileIdentity(ctx: IdentityContext): IdentityGuard {
     if (n.length >= min && !needles.has(n)) needles.set(n, cls);
   };
   for (const name of ctx.names) {
-    // The whole name and each word of 3+ characters of a multi-word one: the rule shared by
-    // every export surface (#580 O1, `src/export-guard/identity-words.ts`).
+    // The whole name, its first dotted label and each word of 3+ characters of a multi-word
+    // one: the rule shared by every export surface (#580 O1, #609,
+    // `src/export-guard/identity-words.ts`).
     for (const n of identityNeedles(name, MIN_IDENTITY))
       if (!needles.has(n)) needles.set(n, "identity");
-    const label = name.split(".")[0];
-    if (label !== undefined && label !== name) add(label, "identity");
   }
   for (const home of ctx.homes) {
     add(home, "home-path");

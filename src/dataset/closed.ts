@@ -26,9 +26,14 @@
  * values stay equal; a guessed exact input can be confirmed (as in #553).
  */
 import { createHash } from "node:crypto";
+import { datasetRecordSchema } from "../../schemas/dataset-export.ts";
 import { LOCAL_PROCESS_BACKEND } from "../desktops/local-process.ts";
 import { malformedHash, skipsIdentityCheck } from "../export-guard/hash-like.ts";
-import { heldEntries, identityFold } from "../export-guard/identity-words.ts";
+import {
+  heldEntries,
+  IDENTITY_WHOLE_MIN_CHARS,
+  identityFold,
+} from "../export-guard/identity-words.ts";
 import { episodeScope, HashLedger, keepOrHash, NO_LEDGER } from "../export-guard/provenance.ts";
 import {
   EPISODE_COST_BASIS,
@@ -46,6 +51,7 @@ import {
   EPISODE_WRITER,
   type Episode,
   episodeIdOf,
+  episodeMirrorSchema,
 } from "./episode.ts";
 
 export const CLOSED_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -255,16 +261,14 @@ export const templateOf = (path: string) => path.replace(/\[\d+\]/g, "[]");
  */
 export const fold = (s: string) => identityFold(s);
 
-/** The shortest folded identity string looked for (whole; a word of a full name: also 3). */
-const IDENTITY_MIN_CHARS = 3;
-
 /**
  * Whether `value` holds an identity string anywhere: folded, joined forms included, the whole
- * string or any word of 3 or more characters of a multi-word one (a full name's `First` alone;
- * #580 O1, the rule shared with the episode export and Q, `src/export-guard/identity-words.ts`).
+ * string or its first dotted label from 2 characters, or any word of 3 or more characters of a
+ * multi-word one (a full name's `First` alone; #580 O1, #609; the rule shared with the episode
+ * export, release packaging and Q, `src/export-guard/identity-words.ts`).
  */
 const held = (value: string, joined: readonly JoinedIdentity[]) =>
-  heldEntries(value, joined, IDENTITY_MIN_CHARS).map((i) => joined[i] as JoinedIdentity);
+  heldEntries(value, joined, IDENTITY_WHOLE_MIN_CHARS).map((i) => joined[i] as JoinedIdentity);
 const holds = (value: string, joined: readonly JoinedIdentity[]) => held(value, joined).length > 0;
 
 /** Where a value sits, for the provenance check (#579 O3): the scope and the harness's ledger. */
@@ -390,17 +394,17 @@ export function hashLedgerOf(
   into: HashLedger = new HashLedger(),
 ): HashLedger {
   for (const ep of episodes)
-    for (const [path, v] of stringLeaves(ep)) {
-      const t = EPISODE_FIELD_TREATMENT[templateOf(path)];
+    for (const { real, value: v, key } of stringLeaves(ep)) {
+      const t = key ? undefined : EPISODE_FIELD_TREATMENT[templateOf(real)];
       if (t !== undefined && t.kind !== "closed" && HASHED.test(v))
-        into.record(episodeScope(String(ep.episodeId), path), v);
+        into.record(episodeScope(String(ep.episodeId), real), v);
     }
   for (const r of records) {
     const id = String((r as { episode?: { id?: unknown } } | null)?.episode?.id ?? "");
-    for (const [path, v] of stringLeaves(r)) {
-      const t = RECORD_FIELD_TREATMENT[path];
+    for (const { real, value: v, key } of stringLeaves(r)) {
+      const t = key ? undefined : RECORD_FIELD_TREATMENT[real];
       if (t !== undefined && t.kind !== "closed" && HASHED.test(v))
-        into.record(episodeScope(id, `${RECORD_SCOPE}${path}`), v);
+        into.record(episodeScope(id, `${RECORD_SCOPE}${real}`), v);
     }
   }
   return into;
@@ -424,44 +428,64 @@ function accepts(t: Treatment | undefined, value: string): boolean {
 /** A key that may appear in a reported path: a plain identifier (every schema key is one). */
 const SAFE_KEY = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
+/** One string leaf: where it is reported, where it really is, and whether it is a key. */
+interface Leaf {
+  /** The path a refusal names: a key that is not plain or holds an identity is `<key>`. */
+  readonly path: string;
+  /** The real path (keys never masked), for looking up the field's treatment (#609 r1 D1). */
+  readonly real: string;
+  readonly value: string;
+  /** The leaf is an object key (at `real`), not a value. */
+  readonly key: boolean;
+}
+
 /**
  * Every string leaf of a JSON value with its path, iteratively (no recursion: a deep value cannot
  * overflow). Paths go into refusals, so a key is never echoed unless it is a plain identifier
  * that holds no identity string (#559 round 2, B1, as `scanForLeaks` masks a leaking key): any
- * other key appears as `<key>`, and is itself returned as a leaf at that masked path, so an
- * identity in a key is still found.
+ * other key appears as `<key>` in the REPORTED path, and is itself returned as a key leaf, so an
+ * identity in a key is still found. The REAL path keeps every key: a field's treatment is looked
+ * up by it, so a schema key that happens to hold an identity needle (`task` holds `as`,
+ * `taskSetVersion` holds `set` and `on`) never hides the values under it (#609 round 1, D1).
  */
-function stringLeaves(
-  value: unknown,
-  joined: readonly JoinedIdentity[] = [],
-): Array<readonly [string, string]> {
-  const out: Array<readonly [string, string]> = [];
-  const stack: Array<readonly [unknown, string]> = [[value, "$"]];
+function stringLeaves(value: unknown, joined: readonly JoinedIdentity[] = []): Leaf[] {
+  const out: Leaf[] = [];
+  const stack: Array<readonly [unknown, string, string]> = [[value, "$", "$"]];
   while (stack.length > 0) {
-    const [node, path] = stack.pop() as readonly [unknown, string];
-    if (typeof node === "string") out.push([path, node]);
+    const [node, path, real] = stack.pop() as readonly [unknown, string, string];
+    if (typeof node === "string") out.push({ path, real, value: node, key: false });
     else if (Array.isArray(node)) {
-      for (let i = node.length - 1; i >= 0; i--) stack.push([node[i], `${path}[${i}]`]);
+      for (let i = node.length - 1; i >= 0; i--)
+        stack.push([node[i], `${path}[${i}]`, `${real}[${i}]`]);
     } else if (node !== null && typeof node === "object") {
       const entries = Object.entries(node);
       for (let i = entries.length - 1; i >= 0; i--) {
         const [k, v] = entries[i] as [string, unknown];
-        if (SAFE_KEY.test(k) && !holds(k, joined)) stack.push([v, `${path}.${k}`]);
-        else {
-          stack.push([v, `${path}.<key>`]);
-          out.push([`${path}.<key>`, k]);
-        }
+        const shown = SAFE_KEY.test(k) && !holds(k, joined) ? k : "<key>";
+        stack.push([v, `${path}.${shown}`, `${real}.${k}`]);
+        if (shown === "<key>")
+          out.push({ path: `${path}.<key>`, real: `${real}.${k}`, value: k, key: true });
       }
     }
   }
   return out;
 }
 
+/**
+ * Track U's schema keys (#609 round 3, D2): every key path the episode mirror's and the record's
+ * JSON schemas name (templated, `[]` for an array item), taken from the SCHEMAS, as the manifest's
+ * are. Not from the field tables: those list string fields only, so the key of a number, boolean
+ * or object field (`$.harness.cost.outputTokens`, `$.desktop.networkEnforced`) was checked as
+ * input and a clean export was refused for a configured name inside it.
+ */
+export const EPISODE_SCHEMA_KEYS: ReadonlySet<string> = schemaKeyPaths(episodeMirrorSchema);
+export const RECORD_SCHEMA_KEYS: ReadonlySet<string> = schemaKeyPaths(datasetRecordSchema);
+
 /** Strings of a closed episode outside their closed output grammar (paths, never values). */
 export function openEpisodeStrings(ep: unknown): string[] {
   return stringLeaves(ep)
-    .filter(([path, v]) => !accepts(EPISODE_FIELD_TREATMENT[templateOf(path)], v))
-    .map(([path]) => path);
+    .filter((l) => l.key || !accepts(EPISODE_FIELD_TREATMENT[templateOf(l.real)], l.value))
+    .map((l) => l.path);
 }
 
 /** A record's free fields outside their closed output grammar (paths, never values). */
@@ -493,9 +517,21 @@ export function joinedIdentity(
   table: "episode" | "record" = "episode",
 ): Array<{ readonly kind: string; readonly path: string }> {
   const fields = table === "episode" ? EPISODE_FIELD_TREATMENT : RECORD_FIELD_TREATMENT;
+  const keys = table === "episode" ? EPISODE_SCHEMA_KEYS : RECORD_SCHEMA_KEYS;
   const out: Array<{ kind: string; path: string }> = [];
-  for (const [path, v] of stringLeaves(value, joined)) {
-    const t = fields[templateOf(path)];
+  for (const { path, real, value: v, key } of stringLeaves(value, joined)) {
+    if (key) {
+      // A key at a path the episode or record JSON schema names (EPISODE_SCHEMA_KEYS /
+      // RECORD_SCHEMA_KEYS, every key of every type, not only string fields) is skipped here: the
+      // exporter writes it on every export. The values under it are still checked, by their real
+      // path, below. Any other key (only a hand-edited container has one) is checked like a value
+      // and reported as `<key>` (#609 round 3, D2).
+      if (!keys.has(templateOf(real)))
+        for (const [kind] of held(v, joined)) out.push({ kind, path });
+      continue;
+    }
+    // #609 round 1, D1: looked up by the REAL path, so a masked schema key hides nothing.
+    const t = fields[templateOf(real)];
     if (t === undefined || t.kind === "text" || (t.kind === "closed" && t.exempt)) continue;
     // #612 D1: an `h-<60 hex>` skips the check only in a field the exporter hashes (an id or a
     // token); in a closed-pattern field (task family, task-set version, fault class, oracle
@@ -509,15 +545,58 @@ export function joinedIdentity(
 }
 
 /**
+ * The strings a writer puts in a manifest from its own fixed vocabulary, never from input
+ * (#609 round 2, N1): the schema's key names (templated real paths, `[]` for an array item) and,
+ * per templated path, the exact constant values it writes there (its schema id, its version).
+ */
+export interface ManifestFixed {
+  readonly keys: ReadonlySet<string>;
+  readonly values: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+/**
+ * The key paths a JSON schema's `properties` and `items` name (templated, `$`-rooted), through
+ * every `anyOf` / `oneOf` branch (the episode mirror's variants and nullable objects).
+ */
+export function schemaKeyPaths(schema: unknown): Set<string> {
+  const out = new Set<string>();
+  const stack: Array<readonly [unknown, string]> = [[schema, "$"]];
+  while (stack.length > 0) {
+    const [s, path] = stack.pop() as readonly [unknown, string];
+    if (s === null || typeof s !== "object") continue;
+    const node = s as {
+      properties?: Record<string, unknown>;
+      items?: unknown;
+      anyOf?: readonly unknown[];
+      oneOf?: readonly unknown[];
+    };
+    for (const [name, sub] of Object.entries(node.properties ?? {})) {
+      out.add(`${path}.${name}`);
+      stack.push([sub, `${path}.${name}`]);
+    }
+    if (node.items !== undefined) stack.push([node.items, `${path}[]`]);
+    for (const branch of [...(node.anyOf ?? []), ...(node.oneOf ?? [])]) stack.push([branch, path]);
+  }
+  return out;
+}
+
+/**
  * Identity strings in a manifest (or any closed JSON whose strings are codes, versions and
- * digests): every string leaf that is not a 64-hex digest, folded. Kinds and paths only.
+ * digests): every string leaf that is not a 64-hex digest, folded. Kinds and paths only. With
+ * `fixed`, a key the schema names and a value the writer's own constant puts at that path are
+ * not identity: they never come from input, so a short configured string inside the exporter's
+ * name or a key (`co` in `records`) does not refuse a clean export (#609 round 2, N1). The
+ * exporter and `validateContainer` pass the SAME `fixed`, so they agree.
  */
 export function manifestIdentity(
   value: unknown,
   joined: readonly JoinedIdentity[],
+  fixed?: ManifestFixed,
 ): Array<{ readonly kind: string; readonly path: string }> {
   const out: Array<{ kind: string; path: string }> = [];
-  for (const [path, v] of stringLeaves(value, joined)) {
+  for (const { path, real, value: v, key } of stringLeaves(value, joined)) {
+    const at = templateOf(real);
+    if (key ? fixed?.keys.has(at) === true : fixed?.values.get(at)?.has(v) === true) continue;
     if (
       HEX64.test(v) ||
       /^blobs\/[0-9a-f]{64}\.[a-z]+$/.test(v) ||
