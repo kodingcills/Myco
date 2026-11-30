@@ -305,6 +305,14 @@ impl Channel {
         confirmed_bytes_written(&resp)
     }
 
+    /// #981: the PNG bytes of the screenshot the agent captured for observation
+    /// `state_version`. The agent refuses any other version, so the pixels always belong to
+    /// the observation the caller just made. Bytes travel as a JSON array of numbers, the
+    /// same encoding `read_file` uses.
+    pub fn screenshot(&mut self, state_version: u64) -> Result<Vec<u8>, TransportError> {
+        self.extension("screenshot", serde_json::json!({"state_version": state_version}))
+    }
+
     pub fn launch_process(&mut self, command: &str, args: &[String]) -> Result<String, TransportError> {
         self.extension("launch_process", serde_json::json!({"command": command, "args": args}))
     }
@@ -415,6 +423,17 @@ mod tests {
         let resp = ch.ping().expect("ping");
         assert_eq!(resp["op"], "ping");
         assert_eq!(resp["protocol_version"], 1);
+        ch.shutdown().expect("clean shutdown");
+    }
+
+    /// #981: the agent serves the `screenshot` op and fails closed without an observation, so
+    /// the host gets an error, never a path or empty bytes.
+    #[test]
+    fn screenshot_op_is_advertised_and_refused_before_any_observation() {
+        let mut ch = Channel::spawn(agent_command("s3cret"), "s3cret").expect("connect");
+        ch.require_ops(&["screenshot"]).expect("the agent advertises screenshot");
+        let err = ch.screenshot(1).expect_err("no observation yet");
+        assert!(err.to_string().contains("stale_screenshot"), "{err}");
         ch.shutdown().expect("clean shutdown");
     }
 

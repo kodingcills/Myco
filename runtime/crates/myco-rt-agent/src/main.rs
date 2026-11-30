@@ -114,7 +114,7 @@ fn main() {
                     kernel: uname_kernel(),
                     arch: std::env::consts::ARCH.to_string(),
                 };
-                let mut ops = vec!["ping", "observe", "shutdown", "launch_process", "kill_process", "relaunch_process"];
+                let mut ops = vec!["ping", "observe", "screenshot", "shutdown", "launch_process", "kill_process", "relaunch_process"];
                 if cfg!(target_os = "linux") {
                     ops.extend(["grant_read", "read_file", "write_file"]);
                 }
@@ -155,7 +155,11 @@ fn main() {
                     continue;
                 }
                 let version = next_state_version();
-                let shot_path = format!("/tmp/myco-observe-{version}.png");
+                let shot_path = observe::screenshot_path(version);
+                // The version counter restarts with each agent process: drop any file an
+                // earlier agent left at this path, so a failed capture is never served an
+                // older screenshot by the `screenshot` op (#981).
+                let _ = std::fs::remove_file(&shot_path);
                 let shot = observe::capture_screenshot(&shot_path).ok();
                 match observe::observe(version, shot) {
                     Ok(obs) => match observe::validate(&obs) {
@@ -269,6 +273,24 @@ fn main() {
                     .map_err(|e| std::io::Error::other(format!("content must be a byte array: {e}")))?;
                     grant.write(&path, &bytes)?;
                     Ok(serde_json::json!({"bytes_written": bytes.len()}))
+                })();
+                send_result(&mut stdout, op, result);
+            }
+            "screenshot" => {
+                // #981: the pixels of the last observation, so a screenshot-only arm sees
+                // an image rather than a guest path it cannot open.
+                let result = (|| {
+                    let requested = req
+                        .get("state_version")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| std::io::Error::other("missing state_version"))?;
+                    let last = last_observation.as_ref().map(|c| c.version);
+                    Ok(serde_json::json!(observe::screenshot_of(
+                        last,
+                        requested,
+                        observe::screenshot_path,
+                        observe::SCREENSHOT_LIMIT,
+                    )?))
                 })();
                 send_result(&mut stdout, op, result);
             }

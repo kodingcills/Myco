@@ -3,9 +3,11 @@
  * nothing here runs a trial or calls a model).
  *
  * Three arms on the same task, model, budget and gate, differing only in the channel added
- * on top of the shared acting surface (`myco-rt` observe + act, and the gate):
+ * on top of the shared acting surface (`myco-rt` observe_screenshot + act, and the gate):
  *
- *  - `screenshot-only`  nothing added (the C1 condition: the agent sees pixels);
+ *  - `screenshot-only`  nothing added (the C1 condition: the agent sees pixels, because
+ *                       `observe_screenshot` returns the screenshot as an MCP image block,
+ *                       not a guest path the arm cannot open: #981);
  *  - `hcu+shell`        a guest shell (`myco-rt` launch_process). The live hcu+shell arm
  *                       (src/baseline/hcu-shell/) drives HCU with its own bounded shell; this
  *                       is its MCP-surface analogue for a like-for-like launch audit;
@@ -60,11 +62,45 @@ export const CAPABILITY_ARMS = ["screenshot-only", "hcu+shell", "structured-stat
 export type CapabilityArm = (typeof CAPABILITY_ARMS)[number];
 
 const RT = "myco-rt";
+/**
+ * The shared base. Its observation is `observe_screenshot` (state version and the screenshot
+ * as a PNG image, #981), never `observe`, whose reply carries the AT-SPI accessibility tree, windows
+ * and processes (#910): a tree in the base would make "screenshot-only" a tree arm.
+ */
 const BASE_TOOLS = [
-  `mcp__${RT}__observe`,
+  `mcp__${RT}__observe_screenshot`,
   `mcp__${RT}__act`,
   `mcp__${GATE_SERVER_NAME}__${GATE_TOOL}`,
 ];
+
+/**
+ * The arms declared to measure structured state: the only arms that may be granted a tool
+ * whose reply can carry an accessibility tree or app state (#910).
+ */
+export const STRUCTURED_STATE_ARMS: readonly CapabilityArm[] = ["structured-state"];
+
+/**
+ * The tools whose reply carries no accessibility tree and no app state (#910). Closed and
+ * fail-closed: any granted tool not listed here counts as tree- or state-carrying, so a new
+ * tool must be reviewed before an arm outside `STRUCTURED_STATE_ARMS` may hold it.
+ *  - `observe_screenshot`: a text block `{ok, state_version}` and one PNG image block only
+ *    (myco-rt-mcp `screenshot_only_content`, pinned by its `screenshot_only_tests`; #981);
+ *  - `act`: the three-way outcome only; `launch_process`: a handle only;
+ *  - the gate: a codes-only verdict.
+ * Not listed, so tree-carrying: `myco-rt` `observe` (`a11y_tree`, `windows`) and every
+ * `myco-state` tool.
+ */
+export const TREE_FREE_TOOLS: readonly string[] = Object.freeze([
+  `mcp__${RT}__observe_screenshot`,
+  `mcp__${RT}__act`,
+  `mcp__${RT}__launch_process`,
+  `mcp__${GATE_SERVER_NAME}__${GATE_TOOL}`,
+]);
+
+/** The granted tools that can carry a tree or app state (fail closed: unlisted counts). */
+export function treeCarryingTools(granted: readonly string[]): string[] {
+  return granted.filter((t) => !TREE_FREE_TOOLS.includes(t));
+}
 
 /** Exactly the tools each arm is granted. */
 export const CAPABILITY_ARM_TOOLS: Readonly<Record<CapabilityArm, readonly string[]>> = {
@@ -196,6 +232,20 @@ export function auditCapabilityArmLaunch(
       reach: "unknown",
       detail: `effective tool surface is not exactly the ${opts.arm} arm's allowlist`,
     });
+  // #910 arm parity: independent of the allowlist table above, so a table that grants a tree
+  // tool to a non-structured-state arm is still refused here.
+  if (!STRUCTURED_STATE_ARMS.includes(opts.arm)) {
+    const reachable = new Set([
+      ...launch.granted,
+      ...(launch.effective === "unbounded" ? [] : launch.effective),
+    ]);
+    for (const tool of treeCarryingTools([...reachable]))
+      violations.push({
+        tool,
+        reach: "unknown",
+        detail: `the ${opts.arm} arm may not receive an accessibility tree or app state`,
+      });
+  }
   if (!sameSet(Object.keys(plan.mcpServers), CAPABILITY_ARM_SERVERS[opts.arm]))
     violations.push({
       tool: "mcpServers",

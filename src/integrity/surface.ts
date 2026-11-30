@@ -60,6 +60,10 @@ export const MYCO_RT_MCP_TOOLS: Readonly<Record<string, ToolClass>> = {
     reach: "guest",
     note: "a11y tree, windows, processes; screenshot path is a guest path",
   },
+  observe_screenshot: {
+    reach: "guest",
+    note: "state version and the screenshot as a PNG image only; no a11y tree, windows, processes or guest path (#910, #981)",
+  },
   act: { reach: "guest", note: "launch/click/type in the guest; launch runs any guest command" },
   evidence: {
     reach: "host-write-fixed",

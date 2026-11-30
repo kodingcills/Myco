@@ -179,6 +179,18 @@ impl<B: Backend> Session<B> {
             .map_err(|e| RuntimeError::Backend(e.to_string()))
     }
 
+    /// #981: the PNG of the most recent observation's screenshot. Guarded like the other
+    /// non-terminal ops; reads only, so the state version is unchanged.
+    pub fn screenshot_png(&mut self) -> Result<Vec<u8>, RuntimeError>
+    where
+        B: crate::ops::GuestScreenshot,
+    {
+        self.require_ready()?;
+        self.backend
+            .screenshot_png()
+            .map_err(|e| RuntimeError::Backend(e.to_string()))
+    }
+
     /// `write_file` (RT-017): write a guest file through the backend's grant.
     /// Guarded like the other non-terminal ops, and gated on its own `writeFile`
     /// permission, which `Permissions::default()` does NOT include: a read grant

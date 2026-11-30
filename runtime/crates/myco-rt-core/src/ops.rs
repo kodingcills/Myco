@@ -100,6 +100,18 @@ pub trait GuestFileRead {
     fn read_guest_file(&mut self, path: &str) -> Result<Vec<u8>, Self::ReadErr>;
 }
 
+/// Extension capability (#981): the PNG bytes of the most recent observation's screenshot.
+///
+/// `Observation::screenshot_artifact` is a guest path the agent cannot open, so a
+/// screenshot-only observation needs the pixels themselves. Separate from `Backend` like the
+/// other extensions: a backend without it is still a valid backend, and the MCP tool that
+/// needs it fails closed rather than replying with a path.
+pub trait GuestScreenshot {
+    type ShotErr: std::error::Error + Send + Sync + 'static;
+    /// The PNG captured by the most recent `observe`, or an error. Never a path.
+    fn screenshot_png(&mut self) -> Result<Vec<u8>, Self::ShotErr>;
+}
+
 /// Extension capability (RT-017): a backend that can write a guest file under an
 /// explicit grant. Separate from `GuestFileRead` so a backend may support one and
 /// not the other; the confinement is the backend's job, and it is the same grant
