@@ -17,6 +17,7 @@ nothing is skipped or fails for lack of one.
 | `ci.yml` | `secret scan (gitleaks)` | yes | yes |
 | `ci.yml` | `ci hygiene (workflows)` | yes | no |
 | `ci.yml` | `check (ubuntu-latest)`, `check (macos-latest)` | yes (every run except a draft's `affected` run) | yes |
+| `ci.yml` | `check shard 1/2 (macos-latest)`, `check shard 2/2 (macos-latest)` | yes (same condition as `check`); `check (macos-latest)` reports their result ([macOS check shards](#macos-check-shards)) | no, by name |
 | `ci.yml` | `check affected (ubuntu-latest)` | only a draft PR's `affected` run ([Draft PRs](#draft-prs-affected-mode)) | no, by design |
 | `ci.yml` | `myco-agent tests (ubuntu-latest)` | yes | yes |
 | `ci.yml` | `myco-agent tests (macos-latest)` | pushes to `main`; PRs that change `agent/` or `.github/` | no |
@@ -30,7 +31,8 @@ nothing is skipped or fails for lack of one.
 | `ci.yml` | `viewer verdict budget (…)` | only with the `perf` label | no |
 | `tif-170-race-diagnostics.yml` | `race x1` | only when the PR touches its paths | no |
 
-- **Check: a browser for the replay page check.** `check` and `check affected` install
+- **Check: a browser for the replay page check.** `check`, both macOS check shards and
+  `check affected` install
   Chromium (headless shell) before any test step, in every mode, with the same cache and
   install as the viewer verdict budget job: `test/watch/scrubber-e2e.test.ts` (RS-04,
   #715) drives the replay page in a real browser under vitest. Without a browser that file
@@ -135,9 +137,9 @@ lists none runs the full suite. About 40 files; R5 for agent-written checks is m
 their time (`test/agent-checks/propose.test.ts` alone is about 150 s on ubuntu).
 
 **Required checks never hang.** The five required checks keep their names. Their jobs are
-never skipped at the job level, with one deliberate exception: `check` in a draft's
-`affected` run (below). A skipped matrix job reports as `check (${{ matrix.os }})`, not as
-`check (macos-latest)`, which leaves the required check unreported for that commit. In
+never skipped at the job level, with one deliberate exception: `check` and `check-macos` in
+a draft's `affected` run (below). A skipped matrix job reports as `check (${{ matrix.os }})`,
+not as `check (macos-latest)`, which leaves the required check unreported for that commit. In
 `affected` mode that is the point (the draft cannot merge on that run, and marking it ready
 starts a run that reports it); anywhere else it would leave the check pending forever.
 Each required job starts, reads the plan in its first step, and skips only its own later
@@ -184,6 +186,23 @@ raises a PR's tier adds the label.
 The `linux path`, `newcomer path` and `m2 evidence and scorecard` jobs are not required. They run unless
 a successful plan names a narrow mode and says their paths are untouched (`test/{linux,init}/`;
 `test/m2/`). Their other paths (`src/`, `scripts/`) always run everything. `viewer-perf` is unchanged.
+
+The `upstream evaluators (osworld, waa)` job (#682) is not required either and skips only for a
+docs-only plan. It clones OSWorld and WindowsAgentArena at their pinned commits, installs the
+evaluators' Python dependencies from `scripts/upstream-evaluator-requirements.txt` (hash
+pinned), checks the committed `benchmark/upstream/` manifests against the clones, and runs
+`test/benchmark/upstream-evaluator.test.ts` with `MYCO_UPSTREAM_REQUIRED=1`, so it fails
+instead of skipping when an input is missing. It then runs the public-R1 harness tests
+(`upstream-r1-grade.test.ts`, `osworld-gate-hook.test.ts`) against the OSWorld clone: the
+pinned harness file hashes, the `DesktopEnv.evaluate()` path in `run_single_example`, the
+documented runner patch, and the DONE gate hook through upstream's real loop with fakes. No VM
+or container is started. The same step runs `osworld-fleet.test.ts` (#741): the Myco fleet
+provider on upstream's real `Provider`/`VMManager` base classes, and the provider registration
+patch applied to upstream's own `desktop_env/providers/__init__.py`; the step also checks that
+patch leaves `DesktopEnv.evaluate` byte-identical. No image is built or pulled. Like the
+`check` jobs, it first lifts Ubuntu's AppArmor restriction on unprivileged user namespaces: the
+DONE gate hook's self-check probe runs in user, mount and network namespaces (#817), and its
+tests must not skip.
 
 See what the planner would do for your branch:
 
@@ -266,8 +285,8 @@ From PR #642's run (45970632580), a typical run spent 19.5 min waiting for a mac
 for `myco-agent tests (macos-latest)` (17 s of tests), and that wait was the run's wall
 time. That job is not required. It now runs on every push to `main`, and on a PR only when
 the PR changes `agent/` or `.github/` (`agent_macos` in the plan), or the plan did not
-succeed. A PR therefore takes one macOS job (`check (macos-latest)`), or none while it is
-an `affected` draft. `viewer verdict budget (…)` was already off the PR path (pushes to
+succeed. A PR therefore takes two macOS jobs (the two `check` shards, below), or none
+while it is an `affected` draft. `viewer verdict budget (…)` was already off the PR path (pushes to
 `main` and the `perf` label), and its samples are in each `main` run's job summary and
 artifacts. A red non-required job on `main` does not block the R1 pilot launch gate,
 `scripts/ci-required-green.sh` (see `docs/benchmark/pilot-runbook.md`).
@@ -306,13 +325,71 @@ the one that counts.
 
 ## Job timeouts
 
-`check` has `timeout-minutes: 25` on macOS and 15 on ubuntu, and `myco-agent tests`
-has 10. macOS got 25 in #747: by 2026-11-27 its `check` took 11-14 min on plain
-`main` and was cancelled at the old 15-min limit. From 2026-11-23 to
-11-25, once a runner had the job, macOS `check` took at most 3.5 min (p50 1.8) and
-macOS `myco-agent tests` at most 0.9 min. A hang now ends as "timed out" in the
-step that hung, not as an unexplained cancel. `viewer-perf` keeps 20. A timeout
-counts from when a runner starts the job, so it never covers queue time.
+`check (ubuntu-latest)` and each macOS check shard have `timeout-minutes: 15`,
+`check (macos-latest)` (which only reads the shards' result) has 5, and
+`myco-agent tests` has 10. By 2026-11-27 the unsharded macOS `check` took 11-14 min on
+plain `main` and was cancelled at the 15-min limit (once on `main`, twice on #711); #747 step 1 (#758) raised it to 25
+as a stopgap, and step 2 (#757) split it into shards, each back under the original 15.
+From 2026-11-23 to 11-25, macOS `myco-agent tests` took at most 0.9 min. A hang ends
+as "timed out" in the step that hung, not as an unexplained cancel. `viewer-perf` keeps
+20. A timeout counts from when a runner starts the job, so it never covers queue time.
+
+## macOS check shards
+
+**Why.** On one macOS runner (3 CPUs, so 2 vitest workers) the whole `check` took 13.4 min
+on `main` (run 46108755963; `pnpm test` alone 12.5 min) and up to 17 min after #758, with
+the slowest test files no slower than on ubuntu. The time is the suite's size over two
+workers, not a few slow macOS tests, so #757 splits the work instead of moving suites off
+macOS. No test leaves macOS.
+
+**How.** `check-macos-shard` (`check shard 1/2 (macos-latest)`, `check shard 2/2
+(macos-latest)`) runs every step of `check`, unchanged, except the full-suite `Test`: there
+`vitest run --shard k/2` gives each shard half of the same test files (a partition: each
+file runs in exactly one shard), and shard 1 also runs the rest of `pnpm test` (the forked
+s0 launcher test and `pnpm schema-validate`), because vitest's split gives shard 2 the
+heavier files. Narrow modes run their small sets in
+full on both shards. `check-macos` reports the required `check (macos-latest)` on an ubuntu
+runner: it passes only when `needs.check-macos-shard.result` is exactly `success`, which
+GitHub sets only when every shard succeeded, so a failed, cancelled, timed-out or skipped
+shard fails it. It is a matrix job with the same condition as `check`, so in a draft's
+`affected` run it is skipped under the unexpanded name and the required name stays
+unreported.
+
+**Pinned by** `test/ci-check-timeout.test.ts` (names, matrices, timeouts, the shard count)
+and `test/ci-hygiene/test_ci_plan.py` (the shards' steps equal `check`'s; the `Test` step,
+run with a stub `pnpm` for each shard, adds up to exactly `pnpm test`; the report fails on
+every result but `success`). Both jobs, the shards' `Test` step and the report step have
+an exact key set. Every key and every `run` text of `check`, of the shards and of the
+report is pinned verbatim, so a pipe, `|| true` or a new `if:` on any of their steps fails
+the hygiene tests. Each executed step runs under the shell the runner would use: with no
+`shell:` declared that is `bash -e {0}`, which has no `pipefail` (`cmd | tee log` passes
+when `cmd` fails); only an explicit `shell: bash` adds it. Every `run` step of `check` and
+of each shard is executed once per command it calls (stub `pnpm`, `npm`, `sudo`), with only
+that command failing, and must fail every time. A `${{ }}` in a `run` text (the Chromium
+install's `runner.os` switch) is first replaced by the fixed value GitHub gives it on that
+job's runner (`--with-deps` on ubuntu, nothing on macOS), and the tests assert that
+rendering; an expression with no listed rendering fails them. No required job,
+no job it needs and none of their steps may carry `continue-on-error` or a `shell`
+override, nor may a job or workflow `defaults` set a shell (the same for the `attribution
+guard` workflow): either could turn a failure green. The workflow loader refuses a
+repeated key, so a second `if:` cannot hide from these pins. That GitHub sets `success`
+only when every shard succeeded is GitHub's documented behaviour, not something these
+tests can execute; on run 46199769827 both shards failed and the report failed. These
+pins run in `ci hygiene (workflows)`, which is not one of the six required checks: a PR
+that breaks one turns that job red, and a reviewer must not merge past it.
+
+**Not covered: files written at install time (#835, open).** The pins check the
+`package.json` scripts the steps call, their `pre`/`post` hooks (for install, only
+`preinstall` and `postinstall`) and that no `.npmrc` is committed. They do not cover code
+that runs inside the pinned `pnpm install` step: a bare `install`, `prepare`, `preprepare`
+or `postprepare` script in either `package.json`, or a root `.pnpmfile.cjs`, can write an
+`.npmrc` with `script-shell` at install time, and then a failing `pnpm typecheck`, `lint`,
+`test` or `build` exits 0 (round-3 verifier D1, measured). `main` has the same exposure.
+Until #835 closes it, review is the only guard against such a script or file.
+
+**Cost.** A PR now takes two macOS runners instead of one, so it is exposed twice to a
+no-runner cancellation (below). Re-run the cancelled shard; `check (macos-latest)` re-runs
+with it.
 
 ## macOS runner cancellations (TIF-256)
 
