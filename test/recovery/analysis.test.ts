@@ -39,13 +39,25 @@ const DRAFT = JSON.parse(readFileSync(resolve(ROOT, K_PREREG_PATH), "utf8"));
 const COMMIT = "c".repeat(40);
 const MANIFEST = "a".repeat(64);
 
+/**
+ * The files k-v1 pins as its analysis (script and modules) answer their pinned hash; the pin
+ * check has its own tests (test/recovery/prereg.test.ts, and the command line in A6 reads the
+ * real files). So a mutated K analysis is caught here by behaviour, not by the pin (PR #1009
+ * round 1, non-blocking: K's tests could not tell a K mutant from a pin failure).
+ */
+const PINNED = new Map<string, string>(
+  [DRAFT.analysis?.script, ...(DRAFT.analysis?.modules ?? [])]
+    .filter((m): m is { path: string; sha256: string } => typeof m?.path === "string")
+    .map((m) => [m.path, m.sha256]),
+);
 const disk: PreregFiles = {
   sha256: (p) =>
-    existsSync(resolve(ROOT, p))
+    PINNED.get(p) ??
+    (existsSync(resolve(ROOT, p))
       ? createHash("sha256")
           .update(readFileSync(resolve(ROOT, p)))
           .digest("hex")
-      : null,
+      : null),
   text: (p) => (existsSync(resolve(ROOT, p)) ? readFileSync(resolve(ROOT, p), "utf8") : null),
 };
 const withManifest: PreregFiles = {

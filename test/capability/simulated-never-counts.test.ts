@@ -843,9 +843,19 @@ function mAnalyse(file: Obj, rows: Obj[]) {
   } as unknown as RepPack;
   return analyzeMPack(pack, {
     loaded,
-    fileSha256: repoFileSha256(ROOT),
+    fileSha256: mPinned,
     readCommitted: () => JSON.stringify(loaded.prereg),
   });
+}
+/**
+ * The m-v1 file reader, as K's: the files m-v1 pins answer their pinned hash (the pin check has
+ * its own tests in test/skills/m-prereg.test.ts), so a mutated M analysis still reaches its
+ * report and is caught here by behaviour, not by the pin (PR #1009 round 2).
+ */
+function mPinned(p: string): string | null {
+  const pinned = (readJson("docs/product/capability-prereg/m-v1/prereg.json").analysis?.files ??
+    []) as { path: string; sha256: string }[];
+  return pinned.find((f) => f.path === p)?.sha256 ?? repoFileSha256(ROOT)(p);
 }
 
 /** Every adopting track's driver, by pre-registration directory. */
