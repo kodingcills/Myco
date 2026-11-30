@@ -8,6 +8,8 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { PILOT_HARNESS_CLASSES } from "../../src/pilot/ledger.ts";
+import { EXIT, exitCodeFor } from "../../src/pilot/live-launch.ts";
 import { plumbingLaunchRefusals } from "../../src/pilot/plumbing.ts";
 import { ApiKeyPathFault, HarnessFault, stopCodeOf } from "../../src/pilot/runner.ts";
 import { ROOT } from "./helpers.ts";
@@ -55,10 +57,11 @@ const TOKEN_FILE_NAME = /myco-token|MYCO_TOKEN_OUT|token-file|\.myco-/;
 /**
  * A listing of the environment, in any of the forms AGENTS.md names as blocked: bare `env` or
  * `printenv`, `export -p`, `set`, `declare -x`/`-p`, `typeset -x`, `compgen -e`/`-v`, and
- * `/proc/…/environ`.
+ * `/proc/…/environ`, `ps e`/`eww`/`-E` (also by full path, such as `/usr/bin/env`), and a
+ * script printing `process.env` or `os.environ`.
  */
 const ENV_LISTING =
-  /^(?:env|printenv|set)(?:\s|$)|(?:^|\s)export\s+-p\b|(?:^|\s)(?:declare|typeset)\s+-\w*[xp]\b|(?:^|\s)compgen\s+-\w*[ev]\b|\/environ\b/;
+  /^(?:\S*\/)?(?:env|printenv|set)(?:\s|$)|(?:^|\s)export\s+-p\b|(?:^|\s)(?:declare|typeset)\s+-\w*[xp]\b|(?:^|\s)compgen\s+-\w*[ev]\b|\/environ\b|(?:^|\s)ps\s+(?:[^-\s]*e|-\w*E)|\bprocess\.env\b|\bos\.environ\b/;
 /** The only shapes in which the preflight may name the token file: the bare names. */
 const TOKEN_FILE_BARE = new Set(["--token-file PATH", "MYCO_TOKEN_OUT", "~/.myco-token"]);
 
@@ -90,6 +93,14 @@ function envListings(section: string): string[] {
 }
 
 const flat = (s: string) => s.replace(/\s+/g, " ");
+
+/** Sentences (split after a full stop) that pair `transport-error` with a stop, abort or halt. */
+function stopClaims(md: string): string[] {
+  return flat(md)
+    .split(/(?<=\.)\s+(?=[A-Z`*])/)
+    .map((s) => s.trim())
+    .filter((s) => /transport-error/.test(s) && /\b(?:stop|abort|halt|exit)\w*/i.test(s));
+}
 
 describe("#659: the pilot runbook's preflight", () => {
   const section = preflightSection(readFileSync(join(ROOT, RUNBOOK), "utf8"));
@@ -135,20 +146,83 @@ describe("#659: the pilot runbook's preflight", () => {
     ).toEqual([expect.stringContaining("--plumbing-dir")]);
     // The plumbing run's stop on a failed deploy (a transport-error) is held by
     // test/pilot/live-launch.test.ts "a harness fault is the plumbing check's answer".
-    // The measured `launch`: a stop code only for auth, billing and api-key; a transport-error
-    // has none, so it re-runs in place and stops only on an identical repeat.
+    // The measured `launch`: a stop code only for auth, billing, api-key (exit 5) and usage-limit
+    // (exit 7); a transport-error has none, so it re-runs in place and stops only on an identical
+    // repeat. The full list is pinned by the next test (D3).
     expect(text).toContain(
-      "The measured `launch` itself stops at once only on `auth`, `billing` or `api-key` (exit 5); a `transport-error` re-runs the trial in place and stops the run only when the next fault is identical (exit 6, `repeat-failure`).",
+      "The measured `launch` itself stops at once only on `auth`, `billing` or `api-key` (exit 5), or on `usage-limit` (exit 7); a `transport-error` re-runs the trial in place and stops the run only when the next fault is identical (exit 6, `repeat-failure`).",
     );
-    expect(stopCodeOf(new HarnessFault("auth", "x"))).toBe("auth");
-    expect(stopCodeOf(new HarnessFault("billing", "x"))).toBe("billing");
-    expect(stopCodeOf(new ApiKeyPathFault("x"))).toBe("api-key");
     expect(stopCodeOf(new HarnessFault("transport-error", "x"))).toBeNull();
     expect(text).toContain(
       "On the measured run, an abort on the first `transport-error` is the operator's watchdog (lead ruling 08:19Z on #659), not `launch`.",
     );
     // N2: with no `&&` left, the runbook says what a failing check means.
     expect(text).toContain("If a check exits non-zero, the preflight has failed: do not launch.");
+  });
+
+  it("names exactly the faults the measured `launch` stops on at once, with their exit codes (D3)", () => {
+    // What the runbook claims: each code named in the "stops at once only on" clause, with the
+    // exit code that follows it.
+    const clause = flat(section).match(
+      /The measured `launch` itself stops at once only on (.+?); a `transport-error` re-runs/,
+    )?.[1];
+    expect(clause).toBeDefined();
+    const claimed = new Map<string, number>();
+    let pending: string[] = [];
+    for (const m of (clause ?? "").matchAll(/`([a-z-]+)`|\(exit (\d+)\)/g)) {
+      if (m[1] !== undefined) pending.push(m[1]);
+      else {
+        for (const code of pending) claimed.set(code, Number(m[2]));
+        pending = [];
+      }
+    }
+    expect(pending).toEqual([]);
+    // What `launch` does: every harness class the pilot records, plus the API-key path fault,
+    // through `stopCodeOf` and the CLI's exit-code map.
+    const actual = new Map<string, number>();
+    const faults = [
+      ...PILOT_HARNESS_CLASSES.map((c) => new HarnessFault(c, "x")),
+      new ApiKeyPathFault("x"),
+    ];
+    for (const fault of faults) {
+      const stopCode = stopCodeOf(fault);
+      if (stopCode !== null) actual.set(stopCode, exitCodeFor({ status: "paused", stopCode }));
+    }
+    const sorted = (m: Map<string, number>) =>
+      [...m.entries()].sort(([a], [b]) => a.localeCompare(b));
+    expect(sorted(claimed)).toEqual(sorted(actual));
+    // The list itself, pinned: a code added to or dropped from the text, the code, or both is caught.
+    expect(sorted(actual)).toEqual([
+      ["api-key", EXIT.subscriptionStop],
+      ["auth", EXIT.subscriptionStop],
+      ["billing", EXIT.subscriptionStop],
+      ["usage-limit", EXIT.usageLimit],
+    ]);
+    expect([EXIT.subscriptionStop, EXIT.usageLimit]).toEqual([5, 7]);
+    for (const c of PILOT_HARNESS_CLASSES) {
+      const expected = ["auth", "billing", "usage-limit"].includes(c) ? c : null;
+      expect([c, stopCodeOf(new HarnessFault(c, "x"))]).toEqual([c, expected]);
+    }
+  });
+
+  it("makes no other claim about what stops or aborts on a `transport-error` (N4)", () => {
+    // Every sentence pairing `transport-error` with a stop, abort or halt is one of the three
+    // sentences the D1 and D3 tests check against the code, so a reworded false claim beside
+    // them is caught.
+    const allowed = [
+      "What stops on that first fault: the one plumbing trial (#756), which `launch` requires before any measured trial (`--plumbing-dir`), stops on its first harness fault of any class, `transport-error` included (a bad token file shows up as a `transport-error`).",
+      "The measured `launch` itself stops at once only on `auth`, `billing` or `api-key` (exit 5), or on `usage-limit` (exit 7); a `transport-error` re-runs the trial in place and stops the run only when the next fault is identical (exit 6, `repeat-failure`).",
+      "On the measured run, an abort on the first `transport-error` is the operator's watchdog (lead ruling 08:19Z on #659), not `launch`.",
+    ];
+    expect(stopClaims(section)).toEqual(allowed);
+    expect(
+      stopClaims(
+        "`launch` checks the names. `launch` aborts at the first `transport-error`. It halts on a `transport-error`.",
+      ),
+    ).toEqual([
+      "`launch` aborts at the first `transport-error`.",
+      "It halts on a `transport-error`.",
+    ]);
   });
 
   it("drops the operator's names-only environment check: `launch` re-checks names, lock and concurrency", () => {
@@ -227,6 +301,12 @@ describe("#659: the pilot runbook's preflight", () => {
       "`typeset -x`",
       "`compgen -e`",
       "`cat /proc/self/environ`",
+      // Round 3 (verifier N4): a full-path `env`, `ps eww`, a script printing the environment.
+      "`/usr/bin/env`",
+      "`ps eww`",
+      "`ps -E`",
+      "`node -p process.env`",
+      "`python3 -c 'import os; print(os.environ)'`",
     ].join(" ");
     expect(envListings(dumps)).toEqual([
       "env",
@@ -236,7 +316,14 @@ describe("#659: the pilot runbook's preflight", () => {
       "typeset -x",
       "compgen -e",
       "cat /proc/self/environ",
+      "/usr/bin/env",
+      "ps eww",
+      "ps -E",
+      "node -p process.env",
+      "python3 -c 'import os; print(os.environ)'",
     ]);
+    // A process listing that prints no environment passes.
+    expect(envListings("`ps -o pid,ppid,etime,command -p 123` `ps aux`")).toEqual([]);
     // Plain single commands, bare names and bare operators pass, including names that merely
     // contain "token" or start like a listed command word.
     const good =
