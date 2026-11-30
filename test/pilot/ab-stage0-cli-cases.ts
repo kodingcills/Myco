@@ -34,6 +34,7 @@ import { abPlanSha256, loadPrereg } from "../../src/pilot/ab.ts";
 import type { SpawnFn } from "../../src/pilot/claude-cli.ts";
 import { EXIT } from "../../src/pilot/live-launch.ts";
 import type { VmBackend } from "../../src/pilot/vm-capture.ts";
+import { trapClaude } from "../trap-claude.ts";
 import { PUBLISHED, ROOT, tmp } from "./helpers.ts";
 import { FIXTURE_TRIAL_BASE, plumbingDir } from "./plumbing-fixture.ts";
 
@@ -264,17 +265,22 @@ function seamBypassCases(): void {
   });
 }
 
+const stage0Trap = trapClaude("myco-stage0-cli-trap-");
+
 /** A symlink to the repository: a path through a symlinked directory (D3). */
 const LINK = join(tmp("myco-stage0-link-"), "repo");
 symlinkSync(ROOT, LINK, "dir");
 const SCRIPT = join(ROOT, "scripts", "m2-corrections-ab-run.ts");
 const LINKED_SCRIPT = join(LINK, "scripts", "m2-corrections-ab-run.ts");
 
-/** `node --import tsx <path> ...args`, the runbook's form, with a timeout. */
+/**
+ * `node --import tsx <path> ...args`, the runbook's form, with a timeout, VITEST=1 and the trap
+ * `claude` first on PATH (#604 F3).
+ */
 const nodeCli = (script: string, args: string[]) =>
   spawnSync(process.execPath, ["--import", "tsx", script, ...args], {
     cwd: ROOT,
-    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmp("myco-stage0-home-"), VITEST: "1" },
+    env: stage0Trap.env({ HOME: tmp("myco-stage0-home-"), VITEST: "1" }),
     encoding: "utf8",
     timeout: 45_000,
     killSignal: "SIGKILL",

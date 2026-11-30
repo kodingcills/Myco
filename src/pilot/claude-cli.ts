@@ -207,10 +207,37 @@ function refineLimit(cls: PilotHarnessClass, text: string): PilotHarnessClass {
 export function classOfFailure(
   structured: PilotHarnessClass | null,
   text: string,
+  assistantText = "",
 ): PilotHarnessClass | null {
-  return structured === null || structured === "error-result"
-    ? (classOfText(text) ?? structured)
-    : refineLimit(structured, text);
+  // #604 N1: quota wording only in the `--verbose` assistant content still stops the run. The
+  // assistant content is the agent's own text, so only the numberless usage vocabulary is
+  // applied to it, and only here, on a run that did not complete normally; the broad auth,
+  // billing and transient vocabulary never reads it.
+  const quota = namesUsageLimit(assistantText);
+  if (structured === null || structured === "error-result") {
+    const fromText = classOfText(text);
+    if (fromText === null) return quota ? "usage-limit" : structured;
+    return fromText === "rate-limit" && quota ? "usage-limit" : fromText;
+  }
+  return structured === "rate-limit" && quota ? "usage-limit" : refineLimit(structured, text);
+}
+
+/**
+ * The text blocks of every assistant message in the `--verbose` output (#604 N1), joined by
+ * newlines: `message.content` as a string, or its `{type: "text", text}` blocks. Tool calls and
+ * tool results are not text blocks and are not read.
+ */
+export function assistantText(messages: readonly Record<string, unknown>[]): string {
+  const out: string[] = [];
+  for (const m of messages) {
+    if (m.type !== "assistant" || !isObj(m.message)) continue;
+    const content = m.message.content;
+    if (typeof content === "string") out.push(content);
+    else if (Array.isArray(content))
+      for (const b of content)
+        if (isObj(b) && b.type === "text" && typeof b.text === "string") out.push(b.text);
+  }
+  return out.join("\n");
 }
 
 /**
@@ -350,8 +377,9 @@ export function classOfUncleanRun(
   code: number | null,
 ): PilotHarnessClass | null {
   const structured = structuredClass(messages);
+  const assistant = assistantText(messages);
   if (result === null)
-    return classOfFailure(structured, `${stdout}\n${stderr}`) ?? "transport-error";
+    return classOfFailure(structured, `${stdout}\n${stderr}`, assistant) ?? "transport-error";
   const errored =
     result.is_error !== false || result.subtype !== "success" || code !== 0 || structured !== null;
   if (!errored) return null;
@@ -359,7 +387,10 @@ export function classOfUncleanRun(
   const errors = Array.isArray(result.errors)
     ? result.errors.filter((e) => typeof e === "string")
     : [];
-  return classOfFailure(structured, `${text}\n${errors.join("\n")}\n${stderr}`) ?? "error-result";
+  return (
+    classOfFailure(structured, `${text}\n${errors.join("\n")}\n${stderr}`, assistant) ??
+    "error-result"
+  );
 }
 
 /**

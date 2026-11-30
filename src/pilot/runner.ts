@@ -301,6 +301,14 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+/** The run directory's lock is held by a live process (the message is unchanged). */
+export class RunnerLockHeld extends Error {
+  override name = "RunnerLockHeld";
+  constructor(path: string, pid: number) {
+    super(`${path}: another pilot runner (pid ${pid}) holds this run directory`);
+  }
+}
+
 /**
  * Take the run directory's lock with an exclusive create (`O_EXCL`, flag `wx`), so two runners
  * started at the same instant cannot both hold it. A lock left by a dead runner is removed and
@@ -323,8 +331,7 @@ export function acquireLock(outDir: string, beforeCreate?: () => void): () => vo
     } catch {
       // Removed between the create and the read: retry the create.
     }
-    if (pidAlive(pid))
-      throw new Error(`${path}: another pilot runner (pid ${pid}) holds this run directory`);
+    if (pidAlive(pid)) throw new RunnerLockHeld(path, pid);
     if (attempt >= 1) throw new Error(`${path}: could not take the run directory's lock`);
     rmSync(path, { force: true }); // A dead runner's stale lock.
   }
@@ -551,7 +558,9 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
       opts.maxTransientRetriesPerTrial ?? (simulated ? Number.POSITIVE_INFINITY : 1);
     // Ledger-durable (PR #598 round 3, F2): the transient faults each trial already had, in
     // this run directory, across every earlier invocation, so `--resume` cannot reset the cap.
-    const transientByTask = transientFaultCounts(state.byTask);
+    // A torn end line that may have recorded a limit counts too (#606 S3); a lead-approved
+    // re-open (`reopenTransientTrial`, #606 item 5) restarts the task's count.
+    const transientByTask = transientFaultCounts(state.byTask, state.tornEnds, state.reopens);
 
     let skipped = 0;
     let ran = 0;

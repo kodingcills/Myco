@@ -23,6 +23,7 @@ import {
   entryUndecidedLine,
   isEntryPoint,
 } from "../scripts/entry-point.ts";
+import { trapClaude } from "./trap-claude.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 
@@ -181,6 +182,7 @@ const FIXED: { script: string; ran: (r: ReturnType<typeof spawnSync>) => void }[
 ];
 
 describe("scripts run through a symlinked directory run their CLI (#801)", () => {
+  const trap = trapClaude("myco-801-trap-");
   const linkDir = mkdtempSync(join(tmpdir(), "myco-801-scripts-"));
   const linkedRoot = join(linkDir, "repo");
   symlinkSync(ROOT, linkedRoot, "dir");
@@ -190,7 +192,15 @@ describe("scripts run through a symlinked directory run their CLI (#801)", () =>
       const r = spawnSync(
         process.execPath,
         ["--import", "tsx", join(linkedRoot, "scripts", script)],
-        { cwd: ROOT, encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] },
+        {
+          cwd: ROOT,
+          // #604 F3: m2-corrections-ab-run.ts is live-capable, so the trap `claude` is first on
+          // PATH, VITEST=1, and the env is minimal (no credential variable reaches the child).
+          env: trap.env(),
+          encoding: "utf8",
+          timeout: 60_000,
+          stdio: ["ignore", "pipe", "pipe"],
+        },
       );
       expect(r.error).toBeUndefined();
       ran(r);

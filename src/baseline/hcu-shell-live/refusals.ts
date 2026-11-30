@@ -15,11 +15,19 @@
  *    by the runner, which halts on anything but `cold`;
  *  - `vm-lock-not-held`: started under `scripts/vm-session.sh`, so the VM lock (TIF-210) is held
  *    for the whole run, and the reset path accepts it.
+ *
+ * Then, only when none of these applies, `gatedHcuLaunch` runs #604 F1's login check
+ * (`AUTH_PREFLIGHT_*` codes) before anything else is built.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { subscriptionPreflight } from "../../pilot/claude-cli.ts";
+import { AUTH_PREFLIGHT_TIMEOUT_MS, claudeAuthPreflight } from "../../pilot/auth-preflight.ts";
+import {
+  CHILD_ENV_ALLOWLIST,
+  type SpawnFn,
+  subscriptionPreflight,
+} from "../../pilot/claude-cli.ts";
 
 export const LEAD_GO_FILE = "docs/benchmark/hcu-shell-go.json";
 export const LEAD_GO_SCHEMA = "myco.hcu-shell.lead-go/1";
@@ -99,4 +107,33 @@ export function liveRefusals(input: LiveRefusalInput): string[] {
       "vm-lock-not-held: start the run under scripts/vm-session.sh -- ... so the VM lock is held for every trial",
     );
   return out;
+}
+
+/**
+ * The `launch` gate: `liveRefusals`, then, only when none applies, #604 F1's login check
+ * (`claude auth status` under the planner's allowlisted environment; output never read, the
+ * code alone is reported). `start` (the planner, the live VM environment, `runHcuShell`) is
+ * called only when both pass, so a refusal resets no VM, starts no trial and writes nothing.
+ */
+export async function gatedHcuLaunch<T>(
+  input: LiveRefusalInput,
+  auth: {
+    readonly spawn: SpawnFn;
+    readonly command: string;
+    readonly env: Readonly<Record<string, string | undefined>>;
+    readonly timeoutMs?: number;
+  },
+  start: () => Promise<T>,
+): Promise<{ readonly refusals: readonly string[]; readonly result: T | null }> {
+  const local = liveRefusals(input);
+  if (local.length > 0) return { refusals: local, result: null };
+  const code = await claudeAuthPreflight({
+    spawn: auth.spawn,
+    command: auth.command,
+    env: auth.env,
+    envAllowlist: CHILD_ENV_ALLOWLIST,
+    timeoutMs: auth.timeoutMs ?? AUTH_PREFLIGHT_TIMEOUT_MS,
+  });
+  if (code !== null) return { refusals: [code], result: null };
+  return { refusals: [], result: await start() };
 }

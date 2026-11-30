@@ -360,7 +360,12 @@ describe("the VM lock reaches the reset through FD 9 (round 2, D4)", () => {
     spawnSync("bash", ["-c", script], {
       encoding: "utf8",
       timeout: 60_000,
-      env: { ...process.env },
+      // #604 F3: a minimal env (the file's trap `claude` is first on this PATH) and VITEST=1.
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: process.env.HOME ?? "/tmp",
+        VITEST: "1",
+      },
     });
 
   it("passes FD 9 and closes FDs 3-8", () => {

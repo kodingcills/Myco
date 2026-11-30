@@ -97,26 +97,8 @@ export const SOURCES = ["src/gate/families.ts", "src/gate/calc-document.ts"].map
   join(ROOT, p),
 );
 
-/** Subscription-quota wording (lead ruling, PR #598 round 2, D3): each one stops the run. */
-export const USAGE_LIMIT_PHRASES = [
-  "Claude AI usage limit reached|1700000000",
-  "Claude usage limit reached. Your limit will reset at 3pm (America/New_York).",
-  "5-hour limit reached ∙ resets 3pm",
-  "5 hour limit reached",
-  "Weekly limit reached ∙ resets Mon",
-  "weekly limit reached",
-  "Opus limit reached ∙ resets 11pm",
-  "Sonnet limit reached · resets 3pm",
-  "Your limit will reset at 5pm",
-  "Limit resets at 9am",
-  "daily limit exceeded",
-  "usage_limit_reached",
-  // #607 round 2, B1: none of these matched before the phrase was added.
-  "You've hit your limit",
-  "You\u2019ve hit your limit",
-  "YOU'VE HIT YOUR LIMIT",
-  "You have reached your limit",
-] as const;
+// The quota wording, ZWSP, NBSP and `spaced` live in a module with no runner import (#890 B2).
+export { NBSP, spaced, USAGE_LIMIT_PHRASES, ZWSP } from "./quota-wording.ts";
 
 /**
  * Whitespace the quota wording may carry in place of an ASCII space (#606 S2): NBSP, figure
@@ -243,15 +225,6 @@ export const NON_CLAIM_LINES = [
 
 /** Thin space (U+2009). */
 export const THIN_SPACE = ch(0x2009);
-
-/** ZWSP (U+200B). */
-export const ZWSP = ch(0x200b);
-
-/** NBSP (U+00A0). */
-export const NBSP = String.fromCharCode(0x00a0);
-
-/** `phrase` with every ASCII space replaced by `space`. */
-export const spaced = (phrase: string, space: string) => phrase.replaceAll(" ", space);
 
 export const tmp = (prefix = "myco-pilot-") => mkdtempSync(join(tmpdir(), prefix));
 

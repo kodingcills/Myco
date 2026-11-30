@@ -10,7 +10,15 @@
 import { type ChildProcess, type SpawnOptions, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -19,6 +27,7 @@ import type { CuaOutcome } from "../../src/baseline/c1.ts";
 import type { HcuGui } from "../../src/baseline/hcu-shell/trial.ts";
 import { scriptedDocument } from "../../src/benchmark/r1-dryrun.ts";
 import { AbRefusal, abPlanSha256, loadPrereg, type runAbStage } from "../../src/pilot/ab.ts";
+import type { AuthPreflightCode } from "../../src/pilot/auth-preflight.ts";
 import { apiKeyPathRefusal, claudeDriver, type SpawnFn } from "../../src/pilot/claude-transport.ts";
 import { CHILD_ENV_ALLOWLIST, configSha256, type PilotConfig } from "../../src/pilot/config.ts";
 import { COST_BASIS } from "../../src/pilot/cost.ts";
@@ -304,6 +313,23 @@ function fakeClaude(
   return { spawn, calls };
 }
 
+/**
+ * #604 F1: every live launch first runs `claude auth status` once its local preconditions hold.
+ * `deps()` answers it here as logged in (exit 0), so the trial fakes' spawn counts are unchanged.
+ * The refusal on a failed check is tested in the "#604 F1" block at the end of this file.
+ */
+function loggedIn(spawn: SpawnFn): SpawnFn {
+  return (command, args, options) => {
+    if (args[0] === "auth" && args[1] === "status") {
+      const child = new EventEmitter() as ChildProcess & EventEmitter;
+      Object.assign(child, { kill: () => true });
+      setImmediate(() => child.emit("close", 0, null));
+      return child;
+    }
+    return spawn(command, args, options);
+  };
+}
+
 const twoTrials = (c: PilotConfig = config()): PilotConfig => ({
   ...c,
   trials: ["fc-v1-001", "fc-v1-002"],
@@ -323,7 +349,6 @@ function deps(
       vm.built++;
       return vm.backend;
     },
-    spawn: claude.spawn,
     claudeCommand: "claude",
     log: (l) => lines.push(l),
     sleep: clock.sleep,
@@ -331,6 +356,7 @@ function deps(
     heartbeatMs: 3_600_000,
     lines,
     ...over,
+    spawn: loggedIn(over.spawn ?? claude.spawn),
   };
 }
 
@@ -1505,7 +1531,13 @@ describe("round 3, R2-D3a/b: quota wording stops with exit 7 on plain stdout and
  */
 const LOAD_TIMEOUT_MS = 60_000;
 
-describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and Unicode whitespace, stop with exit 7", () => {
+// Every case here runs dozens of full launches. Since #604 N4 each launch's ledger lines are
+// fsynced, which made the S1 matrices overrun the 5 s default on the macOS runner too, so the
+// block also carries LOAD_TIMEOUT_MS (the S2 cases set it per test as well). No case and no
+// expectation changed.
+describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and Unicode whitespace, stop with exit 7", {
+  timeout: LOAD_TIMEOUT_MS,
+}, () => {
   const launchWith = async (output: { stdout: string; stderr?: string; code?: number }) => {
     const out = tmp();
     const cfg = twoTrials(config({ maxAttemptsPerTrial: 1 }));
@@ -3722,5 +3754,276 @@ describe("#756 x #770: the plumbing trial base is the plan's trialSnapshot, not 
     expect(refused.refusals.join("\n")).toMatch(
       new RegExp(`ran on trial base ${FIXTURE_TRIAL_BASE}, not this launch's trial-base-v7`),
     );
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// #604 F1 on the R1 and A/B live launch paths (#890 round 1, D1). Before #890 only `stage0` ran
+// `claude auth status`; these three paths ran trials without it:
+//  - `m2-r1-pilot.ts launch`                     -> `launchR1Live`
+//  - `m2-r1-pilot.ts plumbing`                   -> `launchR1Plumbing`
+//  - `m2-corrections-ab-run.ts launch --stage N` -> `launchAbLive` (no `authPreflighted` seam)
+// (`m2-hcu-shell-run.ts launch` -> `gatedHcuLaunch` is covered in
+// `test/baseline/hcu-shell-live/cli.test.ts`.) These cases were a file of their own before #890
+// round 3 (B2: the draft CI plan's related-test cap for the pilot runner).
+//
+// Each path is given every local precondition, then a `claude auth status` that fails (not
+// logged in, timeout, spawn failure). The result must be a harness REFUSAL (exit 3, the code
+// alone): no VM backend built (so no reset), no trial `claude` spawned, no run directory, no
+// heartbeat and no ledger row. The check spawns exactly `claude auth status`, stdio ignored, with
+// the agent's allowlisted environment only; it never reads a credential value. `spawn` is a fake.
+// ---------------------------------------------------------------------------------------------
+
+type AuthFailure = "not-logged-in" | "timeout" | "spawn-failed";
+const AUTH_FAILURES: readonly (readonly [AuthFailure, AuthPreflightCode])[] = [
+  ["not-logged-in", "AUTH_PREFLIGHT_NOT_LOGGED_IN"],
+  ["timeout", "AUTH_PREFLIGHT_TIMEOUT"],
+  ["spawn-failed", "AUTH_PREFLIGHT_SPAWN_FAILED"],
+];
+
+/** A marker in the parent environment that is NOT on the agent's allowlist. */
+const AUTH_MARKER = "MYCO_TEST_NOT_ALLOWLISTED";
+
+interface AuthCall {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly env: Record<string, string | undefined>;
+  readonly stdio: unknown;
+}
+
+/** A fake `spawn`: `claude auth status` fails as asked; ANY other spawn is a trial and throws. */
+function failingAuth(failure: AuthFailure) {
+  const calls: AuthCall[] = [];
+  const spawn: SpawnFn = (command, args, options) => {
+    calls.push({
+      command,
+      args: [...args],
+      env: { ...(options.env as Record<string, string | undefined>) },
+      stdio: options.stdio,
+    });
+    if (args[0] !== "auth" || args[1] !== "status")
+      throw new Error(`a trial spawn must not happen: ${command} ${args.join(" ")}`);
+    if (failure === "spawn-failed") throw new Error("ENOENT");
+    const child = new EventEmitter() as ChildProcess & EventEmitter;
+    Object.assign(child, { kill: () => true });
+    // Not logged in: exit 1. Timeout: never closes (the preflight kills it).
+    if (failure === "not-logged-in") setImmediate(() => child.emit("close", 1, null));
+    return child;
+  };
+  return { spawn, calls };
+}
+
+/** Live deps whose spawn is `spawn` as given (no `loggedIn` wrapper) and whose VM must not build. */
+function authDeps(spawn: SpawnFn): LiveDeps & { built: () => number; lines: string[] } {
+  const clock = virtualClock(Date.parse("2026-11-29T00:00:00Z"));
+  let built = 0;
+  const lines: string[] = [];
+  return {
+    env: { PATH: process.env.PATH ?? "", HOME: "/h", [AUTH_MARKER]: "x" },
+    vmLockOwned: () => true,
+    vmBackend: () => {
+      built++;
+      throw new Error("the VM backend must not be built (no reset)");
+    },
+    spawn,
+    claudeCommand: "claude",
+    log: (l) => lines.push(l),
+    sleep: clock.sleep,
+    now: clock.now,
+    heartbeatMs: 3_600_000,
+    authTimeoutMs: 20,
+    built: () => built,
+    lines,
+  };
+}
+
+/** The check ran once, as exactly `claude auth status`, output ignored, allowlisted env only. */
+function expectOnlyTheAuthCheck(calls: readonly AuthCall[]) {
+  expect(calls).toHaveLength(1);
+  const [c] = calls as [AuthCall];
+  expect(c.command).toBe("claude");
+  expect(c.args).toEqual(["auth", "status"]);
+  expect(c.stdio).toEqual(["ignore", "ignore", "ignore"]);
+  expect(Object.keys(c.env)).not.toContain(AUTH_MARKER);
+}
+
+describe("#604 F1: a failed `claude auth status` refuses every R1 and A/B live launch, before anything runs", () => {
+  afterAll(() => {
+    expect(existsSync(TRAP_MARK), "the trap `claude` was invoked").toBe(false);
+  });
+
+  for (const [failure, code] of AUTH_FAILURES) {
+    it(`m2-r1-pilot.ts launch (launchR1Live), ${failure}: exit 3, ${code}, no VM, no trial, no ledger`, async () => {
+      const cfg = config();
+      const parent = tmp();
+      const out = join(parent, "run");
+      const f = failingAuth(failure);
+      const d = authDeps(f.spawn);
+      const r = await launchR1Live(
+        {
+          config: cfg,
+          published: PUBLISHED,
+          outDir: out,
+          repoRoot: ROOT,
+          oracleSources: SOURCES,
+          launchRealTrials: true,
+          planSha256: configSha256(cfg),
+          plumbingDir: plumbingDir(configSha256(cfg), { trialBase: cfg.trialSnapshot }),
+        },
+        d,
+      );
+      expect(r).toEqual({ exitCode: EXIT.refused, refusals: [code], result: null });
+      expectOnlyTheAuthCheck(f.calls);
+      expect(d.built()).toBe(0);
+      expect(existsSync(out), "no run directory, heartbeat or ledger").toBe(false);
+      expect(readdirSync(parent)).toEqual([]);
+    });
+
+    it(`m2-r1-pilot.ts plumbing (launchR1Plumbing), ${failure}: exit 3, ${code}, no VM, no trial, no ledger`, async () => {
+      const cfg = config();
+      const parent = tmp();
+      const out = join(parent, "pdir");
+      const f = failingAuth(failure);
+      const d = authDeps(f.spawn);
+      const r = await launchR1Plumbing(
+        {
+          config: cfg,
+          published: PUBLISHED,
+          outDir: out,
+          repoRoot: ROOT,
+          oracleSources: SOURCES,
+          launchRealTrials: true,
+          planSha256: configSha256(cfg),
+        },
+        d,
+      );
+      expect(r).toEqual({
+        exitCode: EXIT.refused,
+        refusals: [code],
+        result: null,
+        plumbing: null,
+      });
+      expectOnlyTheAuthCheck(f.calls);
+      expect(d.built()).toBe(0);
+      expect(existsSync(out)).toBe(false);
+      expect(readdirSync(parent)).toEqual([]);
+    });
+
+    it(`m2-corrections-ab-run.ts launch --stage 0 (launchAbLive), ${failure}: exit 3, ${code}, no VM, no stage run, no ledger`, async () => {
+      const loaded = loadPrereg(ROOT);
+      const sha = abPlanSha256(loaded, 0, PUBLISHED);
+      const outRoot = tmp();
+      const f = failingAuth(failure);
+      const d = authDeps(f.spawn);
+      let ran = false;
+      const r = await launchAbLive(
+        {
+          loaded,
+          stage: 0,
+          published: PUBLISHED,
+          outRoot,
+          repoRoot: ROOT,
+          oracleSources: SOURCES,
+          launchRealTrials: true,
+          planSha256: sha,
+          plumbingDir: plumbingDir(sha),
+        },
+        d,
+        {
+          // Only the committed-file preconditions (the lead's GO, the format) are stood in for,
+          // as in the A/B cases above; `launch` passes no `authPreflighted`, so the check runs.
+          refusals: () => [],
+          runStage: async () => {
+            ran = true;
+            throw new Error("the stage must not run");
+          },
+        },
+      );
+      expect(r).toEqual({ exitCode: EXIT.refused, refusals: [code], result: null });
+      expectOnlyTheAuthCheck(f.calls);
+      expect(ran).toBe(false);
+      expect(d.built()).toBe(0);
+      expect(readdirSync(outRoot), "no stage directory, heartbeat or ledger").toEqual([]);
+    });
+  }
+
+  it("#890 round 2: a hung check is cut at the configured timeout, not the 30 s default", async () => {
+    // Real time: with the configured 20 ms the refusal comes at once; a launch that used the
+    // default instead loses the race and fails here, in 2 s, not at a test timeout.
+    const cfg = config();
+    const f = failingAuth("timeout");
+    const launch = launchR1Live(
+      {
+        config: cfg,
+        published: PUBLISHED,
+        outDir: join(tmp(), "run"),
+        repoRoot: ROOT,
+        oracleSources: SOURCES,
+        launchRealTrials: true,
+        planSha256: configSha256(cfg),
+        plumbingDir: plumbingDir(configSha256(cfg), { trialBase: cfg.trialSnapshot }),
+      },
+      authDeps(f.spawn),
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const hung = new Promise<"hung">((resolve) => {
+      timer = setTimeout(() => resolve("hung"), 2_000);
+    });
+    const r = await Promise.race([launch, hung]);
+    clearTimeout(timer);
+    expect(r).toEqual({
+      exitCode: EXIT.refused,
+      refusals: ["AUTH_PREFLIGHT_TIMEOUT"],
+      result: null,
+    });
+  });
+
+  it("a local refusal still comes first and spawns no `claude` at all (R1, plumbing, A/B)", async () => {
+    const cfg = config();
+    const f = failingAuth("not-logged-in");
+    const r1 = await launchR1Live(
+      {
+        config: cfg,
+        published: PUBLISHED,
+        outDir: join(tmp(), "run"),
+        repoRoot: ROOT,
+        oracleSources: SOURCES,
+        launchRealTrials: false,
+        planSha256: configSha256(cfg),
+        plumbingDir: undefined,
+      },
+      authDeps(f.spawn),
+    );
+    const plumb = await launchR1Plumbing(
+      {
+        config: cfg,
+        published: PUBLISHED,
+        outDir: join(tmp(), "pdir"),
+        repoRoot: ROOT,
+        oracleSources: SOURCES,
+        launchRealTrials: false,
+        planSha256: undefined,
+      },
+      authDeps(f.spawn),
+    );
+    const ab = await launchAbLive(
+      {
+        loaded: loadPrereg(ROOT),
+        stage: 0,
+        published: PUBLISHED,
+        outRoot: tmp(),
+        repoRoot: ROOT,
+        oracleSources: SOURCES,
+        launchRealTrials: false,
+        planSha256: undefined,
+        plumbingDir: undefined,
+      },
+      authDeps(f.spawn),
+    );
+    for (const r of [r1, plumb, ab]) {
+      expect(r.refusals.length).toBeGreaterThan(0);
+      expect(r.refusals.join("\n")).not.toMatch(/AUTH_PREFLIGHT/);
+    }
+    expect(f.calls).toEqual([]);
   });
 });

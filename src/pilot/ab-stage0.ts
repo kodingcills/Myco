@@ -50,7 +50,6 @@
  * (transport-error, auth, billing, api-key), 6 two identical harness failures in a row,
  * 7 the usage limit.
  */
-import type { ChildProcess } from "node:child_process";
 import {
   existsSync,
   readdirSync,
@@ -71,8 +70,14 @@ import {
   runAbStage,
   stageRoot,
 } from "./ab.ts";
-import { childEnv, HarnessFault, type SpawnFn } from "./claude-cli.ts";
 import {
+  AUTH_PREFLIGHT_TIMEOUT_MS,
+  type AuthPreflightCode,
+  claudeAuthPreflight,
+} from "./auth-preflight.ts";
+import { HarnessFault } from "./claude-cli.ts";
+import {
+  agentAuthRefusals,
   EXIT,
   LIVE_STATUS_FILE,
   type LiveDeps,
@@ -86,13 +91,8 @@ import { PAUSE_FILE, type PilotDriver } from "./runner.ts";
 export const STAGE0: AbStage = 0;
 /** The run header `runAbStage` writes first into a stage directory. */
 export const AB_RUN_HEADER = "ab-run.json";
-export const AUTH_PREFLIGHT_TIMEOUT_MS = 30_000;
-
-/** #604 F1's refusal codes (the only text the auth preflight ever produces). */
-export type AuthPreflightCode =
-  | "AUTH_PREFLIGHT_NOT_LOGGED_IN"
-  | "AUTH_PREFLIGHT_TIMEOUT"
-  | "AUTH_PREFLIGHT_SPAWN_FAILED";
+// #604 F1's check lives in `./auth-preflight.ts` (every live launch path runs it); re-exported here.
+export { AUTH_PREFLIGHT_TIMEOUT_MS, type AuthPreflightCode, claudeAuthPreflight };
 
 export interface Stage0Options {
   readonly loaded: LoadedPrereg;
@@ -122,7 +122,6 @@ export interface Stage0Deps extends LiveDeps {
   readonly ciRequiredGreen: (
     sha: string,
   ) => Promise<{ readonly green: boolean; readonly codes: readonly string[] }>;
-  readonly authTimeoutMs?: number;
 }
 
 /** Test seams (the CLI passes none): the committed-file preconditions and the stage runner. */
@@ -198,52 +197,6 @@ export function stage0HoldRefusals(outRoot: string): string[] {
       `STAGE0_UNACKNOWLEDGED_INCIDENT: ${pending.map((i) => i.path).join(", ")} (review each, then ack-incident)`,
     );
   return out;
-}
-
-/**
- * #604 F1: `claude auth status` under the agent's allowlisted environment, with a timeout. Exit
- * 0 within the timeout passes (null); anything else is a code. stdio is ignored, so the CLI's
- * output is never read, kept or printed.
- */
-export function claudeAuthPreflight(o: {
-  readonly spawn: SpawnFn;
-  readonly command: string;
-  readonly env: Readonly<Record<string, string | undefined>>;
-  readonly envAllowlist: readonly string[];
-  readonly timeoutMs: number;
-}): Promise<AuthPreflightCode | null> {
-  return new Promise((done) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (code: AuthPreflightCode | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      done(code);
-    };
-    let child: ChildProcess;
-    try {
-      child = o.spawn(o.command, ["auth", "status"], {
-        env: childEnv(o.env, o.envAllowlist),
-        stdio: ["ignore", "ignore", "ignore"],
-      });
-    } catch {
-      finish("AUTH_PREFLIGHT_SPAWN_FAILED");
-      return;
-    }
-    timer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Already gone: the code below is the answer either way.
-      }
-      finish("AUTH_PREFLIGHT_TIMEOUT");
-    }, o.timeoutMs);
-    child.once("error", () => finish("AUTH_PREFLIGHT_SPAWN_FAILED"));
-    child.once("close", (code: number | null, signal: NodeJS.Signals | null) =>
-      finish(code === 0 && signal === null ? null : "AUTH_PREFLIGHT_NOT_LOGGED_IN"),
-    );
-  });
 }
 
 /** Rule 4: the tracked tree is HEAD, and HEAD's required checks are green (codes only). */
@@ -412,14 +365,8 @@ export async function runStage0(
   // spawns no `claude` at all.
   const outside = await launchCommitRefusals(deps);
   if (outside.length > 0) return refused(outside);
-  const auth = await claudeAuthPreflight({
-    spawn: deps.spawn,
-    command: deps.claudeCommand,
-    env: deps.env,
-    envAllowlist: on.childEnvAllowlist,
-    timeoutMs: deps.authTimeoutMs ?? AUTH_PREFLIGHT_TIMEOUT_MS,
-  });
-  if (auth !== null) return refused([auth]);
+  const auth = await agentAuthRefusals(deps, on);
+  if (auth.length > 0) return refused(auth);
 
   const stop: { key: string | null; pauseError: string | null; heldBy: string | null } = {
     key: null,
@@ -445,6 +392,8 @@ export async function runStage0(
     deps,
     {
       ...(seams.refusals === undefined ? {} : { refusals: seams.refusals }),
+      // Step 5 above ran the same #604 F1 check just now; one `claude auth status` per launch.
+      authPreflighted: true,
       runStage: (o) =>
         inner({
           ...o,

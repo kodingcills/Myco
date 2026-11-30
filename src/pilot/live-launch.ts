@@ -10,7 +10,10 @@
  *  - the explicit `--launch-real-trials` flag and the sha256 the runner's `plan` printed;
  *  - the VM session lock is held by an ancestor (`scripts/vm-session.sh -- node --import tsx
  *    ...`), so the per-trial reset accepts it and nothing else drives the VM meanwhile;
- *  - concurrency 1 (one trial VM).
+ *  - concurrency 1 (one trial VM);
+ *  - #604 F1, only once all of the above hold: `claude auth status` passes under the agent's
+ *    allowlisted environment (`agentAuthRefusals`; output never read, codes only), before the
+ *    run directory, the heartbeat, the VM backend or any trial.
  * The A/B adds every `liveAbRefusals` precondition (pre-registration committed, the lead's GO
  * file, the gate can read the tasks' format, #518's vocabulary, #546's cold-boot guard), and
  * `runAbStage` / `runPilot` re-check them inside the runner, so this module cannot skip them.
@@ -37,6 +40,7 @@ import {
   runAbStage,
   stageRoot,
 } from "./ab.ts";
+import { AUTH_PREFLIGHT_TIMEOUT_MS, claudeAuthPreflight } from "./auth-preflight.ts";
 import { apiKeyPathRefusal, type SpawnFn } from "./claude-transport.ts";
 import { configSha256, type PilotConfig } from "./config.ts";
 import { COST_BASIS } from "./cost.ts";
@@ -92,6 +96,8 @@ export interface LiveDeps {
   readonly sleep?: (ms: number) => Promise<void>;
   readonly now?: () => number;
   readonly heartbeatMs?: number;
+  /** #604 F1: the `claude auth status` timeout (default `AUTH_PREFLIGHT_TIMEOUT_MS`). */
+  readonly authTimeoutMs?: number;
 }
 
 export interface LiveLaunchResult {
@@ -117,6 +123,26 @@ export function vmLaunchRefusals(
   if (config.pacing.concurrency !== 1)
     out.push(`a live VM run needs concurrency 1 (one trial VM), not ${config.pacing.concurrency}`);
   return out;
+}
+
+/**
+ * #604 F1 on every live launch: the agent's login (`claude auth status`, under the agent's
+ * allowlisted environment, output never read). Called only once every local precondition holds,
+ * so a refusal for a local reason spawns no `claude`, and before the run directory, the
+ * heartbeat, the VM backend or any trial. [] when logged in; otherwise the code alone.
+ */
+export async function agentAuthRefusals(
+  deps: Pick<LiveDeps, "env" | "spawn" | "claudeCommand" | "authTimeoutMs">,
+  config: Pick<PilotConfig, "childEnvAllowlist">,
+): Promise<string[]> {
+  const code = await claudeAuthPreflight({
+    spawn: deps.spawn,
+    command: deps.claudeCommand,
+    env: deps.env,
+    envAllowlist: config.childEnvAllowlist,
+    timeoutMs: deps.authTimeoutMs ?? AUTH_PREFLIGHT_TIMEOUT_MS,
+  });
+  return code === null ? [] : [code];
 }
 
 /** The heartbeat file: rewritten atomically, so a watcher never reads half a file. */
@@ -248,6 +274,8 @@ export async function launchR1Live(
     }),
   );
   if (refusals.length > 0) return { exitCode: EXIT.refused, refusals, result: null };
+  const auth = await agentAuthRefusals(deps, opts.config);
+  if (auth.length > 0) return { exitCode: EXIT.refused, refusals: auth, result: null };
 
   const now = deps.now ?? Date.now;
   // The heartbeat is the first write into the run directory, so a fresh `--out` must exist
@@ -320,6 +348,9 @@ export async function launchR1Plumbing(
   if ("refusal" in base) refusals.push(base.refusal);
   if (refusals.length > 0 || "refusal" in base)
     return { exitCode: EXIT.refused, refusals, result: null, plumbing: null };
+  const auth = await agentAuthRefusals(deps, opts.config);
+  if (auth.length > 0)
+    return { exitCode: EXIT.refused, refusals: auth, result: null, plumbing: null };
 
   const now = deps.now ?? Date.now;
   mkdirSync(opts.outDir, { recursive: true });
@@ -378,6 +409,11 @@ export interface AbLaunchOptions {
 export interface AbLaunchSeams {
   readonly refusals?: typeof liveAbRefusals;
   readonly runStage?: typeof runAbStage;
+  /**
+   * #604 F1: set only by `stage0`, which has just run the same `agentAuthRefusals` check itself
+   * (after its commit gate). Every other caller leaves it unset, so `launch --stage N` runs it.
+   */
+  readonly authPreflighted?: true;
 }
 
 /** The corrections A/B's live launch (one stage). */
@@ -405,6 +441,10 @@ export async function launchAbLive(
     }),
   );
   if (refusals.length > 0) return { exitCode: EXIT.refused, refusals, result: null };
+  if (seams.authPreflighted !== true) {
+    const auth = await agentAuthRefusals(deps, on);
+    if (auth.length > 0) return { exitCode: EXIT.refused, refusals: auth, result: null };
+  }
 
   const now = deps.now ?? Date.now;
   const root = stageRoot(opts.outRoot, opts.stage);
