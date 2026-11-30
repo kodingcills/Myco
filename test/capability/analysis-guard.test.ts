@@ -690,15 +690,19 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
  * The guard's read surface, taken from its source with the TypeScript parser. G5 is a tripwire
  * for the forms it lists, not a proof that the guard has no switch; that proof is the reviewed
  * source at the SHA-256 each adopting pre-registration pins. Listed here exactly: the text of
- * every member read, every use of a module-level name that is not a call or a string or number
+ * every member read (written as a property or element access, or as a destructuring
+ * declaration), every use of a module-level name that is not a call or a string or number
  * constant, and every use of a global (so a new text such as `rowCounts.countAll`,
  * `PENDING_LIST_FIELDS.includes(…)` or `input.prereg.countSimulated` is a new line). Since PR
- * #1009 round 1 (D3): every parameter and local declaration, and every member read, by the
- * function it sits in, and each export's arity. Since round 2 (B1): every member read counted
- * per function, and every call to `own`, `member`, `isRecord`, `Object.hasOwn` and
- * `Array.isArray` with its exact argument texts, counted per function. Not pinned: what a listed
- * read or call returns at run time (for example after an outside change to `Object.prototype`),
- * and any edit outside these forms (a changed constant, condition or control flow).
+ * #1009 round 1 (D3): every member read by the function it sits in, and each export's arity.
+ * Since round 2 (B1): every member read counted per function. Since PR #1032 (V1, V2, V8):
+ * every parameter and local declaration by the function it sits in, counted (a second local of
+ * a listed name is a new line); every call to a module-level function (among them `own`,
+ * `member` and `isRecord`), `Object.hasOwn` and `Array.isArray` with its exact argument texts,
+ * counted per function; and a destructuring assignment and `for … in` are forbidden forms, so
+ * no member is read without a listed text. Not pinned: what a listed read or call returns at
+ * run time (for example after an outside change to `Object.prototype`), and any edit outside
+ * these forms (a changed constant, condition or control flow).
  */
 describe("G5: the guard's read surface, from its source (#1004)", () => {
   const text = readFileSync(CAPABILITY_ANALYSIS_GUARD_PATH, "utf8");
@@ -793,9 +797,27 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
   };
   walkDecls(sf);
 
+  /**
+   * A destructuring assignment (PR #1032, V2): an object or array literal as the target of `=`,
+   * or of a `for … of` loop. It reads members of its right side without a member-access node.
+   */
+  const destructuringAssignment = (n: ts.Node): boolean =>
+    (ts.isBinaryExpression(n) &&
+      n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      (ts.isObjectLiteralExpression(unwrap(n.left)) ||
+        ts.isArrayLiteralExpression(unwrap(n.left)))) ||
+    (ts.isForOfStatement(n) &&
+      !ts.isVariableDeclarationList(n.initializer) &&
+      (ts.isObjectLiteralExpression(unwrap(n.initializer)) ||
+        ts.isArrayLiteralExpression(unwrap(n.initializer))));
+
   const visit = (n: ts.Node): void => {
     if (inType(n)) return;
     if (
+      // PR #1032 (V2, V8): a destructuring assignment and `for … in` read members of an object
+      // without a member-access node, so neither may appear.
+      destructuringAssignment(n) ||
+      ts.isForInStatement(n) ||
       n.kind === ts.SyntaxKind.ThisKeyword ||
       n.kind === ts.SyntaxKind.SuperKeyword ||
       (ts.isObjectBindingPattern(n) && !ownCallResult(n)) ||
@@ -843,7 +865,7 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
     expect([...locals].filter((n) => moduleNames.has(n))).toEqual([]);
   });
 
-  it("no form that reads hidden state: this, in, destructuring, delete, new, spread of an object, accessors, classes", () => {
+  it("no form that reads hidden state: this, the in operator, for … in, a destructuring declaration (except of a call to one of the guard's own functions), a destructuring assignment, delete, new, spread of an object, accessors, classes", () => {
     expect(forbidden).toEqual([]);
   });
 
@@ -912,8 +934,10 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
   };
   walkScoped(sf);
 
-  it("every function's parameters and every local declaration are exactly these (no new parameter, no new local)", () => {
-    expect(uniq(declarations)).toEqual(EXPECTED_DECLARATIONS);
+  // PR #1032 (V8): counted, not de-duplicated, so a second local of a listed name in the same
+  // function (`for (const p in file)` beside `const p` in `fileProvenance`) is a new line too.
+  it("every function's parameters and every local declaration are exactly these, counted (no new parameter, no new local, not even one with a listed name)", () => {
+    expect([...declarations].sort()).toEqual(EXPECTED_DECLARATIONS);
   });
 
   it("every member read sits in exactly this function (a listed text read elsewhere is new)", () => {
@@ -925,8 +949,10 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
   // same function passed (`own(rows as never, "countSimulated")`, `own(Array.isArray …)`,
   // `Object.hasOwn(Object.hasOwn, …)`). These two count every member read per function, and
   // pin every call to a reading helper with its exact argument texts, counted per function.
+  // PR #1032 (V1): a call to any of the guard's module-level functions is pinned the same way,
+  // so a new call (`fileProvenance(pack?.file) ?? fileProvenance(input)`) is a new line.
   const counted = (xs: string[]) => [...xs].sort();
-  const READERS = new Set(["own", "member", "isRecord", "Object.hasOwn", "Array.isArray"]);
+  const READERS = new Set([...functions, "Object.hasOwn", "Array.isArray"]);
   const readerCalls: string[] = [];
   const walkCalls = (n: ts.Node): void => {
     if (inType(n)) return;
@@ -940,7 +966,10 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
     expect(counted(scopedMembers)).toEqual(EXPECTED_COUNTED_MEMBER_READS);
   });
 
-  it("every call to a reading helper, with its arguments, is exactly one of these, counted", () => {
+  it("every call to a module-level function, Object.hasOwn or Array.isArray, with its arguments, is exactly one of these, counted", () => {
+    // Not vacuous: the five reading helpers and the guard's other functions are all in the set.
+    for (const f of ["own", "member", "isRecord", "fileProvenance", "rowCounts", "pendingRulings"])
+      expect(READERS.has(f), f).toBe(true);
     expect(counted(readerCalls)).toEqual(EXPECTED_READER_CALLS);
   });
 
@@ -961,7 +990,10 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
   });
 });
 
-/** G5 (PR #1009 round 1 D3): every parameter and local declaration, by the function it is in. */
+/**
+ * G5 (PR #1009 round 1 D3): every parameter and local declaration, by the function it is in.
+ * Counted since PR #1032 (V8): a name declared twice in one function is listed twice.
+ */
 const EXPECTED_DECLARATIONS: string[] = [
   "describePending: param item:unknown",
   "fileProvenance: const p",
@@ -983,7 +1015,11 @@ const EXPECTED_DECLARATIONS: string[] = [
   "guardCapabilityAnalysis: param input:CapabilityGuardInput",
   "guardCapabilityAnalysis>λ: const p",
   "guardCapabilityAnalysis>λ: param i",
+  "guardCapabilityAnalysis>λ: param i",
+  "guardCapabilityAnalysis>λ: param i",
   "guardCapabilityAnalysis>λ: param p",
+  "guardCapabilityAnalysis>λ: param p",
+  "guardCapabilityAnalysis>λ: param pack",
   "guardCapabilityAnalysis>λ: param pack",
   "guardCapabilityAnalysis>λ: param r",
   "guardedVerdict: param computedShown:boolean",
@@ -1129,15 +1165,22 @@ const EXPECTED_COUNTED_MEMBER_READS: string[] = [
   "rowCounts: Object.hasOwn",
   "rowCounts: row.simulated",
 ].sort();
-/** G5 (PR #1009 round 2 B1): every call to a reading helper with its arguments, counted. */
+/**
+ * G5 (PR #1009 round 2 B1): every call to a reading helper with its arguments, counted. Since
+ * PR #1032 (V1): every call to any module-level function too.
+ */
 const EXPECTED_READER_CALLS: string[] = [
   "describePending: isRecord(item)",
   "describePending: isRecord(item)",
+  "fileProvenance: isCountedProvenance(p)",
   "fileProvenance: isRecord(file)",
   'fileProvenance: own(file,"provenance")',
   'fileProvenance: own(file,"simulated")',
   "guardCapabilityAnalysis: Array.isArray(input.packs)",
   "guardCapabilityAnalysis: Array.isArray(input.rows)",
+  "guardCapabilityAnalysis: pendingRulings(input.prereg)",
+  "guardCapabilityAnalysis>λ: fileProvenance(pack?.file)",
+  "guardCapabilityAnalysis>λ: rowCounts(r,provenance)",
   "isRecord: Array.isArray(v)",
   "member: Object.hasOwn(cur,step)",
   "member: isRecord(cur)",
@@ -1146,6 +1189,7 @@ const EXPECTED_READER_CALLS: string[] = [
   "pendingRulings: isRecord(prereg)",
   "pendingRulings: member(prereg,field)",
   'rowCounts: Object.hasOwn(row,"simulated")',
+  "rowCounts: isCountedProvenance(provenance)",
   "rowCounts: isRecord(row)",
   'rowCounts: own(row,"provenance")',
 ].sort();
