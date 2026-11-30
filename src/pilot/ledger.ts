@@ -129,6 +129,13 @@ export interface HeaderLine {
    */
   readonly gateBinding?: string;
   /**
+   * #737, with `gateBinding`: per task id of the plan, the digest of its `gate-tasks.json` and
+   * whether the gate registers it (`gateTasksBinding`, `src/pilot/gate-result.ts`).
+   */
+  readonly gateTasks?: Readonly<
+    Record<string, { readonly sha256: string; readonly registrable: boolean }>
+  >;
+  /**
    * Present only on a plumbing-check run (#756, `src/pilot/plumbing.ts`): the plan hash and
    * trial base the one trial checks. Such a run is never evidence.
    */

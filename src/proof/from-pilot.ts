@@ -38,9 +38,12 @@
  * So it is carried only from a `gate-result.json` the arm row binds (`gateResultSha256`): the
  * file must hash to that digest, parse as the closed codes-only shape (`parseGateResultRecord`),
  * name this trial's task and run, agree with the arm row's gate verdict, and any persisted-state
- * ref in it must be the arm row's `persistedSha256`; a `verified` must cite that document. In a
- * run whose progress header carries `GATE_BINDING`, a row without `gateTasksSha256`, or a row
- * whose gate was called without `gateResultSha256`, was rewritten and is refused. The progress
+ * ref in it must be the arm row's `persistedSha256`; a `verified` must cite that document; an
+ * oracle it names must be the bound `gate-tasks.json` entry's (family, version, spec digest). In a
+ * run whose progress header carries `GATE_BINDING`, the header's `gateTasks` (written from the
+ * plan before any trial) says per task which digest `gateTasksSha256` must be and whether the
+ * trial must bind a gate decision; a row that disagrees was rewritten and is refused, whatever
+ * its own `gate` says (`checkGateBinding`). The progress
  * ledger has no external anchor, so a consistent rewrite of it and the trial files together is
  * not detected (stated limit, docs/architecture/replayable-proof.md). The record cites the `gate-result` evidence
  * and, when its persisted-state ref is the captured document, `persisted-doc`. A row with no
@@ -54,12 +57,16 @@
  */
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { benchmarkArmRowSchema } from "../../schemas/benchmark-ledger.ts";
+import { validateSchema } from "../../schemas/validate.ts";
+import { buildRegistry, type TaskEntry } from "../gate/gate.ts";
 import { anchorPathFor, type LedgerHead, verifyAnchor } from "../m2/attempt-ledger.ts";
 import {
   GATE_BINDING,
   GATE_RESULT_FILE,
   GATE_TASKS_FILE,
   type GateResultRecord,
+  headerGateTask,
   parseGateResultRecord,
 } from "../pilot/gate-result.ts";
 import {
@@ -251,18 +258,7 @@ export function pilotProofInput(runDir: string, trialKey: string): PilotProofInp
   // The evidence files are read through these directories: neither may be a symlink.
   refuseSymlink(join(runDir, "trials"), "PROOF_PILOT_EVIDENCE", "the trials directory");
   refuseSymlink(trialDir, "PROOF_PILOT_EVIDENCE", "the trial directory");
-  // #737: a run whose header says the runner binds the gate files must carry the digests on
-  // the row (a row stripped of them was rewritten after the run). Runs written before #737
-  // carry no marker; any other value of the marker is refused (fail closed).
-  const binding = (state.header as { gateBinding?: unknown }).gateBinding;
-  if (binding !== undefined) {
-    if (binding !== GATE_BINDING)
-      fail("PROOF_PILOT_PROGRESS", "the progress header names an unknown gate binding");
-    if (row.gateTasksSha256 === undefined)
-      fail("PROOF_PILOT_EVIDENCE", "the run binds the gate registry but the arm row bound none");
-    if (row.gate?.called === true && row.gateResultSha256 === undefined)
-      fail("PROOF_PILOT_EVIDENCE", "the run binds the gate result but the arm row bound none");
-  }
+  checkGateBinding(state.header, record.start.taskId, end, row);
   const steps: ProofStep[] = [];
   const gateTasks = regularFile(join(trialDir, PILOT_GATE_TASKS_FILE), PILOT_GATE_TASKS_FILE);
   // #737 item 2: a row that binds the registry must find exactly those bytes on disk.
@@ -299,7 +295,7 @@ export function pilotProofInput(runDir: string, trialKey: string): PilotProofInp
     });
   }
   if (steps.length === 0) fail("PROOF_PILOT_EVIDENCE", "the trial directory holds no evidence");
-  const verdictSteps = gateResultSteps(trialDir, row, record, doc !== null);
+  const verdictSteps = gateResultSteps(trialDir, row, record, doc !== null, gateTasks);
   steps.push(...verdictSteps);
 
   const simulated =
@@ -321,6 +317,82 @@ export function pilotProofInput(runDir: string, trialKey: string): PilotProofInp
 }
 
 /**
+ * The task `taskId` of a trial's `gate-tasks.json` as the gate's own `buildRegistry` reads it
+ * (family, spec digest), or undefined when the file is absent, does not parse or lacks it.
+ */
+function boundGateTask(
+  bytes: Uint8Array | null,
+  taskId: string,
+): { family: string; version: string; specSha256: string } | undefined {
+  if (bytes === null) return undefined;
+  try {
+    const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as {
+      tasks?: unknown;
+    };
+    if (!Array.isArray(parsed.tasks)) return undefined;
+    const task = buildRegistry(parsed.tasks as TaskEntry[]).get(taskId);
+    return task === undefined
+      ? undefined
+      : { family: task.family.id, version: task.family.version, specSha256: task.specSha256 };
+  } catch {
+    return undefined;
+  }
+}
+
+type PilotEnd = NonNullable<AttemptRecord["end"]>;
+type PilotArmRow = NonNullable<PilotEnd["armRow"]>;
+
+/**
+ * #737, round-2 D1: in a run whose progress header carries `GATE_BINDING`, what the row must
+ * bind is read from the header's `gateTasks`, written by the runner from the plan before any
+ * trial, never from the row being checked (its `gate` is as editable as its digests). Runs
+ * written before #737 carry no marker and read as before; any other marker value, or a marked
+ * header with no well-formed entry for the task, is refused (fail closed). Then:
+ *  - the row must be schema-valid (`benchmarkArmRowSchema`), so a malformed `gate` never reads
+ *    as "not called";
+ *  - its `gateTasksSha256` must be the header's digest for the task;
+ *  - a task the gate registers was always decided by the gate: the end is `decided`, the gate
+ *    was called and the row binds `gateResultSha256`. A harness-faulted trial of such a task
+ *    binds no gate decision, so it never exports (a harness fault is never evidence);
+ *  - a task the gate does not register was never sent to the gate: `called` is false, and a
+ *    decided row says `unregistrable`.
+ */
+function checkGateBinding(
+  header: LedgerState["header"],
+  taskId: string,
+  end: PilotEnd,
+  row: PilotArmRow,
+): void {
+  const binding = (header as { gateBinding?: unknown }).gateBinding;
+  if (binding === undefined) return;
+  if (binding !== GATE_BINDING)
+    fail("PROOF_PILOT_PROGRESS", "the progress header names an unknown gate binding");
+  const bound =
+    headerGateTask(header, taskId) ??
+    fail("PROOF_PILOT_PROGRESS", "the progress header binds no gate registry for the task");
+  if (validateSchema(row, benchmarkArmRowSchema).length > 0)
+    fail("PROOF_PILOT_EVIDENCE", "the arm row is not schema-valid");
+  if (row.gateTasksSha256 === undefined)
+    fail("PROOF_PILOT_EVIDENCE", "the run binds the gate registry but the arm row bound none");
+  if (row.gateTasksSha256 !== bound.sha256)
+    fail("PROOF_PILOT_EVIDENCE", "the arm row's gate registry is not the one the header bound");
+  const gate = row.gate;
+  if (bound.registrable) {
+    if (end.outcome !== "decided" || gate?.called !== true || row.gateResultSha256 === undefined)
+      fail(
+        "PROOF_PILOT_EVIDENCE",
+        "the header registers the task with the gate but the trial binds no gate decision",
+      );
+  } else if (
+    gate === null ||
+    gate.called ||
+    row.gateResultSha256 !== undefined ||
+    (end.outcome === "decided" && gate.unregistrable !== true)
+  )
+    fail("PROOF_PILOT_EVIDENCE", "the header has the task unregistrable but the row disagrees");
+}
+
+/**
  * The `gate-result` evidence record and the verdict record of a trial whose arm row binds a
  * persisted gate result (#737 item 1), or none when it binds none (see the header for every
  * check). `docRecorded` says whether `persisted-doc` is already an evidence record.
@@ -330,6 +402,7 @@ function gateResultSteps(
   row: NonNullable<NonNullable<AttemptRecord["end"]>["armRow"]>,
   record: AttemptRecord,
   docRecorded: boolean,
+  gateTasks: Uint8Array | null,
 ): ProofStep[] {
   const bytes = regularFile(join(trialDir, PILOT_GATE_RESULT_FILE), PILOT_GATE_RESULT_FILE);
   if (row.gateResultSha256 === undefined) {
@@ -357,6 +430,19 @@ function gateResultSteps(
   // A `verified` is decided on the persisted document: its record always cites it.
   if (result.verdict === "verified" && (persisted.length === 0 || !docRecorded))
     fail("PROOF_PILOT_VERDICT", "a verified gate result cites no captured document");
+  // Round-2 N5: the oracle that decided must be the bound registry's, for this task: its family
+  // id and version and the spec digest the gate's own `buildRegistry` records from
+  // `gate-tasks.json`.
+  if (result.oracle !== undefined) {
+    const task = boundGateTask(gateTasks, result.taskId);
+    if (
+      task === undefined ||
+      task.family !== result.oracle.family ||
+      task.version !== result.oracle.version ||
+      task.specSha256 !== result.oracle.specSha256
+    )
+      fail("PROOF_PILOT_VERDICT", "the gate result's oracle is not the bound registry's spec");
+  }
   const evidence: string[] = [PILOT_EVIDENCE.gateResult.evidenceId];
   if (docRecorded && persisted.length > 0) evidence.push(PILOT_EVIDENCE.doc.evidenceId);
   return [

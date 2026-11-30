@@ -15,6 +15,8 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
+import { registerTask } from "../../src/benchmark/gated-rows.ts";
+import type { BenchmarkTask } from "../../src/benchmark/taskset.ts";
 import { GATE_API_VERSION, type GateResult, REASON_CODES } from "../../src/gate/api.ts";
 import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../../src/pilot/dry-run.ts";
 import {
@@ -24,6 +26,8 @@ import {
   GATE_TASKS_FILE,
   gateResultBytes,
   gateResultRecord,
+  gateTasksBinding,
+  gateTasksBytes,
   parseGateResultRecord,
   sha256Hex,
 } from "../../src/pilot/gate-result.ts";
@@ -246,12 +250,34 @@ describe("gateResultRecord keeps codes only, on a result that carries everything
 });
 
 describe("the runner marks its progress header as binding the gate files (round-1 F1)", () => {
-  it("the header carries GATE_BINDING", () => {
+  it("the header carries GATE_BINDING and every plan task's gate binding", () => {
     const header = JSON.parse(
       readFileSync(join(decided.dir, PROGRESS_FILE), "utf8").split("\n")[0] as string,
     ) as Record<string, unknown>;
-    expect(header.gateBinding).toBe(GATE_BINDING);
-    expect(loadLedger(join(decided.dir, PROGRESS_FILE)).header?.gateBinding).toBe(GATE_BINDING);
+    // The literal, so a missing constant cannot pass as undefined === undefined (round-2 N8).
+    expect(GATE_BINDING).toBe("myco.pilot.gate-binding/1");
+    expect(header.gateBinding).toBe("myco.pilot.gate-binding/1");
+    expect(loadLedger(join(decided.dir, PROGRESS_FILE)).header?.gateBinding).toBe(
+      "myco.pilot.gate-binding/1",
+    );
+    // Round-2 D1: per task of the plan, written before any trial, from the plan alone.
+    const plan = config().trials.slice(0, 3);
+    const tasks = plan.map((id) => PUBLISHED.find((t) => t.taskId === id) as BenchmarkTask);
+    expect(header.gateTasks).toEqual(gateTasksBinding(tasks));
+    for (const t of tasks)
+      expect(header.gateTasks).toHaveProperty([t.taskId], {
+        sha256: sha256Hex(gateTasksBytes(t)),
+        registrable: registerTask(t).ok,
+      });
+  });
+
+  it("gateTasksBinding marks a task the gate registry rejects as not registrable", () => {
+    const unreg = PUBLISHED.find((t) => !registerTask(t).ok) as BenchmarkTask;
+    const reg = PUBLISHED.find((t) => registerTask(t).ok) as BenchmarkTask;
+    expect(gateTasksBinding([unreg, reg])).toEqual({
+      [unreg.taskId]: { sha256: sha256Hex(gateTasksBytes(unreg)), registrable: false },
+      [reg.taskId]: { sha256: sha256Hex(gateTasksBytes(reg)), registrable: true },
+    });
   });
 });
 

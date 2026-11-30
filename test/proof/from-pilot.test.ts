@@ -19,6 +19,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
+import { registerTask } from "../../src/benchmark/gated-rows.ts";
 import { anchorPathFor } from "../../src/m2/attempt-ledger.ts";
 import { R1AttemptSink } from "../../src/pilot/ab.ts";
 import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../../src/pilot/dry-run.ts";
@@ -46,7 +47,12 @@ import { sha256Hex } from "../../src/proof/ledger.ts";
 import { config, PUBLISHED, ROOT, SOURCES, tmp } from "../pilot/helpers.ts";
 
 /** A small simulated run: the first `n` trials of the reviewed config. */
-async function simulatedRun(opts: { n: number; sink: boolean; faultAt?: number }) {
+async function simulatedRun(opts: {
+  n: number;
+  sink: boolean;
+  faultAt?: number;
+  pick?: (taskId: string) => boolean;
+}) {
   const parent = tmp("myco-proof-pilot-");
   const dir = join(parent, "run");
   mkdirSync(dir);
@@ -54,7 +60,7 @@ async function simulatedRun(opts: { n: number; sink: boolean; faultAt?: number }
   const clock = virtualClock();
   let calls = 0;
   const result = await runPilot({
-    config: { ...base, trials: base.trials.slice(0, opts.n) },
+    config: { ...base, trials: base.trials.filter(opts.pick ?? (() => true)).slice(0, opts.n) },
     published: PUBLISHED,
     outDir: dir,
     repoRoot: ROOT,
@@ -114,6 +120,10 @@ const messageOf = (f: () => unknown): string => {
 
 type Row = Record<string, unknown>;
 
+/** The refusal of a trial whose task the header registers but that binds no gate decision. */
+const NO_DECISION =
+  "PROOF_PILOT_EVIDENCE: the header registers the task with the gate but the trial binds no gate decision";
+
 /** Rewrite the arm row on `key`'s end line of a run's progress ledger. */
 function editArmRow(dir: string, key: string, edit: (row: Row) => Row): void {
   const path = join(dir, PROGRESS_FILE);
@@ -141,6 +151,29 @@ function editHeader(dir: string, edit: (header: Row) => Row): void {
   writeFileSync(path, `${[JSON.stringify(edit(h)), ...rest].join("\n")}\n`);
 }
 
+/** A copy of a run as a run written before #737 would read: no binding marker in its header. */
+function unmarkedCopy(dir: string): string {
+  const to = copyRun(dir);
+  editHeader(to, ({ gateBinding: _b, gateTasks: _t, ...h }) => h);
+  return to;
+}
+
+/** Rewrite the end line of `key` (outcome and arm row together). */
+function editEnd(dir: string, key: string, edit: (end: Row) => Row): void {
+  const path = join(dir, PROGRESS_FILE);
+  const lines = readFileSync(path, "utf8").trim().split("\n");
+  const edited = lines.map((l) => {
+    const v = JSON.parse(l) as Row;
+    return v.event === "end" && v.trialKey === key ? JSON.stringify(edit(v)) : l;
+  });
+  writeFileSync(path, `${edited.join("\n")}\n`);
+}
+
+const isUnregistrable = (taskId: string): boolean => {
+  const task = PUBLISHED.find((p) => p.taskId === taskId);
+  return task !== undefined && !registerTask(task).ok;
+};
+
 const gateResultOf = (dir: string, key: string): Row =>
   JSON.parse(readFileSync(join(dir, "trials", key, PILOT_GATE_RESULT_FILE), "utf8")) as Row;
 
@@ -150,6 +183,7 @@ const exportFrom = (dir: string, key: string) =>
 let plain: { dir: string; keys: string[] };
 let withLedger: { dir: string; keys: string[] };
 let faulted: { dir: string; faultedKey: string; ledgerDir: string };
+let unreg: { dir: string; key: string };
 
 beforeAll(async () => {
   const a = await simulatedRun({ n: 3, sink: false });
@@ -165,6 +199,10 @@ beforeAll(async () => {
   const faultedKey = attemptsOf(c.dir).find((r) => r.end?.outcome === "harness-fault")?.start
     .trialKey as string;
   faulted = { dir: c.dir, faultedKey, ledgerDir: d.dir };
+
+  const e = await simulatedRun({ n: 1, sink: false, pick: isUnregistrable });
+  expect(e.result).toMatchObject({ status: "complete", ran: 1 });
+  unreg = { dir: e.dir, key: attemptsOf(e.dir)[0]?.start.trialKey as string };
 }, 120_000);
 
 describe("a bundle from an R1 pilot run directory (SIMULATED dry run)", () => {
@@ -300,8 +338,11 @@ describe("a bundle from an R1 pilot run directory (SIMULATED dry run)", () => {
     }
   });
 
-  it("a harness-faulted trial exports its registry only (no document, no gate decision)", () => {
-    const pilot = pilotProofInput(faulted.dir, faulted.faultedKey);
+  it("a harness-faulted trial of a pre-#737 run exports its registry only (no document, no gate decision)", () => {
+    // Round-3 D1: in a run that binds the gate (marker in the header), a harness-faulted trial
+    // of a registrable task binds no gate decision and never exports (see the D1 describe).
+    const dir = unmarkedCopy(faulted.dir);
+    const pilot = pilotProofInput(dir, faulted.faultedKey);
     expect(pilot.input.steps.map((s) => (s.kind === "evidence" ? s.evidenceId : s.kind))).toEqual([
       PILOT_EVIDENCE.gateTasks.evidenceId,
     ]);
@@ -315,7 +356,12 @@ describe("a bundle from an R1 pilot run directory (SIMULATED dry run)", () => {
   it("a faulted trial #518 cannot name has no end in #518's ledger, so its export is refused", () => {
     const key = attemptsOf(faulted.ledgerDir).find((r) => r.end?.outcome === "harness-fault")?.start
       .trialKey as string;
-    expect(codeOf(() => exportFrom(faulted.ledgerDir, key))).toBe("PROOF_LEDGER_ANCHOR");
+    // On a pre-#737 copy, so #518's own refusal is the one shown (a marked run refuses the
+    // harness-faulted trial earlier, round-3 D1).
+    expect(codeOf(() => exportFrom(unmarkedCopy(faulted.ledgerDir), key))).toBe(
+      "PROOF_LEDGER_ANCHOR",
+    );
+    expect(codeOf(() => exportFrom(faulted.ledgerDir, key))).toBe("PROOF_PILOT_EVIDENCE");
   });
 });
 
@@ -591,7 +637,8 @@ describe("the gate registry and the gate result are bound to the arm row (#737 i
   });
 
   it("a gate result on disk that the arm row does not bind is refused", () => {
-    const dir = copyRun(faulted.dir);
+    // Pre-#737 copy: a marked run refuses this trial before the result is read (round-3 D1).
+    const dir = unmarkedCopy(faulted.dir);
     const record = gateResultOf(plain.dir, key());
     writeFileSync(
       join(dir, "trials", faulted.faultedKey, PILOT_GATE_RESULT_FILE),
@@ -657,8 +704,9 @@ describe("the gate registry and the gate result are bound to the arm row (#737 i
       "PROOF_PILOT_VERDICT: the gate result disagrees with the arm row's gate verdict",
     );
     // And an arm row that says the gate was never called carries no verdict either, even when
-    // its verdict matches the result's (round-1 N1: only the `called` clause refuses this).
-    const dir2 = copyRun(plain.dir);
+    // its verdict matches the result's (round-1 N1: only the `called` clause refuses this). On a
+    // pre-#737 copy: a marked run refuses this row from its header already (round-3 D1).
+    const dir2 = unmarkedCopy(plain.dir);
     editArmRow(dir2, key(), (row) => ({ ...row, gate: { called: false, verdict: "verified" } }));
     expect(messageOf(() => pilotProofInput(dir2, key()))).toBe(
       "PROOF_PILOT_VERDICT: the gate result disagrees with the arm row's gate verdict",
@@ -719,14 +767,12 @@ describe("a post-#737 row stripped of its digests is refused (round-1 F1)", () =
     const dir = copyRun(plain.dir);
     editArmRow(dir, key(), ({ gateResultSha256: _r, ...row }) => row);
     rmSync(fileOf(dir, PILOT_GATE_RESULT_FILE));
-    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(
-      "PROOF_PILOT_EVIDENCE: the run binds the gate result but the arm row bound none",
-    );
+    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(NO_DECISION);
   });
 
-  it("a harness-faulted row (gate not called) binds no result and still exports", () => {
+  it("a harness-faulted trial of a registrable task binds no gate decision, so it never exports", () => {
     expect(loadLedger(join(faulted.dir, PROGRESS_FILE)).header?.gateBinding).toBe(GATE_BINDING);
-    expect(codeOf(() => pilotProofInput(faulted.dir, faulted.faultedKey))).toBe("no refusal");
+    expect(messageOf(() => pilotProofInput(faulted.dir, faulted.faultedKey))).toBe(NO_DECISION);
   });
 
   it("a header that names another gate binding is refused (fail closed)", () => {
@@ -738,6 +784,148 @@ describe("a post-#737 row stripped of its digests is refused (round-1 F1)", () =
         String(gateBinding),
       ).toBe("PROOF_PILOT_PROGRESS: the progress header names an unknown gate binding");
     }
+  });
+});
+
+describe("what a row must bind comes from the header, never from the row (round-2 D1)", () => {
+  const key = () => plain.keys[0] as string;
+  const fileOf = (dir: string, name: string) => join(dir, "trials", key(), name);
+
+  /** The verifier's attack: the header kept, the row's result binding and file dropped. */
+  const downgraded = (gate: unknown, drop = false) => {
+    const dir = copyRun(plain.dir);
+    editArmRow(dir, key(), ({ gateResultSha256: _r, gate: _g, ...row }) =>
+      drop ? row : { ...row, gate },
+    );
+    rmSync(fileOf(dir, PILOT_GATE_RESULT_FILE));
+    return dir;
+  };
+
+  it("the header binds every task of the plan: its registry digest and whether it registers", () => {
+    const header = loadLedger(join(plain.dir, PROGRESS_FILE)).header;
+    const rows = attemptsOf(plain.dir).map((r) => r.end?.armRow);
+    for (const row of rows)
+      expect(header?.gateTasks?.[row?.taskId as string]).toEqual({
+        sha256: row?.gateTasksSha256,
+        registrable: true,
+      });
+    const unregHeader = loadLedger(join(unreg.dir, PROGRESS_FILE)).header;
+    const unregTask = attemptsOf(unreg.dir)[0]?.start.taskId as string;
+    expect(unregHeader?.gateTasks?.[unregTask]?.registrable).toBe(false);
+  });
+
+  it("P1: the gate rewritten to a schema-valid 'not called' is refused", () => {
+    const dir = downgraded({ called: false, verdict: null });
+    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(NO_DECISION);
+  });
+
+  it("P1 with unregistrable claimed on a task the header registers is refused", () => {
+    const dir = downgraded({ called: false, verdict: null, unregistrable: true });
+    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(NO_DECISION);
+  });
+
+  it("P2, P3b, P3c: a gate that is not the schema's shape is refused, never read as not called", () => {
+    for (const [name, gate, drop] of [
+      ["P2 called as a string", { called: "true", verdict: "verified" }, false],
+      ["P3b called as a number", { called: 1, verdict: "verified" }, false],
+      ["an unknown verdict", { called: true, verdict: "passed" }, false],
+      ["P3c gate key removed", undefined, true],
+    ] as const) {
+      const dir = downgraded(gate, drop);
+      expect(
+        messageOf(() => pilotProofInput(dir, key())),
+        name,
+      ).toBe("PROOF_PILOT_EVIDENCE: the arm row is not schema-valid");
+    }
+  });
+
+  it("P3: a null gate is refused", () => {
+    const dir = downgraded(null);
+    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(NO_DECISION);
+  });
+
+  it("a decided trial rewritten as a harness fault (end and row together) is refused", () => {
+    const dir = copyRun(plain.dir);
+    editEnd(dir, key(), (end) => {
+      const { gateResultSha256: _r, ...row } = end.armRow as Row;
+      return {
+        ...end,
+        outcome: "harness-fault",
+        harnessClass: "transport-error",
+        armRow: {
+          ...row,
+          claim: "no-claim",
+          gate: { called: false, verdict: null },
+          accepted: false,
+          persistedSha256: null,
+          cause: { kind: "harness", detail: "harness fault: transport-error" },
+        },
+      };
+    });
+    rmSync(fileOf(dir, PILOT_GATE_RESULT_FILE));
+    rmSync(fileOf(dir, PILOT_DOC_FILE));
+    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(NO_DECISION);
+  });
+
+  it("a registry swapped on disk and rebound on the row is refused by the header's digest", () => {
+    const dir = copyRun(plain.dir);
+    appendFileSync(fileOf(dir, PILOT_GATE_TASKS_FILE), " ");
+    const swapped = readFileSync(fileOf(dir, PILOT_GATE_TASKS_FILE));
+    editArmRow(dir, key(), (row) => ({ ...row, gateTasksSha256: sha256Hex(swapped) }));
+    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(
+      "PROOF_PILOT_EVIDENCE: the arm row's gate registry is not the one the header bound",
+    );
+  });
+
+  it("a marked header with no well-formed entry for the task is refused (fail closed)", () => {
+    const task = attemptsOf(plain.dir)[0]?.start.taskId as string;
+    const entry = loadLedger(join(plain.dir, PROGRESS_FILE)).header?.gateTasks?.[task];
+    for (const [name, gateTasks] of [
+      ["no gateTasks", undefined],
+      ["not an object", "x"],
+      ["no entry for the task", {}],
+      ["registrable not boolean", { [task]: { ...entry, registrable: "true" } }],
+      ["digest not hex", { [task]: { ...entry, sha256: "zz" } }],
+      ["an extra key", { [task]: { ...entry, extra: 1 } }],
+    ] as const) {
+      const dir = copyRun(plain.dir);
+      editHeader(dir, ({ gateTasks: _t, ...h }) =>
+        gateTasks === undefined ? h : { ...h, gateTasks },
+      );
+      expect(
+        messageOf(() => pilotProofInput(dir, key())),
+        name,
+      ).toBe("PROOF_PILOT_PROGRESS: the progress header binds no gate registry for the task");
+    }
+  });
+
+  it("an unregistrable task the header says so exports with no verdict, and verifies", () => {
+    const pilot = pilotProofInput(unreg.dir, unreg.key);
+    expect(pilot.verdictCarried).toBe(false);
+    const bundle = exportProofBundle(pilot.input, hostRedaction());
+    expect(
+      verifyProofBundle(serializeProofBundle(bundle), { evidenceDir: pilot.evidenceDir }).ok,
+    ).toBe(true);
+  });
+
+  it("an unregistrable task's row that disagrees with the header is refused", () => {
+    for (const [name, gate] of [
+      ["called", { called: true, verdict: "refuted" }],
+      ["unregistrable dropped", { called: false, verdict: null }],
+      ["null gate", null],
+    ] as const) {
+      const dir = copyRun(unreg.dir);
+      editArmRow(dir, unreg.key, (row) => ({ ...row, gate }));
+      expect(
+        messageOf(() => pilotProofInput(dir, unreg.key)),
+        name,
+      ).toBe("PROOF_PILOT_EVIDENCE: the header has the task unregistrable but the row disagrees");
+    }
+    const dir = copyRun(unreg.dir);
+    editArmRow(dir, unreg.key, (row) => ({ ...row, gateResultSha256: "0".repeat(64) }));
+    expect(messageOf(() => pilotProofInput(dir, unreg.key))).toBe(
+      "PROOF_PILOT_EVIDENCE: the header has the task unregistrable but the row disagrees",
+    );
   });
 });
 
@@ -760,6 +948,42 @@ describe("the gate result is bound to the captured document and the evidence dir
     expect(messageOf(() => pilotProofInput(dir, key()))).toBe(
       "PROOF_PILOT_VERDICT: the gate result's document is not the one the arm row recorded",
     );
+  });
+
+  it("a rebound result that cites the document twice, once with another digest (round-2 N7)", () => {
+    const record = gateResultOf(plain.dir, key());
+    const refs = record.evidenceRefs as Row[];
+    const doc = refs.find((r) => r.kind === "persisted-state") as Row;
+    const dir = copyRun(plain.dir);
+    rebindGateResult(
+      dir,
+      key(),
+      JSON.stringify({ ...record, evidenceRefs: [...refs, { ...doc, sha256: "0".repeat(64) }] }),
+    );
+    expect(messageOf(() => pilotProofInput(dir, key()))).toBe(
+      "PROOF_PILOT_VERDICT: the gate result's document is not the one the arm row recorded",
+    );
+  });
+
+  it("a rebound result whose oracle is not the bound registry's (round-2 N5)", () => {
+    const record = gateResultOf(plain.dir, key());
+    const oracle = record.oracle as Row;
+    for (const [name, forged] of [
+      ["spec digest", { ...oracle, specSha256: "0".repeat(64) }],
+      ["family", { ...oracle, family: "other-family" }],
+      ["version", { ...oracle, version: "9" }],
+    ] as const) {
+      const dir = copyRun(plain.dir);
+      rebindGateResult(dir, key(), JSON.stringify({ ...record, oracle: forged }));
+      expect(
+        messageOf(() => pilotProofInput(dir, key())),
+        name,
+      ).toBe("PROOF_PILOT_VERDICT: the gate result's oracle is not the bound registry's spec");
+    }
+    // The unforged oracle is the registry's: the same bytes rebound still export.
+    const dir = copyRun(plain.dir);
+    rebindGateResult(dir, key(), JSON.stringify(record));
+    expect(codeOf(() => pilotProofInput(dir, key()))).toBe("no refusal");
   });
 
   it("a gate result swapped after export is refused by verify --evidence-dir", () => {

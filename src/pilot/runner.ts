@@ -73,6 +73,7 @@ import {
   GATE_TASKS_FILE,
   gateResultBytes,
   gateResultRecord,
+  gateTasksBinding,
   gateTasksBytes,
   sha256Hex,
 } from "./gate-result.ts";
@@ -519,6 +520,8 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         simulated,
         plannerModelId: opts.plannerModelId,
         gateBinding: GATE_BINDING,
+        // Every task of the plan, before any trial: the reader checks each row against these.
+        gateTasks: gateTasksBinding(tasks),
         ...(plumbing === undefined
           ? {}
           : { plumbing: { planSha256: sha, trialBase: plumbing.trialBase } }),

@@ -15,7 +15,7 @@
  * and digests the very same bytes (#737 item 2: `gateTasksSha256` on the arm row).
  */
 import { createHash } from "node:crypto";
-import { gateEntryFor } from "../benchmark/gated-rows.ts";
+import { gateEntryFor, registerTask } from "../benchmark/gated-rows.ts";
 import type { BenchmarkTask } from "../benchmark/taskset.ts";
 import { GATE_API_VERSION, type GateResult, isSafeId, REASON_CODES } from "../gate/api.ts";
 
@@ -31,11 +31,55 @@ const REF_KINDS = ["persisted-state", "sealed-fixture"] as const;
 const VERIFIED_CODES = ["ORACLE_PASS", "ORACLE_PASS,CLAIM_RECORDED"];
 /**
  * The progress header's marker that the runner binds `gate-tasks.json` (every arm row) and
- * `gate-result.json` (every row whose gate was called) by digest (#737). A row of a run whose
- * header carries it and that lacks a digest was rewritten after the run, so the reader refuses
- * it. Runs written before #737 have no marker.
+ * `gate-result.json` (every trial the gate decided) by digest (#737). Runs written before #737
+ * have no marker. A marked header also carries `gateTasks` (`gateTasksBinding`): written once,
+ * before any trial, from the plan alone, so whether a row must bind a gate decision is read from
+ * the header, never from the row being checked (round-2 D1: a row can rewrite its own `gate`).
  */
 export const GATE_BINDING = "myco.pilot.gate-binding/1" as const;
+
+/** One task's entry in the progress header's `gateTasks` (see `gateTasksBinding`). */
+export interface GateTaskBinding {
+  /** sha256 of the `gate-tasks.json` bytes the runner writes for the task (`gateTasksBytes`). */
+  readonly sha256: string;
+  /** Whether the gate registry accepts the task (`registerTask`): its gate is then always called. */
+  readonly registrable: boolean;
+}
+
+/**
+ * The progress header's `gateTasks`: per task id of the plan, the digest of its
+ * `gate-tasks.json` and whether the gate registers it. Both follow from the task alone, so the
+ * runner writes them before the first trial and every row is checked against them.
+ */
+export function gateTasksBinding(
+  tasks: readonly BenchmarkTask[],
+): Readonly<Record<string, GateTaskBinding>> {
+  return Object.fromEntries(
+    tasks.map((t) => [
+      t.taskId,
+      { sha256: sha256Hex(gateTasksBytes(t)), registrable: registerTask(t).ok },
+    ]),
+  );
+}
+
+/**
+ * The trial's task entry of a header's `gateTasks`, or undefined when the header has none for
+ * it or the entry is not exactly `{ sha256: 64 hex, registrable: boolean }`. Never throws.
+ */
+export function headerGateTask(header: unknown, taskId: string): GateTaskBinding | undefined {
+  if (!isObj(header) || !isObj(header.gateTasks) || !Object.hasOwn(header.gateTasks, taskId))
+    return undefined;
+  const e = header.gateTasks[taskId];
+  if (
+    !isObj(e) ||
+    Object.keys(e).length !== 2 ||
+    typeof e.sha256 !== "string" ||
+    !HEX64.test(e.sha256) ||
+    typeof e.registrable !== "boolean"
+  )
+    return undefined;
+  return { sha256: e.sha256, registrable: e.registrable };
+}
 
 export interface GateResultRef {
   readonly kind: (typeof REF_KINDS)[number];
