@@ -13,7 +13,7 @@
  * "#743".
  */
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -29,12 +29,27 @@ import {
 import type { HcuGui } from "../../src/baseline/hcu-shell/trial.ts";
 import { ACTION_BUDGET, ACTUATOR_CODES, createActuator } from "../../src/pilot/hcu-actuator.ts";
 import {
+  HCU_ACTUATOR_LOCK_WAIT_MS,
+  HCU_ACTUATOR_LOST_MARKER,
   HCU_ACTUATOR_RECORD,
+  HCU_ACTUATOR_RECORD_LOCK,
   HCU_ACTUATOR_RECORD_SCHEMA,
   latchCrashAsLost,
   readActuatorRecord,
   startActuatorRecord,
 } from "../../src/pilot/hcu-actuator-record.ts";
+
+/** #799 round 2: a record line as one actuator instance writes it. */
+const INSTANCE = expect.stringMatching(/^[1-9][0-9]*-[0-9a-f]{16}$/);
+const recordLine = (state: string, extra: object = {}) => ({
+  schema: HCU_ACTUATOR_RECORD_SCHEMA,
+  state,
+  ...extra,
+  instance: INSTANCE,
+});
+/** A well-formed record of `state`, as a fixture writes it. */
+const fixture = (state: string) =>
+  JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state, instance: "1-0123456789abcdef" });
 
 /**
  * The repository root, computed here rather than imported from the shared pilot test helper:
@@ -437,7 +452,7 @@ describe("#743: the actuator's session record (the harness's only view of a loss
     const d = dir();
     const rec = startActuatorRecord(d);
     expect(rec.restarted).toBe(false);
-    expect(JSON.parse(raw(d))).toEqual({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "idle" });
+    expect(JSON.parse(raw(d))).toEqual(recordLine("idle"));
     expect(readActuatorRecord(d)).toEqual({ state: "idle" });
   });
 
@@ -445,32 +460,31 @@ describe("#743: the actuator's session record (the harness's only view of a loss
     const d = dir();
     const rec = startActuatorRecord(d);
     rec.markUnconfirmed();
-    expect(JSON.parse(raw(d))).toEqual({
-      schema: HCU_ACTUATOR_RECORD_SCHEMA,
-      state: "unconfirmed",
-    });
+    expect(JSON.parse(raw(d))).toEqual(recordLine("unconfirmed"));
     expect(readActuatorRecord(d)).toEqual({ state: "unconfirmed" });
     rec.markHeld();
-    expect(JSON.parse(raw(d))).toEqual({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "held" });
+    expect(JSON.parse(raw(d))).toEqual(recordLine("held"));
     expect(readActuatorRecord(d)).toEqual({ state: "held" });
     rec.markLost("session-exit");
     rec.markHeld();
     rec.markUnconfirmed();
     expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "session-exit" });
-    // A restarted actuator's record is lost from the start: held can never be written.
+    // A restarted actuator's record is lost from the start: held can never be written. The
+    // sticky marker keeps the FIRST loss's cause (#799 round 2).
     const again = startActuatorRecord(d);
     again.markHeld();
-    expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "restart" });
+    expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "session-exit" });
+    expect(JSON.parse(raw(d))).toEqual(recordLine("lost", { cause: "restart" }));
   });
 
   it("a loss overwrites it with `lost` and the cause; codes only", () => {
     const d = dir();
     startActuatorRecord(d).markLost("stall-run");
-    expect(JSON.parse(raw(d))).toEqual({
-      schema: HCU_ACTUATOR_RECORD_SCHEMA,
-      state: "lost",
-      cause: "stall-run",
-    });
+    expect(JSON.parse(raw(d))).toEqual(recordLine("lost", { cause: "stall-run" }));
+    // #799 round 2: the sticky marker holds the same line.
+    expect(JSON.parse(readFileSync(join(d, HCU_ACTUATOR_LOST_MARKER), "utf8"))).toEqual(
+      JSON.parse(raw(d)),
+    );
     expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "stall-run" });
   });
 
@@ -479,7 +493,9 @@ describe("#743: the actuator's session record (the harness's only view of a loss
     startActuatorRecord(d).markLost("screenshot");
     const again = startActuatorRecord(d);
     expect(again.restarted).toBe(true);
-    expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "restart" });
+    // The first loss's cause stays in the marker; the record says restart.
+    expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "screenshot" });
+    expect(JSON.parse(raw(d))).toEqual(recordLine("lost", { cause: "restart" }));
     const d2 = dir();
     startActuatorRecord(d2);
     expect(startActuatorRecord(d2).restarted).toBe(true);
@@ -500,6 +516,22 @@ describe("#743: the actuator's session record (the harness's only view of a loss
       JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "held", cause: "x" }),
       JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "idle", extra: 1 }),
       JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "lost", cause: "made-up" }),
+      // #799 round 2: a plain state needs exactly a well-formed instance.
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "held" }),
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "held", instance: "" }),
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "held", instance: 7 }),
+      JSON.stringify({
+        schema: HCU_ACTUATOR_RECORD_SCHEMA,
+        state: "held",
+        instance: "0-0123456789abcdef",
+      }),
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "held", instance: "1-0123" }),
+      JSON.stringify({
+        schema: HCU_ACTUATOR_RECORD_SCHEMA,
+        state: "held",
+        instance: "1-0123456789abcdef",
+        x: 1,
+      }),
     ]) {
       const d = dir();
       writeFileSync(join(d, HCU_ACTUATOR_RECORD), text);
@@ -549,11 +581,13 @@ describe("#743 round 2, B2: an actuator that dies after its record exists record
     const p = fakeProcess();
     latchCrashAsLost(p.proc, {
       restarted: false,
+      instance: "1-0123456789abcdef",
       markLost: () => {
         throw new Error("EROFS");
       },
       markUnconfirmed: () => {},
       markHeld: () => {},
+      markClosed: () => false,
     });
     p.emit("uncaughtException");
     expect(p.exits).toEqual([1]);
@@ -564,5 +598,224 @@ describe("#743 round 2, B2: an actuator that dies after its record exists record
     expect(cli).toMatch(
       /const record = startActuatorRecord\(process\.cwd\(\)\);\n(?:\/\/.*\n)*latchCrashAsLost\(process, record\);/,
     );
+  });
+});
+
+describe("#796: the clean-shutdown marker `closed` (the harness accepts only that)", () => {
+  const dir = () => mkdtempSync(join(tmpdir(), "hcu-closed-"));
+  const raw = (d: string) => readFileSync(join(d, HCU_ACTUATOR_RECORD), "utf8");
+  const listTools = (a: ReturnType<typeof createActuator>) =>
+    a.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ++nextId, method: "tools/list" }));
+
+  it("closed is written from idle and from held, exactly, and reads back as closed", () => {
+    for (const before of ["idle", "held"] as const) {
+      const d = dir();
+      const rec = startActuatorRecord(d);
+      if (before === "held") rec.markHeld();
+      expect(rec.markClosed()).toBe(true);
+      expect(JSON.parse(raw(d))).toEqual(recordLine("closed"));
+      expect(readActuatorRecord(d)).toEqual({ state: "closed" });
+    }
+  });
+
+  it("closed is never written after unconfirmed or lost (any cause, including a restart)", () => {
+    const d1 = dir();
+    const r1 = startActuatorRecord(d1);
+    r1.markUnconfirmed();
+    expect(r1.markClosed()).toBe(false);
+    expect(readActuatorRecord(d1)).toEqual({ state: "unconfirmed" });
+    for (const cause of HCU_LOSS_CAUSES) {
+      const d = dir();
+      const rec = startActuatorRecord(d);
+      rec.markHeld();
+      rec.markLost(cause);
+      expect(rec.markClosed()).toBe(false);
+      expect(readActuatorRecord(d)).toEqual({ state: "lost", cause });
+    }
+    const d2 = dir();
+    startActuatorRecord(d2).markHeld();
+    const again = startActuatorRecord(d2);
+    expect(again.markClosed()).toBe(false);
+    expect(readActuatorRecord(d2)).toEqual({ state: "lost", cause: "restart" });
+  });
+
+  it("closed is final: nothing written after it changes the record", () => {
+    const d = dir();
+    const rec = startActuatorRecord(d);
+    rec.markHeld();
+    rec.markClosed();
+    rec.markUnconfirmed();
+    rec.markHeld();
+    rec.markLost("session-exit");
+    expect(rec.markClosed()).toBe(false);
+    expect(readActuatorRecord(d)).toEqual({ state: "closed" });
+  });
+
+  /**
+   * #799 round 2, B1 (round-1 verdict): two actuator processes on ONE trial directory. A served
+   * calls (`held`); B started (a restart) and recorded `lost`. A's later writes must never
+   * replace B's loss: not `held` (A answering a call in flight), not `closed` (A's clean end).
+   */
+  it("B1: an older handle's held and closed never replace a newer handle's lost, on disk", () => {
+    for (const aLast of ["idle", "held"] as const) {
+      const d = dir();
+      const a = startActuatorRecord(d);
+      if (aLast === "held") a.markHeld();
+      const b = startActuatorRecord(d);
+      expect(b.restarted).toBe(true);
+      expect(b.instance).not.toBe(a.instance);
+      expect(JSON.parse(raw(d))).toEqual(recordLine("lost", { cause: "restart" }));
+      // A answers a call that was in flight, then its input ends cleanly.
+      a.markUnconfirmed();
+      a.markHeld();
+      expect(a.markClosed()).toBe(false);
+      expect(JSON.parse(raw(d)).state).toBe("lost");
+      expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "restart" });
+      expect(existsSync(join(d, HCU_ACTUATOR_RECORD_LOCK))).toBe(false);
+    }
+  });
+
+  it("B1: closed is refused when the record on disk is not this handle's last line (any doubt)", () => {
+    const doubts: [string, (d: string) => void][] = [
+      // Another instance's well-formed held (never written by a real restart, but not ours).
+      [
+        "another instance",
+        (d) => writeFileSync(join(d, HCU_ACTUATOR_RECORD), `${fixture("held")}\n`),
+      ],
+      ["record removed", (d) => rmSync(join(d, HCU_ACTUATOR_RECORD))],
+      ["record garbled", (d) => writeFileSync(join(d, HCU_ACTUATOR_RECORD), "x")],
+      [
+        "a loss marker only",
+        (d) => writeFileSync(join(d, HCU_ACTUATOR_LOST_MARKER), `${fixture("lost")}\n`),
+      ],
+    ];
+    for (const [name, doubt] of doubts) {
+      const d = dir();
+      const a = startActuatorRecord(d);
+      a.markHeld();
+      doubt(d);
+      expect(a.markClosed(), name).toBe(false);
+      expect(readActuatorRecord(d).state, name).toBe("lost");
+      expect(JSON.parse(raw(d)).state, name).toBe("lost");
+    }
+  });
+
+  it("B1: a write that cannot take the record lock is refused and recorded lost (fail closed)", () => {
+    const d = dir();
+    const a = startActuatorRecord(d);
+    a.markHeld();
+    // A lock left behind by a process killed inside its critical section is never broken.
+    writeFileSync(join(d, HCU_ACTUATOR_RECORD_LOCK), "");
+    const started = Date.now();
+    expect(a.markClosed()).toBe(false);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(HCU_ACTUATOR_LOCK_WAIT_MS - 50);
+    expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "restart" });
+    // The record itself could not be rewritten; the sticky marker decides.
+    expect(JSON.parse(raw(d))).toEqual(recordLine("held"));
+  });
+
+  it("B1: the harness reads the loss marker first, whatever the record says", () => {
+    for (const record of ["idle", "held", "closed"]) {
+      const d = dir();
+      writeFileSync(join(d, HCU_ACTUATOR_RECORD), fixture(record));
+      expect(readActuatorRecord(d)).toEqual({ state: record });
+      writeFileSync(
+        join(d, HCU_ACTUATOR_LOST_MARKER),
+        JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "lost", cause: "crash" }),
+      );
+      expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "crash" });
+      writeFileSync(join(d, HCU_ACTUATOR_LOST_MARKER), "garbled");
+      expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "unknown" });
+      rmSync(join(d, HCU_ACTUATOR_LOST_MARKER));
+      mkdirSync(join(d, HCU_ACTUATOR_LOST_MARKER));
+      expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "unknown" });
+    }
+  });
+
+  it("a malformed closed record is not closed", () => {
+    for (const text of [
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "closed", after: "held" }),
+      JSON.stringify({ schema: "other/1", state: "closed" }),
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "Closed" }),
+    ]) {
+      const d = dir();
+      writeFileSync(join(d, HCU_ACTUATOR_RECORD), text);
+      expect(readActuatorRecord(d), text).toEqual({ state: "lost", cause: "unknown" });
+    }
+  });
+
+  it("shutdown: tools listed and no session ever opened is clean, with no screenshot and no connect", async () => {
+    const g = scriptedGui();
+    const w = watched(async () => g.gui);
+    await listTools(w.a);
+    expect(await w.a.shutdown()).toBe(true);
+    expect(w.connects()).toBe(0);
+    expect(g.screenshots()).toBe(0);
+  });
+
+  it("shutdown: tools never listed is not clean (Claude Code never took the tools)", async () => {
+    const g = scriptedGui();
+    const w = watched(async () => g.gui);
+    expect(await w.a.shutdown()).toBe(false);
+    // A tools/list sent as a notification (no id) is not an answered listing either.
+    await w.a.handleLine(JSON.stringify({ jsonrpc: "2.0", method: "tools/list" }));
+    expect(await w.a.shutdown()).toBe(false);
+    expect(w.losses).toEqual([]);
+  });
+
+  it("shutdown probe: an opened session takes ONE more screenshot on that same session; ok is clean and held", async () => {
+    const g = scriptedGui();
+    const held: string[] = [];
+    let connects = 0;
+    const a = createActuator(
+      async () => {
+        connects += 1;
+        return g.gui;
+      },
+      ACTION_BUDGET,
+      { onHeld: () => held.push("held") },
+    );
+    await listTools(a);
+    await call(a, "screenshot");
+    await call(a, "click", click);
+    expect(g.screenshots()).toBe(2);
+    expect(await a.shutdown()).toBe(true);
+    expect(g.screenshots()).toBe(3);
+    expect(connects).toBe(1);
+    expect(held).toHaveLength(3);
+    expect(a.spent()).toBe(1);
+  });
+
+  it("shutdown probe: its screenshot failing is a loss (screenshot), not clean", async () => {
+    const g = scriptedGui({ shots: [true, true, false] });
+    const w = watched(async () => g.gui);
+    await listTools(w.a);
+    await call(w.a, "screenshot");
+    await call(w.a, "click", click);
+    expect(await w.a.shutdown()).toBe(false);
+    expect(w.losses).toEqual(["screenshot"]);
+  });
+
+  it("shutdown: after a loss (or a restart) it is never clean and HCU is not touched again", async () => {
+    const g = scriptedGui({ shots: [false] });
+    const w = watched(async () => g.gui);
+    await listTools(w.a);
+    await call(w.a, "screenshot");
+    expect(w.losses).toEqual(["screenshot"]);
+    expect(await w.a.shutdown()).toBe(false);
+    expect(g.screenshots()).toBe(1);
+    const r = watched(async () => g.gui, true);
+    await listTools(r.a);
+    expect(await r.a.shutdown()).toBe(false);
+    expect(r.connects()).toBe(0);
+  });
+
+  it("the CLI writes closed ONLY on the normal end of its stdio loop, before closing its session; no signal or exit handler", () => {
+    const cli = readFileSync(join(ROOT, "scripts", "myco-hcu.ts"), "utf8");
+    expect(cli).toMatch(
+      /await serveActuatorStdio\(actuator, process\.stdin, process\.stdout\);\n(?:\/\/.*\n)*if \(await actuator\.shutdown\(\)\) record\.markClosed\(\);\n\(session as HcuSession \| null\)\?\.close\(\);\n$/,
+    );
+    expect(cli.match(/markClosed/g)).toHaveLength(1);
+    expect(cli).not.toMatch(/process\.(on|once|prependListener)\(\s*["'](SIG|exit|beforeExit)/);
   });
 });

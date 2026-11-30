@@ -198,6 +198,12 @@ export const HCU_FINAL_CHECK_CAUSE = "final-check";
 export const HCU_UNCONFIRMED_CAUSE = "unconfirmed";
 
 /**
+ * #796: the harness-log cause of a record that says `held` or `idle`: the last state a live
+ * actuator wrote, with no clean-shutdown `closed` after it (killed, or never cleanly stopped).
+ */
+export const HCU_NOT_CLOSED_CAUSE = "not-closed";
+
+/**
  * #743: after the agent stopped, and before anything is captured or scored, the actuator's
  * session record (`./hcu-actuator-record.ts`) decides whether the agent's outcome can stand.
  * HCU lost mid-trial is a HARNESS fault, `transport-error` with a fixed code-only message, the
@@ -205,18 +211,28 @@ export const HCU_UNCONFIRMED_CAUSE = "unconfirmed";
  * runner's attempt and abort rules, and the agent's claim is never scored. The agent's token
  * usage is kept on the fault for cost accounting.
  *
- * #743 round 3, B1: the record is checked against the agent's OWN session. Accepted only:
- *  - `held`: the agent's own session (the actuator's one `ssh` child) produced a screenshot
- *    after the last thing sent on it, and it never ended while the actuator served (an end is
- *    latched `lost`/`session-exit` at once); or
- *  - `idle`: the actuator never opened a session (the agent touched no GUI tool), so there was
- *    no session of the agent's to lose.
- * Everything else is the fault: `lost` (any cause, including `session-exit`), `unconfirmed`
- * (logged `unconfirmed`: the actuator died or was stopped between sending something and its
- * session showing a screenshot), a missing record (`VM_FAULT.actuatorRecord`: loss could not
- * have been reported) or an unreadable one. Fail closed.
+ * #796: ONE record state is accepted, exactly `closed`. The actuator writes it only on the
+ * normal end of its stdio loop (Claude Code closed its input), only from `held` or `idle`,
+ * and only after its shutdown was clean: no loss latched, `tools/list` answered, and, if the
+ * agent's own session was ever opened, one more screenshot on that session succeeded. So
+ * `closed` means: the actuator was alive when its input ended, Claude Code had its tools, and
+ * the agent's own session (if any) was still producing screenshots after everything sent on it.
+ * No signal or exit handler writes it, so a SIGTERM or SIGKILL leaves no `closed`.
  *
- * Then, for `held` and `idle` alike, the fresh-session backstop (`VmBackend.confirmHcu`, round
+ * Everything else is the fault (`transport-error`, `VM_FAULT.hcuLost`, the backstop never run):
+ *  - `held` or `idle` (logged `not-closed`): the last state a LIVE actuator wrote, with no
+ *    clean end after it. The actuator was killed, or Claude Code never closed its input, or
+ *    its shutdown was not clean. `idle` does NOT mean "the agent never touched the GUI": it can
+ *    mean the agent never had the tools at all;
+ *  - `lost` of any cause (including `session-exit`), logged with the cause;
+ *  - `unconfirmed` (logged `unconfirmed`: the actuator died or was stopped between sending
+ *    something and its session showing a screenshot);
+ *  - an unreadable record (`unknown`);
+ *  - a missing record (`VM_FAULT.actuatorRecord`, logged `no-record`: the actuator never
+ *    started, or ran somewhere else).
+ * Fail closed.
+ *
+ * Then, for `closed`, the fresh-session backstop (`VmBackend.confirmHcu`, round
  * 2): one screenshot over a NEW session with the same command line. It cannot vouch for the
  * agent's session (that is the record's job); it catches an HCU dead for everyone. A failure is
  * the same fault (`VM_FAULT.hcuLost`, logged `final-check`).
@@ -228,14 +244,16 @@ export async function assertHcuHeld(
   log: (line: string) => void,
 ): Promise<void> {
   const record = readActuatorRecord(trialDir);
-  if (record.state !== "held" && record.state !== "idle") {
+  if (record.state !== "closed") {
     log(
       HCU_LOSS_LOG(
         record.state === "lost"
           ? record.cause
           : record.state === "unconfirmed"
             ? HCU_UNCONFIRMED_CAUSE
-            : "no-record",
+            : record.state === "missing"
+              ? "no-record"
+              : HCU_NOT_CLOSED_CAUSE,
       ),
     );
     throw new HarnessFault(

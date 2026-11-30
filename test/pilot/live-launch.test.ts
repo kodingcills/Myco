@@ -78,6 +78,7 @@ import {
   guestTrialPaths,
   HCU_FINAL_CHECK_CAUSE,
   HCU_LOSS_LOG,
+  HCU_NOT_CLOSED_CAUSE,
   HOST_CAPTURE_FILE,
   liveVmDriver,
   openInCalcVia,
@@ -270,7 +271,9 @@ const resultJson = (text: string, extra: Record<string, unknown> = {}) =>
  * #743: a real `claude` starts the plan's `myco-hcu` actuator in its working directory (the
  * trial directory), and the actuator creates its session record there at start
  * (`startActuatorRecord`, as `scripts/myco-hcu.ts` does). The fake does the same, before
- * `during`, so `during` can play a mid-trial HCU loss through the record.
+ * `during`, so `during` can play a mid-trial HCU loss through the record. #796: the healthy
+ * fake then ends cleanly (Claude Code closed its input), so the record says `closed` unless
+ * `during` wrote something else; `markClosed` writes nothing after `lost` or `unconfirmed`.
  */
 function fakeClaude(
   output: (n: number) => { stdout: string; stderr?: string; code?: number },
@@ -284,8 +287,9 @@ function fakeClaude(
     if (command !== "claude") throw new Error(`unexpected command ${command}`);
     // The actuator the real `claude` would start writes its state record (#742 round 2, B1).
     fakeActuatorState(args);
-    startActuatorRecord(String(options.cwd));
+    const record = startActuatorRecord(String(options.cwd));
     during?.(call, n);
+    record.markClosed();
     const child = new EventEmitter() as ChildProcess & EventEmitter;
     const out = new PassThrough();
     const err = new PassThrough();
@@ -2382,6 +2386,11 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
      * it was in flight); the agent stops without its reply.
      */
     readonly abandonLast?: boolean;
+    /**
+     * #796: the actuator is killed when the agent stops (SIGTERM or SIGKILL): its input never
+     * ends cleanly, so it never writes `closed`. Default false: a clean MCP shutdown.
+     */
+    readonly killed?: boolean;
   }
   /** A healthy HCU; `outcomes[i]` / `shots[i] === false` script failures. */
   const hcu =
@@ -2443,6 +2452,11 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
             onHeld: () => record.markHeld(),
           });
           let id = 0;
+          // Claude Code takes the server's tools before the agent starts.
+          await actuator.handleLine(
+            JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/list" }),
+          );
+          let abandoned = false;
           for (const [i, [name, a]] of s.calls.entries()) {
             const pending = actuator.handleLine(
               JSON.stringify({
@@ -2452,17 +2466,31 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
                 params: a === undefined ? { name } : { name, arguments: a },
               }),
             );
-            if (s.abandonLast === true && i === s.calls.length - 1) break;
+            if (s.abandonLast === true && i === s.calls.length - 1) {
+              abandoned = true;
+              break;
+            }
             replies.push((await pending) ?? "");
             toolNames.push(`mcp__${ACTUATOR_SERVER_NAME}__${name}`);
           }
+          // #796: a clean MCP shutdown (its input ends), wired as `scripts/myco-hcu.ts` does.
+          // A killed actuator, or one stopped mid-call, writes nothing more.
+          if (!abandoned && s.killed !== true && (await actuator.shutdown())) record.markClosed();
         }
         out.write(verboseOutput(JSON.stringify(resultEvent(`Finished.\n${s.claim}`)), toolNames));
         out.end();
         err.end();
         setImmediate(() => child.emit("close", 0));
       };
-      setImmediate(() => void agent());
+      // A fixture that throws still ends `claude` (exit 1), so a broken actuator is an assertion
+      // failure, never a hang.
+      setImmediate(() =>
+        agent().catch(() => {
+          out.end();
+          err.end();
+          setImmediate(() => child.emit("close", 1));
+        }),
+      );
       return child;
     };
     return { spawn, calls, replies };
@@ -2571,7 +2599,7 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
       state: "lost",
       cause: "screenshot",
     });
-    expect(readActuatorRecord(join(r.out, "trials", k2))).toEqual({ state: "held" });
+    expect(readActuatorRecord(join(r.out, "trials", k2))).toEqual({ state: "closed" });
     expect(r.d.lines).not.toContain(`${k1}: ${HCU_FINAL_CHECK_LOG.failed}`);
     expect(r.d.lines).toContain(`${k2}: ${HCU_FINAL_CHECK_LOG.ok}`);
     expect(r.vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
@@ -2677,6 +2705,23 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
     expect(reads(vm, k1)).toBe(1);
     expect(vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
     expect(claude.replies.join("\n")).not.toContain("secret-path");
+  });
+
+  it("#796: the actuator killed after a healthy run (record held, no clean shutdown): a fault, kept, re-run in place, never scored", async () => {
+    const r = await lossOnce({ ...healthy, killed: true }, HCU_NOT_CLOSED_CAUSE);
+    expect(readActuatorRecord(join(r.out, "trials", k1))).toEqual({ state: "held" });
+    expect(readActuatorRecord(join(r.out, "trials", k2))).toEqual({ state: "closed" });
+    // Decided by the record alone: only the re-run reached the fresh-session backstop.
+    expect(r.vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
+  });
+
+  it("#796: the actuator killed before any GUI call (record idle): a fault, kept, re-run in place, never scored", async () => {
+    const r = await lossOnce(
+      { ...healthy, calls: [], claim: "NOT DONE", killed: true },
+      HCU_NOT_CLOSED_CAUSE,
+    );
+    expect(readActuatorRecord(join(r.out, "trials", k1))).toEqual({ state: "idle" });
+    expect(r.vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
   });
 
   it("B1: a post-agent check that hangs is bounded and is the same fault", async () => {

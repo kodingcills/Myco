@@ -30,10 +30,17 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { HCU_LOSS_CAUSES } from "../../src/baseline/hcu-shell/hcu-loss.ts";
 import { HarnessFault } from "../../src/pilot/claude-cli.ts";
-import { claudeDriver, type SpawnFn } from "../../src/pilot/claude-transport.ts";
+import {
+  checkActuatorAccount,
+  claudeDriver,
+  readActuatorStateFile,
+  type SpawnFn,
+  transcriptToolCalls,
+} from "../../src/pilot/claude-transport.ts";
 import { CHILD_ENV_ALLOWLIST } from "../../src/pilot/config.ts";
 import {
   ACTUATOR_CODES,
+  ACTUATOR_GRANTS,
   ACTUATOR_STATE_FILE,
   HCU_GUEST_COMMAND,
 } from "../../src/pilot/hcu-actuator.ts";
@@ -49,6 +56,8 @@ import { trialLaunchPlan } from "../../src/pilot/launch.ts";
 import {
   assertHcuHeld,
   HCU_LOSS_LOG,
+  HCU_NOT_CLOSED_CAUSE,
+  HCU_UNCONFIRMED_CAUSE,
   realHcuConfirm,
   realHcuProbe,
   VM_FAULT,
@@ -416,11 +425,36 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
     "  let r = null;",
     '  try { r = JSON.parse(fs.readFileSync("hcu-actuator.json", "utf8")).state; } catch {}',
     '  fs.appendFileSync(path.join(dir, "ssh-" + n + "-gui.jsonl"), JSON.stringify({ a: actions, r }) + "\\n");',
+    // #796: `hangAction` never answers an action (the actuator is killed with it in flight);
+    // `failGuiAfter` answers every GUI call after that many with an HCU error while `ssh` and
+    // stdout stay up (a session that died silently).
+    '  if (plan.hangAction && actions[0].type !== "screenshot") return;',
+    // #799 round 2, B1: `holdProbe` holds every screenshot that arrives after the test wrote
+    // `stdin-closed` (the actuator's shutdown probe) until it writes `release-probe`;
+    // `holdAction` holds every non-screenshot action until it writes `release-action`. A
+    // deterministic stand-in for a slow HCU call while a second actuator starts.
+    "  const gate = (file, reply) => {",
+    "    const poll = () => (fs.existsSync(path.join(dir, file)) ? reply() : setTimeout(poll, 10));",
+    "    poll();",
+    "  };",
+    '  if (plan.holdProbe && actions[0].type === "screenshot" && fs.existsSync(path.join(dir, "stdin-closed")))',
+    '    return gate("release-probe", () => send(m.id, { content: [{ type: "text", text: "{\\"ok\\":true}" }, { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }] }));',
+    '  if (plan.holdAction && actions[0].type !== "screenshot")',
+    '    return gate("release-action", () => send(m.id, { content: [{ type: "text", text: "{\\"ok\\":true}" }] }));',
+    "  if (plan.failGuiAfter !== undefined && gui >= plan.failGuiAfter) {",
+    "    gui += 1;",
+    '    return send(m.id, { content: [{ type: "text", text: "{\\"ok\\":false}" }], isError: true });',
+    "  }",
     '  if (actions[0].type === "screenshot")',
     '    send(m.id, { content: [{ type: "text", text: "{\\"ok\\":true}" }, { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }] });',
     '  else send(m.id, { content: [{ type: "text", text: "{\\"ok\\":true}" }] });',
     "  gui += 1;",
     "  if (plan.afterGui !== undefined && gui >= plan.afterGui) die();",
+    // #797 item 1: after that many GUI calls, one non-JSON line on stdout; `ssh` stays up.
+    "  if (plan.garbageAfter !== undefined && gui === plan.garbageAfter) {",
+    '    process.stdout.write("not json\\n");',
+    '    fs.writeFileSync(path.join(dir, "ssh-1-died"), "");',
+    "  }",
     "});",
     "",
   ].join("\n");
@@ -428,10 +462,47 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
   type Step =
     | { readonly call: string; readonly args?: object }
     /** Wait until the first `ssh` died, then a little longer (the agent is "thinking"). */
-    | { readonly waitDeath: true };
+    | { readonly waitDeath: true }
+    /**
+     * #796: send this action and do NOT wait for its reply; wait only until the first `ssh`
+     * received it (with `hangAction` it is never answered: the action is in flight).
+     */
+    | { readonly inflight: string; readonly args: object }
+    /**
+     * #799 round 2, B1: Claude Code starts a SECOND actuator (same arguments, same trial
+     * directory) while this one is still alive; wait until that second process exited.
+     */
+    | { readonly restart: true }
+    /** #799 round 2: create this gate file next to the fake's config (see `holdAction`). */
+    | { readonly release: string };
+
+  /**
+   * #799 round 2, B1: when the second actuator starts relative to the first one's clean end.
+   * `during-probe`: once the first one's shutdown probe reached `ssh` (held by `holdProbe`);
+   * `200ms`: 200 ms after its stdin closed (the round-1 verifier's reproduction), the probe
+   * held until the second exited; `after-exit`: after the first one exited.
+   */
+  type RestartAtEnd = "during-probe" | "200ms" | "after-exit";
+
+  /**
+   * #796: how the agent's end reaches the actuator. `close`: Claude Code closes its stdin (a
+   * clean MCP shutdown). `SIGTERM` / `SIGKILL`: the actuator process is killed instead, and its
+   * input never ends cleanly.
+   */
+  type End = "close" | "SIGTERM" | "SIGKILL";
 
   /** One trial: the real CLI driven by `steps`, then the real harness check. */
-  async function trial(plan: object | null, steps: readonly Step[]) {
+  async function trial(
+    plan: object | null,
+    steps: readonly Step[],
+    o: {
+      readonly end?: End;
+      readonly listTools?: boolean;
+      readonly restartAtEnd?: RestartAtEnd;
+      /** #799 round 2: SIGKILL the actuator while its shutdown probe is held (`holdProbe`). */
+      readonly killDuringProbe?: boolean;
+    } = {},
+  ) {
     const root = mkdtempSync(join(tmpdir(), "hcu-own-"));
     const bin = join(root, "bin");
     const home = join(root, "home");
@@ -448,22 +519,49 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
     });
     const actuatorEnv = { ...(await claudeEnvFor(env)), CLAUDECODE: "1" };
     const tsx = pathToFileURL(join(ROOT, "node_modules", "tsx", "dist", "loader.mjs")).href;
-    const cli = nodeSpawn(
-      process.execPath,
-      [
-        "--import",
-        tsx,
-        join(ROOT, "scripts", "myco-hcu.ts"),
-        "mcp",
-        "--hcu-command",
-        HCU_GUEST_COMMAND,
-        // #769 (sync): the plan's --state-file, in the same trial directory.
-        "--state-file",
-        join(trialDir, ACTUATOR_STATE_FILE),
-      ],
-      { cwd: trialDir, env: actuatorEnv, stdio: ["pipe", "pipe", "ignore"] },
+    const startCli = () =>
+      nodeSpawn(
+        process.execPath,
+        [
+          "--import",
+          tsx,
+          join(ROOT, "scripts", "myco-hcu.ts"),
+          "mcp",
+          "--hcu-command",
+          HCU_GUEST_COMMAND,
+          // #769 (sync): the plan's --state-file, in the same trial directory.
+          "--state-file",
+          join(trialDir, ACTUATOR_STATE_FILE),
+        ],
+        { cwd: trialDir, env: actuatorEnv, stdio: ["pipe", "pipe", "ignore"] },
+      );
+    /** The state field of the record file itself (not the harness's reading, which reads the marker first). */
+    const rawRecordState = (): unknown => {
+      try {
+        return (
+          JSON.parse(readFileSync(join(trialDir, HCU_ACTUATOR_RECORD), "utf8")) as {
+            state?: unknown;
+          }
+        ).state;
+      } catch {
+        return null;
+      }
+    };
+    const cli = startCli();
+    let cliDone = false;
+    const exited = new Promise<number | null>((r) =>
+      cli.on("close", (code) => {
+        cliDone = true;
+        r(code);
+      }),
     );
-    const exited = new Promise<number | null>((r) => cli.on("close", (code) => r(code)));
+    /** #799 round 2: what each second actuator did: its exit code, and whether the first was alive. */
+    const restarts: { code: number | null; firstAlive: boolean; record: unknown }[] = [];
+    const restart = async () => {
+      const second = startCli();
+      const code = await new Promise<number | null>((r) => second.on("close", (c) => r(c)));
+      restarts.push({ code, firstAlive: !cliDone, record: rawRecordState() });
+    };
     let buffer = "";
     const waiting: ((reply: Record<string, unknown>) => void)[] = [];
     cli.stdout.on("data", (d: Buffer) => {
@@ -485,8 +583,34 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
       });
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     await request("initialize", {});
+    // Claude Code takes the server's tools before the agent starts (#796: an actuator whose
+    // tools were never listed never writes `closed`).
+    if (o.listTools !== false) await request("tools/list", {});
     const seen: unknown[] = [];
+    const gui1 = join(vmDir, "ssh-1-gui.jsonl");
     for (const step of steps) {
+      if ("restart" in step) {
+        await restart();
+        continue;
+      }
+      if ("release" in step) {
+        writeFileSync(join(vmDir, step.release), "");
+        continue;
+      }
+      if ("inflight" in step) {
+        cli.stdin.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: step.inflight, arguments: step.args } })}\n`,
+        );
+        const sent = () =>
+          existsSync(gui1) &&
+          readFileSync(gui1, "utf8")
+            .trim()
+            .split("\n")
+            .some((l) => (JSON.parse(l) as { a: { type: string }[] }).a[0]?.type !== "screenshot");
+        for (let i = 0; i < 200 && !sent(); i++) await sleep(25);
+        expect(sent()).toBe(true);
+        continue;
+      }
       if ("waitDeath" in step) {
         for (let i = 0; i < 200 && !existsSync(join(vmDir, "ssh-1-died")); i++) await sleep(25);
         expect(existsSync(join(vmDir, "ssh-1-died"))).toBe(true);
@@ -507,9 +631,45 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
           result.content?.[0]?.type,
       );
     }
-    // The agent stopped: Claude Code closes the actuator's stdin.
-    cli.stdin.end();
-    expect(await exited).toBe(0);
+    // The agent stopped: Claude Code closes the actuator's stdin (a clean MCP shutdown), or
+    // (#796) the actuator process is killed instead.
+    const end = o.end ?? "close";
+    const guiLines = () =>
+      existsSync(gui1) ? readFileSync(gui1, "utf8").trim().split("\n").length : 0;
+    if (end === "close" && (o.restartAtEnd !== undefined || o.killDuringProbe === true)) {
+      // #799 round 2: the fake holds the shutdown probe (`holdProbe`) from here on.
+      const before = guiLines();
+      writeFileSync(join(vmDir, "stdin-closed"), "");
+      cli.stdin.end();
+      const probeArrived = async () => {
+        for (let i = 0; i < 400 && guiLines() === before; i++) await sleep(25);
+        expect(guiLines()).toBe(before + 1);
+      };
+      if (o.killDuringProbe === true) {
+        await probeArrived();
+        cli.kill("SIGKILL");
+        expect(await exited).toBe(null);
+        await sleep(300);
+      } else if (o.restartAtEnd === "after-exit") {
+        writeFileSync(join(vmDir, "release-probe"), "");
+        expect(await exited).toBe(0);
+        await restart();
+      } else {
+        if (o.restartAtEnd === "during-probe") await probeArrived();
+        else await sleep(200);
+        await restart();
+        writeFileSync(join(vmDir, "release-probe"), "");
+        expect(await exited).toBe(0);
+      }
+    } else if (end === "close") {
+      cli.stdin.end();
+      expect(await exited).toBe(0);
+    } else {
+      cli.kill(end);
+      expect(await exited).toBe(null);
+      // Its `ssh` child got end-of-input and exited; nothing is left to write anything.
+      await sleep(300);
+    }
     const record = readActuatorRecord(trialDir);
     // The harness, after `claude` exited: the REAL check, with the REAL fresh-session backstop
     // through the same fake `ssh` (a LATER process, so healthy).
@@ -530,10 +690,13 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
       if (!(error instanceof HarnessFault)) throw error;
       verdict = error;
     }
-    const sshNames = readFileSync(join(vmDir, "ssh-env-names.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as string[]);
+    const namesFile = join(vmDir, "ssh-env-names.jsonl");
+    const sshNames = existsSync(namesFile)
+      ? readFileSync(namesFile, "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l) as string[])
+      : [];
     /** Each GUI batch session `n` received: its first action's type, and the record's state then. */
     const guiOf = (n: number): { type: string; record: string | null }[] =>
       existsSync(join(vmDir, `ssh-${n}-gui.jsonl`))
@@ -545,7 +708,17 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
               return { type: b.a[0]?.type ?? "", record: b.r };
             })
         : [];
-    return { seen, record, verdict, lines, sshNames, guiOf };
+    return {
+      seen,
+      record,
+      verdict,
+      lines,
+      sshNames,
+      guiOf,
+      trialDir,
+      restarts,
+      finalRawState: rawRecordState(),
+    };
   }
 
   const isOwnSessionFault = (v: "accepted" | HarnessFault) =>
@@ -680,16 +853,19 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
         { call: "screenshot" },
       ]);
       expect(r.seen).toEqual(["image", "delivered", "image"]);
-      expect(r.record).toEqual({ state: "held" });
+      // #796: the clean shutdown wrote the final state; only that is accepted.
+      expect(r.record).toEqual({ state: "closed" });
       expect(r.verdict).toBe("accepted");
       expect(r.lines).toEqual([HCU_FINAL_CHECK_LOG.ok]);
       // Every call of the agent ran on ONE session; the type was followed by its own screenshot.
       // The record each batch found: `unconfirmed` was on disk BEFORE anything was sent (the
-      // first screenshot, then the type), `held` after each screenshot that succeeded.
+      // first screenshot, then the type), `held` after each screenshot that succeeded. The last
+      // batch is the #796 shutdown screenshot on the same session, after the input ended.
       expect(r.guiOf(1)).toEqual([
         { type: "screenshot", record: "unconfirmed" },
         { type: "click", record: "unconfirmed" },
         { type: "screenshot", record: "unconfirmed" },
+        { type: "screenshot", record: "held" },
         { type: "screenshot", record: "held" },
       ]);
       // The backstop was a second, NEW session (one screenshot). Round-2 X2: its `ssh` got the
@@ -705,13 +881,321 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
   );
 
   it(
-    "E2 (control): the agent never touched the GUI: idle, the backstop decides, accepted",
+    "E2 (control): the agent never touched the GUI, clean shutdown: closed, the backstop decides, accepted",
     T,
     async () => {
       const r = await trial(null, []);
-      expect(r.record).toEqual({ state: "idle" });
+      expect(r.record).toEqual({ state: "closed" });
       expect(r.verdict).toBe("accepted");
+      expect(r.lines).toEqual([HCU_FINAL_CHECK_LOG.ok]);
+      // No session of the agent's was opened, so no shutdown screenshot: only the backstop's ssh.
       expect(r.sshNames).toHaveLength(1);
+      expect(r.guiOf(1)).toHaveLength(1);
+    },
+  );
+
+  // #796 (#767 round-3 B3, the verifier's H12-H15): the actuator PROCESS dies. Before #796 the
+  // record kept the last state a live actuator wrote (`held`, `idle`) and the harness accepted
+  // it. Now only the clean-shutdown `closed` is accepted, and nothing writes it on a kill.
+  const isNotClosedFault = (r: { verdict: "accepted" | HarnessFault; lines: string[] }) =>
+    isOwnSessionFault(r.verdict) && r.lines.join("|") === HCU_LOSS_LOG(HCU_NOT_CLOSED_CAUSE);
+
+  it(
+    "H12: screenshot, type (confirmed), then the actuator gets SIGTERM: held, a harness fault",
+    T,
+    async () => {
+      const r = await trial(
+        null,
+        [{ call: "screenshot" }, { call: "type_text", args: { x: 1, y: 1, text: "REVISED-1" } }],
+        { end: "SIGTERM" },
+      );
+      expect(r.seen).toEqual(["image", "delivered"]);
+      expect(r.record).toEqual({ state: "held" });
+      expect(isNotClosedFault(r)).toBe(true);
+      // Decided by the record alone: the fresh-session backstop never ran.
+      expect(r.sshNames).toHaveLength(1);
+    },
+  );
+
+  it("H13: the same with SIGKILL: held, a harness fault", T, async () => {
+    const r = await trial(
+      null,
+      [{ call: "screenshot" }, { call: "type_text", args: { x: 1, y: 1, text: "REVISED-1" } }],
+      { end: "SIGKILL" },
+    );
+    expect(r.seen).toEqual(["image", "delivered"]);
+    expect(r.record).toEqual({ state: "held" });
+    expect(isNotClosedFault(r)).toBe(true);
+    expect(r.sshNames).toHaveLength(1);
+  });
+
+  it(
+    "H14 (still a fault): SIGKILL while an action is in flight: unconfirmed, a harness fault",
+    T,
+    async () => {
+      const r = await trial(
+        { hangAction: true },
+        [{ call: "screenshot" }, { inflight: "press_key", args: { x: 0, y: 0, key: "ctrl+s" } }],
+        { end: "SIGKILL" },
+      );
+      expect(r.record).toEqual({ state: "unconfirmed" });
+      expect(isOwnSessionFault(r.verdict)).toBe(true);
+      expect(r.lines).toEqual([HCU_LOSS_LOG(HCU_UNCONFIRMED_CAUSE)]);
+      expect(r.sshNames).toHaveLength(1);
+    },
+  );
+
+  it("H15: the actuator gets SIGTERM before any GUI call: idle, a harness fault", T, async () => {
+    const r = await trial(null, [], { end: "SIGTERM" });
+    expect(r.record).toEqual({ state: "idle" });
+    expect(isNotClosedFault(r)).toBe(true);
+    // No ssh at all: neither the agent's (never opened) nor the backstop's (never reached).
+    expect(r.sshNames).toEqual([]);
+  });
+
+  it(
+    "H15, SIGKILL: the actuator killed before any GUI call: idle, a harness fault",
+    T,
+    async () => {
+      const r = await trial(null, [], { end: "SIGKILL" });
+      expect(r.record).toEqual({ state: "idle" });
+      expect(isNotClosedFault(r)).toBe(true);
+      expect(r.sshNames).toEqual([]);
+    },
+  );
+
+  it(
+    "#796: an actuator whose tools were never listed (Claude Code never took them) closes its input cleanly: idle, a harness fault",
+    T,
+    async () => {
+      const r = await trial(null, [], { listTools: false });
+      expect(r.record).toEqual({ state: "idle" });
+      expect(isNotClosedFault(r)).toBe(true);
+      expect(r.sshNames).toEqual([]);
+    },
+  );
+
+  it(
+    "#796 shutdown probe: the agent's session dies silently after its last confirming screenshot (ssh up, no further call): a harness fault",
+    T,
+    async () => {
+      // GUI calls 1-3 (screenshot, the type, its confirming screenshot) are answered; from then
+      // on every GUI call gets an HCU error while `ssh` and its stdout stay up. Nothing the agent
+      // did can see it: only the shutdown screenshot on its own session does.
+      const r = await trial({ failGuiAfter: 3 }, [
+        { call: "screenshot" },
+        { call: "type_text", args: { x: 1, y: 1, text: "REVISED-1" } },
+      ]);
+      expect(r.seen).toEqual(["image", "delivered"]);
+      expect(r.record).toEqual({ state: "lost", cause: "screenshot" });
+      expect(isOwnSessionFault(r.verdict)).toBe(true);
+      expect(r.lines).toEqual([HCU_LOSS_LOG("screenshot")]);
+      expect(r.guiOf(1).map((b) => b.type)).toEqual([
+        "screenshot",
+        "click",
+        "screenshot",
+        "screenshot",
+      ]);
+      expect(r.sshNames).toHaveLength(1);
+    },
+  );
+
+  it(
+    "#797 item 1, H10: the MCP client closes itself (a non-JSON line from HCU) after the last confirming screenshot, no further call: latched at once (session-exit), a harness fault",
+    T,
+    async () => {
+      const r = await trial({ garbageAfter: 3 }, [
+        { call: "screenshot" },
+        { call: "type_text", args: { x: 1, y: 1, text: "REVISED-1" } },
+        { waitDeath: true },
+      ]);
+      expect(r.seen).toEqual(["image", "delivered"]);
+      // Latched by the session's end, not by the shutdown probe: no fourth GUI batch was sent.
+      expect(r.record).toEqual({ state: "lost", cause: "session-exit" });
+      expect(isOwnSessionFault(r.verdict)).toBe(true);
+      expect(r.lines).toEqual([HCU_LOSS_LOG("session-exit")]);
+      expect(r.guiOf(1).map((b) => b.type)).toEqual(["screenshot", "click", "screenshot"]);
+      expect(r.sshNames).toHaveLength(1);
+    },
+  );
+
+  it(
+    "#797 item 1, H11: the same, then one more call: ACTUATOR_UNAVAILABLE, a harness fault",
+    T,
+    async () => {
+      const r = await trial({ garbageAfter: 3 }, [
+        { call: "screenshot" },
+        { call: "type_text", args: { x: 1, y: 1, text: "REVISED-1" } },
+        { waitDeath: true },
+        { call: "press_key", args: { x: 0, y: 0, key: "ctrl+s" } },
+      ]);
+      expect(r.seen).toEqual(["image", "delivered", ACTUATOR_CODES.unavailable]);
+      expect(r.record).toEqual({ state: "lost", cause: "session-exit" });
+      expect(isOwnSessionFault(r.verdict)).toBe(true);
+      expect(r.guiOf(1).map((b) => b.type)).toEqual(["screenshot", "click", "screenshot"]);
+    },
+  );
+
+  /**
+   * #796 with #769's transcript-accounting rule: an actuator call made AFTER the actuator
+   * process died. The real CLI handles two calls, then is killed; the agent's third actuator
+   * call never reaches it (Claude Code answers it with an error of its own), so the transcript
+   * shows three actuator calls and the actuator's state file accounts for two. Two independent
+   * defences each fault the attempt: #769's account check (`checkActuatorAccount`, the
+   * transport's rule) and #796's missing clean-shutdown marker (`assertHcuHeld`).
+   */
+  const grant = (tool: string) => {
+    const name = ACTUATOR_GRANTS.find((g) => g.endsWith(`__${tool}`));
+    if (name === undefined) throw new Error(tool);
+    return name;
+  };
+  const transcript = (tools: readonly string[]) =>
+    verboseOutput(
+      JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "NOT DONE" }),
+      tools.map(grant),
+    );
+  const account = (trialDir: string, tools: readonly string[]) => {
+    try {
+      checkActuatorAccount(
+        readActuatorStateFile(join(trialDir, ACTUATOR_STATE_FILE)),
+        transcriptToolCalls(transcript(tools)),
+      );
+      return "accounted";
+    } catch (error) {
+      if (!(error instanceof HarnessFault)) throw error;
+      return error;
+    }
+  };
+
+  for (const end of ["SIGTERM", "SIGKILL"] as const)
+    it(
+      `#796 + #769: an actuator call after the actuator died (${end}) is a harness fault twice over: the transcript outruns the record, and no closed marker`,
+      T,
+      async () => {
+        const r = await trial(
+          null,
+          [{ call: "screenshot" }, { call: "type_text", args: { x: 1, y: 1, text: "REVISED-1" } }],
+          { end },
+        );
+        expect(r.seen).toEqual(["image", "delivered"]);
+        // The agent then clicked once more: the call the dead actuator never saw.
+        const fault = account(r.trialDir, ["screenshot", "type_text", "click"]);
+        expect(fault).toBeInstanceOf(HarnessFault);
+        expect((fault as HarnessFault).harnessClass).toBe("transport-error");
+        expect((fault as HarnessFault).message).toBe(
+          "the actuator's record accounts for 2 call(s), the transcript shows 3",
+        );
+        // Independently, the session record never says closed.
+        expect(r.record).toEqual({ state: "held" });
+        expect(isNotClosedFault(r)).toBe(true);
+      },
+    );
+
+  it(
+    "#796 + #769 (control): a clean shutdown whose record accounts for every transcript call is accepted by both checks",
+    T,
+    async () => {
+      const r = await trial(null, [
+        { call: "screenshot" },
+        { call: "type_text", args: { x: 1, y: 1, text: "REVISED-1" } },
+      ]);
+      expect(account(r.trialDir, ["screenshot", "type_text"])).toBe("accounted");
+      expect(r.record).toEqual({ state: "closed" });
+      expect(r.verdict).toBe("accepted");
+      // The shutdown probe is the harness's own screenshot, never a counted agent call.
+      expect(readActuatorStateFile(join(r.trialDir, ACTUATOR_STATE_FILE))).toMatchObject({
+        calls: 2,
+        screenshots: 1,
+      });
+    },
+  );
+
+  /**
+   * #799 round 2, B1 (round-1 verdict): Claude Code restarts the actuator. The first one (A)
+   * served a screenshot and a click (`held`); a second one (B) starts in the same trial
+   * directory, records `lost` (`restart`, then `crash` when its state file already exists) and
+   * exits 1: the agent has no GUI tools from then on. A's later writes (its clean end's
+   * `closed`, or `held` for a call it answers after B started) must never replace B's loss:
+   * the record file ITSELF ends `lost`, and the trial is a harness fault decided before the
+   * backstop. `checkActuatorAccount` alone would pass (the agent, toolless, made no more
+   * calls), so the record is the only defence here. The probe gate (`holdProbe`) makes the
+   * timing deterministic; nothing is live.
+   */
+  const assertRestartIsFault = (
+    r: Awaited<ReturnType<typeof trial>>,
+    firstAliveWhenSecondExited: boolean,
+  ) => {
+    expect(r.restarts).toHaveLength(1);
+    expect(r.restarts[0]).toEqual({
+      code: 1,
+      firstAlive: firstAliveWhenSecondExited,
+      record: "lost",
+    });
+    expect(r.finalRawState).toBe("lost");
+    expect(r.record).toEqual({ state: "lost", cause: "restart" });
+    expect(isOwnSessionFault(r.verdict)).toBe(true);
+    expect(r.lines).toEqual([HCU_LOSS_LOG("restart")]);
+    // Decided by the record: the fresh-session backstop was never consulted.
+    expect(r.sshNames).toHaveLength(1);
+    expect(account(r.trialDir, ["screenshot", "click"])).toBe("accounted");
+  };
+
+  for (const at of ["200ms", "during-probe", "after-exit"] as const)
+    it(
+      `B1: a second actuator starts ${at === "200ms" ? "200 ms after the first one's stdin closed (the verifier's reproduction)" : at === "during-probe" ? "while the first one's shutdown probe is in flight" : "after the first one wrote closed and exited"}: the record ends lost, a harness fault`,
+      T,
+      async () => {
+        const r = await trial({ holdProbe: true }, [{ call: "screenshot" }, click(1)], {
+          restartAtEnd: at,
+        });
+        expect(r.seen).toEqual(["image", "delivered"]);
+        assertRestartIsFault(r, at !== "after-exit");
+      },
+    );
+
+  it(
+    "B1: a second actuator starts BEFORE the first one's input ends: the record ends lost, a harness fault",
+    T,
+    async () => {
+      const r = await trial(null, [{ call: "screenshot" }, click(1), { restart: true }]);
+      expect(r.seen).toEqual(["image", "delivered"]);
+      assertRestartIsFault(r, true);
+    },
+  );
+
+  it(
+    "B1: the first actuator answers a call that was in flight when the second one started: its held never replaces the loss",
+    T,
+    async () => {
+      const r = await trial({ holdAction: true }, [
+        { call: "screenshot" },
+        { inflight: "click", args: { x: 1, y: 1 } },
+        { restart: true },
+        { release: "release-action" },
+      ]);
+      expect(r.seen).toEqual(["image"]);
+      assertRestartIsFault(r, true);
+      // A's own post-action screenshot did run on its session after B's loss was recorded.
+      expect(r.guiOf(1).map((g) => g.type)).toEqual([
+        "screenshot",
+        "click",
+        "screenshot",
+        "screenshot",
+      ]);
+    },
+  );
+
+  it(
+    "round-1 death point: the actuator is killed while its shutdown probe is in flight: held, a harness fault",
+    T,
+    async () => {
+      const r = await trial({ holdProbe: true }, [{ call: "screenshot" }, click(1)], {
+        killDuringProbe: true,
+      });
+      expect(r.seen).toEqual(["image", "delivered"]);
+      expect(r.record).toEqual({ state: "held" });
+      expect(r.finalRawState).toBe("held");
+      expect(isNotClosedFault(r)).toBe(true);
     },
   );
 
@@ -799,19 +1283,59 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
     // What is enforced, each pinned by a test above.
     expect(runbook).toContain("over a NEW session");
     expect(runbook).toContain("It is NOT a check of the agent's own session");
-    expect(runbook).toContain("only if the record says exactly `held`, or exactly `idle`");
     expect(runbook).toContain("(`session-exit`");
-    expect(runbook).toContain("Not covered:");
+    // #796: the open residual #767 stated is closed, and the runbook says what is enforced now.
+    expect(runbook).not.toContain("OPEN RESIDUAL (#767 round-3 B3");
+    expect(runbook).not.toMatch(/OPEN RESIDUAL[^.]*#796/);
+    expect(runbook).not.toContain("only if the record says exactly `held`, or exactly `idle`");
+    expect(runbook).not.toMatch(/Until #796 merges, no measured Windows trial counts/);
+    expect(runbook).toContain(
+      "accepts the agent's outcome only if the record says exactly `closed`",
+    );
+    expect(runbook).toContain("No signal or exit handler writes it");
+    expect(runbook).toContain("`held` or `idle` (`not-closed`");
+    expect(runbook).toContain("The gate on measured Windows trials that #767 left open is closed");
+    expect(runbook).toContain("EVERY trial, healthy ones included, is a harness fault");
+    expect(runbook).toContain("(the shutdown probe; a failure records `lost`, `screenshot`)");
+    // #799 round 2, B1 (round-1 verdict): "`lost` is final" and "never over `lost`" held only
+    // in one process's memory. The runbook now states the on-disk rule the B1 tests above run.
+    expect(runbook).not.toContain("`lost` is final.");
+    expect(runbook).not.toContain(
+      "never over `unconfirmed` or `lost`, and nothing is written after it",
+    );
+    expect(runbook).toContain("A loss is final on disk, across actuator processes (#799 round 2)");
+    expect(runbook).toContain(
+      "an older actuator's later `held` or `closed` never replaces a newer one's `lost`",
+    );
+    expect(runbook).toContain(
+      "`closed` and there is no loss marker (a marker in any form is `lost`)",
+    );
+    // Round-1 verdict N2: the one direction that does not fail closed is stated, not hidden.
+    expect(runbook).toContain("One direction does NOT fail closed: an EARLY close.");
   });
 
-  it("round-2 X3: every record but held or idle is the fault, without the backstop (lost of every cause, unconfirmed, missing)", async () => {
+  it("round-2 X3, #796: every record but closed is the fault, without the backstop (held, idle, lost of every cause, unconfirmed, missing)", async () => {
+    /** #799 round 2: a plain state is well formed only with exactly one valid `instance`. */
+    const fixture = (state: string) =>
+      JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state, instance: "1-0123456789abcdef" });
     const records: [string | null, string][] = [
       ...HCU_LOSS_CAUSES.map((cause): [string, string] => [
         JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "lost", cause }),
         cause,
       ]),
-      [JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "unconfirmed" }), "unconfirmed"],
+      [fixture("unconfirmed"), "unconfirmed"],
+      // #796: the last states a LIVE actuator wrote, with no clean end after them.
+      [fixture("held"), "not-closed"],
+      [fixture("idle"), "not-closed"],
+      // #799 round 2: a closed record without its writer's instance is not closed.
+      [JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "closed" }), "unknown"],
       [JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "serving" }), "unknown"],
+      [JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "CLOSED" }), "unknown"],
+      [
+        JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state: "closed", after: "held" }),
+        "unknown",
+      ],
+      [JSON.stringify({ schema: "other/1", state: "closed" }), "unknown"],
       [null, "no-record"],
     ];
     for (const [text, cause] of records) {
@@ -842,13 +1366,10 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
       expect(lines).toEqual([HCU_LOSS_LOG(cause)]);
       expect(confirms).toBe(0);
     }
-    // held and idle reach the backstop, and its failure is the same fault.
-    for (const state of ["held", "idle"]) {
+    // Only closed reaches the backstop, and its failure is the same fault.
+    for (const state of ["closed"]) {
       const d = mkdtempSync(join(tmpdir(), "hcu-held-"));
-      writeFileSync(
-        join(d, HCU_ACTUATOR_RECORD),
-        JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state }),
-      );
+      writeFileSync(join(d, HCU_ACTUATOR_RECORD), fixture(state));
       await expect(
         assertHcuHeld(d, null, { confirmHcu: async () => {} }, () => {}),
       ).resolves.toBeUndefined();

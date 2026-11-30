@@ -23,8 +23,9 @@
  * trial directory): `idle` at start, `unconfirmed` before it opens its HCU session and before
  * each action, `held` after a screenshot succeeds on that same session (it takes one after
  * every action, before replying), and `lost` the moment HCU is lost mid-trial, including the
- * moment its own session ends (`src/pilot/hcu-actuator-record.ts`). The harness reads it after
- * the agent stopped.
+ * moment its own session ends (`src/pilot/hcu-actuator-record.ts`). #796: when its input ends
+ * cleanly it takes one shutdown screenshot on its own session and writes the final `closed`.
+ * The harness reads the record after the agent stopped and accepts only `closed`.
  */
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
@@ -75,7 +76,7 @@ if (!isHcuAttachCommand(hcuCommand)) {
 // is already there means this actuator is a restart within the trial, which is itself a loss.
 const record = startActuatorRecord(process.cwd());
 // #743 round 2, B2: an actuator that dies after this point records `lost` (cause `crash`)
-// before it exits, so the record never says `serving` for a dead actuator.
+// before it exits, so the record never says `held` or `idle` for a crashed actuator.
 latchCrashAsLost(process, record);
 // The harness-facing state record (#742 round 2, B1; `stateFileRecorder`), replaced whole on
 // every change. The first write happens before the server answers anything and creates the file
@@ -109,4 +110,11 @@ const actuator = createActuator(
   },
 );
 await serveActuatorStdio(actuator, process.stdin, process.stdout);
+// #796: the input ENDED (Claude Code closed this server's stdin) and every request was
+// answered. Only here, on the normal path, is the final `closed` written, and only when the
+// shutdown is clean (`Actuator.shutdown`: no loss, tools listed, the shutdown screenshot on the
+// agent's own session ok) and the record says `held` or `idle`. It is written BEFORE the session
+// is closed. No signal or exit handler writes it: an actuator that is killed (SIGTERM, SIGKILL)
+// or never started leaves no `closed`, and the harness faults the attempt.
+if (await actuator.shutdown()) record.markClosed();
 (session as HcuSession | null)?.close();

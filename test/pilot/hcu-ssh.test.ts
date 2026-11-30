@@ -11,6 +11,7 @@ import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { connectHcuGui } from "../../src/baseline/hcu-shell/hcu-gui.ts";
 import { DEFAULT_HCU_GUEST_COMMAND } from "../../src/baseline/hcu-shell-live/live-vm.ts";
+import { mcpStdio } from "../../src/baseline/mcp-stdio.ts";
 import { isHcuAttachCommand } from "../../src/integrity/surface.ts";
 import { ACTUATOR_SERVER_TEMPLATE } from "../../src/pilot/config.ts";
 import { HCU_GUEST_COMMAND, HCU_SESSION_SOCKET } from "../../src/pilot/hcu-actuator.ts";
@@ -170,6 +171,24 @@ describe("the attach form (VM-owner finding on #733, lead ruling 14:00Z)", () =>
       k.stdout.resume();
       await new Promise((r) => setImmediate(r));
       expect(seen).toEqual([1]);
+    });
+
+    it("#797 item 1: the MCP client closing itself (a non-JSON line from HCU, ssh still up) fires onEnd once, and the pending request fails", async () => {
+      const k = child();
+      const s = openHcuSession(k.spawn, HCU_GUEST_COMMAND, "/h");
+      const seen = ends(s);
+      const pending = s.mcp.request("initialize", {}).then(
+        () => "resolved",
+        () => "rejected",
+      );
+      k.stdout.write("not json\n");
+      await new Promise((r) => setImmediate(r));
+      expect(seen).toEqual([1]);
+      // The child never exited and its stdout never ended: only the client's own close told it.
+      k.c.emit("exit", 255, null);
+      expect(seen).toEqual([1]);
+      const bound = new Promise((r) => setTimeout(() => r("pending"), 1000));
+      expect(await Promise.race([pending, bound])).toBe("rejected");
     });
 
     it("the caller's own close() is not an end: no listener fires, before or after the child exits", () => {
@@ -523,5 +542,35 @@ describe("#743 round 2, B2: an ssh that fails at spawn closes the session instea
     const ssh = failingSpawn("ENOENT");
     const message = await settledPromptly(realHcuConfirm(ssh.spawn, "/h", () => {}, 500));
     expect(message).toBe("hcu-lost");
+  });
+});
+
+describe("#799 round 2, N1: mcpStdio tells onClose once, on the first close only", () => {
+  it("two caller closes, then the stream ending: one onClose call", async () => {
+    const stdout = new PassThrough();
+    let told = 0;
+    const mcp = mcpStdio(new PassThrough(), stdout, () => {
+      told += 1;
+    });
+    mcp.close();
+    expect(told).toBe(1);
+    mcp.close();
+    stdout.end();
+    stdout.emit("error", new Error("late"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(told).toBe(1);
+  });
+
+  it("a garbled line closes it and tells onClose once; a later caller close tells nothing", async () => {
+    const stdout = new PassThrough();
+    let told = 0;
+    const mcp = mcpStdio(new PassThrough(), stdout, () => {
+      told += 1;
+    });
+    stdout.write("not json\n");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(told).toBe(1);
+    mcp.close();
+    expect(told).toBe(1);
   });
 });
