@@ -278,6 +278,11 @@ fn tool_defs() -> Vec<Value> {
             "inputSchema": {"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}
         }),
         json!({
+            "name": "observe_screenshot",
+            "description": "Screenshot-only observation (#910): the state version and the screenshot path, nothing else. No accessibility tree, windows, processes or introspection record. Act with clickAt/typeTextGlobal/keyPress.",
+            "inputSchema": {"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}
+        }),
+        json!({
             "name": "act",
             "description": "Perform one action with a three-way outcome: launch, click, typeText, typeTextGlobal, clickAt, keyPress. Use typeTextGlobal/clickAt when the toolkit exposes no accessibility nodes (Tk registers none) and there is no ref to target.",
             "inputSchema": {"type":"object","required":["session_id","action"],"properties":{
@@ -352,6 +357,7 @@ impl Server {
         let out = match name {
             "create" => self.create(&args, params),
             "observe" => self.observe(&args),
+            "observe_screenshot" => self.observe_screenshot(&args),
             "act" => self.act(&args),
             "evidence" => self.evidence(&args),
             "read_file" => self.read_file(&args),
@@ -502,6 +508,14 @@ impl Server {
             "processes_count": obs.processes.len(),
             "screenshot": obs.screenshot_artifact,
         }))
+    }
+
+    /// #910: the screenshot-only arm's observation. Built from an allowlist of fields, so a
+    /// field added to `Observation` later (a tree, windows, app state) never reaches it.
+    fn observe_screenshot(&mut self, args: &Value) -> Result<Value, (i64, String)> {
+        let s = self.session(args)?;
+        let obs = s.observe().map_err(|e| (-32000, e.to_string()))?;
+        Ok(screenshot_only_reply(&obs))
     }
 
     fn act(&mut self, args: &Value) -> Result<Value, (i64, String)> {
@@ -672,6 +686,58 @@ fn outcome_json(outcome: &myco_rt_core::ops::ActionOutcome) -> Value {
     }
 }
 
+/// The `observe_screenshot` reply (#910): exactly `ok`, `state_version` and `screenshot`.
+/// Track I's screenshot-only arm is granted this tool instead of `observe`, so it can never
+/// receive the accessibility tree, windows, processes or the introspection record.
+fn screenshot_only_reply(obs: &myco_rt_core::Observation) -> Value {
+    json!({
+        "ok": true,
+        "state_version": obs.state_version.0,
+        "screenshot": obs.screenshot_artifact,
+    })
+}
+
+#[cfg(test)]
+mod screenshot_only_tests {
+    use super::*;
+    use myco_rt_core::ops::{ProcessInfo, WindowInfo};
+    use myco_rt_core::StateVersion;
+
+    fn rich_observation() -> myco_rt_core::Observation {
+        myco_rt_core::Observation {
+            state_version: StateVersion(7),
+            a11y_tree: json!({"role": "desktop", "children": [{"role": "text", "name": "A1"}], "introspection": {"entry": "x"}}),
+            screenshot_artifact: Some("/runs/s/obs-7.png".into()),
+            processes: vec![ProcessInfo { pid: 1, name: "soffice".into() }],
+            windows: vec![WindowInfo { id: "1".into(), title: "Budget.xlsx".into(), pid: 1 }],
+        }
+    }
+
+    #[test]
+    fn reply_carries_only_the_version_and_the_screenshot() {
+        let r = screenshot_only_reply(&rich_observation());
+        let mut keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["ok", "screenshot", "state_version"]);
+        assert_eq!(r["state_version"], 7);
+        assert_eq!(r["screenshot"], "/runs/s/obs-7.png");
+        let text = r.to_string();
+        for leaked in ["a11y_tree", "desktop", "introspection", "Budget.xlsx", "soffice", "windows"] {
+            assert!(!text.contains(leaked), "screenshot-only reply leaked {leaked}: {text}");
+        }
+    }
+
+    #[test]
+    fn observe_screenshot_is_listed_and_needs_a_session() {
+        let mut s = Server { sessions: HashMap::new(), workspace: Ok(PathBuf::from(".")), next_id: 1, progress: None, pinned_session: None };
+        let line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"observe_screenshot","arguments":{"session_id":"nope"}}}"#;
+        let r: Value = serde_json::from_str(&handle_line(&mut s, line).unwrap()).unwrap();
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("unknown tool"), "{text}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,14 +838,15 @@ mod tests {
             .collect();
         names.sort_unstable();
         // The six-op core, plus the extension ops: RT-015's opt-in read_file and
-        // RT-016's launch_process/kill_process/relaunch_process. Any other addition must be a
-        // deliberate decision recorded here, not drift.
+        // RT-016's launch_process/kill_process/relaunch_process, and #910's tree-free
+        // observe_screenshot. Any other addition must be a deliberate decision recorded here,
+        // not drift.
         assert_eq!(
             names,
             vec![
                 "act", "create", "destroy", "evidence", "kill_process",
-                "launch_process", "observe", "read_file", "relaunch_process", "reset",
-                "write_file"
+                "launch_process", "observe", "observe_screenshot", "read_file",
+                "relaunch_process", "reset", "write_file"
             ]
         );
     }
@@ -1609,6 +1676,7 @@ mod schema_contract_tests {
         ("create", "allow_write", false),
         ("create", "introspection_file", false),
         ("observe", "session_id", true),
+        ("observe_screenshot", "session_id", true),
         ("act", "session_id", true),
         ("act", "action", true),
         ("evidence", "session_id", true),
