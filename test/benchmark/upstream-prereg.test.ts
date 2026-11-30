@@ -688,6 +688,16 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
         allRows(() => ({ simulated: false })),
       ).verdict,
     ).toBe("shown");
+    // #954: a row from the one-trial plumbing mode is never evidence; any `plumbing` key
+    // refuses it, `false` included, on an otherwise shown analysis.
+    for (const plumbing of [true, false, "plumbing, not evidence", null])
+      expect(
+        analyze(
+          ruled(),
+          allRows((_, i) => (i === 1 ? { plumbing } : {})),
+        ).reasons,
+        String(plumbing),
+      ).toEqual(["PLUMBING_ROW"]);
     expect(
       analyze(
         ruled(),

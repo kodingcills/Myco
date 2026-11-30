@@ -158,7 +158,10 @@ until the gap is closed or the lead rules on it.
   `mm_agents/anthropic/utils.py`, so it needs an API key or cloud credentials. This conflicts
   with M2's $0-API rule (Claude Ultra plan) and is the pending ruling `model-access`. Under
   the secret rules, any key is loaded from a file at the point of use and never passed in
-  argv or the environment of a Myco process. The parity harness uses no model.
+  argv or the environment of a Myco process. The parity harness uses no model. A $0 route
+  exists but is not wired into the pinned runner (#954; `gate-hook.md`, "The $0 model
+  route"): headless Claude Code on the Ultra plan, which reaches the model through Claude
+  Code's own subscription login and is never given an API key.
 - **Fleet image build:** `github.com` (OSWorld at the pin, for the controller server), the
   Ubuntu apt archive and PyPI (hash-pinned). The reference image needs `huggingface.co`
   (12.29 GB), only after the OK.

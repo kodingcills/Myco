@@ -17,6 +17,7 @@
  *    frozen, has a pending lead ruling, any field still says PENDING, or its image is not
  *    pinned by digest;
  *  - no parity assessment for this record's sample has passed;
+ *  - any row carries a `plumbing` key (#954: the one-trial plumbing mode, `./plumbing.ts`);
  *  - a row is not LIVE, is simulated (`simulated` present and not exactly false), or was not
  *    graded by the upstream evaluate path at the pin (the MOCK metric runner's
  *    `upstream-metric-mock/1` is refused like any other grader);
@@ -116,6 +117,11 @@ export interface PublicR1Row {
   readonly gateVerdict: "verified" | "refuted" | "uncertain" | null;
   /** Refused as simulated unless absent or exactly false. */
   readonly simulated?: unknown;
+  /**
+   * A plumbing row (#954 item 3, `./plumbing.ts`). Any value, `false` included, refuses the
+   * row: a plumbing check is never evidence.
+   */
+  readonly plumbing?: unknown;
   /**
    * Arm self-check only (#817): the probe status the hook recorded for the episode's one dump
    * call (`ok`, `isolation-unavailable`, `denied: <event>`, `failed`), or `none` when the agent
@@ -355,6 +361,9 @@ export function analyzePublicR1(
   if (rows.some((r) => r.label !== "LIVE")) reasons.push("NON_LIVE_ROW");
   if (rows.some((r) => r.simulated !== undefined && r.simulated !== false))
     reasons.push("SIMULATED_ROW");
+  // #954: a row from the one-trial plumbing mode is never evidence, whatever else it says.
+  if (rows.some((r) => r !== null && typeof r === "object" && Object.hasOwn(r, "plumbing")))
+    reasons.push("PLUMBING_ROW");
   if (rows.some((r) => r.graderVersion !== OSWORLD_EVALUATE_GRADER))
     reasons.push("NOT_UPSTREAM_EVALUATE_GRADED");
   if (rows.some((r) => !(R1_ARMS as readonly string[]).includes(r.arm)))

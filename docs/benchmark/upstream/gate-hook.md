@@ -397,6 +397,81 @@ three).
   Not implemented at this head (removed in round 2); running it needs that arm restored and
   re-tested. **117 extra trials if run.**
 
+## The $0 model route, persisted decisions and the plumbing mode (#954)
+
+These three pieces unblock the #756 plumbing check on this path. None of them runs anything
+live; the trial itself waits on the lead decisions listed at the end of this section.
+
+**The $0 model route** (`src/osworld-route/`, item 1). The pinned runner's `AnthropicAgent`
+calls the paid API, so it is not allowed.
+
+- `myco_claude_code_agent.py#ClaudeCodeAgent` takes its place in OSWorld's own loop. It has
+  the same runner-facing contract: `reset`, `predict(instruction, obs)`, and a `messages`
+  list the hook appends its one feedback message to.
+- It drives one headless Claude Code session per episode on the Ultra plan.
+- Each `computer` call becomes one OSWorld action in the stock agent's shape, which the loop
+  hands to `env.step`. The reply carries the next screenshot.
+- A turn without a tool call is `DONE`, as with `AnthropicAgent`. A refused DONE's feedback
+  goes to the same live session over stdin (stream-json).
+- The tools come from the `myco-osworld` shim (`myco_osworld_shim.py`), exactly `screenshot`
+  and `computer`. This is Track I's shim design (#856 ruling 1, PR #875), not a second one.
+  Its contract and launch audit live in `src/integrity/osworld-shim.ts`, where both paths can
+  import them.
+- **Arm parity is unchanged:** every arm runs the same route. Only the hook's DONE handling
+  differs.
+- **Never the paid API:** the `claude` process gets allowlisted, non-secret environment names
+  only. Every name that would route Claude Code to the API, Bedrock or Vertex is left out, and
+  a launch that still holds one is refused.
+- **Harness faults:** a session that exits, errors or times out raises `HarnessFault`. It is
+  never turned into a DONE or a FAIL.
+- **Not wired into the pinned runner.** Swapping the runner's agent needs a patch hunk, and
+  that changes `OSWORLD_HARNESS.patchedAgentRunnerSha256`. Re-pinning it needs a fresh OSWorld
+  clone at the pin. Whether this route is the R1 path's model access at all is lead
+  decision (a). Until then the runner patch, and so the R1 harness, are exactly as
+  pre-registered.
+
+**Persisted gate decisions** (item 2).
+
+- `DoneGate` hands each DONE decision to the run's recorder before the decision takes effect.
+  The hook itself still does no file access.
+- `wrap_agent` refuses an episode without a recorder. It takes one from
+  `agent.myco_bind_trial(task_id, run_id)`, which the route provides.
+- The recorder is `src/osworld-route/myco_run_record.py`. It writes
+  `<run_dir>/myco-decisions/<run_id>.jsonl`, appended and fsynced, one line per decision.
+  - Gate-arm lines use the plumbing check's gate-check shape (`myco.pilot.gate-check/1`:
+    `apiVersion`, `taskId`, `runId`, `verdict`, `accepted`, `reasonCodes`), plus `arm` and
+    `seq`.
+  - Self-check lines carry their status, codes and probe status.
+  - Lines are codes only: no prose and no corrections.
+- A recorder is bound to one trial. It refuses another trial, a decision out of order, any
+  field outside the closed shapes, and an existing file.
+- A decision it cannot persist ends the episode (`DecisionNotRecorded`), as a harness fault.
+
+**The plumbing mode** (item 3, `src/benchmark/upstream/plumbing.ts`,
+`scripts/osworld-plumbing.ts`).
+
+- `plan` writes a new run directory: the manifest (`plumbing: true`, "plumbing, not
+  evidence"), OSWorld's one-task meta file, and the route file.
+- It plans exactly one pinned Impress task that downloads no asset (`ef9d12bd…` by default,
+  or `2cd43775…`), in the gated arm, on the $0 route.
+- The step cap is a plumbing-only input, never the R1 budget.
+- `plan` starts nothing.
+- `check` shows #756 (a), (b) and (c) from recorded fields only:
+  - (a) a desktop action before the DONE in OSWorld's `traj.jsonl`;
+  - (b) every persisted check is a bound `myco.gate/v1` decision with its codes, under the
+    Windows plumbing check's decision rule;
+  - (c) a score from OSWorld's `env.evaluate()` read by the R1 grader under the pinned stamp.
+- Plumbing rows are refused by `analyzePublicR1` (`PLUMBING_ROW`) and by `plumbingRowsError`
+  in every benchmark check and pack.
+
+**Waiting on the lead (#954), not decided here:**
+
+- (a) model access for the R1 path, and with it the runner wiring;
+- (b) the step cap and timeout;
+- (c) the asset licence;
+- (d) the gate oracle for arm (b), and a Linux runner host for arm (c);
+- (e) the fleet image.
+
 ## The gate's oracle (pending ruling `gate-oracle`; the main build item)
 
 Today the gate has no oracle family for OSWorld LibreOffice end states. The constraint,

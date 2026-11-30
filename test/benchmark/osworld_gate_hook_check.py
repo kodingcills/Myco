@@ -444,6 +444,13 @@ class FakeAgent:
         self.predicts = 0
         self.max_steps = 10
         self.env = env
+        self.recorded = []
+
+    def myco_bind_trial(self, task_id, run_id):
+        """As the $0 adapter does: bind this trial and supply the run's decision recorder (#954;
+        wrap_agent refuses an episode without one). Recording is covered in
+        test/benchmark/osworld-claude-code.test.ts."""
+        return self.recorded.append
 
     def reset(self, *args, **kwargs):
         self.resets += 1
