@@ -338,6 +338,20 @@ describe("committed fleet throughput artifact", () => {
       },
       "COUNTED",
     ],
+    // The general count rule, apart from the linux-plain one: on another backend a row with
+    // any disqualifier is still never counted (summary kept in step).
+    [
+      "a non-linux-plain row with a disqualifier counted as verified",
+      (a) => {
+        (a as { backend: string }).backend = "fake";
+        const r = a.levels[0]!.rows[0]!;
+        expect(r.gate).toBe("verified");
+        expect(r.disqualifiers).toEqual(["shared-host-dirs"]);
+        r.countedVerified = true;
+        a.points[0] = recomputePoints(a.levels)[0]!;
+      },
+      "COUNTED",
+    ],
     // N4: a linux-plain row (shared-host-dirs) is never counted.
     [
       "a shared-host-dirs row counted as verified",
