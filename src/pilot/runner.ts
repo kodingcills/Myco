@@ -82,6 +82,7 @@ import {
   type TransportPhases,
 } from "./phase-timing.ts";
 import { GATE_CHECK_FILE, gateCheckRecord } from "./plumbing.ts";
+import { SIMULATED_FILE } from "./simulated-marker.ts";
 
 /**
  * Why a run stopped fail-closed, with no retry loop (TIF-274 live driver). `auth`: the CLI's
@@ -287,7 +288,7 @@ export interface PilotRunResult {
 export const SIMULATED_PLANNER_PREFIX = "simulated:";
 export const PAUSE_FILE = "PAUSE";
 export const LOCK_FILE = "pilot.lock";
-export const SIMULATED_FILE = "SIMULATED";
+export { SIMULATED_FILE };
 
 const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 

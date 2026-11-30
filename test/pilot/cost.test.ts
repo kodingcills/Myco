@@ -15,7 +15,8 @@ import {
   PROGRESS_FILE,
   pilotStatus,
 } from "../../src/pilot/ledger.ts";
-import { dryRun, ROOT, tmp } from "./helpers.ts";
+import { dryRun } from "./dry-run-helper.ts";
+import { ROOT, tmp } from "./helpers.ts";
 
 const usage = {
   inputTokens: 1_000_000,

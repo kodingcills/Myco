@@ -47,7 +47,7 @@ import {
   loadLedger,
   PROGRESS_FILE,
 } from "../pilot/ledger.ts";
-import { SIMULATED_FILE } from "../pilot/runner.ts";
+import { SIMULATED_FILE } from "../pilot/simulated-marker.ts";
 import { ProofExportError, type ProofRunInput, type ProofStep } from "./bundle.ts";
 import { CLOSED_ID } from "./closed.ts";
 import { parseLedgerJsonl, sha256Hex, verifyLedgerChain } from "./ledger.ts";

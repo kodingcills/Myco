@@ -1,13 +1,13 @@
 /**
- * Shared fixtures for the pilot tests: the published fc-v1 task set, the reviewed config,
- * a private temp run directory and a dry run on a virtual clock. No model, no `claude`, no VM.
+ * Shared fixtures for the pilot tests: the published fc-v1 task set, the reviewed config and
+ * a private temp run directory (the dry run is in its own module, see `config` below). No
+ * model, no `claude`, no VM.
  */
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PILOT_MODEL } from "../../src/pilot/claude-cli.ts";
 import { DEFAULT_PACING, type PacingConfig, pilotConfig } from "../../src/pilot/config.ts";
-import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../../src/pilot/dry-run.ts";
 import {
   ACTION_BUDGET,
   ACTUATOR_SERVER_NAME,
@@ -15,7 +15,6 @@ import {
   type ActuatorState,
 } from "../../src/pilot/hcu-actuator.ts";
 import { publishedTasks } from "../../src/pilot/reviewed.ts";
-import { type PilotDriver, runPilot } from "../../src/pilot/runner.ts";
 
 export const ROOT = resolve(import.meta.dirname, "..", "..");
 
@@ -259,27 +258,6 @@ export function config(pacing: Partial<PacingConfig> = {}) {
   return pilotConfig(PUBLISHED, { ...DEFAULT_PACING, ...pacing });
 }
 
-export async function dryRun(
-  outDir: string,
-  opts: {
-    driver?: PilotDriver;
-    pacing?: Partial<PacingConfig>;
-    clock?: ReturnType<typeof virtualClock>;
-    log?: string[];
-  } = {},
-) {
-  const clock = opts.clock ?? virtualClock();
-  const result = await runPilot({
-    config: config(opts.pacing),
-    published: PUBLISHED,
-    outDir,
-    repoRoot: ROOT,
-    oracleSources: SOURCES,
-    driver: opts.driver ?? fakeDriver(),
-    plannerModelId: PILOT_DRY_RUN_PLANNER,
-    sleep: clock.sleep,
-    now: clock.now,
-    log: (l) => opts.log?.push(l),
-  });
-  return { result, clock };
-}
+// `dryRun`, the one fixture that runs the runner, lives in its own module beside this one:
+// this module must not load the runner, or every pilot test reaches it (#830). Naming that
+// module's file here would count as a reach too (the CI planner follows file names).

@@ -30,9 +30,9 @@ import {
 } from "../../src/pilot/phase-timing.ts";
 import { HarnessFault, runPilot } from "../../src/pilot/runner.ts";
 import { type GuestChannel, liveVmDriver, type VmBackend } from "../../src/pilot/vm-capture.ts";
+import { dryRun } from "./dry-run-helper.ts";
 import {
   config,
-  dryRun,
   fakeActuatorState,
   PUBLISHED,
   ROOT,
