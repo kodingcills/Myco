@@ -1940,8 +1940,12 @@ POST_MERGE_JOBS = {
 }
 # The sixth required check lives in its own workflow.
 REQUIRED_ALL = REQUIRED | {"attribution guard"}
-# Events on which a job's result can be read as a pull request's check.
-PR_EVENTS = {"pull_request", "pull_request_target"}
+# The only triggers that keep a workflow off the pull request path (round-1 N1): an
+# allow-list, not a deny-list of PR events, so `workflow_run`, `workflow_call`,
+# `workflow_dispatch`, `merge_group` or any other event counts as reachable from a PR.
+# `push` must be limited to main (path filters only narrow it); `schedule` is nightly.
+OFF_PR_EVENTS = {"push", "schedule"}
+OFF_PR_PUSH_KEYS = {"branches", "paths", "paths-ignore"}
 
 # Every required check's workflow triggers and job `if`, exactly as they were before the
 # macOS queue relief. A required check must not gain (or lose) a trigger condition.
@@ -1982,12 +1986,98 @@ def all_workflows():
     return out
 
 
+def off_pr_path(doc):
+    """True only when every trigger of the workflow is a push to main or a schedule."""
+    on = workflow_triggers(doc)
+    if not on or set(on) - OFF_PR_EVENTS:
+        return False
+    if "push" in on:
+        push = on["push"]
+        if not isinstance(push, dict) or set(push) - OFF_PR_PUSH_KEYS or push.get("branches") != ["main"]:
+            return False
+    return True
+
+
+class UnresolvedRunner(AssertionError):
+    """A `runs-on` that cannot be reduced to literal labels: fail closed (round-1 D1)."""
+
+
+MATRIX_REF = re.compile(r"^\$\{\{\s*matrix\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}$")
+
+
+def matrix_values(job, key):
+    """Every value `matrix.<key>` can take: the key's list plus every `include` entry's value.
+
+    `exclude` only removes combinations, so it is ignored (the result is a superset).
+    """
+    matrix = (job.get("strategy") or {}).get("matrix")
+    if matrix is None:
+        raise UnresolvedRunner(f"runs-on uses matrix.{key} but the job has no matrix")
+    if not isinstance(matrix, dict):
+        raise UnresolvedRunner(f"matrix is an expression, not a literal: {matrix!r}")
+    values = []
+    if key in matrix:
+        own = matrix[key]
+        if not isinstance(own, list):
+            raise UnresolvedRunner(f"matrix.{key} is not a literal list: {own!r}")
+        values.extend(own)
+    include = matrix.get("include") or []
+    if not isinstance(include, list):
+        raise UnresolvedRunner(f"matrix.include is not a literal list: {include!r}")
+    for entry in include:
+        if not isinstance(entry, dict):
+            raise UnresolvedRunner(f"matrix.include entry is not a mapping: {entry!r}")
+        if key in entry:
+            values.append(entry[key])
+    if not values:
+        raise UnresolvedRunner(f"matrix.{key} has no value")
+    out = set()
+    for v in values:
+        labels = v if isinstance(v, list) else [v]
+        for label in labels:
+            if not isinstance(label, str) or "${{" in label:
+                raise UnresolvedRunner(f"matrix.{key} value is not a literal label: {label!r}")
+            out.add(label)
+    return out
+
+
 def job_runners(job):
-    runs_on = job.get("runs-on")
-    oses = (job.get("strategy") or {}).get("matrix", {}).get("os") or []
-    if runs_on == "${{ matrix.os }}":
-        return set(oses)
-    return {runs_on} if isinstance(runs_on, str) else set(runs_on or [])
+    """Every runner label a job can run on, resolved through any matrix key and `include`.
+
+    Raises UnresolvedRunner for anything that is not a literal label or a plain
+    `${{ matrix.<key> }}` reference, so an unreadable runner can never pass as "not macOS".
+    A job that calls a reusable workflow in this repo has no runner of its own: the called
+    file is read as a workflow in its own right.
+    """
+    if "runs-on" not in job:
+        uses = job.get("uses")
+        if isinstance(uses, str) and uses.startswith("./.github/workflows/"):
+            return set()
+        raise UnresolvedRunner(f"job has no runs-on: {job!r}")
+    runs_on = job["runs-on"]
+    if isinstance(runs_on, dict):
+        if set(runs_on) - {"group", "labels"} or "labels" not in runs_on:
+            raise UnresolvedRunner(f"runs-on mapping without literal labels: {runs_on!r}")
+        runs_on = runs_on["labels"]
+    entries = runs_on if isinstance(runs_on, list) else [runs_on]
+    if not entries:
+        raise UnresolvedRunner("runs-on is empty")
+    out = set()
+    for entry in entries:
+        if not isinstance(entry, str) or not entry:
+            raise UnresolvedRunner(f"runs-on entry is not a string: {entry!r}")
+        if "${{" in entry:
+            ref = MATRIX_REF.match(entry.strip())
+            if not ref:
+                raise UnresolvedRunner(f"runs-on expression is not a plain matrix reference: {entry!r}")
+            out |= matrix_values(job, ref.group(1))
+        else:
+            out.add(entry)
+    return out
+
+
+def is_macos(label):
+    return str(label).lower().startswith("macos")
 
 
 class MacosPostMerge(unittest.TestCase):
@@ -2024,6 +2114,12 @@ class MacosPostMerge(unittest.TestCase):
                 self.assertNotIn(k, job, (key, k))
             for step in job["steps"]:
                 self.assertNotIn("continue-on-error", step, (key, step))
+                # A step `if` could skip the test and leave the job green (round-1 D2, V4;
+                # the required ubuntu `agent` job's `if: env.RUN == 'true'` is never true
+                # here). The one allowed: the artifact upload runs `always()`.
+                if "if" in step:
+                    self.assertTrue(str(step.get("uses", "")).startswith("actions/upload-artifact@"), (key, step))
+                    self.assertEqual(step["if"], "always()", (key, step))
         for f, doc in self.workflows.items():
             if f == "macos-post-merge.yml":
                 continue
@@ -2032,15 +2128,22 @@ class MacosPostMerge(unittest.TestCase):
             self.assertFalse(set(doc["jobs"]) & set(POST_MERGE_JOBS), f)
 
     def test_the_two_jobs_never_run_on_a_pull_request(self):
-        # Wherever a job with one of these names is defined, its workflow has no PR trigger.
+        # Wherever a job with one of these names is defined, its workflow runs only on a
+        # push to main or a schedule.
         seen = set()
         for f, doc in self.workflows.items():
             names = check_names(doc["jobs"])
             for name in POST_MERGE_JOBS.values():
                 if name in names:
                     seen.add(name)
-                    self.assertFalse(set(workflow_triggers(doc)) & PR_EVENTS, (f, name))
+                    self.assertTrue(off_pr_path(doc), (f, name))
         self.assertEqual(seen, set(POST_MERGE_JOBS.values()))
+
+    def test_every_runner_resolves_to_literal_labels(self):
+        # Fail closed: a `runs-on` this file cannot read is an error, never "not macOS".
+        for f, doc in self.workflows.items():
+            for key, job in doc["jobs"].items():
+                self.assertTrue(job_runners(job) or "uses" in job, (f, key))
 
     def test_post_merge_holds_no_required_check(self):
         # So a nightly or main-push failure here can never change a required-check result.
@@ -2048,13 +2151,15 @@ class MacosPostMerge(unittest.TestCase):
 
     def test_on_a_pull_request_macos_runs_only_the_required_check(self):
         # Every macOS job a PR can start: the shards behind `check (macos-latest)`, and the
-        # viewer budget, which runs on a PR only with the `perf` label.
+        # viewer budget, which runs on a PR only with the `perf` label. Any workflow with a
+        # trigger other than a push to main or a schedule counts as reachable from a PR,
+        # and runners are resolved through every matrix key and `include` entry.
         on_pr = set()
         for f, doc in self.workflows.items():
-            if not set(workflow_triggers(doc)) & PR_EVENTS:
+            if off_pr_path(doc):
                 continue
             for key, job in doc["jobs"].items():
-                if any(str(r).startswith("macos") for r in job_runners(job)):
+                if any(is_macos(r) for r in job_runners(job)):
                     on_pr.add((f, key))
         self.assertEqual(on_pr, {("ci.yml", "check-macos-shard"), ("ci.yml", "viewer-perf")})
         self.assertEqual(
@@ -2083,6 +2188,83 @@ class MacosPostMerge(unittest.TestCase):
         self.assertEqual(runs(mac), runs(agent))
         self.assertEqual(runs(mac), ["pip install -e . pytest", "pytest -v"])
         self.assertEqual(mac["defaults"], agent["defaults"])
+
+
+class RunnerResolution(unittest.TestCase):
+    """The helpers behind MacosPostMerge read every runner and trigger shape (round-1 D1, N1)."""
+
+    def test_literal_and_list_runners(self):
+        self.assertEqual(job_runners({"runs-on": "ubuntu-latest"}), {"ubuntu-latest"})
+        self.assertEqual(job_runners({"runs-on": ["macos-15", "arm64"]}), {"macos-15", "arm64"})
+        self.assertEqual(job_runners({"runs-on": {"group": "g", "labels": ["macos-latest"]}}), {"macos-latest"})
+
+    def test_matrix_os(self):
+        job = {"runs-on": "${{ matrix.os }}", "strategy": {"matrix": {"os": ["macos-latest", "ubuntu-latest"]}}}
+        self.assertEqual(job_runners(job), {"macos-latest", "ubuntu-latest"})
+
+    def test_matrix_include_only(self):
+        # Verifier V10.
+        job = {"runs-on": "${{ matrix.os }}", "strategy": {"matrix": {"include": [{"os": "macos-latest"}]}}}
+        self.assertEqual(job_runners(job), {"macos-latest"})
+
+    def test_any_matrix_key(self):
+        # Verifier V10b, and a key list plus include, without spaces in the expression.
+        job = {"runs-on": "${{ matrix.runner }}", "strategy": {"matrix": {"runner": ["macos-latest"]}}}
+        self.assertEqual(job_runners(job), {"macos-latest"})
+        job = {
+            "runs-on": "${{matrix.box}}",
+            "strategy": {"matrix": {"box": ["ubuntu-latest"], "include": [{"box": "macos-14"}, {"other": 1}]}},
+        }
+        self.assertEqual(job_runners(job), {"ubuntu-latest", "macos-14"})
+
+    def test_fails_closed_on_anything_unresolvable(self):
+        bad = [
+            {"runs-on": "${{ github.event_name == 'push' && 'macos-latest' || 'ubuntu-latest' }}"},
+            {"runs-on": "${{ matrix.os }}"},
+            {"runs-on": "${{ matrix.os }}", "strategy": {"matrix": "${{ fromJSON(needs.plan.outputs.m) }}"}},
+            {"runs-on": "${{ matrix.os }}", "strategy": {"matrix": {"runner": ["macos-latest"]}}},
+            {"runs-on": "${{ matrix.os }}", "strategy": {"matrix": {"os": "${{ fromJSON(x) }}"}}},
+            {"runs-on": "${{ matrix.os }}", "strategy": {"matrix": {"include": [{"os": "${{ inputs.os }}"}]}}},
+            {"runs-on": "${{ matrix.os }}", "strategy": {"matrix": {"include": "${{ fromJSON(x) }}"}}},
+            {"runs-on": ["ubuntu-latest", "${{ inputs.extra }}"]},
+            {"runs-on": {"group": "g"}},
+            {"runs-on": []},
+            {"steps": []},
+            {"uses": "someone/else/.github/workflows/mac.yml@v1"},
+        ]
+        for job in bad:
+            with self.assertRaises(UnresolvedRunner, msg=job):
+                job_runners(job)
+        self.assertEqual(job_runners({"uses": "./.github/workflows/local.yml"}), set())
+
+    def test_macos_label_is_case_insensitive(self):
+        self.assertTrue(is_macos("macOS-latest"))
+        self.assertTrue(is_macos("macos-15"))
+        self.assertFalse(is_macos("ubuntu-latest"))
+
+    def test_only_main_pushes_and_schedules_are_off_the_pr_path(self):
+        self.assertTrue(off_pr_path({"on": {"push": {"branches": ["main"]}, "schedule": [{"cron": "1 2 * * *"}]}}))
+        self.assertTrue(off_pr_path({"on": {"schedule": [{"cron": "1 2 * * *"}]}}))
+        self.assertTrue(off_pr_path({"on": {"push": {"branches": ["main"], "paths": ["agent/**"]}}}))
+        on_pr = [
+            # Verifier V8: a run of CI starts this workflow for every PR run.
+            {"on": {"workflow_run": {"workflows": ["CI"], "types": ["completed"]}}},
+            {"on": {"pull_request": None}},
+            {"on": {"pull_request_target": None}},
+            {"on": ["push", "pull_request"]},
+            {"on": "push"},
+            {"on": {"push": None}},
+            {"on": {"push": {"branches": ["main", "dev"]}}},
+            {"on": {"push": {"branches": ["main"], "tags": ["v*"]}}},
+            {"on": {"push": {"branches-ignore": ["x"]}}},
+            {"on": {"workflow_call": None}},
+            {"on": {"workflow_dispatch": None}},
+            {"on": {"merge_group": None}},
+            {"on": {"schedule": [{"cron": "1 2 * * *"}], "issue_comment": None}},
+            {},
+        ]
+        for doc in on_pr:
+            self.assertFalse(off_pr_path(doc), doc)
 
 
 if __name__ == "__main__":

@@ -295,9 +295,15 @@ non-required job on `main` does not block the R1 pilot launch gate,
 **Pins.** `test/ci-hygiene/test_ci_plan.py` (`MacosPostMerge`, run by
 `ci hygiene (workflows)`): the post-merge workflow's triggers are exactly a `main` push and
 one daily `schedule`; the two jobs exist only there, with no `if`, `needs` or
-`continue-on-error`; no workflow with a pull-request trigger defines either name; on a
-pull request the only macOS jobs are the `check` shards and the `perf`-gated viewer
-budget; the post-merge workflow holds no required check; and each required check's
+`continue-on-error`, and no step `if` except the artifact upload's `always()`, so no step
+can skip a test and leave the job green. A workflow counts as off the pull-request path
+only when its triggers are an allow-list: a `push` limited to `main`, and `schedule`
+(any other event, `workflow_run` and `workflow_dispatch` included, counts as reachable from
+a PR). Neither name is defined in a workflow reachable from a PR. In every such workflow
+the only macOS jobs are the `check` shards and the `perf`-gated viewer budget; runners are
+resolved through `runs-on` literals, label lists and every `matrix` key and `include`
+entry, and a `runs-on` that cannot be resolved to literal labels fails the test.
+The post-merge workflow holds no required check; and each required check's
 workflow triggers and job `if` are pinned verbatim, so no required check gains a trigger
 condition.
 
