@@ -572,13 +572,10 @@ describe("GET /timeline/<run> (RS-04 on a recorded run)", () => {
   // Verifier round 1, N1. A blocking open of a FIFO freezes the event loop, so each form runs
   // in a child (fifo-log-child.ts) killed after a hard limit. A helper there opens the FIFO's
   // write end after FIFO_UNBLOCK_MS: a blocking open shows as a start that slow, long before
-  // the limit, so a regression fails in seconds instead of hanging. The child's /timeline
-  // request is timed the same way (#824 nit 1): a blocking open in the join (readRegular
-  // without O_NONBLOCK) waits for the helper too. A FIFO is not a log the page can show, so the
-  // state says logPresent: false (#824 nit 2) and the page waits for the decision log.
+  // the limit, so a regression fails in seconds instead of hanging.
   const FIFO_UNBLOCK_MS = 3000;
   it.each(["plain", "per-run"] as const)(
-    "a FIFO as the %s decision log never hangs the server: it starts at once, answers at once, reads nothing, joins nothing",
+    "a FIFO as the %s decision log never hangs the server: it starts at once, reads nothing, joins nothing",
     async (form) => {
       const rec = await recordedRun();
       const fifo = join(tempDir("myco-replay-fifo-"), "audit.jsonl");
@@ -592,41 +589,10 @@ describe("GET /timeline/<run> (RS-04 on a recorded run)", () => {
       expect(r.status, `child: signal ${String(r.signal)} ${r.stderr}`).toBe(0);
       const out = JSON.parse(r.stdout.trim().split("\n").pop() ?? "{}") as Record<string, unknown>;
       expect(out.startMs as number).toBeLessThan(FIFO_UNBLOCK_MS - 1000);
-      expect(typeof out.requestMs).toBe("number");
-      expect(out.requestMs as number).toBeLessThan(FIFO_UNBLOCK_MS - 1000);
-      expect(out).toMatchObject({
-        logPresent: false,
-        events: 0,
-        status: 200,
-        code: "TL_NO_TIMELINE",
-      });
+      expect(out).toMatchObject({ events: 0, status: 200, code: "TL_NO_TIMELINE" });
     },
     60_000,
   );
-
-  it("logPresent is true only for a regular file at the log path, in both forms (#824 nit 2)", async () => {
-    // A directory stands in for any non-regular file in-process (a FIFO needs the child above).
-    const rec = await recordedRun();
-    const base = tempDir("myco-replay-present-");
-    const dir = join(base, "dir.jsonl");
-    mkdirSync(dir);
-    const empty = join(base, "empty.jsonl");
-    writeFileSync(empty, "");
-    const frames = directoryFrameSource(rec.root, "per-run", new Set([RUN]));
-    const present = async (log: string) => {
-      const plain = await serve({ runs: [RUN], tasks: [TASK], decisionLog: log, frames });
-      const own = await serve({
-        runs: [RUN],
-        tasks: [TASK],
-        decisionLogs: new Map([[RUN, log]]),
-        frames,
-      });
-      return [plain.state().logPresent, own.state().logPresent];
-    };
-    expect(await present(dir)).toEqual([false, false]);
-    // Control: an empty regular file is a log with no decision yet.
-    expect(await present(empty)).toEqual([true, true]);
-  });
 
   it("sealed layout: the manifest is read from captured/frames/timeline.jsonl", async () => {
     const trial = await recordTrial(

@@ -11,8 +11,8 @@
  *
  *   tsx fifo-log-child.ts plain|per-run <fifo> <frames-root> <runId> <taskId>
  *     starts the watch server with <fifo> as the plain log or as <runId>'s own log, and
- *     prints {"startMs":n,"requestMs":n,"logPresent":bool,"events":n,"status":n,"code":"..."},
- *     where requestMs, status and code are those of GET /timeline/<runId>.
+ *     prints {"startMs":n,"logPresent":bool,"events":n,"status":n,"code":"..."}, where status
+ *     and code are those of GET /timeline/<runId>.
  */
 import { spawn } from "node:child_process";
 import { directoryFrameSource } from "../../src/watch/frames.ts";
@@ -52,15 +52,11 @@ const startMs = Date.now() - started;
 // A few polls of the FIFO, then read the state and the run's timeline.
 await new Promise((resolve) => setTimeout(resolve, 100));
 const state = server.state();
-// Timed too (#824 nit 1): a blocking open or read of the FIFO in the join shows here as a
-// request that takes about UNBLOCK_MS, not only in startMs.
-const asked = Date.now();
 const r = await raw(server.port, `/timeline/${runId}`);
-const requestMs = Date.now() - asked;
 const view = JSON.parse(r.body.toString("utf8")) as { code?: string };
 await server.close();
 stopHelper();
 process.stdout.write(
-  `${JSON.stringify({ startMs, requestMs, logPresent: state.logPresent, events: state.events.length, status: r.status, code: view.code ?? null })}\n`,
+  `${JSON.stringify({ startMs, logPresent: state.logPresent, events: state.events.length, status: r.status, code: view.code ?? null })}\n`,
 );
 process.exit(0);

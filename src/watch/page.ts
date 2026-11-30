@@ -137,6 +137,9 @@ export const PAGE_JS = `"use strict";
   }
   var timeline = null;
   var timelineKey = "";
+  // Numbers every /timeline request. A key can come back into use (run-p, run-q, run-p), so
+  // only the request number says which request is the latest (#849 B1).
+  var timelineReq = 0;
   function loadTimeline() {
     // A held timeline is only ever the shown run's: on a run switch it is dropped, so a run
     // seen earlier is never shown from its old view when it is selected again (#824 NB2).
@@ -147,10 +150,11 @@ export const PAGE_JS = `"use strict";
     if (key === timelineKey) return;
     timelineKey = key;
     var want = selected;
-    // An answer is used only while its request is the latest: once the run or the key has
-    // moved on, a late answer (say an older refresh's mock: false arriving after a newer one
-    // failed) is ignored, never shown.
-    var stale = function () { return want !== selected || timelineKey !== key; };
+    var req = ++timelineReq;
+    // An answer is used only while its request is the latest one sent: a superseded request's
+    // late answer (say an older request's mock: false arriving after a newer one with the same
+    // key answered or failed) is ignored, never shown.
+    var stale = function () { return req !== timelineReq || want !== selected; };
     // A failed refresh (non-2xx, unreadable, aborted, or not this run's) drops the held
     // timeline too, so an earlier mock: false never keeps the watermark off; the next state
     // tries again.

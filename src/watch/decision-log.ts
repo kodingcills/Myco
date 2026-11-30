@@ -30,8 +30,6 @@ export class DecisionLogTail {
   private readonly records: unknown[] = [];
   private malformed = 0;
   private present = false;
-  /** Something opened at the path on the last poll, and it was a regular file (#824 nit 2). */
-  private regular = false;
 
   constructor(private readonly path: string) {}
 
@@ -43,15 +41,12 @@ export class DecisionLogTail {
     } catch {
       const changed = this.present;
       this.present = false;
-      this.regular = false;
       return changed;
     }
     let changed = !this.present;
     this.present = true;
     try {
       const stat = fstatSync(fd);
-      if (this.regular !== stat.isFile()) changed = true;
-      this.regular = stat.isFile();
       if (!stat.isFile()) return changed;
       if (stat.size < this.offset) {
         // Truncated or replaced: start over rather than show a mix of two logs.
@@ -113,22 +108,12 @@ export class DecisionLogTail {
     }
   }
 
-  /**
-   * Every complete record read so far, in log order (unvalidated: project before showing).
-   * `present`: something opened at the path. `regular`: and it was a regular file, the only
-   * kind ever read (a FIFO or a directory there is present but never a readable log).
-   */
+  /** Every complete record read so far, in log order (unvalidated: project before showing). */
   snapshot(): {
     readonly present: boolean;
-    readonly regular: boolean;
     readonly records: readonly unknown[];
     readonly malformed: number;
   } {
-    return {
-      present: this.present,
-      regular: this.regular,
-      records: [...this.records],
-      malformed: this.malformed,
-    };
+    return { present: this.present, records: [...this.records], malformed: this.malformed };
   }
 }
