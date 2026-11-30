@@ -4,9 +4,14 @@
  * decisions, the operator's harness stamp): no runner, no VM, no model.
  *
  * Claims proved:
- *  - the plan is exactly one pinned public task that downloads no asset, in the gated arm, on
- *    the $0 route, labelled plumbing, with a plumbing-only step cap; the open lead decisions are
- *    listed, not decided; it starts nothing and refuses anything else;
+ *  - the plan is exactly one pinned public task that downloads no asset (ruling (c)), in the
+ *    gated arm, on the $0 route (ruling (a)), labelled plumbing, within the ruled cap of 50 steps
+ *    and 30 minutes per task (ruling (b)); the rulings are stated as decided (#954 comment
+ *    7278713346); the claude command is one absolute path named claude; it starts nothing and
+ *    refuses anything else;
+ *  - the check requires the route's own record of the trial: its launch.json, audited and bound
+ *    to the run id, model and step budget, and its episode record (subscription login, no
+ *    harness fault), and reports the steps used and the wall time (N1, ruling (b));
  *  - the check shows (a), (b) and (c) from recorded fields only, and each fails on its own;
  *  - the run is refused as a whole when it is not one plumbing trial of a pinned task;
  *  - plumbing rows are refused by the R1 analysis and by every benchmark check and pack.
@@ -15,25 +20,37 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { PLUMBING_GATE_CODES, runOsworldPlumbingCli } from "../../scripts/osworld-plumbing.ts";
+import {
+  PLUMBING_GATE_CODES,
+  PLUMBING_ROUTE_AUDIT,
+  runOsworldPlumbingCli,
+} from "../../scripts/osworld-plumbing.ts";
 import { plumbingRowsError } from "../../src/benchmark/check.ts";
+import * as plumbingModule from "../../src/benchmark/upstream/plumbing.ts";
 import {
   DECISIONS_DIR,
   evaluateOsworldPlumbingRun,
   formatOsworldPlumbingReport,
   MANIFEST_FILE,
   META_FILE,
-  OPEN_LEAD_DECISIONS,
   OSWORLD_PLUMBING_TASKS,
   type OsworldPlumbingManifest,
   osworldPlumbingRow,
   PLUMBING_LABEL,
+  PLUMBING_RULINGS,
   planOsworldPlumbing,
+  ROUTE_EPISODE_FILE,
   ROUTE_FILE,
+  ROUTE_LAUNCH_FILE,
+  ROUTE_RECORD_DIR,
   STAMP_FILE,
 } from "../../src/benchmark/upstream/plumbing.ts";
-import { analyzePublicR1 } from "../../src/benchmark/upstream/prereg.ts";
-import { OSWORLD_ROUTE } from "../../src/integrity/osworld-shim.ts";
+import { analyzePublicR1, R1_BUDGET_CAP } from "../../src/benchmark/upstream/prereg.ts";
+import {
+  auditOsworldRouteRecord,
+  OSWORLD_ROUTE,
+  osworldRouteLaunch,
+} from "../../src/integrity/osworld-shim.ts";
 import { gateDecisionCodes } from "../../src/pilot/plumbing.ts";
 import { pinnedStamp } from "./upstream-fixture.ts";
 
@@ -60,6 +77,56 @@ const check = (verdict: string, accepted: boolean, codes: string[], seq: number,
 const REFUTED = check("refuted", false, ["ORACLE_FAIL", "TARGET_MISMATCH"], 1);
 const VERIFIED = check("verified", true, ["ORACLE_PASS"], 2);
 
+const CLAUDE = "/opt/claude/bin/claude";
+const PLAN_INPUT = {
+  runPrefix: "plumb",
+  modelId: "claude-opus-5-5",
+  maxSteps: 15,
+  claudeCommand: CLAUDE,
+};
+
+/** The route's launch.json for this trial, as myco_claude_code_agent.py records it. */
+function launchRecord(dir: string, over: Record<string, unknown> = {}): Record<string, unknown> {
+  const l = osworldRouteLaunch({
+    runId: RUN,
+    modelId: "claude-opus-5-5",
+    stepBudget: 15,
+    configDir: join(dir, ROUTE_RECORD_DIR, RUN),
+    python: "/usr/bin/python3",
+    shimFile: "/repo/src/osworld-route/myco_osworld_shim.py",
+    relayPath: "/tmp/myco-shim-x/relay.sock",
+    claudeExecutable: CLAUDE,
+    envNames: ["HOME", "LANG", "PATH"],
+  });
+  return {
+    ...l.plan,
+    command: l.command,
+    route: OSWORLD_ROUTE,
+    runId: RUN,
+    modelId: l.modelId,
+    stepBudget: l.stepBudget,
+    taskTimeoutS: 1800,
+    envNames: l.envNames,
+    ...over,
+  };
+}
+
+const ep = (event: string, steps: number, elapsedS: number, extra = {}) => ({
+  event,
+  runId: RUN,
+  taskId: TASK,
+  steps,
+  elapsedS,
+  ...extra,
+});
+/** The route's episode record for a trial that acted twice and ended in DONE. */
+const EPISODE = [
+  ep("start", 0, 0),
+  ep("init", 0, 0.8, { apiKeySource: "none" }),
+  ep("turn-end", 2, 95.5, { turn: 1 }),
+  ep("turn-end", 3, 140.25, { turn: 2 }),
+];
+
 interface RunSpec {
   traj?: unknown[] | null;
   result?: string | null;
@@ -69,17 +136,16 @@ interface RunSpec {
   exampleTask?: string;
   extraExample?: boolean;
   simulated?: boolean;
+  /** The route's launch.json: null leaves it out, a string is written raw, an object overrides. */
+  launch?: Record<string, unknown> | string | null;
+  /** The route's episode.jsonl lines: null leaves it out. */
+  episode?: unknown[] | null;
 }
 
-/** A plumbing run directory as the plan, OSWorld's runner and the hook's recorder leave it. */
+/** A plumbing run directory as the plan, OSWorld's runner, the route and the hook's recorder leave it. */
 function runDir(spec: RunSpec = {}): string {
   const dir = join(work, `run-${n++}`);
-  const plan = planOsworldPlumbing({
-    runDir: dir,
-    runPrefix: "plumb",
-    modelId: "claude-opus-5-5",
-    maxSteps: 15,
-  });
+  const plan = planOsworldPlumbing({ runDir: dir, ...PLAN_INPUT });
   if ("refusals" in plan) throw new Error(plan.refusals.join("; "));
   mkdirSync(dir, { recursive: true });
   for (const [name, content] of Object.entries(plan.files)) writeFileSync(join(dir, name), content);
@@ -119,21 +185,32 @@ function runDir(spec: RunSpec = {}): string {
   if (spec.stamp !== null)
     writeFileSync(join(dir, STAMP_FILE), JSON.stringify(spec.stamp ?? pinnedStamp()));
   if (spec.simulated) writeFileSync(join(dir, "SIMULATED"), "");
+  const trial = join(dir, ROUTE_RECORD_DIR, RUN);
+  mkdirSync(trial, { recursive: true });
+  if (spec.launch !== null)
+    writeFileSync(
+      join(trial, ROUTE_LAUNCH_FILE),
+      typeof spec.launch === "string"
+        ? spec.launch
+        : JSON.stringify(launchRecord(dir, spec.launch ?? {})),
+    );
+  const episode = spec.episode === undefined ? EPISODE : spec.episode;
+  if (episode !== null)
+    writeFileSync(
+      join(trial, ROUTE_EPISODE_FILE),
+      episode.map((e) => `${typeof e === "string" ? e : JSON.stringify(e)}\n`).join(""),
+    );
   return dir;
 }
 
-const evaluate = (dir: string) => evaluateOsworldPlumbingRun(dir, PLUMBING_GATE_CODES);
+const evaluate = (dir: string) =>
+  evaluateOsworldPlumbingRun(dir, PLUMBING_GATE_CODES, PLUMBING_ROUTE_AUDIT);
 const prop = (dir: string, id: string) => evaluate(dir).properties.find((p) => p.id === id)?.codes;
 
 describe("the plumbing plan: exactly one pinned public task, labelled plumbing, starting nothing (#954 item 3)", () => {
-  it("plans the pinned no-download Impress task in the gated arm on the $0 route, with a plumbing-only step cap and the open lead decisions listed", () => {
+  it("plans the pinned no-download Impress task in the gated arm on the $0 route, within the ruled cap, with the rulings stated as decided", () => {
     const dir = join(work, "plan-only");
-    const plan = planOsworldPlumbing({
-      runDir: dir,
-      runPrefix: "plumb",
-      modelId: "claude-opus-5-5",
-      maxSteps: 15,
-    });
+    const plan = planOsworldPlumbing({ runDir: dir, ...PLAN_INPUT });
     if ("refusals" in plan) throw new Error("refused");
     expect(plan.manifest).toMatchObject({
       plumbing: true,
@@ -146,16 +223,19 @@ describe("the plumbing plan: exactly one pinned public task, labelled plumbing, 
       arm: "gate-before-done",
       modelRoute: OSWORLD_ROUTE,
       maxSteps: 15,
+      taskTimeoutS: 1800,
     });
-    expect(plan.manifest.budget).toMatch(/not the R1 budget.*PENDING \(lead decision \(b\)\)/);
-    expect(plan.manifest.openLeadDecisions).toEqual([...OPEN_LEAD_DECISIONS]);
-    expect(OPEN_LEAD_DECISIONS.map((d) => d.slice(0, 3))).toEqual([
-      "(a)",
-      "(b)",
-      "(c)",
-      "(d)",
-      "(e)",
-    ]);
+    expect(plan.manifest.rulings).toBe(PLUMBING_RULINGS);
+    expect(PLUMBING_RULINGS).toBe(
+      "lead rulings (a) to (e), 2026-11-30T12:38Z, https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346",
+    );
+    expect(plan.manifest.budget).toMatch(
+      /^ruling \(b\): at most 50 steps and a 30-minute wall clock per task; this trial measures the steps used and the wall time/,
+    );
+    // B3: nothing in the plan, the manifest or the module says a ruling is still open.
+    const text = JSON.stringify(plan);
+    expect(text).not.toMatch(/PENDING|lead decision|open ?Lead|waits on|whether the Track I/i);
+    expect(Object.keys(plumbingModule)).not.toContain("OPEN_LEAD_DECISIONS");
     expect(Object.keys(plan.files).sort()).toEqual([MANIFEST_FILE, ROUTE_FILE, META_FILE].sort());
     expect(JSON.parse(plan.files[META_FILE] as string)).toEqual({ libreoffice_impress: [TASK] });
     expect(JSON.parse(plan.files[ROUTE_FILE] as string)).toEqual({
@@ -164,9 +244,18 @@ describe("the plumbing plan: exactly one pinned public task, labelled plumbing, 
       modelId: "claude-opus-5-5",
       stepBudget: 15,
       runDir: dir,
-      claudeCommand: ["claude"],
+      claudeCommand: CLAUDE,
       turnTimeoutS: 900,
+      taskTimeoutS: 1800,
     });
+    // The cap itself is accepted; one more is not.
+    const at = planOsworldPlumbing({
+      runDir: dir,
+      ...PLAN_INPUT,
+      maxSteps: 50,
+      taskTimeoutS: 1800,
+    });
+    expect("manifest" in at).toBe(true);
   });
 
   it("the pinned plumbing tasks are in the public task set at the pin and download no asset", () => {
@@ -183,8 +272,14 @@ describe("the plumbing plan: exactly one pinned public task, labelled plumbing, 
     }
   });
 
-  it("refuses any other task, a relative run dir, an unplain prefix or model, and a step cap outside 1..100", () => {
-    const base = { runDir: "/runs/p", runPrefix: "plumb", modelId: "m", maxSteps: 10 };
+  it("refuses any other task, a relative run dir, an unplain prefix or model, a step budget over the ruled 50, a task clock over the ruled 1800 s, and a claude command that is not one absolute path named claude", () => {
+    const base = {
+      runDir: "/runs/p",
+      runPrefix: "plumb",
+      modelId: "m",
+      maxSteps: 10,
+      claudeCommand: CLAUDE,
+    };
     const refused = (over: object) => {
       const p = planOsworldPlumbing({ ...base, ...over });
       return "refusals" in p ? p.refusals.join(" ") : "planned";
@@ -198,8 +293,37 @@ describe("the plumbing plan: exactly one pinned public task, labelled plumbing, 
     expect(refused({ runDir: "/runs/../p" })).toMatch(/absolute, normalised/);
     expect(refused({ runPrefix: "a b" })).toMatch(/run prefix/);
     expect(refused({ modelId: "--dangerously-skip-permissions x" })).toMatch(/model id/);
-    for (const maxSteps of [0, 101, 1.5, Number.NaN])
-      expect(refused({ maxSteps })).toMatch(/step cap/);
+    expect(R1_BUDGET_CAP).toEqual({ maxSteps: 50, taskWallClockS: 1800 });
+    for (const maxSteps of [0, 51, 100, 1.5, Number.NaN])
+      expect(refused({ maxSteps })).toMatch(
+        /step budget must be an integer from 1 to 50 \(ruling \(b\)\)/,
+      );
+    for (const taskTimeoutS of [0, 1801, 3600, 2.5])
+      expect(refused({ taskTimeoutS })).toMatch(/task wall clock .* 1800 seconds \(ruling \(b\)\)/);
+    expect(refused({ turnTimeoutS: 1801 })).toMatch(/turn timeout/);
+    // B2: the verifier's probes and their variants.
+    for (const claudeCommand of [
+      "/usr/bin/env ANTHROPIC_API_KEY=x /opt/claude/bin/claude",
+      "/usr/bin/env",
+      "claude",
+      "bin/claude",
+      "/opt/claude/../claude/bin/claude",
+      "/opt/claude/bin/claude-wrapper",
+      "/opt/my claude/claude",
+      "/opt/claude/bin/claude\n",
+      "",
+    ])
+      expect(refused({ claudeCommand }), claudeCommand).toMatch(
+        /claude command must be one absolute, normalised executable path named claude/,
+      );
+    for (const claudeCommand of [
+      ["/usr/bin/env", "ANTHROPIC_API_KEY=x", CLAUDE],
+      [CLAUDE, "--settings", '{"env":{}}'],
+      [CLAUDE],
+    ])
+      expect(refused({ claudeCommand: claudeCommand as unknown as string })).toMatch(
+        /claude command must be one absolute/,
+      );
   });
 
   it("the CLI plan writes the three files into a new directory and starts nothing; it refuses a non-empty directory", () => {
@@ -215,11 +339,45 @@ describe("the plumbing plan: exactly one pinned public task, labelled plumbing, 
       "claude-opus-5-5",
       "--max-steps",
       "15",
+      "--claude",
+      CLAUDE,
     ];
     expect(runOsworldPlumbingCli(args, (s) => out.push(s))).toBe(0);
     expect(out.join("")).toMatch(/PLANNED \(plumbing, not evidence\).*nothing was started/s);
-    expect(out.join("")).toContain("(a) model access for the R1 public path");
+    expect(out.join("")).toContain(`follows ${PLUMBING_RULINGS}`);
+    expect(out.join("")).toContain("budget: 15 steps, 1800 s per task");
+    expect(out.join("")).not.toMatch(/waits on|lead decision|PENDING/);
     expect(JSON.parse(readFileSync(join(dir, MANIFEST_FILE), "utf8")).plumbing).toBe(true);
+    expect(JSON.parse(readFileSync(join(dir, ROUTE_FILE), "utf8")).claudeCommand).toBe(CLAUDE);
+    // B2: --claude takes one path; an env prefix, a bare name or a missing flag is refused.
+    for (const claude of ["/usr/bin/env ANTHROPIC_API_KEY=x /opt/claude/bin/claude", "claude"]) {
+      const refusedOut: string[] = [];
+      const fresh = join(work, `cli-claude-${n++}`);
+      const a = [...args.slice(0, 2), fresh, ...args.slice(3, -1), claude];
+      expect(
+        runOsworldPlumbingCli(a, (s) => refusedOut.push(s)),
+        claude,
+      ).toBe(2);
+      expect(refusedOut.join(""), claude).toMatch(/REFUSED: .*claude command must be one absolute/);
+    }
+    expect(
+      runOsworldPlumbingCli(
+        [...args.slice(0, 2), join(work, "cli-noclaude"), ...args.slice(3, -2)],
+        () => {},
+      ),
+    ).toBe(2);
+    expect(
+      runOsworldPlumbingCli(
+        [
+          ...args.slice(0, 2),
+          join(work, "cli-steps51"),
+          ...args.slice(3, 8),
+          "51",
+          ...args.slice(9),
+        ],
+        () => {},
+      ),
+    ).toBe(2);
     const again: string[] = [];
     expect(runOsworldPlumbingCli(args, (s) => again.push(s))).toBe(2);
     expect(again.join("")).toMatch(/not empty/);
@@ -235,6 +393,8 @@ describe("the plumbing plan: exactly one pinned public task, labelled plumbing, 
           "m",
           "--max-steps",
           "0",
+          "--claude",
+          CLAUDE,
         ],
         () => {},
       ),
@@ -264,6 +424,103 @@ describe("the plumbing check shows (a), (b) and (c) from recorded fields only (#
     expect(formatOsworldPlumbingReport(r)).toMatch(
       /^OSWORLD PLUMBING CHECK \(plumbing, not evidence\): PASS/,
     );
+  });
+
+  it("ruling (b): reports the steps used and the wall time the route recorded, which the first plumbing trial measures", () => {
+    const r = evaluate(runDir());
+    expect(r.measured).toEqual({ stepsUsed: 3, wallTimeS: 140.25 });
+    expect(formatOsworldPlumbingReport(r)).toContain(
+      "  measured: 3 steps used, 140.25 s wall time (ruling (b): the final cap is this plus about 50%, within 50 steps and 1800 s)",
+    );
+    // A trial that ran out of its clock is still measured (the agent's budget, not a fault).
+    const timedOut = evaluate(
+      runDir({
+        episode: [
+          ...EPISODE.slice(0, 3),
+          ep("budget-exhausted", 2, 1800, { code: "TASK_TIME_EXHAUSTED" }),
+        ],
+      }),
+    );
+    expect(timedOut.errors).toEqual([]);
+    expect(timedOut.measured).toEqual({ stepsUsed: 2, wallTimeS: 1800 });
+    expect(formatOsworldPlumbingReport(evaluate(runDir({ episode: null })))).toContain(
+      "  measured: none (no episode record)",
+    );
+  });
+
+  it("N1: requires the route's recorded launch.json, audits it and binds it to the run id, model and step budget; a run directory without one fails", () => {
+    const errors = (spec: RunSpec) => evaluate(runDir(spec)).errors;
+    expect(PLUMBING_ROUTE_AUDIT).toBe(auditOsworldRouteRecord);
+    // The verifier's probe: no claude-code/<run>/launch.json and no episode.jsonl.
+    const bare = evaluate(runDir({ launch: null, episode: null }));
+    expect(bare.pass).toBe(false);
+    expect(bare.errors).toEqual(["ROUTE_LAUNCH_MISSING", "EPISODE_RECORD_MISSING"]);
+    expect(errors({ launch: null })).toEqual(["ROUTE_LAUNCH_MISSING"]);
+    expect(errors({ launch: "{not json" })).toEqual(["ROUTE_LAUNCH_MALFORMED"]);
+    expect(errors({ launch: { argv: "x" } })).toEqual(["ROUTE_LAUNCH_MALFORMED"]);
+    // B2's probes, in the record: an env prefix, --settings, another executable.
+    const base = launchRecord("/x");
+    const argv = base.argv as string[];
+    expect(
+      errors({ launch: { command: ["/usr/bin/env", "ANTHROPIC_API_KEY=x", CLAUDE, ...argv] } }),
+    ).toEqual(["ROUTE_LAUNCH_REFUSED"]);
+    expect(errors({ launch: { command: [CLAUDE, "--settings", '{"env":{}}', ...argv] } })).toEqual([
+      "ROUTE_LAUNCH_REFUSED",
+    ]);
+    expect(errors({ launch: { command: ["/usr/bin/node", ...argv] } })).toEqual([
+      "ROUTE_LAUNCH_REFUSED",
+    ]);
+    expect(errors({ launch: { envNames: ["HOME", "ANTHROPIC_API_KEY"] } })).toEqual([
+      "ROUTE_LAUNCH_REFUSED",
+    ]);
+    // Bound to this trial: another run id (in the record and the shim's binding), model, budget.
+    expect(errors({ launch: { runId: "plumb-other" } })).toEqual(["ROUTE_LAUNCH_UNBOUND"]);
+    expect(errors({ launch: { modelId: "claude-haiku-5-5" } })).toEqual([
+      "ROUTE_LAUNCH_UNBOUND",
+      "ROUTE_LAUNCH_REFUSED",
+    ]);
+    expect(errors({ launch: { stepBudget: 50 } })).toEqual([
+      "ROUTE_LAUNCH_UNBOUND",
+      "ROUTE_LAUNCH_REFUSED",
+    ]);
+    const otherShim = launchRecord("/x");
+    const servers = otherShim.mcpServers as Record<string, { env: Record<string, string> }>;
+    const shim = servers["myco-osworld"] as { env: Record<string, string> };
+    expect(
+      errors({
+        launch: {
+          mcpServers: {
+            "myco-osworld": { ...shim, env: { ...shim.env, MYCO_OSWORLD_RUN_ID: "plumb-other" } },
+          },
+        },
+      }),
+    ).toEqual(["ROUTE_LAUNCH_REFUSED"]);
+  });
+
+  it("N1 and N2: requires the route's episode record, showing the subscription login and no harness fault", () => {
+    const errors = (spec: RunSpec) => evaluate(runDir(spec)).errors;
+    expect(errors({ episode: null })).toEqual(["EPISODE_RECORD_MISSING"]);
+    expect(errors({ episode: ["{not json"] })).toEqual(["EPISODE_RECORD_MALFORMED"]);
+    expect(errors({ episode: [{ ...EPISODE[0], runId: "plumb-other" }] })).toEqual([
+      "EPISODE_RECORD_MALFORMED",
+    ]);
+    expect(
+      errors({ episode: [EPISODE[0], ep("init", 0, 1, { apiKeySource: "ANTHROPIC_API_KEY" })] }),
+    ).toEqual(["KEY_SOURCE_NOT_SUBSCRIPTION"]);
+    expect(errors({ episode: [EPISODE[0], EPISODE[2]] })).toEqual(["KEY_SOURCE_NOT_SUBSCRIPTION"]);
+    expect(
+      errors({
+        episode: [...EPISODE.slice(0, 2), ep("harness-fault", 1, 9, { code: "RELAY_UNAVAILABLE" })],
+      }),
+    ).toEqual(["HARNESS_FAULT:RELAY_UNAVAILABLE"]);
+  });
+
+  it("ruling (b): a manifest over the ruled cap is refused", () => {
+    const errors = (spec: RunSpec) => evaluate(runDir(spec)).errors;
+    expect(errors({ manifest: { maxSteps: 51 }, launch: { stepBudget: 51 } })).toEqual(
+      expect.arrayContaining(["BUDGET_OVER_RULED_CAP"]),
+    );
+    expect(errors({ manifest: { taskTimeoutS: 1801 } })).toEqual(["BUDGET_OVER_RULED_CAP"]);
   });
 
   it("(a) fails without a desktop action before the DONE, without a DONE, or without OSWorld's trajectory", () => {

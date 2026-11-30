@@ -13,36 +13,49 @@
  *  - arm parity is unchanged: the same adapter in every arm, the same actions up to the first
  *    DONE; only the hook's DONE handling differs (WAIT plus its feedback, delivered to the same
  *    live session, codes only for the gate);
- *  - never the paid API: the claude process gets allowlisted, non-secret env names only;
- *    paid-route names in the parent are dropped, and a widened allowlist is refused;
- *  - harness faults are never agent outcomes: a session that exits, errors or times out raises,
- *    and the environment never receives DONE or FAIL for it;
+ *  - never the paid API (lead ruling (a), #954 comment 7278713346): the paid client cannot be
+ *    reached, failing closed (an import trap over every scenario; the stock agent refused by
+ *    wrap_agent in every arm; the runner patch removes the stock agent, its import and the
+ *    runner's API sample call and builds the route); the claude command is exactly one absolute
+ *    path named claude, recorded in launch.json and audited; the process gets allowlisted,
+ *    non-secret env names only; the session's init line must report the subscription login;
+ *  - harness faults are never agent outcomes: a session that exits, errors or times out, a
+ *    misbound or broken relay, and an observation with no screenshot each raise, record a
+ *    harness-fault event, and nothing is evaluated;
+ *  - ruling (b): at most 50 steps and a 30-minute wall clock per task; running out of the clock
+ *    ends the episode and the end state is scored (the agent's budget, never a harness fault);
  *  - the launch the adapter actually used passes the shared launch audit
  *    (src/integrity/osworld-shim.ts) and equals the TypeScript builder's, byte for byte;
  *  - every DONE decision is persisted in the run directory before it takes effect, in the
  *    plumbing check's gate-check shape, bound to one trial; an unrecordable decision ends the
- *    episode (harness fault); wrap_agent refuses an episode without a recorder.
+ *    episode (harness fault); wrap_agent and DoneGate refuse an episode without a recorder.
  */
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { OSWORLD_HARNESS } from "../../src/benchmark/upstream/pins.ts";
 import {
   DECISIONS_DIR,
   GATE_CHECK_SCHEMA,
   MODEL_ROUTE,
   MODEL_ROUTE_SCHEMA,
+  SUBSCRIPTION_KEY_SOURCE,
 } from "../../src/benchmark/upstream/plumbing.ts";
+import { R1_BUDGET_CAP } from "../../src/benchmark/upstream/prereg.ts";
 import { mcpConfigJson } from "../../src/integrity/launch.ts";
 import {
   auditOsworldRouteLaunch,
+  CLAUDE_EXECUTABLE_NAME,
   MYCO_OSWORLD_RUN_ENV,
   MYCO_OSWORLD_STEP_BUDGET_ENV,
   OSWORLD_ROUTE,
   OSWORLD_ROUTE_SYSTEM_PROMPT,
   type OsworldRouteLaunch,
   osworldRouteLaunch,
+  PAID_ROUTE_ENV,
+  ROUTE_CHILD_ENV_KEYS,
   SHIM_SERVER_NAME,
   SHIM_TOOL_NAMES,
   SHIM_TOOLS,
@@ -81,9 +94,15 @@ type ArmRun = {
     mcpServers: OsworldRouteLaunch["plan"]["mcpServers"];
     mcpConfigPath: string;
     envNames: string[];
+    command: string[];
+    runId: string;
+    modelId: string;
+    stepBudget: number;
+    taskTimeoutS: number;
   };
   mcpJson: string;
   relayDirsLeft: string[];
+  claude: string;
 };
 // biome-ignore lint/suspicious/noExplicitAny: the report is the driver's JSON
 let R: any;
@@ -175,6 +194,7 @@ describe("the $0 route drives OSWorld's own loop through the myco-osworld shim (
       zeroBudget: null,
       flagArg: null,
       noMcp: null,
+      notMcp: null,
     });
     expect(R.shim.unknown).toEqual({
       content: [{ type: "text", text: "SHIM_ERROR UNKNOWN_TOOL" }],
@@ -284,16 +304,36 @@ describe("never the paid API (#954 item 1)", () => {
       expect(names).not.toEqual(expect.arrayContaining(["ANTHROPIC_API_KEY"]));
       expect((R.arms[arm] as ArmRun).launch.envNames).toEqual(["HOME", "LANG", "PATH"]);
     }
+    for (const k of R.paidRouteEnv) expect(R.childEnvKeys).not.toContain(k);
+  });
+
+  it("N3: the backstop names Foundry, CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_CUSTOM_HEADERS and the cloud credentials, and the Python and TypeScript lists are the same", () => {
     expect(R.paidRouteEnv).toEqual(
       expect.arrayContaining([
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_FOUNDRY_API_KEY",
+        "ANTHROPIC_FOUNDRY_BASE_URL",
+        "ANTHROPIC_FOUNDRY_RESOURCE",
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "AZURE_CLIENT_SECRET",
       ]),
     );
-    for (const k of R.paidRouteEnv) expect(R.childEnvKeys).not.toContain(k);
+    expect(R.paidRouteEnv).toEqual([...PAID_ROUTE_ENV]);
+    expect(R.childEnvKeys).toEqual([...ROUTE_CHILD_ENV_KEYS]);
+    // Names only: the module never reads or prints a value of these names.
+    const src = readFileSync(join(ADAPTER, "myco_claude_code_agent.py"), "utf8");
+    expect(src).not.toMatch(/environ(?:\.get)?\s*[[(]\s*["'](?:ANTHROPIC|CLAUDE_CODE|AWS|AZURE)/);
   });
 
   it("a widened allowlist that would pass a paid-route name is refused before any launch", () => {
@@ -303,7 +343,144 @@ describe("never the paid API (#954 item 1)", () => {
   it("no key or paid-route name appears in the launch the adapter recorded", () => {
     for (const arm of ["no-gate", "gate-before-done"]) {
       const text = JSON.stringify((R.arms[arm] as ArmRun).launch) + (R.arms[arm] as ArmRun).mcpJson;
-      expect(text).not.toMatch(/ANTHROPIC|BEDROCK|VERTEX|dummy-not-a-key/);
+      expect(text).not.toMatch(/ANTHROPIC|BEDROCK|VERTEX|FOUNDRY|OAUTH|AWS_|dummy/);
+    }
+  });
+
+  it("N2: the session's init line must report the subscription login; an API key, a key helper, or no init line at all ends the episode before any action, with nothing evaluated", () => {
+    expect(SUBSCRIPTION_KEY_SOURCE).toBe("none");
+    expect(R.constants.keySource).toBe(SUBSCRIPTION_KEY_SOURCE);
+    const cases: [string, string, string][] = [
+      ["apiKey", "PaidRouteRefused", "PAID_KEY_SOURCE_REFUSED"],
+      ["helper", "PaidRouteRefused", "PAID_KEY_SOURCE_REFUSED"],
+      ["noInit", "HarnessFault", "CLAUDE_INIT_MISSING"],
+      ["noInitCall", "HarnessFault", "CLAUDE_INIT_MISSING"],
+    ];
+    for (const [name, type, code] of cases) {
+      const r: ArmRun = R.keySource[name];
+      expect(r.error, name).toEqual([type, code]);
+      expect(r.envActions, name).toEqual([]);
+      expect(r.evaluations, name).toBe(0);
+      expect(r.episode.at(-1), name).toMatchObject({ event: "harness-fault", code });
+    }
+    // The subscription login is recorded, name only.
+    expect((R.arms["no-gate"] as ArmRun).episode.find((e) => e.event === "init")).toMatchObject({
+      apiKeySource: "none",
+    });
+    expect(
+      R.keySource.apiKey.episode.find((e: { event: string }) => e.event === "init"),
+    ).toMatchObject({
+      apiKeySource: "ANTHROPIC_API_KEY",
+    });
+  });
+});
+
+describe("ruling (a): the paid client cannot be reached; the route is the only model route (#954 comment 7278713346)", () => {
+  it("no scenario in this file ever imports the Anthropic SDK or OSWorld's stock agent package: an import trap installed before the route and the hook were loaded fails closed, and its positive control bites", () => {
+    expect(R.paidClient.attempts).toEqual([]);
+    expect(R.paidClient.loaded).toEqual([]);
+    expect(R.paidClient.attemptsAfterAll).toEqual([]);
+    expect(R.paidClient.control).toBe("PAID_CLIENT_UNREACHABLE");
+  });
+
+  it("wrap_agent refuses the stock agent in every arm before the episode starts, even with a trial binding and a recorder; its predict (the paid API) never runs", () => {
+    const want =
+      "STOCK_AGENT_REFUSED: the R1 public path runs only the $0 headless Claude Code route (lead ruling (a), #954)";
+    expect(R.stockAgent.refusals).toEqual({
+      "no-gate": want,
+      "gate-before-done": want,
+      "self-check": want,
+      "self-check-rules": want,
+      instanceAttribute: want,
+    });
+    expect(R.stockAgent.paidCalls).toEqual([]);
+    expect(R.constants.hookRoute).toBe(OSWORLD_ROUTE);
+  });
+
+  const PATCH = readFileSync(join(HOOK, "run_multienv_claude.gate.patch"), "utf8");
+  const added = PATCH.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++"));
+  const removed = PATCH.split("\n").filter((l) => l.startsWith("-") && !l.startsWith("---"));
+
+  it("the runner patch removes the stock agent's import, its construction and the runner's paid API sample call, and builds the route from its route file; nothing it adds names the paid client", () => {
+    expect(removed).toContain("-from mm_agents.anthropic import AnthropicAgent");
+    expect(removed).toContain("-            agent = AnthropicAgent(");
+    expect(removed).toContain("-    from mm_agents.anthropic.utils import validate_model_support");
+    expect(removed).toContain(
+      "-    if not validate_model_support(args.model, **validation_kwargs):",
+    );
+    expect(added).toContain(
+      "+            agent = MycoClaudeCodeAgent.from_route_file(args.myco_model_route)",
+    );
+    expect(added).toContain(
+      '+    parser.add_argument("--myco_model_route", type=str, required=True)',
+    );
+    expect(added.join("\n")).toMatch(
+      /^\+from myco_claude_code_agent import ClaudeCodeAgent as MycoClaudeCodeAgent\b/m,
+    );
+    expect(added.join("\n")).not.toMatch(
+      /AnthropicAgent\(|anthropic import|validate_model_support|import anthropic/,
+    );
+    // The pins name the route as the runner's agent.
+    expect(OSWORLD_HARNESS.agent).toBe(
+      "src/osworld-route/myco_claude_code_agent.py#ClaudeCodeAgent",
+    );
+  });
+
+  it("the route file the runner reads holds exactly the route's keys; a claude command with an env prefix, --settings or a list, a step budget over 50 and a clock over 1800 s are refused", () => {
+    expect(R.constants.routeFileKeys).toEqual([
+      "claudeCommand",
+      "modelId",
+      "route",
+      "runDir",
+      "schema",
+      "stepBudget",
+      "taskTimeoutS",
+      "turnTimeoutS",
+    ]);
+    expect(R.routeFile).toEqual({
+      ok: { stepBudget: 50, taskTimeoutS: 1800, claude: true },
+      envPrefix: { refused: "CLAUDE_COMMAND_INVALID" },
+      settings: { refused: "CLAUDE_COMMAND_INVALID" },
+      list: { refused: "CLAUDE_COMMAND_INVALID" },
+      overSteps: { refused: "the step budget must be an integer from 1 to 50 (ruling (b))" },
+      overClock: {
+        refused: "the task wall clock must be an integer from 1 to 1800 seconds (ruling (b))",
+      },
+      noClock: { refused: "not a headless-claude-code-ultra route file" },
+      extraKey: { refused: "not a headless-claude-code-ultra route file" },
+    });
+  });
+});
+
+describe("B2: the claude command is exactly one executable path, recorded and audited (#962 round 1)", () => {
+  it("the adapter refuses the verifier's probes (an env prefix carrying paid-route names, --settings with an env block) and every other command that is not one absolute, normalised, existing executable path named claude", () => {
+    expect(CLAUDE_EXECUTABLE_NAME).toBe("claude");
+    expect(R.constants.executableName).toBe(CLAUDE_EXECUTABLE_NAME);
+    const refused = "CLAUDE_COMMAND_INVALID";
+    expect(R.commandRefusals).toEqual({
+      envPrefix: refused,
+      settings: refused,
+      oneElementList: refused,
+      bareName: refused,
+      relative: refused,
+      envBinary: refused,
+      otherName: refused,
+      dotDot: refused,
+      missing: refused,
+      withSpaceArgs: refused,
+      spacedDir: refused,
+      empty: refused,
+      absolute: true,
+    });
+  });
+
+  it("launch.json records the full command: the one claude path, then exactly the audited argv", () => {
+    for (const arm of ["no-gate", "gate-before-done", "self-check"]) {
+      const r = R.arms[arm] as ArmRun;
+      expect(r.launch.command, arm).toEqual([r.claude, ...r.launch.argv]);
+      expect(r.fake.find((e) => e.kind === "start")?.argv, arm).toEqual(r.launch.argv);
+      expect(r.launch.runId, arm).toBe(`plumb-${arm}`);
+      expect(r.launch.taskTimeoutS, arm).toBe(1800);
     }
   });
 });
@@ -327,19 +504,138 @@ describe("harness faults are never agent outcomes (#954 item 1)", () => {
     },
   );
 
-  it("a relayed call that names another trial's run id is answered with a code and never reaches the desktop", () => {
-    const r: ArmRun = R.wrongRun;
-    expect(r.error).toBeNull();
-    expect(kinds(r)).toEqual(["DONE"]);
-    const results = r.fake.filter((e) => e.kind === "result");
-    expect(results.map((e) => e.content)).toEqual([
-      [{ text: "SHIM_ERROR RELAY_REQUEST_INVALID" }],
-      [{ text: "SHIM_ERROR RELAY_REQUEST_INVALID" }],
-    ]);
+  // B1 (#962 round 1): round 1 answered these with a code and the episode ended as an evaluated
+  // DONE. Each is the harness's fault: HarnessFault, no evaluation, no DONE, a recorded event.
+  it.each([
+    ["wrongRun", "RELAY_REQUEST_INVALID", [], "a shim bound to another trial's run id"],
+    [
+      "wrongTool",
+      "RELAY_REQUEST_INVALID",
+      [CLICK],
+      "a relayed call naming a tool the shim does not serve",
+    ],
+    ["badRequest", "RELAY_REQUEST_INVALID", [CLICK], "a relay request the adapter cannot read"],
+    ["noScreenshot", "NO_SCREENSHOT", [], "a screenshot call on an observation with no screenshot"],
+    [
+      "noScreenshotAfterAction",
+      "NO_SCREENSHOT",
+      [CLICK],
+      "an action whose next observation has no screenshot",
+    ],
+    ["relayDown", "RELAY_UNAVAILABLE", [], "a shim that cannot reach the relay"],
+    [
+      "relayDownGate",
+      "RELAY_UNAVAILABLE",
+      [],
+      "a shim that cannot reach the relay, in the gate arm",
+    ],
+  ])(
+    "B1: %s raises HarnessFault %s: the episode ends with no evaluation, no DONE, no decision and a recorded harness-fault event (%s)",
+    (name, code, actions) => {
+      const r: ArmRun = R.harnessFaults[name];
+      expect(r.error).toEqual(["HarnessFault", code]);
+      expect(kinds(r)).toEqual(actions);
+      expect(kinds(r)).not.toContain("DONE");
+      expect(r.evaluations).toBe(0);
+      expect(r.decisionsFile).toBeNull();
+      expect(r.gateCalls ?? []).toEqual([]);
+      expect(r.episode.at(-1)).toMatchObject({ event: "harness-fault", code });
+      expect(r.relayDirsLeft).toEqual([]);
+    },
+  );
+
+  it("B1: the shim answers a relay it cannot reach, or a malformed relay reply, with a relay fault code, and the fault latches: no later call is relayed or counted", () => {
+    expect(R.shim.relayFaults).toEqual({
+      notJson: "SHIM_ERROR RELAY_REPLY_MALFORMED",
+      notResult: "SHIM_ERROR RELAY_REPLY_MALFORMED",
+      codes: ["RELAY_UNAVAILABLE", "RELAY_REPLY_TOO_LARGE", "RELAY_REPLY_MALFORMED"],
+    });
+    expect(R.shim.latched).toEqual({
+      first: { content: [{ type: "text", text: "SHIM_ERROR RELAY_UNAVAILABLE" }], isError: true },
+      next: { content: [{ type: "text", text: "SHIM_ERROR RELAY_UNAVAILABLE" }], isError: true },
+      relayed: 1,
+      steps: 0,
+    });
+    // The model saw the code before the episode ended; the adapter read it from the session's
+    // own tool results, never from the model's text.
+    // (The session may make one more, latched, call before the adapter stops it.)
+    const seen = (R.harnessFaults.relayDown as ArmRun).fake.filter((e) => e.kind === "result");
+    expect(seen.length).toBeGreaterThanOrEqual(1);
+    for (const e of seen) expect(e.content).toEqual([{ text: "SHIM_ERROR RELAY_UNAVAILABLE" }]);
+    expect(R.relayFaultParse).toEqual({
+      listContent: "RELAY_REPLY_MALFORMED",
+      stringContent: "RELAY_UNAVAILABLE",
+      agentCode: null,
+      assistantText: null,
+      userText: null,
+    });
+  });
+
+  it("budget and bad-argument codes stay the agent's: an off-screen click and an exhausted step budget are codes, and the episode goes on to its DONE and is evaluated", () => {
+    expect((R.arms["no-gate"] as ArmRun).error).toBeNull();
+    expect(R.budget.envActions.at(-1)).toMatchObject({ action_type: "DONE" });
   });
 
   it("an adapter not bound to a trial by the hook refuses to predict", () => {
     expect(R.unboundPredict).toBe("TRIAL_NOT_BOUND");
+  });
+});
+
+describe("ruling (b): at most 50 steps and a 30-minute wall clock per task (#954 comment 7278713346)", () => {
+  it("the route refuses a step budget over 50 or a task clock over 1800 s (or not a whole number), and its caps are the ruled ones", () => {
+    expect(R.constants.maxSteps).toBe(R1_BUDGET_CAP.maxSteps);
+    expect(R.constants.taskTimeoutS).toBe(R1_BUDGET_CAP.taskWallClockS);
+    expect(R.budgetRefusals).toEqual({
+      steps51: "the step budget must be an integer from 1 to 50 (ruling (b))",
+      steps0: "the step budget must be an integer from 1 to 50 (ruling (b))",
+      clock1801: "the task wall clock must be an integer from 1 to 1800 seconds (ruling (b))",
+      clock0: "the task wall clock must be an integer from 1 to 1800 seconds (ruling (b))",
+      clockFloat: "the task wall clock must be an integer from 1 to 1800 seconds (ruling (b))",
+    });
+  });
+
+  it("when the task clock runs out mid-turn the session ends and the end state is scored: the agent's budget, never a harness fault, never a DONE", () => {
+    for (const name of ["timeUp", "timeUpGate"]) {
+      const r: ArmRun = R[name];
+      expect(r.error, name).toBeNull();
+      expect(kinds(r), name).toEqual([CLICK]);
+      expect(r.evaluations, name).toBe(1);
+      expect(r.decisionsFile, name).toBeNull();
+      expect(
+        r.episode.some((e) => e.event === "harness-fault"),
+        name,
+      ).toBe(false);
+      const last = r.episode.at(-1) as {
+        event: string;
+        code: string;
+        elapsedS: number;
+        steps: number;
+      };
+      expect(last, name).toMatchObject({
+        event: "budget-exhausted",
+        code: "TASK_TIME_EXHAUSTED",
+        steps: 1,
+      });
+      expect(last.elapsedS, name).toBeGreaterThanOrEqual(3);
+      expect(last.elapsedS, name).toBeLessThan(15);
+      expect(r.relayDirsLeft, name).toEqual([]);
+    }
+  });
+
+  it("every route record carries the steps used and the wall time so far (what the first plumbing trial measures)", () => {
+    const ep = (R.arms["gate-before-done"] as ArmRun).episode as {
+      event: string;
+      steps: number;
+      elapsedS: number;
+    }[];
+    for (const e of ep) {
+      expect(Number.isInteger(e.steps)).toBe(true);
+      expect(typeof e.elapsedS).toBe("number");
+    }
+    expect(ep.map((e) => e.event)).toEqual(["start", "init", "turn-end", "turn-end"]);
+    expect(ep.at(-1)?.steps).toBe(4);
+    const times = ep.map((e) => e.elapsedS);
+    expect([...times].sort((a, b) => a - b)).toEqual(times);
   });
 });
 
@@ -352,6 +648,8 @@ describe("the launch the adapter used is Track I's shim design and passes the sh
     modelId: "claude-opus-5-5",
     stepBudget: 30,
     plan: { argv: rec.argv, mcpServers: rec.mcpServers, mcpConfigPath: rec.mcpConfigPath },
+    command: rec.command,
+    envNames: rec.envNames,
     ...over,
   });
 
@@ -393,8 +691,10 @@ describe("the launch the adapter used is Track I's shim design and passes the sh
       python: "/usr/bin/python3",
       shimFile: R.shimFile,
       relayPath: "/tmp/myco-shim-x/relay.sock",
+      claudeExecutable: R.realClaude,
+      envNames: ["HOME", "LANG", "PATH"],
     });
-    expect(rec).toEqual(built.plan);
+    expect(rec).toEqual({ ...built.plan, command: built.command });
     expect(R.launchMcpText).toBe(mcpConfigJson(built.plan));
     const armRec = R.arms["no-gate"] as ArmRun;
     expect(armRec.mcpJson).toBe(
@@ -497,6 +797,57 @@ describe("the launch the adapter used is Track I's shim design and passes the sh
         "mcpServers",
       ],
       ["another route", { ...base, route: "anthropic-api" as typeof OSWORLD_ROUTE }, "route"],
+      // B2: the verifier's probes, as the record would show them, and their variants.
+      [
+        "an env prefix carrying paid-route names",
+        {
+          ...base,
+          command: [
+            "/usr/bin/env",
+            "ANTHROPIC_API_KEY=dummy",
+            "ANTHROPIC_BASE_URL=http://x",
+            "CLAUDE_CODE_USE_BEDROCK=1",
+            ...base.command,
+          ],
+        },
+        "command",
+      ],
+      [
+        "--settings with an env block, in the command",
+        {
+          ...base,
+          command: [base.command[0] as string, "--settings", '{"env":{}}', ...argv],
+        },
+        "command",
+      ],
+      [
+        "--settings with an env block, in the argv too",
+        {
+          ...withArgv([...argv, "--settings", '{"env":{"ANTHROPIC_API_KEY":"x"}}']),
+          command: [
+            base.command[0] as string,
+            ...argv,
+            "--settings",
+            '{"env":{"ANTHROPIC_API_KEY":"x"}}',
+          ],
+        },
+        "--settings",
+      ],
+      ["a relative claude", { ...base, command: ["claude", ...argv] }, "command"],
+      ["another executable", { ...base, command: ["/usr/bin/node", ...argv] }, "command"],
+      [
+        "an unnormalised claude path",
+        { ...base, command: ["/opt/x/../x/claude", ...argv] },
+        "command",
+      ],
+      ["no command recorded", { ...base, command: [] }, "command"],
+      [
+        "a command whose argv is not the audited one",
+        { ...base, command: [base.command[0] as string, ...argv, "--model", "x"] },
+        "command",
+      ],
+      ["a paid-route env name", { ...base, envNames: ["HOME", "ANTHROPIC_API_KEY"] }, "env"],
+      ["an unlisted env name", { ...base, envNames: ["HOME", "PATH", "MYCO_UNRELATED"] }, "env"],
     ];
     for (const [name, launch, tool] of cases) {
       const a = auditOsworldRouteLaunch(launch, "plumb-no-gate");
@@ -582,6 +933,17 @@ describe("every DONE decision is persisted in the run directory (#954 item 2)", 
     expect(R.notCallableRecorder).toBe("a decision recorder must be callable");
   });
 
+  it("N5: DoneGate built directly with no recorder refuses in every arm, as wrap_agent does", () => {
+    const want =
+      "every arm needs the run's decision recorder: DONE decisions are persisted in the run directory (#954)";
+    expect(R.doneGateWithoutRecorder).toEqual({
+      "no-gate": want,
+      "gate-before-done": want,
+      "self-check": want,
+      "self-check-rules": want,
+    });
+  });
+
   it("the recorder is bound to one trial: other trials, gaps, prose, invalid codes, inconsistent verdicts, non-checking arms, bad probe statuses, relative dirs, unplain run ids and an existing file are refused", () => {
     expect(R.recorder.refusals).toEqual({
       otherTrial: "TRIAL_MISMATCH",
@@ -594,6 +956,10 @@ describe("every DONE decision is persisted in the run directory (#954 item 2)", 
       relativeDir: "RUN_DIR_NOT_ABSOLUTE",
       badRunId: "TRIAL_UNNAMED",
       existingFile: "DECISIONS_EXIST",
+      // V16 and V12: a symlinked run directory or decisions directory; nothing written there.
+      runDirSymlink: "RUN_DIR_INVALID",
+      decisionsDirSymlink: "DECISIONS_DIR_INVALID",
+      elsewhereWritten: [],
     });
     expect(
       R.recorder.lines.map((l: { seq: number; verdict: string }) => [l.seq, l.verdict]),

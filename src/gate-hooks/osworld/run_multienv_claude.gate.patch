@@ -1,15 +1,18 @@
 --- a/scripts/python/run_multienv_claude.py
 +++ b/scripts/python/run_multienv_claude.py
-@@ -18,6 +18,8 @@
+@@ -17,7 +17,9 @@
+ import lib_run_single
  from lib_results_logger import log_task_error
  from desktop_env.desktop_env import DesktopEnv
- from mm_agents.anthropic import AnthropicAgent
+-from mm_agents.anthropic import AnthropicAgent
++from myco_claude_code_agent import ClaudeCodeAgent as MycoClaudeCodeAgent  # Myco $0 model route (#954 ruling (a)): never the paid API
 +from myco_done_gate import RUNNER_ARMS as MYCO_ARMS, ControllerHandle as MycoControllerHandle, wrap_agent as myco_wrap_agent  # Myco DONE gate hook
 +import shlex
 
  # Global variables for signal handling
  active_environments = []
-@@ -50,6 +52,6 @@
+@@ -49,7 +51,7 @@
+         help="Observation type",
      )
      parser.add_argument(
 -        "--provider_name", type=str, default="aws", choices=["aws", "virtualbox", "vmware", "docker", "azure", "pyromind"], help="Provider name"
@@ -17,17 +20,68 @@
      )
      parser.add_argument(
          "--client_password", type=str, default="", help="Client password"
-@@ -98,6 +100,9 @@
+@@ -98,6 +100,10 @@
                          help="Step-prompt mode: full (system warning + per-turn reminder, default), system-only (warning only), none")
      parser.add_argument("--system-prompt", type=str, default=None,
                         help="Custom system prompt: inline string, or file path if it exists on disk")
 +    parser.add_argument("--myco_arm", type=str, required=True, choices=MYCO_ARMS)
 +    parser.add_argument("--myco_gate_cmd", type=str, default=None)
 +    parser.add_argument("--myco_run_prefix", type=str, required=True)
++    parser.add_argument("--myco_model_route", type=str, required=True)
 
      # example config
      parser.add_argument("--domain", type=str, default="all")
-@@ -312,7 +317,12 @@
+@@ -145,21 +151,6 @@
+     print("Available models can be found in mm_agents/anthropic/utils.py")
+     sys.exit(1)
+
+-# Validate model support before proceeding (Anthropic only)
+-if True:  # Claude-only runner
+-    from mm_agents.anthropic.utils import validate_model_support
+-
+-    # Pass same temperature/top_p and thinking parameters as will be used by the agent
+-    validation_kwargs = {}
+-    if args.temperature is not None:
+-        validation_kwargs['temperature'] = args.temperature
+-    if args.top_p is not None:
+-        validation_kwargs['top_p'] = args.top_p
+-    validation_kwargs['thinking_mode'] = args.thinking
+-
+-    if not validate_model_support(args.model, **validation_kwargs):
+-        print(f"\n💥 Model '{args.model}' api sample failed")
+-        sys.exit(1)
+ logger = logging.getLogger()
+ log_level = getattr(logging, args.log_level.upper())
+ logger.setLevel(log_level)
+@@ -265,26 +256,7 @@
+         )
+         active_environments.append(env)
+         if True:
+-            agent = AnthropicAgent(
+-                env=env,
+-                model=args.model,
+-                max_tokens=args.max_tokens,
+-                top_p=args.top_p,
+-                temperature=args.temperature,
+-                action_space=args.action_space,
+-                observation_type=args.observation_type,
+-                max_trajectory_length=args.max_trajectory_length,
+-                provider_name=args.provider_name,
+-                screen_size=(args.screen_width, args.screen_height),
+-                thinking_mode=getattr(args, 'thinking', 'regular'),
+-                auto_screenshot=not getattr(args, 'no_auto_screenshot', False),
+-                max_steps=args.max_steps,
+-                batch_tool_prompt=getattr(args, 'batch_tool_prompt', False),
+-                no_step_prompt=getattr(args, 'no_step_prompt', False),
+-                step_prompt_mode=getattr(args, 'step_prompt_mode', None),
+-                system_prompt=getattr(args, '_system_prompt_text', None),
+-                api_resolution=getattr(args, 'api_resolution', '720p'),
+-            )
++            agent = MycoClaudeCodeAgent.from_route_file(args.myco_model_route)
+         logger.info(f"Process {current_process().name} started.")
+         while True:
+             try:
+@@ -312,7 +284,12 @@
                  os.makedirs(example_result_dir, exist_ok=True)
                  try:
                      lib_run_single.run_single_example(

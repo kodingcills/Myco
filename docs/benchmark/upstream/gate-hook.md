@@ -89,20 +89,42 @@ The pinned runner constructs `AnthropicAgent` inline and passes it straight to
 changing upstream code. This repository vendors and modifies no upstream code. The change
 is therefore recorded as a patch,
 [`src/gate-hooks/osworld/run_multienv_claude.gate.patch`](../../../src/gate-hooks/osworld/run_multienv_claude.gate.patch),
-to be applied to a pinned checkout only when a run is approved. It makes four changes to
+to be applied to a pinned checkout only when a run is approved. It makes five changes to
 `scripts/python/run_multienv_claude.py`:
 
 0. **Provider choice.** `--provider_name` also accepts `myco-fleet`, the Myco Linux fleet
    provider every arm uses (14:05Z ruling).
-1. **Imports.** It imports `RUNNER_ARMS`, `ControllerHandle` and `wrap_agent` from
-   `myco_done_gate` (with the hook's directory on `PYTHONPATH`), and `shlex`. Since round 4 it
-   no longer imports upstream's `PythonController`.
-2. **Flags.** It adds three: `--myco_arm` (required; one of the three arms or the ablation
+1. **Imports.** It removes `from mm_agents.anthropic import AnthropicAgent`. It imports
+   `ClaudeCodeAgent` from `myco_claude_code_agent` (the $0 route) and `RUNNER_ARMS`,
+   `ControllerHandle` and `wrap_agent` from `myco_done_gate` (with `src/osworld-route` and
+   the hook's directory on `PYTHONPATH`), and `shlex`. Since round 4 it no longer imports
+   upstream's `PythonController`.
+2. **Flags.** It adds four: `--myco_arm` (required; one of the three arms or the ablation
    `self-check-rules`), `--myco_gate_cmd` (the operator's gate server command; `{taskId}` and
-   `{runId}` are filled in per task) and `--myco_run_prefix` (required).
-3. **Wrapping.** Inside the per-task loop, `lib_run_single.run_single_example(agent, ...)`
+   `{runId}` are filled in per task), `--myco_run_prefix` (required) and `--myco_model_route`
+   (required; the route file the plumbing plan writes).
+3. **The model route (lead ruling (a), 2026-11-30, #954 comment 7278713346).** The $0 headless
+   Claude Code route is the only model route, and OSWorld's stock `AnthropicAgent`, which uses
+   the paid API, must never run. The patch deletes the runner's start-up API sample call
+   (`validate_model_support`, which builds an Anthropic client and calls the API) and the
+   `AnthropicAgent(...)` construction, and builds the agent with
+   `MycoClaudeCodeAgent.from_route_file(args.myco_model_route)`. `wrap_agent` refuses any agent
+   whose class does not name the route (`STOCK_AGENT_REFUSED`), so a stock agent cannot run
+   even if a patch built one.
+4. **Wrapping.** Inside the per-task loop, `lib_run_single.run_single_example(agent, ...)`
    becomes `run_single_example(myco_wrap_agent(agent, args.myco_arm, ...,
    controller=MycoControllerHandle(env.provider.get_ip_address, env.path_to_vm)), ...)`.
+
+The paid client cannot be reached, failing closed (ruling (a)):
+
+- the route and the hook run every arm's scenario under an import trap that refuses the
+  Anthropic SDK and OSWorld's stock agent package; no import is ever attempted
+  (`test/benchmark/osworld-claude-code.test.ts`);
+- `wrap_agent` refuses a stock agent in every arm before its `predict` can run;
+- against a fresh pinned clone, the patched runner imports neither the Anthropic SDK nor
+  `mm_agents.anthropic`, names no `AnthropicAgent` or `validate_model_support`, and builds
+  the route (`test/benchmark/upstream-r1-grade.test.ts`, which also shows the unpatched
+  runner does all three).
 
 **What the hook gets (lead ruling 18:11Z, B2, and exception ruling 2026-11-29 00:19Z).** The
 round-2 patch passed `controller=lambda: env.controller`. That lambda closed over `env`, so a
@@ -192,7 +214,7 @@ route that runs a command on the desktop.
 Nothing else changes: not the environment, not the controller, not the loop, not the
 evaluator. All arms run this same patched runner. The patched runner's SHA-256 is pinned
 (`OSWORLD_HARNESS.patchedAgentRunnerSha256`,
-`f7fbb6006bad43270a521575cab663562dadb55093623103a3836250a20b46b5`), and the R1 grader refuses a
+`3f1e225c52fe8716c0dc3d3f7b4706a2045c358514b77434265966ce15f74e70`), and the R1 grader refuses a
 run whose recorded runner digest is anything else. The CI job checks that the patch applies to
 a fresh pinned clone and produces exactly that digest (`test/benchmark/upstream-r1-grade.test.ts`).
 
@@ -400,10 +422,12 @@ three).
 ## The $0 model route, persisted decisions and the plumbing mode (#954)
 
 These three pieces unblock the #756 plumbing check on this path. None of them runs anything
-live; the trial itself waits on the lead decisions listed at the end of this section.
+live. They follow the lead's rulings (a) to (e) on #954 (2026-11-30,
+[comment 7278713346](https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346)),
+summarised at the end of this section.
 
 **The $0 model route** (`src/osworld-route/`, item 1). The pinned runner's `AnthropicAgent`
-calls the paid API, so it is not allowed.
+calls the paid API, so it never runs (ruling (a)). The route is the only model route.
 
 - `myco_claude_code_agent.py#ClaudeCodeAgent` takes its place in OSWorld's own loop. It has
   the same runner-facing contract: `reset`, `predict(instruction, obs)`, and a `messages`
@@ -419,22 +443,41 @@ calls the paid API, so it is not allowed.
   import them.
 - **Arm parity is unchanged:** every arm runs the same route. Only the hook's DONE handling
   differs.
-- **Never the paid API:** the `claude` process gets allowlisted, non-secret environment names
-  only. Every name that would route Claude Code to the API, Bedrock or Vertex is left out, and
-  a launch that still holds one is refused.
-- **Harness faults:** a session that exits, errors or times out raises `HarnessFault`. It is
-  never turned into a DONE or a FAIL.
-- **Not wired into the pinned runner.** Swapping the runner's agent needs a patch hunk, and
-  that changes `OSWORLD_HARNESS.patchedAgentRunnerSha256`. Re-pinning it needs a fresh OSWorld
-  clone at the pin. Whether this route is the R1 path's model access at all is lead
-  decision (a). Until then the runner patch, and so the R1 harness, are exactly as
-  pre-registered.
+- **Never the paid API:**
+  - the `claude` command is exactly one absolute executable path named `claude`, with no
+    argument, whitespace or `env` prefix of its own and no `--settings`. `launch.json` records
+    the full command (that path, then the audited argv), and `auditOsworldRouteLaunch` checks
+    both, plus the process's environment names;
+  - the `claude` process gets allowlisted, non-secret environment names only. Every name that
+    would route Claude Code to the API, Bedrock, Vertex or Foundry, or hand it a token, extra
+    headers or cloud credentials, is left out, and a launch that still holds one is refused;
+  - the session's init line must report the subscription login (`apiKeySource` `none`). Any
+    other key source ends the episode before any action reaches the desktop, and so does a
+    session that never reports one.
+- **Harness faults:** each of these raises `HarnessFault`, records a `harness-fault` event and
+  ends the episode with no result and no evaluation, never a DONE or a FAIL:
+  - a session that exits, errors or times out;
+  - a relayed call bound to another trial's run id, naming a tool the shim does not serve, or
+    unreadable;
+  - an observation with no screenshot;
+  - a relay the shim cannot reach or that answers badly. The shim answers with a relay fault
+    code and latches it; the route reads the code from the session's own tool results.
+
+  Budget and bad-argument codes (`STEP_BUDGET_EXHAUSTED`, `COORDINATE_OFF_SCREEN` and the
+  like) stay the agent's: they are codes, and the episode goes on.
+- **Budget (ruling (b)):** at most 50 steps (counted by the shim) and a 30-minute wall clock
+  per task, from the session's start. When the clock runs out the session ends and OSWorld
+  scores the end state. That is the agent's budget, never a harness fault. Every route record
+  carries the steps used and the wall time so far.
+- **Wired into the pinned runner** by the patch above. The patched runner's digest is
+  re-pinned from a fresh clone at the pin, and the pre-registration names the route as the
+  runner's agent.
 
 **Persisted gate decisions** (item 2).
 
 - `DoneGate` hands each DONE decision to the run's recorder before the decision takes effect.
   The hook itself still does no file access.
-- `wrap_agent` refuses an episode without a recorder. It takes one from
+- `wrap_agent` and `DoneGate` refuse an episode without a recorder. `wrap_agent` takes one from
   `agent.myco_bind_trial(task_id, run_id)`, which the route provides.
 - The recorder is `src/osworld-route/myco_run_record.py`. It writes
   `<run_dir>/myco-decisions/<run_id>.jsonl`, appended and fsynced, one line per decision.
@@ -453,9 +496,14 @@ calls the paid API, so it is not allowed.
 - `plan` writes a new run directory: the manifest (`plumbing: true`, "plumbing, not
   evidence"), OSWorld's one-task meta file, and the route file.
 - It plans exactly one pinned Impress task that downloads no asset (`ef9d12bd…` by default,
-  or `2cd43775…`), in the gated arm, on the $0 route.
-- The step cap is a plumbing-only input, never the R1 budget.
+  or `2cd43775…`, the two tasks ruling (c) names), in the gated arm, on the $0 route.
+- The step budget and the task clock are at most the ruled cap (50 steps, 1800 s), and
+  `--claude` is one absolute path named `claude`.
 - `plan` starts nothing.
+- `check` first requires the route's own record of the trial: `claude-code/<run>/launch.json`,
+  audited and bound to the run id, model and step budget, and `episode.jsonl`, which must show
+  the subscription login and no harness fault. It reports the steps used and the wall time,
+  which the first plumbing trial measures for the final cap.
 - `check` shows #756 (a), (b) and (c) from recorded fields only:
   - (a) a desktop action before the DONE in OSWorld's `traj.jsonl`;
   - (b) every persisted check is a bound `myco.gate/v1` decision with its codes, under the
@@ -464,13 +512,18 @@ calls the paid API, so it is not allowed.
 - Plumbing rows are refused by `analyzePublicR1` (`PLUMBING_ROW`) and by `plumbingRowsError`
   in every benchmark check and pack.
 
-**Waiting on the lead (#954), not decided here:**
+**The lead's rulings on #954 (2026-11-30, comment 7278713346), as decided:**
 
-- (a) model access for the R1 path, and with it the runner wiring;
-- (b) the step cap and timeout;
-- (c) the asset licence;
-- (d) the gate oracle for arm (b), and a Linux runner host for arm (c);
-- (e) the fleet image.
+- (a) model access: the $0 headless Claude Code route is the only model route; the stock
+  `AnthropicAgent` never runs, and a test proves the paid client cannot be reached;
+- (b) budget: 50 steps and a 30-minute wall clock per task, pre-registered (`budgetCap`); the
+  first plumbing trial measures both, and the final cap (the measurement plus about 50%) is
+  recorded before the first evidence trial;
+- (c) licence: plumbing now on the two zero-download Impress tasks; the other 115 tasks after
+  the dataset's stated licence is recorded on #682;
+- (d) the arm (b) gate oracle is critical-path (#956); arm (c)'s probe sandbox only on an
+  already installed local container runtime, otherwise arm (c) is deferred;
+- (e) the fleet image proceeds as PR #952.
 
 ## The gate's oracle (pending ruling `gate-oracle`; the main build item)
 

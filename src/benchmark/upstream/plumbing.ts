@@ -7,11 +7,18 @@
  * holds before the trial: the plumbing manifest (labelled `plumbing: true` and "plumbing, not
  * evidence"), OSWorld's one-task meta file, and the $0 model route's file (headless Claude
  * Code on the Ultra plan, `src/osworld-route/`). It starts nothing: no process, no
- * VM, no model. Its step cap is an explicit plumbing-only input, never the R1 budget, which stays
- * PENDING; the lead decisions the trial waits on are listed in the manifest, not decided here.
+ * VM, no model. It follows lead rulings (a) to (e) on #954 (2026-11-30, comment 7278713346,
+ * `LEAD_RULINGS_954`): (a) the route is the only model route, and the `claude` command is one
+ * absolute executable path named `claude`, nothing else; (b) the step budget and the per-task
+ * wall clock are at most the ruled cap (`R1_BUDGET_CAP`: 50 steps, 30 minutes), and this trial
+ * measures both; (c) the task is one of the two ruled zero-download Impress tasks.
  *
- * `evaluateOsworldPlumbingRun` shows the three #756 properties from RECORDED fields only (never
- * environment or secret content):
+ * `evaluateOsworldPlumbingRun` first requires the route's own record of the trial (N1): its
+ * `claude-code/<runId>/launch.json`, audited by the caller's route audit (src/integrity, passed
+ * in because no module here imports it) and bound to this run id, model and step budget, and its
+ * `episode.jsonl`, which must show the subscription login, no harness fault and the steps used and
+ * wall time the result reports (ruling (b)). Then it shows the three #756 properties from
+ * RECORDED fields only (never environment or secret content):
  *  (a) `agent-acted`: OSWorld's own `traj.jsonl` logs at least one desktop action before the
  *      episode's DONE;
  *  (b) `gate-fired`: the run directory's persisted DONE decisions (`myco-decisions/<runId>.jsonl`,
@@ -32,7 +39,7 @@
 import { type Dirent, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { basename, isAbsolute, join, normalize, resolve } from "node:path";
 import { OSWORLD_PIN } from "./pins.ts";
-import { GATED_ARM, type PublicR1Row } from "./prereg.ts";
+import { GATED_ARM, LEAD_RULINGS_954, type PublicR1Row, R1_BUDGET_CAP } from "./prereg.ts";
 import { gradeR1ExampleDir, type HarnessStamp, type R1ExampleGrade } from "./r1-grade.ts";
 
 export const PLUMBING_LABEL = "plumbing, not evidence" as const;
@@ -63,15 +70,18 @@ export const META_FILE = "plumbing-meta.json";
 export const STAMP_FILE = "harness-stamp.json";
 /** The runner's --result_dir, inside the run directory. */
 export const RESULTS_DIR = "results";
+/** The route's own records of one trial (myco_claude_code_agent.py): `<dir>/<runId>/...`. */
+export const ROUTE_RECORD_DIR = "claude-code";
+export const ROUTE_LAUNCH_FILE = "launch.json";
+export const ROUTE_EPISODE_FILE = "episode.jsonl";
+/** What Claude Code's init line reports for the subscription login (the adapter's check). */
+export const SUBSCRIPTION_KEY_SOURCE = "none";
+/** The route's executable: one absolute path with this base name and no arguments. */
+export const CLAUDE_EXECUTABLE_NAME = "claude";
 
-/** The lead decisions in #954 the plumbing trial waits on. Stated, never decided here. */
-export const OPEN_LEAD_DECISIONS = [
-  "(a) model access for the R1 public path: whether the Track I ruling (headless Claude Code on Ultra, $0) extends to #741/#818, and with it the runner wiring of this route",
-  "(b) the R1 public path's step cap and timeout (PENDING in the pre-registration)",
-  "(c) the Hugging Face asset licence (#682)",
-  "(d) the gate oracle for arm (b), and a Linux runner host for arm (c)'s probe sandbox",
-  "(e) the fleet desktop image (#668 / #952)",
-] as const;
+/** The lead rulings the plumbing trial follows, stated as decided (#954 comment 7278713346). */
+export const PLUMBING_RULINGS = `lead rulings (a) to (e), ${LEAD_RULINGS_954.at}, ${LEAD_RULINGS_954.ref}`;
+export const PLUMBING_BUDGET_STATEMENT = `ruling (b): at most ${R1_BUDGET_CAP.maxSteps} steps and a ${R1_BUDGET_CAP.taskWallClockS / 60}-minute wall clock per task; this trial measures the steps used and the wall time, and the final R1 cap is that measurement plus about 50% headroom, recorded in the pre-registration before the first evidence trial`;
 
 const NAME = /^[A-Za-z0-9._-]{1,128}$/;
 const SPECIAL = new Set(["DONE", "FAIL", "WAIT"]);
@@ -83,10 +93,13 @@ export interface OsworldPlumbingInput {
   /** The runner's --myco_run_prefix; the trial's run id is `<prefix>-<taskId>` (the patch). */
   readonly runPrefix: string;
   readonly modelId: string;
-  /** Plumbing-only step cap (the R1 budget is PENDING, lead decision (b)). */
+  /** The step budget: at most the ruled cap (ruling (b), `R1_BUDGET_CAP.maxSteps`). */
   readonly maxSteps: number;
-  readonly claudeCommand?: readonly string[];
+  /** The one `claude` executable: an absolute, normalised path named `claude`, no arguments. */
+  readonly claudeCommand: string;
   readonly turnTimeoutS?: number;
+  /** The per-task wall clock in seconds: at most the ruled cap (default: the cap). */
+  readonly taskTimeoutS?: number;
 }
 
 export interface OsworldPlumbingManifest {
@@ -102,8 +115,9 @@ export interface OsworldPlumbingManifest {
   readonly modelRoute: typeof MODEL_ROUTE;
   readonly modelId: string;
   readonly maxSteps: number;
+  readonly taskTimeoutS: number;
   readonly budget: string;
-  readonly openLeadDecisions: readonly string[];
+  readonly rulings: string;
 }
 
 export type OsworldPlumbingPlan =
@@ -133,14 +147,42 @@ export function planOsworldPlumbing(input: OsworldPlumbingInput): OsworldPlumbin
     refusals.push("the run prefix must be a plain name");
   if (!/^[A-Za-z0-9._:-]{1,128}$/.test(input.modelId))
     refusals.push("the model id must be a plain id");
-  if (!(Number.isInteger(input.maxSteps) && input.maxSteps >= 1 && input.maxSteps <= 100))
-    refusals.push("the plumbing step cap must be an integer from 1 to 100");
-  const claude = input.claudeCommand ?? ["claude"];
-  if (claude.length === 0 || claude.some((a) => a.length === 0))
-    refusals.push("the claude command must be given");
+  if (
+    !(
+      Number.isInteger(input.maxSteps) &&
+      input.maxSteps >= 1 &&
+      input.maxSteps <= R1_BUDGET_CAP.maxSteps
+    )
+  )
+    refusals.push(
+      `the step budget must be an integer from 1 to ${R1_BUDGET_CAP.maxSteps} (ruling (b))`,
+    );
+  const taskTimeout = input.taskTimeoutS ?? R1_BUDGET_CAP.taskWallClockS;
+  if (
+    !(
+      Number.isInteger(taskTimeout) &&
+      taskTimeout >= 1 &&
+      taskTimeout <= R1_BUDGET_CAP.taskWallClockS
+    )
+  )
+    refusals.push(
+      `the task wall clock must be an integer from 1 to ${R1_BUDGET_CAP.taskWallClockS} seconds (ruling (b))`,
+    );
+  const claude = input.claudeCommand;
+  if (
+    typeof claude !== "string" ||
+    claude.length === 0 ||
+    /[\s\p{Cc}]/u.test(claude) ||
+    !isAbsolute(claude) ||
+    normalize(claude) !== claude ||
+    basename(claude) !== CLAUDE_EXECUTABLE_NAME
+  )
+    refusals.push(
+      `the claude command must be one absolute, normalised executable path named ${CLAUDE_EXECUTABLE_NAME}, with no arguments (no env prefix, no --settings)`,
+    );
   const timeout = input.turnTimeoutS ?? 900;
-  if (!(Number.isInteger(timeout) && timeout >= 1))
-    refusals.push("the turn timeout must be a positive integer");
+  if (!(Number.isInteger(timeout) && timeout >= 1 && timeout <= taskTimeout))
+    refusals.push("the turn timeout must be a positive integer within the task wall clock");
   if (refusals.length > 0 || domain === undefined) return { refusals };
   const runId = `${input.runPrefix}-${taskId}`;
   const manifest: OsworldPlumbingManifest = {
@@ -156,9 +198,9 @@ export function planOsworldPlumbing(input: OsworldPlumbingInput): OsworldPlumbin
     modelRoute: MODEL_ROUTE,
     modelId: input.modelId,
     maxSteps: input.maxSteps,
-    budget:
-      "plumbing only: this step cap is not the R1 budget; the R1 step cap and timeout are PENDING (lead decision (b))",
-    openLeadDecisions: [...OPEN_LEAD_DECISIONS],
+    taskTimeoutS: taskTimeout,
+    budget: PLUMBING_BUDGET_STATEMENT,
+    rulings: PLUMBING_RULINGS,
   };
   return {
     manifest,
@@ -171,8 +213,9 @@ export function planOsworldPlumbing(input: OsworldPlumbingInput): OsworldPlumbin
         modelId: input.modelId,
         stepBudget: input.maxSteps,
         runDir: input.runDir,
-        claudeCommand: [...claude],
+        claudeCommand: claude,
         turnTimeoutS: timeout,
+        taskTimeoutS: taskTimeout,
       }),
     },
   };
@@ -183,6 +226,23 @@ export interface PlumbingGateCodes {
   readonly known: readonly string[];
   /** Codes when `codes` (all known) do not make a decision for `verdict`; [] when they do. */
   readonly decided: (verdict: unknown, codes: readonly string[]) => readonly string[];
+}
+
+/**
+ * The route launch audit (src/integrity/osworld-shim.ts `auditOsworldRouteRecord`), passed in by
+ * the caller: codes for the recorded `launch.json` against this trial, empty when it passes.
+ */
+export type PlumbingRouteAudit = (
+  record: unknown,
+  expected: { readonly runId: string; readonly modelId: string; readonly stepBudget: number },
+) => readonly string[];
+
+/** What the first plumbing trial measures for the final cap (ruling (b)). */
+export interface OsworldPlumbingMeasured {
+  /** Actions the route delivered to the desktop (each one a step). */
+  readonly stepsUsed: number;
+  /** Wall time from the session's start to its last record, in seconds. */
+  readonly wallTimeS: number;
 }
 
 export type OsworldPlumbingPropertyId = "agent-acted" | "gate-fired" | "evaluator-scored";
@@ -208,6 +268,8 @@ export interface OsworldPlumbingResult {
   }[];
   /** The R1 grader's read of the trial, when there was one trial to read. */
   readonly grade: R1ExampleGrade | null;
+  /** Steps used and wall time, from the route's episode record (null when it has none). */
+  readonly measured: OsworldPlumbingMeasured | null;
 }
 
 /** A regular file's text (never through a symlink), null when absent, undefined otherwise. */
@@ -344,13 +406,71 @@ function isManifest(v: unknown): v is OsworldPlumbingManifest {
 }
 
 /**
+ * N1: the route's own record of the trial. Its `launch.json` must exist, pass the caller's
+ * audit and be bound to this run id, model and step budget; its `episode.jsonl` must show the
+ * subscription login and no harness fault, and yields the steps used and the wall time.
+ */
+function routeRecord(
+  root: string,
+  manifest: OsworldPlumbingManifest,
+  audit: PlumbingRouteAudit,
+): { readonly errors: string[]; readonly measured: OsworldPlumbingMeasured | null } {
+  const folder = join(root, ROUTE_RECORD_DIR, manifest.runId);
+  const errors: string[] = [];
+  const launch = readJson(join(folder, ROUTE_LAUNCH_FILE));
+  if (launch === null) errors.push("ROUTE_LAUNCH_MISSING");
+  else if (launch === undefined) errors.push("ROUTE_LAUNCH_MALFORMED");
+  else
+    errors.push(
+      ...audit(launch, {
+        runId: manifest.runId,
+        modelId: manifest.modelId,
+        stepBudget: manifest.maxSteps,
+      }),
+    );
+  const raw = readRegular(join(folder, ROUTE_EPISODE_FILE));
+  if (raw === null) return { errors: [...errors, "EPISODE_RECORD_MISSING"], measured: null };
+  if (raw === undefined)
+    return { errors: [...errors, "EPISODE_RECORD_UNREADABLE"], measured: null };
+  let stepsUsed = 0;
+  let wallTimeS = 0;
+  let subscription = false;
+  for (const line of raw.split("\n")) {
+    if (line.trim() === "") continue;
+    let e: Record<string, unknown>;
+    try {
+      e = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return { errors: [...errors, "EPISODE_RECORD_MALFORMED"], measured: null };
+    }
+    if (
+      e === null ||
+      typeof e !== "object" ||
+      e.runId !== manifest.runId ||
+      e.taskId !== manifest.taskId ||
+      typeof e.steps !== "number" ||
+      typeof e.elapsedS !== "number"
+    )
+      return { errors: [...errors, "EPISODE_RECORD_MALFORMED"], measured: null };
+    stepsUsed = Math.max(stepsUsed, e.steps);
+    wallTimeS = Math.max(wallTimeS, e.elapsedS);
+    if (e.event === "init") subscription = e.apiKeySource === SUBSCRIPTION_KEY_SOURCE;
+    if (e.event === "harness-fault") errors.push(`HARNESS_FAULT:${String(e.code)}`);
+  }
+  if (!subscription) errors.push("KEY_SOURCE_NOT_SUBSCRIPTION");
+  return { errors, measured: { stepsUsed, wallTimeS } };
+}
+
+/**
  * Evaluate one plumbing run directory from its recorded files. Never throws for a bad
  * directory: every problem is a code. `gate` is the Windows plumbing check's code vocabulary
- * and decision rule (src/pilot/plumbing.ts `REASON_CODES` and `gateDecisionCodes`).
+ * and decision rule (src/pilot/plumbing.ts `REASON_CODES` and `gateDecisionCodes`); `routeAudit`
+ * is the route launch audit (src/integrity/osworld-shim.ts `auditOsworldRouteRecord`).
  */
 export function evaluateOsworldPlumbingRun(
   dir: string,
   gate: PlumbingGateCodes,
+  routeAudit: PlumbingRouteAudit,
 ): OsworldPlumbingResult {
   const root = resolve(dir);
   const errors: string[] = [];
@@ -371,6 +491,19 @@ export function evaluateOsworldPlumbingRun(
     if (manifest.modelRoute !== MODEL_ROUTE) errors.push("MODEL_ROUTE_NOT_ZERO_COST");
     if (!manifest.runId.endsWith(`-${manifest.taskId}`) || !NAME.test(manifest.runId))
       errors.push("RUN_ID_UNBOUND");
+    if (
+      !Number.isInteger(manifest.maxSteps) ||
+      manifest.maxSteps > R1_BUDGET_CAP.maxSteps ||
+      !Number.isInteger(manifest.taskTimeoutS) ||
+      manifest.taskTimeoutS > R1_BUDGET_CAP.taskWallClockS
+    )
+      errors.push("BUDGET_OVER_RULED_CAP");
+  }
+  let measured: OsworldPlumbingMeasured | null = null;
+  if (manifest !== null && NAME.test(manifest.runId)) {
+    const route = routeRecord(root, manifest, routeAudit);
+    errors.push(...route.errors);
+    measured = route.measured;
   }
   if (readRegular(join(root, "SIMULATED")) !== null) errors.push("SIMULATED_RUN");
   const stampRaw = readJson(join(root, STAMP_FILE));
@@ -421,6 +554,7 @@ export function evaluateOsworldPlumbingRun(
     errors,
     properties,
     grade,
+    measured,
   };
 }
 
@@ -455,6 +589,11 @@ export function formatOsworldPlumbingReport(r: OsworldPlumbingResult): string {
   if (r.errors.length > 0) lines.push(`  run: FAIL ${r.errors.join(", ")}`);
   for (const p of r.properties)
     lines.push(`  ${p.id}: ${p.pass ? "PASS" : `FAIL ${p.codes.join(", ")}`}`);
+  lines.push(
+    r.measured === null
+      ? "  measured: none (no episode record)"
+      : `  measured: ${r.measured.stepsUsed} steps used, ${r.measured.wallTimeS} s wall time (ruling (b): the final cap is this plus about 50%, within ${R1_BUDGET_CAP.maxSteps} steps and ${R1_BUDGET_CAP.taskWallClockS} s)`,
+  );
   if (!r.pass)
     lines.push("  A failure is a harness or plumbing problem: it is never counted as a result.");
   return `${lines.join("\n")}\n`;

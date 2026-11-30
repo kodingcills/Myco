@@ -54,6 +54,7 @@ export const REQUIRED_RULINGS = [
   "2026-11-27T18:11Z",
   "2026-11-29T00:19Z",
   "2026-11-29T06:29Z",
+  "2026-11-30T12:38Z",
 ] as const;
 
 /**
@@ -89,6 +90,19 @@ export const SELF_CHECK_MAY_NOT_READ = [
 export const SELF_CHECK_ISOLATION_BOUNDARY = "operating-system";
 export const SELF_CHECK_PROBE_ROW_FIELD = "selfCheckProbe";
 export const SELF_CHECK_ISOLATED_PROBE = ["ok", "none"] as const;
+
+/**
+ * Lead rulings (a) to (e) on #954, 2026-11-30 12:38Z (comment 7278713346). (a): the $0 headless
+ * Claude Code route is the ONLY model route (`OSWORLD_HARNESS.agent`); the stock AnthropicAgent,
+ * which bills the API, never runs. (b): 50 steps and a 30-minute wall clock per task,
+ * pre-registered; the first plumbing trial measures both, and the final cap (measured plus about
+ * 50% headroom) is recorded before the first evidence trial and frozen once evidence trials start.
+ */
+export const LEAD_RULINGS_954 = {
+  at: "2026-11-30T12:38Z",
+  ref: "https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346",
+} as const;
+export const R1_BUDGET_CAP = { maxSteps: 50, taskWallClockS: 1800 } as const;
 
 export const R1_ARMS = ["no-gate", "gate-before-done", "self-check"] as const;
 export type R1Arm = (typeof R1_ARMS)[number];
@@ -185,6 +199,16 @@ export function preregProblems(
   const runner = obj(prereg.agentRunner);
   if (runner.file !== OSWORLD_HARNESS.agentRunner || runner.commit !== OSWORLD_HARNESS.commit)
     out.push("AGENT_RUNNER_NOT_PINNED");
+  // Ruling (a) on #954: the runner's agent is the $0 route, never the stock paid-API agent.
+  if (runner.agent !== OSWORLD_HARNESS.agent) out.push("AGENT_NOT_ZERO_COST_ROUTE");
+  // Ruling (b) on #954: the pre-registered cap, with its ruling.
+  const cap = obj(prereg.budgetCap);
+  if (
+    cap.maxSteps !== R1_BUDGET_CAP.maxSteps ||
+    cap.taskWallClockS !== R1_BUDGET_CAP.taskWallClockS ||
+    cap.ruling !== LEAD_RULINGS_954.at
+  )
+    out.push("BUDGET_CAP_NOT_RULED");
 
   const layer = obj(prereg.actionLayer);
   if (layer.identicalAcrossArms !== true || layer.summary !== ACTION_LAYER_SUMMARY)

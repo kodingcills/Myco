@@ -60,11 +60,15 @@ run_mutant R3-typed-text-not-a-literal "$A" '"pyautogui.typewrite(%r, interval=0
 run_mutant R4-off-screen-accepted "$A" '    if not (0 <= x < screen[0] and 0 <= y < screen[1]):' '    if False:' "$TC"
 run_mutant R5-unknown-key-passed-through "$A" '            raise ActionRefused("KEY_UNKNOWN")' '            out.append(low)' "$TC"
 # Item 1: harness faults are never agent outcomes.
-run_mutant R6-exited-session-is-done "$A" '                raise HarnessFault("CLAUDE_EXITED")' '                return self._claim, [{"action_type": DONE, "raw_response": self._claim}]' "$TC"
+run_mutant R6-exited-session-is-done "$A" '                raise HarnessFault("TURN_TIMEOUT")
+            if kind == "eof":
+                raise HarnessFault("CLAUDE_EXITED")' '                raise HarnessFault("TURN_TIMEOUT")
+            if kind == "eof":
+                return self._claim, [{"action_type": DONE, "raw_response": self._claim}]' "$TC"
 run_mutant R7-error-turn-is-done "$A" '                if value.get("is_error") is not False or value.get("subtype") != "success":' '                if False:' "$TC"
 run_mutant R8-timeout-is-done "$A" '                raise HarnessFault("TURN_TIMEOUT")' '                return self._claim, [{"action_type": DONE, "raw_response": self._claim}]' "$TC"
 # Item 1: the loop's observations and the hook's feedback reach the session.
-run_mutant R9-action-reply-without-new-screenshot "$A" '            content = [{"type": "text", "text": "ok"}] + ([shot] if shot else [])' '            content = [{"type": "text", "text": "ok"}]' "$TC"
+run_mutant R9-action-reply-without-new-screenshot "$A" '            session.reply(conn, tool_result([{"type": "text", "text": "ok"}, shot]))' '            session.reply(conn, tool_result([{"type": "text", "text": "ok"}]))' "$TC"
 run_mutant R10-hook-feedback-not-delivered "$A" '            if text is not None:
                 session.send_user(text)' '            if False:
                 session.send_user(text)' "$TC"
@@ -86,9 +90,6 @@ run_mutant U4-granted-tools-not-exact "$U" '  if (!sameSet(launch.granted, SHIM_
 # Item 2: every decision is persisted before it takes effect, bound to one trial.
 run_mutant H1-hook-skips-recorder "$H" '            self.recorder(entry)' '            pass' "$TC"
 run_mutant H2-unrecorded-decision-takes-effect "$H" '            raise DecisionNotRecorded("DECISION_NOT_RECORDED") from exc' '            pass' "$TC"
-run_mutant H3-wrap-without-recorder "$H" '    if not callable(recorder):
-        raise ValueError("every arm needs' '    if False:
-        raise ValueError("every arm needs' "$TC"
 run_mutant D1-recorder-accepts-other-trial "$D" '        if line["taskId"] != self.task_id or line["runId"] != self.run_id:' '        if False:' "$TC"
 run_mutant D2-recorder-appends-to-old-file "$D" '            flags |= os.O_EXCL' '            pass' "$TC"
 run_mutant D3-recorder-accepts-extra-fields "$D" '        if set(entry) != GATE_FIELDS or entry["verdict"] not in VERDICTS:' '        if not GATE_FIELDS <= set(entry) or entry["verdict"] not in VERDICTS:' "$TC"
@@ -109,6 +110,84 @@ run_mutant P9-unlabelled-run-accepted "$PL" '    if (manifest.plumbing !== true 
 run_mutant P10-ungated-arm-accepted "$PL" '    if (manifest.arm !== PLUMBING_ARM) errors.push("ARM_NOT_GATED");' '' "$TPL"
 run_mutant P11-unknown-code-decides "$WP" '  if (reasonCodes.some((c) => !(REASON_CODES as readonly string[]).includes(c)))
     return ["GATE_CHECK_UNKNOWN_CODE"];' '' "$TPL"
+
+# Round 2 (#962 round-1 verdict). B1: harness faults are never graded agent outcomes.
+run_mutant F1-wrong-run-id-answered-with-a-code "$A" '                conn.close()
+                raise HarnessFault("RELAY_REQUEST_INVALID")
+            arguments' '                session.reply(conn, code_result("RELAY_REQUEST_INVALID"))
+                continue
+            arguments' "$TC"
+run_mutant F2-V1-adapter-tool-check-dropped "$A" '                    or request.get("tool") not in TOOL_NAMES):' '                    ):' "$TC"
+run_mutant F3-no-screenshot-answered-with-a-code "$A" '                if shot is None:
+                    conn.close()
+                    raise HarnessFault("NO_SCREENSHOT")
+                session.reply(conn, tool_result([shot]))' '                session.reply(conn, tool_result([shot]) if shot else code_result("NO_SCREENSHOT"))' "$TC"
+run_mutant F4-action-reply-without-screenshot-goes-on "$A" '            if shot is None:
+                conn.close()
+                raise HarnessFault("NO_SCREENSHOT")
+            session.reply(conn, tool_result([{"type": "text", "text": "ok"}, shot]))' '            session.reply(conn, tool_result([{"type": "text", "text": "ok"}] + ([shot] if shot else [])))' "$TC"
+run_mutant F5-relay-fault-ignored "$A" '            if kind == "relay-fault":
+                raise HarnessFault(value)' '            if kind == "relay-fault":
+                continue' "$TC"
+run_mutant F6-shim-fault-not-latched "$S" '        if self.fault is not None:
+            return error_result(self.fault)' '        if False:
+            return error_result(self.fault)' "$TC"
+run_mutant F7-bad-relay-request-ignored "$A" '            if kind == "bad-request":
+                raise HarnessFault("RELAY_REQUEST_INVALID")' '            if kind == "bad-request":
+                continue' "$TC"
+run_mutant F8-unreachable-relay-not-a-fault-code "$S" 'RELAY_FAULT_CODES = ("RELAY_UNAVAILABLE", ' 'RELAY_FAULT_CODES = (' "$TC"
+# B2: one claude path, recorded and audited.
+run_mutant C1-any-executable-name "$A" '            or os.path.basename(command) != CLAUDE_EXECUTABLE_NAME):' '            ):' "$TC"
+run_mutant C2-whitespace-in-path "$A" '            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in command)
+' '' "$TC"
+run_mutant C3-command-not-recorded "$A" '        return {"argv": argv, "mcpServers": config["mcpServers"], "mcpConfigPath": config_path,
+                "command": [self.claude] + argv}' '        return {"argv": argv, "mcpServers": config["mcpServers"], "mcpConfigPath": config_path}' "$TC"
+run_mutant C4-audit-any-executable "$U" '  if (!isClaudeExecutable(command[0]))' '  if (false)' "$TC"
+run_mutant C5-audit-command-not-the-argv "$U" '  if (command.length !== plan.argv.length + 1 || plan.argv.some((a, i) => command[i + 1] !== a))' '  if (false)' "$TC"
+run_mutant C6-audit-env-names-unchecked "$U" '  if (envNames.some((n) => typeof n !== "string" || !ROUTE_CHILD_ENV_KEYS.includes(n)))' '  if (false)' "$TC"
+run_mutant C7-plan-any-claude "$PL" '    basename(claude) !== CLAUDE_EXECUTABLE_NAME
+  )' '    false
+  )' "$TPL"
+run_mutant C8-plan-whitespace-in-claude "$PL" '    /[\s\p{Cc}]/u.test(claude) ||' '' "$TPL"
+# B3 / ruling (a): the route is the only model route; the paid client cannot be reached.
+run_mutant A1-wrap-accepts-stock-agent "$H" '    if getattr(type(agent), "myco_model_route", None) != MODEL_ROUTE or not callable(bind):' '    if not callable(bind):' "$TC"
+run_mutant A2-wrap-trusts-instance-attribute "$H" 'getattr(type(agent), "myco_model_route", None)' 'getattr(agent, "myco_model_route", None)' "$TC"
+run_mutant A3-prereg-accepts-stock-agent "$P" '  if (runner.agent !== OSWORLD_HARNESS.agent) out.push("AGENT_NOT_ZERO_COST_ROUTE");' '' "$TP"
+run_mutant A4-patch-builds-stock-agent src/gate-hooks/osworld/run_multienv_claude.gate.patch '+            agent = MycoClaudeCodeAgent.from_route_file(args.myco_model_route)' '+            agent = AnthropicAgent(env=env, model=args.model)' "$TC"
+# N2: the session's key source.
+run_mutant A5-any-key-source "$A" '        if source != SUBSCRIPTION_KEY_SOURCE:' '        if False:' "$TC"
+run_mutant A6-init-line-not-required "$A" '            if not session.init_seen:' '            if False:' "$TC"
+# Ruling (b): the cap and the per-task clock.
+run_mutant B1-route-step-cap-dropped "$A" 'not 1 <= step_budget <= R1_MAX_STEPS' 'not 1 <= step_budget' "$TC"
+run_mutant B2-route-clock-cap-dropped "$A" 'not 1 <= task_timeout_s <= R1_TASK_TIMEOUT_S' 'not 1 <= task_timeout_s' "$TC"
+run_mutant B3-clock-not-enforced "$A" '            kind, value = session.next_event(min(turn_deadline, task_deadline) - self.clock())' '            kind, value = session.next_event(turn_deadline - self.clock())' "$TC"
+run_mutant B4-time-up-is-a-harness-fault "$A" '        self._out_of_time = True
+        self._end_session()
+        return "", []' '        raise HarnessFault("TASK_TIME_EXHAUSTED")' "$TC"
+run_mutant B5-plan-step-cap-over-ruling "$PL" '      input.maxSteps <= R1_BUDGET_CAP.maxSteps' '      input.maxSteps <= 100' "$TPL"
+run_mutant B6-plan-clock-over-ruling "$PL" '      taskTimeout <= R1_BUDGET_CAP.taskWallClockS' '      taskTimeout <= 86400' "$TPL"
+run_mutant B7-steps-not-measured "$PL" '    stepsUsed = Math.max(stepsUsed, e.steps);' '' "$TPL"
+run_mutant B8-wall-time-not-measured "$PL" '    wallTimeS = Math.max(wallTimeS, e.elapsedS);' '' "$TPL"
+run_mutant B9-prereg-cap-unchecked "$P" '    cap.maxSteps !== R1_BUDGET_CAP.maxSteps ||' '' "$TP"
+# N1: the plumbing check requires, audits and binds the route's recorded launch.
+run_mutant N1a-launch-not-required "$PL" '  if (launch === null) errors.push("ROUTE_LAUNCH_MISSING");' '  if (launch === null) void 0;' "$TPL"
+run_mutant N1b-launch-not-audited "$U" '  if (!auditOsworldRouteLaunch(launch, expected.runId).ok) codes.push("ROUTE_LAUNCH_REFUSED");' '' "$TPL"
+run_mutant N1c-launch-not-bound-to-run "$U" '    launch.runId !== expected.runId ||' '' "$TPL"
+run_mutant N1d-episode-not-required "$PL" '  if (raw === null) return { errors: [...errors, "EPISODE_RECORD_MISSING"], measured: null };' '  if (raw === null) return { errors, measured: null };' "$TPL"
+run_mutant N1e-key-source-not-checked "$PL" '  if (!subscription) errors.push("KEY_SOURCE_NOT_SUBSCRIPTION");' '' "$TPL"
+run_mutant N1f-harness-fault-not-flagged "$PL" '    if (e.event === "harness-fault") errors.push(' '    if (false) errors.push(' "$TPL"
+# N3: the backstop list.
+run_mutant N3a-oauth-token-not-refused "$A" '"CLAUDE_CODE_SKIP_FOUNDRY_AUTH", "CLAUDE_CODE_OAUTH_TOKEN", ' '"CLAUDE_CODE_SKIP_FOUNDRY_AUTH", ' "$TC"
+# N4: the verifier's surviving mutants V9, V12 and V16 (V1 is F2 above).
+run_mutant V9-shim-last-arg-not-mcp "$S" '    if len(argv) != 3 or argv[2] != "mcp" or' '    if len(argv) != 3 or' "$TC"
+run_mutant V12-decisions-dir-symlink-followed "$D" '        if os.path.islink(folder):
+            raise RecordRefused("DECISIONS_DIR_INVALID")' '        if False:
+            raise RecordRefused("DECISIONS_DIR_INVALID")' "$TC"
+run_mutant V16-run-dir-symlink-followed "$D" '        if os.path.islink(run_dir) or not os.path.isdir(run_dir):' '        if not os.path.isdir(run_dir):' "$TC"
+# N5: DoneGate refuses to start without a recorder.
+run_mutant N5-donegate-without-recorder "$H" '        if recorder is None:
+            raise ValueError(RECORDER_REQUIRED)' '        if False:
+            raise ValueError(RECORDER_REQUIRED)' "$TC"
 
 left=$(find src scripts test -name '*.mutation-backup' | wc -l)
 after=$(git diff -- src scripts test | sha256sum)

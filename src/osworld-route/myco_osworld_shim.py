@@ -16,6 +16,11 @@ adapter turns a ``computer`` call into the OSWorld action the runner hands to ``
 answers with the next observation's screenshot. So every action goes through OSWorld's own
 loop, controller and server, exactly as the stock agent's actions do.
 
+A relay the shim cannot reach, or one that answers badly, is a harness fault, never the agent's:
+the call is answered with one of ``RELAY_FAULT_CODES``, and every later call gets the same code
+without being relayed (the fault latches). The adapter sees that code in the session's own tool
+results and ends the episode with ``HarnessFault`` (no result, no evaluation).
+
 The step budget is counted here: each ``computer`` call the adapter delivered as an action is
 one step (a screenshot, or a call refused with a code, is not); past the budget a call is
 answered ``STEP_BUDGET_EXHAUSTED`` and not relayed. OSWorld's own ``--max_steps`` caps the loop
@@ -36,6 +41,8 @@ TOOL_NAMES = ("screenshot", "computer")
 PROTOCOL_VERSION = "2025-06-18"
 RELAY_TIMEOUT_S = 900
 REPLY_LIMIT = 16 * 1024 * 1024
+# The relay failed, not the agent: the adapter turns each of these into a HarnessFault.
+RELAY_FAULT_CODES = ("RELAY_UNAVAILABLE", "RELAY_REPLY_TOO_LARGE", "RELAY_REPLY_MALFORMED")
 
 # The computer-use actions the adapter maps to OSWorld actions (myco_claude_code_agent.py).
 COMPUTER_ACTIONS = ("left_click", "right_click", "middle_click", "double_click", "triple_click",
@@ -118,17 +125,31 @@ class Shim:
         self.step_budget = step_budget
         self.steps = 0
         self.send = send
+        self.fault = None
+
+    def _relay(self, name, arguments):
+        """Relay one call; a relay fault latches, so no later call is relayed."""
+        result = self.send(self.relay_path, self.run_id, name, arguments)
+        content = result.get("content") if result.get("isError") is True else None
+        text = content[0].get("text") if isinstance(content, list) and len(content) == 1 \
+            and isinstance(content[0], dict) else None
+        for code in RELAY_FAULT_CODES:
+            if text == "SHIM_ERROR %s" % code:
+                self.fault = code
+        return result
 
     def call(self, name, arguments):
+        if self.fault is not None:
+            return error_result(self.fault)
         if name not in TOOL_NAMES:
             return error_result("UNKNOWN_TOOL")
         if not isinstance(arguments, dict):
             return error_result("BAD_ARGUMENTS")
         if name != "computer" or arguments.get("action") == "screenshot":
-            return self.send(self.relay_path, self.run_id, name, arguments)
+            return self._relay(name, arguments)
         if self.steps >= self.step_budget:
             return error_result("STEP_BUDGET_EXHAUSTED")
-        result = self.send(self.relay_path, self.run_id, name, arguments)
+        result = self._relay(name, arguments)
         # A step is an action the desktop received; a refused or undelivered call is not one.
         if result.get("isError") is False:
             self.steps += 1

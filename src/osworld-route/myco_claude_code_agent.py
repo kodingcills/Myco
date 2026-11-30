@@ -1,6 +1,6 @@
 """A $0 model route for the OSWorld public path: headless Claude Code on the Ultra plan (#954, item 1).
 
-The pinned runner's agent, OSWorld's ``AnthropicAgent``, calls the paid Anthropic API (or
+The pinned runner's stock agent, OSWorld's ``AnthropicAgent``, calls the paid Anthropic API (or
 Vertex/Bedrock). This adapter takes its place in OSWorld's own loop
 (``lib_run_single.run_single_example``): it has the runner-facing contract that loop and the
 DONE gate hook use (``reset(...)``, ``predict(instruction, obs) -> (response, actions)``, a
@@ -30,15 +30,40 @@ How an episode runs:
 Arm parity is unchanged: every arm runs this same adapter; only the hook's DONE handling
 differs between arms.
 
-Never the paid API: the ``claude`` process gets an environment built from an allowlist of
-non-secret names (``CHILD_ENV_KEYS``); every name that would route Claude Code to the API,
-Bedrock or Vertex (``PAID_ROUTE_ENV``) is left out, and a launch whose environment still holds
-one is refused (``PaidRouteRefused``). Claude Code then uses the subscription login stored under
-the user's home. No key passes through this module, its argv or its records.
+This is the R1 public path's ONLY model route (lead ruling (a), 2026-11-30, #954 comment
+7278713346): the runner patch builds it with ``from_route_file`` and never constructs or imports
+the stock agent; the DONE gate hook's ``wrap_agent`` refuses any other agent.
+
+Never the paid API:
+
+* the ``claude`` command is exactly one absolute executable path named ``claude``, with no
+  argument of its own (``claude_executable``): no ``env`` prefix, no ``--settings``, no wrapper
+  arguments. The full command the session runs (that path, then the audited argv) is recorded in
+  ``launch.json``, which src/integrity/osworld-shim.ts ``auditOsworldRouteLaunch`` audits;
+* the process gets an environment built from an allowlist of non-secret names
+  (``CHILD_ENV_KEYS``); every name that would route Claude Code to the API, Bedrock, Vertex or
+  Foundry, or hand it a token, header or cloud credential (``PAID_ROUTE_ENV``), is left out, and
+  a launch whose environment still holds one is refused (``PaidRouteRefused``);
+* the session's own init line must report the subscription login (``apiKeySource`` exactly
+  ``none``, ``SUBSCRIPTION_KEY_SOURCE``): any other key source (an API key, a key helper, a
+  Console login) ends the episode as ``PaidRouteRefused`` before any action reaches the desktop,
+  and a session that never reports its init line is a harness fault.
+
+No key passes through this module, its argv or its records; it reads names, never values.
 
 Harness faults are never agent outcomes: a session that exits, errors or times out before its
-turn ends raises ``HarnessFault`` (the episode ends with no result, so the R1 grader reads it as
-ungradable), never a DONE or a FAIL.
+turn ends, a relayed call bound to another trial or naming no shim tool, an observation with no
+screenshot, and a relay the shim could not reach or that answered badly (the shim's
+``RELAY_FAULT_CODES``, seen in the session's own tool results) each raise ``HarnessFault``. The
+episode ends with no result and no evaluation (the R1 grader reads it as ungradable), never a
+DONE or a FAIL, and the route records a ``harness-fault`` event.
+
+Budget (lead ruling (b)): at most ``R1_MAX_STEPS`` actions (counted by the shim) and a wall clock
+of at most ``R1_TASK_TIMEOUT_S`` per task, from the session's start. When the clock runs out the
+session ends and every later ``predict`` returns no action, so OSWorld's loop runs out its
+``--max_steps`` and scores the end state: running out of budget is the agent's, never a harness
+fault. Every record carries the steps used and the wall time so far, which the plumbing check
+reports.
 
 The trial binding (``myco_bind_trial``, called by the hook's ``wrap_agent``) names the trial's
 task and run ids and returns the run's decision recorder (myco_run_record.py), so every DONE
@@ -60,11 +85,21 @@ import threading
 import time
 from base64 import b64encode
 
-from myco_osworld_shim import RUN_ENV, SERVER_NAME, STEP_BUDGET_ENV, TOOL_NAMES
+from myco_osworld_shim import RELAY_FAULT_CODES, RUN_ENV, SERVER_NAME, STEP_BUDGET_ENV, TOOL_NAMES
 from myco_run_record import NAME, DecisionRecorder
 
 ROUTE = "headless-claude-code-ultra"
 ROUTE_SCHEMA = "myco.osworld.model-route/1"
+ROUTE_FILE_KEYS = {"schema", "route", "runDir", "modelId", "stepBudget", "claudeCommand",
+                   "turnTimeoutS", "taskTimeoutS"}
+# Lead ruling (b), 2026-11-30: 50 steps and a 30-minute wall clock per task, at most.
+R1_MAX_STEPS = 50
+R1_TASK_TIMEOUT_S = 1800
+CLAUDE_EXECUTABLE_NAME = "claude"
+# What Claude Code's init line reports for the subscription login (no API key in play).
+SUBSCRIPTION_KEY_SOURCE = "none"
+INIT_GRACE_S = 10
+RELAY_FAULT = re.compile(r"SHIM_ERROR (%s)\b" % "|".join(RELAY_FAULT_CODES))
 SHIM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "myco_osworld_shim.py")
 ALLOWED_TOOLS = tuple("mcp__%s__%s" % (SERVER_NAME, t) for t in TOOL_NAMES)
 # The one system-prompt addition: how to end, in AnthropicAgent's terms (a turn without a tool
@@ -75,11 +110,19 @@ SYSTEM_PROMPT = ("Use the screenshot and computer tools to do the task on the de
 # The only environment names the claude process gets (none of them is a credential).
 CHILD_ENV_KEYS = ("HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "USER", "LOGNAME",
                   "TMPDIR", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR")
-# Names that would send Claude Code to the paid API, Bedrock or Vertex. Never passed.
-PAID_ROUTE_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
-                  "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
-                  "ANTHROPIC_VERTEX_PROJECT_ID", "CLAUDE_CODE_USE_BEDROCK",
-                  "CLAUDE_CODE_USE_VERTEX", "AWS_BEARER_TOKEN_BEDROCK")
+# Names that would send Claude Code to the paid API, Bedrock, Vertex or Foundry, or hand it a
+# token, extra headers or cloud credentials. Names only; never passed, never read.
+PAID_ROUTE_ENV = (
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_VERTEX_PROJECT_ID",
+    "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_FOUNDRY_RESOURCE",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+    "CLAUDE_CODE_SKIP_FOUNDRY_AUTH", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "CLOUD_ML_REGION", "AZURE_CLIENT_ID",
+    "AZURE_CLIENT_SECRET", "AZURE_TENANT_ID", "AZURE_API_KEY",
+)
 
 TEXT_LIMIT = 2000
 SOCKET_DIR_PREFIX = "myco-shim-"
@@ -199,6 +242,51 @@ def child_env(parent):
     return env
 
 
+def claude_executable(command):
+    """The claude command: exactly ONE absolute, normalised executable path named ``claude``.
+
+    No list, no extra argument, no whitespace or control character in the path, no ``env``
+    prefix, no ``--settings``: anything else is refused
+    (ValueError ``CLAUDE_COMMAND_INVALID``), so nothing but the audited argv follows it.
+    """
+    if (not isinstance(command, str) or not command
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in command)
+            or not os.path.isabs(command) or os.path.normpath(command) != command
+            or os.path.basename(command) != CLAUDE_EXECUTABLE_NAME):
+        raise ValueError("CLAUDE_COMMAND_INVALID")
+    if not (os.path.isfile(command) and os.access(command, os.X_OK)):
+        raise ValueError("CLAUDE_COMMAND_INVALID")
+    return command
+
+
+def relay_fault(msg):
+    """The shim's relay fault code in one stream-json line's tool results, or None.
+
+    Claude Code reports each tool result to the adapter's stdout as a ``user`` message; a shim
+    that could not reach the relay, or got a bad answer, says so there with one of
+    ``RELAY_FAULT_CODES``. Only tool results count; the model's own text never does.
+    """
+    if not isinstance(msg, dict) or msg.get("type") != "user":
+        return None
+    message = msg.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    for block in content if isinstance(content, list) else []:
+        if not isinstance(block, dict) or block.get("type") != "tool_result":
+            continue
+        inner = block.get("content")
+        if isinstance(inner, str):
+            texts = [inner]
+        elif isinstance(inner, list):
+            texts = [b.get("text") for b in inner if isinstance(b, dict)]
+        else:
+            texts = []
+        for text in texts:
+            found = RELAY_FAULT.search(text) if isinstance(text, str) else None
+            if found:
+                return found.group(1)
+    return None
+
+
 def mcp_config(python, relay_path, run_id, step_budget):
     """The MCP config the launch loads: the shim and nothing else (Claude Code's shape)."""
     return {"mcpServers": {SERVER_NAME: {
@@ -250,6 +338,7 @@ class Session:
 
     def __init__(self, argv, env, cwd, relay_path, stderr_path, popen=subprocess.Popen):
         self.events = queue.Queue()
+        self.deferred = []
         self.relay_path = relay_path
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(relay_path)
@@ -257,6 +346,7 @@ class Session:
         self.listener.settimeout(0.2)
         self.closed = False
         self.idle = False
+        self.init_seen = False
         self.pending = None
         self.stderr = open(stderr_path, "wb")
         try:
@@ -274,8 +364,16 @@ class Session:
                 msg = json.loads(raw)
             except ValueError:
                 continue
-            if isinstance(msg, dict) and msg.get("type") == "result":
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("type") == "system" and msg.get("subtype") == "init":
+                self.events.put(("init", msg))
+            elif msg.get("type") == "result":
                 self.events.put(("result", msg))
+            else:
+                code = relay_fault(msg)
+                if code is not None:
+                    self.events.put(("relay-fault", code))
         self.events.put(("eof", None))
 
     def _accept(self):
@@ -297,7 +395,9 @@ class Session:
                     chunks.append(chunk)
                 request = json.loads(b"".join(chunks).decode("utf-8"))
             except (OSError, ValueError):
+                # A relay request the adapter cannot read is the harness's fault, not the agent's.
                 conn.close()
+                self.events.put(("bad-request", None))
                 continue
             self.events.put(("call", (conn, request)))
 
@@ -319,6 +419,8 @@ class Session:
             conn.close()
 
     def next_event(self, timeout):
+        if self.deferred:
+            return self.deferred.pop(0)
         try:
             return self.events.get(timeout=max(0.0, timeout))
         except queue.Empty:
@@ -353,24 +455,34 @@ class Session:
 class ClaudeCodeAgent:
     """Drop-in for the runner's agent: one headless Claude Code session per episode, $0 API."""
 
-    def __init__(self, run_dir, model_id, step_budget, claude_command=("claude",),
+    # The DONE gate hook's wrap_agent runs only an agent that names this route (ruling (a)).
+    myco_model_route = ROUTE
+
+    def __init__(self, run_dir, model_id, step_budget, claude_command,
                  python=sys.executable, screen_size=(1920, 1080), turn_timeout_s=900,
-                 environ=None, popen=subprocess.Popen, clock=time.monotonic):
+                 task_timeout_s=R1_TASK_TIMEOUT_S, environ=None, popen=subprocess.Popen,
+                 clock=time.monotonic, init_grace_s=INIT_GRACE_S):
         if not (isinstance(run_dir, str) and os.path.isabs(run_dir) and os.path.isdir(run_dir)):
             raise ValueError("the route needs an existing absolute run directory")
         if not (isinstance(model_id, str) and model_id and not model_id.startswith("-")):
             raise ValueError("the route needs a model id")
-        if type(step_budget) is not int or step_budget < 1:
-            raise ValueError("the route needs a positive step budget")
-        if not claude_command or not all(isinstance(a, str) and a for a in claude_command):
-            raise ValueError("the route needs the claude command")
+        if type(step_budget) is not int or not 1 <= step_budget <= R1_MAX_STEPS:
+            raise ValueError("the step budget must be an integer from 1 to %d (ruling (b))"
+                             % R1_MAX_STEPS)
+        if type(task_timeout_s) is not int or not 1 <= task_timeout_s <= R1_TASK_TIMEOUT_S:
+            raise ValueError("the task wall clock must be an integer from 1 to %d seconds "
+                             "(ruling (b))" % R1_TASK_TIMEOUT_S)
+        if type(turn_timeout_s) is not int or not 1 <= turn_timeout_s:
+            raise ValueError("the turn timeout must be a positive integer")
         self.run_dir = run_dir
         self.model_id = model_id
         self.step_budget = step_budget
-        self.claude_command = list(claude_command)
+        self.claude = claude_executable(claude_command)
         self.python = python
         self.screen = tuple(screen_size)
         self.turn_timeout_s = turn_timeout_s
+        self.task_timeout_s = task_timeout_s
+        self.init_grace_s = init_grace_s
         self.environ = os.environ if environ is None else environ
         self.popen = popen
         self.clock = clock
@@ -378,21 +490,31 @@ class ClaudeCodeAgent:
         self.task_id = None
         self.run_id = None
         self._session = None
-        self._seen = 0
-        self._claim = ""
-        self._turn = 0
+        self._clear_episode()
 
     @classmethod
     def from_route_file(cls, path, **kwargs):
-        """Build the route from the plumbing plan's route file (src/benchmark/upstream/plumbing.ts)."""
+        """Build the route from the plumbing plan's route file (src/benchmark/upstream/plumbing.ts).
+
+        The runner patch calls this, and only this, to build the runner's agent (ruling (a)). The
+        file must hold exactly the route's keys; every value is checked by the constructor.
+        """
         with open(path, encoding="utf-8") as fh:
             route = json.load(fh)
-        if not isinstance(route, dict) or route.get("schema") != ROUTE_SCHEMA \
-                or route.get("route") != ROUTE:
+        if not isinstance(route, dict) or set(route) != ROUTE_FILE_KEYS \
+                or route.get("schema") != ROUTE_SCHEMA or route.get("route") != ROUTE:
             raise ValueError("not a %s route file" % ROUTE)
         return cls(route["runDir"], route["modelId"], route["stepBudget"],
-                   claude_command=route.get("claudeCommand", ["claude"]),
-                   turn_timeout_s=route.get("turnTimeoutS", 900), **kwargs)
+                   claude_command=route["claudeCommand"], turn_timeout_s=route["turnTimeoutS"],
+                   task_timeout_s=route["taskTimeoutS"], **kwargs)
+
+    def _clear_episode(self):
+        self._seen = 0
+        self._claim = ""
+        self._turn = 0
+        self._steps = 0
+        self._started = None
+        self._out_of_time = False
 
     # -- the hook's trial binding -------------------------------------------------------------
 
@@ -410,9 +532,7 @@ class ClaudeCodeAgent:
     def reset(self, *args, **kwargs):
         self._end_session()
         self.messages = []
-        self._seen = 0
-        self._claim = ""
-        self._turn = 0
+        self._clear_episode()
 
     def predict(self, instruction, obs=None, *args, **kwargs):
         if self.run_id is None:
@@ -436,16 +556,23 @@ class ClaudeCodeAgent:
         """The route's own episode record (harness side, never shown to the agent)."""
         folder = self.trial_dir()
         os.makedirs(folder, exist_ok=True)
+        elapsed = 0.0 if self._started is None else round(self.clock() - self._started, 3)
         with open(os.path.join(folder, "episode.jsonl"), "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(dict(event, runId=self.run_id, taskId=self.task_id),
+            fh.write(json.dumps(dict(event, runId=self.run_id, taskId=self.task_id,
+                                     steps=self._steps, elapsedS=elapsed),
                                 sort_keys=True) + "\n")
 
     def launch_record(self, relay_path):
-        """The exact launch (argv, MCP servers, config path) in launch.ts's AgentLaunchPlan shape."""
+        """The exact launch in launch.ts's AgentLaunchPlan shape, plus the full command run.
+
+        ``command`` is what the session executes: the one claude path, then ``argv``. The audit
+        (src/integrity/osworld-shim.ts) checks both, so nothing unaudited precedes the argv.
+        """
         config_path = os.path.join(self.trial_dir(), "mcp.json")
         config = mcp_config(self.python, relay_path, self.run_id, self.step_budget)
-        return {"argv": launch_argv(self.model_id, config_path),
-                "mcpServers": config["mcpServers"], "mcpConfigPath": config_path}
+        argv = launch_argv(self.model_id, config_path)
+        return {"argv": argv, "mcpServers": config["mcpServers"], "mcpConfigPath": config_path,
+                "command": [self.claude] + argv}
 
     def _start(self, instruction):
         env = child_env(self.environ)
@@ -457,19 +584,57 @@ class ClaudeCodeAgent:
         with open(plan["mcpConfigPath"], "w", encoding="utf-8") as fh:
             fh.write(mcp_config_text({"mcpServers": plan["mcpServers"]}))
         with open(os.path.join(folder, "launch.json"), "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(dict(plan, route=ROUTE, modelId=self.model_id,
+            fh.write(json.dumps(dict(plan, route=ROUTE, runId=self.run_id, modelId=self.model_id,
                                      stepBudget=self.step_budget,
+                                     taskTimeoutS=self.task_timeout_s,
                                      envNames=sorted(env)), indent=2) + "\n")
         try:
-            session = Session(self.claude_command + plan["argv"], env, folder, relay_path,
+            session = Session(plan["command"], env, folder, relay_path,
                               os.path.join(folder, "claude.stderr"), popen=self.popen)
         except OSError as exc:
             shutil.rmtree(relay_dir, ignore_errors=True)
             raise HarnessFault("RELAY_NOT_STARTED") from exc
         self._session = session
+        self._started = self.clock()
         self._record({"event": "start", "route": ROUTE, "modelId": self.model_id})
         session.send_user(instruction if isinstance(instruction, str) else "")
         return session
+
+    def _check_init(self, session, msg):
+        """The session's init line: it must report the subscription login, or the episode ends."""
+        source = msg.get("apiKeySource")
+        session.init_seen = True
+        self._record({"event": "init", "apiKeySource": source if isinstance(source, str)
+                      and NAME.match(source) else None})
+        if source != SUBSCRIPTION_KEY_SOURCE:
+            raise PaidRouteRefused("PAID_KEY_SOURCE_REFUSED")
+
+    def _await_init(self, session, first):
+        """Hold events that arrived before the init line until it comes; fail closed if not."""
+        held = [first]
+        deadline = self.clock() + self.init_grace_s
+        while True:
+            try:
+                kind, value = session.events.get(timeout=max(0.0, deadline - self.clock()))
+            except queue.Empty as exc:
+                raise HarnessFault("CLAUDE_INIT_MISSING") from exc
+            if kind == "init":
+                self._check_init(session, value)
+                break
+            if kind == "eof":
+                raise HarnessFault("CLAUDE_EXITED")
+            if kind == "result":
+                # stdout is read in order: a turn's end before any init line means none came.
+                raise HarnessFault("CLAUDE_INIT_MISSING")
+            held.append((kind, value))
+        session.deferred = held + session.deferred
+
+    def _time_up(self):
+        """Ruling (b): the task's wall clock ran out. The agent's budget, never a harness fault."""
+        self._record({"event": "budget-exhausted", "code": "TASK_TIME_EXHAUSTED"})
+        self._out_of_time = True
+        self._end_session()
+        return "", []
 
     def _end_session(self):
         if self._session is not None:
@@ -487,29 +652,53 @@ class ClaudeCodeAgent:
                         texts.append(str(block.get("text", "")))
         return "\n\n".join(texts) if texts else None
 
+    def _task_deadline(self):
+        return self._started + self.task_timeout_s
+
     def _predict(self, instruction, obs):
+        if self._out_of_time:
+            return "", []
         session = self._session
         shot = screenshot_content(obs)
+        if session is not None and self.clock() >= self._task_deadline():
+            return self._time_up()
         if session is None:
             self._seen = len(self.messages)
             session = self._start(instruction)
         elif session.pending is not None:
             conn, session.pending = session.pending, None
-            content = [{"type": "text", "text": "ok"}] + ([shot] if shot else [])
-            session.reply(conn, tool_result(content))
+            if shot is None:
+                conn.close()
+                raise HarnessFault("NO_SCREENSHOT")
+            session.reply(conn, tool_result([{"type": "text", "text": "ok"}, shot]))
         else:
             text = self._new_user_text()
             if text is not None:
                 session.send_user(text)
             elif session.idle:
                 return self._claim, [{"action_type": DONE, "raw_response": self._claim}]
-        deadline = self.clock() + self.turn_timeout_s
+        turn_deadline = self.clock() + self.turn_timeout_s
         while True:
-            kind, value = session.next_event(deadline - self.clock())
+            task_deadline = self._task_deadline()
+            kind, value = session.next_event(min(turn_deadline, task_deadline) - self.clock())
             if kind == "timeout":
+                if self.clock() >= task_deadline:
+                    return self._time_up()
                 raise HarnessFault("TURN_TIMEOUT")
             if kind == "eof":
                 raise HarnessFault("CLAUDE_EXITED")
+            if kind == "init":
+                self._check_init(session, value)
+                continue
+            if kind == "relay-fault":
+                raise HarnessFault(value)
+            if kind == "bad-request":
+                raise HarnessFault("RELAY_REQUEST_INVALID")
+            if not session.init_seen:
+                if kind == "result":
+                    raise HarnessFault("CLAUDE_INIT_MISSING")
+                self._await_init(session, (kind, value))
+                continue
             if kind == "result":
                 self._turn += 1
                 self._record({"event": "turn-end", "turn": self._turn,
@@ -527,12 +716,17 @@ class ClaudeCodeAgent:
             conn, request = value
             if (not isinstance(request, dict) or request.get("runId") != self.run_id
                     or request.get("tool") not in TOOL_NAMES):
-                session.reply(conn, code_result("RELAY_REQUEST_INVALID"))
-                continue
+                # A shim bound to another trial, or relaying a tool it does not serve, is a
+                # misbound harness: the episode ends here, never as the agent's outcome.
+                conn.close()
+                raise HarnessFault("RELAY_REQUEST_INVALID")
             arguments = request.get("input")
             if request["tool"] == "screenshot" or (
                     isinstance(arguments, dict) and arguments.get("action") == "screenshot"):
-                session.reply(conn, tool_result([shot]) if shot else code_result("NO_SCREENSHOT"))
+                if shot is None:
+                    conn.close()
+                    raise HarnessFault("NO_SCREENSHOT")
+                session.reply(conn, tool_result([shot]))
                 continue
             try:
                 command = computer_action(arguments, self.screen)
@@ -540,6 +734,7 @@ class ClaudeCodeAgent:
                 session.reply(conn, code_result(str(refused)))
                 continue
             session.pending = conn
+            self._steps += 1
             if command == WAIT:
                 return "", [{"action_type": WAIT}]
             return "", [{"name": "computer", "action_type": "tool_use", "command": command}]

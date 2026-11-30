@@ -309,9 +309,9 @@ printf 'SAVED\\t%d\\n' \"\$saved\"" "$TH" "$RULES_CALLS"
   run_mutant W4-two-dump-calls-per-done "$H" '            result, probe = self.controller.run_bash_script(dump_script(elapsed))' '            self.controller.run_bash_script(dump_script(elapsed))
             result, probe = self.controller.run_bash_script(dump_script(elapsed))' "$TH"
   run_mutant R3k-dump-on-every-done "$H" '        if self._reverified:
-            self.decisions.append(' '        if self._reverified:
+            self._decide(' '        if self._reverified:
             self._dump()
-            self.decisions.append(' "$TH"
+            self._decide(' "$TH"
   run_mutant R3l-rules-probe-twice "$H" '            result, probe = self.controller.run_bash_script(script)' '            self.controller.run_bash_script(script)
             result, probe = self.controller.run_bash_script(script)' "$TH" "$RULES_CALLS"
   # B2: ground truth through the environment the agent holds, or through the handle to the provider
@@ -523,6 +523,8 @@ run_mutant S16-static-check-misses-network-namespace "$TX" '    "--mount",
 run_mutant S17-static-check-misses-fallback "$TX" '    if (/sys\.executable,\s*"-I"/.test(host))
       out.push("the hook starts the probe interpreter itself");' '    void host;' "$TX"
 run_mutant S18-rulings-skip-06-29Z "$P" '  "2026-11-29T06:29Z",
+  "2026-11-30T12:38Z",' '  "2026-11-30T12:38Z",' "$TP"
+run_mutant S19-rulings-skip-954-12-38Z "$P" '  "2026-11-30T12:38Z",
 ] as const;' '] as const;' "$TP"
 if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark; then
   echo "FILES LEFT MODIFIED"

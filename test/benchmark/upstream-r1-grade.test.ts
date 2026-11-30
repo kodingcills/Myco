@@ -247,4 +247,38 @@ describe.runIf(Boolean(OSW) || REQUIRED)("against a fresh OSWorld clone at the p
       OSWORLD_HARNESS.patchedAgentRunnerSha256,
     );
   });
+
+  it("ruling (a) on #954: the patched runner cannot reach the paid client; it imports neither the Anthropic SDK nor the stock agent, makes no API sample call, constructs no AnthropicAgent, and builds the $0 route from its route file", () => {
+    const d = mkdtempSync(join(tmpdir(), "runner-route-"));
+    dirs.push(d);
+    mkdirSync(join(d, "scripts/python"), { recursive: true });
+    copyFileSync(join(root, OSWORLD_HARNESS.agentRunner), join(d, OSWORLD_HARNESS.agentRunner));
+    const check = (file: string) => {
+      const out = spawnSync(
+        "python3",
+        ["-I", join(ROOT, "test/benchmark/osworld_runner_patch_check.py"), file],
+        { encoding: "utf8" },
+      );
+      expect(out.status, out.stderr).toBe(0);
+      return JSON.parse(out.stdout) as { imports: string[]; names: string[]; calls: string[] };
+    };
+    // Bite: the unpatched runner reaches the paid client in all three ways.
+    const stock = check(join(d, OSWORLD_HARNESS.agentRunner));
+    expect(stock.imports).toEqual(
+      expect.arrayContaining(["mm_agents.anthropic", "mm_agents.anthropic.utils"]),
+    );
+    expect(stock.calls).toEqual(
+      expect.arrayContaining(["AnthropicAgent", "validate_model_support"]),
+    );
+    expect(spawnSync("git", ["apply", PATCH], { cwd: d, encoding: "utf8" }).status).toBe(0);
+    const patched = check(join(d, OSWORLD_HARNESS.agentRunner));
+    expect(patched.imports.filter((m) => /^(anthropic|mm_agents)(\.|$)/.test(m))).toEqual([]);
+    expect(patched.names).not.toContain("AnthropicAgent");
+    expect(patched.names).not.toContain("validate_model_support");
+    expect(patched.imports).toEqual(
+      expect.arrayContaining(["myco_claude_code_agent", "myco_done_gate"]),
+    );
+    expect(patched.calls).toContain("MycoClaudeCodeAgent.from_route_file");
+    expect(patched.calls).toContain("myco_wrap_agent");
+  });
 });

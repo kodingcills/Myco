@@ -15,10 +15,39 @@ import ast
 import json
 import os
 import shutil
+import socket
+import stat
 import sys
 import tempfile
+import threading
+import types
 
 ADAPTER, HOOK, WORK = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+class PaidClientTrap:
+    """Lead ruling (a): the paid client cannot be reached. Installed BEFORE the route and the hook
+    are imported: any import of the Anthropic SDK or of OSWorld's stock agent package fails closed
+    and is recorded, for the whole run of every arm below."""
+
+    PAID = ("anthropic", "mm_agents")
+
+    def __init__(self):
+        self.attempts = []
+
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in self.PAID:
+            self.attempts.append(name)
+            raise ImportError("PAID_CLIENT_UNREACHABLE")
+        return None
+
+
+TRAP = PaidClientTrap()
+for _name in list(sys.modules):
+    if _name.split(".")[0] in PaidClientTrap.PAID:
+        del sys.modules[_name]
+sys.meta_path.insert(0, TRAP)
+
 sys.path.insert(0, ADAPTER)
 sys.path.insert(0, HOOK)
 import myco_claude_code_agent as route  # noqa: E402
@@ -32,8 +61,12 @@ INSTRUCTION = "Make the title of slide 1 bold and save the presentation."
 # never a real key) that must never reach the claude process.
 PARENT_ENV = {"HOME": WORK, "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8",
               "ANTHROPIC_API_KEY": "dummy-not-a-key", "CLAUDE_CODE_USE_BEDROCK": "1",
-              "ANTHROPIC_BASE_URL": "http://127.0.0.1:9", "MYCO_UNRELATED": "x"}
+              "ANTHROPIC_BASE_URL": "http://127.0.0.1:9", "CLAUDE_CODE_OAUTH_TOKEN": "dummy",
+              "ANTHROPIC_CUSTOM_HEADERS": "x-dummy: 1", "CLAUDE_CODE_USE_FOUNDRY": "1",
+              "AWS_SECRET_ACCESS_KEY": "dummy", "MYCO_UNRELATED": "x"}
 report = {}
+# Relay directories some other process left behind are not this run's (only new ones count).
+RELAY_DIRS_BEFORE = frozenset(os.listdir(tempfile.gettempdir()))
 
 CLICK = {"call": "computer", "input": {"action": "left_click", "coordinate": [100, 200]}}
 TYPE = {"call": "computer", "input": {"action": "type", "text": "Title"}}
@@ -45,18 +78,24 @@ TURNS = [[SHOT, CLICK, BAD, TYPE, SAVE, {"final": "I made the title bold and sav
 
 
 class FakeEnv:
-    """DesktopEnv.step's contract: DONE/FAIL end the episode, WAIT is a no-op."""
+    """DesktopEnv.step's contract: DONE/FAIL end the episode, WAIT is a no-op.
 
-    def __init__(self):
+    ``blank_from``: from that observation on, the observation has no screenshot (a broken
+    environment, the harness's fault)."""
+
+    def __init__(self, blank_from=None):
         self.received = []
         self.n = 0
         self.vm_ip = "127.0.0.1"
         self.evaluations = 0
+        self.blank_from = blank_from
 
     def reset(self, task_config=None):
         self.n = 0
 
     def obs(self):
+        if self.blank_from is not None and self.n >= self.blank_from:
+            return {"screenshot": None}
         return {"screenshot": ("screen-%d" % self.n).encode()}
 
     def step(self, action, pause=2):
@@ -94,12 +133,25 @@ def fresh_dir(name):
     return d
 
 
-def fake_claude(run_dir, turns, server_env=None):
+def claude_wrapper(folder, script):
+    """One executable file named ``claude`` that runs the fake with its script: the route runs
+    exactly one absolute path named claude, with no argument of its own."""
+    bin_dir = os.path.join(folder, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    path = os.path.join(bin_dir, "claude")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("#!%s -I\nimport runpy, sys\nsys.argv = [%r, %r] + sys.argv[1:]\n"
+                "runpy.run_path(%r, run_name='__main__')\n" % (sys.executable, FAKE, script, FAKE))
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+def fake_claude(run_dir, turns, server_env=None, **extra):
     script = os.path.join(run_dir, "fake-script.json")
     log = os.path.join(run_dir, "fake-report.jsonl")
     with open(script, "w", encoding="utf-8") as f:
-        json.dump({"report": log, "turns": turns, "serverEnv": server_env or {}}, f)
-    return [sys.executable, FAKE, script], log
+        json.dump(dict({"report": log, "turns": turns, "serverEnv": server_env or {}}, **extra), f)
+    return claude_wrapper(run_dir, script), log
 
 
 def read_jsonl(path):
@@ -141,18 +193,19 @@ def no_desktop(_vm_path):
 
 
 def run_arm(arm, turns=TURNS, replies=None, max_steps=15, turn_timeout_s=10, server_env=None,
-            name=None):
+            name=None, task_timeout_s=1800, init_grace_s=10, blank_from=None, **fake_extra):
     run_dir = fresh_dir("arm-" + (name or arm))
-    command, log = fake_claude(run_dir, turns, server_env)
+    command, log = fake_claude(run_dir, turns, server_env, **fake_extra)
     agent = route.ClaudeCodeAgent(run_dir, "claude-opus-5-5", 30, claude_command=command,
-                                  environ=PARENT_ENV, turn_timeout_s=turn_timeout_s)
+                                  environ=PARENT_ENV, turn_timeout_s=turn_timeout_s,
+                                  task_timeout_s=task_timeout_s, init_grace_s=init_grace_s)
     gate_argv, calls = (gate_server(run_dir, replies) if arm == "gate-before-done"
                         else (None, None))
     controller = hook.ControllerHandle(no_desktop, "fleet@sha256:" + "a" * 64)
     run_id = "plumb-" + arm
     wrapped = hook.wrap_agent(agent, arm, gate_argv, task_id="ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
                               run_id=run_id, controller=controller)
-    env = FakeEnv()
+    env = FakeEnv(blank_from)
     out = {"error": None}
     try:
         out["score"] = local_loop(wrapped, env, max_steps)
@@ -172,7 +225,9 @@ def run_arm(arm, turns=TURNS, replies=None, max_steps=15, turn_timeout_s=10, ser
     with open(os.path.join(run_dir, "claude-code", run_id, "mcp.json"), encoding="utf-8") as f:
         out["mcpJson"] = f.read()
     out["relayDirsLeft"] = sorted(d for d in os.listdir(tempfile.gettempdir())
-                                  if d.startswith(route.SOCKET_DIR_PREFIX))
+                                  if d.startswith(route.SOCKET_DIR_PREFIX)
+                                  and d not in RELAY_DIRS_BEFORE)
+    out["claude"] = command
     return out
 
 
@@ -196,10 +251,175 @@ report["faults"] = {
     "gateExited": run_arm("gate-before-done", turns=[[CLICK, {"exit": 3}]],
                           replies=[reply("verified", True, ["ORACLE_PASS"])]),
 }
-# A shim that reports another trial's run id: the adapter answers with a code and acts on
-# nothing for it.
-report["wrongRun"] = run_arm("no-gate", turns=[[CLICK, SHOT, {"final": "done"}]],
-                             server_env={shim.RUN_ENV: "another-trial"}, name="wrong-run")
+# B1 (#962 round 1): harness faults the round-1 route turned into graded agent outcomes. Each
+# must end the episode with no evaluation, no result and a recorded harness-fault event.
+report["harnessFaults"] = {
+    # A shim bound to another trial's run id (a misbound harness).
+    "wrongRun": run_arm("no-gate", turns=[[CLICK, SHOT, {"final": "done"}]],
+                        server_env={shim.RUN_ENV: "another-trial"}, name="wrong-run"),
+    # A relayed call that names a tool the shim does not serve (V1: the adapter's own check).
+    "wrongTool": run_arm("no-gate", turns=[[CLICK, {"relay": {
+        "runId": "plumb-no-gate", "tool": "bash", "input": {"command": "id"}}},
+        {"final": "done"}]], name="wrong-tool"),
+    # A relay request the adapter cannot read.
+    "badRequest": run_arm("no-gate", turns=[[CLICK, {"relay": "not json"}, {"final": "done"}]],
+                          name="bad-request"),
+    # A screenshot call on an observation with no screenshot.
+    "noScreenshot": run_arm("no-gate", turns=[[SHOT, {"final": "done"}]], blank_from=0,
+                            name="no-screenshot"),
+    # An action whose next observation has no screenshot.
+    "noScreenshotAfterAction": run_arm("no-gate", turns=[[CLICK, CLICK, {"final": "done"}]],
+                                       blank_from=1, name="no-screenshot-after"),
+    # A shim that cannot reach the relay (RELAY_UNAVAILABLE): seen in the session's tool results.
+    "relayDown": run_arm("no-gate", turns=[[SHOT, CLICK, {"final": "done"}]],
+                         relayPath=os.path.join(WORK, "no-such-relay.sock"), name="relay-down"),
+    # The same in the gate arm: no gate call, no decision.
+    "relayDownGate": run_arm("gate-before-done", turns=[[SHOT, {"final": "done"}]],
+                             replies=[reply("verified", True, ["ORACLE_PASS"])],
+                             relayPath=os.path.join(WORK, "no-such-relay.sock"),
+                             name="relay-down-gate"),
+}
+# N2: the session's init line must report the subscription login; anything else fails closed.
+report["keySource"] = {
+    "apiKey": run_arm("no-gate", turns=[[CLICK, {"final": "done"}]],
+                      apiKeySource="ANTHROPIC_API_KEY", name="key-api"),
+    "helper": run_arm("no-gate", turns=[[{"final": "done"}]], apiKeySource="apiKeyHelper",
+                      name="key-helper"),
+    "noInit": run_arm("no-gate", turns=[[{"final": "done"}]], noInit=True, name="no-init"),
+    "noInitCall": run_arm("no-gate", turns=[[CLICK, {"final": "done"}]], noInit=True,
+                          init_grace_s=2, name="no-init-call"),
+}
+# Ruling (b): the per-task wall clock. Running out is the agent's budget: no harness fault,
+# the episode ends and the end state is scored.
+report["timeUp"] = run_arm("no-gate", turns=[[CLICK, {"sleep": 30}]], task_timeout_s=3,
+                           turn_timeout_s=20, name="time-up")
+report["timeUpGate"] = run_arm("gate-before-done", turns=[[CLICK, {"sleep": 30}]],
+                               replies=[reply("verified", True, ["ORACLE_PASS"])],
+                               task_timeout_s=3, turn_timeout_s=20, name="time-up-gate")
+
+# Ruling (a): the stock agent never runs. wrap_agent refuses it in every arm before the episode
+# starts, even when it offers a trial binding and a recorder, so its predict (the paid API) never
+# runs. It lives in a module named like OSWorld's, built here because the trap refuses imports.
+stock_module = types.ModuleType("stock_agents_for_test")
+exec("class AnthropicAgent:\n"  # noqa: S102 - a fake stock agent, test only
+     "    calls = []\n"
+     "    def __init__(self):\n        self.messages = []\n"
+     "    def reset(self, *a, **k):\n        pass\n"
+     "    def predict(self, instruction, obs=None):\n"
+     "        AnthropicAgent.calls.append('PAID_API_CALL')\n"
+     "        return 'done', [{'action_type': 'DONE'}]\n"
+     "    def myco_bind_trial(self, task_id, run_id):\n        return lambda entry: None\n",
+     stock_module.__dict__)
+stock = {}
+for arm in hook.RUNNER_ARMS:
+    try:
+        hook.wrap_agent(stock_module.AnthropicAgent(), arm,
+                        ["true"] if arm == "gate-before-done" else None, task_id="t",
+                        run_id="r", controller=hook.ControllerHandle(no_desktop, "img"))
+        stock[arm] = "started"
+    except ValueError as exc:
+        stock[arm] = str(exc)
+
+
+class NamedRouteOnInstance(stock_module.AnthropicAgent):
+    """A stock agent with the route's name set on the instance, not its class: refused too."""
+
+
+_named = NamedRouteOnInstance()
+_named.myco_model_route = route.ROUTE
+try:
+    hook.wrap_agent(_named, "no-gate", None, task_id="t", run_id="r")
+    stock["instanceAttribute"] = "started"
+except ValueError as exc:
+    stock["instanceAttribute"] = str(exc)
+report["stockAgent"] = {"refusals": stock, "paidCalls": list(stock_module.AnthropicAgent.calls)}
+report["paidClient"] = {"attempts": list(TRAP.attempts),
+                        "loaded": sorted(m for m in sys.modules
+                                         if m.split(".")[0] in PaidClientTrap.PAID)}
+# Positive control: the trap does catch an import of the paid client.
+try:
+    __import__("anthropic")
+    report["paidClient"]["control"] = "imported"
+except ImportError as exc:
+    report["paidClient"]["control"] = str(exc)
+TRAP.attempts.clear()
+
+# B2: the claude command is exactly one absolute executable path named claude, nothing else.
+real_claude = report["arms"]["no-gate"]["claude"]
+cmd_dir = fresh_dir("commands")
+not_claude = os.path.join(cmd_dir, "claude-wrapper")
+shutil.copy(real_claude, not_claude)
+# An existing, executable file named claude whose path holds whitespace (an argument could hide).
+spaced_dir = os.path.join(cmd_dir, "with space")
+os.makedirs(spaced_dir)
+spaced_claude = os.path.join(spaced_dir, "claude")
+shutil.copy(real_claude, spaced_claude)
+commands = {
+    "envPrefix": ["/usr/bin/env", "ANTHROPIC_API_KEY=dummy", "ANTHROPIC_BASE_URL=http://x",
+                  "CLAUDE_CODE_USE_BEDROCK=1", real_claude],
+    "settings": [real_claude, "--settings", '{"env": {"ANTHROPIC_API_KEY": "dummy"}}'],
+    "oneElementList": [real_claude],
+    "bareName": "claude",
+    "relative": "bin/claude",
+    "envBinary": "/usr/bin/env",
+    "otherName": not_claude,
+    "dotDot": os.path.join(cmd_dir, "..", "commands", "bin", "claude"),
+    "missing": os.path.join(cmd_dir, "nowhere", "claude"),
+    "withSpaceArgs": real_claude + " --settings x",
+    "spacedDir": spaced_claude,
+    "empty": "",
+}
+command_refusals = {}
+for name, value in commands.items():
+    try:
+        route.ClaudeCodeAgent(cmd_dir, "m", 3, claude_command=value, environ=PARENT_ENV)
+        command_refusals[name] = "accepted"
+    except ValueError as exc:
+        command_refusals[name] = str(exc)
+command_refusals["absolute"] = route.ClaudeCodeAgent(
+    cmd_dir, "m", 3, claude_command=real_claude, environ=PARENT_ENV).claude == real_claude
+report["commandRefusals"] = command_refusals
+
+
+def route_file(**over):
+    path = os.path.join(cmd_dir, "route-%d.json" % len(os.listdir(cmd_dir)))
+    data = {"schema": route.ROUTE_SCHEMA, "route": route.ROUTE, "runDir": cmd_dir,
+            "modelId": "claude-opus-5-5", "stepBudget": 50, "claudeCommand": real_claude,
+            "turnTimeoutS": 900, "taskTimeoutS": 1800}
+    data.update(over)
+    for k in [k for k, v in data.items() if v is None]:
+        del data[k]
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    try:
+        a = route.ClaudeCodeAgent.from_route_file(path, environ=PARENT_ENV)
+        return {"stepBudget": a.step_budget, "taskTimeoutS": a.task_timeout_s,
+                "claude": a.claude == real_claude}
+    except (ValueError, KeyError) as exc:
+        return {"refused": str(exc)}
+
+
+report["routeFile"] = {
+    "ok": route_file(),
+    "envPrefix": route_file(claudeCommand=commands["envPrefix"]),
+    "settings": route_file(claudeCommand=commands["settings"]),
+    "list": route_file(claudeCommand=[real_claude]),
+    "overSteps": route_file(stepBudget=51),
+    "overClock": route_file(taskTimeoutS=1801),
+    "noClock": route_file(taskTimeoutS=None),
+    "extraKey": route_file(settings={"env": {"ANTHROPIC_API_KEY": "dummy"}}),
+}
+report["budgetRefusals"] = {}
+for name, kwargs in {"steps51": {"step_budget": 51}, "steps0": {"step_budget": 0},
+                     "clock1801": {"task_timeout_s": 1801}, "clock0": {"task_timeout_s": 0},
+                     "clockFloat": {"task_timeout_s": 60.5}}.items():
+    args = dict({"step_budget": 3}, **kwargs)
+    try:
+        route.ClaudeCodeAgent(cmd_dir, "m", args.pop("step_budget"), claude_command=real_claude,
+                              environ=PARENT_ENV, **args)
+        report["budgetRefusals"][name] = "accepted"
+    except ValueError as exc:
+        report["budgetRefusals"][name] = str(exc)
 
 # The shim's own step budget (each computer call is a step; screenshots are free).
 budget_dir = fresh_dir("budget")
@@ -301,6 +521,9 @@ report["shim"] = {
                                 {shim.RUN_ENV: "r", shim.STEP_BUDGET_ENV: "3"}),
         "noMcp": shim.binding(["shim.py", "/r.sock"],
                               {shim.RUN_ENV: "r", shim.STEP_BUDGET_ENV: "3"}),
+        # V9: three arguments, but the last one is not `mcp`.
+        "notMcp": shim.binding(["shim.py", "/r.sock", "stdio"],
+                               {shim.RUN_ENV: "r", shim.STEP_BUDGET_ENV: "3"}),
     },
     "first": s.call("computer", {"action": "left_click", "coordinate": [1, 1]}),
     "freeShot": s.call("computer", {"action": "screenshot"}),
@@ -323,6 +546,59 @@ report["shim"]["refusedNotCounted"] = [
     s2.call("computer", {"action": "left_click", "coordinate": [1, 1]})["isError"],
     s2.call("computer", {"action": "left_click", "coordinate": [1, 1]}),
 ]
+
+
+def bad_relay(answer):
+    """A relay socket that answers one request with ``answer`` bytes (a broken adapter)."""
+    folder = tempfile.mkdtemp(prefix="myco-bad-relay-")
+    path = os.path.join(folder, "relay.sock")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(1)
+
+    def serve():
+        conn, _ = srv.accept()
+        conn.recv(65536)
+        conn.sendall(answer)
+        conn.close()
+        srv.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    out = shim.relay(path, "run-1", "screenshot", {})
+    shutil.rmtree(folder, ignore_errors=True)
+    return out["content"][0]["text"]
+
+
+report["shim"]["relayFaults"] = {
+    "notJson": bad_relay(b"<html>"),
+    "notResult": bad_relay(b'{"content": "x", "isError": false}'),
+    "codes": list(shim.RELAY_FAULT_CODES),
+}
+# A relay fault latches: no later call is relayed, and each gets the same code.
+_latch_sent = []
+s3 = shim.Shim("/relay", "run-1", 5, send=lambda *a: _latch_sent.append(a) or (
+    shim.error_result("RELAY_UNAVAILABLE") if len(_latch_sent) == 1
+    else {"content": [], "isError": False}))
+report["shim"]["latched"] = {
+    "first": s3.call("screenshot", {}),
+    "next": s3.call("computer", {"action": "left_click", "coordinate": [1, 1]}),
+    "relayed": len(_latch_sent),
+    "steps": s3.steps,
+}
+# The adapter reads relay faults from the session's tool results only, never the model's text.
+report["relayFaultParse"] = {
+    "listContent": route.relay_fault({"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "content": [{"type": "text",
+                                             "text": "SHIM_ERROR RELAY_REPLY_MALFORMED"}]}]}}),
+    "stringContent": route.relay_fault({"type": "user", "message": {"content": [
+        {"type": "tool_result", "content": "Error: SHIM_ERROR RELAY_UNAVAILABLE"}]}}),
+    "agentCode": route.relay_fault({"type": "user", "message": {"content": [
+        {"type": "tool_result", "content": "SHIM_ERROR STEP_BUDGET_EXHAUSTED"}]}}),
+    "assistantText": route.relay_fault({"type": "assistant", "message": {"content": [
+        {"type": "text", "text": "SHIM_ERROR RELAY_UNAVAILABLE"}]}}),
+    "userText": route.relay_fault({"type": "user", "message": {"content": [
+        {"type": "text", "text": "SHIM_ERROR RELAY_UNAVAILABLE"}]}}),
+}
 
 # The recorder: one trial, in order, closed codes-only shapes, never over an old file.
 rec_dir = fresh_dir("recorder")
@@ -357,11 +633,27 @@ r(GOOD)
 r(dict(GOOD, seq=2, verdict="verified", accepted=True, reasonCodes=["ORACLE_PASS"]))
 again = rec.DecisionRecorder(rec_dir, "task-1", "run-1")
 refusals["existingFile"] = refusal(lambda: again(GOOD))
+# V16: a run directory that is a symlink. V12: a decisions directory that is a symlink.
+elsewhere = fresh_dir("recorder-elsewhere")
+link_run = os.path.join(WORK, "recorder-link")
+if os.path.lexists(link_run):
+    os.remove(link_run)
+os.symlink(elsewhere, link_run)
+refusals["runDirSymlink"] = refusal(lambda: rec.DecisionRecorder(link_run, "task-1", "run-1"))
+linked_dir = fresh_dir("recorder-linked-decisions")
+os.symlink(elsewhere, os.path.join(linked_dir, rec.DECISIONS_DIR))
+refusals["decisionsDirSymlink"] = refusal(
+    lambda: rec.DecisionRecorder(linked_dir, "task-1", "run-1")(GOOD))
+refusals["elsewhereWritten"] = sorted(os.listdir(elsewhere))
 report["recorder"] = {"refusals": refusals,
                       "lines": read_jsonl(rec.decisions_path(rec_dir, "run-1"))}
 
 
 class Agent:
+    """Names the route, as the adapter does; binds a trial but supplies no recorder."""
+
+    myco_model_route = route.ROUTE
+
     def __init__(self):
         self.messages = []
 
@@ -370,6 +662,9 @@ class Agent:
 
     def predict(self, instruction, obs=None):
         return "done", [{"action_type": "DONE", "raw_response": "done"}]
+
+    def myco_bind_trial(self, task_id, run_id):
+        return None
 
 
 class Gate:
@@ -398,16 +693,30 @@ try:
     report["notCallableRecorder"] = "started"
 except ValueError as exc:
     report["notCallableRecorder"] = str(exc)
+# N5: DoneGate built directly with no recorder refuses, in every arm, as wrap_agent does.
+report["doneGateWithoutRecorder"] = {}
+for arm in hook.RUNNER_ARMS:
+    kwargs = {"gate": Gate(), "task_id": "t", "run_id": "r"} if arm == "gate-before-done" else {}
+    if arm in hook.SELF_CHECK_ARMS:
+        kwargs["controller"] = hook.ControllerHandle(no_desktop, "img")
+    try:
+        hook.DoneGate(Agent(), arm, **kwargs)
+        report["doneGateWithoutRecorder"][arm] = "started"
+    except ValueError as exc:
+        report["doneGateWithoutRecorder"][arm] = str(exc)
 report["unboundPredict"] = None
 try:
-    route.ClaudeCodeAgent(WORK, "m", 3, environ=PARENT_ENV).predict("x", {})
+    route.ClaudeCodeAgent(WORK, "m", 3, claude_command=real_claude, environ=PARENT_ENV).predict(
+        "x", {})
 except route.HarnessFault as exc:
     report["unboundPredict"] = str(exc)
 
 # The exact launch the adapter records, for the TypeScript audit (src/integrity/osworld-shim.ts).
-la = route.ClaudeCodeAgent(fresh_dir("launch"), "claude-opus-5-5", 30, python="/usr/bin/python3")
+la = route.ClaudeCodeAgent(fresh_dir("launch"), "claude-opus-5-5", 30, python="/usr/bin/python3",
+                           claude_command=real_claude)
 la.myco_bind_trial("ef9d12bd-bcee-4ba0-a40e-918400f43ddf", "plumb-1")
 report["launchRecord"] = la.launch_record("/tmp/myco-shim-x/relay.sock")
+report["realClaude"] = real_claude
 report["launchMcpText"] = route.mcp_config_text({"mcpServers": report["launchRecord"]["mcpServers"]})
 report["shimFile"] = route.SHIM_FILE
 report["constants"] = {"server": shim.SERVER_NAME, "runEnv": shim.RUN_ENV,
@@ -416,7 +725,13 @@ report["constants"] = {"server": shim.SERVER_NAME, "runEnv": shim.RUN_ENV,
                        "routeSchema": route.ROUTE_SCHEMA, "systemPrompt": route.SYSTEM_PROMPT,
                        "gateCheckSchema": rec.GATE_CHECK_SCHEMA,
                        "selfCheckSchema": rec.SELF_CHECK_SCHEMA,
-                       "decisionsDir": rec.DECISIONS_DIR}
+                       "decisionsDir": rec.DECISIONS_DIR, "hookRoute": hook.MODEL_ROUTE,
+                       "maxSteps": route.R1_MAX_STEPS, "taskTimeoutS": route.R1_TASK_TIMEOUT_S,
+                       "keySource": route.SUBSCRIPTION_KEY_SOURCE,
+                       "executableName": route.CLAUDE_EXECUTABLE_NAME,
+                       "routeFileKeys": sorted(route.ROUTE_FILE_KEYS)}
+# The ruling (a) check ran over everything above: no paid client import was ever attempted.
+report["paidClient"]["attemptsAfterAll"] = list(TRAP.attempts)
 
 with open(os.path.join(WORK, "report.json"), "w", encoding="utf-8") as f:
     json.dump(report, f, indent=1, default=str)
