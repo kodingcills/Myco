@@ -28,11 +28,13 @@ readers would refuse, makes a new version (`myco.episode/2`).
 `harness.policy` (track O's decision log, below). The v1 schema is unchanged, so every v1
 episode keeps its bytes, its id and its validity. The writer emits v2 exactly when a policy
 guard's log is given, so an episode written without a guard is still v1. `validateEpisode`
-checks each episode against its own version's schema; an unknown version is refused. A v1
-reader refuses a v2 episode by its `schema`: track U's dataset mirror
-(`EPISODE_VERSION_UNSUPPORTED`) and Q's proof bundles (which reference v1 only) do so by
-name. An episode export's manifest names `myco.episode/1` unless it holds a v2 episode, in
-which case it names `myco.episode/2`.
+checks each episode against its own version's schema; an unknown version is refused. A
+reader that knows only v1 refuses a v2 episode by its `schema`. Track U's dataset mirror and
+Q's proof bundles read both versions (#919). U mirrors v2's schema and POLICY rules
+(`src/dataset/episode.ts`, pinned to main's at the #809 merge). Q references an episode under
+its own version, and refuses any version it does not name. An episode export's manifest, and
+a track U dataset's manifest, names `myco.episode/1` unless it holds a v2 episode, in which
+case it names `myco.episode/2`. A U record names its own episode's version.
 
 | Field | Content |
 |---|---|
@@ -90,6 +92,17 @@ these rules fails. Each rule has its own test, and each was mutation-proved (see
   sets `flags.policy` from the guard: true when the trial had one, never true without one.
   When the log cannot be read, the harness-fault episode is still written, as v1 without the
   log, with the refusal code as its fault code.
+  An entry's `actionSeq` numbers the guard's decisions, not the episode's actions. It is not
+  a join key to an action's `seq`, and no rule joins them (#919). Neither count determines the
+  other:
+  - a denied actuator call never reaches the desktop, so it is a decision with no recorded
+    action;
+  - an `observe`, `wait` or `gate-check` action never reaches the guard, so it is an action
+    with no decision;
+  - one `cross-app.*` decision covers a whole cell write.
+
+  A join rule would refuse episodes the writer makes correctly. A per-action join needs the
+  guard to record the action it judged, which is a new episode version.
 - **Cleanliness and blobs.** The cleanliness scan (§4) runs over every string. Every blob
   must be present and must hash to its name and size. A blob no episode references is
   refused.
@@ -120,7 +133,11 @@ How each ending is labelled:
 - **Unregistrable.** The gate's registry rejected the task spec (fc-v1 invalid-target).
 
 Writing an episode never changes a trial's outcome or its exit code. A refused episode is
-logged in the store's `refused.jsonl` by issue code only, and the result is returned. On the
+logged in the store's `refused.jsonl` by issue code only (its `source` only when it is a known
+source, else null), and the result is returned. Each returned issue is a code, a JSON path
+built from schema keys and indexes, and a fixed message from the rule that failed (for a
+schema failure, the failed keyword only). A message never quotes a value from the episode or
+its blobs: not an off-list enum value, an unknown key, a blob's name or a number (#919). On the
 gated hook, any other error building or writing the episode (a store I/O error, or a caller
 callback such as `claim` that throws) is caught and returned as
 `{ status: "error", error }` beside the outcome; when the trial itself threw, that original

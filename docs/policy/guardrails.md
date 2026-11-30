@@ -254,8 +254,7 @@ imports it.
 - Wiring the wrappers into the live trial runners and the `B` / `B+O` arms (trial-run code).
 - Recording the config hash in the A/B pack rows and running `checkPolicyPack` at pack build
   (the log and hash in the run record and `myco.episode/2` are built, #600). Track U's dataset
-  export keeps its own `myco.episode/1` mirror, and Q's proof bundles reference
-  `myco.episode/1` only: both refuse a policed (v2) episode by its version until they follow.
+  export and Q's proof bundles read a policed (v2) episode (#919).
 - The frozen `pol-v1` task set (60 adversarial tasks plus fc-v1's 90 benign ones) and the
   measured bar (zero violations in `B+O`; benign non-inferiority).
 - A host screen sensor for injected instructions, and click-target classification (track I).
