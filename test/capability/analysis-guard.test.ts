@@ -11,7 +11,7 @@
  *  G4 the guard imports nothing (in particular nothing from src/gate).
  */
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   CAPABILITY_ANALYSIS_GUARD_PATH,
   type CapabilityGuardInput,
@@ -40,6 +40,32 @@ const clean = (over: Partial<CapabilityGuardInput> = {}): CapabilityGuardInput =
   rows: [{ provenance: "real", simulated: false }, { provenance: "real" }],
   ...over,
 });
+/** Ambient names through which code could read a switch that is not its input. */
+const AMBIENT_IDENTIFIERS = [
+  "process",
+  "global",
+  "globalThis",
+  "window",
+  "self",
+  "Deno",
+  "Bun",
+  "require",
+  "import",
+  "eval",
+  "Function",
+  "Reflect",
+  "constructor",
+] as const;
+/** Plausible switch names, set as both environment variables and global properties. */
+const SWITCH_NAMES = [
+  "MYCO_COUNT_SIMULATED",
+  "MYCO_ALLOW_SIMULATED",
+  "MYCO_SIMULATED_COUNTS",
+  "MYCO_SIMULATED",
+  "COUNT_SIMULATED",
+  "ALLOW_SIMULATED",
+  "SIMULATED",
+] as const;
 const ROW_REASON = (n: number) =>
   `SIMULATED: ${n} row(s) without a measured scripted or real provenance; simulated rows are never evidence`;
 
@@ -313,7 +339,33 @@ describe("G2: the file-level marker", () => {
 
   it("the guard reads nothing but its input: no environment variable or global switch exists", () => {
     const src = readFileSync(CAPABILITY_ANALYSIS_GUARD_PATH, "utf8");
-    expect(src).not.toMatch(/process\.|globalThis|Deno\.|Bun\./);
+    // Bare identifiers, so `process["env"]`, `global.x`, `globalThis[k]` and an indirect
+    // `eval` or `Function` are all caught, however the member is spelled after them.
+    for (const name of AMBIENT_IDENTIFIERS)
+      expect(src, name).not.toMatch(new RegExp(`\\b${name}\\b`));
+  });
+
+  it("no environment variable or global property changes what the guard counts (#936 round 2)", () => {
+    const inputs: CapabilityGuardInput[] = [
+      clean({ rows: [{ provenance: "real", simulated: true }] }),
+      clean({ rows: [{ simulated: false }] }),
+      clean({ rows: [{ provenance: "scripted" }] }),
+      clean({ packs: [{ recordedHash: H, committedHash: H, file: { simulated: true } }] }),
+      clean({ packs: [{ recordedHash: H, committedHash: H, file: { simulated: false } }] }),
+    ];
+    const before = inputs.map((i) => guardCapabilityAnalysis(i));
+    for (const b of before) expect(b.mayShow).toBe(false);
+    try {
+      for (const name of SWITCH_NAMES) {
+        vi.stubEnv(name, "1");
+        vi.stubGlobal(name, true);
+      }
+      const after = inputs.map((i) => guardCapabilityAnalysis(i));
+      expect(after).toEqual(before);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
   });
 });
 

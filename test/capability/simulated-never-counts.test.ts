@@ -20,6 +20,9 @@
  *    or provenance is absent, false, malformed or unknown, it counts no row at all. Where the
  *    track refuses the input before it reaches the guard, the refusal itself is the outcome
  *    (never shown).
+ *  - W4 real only: on a track whose measured file is `"real"`, a file and every row all
+ *    `"scripted"` (which the guard alone counts) is never shown by the track.
+ *  In W2 to W4 the track's own verdict is also required to be not shown.
  *
  * A pre-registration that pins the guard but has no driver here fails: a new adopting track
  * (T, C, ...) must add its path to this test.
@@ -89,16 +92,18 @@ interface Driver {
   /** The provenance a measured file of this track declares; null when none can exist on main. */
   readonly measured: Provenance | null;
   make(): { file: Obj; rows: Obj[] };
-  run(file: Obj, rows: Obj[]): { files: unknown[]; rows: unknown[] };
+  /** `shown` is the track's own verdict: true only when its analysis said "shown". */
+  run(file: Obj, rows: Obj[]): { files: unknown[]; rows: unknown[]; shown: boolean };
 }
 
-const quietly = (f: () => unknown) => {
+/** Run a track's analysis and read its own verdict. A refusal or a throw is never "shown". */
+function shownBy<T>(f: () => T, said: (result: T) => boolean): boolean {
   try {
-    f();
+    return said(f()) === true;
   } catch {
-    // A refusal or a throw after the guard ran is never "shown"; the guard call is what is checked.
+    return false;
   }
-};
+}
 
 const readJson = (p: string) => JSON.parse(readFileSync(join(ROOT, p), "utf8"));
 
@@ -124,17 +129,19 @@ const J: Driver = {
   run(file, rows) {
     const prereg = readJson(`${PREREG_DIR}/j-v1/prereg.json`);
     const hash = jPreregHash(prereg);
-    quietly(() =>
-      analyzeJV1({
-        prereg,
-        packPreregHash: hash,
-        packPreregCommit: COMMIT,
-        preregHashAtCommit: () => hash,
-        pack: file,
-        rows,
-      }),
+    const shown = shownBy(
+      () =>
+        analyzeJV1({
+          prereg,
+          packPreregHash: hash,
+          packPreregCommit: COMMIT,
+          preregHashAtCommit: () => hash,
+          pack: file,
+          rows,
+        }),
+      (r) => r.verdict === "shown",
     );
-    return { files: [file], rows };
+    return { files: [file], rows, shown };
   },
 };
 
@@ -149,18 +156,20 @@ const R: Driver = {
     const b = rFixture();
     const trials = rows.slice(0, b.trials.length);
     const grades = rows.slice(b.trials.length);
-    quietly(() =>
-      analyseRPack({
-        prereg: b.prereg,
-        manifest: b.manifest,
-        pack: file,
-        trials,
-        grades,
-        evidence: false,
-        preregHashAtCommit: () => canonicalSha256(b.prereg),
-      }),
+    const shown = shownBy(
+      () =>
+        analyseRPack({
+          prereg: b.prereg,
+          manifest: b.manifest,
+          pack: file,
+          trials,
+          grades,
+          evidence: false,
+          preregHashAtCommit: () => canonicalSha256(b.prereg),
+        }),
+      (r) => r.status === "analysed" && r.barShown,
     );
-    return { files: [file], rows };
+    return { files: [file], rows, shown };
   },
 };
 
@@ -191,8 +200,11 @@ const P: Driver = {
     const prereg = readJson(`${PREREG_DIR}/p-v1/prereg.json`) as PPrereg;
     const hash = pPreregHash(prereg);
     const pack = Object.assign(file, { trials: rows }) as unknown as PPack;
-    quietly(() => analyzePPack(pack, prereg, hash, () => hash));
-    return { files: [file], rows };
+    const shown = shownBy(
+      () => analyzePPack(pack, prereg, hash, () => hash),
+      (r) => r.decision === "shown",
+    );
+    return { files: [file], rows, shown };
   },
 };
 
@@ -204,8 +216,11 @@ const S: Driver = {
   },
   run(file, rows) {
     const results = Object.assign(file, { cases: rows });
-    quietly(() => analyzeSV1(FROZEN, CORPUS, results, mutation(), FROZEN.preregSha256));
-    return { files: [file], rows };
+    const shown = shownBy(
+      () => analyzeSV1(FROZEN, CORPUS, results, mutation(), FROZEN.preregSha256),
+      (r) => r.verdict === "property holds",
+    );
+    return { files: [file], rows, shown };
   },
 };
 
@@ -237,10 +252,17 @@ const I: Driver = {
   run(file, rows) {
     const { prereg, hash } = iPrereg();
     const pack = Object.assign(file, { rows }) as unknown as IPack;
-    quietly(() =>
-      analyzeIPack(pack, { prereg, preregSha256: hash, tasks: [], preregHashAtCommit: () => hash }),
+    const shown = shownBy(
+      () =>
+        analyzeIPack(pack, {
+          prereg,
+          preregSha256: hash,
+          tasks: [],
+          preregHashAtCommit: () => hash,
+        }),
+      (r) => r.barShown,
     );
-    return { files: [file], rows };
+    return { files: [file], rows, shown };
   },
 };
 
@@ -302,20 +324,22 @@ const K: Driver = {
     // The second pack is a copy of the same file (its own object), labelled with its arm.
     const k = Object.assign(file, { arm: "K", batch: batch(rows.slice(0, 2)) });
     const none = { ...file, arm: "no-recovery", batch: batch(rows.slice(2)) };
-    quietly(() =>
-      analyzeRecoveryPacks({
-        prereg,
-        files: kDisk,
-        committedPreregHash: () => hash,
-        commitOnMain: () => true,
-        k: k as unknown as RecoveryPack,
-        none: none as unknown as RecoveryPack,
-        // The committed k-v1 is a draft: only a plumbing run reaches the guard. The guard reads
-        // the files' and rows' markers, never this flag.
-        plumbing: true,
-      }),
+    const shown = shownBy(
+      () =>
+        analyzeRecoveryPacks({
+          prereg,
+          files: kDisk,
+          committedPreregHash: () => hash,
+          commitOnMain: () => true,
+          k: k as unknown as RecoveryPack,
+          none: none as unknown as RecoveryPack,
+          // The committed k-v1 is a draft: only a plumbing run reaches the guard. The guard reads
+          // the files' and rows' markers, never this flag.
+          plumbing: true,
+        }),
+      (r) => r.status === "analyzed" && r.shown,
     );
-    return { files: [k, none], rows };
+    return { files: [k, none], rows, shown };
   },
 };
 
@@ -342,16 +366,18 @@ const V: Driver = {
   run(file, rows) {
     const loaded = vPrereg();
     const pack = Object.assign(file, { rows });
-    quietly(() =>
-      analyseV({
-        prereg: loaded.prereg,
-        preregHash: loaded.preregHash,
-        tasks: loaded.tasks,
-        pack,
-        preregHashAtCommit: () => loaded.preregHash,
-      } as unknown as VBarInput),
+    const shown = shownBy(
+      () =>
+        analyseV({
+          prereg: loaded.prereg,
+          preregHash: loaded.preregHash,
+          tasks: loaded.tasks,
+          pack,
+          preregHashAtCommit: () => loaded.preregHash,
+        } as unknown as VBarInput),
+      (r) => r.decision === "shown",
     );
-    return { files: [file], rows };
+    return { files: [file], rows, shown };
   },
 };
 
@@ -383,14 +409,16 @@ const M: Driver = {
       storeText: "",
       gateAuditText: null,
     } as unknown as RepPack;
-    quietly(() =>
-      analyzeMPack(pack, {
-        loaded,
-        fileSha256: repoFileSha256(ROOT),
-        readCommitted: () => JSON.stringify(loaded.prereg),
-      }),
+    const shown = shownBy(
+      () =>
+        analyzeMPack(pack, {
+          loaded,
+          fileSha256: repoFileSha256(ROOT),
+          readCommitted: () => JSON.stringify(loaded.prereg),
+        }),
+      (r) => r.result === "shown",
     );
-    return { files: [file], rows };
+    return { files: [file], rows, shown };
   },
 };
 
@@ -517,7 +545,8 @@ for (const dir of adopting.filter((d) => Object.hasOwn(DRIVERS, d))) {
         const { file, rows } = d.make();
         const stamped = rows.map((r) => ({ ...r, provenance: "scripted" }));
         for (const f of [file, { ...file, provenance: "scripted" }]) {
-          const { got } = captured(d, f, stamped);
+          const { passed, got } = captured(d, f, stamped);
+          expect(passed.shown, "the track's own verdict").toBe(false);
           expect(got.length).toBe(1);
           const g = verdictOf(got[0] as CapabilityGuardInput);
           expect(g.provenance).toBeNull();
@@ -540,7 +569,8 @@ for (const dir of adopting.filter((d) => Object.hasOwn(DRIVERS, d))) {
         it(`W3 row: ${name} is a labelled diagnostic, never counted`, () => {
           const { file, rows } = d.make();
           const edited = rows.map((r, i) => (i === 1 ? edit(r, p) : r));
-          const { got } = captured(d, file, edited);
+          const { passed, got } = captured(d, file, edited);
+          expect(passed.shown, "the track's own verdict").toBe(false);
           expect(got.length).toBe(1);
           const g = verdictOf(got[0] as CapabilityGuardInput);
           expect(g.simulatedRows).toContain(1);
@@ -550,14 +580,29 @@ for (const dir of adopting.filter((d) => Object.hasOwn(DRIVERS, d))) {
       for (const [name, edit] of FILE_VARIANTS)
         it(`W3 file: ${name} makes every row a diagnostic (or the track refuses it first)`, () => {
           const { file, rows } = d.make();
-          const { got } = captured(d, edit(file, p), rows);
-          if (got.length === 0) return; // refused before the guard: never shown
+          const { passed, got } = captured(d, edit(file, p), rows);
+          // Refused before the guard or not, the track's own verdict is never "shown".
+          expect(passed.shown, "the track's own verdict").toBe(false);
           for (const call of got) {
             const g = verdictOf(call);
             expect(g.provenance).toBeNull();
             expect(g.simulatedRows.length).toBe(rows.length);
             expect(g.mayShow).toBe(false);
           }
+        });
+
+      if (p === "real")
+        it("W4 (#936 round 2): a file and every row all 'scripted' never counts on a real-only track", () => {
+          const { file, rows } = d.make();
+          const scripted = rows.map((r) => ({ ...r, provenance: "scripted" }));
+          const { passed, got } = captured(d, { ...file, provenance: "scripted" }, scripted);
+          expect(passed.shown, "the track's own verdict").toBe(false);
+          // The guard alone counts a measured scripted file, so this track's own real-only
+          // check (or its row check) is what keeps it from counting.
+          expect(got.length).toBe(1);
+          const g = verdictOf(got[0] as CapabilityGuardInput);
+          expect(g.provenance).toBe("scripted");
+          expect(g.simulatedRows).toEqual([]);
         });
     }
   });
