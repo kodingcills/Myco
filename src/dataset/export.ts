@@ -78,6 +78,7 @@ import {
   EPISODE_REAL_PLANNERS,
   EPISODE_SCHEMA,
   EPISODE_SCHEMA_V2,
+  EPISODE_SCHEMAS,
   type Episode,
   type EpisodeSchemaId,
   episodeIdOf,
@@ -106,8 +107,9 @@ export const MANIFEST_FIXED: ManifestFixed = {
   values: new Map<string, ReadonlySet<string>>([
     ["$.schema", new Set([DATASET_MANIFEST_SCHEMA_ID])],
     ["$.exporter", new Set([EXPORTER_VERSION])],
-    ["$.episodeFormat.schema", new Set([EPISODE_SCHEMA])],
-    ["$.episodeFormat.mirrorPinnedAt", new Set([EPISODE_MIRROR_PINNED_AT])],
+    // Either version the exporter names, and that version's pin (#919).
+    ["$.episodeFormat.schema", new Set<string>(EPISODE_SCHEMAS)],
+    ["$.episodeFormat.mirrorPinnedAt", new Set(EPISODE_SCHEMAS.map(mirrorPinFor))],
     ["$.records[].label", new Set(["positive", "negative"])],
   ]),
 };

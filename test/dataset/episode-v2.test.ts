@@ -48,6 +48,7 @@ import {
   ExportRefused,
   episodeProblem,
   exportDataset,
+  MANIFEST_FIXED,
   validateContainer,
 } from "../../src/dataset/export.ts";
 import { validateEpisode } from "../../src/episode/validate.ts";
@@ -225,6 +226,15 @@ describe("the v2 mirror is pinned to main's own myco.episode/2", () => {
           c !== "POLICY_CONFIG_INVALID" &&
           !(main.EPISODE_POLICY_RULE_CODES as readonly string[]).includes(c),
       ).sort(),
+    );
+  });
+
+  it("the manifest's fixed vocabulary (#609 r2 N1) holds both versions and both pins, exactly", () => {
+    expect(MANIFEST_FIXED.values.get("$.episodeFormat.schema")).toEqual(
+      new Set(["myco.episode/1", "myco.episode/2"]),
+    );
+    expect(MANIFEST_FIXED.values.get("$.episodeFormat.mirrorPinnedAt")).toEqual(
+      new Set([EPISODE_MIRROR_PINNED_AT, EPISODE_V2_MIRROR_PINNED_AT]),
     );
   });
 
