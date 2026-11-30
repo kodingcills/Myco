@@ -40,10 +40,12 @@
  * name this trial's task and run, agree with the arm row's gate verdict, and any persisted-state
  * ref in it must be the arm row's `persistedSha256`; a `verified` must cite that document; an
  * oracle it names must be the bound `gate-tasks.json` entry's (family, version, spec digest). In a
- * run whose progress header carries `GATE_BINDING`, the header's `gateTasks` (written from the
+ * run whose progress header carries `GATE_BINDING`, the trial's task is the one its trial key
+ * names under the header's `trialKeyPrefix`, and the header's `gateTasks` (both written from the
  * plan before any trial) says per task which digest `gateTasksSha256` must be and whether the
- * trial must bind a gate decision; a row that disagrees was rewritten and is refused, whatever
- * its own `gate` says (`checkGateBinding`). The progress
+ * trial must bind a gate decision; a row that disagrees, or a start line that names another task,
+ * attempt or run id than its key, is refused, whatever its own `gate` says (`checkGateBinding`).
+ * The progress
  * ledger has no external anchor, so a consistent rewrite of it and the trial files together is
  * not detected (stated limit, docs/architecture/replayable-proof.md). The record cites the `gate-result` evidence
  * and, when its persisted-state ref is the captured document, `persisted-doc`. A row with no
@@ -67,7 +69,9 @@ import {
   GATE_TASKS_FILE,
   type GateResultRecord,
   headerGateTask,
+  headerTrialOf,
   parseGateResultRecord,
+  TRIAL_KEY_PREFIX,
 } from "../pilot/gate-result.ts";
 import {
   type AttemptRecord,
@@ -258,7 +262,7 @@ export function pilotProofInput(runDir: string, trialKey: string): PilotProofInp
   // The evidence files are read through these directories: neither may be a symlink.
   refuseSymlink(join(runDir, "trials"), "PROOF_PILOT_EVIDENCE", "the trials directory");
   refuseSymlink(trialDir, "PROOF_PILOT_EVIDENCE", "the trial directory");
-  checkGateBinding(state.header, record.start.taskId, end, row);
+  checkGateBinding(state.header, trialKey, record.start, end, row);
   const steps: ProofStep[] = [];
   const gateTasks = regularFile(join(trialDir, PILOT_GATE_TASKS_FILE), PILOT_GATE_TASKS_FILE);
   // #737 item 2: a row that binds the registry must find exactly those bytes on disk.
@@ -347,7 +351,13 @@ type PilotArmRow = NonNullable<PilotEnd["armRow"]>;
  * bind is read from the header's `gateTasks`, written by the runner from the plan before any
  * trial, never from the row being checked (its `gate` is as editable as its digests). Runs
  * written before #737 carry no marker and read as before; any other marker value, or a marked
- * header with no well-formed entry for the task, is refused (fail closed). Then:
+ * header with no well-formed entry for the task, is refused (fail closed).
+ *
+ * #1001 (round-3 D1): "the task" is the one the trial key names under the header's
+ * `trialKeyPrefix` (`headerTrialOf`), never the trial's own `start.taskId` or `armRow.taskId`,
+ * which a rewrite of the trial's lines can retarget onto a task the gate does not register. A
+ * marked header with no well-formed prefix, or a trial key that is not one the runner writes
+ * under it, is refused; so is a start line whose task, attempt or run id is not the key's. Then:
  *  - the row must be schema-valid (`benchmarkArmRowSchema`), so a malformed `gate` never reads
  *    as "not called";
  *  - its `gateTasksSha256` must be the header's digest for the task;
@@ -359,7 +369,8 @@ type PilotArmRow = NonNullable<PilotEnd["armRow"]>;
  */
 function checkGateBinding(
   header: LedgerState["header"],
-  taskId: string,
+  trialKey: string,
+  start: AttemptRecord["start"],
   end: PilotEnd,
   row: PilotArmRow,
 ): void {
@@ -367,8 +378,16 @@ function checkGateBinding(
   if (binding === undefined) return;
   if (binding !== GATE_BINDING)
     fail("PROOF_PILOT_PROGRESS", "the progress header names an unknown gate binding");
+  const prefix = (header as { trialKeyPrefix?: unknown }).trialKeyPrefix;
+  if (typeof prefix !== "string" || !TRIAL_KEY_PREFIX.test(prefix))
+    fail("PROOF_PILOT_PROGRESS", "the progress header binds no trial-key prefix");
+  const trial =
+    headerTrialOf(header, trialKey) ??
+    fail("PROOF_PILOT_MISMATCH", "the trial key is not one the runner writes under the header");
+  if (start.taskId !== trial.taskId || start.attempt !== trial.attempt || start.runId !== trialKey)
+    fail("PROOF_PILOT_MISMATCH", "the trial's task, attempt or run id is not its trial key's");
   const bound =
-    headerGateTask(header, taskId) ??
+    headerGateTask(header, trial.taskId) ??
     fail("PROOF_PILOT_PROGRESS", "the progress header binds no gate registry for the task");
   if (validateSchema(row, benchmarkArmRowSchema).length > 0)
     fail("PROOF_PILOT_EVIDENCE", "the arm row is not schema-valid");

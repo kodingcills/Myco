@@ -172,13 +172,19 @@ record cites `gate-result` and, when the gate's persisted-state ref is the captu
 before #737) carries no verdict record (`verdictCarried: false`). A `gate-result.json` that the
 row does not bind is refused.
 
-**Runs written after #737 are marked, and the header says what each row must bind.** The
-runner's progress header carries `gateBinding: "myco.pilot.gate-binding/1"` and `gateTasks`: per
-task of the plan, the digest of its `gate-tasks.json` and whether the gate registry accepts it.
-The runner writes both once, before the first trial, from the plan alone. What a row must bind is
-read from the header, never from the row being checked, because the row's own `gate` is as easy
-to rewrite as its digests. In a marked run:
+**Runs written after #737 are marked, and the header says what each trial key must bind.** The
+runner's progress header carries `gateBinding: "myco.pilot.gate-binding/1"`, `gateTasks` (per
+task of the plan, the digest of its `gate-tasks.json` and whether the gate registry accepts it)
+and `trialKeyPrefix` (#1001). The runner writes all three once, before the first trial, from the
+plan alone, and names every trial `<trialKeyPrefix>-<taskId>-a<attempt>` (its gate run id too).
+What a trial must bind is read from the trial key being exported and the header, never from the
+trial's own lines: the row's `gate` is as easy to rewrite as its digests, and its start line's
+and arm row's task id are as easy to retarget onto a task the gate does not register. In a marked
+run:
 
+- the trial key must be `<trialKeyPrefix>-<taskId>-a<attempt>` for the header's prefix, and the
+  trial's start line must name that task, that attempt, and the trial key as its run id. "The
+  task" below is always the one the trial key names;
 - the arm row must be schema-valid (`benchmarkArmRowSchema`), so a malformed `gate` is refused
   and never read as "not called";
 - its `gateTasksSha256` must be present and equal the header's digest for the task;
@@ -188,15 +194,22 @@ to rewrite as its digests. In a marked run:
 - for a task the gate does not register, the gate must not have been called, no result is bound,
   and a decided row says `unregistrable`.
 
-Any other value of the marker, or a marked header with no well-formed entry for the task, is
-refused. Runs written before #737 have no marker, and their rows are read as above.
+Any other value of the marker, or a marked header with no well-formed entry for the task or no
+well-formed `trialKeyPrefix`, is refused. A resume of a marked run under another prefix is
+refused by the runner. Runs written before #737 have no marker, and their rows are read as above.
 
 **Limit (stated).** These digests live in `pilot-progress.jsonl`, and the R1 pilot alone writes
 no #518 ledger, so that file has no external anchor (the same limit already applies to `doc.csv`
-and `persistedSha256`). A consistent rewrite of the progress ledger together with the trial's
-files (header, arm row and files changed in step) is not detected by `export-pilot`. The checks
-above refuse a change to the files alone, a row or end line edited with or without its files
-while the header is kept, and any result the gate could not have written. They do not make an
+and `persistedSha256`). What holds while the header line is kept: an edit of a trial's start
+line, end line or arm row, with or without its files, that keeps its trial key is refused unless
+it still binds what the header requires for the task that key names, so a trial key whose task
+the gate registers never exports without a bound gate decision. That covers retargeting the
+trial's task id (#1001). What does not hold: a trial's lines and directory can be moved under
+another trial key, for example the key of an unregistrable task of the same plan, and what then
+sits under that key is not detected by `export-pilot`. Its original key then has no trial, or
+holds lines that must themselves bind its task's gate decision. A consistent rewrite of the
+header together with the rows and files is not detected either. The checks also refuse a change
+to the files alone and any result the gate could not have written. They do not make an
 unanchored ledger tamper-evident.
 
 **`gate-tasks.json` is bound by the arm row (#737 item 2).** The runner writes and digests the
@@ -210,9 +223,9 @@ those, the `gate-tasks` evidence still attests whatever bytes are on disk at exp
 |---|---|
 | `PROOF_PILOT_TRIAL` | the trial key is not a closed id (it names a directory, so no separator and no `..` is ever joined), or it is not in the progress ledger exactly once |
 | `PROOF_PILOT_OUT` | `--out` is inside `RUN_DIR` or inside its external anchor directory, is a symlink, has a `..` after a symlinked or missing directory, or cannot be resolved (checked before anything is read) |
-| `PROOF_PILOT_PROGRESS` | no progress ledger, one that is a symlink, one that does not load, one with no header (an empty file), or a header whose `gateBinding` is not the #737 marker, or a marked header with no well-formed `gateTasks` entry for the trial's task |
+| `PROOF_PILOT_PROGRESS` | no progress ledger, one that is a symlink, one that does not load, one with no header (an empty file), or a header whose `gateBinding` is not the #737 marker, or a marked header with no well-formed `trialKeyPrefix` or no well-formed `gateTasks` entry for the task the trial key names |
 | `PROOF_PILOT_OPEN` | the trial has no end, or its end has no arm row (a crash closure) |
-| `PROOF_PILOT_MISMATCH` | the arm row names another trial or task |
+| `PROOF_PILOT_MISMATCH` | the arm row names another trial or task; in a run whose header carries the #737 marker: the trial key is not `<trialKeyPrefix>-<taskId>-a<attempt>` under the header's prefix, or the trial's start line names another task, attempt or run id than its key |
 | `PROOF_PILOT_PLUMBING` | the run is a Windows-path plumbing check (#756): its header or arm row carries `plumbing`; a plumbing check is never evidence, so it never becomes a bundle |
 | `PROOF_PILOT_EVIDENCE` | `doc.csv` differs from the arm row's digest, is missing when recorded, or is present when none was recorded; `gate-tasks.json` or `gate-result.json` differs from the digest the arm row bound or is missing when bound; a `gate-result.json` the arm row does not bind; in a run whose header carries the #737 marker: an arm row that is not schema-valid, a row without `gateTasksSha256` or with one that is not the header's for the task, a trial of a task the header registers that is not a decided, gate-called row binding `gateResultSha256` (a harness-faulted trial included), or a trial of a task the header does not register whose gate was called, that binds a result, or that is decided without `unregistrable`; an evidence file is not a regular file (a symlink, even a dangling one); `trials/` or `trials/KEY/` is a symlink; no evidence at all |
 | `PROOF_PILOT_VERDICT` | the bound `gate-result.json` is not the closed codes-only shape (a `verified` with any codes but `ORACLE_PASS` and `CLAIM_RECORDED`, or with no oracle, is not), names another task or run, disagrees with the arm row's gate verdict (or the row says the gate was not called), its persisted-state ref is not the arm row's `persistedSha256`, it is `verified` and cites no captured document, or its oracle is not the bound `gate-tasks.json` entry's (family, version, spec digest) |

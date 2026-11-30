@@ -76,6 +76,8 @@ import {
   gateTasksBinding,
   gateTasksBytes,
   sha256Hex,
+  TRIAL_KEY_PREFIX,
+  trialKeyFor,
 } from "./gate-result.ts";
 import { type ActuatorState, gateArmLoopEnd, type TranscriptToolCall } from "./hcu-actuator.ts";
 import { trialLaunchPlan } from "./launch.ts";
@@ -424,7 +426,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
     return t;
   });
   const prefix = opts.trialKeyPrefix ?? "r1p";
-  if (!/^[a-z0-9-]{1,32}$/.test(prefix)) throw new Error(`bad trial-key prefix ${prefix}`);
+  if (!TRIAL_KEY_PREFIX.test(prefix)) throw new Error(`bad trial-key prefix ${prefix}`);
   const plumbing = opts.plumbing;
   if (
     plumbing !== undefined &&
@@ -501,6 +503,12 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         throw new Error(
           `${ledgerPath}: a plumbing-check directory and a measured run never share a directory (or the plumbing plan or trial base changed)`,
         );
+      // #1001: a marked run keeps the trial-key prefix its header binds, so every trial key of
+      // the run names its task under that prefix.
+      if (state.header.gateBinding !== undefined && state.header.trialKeyPrefix !== prefix)
+        throw new Error(
+          `${ledgerPath} binds trial-key prefix ${JSON.stringify(state.header.trialKeyPrefix ?? null)}, not ${prefix}: a resume keeps the run's prefix`,
+        );
       // #770: every recorded row must have run on the plan's snapshot. A row on another base
       // (or one with none) is never resumed under this plan.
       const off = trialSnapshotMismatches(state.ends, config.trialSnapshot);
@@ -522,6 +530,9 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         gateBinding: GATE_BINDING,
         // Every task of the plan, before any trial: the reader checks each row against these.
         gateTasks: gateTasksBinding(tasks),
+        // #1001: every trial key is `trialKeyFor(prefix, …)`, so the reader takes a trial's task
+        // from its key and this header, never from the trial's own lines.
+        trialKeyPrefix: prefix,
         ...(plumbing === undefined
           ? {}
           : { plumbing: { planSha256: sha, trialBase: plumbing.trialBase } }),
@@ -617,7 +628,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
     ): Promise<"decided" | "faulted" | "exhausted"> => {
       const st = taskStatus(attempts.get(task.taskId), config.pacing.maxAttemptsPerTrial);
       if (st.kind !== "open") return "exhausted";
-      const trialKey = `${prefix}-${task.taskId}-a${st.nextAttempt}`;
+      const trialKey = trialKeyFor(prefix, task.taskId, st.nextAttempt);
       const runId = trialKey;
       const trialDir = join(outDir, "trials", trialKey);
       mkdirSync(trialDir, { recursive: true });

@@ -12,6 +12,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -23,7 +24,11 @@ import { registerTask } from "../../src/benchmark/gated-rows.ts";
 import { anchorPathFor } from "../../src/m2/attempt-ledger.ts";
 import { R1AttemptSink } from "../../src/pilot/ab.ts";
 import { fakeDriver, PILOT_DRY_RUN_PLANNER, virtualClock } from "../../src/pilot/dry-run.ts";
-import { GATE_BINDING, parseGateResultRecord } from "../../src/pilot/gate-result.ts";
+import {
+  GATE_BINDING,
+  gateTasksBytes,
+  parseGateResultRecord,
+} from "../../src/pilot/gate-result.ts";
 import { loadLedger, PROGRESS_FILE } from "../../src/pilot/ledger.ts";
 import { HarnessFault, runPilot, SIMULATED_FILE } from "../../src/pilot/runner.ts";
 import {
@@ -52,6 +57,8 @@ async function simulatedRun(opts: {
   sink: boolean;
   faultAt?: number;
   pick?: (taskId: string) => boolean;
+  /** Run only these tasks of the plan (a chunk): the header still binds every plan task. */
+  only?: string[];
 }) {
   const parent = tmp("myco-proof-pilot-");
   const dir = join(parent, "run");
@@ -76,6 +83,7 @@ async function simulatedRun(opts: {
     now: clock.now,
     log: () => {},
     ...(opts.sink ? { attemptSink: new R1AttemptSink(dir) } : {}),
+    ...(opts.only === undefined ? {} : { only: opts.only }),
   });
   return { dir, result };
 }
@@ -169,6 +177,17 @@ function editEnd(dir: string, key: string, edit: (end: Row) => Row): void {
   writeFileSync(path, `${edited.join("\n")}\n`);
 }
 
+/** Rewrite the start line of `key`. */
+function editStart(dir: string, key: string, edit: (start: Row) => Row): void {
+  const path = join(dir, PROGRESS_FILE);
+  const lines = readFileSync(path, "utf8").trim().split("\n");
+  const edited = lines.map((l) => {
+    const v = JSON.parse(l) as Row;
+    return v.event === "start" && v.trialKey === key ? JSON.stringify(edit(v)) : l;
+  });
+  writeFileSync(path, `${edited.join("\n")}\n`);
+}
+
 const isUnregistrable = (taskId: string): boolean => {
   const task = PUBLISHED.find((p) => p.taskId === taskId);
   return task !== undefined && !registerTask(task).ok;
@@ -184,6 +203,10 @@ let plain: { dir: string; keys: string[] };
 let withLedger: { dir: string; keys: string[] };
 let faulted: { dir: string; faultedKey: string; ledgerDir: string };
 let unreg: { dir: string; key: string };
+/** #1001: one run of a registrable and an unregistrable task, both run. */
+let mixed: { dir: string; regTask: string; unregTask: string; regKey: string; unregKey: string };
+/** #1001: the same plan stopped after its registrable trial (the header binds both tasks). */
+let stopped: { dir: string; regKey: string };
 
 beforeAll(async () => {
   const a = await simulatedRun({ n: 3, sink: false });
@@ -203,6 +226,24 @@ beforeAll(async () => {
   const e = await simulatedRun({ n: 1, sink: false, pick: isUnregistrable });
   expect(e.result).toMatchObject({ status: "complete", ran: 1 });
   unreg = { dir: e.dir, key: attemptsOf(e.dir)[0]?.start.trialKey as string };
+
+  const regTask = config().trials.find((id) => !isUnregistrable(id)) as string;
+  const unregTask = config().trials.find(isUnregistrable) as string;
+  const pick = (id: string) => id === regTask || id === unregTask;
+  const f = await simulatedRun({ n: 2, sink: false, pick });
+  expect(f.result).toMatchObject({ status: "complete", ran: 2 });
+  const keyOf = (dir: string, task: string) =>
+    attemptsOf(dir).find((r) => r.start.taskId === task)?.start.trialKey as string;
+  mixed = {
+    dir: f.dir,
+    regTask,
+    unregTask,
+    regKey: keyOf(f.dir, regTask),
+    unregKey: keyOf(f.dir, unregTask),
+  };
+  const g = await simulatedRun({ n: 2, sink: false, pick, only: [regTask] });
+  expect(g.result).toMatchObject({ ran: 1 });
+  stopped = { dir: g.dir, regKey: keyOf(g.dir, regTask) };
 }, 120_000);
 
 describe("a bundle from an R1 pilot run directory (SIMULATED dry run)", () => {
@@ -948,6 +989,211 @@ describe("what a row must bind comes from the header, never from the row (round-
     expect(messageOf(() => pilotProofInput(dir, unreg.key))).toBe(
       "PROOF_PILOT_EVIDENCE: the header has the task unregistrable but the row disagrees",
     );
+  });
+});
+
+describe("the trial's task comes from its trial key and the header, never from its lines (#1001)", () => {
+  /** The refusal of a trial whose start line names another task, attempt or run id than its key. */
+  const RETARGETED =
+    "PROOF_PILOT_MISMATCH: the trial's task, attempt or run id is not its trial key's";
+  const NOT_RUNNER_KEY =
+    "PROOF_PILOT_MISMATCH: the trial key is not one the runner writes under the header";
+  const NOT_THIS_TRIAL = "PROOF_PILOT_MISMATCH: the arm row is not this trial's";
+
+  const headerTasks = (dir: string) =>
+    loadLedger(join(dir, PROGRESS_FILE)).header?.gateTasks as Record<string, { sha256: string }>;
+
+  /** Set `key`'s task id on its start line and arm row (each optional), nothing else. */
+  const setTask = (dir: string, key: string, to: string, where: "start" | "row" | "both") => {
+    if (where !== "row") editStart(dir, key, (s) => ({ ...s, taskId: to }));
+    if (where !== "start") editArmRow(dir, key, (row) => ({ ...row, taskId: to }));
+  };
+
+  /**
+   * The round-3 verifier's V3 edit of one trial, header untouched: its start line and arm row
+   * moved onto task `to`, its gate rewritten as unregistrable, its registry rebound to `to`'s
+   * (the bytes and the header's digest), its gate result unbound and deleted.
+   */
+  const retarget = (dir: string, key: string, to: string, digestOf: string = to) => {
+    const digest = headerTasks(dir)[digestOf]?.sha256;
+    setTask(dir, key, to, "both");
+    editArmRow(dir, key, ({ gateResultSha256: _r, ...row }) => ({
+      ...row,
+      gate: { called: false, verdict: null, unregistrable: true },
+      gateTasksSha256: digest,
+    }));
+    const task = PUBLISHED.find((t) => t.taskId === digestOf) as (typeof PUBLISHED)[number];
+    writeFileSync(join(dir, "trials", key, PILOT_GATE_TASKS_FILE), gateTasksBytes(task));
+    rmSync(join(dir, "trials", key, PILOT_GATE_RESULT_FILE), { force: true });
+  };
+
+  /** Move trial `from` to key `to`: its start, end and arm row keys, its run id, its directory. */
+  const renameTrial = (dir: string, from: string, to: string) => {
+    editStart(dir, from, (s) => ({ ...s, trialKey: to, runId: to }));
+    editEnd(dir, from, (e) => ({
+      ...e,
+      trialKey: to,
+      armRow: { ...(e.armRow as Row), trialKey: to },
+    }));
+    renameSync(join(dir, "trials", from), join(dir, "trials", to));
+  };
+
+  it("before any edit: the registrable trial carries its verdict, the unregistrable one none", () => {
+    expect(isUnregistrable(mixed.regTask)).toBe(false);
+    expect(isUnregistrable(mixed.unregTask)).toBe(true);
+    expect(pilotProofInput(mixed.dir, mixed.regKey).verdictCarried).toBe(true);
+    expect(pilotProofInput(mixed.dir, mixed.unregKey).verdictCarried).toBe(false);
+    expect(pilotProofInput(stopped.dir, stopped.regKey).verdictCarried).toBe(true);
+    expect(attemptsOf(stopped.dir)).toHaveLength(1);
+    expect(Object.keys(headerTasks(stopped.dir)).sort()).toEqual(
+      [mixed.regTask, mixed.unregTask].sort(),
+    );
+  });
+
+  it("V3: a complete run, the decided trial retargeted onto an unregistrable task and the other swapped back", () => {
+    const dir = copyRun(mixed.dir);
+    retarget(dir, mixed.regKey, mixed.unregTask);
+    setTask(dir, mixed.unregKey, mixed.regTask, "both");
+    // The loader still accepts the run: the attack is the reader's to refuse.
+    expect(attemptsOf(dir)).toHaveLength(2);
+    expect(messageOf(() => pilotProofInput(dir, mixed.regKey))).toBe(RETARGETED);
+    expect(messageOf(() => pilotProofInput(dir, mixed.unregKey))).toBe(RETARGETED);
+  });
+
+  it("V3b: a stopped run, only the decided trial's own start and end lines and files edited", () => {
+    const dir = copyRun(stopped.dir);
+    retarget(dir, stopped.regKey, mixed.unregTask);
+    expect(attemptsOf(dir)).toHaveLength(1);
+    expect(messageOf(() => pilotProofInput(dir, stopped.regKey))).toBe(RETARGETED);
+  });
+
+  it("every same-row variant of the retarget is refused", () => {
+    // On the stopped run, so the loader's per-task attempt numbering holds after each edit.
+    const key = stopped.regKey;
+    for (const [name, edit, expected] of [
+      [
+        "start task id alone",
+        (d: string) => setTask(d, key, mixed.unregTask, "start"),
+        NOT_THIS_TRIAL,
+      ],
+      [
+        "arm row task id alone",
+        (d: string) => setTask(d, key, mixed.unregTask, "row"),
+        NOT_THIS_TRIAL,
+      ],
+      [
+        "both task ids, the gate decision kept",
+        (d: string) => setTask(d, key, mixed.unregTask, "both"),
+        RETARGETED,
+      ],
+      [
+        "both task ids, downgraded, the registry digest kept as the key's task's",
+        (d: string) => retarget(d, key, mixed.unregTask, mixed.regTask),
+        RETARGETED,
+      ],
+      [
+        "the downgrade with the start's task id kept (row alone retargeted)",
+        (d: string) => {
+          retarget(d, key, mixed.unregTask);
+          setTask(d, key, mixed.regTask, "start");
+        },
+        NOT_THIS_TRIAL,
+      ],
+      [
+        "the start's run id alone, set to the other task's key",
+        (d: string) => editStart(d, key, (s) => ({ ...s, runId: mixed.unregKey })),
+        RETARGETED,
+      ],
+    ] as const) {
+      const dir = copyRun(stopped.dir);
+      edit(dir);
+      expect(attemptsOf(dir), name).toHaveLength(1);
+      expect(
+        messageOf(() => pilotProofInput(dir, key)),
+        name,
+      ).toBe(expected);
+    }
+    // The other direction: an unregistrable trial moved onto a task the gate registers.
+    const dir = copyRun(unreg.dir);
+    setTask(dir, unreg.key, mixed.regTask, "both");
+    expect(messageOf(() => pilotProofInput(dir, unreg.key))).toBe(RETARGETED);
+  });
+
+  it("a trial key the runner does not write under the header's prefix is refused", () => {
+    // Renamed to attempt 2 while its start line says attempt 1 (run id renamed too).
+    const a2 = mixed.regKey.replace(/-a1$/, "-a2");
+    const dir = copyRun(mixed.dir);
+    renameTrial(dir, mixed.regKey, a2);
+    expect(
+      messageOf(() => pilotProofInput(dir, a2)),
+      "attempt",
+    ).toBe(RETARGETED);
+    // Renamed under another prefix.
+    const other = `zz-${mixed.regTask}-a1`;
+    const dir2 = copyRun(mixed.dir);
+    renameTrial(dir2, mixed.regKey, other);
+    expect(
+      messageOf(() => pilotProofInput(dir2, other)),
+      "prefix",
+    ).toBe(NOT_RUNNER_KEY);
+  });
+
+  it("a marked header with no well-formed trial-key prefix, or another prefix, is refused", () => {
+    for (const [name, prefix] of [
+      ["no prefix", undefined],
+      ["not a string", 1],
+      ["one the runner never accepts", "R1P"],
+      ["empty", ""],
+    ] as const) {
+      const dir = copyRun(mixed.dir);
+      editHeader(dir, ({ trialKeyPrefix: _p, ...h }) =>
+        prefix === undefined ? h : { ...h, trialKeyPrefix: prefix },
+      );
+      expect(
+        messageOf(() => pilotProofInput(dir, mixed.regKey)),
+        name,
+      ).toBe("PROOF_PILOT_PROGRESS: the progress header binds no trial-key prefix");
+    }
+    const dir = copyRun(mixed.dir);
+    editHeader(dir, (h) => ({ ...h, trialKeyPrefix: "r2p" }));
+    expect(messageOf(() => pilotProofInput(dir, mixed.regKey))).toBe(NOT_RUNNER_KEY);
+  });
+
+  it("a key that keeps its trial names the same task: swapping whole trials leaves it needing its decision", () => {
+    // V3 with the keys and directories swapped too: the decided trial's key now holds the
+    // unregistrable trial's lines and files, and the header still registers the key's task.
+    const dir = copyRun(mixed.dir);
+    retarget(dir, mixed.regKey, mixed.unregTask);
+    setTask(dir, mixed.unregKey, mixed.regTask, "both");
+    renameTrial(dir, mixed.regKey, "tmp-swap-a1");
+    renameTrial(dir, mixed.unregKey, mixed.regKey);
+    renameTrial(dir, "tmp-swap-a1", mixed.unregKey);
+    expect(
+      messageOf(() => pilotProofInput(dir, mixed.regKey)),
+      "registry",
+    ).toBe("PROOF_PILOT_EVIDENCE: the arm row's gate registry is not the one the header bound");
+    // Its registry rebound to the key's task too (bytes and the header's digest).
+    const regDigest = headerTasks(dir)[mixed.regTask]?.sha256;
+    editArmRow(dir, mixed.regKey, (row) => ({ ...row, gateTasksSha256: regDigest }));
+    const task = PUBLISHED.find((t) => t.taskId === mixed.regTask) as (typeof PUBLISHED)[number];
+    writeFileSync(join(dir, "trials", mixed.regKey, PILOT_GATE_TASKS_FILE), gateTasksBytes(task));
+    expect(
+      messageOf(() => pilotProofInput(dir, mixed.regKey)),
+      "decision",
+    ).toBe(NO_DECISION);
+  });
+
+  it("stated limit: a trial moved under another key (its lines and directory renamed) no longer has its own", () => {
+    // V3b moved under the unregistrable task's key: the decided trial's key is gone from the
+    // ledger, so it never exports without its decision. What now sits under the other key is a
+    // consistent rewrite of the progress ledger and the trial files, which this reader does not
+    // detect (docs/architecture/replayable-proof.md, "Limit (stated)").
+    const unregKey = mixed.unregKey;
+    const dir = copyRun(stopped.dir);
+    retarget(dir, stopped.regKey, mixed.unregTask);
+    renameTrial(dir, stopped.regKey, unregKey);
+    expect(codeOf(() => pilotProofInput(dir, stopped.regKey))).toBe("PROOF_PILOT_TRIAL");
+    expect(pilotProofInput(dir, unregKey).verdictCarried).toBe(false);
   });
 });
 

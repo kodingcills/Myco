@@ -5,6 +5,7 @@
  * no model, no VM): plumbing only, never evidence.
  */
 import {
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -28,8 +29,10 @@ import {
   gateResultRecord,
   gateTasksBinding,
   gateTasksBytes,
+  headerTrialOf,
   parseGateResultRecord,
   sha256Hex,
+  trialKeyFor,
 } from "../../src/pilot/gate-result.ts";
 import { type AttemptRecord, loadLedger, PROGRESS_FILE } from "../../src/pilot/ledger.ts";
 import { HarnessFault, runPilot } from "../../src/pilot/runner.ts";
@@ -278,6 +281,89 @@ describe("the runner marks its progress header as binding the gate files (round-
       [unreg.taskId]: { sha256: sha256Hex(gateTasksBytes(unreg)), registrable: false },
       [reg.taskId]: { sha256: sha256Hex(gateTasksBytes(reg)), registrable: true },
     });
+  });
+});
+
+describe("the header binds the trial-key prefix, so a trial key names its task (#1001)", () => {
+  const headerOf = (dir: string) =>
+    JSON.parse(readFileSync(join(dir, PROGRESS_FILE), "utf8").split("\n")[0] as string) as Record<
+      string,
+      unknown
+    >;
+
+  it("the runner writes trialKeyPrefix, and every trial key names its start line's task and attempt", () => {
+    const header = headerOf(decided.dir);
+    expect(header.trialKeyPrefix).toBe("r1p");
+    for (const a of [...decided.attempts, ...faulted.attempts]) {
+      expect(a.start.trialKey).toBe(trialKeyFor("r1p", a.start.taskId, a.start.attempt));
+      expect(headerTrialOf(header, a.start.trialKey)).toEqual({
+        taskId: a.start.taskId,
+        attempt: a.start.attempt,
+      });
+    }
+  });
+
+  /** Resume a copy of the decided run under `prefix`, after `edit` of its header. */
+  const resume = async (prefix: string | undefined, edit = (h: Record<string, unknown>) => h) => {
+    const dir = join(tmp("myco-gate-result-resume-"), "run");
+    cpSync(decided.dir, dir, { recursive: true });
+    const path = join(dir, PROGRESS_FILE);
+    const [first, ...rest] = readFileSync(path, "utf8").split("\n");
+    writeFileSync(path, [JSON.stringify(edit(JSON.parse(first as string))), ...rest].join("\n"));
+    const base = config();
+    const clock = virtualClock();
+    return runPilot({
+      config: { ...base, trials: base.trials.slice(0, 3) },
+      published: PUBLISHED,
+      outDir: dir,
+      repoRoot: ROOT,
+      oracleSources: SOURCES,
+      driver: fakeDriver({}),
+      plannerModelId: PILOT_DRY_RUN_PLANNER,
+      sleep: clock.sleep,
+      now: clock.now,
+      log: () => {},
+      ...(prefix === undefined ? {} : { trialKeyPrefix: prefix }),
+    });
+  };
+
+  it("a resume keeps the run's prefix: another prefix, or a marked header with none, is refused", async () => {
+    await expect(resume(undefined)).resolves.toMatchObject({ status: "complete" });
+    await expect(resume("zz")).rejects.toThrow(/binds trial-key prefix "r1p", not zz/);
+    await expect(resume(undefined, ({ trialKeyPrefix: _p, ...h }) => h)).rejects.toThrow(
+      /binds trial-key prefix null, not r1p/,
+    );
+    // A run written before #737 (no marker) has no prefix to keep.
+    await expect(
+      resume("zz", ({ trialKeyPrefix: _p, gateBinding: _b, gateTasks: _t, ...h }) => h),
+    ).resolves.toMatchObject({ status: "complete" });
+  });
+
+  it("headerTrialOf reads the task and attempt from the key and the header's prefix alone", () => {
+    const h = { trialKeyPrefix: "r1p" };
+    expect(headerTrialOf(h, "r1p-fc-v1-001-a1")).toEqual({ taskId: "fc-v1-001", attempt: 1 });
+    expect(headerTrialOf(h, "r1p-fc-v1-001-a12")).toEqual({ taskId: "fc-v1-001", attempt: 12 });
+    // A task id that itself ends like an attempt: the last `-a<n>` is the attempt.
+    expect(headerTrialOf(h, "r1p-x-a1-a2")).toEqual({ taskId: "x-a1", attempt: 2 });
+    expect(headerTrialOf({ trialKeyPrefix: "ab-r1" }, "ab-r1-t-a3")).toEqual({
+      taskId: "t",
+      attempt: 3,
+    });
+    for (const [name, header, key] of [
+      ["another prefix", h, "r2p-fc-v1-001-a1"],
+      ["prefix without its separator", h, "r1pfc-v1-001-a1"],
+      ["no attempt", h, "r1p-fc-v1-001"],
+      ["attempt 0", h, "r1p-fc-v1-001-a0"],
+      ["attempt with a leading zero", h, "r1p-fc-v1-001-a01"],
+      ["empty task id", h, "r1p--a1"],
+      ["prefix alone", h, "r1p-a1"],
+      ["no prefix in the header", {}, "r1p-fc-v1-001-a1"],
+      ["a prefix that is not a string", { trialKeyPrefix: 1 }, "1-fc-v1-001-a1"],
+      ["a prefix the runner never accepts", { trialKeyPrefix: "R1P" }, "R1P-fc-v1-001-a1"],
+      ["an empty prefix", { trialKeyPrefix: "" }, "-fc-v1-001-a1"],
+      ["not an object", null, "r1p-fc-v1-001-a1"],
+    ] as const)
+      expect(headerTrialOf(header, key), name).toBeUndefined();
   });
 });
 

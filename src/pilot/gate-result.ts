@@ -35,6 +35,9 @@ const VERIFIED_CODES = ["ORACLE_PASS", "ORACLE_PASS,CLAIM_RECORDED"];
  * have no marker. A marked header also carries `gateTasks` (`gateTasksBinding`): written once,
  * before any trial, from the plan alone, so whether a row must bind a gate decision is read from
  * the header, never from the row being checked (round-2 D1: a row can rewrite its own `gate`).
+ * It also carries `trialKeyPrefix`, so the task a trial belongs to is read from its trial key and
+ * the header (`headerTrialOf`), never from the trial's own lines (#1001: a row can rewrite its
+ * own task id).
  */
 export const GATE_BINDING = "myco.pilot.gate-binding/1" as const;
 
@@ -79,6 +82,37 @@ export function headerGateTask(header: unknown, taskId: string): GateTaskBinding
   )
     return undefined;
   return { sha256: e.sha256, registrable: e.registrable };
+}
+
+/** The trial-key prefixes the runner accepts (`runPilot`'s `trialKeyPrefix`). */
+export const TRIAL_KEY_PREFIX = /^[a-z0-9-]{1,32}$/;
+
+/** The trial key (and gate run id) the runner writes for a task's attempt. */
+export function trialKeyFor(prefix: string, taskId: string, attempt: number): string {
+  return `${prefix}-${taskId}-a${attempt}`;
+}
+
+/**
+ * #1001 (round-3 D1 on #888): the task and attempt a trial key names, read from the trial key
+ * and the marked header's `trialKeyPrefix` alone (written once, before any trial). Undefined
+ * when the header binds no well-formed prefix or the key is not
+ * `trialKeyFor(prefix, taskId, attempt)` for a non-empty task id and a positive attempt. Nothing
+ * in the trial's own lines is read, so a trial key always names the same task, and so (through
+ * the header's `gateTasks`) the same "must this trial bind a gate decision?". Never throws.
+ */
+export function headerTrialOf(
+  header: unknown,
+  trialKey: string,
+): { readonly taskId: string; readonly attempt: number } | undefined {
+  if (!isObj(header)) return undefined;
+  const prefix = header.trialKeyPrefix;
+  if (typeof prefix !== "string" || !TRIAL_KEY_PREFIX.test(prefix)) return undefined;
+  const m = /^(.+)-a([1-9][0-9]{0,8})$/.exec(trialKey);
+  if (m === null || !(m[1] as string).startsWith(`${prefix}-`)) return undefined;
+  const taskId = (m[1] as string).slice(prefix.length + 1);
+  const attempt = Number(m[2]);
+  if (taskId === "" || trialKeyFor(prefix, taskId, attempt) !== trialKey) return undefined;
+  return { taskId, attempt };
 }
 
 export interface GateResultRef {
