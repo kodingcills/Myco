@@ -26,7 +26,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, resolve, sep } from "node:path";
-import { EPISODE_STORE_SCHEMA, episodeStoreSchema } from "../../schemas/episode.ts";
+import {
+  EPISODE_SOURCES,
+  EPISODE_STORE_SCHEMA,
+  episodeStoreSchema,
+} from "../../schemas/episode.ts";
 import { validateSchema } from "../../schemas/validate.ts";
 import { episodeScope, HashLedger, isHashedForm } from "../export-guard/provenance.ts";
 import { buildEpisode, type EpisodeDraft } from "./build.ts";
@@ -143,10 +147,13 @@ export class EpisodeStore {
   #refuse(source: unknown, runId: unknown, issues: readonly EpisodeIssue[]): WriteResult {
     const safe = (v: unknown) =>
       typeof v === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(v) ? v : null;
+    // `source` is an enum: anything off the list is logged as null, never echoed (#919).
+    const knownSource = (v: unknown) =>
+      typeof v === "string" && (EPISODE_SOURCES as readonly string[]).includes(v) ? v : null;
     const codes = [...new Set(issues.map((i) => i.code))].sort();
     appendFileSync(
       join(this.root, "refused.jsonl"),
-      `${canonicalJson({ schema: "myco.episode-refusal/1", source: safe(source), runId: safe(runId), codes })}\n`,
+      `${canonicalJson({ schema: "myco.episode-refusal/1", source: knownSource(source), runId: safe(runId), codes })}\n`,
     );
     return { status: "refused", issues };
   }
