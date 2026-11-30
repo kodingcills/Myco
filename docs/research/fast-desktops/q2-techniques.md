@@ -18,10 +18,35 @@ OSWorld `xlang-ai/OSWorld@98c0c708` (2026-11-29), WindowsAgentArena `microsoft/W
 (2026-10-26), Firecracker `firecracker-microvm/firecracker@e9783a04` (2026-11-27), E2B
 `e2b-dev/infra@75d4fae5` (2026-11-27).
 
-Q1 (#896) owns the baseline boot-time table. Its PR was not open when this memo was written,
-nor at a re-check on 2026-11-29 ~17:30Z (a GitHub search for PRs referencing #896 found none), so
-baseline numbers come from the speed plan comment (#741 comment 7224699841) and the committed
-evidence it cites. When Q1 merges, the combined plan (#895) should reconcile against its table.
+Q1 (#896) owns the baseline boot-time table. Its PR was not open when this memo was first
+written, so baseline numbers come from the speed plan comment (#741 comment 7224699841) and the
+committed evidence it cites. Q1's PR is now open as #949 (draft, not merged); this memo was
+reconciled against it on 2026-11-30 (§0).
+
+## 0. Reconciliation with Q1's baseline table
+
+Read: `docs/research/fast-desktops/q1-boot-time-floor.md` at #949 head `a322815e`
+(https://github.com/kodingcills/Myco/blob/a322815e707fb8f88ae07acb793a8e0aac43f9c4/docs/research/fast-desktops/q1-boot-time-floor.md).
+Every baseline this memo uses matches Q1's table:
+
+| baseline | this memo | Q1 (#949 @ `a322815e`) | agree? |
+|---|---|---|---|
+| Windows pilot reset, median (range) | 158 s, restore 2–3 s, ready 131–149 s (§3, §4) | 158 s (140–161); restore 2–3, ready 131–149 s (`q1-boot-time-floor.md:66-67`) | yes |
+| Windows cold boot to first SSH, 25 boots | 122–169 s, 272–312 s guest CPU (§3) | same (`:96-97`, `:302`) | yes |
+| UTM live restore | ~8 s (8.3–8.6 s); later 42–58 s (W2) | 8.3–8.6 s; 42–58 s "under load" (`:223-224`, `:270`) | numbers yes; see note |
+| C1 agent episode, median | 69 s (§4 `t_use`) | 69.0 s (`:80`) | yes |
+| Linux fresh container to painted Calc | 1.09 s median, 1.21 s max; 87 MiB idle (L1) | 1.09 s (1.21); 87.1 MiB (`:143`, `:145`) | yes |
+| Firecracker cold boot | ≤ 125 ms to `/sbin/init` + ~1 s desktop → ~1–2 s (L2) | ≤ 125 ms + ~1 s → 1.1–1.2 s (`:282`) | yes (Q1's range is narrower) |
+| Windows ~1 s | no technique on our hosts without a memory snapshot (§1) | "no source or measurement supports about 1 s" (`:14`); RAM-restore floor ~8 s (`:273`) | yes |
+
+**Note on the 42–58 s live runs.** Q1 quotes the runbook's summary, "42–58 s under load"
+(`docs/eval-runbook.md:381-382`). The coordination log behind it records that two of those runs,
+55 s and 42 s, came after the host contention was gone (`docs/coordination/m1-state.md:810`).
+The numbers agree; only the cause differs, and the log is the more specific source.
+
+Two points Q1 adds that strengthen this memo's ranking: Apple Virtualization runs only macOS and
+Linux guests (Q1 `:239-241`), and Firecracker supports only Linux and OSv guests (Q1 `:242-245`).
+Both confirm that W1 and W2 (QEMU-family) are the only memory-restore paths for our Windows guest.
 
 ## 1. Answer in one paragraph
 
@@ -47,7 +72,7 @@ time" means from "give me a desktop" to "the desktop answers and shows its first
 
 | rank | technique | expected fresh-desktop time | disk and RAM cost | complexity | risks (see Q3, #898) | prerequisites: Mac with UTM today / Linux fleet later |
 |---|---|---|---|---|---|---|
-| W1 | **RAM-template clone**: boot once, save the RAM to a shared file, start each desktop with that file mapped copy-on-write plus a qcow2 overlay on the disk (QEMU `x-ignore-shared` VM templating; the pattern cua's `cua-vmm` uses) | **Not measured for Windows anywhere we found.** Design implies seconds or less, because no RAM is read up front **[V]**; then page-fault slowdowns while the working set loads **[P]** | One RAM file the size of guest RAM (6 GiB) plus device state, shared by all clones; per clone, only the pages it dirties plus its overlay **[V]**/**[A]** | High: drive QEMU directly, per-clone networking and identity, template rebuild on every image change | All restore risks: duplicated machine identity, clock jump, reused entropy and crypto state, dropped connections, TPM/firmware state. **Conflicts with the cold-reset rule (rule C)** | Mac: not with UTM (UTM drives QEMU itself; untried). Linux: a KVM host of the **same CPU architecture** as the image (ours is ARM64 Windows 11), QEMU ≥ the version that has `x-ignore-shared` (version UNVERIFIED) |
+| W1 | **RAM-template clone**: boot once, save the RAM to a shared file, start each desktop with that file mapped copy-on-write plus a qcow2 overlay on the disk (QEMU `x-ignore-shared` VM templating; the pattern cua's `cua-vmm` uses) | **Not measured for Windows anywhere we found.** Design implies seconds or less, because no RAM is read up front **[V]**; then page-fault slowdowns while the working set loads **[P]** | One RAM file the size of guest RAM (6 GiB) plus device state, shared by all clones; per clone, only the pages it dirties plus its overlay **[V]**/**[A]** | High: drive QEMU directly, per-clone networking and identity, template rebuild on every image change | All restore risks: duplicated machine identity (QEMU's own "Security Alert", `vm-templating.rst:22-31` **[V]**), clock jump, reused entropy and crypto state, dropped connections, TPM/firmware state. **Conflicts with the cold-reset rule (rule C)** | Mac: not with UTM (UTM drives QEMU itself; untried). Linux: a KVM host of the **same CPU architecture** as the image (ours is ARM64 Windows 11), QEMU ≥ the version that has `x-ignore-shared` (version UNVERIFIED) |
 | W2 | **Eager memory restore** (UTM live snapshot, `clean-base-live`; on Linux, `savevm`/`loadvm` or a libvirt memory snapshot) | **~8 s [M]** on the Mac (8.3–8.6 s, 3 runs, `m1-state.md:576`); later runs 42–58 s, two of them with host contention gone (`m1-state.md:627, 787, 810`) **[M]** | RAM + disk snapshot in the VM bundle; memory part ≈ guest RAM on disk **[V]**; 1 VM at 6 GiB | Low to build (it exists), high to operate: **UTM wedges in `resuming` after 2–3 rapid cycles [M]** | Same as W1, plus the UTM wedge. Rule C conflict. Rejected by the speed plan (L9) | Mac: exists today, not usable for sweeps. Linux: KVM + QEMU/libvirt; time on Linux not measured |
 | W3 | **Warm pool of cold-booted, single-use VMs** (boot ahead, hand one over, never reuse) | **Handoff in seconds [A]**, if the pool never runs dry. Each VM still costs a full 122–169 s cold boot **[M]** | (K + standby) × 6 GiB RAM. K = 4 needs ~14 VMs ≈ 84 GiB, and ~27 cores busy booting **[A]** (§4) | Medium: pool manager, settle time, max-age eviction, readiness checks | Idle drift: Windows keeps working for minutes after "ready", so handover age changes the starting state **[M]**. Keeps rule C | Mac: impossible (only one 6 GiB guest fits **[M]**). Linux: hundreds of GiB of RAM and many cores for K ≥ 4 |
 | W4 | **Disk copy-on-write restore + cold boot** (today: disk-only UTM snapshot, `reset-trial-vm.sh`) | **140–229 s [M]** per reset over 25 cold boots, pilot median 158 s (restore 2–3 s; first SSH after 122–169 s) (`docs/research/experiments/tif-98-fast-reset-2026-11-26/summary.md:1-38` per boot, `:43-45` cold totals; #741 comment 7224699841) | One disk snapshot; 6 GiB RAM pinned; K = 1 | Low (done) | None new. This is the fidelity reference | Mac: in use. Add the speed plan's L3 (agent baked in) to drop ~92 s of redeploy **[M]** |
@@ -117,8 +142,9 @@ reflinks, APFS clones, ZFS or btrfs snapshots) makes the *restore* fast. It does
   kernel boot that Firecracker specifies at ≤ 125 ms for a minimal kernel
   (`firecracker@e9783a04 SPECIFICATION.md:37-40`) **[V]**.
 - **Which copy-on-write flavour does not matter here.** All of them make the disk restore cost
-  roughly constant and small (APFS: `clonefile(2)` **[V]**; qcow2 overlays: QEMU `images.rst`
-  **[V]**; ZFS/btrfs: their snapshot and clone docs, **UNVERIFIED** because the proxy refused
+  roughly constant and small (APFS: `clonefile(2)` **[V]**; qcow2 overlays: an image created
+  with a backing file "will record only the differences" from it, QEMU
+  `docs/tools/qemu-img.rst:480-483` at `9751c623` **[V]**; ZFS/btrfs: their snapshot and clone docs, **UNVERIFIED** because the proxy refused
   those hosts, §9). Ours is already 2–3 s. Pick the one the host has: qcow2 under QEMU, reflinks
   or overlays on a Linux fleet host, APFS clones for UTM bundles.
 
@@ -192,7 +218,7 @@ Worth it when **all** of these hold:
 
 | hypervisor | memory snapshot | guests | notes |
 |---|---|---|---|
-| QEMU/KVM | `savevm`/`loadvm` (internal qcow2; needs one writable qcow2 disk; a few devices, notably USB, save incompletely) **[V]**; libvirt external memory snapshots; `x-ignore-shared` templates (file-backed RAM, private mapping for clones; vhost-user, virtio-mem and balloon do not mix) **[V]** | Linux, Windows | Red Hat supports only external snapshots in RHEL 10; internal ones are deprecated there **[V]**. Sources: QEMU `docs/system/images.rst` and `docs/system/vm-templating.rst`, RHEL 10 "Saving and restoring virtual machine state by using snapshots" (all read through search summaries; qemu.org was refused, §9) |
+| QEMU/KVM | `savevm`/`loadvm` (internal qcow2; needs one writable qcow2 disk; a few devices, notably USB, save incompletely; `images.rst:41-45, 63-66, 77-83`) **[V]**; libvirt external memory snapshots; `x-ignore-shared` templates (file-backed RAM, `share=off` private mapping for clones; vhost-user, virtio-mem and balloon inflation do not mix; `vm-templating.rst:6-7, 39-74, 85-113`) **[V]** | Linux, Windows | Red Hat supports only external snapshots in RHEL 10; internal ones are deprecated there **[V]**. Sources: QEMU `docs/system/images.rst` and `docs/system/vm-templating.rst` at `qemu-project/qemu@9751c623` (primary text, read 2026-11-30 from gitlab.com; qemu.org was refused, §9); RHEL 10 "Saving and restoring virtual machine state by using snapshots" (search summary) |
 | QEMU under UTM on the Mac (HVF) | Live snapshots work: `clean-base-live` restores in ~8 s **[M]** (`docs/eval-runbook.md:65`; `docs/coordination/m1-state.md:576`) | Windows 11 ARM64 here | Wedges UTM in `resuming` after 2–3 rapid cycles (`docs/eval-runbook.md:384-403`; `m1-state.md:809-818`); the wedge is still an open hypothesis there |
 | Firecracker | Full and diff snapshots; memory file mapped `MAP_PRIVATE`, loaded on demand (`snapshot-support.md:84-92`); a full snapshot writes all guest memory (`:152-154`); performance "depends on the memory size, vCPU count and emulated devices count", no number given (`:115-119`) **[V]** | **Linux only** (`docs/design.md:47`) **[V]** | No Windows. No display device, so desktops render to an in-guest virtual framebuffer |
 | Cloud Hypervisor | Snapshot/restore exists; not supported across versions **[V]** | Linux; Windows since v0.11 with virtio drivers and UEFI **[V]** | No video output, so a Windows desktop would need RDP **[V, secondary]**. Whether snapshot/restore works for Windows guests: **UNVERIFIED**, no source found |
@@ -267,6 +293,12 @@ These would change what Myco builds, so they are proposals only:
   WindowsAgentArena and E2B locator was re-read at the named commits. Two locators were
   corrected (Firecracker's VMM-overhead lines, and the per-boot table in the TIF-98 summary);
   no claim changed.
+- **Third read (2026-11-30):** Q1's PR #949 had opened, so the baselines were reconciled against
+  its table (§0); none changed. The QEMU claims in §3, §5.1 and W1, first taken from search
+  summaries, were re-read in QEMU's primary source tree at `qemu-project/qemu@9751c623` on
+  gitlab.com (the commit Q1 cites). All held. The in-repo locators spot-checked again at
+  `fa0846ca` (`docs/eval-runbook.md:60, 65, 303`, `results.md:35, 38`, `m1-state.md:576, 810`,
+  `tif-98…/README.md:67-68`, `scripts/reset-trial-vm.sh:12-15`) still read as cited.
 
 ## Sources
 
@@ -291,8 +323,12 @@ These would change what Myco builds, so they are proposals only:
 - Apple, `validateSaveRestoreSupport()`, Discussion: https://developer.apple.com/documentation/virtualization/vzvirtualmachineconfiguration/validatesaverestoresupport()
 - Apple, `isNestedVirtualizationSupported`, Discussion ("Mac with the M3 chip, and later"): https://developer.apple.com/documentation/virtualization/vzgenericplatformconfiguration/isnestedvirtualizationsupported
 - Apple, `clonefile(2)` man page: https://keith.github.io/xcode-man-pages/clonefile.2.html (mirror; search summary only)
-- QEMU, Disk Images, "VM snapshots": https://qemu.googlesource.com/qemu/+/refs/heads/master/docs/system/images.rst (search summary only)
-- QEMU, VM templating: https://qemu.googlesource.com/qemu/+/refs/heads/master/docs/system/vm-templating.rst (search summary only)
+- QEMU, Disk Images, "VM snapshots": https://gitlab.com/qemu-project/qemu/-/blob/9751c62358073580cbf330a4df22077a7c6a407c/docs/system/images.rst — lines 41-45, 63-66, 77-83
+- QEMU, VM templating: https://gitlab.com/qemu-project/qemu/-/blob/9751c62358073580cbf330a4df22077a7c6a407c/docs/system/vm-templating.rst — lines 6-7, 22-31, 39-74, 85-113
+- QEMU, `qemu-img create` with a backing file: https://gitlab.com/qemu-project/qemu/-/blob/9751c62358073580cbf330a4df22077a7c6a407c/docs/tools/qemu-img.rst — lines 480-483
+
+**Sibling memo**
+- Q1 (#896), PR #949 at `a322815e`: https://github.com/kodingcills/Myco/blob/a322815e707fb8f88ae07acb793a8e0aac43f9c4/docs/research/fast-desktops/q1-boot-time-floor.md — lines 14, 66-67, 80, 96-97, 143, 145, 223-224, 239-245, 270, 273, 282, 302
 - Red Hat, RHEL 10, "Saving and restoring virtual machine state by using snapshots": https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/10/html/configuring_and_managing_windows_virtual_machines/saving-and-restoring-virtual-machine-state-by-using-snapshots (search summary only)
 - Microsoft, "Using checkpoints to revert virtual machines to a previous state": https://learn.microsoft.com/virtualization/hyper-v-on-windows/user-guide/checkpoints (search summary only)
 - Microsoft, "Windows Sandbox architecture": https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-architecture (search summary only)
