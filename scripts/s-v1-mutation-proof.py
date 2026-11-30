@@ -131,6 +131,11 @@ M = [
     ("860 product: a missing idempotency check is caught", SC, "    if (this.opts.state.has(keySha))\n", "    if (false)\n"),
     ("860 product: a concurrency off-by-one is caught", SC, "flights.size >= spec.budget.concurrency", "flights.size > spec.budget.concurrency"),
     ("860 product: a webhook that echoes its body is caught", WH, 'return reply(res, 202, { code: "ACCEPTED", runId: sub.admission.runId });', 'return reply(res, 202, { code: "ACCEPTED", runId: sub.admission.runId, echo: body.toString() });'),
+    # #860 round 2 (verifier N2, N3, N6): the observation in the "false good" direction.
+    ("860 r2 runner: a broken ledger chain is reported", R, "ledgerChainVerifies: chainOk,", "ledgerChainVerifies: true,"),
+    ("860 r2 runner: every state file is screened for markers", R, '      ...walk(this.stateDir).map((p) => readFileSync(p, "utf8")),\n', ""),
+    ("860 r2 runner: the real-time cap is a harness fault", R, "return await Promise.race([p, fault]);", "return await Promise.race([p, fault.catch(() => undefined as never)]);"),
+    ("860 r2 dry pass: a case with no result fails", R, 'measured: false, pass: false, failures: ["NO_RESULT"] },', 'measured: false, pass: true, failures: [] },'),
 ]
 
 

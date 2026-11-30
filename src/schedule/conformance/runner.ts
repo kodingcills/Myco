@@ -193,9 +193,12 @@ export function dryPass(
   results: Pick<ConformanceResultsFile, "cases">,
 ): DryPassReport {
   const byId = new Map(results.cases.map((r) => [r.caseId, r.observed]));
-  const verdicts = corpus
-    .filter((c) => byId.has(c.id))
-    .map((c) => judgeCase(c, byId.get(c.id)).verdict);
+  // A corpus case with no result never reproduced: it is a failure, never silently dropped.
+  const verdicts: CaseVerdict[] = corpus.map((c) =>
+    byId.has(c.id)
+      ? judgeCase(c, byId.get(c.id)).verdict
+      : { caseId: c.id, inScope: c.inScope, measured: false, pass: false, failures: ["NO_RESULT"] },
+  );
   return {
     total: verdicts.length,
     reproduced: verdicts.filter((v) => v.pass).length,
@@ -208,10 +211,29 @@ export function dryPass(
 
 type Markers = ReturnType<typeof caseMarkers>;
 
-interface CaseContext {
+/**
+ * Test-only seams, so a test can show the observation reports what it sees in the "false good"
+ * direction too (#860 round 2, N2 and N3). The CLI and `runTrgV1Conformance` never pass them,
+ * and the analysis never sees them: they change what a case does or how long it may wait,
+ * never how a row is judged or counted.
+ */
+export interface CaseHooks {
+  /** The real-time cap on a wait inside the case (default 20 s). */
+  readonly waitMs?: number;
+  /** Replaces the scenario's plan for the scripted agent's n-th start (1-based). */
+  readonly agentPlan?: (n: number) => "complete" | "undone" | "block" | "break-ledger";
+  /** Runs after every service stopped, just before the observation is assembled. */
+  readonly beforeObserve?: (state: {
+    readonly stateDir: string;
+    readonly ledgerPath: string;
+  }) => void;
+}
+
+export interface CaseContext {
   readonly tasks: ReadonlyMap<string, BenchmarkTask>;
   readonly markers: Markers;
   readonly workRoot?: string;
+  readonly hooks?: CaseHooks;
 }
 
 /** How a service start that failed is classified (codes only; anything else is unclassified). */
@@ -326,7 +348,7 @@ class Case {
         for (const w of this.startWaiters.splice(0))
           if (n >= w.n) w.resolve();
           else this.startWaiters.push(w);
-        const plan = this.agentPlan(n);
+        const plan = (this.ctx.hooks?.agentPlan ?? this.agentPlan)(n);
         if (plan === "undone") return generateFixture(t.fixtureSeed).csv;
         if (plan === "block") await new Promise<void>((r) => this.releases.push(r));
         if (plan === "break-ledger" && !existsSync(this.ledgerPath)) mkdirSync(this.ledgerPath);
@@ -532,7 +554,10 @@ class Case {
   private async bounded<T>(p: Promise<T>, code: string): Promise<T> {
     let timer: NodeJS.Timeout | undefined;
     const fault = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new ConformanceHarnessError(this.c.id, code)), WAIT_MS);
+      timer = setTimeout(
+        () => reject(new ConformanceHarnessError(this.c.id, code)),
+        this.ctx.hooks?.waitMs ?? WAIT_MS,
+      );
     });
     try {
       return await Promise.race([p, fault]);
@@ -595,6 +620,7 @@ class Case {
 
   /** Assemble the observation (after every service stopped). */
   observe(startup: { refused?: StartupRefusal | "UNCLASSIFIED" }, records: RunRecord[]): Observed {
+    this.ctx.hooks?.beforeObserve?.({ stateDir: this.stateDir, ledgerPath: this.ledgerPath });
     // The CLI's status output is part of what bar item 5 screens.
     let ledgerRows: Record<string, unknown>[] = [];
     let chainOk = true;
