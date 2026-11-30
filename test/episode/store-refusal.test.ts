@@ -133,6 +133,75 @@ describe("store refusals carry codes, never the value (#919)", () => {
     }
   });
 
+  it("a flagged value under an unknown key is refused without naming the key in its path (D1)", () => {
+    // The value is a host path, so the cleanliness scan refuses it too (ABSOLUTE_PATH,
+    // HOST_IDENTIFIER). Its path must not carry the unknown key, at any depth.
+    const hostPath = `${HOST.home}/secret/file.txt`;
+    const cases: Array<[readonly (string | number)[], unknown, string]> = [
+      [[`${PLANT}Key`], hostPath, "$.{unknown}"],
+      [["harness", `${PLANT}Key`], { inner: [hostPath] }, "$.harness.{unknown}.{unknown}[0]"],
+      [["task", `${PLANT}Key`], { [`${PLANT}Inner`]: hostPath }, "$.task.{unknown}.{unknown}"],
+    ];
+    for (const [path, value, expected] of cases) {
+      const { issues, log } = refusedBy(planted(v1, path, value));
+      const name = path.join(".");
+      expect(issues.map((i) => i.code)).toContain("SCHEMA");
+      expect(issues, name).toContainEqual({
+        code: "ABSOLUTE_PATH",
+        path: expected,
+        message: "refused: ABSOLUTE_PATH",
+      });
+      expect(issues, name).toContainEqual({
+        code: "HOST_IDENTIFIER",
+        path: expected,
+        message: "refused: HOST_IDENTIFIER",
+      });
+      expectNoEcho(issues, [PLANT], name);
+      expect(log.includes(PLANT)).toBe(false);
+    }
+    // A key under a known v2 key that only v1 lacks: an unknown version is read against v1, so
+    // `harness.policy` is unknown there and stays unnamed below.
+    const v3 = planted(
+      planted(v2, ["schema"], "myco.episode/3"),
+      ["harness", "policy", "entries", 0, "actuator"],
+      hostPath,
+    );
+    const unknownVersion = refusedBy(v3).issues;
+    expect(unknownVersion).toContainEqual({
+      code: "ABSOLUTE_PATH",
+      path: "$.harness.{unknown}.{unknown}[0].{unknown}",
+      message: "refused: ABSOLUTE_PATH",
+    });
+    // A known key keeps its name: the same host path at a schema key.
+    const known = refusedBy(planted(v1, ["task", "instruction"], hostPath)).issues;
+    expect(known).toContainEqual({
+      code: "ABSOLUTE_PATH",
+      path: "$.task.instruction",
+      message: "refused: ABSOLUTE_PATH",
+    });
+    // A known key inside a `oneOf` array item (an observation variant) keeps its name too.
+    const inItem = refusedBy(
+      planted(v1, ["observations"], {
+        capture: "recorded",
+        withheld: 0,
+        items: [{ seq: 0, afterAction: null, kind: "ui-status", text: hostPath }],
+      }),
+    ).issues;
+    expect(inItem).toContainEqual({
+      code: "ABSOLUTE_PATH",
+      path: "$.observations.items[0].text",
+      message: "refused: ABSOLUTE_PATH",
+    });
+    // An unknown key that is itself flagged: refused at its parent's `{key}`, never named.
+    const flaggedKey = refusedBy(planted(v1, ["harness", `${hostPath}${PLANT}`], 1)).issues;
+    expect(flaggedKey).toContainEqual({
+      code: "ABSOLUTE_PATH",
+      path: "$.harness{key}",
+      message: "refused: ABSOLUTE_PATH",
+    });
+    expectNoEcho(flaggedKey, [PLANT, HOST.user], "flagged key");
+  });
+
   it("an unreferenced, a missing and a mis-hashed blob are refused without their names", () => {
     // Unreferenced: the name is the caller's map key, with no grammar.
     const stray = refusedBy(v1, new Map([[`blobs/${PLANT}.png`, new Uint8Array([1])]])).issues;
@@ -201,6 +270,37 @@ describe("store refusals carry codes, never the value (#919)", () => {
     );
     expect(messages[0]!.length).toBeGreaterThan(0);
     expect(messages[0]).toEqual(messages[1]);
+  });
+
+  it("the observation SEQ rules and the decided-outcome rule quote no number or outcome (round 2, V4, V5)", () => {
+    // SEQ: an observation numbered 777, and one following action 888 (which does not exist).
+    const observed = (seq: number, afterAction: number | null) =>
+      planted(v1, ["observations"], {
+        capture: "recorded",
+        withheld: 0,
+        items: [{ seq, afterAction, kind: "ui-status", text: "Saved" }],
+      });
+    const numbered = refusedBy(observed(777, null)).issues;
+    expect(numbered).toEqual([
+      expect.objectContaining({ code: "SEQ", path: "$.observations.items[0]" }),
+    ]);
+    expectNoEcho(numbered, ["777"], "observation seq");
+    const following = refusedBy(observed(0, 888)).issues;
+    expect(following).toEqual([
+      expect.objectContaining({ code: "SEQ", path: "$.observations.items[0]" }),
+    ]);
+    expectNoEcho(following, ["888"], "observation afterAction");
+    // OUTCOME: a decided outcome the gate did not decide (the fixture's gate says verified). The
+    // message is the same fixed text for either outcome and names neither.
+    const decided = (["uncertain", "refuted"] as const).map((o) => {
+      const issues = refusedBy(planted(v1, ["outcome"], o)).issues.filter(
+        (i) => i.code === "OUTCOME" && i.path === "$.gate",
+      );
+      expect(issues.length, o).toBe(1);
+      expectNoEcho(issues, ["uncertain", "refuted"], o);
+      return issues[0]!.message;
+    });
+    expect(decided[0]).toEqual(decided[1]);
   });
 
   it("refused.jsonl logs an off-list source as null, a known one as is", () => {

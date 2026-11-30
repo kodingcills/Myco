@@ -34,13 +34,14 @@ import {
   episodeSchema,
   episodeSchemaFor,
 } from "../../schemas/episode.ts";
-import { validateSchema } from "../../schemas/validate.ts";
+import { type JsonSchema, validateSchema } from "../../schemas/validate.ts";
 import {
   blobIssues,
+  type CleanIssue,
   type CleanIssueCode,
-  cleanIssues,
   currentHost,
   type HostFacts,
+  stringIssues,
 } from "./clean.ts";
 import type { Episode, EpisodeBlobs } from "./types.ts";
 
@@ -74,7 +75,9 @@ export type EpisodeIssueCode =
  * One refusal. `message` is fixed text chosen by the rule that failed (a code, and for SCHEMA the
  * failed keyword): it never quotes a value from the episode or its blobs, so a refusal returned
  * by the store (`EpisodeStore.write` / `record`) cannot echo an off-list enum value, an unknown
- * key or a blob's name (#919). `path` is built from schema keys and indexes only.
+ * key or a blob's name (#919). `path` is built from schema keys and indexes only: a key the
+ * episode's schema does not name is written as `{unknown}` (`UNKNOWN_KEY_SEGMENT`), and so is
+ * every key below it, so a cleanliness refusal under an unknown key cannot echo it either.
  */
 export interface EpisodeIssue {
   readonly code: EpisodeIssueCode;
@@ -84,6 +87,61 @@ export interface EpisodeIssue {
 
 /** The message of a SCHEMA issue: the failed keyword only (`refused: SCHEMA enum`), never the value. */
 export const schemaIssueMessage = (keyword: string): string => `refused: SCHEMA ${keyword}`;
+
+/** The path segment that stands for a key the episode's schema does not name (#919). */
+export const UNKNOWN_KEY_SEGMENT = ".{unknown}";
+
+/** Every schema a node may match: `$ref` resolved (`#/$defs/` only), `anyOf`/`oneOf` branches. */
+function branchesOf(nodes: readonly JsonSchema[], root: JsonSchema): JsonSchema[] {
+  const out: JsonSchema[] = [];
+  const visit = (n: JsonSchema, depth: number): void => {
+    if (depth > 32) return;
+    if (n.$ref !== undefined) {
+      const name = n.$ref.startsWith("#/$defs/") ? n.$ref.slice("#/$defs/".length) : undefined;
+      const resolved = name === undefined ? undefined : root.$defs?.[name];
+      if (resolved !== undefined) visit(resolved, depth + 1);
+      return;
+    }
+    out.push(n);
+    for (const b of [...(n.anyOf ?? []), ...(n.oneOf ?? [])]) visit(b, depth + 1);
+  };
+  for (const n of nodes) visit(n, 0);
+  return out;
+}
+
+/**
+ * `cleanIssues` with schema-only paths (#919 D1): the same strings and keys are scanned, but a
+ * key no schema branch names becomes `UNKNOWN_KEY_SEGMENT` (and every key under it, which has no
+ * schema), so the returned `path` never carries a key the episode chose.
+ */
+function schemaPathCleanIssues(value: unknown, schema: JsonSchema, host: HostFacts): CleanIssue[] {
+  const issues: CleanIssue[] = [];
+  const walk = (node: unknown, path: string, nodes: readonly JsonSchema[]): void => {
+    if (typeof node === "string") {
+      for (const code of stringIssues(node, host)) issues.push({ code, path });
+    } else if (Array.isArray(node)) {
+      const items = branchesOf(nodes, schema).flatMap((n) => (n.items ? [n.items] : []));
+      for (const [i, item] of node.entries()) walk(item, `${path}[${i}]`, items);
+    } else if (node !== null && typeof node === "object") {
+      const branches = branchesOf(nodes, schema);
+      for (const [key, child] of Object.entries(node)) {
+        for (const code of stringIssues(key, host)) issues.push({ code, path: `${path}{key}` });
+        const children = branches.flatMap((n) =>
+          n.properties !== undefined && Object.hasOwn(n.properties, key)
+            ? [n.properties[key] as JsonSchema]
+            : [],
+        );
+        walk(
+          child,
+          children.length > 0 ? `${path}.${key}` : `${path}${UNKNOWN_KEY_SEGMENT}`,
+          children,
+        );
+      }
+    }
+  };
+  walk(value, "$", [schema]);
+  return issues;
+}
 
 /** JSON with object keys sorted and `undefined` dropped (the hash input and the file bytes). */
 export function canonicalJson(value: unknown): string {
@@ -188,8 +246,9 @@ export function validateEpisode(
     typeof value === "object" && value !== null && !Array.isArray(value)
       ? (value as { schema?: unknown }).schema
       : undefined;
-  const schemaIssues = validateSchema(value, episodeSchemaFor(version) ?? episodeSchema);
-  const clean = cleanIssues(value, host).map(
+  const schema = episodeSchemaFor(version) ?? episodeSchema;
+  const schemaIssues = validateSchema(value, schema);
+  const clean = schemaPathCleanIssues(value, schema, host).map(
     (i): EpisodeIssue => ({ code: i.code, path: i.path, message: `refused: ${i.code}` }),
   );
   if (schemaIssues.length > 0) {

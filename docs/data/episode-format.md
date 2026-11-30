@@ -135,7 +135,8 @@ How each ending is labelled:
 Writing an episode never changes a trial's outcome or its exit code. A refused episode is
 logged in the store's `refused.jsonl` by issue code only (its `source` only when it is a known
 source, else null), and the result is returned. Each returned issue is a code, a JSON path
-built from schema keys and indexes, and a fixed message from the rule that failed (for a
+built from schema keys and indexes (a key the schema does not name, and every key under it, is
+written `{unknown}`), and a fixed message from the rule that failed (for a
 schema failure, the failed keyword only). A message never quotes a value from the episode or
 its blobs: not an off-list enum value, an unknown key, a blob's name or a number (#919). On the
 gated hook, any other error building or writing the episode (a store I/O error, or a caller
