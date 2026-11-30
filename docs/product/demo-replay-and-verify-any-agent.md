@@ -135,6 +135,12 @@ a code only by a new version of this page.
 | `CLIP_CODES` (export and `myco clip verify`) | `CLIP_NO_SIDECAR`, `CLIP_SCHEMA`, `CLIP_DIGEST`, `CLIP_FILE`, `CLIP_FRAMES`, `CLIP_BAND`, `CLIP_LOG_LINE`, `CLIP_LOG_PREFIX`, `CLIP_LOG_BINDING`, `CLIP_DECISION`, `CLIP_LOG_ONLY`, `CLIP_SEAL`, `CLIP_MOCK`, `CLIP_EVIDENCE`, `CLIP_TIMELINE`, `CLIP_CLAIM`, `CLIP_RUN_RECORD`, `CLIP_RECOMPUTE`, `CLIP_SOURCE`, `CLIP_OCR_HIT`, `CLIP_OCR_UNAVAILABLE`, `CLIP_BUDGET`, `CLIP_FRAME_REFUSED` |
 | `VERIFY_CODES` (`myco verify`) | `VERIFY_LOG_DISAGREES`, `VERIFY_LOG_BINDING`, `VERIFY_CHECKPOINT_MISMATCH`, `VERIFY_KEY_REFUSED`, `VERIFY_RECORDING_MISMATCH`, `VERIFY_R5_FAILED`, `VERIFY_BUNDLE_REFUSED`, `VERIFY_TRANSCRIPT_REFUSED`, `VERIFY_EPISODE_REFUSED`, `VERIFY_LEDGER_REFUSED`, plus `integrity:<code>` (the vault's own codes, passed through) |
 
+Two `myco verify` outcomes are named here so that the implementation and this page agree
+(#815 F3). No code is added. A malformed or unterminated decision-log line is
+`VERIFY_LOG_BINDING` ([§3.2](#32-what-it-does) step 3). A leak-backstop refusal of verify's
+own output has no code by design. It is named by exit 2 and its fixed stderr line
+([§3.1](#31-the-cli), "Backstop refusal").
+
 ### 1.2 Attribution: a decision belongs to the trial its gate is bound to
 
 Every gate is bound to exactly one trial: `myco-gate mcp --task <t> --run <r>` and
@@ -1058,6 +1064,14 @@ myco verify <runId> --task <taskId> --mock-evidence <evidenceRoot> [same optiona
 }
 ```
 
+- **Backstop refusal (#815 F3).** If the backstop flags anything in verify's own output,
+  nothing of the result is printed: no `myco.verify/1` object, so no code. The run is
+  `uncertain`, exit 2, and stderr carries exactly one fixed line:
+  `myco verify: the output backstop refused the result; no verdict shown`. This outcome is
+  named by that exit code and that line, not by a `VERIFY_CODES` member. A code would have to
+  be printed inside the output the backstop has just refused. The line quotes no value from
+  the result or the input.
+
 ### 3.2 What it does
 
 1. **Open the evidence host-side.** The source depends on the flag:
@@ -1104,7 +1118,10 @@ myco verify <runId> --task <taskId> --mock-evidence <evidenceRoot> [same optiona
    ([§1.2](#12-attribution-a-decision-belongs-to-the-trial-its-gate-is-bound-to)), never by the
    line's `request.runId`. The log first passes the binding check of §1.2; a line that breaks
    it makes the result `uncertain` with `VERIFY_LOG_BINDING` (a shared log or another trial's
-   log), and no call is compared. A call naming another trial is still this run's call. Each
+   log), and no call is compared. A line that cannot be attributed at all gives the same code,
+   `VERIFY_LOG_BINDING` (#815 F3). Such a line is either not one JSON gate decision (malformed
+   JSON, or another shape) or an unterminated last line (a cut-off write). A call naming
+   another trial is still this run's call. Each
    line is then recomputed by its shape (§1.2):
    - **S2 and S3 lines.** The line's `request` (the agent's `taskId`, `runId`, `claim`, as the
      gate logged it) goes through `parseGateRequest` and the bound gate's assignment check,
@@ -1172,7 +1189,7 @@ myco verify <runId> --task <taskId> --mock-evidence <evidenceRoot> [same optiona
 | Code | When |
 |---|---|
 | `VERIFY_LOG_DISAGREES` | a compared logged decision differs from the recompute (step 4) |
-| `VERIFY_LOG_BINDING` | the decision log fails the binding check (step 3) |
+| `VERIFY_LOG_BINDING` | the decision log fails the binding check (step 3), or a line of it is not one JSON gate decision (malformed JSON, another shape) or is an unterminated last line (step 3) |
 | `VERIFY_CHECKPOINT_MISMATCH` | on a `--vault` run, the log's lines and the sealed checkpoints do not match one to one, in order, by digest (step 4, [§1.4](#14-checkpointed-mid-run-capture)) |
 | `VERIFY_KEY_REFUSED` | the `--vault-key-file` fails the checks of [§1.3](#13-the-vault-key-file-for-real-runs) (a symlink, not a regular file, not owned by the caller, group or other permission bits, over 128 bytes, or not exactly 32 bytes of hex key); no vault open is attempted (step 1) |
 | `VERIFY_RECORDING_MISMATCH` | a recording field or workflow copy differs from the operator's pinned spec, or carries a closed constant or field it must not ([§3.4](#34-a-recording-cannot-smuggle-evidence)) |

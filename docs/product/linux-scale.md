@@ -203,7 +203,10 @@ set's declared fixture digest, and U's desktop facts. It writes one directory:
   word of 3 or more characters alone (#580 O1, lead ruling 02:55Z): with `First Last`
   configured, `<first>_trial`, `<Last>2`, `xx<first>` and `<first>Trial` match, as on the
   episode export and in Q bundles (one shared rule, `src/export-guard/identity-words.ts`). A
-  word of 1 or 2 characters is not looked for alone.
+  word of 1 or 2 characters is not looked for alone. In a string with whitespace in it, hyphens
+  and apostrophes also separate words (#609: `Jean-Luc X` catches `jean_t`). A configured
+  identity-file line is matched whole from 2 folded characters, and by its first dotted label
+  from 2 (`first` of `first.last`), as on every export surface.
 
   What happens to a match:
   - an id, token or desktop fact holding one is digested;
@@ -211,7 +214,13 @@ set's declared fixture digest, and U's desktop facts. It writes one directory:
     `hostname` or `identity`, with a location, never the value);
   - free text is always digested;
   - enum values, digests and content-addressed names are exempt;
-  - `validateContainer` applies the same check to episodes, records and the manifest.
+  - `validateContainer` applies the same check to episodes, records and the manifest;
+  - a field is looked up by its real path, so a schema key holding a configured string
+    (`task` holds `as`, `taskSetVersion` holds `on`) hides nothing under it (#609 round 2);
+  - a key at a path the episode's or record's JSON schema names, of any type, is not itself
+    checked; a key at any other path is checked like a value (#609 round 3);
+  - in the manifest, the schema's key names and the exporter's own constants are exempt, and the
+    exporter checks every other manifest string by the same rule before writing.
 - **Key and app names** (F1, lead ruling 2026-11-26 22:18Z) are written verbatim only from a
   closed vocabulary: a known key or key combination (`KNOWN_KEYS`) or a registered app id
   (`REGISTERED_APPS`: `localc`, `lowriter`, `soffice`, `libreoffice`, `scalc`, `swriter`).
