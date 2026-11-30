@@ -17,7 +17,6 @@
  */
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import {
   evaluateOsworldPlumbingRun,
   formatOsworldPlumbingReport,
@@ -28,6 +27,7 @@ import {
 } from "../src/benchmark/upstream/plumbing.ts";
 import { REASON_CODES } from "../src/gate/api.ts";
 import { gateDecisionCodes } from "../src/pilot/plumbing.ts";
+import { isEntryPoint } from "./entry-point.ts";
 
 /** The gate code vocabulary and decision rule the check uses (the Windows check's). */
 export const PLUMBING_GATE_CODES: PlumbingGateCodes = {
@@ -89,5 +89,5 @@ export function runOsworldPlumbingCli(
   return 0;
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href)
+if (isEntryPoint(import.meta.url))
   process.exit(runOsworldPlumbingCli(process.argv.slice(2), (s) => process.stdout.write(s)));
