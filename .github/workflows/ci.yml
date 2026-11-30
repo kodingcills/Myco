@@ -269,11 +269,12 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2]
-    # #1011 (Tiffany's #838 decision, option a): pull_request runs use Intel `macos-13`, a
-    # separate pool from the capacity-constrained arm64 one; pushes to main and manual runs
-    # keep `macos-latest` (arm64). The job names keep `(macos-latest)`, so `check-macos`
-    # still reports the required `check (macos-latest)`. Trade-off: slower, x86_64 not arm64.
-    runs-on: ${{ github.event_name == 'pull_request' && 'macos-13' || 'macos-latest' }}
+    # #1011 (Tiffany's #838 decision, option a): pull_request runs use Intel `macos-15-intel`
+    # (the older Intel image is retired), a pool separate from the constrained arm64 one;
+    # pushes to main and manual runs keep `macos-latest` (arm64). The job names keep
+    # `(macos-latest)`, so `check-macos` still reports the required `check (macos-latest)`.
+    # Trade-off: slower, x86_64 not arm64.
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-latest' }}
     # The original 15 again (#747 step 1 had raised the unsharded job to 25).
     timeout-minutes: 15
     env:

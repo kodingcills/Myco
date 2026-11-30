@@ -166,18 +166,18 @@ class Violations(unittest.TestCase):
 
     def test_event_conditional_runner_checks_both_labels(self):
         # #1011: the one conditional form resolved; each branch must be a hosted label.
-        expr = "runs-on: ${{ github.event_name == 'pull_request' && 'macos-13' || 'macos-latest' }}"
+        expr = "runs-on: ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-latest' }}"
         code, res, err = check(mutate("runs-on: ubuntu-24.04", expr))
         self.assertEqual((code, err, res.violations), (0, "", []))
-        self.assertRule(mutate("runs-on: ubuntu-24.04", expr.replace("'macos-13'", "'tiffany-mac'")), "runner")
+        self.assertRule(mutate("runs-on: ubuntu-24.04", expr.replace("'macos-15-intel'", "'tiffany-mac'")), "runner")
         self.assertRule(mutate("runs-on: ubuntu-24.04", expr.replace("'macos-latest'", "'self-hosted'")), "runner")
 
     def test_other_conditional_runner_expressions_stay_unresolvable(self):
         for expr in (
-            "${{ inputs.os == 'x' && 'macos-13' || 'macos-latest' }}",
+            "${{ inputs.os == 'x' && 'macos-15-intel' || 'macos-latest' }}",
             "${{ github.event_name == 'pull_request' && inputs.runner || 'macos-latest' }}",
-            "${{ github.event_name == 'pull_request' && 'macos-13' || inputs.runner }}",
-            "${{ github.event_name == 'pull_request' && 'macos-13' }}",
+            "${{ github.event_name == 'pull_request' && 'macos-15-intel' || inputs.runner }}",
+            "${{ github.event_name == 'pull_request' && 'macos-15-intel' }}",
         ):
             violations = self.assertRule(mutate("runs-on: ubuntu-24.04", f"runs-on: {expr}"), "runner")
             self.assertTrue(any("cannot resolve" in v for v in violations), (expr, violations))

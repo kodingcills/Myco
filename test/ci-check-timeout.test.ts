@@ -8,7 +8,8 @@
  * 15 for `check (ubuntu-latest)` and each macOS shard, 5 for the reporting job, which
  * only reads a result. This pins those values, the matrices that produce the required
  * names, and the shard count against the `--shard` the test step passes. #1011 (Tiffany's
- * #838 decision, option a) moves the shards to Intel `macos-13` on pull_request runs only,
+ * #838 decision, option a) moves the shards to Intel `macos-15-intel` (`macos-13` is
+ * retired) on pull_request runs only,
  * under the unchanged names; this pins that runner expression too. The workflow
  * logic itself (partition, step equality, aggregation) is executed in
  * test/ci-hygiene/test_ci_plan.py.
@@ -56,9 +57,9 @@ function jobField(job: string, key: string): string {
 /** A GitHub Actions expression `${{ body }}`, built so the source has no `${` in a plain string. */
 const gha = (body: string) => `\${{ ${body} }}`;
 
-/** #1011: the shards' runner, Intel `macos-13` on pull_request runs, `macos-latest` otherwise. */
+/** #1011: the shards' runner, Intel `macos-15-intel` on pull_request runs, `macos-latest` otherwise. */
 const MACOS_SHARD_RUNS_ON = gha(
-  "github.event_name == 'pull_request' && 'macos-13' || 'macos-latest'",
+  "github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-latest'",
 );
 
 describe("required check jobs: names and timeouts (#747, #757)", () => {
@@ -90,18 +91,21 @@ describe("required check jobs: names and timeouts (#747, #757)", () => {
     expect(shards).toContain('--shard "$SHARD/$SHARDS"');
   });
 
-  it("runs the shards on Intel macos-13 for pull_request only, keeping the required name (#1011)", () => {
+  it("runs the shards on Intel macos-15-intel for pull_request only, keeping the required name (#1011)", () => {
     // Tiffany's #838 decision, option (a). The runner label never reaches a check name:
     // the shards keep `(macos-latest)` and `check-macos` reports from its own matrix.
     expect(jobField(shards, "runs-on")).toBe(MACOS_SHARD_RUNS_ON);
     expect(jobField(shards, "name")).toContain("(macos-latest)");
-    expect(jobField(shards, "name")).not.toContain("macos-13");
+    expect(jobField(shards, "name")).not.toContain("macos-15-intel");
     expect(jobField(macos, "name")).toBe(`check (${gha("matrix.os")})`);
     expect(macos).toMatch(/^ {8}os: \[macos-latest\]$/m);
-    // Nothing else in the workflow moves to macos-13.
-    expect(CI.split("macos-13").length - 1).toBe(2);
+    // Nothing else in the workflow moves to macos-15-intel, and the retired macos-13 is gone.
+    expect(CI.split("macos-15-intel").length - 1).toBe(2);
+    expect(CI).not.toContain("macos-13");
     const lines = CI.split("\n");
-    const at = lines.findIndex((l) => l.startsWith("    runs-on: ") && l.includes("macos-13"));
+    const at = lines.findIndex(
+      (l) => l.startsWith("    runs-on: ") && l.includes("macos-15-intel"),
+    );
     expect(lines.slice(Math.max(0, at - 5), at).join("\n")).toContain("#1011");
   });
 
