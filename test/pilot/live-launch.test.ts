@@ -14,6 +14,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { getCurrentTest } from "vitest/suite";
 import type { CuaOutcome } from "../../src/baseline/c1.ts";
 import type { HcuGui } from "../../src/baseline/hcu-shell/trial.ts";
 import { scriptedDocument } from "../../src/benchmark/r1-dryrun.ts";
@@ -1496,6 +1497,14 @@ describe("round 3, R2-D3a/b: quota wording stops with exit 7 on plain stdout and
   });
 });
 
+/**
+ * #747 / #757: tests that run dozens of full fake launches. Each is under 1 s alone, but
+ * passed vitest's default 5 s on a loaded macOS runner. 60 s is over 100 times the alone
+ * time, so load cannot reach it, and a real hang still fails within a minute. Each test
+ * asserts the timeout in force, so dropping the explicit value fails the test.
+ */
+const LOAD_TIMEOUT_MS = 60_000;
+
 describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and Unicode whitespace, stop with exit 7", () => {
   const launchWith = async (output: { stdout: string; stderr?: string; code?: number }) => {
     const out = tmp();
@@ -1570,11 +1579,14 @@ describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and
         ]).toEqual([phrase, line, decidedAs(claim)]);
   });
 
-  // Split per phrase (#607 round 1, D1): each phrase's matrix is one test, well inside the
-  // default timeout on the macOS runner. The matrix itself is unchanged.
+  // Split per phrase (#607 round 1, D1): each phrase's matrix is one test. Before the split
+  // these were the tests at lines 1364 and 1384 that passed vitest's default 5 s on a loaded
+  // macOS runner (run 45939059638, #747). Each is well under 1 s alone; LOAD_TIMEOUT_MS
+  // (#757) is the same 60 s the #611 cases below use. The matrix itself is unchanged.
   it.each(USAGE_LIMIT_PHRASES)(
     "S2: %s with each Unicode whitespace, on stderr, on plain stdout and as a claimless clean result: exit 7",
     async (phrase) => {
+      expect(getCurrentTest()?.timeout).toBe(60_000);
       for (const [name, sp] of UNICODE_SPACES) {
         const t = spaced(phrase, sp);
         for (const [shape, output] of [
@@ -1592,11 +1604,13 @@ describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and
           ]);
       }
     },
+    LOAD_TIMEOUT_MS,
   );
 
   it.each(USAGE_LIMIT_PHRASES)(
     "S2: %s, spaced, with a claim line on a clean result stays the agent's outcome",
     async (phrase) => {
+      expect(getCurrentTest()?.timeout).toBe(60_000);
       for (const [name, sp] of UNICODE_SPACES) {
         const t = spaced(phrase, sp);
         expect([
@@ -1611,6 +1625,7 @@ describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and
         ]).toEqual([phrase, name, decidedAs("not-done")]);
       }
     },
+    LOAD_TIMEOUT_MS,
   );
 
   it("negatives: 401/403/429 task data with NBSP (in the result or on stderr) stays the agent's outcome", async () => {
@@ -1818,6 +1833,8 @@ describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and
   it.each(FOLDED_CLAIM_LINES)(
     "#611: claim line %s is read as the claim, with and without quota, billing or auth wording in the text and on stderr",
     async (_name, line, claim) => {
+      // The tests at lines 1670 and 1691 of #747 (runs 45987712262, 45980998194).
+      expect(getCurrentTest()?.timeout).toBe(60_000);
       expect(await launchWith({ stdout: resultJson(`Edited.\n${line}`), code: 0 })).toEqual(
         decidedAs(claim),
       );
@@ -1831,7 +1848,7 @@ describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and
     },
     // Dozens of full fake launches per case: well under 1 s here, but past vitest's default
     // 5 s on a loaded macOS runner (check (macos-latest) on #692). Assertions unchanged.
-    60_000,
+    LOAD_TIMEOUT_MS,
   );
 
   it.each(NON_CLAIM_LINES)(
