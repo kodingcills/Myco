@@ -75,6 +75,11 @@ Read AGENTS.md too; it is imported here:
 - No paid API, VM, container or live model runs unless your brief explicitly assigns them.
 - VM work runs only under the VM lock, one job at a time.
 - Tests use fakes: no network, no live model, no paid API.
+- **Agent models: Claude only** (Tiffany, 2026-11-30, standing).
+  - Builders and owners run on Claude Opus 5.5.
+  - Verifiers run on Claude Fable; verification that needs attack code runs on a fresh Claude Opus 5.5 verifier.
+  - Never use, delegate to or fall back to Antigravity/Gemini, Codex, CheaperInference or a paid API for Myco work.
+  - If Claude nears its usage limit, the coordinator runs critical-path work first, queues the rest and reports. It never switches providers.
 
 ## 8. Issues and follow-ups
 
