@@ -410,10 +410,17 @@ command per call. Never chain the checks into one compound command (joined with 
 pipe, or wrapped in a subshell): an agent harness's permission layer can refuse a compound
 command as a whole, and then nothing in it runs. The preflight has **no token-file probe**. Do
 not test for, list, stat or read the deploy token file (`--token-file PATH`, `MYCO_TOKEN_OUT`,
-`~/.myco-token`) in any form: the deploy after each reset writes it, and trial 1 is the check
-(the run stops on its first `transport-error`, `auth` or `billing` fault). If a tool or the
-harness refuses a preflight command, stop and report the refusal verbatim. Never reword, split
-or encode the command to get past it.
+`~/.myco-token`) in any form: the deploy after each reset writes it, and trial 1 is the check.
+What stops on that first fault: the one plumbing trial (#756), which `launch` requires before
+any measured trial (`--plumbing-dir`), stops on its first harness fault of any class,
+`transport-error` included (a bad token file shows up as a `transport-error`). The measured
+`launch` itself stops at once only on `auth`, `billing` or `api-key` (exit 5); a
+`transport-error` re-runs the trial in place and stops the run only when the next fault is
+identical (exit 6, `repeat-failure`). On the measured run, an abort on the first
+`transport-error` is the operator's watchdog (lead ruling 08:19Z on #659), not `launch`. If a
+check exits non-zero, the preflight has failed: do not launch. If a tool or the harness refuses
+a preflight command, stop and report the refusal verbatim. Never reword, split or encode the
+command to get past it.
 
 0. The launch gate above exits 0 for the commit you launch from.
 1. The lead has approved the pilot launch. The R1 runner has no GO file of its own; the

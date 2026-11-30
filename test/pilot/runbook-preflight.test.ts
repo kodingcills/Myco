@@ -8,6 +8,8 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { plumbingLaunchRefusals } from "../../src/pilot/plumbing.ts";
+import { ApiKeyPathFault, HarnessFault, stopCodeOf } from "../../src/pilot/runner.ts";
 import { ROOT } from "./helpers.ts";
 
 const RUNBOOK = "docs/benchmark/pilot-runbook.md";
@@ -20,11 +22,12 @@ function preflightSection(runbook: string): string {
   return runbook.slice(start, end < 0 ? undefined : end);
 }
 
-/** Every inline code span and fenced code line in a Markdown fragment. */
+/** Every inline code span and fenced code line (backtick or tilde fence) in a Markdown fragment. */
 function codeSnippets(md: string): string[] {
   const out: string[] = [];
   let rest = md;
-  for (const fence of md.match(/```[^\n]*\n[\s\S]*?```/g) ?? []) {
+  for (const m of md.matchAll(/(`{3,}|~{3,})[^\n]*\n[\s\S]*?\1/g)) {
+    const fence = m[0];
     out.push(...fence.split("\n").slice(1, -1));
     rest = rest.replace(fence, "");
   }
@@ -35,13 +38,27 @@ function codeSnippets(md: string): string[] {
 /** A snippet that runs something: it starts with a command word or a script path. */
 const COMMAND_START =
   /^(?:(?:npx|node|pnpm|env|printenv|test|stat|ls|cat|head|tail|grep|git|sh|bash|claude|cut|wc|find|file)(?:\s|$)|\[|scripts\/|\.\/|\(|\{)/;
-/** A chaining operator anywhere, or a snippet wrapped in a subshell or group (`(…)`, `{ …; }`). */
-const COMPOUND = /&&|\|\||;|\||\$\(|`|^[({]/;
+/**
+ * A chaining operator anywhere (`&&`, `||`, `;`, a pipe, a background `&`, a command
+ * substitution), a snippet wrapped in a subshell or group (`(…)`, `{ …; }`), or a shell handed a
+ * command string (`bash -c "…"`, `eval`), which can run any number of commands in one call.
+ */
+const COMPOUND = /&|\|\||;|\||\$\(|`|^[({]|\b(?:ba|z|da|k)?sh\s+-\w*c\b|(?:^|\s)eval\s/;
 /** A bare chaining operator named in prose (the "How to run" paragraph names `&&` and `;`). */
-const BARE_OPERATOR = /^(?:&&|\|\||;|\||\$\(\))$/;
+const BARE_OPERATOR = /^(?:&&|&|\|\||;|\||\$\(\))$/;
 const TOKEN_FILE = /token/i;
-/** The deploy token file, under each name the runbook gives it. */
-const TOKEN_FILE_NAME = /myco-token|MYCO_TOKEN_OUT|token-file/;
+/**
+ * The deploy token file, under each name the runbook gives it, and any path under the
+ * `~/.myco-` prefix (a glob such as `~/.myco-*` reaches the token file without naming it).
+ */
+const TOKEN_FILE_NAME = /myco-token|MYCO_TOKEN_OUT|token-file|\.myco-/;
+/**
+ * A listing of the environment, in any of the forms AGENTS.md names as blocked: bare `env` or
+ * `printenv`, `export -p`, `set`, `declare -x`/`-p`, `typeset -x`, `compgen -e`/`-v`, and
+ * `/proc/…/environ`.
+ */
+const ENV_LISTING =
+  /^(?:env|printenv|set)(?:\s|$)|(?:^|\s)export\s+-p\b|(?:^|\s)(?:declare|typeset)\s+-\w*[xp]\b|(?:^|\s)compgen\s+-\w*[ev]\b|\/environ\b/;
 /** The only shapes in which the preflight may name the token file: the bare names. */
 const TOKEN_FILE_BARE = new Set(["--token-file PATH", "MYCO_TOKEN_OUT", "~/.myco-token"]);
 
@@ -65,6 +82,11 @@ function tokenFileProbes(section: string): string[] {
       (TOKEN_FILE_NAME.test(s) && !TOKEN_FILE_BARE.has(s)) ||
       (COMMAND_START.test(s) && TOKEN_FILE.test(s)),
   );
+}
+
+/** Snippets in the preflight that list the environment (the dropped item 2 check, any form). */
+function envListings(section: string): string[] {
+  return codeSnippets(section).filter((s) => ENV_LISTING.test(s));
 }
 
 const flat = (s: string) => s.replace(/\s+/g, " ");
@@ -96,6 +118,39 @@ describe("#659: the pilot runbook's preflight", () => {
     expect(tokenFileProbes(section)).toEqual([]);
   });
 
+  it("says what stops the run on the first fault, and it matches what `launch` does (D1)", () => {
+    const text = flat(section);
+    // The false claim of round 1: `launch` does not stop on its first transport-error.
+    expect(text).not.toMatch(/run stops on (?:its|the) first `?transport-error/);
+    // The plumbing trial stops on any first harness fault, and `launch` requires one.
+    expect(text).toContain(
+      "the one plumbing trial (#756), which `launch` requires before any measured trial (`--plumbing-dir`), stops on its first harness fault of any class, `transport-error` included",
+    );
+    expect(
+      plumbingLaunchRefusals(undefined, {
+        planSha256: "0".repeat(64),
+        trialBase: "b",
+        outDir: "o",
+      }),
+    ).toEqual([expect.stringContaining("--plumbing-dir")]);
+    // The plumbing run's stop on a failed deploy (a transport-error) is held by
+    // test/pilot/live-launch.test.ts "a harness fault is the plumbing check's answer".
+    // The measured `launch`: a stop code only for auth, billing and api-key; a transport-error
+    // has none, so it re-runs in place and stops only on an identical repeat.
+    expect(text).toContain(
+      "The measured `launch` itself stops at once only on `auth`, `billing` or `api-key` (exit 5); a `transport-error` re-runs the trial in place and stops the run only when the next fault is identical (exit 6, `repeat-failure`).",
+    );
+    expect(stopCodeOf(new HarnessFault("auth", "x"))).toBe("auth");
+    expect(stopCodeOf(new HarnessFault("billing", "x"))).toBe("billing");
+    expect(stopCodeOf(new ApiKeyPathFault("x"))).toBe("api-key");
+    expect(stopCodeOf(new HarnessFault("transport-error", "x"))).toBeNull();
+    expect(text).toContain(
+      "On the measured run, an abort on the first `transport-error` is the operator's watchdog (lead ruling 08:19Z on #659), not `launch`.",
+    );
+    // N2: with no `&&` left, the runbook says what a failing check means.
+    expect(text).toContain("If a check exits non-zero, the preflight has failed: do not launch.");
+  });
+
   it("drops the operator's names-only environment check: `launch` re-checks names, lock and concurrency", () => {
     const text = flat(section);
     expect(text).toContain(
@@ -105,7 +160,7 @@ describe("#659: the pilot runbook's preflight", () => {
       "because `launch` re-checks the credential names, the VM lock (item 8) and the concurrency (item 9) itself.",
     );
     // The dropped check: no environment listing of any kind is left in the preflight.
-    for (const s of codeSnippets(section)) expect(s, s).not.toMatch(/^(?:env|printenv)\b/);
+    expect(envListings(section)).toEqual([]);
     expect(section).not.toContain("env | cut");
   });
 
@@ -141,6 +196,47 @@ describe("#659: the pilot runbook's preflight", () => {
       "du -b ~/.myco-token",
       'readlink -f "$MYCO_TOKEN_OUT"',
     ]);
+    // Round 2 (verifier mutants V1, V2, V3, V6, V8): a background `&`, a tilde fence holding the
+    // refused 2026-11-27 command, `export -p`, a glob under `~/.myco-`, a shell command string.
+    const round2 = [
+      "1. `npx vitest run test/pilot & npx tsx scripts/m2-r1-pilot.ts config`",
+      "~~~sh",
+      "npx tsx scripts/m2-r1-pilot.ts config && npx vitest run test/pilot && test -f ~/.myco-token",
+      "~~~",
+      "2. Check with `export -p`",
+      "3. `ls -l ~/.myco-*`",
+      '4. `bash -c "npx tsx scripts/m2-r1-pilot.ts config',
+      '   npx vitest run test/pilot"`',
+    ].join("\n");
+    expect(compoundCommands(round2)).toEqual([
+      "npx tsx scripts/m2-r1-pilot.ts config && npx vitest run test/pilot && test -f ~/.myco-token",
+      "npx vitest run test/pilot & npx tsx scripts/m2-r1-pilot.ts config",
+      'bash -c "npx tsx scripts/m2-r1-pilot.ts config npx vitest run test/pilot"',
+    ]);
+    expect(tokenFileProbes(round2)).toEqual([
+      "npx tsx scripts/m2-r1-pilot.ts config && npx vitest run test/pilot && test -f ~/.myco-token",
+      "ls -l ~/.myco-*",
+    ]);
+    expect(envListings(round2)).toEqual(["export -p"]);
+    // Every environment listing AGENTS.md names, and none of the plain checks.
+    const dumps = [
+      "`env`",
+      "`printenv -0`",
+      "`set`",
+      "`declare -x`",
+      "`typeset -x`",
+      "`compgen -e`",
+      "`cat /proc/self/environ`",
+    ].join(" ");
+    expect(envListings(dumps)).toEqual([
+      "env",
+      "printenv -0",
+      "set",
+      "declare -x",
+      "typeset -x",
+      "compgen -e",
+      "cat /proc/self/environ",
+    ]);
     // Plain single commands, bare names and bare operators pass, including names that merely
     // contain "token" or start like a listed command word.
     const good =
@@ -148,5 +244,8 @@ describe("#659: the pilot runbook's preflight", () => {
       "`MYCO_TOKEN_OUT` `ANTHROPIC_AUTH_TOKEN` `MYCO_AGENT_TOKEN` `testing-notes.md`";
     expect(compoundCommands(good)).toEqual([]);
     expect(tokenFileProbes(good)).toEqual([]);
+    expect(envListings(good)).toEqual([]);
+    expect(envListings("`settings.json` `environment` `MYCO_GUEST_WHEELS` `&`")).toEqual([]);
+    expect(compoundCommands("`&`")).toEqual([]);
   });
 });
