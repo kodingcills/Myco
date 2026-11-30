@@ -97,7 +97,15 @@ export async function main(
           filter,
           ...(identityFile === null ? {} : { identity: { identityFile } }),
         });
-        if (key !== null) writeFileSync(sealPathOf(out), `${sealDataset(out, key)}\n`);
+        // `wx`: the write itself refuses an existing seal file (#599 N2), not only the check above.
+        if (key !== null) {
+          const seal = sealDataset(out, key);
+          try {
+            writeFileSync(sealPathOf(out), `${seal}\n`, { flag: "wx" });
+          } catch {
+            throw new Error("export refused: the seal file already exists");
+          }
+        }
         io.stdout.write(
           `exported ${manifest.counts.episodes} episode(s), ${manifest.counts.blobs} blob(s); dataset ${manifest.datasetSha256}\n`,
         );

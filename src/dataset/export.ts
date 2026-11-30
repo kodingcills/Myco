@@ -771,12 +771,16 @@ export class ContainerSealError extends Error {
  * `containerHashLedger` requires it. The key is loaded at the point of use (`loadSealKey(path)`).
  */
 export function sealContainer(dir: string, key: SealKey, hygiene?: HygieneOptions): string {
-  if (validateContainer(dir, hygiene).length > 0)
+  const read = new Map<string, Buffer>();
+  const manifestBytes =
+    validateContainerBytes(dir, hygiene, read).length > 0 ? undefined : read.get("manifest.json");
+  if (manifestBytes === undefined)
     throw new ContainerSealError(
       "CONTAINER_SEAL_INVALID",
       "seal refused: the container is invalid",
     );
-  return sealArtifact(key, CONTAINER_SEAL_DOMAIN, readFileSync(join(dir, "manifest.json")));
+  // The manifest bytes that validated (#599 N3), not a second read.
+  return sealArtifact(key, CONTAINER_SEAL_DOMAIN, manifestBytes);
 }
 
 /** The harness key and the seal it wrote for the container (`sealContainer`). */
@@ -813,28 +817,52 @@ export function containerHashLedger(
     !sealHolds(seal.key, CONTAINER_SEAL_DOMAIN, sealedBytes, String(seal.seal))
   )
     throw new ContainerSealError("CONTAINER_SEAL", "hash ledger refused: the seal does not hold");
-  const problems = validateContainer(dir, hygiene);
+  // One read of every file (#599 N3): the validator checks the sealed manifest bytes and records
+  // the bytes of `records.jsonl` and each episode file in `read`; the ledger below is built from
+  // exactly those bytes, never a re-read, so a file swapped on disk after the check is never used.
+  const read = new Map<string, Buffer>([["manifest.json", sealedBytes]]);
+  const problems = validateContainerBytes(dir, hygiene, read);
   if (problems.length > 0)
     throw new Error(`hash ledger refused: the container is invalid (${problems[0]})`);
-  const lines = readFileSync(join(dir, "records.jsonl"), "utf8")
+  const checked = (rel: string): string => {
+    const bytes = read.get(rel);
+    if (bytes === undefined) throw new Error("hash ledger refused: a file was not checked");
+    return bytes.toString("utf8");
+  };
+  const lines = checked("records.jsonl")
     .split("\n")
     .filter((l) => l.length > 0)
     .map((l) => JSON.parse(l) as { episode: { file: string } });
-  const episodes = lines.map(
-    (r) => JSON.parse(readFileSync(join(dir, r.episode.file), "utf8")) as Episode,
-  );
+  const episodes = lines.map((r) => JSON.parse(checked(r.episode.file)) as Episode);
   return hashLedgerOf(episodes, lines);
 }
 
 export function validateContainer(dir: string, hygiene?: HygieneOptions): string[] {
+  return validateContainerBytes(dir, hygiene, new Map());
+}
+
+/**
+ * `validateContainer` over the bytes in `read` (#599 N3): a file already in `read` is checked
+ * from those bytes and never read from disk; every other file the check reads is put in `read`.
+ * A caller that uses `read` afterwards uses exactly the bytes that were checked.
+ */
+function validateContainerBytes(
+  dir: string,
+  hygiene: HygieneOptions | undefined,
+  read: Map<string, Buffer>,
+): string[] {
   try {
-    return checkContainer(dir, hygiene);
+    return checkContainer(dir, hygiene, read);
   } catch {
     return ["VALIDATOR_ERROR $"];
   }
 }
 
-function checkContainer(dir: string, hygiene?: HygieneOptions): string[] {
+function checkContainer(
+  dir: string,
+  hygiene: HygieneOptions | undefined,
+  read: Map<string, Buffer>,
+): string[] {
   const problems: string[] = [];
   // This machine's identity (always), the caller's and the identity file's, by substring in every
   // verbatim field (joined forms included); plus the exporter's own leak scan.
@@ -875,8 +903,12 @@ function checkContainer(dir: string, hygiene?: HygieneOptions): string[] {
   };
   const readText = (rel: string, label: string): string | null => {
     if (!plain(rel, "file", label)) return null;
+    const held = read.get(rel);
+    if (held !== undefined) return held.toString("utf8");
     try {
-      return readFileSync(join(dir, rel), "utf8");
+      const bytes = readFileSync(join(dir, rel));
+      read.set(rel, bytes);
+      return bytes.toString("utf8");
     } catch {
       problems.push(`MISSING ${label}`);
       return null;
