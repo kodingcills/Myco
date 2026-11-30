@@ -38,15 +38,19 @@
  * `JSON.stringify`, `String`) and the value `undefined`. Every marker is read as an own member
  * (`Object.hasOwn`), never from a prototype.
  *
- * **What proves it.** A recording proxy pins the members of the input the guard reads.
- * `test/capability/analysis-guard.test.ts` (G5) pins, from the source: the text of every
- * member read, every use of a module-level name and every built-in; every function's parameter
- * list and every local declaration, by the function it is in; every member read by the
- * function it is in; and each exported function's arity. So a new input flag (a parameter), a
- * new local object, or a listed read moved to another function fails G5. G5 does not pin
- * which value a listed read returns at run time: a change to `Object.prototype` made outside
- * this module is not tested. Every other edit to this file is caught by the SHA-256 pin in each
- * adopting pre-registration.
+ * **What proves it.** The proof that the guard has no switch is this reviewed source at the
+ * SHA-256 that each adopting pre-registration pins: any edit to this file changes that hash.
+ * The tests are tripwires for the forms they list, not a proof. A recording proxy records which
+ * members the guard reads from the objects and arrays of one test input (the input, the
+ * pre-registration and its `ratification`, the `packs` and `rows` arrays, the two pending lists,
+ * each pack, file and row), on that input only. `test/capability/analysis-guard.test.ts` (G5)
+ * lists, from the source: the text of every member read, every use of a module-level name and
+ * every built-in; every function's parameters and local declarations, by function; every member
+ * read by function, also counted; every call to `own`, `member`, `isRecord`, `Object.hasOwn` and
+ * `Array.isArray` with its argument texts, counted by function; and each export's arity. G5 does
+ * not pin what a listed read or call returns at run time (for example after an outside change
+ * to `Object.prototype`), nor any edit outside those forms (a changed constant, condition or
+ * control flow); only the SHA-256 pin covers those.
  *
  * This module imports nothing (in particular nothing from `src/gate`: the grader-side
  * analysis never shares code with the gate), so a track's pre-registration pins it with one

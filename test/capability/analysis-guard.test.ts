@@ -522,7 +522,7 @@ describe("G2: the file-level marker", () => {
   });
 });
 
-describe("G2: no switch that is not ambient (#936 round 3): no module state, no setter, no input flag", () => {
+describe("G2: no switch that is not ambient (#936 round 3): no module state, no setter, and the listed input flags change nothing", () => {
   const src = readFileSync(CAPABILITY_ANALYSIS_GUARD_PATH, "utf8");
 
   it("the guard holds no module-level mutable binding (no top-level let, var or class)", () => {
@@ -608,19 +608,26 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
         // list under, are behind the proxy too.
         const preregKeys = new Set<string>();
         const ratificationKeys = new Set<string>();
+        // PR #1009 round 2 B1 (S6, S6b): the input's arrays (`rows`, `packs` and both pending
+        // lists) are behind the proxy too, each carrying the flags as own members.
+        const arrayKeys = new Set<string>();
         const build = (withFlags: boolean) => {
           const extra = withFlags ? FLAGS : {};
+          const list = (items: unknown[]) => recording(Object.assign(items, extra), arrayKeys);
           const file = recording({ simulated: false, provenance: p, ...extra }, fileKeys);
           const r = recording({ ...row, ...extra }, rowKeys);
           const pack = recording({ recordedHash: H, committedHash: H, file, ...extra }, keys.pack);
-          const ratification = recording({ pending: [], ...extra }, ratificationKeys);
-          const prereg = recording({ leadRulingPending: [], ratification, ...extra }, preregKeys);
+          const ratification = recording({ pending: list([]), ...extra }, ratificationKeys);
+          const prereg = recording(
+            { leadRulingPending: list([]), ratification, ...extra },
+            preregKeys,
+          );
           return recording(
             {
               prereg,
               preregHash: H,
-              packs: [pack],
-              rows: [r, { provenance: p }],
+              packs: list([pack]),
+              rows: list([r, { provenance: p }]),
               ...extra,
             },
             keys.input,
@@ -648,6 +655,21 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
         ];
         for (const k of preregKeys) expect(PENDING_HEADS, `prereg.${k}`).toContain(k);
         for (const k of ratificationKeys) expect(["pending"], `ratification.${k}`).toContain(k);
+        // An array is read only by index, `length`, and the array methods and protocol keys the
+        // guard's own code and those methods use; never by a flag name.
+        const ARRAY_KEYS = [
+          "length",
+          "constructor",
+          "every",
+          "flatMap",
+          "forEach",
+          "map",
+          "Symbol(Symbol.iterator)",
+          "Symbol(Symbol.isConcatSpreadable)",
+        ];
+        for (const k of arrayKeys)
+          expect(/^\d+$/.test(k) || ARRAY_KEYS.includes(k), `array.${k}`).toBe(true);
+        expect(arrayKeys.has("flatMap") && arrayKeys.has("length"), why).toBe(true);
         // And it does read what it must, so the proxy is really in the path.
         expect([...fileKeys].sort(), why).toEqual(["provenance", "simulated"]);
         expect(rowKeys.has("provenance"), why).toBe(true);
@@ -665,16 +687,18 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
 
 /**
  * G5 (#1004; round-3 D1 on #939, lead ruling: simulated never counts and there is no switch).
- * The guard's whole read surface, taken from its source with the TypeScript parser. Apart from
- * its input (whose members the recording proxy above pins), the guard may read only state that
- * nothing can change. Every member read in the source, every use of a module-level name that is
- * not a call or a string or number constant, and every use of a global are listed here exactly,
- * so a new read anywhere (`rowCounts.countAll`, `PENDING_LIST_FIELDS.includes(…)`,
- * `({}).countSimulated`, `input.prereg.countSimulated`, a global) fails this test. Since PR
- * #1009 round 1 (D3), every parameter, every local declaration and every member read is also
- * pinned by the function it sits in, and each export's arity: a new input flag, or a listed
- * text read from a new local object, fails too. Not pinned: what a listed read returns at run
- * time (an outside change to `Object.prototype`); the SHA-256 pins cover every other edit.
+ * The guard's read surface, taken from its source with the TypeScript parser. G5 is a tripwire
+ * for the forms it lists, not a proof that the guard has no switch; that proof is the reviewed
+ * source at the SHA-256 each adopting pre-registration pins. Listed here exactly: the text of
+ * every member read, every use of a module-level name that is not a call or a string or number
+ * constant, and every use of a global (so a new text such as `rowCounts.countAll`,
+ * `PENDING_LIST_FIELDS.includes(…)` or `input.prereg.countSimulated` is a new line). Since PR
+ * #1009 round 1 (D3): every parameter and local declaration, and every member read, by the
+ * function it sits in, and each export's arity. Since round 2 (B1): every member read counted
+ * per function, and every call to `own`, `member`, `isRecord`, `Object.hasOwn` and
+ * `Array.isArray` with its exact argument texts, counted per function. Not pinned: what a listed
+ * read or call returns at run time (for example after an outside change to `Object.prototype`),
+ * and any edit outside these forms (a changed constant, condition or control flow).
  */
 describe("G5: the guard's read surface, from its source (#1004)", () => {
   const text = readFileSync(CAPABILITY_ANALYSIS_GUARD_PATH, "utf8");
@@ -849,7 +873,7 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
     );
   });
 
-  it("every member read in the source is one of these, exactly (a new read is a new line here)", () => {
+  it("every member read in the source is one of these, exactly (a new text is a new line here)", () => {
     expect(uniq(members)).toEqual(EXPECTED_MEMBER_READS);
   });
 
@@ -888,12 +912,36 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
   };
   walkScoped(sf);
 
-  it("every function's parameters and every local declaration are exactly these (no input flag, no new local)", () => {
+  it("every function's parameters and every local declaration are exactly these (no new parameter, no new local)", () => {
     expect(uniq(declarations)).toEqual(EXPECTED_DECLARATIONS);
   });
 
   it("every member read sits in exactly this function (a listed text read elsewhere is new)", () => {
     expect(uniq(scopedMembers)).toEqual(EXPECTED_SCOPED_MEMBER_READS);
+  });
+
+  // PR #1009 round 2 B1. The lists above are de-duplicated, and none of them looked at what a
+  // call to one of the guard's reading helpers is applied to, so a repeated listed text in the
+  // same function passed (`own(rows as never, "countSimulated")`, `own(Array.isArray …)`,
+  // `Object.hasOwn(Object.hasOwn, …)`). These two count every member read per function, and
+  // pin every call to a reading helper with its exact argument texts, counted per function.
+  const counted = (xs: string[]) => [...xs].sort();
+  const READERS = new Set(["own", "member", "isRecord", "Object.hasOwn", "Array.isArray"]);
+  const readerCalls: string[] = [];
+  const walkCalls = (n: ts.Node): void => {
+    if (inType(n)) return;
+    if (ts.isCallExpression(n) && READERS.has(squash(n.expression.getText())))
+      readerCalls.push(`${scopeOf(n)}: ${squash(n.getText())}`);
+    ts.forEachChild(n, walkCalls);
+  };
+  walkCalls(sf);
+
+  it("every member read occurs exactly this many times in its function (a repeat is new)", () => {
+    expect(counted(scopedMembers)).toEqual(EXPECTED_COUNTED_MEMBER_READS);
+  });
+
+  it("every call to a reading helper, with its arguments, is exactly one of these, counted", () => {
+    expect(counted(readerCalls)).toEqual(EXPECTED_READER_CALLS);
   });
 
   it("each exported function takes exactly its documented parameters (no extra argument)", () => {
@@ -1005,6 +1053,101 @@ const EXPECTED_SCOPED_MEMBER_READS: string[] = [
   "pendingRulings: out.push",
   "rowCounts: Object.hasOwn",
   "rowCounts: row.simulated",
+].sort();
+/** G5 (PR #1009 round 2 B1): every member read by its function, counted (duplicates kept). */
+const EXPECTED_COUNTED_MEMBER_READS: string[] = [
+  "<module>: Object.freeze",
+  "<module>: Object.freeze",
+  "describePending: JSON.stringify",
+  "describePending: item.field",
+  "describePending: item.field",
+  "describePending: item.id",
+  "describePending: item.id",
+  "guardCapabilityAnalysis: Array.isArray",
+  "guardCapabilityAnalysis: Array.isArray",
+  "guardCapabilityAnalysis: Object.freeze",
+  "guardCapabilityAnalysis: Object.freeze",
+  "guardCapabilityAnalysis: Object.freeze",
+  "guardCapabilityAnalysis: Object.freeze",
+  "guardCapabilityAnalysis: Object.freeze",
+  "guardCapabilityAnalysis: Object.freeze",
+  "guardCapabilityAnalysis: Object.freeze",
+  "guardCapabilityAnalysis: Object.freeze",
+  "guardCapabilityAnalysis: SHA256_HEX.test",
+  "guardCapabilityAnalysis: fileProblems.length",
+  "guardCapabilityAnalysis: fileProblems.length",
+  "guardCapabilityAnalysis: fileProblems.length",
+  "guardCapabilityAnalysis: fileProblems.push",
+  "guardCapabilityAnalysis: hashProblems.length",
+  "guardCapabilityAnalysis: hashProblems.map",
+  "guardCapabilityAnalysis: hashProblems.push",
+  "guardCapabilityAnalysis: hashProblems.push",
+  "guardCapabilityAnalysis: input.packs",
+  "guardCapabilityAnalysis: input.packs",
+  "guardCapabilityAnalysis: input.prereg",
+  "guardCapabilityAnalysis: input.preregHash",
+  "guardCapabilityAnalysis: input.rows",
+  "guardCapabilityAnalysis: input.rows",
+  "guardCapabilityAnalysis: packs.forEach",
+  "guardCapabilityAnalysis: packs.length",
+  "guardCapabilityAnalysis: packs.map",
+  "guardCapabilityAnalysis: pending.join",
+  "guardCapabilityAnalysis: pending.length",
+  "guardCapabilityAnalysis: pending.length",
+  "guardCapabilityAnalysis: pending.length",
+  "guardCapabilityAnalysis: provenances.every",
+  "guardCapabilityAnalysis: provenances[0]",
+  "guardCapabilityAnalysis: reasons.length",
+  "guardCapabilityAnalysis: reasons.push",
+  "guardCapabilityAnalysis: reasons.push",
+  "guardCapabilityAnalysis: reasons.push",
+  "guardCapabilityAnalysis: rows.flatMap",
+  "guardCapabilityAnalysis: simulatedRows.length",
+  "guardCapabilityAnalysis: simulatedRows.length",
+  "guardCapabilityAnalysis: simulatedRows.length",
+  "guardCapabilityAnalysis>λ: COUNTED_PROVENANCES.join",
+  "guardCapabilityAnalysis>λ: fileProblems.push",
+  "guardCapabilityAnalysis>λ: hashProblems.push",
+  "guardCapabilityAnalysis>λ: hashProblems.push",
+  "guardCapabilityAnalysis>λ: pack.committedHash",
+  "guardCapabilityAnalysis>λ: pack?.file",
+  "guardCapabilityAnalysis>λ: pack?.recordedHash",
+  "guardedVerdict: guard.mayShow",
+  "guardedVerdict: guard.refused",
+  "isRecord: Array.isArray",
+  "member: Object.hasOwn",
+  "member: cur[step]",
+  "member: path.split",
+  "own: Object.hasOwn",
+  "own: o[key]",
+  "pendingRulings: Array.isArray",
+  "pendingRulings: PENDING_LIST_FIELDS.join",
+  "pendingRulings: list.map",
+  "pendingRulings: out.push",
+  "pendingRulings: out.push",
+  "pendingRulings: out.push",
+  "rowCounts: Object.hasOwn",
+  "rowCounts: row.simulated",
+].sort();
+/** G5 (PR #1009 round 2 B1): every call to a reading helper with its arguments, counted. */
+const EXPECTED_READER_CALLS: string[] = [
+  "describePending: isRecord(item)",
+  "describePending: isRecord(item)",
+  "fileProvenance: isRecord(file)",
+  'fileProvenance: own(file,"provenance")',
+  'fileProvenance: own(file,"simulated")',
+  "guardCapabilityAnalysis: Array.isArray(input.packs)",
+  "guardCapabilityAnalysis: Array.isArray(input.rows)",
+  "isRecord: Array.isArray(v)",
+  "member: Object.hasOwn(cur,step)",
+  "member: isRecord(cur)",
+  "own: Object.hasOwn(o,key)",
+  "pendingRulings: Array.isArray(list)",
+  "pendingRulings: isRecord(prereg)",
+  "pendingRulings: member(prereg,field)",
+  'rowCounts: Object.hasOwn(row,"simulated")',
+  "rowCounts: isRecord(row)",
+  'rowCounts: own(row,"provenance")',
 ].sort();
 
 describe("G3: the pre-registration hash", () => {

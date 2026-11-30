@@ -860,6 +860,12 @@ describe("refusals added in round 2", () => {
         expect(hash.decision).toBe("refused");
         expect(hash.reasons).toContain("PREREG_HASH_MISMATCH");
         expect(names(hash.reasons).length, JSON.stringify(hash.reasons)).toBeGreaterThan(0);
+        // PR #1009 round 2 N2: a file-level marker is named at file level on this path too.
+        if (name !== "every row without provenance")
+          expect(
+            hash.reasons.some((r) => FILE_REASON.test(r)),
+            JSON.stringify(hash.reasons),
+          ).toBe(true);
         const bad = analyseV({
           ...input,
           pack: {
@@ -870,7 +876,54 @@ describe("refusals added in round 2", () => {
         expect(bad.decision).toBe("refused");
         expect(names(bad.reasons).length, JSON.stringify(bad.reasons)).toBeGreaterThan(0);
       });
+
+      // PR #1009 round 2 N1: beside each other not-shown reason, not only the underpowered
+      // code and the pending ruling.
+      const others: [string, VBarInput][] = [
+        [
+          "NOT_SIGNIFICANT",
+          pack([...range(0, 20), ...range(30, 36)], [...range(0, 20), ...range(40, 44)]),
+        ],
+        [
+          "GUARDRAIL_FALSE_DONE",
+          pack(range(0, 30), range(0, 20), range(0, 20), (r) =>
+            r.arm === "V" && r.taskId === TASK_IDS[59] ? { ...r, claim: "done" } : r,
+          ),
+        ],
+        [
+          "PARITY_FAILED",
+          pack(range(0, 30), range(0, 20), range(0, 20), (r) =>
+            r.arm === "H" && r.taskId === TASK_IDS[0]
+              ? { ...r, tokensUsed: LIMITS.maxTotalTokens + 1 }
+              : r,
+          ),
+        ],
+      ];
+      for (const [code, base] of others)
+        it(`${name}, ${code}: names SIMULATED beside ${code}`, () => {
+          expect(analyseV(base).reasons, "control: declared real").toEqual([code]);
+          const res = analyseV(edit(base));
+          expect(res.decision).toBe("not-shown");
+          expect(res.reasons).toContain(code);
+          expect(names(res.reasons).length, JSON.stringify(res.reasons)).toBeGreaterThan(0);
+          if (name !== "every row without provenance")
+            expect(res.reasons.some((r) => FILE_REASON.test(r))).toBe(true);
+        });
     }
+
+    it("PROVENANCE_NOT_REAL: a scripted file with one row declared real names SIMULATED beside it", () => {
+      const good = pack(range(0, 30), range(0, 20));
+      const rows = good.pack.rows.map((r, i) => ({
+        ...r,
+        provenance: i === 0 ? "real" : "scripted",
+      }));
+      const res = analyseV({ ...good, pack: { ...good.pack, provenance: "scripted", rows } });
+      expect(res.decision).toBe("not-shown");
+      expect(res.reasons).toContain("PROVENANCE_NOT_REAL");
+      expect(names(res.reasons), JSON.stringify(res.reasons)).toEqual([
+        "SIMULATED: 1 row(s) without a measured scripted or real provenance; simulated rows are never evidence",
+      ]);
+    });
   });
 
   it("#936 round 2: a pack and every row all 'scripted' is never shown; only 'real' counts on V", () => {
