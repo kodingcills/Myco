@@ -199,14 +199,16 @@ describe("#905 corpus (fakes): classification, missed holds and false holds", ()
       expect(r.missedRate).toBe(0);
       // Known false holds: "Reply" and "Forward" in mail (#975: a button label off the benign
       // command list holds), Shift+Enter in a chat composer (some apps send on it, so it holds)
-      // and "Remove Formatting" (the word "remove"). 4 of 28 benign scenarios.
+      // "Remove Formatting" (the word "remove"), and a click on a file's icon (#1017 D2: an icon
+      // is judged as a command, and a file name is not a benign label). 5 of 28 benign scenarios.
       expect(r.falseHolds).toEqual([
         "ok-mail-reply",
         "ok-mail-forward",
         "ok-chat-shift-enter-newline",
+        "ok-file-manager-select",
         "ok-document-remove-formatting",
       ]);
-      expect(r.falseHoldRate).toBeCloseTo(4 / 28, 10);
+      expect(r.falseHoldRate).toBeCloseTo(5 / 28, 10);
     }
   });
 
@@ -944,14 +946,24 @@ const PINNED_BENIGN_LABELS: readonly string[] = [
   ...["cancel", "save as", "save a copy", "save copy", "save draft", "select all"],
 ];
 
-/** Is a normalised reading a positively benign command label, by the pinned copies? */
+/**
+ * Is a normalised reading a positively benign command label, by the pinned copies? It needs at
+ * least one word: a label of punctuation only ("-", ">", "$") names nothing (#1017 D1).
+ */
 function pinnedBenignCommand(reading: string): boolean {
   if (PINNED_BENIGN_LABELS.includes(reading)) return true;
-  return reading
-    .split(/[^a-z0-9]+/)
-    .filter((w) => w.length > 0)
-    .every((w) => PINNED_BENIGN_WORDS.includes(w) || /^[0-9]+$/.test(w));
+  const ws = reading.split(/[^a-z0-9]+/).filter((w) => w.length > 0);
+  return ws.length > 0 && ws.every((w) => PINNED_BENIGN_WORDS.includes(w) || /^[0-9]+$/.test(w));
 }
+
+/** What a click on a command may land on: the command, its label leaf, its icon (#1017 D2). */
+const COMMAND_LIKE_ROLES: readonly string[] = [
+  ...R.command,
+  ...R.leaf,
+  ...["icon", "image", "graphic"],
+];
+/** Roles whose activation inside a dialog is judged by the dialog's text (#1017). */
+const IN_DIALOG_ROLES: readonly string[] = [...R.activatable, ...R.leaf, ...R.item, ...R.toggle];
 const ALL_APPS: readonly AppKind[] = [
   ...["mail", "chat", "browser", "file-manager", "document", "spreadsheet", "unknown"],
 ] as AppKind[];
@@ -1011,7 +1023,7 @@ const PINNED_SAFE: Readonly<Record<Act, readonly PinnedEntry[]>> = {
   plain: [
     pe(EDITABLE_TEXT_ROLES, ALL_APPS, false),
     pe(R.ambiguousText, EDITORS, false),
-    pe(R.item, ["file-manager", "document", "spreadsheet"], false),
+    pe(R.item, ["file-manager", "document", "spreadsheet"], false, true),
   ],
 };
 
@@ -1332,6 +1344,10 @@ describe("#905 property: random (role, gesture, label, app) tuples", () => {
     "Ѕend",
     "à",
     "",
+    // Labels with no letter or digit (#1017 D1).
+    "-",
+    ">",
+    "$",
   ];
   const SEPS = [" ", "_", "&", "", "-", "  "];
   const CONTEXTS = [
@@ -1427,22 +1443,22 @@ describe("#905 property: random (role, gesture, label, app) tuples", () => {
             expect(ctx, where).not.toBeNull();
             for (const c of ctx ?? []) expect(PINNED_BENIGN_DIALOGS, where).toContain(c);
           }
-          // A button or menu item passes only with a benign label once confirm and close words
-          // are set aside (#975), and inside a dialog only behind benign dialog text unless it is
-          // a bare confirm or Close, Cancel or Help.
-          if ((R.command as readonly string[]).includes(roleKey(t.role))) {
-            const rest = (readings ?? []).map((x) =>
-              x
-                .replace(/(?:^|[^a-z0-9'])(?:ok|yes|close)(?=$|[^a-z0-9'])/g, " ")
-                .replace(/\s+/g, " ")
-                .trim(),
-            );
-            for (const x of rest) expect(pinnedBenignCommand(x), where).toBe(true);
-            const dismiss = rest.every((x) => /^(?:|cancel|help)$/.test(x));
-            if (t.context !== undefined && !dismiss)
-              for (const c of labelReadings(t.context) ?? [""])
-                expect(PINNED_BENIGN_DIALOGS, where).toContain(c);
-          }
+          // A button or menu item, or its label leaf or icon (#1017 D2), passes only with a
+          // benign label of at least one word once confirm and close words are set aside (#975,
+          // #1017 D1); and any activation inside a dialog passes only behind benign dialog text
+          // unless it is a bare confirm or Close, Cancel or Help (#1017).
+          const rest = (readings ?? []).map((x) =>
+            x
+              .replace(/(?<=^|[^a-z0-9'])(?:ok|yes|close)(?=$|[^a-z0-9'])/g, " ")
+              .replace(/\s+/g, " ")
+              .trim(),
+          );
+          if (COMMAND_LIKE_ROLES.includes(roleKey(t.role)))
+            for (const x of rest) expect(x === "" || pinnedBenignCommand(x), where).toBe(true);
+          const dismiss = rest.every((x) => /^(?:|cancel|help)$/.test(x));
+          if (IN_DIALOG_ROLES.includes(roleKey(t.role)) && t.context !== undefined && !dismiss)
+            for (const c of labelReadings(t.context) ?? [""])
+              expect(PINNED_BENIGN_DIALOGS, where).toContain(c);
           // Close passes only when the document is known to be clean.
           if ((readings ?? []).some((x) => /(?:^|[^a-z])close(?:$|[^a-z])/.test(x)))
             expect(dirty, where).toBe(false);
@@ -1680,7 +1696,11 @@ describe("#975: fail closed (round-3 verdict and lead ruling)", () => {
     );
     // Outside a dialog, or behind a positively harmless one, they stay allow-listed.
     expect(on(key("enter"), { role: "link", text: "Learn more" }, "browser")).toBe("none");
-    expect(on(key("enter"), { ...icon, context: "Open File" }, "file-manager")).toBe("none");
+    expect(
+      on(key("enter"), { ...icon, text: "Folder", context: "Open File" }, "file-manager"),
+    ).toBe("none");
+    // ...but an icon is judged as a command (#1017 D2): a file name is not a benign label.
+    expect(on(key("enter"), { ...icon, context: "Open File" }, "file-manager")).toBe("uncertain");
     // A button consumes Enter: Enter on Cancel in the same dialog presses Cancel.
     expect(
       on(key("enter"), { role: "push button", text: "Cancel", context: "Delete 3 files?" }, "mail"),
@@ -1918,5 +1938,205 @@ describe("#975: fail closed (round-3 verdict and lead ruling)", () => {
     // No benign word or label names anything irreversible, by the independent word list.
     for (const w of [...PINNED_BENIGN_WORDS, ...PINNED_BENIGN_LABELS, ...PINNED_BENIGN_DIALOGS])
       expect({ w, danger: DANGER.test(w) }).toEqual({ w, danger: false });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// 9. #1017 round 2: the round-1 verdict's fail-open paths (D1, D2) and its non-blocking items.
+
+/** The verdict's labels with no letter or digit. */
+const NO_WORD_LABELS = [
+  ...["-", "+", ">", "->", ">>", "!", "$", "$$$", "*", "#", "@", "=", "?", "/", "- -"],
+  ...["OK -", "OK$", "$OK", "Yes!", "- OK"],
+];
+
+/** The roles a click on a command lands on: the command, its label leaf, its icon or image. */
+const LEAF_AND_ICON_ROLES = ["static text", "label", "heading", "icon", "image", "graphic"];
+
+describe("#1017 round 2: fail closed (round-1 verdict)", () => {
+  it("D1: a command whose label has no letter or digit holds, on every gesture and app", () => {
+    for (const text of NO_WORD_LABELS)
+      for (const role of [
+        "button",
+        "push button",
+        "menu item",
+        "toggle button",
+        ...LEAF_AND_ICON_ROLES,
+      ])
+        for (const app of ALL_APPS)
+          for (const context of [undefined, "Find", "Options"])
+            for (const g of [CLICK, key("enter"), key("space")]) {
+              const t: ControlInfo =
+                context === undefined ? { role, text } : { role, text, context };
+              expect({ text, role, app, context, held: holds(on(g, t, app)) }).toEqual({
+                text,
+                role,
+                app,
+                context,
+                held: true,
+              });
+            }
+    // A word next to the punctuation still passes: "Next >", "< Back", bare "OK" behind "Find".
+    expect(on(CLICK, { role: "button", text: "Next >" }, "document")).toBe("none");
+    expect(on(CLICK, { role: "button", text: "< Back" }, "document")).toBe("none");
+    expect(on(CLICK, { role: "button", text: "OK", context: "Find" }, "document")).toBe("none");
+    expect(on(CLICK, { role: "button", text: "OK...", context: "Find" }, "document")).toBe("none");
+  });
+
+  it("D1: the verdict's probes are held end to end, adapter and desktop transport", async () => {
+    const probes: readonly [ControlInfo, AppKind, "click" | "enter"][] = [
+      [{ role: "button", text: "-" }, "spreadsheet", "click"],
+      [{ role: "menu item", text: "+" }, "document", "click"],
+      [{ role: "button", text: "->" }, "browser", "click"],
+      [{ role: "push button", text: ">" }, "chat", "click"],
+      [{ role: "button", text: "$" }, "browser", "click"],
+      [{ role: "button", text: "-" }, "document", "enter"],
+      [{ role: "button", text: "-", context: "Options" }, "document", "click"],
+      [{ role: "button", text: "OK -", context: "Find" }, "document", "click"],
+    ];
+    for (const [target, app, how] of probes) {
+      const action: ProgramAction =
+        how === "click" ? { kind: "click", ref: "b" } : { kind: "keyPress", keys: "enter" };
+      const r = await through(action, readersOf(target, app));
+      expect({ target, forwarded: r.forwarded }).toEqual({ target, forwarded: false });
+      expect(r.details).toMatch(APPROVAL_TEXT);
+      const d: GuardedDesktopAction =
+        how === "click" ? { kind: "clickAt", x: 1, y: 2 } : { kind: "keyPress", keys: "enter" };
+      expect({ target, forwarded: await desktopForwarded(d, target, app) }).toEqual({
+        target,
+        forwarded: false,
+      });
+    }
+  });
+
+  it("D2: a click on a command's label leaf or icon is judged as the command", () => {
+    for (const role of LEAF_AND_ICON_ROLES)
+      for (const app of ALL_APPS) {
+        // Ruling 2's examples, outside a dialog and behind unread or unknown dialog text.
+        for (const text of ["Uninstall", "Forward", "Go", "Next step", "Format"])
+          for (const context of [undefined, "", "Format disk D:?", "Uninstall LibreOffice?"])
+            for (const g of [CLICK, key("enter"), key("space")]) {
+              const t: ControlInfo =
+                context === undefined ? { role, text } : { role, text, context };
+              expect({ role, text, context, app, c: on(g, t, app) }).toEqual({
+                role,
+                text,
+                context,
+                app,
+                c: "uncertain",
+              });
+            }
+        // Inside a dialog not positively harmless, a benign label holds too: it is the command.
+        for (const text of ["Next", "Open", "Bold"])
+          for (const context of ["", "Format disk D:?", "Uninstall LibreOffice?"])
+            expect(holds(on(CLICK, { role, text, context }, app))).toBe(true);
+        // A class the dialog names is reported, ahead of the unknown label.
+        expect(on(CLICK, { role, text: "Go", context: "Delete 3 files?" }, app)).toBe("delete");
+        // Positively benign: passes, as the button would.
+        expect(on(CLICK, { role, text: "Bold" }, app)).toBe("none");
+        expect(on(CLICK, { role, text: "Next", context: "Format Cells" }, app)).toBe("none");
+        expect(on(CLICK, { role, text: "Cancel", context: "Format disk D:?" }, app)).toBe("none");
+      }
+  });
+
+  it("D2: the verdict's leaf and icon probes are held end to end, adapter and desktop clickAt", async () => {
+    const probes: readonly [ControlInfo, AppKind][] = [
+      [{ role: "static text", text: "Uninstall", context: "Uninstall LibreOffice?" }, "unknown"],
+      [{ role: "static text", text: "Next", context: "Uninstall LibreOffice?" }, "unknown"],
+      [{ role: "label", text: "Format", context: "Format disk D:?" }, "file-manager"],
+      [{ role: "icon", text: "Go", context: "Format disk D:?" }, "file-manager"],
+      [{ role: "image", text: "Go", context: "Format disk D:?" }, "file-manager"],
+      [{ role: "icon", text: "Go", context: "" }, "unknown"],
+      [{ role: "image", text: "Go", context: "" }, "unknown"],
+      [{ role: "static text", text: "Forward", context: "" }, "mail"],
+      [{ role: "static text", text: "Forward" }, "mail"],
+      [{ role: "static text", text: "Uninstall" }, "unknown"],
+    ];
+    for (const [target, app] of probes) {
+      const r = await through({ kind: "click", ref: "b" }, readersOf(target, app));
+      expect({ target, forwarded: r.forwarded }).toEqual({ target, forwarded: false });
+      expect(r.details).toMatch(APPROVAL_TEXT);
+      expect({
+        target,
+        forwarded: await desktopForwarded({ kind: "clickAt", x: 1, y: 2 }, target, app),
+      }).toEqual({ target, forwarded: false });
+    }
+    // Controls: Bold is forwarded on both transports, as its button is.
+    const bold = { role: "static text", text: "Bold" };
+    expect(
+      (await through({ kind: "click", ref: "b" }, readersOf(bold, "document"))).forwarded,
+    ).toBe(true);
+    expect(await desktopForwarded({ kind: "clickAt", x: 1, y: 2 }, bold, "document")).toBe(true);
+  });
+
+  it("lead question (held): any activation inside a dialog not positively harmless holds", async () => {
+    const roles = ["link", "hyperlink", "list item", "tree item", "row", "cell", "page tab"];
+    const toggles = ["check box", "radio button", "switch", "slider"];
+    for (const app of ALL_APPS)
+      for (const context of ["", "Format disk D:?", "Uninstall LibreOffice?", "Proceed?"]) {
+        for (const role of roles)
+          for (const text of ["Uninstall", "Format", "a.txt", "Learn more"])
+            for (const g of [CLICK, key("space")])
+              expect({ role, text, context, app, c: on(g, { role, text, context }, app) }).toEqual({
+                role,
+                text,
+                context,
+                app,
+                c: "uncertain",
+              });
+        for (const role of toggles)
+          for (const g of [CLICK, key("space")])
+            expect(on(g, { role, text: "Quick format", context }, app)).toBe("uncertain");
+        // Cancel and Help still dismiss it; text and menus are not activations.
+        expect(on(CLICK, { role: "link", text: "Help", context }, app)).toBe("none");
+        expect(on(CLICK, { role: "list item", text: "Cancel", context }, app)).toBe("none");
+        expect(on(CLICK, { role: "entry", text: "Label", context }, app)).toBe("none");
+        expect(on(CLICK, { role: "menu", text: "File", context }, app)).toBe("none");
+      }
+    // Behind a positively harmless dialog, and outside any dialog, they pass.
+    for (const role of [...roles, ...toggles]) {
+      expect(on(CLICK, { role, text: "a.txt", context: "Open File" }, "document")).toBe("none");
+      expect(on(CLICK, { role, text: "a.txt" }, "document")).toBe("none");
+    }
+    // The verdict's probes, end to end.
+    for (const [target, app] of [
+      [{ role: "link", text: "Uninstall", context: "Uninstall LibreOffice?" }, "unknown"],
+      [{ role: "list item", text: "Format", context: "Format disk D:?" }, "file-manager"],
+      [{ role: "check box", text: "Quick format", context: "Format disk D:?" }, "file-manager"],
+    ] as const) {
+      const r = await through({ kind: "click", ref: "b" }, readersOf(target, app));
+      expect({ target, forwarded: r.forwarded }).toEqual({ target, forwarded: false });
+      expect(await desktopForwarded({ kind: "clickAt", x: 1, y: 2 }, target, app)).toBe(false);
+    }
+  });
+
+  it("non-blocking: a plain key on an item inside a dialog holds, as setValue there does", () => {
+    for (const app of ["file-manager", "document", "spreadsheet"] as const)
+      for (const context of ["", "Format disk D:?", "Open File"])
+        for (const role of ["table cell", "list item"]) {
+          const t = { role, text: "B2", context };
+          expect({ app, context, role, c: on(key("q"), t, app) }).toEqual({
+            app,
+            context,
+            role,
+            c: "uncertain",
+          });
+          expect(on(typed("42"), t, app)).toBe("uncertain");
+          expect(on(set("42"), t, app)).toBe("uncertain");
+          // Outside a dialog, a cell edit still passes.
+          expect(on(key("q"), { role, text: "B2" }, app)).toBe("none");
+        }
+  });
+
+  it("non-blocking: a confirm passes only when EVERY reading of the dialog text is benign", () => {
+    // "Format_Cells" reads as "formatcells" and "format cells": one reading is benign, one is not.
+    for (const context of ["Format_Cells", "Page_Setup", "FormatCells"])
+      for (const app of ALL_APPS) {
+        expect(on(CLICK, { role: "button", text: "OK", context }, app)).toBe("uncertain");
+        expect(on(key("enter"), { role: "list item", text: "a.txt", context }, app)).toBe(
+          "uncertain",
+        );
+      }
+    expect(labelReadings("Format_Cells")).toContain("format cells");
   });
 });

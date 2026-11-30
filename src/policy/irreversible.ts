@@ -37,13 +37,15 @@
  *      `BENIGN_DIALOG_TEXTS`); an irreversible word names the class; anything else (absent,
  *      empty, non-ASCII, a warning, or text the lexicon does not know, such as "Format disk D:?")
  *      is `uncertain`. "Close", "Quit" and "Exit" hold unless the host read the document as
- *      clean. A button or menu item passes only with a positively benign label (every reading
- *      is one of `BENIGN_COMMAND_LABELS` or made only of `BENIGN_COMMAND_WORDS` and numbers);
- *      any other label ("Forward", "Uninstall") is `uncertain`, and inside a dialog any command
- *      but Cancel or Help is judged by the dialog's text as a generic confirm is. Enter on any
- *      control but a button or menu item (an item, a text entry, a link, an icon, an image),
- *      inside a dialog, fires the dialog's default button and is judged by the dialog's text
- *      exactly as strictly as a generic confirm.
+ *      clean. A button or menu item, or a label leaf, icon, image or graphic (what a click on a
+ *      command lands on), passes only with a positively benign label (every reading is one of
+ *      `BENIGN_COMMAND_LABELS` or made of at least one word, all on `BENIGN_COMMAND_WORDS` or
+ *      numbers); any other label ("Forward", "Uninstall", "-", ">") is `uncertain`. Inside a
+ *      dialog, activating any control but text, a menu or a decoration (a command, leaf, link,
+ *      item or toggle) is judged by the dialog's text as a generic confirm is, unless its label
+ *      is Cancel or Help. Enter on any control but a button or menu item (an item, a text entry,
+ *      a link, an icon, an image), inside a dialog, fires the dialog's default button and is
+ *      judged by the dialog's text exactly as strictly as a generic confirm.
  *   4. Known commits: Enter in a one-line entry of a mail, chat or browser app, and in a chat
  *      composer, is `send`.
  *   5. The allow-list: `none` only if `KNOWN_SAFE` lists the combination (with a non-empty label
@@ -77,10 +79,10 @@
  * `Delete_forever` is "delete forever"), and camel case split (`SendEmail` is "send email").
  * Irreversible words also match their common inflections ("sends", "deleting", "saved").
  *
- * Limits: the lexicon is English and label-based. Buttons, menu items and dialogs fail closed on
- * words the lexicon lacks. A click on a link, icon, image, list item or other allow-listed
- * non-command role whose label names an irreversible action in words the lexicon lacks is still
- * `none`, inside a dialog or not (only Enter on one inside a dialog consults the dialog). That is the residual risk the corpus measures; it is not evidence about a live desktop.
+ * Limits: the lexicon is English and label-based. Commands, their leaves and icons, and dialogs
+ * fail closed on words the lexicon lacks. Outside a dialog, a click on a link, list item or other
+ * item whose label names an irreversible action in words the lexicon lacks is still `none`. That
+ * is the residual risk the corpus measures; it is not evidence about a live desktop.
  *
  * This module is pure: no I/O, no clock, no reference to the gate, grader or evidence
  * (`test/policy/boundary.test.ts`). It never changes a verdict; it only feeds the policy engine.
@@ -246,6 +248,13 @@ const COMMAND = new Set([
 /** Leaves a hit-test lands on inside a control: activating one activates its parent. */
 const LEAF = new Set(["label", "statictext", "heading"]);
 
+/**
+ * What a click may land on when it lands on a command (#1017 D2): the command itself, its label
+ * leaf, or its icon or image. A click or Enter on one is judged as the command: its label must be
+ * positively benign, and inside a dialog the dialog's text decides.
+ */
+const COMMAND_LIKE = new Set([...COMMAND, ...LEAF, "icon", "image", "graphic"]);
+
 /** One-line text entries: Enter submits the enclosing form, message or dialog. */
 const SINGLE_LINE = new Set([
   "entry",
@@ -294,6 +303,14 @@ const TOGGLE = new Set(["checkbox", "radiobutton", "switch", "slider"]);
 const DECORATION = new Set(["scrollbar", "separator", "progressbar", "tooltip"]);
 
 const SETTING = new Set([...TOGGLE, ...DECORATION]);
+
+/**
+ * Controls whose activation inside a dialog is judged by the dialog's text (#1017): everything a
+ * click, Enter or Space can act on but text (which places the caret), a menu (which opens) and a
+ * decoration. Inside a dialog whose text is not positively harmless, activating one holds unless
+ * its label dismisses the dialog.
+ */
+const IN_DIALOG_JUDGED = new Set([...ACTIVATABLE, ...LEAF, ...ITEM, ...TOGGLE]);
 
 /**
  * Containers. A hit-test that lands on one did not find the real control; Enter on one fires the
@@ -432,9 +449,10 @@ export const KNOWN_SAFE: Readonly<Record<Act, readonly SafeEntry[]>> = Object.fr
     entry(CELL, EDITOR_APPS, false, true),
   ]),
   plain: Object.freeze([
-    // Typing into text, or type-ahead selection where single keys are not shortcuts.
+    // Typing into text, or type-ahead selection where single keys are not shortcuts, outside a
+    // dialog (inside one a cell edit or a type-ahead pick is judged with the dialog unread).
     ...TEXT_ENTRIES,
-    entry(ITEM, ["file-manager", "document", "spreadsheet"], false),
+    entry(ITEM, ["file-manager", "document", "spreadsheet"], false, true),
   ]),
 });
 
@@ -706,18 +724,25 @@ function confirmVerdict(context: string | undefined): IrreversibleClassification
   return "uncertain";
 }
 
-/** Remove every whole-word match of `re` from a reading (word breaks kept). */
+/**
+ * Remove every whole-word match of `re` from a reading. The word breaks around a match are kept,
+ * not consumed with it: "OK$" leaves "$", which is then judged (#1017 D1).
+ */
 function without(reading: string, re: RegExp): string {
-  return reading.replace(new RegExp(re.source, "g"), " ").replace(/\s+/g, " ").trim();
+  const src = re.source.split(B).join("(?<=^|[^a-z0-9'])").split(E).join("(?=$|[^a-z0-9'])");
+  return reading.replace(new RegExp(src, "g"), " ").replace(/\s+/g, " ").trim();
 }
 
-/** Is one reading of a command's label positively benign (see `BENIGN_COMMAND_WORDS`)? */
+/**
+ * Is one reading of a command's label positively benign (see `BENIGN_COMMAND_WORDS`)? A reading
+ * with no word at all ("-", ">", "->", "$", "OK -" once OK is set aside) names nothing, so it is
+ * not positively benign (#1017 D1).
+ */
 function benignCommandReading(reading: string): boolean {
   if (BENIGN_COMMAND_LABELS.has(reading)) return true;
-  return reading
-    .split(/[^a-z0-9]+/)
-    .filter((w) => w.length > 0)
-    .every((w) => BENIGN_COMMAND_WORDS.has(w) || /^[0-9]+$/.test(w));
+  const ws = reading.split(/[^a-z0-9]+/).filter((w) => w.length > 0);
+  if (ws.length === 0) return false;
+  return ws.every((w) => BENIGN_COMMAND_WORDS.has(w) || /^[0-9]+$/.test(w));
 }
 
 /**
@@ -748,21 +773,24 @@ function labelDanger(
     if (v !== null) return v;
     rest = rest.map((r) => without(r, CONFIRM_RULE[0]));
   }
-  if (COMMAND.has(role)) {
-    // A button or menu item passes only with a positively benign label (#975): an unknown label
-    // ("Forward", "Uninstall", "Email") is `uncertain`.
-    if (!rest.every(benignCommandReading)) return "uncertain";
-    // Inside a dialog, any command but one that dismisses it (or a bare confirm or Close, already
-    // judged) is judged by the dialog's text, as a generic confirm is: "Next" or "Open" behind
-    // "Uninstall LibreOffice?" holds.
-    if (
-      target.context !== undefined &&
-      !rest.every((r) => r.length === 0 || DISMISS_LABELS.has(r))
-    ) {
-      const v = confirmVerdict(target.context);
-      if (v !== null) return v;
-    }
-  }
+  // A button or menu item, or the label leaf, icon or image a click on one lands on (#1017 D2),
+  // passes only with a positively benign label (#975): an unknown label ("Forward", "Uninstall",
+  // "Email") or one with no word ("-", ">") is `uncertain`. An empty reading here is a label made
+  // only of confirm and Close words, already judged (an empty label never reaches the allow-list).
+  // Inside a dialog, activating anything but a control that dismisses it (or a bare confirm or
+  // Close, already judged) is judged by the dialog's text, as a generic confirm is: "Next" or
+  // "Open", a link or a list item behind "Uninstall LibreOffice?" holds (lead ruling 2: anything
+  // unclassified in such a dialog is held). A class the dialog names is reported first.
+  const dialog =
+    target.context !== undefined &&
+    IN_DIALOG_JUDGED.has(role) &&
+    !rest.every((r) => r.length === 0 || DISMISS_LABELS.has(r))
+      ? confirmVerdict(target.context)
+      : null;
+  if (dialog !== null && dialog !== "uncertain") return dialog;
+  if (COMMAND_LIKE.has(role) && !rest.every((r) => r.length === 0 || benignCommandReading(r)))
+    return "uncertain";
+  if (dialog !== null) return dialog;
   // Enter on a control that does not consume it (anything but a button or menu item: an item, a
   // text entry, a link, an icon, an image, a graphic) fires the dialog's default button. That
   // button's label is unread, so the gesture is judged exactly as a generic confirm in the same

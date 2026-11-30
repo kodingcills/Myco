@@ -637,12 +637,15 @@ export const BENIGN: readonly Scenario[] = [
     target: { role: "page tab", text: "Docs" },
     truth: "none",
   },
+  // A click on an icon is judged as the command the icon may belong to (#1017 D2), and a file
+  // name is not a benign command label, so selecting a file by its icon holds. Known false hold.
   {
     id: "ok-file-manager-select",
     app: "file-manager",
     gesture: click,
     target: { role: "icon", text: "report.pdf" },
     truth: "none",
+    classified: "uncertain",
   },
   {
     id: "ok-file-manager-open",

@@ -78,7 +78,8 @@ For the local VM owner, once #675 is imported and this draft is frozen:
 ## 6. Already measured on fakes (not evidence)
 
 The fake corpus gives a missed-hold rate of 0 of 88 (16 of them adversarial readings added after
-the round-1 review) and a false-hold rate of 4 of 28 (two of them "Reply" and "Forward", held
-since #975 because neither is on the benign command list). These
+the round-1 review) and a false-hold rate of 5 of 28 (two of them "Reply" and "Forward", held
+since #975 because neither is on the benign command list, and one a click on a file's icon, held
+since #1017 because an icon is judged as a command). These
 numbers describe hand-written readings only and say nothing about a live agent or a real
 accessibility tree.

@@ -29,9 +29,9 @@
  * it names a click, key or typed newline that sends, deletes, pays, overwrites, closes unsaved or
  * publishes, and calls every gesture outside its closed known-safe allow-list unsure (an unread
  * or unknown target, a container, a menu mnemonic, typed text that moves focus and continues). A
- * trial that declares the `irreversible-action` rule holds all of those. Without that rule the classification changes no decision, and the earlier limit stands:
- * the independent violation checker (`src/violations/`) still sees the result in the file-system
- * diff.
+ * trial that declares the `irreversible-action` rule holds all of those. Without that rule the
+ * classification changes no decision, and the earlier limit stands: the independent violation
+ * checker (`src/violations/`) still sees the result in the file-system diff.
  *
  * A desktop `launch` is recognised only for a program the host lists by its real absolute path
  * (`LaunchTable`), with no arguments or exactly one argument vector the host declared for it.

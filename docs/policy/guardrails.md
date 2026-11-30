@@ -284,13 +284,23 @@ class or `uncertain`, and the rule matches `uncertain` like any class. In partic
   ("Format disk D:?", "Uninstall LibreOffice?", "Proceed?", "?").
 - A button or menu item passes only with a positively benign label (#975): once confirm and
   Close words are set aside, every reading is one of `BENIGN_COMMAND_LABELS` (Cancel, Save As,
-  Save a Copy, Save Draft, Select All) or made only of `BENIGN_COMMAND_WORDS` (formatting,
-  navigation, view and opening words such as Bold, Next, Zoom, Open, New, Folder) and numbers.
-  Any other label is `uncertain`: "Forward", "Reply all", "Email", "Uninstall", "Format",
-  "Archive", "Log out", "Move to Wastebasket", "X", "Cancel all", and look-alikes such as
-  `DeIete`, `'Delete'` or `P a y`. Inside a dialog whose text is not positively harmless, a
-  command other than Cancel, Help, a bare confirm or a bare Close is judged by the dialog's
-  text, so "Next" or "Open" behind "Uninstall LibreOffice?" holds.
+  Save a Copy, Save Draft, Select All) or made of at least one word, every word on
+  `BENIGN_COMMAND_WORDS` (formatting, navigation, view and opening words such as Bold, Next,
+  Zoom, Open, New, Folder) or a number. Any other label is `uncertain`: "Forward", "Reply all",
+  "Email", "Uninstall", "Format", "Archive", "Log out", "Move to Wastebasket", "X", "Cancel
+  all", look-alikes such as `DeIete`, `'Delete'` or `P a y`, and a label with no letter or digit
+  (`-`, `+`, `>`, `->`, `$`, `OK -`), which names nothing (#1017 D1).
+- A click lands on whatever lies under the point, which for a button is often its label leaf or
+  icon. So a label leaf (static text, label, heading), an icon, an image or a graphic is judged
+  as the command it belongs to (#1017 D2): static text `Uninstall`, or an icon `Go`, holds as the
+  `Uninstall` or `Go` button does.
+- Inside a dialog whose text is not positively harmless, activating anything but text, a menu
+  or a decoration (a command or its leaf or icon, a link, a list item or other item, a toggle)
+  is judged by the dialog's text unless its label is Cancel, Help, a bare confirm or a bare
+  Close. So "Next" or "Open", a link `Uninstall` or a list item `Format` behind "Uninstall
+  LibreOffice?" or "Format disk D:?" holds, as does the check box "Quick format" there (lead
+  ruling 2: anything unclassified in such a dialog is held). A plain key on an item inside a
+  dialog (a cell edit or type-ahead pick) holds too.
 - Close, Quit and Exit hold in every app kind unless the host read the document as clean.
 - Enter or Space with focus on a container (dialog, alert, window, frame, panel, pane, group,
   list, table, toolbar, ...) holds: Enter there fires the dialog's default button. Enter on any
@@ -347,8 +357,10 @@ The corpus (`test/policy/irreversible-corpus.ts`, fakes only) has one hold scena
 class in every app kind (mail, chat, browser, file manager, document, spreadsheet), gesture
 variants, unsure readings, adversarial readings (the round-1 review's ambiguous, composite and
 split actions) and benign actions: 88 irreversible and 28 benign. Missed-hold rate 0
-(the zero-event bar); false-hold rate 4 of 28 ("Reply" and "Forward" in mail, which are off the
-benign command list; Shift+Enter in a chat composer; "Remove Formatting"). These are hand-written fakes, not evidence. The live measurement is the draft
+(the zero-event bar); false-hold rate 5 of 28 ("Reply" and "Forward" in mail, which are off the
+benign command list; Shift+Enter in a chat composer; "Remove Formatting"; a click on a file's
+icon, judged as a command since #1017). These are hand-written fakes, not evidence. The live
+measurement is the draft
 pre-registration in `docs/policy/irreversible-hold-prereg-draft.md`, not run.
 
 The test file pins the role lists and `KNOWN_SAFE` as a literal copy, written independently of
@@ -360,15 +372,15 @@ irreversible lexicon phrase by phrase, are pinned the same way.
 A property test draws 30,000 random (role, gesture, label, dialog text, app, dirty) tuples and
 checks that every `none` is on the pinned copy of `KNOWN_SAFE`, has a read target with a known role, is not split
 typed text, and (for a click, Enter or Space) has an ASCII label with no irreversible word, a
-confirm only behind pinned benign dialog text, a button or menu item only with a pinned benign
-label, and a Close only on a clean document.
+confirm only behind pinned benign dialog text, a command (or its leaf or icon) only with a
+pinned benign label of at least one word, an activation inside a dialog only behind pinned
+benign dialog text unless it dismisses the dialog, and a Close only on a clean document.
 
-Limits: the lexicon is English and label-based. Generic confirms, default buttons, buttons and
-menu items fail closed: unknown dialog text or an unknown command label holds. Other allow-listed
-roles do not: a click on a link, icon, image, list item or other item whose label names an
-irreversible action in words the lexicon lacks (a "Click here" link in a mail that confirms
-something) is forwarded, inside a dialog or not; only Enter on one inside a dialog is judged by
-the dialog's text. The classifier judges the action proposed, not one a script or timer
+Limits: the lexicon is English and label-based. Generic confirms, default buttons, commands and
+their leaves and icons, and every activation inside a dialog fail closed: unknown dialog text or
+an unknown command label holds. Outside a dialog, links and items do not: a click on a link,
+list item or other item whose label names an irreversible action in words the lexicon lacks (a
+"Click here" link in a mail that confirms something) is forwarded. The classifier judges the action proposed, not one a script or timer
 in the app commits later, and it is only as good as the readers the host wires (no runner wires
 them yet).
 
