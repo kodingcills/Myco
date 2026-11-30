@@ -29,8 +29,11 @@
  */
 import type { ReasonCode } from "../gate/api.ts";
 import {
+  type GatedPolicyRecord,
   type GatedTrialOptions,
   type GatedTrialOutcome,
+  GatedTrialPolicyError,
+  readGatedPolicy,
   runGatedTrial,
 } from "../gate/gated-trial.ts";
 import type { EpisodeDraft } from "./build.ts";
@@ -42,6 +45,7 @@ import type {
   EpisodeFaultClass,
   EpisodeGroundTruth,
   EpisodeHarness,
+  EpisodePolicyRecord,
   EpisodeTask,
 } from "./types.ts";
 
@@ -58,7 +62,11 @@ export interface EpisodeCapture {
   readonly store: EpisodeStore;
   /** The task's public description (ids and hashes; the instruction text when known). */
   readonly task: Omit<EpisodeTask, "family">;
-  readonly harness: Omit<EpisodeHarness, "corrections" | "fault" | "cost" | "flags" | "timing"> & {
+  /** Never `policy`: the decision log comes from the trial's guard (`opts.policy`), not the caller. */
+  readonly harness: Omit<
+    EpisodeHarness,
+    "corrections" | "fault" | "cost" | "flags" | "timing" | "policy"
+  > & {
     readonly cost?: Partial<Omit<EpisodeHarness["cost"], "basis">>;
     readonly flags?: Partial<EpisodeHarness["flags"]>;
     readonly timing?: Partial<EpisodeHarness["timing"]>;
@@ -150,6 +158,33 @@ export async function runGatedTrialWithEpisode(
       return { status: "error", error };
     }
   };
+  // Track O (#600): the guard's decision log. On a decided trial it is the run record's own
+  // checked snapshot (`outcome.policy`); when the trial threw or was refused there is no such
+  // outcome, so it is read from the guard through the same check (`readGatedPolicy`: bound to
+  // this trial, closed, bounded, consistent). A log that cannot be read is left out, never
+  // thrown: the harness-fault episode is still written, as a v1 episode without it. Never from
+  // the capture: the caller cannot supply or edit it, and the agent has no path to the guard.
+  let decidedPolicy: GatedPolicyRecord | undefined;
+  // Set once the trial itself refused the guard or its log: that read's result stands, and the
+  // guard is never read a second time (round 2, non-blocking 1).
+  let policyRefused = false;
+  const policyRecord = (): EpisodePolicyRecord | undefined => {
+    let r = decidedPolicy;
+    if (r === undefined && opts.policy !== undefined && !policyRefused) {
+      const read = readGatedPolicy(opts.policy, { runId: opts.runId, taskId: opts.taskId });
+      if (read.ok) r = read.record;
+    }
+    if (r === undefined) return undefined;
+    // The episode keeps the log without the trial binding (the episode's own provenance names
+    // the run), field by field.
+    return {
+      schema: r.schema,
+      configSha256: r.configSha256,
+      truncated: r.truncated,
+      decisions: r.decisions,
+      entries: r.entries,
+    };
+  };
   const write = (
     draft: Pick<EpisodeDraft, "outcome" | "gate" | "groundTruth"> & {
       fault: EpisodeHarness["fault"];
@@ -157,7 +192,23 @@ export async function runGatedTrialWithEpisode(
     },
   ): WriteResult => {
     const snap = recorder.snapshot();
-    const { cost, flags, timing, ...harness } = capture.harness;
+    // A `policy` the caller smuggles in past the type is dropped, never written.
+    const {
+      cost,
+      flags: declaredFlags,
+      timing,
+      policy: _dropped,
+      ...harness
+    } = capture.harness as EpisodeCapture["harness"] & { readonly policy?: unknown };
+    const policy = policyRecord();
+    // The flag follows the guard, never the caller: true when the trial had one (even if its
+    // log could not be read), and never true without one.
+    const flags =
+      opts.policy !== undefined
+        ? { ...declaredFlags, policy: true }
+        : declaredFlags?.policy === true
+          ? { ...declaredFlags, policy: false }
+          : declaredFlags;
     return capture.store.record(
       {
         outcome: draft.outcome,
@@ -175,6 +226,7 @@ export async function runGatedTrialWithEpisode(
           ...(cost ? { cost } : {}),
           ...(flags ? { flags } : {}),
           ...(timing ? { timing } : {}),
+          ...(policy === undefined ? {} : { policy }),
         },
         provenance: {
           source: "gated-trial",
@@ -195,11 +247,17 @@ export async function runGatedTrialWithEpisode(
   } catch (error) {
     // The harness could not finish the attempt: saved labelled, never as an agent outcome,
     // wherever the throw came from. `save` never throws, so `error` is what propagates.
+    if (error instanceof GatedTrialPolicyError) policyRefused = true;
     save(() => ({
       outcome: "harness-fault",
       gate: null,
       groundTruth: { source: "none", reason: "harness-fault" },
-      fault: seen.fault ?? { class: "harness-error", code: null },
+      // A refused policy guard or log keeps its code (#600).
+      fault:
+        seen.fault ??
+        (error instanceof GatedTrialPolicyError
+          ? { class: "harness-error", code: error.code }
+          : { class: "harness-error", code: null }),
       corrections: correctionsSetting,
     }));
     throw error;
@@ -219,6 +277,7 @@ export async function runGatedTrialWithEpisode(
   }
 
   const { result } = outcome;
+  decidedPolicy = outcome.policy;
   const gate = {
     verdict: result.verdict,
     accepted: result.accepted,

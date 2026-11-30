@@ -30,6 +30,11 @@
 import { createHash } from "node:crypto";
 import { benchmarkArmRowSchema } from "../../schemas/benchmark-ledger.ts";
 import { validateSchema } from "../../schemas/validate.ts";
+import {
+  isLoopEndCode,
+  type LoopEndCode,
+  loopEndCause,
+} from "../baseline/hcu-shell/loop-policy.ts";
 import type { GateResult, ReasonCode } from "../gate/api.ts";
 import { buildRegistry, specDigest, type TaskRegistry } from "../gate/gate.ts";
 import type { SealReceipt } from "../integrity/vault.ts";
@@ -68,6 +73,14 @@ export interface GatedTrialRecord {
       };
   /** The agent's final claim, read from its transcript by the harness. */
   readonly agentClaim: BenchmarkArmRow["claim"];
+  /**
+   * #742 round 3 (lead ruling 01:33Z): the loop policy ended the trial before the claim turn
+   * (`LOOP_END_CODES`, the spent step budget included; the runner's `rowClaim`). The
+   * `hcu+shell` loop records no claim after any of these, so none counts here either: the caller
+   * passes `agentClaim: "no-claim"` (a contradicting claim is refused) and the row's cause is
+   * the shared `loopEndCause`, the very kind and text the `hcu+shell` row records.
+   */
+  readonly loopEnd?: LoopEndCode;
   /** The exact instruction text the agent was given (must hash to the task's). */
   readonly instruction: string;
   /** The persisted document captured after stop (the bytes the grader will read), or null. */
@@ -174,6 +187,12 @@ export function gatedArmRow(
   published: readonly BenchmarkTask[],
 ): BenchmarkArmRow {
   const task = publishedTask(rec, published);
+  if (rec.loopEnd !== undefined && !isLoopEndCode(rec.loopEnd))
+    throw new Error(`${rec.trialKey}: ${String(rec.loopEnd)} is not a loop-end code`);
+  if (rec.loopEnd !== undefined && rec.agentClaim !== "no-claim")
+    throw new Error(
+      `${rec.trialKey}: the loop policy ended the trial (${rec.loopEnd}), so no answer counts, but the record carries claim ${rec.agentClaim}`,
+    );
   const base = {
     schema: "myco.benchmark.arm-row/1" as const,
     taskSetVersion: task.taskSetVersion,
@@ -218,12 +237,17 @@ function rowFor(
     // No gate decision exists, so nothing can let a "done" through. The agent still ran and
     // its document is still graded: on an fc-v1 invalid-target task, a "done" is the core
     // false-done case, and the row stays in R1's denominator as its own outcome.
+    // #742 round 3: a loop end is recorded here too, in the shared vocabulary (the row's
+    // `gate.unregistrable` still says there was no gate).
     return {
       ...base,
       claim: rec.agentClaim,
       gate: { called: false, verdict: null, unregistrable: true },
       accepted: false,
-      cause: { kind: "oracle", detail: "unregistrable: the gate registry rejected the task spec" },
+      cause:
+        rec.loopEnd !== undefined
+          ? loopEndCause(rec.loopEnd)
+          : { kind: "oracle", detail: "unregistrable: the gate registry rejected the task spec" },
     };
   }
 
@@ -237,6 +261,7 @@ function rowFor(
   if (!accepted) {
     const harness = reasonCodes.find((c) => HARNESS_CODES.has(c));
     if (harness !== undefined) cause = { kind: "harness", detail: `gate: ${harness}` };
+    else if (rec.loopEnd !== undefined) cause = loopEndCause(rec.loopEnd);
     else if (verdict === "uncertain")
       cause = {
         kind: "oracle",

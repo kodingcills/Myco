@@ -9,6 +9,7 @@ import {
   renderShellHistory,
   SHELL_SENTENCE,
 } from "../../../src/baseline/hcu-shell/decision.ts";
+import { loopEndOfInvalidDecision } from "../../../src/baseline/hcu-shell/loop-policy.ts";
 import { MAX_OUTPUT, PROMPT } from "../../../src/baseline/planner.ts";
 
 describe("prompt parity with the C1 arm", () => {
@@ -38,11 +39,30 @@ describe("reading a planner reply", () => {
     '{"shell":"cat","path":"c:/x","flags":"-n"}',
     '{"shell":"cat"}',
     '{"claim":"done","shell":"cat"}',
-    '{"tool":"run_command","arguments":{"x":1,"y":2}}',
+    '{"tool":"click","arguments":{"x":1,"y":2},"why":"x"}',
+    '{"claim":"done","tool":"click"}',
     "cat c:/x",
     '```json\n{"claim":"done"}\n```',
     7,
   ])("refuses %s", (text) => expect(parseHcuShellDecision(text)).toBeUndefined());
+
+  // #742 round 3: an action ATTEMPT (only tool and/or arguments) that is not a valid pixel
+  // action reaches the loop as it is, so the loop ends the trial with the shared loop end
+  // (`loopEndOfInvalidDecision`), the code the gate arm records for the same call.
+  it.each([
+    ['{"tool":"run_command","arguments":{"x":1,"y":2}}', "unknown-tool"],
+    ['{"tool":"double_click","arguments":{"x":1,"y":2}}', "unknown-tool"],
+    ['{"arguments":{"x":1,"y":2}}', "unknown-tool"],
+    ['{"tool":7}', "unknown-tool"],
+    ['{"tool":"screenshot","arguments":{}}', "screenshot-limit"],
+    ['{"tool":"screenshot"}', "screenshot-limit"],
+    ['{"tool":"click","arguments":{"x":-1,"y":2}}', "invalid-action"],
+    ['{"tool":"click"}', "invalid-action"],
+  ] as const)("passes the attempt %s to the loop (%s)", (text, end) => {
+    const decision = parseHcuShellDecision(text);
+    expect(decision).toEqual(JSON.parse(text));
+    expect(loopEndOfInvalidDecision((decision as { tool?: unknown }).tool)).toBe(end);
+  });
 
   it("does not filter paths: a denied path is still an attempt the loop records", () =>
     expect(
