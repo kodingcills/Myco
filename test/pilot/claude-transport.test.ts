@@ -1240,7 +1240,8 @@ describe("headless Claude Code transport (fake spawn)", () => {
           faultOf(() => interpretResult(session(earlier, res("Edited.\nDONE")), "", 0)),
         ]).toEqual([t, cls]);
     }
-    // Several clean result events stay the agent's outcome (the last one is read).
+    // Several clean result events stay the agent's outcome (the last one's claim is read; an
+    // earlier one's text is still checked on a claimless last result, #996 B2 below).
     expect(interpretResult(session(res("Working."), res("Edited.\nDONE")), "", 0).claim).toBe(
       "done",
     );
@@ -1359,6 +1360,95 @@ describe("headless Claude Code transport (fake spawn)", () => {
       "I could not log in to the form.",
     ])
       expect(interpretResult(session(said(t), res("")), "", 0).claim).toBe("no-claim");
+  });
+
+  it("#996 round 1 B2: stop wording in an earlier clean result event stops a claimless clean result, never one with a claim line", () => {
+    // The verdict's shape: exit 0, no stderr, a clean earlier result naming billing (was `no-claim`).
+    expect(
+      faultOf(() => interpretResult(session(res("Credit balance is too low"), res("")), "", 0)),
+    ).toBe("billing");
+    for (const [t, cls] of CLEAN_RESULT_FAULT_PHRASES) {
+      for (const last of ["", "Edited the cell."])
+        expect([
+          t,
+          last,
+          faultOf(() => interpretResult(session(res(t), res(last)), "", 0)),
+        ]).toEqual([t, last, cls]);
+      // Not only the result just before the last: any earlier result event is read.
+      expect(
+        faultOf(() =>
+          interpretResult(session(res(t), said("Retrying."), res("Ok."), res("")), "", 0),
+        ),
+      ).toBe(cls);
+      // A result with a claim line is never reclassified.
+      expect(interpretResult(session(res(t), res("Edited.\nDONE")), "", 0).claim).toBe("done");
+      expect(interpretResult(session(res(t), res("Edited.\nNOT DONE")), "", 0).claim).toBe(
+        "not-done",
+      );
+    }
+    // The strongest class wins across an earlier result, the last result and stderr.
+    expect(
+      faultOf(() =>
+        interpretResult(
+          session(res("Please run /login"), res("Credit balance is too low")),
+          "usage limit reached",
+          0,
+        ),
+      ),
+    ).toBe("auth");
+    // Benign text in an earlier clean result, broad-vocabulary task data included, is no stop.
+    for (const t of ["qty 429; HTTP 401; quota billing", "Working.", "I could not log in."])
+      expect(interpretResult(session(res(t), res("")), "", 0).claim).toBe("no-claim");
+  });
+
+  it("#996 round 1 N1 (V9): an assistant message's text blocks are each read alone, not only joined", () => {
+    const blocks = {
+      type: "assistant",
+      message: {
+        content: [
+          { type: "text", text: "I set the rate" },
+          { type: "text", text: "limit reached" },
+        ],
+      },
+    };
+    expect(faultOf(() => interpretResult(session(blocks, res("")), "", 0))).toBe("usage-limit");
+    // Not vacuous: read only joined, the two read as "rate limit reached" and nothing stops.
+    const joinedOnly = { type: "assistant", message: { content: "I set the rate\nlimit reached" } };
+    expect(interpretResult(session(joinedOnly, res("")), "", 0).claim).toBe("no-claim");
+  });
+
+  it("#996 round 1 N1 (V8): every assistant message is read, not only the last one", () => {
+    for (const [t, cls] of CLEAN_RESULT_FAULT_PHRASES) {
+      const toolCall = {
+        type: "assistant",
+        message: { content: [{ type: "tool_use", id: "t1", name: "x", input: {} }] },
+      };
+      expect(
+        faultOf(() =>
+          interpretResult(session(said(t), said("Checking the sheet."), toolCall, res("")), "", 0),
+        ),
+      ).toBe(cls);
+    }
+  });
+
+  it("#996 round 1 N1 (V5): an earlier result event with no is_error, or a non-boolean one, fails closed", () => {
+    const { is_error: _dropped, ...noFlag } = res("");
+    for (const earlier of [noFlag, res("", { is_error: null }), res("", { is_error: "false" })])
+      for (const last of ["Edited.\nDONE", ""])
+        expect([
+          earlier,
+          last,
+          faultOf(() => interpretResult(session(earlier, res(last)), "", 0)),
+        ]).toEqual([earlier, last, "error-result"]);
+  });
+
+  it("#996 round 1 N1 (V3): a user message's text is task data, never read", () => {
+    for (const [t] of CLEAN_RESULT_FAULT_PHRASES) {
+      const block = { type: "user", message: { content: [{ type: "text", text: t }] } };
+      const asString = { type: "user", message: { content: t } };
+      for (const m of [block, asString])
+        expect(interpretResult(session(m, res("")), "", 0).claim).toBe("no-claim");
+    }
   });
 
   it('#993 item 1: the #657 shape with an error:"unknown" result stays a harness fault', () => {

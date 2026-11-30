@@ -541,6 +541,23 @@ function assistantTexts(messages: readonly Record<string, unknown>[]): string[] 
 }
 
 /**
+ * The `result` text of each result event before the last (#996 round 1, B2): under `--verbose`,
+ * a clean earlier result event can carry the CLI's stop wording ("Credit balance is too low")
+ * before a last clean result whose text is empty or names nothing. A result's `result` text is
+ * the CLI's final message for its turn, so it is read wherever an assistant message's text is:
+ * only by `interpretResult`'s claimless clean-result check, with its narrow vocabulary, each
+ * text alone. An earlier result event that is not clean is already a fault (`earlierErrors`).
+ */
+function earlierResultTexts(
+  messages: readonly Record<string, unknown>[],
+  result: Record<string, unknown> | null,
+): string[] {
+  return messages.flatMap((m) =>
+    m !== result && m.type === "result" && typeof m.result === "string" ? [m.result] : [],
+  );
+}
+
+/**
  * The harness class of a run that did NOT complete normally, or null for a clean result
  * (`type: "result"`, subtype `success`, `is_error` false, exit status 0, no structured error on
  * any message, no reported `errors`). `messages` are the parsed messages and `result` the last result event (null when
@@ -642,8 +659,8 @@ function errorTexts(errors: unknown): string[] {
  * `success`, `is_error` false, exit status 0, no structured error on any message, and no
  * reported `errors` (`reportsErrors`, #657). A clean
  * result is the agent's outcome (a missing `DONE`/`NOT DONE` line is "no claim"), with one
- * fail-closed exception: no claim line AND usage-quota wording in its text, on stderr or in an
- * assistant message's text (#993) is
+ * fail-closed exception: no claim line AND usage-quota wording in its text, on stderr, in an
+ * assistant message's text (#993) or in an earlier result event's text (#996) is
  * `usage-limit` (round 3, R2-D3b; #606 S1), and the narrow billing / auth phrases stop with
  * their own class (#607 round 3, L1). The full text fallback runs only on runs that
  * did not complete normally (no result event: stdout and stderr; an error result: its text,
@@ -692,16 +709,21 @@ export function interpretResult(stdout: string, stderr: string, code: number | n
   // #993: the result text and stderr are each read on their own as well as joined, so no field
   // runs into the next (text ending "I set the rate" beside stderr "limit reached" must not read
   // as "rate limit reached"), and so is the text of each assistant message (`assistantTexts`:
-  // under `--verbose`, the wording can appear only there). The strongest class wins.
+  // under `--verbose`, the wording can appear only there), and so is the `result` text of each
+  // earlier result event (`earlierResultTexts`, #996 round 1, B2). The strongest class wins.
   if (claim === "no-claim") {
-    const found = [`${text}\n${stderr}`, text, stderr, ...assistantTexts(messages)].map(
-      classOfClaimlessCleanResult,
-    );
+    const found = [
+      `${text}\n${stderr}`,
+      text,
+      stderr,
+      ...assistantTexts(messages),
+      ...earlierResultTexts(messages, result),
+    ].map(classOfClaimlessCleanResult);
     const cls = CLASS_STRENGTH.find((c) => found.includes(c)) ?? null;
     if (cls !== null)
       fault(
         cls,
-        `claude returned a clean result with no claim, and its text or stderr names a ${cls} fault`,
+        `claude returned a clean result with no claim, and its text, stderr, an assistant message or an earlier result names a ${cls} fault`,
       );
   }
   return { claim, usage };

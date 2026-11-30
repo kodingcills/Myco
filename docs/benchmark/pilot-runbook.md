@@ -341,8 +341,9 @@ start hitting limits, raise `--delay-s`. Override per invocation with `--concurr
   counted); a clean result with a claim line is never reclassified, whatever stderr says.
   Since #993 the text and stderr are each read alone as well as joined (text ending "I set the
   rate" beside stderr `limit reached` is the quota, not "rate limit reached"), and so is the
-  text of each assistant message (its `text` blocks, never a tool's input or result), because
-  under `--verbose` the wording can appear only there; the strongest class wins.
+  text of each assistant message (its `text` blocks, never a tool's input or result) and the
+  `result` text of each earlier result event (#996), because under `--verbose` the wording can
+  appear only there; the strongest class wins.
   Since #607 round 3 (L1, lead rule 04:52Z) the same exception covers a narrow, numberless
   set of exact CLI billing and auth phrases, folded like the rest: "credit balance is too
   low" and "out of extra usage" (`billing`), "please run /login", "not logged in", "invalid
