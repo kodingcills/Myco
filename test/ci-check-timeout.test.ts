@@ -98,6 +98,14 @@ describe("required check jobs: names and timeouts (#747, #757)", () => {
     expect(CI).not.toMatch(/shards below have the same 15/);
   });
 
+  it("cites only #972 as a shard limit hit; #842's shard never got a runner (#1003 B1)", () => {
+    const lines = shards.split("\n");
+    const at = lines.findIndex((l) => /^ {4}timeout-minutes:/.test(l));
+    const above = lines.slice(Math.max(0, at - 6), at).join("\n");
+    expect(above).toContain("#972");
+    expect(above).not.toContain("#842");
+  });
+
   it("records the limit hits correctly (twice on #711, not three times) and no stale 25-minute macOS claim", () => {
     expect(CI).toContain("(once on main, twice on #711)");
     expect(CI).not.toMatch(/three times on #711/);
@@ -115,6 +123,12 @@ describe("docs/ci.md states the job timeouts and the reason for the shard value 
     expect(section).toContain("#1000");
     expect(section).toMatch(/contended macOS runners/);
     expect(section).not.toMatch(/each macOS check shard have `timeout-minutes: 15`/);
+  });
+
+  it("cites #972 (run 46440708155) as the evidence, not #842's queue cancellation (#1003 B1)", () => {
+    expect(section).toMatch(/#972\s+\(run 46440708155\)/);
+    expect(section).not.toContain("#842");
+    expect(section).not.toContain("46455382660");
   });
 });
 

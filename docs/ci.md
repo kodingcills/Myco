@@ -331,8 +331,8 @@ the one that counts.
 plain `main` and was cancelled at the 15-min limit (once on `main`, twice on #711); #747 step 1 (#758) raised it to 25
 as a stopgap, and step 2 (#757) split it into shards, each back under the original 15.
 On 2026-11-30 contended macOS runners pushed shards past 15 min: both shards of #972
-(run 46440708155) and shard 1 of #842 (run 46455382660) were cancelled at the limit,
-failing the required `check (macos-latest)` on verified PRs. #1000 raised each shard to
+(run 46440708155) ran about 15 min and were cancelled at the limit, failing the
+required `check (macos-latest)` on a verified PR. #1000 raised each shard to
 25, the value #747 step 1 used, so a shard running 16-24 min no longer fails the check.
 This covers shard run time only: no test is retried or skipped, and Ubuntu stays at 15.
 From 2026-11-23 to 11-25, macOS `myco-agent tests` took at most 0.9 min. A hang ends
