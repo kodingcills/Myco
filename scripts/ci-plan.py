@@ -216,10 +216,9 @@ SAFETY_NAME = re.compile(r"secur|secret|sandbox|fault|mutat|tamper|egress|guard|
 # related test files it runs the full suite instead.
 AFFECTED_MAX_TESTS = 150
 
-# The `check` job's macOS leg and `myco-agent tests (macos-latest)` are the macOS queue.
-# The agent's macOS job (not required) runs on pushes to main and on PRs that change
-# agent/ or the workflows; AGENT_MACOS_PATHS lists the paths.
-AGENT_MACOS_PATHS = ("agent/", ".github/")
+# The macOS `check` shards (#757) are the only macOS jobs on a PR. The non-required macOS
+# jobs run in .github/workflows/macos-post-merge.yml (main pushes and nightly, #678), so
+# the plan has no macOS output.
 
 # `pnpm test` runs this file on its own in a forked pool, so `vitest run --changed`
 # excludes it; targeted mode reruns it the same way when one of these paths changes.
@@ -255,7 +254,6 @@ class Plan:
     safety: list[str] = field(default_factory=list)
     related: list[str] = field(default_factory=list)
     affected_all: bool = False
-    agent_macos: bool = True
 
     def outputs(self) -> dict[str, str]:
         return {
@@ -270,7 +268,6 @@ class Plan:
             "safety": " ".join(self.safety),
             "related": " ".join(self.related),
             "affected_all": str(self.affected_all).lower(),
-            "agent_macos": str(self.agent_macos).lower(),
         }
 
 
@@ -537,14 +534,6 @@ def plan(
     draft: bool = False,
 ) -> Plan:
     p = Plan()
-    # The agent's macOS job: on every non-PR run, and on a PR that touches agent/ or the
-    # workflows, or whose diff is unknown or too large to read.
-    p.agent_macos = (
-        event != "pull_request"
-        or files is None
-        or len(files) > MAX_FILES
-        or any(starts(f, AGENT_MACOS_PATHS) for f in files)
-    )
     if event != "pull_request":
         p.reasons.append(f"event {event or 'unknown'}: full on every non-PR run")
         return p
@@ -755,7 +744,6 @@ def main(argv: list[str] | None = None) -> int:
             if result.mode == "affected":
                 what = "the whole suite" if result.affected_all else f"{len(result.related)} related tests"
                 fh.write(f"- {what}, ubuntu only (draft; mark the PR ready for the full run it can merge on)\n")
-            fh.write(f"- myco-agent tests (macos-latest): {outputs['agent_macos']}\n")
             if result.doc_tests:
                 fh.write(f"- doc tests: {outputs['doc_tests']}\n")
             if files is not None:
