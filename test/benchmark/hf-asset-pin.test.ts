@@ -7,8 +7,8 @@
  *
  * Fakes only: the Python side runs under an audit hook that refuses every socket connect and
  * name lookup, and the fetch guard wraps a fake `requests` module. Nothing is downloaded.
- * With MYCO_UPSTREAM_OSWORLD (the upstream CI job) every pinned task JSON of the office subset
- * is pinned as well.
+ * The same rewrite over every pinned task JSON of the office subset, from a fresh OSWorld clone,
+ * runs in test/benchmark/upstream-r1-grade.test.ts (the upstream CI job).
  */
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -25,8 +25,6 @@ import {
 import { pinnedStamp } from "./upstream-fixture.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
-const OSW = process.env.MYCO_UPSTREAM_OSWORLD ?? "";
-const REQUIRED = process.env.MYCO_UPSTREAM_REQUIRED === "1";
 const MODULE = join(ROOT, OSWORLD_HF_ASSETS.module);
 const PATCH = join(ROOT, "src/gate-hooks/osworld/run_multienv_claude.gate.patch");
 const hasPython = spawnSync("python3", ["--version"]).status === 0;
@@ -46,7 +44,6 @@ function runCheck(): Obj {
     join(ROOT, "src/benchmark/upstream"),
     join(ROOT, "benchmark/upstream/osworld-office-v1/tasks.jsonl"),
   ];
-  if (OSW) args.push(OSW);
   const done = spawnSync("python3", args, {
     encoding: "utf8",
     timeout: 60_000,
@@ -286,17 +283,6 @@ describe.runIf(hasPython)("hf_asset_pin.py (fakes only, no network)", () => {
     expect(g.idempotent).toBe(true);
     expect(g.marked).toBe(true);
   });
-
-  describe.runIf(Boolean(OSW) || REQUIRED)("against the pinned OSWorld task JSONs", () => {
-    it("pins every one of the 117 office task JSONs at the OSWorld pin: 253 URLs rewritten, none left on main, none refused, nothing else changed", () => {
-      expect(report.clone).toEqual({
-        tasks: 117,
-        rewritten: 253,
-        kept: 0,
-        leftOnMain: 0,
-        refused: [],
-        unchangedOutsideUrls: true,
-      });
-    });
-  });
+  // The same check against the 117 pinned task JSONs of a fresh OSWorld clone runs in the
+  // upstream CI job's R1 harness step: test/benchmark/upstream-r1-grade.test.ts.
 });

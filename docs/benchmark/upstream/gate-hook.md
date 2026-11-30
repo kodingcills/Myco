@@ -202,7 +202,7 @@ route that runs a command on the desktop.
 Nothing else changes: not the environment, not the controller, not the loop, not the
 evaluator. All arms run this same patched runner. The patched runner's SHA-256 is pinned
 (`OSWORLD_HARNESS.patchedAgentRunnerSha256`,
-`f7fbb6006bad43270a521575cab663562dadb55093623103a3836250a20b46b5`), and the R1 grader refuses a
+`5c300235f4024a1fee6fe54545de8add5157222d8983045d9158fd001c53e0e0`), and the R1 grader refuses a
 run whose recorded runner digest is anything else. The CI job checks that the patch applies to
 a fresh pinned clone and produces exactly that digest (`test/benchmark/upstream-r1-grade.test.ts`).
 

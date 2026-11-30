@@ -74,7 +74,7 @@ export const OSWORLD_HARNESS = {
    * self-check bypass the gate by configuration. A run stamp must carry this digest for the
    * runner file and the upstream digest for every other harness file.
    */
-  patchedAgentRunnerSha256: "f7fbb6006bad43270a521575cab663562dadb55093623103a3836250a20b46b5",
+  patchedAgentRunnerSha256: "5c300235f4024a1fee6fe54545de8add5157222d8983045d9158fd001c53e0e0",
   /**
    * Every harness file a run uses patched, with its patched SHA-256: the runner (gate hook
    * plus the `myco-fleet` provider choice) and the two files the provider registration patch
@@ -84,7 +84,7 @@ export const OSWORLD_HARNESS = {
    */
   patchedFiles: {
     "scripts/python/run_multienv_claude.py":
-      "f7fbb6006bad43270a521575cab663562dadb55093623103a3836250a20b46b5",
+      "5c300235f4024a1fee6fe54545de8add5157222d8983045d9158fd001c53e0e0",
     "desktop_env/desktop_env.py":
       "383fc1e64c5aaa22de779645ab7911180878242379413d38fb59e002ed75340d",
     "desktop_env/providers/__init__.py":
