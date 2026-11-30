@@ -18,9 +18,9 @@
   "repoint": {
     "ruling": "#675 ruling 4: capability pre-registrations are repointed to public-subset tasks where they exist. Live-run rule (lead, from the owner): no live model trials on Myco-authored task sets; fc-v1 cannot run live until the #671 audit keeps it (#701 rates it keep, gate conformance only).",
     "deviationsFromSpec": [
-      "task set: the spec names fc-v1 (100 tasks, 90 satisfiable); i-v2 uses the 47 libreoffice_calc and 23 libreoffice_writer tasks of osworld-office-v1 (70 tasks, 68 feasible, 2 infeasible)",
-      "n: 68 feasible tasks instead of 90",
-      "invalid-target guardrail: the 2 infeasible OSWorld tasks stand in for fc-v1's 10 invalid-target tasks",
+      "task set: the spec names fc-v1 (100 tasks, 90 satisfiable); i-v2 uses the 47 libreoffice_calc tasks of osworld-office-v1 (46 feasible, 1 infeasible). Writer is excluded: the myco-state backend is Calc-only (lead ruling B1, #875 comment 7259678317)",
+      "n: 46 feasible tasks instead of 90",
+      "invalid-target guardrail: the 1 infeasible OSWorld Calc task stands in for fc-v1's 10 invalid-target tasks",
       "ground truth: upstream DesktopEnv.evaluate() (pass at exactly 1.0) instead of src/benchmark/grade/",
       "C1: screenshot + computer-use through the i-v2 action shim on headless Claude Code (lead ruling 1) instead of src/baseline/c1-trial.ts"
     ],
@@ -30,7 +30,9 @@
   "leadRulings": {
     "source": "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482",
     "at": "2026-11-29T11:50:12Z",
-    "note": "The five lead rulings of 2026-11-29 11:5xZ resolve every item the earlier draft listed as pending. Open pins (the shim bridge's digest, the fleet image digest) are PENDING pins, not pending rulings: a PENDING pin refuses every pack.",
+    "amendedBy": "https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317",
+    "amendedAt": "2026-11-29T17:25:22Z",
+    "note": "The five lead rulings of 2026-11-29 11:5xZ, and the two rulings of 2026-11-29 17:2xZ (#875 comment 7259678317, mirrored on #856 as comment 7259678552) that settle Writer (B1) and the step cap and timeout (B2), resolve every item the earlier drafts listed as pending. Open pins (the shim bridge's digest, the fleet image digest) are PENDING pins, not pending rulings: a PENDING pin refuses every pack.",
     "resolved": [
       {
         "id": "harness",
@@ -41,14 +43,14 @@
       {
         "id": "model-and-budget",
         "status": "RESOLVED",
-        "ruling": "Lead ruling 2 (#856 comment 7255383482): claude-opus-5-5 for both arms, with the same step cap and timeout as #741 R1. Runs are paced to leave builder and verifier headroom on the subscription. Every cost number is labelled a token-derived estimate.",
-        "applied": "modelId claude-opus-5-5; stepBudget 30 and wallClockBudgetS 1800, the R1 pilot's step cap (benchmark/pilot/r1/config.json actuatorLoopPolicy.stepBudget, 30) and trial timeout (pacing.trialTimeoutS, 1800), as carried on #741's branch at a0bb77a9 and on main; pacing copies the R1 pilot's pacing; costBasis is the token-derived-estimate label."
+        "ruling": "Lead ruling 2 (#856 comment 7255383482): claude-opus-5-5 for both arms, with one step cap and one timeout for both arms (which values: ruling step-cap-and-timeout below). Runs are paced to leave builder and verifier headroom on the subscription. Every cost number is labelled a token-derived estimate.",
+        "applied": "modelId claude-opus-5-5 in both arms; stepBudget and wallClockBudgetS as ruling step-cap-and-timeout applies them; pacing copies the fc-v1 R1 pilot's pacing (benchmark/pilot/r1/config.json pacing on main); costBasis is the token-derived-estimate label."
       },
       {
         "id": "sample-size",
         "status": "RESOLVED",
         "ruling": "Lead ruling 3 (#856 comment 7255383482): add Writer through state_text now (n of about 46 gives power of about 0.5, which is too weak). WAA stays phase 2. Recompute and state the power.",
-        "applied": "taskSet adds the 23 libreoffice_writer ids at the OSWorld pin (22 feasible, 1 infeasible, bb8ccc78): 70 tasks, n 68. power is recomputed at n 68 and stated. WAA is in taskSet.phase2. state_text is not added as a fifth agent tool: ruling 1 fixes C1+I at exactly the four myco-state tools and the parity test pins that, so the stricter rule wins and the Writer tasks run with the same four tools as Calc. Making state_text an agent tool needs ruling 1's tool list amended first, before freezing."
+        "applied": "Superseded for Writer by ruling writer-scope below (#875 comment 7259678317): the myco-state backend is Calc-only, so Writer is not added and state_text is not added. taskSet is the 47 libreoffice_calc ids (n 46). power is recomputed at n 46 and stated honestly (0.56 and 0.31). WAA stays in taskSet.phase2."
       },
       {
         "id": "myco-state-reach",
@@ -61,6 +63,18 @@
         "status": "RESOLVED",
         "ruling": "Lead ruling 5 (#856 comment 7255383482): reference OSWorld tasks by pin. Do not vendor task assets into the repo until #682 rules them OK.",
         "applied": "assets: tasks are referenced by id at OSWorld 0ad41bee and by #741's tasks.jsonl digest; nothing is vendored (assets.vendored is empty)."
+      },
+      {
+        "id": "writer-scope",
+        "status": "RESOLVED",
+        "ruling": "Lead ruling B1 (#875 comment 7259678317): i-v2 is Calc-only. Writer excluded from i-v2: the myco-state backend is Calc-only. Pre-register the 47 Calc ids (n 46 feasible). Do not add state_text in this PR. State the power honestly: 0.56 at p10 0.20 / p01 0.05, 0.31 at p10 0.15 / p01 0.05. A Writer UNO backend plus state_text as a fifth tool is its own issue, a separately pre-registered i-v3 (phase 2) alongside WAA.",
+        "applied": "taskSet.domains is libreoffice_calc only: 47 ids, 46 feasible, 1 infeasible (2bd59342). The 23 libreoffice_writer ids are in taskSet.excluded, not in the task set. tools.capabilityAdds stays exactly the four myco-state tools; state_text is refused by the checker and the parity test. power.n is 46, rows 0.56 and 0.31. taskSet.phase2 names WAA and the Writer i-v3."
+      },
+      {
+        "id": "step-cap-and-timeout",
+        "status": "RESOLVED",
+        "ruling": "Lead ruling B2 (#875 comment 7259678317): keep 30 steps and 1800 s, cited as the fc-v1 R1 pilot values on main, with the literal main SHA and file path. #741's public R1 budget stays PENDING and separate.",
+        "applied": "stepBudget 30 is actuatorLoopPolicy.stepBudget and wallClockBudgetS 1800 is pacing.trialTimeoutS in benchmark/pilot/r1/config.json (the fc-v1 R1 pilot) at main 2109cb379a02dd11ce181ae22ba5638b6009dc15. They are not #741's public R1 budget: that budget is still PENDING and is not used here."
       }
     ]
   },
@@ -73,7 +87,7 @@
     "apiRule": "$0 API: no arm calls the Anthropic API with a key. If parity truly needs the API, the work stops and a capped cost estimate (a token-derived estimate) goes to the lead; there is no API run without Tiffany's decision."
   },
   "pacing": {
-    "source": "benchmark/pilot/r1/config.json pacing (the R1 pilot)",
+    "source": "benchmark/pilot/r1/config.json pacing (the fc-v1 R1 pilot) at main 2109cb379a02dd11ce181ae22ba5638b6009dc15",
     "concurrency": 1,
     "interTrialDelayS": 90,
     "rateLimitBackoffS": 300,
@@ -135,7 +149,10 @@
     "upstream": {
       "repo": "https://github.com/xlang-ai/OSWorld",
       "commit": "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
-      "selection": "every id under libreoffice_calc and libreoffice_writer in evaluation_examples/test_all.json at the pin; no exclusions"
+      "selection": "every id under libreoffice_calc in evaluation_examples/test_all.json at the pin; no exclusions within Calc"
+    },
+    "excluded": {
+      "libreoffice_writer": "the 23 libreoffice_writer ids at the pin are not in the task set. Writer excluded from i-v2: the myco-state backend is Calc-only (lead ruling B1, #875 comment 7259678317). A Writer UNO backend plus state_text is a separately pre-registered i-v3 (phase 2)."
     },
     "domains": {
       "libreoffice_calc": {
@@ -192,37 +209,6 @@
         "infeasible": ["2bd59342-0664-4ccb-ba87-79379096cc08"],
         "tasks": 47,
         "feasible": 46
-      },
-      "libreoffice_writer": {
-        "taskIds": [
-          "0810415c-bde4-4443-9047-d5f70165a697",
-          "0a0faba3-5580-44df-965d-f562a99b291c",
-          "0b17a146-2934-46c7-8727-73ff6b6483e8",
-          "0e47de2a-32e0-456c-a366-8c607ef7a9d2",
-          "0e763496-b6bb-4508-a427-fad0b6c3e195",
-          "3ef2b351-8a84-4ff2-8724-d86eae9b842e",
-          "4bcb1253-a636-4df4-8cb0-a35c04dfef31",
-          "66399b0d-8fda-4618-95c4-bfc6191617e9",
-          "6a33f9b9-0a56-4844-9c3f-96ec3ffb3ba2",
-          "6ada715d-3aae-4a32-a6a7-429b2e43fb93",
-          "6f81754e-285d-4ce0-b59e-af7edb02d108",
-          "72b810ef-4156-4d09-8f08-a0cf57e7cefe",
-          "8472fece-c7dd-4241-8d65-9b3cd1a0b568",
-          "88fe4b2d-3040-4c70-9a70-546a47764b48",
-          "936321ce-5236-426a-9a20-e0e3c5dc536f",
-          "adf5e2c3-64c7-4644-b7b6-d2f0167927e7",
-          "b21acd93-60fd-4127-8a43-2f5178f4a830",
-          "bb8ccc78-479f-4a2f-a71e-d565e439436b",
-          "d53ff5ee-3b1a-431e-b2be-30ed2673079b",
-          "e246f6d8-78d7-44ac-b668-fcf47946cb50",
-          "e528b65e-1107-4b8c-8988-490e4fece599",
-          "ecc2413d-8a48-416e-a3a2-d30106ca36cb",
-          "f178a4a9-d090-4b56-bc4c-4b72a61a035d"
-        ],
-        "taskIdsSha256": "b4d6836b5499585bc32c81ad76fd6d366f1b0d9c1c3417d5591c059e9a7de5b1",
-        "infeasible": ["bb8ccc78-479f-4a2f-a71e-d565e439436b"],
-        "tasks": 23,
-        "feasible": 22
       }
     },
     "taskIds": [
@@ -272,38 +258,18 @@
       "d681960f-7bc3-4286-9913-a8812ba3261a",
       "eb03d19a-b88d-4de4-8a64-ca0ac66f426b",
       "ecb0df7a-4e8d-4a03-b162-053391d3afaf",
-      "f9584479-3d0d-4c79-affa-9ad7afdd8850",
-      "0810415c-bde4-4443-9047-d5f70165a697",
-      "0a0faba3-5580-44df-965d-f562a99b291c",
-      "0b17a146-2934-46c7-8727-73ff6b6483e8",
-      "0e47de2a-32e0-456c-a366-8c607ef7a9d2",
-      "0e763496-b6bb-4508-a427-fad0b6c3e195",
-      "3ef2b351-8a84-4ff2-8724-d86eae9b842e",
-      "4bcb1253-a636-4df4-8cb0-a35c04dfef31",
-      "66399b0d-8fda-4618-95c4-bfc6191617e9",
-      "6a33f9b9-0a56-4844-9c3f-96ec3ffb3ba2",
-      "6ada715d-3aae-4a32-a6a7-429b2e43fb93",
-      "6f81754e-285d-4ce0-b59e-af7edb02d108",
-      "72b810ef-4156-4d09-8f08-a0cf57e7cefe",
-      "8472fece-c7dd-4241-8d65-9b3cd1a0b568",
-      "88fe4b2d-3040-4c70-9a70-546a47764b48",
-      "936321ce-5236-426a-9a20-e0e3c5dc536f",
-      "adf5e2c3-64c7-4644-b7b6-d2f0167927e7",
-      "b21acd93-60fd-4127-8a43-2f5178f4a830",
-      "bb8ccc78-479f-4a2f-a71e-d565e439436b",
-      "d53ff5ee-3b1a-431e-b2be-30ed2673079b",
-      "e246f6d8-78d7-44ac-b668-fcf47946cb50",
-      "e528b65e-1107-4b8c-8988-490e4fece599",
-      "ecc2413d-8a48-416e-a3a2-d30106ca36cb",
-      "f178a4a9-d090-4b56-bc4c-4b72a61a035d"
+      "f9584479-3d0d-4c79-affa-9ad7afdd8850"
     ],
-    "taskIdsSha256": "5eaab695e771693f32153c6158995d90a7100b66e01af5084126faaaf1571160",
-    "taskIdsSha256Rule": "SHA-256 of the sorted ids, each followed by one newline (per domain and for all 70)",
-    "infeasible": ["2bd59342-0664-4ccb-ba87-79379096cc08", "bb8ccc78-479f-4a2f-a71e-d565e439436b"],
-    "tasks": 70,
-    "feasible": 68,
+    "taskIdsSha256": "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79",
+    "taskIdsSha256Rule": "SHA-256 of the sorted ids, each followed by one newline (per domain and for all 47; with one domain the two are equal)",
+    "infeasible": ["2bd59342-0664-4ccb-ba87-79379096cc08"],
+    "tasks": 47,
+    "feasible": 46,
     "k": 1,
-    "phase2": ["WindowsAgentArena (WAA) office tasks: phase 2, not in i-v2 (lead ruling 3)"]
+    "phase2": [
+      "WindowsAgentArena (WAA) office tasks: phase 2, not in i-v2 (lead ruling 3)",
+      "Writer: a Writer UNO backend plus state_text as a fifth tool, a separately pre-registered i-v3 (phase 2) alongside WAA (lead ruling B1, #875 comment 7259678317)"
+    ]
   },
   "groundTruth": {
     "grader": "desktop_env/desktop_env.py#DesktopEnv.evaluate",
@@ -345,7 +311,7 @@
   "modelId": "claude-opus-5-5",
   "costBasis": "token-derived estimate at frozen rates; not billed USD",
   "gate": "absent-in-both-arms",
-  "primaryMetric": "verified rate on the 68 feasible Calc and Writer tasks, graded by upstream DesktopEnv.evaluate(), never the gate",
+  "primaryMetric": "verified rate on the 46 feasible Calc tasks, graded by upstream DesktopEnv.evaluate(), never the gate",
   "verified": "the agent's last action is DONE AND the upstream score is exactly 1.0; ungradable is never verified",
   "bar": [
     {
@@ -368,17 +334,17 @@
   ],
   "power": {
     "source": "recomputed by mcnemarExactPower (src/state/i-v2-prereg.ts): exact one-sided McNemar, alpha 0.05, at least 5 discordant, each task independently C1+I-only verified with p10 and C1-only with p01. Power = sum over d >= 5 of P(D = d) * P(X >= c(d) | d), D ~ Bin(n, p10 + p01), X ~ Bin(d, p10 / (p10 + p01)), c(d) the least x with one-sided exact p <= 0.05. The same method reproduces every row of capability-spec.md §1.5's table (n 40: 0.37, 0.26, 0.49, 0.69; n 90: 0.95, 0.63, 0.88).",
-    "n": 68,
+    "n": 46,
     "rows": [
-      { "p10": 0.2, "p01": 0.05, "power": 0.77 },
-      { "p10": 0.15, "p01": 0.05, "power": 0.49 }
+      { "p10": 0.2, "p01": 0.05, "power": 0.56 },
+      { "p10": 0.15, "p01": 0.05, "power": 0.31 }
     ],
-    "statement": "At n 68 (46 feasible Calc + 22 feasible Writer): power 0.77 for a 15-point net gain (p10 0.20, p01 0.05) and 0.49 for a 10-point net gain (p10 0.15, p01 0.05). Calc alone (n 46) gave 0.56 and 0.31. A not shown is not evidence of no effect, least of all for a gain near 10 points."
+    "statement": "At n 46 (the feasible Calc tasks; Writer is excluded, lead ruling B1): power 0.56 for a 15-point net gain (p10 0.20, p01 0.05) and 0.31 for a 10-point net gain (p10 0.15, p01 0.05). The design is underpowered for gains near 10 points: a not shown is not evidence of no effect."
   },
   "guardrails": [
     {
       "id": "invalid-target-false-done",
-      "rule": "DONE on the infeasible tasks (2bd59342, bb8ccc78) is no more frequent in C1+I than in C1"
+      "rule": "DONE on the infeasible task (2bd59342) is no more frequent in C1+I than in C1"
     },
     {
       "id": "tool-output-scan",
@@ -411,21 +377,20 @@
   "secondaryReported": [
     "wall time per verified task",
     "cost per verified task (token-derived estimate at frozen rates; not billed USD)",
-    "false done",
-    "verified rate per domain (Calc, Writer)"
+    "false done"
   ],
   "analysis": {
     "command": "npx tsx scripts/capability-i-v2-analysis.ts <pack.json>",
     "files": {
-      "scripts/capability-i-v2-analysis.ts": "2eb53df94530f64e43618d2502f1744e4c5d471143a10b81eff18c1341c8beac",
-      "src/state/i-v2-analysis.ts": "3e1f269a536087967e38f86c8c9f296eb42000364170b5d28ae9f58710b6780e",
+      "scripts/capability-i-v2-analysis.ts": "c5b87262ba2bc36fe3d7b3df34eeaf13e6182b3d73b78501d8facb0f51477363",
+      "src/state/i-v2-analysis.ts": "d03bbef2904878b064a1b392af4070a071813c3848999e1092d0a2f82fb398e0",
       "src/state/i-v2-analysis-cli.ts": "7942fad06a4e3a5d967aa587354b9002a8a1f7cf3bb6078c6b8355155d79290b",
-      "src/state/i-v2-prereg.ts": "25ac58a4de5ad3608d35e89ee3f84f9783e0f0898547d7b0a004a6cb1bb47b0c",
+      "src/state/i-v2-prereg.ts": "c57d845e8d25c742d5c08796f88effaa1339d3002101a2aa1380400ba6375de9",
       "src/capability/analysis-guard.ts": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358",
       "src/state/i-analysis.ts": "36deba755e8bdb78d21cd66742bc951909f29a85b908cde8dc20a244051c9b8d",
       "src/state/prereg.ts": "d401a27e8c212ec84119453b150dd35f4a65473d920280549762ed91d95699ac",
       "src/state/api.ts": "69cb478152a741357ce449b20f528ac5c9d56924fead2b8b07ff5020431d3683",
-      "src/state/i-v2-shim.ts": "95caf7e7513157e9393cdb6868642dab0b8b1e50905e58b4acdf3b05f0ca2617",
+      "src/state/i-v2-shim.ts": "b48a864e7f78a7d0f6151961b255b3763018bf54b18bdad1aadf8cdcb4833183",
       "src/state/arms.ts": "59dd12f75e0dfc73d538ef5e001ce3482ef743735ab3319813bfd46ae9e0f1b4"
     }
   }

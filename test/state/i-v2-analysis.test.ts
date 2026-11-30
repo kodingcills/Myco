@@ -38,8 +38,10 @@ const hex = (s: string) => createHash("sha256").update(s).digest("hex");
 const COMMIT = "abc1234";
 const MODEL = "claude-opus-5-5";
 const FC = readFcV1TaskIds(ROOT);
-/** The two infeasible tasks: Calc 2bd59342, Writer bb8ccc78. */
-const INFEASIBLE = ["2bd59342-0664-4ccb-ba87-79379096cc08", "bb8ccc78-479f-4a2f-a71e-d565e439436b"];
+/** The one infeasible task: Calc 2bd59342. */
+const INFEASIBLE = ["2bd59342-0664-4ccb-ba87-79379096cc08"];
+/** A Writer id at the OSWorld pin: excluded from i-v2 (ruling B1, the backend is Calc-only). */
+const WRITER_ID = "0810415c-bde4-4443-9047-d5f70165a697";
 const isFeasible = (t: string) => !INFEASIBLE.includes(t);
 
 /** A test-only ratified copy of the draft: what a frozen i-v2 could look like. Never committed. */
@@ -139,8 +141,8 @@ describe("the baseline: a ratified copy and a good pack are shown", () => {
     expect(a).toMatchObject({ status: "shown", barShown: true, exitCode: 0 });
     expect(a.components[0]).toMatchObject({ id: 1, shown: true, favouring: 10, against: 0 });
     expect(a.components[1]).toMatchObject({ id: 2, shown: true });
-    expect(a.feasible.cap).toMatchObject({ trials: 68, verified: 20 });
-    expect(a.feasible.base).toMatchObject({ trials: 68, verified: 10 });
+    expect(a.feasible.cap).toMatchObject({ trials: 46, verified: 20 });
+    expect(a.feasible.base).toMatchObject({ trials: 46, verified: 10 });
   });
 });
 
@@ -304,6 +306,11 @@ describe("refusals: each turns a shown pack into not shown, with its code", () =
       (k) => (rowAt(k).taskId = "00000000-0000-0000-0000-000000000000"),
       "NOT_IN_TASK_SET",
     ],
+    [
+      "a Writer task (excluded by ruling B1)",
+      (k) => (rowAt(k).taskId = WRITER_ID),
+      "NOT_IN_TASK_SET",
+    ],
     ["a secondary-arm row", (k) => (rowAt(k).arm = "hcu+shell+I"), "NOT_A_PRIMARY_ARM"],
     ["a duplicate trial", (k) => k.rows.push({ ...k.rows[0] } as IV2TrialRow), "DUPLICATE_TRIAL"],
     ["a dropped trial", (k) => k.rows.splice(3, 1), "MISSING_TRIAL"],
@@ -320,7 +327,7 @@ describe("refusals: each turns a shown pack into not shown, with its code", () =
     [
       "DONE on the infeasible task in C1+I only",
       (k) => {
-        const r = k.rows.find((x) => x.taskId === INFEASIBLE[1] && x.arm === "C1+I") as IV2TrialRow;
+        const r = k.rows.find((x) => x.taskId === INFEASIBLE[0] && x.arm === "C1+I") as IV2TrialRow;
         (r as { lastAction: string }).lastAction = "DONE";
       },
       "GUARDRAIL_INFEASIBLE_DONE",
@@ -463,7 +470,7 @@ describe("verified, the bar and the guardrail", () => {
     for (const r of pack.rows)
       if (INFEASIBLE.includes(r.taskId)) (r as { lastAction: string }).lastAction = "DONE";
     const a = run(p, pack);
-    expect(a.infeasible).toEqual({ capDone: 2, baseDone: 2 });
+    expect(a.infeasible).toEqual({ capDone: 1, baseDone: 1 });
     expect(a.barShown).toBe(true);
   });
 });

@@ -1,5 +1,5 @@
 /**
- * Track I v2 pre-registered analysis, on the OSWorld Calc + Writer subset (GitHub #856):
+ * Track I v2 pre-registered analysis, on the OSWorld Calc subset (GitHub #856):
  *
  *   npx tsx scripts/capability-i-v2-analysis.ts <pack.json>
  *

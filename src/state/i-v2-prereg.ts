@@ -1,17 +1,19 @@
 /**
  * Capability track I, pre-registration version 2 (GitHub #856): the draft repointed to the
- * OSWorld office subset per #675 ruling 4, with the five lead rulings of 2026-11-29 11:5xZ
- * (#856 comment 7255383482) applied. i-v1 (fc-v1) is left untouched.
+ * OSWorld Calc subset per #675 ruling 4, with the five lead rulings of 2026-11-29 11:5xZ
+ * (#856 comment 7255383482) and the two of 2026-11-29 17:2xZ (#875 comment 7259678317:
+ * Calc-only, and the step cap and timeout) applied. i-v1 (fc-v1) is left untouched.
  *
  * The pre-registration is `docs/product/capability-prereg/i-v2/prereg.json`. Its hash is the
  * same canonical-JSON SHA-256 as i-v1's (`preregHash` in ./prereg.ts), recorded beside it in
  * `prereg.sha256`.
  *
  * `iV2PreregProblems` checks the draft against the spec's track I bar, the rulings (no
- * pending ruling; the headless Claude Code shim, never the API-billing `AnthropicAgent`;
- * `claude-opus-5-5`, #741 R1's step cap and timeout; Calc + Writer; the read-only UNO pipe;
- * tasks by pin, nothing vendored), the pinned task ids, the exact tool lists, the recomputed
- * power and the frozen analysis files. `toolListParityProblems` is the pack-side tool-list
+ * pending ruling; the headless Claude Code shim, never the API-billing `AnthropicAgent`, and
+ * the $0-API rule; `claude-opus-5-5`, the fc-v1 R1 pilot's step cap and timeout as on main;
+ * Calc only, Writer excluded because the `myco-state` backend is Calc-only; the read-only UNO
+ * pipe; tasks by pin, nothing vendored), the pinned task ids, the exact tool lists, the
+ * recomputed power and the frozen analysis files. `toolListParityProblems` is the pack-side tool-list
  * check: C1 exactly screenshot + computer-use, C1+I exactly those plus the four `myco-state`
  * tools. The launch-side parity test is `iV2ShimParityProblems` (./i-v2-shim.ts).
  *
@@ -49,18 +51,34 @@ export type IV2Arm = (typeof I_V2_ARMS)[number];
 /** The lead rulings that resolved every pending item (#856 comment 7255383482). */
 export const I_V2_RULINGS_URL =
   "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482";
-export const I_V2_RULING_IDS = [
-  "harness",
-  "model-and-budget",
-  "sample-size",
-  "myco-state-reach",
-  "assets",
-] as const;
-/** Ruling 2: one model for both arms, and #741 R1's step cap and timeout. */
+/** The rulings that settled Writer (B1) and the step cap and timeout (B2). */
+export const I_V2_RULINGS_AMENDED_URL =
+  "https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317";
+/** Each resolved ruling and the comment it must cite. */
+export const I_V2_RULING_SOURCES = {
+  harness: "7255383482",
+  "model-and-budget": "7255383482",
+  "sample-size": "7255383482",
+  "myco-state-reach": "7255383482",
+  assets: "7255383482",
+  "writer-scope": "7259678317",
+  "step-cap-and-timeout": "7259678317",
+} as const;
+export const I_V2_RULING_IDS = Object.keys(I_V2_RULING_SOURCES) as readonly string[];
+/**
+ * Ruling 2: one model for both arms. Ruling B2: the fc-v1 R1 pilot's step cap and timeout,
+ * `benchmark/pilot/r1/config.json` (`actuatorLoopPolicy.stepBudget`, `pacing.trialTimeoutS`)
+ * at main `I_V2_BUDGET_MAIN_SHA`. Not #741's public R1 budget, which is still PENDING.
+ */
 export const I_V2_MODEL_ID = "claude-opus-5-5";
 export const I_V2_STEP_BUDGET = 30;
 export const I_V2_WALL_CLOCK_BUDGET_S = 1800;
-/** Ruling 3: Calc and Writer at the OSWorld pin; each domain's ids pinned by hash. */
+export const I_V2_BUDGET_FILE = "benchmark/pilot/r1/config.json";
+export const I_V2_BUDGET_MAIN_SHA = "2109cb379a02dd11ce181ae22ba5638b6009dc15";
+/**
+ * Ruling B1: Calc only at the OSWorld pin, its ids pinned by hash. Writer is excluded: the
+ * `myco-state` backend is Calc-only.
+ */
 export const I_V2_OSWORLD_PIN = "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f";
 export const I_V2_DOMAINS = {
   libreoffice_calc: {
@@ -68,15 +86,15 @@ export const I_V2_DOMAINS = {
     infeasible: ["2bd59342-0664-4ccb-ba87-79379096cc08"],
     taskIdsSha256: "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79",
   },
-  libreoffice_writer: {
-    tasks: 23,
-    infeasible: ["bb8ccc78-479f-4a2f-a71e-d565e439436b"],
-    taskIdsSha256: "b4d6836b5499585bc32c81ad76fd6d366f1b0d9c1c3417d5591c059e9a7de5b1",
-  },
 } as const;
 export type IV2Domain = keyof typeof I_V2_DOMAINS;
-export const I_V2_TASKS = 70;
-export const I_V2_FEASIBLE = 68;
+/** The domain ruling B1 excludes, and why. */
+export const I_V2_EXCLUDED_DOMAIN = "libreoffice_writer";
+export const I_V2_TASKS = 47;
+export const I_V2_FEASIBLE = 46;
+/** SHA-256 of all the task ids (`taskIdsSha256`), pinned here, not only in the JSON. */
+export const I_V2_TASK_IDS_SHA256 =
+  "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79";
 /** The effect sizes the power statement reports (p10 / p01), as in the spec's table. */
 export const I_V2_POWER_SCENARIOS = [
   { p10: 0.2, p01: 0.05 },
@@ -86,6 +104,8 @@ export const I_V2_POWER_SCENARIOS = [
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const COMMIT = /^[0-9a-f]{40}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const positiveNumber = (n: unknown): boolean =>
+  typeof n === "number" && Number.isFinite(n) && n > 0;
 const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 
 export interface IV2HarnessPins {
@@ -129,6 +149,7 @@ export interface IV2Prereg {
   readonly leadRulingPending: readonly string[];
   readonly leadRulings: {
     readonly source: string;
+    readonly amendedBy: string;
     readonly resolved: readonly IV2RulingRecord[];
   };
   readonly harness: {
@@ -137,7 +158,15 @@ export interface IV2Prereg {
     readonly apiBilled: false;
     readonly shim: string;
     readonly parityTest: string;
+    readonly apiRule: string;
   };
+  readonly pacing: {
+    readonly source: string;
+    readonly concurrency: number;
+    readonly interTrialDelayS: number;
+    readonly rule: string;
+  };
+  readonly secondaryReported: readonly string[];
   readonly arms: {
     readonly primary: { readonly capability: "C1+I"; readonly baseline: "C1" };
     readonly secondary: {
@@ -163,6 +192,7 @@ export interface IV2Prereg {
   readonly taskSet: {
     readonly version: "osworld-office-v1";
     readonly domains: Readonly<Record<IV2Domain, IV2DomainSet>>;
+    readonly excluded: Readonly<Record<string, string>>;
     readonly source: { readonly pr: number; readonly commit: string; readonly tasksSha256: string };
     readonly upstream: { readonly repo: string; readonly commit: string };
     readonly taskIds: readonly string[];
@@ -333,12 +363,14 @@ export function iV2PreregProblems(p: IV2Prereg, repoRoot: string): string[] {
     }
   }
 
-  // The lead rulings: all five resolved, none pending.
+  // The lead rulings: all seven resolved, none pending.
   if (!Array.isArray(p.leadRulingPending) || p.leadRulingPending.length !== 0)
     out.push("leadRulingPending must be an empty list: every ruling is resolved");
   const lr = p.leadRulings;
   const resolved: readonly IV2RulingRecord[] = Array.isArray(lr?.resolved) ? lr.resolved : [];
   if (lr?.source !== I_V2_RULINGS_URL) out.push(`leadRulings.source must be ${I_V2_RULINGS_URL}`);
+  if (lr?.amendedBy !== I_V2_RULINGS_AMENDED_URL)
+    out.push(`leadRulings.amendedBy must be ${I_V2_RULINGS_AMENDED_URL}`);
   if (
     !sameList(
       resolved.map((r) => r?.id),
@@ -346,9 +378,39 @@ export function iV2PreregProblems(p: IV2Prereg, repoRoot: string): string[] {
     )
   )
     out.push(`leadRulings.resolved must be exactly ${I_V2_RULING_IDS.join(", ")}`);
-  for (const r of resolved)
-    if (r?.status !== "RESOLVED" || !/7255383482/.test(r.ruling ?? "") || !r.applied)
-      out.push(`ruling ${String(r?.id)} must be RESOLVED, cite 7255383482 and say how it applies`);
+  for (const r of resolved) {
+    const cite: string | undefined = I_V2_RULING_SOURCES[r?.id as keyof typeof I_V2_RULING_SOURCES];
+    if (r?.status !== "RESOLVED") out.push(`ruling ${String(r?.id)} must be RESOLVED`);
+    if (cite === undefined || !(r?.ruling ?? "").includes(`comment ${cite}`))
+      out.push(`ruling ${String(r?.id)} must cite the comment that ruled it (${cite ?? "none"})`);
+    if (typeof r?.applied !== "string" || r.applied.trim().length === 0)
+      out.push(`ruling ${String(r?.id)} must say how it applies`);
+  }
+  // Ruling B1 and B2: no claim the record does not support. The step cap and timeout are the
+  // fc-v1 R1 pilot's on main, never #741's public R1 budget (still PENDING).
+  // The detector below is the only place the false claim's wording may appear in this file.
+  const falseBudgetClaim = /#741 R1|#741's branch at a0bb77a9/;
+  if (falseBudgetClaim.test(JSON.stringify(resolved)))
+    out.push(
+      "a ruling claims #741 provenance for the step cap or timeout: they are the fc-v1 R1 pilot's on main (ruling B2)",
+    );
+  const budgetRuling = resolved.find((r) => r?.id === "step-cap-and-timeout");
+  if (
+    !budgetRuling?.applied?.includes(I_V2_BUDGET_FILE) ||
+    !budgetRuling.applied.includes(I_V2_BUDGET_MAIN_SHA)
+  )
+    out.push(
+      `ruling step-cap-and-timeout must cite ${I_V2_BUDGET_FILE} at main ${I_V2_BUDGET_MAIN_SHA}`,
+    );
+  const writerRuling = resolved.find((r) => r?.id === "writer-scope");
+  if (
+    !/Writer excluded from i-v2: the myco-state backend is Calc-only/.test(
+      writerRuling?.ruling ?? "",
+    )
+  )
+    out.push(
+      "ruling writer-scope must record: Writer excluded from i-v2, the backend is Calc-only",
+    );
 
   // Ruling 1: headless Claude Code on the subscription, the shim, one harness, $0 API.
   const hx = p.harness;
@@ -361,6 +423,19 @@ export function iV2PreregProblems(p: IV2Prereg, repoRoot: string): string[] {
   )
     out.push(
       `the harness must be ${I_V2_HARNESS} (headless Claude Code, not API-billed, never AnthropicAgent) with the shim parity test`,
+    );
+  if (
+    !/^headless Claude Code on the Ultra subscription/.test(hx?.runtime ?? "") ||
+    /API/.test(hx?.runtime ?? "")
+  )
+    out.push("harness.runtime must be headless Claude Code on the Ultra subscription, no API");
+  if (
+    !/\$0 API/.test(hx?.apiRule ?? "") ||
+    !/capped cost estimate/.test(hx?.apiRule ?? "") ||
+    !/Tiffany's decision/.test(hx?.apiRule ?? "")
+  )
+    out.push(
+      "harness.apiRule must record the $0-API rule: a capped cost estimate and no API run without Tiffany's decision",
     );
   if (/mm_agents\/anthropic|run_multienv_claude/.test(JSON.stringify(p.groundTruth ?? {})))
     out.push("the grade pins name OSWorld's API-billing agent or runner (ruling 1)");
@@ -402,14 +477,20 @@ export function iV2PreregProblems(p: IV2Prereg, repoRoot: string): string[] {
   )
     out.push("assets: tasks are referenced by pin and nothing is vendored until #682 rules");
 
-  // Ruling 3: Calc + Writer at the OSWorld pin.
+  // Rulings 3 and B1: Calc only at the OSWorld pin; Writer excluded (the backend is Calc-only).
   const ts = p.taskSet;
   const ids: readonly string[] = Array.isArray(ts?.taskIds) ? ts.taskIds : [];
   if (ts?.version !== "osworld-office-v1") out.push("the task set must be osworld-office-v1");
   const domains = ts?.domains ?? ({} as IV2Prereg["taskSet"]["domains"]);
   const domainNames = Object.keys(I_V2_DOMAINS) as IV2Domain[];
   if (Object.keys(domains).sort().join() !== [...domainNames].sort().join())
-    out.push("the task set must be libreoffice_calc and libreoffice_writer");
+    out.push(
+      `the task set must be ${domainNames.join(", ")} only: ${I_V2_EXCLUDED_DOMAIN} is excluded (ruling B1, the myco-state backend is Calc-only)`,
+    );
+  if (!/myco-state backend is Calc-only/.test(ts?.excluded?.[I_V2_EXCLUDED_DOMAIN] ?? ""))
+    out.push(
+      `taskSet.excluded.${I_V2_EXCLUDED_DOMAIN} must say why: the myco-state backend is Calc-only`,
+    );
   const concat: string[] = [];
   const allInfeasible: string[] = [];
   for (const name of domainNames) {
@@ -431,7 +512,9 @@ export function iV2PreregProblems(p: IV2Prereg, repoRoot: string): string[] {
         `${name} must be its ${want.tasks} pinned ids, ${want.infeasible.length} infeasible`,
       );
   }
-  if (!sameList(ids, concat)) out.push("taskIds must be the domains' ids, Calc then Writer");
+  if (!sameList(ids, concat)) out.push("taskIds must be the domains' ids, in order");
+  if (taskIdsSha256(ids) !== I_V2_TASK_IDS_SHA256)
+    out.push(`taskIds must hash to the pinned ${I_V2_TASK_IDS_SHA256}`);
   if (ts?.tasks !== I_V2_TASKS || ts.feasible !== I_V2_FEASIBLE || ts.k !== 1)
     out.push(`the task set must be ${I_V2_TASKS} tasks, ${I_V2_FEASIBLE} feasible, k 1`);
   if (ids.length !== I_V2_TASKS || new Set(ids).size !== ids.length)
@@ -485,13 +568,34 @@ export function iV2PreregProblems(p: IV2Prereg, repoRoot: string): string[] {
   if (s && s.assignment === s.bootstrap) out.push("the assignment and bootstrap seeds must differ");
   if (p.modelId !== I_V2_MODEL_ID) out.push(`modelId must be ${I_V2_MODEL_ID} (ruling 2)`);
   if (p.stepBudget !== I_V2_STEP_BUDGET)
-    out.push(`stepBudget must be #741 R1's step cap, ${I_V2_STEP_BUDGET} (ruling 2)`);
+    out.push(
+      `stepBudget must be the fc-v1 R1 pilot's step cap, ${I_V2_STEP_BUDGET} (${I_V2_BUDGET_FILE} actuatorLoopPolicy.stepBudget at main ${I_V2_BUDGET_MAIN_SHA}; ruling B2)`,
+    );
   if (p.wallClockBudgetS !== I_V2_WALL_CLOCK_BUDGET_S)
-    out.push(`wallClockBudgetS must be #741 R1's timeout, ${I_V2_WALL_CLOCK_BUDGET_S} (ruling 2)`);
+    out.push(
+      `wallClockBudgetS must be the fc-v1 R1 pilot's trial timeout, ${I_V2_WALL_CLOCK_BUDGET_S} (${I_V2_BUDGET_FILE} pacing.trialTimeoutS at main ${I_V2_BUDGET_MAIN_SHA}; ruling B2)`,
+    );
   if (p.retryBudget !== 0 || p.scoredAttemptsPerTrial !== 1)
     out.push("retry budget 0, one scored attempt per trial");
   if (p.costBasis !== CAPABILITY_COST_BASIS)
     out.push(`every cost is labelled "${CAPABILITY_COST_BASIS}" (ruling 2)`);
+  const sec: readonly unknown[] = Array.isArray(p.secondaryReported) ? p.secondaryReported : [];
+  if (
+    !sec.some(
+      (x) => typeof x === "string" && /^cost per/.test(x) && x.includes(CAPABILITY_COST_BASIS),
+    )
+  )
+    out.push(`the reported cost must carry the label "${CAPABILITY_COST_BASIS}" (ruling 2)`);
+  const pc = p.pacing;
+  if (
+    !pc?.source?.includes(I_V2_BUDGET_FILE) ||
+    pc.concurrency !== 1 ||
+    !positiveNumber(pc.interTrialDelayS) ||
+    !/builder and verifier headroom/.test(pc.rule ?? "")
+  )
+    out.push(
+      `pacing must copy the fc-v1 R1 pilot's (${I_V2_BUDGET_FILE}): concurrency 1, a delay between trials, builder and verifier headroom (ruling 2)`,
+    );
   if (p.gate !== "absent-in-both-arms")
     out.push("gate presence must be equal: absent in both arms");
   if (!/never the gate/i.test(p.primaryMetric ?? ""))

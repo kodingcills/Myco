@@ -30,6 +30,7 @@ import {
   auditAgentLaunch,
   type LaunchAudit,
   type McpServerLaunch,
+  parseAgentArgv,
 } from "../integrity/launch.ts";
 import {
   MYCO_STATE_DOC_ENV,
@@ -328,11 +329,51 @@ const flagValue = (argv: readonly string[], flag: string): string | undefined =>
   return i < 0 ? undefined : argv[i + 1];
 };
 
-/** The argv with the arm-specific values (tool allowlist, mcp-config path) blanked. */
+/** The flags whose values are arm-specific: the tool allowlist and the mcp-config path. */
+const ARM_FLAGS = new Set(["--allowedTools", "--mcp-config"]);
+
+/**
+ * The argv with every arm-specific flag and all its values (variadic and repeated, or one
+ * `--flag=value`, as `parseAgentArgv` reads them) replaced by one `<arm>` marker per flag.
+ */
 function armNeutralArgv(argv: readonly string[]): string[] {
-  return argv.map((a, i) =>
-    argv[i - 1] === "--allowedTools" || argv[i - 1] === "--mcp-config" ? "<arm>" : a,
-  );
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i] ?? "";
+    const flag = a.startsWith("--") && a.includes("=") ? a.slice(0, a.indexOf("=")) : a;
+    if (!ARM_FLAGS.has(flag)) {
+      out.push(a);
+      continue;
+    }
+    out.push(`${flag}=<arm>`);
+    if (flag !== a) continue;
+    if (i + 1 < argv.length) i += 1;
+    while (i + 1 < argv.length && !looksLikeOption(argv[i + 1] ?? "")) i += 1;
+  }
+  return out;
+}
+
+/**
+ * One arm's effective tool surface, read from its whole argv the way the launch audit reads
+ * it (`parseAgentArgv`): every `--allowedTools` value, repeated or variadic, the built-ins
+ * `--tools` enables, and `--disallowedTools`. Every problem is named under `label`.
+ */
+function surfaceProblems(label: IV2ShimArm, argv: readonly string[]): string[] {
+  const parsed = parseAgentArgv(argv);
+  const out = parsed.violations.map((v) => `${label} argv: ${v.tool}: ${v.detail}`);
+  out.push(...exactToolListProblems(label, parsed.granted, I_V2_ARM_TOOLS[label]));
+  if (parsed.builtins === "all")
+    out.push(`${label} enables every built-in tool: --tools "" must be given`);
+  else
+    for (const t of parsed.builtins) {
+      const why = forbiddenToolReason(t);
+      out.push(`${label} enables a built-in through --tools, ${why ?? t}`);
+    }
+  if (parsed.disallowed.length > 0)
+    out.push(
+      `${label} carries --disallowedTools ${parsed.disallowed.join(",")}: the ruled surface is exact, nothing is removed`,
+    );
+  return out;
 }
 
 /**
@@ -342,6 +383,11 @@ function armNeutralArgv(argv: readonly string[]): string[] {
  * same harness, model, step budget and wall-clock budget; the same argv but for the
  * allowlist and config path; the same instruction; the same shim server launch but for the
  * run id; C1's tools exactly screenshot and computer; C1+I's exactly those plus the four.
+ * The tool lists are the effective surface read from the whole argv the way the launch
+ * audit reads it (`parseAgentArgv`): every `--allowedTools` value, repeated or variadic,
+ * `--tools` (must be `""`) and `--disallowedTools` (must be absent). So a tool added to both
+ * arms in a second `--allowedTools`, a built-in enabled by `--tools`, or a ruled tool removed
+ * by `--disallowedTools` fails parity, not only the audit.
  */
 export function iV2ShimParityProblems(c1: IV2ShimLaunch, cap: IV2ShimLaunch): string[] {
   const out: string[] = [];
@@ -358,10 +404,11 @@ export function iV2ShimParityProblems(c1: IV2ShimLaunch, cap: IV2ShimLaunch): st
   if (flagValue(a, "-p") !== flagValue(b, "-p")) out.push("the arms have different instructions");
   if (JSON.stringify(armNeutralArgv(a)) !== JSON.stringify(armNeutralArgv(b)))
     out.push("the arms' argv differ beyond the tool allowlist and config path");
-  const ta = (flagValue(a, "--allowedTools") ?? "").split(",").filter((t) => t.length > 0);
-  const tb = (flagValue(b, "--allowedTools") ?? "").split(",").filter((t) => t.length > 0);
-  out.push(...exactToolListProblems("C1", ta, I_V2_C1_TOOLS));
-  out.push(...exactToolListProblems("C1+I", tb, I_V2_ARM_TOOLS["C1+I"]));
+  // The effective surface, from the whole argv as the audit parses it: repeated and variadic
+  // --allowedTools, --tools and --disallowedTools all count.
+  out.push(...surfaceProblems("C1", a), ...surfaceProblems("C1+I", b));
+  const ta = parseAgentArgv(a).granted;
+  const tb = parseAgentArgv(b).granted;
   const extraInCap = tb.filter((t) => !ta.includes(t));
   if (
     extraInCap.length !== I_V2_STATE_TOOLS.length ||

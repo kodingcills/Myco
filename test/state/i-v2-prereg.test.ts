@@ -1,11 +1,13 @@
 /**
  * Track I pre-registration version 2 (GitHub #856): the committed i-v2 draft repoints track I
- * to the OSWorld office subset (#675 ruling 4) and applies the five lead rulings of
- * 2026-11-29 11:5xZ (#856 comment 7255383482). It loads hash-pinned; no ruling is pending; the
- * harness is headless Claude Code through the i-v2 shim, never OSWorld's API-billing
- * AnthropicAgent; the model is claude-opus-5-5 with #741 R1's step cap and timeout; the task
- * set is the 47 Calc + 23 Writer ids (68 feasible, 2 infeasible); the power is recomputed at
- * n 68; myco-state reaches soffice by the read-only UNO pipe; nothing is vendored; C1 is
+ * to the OSWorld Calc subset (#675 ruling 4) and applies the five lead rulings of
+ * 2026-11-29 11:5xZ (#856 comment 7255383482) and the two of 17:2xZ (#875 comment 7259678317).
+ * It loads hash-pinned; no ruling is pending; the harness is headless Claude Code through the
+ * i-v2 shim, never OSWorld's API-billing AnthropicAgent; the model is claude-opus-5-5 with the
+ * fc-v1 R1 pilot's step cap and timeout as on main; the task set is the 47 Calc ids (46
+ * feasible, 1 infeasible), Writer excluded because the myco-state backend is Calc-only; the
+ * power is recomputed at n 46; myco-state reaches soffice by the read-only UNO pipe; nothing is
+ * vendored; C1 is
  * exactly screenshot + computer-use and C1+I exactly those plus the four myco-state tools;
  * and i-v1 is untouched. A pre-ruling draft fails the checker.
  */
@@ -44,11 +46,11 @@ const edit = (f: (p: any) => void): IV2Prereg => {
   f(p);
   return p;
 };
+// biome-ignore lint/suspicious/noExplicitAny: tests mutate the frozen object loosely
+const problemsOf = (f: (p: any) => void): string => iV2PreregProblems(edit(f), ROOT).join("\n");
 
 // Written out here, not read from the pre-registration, so an edit there fails these tests.
 const CALC_IDS_SHA256 = "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79";
-const WRITER_IDS_SHA256 = "b4d6836b5499585bc32c81ad76fd6d366f1b0d9c1c3417d5591c059e9a7de5b1";
-const ALL_IDS_SHA256 = "5eaab695e771693f32153c6158995d90a7100b66e01af5084126faaaf1571160";
 const CALC_INFEASIBLE = "2bd59342-0664-4ccb-ba87-79379096cc08";
 const WRITER_INFEASIBLE = "bb8ccc78-479f-4a2f-a71e-d565e439436b";
 const OSWORLD_PIN = "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f";
@@ -56,6 +58,10 @@ const PR741_HEAD = "a0bb77a97770e67dfbc88a3fc90d5c90c1ebfe01";
 const PR741_TASKS_SHA256 = "ccb0ff275fdd92aa4d9da191a2b6c83a119f423282d731a45a80ba3792bdc3fc";
 const I_V1_HASH = "b8dcee32cdf0a5cac167f5a7eb53fc087abb5cac3f9602778784a536f39ae9a1";
 const RULINGS = "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482";
+const RULINGS_B = "https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317";
+const BUDGET_MAIN_SHA = "2109cb379a02dd11ce181ae22ba5638b6009dc15";
+/** A real uuid that is not a Calc id (it is the Writer infeasible task). */
+const OTHER_UUID = WRITER_INFEASIBLE;
 
 describe("the committed i-v2 draft", () => {
   it("loads with no problems; its recorded hash is the canonical-JSON hash; status draft", () => {
@@ -76,19 +82,21 @@ describe("the committed i-v2 draft", () => {
     expect(p.predecessor.preregSha256).toBe(I_V1_HASH);
   });
 
-  it("task set (ruling 3): the 47 Calc and 23 Writer ids of osworld-office-v1 at OSWorld 0ad41bee", () => {
+  it("task set (ruling B1): the 47 Calc ids of osworld-office-v1 at OSWorld 0ad41bee; Writer excluded", () => {
     const ts = raw().taskSet;
-    expect(Object.keys(ts.domains).sort()).toEqual(["libreoffice_calc", "libreoffice_writer"]);
+    expect(Object.keys(ts.domains)).toEqual(["libreoffice_calc"]);
     const calc = ts.domains.libreoffice_calc;
-    const writer = ts.domains.libreoffice_writer;
     expect(calc.taskIds).toHaveLength(47);
-    expect(writer.taskIds).toHaveLength(23);
     expect(taskIdsSha256(calc.taskIds)).toBe(CALC_IDS_SHA256);
-    expect(taskIdsSha256(writer.taskIds)).toBe(WRITER_IDS_SHA256);
-    expect(ts.taskIds).toEqual([...calc.taskIds, ...writer.taskIds]);
-    expect(new Set(ts.taskIds).size).toBe(70);
-    expect(taskIdsSha256(ts.taskIds)).toBe(ALL_IDS_SHA256);
-    expect(ts.taskIdsSha256).toBe(ALL_IDS_SHA256);
+    expect(ts.taskIds).toEqual([...calc.taskIds]);
+    expect(new Set(ts.taskIds).size).toBe(47);
+    expect(taskIdsSha256(ts.taskIds)).toBe(CALC_IDS_SHA256);
+    expect(ts.taskIdsSha256).toBe(CALC_IDS_SHA256);
+    expect(ts.taskIds).not.toContain(WRITER_INFEASIBLE);
+    expect(ts.excluded.libreoffice_writer).toMatch(
+      /Writer excluded from i-v2: the myco-state backend is Calc-only/,
+    );
+    expect(ts.phase2.join("\n")).toMatch(/Writer.*state_text.*i-v3/);
     expect(ts.upstream.commit).toBe(OSWORLD_PIN);
     expect(ts.source).toMatchObject({
       pr: 741,
@@ -98,16 +106,16 @@ describe("the committed i-v2 draft", () => {
     expect(ts.phase2.join("\n")).toMatch(/WAA.*phase 2/);
   });
 
-  it("68 feasible tasks are the bar's n; the 2 infeasible tasks are the invalid-target guardrail", () => {
+  it("46 feasible tasks are the bar's n; the 1 infeasible task is the invalid-target guardrail", () => {
     const p = raw();
-    expect(p.taskSet.infeasible).toEqual([CALC_INFEASIBLE, WRITER_INFEASIBLE]);
+    expect(p.taskSet.infeasible).toEqual([CALC_INFEASIBLE]);
     expect(p.taskSet.domains.libreoffice_calc).toMatchObject({ tasks: 47, feasible: 46 });
-    expect(p.taskSet.domains.libreoffice_writer).toMatchObject({ tasks: 23, feasible: 22 });
-    expect(p.taskSet.taskIds.filter((t) => !p.taskSet.infeasible.includes(t))).toHaveLength(68);
-    expect(p.taskSet).toMatchObject({ tasks: 70, feasible: 68, k: 1 });
+    expect(p.taskSet.taskIds.filter((t) => !p.taskSet.infeasible.includes(t))).toHaveLength(46);
+    expect(p.taskSet).toMatchObject({ tasks: 47, feasible: 46, k: 1 });
     const rule = p.guardrails.find((g) => g.id === "invalid-target-false-done")?.rule;
     expect(rule).toMatch(/2bd59342/);
-    expect(rule).toMatch(/bb8ccc78/);
+    expect(rule).not.toMatch(/bb8ccc78/);
+    expect(p.primaryMetric).toMatch(/46 feasible Calc tasks/);
   });
 
   it("shares no id with fc-v1, the Myco-authored set it replaces", () => {
@@ -132,22 +140,71 @@ describe("the committed i-v2 draft", () => {
     );
   });
 
-  it("no ruling is pending: all five are RESOLVED, each citing #856 comment 7255383482", () => {
+  it("no ruling is pending: all seven are RESOLVED, each citing the comment that ruled it", () => {
     const p = raw();
     expect(p.leadRulingPending).toEqual([]);
     expect(p.leadRulings.source).toBe(RULINGS);
+    expect(p.leadRulings.amendedBy).toBe(RULINGS_B);
     expect(p.leadRulings.resolved.map((r) => r.id)).toEqual([
       "harness",
       "model-and-budget",
       "sample-size",
       "myco-state-reach",
       "assets",
+      "writer-scope",
+      "step-cap-and-timeout",
     ]);
     for (const r of p.leadRulings.resolved) {
       expect(r.status).toBe("RESOLVED");
-      expect(r.ruling).toMatch(/^Lead ruling [1-5] \(#856 comment 7255383482\)/);
+      expect(r.ruling).toMatch(
+        /^Lead ruling ([1-5] \(#856 comment 7255383482\)|B[12] \(#875 comment 7259678317\))/,
+      );
       expect(r.applied.length).toBeGreaterThan(20);
     }
+  });
+
+  it("ruling B1: Writer excluded, recorded as RESOLVED with the reason; state_text not added", () => {
+    const r = raw().leadRulings.resolved.find((x) => x.id === "writer-scope");
+    expect(r?.status).toBe("RESOLVED");
+    expect(r?.ruling).toContain("Writer excluded from i-v2: the myco-state backend is Calc-only.");
+    expect(r?.ruling).toMatch(/0\.56.*0\.31/);
+    expect(raw().tools.capabilityAdds).not.toContain("state_text");
+  });
+
+  // Ruling B2: no "#741 R1" or "#741's branch at a0bb77a9" provenance for the step cap or
+  // timeout, in the JSON, the README or the checker's messages.
+  it("ruling B2: the step cap and timeout cite the fc-v1 R1 pilot on main, never #741 R1", () => {
+    const files = [
+      I_V2_PREREG_JSON,
+      "docs/product/capability-prereg/i-v2/README.md",
+      "src/state/i-v2-prereg.ts",
+    ];
+    for (const f of files) {
+      // The checker's own detector (`falseBudgetClaim`) is the one line allowed to name it.
+      const text = readFileSync(join(ROOT, f), "utf8")
+        .split("\n")
+        .filter((l) => !l.includes("const falseBudgetClaim ="))
+        .join("\n");
+      expect(text, f).not.toMatch(/#741 R1/);
+      expect(text, f).not.toMatch(/#741's branch at `?a0bb77a9`? and on main/);
+    }
+    const r = raw().leadRulings.resolved.find((x) => x.id === "step-cap-and-timeout");
+    expect(r?.applied).toContain(`benchmark/pilot/r1/config.json`);
+    expect(r?.applied).toContain(`main ${BUDGET_MAIN_SHA}`);
+    expect(r?.applied).toMatch(/still PENDING/);
+    expect(r?.applied).not.toMatch(/a0bb77a9/);
+    const mb = raw().leadRulings.resolved.find((x) => x.id === "model-and-budget");
+    expect(JSON.stringify(mb)).not.toMatch(/a0bb77a9|#741/);
+    expect(problemsOf((p) => (p.stepBudget = 50))).toMatch(
+      new RegExp(
+        `fc-v1 R1 pilot's step cap, 30 \\(benchmark/pilot/r1/config\\.json actuatorLoopPolicy\\.stepBudget at main ${BUDGET_MAIN_SHA}`,
+      ),
+    );
+    expect(problemsOf((p) => (p.wallClockBudgetS = 60))).toMatch(
+      new RegExp(
+        `fc-v1 R1 pilot's trial timeout, 1800 \\(benchmark/pilot/r1/config\\.json pacing\\.trialTimeoutS at main ${BUDGET_MAIN_SHA}`,
+      ),
+    );
   });
 
   it("ruling 1: headless Claude Code through the shim, $0 API, never AnthropicAgent", () => {
@@ -254,13 +311,13 @@ describe("the committed i-v2 draft", () => {
   it("the run order covers every (task, arm) once, ABBA, from the pre-registered seed", () => {
     const p = raw();
     const s = assignmentSchedule(p.taskSet.taskIds, p.seeds.assignment);
-    expect(s).toHaveLength(140);
-    expect(new Set(s.map((t) => `${t.taskId}/${t.arm}`)).size).toBe(140);
+    expect(s).toHaveLength(94);
+    expect(new Set(s.map((t) => `${t.taskId}/${t.arm}`)).size).toBe(94);
     expect(assignmentSchedule(p.taskSet.taskIds, p.seeds.assignment)).toEqual(s);
   });
 });
 
-describe("power (ruling 3): recomputed at n 68 by the spec's method", () => {
+describe("power (rulings 3 and B1): recomputed at n 46 by the spec's method", () => {
   it("mcnemarExactPower reproduces every row of capability-spec.md §1.5's table", () => {
     const spec = readFileSync(join(ROOT, "docs/product/capability-spec.md"), "utf8");
     const rows = [...spec.matchAll(/^ {2}\| (\d+) \| ([0-9.]+) \/ ([0-9.]+) \| ([0-9.]+) \|$/gm)];
@@ -269,19 +326,18 @@ describe("power (ruling 3): recomputed at n 68 by the spec's method", () => {
       expect(power2(mcnemarExactPower(Number(n), Number(p10), Number(p01)))).toBe(Number(power));
   });
 
-  it("states n 68: 0.77 (15-point net gain) and 0.49 (10-point); Calc alone was 0.56 and 0.31", () => {
-    expect(power2(mcnemarExactPower(68, 0.2, 0.05))).toBe(0.77);
-    expect(power2(mcnemarExactPower(68, 0.15, 0.05))).toBe(0.49);
+  it("states n 46 honestly: 0.56 (15-point net gain) and 0.31 (10-point); never the n 68 figures", () => {
     expect(power2(mcnemarExactPower(46, 0.2, 0.05))).toBe(0.56);
     expect(power2(mcnemarExactPower(46, 0.15, 0.05))).toBe(0.31);
     const pw = raw().power;
-    expect(pw.n).toBe(68);
+    expect(pw.n).toBe(46);
     expect(pw.rows).toEqual([
-      { p10: 0.2, p01: 0.05, power: 0.77 },
-      { p10: 0.15, p01: 0.05, power: 0.49 },
+      { p10: 0.2, p01: 0.05, power: 0.56 },
+      { p10: 0.15, p01: 0.05, power: 0.31 },
     ]);
-    for (const s of ["n 68", "0.77", "0.49", "n 46", "0.56", "0.31"])
+    for (const s of ["n 46", "0.56", "0.31", "Writer is excluded"])
       expect(pw.statement).toContain(s);
+    expect(pw.statement).not.toMatch(/0\.77|n 68/);
   });
 
   it("is 0 with no discordance and grows with n", () => {
@@ -311,10 +367,54 @@ describe("iV2PreregProblems names every way the draft can be wrong", () => {
     [
       "a ruling without its citation",
       (p) => (p.leadRulings.resolved[0].ruling = "lead said so"),
-      /harness must be RESOLVED, cite/,
+      /harness must cite the comment that ruled it \(7255383482\)/,
+    ],
+    [
+      "ruling B1 citing the wrong comment",
+      (p) =>
+        (p.leadRulings.resolved[5].ruling = p.leadRulings.resolved[5].ruling.replace(
+          "7259678317",
+          "7255383482",
+        )),
+      /writer-scope must cite the comment that ruled it \(7259678317\)/,
+    ],
+    // Round-2 mutant W15: the `applied` check.
+    [
+      "a ruling without how it applies",
+      (p) => delete p.leadRulings.resolved[3].applied,
+      /myco-state-reach must say how it applies/,
+    ],
+    [
+      "a ruling with an empty applied",
+      (p) => (p.leadRulings.resolved[4].applied = "  "),
+      /assets must say how it applies/,
     ],
     ["a ruling dropped", (p) => p.leadRulings.resolved.pop(), /resolved must be exactly/],
     ["another rulings source", (p) => (p.leadRulings.source = "#856"), /leadRulings.source/],
+    ["no B rulings source", (p) => delete p.leadRulings.amendedBy, /leadRulings.amendedBy/],
+    // Ruling B2: the provenance.
+    [
+      "the step cap credited to #741 R1 again",
+      (p) =>
+        (p.leadRulings.resolved[1].applied =
+          "stepBudget 30, the same step cap as #741 R1, as carried on #741's branch at a0bb77a9 and on main"),
+      /claims #741 provenance for the step cap/,
+    ],
+    [
+      "the budget ruling without the main SHA",
+      (p) =>
+        (p.leadRulings.resolved[6].applied = p.leadRulings.resolved[6].applied.replace(
+          BUDGET_MAIN_SHA,
+          "main",
+        )),
+      /step-cap-and-timeout must cite benchmark\/pilot\/r1\/config\.json at main/,
+    ],
+    // Ruling B1: Writer.
+    [
+      "the Writer ruling without its reason",
+      (p) => (p.leadRulings.resolved[5].ruling = "Lead ruling B1 (#875 comment 7259678317): Calc."),
+      /writer-scope must record: Writer excluded/,
+    ],
     // Ruling 1.
     ["an API-billed harness", (p) => (p.harness.apiBilled = true), /not API-billed/],
     [
@@ -328,6 +428,32 @@ describe("iV2PreregProblems names every way the draft can be wrong", () => {
       /never AnthropicAgent/,
     ],
     ["no parity test", (p) => (p.harness.parityTest = "trust me"), /shim parity test/],
+    // Round-2 N2: ruled text the checker did not look at.
+    [
+      "no apiRule",
+      (p) => delete p.harness.apiRule,
+      /harness\.apiRule must record the \$0-API rule/,
+    ],
+    [
+      "an apiRule without Tiffany's decision",
+      (p) => (p.harness.apiRule = "$0 API: a capped cost estimate goes to the lead."),
+      /harness\.apiRule/,
+    ],
+    [
+      "the API with a key as the runtime",
+      (p) => (p.harness.runtime = "the Anthropic API with a key"),
+      /harness\.runtime must be headless Claude Code/,
+    ],
+    ["no pacing", (p) => delete p.pacing, /pacing must copy the fc-v1 R1 pilot's/],
+    ["pacing at concurrency 4", (p) => (p.pacing.concurrency = 4), /pacing must copy/],
+    [
+      "the cost label dropped from the reported cost",
+      (p) =>
+        (p.secondaryReported = p.secondaryReported.map((s: string) =>
+          s.startsWith("cost per") ? "cost per verified task (USD)" : s,
+        )),
+      /the reported cost must carry the label/,
+    ],
     [
       "the API-billing runner pinned again",
       (p) =>
@@ -355,42 +481,78 @@ describe("iV2PreregProblems names every way the draft can be wrong", () => {
     ["timeout 3600", (p) => (p.wallClockBudgetS = 3600), /timeout, 1800/],
     ["costs as billed USD", (p) => (p.costBasis = "billed USD"), /token-derived estimate/],
     ["a retry budget", (p) => (p.retryBudget = 1), /retry budget 0/],
-    // Ruling 3.
+    // Rulings 3 and B1: Calc only.
     [
-      "Calc only",
+      "Writer added back (round 2's task set)",
       (p) => {
-        delete p.taskSet.domains.libreoffice_writer;
-        p.taskSet.taskIds = p.taskSet.domains.libreoffice_calc.taskIds;
+        p.taskSet.domains.libreoffice_writer = {
+          taskIds: [OTHER_UUID],
+          taskIdsSha256: taskIdsSha256([OTHER_UUID]),
+          infeasible: [OTHER_UUID],
+          tasks: 1,
+          feasible: 0,
+        };
+        p.taskSet.taskIds.push(OTHER_UUID);
       },
-      /libreoffice_calc and libreoffice_writer/,
+      /the task set must be libreoffice_calc only: libreoffice_writer is excluded/,
     ],
     [
-      "a dropped Writer task",
-      (p) => p.taskSet.domains.libreoffice_writer.taskIds.pop(),
-      /libreoffice_writer must be/,
+      "the Writer exclusion without its reason",
+      (p) => (p.taskSet.excluded.libreoffice_writer = "later"),
+      /taskSet\.excluded\.libreoffice_writer must say why/,
     ],
-    ["a dropped task", (p) => p.taskSet.taskIds.pop(), /70 distinct ids/],
-    ["a duplicated task", (p) => (p.taskSet.taskIds[1] = p.taskSet.taskIds[0]), /70 distinct/],
+    ["a dropped task", (p) => p.taskSet.taskIds.pop(), /47 distinct ids/],
+    ["a duplicated task", (p) => (p.taskSet.taskIds[1] = p.taskSet.taskIds[0]), /47 distinct/],
     [
       "a swapped task",
       (p) => (p.taskSet.taskIds[0] = "00000000-0000-0000-0000-000000000000"),
       /taskIdsSha256/,
     ],
+    // Round-2 mutant W12: the per-domain id-hash check is the only id pin a consistent swap
+    // (the domain, the list and both recorded hashes all updated) cannot get past.
+    [
+      "a consistent swap of one Calc id (every recorded hash recomputed)",
+      (p) => {
+        const d = p.taskSet.domains.libreoffice_calc;
+        d.taskIds[1] = OTHER_UUID;
+        d.taskIdsSha256 = taskIdsSha256(d.taskIds);
+        p.taskSet.taskIds = [...d.taskIds];
+        p.taskSet.taskIdsSha256 = taskIdsSha256(d.taskIds);
+      },
+      /libreoffice_calc must be its 47 pinned ids/,
+    ],
+    [
+      "a consistent swap is also caught by the all-ids pin in code",
+      (p) => {
+        const d = p.taskSet.domains.libreoffice_calc;
+        d.taskIds[1] = OTHER_UUID;
+        d.taskIdsSha256 = taskIdsSha256(d.taskIds);
+        p.taskSet.taskIds = [...d.taskIds];
+        p.taskSet.taskIdsSha256 = taskIdsSha256(d.taskIds);
+      },
+      new RegExp(`taskIds must hash to the pinned ${CALC_IDS_SHA256}`),
+    ],
     ["an fc-v1 id", (p) => (p.taskSet.taskIds[0] = "fc-v1-001"), /fc-v1 task/],
     ["no infeasible task", (p) => (p.taskSet.infeasible = []), /infeasible must be/],
     [
-      "Writer's infeasible task dropped",
-      (p) => (p.taskSet.domains.libreoffice_writer.infeasible = []),
-      /libreoffice_writer must be/,
+      "Calc's infeasible task dropped",
+      (p) => (p.taskSet.domains.libreoffice_calc.infeasible = []),
+      /libreoffice_calc must be/,
     ],
-    ["n 46", (p) => (p.taskSet.feasible = 46), /68 feasible/],
+    ["n 68", (p) => (p.taskSet.feasible = 68), /46 feasible/],
     ["WAA moved into phase 1", (p) => (p.taskSet.phase2 = []), /WAA stays phase 2/],
     ["another OSWorld pin", (p) => (p.taskSet.upstream.commit = "1".repeat(40)), /0ad41bee/],
-    ["the power at n 46", (p) => (p.power.n = 46), /n = 68/],
-    ["the old n 40 power row", (p) => (p.power.rows[0].power = 0.49), /must be 0\.77/],
-    ["the power not stated", (p) => (p.power.statement = "about 0.5"), /must state 0\.77/],
+    ["the power at n 68", (p) => (p.power.n = 68), /n = 46/],
+    ["round 2's n 68 power row", (p) => (p.power.rows[0].power = 0.77), /must be 0\.56/],
+    ["the power not stated", (p) => (p.power.statement = "about 0.5"), /must state 0\.56/],
     // Ruling 4.
     ["AT-SPI as the transport", (p) => (p.stateReach.transport = "at-spi"), /UNO accept pipe/],
+    // Round-2 mutant W2: the "fallback only" check.
+    [
+      "AT-SPI as a co-equal backend",
+      (p) => (p.stateReach.fallback = "AT-SPI may be used whenever the pipe is slow"),
+      /UNO accept pipe/,
+    ],
     ["a writable pipe", (p) => (p.stateReach.readOnly = false), /UNO accept pipe/],
     ["the agent opening the pipe", (p) => (p.stateReach.openedBy = "agent"), /UNO accept pipe/],
     [
@@ -456,6 +618,41 @@ describe("iV2PreregProblems names every way the draft can be wrong", () => {
     expect(iV2PreregProblems(edit(mutate), ROOT).join("\n")).toMatch(re);
   });
 
+  it("round 2's draft (Calc + Writer at n 68, #741 R1 provenance) fails on B1 and B2", () => {
+    const r2 = edit((p) => {
+      p.leadRulings.resolved = p.leadRulings.resolved.slice(0, 5);
+      delete p.leadRulings.amendedBy;
+      p.leadRulings.resolved[1].applied =
+        "stepBudget 30 and wallClockBudgetS 1800, the R1 pilot's, as carried on #741's branch at a0bb77a9 and on main";
+      p.taskSet.domains.libreoffice_writer = {
+        taskIds: [OTHER_UUID],
+        taskIdsSha256: taskIdsSha256([OTHER_UUID]),
+        infeasible: [OTHER_UUID],
+        tasks: 1,
+        feasible: 0,
+      };
+      delete p.taskSet.excluded;
+      p.power.n = 68;
+      p.power.rows = [
+        { p10: 0.2, p01: 0.05, power: 0.77 },
+        { p10: 0.15, p01: 0.05, power: 0.49 },
+      ];
+    });
+    const problems = iV2PreregProblems(r2, ROOT).join("\n");
+    for (const re of [
+      /resolved must be exactly/,
+      /leadRulings\.amendedBy/,
+      /claims #741 provenance for the step cap/,
+      /step-cap-and-timeout must cite/,
+      /writer-scope must record/,
+      /libreoffice_writer is excluded/,
+      /taskSet\.excluded\.libreoffice_writer must say why/,
+      /n = 46/,
+      /must be 0\.56/,
+    ])
+      expect(problems).toMatch(re);
+  });
+
   it("the pre-ruling draft (round 1's content) fails on every ruling", () => {
     const pre = edit((p) => {
       p.leadRulingPending = [
@@ -477,10 +674,7 @@ describe("iV2PreregProblems names every way the draft can be wrong", () => {
       p.stepBudget = null;
       p.wallClockBudgetS = null;
       delete p.costBasis;
-      delete p.taskSet.domains.libreoffice_writer;
-      p.taskSet.taskIds = p.taskSet.domains.libreoffice_calc.taskIds;
-      p.taskSet.tasks = 47;
-      p.taskSet.feasible = 46;
+      delete p.taskSet.excluded;
       p.power = {
         statement:
           "about 0.5 for a 15-point net gain at n of about 40 (n 40, p10 0.20, p01 0.05: power 0.49)",
@@ -499,8 +693,8 @@ describe("iV2PreregProblems names every way the draft can be wrong", () => {
       /step cap, 30/,
       /timeout, 1800/,
       /token-derived estimate/,
-      /libreoffice_calc and libreoffice_writer/,
-      /n = 68/,
+      /taskSet\.excluded\.libreoffice_writer must say why/,
+      /n = 46/,
       /UNO accept pipe/,
       /uno-pipe-grader-isolation/,
       /nothing is vendored/,
@@ -528,7 +722,7 @@ describe("iV2PreregProblems names every way the draft can be wrong", () => {
         join(tmp, I_V2_PREREG_JSON),
         JSON.stringify(edit((q) => (q.taskSet.feasible = 70))),
       );
-      expect(() => loadIV2Prereg(tmp)).toThrow(/68 feasible/);
+      expect(() => loadIV2Prereg(tmp)).toThrow(/46 feasible/);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

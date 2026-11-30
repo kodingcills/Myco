@@ -88,6 +88,11 @@ const withTools = (l: IV2ShimLaunch, tools: readonly string[]) =>
   mutate(l, (m) => {
     m.plan.argv[m.plan.argv.indexOf("--allowedTools") + 1] = tools.join(",");
   });
+/** Append argv entries (a repeated flag, as Claude Code adds repeated flags together). */
+const appendArgv = (l: IV2ShimLaunch, extra: readonly string[]) =>
+  mutate(l, (m) => {
+    m.plan.argv.push(...extra);
+  });
 const viol = (l: IV2ShimLaunch, over?: Parameters<typeof audit>[1]) =>
   audit(l, over)
     .violations.map((v) => `${v.tool}: ${v.detail}`)
@@ -192,6 +197,17 @@ describe("the exact tool lists (ruling 1)", () => {
     });
     expect(audit(bad).ok).toBe(false);
   });
+
+  // Round-2 mutant V6: the effective-surface check is the only one that refuses a ruled tool
+  // removed by --disallowedTools (the grant still lists it).
+  it.each(["C1", "C1+I"] as const)(
+    "the audit refuses --disallowedTools on a ruled tool in %s (effective surface)",
+    (arm) => {
+      const bad = appendArgv(launch(arm), ["--disallowedTools", "mcp__myco-osworld__screenshot"]);
+      expect(audit(bad).ok).toBe(false);
+      expect(viol(bad)).toMatch(/effective tool surface is not exactly the C1(\+I)? arm's/);
+    },
+  );
 });
 
 describe("the mandatory parity test on the shim (ruling 1)", () => {
@@ -309,6 +325,58 @@ describe("the mandatory parity test on the shim (ruling 1)", () => {
         mutate(cap, (m) => (m.plan.mcpServers["myco-osworld"].args[1] = "/tmp/other.ts")),
       ],
       /shim servers differ/,
+    ],
+    // The round-2 verifier's cases (B3): the same edit in both arms, spelled so that a parser
+    // reading only the first --allowedTools value would miss it. Each must fail parity.
+    [
+      "a second --allowedTools mcp__myco-rt__observe in both arms",
+      (c1, cap) => [
+        appendArgv(c1, ["--allowedTools", "mcp__myco-rt__observe"]),
+        appendArgv(cap, ["--allowedTools", "mcp__myco-rt__observe"]),
+      ],
+      /C1 has a forbidden tool, mcp__myco-rt__observe/,
+    ],
+    [
+      "a second --allowedTools Bash in both arms",
+      (c1, cap) => [
+        appendArgv(c1, ["--allowedTools", "Bash"]),
+        appendArgv(cap, ["--allowedTools", "Bash"]),
+      ],
+      /C1 has a forbidden tool, Bash: a shell/,
+    ],
+    [
+      "--tools Bash in both arms",
+      (c1, cap) => [
+        mutate(c1, (m) => (m.plan.argv[m.plan.argv.indexOf("--tools") + 1] = "Bash")),
+        mutate(cap, (m) => (m.plan.argv[m.plan.argv.indexOf("--tools") + 1] = "Bash")),
+      ],
+      /C1 enables a built-in through --tools, Bash: a shell/,
+    ],
+    [
+      "--disallowedTools mcp__myco-osworld__screenshot in both arms (C1 loses a tool)",
+      (c1, cap) => [
+        appendArgv(c1, ["--disallowedTools", "mcp__myco-osworld__screenshot"]),
+        appendArgv(cap, ["--disallowedTools", "mcp__myco-osworld__screenshot"]),
+      ],
+      /C1 carries --disallowedTools mcp__myco-osworld__screenshot/,
+    ],
+    [
+      "a variadic second value after the one --allowedTools in both arms",
+      (c1, cap) => [
+        mutate(c1, (m) => m.plan.argv.splice(m.plan.argv.indexOf("--allowedTools") + 2, 0, "Bash")),
+        mutate(cap, (m) =>
+          m.plan.argv.splice(m.plan.argv.indexOf("--allowedTools") + 2, 0, "Bash"),
+        ),
+      ],
+      /C1 has a forbidden tool, Bash: a shell/,
+    ],
+    [
+      "--tools removed in both arms (every built-in enabled)",
+      (c1, cap) => [
+        mutate(c1, (m) => m.plan.argv.splice(m.plan.argv.indexOf("--tools"), 2)),
+        mutate(cap, (m) => m.plan.argv.splice(m.plan.argv.indexOf("--tools"), 2)),
+      ],
+      /C1 enables every built-in tool/,
     ],
     ["the arms swapped", (c1, cap) => [cap, c1], /baseline launch is not the C1 arm/],
     [

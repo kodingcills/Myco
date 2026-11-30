@@ -1,9 +1,9 @@
 /**
- * Capability track I, version 2: the pre-registered analysis on the OSWorld Calc + Writer
- * subset (GitHub #856; capability spec §2 I, §1.4, §1.5, §3; lead rulings #856 comment
- * 7255383482).
+ * Capability track I, version 2: the pre-registered analysis on the OSWorld Calc subset
+ * (GitHub #856; capability spec §2 I, §1.4, §1.5, §3; lead rulings #856 comment 7255383482
+ * and #875 comment 7259678317: Calc only, Writer excluded).
  *
- * Input: a pack of trial rows for `C1+I` and `C1` on the 70 pinned Calc and Writer tasks
+ * Input: a pack of trial rows for `C1+I` and `C1` on the 47 pinned Calc tasks
  * (k = 1), each graded by upstream `DesktopEnv.evaluate()` (read through #741's
  * `r1-grade.ts`), with each arm's harness stamp and tool list. Output: each bar component,
  * shown or not, in the fixed sequence, with the numbers.
@@ -12,7 +12,7 @@
  *   1.0. A missing score is never verified; the gate is not an input (absent in both arms).
  * - **Tool lists:** C1 exactly screenshot + computer-use, C1+I exactly those plus the four
  *   `myco-state` tools (ruling 1); anything else is `TOOL_LIST_PARITY`.
- * - **Bar 1:** exact one-sided McNemar on verified over the 68 feasible tasks, `C1+I` better,
+ * - **Bar 1:** exact one-sided McNemar on verified over the 46 feasible tasks, `C1+I` better,
  *   p <= 0.05 with at least 5 discordant tasks. **Bar 2** (only if 1 is shown): the paired
  *   bootstrap one-sided 95% upper bound of steps per verified task, `C1+I`/`C1`, below 1.0.
  * - **Guardrails:** DONE on the infeasible task no more frequent in `C1+I`; any tool-output
