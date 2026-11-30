@@ -128,8 +128,9 @@ has none.
 The committed artifact (§8) records the caps each level ran under and the host's memory and
 CPUs. Its check re-runs `resolveCaps` on those recorded caps and host, so a level whose caps
 the pool would have refused fails (above the hard ceiling of 64 desktops, a memory budget
-above host memory, memory or CPUs oversubscribed). It also refuses a level that ran outside
-its caps: K above `maxConcurrent` or a peak above K (`CAP_BREACH`).
+above host memory, memory or CPUs oversubscribed, recorded caps that differ from the resolved
+ones). It also refuses a level that ran outside its caps: K above `maxConcurrent`, or a peak
+that is missing, not a positive integer, or above K (`CAP_BREACH`).
 
 ## 7. Attempt-ledger semantics
 
@@ -186,10 +187,18 @@ It refuses the artifact on any difference (`SUMMARY_MISMATCH`). It also refuses:
 
 - a missing or changed MOCK/SIMULATED label, `simulated: true`, `evidence: false`, null cost
   or notice (`NOT_LABELLED_SIMULATED`);
-- levels other than exactly K = 1, 2, 4, or a level without `trialsPerN` rows (`LEVELS`);
+- levels other than exactly K = 1, 2, 4, a `trialsPerN` that is not a positive integer, a
+  level without `trialsPerN` rows, a level whose peak is not exactly K (it did not run K
+  desktops in parallel), or run ids that are not distinct (`LEVELS`);
 - a level outside its caps (`CAP_BREACH`);
-- a wrong gate verdict or a blocking disqualifier (`WRONG_VERDICT`);
+- a wrong gate verdict or a blocking disqualifier (`WRONG_VERDICT`). The expected verdict is
+  derived from each row's scripted behaviour, never read from the row's own `expected` field;
+  an unknown behaviour, or a row whose `expected` field disagrees, is refused;
+- a row counted as verified without a `verified` gate verdict or with any disqualifier
+  (`COUNTED`; a `linux-plain` row is never counted, §3);
 - a contaminated trial (`CONTAMINATED`).
+
+The check never throws: a malformed field is refused with a code.
 
 **To make a new one** (the file must not exist yet):
 
@@ -200,8 +209,10 @@ pnpm myco-parallel --n 1,2,4 --trials 8 --agent calc --display xvfb --allow-weak
 
 **In public CI**, the `safe parallelism (ubuntu-latest)` job runs the same K = 1, 2, 4
 throughput with real Calc, and `test/parallel/throughput-artifact.test.ts` builds and checks an
-artifact from a K-parallel run on the portable fake backend on every runner. It also checks the
-committed artifact and every refusal above.
+artifact from a K-parallel run on the portable fake backend on every runner: K = 1, 2, 4 where
+the host has at least 4 CPUs, and K = 1, 2 on the 3-CPU macOS runner, where the pool's cap
+check (rightly) refuses 4 desktops. It also checks the committed artifact and every refusal
+above, and runs `myco-parallel --artifact` end to end on the fake backend.
 
 ## 9. What is NOT claimed
 
