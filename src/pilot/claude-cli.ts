@@ -359,7 +359,8 @@ export const CLEAN_RESULT_BILLING_TEXT = /credit balance is too low|out of extra
 
 /**
  * The harness class of a claimless clean result, or null when it is the agent's `no-claim`.
- * Tested on its text and stderr together (#606 S1). Auth first, then billing, then the usage
+ * Tested on its text and stderr together (#606 S1), on each alone, and on each assistant
+ * message's text (#993; `interpretResult`). Auth first, then billing, then the usage
  * quota, the same order as `classOfText`.
  */
 export function classOfClaimlessCleanResult(text: string): PilotHarnessClass | null {
@@ -481,6 +482,65 @@ function reportsErrors(result: Record<string, unknown>): boolean {
 }
 
 /**
+ * The `--verbose` error signals outside the last result event (#993; #657 item 2), and their
+ * texts. `--verbose` prints the session's whole message list (the pilot's argv has it since
+ * #769), so a run can report an error before its last result event:
+ *  - an earlier result event that is not clean (`is_error` not false, or a subtype other than
+ *    `success`): its `result` text and its `errors` texts;
+ *  - an `errors` field (`reportsErrors`) on any other message, at its top level or under its
+ *    `message`: its texts (`errorTexts`).
+ * The last result event's own top-level fields are read by `classOfUncleanRun` itself. Any
+ * signal here makes the run one that did not complete normally: a harness fault, never the
+ * agent's outcome.
+ */
+function earlierErrors(
+  messages: readonly Record<string, unknown>[],
+  result: Record<string, unknown>,
+): { readonly errored: boolean; readonly texts: readonly string[] } {
+  let errored = false;
+  const texts: string[] = [];
+  for (const m of messages) {
+    if (m !== result && m.type === "result" && (m.is_error !== false || m.subtype !== "success")) {
+      errored = true;
+      if (typeof m.result === "string") texts.push(m.result);
+      texts.push(...errorTexts(m.errors));
+    }
+    for (const holder of [m === result ? null : m, isObj(m.message) ? m.message : null])
+      if (holder !== null && reportsErrors(holder)) {
+        errored = true;
+        texts.push(...errorTexts(holder.errors));
+      }
+  }
+  return { errored, texts };
+}
+
+/**
+ * The texts of the assistant messages (#993; #657 item 2): under `--verbose`, fault wording can
+ * appear only in an assistant message, before a clean result whose text is empty or names
+ * nothing. For each assistant message: each `text` block of its `message.content` alone, and its
+ * blocks joined with newlines (or the content itself when it is a string). Only `text` blocks
+ * are read: a tool call's input and a tool's result are task data. Read only by
+ * `interpretResult`'s claimless clean-result check, with its narrow vocabulary.
+ */
+function assistantTexts(messages: readonly Record<string, unknown>[]): string[] {
+  const out: string[] = [];
+  for (const m of messages) {
+    if (m.type !== "assistant" || !isObj(m.message)) continue;
+    const content = m.message.content;
+    if (typeof content === "string") {
+      out.push(content);
+      continue;
+    }
+    if (!Array.isArray(content)) continue;
+    const blocks = content.flatMap((b) =>
+      isObj(b) && b.type === "text" && typeof b.text === "string" ? [b.text] : [],
+    );
+    out.push(...blocks, blocks.join("\n"));
+  }
+  return out;
+}
+
+/**
  * The harness class of a run that did NOT complete normally, or null for a clean result
  * (`type: "result"`, subtype `success`, `is_error` false, exit status 0, no structured error on
  * any message, no reported `errors`). `messages` are the parsed messages and `result` the last result event (null when
@@ -492,7 +552,9 @@ function reportsErrors(result: Record<string, unknown>): boolean {
  *  - An error result: the result's `result` text, each text of its `errors` field
  *    (`errorTexts`) and stderr; nothing named is `error-result`.
  * A result that reports errors (`reportsErrors`) is an error result whatever its subtype, flag
- * and exit status say (#657). Both cases go through `classOfFields` (#804 round 3, B3): each
+ * and exit status say (#657), and so is a run with an error signal before or beside its last
+ * result event (`earlierErrors`, #993: an earlier result event that is not clean, or `errors`
+ * on another message or under a `message`), whose texts are classified as more fields. Both cases go through `classOfFields` (#804 round 3, B3): each
  * field is classified on its own, so no field's text runs into the next (`errors: "rate"` beside
  * stderr `limit reached` must not read as "rate limit reached"), and so is each text main read
  * before #804 (its fields joined with newlines: stdout and stderr; or the result text, the
@@ -511,12 +573,14 @@ export function classOfUncleanRun(
     return (
       classOfFields(structured, [`${stdout}\n${stderr}`], [stdout, stderr]) ?? "transport-error"
     );
+  const earlier = earlierErrors(messages, result);
   const errored =
     result.is_error !== false ||
     result.subtype !== "success" ||
     code !== 0 ||
     structured !== null ||
-    reportsErrors(result);
+    reportsErrors(result) ||
+    earlier.errored;
   if (!errored) return null;
   const text = typeof result.result === "string" ? result.result : "";
   const mainErrors = Array.isArray(result.errors)
@@ -524,8 +588,12 @@ export function classOfUncleanRun(
     : [];
   const mainReadings = [`${text}\n${mainErrors.join("\n")}\n${stderr}`, `${text}\n${stderr}`];
   return (
-    classOfFields(structured, mainReadings, [text, ...errorTexts(result.errors), stderr]) ??
-    "error-result"
+    classOfFields(structured, mainReadings, [
+      text,
+      ...errorTexts(result.errors),
+      stderr,
+      ...earlier.texts,
+    ]) ?? "error-result"
   );
 }
 
@@ -574,7 +642,8 @@ function errorTexts(errors: unknown): string[] {
  * `success`, `is_error` false, exit status 0, no structured error on any message, and no
  * reported `errors` (`reportsErrors`, #657). A clean
  * result is the agent's outcome (a missing `DONE`/`NOT DONE` line is "no claim"), with one
- * fail-closed exception: no claim line AND usage-quota wording in its text or on stderr is
+ * fail-closed exception: no claim line AND usage-quota wording in its text, on stderr or in an
+ * assistant message's text (#993) is
  * `usage-limit` (round 3, R2-D3b; #606 S1), and the narrow billing / auth phrases stop with
  * their own class (#607 round 3, L1). The full text fallback runs only on runs that
  * did not complete normally (no result event: stdout and stderr; an error result: its text,
@@ -620,8 +689,15 @@ export function interpretResult(stdout: string, stderr: string, code: number | n
   // never matters. Round 3, L1 (lead rule 04:52Z): the same holds for a narrow, numberless set
   // of exact CLI billing and auth phrases (`CLEAN_RESULT_*_TEXT`), which stop with their own
   // class; the broad billing / auth / transient vocabulary is still never applied here.
+  // #993: the result text and stderr are each read on their own as well as joined, so no field
+  // runs into the next (text ending "I set the rate" beside stderr "limit reached" must not read
+  // as "rate limit reached"), and so is the text of each assistant message (`assistantTexts`:
+  // under `--verbose`, the wording can appear only there). The strongest class wins.
   if (claim === "no-claim") {
-    const cls = classOfClaimlessCleanResult(`${text}\n${stderr}`);
+    const found = [`${text}\n${stderr}`, text, stderr, ...assistantTexts(messages)].map(
+      classOfClaimlessCleanResult,
+    );
+    const cls = CLASS_STRENGTH.find((c) => found.includes(c)) ?? null;
     if (cls !== null)
       fault(
         cls,

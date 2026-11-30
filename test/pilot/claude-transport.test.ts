@@ -1178,6 +1178,220 @@ describe("headless Claude Code transport (fake spawn)", () => {
     expect(onlyJoined).toBeGreaterThan(5);
   });
 
+  // #993 (#657 item 2): `--verbose` output prints the whole message list, and the pilot's argv
+  // has `--verbose` since #769. Each row is exit 0 and was counted on main and at #804's head.
+  const session = (...messages: Record<string, unknown>[]) =>
+    JSON.stringify([{ type: "system", subtype: "init", apiKeySource: "none" }, ...messages]);
+  const said = (text: string) => ({
+    type: "assistant",
+    message: { content: [{ type: "text", text }] },
+  });
+  const res = (text: string, extra: Record<string, unknown> = {}) =>
+    JSON.parse(result(text, extra)) as Record<string, unknown>;
+
+  it("#993 item 1: the #804 round-3 verdict's --verbose rows are harness faults, not agent outcomes", () => {
+    // Fault wording only in an assistant message, then an empty clean result (was `no-claim`).
+    expect(
+      faultOf(() => interpretResult(session(said("Credit balance is too low"), res("")), "", 0)),
+    ).toBe("billing");
+    // An error result with `errors`, then a clean result ending DONE (was `done`).
+    const erroredFirst = res("", {
+      is_error: true,
+      subtype: "error_during_execution",
+      errors: ["usage limit reached"],
+    });
+    expect(faultOf(() => interpretResult(session(erroredFirst, res("Edited.\nDONE")), "", 0))).toBe(
+      "usage-limit",
+    );
+    // A `success` result with `errors`, then a clean result (was `no-claim`).
+    const successWithErrors = res("", { errors: ["Credit balance is too low"] });
+    expect(faultOf(() => interpretResult(session(successWithErrors, res("")), "", 0))).toBe(
+      "billing",
+    );
+    expect(
+      faultOf(() => interpretResult(session(successWithErrors, res("Edited.\nDONE")), "", 0)),
+    ).toBe("billing");
+  });
+
+  it("#993 item 1: an earlier result event that is not clean makes the run a harness fault, whatever the last result says", () => {
+    for (const earlier of [
+      { is_error: true },
+      { subtype: "error_max_turns" },
+      { is_error: true, subtype: "error_during_execution" },
+      { errors: "x" },
+      { errors: [{ message: "something odd" }] },
+    ])
+      for (const last of ["Edited.\nDONE", "Edited.\nNOT DONE", "", "Edited."])
+        expect([
+          earlier,
+          last,
+          faultOf(() => interpretResult(session(res("", earlier), res(last)), "", 0)),
+        ]).toEqual([earlier, last, "error-result"]);
+    // Its texts are classified like the last result's: the result text and each errors text.
+    for (const [t, cls] of FAULT_WORDING) {
+      for (const earlier of [
+        res(t, { is_error: true }),
+        res("", { is_error: true, errors: [t] }),
+        res("", { subtype: "error_during_execution", errors: [{ message: t }] }),
+        res("", { errors: t }),
+      ])
+        expect([
+          t,
+          faultOf(() => interpretResult(session(earlier, res("Edited.\nDONE")), "", 0)),
+        ]).toEqual([t, cls]);
+    }
+    // Several clean result events stay the agent's outcome (the last one is read).
+    expect(interpretResult(session(res("Working."), res("Edited.\nDONE")), "", 0).claim).toBe(
+      "done",
+    );
+  });
+
+  it("#993 item 1: errors under another key (another message, or under a message) make the run a harness fault", () => {
+    const quotaErrors = ["usage limit reached"];
+    for (const carrier of [
+      { type: "assistant", message: { content: [], errors: quotaErrors } },
+      { type: "assistant", message: { content: [] }, errors: quotaErrors },
+      { type: "user", errors: "usage limit reached" },
+      { type: "system", subtype: "status", errors: [{ message: "usage limit reached" }] },
+    ])
+      for (const last of ["Edited.\nDONE", ""])
+        expect([
+          carrier,
+          last,
+          faultOf(() => interpretResult(session(carrier, res(last)), "", 0)),
+        ]).toEqual([carrier, last, "usage-limit"]);
+    // Under the last result's own `message`.
+    expect(
+      faultOf(() =>
+        interpretResult(
+          session(res("Edited.\nDONE", { message: { errors: ["Please run /login"] } })),
+          "",
+          0,
+        ),
+      ),
+    ).toBe("auth");
+    // Nothing named: still a harness fault.
+    expect(
+      faultOf(() =>
+        interpretResult(session({ type: "user", errors: [7] }, res("Edited.\nDONE")), "", 0),
+      ),
+    ).toBe("error-result");
+    // Absent, null or an empty array is no error, as on the last result (#657 item 1).
+    for (const errors of [null, []])
+      expect(
+        interpretResult(session({ type: "user", errors }, res("Edited.\nDONE")), "", 0).claim,
+      ).toBe("done");
+  });
+
+  it("#993 item 1: fault wording only in an assistant message stops a claimless clean result, never one with a claim line", () => {
+    for (const [t, cls] of CLEAN_RESULT_FAULT_PHRASES) {
+      for (const last of ["", "Edited the cell."]) {
+        expect([
+          t,
+          last,
+          faultOf(() => interpretResult(session(said(t), res(last)), "", 0)),
+        ]).toEqual([t, last, cls]);
+        // A string content and a text block among others are read too.
+        const asString = { type: "assistant", message: { content: t } };
+        expect(faultOf(() => interpretResult(session(asString, res(last)), "", 0))).toBe(cls);
+        const among = {
+          type: "assistant",
+          message: {
+            content: [
+              { type: "text", text: "Checking." },
+              { type: "tool_use", id: "t1", name: "x", input: {} },
+              { type: "text", text: t },
+            ],
+          },
+        };
+        expect(faultOf(() => interpretResult(session(among, res(last)), "", 0))).toBe(cls);
+      }
+      // A result with a claim line is never reclassified.
+      expect(interpretResult(session(said(t), res("Edited.\nDONE")), "", 0).claim).toBe("done");
+      expect(interpretResult(session(said(t), res("Edited.\nNOT DONE")), "", 0).claim).toBe(
+        "not-done",
+      );
+      // A tool's input and a tool's result are task data, never read.
+      const toolCall = {
+        type: "assistant",
+        message: { content: [{ type: "tool_use", id: "t1", name: "x", input: { note: t } }] },
+      };
+      const toolResult = {
+        type: "user",
+        message: { content: [{ type: "tool_result", tool_use_id: "t1", content: t }] },
+      };
+      expect(interpretResult(session(toolCall, toolResult, res("")), "", 0).claim).toBe("no-claim");
+    }
+    // Benign assistant prose, broad-vocabulary task data included, stays the agent's no-claim.
+    for (const t of [
+      "qty 429; HTTP 401; quota billing",
+      "Edited the rate.",
+      "I could not log in to the form.",
+    ])
+      expect(interpretResult(session(said(t), res("")), "", 0).claim).toBe("no-claim");
+  });
+
+  it('#993 item 1: the #657 shape with an error:"unknown" result stays a harness fault', () => {
+    const unknown = res("", { error: "unknown" });
+    expect(
+      faultOf(() => interpretResult(session(said("Credit balance is too low"), unknown), "", 0)),
+    ).toBe("error-result");
+  });
+
+  it("#993 item 2: on a clean claimless result, the result text and stderr are each read alone, so stderr limit reached after text ending in rate stops", () => {
+    for (const verb of ["reached", "exceeded", "hit"]) {
+      const stderr = `limit ${verb}`;
+      for (const text of ["I set the rate", "Edited.\nI set the rate"]) {
+        // Joined, the two read as "rate limit reached", which is not the usage quota.
+        expect(classOfText(`${text} ${stderr}`)).toBe("rate-limit");
+        expect([text, stderr, faultOf(() => interpretResult(result(text), stderr, 0))]).toEqual([
+          text,
+          stderr,
+          "usage-limit",
+        ]);
+        expect(faultOf(() => interpretResult(session(res(text)), stderr, 0))).toBe("usage-limit");
+      }
+      // A result with a claim line is never reclassified; stderr never matters to it.
+      expect(interpretResult(result("I set the rate\nDONE"), stderr, 0).claim).toBe("done");
+    }
+    // Text that names the quota alone stops as before.
+    expect(faultOf(() => interpretResult(result("usage limit reached"), "", 0))).toBe(
+      "usage-limit",
+    );
+  });
+
+  it("#993 item 3 (N7 X1): on an error result, stderr limit reached after result text ending in rate is read alone and stops", () => {
+    for (const verb of ["reached", "exceeded", "hit"])
+      expect(
+        faultOf(() =>
+          interpretResult(result("I set the rate", { is_error: true }), `limit ${verb}`, 1),
+        ),
+      ).toBe("usage-limit");
+  });
+
+  it("#993 item 3 (N7 X3): the same under a structured rate_limit stops as usage-limit, not a back-off", () => {
+    for (const verb of ["reached", "exceeded", "hit"]) {
+      const out = result("I set the rate", { is_error: true, error: "rate_limit" });
+      expect(faultOf(() => interpretResult(out, `limit ${verb}`, 1))).toBe("usage-limit");
+    }
+  });
+
+  it("#993 item 3 (N7 X4): when two fields name different stops, auth ranks above billing", () => {
+    const login = "Please run /login";
+    const credit = "Credit balance is too low";
+    expect(faultOf(() => interpretResult(result(credit, { is_error: true }), login, 1))).toBe(
+      "auth",
+    );
+    expect(faultOf(() => interpretResult(result(login, { is_error: true }), credit, 1))).toBe(
+      "auth",
+    );
+    expect(
+      faultOf(() =>
+        interpretResult(result("", { is_error: true, errors: [credit, login] }), "", 1),
+      ),
+    ).toBe("auth");
+  });
+
   it("#804 N4 (W5): a format character as the space keeps main's stop through the raw spacing form", () => {
     const t = `r${String.fromCharCode(0x0430)}te limit${String.fromCharCode(0x2060)}reached`;
     // Only the raw form with U+2060 as a space names the quota: folded, the lookbehind sees "rate".
