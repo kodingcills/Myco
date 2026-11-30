@@ -10,7 +10,15 @@
 import { type ChildProcess, type SpawnOptions, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -59,6 +67,7 @@ import {
   launchAbLive,
   launchR1Live,
   launchR1Plumbing,
+  runR1PlumbingTrial,
   USAGE_LIMIT_REPORT,
 } from "../../src/pilot/live-launch.ts";
 import {
@@ -68,6 +77,11 @@ import {
   HCU_ACTION_LOG_FILE,
   PLUMBING_GRADES_FILE,
 } from "../../src/pilot/plumbing.ts";
+import {
+  PUBLIC_TASK_GAPS,
+  parsePublicTaskPin,
+  publicTaskPlumbingRefusals,
+} from "../../src/pilot/public-task.ts";
 import { HarnessFault, runPilot } from "../../src/pilot/runner.ts";
 import {
   agentTokenFile,
@@ -1140,6 +1154,35 @@ describe("the real CLIs, with the trap claude first on PATH", () => {
     expect(r.stderr).toMatch(/the VM session lock is not held/);
     expect(r.stderr).not.toMatch(/no live driver is wired/);
     expect(existsSync(join(out, "stage0", LIVE_STATUS_FILE))).toBe(false);
+    expect(existsSync(TRAP_MARK)).toBe(false);
+  });
+
+  it("#945 plumbing: no --public-task is refused (Myco-authored plan); a WAA pin reaches the public-task gaps; nothing run", {
+    timeout: 90_000,
+  }, () => {
+    const out = tmp();
+    const plan = JSON.parse(run("m2-r1-pilot.ts", ["plan", "--out", out]).stdout) as {
+      configSha256: string;
+    };
+    const base = [
+      "plumbing",
+      "--out",
+      out,
+      "--launch-real-trials",
+      "--plan-sha256",
+      plan.configSha256,
+    ];
+    const bare = run("m2-r1-pilot.ts", base);
+    expect(bare.status).toBe(3);
+    expect(bare.stderr).toMatch(/PUBLIC_TASK_REQUIRED/);
+    // The pin is passed through: the refusal is now the Windows path's gaps, not the missing pin.
+    const pinned = run("m2-r1-pilot.ts", [...base, "--public-task", WAA_PIN]);
+    expect(pinned.status).toBe(3);
+    expect(pinned.stderr).not.toMatch(/PUBLIC_TASK_REQUIRED/);
+    for (const g of PUBLIC_TASK_GAPS) expect(pinned.stderr).toContain(g.code);
+    expect(pinned.stderr).toMatch(/PUBLIC_TASK_NOT_IN_PLAN/);
+    expect(existsSync(join(out, PROGRESS_FILE))).toBe(false);
+    expect(existsSync(join(out, LIVE_STATUS_FILE))).toBe(false);
     expect(existsSync(TRAP_MARK)).toBe(false);
   });
 });
@@ -3395,7 +3438,7 @@ describe("#756 plumbing check: exactly one live trial (fakes), recorded fields, 
     const claude = fakeClaude(() => ({ stdout: resultJson("Edited.\nDONE") }), actingAgent(vm));
     const cfg = twoTrials();
     const pdir = join(tmp(), "plumbing");
-    const r = await launchR1Plumbing(plumbOpts(cfg, pdir), deps(vm, claude));
+    const r = await runR1PlumbingTrial(plumbOpts(cfg, pdir), deps(vm, claude));
     expect(r.refusals).toEqual([]);
     expect(r.exitCode).toBe(EXIT.complete);
     expect(r.result).toMatchObject({ status: "complete", ran: 1, faulted: 0 });
@@ -3459,7 +3502,7 @@ describe("#756 plumbing check: exactly one live trial (fakes), recorded fields, 
     );
     const cfg = twoTrials();
     const pdir = join(tmp(), "plumbing");
-    const r = await launchR1Plumbing(plumbOpts(cfg, pdir), deps(vm, claude));
+    const r = await runR1PlumbingTrial(plumbOpts(cfg, pdir), deps(vm, claude));
     expect(r.exitCode).toBe(EXIT.complete);
     fakeGrade(pdir);
     const check = evaluatePlumbingRun(pdir);
@@ -3479,7 +3522,7 @@ describe("#756 plumbing check: exactly one live trial (fakes), recorded fields, 
     const claude = ok();
     const cfg = twoTrials();
     const pdir = join(tmp(), "plumbing");
-    const r = await launchR1Plumbing(plumbOpts(cfg, pdir), deps(vm, claude));
+    const r = await runR1PlumbingTrial(plumbOpts(cfg, pdir), deps(vm, claude));
     expect(r.exitCode).toBe(EXIT.paused);
     expect(r.result?.reason).toMatch(/plumbing check failed: harness fault/);
     expect(claude.calls).toEqual([]);
@@ -3492,14 +3535,14 @@ describe("#756 plumbing check: exactly one live trial (fakes), recorded fields, 
     const vm = fakeVm();
     const cfg = twoTrials();
     const pdir = join(tmp(), "plumbing");
-    await launchR1Plumbing(
+    await runR1PlumbingTrial(
       plumbOpts(cfg, pdir),
       deps(
         vm,
         fakeClaude(() => ({ stdout: resultJson("x\nDONE") }), actingAgent(vm)),
       ),
     );
-    await expect(launchR1Plumbing(plumbOpts(cfg, pdir), deps(fakeVm(), ok()))).rejects.toThrow(
+    await expect(runR1PlumbingTrial(plumbOpts(cfg, pdir), deps(fakeVm(), ok()))).rejects.toThrow(
       /runs one trial once/,
     );
   });
@@ -3518,9 +3561,9 @@ describe("#756 plumbing check: exactly one live trial (fakes), recorded fields, 
     // A measured run directory taken as a plumbing directory: refused by the runner.
     const measured = tmp();
     await launchR1Live(r1Opts(cfg, measured), deps(fakeVm(), ok()));
-    await expect(launchR1Plumbing(plumbOpts(cfg, measured), deps(fakeVm(), ok()))).rejects.toThrow(
-      /never share a directory/,
-    );
+    await expect(
+      runR1PlumbingTrial(plumbOpts(cfg, measured), deps(fakeVm(), ok())),
+    ).rejects.toThrow(/never share a directory/);
   });
 
   it("the plumbing launch keeps every live precondition, and refuses an unknown trial base", async () => {
@@ -3537,7 +3580,7 @@ describe("#756 plumbing check: exactly one live trial (fakes), recorded fields, 
       const vm = fakeVm();
       const claude = ok();
       const pdir = join(tmp(), "never");
-      const r = await launchR1Plumbing(
+      const r = await runR1PlumbingTrial(
         plumbOpts(twoTrials(), pdir, over),
         deps(vm, claude, depOver as Partial<LiveDeps>),
       );
@@ -3700,7 +3743,7 @@ describe("#756 x #770: the plumbing trial base is the plan's trialSnapshot, not 
     const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v7" };
     expect(FIXTURE_TRIAL_BASE).not.toBe("trial-base-v7");
     const pdir = join(tmp(), "plumbing");
-    const r = await launchR1Plumbing(plumbOpts(cfg, pdir), deps(vm, claude));
+    const r = await runR1PlumbingTrial(plumbOpts(cfg, pdir), deps(vm, claude));
     expect(r.exitCode).toBe(EXIT.complete);
     expect(vm.resetSnapshots).toEqual(["trial-base-v7"]);
     expect(loadLedger(join(pdir, PROGRESS_FILE)).header?.plumbing).toEqual({
@@ -3721,6 +3764,144 @@ describe("#756 x #770: the plumbing trial base is the plan's trialSnapshot, not 
     expect(refused.exitCode).toBe(EXIT.refused);
     expect(refused.refusals.join("\n")).toMatch(
       new RegExp(`ran on trial base ${FIXTURE_TRIAL_BASE}, not this launch's trial-base-v7`),
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// #945: the Windows plumbing check runs on one pinned public task only
+// ---------------------------------------------------------------------------------------------
+
+/** A real WindowsAgentArena task id at the WAA commit #682's importer pins (#818). */
+const WAA_TASK = "0bf05a7d-b28b-44d2-955a-50b41e24012a-WOS";
+const WAA_PIN = `microsoft/WindowsAgentArena@eb220c4dcf64babefc1bfc287edda91ab04132ed:${WAA_TASK}`;
+
+describe("#945 the Windows plumbing launch runs on ONE pinned public task, never a Myco-authored one", () => {
+  const ok = () => fakeClaude(() => ({ stdout: resultJson("x\nDONE") }));
+
+  /** Refused before any VM, guest channel or claude process; nothing written. */
+  async function refusedUntouched(over: Record<string, unknown>, cfg = twoTrials()) {
+    const vm = fakeVm();
+    const claude = ok();
+    const pdir = join(tmp(), "never");
+    const r = await launchR1Plumbing(plumbOpts(cfg, pdir, over), deps(vm, claude));
+    expect(r.exitCode).toBe(EXIT.refused);
+    expect(r.result).toBeNull();
+    expect(r.plumbing).toBeNull();
+    expect(vm.built).toBe(0);
+    expect(claude.calls).toEqual([]);
+    expect(existsSync(pdir)).toBe(false);
+    return r.refusals;
+  }
+
+  it("no pin: refused (the R1 plan's first trial is fc-v1, Myco-authored), with every other precondition met", async () => {
+    for (const publicTask of [undefined, ""]) {
+      const refusals = await refusedUntouched({ publicTask });
+      expect(refusals).toHaveLength(1);
+      expect(refusals[0]).toMatch(/^PUBLIC_TASK_REQUIRED: /);
+    }
+  });
+
+  it("a valid WAA pin: refused with one code per missing Windows-path piece (setup, gate, grader) and the plan binding", async () => {
+    const refusals = await refusedUntouched({ publicTask: WAA_PIN });
+    expect(refusals.map((r) => r.split(":")[0])).toEqual([
+      "PUBLIC_TASK_SETUP_UNAVAILABLE",
+      "PUBLIC_TASK_GATE_UNAVAILABLE",
+      "PUBLIC_TASK_GRADER_UNAVAILABLE",
+      "PUBLIC_TASK_NOT_IN_PLAN",
+    ]);
+    for (const r of refusals.slice(0, 3)) expect(r).toContain(WAA_TASK);
+    expect(refusals[3]).toContain('"fc-v1-001"');
+  });
+
+  it("a plan whose first trial IS the pinned task is still refused while any piece is missing", async () => {
+    const cfg: PilotConfig = { ...twoTrials(), trials: [WAA_TASK, "fc-v1-002"] };
+    const refusals = await refusedUntouched({ publicTask: WAA_PIN }, cfg);
+    expect(refusals.map((r) => r.split(":")[0])).toEqual(PUBLIC_TASK_GAPS.map((g) => g.code));
+  });
+
+  it("a pin that is not a Windows-path public task is refused", async () => {
+    const sha = "eb220c4dcf64babefc1bfc287edda91ab04132ed";
+    for (const [spec, why] of [
+      [`microsoft/WindowsAgentArena@${sha}:fc-v1-001`, /not an upstream WindowsAgentArena task id/],
+      [`xlang-ai/OSWorld@${sha}:${WAA_TASK}`, /not a Windows-path public benchmark/],
+      [`microsoft/WindowsAgentArena@main:${WAA_TASK}`, /full 40-hex SHA/],
+      [`microsoft/WindowsAgentArena@${sha.slice(0, 12)}:${WAA_TASK}`, /full 40-hex SHA/],
+      [`microsoft/WindowsAgentArena@${sha.toUpperCase()}:${WAA_TASK}`, /full 40-hex SHA/],
+      [`microsoft/WindowsAgentArena@${sha}:${WAA_TASK}.json`, /not an upstream/],
+      [`microsoft/WindowsAgentArena@${sha}:${WAA_TASK.replace(/-WOS$/, "")}`, /not an upstream/],
+      // The id must START with the UUID (or one INF-): no Myco prefix can ride in front of it.
+      [`microsoft/WindowsAgentArena@${sha}:fc-v1-001-${WAA_TASK}`, /not an upstream/],
+      [`microsoft/WindowsAgentArena@${sha}:x${WAA_TASK}`, /not an upstream/],
+      [`microsoft/WindowsAgentArena@${sha}:INF-INF-${WAA_TASK}`, /not an upstream/],
+      [`microsoft/WindowsAgentArena@${sha}:inf-${WAA_TASK}`, /not an upstream/],
+      // The repository is matched verbatim, case included.
+      [`microsoft/windowsagentarena@${sha}:${WAA_TASK}`, /not a Windows-path public benchmark/],
+      // The owner is matched too: a fork never stands in for the public task.
+      [`someone/WindowsAgentArena@${sha}:${WAA_TASK}`, /not a Windows-path public benchmark/],
+      [`microsoft/WindowsAgentArena:${WAA_TASK}`, /a public task pin is/],
+      [`microsoft/WindowsAgentArena@${sha}:${WAA_TASK}:extra`, /a public task pin is/],
+      [` ${WAA_PIN}`, /a public task pin is/],
+    ] as const) {
+      const refusals = await refusedUntouched({ publicTask: spec });
+      expect(refusals).toHaveLength(1);
+      expect(refusals[0]).toMatch(/^PUBLIC_TASK_PIN_INVALID: /);
+      expect(refusals[0]).toMatch(why);
+    }
+  });
+});
+
+describe("#945 public task pins and the Windows path's gaps (pure)", () => {
+  it("parses a WAA pin verbatim, including WAA's infeasible-task id", () => {
+    expect(parsePublicTaskPin(WAA_PIN)).toEqual({
+      benchmark: "windowsagentarena",
+      repo: "microsoft/WindowsAgentArena",
+      commit: "eb220c4dcf64babefc1bfc287edda91ab04132ed",
+      taskId: WAA_TASK,
+    });
+    const inf = "INF-0bf05a7d-b28b-44d2-955a-50b41e24012a-WOS";
+    expect(parsePublicTaskPin(WAA_PIN.replace(WAA_TASK, inf)).taskId).toBe(inf);
+  });
+
+  it("the gaps are exactly pieces 2, 3 and 4 of #945, each naming its blocker", () => {
+    expect(PUBLIC_TASK_GAPS.map((g) => [g.code, g.piece])).toEqual([
+      ["PUBLIC_TASK_SETUP_UNAVAILABLE", 2],
+      ["PUBLIC_TASK_GATE_UNAVAILABLE", 3],
+      ["PUBLIC_TASK_GRADER_UNAVAILABLE", 4],
+    ]);
+    expect(PUBLIC_TASK_GAPS[0]?.blockedOn).toMatch(/#682 licence ruling/);
+    expect(PUBLIC_TASK_GAPS[1]?.blockedOn).toMatch(/decision \(b\)/);
+    expect(PUBLIC_TASK_GAPS[2]?.blockedOn).toMatch(/#682 item 3/);
+  });
+
+  it("with no gap left, the plan's first trial must be the pinned task: a Myco-authored trial never runs", () => {
+    expect(publicTaskPlumbingRefusals(WAA_PIN, WAA_TASK, [])).toEqual([]);
+    for (const first of ["fc-v1-001", undefined]) {
+      const r = publicTaskPlumbingRefusals(WAA_PIN, first, []);
+      expect(r).toHaveLength(1);
+      expect(r[0]).toMatch(/^PUBLIC_TASK_NOT_IN_PLAN: /);
+    }
+    expect(publicTaskPlumbingRefusals(undefined, WAA_TASK, [])[0]).toMatch(/^PUBLIC_TASK_REQUIRED/);
+  });
+
+  it("product code reaches the precondition-free plumbing trial only through launchR1Plumbing", () => {
+    const files = (dir: string): string[] =>
+      readdirSync(join(ROOT, dir), { withFileTypes: true, recursive: true })
+        .filter((e) => e.isFile() && /\.(ts|mts|js|mjs)$/.test(e.name))
+        .map((e) => join(e.parentPath, e.name));
+    const needle = ["runR1Plumbing", "Trial"].join("");
+    const users = [...files("src"), ...files("scripts")]
+      .filter((f) => readFileSync(f, "utf8").includes(needle))
+      .map((f) => f.slice(ROOT.length + 1));
+    expect(users).toEqual(["src/pilot/live-launch.ts"]);
+    const src = readFileSync(join(ROOT, "src/pilot/live-launch.ts"), "utf8");
+    // Defined once, called once: from launchR1Plumbing, after its public-task refusals.
+    expect(src.split(`${needle}(`).length - 1).toBe(2);
+    const launch = src.slice(src.indexOf("export async function launchR1Plumbing("));
+    const body = launch.slice(0, launch.indexOf("\n}\n"));
+    expect(body.indexOf("publicTaskPlumbingRefusals(")).toBeGreaterThan(0);
+    expect(body.indexOf(`return ${needle}(`)).toBeGreaterThan(
+      body.indexOf("publicTaskPlumbingRefusals("),
     );
   });
 });
