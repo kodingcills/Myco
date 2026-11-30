@@ -98,14 +98,18 @@ The kill-switch file is **mandatory** (#862). `OrchestratorConfig.killSwitchFile
 field, and the constructor refuses (so no run can start) unless it is a non-empty absolute path
 that no agent can reach, with no NUL byte and no trailing separator, a file name of at most
 NAME_MAX (255) bytes and a whole path under PATH_MAX (1024, the macOS value) bytes, in a parent
-that exists and is a directory, and that is not already present. The constructor then proves
+that exists and is a directory, that is not already present, and that is not the ledger path
+(after resolving `.`, `..` and symlinks: the run's first ledger row would halt it). The constructor then proves
 the switch works: it creates the literal path exclusively (so an operator can write it: a
 missing, non-directory or unwritable parent fails here), checks that the watcher's own test
 (`existsSync` of the same string) sees it, and removes it again. A path an operator write
 cannot turn into a file the watcher sees is therefore never accepted. This holds for every run, `mock` included:
 no flag, provenance, environment variable or config makes it optional, and `src/orchestrate`
 reads no environment variable or argv at all. The path is captured in a private field at
-construction, so editing the config object afterwards cannot disable it.
+construction, so editing the config object afterwards cannot disable it. The kill-file
+scenarios (writing it halts every in-flight worker, a spawn after it is written, halted while
+provisioning, halted before launch) each run under both provenances, `mock` and `live`, on the
+mock transport ($0), and V-M49 and V-M50 make the file inert for `live` runs only.
 
 `Orchestrator.kill(detail)` (operator API) or the operator kill-switch file (checked at every
 spawn and polled every `KILL_FILE_POLL_MS` = 100 ms while the run is active) halts the run: every in-flight worker's `AbortSignal` fires, every later spawn is refused
@@ -114,7 +118,10 @@ code, the detail and the in-flight node ids. The halt is also a `limitsHit` entr
 `null`). A halt latches; nothing un-halts a run. A worker admitted before the halt but
 still provisioning its desktop when the halt lands never launches: after `provision` returns,
 and before any transport is created, the orchestrator checks the halt, tears the desktop down
-and records the worker `killed` (a harness outcome, with zero usage since no agent ran). `kill()` before `run()` halts at 0 ms, and its
+and records the worker `killed` (a harness outcome). No transport was created, so its meter was
+never read: the worker counts as unmetered and the run's cost is `null`, never 0. That holds
+whether the worker settles before run end (its `verdict` row has `usage: null`) or after (it is
+recorded with an `abandoned` row, below). `kill()` before `run()` halts at 0 ms, and its
 `halt` row follows `run-start`.
 
 A halt (kill switch, wall budget or ledger failure) ends the run **whenever it lands**: no
@@ -152,8 +159,8 @@ assertion, never by a hang. All of it is $0: mock transport, mock desktop, no mo
 | V-M10 | kill switch (operator API) | `orchestrator.ts` `kill()`: does nothing | kill switch (operator API): kill() aborts every in-flight worker and ends the run |
 | V-M11 | kill latch (a halted run admits nothing) | `orchestrator.ts` `#admit`: drop `if (this.#halt) return this.#halt.code` | kill latch: once halted, every later spawn is refused KILLED and nothing launches |
 | V-M12 | kill latch (the first halt stands) | `orchestrator.ts` `#haltWith`: a later halt replaces the first | kill latch: the first halt stands; a later kill or limit never replaces it |
-| V-M13 | kill file (polled while the run is active) | `orchestrator.ts` `run`: the poll never sees the file | kill file: writing it halts every in-flight worker, at every depth, promptly |
-| V-M14 | kill file (checked at every spawn) | `orchestrator.ts` `#admit`: the spawn-time check never sees the file | kill file: a spawn after the file is written is refused KILLED before anything launches |
+| V-M13 | kill file (polled while the run is active) | `orchestrator.ts` `run`: the poll never sees the file | kill file: writing it halts every in-flight worker, at every depth, promptly (mock and live) |
+| V-M14 | kill file (checked at every spawn) | `orchestrator.ts` `#admit`: the spawn-time check never sees the file | kill file: a spawn after the file is written is refused KILLED before anything launches (mock and live) |
 | V-M15 | kill file mandatory (validation bypassed) | `orchestrator.ts` constructor: take `killSwitchFile` unvalidated | kill file is mandatory: construction is refused without an absolute, writable, operator-only killSwitchFile (mock and live) |
 | V-M16 | kill file mandatory (absolute path) | `orchestrator.ts` `mandatoryKillFile`: drop the absolute-path check | kill file is mandatory: construction is refused without an absolute, writable, operator-only killSwitchFile (mock and live) |
 | V-M17 | kill file mandatory (its directory exists) | `orchestrator.ts` `mandatoryKillFile`: drop the directory check | kill file is never inert: construction refuses every path an operator write cannot turn into a file the watcher sees, and the valid path is left absent |
@@ -174,7 +181,7 @@ assertion, never by a hang. All of it is $0: mock transport, mock desktop, no mo
 | V-M32 | kill file never inert (not already present) | `orchestrator.ts` `mandatoryKillFile`: drop the already-present check | kill file is never inert: construction refuses every path an operator write cannot turn into a file the watcher sees, and the valid path is left absent |
 | V-M33 | kill file never inert (operator write proven at construction) | `orchestrator.ts` `mandatoryKillFile`: drop the create, see and remove probe | kill file is never inert: construction refuses every path an operator write cannot turn into a file the watcher sees, and the valid path is left absent |
 | V-M34 | kill file never inert (the construction probe is removed) | `orchestrator.ts` `mandatoryKillFile`: the probe file is left in place | kill file is never inert: construction refuses every path an operator write cannot turn into a file the watcher sees, and the valid path is left absent |
-| V-M35 | halt before launch (no trial starts after a halt) | `orchestrator.ts` `#runWorker`: drop the halt check between `provision` and the transport | halted while provisioning: a worker whose desktop is still provisioning when the kill file is written never launches; its desktop is torn down and it is recorded killed |
+| V-M35 | halt before launch (no trial starts after a halt) | `orchestrator.ts` `#runWorker`: drop the halt check between `provision` and the transport | halted while provisioning: a worker whose desktop is still provisioning when the kill file is written never launches; its desktop is torn down and it is recorded killed, unmetered, cost null (mock and live) |
 | V-M36 | limit ceiling (maxTotalTokens) | `limits.ts` `LIMIT_CEILINGS`: this field's ceiling becomes `Number.MAX_SAFE_INTEGER` | limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed |
 | V-M37 | limit ceiling (maxTokensPerWorker) | `limits.ts` `LIMIT_CEILINGS`: this field's ceiling becomes `Number.MAX_SAFE_INTEGER` | limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed |
 | V-M38 | limit ceiling (maxEstimatedCostMicroUsd) | `limits.ts` `LIMIT_CEILINGS`: this field's ceiling becomes `Number.MAX_SAFE_INTEGER` | limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed |
@@ -188,6 +195,11 @@ assertion, never by a hang. All of it is $0: mock transport, mock desktop, no mo
 | V-M46 | limit ceiling (the check itself) | `limits.ts` `parseLimits`: drop the ceiling check | limit ceilings: every limit above its absolute ceiling (huge values included) is refused at construction, before any timer is armed |
 | V-M47 | total tokens (exactly spent) | `orchestrator.ts` `#admit`: drop `used >= maxTotalTokens` | total tokens (exactly spent): once metered usage equals maxTotalTokens, even a sub-planner spawn (no reservation) is refused BUDGET_TOKENS |
 | V-M48 | cost (exactly spent) | `orchestrator.ts` `#admit`: drop `cost >= maxEstimatedCostMicroUsd` | cost (exactly spent): once the estimated cost equals maxEstimatedCostMicroUsd, even a sub-planner spawn (no reservation) is refused BUDGET_COST |
+| V-M49 | kill file on a live run (polled) | `orchestrator.ts` `run`: the poll checks the file only when `provenance !== "live"` | kill file: writing it halts every in-flight worker, at every depth, promptly (mock and live) |
+| V-M50 | kill file on a live run (checked at every spawn) | `orchestrator.ts` `#admit`: the spawn-time check runs only when `provenance !== "live"` | kill file: a spawn after the file is written is refused KILLED before anything launches (mock and live) |
+| V-M51 | halt before launch (never metered, so never zero usage) | `orchestrator.ts` `#runWorker`: a worker halted before launch reports zero usage | halted before launch, settled before run end: the worker's own verdict row says killed with no usage, and it is counted unmetered with a null cost, never zero usage (mock and live) |
+| V-M52 | halt before launch (a halt, not an isolation failure) | `orchestrator.ts` `#runWorker`: a halt before launch is treated as an isolation failure | halted before launch, settled before run end: the worker's own verdict row says killed with no usage, and it is counted unmetered with a null cost, never zero usage (mock and live) |
+| V-M53 | kill file not the ledger | `orchestrator.ts` `mandatoryKillFile`: drop the ledger-path check | kill file is not the ledger: construction refuses a killSwitchFile that resolves to the ledger path (mock and live) |
 
 A test checks that this table lists every mutant with its control and killing test.
 

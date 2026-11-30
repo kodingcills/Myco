@@ -397,12 +397,17 @@ function present(path: string): boolean {
  *  - a non-empty absolute path, with no NUL byte and no trailing separator, whose file name is
  *    at most NAME_MAX bytes and whose whole path is under PATH_MAX bytes;
  *  - in a parent that exists and is a directory, and outside every agent root;
+ *  - not the ledger path, after resolving `.`, `..` and symlinks (the first row would halt the run);
  *  - not already present (a run would halt at once, and a directory there could never be a file);
  *  - proven at construction: an exclusive create of the literal path succeeds (so the operator
  *    can write it: a missing, non-directory or unwritable parent fails here), the watcher's own
  *    check (`existsSync` of the same string) then sees it, and the probe is removed again.
  */
-export function mandatoryKillFile(path: unknown, agentRoots: readonly string[]): string {
+export function mandatoryKillFile(
+  path: unknown,
+  agentRoots: readonly string[],
+  ledgerPath: string,
+): string {
   if (typeof path !== "string" || path.length === 0 || !isAbsolute(path))
     throw new Error(
       "orchestrator killSwitchFile is mandatory: an absolute operator path outside every agent root",
@@ -423,6 +428,10 @@ export function mandatoryKillFile(path: unknown, agentRoots: readonly string[]):
   if (!dirOk) killFileRefused("its parent does not exist or is not a directory");
   const clash = agentReachable(path, agentRoots);
   if (clash) throw new Error(`kill-switch file is agent-reachable: ${clash}`);
+  const real = realish(path);
+  const ledger = realish(ledgerPath);
+  if (within(real, ledger) && within(ledger, real))
+    killFileRefused("it is the ledger path (the run's first ledger row would halt it)");
   if (present(path)) killFileRefused("it is already present (remove it before a run)");
   try {
     writeFileSync(path, "", { flag: "wx" });
@@ -494,7 +503,7 @@ export class Orchestrator {
     if (vaultClash) throw new Error(`orchestrator vault is agent-reachable: ${vaultClash}`);
     const ledgerClash = agentReachable(config.ledger.path, roots);
     if (ledgerClash) throw new Error(`orchestrator ledger is agent-reachable: ${ledgerClash}`);
-    this.#killFile = mandatoryKillFile(config.killSwitchFile, roots);
+    this.#killFile = mandatoryKillFile(config.killSwitchFile, roots, config.ledger.path);
     if (existsSync(config.ledger.path))
       throw new Error("orchestrator ledger already exists: one ledger per run (append-only)");
     this.#config = config;
@@ -954,8 +963,9 @@ export class Orchestrator {
         haltedBeforeLaunch?: unknown;
       } | null;
       if (tag?.haltedBeforeLaunch === true) {
-        // No agent ever ran: its usage is known to be zero, and the outcome is the halt's.
-        usage = { inputTokens: 0, outputTokens: 0 };
+        // The outcome is the halt's (a harness outcome), not an isolation failure. No transport
+        // was created, so the meter was never read: `usage` stays null and the worker counts as
+        // unmetered (cost null), the same as a worker cut off at run end. Never free.
         result = { status: "killed", gateCodes: [], codes: ["KILLED"] };
       } else {
         this.#diag("isolation", error);

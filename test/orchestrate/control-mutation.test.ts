@@ -52,6 +52,8 @@ describe("mutation table: each control disabled in turn, each mutant killed by i
       "halt on a ledger-write failure",
       "kill file",
       "kill file never inert",
+      "kill file on a live run",
+      "kill file not the ledger",
       "halt before launch",
       "limits mandatory",
       ...[

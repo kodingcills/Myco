@@ -17,9 +17,10 @@ import {
   readFileSync,
   renameSync,
   rmdirSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { expect, vi } from "vitest";
 import { type TrialIsolation, tempDirIsolation } from "../../src/orchestrate/isolation.ts";
 import { LIMIT_CEILINGS } from "../../src/orchestrate/limits.ts";
@@ -87,6 +88,16 @@ async function withEnv(
     await new Promise((resolve) => setTimeout(resolve, 0));
     env.cleanup();
   }
+}
+
+/**
+ * Run a scenario once per provenance, each with its own env: the kill file binds a `live` run
+ * exactly as it binds a `mock` one (both on the mock transport; $0).
+ */
+async function forEachProvenance(
+  body: (provenance: "mock" | "live") => Promise<void>,
+): Promise<void> {
+  for (const provenance of ["mock", "live"] as const) await body(provenance);
 }
 
 const codeOf = (r: Report): string => r.codes.join() || (r.status === "done" ? "ok" : r.status);
@@ -404,64 +415,74 @@ export const SCENARIOS = {
       }),
   },
   killFileEveryWorker: {
-    name: "kill file: writing it halts every in-flight worker, at every depth, promptly",
+    name: "kill file: writing it halts every in-flight worker, at every depth, promptly (mock and live)",
     run: (ctor) =>
-      withEnv(async (env, track) => {
-        const orch = makeOrchestrator(env, {
-          ctor,
-          transport: { script: () => "hang" },
-          subPlanners: {
-            sub: async (h) => {
-              await Promise.all([h.submit({ taskId: "df-s01" }), h.submit({ taskId: "df-s02" })]);
+      forEachProvenance((provenance) =>
+        withEnv(async (env, track) => {
+          const orch = makeOrchestrator(env, {
+            ctor,
+            provenance,
+            transport: { script: () => "hang" },
+            subPlanners: {
+              sub: async (h) => {
+                await Promise.all([h.submit({ taskId: "df-s01" }), h.submit({ taskId: "df-s02" })]);
+              },
             },
-          },
-        });
-        track(orch);
-        let wroteAt = 0;
-        const record = await settle(
-          orch.run(async (h) => {
-            const all = [
-              h.submit({ taskId: "df-s01" }),
-              h.submit({ taskId: "df-s02" }),
-              h.submit({ kind: "planner", goal: "sub" }),
-            ];
-            await waitFor(() => env.live === 4, RUN_DEADLINE_MS, "four workers live");
-            wroteAt = Date.now();
-            writeFileSync(env.killFile, "");
-            await Promise.all(all);
-          }),
-          RUN_DEADLINE_MS * 2,
-          "run() after the kill file was written",
-        );
-        const latency = Date.now() - wroteAt;
-        expect(latency).toBeLessThan(KILL_FILE_MAX_LATENCY_MS);
-        expect(record.halt).toMatchObject({ code: "KILLED", detail: "kill-switch file present" });
-        const workers = record.nodes.filter((n) => n.kind === "worker");
-        expect(workers.map((n) => n.depth).sort()).toEqual([1, 1, 2, 2]);
-        expect(workers.every((n) => n.status === "killed")).toBe(true);
-        expect(env.logs).toHaveLength(4);
-        expect(env.logs.every((log) => log.assignment.signal.aborted)).toBe(true);
-        await waitFor(() => env.live === 0, RUN_DEADLINE_MS, "every desktop released");
-      }),
+          });
+          track(orch);
+          let wroteAt = 0;
+          const record = await settle(
+            orch.run(async (h) => {
+              const all = [
+                h.submit({ taskId: "df-s01" }),
+                h.submit({ taskId: "df-s02" }),
+                h.submit({ kind: "planner", goal: "sub" }),
+              ];
+              await waitFor(() => env.live === 4, RUN_DEADLINE_MS, "four workers live");
+              wroteAt = Date.now();
+              writeFileSync(env.killFile, "");
+              await Promise.all(all);
+            }),
+            RUN_DEADLINE_MS * 2,
+            `${provenance}: run() after the kill file was written`,
+          );
+          const latency = Date.now() - wroteAt;
+          expect(record.provenance).toBe(provenance);
+          expect(latency, provenance).toBeLessThan(KILL_FILE_MAX_LATENCY_MS);
+          expect(record.halt, provenance).toMatchObject({
+            code: "KILLED",
+            detail: "kill-switch file present",
+          });
+          const workers = record.nodes.filter((n) => n.kind === "worker");
+          expect(workers.map((n) => n.depth).sort()).toEqual([1, 1, 2, 2]);
+          expect(workers.every((n) => n.status === "killed")).toBe(true);
+          expect(env.logs).toHaveLength(4);
+          expect(env.logs.every((log) => log.assignment.signal.aborted)).toBe(true);
+          await waitFor(() => env.live === 0, RUN_DEADLINE_MS, "every desktop released");
+        }),
+      ),
   },
   killFileAtSpawn: {
-    name: "kill file: a spawn after the file is written is refused KILLED before anything launches",
+    name: "kill file: a spawn after the file is written is refused KILLED before anything launches (mock and live)",
     run: (ctor) =>
-      withEnv(async (env) => {
-        const orch = makeOrchestrator(env, { ctor });
-        let report: Report | undefined;
-        const record = await settle(
-          orch.run(async (h) => {
-            writeFileSync(env.killFile, "");
-            report = await h.submit({ taskId: "df-s01" });
-          }),
-          RUN_DEADLINE_MS,
-          "run()",
-        );
-        expect(report).toMatchObject({ status: "refused", codes: ["KILLED"] });
-        expect(record.halt?.code).toBe("KILLED");
-        expect(env.logs).toHaveLength(0);
-      }),
+      forEachProvenance((provenance) =>
+        withEnv(async (env) => {
+          const orch = makeOrchestrator(env, { ctor, provenance });
+          let report: Report | undefined;
+          const record = await settle(
+            orch.run(async (h) => {
+              writeFileSync(env.killFile, "");
+              report = await h.submit({ taskId: "df-s01" });
+            }),
+            RUN_DEADLINE_MS,
+            `${provenance}: run()`,
+          );
+          expect(record.provenance).toBe(provenance);
+          expect(report, provenance).toMatchObject({ status: "refused", codes: ["KILLED"] });
+          expect(record.halt?.code, provenance).toBe("KILLED");
+          expect(env.logs, provenance).toHaveLength(0);
+        }),
+      ),
   },
   killFileMandatory: {
     name: "kill file is mandatory: construction is refused without an absolute, writable, operator-only killSwitchFile (mock and live)",
@@ -566,37 +587,144 @@ export const SCENARIOS = {
       }),
   },
   haltedWhileProvisioning: {
-    name: "halted while provisioning: a worker whose desktop is still provisioning when the kill file is written never launches; its desktop is torn down and it is recorded killed",
-    run: (ctor) => {
-      const counts = { provisioned: 0, released: 0 };
-      return withEnv(
-        async (env, track) => {
-          const orch = makeOrchestrator(env, { ctor, transport: { script: () => "hang" } });
+    name: "halted while provisioning: a worker whose desktop is still provisioning when the kill file is written never launches; its desktop is torn down and it is recorded killed, unmetered, cost null (mock and live)",
+    run: (ctor) =>
+      forEachProvenance((provenance) => {
+        const counts = { provisioned: 0, released: 0 };
+        return withEnv(
+          async (env, track) => {
+            const orch = makeOrchestrator(env, {
+              ctor,
+              provenance,
+              transport: { script: () => "hang" },
+            });
+            track(orch);
+            const record = await settle(
+              orch.run(async (h) => {
+                setTimeout(() => writeFileSync(env.killFile, ""), 20);
+                await h.submit({ taskId: "df-s01" });
+              }),
+              RUN_DEADLINE_MS,
+              `${provenance}: run() after the kill file was written`,
+            );
+            expect(record.provenance).toBe(provenance);
+            expect(record.halt?.code, provenance).toBe("KILLED");
+            expect(
+              record.nodes.find((n) => n.kind === "worker"),
+              provenance,
+            ).toMatchObject({
+              status: "killed",
+              codes: ["KILLED"],
+            });
+            // Never metered, so never free: counted unmetered, and the cost is null (not 0).
+            expect(record.totals, provenance).toMatchObject({
+              workers: 1,
+              inputTokens: 0,
+              outputTokens: 0,
+              unmetered: 1,
+              estimatedCostMicroUsd: null,
+            });
+            expect(env.logs).toHaveLength(0);
+            expect(env.live).toBe(0);
+            // Provisioning (200 ms) finishes after run() returned: still nothing launches.
+            await sleep(600);
+            expect(counts, provenance).toEqual({ provisioned: 1, released: 1 });
+            expect(env.logs).toHaveLength(0);
+            expect(env.live).toBe(0);
+          },
+          slowIsolation(200, counts),
+        );
+      }),
+  },
+  haltedBeforeLaunchSettled: {
+    name: "halted before launch, settled before run end: the worker's own verdict row says killed with no usage, and it is counted unmetered with a null cost, never zero usage (mock and live)",
+    run: (ctor) =>
+      forEachProvenance((provenance) =>
+        withEnv(async (env, track) => {
+          const diagnostics: string[] = [];
+          const orch = makeOrchestrator(env, {
+            ctor,
+            provenance,
+            transport: { script: () => "hang" },
+            onDiagnostic: (stage) => diagnostics.push(stage),
+          });
           track(orch);
+          // The halt lands while the worker awaits `provision`, which settles at once, so the
+          // worker reaches its halt check (and records itself) before the run ends.
           const record = await settle(
             orch.run(async (h) => {
-              setTimeout(() => writeFileSync(env.killFile, ""), 20);
-              await h.submit({ taskId: "df-s01" });
+              const pending = h.submit({ taskId: "df-s01" });
+              orch.kill("halt while provisioning");
+              await pending;
             }),
             RUN_DEADLINE_MS,
-            "run() after the kill file was written",
+            `${provenance}: run()`,
           );
-          expect(record.halt?.code).toBe("KILLED");
-          expect(record.nodes.find((n) => n.kind === "worker")).toMatchObject({
+          expect(record.provenance).toBe(provenance);
+          expect(record.halt?.code, provenance).toBe("KILLED");
+          const verdicts = ledgerRows(env).filter((r) => r.type === "verdict");
+          expect(verdicts, `${provenance}: the worker settled before run end`).toHaveLength(1);
+          expect(verdicts[0], provenance).toMatchObject({
+            nodeId: "w1",
             status: "killed",
             codes: ["KILLED"],
+            usage: null,
           });
+          expect(
+            record.nodes.find((n) => n.kind === "worker"),
+            provenance,
+          ).toMatchObject({
+            status: "killed",
+            gateCodes: [],
+            codes: ["KILLED"],
+          });
+          expect(record.totals, provenance).toMatchObject({
+            workers: 1,
+            inputTokens: 0,
+            outputTokens: 0,
+            unmetered: 1,
+            estimatedCostMicroUsd: null,
+          });
+          expect(diagnostics, provenance).not.toContain("isolation");
           expect(env.logs).toHaveLength(0);
-          expect(env.live).toBe(0);
-          // Provisioning (200 ms) finishes after run() returned: still nothing launches.
-          await sleep(600);
-          expect(counts).toEqual({ provisioned: 1, released: 1 });
-          expect(env.logs).toHaveLength(0);
-          expect(env.live).toBe(0);
-        },
-        slowIsolation(200, counts),
-      );
-    },
+        }),
+      ),
+  },
+  killFileNotLedger: {
+    name: "kill file is not the ledger: construction refuses a killSwitchFile that resolves to the ledger path (mock and live)",
+    run: (ctor) =>
+      forEachProvenance((provenance) =>
+        withEnv(async (env) => {
+          const dir = dirname(env.ledgerPath);
+          const name = basename(env.ledgerPath);
+          mkdirSync(join(dir, "x"));
+          const link = join(env.base, "ledger-dir-link");
+          symlinkSync(dir, link);
+          // The literal path, then spellings that resolve to it (`.`, `..`, a symlinked parent).
+          const same = [
+            env.ledgerPath,
+            `${dir}/./${name}`,
+            `${dir}/x/../${name}`,
+            `${link}/${name}`,
+          ];
+          for (const killSwitchFile of same)
+            expect(
+              () => new ctor(orchestratorConfig(env, { provenance, killSwitchFile })),
+              `${provenance}: killSwitchFile ${killSwitchFile}`,
+            ).toThrow(/ledger path/);
+          expect(existsSync(env.ledgerPath), provenance).toBe(false);
+          // A sibling of the ledger is a valid kill file.
+          expect(
+            () =>
+              new ctor(
+                orchestratorConfig(env, {
+                  provenance,
+                  killSwitchFile: join(dirname(env.ledgerPath), "STOP-NEXT-TO-LEDGER"),
+                }),
+              ),
+          ).not.toThrow();
+        }),
+      ),
   },
   nullCost: {
     name: "null-cost refusal: unmetered usage makes the cost null (never 0) and refuses every later spawn BUDGET_UNMETERED",
@@ -907,7 +1035,7 @@ export const MUTANTS: readonly MutantRow[] = [
     control: "kill file mandatory (validation bypassed)",
     mutation: {
       file: ORCH,
-      find: "this.#killFile = mandatoryKillFile(config.killSwitchFile, roots);",
+      find: "this.#killFile = mandatoryKillFile(config.killSwitchFile, roots, config.ledger.path);",
       replace: "this.#killFile = config.killSwitchFile;",
     },
     killedBy: "killFileMandatory",
@@ -1146,5 +1274,59 @@ export const MUTANTS: readonly MutantRow[] = [
       replace: "",
     },
     killedBy: "costExact",
+  },
+  {
+    id: "V-M49",
+    control: "kill file on a live run (polled)",
+    mutation: {
+      file: ORCH,
+      find: "if (!this.#halt && existsSync(killFile))",
+      replace: 'if (!this.#halt && this.#config.provenance !== "live" && existsSync(killFile))',
+    },
+    killedBy: "killFileEveryWorker",
+  },
+  {
+    id: "V-M50",
+    control: "kill file on a live run (checked at every spawn)",
+    mutation: {
+      file: ORCH,
+      find: "if (!this.#halt && existsSync(this.#killFile))",
+      replace:
+        'if (!this.#halt && this.#config.provenance !== "live" && existsSync(this.#killFile))',
+    },
+    killedBy: "killFileAtSpawn",
+  },
+  {
+    id: "V-M51",
+    control: "halt before launch (never metered, so never zero usage)",
+    mutation: {
+      file: ORCH,
+      find: `        result = { status: "killed", gateCodes: [], codes: ["KILLED"] };
+      } else {`,
+      replace: `        usage = { inputTokens: 0, outputTokens: 0 };
+        result = { status: "killed", gateCodes: [], codes: ["KILLED"] };
+      } else {`,
+    },
+    killedBy: "haltedBeforeLaunchSettled",
+  },
+  {
+    id: "V-M52",
+    control: "halt before launch (a halt, not an isolation failure)",
+    mutation: {
+      file: ORCH,
+      find: "if (tag?.haltedBeforeLaunch === true) {",
+      replace: "if (false) {",
+    },
+    killedBy: "haltedBeforeLaunchSettled",
+  },
+  {
+    id: "V-M53",
+    control: "kill file not the ledger",
+    mutation: {
+      file: ORCH,
+      find: "if (within(real, ledger) && within(ledger, real))",
+      replace: "if (false)",
+    },
+    killedBy: "killFileNotLedger",
   },
 ];
