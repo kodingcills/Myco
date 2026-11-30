@@ -48,6 +48,7 @@ import {
   plumbingLaunchRefusals,
   resolveTrialBase,
 } from "./plumbing.ts";
+import { publicTaskPlumbingRefusals } from "./public-task.ts";
 import { type PilotRunResult, runPilot, type StopCode } from "./runner.ts";
 import { liveVmDriver, type VmBackend } from "./vm-capture.ts";
 
@@ -297,19 +298,48 @@ export interface R1PlumbingLaunchOptions {
   readonly oracleSources: readonly string[];
   readonly launchRealTrials: boolean;
   readonly planSha256: string | undefined;
+  /**
+   * #945: the one pinned public task the plumbing check runs (`--public-task`,
+   * `src/pilot/public-task.ts`). Required: without it the launch refuses, because the R1 plan's
+   * trials are Myco-authored and never run live (#675).
+   */
+  readonly publicTask?: string | undefined;
 }
 
+type PlumbingLaunchResult = LiveLaunchResult & { readonly plumbing: PlumbingResult | null };
+
 /**
- * #756: the Windows VM path's plumbing check, live: exactly ONE trial (the plan's first), serial,
- * under every precondition of the measured launch except the plumbing one. It records the plan
- * hash and the trial base in the ledger header, labels its row `plumbing: true`, and returns
- * the check evaluated from the recorded files. The grade is added afterwards by the separate
- * grader (`grades.jsonl`), then `plumbing-check` gives the verdict the measured launch needs.
+ * #756 x #945: the Windows VM path's plumbing check, live. It runs on ONE pinned public task
+ * only (`publicTaskPlumbingRefusals`): with no pin, a pin that is not a Windows-path public
+ * task, a piece the Windows path still lacks for a public task (setup, gate, grader: #945
+ * pieces 2 to 4), or a plan whose trial is not the pinned task, it refuses (exit 3) before any
+ * VM, guest channel or `claude` process is touched. Only then does it run the trial
+ * (`runR1PlumbingTrial`).
  */
 export async function launchR1Plumbing(
   opts: R1PlumbingLaunchOptions,
   deps: LiveDeps,
-): Promise<LiveLaunchResult & { readonly plumbing: PlumbingResult | null }> {
+): Promise<PlumbingLaunchResult> {
+  const refusals = publicTaskPlumbingRefusals(opts.publicTask, opts.config.trials[0]);
+  if (refusals.length > 0)
+    return { exitCode: EXIT.refused, refusals, result: null, plumbing: null };
+  return runR1PlumbingTrial(opts, deps);
+}
+
+/**
+ * #756: the plumbing trial itself: exactly ONE trial (the plan's first), serial, under every
+ * precondition of the measured launch except the plumbing one. It records the plan hash and the
+ * trial base in the ledger header, labels its row `plumbing: true`, and returns the check
+ * evaluated from the recorded files. The grade is added afterwards by the separate grader
+ * (`grades.jsonl`), then `plumbing-check` gives the verdict the measured launch needs.
+ *
+ * It does not check the public-task rule (#945): product code reaches it only through
+ * `launchR1Plumbing` (a test pins that no other `src/` or `scripts/` file names it).
+ */
+export async function runR1PlumbingTrial(
+  opts: R1PlumbingLaunchOptions,
+  deps: LiveDeps,
+): Promise<PlumbingLaunchResult> {
   const refusals: string[] = [];
   if (!opts.launchRealTrials || opts.planSha256 !== configSha256(opts.config))
     refusals.push(

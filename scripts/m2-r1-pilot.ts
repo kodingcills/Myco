@@ -7,10 +7,16 @@
  *   npx tsx scripts/m2-r1-pilot.ts status  --out DIR       ledger summary and the cost ESTIMATE
  *   npx tsx scripts/m2-r1-pilot.ts export  --out DIR --to NEW_DIR
  *   scripts/vm-session.sh -- node --import tsx scripts/m2-r1-pilot.ts plumbing --out PDIR \
- *       --launch-real-trials --plan-sha256 SHA [--token-file PATH]
+ *       --launch-real-trials --plan-sha256 SHA --public-task PIN [--token-file PATH]
  *   npx tsx scripts/m2-r1-pilot.ts plumbing-check --out PDIR
  *   scripts/vm-session.sh -- node --import tsx scripts/m2-r1-pilot.ts launch --out DIR \
  *       --launch-real-trials --plan-sha256 SHA --plumbing-dir PDIR [--token-file PATH] [pacing]
+ *
+ * #945: `plumbing` runs on ONE pinned public task only, PIN =
+ * `microsoft/WindowsAgentArena@<40-hex commit>:<WAA task id>` (`src/pilot/public-task.ts`),
+ * never on the R1 plan's Myco-authored trials (#675). Until the Windows path can set up, gate
+ * and grade a public task (#945 pieces 2 to 4) it refuses with a code per missing piece, before
+ * anything starts.
  *
  * #756, the Windows VM path's plumbing check (`src/pilot/plumbing.ts`): `plumbing` runs exactly
  * ONE live trial (the plan's first), serial, into a fresh PDIR, labelled `plumbing: true` and
@@ -202,6 +208,7 @@ try {
           oracleSources: sources,
           launchRealTrials: rest.includes("--launch-real-trials"),
           planSha256: flag("--plan-sha256"),
+          publicTask: flag("--public-task"),
         },
         realLiveDeps(ROOT, flag("--token-file"), (l) => err(`${l}\n`)),
       );
