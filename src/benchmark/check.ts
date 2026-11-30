@@ -34,6 +34,7 @@ import { validateSchema } from "../../schemas/validate.ts";
 import { agentCheckRowsError } from "../agent-checks/label.ts";
 import { wilson } from "../foundry/stats.ts";
 import type { BenchmarkGradeRow } from "./grade/row.ts";
+import { LEDGER_ROW_CAP_CODE, snapshotRowContainer, snapshotRows } from "./plain-data.ts";
 import { bindToTaskSet } from "./taskset-binding.ts";
 
 /** The arms the R1 and A/B evidence paths read (`R1_PATH_ARMS`). */
@@ -309,11 +310,23 @@ export function experimentRowsError(rows: readonly LedgerArmRow[]): string | nul
  * number. `checkBenchmark` refuses them in EVERY mode (not only under `evidence: true`), and
  * `checkPack` refuses them in every pack. The input is read raw, so a row that fails the schema
  * (`plumbing: false`, a string, ...) still counts as marked: any `plumbing` key refuses the row.
+ *
+ * Read once (#832 item 5), whoever calls it: the rows are snapshotted first
+ * (`src/benchmark/plain-data.ts`) and the marker and `trialKey` are read from the same copy. A
+ * row that is not plain data counts as marked (fail closed; `trialKey` shown as `?`), and so does
+ * a container that is not a plain array or is over `LEDGER_ROW_CAP`. `checkBenchmark` passes its
+ * own snapshot, which copies again unchanged.
  */
 export function plumbingRowsError(rows: readonly unknown[]): string | null {
-  const marked = rows.filter(
-    (r) => r !== null && typeof r === "object" && Object.hasOwn(r as object, "plumbing"),
-  ) as { trialKey?: unknown }[];
+  const snap = snapshotRowContainer(rows);
+  if (snap.kind !== "rows")
+    return `plumbing check: row container not plain data (${snap.kind === "cap" ? LEDGER_ROW_CAP_CODE : "snapshot refused"}): never evidence`;
+  const marked = snap.copies.flatMap((r, i): { trialKey?: unknown }[] => {
+    if (snap.refused.has(i)) return [{ trialKey: "?" }];
+    return r !== null && typeof r === "object" && Object.hasOwn(r, "plumbing")
+      ? [r as { trialKey?: unknown }]
+      : [];
+  });
   if (marked.length === 0) return null;
   const keys = marked.slice(0, 5).map((r) => String(r.trialKey));
   return `${marked.length} plumbing-check row(s) (${keys.join(", ")}${marked.length > 5 ? ", ..." : ""}): a plumbing check is never evidence and never cited as a number`;
@@ -389,100 +402,30 @@ export function expectedAccepted(row: LedgerArmRow): boolean {
 export const UNBOUND_R1 =
   "not R1 evidence: the task-set binding was not applied (the CLI applies it with --require-r1 or --evidence)";
 
-/** A row that is not plain JSON-shaped data: the snapshot refuses it (fail closed). */
-class NotPlainData extends Error {}
-
-/** True for an array's own index key below `length` ("0", "1", ...; not "01", "-1", "1.5"). */
-function isIndexKey(key: string, length: number): boolean {
-  const n = Number(key);
-  return Number.isInteger(n) && n >= 0 && n < length && String(n) === key;
-}
-
-function plainCopy(value: unknown, ancestors: Set<object>): unknown {
-  if (value === null || value === undefined) return value;
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean")
-    return value;
-  if (typeof value !== "object") throw new NotPlainData(typeof value);
-  if (ancestors.has(value)) throw new NotPlainData("cycle");
-  ancestors.add(value);
-  try {
-    if (Array.isArray(value)) {
-      const length: number = value.length;
-      // #812 round 1, N5: an array is plain only with Array.prototype and no own keys besides
-      // its indices and `length` (JSON.parse never makes anything else). The copy keeps only the
-      // index elements, so an extra named property would otherwise vanish silently.
-      if (Object.getPrototypeOf(value) !== Array.prototype)
-        throw new NotPlainData("array prototype");
-      for (const key of Reflect.ownKeys(value)) {
-        if (typeof key !== "string") throw new NotPlainData("symbol key");
-        if (key !== "length" && !isIndexKey(key, length)) throw new NotPlainData("array named key");
-      }
-      const out: unknown[] = [];
-      for (let i = 0; i < length; i++) out.push(plainCopy(value[i], ancestors));
-      return out;
-    }
-    const proto: unknown = Object.getPrototypeOf(value);
-    if (proto !== Object.prototype && proto !== null) throw new NotPlainData("prototype");
-    const out: Record<string, unknown> = {};
-    for (const key of Reflect.ownKeys(value)) {
-      if (typeof key !== "string") throw new NotPlainData("symbol key");
-      if (!Object.prototype.propertyIsEnumerable.call(value, key))
-        throw new NotPlainData("non-enumerable key");
-      // The one read of this field: everything after reads `out`, never `value`.
-      const field = plainCopy((value as Record<string, unknown>)[key], ancestors);
-      // #812 round 1, B1: DEFINE the key, never assign it. `out[key] = ...` with key
-      // "__proto__" would call the Object.prototype.__proto__ setter: the copy would lose the
-      // own key (which JSON.parse creates) and inherit the nested object's fields, hiding them
-      // from the schema's unexpected-property check and from `plumbingRowsError` (own keys).
-      // Defining it gives the copy the same own data property the input has, as on main.
-      Object.defineProperty(out, key, {
-        value: field,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    }
-    return out;
-  } finally {
-    ancestors.delete(value);
-  }
+/**
+ * A ledger read once (`snapshotLedgers`): the arm and grade snapshots and the errors taking them
+ * produced. `checkBenchmarkSnapshots` reads only this; so does `checkPack`, which takes the
+ * snapshots itself so its own checks read the same copies (#832 item 5).
+ */
+export interface LedgerSnapshots {
+  readonly arm: { readonly copies: readonly unknown[]; readonly refused: ReadonlySet<number> };
+  readonly grade: { readonly copies: readonly unknown[]; readonly refused: ReadonlySet<number> };
+  readonly errors: readonly string[];
 }
 
 /**
  * TIF-140 / #802: take ONE plain-data snapshot of every caller row, reading each field exactly
- * once, so a field cannot differ between check and use (a getter, a Proxy). `checkBenchmark`
- * validates and reads only the snapshot. A row that cannot be copied as plain data (a cycle, a
- * function, a symbol key, a non-plain prototype, a throwing getter, ...) is `null` in the result
- * and reported as a schema error: fail closed.
+ * once, so a field cannot differ between check and use (a getter, a Proxy). A row that cannot be
+ * copied as plain data (a cycle, a function, a symbol key, a non-plain prototype, a throwing
+ * getter, ...) is `null` in the snapshot and reported with a code: fail closed. The container is
+ * held to the same rules as a nested array, and capped at `LEDGER_ROW_CAP` rows
+ * (`src/benchmark/plain-data.ts`, #832).
  */
-function snapshotRows(
-  input: readonly unknown[],
-  what: "arm" | "grade",
-  errors: string[],
-): { readonly copies: readonly unknown[]; readonly refused: ReadonlySet<number> } {
-  const copies: unknown[] = [];
-  const refused = new Set<number>();
-  let length: number;
-  try {
-    // #812 round 1, N4: the container itself is read inside the guard too, so an input whose
-    // `length` (or `Array.isArray`, on a revoked Proxy) throws is refused, never thrown.
-    if (!Array.isArray(input)) throw new NotPlainData("not an array");
-    length = input.length;
-    if (!Number.isSafeInteger(length) || length < 0) throw new NotPlainData("length");
-  } catch {
-    errors.push(`${what} rows: not plain data (snapshot refused)`);
-    return { copies, refused };
-  }
-  for (let i = 0; i < length; i++) {
-    try {
-      copies.push(plainCopy(input[i], new Set()));
-    } catch {
-      copies.push(null);
-      refused.add(i);
-      errors.push(`${what} row ${i}: not plain data (snapshot refused)`);
-    }
-  }
-  return { copies, refused };
+export function snapshotLedgers(armCaller: unknown, gradeCaller: unknown): LedgerSnapshots {
+  const errors: string[] = [];
+  const arm = snapshotRows(armCaller, "arm", errors);
+  const grade = snapshotRows(gradeCaller, "grade", errors);
+  return { arm, grade, errors };
 }
 
 export function checkBenchmark(
@@ -490,13 +433,20 @@ export function checkBenchmark(
   gradeCaller: readonly unknown[],
   options: CheckOptions,
 ): CheckResult {
-  const errors: string[] = [];
+  // #802: from here on, only the snapshots are read; the caller's rows are never touched again.
+  return checkBenchmarkSnapshots(snapshotLedgers(armCaller, gradeCaller), options);
+}
+
+/** `checkBenchmark` over ledgers already read once (`snapshotLedgers`). */
+export function checkBenchmarkSnapshots(
+  snapshots: LedgerSnapshots,
+  options: CheckOptions,
+): CheckResult {
+  const errors: string[] = [...snapshots.errors];
   const armRows: LedgerArmRow[] = [];
   const gradeRows: BenchmarkGradeRow[] = [];
-
-  // #802: from here on, only the snapshots are read; the caller's rows are never touched again.
-  const armSnap = snapshotRows(armCaller, "arm", errors);
-  const gradeSnap = snapshotRows(gradeCaller, "grade", errors);
+  const armSnap = snapshots.arm;
+  const gradeSnap = snapshots.grade;
   const armInput = armSnap.copies;
   const gradeInput = gradeSnap.copies;
 

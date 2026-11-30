@@ -69,13 +69,16 @@ import {
   type Arm,
   type BenchmarkArmRow,
   type CheckResult,
-  checkBenchmark,
+  checkBenchmarkSnapshots,
   correctionsOnError,
   experimentRowsError,
+  type LedgerSnapshots,
   plumbingRowsError,
+  snapshotLedgers,
   UNBOUND_R1,
 } from "../benchmark/check.ts";
 import type { BenchmarkGradeRow } from "../benchmark/grade/row.ts";
+import { plainSnapshot, snapshotRows } from "../benchmark/plain-data.ts";
 import { bindToTaskSet, knownTaskSet } from "../benchmark/taskset-binding.ts";
 import { M2_FAULT_CLASSES } from "../faults/security/classes.ts";
 import { clopperPearson, wilson } from "../foundry/stats.ts";
@@ -394,10 +397,13 @@ function checkSuperseded(
   input: readonly unknown[],
   armRows: readonly BenchmarkArmRow[],
   errors: string[],
+  /** Rows the read-once snapshot refused: already reported, never checked further. */
+  refused: ReadonlySet<number> = new Set(),
 ): { summary: PackResult["superseded"]; attempts: readonly SupersededAttempt[] } {
   const live = new Map(armRows.map((r) => [r.trialKey, r]));
   const attempts = new Map<string, SupersededAttempt>();
   input.forEach((e, i) => {
+    if (refused.has(i)) return;
     const issues = validateSchema(e, m2SupersededSchema);
     if (issues.length > 0) {
       errors.push(...issues.map((s) => `superseded row ${i}: ${s.path} ${s.message}`));
@@ -579,13 +585,88 @@ export function trialProcessErrors(row: BenchmarkArmRow, o: TrialOps, verified: 
   return errors;
 }
 
-export function checkPack(input: PackInput, options: PackCheckOptions = {}): PackResult {
-  const errors: string[] = [...input.readErrors];
-  const manifestIssues = validateSchema(input.manifest, m2PackManifestSchema);
-  for (const s of manifestIssues) errors.push(`pack.json: ${s.path} ${s.message}`);
-  const manifest = manifestIssues.length === 0 ? (input.manifest as PackManifest) : null;
+/** A pack input read once (`readPackOnce`): plain copies only, never the caller's values. */
+interface PackSnapshot {
+  readonly manifest: unknown;
+  readonly manifestRefused: boolean;
+  readonly ledgers: LedgerSnapshots;
+  readonly ops: { readonly copies: readonly unknown[]; readonly refused: ReadonlySet<number> };
+  readonly attempts?: readonly unknown[];
+  readonly anchor?: readonly unknown[];
+  readonly superseded?: {
+    readonly copies: readonly unknown[];
+    readonly refused: ReadonlySet<number>;
+  };
+  readonly runs: { readonly ok: boolean; readonly detail: string } | null;
+}
 
-  const benchmark = checkBenchmark(input.arm, input.grades, {
+/**
+ * #832 item 5: `checkPack` reads its caller's input once, the same contract as
+ * `checkBenchmark` (#802): each field of `input` is read once, every record is copied as plain
+ * data (`src/benchmark/plain-data.ts`), and every check after reads only the copies, so a
+ * record cannot pass one check with one value and reach another with a different one. A
+ * record that is not plain data is refused with a code and never checked further (fail
+ * closed); each row container is held to the array rules and the `LEDGER_ROW_CAP`.
+ */
+function readPackOnce(caller: PackInput, errors: string[]): PackSnapshot {
+  let fields: Partial<Record<keyof PackInput, unknown>>;
+  try {
+    const { manifest, arm, grades, ops, attempts, anchor, superseded, readErrors, runs } = caller;
+    fields = { manifest, arm, grades, ops, attempts, anchor, superseded, readErrors, runs };
+  } catch {
+    errors.push("pack input: not plain data (snapshot refused)");
+    fields = { manifest: null, arm: [], grades: [], ops: [], readErrors: [], runs: null };
+  }
+  const readErrors = plainSnapshot(fields.readErrors);
+  if (
+    readErrors.ok &&
+    Array.isArray(readErrors.value) &&
+    readErrors.value.every((e) => typeof e === "string")
+  )
+    errors.push(...(readErrors.value as string[]));
+  else errors.push("pack read errors: not plain data (snapshot refused)");
+
+  const manifest = plainSnapshot(fields.manifest);
+  if (!manifest.ok) errors.push("pack.json: not plain data (snapshot refused)");
+  const ledgers = snapshotLedgers(fields.arm, fields.grades);
+  const ops = snapshotRows(fields.ops, "ops", errors);
+  const optional = (value: unknown, what: string) =>
+    value === undefined ? undefined : snapshotRows(value, what, errors);
+  const attempts = optional(fields.attempts, "attempts");
+  const anchor = optional(fields.anchor, "anchor");
+  const superseded = optional(fields.superseded, "superseded");
+  let runs: PackSnapshot["runs"] = null;
+  const runsSnap = plainSnapshot(fields.runs);
+  if (!runsSnap.ok || (runsSnap.value !== null && typeof runsSnap.value !== "object"))
+    errors.push("runs: not plain data (snapshot refused)");
+  else runs = runsSnap.value as PackSnapshot["runs"];
+  return {
+    manifest: manifest.ok ? manifest.value : null,
+    manifestRefused: !manifest.ok,
+    ledgers,
+    ops,
+    ...(attempts === undefined ? {} : { attempts: attempts.copies }),
+    ...(anchor === undefined ? {} : { anchor: anchor.copies }),
+    ...(superseded === undefined ? {} : { superseded }),
+    runs,
+  };
+}
+
+export function checkPack(caller: PackInput, options: PackCheckOptions = {}): PackResult {
+  const errors: string[] = [];
+  // #832 item 5: from here on, only `input` (the copies) is read; `caller` never again.
+  const input = readPackOnce(caller, errors);
+  const manifestIssues = input.manifestRefused
+    ? []
+    : validateSchema(input.manifest, m2PackManifestSchema);
+  for (const s of manifestIssues) errors.push(`pack.json: ${s.path} ${s.message}`);
+  const manifest =
+    !input.manifestRefused && manifestIssues.length === 0 ? (input.manifest as PackManifest) : null;
+  const armCopies = input.ledgers.arm.copies;
+  const gradeCopies = input.ledgers.grade.copies;
+  const supersededCopies = input.superseded?.copies ?? [];
+
+  const benchmark = checkBenchmarkSnapshots(input.ledgers, {
     expectTrials: manifest?.expectTrials ?? {},
     // The asserted split, so the shared ledger check counts it too (TIF-274). The task-set
     // binding runs below (`bindToTaskSet`), with the multiset only for R1 packs.
@@ -598,10 +679,10 @@ export function checkPack(input: PackInput, options: PackCheckOptions = {}): Pac
   // committed record of the pack is refused here. An agent-written check is never evidence.
   for (const [rows, what] of [
     [[input.manifest], "pack.json"],
-    [input.ops, "trial-ops"],
+    [input.ops.copies, "trial-ops"],
     [input.attempts ?? [], "attempts"],
     [input.anchor ?? [], "anchor"],
-    [input.superseded ?? [], "superseded"],
+    [supersededCopies, "superseded"],
   ] as const) {
     const signalled = agentCheckRowsError(rows, what);
     if (signalled !== null) errors.push(signalled);
@@ -609,18 +690,18 @@ export function checkPack(input: PackInput, options: PackCheckOptions = {}): Pac
   // #756: the arm ledger's plumbing rows are refused by checkBenchmark above; a superseded
   // (faulted) attempt's arm row from a plumbing check is refused here. Never evidence.
   const plumbingSuperseded = plumbingRowsError(
-    (input.superseded ?? []).map((s) =>
+    supersededCopies.map((s) =>
       s !== null && typeof s === "object" ? (s as { arm?: unknown }).arm : undefined,
     ),
   );
   if (plumbingSuperseded !== null) errors.push(`superseded: ${plumbingSuperseded}`);
 
-  // Valid rows only, as check.ts counts them.
-  const armRows = input.arm.filter(
+  // Valid rows only, as check.ts counts them; read from the same snapshot check.ts read.
+  const armRows = armCopies.filter(
     (r): r is BenchmarkArmRow => validateSchema(r, benchmarkArmRowSchema).length === 0,
   );
   const grades = new Map<string, BenchmarkGradeRow>();
-  for (const g of input.grades)
+  for (const g of gradeCopies)
     if (validateSchema(g, benchmarkGradeRowSchema).length === 0) {
       const row = g as BenchmarkGradeRow;
       grades.set(row.trialKey, row);
@@ -719,7 +800,8 @@ export function checkPack(input: PackInput, options: PackCheckOptions = {}): Pac
 
   // Process checks: one trial-ops row per arm row, the load gate, and causes.
   const ops = new Map<string, TrialOps>();
-  input.ops.forEach((o, i) => {
+  input.ops.copies.forEach((o, i) => {
+    if (input.ops.refused.has(i)) return; // reported once, by the snapshot
     const issues = validateSchema(o, m2TrialOpsSchema);
     if (issues.length > 0) {
       errors.push(...issues.map((s) => `ops row ${i}: ${s.path} ${s.message}`));
@@ -729,13 +811,14 @@ export function checkPack(input: PackInput, options: PackCheckOptions = {}): Pac
     if (ops.has(row.trialKey)) errors.push(`ops: duplicate row for trialKey ${row.trialKey}`);
     ops.set(row.trialKey, row);
   });
-  if (input.ops.length === 0) errors.push("ops ledger is empty");
+  if (input.ops.copies.length === 0) errors.push("ops ledger is empty");
   const armKeys = new Set(armRows.map((r) => r.trialKey));
   for (const key of ops.keys()) if (!armKeys.has(key)) errors.push(`ops row ${key} has no arm row`);
   const { summary: superseded, attempts: supersededAttempts } = checkSuperseded(
-    input.superseded ?? [],
+    supersededCopies,
     armRows,
     errors,
+    input.superseded?.refused,
   );
 
   const accounting = { nonVerified: 0, agent: 0, oracle: 0, harness: 0 };
