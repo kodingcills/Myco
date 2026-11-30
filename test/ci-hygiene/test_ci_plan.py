@@ -793,7 +793,7 @@ class RelatedTests(unittest.TestCase):
 
     def test_real_repo_draft_examples_stay_narrow(self):
         srcs = cp.read_sources(REPO_ROOT)
-        # runner.ts: 44 before #830, 26 after (#823's raise to 50 was a stopgap).
+        # runner.ts: 47 before #830, 27 after (#823's raise to 50 was a stopgap).
         caps = {"src/watch/server.ts": 40, "src/pilot/runner.ts": 40, "src/recording/compile.ts": 40}
         for f, cap in caps.items():
             # A renamed or misspelled key must fail, not switch the cap off (#830 F3).
