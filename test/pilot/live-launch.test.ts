@@ -487,6 +487,16 @@ describe("R1 launch with every precondition and fakes reaches the live driver", 
       expect(e.armRow?.plannerModelId).toBe(cfg.model);
       expect(e.armRow?.gate?.verdict).toBe("verified");
     }
+    // #737 round-2 N6: a live run's header binds the gate too (marker and per-task bindings),
+    // and every row's registry digest is the header's.
+    const header = loadLedger(join(out, PROGRESS_FILE)).header;
+    expect(header).toMatchObject({ simulated: false, gateBinding: "myco.pilot.gate-binding/1" });
+    expect(Object.keys(header?.gateTasks ?? {}).sort()).toEqual([...cfg.trials].sort());
+    for (const e of ends)
+      expect(header?.gateTasks?.[e.armRow?.taskId as string]).toEqual({
+        sha256: e.armRow?.gateTasksSha256,
+        registrable: true,
+      });
     // The heartbeat: finished, the exit code, cost labelled a token-derived estimate.
     const status = JSON.parse(readFileSync(join(out, LIVE_STATUS_FILE), "utf8"));
     expect(status).toMatchObject({ state: "finished", exitCode: 0, costBasis: COST_BASIS });
