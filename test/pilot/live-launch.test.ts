@@ -3947,6 +3947,37 @@ describe("#604 F1: a failed `claude auth status` refuses every R1 and A/B live l
     });
   }
 
+  it("#890 round 2: a hung check is cut at the configured timeout, not the 30 s default", async () => {
+    // Real time: with the configured 20 ms the refusal comes at once; a launch that used the
+    // default instead loses the race and fails here, in 2 s, not at a test timeout.
+    const cfg = config();
+    const f = failingAuth("timeout");
+    const launch = launchR1Live(
+      {
+        config: cfg,
+        published: PUBLISHED,
+        outDir: join(tmp(), "run"),
+        repoRoot: ROOT,
+        oracleSources: SOURCES,
+        launchRealTrials: true,
+        planSha256: configSha256(cfg),
+        plumbingDir: plumbingDir(configSha256(cfg), { trialBase: cfg.trialSnapshot }),
+      },
+      authDeps(f.spawn),
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const hung = new Promise<"hung">((resolve) => {
+      timer = setTimeout(() => resolve("hung"), 2_000);
+    });
+    const r = await Promise.race([launch, hung]);
+    clearTimeout(timer);
+    expect(r).toEqual({
+      exitCode: EXIT.refused,
+      refusals: ["AUTH_PREFLIGHT_TIMEOUT"],
+      result: null,
+    });
+  });
+
   it("a local refusal still comes first and spawns no `claude` at all (R1, plumbing, A/B)", async () => {
     const cfg = config();
     const f = failingAuth("not-logged-in");

@@ -304,6 +304,30 @@ describe("#604 F1: a failed `claude auth status` refuses m2-hcu-shell-run.ts lau
       expect(started).toBe(false);
     }, 60_000);
 
+  it("#890 round 2: a hung check is cut at the configured timeout, not the 30 s default", async () => {
+    const f = failingAuth("timeout");
+    const gate = gatedHcuLaunch(
+      {
+        repoRoot: hcuRepo(),
+        planSha256: SHA,
+        launchRealTrials: true,
+        pinnedPlanSha256: SHA,
+        envNames: ["PATH", "HOME"],
+        vmLockHeld: true,
+      },
+      { spawn: f.spawn, command: "claude", env: { PATH: "/usr/bin" }, timeoutMs: 20 },
+      async () => "ran",
+    );
+    // Real time: the refusal must come well before a 2 s race timer (the default is 30 s).
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const hung = new Promise<"hung">((resolve) => {
+      timer = setTimeout(() => resolve("hung"), 2_000);
+    });
+    const r = await Promise.race([gate, hung]);
+    clearTimeout(timer);
+    expect(r).toEqual({ refusals: ["AUTH_PREFLIGHT_TIMEOUT"], result: null });
+  }, 60_000);
+
   it("a local refusal still comes first and spawns no `claude` at all", async () => {
     const f = failingAuth("not-logged-in");
     const r = await gatedHcuLaunch(
