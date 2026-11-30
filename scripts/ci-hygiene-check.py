@@ -60,10 +60,14 @@ Rules:
                         alike, on a scalar, mapping or sequence) marked unsure, and
                         a mapping with a duplicate key gets an unsure key; an unsure
                         name, job id or key under `jobs:` matches any text and an
-                        unsure matrix is unresolvable. Matrix values are compared
-                        at every depth (`{a: 1}` against `{a: true}`), and a
+                        unsure matrix is unresolvable. A matrix with a key that is
+                        not text or a value that is a mapping or a list is
+                        unresolvable, scalar values that a comparison could
+                        confuse (`1` and `true`) make it unresolvable, and a
                         values suffix holding an empty or null value matches any
-                        text after the name.
+                        text after the name. A workflow holding a character only
+                        YAML 1.1 reads as a line break (U+0085, U+2028, U+2029)
+                        could report any name.
 
 Exit 0 with `CI HYGIENE OK: ...` when there is no violation, 1 with
 `CI HYGIENE FAILED: <n> violations` otherwise, and 2 when there is nothing to check
@@ -101,6 +105,8 @@ EXTRA_REQUIRED = ("attribution guard",)
 MATRIX_REF = re.compile(r"^\s*matrix\.([A-Za-z0-9_-]+)\s*$", re.IGNORECASE)
 # One unresolved part of a job name: it could render to any text.
 ANY = object()
+# Characters YAML 1.1 (PyYAML) reads as line breaks and YAML 1.2 does not.
+YAML11_ONLY_BREAKS = (chr(0x85), chr(0x2028), chr(0x2029))
 
 
 @dataclass(frozen=True)
@@ -358,34 +364,25 @@ def keys_are_ambiguous(matrix: dict, entries: list[dict]) -> bool:
     return any(str(k).casefold() in ("include", "exclude") and k not in ("include", "exclude") for k in matrix)
 
 
+def nested_or_non_text_key(matrix: dict, axes: dict, entries: list[dict]) -> bool:
+    """(Round-3 E1, E2) True when a matrix key (an axis, or a key of an include or exclude
+    entry) is not text, or a matrix value is a mapping or a list. How GitHub compares a
+    nested mapping key (`{1: x}` against `{true: x}`) or renders a container in the
+    ` (values)` suffix is not certain, so such a matrix is refused, never modelled."""
+    keys = list(matrix) + [k for e in entries for k in e]
+    values = [v for vs in axes.values() for v in vs] + [v for e in entries for v in e.values()]
+    return not all(isinstance(k, str) for k in keys) or any(isinstance(v, (dict, list)) for v in values)
+
+
 def identical(a: object, b: object) -> bool:
-    """Same type and value at every depth, mapping keys in the same order: equal under any
-    comparison GitHub could make."""
-    if type(a) is not type(b):
-        return False
-    if isinstance(a, dict):
-        return len(a) == len(b) and all(
-            identical(ka, kb) and identical(va, vb) for (ka, va), (kb, vb) in zip(a.items(), b.items()))
-    if isinstance(a, list):
-        return len(a) == len(b) and all(identical(x, y) for x, y in zip(a, b))
-    return a == b
+    """Same type and same value: equal under any comparison GitHub could make. Matrix values
+    are scalars here (`nested_or_non_text_key` refuses containers)."""
+    return type(a) is type(b) and a == b
 
 
 def loosely_equal(a: object, b: object) -> bool:
-    """True when some comparison could call the values equal: Python `==` (`1 == true`,
-    `1 == 1.0`), the rendered text in any letter case (`1` and `'1'`, `x` and `X`), and, at
-    any depth, mappings whose keys match in any order and letter case (round-2 D2)."""
-    if isinstance(a, dict) or isinstance(b, dict):
-        if not (isinstance(a, dict) and isinstance(b, dict)):
-            return False
-        ak = {str(k).casefold(): v for k, v in a.items()}
-        bk = {str(k).casefold(): v for k, v in b.items()}
-        if len(ak) < len(a) or len(bk) < len(b):  # keys that differ only in letter case
-            return True
-        return ak.keys() == bk.keys() and all(loosely_equal(v, bk[k]) for k, v in ak.items())
-    if isinstance(a, list) or isinstance(b, list):
-        return (isinstance(a, list) and isinstance(b, list) and len(a) == len(b)
-                and all(loosely_equal(x, y) for x, y in zip(a, b)))
+    """True when some comparison could call the two scalars equal: Python `==` (`1 == true`)
+    or the rendered text in any letter case (`1` and `'1'`, `x` and `X`)."""
     if a == b:
         return True
     ta, tb = scalar_text(a), scalar_text(b)
@@ -394,9 +391,8 @@ def loosely_equal(a: object, b: object) -> bool:
 
 def values_are_ambiguous(axes: dict, entries: list[dict]) -> bool:
     """True when one key holds two values that are not identical but that some comparison
-    could still call equal (`loosely_equal`): `1` and `true`, `1` and `1.0`, `1` and `'1'`,
-    two strings that differ only in letter case, and the same inside a mapping or a list
-    (`{a: 1}` and `{a: true}`). Include and exclude match values, and how GitHub compares
+    could still call equal (`loosely_equal`): `1` and `true`, `1` and `'1'`, two strings that
+    differ only in letter case. Include and exclude match values, and how GitHub compares
     these is not certain, so the matrix fails closed."""
     by_key: dict[str, list] = {}
     for key, values in axes.items():
@@ -415,7 +411,8 @@ def matrix_combos(job: dict) -> list[dict] | None:
     """The job's matrix combinations as GitHub expands them, [{}] for no matrix, or None
     when the matrix is not literal (an expression, or an expression among its values, its
     `include` or its `exclude`), has an `exclude` entry that names no axis, has two keys that
-    differ only in letter case, has values whose comparison is not certain (see
+    differ only in letter case, has a key that is not text or a value that is a mapping or a
+    list (see `nested_or_non_text_key`), has values whose comparison is not certain (see
     `values_are_ambiguous`), or holds an `Unsure` scalar (#1008). None fails closed: every
     value is then read as able to render any text."""
     if "strategy" not in job:
@@ -437,6 +434,8 @@ def matrix_combos(job: dict) -> list[dict] | None:
     axes = {k: v for k, v in matrix.items() if k not in ("include", "exclude")}
     if not all(isinstance(v, list) for v in axes.values()):
         return None
+    if nested_or_non_text_key(matrix, axes, include + exclude):
+        return None
     if keys_are_ambiguous(matrix, include + exclude) or values_are_ambiguous(axes, include + exclude):
         return None
     # An empty exclude entry, or one naming a key that is not an axis, has no reading this
@@ -444,7 +443,10 @@ def matrix_combos(job: dict) -> list[dict] | None:
     if any(not e or any(k not in axes for k in e) for e in exclude):
         return None
     originals = [dict(zip(axes, vals)) for vals in itertools.product(*axes.values())] if axes else []
-    originals = [c for c in originals if not any(all(c.get(k) == v for k, v in e.items()) for e in exclude)]
+    # Include and exclude match with `identical`, never Python `==` (`1 == True`): one
+    # comparison everywhere, so a match never rests on `values_are_ambiguous` alone.
+    originals = [c for c in originals
+                 if not any(all(k in c and identical(c[k], v) for k, v in e.items()) for e in exclude)]
     # `include`: an entry extends every ORIGINAL combination none of whose original values it
     # would overwrite (values an earlier entry added may be overwritten); an entry that
     # extends none is a new combination, which later entries never extend.
@@ -452,7 +454,7 @@ def matrix_combos(job: dict) -> list[dict] | None:
     for entry in include:
         hit = False
         for c in originals:
-            if all(c[k] == v for k, v in entry.items() if k in axes):
+            if all(identical(c[k], v) for k, v in entry.items() if k in axes):
                 c.update({k: v for k, v in entry.items() if k not in axes})
                 hit = True
         if not hit:
@@ -599,10 +601,11 @@ def job_check_runs(jid: object, job: dict, where: str) -> list[CheckRun]:
             parts = name_parts(template, combo)
             if combo and not templated:
                 values = [scalar_text(v) for v in combo.values()]
-                if any(v is not ANY and not v.strip() for v in values):
-                    # Round-2 D3: how GitHub renders an empty or null value in the suffix
-                    # (kept as an empty segment, dropped, or the whole suffix dropped) is
-                    # not certain, so the suffix could be any text.
+                if any(v is ANY or not v.strip() for v in values):
+                    # Round-2 D3, round-3 E2: how GitHub renders a value that is not a
+                    # non-empty scalar (an empty or null value, a mapping, a list) in the
+                    # suffix (kept as one segment, dropped, walked into, or the whole suffix
+                    # dropped) is not certain, so the suffix could be any text.
                     runs.append(CheckRun(where, parts + [ANY]))
                     continue
                 suffix: list = [" ("]
@@ -721,6 +724,10 @@ def check_workflow(path: str, rel: str, res: Result, runs: list[CheckRun]) -> No
 def workflow_check_runs(text: str, rel: str) -> list[CheckRun]:
     """(#1008) Every check run the workflow's jobs report, read from a YAML 1.2-sure parse
     (`Yaml12SureLoader`), so no YAML 1.1 reading of a job id, name or matrix is trusted."""
+    # Round-2 N2: PyYAML (YAML 1.1) ends a line at U+0085, U+2028 and U+2029; YAML 1.2 does
+    # not. Text holding one could hide a `name:` line from one reading only: any name.
+    if any(c in text for c in YAML11_ONLY_BREAKS):
+        return [CheckRun(f"{rel} (a YAML 1.1-only line break)", [ANY])]
     try:
         doc = yaml.load(text, Loader=Yaml12SureLoader)  # noqa: S506 (a SafeLoader subclass)
     except yaml.YAMLError as exc:

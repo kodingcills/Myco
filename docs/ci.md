@@ -361,9 +361,9 @@ a workflow change that breaks one fails CI. Rule list and rationale:
   combination does not hold, an expression whose end is not certain (one holding a quoted
   string runs to the last `}}` in the name), and a matrix that is not literal (an
   expression anywhere in its values, `include` or `exclude`, an `exclude` entry that names
-  no axis, keys that differ only in letter case, or values a comparison could confuse,
-  such as `1` and `true`, at any depth: `{a: 1}` and `{a: true}` too) count as matching
-  any text, so a job whose name could render to a required name fails too. A values
+  no axis, keys that differ only in letter case, a key that is not text, a value that is a
+  mapping or a list, or values a comparison could confuse, such as `1` and `true`) count
+  as matching any text, so a job whose name could render to a required name fails too. A values
   suffix holding an empty or null value matches any text after the name, since how
   GitHub renders it is not certain. A job GitHub skips reports one check run named before its
   matrix is applied (#1008), so a matrix job or a reusable-workflow call also counts for
@@ -374,7 +374,9 @@ a workflow change that breaks one fails CI. Rule list and rationale:
   number that may not render as written, or a node with any explicit tag (`!` and `!!`
   alike) is never trusted, and neither is a mapping with a duplicate key: such a name, job
   id or key under `jobs:` matches any text and such a matrix is not literal. Quote a value
-  to keep it text. Workflow files are found by extension in any letter case.
+  to keep it text. A workflow holding a character only YAML 1.1 reads as a line break
+  (U+0085, U+2028, U+2029) could report any name. Workflow files are found by extension
+  in any letter case.
   A job whose `name` is missing, null or blank is named by its job id. Names compare
   case-insensitively. Like the other rules here it runs in `ci hygiene (workflows)`,
   which is not a required check: a reviewer must not merge past it red.

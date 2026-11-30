@@ -18,6 +18,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -786,12 +787,12 @@ class RequiredCheckUnique(unittest.TestCase):
                 self.assertIn("could be by 1 more", v)
         self.assertIsNone(chk.matrix_combos({"strategy": {"matrix": {"cfg": [{"a": 1}],
                                                                      "exclude": [{"cfg": {"a": True}}]}}}))
-        # Identical nested values are read exactly: excluding every combination reports nothing.
+        # Round 3 (E1, E2): a nested value is refused, not modelled, so even an identical
+        # nested exclude, read exactly in round 2, is now unresolvable.
         wf = matrix_job("check (${{ matrix.os }})",
                         "        os: [ubuntu-latest]\n        cfg: [{a: 1}]\n        exclude:\n          - cfg: {a: 1}\n")
-        code, res, _ = check_tree({"ci.yml": CLEAN, "extra.yml": wf})
-        self.assertEqual(unique_violations(res), [])
-        self.assertTrue(chk.loosely_equal({"a": 1, "A": 1}, {"a": 1, "A": 1}))
+        v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+        self.assertIn("could be by 1 more", v)
 
     def test_an_empty_or_null_value_in_the_values_suffix_could_render_any_text(self):
         # D3: GitHub may keep an empty segment, drop it, or drop the suffix: not certain.
@@ -865,6 +866,88 @@ class RequiredCheckUnique(unittest.TestCase):
         for ext in ("YML", "Yaml"):
             with self.subTest(ext=ext):
                 self.assertDuplicate({"ci.yml": CLEAN, f"extra.{ext}": green("lint")}, "lint")
+
+    # #1012 round 3 (verdict E1, E2, N2, and the design note on one comparison everywhere).
+
+    def test_a_nested_mapping_key_python_could_confuse_is_unresolvable(self):
+        # E1: Python reads `{1: x} == {True: x}`; GitHub's mapping keys are text.
+        shapes = {
+            "1 vs true": "        cfg: [{1: x}]\n        exclude:\n          - cfg: {true: x}\n",
+            "0 vs false": "        cfg: [{0: x}]\n        exclude:\n          - cfg: {false: x}\n",
+            "swapped": "        cfg: [{true: x}]\n        exclude:\n          - cfg: {1: x}\n",
+            "deeper": "        cfg: [{a: [{1: x}]}]\n        exclude:\n          - cfg: {a: [{true: x}]}\n",
+            "block style": "        cfg:\n          - 1: x\n        exclude:\n          - cfg:\n              true: x\n",
+        }
+        for shape, rest in shapes.items():
+            with self.subTest(shape=shape):
+                wf = matrix_job("check (${{ matrix.os }})", "        os: [ubuntu-latest]\n" + rest)
+                v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+                self.assertIn("could be by 1 more", v)
+        self.assertIsNone(chk.matrix_combos({"strategy": {"matrix": {"cfg": [{1: "x"}],
+                                                                     "exclude": [{"cfg": {True: "x"}}]}}}))
+        # A matrix key that is not text (an axis, an include key) is refused too.
+        wf = matrix_job(None, "        os: [ubuntu-latest]\n        1: [x]\n", jid="check")
+        v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+        self.assertIn("could be by 1 more", v)
+        self.assertIsNone(chk.matrix_combos({"strategy": {"matrix": {"os": ["u"], "include": [{1: "x"}]}}}))
+        self.assertIsNone(chk.matrix_combos({"strategy": {"matrix": {"os": ["u"], "exclude": [{None: "u"}]}}}))
+
+    def test_a_mapping_or_list_matrix_value_beside_a_real_value_is_unresolvable(self):
+        # E2: how GitHub renders a container in the ` (values)` suffix is not certain.
+        shapes = {
+            "empty mapping": ("check", "        os: [ubuntu-latest]\n        e: [{}]\n"),
+            "empty list": ("check", "        os: [ubuntu-latest]\n        e: [[]]\n"),
+            "mapping of empty": ("check", "        os: [ubuntu-latest]\n        e: [{a: ''}]\n"),
+            "list of null": ("check", "        os: [ubuntu-latest]\n        e: [[null]]\n"),
+            "added by include": ("check", "        os: [ubuntu-latest]\n        include:\n          - e: {}\n"),
+            "first axis, unnamed": (None, "        e: [{}]\n        os: [ubuntu-latest]\n"),
+            "two containers first": ("check", "        a: [{}]\n        b: [[]]\n        os: [ubuntu-latest]\n"),
+        }
+        for shape, (name, matrix) in shapes.items():
+            with self.subTest(shape=shape):
+                v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": matrix_job(name, matrix, jid="check")},
+                                         "check (ubuntu-latest)")
+                self.assertIn("could be by 1 more", v)
+        for value in ({}, [], {"a": "b"}, ["x"]):
+            with self.subTest(value=value):
+                self.assertIsNone(chk.matrix_combos({"strategy": {"matrix": {"os": ["u"], "e": [value]}}}))
+                # Carried by an include or exclude entry alone, too.
+                self.assertIsNone(chk.matrix_combos({"strategy": {"matrix": {"os": ["u"],
+                                                                             "include": [{"e": value}]}}}))
+                self.assertIsNone(chk.matrix_combos({"strategy": {"matrix": {"os": ["u", "w"],
+                                                                             "exclude": [{"os": value}]}}}))
+        # Control: a non-empty scalar beside it keeps the exact suffix.
+        self.assertEqual(chk.matrix_combos({"strategy": {"matrix": {"os": ["u"], "e": ["x"]}}}),
+                         [{"os": "u", "e": "x"}])
+
+    def test_a_suffix_value_that_is_not_a_non_empty_scalar_could_render_any_text(self):
+        # E2, second layer: should a container ever reach the suffix, the suffix is ANY.
+        with mock.patch.object(chk, "matrix_combos", return_value=[{"os": "ubuntu-latest", "e": {}}]):
+            runs = chk.job_check_runs("j", {"name": "check"}, "w")
+        self.assertEqual([r.text() for r in runs], ["check<any>"])
+
+    def test_include_and_exclude_match_identical_values_only(self):
+        # Design note: one comparison everywhere. Even with `values_are_ambiguous` out of the
+        # way, `1` never matches `true` in an include or exclude entry.
+        with mock.patch.object(chk, "values_are_ambiguous", return_value=False):
+            self.assertEqual(chk.matrix_combos({"strategy": {"matrix": {"n": [1], "exclude": [{"n": True}]}}}),
+                             [{"n": 1}])
+            self.assertEqual(
+                chk.matrix_combos({"strategy": {"matrix": {"n": [1], "include": [{"n": True, "x": "y"}]}}}),
+                [{"n": 1}, {"n": True, "x": "y"}])
+        self.assertTrue(chk.identical(1, 1))
+        self.assertFalse(chk.identical(1, True))
+        self.assertFalse(chk.identical(1, "1"))
+
+    def test_a_yaml_1_1_only_line_break_could_hide_any_name(self):
+        # N2: PyYAML ends a line at U+0085, U+2028 and U+2029; YAML 1.2 does not.
+        for char in (chr(0x85), chr(0x2028), chr(0x2029)):
+            with self.subTest(char=f"U+{ord(char):04X}"):
+                # PyYAML reads a top-level key `more` here; YAML 1.2 reads one comment line.
+                wf = green("x").replace("jobs:\n", f"# note{char}more: x\njobs:\n")
+                v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "lint")
+                self.assertIn("YAML 1.1-only line break", v)
+        self.assertEqual([r.text() for r in chk.workflow_check_runs(f"a: b # {chr(0x2028)}\n", "w")], ["<any>"])
 
     def test_a_missing_or_malformed_required_list_is_an_error_not_a_pass(self):
         for required in (None, "{not json", "[]", '{"required": []}', '{"required": "lint"}',
