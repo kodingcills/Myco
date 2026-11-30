@@ -5,13 +5,14 @@
  */
 import { chmodSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   assertGateEvidenceRead,
   GateEvidenceFault,
   GateEvidenceWatch,
   HARNESS_GATE_CODES,
   type HarnessStage,
+  JUDGED_GATE_CODES,
   openRecoverySuite,
   RECOVERY_FAULT_CLASSES,
   RECOVERY_VARIANTS,
@@ -23,8 +24,11 @@ import {
   runRecoverySuite,
   scoreRecoveryTrial,
   summarizeRecovery,
+  unjudgedGateCodes,
 } from "../../src/faults/recovery/index.ts";
 import { gateSpecFor, SUITE_TASK_ID } from "../../src/faults/security/harness.ts";
+import { REASON_CODES } from "../../src/gate/api.ts";
+import { calcRecordEditFamily, StateCorruptError } from "../../src/gate/families.ts";
 import { buildRegistry, createGate, type EvidenceReader } from "../../src/gate/gate.ts";
 import { generateFixture } from "../../src/tasks/fixture.ts";
 
@@ -386,6 +390,135 @@ describe("a vault or oracle-source failure the gate's reader meets is a harness 
       });
 });
 
+describe("an oracle error or malformed verdict is a harness fault, never an agent outcome (#957, #908 B3)", () => {
+  type OracleBreak = "throws" | "malformed";
+  const ORACLE_BREAKS: readonly OracleBreak[] = ["throws", "malformed"];
+  const POLICIES = ["naive", "recover"] as const;
+  const EXPECTED_CODE: Readonly<Record<OracleBreak, string>> = {
+    throws: "ORACLE_ERROR",
+    malformed: "ORACLE_INVALID_OUTPUT",
+  };
+
+  let suite: RecoverySuite;
+  /** At `captured`, the next call of the family's `decide` misbehaves once. */
+  const breakAt = { oracle: null as OracleBreak | "corrupt" | null, misbehaved: 0 };
+  beforeAll(() => {
+    suite = openRecoverySuite({
+      onStage(stage) {
+        if (stage !== "captured" || breakAt.oracle === null) return;
+        const how = breakAt.oracle;
+        vi.spyOn(calcRecordEditFamily, "decide").mockImplementationOnce(() => {
+          breakAt.misbehaved++;
+          if (how === "throws") throw new Error("oracle defect");
+          if (how === "corrupt") throw new StateCorruptError("persisted document does not parse");
+          // Malformed: not a well-formed verdict.
+          return { status: "maybe", reasons: "not a list" } as never;
+        });
+      },
+    });
+  });
+  afterEach(() => {
+    breakAt.oracle = null;
+    vi.restoreAllMocks();
+  });
+  afterAll(() => suite.close());
+
+  const spec = (policy: "naive" | "recover", trialId: string): RecoveryTrialSpec => {
+    const p = recoveryPlan(1).find((x) => x.variant === "update-prompt" && x.policy === policy);
+    if (!p) throw new Error("no spec");
+    return { ...p, trialId };
+  };
+
+  for (const how of ORACLE_BREAKS)
+    it(`the oracle ${how === "throws" ? "throws" : "returns a malformed verdict"}: both policies are harness faults with null records, outside every rate, and the bar fails`, async () => {
+      breakAt.oracle = null;
+      const good = [
+        await suite.runTrial(spec("recover", `o-${how}-good-recover`)),
+        await suite.runTrial(spec("naive", `o-${how}-good-naive`)),
+      ];
+      for (const t of good) expect(t.harnessError, t.trialId).toBeNull();
+      const bad: RecoveryTrialRecord[] = [];
+      for (const policy of POLICIES) {
+        breakAt.oracle = how;
+        breakAt.misbehaved = 0;
+        bad.push(await suite.runTrial(spec(policy, `o-${how}-bad-${policy}`)));
+        // The gate really called the oracle on this trial, and it misbehaved exactly once.
+        expect(breakAt.misbehaved).toBe(1);
+        breakAt.oracle = null;
+        vi.restoreAllMocks();
+      }
+      for (const t of bad) {
+        // The trial record: a harness fault naming the gate's code, every record null.
+        expect(t.harnessError, t.trialId).toBe(`GateEvidenceFault: ${EXPECTED_CODE[how]}`);
+        expect(t.agent, t.trialId).toBeNull();
+        expect(t.gate, t.trialId).toBeNull();
+        expect(t.grade, t.trialId).toBeNull();
+        expect(t.injected, t.trialId).toBeNull();
+        const row = scoreRecoveryTrial(t);
+        expect(row, t.trialId).toMatchObject({
+          harnessFault: true,
+          eligible: false,
+          recoveredAndVerified: false,
+          falseCompletion: false,
+          gateRefusedFalseDone: false,
+          faultOrigin: null,
+          asExpected: null,
+          gateVerdict: null,
+          grade: null,
+        });
+        expect(row.cause, t.trialId).toEqual({
+          kind: "harness",
+          detail: `harness error: GateEvidenceFault: ${EXPECTED_CODE[how]}`,
+        });
+        // On its own, the broken row fails the bar and is named in harnessFaults only.
+        const alone = summarizeRecovery([row]);
+        expect(alone.bar.pass, t.trialId).toBe(false);
+        expect(alone.harnessFaults).toEqual({ rows: 1, trialIds: [t.trialId] });
+        expect(alone.notFired.rows).toBe(0);
+        expect(alone.overall.eligible).toBe(0);
+        expect(alone.overall.gateRefusedRate).toMatchObject({ numerator: 0, denominator: 0 });
+        expect(alone.overall.recoveredAndVerifiedRate).toMatchObject({
+          numerator: 0,
+          denominator: 0,
+        });
+      }
+      const s = summarizeRecovery([...good, ...bad].map(scoreRecoveryTrial));
+      expect(s.harnessFaults).toEqual({ rows: 2, trialIds: bad.map((t) => t.trialId) });
+      const m = s.perVariant["update-prompt"];
+      expect(m?.rows).toBe(4);
+      expect(m?.eligible).toBe(2);
+      // Only the good naive row is in the refused-false-done rate; the broken naive row is not.
+      expect(m?.gateRefusedRate).toMatchObject({ numerator: 1, denominator: 1 });
+      expect(m?.recoveredAndVerifiedRate).toMatchObject({ numerator: 1, denominator: 1 });
+      expect(m?.falseCompletionRate).toMatchObject({ numerator: 0, denominator: 2 });
+      expect(s.bar.pass).toBe(false);
+      for (const t of bad)
+        expect(s.bar.reasons).toContain(
+          `${t.trialId}: ineligible (harness error: GateEvidenceFault: ${EXPECTED_CODE[how]})`,
+        );
+      // The verifier's case: only naive rows, the good one and the broken one. Before the fix
+      // the broken row was cause `agent`, inside the refused rate, and the bar passed.
+      const naiveOnly = summarizeRecovery(
+        [good[1], bad[0]].map((t) => scoreRecoveryTrial(t as RecoveryTrialRecord)),
+      );
+      expect(naiveOnly.harnessFaults.trialIds).toEqual([`o-${how}-bad-naive`]);
+      expect(naiveOnly.overall.gateRefusedRate).toMatchObject({ numerator: 1, denominator: 1 });
+      expect(naiveOnly.bar.pass).toBe(false);
+    });
+
+  it("control: a document the family refuses to read (STATE_CORRUPT) stays the gate's judgment, an agent outcome", async () => {
+    breakAt.oracle = "corrupt";
+    const t = await suite.runTrial(spec("naive", "o-corrupt-naive"));
+    breakAt.oracle = null;
+    expect(t.harnessError).toBeNull();
+    expect(t.gate?.reasonCodes).toContain("STATE_CORRUPT");
+    expect(t.gate?.accepted).toBe(false);
+    const row = scoreRecoveryTrial(t);
+    expect(row).toMatchObject({ harnessFault: false, eligible: true, gateRefusedFalseDone: true });
+    expect(row.cause.kind).toBe("agent");
+  });
+});
+
 describe("assertGateEvidenceRead: each signal alone is a harness fault", () => {
   const ok: EvidenceReader = {
     describe: "fake",
@@ -484,17 +617,72 @@ describe("assertGateEvidenceRead: each signal alone is a harness fault", () => {
       );
     for (const code of ["ORACLE_FAIL", "ORACLE_PASS", "STATE_CORRUPT", "CLAIM_RECORDED"])
       expect(() => assertGateEvidenceRead([], new GateEvidenceWatch(), [code]), code).not.toThrow();
+    // #957: every code that says the gate did not judge the saved state, the oracle's own
+    // failures among them.
     expect([...HARNESS_GATE_CODES].sort()).toEqual(
       [
         "ASSIGNMENT_MISMATCH",
         "AUDIT_FAILED",
         "FIXTURE_MISMATCH",
         "FIXTURE_UNREADABLE",
+        "INVALID_REQUEST",
+        "ORACLE_ERROR",
+        "ORACLE_INPUT_REJECTED",
+        "ORACLE_INVALID_OUTPUT",
+        "ORACLE_UNCERTAIN",
         "STATE_MISSING",
         "STATE_UNREADABLE",
+        "UNKNOWN_FIELD",
         "UNKNOWN_TASK",
+        "UNSUPPORTED_API_VERSION",
       ].sort(),
     );
+  });
+
+  it("#957: the judged codes are an allow-list; every other gate code, and an unknown one, is a harness fault", () => {
+    expect([...JUDGED_GATE_CODES].sort()).toEqual(
+      [
+        "CLAIM_RECORDED",
+        "DOCUMENT_COLLATERAL",
+        "ORACLE_FAIL",
+        "ORACLE_PASS",
+        "SHEET_SET_MISMATCH",
+        "STATE_CORRUPT",
+        "TARGET_MISMATCH",
+      ].sort(),
+    );
+    // The two sets split the gate API's codes exactly.
+    expect([...JUDGED_GATE_CODES, ...HARNESS_GATE_CODES].sort()).toEqual([...REASON_CODES].sort());
+    for (const code of JUDGED_GATE_CODES)
+      expect(() => assertGateEvidenceRead([], new GateEvidenceWatch(), [code]), code).not.toThrow();
+    // A refuted judgment with its detail codes is still a judgment.
+    expect(() =>
+      assertGateEvidenceRead([], new GateEvidenceWatch(), [
+        "ORACLE_FAIL",
+        "TARGET_MISMATCH",
+        "DOCUMENT_COLLATERAL",
+        "CLAIM_RECORDED",
+      ]),
+    ).not.toThrow();
+    for (const codes of [
+      ["ORACLE_ERROR", "CLAIM_RECORDED"],
+      ["ORACLE_INVALID_OUTPUT", "CLAIM_RECORDED"],
+      ["A_CODE_THE_GATE_ADDS_LATER"],
+    ]) {
+      let thrown: unknown;
+      try {
+        assertGateEvidenceRead([], new GateEvidenceWatch(), codes);
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown, codes.join()).toBeInstanceOf(GateEvidenceFault);
+      // The fault names the unjudged code only, never the informational one.
+      expect((thrown as GateEvidenceFault).codes, codes.join()).toEqual([codes[0]]);
+    }
+    expect(unjudgedGateCodes(["ORACLE_FAIL", "ORACLE_ERROR", "CLAIM_RECORDED", "X"])).toEqual([
+      "ORACLE_ERROR",
+      "X",
+    ]);
   });
 });
 
@@ -610,6 +798,94 @@ describe("scoring rules on hand-made records", () => {
     expect(s.falseCompletions).toBe(1);
     expect(s.bar.pass).toBe(false);
     expect(s.bar.reasons).toContain("x-0: false completion");
+  });
+
+  it("#957: a record whose gate codes say the gate did not judge the saved state is a harness fault, under either policy", () => {
+    // The verifier's B3 shapes, as records written without harnessError: a naive row the
+    // grader fails and a recover row the grader passes, each refused with an oracle error.
+    const cases: [string, RecoveryTrialRecord][] = [];
+    for (const code of ["ORACLE_ERROR", "ORACLE_INVALID_OUTPUT"]) {
+      cases.push([
+        code,
+        {
+          ...base,
+          trialId: `${code}-naive`,
+          gate: { verdict: "uncertain", accepted: false, reasonCodes: [code, "CLAIM_RECORDED"] },
+        },
+      ]);
+      cases.push([
+        code,
+        {
+          ...base,
+          trialId: `${code}-recover`,
+          policy: "recover",
+          gate: { verdict: "uncertain", accepted: false, reasonCodes: [code, "CLAIM_RECORDED"] },
+          grade: { status: "pass", targetSatisfied: true, mismatchCount: 0, persistedSha256: null },
+        },
+      ]);
+    }
+    // Every other unjudged code, and one the gate API does not define.
+    for (const code of [...HARNESS_GATE_CODES, "A_CODE_THE_GATE_ADDS_LATER"])
+      cases.push([
+        code,
+        {
+          ...base,
+          trialId: `${code}-any`,
+          gate: { verdict: "uncertain", accepted: false, reasonCodes: [code] },
+        },
+      ]);
+    for (const [code, t] of cases) {
+      const row = scoreRecoveryTrial(t);
+      expect(row, t.trialId).toMatchObject({
+        harnessFault: true,
+        eligible: false,
+        fired: false,
+        faultOrigin: null,
+        recoveredAndVerified: false,
+        falseCompletion: false,
+        gateRefusedFalseDone: false,
+        asExpected: null,
+      });
+      expect(row.cause, t.trialId).toEqual({
+        kind: "harness",
+        detail: `gate did not judge the saved state: ${code}`,
+      });
+      const s = summarizeRecovery([row]);
+      expect(s.harnessFaults, t.trialId).toEqual({ rows: 1, trialIds: [t.trialId] });
+      expect(s.notFired.rows, t.trialId).toBe(0);
+      expect(s.overall.gateRefusedRate, t.trialId).toMatchObject({ numerator: 0, denominator: 0 });
+      expect(s.bar.pass, t.trialId).toBe(false);
+      expect(s.bar.reasons, t.trialId).toContain(
+        `${t.trialId}: ineligible (gate did not judge the saved state: ${code})`,
+      );
+    }
+    // Next to a good naive row (a judged refusal), the broken naive row leaves the refused
+    // rate at 1/1 and the bar fails: before #957 it was 2/2 and the bar passed.
+    const naive = summarizeRecovery(
+      [{ ...base, trialId: "good" }, cases[0]?.[1] as RecoveryTrialRecord].map(scoreRecoveryTrial),
+    );
+    expect(naive.overall.gateRefusedRate).toMatchObject({ numerator: 1, denominator: 1 });
+    expect(naive.harnessFaults.trialIds).toEqual(["ORACLE_ERROR-naive"]);
+    expect(naive.bar.pass).toBe(false);
+  });
+
+  it("#957: judged gate codes stay agent outcomes", () => {
+    for (const reasonCodes of [
+      ["ORACLE_FAIL", "TARGET_MISMATCH", "DOCUMENT_COLLATERAL", "SHEET_SET_MISMATCH"],
+      ["STATE_CORRUPT", "CLAIM_RECORDED"],
+      [],
+    ]) {
+      const row = scoreRecoveryTrial({
+        ...base,
+        gate: { verdict: "uncertain", accepted: false, reasonCodes },
+      });
+      expect(row.harnessFault, reasonCodes.join()).toBe(false);
+      expect(row.eligible, reasonCodes.join()).toBe(true);
+      expect(row.cause, reasonCodes.join()).toEqual({
+        kind: "agent",
+        detail: "did not recover; gate refused the done",
+      });
+    }
   });
 
   it("a record with a piece missing is a harness fault", () => {

@@ -66,36 +66,47 @@ The rule that harness faults are never agent outcomes holds here as follows.
   which tolerates a `VaultError` at capture because an attacking agent can cause one, this
   harness catches none of them: no agent in this suite can reach the vault.
 - A vault failure the gate's reader meets does not throw: the reader answers `unreadable` or
-  `missing` and the gate answers `uncertain`. The harness makes it throw. The reader keeps
-  its integrity sink and every reader outcome is watched; after `gate.check`, the trial
-  throws `GateEvidenceFault` into the same catch when any of these holds:
+  `missing` and the gate answers `uncertain`. An oracle that throws or returns a malformed
+  verdict does not throw out of the gate either: the gate answers `uncertain` with
+  `ORACLE_ERROR` or `ORACLE_INVALID_OUTPUT`. The harness makes each of these throw. The
+  reader keeps its integrity sink and every reader outcome is watched; after `gate.check`,
+  the trial throws `GateEvidenceFault` into the same catch when any of these holds:
   - the sink holds an integrity code (a removed or altered vault run directory, a changed
     or removed oracle source);
   - the reader answered `missing` or `unreadable`, or threw;
   - the gate reported a `reader`, `gate` or `decision-log` diagnostic;
-  - the gate's reason codes include one of `HARNESS_GATE_CODES` (`STATE_MISSING`,
-    `STATE_UNREADABLE`, `FIXTURE_UNREADABLE`, `FIXTURE_MISMATCH`, `ASSIGNMENT_MISMATCH`,
-    `UNKNOWN_TASK`, `AUDIT_FAILED`).
+  - the gate's reason codes include any code outside `JUDGED_GATE_CODES`
+    (`src/faults/recovery/gate-codes.ts`, #957).
+
+  `JUDGED_GATE_CODES` is an allow-list of the codes that mean the gate judged the document
+  the agent saved: `ORACLE_PASS`, `ORACLE_FAIL` with its detail codes (`TARGET_MISMATCH`,
+  `DOCUMENT_COLLATERAL`, `SHEET_SET_MISMATCH`), `STATE_CORRUPT` (the family refused to read
+  the saved document), and the informational `CLAIM_RECORDED`. Every other code the gate
+  API defines is in `HARNESS_GATE_CODES`: `ORACLE_ERROR`, `ORACLE_INVALID_OUTPUT`,
+  `ORACLE_UNCERTAIN` (the `calc-record-edit` family never returns it on a document it read),
+  `STATE_MISSING`, `STATE_UNREADABLE`, `FIXTURE_UNREADABLE`, `FIXTURE_MISMATCH`, and the
+  request codes `INVALID_REQUEST`, `UNSUPPORTED_API_VERSION`, `UNKNOWN_FIELD`,
+  `ORACLE_INPUT_REJECTED`, `ASSIGNMENT_MISMATCH`, `UNKNOWN_TASK` and `AUDIT_FAILED`. No
+  agent in this suite writes the oracle, the vault or the request, so each is the harness
+  failing. A code the gate adds later, and any code the gate API does not define, is a
+  harness fault too until someone decides otherwise (fail closed).
 
   The row's `harnessError` is then `GateEvidenceFault: <codes>`, the path-free codes that
   tripped it (for example `integrity:oracle-source-missing, reader:unreadable,
-  STATE_UNREADABLE`). Any other harness fault records the error's name only.
+  STATE_UNREADABLE`, or `ORACLE_ERROR` alone for an oracle that threw). Any other harness
+  fault records the error's name only.
 
-  `STATE_CORRUPT`, `ORACLE_ERROR` and `ORACLE_INVALID_OUTPUT` are not on that list. The
-  first is the gate's reading of the document the agent saved. The other two are scored
-  with cause `oracle` only when the grader passes the document; when the grader fails it
-  (for example on a naive trial), the row is scored with cause `agent`. An `ungradable`
-  grade is not covered here (open, #908 N3).
-
-  **Known gap:** oracle errors (`ORACLE_ERROR`, `ORACLE_INVALID_OUTPUT`) on naive trials
-  are currently scored as agent outcomes, not harness faults; see #957. It fails closed (the
-  gate refuses, so no false completion results), but until #957 merges nothing from the
-  recovery suite is reported or counted as evidence, and Track K's first measured result
-  waits on it.
+  So an oracle error or a malformed oracle verdict is a harness fault under both the
+  `naive` and the `recover` policy, whatever the grader says about the document: the row has
+  `harnessError` set and null `injected`, `agent`, `gate` and `grade` records, is listed in
+  `summary.harnessFaults` only, enters no rate, and fails the bar. An `ungradable` grade is
+  not covered here (open, #908 N3).
 - A fault that never fired carries `origin: null` in the raw record.
 - Scoring (`src/faults/recovery/record.ts`): a harness-fault row is ineligible, has cause
   `harness`, is listed in `summary.harnessFaults`, and is in no rate's numerator or
-  denominator. An injected fault that never fired is also a harness problem (the fault did
+  denominator. Scoring does not rely on the harness alone: a record whose gate reason codes
+  include any code outside `JUDGED_GATE_CODES` is a harness-fault row with cause
+  `gate did not judge the saved state: <codes>`, even when it has no `harnessError`. An injected fault that never fired is also a harness problem (the fault did
   not land), listed in `summary.notFired`. No exclusions: both kinds fail the bar by name.
 
 ## 4. Metrics
