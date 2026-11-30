@@ -1,8 +1,10 @@
 /**
  * `myco init` prerequisite doctor (#864): every unmet prerequisite the newcomer path
  * documents gets a coded, actionable line, never a stack trace, and stops init before the
- * gate starts or a config is touched. Everything here uses fakes: a fake spawner for
+ * gate starts or a config is touched. Most cases use fakes: a fake spawner for
  * `pnpm --version`, an injected Node version, and a fake `node` on PATH for bin/myco.
+ * "the pnpm probe, for real" runs the machine's own pnpm 10 (offline: `--version` only) inside
+ * a project that pins another package manager, plus fake `pnpm` scripts for cwd and timeout.
  */
 import { spawnSync } from "node:child_process";
 import {
@@ -25,29 +27,43 @@ import {
   type InitDeps,
   mainInit,
 } from "../../src/setup/init.ts";
-import { nodeSetupFs } from "../../src/setup/node-io.ts";
+import { nodeSetupFs, nodeSpawner } from "../../src/setup/node-io.ts";
 import {
   checkNode,
   checkPnpm,
   checkPrerequisites,
   majorOf,
+  PNPM_PROBE_SETTINGS,
+  PNPM_TIMEOUT_MS,
   type PrereqDeps,
   type PrereqSpawnResult,
   REQUIRED_NODE_MAJOR,
   REQUIRED_PNPM_MAJOR,
+  renderPrereqProblems,
 } from "../../src/setup/prereq.ts";
 
 const REPO = resolve(import.meta.dirname, "..", "..");
 const TSX = join(REPO, "node_modules", ".bin", "tsx");
 const STACK = /^\s+at .+[:(]/m;
+const CHECKOUT = "/opt/myco";
 
 const PNPM_OK: PrereqSpawnResult = { status: 0, stdout: "10.34.9\n" };
 const PNPM_ENOENT: PrereqSpawnResult = { status: null, stdout: "", error: "spawnSync pnpm ENOENT" };
+
+/** The pnpm probe's whole environment: PATH and the three fixed pnpm settings, nothing else. */
+const PROBE_ENV = {
+  PATH: "/usr/bin:/bin",
+  npm_config_manage_package_manager_versions: "false",
+  npm_config_package_manager_strict: "false",
+  npm_config_package_manager_strict_version: "false",
+};
 
 interface Call {
   command: string;
   args: readonly string[];
   env: Readonly<Record<string, string>>;
+  cwd?: string | undefined;
+  timeoutMs?: number;
 }
 
 function prereqDeps(
@@ -59,11 +75,23 @@ function prereqDeps(
   return {
     nodeVersion,
     path: path ?? undefined,
+    cwd: CHECKOUT,
     spawn: (command, args, options) => {
-      calls.push({ command, args, env: options.env });
+      calls.push({
+        command,
+        args,
+        env: options.env,
+        cwd: options.cwd,
+        timeoutMs: options.timeoutMs,
+      });
       return pnpm;
     },
   };
+}
+
+/** Every stderr line naming a PREREQ_* code: one per problem, never repeated. */
+function codedLines(text: string): string[] {
+  return text.split("\n").filter((l) => /PREREQ_[A-Z_]+/.test(l));
 }
 
 describe("the checks", () => {
@@ -89,30 +117,58 @@ describe("the checks", () => {
     }
   });
 
-  it("pnpm 10 passes, and is asked for with PATH as the only environment variable", () => {
+  it("pnpm 10 passes; asked from the checkout, with PATH and the fixed pnpm settings only", () => {
     expect(REQUIRED_PNPM_MAJOR).toBe(10);
+    expect(PNPM_TIMEOUT_MS).toBe(30_000);
     const calls: Call[] = [];
     expect(checkPnpm(prereqDeps("24.4.1", PNPM_OK, calls))).toBeNull();
     expect(checkPnpm(prereqDeps("24.4.1", { status: 0, stdout: "10.0.0" }))).toBeNull();
     expect(calls).toEqual([
-      { command: "pnpm", args: ["--version"], env: { PATH: "/usr/bin:/bin" } },
+      {
+        command: "pnpm",
+        args: ["--version"],
+        env: PROBE_ENV,
+        cwd: CHECKOUT,
+        timeoutMs: 30_000,
+      },
     ]);
     const noPath: Call[] = [];
     checkPnpm(prereqDeps("24.4.1", PNPM_OK, noPath, null));
-    expect(noPath[0]?.env).toEqual({});
+    expect(noPath[0]?.env).toEqual(PNPM_PROBE_SETTINGS);
+    expect(Object.keys(noPath[0]?.env ?? {})).not.toContain("PATH");
+    const bounded: Call[] = [];
+    checkPnpm({ ...prereqDeps("24.4.1", PNPM_OK, bounded), pnpmTimeoutMs: 1_234 });
+    expect(bounded[0]?.timeoutMs).toBe(1_234);
   });
 
-  it("pnpm missing (cannot start, or exits non-zero) is PREREQ_PNPM_MISSING", () => {
+  it("pnpm not on PATH is PREREQ_PNPM_MISSING", () => {
     const enoent = checkPnpm(prereqDeps("24.4.1", PNPM_ENOENT));
     expect(enoent?.code).toBe("PREREQ_PNPM_MISSING");
-    expect(enoent?.message).toContain("could not start it");
+    expect(enoent?.message).toContain("pnpm is not on PATH");
     expect(enoent?.message).toContain("npm install -g pnpm@10");
     expect(enoent?.message).toContain("pnpm install --frozen-lockfile");
-    const failed = checkPnpm(prereqDeps("24.4.1", { status: 1, stdout: "10.34.9\n" }));
-    expect(failed?.code).toBe("PREREQ_PNPM_MISSING");
-    expect(failed?.message).toContain("exit 1");
-    const killed = checkPnpm(prereqDeps("24.4.1", { status: null, stdout: "" }));
-    expect(killed?.code).toBe("PREREQ_PNPM_MISSING");
+  });
+
+  it("a pnpm that exits non-zero, is stopped or times out is PREREQ_PNPM_FAILED, not MISSING (N2)", () => {
+    const cases: [PrereqSpawnResult, string][] = [
+      [{ status: 1, stdout: "10.34.9\n" }, "`pnpm --version` exited 1"],
+      [{ status: null, stdout: "" }, "`pnpm --version` was stopped by a signal"],
+      [
+        { status: null, stdout: "", error: "spawnSync pnpm ETIMEDOUT" },
+        "`pnpm --version` did not finish within 30 s",
+      ],
+      [
+        { status: null, stdout: "", error: "spawnSync pnpm EACCES" },
+        "`pnpm --version` could not be run",
+      ],
+    ];
+    for (const [result, how] of cases) {
+      const p = checkPnpm(prereqDeps("24.4.1", result));
+      expect(p?.code, how).toBe("PREREQ_PNPM_FAILED");
+      expect(p?.message).toContain(`pnpm is on PATH, but ${how}.`);
+      expect(p?.message).toContain(`Run \`pnpm --version\` in ${CHECKOUT} to see why`);
+      expect(p?.message).not.toContain("not on PATH");
+    }
   });
 
   it("another pnpm major, or no version at all, is PREREQ_PNPM_WRONG_MAJOR", () => {
@@ -134,6 +190,100 @@ describe("the checks", () => {
       "PREREQ_PNPM_MISSING",
     ]);
   });
+
+  it("the report is the header plus exactly one line per problem (B3)", () => {
+    const problems = checkPrerequisites(prereqDeps("22.11.0", PNPM_ENOENT));
+    const lines = renderPrereqProblems(problems).split("\n");
+    expect(lines).toEqual([
+      "myco init: prerequisites not met; the gate was not started and no config was read or written.",
+      `  PREREQ_NODE_TOO_OLD: ${problems[0]?.message}`,
+      `  PREREQ_PNPM_MISSING: ${problems[1]?.message}`,
+      "",
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The real spawner and the real pnpm: the probe answers for the machine, never the project
+// (#878 B1), and its timeout bounds it.
+
+describe("the pnpm probe, for real", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = realpathSync(mkdtempSync(join(tmpdir(), "myco-prereq-real-")));
+  });
+
+  /** A directory whose package.json pins another package manager. */
+  function pinned(name: string, packageManager: string): string {
+    const p = join(dir, name);
+    mkdirSync(p);
+    writeFileSync(join(p, "package.json"), JSON.stringify({ name, packageManager }));
+    return p;
+  }
+
+  function fakePnpm(script: string): string {
+    const bin = join(dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "pnpm"), `#!/bin/sh\n${script}\n`);
+    chmodSync(join(bin, "pnpm"), 0o755);
+    return `${bin}:/usr/bin:/bin`;
+  }
+
+  it("the machine's pnpm 10 passes even inside a project that pins yarn or npm", () => {
+    // Without PNPM_PROBE_SETTINGS, pnpm 10 here prints "This project is configured to use
+    // yarn" and exits 1, which was reported as a false PREREQ_PNPM_MISSING.
+    const plain = spawnSync("pnpm", ["--version"], {
+      cwd: pinned("plain", "yarn@4.5.0"),
+      encoding: "utf8",
+      env: { PATH: process.env.PATH ?? "" },
+      timeout: 30_000,
+    });
+    expect(plain.status, "precondition: pnpm 10 refuses a yarn project").toBe(1);
+    for (const [name, pm] of [
+      ["yarn-project", "yarn@4.5.0"],
+      ["npm-project", "npm@10.9.0"],
+    ] as const) {
+      const project = pinned(name, pm);
+      const before = readFileSync(join(project, "package.json"), "utf8");
+      const problem = checkPnpm({
+        nodeVersion: process.versions.node,
+        path: process.env.PATH,
+        cwd: project,
+        spawn: nodeSpawner,
+      });
+      expect(problem, name).toBeNull();
+      expect(readdirSync(project)).toEqual(["package.json"]);
+      expect(readFileSync(join(project, "package.json"), "utf8")).toBe(before);
+    }
+  }, 60_000);
+
+  it("the real spawner runs the probe in the given directory, not the current one", () => {
+    const checkout = join(dir, "checkout");
+    mkdirSync(checkout);
+    const path = fakePnpm(
+      `case "$(pwd -P)" in '${checkout}') echo 10.1.0 ;; *) echo "ran in $(pwd -P)"; exit 9 ;; esac`,
+    );
+    const deps = { nodeVersion: "24.4.1", path, spawn: nodeSpawner };
+    expect(checkPnpm({ ...deps, cwd: checkout })).toBeNull();
+    expect(checkPnpm({ ...deps, cwd: dir })?.code).toBe("PREREQ_PNPM_FAILED");
+  });
+
+  it("a pnpm that hangs is stopped at the timeout: PREREQ_PNPM_FAILED, promptly (N1)", () => {
+    // 8 s is far past the 1 s bound but short enough that a probe ignoring the bound fails
+    // this test in seconds (sleep exits 0 with no version: WRONG_MAJOR), not at 30 s.
+    const path = fakePnpm("exec sleep 8");
+    const started = Date.now();
+    const problem = checkPnpm({
+      nodeVersion: "24.4.1",
+      path,
+      cwd: dir,
+      pnpmTimeoutMs: 1_000,
+      spawn: nodeSpawner,
+    });
+    expect(Date.now() - started).toBeLessThan(6_000);
+    expect(problem?.code).toBe("PREREQ_PNPM_FAILED");
+    expect(problem?.message).toContain("`pnpm --version` did not finish within 1 s");
+  }, 30_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -183,7 +333,7 @@ function deps(
   return {
     fs: nodeSetupFs,
     spawn: (command, args, options) => {
-      sb.calls.push({ command, args, env: options.env });
+      sb.calls.push({ command, args, env: options.env, cwd: options.cwd });
       if (command === "pnpm") return { ...pnpm, stderr: "" };
       if (command === "soffice")
         return desktop.soffice === false
@@ -208,10 +358,17 @@ function deps(
 const stdout = () => sb.out.join("");
 const stderr = () => sb.err.join("");
 
-function expectStoppedBeforeAnyStep(): void {
+/** Stopped by the doctor: the header, then exactly one line per expected code, in order. */
+function expectStoppedBeforeAnyStep(codes: readonly string[]): void {
   expect(sb.calls.map((c) => c.command)).toEqual(["pnpm"]); // the gate never started
+  expect(sb.calls[0]?.cwd).toBe(REPO); // asked from the checkout, not the project (B1)
   expect(stdout()).toBe(""); // not even step 1's header
-  expect(stderr()).toContain("myco init: prerequisites not met; nothing was started or written.");
+  const lines = stderr().split("\n");
+  expect(lines[0]).toBe(
+    "myco init: prerequisites not met; the gate was not started and no config was read or written.",
+  );
+  expect(codedLines(stderr()).map((l) => /^ {2}(PREREQ_[A-Z_]+): /.exec(l)?.[1])).toEqual(codes);
+  expect(lines).toHaveLength(codes.length + 2); // header, one line per code, trailing newline
   expect(stderr()).not.toMatch(STACK);
   expect(readdirSync(sb.project)).toEqual([]);
   expect(readdirSync(sb.home)).toEqual([]);
@@ -221,20 +378,32 @@ describe("mainInit runs the doctor first", () => {
   it("Node older than 24: PREREQ_NODE_TOO_OLD, exit 1, nothing started or written", () => {
     expect(mainInit([], deps("22.11.0", PNPM_OK))).toBe(EXIT_INCOMPLETE);
     expect(stderr()).toContain("  PREREQ_NODE_TOO_OLD: Node 22.11.0 is older than 24");
-    expect(stderr()).not.toContain("PREREQ_PNPM");
-    expectStoppedBeforeAnyStep();
+    expectStoppedBeforeAnyStep(["PREREQ_NODE_TOO_OLD"]);
   });
 
   it("pnpm missing: PREREQ_PNPM_MISSING, exit 1, nothing started or written", () => {
     expect(mainInit([], deps("24.4.1", PNPM_ENOENT))).toBe(EXIT_INCOMPLETE);
     expect(stderr()).toContain("  PREREQ_PNPM_MISSING: pnpm is not on PATH");
-    expectStoppedBeforeAnyStep();
+    expectStoppedBeforeAnyStep(["PREREQ_PNPM_MISSING"]);
+  });
+
+  it("pnpm failing: PREREQ_PNPM_FAILED, exit 1, nothing started or written", () => {
+    expect(mainInit([], deps("24.4.1", { status: 1, stdout: "" }))).toBe(EXIT_INCOMPLETE);
+    expect(stderr()).toContain(
+      "  PREREQ_PNPM_FAILED: pnpm is on PATH, but `pnpm --version` exited 1",
+    );
+    expectStoppedBeforeAnyStep(["PREREQ_PNPM_FAILED"]);
   });
 
   it("pnpm of the wrong major: PREREQ_PNPM_WRONG_MAJOR, exit 1, nothing started or written", () => {
     expect(mainInit([], deps("24.4.1", { status: 0, stdout: "9.15.4\n" }))).toBe(EXIT_INCOMPLETE);
     expect(stderr()).toContain("  PREREQ_PNPM_WRONG_MAJOR: pnpm 9.15.4 is not pnpm 10");
-    expectStoppedBeforeAnyStep();
+    expectStoppedBeforeAnyStep(["PREREQ_PNPM_WRONG_MAJOR"]);
+  });
+
+  it("Node and pnpm both wrong: two coded lines, each exactly once (B3)", () => {
+    expect(mainInit([], deps("22.11.0", PNPM_ENOENT))).toBe(EXIT_INCOMPLETE);
+    expectStoppedBeforeAnyStep(["PREREQ_NODE_TOO_OLD", "PREREQ_PNPM_MISSING"]);
   });
 
   it("a dry run and --global are stopped the same way", () => {
@@ -262,6 +431,7 @@ describe("mainInit runs the doctor first", () => {
     const d = { ...deps("24.4.1", PNPM_OK), mycoRoot: join(sb.project, "no-such-checkout") };
     expect(mainInit([], d)).toBe(EXIT_INCOMPLETE);
     expect(stdout()).toContain("  MISSING  PREREQ_DEPS_NOT_INSTALLED: ");
+    expect(codedLines(`${stdout()}${stderr()}`)).toHaveLength(1);
     expect(stdout()).toContain("run `pnpm install --frozen-lockfile`");
     expect(stdout()).not.toMatch(STACK);
     expect(readdirSync(sb.project)).toEqual([]);
@@ -275,6 +445,10 @@ describe("mainInit runs the doctor first", () => {
     expect(stdout()).toContain(
       "MISSING  python-uno (python3 -c 'import uno'): NOT FOUND (PREREQ_PYTHON_UNO_MISSING): ",
     );
+    const coded = codedLines(`${stdout()}${stderr()}`);
+    expect(coded).toHaveLength(2);
+    expect(coded.filter((l) => l.includes("PREREQ_SOFFICE_MISSING"))).toHaveLength(1);
+    expect(coded.filter((l) => l.includes("PREREQ_PYTHON_UNO_MISSING"))).toHaveLength(1);
     expect(stdout()).toContain(
       "sudo apt-get install -y --no-install-recommends libreoffice-calc python3-uno",
     );
@@ -318,6 +492,7 @@ describe("bin/myco init checks Node before tsx starts", () => {
     const r = cli(fakePath("22.11.0"), ":/usr/bin:/bin");
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("myco init: PREREQ_NODE_TOO_OLD: Node 22.11.0 is older than 24");
+    expect(r.stderr.split("\n")).toHaveLength(2); // one line, then the newline (B3)
     expect(r.stderr).toContain("nvm install 24");
     expect(r.stderr).not.toMatch(STACK);
     expect(r.stdout).not.toContain("FAKE_NODE_RAN_TSX");
@@ -344,7 +519,28 @@ describe("bin/myco init checks Node before tsx starts", () => {
     const r = cli(fakePath(null));
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("myco init: PREREQ_NODE_MISSING: node is not on PATH");
+    expect(r.stderr.split("\n")).toHaveLength(2);
     expect(r.stderr).not.toMatch(STACK);
+  });
+
+  it("a checkout without node_modules: PREREQ_DEPS_NOT_INSTALLED, exit 1, tsx never runs (B3)", () => {
+    // A copy of bin/myco in a checkout that was never installed (no node_modules/.bin/tsx).
+    const checkout = realpathSync(mkdtempSync(join(tmpdir(), "myco-prereq-checkout-")));
+    mkdirSync(join(checkout, "bin"));
+    writeFileSync(join(checkout, "bin", "myco"), readFileSync(BIN));
+    chmodSync(join(checkout, "bin", "myco"), 0o755);
+    const r = spawnSync("/bin/bash", [join(checkout, "bin", "myco"), "init", "--skip-desktop"], {
+      cwd: sb.project,
+      encoding: "utf8",
+      env: { PATH: `${fakePath("24.0.0")}:/usr/bin:/bin`, HOME: sb.home },
+      timeout: 30_000,
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toBe(
+      `myco init: PREREQ_DEPS_NOT_INSTALLED: ${checkout}/node_modules/.bin/tsx is missing; run 'pnpm install --frozen-lockfile' in ${checkout} first\n`,
+    );
+    expect(r.stdout).not.toContain("FAKE_NODE_RAN_TSX");
+    expect(readdirSync(sb.project)).toEqual([]);
   });
 });
 
@@ -371,6 +567,7 @@ describe("the doctor's versions are the documented ones", () => {
       "PREREQ_NODE_MISSING",
       "PREREQ_NODE_TOO_OLD",
       "PREREQ_PNPM_MISSING",
+      "PREREQ_PNPM_FAILED",
       "PREREQ_PNPM_WRONG_MAJOR",
       "PREREQ_DEPS_NOT_INSTALLED",
       "PREREQ_SOFFICE_MISSING",

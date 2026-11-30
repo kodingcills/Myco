@@ -91,6 +91,7 @@ export const nodeSpawner: Spawner = (command, args, options) => {
   const result = spawnSync(command, args, {
     encoding: "utf8",
     env: options.env,
+    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
     timeout: options.timeoutMs,
     ...(options.input === undefined
       ? { stdio: ["ignore", "pipe", "pipe"] as const }

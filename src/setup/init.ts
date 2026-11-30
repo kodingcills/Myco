@@ -36,7 +36,10 @@
  *     hold another server's `env` values); a TOML parse error is reported by position only.
  *   - No secret is read, written or printed: the written entry has no `env`, the process
  *     environment is never enumerated (the CLI passes in only the five names below), and
- *     every child process gets an environment of `PATH` alone.
+ *     every child process gets an environment of `PATH` alone, except the doctor's
+ *     `pnpm --version`, which gets `PATH` plus three fixed pnpm settings
+ *     (PNPM_PROBE_SETTINGS) and runs from this checkout, so the user's project cannot make
+ *     pnpm refuse, download another pnpm, or write anything.
  *   - Idempotent: a second run reports every file unchanged and writes nothing.
  *   - The Windows VM path is out of scope: init starts only `pnpm --version` (the doctor),
  *     soffice, Python and the gate.
@@ -87,6 +90,8 @@ export type Spawner = (
   options: {
     readonly env: Readonly<Record<string, string>>;
     readonly input?: string;
+    /** Working directory of the child; default the current one. */
+    readonly cwd?: string;
     readonly timeoutMs: number;
   },
 ) => SpawnResult;
@@ -1245,6 +1250,8 @@ export function mainInit(argv: readonly string[], deps: InitDeps): number {
   const problems = checkPrerequisites({
     nodeVersion: deps.nodeVersion ?? process.versions.node,
     path: deps.env.PATH,
+    // The machine's pnpm, not the user's project's (#878 B1): see src/setup/prereq.ts.
+    cwd: deps.mycoRoot,
     spawn: deps.spawn,
   });
   if (problems.length > 0) {

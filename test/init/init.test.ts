@@ -58,6 +58,7 @@ import {
   TOML_END,
 } from "../../src/setup/init.ts";
 import { nodeSetupFs } from "../../src/setup/node-io.ts";
+import { PNPM_PROBE_SETTINGS } from "../../src/setup/prereq.ts";
 
 const REPO = resolve(import.meta.dirname, "..", "..");
 const TSX = join(REPO, "node_modules", ".bin", "tsx");
@@ -956,7 +957,9 @@ describe("secrets: a planted marker never leaks", () => {
   function markerFree(): void {
     expect(output()).not.toContain(MARKER);
     for (const c of sb.calls) {
-      expect(Object.keys(c.env)).toEqual(["PATH"]);
+      // PATH alone; the doctor's pnpm probe adds only its three fixed, non-secret settings.
+      if (c.command === "pnpm") expect(c.env).toEqual({ PATH: c.env.PATH, ...PNPM_PROBE_SETTINGS });
+      else expect(Object.keys(c.env)).toEqual(["PATH"]);
       expect(JSON.stringify(c)).not.toContain(MARKER);
     }
   }
@@ -1408,6 +1411,26 @@ describe("bin/myco init end to end", () => {
     expect(inherited.text).toContain(`project: ${sb.project}`);
     expect(snapshot(sb.home)).toEqual(homeBefore);
     expect(readdirSync(sb.project)).toEqual([]);
+  }, 120_000);
+
+  it("a project that pins yarn or another pnpm: init still runs, no coded line (#878 B1)", () => {
+    // pnpm 10 reads the nearest package.json's packageManager before answering --version.
+    // The doctor asks from the checkout with that handling off, so the project cannot make
+    // it refuse (yarn: exit 1) or switch to another pnpm (pnpm@9: a download, or a false
+    // PREREQ_PNPM_WRONG_MAJOR when pnpm 9 is already cached).
+    for (const pm of ["yarn@4.5.0", "pnpm@9.15.4"]) {
+      writeFileSync(
+        join(sb.project, "package.json"),
+        JSON.stringify({ name: "p", packageManager: pm }),
+      );
+      const homeBefore = snapshot(sb.home);
+      const r = cli(["--dry-run"]);
+      expect(r.status, `${pm}: ${r.text}`).toBe(0);
+      expect(r.text).not.toContain("PREREQ_");
+      expect(r.text).toContain("myco init: done");
+      expect(readdirSync(sb.project)).toEqual(["package.json"]);
+      expect(snapshot(sb.home)).toEqual(homeBefore);
+    }
   }, 120_000);
 
   it("a project .mcp.json hard-linked to ~/.claude.json: conflict, no HOME byte copied (DB)", () => {
