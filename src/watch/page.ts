@@ -147,19 +147,23 @@ export const PAGE_JS = `"use strict";
     if (key === timelineKey) return;
     timelineKey = key;
     var want = selected;
+    // An answer is used only while its request is the latest: once the run or the key has
+    // moved on, a late answer (say an older refresh's mock: false arriving after a newer one
+    // failed) is ignored, never shown.
+    var stale = function () { return want !== selected || timelineKey !== key; };
     // A failed refresh (non-2xx, unreadable, aborted, or not this run's) drops the held
     // timeline too, so an earlier mock: false never keeps the watermark off; the next state
     // tries again.
     var failed = function () {
-      if (want !== selected) return;
+      if (stale()) return;
       timeline = null;
-      if (timelineKey === key) timelineKey = "";
+      timelineKey = "";
       renderFrame();
     };
     fetch("/timeline/" + encodeURIComponent(want), { method: "GET", credentials: "omit" })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (t) {
-        if (want !== selected) return;
+        if (stale()) return;
         if (t && t.runId === want) { timeline = t; renderFrame(); } else failed();
       })
       .catch(failed);

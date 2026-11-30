@@ -429,6 +429,65 @@ describe("scrubber page", () => {
     }, 60_000);
   }
 
+  it("a late answer to an older refresh never takes the watermark off after a newer refresh failed", async () => {
+    // Issue #824 NB2, out of order: refresh 1 is held; refresh 2 answers 500; then refresh 1's
+    // answer arrives saying mock: false. It is no longer the latest request, so it must be
+    // ignored. Later refreshes are left unanswered, so nothing else can turn it back on.
+    const page = await (await browser()).newPage();
+    let phase = 0;
+    await forgeState(page, (s) => {
+      s.realRuns = [RUN];
+      const events = s.events as unknown[];
+      if (phase < 2) s.events = events.slice(0, phase);
+    });
+    let requests = 0;
+    let lateAnswered = false;
+    const held: (() => void)[] = [];
+    let releaseLate: () => void = () => undefined;
+    const late = new Promise<void>((resolve) => {
+      releaseLate = resolve;
+    });
+    await page.route("**/timeline/**", async (route) => {
+      const n = requests;
+      requests += 1;
+      if (n === 2) {
+        await route.fulfill({ status: 500, json: { mock: false } });
+        return;
+      }
+      if (n > 2) {
+        await new Promise<void>((resolve) => held.push(resolve));
+        await route.abort().catch(() => undefined);
+        return;
+      }
+      if (n === 1) await late;
+      const response = await route.fetch();
+      const view = (await response.json()) as Record<string, unknown>;
+      await route.fulfill({ response, json: { ...view, mock: false, watermark: null } });
+      if (n === 1) lateAnswered = true;
+    });
+    try {
+      await page.goto(server.url);
+      // Control: refresh 0 says real and the state names the run, so it is off.
+      await page.locator("#wm").waitFor({ state: "hidden", timeout: 10_000 });
+      phase = 1;
+      await expect.poll(() => requests, { timeout: 10_000 }).toBe(2);
+      phase = 2;
+      // Refresh 2 fails and the page tries again (refresh 3, left unanswered): it is back on.
+      await expect.poll(() => requests, { timeout: 10_000 }).toBeGreaterThan(3);
+      await page.locator("#wm").waitFor({ state: "visible", timeout: 5_000 });
+      // Refresh 1's answer arrives now, saying mock: false: it must not count.
+      releaseLate();
+      await expect.poll(() => lateAnswered, { timeout: 10_000 }).toBe(true);
+      await page.waitForRequest("**/api/state", { timeout: 10_000 });
+      await page.waitForTimeout(100);
+      expect(await watermark(page)).toEqual([true, true]);
+    } finally {
+      releaseLate();
+      for (const resolve of held.splice(0)) resolve();
+      await page.close();
+    }
+  }, 60_000);
+
   it("between the state and the timeline arriving the watermark stays on; it comes off only once both say real", async () => {
     const page = await (await browser()).newPage();
     await forgeState(page, (s) => {
