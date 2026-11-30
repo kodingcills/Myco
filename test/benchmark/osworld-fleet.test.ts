@@ -30,7 +30,12 @@ import {
   type ParitySample,
   paritySampleProblems,
 } from "../../src/benchmark/upstream/parity.ts";
-import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
+import {
+  MYCO_FLEET,
+  OSWORLD_HARNESS,
+  OSWORLD_HF_ASSETS,
+  OSWORLD_PIN,
+} from "../../src/benchmark/upstream/pins.ts";
 import { preregSha256 } from "../../src/benchmark/upstream/prereg.ts";
 import { OSWORLD_EVALUATE_GRADER } from "../../src/benchmark/upstream/r1-grade.ts";
 
@@ -352,6 +357,19 @@ describe.runIf(hasPython)(
           });
           expect(r.stamp.fleetFiles).toEqual(MYCO_FLEET.files);
         }
+        // #1021: the parity harness pins each task config before env.reset and refuses any
+        // other Hugging Face revision with a code.
+        expect(p.hfPin).toEqual({
+          main: `https://huggingface.co/datasets/${OSWORLD_HF_ASSETS.repo}/resolve/${OSWORLD_HF_ASSETS.revision}/libreoffice_calc/t/a.xlsx`,
+          otherRevision: "refused:HF_ASSET_REVISION_UNPINNED",
+        });
+        // #1021: every parity record carries the Hugging Face asset pin it fetched by.
+        for (const r of [...fleet, ...(p.reference as ParityRecord[])])
+          expect(r.stamp.hfAssets).toEqual({
+            repo: OSWORLD_HF_ASSETS.repo,
+            revision: OSWORLD_HF_ASSETS.revision,
+            moduleSha256: OSWORLD_HF_ASSETS.moduleSha256,
+          });
         for (const r of p.reference as ParityRecord[]) {
           expect(r.stamp.fleetFiles).toEqual(MYCO_FLEET.referenceFiles);
           expect(r.stamp.imageDigest).toBeNull();
@@ -548,6 +566,11 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
     provider,
     imageDigest: provider === "myco-fleet" ? `sha256:${"c".repeat(64)}` : null,
     fleetFiles: { ...(provider === "myco-fleet" ? MYCO_FLEET.files : MYCO_FLEET.referenceFiles) },
+    hfAssets: {
+      repo: OSWORLD_HF_ASSETS.repo,
+      revision: OSWORLD_HF_ASSETS.revision,
+      moduleSha256: OSWORLD_HF_ASSETS.moduleSha256,
+    },
   });
   const records = (
     score: (env: string, seq: string, id: string) => number | null = (_e, s) =>

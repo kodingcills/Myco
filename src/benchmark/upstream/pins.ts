@@ -25,6 +25,27 @@ export const WAA_PIN: UpstreamPin = {
 };
 
 /**
+ * The Hugging Face dataset the OSWorld office tasks fetch their seed and gold files from
+ * (#1021; #682 licence check confirmed at source 2026-11-30 20:03Z; #954 ruling (c)): runtime
+ * download only, by this pin, never committed or redistributed. The pinned task JSONs name
+ * `resolve/main`, a moving branch; `module` rewrites every such fetch to `revision` at runtime
+ * and refuses any other Hugging Face fetch with a code. A run stamp records this pin and the
+ * module's SHA-256 (`r1-grade.ts`), and the grader refuses a run without them. Changing the
+ * revision is a new task-set version, as for OSWORLD_PIN.
+ */
+export const OSWORLD_HF_ASSETS = {
+  repo: "xlangai/ubuntu_osworld_file_cache",
+  repoType: "dataset",
+  revision: "e28460ae734cb1b33901d232cef8747c20ccd677",
+  /** The ref the pinned task JSONs name; never fetched. */
+  movingRef: "main",
+  license: "apache-2.0",
+  /** The runtime rewrite and fetch guard the patched runner loads (see gate-hook.md). */
+  module: "src/benchmark/upstream/hf_asset_pin.py",
+  moduleSha256: "bf722d3e65c49dc32f7a1525a31714492055ef42ef9052732776d4b2de1e9d47",
+} as const;
+
+/**
  * The public-benchmark R1 harness (lead ruling 2026-11-27 ~13:55Z, #700 comment 7220110528):
  * OSWorld's OWN DesktopEnv, controller and its server, evaluator and Claude runner, at
  * OSWORLD_PIN.commit. Myco adds only the DONE gate and (14:05Z ruling, #741) the `myco-fleet`

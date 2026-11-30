@@ -1,0 +1,178 @@
+"""Runtime pin for the OSWorld office tasks' Hugging Face assets (#1021; #682, #954 ruling (c)).
+
+The pinned upstream task JSONs fetch their seed and gold files from
+``https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/...``, a
+moving branch. Ruling (c) allows those assets only by runtime download, referenced by pin,
+never committed or redistributed. The task JSONs stay byte-identical (their digests are
+pinned), so the pin is applied here, in the harness layer Myco controls:
+
+- ``pin_example(example)`` returns a copy of one task configuration in which every Hugging
+  Face URL is the pinned revision. A ``resolve/main/`` URL of the pinned dataset is rewritten
+  to ``resolve/<HF_REVISION>/``; an already-pinned URL is kept. Anything else on a Hugging Face
+  host (another revision, branch or tag, another repository, another URL form, plain http, a
+  URL inside a longer string such as a shell command) raises ``HfPinRefused`` with a code, so
+  the task never starts on an unpinned input.
+- ``install_fetch_guard()`` wraps ``requests.sessions.Session.request`` (the call under
+  ``requests.get``, which OSWorld's setup controller and cloud-file getter use) so that any
+  request to a Hugging Face host that is not a pinned dataset URL raises ``HfPinRefused``
+  before it is sent. A fetch from ``main`` that bypassed ``pin_example`` is refused, not made.
+
+The documented runner patch (src/gate-hooks/osworld/run_multienv_claude.gate.patch) installs
+the guard once at import and pins each example before ``run_single_example``. A refusal is a
+harness fault: the task writes no score and the R1 grader reads it as ungradable, never as an
+agent outcome. No file is downloaded, cached or written by this module.
+
+The constants below must equal ``OSWORLD_HF_ASSETS`` in src/benchmark/upstream/pins.ts, and a
+run stamp carries this file's SHA-256 (src/benchmark/upstream/r1-grade.ts).
+"""
+
+import copy
+import re
+from urllib.parse import urlsplit
+
+HF_REPO = "xlangai/ubuntu_osworld_file_cache"
+HF_REVISION = "e28460ae734cb1b33901d232cef8747c20ccd677"
+HF_MOVING_REF = "main"
+
+PINNED_PREFIX = "https://huggingface.co/datasets/" + HF_REPO + "/resolve/" + HF_REVISION + "/"
+MOVING_PREFIX = "https://huggingface.co/datasets/" + HF_REPO + "/resolve/" + HF_MOVING_REF + "/"
+
+# Hosts whose content changes with a branch: the hub itself (and its short alias). Content
+# delivery subdomains (cdn-lfs.huggingface.co, *.xethub.hf.co) serve content-addressed blobs
+# that a pinned resolve URL redirects to; requests follows those redirects inside
+# Session.send, past the guard, which is intended.
+HF_HUB_HOSTS = ("huggingface.co", "www.huggingface.co", "hf.co", "www.hf.co")
+HF_DOMAINS = ("huggingface.co", "hf.co")
+
+# Codes (fail closed; never shown to the agent).
+UNPINNED_REVISION = "HF_ASSET_REVISION_UNPINNED"
+OTHER_REPO = "HF_ASSET_REPO_NOT_PINNED"
+BAD_URL = "HF_ASSET_URL_REFUSED"
+EMBEDDED_URL = "HF_ASSET_URL_EMBEDDED"
+FETCH_UNPINNED = "HF_FETCH_UNPINNED"
+CODES = (UNPINNED_REVISION, OTHER_REPO, BAD_URL, EMBEDDED_URL, FETCH_UNPINNED)
+
+_URL_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
+_HF_MENTION = re.compile(r"(?i)huggingface\.co")
+_SEGMENT = re.compile(r"^[A-Za-z0-9._~%+()=,@-]+$")
+
+
+class HfPinRefused(Exception):
+    """A Hugging Face fetch that is not the pinned revision. ``code`` is one of CODES."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _host(url):
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def is_hf_url(url):
+    """True when the URL's host is a Hugging Face host (the hub or any of its subdomains)."""
+    host = _host(url)
+    return any(host == d or host.endswith("." + d) for d in HF_DOMAINS)
+
+
+def _file_path_ok(rest):
+    """The ``<domain>/<taskId>/<file>`` part: plain segments, no query, fragment or dot hops."""
+    if not rest or "?" in rest or "#" in rest:
+        return False
+    segments = rest.split("/")
+    for s in segments:
+        if not _SEGMENT.match(s) or s in (".", "..") or s.lower().replace("%2e", ".") in (".", ".."):
+            return False
+    return True
+
+
+def is_pinned_url(url):
+    """True only for ``https://huggingface.co/datasets/<HF_REPO>/resolve/<HF_REVISION>/<path>``."""
+    return (isinstance(url, str) and url.startswith(PINNED_PREFIX)
+            and _file_path_ok(url[len(PINNED_PREFIX):]))
+
+
+def pin_url(url):
+    """The pinned form of one URL. Non-Hugging Face URLs are returned unchanged."""
+    if not is_hf_url(url):
+        return url
+    if is_pinned_url(url):
+        return url
+    if url.startswith(MOVING_PREFIX):
+        rest = url[len(MOVING_PREFIX):]
+        if _file_path_ok(rest):
+            return PINNED_PREFIX + rest
+        raise HfPinRefused(BAD_URL)
+    parts = urlsplit(url)
+    path = parts.path.split("/")
+    # /datasets/<owner>/<name>/resolve/<rev>/...
+    if (parts.scheme == "https" and _host(url) == "huggingface.co" and len(path) > 5
+            and path[1] == "datasets" and path[4] == "resolve"):
+        if "/".join(path[2:4]) != HF_REPO:
+            raise HfPinRefused(OTHER_REPO)
+        raise HfPinRefused(UNPINNED_REVISION)
+    raise HfPinRefused(BAD_URL)
+
+
+def _pin_string(value, counts):
+    tokens = _URL_TOKEN.findall(value)
+    hf_tokens = [t for t in tokens if is_hf_url(t)]
+    if not hf_tokens:
+        if _HF_MENTION.search(value):
+            raise HfPinRefused(EMBEDDED_URL)
+        return value
+    if value != hf_tokens[0] or len(tokens) != 1:
+        raise HfPinRefused(EMBEDDED_URL)
+    pinned = pin_url(value)
+    counts["rewritten" if pinned != value else "kept"] += 1
+    return pinned
+
+
+def _walk(node, counts):
+    if isinstance(node, str):
+        return _pin_string(node, counts)
+    if isinstance(node, dict):
+        return {k: _walk(v, counts) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_walk(v, counts) for v in node]
+    return node
+
+
+def pin_example_counted(example):
+    """``(pinned copy, {"rewritten": n, "kept": m})``; raises HfPinRefused on any other HF URL."""
+    counts = {"rewritten": 0, "kept": 0}
+    return _walk(copy.deepcopy(example), counts), counts
+
+
+def pin_example(example):
+    """A copy of one task configuration with every Hugging Face URL pinned (see module doc)."""
+    return pin_example_counted(example)[0]
+
+
+def check_fetch(url):
+    """Refuse a request to a Hugging Face hub host unless it is a pinned dataset URL."""
+    if isinstance(url, bytes):
+        url = url.decode("utf-8", "replace")
+    url = str(url)
+    if _host(url) in HF_HUB_HOSTS and not is_pinned_url(url):
+        raise HfPinRefused(FETCH_UNPINNED)
+
+
+def install_fetch_guard(requests_module=None):
+    """Wrap ``requests.sessions.Session.request`` with ``check_fetch``. Idempotent."""
+    if requests_module is None:
+        import requests as requests_module  # noqa: PLC0415 - the runner's own dependency
+    session = requests_module.sessions.Session
+    original = session.request
+    if getattr(original, "myco_hf_guard", False):
+        return
+
+    def request(self, method, url, *args, **kwargs):
+        check_fetch(url)
+        return original(self, method, url, *args, **kwargs)
+
+    request.myco_hf_guard = True
+    session.request = request

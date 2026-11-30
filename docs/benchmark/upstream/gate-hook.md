@@ -89,7 +89,7 @@ The pinned runner constructs `AnthropicAgent` inline and passes it straight to
 changing upstream code. This repository vendors and modifies no upstream code. The change
 is therefore recorded as a patch,
 [`src/gate-hooks/osworld/run_multienv_claude.gate.patch`](../../../src/gate-hooks/osworld/run_multienv_claude.gate.patch),
-to be applied to a pinned checkout only when a run is approved. It makes four changes to
+to be applied to a pinned checkout only when a run is approved. It makes five changes to
 `scripts/python/run_multienv_claude.py`:
 
 0. **Provider choice.** `--provider_name` also accepts `myco-fleet`, the Myco Linux fleet
@@ -103,6 +103,16 @@ to be applied to a pinned checkout only when a run is approved. It makes four ch
 3. **Wrapping.** Inside the per-task loop, `lib_run_single.run_single_example(agent, ...)`
    becomes `run_single_example(myco_wrap_agent(agent, args.myco_arm, ...,
    controller=MycoControllerHandle(env.provider.get_ip_address, env.path_to_vm)), ...)`.
+4. **Hugging Face asset pin (#1021).** It imports `install_fetch_guard` and `pin_example`
+   from `hf_asset_pin` (`src/benchmark/upstream/hf_asset_pin.py`, with that directory on
+   `PYTHONPATH`) and installs the fetch guard once, at import. Inside the per-task `try`, just
+   before `run_single_example`, `example = myco_pin_hf_assets(example)` rewrites every
+   `…/ubuntu_osworld_file_cache/resolve/main/…` URL in the task configuration to the pinned
+   revision (`OSWORLD_HF_ASSETS` in `src/benchmark/upstream/pins.ts`). Any other Hugging Face
+   URL, and any request to the hub that is not the pinned revision, raises with a code
+   (`HF_*`), so the task errors before setup and writes no score: a harness fault, never an
+   agent outcome. The task JSONs on disk are not edited. The gate and the hook never see the
+   pin; this change is independent of them.
 
 **What the hook gets (lead ruling 18:11Z, B2, and exception ruling 2026-11-29 00:19Z).** The
 round-2 patch passed `controller=lambda: env.controller`. That lambda closed over `env`, so a

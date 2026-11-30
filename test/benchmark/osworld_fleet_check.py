@@ -302,6 +302,28 @@ report["parity"] = {
     "fleetFiles": {k: list(v) for k, v in parity.FLEET_FILES.items()},
     "grader": parity.GRADER_VERSION,
 }
+
+
+def hf_load(url):
+    """#1021: what the parity harness hands env.reset for a task whose download names ``url``."""
+    rel = "evaluation_examples/examples/x/hf.json"
+    body = json.dumps({"id": "hf", "config": [{"type": "download", "parameters": {
+        "files": [{"url": url, "path": "/home/user/a.xlsx"}]}}]}).encode()
+    with open(os.path.join(osw, rel), "wb") as f:
+        f.write(body)
+    try:
+        config = parity.load_task(osw, {"taskFile": rel,
+                                        "taskFileSha256": hashlib.sha256(body).hexdigest()})
+        return config["config"][0]["parameters"]["files"][0]["url"]
+    except parity.ParityError as exc:
+        return "refused:" + str(exc)
+
+
+HF_BASE = "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/"
+report["parity"]["hfPin"] = {
+    "main": hf_load(HF_BASE + "main/libreoffice_calc/t/a.xlsx"),
+    "otherRevision": hf_load(HF_BASE + "0123456789abcdef0123456789abcdef01234567/libreoffice_calc/t/a.xlsx"),
+}
 with open(os.path.join(osw, tasks[0]["taskFile"]), "ab") as f:
     f.write(b" ")
 try:
