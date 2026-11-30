@@ -201,7 +201,7 @@ describe("store refusals carry codes, never the value (#919)", () => {
       path: "$.harness{key}",
       message: "refused: ABSOLUTE_PATH",
     });
-    expectNoEcho(flaggedKey, [PLANT, HOST.user], "flagged key");
+    expectNoEcho(flaggedKey, [PLANT, "episode-tester"], "flagged key");
   });
 
   it("an unreferenced, a missing and a mis-hashed blob are refused without their names", () => {
