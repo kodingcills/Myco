@@ -249,7 +249,7 @@ it equal to the gate's `STATE_FILE_LIMIT`.
 | #601 | N5 grade check, N6 evidence default, F6 fault kind, S1, S2, `"DONE"` near-miss | `batch.test.ts` "#601 follow-ups", K15 |
 | K22 | #601 N3: the size cap reaches the reader before it reads; oversized or non-byte results are refused | `bounded-document.test.ts` K22 |
 | K23 | #601 F2 (the tools' part): every guest-document read and write has a hard timeout | `bounded-document.test.ts` K23 |
-| K24 | #601 N1/F3: `close()` drains every in-flight operation before capture; an undrained close is `TOOLS_DRAIN_FAILED`; a write that outlived its call is `TOOLS_WRITE_TIMEOUT_FAILED`, logged `ok: "unknown"`, including when the call times out during the drain | `bounded-document.test.ts` K24, D1, D2, D3 |
+| K24 | #601 N1/F3: `close()` drains every in-flight operation before capture; an undrained close is `TOOLS_DRAIN_FAILED`; a write that outlived its call is `TOOLS_WRITE_TIMEOUT_FAILED`, logged `ok: "unknown"`, including when the call times out during the drain; a later successful write never clears it, every write tool sets it, and both codes apply on the retry attempt (#968) | `bounded-document.test.ts` K24, D1, D2, D3; `d1-guarantee.test.ts` D4, D5, D6 |
 
 ## Not built here (follow-ups)
 
