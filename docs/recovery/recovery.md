@@ -180,9 +180,11 @@ another combination.
   batch is reported as halted (with `frozen`, `evidence: false`, `shown: false`). Otherwise it
   runs `recoveryBar` unchanged and reports `shown`: true only for evidence on a frozen,
   confirmatory pre-registration with no lead ruling pending and a passing bar. Otherwise
-  `shown` and `bar.passes` are false and `notShown` names each reason (`PLUMBING`, `DRAFT`,
-  `LEAD_RULING_PENDING`, `EXPLORATORY`, `UNDERPOWERED`, `P_ABOVE_ALPHA`); the statistics are
-  reported unchanged. `LEAD_RULING_PENDING` exits 1 (#652).
+  `shown` and `bar.passes` are false and `notShown` names each reason (`PLUMBING`, `SIMULATED`,
+  `DRAFT`, `LEAD_RULING_PENDING`, `EXPLORATORY`, `UNDERPOWERED`, `P_ABOVE_ALPHA`); the statistics
+  are reported unchanged. `SIMULATED` means the shared guard counted a pack or row as not a
+  measured real run (#936, #1004); `evidence` and `bar.evidence` are then false.
+  `LEAD_RULING_PENDING` exits 1 (#652).
 
 ## Separation from the gate (spec §1.2)
 

@@ -19,9 +19,18 @@
  *    `false`. An absent, `false`, malformed or unknown provenance, a `simulated` marker that
  *    is anything else, or a disagreement with the file makes the row a labelled diagnostic,
  *    never counted; a file that is not a measured scripted or real file makes every row a
- *    diagnostic. No switch, flag, environment variable or config can make such a row count:
- *    the guard reads nothing but its input. Any diagnostic row, or any such file, blocks
- *    "shown". Code `SIMULATED` (spec §3 item 5: simulated rows are never evidence).
+ *    diagnostic. No switch, flag, environment variable or config can make such a row count
+ *    (lead ruling, #1004: simulated never counts, and there is no switch). Any diagnostic row,
+ *    or any such file, blocks "shown". Code `SIMULATED` (spec §3 item 5: simulated rows are
+ *    never evidence).
+ *
+ * **What the guard reads.** Its input (only the documented members of the input, the
+ * pre-registration's pending lists, each pack, each file and each row), and otherwise only
+ * state nothing can change: this module's string and number constants, its two frozen lists
+ * (`PENDING_LIST_FIELDS`, `COUNTED_PROVENANCES`), its regular-expression literal, calls to its
+ * own functions, and five built-ins (`Object.hasOwn`, `Object.freeze`, `Array.isArray`,
+ * `JSON.stringify`, `String`) and the value `undefined`. `test/capability/analysis-guard.test.ts` (G5) pins exactly that
+ * read surface from the source, and a recording proxy pins the members of the input it reads.
  * 3. **Pre-registration hash.** A pack is refused (nothing may be computed or decided) unless
  *    the hash it records equals the pre-registration's hash AND the pre-registration
  *    committed at the pack's frozen commit hashes to the same value (spec §3 item 2). The
@@ -52,14 +61,14 @@ export const GUARD_EXIT_LEAD_RULING_PENDING = 3;
  * `ratification.pending`; track V names its list `proposedPendingLeadRuling`). Every list
  * present is read; one that is present but not a list is itself pending.
  */
-export const PENDING_LIST_FIELDS = [
+export const PENDING_LIST_FIELDS = Object.freeze([
   "leadRulingPending",
   "leadRulingsPending",
   "pendingRulings",
   "pending",
   "proposedPendingLeadRuling",
   "ratification.pending",
-] as const;
+] as const);
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 

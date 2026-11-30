@@ -11,6 +11,7 @@
  *  G4 the guard imports nothing (in particular nothing from src/gate).
  */
 import { readFileSync } from "node:fs";
+import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 import * as guardModule from "../../src/capability/analysis-guard.ts";
 import {
@@ -86,6 +87,52 @@ const SWITCH_NAMES = [
   "ALLOW_SIMULATED",
   "SIMULATED",
 ] as const;
+/** G5: every member read in the guard's source (#1004). */
+const EXPECTED_MEMBER_READS: string[] = [
+  // Built-ins and this module's frozen lists and regular-expression literal.
+  "Array.isArray",
+  "COUNTED_PROVENANCES.join",
+  "JSON.stringify",
+  "Object.freeze",
+  "Object.hasOwn",
+  "PENDING_LIST_FIELDS.join",
+  "SHA256_HEX.test",
+  // The input and what the guard builds from it, inside its functions.
+  "cur[step]",
+  "fileProblems.length",
+  "fileProblems.push",
+  "guard.mayShow",
+  "guard.refused",
+  "hashProblems.length",
+  "hashProblems.map",
+  "hashProblems.push",
+  "input.packs",
+  "input.prereg",
+  "input.preregHash",
+  "input.rows",
+  "item.field",
+  "item.id",
+  "list.map",
+  "o[key]",
+  "out.push",
+  "pack.committedHash",
+  "pack?.file",
+  "pack?.recordedHash",
+  "packs.forEach",
+  "packs.length",
+  "packs.map",
+  "path.split",
+  "pending.join",
+  "pending.length",
+  "provenances.every",
+  "provenances[0]",
+  "reasons.length",
+  "reasons.push",
+  "row.simulated",
+  "rows.flatMap",
+  "simulatedRows.length",
+  "{present,value:list}=member(prereg,field)",
+].sort();
 const ROW_REASON = (n: number) =>
   `SIMULATED: ${n} row(s) without a measured scripted or real provenance; simulated rows are never evidence`;
 
@@ -557,14 +604,20 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
         const keys = { input: new Set<string>(), pack: new Set<string>() };
         const fileKeys = new Set<string>();
         const rowKeys = new Set<string>();
+        // #1004 (round-3 X3 on #939): the pre-registration, and the object track M keeps its
+        // list under, are behind the proxy too.
+        const preregKeys = new Set<string>();
+        const ratificationKeys = new Set<string>();
         const build = (withFlags: boolean) => {
           const extra = withFlags ? FLAGS : {};
           const file = recording({ simulated: false, provenance: p, ...extra }, fileKeys);
           const r = recording({ ...row, ...extra }, rowKeys);
           const pack = recording({ recordedHash: H, committedHash: H, file, ...extra }, keys.pack);
+          const ratification = recording({ pending: [], ...extra }, ratificationKeys);
+          const prereg = recording({ leadRulingPending: [], ratification, ...extra }, preregKeys);
           return recording(
             {
-              prereg: { leadRulingPending: [] },
+              prereg,
               preregHash: H,
               packs: [pack],
               rows: [r, { provenance: p }],
@@ -585,10 +638,215 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
           expect(["recordedHash", "committedHash", "file"], `pack.${k}`).toContain(k);
         for (const k of fileKeys) expect(["simulated", "provenance"], `file.${k}`).toContain(k);
         for (const k of rowKeys) expect(["simulated", "provenance"], `row.${k}`).toContain(k);
+        const PENDING_HEADS = [
+          "leadRulingPending",
+          "leadRulingsPending",
+          "pendingRulings",
+          "pending",
+          "proposedPendingLeadRuling",
+          "ratification",
+        ];
+        for (const k of preregKeys) expect(PENDING_HEADS, `prereg.${k}`).toContain(k);
+        for (const k of ratificationKeys) expect(["pending"], `ratification.${k}`).toContain(k);
         // And it does read what it must, so the proxy is really in the path.
         expect([...fileKeys].sort(), why).toEqual(["provenance", "simulated"]);
         expect(rowKeys.has("provenance"), why).toBe(true);
+        expect([...preregKeys].sort(), why).toEqual([...PENDING_HEADS].sort());
+        expect([...ratificationKeys], why).toEqual(["pending"]);
       }
+  });
+
+  it("the pending-list names are frozen: no importer can add a name that switches a rule (#1004)", () => {
+    expect(Object.isFrozen(guardModule.PENDING_LIST_FIELDS)).toBe(true);
+    expect(() => (guardModule.PENDING_LIST_FIELDS as unknown as string[]).push("x")).toThrow();
+    expect(guardModule.PENDING_LIST_FIELDS.length).toBe(6);
+  });
+});
+
+/**
+ * G5 (#1004; round-3 D1 on #939, lead ruling: simulated never counts and there is no switch).
+ * The guard's whole read surface, taken from its source with the TypeScript parser. Apart from
+ * its input (whose members the recording proxy above pins), the guard may read only state that
+ * nothing can change. Every member read in the source, every use of a module-level name that is
+ * not a call or a string or number constant, and every use of a global are listed here exactly,
+ * so a new read anywhere (`rowCounts.countAll`, `PENDING_LIST_FIELDS.includes(…)`,
+ * `({}).countSimulated`, `input.prereg.countSimulated`, a global) fails this test.
+ */
+describe("G5: the guard's read surface, from its source (#1004)", () => {
+  const text = readFileSync(CAPABILITY_ANALYSIS_GUARD_PATH, "utf8");
+  const sf = ts.createSourceFile(
+    CAPABILITY_ANALYSIS_GUARD_PATH,
+    text,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  const squash = (s: string) => s.replace(/\s+/g, "");
+
+  const inType = (n: ts.Node): boolean => {
+    for (let p: ts.Node | undefined = n.parent; p !== undefined; p = p.parent)
+      if (ts.isTypeNode(p) || ts.isInterfaceDeclaration(p) || ts.isTypeAliasDeclaration(p))
+        return true;
+    return false;
+  };
+  const unwrap = (e: ts.Expression): ts.Expression =>
+    ts.isAsExpression(e) || ts.isParenthesizedExpression(e) ? unwrap(e.expression) : e;
+
+  // Module-level value names, split into string or number constants and functions.
+  const moduleNames = new Set<string>();
+  const constants = new Set<string>();
+  const functions = new Set<string>();
+  for (const st of sf.statements) {
+    if (ts.isFunctionDeclaration(st) && st.name) {
+      moduleNames.add(st.name.text);
+      functions.add(st.name.text);
+    }
+    if (ts.isVariableStatement(st))
+      for (const d of st.declarationList.declarations) {
+        if (!ts.isIdentifier(d.name)) continue;
+        moduleNames.add(d.name.text);
+        const init = d.initializer ? unwrap(d.initializer) : undefined;
+        if (init && (ts.isStringLiteral(init) || ts.isNumericLiteral(init)))
+          constants.add(d.name.text);
+        if (init && ts.isArrowFunction(init)) functions.add(d.name.text);
+      }
+  }
+
+  const locals = new Set<string>();
+  const forbidden: string[] = [];
+  const members: string[] = [];
+  const moduleUses: string[] = [];
+  const globalUses: string[] = [];
+
+  const useOf = (id: ts.Identifier): string => {
+    const p = id.parent;
+    if (ts.isPropertyAccessExpression(p) && p.expression === id) return `${id.text}.${p.name.text}`;
+    if (ts.isForOfStatement(p) && p.expression === id) return `for (… of ${id.text})`;
+    if (ts.isCallExpression(p) && p.expression === id) return `${id.text}(…)`;
+    if (ts.isCallExpression(p)) return `${squash(p.expression.getText())}(${id.text})`;
+    return `${id.text} in ${ts.SyntaxKind[p.kind]}`;
+  };
+
+  const isDeclName = (id: ts.Identifier): boolean => {
+    const p = id.parent;
+    return (
+      ((ts.isVariableDeclaration(p) ||
+        ts.isFunctionDeclaration(p) ||
+        ts.isParameter(p) ||
+        ts.isPropertyAssignment(p) ||
+        ts.isPropertySignature(p) ||
+        ts.isInterfaceDeclaration(p) ||
+        ts.isTypeAliasDeclaration(p)) &&
+        p.name === id) ||
+      (ts.isPropertyAccessExpression(p) && p.name === id) ||
+      (ts.isBindingElement(p) && (p.name === id || p.propertyName === id))
+    );
+  };
+
+  /** Destructuring is allowed only of what one of the guard's own functions returns. */
+  const ownCallResult = (pattern: ts.Node): boolean => {
+    const d = pattern.parent;
+    if (!ts.isVariableDeclaration(d) || d.initializer === undefined) return false;
+    const init = unwrap(d.initializer);
+    return (
+      ts.isCallExpression(init) &&
+      ts.isIdentifier(init.expression) &&
+      functions.has(init.expression.text)
+    );
+  };
+
+  const walkDecls = (n: ts.Node): void => {
+    if (ts.isBindingElement(n) && ts.isIdentifier(n.name)) locals.add(n.name.text);
+    if ((ts.isParameter(n) || ts.isVariableDeclaration(n)) && ts.isIdentifier(n.name)) {
+      const topLevel = ts.isVariableDeclaration(n) && n.parent.parent.parent === sf;
+      if (!topLevel) locals.add(n.name.text);
+    }
+    ts.forEachChild(n, walkDecls);
+  };
+  walkDecls(sf);
+
+  const visit = (n: ts.Node): void => {
+    if (inType(n)) return;
+    if (
+      n.kind === ts.SyntaxKind.ThisKeyword ||
+      n.kind === ts.SyntaxKind.SuperKeyword ||
+      (ts.isObjectBindingPattern(n) && !ownCallResult(n)) ||
+      ts.isArrayBindingPattern(n) ||
+      ts.isDeleteExpression(n) ||
+      ts.isNewExpression(n) ||
+      ts.isWithStatement(n) ||
+      ts.isMetaProperty(n) ||
+      ts.isSpreadAssignment(n) ||
+      ts.isTaggedTemplateExpression(n) ||
+      ts.isClassLike(n) ||
+      ts.isGetAccessor(n) ||
+      ts.isSetAccessor(n) ||
+      (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) ||
+      (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InKeyword)
+    )
+      forbidden.push(`${ts.SyntaxKind[n.kind]}: ${squash(n.getText())}`);
+    if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n))
+      members.push(squash(n.getText()));
+    // A destructuring reads members too: its exact text joins the inventory.
+    if (ts.isObjectBindingPattern(n)) members.push(squash(n.parent.getText()));
+    if (ts.isIdentifier(n) && !isDeclName(n)) {
+      const name = n.text;
+      if (locals.has(name)) {
+        // a parameter or a variable declared inside a function: derived from the input
+      } else if (moduleNames.has(name)) {
+        const p = n.parent;
+        const called = ts.isCallExpression(p) && p.expression === n;
+        if (!constants.has(name) && !(called && functions.has(name))) moduleUses.push(useOf(n));
+      } else globalUses.push(useOf(n));
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+
+  const uniq = (xs: string[]) => [...new Set(xs)].sort();
+
+  it("parses: the walk sees the guard's functions and members (not vacuous)", () => {
+    expect(functions.has("guardCapabilityAnalysis")).toBe(true);
+    expect(functions.has("rowCounts")).toBe(true);
+    expect(members.length).toBeGreaterThan(40);
+  });
+
+  it("no local name shadows a module-level name (so the name-based reading is sound)", () => {
+    expect([...locals].filter((n) => moduleNames.has(n))).toEqual([]);
+  });
+
+  it("no form that reads hidden state: this, in, destructuring, delete, new, spread of an object, accessors, classes", () => {
+    expect(forbidden).toEqual([]);
+  });
+
+  it("module-level names are read only as constants, calls, or these exact frozen uses", () => {
+    expect(uniq(moduleUses)).toEqual(
+      [
+        "COUNTED_PROVENANCES.join",
+        "PENDING_LIST_FIELDS.join",
+        "SHA256_HEX.test",
+        "for (… of PENDING_LIST_FIELDS)",
+        "list.map(describePending)",
+      ].sort(),
+    );
+  });
+
+  it("globals are read only as these five built-ins and the value undefined", () => {
+    expect(uniq(globalUses)).toEqual(
+      [
+        "Array.isArray",
+        "JSON.stringify",
+        "Object.freeze",
+        "Object.hasOwn",
+        "String(…)",
+        "undefined in PropertyAssignment",
+        "undefined in ConditionalExpression",
+      ].sort(),
+    );
+  });
+
+  it("every member read in the source is one of these, exactly (a new read is a new line here)", () => {
+    expect(uniq(members)).toEqual(EXPECTED_MEMBER_READS);
   });
 });
 

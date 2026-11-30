@@ -94,6 +94,54 @@ interface Driver {
   make(): { file: Obj; rows: Obj[] };
   /** `shown` is the track's own verdict: true only when its analysis said "shown". */
   run(file: Obj, rows: Obj[]): { files: unknown[]; rows: unknown[]; shown: boolean };
+  /**
+   * W5 (#1004): the track's report, in the strongest mode it has (evidence mode where the track
+   * has one: K against a frozen pre-registration, R with `evidence`). `reportMake` builds the
+   * measured input for that mode (default `make`).
+   */
+  report(file: Obj, rows: Obj[]): Report;
+  reportMake?(): { file: Obj; rows: Obj[] };
+  /** True when the track's report can say `evidence: true` (K and R); W5's control needs it. */
+  readonly claimsEvidence: boolean;
+}
+
+/** A track's report, read the same way for every track (W5). */
+interface Report {
+  /** The track refused the input (threw, or reported a refusal): nothing was decided. */
+  readonly refused: boolean;
+  /** The track's own verdict said "shown". */
+  readonly shown: boolean;
+  /** The track's OWN not-shown reasons or refusals (not the guard's echo under `guard`). */
+  readonly reasons: readonly string[];
+  /** The whole report, scanned for any `evidence: true`. */
+  readonly raw: unknown;
+}
+
+/** Run a track's report; a throw is a refusal whose reason is its message. */
+function reportOf<T>(f: () => T, read: (r: T) => Omit<Report, "raw">): Report {
+  try {
+    const r = f();
+    return { ...read(r), raw: r };
+  } catch (e) {
+    return {
+      refused: true,
+      shown: false,
+      reasons: [String((e as Error)?.message ?? e)],
+      raw: null,
+    };
+  }
+}
+
+/** Every own member named `evidence` or `r1Evidence`, anywhere in the report, that is true. */
+function evidenceClaims(v: unknown, path = "report", out: string[] = []): string[] {
+  if (Array.isArray(v)) {
+    for (const [i, x] of v.entries()) evidenceClaims(x, `${path}[${i}]`, out);
+  } else if (typeof v === "object" && v !== null)
+    for (const [k, x] of Object.entries(v)) {
+      if ((k === "evidence" || k === "r1Evidence") && x === true) out.push(`${path}.${k}`);
+      evidenceClaims(x, `${path}.${k}`, out);
+    }
+  return out;
 }
 
 /** Run a track's analysis and read its own verdict. A refusal or a throw is never "shown". */
@@ -127,23 +175,31 @@ const J: Driver = {
     rows: [0, 1, 2].map((i) => ({ seq: i, simulated: false, provenance: "real" })),
   }),
   run(file, rows) {
-    const prereg = readJson(`${PREREG_DIR}/j-v1/prereg.json`);
-    const hash = jPreregHash(prereg);
     const shown = shownBy(
-      () =>
-        analyzeJV1({
-          prereg,
-          packPreregHash: hash,
-          packPreregCommit: COMMIT,
-          preregHashAtCommit: () => hash,
-          pack: file,
-          rows,
-        }),
+      () => jAnalyse(file, rows),
       (r) => r.verdict === "shown",
     );
     return { files: [file], rows, shown };
   },
+  claimsEvidence: false,
+  report: (file, rows) =>
+    reportOf(
+      () => jAnalyse(file, rows),
+      (r) => ({ refused: !r.computed, shown: r.verdict === "shown", reasons: r.reasons }),
+    ),
 };
+function jAnalyse(file: Obj, rows: Obj[]) {
+  const prereg = readJson(`${PREREG_DIR}/j-v1/prereg.json`);
+  const hash = jPreregHash(prereg);
+  return analyzeJV1({
+    prereg,
+    packPreregHash: hash,
+    packPreregCommit: COMMIT,
+    preregHashAtCommit: () => hash,
+    pack: file,
+    rows,
+  });
+}
 
 const rFixture = () => buildPack({ planner: "claude-sonnet-5-5" });
 const R: Driver = {
@@ -153,25 +209,41 @@ const R: Driver = {
     return { file: b.pack as Obj, rows: [...b.trials, ...b.grades] as Obj[] };
   },
   run(file, rows) {
-    const b = rFixture();
-    const trials = rows.slice(0, b.trials.length);
-    const grades = rows.slice(b.trials.length);
     const shown = shownBy(
-      () =>
-        analyseRPack({
-          prereg: b.prereg,
-          manifest: b.manifest,
-          pack: file,
-          trials,
-          grades,
-          evidence: false,
-          preregHashAtCommit: () => canonicalSha256(b.prereg),
-        }),
+      () => rAnalyse(file, rows, false),
       (r) => r.status === "analysed" && r.barShown,
     );
     return { files: [file], rows, shown };
   },
+  claimsEvidence: true,
+  // R's strongest mode: analysed with --evidence (#936 round 2 found R's defect there).
+  report: (file, rows) =>
+    reportOf(
+      () => rAnalyse(file, rows, true),
+      (r) =>
+        r.status === "refused"
+          ? { refused: true, shown: false, reasons: r.codes }
+          : {
+              refused: false,
+              shown: r.barShown,
+              reasons: [r.label, r.barShown ? null : r.reading].filter(
+                (x): x is string => typeof x === "string",
+              ),
+            },
+    ),
 };
+function rAnalyse(file: Obj, rows: Obj[], evidence: boolean) {
+  const b = rFixture();
+  return analyseRPack({
+    prereg: b.prereg,
+    manifest: b.manifest,
+    pack: file,
+    trials: rows.slice(0, b.trials.length),
+    grades: rows.slice(b.trials.length),
+    evidence,
+    preregHashAtCommit: () => canonicalSha256(b.prereg),
+  });
+}
 
 const P: Driver = {
   measured: "real",
@@ -197,16 +269,29 @@ const P: Driver = {
     };
   },
   run(file, rows) {
-    const prereg = readJson(`${PREREG_DIR}/p-v1/prereg.json`) as PPrereg;
-    const hash = pPreregHash(prereg);
-    const pack = Object.assign(file, { trials: rows }) as unknown as PPack;
     const shown = shownBy(
-      () => analyzePPack(pack, prereg, hash, () => hash),
+      () => pAnalyse(file, rows),
       (r) => r.decision === "shown",
     );
     return { files: [file], rows, shown };
   },
+  claimsEvidence: false,
+  report: (file, rows) =>
+    reportOf(
+      () => pAnalyse(file, rows),
+      (r) => ({
+        refused: r.decision === "refused",
+        shown: r.decision === "shown",
+        reasons: r.reasons,
+      }),
+    ),
 };
+function pAnalyse(file: Obj, rows: Obj[]) {
+  const prereg = readJson(`${PREREG_DIR}/p-v1/prereg.json`) as PPrereg;
+  const hash = pPreregHash(prereg);
+  const pack = Object.assign(file, { trials: rows }) as unknown as PPack;
+  return analyzePPack(pack, prereg, hash, () => hash);
+}
 
 const S: Driver = {
   measured: null,
@@ -215,14 +300,23 @@ const S: Driver = {
     return { file: results, rows: (results.cases as Obj[]).map((c) => ({ ...c })) };
   },
   run(file, rows) {
-    const results = Object.assign(file, { cases: rows });
     const shown = shownBy(
-      () => analyzeSV1(FROZEN, CORPUS, results, mutation(), FROZEN.preregSha256),
+      () => sAnalyse(file, rows),
       (r) => r.verdict === "property holds",
     );
     return { files: [file], rows, shown };
   },
+  claimsEvidence: false,
+  report: (file, rows) =>
+    reportOf(
+      () => sAnalyse(file, rows),
+      (r) => ({ refused: false, shown: r.verdict === "property holds", reasons: r.reasons }),
+    ),
 };
+function sAnalyse(file: Obj, rows: Obj[]) {
+  const results = Object.assign(file, { cases: rows });
+  return analyzeSV1(FROZEN, CORPUS, results, mutation(), FROZEN.preregSha256);
+}
 
 const I: Driver = {
   measured: "real",
@@ -250,21 +344,33 @@ const I: Driver = {
     };
   },
   run(file, rows) {
-    const { prereg, hash } = iPrereg();
-    const pack = Object.assign(file, { rows }) as unknown as IPack;
     const shown = shownBy(
-      () =>
-        analyzeIPack(pack, {
-          prereg,
-          preregSha256: hash,
-          tasks: [],
-          preregHashAtCommit: () => hash,
-        }),
+      () => iAnalyse(file, rows),
       (r) => r.barShown,
     );
     return { files: [file], rows, shown };
   },
+  claimsEvidence: false,
+  report: (file, rows) =>
+    reportOf(
+      () => iAnalyse(file, rows),
+      (r) => ({
+        refused: false,
+        shown: r.barShown,
+        reasons: [...r.refusals, ...(r.status === "shown" ? [] : [r.status])],
+      }),
+    ),
 };
+function iAnalyse(file: Obj, rows: Obj[]) {
+  const { prereg, hash } = iPrereg();
+  const pack = Object.assign(file, { rows }) as unknown as IPack;
+  return analyzeIPack(pack, {
+    prereg,
+    preregSha256: hash,
+    tasks: [],
+    preregHashAtCommit: () => hash,
+  });
+}
 
 /**
  * The K pre-registration's file reader. For the analysis modules k-v1 pins, it answers the
@@ -341,7 +447,103 @@ const K: Driver = {
     );
     return { files: [k, none], rows, shown };
   },
+  claimsEvidence: true,
+  // K's strongest mode: an evidence analysis against a frozen k-v1, with full packs (the
+  // round-3 verdict on #939 found K's D2 only there). The no-recovery pack carries the file.
+  reportMake() {
+    const half = K_TASKS / 2;
+    return {
+      file: kPackFile(),
+      rows: Array.from({ length: K_TASKS }, (_, i) => kRow(i, "no-recovery", i >= half)),
+    };
+  },
+  report(file, rows) {
+    const half = K_TASKS / 2;
+    const kRows = Array.from({ length: K_TASKS }, (_, i) => kRow(i, "K", i < 6 || i >= half));
+    const none = Object.assign(file, { arm: "no-recovery", batch: kBatch(rows) });
+    const k = { ...kPackFile(), arm: "K", batch: kBatch(kRows) };
+    const prereg = kFrozen();
+    return reportOf(
+      () =>
+        analyzeRecoveryPacks({
+          prereg,
+          files: kFrozenFiles,
+          committedPreregHash: () => prereg.preregistrationHash,
+          commitOnMain: () => true,
+          k: k as unknown as RecoveryPack,
+          none: none as unknown as RecoveryPack,
+        }),
+      (r) =>
+        r.status === "analyzed"
+          ? { refused: false, shown: r.shown, reasons: r.notShown }
+          : { refused: false, shown: false, reasons: ["HALTED"] },
+    );
+  },
 };
+const K_TASKS = 90;
+const K_MANIFEST = "a".repeat(64);
+/** k-v1 frozen as a measurement would freeze it (the committed k-v1 is a draft). */
+function kFrozen() {
+  const p = readJson(K_PREREG_PATH);
+  p.status = "frozen";
+  p.pending = [];
+  p.taskSet.manifestSha256 = K_MANIFEST;
+  p.preregistrationHash = kPreregHash(p);
+  return p;
+}
+const kFrozenFiles: PreregFiles = {
+  ...kDisk,
+  sha256: (p) =>
+    p === readJson(K_PREREG_PATH).taskSet.manifestPath ? K_MANIFEST : kDisk.sha256(p),
+};
+const kPackFile = (): Obj => ({
+  schema: "myco.recovery.pack/1",
+  preregistrationHash: kFrozen().preregistrationHash,
+  preregCommit: COMMIT,
+  simulated: false,
+  provenance: "real",
+});
+const kBatch = (r: Obj[]) =>
+  ({
+    status: "complete",
+    rows: r as unknown as RecoveryRow[],
+    harnessAttempts: r.length,
+  }) as BatchResult;
+/** One measured k-v1 row, as `test/recovery/analysis.test.ts` builds them. */
+function kRow(i: number, arm: "K" | "no-recovery", pass: boolean): Obj {
+  return {
+    provenance: "real",
+    schema: "myco.recovery.arm-row/1",
+    taskSetVersion: "ms-long-v1",
+    contrast: "K-vs-nothing",
+    evidence: "never-r1",
+    arm,
+    trialKey: `ms-${i}#${arm}`,
+    taskId: `ms-${i}`,
+    faulted: i % 2 === 0,
+    faultKind: i % 2 === 0 ? "kill-app" : null,
+    simulated: false,
+    plannerModelId: "claude-sonnet-5-5",
+    instructionSha256: "1".repeat(64),
+    fixtureSha256: "2".repeat(64),
+    claim: "done",
+    gate: {
+      called: true,
+      verdict: pass ? "verified" : "refuted",
+      corrections: arm === "K" ? "on" : "off",
+    },
+    accepted: pass,
+    harnessCodes: [],
+    retryBudget: arm === "K" ? 1 : 0,
+    recoveryTools: arm === "K",
+    attempts: 1,
+    stepBudget: 80,
+    steps: 20,
+    elapsedMs: 1,
+    costUsd: 0.1,
+    grade: pass ? "pass" : "fail",
+  };
+}
 
 const V: Driver = {
   measured: "real",
@@ -364,22 +566,34 @@ const V: Driver = {
     };
   },
   run(file, rows) {
-    const loaded = vPrereg();
-    const pack = Object.assign(file, { rows });
     const shown = shownBy(
-      () =>
-        analyseV({
-          prereg: loaded.prereg,
-          preregHash: loaded.preregHash,
-          tasks: loaded.tasks,
-          pack,
-          preregHashAtCommit: () => loaded.preregHash,
-        } as unknown as VBarInput),
+      () => vAnalyse(file, rows),
       (r) => r.decision === "shown",
     );
     return { files: [file], rows, shown };
   },
+  claimsEvidence: false,
+  report: (file, rows) =>
+    reportOf(
+      () => vAnalyse(file, rows),
+      (r) => ({
+        refused: r.decision === "refused",
+        shown: r.decision === "shown",
+        reasons: r.reasons,
+      }),
+    ),
 };
+function vAnalyse(file: Obj, rows: Obj[]) {
+  const loaded = vPrereg();
+  const pack = Object.assign(file, { rows });
+  return analyseV({
+    prereg: loaded.prereg,
+    preregHash: loaded.preregHash,
+    tasks: loaded.tasks,
+    pack,
+    preregHashAtCommit: () => loaded.preregHash,
+  } as unknown as VBarInput);
+}
 
 const M: Driver = {
   measured: "real",
@@ -402,25 +616,37 @@ const M: Driver = {
     };
   },
   run(file, rows) {
-    const loaded = readMPrereg(ROOT);
-    const pack = {
-      meta: file,
-      rows: rows as unknown as RepRow[],
-      storeText: "",
-      gateAuditText: null,
-    } as unknown as RepPack;
     const shown = shownBy(
-      () =>
-        analyzeMPack(pack, {
-          loaded,
-          fileSha256: repoFileSha256(ROOT),
-          readCommitted: () => JSON.stringify(loaded.prereg),
-        }),
+      () => mAnalyse(file, rows),
       (r) => r.result === "shown",
     );
     return { files: [file], rows, shown };
   },
+  claimsEvidence: false,
+  report: (file, rows) =>
+    reportOf(
+      () => mAnalyse(file, rows),
+      (r) => ({
+        refused: r.result === "refused",
+        shown: r.result === "shown",
+        reasons: [...r.refusals, ...r.notShown],
+      }),
+    ),
 };
+function mAnalyse(file: Obj, rows: Obj[]) {
+  const loaded = readMPrereg(ROOT);
+  const pack = {
+    meta: file,
+    rows: rows as unknown as RepRow[],
+    storeText: "",
+    gateAuditText: null,
+  } as unknown as RepPack;
+  return analyzeMPack(pack, {
+    loaded,
+    fileSha256: repoFileSha256(ROOT),
+    readCommitted: () => JSON.stringify(loaded.prereg),
+  });
+}
 
 /** Every adopting track's driver, by pre-registration directory. */
 const DRIVERS: Readonly<Record<string, Driver>> = {
@@ -605,5 +831,59 @@ for (const dir of adopting.filter((d) => Object.hasOwn(DRIVERS, d))) {
           expect(g.simulatedRows).toEqual([]);
         });
     }
+
+    // W5 (#1004; round-3 D2 on #939): what the track REPORTS for a file that is not a measured
+    // run. Never evidence anywhere in the report, never shown, and the track's own not-shown
+    // list names SIMULATED (or the track refused the input outright).
+    const mk = () => (d.reportMake ?? d.make)();
+    const p = d.measured ?? "real";
+    const notEvidence = (what: string, rep: Report) => {
+      expect(evidenceClaims(rep.raw), `${what}: no evidence claim in the report`).toEqual([]);
+      expect(rep.shown, `${what}: the track's own verdict`).toBe(false);
+      expect(rep.reasons.length, `${what}: a not-shown reason`).toBeGreaterThan(0);
+      if (!rep.refused)
+        expect(
+          rep.reasons.some((r) => r.includes("SIMULATED")),
+          `${what}: the track's own reasons name SIMULATED: ${JSON.stringify(rep.reasons)}`,
+        ).toBe(true);
+    };
+
+    if (d.measured !== null)
+      it("W5 control: the measured input reaches the guard and is counted (W5 is not vacuous)", () => {
+        const { file, rows } = mk();
+        calls.length = 0;
+        const rep = d.report(file, rows);
+        expect(calls.length, "the report reaches the shared guard").toBe(1);
+        const g = verdictOf(calls[0] as CapabilityGuardInput);
+        expect(g.provenance).toBe(p);
+        expect(g.simulatedRows).toEqual([]);
+        if (d.claimsEvidence)
+          expect(evidenceClaims(rep.raw).length, "the measured report is evidence").toBeGreaterThan(
+            0,
+          );
+      });
+
+    for (const [name, edit] of FILE_VARIANTS)
+      it(`W5 file: ${name}: the report is never evidence and names SIMULATED`, () => {
+        const { file, rows } = mk();
+        notEvidence(name, d.report(edit(file, p), rows));
+      });
+
+    it("W5 rows: every row declared simulated: the report is never evidence and names SIMULATED", () => {
+      const { file, rows } = mk();
+      const sim = rows.map((r) => ({ ...r, simulated: true }));
+      notEvidence("rows simulated", d.report(file, sim));
+    });
   });
 }
+
+describe("W5 covers every adopter, and every adopter has an evidence-mode report (#1004)", () => {
+  it("K and R, the tracks whose report carries `evidence`, claim it only through W5's control", () => {
+    expect(
+      Object.entries(DRIVERS)
+        .filter(([, d]) => d.claimsEvidence)
+        .map(([dir]) => dir)
+        .sort(),
+    ).toEqual(["k-v1", "r-v1"]);
+  });
+});

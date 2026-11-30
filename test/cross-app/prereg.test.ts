@@ -430,6 +430,31 @@ describe("the shared capability-analysis guard (#652)", () => {
       expect(r.reasons.some((x) => x.startsWith("PROVENANCE_NOT_REAL"))).toBe(false);
     }
   });
+  it("#1004: a pack declared simulated is named SIMULATED on every path, and no component reads shown", () => {
+    const sim = { simulated: true, provenance: "real" };
+    // A winning bar: neither component is shown, and the reason is named.
+    const won = analyze({ ...pack({ pOnly: 8, bOnly: 0 }), ...sim } as PPack);
+    expect(won.decision).toBe("not-shown");
+    expect(won.component1).toBe("not-shown");
+    expect(won.component2).toBe("not-tested");
+    expect(won.reasons.some((x) => x.startsWith("SIMULATED: pack 0"))).toBe(true);
+    // Underpowered: the other reason no longer hides the guard's.
+    const weak = analyze({ ...pack({ pOnly: 1, bOnly: 0 }), ...sim } as PPack);
+    expect(weak.decision).toBe("not-shown");
+    expect(weak.reasons.some((x) => x.startsWith("UNDERPOWERED"))).toBe(true);
+    expect(weak.reasons.some((x) => x.startsWith("SIMULATED: pack 0"))).toBe(true);
+    // A lead ruling pending (the committed p-v1): still named.
+    const h = preregHash(prereg);
+    const pending = analyzePPack(
+      { ...pack({ pOnly: 8, bOnly: 0 }), ...sim, preregSha256: h } as PPack,
+      prereg,
+      h,
+      at(h),
+    );
+    expect(pending.decision).toBe("lead-ruling-pending");
+    expect(pending.reasons[0]).toMatch(/^LEAD_RULING_PENDING/);
+    expect(pending.reasons.some((x) => x.startsWith("SIMULATED: pack 0"))).toBe(true);
+  });
   it("#936 round 2: a pack and every trial all 'scripted' is never shown; only 'real' counts on P", () => {
     const p = pack({ pOnly: 8, bOnly: 0, edit: (t) => ({ ...t, provenance: "scripted" }) });
     const r = analyze({ ...p, provenance: "scripted" } as PPack);

@@ -101,7 +101,7 @@
     "files": {
       "scripts/capability-i-analysis.ts": "47a73895e0c15a69b20410f68d30188c2e282aa34e2d0fb419d25a7ffe3452fa",
       "src/state/i-analysis.ts": "b32e43f4fbefabe91aa6bdef992292bd63738466381c520dea6ffa1269832022",
-      "src/capability/analysis-guard.ts": "0ee642422dabb23fd6a8540172d4a86f21ac04d4c079f56293dacfa79c70fc59",
+      "src/capability/analysis-guard.ts": "1db67e685c956cc00a9d541e66820e362ed7c0ad8f1cb42409e6834b751ce18c",
       "src/state/i-analysis-cli.ts": "7cf673ef7125b00afbd250474377e4eadc0e4537c0364c3649013d343c823308",
       "src/state/prereg.ts": "d401a27e8c212ec84119453b150dd35f4a65473d920280549762ed91d95699ac"
     }

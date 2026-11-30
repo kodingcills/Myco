@@ -165,7 +165,8 @@ describe("A1: drafts and plumbing are never evidence", () => {
     expect(r.status).toBe("analyzed");
     if (r.status !== "analyzed") return;
     expect(r).toMatchObject({ frozen: false, evidence: false, shown: false });
-    expect(r.notShown).toEqual(["PLUMBING", "DRAFT"]);
+    // The plumbing packs are declared simulated, so the guard's rule 2 is named too (#1004).
+    expect(r.notShown).toEqual(["PLUMBING", "SIMULATED", "DRAFT"]);
     expect(r.leadRulingsPending).toEqual([]);
     // 5 discordant, all for K: the statistics pass, but a plumbing draft never "passes" (N1).
     expect(r.bar).toMatchObject({ evidence: false, passes: false, p: 0.03125 });
@@ -183,7 +184,7 @@ describe("A1: drafts and plumbing are never evidence", () => {
       }),
     );
     expect(r).toMatchObject({ status: "analyzed", evidence: false, frozen: true, shown: false });
-    expect(r.status === "analyzed" && r.notShown).toEqual(["PLUMBING"]);
+    expect(r.status === "analyzed" && r.notShown).toEqual(["PLUMBING", "SIMULATED"]);
     expect(r.status === "analyzed" && r.bar.passes).toBe(false);
   });
 });
@@ -456,10 +457,48 @@ describe("the shared capability-analysis guard (#652) decides shown", () => {
       { provenance: "simulated" },
       { provenance: undefined },
     ]) {
-      const base = inputs();
-      const r = analyzeRecoveryPacks({ ...base, none: { ...base.none, ...over } });
-      expect(r.shown, JSON.stringify(over)).toBe(false);
-      expect(r.status === "analyzed" && r.guard.code).toBe("SIMULATED");
+      for (const side of ["k", "none"] as const) {
+        const base = inputs();
+        const r = analyzeRecoveryPacks({ ...base, [side]: { ...base[side], ...over } });
+        const what = `${side} ${JSON.stringify(over)}`;
+        expect(r.status, what).toBe("analyzed");
+        if (r.status !== "analyzed") continue;
+        expect(r.shown, what).toBe(false);
+        expect(r.guard.code, what).toBe("SIMULATED");
+        // #1004 (round-3 D2 on #939): never evidence, and the reason is named.
+        expect(r.evidence, what).toBe(false);
+        expect(r.bar.evidence, what).toBe(false);
+        expect(r.bar.passes, what).toBe(false);
+        expect(r.notShown, what).toEqual(["SIMULATED"]);
+        expect(analysisExitCode(r), what).toBe(0);
+      }
+    }
+  });
+  it("#1004: the same winning packs, declared measured real files, are evidence and shown (control)", () => {
+    const r = analyzeRecoveryPacks(inputs());
+    expect(r).toMatchObject({ evidence: true, shown: true, notShown: [] });
+    expect(r.status === "analyzed" && r.bar.evidence).toBe(true);
+  });
+  it("#1004: a measured scripted pack is never evidence on K (real only)", () => {
+    const base = inputs();
+    const scripted = (p: RecoveryPack): RecoveryPack => ({
+      ...p,
+      provenance: "scripted",
+      batch: complete(
+        (p.batch.rows as RecoveryRow[]).map(
+          (r) => ({ ...r, provenance: "scripted" }) as unknown as RecoveryRow,
+        ),
+      ),
+    });
+    let r: AnalysisResult | null = null;
+    try {
+      r = analyzeRecoveryPacks({ ...base, k: scripted(base.k), none: scripted(base.none) });
+    } catch {
+      // K's own row check refuses it first: never evidence either.
+    }
+    if (r !== null) {
+      expect(r.shown).toBe(false);
+      expect(r.evidence).toBe(false);
     }
   });
   it("a pending list only the guard reads (pendingRulings) keeps a winning bar not shown", () => {

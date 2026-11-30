@@ -28,9 +28,14 @@
  * `shown` is true only when the bar passes AND the run is evidence AND the pre-registration
  * is frozen AND it is confirmatory AND no lead ruling is pending (#652 rule 1). Otherwise
  * `shown` is false, `bar.passes` is false, and `notShown` lists every reason as a code:
- * `PLUMBING`, `DRAFT`, `LEAD_RULING_PENDING`, `EXPLORATORY`, `UNDERPOWERED`, `P_ABOVE_ALPHA`.
- * The statistics (`p`, the discordant counts) are reported unchanged. The command line exits
- * non-zero on `LEAD_RULING_PENDING`.
+ * `PLUMBING`, `SIMULATED`, `DRAFT`, `LEAD_RULING_PENDING`, `EXPLORATORY`, `UNDERPOWERED`,
+ * `P_ABOVE_ALPHA`. The statistics (`p`, the discordant counts) are reported unchanged. The
+ * command line exits non-zero on `LEAD_RULING_PENDING`.
+ *
+ * `SIMULATED` (#936, #1004): the shared guard's rule 2 counted a pack or a row as not a
+ * measured real run (a pack declared simulated, or with an absent, false or unknown marker or
+ * provenance). Such a run is never evidence: `evidence` and `bar.evidence` are then false, as
+ * for plumbing.
  *
  * The shared capability-analysis guard (`src/capability/analysis-guard.ts`, #652) runs after
  * the pack checks and before any decision: `shown` goes through `guardedVerdict`, and the
@@ -56,6 +61,7 @@ const COMMIT = /^[0-9a-f]{40}$/;
 
 export const NOT_SHOWN_CODES = [
   "PLUMBING",
+  "SIMULATED",
   "DRAFT",
   "LEAD_RULING_PENDING",
   "EXPLORATORY",
@@ -223,13 +229,18 @@ export function analyzeRecoveryPacks(inputs: AnalysisInputs): AnalysisResult {
     }
   }
 
-  const bar = recoveryBar(inputs.k.batch, inputs.none.batch, { simulated: plumbing });
+  // Rule 2 of the shared guard (#936): a pack or row that is not a measured real run is never
+  // evidence, whatever this run's plumbing flag says (#1004).
+  const simulated = guard.provenance !== "real" || guard.simulatedRows.length > 0;
+  const computed = recoveryBar(inputs.k.batch, inputs.none.batch, { simulated: plumbing });
+  const bar = simulated ? { ...computed, evidence: false } : computed;
   // K's own reading of what awaits a lead ruling (its `pending` list also holds freeze
   // prerequisites, which are DRAFT, not rulings). The guard reads every `pending` item as
   // pending, so it is the stricter of the two; its blockers are reported under `guard`.
   const open = leadRulingsPending(inputs.prereg);
   const notShown: NotShownCode[] = [];
-  if (plumbing || !bar.evidence) notShown.push("PLUMBING");
+  if (plumbing || !computed.evidence) notShown.push("PLUMBING");
+  if (simulated) notShown.push("SIMULATED");
   if (!check.frozen) notShown.push("DRAFT");
   if (open.length > 0) notShown.push("LEAD_RULING_PENDING");
   if (prereg.designation !== "confirmatory") notShown.push("EXPLORATORY");
@@ -240,7 +251,8 @@ export function analyzeRecoveryPacks(inputs: AnalysisInputs): AnalysisResult {
     status: "analyzed",
     preregistrationHash: hash,
     frozen: check.frozen,
-    // False for plumbing (`simulated: true` above); a draft never reaches here without it.
+    // False for plumbing (`simulated: true` above; a draft never reaches here without it) and
+    // whenever the guard's rule 2 counts a pack or row as not a measured real run.
     evidence: bar.evidence,
     designation: prereg.designation,
     shown,
