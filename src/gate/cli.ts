@@ -11,6 +11,7 @@ import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { writeDemoEpisodes, writeMultiStepDemoEpisodes } from "../episode/demo.ts";
 import { EpisodeStore, type WriteResult } from "../episode/store.ts";
+import { DemoFrameRecorder, gridView, todoView } from "../watch/demo-record.ts";
 import type { GateResult } from "./api.ts";
 import { correctionsEnabled } from "./corrections.ts";
 import { renderDemo, runMockDemo } from "./demo.ts";
@@ -24,6 +25,9 @@ import {
 import { serveStdio } from "./mcp-server.ts";
 import { renderMultiStepDemo, runMultiStepMockDemo } from "./multistep-demo.ts";
 import { builtinTasks, loadTasksFile } from "./tasks.ts";
+
+/** Where a demo writes its runs' replay files, under its output directory (issue #1019). */
+export const DEMO_REPLAY_DIR = "replay";
 
 export const EXIT_VERIFIED = 0;
 export const EXIT_REFUTED = 1;
@@ -52,6 +56,9 @@ operator options (check, mcp):
 exit (check): 0 verified, 1 refuted, 2 uncertain, 3 usage
 exit (mcp):   0 when stdin closes, 3 usage
 exit (demo):  0 when every scenario behaves as expected, 1 otherwise, 3 usage
+
+demo also writes, per run, its frames, timeline manifest and own decision log under
+<out>/replay/<runId>/ (mock, never evidence; replay and clip: docs/gate/replay.md)
 `;
 
 export interface Io {
@@ -206,7 +213,14 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
         }
         // One out dir for the demo and its SIMULATED episodes (docs/data/episode-format.md).
         const outDir = str(flags, "--out") ?? mkdtempSync(join(tmpdir(), "myco-gate-demo-"));
-        const opts = { outDir };
+        // Replay and clip (issue #1019): each run's frames, timeline manifest and own decision
+        // log under <out>/replay/<runId>/, mock only (`src/watch/demo-frames.ts`).
+        const replayDir = join(outDir, DEMO_REPLAY_DIR);
+        const recorder = new DemoFrameRecorder(replayDir);
+        const opts = { outDir, replayDir };
+        io.stderr.write(
+          `replay: frames, timeline and each run's own decision log under ${replayDir} (mock, not evidence)\n`,
+        );
         // Data capture never changes the demo's outcome: a store error is reported, not raised.
         const episodes = (write: (store: EpisodeStore) => WriteResult[]) => {
           try {
@@ -223,7 +237,10 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
         };
         if (family === "calc-multi-step") {
           // TIF-270: multi-step Calc with one retry from the last verified checkpoint.
-          const report = await runMultiStepMockDemo(opts);
+          const report = await runMultiStepMockDemo({
+            ...opts,
+            onFrame: (runId, state) => recorder.draw(runId, gridView(state)),
+          });
           episodes((store) => writeMultiStepDemoEpisodes(report, store));
           io.stdout.write(
             flags.has("--json")
@@ -232,7 +249,10 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
           );
           return report.ok ? 0 : 1;
         }
-        const report = await runMockDemo(opts);
+        const report = await runMockDemo({
+          ...opts,
+          onFrame: (runId, observation) => recorder.draw(runId, todoView(observation)),
+        });
         episodes((store) => writeDemoEpisodes(report, store));
         io.stdout.write(
           flags.has("--json") ? `${JSON.stringify(report, null, 2)}\n` : renderDemo(report),
