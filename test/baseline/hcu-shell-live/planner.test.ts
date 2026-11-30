@@ -23,6 +23,7 @@ import {
   TRIAL_SNAPSHOT as RUNNER_TRIAL_SNAPSHOT,
 } from "../../../src/baseline/hcu-shell-live/runner.ts";
 import { TRIAL_SNAPSHOT } from "../../../src/baseline/hcu-shell-live/snapshot.ts";
+import { rawStdoutReportsApiKeySource } from "../../../src/baseline/hcu-shell-live/subscription-faults.ts";
 import { API_CREDENTIAL_NAMES } from "../../../src/pilot/claude-cli.ts";
 import { ARGV_TEMPLATE, CHILD_ENV_ALLOWLIST, PILOT_MODEL } from "../../../src/pilot/config.ts";
 import {
@@ -315,6 +316,20 @@ describe("auth, credit, billing, quota and usage-limit faults fail closed (round
       expect(out).toContain('\\"apiKeySource\\"');
       expect(codeOf(await haltOf(out, "", 0))).toBe("planner-transport-error");
     });
+  });
+  // #882 round-1 verifier B3 (mutant VG): the raw scan runs only when parseStream returns null.
+  // A parsed stream is judged on its messages' own fields, so a key nested below one is ignored.
+  it("a parsed stream with apiKeySource nested below a message is not an API-key halt", () => {
+    const decision = JSON.stringify({ shell: "cat", path: "C:\\Users\\Public\\a.txt" });
+    for (const nested of [
+      { message: { apiKeySource: "ANTHROPIC_API_KEY" } },
+      { message: { content: [{ type: "tool_use", input: { apiKeySource: null } }] } },
+    ]) {
+      const out = stream(init(), { type: "assistant", ...nested }, result(decision));
+      // The raw scan alone would flag it: the key is a real (unescaped) JSON key in the text.
+      expect(rawStdoutReportsApiKeySource(out)).toBe(true);
+      expect(readPlannerCall(out, "", 0, price).text).toBe(decision);
+    }
   });
   // Round 3 (verifier N4, mutant V8): "any message" means any, not only system/init.
   it.each([

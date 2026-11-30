@@ -883,6 +883,58 @@ describe("a torn ledger tail is closed before the next append (#608 F1)", () => 
     expect(readLedger(dir)[0]).toMatchObject({ type: "header" });
     expect((await run(dir, fakeRun(), { resume: true, maxTrials: 1 })).decided).toBe(2);
   });
+  const markersIn = (dir: string) =>
+    readFileSync(join(dir, LEDGER_FILE), "utf8")
+      .split("\n")
+      .filter((l) => l.includes('"torn-previous-line"')).length;
+  // #882 round-1 verifier B1 (mutants VA, VD): the torn line is closed once, never on every append.
+  it("a clean ledger gets no marker over several resumes; one torn tail gets exactly one", async () => {
+    const dir = tmp();
+    const fake = fakeRun();
+    await run(dir, fake, { maxTrials: 1 });
+    for (let k = 0; k < 2; k++) await run(dir, fake, { resume: true, maxTrials: 1 });
+    expect(readLedger(dir).filter((r) => r.type === "decided")).toHaveLength(3);
+    expect(markersIn(dir)).toBe(0);
+    const path = join(dir, LEDGER_FILE);
+    writeFileSync(path, `${readFileSync(path, "utf8")}{"type":"sta`);
+    // The first resume after the tear closes it, with the run's injected clock (verifier nit).
+    await run(dir, fake, { resume: true, maxTrials: 1, now: () => 4242 });
+    for (let k = 0; k < 2; k++) await run(dir, fake, { resume: true, maxTrials: 1 });
+    expect(readLedger(dir).filter((r) => r.type === "decided")).toHaveLength(6);
+    expect(markersIn(dir)).toBe(1);
+    // The one marker sits right after the torn bytes; every other line is a ledger record.
+    const lines = readFileSync(path, "utf8").trimEnd().split("\n");
+    const torn = lines.indexOf('{"type":"sta');
+    expect(torn).toBeGreaterThan(0);
+    expect(JSON.parse(lines[torn + 1] as string)).toEqual({ type: "torn-previous-line", at: 4242 });
+    for (const [i, l] of lines.entries())
+      if (i !== torn && i !== torn + 1) expect(JSON.parse(l)).toHaveProperty("type");
+  });
+  // #882 round-1 verifier B2 (mutant VE): a complete record torn only before its newline is kept.
+  it("a decided record that lacks only its newline is kept, never re-run, over two resumes", async () => {
+    const dir = tmp();
+    await run(dir, fakeRun(), { maxTrials: 2 });
+    const path = join(dir, LEDGER_FILE);
+    const text = readFileSync(path, "utf8");
+    const at = text.lastIndexOf('{"type":"decided"');
+    const end = text.indexOf("\n", at);
+    const cutRecord = JSON.parse(text.slice(at, end)) as { trialKey: string; taskId: string };
+    writeFileSync(path, text.slice(0, end));
+    const decidedKeys = () =>
+      readLedger(dir).flatMap((r) => (r.type === "decided" ? [r.trialKey] : []));
+    expect(decidedKeys()).toContain(cutRecord.trialKey);
+    for (let k = 1; k <= 2; k++) {
+      const fake = fakeRun();
+      const r = await run(dir, fake, { resume: true, maxTrials: 1 });
+      expect(r.decided).toBe(2 + k);
+      expect(fake.prepared).toHaveLength(1);
+      expect(fake.prepared).not.toContain(cutRecord.taskId);
+      const keys = decidedKeys();
+      expect(keys.filter((key) => key === cutRecord.trialKey)).toHaveLength(1);
+      expect(new Set(keys).size).toBe(keys.length);
+    }
+    expect(markersIn(dir)).toBe(1);
+  });
   it("a non-JSON line that is neither the torn tail nor closed by a marker is corruption", async () => {
     const dir = tmp();
     await run(dir, fakeRun(), { maxTrials: 1 });

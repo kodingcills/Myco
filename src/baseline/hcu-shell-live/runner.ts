@@ -360,8 +360,9 @@ function appendDurable(path: string, record: LedgerRecord): void {
     if (size > 0) {
       const last = Buffer.alloc(1);
       readSync(fd, last, 0, 1, size - 1);
-      if (last[0] !== 0x0a)
-        close = `\n${JSON.stringify({ type: TORN_MARKER_TYPE, at: Date.now() })}\n`;
+      // The marker's time is the record's own (the run's injected `now()`); a header has none.
+      const at = "at" in record ? record.at : Date.now();
+      if (last[0] !== 0x0a) close = `\n${JSON.stringify({ type: TORN_MARKER_TYPE, at })}\n`;
     }
     writeSync(fd, `${close}${JSON.stringify(record)}\n`);
     fsyncSync(fd);
