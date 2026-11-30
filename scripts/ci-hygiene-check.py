@@ -48,6 +48,17 @@ Rules:
                         a matrix the script cannot resolve all match any text, and a job
                         whose name could then render to a required name fails. Names
                         compare case-insensitively, so a case variant also fails.
+                        (#1008) A job GitHub skips (a job-level `if`, a failed or
+                        skipped `need`) reports one check run before its matrix is
+                        applied, so a matrix job or a reusable call also counts for
+                        its skipped name: the bare name, the un-rendered name
+                        template, or ANY parts where neither is certain. Job ids,
+                        names and matrices are read with every plain scalar that
+                        YAML 1.1 (PyYAML) and YAML 1.2 (GitHub) read differently
+                        (`on`, `yes`, `010`, `1_000`, `1e3`, any float or
+                        timestamp) or that carries an explicit tag marked unsure;
+                        an unsure name or job id matches any text and an unsure
+                        matrix is unresolvable.
 
 Exit 0 with `CI HYGIENE OK: ...` when there is no violation, 1 with
 `CI HYGIENE FAILED: <n> violations` otherwise, and 2 when there is nothing to check
@@ -85,6 +96,61 @@ EXTRA_REQUIRED = ("attribution guard",)
 MATRIX_REF = re.compile(r"^\s*matrix\.([A-Za-z0-9_-]+)\s*$", re.IGNORECASE)
 # One unresolved part of a job name: it could render to any text.
 ANY = object()
+
+
+@dataclass(frozen=True)
+class Unsure:
+    """(#1008) A plain scalar whose reading is not certain: YAML 1.1 (PyYAML) and YAML 1.2
+    (GitHub's parser) read it differently, it is a number whose rendering is not certain
+    (a float, `-0`, `+1`, a leading zero, 15 digits or more), or it carries an explicit tag."""
+
+    text: str
+
+    def __str__(self) -> str:
+        return self.text
+
+
+UNSURE_TAG = "tag:myco.invalid,2026:unsure"
+_STR, _BOOL, _NULL, _INT, _FLOAT = (f"tag:yaml.org,2002:{t}" for t in ("str", "bool", "null", "int", "float"))
+# The YAML 1.2 core schema, which GitHub's workflow parser follows for plain scalars.
+_CORE12 = (
+    (_NULL, re.compile(r"^(?:~|null|Null|NULL|)$")),
+    (_BOOL, re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")),
+    (_INT, re.compile(r"^(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$")),
+    (_FLOAT, re.compile(r"^(?:[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?"
+                        r"|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$")),
+)
+# An integer both readings agree on and that renders as written.
+_CANON_INT = re.compile(r"^(?:0|-?[1-9][0-9]{0,13})$")
+
+
+def core12_tag(value: str) -> str:
+    return next((tag for tag, rx in _CORE12 if rx.match(value)), _STR)
+
+
+class Yaml12SureLoader(yaml.SafeLoader):
+    """Reads plain scalars only where YAML 1.1 and YAML 1.2 agree; any other plain scalar,
+    and any scalar with an explicit tag, becomes `Unsure`."""
+
+    def resolve(self, kind, value, implicit):
+        tag = super().resolve(kind, value, implicit)
+        if kind is not yaml.ScalarNode or not implicit[0]:
+            return tag
+        if tag != core12_tag(value):
+            return UNSURE_TAG
+        if tag in (_STR, _BOOL, _NULL) or (tag == _INT and _CANON_INT.match(value)):
+            return tag
+        return UNSURE_TAG
+
+    def compose_scalar_node(self, anchor):
+        explicit = self.peek_event().tag not in (None, "!")
+        node = super().compose_scalar_node(anchor)
+        if explicit:
+            node.tag = UNSURE_TAG
+        return node
+
+
+Yaml12SureLoader.add_constructor(UNSURE_TAG, lambda loader, node: Unsure(str(node.value)))
 
 
 @dataclass
@@ -243,6 +309,15 @@ def holds_expression(value: object) -> bool:
     return isinstance(value, str) and "${{" in value
 
 
+def holds_unsure(value: object) -> bool:
+    """(#1008) True when an `Unsure` scalar appears anywhere in the value, keys included."""
+    if isinstance(value, dict):
+        return any(holds_unsure(k) or holds_unsure(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(holds_unsure(v) for v in value)
+    return isinstance(value, Unsure)
+
+
 def keys_are_ambiguous(matrix: dict, entries: list[dict]) -> bool:
     """True when two matrix keys differ only in letter case (GitHub's contexts ignore case),
     or a key is `include`/`exclude` in other letter case: no reading is certain."""
@@ -279,13 +354,13 @@ def matrix_combos(job: dict) -> list[dict] | None:
     """The job's matrix combinations as GitHub expands them, [{}] for no matrix, or None
     when the matrix is not literal (an expression, or an expression among its values, its
     `include` or its `exclude`), has an `exclude` entry that names no axis, has two keys that
-    differ only in letter case, or has values whose comparison is not certain (see
-    `values_are_ambiguous`). None fails closed: every value is then read as able to render
-    any text."""
+    differ only in letter case, has values whose comparison is not certain (see
+    `values_are_ambiguous`), or holds an `Unsure` scalar (#1008). None fails closed: every
+    value is then read as able to render any text."""
     if "strategy" not in job:
         return [{}]
     strategy = job["strategy"]
-    if not isinstance(strategy, dict):
+    if not isinstance(strategy, dict) or holds_unsure(strategy):
         return None
     if "matrix" not in strategy:
         return [{}]
@@ -382,15 +457,76 @@ def only_matrix_refs(template: str) -> bool:
     return all(body is not None and MATRIX_REF.match(body) for _, _, body in expressions(template))
 
 
-def job_check_runs(jid: str, job: dict, where: str) -> list[CheckRun]:
+def empty_render(template: str) -> list:
+    """The name with every expression rendered as empty text."""
+    parts, pos = [], 0
+    for start, end, _body in expressions(template):
+        parts.append(template[pos:start])
+        pos = end
+    return ["".join(parts) + template[pos:]]
+
+
+def skipped_runs(template: str, job: dict, combos: list[dict] | None, runs: list[CheckRun],
+                 where: str) -> list[CheckRun]:
+    """(#1008) The check run a matrix job or a reusable call reports when GitHub skips it.
+    The job-level `if` is evaluated before the matrix is applied, so a skipped job reports one
+    check run, named before any matrix expansion: a name with no expression is reported bare
+    (no values suffix, no ` / <called job>`). A matrix job named only by `matrix.<key>`
+    references reports the template un-rendered (check run 142048991785 on #978:
+    `viewer verdict budget (${{ matrix.os }})`, skipped); the same name rendered with empty
+    values is not ruled out, so it counts too. Any other expression is ANY. A reading equal
+    to one the job already reports is not counted twice. A plain job's skipped name is its
+    name, which `job_check_runs` already counts."""
+    strategy = job.get("strategy")
+    has_matrix = combos is None or (isinstance(strategy, dict) and "matrix" in strategy)
+    if not has_matrix and "uses" not in job:
+        return []
+    if "${{" not in template:
+        candidates = [[template]]
+    elif has_matrix and only_matrix_refs(template):
+        candidates = [[template], empty_render(template)]
+    else:
+        candidates = [name_parts(template, None)]
+    own = [canonical(r.parts) for r in runs]
+    return [CheckRun(f"{where}, if skipped", c) for c in candidates if canonical(c) not in own]
+
+
+def canonical(parts: list) -> list:
+    """Parts with adjacent text joined, adjacent ANYs merged and empty text dropped: two
+    readings with the same canonical parts match exactly the same names."""
+    out: list = []
+    for p in parts:
+        if p is ANY:
+            if not out or out[-1] is not ANY:
+                out.append(ANY)
+        elif p:
+            if out and out[-1] is not ANY:
+                out[-1] += p
+            else:
+                out.append(p)
+    return out
+
+
+def job_check_runs(jid: object, job: dict, where: str) -> list[CheckRun]:
     """Every check run the job reports. A matrix job whose name has no expression gets its
     combination's values appended as ` (v1, v2)`, as GitHub names it. A reusable-workflow
     call reports `<name> / <called job>`. A missing, null or blank `name` falls back to the
     job id, the reading that keeps the most names in view. A matrix job whose name holds an
     expression other than `matrix.<key>` may or may not get the suffix (not certain), so its
-    name also matches any trailing text."""
+    name also matches any trailing text. A matrix job or reusable call also reports its
+    skipped name (`skipped_runs`). A job whose own keys, name or job id (when it names the
+    job) hold an `Unsure` scalar, or whose name is not text, could report any name (#1008)."""
     name = job.get("name")
-    template = jid if name is None or not str(name).strip() else str(name)
+    if any(isinstance(k, Unsure) for k in job):
+        return [CheckRun(where, [ANY])]
+    if name is None or (isinstance(name, str) and not name.strip()):
+        if not isinstance(jid, str):
+            return [CheckRun(where, [ANY])]
+        template = jid
+    elif isinstance(name, str):
+        template = name
+    else:
+        return [CheckRun(where, [ANY])]
     combos = matrix_combos(job)
     templated = "${{" in template
     if combos is None:  # an unresolvable matrix: every value is unknown
@@ -412,7 +548,7 @@ def job_check_runs(jid: str, job: dict, where: str) -> list[CheckRun]:
     if "uses" in job:
         for run in runs:
             run.parts = run.parts + [" / ", ANY]
-    return runs
+    return runs + skipped_runs(template, job, combos, runs, where)
 
 
 def load_required(root: str) -> list[str]:
@@ -506,13 +642,34 @@ def check_workflow(path: str, rel: str, res: Result, runs: list[CheckRun]) -> No
         if not isinstance(job, dict):
             res.add("runner", where, "job is not a mapping")
             continue
-        runs += job_check_runs(str(jid), job, where)
         check_job_permissions(job, where, res)
         check_runner(job, where, res)
         if "uses" in job:
             check_uses(job["uses"], where, res)
         check_steps(job.get("steps"), where, res)
     check_pin_comments(text, rel, res)
+    runs += workflow_check_runs(text, rel)
+
+
+def workflow_check_runs(text: str, rel: str) -> list[CheckRun]:
+    """(#1008) Every check run the workflow's jobs report, read from a YAML 1.2-sure parse
+    (`Yaml12SureLoader`), so no YAML 1.1 reading of a job id, name or matrix is trusted."""
+    try:
+        doc = yaml.load(text, Loader=Yaml12SureLoader)  # noqa: S506 (a SafeLoader subclass)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{rel}: does not parse: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise ValueError(f"{rel}: not a mapping")
+    # An unsure top-level key other than `on` (a YAML 1.1 merge key `<<`, say) could carry
+    # jobs this parse does not see: any name could then be reported.
+    if any(isinstance(k, Unsure) and k.text != "on" for k in doc):
+        return [CheckRun(rel, [ANY])]
+    jobs = doc.get("jobs")
+    runs: list[CheckRun] = []
+    for jid, job in (jobs if isinstance(jobs, dict) else {}).items():
+        if isinstance(job, dict):
+            runs += job_check_runs(jid, job, f"{rel} job {jid}")
+    return runs
 
 
 def check_action(path: str, rel: str, res: Result) -> None:

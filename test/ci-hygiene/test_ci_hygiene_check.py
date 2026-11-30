@@ -405,9 +405,13 @@ class RequiredCheckUnique(unittest.TestCase):
         self.assertEqual((code, res.violations), (0, []))
 
     def test_a_reusable_call_reports_name_slash_called_job(self):
-        # A reusable-workflow call job reports `<name> / <called job>`, never the bare name.
-        code, res, _ = check_tree({"ci.yml": mutate("  call:\n", "  call:\n    name: lint\n")})
-        self.assertEqual((code, res.violations), (0, []))
+        # A reusable-workflow call job that runs reports `<name> / <called job>`. Skipped, it
+        # reports its bare name (#1008 B3), so a call named `lint` is a second source.
+        runs = chk.job_check_runs("call", {"name": "lint", "uses": "o/r/.github/workflows/w.yml@x"}, "w")
+        self.assertEqual([r.text() for r in runs], ["lint / <any>", "lint"])
+        self.assertEqual(runs[1].where, "w, if skipped")
+        v = self.assertDuplicate({"ci.yml": mutate("  call:\n", "  call:\n    name: lint\n")}, "lint")
+        self.assertIn("job call, if skipped ('lint')", v)
 
     def test_a_required_name_no_job_reports_fails(self):
         v = self.assertDuplicate({"ci.yml": mutate("  lint:\n", "  lint2:\n")}, "lint")
@@ -631,6 +635,111 @@ class RequiredCheckUnique(unittest.TestCase):
                                           "extra.yml": matrix_job("check (${{ matrix.os }})", matrix)},
                                          "check (ubuntu-latest)")
                 self.assertIn("could be by 1 more", v)
+
+    # #1008 (the #978 round-3 verdict, B3 and B4).
+
+    def test_a_skipped_matrix_job_reports_its_bare_name(self):
+        # B3: the job-level `if` is evaluated before the matrix is applied, so a skipped matrix
+        # job reports one check run under its name before expansion: here the bare name.
+        skipped = matrix_job("check (ubuntu-latest)", "        v: [1]\n").replace(
+            "    strategy:\n", "    if: github.event_name == 'workflow_dispatch'\n    strategy:\n")
+        shapes = {
+            "verifier's shape": skipped,
+            "no if": matrix_job("check (ubuntu-latest)", "        v: [1]\n"),
+            "unresolvable matrix": matrix_job("check (ubuntu-latest)",
+                                              "        v: ${{ fromJSON(needs.a.outputs.m) }}\n"),
+            "every combination excluded": matrix_job("check (ubuntu-latest)",
+                                                     "        v: [1]\n        exclude:\n          - v: 1\n"),
+            "unnamed, job id": matrix_job(None, "        v: [1]\n", jid="lint"),
+        }
+        for shape, wf in shapes.items():
+            with self.subTest(shape=shape):
+                target = "lint" if shape == "unnamed, job id" else "check (ubuntu-latest)"
+                v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, target)
+                self.assertIn("job fake, if skipped" if shape != "unnamed, job id" else "job lint, if skipped", v)
+        self.assertEqual([r.text() for r in chk.job_check_runs("j", {"name": "n", "strategy": {"matrix": {"v": [1]}}}, "w")],
+                         ["n (1)", "n"])
+
+    def test_a_skipped_matrix_job_named_by_matrix_references_reports_the_template(self):
+        # B3: check run 142048991785 on #978 is `viewer verdict budget (${{ matrix.os }})`,
+        # skipped. The template, and the empty rendering, are counted; neither is a required
+        # name, so this repo's `check-macos` and `viewer-perf` jobs still pass.
+        runs = chk.job_check_runs("j", {"name": "check (${{ matrix.os }})",
+                                        "strategy": {"matrix": {"os": ["windows-2022"]}}}, "w")
+        self.assertEqual([r.text() for r in runs],
+                         ["check (windows-2022)", "check (${{ matrix.os }})", "check ()"])
+        code, res, _ = check_tree({"ci.yml": CLEAN, "extra.yml": matrix_job("check (${{ matrix.os }})",
+                                                                             "        os: [windows-2022]\n")})
+        self.assertEqual(unique_violations(res), [])
+        # The empty rendering can be a required name: refused.
+        wf = matrix_job("check (ubuntu-latest)${{ matrix.v }}", "        v: [x]\n")
+        v = self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+        self.assertIn("if skipped ('check (ubuntu-latest)')", v)
+        # Any other expression in a skipped matrix job's name is ANY.
+        wf = matrix_job("${{ inputs.n }}", "        v: [x]\n")
+        self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)")
+
+    def test_a_skipped_job_without_a_matrix_is_counted_once(self):
+        # A plain job's skipped name is its name: no second run for the same job.
+        self.assertEqual(len(chk.job_check_runs("lint", {"runs-on": "ubuntu-latest"}, "w")), 1)
+        # A reading that matches the same names as one already counted is not counted twice.
+        runs = chk.job_check_runs("j", {"name": "${{ inputs.a }}", "strategy": {"matrix": {"v": [1]}}}, "w")
+        self.assertEqual(len(runs), 1)
+
+    def test_yaml_1_1_scalars_never_merge_values_github_keeps_apart(self):
+        # B4: PyYAML reads `on` as true, `010` as 8 and `1_000` as 1000; GitHub (YAML 1.2)
+        # reads `on` as text, `010` as 10 and `1_000` as text. Each matrix is unresolvable.
+        shapes = {
+            "on vs true": "        os: [ubuntu-latest]\n        f: [true]\n        exclude:\n          - f: on\n",
+            "010 vs 8": "        os: [ubuntu-latest]\n        n: [8]\n        exclude:\n          - n: 010\n",
+            "1_000 vs 1000": "        os: [ubuntu-latest]\n        n: [1000]\n        exclude:\n          - n: 1_000\n",
+            "include on vs true": "        os: [windows-2022]\n        f: [true]\n        include:\n"
+                                  "          - f: on\n            os: ubuntu-latest\n"
+                                  "          - f: true\n            os: windows-2022\n",
+            "1e3 vs 1000": "        os: [ubuntu-latest]\n        n: [1000]\n        exclude:\n          - n: 1e3\n",
+        }
+        for shape, matrix in shapes.items():
+            with self.subTest(shape=shape):
+                v = self.assertDuplicate({"ci.yml": CLEAN,
+                                          "extra.yml": matrix_job("check (${{ matrix.os }})", matrix)},
+                                         "check (ubuntu-latest)")
+                self.assertIn("could be by", v)
+        # Quoted, the same values are read exactly: `'on'` is not `true`, so ubuntu is kept.
+        wf = matrix_job("check (${{ matrix.os }})",
+                        "        os: [ubuntu-latest]\n        f: [true]\n        exclude:\n          - f: 'on'\n")
+        self.assertIn("reported by 2 check runs, could be by 0 more",
+                      self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "check (ubuntu-latest)"))
+
+    def test_the_yaml_1_2_sure_loader_marks_every_disputed_plain_scalar(self):
+        def read(text: str) -> object:
+            return chk.yaml.load(text, Loader=chk.Yaml12SureLoader)
+        for text in ("on", "off", "yes", "No", "010", "0o7", "0x1F", "1_000", "1e3", "1.0", ".5",
+                     "-0", "+1", "1:30", "2026-11-30", "<<", "=", "123456789012345", "!!str x", "!!int 1",
+                     ".inf"):
+            with self.subTest(text=text):
+                self.assertEqual(read(f"k: {text}\n"), {"k": chk.Unsure(text.removeprefix("!!str ").removeprefix("!!int "))})
+        for text, value in (("ubuntu-latest", "ubuntu-latest"), ("true", True), ("False", False), ("null", None),
+                            ("~", None), ("0", 0), ("12", 12), ("-3", -3), ("'on'", "on"), ('"010"', "010")):
+            with self.subTest(text=text):
+                self.assertEqual(read(f"k: {text}\n"), {"k": value})
+        self.assertEqual(read("on: x\n"), {chk.Unsure("on"): "x"})
+
+    def test_an_unsure_job_id_name_or_job_key_could_report_any_name(self):
+        # B4 for the other places a reported name comes from.
+        shapes = {
+            "unsure name": green("x").replace("    name: \"x\"\n", "    name: yes\n"),
+            "number name": green("x").replace("    name: \"x\"\n", "    name: 5\n"),
+            "unsure job id": green("x").replace("    name: \"x\"\n", "").replace("  fake:\n", "  yes:\n"),
+            "merge key in a job": green("x").replace("    name: \"x\"\n", "    <<: {name: lint}\n"),
+            "merge key at the top": green("x") + "<<: {}\n",
+        }
+        for shape, wf in shapes.items():
+            with self.subTest(shape=shape):
+                self.assertDuplicate({"ci.yml": CLEAN, "extra.yml": wf}, "lint")
+        # A non-text value elsewhere in a job, or a quoted name, changes nothing.
+        wf = green("x").replace("    name: \"x\"\n", "    name: 'yes'\n    timeout-minutes: 1.5\n")
+        code, res, _ = check_tree({"ci.yml": CLEAN, "extra.yml": wf})
+        self.assertEqual(unique_violations(res), [])
 
     def test_a_missing_or_malformed_required_list_is_an_error_not_a_pass(self):
         for required in (None, "{not json", "[]", '{"required": []}', '{"required": "lint"}',
