@@ -326,7 +326,9 @@ start hitting limits, raise `--delay-s`. Override per invocation with `--concurr
   both; an error result: its text, its `errors` (a string, an array's strings, or the
   `message` of an array's objects, since #804 round 2) and stderr; a non-zero or null exit; a
   structured error; and, since #657, a `success` result that reports a non-empty `errors`
-  field, which the CLI only puts on error subtypes). Since #804 round 3 each of those fields
+  field, which the CLI only puts on error subtypes; and, since #993, a `--verbose` run with an
+  earlier result event that is not clean, or with `errors` on another message or under a
+  `message`, whose texts are classified as more fields). Since #804 round 3 each of those fields
   is classified on its own, so one field's text never runs into the next (`errors: "rate"`
   beside stderr `limit reached` is the usage quota, not "rate limit reached"), and so is
   each joined text the classifier read before #804; the strongest class any of them gives
@@ -337,6 +339,10 @@ start hitting limits, raise `--delay-s`. Override per invocation with `--concurr
   result with no claim line whose text **or stderr** matches the usage-limit vocabulary (no
   bare numbers; stderr since #606 S1, lead ruling 03:58Z) is `usage-limit` (exit 7, nothing
   counted); a clean result with a claim line is never reclassified, whatever stderr says.
+  Since #993 the text and stderr are each read alone as well as joined (text ending "I set the
+  rate" beside stderr `limit reached` is the quota, not "rate limit reached"), and so is the
+  text of each assistant message (its `text` blocks, never a tool's input or result), because
+  under `--verbose` the wording can appear only there; the strongest class wins.
   Since #607 round 3 (L1, lead rule 04:52Z) the same exception covers a narrow, numberless
   set of exact CLI billing and auth phrases, folded like the rest: "credit balance is too
   low" and "out of extra usage" (`billing`), "please run /login", "not logged in", "invalid

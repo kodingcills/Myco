@@ -1322,6 +1322,36 @@ describe("headless Claude Code transport (fake spawn)", () => {
       };
       expect(interpretResult(session(toolCall, toolResult, res("")), "", 0).claim).toBe("no-claim");
     }
+    // When readings name different stops, the strongest wins (auth, billing, then the quota).
+    expect(
+      faultOf(() =>
+        interpretResult(
+          session(said("Please run /login"), res("Edited.")),
+          "usage limit reached",
+          0,
+        ),
+      ),
+    ).toBe("auth");
+    expect(
+      faultOf(() =>
+        interpretResult(
+          session(said("Credit balance is too low"), res("usage limit reached")),
+          "",
+          0,
+        ),
+      ),
+    ).toBe("billing");
+    // Wording split across two text blocks of one message is read joined.
+    const split = {
+      type: "assistant",
+      message: {
+        content: [
+          { type: "text", text: "Credit balance" },
+          { type: "text", text: "is too low" },
+        ],
+      },
+    };
+    expect(faultOf(() => interpretResult(session(split, res("")), "", 0))).toBe("billing");
     // Benign assistant prose, broad-vocabulary task data included, stays the agent's no-claim.
     for (const t of [
       "qty 429; HTTP 401; quota billing",
