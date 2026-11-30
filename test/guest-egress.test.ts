@@ -11,10 +11,11 @@
  * by a host binary fails the test instead of reading the real host.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { getCurrentTest } from "vitest/suite";
 
 const SCRIPT = join(import.meta.dirname, "..", "scripts", "guest-egress.sh");
 const CHECK = join(import.meta.dirname, "..", "scripts", "guest_egress_check.py");
@@ -188,6 +189,56 @@ function procargs(
 
 let dir = "";
 
+/**
+ * #757 (verifier D2): every spawn in `run` is killed after this long and the test fails.
+ * It sits below FIRST_SPAWN_TIMEOUT_MS (30 s). A spawn of the other cases is tens of ms,
+ * so their 5 s default is reached only when the spawn returns: a hang there also fails at
+ * this cap, not at the job's 15-min limit.
+ */
+const SPAWN_TIMEOUT_MS = 20_000;
+
+/**
+ * Every spawn of this file (the `run` helper and the three inline python3 drivers; round 2
+ * B2). Capped below every test's timeout (verifier D2): spawnSync blocks the event loop,
+ * so vitest's own timer cannot fire while the child runs; this cap is what ends a hang,
+ * and a killed child throws instead of returning a result. The source scan below fails if
+ * any other spawnSync call is added.
+ */
+function spawnCapped(
+  cmd: string,
+  args: string[],
+  env: Record<string, string>,
+  timeout = SPAWN_TIMEOUT_MS,
+  input?: string,
+) {
+  const r = spawnSync(cmd, args, { encoding: "utf8", env, input, timeout, killSignal: "SIGKILL" });
+  if (r.error) throw new Error(`guest-egress spawn failed: ${r.error.message}`);
+  return r;
+}
+
+describe("spawnCapped (verifier D2)", () => {
+  it("kills a child that outlives its cap and fails, instead of waiting for it", () => {
+    // A 3 s child under a 0.3 s cap: without the cap it returns cleanly at 3 s and this
+    // fails on the missing throw, not by hanging.
+    const t0 = Date.now();
+    expect(() =>
+      spawnCapped("bash", ["-c", "sleep 3; true"], { PATH: "/usr/bin:/bin" }, 300),
+    ).toThrow(/guest-egress spawn failed: .*ETIMEDOUT/);
+    expect(Date.now() - t0).toBeLessThan(2_500);
+  });
+  it("passes stdin through to the child", () => {
+    const r = spawnCapped("cat", [], { PATH: "/usr/bin:/bin" }, SPAWN_TIMEOUT_MS, "piped");
+    expect(r.stdout).toBe("piped");
+  });
+  it("is the only spawnSync call in this file (round 2 B2, G4)", () => {
+    // Every other spawn goes through the cap. Read from disk, not imported: a new direct
+    // spawnSync call, or execSync/execFileSync, would hang uncapped.
+    const src = readFileSync(import.meta.filename, "utf8");
+    expect(src.match(/\bspawnSync\(/g)).toHaveLength(1);
+    expect(src).not.toMatch(/\bexec(File)?Sync\(/);
+  });
+});
+
 /** procs: argv per process (raw Buffer for a malformed one); null = ps fails. */
 function run(
   procs: (string[] | Buffer)[] | null,
@@ -222,8 +273,8 @@ function run(
   // argv/names/live call the Python check directly; anything else goes through the script.
   const mode = args[0] ?? "";
   const r = ["argv", "names", "live"].includes(mode)
-    ? spawnSync("python3", ["-I", CHECK, mode], { encoding: "utf8", env })
-    : spawnSync("bash", [SCRIPT, ...args], { encoding: "utf8", env });
+    ? spawnCapped("python3", ["-I", CHECK, mode], env)
+    : spawnCapped("bash", [SCRIPT, ...args], env);
   return {
     ...r,
     psRan: existsSync(join(dir, "ps.marker")),
@@ -238,8 +289,23 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+/**
+ * #747 / #757: the file's first `bash` spawn pays the cold start. About 0.2 s alone, but past
+ * vitest's default 5 s on a loaded macOS runner (runs 46029155887, 45987649713, 45946826775).
+ * 30 s is over 100 times the alone time, so load cannot reach it. The test is synchronous,
+ * so this timer cannot end a hung child (verifier D2): SPAWN_TIMEOUT_MS (20 s) kills it and
+ * the test fails at about 20 s. What the test checks is unchanged.
+ */
+const FIRST_SPAWN_TIMEOUT_MS = 30_000;
+
 describe("guest-egress.sh verify: the one accepted configuration", () => {
-  it("passes for UTM's launch with the allowlisted netdev, live and in UTM", () => {
+  it("passes for UTM's launch with the allowlisted netdev, live and in UTM", {
+    timeout: FIRST_SPAWN_TIMEOUT_MS,
+  }, () => {
+    // The explicit timeout is the one in force, not vitest's 5 s default (N1: the value
+    // itself is pinned), and the spawn cap that ends a hang sits below it (D2).
+    expect(getCurrentTest()?.timeout).toBe(30_000);
+    expect(SPAWN_TIMEOUT_MS).toBeLessThan(FIRST_SPAWN_TIMEOUT_MS);
     const r = run([["/usr/bin/login"], guestArgv(), SWTPM]);
     expect(r.psRan).toBe(true);
     expect(r.osaRan).toBe(true);
@@ -811,13 +877,12 @@ for i in range(2, len(argv)):
         if ";" in v and any(M in line for line in g.argv_lines(bad)): leaks.append(("argv", i))
 print(json.dumps({"n": n, "refused": refused, "leaks": leaks[:5]}))
 `;
-    const r = spawnSync(
+    const r = spawnCapped(
       "python3",
       ["-I", "-c", driver, join(import.meta.dirname, "..", "scripts")],
-      {
-        input: JSON.stringify(utmDefaultArgv()),
-        encoding: "utf8",
-      },
+      { PATH: "/usr/bin:/bin" },
+      SPAWN_TIMEOUT_MS,
+      JSON.stringify(utmDefaultArgv()),
     );
     expect(r.stderr).toBe("");
     const out = JSON.parse(r.stdout) as { n: number; refused: number; leaks: unknown[] };
@@ -1040,12 +1105,11 @@ except g.Refused as e:
     print("FAIL:", e)
 `;
   const go = (badExec: string) =>
-    spawnSync(
+    spawnCapped(
       "python3",
       ["-I", "-c", driver(badExec), join(import.meta.dirname, "..", "scripts")],
       {
-        encoding: "utf8",
-        env: { PATH: "/usr/bin:/bin" },
+        PATH: "/usr/bin:/bin",
       },
     );
 
@@ -1073,10 +1137,14 @@ try:
 except g.Refused as e:
     print("FAIL:", e)
 `;
-    const r = spawnSync("python3", ["-I", "-c", code, join(import.meta.dirname, "..", "scripts")], {
-      encoding: "utf8",
-      env: { PATH: "/usr/bin:/bin", MYCO_PROCARGS_DIR: pa },
-    });
+    const r = spawnCapped(
+      "python3",
+      ["-I", "-c", code, join(import.meta.dirname, "..", "scripts")],
+      {
+        PATH: "/usr/bin:/bin",
+        MYCO_PROCARGS_DIR: pa,
+      },
+    );
     expect(r.stderr).toBe("");
     expect(r.stdout).toContain("FAIL: no procargs for pid 2");
   });
