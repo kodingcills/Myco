@@ -361,14 +361,20 @@ the one that counts.
 
 ## Job timeouts
 
-`check (ubuntu-latest)` has `timeout-minutes: 25`, each macOS check shard has 15,
+`check (ubuntu-latest)` has `timeout-minutes: 25`, each macOS check shard has 25,
 `check (macos-latest)` (which only reads the shards' result) has 5, and
 `myco-agent tests` has 10. By 2026-11-27 the unsharded macOS `check` took 11-14 min on
 plain `main` and was cancelled at the 15-min limit (once on `main`, twice on #711); #747 step 1 (#758) raised it to 25
 as a stopgap, and step 2 (#757) split it into shards, each back under the original 15.
-On 2026-11-30 #1029 raised `check (ubuntu-latest)` from 15 to 25 (lead ruling, option 1):
+On 2026-11-30 contended macOS runners pushed shards past 15 min: both shards of #972
+(run 46440708155) ran about 15 min and were cancelled at the limit, failing the
+required `check (macos-latest)` on a verified PR. #1000 raised each shard to
+25, the value #747 step 1 used, so a shard running 16-24 min no longer fails the check.
+This covers shard run time only: no test is retried or skipped.
+The same day #1029 raised `check (ubuntu-latest)` from 15 to 25 (lead ruling, option 1):
 the pc-v1 R5 shards (#881) push it past 15, and they stay under this required check, so a
 shard failure still blocks the merge. Its name and branch protection are unchanged.
+
 From 2026-11-23 to 11-25, macOS `myco-agent tests` took at most 0.9 min. A hang ends
 as "timed out" in the step that hung, not as an unexplained cancel. `viewer-perf` keeps
 20. A timeout counts from when a runner starts the job, so it never covers queue time.

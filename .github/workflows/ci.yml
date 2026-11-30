@@ -135,8 +135,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     # TIF-256: a timeout fails a hang loudly, as "timed out" in the step that hung. It does
     # not cover queue time: a job no runner picks up is cancelled by GitHub; re-run it by
-    # hand (docs/ci.md, TIF-256). #1029: 25, not the old 15 (still the macOS shards' value,
-    # #747, #757), so the pc-v1 R5 shards fit under this required check (lead ruling 11-30).
+    # hand (docs/ci.md, TIF-256). This job and the macOS shards below had 15 (#747, #757);
+    # #1029 raised it to 25 so the pc-v1 R5 shards fit under this required check (lead
+    # ruling 11-30), and #1000 raised the shards to 25 for runner contention.
     # Pinned by test/ci-check-timeout.test.ts.
     timeout-minutes: 25
     # #715 (RS-04): the replay page check runs Chromium under vitest. Browsers live where the
@@ -271,8 +272,10 @@ jobs:
       matrix:
         shard: [1, 2]
     runs-on: macos-latest
-    # The original 15 again (#747 step 1 had raised the unsharded job to 25).
-    timeout-minutes: 15
+    # 25, as #747 step 1 set for the unsharded job (#1000): under macOS runner contention
+    # both shards of #972 ran about 15 min and were cancelled at the limit, which failed the
+    # required `check (macos-latest)` on verified PRs. Only shard run time; no retries.
+    timeout-minutes: 25
     env:
       SHARD: ${{ matrix.shard }}
       SHARDS: 2
