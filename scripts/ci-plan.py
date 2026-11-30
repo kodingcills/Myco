@@ -216,7 +216,7 @@ SAFETY_NAME = re.compile(r"secur|secret|sandbox|fault|mutat|tamper|egress|guard|
 # related test files it runs the full suite instead.
 AFFECTED_MAX_TESTS = 150
 
-# The `check` job's macOS leg and `myco-agent tests (macos-latest)` are the macOS queue.
+# The macOS `check` shards (#757) and `myco-agent tests (macos-latest)` are the macOS queue.
 # The agent's macOS job (not required) runs on pushes to main and on PRs that change
 # agent/ or the workflows; AGENT_MACOS_PATHS lists the paths.
 AGENT_MACOS_PATHS = ("agent/", ".github/")
