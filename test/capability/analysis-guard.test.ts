@@ -12,6 +12,7 @@
  */
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
+import * as guardModule from "../../src/capability/analysis-guard.ts";
 import {
   CAPABILITY_ANALYSIS_GUARD_PATH,
   type CapabilityGuardInput,
@@ -28,6 +29,25 @@ import {
   rowCounts,
   SIMULATED,
 } from "../../src/capability/analysis-guard.ts";
+
+/** Every runtime export of the guard. A new export (a setter, a switch) fails G2's export test. */
+const GUARD_EXPORTS = [
+  "CAPABILITY_ANALYSIS_GUARD",
+  "CAPABILITY_ANALYSIS_GUARD_PATH",
+  "COUNTED_PROVENANCES",
+  "GUARD_EXIT_LEAD_RULING_PENDING",
+  "GUARD_EXIT_OK",
+  "GUARD_EXIT_REFUSED",
+  "LEAD_RULING_PENDING",
+  "PENDING_LIST_FIELDS",
+  "PREREG_HASH_MISMATCH",
+  "SIMULATED",
+  "fileProvenance",
+  "guardCapabilityAnalysis",
+  "guardedVerdict",
+  "pendingRulings",
+  "rowCounts",
+] as const;
 
 const H = "a".repeat(64);
 const OTHER = "b".repeat(64);
@@ -156,15 +176,29 @@ describe("G1: pending rulings", () => {
   });
 });
 
+/** The two measured file provenances; every row and file matrix below runs under both (#936 round 3). */
+const MEASURED = [
+  { p: "real", other: "scripted", file: REAL_FILE },
+  { p: "scripted", other: "real", file: SCRIPTED_FILE },
+] as const;
+/** A clean input whose single file, and every row, carry measured provenance `p`. */
+const cleanAs = (p: "real" | "scripted", over: Partial<CapabilityGuardInput> = {}) =>
+  clean({
+    packs: [{ recordedHash: H, committedHash: H, file: { simulated: false, provenance: p } }],
+    rows: [{ provenance: p, simulated: false }, { provenance: p }],
+    ...over,
+  });
+
 describe("G2: simulated rows (fail closed, #936)", () => {
   const blockedRow = (row: unknown, file: unknown = REAL_FILE) => {
+    const p = (file as { provenance: unknown }).provenance;
     const g = guardCapabilityAnalysis(
       clean({
         packs: [{ recordedHash: H, committedHash: H, file }],
-        rows: [{ provenance: "real" }, row],
+        rows: [{ provenance: p }, row],
       }),
     );
-    expect(g.mayShow).toBe(false);
+    expect(g.mayShow, JSON.stringify(row)).toBe(false);
     expect(g.code).toBe(SIMULATED);
     expect(g.simulatedRows).toEqual([1]);
     expect(g.reasons).toEqual([ROW_REASON(1)]);
@@ -176,6 +210,7 @@ describe("G2: simulated rows (fail closed, #936)", () => {
     expect(rowCounts({ provenance: "real" }, "real")).toBe(true);
     expect(rowCounts({ provenance: "real", simulated: false }, "real")).toBe(true);
     expect(rowCounts({ provenance: "scripted" }, "scripted")).toBe(true);
+    expect(rowCounts({ provenance: "scripted", simulated: false }, "scripted")).toBe(true);
     const g = guardCapabilityAnalysis(
       clean({
         packs: [{ recordedHash: H, committedHash: H, file: SCRIPTED_FILE }],
@@ -186,53 +221,65 @@ describe("G2: simulated rows (fail closed, #936)", () => {
     expect(guardCapabilityAnalysis(clean()).provenance).toBe("real");
   });
 
-  it("an absent or false simulated marker alone never makes a row count (the #936 defect)", () => {
-    expect(rowCounts({}, "real")).toBe(false);
-    expect(rowCounts({ simulated: false }, "real")).toBe(false);
-    blockedRow({});
-    blockedRow({ simulated: false });
-  });
+  for (const { p, other, file } of MEASURED) {
+    describe(`in a measured "${p}" file`, () => {
+      it("control: the clean input with every row and the file declared this provenance may show", () => {
+        const g = guardCapabilityAnalysis(cleanAs(p));
+        expect(g).toMatchObject({ mayShow: true, code: "OK", provenance: p });
+        expect(g.simulatedRows).toEqual([]);
+      });
 
-  for (const v of [
-    undefined,
-    false,
-    true,
-    null,
-    0,
-    1,
-    "",
-    "REAL",
-    "Real",
-    "real ",
-    "measured",
-    "simulated",
-    [],
-    {},
-    ["real"],
-  ])
-    it(`a row whose provenance is ${JSON.stringify(v) ?? "an own undefined"} is a diagnostic`, () => {
-      expect(rowCounts({ provenance: v }, "real")).toBe(false);
-      blockedRow({ provenance: v });
+      it("an absent or false simulated marker alone never makes a row count (the #936 defect)", () => {
+        expect(rowCounts({}, p)).toBe(false);
+        expect(rowCounts({ simulated: false }, p)).toBe(false);
+        blockedRow({}, file);
+        blockedRow({ simulated: false }, file);
+      });
+
+      for (const v of [
+        undefined,
+        false,
+        true,
+        null,
+        0,
+        1,
+        "",
+        "REAL",
+        "Real",
+        "real ",
+        "SCRIPTED",
+        "Scripted",
+        "scripted ",
+        "measured",
+        "simulated",
+        [],
+        {},
+        ["real"],
+        ["scripted"],
+      ])
+        it(`a row whose provenance is ${JSON.stringify(v) ?? "an own undefined"} is a diagnostic`, () => {
+          expect(rowCounts({ provenance: v }, p)).toBe(false);
+          blockedRow({ provenance: v }, file);
+        });
+
+      it(`a row that declares "${other}" disagrees with the file and is a diagnostic`, () => {
+        expect(rowCounts({ provenance: other }, p)).toBe(false);
+        blockedRow({ provenance: other }, file);
+      });
+
+      for (const v of [true, "true", "false", 1, 0, null, "", [], {}, undefined])
+        it(`a row with provenance "${p}" whose simulated is ${JSON.stringify(v) ?? "an own undefined"} is a diagnostic`, () => {
+          expect(rowCounts({ provenance: p, simulated: v }, p)).toBe(false);
+          blockedRow({ provenance: p, simulated: v }, file);
+        });
+
+      it("a row that is not an object, or an inherited provenance, never counts", () => {
+        for (const r of [null, undefined, "row", 1, [], [{ provenance: p }]])
+          expect(rowCounts(r, p), JSON.stringify(r)).toBe(false);
+        expect(rowCounts(Object.create({ provenance: p }), p)).toBe(false);
+      });
     });
-
-  it("a row that disagrees with its file's provenance is a diagnostic", () => {
-    expect(rowCounts({ provenance: "scripted" }, "real")).toBe(false);
-    blockedRow({ provenance: "scripted" });
-    expect(rowCounts({ provenance: "real" }, "scripted")).toBe(false);
-  });
-
-  for (const v of [true, "true", "false", 1, 0, null, "", [], {}, undefined])
-    it(`a row with provenance whose simulated is ${JSON.stringify(v) ?? "an own undefined"} is a diagnostic`, () => {
-      expect(rowCounts({ provenance: "real", simulated: v }, "real")).toBe(false);
-      blockedRow({ provenance: "real", simulated: v });
-    });
-
-  it("a row that is not an object, or an inherited provenance, never counts", () => {
-    for (const r of [null, undefined, "row", 1, [], [{ provenance: "real" }]])
-      expect(rowCounts(r, "real"), JSON.stringify(r)).toBe(false);
-    const inherited = Object.create({ provenance: "real" });
-    expect(rowCounts(inherited, "real")).toBe(false);
-  });
+  }
 
   it("no provenance argument, or one that is not counted, counts no row", () => {
     for (const p of [undefined, null, false, "", "simulated", "REAL", true])
@@ -241,9 +288,10 @@ describe("G2: simulated rows (fail closed, #936)", () => {
 });
 
 describe("G2: the file-level marker", () => {
-  const blockedFile = (file: unknown) => {
+  /** Rows carry `rowsAs`, so only the file can be what blocks them. */
+  const blockedFile = (file: unknown, rowsAs: "real" | "scripted" = "real") => {
     const g = guardCapabilityAnalysis(
-      clean({ packs: [{ recordedHash: H, committedHash: H, file }] }),
+      cleanAs(rowsAs, { packs: [{ recordedHash: H, committedHash: H, file }] }),
     );
     expect(g.mayShow, JSON.stringify(file)).toBe(false);
     expect(g.code).toBe(SIMULATED);
@@ -258,41 +306,48 @@ describe("G2: the file-level marker", () => {
     return g;
   };
 
-  it("a file declared simulated makes every row in it a diagnostic", () => {
-    blockedFile({ simulated: true, provenance: "real" });
-    blockedFile({ simulated: true, provenance: "scripted" });
-  });
+  for (const { p, file: measured } of MEASURED) {
+    describe(`with every row declared "${p}" (#936 round 3: both measured provenances)`, () => {
+      it("a file declared simulated makes every row in it a diagnostic", () => {
+        blockedFile({ simulated: true, provenance: p }, p);
+        expect(fileProvenance({ simulated: true, provenance: p })).toBeNull();
+      });
 
-  it("a file with an absent, malformed or non-false simulated marker never counts", () => {
-    blockedFile({ provenance: "real" });
-    for (const v of ["false", 0, null, undefined, "", [], {}])
-      blockedFile({ simulated: v, provenance: "real" });
-  });
+      it("a file with an absent, malformed or non-false simulated marker never counts", () => {
+        blockedFile({ provenance: p }, p);
+        for (const v of [true, "false", "true", 0, 1, null, undefined, "", [], {}])
+          blockedFile({ simulated: v, provenance: p }, p);
+      });
 
-  it("a file with an absent, false, malformed or unknown provenance never counts", () => {
-    blockedFile({ simulated: false });
-    for (const v of [
-      false,
-      true,
-      null,
-      undefined,
-      "",
-      "REAL",
-      "measured",
-      "simulated",
-      1,
-      ["real"],
-    ])
-      blockedFile({ simulated: false, provenance: v });
-  });
+      it("a file with an absent, false, malformed or unknown provenance never counts", () => {
+        blockedFile({ simulated: false }, p);
+        for (const v of [
+          false,
+          true,
+          null,
+          undefined,
+          "",
+          "REAL",
+          "SCRIPTED",
+          "Scripted",
+          "scripted ",
+          "measured",
+          "simulated",
+          1,
+          ["real"],
+          ["scripted"],
+        ])
+          blockedFile({ simulated: false, provenance: v }, p);
+      });
 
-  it("a missing file, a non-object file and inherited markers never count", () => {
-    for (const f of [undefined, null, "file", 1, [], [REAL_FILE]]) blockedFile(f);
-    blockedFile(Object.create(REAL_FILE));
-    expect(fileProvenance(Object.create(REAL_FILE))).toBeNull();
-    expect(fileProvenance(REAL_FILE)).toBe("real");
-    expect(fileProvenance(SCRIPTED_FILE)).toBe("scripted");
-  });
+      it("a missing file, a non-object file and inherited markers never count", () => {
+        for (const f of [undefined, null, "file", 1, [], [measured]]) blockedFile(f, p);
+        blockedFile(Object.create(measured), p);
+        expect(fileProvenance(Object.create(measured))).toBeNull();
+        expect(fileProvenance(measured)).toBe(p);
+      });
+    });
+  }
 
   it("a pack without a file member blocks (the caller cannot omit it)", () => {
     const g = guardCapabilityAnalysis(
@@ -337,6 +392,45 @@ describe("G2: the file-level marker", () => {
     expect(two(REAL_FILE, { ...REAL_FILE }).mayShow).toBe(true);
   });
 
+  it("#936 round 3: mixed packs block in both orders, whichever provenance the rows declare", () => {
+    const two = (a: unknown, b: unknown, rowsAs: "real" | "scripted") =>
+      guardCapabilityAnalysis(
+        cleanAs(rowsAs, {
+          packs: [
+            { recordedHash: H, committedHash: H, file: a },
+            { recordedHash: H, committedHash: H, file: b },
+          ],
+        }),
+      );
+    for (const [a, b] of [
+      [REAL_FILE, SCRIPTED_FILE],
+      [SCRIPTED_FILE, REAL_FILE],
+    ])
+      for (const rowsAs of ["real", "scripted"] as const) {
+        const why = `${a.provenance}, ${b.provenance}; rows ${rowsAs}`;
+        const g = two(a, b, rowsAs);
+        expect(g.mayShow, why).toBe(false);
+        expect(g.code, why).toBe(SIMULATED);
+        expect(g.provenance, why).toBeNull();
+        expect(g.reasons[0], why).toBe("SIMULATED: the packs' files declare different provenances");
+        expect(g.simulatedRows, why).toEqual([0, 1]);
+      }
+    // Controls: two files that agree, on either provenance, may show.
+    for (const { p, file } of MEASURED) {
+      const g = two(file, { ...file }, p);
+      expect(g).toMatchObject({ mayShow: true, provenance: p });
+    }
+    // One simulated file among scripted files blocks too, in either position.
+    for (const [a, b] of [
+      [SCRIPTED_FILE, { simulated: true, provenance: "scripted" }],
+      [{ simulated: true, provenance: "scripted" }, SCRIPTED_FILE],
+    ]) {
+      const g = two(a, b, "scripted");
+      expect(g.mayShow).toBe(false);
+      expect(g.simulatedRows).toEqual([0, 1]);
+    }
+  });
+
   it("the guard reads nothing but its input: no environment variable or global switch exists", () => {
     const src = readFileSync(CAPABILITY_ANALYSIS_GUARD_PATH, "utf8");
     // Bare identifiers, so `process["env"]`, `global.x`, `globalThis[k]` and an indirect
@@ -352,6 +446,18 @@ describe("G2: the file-level marker", () => {
       clean({ rows: [{ provenance: "scripted" }] }),
       clean({ packs: [{ recordedHash: H, committedHash: H, file: { simulated: true } }] }),
       clean({ packs: [{ recordedHash: H, committedHash: H, file: { simulated: false } }] }),
+      // #936 round 3: the same under a measured "scripted" file.
+      cleanAs("scripted", { rows: [{ provenance: "scripted", simulated: true }] }),
+      cleanAs("scripted", { rows: [{ simulated: false }] }),
+      cleanAs("scripted", {
+        packs: [
+          {
+            recordedHash: H,
+            committedHash: H,
+            file: { simulated: true, provenance: "scripted" },
+          },
+        ],
+      }),
     ];
     const before = inputs.map((i) => guardCapabilityAnalysis(i));
     for (const b of before) expect(b.mayShow).toBe(false);
@@ -366,6 +472,123 @@ describe("G2: the file-level marker", () => {
       vi.unstubAllEnvs();
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("G2: no switch that is not ambient (#936 round 3): no module state, no setter, no input flag", () => {
+  const src = readFileSync(CAPABILITY_ANALYSIS_GUARD_PATH, "utf8");
+
+  it("the guard holds no module-level mutable binding (no top-level let, var or class)", () => {
+    // Nothing declared at column 0 may be reassigned or hold instance state.
+    expect(src).not.toMatch(/^(?:export\s+)?(?:let|var|class)\b/m);
+    // `var` is function- or module-scoped wherever it is written (hoisting), so none at all.
+    expect(src).not.toMatch(/\bvar\s/);
+    // `let` appears only inside a function body (indented), never at module level.
+    const lets = src.split("\n").filter((l) => /\blet\s/.test(l));
+    expect(lets.length).toBeGreaterThan(0);
+    for (const line of lets) expect(line, line).toMatch(/^\s{2,}let\b/);
+  });
+
+  it("the module-level declarations are exactly the known set (no hidden state or toggle)", () => {
+    const declared = [
+      ...src.matchAll(
+        /^(?:export\s+)?(?:const|let|var|function|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/gm,
+      ),
+    ]
+      .map((m) => m[1])
+      .sort();
+    expect(declared).toEqual(
+      [
+        ...GUARD_EXPORTS,
+        "SHA256_HEX",
+        "isRecord",
+        "describePending",
+        "member",
+        "CountedProvenance",
+        "isCountedProvenance",
+        "own",
+        "GuardPack",
+        "CapabilityGuardInput",
+        "GuardCode",
+        "CapabilityGuardResult",
+      ].sort(),
+    );
+  });
+
+  it("the runtime exports are exactly the known set: no setter or switch is exported", () => {
+    expect(Object.keys(guardModule).sort()).toEqual([...GUARD_EXPORTS].sort());
+    // The one exported list rule 2 could be about is frozen.
+    expect(Object.isFrozen(guardModule.COUNTED_PROVENANCES)).toBe(true);
+  });
+
+  /** Records every key read (get, has, own-property lookup) through the proxy. */
+  const recording = (target: object, seen: Set<string>) =>
+    new Proxy(target, {
+      get(t, k, r) {
+        seen.add(String(k));
+        return Reflect.get(t, k, r);
+      },
+      has(t, k) {
+        seen.add(String(k));
+        return Reflect.has(t, k);
+      },
+      getOwnPropertyDescriptor(t, k) {
+        seen.add(String(k));
+        return Reflect.getOwnPropertyDescriptor(t, k);
+      },
+    });
+
+  it("the guard reads only the documented members of its input, packs, files and rows", () => {
+    const FLAGS = {
+      allowSimulated: true,
+      countSimulated: true,
+      countAnyway: true,
+      force: true,
+      override: true,
+      config: { countSimulated: true },
+    };
+    for (const { p } of MEASURED)
+      for (const row of [
+        { provenance: p, simulated: true },
+        { simulated: false },
+        { provenance: p, simulated: "false" },
+        { provenance: p },
+      ]) {
+        const keys = { input: new Set<string>(), pack: new Set<string>() };
+        const fileKeys = new Set<string>();
+        const rowKeys = new Set<string>();
+        const build = (withFlags: boolean) => {
+          const extra = withFlags ? FLAGS : {};
+          const file = recording({ simulated: false, provenance: p, ...extra }, fileKeys);
+          const r = recording({ ...row, ...extra }, rowKeys);
+          const pack = recording({ recordedHash: H, committedHash: H, file, ...extra }, keys.pack);
+          return recording(
+            {
+              prereg: { leadRulingPending: [] },
+              preregHash: H,
+              packs: [pack],
+              rows: [r, { provenance: p }],
+              ...extra,
+            },
+            keys.input,
+          ) as CapabilityGuardInput;
+        };
+        const flagged = guardCapabilityAnalysis(build(true));
+        const plain = guardCapabilityAnalysis(build(false));
+        const why = `${p} ${JSON.stringify(row)}`;
+        // Flags in the input, the pack, the file or the row change nothing.
+        expect(flagged, why).toEqual(plain);
+        expect(plain.mayShow === (row.provenance === p && !("simulated" in row)), why).toBe(true);
+        for (const k of keys.input)
+          expect(["prereg", "preregHash", "packs", "rows"], `input.${k}`).toContain(k);
+        for (const k of keys.pack)
+          expect(["recordedHash", "committedHash", "file"], `pack.${k}`).toContain(k);
+        for (const k of fileKeys) expect(["simulated", "provenance"], `file.${k}`).toContain(k);
+        for (const k of rowKeys) expect(["simulated", "provenance"], `row.${k}`).toContain(k);
+        // And it does read what it must, so the proxy is really in the path.
+        expect([...fileKeys].sort(), why).toEqual(["provenance", "simulated"]);
+        expect(rowKeys.has("provenance"), why).toBe(true);
+      }
   });
 });
 
