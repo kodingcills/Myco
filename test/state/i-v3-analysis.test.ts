@@ -223,6 +223,29 @@ describe("the bar on a test-only frozen copy", () => {
     expect(a).toMatchObject({ barShown: false, status: "not-shown", exitCode: 1 });
   });
 
+  // Round-2 verifier D3: bar 2 is decided on the upper bound, never on the point estimate.
+  it("bar 2's point estimate below 1 but its upper bound at or above 1: not shown", () => {
+    const a = run((pk, p) => {
+      // C1+I verifies all 68, C1 the first 58 (bar 1 shown at 10/0). C1+I's steps alternate
+      // 2 and 30 by feasible task, C1 takes 14 throughout: a ratio near 1 with a wide interval.
+      feasibleRows(pk, p, (i, arm) => ({ upstreamScore: arm === "C1+I" || i < 58 ? 1 : 0 }));
+      const infeasible = new Set(p.taskSet.infeasible);
+      const order = p.taskSet.taskIds.filter((t) => !infeasible.has(t));
+      for (const r of pk.rows) {
+        const i = order.indexOf(r.taskId);
+        r.steps = r.arm === "C1" ? 14 : i % 2 === 0 ? 2 : 30;
+      }
+    });
+    expect(a.refusals).toEqual([]);
+    expect(a.components[0]).toMatchObject({ shown: true, favouring: 10, against: 0 });
+    const b2 = a.components[1] as Json;
+    expect(b2.point).toBeLessThan(1);
+    expect(b2.upper95).toBeGreaterThanOrEqual(1);
+    expect(b2.shown).toBe(false);
+    expect(b2.reason).toBe(`upper bound ${b2.upper95.toFixed(4)} >= 1`);
+    expect(a).toMatchObject({ barShown: false, status: "not-shown", exitCode: 1 });
+  });
+
   it("4 discordant tasks: underpowered at n, not shown", () => {
     const p = frozenCopy();
     const a = analyzeIV3Pack(pack(p, 64), ctx(p));

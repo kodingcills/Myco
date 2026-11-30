@@ -31,7 +31,11 @@ const python = spawnSync(PYTHON, ["--version"]).error === undefined;
  *  - `fields`: one entry per text field, the field's service names (as Writer lists them);
  *  - `masters`: the field master names;
  *  - `sections`: one entry per section, `{fileUrl, ddeFile, ddeType}` (each "" if absent);
- *  - `body`: the body elements, each "paragraph", "table" or another service name.
+ *  - `body`: the body elements, each "paragraph", "table" or another service name;
+ *  - `unreadable`: one place whose read raises: "fields", "field" (one extra field),
+ *    "masters", "sections" or "section" (one section).
+ * `call(req)` runs the reader's whole `main` on that document, with only the connection
+ * stubbed out.
  */
 const STAND_IN = [
   "import importlib.util, json, os, sys",
@@ -59,15 +63,32 @@ const STAND_IN = [
   "             OutlineLevel=0, getString=lambda: 'text', getCellNames=lambda: (),",
   "             getName=lambda: 'T', getRows=lambda: O(getCount=lambda: 0),",
   "             getColumns=lambda: O(getCount=lambda: 0))",
+  "bad = d.get('unreadable', '')",
+  "def boom(*a, **k):",
+  "    raise RuntimeError('cannot read file:///srv/osworld-cache/gold/report-gold.docx')",
   "fields = [O(getSupportedServiceNames=(lambda f=f: tuple(f))) for f in d.get('fields', [])]",
+  "if bad == 'field': fields.append(O(getSupportedServiceNames=boom))",
   "secs = d.get('sections', [])",
+  "sections = Names(['s%d' % i for i in range(len(secs))],",
+  "                 {'s%d' % i: section(x) for i, x in enumerate(secs)})",
+  "if bad == 'section': sections = O(getElementNames=lambda: ('s0',), getByName=boom)",
   "doc = O(",
-  "    getTextFields=lambda: O(createEnumeration=lambda: Enum(fields)),",
-  "    getTextFieldMasters=lambda: Names(d.get('masters', [])),",
-  "    getTextSections=lambda: Names(['s%d' % i for i in range(len(secs))],",
-  "                                  {'s%d' % i: section(x) for i, x in enumerate(secs)}),",
+  "    getTextFields=boom if bad == 'fields' else",
+  "        lambda: O(createEnumeration=lambda: Enum(fields)),",
+  "    getTextFieldMasters=boom if bad == 'masters' else lambda: Names(d.get('masters', [])),",
+  "    getTextSections=boom if bad == 'sections' else lambda: sections,",
   "    getText=lambda: O(createEnumeration=lambda: Enum(element(k) for k in d.get('body', []))),",
   ")",
+  "def call(req):",
+  "    # The whole call, as the server runs it, with only the connection stubbed out.",
+  "    import contextlib, io",
+  "    m.connect = lambda pipe, deadline: None",
+  "    m.the_text_document = lambda ctx, uid: doc",
+  "    sys.stdin = io.StringIO(json.dumps(req))",
+  "    out = io.StringIO()",
+  "    with contextlib.redirect_stdout(out):",
+  "        code = m.main(['--pipe', 'p', '--uid', '42'])",
+  "    return {'exit': code, 'stdout': out.getvalue()}",
   "def run(expr):",
   "    try:",
   "        return eval(expr)",
@@ -210,5 +231,54 @@ describe.runIf(python)("the Writer reader's body walk (N2)", () => {
         body: ["paragraph", "com.sun.star.text.SomethingElse"],
       }),
     ).toEqual({ refused: "BACKEND_ERROR" });
+  });
+});
+
+/**
+ * Round-2 verifier D4: "a place the scan cannot read fails the call (BACKEND_ERROR)"
+ * (docs/state/security.md, writer_state.py's docstring), run at the call level. The document
+ * is otherwise clean, so a scan that swallowed the error would release the text as clean.
+ */
+describe.runIf(python)("an unreadable place fails the call (D4)", () => {
+  const req = {
+    op: "text",
+    from: 0,
+    maxBlocks: 30,
+    textCaps: { maxTextChars: 100, maxNameChars: 100, maxTableCells: 10 },
+  };
+  const UNREADABLE = [
+    ["the text fields", "fields"],
+    ["one text field", "field"],
+    ["the field masters", "masters"],
+    ["the sections", "sections"],
+    ["one section", "section"],
+  ] as const;
+  const spec = (unreadable: string) => ({ body: ["paragraph"], unreadable });
+
+  it("control: the same document with every place readable is read, clean", () => {
+    const r = py(`call(${JSON.stringify(req)})`, spec(""));
+    expect(r.exit).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({
+      ok: true,
+      data: { blockCount: 1, documentPathFunctions: false, documentForeignContent: false },
+    });
+  });
+
+  it.each(UNREADABLE)("%s unreadable: op_text raises, never returns flags", (_n, unreadable) => {
+    expect(() => py(`m.op_text(doc, ${JSON.stringify(req)})`, spec(unreadable))).toThrow(
+      /RuntimeError/,
+    );
+  });
+
+  it.each(UNREADABLE)("%s unreadable: the call replies BACKEND_ERROR only", (_n, unreadable) => {
+    const r = py(`call(${JSON.stringify(req)})`, spec(unreadable));
+    expect(r.exit).toBe(4);
+    expect(JSON.parse(r.stdout)).toEqual({
+      ok: false,
+      code: "BACKEND_ERROR",
+      diag: "RuntimeError",
+    });
+    // Codes only: the exception's text (a host path here) never reaches the reply.
+    expect(r.stdout).not.toMatch(/osworld-cache|cannot read/);
   });
 });
