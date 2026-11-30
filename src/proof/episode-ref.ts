@@ -31,6 +31,10 @@ import { sha256Hex } from "./ledger.ts";
 
 export const EPISODE_SCHEMA = "myco.episode/1" as const;
 
+/** The closed refusal for a valid episode of a version a bundle cannot reference (#600). */
+export const EPISODE_VERSION_UNSUPPORTED =
+  "the episode is not a myco.episode/1: a bundle references myco.episode/1 only" as const;
+
 /** The episode fields Q reads, as JSON paths. Changing this list is a reviewed change. */
 export const EPISODE_FIELDS_USED = [
   "schema",
@@ -91,6 +95,9 @@ export function projectEpisode(
   const issues = validateEpisode(value);
   if (issues.length > 0) return { ok: false, errors: [episodeRefusal(issues.map((i) => i.code))] };
   const ep = value as Episode;
+  // A bundle's reference names `myco.episode/1` (its schema is a const). A valid newer episode
+  // (#600's `myco.episode/2`) is refused by its version, never referenced as v1.
+  if (ep.schema !== EPISODE_SCHEMA) return { ok: false, errors: [EPISODE_VERSION_UNSUPPORTED] };
   return {
     ok: true,
     projection: {
