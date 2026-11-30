@@ -568,6 +568,17 @@ impl myco_rt_core::ops::GuestFileRead for QemuLinuxBackend {
     }
 }
 
+impl myco_rt_core::ops::GuestScreenshot for QemuLinuxBackend {
+    type ShotErr = BackendError;
+
+    /// #981: the PNG of the last observation. The agent serves only the screenshot of the
+    /// version it last observed, so a stale or missing capture is an error, never a path.
+    fn screenshot_png(&mut self) -> Result<Vec<u8>, BackendError> {
+        let version = self.last_state_version;
+        Ok(self.control_channel()?.screenshot(version)?)
+    }
+}
+
 impl myco_rt_core::ops::GuestFileWrite for QemuLinuxBackend {
     type WriteErr = BackendError;
 

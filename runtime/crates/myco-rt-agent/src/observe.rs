@@ -277,6 +277,118 @@ pub fn capture_screenshot(path: &str) -> Result<String, String> {
     Ok(path.to_string())
 }
 
+/// Where `observe` writes the screenshot for `version`. One function, so the `screenshot`
+/// op (#981) reads exactly the file `observe` wrote and never a caller-chosen path.
+pub fn screenshot_path(version: u64) -> String {
+    format!("/tmp/myco-observe-{version}.png")
+}
+
+/// Largest screenshot the `screenshot` op serves (#981). A full-HD desktop PNG is well under it.
+pub const SCREENSHOT_LIMIT: u64 = 16 * 1024 * 1024;
+/// The eight-byte PNG signature.
+pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// `screenshot` op (#981): the PNG bytes `observe` captured for `requested`.
+///
+/// Fails closed: no observation yet, a version other than the last observed one, a file that
+/// is not a regular file (a symlink is refused), one over `limit`, or bytes that are not a
+/// PNG are all errors. The host then replies with an error, never with a path.
+pub fn screenshot_of(
+    last_observed: Option<u64>,
+    requested: u64,
+    path_for: impl Fn(u64) -> String,
+    limit: u64,
+) -> std::io::Result<Vec<u8>> {
+    if last_observed != Some(requested) {
+        return Err(std::io::Error::other(
+            "stale_screenshot: only the last observation's screenshot is served; re-observe",
+        ));
+    }
+    let path = path_for(requested);
+    let meta = std::fs::symlink_metadata(&path)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::other("screenshot is not a regular file"));
+    }
+    if meta.len() > limit {
+        return Err(std::io::Error::other("screenshot exceeds the size limit"));
+    }
+    let bytes = std::fs::read(&path)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::other("screenshot exceeds the size limit"));
+    }
+    if !bytes.starts_with(&PNG_SIGNATURE) {
+        return Err(std::io::Error::other("screenshot is not a PNG"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod screenshot_tests {
+    use super::*;
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("myco-shot-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn png(body: &[u8]) -> Vec<u8> {
+        let mut v = PNG_SIGNATURE.to_vec();
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn at(d: &std::path::Path) -> impl Fn(u64) -> String + '_ {
+        move |v| d.join(format!("obs-{v}.png")).to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn serves_the_bytes_observe_wrote_for_the_last_version() {
+        let d = dir("ok");
+        std::fs::write(d.join("obs-7.png"), png(b"pixels")).unwrap();
+        let bytes = screenshot_of(Some(7), 7, at(&d), SCREENSHOT_LIMIT).unwrap();
+        assert_eq!(bytes, png(b"pixels"));
+    }
+
+    #[test]
+    fn refuses_any_version_but_the_last_observed_one() {
+        let d = dir("stale");
+        std::fs::write(d.join("obs-6.png"), png(b"old")).unwrap();
+        std::fs::write(d.join("obs-7.png"), png(b"new")).unwrap();
+        let e = screenshot_of(Some(7), 6, at(&d), SCREENSHOT_LIMIT).unwrap_err();
+        assert!(e.to_string().contains("stale_screenshot"), "{e}");
+        assert!(screenshot_of(None, 7, at(&d), SCREENSHOT_LIMIT).is_err(), "no observation yet");
+    }
+
+    #[test]
+    fn refuses_a_missing_file_bytes_that_are_not_a_png_and_an_oversize_file() {
+        let d = dir("bad");
+        assert!(screenshot_of(Some(1), 1, at(&d), SCREENSHOT_LIMIT).is_err(), "missing");
+        std::fs::write(d.join("obs-2.png"), b"/runs/s/obs-2.png").unwrap();
+        let e = screenshot_of(Some(2), 2, at(&d), SCREENSHOT_LIMIT).unwrap_err();
+        assert!(e.to_string().contains("not a PNG"), "{e}");
+        std::fs::write(d.join("obs-3.png"), png(&[0u8; 64])).unwrap();
+        let e = screenshot_of(Some(3), 3, at(&d), 16).unwrap_err();
+        assert!(e.to_string().contains("size limit"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_symlink_in_place_of_the_capture() {
+        let d = dir("link");
+        std::fs::write(d.join("real.png"), png(b"x")).unwrap();
+        std::os::unix::fs::symlink(d.join("real.png"), d.join("obs-4.png")).unwrap();
+        let e = screenshot_of(Some(4), 4, at(&d), SCREENSHOT_LIMIT).unwrap_err();
+        assert!(e.to_string().contains("regular file"), "{e}");
+    }
+
+    #[test]
+    fn observe_and_the_screenshot_op_share_one_path() {
+        assert_eq!(screenshot_path(9), "/tmp/myco-observe-9.png");
+    }
+}
+
 /// Refuse to report an empty desktop as a successful observation: a connectable
 /// but wrong AT-SPI bus yields exactly that, and the host cannot tell it from a
 /// genuinely idle desktop (adversarial review finding #4).

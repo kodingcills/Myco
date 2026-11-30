@@ -5,8 +5,8 @@
 //! so evidence accumulates and refs stay valid for the observation they came from.
 
 use myco_rt_backend_qemu::{QemuConfig, QemuLinuxBackend};
-use myco_rt_core::ops::Action;
-use myco_rt_core::{Session, SessionConfig, Permissions};
+use myco_rt_core::ops::{Action, GuestFileRead, GuestFileWrite, GuestProcessControl, GuestScreenshot};
+use myco_rt_core::{Backend, Session, SessionConfig, Permissions};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -14,8 +14,21 @@ use std::path::PathBuf;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
-struct Server {
-    sessions: HashMap<String, Session<QemuLinuxBackend>>,
+/// Everything a session behind this server must support. Only `QemuLinuxBackend` in the
+/// binary; tests substitute a fake so the tool handlers run without a VM (#981).
+trait McpBackend: Backend + GuestFileRead + GuestFileWrite + GuestProcessControl + GuestScreenshot {}
+impl<T: Backend + GuestFileRead + GuestFileWrite + GuestProcessControl + GuestScreenshot> McpBackend for T {}
+
+/// `create` builds a backend, so it is the one handler tied to a concrete backend type.
+trait Provision {
+    fn create(&mut self, args: &Value, params: &Value) -> Result<Value, (i64, String)>;
+}
+
+/// The server the binary runs.
+type Server = Srv<QemuLinuxBackend>;
+
+struct Srv<B: McpBackend> {
+    sessions: HashMap<String, Session<B>>,
     /// `Err` carries the remediation message; tools/list still works, `create` reports it.
     workspace: Result<PathBuf, String>,
     next_id: u64,
@@ -172,7 +185,10 @@ fn main() {
 /// - a missing/invalid `method` is `-32600` invalid request;
 /// - unknown methods are `-32601`;
 /// - malformed JSON is `-32700` and the server keeps running.
-fn handle_line(srv: &mut Server, line: &str) -> Option<String> {
+fn handle_line<B: McpBackend>(srv: &mut Srv<B>, line: &str) -> Option<String>
+where
+    Srv<B>: Provision,
+{
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => {
@@ -279,7 +295,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "observe_screenshot",
-            "description": "Screenshot-only observation (#910): the state version and the screenshot path, nothing else. No accessibility tree, windows, processes or introspection record. Act with clickAt/typeTextGlobal/keyPress.",
+            "description": "Screenshot-only observation (#910, #981): the state version and the screenshot itself as a PNG image, nothing else. No accessibility tree, windows, processes or introspection record. Act with clickAt/typeTextGlobal/keyPress.",
             "inputSchema": {"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}
         }),
         json!({
@@ -350,14 +366,33 @@ fn tool_defs() -> Vec<Value> {
     ]
 }
 
-impl Server {
+/// A tool-level failure, reported inside the result (MCP convention), with the code
+/// preserved so an agent can branch on it.
+fn tool_error((code, msg): (i64, String)) -> Value {
+    json!({
+        "content": [{"type":"text","text": json!({"ok":false,"code":code,"error":msg}).to_string()}],
+        "isError": true,
+    })
+}
+
+impl<B: McpBackend> Srv<B>
+where
+    Srv<B>: Provision,
+{
     fn call_tool(&mut self, params: &Value) -> Result<Value, (i64, String)> {
         let name = params["name"].as_str().ok_or((-32602, "missing tool name".to_string()))?;
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
+        if name == "observe_screenshot" {
+            // #981: the only tool whose reply carries an image block, so it builds its own
+            // content list instead of the one-text-block wrapping below.
+            return Ok(match self.observe_screenshot(&args) {
+                Ok(content) => json!({"content": content, "isError": false}),
+                Err(e) => tool_error(e),
+            });
+        }
         let out = match name {
             "create" => self.create(&args, params),
             "observe" => self.observe(&args),
-            "observe_screenshot" => self.observe_screenshot(&args),
             "act" => self.act(&args),
             "evidence" => self.evidence(&args),
             "read_file" => self.read_file(&args),
@@ -374,18 +409,13 @@ impl Server {
                 "content": [{"type": "text", "text": v.to_string()}],
                 "isError": false,
             })),
-            Err((code, msg)) => {
-                // Tool-level failures are reported inside the result (MCP convention),
-                // with the code preserved so an agent can branch on it.
-                Ok(json!({
-                    "content": [{"type":"text","text": json!({"ok":false,"code":code,"error":msg}).to_string()}],
-                    "isError": true,
-                }))
-            }
+            Err(e) => Ok(tool_error(e)),
         }
     }
+}
 
-    fn session(&mut self, args: &Value) -> Result<&mut Session<QemuLinuxBackend>, (i64, String)> {
+impl<B: McpBackend> Srv<B> {
+    fn session(&mut self, args: &Value) -> Result<&mut Session<B>, (i64, String)> {
         let id = args["session_id"]
             .as_str()
             .ok_or((-32602, "missing session_id".to_string()))?;
@@ -393,7 +423,9 @@ impl Server {
             .get_mut(id)
             .ok_or((-32602, format!("unknown session {id}")))
     }
+}
 
+impl Provision for Server {
     fn create(&mut self, args: &Value, params: &Value) -> Result<Value, (i64, String)> {
         let id = resolve_session_id(
             self.pinned_session.as_deref(),
@@ -496,7 +528,9 @@ impl Server {
         self.sessions.insert(id.clone(), session);
         Ok(json!({"ok": true, "session_id": id}))
     }
+}
 
+impl<B: McpBackend> Srv<B> {
     fn observe(&mut self, args: &Value) -> Result<Value, (i64, String)> {
         let s = self.session(args)?;
         let obs = s.observe().map_err(|e| (-32000, e.to_string()))?;
@@ -510,12 +544,19 @@ impl Server {
         }))
     }
 
-    /// #910: the screenshot-only arm's observation. Built from an allowlist of fields, so a
-    /// field added to `Observation` later (a tree, windows, app state) never reaches it.
-    fn observe_screenshot(&mut self, args: &Value) -> Result<Value, (i64, String)> {
+    /// #910, #981: the screenshot-only arm's observation: the state version and the pixels.
+    /// Built from an allowlist of fields, so a field added to `Observation` later (a tree,
+    /// windows, app state) never reaches it. Returns MCP content blocks, not a JSON value.
+    fn observe_screenshot(&mut self, args: &Value) -> Result<Vec<Value>, (i64, String)> {
         let s = self.session(args)?;
         let obs = s.observe().map_err(|e| (-32000, e.to_string()))?;
-        Ok(screenshot_only_reply(&obs))
+        if obs.screenshot_artifact.is_none() {
+            return Err(screenshot_unavailable("the observation captured no screenshot"));
+        }
+        let png = s
+            .screenshot_png()
+            .map_err(|e| screenshot_unavailable(&e.to_string()))?;
+        screenshot_only_content(&obs, &png)
     }
 
     fn act(&mut self, args: &Value) -> Result<Value, (i64, String)> {
@@ -686,15 +727,37 @@ fn outcome_json(outcome: &myco_rt_core::ops::ActionOutcome) -> Value {
     }
 }
 
-/// The `observe_screenshot` reply (#910): exactly `ok`, `state_version` and `screenshot`.
-/// Track I's screenshot-only arm is granted this tool instead of `observe`, so it can never
-/// receive the accessibility tree, windows, processes or the introspection record.
-fn screenshot_only_reply(obs: &myco_rt_core::Observation) -> Value {
-    json!({
+/// The eight-byte PNG signature. `observe_screenshot` labels its image `image/png`, so it
+/// checks the bytes are one before it says so.
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// The agent-facing code when no image can be returned (#981). The detail stays on stderr:
+/// it may name a guest path, and a path in place of pixels is the defect this replaces.
+fn screenshot_unavailable(detail: &str) -> (i64, String) {
+    eprintln!("myco-rt-mcp: observe_screenshot: {detail}");
+    (-32000, "screenshot_unavailable".to_string())
+}
+
+/// The `observe_screenshot` reply (#910, #981): one text block holding exactly `ok` and
+/// `state_version`, and one MCP image block holding the PNG. Track I's screenshot-only and
+/// hcu+shell arms are granted this tool instead of `observe`, so they see the pixels and can
+/// never receive the accessibility tree, windows, processes, the introspection record or
+/// the guest screenshot path. Bytes that are not a PNG are refused, never relabelled.
+fn screenshot_only_content(
+    obs: &myco_rt_core::Observation,
+    png: &[u8],
+) -> Result<Vec<Value>, (i64, String)> {
+    if !png.starts_with(&PNG_SIGNATURE) {
+        return Err(screenshot_unavailable("the guest screenshot is not a PNG"));
+    }
+    let text = json!({
         "ok": true,
         "state_version": obs.state_version.0,
-        "screenshot": obs.screenshot_artifact,
-    })
+    });
+    Ok(vec![
+        json!({"type": "text", "text": text.to_string()}),
+        json!({"type": "image", "data": base64_encode(png), "mimeType": "image/png"}),
+    ])
 }
 
 #[cfg(test)]
@@ -703,27 +766,165 @@ mod screenshot_only_tests {
     use myco_rt_core::ops::{ProcessInfo, WindowInfo};
     use myco_rt_core::StateVersion;
 
-    fn rich_observation() -> myco_rt_core::Observation {
+    use myco_rt_core::ops::{ActionOutcome, EvidenceArtifacts, ProcessExit};
+
+    const GUEST_PATH: &str = "/runs/s/obs-7.png";
+
+    /// A known PNG: the signature, then bytes no other field holds.
+    fn known_png() -> Vec<u8> {
+        let mut v = PNG_SIGNATURE.to_vec();
+        v.extend_from_slice(b"IHDR-known-pixels-981");
+        v
+    }
+
+    fn rich_observation(artifact: Option<&str>) -> myco_rt_core::Observation {
         myco_rt_core::Observation {
             state_version: StateVersion(7),
             a11y_tree: json!({"role": "desktop", "children": [{"role": "text", "name": "A1"}], "introspection": {"entry": "x"}}),
-            screenshot_artifact: Some("/runs/s/obs-7.png".into()),
+            screenshot_artifact: artifact.map(String::from),
             processes: vec![ProcessInfo { pid: 1, name: "soffice".into() }],
             windows: vec![WindowInfo { id: "1".into(), title: "Budget.xlsx".into(), pid: 1 }],
         }
     }
 
+    #[derive(Debug)]
+    struct FakeErr(&'static str);
+    impl std::fmt::Display for FakeErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for FakeErr {}
+
+    /// A backend whose observation holds a tree, windows, processes and a guest screenshot
+    /// path, and whose screenshot is `png` (or a failure naming the guest path).
+    struct ShotBackend {
+        artifact: Option<&'static str>,
+        png: Option<Vec<u8>>,
+    }
+
+    impl Backend for ShotBackend {
+        type Err = FakeErr;
+        fn provision(&mut self) -> Result<(), FakeErr> { Ok(()) }
+        fn observe(&mut self) -> Result<myco_rt_core::Observation, FakeErr> {
+            Ok(rich_observation(self.artifact))
+        }
+        fn act(&mut self, _: &Action) -> Result<ActionOutcome, FakeErr> { Err(FakeErr("no act")) }
+        fn evidence(&mut self) -> Result<EvidenceArtifacts, FakeErr> { Err(FakeErr("no evidence")) }
+        fn reset(&mut self) -> Result<(), FakeErr> { Ok(()) }
+        fn destroy(&mut self) -> Result<(), FakeErr> { Ok(()) }
+    }
+    impl GuestScreenshot for ShotBackend {
+        type ShotErr = FakeErr;
+        fn screenshot_png(&mut self) -> Result<Vec<u8>, FakeErr> {
+            self.png.clone().ok_or(FakeErr("read /runs/s/obs-7.png: no such file"))
+        }
+    }
+    impl GuestFileRead for ShotBackend {
+        type ReadErr = FakeErr;
+        fn read_guest_file(&mut self, _: &str) -> Result<Vec<u8>, FakeErr> { Err(FakeErr("no read")) }
+    }
+    impl GuestFileWrite for ShotBackend {
+        type WriteErr = FakeErr;
+        fn write_guest_file(&mut self, _: &str, _: &[u8]) -> Result<usize, FakeErr> { Err(FakeErr("no write")) }
+    }
+    impl GuestProcessControl for ShotBackend {
+        type ProcErr = FakeErr;
+        fn launch_guest_process(&mut self, _: &str, _: &[String]) -> Result<String, FakeErr> { Err(FakeErr("no launch")) }
+        fn kill_guest_process(&mut self, _: &str) -> Result<ProcessExit, FakeErr> { Err(FakeErr("no kill")) }
+        fn relaunch_guest_process(&mut self, _: &str) -> Result<String, FakeErr> { Err(FakeErr("no relaunch")) }
+    }
+    impl Provision for Srv<ShotBackend> {
+        fn create(&mut self, _: &Value, _: &Value) -> Result<Value, (i64, String)> {
+            Err((-32000, "no provisioning in tests".into()))
+        }
+    }
+
+    /// A server holding one ready session `s` on `backend`.
+    fn server_with(backend: ShotBackend) -> Srv<ShotBackend> {
+        let mut session = Session::new_creating(
+            SessionConfig { session_id: "s".into(), permissions: Permissions::default(), idle_timeout: None },
+            backend,
+        );
+        session.create().expect("fake provision");
+        let mut sessions = HashMap::new();
+        sessions.insert("s".to_string(), session);
+        Srv { sessions, workspace: Ok(PathBuf::from(".")), next_id: 1, progress: None, pinned_session: None }
+    }
+
+    /// The `result` of a `tools/call observe_screenshot` through the full wire path.
+    fn observe_screenshot_result(backend: ShotBackend) -> Value {
+        let mut srv = server_with(backend);
+        let line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"observe_screenshot","arguments":{"session_id":"s"}}}"#;
+        let r: Value = serde_json::from_str(&handle_line(&mut srv, line).unwrap()).unwrap();
+        r["result"].clone()
+    }
+
+    fn assert_no_tree_or_path(result: &Value) {
+        let text = result.to_string();
+        for leaked in ["a11y_tree", "desktop", "introspection", "Budget.xlsx", "soffice", "windows", "processes", GUEST_PATH, "\"screenshot\""] {
+            assert!(!text.contains(leaked), "observe_screenshot reply leaked {leaked}: {text}");
+        }
+    }
+
+    /// #981: the reply carries the known PNG as an MCP image block, the text block holds
+    /// exactly `ok` and `state_version`, and no tree, window, process or guest path reaches
+    /// it. A path-only reply (the defect), routing to `observe` (#914 M6) or an appended
+    /// `windows` field (#914 V5) each fail here.
     #[test]
-    fn reply_carries_only_the_version_and_the_screenshot() {
-        let r = screenshot_only_reply(&rich_observation());
-        let mut keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
+    fn reply_carries_the_png_as_image_content_and_nothing_else() {
+        let result = observe_screenshot_result(ShotBackend { artifact: Some(GUEST_PATH), png: Some(known_png()) });
+        assert_eq!(result["isError"], false, "{result}");
+        let content = result["content"].as_array().expect("content blocks");
+        assert_eq!(content.len(), 2, "one text block and one image block: {result}");
+
+        let image = &content[1];
+        assert_eq!(image["type"], "image", "{result}");
+        assert_eq!(image["mimeType"], "image/png", "{result}");
+        let data = image["data"].as_str().expect("base64 image data");
+        assert_eq!(base64_decode(data).unwrap(), known_png(), "the image is the backend's PNG");
+
+        assert_eq!(content[0]["type"], "text");
+        let body: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        let mut keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, vec!["ok", "screenshot", "state_version"]);
-        assert_eq!(r["state_version"], 7);
-        assert_eq!(r["screenshot"], "/runs/s/obs-7.png");
-        let text = r.to_string();
-        for leaked in ["a11y_tree", "desktop", "introspection", "Budget.xlsx", "soffice", "windows"] {
-            assert!(!text.contains(leaked), "screenshot-only reply leaked {leaked}: {text}");
+        assert_eq!(keys, vec!["ok", "state_version"]);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["state_version"], 7);
+
+        assert_no_tree_or_path(&result);
+    }
+
+    /// No image means an error, never a path in its place: the observation captured no
+    /// screenshot (even if stale bytes could still be fetched), the fetch failed, or the
+    /// bytes are not a PNG (here, the guest path itself).
+    #[test]
+    fn no_image_is_an_error_and_never_a_path() {
+        let cases = [
+            ("no capture", ShotBackend { artifact: None, png: Some(known_png()) }),
+            ("fetch failed", ShotBackend { artifact: Some(GUEST_PATH), png: None }),
+            ("not a PNG", ShotBackend { artifact: Some(GUEST_PATH), png: Some(GUEST_PATH.as_bytes().to_vec()) }),
+        ];
+        for (label, backend) in cases {
+            let result = observe_screenshot_result(backend);
+            assert_eq!(result["isError"], true, "{label}: {result}");
+            let content = result["content"].as_array().unwrap();
+            assert!(content.iter().all(|c| c["type"] == "text"), "{label}: no image block on error: {result}");
+            let body: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(body["error"], "screenshot_unavailable", "{label}: {result}");
+            assert_no_tree_or_path(&result);
+        }
+    }
+
+    /// The tree-carrying `observe` is unchanged on the same backend: the contrast that shows
+    /// the fixture really holds a tree, windows and the path.
+    #[test]
+    fn observe_on_the_same_backend_still_carries_the_tree() {
+        let mut srv = server_with(ShotBackend { artifact: Some(GUEST_PATH), png: Some(known_png()) });
+        let line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"observe","arguments":{"session_id":"s"}}}"#;
+        let text = handle_line(&mut srv, line).unwrap();
+        for present in ["a11y_tree", "Budget.xlsx", "obs-7.png"] {
+            assert!(text.contains(present), "fixture should carry {present}: {text}");
         }
     }
 

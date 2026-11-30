@@ -5,7 +5,9 @@
  * Three arms on the same task, model, budget and gate, differing only in the channel added
  * on top of the shared acting surface (`myco-rt` observe_screenshot + act, and the gate):
  *
- *  - `screenshot-only`  nothing added (the C1 condition: the agent sees pixels);
+ *  - `screenshot-only`  nothing added (the C1 condition: the agent sees pixels, because
+ *                       `observe_screenshot` returns the screenshot as an MCP image block,
+ *                       not a guest path the arm cannot open: #981);
  *  - `hcu+shell`        a guest shell (`myco-rt` launch_process). The live hcu+shell arm
  *                       (src/baseline/hcu-shell/) drives HCU with its own bounded shell; this
  *                       is its MCP-surface analogue for a like-for-like launch audit;
@@ -61,8 +63,8 @@ export type CapabilityArm = (typeof CAPABILITY_ARMS)[number];
 
 const RT = "myco-rt";
 /**
- * The shared base. Its observation is `observe_screenshot` (state version and screenshot
- * path only), never `observe`, whose reply carries the AT-SPI accessibility tree, windows
+ * The shared base. Its observation is `observe_screenshot` (state version and the screenshot
+ * as a PNG image, #981), never `observe`, whose reply carries the AT-SPI accessibility tree, windows
  * and processes (#910): a tree in the base would make "screenshot-only" a tree arm.
  */
 const BASE_TOOLS = [
@@ -81,8 +83,8 @@ export const STRUCTURED_STATE_ARMS: readonly CapabilityArm[] = ["structured-stat
  * The tools whose reply carries no accessibility tree and no app state (#910). Closed and
  * fail-closed: any granted tool not listed here counts as tree- or state-carrying, so a new
  * tool must be reviewed before an arm outside `STRUCTURED_STATE_ARMS` may hold it.
- *  - `observe_screenshot`: `{ok, state_version, screenshot}` only (myco-rt-mcp
- *    `screenshot_only_reply`, pinned by its `screenshot_only_tests`);
+ *  - `observe_screenshot`: a text block `{ok, state_version}` and one PNG image block only
+ *    (myco-rt-mcp `screenshot_only_content`, pinned by its `screenshot_only_tests`; #981);
  *  - `act`: the three-way outcome only; `launch_process`: a handle only;
  *  - the gate: a codes-only verdict.
  * Not listed, so tree-carrying: `myco-rt` `observe` (`a11y_tree`, `windows`) and every

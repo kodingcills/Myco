@@ -110,7 +110,9 @@ describe("catalog drift", () => {
   it("classifies exactly the tools myco-rt-mcp serves", () => {
     const src = readFileSync(join(ROOT, "runtime/crates/myco-rt-mcp/src/main.rs"), "utf8");
     const start = src.indexOf("fn tool_defs()");
-    const end = src.indexOf("\nimpl Server", start);
+    // The end of `tool_defs` (a column-0 closing brace). #981 made the server generic, so
+    // the next item is no longer `impl Server`.
+    const end = src.indexOf("\n}\n", start);
     expect(start).toBeGreaterThan(0);
     expect(end).toBeGreaterThan(start);
     const served = [...src.slice(start, end).matchAll(/"name":\s*"([^"]+)"/g)].map((m) => m[1]);
@@ -121,8 +123,11 @@ describe("catalog drift", () => {
   it("names the same session-pin env var as myco-rt-mcp, and create goes through the pin", () => {
     const src = readFileSync(join(ROOT, "runtime/crates/myco-rt-mcp/src/main.rs"), "utf8");
     expect(src).toContain(`const SESSION_ID_ENV: &str = "${MYCO_RT_SESSION_ENV}";`);
-    const create = src.slice(src.indexOf("    fn create(&mut self"));
-    expect(create.slice(0, 400)).toContain("resolve_session_id(");
+    // #981: `create` is the binary's `Provision` impl (the trait also declares it).
+    const impl = src.indexOf("impl Provision for Server {\n    fn create(&mut self");
+    expect(impl).toBeGreaterThan(0);
+    const create = src.slice(impl);
+    expect(create.slice(0, 450)).toContain("resolve_session_id(");
   });
 
   it("classifies exactly the ops the Windows guest agent registers", () => {

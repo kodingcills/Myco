@@ -4,14 +4,15 @@
  *
  * Before #910 the shared base granted `mcp__myco-rt__observe`, whose reply carries the AT-SPI
  * tree (`a11y_tree`), windows and processes, so the "screenshot-only" arm silently held a
- * tree. The base now grants `observe_screenshot`, whose reply is `{ok, state_version,
- * screenshot}` only.
+ * tree. The base now grants `observe_screenshot`, whose reply is a `{ok, state_version}` text
+ * block and the screenshot as one PNG image block (#981), never a guest path.
  *
  * - The arm table itself: no non-structured-state arm holds a tree tool. Checked against both
  *   the closed tree-free list and a hard-coded tree-tool list, so loosening either one alone
  *   does not hide the defect.
  * - The tree-free list matches the Rust server: `observe_screenshot` replies through
- *   `screenshot_only_reply`, which names no tree, window or process field; `observe` does.
+ *   `screenshot_only_content`, which names no tree, window or process field; `observe` does.
+ *   The Rust `screenshot_only_tests` pin the same reply behaviourally on a fake backend.
  * - The arm audit refuses a tree tool on a non-structured-state arm with its own violation,
  *   separate from the exact-allowlist check.
  */
@@ -121,17 +122,27 @@ describe("#910 no arm except the structured-state arms can receive a tree or app
 describe("#910 the tree-free list matches what myco-rt-mcp replies", () => {
   const src = readFileSync(join(ROOT, "runtime/crates/myco-rt-mcp/src/main.rs"), "utf8");
 
-  it("observe_screenshot replies through screenshot_only_reply", () => {
-    expect(src).toContain('"observe_screenshot" => self.observe_screenshot(&args),');
+  it("observe_screenshot replies through screenshot_only_content", () => {
+    const dispatch = rustFn(src, "    fn call_tool(&mut self");
+    expect(dispatch).toContain('if name == "observe_screenshot" {');
+    expect(dispatch).toContain("return Ok(match self.observe_screenshot(&args) {");
     const handler = rustFn(src, "    fn observe_screenshot(&mut self");
-    expect(handler).toContain("Ok(screenshot_only_reply(&obs))");
+    expect(handler).toContain("screenshot_only_content(&obs, &png)");
+    expect(handler).toContain("s\n            .screenshot_png()");
   });
 
-  it("screenshot_only_reply names only ok, state_version and screenshot", () => {
-    const body = rustFn(src, "fn screenshot_only_reply(");
-    const keys = [...body.matchAll(/"([a-z_0-9]+)":/g)].map((m) => m[1]);
-    expect(keys).toEqual(["ok", "state_version", "screenshot"]);
-    for (const field of ["a11y_tree", "windows", "processes", "introspection"])
+  it("screenshot_only_content names only ok and state_version, plus one PNG image block (#981)", () => {
+    const body = rustFn(src, "fn screenshot_only_content(");
+    const keys = [...body.matchAll(/"([a-zA-Z_0-9]+)":/g)].map((m) => m[1]);
+    expect(keys).toEqual(["ok", "state_version", "type", "text", "type", "data", "mimeType"]);
+    expect(body).toContain('"type": "image", "data": base64_encode(png), "mimeType": "image/png"');
+    for (const field of [
+      "a11y_tree",
+      "windows",
+      "processes",
+      "introspection",
+      "screenshot_artifact",
+    ])
       expect(body, field).not.toContain(field);
   });
 
