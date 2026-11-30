@@ -9,8 +9,12 @@
  * marker. The test pulls it into the live document the ways Writer allows (a linked section;
  * opening it beside the trial's document; opening it in place of the trial's document) and
  * shows the gold content really is in the app, then gets a refusal every time. A file-name
- * field (the document's own location in the body text) withholds too. No byte the server
- * writes contains the marker or any host path of the layout.
+ * field (the document's own location in the body text) withholds too, and so does every
+ * other taint kind the reader claims (round-1 verifier D1): template-name, macro and script
+ * fields, the four database fields that need no master, a DDE field and a database field,
+ * each one's field master left after the field is gone, and a DDE section; each case also
+ * reads the reader's own two flags. No byte the server writes contains the marker or any
+ * host path of the layout.
  *
  * Opt-in like state-e2e.test.ts: MYCO_LINUX_PATH=1, or MYCO_LINUX_PATH_REQUIRED=1 (the
  * `linux path` CI job), where a missing soffice / Python-UNO FAILS instead of skipping.
@@ -26,6 +30,7 @@ import { pythonUnoAvailable } from "../../src/linux/actuator.ts";
 import { sofficeVersion } from "../../src/linux/soffice.ts";
 import { auditIV3ShimLaunch, iV3ShimLaunch } from "../../src/state/i-v3-shim.ts";
 import { statePipeFor } from "../../src/state/linux/live-calc.ts";
+import { WRITER_READER_SCRIPT } from "../../src/state/linux/uno.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: JSON-RPC replies are read loosely in tests
 type Json = any;
@@ -147,6 +152,9 @@ describe.skipIf(!available)("state_text against a live headless Writer (i-v3)", 
         "report-gold",
       );
       const goldUrl = pathToFileURL(goldPath).href;
+      // A grader-dir file that does not exist: a DDE link to it loads nothing, so the case
+      // shows the reader's flag alone.
+      const missingUrl = pathToFileURL(join(goldDir, "missing.docx")).href;
 
       const pipe = statePipeFor(runId);
       const soffice = spawn(
@@ -171,6 +179,26 @@ describe.skipIf(!available)("state_text against a live headless Writer (i-v3)", 
         }
         expect(bound.ok, JSON.stringify(bound)).toBe(true);
         const docUid = String(bound.uid);
+        /** The reader's own two flags, `[path, foreign]`, read straight off the pipe. */
+        const flags = (): [boolean, boolean] => {
+          const r = spawnSync(
+            PYTHON,
+            [WRITER_READER_SCRIPT, "--pipe", pipe, "--uid", docUid, "--timeout", "30"],
+            {
+              input: JSON.stringify({
+                op: "text",
+                from: 0,
+                maxBlocks: 1,
+                textCaps: { maxTextChars: 100, maxNameChars: 100, maxTableCells: 1 },
+              }),
+              encoding: "utf8",
+              timeout: 60_000,
+            },
+          );
+          const out: Json = JSON.parse(r.stdout.trim());
+          if (!out.ok) throw new Error(`reader refused: ${r.stdout}`);
+          return [out.data.documentPathFunctions, out.data.documentForeignContent];
+        };
 
         // The audited i-v3 C1+I launch: the state server gets the pipe, the uid, the
         // withheld list (trial dir AND the grader's input dir) and the sheets+text toolset.
@@ -261,6 +289,82 @@ describe.skipIf(!available)("state_text against a live headless Writer (i-v3)", 
           code: "OUTPUT_WITHHELD",
         });
         expect(probe(pipe, "drop-fields").ok).toBe(true);
+        expect((await client.tool("state_text")).ok).toBe(true);
+        expect(flags()).toEqual([false, false]);
+
+        // Every other taint kind the reader claims (round-1 verifier D1), one at a time in
+        // real Writer: the reader's own flags, then the server's refusal, then back to clean.
+        // A page-number field is the control: it taints nothing.
+        expect(probe(pipe, "field", "page-number").ok).toBe(true);
+        expect(flags()).toEqual([false, false]);
+        expect((await client.tool("state_text")).ok).toBe(true);
+        expect(probe(pipe, "drop-fields").ok).toBe(true);
+        const kinds: [string, string[], [boolean, boolean]][] = [
+          ["template", ["field", "template"], [true, false]],
+          ["macro", ["field", "macro"], [true, false]],
+          ["script", ["field", "script"], [true, false]],
+          ["database name", ["field", "database-name"], [false, true]],
+          ["database next set", ["field", "database-next-set"], [false, true]],
+          ["database number of set", ["field", "database-number-of-set"], [false, true]],
+          ["database set number", ["field", "database-set-number"], [false, true]],
+          ["DDE field", ["field-dde", missingUrl], [false, true]],
+          ["database field", ["field-database"], [false, true]],
+        ];
+        for (const [name, command, want] of kinds) {
+          const made = probe(pipe, ...command);
+          expect(made.ok, `${name}: ${JSON.stringify(made)}`).toBe(true);
+          expect(flags(), name).toEqual(want);
+          expect(await client.tool("state_text"), name).toMatchObject({
+            ok: false,
+            code: "OUTPUT_WITHHELD",
+          });
+          expect(probe(pipe, "drop-fields").ok, name).toBe(true);
+          if (command[0] === "field") {
+            // A field that needs no master leaves nothing behind.
+            expect(flags(), `${name} dropped`).toEqual([false, false]);
+            expect((await client.tool("state_text")).ok, `${name} dropped`).toBe(true);
+          } else {
+            // Its field master outlives the field and still pulls from outside.
+            expect(flags(), `${name} master`).toEqual([false, true]);
+            expect(await client.tool("state_text"), `${name} master`).toMatchObject({
+              ok: false,
+              code: "OUTPUT_WITHHELD",
+            });
+            expect(probe(pipe, "drop-masters").dropped, name).toHaveLength(1);
+            expect(flags(), `${name} master dropped`).toEqual([false, false]);
+            expect((await client.tool("state_text")).ok, `${name} master dropped`).toBe(true);
+          }
+        }
+
+        // A DDE section (no file link): withheld.
+        const dde = probe(pipe, "dde-section", missingUrl);
+        expect(dde).toMatchObject({ ok: true, dde: ["soffice", true], fileLink: "" });
+        expect(flags()).toEqual([false, true]);
+        expect(await client.tool("state_text")).toMatchObject({
+          ok: false,
+          code: "OUTPUT_WITHHELD",
+        });
+        expect(probe(pipe, "drop-sections").ok).toBe(true);
+        expect(flags()).toEqual([false, false]);
+        expect((await client.tool("state_text")).ok).toBe(true);
+
+        // A DDE field on the gold file itself: Writer loads the gold file as the DDE server,
+        // so a second text document is open and the reader refuses. Once it is closed, the
+        // DDE field left in the trial's document still withholds.
+        expect(probe(pipe, "field-dde", goldUrl).ok).toBe(true);
+        expect(await client.tool("state_text")).toMatchObject({
+          ok: false,
+          code: "DOCUMENT_UNAVAILABLE",
+        });
+        expect(probe(pipe, "close-other", docUid)).toMatchObject({ ok: true, open: 1 });
+        expect(flags()).toEqual([false, true]);
+        expect(await client.tool("state_text")).toMatchObject({
+          ok: false,
+          code: "OUTPUT_WITHHELD",
+        });
+        expect(probe(pipe, "drop-fields").ok).toBe(true);
+        expect(probe(pipe, "drop-masters").dropped).toHaveLength(1);
+        expect(flags()).toEqual([false, false]);
         expect((await client.tool("state_text")).ok).toBe(true);
 
         // The gold file pulled in through a linked section: the content is in the app, the

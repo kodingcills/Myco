@@ -7,10 +7,22 @@ the trial's soffice pipe:
   uid                       the RuntimeUID of the one text document open (the binding)
   field-filename [FORMAT]   Insert > Field > File Name at the end of the body (FORMAT 3:
                             name and extension only, so no host path is shown)
-  drop-fields               remove every text field
+  field KIND                Insert > Field of one more kind at the end of the body, with
+                            no field master: KIND is one of FIELD_KINDS below (template
+                            name, macro, script, the database fields that need no
+                            master, and page-number, a control with neither taint);
+                            reports the field's service names
+  field-dde URL             Insert > Field > DDE: a DDE field master (soffice, URL) and a
+                            DDE field on it
+  field-database            Insert > Field > Database: a database field master (a data
+                            source, table and column) and a database field on it
+  drop-fields               remove every text field (field masters stay)
+  drop-masters              remove every DDE and database field master
   link-section URL          Insert > Section, Link: a section showing the file at URL, and
                             report the section's text, so the test proves the linked
                             content really is in the live document
+  dde-section URL           Insert > Section, DDE: a section whose content is a DDE link
+                            (soffice, URL); no link update is run
   drop-sections             remove every section (its text goes with it)
   open URL                  open the file at URL too, so two text documents are open
   close-other UID           close every text document whose RuntimeUID is not UID
@@ -30,6 +42,19 @@ import uno
 from com.sun.star.beans import PropertyValue
 
 TEXT_DOCUMENT = "com.sun.star.text.TextDocument"
+
+# `field KIND`: the text field service each kind inserts (none of them needs a field master).
+FIELD_KINDS = {
+    "template": "TemplateName",
+    "macro": "Macro",
+    "script": "Script",
+    "database-name": "DatabaseName",
+    "database-next-set": "DatabaseNextSet",
+    "database-number-of-set": "DatabaseNumberOfSet",
+    "database-set-number": "DatabaseSetNumber",
+    "page-number": "PageNumber",
+}
+FOREIGN_MASTERS = (".fieldmaster.dde.", ".fieldmaster.database")
 
 
 def connect(pipe):
@@ -87,6 +112,51 @@ def main(argv):
         text = doc.getText()
         text.insertTextContent(text.getEnd(), field, False)
         out["shown"] = field.getPresentation(False)
+    elif a.command == "field":
+        field = doc.createInstance("com.sun.star.text.TextField." + FIELD_KINDS[a.args[0]])
+        text = doc.getText()
+        text.insertTextContent(text.getEnd(), field, False)
+        out["services"] = sorted(field.getSupportedServiceNames())
+    elif a.command == "field-dde":
+        master = doc.createInstance("com.sun.star.text.FieldMaster.DDE")
+        master.Name = "MycoProbeDde"
+        master.DDECommandType = "soffice"
+        master.DDECommandFile = a.args[0]
+        master.DDECommandElement = ""
+        master.IsAutomaticUpdate = False
+        field = doc.createInstance("com.sun.star.text.TextField.DDE")
+        field.attachTextFieldMaster(master)
+        text = doc.getText()
+        text.insertTextContent(text.getEnd(), field, False)
+        out["services"] = sorted(field.getSupportedServiceNames())
+    elif a.command == "field-database":
+        master = doc.createInstance("com.sun.star.text.FieldMaster.Database")
+        master.DataBaseName = "MycoProbeSource"
+        master.DataTableName = "probe"
+        master.DataColumnName = "value"
+        field = doc.createInstance("com.sun.star.text.TextField.Database")
+        field.attachTextFieldMaster(master)
+        text = doc.getText()
+        text.insertTextContent(text.getEnd(), field, False)
+        out["services"] = sorted(field.getSupportedServiceNames())
+    elif a.command == "drop-masters":
+        masters = doc.getTextFieldMasters()
+        names = [
+            n for n in masters.getElementNames()
+            if any(marker in n.lower() for marker in FOREIGN_MASTERS)
+        ]
+        for name in names:
+            masters.getByName(name).dispose()
+        out["dropped"] = names
+    elif a.command == "dde-section":
+        text = doc.getText()
+        section = doc.createInstance("com.sun.star.text.TextSection")
+        text.insertTextContent(text.getEnd(), section, False)
+        section.DDECommandType = "soffice"
+        section.DDECommandFile = a.args[0]
+        section.DDECommandElement = ""
+        out["dde"] = [section.DDECommandType, bool(section.DDECommandFile)]
+        out["fileLink"] = section.FileLink.FileURL
     elif a.command == "drop-fields":
         enum = doc.getTextFields().createEnumeration()
         fields = []

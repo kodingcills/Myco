@@ -217,7 +217,7 @@ echoing the method. A notification gets no reply.
 | Backend | Status | Reads |
 |---|---|---|
 | `linux-uno` | shipped | A live headless LibreOffice Calc over Python-UNO (`src/state/linux/uno.ts`, `scripts/linux/calc_state.py`), and a live Writer for `state_text` (`scripts/linux/writer_state.py`). |
-| `windows-uia` | not built | Planned: the guest's Calc over UIA/UNO, through the guest agent. It implements the same four methods. The VM work is local and single-owner, so it comes later. |
+| `windows-uia` | not built | Planned: the guest's Calc over UIA/UNO, through the guest agent. It implements the same `StateBackend` interface. The VM work is local and single-owner, so it comes later. |
 | `fake` | tests | An in-memory grid (`test/state/fake-backend.ts`). |
 
 ## Arms

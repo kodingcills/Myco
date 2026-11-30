@@ -129,6 +129,100 @@ describe("the bar on a test-only frozen copy", () => {
     expect(a.byDomain.libreoffice_writer.cap.trials).toBe(22);
   });
 
+  /**
+   * Rewrite every feasible task's two rows: `outcome(i, arm)` gives the row's lastAction and
+   * score for the i-th feasible task. Infeasible rows are left as they are.
+   */
+  const feasibleRows = (
+    pk: Json,
+    p: IV3Prereg,
+    outcome: (i: number, arm: string) => { lastAction?: string | null; upstreamScore?: number },
+  ) => {
+    const infeasible = new Set(p.taskSet.infeasible);
+    const index = new Map(
+      p.taskSet.taskIds.filter((t) => !infeasible.has(t)).map((t, i) => [t, i] as const),
+    );
+    for (const r of pk.rows) {
+      const i = index.get(r.taskId);
+      if (i !== undefined) Object.assign(r, outcome(i, r.arm));
+    }
+  };
+
+  // Pre-registered `verified`: lastAction DONE AND score exactly 1.0 (round-1 verifier D2).
+  it("a score of 1.0 without DONE is not verified (C1+I says NOT DONE on every task)", () => {
+    const a = run((pk, p) =>
+      feasibleRows(pk, p, (_i, arm) => (arm === "C1+I" ? { lastAction: "NOT DONE" } : {})),
+    );
+    expect(a.feasible.cap).toMatchObject({ trials: 68, verified: 0 });
+    expect(a.components[0]).toMatchObject({ shown: false, favouring: 0, against: 10 });
+    expect(a.barShown).toBe(false);
+  });
+
+  it("a score of 1.0 with lastAction null is not verified", () => {
+    const a = run((pk, p) =>
+      feasibleRows(pk, p, (i, arm) => (arm === "C1+I" && i < 3 ? { lastAction: null } : {})),
+    ) as Json;
+    expect(a.feasible.cap.verified).toBe(65);
+  });
+
+  it.each([0.5, 0.999, 1.5])("a score of %s with DONE is not verified", (score) => {
+    const a = run((pk, p) =>
+      feasibleRows(pk, p, (_i, arm) => (arm === "C1+I" ? { upstreamScore: score } : {})),
+    );
+    expect(a.feasible.cap).toMatchObject({ trials: 68, verified: 0 });
+    expect(a.components[0]).toMatchObject({ shown: false, favouring: 0, against: 10 });
+    expect(a.barShown).toBe(false);
+  });
+
+  // Bar 1: at least 5 discordant tasks AND the one-sided exact McNemar p <= 0.05.
+  const discordantPack = (favouring: number, against: number) =>
+    run((pk, p) =>
+      feasibleRows(pk, p, (i, arm) => {
+        // Both arms verify every feasible task, except the first `favouring` (C1+I only)
+        // and the next `against` (C1 only).
+        const cap = !(i >= favouring && i < favouring + against);
+        const base = i >= favouring;
+        return { lastAction: "DONE", upstreamScore: (arm === "C1+I" ? cap : base) ? 1 : 0 };
+      }),
+    );
+
+  it("5 favouring and 5 against (10 discordant, p ~ 0.62): not shown on p", () => {
+    const a = discordantPack(5, 5);
+    expect(a.refusals).toEqual([]);
+    expect(a.components[0]).toMatchObject({ shown: false, discordant: 10, favouring: 5 });
+    expect((a.components[0] as Json).p).toBeCloseTo(0.623, 3);
+    expect(a.components[0]?.reason).toMatch(/^p = 0\.6230 > 0\.05$/);
+    expect(a.components[1]).toMatchObject({ shown: false, reason: "bar 1 not shown" });
+    expect(a).toMatchObject({ barShown: false, status: "not-shown", exitCode: 1 });
+  });
+
+  it("9 favouring and 3 against (p ~ 0.073): not shown; 10 and 3 (p ~ 0.046): shown", () => {
+    const over = discordantPack(9, 3);
+    expect((over.components[0] as Json).p).toBeCloseTo(299 / 4096, 6);
+    expect(over.components[0]).toMatchObject({ shown: false, discordant: 12 });
+    expect(over.components[0]?.reason).toMatch(/> 0\.05$/);
+    expect(over.barShown).toBe(false);
+    const under = discordantPack(10, 3);
+    expect((under.components[0] as Json).p).toBeCloseTo(378 / 8192, 6);
+    expect(under.components[0]).toMatchObject({ shown: true, reason: null });
+  });
+
+  // Bar 2: the bootstrap upper bound of C1+I's steps per verified over C1's is below 1.0.
+  it("bar 1 shown but C1+I's steps per verified above C1's: bar 2 not shown", () => {
+    const a = run((pk, p) => {
+      // C1 verifies 58 of 68 (10 discordant, p < 0.001); C1+I takes 30 steps, C1 takes 10.
+      feasibleRows(pk, p, (i, arm) => ({ upstreamScore: arm === "C1+I" || i < 58 ? 1 : 0 }));
+      for (const r of pk.rows) r.steps = r.arm === "C1+I" ? 30 : 10;
+    });
+    expect(a.refusals).toEqual([]);
+    expect(a.components[0]).toMatchObject({ shown: true, favouring: 10, against: 0 });
+    const b2 = a.components[1] as Json;
+    expect(b2.shown).toBe(false);
+    expect(b2.upper95).toBeGreaterThanOrEqual(1);
+    expect(b2.reason).toMatch(/^upper bound \d+\.\d{4} >= 1$/);
+    expect(a).toMatchObject({ barShown: false, status: "not-shown", exitCode: 1 });
+  });
+
   it("4 discordant tasks: underpowered at n, not shown", () => {
     const p = frozenCopy();
     const a = analyzeIV3Pack(pack(p, 64), ctx(p));

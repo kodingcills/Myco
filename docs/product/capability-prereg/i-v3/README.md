@@ -90,6 +90,14 @@ reproduces every row of the spec's power table and i-v2's figures.
 The gain is not assumed to be uniform. If `state_text` adds nothing on Writer, power is
 0.50, which is below Calc alone. A "not shown" is not evidence of no effect.
 
+## Open for the lead before freezing: the overlap with i-v2
+
+The 47 Calc tasks are in both i-v2 and i-v3. If both are run, the Calc effect gets two
+chances at a bar. This draft does not decide how the two results relate (for example: only
+one of them is run, one is primary and the other confirmatory, or the alpha is split). That
+needs a lead ruling, and the ruling goes into `prereg.json` before it is frozen
+(PR #994 round-1 verifier, N1).
+
 ## Simulated rows never count
 
 This follows the S/T/C ruling and #936. A row counts only with provenance `live-trial` and
