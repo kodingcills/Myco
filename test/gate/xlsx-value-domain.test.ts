@@ -232,12 +232,14 @@ describe("D3 VE: serial 0 in the 1904 date system is a real day the gate refuses
     expect(gate.reasons.join(" ")).toContain("TARGET_MISMATCH: cell D4");
   });
 
-  it("1904 serial 0 renders as the day 1904-01-01 and is flagged; 1900 serial 0 stays no day", () => {
+  it("1904 serial 0 renders as the day 1904-01-01 and is flagged; 1900 serial 0 is never a day", () => {
     const date = { kind: "date" } as const;
     expect(renderNumber(0, date, 1904)).toBe("1904-01-01");
     expect(renderNumber(0.5, date, 1904)).toBe(MARKERS.dateTime);
-    expect(renderNumber(-1, date, 1904)).toBe(MARKERS.impossibleDate);
-    expect(renderNumber(0, date, 1900)).toBe(MARKERS.impossibleDate);
+    // 1904 serial -1 and 1900 serial 0 were the impossible-date marker until #961: now
+    // ambiguous serials, their raw serial and date system (lead ruling 2).
+    expect(renderNumber(-1, date, 1904)).toBe(`${MARKERS.ambiguousDate}1904:-1`);
+    expect(renderNumber(0, date, 1900)).toBe(`${MARKERS.ambiguousDate}1900:0`);
     expect(isUngradedDate(0, date, 1904)).toBe(true);
     expect(isUngradedDate(0, date, 1900)).toBe(false);
     expect(isUngradedDate(1, date, 1904)).toBe(false);
@@ -364,6 +366,7 @@ describe("judgeNumbers: each stored number compared in its column's domain (#581
       targets: ["B4"],
       collateral: ["B6"],
       unjudged: [],
+      ambiguous: [],
     });
   });
 });
@@ -600,7 +603,19 @@ describe("serial sweep: serialDay agrees with the grader on every serial, both s
       }
     expect(violations).toEqual([]);
     expect(disagreements).toEqual([]);
-    // The only refusal is the real day the grader denies: 1904 serial 0 (D1).
-    expect(refused).toEqual(["1904:0"]);
+    // The refusals: the ambiguous serial ranges (lead ruling 2 on #961: 1900 serials up to 60
+    // and negative 1904 serials, compared by raw serial only, so an ISO day in the task never
+    // equals one), and the real day the grader denies, 1904 serial 0 (D1). Until #961 only
+    // 1904:0 was refused here: 1900 serials 1, 2 and 59 verified, -1, 0 and 60 were refuted.
+    expect(refused).toEqual([
+      "1900:-1",
+      "1900:0",
+      "1900:1",
+      "1900:2",
+      "1900:59",
+      "1900:60",
+      "1904:-1",
+      "1904:0",
+    ]);
   });
 });

@@ -42,6 +42,7 @@ import {
 } from "../tasks/fixture.ts";
 import { groundTruth, isAutoCorrectImmune, locateInFixture } from "../tasks/intent.ts";
 import {
+  isAmbiguousDateText,
   looksLikeZip,
   type NumberColumnType,
   readXlsxDocument,
@@ -140,6 +141,9 @@ export function judgeNumbers(
   const unjudged: string[] = [];
   for (const [ref, domain] of Object.entries(doc.numbers ?? {})) {
     if (ungraded.has(ref)) continue;
+    // An ambiguous-range date (lead ruling 2 on #961) is compared by its raw serial and date
+    // system only, exactly (`diffSavedDocument`), never by a column type.
+    if (isAmbiguousDateText(doc.cells[ref])) continue;
     const type = columnTypeOf(ref, expected);
     if (type === undefined) unjudged.push(ref);
     else if (!(domain as readonly string[]).includes(type)) mismatched.push(ref);
@@ -280,6 +284,12 @@ export function diffDocument(
 export interface SavedDocumentDiff extends DocumentDiff {
   /** Stored numbers under a header the schema does not know (`judgeNumbers`). */
   readonly unjudged: readonly string[];
+  /**
+   * Cells that differ where the saved or the expected cell is an ambiguous-range date (lead
+   * ruling 2 on #961): not in `targets` or `collateral`, since no day is read from the
+   * serial, but never a match. The family fails them closed (XLSX_AMBIGUOUS_DATE_RANGE).
+   */
+  readonly ambiguous: readonly string[];
 }
 
 /**
@@ -288,8 +298,15 @@ export interface SavedDocumentDiff extends DocumentDiff {
  * when it is a stored number its column's type does not accept (`judgeNumbers`), exactly as
  * the independent grader's typed comparison fails it. The text comparison stays: a number
  * the grader accepts whose text is not the expected text still differs (the cell model and
- * R1 are unchanged, so nothing verifies that did not before). CSV has no stored kind, so its
- * diff is `diffDocument`'s.
+ * R1 are unchanged, so nothing verifies that did not before). Never by value alone (lead
+ * ruling 1 on #961): no oracle spec marks a column untyped, so every stored number is
+ * compared by its text and its column's type. CSV has no stored kind, so its diff is
+ * `diffDocument`'s.
+ *
+ * A date in an ambiguous serial range (1900 serials up to 60, negative 1904 serials; lead
+ * ruling 2 on #961) is its raw serial and date system (`MARKERS.ambiguousDate`), so it
+ * matches only exactly that serial in that system. A differing cell where either side is
+ * such a date goes to `ambiguous`, never silently to a day comparison.
  */
 export function diffSavedDocument(
   doc: SavedDocument,
@@ -298,13 +315,27 @@ export function diffSavedDocument(
 ): SavedDocumentDiff {
   const text = diffDocument(doc.cells, expected, targets);
   const { mismatched, unjudged } = judgeNumbers(doc, expected);
-  const targetDiffs = [...text.targets];
-  const collateral = [...text.collateral];
+  const ambiguous: string[] = [];
+  const isAmbiguous = (ref: string) =>
+    isAmbiguousDateText(Object.hasOwn(doc.cells, ref) ? doc.cells[ref] : undefined) ||
+    isAmbiguousDateText(expected.get(ref));
+  const keep = (refs: readonly string[]) =>
+    refs.filter((ref) => {
+      if (!isAmbiguous(ref)) return true;
+      ambiguous.push(ref);
+      return false;
+    });
+  const targetDiffs = keep(text.targets);
+  const collateral = keep(text.collateral);
   for (const ref of mismatched) {
     const list = targets.has(ref) ? targetDiffs : collateral;
     if (!list.includes(ref)) list.push(ref);
   }
-  return { targets: targetDiffs, collateral, unjudged };
+  return { targets: targetDiffs, collateral, unjudged, ambiguous };
+}
+
+export function ambiguousDateReason(ambiguous: readonly string[]): string {
+  return `XLSX_AMBIGUOUS_DATE_RANGE: ${ambiguous.length} cell(s) hold or expect a date serial in an ambiguous range (1900 serials up to 60, negative 1904 serials) that is not exactly the expected serial and date system: ${listRefs(ambiguous)}`;
 }
 
 const LISTED = 10;

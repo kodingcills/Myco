@@ -385,7 +385,8 @@ the stored value is exactly the value the text denotes:
 | number, General or `@` format | shortest round-trip decimal: `451` |
 | number, fixed format (`0`, `0.00`, `#,##0.00`, optionally `$`) | `$` if the format carries it, then the value at the format's decimals: `$45678.90`, `4242.00`; only if the value is exact at those decimals. Thousands grouping is display only |
 | number, date format (any day order) | the ISO day `YYYY-MM-DD`, in the workbook's 1900 or 1904 date system |
-| a date serial no real day has (below 1 in the 1900 system, below 0 in the 1904 system; serial 60 = the phantom 1900-02-29; past 9999-12-31) | the impossible-date marker: equals no expected cell, so `refuted` (R1's impossible-date rule; on the CSV path an impossible date is text that equals nothing) |
+| a date-styled serial in an ambiguous range, where LibreOffice and Excel do not agree on the day: every 1900 serial up to 60 (LibreOffice: serial 1 is 1899-12-31, 60 is 1900-02-28, serials below 1 are days; Excel: serial 1 is 1900-01-01, 60 is the phantom 1900-02-29, below 1 no day) and every negative 1904 serial (a day in LibreOffice, none in Excel); a time of day counts by its day | never converted to a day (lead ruling 2 on #961, which also answers #925 item 2): an ambiguous-date marker carrying the workbook's date system and the raw serial. It equals only the same serial in the same system, which only a sealed xlsx fixture's own cell can hold: a match verifies. Any other difference (an ISO day expected, another serial, the other date system) fails closed: a document that would otherwise verify is `uncertain` `XLSX_AMBIGUOUS_DATE_RANGE`; a document refuted elsewhere stays refuted and also names the cells in an `XLSX_AMBIGUOUS_DATE_RANGE:` reason line. 1900 serial 61 and 1904 serial 0 are outside the ranges |
+| a date serial no real day has (past 9999-12-31) | the impossible-date marker: equals no expected cell, so `refuted` (R1's impossible-date rule; on the CSV path an impossible date is text that equals nothing). Until #961 this row also held 1900 serials below 1 and serial 60 and negative 1904 serials; those are now the ambiguous-date row above |
 | date with a time of day; boolean; error value; percent, scientific, fraction, time, literal-text or non-dollar currency format; a value not exact at its format's decimals | a marker that equals no expected cell: `refuted` |
 | 1904 serial 0, date-styled: 1904-01-01 in Excel and LibreOffice, a real day the independent grader denies (its bound is serial `>= 1` in both systems) | the ISO day `1904-01-01`, but a real day the gate does not judge: a document that would otherwise verify is `uncertain` `XLSX_DATE_DOMAIN` instead, never refuted as no day (round-1 verdict 7206609374, D1). A document the text comparison refutes stays refuted; with a time of day, the date-with-time marker |
 | a number in a column whose type does not accept it (a text or key column; in an integer column, not digits or date-styled; in a date column, not a date-styled real day; in a currency column, not a `$` amount) | the rendered text as above, with its stored kind; the comparison is column-type-aware (#581, `judgeNumbers` in `calc-document.ts`), so the cell differs from the expected one even where its text matches, exactly as the independent grader's typed comparison fails it: `refuted` (`TARGET_MISMATCH` in the target, `DOCUMENT_COLLATERAL` elsewhere). The column's type is the fixture schema's for the column's header; nothing else |
@@ -564,6 +565,7 @@ fails if a code is added to `XlsxErrorCode` without one):
 | a cell style index that is not a canonical number (`s="00"`) or is past `cellXfs`, a `numFmt` without a code or an integer id, an `xf` whose `numFmtId` is not a number | `XLSX_STYLE_MALFORMED` |
 | an unknown built-in number format; a style whose date-ness depends on the section read (round 3, T2: `General;d`, `0;[Red]yyyy`: a day or year token outside the first section, or a first-section date the whole code does not carry) | `XLSX_NUMFMT_UNSUPPORTED` |
 | calc-record-edit only, on a document where every cell the gate can judge matches: a stored number in a column whose header the fixture schema does not know, so it has no type to be compared in (a sealed fixture's `label` over column B, or `when` over the schema's date column D). Raised by the family (`judgeNumbers`' unjudged cells), not the reader. Until #581 it was also raised for a number in a known column whose type does not accept it (#550 round 3, D3: `name := 4242` stored as a number; `qty := 4242.5`; `salary := 36965.5` in General; `joined := 45000` not date-styled); those are now `refuted` at the cell | `XLSX_NUMBER_DOMAIN` |
+| calc-record-edit only, on a document where every other cell matches: a cell that differs where the saved or the expected cell is a date-styled serial in an ambiguous range (1900 serials up to 60, negative 1904 serials), so not exactly the expected raw serial in the expected date system (lead ruling 2 on #961). Reported ahead of `XLSX_DATE_DOMAIN` and `XLSX_NUMBER_DOMAIN`, which refuse cells that match. Raised by the family (`diffSavedDocument`'s ambiguous cells) | `XLSX_AMBIGUOUS_DATE_RANGE` |
 | calc-record-edit only, on a document whose every cell's text matches: a date-styled 1904 serial 0 (1904-01-01, a real day the grader's `serial >= 1` bound denies; round-1 verdict 7206609374, D1). Raised by the family from the reader's `ungradedDates` | `XLSX_DATE_DOMAIN` |
 
 `XLSX_NUMBER_DOMAIN` and `XLSX_DATE_DOMAIN` are reported only on the verify path, for a
@@ -593,17 +595,25 @@ never verifies a workbook the grader fails):
   writes them as `&#9;` / `&#10;`); the grader decodes them.
 - An integer target in a fixed-decimals cell (`4242` with format `0.00`) renders as
   `4242.00`, which is not the requested text, so it is refuted (`TARGET_MISMATCH`); the
-  grader compares the number and passes it.
+  grader compares the number and passes it. This stays (lead ruling 1 on #961): the gate
+  never compares a stored number by value alone. Value-only comparison is allowed only for
+  a column the task's oracle spec explicitly marks untyped, never chosen by the agent; no
+  oracle spec has such a marking, so no column is compared that way. Pinned by
+  `test/gate/xlsx-date-range.test.ts` (with a `$` amount stored as a General number, and a
+  request that tries to mark a column untyped).
 - openpyxl writes every formula with an empty cache (`<f>…</f><v></v>`). An empty cache is a
   cached empty value, not a missing one, so such a cell is refuted (`TARGET_MISMATCH` or
   `DOCUMENT_COLLATERAL`), not `uncertain` `XLSX_FORMULA_UNCACHED`. That code is for a formula
   with no `<v>` at all.
-- LibreOffice writes `workbookPr dateCompatibility="false"`. The gate ignores it and reads
-  serials in the 1900 system with the phantom 1900-02-29, as the grader does (serial 59 is
-  1900-02-28 on both). An app that honours the flag may show serials below 61 (before
-  1900-03-01) one day apart. That is reachable only if a task asks for a date before
-  1900-03-01; no fixture or fc-v1 task does (fixture dates start in 2020). Listed under TO
-  FILE.
+- LibreOffice writes `workbookPr dateCompatibility="false"`, and shows 1900 serials up to
+  60 one day apart from Excel (and days for 1900 serials below 1 and negative 1904 serials,
+  which Excel does not have). The gate converts none of these serials to a day (lead ruling
+  2 on #961): it compares the raw serial and the date system exactly, so a document with
+  such a cell verifies only against a sealed xlsx fixture holding the same serial in the
+  same system, and is otherwise `uncertain` `XLSX_AMBIGUOUS_DATE_RANGE`. The grader converts
+  them the Excel way (serial 59 is 1900-02-28), so where a task asks for 1900-02-28 and the
+  workbook holds serial 59, the grader passes and the gate refuses. Never a false verify.
+  No fixture or fc-v1 task holds a date before 1900-03-01 (fixture dates start in 2020).
 - Cell or string structure outside the accepted shapes is `uncertain`; the grader reads some
   of it (c01 and c02, an `inlineStr` cell with a stray `<v>`, pass there).
 - Column types come from two sources. The gate types a column from the fixture schema

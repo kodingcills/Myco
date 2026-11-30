@@ -34,6 +34,7 @@ import { persistedStoreOracle } from "../discovery/s0-sequence.ts";
 import { locateInFixture } from "../tasks/intent.ts";
 import { type CheckpointVerdict, isSafeId, type OracleDetailCode } from "./api.ts";
 import {
+  ambiguousDateReason,
   type CellEdit,
   checkEdit,
   collateralReason,
@@ -314,7 +315,14 @@ export const calcRecordEditFamily: OracleFamily = {
       // evidence rules decide it. A date the gate does not judge (1904 serial 0: a real day
       // the grader denies) is never refuted as no day (round-1 verdict 7206609374, D1); a
       // stored number under a header the schema does not know has no column type to be
-      // compared in.
+      // compared in. A date in an ambiguous serial range that is not exactly the expected
+      // serial and date system (lead ruling 2 on #961) fails closed with its own code, ahead
+      // of the refusals of cells that match: it is a difference the gate will not read as a
+      // day, never a match.
+      if (diff.ambiguous.length > 0)
+        throw new StateCorruptError(
+          "persisted document holds a date serial in an ambiguous range that is not exactly the expected serial and date system (XLSX_AMBIGUOUS_DATE_RANGE)",
+        );
       if ((doc.ungradedDates ?? []).length > 0)
         throw new StateCorruptError(
           "persisted document holds a date the gate does not judge (XLSX_DATE_DOMAIN)",
@@ -344,6 +352,9 @@ export const calcRecordEditFamily: OracleFamily = {
       codes.push("SHEET_SET_MISMATCH");
       reasons.push(sheets);
     }
+    // Refuted elsewhere, so R1 decides it; an ambiguous-range date that differs is still
+    // named explicitly (lead ruling 2 on #961), never folded into a day comparison.
+    if (diff.ambiguous.length > 0) reasons.push(ambiguousDateReason(diff.ambiguous));
     return { status: "refuted", reasons, codes };
   },
 };
