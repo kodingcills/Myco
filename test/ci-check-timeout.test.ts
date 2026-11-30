@@ -5,8 +5,9 @@
  * it took 11-14 min and was cancelled at the old 15-min limit. Step 2 (#757) splits the
  * macOS work over `check-macos-shard` (two runners) and reports the required name
  * `check (macos-latest)` from `check-macos`, so every job is back on a plain integer:
- * 15 for `check (ubuntu-latest)` and each macOS shard, 5 for the reporting job, which
- * only reads a result. This pins those values, the matrices that produce the required
+ * 15 for each macOS shard, 5 for the reporting job, which only reads a result. #1029
+ * raised `check (ubuntu-latest)` from 15 to 25 so the pc-v1 R5 shards fit under that
+ * required check (lead ruling 2026-11-30, option 1). This pins those values, the matrices that produce the required
  * names, and the shard count against the `--shard` the test step passes. The workflow
  * logic itself (partition, step equality, aggregation) is executed in
  * test/ci-hygiene/test_ci_plan.py.
@@ -59,11 +60,11 @@ describe("required check jobs: names and timeouts (#747, #757)", () => {
   const shards = jobByKey(CI, "check-macos-shard");
   const macos = jobByKey(CI, "check-macos");
 
-  it("`check` is ubuntu only and reports `check (ubuntu-latest)` with 15 minutes", () => {
+  it("`check` is ubuntu only and reports `check (ubuntu-latest)` with 25 minutes (#1029)", () => {
     expect(ubuntu).toMatch(/^ {8}os: \[ubuntu-latest\]$/m);
     expect(jobField(ubuntu, "runs-on")).toBe(gha("matrix.os"));
     expect(ubuntu).not.toMatch(/^ {4}name:/m);
-    expect(minutes(jobTimeout(ubuntu))).toBe(15);
+    expect(minutes(jobTimeout(ubuntu))).toBe(25);
   });
 
   it("`check-macos` reports `check (macos-latest)` from the shards, on an ubuntu runner, with 5", () => {
@@ -83,9 +84,9 @@ describe("required check jobs: names and timeouts (#747, #757)", () => {
     expect(shards).toContain('--shard "$SHARD/$SHARDS"');
   });
 
-  it("documents the reasons next to the timeouts, pointing at #747 and #757", () => {
+  it("documents the reasons next to the timeouts, pointing at #747, #757 and #1029", () => {
     for (const [job, refs] of [
-      [ubuntu, ["#747", "#757"]],
+      [ubuntu, ["#747", "#757", "#1029"]],
       [shards, ["#747"]],
     ] as const) {
       const lines = job.split("\n");
