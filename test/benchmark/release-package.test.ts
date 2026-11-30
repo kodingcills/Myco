@@ -20,6 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { getCurrentTest } from "vitest/suite";
 import { checkReleaseArchive } from "../../src/benchmark/release/archive-check.ts";
 import {
   assertClean,
@@ -57,20 +58,40 @@ afterAll(() => {
   for (const d of tmp) rmSync(d, { recursive: true, force: true });
 });
 
+/**
+ * #757 (verifier D2): the kill cap of each fixture `git` spawn. Each takes well under 1 s
+ * alone; 30 s sits below RELEASE_BUILD_TIMEOUT_MS (120 s), so a hung fixture `git` fails
+ * its test at about 30 s instead of running to the job's 15-min limit. (The tests that
+ * keep vitest's 5 s default fail at the same 30 s: the timer fires only once the spawn
+ * is killed.)
+ */
+const FIXTURE_GIT_TIMEOUT_MS = 30_000;
+
+/**
+ * The fixture's own `git` spawns. A synchronous spawn blocks vitest's timer, so this cap is
+ * what ends a hung one (execFileSync kills it and throws ETIMEDOUT).
+ */
+function fixtureSpawn(
+  cmd: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  timeout = FIXTURE_GIT_TIMEOUT_MS,
+): Buffer {
+  return execFileSync(cmd, args, { timeout, killSignal: "SIGKILL", env });
+}
+
 /** A throwaway repo holding exactly the allowlisted files of this repo's HEAD. */
 function fixtureRepo(edit?: (dir: string) => void): string {
   const dir = newDir("repo");
   const git = (...args: string[]) =>
-    execFileSync("git", ["-C", dir, "-c", "commit.gpgsign=false", ...args], {
-      env: {
-        PATH: process.env.PATH ?? "",
-        GIT_AUTHOR_NAME: "t",
-        GIT_AUTHOR_EMAIL: "t@example.invalid",
-        GIT_COMMITTER_NAME: "t",
-        GIT_COMMITTER_EMAIL: "t@example.invalid",
-        GIT_AUTHOR_DATE: "2026-11-27T00:00:00Z",
-        GIT_COMMITTER_DATE: "2026-11-27T00:00:00Z",
-      },
+    fixtureSpawn("git", ["-C", dir, "-c", "commit.gpgsign=false", ...args], {
+      PATH: process.env.PATH ?? "",
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@example.invalid",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@example.invalid",
+      GIT_AUTHOR_DATE: "2026-11-27T00:00:00Z",
+      GIT_COMMITTER_DATE: "2026-11-27T00:00:00Z",
     });
   git("init", "-q");
   for (const f of repoFiles(gitReader(ROOT, "HEAD"))) {
@@ -268,8 +289,35 @@ describe("allowlist and grader closure", () => {
   });
 });
 
+/**
+ * #757: builds a fixture repo and runs the whole release build up to the leak scan. About
+ * 1 s alone, but past vitest's default 5 s on a loaded macOS runner (run 46057082375, job
+ * 140702176130, PR #726). 120 s is over 100 times the alone time, so load cannot reach it.
+ * The test is synchronous, so this timer cannot end a child that never exits (verifier
+ * D2): a slow child that returns fails as a timeout when it returns; a hung fixture `git`
+ * (fixtureSpawn) is killed at FIXTURE_GIT_TIMEOUT_MS (30 s) and fails the test. The `git`
+ * spawns of gitReader (src/benchmark/release/package.ts), which fixtureRepo and
+ * buildRelease both use, have no cap of their own: a hang there runs to the job's 15-min
+ * limit, as on main. Capping them is a change to src, left out of this CI PR. What the
+ * test checks is unchanged.
+ */
+const RELEASE_BUILD_TIMEOUT_MS = 120_000;
+
 describe("leak scan", () => {
-  it("refuses a committed host path, naming file, line and kind but not the text", () => {
+  it("refuses a committed host path, naming file, line and kind but not the text", {
+    timeout: RELEASE_BUILD_TIMEOUT_MS,
+  }, () => {
+    // The explicit timeout is the one in force, not vitest's 5 s default (N1: the value
+    // itself is pinned), and the fixture spawn cap sits below it (D2).
+    expect(getCurrentTest()?.timeout).toBe(120_000);
+    expect(FIXTURE_GIT_TIMEOUT_MS).toBeLessThan(RELEASE_BUILD_TIMEOUT_MS);
+    // The cap really kills (verifier D2): a 3 s child under a 0.3 s cap throws at once;
+    // without the cap it returns at 3 s and this fails on the missing throw, not by hanging.
+    const t0 = Date.now();
+    expect(() =>
+      fixtureSpawn("bash", ["-c", "sleep 3; true"], { PATH: process.env.PATH ?? "" }, 300),
+    ).toThrow(/ETIMEDOUT/);
+    expect(Date.now() - t0).toBeLessThan(2_500);
     const dir = fixtureRepo((d) => {
       const p = join(d, "docs/benchmark/public/task-set-card.md");
       writeFileSync(
