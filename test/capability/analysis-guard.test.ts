@@ -585,7 +585,9 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
       },
     });
 
-  it("the guard reads only the documented members of its input, packs, files and rows", () => {
+  // PR #1033 round 2 (the round-3 note on #1009): the file is either measured or declared
+  // simulated, so the recording proxy also covers the simulated-file path in fileProvenance.
+  it("on these inputs (a measured file, and a file declared simulated) the guard reads only the documented members of its input, packs, files and rows", () => {
     const FLAGS = {
       allowSimulated: true,
       countSimulated: true,
@@ -595,87 +597,101 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
       config: { countSimulated: true },
     };
     for (const { p } of MEASURED)
-      for (const row of [
-        { provenance: p, simulated: true },
-        { simulated: false },
-        { provenance: p, simulated: "false" },
-        { provenance: p },
-      ]) {
-        const keys = { input: new Set<string>(), pack: new Set<string>() };
-        const fileKeys = new Set<string>();
-        const rowKeys = new Set<string>();
-        // #1004 (round-3 X3 on #939): the pre-registration, and the object track M keeps its
-        // list under, are behind the proxy too.
-        const preregKeys = new Set<string>();
-        const ratificationKeys = new Set<string>();
-        // PR #1009 round 2 B1 (S6, S6b): the input's arrays (`rows`, `packs` and both pending
-        // lists) are behind the proxy too, each carrying the flags as own members.
-        const arrayKeys = new Set<string>();
-        const build = (withFlags: boolean) => {
-          const extra = withFlags ? FLAGS : {};
-          const list = (items: unknown[]) => recording(Object.assign(items, extra), arrayKeys);
-          const file = recording({ simulated: false, provenance: p, ...extra }, fileKeys);
-          const r = recording({ ...row, ...extra }, rowKeys);
-          const pack = recording({ recordedHash: H, committedHash: H, file, ...extra }, keys.pack);
-          const ratification = recording({ pending: list([]), ...extra }, ratificationKeys);
-          const prereg = recording(
-            { leadRulingPending: list([]), ratification, ...extra },
-            preregKeys,
+      for (const fileSimulated of [false, true])
+        for (const row of [
+          { provenance: p, simulated: true },
+          { simulated: false },
+          { provenance: p, simulated: "false" },
+          { provenance: p },
+        ]) {
+          const keys = { input: new Set<string>(), pack: new Set<string>() };
+          const fileKeys = new Set<string>();
+          const rowKeys = new Set<string>();
+          // #1004 (round-3 X3 on #939): the pre-registration, and the object track M keeps its
+          // list under, are behind the proxy too.
+          const preregKeys = new Set<string>();
+          const ratificationKeys = new Set<string>();
+          // PR #1009 round 2 B1 (S6, S6b): the input's arrays (`rows`, `packs` and both pending
+          // lists) are behind the proxy too, each carrying the flags as own members.
+          const arrayKeys = new Set<string>();
+          const build = (withFlags: boolean) => {
+            const extra = withFlags ? FLAGS : {};
+            const list = (items: unknown[]) => recording(Object.assign(items, extra), arrayKeys);
+            const file = recording({ simulated: fileSimulated, provenance: p, ...extra }, fileKeys);
+            const r = recording({ ...row, ...extra }, rowKeys);
+            const pack = recording(
+              { recordedHash: H, committedHash: H, file, ...extra },
+              keys.pack,
+            );
+            const ratification = recording({ pending: list([]), ...extra }, ratificationKeys);
+            const prereg = recording(
+              { leadRulingPending: list([]), ratification, ...extra },
+              preregKeys,
+            );
+            return recording(
+              {
+                prereg,
+                preregHash: H,
+                packs: list([pack]),
+                rows: list([r, { provenance: p }]),
+                ...extra,
+              },
+              keys.input,
+            ) as CapabilityGuardInput;
+          };
+          const flagged = guardCapabilityAnalysis(build(true));
+          const plain = guardCapabilityAnalysis(build(false));
+          const why = `${p} file simulated ${fileSimulated} ${JSON.stringify(row)}`;
+          // Flags in the input, the pack, the file or the row change nothing.
+          expect(flagged, why).toEqual(plain);
+          expect(
+            plain.mayShow === (!fileSimulated && row.provenance === p && !("simulated" in row)),
+            why,
+          ).toBe(true);
+          // A file declared simulated never lets a row count.
+          if (fileSimulated) expect([plain.code, plain.provenance], why).toEqual([SIMULATED, null]);
+          for (const k of keys.input)
+            expect(["prereg", "preregHash", "packs", "rows"], `input.${k}`).toContain(k);
+          for (const k of keys.pack)
+            expect(["recordedHash", "committedHash", "file"], `pack.${k}`).toContain(k);
+          for (const k of fileKeys) expect(["simulated", "provenance"], `file.${k}`).toContain(k);
+          for (const k of rowKeys) expect(["simulated", "provenance"], `row.${k}`).toContain(k);
+          const PENDING_HEADS = [
+            "leadRulingPending",
+            "leadRulingsPending",
+            "pendingRulings",
+            "pending",
+            "proposedPendingLeadRuling",
+            "ratification",
+          ];
+          for (const k of preregKeys) expect(PENDING_HEADS, `prereg.${k}`).toContain(k);
+          for (const k of ratificationKeys) expect(["pending"], `ratification.${k}`).toContain(k);
+          // An array is read only by index, `length`, and the array methods and protocol keys the
+          // guard's own code and those methods use; never by a flag name.
+          const ARRAY_KEYS = [
+            "length",
+            "constructor",
+            "every",
+            "flatMap",
+            "forEach",
+            "map",
+            "Symbol(Symbol.iterator)",
+            "Symbol(Symbol.isConcatSpreadable)",
+          ];
+          for (const k of arrayKeys)
+            expect(/^\d+$/.test(k) || ARRAY_KEYS.includes(k), `array.${k}`).toBe(true);
+          expect(arrayKeys.has("flatMap") && arrayKeys.has("length"), why).toBe(true);
+          // And it does read what it must, so the proxy is really in the path.
+          // (A file declared simulated is refused on its `simulated`, before its provenance.)
+          expect([...fileKeys].sort(), why).toEqual(
+            fileSimulated ? ["simulated"] : ["provenance", "simulated"],
           );
-          return recording(
-            {
-              prereg,
-              preregHash: H,
-              packs: list([pack]),
-              rows: list([r, { provenance: p }]),
-              ...extra,
-            },
-            keys.input,
-          ) as CapabilityGuardInput;
-        };
-        const flagged = guardCapabilityAnalysis(build(true));
-        const plain = guardCapabilityAnalysis(build(false));
-        const why = `${p} ${JSON.stringify(row)}`;
-        // Flags in the input, the pack, the file or the row change nothing.
-        expect(flagged, why).toEqual(plain);
-        expect(plain.mayShow === (row.provenance === p && !("simulated" in row)), why).toBe(true);
-        for (const k of keys.input)
-          expect(["prereg", "preregHash", "packs", "rows"], `input.${k}`).toContain(k);
-        for (const k of keys.pack)
-          expect(["recordedHash", "committedHash", "file"], `pack.${k}`).toContain(k);
-        for (const k of fileKeys) expect(["simulated", "provenance"], `file.${k}`).toContain(k);
-        for (const k of rowKeys) expect(["simulated", "provenance"], `row.${k}`).toContain(k);
-        const PENDING_HEADS = [
-          "leadRulingPending",
-          "leadRulingsPending",
-          "pendingRulings",
-          "pending",
-          "proposedPendingLeadRuling",
-          "ratification",
-        ];
-        for (const k of preregKeys) expect(PENDING_HEADS, `prereg.${k}`).toContain(k);
-        for (const k of ratificationKeys) expect(["pending"], `ratification.${k}`).toContain(k);
-        // An array is read only by index, `length`, and the array methods and protocol keys the
-        // guard's own code and those methods use; never by a flag name.
-        const ARRAY_KEYS = [
-          "length",
-          "constructor",
-          "every",
-          "flatMap",
-          "forEach",
-          "map",
-          "Symbol(Symbol.iterator)",
-          "Symbol(Symbol.isConcatSpreadable)",
-        ];
-        for (const k of arrayKeys)
-          expect(/^\d+$/.test(k) || ARRAY_KEYS.includes(k), `array.${k}`).toBe(true);
-        expect(arrayKeys.has("flatMap") && arrayKeys.has("length"), why).toBe(true);
-        // And it does read what it must, so the proxy is really in the path.
-        expect([...fileKeys].sort(), why).toEqual(["provenance", "simulated"]);
-        expect(rowKeys.has("provenance"), why).toBe(true);
-        expect([...preregKeys].sort(), why).toEqual([...PENDING_HEADS].sort());
-        expect([...ratificationKeys], why).toEqual(["pending"]);
-      }
+          // Under a file declared simulated no row can count, so no row member is read at all.
+          if (fileSimulated) expect([...rowKeys], why).toEqual([]);
+          else expect(rowKeys.has("provenance"), why).toBe(true);
+          expect([...preregKeys].sort(), why).toEqual([...PENDING_HEADS].sort());
+          expect([...ratificationKeys], why).toEqual(["pending"]);
+        }
   });
 
   it("the pending-list names are frozen: no importer can add a name that switches a rule (#1004)", () => {
@@ -689,23 +705,60 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
  * G5 (#1004; round-3 D1 on #939, lead ruling: simulated never counts and there is no switch).
  * The guard's read surface, taken from its source with the TypeScript parser. G5 is a tripwire
  * for the forms it lists, not a proof that the guard has no switch; that proof is the reviewed
- * source at the SHA-256 each adopting pre-registration pins. Listed here exactly: the text of
- * every member read (written as a property or element access, or as a destructuring
- * declaration), every use of a module-level name that is not a call or a string or number
- * constant, and every use of a global (so a new text such as `rowCounts.countAll`,
- * `PENDING_LIST_FIELDS.includes(…)` or `input.prereg.countSimulated` is a new line). Since PR
- * #1009 round 1 (D3): every member read by the function it sits in, and each export's arity.
- * Since round 2 (B1): every member read counted per function. Since PR #1032 (V1, V2, V8):
- * every parameter and local declaration by the function it sits in, counted (a second local of
- * a listed name is a new line); every call to a module-level function (among them `own`,
- * `member` and `isRecord`), `Object.hasOwn` and `Array.isArray` with its exact argument texts,
- * counted per function; and a destructuring assignment and `for … in` are forbidden forms, so
- * no member is read without a listed text. Not pinned: what a listed read or call returns at
- * run time (for example after an outside change to `Object.prototype`), and any edit outside
- * these forms (a changed constant, condition or control flow).
+ * source at the SHA-256 each adopting pre-registration pins.
+ *
+ * By form, not by spelling (PR #1033 round 2). A name is its value with identifier escapes
+ * resolved (`fileProvenance` is `fileProvenance`). Every listed text is the source text with
+ * each identifier written that way and the whitespace removed. A node is skipped as a type only
+ * when it sits in a type and not in the expression part of an instantiation expression (`f<T>`,
+ * `o.k<T>`): that part is read at run time.
+ *
+ * Listed here exactly:
+ * - the text of every member read written as a property or element access, or as a destructuring
+ *   declaration;
+ * - every use of a module-level name that is not a call to one of its functions or a use of a
+ *   string or number constant, and every use of a global (so a new text such as
+ *   `rowCounts.countAll`, `PENDING_LIST_FIELDS.includes(…)` or `input.prereg.countSimulated` is a
+ *   new line);
+ * - every member read by the function it sits in, and also counted per function (PR #1009 rounds
+ *   1 and 2);
+ * - every parameter, local declaration and nested function by the function it sits in, counted
+ *   (a second local of a listed name is a new line);
+ * - every call to a module-level function (among them the reading helpers `own`, `member`,
+ *   `isRecord` and `fileProvenance`), to `Object.hasOwn` or to `Array.isArray`, however its
+ *   callee is written (in parentheses, with `as`, `!`, `satisfies` or type arguments, or called
+ *   with `?.`), with its exact argument texts, counted per function;
+ * - each export's arity.
+ *
+ * Forbidden, because each reads a member or hidden state without a member-access node: `this`,
+ * `super`, the `in` operator, `for … in`, a destructuring declaration (except of a call to one of
+ * the guard's functions), a destructuring assignment (by `=` or by `for … of`), `delete`, `new`,
+ * `with`, `import.meta` and `new.target`, spread in an object literal, a tagged template,
+ * accessors, classes and a dynamic import.
+ *
+ * The by-form self-test below runs these lists on mutated copies of the guard, each form in more
+ * than one spelling. Not pinned: what a listed read or call returns at run time (for example
+ * after an outside change to `Object.prototype`), and any edit outside these forms (a changed
+ * constant, condition or control flow).
  */
-describe("G5: the guard's read surface, from its source (#1004)", () => {
-  const text = readFileSync(CAPABILITY_ANALYSIS_GUARD_PATH, "utf8");
+
+/** What G5 lists from one source text (the guard's, or a mutated copy of it). */
+interface ReadSurface {
+  functions: Set<string>;
+  moduleNames: Set<string>;
+  locals: Set<string>;
+  forbidden: string[];
+  members: string[];
+  moduleUses: string[];
+  globalUses: string[];
+  declarations: string[];
+  scopedMembers: string[];
+  readerCalls: string[];
+}
+
+const squash = (s: string) => s.replace(/\s+/g, "");
+
+function readSurface(text: string): ReadSurface {
   const sf = ts.createSourceFile(
     CAPABILITY_ANALYSIS_GUARD_PATH,
     text,
@@ -713,14 +766,52 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
     true,
     ts.ScriptKind.TS,
   );
-  const squash = (s: string) => s.replace(/\s+/g, "");
 
+  /**
+   * PR #1033 round 2 (W1): a node's text with every identifier written as its value, so an
+   * identifier escape (`fileProvenance(input)`) reads as `fileProvenance(input)`.
+   */
+  const canon = (n: ts.Node): string => {
+    const ids: (ts.Identifier | ts.PrivateIdentifier)[] = [];
+    const collect = (c: ts.Node): void => {
+      if (ts.isIdentifier(c) || ts.isPrivateIdentifier(c)) ids.push(c);
+      ts.forEachChild(c, collect);
+    };
+    collect(n);
+    ids.sort((a, b) => a.getStart() - b.getStart());
+    let out = "";
+    let at = n.getStart();
+    for (const id of ids) {
+      out += text.slice(at, id.getStart()) + id.text;
+      at = id.getEnd();
+    }
+    return squash(out + text.slice(at, n.getEnd()));
+  };
+
+  /**
+   * In a type, so erased at run time. PR #1033 round 2 (W3): the expression part of an
+   * instantiation expression (`o.countSimulated<true>`, an `ExpressionWithTypeArguments`) is
+   * read at run time, so it is not skipped; only its type arguments are.
+   */
   const inType = (n: ts.Node): boolean => {
-    for (let p: ts.Node | undefined = n.parent; p !== undefined; p = p.parent)
+    let child = n;
+    for (let p: ts.Node | undefined = n.parent; p !== undefined; child = p, p = p.parent) {
+      if (ts.isExpressionWithTypeArguments(p) && p.expression === child) continue;
       if (ts.isTypeNode(p) || ts.isInterfaceDeclaration(p) || ts.isTypeAliasDeclaration(p))
         return true;
+    }
     return false;
   };
+  /** A callee as called: through parentheses, `as`, `!`, `satisfies`, `<T>x` and `f<T>`. */
+  const unwrapCallee = (e: ts.Expression): ts.Expression =>
+    ts.isAsExpression(e) ||
+    ts.isParenthesizedExpression(e) ||
+    ts.isNonNullExpression(e) ||
+    ts.isSatisfiesExpression(e) ||
+    ts.isTypeAssertionExpression(e) ||
+    ts.isExpressionWithTypeArguments(e)
+      ? unwrapCallee(e.expression)
+      : e;
   const unwrap = (e: ts.Expression): ts.Expression =>
     ts.isAsExpression(e) || ts.isParenthesizedExpression(e) ? unwrap(e.expression) : e;
 
@@ -755,7 +846,7 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
     if (ts.isPropertyAccessExpression(p) && p.expression === id) return `${id.text}.${p.name.text}`;
     if (ts.isForOfStatement(p) && p.expression === id) return `for (… of ${id.text})`;
     if (ts.isCallExpression(p) && p.expression === id) return `${id.text}(…)`;
-    if (ts.isCallExpression(p)) return `${squash(p.expression.getText())}(${id.text})`;
+    if (ts.isCallExpression(p)) return `${canon(p.expression)}(${id.text})`;
     return `${id.text} in ${ts.SyntaxKind[p.kind]}`;
   };
 
@@ -793,6 +884,9 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
       const topLevel = ts.isVariableDeclaration(n) && n.parent.parent.parent === sf;
       if (!topLevel) locals.add(n.name.text);
     }
+    // PR #1033 round 2 (N1): a nested function's name is a local too.
+    if (ts.isFunctionDeclaration(n) && n.parent !== sf && n.name) locals.add(n.name.text);
+    if (ts.isFunctionExpression(n) && n.name) locals.add(n.name.text);
     ts.forEachChild(n, walkDecls);
   };
   walkDecls(sf);
@@ -834,11 +928,10 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
       (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) ||
       (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InKeyword)
     )
-      forbidden.push(`${ts.SyntaxKind[n.kind]}: ${squash(n.getText())}`);
-    if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n))
-      members.push(squash(n.getText()));
+      forbidden.push(`${ts.SyntaxKind[n.kind]}: ${canon(n)}`);
+    if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) members.push(canon(n));
     // A destructuring reads members too: its exact text joins the inventory.
-    if (ts.isObjectBindingPattern(n)) members.push(squash(n.parent.getText()));
+    if (ts.isObjectBindingPattern(n)) members.push(canon(n.parent));
     if (ts.isIdentifier(n) && !isDeclName(n)) {
       const name = n.text;
       if (locals.has(name)) {
@@ -852,52 +945,6 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
     ts.forEachChild(n, visit);
   };
   visit(sf);
-
-  const uniq = (xs: string[]) => [...new Set(xs)].sort();
-
-  it("parses: the walk sees the guard's functions and members (not vacuous)", () => {
-    expect(functions.has("guardCapabilityAnalysis")).toBe(true);
-    expect(functions.has("rowCounts")).toBe(true);
-    expect(members.length).toBeGreaterThan(40);
-  });
-
-  it("no local name shadows a module-level name (so the name-based reading is sound)", () => {
-    expect([...locals].filter((n) => moduleNames.has(n))).toEqual([]);
-  });
-
-  it("no form that reads hidden state: this, the in operator, for … in, a destructuring declaration (except of a call to one of the guard's own functions), a destructuring assignment, delete, new, spread of an object, accessors, classes", () => {
-    expect(forbidden).toEqual([]);
-  });
-
-  it("module-level names are read only as constants, calls, or these exact frozen uses", () => {
-    expect(uniq(moduleUses)).toEqual(
-      [
-        "COUNTED_PROVENANCES.join",
-        "PENDING_LIST_FIELDS.join",
-        "SHA256_HEX.test",
-        "for (… of PENDING_LIST_FIELDS)",
-        "list.map(describePending)",
-      ].sort(),
-    );
-  });
-
-  it("globals are read only as these five built-ins and the value undefined", () => {
-    expect(uniq(globalUses)).toEqual(
-      [
-        "Array.isArray",
-        "JSON.stringify",
-        "Object.freeze",
-        "Object.hasOwn",
-        "String(…)",
-        "undefined in PropertyAssignment",
-        "undefined in ConditionalExpression",
-      ].sort(),
-    );
-  });
-
-  it("every member read in the source is one of these, exactly (a new text is a new line here)", () => {
-    expect(uniq(members)).toEqual(EXPECTED_MEMBER_READS);
-  });
 
   // PR #1009 round 1 D3. The lists above compare texts, so a new parameter (an input flag:
   // `guardCapabilityAnalysis(input, countSimulated = false)`) or a listed text read from a new
@@ -923,20 +970,105 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
   const scopedMembers: string[] = [];
   const walkScoped = (n: ts.Node): void => {
     if (inType(n)) return;
-    if (ts.isParameter(n)) declarations.push(`${scopeOf(n)}: param ${squash(n.getText())}`);
+    if (ts.isParameter(n)) declarations.push(`${scopeOf(n)}: param ${canon(n)}`);
     if (ts.isVariableDeclaration(n) && n.parent.parent.parent !== sf) {
       const kind = n.parent.flags & ts.NodeFlags.Const ? "const" : "let";
-      declarations.push(`${scopeOf(n)}: ${kind} ${squash(n.name.getText())}`);
+      declarations.push(`${scopeOf(n)}: ${kind} ${canon(n.name)}`);
     }
+    // PR #1033 round 2 (N1): a nested function is a new local too.
+    if (
+      (ts.isFunctionDeclaration(n) && n.parent !== sf) ||
+      (ts.isFunctionExpression(n) && n.name !== undefined)
+    )
+      declarations.push(`${scopeOf(n)}: function ${n.name ? canon(n.name) : "λ"}`);
     if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n))
-      scopedMembers.push(`${scopeOf(n)}: ${squash(n.getText())}`);
+      scopedMembers.push(`${scopeOf(n)}: ${canon(n)}`);
     ts.forEachChild(n, walkScoped);
   };
   walkScoped(sf);
 
+  // PR #1009 round 2 B1. A call to a reading helper is pinned with its exact argument texts,
+  // counted per function, so a repeated listed text in the same function is a new line
+  // (`own(rows as never, "countSimulated")`, `Object.hasOwn(Object.hasOwn, …)`). PR #1032 (V1):
+  // a call to any of the guard's module-level functions is pinned the same way. PR #1033 round 2
+  // (W1, W2): the callee is matched by its value, not its spelling: through an identifier escape
+  // (`fileProvenance(input)`, `own(file, …)`), parentheses, `as`, `!`, `satisfies`,
+  // type arguments or `?.`, so every such call is recorded.
+  const READERS = new Set([...functions, "Object.hasOwn", "Array.isArray"]);
+  const calleeName = (e: ts.Expression): string => {
+    const u = unwrapCallee(e);
+    return ts.isIdentifier(u) ? u.text : canon(u);
+  };
+  const readerCalls: string[] = [];
+  const walkCalls = (n: ts.Node): void => {
+    if (inType(n)) return;
+    if (ts.isCallExpression(n) && READERS.has(calleeName(n.expression)))
+      readerCalls.push(`${scopeOf(n)}: ${canon(n)}`);
+    ts.forEachChild(n, walkCalls);
+  };
+  walkCalls(sf);
+
+  return {
+    functions,
+    moduleNames,
+    locals,
+    forbidden,
+    members,
+    moduleUses,
+    globalUses,
+    declarations,
+    scopedMembers,
+    readerCalls,
+  };
+}
+
+const uniq = (xs: string[]) => [...new Set(xs)].sort();
+const counted = (xs: string[]) => [...xs].sort();
+
+describe("G5: the guard's read surface, from its source (#1004)", () => {
+  const text = readFileSync(CAPABILITY_ANALYSIS_GUARD_PATH, "utf8");
+  const {
+    functions,
+    moduleNames,
+    locals,
+    forbidden,
+    members,
+    moduleUses,
+    globalUses,
+    declarations,
+    scopedMembers,
+    readerCalls,
+  } = readSurface(text);
+
+  it("parses: the walk sees the guard's functions and members (not vacuous)", () => {
+    expect(functions.has("guardCapabilityAnalysis")).toBe(true);
+    expect(functions.has("rowCounts")).toBe(true);
+    expect(members.length).toBeGreaterThan(40);
+  });
+
+  it("no local name shadows a module-level name (so the name-based reading is sound)", () => {
+    expect([...locals].filter((n) => moduleNames.has(n))).toEqual([]);
+  });
+
+  it("no form that reads hidden state: this, super, the in operator, for … in, a destructuring declaration (except of a call to one of the guard's own functions), a destructuring assignment (by = or by for … of), delete, new, with, import.meta and new.target, spread in an object literal, a tagged template, accessors, classes, dynamic import", () => {
+    expect(forbidden).toEqual([]);
+  });
+
+  it("module-level names (escapes resolved) are used only as string or number constants, calls to its functions, or these exact frozen uses", () => {
+    expect(uniq(moduleUses)).toEqual(EXPECTED_MODULE_USES);
+  });
+
+  it("globals (escapes resolved) are read only as these five built-ins and the value undefined", () => {
+    expect(uniq(globalUses)).toEqual(EXPECTED_GLOBAL_USES);
+  });
+
+  it("every member read written as a property or element access (also inside an instantiation expression) or as a destructuring declaration is one of these texts, exactly (escapes resolved; a new text is a new line here)", () => {
+    expect(uniq(members)).toEqual(EXPECTED_MEMBER_READS);
+  });
+
   // PR #1032 (V8): counted, not de-duplicated, so a second local of a listed name in the same
   // function (`for (const p in file)` beside `const p` in `fileProvenance`) is a new line too.
-  it("every function's parameters and every local declaration are exactly these, counted (no new parameter, no new local, not even one with a listed name)", () => {
+  it("every function's parameters, local declarations and nested functions are exactly these, counted (no new parameter, no new local, not even one with a listed name)", () => {
     expect([...declarations].sort()).toEqual(EXPECTED_DECLARATIONS);
   });
 
@@ -944,32 +1076,24 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
     expect(uniq(scopedMembers)).toEqual(EXPECTED_SCOPED_MEMBER_READS);
   });
 
-  // PR #1009 round 2 B1. The lists above are de-duplicated, and none of them looked at what a
-  // call to one of the guard's reading helpers is applied to, so a repeated listed text in the
-  // same function passed (`own(rows as never, "countSimulated")`, `own(Array.isArray …)`,
-  // `Object.hasOwn(Object.hasOwn, …)`). These two count every member read per function, and
-  // pin every call to a reading helper with its exact argument texts, counted per function.
-  // PR #1032 (V1): a call to any of the guard's module-level functions is pinned the same way,
-  // so a new call (`fileProvenance(pack?.file) ?? fileProvenance(input)`) is a new line.
-  const counted = (xs: string[]) => [...xs].sort();
-  const READERS = new Set([...functions, "Object.hasOwn", "Array.isArray"]);
-  const readerCalls: string[] = [];
-  const walkCalls = (n: ts.Node): void => {
-    if (inType(n)) return;
-    if (ts.isCallExpression(n) && READERS.has(squash(n.expression.getText())))
-      readerCalls.push(`${scopeOf(n)}: ${squash(n.getText())}`);
-    ts.forEachChild(n, walkCalls);
-  };
-  walkCalls(sf);
-
   it("every member read occurs exactly this many times in its function (a repeat is new)", () => {
     expect(counted(scopedMembers)).toEqual(EXPECTED_COUNTED_MEMBER_READS);
   });
 
-  it("every call to a module-level function, Object.hasOwn or Array.isArray, with its arguments, is exactly one of these, counted", () => {
-    // Not vacuous: the five reading helpers and the guard's other functions are all in the set.
-    for (const f of ["own", "member", "isRecord", "fileProvenance", "rowCounts", "pendingRulings"])
-      expect(READERS.has(f), f).toBe(true);
+  it("every call to a module-level function, Object.hasOwn or Array.isArray, however its callee is written, with its argument texts, is exactly one of these, counted", () => {
+    // Not vacuous: the reading helpers and the guard's other functions are all module-level
+    // functions, so a call to any of them is recorded.
+    for (const f of [
+      "own",
+      "member",
+      "isRecord",
+      "isCountedProvenance",
+      "describePending",
+      "fileProvenance",
+      "rowCounts",
+      "pendingRulings",
+    ])
+      expect(functions.has(f), f).toBe(true);
     expect(counted(readerCalls)).toEqual(EXPECTED_READER_CALLS);
   });
 
@@ -1193,6 +1317,184 @@ const EXPECTED_READER_CALLS: string[] = [
   "rowCounts: isRecord(row)",
   'rowCounts: own(row,"provenance")',
 ].sort();
+/** G5: every use of a module-level name that is not a constant or a call to its functions. */
+const EXPECTED_MODULE_USES: string[] = [
+  "COUNTED_PROVENANCES.join",
+  "PENDING_LIST_FIELDS.join",
+  "SHA256_HEX.test",
+  "for (… of PENDING_LIST_FIELDS)",
+  "list.map(describePending)",
+].sort();
+/** G5: every use of a global. */
+const EXPECTED_GLOBAL_USES: string[] = [
+  "Array.isArray",
+  "JSON.stringify",
+  "Object.freeze",
+  "Object.hasOwn",
+  "String(…)",
+  "undefined in PropertyAssignment",
+  "undefined in ConditionalExpression",
+].sort();
+
+/** The G5 lists a source text breaks; empty for the guard as it is. */
+function surfaceMismatches(s: ReadSurface): string[] {
+  const same = (a: string[], b: string[]) => JSON.stringify(a) === JSON.stringify(b);
+  const out: string[] = [];
+  if (s.forbidden.length > 0) out.push("forbidden forms");
+  if ([...s.locals].some((n) => s.moduleNames.has(n))) out.push("shadowing");
+  if (!same(uniq(s.moduleUses), EXPECTED_MODULE_USES)) out.push("module-level names");
+  if (!same(uniq(s.globalUses), EXPECTED_GLOBAL_USES)) out.push("globals");
+  if (!same(uniq(s.members), EXPECTED_MEMBER_READS)) out.push("member reads");
+  if (!same(counted(s.declarations), EXPECTED_DECLARATIONS)) out.push("declarations");
+  if (!same(uniq(s.scopedMembers), EXPECTED_SCOPED_MEMBER_READS)) out.push("scoped member reads");
+  if (!same(counted(s.scopedMembers), EXPECTED_COUNTED_MEMBER_READS))
+    out.push("counted member reads");
+  if (!same(counted(s.readerCalls), EXPECTED_READER_CALLS)) out.push("calls");
+  return out;
+}
+
+/**
+ * PR #1033 round 2 (lead ruling 22:3xZ: the guard has no switch, so these are test gaps; make G5
+ * robust by form, not by spelling). G5 run on mutated copies of the guard's source: each mutant
+ * is a switch, or a new local, written in a form G5 lists, most in more than one spelling, and
+ * each must break the named lists. The guard file itself never changes.
+ */
+describe("G5 holds by form, not by spelling: each mutant of the guard is a new line (#1033)", () => {
+  const text = readFileSync(CAPABILITY_ANALYSIS_GUARD_PATH, "utf8");
+  // Anchors in the guard: the file-provenance call in guardCapabilityAnalysis, and the
+  // simulated check in fileProvenance.
+  const CALL = "const p = fileProvenance(pack?.file);";
+  const CHECK = 'if (own(file, "simulated") !== false) return null;';
+  const mutate = (from: string, to: string): string => {
+    expect(text.split(from).length - 1, `anchor occurs once: ${from}`).toBe(1);
+    return text.replace(from, () => to);
+  };
+  const fallback = (call: string) => `const p = fileProvenance(pack?.file) ?? ${call};`;
+  const onSimulated = (read: string) =>
+    `if (own(file, "simulated") !== false) return ${read} === true ? "real" : null;`;
+  const ahead = (stmt: string) => `${stmt}\n  ${CHECK}`;
+
+  it("the guard as it is breaks no list (the self-test is not vacuous either way)", () => {
+    expect(surfaceMismatches(readSurface(text))).toEqual([]);
+  });
+
+  const MUTANTS: { name: string; from: string; to: string; breaks: string[] }[] = [
+    // W1 and V1: a second call to a module-level function, reading the input as a file.
+    { name: "V1 as written", from: CALL, to: fallback("fileProvenance(input)"), breaks: ["calls"] },
+    {
+      name: "W1: V1 with an identifier escape in the callee",
+      from: CALL,
+      to: fallback("\\u0066ileProvenance(input)"),
+      breaks: ["calls"],
+    },
+    {
+      name: "V1 with an escape in the middle of the callee",
+      from: CALL,
+      to: fallback("fileProv\\u0065nance(input)"),
+      breaks: ["calls"],
+    },
+    {
+      name: "V1 as an optional call",
+      from: CALL,
+      to: fallback("fileProvenance?.(input)"),
+      breaks: ["calls"],
+    },
+    {
+      name: "V1 through parentheses, a non-null assertion and an instantiation expression",
+      from: CALL,
+      to: fallback("(fileProvenance<never>)!(input)"),
+      breaks: ["calls", "module-level names"],
+    },
+    {
+      name: "V1 through a comma expression",
+      from: CALL,
+      to: fallback("(0, fileProvenance)(input)"),
+      breaks: ["module-level names"],
+    },
+    // W2: an input flag on the results file, read by a call to a reading helper.
+    {
+      name: "W2: own(file, countSimulated) with an identifier escape in the callee",
+      from: CHECK,
+      to: onSimulated('\\u006fwn(file, "countSimulated")'),
+      breaks: ["calls"],
+    },
+    {
+      name: "W2 as plainly written",
+      from: CHECK,
+      to: onSimulated('own(file, "countSimulated")'),
+      breaks: ["calls"],
+    },
+    {
+      name: "W2 with an escape in the key",
+      from: CHECK,
+      to: onSimulated('own(file, "\\u0063ountSimulated")'),
+      breaks: ["calls"],
+    },
+    {
+      name: "W2 through a cast callee",
+      from: CHECK,
+      to: onSimulated('(own as typeof own)(file, "countSimulated")'),
+      breaks: ["calls", "module-level names"],
+    },
+    {
+      name: "W2 by Object.hasOwn with an escape",
+      from: CHECK,
+      to: onSimulated('Object.\\u0068asOwn(file, "countSimulated")'),
+      breaks: ["calls"],
+    },
+    // W3: an input flag read by a property access inside an instantiation expression.
+    {
+      name: "W3: a property access inside an instantiation expression",
+      from: CHECK,
+      to: onSimulated("(file as { countSimulated: <T>() => T }).countSimulated<true>"),
+      breaks: ["member reads", "scoped member reads", "counted member reads"],
+    },
+    {
+      name: "W3 with an identifier escape in the member name",
+      from: CHECK,
+      to: onSimulated("(file as { countSimulated: boolean }).\\u0063ountSimulated"),
+      breaks: ["member reads", "scoped member reads", "counted member reads"],
+    },
+    // V2 and V8: members read without a member-access node.
+    {
+      name: "V2: a destructuring assignment",
+      from: CHECK,
+      to: ahead("({ countSimulated: file } = file as never);"),
+      breaks: ["forbidden forms"],
+    },
+    {
+      name: "V8: for … in over the file",
+      from: CHECK,
+      to: ahead('for (const k in file) if (k === "countSimulated") return "real";'),
+      breaks: ["forbidden forms", "declarations"],
+    },
+    {
+      name: "V8b: a second local of a listed name",
+      from: CHECK,
+      to: ahead("const p = null;"),
+      breaks: ["declarations"],
+    },
+    // N1: a nested function is a new local.
+    {
+      name: "N1: a nested function declaration",
+      from: CHECK,
+      to: ahead('function String(): string { return "real"; }'),
+      breaks: ["declarations"],
+    },
+  ];
+  for (const m of MUTANTS)
+    it(`${m.name} breaks ${m.breaks.join(", ")}`, () => {
+      expect(surfaceMismatches(readSurface(mutate(m.from, m.to)))).toEqual(
+        expect.arrayContaining(m.breaks),
+      );
+    });
+
+  it("an escape that changes no name is the same text (escapes are resolved, not banned)", () => {
+    // `p` is `p`: the same local, the same reads, so every list still holds.
+    const same = mutate(CALL, "const \\u0070 = fileProvenance(pack?.file);");
+    expect(surfaceMismatches(readSurface(same))).toEqual([]);
+  });
+});
 
 describe("G3: the pre-registration hash", () => {
   const refusedWith = (over: Partial<CapabilityGuardInput>, re: RegExp) => {
