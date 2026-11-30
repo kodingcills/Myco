@@ -163,8 +163,12 @@ sha256sum -c pack-digests/m2-example.sha256
 ```
 
 (Leave out the `ls` part for a pack without an anchor.) The manifest sits outside the pack
-directory, so `scripts/m2-evidence-check.ts` and its layout check read the pack unchanged. No
-pack producer writes the manifest yet; it is committed with the pack.
+directory, so `scripts/m2-evidence-check.ts` and its layout check read the pack unchanged.
+`npx tsx scripts/m2-pack-digests.ts write <pack dir>` writes it, last, once the pack is complete
+(#814; `src/m2/pack-digests.ts`, the one place a manifest is written), and refuses a simulated,
+experiment, halted or interrupted pack. The manifest is committed together with its pack; see
+`docs/benchmark/pilot-runbook.md`, "Finalizing a pack". `scripts/m2-evidence-check.ts` checks
+it with this page's own check, so the two agree.
 
 The output is leak-scanned with the release's scan before anything is written: host paths,
 this machine's user and host names, the strings in `--identity-file`, and secret-shaped

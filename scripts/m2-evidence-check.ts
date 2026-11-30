@@ -143,7 +143,8 @@ const packs = dirs.map((dir) => {
   };
 });
 // `--all`: a digest manifest with no pack, or a stray file in pack-digests/, as the site
-// refuses it (#814).
+// refuses it (#814). Listed as one more entry, beside the packs.
+const entries: { pack: string; result: { ok: boolean; errors: readonly string[] } }[] = [...packs];
 if (strayRoot !== null) {
   const digestsDir = join(strayRoot, DIGESTS_DIR);
   const packNames = new Set(dirs.map((d) => basename(d)));
@@ -153,7 +154,7 @@ if (strayRoot !== null) {
         .filter((f) => !(f.endsWith(".sha256") && packNames.has(f.slice(0, -".sha256".length))))
     : [];
   if (stray.length > 0)
-    packs.push({
+    entries.push({
       pack: relative(ROOT, digestsDir) || ".",
       result: {
         ok: false,
@@ -161,10 +162,10 @@ if (strayRoot !== null) {
           (f) =>
             `${DIGESTS_DIR}/${f}: ${DIGESTS_DIR}/ holds only one <pack>.sha256 per m2-* pack (a manifest with no pack, or a stray file)`,
         ),
-      } as unknown as (typeof packs)[number]["result"],
+      },
     });
 }
-process.stdout.write(`${JSON.stringify({ packs }, null, 2)}\n`);
-for (const p of packs)
+process.stdout.write(`${JSON.stringify({ packs: entries }, null, 2)}\n`);
+for (const p of entries)
   for (const e of p.result.errors) process.stderr.write(`ERROR ${p.pack}: ${e}\n`);
-process.exit(packs.every((p) => p.result.ok) ? 0 : 1);
+process.exit(entries.every((p) => p.result.ok) ? 0 : 1);

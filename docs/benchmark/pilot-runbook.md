@@ -538,6 +538,44 @@ after a transport-error stop: see "Stage 0: the one command".)
 - **Faulted attempts** are kept and linked (`faulted-attempts.jsonl` in an export); they are in
   no R1, R2 or R3 count, and their cost counts in R7.
 
+## Finalizing a pack
+
+A pack shows a number on the benchmark site only with its digest manifest committed beside it
+(#814; lead ruling on #787, D3; `docs/benchmark/site.md`, "Pinning a pack"). The manifest is
+`docs/research/experiments/pack-digests/<pack>.sha256`, outside the pack directory: canonical,
+sorted `sha256sum` lines for every file of the pack, at any depth, plus its attempt anchor
+(`attempt-anchors/<pack>.jsonl`). The page's digest for the pack is the SHA-256 of that file.
+
+No runner writes an `m2-*` pack today: an R1 pack is assembled in review (see "What counts as
+evidence"). Writing the manifest is the last step of that assembly, after every pack file and
+the anchor are in place:
+
+```sh
+# Last: writes pack-digests/<pack>.sha256 atomically (temporary file, then rename), or nothing.
+npx tsx scripts/m2-pack-digests.ts write docs/research/experiments/m2-<name>
+# Verify it, with Myco's check and with coreutils alone.
+npx tsx scripts/m2-pack-digests.ts check docs/research/experiments/m2-<name>
+(cd docs/research/experiments && sha256sum -c pack-digests/m2-<name>.sha256)
+npx tsx scripts/m2-evidence-check.ts docs/research/experiments/m2-<name>
+```
+
+- **Commit the manifest together with its pack and anchor**, in the same commit. A pack without
+  its manifest, or with any file changed, missing or extra, is refused by the site and by
+  `scripts/m2-evidence-check.ts`, which runs the site's own manifest check (`--all` also refuses
+  a manifest with no pack and any stray file in `pack-digests/`).
+- **`write` refuses (exit 3) and writes nothing** for a pack the site must never publish: a
+  marker (`SIMULATED`, `EXPERIMENT`, `MOCK`, `SMOKE`, `PLUMBING`, `DRY_RUN`, `FIXTURE`) at any
+  depth, a non-result label in its name, paths, trial keys or README, rows from a planner that
+  is not a Claude model id, a corrections A/B pack (experiment-only), a run-control file left by
+  a paused, halted or still-running run (`PAUSE`, `pilot.lock`, `live-status.json`,
+  `pilot-progress.jsonl`, `progress.json`) or a `.tmp` leftover of an interrupted write, and any
+  pack-check error (fewer rows than `expectTrials`, an attempt started and never ended, a ledger
+  that does not match its pin or anchor). It lists every reason.
+- **A manifest is never overwritten.** Running `write` again on an unchanged pack is a no-op. If
+  a pack really changed, remove its old manifest by hand, in review, and write it again.
+- The module is `src/m2/pack-digests.ts`; every writer of an `m2-*` pack calls its
+  `writePackDigests` last, and nothing else writes a manifest.
+
 ## Corrections ON/OFF A/B
 
 The A/B runs the gate with its agent-safe corrections (#514) ON against the same gate with them
@@ -604,6 +642,10 @@ the recorded pre-registration sha256 against the repository's file (a real run a
 it committed). It refuses on any error
 (exit 3). Then it prints and runs #547's exact command, with `--prereg-file` and
 `--prereg-declared`, so #547 checks the hash too.
+
+An A/B pack never gets a digest manifest (#814): every A/B pack is experiment-only (its
+`EXPERIMENT` marker), so the site refuses it, and `scripts/m2-pack-digests.ts write` refuses it
+too rather than help it publish (see "Finalizing a pack").
 
 ### Before a real run
 

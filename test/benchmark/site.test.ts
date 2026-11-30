@@ -161,6 +161,9 @@ function pack(
 ): Map<string, Uint8Array> {
   const root = newDir("packs");
   const dir = writePack(name, trials, m, root);
+  // The fixture also writes the product's manifest (#814); this test pins with its own,
+  // test-side manifest (`pinOf`) instead, so the product's is removed first.
+  rmSync(join(root, "pack-digests"), { recursive: true, force: true });
   change?.(dir);
   const pin = opts.pin === false ? undefined : pinOf(root);
   opts.afterPin?.(dir);

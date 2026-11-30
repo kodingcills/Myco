@@ -31,6 +31,8 @@ if (command === "write") {
   process.exit(r.written ? 0 : 3);
 }
 const errors = packDigestErrors(dir);
-process.stdout.write(`${JSON.stringify({ pack: dir, ok: errors.length === 0, errors }, null, 2)}\n`);
+process.stdout.write(
+  `${JSON.stringify({ pack: dir, ok: errors.length === 0, errors }, null, 2)}\n`,
+);
 for (const e of errors) process.stderr.write(`ERROR ${dir}: ${e}\n`);
 process.exit(errors.length === 0 ? 0 : 1);

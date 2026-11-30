@@ -183,7 +183,12 @@ function readManifest(at: string): Uint8Array | Error {
 }
 
 export type DigestWrite =
-  | { readonly written: true; readonly path: string; readonly sha256: string; readonly files: number }
+  | {
+      readonly written: true;
+      readonly path: string;
+      readonly sha256: string;
+      readonly files: number;
+    }
   | { readonly written: false; readonly path: string; readonly reasons: readonly string[] };
 
 export interface WriteDigestsOptions {
