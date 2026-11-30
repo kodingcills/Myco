@@ -35,7 +35,8 @@ function codeSnippets(md: string): string[] {
 /** A snippet that runs something: it starts with a command word or a script path. */
 const COMMAND_START =
   /^(?:(?:npx|node|pnpm|env|printenv|test|stat|ls|cat|head|tail|grep|git|sh|bash|claude|cut|wc|find|file)(?:\s|$)|\[|scripts\/|\.\/|\(|\{)/;
-const COMPOUND = /&&|\|\||;|\||\$\(|`/;
+/** A chaining operator anywhere, or a snippet wrapped in a subshell or group (`(…)`, `{ …; }`). */
+const COMPOUND = /&&|\|\||;|\||\$\(|`|^[({]/;
 /** A bare chaining operator named in prose (the "How to run" paragraph names `&&` and `;`). */
 const BARE_OPERATOR = /^(?:&&|\|\||;|\||\$\(\))$/;
 const TOKEN_FILE = /token/i;
@@ -129,10 +130,12 @@ describe("#659: the pilot runbook's preflight", () => {
       '2. `readlink -f "$MYCO_TOKEN_OUT"`',
       "3. `tsx scripts/m2-r1-pilot.ts config; vitest run test/pilot`",
       "4. `python3 scripts/check.py || true`",
+      "5. `(npx vitest run test/pilot)`",
     ].join("\n");
     expect(compoundCommands(unlisted)).toEqual([
       "tsx scripts/m2-r1-pilot.ts config; vitest run test/pilot",
       "python3 scripts/check.py || true",
+      "(npx vitest run test/pilot)",
     ]);
     expect(tokenFileProbes(unlisted)).toEqual([
       "du -b ~/.myco-token",
