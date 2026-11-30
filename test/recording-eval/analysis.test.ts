@@ -125,7 +125,22 @@ describe("#936: only rows with the positive provenance real ever count", () => {
       const b = winning();
       const r = run({ ...b, pack: { ...b.pack, ...over } as typeof b.pack });
       expect(r.status === "analysed" && r.barShown, JSON.stringify(over)).toBe(false);
+      expect(r.status === "analysed" && r.reading).not.toMatch(/PROVENANCE_NOT_REAL/);
     }
+  });
+  it("#936 round 2: a pack and every trial and grade row all 'scripted' is never shown; only 'real' counts on R", () => {
+    const b = winning();
+    const s = <T>(r: T): T => ({ ...r, provenance: "scripted" });
+    const r = analysed(
+      run({
+        ...b,
+        pack: s(b.pack),
+        trials: b.trials.map(s),
+        grades: b.grades.map(s),
+      }),
+    );
+    expect(r.barShown).toBe(false);
+    expect(r.reading).toMatch(/not shown: PROVENANCE_NOT_REAL: the pack declares provenance "scripted"$/);
   });
 });
 

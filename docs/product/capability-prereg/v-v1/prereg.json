@@ -95,7 +95,7 @@
   "analysis": [
     {
       "path": "src/orchestrate/v-bar.ts",
-      "sha256": "fc09226f902e736218d809c8e3ea774a062da0e2bb8c7bf07bcd39a480bcbc38"
+      "sha256": "c55acf133039dcea6222d26cfb364edd84cdd42c4ef89661eb0048d2b6aed8ee"
     },
     {
       "path": "src/orchestrate/v-prereg.ts",

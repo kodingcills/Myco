@@ -427,7 +427,14 @@ describe("the shared capability-analysis guard (#652)", () => {
       const r = analyze({ ...good, ...file } as PPack);
       expect(r.decision, JSON.stringify(file)).toBe("not-shown");
       expect(r.reasons[0]).toMatch(/^SIMULATED: pack 0 is not a measured scripted or real/);
+      expect(r.reasons.some((x) => x.startsWith("PROVENANCE_NOT_REAL"))).toBe(false);
     }
+  });
+  it("#936 round 2: a pack and every trial all 'scripted' is never shown; only 'real' counts on P", () => {
+    const p = pack({ pOnly: 8, bOnly: 0, edit: (t) => ({ ...t, provenance: "scripted" }) });
+    const r = analyze({ ...p, provenance: "scripted" } as PPack);
+    expect(r.decision).toBe("not-shown");
+    expect(r.reasons).toEqual(["PROVENANCE_NOT_REAL scripted"]);
   });
 });
 

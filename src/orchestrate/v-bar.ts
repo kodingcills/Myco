@@ -37,7 +37,8 @@
  * - Shared guard (#652): `guardCapabilityAnalysis` runs before any decision, its pending
  *   lists join V's, and the decision is `shown` only through `guardedVerdict`. Under its
  *   rule 2 (#936) the pack must carry `simulated: false` and `provenance: "real"`, and every
- *   row `provenance: "real"`; an absent or false marker never makes a row count.
+ *   row `provenance: "real"`; an absent or false marker never makes a row count. The guard
+ *   also counts a measured `"scripted"` pack; V never shows one (`PROVENANCE_NOT_REAL`).
  *
  * Limits are read from the pre-registration, never from a row, so a pack cannot loosen them.
  * This module only reads counts and records; it imports nothing from the gate or the grader.
@@ -556,6 +557,8 @@ export function analyseV(input: VBarInput): VBarResult {
   if (parity.length > 0) reasons.push("PARITY_FAILED");
   // A bar nobody has ratified can never be reported as met (Part 1 §3.1).
   if (pending) reasons.push("LEAD_RULING_PENDING");
+  // The guard counts a measured "scripted" or "real" pack; track V counts only "real" (#936).
+  if (guard.provenance !== null && guard.provenance !== "real") reasons.push("PROVENANCE_NOT_REAL");
   // A blocker only the guard found (#936: a row or pack without a measured provenance) is
   // reported in the guard's words, so a not-shown decision always says why.
   if (!guard.mayShow && reasons.length === 0) reasons.push(...guard.reasons);

@@ -39,7 +39,8 @@
  * **Shared guard** (#652): `guardCapabilityAnalysis` runs before any decision, its pending
  * list joins this track's, and `barShown` goes through `guardedVerdict`. Under its rule 2
  * (#936) the pack must carry `simulated: false` and `provenance: "real"`, and every trial and
- * grade row `provenance: "real"`; an absent or false marker never makes a row count.
+ * grade row `provenance: "real"`; an absent or false marker never makes a row count. The guard
+ * also counts a measured `"scripted"` pack; R never shows one (the reading says why).
  */
 import { guardCapabilityAnalysis, guardedVerdict } from "../capability/analysis-guard.ts";
 import { assertClean } from "../recording/scrub.ts";
@@ -822,10 +823,13 @@ export function analyseRPack(input: RAnalysisInput): RAnalysis {
           reading: `${blockers.join("; ")}; computed, not a result: p = ${c.pOneSided.toFixed(4)}, ${c.capabilityOnly} vs ${c.baselineOnly} discordant`,
         };
   const markersClean = markerFinding === null;
+  // The guard counts a measured "scripted" or "real" pack; track R counts only "real" (#936).
+  const notReal = guard.provenance !== null && guard.provenance !== "real";
   const barShown =
     guardedVerdict(
       guard,
-      isEvidence &&
+      !notReal &&
+        isEvidence &&
         pending === 0 &&
         prerequisiteHeld &&
         falseAccepts === 0 &&
@@ -839,7 +843,9 @@ export function analyseRPack(input: RAnalysisInput): RAnalysis {
       ? `not shown: ${falseAccepts} derived-gate false accept(s)`
       : !markersClean
         ? "not shown: planted-marker scan found a marker"
-        : null;
+        : notReal
+          ? `not shown: PROVENANCE_NOT_REAL: the pack declares provenance "${guard.provenance}"`
+          : null;
   const reading =
     breach === null
       ? (primaryOut as Comparison).reading

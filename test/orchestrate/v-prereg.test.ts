@@ -31,7 +31,7 @@ const prereg = JSON.parse(raw) as VPreregFile & Record<string, unknown>;
  * The v-v1 pre-registration hash. Packs record it; after the first run it changes only with a
  * new version. (Re-pinned before any run, with no run data, for the shared guard fix #936.)
  */
-const V_V1_PREREG_HASH = "595a46702cfd846b1ee4583c22e731f566baf44102cf02c6c069c7a8a77faa21";
+const V_V1_PREREG_HASH = "48e0eb0c6dc48be0b56f10104334f2013d30bebd30ae1010876e81627c1cf542";
 
 const temps: string[] = [];
 afterAll(() => {

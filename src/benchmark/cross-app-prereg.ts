@@ -44,7 +44,8 @@
  *   is `shown` only through `guardedVerdict`. A blocker the guard finds that this module's own
  *   checks did not is reported in the guard's words. Under its rule 2 (#936) the pack must
  *   carry `simulated: false` and `provenance: "real"`, and every trial `provenance: "real"`;
- *   an absent or false `simulated` marker alone never makes a row count.
+ *   an absent or false `simulated` marker alone never makes a row count. The guard also counts
+ *   a measured `"scripted"` pack; this track never shows one (`PROVENANCE_NOT_REAL`).
  *
  * Self-contained on purpose: the pre-registration pins this file's SHA-256, so it imports no
  * repo module whose change could alter the analysis without changing that digest, except the
@@ -649,6 +650,9 @@ export function analyzePPack(
   const falseVerified = pTrials.filter(isFalseVerified).length;
 
   const reasons: string[] = [];
+  // The guard counts a measured "scripted" or "real" pack; track P counts only "real" (#936).
+  if (guard.provenance !== null && guard.provenance !== "real")
+    reasons.push(`PROVENANCE_NOT_REAL ${guard.provenance}`);
   const parity = parityProblems(pack, prereg);
   reasons.push(...parity);
   if (falseVerified > 0) reasons.push(`GUARDRAIL_FALSE_VERIFIED ${falseVerified}`);

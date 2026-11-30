@@ -773,7 +773,16 @@ describe("refusals added in round 2", () => {
       const res = analyseV({ ...good, pack: { ...good.pack, ...file } });
       expect(res.decision, JSON.stringify(file)).toBe("not-shown");
       expect(res.reasons[0]).toMatch(/^SIMULATED: pack 0 is not a measured scripted or real/);
+      expect(res.reasons).not.toContain("PROVENANCE_NOT_REAL");
     }
+  });
+
+  it("#936 round 2: a pack and every row all 'scripted' is never shown; only 'real' counts on V", () => {
+    const good = pack(range(0, 30), range(0, 20));
+    const rows = good.pack.rows.map((r) => ({ ...r, provenance: "scripted" }));
+    const res = analyseV({ ...good, pack: { ...good.pack, provenance: "scripted", rows } });
+    expect(res.decision).toBe("not-shown");
+    expect(res.reasons).toEqual(["PROVENANCE_NOT_REAL"]);
   });
 
   it("a task map that is not 60 tasks is refused with TASK_SET_SIZE alone (round-1 O5)", () => {

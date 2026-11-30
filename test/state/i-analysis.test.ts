@@ -18,6 +18,7 @@ import {
   LEAD_RULING_PENDING,
   mcnemarOneSidedP,
   type PairedTask,
+  PROVENANCE_NOT_REAL,
   pendingLeadRulings,
   rowShapeProblem,
   verified,
@@ -207,7 +208,21 @@ describe("analyzeIPack: the shared capability-analysis guard (#652)", () => {
       expect(a.barShown).toBe(false);
       expect(a.status).toBe("not-shown");
       expect(a.refusals.some((r) => r.startsWith("SIMULATED: "))).toBe(true);
+      // The guard already refuses these; the real-only refusal is for a counted pack alone.
+      expect(a.refusals.some((r) => r.startsWith(PROVENANCE_NOT_REAL))).toBe(false);
     }
+  });
+  it("#936 round 2: a pack and every row all 'scripted' is refused PROVENANCE_NOT_REAL; only 'real' counts on I", () => {
+    const w = winning(10);
+    const scripted: IPack = {
+      ...w,
+      provenance: "scripted",
+      rows: w.rows.map((r) => ({ ...r, provenance: "scripted" })),
+    };
+    const a = analyzeIPack(scripted, ctx);
+    expect(a.barShown).toBe(false);
+    expect(a.status).toBe("not-shown");
+    expect(a.refusals).toEqual([`${PROVENANCE_NOT_REAL}: the pack declares provenance "scripted"`]);
   });
 });
 
