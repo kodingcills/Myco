@@ -479,7 +479,7 @@ class RequiredCheckUniqueInThisRepo(unittest.TestCase):
             copy_real_tree(root)
             with open(os.path.join(root, ".github", "workflows", "imposter.yml"), "w", encoding="utf-8") as fh:
                 fh.write(green("check (macos-latest)"))
-            p = subprocess.run([sys.executable, SCRIPT, "--root", root], capture_output=True, text=True)
+            p = subprocess.run([sys.executable, SCRIPT, "--root", root], capture_output=True, text=True, check=False)
         self.assertEqual(p.returncode, 1)
         self.assertIn("VIOLATION required-check-unique `check (macos-latest)`", p.stderr)
 

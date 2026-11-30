@@ -77,7 +77,7 @@ READ_ONLY = {"read", "none"}
 # attribution-guard.yml reports.
 REQUIRED_CHECKS_FILE = os.path.join("scripts", "ci-required-checks.json")
 EXTRA_REQUIRED = ("attribution guard",)
-EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 MATRIX_REF = re.compile(r"^\s*matrix\.([A-Za-z0-9_-]+)\s*$")
 # One unresolved part of a job name: it could render to any text.
 ANY = object()
@@ -99,7 +99,7 @@ class CheckRun:
 
     def matches(self, name: str) -> bool:
         pattern = ".*".join(re.escape(p) for p in self._literal_runs())
-        return re.fullmatch(pattern, name.strip(), re.I | re.S) is not None
+        return re.fullmatch(pattern, name.strip(), re.IGNORECASE | re.DOTALL) is not None
 
     def _literal_runs(self) -> list[str]:
         """The literal text between ANY parts, outer whitespace stripped like GitHub does."""
