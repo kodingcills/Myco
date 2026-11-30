@@ -549,6 +549,8 @@ describe("#785 F4: exported rows are checked against the arm config's snapshot",
     ]);
     // A run config whose snapshot is not a string binds nothing: every row is refused.
     expect(snapErrors(checkCorrectionsAb(input(good, 4), { stage: 0 }))).toHaveLength(2);
+    // Not even one that would stringify to the plan's name (an array holding it).
+    expect(snapErrors(checkCorrectionsAb(input(good, [PLAN]), { stage: 0 }))).toHaveLength(2);
     // Run configs that record no snapshot (other producers) are not bound (unchanged).
     expect(
       snapErrors(
