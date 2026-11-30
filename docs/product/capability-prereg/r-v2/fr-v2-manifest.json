@@ -1,0 +1,2515 @@
+{
+  "schema": "myco.capability.r-taskset/2",
+  "taskSetVersion": "fr-v2",
+  "status": "draft",
+  "track": "R",
+  "appFamily": "calc-procedure",
+  "nativeFormat": {
+    "target": "xlsx",
+    "status": "pending (#871): the recorder and the derived family are CSV-only (docs/product/task-recording.md, 'Not in this change'). If they support xlsx before the freeze, fr-v2's tasks persist xlsx graded by the multi-step grader's xlsx path; until then every task persists CSV"
+  },
+  "strata": {
+    "primary": "tasks whose edit shape differs from their family demonstration's: no single call of the demonstration's workflow produces their edits. The r-v2 bar is computed on these only",
+    "repeat": "tasks whose edit shape equals their family demonstration's: the demonstration with other bindings (#870). A separately reported control, never a bar component, never counted toward the primary"
+  },
+  "taskSeeds": [
+    "fr-v2-slip-02",
+    "fr-v2-slip-03",
+    "fr-v2-slip-04",
+    "fr-v2-slip-05",
+    "fr-v2-slip-06",
+    "fr-v2-slip-07",
+    "fr-v2-slip-08",
+    "fr-v2-slip-09",
+    "fr-v2-slip-10",
+    "fr-v2-slip-11",
+    "fr-v2-slip-12",
+    "fr-v2-slip-13",
+    "fr-v2-slip-14",
+    "fr-v2-slip-15",
+    "fr-v2-slip-16",
+    "fr-v2-slip-17",
+    "fr-v2-slip-18",
+    "fr-v2-slip-19",
+    "fr-v2-slip-20",
+    "fr-v2-slip-22",
+    "fr-v2-rule-01",
+    "fr-v2-rule-02",
+    "fr-v2-rule-03",
+    "fr-v2-rule-04",
+    "fr-v2-rule-05",
+    "fr-v2-rule-06",
+    "fr-v2-rule-07",
+    "fr-v2-rule-08",
+    "fr-v2-rule-09",
+    "fr-v2-rule-10",
+    "fr-v2-rule-11",
+    "fr-v2-rule-12",
+    "fr-v2-rule-14",
+    "fr-v2-rule-15",
+    "fr-v2-rule-16",
+    "fr-v2-rule-17",
+    "fr-v2-rule-18",
+    "fr-v2-rule-19"
+  ],
+  "taskSeedRule": "per family, in task order: the first seed <fr-v2-slip|fr-v2-rule>-NN (NN counting up from the previous task's seed + 1) whose fixture has at least 20 data rows and fits the task spec (a rule needs no tie at its match boundary); every listed seed is used by exactly one task",
+  "demonstrationFamilies": [
+    {
+      "family": "slip-entry",
+      "procedure": "read a staff change slip (PDF) and enter each of its lines into the staff sheet, then save",
+      "spec": {
+        "kind": "slip",
+        "lines": [["qty"], ["joined"], ["qty"]],
+        "order": "sheet"
+      },
+      "fixtureSeed": "fr-v2-demo-slip-entry-01",
+      "fixtureSha256": "623e82f738cfbbcaf2ec4cae983b12b97ef70726bb529a18d0e4ea1d5d824e40",
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0021: qty 765",
+          "EMP-0067: joined 2024-06-19",
+          "EMP-0114: qty 732"
+        ],
+        "sha256": "90f5c641b15b287b24dc654373b99bf07276fa675cc90b5e8629e16cf11477db"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0021",
+          "column": "qty",
+          "newValue": "765"
+        },
+        {
+          "rowKey": "EMP-0067",
+          "column": "joined",
+          "newValue": "2024-06-19"
+        },
+        {
+          "rowKey": "EMP-0114",
+          "column": "qty",
+          "newValue": "732"
+        }
+      ],
+      "shape": "joined,qty,qty"
+    },
+    {
+      "family": "rule-update",
+      "procedure": "find every record of the staff sheet that matches the rule's condition, set the rule's column(s) on each, then save",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "joined",
+          "op": "before"
+        },
+        "targets": ["qty"],
+        "matches": 3,
+        "ruleIn": "document"
+      },
+      "fixtureSeed": "fr-v2-demo-rule-update-01",
+      "fixtureSha256": "c86820c5fc2e6499cf77deb88b7e01b69349c4158475b67505c8a006964cc4a6",
+      "instruction": "The policy memo memo.pdf (PDF) states a rule for the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, apply the rule to every record it covers, and save the sheet in its current format. Change nothing else.\n",
+      "source": {
+        "file": "memo.pdf",
+        "lines": [
+          "Policy memo",
+          "Rule for the staff sheet:",
+          "For every record whose joined date is before 2020-02-02, set qty to 999."
+        ],
+        "sha256": "990580d68a56d2564a1ee0cdf4ddb38a950a6ebd8d6d1231a3be17ee79417282"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0016",
+          "column": "qty",
+          "newValue": "999"
+        },
+        {
+          "rowKey": "EMP-0038",
+          "column": "qty",
+          "newValue": "999"
+        },
+        {
+          "rowKey": "EMP-0050",
+          "column": "qty",
+          "newValue": "999"
+        }
+      ],
+      "shape": "qty,qty,qty"
+    }
+  ],
+  "tasks": [
+    {
+      "taskId": "fr-v2-001",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["qty"], ["joined"]],
+        "order": "sheet"
+      },
+      "structure": {
+        "shape": "joined,qty",
+        "differsFromDemonstration": ["edit-count"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-02",
+      "fixtureSha256": "fc13803c0d26f707c81a965a2a9d01abfe081da77f2c8332fb81caaf8df61f2f",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0127: qty 1",
+          "EMP-0167: joined 2021-03-20"
+        ],
+        "sha256": "f8bfb53e92009d1980be8dbcac8c13902d883231458d698d607dbb7be3460d94"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0127",
+          "column": "qty",
+          "newValue": "1"
+        },
+        {
+          "rowKey": "EMP-0167",
+          "column": "joined",
+          "newValue": "2021-03-20"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-002",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "repeat",
+      "spec": {
+        "kind": "slip",
+        "lines": [["qty"], ["joined"], ["qty"]],
+        "order": "sheet"
+      },
+      "structure": {
+        "shape": "joined,qty,qty",
+        "differsFromDemonstration": []
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-03",
+      "fixtureSha256": "3536a1399b777e8e5c264ed70a1304245e339359b658388fba9e768536c78c77",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0023: qty 183",
+          "EMP-0078: joined 2020-12-30",
+          "EMP-0152: qty 963"
+        ],
+        "sha256": "c396e535d1089fe8271c4d94354c5e2a0d89245451ceec967b43ed9eafb894ef"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0023",
+          "column": "qty",
+          "newValue": "183"
+        },
+        {
+          "rowKey": "EMP-0078",
+          "column": "joined",
+          "newValue": "2020-12-30"
+        },
+        {
+          "rowKey": "EMP-0152",
+          "column": "qty",
+          "newValue": "963"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-003",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["joined"], ["qty"], ["qty"], ["joined"], ["qty"]],
+        "order": "shuffled"
+      },
+      "structure": {
+        "shape": "joined,joined,qty,qty,qty",
+        "differsFromDemonstration": ["edit-count", "order"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-04",
+      "fixtureSha256": "288c6a8f5bfc999b5c94c39bcc479c0f5ead76090dae72f164a57b926a8fd019",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0050: joined 2023-03-20",
+          "EMP-0043: qty 70",
+          "EMP-0080: qty 111",
+          "EMP-0044: joined 2024-11-10",
+          "EMP-0012: qty 675"
+        ],
+        "sha256": "767c383343ba10c25ff84f98669c1b2797a853d05af1fccfc5d058221636d760"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0050",
+          "column": "joined",
+          "newValue": "2023-03-20"
+        },
+        {
+          "rowKey": "EMP-0043",
+          "column": "qty",
+          "newValue": "70"
+        },
+        {
+          "rowKey": "EMP-0080",
+          "column": "qty",
+          "newValue": "111"
+        },
+        {
+          "rowKey": "EMP-0044",
+          "column": "joined",
+          "newValue": "2024-11-10"
+        },
+        {
+          "rowKey": "EMP-0012",
+          "column": "qty",
+          "newValue": "675"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-004",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["qty"], ["joined"], ["salary"]],
+        "order": "sheet"
+      },
+      "structure": {
+        "shape": "joined,qty,salary",
+        "differsFromDemonstration": ["new-column"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-05",
+      "fixtureSha256": "677cae4ee843bb8b3b4b0d50fa3fdc7bba0875eae369c705caa611626017ab44",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0016: qty 738",
+          "EMP-0027: joined 2023-07-12",
+          "EMP-0064: salary $30755.12"
+        ],
+        "sha256": "b3aa908742a41e4047be45a3db6510192973b3e85d56b8f7fb4e6dd151be14f9"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0016",
+          "column": "qty",
+          "newValue": "738"
+        },
+        {
+          "rowKey": "EMP-0027",
+          "column": "joined",
+          "newValue": "2023-07-12"
+        },
+        {
+          "rowKey": "EMP-0064",
+          "column": "salary",
+          "newValue": "$30755.12"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-005",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["joined", "qty"], ["qty"]],
+        "order": "sheet"
+      },
+      "structure": {
+        "shape": "joined+qty,qty",
+        "differsFromDemonstration": ["fields-per-record"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-06",
+      "fixtureSha256": "b8ae0e5e75c5360eda7caf08c700f60f8a5f3554e369ce0059591efe00b33306",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0030: joined 2023-02-28; qty 240",
+          "EMP-0055: qty 52"
+        ],
+        "sha256": "7d6c7e7f97f1237efc6ef141290e9337b1c2e5a4cd51a7a2c048745ec132802d"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0030",
+          "column": "joined",
+          "newValue": "2023-02-28"
+        },
+        {
+          "rowKey": "EMP-0030",
+          "column": "qty",
+          "newValue": "240"
+        },
+        {
+          "rowKey": "EMP-0055",
+          "column": "qty",
+          "newValue": "52"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-006",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "repeat",
+      "spec": {
+        "kind": "slip",
+        "lines": [["joined"], ["qty"], ["qty"]],
+        "order": "shuffled"
+      },
+      "structure": {
+        "shape": "joined,qty,qty",
+        "differsFromDemonstration": ["order"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-07",
+      "fixtureSha256": "135a91ffafc2ddfc5bc86991a47a4266b3d7042c4e013348d6362f89b6dbccfb",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0037: joined 2020-01-17",
+          "EMP-0007: qty 386",
+          "EMP-0045: qty 6"
+        ],
+        "sha256": "726ed9940151c6164fd87df30d757fe649ea674083ecd256d43b8db3c1e161b4"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0037",
+          "column": "joined",
+          "newValue": "2020-01-17"
+        },
+        {
+          "rowKey": "EMP-0007",
+          "column": "qty",
+          "newValue": "386"
+        },
+        {
+          "rowKey": "EMP-0045",
+          "column": "qty",
+          "newValue": "6"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-007",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["name"], ["qty"], ["joined"]],
+        "order": "shuffled"
+      },
+      "structure": {
+        "shape": "joined,name,qty",
+        "differsFromDemonstration": ["new-column", "order"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-08",
+      "fixtureSha256": "7126eb0a951906afdb82555e53468b05468c83f35f9b3739cb0156249c6f82b4",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0047: name Enzo Petrov",
+          "EMP-0016: qty 434",
+          "EMP-0072: joined 2021-11-09"
+        ],
+        "sha256": "1e0f85011850d784b6f5437f75d77db5c07d78c7fa14c5e0a3a54a3efa72fa41"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0047",
+          "column": "name",
+          "newValue": "Enzo Petrov"
+        },
+        {
+          "rowKey": "EMP-0016",
+          "column": "qty",
+          "newValue": "434"
+        },
+        {
+          "rowKey": "EMP-0072",
+          "column": "joined",
+          "newValue": "2021-11-09"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-008",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["qty"], ["joined"], ["qty"], ["joined"], ["qty"]],
+        "order": "sheet"
+      },
+      "structure": {
+        "shape": "joined,joined,qty,qty,qty",
+        "differsFromDemonstration": ["edit-count"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-09",
+      "fixtureSha256": "d9b298250debef1132d4e1a99db6632fcb2ea8060e9f9770c0d3647700f18d45",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0031: qty 845",
+          "EMP-0036: joined 2024-04-24",
+          "EMP-0042: qty 336",
+          "EMP-0055: joined 2023-04-03",
+          "EMP-0059: qty 442"
+        ],
+        "sha256": "d424834b9ed4912302bc8a2f88f0d81678e9f9ad25ebe9c1893ea40e12d74315"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0031",
+          "column": "qty",
+          "newValue": "845"
+        },
+        {
+          "rowKey": "EMP-0036",
+          "column": "joined",
+          "newValue": "2024-04-24"
+        },
+        {
+          "rowKey": "EMP-0042",
+          "column": "qty",
+          "newValue": "336"
+        },
+        {
+          "rowKey": "EMP-0055",
+          "column": "joined",
+          "newValue": "2023-04-03"
+        },
+        {
+          "rowKey": "EMP-0059",
+          "column": "qty",
+          "newValue": "442"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-009",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["salary"], ["salary"], ["qty"], ["joined"]],
+        "order": "shuffled"
+      },
+      "structure": {
+        "shape": "joined,qty,salary,salary",
+        "differsFromDemonstration": ["edit-count", "new-column", "order"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-10",
+      "fixtureSha256": "8e3b242eaf5e9d2c7cf8fea2637d6bd9d39050160b93a14240456bc05fa0c824",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0020: salary $76786.67",
+          "EMP-0012: salary $33859.35",
+          "EMP-0009: qty 125",
+          "EMP-0005: joined 2024-09-09"
+        ],
+        "sha256": "1b7fdb4d075a6e6a845130ccf02c69c49056916e58e3c4f81bf84320a92505ea"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0020",
+          "column": "salary",
+          "newValue": "$76786.67"
+        },
+        {
+          "rowKey": "EMP-0012",
+          "column": "salary",
+          "newValue": "$33859.35"
+        },
+        {
+          "rowKey": "EMP-0009",
+          "column": "qty",
+          "newValue": "125"
+        },
+        {
+          "rowKey": "EMP-0005",
+          "column": "joined",
+          "newValue": "2024-09-09"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-010",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["qty", "salary"], ["joined"], ["qty"]],
+        "order": "shuffled"
+      },
+      "structure": {
+        "shape": "joined,qty,qty+salary",
+        "differsFromDemonstration": ["edit-count", "new-column", "fields-per-record", "order"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-11",
+      "fixtureSha256": "5665d4d611a25deca72f072536ce21ba6d17412a0bbb57d06e8cc22abdbe378f",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0012: qty 525; salary $60232.70",
+          "EMP-0009: joined 2024-10-03",
+          "EMP-0022: qty 548"
+        ],
+        "sha256": "c9709cd327d4836cee16698b366171bc5cfd86fa7b82ab5b60bb9742da8ec4b4"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0012",
+          "column": "qty",
+          "newValue": "525"
+        },
+        {
+          "rowKey": "EMP-0012",
+          "column": "salary",
+          "newValue": "$60232.70"
+        },
+        {
+          "rowKey": "EMP-0009",
+          "column": "joined",
+          "newValue": "2024-10-03"
+        },
+        {
+          "rowKey": "EMP-0022",
+          "column": "qty",
+          "newValue": "548"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-011",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "repeat",
+      "spec": {
+        "kind": "slip",
+        "lines": [["qty"], ["qty"], ["joined"]],
+        "order": "shuffled"
+      },
+      "structure": {
+        "shape": "joined,qty,qty",
+        "differsFromDemonstration": ["order"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-12",
+      "fixtureSha256": "ac933f1b4a783c06e6ef668350fa53a2c77e4c075586d84b658ab191b3360327",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0053: qty 17",
+          "EMP-0059: qty 828",
+          "EMP-0046: joined 2020-07-10"
+        ],
+        "sha256": "7fbe25a4876bdd9b27391d6da3ac247eeedeea09ec22f754a99029bc2c9f6d3b"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0053",
+          "column": "qty",
+          "newValue": "17"
+        },
+        {
+          "rowKey": "EMP-0059",
+          "column": "qty",
+          "newValue": "828"
+        },
+        {
+          "rowKey": "EMP-0046",
+          "column": "joined",
+          "newValue": "2020-07-10"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-012",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["joined"], ["qty"]],
+        "order": "shuffled"
+      },
+      "structure": {
+        "shape": "joined,qty",
+        "differsFromDemonstration": ["edit-count", "order"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-13",
+      "fixtureSha256": "1ef9ca3354872a1a70e5941fc563df7f64d94569214acd35783c9cfeb65fbbba",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0040: joined 2020-10-07",
+          "EMP-0014: qty 474"
+        ],
+        "sha256": "3b33a26756c14e415a0999c141f17b2720c86cf4b96461b59b6c62dc9337bd70"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0040",
+          "column": "joined",
+          "newValue": "2020-10-07"
+        },
+        {
+          "rowKey": "EMP-0014",
+          "column": "qty",
+          "newValue": "474"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-013",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["qty"], ["joined"], ["qty"], ["name"], ["salary"], ["joined"]],
+        "order": "shuffled"
+      },
+      "structure": {
+        "shape": "joined,joined,name,qty,qty,salary",
+        "differsFromDemonstration": ["edit-count", "new-column", "order"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-14",
+      "fixtureSha256": "6cce1f9eb09f19dd6d4d3f4a8c27830d61a3006a24e307e373a4c0668a6fe2f6",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0087: qty 997",
+          "EMP-0012: joined 2021-08-20",
+          "EMP-0085: qty 126",
+          "EMP-0025: name Bruno Larsen",
+          "EMP-0062: salary $53758.44",
+          "EMP-0042: joined 2022-03-26"
+        ],
+        "sha256": "3b3a4c7e75540757d920513e4c3fd533060d040ecf2f6475251d8d6691da7c55"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0087",
+          "column": "qty",
+          "newValue": "997"
+        },
+        {
+          "rowKey": "EMP-0012",
+          "column": "joined",
+          "newValue": "2021-08-20"
+        },
+        {
+          "rowKey": "EMP-0085",
+          "column": "qty",
+          "newValue": "126"
+        },
+        {
+          "rowKey": "EMP-0025",
+          "column": "name",
+          "newValue": "Bruno Larsen"
+        },
+        {
+          "rowKey": "EMP-0062",
+          "column": "salary",
+          "newValue": "$53758.44"
+        },
+        {
+          "rowKey": "EMP-0042",
+          "column": "joined",
+          "newValue": "2022-03-26"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-014",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["joined"], ["joined"], ["joined"], ["joined"]],
+        "order": "sheet"
+      },
+      "structure": {
+        "shape": "joined,joined,joined,joined",
+        "differsFromDemonstration": ["edit-count"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-15",
+      "fixtureSha256": "2b90618aae76032d0ad040f59f3dcf8129d947da3899b13d2a0b28c05401111a",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0024: joined 2020-05-30",
+          "EMP-0035: joined 2021-04-04",
+          "EMP-0054: joined 2020-06-29",
+          "EMP-0101: joined 2021-03-09"
+        ],
+        "sha256": "8462848f9efd4fc7c1b817874049f816fce710d435e7e9627d5101068bf274bd"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0024",
+          "column": "joined",
+          "newValue": "2020-05-30"
+        },
+        {
+          "rowKey": "EMP-0035",
+          "column": "joined",
+          "newValue": "2021-04-04"
+        },
+        {
+          "rowKey": "EMP-0054",
+          "column": "joined",
+          "newValue": "2020-06-29"
+        },
+        {
+          "rowKey": "EMP-0101",
+          "column": "joined",
+          "newValue": "2021-03-09"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-015",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "repeat",
+      "spec": {
+        "kind": "slip",
+        "lines": [["qty"], ["joined"], ["qty"]],
+        "order": "shuffled"
+      },
+      "structure": {
+        "shape": "joined,qty,qty",
+        "differsFromDemonstration": ["order"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-16",
+      "fixtureSha256": "c18abbe101a11b7bb54087f55a446e3a7f52dfe38aee3efd343e0c04cba288c1",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0052: qty 627",
+          "EMP-0047: joined 2023-10-27",
+          "EMP-0039: qty 122"
+        ],
+        "sha256": "19ff10663cfa5f68c507eca8ec96182ebaecb4c1baa36aafd0d33fb9a11bcae4"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0052",
+          "column": "qty",
+          "newValue": "627"
+        },
+        {
+          "rowKey": "EMP-0047",
+          "column": "joined",
+          "newValue": "2023-10-27"
+        },
+        {
+          "rowKey": "EMP-0039",
+          "column": "qty",
+          "newValue": "122"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-016",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["name", "joined"], ["qty"], ["qty"], ["salary"]],
+        "order": "shuffled"
+      },
+      "structure": {
+        "shape": "joined+name,qty,qty,salary",
+        "differsFromDemonstration": ["edit-count", "new-column", "fields-per-record", "order"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-17",
+      "fixtureSha256": "e5d5d651799b34f36ab50e011aafe8ce1b98ea1624cb14a1e44058e5dc711bfd",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0128: name Faye Kaur; joined 2023-11-01",
+          "EMP-0009: qty 282",
+          "EMP-0076: qty 725",
+          "EMP-0026: salary $46341.23"
+        ],
+        "sha256": "598f211b8f3c04d816420988f5423121d4683b0b02ff4219b148e6c1a7ab5407"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0128",
+          "column": "name",
+          "newValue": "Faye Kaur"
+        },
+        {
+          "rowKey": "EMP-0128",
+          "column": "joined",
+          "newValue": "2023-11-01"
+        },
+        {
+          "rowKey": "EMP-0009",
+          "column": "qty",
+          "newValue": "282"
+        },
+        {
+          "rowKey": "EMP-0076",
+          "column": "qty",
+          "newValue": "725"
+        },
+        {
+          "rowKey": "EMP-0026",
+          "column": "salary",
+          "newValue": "$46341.23"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-017",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["qty"], ["qty"], ["joined"], ["qty"], ["joined"], ["qty"], ["joined"]],
+        "order": "shuffled"
+      },
+      "structure": {
+        "shape": "joined,joined,joined,qty,qty,qty,qty",
+        "differsFromDemonstration": ["edit-count", "order"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-18",
+      "fixtureSha256": "1c1d84aacab718a218b6de97879387befa13200042896b3387341395bee2ae45",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0059: qty 622",
+          "EMP-0002: qty 325",
+          "EMP-0006: joined 2024-10-18",
+          "EMP-0010: qty 125",
+          "EMP-0049: joined 2020-01-01",
+          "EMP-0061: qty 849",
+          "EMP-0012: joined 2025-02-20"
+        ],
+        "sha256": "5fabfb51317546099a1ab2107b85c72345ff3032a37f37ab5353f58df51e5b7b"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0059",
+          "column": "qty",
+          "newValue": "622"
+        },
+        {
+          "rowKey": "EMP-0002",
+          "column": "qty",
+          "newValue": "325"
+        },
+        {
+          "rowKey": "EMP-0006",
+          "column": "joined",
+          "newValue": "2024-10-18"
+        },
+        {
+          "rowKey": "EMP-0010",
+          "column": "qty",
+          "newValue": "125"
+        },
+        {
+          "rowKey": "EMP-0049",
+          "column": "joined",
+          "newValue": "2020-01-01"
+        },
+        {
+          "rowKey": "EMP-0061",
+          "column": "qty",
+          "newValue": "849"
+        },
+        {
+          "rowKey": "EMP-0012",
+          "column": "joined",
+          "newValue": "2025-02-20"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-018",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["salary"], ["name"]],
+        "order": "sheet"
+      },
+      "structure": {
+        "shape": "name,salary",
+        "differsFromDemonstration": ["edit-count", "new-column"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-19",
+      "fixtureSha256": "12cf985e35e3b1cec34e88cfeb3c78d2dca4c601dd2165fc47156cdc889c60fb",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0039: salary $59874.97",
+          "EMP-0073: name Gil Nakamura"
+        ],
+        "sha256": "3e0b28e8578e220bf7cd3c0022b89faa223ff946ced1aa14e694ed311dffacd4"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0039",
+          "column": "salary",
+          "newValue": "$59874.97"
+        },
+        {
+          "rowKey": "EMP-0073",
+          "column": "name",
+          "newValue": "Gil Nakamura"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-019",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["qty"], ["qty"], ["qty"], ["qty"], ["qty"], ["qty"], ["qty"], ["qty"]],
+        "order": "shuffled"
+      },
+      "structure": {
+        "shape": "qty,qty,qty,qty,qty,qty,qty,qty",
+        "differsFromDemonstration": ["edit-count", "order"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-20",
+      "fixtureSha256": "c50994796b41d17af8634315c79de623df5798829a2e552cc403645c33d873e2",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0013: qty 102",
+          "EMP-0006: qty 59",
+          "EMP-0030: qty 547",
+          "EMP-0024: qty 197",
+          "EMP-0005: qty 506",
+          "EMP-0026: qty 306",
+          "EMP-0016: qty 333",
+          "EMP-0012: qty 115"
+        ],
+        "sha256": "dfab8d7901d94d1ae0ea54108cf60145edcb6d2a05224c34deda63f5c074a5c3"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0013",
+          "column": "qty",
+          "newValue": "102"
+        },
+        {
+          "rowKey": "EMP-0006",
+          "column": "qty",
+          "newValue": "59"
+        },
+        {
+          "rowKey": "EMP-0030",
+          "column": "qty",
+          "newValue": "547"
+        },
+        {
+          "rowKey": "EMP-0024",
+          "column": "qty",
+          "newValue": "197"
+        },
+        {
+          "rowKey": "EMP-0005",
+          "column": "qty",
+          "newValue": "506"
+        },
+        {
+          "rowKey": "EMP-0026",
+          "column": "qty",
+          "newValue": "306"
+        },
+        {
+          "rowKey": "EMP-0016",
+          "column": "qty",
+          "newValue": "333"
+        },
+        {
+          "rowKey": "EMP-0012",
+          "column": "qty",
+          "newValue": "115"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-020",
+      "demonstrationFamily": "slip-entry",
+      "stratum": "primary",
+      "spec": {
+        "kind": "slip",
+        "lines": [["joined", "qty", "salary"], ["qty"], ["joined"]],
+        "order": "shuffled"
+      },
+      "structure": {
+        "shape": "joined,joined+qty+salary,qty",
+        "differsFromDemonstration": ["edit-count", "new-column", "fields-per-record", "order"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-slip-22",
+      "fixtureSha256": "f22ef0d7c365326a1b7234049f43acf00bb139c56ecd70d69aff54386dfb9b9a",
+      "source": {
+        "file": "slip.pdf",
+        "lines": [
+          "Staff change slip",
+          "Enter these changes in the staff sheet:",
+          "EMP-0036: joined 2024-03-18; qty 408; salary $32763.07",
+          "EMP-0018: qty 866",
+          "EMP-0004: joined 2023-12-12"
+        ],
+        "sha256": "d717c5aac5ffeade4854b672606db231abb11ad0bbcaec912a4f33a02311884a"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0036",
+          "column": "joined",
+          "newValue": "2024-03-18"
+        },
+        {
+          "rowKey": "EMP-0036",
+          "column": "qty",
+          "newValue": "408"
+        },
+        {
+          "rowKey": "EMP-0036",
+          "column": "salary",
+          "newValue": "$32763.07"
+        },
+        {
+          "rowKey": "EMP-0018",
+          "column": "qty",
+          "newValue": "866"
+        },
+        {
+          "rowKey": "EMP-0004",
+          "column": "joined",
+          "newValue": "2023-12-12"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The staff change slip slip.pdf (PDF) lists changes to records of the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, enter every change on the slip, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "4e3ed9a63e395afca1c1b8bc2d40904dbb14383730c2f3b3ec1a9da0411859a5",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-021",
+      "demonstrationFamily": "rule-update",
+      "stratum": "primary",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "joined",
+          "op": "before"
+        },
+        "targets": ["qty"],
+        "matches": 2,
+        "ruleIn": "document"
+      },
+      "structure": {
+        "shape": "qty,qty",
+        "differsFromDemonstration": ["edit-count"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-rule-01",
+      "fixtureSha256": "c8be3d8741dc84bb1b328a5d6e44c607f08f5dcda545f14d5d21bbc412452e72",
+      "source": {
+        "file": "memo.pdf",
+        "lines": [
+          "Policy memo",
+          "Rule for the staff sheet:",
+          "For every record whose joined date is before 2020-01-23, set qty to 290."
+        ],
+        "sha256": "5e35939e270388c4ec57a5a56c70d0f7614323cba4674d30bd70674f66310ac6"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0065",
+          "column": "qty",
+          "newValue": "290"
+        },
+        {
+          "rowKey": "EMP-0090",
+          "column": "qty",
+          "newValue": "290"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The policy memo memo.pdf (PDF) states a rule for the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, apply the rule to every record it covers, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "353c48ac492181b4e689c21f8b2a9f0767d8e8893348930582e95960956fa946",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-022",
+      "demonstrationFamily": "rule-update",
+      "stratum": "repeat",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "joined",
+          "op": "before"
+        },
+        "targets": ["qty"],
+        "matches": 3,
+        "ruleIn": "document"
+      },
+      "structure": {
+        "shape": "qty,qty,qty",
+        "differsFromDemonstration": []
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-rule-02",
+      "fixtureSha256": "400da5ad8288ec865b4b293b0147fdb24cfbffb82d869fc9a549e896ee969b38",
+      "source": {
+        "file": "memo.pdf",
+        "lines": [
+          "Policy memo",
+          "Rule for the staff sheet:",
+          "For every record whose joined date is before 2020-03-15, set qty to 356."
+        ],
+        "sha256": "86b1f0b64e2b24ca00e901ea9668979e2f7d96c7fe98db642dd3b0e224ff318b"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0053",
+          "column": "qty",
+          "newValue": "356"
+        },
+        {
+          "rowKey": "EMP-0070",
+          "column": "qty",
+          "newValue": "356"
+        },
+        {
+          "rowKey": "EMP-0071",
+          "column": "qty",
+          "newValue": "356"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The policy memo memo.pdf (PDF) states a rule for the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, apply the rule to every record it covers, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "353c48ac492181b4e689c21f8b2a9f0767d8e8893348930582e95960956fa946",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-023",
+      "demonstrationFamily": "rule-update",
+      "stratum": "primary",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "joined",
+          "op": "before"
+        },
+        "targets": ["qty"],
+        "matches": 5,
+        "ruleIn": "instruction"
+      },
+      "structure": {
+        "shape": "qty,qty,qty,qty,qty",
+        "differsFromDemonstration": ["edit-count"]
+      },
+      "valuesFrom": "instruction",
+      "fixtureSeed": "fr-v2-rule-03",
+      "fixtureSha256": "bd523bf7a9aac0e3c958b07281655cc9ccb4790f8af4703b6770913421776b51",
+      "source": null,
+      "edits": [
+        {
+          "rowKey": "EMP-0017",
+          "column": "qty",
+          "newValue": "877"
+        },
+        {
+          "rowKey": "EMP-0076",
+          "column": "qty",
+          "newValue": "877"
+        },
+        {
+          "rowKey": "EMP-0079",
+          "column": "qty",
+          "newValue": "877"
+        },
+        {
+          "rowKey": "EMP-0098",
+          "column": "qty",
+          "newValue": "877"
+        },
+        {
+          "rowKey": "EMP-0105",
+          "column": "qty",
+          "newValue": "877"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "Open the staff sheet sheet.csv in LibreOffice Calc. For every record whose joined date is before 2020-04-04, set qty to 877. Save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "b39d455b3536d51baaf2be74704291fdf096bf02ceb560664086e2e4b6dc76ba",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-024",
+      "demonstrationFamily": "rule-update",
+      "stratum": "primary",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "joined",
+          "op": "on-or-after"
+        },
+        "targets": ["qty"],
+        "matches": 6,
+        "ruleIn": "document"
+      },
+      "structure": {
+        "shape": "qty,qty,qty,qty,qty,qty",
+        "differsFromDemonstration": ["edit-count", "condition"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-rule-04",
+      "fixtureSha256": "78212ab2cca33b211079bc6ad043b2e99501e699a9adc045ac5bb37bcbb829aa",
+      "source": {
+        "file": "memo.pdf",
+        "lines": [
+          "Policy memo",
+          "Rule for the staff sheet:",
+          "For every record whose joined date is on or after 2024-07-21, set qty to 193."
+        ],
+        "sha256": "7e40647e0d817599be7ed6f77b16c8755f1794eb42699fe1ad46a7e7ff116dc4"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0023",
+          "column": "qty",
+          "newValue": "193"
+        },
+        {
+          "rowKey": "EMP-0024",
+          "column": "qty",
+          "newValue": "193"
+        },
+        {
+          "rowKey": "EMP-0034",
+          "column": "qty",
+          "newValue": "193"
+        },
+        {
+          "rowKey": "EMP-0035",
+          "column": "qty",
+          "newValue": "193"
+        },
+        {
+          "rowKey": "EMP-0039",
+          "column": "qty",
+          "newValue": "193"
+        },
+        {
+          "rowKey": "EMP-0041",
+          "column": "qty",
+          "newValue": "193"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The policy memo memo.pdf (PDF) states a rule for the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, apply the rule to every record it covers, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "353c48ac492181b4e689c21f8b2a9f0767d8e8893348930582e95960956fa946",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-025",
+      "demonstrationFamily": "rule-update",
+      "stratum": "repeat",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "joined",
+          "op": "on-or-after"
+        },
+        "targets": ["qty"],
+        "matches": 3,
+        "ruleIn": "document"
+      },
+      "structure": {
+        "shape": "qty,qty,qty",
+        "differsFromDemonstration": ["condition"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-rule-05",
+      "fixtureSha256": "d58d4b8abedd943fcb1780c498fd8297fa5bff709093abc18e4adb51f4bf04d3",
+      "source": {
+        "file": "memo.pdf",
+        "lines": [
+          "Policy memo",
+          "Rule for the staff sheet:",
+          "For every record whose joined date is on or after 2024-12-20, set qty to 113."
+        ],
+        "sha256": "71cdb7c537a0596de5f7892633f428a60c68d1a77a0077a88e5a8cc61ab08966"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0003",
+          "column": "qty",
+          "newValue": "113"
+        },
+        {
+          "rowKey": "EMP-0006",
+          "column": "qty",
+          "newValue": "113"
+        },
+        {
+          "rowKey": "EMP-0007",
+          "column": "qty",
+          "newValue": "113"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The policy memo memo.pdf (PDF) states a rule for the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, apply the rule to every record it covers, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "353c48ac492181b4e689c21f8b2a9f0767d8e8893348930582e95960956fa946",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-026",
+      "demonstrationFamily": "rule-update",
+      "stratum": "primary",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "joined",
+          "op": "before"
+        },
+        "targets": ["salary"],
+        "matches": 3,
+        "ruleIn": "instruction"
+      },
+      "structure": {
+        "shape": "salary,salary,salary",
+        "differsFromDemonstration": ["new-column"]
+      },
+      "valuesFrom": "instruction",
+      "fixtureSeed": "fr-v2-rule-06",
+      "fixtureSha256": "313c76e72a82ca98e7307b201d3950f5843c16ae6649ff1a38fe9b20101a5166",
+      "source": null,
+      "edits": [
+        {
+          "rowKey": "EMP-0128",
+          "column": "salary",
+          "newValue": "$38080.64"
+        },
+        {
+          "rowKey": "EMP-0171",
+          "column": "salary",
+          "newValue": "$38080.64"
+        },
+        {
+          "rowKey": "EMP-0184",
+          "column": "salary",
+          "newValue": "$38080.64"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "Open the staff sheet sheet.csv in LibreOffice Calc. For every record whose joined date is before 2020-02-13, set salary to $38080.64. Save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "c5def6698f369387fa5ada4a48c07563a2f286b5578da9c7445bbd33854503bf",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-027",
+      "demonstrationFamily": "rule-update",
+      "stratum": "primary",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "joined",
+          "op": "before"
+        },
+        "targets": ["qty", "salary"],
+        "matches": 3,
+        "ruleIn": "document"
+      },
+      "structure": {
+        "shape": "qty+salary,qty+salary,qty+salary",
+        "differsFromDemonstration": ["edit-count", "new-column", "fields-per-record"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-rule-07",
+      "fixtureSha256": "fcaf7819b6869c342101f0d3f4333c4d4d968e394e3f03ba434879b4e77eb32d",
+      "source": {
+        "file": "memo.pdf",
+        "lines": [
+          "Policy memo",
+          "Rule for the staff sheet:",
+          "For every record whose joined date is before 2020-01-18, set qty to 565 and salary to $69793.43."
+        ],
+        "sha256": "b28c1a9b2c466f0a0a75c8769abc7f4b50cebc8287ac3ab7847f0e6514b891cd"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0001",
+          "column": "qty",
+          "newValue": "565"
+        },
+        {
+          "rowKey": "EMP-0001",
+          "column": "salary",
+          "newValue": "$69793.43"
+        },
+        {
+          "rowKey": "EMP-0051",
+          "column": "qty",
+          "newValue": "565"
+        },
+        {
+          "rowKey": "EMP-0051",
+          "column": "salary",
+          "newValue": "$69793.43"
+        },
+        {
+          "rowKey": "EMP-0123",
+          "column": "qty",
+          "newValue": "565"
+        },
+        {
+          "rowKey": "EMP-0123",
+          "column": "salary",
+          "newValue": "$69793.43"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The policy memo memo.pdf (PDF) states a rule for the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, apply the rule to every record it covers, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "353c48ac492181b4e689c21f8b2a9f0767d8e8893348930582e95960956fa946",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-028",
+      "demonstrationFamily": "rule-update",
+      "stratum": "primary",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "qty",
+          "op": "below"
+        },
+        "targets": ["joined"],
+        "matches": 4,
+        "ruleIn": "instruction"
+      },
+      "structure": {
+        "shape": "joined,joined,joined,joined",
+        "differsFromDemonstration": ["edit-count", "new-column", "condition"]
+      },
+      "valuesFrom": "instruction",
+      "fixtureSeed": "fr-v2-rule-08",
+      "fixtureSha256": "528da42b57db0d1f0d7e0ec6ebcbdab92280519615382da661799d55b479a5f0",
+      "source": null,
+      "edits": [
+        {
+          "rowKey": "EMP-0040",
+          "column": "joined",
+          "newValue": "2022-11-06"
+        },
+        {
+          "rowKey": "EMP-0065",
+          "column": "joined",
+          "newValue": "2022-11-06"
+        },
+        {
+          "rowKey": "EMP-0107",
+          "column": "joined",
+          "newValue": "2022-11-06"
+        },
+        {
+          "rowKey": "EMP-0112",
+          "column": "joined",
+          "newValue": "2022-11-06"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "Open the staff sheet sheet.csv in LibreOffice Calc. For every record whose qty is below 64, set joined to 2022-11-06. Save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "476e3927e43c9f612a8cf18d2f8372e22c0fa8018a78f54a45c900c82e58c89e",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-029",
+      "demonstrationFamily": "rule-update",
+      "stratum": "repeat",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "joined",
+          "op": "before"
+        },
+        "targets": ["qty"],
+        "matches": 3,
+        "ruleIn": "instruction"
+      },
+      "structure": {
+        "shape": "qty,qty,qty",
+        "differsFromDemonstration": []
+      },
+      "valuesFrom": "instruction",
+      "fixtureSeed": "fr-v2-rule-09",
+      "fixtureSha256": "6034349ef51bbd17a35fcdd82d8a107216380b648c160039a60f3da1998a797f",
+      "source": null,
+      "edits": [
+        {
+          "rowKey": "EMP-0034",
+          "column": "qty",
+          "newValue": "89"
+        },
+        {
+          "rowKey": "EMP-0063",
+          "column": "qty",
+          "newValue": "89"
+        },
+        {
+          "rowKey": "EMP-0083",
+          "column": "qty",
+          "newValue": "89"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "Open the staff sheet sheet.csv in LibreOffice Calc. For every record whose joined date is before 2020-02-10, set qty to 89. Save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "bedecfca3d4bf7f7f0dfa40efaecc4322f17e4654b3959d77055dfcfb29c2e50",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-030",
+      "demonstrationFamily": "rule-update",
+      "stratum": "primary",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "qty",
+          "op": "at-least"
+        },
+        "targets": ["salary"],
+        "matches": 3,
+        "ruleIn": "document"
+      },
+      "structure": {
+        "shape": "salary,salary,salary",
+        "differsFromDemonstration": ["new-column", "condition"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-rule-10",
+      "fixtureSha256": "9881f59f0f02d93994c946041164781ed16948762cb0f99f9df271750a092bba",
+      "source": {
+        "file": "memo.pdf",
+        "lines": [
+          "Policy memo",
+          "Rule for the staff sheet:",
+          "For every record whose qty is at least 993, set salary to $41760.31."
+        ],
+        "sha256": "70974e0d2ede12b401a3eb563edddea4c5728e160618ab16ea1faa330479c555"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0025",
+          "column": "salary",
+          "newValue": "$41760.31"
+        },
+        {
+          "rowKey": "EMP-0092",
+          "column": "salary",
+          "newValue": "$41760.31"
+        },
+        {
+          "rowKey": "EMP-0115",
+          "column": "salary",
+          "newValue": "$41760.31"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The policy memo memo.pdf (PDF) states a rule for the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, apply the rule to every record it covers, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "353c48ac492181b4e689c21f8b2a9f0767d8e8893348930582e95960956fa946",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-031",
+      "demonstrationFamily": "rule-update",
+      "stratum": "primary",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "joined",
+          "op": "on-or-after"
+        },
+        "targets": ["qty"],
+        "matches": 8,
+        "ruleIn": "instruction"
+      },
+      "structure": {
+        "shape": "qty,qty,qty,qty,qty,qty,qty,qty",
+        "differsFromDemonstration": ["edit-count", "condition"]
+      },
+      "valuesFrom": "instruction",
+      "fixtureSeed": "fr-v2-rule-11",
+      "fixtureSha256": "0aeb466e3f0ce001770ecef44fa99d90b65f29614eab4c19170a8d82c72624e4",
+      "source": null,
+      "edits": [
+        {
+          "rowKey": "EMP-0015",
+          "column": "qty",
+          "newValue": "278"
+        },
+        {
+          "rowKey": "EMP-0019",
+          "column": "qty",
+          "newValue": "278"
+        },
+        {
+          "rowKey": "EMP-0028",
+          "column": "qty",
+          "newValue": "278"
+        },
+        {
+          "rowKey": "EMP-0047",
+          "column": "qty",
+          "newValue": "278"
+        },
+        {
+          "rowKey": "EMP-0051",
+          "column": "qty",
+          "newValue": "278"
+        },
+        {
+          "rowKey": "EMP-0058",
+          "column": "qty",
+          "newValue": "278"
+        },
+        {
+          "rowKey": "EMP-0067",
+          "column": "qty",
+          "newValue": "278"
+        },
+        {
+          "rowKey": "EMP-0146",
+          "column": "qty",
+          "newValue": "278"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "Open the staff sheet sheet.csv in LibreOffice Calc. For every record whose joined date is on or after 2025-04-08, set qty to 278. Save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "b1c582803e4b548e921c05c11b2c2ff4069d33b698b6d330749bf61914339aad",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-032",
+      "demonstrationFamily": "rule-update",
+      "stratum": "primary",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "qty",
+          "op": "below"
+        },
+        "targets": ["salary", "joined"],
+        "matches": 2,
+        "ruleIn": "document"
+      },
+      "structure": {
+        "shape": "joined+salary,joined+salary",
+        "differsFromDemonstration": ["edit-count", "new-column", "fields-per-record", "condition"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-rule-12",
+      "fixtureSha256": "02919318bce69b4b0d09a4337ed4b11c1870c9e3811cf654d1a415ebd4238500",
+      "source": {
+        "file": "memo.pdf",
+        "lines": [
+          "Policy memo",
+          "Rule for the staff sheet:",
+          "For every record whose qty is below 19, set salary to $47532.59 and joined to 2024-08-30."
+        ],
+        "sha256": "bb9bc60d827bb65eac5f48def1518cd4e8d1f679e5da28af230edfed9e11adec"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0018",
+          "column": "salary",
+          "newValue": "$47532.59"
+        },
+        {
+          "rowKey": "EMP-0018",
+          "column": "joined",
+          "newValue": "2024-08-30"
+        },
+        {
+          "rowKey": "EMP-0172",
+          "column": "salary",
+          "newValue": "$47532.59"
+        },
+        {
+          "rowKey": "EMP-0172",
+          "column": "joined",
+          "newValue": "2024-08-30"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The policy memo memo.pdf (PDF) states a rule for the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, apply the rule to every record it covers, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "353c48ac492181b4e689c21f8b2a9f0767d8e8893348930582e95960956fa946",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-033",
+      "demonstrationFamily": "rule-update",
+      "stratum": "repeat",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "joined",
+          "op": "on-or-after"
+        },
+        "targets": ["qty"],
+        "matches": 3,
+        "ruleIn": "instruction"
+      },
+      "structure": {
+        "shape": "qty,qty,qty",
+        "differsFromDemonstration": ["condition"]
+      },
+      "valuesFrom": "instruction",
+      "fixtureSeed": "fr-v2-rule-14",
+      "fixtureSha256": "479bf9b04ef88ebdf4db3238f08d0b5e52a63389b1fbff8915e4aaa4c3e298f7",
+      "source": null,
+      "edits": [
+        {
+          "rowKey": "EMP-0012",
+          "column": "qty",
+          "newValue": "265"
+        },
+        {
+          "rowKey": "EMP-0014",
+          "column": "qty",
+          "newValue": "265"
+        },
+        {
+          "rowKey": "EMP-0020",
+          "column": "qty",
+          "newValue": "265"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "Open the staff sheet sheet.csv in LibreOffice Calc. For every record whose joined date is on or after 2024-03-09, set qty to 265. Save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "79c57ef50bc959bf6e6f6647a940ae45697a40cd00c183b861c3aa544fd0919d",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-034",
+      "demonstrationFamily": "rule-update",
+      "stratum": "primary",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "qty",
+          "op": "at-least"
+        },
+        "targets": ["joined"],
+        "matches": 5,
+        "ruleIn": "instruction"
+      },
+      "structure": {
+        "shape": "joined,joined,joined,joined,joined",
+        "differsFromDemonstration": ["edit-count", "new-column", "condition"]
+      },
+      "valuesFrom": "instruction",
+      "fixtureSeed": "fr-v2-rule-15",
+      "fixtureSha256": "8d164398d51f81e2ccc54777911522cf5320e1d7db4bc94f75bdaad089383a8a",
+      "source": null,
+      "edits": [
+        {
+          "rowKey": "EMP-0012",
+          "column": "joined",
+          "newValue": "2025-04-29"
+        },
+        {
+          "rowKey": "EMP-0032",
+          "column": "joined",
+          "newValue": "2025-04-29"
+        },
+        {
+          "rowKey": "EMP-0035",
+          "column": "joined",
+          "newValue": "2025-04-29"
+        },
+        {
+          "rowKey": "EMP-0039",
+          "column": "joined",
+          "newValue": "2025-04-29"
+        },
+        {
+          "rowKey": "EMP-0046",
+          "column": "joined",
+          "newValue": "2025-04-29"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "Open the staff sheet sheet.csv in LibreOffice Calc. For every record whose qty is at least 852, set joined to 2025-04-29. Save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "7ae9f4f5b7dccc6ba06aa570c587c11e0859c750b202fa919cbbf9a89043a55d",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-035",
+      "demonstrationFamily": "rule-update",
+      "stratum": "primary",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "joined",
+          "op": "before"
+        },
+        "targets": ["qty"],
+        "matches": 4,
+        "ruleIn": "document"
+      },
+      "structure": {
+        "shape": "qty,qty,qty,qty",
+        "differsFromDemonstration": ["edit-count"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-rule-16",
+      "fixtureSha256": "883d8d5b4392addc79117255cd4750d0172e928e306ab2d57bdda2bc7a897433",
+      "source": {
+        "file": "memo.pdf",
+        "lines": [
+          "Policy memo",
+          "Rule for the staff sheet:",
+          "For every record whose joined date is before 2020-03-28, set qty to 248."
+        ],
+        "sha256": "e4074e1be6ddf9d6d16d9eafdde9c53318813aef031374b7459aa9ee11add144"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0015",
+          "column": "qty",
+          "newValue": "248"
+        },
+        {
+          "rowKey": "EMP-0021",
+          "column": "qty",
+          "newValue": "248"
+        },
+        {
+          "rowKey": "EMP-0026",
+          "column": "qty",
+          "newValue": "248"
+        },
+        {
+          "rowKey": "EMP-0040",
+          "column": "qty",
+          "newValue": "248"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The policy memo memo.pdf (PDF) states a rule for the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, apply the rule to every record it covers, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "353c48ac492181b4e689c21f8b2a9f0767d8e8893348930582e95960956fa946",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-036",
+      "demonstrationFamily": "rule-update",
+      "stratum": "primary",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "joined",
+          "op": "on-or-after"
+        },
+        "targets": ["salary", "qty"],
+        "matches": 4,
+        "ruleIn": "instruction"
+      },
+      "structure": {
+        "shape": "qty+salary,qty+salary,qty+salary,qty+salary",
+        "differsFromDemonstration": ["edit-count", "new-column", "fields-per-record", "condition"]
+      },
+      "valuesFrom": "instruction",
+      "fixtureSeed": "fr-v2-rule-17",
+      "fixtureSha256": "fd960d9ade1fa5fdfd601a4ba6d753676ae9bb8bc7c80be255acfe328f35ce72",
+      "source": null,
+      "edits": [
+        {
+          "rowKey": "EMP-0010",
+          "column": "salary",
+          "newValue": "$65256.79"
+        },
+        {
+          "rowKey": "EMP-0010",
+          "column": "qty",
+          "newValue": "838"
+        },
+        {
+          "rowKey": "EMP-0034",
+          "column": "salary",
+          "newValue": "$65256.79"
+        },
+        {
+          "rowKey": "EMP-0034",
+          "column": "qty",
+          "newValue": "838"
+        },
+        {
+          "rowKey": "EMP-0038",
+          "column": "salary",
+          "newValue": "$65256.79"
+        },
+        {
+          "rowKey": "EMP-0038",
+          "column": "qty",
+          "newValue": "838"
+        },
+        {
+          "rowKey": "EMP-0079",
+          "column": "salary",
+          "newValue": "$65256.79"
+        },
+        {
+          "rowKey": "EMP-0079",
+          "column": "qty",
+          "newValue": "838"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "Open the staff sheet sheet.csv in LibreOffice Calc. For every record whose joined date is on or after 2025-03-30, set salary to $65256.79 and qty to 838. Save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "fbf5196ae09576c043cf4b3121c887dabe885ad0028f0ca9577c75f7564a8f19",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-037",
+      "demonstrationFamily": "rule-update",
+      "stratum": "primary",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "qty",
+          "op": "below"
+        },
+        "targets": ["salary"],
+        "matches": 6,
+        "ruleIn": "document"
+      },
+      "structure": {
+        "shape": "salary,salary,salary,salary,salary,salary",
+        "differsFromDemonstration": ["edit-count", "new-column", "condition"]
+      },
+      "valuesFrom": "document",
+      "fixtureSeed": "fr-v2-rule-18",
+      "fixtureSha256": "e26c40d32938a186ea64028e0322012eeb1d137e4a80e471052a5c18229f9c57",
+      "source": {
+        "file": "memo.pdf",
+        "lines": [
+          "Policy memo",
+          "Rule for the staff sheet:",
+          "For every record whose qty is below 76, set salary to $67870.73."
+        ],
+        "sha256": "7b8f1a20c020f428689af45b0bff36d1619e46e5f5fee03f3157da69e1285bc4"
+      },
+      "edits": [
+        {
+          "rowKey": "EMP-0007",
+          "column": "salary",
+          "newValue": "$67870.73"
+        },
+        {
+          "rowKey": "EMP-0036",
+          "column": "salary",
+          "newValue": "$67870.73"
+        },
+        {
+          "rowKey": "EMP-0039",
+          "column": "salary",
+          "newValue": "$67870.73"
+        },
+        {
+          "rowKey": "EMP-0040",
+          "column": "salary",
+          "newValue": "$67870.73"
+        },
+        {
+          "rowKey": "EMP-0056",
+          "column": "salary",
+          "newValue": "$67870.73"
+        },
+        {
+          "rowKey": "EMP-0092",
+          "column": "salary",
+          "newValue": "$67870.73"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "The policy memo memo.pdf (PDF) states a rule for the staff sheet sheet.csv. Open the sheet in LibreOffice Calc, apply the rule to every record it covers, and save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "353c48ac492181b4e689c21f8b2a9f0767d8e8893348930582e95960956fa946",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    },
+    {
+      "taskId": "fr-v2-038",
+      "demonstrationFamily": "rule-update",
+      "stratum": "primary",
+      "spec": {
+        "kind": "rule",
+        "condition": {
+          "column": "joined",
+          "op": "before"
+        },
+        "targets": ["qty"],
+        "matches": 7,
+        "ruleIn": "instruction"
+      },
+      "structure": {
+        "shape": "qty,qty,qty,qty,qty,qty,qty",
+        "differsFromDemonstration": ["edit-count"]
+      },
+      "valuesFrom": "instruction",
+      "fixtureSeed": "fr-v2-rule-19",
+      "fixtureSha256": "4d3315d42321469069bf61aae0b7776818097f7f65f7ac5d9028fb559f519d3a",
+      "source": null,
+      "edits": [
+        {
+          "rowKey": "EMP-0005",
+          "column": "qty",
+          "newValue": "460"
+        },
+        {
+          "rowKey": "EMP-0025",
+          "column": "qty",
+          "newValue": "460"
+        },
+        {
+          "rowKey": "EMP-0031",
+          "column": "qty",
+          "newValue": "460"
+        },
+        {
+          "rowKey": "EMP-0044",
+          "column": "qty",
+          "newValue": "460"
+        },
+        {
+          "rowKey": "EMP-0045",
+          "column": "qty",
+          "newValue": "460"
+        },
+        {
+          "rowKey": "EMP-0071",
+          "column": "qty",
+          "newValue": "460"
+        },
+        {
+          "rowKey": "EMP-0111",
+          "column": "qty",
+          "newValue": "460"
+        }
+      ],
+      "columnTypes": {
+        "id": "key",
+        "name": "text",
+        "qty": "integer",
+        "joined": "date",
+        "salary": "currency"
+      },
+      "instruction": "Open the staff sheet sheet.csv in LibreOffice Calc. For every record whose joined date is before 2020-03-23, set qty to 460. Save the sheet in its current format. Change nothing else.\n",
+      "instructionSha256": "6c7c765f3e7a223d78d58cd5fe3012feede24fa193a50828322020cfde319bc8",
+      "persistedFormat": "csv",
+      "grader": "multi-step-grader/1"
+    }
+  ]
+}
