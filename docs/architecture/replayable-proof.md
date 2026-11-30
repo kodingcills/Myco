@@ -108,7 +108,9 @@ write bundles and reports to a directory of their own.
 
 **Raced writes (#834).** A write raced by another process ends in a refusal (`PROOF_OUT`, or
 `PROOF_PILOT_OUT` for `export-pilot`), never a raw error: a symlink that is removed or replaced
-while the path is resolved makes the path unresolvable (refused), and a failed exclusive create
+while the path is resolved makes the path unresolvable (refused; an input whose real directory
+was not found counts as containing every path for the rest of the command, even once the link
+is back, so it never narrows to the path as named), and a failed exclusive create
 or rename of the temporary file (a path component gone or changed type, an entry already at the
 temporary name) is refused with a message that names the error code only, never a path.
 

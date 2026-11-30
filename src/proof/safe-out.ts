@@ -40,7 +40,9 @@
  *    output path while the command reads its inputs, or while the temporary file is created and
  *    written, is refused before the rename;
  *  - a raced write ends in a refusal, never a raw error (#834): a symlink that vanishes or stops
- *    being a symlink while `realOf` reads it makes the path unresolvable (fail closed), each
+ *    being a symlink while `realOf` reads it makes the path unresolvable (fail closed: an `--out`
+ *    is refused, and an input whose real directory was not found contributes `UNRESOLVABLE_ROOT`,
+ *    never the path itself, so a link that is back by the next lookup cannot narrow it), each
  *    "exists, then what is it" check is one `lstat`, and a failed exclusive create or rename
  *    (a component gone or changed type: `ENOENT`, `ENOTDIR`, `EINVAL`; an entry already at the
  *    temporary name: `EEXIST`) is refused with `code`, its message naming the errno only.
@@ -98,7 +100,15 @@ function components(p: string): { root: string; parts: string[] } {
  * symlinks, or a lookup error other than "does not exist" (a component under a file, say).
  */
 export function realOf(p: string): string | undefined {
-  const start = isAbsolute(p) ? p : `${realpathSync.native(process.cwd())}${sep}${p}`;
+  let start = p;
+  if (!isAbsolute(p)) {
+    try {
+      start = `${realpathSync.native(process.cwd())}${sep}${p}`;
+    } catch {
+      // The working directory itself cannot be resolved (removed, say): unresolvable (#834 N3).
+      return undefined;
+    }
+  }
   const { root, parts } = components(start);
   const queue = [...parts];
   let cur = root;
@@ -153,12 +163,22 @@ export function realOf(p: string): string | undefined {
 }
 
 /**
+ * The root an input contributes in place of a real directory it could not resolve (`fileRoots`,
+ * `pilotRoots` in `from-pilot.ts`): it stays unresolvable however often it is compared, so it
+ * contains everything (fail closed). Falling back to the path itself would let a later lookup,
+ * after a raced link is back, stand in for the real directory that was never found (#834, round 1
+ * B1). Not a path: a NUL byte never appears in one.
+ */
+export const UNRESOLVABLE_ROOT = "\0unresolvable";
+
+/**
  * The forms one input directory can take: as the kernel resolves it, and as a reader that first
  * normalises it textually (`path.resolve`, `path.join`) would reach it. Both are roots, so an
  * `--out` is refused if either reader would read there. `undefined` (unresolvable) is kept, and
  * `isInside` treats it as containing everything: fail closed.
  */
 function rootForms(root: string): (string | undefined)[] {
+  if (root === UNRESOLVABLE_ROOT) return [undefined];
   return [realOf(root), realOf(resolve(root))];
 }
 
@@ -218,12 +238,14 @@ export function resolveOut(out: string, code = "PROOF_OUT"): string {
  * `--out` at, or beside, the file a symlinked input points to is refused (#737 item 3, round 2 B1).
  * Both are resolved the way the kernel resolves them (round 3, B2); `isInside` adds the textual
  * form. A hard link has no "real" path to find; `replaceFile`'s rename never writes through one.
+ * A path whose real path cannot be resolved (even for a moment: a link that vanishes while it is
+ * read) contributes `UNRESOLVABLE_ROOT`, which contains everything.
  */
 export function fileRoots(path: string): string[] {
   const split = splitLast(path);
   const named = split === undefined ? path : split.parent;
   const real = realOf(path);
-  return [named, real === undefined ? path : dirname(real)];
+  return [named, real === undefined ? UNRESOLVABLE_ROOT : dirname(real)];
 }
 
 /**

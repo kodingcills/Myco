@@ -39,6 +39,13 @@ const hooks = vi.hoisted(() => ({
   beforeTempRealpath: undefined as undefined | (() => void),
   /** Runs once, inside the first `readlinkSync` of `path`, before the link is read (#834). */
   beforeReadlink: undefined as undefined | { path: string; fn: () => void },
+  /**
+   * The link at `path` flickers: its `n`-th `readlinkSync` (1-based) fails with ENOENT for each
+   * `n` in `calls`, as if it were removed for exactly that call and restored right after (B1).
+   */
+  readlinkFlicker: undefined as undefined | { path: string; calls: number[]; seen: number },
+  /** Makes every `realpathSync.native` of exactly this path fail with ENOENT (#834 N3). */
+  failRealpathOf: undefined as undefined | string,
   /** Runs once, after the `skip + 1`-th successful `lstatSync` of `path` returned (#834). */
   afterLstat: undefined as undefined | { path: string; skip: number; fn: () => void },
   /** Runs once, inside the `renameSync` of a temporary file, before the rename (#834). */
@@ -71,6 +78,8 @@ vi.mock("node:fs", async (importOriginal) => {
     }
   }) as typeof real.closeSync;
   const native = ((...args: unknown[]) => {
+    if (hooks.failRealpathOf !== undefined && String(args[0]) === hooks.failRealpathOf)
+      throw Object.assign(new Error("injected ENOENT"), { code: "ENOENT" });
     if (hooks.failRealpathWhileTempOpen && hooks.tempFd !== undefined) {
       hooks.failRealpathWhileTempOpen = false;
       throw Object.assign(new Error("injected ENOENT"), { code: "ENOENT" });
@@ -87,6 +96,12 @@ vi.mock("node:fs", async (importOriginal) => {
     { native },
   ) as typeof real.realpathSync;
   const readlinkSync = ((...args: unknown[]) => {
+    const f = hooks.readlinkFlicker;
+    if (f !== undefined && String(args[0]) === f.path) {
+      f.seen += 1;
+      if (f.calls.includes(f.seen))
+        throw Object.assign(new Error("injected ENOENT"), { code: "ENOENT" });
+    }
     const h = hooks.beforeReadlink;
     if (h !== undefined && String(args[0]) === h.path) {
       hooks.beforeReadlink = undefined;
@@ -120,7 +135,9 @@ vi.mock("node:fs", async (importOriginal) => {
 });
 
 const { ProofExportError } = await import("../../src/proof/bundle.ts");
-const { assertOutOutside, replaceFile, writeOutside } = await import("../../src/proof/safe-out.ts");
+const { assertOutOutside, fileRoots, isInside, realOf, replaceFile, writeOutside } = await import(
+  "../../src/proof/safe-out.ts"
+);
 const { assertPilotOutside, writePilotBundle } = await import("../../src/proof/from-pilot.ts");
 
 const codeOf = (f: () => void): string | undefined => {
@@ -156,6 +173,8 @@ function layout() {
   hooks.beforeTempOpen = undefined;
   hooks.afterTempClose = undefined;
   hooks.failRealpathWhileTempOpen = false;
+  hooks.readlinkFlicker = undefined;
+  hooks.failRealpathOf = undefined;
   hooks.beforeTempRealpath = undefined;
   hooks.beforeReadlink = undefined;
   hooks.afterLstat = undefined;
@@ -557,5 +576,83 @@ describe("a raced --out ends in a coded refusal, never a raw ENOENT or EINVAL (#
     hooks.beforeTempRename = () => unlinkSync(join(l.d, `.bundle.json.${process.pid}.tmp`));
     expect(codeOf(() => writePilotBundle(l.runDir, out, "{}"))).toBe("PROOF_PILOT_OUT");
     expect(readdirSync(l.d)).toEqual([]);
+  });
+});
+
+describe("an input link that flickers while its roots are taken fails closed, never writes into the input (#851 round 1 B1)", () => {
+  it("fileRoots: a link unreadable for one lookup contributes a root that stays unresolvable after it is back", () => {
+    const l = layout();
+    const inDir = join(l.root, "in");
+    mkdirSync(inDir);
+    const input = join(inDir, "RUN.json");
+    symlinkSync(l.runJson, input);
+    hooks.readlinkFlicker = { path: input, calls: [1], seen: 0 };
+    const roots = fileRoots(input);
+    expect(hooks.readlinkFlicker.seen).toBe(1);
+    // The link is back: the path itself would now resolve to RUN.json, not to run/.
+    expect(realOf(input)).toBe(l.runJson);
+    // Every target, the real run directory and an unrelated one alike, is inside some root.
+    expect(roots.some((r) => isInside(join(l.runDir, "out.json"), r))).toBe(true);
+    expect(roots.some((r) => isInside(join(l.d, "out.json"), r))).toBe(true);
+  });
+
+  it("export: RUN.json named through a link that flickers inside fileRoots, --out in its real directory, is refused as PROOF_OUT and run/ is unchanged", () => {
+    const l = layout();
+    const inDir = join(l.root, "in");
+    mkdirSync(inDir);
+    const input = join(inDir, "RUN.json");
+    symlinkSync(l.runJson, input);
+    const out = join(l.runDir, "out.json");
+    // Undisturbed, the export order of src/proof/cli.ts refuses this --out.
+    expect(codeOf(() => assertOutOutside(out, fileRoots(input)))).toBe("PROOF_OUT");
+    const before = snapshot(l.runDir);
+    // The cli.ts export order: roots taken once (the link flickers there), checked, then written.
+    hooks.readlinkFlicker = { path: input, calls: [1], seen: 0 };
+    const r = refusal(() => {
+      const runRoots = fileRoots(input);
+      assertOutOutside(out, runRoots);
+      writeOutside(out, runRoots, "{}");
+    });
+    // The flicker was consumed by fileRoots' lookup.
+    expect(hooks.readlinkFlicker.seen).toBeGreaterThanOrEqual(1);
+    expect(r?.code).toBe("PROOF_OUT");
+    expect(r?.message).not.toContain(l.root);
+    expect(hooks.opened).toEqual([]);
+    expect(hooks.renamed).toEqual([]);
+    expect(snapshot(l.runDir)).toEqual(before);
+  });
+
+  it("export-pilot: a run named through a link that flickers inside both pilotRoots calls, --out in the real run's anchor directory, is refused as PROOF_PILOT_OUT and nothing is written", () => {
+    const l = layout();
+    const anchorDir = join(l.root, "attempt-anchors");
+    mkdirSync(anchorDir);
+    expect(dirname(anchorPathFor(l.runDir))).toBe(anchorDir);
+    writeFileSync(join(anchorDir, "run.jsonl"), '{"head":1}\n');
+    const links = join(l.root, "links");
+    mkdirSync(links);
+    const lnk = join(links, "lnk");
+    symlinkSync(l.runDir, lnk);
+    const out = join(anchorDir, "bundle.json");
+    // Undisturbed, the run's anchor directory is an input root.
+    expect(codeOf(() => assertPilotOutside(lnk, out))).toBe("PROOF_PILOT_OUT");
+    const beforeRun = snapshot(l.runDir);
+    const beforeAnchor = snapshot(anchorDir);
+    // The 1st readlink is pilotRoots in assertPilotOutside; the 6th, pilotRoots in replaceFile.
+    hooks.readlinkFlicker = { path: lnk, calls: [1, 6], seen: 0 };
+    expect(codeOf(() => writePilotBundle(lnk, out, "{}"))).toBe("PROOF_PILOT_OUT");
+    expect(hooks.readlinkFlicker.seen).toBeGreaterThanOrEqual(1);
+    expect(hooks.opened).toEqual([]);
+    expect(hooks.renamed).toEqual([]);
+    expect(snapshot(anchorDir)).toEqual(beforeAnchor);
+    expect(snapshot(l.runDir)).toEqual(beforeRun);
+  });
+
+  it("N3: a relative path when the working directory cannot be resolved is unresolvable, and --out is refused as PROOF_OUT", () => {
+    layout();
+    hooks.failRealpathOf = process.cwd();
+    expect(realOf("rel/x.json")).toBeUndefined();
+    const r = refusal(() => writeOutside("x.json", [], "{}"));
+    expect(r?.code).toBe("PROOF_OUT");
+    expect(hooks.opened).toEqual([]);
   });
 });

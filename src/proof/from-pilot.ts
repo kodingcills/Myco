@@ -51,7 +51,14 @@ import { SIMULATED_FILE } from "../pilot/runner.ts";
 import { ProofExportError, type ProofRunInput, type ProofStep } from "./bundle.ts";
 import { CLOSED_ID } from "./closed.ts";
 import { parseLedgerJsonl, sha256Hex, verifyLedgerChain } from "./ledger.ts";
-import { isInside, realOf, refuseSymlinkOut, replaceFile, resolveOut } from "./safe-out.ts";
+import {
+  isInside,
+  realOf,
+  refuseSymlinkOut,
+  replaceFile,
+  resolveOut,
+  UNRESOLVABLE_ROOT,
+} from "./safe-out.ts";
 
 /** The #518 ledger file of an arm directory (`R1AttemptSink`, `src/pilot/ab.ts`). */
 export const PILOT_ATTEMPTS_FILE = "attempts.jsonl";
@@ -114,8 +121,9 @@ function pilotRoots(runDir: string): string[] {
   return [
     runDir,
     dirname(anchorPathFor(runDir)),
-    // An unresolvable run directory is itself a root that contains everything (fail closed).
-    realRun === undefined ? runDir : dirname(anchorPathFor(realRun)),
+    // An unresolvable run directory contributes a root that contains everything and stays so,
+    // never the run as named: a raced link back by the next lookup cannot narrow it (#834 B1).
+    realRun === undefined ? UNRESOLVABLE_ROOT : dirname(anchorPathFor(realRun)),
   ];
 }
 
