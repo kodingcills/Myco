@@ -38,7 +38,7 @@ import type { JsonSchema } from "./validate.ts";
  * (track O's policy log, #600). A record names its episode's own version; the manifest names the
  * newest version it holds (v1 unless any episode is v2, so a v1-only export keeps its bytes and a
  * v1-only reader refuses a v2 export by its manifest). Mirrors `EPISODE_SCHEMAS` in
- * src/dataset/episode.ts (test/dataset/episode-mirror.test.ts pins the two equal).
+ * src/dataset/episode.ts (test/dataset/episode-v2.test.ts pins the two equal).
  */
 export const DATASET_EPISODE_SCHEMAS = ["myco.episode/1", "myco.episode/2"] as const;
 

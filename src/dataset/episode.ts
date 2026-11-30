@@ -43,7 +43,7 @@ export const EPISODE_SCHEMA = "myco.episode/1" as const;
 /**
  * `myco.episode/2` (#600, #809): v1 plus track O's host decision log, `harness.policy`. Mirrored
  * here (#919) from main's `schemas/episode.ts` at `EPISODE_V2_MIRROR_PINNED_AT` (the #809 merge),
- * which `test/dataset/episode-mirror.test.ts` runs as the reference: the v2 schema is the v1
+ * which `test/dataset/episode-v2.test.ts` runs as the reference: the v2 schema is the v1
  * mirror with `schema` set to v2 and the closed log added, and `episodeProblem` adds the same
  * POLICY rules as main's `validateEpisode`. Every v1 episode reads exactly as before.
  */

@@ -390,6 +390,40 @@ describe("the field table covers every string path of the mirrored episode", () 
         "$.harness.policy.configSha256",
         { ...base, harness: { ...base.harness, policy: { ...policy, configSha256: planted } } },
       ],
+      // Round 2 (V15, V18): every other string of the log is closed too.
+      [
+        "$.harness.policy.entries[].decision",
+        {
+          ...base,
+          harness: {
+            ...base.harness,
+            policy: {
+              ...policy,
+              entries: [policy.entries[0]!, { ...policy.entries[1]!, decision: planted as never }],
+            },
+          },
+        },
+      ],
+      [
+        "$.harness.policy.entries[].code",
+        {
+          ...base,
+          harness: {
+            ...base.harness,
+            policy: {
+              ...policy,
+              entries: [{ ...policy.entries[0]!, code: planted as never }, policy.entries[1]!],
+            },
+          },
+        },
+      ],
+      [
+        "$.harness.policy.schema",
+        {
+          ...base,
+          harness: { ...base.harness, policy: { ...policy, schema: planted as never } },
+        },
+      ],
     ];
     for (const [path, ep] of cases) {
       let message = "";
