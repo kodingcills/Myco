@@ -42,6 +42,12 @@ REQUIRED = {
     "secret scan (gitleaks)",
 }
 
+# The jobs that report `check (ubuntu-latest)` and `check (macos-latest)`. #757 split the
+# macOS side: `check-macos-shard` runs `check`'s work in MACOS_SHARDS parts, and
+# `check-macos` reports the required name from their result.
+CHECK_JOBS = {"check", "check-macos"}
+MACOS_SHARDS = 2
+
 # One directory-scanning guard test: the planner refuses to narrow when it can find none.
 GUARD = {"test/guard.test.ts": 'readdirSync(join(ROOT, "src"), { recursive: true })'}
 
@@ -972,13 +978,73 @@ def gh_eval(expr, ctx):
     return truthy(v)
 
 
-def run_step(step, env, cwd=None):
-    """Run a step's shell (bash -e, GitHub's default) with stub env; return GITHUB_ENV."""
+class UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that refuses a repeated mapping key. PyYAML keeps the last value of a
+    repeated key, so a second `if:` or `defaults:` would otherwise hide one of the two
+    from every pin here (round 2, mutant C5)."""
+
+
+def _unique_mapping(loader, node, deep=False):
+    keys = set()
+    for key_node, _ in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in keys:
+            raise yaml.constructor.ConstructorError(None, None, f"repeated key {key!r}", key_node.start_mark)
+        keys.add(key)
+    return loader.construct_mapping(node, deep)
+
+
+UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping)
+
+
+def load_workflow(path):
+    with open(path, encoding="utf-8") as fh:
+        return yaml.load(fh, Loader=UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
+
+
+# The shell GitHub runs a `run` step under on Linux and macOS runners when neither the step,
+# the job nor the workflow declares one: `bash -e {0}`, with NO pipefail (the job logs print
+# `shell: /bin/bash -e {0}`), so `cmd | tee log` exits with tee's status, not cmd's
+# (verifier round 2 B1). Only a declared `shell: bash` gets `-o pipefail`.
+GH_DEFAULT_SHELL = "bash -e {0}"
+GH_NAMED_SHELLS = {"bash": "bash --noprofile --norc -eo pipefail {0}", "sh": "sh -e {0}"}
+
+
+def shell_argv(shell, script):
+    """The command GitHub runs for a step whose resolved `shell` is `shell` (verifier D1).
+
+    A custom shell is a template with `{0}` for the script file, as on GitHub. Anything
+    else (pwsh, python, a template without `{0}`) is refused, so a step is never run here
+    under a shell it does not declare.
+    """
+    template = GH_NAMED_SHELLS.get(shell, shell)
+    argv = template.split()
+    if "{0}" not in argv:
+        raise ValueError(f"unsupported step shell {shell!r}")
+    return [script if a == "{0}" else a for a in argv]
+
+
+def declared_shell(doc, job, step):
+    """A step's shell as GitHub resolves it: the step's, the job's default, the workflow's."""
+    for scope in (step, (job.get("defaults") or {}).get("run") or {}, (doc.get("defaults") or {}).get("run") or {}):
+        if "shell" in scope:
+            return scope["shell"]
+    return GH_DEFAULT_SHELL
+
+
+def run_step(step, env, cwd=None, shell=None):
+    """Run a step's `run` under its declared shell (GitHub's default when it declares
+    none) with stub env; return GITHUB_ENV. Pass `shell` to apply job or workflow defaults
+    (declared_shell)."""
     with tempfile.TemporaryDirectory() as d:
         gh_env = os.path.join(d, "github_env")
         open(gh_env, "w").close()
+        script = os.path.join(d, "step.sh")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(step["run"])
         full_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GITHUB_ENV": gh_env, **env}
-        subprocess.run(["bash", "-e", "-c", step["run"]], env=full_env, cwd=cwd or d, check=True, capture_output=True)
+        argv = shell_argv(shell or step.get("shell", GH_DEFAULT_SHELL), script)
+        subprocess.run(argv, env=full_env, cwd=cwd or d, check=True, capture_output=True)
         with open(gh_env, encoding="utf-8") as fh:
             return dict(line.split("=", 1) for line in fh.read().splitlines() if line)
 
@@ -1013,18 +1079,241 @@ INSTALL_CHROMIUM_RUN = (
     "pnpm exec playwright install --only-shell ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium"
 )
 BROWSERS_PATH = "${{ github.workspace }}/.playwright-browsers"
+# GitHub renders a `${{ }}` in a `run` text before the shell sees it; bash would stop on the raw
+# text with "bad substitution". The executed-step tests render each expression the two `check`
+# jobs' `run` texts hold to the fixed value GitHub gives it on that job's runner (render_run);
+# an expression not listed here raises instead of running unrendered or unchecked.
+RUN_EXPRESSIONS = {
+    "${{ runner.os == 'Linux' && '--with-deps' || '' }}": {"Linux": "--with-deps", "macOS": ""},
+}
+CHECK_RUNNER_OS = {"check": "Linux", "check-macos-shard": "macOS"}
+
+
+def render_run(step, runner_os):
+    """`step` with every `${{ }}` in its `run` replaced by RUN_EXPRESSIONS' value for `runner_os`."""
+    run = step["run"]
+    for expr in re.findall(r"\$\{\{.*?\}\}", run):
+        if expr not in RUN_EXPRESSIONS:
+            raise ValueError(f"no rendering for {expr!r} in {step.get('name')!r}")
+        run = run.replace(expr, RUN_EXPRESSIONS[expr][runner_os])
+    if "${{" in run:
+        raise ValueError(f"unrendered expression left in {step.get('name')!r}")
+    return step | {"run": run}
+
+
+# Round 3 (verifier round 2 B1b): every key and every `run` text of the jobs behind
+# `check (ubuntu-latest)` and `check (macos-latest)`, verbatim. A pipe, `|| true`, `; true`,
+# `set +e`, a trap, a step `if`, a step timeout or anything else that could turn a failing
+# command green fails test_required_check_steps_are_pinned_verbatim; changing a step means
+# changing it here too, in review. test_a_failing_command_fails_its_step executes them.
+CHECK_JOB_KEYS = {
+    "needs": "plan",
+    "if": "${{ !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.mode != 'affected') }}",
+    "strategy": {"fail-fast": False, "matrix": {"os": ["ubuntu-latest"]}},
+    "runs-on": "${{ matrix.os }}",
+    "timeout-minutes": 15,
+    # #715: the one job-level env, exactly; no other variable can join it unseen.
+    "env": {"PLAYWRIGHT_BROWSERS_PATH": BROWSERS_PATH},
+}
+CHECK_PLAN_RUN = """\
+# Fail safe: only a successful plan naming a known narrow mode narrows anything.
+# `case` matches the whole value; `grep -x` would accept any one line of it.
+# `affected` is not known here: this job runs it only by mistake, so in full.
+mode="$PLAN_MODE"
+case "$mode" in full | targeted | docs) known=yes ;; *) known=no ;; esac
+if [ "$PLAN_RESULT" != "success" ] || [ "$known" != yes ]; then
+  echo "plan job '$PLAN_RESULT' (mode '$mode'): running the full suite (fail safe)"
+  mode=full
+fi
+# A narrow mode must run the directory-scanning guards; with none listed, it cannot.
+if [ "$mode" != full ] && [ -z "$PLAN_SCANNERS" ]; then
+  echo "plan mode '$mode' lists no directory-scanning tests: running the full suite (fail safe)"
+  mode=full
+fi
+# ...and the safety set (gate integrity, R5, fault injection, security; #678).
+if [ "$mode" != full ] && [ -z "$PLAN_SAFETY" ]; then
+  echo "plan mode '$mode' lists no safety tests: running the full suite (fail safe)"
+  mode=full
+fi
+launcher=true
+if [ "$PLAN_LAUNCHER" = "false" ]; then launcher=false; fi
+echo "MODE=$mode" >> "$GITHUB_ENV"
+echo "LAUNCHER=$launcher" >> "$GITHUB_ENV"
+echo "mode: $mode, launcher: $launcher"
+"""
+CHECK_STEPS = [
+    {
+        "name": "CI plan",
+        "env": {
+            "PLAN_RESULT": "${{ needs.plan.result }}",
+            "PLAN_MODE": "${{ needs.plan.outputs.mode }}",
+            "PLAN_LAUNCHER": "${{ needs.plan.outputs.launcher }}",
+            "PLAN_SCANNERS": "${{ needs.plan.outputs.scanners }}",
+            "PLAN_SAFETY": "${{ needs.plan.outputs.safety }}",
+        },
+        "run": CHECK_PLAN_RUN,
+    },
+    {
+        "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+        "with": {"fetch-depth": "${{ env.MODE == 'targeted' && '0' || '1' }}", "persist-credentials": False},
+    },
+    {"uses": "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "with": {"node-version": 24}},
+    {"name": "Install pnpm", "run": "npm install -g pnpm@10"},
+    {"name": "Install dependencies", "run": "pnpm install --frozen-lockfile"},
+    # #715 (RS-04): Chromium for test/watch/scrubber-e2e.test.ts, on `check` and both shards.
+    {
+        "name": CACHE_BROWSERS_STEP,
+        "uses": "actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
+        "with": {
+            "path": ".playwright-browsers",
+            "key": "playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}",
+        },
+    },
+    {"name": INSTALL_CHROMIUM_STEP, "run": INSTALL_CHROMIUM_RUN},
+    {
+        "name": "Allow user namespaces (plugin sandbox network layer)",
+        "run": "if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then\n"
+        "  sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\n"
+        "fi\n",
+    },
+    {"name": "Typecheck", "if": "env.MODE != 'docs'", "run": "pnpm typecheck"},
+    {"name": "Lint", "if": "env.MODE != 'docs'", "run": "pnpm lint"},
+    {"name": "Test", "if": "env.MODE == 'full'", "run": "pnpm test"},
+    {
+        "name": "Test (targeted, files related to the change)",
+        "if": "env.MODE == 'targeted'",
+        "env": {"BASE_SHA": "${{ github.event.pull_request.base.sha }}"},
+        "run": 'pnpm exec vitest run --changed "$BASE_SHA" --passWithNoTests --exclude '
+        "test/discovery/s0-live-launcher.test.ts",
+    },
+    {
+        "name": LAUNCHER_STEP,
+        "if": "env.MODE != 'full' && env.LAUNCHER == 'true'",
+        "run": "pnpm exec vitest run --pool=forks --no-file-parallelism test/discovery/s0-live-launcher.test.ts",
+    },
+    {
+        "name": SMOKE_STEP,
+        "if": "env.MODE != 'full'",
+        "env": {
+            "SMOKE": "${{ needs.plan.outputs.smoke }}",
+            "SAFETY": "${{ needs.plan.outputs.safety }}",
+            "SCANNERS": "${{ needs.plan.outputs.scanners }}",
+            "DOC_TESTS": "${{ needs.plan.outputs.doc_tests }}",
+        },
+        "run": "# shellcheck disable=SC2086 # space-separated file lists, written by scripts/ci-plan.py\n"
+        "pnpm exec vitest run $SMOKE $SAFETY $SCANNERS $DOC_TESTS\n",
+    },
+    {"name": "Schema validate", "if": "env.MODE == 'targeted'", "run": "pnpm schema-validate"},
+    {"name": "Build", "if": "env.MODE != 'docs'", "run": "pnpm build"},
+]
+SHARD_TEST_STEP = {
+    "name": "Test",
+    "if": "env.MODE == 'full'",
+    "run": 'pnpm exec vitest run --exclude test/discovery/s0-live-launcher.test.ts --shard "$SHARD/$SHARDS"\n'
+    'if [ "$SHARD" = 1 ]; then\n'
+    "  pnpm exec vitest run --pool=forks --no-file-parallelism test/discovery/s0-live-launcher.test.ts\n"
+    "  pnpm schema-validate\n"
+    "fi\n",
+}
+REPORT_STEP = {
+    "name": "Every macOS shard passed",
+    "env": {"SHARDS_RESULT": "${{ needs.check-macos-shard.result }}"},
+    "run": "echo \"check shard 1/2 and 2/2 (macos-latest): '$SHARDS_RESULT'\"\n"
+    'if [ "$SHARDS_RESULT" != "success" ]; then\n'
+    "  echo \"::error::a macOS shard did not succeed ('$SHARDS_RESULT'): failed, cancelled, timed out or skipped\"\n"
+    "  exit 1\n"
+    "fi\n",
+}
+# The external commands the steps above call. Stubbed by test_a_failing_command_fails_its_step.
+STUBBED_COMMANDS = ("pnpm", "npm", "sudo")
 
 
 class Workflow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with open(CI, encoding="utf-8") as fh:
-            cls.doc = yaml.safe_load(fh)
+        cls.doc = load_workflow(CI)
         cls.jobs = cls.doc["jobs"]
         cls.names = check_names(cls.jobs)
 
     def required_jobs(self):
         return {self.names[n] for n in REQUIRED}
+
+    def run_job_step(self, key, step, env, cwd=None):
+        """run_step under the shell GitHub would use for this step of job `key` (D1)."""
+        return run_step(step, env, cwd, shell=declared_shell(self.doc, self.jobs[key], step))
+
+    def required_closure(self):
+        """The required jobs and every job they need, transitively (their results feed them)."""
+        seen, todo = set(), list(self.required_jobs())
+        while todo:
+            key = todo.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            needs = self.jobs[key].get("needs", [])
+            todo += [needs] if isinstance(needs, str) else needs
+        return seen
+
+    def test_no_required_job_can_go_green_on_a_failure(self):
+        # Verifier round 2 D1 (mutants V1, V2, V3, V5, V11): `continue-on-error` turns a
+        # failed step or job into success, and a `shell` override can drop `-e`, so a
+        # failing command mid-script no longer fails the step. Neither key may appear on a
+        # required job, on any job it needs, on any of their steps, or as a job or workflow
+        # default, whatever its value (an expression could be true). The same holds for the
+        # `attribution guard` workflow, the sixth required check.
+        guard = load_workflow(os.path.join(REPO_ROOT, ".github", "workflows", "attribution-guard.yml"))
+        scopes = [(CI, self.doc, sorted(self.required_closure())), ("attribution-guard.yml", guard, sorted(guard["jobs"]))]
+        self.assertIn("check-macos-shard", scopes[0][2])
+        self.assertIn("plan", scopes[0][2])
+        bad = []
+        for where, doc, keys in scopes:
+            if "shell" in ((doc.get("defaults") or {}).get("run") or {}):
+                bad.append((where, "defaults.run.shell"))
+            for key in keys:
+                job = doc["jobs"][key]
+                if "continue-on-error" in job:
+                    bad.append((where, key, "continue-on-error"))
+                if "shell" in ((job.get("defaults") or {}).get("run") or {}):
+                    bad.append((where, key, "defaults.run.shell"))
+                for step in job.get("steps", []):
+                    for k in ("continue-on-error", "shell"):
+                        if k in step:
+                            bad.append((where, key, step.get("name", step.get("uses")), k))
+        self.assertEqual(bad, [])
+
+    def test_steps_run_under_their_declared_shell(self):
+        # The executed-step tests here run each step the way GitHub would (D1, mutant V3):
+        # under `bash -e {0}` when no shell is declared, under the declared one otherwise.
+        failing_then_ok = {"run": "false\ntrue\n"}
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_step(failing_then_ok, {})
+        run_step(failing_then_ok | {"shell": "bash {0}"}, {})  # no -e: GitHub would go green
+        # Round 2 B1: GitHub's default has no pipefail, so a pipe hides a failure, exactly as
+        # it does on the runner. Only an explicit `shell: bash` adds pipefail.
+        run_step({"run": "false | true\n"}, {})
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_step({"run": "false | true\n", "shell": "bash"}, {})
+        self.assertEqual(shell_argv(GH_DEFAULT_SHELL, "s.sh"), ["bash", "-e", "s.sh"])
+        with self.assertRaises(ValueError):
+            run_step({"run": "true", "shell": "pwsh"}, {})
+
+    def test_the_workflow_loader_refuses_a_repeated_key(self):
+        # Round 2, mutant C5: PyYAML keeps the last of two equal keys, which would hide the
+        # other from every pin. The loader used for ci.yml refuses the file instead.
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "wf.yml")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("jobs:\n  a:\n    if: x\n    steps: []\n    if: y\n")
+            with self.assertRaises(yaml.constructor.ConstructorError):
+                load_workflow(p)
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("jobs:\n  a:\n    if: x\n    steps: [{name: s, run: t}, {name: s, run: t}]\n")
+            self.assertEqual(load_workflow(p)["jobs"]["a"]["if"], "x")
+        job = {"defaults": {"run": {"shell": "bash {0}"}}}
+        self.assertEqual(declared_shell({}, job, {}), "bash {0}")
+        self.assertEqual(declared_shell({"defaults": {"run": {"shell": "sh"}}}, {}, {}), "sh")
+        self.assertEqual(declared_shell({}, job, {"shell": "bash"}), "bash")
+        self.assertEqual(declared_shell({}, {}, {}), GH_DEFAULT_SHELL)
 
     def test_required_check_names_are_unchanged(self):
         missing = REQUIRED - set(self.names)
@@ -1041,25 +1330,34 @@ class Workflow(unittest.TestCase):
         self.assertEqual(cfg["workflow"], ".github/workflows/ci.yml")
 
     def test_required_jobs_never_skip_at_job_level(self):
-        # Every required job but `check` is unconditional. `check` may skip only on a
-        # successful plan whose mode is exactly `affected` (#678): evaluated, not grepped.
-        for key in self.required_jobs() - {"check"}:
+        # Every required job but the two `check` jobs is unconditional. `check` (ubuntu) and
+        # `check-macos` (#757), and the macOS shards they read, may skip only on a successful
+        # plan whose mode is exactly `affected` (#678): evaluated, not grepped.
+        self.assertEqual(self.required_jobs() & CHECK_JOBS, CHECK_JOBS)
+        for key in self.required_jobs() - CHECK_JOBS:
             cond = self.jobs[key].get("if")
             self.assertIn(cond, (None, "${{ !cancelled() }}"), key)
-        cond = self.jobs["check"]["if"]
-        for result in PLAN_RESULTS:
-            for mode in PLAN_MODES + ("affected", "Affected", "affected "):
-                ctx = {"needs.plan.result": result, "needs.plan.outputs.mode": mode}
-                skip = result == "success" and mode.lower() == "affected"  # GitHub compares strings case-insensitively
-                self.assertEqual(gh_eval(cond, ctx), not skip, (result, mode))
-        self.assertFalse(gh_eval(cond, {"cancelled": True}))
+        for key in CHECK_JOBS | {"check-macos-shard"}:
+            cond = self.jobs[key]["if"]
+            for result in PLAN_RESULTS:
+                for mode in PLAN_MODES + ("affected", "Affected", "affected "):
+                    ctx = {"needs.plan.result": result, "needs.plan.outputs.mode": mode}
+                    skip = result == "success" and mode.lower() == "affected"  # GitHub compares strings case-insensitively
+                    self.assertEqual(gh_eval(cond, ctx), not skip, (key, result, mode))
+            self.assertFalse(gh_eval(cond, {"cancelled": True}), key)
 
     def test_an_affected_run_never_reports_a_required_check(self):
-        # The guarantee behind affected mode (#678): in it, `check` is skipped, and a skipped
-        # matrix job reports under its unexpanded name, which is not required; the job that
-        # runs instead has a name outside the required set; it runs only then.
+        # The guarantee behind affected mode (#678): in it, `check` and `check-macos` are
+        # skipped, and a skipped matrix job reports under its unexpanded name, which is not
+        # required; the job that runs instead has a name outside the required set; it runs
+        # only then.
         self.assertNotIn("name", self.jobs["check"])
-        self.assertEqual(self.jobs["check"]["strategy"]["matrix"]["os"], ["macos-latest", "ubuntu-latest"])
+        self.assertEqual(self.jobs["check"]["strategy"]["matrix"]["os"], ["ubuntu-latest"])
+        mac = self.jobs["check-macos"]
+        self.assertEqual(mac["name"], "check (${{ matrix.os }})")
+        self.assertEqual(mac["strategy"]["matrix"]["os"], ["macos-latest"])
+        self.assertEqual(self.names["check (macos-latest)"], "check-macos")
+        self.assertEqual(self.names["check (ubuntu-latest)"], "check")
         aff = self.jobs["check-affected"]
         self.assertEqual(aff["name"], "check affected (ubuntu-latest)")
         self.assertNotIn(aff["name"], REQUIRED)
@@ -1070,8 +1368,10 @@ class Workflow(unittest.TestCase):
                 ctx = {"needs.plan.result": result, "needs.plan.outputs.mode": mode}
                 runs = result == "success" and mode.lower() == "affected"
                 self.assertEqual(gh_eval(aff["if"], ctx), runs, (result, mode))
-                # Exactly one of the two check jobs runs, whatever the plan did.
-                self.assertNotEqual(gh_eval(self.jobs["check"]["if"], ctx), runs, (result, mode))
+                # Exactly one side runs, whatever the plan did: `check-affected`, or `check`,
+                # `check-macos` and its shards.
+                for key in CHECK_JOBS | {"check-macos-shard"}:
+                    self.assertNotEqual(gh_eval(self.jobs[key]["if"], ctx), runs, (key, result, mode))
         # The unexpanded name a skipped `check` reports is not a required name either.
         self.assertNotIn("check (${{ matrix.os }})", REQUIRED)
 
@@ -1080,10 +1380,10 @@ class Workflow(unittest.TestCase):
         guard = steps["Plan lists the guards"]
         for scanners, safety, ok in (("a", "b", True), ("", "b", False), ("a", "", False), ("", "", False)):
             if ok:
-                run_step(guard, {"SCANNERS": scanners, "SAFETY": safety})
+                self.run_job_step("check-affected", guard, {"SCANNERS": scanners, "SAFETY": safety})
             else:
                 with self.assertRaises(subprocess.CalledProcessError, msg=(scanners, safety)):
-                    run_step(guard, {"SCANNERS": scanners, "SAFETY": safety})
+                    self.run_job_step("check-affected", guard, {"SCANNERS": scanners, "SAFETY": safety})
         self.assertEqual(self.jobs["check-affected"]["steps"][0], guard, "the guard check runs first")
         t = steps["Test (affected, files related to the change by vitest's import graph)"]
         self.assertIn('--changed "$BASE_SHA"', t["run"])
@@ -1130,9 +1430,9 @@ class Workflow(unittest.TestCase):
             self.assertEqual(ran, want, (all_, launcher_out))
         self.assertEqual(steps["Test (whole suite, ubuntu only)"]["run"], "pnpm test")
         # The whole-suite flavour needs no lists; the narrowed one does.
-        run_step(guard, {"SCANNERS": "", "SAFETY": "", "ALL": "true"})
+        self.run_job_step("check-affected", guard, {"SCANNERS": "", "SAFETY": "", "ALL": "true"})
         with self.assertRaises(subprocess.CalledProcessError):
-            run_step(guard, {"SCANNERS": "", "SAFETY": "", "ALL": "false"})
+            self.run_job_step("check-affected", guard, {"SCANNERS": "", "SAFETY": "", "ALL": "false"})
         launcher = steps["Test (s0 launcher, forked)"]
         check_launcher = next(s for s in self.jobs["check"]["steps"] if s.get("name") == LAUNCHER_STEP)
         self.assertEqual(launcher["run"], check_launcher["run"])
@@ -1163,7 +1463,9 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("if", job)
 
     def test_required_plan_consumers_fall_back_to_full(self):
-        for key in self.required_jobs():
+        # `check-macos` reads no plan output in a step: it reports the shards' result, and
+        # the shards' plan step is `check`'s, compared in test_macos_shards_run_the_check_steps.
+        for key in self.required_jobs() - {"check-macos"}:
             job = self.jobs[key]
             if "needs" not in job:
                 continue
@@ -1186,7 +1488,7 @@ class Workflow(unittest.TestCase):
             "PLAN_SCANNERS": scanners,
             "PLAN_SAFETY": safety,
         }
-        return run_step(step, env)
+        return self.run_job_step("check", step, env)
 
     def steps_that_run(self, key, env):
         ran = []
@@ -1234,7 +1536,7 @@ class Workflow(unittest.TestCase):
             step = self.plan_step(key)
             for result in PLAN_RESULTS:
                 for mode in PLAN_MODES + ("affected",):
-                    env = run_step(step, {"PLAN_RESULT": result, "PLAN_MODE": mode})
+                    env = self.run_job_step(key, step, {"PLAN_RESULT": result, "PLAN_MODE": mode})
                     skip = result == "success" and mode in ("targeted", "docs")
                     self.assertEqual(env["RUN"], "false" if skip else "true", (key, result, mode))
             # Every later step is gated on RUN, so RUN=true runs them all.
@@ -1270,18 +1572,284 @@ class Workflow(unittest.TestCase):
             },
             "docs": common | {LAUNCHER_STEP, SMOKE_STEP},
         }
-        for mode, names in want.items():
-            env = self.check_env("success", mode)
-            self.assertEqual(set(self.steps_that_run("check", env)), names, mode)
-        for mode in ("targeted", "docs"):
-            env = self.check_env("success", mode, "false")
-            self.assertNotIn(LAUNCHER_STEP, self.steps_that_run("check", env), mode)
-            self.assertIn(SMOKE_STEP, self.steps_that_run("check", env), mode)
-        # A failed plan runs exactly what full mode runs.
+        # The macOS shards (#757) run the same steps in every mode as `check`.
+        for key in ("check", "check-macos-shard"):
+            for mode, names in want.items():
+                env = self.check_env("success", mode)
+                self.assertEqual(set(self.steps_that_run(key, env)), names, (key, mode))
+            for mode in ("targeted", "docs"):
+                env = self.check_env("success", mode, "false")
+                self.assertNotIn(LAUNCHER_STEP, self.steps_that_run(key, env), (key, mode))
+                self.assertIn(SMOKE_STEP, self.steps_that_run(key, env), (key, mode))
+            # A failed plan runs exactly what full mode runs.
+            self.assertEqual(
+                self.steps_that_run(key, self.check_env("failure", "docs")),
+                self.steps_that_run(key, self.check_env("success", "full")),
+                key,
+            )
+
+    # --- #757: macOS `check` split over two shards, reported as `check (macos-latest)` ---
+
+    def test_macos_shards_run_the_check_steps(self):
+        # Every step of the ubuntu `check`, in order and verbatim (plan fallback, typecheck,
+        # lint, the narrow-mode steps, build), except the full-suite `Test`, whose split is
+        # pinned by test_macos_shard_test_step_is_pnpm_test_split.
+        mine, theirs = self.jobs["check-macos-shard"]["steps"], self.jobs["check"]["steps"]
+        self.assertEqual([s.get("name", s.get("uses")) for s in mine], [s.get("name", s.get("uses")) for s in theirs])
+        for a, b in zip(mine, theirs):
+            if b.get("name") == "Test":
+                # Exactly these keys (D1, mutants V2, V3): nothing else can change how the
+                # step's failure reaches the job.
+                self.assertEqual(set(a), {"name", "if", "run"})
+                self.assertEqual(a["if"], b["if"])
+                continue
+            self.assertEqual(a, b, b.get("name", b.get("uses")))
+
+    def test_macos_jobs_have_exactly_the_pinned_keys(self):
+        # Verifier round 2 D1 (mutants V1, V5, V10, V11): every key of the two jobs and of
+        # the report step is named here, so a key that could turn a failure green (or skip
+        # the step that reads the result) cannot be added unseen.
+        shard, mac = self.jobs["check-macos-shard"], self.jobs["check-macos"]
+        self.assertEqual(set(shard), {"name", "needs", "if", "strategy", "runs-on", "timeout-minutes", "env", "steps"})
+        self.assertEqual(shard["strategy"], {"fail-fast": False, "matrix": {"shard": list(range(1, MACOS_SHARDS + 1))}})
         self.assertEqual(
-            self.steps_that_run("check", self.check_env("failure", "docs")),
-            self.steps_that_run("check", self.check_env("success", "full")),
+            shard["env"],
+            {"SHARD": "${{ matrix.shard }}", "SHARDS": MACOS_SHARDS, "PLAYWRIGHT_BROWSERS_PATH": BROWSERS_PATH},
         )
+        self.assertEqual(set(mac), {"name", "needs", "if", "strategy", "runs-on", "timeout-minutes", "steps"})
+        self.assertEqual(mac["strategy"], {"matrix": {"os": ["macos-latest"]}})
+        self.assertEqual(len(mac["steps"]), 1)
+        self.assertEqual(set(mac["steps"][0]), {"name", "env", "run"})
+
+    def test_macos_shard_matrix_is_a_partition(self):
+        # The matrix must list every shard 1..N exactly once for the N the step passes to
+        # `--shard`: a missing shard index would drop its files from macOS without a failure.
+        job = self.jobs["check-macos-shard"]
+        n = job["env"]["SHARDS"]
+        self.assertEqual(n, MACOS_SHARDS)
+        self.assertEqual(job["strategy"]["matrix"], {"shard": list(range(1, n + 1))})
+        self.assertIs(job["strategy"]["fail-fast"], False)
+        self.assertEqual(job["env"]["SHARD"], "${{ matrix.shard }}")
+        self.assertEqual(job["name"], f"check shard ${{{{ matrix.shard }}}}/{n} (macos-latest)")
+        self.assertEqual(job["runs-on"], "macos-latest")
+        self.assertEqual(job["needs"], "plan")
+        self.assertEqual(job["if"], self.jobs["check"]["if"])
+        for k in range(1, n + 1):
+            self.assertNotIn(f"check shard {k}/{n} (macos-latest)", REQUIRED)
+
+    def shard_commands(self, shard, shards=MACOS_SHARDS, fail_on=None):
+        """Run the shards' `Test` step with a stub pnpm on PATH; return the commands it ran."""
+        step = next(s for s in self.jobs["check-macos-shard"]["steps"] if s.get("name") == "Test")
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "log")
+            stub = os.path.join(d, "pnpm")
+            with open(stub, "w", encoding="utf-8") as fh:
+                fh.write('#!/bin/sh\necho "$*" >> "$STUB_LOG"\n')
+                if fail_on:
+                    fh.write(f'case "$*" in *"{fail_on}"*) exit 1 ;; esac\n')
+            os.chmod(stub, 0o755)
+            env = {"PATH": f"{d}:{os.environ.get('PATH', '/usr/bin:/bin')}", "STUB_LOG": log}
+            env |= {"SHARD": str(shard), "SHARDS": str(shards)}
+            try:
+                # Under the step's declared shell, as GitHub runs it (D1, mutant V3).
+                self.run_job_step("check-macos-shard", step, env)
+            finally:
+                ran = []
+                if os.path.exists(log):
+                    with open(log, encoding="utf-8") as fh:
+                        ran = fh.read().splitlines()
+        return ran
+
+    def test_macos_shard_test_step_is_pnpm_test_split(self):
+        # Executed, not grepped: over all shards the step runs exactly `pnpm test`, with its
+        # first command's files split by `--shard k/N`, one k per shard, and the other two
+        # commands once, on shard 1 (vitest's split gives shard 2 the heavier files).
+        import json
+
+        with open(os.path.join(REPO_ROOT, "package.json"), encoding="utf-8") as fh:
+            parts = [p.strip() for p in json.load(fh)["scripts"]["test"].split("&&")]
+        self.assertEqual(len(parts), 3)
+        first, rest = parts[0], [p.removeprefix("pnpm ") for p in parts[1:]]
+        self.assertTrue(first.startswith("vitest run "), first)
+        seen = []
+        for k in range(1, MACOS_SHARDS + 1):
+            ran = self.shard_commands(k)
+            self.assertEqual(ran[0], f"exec {first} --shard {k}/{MACOS_SHARDS}", k)
+            seen += ran[1:]
+            if k != 1:
+                self.assertEqual(ran[1:], [], k)
+        self.assertEqual(seen, [r if r.startswith("schema-validate") else f"exec {r}" for r in rest])
+        # A failing command fails the step (bash -e): a red shard is never reported green.
+        for needle in ("--shard", "--pool=forks", "schema-validate"):
+            with self.assertRaises(subprocess.CalledProcessError, msg=needle):
+                self.shard_commands(1, fail_on=needle)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shard_commands(MACOS_SHARDS, fail_on="--shard")
+
+    def test_check_macos_reports_only_when_every_shard_succeeded(self):
+        job = self.jobs["check-macos"]
+        self.assertEqual(job["needs"], ["plan", "check-macos-shard"])
+        self.assertEqual(job["if"], self.jobs["check"]["if"])
+        # It only reads a result: no checkout, no code, an ubuntu runner.
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertEqual(len(job["steps"]), 1)
+        step = job["steps"][0]
+        self.assertEqual(step["env"], {"SHARDS_RESULT": "${{ needs.check-macos-shard.result }}"})
+        self.run_job_step("check-macos", step, {"SHARDS_RESULT": "success"})
+        for bad in ("failure", "cancelled", "skipped", "", "success ", "Success", "neutral"):
+            with self.assertRaises(subprocess.CalledProcessError, msg=bad):
+                self.run_job_step("check-macos", step, {"SHARDS_RESULT": bad})
+
+    def test_required_check_steps_are_pinned_verbatim(self):
+        # Round 3 (verifier round 2 B1b, Y18; the green-on-failure class): `check`, the
+        # shards and the report, key for key and character for character.
+        check = self.jobs["check"]
+        self.assertEqual({k: v for k, v in check.items() if k != "steps"}, CHECK_JOB_KEYS)
+        self.assertEqual(check["steps"], CHECK_STEPS)
+        shard_steps = [SHARD_TEST_STEP if s.get("name") == "Test" else s for s in CHECK_STEPS]
+        self.assertEqual(self.jobs["check-macos-shard"]["steps"], shard_steps)
+        self.assertEqual(self.jobs["check-macos"]["steps"], [REPORT_STEP])
+
+    def stubbed_step(self, key, step, env, fail_at):
+        """Run a step of job `key` under its real shell with stub pnpm, npm and sudo on PATH
+        that succeed, except the `fail_at`-th call of any of them (0: none fails). Return the
+        number of calls; raise CalledProcessError when the step fails."""
+        with tempfile.TemporaryDirectory() as d:
+            count = os.path.join(d, "count")
+            with open(count, "w", encoding="utf-8") as fh:
+                fh.write("0\n")
+            for cmd in STUBBED_COMMANDS:
+                stub = os.path.join(d, cmd)
+                with open(stub, "w", encoding="utf-8") as fh:
+                    fh.write('#!/bin/sh\nn=$(($(cat "$STUB_COUNT") + 1))\necho "$n" > "$STUB_COUNT"\n')
+                    fh.write('[ "$n" != "$STUB_FAIL_AT" ]\n')
+                os.chmod(stub, 0o755)
+            env = env | {
+                "PATH": f"{d}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "STUB_COUNT": count,
+                "STUB_FAIL_AT": str(fail_at),
+            }
+            try:
+                self.run_job_step(key, step, env)
+            finally:
+                with open(count, encoding="utf-8") as fh:
+                    calls = int(fh.read())
+        return calls
+
+    def test_a_failing_command_fails_its_step(self):
+        # Round 3 (verifier round 2 B1, B1b: mutants Y1, Y1b, Y18, Y19). Executed under the
+        # shell the runner uses (`bash -e {0}`, no pipefail): every step of `check` and of
+        # each macOS shard is run once with every command succeeding, then once per command
+        # with only that command failing, and must fail each time. `cmd | tee log`,
+        # `cmd || true`, `cmd; true`, `set +e`, `trap 'exit 0' EXIT` and a backgrounded `cmd &`
+        # all leave the step green and fail here. A `${{ }}` in a `run` (#715's Chromium
+        # install) is first rendered to the fixed value GitHub gives it on that job's runner
+        # (render_run, RUN_EXPRESSIONS); the rendering is asserted below, and the rendered
+        # text runs under `bash -e` like every other step.
+        self.assertEqual(self.jobs["check"]["strategy"]["matrix"]["os"], ["ubuntu-latest"])
+        self.assertEqual(self.jobs["check-macos-shard"]["runs-on"], "macos-latest")
+        install = {
+            key: next(s for s in self.jobs[key]["steps"] if s.get("name") == INSTALL_CHROMIUM_STEP)
+            for key in CHECK_RUNNER_OS
+        }
+        self.assertEqual(
+            render_run(install["check"], CHECK_RUNNER_OS["check"])["run"],
+            "pnpm exec playwright install --only-shell --with-deps chromium",
+        )
+        self.assertEqual(
+            render_run(install["check-macos-shard"], CHECK_RUNNER_OS["check-macos-shard"])["run"],
+            "pnpm exec playwright install --only-shell  chromium",
+        )
+        with self.assertRaises(ValueError):
+            render_run({"name": "x", "run": "echo ${{ github.sha }}"}, "Linux")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.stubbed_step("check", install["check"], {}, 0)  # unrendered: bash refuses it
+        want = {
+            "Install pnpm": 1,
+            "Install dependencies": 1,
+            INSTALL_CHROMIUM_STEP: 1,
+            "Typecheck": 1,
+            "Lint": 1,
+            "Test": 1,
+            "Test (targeted, files related to the change)": 1,
+            LAUNCHER_STEP: 1,
+            SMOKE_STEP: 1,
+            "Schema validate": 1,
+            "Build": 1,
+        }
+        shard_test = {1: 3, 2: 1}  # vitest --shard, then the launcher and schema-validate on 1
+        self.assertEqual(set(shard_test), set(range(1, MACOS_SHARDS + 1)))
+        for key, shards in (("check", [None]), ("check-macos-shard", range(1, MACOS_SHARDS + 1))):
+            for shard in shards:
+                for step in self.jobs[key]["steps"]:
+                    if "run" not in step:
+                        continue
+                    name = step["name"]
+                    step = render_run(step, CHECK_RUNNER_OS[key])
+                    env = {k: "x.test.ts" for k in step.get("env", {})}
+                    if shard is not None:
+                        env |= {"SHARD": str(shard), "SHARDS": str(MACOS_SHARDS)}
+                    calls = self.stubbed_step(key, step, env, 0)
+                    if name == "Test" and shard is not None:
+                        self.assertEqual(calls, shard_test[shard], (key, shard, name))
+                    elif name in want:
+                        self.assertEqual(calls, want[name], (key, shard, name))
+                    else:
+                        # The plan step calls nothing; the sysctl step calls sudo only where
+                        # the AppArmor knob exists.
+                        self.assertIn(name, ("CI plan", "Allow user namespaces (plugin sandbox network layer)"))
+                    for k in range(1, calls + 1):
+                        with self.assertRaises(subprocess.CalledProcessError, msg=(key, shard, name, k)):
+                            self.stubbed_step(key, step, env, k)
+
+    def test_nothing_around_the_pinned_steps_can_mask_a_failure(self):
+        # Round 3 class hunt. The steps are pinned above; these are what else reaches them.
+        # 1. A workflow-level `env` (or `defaults`) is inherited by every job. With
+        #    `BASH_ENV: x.sh` and `trap 'exit 0' EXIT` in x.sh, bash -e exits 0 on a failing
+        #    command: every step of both required checks would go green.
+        # PyYAML reads the bare key `on` as True.
+        self.assertEqual(set(self.doc), {"name", True, "permissions", "concurrency", "jobs"})
+        startup = re.compile(r"\b(BASH_ENV|ENV|SHELLOPTS|BASHOPTS)\b")
+        for wf in ("ci.yml", "attribution-guard.yml"):
+            with open(os.path.join(REPO_ROOT, ".github", "workflows", wf), encoding="utf-8") as fh:
+                self.assertIsNone(startup.search(fh.read()), wf)
+        # 2. `pnpm typecheck|lint|test|build|schema-validate` run package.json scripts: a
+        #    `|| true` there, a pre/post hook, or a pnpm `script-shell` setting would do the
+        #    same. Their commands (tsc, biome, vitest, tsx, node) exit non-zero on failure.
+        #    NOT covered here (round-3 verifier D1, open as #835; main has the same gap): code
+        #    that runs inside the pinned `pnpm install` step can write an `.npmrc` with
+        #    `script-shell` at install time, after this check looked. The hook pattern below
+        #    matches `preinstall` and `postinstall` only, not a bare `install`, `prepare`,
+        #    `preprepare` or `postprepare` script in either package.json, and nothing here
+        #    looks for a root `.pnpmfile.cjs`. The `.npmrc` check sees a committed file only.
+        import json
+
+        def scripts(path):
+            with open(os.path.join(REPO_ROOT, path), encoding="utf-8") as fh:
+                return json.load(fh)["scripts"]
+
+        root, viewer = scripts("package.json"), scripts("viewer/package.json")
+        self.assertEqual(
+            {k: root[k] for k in ("typecheck", "lint", "test", "build", "schema-validate")},
+            {
+                "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.scripts.json && pnpm --filter viewer typecheck",
+                "lint": "biome check . && pnpm --filter viewer lint",
+                "test": "vitest run --exclude test/discovery/s0-live-launcher.test.ts && vitest run --pool=forks "
+                "--no-file-parallelism test/discovery/s0-live-launcher.test.ts && pnpm schema-validate",
+                "build": "tsc -p tsconfig.build.json",
+                "schema-validate": "tsx schemas/validate-artifacts.ts",
+            },
+        )
+        self.assertEqual(
+            {k: viewer[k] for k in ("typecheck", "lint")},
+            {"typecheck": "tsc -p tsconfig.json", "lint": "node scripts/generate-theme.mjs --check"},
+        )
+        for name, s in (("package.json", root), ("viewer/package.json", viewer)):
+            hooks = [k for k in s if re.fullmatch(r"(pre|post)(typecheck|lint|test|build|schema-validate|install)", k)]
+            self.assertEqual(hooks, [], name)
+        for d in ("", "viewer"):
+            self.assertFalse(os.path.exists(os.path.join(REPO_ROOT, d, ".npmrc")), d or "root")
+        self.assertEqual(load_workflow(os.path.join(REPO_ROOT, "pnpm-workspace.yaml")), {"packages": ["viewer"]})
 
     def test_targeted_steps_run_the_planned_commands(self):
         steps = {s.get("name"): s for s in self.jobs["check"]["steps"]}
@@ -1343,19 +1911,23 @@ class Workflow(unittest.TestCase):
         steps = {s.get("name"): s for s in self.jobs["check"]["steps"]}
         self.assertEqual(steps["Test"]["run"], "pnpm test")
         self.assertEqual(steps["Test"]["if"], "env.MODE == 'full'")
-        for name in ("Typecheck", "Lint", "Build"):
+        # Round 2 B1b (mutant Y18): the shared steps' commands, exactly, as `Test`'s. The
+        # shards' copies equal these (test_macos_shards_run_the_check_steps).
+        for name, run in (("Typecheck", "pnpm typecheck"), ("Lint", "pnpm lint"), ("Build", "pnpm build")):
             self.assertEqual(steps[name]["if"], "env.MODE != 'docs'", name)
+            self.assertEqual(steps[name]["run"], run, name)
+            self.assertEqual(set(steps[name]), {"name", "if", "run"}, name)
 
     def test_vitest_jobs_install_chromium_before_any_test_step(self):
         # #715 (RS-04): test/watch/scrubber-e2e.test.ts drives Chromium under vitest and fails,
-        # never skips, without it. Every job that runs vitest suites (the two `check` runners
-        # and `check-affected`) installs it unconditionally, after the dependencies and before
-        # its first test step, into the directory the cache restores and the tests read: the
-        # same cache, path and install as the `viewer verdict budget` job.
+        # never skips, without it. Every job that runs vitest suites (`check`, both macOS shards
+        # of #757 and `check-affected`) installs it unconditionally, after the dependencies and
+        # before its first test step, into the directory the cache restores and the tests read:
+        # the same cache, path and install as the `viewer verdict budget` job.
         viewer = self.jobs["viewer-perf"]
         viewer_steps = {s.get("name"): s for s in viewer["steps"]}
         self.assertEqual(viewer["env"]["PLAYWRIGHT_BROWSERS_PATH"], BROWSERS_PATH)
-        for key in ("check", "check-affected"):
+        for key in ("check", "check-macos-shard", "check-affected"):
             job = self.jobs[key]
             steps = job["steps"]
             names = [s.get("name") for s in steps]
