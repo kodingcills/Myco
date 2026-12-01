@@ -29,8 +29,10 @@ digest (`h-` and 60 hex digits); any other closed field holding one refuses the 
 field is checked at its real place, so a schema key that happens to contain a configured string
 (`task` contains `as`) hides nothing under it. In track U's episodes and records, a key at a path
 the episode's or record's JSON schema names (of any type: string, number, boolean or object) is
-not itself checked, because the exporter writes it on every export; a key at any other path (only
-a hand-edited container has one) is checked like a value. In track U's `manifest.json`, the
+not itself checked, because its name is the format's own vocabulary, taken from the schema and
+never from input; a key at any other path (only a hand-edited container has one) is checked like a
+value. A key is matched as one segment, so a key that itself holds `.` or `[` (`items[31].seq`) is
+never taken for a schema path, in the manifest too. In track U's `manifest.json`, the
 schema's key names and the exporter's own constants (its schema id and version, the episode format, the label
 words) never come from input and are exempt; the exporter checks every other manifest string by
 the same rule as `validateContainer`, so it never writes a manifest its validator refuses. The rule

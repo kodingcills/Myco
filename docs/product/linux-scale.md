@@ -218,7 +218,8 @@ set's declared fixture digest, and U's desktop facts. It writes one directory:
   - a field is looked up by its real path, so a schema key holding a configured string
     (`task` holds `as`, `taskSetVersion` holds `on`) hides nothing under it (#609 round 2);
   - a key at a path the episode's or record's JSON schema names, of any type, is not itself
-    checked; a key at any other path is checked like a value (#609 round 3);
+    checked; a key at any other path is checked like a value (#609 round 3); a key is matched
+    as one segment, so a key that holds `.` or `[` is never taken for a schema path (#927);
   - in the manifest, the schema's key names and the exporter's own constants are exempt, and the
     exporter checks every other manifest string by the same rule before writing.
 - **Key and app names** (F1, lead ruling 2026-11-26 22:18Z) are written verbatim only from a
