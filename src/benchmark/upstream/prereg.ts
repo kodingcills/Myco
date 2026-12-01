@@ -24,6 +24,7 @@
  *  - any arm's LIVE rows do not cover exactly the pre-registered n distinct subset tasks;
  *  - any self-check row's probe did not run in the OS sandbox (#817: `selfCheckProbe` must be
  *    `ok`, or `none` when the episode had no DONE), so an un-isolated self-check never counts.
+ * The record must also name the one ruled model, `R1_MODEL` (#1094), or it has a shape problem.
  * Only then does it apply the primary outcome: 0 false accepts (the gate accepted DONE and
  * the upstream evaluator did not pass; ungradable counts against the bar). Reasons are codes.
  * On every verdict it also emits `perArm` (trials and steps per arm), where arm (c)'s entry
@@ -126,6 +127,18 @@ export const LEAD_RULINGS_954 = {
   ref: "https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346",
 } as const;
 export const R1_BUDGET_CAP = { maxSteps: 50, taskWallClockS: 1800 } as const;
+
+/**
+ * #1094, lead ruling 2026-12-01T21:15Z: every arm runs on the pilot model, `claude-sonnet-5-5`,
+ * passed as --model to the runner and to headless Claude Code through the route file (modelId).
+ * The record's `model` field must name exactly this id, cite the ruling, and no `model` item may
+ * stay in `leadRulingPending`; the plumbing plan refuses any other id (`./plumbing.ts`).
+ */
+export const R1_MODEL = {
+  id: "claude-sonnet-5-5",
+  ruling: "2026-12-01T21:15Z",
+  ref: "https://github.com/kodingcills/Myco/issues/1094",
+} as const;
 
 export const R1_ARMS = ["no-gate", "gate-before-done", "self-check"] as const;
 export type R1Arm = (typeof R1_ARMS)[number];
@@ -270,6 +283,16 @@ export function preregProblems(
     cap.ruling !== LEAD_RULINGS_954.at
   )
     out.push("BUDGET_CAP_NOT_RULED");
+  // #1094: the one model every arm runs on, as ruled, with the ruling cited and no longer pending.
+  if (
+    prereg.model !== R1_MODEL.id ||
+    !(Array.isArray(prereg.rulings) ? prereg.rulings : []).some(
+      (r) => obj(r).at === R1_MODEL.ruling && obj(r).ref === R1_MODEL.ref,
+    )
+  )
+    out.push("MODEL_NOT_RULED");
+  if (prereg.leadRulingPending.some((p) => /^model\s*(:|$)/.test(p)))
+    out.push("STALE_MODEL_PENDING");
 
   const layer = obj(prereg.actionLayer);
   if (layer.identicalAcrossArms !== true || layer.summary !== ACTION_LAYER_SUMMARY)
