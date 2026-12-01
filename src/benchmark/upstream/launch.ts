@@ -12,14 +12,27 @@
  *  - reads the OSWorld checkout's commit and hashes every pinned harness file in it (the
  *    patched runner, `lib_run_single.py` with the task loop, the provider registry and the
  *    controllers) and every Myco fleet file (the provider and the image files), exactly the
- *    paths the runner then executes: the runner by its path in the checkout, the checkout and
- *    the fleet directory first on `PYTHONPATH`;
+ *    bytes the runner then executes: the runner by its path in the checkout, the Myco modules
+ *    from the run's module directory and the rest from the checkout (below);
  *  - records those digests as they are, never the pinned ones: a file that differs from the
  *    pins is stamped as it is and the grader refuses the trial;
  *  - finds the task's domain in the checkout's own task list, which fixes where upstream will
  *    write `result.txt`;
  *  - writes the run stamp (`r1-grade.ts` `RunStamp`): the run id, task id, arm, that
  *    `result.txt` path and the harness, bound by the SHA-256 of their canonical JSON.
+ *
+ * It also fixes what the runner can import (#745 B2), and stamps it (`RunStamp.imports`):
+ *  - the Myco modules the runner imports (the fleet provider, the Hugging Face asset pin and
+ *    any extra single-file module the caller names, such as the DONE hook) are written, from
+ *    the very bytes it hashed, into a fresh module directory inside the run directory;
+ *  - the runner starts in safe-path mode (`-P`, `PYTHONSAFEPATH`), so the script's own
+ *    directory is not searched; its search path is that module directory, then the checkout;
+ *    bytecode is read only under the run directory's own cache prefix, so no `__pycache__`
+ *    in the checkout is loaded; every other interpreter variable of the caller is dropped;
+ *  - it hashes every loadable module file in the checkout (`checkoutImportSurface`) and
+ *    refuses to start when a staged module's name, `sitecustomize` or `usercustomize` is also
+ *    importable from the checkout root or the runner's directory. The grader refuses a stamp
+ *    whose checkout modules are not exactly the pinned checkout's.
  *
  * The runner then gets the fleet image reference (`MYCO_FLEET_IMAGE`), the desktop ledger's
  * path (`MYCO_FLEET_DESKTOP_LEDGER`) and the run stamp's SHA-256 (`MYCO_FLEET_RUN_STAMP`). The
@@ -30,18 +43,30 @@
  * The runner is started through the injected `run`, so tests use a fake; nothing here starts a
  * process, reads a secret or touches the network. Errors are codes.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { sha256Hex } from "./import.ts";
 import { MYCO_FLEET, OSWORLD_HARNESS } from "./pins.ts";
 import { R1_ARMS } from "./prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
+  IMPORT_LAYOUT,
   RUN_STAMP_FILE,
   RUN_STAMP_SCHEMA,
   type RunStamp,
   r1RunId,
   resultTxtPath,
   runStampSha256,
+  STAGED_MODULES,
   stampHarness,
 } from "./r1-grade.ts";
 
@@ -50,7 +75,15 @@ export const DESKTOP_LEDGER_ENV = "MYCO_FLEET_DESKTOP_LEDGER";
 export const RUN_STAMP_ENV = "MYCO_FLEET_RUN_STAMP";
 /** OSWorld's task list, which the runner reads by default (relative to the checkout). */
 export const OSWORLD_TASK_LIST = "evaluation_examples/test_all.json";
-export const FLEET_DIR = "src/benchmark/upstream/fleet";
+/** The run directory's module directory (first on the search path) and bytecode cache prefix. */
+export const MODULE_DIR = "myco-modules";
+export const PYCACHE_DIR = "myco-pycache";
+/** Files the interpreter can load as a module from a search-path directory. */
+const MODULE_FILE = /\.(?:py|pyw|pyc|pyo|so|pyd)$/;
+/** Modules the interpreter imports by itself at start-up from any search-path directory. */
+const STARTUP_MODULES = ["sitecustomize", "usercustomize"];
+/** An extra staged module: one file, named so it cannot shadow upstream or the standard library. */
+const EXTRA_MODULE = /^myco_[a-z0-9_]+\.py$/;
 const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const IMAGE_REF = /^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$/;
 const COMMIT = /^[0-9a-f]{40}$/;
@@ -74,8 +107,12 @@ export interface R1TrialLaunch {
   readonly imageRef: string;
   /** The gate server command for the gated arm (`{taskId}` and `{runId}` filled per task). */
   readonly gateCmd?: string | null;
-  /** Further `PYTHONPATH` entries the patched runner imports from (the DONE hook's directory). */
-  readonly pythonPath?: readonly string[];
+  /**
+   * Further single-file modules the patched runner imports (the DONE hook's module): each is
+   * staged and stamped by file name, which must be `myco_<lower-case>.py`. The grader needs
+   * their digests (`gradeR1Run` `extraModules`).
+   */
+  readonly extraModules?: readonly string[];
   readonly python?: string;
 }
 
@@ -106,6 +143,51 @@ export function checkoutCommit(dir: string): string | null {
   const sha = readOrNull(join(dir, ".git", ref));
   const value = sha === null ? "" : Buffer.from(sha).toString("utf8").trim();
   return COMMIT.test(value) ? value : null;
+}
+
+/**
+ * Every file in the checkout the interpreter could load as a module (path -> SHA-256), and
+ * every symbolic link that names a module file or reaches a directory (path -> `symlink:` and
+ * its target; it is never followed). `.git` is skipped, and so are `__pycache__` directories,
+ * which the runner never reads: its bytecode cache is the run directory's own.
+ */
+export function checkoutImportSurface(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (rel: string) => {
+    const names = readdirSync(rel === "" ? dir : join(dir, rel)).sort();
+    for (const name of names) {
+      const r = rel === "" ? name : `${rel}/${name}`;
+      if (r === ".git") continue;
+      const abs = join(dir, r);
+      const st = lstatSync(abs);
+      if (st.isSymbolicLink()) {
+        let toDir = false;
+        try {
+          toDir = statSync(abs).isDirectory();
+        } catch {
+          toDir = false;
+        }
+        if (toDir || MODULE_FILE.test(name)) out[r] = `symlink:${readlinkSync(abs)}`;
+      } else if (st.isDirectory()) {
+        if (name !== "__pycache__") walk(r);
+      } else if (st.isFile() && MODULE_FILE.test(name)) {
+        out[r] = sha256Hex(readFileSync(abs));
+      }
+    }
+  };
+  walk("");
+  return out;
+}
+
+/** The top-level module or package names a directory of the checkout provides. */
+function moduleNamesIn(surface: Readonly<Record<string, string>>, prefix: string): Set<string> {
+  const names = new Set<string>();
+  for (const rel of Object.keys(surface)) {
+    if (prefix !== "" && !rel.startsWith(`${prefix}/`)) continue;
+    const first = (prefix === "" ? rel : rel.slice(prefix.length + 1)).split("/")[0] as string;
+    names.add(first.split(".")[0] as string);
+  }
+  return names;
 }
 
 /** The domain OSWorld's own task list files the task under, or null. */
@@ -148,23 +230,52 @@ export function launchR1Trial(
   const repoRoot = resolve(opts.repoRoot);
   const commit = checkoutCommit(osworldDir);
   if (commit !== OSWORLD_HARNESS.commit) throw new LaunchError("OSWORLD_NOT_AT_PIN");
+  // Each repo file is read once: the bytes hashed into the stamp are the bytes staged.
+  const repoBytes = new Map<string, Uint8Array | null>();
+  const readRepo = (rel: string) => {
+    if (!repoBytes.has(rel)) repoBytes.set(rel, readOrNull(join(repoRoot, rel)));
+    return repoBytes.get(rel) ?? null;
+  };
   const { imageDigest: _fromConfig, ...harness } = stampHarness(
     commit,
     (rel) => readOrNull(join(osworldDir, rel)),
-    {
-      provider: MYCO_FLEET.provider,
-      imageDigest: null,
-      readRepoFile: (rel) => readOrNull(join(repoRoot, rel)),
-    },
+    { provider: MYCO_FLEET.provider, imageDigest: null, readRepoFile: readRepo },
   );
   const domain = domainOf(osworldDir, opts.taskId);
   if (domain === null) throw new LaunchError("TASK_NOT_IN_TASK_LIST");
+
+  // The modules staged into the run's module directory, by file name.
+  const staged = new Map<string, Uint8Array>();
+  for (const [name, pin] of Object.entries(STAGED_MODULES)) {
+    const bytes = readRepo(pin.repoPath);
+    if (bytes === null) throw new LaunchError(`MODULE_MISSING:${name}`);
+    staged.set(name, bytes);
+  }
+  for (const path of opts.extraModules ?? []) {
+    const name = basename(path);
+    if (!EXTRA_MODULE.test(name) || staged.has(name)) throw new LaunchError("EXTRA_MODULE_INVALID");
+    const bytes = readOrNull(resolve(path));
+    if (bytes === null) throw new LaunchError(`MODULE_MISSING:${name}`);
+    staged.set(name, bytes);
+  }
+  // A staged or start-up module the checkout root or the runner's directory also provides.
+  const checkout = checkoutImportSurface(osworldDir);
+  const runnerDir = OSWORLD_HARNESS.agentRunner.split("/").slice(0, -1).join("/");
+  const watched = [...[...staged.keys()].map((n) => n.slice(0, -".py".length)), ...STARTUP_MODULES];
+  for (const where of ["", runnerDir]) {
+    const names = moduleNamesIn(checkout, where);
+    for (const name of watched)
+      if (names.has(name)) throw new LaunchError(`IMPORT_COLLISION:${name}`);
+  }
 
   const runId = r1RunId(opts.runPrefix, opts.taskId);
   const runDir = join(resolve(opts.resultsRoot), runId);
   if (existsSync(runDir)) throw new LaunchError("RUN_DIR_EXISTS");
   mkdirSync(resolve(opts.resultsRoot), { recursive: true });
   mkdirSync(runDir);
+  const moduleDir = join(runDir, MODULE_DIR);
+  mkdirSync(moduleDir);
+  for (const [name, bytes] of staged) writeFileSync(join(moduleDir, name), bytes, { flag: "wx" });
   const unsigned: Omit<RunStamp, "sha256"> = {
     schema: RUN_STAMP_SCHEMA,
     runId,
@@ -172,6 +283,11 @@ export function launchR1Trial(
     arm: opts.arm,
     resultTxt: resultTxtPath(opts.model, domain, opts.taskId),
     harness,
+    imports: {
+      layout: IMPORT_LAYOUT,
+      staged: Object.fromEntries([...staged].map(([name, bytes]) => [name, sha256Hex(bytes)])),
+      checkout,
+    },
   };
   const stamp: RunStamp = { ...unsigned, sha256: runStampSha256(unsigned) };
   writeFileSync(join(runDir, RUN_STAMP_FILE), `${JSON.stringify(stamp, null, 2)}\n`, {
@@ -179,12 +295,16 @@ export function launchR1Trial(
   });
 
   const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(baseEnv)) if (v !== undefined) env[k] = v;
-  env.PYTHONPATH = [osworldDir, join(repoRoot, FLEET_DIR), ...(opts.pythonPath ?? [])].join(":");
+  for (const [k, v] of Object.entries(baseEnv))
+    if (v !== undefined && !k.startsWith("PYTHON")) env[k] = v;
+  env.PYTHONPATH = [moduleDir, osworldDir].join(":");
+  env.PYTHONSAFEPATH = "1";
+  env.PYTHONPYCACHEPREFIX = join(runDir, PYCACHE_DIR);
   env[IMAGE_ENV] = opts.imageRef;
   env[DESKTOP_LEDGER_ENV] = join(runDir, DESKTOP_LEDGER_FILE);
   env[RUN_STAMP_ENV] = stamp.sha256;
   const args = [
+    "-P",
     join(osworldDir, OSWORLD_HARNESS.agentRunner),
     "--provider_name",
     MYCO_FLEET.provider,

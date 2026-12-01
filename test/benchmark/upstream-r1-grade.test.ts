@@ -10,16 +10,26 @@
  * pinned patched digest. test/benchmark/osworld-gate-hook.test.ts drives the real loop.
  */
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { sha256Hex } from "../../src/benchmark/upstream/import.ts";
+import { checkoutImportSurface } from "../../src/benchmark/upstream/launch.ts";
 import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
 import {
   gradeR1Example,
   type HarnessStamp,
   harnessStampProblems,
+  importSurfaceSha256,
   OSWORLD_EVALUATE_GRADER,
   readExampleFiles,
   stampHarness,
@@ -302,6 +312,21 @@ describe.runIf(Boolean(OSW) || REQUIRED)("against a fresh OSWorld clone at the p
       refused: [],
       unchangedOutsideUrls: true,
     });
+  });
+
+  it("#745 B2: the clone with both documented patches applied has exactly the pinned import surface (every module file the runner can import)", () => {
+    const d = mkdtempSync(join(tmpdir(), "import-surface-"));
+    dirs.push(d);
+    cpSync(root, d, { recursive: true, filter: (src) => !src.startsWith(join(root, ".git")) });
+    for (const patch of [PATCH, PROVIDER_PATCH]) {
+      const applied = spawnSync("git", ["apply", patch], { cwd: d, encoding: "utf8" });
+      expect(applied.status, applied.stderr).toBe(0);
+    }
+    const surface = checkoutImportSurface(d);
+    expect(surface).toEqual(
+      JSON.parse(readFileSync(join(ROOT, OSWORLD_HARNESS.importSurface), "utf8")),
+    );
+    expect(importSurfaceSha256(surface)).toBe(OSWORLD_HARNESS.importSurfaceSha256);
   });
 
   it("the documented runner patch applies to the pinned runner and yields the pinned patched digest", () => {

@@ -553,12 +553,43 @@ run_mutant V15-analysis-arms-digests-differ "$P" '    reasons.push("IMAGE_DIGEST
 run_mutant V16-stamp-written-after-runner-starts "$L" '  writeFileSync(join(runDir, RUN_STAMP_FILE),' '  setImmediate(writeFileSync, join(runDir, RUN_STAMP_FILE),' "$TL"
 run_mutant V17-stamp-not-from-executed-files "$L" '(rel) => readOrNull(join(osworldDir, rel)),' '(rel) => (rel ? null : null),' "$TL"
 run_mutant V18-run-dir-reused "$L" 'if (existsSync(runDir)) throw new LaunchError("RUN_DIR_EXISTS");' '' "$TL"
-run_mutant V19-provider-not-run-from-stamped-dir "$L" 'env.PYTHONPATH = [osworldDir, join(repoRoot, FLEET_DIR), ' 'env.PYTHONPATH = [osworldDir, ' "$TL"
+run_mutant V19-provider-not-run-from-stamped-dir "$L" 'env.PYTHONPATH = [moduleDir, osworldDir].join(":");' 'env.PYTHONPATH = [osworldDir, moduleDir].join(":");' "$TL"
 run_mutant V20-run-id-not-the-patch-run-id "$R" '`${runPrefix}-${taskId}`' '`${runPrefix}_${taskId}`' "$TL"
 run_mutant V21-provider-records-configured-digest "$F" '            self.image_digest = self._runtime_image_digest()' '            self.image_digest = path_to_vm.rpartition("@")[2]' "$TFL" "$LEDGER"
 run_mutant V22-provider-skips-ledger "$F" '            self._record_desktop(self.image_digest)' '            pass' "$TFL" "$LEDGER"
 run_mutant V23-provider-ledger-unbound "$F" '"runStamp": os.environ.get(RUN_STAMP_ENV) or None}' '"runStamp": None}' "$TFL" "$LEDGER"
 run_mutant V24-provider-uses-desktop-without-digest "$F" '            raise FleetError("IMAGE_DIGEST_UNAVAILABLE")' '            pass' "$TFL" "$LEDGER"
+# #1047 round 2, B1: the three refusal guards the round-1 verifier's mutants W2, W8, W9 removed.
+run_mutant W2-ledger-schema-unchecked "$R" 'entry.schema !== DESKTOP_LEDGER_SCHEMA || ' '' "$TL"
+run_mutant W8-task-in-two-domains-accepted "$L" 'hits.length === 1' 'hits.length >= 1' "$TL"
+run_mutant W9-provider-accepts-malformed-runtime-digest "$F" 'if not IMAGE_DIGEST.match(out):' 'if not out:' "$TFL" "$LEDGER"
+# #1047 round 2, B2 (#745 "from the files actually executed"): the stamp is bound to every module
+# the runner can import; the launcher fixes the search path and stages the stamped bytes.
+B2T="#745 B2: the stamp is bound to the modules the runner actually imports"
+run_mutant X1-runner-searches-its-own-directory "$L" '    "-P",
+' '' "$TL"
+run_mutant X2-checkout-modules-not-stamped "$L" '      checkout,
+    },' '      checkout: {},
+    },' "$TL"
+run_mutant X3-import-surface-unchecked "$R" '    out.push("IMPORT_SURFACE_MODIFIED");' '    void 0;' "$TL"
+run_mutant X4-staged-digest-unchecked "$R" 'else if (staged[name] !== want[name]) out.push(' 'else if (false) out.push(' "$TL"
+run_mutant X5-unexpected-staged-module-not-named "$R" 'else if (!Object.hasOwn(want, name)) out.push(' 'else if (false) out.push(' "$TL"
+run_mutant X6-missing-staged-module-accepted "$R" 'if (!Object.hasOwn(staged, name)) out.push(' 'if (false) out.push(' "$TL"
+run_mutant X7-import-layout-unchecked "$R" 'if (imports.layout !== IMPORT_LAYOUT) out.push("IMPORT_LAYOUT_MISMATCH");' '' "$TL"
+run_mutant X8-grader-drops-import-codes "$R" 'const before = [...ledger.codes, ...imports];' 'const before = [...ledger.codes];' "$TL"
+run_mutant X9-collision-not-refused "$L" 'if (names.has(name)) throw new LaunchError(`IMPORT_COLLISION:${name}`);' '' "$TL"
+run_mutant X10-runner-directory-not-checked "$L" 'for (const where of ["", runnerDir])' 'for (const where of [""])' "$TL"
+run_mutant X11-startup-modules-not-watched "$L" ', ...STARTUP_MODULES];' '];' "$TL"
+run_mutant X12-caller-interpreter-vars-passed "$L" 'if (v !== undefined && !k.startsWith("PYTHON")) env[k] = v;' 'if (v !== undefined) env[k] = v;' "$TL"
+run_mutant X13-checkout-bytecode-cache-used "$L" '  env.PYTHONPYCACHEPREFIX = join(runDir, PYCACHE_DIR);' '' "$TL"
+run_mutant X14-staged-bytes-not-the-hashed-ones "$L" 'writeFileSync(join(moduleDir, name), bytes, { flag: "wx" })' 'writeFileSync(join(moduleDir, name), "", { flag: "wx" })' "$TL"
+run_mutant X15-linked-module-ignored "$L" 'if (toDir || MODULE_FILE.test(name)) out[r] =' 'if (false) out[r] =' "$TL" "$B2T"
+run_mutant X16-subdirectories-not-hashed "$L" 'if (name !== "__pycache__") walk(r);' 'if (false) walk(r);' "$TL" "$B2T"
+run_mutant X17-pycache-hashed "$L" 'if (name !== "__pycache__") walk(r);' 'walk(r);' "$TL" "$B2T"
+run_mutant X18-extra-module-name-unchecked "$L" 'if (!EXTRA_MODULE.test(name) || staged.has(name))' 'if (staged.has(name))' "$TL" "$B2T"
+run_mutant X19-extra-module-shadows-a-staged-one "$L" 'if (!EXTRA_MODULE.test(name) || staged.has(name))' 'if (!EXTRA_MODULE.test(name))' "$TL" "$B2T"
+run_mutant X20-caller-overrides-pinned-staged-digest "$R" 'want[name] = pin.sha256;' 'want[name] ??= pin.sha256;' "$TL" "$B2T"
+run_mutant X21-grade-arm-not-the-stamped-one "$R" '    arm: stamp.arm,' '    arm: "no-gate",' "$TL"
 if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark; then
   echo "FILES LEFT MODIFIED"
   survived=1

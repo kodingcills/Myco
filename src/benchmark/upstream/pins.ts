@@ -90,6 +90,15 @@ export const OSWORLD_HARNESS = {
     "desktop_env/providers/__init__.py":
       "39a50578665bb0b798e1f7123be9d5e8b079cc4fc703bbcd8e2aed84ac336c43",
   } as Readonly<Record<string, string>>,
+  /**
+   * Every module file the runner can import from the checkout (#745 B2): the listing of the
+   * pinned checkout with both documented patches applied (path -> SHA-256, as `launch.ts`
+   * `checkoutImportSurface` computes it), and the SHA-256 of its canonical JSON
+   * (`r1-grade.ts` `importSurfaceSha256`). A launched trial whose checkout differs (a module
+   * added, changed, removed or linked) is refused; the upstream CI job recomputes it.
+   */
+  importSurface: "src/benchmark/upstream/osworld-import-surface.json",
+  importSurfaceSha256: "bb221bf55f0d4c17f09bbed096e80b6ce093d7690805d03e79059b395d55d840",
   /** Providers the patched runner's --provider_name accepts (upstream's six plus the fleet). */
   providers: ["aws", "virtualbox", "vmware", "docker", "azure", "pyromind", "myco-fleet"],
   files: {

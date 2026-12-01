@@ -195,6 +195,14 @@ no_digest_path = os.path.join(WORK, "ledger", "no-digest.jsonl")
 report["ledger"]["noRuntimeDigest"] = fleet_start("healthy", image_id="", ledger=no_digest_path,
                                                   run_stamp=STAMP_SHA)
 report["ledger"]["noRuntimeDigestEntries"] = read_ledger(no_digest_path)
+# A runtime answer that is not a sha256 image ID (short, upper-case, a tag, a repo digest) is
+# refused like an empty one, and never recorded.
+malformed_path = os.path.join(WORK, "ledger", "malformed-digest.jsonl")
+report["ledger"]["malformedRuntimeDigest"] = {
+    bad: fleet_start("healthy", image_id=bad, ledger=malformed_path, run_stamp=STAMP_SHA)
+    for bad in ["sha256:abc", "sha256:" + "A" * 64, "myco-osworld-desktop:local",
+                "myco-osworld-desktop@sha256:" + "e" * 64, "e" * 64]}
+report["ledger"]["malformedRuntimeDigestEntries"] = read_ledger(malformed_path)
 report["ledger"]["unwritable"] = fleet_start(
     "healthy", ledger=os.path.join(WORK, "ledger", "missing-dir", "x.jsonl"), run_stamp=STAMP_SHA)
 report["ledger"]["unset"] = fleet_start("healthy")

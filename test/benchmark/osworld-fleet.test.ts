@@ -306,6 +306,17 @@ describe.runIf(hasPython)(
       expect(l.noRuntimeDigest).toMatchObject({ error: "IMAGE_DIGEST_UNAVAILABLE", ip: null });
       expect(l.noRuntimeDigest.docker.at(-1)).toEqual(["rm", "-f", name(l.noRuntimeDigest)]);
       expect(l.noRuntimeDigestEntries).toBeNull();
+      // A malformed runtime answer (not `sha256:` and 64 lower-case hex) is refused the same way.
+      const malformed = (report.ledger as { malformedRuntimeDigest: Record<string, Start> })
+        .malformedRuntimeDigest;
+      expect(Object.keys(malformed)).toHaveLength(5);
+      for (const [bad, s] of Object.entries(malformed)) {
+        expect(s, bad).toMatchObject({ error: "IMAGE_DIGEST_UNAVAILABLE", ip: null });
+        expect(s.docker.at(-1), bad).toEqual(["rm", "-f", name(s)]);
+      }
+      expect(
+        (report.ledger as { malformedRuntimeDigestEntries: unknown }).malformedRuntimeDigestEntries,
+      ).toBeNull();
       // A ledger the launcher named but that cannot be written refuses the desktop.
       expect(l.unwritable).toMatchObject({ error: "DESKTOP_LEDGER_UNWRITABLE", ip: null });
       expect(l.unwritable.docker.at(-1)?.slice(0, 2)).toEqual(["rm", "-f"]);
