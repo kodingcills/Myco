@@ -154,12 +154,25 @@ describe("the identity file and the floor", () => {
     }
   });
 
-  it("the floor is 3 characters: a 3-character identity is matched, a 2-character one is not", () => {
+  it("the matching floor is 2 characters (#609 item 1, every surface): 3 and 2 match, 1 does not", () => {
     const three: JoinedIdentity[] = [["username", "zqx"]];
     const ep = candidate({}, { taskId: "zqx-1" }).episode;
     expect(closeEpisode(ep, three).task.id).toMatch(/^h-[0-9a-f]{60}$/);
     const two: JoinedIdentity[] = [["username", "zq"]];
-    expect(closeEpisode(candidate({}, { taskId: "zq-1" }).episode, two).task.id).toBe("zq-1");
+    expect(closeEpisode(candidate({}, { taskId: "zq-1" }).episode, two).task.id).toMatch(
+      /^h-[0-9a-f]{60}$/,
+    );
+    const one: JoinedIdentity[] = [["username", "z"]];
+    expect(closeEpisode(candidate({}, { taskId: "z-1" }).episode, one).task.id).toBe("z-1");
+  });
+
+  it("the HOST ACCOUNT source keeps #560's 3-character threshold (identityStrings)", () => {
+    const kinds = (user: string) =>
+      identityStrings({ hostIdentity: false, identity: { user, host: "zz" } })
+        .filter(([k, raw]) => k === "username" && raw === user)
+        .map(([k]) => k);
+    expect(kinds("zqx")).toEqual(["username"]);
+    expect(kinds("zq")).toEqual([]);
   });
 });
 

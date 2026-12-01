@@ -234,9 +234,14 @@ Recorded so they bind future work in this workstream; no change to in-flight tas
 
 1. **main is protected.** Direct pushes, force pushes and deletions are blocked for
    everyone including admins. Every change, docs included, goes through a PR with
-   the four required checks green and the branch up to date with main. Required
-   checks: `check (macos-latest)`, `check (ubuntu-latest)`,
-   `myco-agent tests (macos-latest)`, `myco-agent tests (ubuntu-latest)`.
+   the required checks green and the branch up to date with main. Required checks
+   (current list; the 2026-11-21 list of four, with `myco-agent tests (macos-latest)`,
+   is out of date): `check (macos-latest)`, `check (ubuntu-latest)`,
+   `myco-agent tests (ubuntu-latest)`, `runtime guest agent tests (ubuntu-latest)`,
+   `secret scan (gitleaks)` and `attribution guard`. Source of truth:
+   `scripts/ci-required-checks.json` plus `attribution guard` (docs/ci.md).
+   `myco-agent tests (macos-latest)` is not required and runs only on main pushes
+   and nightly (#678).
    0 required approvals, so self-merge is allowed **after an independent verifier
    PASS and green CI at the same head SHA**. See docs/coordination/CONTRIBUTING-agents.md.
    Docs-only flow: branch `docs/coord-*` -> PR -> squash-merge on green, no verifier.
