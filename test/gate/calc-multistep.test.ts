@@ -32,12 +32,7 @@ import {
   FAMILIES,
   type OracleFamily,
 } from "../../src/gate/families.ts";
-import {
-  buildRegistry,
-  createGate,
-  fileEvidenceReader,
-  type TaskEntry,
-} from "../../src/gate/gate.ts";
+import { buildRegistry, fileEvidenceReader, type TaskEntry } from "../../src/gate/gate.ts";
 import {
   type MultiStepHarness,
   retryCheckpoint,
@@ -45,7 +40,7 @@ import {
 } from "../../src/gate/multistep.ts";
 import { MS_SPEC, runMultiStepMockDemo } from "../../src/gate/multistep-demo.ts";
 import { generateFixture } from "../../src/tasks/fixture.ts";
-import { CALC_SPEC, tempRoot, writeState } from "./helpers.ts";
+import { CALC_SPEC, operatorGate, tempRoot, writeState } from "./helpers.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const SEED = CALC_SPEC.fixtureSeed;
@@ -80,7 +75,7 @@ async function check(
 ): Promise<GateResult> {
   const root = tempRoot();
   writeState(root, "r", entry.stateFile, csv);
-  return createGate({
+  return operatorGate({
     tasks: buildRegistry([entry], families),
     reader: fileEvidenceReader(root),
     assignment: { taskId: entry.id, runId: "r" },
@@ -317,7 +312,7 @@ describe("calc-multi-step: per-checkpoint verdicts from the document alone", () 
     const families = new Map([[spy.id, spy]]);
     const root = tempRoot();
     writeState(root, "r", "sheet.csv", sheet(MSEED, []));
-    const gate = createGate({
+    const gate = operatorGate({
       tasks: buildRegistry([MS], families),
       reader: fileEvidenceReader(root),
       assignment: { taskId: "ms-1", runId: "r" },
@@ -618,7 +613,7 @@ function realGateHarness(
   const root = tempRoot();
   const restores: number[] = [];
   let guest = "";
-  const gate = createGate({
+  const gate = operatorGate({
     tasks: buildRegistry([MS]),
     reader: fileEvidenceReader(root),
     assignment: { taskId: MS.id, runId: "r" },
@@ -716,7 +711,7 @@ describe("R6: the agent cannot supply expected values via myco.gate/v1 (follow-u
     };
     const root = tempRoot();
     writeState(root, "r", MS.stateFile, sheet(MSEED, []));
-    const gate = createGate({
+    const gate = operatorGate({
       tasks: buildRegistry([MS], new Map([[spy.id, spy]])),
       reader: fileEvidenceReader(root),
       assignment: { taskId: MS.id, runId: "r" },

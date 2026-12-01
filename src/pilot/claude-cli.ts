@@ -412,16 +412,18 @@ const isObj = (v: unknown): v is Record<string, unknown> =>
 function parseOutput(stdout: string): {
   result: Record<string, unknown> | null;
   messages: Record<string, unknown>[];
+  /** False when stdout is not JSON at all (torn, truncated or plain text). */
+  parsed: boolean;
 } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout.trim()) as unknown;
   } catch {
-    return { result: null, messages: [] };
+    return { result: null, messages: [], parsed: false };
   }
   const messages = Array.isArray(parsed) ? parsed.filter(isObj) : isObj(parsed) ? [parsed] : [];
   const results = messages.filter((m) => m.type === "result");
-  return { result: results[results.length - 1] ?? null, messages };
+  return { result: results[results.length - 1] ?? null, messages, parsed: true };
 }
 
 /**
@@ -558,6 +560,38 @@ function earlierResultTexts(
 }
 
 /**
+ * An `"apiKeySource"` key in raw JSON text, with its value: a complete JSON string, or the
+ * first character of any other value (`null`, a number, an object, ...). A key escaped inside a
+ * JSON string (`\"apiKeySource\"`) never matches: the character after its name is `\`.
+ */
+const RAW_API_KEY_SOURCE = /"apiKeySource"\s*:\s*(?:("(?:[^"\\]|\\.)*")|([^\s"]))/g;
+
+/**
+ * `apiKeySourceProblem` for output that did not parse (#608 F3, both arms): a torn or truncated
+ * stream must not hide an API-key session. Scans the raw stdout for every `"apiKeySource"` key
+ * and returns the same refusal text when any has a readable value other than `"none"` (a
+ * non-string value is never `"none"`). A value cut off mid-string is not readable and is left
+ * to the call's own fault class. Callers use it only when the output does not parse; parsed
+ * messages go through `apiKeySourceProblem`. The text names the source field only.
+ */
+export function rawApiKeySourceProblem(stdout: string): string | null {
+  for (const m of stdout.matchAll(RAW_API_KEY_SOURCE)) {
+    const literal = m[1];
+    let value: unknown = null; // a non-string value
+    if (literal !== undefined) {
+      try {
+        value = JSON.parse(literal) as unknown;
+      } catch {
+        value = literal;
+      }
+    }
+    if (value !== "none")
+      return 'claude reported an apiKeySource other than "none": it is not on the subscription';
+  }
+  return null;
+}
+
+/**
  * The harness class of a run that did NOT complete normally, or null for a clean result
  * (`type: "result"`, subtype `success`, `is_error` false, exit status 0, no structured error on
  * any message, no reported `errors`). `messages` are the parsed messages and `result` the last result event (null when
@@ -668,14 +702,15 @@ function errorTexts(errors: unknown): string[] {
  * structured class is unmapped (`classOfFailure`, #607 round 3, B2).
  */
 export function interpretResult(stdout: string, stderr: string, code: number | null): ClaudeReport {
-  const { result, messages } = parseOutput(stdout);
+  const { result, messages, parsed } = parseOutput(stdout);
   const text = typeof result?.result === "string" ? result.result : "";
   const usage = parseUsage(result?.usage);
   const fault = (cls: PilotHarnessClass, why: string): never => {
     throw new HarnessFault(cls, why, usage);
   };
   // An API-key run is never the agent's outcome and never retried: it stops the run first.
-  const apiKey = apiKeySourceProblem(messages);
+  // Output that does not parse is scanned as raw text, so a torn stream cannot hide it (#608 F3).
+  const apiKey = parsed ? apiKeySourceProblem(messages) : rawApiKeySourceProblem(stdout);
   if (apiKey !== null) throw new ApiKeyPathFault(apiKey, usage);
   const cls = classOfUncleanRun(messages, result, stdout, stderr, code);
   if (cls !== null && result === null) {

@@ -82,6 +82,7 @@ export {
   parseClaim,
   parseUsage,
   RATE_LIMIT_TEXT,
+  rawApiKeySourceProblem,
   type SpawnFn,
   structuredClass,
   USAGE_LIMIT_TEXT,

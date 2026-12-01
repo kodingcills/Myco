@@ -67,6 +67,14 @@ const SHA256 = /^[0-9a-f]{64}$/;
 export const FAULT_KINDS = ["kill-app", "delayed-save", "focus-change"] as const;
 export type FaultKind = (typeof FAULT_KINDS)[number];
 
+/** A recovery row's provenance (#936). Only `"real"` is ever counted by the shared guard. */
+export type RecoveryProvenance = "real" | "simulated";
+
+/** The provenance a row with this `simulated` flag must carry. */
+export function recoveryProvenance(simulated: boolean): RecoveryProvenance {
+  return simulated === false ? "real" : "simulated";
+}
+
 export interface RecoveryRow {
   readonly schema: typeof RECOVERY_ROW_SCHEMA;
   readonly taskSetVersion: string;
@@ -79,6 +87,11 @@ export interface RecoveryRow {
   /** Which seeded fault the task carries; null exactly when `faulted` is false (#601 F6). */
   readonly faultKind: FaultKind | null;
   readonly simulated: boolean;
+  /**
+   * The row's positive provenance (#936): `"real"` for a real trial, `"simulated"` otherwise,
+   * always agreeing with `simulated`. Only `"real"` rows in a `"real"` pack ever count.
+   */
+  readonly provenance: RecoveryProvenance;
   readonly plannerModelId: string;
   readonly instructionSha256: string;
   readonly fixtureSha256: string;
@@ -211,6 +224,7 @@ export async function runRecoveryBatch(
       faulted: trial.faulted,
       faultKind: trial.faultKind,
       simulated: trial.simulated,
+      provenance: recoveryProvenance(trial.simulated),
       plannerModelId: trial.plannerModelId,
       instructionSha256: trial.instructionSha256,
       fixtureSha256: trial.fixtureSha256,
@@ -298,6 +312,9 @@ export function checkRecoveryPack(
     if (!kindOk) errors.push(`${r.trialKey}: fault kind does not match the fault flag`);
     if (!SHA256.test(String(r.instructionSha256)) || !SHA256.test(String(r.fixtureSha256)))
       errors.push(`${r.trialKey}: instruction and fixture hashes must be sha256 hex`);
+    // #936: the positive provenance is recorded and agrees with the simulated flag.
+    if (r.provenance !== recoveryProvenance(r.simulated))
+      errors.push(`${r.trialKey}: provenance does not match the simulated flag`);
     if (evidence) {
       if (r.simulated !== false) errors.push(`${r.trialKey}: simulated rows are never evidence`);
       if (!RECOVERY_EVIDENCE_PLANNERS.has(r.plannerModelId))

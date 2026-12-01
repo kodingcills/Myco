@@ -22,13 +22,21 @@
  * fails the replay binding check given as either run's log, by design.
  */
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { mcpStdio } from "../baseline/mcp-stdio.ts";
 import type { DesktopObservation } from "../discovery/live-runner.ts";
 import { MockDesktop } from "../discovery/mock-desktop.ts";
 import { runTask } from "../discovery/run-tasks.ts";
+import { TIMELINE_FILE } from "../watch/frames.ts";
 import { currentAnchor, type TimelineRecord, timelineRecord } from "../watch/timeline.ts";
 import type { GateResult, ReasonCode } from "./api.ts";
 import { GATE_TOOL, PROTOCOL_VERSIONS } from "./mcp-server.ts";
@@ -133,19 +141,49 @@ export type DemoFrameObserver = (
   observation: DesktopObservation,
 ) => string | Uint8Array | undefined;
 
-/** The harness side of one bound trial: its own log and timeline, held in memory. */
-class TrialRecorder {
+/**
+ * Where a recorder also writes the trial's own log and timeline manifest, so a watch server
+ * can join them (`/timeline/<run>`). Harness-owned paths, never under the agent's guest dir.
+ */
+export interface TrialReplayFiles {
+  readonly log: string;
+  readonly manifest: string;
+}
+
+/**
+ * The two files a trial's own record is written to under a demo's `replayDir`:
+ * `<replayDir>/<runId>/gate-decisions.jsonl` and `<replayDir>/<runId>/timeline.jsonl`. The
+ * run's recorded frames go beside them (`src/watch/demo-record.ts`, issue #1019).
+ */
+export function replayFiles(replayDir: string, runId: string): TrialReplayFiles {
+  return {
+    log: join(replayDir, runId, "gate-decisions.jsonl"),
+    manifest: join(replayDir, runId, TIMELINE_FILE),
+  };
+}
+
+/**
+ * The harness side of one bound trial: its own log and timeline, held in memory and, when
+ * `files` is given, appended to those two files as they grow (same bytes, same order).
+ */
+export class TrialRecorder {
   #log = "";
   readonly #timeline: TimelineRecord[] = [];
 
   constructor(
     readonly taskId: string,
     readonly runId: string,
-  ) {}
+    private readonly files?: TrialReplayFiles,
+  ) {
+    if (files !== undefined) {
+      for (const path of [files.log, files.manifest]) mkdirSync(dirname(path), { recursive: true });
+    }
+  }
 
   /** Lines the trial's own bound gate appended. */
   addLines(bytes: string): void {
     this.#log += bytes;
+    if (this.files !== undefined && bytes.length > 0) appendFileSync(this.files.log, bytes);
   }
 
   /** One capture, bracketed by the trial's own log just before and just after it. */
@@ -160,7 +198,10 @@ class TrialRecorder {
           : null;
     if (bytes === null) return;
     const after = currentAnchor(Buffer.from(this.#log, "utf8"));
-    this.#timeline.push(timelineRecord(this.runId, this.#timeline.length, bytes, before, after));
+    const record = timelineRecord(this.runId, this.#timeline.length, bytes, before, after);
+    this.#timeline.push(record);
+    if (this.files !== undefined)
+      appendFileSync(this.files.manifest, `${JSON.stringify(record)}\n`);
   }
 
   snapshot(): DemoTrial {
@@ -175,7 +216,7 @@ class TrialRecorder {
 }
 
 /** The size of a file, 0 when it does not exist yet. */
-function sizeOf(path: string): number {
+export function sizeOf(path: string): number {
   try {
     return statSync(path).size;
   } catch {
@@ -187,7 +228,7 @@ function sizeOf(path: string): number {
  * What a file gained past `offset`, or nothing when it cannot be read: a gate whose log write
  * failed answered `AUDIT_FAILED` and logged no line, so its trial gains none either.
  */
-function appendedSince(path: string, offset: number): string {
+export function appendedSince(path: string, offset: number): string {
   try {
     return readFileSync(path).subarray(offset).toString("utf8");
   } catch {
@@ -315,13 +356,22 @@ async function callBoundGate(
   }
 }
 
-export async function runMockDemo(
-  options: { readonly outDir?: string; readonly onFrame?: DemoFrameObserver } = {},
-): Promise<DemoReport> {
+export interface DemoOptions {
+  readonly outDir?: string;
+  readonly onFrame?: DemoFrameObserver;
+  /**
+   * When given, each trial's own log and timeline manifest are also written to
+   * `replayFiles(replayDir, runId)` as they grow (issue #1019), for replay and the clip.
+   */
+  readonly replayDir?: string;
+}
+
+export async function runMockDemo(options: DemoOptions = {}): Promise<DemoReport> {
   const outDir = options.outDir ?? mkdtempSync(join(tmpdir(), "myco-gate-demo-"));
   const evidenceRoot = join(outDir, "evidence");
   const auditLog = join(outDir, "gate-decisions.jsonl");
   mkdirSync(evidenceRoot, { recursive: true });
+  const replayDir = options.replayDir;
 
   // One recorder per bound trial (§1.2): every scenario of a run is bound to the same trial.
   const trials = new Map<string, TrialRecorder>();
@@ -329,7 +379,13 @@ export async function runMockDemo(
     const known = trials.get(scenario.runId);
     if (known !== undefined && known.taskId !== scenario.taskId)
       throw new Error("demo scenarios bind one run to two tasks");
-    const trial = known ?? new TrialRecorder(scenario.taskId, scenario.runId);
+    const trial =
+      known ??
+      new TrialRecorder(
+        scenario.taskId,
+        scenario.runId,
+        replayDir === undefined ? undefined : replayFiles(replayDir, scenario.runId),
+      );
     trials.set(scenario.runId, trial);
     return trial;
   };

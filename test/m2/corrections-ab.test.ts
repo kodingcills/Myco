@@ -302,6 +302,54 @@ describe("Stage 0: 30 pairs, plumbing only", () => {
     expect(r.signTestOneSidedP).toBeLessThan(AB_ALPHA);
     expect(r.effect).toBe("not-claimed");
   });
+  // #588 (demo spec §1.4, §8 q5 (b)): checkpoint mode stays out of both arms, at every stage.
+  it("refuses a checkpoint-on row in either arm, at Stage 0 and Stage 1", () => {
+    const mark = (a: AbArm, i: number): AbArm => ({
+      ...a,
+      arm: a.arm.map((r, j) =>
+        j === i
+          ? {
+              ...(r as BenchmarkArmRow),
+              gate: { ...(r as BenchmarkArmRow).gate!, captureCheckpoints: "on" as const },
+            }
+          : r,
+      ),
+    });
+    const s0on = armLedger("on", DEMO, () => "verified");
+    const s0off = armLedger("off", DEMO, () => "refuted");
+    const s1 = stage1();
+    for (const [stage, arms] of [
+      [0, { on: s0on, off: s0off }],
+      [1, s1],
+    ] as const) {
+      expect(checkCorrectionsAb(ab(arms), { stage }).errors).toEqual([]);
+      for (const side of ["on", "off"] as const) {
+        const marked = { ...arms, [side]: mark(arms[side], 3) };
+        const r = checkCorrectionsAb(ab(marked), { stage });
+        expect(r.ok).toBe(false);
+        expect(r.errors).toContainEqual(
+          expect.stringMatching(
+            new RegExp(
+              `^corrections-${side.toUpperCase()}: 1 row\\(s\\) with checkpointed mid-run capture on .*never R1 or A/B evidence`,
+            ),
+          ),
+        );
+      }
+      // Explicit "off" is the same as absent.
+      const offRow = {
+        ...arms,
+        on: {
+          ...arms.on,
+          arm: arms.on.arm.map((r) => ({
+            ...(r as BenchmarkArmRow),
+            gate: { ...(r as BenchmarkArmRow).gate!, captureCheckpoints: "off" as const },
+          })),
+        },
+      };
+      expect(checkCorrectionsAb(ab(offRow), { stage }).errors).toEqual([]);
+    }
+  });
+
   it("refuses a Stage-0 run with the wrong number of pairs", () => {
     const on = armLedger("on", DEMO.slice(0, 29), () => "verified");
     const off = armLedger("off", DEMO.slice(0, 29), () => "verified");

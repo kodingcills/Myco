@@ -29,6 +29,7 @@ import {
   RATE_LIMIT_TEXT,
   readActuatorStateFile,
   type SpawnFn,
+  transcriptToolCalls,
   USAGE_LIMIT_TEXT,
   vocabularyForms,
 } from "../../src/pilot/claude-transport.ts";
@@ -47,7 +48,7 @@ import {
 } from "../../src/pilot/hcu-actuator.ts";
 import { trialLaunchPlan } from "../../src/pilot/launch.ts";
 import { loadLedger, PROGRESS_FILE } from "../../src/pilot/ledger.ts";
-import { HarnessFault, runPilot } from "../../src/pilot/runner.ts";
+import { HarnessFault, type PilotDriver, runPilot } from "../../src/pilot/runner.ts";
 import {
   actuatorRecord,
   CLEAN_RESULT_FAULT_PHRASES,
@@ -1788,13 +1789,14 @@ describe("#742 round 2, B1: the 30th action cannot be the one a gate-arm success
     toolNames: readonly string[] = [],
     stdout: string = verboseOutput(result("Saved the edit.\nDONE"), toolNames),
     pickTrial: (t: ReturnType<typeof config>["trials"][number]) => boolean = () => true,
+    wrap: (d: PilotDriver) => PilotDriver = (d) => d,
   ) => {
     const base = config();
     const cfg = { ...base, trials: base.trials.filter(pickTrial).slice(0, 1) };
     // The fake prints exactly `stdout` (no --verbose emulation), so a test can hand it output
     // the real CLI would not print under --verbose.
     const fake = fakeSpawn(stdout, 0, false, false, actuator, false);
-    const driver = claudeDriver({
+    const live = claudeDriver({
       spawn: fake.spawn,
       command: "claude",
       env: { PATH: "/bin", HOME: "/h" },
@@ -1804,6 +1806,7 @@ describe("#742 round 2, B1: the 30th action cannot be the one a gate-arm success
       }),
       killGraceMs: 5,
     });
+    const driver = wrap(live);
     const dir = tmp();
     const clock = virtualClock();
     const r = await runPilot({
@@ -1828,8 +1831,52 @@ describe("#742 round 2, B1: the 30th action cannot be the one a gate-arm success
   it("29 actions, then DONE on a verified document: the claim counts and the row is accepted", async () => {
     const { attempts } = await runWith({ spent: ACTION_BUDGET - 1 }, clicks(ACTION_BUDGET - 1));
     const row = attempts[0]?.end?.armRow;
-    expect(row).toMatchObject({ claim: "done", accepted: true, cause: null });
+    // #790 S6: the gate-arm row carries its step count, as the hcu+shell row does.
+    expect(row).toMatchObject({ claim: "done", accepted: true, cause: null, steps: 29 });
     expect(row?.gate).toMatchObject({ called: true, verdict: "verified" });
+  });
+
+  it("#790 S4: a live driver whose report drops the actuator state or the tool calls is a harness fault, never a row", async () => {
+    // A live (non-simulated) driver whose report lost a field the loop policy needs.
+    const dropping =
+      (field: "actuator" | "toolCalls") =>
+      (d: PilotDriver): PilotDriver => ({
+        simulated: false,
+        transport(ctx) {
+          const t = d.transport(ctx);
+          return {
+            runAgent: (p, g) => t.runAgent(p, g),
+            captureAfterStop: () => t.captureAfterStop(),
+            report: () => {
+              const { [field]: _dropped, ...rest } = t.report();
+              return rest;
+            },
+          };
+        },
+      });
+    for (const field of ["actuator", "toolCalls"] as const)
+      for (const pick of [
+        () => true,
+        (t: ReturnType<typeof config>["trials"][number]) => {
+          const task = PUBLISHED.find((p) => p.taskId === t);
+          return task !== undefined && !registerTask(task).ok;
+        },
+      ]) {
+        const { r, attempts } = await runWith(
+          { spent: 3 },
+          clicks(3),
+          undefined,
+          pick,
+          dropping(field),
+        );
+        expect(r.status, field).not.toBe("complete");
+        expect(attempts.length, field).toBeGreaterThan(0);
+        for (const a of attempts)
+          expect(a.end, field).toMatchObject({
+            outcome: "harness-fault",
+            harnessClass: "transport-error",
+          });
+      }
   });
 
   it("30 actions, then DONE on the same verified document: no claim counts, not accepted, the gate verdict is untouched", async () => {
@@ -1840,6 +1887,7 @@ describe("#742 round 2, B1: the 30th action cannot be the one a gate-arm success
       claim: "no-claim",
       accepted: false,
       cause: loopEndCause("step-budget"),
+      steps: ACTION_BUDGET,
     });
     expect(row?.gate).toMatchObject({ called: true, verdict: "verified" });
   });
@@ -1862,6 +1910,7 @@ describe("#742 round 2, B1: the 30th action cannot be the one a gate-arm success
       accepted: false,
       gate: { called: false, unregistrable: true },
       cause: loopEndCause("step-budget"),
+      steps: ACTION_BUDGET,
     });
     const kept = await runWith(
       { spent: ACTION_BUDGET - 1 },
@@ -1875,6 +1924,7 @@ describe("#742 round 2, B1: the 30th action cannot be the one a gate-arm success
       accepted: false,
       gate: { unregistrable: true },
       cause: { kind: "oracle" },
+      steps: ACTION_BUDGET - 1,
     });
   });
 
@@ -1888,6 +1938,7 @@ describe("#742 round 2, B1: the 30th action cannot be the one a gate-arm success
       claim: "no-claim",
       accepted: false,
       cause: loopEndCause("unknown-tool"),
+      steps: 2,
     });
     // A built-in tool name, or no name at all, is the same.
     for (const name of ["Bash", "WebFetch", "mcp__myco-gate__other"]) {
@@ -1897,6 +1948,42 @@ describe("#742 round 2, B1: the 30th action cannot be the one a gate-arm success
         cause: loopEndCause("unknown-tool"),
       });
     }
+  });
+
+  it("#790 S1: every tool_use block of one assistant message is read, in order, not just the first", async () => {
+    const [click, shot] = ACTUATOR_GRANTS;
+    const twoBlocks = (content: unknown[]) =>
+      JSON.stringify([
+        { type: "system", subtype: "init", apiKeySource: "none" },
+        { type: "assistant", message: { content } },
+        JSON.parse(result("Saved the edit.\nDONE")),
+      ]);
+    const use = (name: string, id: string) => ({ type: "tool_use", id, name, input: {} });
+    expect(
+      transcriptToolCalls(
+        twoBlocks([
+          { type: "text", text: "acting" },
+          use(click as string, "a"),
+          use(GATE_GRANT, "b"),
+          use("Bash", "c"),
+          use(shot as string, "d"),
+        ]),
+      ),
+    ).toEqual(["actuator", "gate", "other", "actuator"]);
+    // End to end: the CLI-rejected call is the SECOND block of the message that also holds the
+    // one sent action, so the trial ends there (unknown-tool, 1 step) and DONE does not count.
+    const { r, attempts } = await runWith(
+      { spent: 1 },
+      [],
+      twoBlocks([use("mcp__myco-hcu__click", "a"), use("Bash", "b")]),
+    );
+    expect(r).toMatchObject({ status: "complete", ran: 1, faulted: 0 });
+    expect(attempts[0]?.end?.armRow).toMatchObject({
+      claim: "no-claim",
+      accepted: false,
+      cause: loopEndCause("unknown-tool"),
+      steps: 1,
+    });
   });
 
   it("#742 round 3 (verdict B1 item 2): a record that misses an actuator call the transcript shows is a harness fault, never a row", async () => {

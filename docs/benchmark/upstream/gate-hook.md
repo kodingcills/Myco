@@ -89,7 +89,7 @@ The pinned runner constructs `AnthropicAgent` inline and passes it straight to
 changing upstream code. This repository vendors and modifies no upstream code. The change
 is therefore recorded as a patch,
 [`src/gate-hooks/osworld/run_multienv_claude.gate.patch`](../../../src/gate-hooks/osworld/run_multienv_claude.gate.patch),
-to be applied to a pinned checkout only when a run is approved. It makes four changes to
+to be applied to a pinned checkout only when a run is approved. It makes five changes to
 `scripts/python/run_multienv_claude.py`:
 
 0. **Provider choice.** `--provider_name` also accepts `myco-fleet`, the Myco Linux fleet
@@ -103,6 +103,20 @@ to be applied to a pinned checkout only when a run is approved. It makes four ch
 3. **Wrapping.** Inside the per-task loop, `lib_run_single.run_single_example(agent, ...)`
    becomes `run_single_example(myco_wrap_agent(agent, args.myco_arm, ...,
    controller=MycoControllerHandle(env.provider.get_ip_address, env.path_to_vm)), ...)`.
+4. **Hugging Face asset pin (#1021).** It imports `install_fetch_guard` and `pin_example`
+   from `hf_asset_pin` (`src/benchmark/upstream/hf_asset_pin.py`, with that directory on
+   `PYTHONPATH`) and installs the fetch guard once, at import. Inside the per-task `try`, just
+   before `run_single_example`, `example = myco_pin_hf_assets(example)` rewrites every
+   `…/ubuntu_osworld_file_cache/resolve/main/…` URL in the task configuration to the pinned
+   revision (`OSWORLD_HF_ASSETS` in `src/benchmark/upstream/pins.ts`). Any other Hugging Face
+   URL, and any request to the hub that is not the pinned revision (the host is normalised
+   first: trailing dot, case, IDNA, percent-encoding; a host that cannot be parsed or
+   normalised is refused, and so is any URL with a backslash, an ASCII control character or
+   whitespace), raises with a code (`HF_*`), so the task errors before setup and writes no
+   score: a harness fault, never an agent outcome. The fetch guard checks both the URL the
+   caller gives (`Session.request`) and the prepared request (`Session.send`), so it judges
+   the exact URL `requests` sends, for the first hop and every redirect hop. The task JSONs on disk are not edited. The gate and the hook never see the
+   pin; this change is independent of them.
 
 **What the hook gets (lead ruling 18:11Z, B2, and exception ruling 2026-11-29 00:19Z).** The
 round-2 patch passed `controller=lambda: env.controller`. That lambda closed over `env`, so a
@@ -192,7 +206,7 @@ route that runs a command on the desktop.
 Nothing else changes: not the environment, not the controller, not the loop, not the
 evaluator. All arms run this same patched runner. The patched runner's SHA-256 is pinned
 (`OSWORLD_HARNESS.patchedAgentRunnerSha256`,
-`f7fbb6006bad43270a521575cab663562dadb55093623103a3836250a20b46b5`), and the R1 grader refuses a
+`5c300235f4024a1fee6fe54545de8add5157222d8983045d9158fd001c53e0e0`), and the R1 grader refuses a
 run whose recorded runner digest is anything else. The CI job checks that the patch applies to
 a fresh pinned clone and produces exactly that digest (`test/benchmark/upstream-r1-grade.test.ts`).
 
@@ -266,6 +280,18 @@ On such a task the dump says "NOT SAVED" and a correct DONE passes after the one
   fall only on arm (c), and only when the desktop is unreachable. The clone-backed test reads
   these numbers from upstream's source at the pin, and the hook's and the probe's own constants
   are tested equal to them.
+
+**Reading per-arm steps, turns and cost (#781).** Arm (c) includes one mandatory
+re-verification turn per episode with a DONE: its first DONE always becomes `WAIT` and uses that
+step, by design (18:11Z, pre-registered). Arm (b) uses an extra step only on each gate refusal.
+So on every episode with a DONE, arm (c) spends at least one more step than an otherwise
+identical episode in arm (a), unless the step budget runs out first.
+This is not a defect, but a head-to-head step, turn or cost count is misread without it. Any
+report or table that shows steps, turns or cost per arm states it next to the numbers. The
+analysis output carries it as data: `analyzePublicR1` returns `perArm` on every verdict, and
+`perArm["self-check"].notes` always holds this note and the dump's limits below
+(`SELF_CHECK_ARM_NOTES` in `src/benchmark/upstream/prereg.ts`), in the same object as that
+arm's step count.
 
 **May read:** the guest home directory as above (names, sizes, modification times, the content
 of documents modified during the episode); the hook's own clock.
@@ -376,7 +402,10 @@ formats, charts, slide layout), which many writer and impress tasks are graded o
 first 2,000 characters of each file (6,000 in all); unsaved changes in an open document are not
 in the dump (the model still sees the screen); a document saved deeper than 4 levels or in a
 hidden directory is not listed. Each limit can only give the model less to check against; none
-widens what the dump reads. The dump has not yet run on a real fleet desktop; that check
+widens what the dump reads. Readers of a head-to-head result should weigh arm (c)'s numbers with
+this in mind: the self-check could not see formatting, or any text past each file's first 2,000
+characters. The analysis carries the formatting and 2,000-character limits next to arm (c)'s
+numbers (`perArm["self-check"].notes`, #780). The dump has not yet run on a real fleet desktop; that check
 belongs with the measurement run (follow-up).
 
 ## Labelled ablations (lead ruling 18:11Z), never the headline baseline
@@ -397,10 +426,96 @@ three).
   Not implemented at this head (removed in round 2); running it needs that arm restored and
   re-tested. **117 extra trials if run.**
 
-## The gate's oracle (pending ruling `gate-oracle`; the main build item)
+## The gate's oracle (#956)
 
-Today the gate has no oracle family for OSWorld LibreOffice end states. The constraint,
-whatever family is chosen:
+Lead ruling (d) on #954 made the arm (b) oracle critical-path. #956 builds the first family,
+`libreoffice-profile` (`src/gate/lo-profile.ts`), for the two zero-download Impress tasks of
+the plumbing run. The pre-registration's `gateOracle` stays `PENDING` until the lead records
+the family there.
+
+**What it reads.** LibreOffice writes every setting the user changed to its user profile,
+`~/.config/libreoffice/4/user/registrymodifications.xcu`. The gate reads a copy of that file
+in the run's evidence location, `<evidence root>/<runId>/osworld/libreoffice/registrymodifications.xcu`,
+through its own evidence reader and its own strict XML reader. It reads nothing else: not the
+request (the claim is recorded, never read), not the task configuration, not the evaluator's
+inputs or output, not the accessibility tree.
+
+**The tasks** (`src/gate/osworld-tasks.json`, operator-owned; the agent never sees a spec):
+
+| Task | The instruction asks | The gate needs, in the persisted profile |
+|---|---|---|
+| `ef9d12bd-bcee-4ba0-a40e-918400f43ddf` | restore the left slide panel | `/org.openoffice.Office.Impress/MultiPaneGUI/SlideSorterBar/Visible` `ImpressView` = `true` (no default: no entry is `uncertain`) |
+| `2cd43775-7085-45d8-89fa-9e35c0a915cf` | auto-save every 3 minutes | `/org.openoffice.Office.Recovery/AutoSave` `TimeIntervall` = `3` (default 10) and `Enabled` = `true` (default `true`) |
+
+The rule comes from the instruction and LibreOffice's configuration schema, not from
+OSWorld's evaluator. A `default` is the schema's value for a setting the profile has no entry
+for (LibreOffice writes only changed settings); it is an operator input, like a sealed
+fixture. A setting with no default and no entry cannot be judged.
+
+**Decision.** A setting holds, differs, or cannot be judged. The task is `refuted` if any
+setting provably differs, otherwise `uncertain` if any cannot be judged, otherwise
+`verified`. Cannot be judged: two entries for the setting; the group set through a parent
+item's `node`; a path into the component in any form but its plain one (a quoted segment, a
+trailing or doubled slash, spaces: the gate does not resolve another spelling, #990 B1);
+`oor:op` other than `fuse` or `replace`; an `oor:type` that disagrees with the declared type
+(`xs:boolean`; `xs:short`, `xs:int` or `xs:long`); a nil, localized, repeated or missing
+value; a value not of the declared type (`true`/`false`; a plain integer, no padding or
+leading zero); an attribute LibreOffice does not write there (on any item in the component,
+or on the property).
+
+**Default refuse (#990 round 3).** The gate skips an item only when it positively resolves
+the item's path to another component: the path starts with one `/` and a well-formed
+component name (dot-separated plain names, such as `org.openoffice.Office.Common`) that is
+not the setting's. Any other path (no leading slash, the root `/`, an empty, quoted or
+malformed first segment, the setting's component name in another letter case) could name
+the setting, so every setting of the task is unjudged. Only the component name is compared
+without regard to letter case; group and property names are LibreOffice's, case-sensitive,
+so `…/SlideSorterBar/visible` is another group. Bytes that are not a well-formed profile (not UTF-8, not XML, a DTD, another
+root, an element LibreOffice does not write) are `uncertain` STATE_CORRUPT; no copy is
+`uncertain` STATE_MISSING. The agent gets the verdict and codes only (the hook, above).
+
+**Input surface, against the grader's.** For ef9d12bd, OSWorld grades the live accessibility
+tree; the gate reads the persisted profile. For 2cd43775, OSWorld's getter reads the profile
+from the guest after the episode, inside `env.evaluate()`; the gate reads Myco's own copy in
+the run's evidence at DONE time, through its own reader and parser, and its rule also needs
+AutoRecovery on. Nothing is shared and neither side can see the other's result
+(`test/gate/lo-profile.test.ts`, "independence": a run directory holding a passing score file,
+the task configuration, the cache and an accessibility-tree dump that each contradict the
+profile does not move the verdict, and the gate reads exactly one path).
+
+**Persisted decision (as #954 item 2).** The operator's gate command for arm (b) writes every
+decision to the run directory: `myco-gate mcp --no-builtin --tasks src/gate/osworld-tasks.json
+--evidence-root <evidence root> --task {taskId} --run {runId} --audit <run dir>/gate-decisions-{runId}.jsonl`
+(the hook fills `{taskId}` and `{runId}`). Each line is the full `GateResult`: verdict, codes,
+the oracle family, version and spec digest, and the evidence digest. A log the gate cannot
+write makes the decision `uncertain` AUDIT_FAILED (fail closed). The hook-side record of the
+same decision is #954's.
+
+**Known limits** (none can turn a wrong state into `verified` unless noted):
+- The copy must exist: until the capture below lands, every arm (b) check on these tasks is
+  `uncertain` STATE_MISSING (fail closed).
+- LibreOffice writes the profile shortly after a change, not at once; a check in that window
+  sees the earlier state (a refusal, never an acceptance).
+- When the slide pane's visibility is written is LibreOffice's choice; if it is written only
+  when Impress closes, a correct DONE on ef9d12bd is refused (never accepted). The plumbing
+  trial measures it.
+- The two defaults for 2cd43775 are LibreOffice's schema values; the plumbing trial reads the
+  fleet build's schema to confirm them. A wrong `Enabled` default could accept a profile with
+  AutoRecovery off (noted: it can turn a wrong state into `verified`).
+- Any quoted path in the Recovery component makes 2cd43775 `uncertain`. LibreOffice writes
+  one when it changes an existing recovery entry (`…/RecoveryList/…['recovery_item_1']`); a
+  new entry written as a `node` under the plain `…/RecoveryList` path is read past. This
+  refuses, never accepts; the plumbing trial records how often it happens (#990 N2).
+- A profile the agent edits by hand while LibreOffice runs can be overwritten by LibreOffice
+  before OSWorld grades it.
+- The gate does not model how LibreOffice loads a hand-written profile. If LibreOffice
+  refuses an item the gate resolves (one in another component, for example) and stops
+  reading the file there, a later entry the gate accepts is never loaded. Only a hand-written
+  profile can do this, and only through an item the gate positively resolves; any path the
+  gate does not resolve is refused (above). Noted: it can turn a wrong state into `verified`
+  (#990 round-2 N2).
+
+The constraint, for this family and any later one:
 
 - **No import** of OSWorld's evaluator: the `desktop_env` package, its metrics, its getters
   or `DesktopEnv`.
@@ -414,8 +529,9 @@ import only `json`, `os`, `re`, `shlex`, `subprocess`, `sys`, `tempfile` and `ti
 under `src/benchmark/upstream` may name the gate
 or the hook.
 
-**Open design question for the oracle:** how the gate reads the persisted document. The
-agent's file lives in OSWorld's guest. The gate's evidence reader needs a copy of it that
-the agent cannot write and that does not pass through the evaluator's getters. One option is
-the controller's own file endpoint, which is the action server, not the evaluator. That
-choice belongs with the oracle ruling.
+**Still open: the capture.** The agent's profile lives in OSWorld's guest. Something must copy
+it into the run's evidence location at each DONE, before the gate is called, without passing
+through the evaluator's getters and to a place the agent cannot write. One option is the
+desktop server's own file endpoint, which is the action server, not the evaluator. #956
+builds the oracle over that copy; the capture is a follow-up, and until it lands arm (b) fails
+closed on these tasks.
