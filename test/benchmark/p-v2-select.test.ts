@@ -19,15 +19,20 @@ import {
   libreOfficeApp,
   type Manifest,
   OSWORLD_COMMIT,
+  OSWORLD_LICENSE,
   OSWORLD_LICENSE_SHA256,
+  OSWORLD_REPO,
   P_V2_MANIFEST_PATH,
   P_V2_SNAPSHOT_PATH,
+  P_V2_SNAPSHOT_SCHEMA,
+  P_V2_SNAPSHOT_SCHEMA_V1,
   placement,
   taskFacts,
   type UpstreamSnapshot,
   type UpstreamTaskFacts,
   urlSource,
 } from "../../src/benchmark/p-v2-select.ts";
+import { OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const readJson = (p: string): unknown => JSON.parse(readFileSync(join(ROOT, p), "utf8"));
@@ -107,6 +112,8 @@ describe("selection rule: names at least one LibreOffice app, nothing else", () 
       perLibreOfficeApp: { calc: 31, impress: 8, unspecified: 1, writer: 27 },
       multipleLibreOfficeApps: 9,
       perPlacement: { fleet: 4, vm: 52 },
+      sourcesComplete: 0,
+      goldFileUrlsNotExtracted: 43,
     });
     expect(MANIFEST.exclusions).toEqual({});
   });
@@ -160,25 +167,77 @@ describe("placement rule: fleet only when nothing needs more than LibreOffice (f
 });
 
 describe("asset licence, recorded per task", () => {
-  it("every task records its sources, the config licence and a file licence status", () => {
-    for (const t of MANIFEST.tasks) {
+  const INCOMPLETE = /^UNVERIFIED: the source list is incomplete/;
+  const snapFacts = new Map(SNAPSHOT.tasks.map((t) => [t.taskId, t]));
+
+  // Each runs on the committed file AND on the builder's output, so a code change is caught by
+  // behaviour, not only by the digest pin.
+  const BOTH: [string, Manifest][] = [
+    ["the committed manifest", MANIFEST],
+    ["the builder's output", buildManifest(SNAPSHOT)],
+  ];
+
+  it.each(BOTH)("snapshot /1: in %s no source list is complete and none is 'none'", (_n, m) => {
+    expect(SNAPSHOT.schema).toBe(P_V2_SNAPSHOT_SCHEMA_V1);
+    for (const t of m.tasks) {
       expect(t.assets.taskConfigLicence).toContain("Apache-2.0");
       expect(t.assets.taskConfigLicence).toContain(OSWORLD_LICENSE_SHA256);
-      if (t.assets.sources.length === 0) expect(t.assets.fileLicence).toMatch(/^none/);
-      else expect(t.assets.fileLicence).toMatch(/^UNVERIFIED/);
+      expect(t.assets.sourcesComplete).toBe(false);
+      expect(t.assets.fileLicence).toMatch(INCOMPLETE);
+      expect(t.assets.fileLicence).not.toMatch(/^none/);
     }
-    const hf = MANIFEST.tasks.filter((t) =>
+    const hf = m.tasks.filter((t) =>
       t.assets.sources.includes("huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"),
     );
     expect(hf).toHaveLength(52);
+    expect(m.counts.goldFileUrlsNotExtracted).toBe(43);
   });
 
-  it("a task with no asset is 'none', one with any asset is UNVERIFIED", () => {
-    const snap = (t: UpstreamTaskFacts): UpstreamSnapshot => ({ ...SNAPSHOT, tasks: [t] });
-    expect(buildManifest(snap(facts({ urlSources: [] }))).tasks[0]?.assets.fileLicence).toMatch(
-      /^none/,
+  it.each(BOTH)("in %s every cloud_file or cache_file getter is named not extracted", (_n, m) => {
+    for (const t of m.tasks) {
+      const getters = (snapFacts.get(t.taskId) as UpstreamTaskFacts).getterTypes;
+      const want = getters
+        .filter((g) => g === "cloud_file" || g === "cache_file")
+        .map((g) => `GOLD_FILE_URLS_NOT_EXTRACTED:${g}`);
+      expect(t.assets.notExtracted, t.taskId).toEqual(want);
+    }
+    const byId = (id: string) => m.tasks.find((t) => t.taskId === id);
+    // Round-1 verifier B2: this task has a cloud_file getter and was recorded as asset-free.
+    const dd = byId("dd60633f-2c72-42ba-8547-6f2c8cb0fdb0");
+    expect(dd?.assets.notExtracted).toEqual(["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"]);
+    expect(dd?.assets.fileLicence).toMatch(INCOMPLETE);
+    // Same pattern through a cache_file getter.
+    const e1 = byId("e1fc0df3-c8b9-4ee7-864c-d0b590d3aa56");
+    expect(e1?.assets.notExtracted).toEqual(["GOLD_FILE_URLS_NOT_EXTRACTED:cache_file"]);
+    expect(e1?.assets.fileLicence).toMatch(INCOMPLETE);
+  });
+
+  it("only a /2 snapshot can record 'none'; /1 and unknown schemas stay incomplete", () => {
+    const snap = (t: UpstreamTaskFacts, schema: string): UpstreamSnapshot =>
+      ({ ...SNAPSHOT, schema, tasks: [t] }) as UpstreamSnapshot;
+    const noUrl = facts({ urlSources: [], getterTypes: ["vm_file", "rule"] });
+    const v2 = buildManifest(snap(noUrl, P_V2_SNAPSHOT_SCHEMA)).tasks[0];
+    expect(v2?.assets).toMatchObject({ sourcesComplete: true, notExtracted: [] });
+    expect(v2?.assets.fileLicence).toMatch(/^none/);
+    expect(buildManifest(snap(base, P_V2_SNAPSHOT_SCHEMA)).tasks[0]?.assets.fileLicence).toMatch(
+      /^UNVERIFIED: no per-file licence/,
     );
-    expect(buildManifest(snap(base)).tasks[0]?.assets.fileLicence).toMatch(/^UNVERIFIED/);
+    for (const schema of [P_V2_SNAPSHOT_SCHEMA_V1, "myco.p-v2.upstream-snapshot/9"]) {
+      const m = buildManifest(snap(noUrl, schema));
+      expect(m.tasks[0]?.assets.sourcesComplete).toBe(false);
+      expect(m.tasks[0]?.assets.fileLicence).toMatch(INCOMPLETE);
+      expect(m.counts.sourcesComplete).toBe(0);
+    }
+    const gold = buildManifest(snap(facts({ urlSources: [] }), P_V2_SNAPSHOT_SCHEMA_V1));
+    expect(gold.tasks[0]?.assets.notExtracted).toEqual(["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"]);
+    expect(gold.counts.goldFileUrlsNotExtracted).toBe(1);
+  });
+
+  it("the pin values copied into p-v2-select.ts equal src/benchmark/upstream/pins.ts", () => {
+    expect(OSWORLD_COMMIT).toBe(OSWORLD_PIN.commit);
+    expect(OSWORLD_LICENSE_SHA256).toBe(OSWORLD_PIN.licenseSha256);
+    expect(OSWORLD_REPO).toBe(OSWORLD_PIN.repo);
+    expect(OSWORLD_LICENSE).toBe(OSWORLD_PIN.license);
   });
 });
 
@@ -272,7 +331,7 @@ describe("extraction from a checkout (filesystem only, fake checkout)", () => {
   mkdirSync(join(dir, "evaluation_examples/examples/multi_apps"), { recursive: true });
   writeFileSync(
     join(dir, "evaluation_examples/test_all.json"),
-    JSON.stringify({ multi_apps: ["b", "a"], libreoffice_calc: ["zz"] }),
+    JSON.stringify({ multi_apps: ["b", "a", "c"], libreoffice_calc: ["zz"] }),
   );
   const a = {
     related_apps: ["libreoffice_calc", "os"],
@@ -285,22 +344,46 @@ describe("extraction from a checkout (filesystem only, fake checkout)", () => {
           ],
         },
       },
-      { type: "execute", parameters: { command: ["/bin/bash", "-c", "nautilus ."] } },
+      {
+        type: "execute",
+        parameters: {
+          command: ["/bin/bash", "-c", "wget -q https://cmd.example/dl/h.csv; nautilus ."],
+        },
+      },
       { type: "launch", parameters: { command: "libreoffice --calc /p" } },
     ],
     evaluator: {
-      func: ["compare_table", "check_list"],
-      result: [{ type: "vm_file" }, { type: "vm_command_line" }],
-      expected: {
-        type: "cloud_file",
-        url: "https://huggingface.co/datasets/x/y/resolve/main/g.xlsx",
-      },
+      func: ["compare_table", "check_list", "compare_table"],
+      result: [{ type: "vm_file", path: "/home/user/out.xlsx" }, { type: "vm_command_line" }],
+      // Upstream's shapes: a cloud_file getter carries its URL in `path`, a string or a list;
+      // so does a cache_file getter. None of them has a `url` member.
+      expected: [
+        { type: "cloud_file", path: "https://gold.example/files/one/g.xlsx", dest: "g.xlsx" },
+        {
+          type: "cloud_file",
+          path: ["https://gold2.example/a/b/c/d.docx", "https://gold3.example/e.pptx"],
+          dest: ["d.docx", "e.pptx"],
+          multi: true,
+        },
+        { type: "cache_file", path: "https://cache.example/k/v.json." },
+      ],
     },
   };
   const b = { related_apps: ["chrome"], config: [], evaluator: { func: "infeasible" } };
+  // The round-1 B2 shape: no config download, the only asset is the gold file in `path`.
+  const c = {
+    related_apps: ["libreoffice_writer"],
+    config: [],
+    evaluator: {
+      func: "compare_docx_files",
+      result: { type: "vm_file", path: "/home/user/x.docx" },
+      expected: { type: "cloud_file", path: "https://gold.example/only/x.docx" },
+    },
+  };
   const aText = JSON.stringify(a);
   writeFileSync(join(dir, "evaluation_examples/examples/multi_apps/a.json"), aText);
   writeFileSync(join(dir, "evaluation_examples/examples/multi_apps/b.json"), JSON.stringify(b));
+  writeFileSync(join(dir, "evaluation_examples/examples/multi_apps/c.json"), JSON.stringify(c));
 
   it("refuses a checkout whose LICENSE is not the pinned one", () => {
     expect(() => extractSnapshot(dir)).toThrow(/^LICENSE_MISMATCH/);
@@ -308,7 +391,8 @@ describe("extraction from a checkout (filesystem only, fake checkout)", () => {
 
   it("reads multi_apps in test_all order and extracts each config's facts", () => {
     const s = extractSnapshot(dir, licenceSha);
-    expect(s.tasks.map((t) => t.taskId)).toEqual(["b", "a"]);
+    expect(s.schema).toBe(P_V2_SNAPSHOT_SCHEMA);
+    expect(s.tasks.map((t) => t.taskId)).toEqual(["b", "a", "c"]);
     const fa = s.tasks[1] as UpstreamTaskFacts;
     expect(fa).toEqual({
       taskId: "a",
@@ -317,11 +401,34 @@ describe("extraction from a checkout (filesystem only, fake checkout)", () => {
       relatedApps: ["libreoffice_calc", "os"],
       configStepTypes: ["download", "execute", "launch"],
       launchedPrograms: ["/bin/bash", "libreoffice"],
-      urlSources: ["huggingface.co/datasets/x/y"],
-      getterTypes: ["cloud_file", "vm_command_line", "vm_file"],
-      evaluatorFuncs: ["compare_table", "check_list"],
+      urlSources: [
+        "cache.example/k/v.json",
+        "cmd.example/dl/h.csv",
+        "gold.example/files/one/g.xlsx",
+        "gold2.example/a/b/c",
+        "gold3.example/e.pptx",
+        "huggingface.co/datasets/x/y",
+      ],
+      getterTypes: ["cache_file", "cloud_file", "vm_command_line", "vm_file"],
+      evaluatorFuncs: ["compare_table", "check_list", "compare_table"],
     });
-    expect(buildManifest(s).tasks.map((t) => t.taskId)).toEqual(["a"]);
+    const m = buildManifest(s);
+    expect(m.tasks.map((t) => t.taskId)).toEqual(["a", "c"]);
+    for (const t of m.tasks) {
+      expect(t.assets.sourcesComplete).toBe(true);
+      expect(t.assets.notExtracted).toEqual([]);
+      expect(t.assets.fileLicence).toMatch(/^UNVERIFIED: no per-file licence/);
+    }
+    expect(m.counts).toMatchObject({ sourcesComplete: 2, goldFileUrlsNotExtracted: 0 });
+  });
+
+  it("a gold file named only in a cloud_file path is a source, never 'no asset'", () => {
+    const s = extractSnapshot(dir, licenceSha);
+    expect(s.tasks[2]?.urlSources).toEqual(["gold.example/only/x.docx"]);
+    const c = buildManifest(s).tasks[1];
+    expect(c?.taskId).toBe("c");
+    expect(c?.assets.sources).toEqual(["gold.example/only/x.docx"]);
+    expect(c?.assets.fileLicence).not.toMatch(/^none/);
   });
 
   it("refuses a test_all.json whose multi_apps is not a list of ids", () => {

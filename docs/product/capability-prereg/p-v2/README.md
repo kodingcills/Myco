@@ -14,7 +14,8 @@ Nothing has run under it, and no result is claimed. `p-v1` (`../p-v1/`) is kept 
 - `upstream-snapshot.json`: facts read from OSWorld at the pin for all 101 `multi_apps` ids in
   `evaluation_examples/test_all.json` order: each task config's path and SHA-256, raw
   `related_apps`, config step types, launched programs, URL sources, evaluator getters and
-  functions. It records the SHA-256 of `test_all.json` and of `LICENSE`.
+  functions. It records the SHA-256 of `test_all.json` and of `LICENSE`. The committed file is
+  schema `/1` (URL sources from `url` members only); `snapshot` now writes schema `/2`.
 - `tasks.json`: the selected tasks, built from the snapshot by
   `src/benchmark/p-v2-select.ts`. Never edit it by hand: `check` rebuilds it and refuses drift.
 
@@ -42,9 +43,16 @@ listed as a pending ruling: it cannot reach 5 discordant tasks with useful power
   getter is on #741's fleet image (LibreOffice only; no terminal, file manager, browser or mail
   client). Anything else, or anything unknown, is `vm` with one reason code per cause. 4 tasks
   are `fleet`, 52 are `vm`. Fleet placement is eligibility only: #741's parity check has not run.
-- **Licence.** Task configs are Apache-2.0 (OSWorld's LICENSE at the pin). Asset files come from
-  `huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache` (52 tasks) and one live web page
-  (`scholar.google.com`). No per-file licence is stated at the pin, so every asset file is
+- **Licence.** Task configs are Apache-2.0 (OSWorld's LICENSE at the pin). The committed
+  snapshot is schema `/1`: its extractor read only members named `url`, so it misses the
+  gold-file URL a `cloud_file` or `cache_file` getter names in its `path`. `tasks.json`
+  therefore marks every task's source list incomplete (`sourcesComplete: false`), names each
+  unextracted gold-file getter (`notExtracted`: 43 of 56 tasks, 42 `cloud_file` and 2
+  `cache_file`) and records no task as having no asset. The URLs it does hold are config
+  downloads from `huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache` (52 tasks) and one
+  live web page (`scholar.google.com`); the gold files' hosts are not established until the
+  snapshot is re-extracted at the pin with the `/2` extractor (every URL in the task config;
+  listed as required work). No per-file licence is stated at the pin, so every asset file is
   recorded `UNVERIFIED`, under #741's pending `asset-license` ruling. No asset was downloaded.
 
 ## Arms, grading and the bar
@@ -53,7 +61,8 @@ listed as a pending ruling: it cannot reach 5 discordant tasks with useful power
 checkpoints plus one retry from the last verified checkpoint). **Both are graded on the end
 state by OSWorld's own evaluator** (`DesktopEnv.evaluate()` at the pin); a pass is a score of
 exactly 1.0. The pack carries that score as `upstreamScore`. Turning upstream's `result.txt` into
-it is #741 / #818's `r1-grade.ts`, which is not on main.
+it is the run harness's job, through `src/benchmark/upstream/r1-grade.ts` (on main since #818).
+The p-v2 modules do not import it and read no `result.txt` themselves.
 
 The bar is `capability-spec-2.md` §P lines 326-331, as written: (1) exact one-sided McNemar on
 verified, p ≤ 0.05 with at least 5 discordant tasks; (2) only if 1 is shown, steps per verified

@@ -224,6 +224,7 @@ describe("both arms graded on the end state by OSWorld's evaluator (pass iff exa
 
   it.each([
     ["score above 1", { upstreamScore: 1.5 }],
+    ["score below 0", { upstreamScore: -0.5 }],
     ["score missing", { upstreamScore: null }],
     ["gate not called after a done claim", { gateEnd: "not-called" }],
     ["B+P without a final checkpoint", { finalCheckpoint: undefined }],
@@ -280,6 +281,60 @@ describe("the bar of capability-spec-2 §P, as written", () => {
     expect(r.decision).toBe("not-shown");
   });
 
+  // Round-1 verifier B3: each threshold of the bar is executed by a pack on each side of it,
+  // so a mutated alpha or ratio bound fails a behavioural test, not only the digest pin.
+  /** B+P verifies tasks [0, pOnly) plus [20, 20 + both); B verifies [pOnly, pOnly + bOnly) plus the same shared ones. */
+  const discordant = (pOnly: number, bOnly: number, both = 5) =>
+    trials((id, arm) => {
+      const k = IDS.indexOf(id);
+      const shared = k >= 20 && k < 20 + both;
+      const mine = arm === "B+P" ? k < pOnly : k >= pOnly && k < pOnly + bOnly;
+      return { verified: shared || mine, steps: 10 };
+    });
+
+  it("alpha: 6 vs 1 discordant (p = 0.0625, just above 0.05) is not shown", () => {
+    const r = analyzePV2Pack(RATIFIED, pack(discordant(6, 1)), HASH);
+    expect(r.component1).toMatchObject({ pOnly: 6, bOnly: 1, discordant: 7, shown: false });
+    expect(r.component1?.p).toBeCloseTo(0.0625, 10);
+    expect(r.component2?.computed).toBe(false);
+    expect(r.reasons).toEqual(["COMPONENT1_NOT_SHOWN"]);
+    expect(r.decision).toBe("not-shown");
+  });
+
+  it("alpha: 5 vs 0 discordant (p = 0.03125, below 0.05, exactly the minimum 5) is shown", () => {
+    const r = analyzePV2Pack(RATIFIED, pack(discordant(5, 0)), HASH);
+    expect(r.component1).toMatchObject({ pOnly: 5, bOnly: 0, discordant: 5, shown: true });
+    expect(r.component1?.p).toBeCloseTo(0.03125, 10);
+    expect(r.component2?.computed).toBe(true);
+  });
+
+  /** B+P verifies 40 tasks in `pSteps` each; B verifies 20 of them in 10 steps each. */
+  const ratioPack = (pSteps: number) =>
+    trials((id, arm) => {
+      const k = IDS.indexOf(id);
+      return arm === "B+P" ? { verified: k < 40, steps: pSteps } : { verified: k < 20, steps: 10 };
+    });
+
+  it.each([
+    [19, 1.1, 1.5, false],
+    [16, 1.0, 1.05, false],
+    [15, 0.9, 1.0, true],
+  ])(
+    "ratio bound: B+P %i steps gives an upper bound in (%f, %f); shown = %s",
+    (pSteps, lo, hi, shown) => {
+      const r = analyzePV2Pack(RATIFIED, pack(ratioPack(pSteps)), HASH);
+      expect(r.component1?.shown).toBe(true);
+      const upper = r.component2?.upper95 as number;
+      expect(upper).toBeGreaterThan(lo);
+      expect(upper).toBeLessThan(hi);
+      // The point estimate is below 1 in every case: the bound, not the ratio, decides.
+      expect(r.component2?.ratio as number).toBeLessThan(1);
+      expect(r.component2).toMatchObject({ computed: true, shown });
+      expect(r.decision).toBe(shown ? "shown" : "not-shown");
+      expect(r.reasons).toEqual(shown ? [] : ["COMPONENT2_NOT_SHOWN"]);
+    },
+  );
+
   it("the same pack with the arms swapped is not shown (one-sided)", () => {
     const swapped = trials((id, arm) => {
       const k = IDS.indexOf(id);
@@ -300,6 +355,20 @@ describe("design checks", () => {
       i === 0 ? { ...t, ordinal: 1 } : i === 1 ? { ...t, ordinal: 0 } : t,
     );
     expect(analyzePV2Pack(RATIFIED, pack(swapped), HASH).decision).toBe("incomplete");
+  });
+
+  it.each([
+    ["assignment", "DESIGN: no assignment seed"],
+    ["bootstrap", "DESIGN: no bootstrap seed"],
+  ])("a missing %s seed is incomplete, nothing computed", (which, reason) => {
+    const seeds = { ...RATIFIED.seeds, [which]: null };
+    const p = { ...RATIFIED, seeds };
+    const h = pV2PreregHash(p);
+    const r = analyzePV2Pack(p, pack(WIN, { preregSha256: h }), h);
+    expect(r.decision).toBe("incomplete");
+    expect(r.exitCode).toBe(1);
+    expect(r.reasons).toEqual([reason]);
+    expect(r.component1).toBeUndefined();
   });
 
   it("another task set or manifest digest is refused", () => {

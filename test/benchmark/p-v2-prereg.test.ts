@@ -2,7 +2,7 @@
  * Track P p-v2 (draft, #858): what the pre-registration file itself must say, and that p-v1 is
  * kept. Reads committed files only.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { preregHash as pV1Hash } from "../../src/benchmark/cross-app-prereg.ts";
@@ -74,6 +74,26 @@ describe("arms, grading, oracles, analysis", () => {
     expect(PV2.arms.grading).toContain("Both arms are graded on the END STATE");
     expect(PV2.arms.grading).toContain("DesktopEnv.evaluate()");
     expect(PV2.arms.grading).toContain("exactly 1.0");
+  });
+
+  it("the result.txt reader it names is on main, and nothing claims it is not", () => {
+    // Round-1 verifier B1: r1-grade.ts landed with #818; the draft said it was not on main.
+    const R1_GRADE = "src/benchmark/upstream/r1-grade.ts";
+    expect(existsSync(join(ROOT, R1_GRADE))).toBe(true);
+    expect(read(R1_GRADE)).toContain("export function gradeR1Example(");
+    expect(PV2.arms.grading).toContain(R1_GRADE);
+    for (const p of [
+      "docs/product/capability-prereg/p-v2/prereg.json",
+      "docs/product/capability-prereg/p-v2/README.md",
+      "src/benchmark/p-v2-analysis.ts",
+    ])
+      expect(read(p).replace(/\s+/g, " "), p).not.toMatch(/not on main/i);
+  });
+
+  it("the pending list carries #741's pass threshold and the #954 track-P question", () => {
+    const pending = PV2.leadRulingPending.join("\n");
+    expect(pending).toMatch(/pass threshold/);
+    expect(pending).toMatch(/#954/);
   });
 
   it("checkpoint oracles are required work, each needing an R5 self-test", () => {

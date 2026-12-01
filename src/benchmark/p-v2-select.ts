@@ -10,6 +10,11 @@
  *    and launched programs, the URL sources it names, its evaluator getter types and
  *    functions. `extractSnapshot` builds it from a local checkout (filesystem only, no
  *    network); the snapshot records the SHA-256 of `test_all.json` and of `LICENSE`.
+ *    Snapshot schema `/2` (this extractor) records every http(s) URL in any string of the task
+ *    config, so a gold file named by a `cloud_file` or `cache_file` getter's `path` is
+ *    included. A `/1` snapshot (the earlier extractor) read only members named `url` and so
+ *    misses those gold files: `buildManifest` marks its source lists incomplete and never
+ *    records "no asset" from it (fail closed).
  *  - `tasks.json`: `buildManifest(snapshot)`, the selected tasks. It is never edited by hand;
  *    the test rebuilds it from the snapshot and requires byte equality.
  *
@@ -33,7 +38,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJson } from "./cross-app-prereg.ts";
 
-export const P_V2_SNAPSHOT_SCHEMA = "myco.p-v2.upstream-snapshot/1" as const;
+/** What `extractSnapshot` writes: every URL in any string of the task config. */
+export const P_V2_SNAPSHOT_SCHEMA = "myco.p-v2.upstream-snapshot/2" as const;
+/** The earlier extractor's schema: only members named `url` were read (gold files missed). */
+export const P_V2_SNAPSHOT_SCHEMA_V1 = "myco.p-v2.upstream-snapshot/1" as const;
+export type SnapshotSchema = typeof P_V2_SNAPSHOT_SCHEMA | typeof P_V2_SNAPSHOT_SCHEMA_V1;
 export const P_V2_MANIFEST_SCHEMA = "myco.p-v2.tasks/1" as const;
 export const P_V2_TASK_SET = "osworld-multi-apps-lo-v1" as const;
 export const P_V2_DIR = "docs/product/capability-prereg/p-v2";
@@ -103,7 +112,11 @@ export interface UpstreamTaskFacts {
   readonly configStepTypes: readonly string[];
   /** Distinct programs launched by launch/execute/command steps (first token), sorted. */
   readonly launchedPrograms: readonly string[];
-  /** Distinct URL sources named anywhere in the task file: host plus up to 3 path segments. */
+  /**
+   * Distinct URL sources (host plus up to 3 path segments). Schema `/2`: every http(s) URL in
+   * any string of the task config, gold files (`cloud_file` / `cache_file` `path`) included.
+   * Schema `/1`: only members named `url`, so gold-file URLs are missing.
+   */
   readonly urlSources: readonly string[];
   /** Distinct evaluator getter types (result and expected), sorted. */
   readonly getterTypes: readonly string[];
@@ -112,7 +125,7 @@ export interface UpstreamTaskFacts {
 }
 
 export interface UpstreamSnapshot {
-  readonly schema: typeof P_V2_SNAPSHOT_SCHEMA;
+  readonly schema: SnapshotSchema;
   readonly upstream: {
     readonly repo: string;
     readonly commit: string;
@@ -138,6 +151,10 @@ export interface ManifestTask {
   readonly placement: { readonly target: Placement; readonly reasons: readonly string[] };
   readonly assets: {
     readonly sources: readonly string[];
+    /** True only when the snapshot's extractor records every URL (schema `/2`). */
+    readonly sourcesComplete: boolean;
+    /** One code per gold-file getter whose URL the snapshot did not extract (`/1` only). */
+    readonly notExtracted: readonly string[];
     readonly taskConfigLicence: string;
     readonly fileLicence: string;
   };
@@ -166,6 +183,10 @@ export interface Manifest {
     readonly perLibreOfficeApp: Readonly<Record<string, number>>;
     readonly multipleLibreOfficeApps: number;
     readonly perPlacement: Readonly<Record<Placement, number>>;
+    /** Selected tasks whose source list is complete (every task under a `/2` snapshot). */
+    readonly sourcesComplete: number;
+    /** Selected tasks with a gold-file getter whose URL is not in the snapshot (`/1`). */
+    readonly goldFileUrlsNotExtracted: number;
   };
   readonly checkpointOracleFamilies: readonly CheckpointOracleFamily[];
   readonly tasks: readonly ManifestTask[];
@@ -262,8 +283,18 @@ export function checkpointOracles(t: UpstreamTaskFacts): string[] {
 
 const ASSET_FILE_LICENCE_UNVERIFIED =
   "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)";
+const ASSET_SOURCES_INCOMPLETE =
+  "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded";
 
-function manifestTask(t: UpstreamTaskFacts): ManifestTask {
+/** Evaluator getters whose `path` names a gold file fetched from a URL (upstream's getters). */
+export const GOLD_FILE_GETTERS: ReadonlySet<string> = new Set(["cloud_file", "cache_file"]);
+
+function manifestTask(t: UpstreamTaskFacts, sourcesComplete: boolean): ManifestTask {
+  const notExtracted = sourcesComplete
+    ? []
+    : t.getterTypes
+        .filter((g) => GOLD_FILE_GETTERS.has(g))
+        .map((g) => `GOLD_FILE_URLS_NOT_EXTRACTED:${g}`);
   const libreOfficeApps = sortedUnique(
     t.relatedApps.map(libreOfficeApp).filter((a): a is string => a !== null),
   );
@@ -281,9 +312,14 @@ function manifestTask(t: UpstreamTaskFacts): ManifestTask {
     placement: placement(t),
     assets: {
       sources: [...t.urlSources],
+      sourcesComplete,
+      notExtracted,
       taskConfigLicence: `${OSWORLD_LICENSE} (OSWorld LICENSE at the pin, sha256 ${OSWORLD_LICENSE_SHA256})`,
-      fileLicence:
-        t.urlSources.length === 0 ? "none: the task names no asset" : ASSET_FILE_LICENCE_UNVERIFIED,
+      fileLicence: !sourcesComplete
+        ? ASSET_SOURCES_INCOMPLETE
+        : t.urlSources.length === 0
+          ? "none: the task names no asset"
+          : ASSET_FILE_LICENCE_UNVERIFIED,
     },
     checkpointOracles: checkpointOracles(t),
   };
@@ -300,7 +336,8 @@ export const jsonDigest = (v: unknown): string => sha256Hex(canonicalJson(v));
 
 /** The manifest of the selected tasks, in the snapshot's (upstream's) order. */
 export function buildManifest(snapshot: UpstreamSnapshot): Manifest {
-  const tasks = snapshot.tasks.filter(isSelected).map(manifestTask);
+  const complete = snapshot.schema === P_V2_SNAPSHOT_SCHEMA;
+  const tasks = snapshot.tasks.filter(isSelected).map((t) => manifestTask(t, complete));
   const perApp: Record<string, number> = {};
   for (const t of tasks) for (const a of t.libreOfficeApps) perApp[a] = (perApp[a] ?? 0) + 1;
   const famCount: Record<string, number> = {};
@@ -324,6 +361,8 @@ export function buildManifest(snapshot: UpstreamSnapshot): Manifest {
         fleet: tasks.filter((t) => t.placement.target === "fleet").length,
         vm: tasks.filter((t) => t.placement.target === "vm").length,
       },
+      sourcesComplete: tasks.filter((t) => t.assets.sourcesComplete).length,
+      goldFileUrlsNotExtracted: tasks.filter((t) => t.assets.notExtracted.length > 0).length,
     },
     checkpointOracleFamilies: Object.keys(famCount)
       .sort()
@@ -347,13 +386,18 @@ function programOf(command: unknown): string | null {
   return null;
 }
 
+const URL_IN_TEXT = /https?:\/\/[^\s"'<>()[\]{}\\]+/g;
+
+/**
+ * Every http(s) URL in any string anywhere in a parsed task config: download `url`s, a
+ * `cloud_file` / `cache_file` getter's `path` (a string or a list), URLs inside commands, rules
+ * and the instruction. Keys are not read. Over-inclusion only adds sources (fail closed).
+ */
 function* urlStrings(v: unknown): Generator<string> {
-  if (Array.isArray(v)) for (const x of v) yield* urlStrings(x);
-  else if (isRecord(v))
-    for (const [k, x] of Object.entries(v)) {
-      if (k === "url" && typeof x === "string") yield x;
-      else yield* urlStrings(x);
-    }
+  if (typeof v === "string")
+    for (const m of v.matchAll(URL_IN_TEXT)) yield m[0].replace(/[.,;:!?]+$/, "");
+  else if (Array.isArray(v)) for (const x of v) yield* urlStrings(x);
+  else if (isRecord(v)) for (const x of Object.values(v)) yield* urlStrings(x);
 }
 
 /** `host/seg1/seg2/seg3` (no query, no fragment); null for anything that is not http(s). */

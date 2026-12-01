@@ -6,7 +6,9 @@
  * checkpoints plus one retry from the last verified checkpoint), are graded on the END STATE
  * by OSWorld's own evaluator (`DesktopEnv.evaluate()` at the pin). A trial row carries the
  * score upstream wrote (`upstreamScore`); a pass is exactly 1. Reading `result.txt` into that
- * field is #741 / #818's `r1-grade.ts`, which is not on main: nothing here reads it.
+ * field is the run harness's job, through `src/benchmark/upstream/r1-grade.ts` (on main since
+ * #818: it reads the score upstream wrote and maps exactly 1.0 to a pass). This module does
+ * not import it (p-v2 imports nothing under `upstream/`) and reads no `result.txt` itself.
  *
  * Order, before anything is counted:
  *  1. The shared capability-analysis guard (#716, `src/capability/analysis-guard.ts`) runs
