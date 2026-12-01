@@ -299,7 +299,10 @@ describe("the identity guard (unit, synthetic names)", () => {
   });
 
   it("host identity reads the account name, hostname, home and the identity file", () => {
-    expect(IDENTITY.names).toContain(HOST_NAME);
+    // #609 item 2: the hostname is a `hostnames` entry (never split into parts), not a name.
+    expect(IDENTITY.hostnames).toContain(HOST_NAME);
+    if (HOST_NAME !== HOST_USER && HOST_NAME !== FULL_NAME)
+      expect(IDENTITY.names.includes(HOST_NAME)).toBe(false);
     if (HOST_USER !== "") expect(IDENTITY.names).toContain(HOST_USER);
     expect(IDENTITY.names).toContain(FULL_NAME);
     expect(IDENTITY.homes).toEqual([homedir()]);

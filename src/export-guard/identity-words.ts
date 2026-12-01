@@ -25,10 +25,14 @@
  * match, and with `O'Brien X`, `brien_t`. The whole word stays a needle beside its parts, so a
  * word whose parts are each under 3 characters (`Al-Li X`: `alli`) is still looked for, as before
  * #609: the split only adds needles. So does the word with its separators removed, which differs
- * from the whole word only for `ʼ` (a modifier letter, which the fold keeps). A string without
- * whitespace (a host name or account, `my-box`, `j.smith`) is one word and is matched whole (and
- * by its first dotted label), as before. A word of a configured full name is never exempted (a
- * false refusal at worst, never a leak).
+ * from the whole word only for `ʼ` (a modifier letter, which the fold keeps). A string WITHOUT
+ * whitespace is split the same way (#609 item 2, the strongest reading): with a lone `Jean-Luc`
+ * line configured, `jean_t` matches, and with an account `jean-luc`, `luc_t`. The one exception
+ * is a HOST NAME (class `HOST_NAME_CLASS` on the episode export, track U and release packaging;
+ * Q's `hostnames`): `my-box` or `Tiffanys-MacBook-Pro` stays one word, matched whole (and by its
+ * first dotted label), as before, since it is not a name and its parts are common words (`pro`).
+ * A word or part of a configured string is never exempted (a false refusal at worst, never a
+ * leak).
  *
  * ONE RULE FOR CONFIGURED STRINGS ON EVERY SURFACE (#609 item 1). The fold, the whole-string
  * floor (2), the dotted label and the single-word rule are identical on the episode export,
@@ -83,6 +87,13 @@ export const NAME_APOSTROPHES = "'‘’‛ʼ＇`´′ʻʹʾʿꞌ՚׳";
 /** Part separators inside a word of a full name: any dash, the apostrophes above (#609 item 2). */
 const NAME_PART_SEPARATORS = new RegExp(`[\\p{Pd}${NAME_APOSTROPHES}]+`, "u");
 
+/**
+ * The entry class of a host name on the episode export, track U and release packaging: the one
+ * source whose whitespace-free form is NOT split on dashes and apostrophes (`identityNeedles`'
+ * `hostName`). Every other entry (an identity-file line, an account) is (#609 item 2).
+ */
+export const HOST_NAME_CLASS = "hostname";
+
 /** Full Unicode case folding by round trip (see the module comment). */
 export function caseFold(text: string): string {
   let cur = text.normalize("NFKC");
@@ -101,11 +112,13 @@ export function identityFold(text: string): string {
 
 /**
  * The folded needles for one configured string: the whole string and its first dotted label
- * when each has at least `wholeMin` folded characters, and, when the string has several
- * whitespace-separated words, each word and each part of a word (split on dashes and
- * apostrophes) of at least `IDENTITY_WORD_MIN_CHARS` folded characters. Never printed.
+ * when each has at least `wholeMin` folded characters, and each whitespace-separated word and
+ * each part of a word (split on dashes and apostrophes) of at least `IDENTITY_WORD_MIN_CHARS`
+ * folded characters (#609 item 2: a lone `Jean-Luc` gives `jean` and `luc`). For a `hostName`
+ * the words and parts are looked for only when it has several whitespace-separated words, so
+ * `my-box` is matched whole only. Never printed.
  */
-export function identityNeedles(raw: string, wholeMin: number): string[] {
+export function identityNeedles(raw: string, wholeMin: number, hostName = false): string[] {
   const out: string[] = [];
   const add = (f: string, min: number) => {
     if (f.length >= min && !out.includes(f)) out.push(f);
@@ -114,7 +127,7 @@ export function identityNeedles(raw: string, wholeMin: number): string[] {
   const label = raw.split(".")[0];
   if (label !== undefined && label !== raw) add(identityFold(label), wholeMin);
   const words = raw.trim().split(/\s+/);
-  if (words.length > 1)
+  if (words.length > 1 || !hostName)
     for (const w of words) {
       // The whole word (#603's rule, so `Al-Li` is still looked for as `alli`), the word with its
       // separators removed (`ʼ` is a letter the fold keeps, so `Qjʼwv` also gives `qjwv`), and
@@ -133,11 +146,13 @@ export type IdentityPair = readonly [string, string];
  * by the list object (a WeakMap: nothing outlives the caller's list) but VALID ONLY FOR THE
  * CONTENT it was built from: the configured strings are kept beside the needles and compared on
  * every use, so a list mutated after first use (an entry pushed, replaced or removed) is
- * recomputed, never matched against stale needles (round-1 nit 1 on #603).
+ * recomputed, never matched against stale needles (round-1 nit 1 on #603). The classes are kept
+ * and compared too: an entry whose class alone changes (to or from `HOST_NAME_CLASS`)
+ * changes its needles (#609 item 2).
  */
 const NEEDLES = new WeakMap<
   readonly IdentityPair[],
-  { min: number; raws: string[]; needles: string[][] }
+  { min: number; classes: string[]; raws: string[]; needles: string[][] }
 >();
 function needlesOf(entries: readonly IdentityPair[], wholeMin: number): string[][] {
   const hit = NEEDLES.get(entries);
@@ -145,19 +160,23 @@ function needlesOf(entries: readonly IdentityPair[], wholeMin: number): string[]
     hit !== undefined &&
     hit.min === wholeMin &&
     hit.raws.length === entries.length &&
-    hit.raws.every((r, i) => r === entries[i]?.[1])
+    hit.raws.every((r, i) => r === entries[i]?.[1] && hit.classes[i] === entries[i]?.[0])
   )
     return hit.needles;
+  const classes = entries.map(([cls]) => cls);
   const raws = entries.map(([, raw]) => raw);
-  const needles = raws.map((raw) => identityNeedles(raw, wholeMin));
-  NEEDLES.set(entries, { min: wholeMin, raws, needles });
+  const needles = entries.map(([cls, raw]) =>
+    identityNeedles(raw, wholeMin, cls === HOST_NAME_CLASS),
+  );
+  NEEDLES.set(entries, { min: wholeMin, classes, raws, needles });
   return needles;
 }
 
 /**
  * The indices (in order) of every entry `value` holds: the folded value contains one of the
- * entry's needles (`identityNeedles`: whole string, first dotted label, words of 3+ characters).
- * Every surface passes `IDENTITY_WHOLE_MIN_CHARS` as `wholeMin`.
+ * entry's needles (`identityNeedles`: whole string, first dotted label, words and word parts of
+ * 3+ characters; an entry of class `HOST_NAME_CLASS` is a `hostName`). Every surface
+ * passes `IDENTITY_WHOLE_MIN_CHARS` as `wholeMin`.
  */
 export function heldEntries(
   value: string,

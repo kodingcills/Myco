@@ -62,8 +62,21 @@ describe("D1 with node:os mocked to a developer's Mac", () => {
   it("the mock is in effect", () => {
     const id = hostIdentity();
     expect(id.names).toContain("zqmariela");
-    expect(id.names).toContain("Zqmariela-MacBook-Pro.local");
+    // #609 item 2: the hostname is a `hostnames` entry, matched whole, never split into parts.
+    expect(id.hostnames).toEqual(["Zqmariela-MacBook-Pro.local"]);
+    expect(id.names).toEqual(["zqmariela"]);
     expect(id.homes).toEqual(["/Users/zqmariela"]);
+  });
+
+  it("#609 item 2: the Mac hostname's parts (`MacBook`, `Pro`) are not refused, its whole is", () => {
+    // A hostname is not a name: splitting it on dashes would refuse every value with `pro` in it.
+    for (const value of ["zq-pro-trial", "zq-macbook-run"]) {
+      const b = assembleProofBundle(runFor(value), EMPTY);
+      expect(b.run.runId, value).toBe(value);
+    }
+    // The whole hostname and its first DNS label stay needles (also pinned by PLANTS above).
+    const b = assembleProofBundle(runFor("zqmariela-macbook-pro-1"), EMPTY);
+    expect(b.run.runId).toBe(hashedId("zqmariela-macbook-pro-1"));
   });
 
   const writers: ReadonlyArray<

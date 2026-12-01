@@ -14,8 +14,9 @@
  * #609 (follow-ups from #603), booleans `[episode, U, release, Q]`:
  *  - item 1: one rule for configured strings on every surface (whole from 2, first dotted label
  *    from 2, words of 3+); only the HOST sources differ (Q adds generic accounts);
- *  - item 2: in a name with whitespace, hyphens and apostrophes also split words (the whole
- *    word stays a needle);
+ *  - item 2: hyphens and apostrophes also split words (the whole word stays a needle); in the
+ *    strongest reading, a string WITHOUT whitespace too (a lone `Jean-Luc` line, an account),
+ *    except a host name, which stays one word;
  *  - nothing refused before can now pass: every needle of main's rule (a frozen copy) is covered
  *    by a new one, over 3,000 fuzzed names, and no line with a needle is dropped at the source;
  *  - item 3: one `GENERIC_ACCOUNTS`, in `src/export-guard`, re-exported; any other copy in `src`
@@ -44,6 +45,7 @@ import {
 } from "../../src/episode/identity.ts";
 import {
   GENERIC_ACCOUNTS,
+  HOST_NAME_CLASS,
   heldEntries,
   IDENTITY_WHOLE_MIN_CHARS,
   type IdentityPair,
@@ -72,6 +74,8 @@ const FULL = `${FIRST} ${LAST}`;
 interface Config {
   readonly lines?: readonly string[];
   readonly account?: string;
+  /** A host name source (no dots, 4+ characters): each surface's own host-name entry. */
+  readonly host?: string;
 }
 type Verdicts = [boolean, boolean, boolean, boolean];
 const ALL: Verdicts = [true, true, true, true];
@@ -84,12 +88,13 @@ function surfaces(value: string, cfg: Config): Verdicts {
   const eEntries = identityEntries({
     identityFile: file,
     users: cfg.account === undefined ? [] : [cfg.account],
+    hosts: cfg.host === undefined ? [] : [cfg.host],
   });
   const episode = eJoined({ task: { taskSetVersion: value } }, eEntries).length > 0;
   // Track U: the same configuration through its hygiene options.
   const hygiene = {
     hostIdentity: false,
-    identity: { user: cfg.account ?? "zz", host: "zz" },
+    identity: { user: cfg.account ?? "zz", host: cfg.host ?? "zz" },
     ...(file === undefined ? {} : { identityFile: file }),
   };
   const uStrings = identityStrings(hygiene);
@@ -97,11 +102,12 @@ function surfaces(value: string, cfg: Config): Verdicts {
   // Release packaging: the same hygiene options; one finding in a file's line refuses the build.
   const bundled = { path: "f.txt", bytes: new TextEncoder().encode(value) };
   const release = scanFile(bundled, releaseEntries({ hygiene }), { hygiene }).length > 0;
-  // Q: every configured string is a name.
+  // Q: every configured string and account is a name; a host name is a `hostnames` entry.
   const q =
     compileIdentity({
       names: [...(cfg.lines ?? []), ...(cfg.account === undefined ? [] : [cfg.account])],
       homes: [],
+      hostnames: cfg.host === undefined ? [] : [cfg.host],
     }).hit(value) !== null;
   return [episode, u, release, q];
 }
@@ -221,10 +227,38 @@ describe("#609 item 2: hyphens and apostrophes split the words of a full name", 
     expect(surfaces(`${two.toLowerCase()}_t`, { lines: [`${two}-${B} ${LAST}`] })).toEqual(NONE);
   });
 
-  it("a string WITHOUT whitespace (a host or account shape) stays one word, as documented", () => {
-    const hostShape = `${A.toLowerCase()}-${B.toLowerCase()}`;
-    expect(surfaces(`${A.toLowerCase()}_t`, { lines: [hostShape] })).toEqual(NONE);
-    expect(surfaces(`${A}${B}7`, { lines: [hostShape] })).toEqual(ALL);
+  it("strongest reading: a lone `A-B` LINE (no whitespace) is split too, on all four", () => {
+    // Before: a configured line without whitespace stayed one word, so `a_t` passed every surface.
+    for (const [i, sep] of [...HYPHENS, ...APOSTROPHES].entries()) {
+      const line = `${A}${sep}${B}`;
+      for (const v of [`${A.toLowerCase()}_t`, `xx${B.toUpperCase()}2`])
+        expect(surfaces(v, { lines: [line] }), `separator ${i}`).toEqual(ALL);
+      // The joined whole stays a needle; a 2-character part is still not looked for alone.
+      expect(surfaces(`${A}${B}7`, { lines: [line] }), `separator ${i}`).toEqual(ALL);
+      const two = ["Z", "k"].join("");
+      expect(surfaces(`${two.toLowerCase()}_t`, { lines: [`${two}${sep}${B}`] })).toEqual(NONE);
+    }
+    // A three-part lone line: every part.
+    const C = ["Qzx", "marc"].join("");
+    for (const v of [`${A}_t`, `${B.toLowerCase()}9`, `xx${C}`])
+      expect(surfaces(v, { lines: [`${A}-${B}'${C}`] })).toEqual(ALL);
+  });
+
+  it("strongest reading: an ACCOUNT without whitespace is split too, on all four", () => {
+    const acct = `${A.toLowerCase()}-${B.toLowerCase()}`;
+    expect(surfaces(`${B.toLowerCase()}_t`, { account: acct })).toEqual(ALL);
+    expect(surfaces(`${A.toLowerCase()}_t`, { account: acct })).toEqual(ALL);
+  });
+
+  it("a HOST NAME without whitespace stays one word (its parts are common words)", () => {
+    const host = `${A}-MacBook-Pro`;
+    // The whole host name is held on all four ...
+    expect(surfaces(`run-${host.toLowerCase()}-1`, { host })).toEqual(ALL);
+    // ... but its parts are not looked for alone on any of them.
+    for (const v of ["macbook_t", "pro_trial", `${A.toLowerCase()}_t`])
+      expect(surfaces(v, { host })).toEqual(NONE);
+    // The same string as a configured LINE is split (the line is a configured identity).
+    expect(surfaces(`${A.toLowerCase()}_t`, { lines: [host] })).toEqual(ALL);
   });
 
   it("a word whose parts are each under 3 characters is still held whole (the split only adds)", () => {
@@ -263,6 +297,28 @@ function qNeedlesBefore609(raw: string): string[] {
     const f = identityFold(label);
     if (f.length >= 2 && !out.includes(f)) out.push(f);
   }
+  return out;
+}
+
+/**
+ * #811's needle rule (main before #609 item 2's strongest reading; a frozen copy): words and
+ * dash/apostrophe parts only for a string with whitespace.
+ */
+function needlesAt811(raw: string, wholeMin: number): string[] {
+  const out: string[] = [];
+  const add = (f: string, min: number) => {
+    if (f.length >= min && !out.includes(f)) out.push(f);
+  };
+  add(identityFold(raw), wholeMin);
+  const label = raw.split(".")[0];
+  if (label !== undefined && label !== raw) add(identityFold(label), wholeMin);
+  const words = raw.trim().split(/\s+/);
+  const sep = new RegExp(`[\\p{Pd}${"'‘’‛ʼ＇`´′ʻʹʾʿꞌ՚׳"}]+`, "u");
+  if (words.length > 1)
+    for (const w of words) {
+      const parts = w.split(sep);
+      for (const f of [w, parts.join(""), ...parts]) add(identityFold(f), 3);
+    }
   return out;
 }
 
@@ -326,6 +382,24 @@ describe("#609: nothing refused before can now pass", () => {
     }
     expect(episodeMisses).toBe(0);
     expect(qMisses).toBe(0);
+  });
+
+  it("item 2, strongest reading: only ADDS needles; a host name keeps #811's needles exactly", () => {
+    let lost = 0;
+    let hostChanged = 0;
+    let added = 0;
+    for (const name of NAMES) {
+      const before = needlesAt811(name, IDENTITY_WHOLE_MIN_CHARS);
+      const after = identityNeedles(name, IDENTITY_WHOLE_MIN_CHARS);
+      if (!before.every((n) => after.includes(n))) lost++;
+      if (after.length > before.length) added++;
+      const host = identityNeedles(name, IDENTITY_WHOLE_MIN_CHARS, true);
+      if (host.length !== before.length || !before.every((n) => host.includes(n))) hostChanged++;
+    }
+    expect(lost).toBe(0);
+    expect(hostChanged).toBe(0);
+    // The fuzz has lone hyphenated and apostrophe lines, so the reading changes something.
+    expect(added).toBeGreaterThan(100);
   });
 
   it("no identity-file line with a needle is dropped at the source (episode, U, release)", () => {
@@ -448,7 +522,10 @@ describe("D1: the dataset README is published by hand, not by an exporter", () =
       "The rule for configured strings is the same on every export surface: the episode export, track U, release packaging and Q proof bundles.",
     );
     expect(readme).toContain("caught whole from 2 characters, and so is its first dotted label");
-    expect(readme).toContain("hyphens and apostrophes also separate words");
+    expect(readme).toContain("Hyphens and apostrophes also separate words");
+    expect(readme).toContain("a lone `Jean-Luc` line, or an account `jean-luc`, catches `jean_t`");
+    expect(readme).toContain("Only the host name is never split into parts");
+    expect(readme).not.toContain("In a name with a space in it, hyphens");
     expect(readme).toContain("exempt no account name");
   });
 
@@ -457,10 +534,14 @@ describe("D1: the dataset README is published by hand, not by an exporter", () =
     const episode = text("docs/data/episode-format.md");
     expect(episode).toContain("at least 2 folded characters");
     expect(episode).toContain("also on hyphens and apostrophes");
-    expect(episode).toContain("a string without whitespace (`my-box`) is one word");
+    expect(episode).toContain("with or without whitespace (a lone `Jean-Luc` line");
+    expect(episode).toContain("only a host name without whitespace (`my-box`) is one word");
+    expect(episode).not.toContain("a string without whitespace (`my-box`) is one word");
     expect(episode).toContain("first dotted label from 2 characters");
     const linux = text("docs/product/linux-scale.md");
-    expect(linux).toContain("hyphens and apostrophes also separate words");
+    expect(linux).toContain("Hyphens and apostrophes also separate words");
+    expect(linux).toContain("with or without whitespace (a lone `Jean-Luc` line catches `jean_t`");
+    expect(linux).not.toContain("In a string with whitespace in it, hyphens");
     expect(linux).toContain(
       "matched whole from 2 folded characters, and by its first dotted label",
     );
@@ -563,6 +644,17 @@ describe("nit 1: the needle cache follows the list's content", () => {
     expect(heldEntries(v, list, 3)).toEqual([]);
     expect(heldEntries(v, list, 2)).toEqual([0]);
     expect(heldEntries(v, list, 3)).toEqual([]);
+  });
+
+  it("#609 item 2: an entry whose CLASS alone changes (to or from a host name) is honoured", () => {
+    const lone = `${FIRST}-${LAST}`;
+    const list: IdentityPair[] = [["identity", lone]];
+    expect(heldEntries(word(LAST), list, 2)).toEqual([0]);
+    list[0] = [HOST_NAME_CLASS, lone];
+    expect(heldEntries(word(LAST), list, 2)).toEqual([]);
+    expect(heldEntries(`${FIRST}${LAST}`, list, 2)).toEqual([0]);
+    list[0] = ["username", lone];
+    expect(heldEntries(word(LAST), list, 2)).toEqual([0]);
   });
 
   it("the same holds through a surface (the episode export's heldIdentity)", () => {
