@@ -301,7 +301,16 @@ describe("never the paid API (#954 item 1)", () => {
       const start = (R.arms[arm] as ArmRun).fake.find((e) => e.kind === "start");
       const names = start?.envNames ?? [];
       for (const n of names)
-        expect(["HOME", "LANG", "PATH", "LC_CTYPE", "PWD", "SHLVL", "_"]).toContain(n);
+        expect([
+          "HOME",
+          "LANG",
+          "PATH",
+          "LC_CTYPE",
+          "PWD",
+          "SHLVL",
+          "_",
+          ...(process.platform === "darwin" ? ["__CF_USER_TEXT_ENCODING"] : []),
+        ]).toContain(n);
       expect(names).not.toEqual(expect.arrayContaining(["ANTHROPIC_API_KEY"]));
       expect((R.arms[arm] as ArmRun).launch.envNames).toEqual(["HOME", "LANG", "PATH"]);
     }
