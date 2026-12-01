@@ -20,12 +20,12 @@
 import { describe, expect, it } from "vitest";
 import { grade, sha256 } from "../../src/benchmark/grade/grade.ts";
 import { documentCsv } from "../../src/gate/calc-document.ts";
-import { buildRegistry, createGate, fileEvidenceReader } from "../../src/gate/gate.ts";
+import { buildRegistry, fileEvidenceReader } from "../../src/gate/gate.ts";
 import { XLSX_MAIN_SHEET, xlsxEntriesFromCsv, xlsxFromCsv } from "../../src/tasks/calc-xlsxgen.ts";
 import { generateFixture } from "../../src/tasks/fixture.ts";
 import { groundTruth } from "../../src/tasks/intent.ts";
 import { AGREE, COLUMN_TYPES, KNOWN_DIVERGENCES, SEED } from "./calc-probes.ts";
-import { tempRoot, writeState } from "./helpers.ts";
+import { operatorGate, tempRoot, writeState } from "./helpers.ts";
 import { ACCEPTED, MALFORMED, probeWorkbook } from "./xlsx-malformed-probes.ts";
 import { WRITERS_MANIFEST, writerBytes } from "./xlsx-writer-files.ts";
 
@@ -46,7 +46,7 @@ async function gateResult(intent: Intent, format: "csv" | "xlsx", bytes: string 
     ...intent,
     ...(format === "xlsx" ? { persistedFormat: "xlsx" } : {}),
   };
-  const result = await createGate({
+  const result = await operatorGate({
     tasks: buildRegistry([{ id: "p", family: "calc-record-edit", stateFile, spec }]),
     reader: fileEvidenceReader(root),
     assignment: { taskId: "p", runId: "r" },

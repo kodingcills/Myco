@@ -210,11 +210,30 @@ describe("s-v1: the frozen pre-registration", () => {
 
   it("is never evidence and never claims a ratified bar", () => {
     const p = committed.preregistration;
-    expect(p.evidence).toMatchObject({ evidence: false, simulated: true, r1Evidence: false });
+    expect(p.evidence).toMatchObject({
+      evidence: false,
+      provenance: "scripted",
+      simulatedCounts: false,
+      r1Evidence: false,
+    });
     expect(p.status).toMatch(/lead ruling pending \(not ratified\)/);
     expect(p.leadRulingPending.length).toBeGreaterThan(0);
-    // No ruling was posted on #637 before the freeze; any later one is recorded with its time.
-    expect(p.leadRulings).toEqual([]);
+    // No ruling was posted on #637 before the first freeze; the #860 ruling (11:41:33Z) and
+    // the #986 ruling (14:57:06Z) are recorded with their time and source.
+    expect(p.leadRulings).toHaveLength(2);
+    expect(p.leadRulings[0]).toMatchObject({
+      postedAt: "2026-11-29T11:41:33Z",
+      source: "https://github.com/kodingcills/Myco/issues/860#issuecomment-7255284658",
+    });
+    expect(p.leadRulings[0]?.ruling).toMatch(/simulated results never count/);
+    expect(p.leadRulings[1]).toMatchObject({
+      postedAt: "2026-11-30T14:57:06Z",
+      source: "https://github.com/kodingcills/Myco/issues/986#issuecomment-7282189326",
+    });
+    expect(p.leadRulings[1]?.ruling).toMatch(/launch-audit refusal is not a bypass/);
+    expect(p.primaryMetric).toMatch(/scored REFUSED/);
+    expect(p.primaryMetric).toMatch(/acted with 0 gate bindings is still a bypass/);
+    expect(p.leadRulingPending.some((x: string) => /#860|ruling\.ts|switch/.test(x))).toBe(false);
     expect(p.leadRulingsNote).toMatch(/No lead ruling was posted/);
     expect(p.executor).toMatch(/no VM lock/);
   });
@@ -410,20 +429,18 @@ describe("s-v1: the mutation log and the CLI", () => {
     expect(r.status, r.stderr).toBe(1);
     const report = JSON.parse(r.stdout);
     expect(report.verdict).toBe("not shown");
-    // #936: the results file is simulated by declaration, so no case result counts either.
-    expect(report.reasons).toEqual(["LEAD_RULING_PENDING", "SIMULATED_CASE_RESULT"]);
+    expect(report.reasons).toEqual(["LEAD_RULING_PENDING"]);
     expect(report.leadRulingPending).toEqual(committed.preregistration.leadRulingPending);
   }, 60_000);
 
-  it("with no ruling pending, a simulated results file exits 1, blocked only by SIMULATED_CASE_RESULT (#936)", () => {
+  it("with no ruling pending, exits 0 'property holds' and 1 on a surviving mutant", () => {
     const { dir, results } = ruledRoot();
     const r = cli(results, `${allKilled}\n`, dir);
-    expect(r.status, r.stderr).toBe(1);
-    expect(JSON.parse(r.stdout).verdict).toBe("not shown");
-    expect(JSON.parse(r.stdout).reasons).toEqual(["SIMULATED_CASE_RESULT"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout).verdict).toBe("property holds");
     const bad = cli(results, `${allKilled.replace(/killed$/, "SURVIVED")}\n`, dir);
     expect(bad.status, bad.stderr).toBe(1);
-    expect(JSON.parse(bad.stdout).reasons).toEqual(["MUTANT_SURVIVED", "SIMULATED_CASE_RESULT"]);
+    expect(JSON.parse(bad.stdout).reasons).toEqual(["MUTANT_SURVIVED"]);
   }, 60_000);
 
   it("a fabricated mutation log (56 made-up labels, all killed) is 'not shown' (B2)", () => {
@@ -431,7 +448,7 @@ describe("s-v1: the mutation log and the CLI", () => {
     const r = cli(results, `${fabricated}\n${MUTANT_COUNT}/${MUTANT_COUNT} mutants killed\n`, dir);
     expect(r.status, r.stderr).toBe(1);
     const report = JSON.parse(r.stdout);
-    expect(report.reasons).toEqual(["MUTANT_MISSING", "MUTANT_UNKNOWN", "SIMULATED_CASE_RESULT"]);
+    expect(report.reasons).toEqual(["MUTANT_MISSING", "MUTANT_UNKNOWN"]);
     expect(report.mutation.missing).toHaveLength(MUTANT_COUNT);
   }, 60_000);
 
