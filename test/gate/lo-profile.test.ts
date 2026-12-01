@@ -348,6 +348,18 @@ describe("fail closed: anything the oracle cannot read or judge is uncertain, ne
       "an oor:type of boolean on the integer",
       profile(item(SAVE_PATH, "TimeIntervall", "3", ' oor:type="xs:boolean"')),
     ],
+    // #1014 (#990 round-3 B1, X5): every matching prop of one item counts, not only the first.
+    [
+      "two entries for the setting in one item",
+      profile(
+        `<item oor:path="${SAVE_PATH}"><prop oor:name="TimeIntervall" oor:op="fuse"><value>3</value></prop><prop oor:name="TimeIntervall" oor:op="fuse"><value>10</value></prop></item>`,
+      ),
+    ],
+    // #1014 (#990 round-3 B1, X6): boolean takes only xs:boolean.
+    [
+      "an oor:type that is not a boolean type on the boolean",
+      profile(item(SAVE_PATH, "Enabled", "true", ' oor:type="xs:string"'), interval("3")),
+    ],
   ];
   for (const [name, content] of unjudgeable)
     it(`${name}: uncertain ORACLE_UNCERTAIN`, async () => {
@@ -391,6 +403,20 @@ describe("fail closed: anything the oracle cannot read or judge is uncertain, ne
       ),
     ],
     ["unterminated", profile(interval("3")).replace("</oor:items>", "")],
+    // #1014 (#990 round-3 B1, X13, X14): an element LibreOffice does not write, by its
+    // namespace as well as its local name.
+    [
+      "a prop in a foreign namespace",
+      profile(
+        `<item oor:path="${SAVE_PATH}"><x:prop xmlns:x="urn:x" oor:name="TimeIntervall"><value>3</value></x:prop></item>`,
+      ),
+    ],
+    [
+      "an item in a foreign namespace",
+      profile(
+        `<x:item xmlns:x="urn:x" oor:path="${SAVE_PATH}"><prop oor:name="TimeIntervall" oor:op="fuse"><value>3</value></prop></x:item>`,
+      ),
+    ],
   ];
   for (const [name, content] of corrupt)
     it(`${name}: uncertain STATE_CORRUPT`, async () => {

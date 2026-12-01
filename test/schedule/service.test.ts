@@ -249,4 +249,29 @@ describe("schedule service", () => {
       expect(existsSync(join(dir, "LOCK"))).toBe(false);
     });
   });
+
+  it("a corrupt cursor refuses the start, frees the lock and serves no webhook (#860)", async () => {
+    const dir = tmp();
+    const cfg = config(
+      dir,
+      `MYCO_SCHEDULE_LEDGER_KEY=${"1a".repeat(32)}\nMYCO_WEBHOOK_SECRET=s3cret`,
+      true,
+    );
+    mkdirSync(cfg.stateDir, { recursive: true });
+    writeFileSync(join(cfg.stateDir, "cursor.json"), "{");
+    const diagnostics: string[] = [];
+    await expect(
+      startScheduleService({
+        config: cfg,
+        clock: new FakeClock(T0),
+        executor: new StubExecutor(),
+        policies: [allowAll],
+        notifier: new MemoryNotifier(),
+        webhookPort: 0,
+        onDiagnostic: (c) => diagnostics.push(c),
+      }),
+    ).rejects.toThrow(/cursor\.json is malformed; refusing to start/);
+    expect(existsSync(join(cfg.stateDir, "LOCK"))).toBe(false);
+    expect(diagnostics).toEqual([]);
+  });
 });

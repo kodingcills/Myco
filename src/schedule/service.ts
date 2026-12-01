@@ -97,6 +97,9 @@ async function startLocked(
   state: ScheduleState,
 ): Promise<ScheduleService> {
   const { config } = o;
+  // A corrupt cursor refuses the start (fail closed, docs/schedule/README.md "Missed runs"):
+  // read it now, under the lock, instead of letting every tick fail while the webhook serves.
+  state.readCursor();
   const ledgerPath = join(config.stateDir, LEDGER_FILE);
   const ledgerId = "myco.schedule.ledger/v1";
   const notifier =
