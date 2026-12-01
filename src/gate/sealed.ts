@@ -19,6 +19,8 @@
  *
  * Agent-facing details carry `integrity:<code>` only (#478/#480): a violation's path can be
  * an absolute host path. The full violations go to the operator through `onIntegrity`.
+ * Since #1045 (H-16) even the `integrity:<code>` detail goes to the operator's decision log
+ * only: the agent gets STATE_UNREADABLE's code-keyed line (`agentReasons`, `./reasons.ts`).
  *
  * `fileEvidenceReader` (`./gate.ts`) stays as the mock-path stand-in only.
  */
