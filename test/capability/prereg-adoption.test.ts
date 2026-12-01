@@ -2,7 +2,7 @@
  * Repo-wide (GitHub #652): every capability pre-registration's analysis entry point calls the
  * shared capability-analysis guard before any decision.
  *
- * For each `docs/product/capability-prereg/<track>-v<k>/prereg.json` it reads the analysis
+ * For each active `docs/product/capability-prereg/<track>-v<k>/prereg.json` it reads the analysis
  * entry point (`analysis.script`, a path or `{ path }`), walks its relative imports with the
  * TypeScript AST, and requires that
  *  - the walk reaches `src/capability/analysis-guard.ts`;
@@ -28,6 +28,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
+import { checkTV1Freeze } from "../../scripts/t-v1-freeze.ts";
 import { CAPABILITY_ANALYSIS_GUARD_PATH } from "../../src/capability/analysis-guard.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
@@ -201,8 +202,9 @@ function adoptionProblems(root: string, preregPath: string): string[] {
   return problems;
 }
 
-// No exemption list: every pre-registration on main adopts the guard (the k-v1 ratchet
-// against PR #661 is gone: #661 closed unmerged and its successor #705 merged).
+// t-v1's retired entry point and guard are pinned to the round-one tree. Validate
+// that freeze byte for byte. The current t-v2 analysis goes through the AST checks.
+const HISTORICAL_T_V1 = `${PREREG_DIR}/t-v1/prereg.json`;
 const preregs = readdirSync(join(ROOT, PREREG_DIR), { withFileTypes: true })
   .filter((d) => d.isDirectory())
   .map((d) => `${PREREG_DIR}/${d.name}/prereg.json`)
@@ -217,7 +219,14 @@ describe("every capability pre-registration's analysis calls the shared guard (#
     );
   });
 
-  for (const p of preregs)
+  it("t-v1 keeps the audited historical entry point and guard pins, with t-v2 active", () => {
+    expect(preregs).toContain(`${PREREG_DIR}/t-v2/prereg.json`);
+    expect(checkTV1Freeze(ROOT)).toBe(
+      "1b518b8323b4cfac1ccb50441364ac1be512c60b283a28d43755725aebe4a8d6",
+    );
+  });
+
+  for (const p of preregs.filter((path) => path !== HISTORICAL_T_V1))
     it(`${p}: the entry point calls the guard, and the guard is pinned`, () => {
       expect(adoptionProblems(ROOT, p)).toEqual([]);
     });
