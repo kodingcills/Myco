@@ -506,6 +506,13 @@ describe("t-v1 mutation proof: a setup refusal is never a kill (#984, #985)", ()
     ["mutant passes", run(), run(), run(), "survived"],
     ["mutant times out", run(), run(), run({ timedOut: true, status: null, passed: 0 }), "hang"],
     ["baseline fails", fail, null, null, "error"],
+    [
+      "baseline fails, even with a clean null mutant and a failing mutant",
+      fail,
+      run(),
+      fail,
+      "error",
+    ],
     ["baseline times out", run({ timedOut: true }), null, null, "error"],
     ["null mutant fails (a hash pin, a freeze check)", run(), fail, null, "null-failed"],
     ["null mutant fails even though the mutant would too", run(), fail, fail, "null-failed"],
