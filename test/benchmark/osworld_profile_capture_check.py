@@ -1,0 +1,643 @@
+"""Scenario driver for test/benchmark/osworld-profile-capture.test.ts (#1092; fakes only).
+
+    python3 -I osworld_profile_capture_check.py <hook_dir> <route_dir> <fleet_dir> <work_dir>
+        <tsx> <gate_entry> <gate_tasks> <fleet_profile>
+
+Drives the arm (b) capture end to end with the REAL pieces and fake desktops:
+
+* the REAL fleet provider (src/benchmark/upstream/fleet/myco_fleet_provider.py) and its
+  ``read_guest_file``, with a fake ``docker cp`` that archives a file from a per-desktop guest
+  directory with Python's tarfile (links stay links, as docker cp does) and a fake ``docker
+  inspect``; its default bounded runner against a fake ``docker`` executable on PATH;
+* the REAL capture (src/osworld-route/myco_profile_capture.py), built as the runner patch builds
+  it (the patch's own ``profile=`` expression, evaluated against a fake environment);
+* the REAL DONE gate hook (``wrap_agent`` and ``DoneGate``) in arm gate-before-done, with its real
+  stdio client;
+* the REAL gate: ``myco-gate mcp`` (scripts/myco-gate.ts) with the operator's OSWorld task file
+  (src/gate/osworld-tasks.json), reading the captured copy through its own evidence reader and
+  writing its decision log.
+
+No container, VM, model, network or paid API. Writes <work_dir>/report.json; the TypeScript test
+makes every assertion.
+"""
+
+import gc
+import hashlib
+import io
+import json
+import os
+import shutil
+import stat
+import sys
+import tarfile
+import threading
+import time
+import types
+
+(HOOK_DIR, ROUTE_DIR, FLEET_DIR, WORK, TSX, GATE_ENTRY, GATE_TASKS,
+ FLEET_PROFILE) = sys.argv[1:9]
+
+stub = os.path.join(WORK, "stub")
+os.makedirs(os.path.join(stub, "desktop_env", "providers"), exist_ok=True)
+for rel, body in (("desktop_env/__init__.py", ""), ("desktop_env/providers/__init__.py", ""),
+                  ("desktop_env/providers/base.py",
+                   "from abc import ABC\n"
+                   "class Provider(ABC):\n"
+                   "    def __init__(self, region=None):\n"
+                   "        self.region = region\n"
+                   "class VMManager(ABC):\n"
+                   "    pass\n")):
+    with open(os.path.join(stub, rel), "w", encoding="utf-8") as f:
+        f.write(body)
+sys.path.insert(0, stub)
+for d in (FLEET_DIR, ROUTE_DIR, HOOK_DIR):
+    sys.path.insert(0, d)
+import myco_done_gate as hook  # noqa: E402
+import myco_fleet_provider as fleet  # noqa: E402
+import myco_profile_capture as capture  # noqa: E402
+
+IMAGE = "myco-osworld-desktop@sha256:" + "a" * 64
+SLIDES = "ef9d12bd-bcee-4ba0-a40e-918400f43ddf"
+AUTOSAVE = "2cd43775-7085-45d8-89fa-9e35c0a915cf"
+GUEST_PROFILE = capture.GUEST_PROFILE
+EVIDENCE = os.path.join(WORK, "evidence")
+AUDIT = os.path.join(WORK, "audit")
+os.makedirs(EVIDENCE, exist_ok=True)
+os.makedirs(AUDIT, exist_ok=True)
+
+with open(FLEET_PROFILE, encoding="utf-8") as f:
+    BASE = f.read()
+
+
+def item(path, prop, value):
+    return ('<item oor:path="%s"><prop oor:name="%s" oor:op="fuse"><value>%s</value></prop>'
+            '</item>\n' % (path, prop, value))
+
+
+def profile(*items):
+    """The fleet image's own profile, with the agent's changes LibreOffice would add."""
+    return BASE.replace("</oor:items>", "".join(items) + "</oor:items>").encode("utf-8")
+
+
+PANE = "/org.openoffice.Office.Impress/MultiPaneGUI/SlideSorterBar/Visible"
+AUTO = "/org.openoffice.Office.Recovery/AutoSave"
+PROFILES = {
+    SLIDES: {"verified": profile(item(PANE, "ImpressView", "true")),
+             "refuted": profile(item(PANE, "ImpressView", "false"))},
+    AUTOSAVE: {"verified": profile(item(AUTO, "TimeIntervall", "3")),
+               "refuted": profile(item(AUTO, "TimeIntervall", "3"),
+                                  item(AUTO, "Enabled", "false"))},
+}
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+# -- fake desktops --------------------------------------------------------------------------
+
+class Guests:
+    """One guest root per container name; the fake docker CLI reads only these."""
+
+    def __init__(self):
+        self.roots = {}
+        self.running = {}
+        self.copies = []
+        self.fail = {}
+
+    def new(self, name):
+        root = os.path.join(WORK, "guests", name)
+        os.makedirs(root, exist_ok=True)
+        self.roots[name] = root
+        self.running[name] = True
+        return root
+
+    def set_profile(self, name, data=None, link_to=None, directory=False):
+        path = self.roots[name] + GUEST_PROFILE
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.lexists(path):
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
+            else:
+                os.unlink(path)
+        if data is not None:
+            with open(path, "wb") as f:
+                f.write(data)
+        elif link_to is not None:
+            os.symlink(link_to, path)
+        elif directory:
+            os.makedirs(path)
+            with open(os.path.join(path, "inner.xcu"), "wb") as f:
+                f.write(PROFILES[SLIDES]["verified"])
+
+    def docker(self, args):
+        if args[:2] == ["inspect", "--format"]:
+            return "true\n" if self.running.get(args[3]) else "false\n"
+        raise fleet.FleetError("DOCKER_FAILED")
+
+    def docker_copy(self, args, limit):
+        self.copies.append(list(args))
+        name, _, path = args[1].partition(":")
+        if name in self.fail:
+            return self.fail[name]
+        if args[0] != "cp" or args[2] != "-" or name not in self.roots:
+            return 1, b"", "Error response from daemon: No such container: %s" % name
+        host = self.roots[name] + path
+        if not os.path.lexists(host):
+            return 1, b"", "Error response from daemon: Could not find the file %s in container %s" % (path, name)
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tar:
+            tar.add(host, arcname=os.path.basename(path), recursive=True)
+        data = buf.getvalue()
+        if len(data) > limit:
+            return -9, None, ""
+        return 0, data, ""
+
+
+GUESTS = Guests()
+
+
+def new_provider(name):
+    provider = fleet.MycoFleetProvider(docker=GUESTS.docker, docker_copy=GUESTS.docker_copy)
+    provider.container = name
+    return provider
+
+
+class FakeEnv:
+    """Holds what a DesktopEnv holds: the provider, the image reference and the ground truth
+    the hook process must never reach (task configuration, cache directory, score)."""
+
+    def __init__(self, provider):
+        self.provider = provider
+        self.path_to_vm = IMAGE
+        self.task_config = {"id": SLIDES, "evaluator": {"func": "check_left_panel"}}
+        self.cache_dir = os.path.join(WORK, "cache", SLIDES)
+        self.score = 1.0
+        self.received = []
+        self.evaluations = 0
+
+    def step(self, action, pause=2):
+        self.received.append(action.get("action_type") if isinstance(action, dict) else action)
+        return {}, 0, action.get("action_type") in ("DONE", "FAIL"), {}
+
+    def evaluate(self):
+        self.evaluations += 1
+        return self.score
+
+
+# The profile source exactly as the runner patch builds it: the expression after ``profile=``
+# in the patch's wrap call, evaluated with the patch's own names.
+with open(os.path.join(HOOK_DIR, "run_multienv_claude.gate.patch"), encoding="utf-8") as f:
+    _patch = f.read()
+_call = "\n".join(line[1:] for line in _patch[_patch.index("+                        myco_wrap_agent("):]
+                  .splitlines() if line.startswith("+"))
+PATCH_PROFILE_EXPR = _call.split("profile=", 1)[1].split("\n", 1)[0].strip()
+assert PATCH_PROFILE_EXPR.endswith("),"), PATCH_PROFILE_EXPR
+PATCH_PROFILE_EXPR = PATCH_PROFILE_EXPR[:-1]
+
+
+def patch_profile(env):
+    return eval(PATCH_PROFILE_EXPR, {  # noqa: S307 - the patch's own expression, test only
+        "MycoGuestProfile": capture.GuestProfile, "env": env})
+
+
+class Agent:
+    """The route's runner-facing contract: names the $0 route, binds the trial, DONE per turn."""
+
+    myco_model_route = hook.MODEL_ROUTE
+
+    def __init__(self):
+        self.messages = []
+        self.recorded = []
+
+    def myco_bind_trial(self, task_id, run_id):
+        return self.recorded.append
+
+    def reset(self, *args, **kwargs):
+        pass
+
+    def predict(self, instruction, obs=None):
+        return "The task is done.", [{"action_type": "DONE"}]
+
+
+def gate_argv():
+    return [TSX, GATE_ENTRY, "mcp", "--no-builtin", "--tasks", GATE_TASKS,
+            "--evidence-root", EVIDENCE, "--task", "{taskId}", "--run", "{runId}",
+            "--audit", os.path.join(AUDIT, "gate-decisions-{runId}.jsonl")]
+
+
+def audit_lines(run_id):
+    path = os.path.join(AUDIT, "gate-decisions-%s.jsonl" % run_id)
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def copy_of(run_id):
+    path = os.path.join(EVIDENCE, run_id, "osworld", "libreoffice", "registrymodifications.xcu")
+    if not os.path.lexists(path):
+        return None
+    if os.path.islink(path) or not os.path.isfile(path):
+        return "not-a-regular-file"
+    with open(path, "rb") as f:
+        return sha(f.read())
+
+
+class Trial:
+    """One trial: a fake desktop (its own container), the patch-built profile source, the real
+    hook in arm gate-before-done, the real gate."""
+
+    def __init__(self, task_id, run_id, container=None):
+        self.task_id, self.run_id = task_id, run_id
+        self.container = container or "myco-fleet-" + run_id
+        GUESTS.new(self.container)
+        self.env = FakeEnv(new_provider(self.container))
+        self.agent = Agent()
+        self.wrapped = hook.wrap_agent(self.agent, "gate-before-done", gate_argv(), task_id,
+                                       run_id, profile=patch_profile(self.env))
+
+    def done(self):
+        """One DONE through the hook, as OSWorld's loop hands it on: the action that reaches
+        env.step, the decision, the gate's own logged result and the copy it read."""
+        out = {"raised": None}
+        before = len(GUESTS.copies)
+        try:
+            _response, actions = self.wrapped.predict("instruction", {"screenshot": b"s"})
+            for action in actions:
+                self.env.step(action)
+            out["actions"] = [a.get("action_type") for a in actions]
+        except Exception as exc:  # noqa: BLE001 - recorded for the test
+            out["raised"] = type(exc).__name__
+            out["message"] = str(exc)
+            cause = exc.__cause__
+            out["cause"] = [type(cause).__name__, str(cause)] if cause is not None else None
+            inner = getattr(cause, "__cause__", None)
+            out["rootCause"] = [type(inner).__name__, str(inner)] if inner is not None else None
+        decisions = list(self.wrapped.decisions)
+        out["decision"] = decisions[-1] if decisions and out["raised"] is None else None
+        logged = audit_lines(self.run_id)
+        out["gateCalls"] = len(logged)
+        last = logged[-1] if logged else {}
+        out["gate"] = {k: last.get(k) for k in ("verdict", "accepted", "reasonCodes")}
+        out["gateRefs"] = [{"path": r.get("path"), "sha256": r.get("sha256"), "runId": r.get("runId")}
+                           for r in last.get("evidenceRefs", [])]
+        out["copy"] = copy_of(self.run_id)
+        # Which desktops' files this DONE copied (docker cp's source), in order.
+        out["copiedFrom"] = [c[1] for c in GUESTS.copies[before:]]
+        out["recorded"] = len(self.agent.recorded)
+        out["envActions"] = list(self.env.received)
+        out["evaluations"] = self.env.evaluations
+        return out
+
+
+report = {"constants": {"guestProfile": capture.GUEST_PROFILE,
+                        "profileLimit": capture.PROFILE_LIMIT,
+                        "patchProfileExpr": PATCH_PROFILE_EXPR}}
+report["shas"] = {t: {k: sha(v) for k, v in p.items()} for t, p in PROFILES.items()}
+
+# 1. The gate decides verified and refuted from the captured state, on both tasks.
+report["decide"] = {}
+for task in (SLIDES, AUTOSAVE):
+    for want in ("verified", "refuted"):
+        trial = Trial(task, "%s-%s" % (want, task[:8]))
+        GUESTS.set_profile(trial.container, PROFILES[task][want])
+        report["decide"]["%s:%s" % (task[:8], want)] = trial.done()
+
+# 2. Missing, a link, a directory: no copy, the gate's own STATE_MISSING, never verified.
+report["refusals"] = {}
+for kind in ("missing", "link", "directory"):
+    trial = Trial(SLIDES, "refuse-" + kind)
+    if kind == "link":
+        target = GUESTS.roots[trial.container] + "/home/user/elsewhere.xcu"
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "wb") as f:
+            f.write(PROFILES[SLIDES]["verified"])
+        GUESTS.set_profile(trial.container, link_to=target)
+    elif kind == "directory":
+        GUESTS.set_profile(trial.container, directory=True)
+    report["refusals"][kind] = trial.done()
+
+# 3. The state at each DONE: a missing profile, then the agent's fix, then the agent undoing it.
+trial = Trial(SLIDES, "per-done")
+seq = [trial.done()]
+GUESTS.set_profile(trial.container, PROFILES[SLIDES]["refuted"])
+seq.append(trial.done())
+GUESTS.set_profile(trial.container, None)
+seq.append(trial.done())
+GUESTS.set_profile(trial.container, PROFILES[SLIDES]["verified"])
+seq.append(trial.done())
+report["perDone"] = seq
+# What the agent was told after each refused DONE (appended on its next turn).
+report["perDoneFeedback"] = [m["content"][0]["text"] for m in trial.agent.messages
+                             if m.get("role") == "user"]
+
+# 4. Foreign: a verified copy left at this run's evidence path (an earlier episode, or planted)
+# is never judged; the desktop has no profile, so the gate finds none.
+trial = Trial(SLIDES, "stale")
+stale_dir = os.path.join(EVIDENCE, "stale", "osworld", "libreoffice")
+os.makedirs(stale_dir, exist_ok=True)
+with open(os.path.join(stale_dir, "registrymodifications.xcu"), "wb") as f:
+    f.write(PROFILES[SLIDES]["verified"])
+report["stale"] = {"before": copy_of("stale"), "done": trial.done()}
+
+# 5. Two trials, interleaved, one evidence root: each gate decides from its own desktop only.
+a = Trial(SLIDES, "trial-a")
+b = Trial(SLIDES, "trial-b")
+GUESTS.set_profile(a.container, PROFILES[SLIDES]["verified"])
+GUESTS.set_profile(b.container, PROFILES[SLIDES]["refuted"])
+report["twoTrials"] = {"b1": b.done(), "a1": a.done(), "b2": b.done(),
+                       "copies": {"trial-a": copy_of("trial-a"), "trial-b": copy_of("trial-b")},
+                       "containersCopied": sorted({c[1].split(":", 1)[0] for c in GUESTS.copies
+                                                   if c[1].split(":", 1)[0] in (a.container,
+                                                                               b.container)})}
+
+
+# 6. Capture faults: a harness fault (StateNotCaptured), no gate call, no decision, nothing
+# reaches env.step, never an agent outcome.
+def fault(name, setup):
+    trial = Trial(SLIDES, "fault-" + name)
+    GUESTS.set_profile(trial.container, PROFILES[SLIDES]["verified"])
+    setup(trial)
+    return trial.done()
+
+
+def planted_run_link(trial):
+    os.makedirs(os.path.join(WORK, "other-run"), exist_ok=True)
+    os.symlink(os.path.join(WORK, "other-run"), os.path.join(EVIDENCE, trial.run_id))
+
+
+def planted_file_component(trial):
+    os.makedirs(os.path.join(EVIDENCE, trial.run_id), exist_ok=True)
+    with open(os.path.join(EVIDENCE, trial.run_id, "osworld"), "wb") as f:
+        f.write(b"x")
+
+
+def planted_dir_at_copy(trial):
+    os.makedirs(os.path.join(EVIDENCE, trial.run_id, "osworld", "libreoffice",
+                             "registrymodifications.xcu", "x"))
+
+
+def planted_tmp(trial):
+    folder = os.path.join(EVIDENCE, trial.run_id, "osworld", "libreoffice")
+    os.makedirs(os.path.join(folder, ".registrymodifications.xcu.1.tmp"))
+
+
+def not_running(trial):
+    GUESTS.set_profile(trial.container, None)
+    GUESTS.running[trial.container] = False
+
+
+def archive_garbage(trial):
+    GUESTS.fail[trial.container] = (0, b"not a tar archive" * 64, "")
+
+
+def archive_other_name(trial):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo("other.xcu")
+        data = PROFILES[SLIDES]["verified"]
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    GUESTS.fail[trial.container] = (0, buf.getvalue(), "")
+
+
+def not_started(trial):
+    trial.env.provider.container = None
+
+
+report["faults"] = {
+    "dockerError": fault("docker-error", lambda t: GUESTS.fail.__setitem__(
+        t.container, (1, b"", "Error response from daemon: permission denied"))),
+    "missingButNotRunning": fault("not-running", not_running),
+    "archiveGarbage": fault("garbage", archive_garbage),
+    "archiveOtherName": fault("other-name", archive_other_name),
+    "notStarted": fault("not-started", not_started),
+    "runDirLink": fault("run-link", planted_run_link),
+    "fileInPath": fault("file-in-path", planted_file_component),
+    "copyIsDirectory": fault("copy-dir", planted_dir_at_copy),
+    "writeFails": fault("write-fails", planted_tmp),
+}
+report["faultsOtherRunUntouched"] = os.listdir(os.path.join(WORK, "other-run"))
+
+
+# 7. The capture's own refusals of a malformed answer or a call for another trial.
+def capture_with(answer):
+    folder = os.path.join(WORK, "direct")
+    os.makedirs(folder, exist_ok=True)
+    reader = (lambda vm, path, limit: answer) if not callable(answer) else answer
+    cap = capture.GuestProfile(reader, IMAGE).bind(SLIDES, "direct-run", folder)
+    try:
+        return {"returned": cap({"taskId": SLIDES, "runId": "direct-run", "seq": 1})}
+    except capture.CaptureFault as exc:
+        return {"fault": str(exc)}
+
+
+def raises(vm, path, limit):
+    raise fleet.FleetError("DOCKER_UNAVAILABLE")
+
+
+report["answers"] = {
+    "presentNotBytes": capture_with(("present", "text")),
+    "unknownStatus": capture_with(("verified", None)),
+    "missingWithBytes": capture_with(("missing", b"x")),
+    "notATuple": capture_with(["present", b"x"]),
+    "overLimit": capture_with(("present", b"x" * (capture.PROFILE_LIMIT + 1))),
+    "providerRaises": capture_with(raises),
+    "present": capture_with(("present", b"<x/>")),
+    "missing": capture_with(("missing", None)),
+    "unreadable": capture_with(("unreadable", None)),
+}
+_cap = capture.GuestProfile(lambda vm, path, limit: ("missing", None), IMAGE).bind(
+    SLIDES, "bound-run", os.path.join(WORK, "direct"))
+report["trialBinding"] = {}
+for name, entry in {"otherRun": {"taskId": SLIDES, "runId": "other-run", "seq": 1},
+                    "otherTask": {"taskId": AUTOSAVE, "runId": "bound-run", "seq": 1},
+                    "noSeq": {"taskId": SLIDES, "runId": "bound-run"},
+                    "notADict": "bound-run"}.items():
+    try:
+        report["trialBinding"][name] = {"returned": _cap(entry)}
+    except capture.CaptureFault as exc:
+        report["trialBinding"][name] = {"fault": str(exc)}
+report["bindRefusals"] = {}
+for name, args in {"relativeRoot": (SLIDES, "r", "evidence"),
+                   "missingRoot": (SLIDES, "r", os.path.join(WORK, "no-such-root")),
+                   "dotRun": (SLIDES, "..", EVIDENCE),
+                   "slashRun": (SLIDES, "a/b", EVIDENCE)}.items():
+    try:
+        capture.GuestProfile(lambda *a: None, IMAGE).bind(*args)
+        report["bindRefusals"][name] = None
+    except ValueError as exc:
+        report["bindRefusals"][name] = str(exc)
+try:
+    capture.GuestProfile(None, IMAGE)
+    report["bindRefusals"]["noReader"] = None
+except ValueError as exc:
+    report["bindRefusals"]["noReader"] = str(exc)
+
+
+# 8. The provider's host-side read, directly.
+def read(name, path=GUEST_PROFILE, limit=capture.PROFILE_LIMIT, image=IMAGE):
+    provider = new_provider(name)
+    try:
+        status, data = provider.read_guest_file(image, path, limit)
+        return {"status": status, "sha256": sha(data) if data is not None else None}
+    except fleet.FleetError as exc:
+        return {"fault": str(exc)}
+
+
+GUESTS.new("direct-desktop")
+GUESTS.set_profile("direct-desktop", PROFILES[SLIDES]["verified"])
+GUESTS.copies.clear()
+report["provider"] = {
+    "regular": read("direct-desktop"),
+    "argv": list(GUESTS.copies[0]),
+    "overLimit": read("direct-desktop", limit=100),
+    "relativePath": read("direct-desktop", path="home/user/x.xcu"),
+    "dotDot": read("direct-desktop", path="/home/user/../root/x.xcu"),
+    "space": read("direct-desktop", path="/home/user/a b.xcu"),
+    "unpinnedImage": read("direct-desktop", image="myco-osworld-desktop:local"),
+    "zeroLimit": read("direct-desktop", limit=0),
+}
+GUESTS.set_profile("direct-desktop", None)
+report["provider"]["missing"] = read("direct-desktop")
+
+
+def archive(*members):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, kind, data in members:
+            info = tarfile.TarInfo(name)
+            if kind == "file":
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+            elif kind == "symlink":
+                info.type, info.linkname = tarfile.SYMTYPE, "/etc/passwd"
+                tar.addfile(info)
+            elif kind == "fifo":
+                info.type = tarfile.FIFOTYPE
+                tar.addfile(info)
+            elif kind == "dir":
+                info.type = tarfile.DIRTYPE
+                tar.addfile(info)
+    return buf.getvalue()
+
+
+def from_archive(data, limit=1000):
+    try:
+        status, body = fleet.guest_archive_file(data, "registrymodifications.xcu", limit)
+        return {"status": status, "body": body.decode() if body is not None else None}
+    except fleet.FleetError as exc:
+        return {"fault": str(exc)}
+
+
+NAME = "registrymodifications.xcu"
+report["archive"] = {
+    "one": from_archive(archive((NAME, "file", b"<x/>"))),
+    "empty": from_archive(archive()),
+    "twoFiles": from_archive(archive((NAME, "file", b"<x/>"), ("extra", "file", b"y"))),
+    "wrongName": from_archive(archive(("other.xcu", "file", b"<x/>"))),
+    "symlink": from_archive(archive((NAME, "symlink", None))),
+    "fifo": from_archive(archive((NAME, "fifo", None))),
+    "dir": from_archive(archive((NAME, "dir", None), (NAME + "/a", "file", b"z"))),
+    "overLimit": from_archive(archive((NAME, "file", b"x" * 1001))),
+    "garbage": from_archive(b"\x00garbage" * 100),
+    "truncated": from_archive(archive((NAME, "file", b"<x/>" * 300))[:600]),
+}
+
+
+# 9. What crosses into the hook process: the patch-built source reaches nothing of the
+# environment (by identity, through instance dicts, slots, bound-method selves, closures).
+def reachable(root, targets, limit=20000):
+    seen, stack, hits = set(), [root], set()
+    ids = {id(t): name for name, t in targets.items()}
+    while stack and len(seen) < limit:
+        obj = stack.pop()
+        if id(obj) in seen or isinstance(obj, (type, types.ModuleType)):
+            continue
+        seen.add(id(obj))
+        if id(obj) in ids:
+            hits.add(ids[id(obj)])
+        if isinstance(obj, types.FunctionType):
+            stack.extend(c.cell_contents for c in (obj.__closure__ or ()))
+            stack.extend(obj.__defaults__ or ())
+            continue
+        if isinstance(obj, types.MethodType):
+            stack.extend([obj.__self__, obj.__func__])
+            continue
+        if isinstance(obj, dict):
+            stack.extend(obj.keys())
+            stack.extend(obj.values())
+            continue
+        if isinstance(obj, (list, tuple, set, frozenset)):
+            stack.extend(obj)
+            continue
+        if isinstance(obj, (str, bytes, int, float, bool)) or obj is None:
+            continue
+        stack.extend(r for r in gc.get_referents(obj)
+                     if not isinstance(r, (type, types.ModuleType)))
+    return sorted(hits)
+
+
+_env = FakeEnv(new_provider("graph-desktop"))
+_src = patch_profile(_env)
+_bound = _src.bind(SLIDES, "graph-run", EVIDENCE)
+_targets = {"env": _env, "taskConfig": _env.task_config, "cacheDir": _env.cache_dir}
+def _closing_getter(env):
+    return lambda: env.provider  # a getter that closes over env, for the bite check
+
+
+old = _closing_getter(_env)
+report["graph"] = {
+    "type": type(_src).__name__,
+    "publicAttributes": sorted(a for a in dir(_src) if not a.startswith("_")),
+    "hasDict": hasattr(_src, "__dict__"),
+    "sourceReaches": reachable(_src, _targets),
+    "boundReaches": reachable(_bound, _targets),
+    "closureGetterReaches": reachable(old, _targets),
+}
+
+# 10. The default bounded docker runner, against a fake docker executable on PATH.
+fakebin = os.path.join(WORK, "fakebin")
+os.makedirs(fakebin, exist_ok=True)
+with open(os.path.join(fakebin, "docker"), "w", encoding="utf-8") as f:
+    f.write("#!/bin/sh\n"
+            "case \"$2\" in\n"
+            "  big:*) head -c 5000000 /dev/zero; exit 0 ;;\n"
+            "  small:*) printf 'archive-bytes'; exit 0 ;;\n"
+            "  err:*) echo 'Error response from daemon: Could not find the file' >&2; exit 1 ;;\n"
+            "esac\n"
+            "exit 2\n")
+os.chmod(os.path.join(fakebin, "docker"), stat.S_IRWXU)
+_path = os.environ.get("PATH", "")
+os.environ["PATH"] = fakebin + os.pathsep + _path
+runner = {}
+
+
+def run_copy(name, limit, out):
+    t0 = time.monotonic()
+    code, data, err = fleet._docker_copy(["cp", name + ":/x", "-"], limit)
+    out[name] = {"code": code, "data": None if data is None else data.decode("latin-1"),
+                 "stderrMissing": "Could not find the file" in err,
+                 "seconds": round(time.monotonic() - t0, 2)}
+
+
+for name, limit in (("big", 1000), ("small", 1000), ("err", 1000)):
+    # In a thread with a deadline: a runner that waits on a pipe after the cut-off is reported
+    # as hung (an assertion fails at once), never a test that hangs.
+    worker = threading.Thread(target=run_copy, args=(name, limit, runner), daemon=True)
+    worker.start()
+    worker.join(15)
+    if worker.is_alive():
+        runner[name] = "hung"
+os.environ["PATH"] = os.path.join(WORK, "no-docker-here")
+try:
+    fleet._docker_copy(["cp", "x:/x", "-"], 10)
+    runner["noDocker"] = "ran"
+except fleet.FleetError as exc:
+    runner["noDocker"] = str(exc)
+os.environ["PATH"] = _path
+report["runner"] = runner
+
+with open(os.path.join(WORK, "report.json"), "w", encoding="utf-8") as f:
+    json.dump(report, f, indent=1, sort_keys=True)

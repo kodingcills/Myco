@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Mutation proof for #1092: the arm (b) LibreOffice profile capture on the R1 public path (the
+# fleet provider's host-side read, the capture, the DONE gate hook's binding and the runner
+# patch). Applies each mutant to one guard, runs the test file that pins it (with a time limit,
+# so no kill by hang), expects a FAILURE, and restores the file. Exits 1 if any mutant survives,
+# a pattern is stale, or any file is left modified.
+#
+#   bash scripts/osworld-capture-mutation-proof.sh
+#
+# Fakes only (fake desktops behind a fake docker cp, the real gate CLI): no network, no OSWorld
+# checkout, no container, no VM, no model, no paid API.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+survived=0
+mutants=0
+before=$(git diff -- src scripts test | sha256sum)
+run_mutant() {
+  local id="$1" file="$2" from="$3" to="$4" test="$5"
+  mutants=$((mutants + 1))
+  cp "$file" "$file.mutation-backup"
+  if ! FROM="$from" TO="$to" npx tsx scripts/replace-once.ts "$file"; then
+    echo "$id: PATTERN NOT FOUND in $file"
+    survived=1
+    mv "$file.mutation-backup" "$file"
+    return
+  fi
+  local start=$SECONDS
+  timeout 150 pnpm exec vitest run "$test" >/dev/null 2>&1
+  local status=$?
+  if [ "$status" -eq 0 ]; then
+    echo "$id: SURVIVED ($file)"
+    survived=1
+  elif [ "$status" -eq 124 ]; then
+    echo "$id: SURVIVED: TIMED OUT, a kill by hang does not count ($file)"
+    survived=1
+  else
+    echo "$id: killed in $((SECONDS - start))s by $test"
+  fi
+  mv "$file.mutation-backup" "$file"
+}
+
+H=src/gate-hooks/osworld/myco_done_gate.py
+C=src/osworld-route/myco_profile_capture.py
+F=src/benchmark/upstream/fleet/myco_fleet_provider.py
+P=src/gate-hooks/osworld/run_multienv_claude.gate.patch
+TC=test/benchmark/osworld-profile-capture.test.ts
+TH=test/benchmark/osworld-gate-hook.test.ts
+
+# The hook: capture on every DONE, before the gate; a failed capture is a harness fault.
+run_mutant K1-hook-skips-capture "$H" '                self._capture()
+                accepted, verdict, codes = self._check(response)' '                accepted, verdict, codes = self._check(response)' "$TC"
+run_mutant K2-capture-after-gate "$H" '                self._capture()
+                accepted, verdict, codes = self._check(response)' '                accepted, verdict, codes = self._check(response)
+                self._capture()' "$TC"
+run_mutant K3-capture-fault-swallowed "$H" '            raise StateNotCaptured("STATE_NOT_CAPTURED") from exc' '            pass' "$TC"
+run_mutant K4-bind-another-trial "$H" '        capture = profile.bind(task_id, run_id, evidence_root)' '        capture = profile.bind(task_id, "trial-a", evidence_root)' "$TC"
+run_mutant K5-gate-arm-without-capture "$H" '            if not callable(capture):
+                raise ValueError(CAPTURE_REQUIRED)' '            pass' "$TH"
+run_mutant K6-relative-evidence-root "$H" '    if not root.startswith("/") or root.startswith("//"):' '    if False:' "$TH"
+run_mutant K7-second-evidence-root "$H" '    if (len(flags) != 1 or flags[0] + 1 >= len(argv)' '    if (len(flags) < 1 or flags[0] + 1 >= len(argv)' "$TH"
+run_mutant K8-no-profile-no-capture "$H" '        if profile is None:
+            raise ValueError(CAPTURE_REQUIRED)
+        capture = profile.bind(task_id, run_id, evidence_root)' '        capture = profile.bind(task_id, run_id, evidence_root) if profile is not None else (lambda entry: None)' "$TH"
+
+# The capture: this trial's folder, a stale copy never judged, a closed answer shape, no link.
+run_mutant K9-capture-another-run-dir "$C" '        self.folder = os.path.join(evidence_root, run_id, *EVIDENCE_DIRS)' '        self.folder = os.path.join(evidence_root, task_id, *EVIDENCE_DIRS)' "$TC"
+run_mutant K10-stale-copy-kept "$C" '        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise CaptureFault("STALE_COPY_NOT_REMOVED") from exc
+        if os.path.lexists(self.path):
+            raise CaptureFault("STALE_COPY_NOT_REMOVED")' '        pass' "$TC"
+run_mutant K11-trial-check-dropped "$C" '                or entry.get("runId") != self.run_id):' '                or False):' "$TC"
+run_mutant K12-answer-bytes-unchecked "$C" '        if not isinstance(data, bytes) or len(data) > PROFILE_LIMIT:' '        if False:' "$TC"
+run_mutant K13-status-unchecked "$C" '        if not (isinstance(answer, tuple) and len(answer) == 2 and answer[0] in STATUSES):' '        if not (isinstance(answer, (tuple, list)) and len(answer) == 2):' "$TC"
+run_mutant K14-link-in-evidence-path "$C" '            if os.path.islink(here) or not os.path.isdir(here):' '            if not os.path.isdir(here):' "$TC"
+run_mutant K15-provider-fault-not-a-fault "$C" '            raise CaptureFault("GUEST_READ_FAILED") from exc' '            return "missing"' "$TC"
+
+# The provider: host-side copy of this desktop's own file; fail closed on everything else.
+run_mutant K16-copy-another-container "$F" '        code, data, err = self.docker_copy(["cp", "%s:%s" % (name, guest_path), "-"],' '        code, data, err = self.docker_copy(["cp", "%s:%s" % ("myco-fleet-trial-a", guest_path), "-"],' "$TC"
+run_mutant K17-link-followed "$F" '            if not first.isreg():
+                return "unreadable", None' '            if first.isdir():
+                return "unreadable", None' "$TC"
+run_mutant K18-two-members-accepted "$F" '            if len(members) != 1:' '            if False:' "$TC"
+run_mutant K19-other-name-accepted "$F" '            if not members or members[0].name != name:' '            if not members:' "$TC"
+run_mutant K20-oversized-member-accepted "$F" '            if first.size > limit:' '            if False:' "$TC"
+run_mutant K21-oversized-copy-not-unreadable "$F" '        if data is None:
+            # More archive than the limit allows: the guest file is over the limit.
+            return "unreadable", None' '        pass' "$TC"
+run_mutant K22-missing-without-running-check "$F" '                if running.strip() == "true":' '                if True:' "$TC"
+run_mutant K23-unknown-docker-error-is-missing "$F" '            if COPY_MISSING.search(err or ""):' '            if True:' "$TC"
+run_mutant K24-guest-path-unchecked "$F" '                or any(seg in (".", "..") for seg in guest_path.split("/"))):' '                and False):' "$TC"
+run_mutant K25-runner-not-killed "$F" '            proc.kill()
+        else:' '            pass
+        else:' "$TC"
+run_mutant K26-runner-waits-on-stderr "$F" '        else:
+            err = proc.stderr.read(65536).decode("utf-8", "replace")' '        err = proc.stderr.read(65536).decode("utf-8", "replace")' "$TC"
+
+# The runner patch: the profile source is handed to the hook.
+run_mutant K27-patch-drops-profile "$P" '+                            profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm),
+' '' "$TC"
+
+after=$(git diff -- src scripts test | sha256sum)
+if [ "$before" != "$after" ]; then
+  echo "a mutant left a file modified"
+  survived=1
+fi
+echo "$mutants mutants"
+if [ "$survived" -ne 0 ]; then
+  echo "MUTATION PROOF FAILED"
+  exit 1
+fi
+echo "all mutants killed"

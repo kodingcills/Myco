@@ -75,12 +75,12 @@ export const OSWORLD_HARNESS = {
   grader: "desktop_env/desktop_env.py#DesktopEnv.evaluate",
   /**
    * SHA-256 of the runner after the documented patch surface (docs/benchmark/upstream/gate-hook.md):
-   * the $0 route in place of the stock agent (ruling (a), #954), the DONE gate hook and the
-   * `myco-fleet` provider choice. All three arms run this same patched runner; arms no-gate and
+   * the $0 route in place of the stock agent (ruling (a), #954), the DONE gate hook, the arm (b)
+   * state capture's profile source (#1092) and the `myco-fleet` provider choice. All three arms run this same patched runner; arms no-gate and
    * self-check bypass the gate by configuration. A run stamp must carry this digest for the
    * runner file and the upstream digest for every other harness file.
    */
-  patchedAgentRunnerSha256: "44683efcec28d6e9a9b630ae10e7d2c4aaa7c380b77235d50f58db116b330ca4",
+  patchedAgentRunnerSha256: "89f3bf5b7073b37a3c8afe4fdab8247d6bf99b0a3c7118302aa2fb257d2c4070",
   /**
    * Every harness file a run uses patched, with its patched SHA-256: the runner ($0 route, gate
    * hook and the `myco-fleet` provider choice) and the two files the provider registration patch
@@ -90,7 +90,7 @@ export const OSWORLD_HARNESS = {
    */
   patchedFiles: {
     "scripts/python/run_multienv_claude.py":
-      "44683efcec28d6e9a9b630ae10e7d2c4aaa7c380b77235d50f58db116b330ca4",
+      "89f3bf5b7073b37a3c8afe4fdab8247d6bf99b0a3c7118302aa2fb257d2c4070",
     "desktop_env/desktop_env.py":
       "383fc1e64c5aaa22de779645ab7911180878242379413d38fb59e002ed75340d",
     "desktop_env/providers/__init__.py":
@@ -152,13 +152,13 @@ export const MYCO_FLEET = {
     "src/benchmark/upstream/fleet/server.sha256":
       "7310403b5101629194d409b6f36b6bac3cd292bcfef0580a3b0de604aefd7ac1",
     "src/benchmark/upstream/fleet/myco_fleet_provider.py":
-      "40d442ab66c59d520a0f0046d19597f4320ac6063def6505845ac18adf130920",
+      "5144fb773f72ba0490494dba83e2a0423cdef8b0c951ea2b992970e1e57d598c",
     "src/benchmark/upstream/fleet/desktop_env_providers.patch":
       "70222e0cc0cda0397958b94e4f7fd0370bcbf98aab463551cdf87eac897b2e7d",
   } as Readonly<Record<string, string>>,
   referenceFiles: {
     "src/benchmark/upstream/fleet/myco_fleet_provider.py":
-      "40d442ab66c59d520a0f0046d19597f4320ac6063def6505845ac18adf130920",
+      "5144fb773f72ba0490494dba83e2a0423cdef8b0c951ea2b992970e1e57d598c",
     "src/benchmark/upstream/fleet/utm_reference_provider.py":
       "515cafae189b00b28380e3ad327783928860f2c2b5a82b11ba81ac10469d0150",
     "src/benchmark/upstream/fleet/desktop_env_providers.patch":
