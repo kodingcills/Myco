@@ -491,6 +491,28 @@ describe("D1: the dataset README is published by hand, not by an exporter", () =
     );
   });
 
+  it("#927: the README gives the true reason for the schema-key rule and the one-segment match", () => {
+    // Executed by test/export-guard/identity-verdicts.test.ts "#927 item 3".
+    const text = (doc: string) => readFileSync(join(root, doc), "utf8").replace(/\s+/g, " ");
+    const readme = text("docs/data/README.md");
+    // A given episode holds fewer than the schema's key paths: "on every export" was loose.
+    expect(readme).not.toContain("because the exporter writes it on every export");
+    expect(readme).toContain(
+      "its name is the format's own vocabulary, taken from the schema and never from input",
+    );
+    expect(readme).toContain(
+      "a key that itself holds `.` or `[` (`items[31].seq`) is never taken for a schema path, in the manifest too",
+    );
+    expect(text("docs/product/linux-scale.md")).toContain(
+      "a key is matched as one segment, so a key that holds `.` or `[` is never taken for a schema path",
+    );
+    const code = readFileSync(join(root, "src/dataset/closed.ts"), "utf8").replace(
+      /\s*\n\s*\/\/\s*/g,
+      " ",
+    );
+    expect(code).not.toContain("the exporter writes it on every export");
+  });
+
   it("the shared module's comment states the same rule (verdict nit 4)", () => {
     const text = readFileSync(join(root, "src/export-guard/identity-words.ts"), "utf8").replace(
       /\s*\n\s*\*\s*/g,
