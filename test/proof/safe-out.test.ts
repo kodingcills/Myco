@@ -219,7 +219,8 @@ describe("proof export --out: temp file and rename, never through a hard link (#
     const out = join(l.outDir, "b.json");
     const planted = join(l.outDir, `.b.json.${process.pid}.tmp`);
     writeFileSync(planted, "not mine\n");
-    expect(codeOf(() => replaceFile(out, "abc", [l.runDir]))).toMatch(/EEXIST/);
+    // The exclusive create's EEXIST is a refusal with the write's code, never uncoded (#834 N3).
+    expect(codeOf(() => replaceFile(out, "abc", [l.runDir]))).toBe("PROOF_OUT");
     expect(readFileSync(planted, "utf8")).toBe("not mine\n");
     expect(existsSync(out)).toBe(false);
   });

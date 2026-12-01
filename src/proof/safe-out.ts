@@ -51,6 +51,16 @@
  * an input directory; the write is still refused, and nothing is renamed. A concurrent local
  * writer inside the output path is outside the harness trust model.
  *
+ * RACED RUNS END IN A CODE (#834 N3): a path component that vanishes or changes type while it is
+ * being resolved or written (another process removing a symlink, swapping a directory for a file)
+ * makes a lookup fail. Each such lookup fails closed and coded: `realOf` gives `undefined` when a
+ * link's target cannot be read or the working directory cannot be resolved (so the path counts as
+ * unresolvable, refused as `--out` and containing everything as a root); an entry is examined with
+ * one `lstat`, never "exists, then lstat again"; and a path-shape error (`PATH_RACE_ERRORS`) from
+ * the exclusive create of the temporary file or from the rename is refused with the write's
+ * `code`. Other errors (no permission, no space, an I/O error) are not caused by a path changing
+ * and are not reported as a refusal.
+ *
  * Refusals are `ProofExportError("PROOF_OUT")` with a structural message: never a path.
  */
 import {
@@ -61,6 +71,7 @@ import {
   readlinkSync,
   realpathSync,
   renameSync,
+  type Stats,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -73,6 +84,31 @@ const fail = (code: string, message: string): never => {
 
 /** Linux's limit on symlinks followed in one lookup (`MAXSYMLINKS`); more is ELOOP. */
 const MAX_LINKS = 40;
+
+/**
+ * The errors a path lookup gives when a component vanished or changed type under it (#834 N3):
+ * the exclusive create or the rename refuses these with the write's code, never uncoded.
+ */
+const PATH_RACE_ERRORS: ReadonlySet<string> = new Set([
+  "EEXIST",
+  "EINVAL",
+  "EISDIR",
+  "ELOOP",
+  "ENOENT",
+  "ENOTDIR",
+  "ENOTEMPTY",
+  "EXDEV",
+]);
+
+/** Run `f`; a path-shape error (`PATH_RACE_ERRORS`) becomes a refusal with `code`. */
+function refusePathRace<T>(f: () => T, code: string, message: string): T {
+  try {
+    return f();
+  } catch (e) {
+    if (PATH_RACE_ERRORS.has(String((e as NodeJS.ErrnoException).code))) fail(code, message);
+    throw e;
+  }
+}
 
 /** The root of `p` and its components (empty and `.` components dropped, `..` kept). */
 function components(p: string): { root: string; parts: string[] } {
@@ -90,10 +126,19 @@ function components(p: string): { root: string; parts: string[] } {
  * each `..` taken from the real directory reached so far. Components that do not exist yet
  * (which a write would create) are appended as given. `undefined` when the kernel could not
  * resolve it either: a `..` after a component that does not exist, more than `MAX_LINKS`
- * symlinks, or a lookup error other than "does not exist" (a component under a file, say).
+ * symlinks, a lookup error other than "does not exist" (a component under a file, say), a link
+ * whose target cannot be read (it vanished or stopped being a link after its `lstat`, #834 N3),
+ * or a relative `p` while the working directory cannot be resolved.
  */
 export function realOf(p: string): string | undefined {
-  const start = isAbsolute(p) ? p : `${realpathSync.native(process.cwd())}${sep}${p}`;
+  let start = p;
+  if (!isAbsolute(p)) {
+    try {
+      start = `${realpathSync.native(process.cwd())}${sep}${p}`;
+    } catch {
+      return undefined;
+    }
+  }
   const { root, parts } = components(start);
   const queue = [...parts];
   let cur = root;
@@ -127,7 +172,12 @@ export function realOf(p: string): string | undefined {
     }
     links += 1;
     if (links > MAX_LINKS) return undefined;
-    const link = readlinkSync(next);
+    let link: string;
+    try {
+      link = readlinkSync(next);
+    } catch {
+      return undefined; // raced: the link vanished or changed type after its lstat (#834 N3)
+    }
     if (isAbsolute(link)) cur = parse(link).root;
     queue.unshift(...components(link).parts);
   }
@@ -190,7 +240,8 @@ export function resolveOut(out: string, code = "PROOF_OUT"): string {
   if (split === undefined) return fail(code, "the output path does not end in a file name");
   const parent = realOf(split.parent);
   if (parent === undefined) return fail(code, "the output path cannot be resolved");
-  if (entryExists(parent) && !lstatSync(parent).isDirectory())
+  const parentSt = lstatOf(parent);
+  if (parentSt !== undefined && !parentSt.isDirectory())
     fail(code, "the output path cannot be resolved");
   const textual = splitLast(resolve(out));
   const textualParent = textual === undefined ? undefined : realOf(textual.parent);
@@ -213,20 +264,22 @@ export function fileRoots(path: string): string[] {
   return [named, real === undefined ? path : dirname(real)];
 }
 
-/** Whether a directory entry exists at `path` (a symlink counts, even a dangling one). */
-function entryExists(path: string): boolean {
+/**
+ * The directory entry at `path`, not followed (a symlink counts, even a dangling one), or
+ * `undefined` when there is none. One `lstat`: an entry removed between an existence check and a
+ * second `lstat` cannot throw uncoded (#834 N3).
+ */
+function lstatOf(path: string): Stats | undefined {
   try {
-    lstatSync(path);
-    return true;
+    return lstatSync(path);
   } catch {
-    return false;
+    return undefined;
   }
 }
 
 /** Refuse a resolved output target that is a symlink (dangling or not); absent is allowed. */
 export function refuseSymlinkOut(target: string, code: string): void {
-  if (entryExists(target) && lstatSync(target).isSymbolicLink())
-    fail(code, "the output path is a symlink");
+  if (lstatOf(target)?.isSymbolicLink() === true) fail(code, "the output path is a symlink");
 }
 
 /**
@@ -311,7 +364,11 @@ export function replaceFile(
   let created: { dev: number; ino: number } | undefined;
   let tempDir: string | undefined;
   try {
-    const fd = openSync(temp, "wx");
+    const fd = refusePathRace(
+      () => openSync(temp, "wx"),
+      code,
+      "the temporary file cannot be created",
+    );
     try {
       const st = fstatSync(fd);
       created = { dev: st.dev, ino: st.ino };
@@ -331,7 +388,7 @@ export function replaceFile(
       throw new ProofExportError(code, "the temporary file's directory cannot be confirmed");
     for (const root of roots)
       if (isInside(tempDir, root)) fail(code, "the output path is inside an input directory");
-    renameSync(temp, target);
+    refusePathRace(() => renameSync(temp, target), code, "the output path cannot be replaced");
     created = undefined;
   } finally {
     if (created !== undefined) {
