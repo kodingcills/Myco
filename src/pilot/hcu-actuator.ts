@@ -336,7 +336,8 @@ export interface ActuatorOptions extends ActuatorLossHooks {
   /**
    * Persist the harness-facing state (#742 round 2, B1). Called synchronously at creation and
    * on every change; the call made just before an action is sent must succeed, or the action
-   * is not sent (`ACTUATOR_UNAVAILABLE`, nothing spent), so the record can only over-count.
+   * is not sent (`ACTUATOR_UNAVAILABLE`, nothing spent, and HCU is lost with cause
+   * `state-record`, #790 S3), so the record can only over-count.
    */
   readonly record?: (state: ActuatorState) => void;
   /**
@@ -358,8 +359,8 @@ export interface ActuatorOptions extends ActuatorLossHooks {
  * is spent or the trial ended, and only then looks at the decision.
  *
  * #743, mid-trial HCU loss: a failed connect, a failed screenshot, `HCU_STALL_RUN_LIMIT`
- * stalled action deliveries in a row, or (round 3) the session ending (`sessionEnded`) mark HCU
- * LOST (the rule both arms share). From then on every tool call is refused with
+ * stalled action deliveries in a row, (round 3) the session ending (`sessionEnded`), or (#790
+ * S3) a failed pre-send state record mark HCU LOST (the rule both arms share). From then on every tool call is refused with
  * `ACTUATOR_UNAVAILABLE` without touching HCU and without spending a step, and `hooks.onLoss`
  * is told the cause so the harness can fail the attempt as a harness fault. The agent sees
  * codes only, as before.
@@ -530,6 +531,9 @@ export function createActuator(
     try {
       options.record?.({ ...state(), spent: spent + 1, sentAt: [...sentAt, received] });
     } catch {
+      // #790 S3: a harness loss, never a refusal the agent can retry past: latched like a
+      // failed connect or screenshot, so the attempt is a harness fault.
+      lose("state-record");
       return refusal(ACTUATOR_CODES.unavailable);
     }
     spent += 1;

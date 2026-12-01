@@ -8,7 +8,12 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { UpstreamPin } from "../../src/benchmark/upstream/import.ts";
-import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
+import {
+  MYCO_FLEET,
+  OSWORLD_HARNESS,
+  OSWORLD_HF_ASSETS,
+  OSWORLD_PIN,
+} from "../../src/benchmark/upstream/pins.ts";
 import type { HarnessStamp } from "../../src/benchmark/upstream/r1-grade.ts";
 
 /**
@@ -24,6 +29,11 @@ export function pinnedStamp(provider: "myco-fleet" | "utm-reference" = "myco-fle
     provider,
     imageDigest: provider === "myco-fleet" ? `sha256:${"a".repeat(64)}` : null,
     fleetFiles: { ...(provider === "myco-fleet" ? MYCO_FLEET.files : MYCO_FLEET.referenceFiles) },
+    hfAssets: {
+      repo: OSWORLD_HF_ASSETS.repo,
+      revision: OSWORLD_HF_ASSETS.revision,
+      moduleSha256: OSWORLD_HF_ASSETS.moduleSha256,
+    },
   };
 }
 

@@ -142,6 +142,7 @@ export function multiStepDemoRun(): Promise<DemoRunClip> {
         const list = records.get(runId) ?? [];
         list.push(timelineRecord(runId, at, Buffer.from(svg, "utf8"), before, after));
         records.set(runId, list);
+        return undefined;
       },
     });
     const runId = "ms-slip-then-repair-retry";
