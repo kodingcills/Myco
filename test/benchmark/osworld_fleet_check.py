@@ -17,12 +17,15 @@ names. No container, VM, image, model or network beyond 127.0.0.1.
 
 import hashlib
 import http.server
+import importlib.abc
+import importlib.machinery
 import json
 import os
 import shutil
 import subprocess
 import sys
 import threading
+import types
 
 FLEET_DIR, WORK = sys.argv[1], sys.argv[2]
 OSWORLD = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None
@@ -348,6 +351,120 @@ report["parity"] = {
     "fleetFiles": {k: list(v) for k, v in parity.FLEET_FILES.items()},
     "grader": parity.GRADER_VERSION,
 }
+
+
+def hf_load(url):
+    """#1021: what the parity harness hands env.reset for a task whose download names ``url``."""
+    rel = "evaluation_examples/examples/x/hf.json"
+    body = json.dumps({"id": "hf", "config": [{"type": "download", "parameters": {
+        "files": [{"url": url, "path": "/home/user/a.xlsx"}]}}]}).encode()
+    with open(os.path.join(osw, rel), "wb") as f:
+        f.write(body)
+    try:
+        config = parity.load_task(osw, {"taskFile": rel,
+                                        "taskFileSha256": hashlib.sha256(body).hexdigest()})
+        return config["config"][0]["parameters"]["files"][0]["url"]
+    except parity.ParityError as exc:
+        return "refused:" + str(exc)
+
+
+HF_BASE = "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/"
+report["parity"]["hfPin"] = {
+    "main": hf_load(HF_BASE + "main/libreoffice_calc/t/a.xlsx"),
+    "otherRevision": hf_load(HF_BASE + "0123456789abcdef0123456789abcdef01234567/libreoffice_calc/t/a.xlsx"),
+}
+
+
+def real_factory_report():
+    """#1021 round 2 (B3): run the real-run entry point, real_env_factory, with a fake
+    ``requests`` module and a fake ``desktop_env.desktop_env``, and record whether it installed
+    the fetch guard, and whether that happened before upstream's DesktopEnv was imported."""
+    seen = {"guardAtImport": None, "made": None}
+
+    class Prepared:
+        def __init__(self, url):
+            self.url = url
+
+    class FakeSession:
+        calls = []
+
+        def request(self, method, url, *args, **kwargs):
+            return self.send(Prepared(url))
+
+        def send(self, prepared, *args, **kwargs):
+            FakeSession.calls.append(prepared.url)
+            return "response"
+
+    fake_requests = types.ModuleType("requests")
+    fake_requests.sessions = types.SimpleNamespace(Session=FakeSession)
+    original_request = FakeSession.request
+    original_send = FakeSession.send
+
+    class FakeDesktopEnv:
+        def __init__(self, **kwargs):
+            seen["made"] = kwargs
+
+    class Loader(importlib.abc.Loader):
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            seen["guardAtImport"] = (getattr(FakeSession.request, "myco_hf_guard", False) is True
+                                     and getattr(FakeSession.send, "myco_hf_guard", False) is True)
+            module.DesktopEnv = FakeDesktopEnv
+
+    class Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path=None, target=None):
+            if name == "desktop_env.desktop_env":
+                return importlib.machinery.ModuleSpec(name, Loader())
+            return None
+
+    saved = {k: sys.modules.pop(k, None) for k in ("requests", "desktop_env.desktop_env")}
+    saved_path = list(sys.path)
+    finder = Finder()
+    sys.modules["requests"] = fake_requests
+    sys.meta_path.insert(0, finder)
+    try:
+        make = parity.real_env_factory(osw, "myco-fleet")
+        make()
+        session = FakeSession()
+        fetch = {}
+        for name, url in (("main", HF_BASE + "main/libreoffice_calc/t/a.xlsx"),
+                          ("pinned", HF_BASE + parity.hf_asset_pin.HF_REVISION + "/libreoffice_calc/t/a.xlsx"),
+                          ("trailingDotMain", HF_BASE.replace("huggingface.co/", "huggingface.co./")
+                           + "main/libreoffice_calc/t/a.xlsx")):
+            n = len(FakeSession.calls)
+            try:
+                result = session.request("GET", url)
+            except parity.hf_asset_pin.HfPinRefused as exc:
+                result = "refused:" + exc.code
+            fetch[name] = {"result": result, "sent": len(FakeSession.calls) > n}
+        n = len(FakeSession.calls)
+        try:
+            result = session.send(Prepared(HF_BASE + "main/libreoffice_calc/t/a.xlsx"))
+        except parity.hf_asset_pin.HfPinRefused as exc:
+            result = "refused:" + exc.code
+        fetch["sendMain"] = {"result": result, "sent": len(FakeSession.calls) > n}
+        return {
+            "guardInstalled": FakeSession.request is not original_request
+            and getattr(FakeSession.request, "myco_hf_guard", False) is True
+            and FakeSession.send is not original_send
+            and getattr(FakeSession.send, "myco_hf_guard", False) is True,
+            "guardAtImport": seen["guardAtImport"],
+            "provider": (seen["made"] or {}).get("provider_name"),
+            "fetch": fetch,
+        }
+    finally:
+        sys.meta_path.remove(finder)
+        sys.path[:] = saved_path
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+report["parity"]["realFactory"] = real_factory_report()
 with open(os.path.join(osw, tasks[0]["taskFile"]), "ab") as f:
     f.write(b" ")
 try:

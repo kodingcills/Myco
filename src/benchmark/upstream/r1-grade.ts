@@ -20,6 +20,9 @@
  *    so a hand-edited stamp, or one copied from another run, is refused; the image digest is
  *    the one the container runtime reported for each desktop, which the fleet provider
  *    appended to the run's desktop ledger, tied to the same stamp;
+ *  - refuses a run whose stamp does not record the pinned Hugging Face asset revision and the
+ *    pinned runtime rewrite module (#1021, OSWORLD_HF_ASSETS), so no score rests on assets
+ *    fetched from a moving branch;
  *  - reads the score upstream wrote to `result.txt` and maps it: `pass` iff exactly 1.0
  *    (pending ruling `pass-threshold`), `fail` for any other finite score, `ungradable` when
  *    the file is missing or is not one number (an errored task writes no result.txt);
@@ -33,7 +36,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { sha256Hex } from "./import.ts";
-import { MYCO_FLEET, OSWORLD_HARNESS } from "./pins.ts";
+import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_HF_ASSETS } from "./pins.ts";
 
 /** The grader version every R1 row must carry: the upstream evaluate path at the pin. */
 export const OSWORLD_EVALUATE_GRADER = `osworld-desktopenv-evaluate@${OSWORLD_HARNESS.commit}`;
@@ -56,6 +59,17 @@ export interface HarnessStamp {
   readonly imageDigest: string | null;
   /** Myco repo path -> SHA-256 of the provider and image files the run used. */
   readonly fleetFiles: Readonly<Record<string, string>>;
+  /**
+   * The Hugging Face asset pin the run fetched by (#1021): the dataset, its revision and the
+   * SHA-256 of the runtime rewrite module the patched runner loaded (null if absent).
+   */
+  readonly hfAssets?: HfAssetsStamp;
+}
+
+export interface HfAssetsStamp {
+  readonly repo: string;
+  readonly revision: string;
+  readonly moduleSha256: string | null;
 }
 
 export type StampProvider = typeof MYCO_FLEET.provider | typeof MYCO_FLEET.referenceProvider;
@@ -96,6 +110,7 @@ export function stampHarness(
     const bytes = run.readRepoFile(rel);
     if (bytes !== null) fleetFiles[rel] = sha256Hex(bytes);
   }
+  const hfModule = run.readRepoFile(OSWORLD_HF_ASSETS.module);
   return {
     repo: OSWORLD_HARNESS.repo,
     commit,
@@ -103,6 +118,11 @@ export function stampHarness(
     provider: run.provider,
     imageDigest: run.imageDigest,
     fleetFiles,
+    hfAssets: {
+      repo: OSWORLD_HF_ASSETS.repo,
+      revision: OSWORLD_HF_ASSETS.revision,
+      moduleSha256: hfModule === null ? null : sha256Hex(hfModule),
+    },
   };
 }
 
@@ -144,6 +164,14 @@ export function harnessStampProblems(
     const got = stamp.fleetFiles?.[rel];
     if (got === undefined) out.push(`FLEET_FILE_MISSING:${rel}`);
     else if (got !== digest) out.push(`FLEET_FILE_MODIFIED:${rel}`);
+  }
+  // #1021: every run fetches its Hugging Face assets by the pinned revision, never `main`.
+  const hf = stamp.hfAssets;
+  if (hf === undefined || hf === null) out.push("HF_ASSET_PIN_MISSING");
+  else {
+    if (hf.repo !== OSWORLD_HF_ASSETS.repo || hf.revision !== OSWORLD_HF_ASSETS.revision)
+      out.push("HF_ASSET_PIN_MISMATCH");
+    if (hf.moduleSha256 !== OSWORLD_HF_ASSETS.moduleSha256) out.push("HF_ASSET_MODULE_MODIFIED");
   }
   return out;
 }
