@@ -72,6 +72,18 @@ export interface BenchmarkArmRow {
   } | null;
   readonly accepted: boolean;
   readonly persistedSha256: string | null;
+  /**
+   * #737 item 2: sha256 of the trial's `gate-tasks.json` (the gate registry the pilot runner
+   * wrote into the trial directory), so that file is bound against change after the run.
+   * Written by the pilot runner on every row; absent on rows from other runners or older ones.
+   */
+  readonly gateTasksSha256?: string;
+  /**
+   * #737 item 1: sha256 of the trial's `gate-result.json` (the gate's post-stop result, codes
+   * only, `src/pilot/gate-result.ts`). Written by the pilot runner exactly when the gate
+   * decided; absent otherwise.
+   */
+  readonly gateResultSha256?: string;
   readonly cause: { readonly kind: "agent" | "oracle" | "harness"; readonly detail: string } | null;
   readonly cost: {
     readonly modelUsd: number | null;
