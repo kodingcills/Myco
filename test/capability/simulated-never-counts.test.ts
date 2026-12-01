@@ -409,6 +409,10 @@ const C: Driver = {
         outcome: "accepted",
         code: null,
         selftestPass: true,
+        documentSha256: e.documentSha256,
+        selftestByClaim: Object.fromEntries(
+          e.claims.map((claim) => [claim, { runs: 2, caught: 2 }]),
+        ),
         signal: {
           ...s,
           advisory: true,
@@ -420,6 +424,7 @@ const C: Driver = {
     return {
       file: {
         schema: CV1_RESULTS_SCHEMA,
+        frozenCommit: "1".repeat(40),
         preregSha256: hash,
         corpus: "pc-v1",
         corpusSha256: prereg.corpus.cases.sha256,

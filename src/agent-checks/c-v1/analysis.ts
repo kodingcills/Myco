@@ -52,6 +52,7 @@ export const RESULTS_NOT_SCRIPTED = "RESULTS_NOT_SCRIPTED" as const;
 export const CV1_RESULTS_MEMBERS = [
   "schema",
   "preregSha256",
+  "frozenCommit",
   "corpus",
   "corpusSha256",
   "evidence",
@@ -69,11 +70,24 @@ export const CV1_ROW_MEMBERS = [
   "outcome",
   "code",
   "selftestPass",
+  "selftestByClaim",
+  "documentSha256",
   "signal",
 ] as const;
 
 /** Every member a mutation result may have. Any other member is `MUTANT_INVALID`. */
 export const CV1_MUTATION_MEMBERS = ["id", "provenance", "simulated", "outcome"] as const;
+
+export function resultsFrozenCommit(results: unknown): string {
+  if (
+    !isRecord(results) ||
+    !Object.hasOwn(results, "frozenCommit") ||
+    typeof results.frozenCommit !== "string" ||
+    !/^[0-9a-f]{40}$/.test(results.frozenCommit)
+  )
+    throw new CV1Refusal("RESULTS_FROZEN_COMMIT_INVALID");
+  return results.frozenCommit;
+}
 
 /** Why a file, row or mutation result is not counted as scripted. */
 export type NotScripted =
@@ -154,6 +168,31 @@ export function endedAsExpected(e: PcV1Expectation, row: Record<string, unknown>
       row.signal === null
     );
   if (row.outcome !== "accepted" || row.selftestPass !== true) return false;
+  if (
+    e.documentSha256 === null ||
+    !Object.hasOwn(row, "documentSha256") ||
+    row.documentSha256 !== e.documentSha256
+  )
+    return false;
+  const byClaim = row.selftestByClaim;
+  if (
+    !Object.hasOwn(row, "selftestByClaim") ||
+    !isRecord(byClaim) ||
+    e.claims.length === 0 ||
+    Object.keys(byClaim).length !== e.claims.length ||
+    !e.claims.every((claim) => {
+      if (!Object.hasOwn(byClaim, claim)) return false;
+      const result = byClaim[claim];
+      return (
+        isRecord(result) &&
+        typeof result.runs === "number" &&
+        Number.isSafeInteger(result.runs) &&
+        result.runs > 0 &&
+        result.caught === result.runs
+      );
+    })
+  )
+    return false;
   return e.limitSignal === null
     ? advisorySignal(row.signal, "verified", null)
     : advisorySignal(row.signal, e.limitSignal.status, e.limitSignal.code);
@@ -225,6 +264,7 @@ export function analyzeCV1(
   for (const k of Object.keys(results))
     if (!(CV1_RESULTS_MEMBERS as readonly string[]).includes(k))
       throw new CV1Refusal("RESULTS_INVALID");
+  resultsFrozenCommit(results);
   if (results.evidence !== false) throw new CV1Refusal("RESULTS_CLAIM_EVIDENCE");
   if (results.corpus !== PC_V1 || results.corpusSha256 !== prereg.corpus.cases.sha256)
     throw new CV1Refusal("CORPUS_MISMATCH");

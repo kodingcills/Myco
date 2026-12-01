@@ -38,8 +38,20 @@ function runNamed(m: Mutant): {
   // vitest matches -t against the full name with describe and it joined by a space.
   const pattern = `^${escapeRegExp(m.killedBy.name.replace(" > ", " "))}$`;
   const r = spawnSync(
-    "pnpm",
-    ["exec", "vitest", "run", m.killedBy.file, "-t", pattern, "--reporter=verbose"],
+    "nice",
+    [
+      "-n",
+      "10",
+      "pnpm",
+      "exec",
+      "vitest",
+      "run",
+      "--maxWorkers=2",
+      m.killedBy.file,
+      "-t",
+      pattern,
+      "--reporter=verbose",
+    ],
     { cwd: ROOT, encoding: "utf8", timeout: LIMIT_MS, killSignal: "SIGKILL" },
   );
   // biome-ignore lint/suspicious/noControlCharactersInRegex: strips ANSI colour codes

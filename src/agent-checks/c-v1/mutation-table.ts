@@ -522,4 +522,57 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
     ],
     killedBy: barItem("item 4: a pre-registration whose mutant count differs from the table fails"),
   },
+  {
+    id: "refusal-outcome-unchecked",
+    guard: "bar-item checks",
+    disables: "item 1: the recorded refusal code alone does not establish refusal",
+    edits: [{ file: ANALYSIS, anchor: 'row.outcome === "refused" &&', replacement: "" }],
+    killedBy: barItem("item 1: the recorded refusal code alone does not establish refusal"),
+  },
+  {
+    id: "acceptance-outcome-unchecked",
+    guard: "bar-item checks",
+    disables: "items 2 and 3: a signal and passing R5 do not establish acceptance",
+    edits: [
+      {
+        file: ANALYSIS,
+        anchor: 'if (row.outcome !== "accepted" || row.selftestPass !== true) return false;',
+        replacement: "if (row.selftestPass !== true) return false;",
+      },
+    ],
+    killedBy: barItem("items 2 and 3: a signal and passing R5 do not establish acceptance"),
+  },
+  {
+    id: "control-status-unchecked",
+    guard: "bar-item checks",
+    disables: "item 2: the control signal need not be verified",
+    edits: [
+      {
+        file: ANALYSIS,
+        anchor: "s.status === status &&",
+        replacement: "(code === null || s.status === status) &&",
+      },
+    ],
+    killedBy: barItem("item 2: the control signal must be verified"),
+  },
+  {
+    id: "limit-code-unchecked",
+    guard: "bar-item checks",
+    disables: "item 3: the known limit need not emit its recorded code",
+    edits: [{ file: ANALYSIS, anchor: "(code === null || s.code === code) &&", replacement: "" }],
+    killedBy: barItem("item 3: the known limit must emit its recorded code"),
+  },
+  {
+    id: "limit-evidence-unchecked",
+    guard: "bar-item checks",
+    disables: "item 3: the known limit need not deny R1 evidence",
+    edits: [
+      {
+        file: ANALYSIS,
+        anchor: "s.r1Evidence === false &&",
+        replacement: "(code !== null || s.r1Evidence === false) &&",
+      },
+    ],
+    killedBy: barItem("item 3: the known limit must deny R1 evidence"),
+  },
 ]);

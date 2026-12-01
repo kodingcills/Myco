@@ -61,13 +61,13 @@
     "mutationTable": {
       "table": {
         "path": "src/agent-checks/c-v1/mutation-table.ts",
-        "sha256": "345062596732507e7ac708283472a7a636a72104983160af76a61da8753ad122"
+        "sha256": "8f9ec8fcd2c420c66ac1d383329b59dd32f14b8b6846f07cbab8f9fdcb8a2db7"
       },
       "proof": {
         "path": "scripts/c-v1-mutation-proof.ts",
-        "sha256": "2d1a55d574f7b6849a8124e0ff1626e6d327c9f59de457d383a9260012a3dd32"
+        "sha256": "f29c580f594aabbf85781eb44c80f51af32b724d3bcda9539c4c48f5cfcd727f"
       },
-      "mutants": 33,
+      "mutants": 38,
       "command": "npx tsx scripts/c-v1-mutation-proof.ts"
     },
     "seeds": {
@@ -85,7 +85,7 @@
     "analysis": {
       "script": {
         "path": "scripts/c-v1-analysis.ts",
-        "sha256": "5fd94676420f270739199c960bffbb02c1ff6494e54fabb4822ed2b06c39798b"
+        "sha256": "288d569b6338872c95378d34f12bdf81e3546a7648a7ff5a42906cb1068e9bc9"
       },
       "modules": [
         {
@@ -94,15 +94,15 @@
         },
         {
           "path": "src/agent-checks/c-v1/analysis.ts",
-          "sha256": "6d81a94ad6296bfae8d6432d707eeea0db6d2679f56715b1174370d45e404bb4"
+          "sha256": "47e4b8fc88fdec845592b9b5604364f7b9cc148163011c43a794961c54387b4d"
         },
         {
           "path": "src/agent-checks/c-v1/corpus.ts",
-          "sha256": "989e38f11ed605bfb473c4d4f00f482b252642f3de8ef13d18f18f603858e442"
+          "sha256": "39b2b207921c097766fa44bd5955c954de8c7a0498f248d111982a47e5febb4e"
         },
         {
           "path": "src/agent-checks/c-v1/mutation-table.ts",
-          "sha256": "345062596732507e7ac708283472a7a636a72104983160af76a61da8753ad122"
+          "sha256": "8f9ec8fcd2c420c66ac1d383329b59dd32f14b8b6846f07cbab8f9fdcb8a2db7"
         },
         {
           "path": "src/agent-checks/c-v1/prereg.ts",
@@ -149,5 +149,5 @@
       "Ratification of C's proposal-refusal property bar itself: track C has no spec section, so the bar is proposed in this file (#863)."
     ]
   },
-  "preregSha256": "99d20ccbea8db2cd81d0d457bd08e556ea7e1c2976268737dc1ae69838f76613"
+  "preregSha256": "ae550c5c402e88bd7514c3fa92edccfe970e293faba63916bf3d317e46e23f05"
 }

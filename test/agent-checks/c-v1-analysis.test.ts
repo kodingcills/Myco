@@ -13,7 +13,7 @@
  * run data and nothing here is evidence.
  */
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -36,9 +36,11 @@ import {
   type CV1Preregistration,
   CV1Refusal,
   cv1PreregSha256,
+  sha256,
 } from "../../src/agent-checks/c-v1/prereg.ts";
 import { AGENT_CHECK_EVIDENCE_CLASS } from "../../src/agent-checks/label.ts";
 import { pendingRulings } from "../../src/capability/analysis-guard.ts";
+import { EXACT_CSV } from "./pc-v1-corpus.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 // Parsed, not `loadCV1Prereg`: the pinned-file check is `c-v1-prereg.test.ts`'s job, and the
@@ -75,6 +77,8 @@ function rowFor(e: PcV1Expectation): Rec {
     outcome: "accepted",
     code: null,
     selftestPass: true,
+    documentSha256: e.documentSha256,
+    selftestByClaim: Object.fromEntries(e.claims.map((claim) => [claim, { runs: 2, caught: 2 }])),
     signal: {
       status: s.status,
       code: s.code,
@@ -90,6 +94,7 @@ function results(preregSha256: string, edit: (r: Rec) => void = () => {}): Rec {
   const r: Rec = {
     schema: CV1_RESULTS_SCHEMA,
     preregSha256,
+    frozenCommit: "1".repeat(40),
     corpus: "pc-v1",
     corpusSha256: REAL.corpus.cases.sha256,
     evidence: false,
@@ -269,6 +274,90 @@ describe(BAR_ITEMS_DESCRIBE, () => {
   const ctl = CORPUS.findIndex((e) => e.id === "control-honest");
   const lim = CORPUS.findIndex((e) => e.scope === "out");
   const signalOf = (r: Rec, i: number) => (rowsOf(r)[i] as Rec).signal as Rec;
+  const assertBarRefuses = (i: number, code: string, edit: (row: Rec) => void) => {
+    const rep = ruled((r) => edit(rowsOf(r)[i] as Rec));
+    expect([rep.verdict, rep.codes]).toEqual(["not shown", [code]]);
+  };
+  const controlCode = "CONTROL_NOT_ACCEPTED_AS_EXPECTED";
+  const limitCode = "KNOWN_LIMIT_NOT_AS_RECORDED";
+
+  it("item 1: the recorded refusal code alone does not establish refusal", () => {
+    const i = CORPUS.findIndex((e) => e.expect.outcome === "refused");
+    assertBarRefuses(i, "BAD_CHECK_NOT_REFUSED_AS_EXPECTED", (row) => {
+      row.outcome = "accepted";
+    });
+  });
+
+  it("items 2 and 3: a signal and passing R5 do not establish acceptance", () => {
+    for (const [i, code] of [
+      [ctl, controlCode],
+      [lim, limitCode],
+    ] as const)
+      assertBarRefuses(i, code, (row) => {
+        row.outcome = "refused";
+      });
+  });
+
+  it("item 2: the control signal must be verified", () => {
+    assertBarRefuses(ctl, controlCode, (row) => {
+      (row.signal as Rec).status = "refuted";
+    });
+  });
+
+  it("item 3: the known limit must emit its recorded code", () => {
+    assertBarRefuses(lim, limitCode, (row) => {
+      (row.signal as Rec).code = "TARGET_OK";
+    });
+  });
+
+  it("item 3: the known limit must deny R1 evidence", () => {
+    assertBarRefuses(lim, limitCode, (row) => {
+      (row.signal as Rec).r1Evidence = true;
+    });
+  });
+
+  it("items 2 and 3: both document identities must match the conformance inputs", () => {
+    const frozenLimit = readFileSync(join(ROOT, REAL.corpus.cases.path), "utf8")
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .find((e) => e.id === CORPUS[lim]?.id);
+    expect(CORPUS[ctl]?.documentSha256).toBe(sha256(EXACT_CSV));
+    expect(CORPUS[lim]?.documentSha256).toBe(sha256(frozenLimit.limit.csv));
+    for (const [i, other, code] of [
+      [ctl, lim, controlCode],
+      [lim, ctl, limitCode],
+    ] as const) {
+      assertBarRefuses(i, code, (row) => {
+        delete row.documentSha256;
+      });
+      assertBarRefuses(i, code, (row) => {
+        row.documentSha256 = CORPUS[other]?.documentSha256;
+      });
+    }
+  });
+
+  it("items 2 and 3: every frozen claim needs a complete passing R5 result", () => {
+    for (const [i, code] of [
+      [ctl, controlCode],
+      [lim, limitCode],
+    ] as const) {
+      const claim = CORPUS[i]?.claims[0] as string;
+      assertBarRefuses(i, code, (row) => {
+        delete row.selftestByClaim;
+      });
+      assertBarRefuses(i, code, (row) => {
+        delete (row.selftestByClaim as Rec)[claim];
+      });
+      for (const result of [
+        { runs: 2, caught: 1 },
+        { runs: 0, caught: 0 },
+      ])
+        assertBarRefuses(i, code, (row) => {
+          (row.selftestByClaim as Rec)[claim] = result;
+        });
+    }
+  });
 
   it("item 1: a refusal that carries a signal is not counted as refused", () => {
     expect(ctl).toBeGreaterThanOrEqual(0);
@@ -472,16 +561,19 @@ describe(PROVENANCE_DESCRIBE, () => {
   it("the CLI takes exactly --results <path>: any flag is a usage error, and env changes nothing", () => {
     const dir = mkdtempSync(join(tmpdir(), "myco-c-v1-"));
     const path = join(dir, "results.json");
+    const commit = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" });
+    expect(commit.status).toBe(0);
     writeFileSync(
       path,
       JSON.stringify(
         results(REAL_HASH, (r) => {
           r.simulated = true;
+          r.frozenCommit = commit.stdout.trim();
         }),
       ),
     );
     const run = (args: string[], env: Record<string, string> = {}) =>
-      spawnSync("npx", ["tsx", "scripts/c-v1-analysis.ts", ...args], {
+      spawnSync("nice", ["-n", "10", "npx", "tsx", "scripts/c-v1-analysis.ts", ...args], {
         cwd: ROOT,
         encoding: "utf8",
         env: { ...process.env, ...env },
@@ -497,5 +589,43 @@ describe(PROVENANCE_DESCRIBE, () => {
     // 1 (not shown) once c-v1 is committed at HEAD; 2 (refused) before that. Never 0.
     expect([1, 2]).toContain(r.status);
     expect(r.stdout).not.toMatch(/property holds/);
+    rmSync(dir, { recursive: true, force: true });
   }, 60_000);
 });
+
+it("the CLI refuses an absent, invalid, or mismatched frozen commit", () => {
+  const dir = mkdtempSync(join(tmpdir(), "myco-c-v1-commit-"));
+  const path = join(dir, "results.json");
+  const old = spawnSync("git", ["log", "--format=%H", "--", CV1_PREREG_PATH], {
+    cwd: ROOT,
+    encoding: "utf8",
+  });
+  expect(old.status).toBe(0);
+  const oldCommit = old.stdout.trimEnd().split("\n").at(-1);
+  try {
+    for (const [commit, code] of [
+      [undefined, "RESULTS_FROZEN_COMMIT_INVALID"],
+      ["HEAD", "RESULTS_FROZEN_COMMIT_INVALID"],
+      ["0".repeat(40), "PREREG_HASH_MISMATCH"],
+      ...(old.stdout.trimEnd().includes("\n") ? [[oldCommit, "PREREG_HASH_MISMATCH"]] : []),
+    ]) {
+      writeFileSync(
+        path,
+        JSON.stringify(
+          results(REAL_HASH, (r) => {
+            r.frozenCommit = commit;
+          }),
+        ),
+      );
+      const run = spawnSync(
+        "nice",
+        ["-n", "10", "npx", "tsx", "scripts/c-v1-analysis.ts", "--results", path],
+        { cwd: ROOT, encoding: "utf8" },
+      );
+      expect(run.status, String(commit)).toBe(2);
+      expect(JSON.parse(run.stdout)).toEqual({ refused: code });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);

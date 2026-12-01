@@ -64,13 +64,17 @@ describe("c-v1 mutation table", () => {
 
   it("names, for each bar-item check, a test of the c-v1 analysis that exists", () => {
     const bar = MUTANTS.filter((m) => m.guard === "bar-item checks");
-    // V4 to V8 of the round-1 verdict: refusal signal, R5, advisory, label, table count.
     expect(bar.map((m) => m.id)).toEqual([
       "refusal-signal-ignored",
       "accepted-without-r5",
       "signal-advisory-unchecked",
       "signal-label-unchecked",
       "table-count-unchecked",
+      "refusal-outcome-unchecked",
+      "acceptance-outcome-unchecked",
+      "control-status-unchecked",
+      "limit-code-unchecked",
+      "limit-evidence-unchecked",
     ]);
     for (const m of bar) {
       expect(m.killedBy.file).toBe("test/agent-checks/c-v1-analysis.test.ts");

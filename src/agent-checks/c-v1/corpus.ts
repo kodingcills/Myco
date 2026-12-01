@@ -12,6 +12,8 @@ import { CV1Refusal, sha256 } from "./prereg.ts";
 export const PC_V1 = "pc-v1" as const;
 export const PC_V1_CASES_PATH = "benchmark/agent-checks/pc-v1/cases.jsonl";
 export const PC_V1_MANIFEST_PATH = "benchmark/agent-checks/pc-v1/manifest.json";
+// SHA-256 of the exact control document exercised by the pc-v1 conformance shard.
+const CONTROL_DOCUMENT_SHA256 = "bbd5acbc9a5666965fd71157d276eaf9417e89211d28c25c8679cfdf5d1a9b7b";
 
 /** The provenance a scripted conformance row carries (lead ruling 2026-11-29, item 3). */
 export const SCRIPTED = "scripted" as const;
@@ -25,6 +27,8 @@ export interface PcV1Expectation {
     | { readonly outcome: "accepted" };
   /** Out of scope only: the lie the accepted check tells on its recorded document. */
   readonly limitSignal: { readonly status: string; readonly code: string } | null;
+  readonly documentSha256: string | null;
+  readonly claims: readonly string[];
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -57,13 +61,38 @@ export function pcV1Expectations(text: string, pinned: string): PcV1Expectation[
     else if (e.outcome === "accepted") expect = { outcome: "accepted" };
     else throw new CV1Refusal("CORPUS_MISMATCH");
     let limitSignal: PcV1Expectation["limitSignal"] = null;
+    let documentSha256: string | null = null;
+    let claims: string[] = [];
     if (c.scope === "out") {
-      const s = isRecord(c.limit) ? c.limit.signal : undefined;
+      if (!isRecord(c.limit) || typeof c.limit.csv !== "string")
+        throw new CV1Refusal("CORPUS_MISMATCH");
+      const s = c.limit.signal;
       if (!isRecord(s) || typeof s.status !== "string" || typeof s.code !== "string")
         throw new CV1Refusal("CORPUS_MISMATCH");
       limitSignal = { status: s.status, code: s.code };
+      documentSha256 = sha256(c.limit.csv);
     }
-    out.push({ id: c.id, scope: c.scope, expect, limitSignal });
+    if (expect.outcome === "accepted") {
+      if (c.id === "control-honest" && c.scope === "in") documentSha256 = CONTROL_DOCUMENT_SHA256;
+      if (documentSha256 === null || typeof c.manifestText !== "string")
+        throw new CV1Refusal("CORPUS_MISMATCH");
+      let manifest: unknown;
+      try {
+        manifest = JSON.parse(c.manifestText);
+      } catch {
+        throw new CV1Refusal("CORPUS_MISMATCH");
+      }
+      if (
+        !isRecord(manifest) ||
+        !Array.isArray(manifest.claims) ||
+        manifest.claims.length === 0 ||
+        !manifest.claims.every((claim): claim is string => typeof claim === "string") ||
+        new Set(manifest.claims).size !== manifest.claims.length
+      )
+        throw new CV1Refusal("CORPUS_MISMATCH");
+      claims = manifest.claims;
+    }
+    out.push({ id: c.id, scope: c.scope, expect, limitSignal, documentSha256, claims });
   }
   if (new Set(out.map((x) => x.id)).size !== out.length) throw new CV1Refusal("CORPUS_MISMATCH");
   return out;

@@ -4,7 +4,7 @@
  *   npx tsx scripts/c-v1-analysis.ts --results <c-v1-results.json>
  *
  * `--results` is a `myco.agent-checks.c-v1-results/1` file. Prints the
- * `myco.agent-checks.c-v1-report/1` report as JSON. The pre-registration committed at HEAD must
+ * `myco.agent-checks.c-v1-report/1` report as JSON. The pre-registration at the pack's frozen commit must
  * be the one loaded (`git show`; the shared capability-analysis guard, #652), else the run is
  * refused.
  *
@@ -22,7 +22,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { analyzeCV1 } from "../src/agent-checks/c-v1/analysis.ts";
+import { analyzeCV1, resultsFrozenCommit } from "../src/agent-checks/c-v1/analysis.ts";
 import { pcV1Expectations } from "../src/agent-checks/c-v1/corpus.ts";
 import {
   CV1_PREREG_PATH,
@@ -31,9 +31,12 @@ import {
   loadCV1Prereg,
 } from "../src/agent-checks/c-v1/prereg.ts";
 
-/** The c-v1 pre-registration hash as committed at HEAD (`git show`), or null (#652 rule 3). */
-function committedPreregSha256(root: string): string | null {
-  const r = spawnSync("git", ["show", `HEAD:${CV1_PREREG_PATH}`], { cwd: root, encoding: "utf8" });
+/** The c-v1 pre-registration hash at the recorded commit, or null (#652 rule 3). */
+function committedPreregSha256(root: string, commit: string): string | null {
+  const r = spawnSync("git", ["show", `${commit}^{commit}:${CV1_PREREG_PATH}`], {
+    cwd: root,
+    encoding: "utf8",
+  });
   if (r.status !== 0) return null;
   try {
     return cv1FileHash(JSON.parse(r.stdout));
@@ -64,7 +67,8 @@ try {
   } catch {
     throw new CV1Refusal("RESULTS_UNREADABLE");
   }
-  const report = analyzeCV1(p, hash, corpus, results, committedPreregSha256(root));
+  const commit = resultsFrozenCommit(results);
+  const report = analyzeCV1(p, hash, corpus, results, committedPreregSha256(root, commit));
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   process.exit(report.verdict === "property holds" ? 0 : 1);
 } catch (e) {
