@@ -42,6 +42,7 @@ pnpm myco-watch --run <runId> --task <taskId> \
   --decision-log <the file given to myco-gate --audit> \
   --frames <dir>                      # frames from <dir>/<runId>/*.png (PNG only)
 # or: --sealed-capture <vaultRoot>    # PNGs under <vaultRoot>/<runId>/captured/**
+# or: --demo-frames <out>/replay      # a recorded mock demo run (always MOCK; replay.md)
 ```
 
 - `--run` is required and can be repeated. The page shows only the runs you name. A

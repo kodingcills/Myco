@@ -29,8 +29,8 @@ LibreOffice Calc and Python-UNO and exits 1 if either is missing (the configs ar
 written); see [Quickstart: one command](#quickstart-one-command). The watch line prints its
 local URL and keeps serving until you press Ctrl-C. A 90-second walkthrough with the exact
 commands is in [docs/product/demo-storyboard.md](docs/product/demo-storyboard.md): it also
-re-verifies demo runs with `myco verify`, and lists the clip export (`myco clip export`) as
-pending until [#1019](https://github.com/kodingcills/Myco/issues/1019) lands.
+re-verifies demo runs with `myco verify`, replays a recorded run, and exports it with
+`myco clip export` as a MOCK-watermarked GIF (mock, not evidence).
 
 ---
 
