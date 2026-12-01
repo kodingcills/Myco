@@ -18,14 +18,13 @@ import {
 } from "../../src/gate/families.ts";
 import {
   buildRegistry,
-  createGate,
   type EvidenceReader,
   fileEvidenceReader,
   type TaskEntry,
 } from "../../src/gate/gate.ts";
 import { FIXTURE_COLUMNS, generateFixture } from "../../src/tasks/fixture.ts";
 import { groundTruth } from "../../src/tasks/intent.ts";
-import { tempRoot, writeState } from "./helpers.ts";
+import { operatorGate, tempRoot, writeState } from "./helpers.ts";
 
 const sha256 = (text: string | Uint8Array) => createHash("sha256").update(text).digest("hex");
 const COLUMN_TYPES: Record<string, ColumnType> = Object.fromEntries(
@@ -99,7 +98,7 @@ async function run(opts: {
   writeState(root, "r", "sheet.csv", opts.saved);
   if (opts.fixtureOnDisk !== undefined) writeState(root, "r", "fixture.csv", opts.fixtureOnDisk);
   const families = new Map([[calcRecordEditFamily.id, opts.family ?? calcRecordEditFamily]]);
-  const gate = createGate({
+  const gate = operatorGate({
     tasks: buildRegistry([entry(opts.spec)], families),
     reader: (opts.reader ?? fileEvidenceReader)(root),
     assignment: { taskId: "calc", runId: "r" },
@@ -224,7 +223,7 @@ describe("a tampered or missing sealed fixture is refused, and the oracle never 
     const root = tempRoot();
     writeState(root, "r", "sheet.csv", honestEdit(INJECTED));
     const path = writeState(root, "r", "fixture.csv", INJECTED);
-    const gate = createGate({
+    const gate = operatorGate({
       tasks: buildRegistry([entry(SEALED_SPEC)]),
       reader: fileEvidenceReader(root),
       assignment: { taskId: "calc", runId: "r" },

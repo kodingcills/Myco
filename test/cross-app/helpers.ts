@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { gradeCrossApp } from "../../src/benchmark/grade/cross-app.ts";
 import type { ColumnType } from "../../src/benchmark/grade/grade.ts";
+import type { GateResult } from "../../src/gate/api.ts";
 import {
   CROSS_APP_SCENARIOS,
   type CrossAppActuator,
@@ -67,12 +68,17 @@ export async function runAll(
         root,
         actuator,
         openGate: async (runId) => {
+          // The operator's decision log: where the oracle's reasons go (H-16).
+          const decisions: GateResult[] = [];
           const gate = createGate({
             tasks,
             reader: fileEvidenceReader(join(root, "evidence")),
             assignment: { taskId: task.taskId, runId },
+            onDecision: (result) => {
+              decisions.push(result);
+            },
           });
-          return { check: (request) => gate.check(request) };
+          return { check: (request) => gate.check(request), lastDecision: () => decisions.at(-1) };
         },
       }),
     );

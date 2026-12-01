@@ -433,7 +433,10 @@ class FakeEnv(Watched):
 
 class FakeAgent:
     """Scripted turns; records exactly what the runner and the hook hand it. Like
-    AnthropicAgent, it holds the environment (``env``), which is watched."""
+    AnthropicAgent, it holds the environment (``env``), which is watched. It names the $0 route,
+    as the adapter does: wrap_agent runs no other agent (ruling (a), #954)."""
+
+    myco_model_route = hook.MODEL_ROUTE
 
     def __init__(self, turns, env=None):
         self.turns = [list(t) for t in turns]
@@ -444,6 +447,13 @@ class FakeAgent:
         self.predicts = 0
         self.max_steps = 10
         self.env = env
+        self.recorded = []
+
+    def myco_bind_trial(self, task_id, run_id):
+        """As the $0 adapter does: bind this trial and supply the run's decision recorder (#954;
+        wrap_agent refuses an episode without one). Recording is covered in
+        test/benchmark/osworld-claude-code.test.ts."""
+        return self.recorded.append
 
     def reset(self, *args, **kwargs):
         self.resets += 1
@@ -576,7 +586,8 @@ def run(arm, turns, replies, score=1.0, max_steps=10, loop="local", tag=None, se
     gate = FakeGate(replies) if arm == "gate-before-done" else None
     wrapped = hook.wrap_agent(agent, arm, None, task_id="task-1", run_id="run-1",
                               controller=patch_handle(env)) if arm != "gate-before-done" else \
-        hook.DoneGate(agent, arm, gate=gate, task_id="task-1", run_id="run-1")
+        hook.DoneGate(agent, arm, gate=gate, task_id="task-1", run_id="run-1",
+                      recorder=agent.recorded.append)
     GUARD["events"] = []
     WATCH["touched"] = []
     if arm in hook.SELF_CHECK_ARMS:
@@ -940,7 +951,7 @@ if LINUX:
     slow_desktop, slow_provider = make_desktop(new_home())
     slow_env = FakeEnv(1.0, slow_provider, slow_desktop.home)
     gated = hook.DoneGate(FakeAgent([[DONE]]), "self-check", controller=patch_handle(slow_env),
-                          clock=lambda: next(ticks))
+                          clock=lambda: next(ticks), recorder=[].append)
     gated.reset()
     gated.predict(INSTRUCTION, {"screenshot": b"s"})
     report["selfCheckSlowClock"] = {"scripts": slow_desktop.scripts}

@@ -549,11 +549,15 @@ describe("demo replay + verify-any-agent spec: checkpointed capture, #596 nits, 
       "Which case it was goes to the operator only, through a new operator-only callback `onCheckpoint` on the sealed reader's options, beside `onIntegrity` (`src/gate/sealed.ts`)",
     );
     expect(cp).toContain("`onCheckpoint` never feeds a result, a reason or the decision log.");
-    // The grounding: main's reader detail is agent-facing, and onIntegrity is operator-only.
+    // The grounding on main. The frozen v5 passage above predates #1045 (H-16): since then the
+    // reader's detail goes to the decision log and the agent gets the code's line, which keeps
+    // the three cases identical to the agent a fortiori. Re-versioning the passage is a
+    // follow-up; onIntegrity is still operator-only.
     const gate = read("src/gate/gate.ts");
     expect(gate).toContain(
-      '`detail` of a failed outcome reaches the agent (as "could not look: <detail>")',
+      "`detail` of a failed outcome goes to the operator's decision log (as \"could not look:",
     );
+    expect(gate).toContain("reasons: agentReasons(result.reasonCodes, parts.agentDetail)");
     expect(gate).toMatch(/reasons: \[`could not look: \$\{read\.detail\}`\],/);
     const sealed = read("src/gate/sealed.ts");
     expect(sealed).toContain("The full violations go to the operator through `onIntegrity`.");

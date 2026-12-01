@@ -9,7 +9,7 @@
  * simulated row, or unless every arm covers exactly the n tasks (#652 rule). Rows and parity
  * records below are synthetic inputs to the analysis functions, not results.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { UPSTREAM_METRIC_MOCK_VERSION } from "../../src/benchmark/upstream/evaluate.ts";
@@ -25,13 +25,19 @@ import {
   ACTION_LAYER_SUMMARY,
   analyzePublicR1,
   canonicalJson,
+  LEAD_RULINGS_954,
   type PublicR1Context,
   type PublicR1Prereg,
   type PublicR1Row,
   preregProblems,
   preregSha256,
   R1_ARMS,
+  R1_BUDGET_CAP,
+  SELF_CHECK_ARM_NOTES,
+  SELF_CHECK_DUMP_LIMITS_NOTE,
   SELF_CHECK_ISOLATED_PROBE,
+  SELF_CHECK_REVERIFY_NOTE,
+  summarizeArms,
   WAA_PHASE2_ENTRY,
 } from "../../src/benchmark/upstream/prereg.ts";
 import { OSWORLD_EVALUATE_GRADER } from "../../src/benchmark/upstream/r1-grade.ts";
@@ -144,6 +150,26 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
       commit: OSWORLD_PIN.commit,
     });
     expect(OSWORLD_HARNESS.files[OSWORLD_HARNESS.agentRunner]).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("rulings (a) and (b) on #954: the runner's agent is the $0 route, never the stock paid-API agent, and the cap of 50 steps and 30 minutes per task is pre-registered", () => {
+    const runner = PREREG.agentRunner as { agent: string; modifications: string };
+    expect(runner.agent).toBe("src/osworld-route/myco_claude_code_agent.py#ClaudeCodeAgent");
+    expect(runner.agent).toBe(OSWORLD_HARNESS.agent);
+    expect(runner.modifications).toMatch(/^Lead ruling \(a\)/);
+    expect(R1_BUDGET_CAP).toEqual({ maxSteps: 50, taskWallClockS: 1800 });
+    expect(PREREG.budgetCap).toMatchObject({
+      ruling: LEAD_RULINGS_954.at,
+      ref: LEAD_RULINGS_954.ref,
+      maxSteps: 50,
+      taskWallClockS: 1800,
+    });
+    // Only the final, measured cap is still to come, and it is stated as such.
+    expect(PREREG.budget as string).toMatch(/^PENDING \(the final cap only\): lead ruling \(b\)/);
+    expect(LEAD_RULINGS_954).toEqual({
+      at: "2026-11-30T12:38Z",
+      ref: "https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346",
+    });
   });
 
   it("asserts one action layer, 'OSWorld controller, identical across arms', and says where and how DONE is intercepted", () => {
@@ -320,7 +346,13 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
       "2026-11-27T18:11Z",
       "2026-11-29T00:19Z",
       "2026-11-29T06:29Z",
+      "2026-11-30T12:38Z",
     ]);
+    // #954: lead rulings (a) to (e), binding on the R1 public path.
+    expect(rulings[8]?.ref).toBe(
+      "https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346",
+    );
+    expect(PREREG.ruling as string).toContain("Lead rulings 2026-11-30 12:38Z");
     // #817: the lead's decision on #741 (labelled 06:3xZ, posted 06:29:42Z).
     expect(rulings[7]?.ref).toBe(
       "https://github.com/kodingcills/Myco/pull/741#issuecomment-7251887798 (labelled 06:3xZ in the comment, posted 06:29:42Z; issue #817)",
@@ -372,16 +404,17 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
 
   it("keeps the truly open rulings pending (the parity reference run among them) and drops the settled host, harness and self-check-form items", () => {
     const ids = PREREG.leadRulingPending.map((p) => p.split(":")[0]);
+    // model-access and budget are ruled ((a) and (b) on #954, 2026-11-30): only the final
+    // measured cap is still to be recorded, in the budget field (PENDING), before evidence.
     expect(ids).toEqual([
       "asset-license",
       "model",
-      "budget",
       "n",
       "pass-threshold",
       "gate-oracle",
       "parity-reference-run",
-      "model-access",
     ]);
+    expect(PREREG.leadRulingPending.join("\n")).not.toMatch(/AnthropicAgent|paid API|with a key/);
     expect(PREREG.gateOracle).toMatch(/^PENDING/);
     expect(PREREG.gateOracleConstraint).toMatch(/independent of the upstream evaluator/);
   });
@@ -398,6 +431,16 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
         (p) => (at(p, "harness", "provider").adapter = "desktop_env/providers/vmware"),
       ],
       ["AGENT_RUNNER_NOT_PINNED", (p) => (at(p, "agentRunner").file = "run.py")],
+      // Ruling (a): the stock paid-API agent is never the runner's agent.
+      [
+        "AGENT_NOT_ZERO_COST_ROUTE",
+        (p) => (at(p, "agentRunner").agent = "mm_agents/anthropic/main.py#AnthropicAgent"),
+      ],
+      // Ruling (b): the pre-registered cap, exactly, with its ruling.
+      ["BUDGET_CAP_NOT_RULED", (p) => delete (p as Obj).budgetCap],
+      ["BUDGET_CAP_NOT_RULED", (p) => (at(p, "budgetCap").maxSteps = 100)],
+      ["BUDGET_CAP_NOT_RULED", (p) => (at(p, "budgetCap").taskWallClockS = 3600)],
+      ["BUDGET_CAP_NOT_RULED", (p) => delete at(p, "budgetCap").ruling],
       [
         "ACTION_LAYER_NOT_ASSERTED_IDENTICAL",
         (p) => (at(p, "actionLayer").identicalAcrossArms = false),
@@ -688,6 +731,16 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
         allRows(() => ({ simulated: false })),
       ).verdict,
     ).toBe("shown");
+    // #954: a row from the one-trial plumbing mode is never evidence; any `plumbing` key
+    // refuses it, `false` included, on an otherwise shown analysis.
+    for (const plumbing of [true, false, "plumbing, not evidence", null])
+      expect(
+        analyze(
+          ruled(),
+          allRows((_, i) => (i === 1 ? { plumbing } : {})),
+        ).reasons,
+        String(plumbing),
+      ).toEqual(["PLUMBING_ROW"]);
     expect(
       analyze(
         ruled(),
@@ -759,12 +812,18 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
     const caught = allRows((_, i) =>
       i < 10 ? { upstreamStatus: "fail", gateVerdict: "refuted" } : {},
     );
+    const n = SUBSET.size;
     expect(analyze(ruled(), caught)).toEqual({
       verdict: "shown",
       reasons: [],
       falseDone: 10,
       falseAccepts: 0,
       caught: 10,
+      perArm: {
+        "no-gate": { trials: n, steps: null, notes: [] },
+        "gate-before-done": { trials: n, steps: null, notes: [] },
+        "self-check": { trials: n, steps: null, notes: [...SELF_CHECK_ARM_NOTES] },
+      },
     });
     const leak = allRows((_, i) =>
       i === 0 ? { upstreamStatus: "fail", gateVerdict: "verified" } : {},
@@ -774,5 +833,183 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
       i === 0 ? { upstreamStatus: "ungradable", gateVerdict: "verified" } : {},
     );
     expect(analyze(ruled(), ungradableAccepted)).toMatchObject({ verdict: "not-shown" });
+  });
+});
+
+describe("#780/#781: per-arm numbers carry arm (c)'s re-verify turn and the dump's limits", () => {
+  const GATE_HOOK = readFileSync(join(ROOT, "docs/benchmark/upstream/gate-hook.md"), "utf8");
+  const flat = (s: string) => s.replace(/\s+/g, " ");
+  const knownLimits = flat(GATE_HOOK.split("**Known limits**")[1]?.split("\n## ")[0] ?? "");
+  const withSteps = (rows: readonly PublicR1Row[], steps: (r: PublicR1Row) => unknown) =>
+    rows.map((r) => ({ ...r, steps: steps(r) }) as PublicR1Row);
+  const stepsOf = (r: PublicR1Row) =>
+    r.arm === "self-check" ? 7 : r.arm === "gate-before-done" ? 6 : 5;
+  const leak = allRows((_, i) =>
+    i === 0 ? { upstreamStatus: "fail", gateVerdict: "verified" } : {},
+  );
+  const reportingCases = [
+    ["shown", ruled(), allRows()],
+    ["not-shown", ruled(), leak],
+    ["refused (draft)", PREREG, allRows()],
+    ["refused (non-LIVE row)", ruled(), allRows((_, i) => (i === 0 ? { label: "MOCK" } : {}))],
+  ] as const;
+
+  it("#781: whenever per-arm step counts are emitted, arm (c)'s entry carries the mandatory re-verify note, on every verdict", () => {
+    const n = SUBSET.size;
+    for (const [name, p, rows] of reportingCases) {
+      const a = analyze(p, withSteps(rows, stepsOf));
+      expect(a.verdict, name).toBe(name.split(" ")[0]);
+      expect(Object.keys(a.perArm), name).toEqual([...R1_ARMS]);
+      expect(a.perArm["self-check"], name).toEqual({
+        trials: n,
+        steps: 7 * n,
+        notes: [SELF_CHECK_REVERIFY_NOTE, SELF_CHECK_DUMP_LIMITS_NOTE],
+      });
+      expect(a.perArm["gate-before-done"].steps, name).toBe(6 * n);
+      expect(a.perArm["no-gate"].steps, name).toBe(5 * n);
+      // The rule itself: any emitted step count means arm (c) carries the note.
+      for (const arm of R1_ARMS)
+        if (a.perArm[arm].steps !== null)
+          expect(a.perArm["self-check"].notes, `${name} ${arm}`).toContain(
+            SELF_CHECK_REVERIFY_NOTE,
+          );
+      // Without step counts the note is still there (never dropped on any path).
+      const bare = analyze(p, rows);
+      expect(bare.perArm["self-check"].notes, name).toEqual([...SELF_CHECK_ARM_NOTES]);
+    }
+  });
+
+  it("#781: public analysis keeps arm (c)'s notes when only the other arms have step totals", () => {
+    const n = SUBSET.size;
+    for (const [name, p, rows] of reportingCases) {
+      const mixed = rows.map((r) => (r.arm === "self-check" ? r : { ...r, steps: stepsOf(r) }));
+      const result = analyze(p, mixed);
+      expect(result.verdict, name).toBe(name.split(" ")[0]);
+      expect(result.perArm["gate-before-done"].steps, name).toBe(6 * n);
+      expect(result.perArm["no-gate"].steps, name).toBe(5 * n);
+      expect(result.perArm["self-check"], name).toEqual({
+        trials: n,
+        steps: null,
+        notes: [...SELF_CHECK_ARM_NOTES],
+      });
+    }
+  });
+
+  it("#781: the note says what the 18:11Z design costs each arm", () => {
+    const note = SELF_CHECK_REVERIFY_NOTE;
+    expect(note).toContain("one mandatory re-verification turn per episode with a DONE");
+    expect(note).toContain("first DONE always becomes WAIT and uses that step");
+    expect(note).toContain("18:11Z");
+    expect(note).toContain("extra step only on each gate refusal");
+    // It restates the pre-registered budget parity, it does not change it.
+    const selfCheck = at(PREREG as Obj, "arms", 2, "selfCheck");
+    expect(selfCheck.budgetParity).toContain(
+      "The self-check takes it once per episode; the gate arm takes one on each refusal.",
+    );
+  });
+
+  it("#781: a step count is emitted only when every row of the arm records a whole number of steps", () => {
+    const rows = withSteps(allRows(), stepsOf);
+    const n = SUBSET.size;
+    for (const bad of [undefined, -1, 2.5, Number.NaN, Number.POSITIVE_INFINITY, "7", null]) {
+      const one = rows.map((r, i) => (i === 2 * n ? ({ ...r, steps: bad } as PublicR1Row) : r));
+      const s = summarizeArms(one);
+      expect(s["self-check"].steps, String(bad)).toBeNull();
+      expect(s["self-check"].notes, String(bad)).toEqual([...SELF_CHECK_ARM_NOTES]);
+      expect(s["gate-before-done"].steps, String(bad)).toBe(6 * n);
+    }
+    // Zero is a whole, non-negative step count: a row recording 0 steps still counts.
+    const zero = rows.map((r, i) => (i === 2 * n ? ({ ...r, steps: 0 } as PublicR1Row) : r));
+    expect(summarizeArms(zero)["self-check"].steps).toBe(7 * n - 7);
+    expect(analyze(ruled(), zero).perArm["self-check"].steps).toBe(7 * n - 7);
+    // An arm whose rows all record 0 steps meets the rule, so its total is 0, not null,
+    // and every row is still a trial (#1069 D1).
+    const allZero = rows.map((r) =>
+      r.arm === "self-check" || r.arm === "gate-before-done"
+        ? ({ ...r, steps: 0 } as PublicR1Row)
+        : r,
+    );
+    const zeroArms = {
+      "no-gate": { trials: n, steps: 5 * n, notes: [] },
+      "gate-before-done": { trials: n, steps: 0, notes: [] },
+      "self-check": { trials: n, steps: 0, notes: [...SELF_CHECK_ARM_NOTES] },
+    };
+    expect(summarizeArms(allZero)).toEqual(zeroArms);
+    expect(analyze(ruled(), allZero).perArm).toEqual(zeroArms);
+    // An arm with no rows reports no steps; arm (c) still carries its notes.
+    expect(summarizeArms([])).toEqual({
+      "no-gate": { trials: 0, steps: null, notes: [] },
+      "gate-before-done": { trials: 0, steps: null, notes: [] },
+      "self-check": { trials: 0, steps: null, notes: [...SELF_CHECK_ARM_NOTES] },
+    });
+    // Steps are descriptive only: they never change the verdict or the reasons.
+    expect(analyze(ruled(), rows)).toMatchObject({ verdict: "shown", reasons: [] });
+  });
+
+  it("#780: the dump-limits note and gate-hook.md 'Known limits' state no formatting and the 2,000-character cut-off, consistent with dumpContent", () => {
+    const dumpContent = String(at(PREREG as Obj, "arms", 2, "selfCheck").dumpContent);
+    expect(dumpContent).toContain("At most 2,000 characters per file and 6,000 in all.");
+    expect(dumpContent).toContain("binary formats (xls, doc, ppt, pdf) are named, not dumped");
+    // dumpContent lists only content, never formatting, so the limit follows from it.
+    expect(dumpContent).not.toMatch(/font|alignment|style|chart|layout/i);
+
+    expect(SELF_CHECK_DUMP_LIMITS_NOTE).toContain(
+      "no formatting (fonts, alignment, styles, number formats, charts, slide layout)",
+    );
+    expect(SELF_CHECK_DUMP_LIMITS_NOTE).toContain(
+      "only the first 2,000 characters of each file (6,000 in all)",
+    );
+    expect(SELF_CHECK_DUMP_LIMITS_NOTE).toContain("xls, doc, ppt and pdf content is named");
+
+    expect(knownLimits).toContain(
+      "the dump carries no formatting (fonts, alignment, styles, number formats, charts, slide layout), which many writer and impress tasks are graded on",
+    );
+    expect(knownLimits).toContain("only the first 2,000 characters of each file (6,000 in all)");
+    expect(knownLimits).toContain("pdf, xls, doc and ppt content is not dumped");
+    expect(knownLimits).toContain('perArm["self-check"].notes');
+  });
+
+  it("#780: gate-hook.md gives head-to-head readers the 2,000-character cap", () => {
+    expect(knownLimits).toContain(
+      "Readers of a head-to-head result should weigh arm (c)'s numbers with this in mind: the self-check could not see formatting, or any text past each file's first 2,000 characters.",
+    );
+  });
+
+  it("#781: gate-hook.md counts the first DONE converted to WAIT as a step", () => {
+    const reporting = flat(
+      GATE_HOOK.split("**Reading per-arm steps, turns and cost (#781).**")[1]?.split("\n\n")[0] ??
+        "",
+    );
+    expect(reporting).toContain(
+      "Arm (c) includes one mandatory re-verification turn per episode with a DONE: its first DONE always becomes `WAIT` and uses that step, by design (18:11Z, pre-registered).",
+    );
+  });
+
+  it("#781: gate-hook.md tells every per-arm report to state the re-verify turn next to its numbers", () => {
+    const doc = flat(GATE_HOOK);
+    expect(doc).toContain(
+      "Arm (c) includes one mandatory re-verification turn per episode with a DONE",
+    );
+    expect(doc).toContain(
+      "Any report or table that shows steps, turns or cost per arm states it next to the numbers.",
+    );
+    expect(doc).toContain('`perArm["self-check"].notes` always holds this note');
+    // The arm (b) contrast a head-to-head reader needs.
+    expect(doc).toContain("Arm (b) uses an extra step only on each gate refusal.");
+    // The extra step is bounded: only episodes with a DONE, and only while budget remains.
+    expect(doc).toContain(
+      "So on every episode with a DONE, arm (c) spends at least one more step than an otherwise identical episode in arm (a), unless the step budget runs out first.",
+    );
+    expect(doc).not.toMatch(/arm \(c\) always spends/i);
+    expect(SELF_CHECK_REVERIFY_NOTE).not.toMatch(/always spends/i);
+    // The pointer every per-arm report is given must name a real export in a real file.
+    const pointer = /\(`(\w+)` in `([\w/.-]+)`\), in the same object as that arm's step count/.exec(
+      doc,
+    );
+    expect(pointer?.slice(1)).toEqual(["SELF_CHECK_ARM_NOTES", "src/benchmark/upstream/prereg.ts"]);
+    const [, name = "", file = ""] = pointer ?? [];
+    expect(existsSync(join(ROOT, file))).toBe(true);
+    expect(readFileSync(join(ROOT, file), "utf8")).toContain(`export const ${name} = [`);
+    expect(SELF_CHECK_ARM_NOTES).toEqual([SELF_CHECK_REVERIFY_NOTE, SELF_CHECK_DUMP_LIMITS_NOTE]);
   });
 });

@@ -60,8 +60,13 @@ export const OSWORLD_HARNESS = {
   agentRunner: "scripts/python/run_multienv_claude.py",
   /** The per-task loop the runner calls: predict -> env.step -> env.evaluate() -> result.txt. */
   taskLoop: "lib_run_single.py#run_single_example",
-  /** The agent class the runner constructs, and its action space. */
-  agent: "mm_agents/anthropic/main.py#AnthropicAgent",
+  /**
+   * The agent the patched runner constructs, and its action space. Lead ruling (a), 2026-11-30
+   * (#954 comment 7278713346): the $0 headless Claude Code route is the ONLY model route; the
+   * runner patch removes the stock `mm_agents/anthropic/main.py#AnthropicAgent` (the paid API),
+   * its import and the runner's API sample call, and builds this instead.
+   */
+  agent: "src/osworld-route/myco_claude_code_agent.py#ClaudeCodeAgent",
   actionSpace: "claude_computer_use",
   observationType: "screenshot",
   /** The environment, its in-VM controller, and the evaluation path used as R1 ground truth. */
@@ -69,22 +74,23 @@ export const OSWORLD_HARNESS = {
   controller: "desktop_env/controllers/python.py#PythonController",
   grader: "desktop_env/desktop_env.py#DesktopEnv.evaluate",
   /**
-   * SHA-256 of the runner after the documented gate-hook patch surface
-   * (docs/benchmark/upstream/gate-hook.md). All three arms run this same patched runner; arms no-gate and
+   * SHA-256 of the runner after the documented patch surface (docs/benchmark/upstream/gate-hook.md):
+   * the $0 route in place of the stock agent (ruling (a), #954), the DONE gate hook and the
+   * `myco-fleet` provider choice. All three arms run this same patched runner; arms no-gate and
    * self-check bypass the gate by configuration. A run stamp must carry this digest for the
    * runner file and the upstream digest for every other harness file.
    */
-  patchedAgentRunnerSha256: "5c300235f4024a1fee6fe54545de8add5157222d8983045d9158fd001c53e0e0",
+  patchedAgentRunnerSha256: "44683efcec28d6e9a9b630ae10e7d2c4aaa7c380b77235d50f58db116b330ca4",
   /**
-   * Every harness file a run uses patched, with its patched SHA-256: the runner (gate hook
-   * plus the `myco-fleet` provider choice) and the two files the provider registration patch
+   * Every harness file a run uses patched, with its patched SHA-256: the runner ($0 route, gate
+   * hook and the `myco-fleet` provider choice) and the two files the provider registration patch
    * (src/benchmark/upstream/fleet/desktop_env_providers.patch) touches. In
    * `desktop_env/desktop_env.py` that patch changes only the two provider-name sets, never
    * `evaluate`. Every other harness file must carry its upstream digest.
    */
   patchedFiles: {
     "scripts/python/run_multienv_claude.py":
-      "5c300235f4024a1fee6fe54545de8add5157222d8983045d9158fd001c53e0e0",
+      "44683efcec28d6e9a9b630ae10e7d2c4aaa7c380b77235d50f58db116b330ca4",
     "desktop_env/desktop_env.py":
       "383fc1e64c5aaa22de779645ab7911180878242379413d38fb59e002ed75340d",
     "desktop_env/providers/__init__.py":
