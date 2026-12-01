@@ -699,7 +699,17 @@ pnpm myco-gate demo  --transport mock [--family todo-items|calc-multi-step] [--o
 
 `check` exits 0 on verified, 1 on refuted, 2 on uncertain and 3 on a usage error (the same
 0/1/2 as `bin/myco`); its `--task`/`--run` are both the assignment and the request, since
-the operator is the caller. `mcp` serves one trial over stdio until stdin closes; without
+the operator is the caller. A harness failure in `check` is uncertain, exit 2, with the one
+fixed line `myco-gate: the check could not be completed; uncertain` on stderr (#815 F4).
+Harness failures include stdout that cannot be written (a full disk, `/dev/full`, a reader
+that closed its end: EPIPE), a working directory that is gone (`process.cwd()` throws) and
+any other throw outside the gate's own decision. It is never 1, which is an outcome code. It
+never prints the error or Node's crash dump, which name host paths. An error on stdout after
+the verdict was written still exits 2, because the verdict was not delivered. A stderr error
+exits 2 and prints nothing more. `--tasks` must name a regular file: it is opened
+`O_RDONLY | O_NOFOLLOW | O_NONBLOCK` and checked with `fstat`. A FIFO, a device, a directory
+or a symbolic link is refused at once with `--tasks is not a regular file`, exit 3. It is
+never read or waited on (#815 F2). `mcp` serves one trial over stdio until stdin closes; without
 `--task` and `--run` it refuses to start (exit 3).
 
 ## MCP server for Claude Code

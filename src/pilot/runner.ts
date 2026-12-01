@@ -11,6 +11,10 @@
  *     the frozen audited plan, stop, capture, the harness's own post-stop check), or, for a
  *     task the gate registry rejects, run the agent and record it `unregistrable`.
  *  4. Map it to the arm row with `gatedArmRow` (all its binding checks) and append the `end`.
+ *     When the gate decided, its post-stop result is first persisted codes-only beside the
+ *     trial (`gate-result.json`, `src/pilot/gate-result.ts`) and the row records that file's
+ *     digest (`gateResultSha256`); every row records the digest of the trial's
+ *     `gate-tasks.json` (`gateTasksSha256`), so a proof bundle binds both (#737 items 1-2).
  *
  * Retries: never for an agent-side outcome. Any attempt that reached the gate's post-stop
  * check (any verdict), or is unregistrable, is final. Only a `HarnessFault` thrown by the
@@ -52,7 +56,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join, resolve } from "node:path";
 import type { LoopEndCode } from "../baseline/hcu-shell/loop-policy.ts";
 import type { BenchmarkArmRow } from "../benchmark/check.ts";
-import { gatedArmRow, gateEntryFor, registerTask } from "../benchmark/gated-rows.ts";
+import { gatedArmRow, registerTask } from "../benchmark/gated-rows.ts";
 import type { BenchmarkTask } from "../benchmark/taskset.ts";
 import type { Gate } from "../gate/gate.ts";
 import { GATE_SERVER_CLASS, runGatedTrial } from "../gate/gated-trial.ts";
@@ -63,6 +67,18 @@ import { AB_EXPERIMENT, loadPrereg, realRunRefusals } from "./ab-prereg.ts";
 import { ApiKeyPathFault, HarnessFault } from "./claude-cli.ts";
 import { backoffS, configSha256, correctionPolicy, type PilotConfig } from "./config.ts";
 import { estimateCost, type TokenUsage } from "./cost.ts";
+import {
+  GATE_BINDING,
+  GATE_RESULT_FILE,
+  GATE_TASKS_FILE,
+  gateResultBytes,
+  gateResultRecord,
+  gateTasksBinding,
+  gateTasksBytes,
+  sha256Hex,
+  TRIAL_KEY_PREFIX,
+  trialKeyFor,
+} from "./gate-result.ts";
 import { type ActuatorState, gateArmLoopEnd, type TranscriptToolCall } from "./hcu-actuator.ts";
 import { trialLaunchPlan } from "./launch.ts";
 import {
@@ -410,7 +426,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
     return t;
   });
   const prefix = opts.trialKeyPrefix ?? "r1p";
-  if (!/^[a-z0-9-]{1,32}$/.test(prefix)) throw new Error(`bad trial-key prefix ${prefix}`);
+  if (!TRIAL_KEY_PREFIX.test(prefix)) throw new Error(`bad trial-key prefix ${prefix}`);
   const plumbing = opts.plumbing;
   if (
     plumbing !== undefined &&
@@ -427,8 +443,17 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
     throw new Error(`bad plumbing trial base ${plumbing.trialBase}`);
   // Every arm row records the snapshot its trial ran on (#770): the plan's, the one the VM step
   // named to the reset. A plumbing row (#756) is also labelled `plumbing: true`.
-  const label = (row: BenchmarkArmRow): BenchmarkArmRow => ({
+  // #737: every row binds its task's `gate-tasks.json` by digest (the bytes the runner writes
+  // for that task, `gateTasksBytes`), and a row whose gate decided binds the persisted gate
+  // result (`gate-result.json`) by the digest of the bytes written.
+  const label = (
+    row: BenchmarkArmRow,
+    task: BenchmarkTask,
+    gateResultSha256?: string,
+  ): BenchmarkArmRow => ({
     ...row,
+    gateTasksSha256: sha256Hex(gateTasksBytes(task)),
+    ...(gateResultSha256 === undefined ? {} : { gateResultSha256 }),
     ...opts.armRowLabel,
     trialSnapshot: config.trialSnapshot,
     ...(plumbing === undefined ? {} : { plumbing: true as const }),
@@ -478,6 +503,12 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         throw new Error(
           `${ledgerPath}: a plumbing-check directory and a measured run never share a directory (or the plumbing plan or trial base changed)`,
         );
+      // #1001: a marked run keeps the trial-key prefix its header binds, so every trial key of
+      // the run names its task under that prefix.
+      if (state.header.gateBinding !== undefined && state.header.trialKeyPrefix !== prefix)
+        throw new Error(
+          `${ledgerPath} binds trial-key prefix ${JSON.stringify(state.header.trialKeyPrefix ?? null)}, not ${prefix}: a resume keeps the run's prefix`,
+        );
       // #770: every recorded row must have run on the plan's snapshot. A row on another base
       // (or one with none) is never resumed under this plan.
       const off = trialSnapshotMismatches(state.ends, config.trialSnapshot);
@@ -496,6 +527,12 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         configSha256: sha,
         simulated,
         plannerModelId: opts.plannerModelId,
+        gateBinding: GATE_BINDING,
+        // Every task of the plan, before any trial: the reader checks each row against these.
+        gateTasks: gateTasksBinding(tasks),
+        // #1001: every trial key is `trialKeyFor(prefix, …)`, so the reader takes a trial's task
+        // from its key and this header, never from the trial's own lines.
+        trialKeyPrefix: prefix,
         ...(plumbing === undefined
           ? {}
           : { plumbing: { planSha256: sha, trialBase: plumbing.trialBase } }),
@@ -515,6 +552,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
           wallClockS: null,
           vmS: null,
         }),
+        task,
       );
       const end = {
         trialKey: st.attempt.start.trialKey,
@@ -590,15 +628,12 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
     ): Promise<"decided" | "faulted" | "exhausted"> => {
       const st = taskStatus(attempts.get(task.taskId), config.pacing.maxAttemptsPerTrial);
       if (st.kind !== "open") return "exhausted";
-      const trialKey = `${prefix}-${task.taskId}-a${st.nextAttempt}`;
+      const trialKey = trialKeyFor(prefix, task.taskId, st.nextAttempt);
       const runId = trialKey;
       const trialDir = join(outDir, "trials", trialKey);
       mkdirSync(trialDir, { recursive: true });
       mkdirSync(join(trialDir, "gate-evidence"), { recursive: true });
-      writeFileSync(
-        join(trialDir, "gate-tasks.json"),
-        `${JSON.stringify({ tasks: [gateEntryFor(task)] }, null, 2)}\n`,
-      );
+      writeFileSync(join(trialDir, GATE_TASKS_FILE), gateTasksBytes(task));
       const plan = trialLaunchPlan(config, task, { runId, trialKey }, trialDir, opts.repoRoot);
       const audit = auditAgentLaunch(plan, { runId, extraServers: GATE_SERVER_CLASS });
       if (!audit.ok)
@@ -701,6 +736,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
               },
               opts.published,
             ),
+            task,
           );
           ledger.end({
             trialKey,
@@ -729,6 +765,14 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
               join(trialDir, GATE_CHECK_FILE),
               `${JSON.stringify(gateCheckRecord(outcome.result), null, 2)}\n`,
             );
+          // #737 item 1: the gate's post-stop result, codes only, beside the trial, written
+          // before the ledger end that binds its digest. The agent has stopped; whatever it
+          // left at this name (a file, a symlink) is removed, never written through, and the
+          // exclusive create refuses anything that appears in between.
+          const resultBytes = gateResultBytes(gateResultRecord(outcome.result));
+          const resultPath = join(trialDir, GATE_RESULT_FILE);
+          rmSync(resultPath, { force: true, recursive: true });
+          writeFileSync(resultPath, resultBytes, { flag: "wx" });
           const rep = inner.report();
           const cost = estimateCost(config.model, rep.usage);
           armRow = label(
@@ -742,6 +786,8 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
               },
               opts.published,
             ),
+            task,
+            sha256Hex(resultBytes),
           );
           ledger.end({
             trialKey,
@@ -798,6 +844,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
             fault.harnessClass,
             costOf(cost.estimatedModelUsd),
           ),
+          task,
         );
         const end = {
           trialKey,
