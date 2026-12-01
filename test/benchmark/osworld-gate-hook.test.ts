@@ -64,6 +64,8 @@ const CAPTURE_REQUIRED =
   "arm gate-before-done needs the trial's state capture: the gate decides from the desktop's persisted state, captured on each DONE (#1092)";
 const EVIDENCE_ROOT_REQUIRED =
   "arm gate-before-done needs exactly one --evidence-root <absolute dir> in the gate server command: the capture writes where the gate reads (#1092)";
+const EVIDENCE_ROOT_NOT_PLAIN =
+  "EVIDENCE_ROOT_NOT_PLAIN: the gate command's --evidence-root has a '.' or '..' segment (#1092)";
 const OSW = process.env.MYCO_UPSTREAM_OSWORLD ?? "";
 const REQUIRED = process.env.MYCO_UPSTREAM_REQUIRED === "1";
 const hasPython = spawnSync("python3", ["--version"]).status === 0;
@@ -357,6 +359,10 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
       doubleSlash: EVIDENCE_ROOT_REQUIRED,
       twice: EVIDENCE_ROOT_REQUIRED,
       equalsForm: EVIDENCE_ROOT_REQUIRED,
+      // A "." or ".." segment: the gate and the capture could resolve the root differently.
+      dotSegment: EVIDENCE_ROOT_NOT_PLAIN,
+      dotDotSegment: EVIDENCE_ROOT_NOT_PLAIN,
+      trailingDotDot: EVIDENCE_ROOT_NOT_PLAIN,
     });
     // The patch hands every arm the same profile source; only gate-before-done binds it, to this
     // trial, with the evidence root of the gate command as filled in for this trial.

@@ -104,6 +104,9 @@ class Guests:
         self.running = {}
         self.copies = []
         self.fail = {}
+        # Containers whose ``docker inspect`` fails, and a step run while a copy is under way.
+        self.inspect_fails = set()
+        self.during = {}
 
     def new(self, name):
         root = os.path.join(WORK, "guests", name)
@@ -132,12 +135,16 @@ class Guests:
 
     def docker(self, args):
         if args[:2] == ["inspect", "--format"]:
+            if args[3] in self.inspect_fails:
+                raise fleet.FleetError("DOCKER_FAILED")
             return "true\n" if self.running.get(args[3]) else "false\n"
         raise fleet.FleetError("DOCKER_FAILED")
 
     def docker_copy(self, args, limit):
         self.copies.append(list(args))
         name, _, path = args[1].partition(":")
+        if name in self.during:
+            self.during[name]()
         if name in self.fail:
             return self.fail[name]
         if args[0] != "cp" or args[2] != "-" or name not in self.roots:
@@ -234,8 +241,20 @@ def audit_lines(run_id):
         return [json.loads(line) for line in f if line.strip()]
 
 
+def folder_of(run_id):
+    return os.path.join(EVIDENCE, run_id, "osworld", "libreoffice")
+
+
+def entries_of(run_id):
+    """Every name in the run's evidence folder (temporary files included), or None."""
+    folder = folder_of(run_id)
+    if os.path.islink(folder) or not os.path.isdir(folder):
+        return None
+    return sorted(os.listdir(folder))
+
+
 def copy_of(run_id):
-    path = os.path.join(EVIDENCE, run_id, "osworld", "libreoffice", "registrymodifications.xcu")
+    path = os.path.join(folder_of(run_id), "registrymodifications.xcu")
     if not os.path.lexists(path):
         return None
     if os.path.islink(path) or not os.path.isfile(path):
@@ -283,6 +302,7 @@ class Trial:
         out["gateRefs"] = [{"path": r.get("path"), "sha256": r.get("sha256"), "runId": r.get("runId")}
                            for r in last.get("evidenceRefs", [])]
         out["copy"] = copy_of(self.run_id)
+        out["entries"] = entries_of(self.run_id)
         # Which desktops' files this DONE copied (docker cp's source), in order.
         out["copiedFrom"] = [c[1] for c in GUESTS.copies[before:]]
         out["recorded"] = len(self.agent.recorded)
@@ -406,6 +426,21 @@ def not_started(trial):
     trial.env.provider.container = None
 
 
+def replace_fails(trial):
+    """B1: the write fails AFTER the temporary file's O_EXCL open. While docker copies (after
+    _prepare removed any old copy), a non-empty directory appears at the copy path, so
+    os.replace of the written temporary file onto it fails (EISDIR)."""
+    def plant():
+        os.makedirs(os.path.join(folder_of(trial.run_id), "registrymodifications.xcu", "x"))
+    GUESTS.during[trial.container] = plant
+
+
+def inspect_fails(trial):
+    """B2: docker cp says the file is missing, and docker inspect itself fails."""
+    GUESTS.set_profile(trial.container, None)
+    GUESTS.inspect_fails.add(trial.container)
+
+
 report["faults"] = {
     "dockerError": fault("docker-error", lambda t: GUESTS.fail.__setitem__(
         t.container, (1, b"", "Error response from daemon: permission denied"))),
@@ -417,8 +452,34 @@ report["faults"] = {
     "fileInPath": fault("file-in-path", planted_file_component),
     "copyIsDirectory": fault("copy-dir", planted_dir_at_copy),
     "writeFails": fault("write-fails", planted_tmp),
+    "writeFailsAfterOpen": fault("replace-fails", replace_fails),
+    "inspectFails": fault("inspect-fails", inspect_fails),
 }
 report["faultsOtherRunUntouched"] = os.listdir(os.path.join(WORK, "other-run"))
+
+
+# 6b. N4: a crashed earlier episode of the same run id left its temporary files behind. Only
+# the capture's own leftovers (regular files named as it names them) are removed; a link or a
+# directory with that name, and any other name, are left alone, and a link is never followed.
+trial = Trial(SLIDES, "stale-tmp")
+GUESTS.set_profile(trial.container, PROFILES[SLIDES]["verified"])
+folder = folder_of(trial.run_id)
+os.makedirs(folder)
+link_target = os.path.join(WORK, "stale-tmp-target")
+with open(link_target, "wb") as f:
+    f.write(b"keep")
+for name in (".registrymodifications.xcu.1.tmp", ".registrymodifications.xcu.2.tmp"):
+    with open(os.path.join(folder, name), "wb") as f:
+        f.write(b"half-written")
+os.symlink(link_target, os.path.join(folder, ".registrymodifications.xcu.3.tmp"))
+os.makedirs(os.path.join(folder, ".registrymodifications.xcu.4.tmp"))
+for name in ("notes.txt", ".registrymodifications.xcu.5.tmp.keep", "registrymodifications.xcu.6.tmp"):
+    with open(os.path.join(folder, name), "wb") as f:
+        f.write(b"foreign")
+staleTmp = {"before": entries_of(trial.run_id), "done": trial.done()}
+with open(link_target, "rb") as f:
+    staleTmp["linkTarget"] = f.read().decode()
+report["staleTmp"] = staleTmp
 
 
 # 7. The capture's own refusals of a malformed answer or a call for another trial.
@@ -463,6 +524,8 @@ report["bindRefusals"] = {}
 for name, args in {"relativeRoot": (SLIDES, "r", "evidence"),
                    "missingRoot": (SLIDES, "r", os.path.join(WORK, "no-such-root")),
                    "dotRun": (SLIDES, "..", EVIDENCE),
+                   "dotDotInRoot": (SLIDES, "r", EVIDENCE + "/../evidence"),
+                   "dotInRoot": (SLIDES, "r", EVIDENCE + "/."),
                    "slashRun": (SLIDES, "a/b", EVIDENCE)}.items():
     try:
         capture.GuestProfile(lambda *a: None, IMAGE).bind(*args)
@@ -605,14 +668,33 @@ report["graph"] = {
 # 10. The default bounded docker runner, against a fake docker executable on PATH.
 fakebin = os.path.join(WORK, "fakebin")
 os.makedirs(fakebin, exist_ok=True)
+# A docker that never exits (B3): it starts a child that leaves docker's process group (its own
+# session) and keeps stdout open for CHILD_HOLD_S, writes both pids for clean-up, prints a
+# little, then sleeps. A runner that waits on stdout after the kill (N2) is held until the child
+# exits, past the worker's deadline.
+CHILD_HOLD_S = 25
+HANG_PID = os.path.join(WORK, "hang-child.pid")
+with open(os.path.join(fakebin, "hang.py"), "w", encoding="utf-8") as f:
+    f.write("import os, sys, time\n"
+            "pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    os.setsid()\n"
+            "    time.sleep(%d)\n"
+            "    os._exit(0)\n"
+            "with open(%r, 'w') as out:\n"
+            "    out.write('%%d %%d' %% (pid, os.getpid()))\n"
+            "sys.stdout.write('partial'); sys.stdout.flush()\n"
+            "time.sleep(1000)\n" % (CHILD_HOLD_S, HANG_PID))
 with open(os.path.join(fakebin, "docker"), "w", encoding="utf-8") as f:
     f.write("#!/bin/sh\n"
             "case \"$2\" in\n"
-            "  big:*) head -c 5000000 /dev/zero; exit 0 ;;\n"
+            # After the cut-off the shell lives on: only a kill ends it (K25).
+            "  big:*) head -c 5000000 /dev/zero; sleep 30; exit 0 ;;\n"
             "  small:*) printf 'archive-bytes'; exit 0 ;;\n"
             "  err:*) echo 'Error response from daemon: Could not find the file' >&2; exit 1 ;;\n"
+            "  hang:*) exec '%s' -I '%s' ;;\n"
             "esac\n"
-            "exit 2\n")
+            "exit 2\n" % (sys.executable, os.path.join(fakebin, "hang.py")))
 os.chmod(os.path.join(fakebin, "docker"), stat.S_IRWXU)
 _path = os.environ.get("PATH", "")
 os.environ["PATH"] = fakebin + os.pathsep + _path
@@ -627,14 +709,63 @@ def run_copy(name, limit, out):
                  "seconds": round(time.monotonic() - t0, 2)}
 
 
-for name, limit in (("big", 1000), ("small", 1000), ("err", 1000)):
-    # In a thread with a deadline: a runner that waits on a pipe after the cut-off is reported
-    # as hung (an assertion fails at once), never a test that hangs.
-    worker = threading.Thread(target=run_copy, args=(name, limit, runner), daemon=True)
+def run_read(out):
+    """B3 through the provider: its default runner (none injected) on a hung docker."""
+    t0 = time.monotonic()
+    provider = fleet.MycoFleetProvider(docker=GUESTS.docker)
+    provider.container = "hang-desktop"
+    try:
+        out["hangRead"] = {"returned": list(provider.read_guest_file(
+            IMAGE, GUEST_PROFILE, capture.PROFILE_LIMIT))}
+    except fleet.FleetError as exc:
+        out["hangRead"] = {"fault": str(exc)}
+    out["hangRead"]["seconds"] = round(time.monotonic() - t0, 2)
+
+
+def bounded(target, args, key, deadline=15):
+    # In a thread with a deadline: a runner that waits on a pipe after the cut-off, or a hung
+    # docker that is never killed, is reported as hung (an assertion fails at once), never a
+    # test that hangs.
+    # The worker writes into its own box; only a worker that finished in time is reported, so a
+    # late finish (after the clean-up below unblocks it) can never overwrite "hung".
+    box = {}
+    worker = threading.Thread(target=target, args=args[:-1] + (box,), daemon=True)
     worker.start()
-    worker.join(15)
-    if worker.is_alive():
-        runner[name] = "hung"
+    worker.join(deadline)
+    runner[key] = "hung" if worker.is_alive() else dict(box)[key]
+
+
+def reap_hang_child(key):
+    """Kill the fake's child (alive for CHILD_HOLD_S) and, only when the runner was reported
+    hung (so docker was never killed and reaped, and its pid cannot have been reused), the fake
+    docker itself."""
+    try:
+        with open(HANG_PID, encoding="utf-8") as f:
+            pids = [int(p) for p in f.read().split()]
+        os.unlink(HANG_PID)
+    except (OSError, ValueError):
+        return
+    for pid in pids if runner.get(key) == "hung" else pids[:1]:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
+
+for name, limit in (("big", 1000), ("small", 1000), ("err", 1000)):
+    bounded(run_copy, (name, limit, runner), name)
+# The documented kill of a hung docker, with COPY_TIMEOUT_S lowered (it is read when the call
+# runs); the worker's deadline is well inside the child's hold, so only a runner that kills on
+# time and never waits on the held pipe finishes.
+_timeout = fleet.COPY_TIMEOUT_S
+fleet.COPY_TIMEOUT_S = 1
+runner["copyTimeout"] = fleet.COPY_TIMEOUT_S
+bounded(run_copy, ("hang", 1000, runner), "hang", deadline=10)
+reap_hang_child("hang")
+bounded(run_read, (runner,), "hangRead", deadline=10)
+reap_hang_child("hangRead")
+fleet.COPY_TIMEOUT_S = _timeout
+runner["childHoldS"] = CHILD_HOLD_S
 os.environ["PATH"] = os.path.join(WORK, "no-docker-here")
 try:
     fleet._docker_copy(["cp", "x:/x", "-"], 10)

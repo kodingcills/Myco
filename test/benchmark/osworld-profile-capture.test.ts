@@ -49,6 +49,7 @@ type Done = {
   gate: Gate;
   gateRefs: { path: string; sha256: string; runId: string }[];
   copy: string | null;
+  entries: string[] | null;
   copiedFrom: string[];
   recorded: number;
   envActions: string[];
@@ -200,6 +201,10 @@ describe.runIf(hasPython)(
         fileInPath: ["EVIDENCE_DIR_INVALID", null],
         copyIsDirectory: ["STALE_COPY_NOT_REMOVED", null],
         writeFails: ["CAPTURE_WRITE_FAILED", null],
+        // B1: the write fails after the temporary file's O_EXCL open (os.replace, EISDIR).
+        writeFailsAfterOpen: ["CAPTURE_WRITE_FAILED", null],
+        // B2: docker cp says missing and docker inspect fails: a fault, never STATE_MISSING.
+        inspectFails: ["GUEST_READ_FAILED", "DOCKER_FAILED"],
       };
       expect(Object.keys(f).sort()).toEqual(Object.keys(want).sort());
       for (const [name, [code, provider]] of Object.entries(want)) {
@@ -217,6 +222,32 @@ describe.runIf(hasPython)(
       }
       // A run directory planted as a link to another run's directory is never written through.
       expect(report.faultsOtherRunUntouched).toEqual([]);
+      // B1: the failed write leaves no temporary file behind: only what was planted.
+      expect(f.writeFailsAfterOpen?.entries).toEqual(["registrymodifications.xcu"]);
+      expect(f.writeFailsAfterOpen?.copiedFrom).toEqual([fromDesktop("fault-replace-fails")]);
+      // B2: the provider did ask docker cp, which said missing; the inspect failure decides.
+      expect(f.inspectFails?.copiedFrom).toEqual([fromDesktop("fault-inspect-fails")]);
+      expect(f.inspectFails?.entries).toEqual([]);
+    });
+
+    it("N4: a crashed earlier episode's temporary files never block the capture; only the capture's own regular files are removed, never a link, a directory or another name", () => {
+      const s = report.staleTmp as { before: string[]; done: Done; linkTarget: string };
+      const kept = [
+        ".registrymodifications.xcu.3.tmp",
+        ".registrymodifications.xcu.4.tmp",
+        ".registrymodifications.xcu.5.tmp.keep",
+        "notes.txt",
+        "registrymodifications.xcu.6.tmp",
+      ];
+      expect(s.before).toEqual(
+        [...kept, ".registrymodifications.xcu.1.tmp", ".registrymodifications.xcu.2.tmp"].sort(),
+      );
+      expect(s.done.raised).toBeNull();
+      expect(s.done.gate).toEqual(VERIFIED);
+      expect(s.done.copy).toBe(shas[SLIDES]?.verified);
+      expect(s.done.entries).toEqual([...kept, "registrymodifications.xcu"].sort());
+      // The link was neither followed nor removed.
+      expect(s.linkTarget).toBe("keep");
     });
 
     it("the agent gets codes only after a refused DONE: no path, digest or profile text", () => {
@@ -256,6 +287,9 @@ describe.runIf(hasPython)(
         relativeRoot: "a capture needs an existing absolute evidence root",
         missingRoot: "a capture needs an existing absolute evidence root",
         dotRun: "a capture needs plain task and run ids",
+        // N1: a "." or ".." segment could resolve differently in the gate and here.
+        dotDotInRoot: "a capture needs an existing absolute evidence root",
+        dotInRoot: "a capture needs an existing absolute evidence root",
         slashRun: "a capture needs plain task and run ids",
         noReader: "a guest profile needs the provider's guest file reader",
       });
@@ -295,6 +329,20 @@ describe.runIf(hasPython)(
       expect(r.small).toMatchObject({ code: 0, data: "archive-bytes" });
       expect(r.err).toMatchObject({ code: 1, data: "", stderrMissing: true });
       expect(r.noDocker).toBe("DOCKER_UNAVAILABLE");
+    });
+
+    it("B3/N2: a hung docker is killed at COPY_TIMEOUT_S (code -9, no bytes) even while a child outside its process group holds stdout open, and read_guest_file then raises GUEST_COPY_FAILED", () => {
+      const r = report.runner as Record<string, Record<string, unknown> | string | number>;
+      expect(r.copyTimeout).toBe(1);
+      const hang = r.hang as Record<string, unknown>;
+      expect(hang).toMatchObject({ code: -9, data: "", stderrMissing: false });
+      // Killed on time, never held by the child's open stdout (it holds it for childHoldS).
+      expect(hang.seconds as number).toBeGreaterThanOrEqual(1);
+      expect(hang.seconds as number).toBeLessThan(8);
+      expect(r.childHoldS as number).toBeGreaterThan(20);
+      const read = r.hangRead as Record<string, unknown>;
+      expect(read).toMatchObject({ fault: "GUEST_COPY_FAILED" });
+      expect(read.seconds as number).toBeLessThan(8);
     });
 
     it("B2: what the patch hands the hook process for the capture reaches nothing of the environment, its task config or its cache; a getter that closes over env does", () => {

@@ -162,6 +162,10 @@ EVIDENCE_ROOT_FLAG = "--evidence-root"
 EVIDENCE_ROOT_REQUIRED = ("arm gate-before-done needs exactly one --evidence-root <absolute dir> "
                           "in the gate server command: the capture writes where the gate reads "
                           "(#1092)")
+# A "." or ".." segment: the gate resolves its root lexically, the capture's OS after links, so
+# the two could name different folders; refused before any episode starts.
+EVIDENCE_ROOT_NOT_PLAIN = ("EVIDENCE_ROOT_NOT_PLAIN: the gate command's --evidence-root has a "
+                           "'.' or '..' segment (#1092)")
 
 # One DONE check's time allowance, the same in every checking arm.
 CHECK_TIMEOUT_S = 120
@@ -1113,7 +1117,8 @@ class StdioGateClient:
 
 def gate_evidence_root(argv):
     """The evidence root the operator's (trial-bound) gate command reads: its one
-    ``--evidence-root`` value, absolute. Anything else raises ``EVIDENCE_ROOT_REQUIRED``."""
+    ``--evidence-root`` value, absolute. Anything else raises ``EVIDENCE_ROOT_REQUIRED``; a
+    value with a ``.`` or ``..`` segment raises ``EVIDENCE_ROOT_NOT_PLAIN``."""
     flags = [i for i, a in enumerate(argv) if a == EVIDENCE_ROOT_FLAG]
     if (len(flags) != 1 or flags[0] + 1 >= len(argv)
             or any(a.startswith(EVIDENCE_ROOT_FLAG + "=") for a in argv)):
@@ -1121,6 +1126,8 @@ def gate_evidence_root(argv):
     root = argv[flags[0] + 1]
     if not root.startswith("/") or root.startswith("//"):
         raise ValueError(EVIDENCE_ROOT_REQUIRED)
+    if any(seg in (".", "..") for seg in root.split("/")):
+        raise ValueError(EVIDENCE_ROOT_NOT_PLAIN)
     return root
 
 

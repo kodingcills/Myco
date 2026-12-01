@@ -925,6 +925,9 @@ report = {
             "doubleSlash": ["true", "--evidence-root", "//evidence"],
             "twice": ["true"] + EVIDENCE_ARGS + EVIDENCE_ARGS,
             "equalsForm": ["true", "--evidence-root=/evidence"] + EVIDENCE_ARGS,
+            "dotSegment": ["true", "--evidence-root", "/evidence/./runs"],
+            "dotDotSegment": ["true", "--evidence-root", "/evidence/../elsewhere"],
+            "trailingDotDot": ["true", "--evidence-root", "/evidence/.."],
         }.items()
     },
     "parseAddress": [hook.parse_address("127.0.0.1:5011:9222:8006:8080"),

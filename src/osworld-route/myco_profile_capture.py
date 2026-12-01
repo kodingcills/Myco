@@ -25,7 +25,8 @@ What one capture does, in order:
 2. makes ``<runId>/osworld/libreoffice`` under the evidence root, refusing a link or a
    non-directory on the way (the gate refuses a link below the root too);
 3. removes any copy already there, so a copy from an earlier DONE, an earlier episode of the
-   same run id or anything else is never what the gate reads;
+   same run id or anything else is never what the gate reads, and removes its own temporary
+   files (regular files named as ``_write`` names them) left by a crashed earlier episode;
 4. asks the desktop for its profile through the provider, host side (never through the agent,
    the controller server or the evaluator's getters);
 5. writes a present profile atomically (a fresh temporary file, fsync, rename, fsync of the
@@ -51,6 +52,8 @@ PROFILE_FILE = "registrymodifications.xcu"
 PROFILE_LIMIT = 16 * 1024 * 1024
 NAME = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 STATUSES = ("present", "missing", "unreadable")
+# The capture's own temporary file names (``_write``): one per DONE, by its place in the episode.
+TEMP_FILE = re.compile(r"^\.%s\.[0-9]+\.tmp$" % re.escape(PROFILE_FILE))
 
 
 class CaptureFault(Exception):
@@ -90,7 +93,10 @@ class ProfileCapture:
             raise ValueError("a capture needs the provider's guest file reader")
         if not (_plain(task_id) and _plain(run_id)):
             raise ValueError("a capture needs plain task and run ids")
+        # No "." or ".." segment: the gate resolves its root lexically, the OS would resolve
+        # these after links, and the two must name the same folder.
         if not (isinstance(evidence_root, str) and os.path.isabs(evidence_root)
+                and not any(seg in (".", "..") for seg in evidence_root.split("/"))
                 and os.path.isdir(evidence_root)):
             raise ValueError("a capture needs an existing absolute evidence root")
         self._read = read
@@ -126,7 +132,8 @@ class ProfileCapture:
         return status
 
     def _prepare(self):
-        """Make the trial's evidence folder (no links) and remove any copy already in it."""
+        """Make the trial's evidence folder (no links) and remove any copy already in it, and
+        this trial's own temporary files left by a capture that crashed mid-write."""
         here = self.evidence_root
         for part in (self.run_id,) + EVIDENCE_DIRS:
             here = os.path.join(here, part)
@@ -146,6 +153,24 @@ class ProfileCapture:
             raise CaptureFault("STALE_COPY_NOT_REMOVED") from exc
         if os.path.lexists(self.path):
             raise CaptureFault("STALE_COPY_NOT_REMOVED")
+        # A crashed earlier episode of this run id can leave ``.<file>.<seq>.tmp`` behind; its
+        # O_EXCL open would then fail every later capture at that seq. Only a regular file with
+        # exactly this name is removed: a link, a directory or any other name is left alone
+        # (never followed, never deleted), and a leftover the write cannot replace still fails
+        # closed at the O_EXCL open.
+        try:
+            with os.scandir(self.folder) as entries:
+                stale = [e.path for e in entries
+                         if TEMP_FILE.match(e.name) and e.is_file(follow_symlinks=False)]
+        except OSError as exc:
+            raise CaptureFault("STALE_COPY_NOT_REMOVED") from exc
+        for path in stale:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise CaptureFault("STALE_COPY_NOT_REMOVED") from exc
 
     def _write(self, data, seq):
         """Write the copy atomically: a fresh temporary file, fsync, rename, fsync the folder."""

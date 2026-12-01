@@ -684,8 +684,10 @@ by the hook (which itself still does no file access):
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or
-  arm (b) without a profile source, never starts an episode. So the capture writes exactly where
-  that trial's gate reads.
+  arm (b) without a profile source, never starts an episode. A root with a `.` or `..` segment
+  is refused too (`EVIDENCE_ROOT_NOT_PLAIN`; the capture also refuses one at bind): the gate
+  resolves its root lexically and the OS would resolve those segments after links, so the two
+  could name different folders. So the capture writes exactly where that trial's gate reads.
 - `DoneGate` refuses arm `gate-before-done` without a capture, and any other arm with one. On
   every DONE it calls the capture with the trial's ids, then the gate.
 
@@ -694,11 +696,17 @@ desktop's own container (the one the provider started for this trial). The docke
 the container's filesystem, so no guest process is asked for the bytes: not the agent's, not
 OSWorld's controller server, not the evaluator's getters. A link in the guest is copied as a
 link, never followed. The output is bounded (the gate's 16 MiB state-file limit plus archive
-headers); a larger copy is cut off at once.
+headers); a larger copy is cut off at once. docker runs in its own process group, and both of
+its pipes are read together, without blocking, against one deadline (`COPY_TIMEOUT_S`, 120 s).
+On the cut-off or the deadline the read stops, the whole group is killed and the pipe ends are
+closed, so a child process that still holds a pipe open, even one that left the group, cannot
+keep the capture waiting. A copy past the deadline is reported as code -9, a harness fault.
 
 **What one capture does.** It checks the call names its trial, makes
 `<runId>/osworld/libreoffice` under the evidence root (refusing a link or a non-directory on the
-way), removes any copy already there, reads the guest's
+way), removes any copy already there and its own temporary files left by a crashed earlier
+episode of the same run id (only regular files named `.registrymodifications.xcu.<seq>.tmp`;
+a link, a directory or any other name is left alone and never followed), reads the guest's
 `/home/user/.config/libreoffice/4/user/registrymodifications.xcu`, and writes a present profile
 atomically (temporary file, fsync, rename, fsync of the directory).
 
@@ -711,10 +719,12 @@ atomically (temporary file, fsync, rename, fsync of the directory).
 
 **Harness faults, never agent outcomes.** Each of these raises `CaptureFault` (a code); the hook
 turns it into `StateNotCaptured`, which ends the episode with no gate call, no decision and no
-result, like `DecisionNotRecorded`: no started desktop, docker failing, docker saying the file is
-missing while not reporting the desktop running, an archive that is not the one file asked for,
+result, like `DecisionNotRecorded`: no started desktop, docker failing, a docker copy killed at
+the deadline, docker saying the file is missing while not reporting the desktop running (or
+while `docker inspect` itself fails), an archive that is not the one file asked for,
 an answer outside the provider's closed shape, a call naming another trial, a link or a file in
-the evidence path, a copy that cannot be removed, a write that fails.
+the evidence path, a copy that cannot be removed, a write that fails (at the temporary file's
+open, or after it: write, fsync, rename or the folder's fsync; the temporary file is removed).
 
 **Integrity.** The evidence root is on the host; the agent acts only inside its desktop and
 cannot write there. The gate still reads only through its own evidence reader (no link below the
@@ -728,9 +738,30 @@ the real capture built by the patch's own `profile=` expression, the real hook a
 cp`. The gate decides `verified` and `refuted` from the captured state on both tasks; missing, a
 link and a directory are STATE_MISSING; each DONE judges its own state; a stale copy is never
 judged; two interleaved trials each decide from their own desktop; every capture fault is
-`StateNotCaptured` with no gate call, no decision and nothing reaching `env.step`; the agent's
-feedback is codes only; the profile source reaches nothing of the environment. Mutants:
+`StateNotCaptured` with no gate call, no decision and nothing reaching `env.step` (among them a
+rename that fails after the temporary file was written, which leaves no temporary file, and
+`docker inspect` failing after docker cp said "missing"); a crashed episode's temporary files
+are removed and nothing else is; the agent's feedback is codes only; the profile source reaches
+nothing of the environment. The default docker runner is driven against a fake `docker`: an
+oversized copy is cut off at once, and a docker that never exits, with a child outside its
+process group holding stdout open, is killed at the deadline (lowered to 1 s in the check):
+code -9, then `GUEST_COPY_FAILED` through `read_guest_file`, in seconds. Mutants:
 `scripts/osworld-capture-mutation-proof.sh`.
+
+**Staging the modules for a launch (#1096 F1).** The patched runner imports
+`myco_profile_capture` at the top of the file, so it is needed in every arm, not only arm (b):
+a launch that does not stage it fails at import, a harness fault before any episode. Main's
+launcher (`src/benchmark/upstream/launch.ts`) stages its fixed `STAGED_MODULES`
+(`myco_fleet_provider.py`, `hf_asset_pin.py`) and, beyond them, only the caller's
+`extraModules`; main has no fixed list, documented launch command or grader default naming the
+hook's modules. An R1 launch must therefore pass these five as `extraModules`, and the grader
+must expect the same five, with their digests, in `gradeR1Run`'s `extraModules`:
+
+- `src/gate-hooks/osworld/myco_done_gate.py`
+- `src/osworld-route/myco_claude_code_agent.py`
+- `src/osworld-route/myco_osworld_shim.py` (imported by the route)
+- `src/osworld-route/myco_run_record.py` (imported by the route)
+- `src/osworld-route/myco_profile_capture.py` (#1092)
 
 **Known limits.**
 - The capture runs inside the DONE's turn and counts against the shared wall clock (one `docker

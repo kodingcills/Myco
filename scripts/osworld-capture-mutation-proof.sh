@@ -93,15 +93,48 @@ run_mutant K21-oversized-copy-not-unreadable "$F" '        if data is None:
 run_mutant K22-missing-without-running-check "$F" '                if running.strip() == "true":' '                if True:' "$TC"
 run_mutant K23-unknown-docker-error-is-missing "$F" '            if COPY_MISSING.search(err or ""):' '            if True:' "$TC"
 run_mutant K24-guest-path-unchecked "$F" '                or any(seg in (".", "..") for seg in guest_path.split("/"))):' '                and False):' "$TC"
-run_mutant K25-runner-not-killed "$F" '            proc.kill()
-        else:' '            pass
-        else:' "$TC"
-run_mutant K26-runner-waits-on-stderr "$F" '        else:
-            err = proc.stderr.read(65536).decode("utf-8", "replace")' '        err = proc.stderr.read(65536).decode("utf-8", "replace")' "$TC"
+# K25 and K26 target the round-2 runner (both pipes read together against one deadline, #1096
+# N2): the same guarantees as round 1's patterns, an oversized copy killed and never read on.
+run_mutant K25-runner-not-killed "$F" '        if over or timed_out:
+            _kill_copy(proc)' '        if timed_out:
+            _kill_copy(proc)' "$TC"
+run_mutant K26-runner-reads-on-after-cut-off "$F" '        while selector.get_map() and not over:' '        while selector.get_map():' "$TC"
 
 # The runner patch: the profile source is handed to the hook.
 run_mutant K27-patch-drops-profile "$P" '+                            profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm),
 ' '' "$TC"
+
+# Round 2 (#1096 verdict 7327842518): the round-1 verifier's surviving mutants, and the
+# non-blocking items fixed in round 2.
+# B1: a write fault after the O_EXCL open is a harness fault, and leaves no temporary file.
+run_mutant V5-write-fault-swallowed "$C" '            except OSError:
+                pass
+            raise CaptureFault("CAPTURE_WRITE_FAILED") from exc' '            except OSError:
+                pass
+            return' "$TC"
+run_mutant V5b-temporary-file-left "$C" '                os.unlink(tmp)' '                pass' "$TC"
+# B2: docker inspect failing after "missing" is a fault, never a running desktop.
+run_mutant V10-inspect-failure-is-running "$F" '                running = self.docker(["inspect", "--format", "{{.State.Running}}", name])' '                try:
+                    running = self.docker(["inspect", "--format", "{{.State.Running}}", name])
+                except Exception:
+                    running = "true"' "$TC"
+# B3: the documented kill of a hung docker at COPY_TIMEOUT_S.
+run_mutant V13-copy-timeout-never-fires "$F" '            if left <= 0:' '            if False:' "$TC"
+run_mutant V13b-hung-docker-not-killed "$F" '        if over or timed_out:
+            _kill_copy(proc)' '        if over:
+            _kill_copy(proc)' "$TC"
+# N2: after the kill, nothing waits on a pipe a child still holds open.
+run_mutant N2-drain-stdout-after-kill "$F" '        proc.stdout.close()
+        proc.stderr.close()' '        proc.stdout.read()
+        proc.stdout.close()
+        proc.stderr.close()' "$TC"
+# N4: only the capture's own stale temporary files are removed.
+run_mutant N4a-stale-temp-kept "$C" '                         if TEMP_FILE.match(e.name) and e.is_file(follow_symlinks=False)]' '                         if False]' "$TC"
+run_mutant N4b-stale-temp-link-removed "$C" '                         if TEMP_FILE.match(e.name) and e.is_file(follow_symlinks=False)]' '                         if TEMP_FILE.match(e.name) and not e.is_dir(follow_symlinks=False)]' "$TC"
+run_mutant N4c-foreign-name-removed "$C" '                         if TEMP_FILE.match(e.name) and e.is_file(follow_symlinks=False)]' '                         if e.name.endswith(".tmp") and e.is_file(follow_symlinks=False)]' "$TC"
+# N1: no "." or ".." segment in the evidence root, in the hook and in the capture.
+run_mutant N1a-hook-dot-segment-accepted "$H" '    if any(seg in (".", "..") for seg in root.split("/")):' '    if False:' "$TH"
+run_mutant N1b-capture-dot-segment-accepted "$C" '                and not any(seg in (".", "..") for seg in evidence_root.split("/"))' '                and True' "$TC"
 
 after=$(git diff -- src scripts test | sha256sum)
 if [ "$before" != "$after" ]; then
