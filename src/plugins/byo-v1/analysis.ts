@@ -236,7 +236,7 @@ export function analyzeTV1(
   const guard = guardCapabilityAnalysis({
     prereg,
     preregHash,
-    packs: [{ recordedHash: results.preregSha256, committedHash }],
+    packs: [{ recordedHash: results.preregSha256, committedHash, file: results }],
     rows: LISTS.flatMap((name) => lists[name]),
   });
   if (guard.refused) throw new TV1Refusal("PREREG_HASH_MISMATCH");

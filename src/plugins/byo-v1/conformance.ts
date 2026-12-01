@@ -363,7 +363,18 @@ function hostControl(
   throw new TV1HarnessError("item-4", "UNKNOWN_HOST_CONTROL");
 }
 
-export async function runSandboxProbes(root: string): Promise<SandboxProbeRow[]> {
+/**
+ * Makes one probe's reader call. The pass always uses the host's `runPluginReader`; a test
+ * passes another to show that a connection made during a sandboxed probe is counted.
+ */
+export type ProbeReader = (
+  ...args: Parameters<typeof runPluginReader>
+) => ReturnType<typeof runPluginReader> | Promise<ReturnType<typeof runPluginReader>>;
+
+export async function runSandboxProbes(
+  root: string,
+  read: ProbeReader = runPluginReader,
+): Promise<SandboxProbeRow[]> {
   const pluginDir = tempDir("myco-t-v1-probe-");
   const outside = tempDir("myco-t-v1-outside-");
   const listener = await listen();
@@ -397,7 +408,7 @@ export async function runSandboxProbes(root: string): Promise<SandboxProbeRow[]>
         registered = r.ok;
         if (r.ok) {
           const bytes = new TextEncoder().encode(JSON.stringify({ probe: p.id, ...params }));
-          call = seen(runPluginReader(r.registration, { fileName: "probe.json", bytes }));
+          call = seen(await read(r.registration, { fileName: "probe.json", bytes }));
         }
       }
       await settle();

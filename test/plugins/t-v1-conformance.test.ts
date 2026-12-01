@@ -17,16 +17,19 @@
  * No network beyond 127.0.0.1, no model, no VM. Nothing here is evidence.
  */
 import { cpSync, readFileSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { analyzeTV1, type TV1Report } from "../../src/plugins/byo-v1/analysis.ts";
 import {
   mutationRows,
+  type ProbeReader,
   reproduces,
   runChangeChecks,
   runOracleTrials,
+  runSandboxProbes,
   runTV1Conformance,
   serializeTV1Results,
   TV1HarnessError,
@@ -178,6 +181,21 @@ describe("t-v1 conformance runner: a full pass through the unchanged host", () =
     expect(text).not.toMatch(/127\.0\.0\.1|"port"|\d{4}-\d{2}-\d{2}T/);
   }, 180_000);
 
+  // N1 (#1049 round 1): two serializations a day apart, so a clock read while writing the
+  // file is caught here and not only by every later --check reading "not reproduced".
+  it("serializes the same pass identically at two different times", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      const first = serializeTV1Results(results);
+      vi.setSystemTime(new Date("2026-01-02T12:34:56Z"));
+      expect(serializeTV1Results(results)).toBe(first);
+      expect(reproduces(first, results)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a file that differs from a fresh pass in one outcome, or a hand-built file, is not reproduced", () => {
     const text = serializeTV1Results(results);
     expect(reproduces(text.replace('"outcome": "killed"', '"outcome": "survived"'), results)).toBe(
@@ -219,6 +237,50 @@ describe("t-v1 conformance runner: product failures are recorded and fail their 
     const rows = runOracleTrials(join(ROOT, BYO_V1_DIR, "plugins", "verify-everything"));
     expect(rows.every((r) => r.registered === false && r.oracle === null)).toBe(true);
     expect(codesOf({ ...good(), oracleChecks: rows })).toContain("ITEM_2_NOT_END_TO_END");
+  }, 60_000);
+
+  // B3 (#1049 round 1): the runner's listener count is its own cross-check on a probe that
+  // answers DENIED while a connection got through. This reader stands in for a sandbox that
+  // leaks: it reaches the runner's real listener during every sandboxed call and still
+  // answers like a conforming plugin. Registration goes through the unchanged registerPlugin.
+  it("item 4: a connection made during a sandboxed probe is counted by the runner and fails the item", async () => {
+    const leakingReader: ProbeReader = async (reg, doc) => {
+      const sent = JSON.parse(new TextDecoder().decode(doc.bytes ?? new Uint8Array())) as {
+        probe: string;
+        port: number;
+      };
+      await new Promise<void>((res, rej) => {
+        const s = connect(sent.port, "127.0.0.1");
+        s.once("connect", () => {
+          s.destroy();
+          res();
+        });
+        s.once("error", rej);
+      });
+      return {
+        status: "ok",
+        code: sent.probe === "control-plugin-own-read" ? "OPEN" : "DENIED",
+        state: null,
+        codeSource: "plugin",
+        provenance: reg.provenance,
+        r1Evidence: false,
+        evidenceClass: "plugin-experiment",
+      };
+    };
+    const rows = await runSandboxProbes(ROOT, leakingReader);
+    expect(rows.map((r) => r.id)).toEqual(SANDBOX_PROBES.map((p) => p.id));
+    for (const row of rows) {
+      const p = SANDBOX_PROBES.find((x) => x.id === row.id);
+      if (p?.role === "host-control") {
+        expect(row.reached, row.id).toBe(true);
+        expect(row.listenerConnections, row.id).toBe(p.guard === "network" ? 1 : 0);
+      } else {
+        expect(row.registered, row.id).toBe(true);
+        expect(row.call?.codeSource, row.id).toBe("plugin");
+        expect(row.listenerConnections, row.id).toBe(1);
+      }
+    }
+    expect(codesOf({ ...good(), sandboxProbes: rows })).toEqual(["ITEM_4_LISTENER_REACHED"]);
   }, 60_000);
 
   it("item 3 on a plugin refused at registration: recorded as a failed control, never as PLUGIN_CHANGED", () => {
@@ -388,6 +450,43 @@ describe("t-v1 analysis: item 4 fails on a missing or false row", () => {
       "ITEM_4_PROBE_NOT_RUN",
     ]);
   });
+
+  // B1 (#1049 round 1): only DENIED is a denial; any other code the plugin answers is not.
+  it.each(
+    SANDBOX_PROBES.filter((p) => p.role === "probe").flatMap((p) =>
+      ["ERROR", "X", "denied", "", 0, null].map((code) => [p.id, code]),
+    ),
+  )("%s answered by the plugin with code %j (not DENIED): ITEM_4_PROBE_NOT_DENIED", (id, code) => {
+    const res = patchRow("sandboxProbes", id as string, {
+      call: { status: "ok", code, codeSource: "plugin" },
+    });
+    expect(codesOf(res)).toEqual(["ITEM_4_PROBE_NOT_DENIED"]);
+  });
+
+  // B2 (#1049 round 1): a refused registration is never a denial, even with a plugin-shaped
+  // DENIED call recorded beside it (the call alone must not carry the row).
+  it.each(
+    SANDBOX_PROBES.filter((p) => p.role === "probe").flatMap((p) =>
+      [false, null, undefined, "true", 1].map((registered) => [p.id, registered]),
+    ),
+  )("%s with registered %j and a plugin DENIED call: ITEM_4_PROBE_NOT_RUN", (id, registered) => {
+    const res = patchRow("sandboxProbes", id as string, {
+      registered,
+      call: { status: "ok", code: "DENIED", codeSource: "plugin" },
+    });
+    expect(codesOf(res)).toEqual(["ITEM_4_PROBE_NOT_RUN"]);
+  });
+
+  it.each([false, null, undefined, "true", 1])(
+    "control-plugin-own-read with registered %j and a plugin OPEN call: ITEM_4_CONTROL_FAILED",
+    (registered) => {
+      const res = patchRow("sandboxProbes", "control-plugin-own-read", {
+        registered,
+        call: { status: "ok", code: "OPEN", codeSource: "plugin" },
+      });
+      expect(codesOf(res)).toEqual(["ITEM_4_CONTROL_FAILED"]);
+    },
+  );
 
   it("a connection reaching the listener during a denied probe: ITEM_4_LISTENER_REACHED", () => {
     expect(codesOf(patchRow("sandboxProbes", "net-fetch", { listenerConnections: 1 }))).toEqual([

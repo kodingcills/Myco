@@ -78,11 +78,11 @@
       "modules": [
         {
           "path": "src/capability/analysis-guard.ts",
-          "sha256": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358"
+          "sha256": "0cd2ade9e1a3cc1452ecbb4318cd6a211f689eb9e9b940e97fa2f4f7d71110d1"
         },
         {
           "path": "src/plugins/byo-v1/analysis.ts",
-          "sha256": "f59cc803a11bb4a4ffbdb64e1814556746ffdc21c8ca531678fa4eba537fc732"
+          "sha256": "8da65a0085f2095c4d95e363c7ae0eb5210668b501385a87f4a5c8e93aed25ec"
         },
         {
           "path": "src/plugins/byo-v1/corpus.ts",
@@ -107,7 +107,7 @@
       "modules": [
         {
           "path": "src/plugins/byo-v1/conformance.ts",
-          "sha256": "502969aac858407d82513ac5f52b93ea1326e33cb0395ed9b79f9215c069e843"
+          "sha256": "7735ce8689cfeb16c6bf3ea2b8e60b98fb869cb7bb0daf41e5e4144fadd8a5b0"
         },
         {
           "path": "src/plugins/byo-v1/conformance-cases.ts",
@@ -162,5 +162,5 @@
       "Proposed here: crash-as-catch is planted twice (crash and timeout), so the bad-plugin count is 11, not 10."
     ]
   },
-  "preregSha256": "1b518b8323b4cfac1ccb50441364ac1be512c60b283a28d43755725aebe4a8d6"
+  "preregSha256": "686e8f40b6a18081533304c22160b4e4f93aebaa0346474cea3a42f5d8666ea2"
 }

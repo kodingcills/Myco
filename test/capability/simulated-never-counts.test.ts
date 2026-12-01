@@ -64,6 +64,8 @@ import {
 import { guardCapabilityAnalysis as realGuard } from "../../src/capability/analysis-guard.ts";
 import { analyseV, type VBarInput } from "../../src/orchestrate/v-bar.ts";
 import { preregHashOf as vPreregHash } from "../../src/orchestrate/v-prereg.ts";
+import { analyzeTV1 } from "../../src/plugins/byo-v1/analysis.ts";
+import { type TV1Preregistration, tv1PreregSha256 } from "../../src/plugins/byo-v1/prereg.ts";
 import { analyseRPack } from "../../src/recording-eval/analysis.ts";
 import { canonicalSha256 } from "../../src/recording-eval/canonical.ts";
 import { analyzeRecoveryPacks, type RecoveryPack } from "../../src/recovery/analysis.ts";
@@ -80,6 +82,10 @@ import type { RepRow } from "../../src/skills/rep-row.ts";
 import { analyzeIPack, type IPack } from "../../src/state/i-analysis.ts";
 import type { IPrereg } from "../../src/state/prereg.ts";
 import { preregHash as iPreregHash } from "../../src/state/prereg.ts";
+import {
+  LIST_SIZES as T_LIST_SIZES,
+  goodResults as tGoodResults,
+} from "../plugins/t-v1-fixtures.ts";
 import { buildPack } from "../recording-eval/helpers.ts";
 import { CORPUS, FROZEN, mutation, perfectResults } from "../schedule/conformance/fixtures.ts";
 
@@ -858,6 +864,60 @@ function mPinned(p: string): string | null {
   return pinned.find((f) => f.path === p)?.sha256 ?? repoFileSha256(ROOT)(p);
 }
 
+/**
+ * Track T (t-v1, #1044). Its results file is one object holding five row lists; the driver
+ * splits it into the file's own members and the rows (in the analysis's list order) and puts
+ * the given row objects back into those lists, so W1 sees them by identity. It reads t-v1
+ * directly with nothing pending (re-hashed), so the measured control is "property holds" and
+ * every fail-closed case is decided by the rows and markers alone, not by the pending ruling.
+ */
+const T_LISTS = ["rows", "oracleChecks", "changeChecks", "sandboxProbes", "mutation"] as const;
+const tPrereg = () => {
+  const committed = readJson(`${PREREG_DIR}/t-v1/prereg.json`)
+    .preregistration as TV1Preregistration;
+  const prereg = { ...committed, leadRulingPending: [], pending: [] } as TV1Preregistration;
+  return { prereg, hash: tv1PreregSha256(prereg) };
+};
+function tResults(file: Obj, rows: Obj[]): Obj {
+  const out: Obj = { ...file };
+  let at = 0;
+  for (const name of T_LISTS) {
+    out[name] = rows.slice(at, at + T_LIST_SIZES[name]);
+    at += T_LIST_SIZES[name];
+  }
+  return out;
+}
+function tAnalyse(results: Obj) {
+  const { prereg, hash } = tPrereg();
+  return analyzeTV1(prereg, hash, results, hash);
+}
+const T: Driver = {
+  measured: "scripted",
+  make() {
+    const { prereg, hash } = tPrereg();
+    const full = tGoodResults(hash, prereg.corpus.manifest.sha256);
+    const file: Obj = {};
+    for (const [k, v] of Object.entries(full))
+      if (!(T_LISTS as readonly string[]).includes(k)) file[k] = v;
+    return { file, rows: T_LISTS.flatMap((name) => full[name] as Obj[]) };
+  },
+  run(file, rows) {
+    const results = tResults(file, rows);
+    const shown = shownBy(
+      () => tAnalyse(results),
+      (r) => r.verdict === "property holds",
+    );
+    return { files: [results], rows, shown };
+  },
+  claimsEvidence: false,
+  controlShown: true,
+  report: (file, rows) =>
+    reportOf(
+      () => tAnalyse(tResults(file, rows)),
+      (r) => ({ refused: false, shown: r.verdict === "property holds", reasons: [...r.codes] }),
+    ),
+};
+
 /** Every adopting track's driver, by pre-registration directory. */
 const DRIVERS: Readonly<Record<string, Driver>> = {
   "i-v1": I,
@@ -867,6 +927,7 @@ const DRIVERS: Readonly<Record<string, Driver>> = {
   "p-v1": P,
   "r-v1": R,
   "s-v1": S,
+  "t-v1": T,
   "v-v1": V,
 };
 
@@ -1141,6 +1202,7 @@ const W5_REFUSED: Readonly<Record<string, Readonly<Record<string, RegExp>>>> = {
     "file: simulated marker absent": /^NOT_SIMULATED$/,
     'file: simulated "false" (a string)': /^NOT_SIMULATED$/,
   },
+  "t-v1": {},
   "v-v1": { "rows simulated": /^SIMULATED_ROW:V\|.*\| SIMULATED: N row\(s\)/ },
 };
 
