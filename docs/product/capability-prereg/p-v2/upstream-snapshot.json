@@ -1,5 +1,5 @@
 {
-  "schema": "myco.p-v2.upstream-snapshot/1",
+  "schema": "myco.p-v2.upstream-snapshot/2",
   "upstream": {
     "repo": "https://github.com/xlang-ai/OSWorld",
     "commit": "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
@@ -17,7 +17,10 @@
       "relatedApps": ["libreoffice_writer", "terminal"],
       "configStepTypes": ["download", "execute", "open"],
       "launchedPrograms": ["/bin/bash", "export"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "devicetests.com/kill-libreoffice-writer-command-line-ubuntu",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+      ],
       "getterTypes": ["rule", "vm_command_line"],
       "evaluatorFuncs": ["check_include_exclude"]
     },
@@ -28,7 +31,10 @@
       "relatedApps": ["os", "terminal"],
       "configStepTypes": ["download", "execute"],
       "launchedPrograms": ["/bin/bash", "export"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "nikki-ricks.medium.com/how-to-use-git-add-commit-and-push-in-vs-code-and-command-line-35c0e8c47b62"
+      ],
       "getterTypes": ["rule", "vm_command_line"],
       "evaluatorFuncs": ["check_include_exclude"]
     },
@@ -39,7 +45,10 @@
       "relatedApps": ["vlc", "gimp"],
       "configStepTypes": ["download", "launch"],
       "launchedPrograms": ["gimp", "vlc"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "www.maketecheasier.com/create-gif-from-video-gimp"
+      ],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["compare_animated_images"]
     },
@@ -50,7 +59,10 @@
       "relatedApps": ["libreoffice_calc", "terminal"],
       "configStepTypes": ["download", "execute"],
       "launchedPrograms": ["export"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "unix.stackexchange.com/questions/510850/how-to-open-calc-from-terminal-and-insert-files"
+      ],
       "getterTypes": ["cloud_file", "rule", "vm_command_line", "vm_file"],
       "evaluatorFuncs": ["check_include_exclude", "compare_csv"]
     },
@@ -68,7 +80,12 @@
         "login"
       ],
       "launchedPrograms": ["/usr/bin/thunderbird", "google-chrome", "socat", "tar"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "marketplace.uipath.com/listings/merge-pdfs-from-gmail-email-attachments-and-upload-to-gogle-drive",
+        "news.google.com",
+        "x.com"
+      ],
       "getterTypes": ["cloud_file", "googledrive_file"],
       "evaluatorFuncs": ["compare_image_list"]
     },
@@ -79,7 +96,12 @@
       "relatedApps": ["libreoffice_calc", "chrome"],
       "configStepTypes": ["chrome_open_tabs", "googledrive", "launch", "login"],
       "launchedPrograms": ["google-chrome", "socat"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "marketplace.uipath.com/listings/extract-data-from-a-new-invoice-file-in-google-drive-and-store-it-in-google-sheets4473",
+        "news.google.com",
+        "x.com"
+      ],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["compare_table"]
     },
@@ -90,7 +112,10 @@
       "relatedApps": ["vscode", "terminal"],
       "configStepTypes": ["download", "execute"],
       "launchedPrograms": ["/bin/bash", "export"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "www.geeksforgeeks.org/how-to-start-vs-code-from-the-terminal-command-line"
+      ],
       "getterTypes": ["rule", "vm_command_line", "vscode_config"],
       "evaluatorFuncs": ["check_include_exclude", "compare_config"]
     },
@@ -101,7 +126,10 @@
       "relatedApps": ["libreoffice_impress", "libreoffice_writer"],
       "configStepTypes": ["download", "open"],
       "launchedPrograms": [],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "github.com/danielrcollins1/ImpressExtractNotes",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+      ],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["compare_docx_files"]
     },
@@ -112,7 +140,13 @@
       "relatedApps": ["thunderbird", "chrome"],
       "configStepTypes": ["chrome_open_tabs", "download", "execute", "launch"],
       "launchedPrograms": ["/usr/bin/thunderbird", "google-chrome", "socat", "tar"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "scholar.google.com",
+        "superuser.com/questions/1792660/open-link-from-other-application-does-not-open-the-url-in-firefox",
+        "www.amazon.com",
+        "www.apple.com"
+      ],
       "getterTypes": ["open_tabs_info", "rule"],
       "evaluatorFuncs": ["is_expected_tabs"]
     },
@@ -130,7 +164,12 @@
         "login"
       ],
       "launchedPrograms": ["/usr/bin/thunderbird", "google-chrome", "socat", "tar"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "marketplace.uipath.com/listings/upload-email-attachments-from-gmail-to-google-drive",
+        "paperswithcode.com",
+        "stackoverflow.com"
+      ],
       "getterTypes": ["cloud_file", "googledrive_file", "vm_file"],
       "evaluatorFuncs": ["check_thunderbird_folder", "compare_pdfs"]
     },
@@ -141,7 +180,14 @@
       "relatedApps": ["libreoffice_writer", "chrome"],
       "configStepTypes": ["chrome_open_tabs", "download", "googledrive", "launch", "login", "open"],
       "launchedPrograms": ["google-chrome", "socat"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "marketplace.uipath.com/listings/convert-word-file-to-pdf-and-store-in-onedrive",
+        "www.coursera.org",
+        "www.deepl.com",
+        "www.wikidata.org/wiki/Wikidata:Main_Page",
+        "www.zhihu.com"
+      ],
       "getterTypes": ["cloud_file", "googledrive_file"],
       "evaluatorFuncs": ["compare_pdfs"]
     },
@@ -152,7 +198,7 @@
       "relatedApps": ["vlc", "os"],
       "configStepTypes": [],
       "launchedPrograms": [],
-      "urlSources": [],
+      "urlSources": ["superuser.com/questions/187440/set-default-ubuntu-video-player-as-vlc"],
       "getterTypes": ["default_video_player", "rule"],
       "evaluatorFuncs": ["check_include_exclude"]
     },
@@ -170,7 +216,13 @@
         "login"
       ],
       "launchedPrograms": ["/usr/bin/thunderbird", "google-chrome", "socat", "tar"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "arxiv.org",
+        "github.com/ohmyzsh/ohmyzsh/wiki",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "marketplace.uipath.com/listings/merge-pdfs-from-gmail-email-attachments-and-upload-to-gogle-drive",
+        "releases.ubuntu.com"
+      ],
       "getterTypes": ["cloud_file", "googledrive_file"],
       "evaluatorFuncs": ["check_thunderbird_folder"]
     },
@@ -188,7 +240,13 @@
         "login"
       ],
       "launchedPrograms": ["/usr/bin/thunderbird", "google-chrome", "socat", "tar"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "marketplace.uipath.com/listings/merge-pdfs-from-gmail-email-attachments-and-upload-to-gogle-drive",
+        "news.google.com",
+        "www.deepl.com",
+        "x.com"
+      ],
       "getterTypes": ["cloud_file", "googledrive_file"],
       "evaluatorFuncs": ["compare_pdfs"]
     },
@@ -199,7 +257,10 @@
       "relatedApps": ["thunderbird", "libreoffice_calc"],
       "configStepTypes": ["download", "execute", "launch"],
       "launchedPrograms": ["/usr/bin/thunderbird", "libreoffice", "tar"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "www.sync.blue/en/sync/mozilla-thunderbird"
+      ],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["compare_csv", "compare_table"]
     },
@@ -210,7 +271,10 @@
       "relatedApps": ["thunderbird", "libreoffice_calc"],
       "configStepTypes": ["download", "execute", "launch"],
       "launchedPrograms": ["/usr/bin/thunderbird", "tar"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "marketplace.uipath.com/listings/extract-the-first-1000-gmail-emails-from-the-current-month-in-a-new-google-sheets-report"
+      ],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["compare_table"]
     },
@@ -221,7 +285,13 @@
       "relatedApps": ["thunderbird", "chrome"],
       "configStepTypes": ["chrome_open_tabs", "download", "launch", "open"],
       "launchedPrograms": ["google-chrome", "socat"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "aclanthology.org",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "openai.com",
+        "www.ilovefreesoftware.com/23/featured/free-csv-to-html-converter-software-windows.html",
+        "www.linkedin.com/home"
+      ],
       "getterTypes": ["active_tab_info", "cloud_file", "rule", "vm_file"],
       "evaluatorFuncs": ["is_expected_active_tab", "compare_htmls"]
     },
@@ -232,7 +302,10 @@
       "relatedApps": ["libreoffice_calc", "terminal"],
       "configStepTypes": ["download", "execute", "open"],
       "launchedPrograms": ["/bin/bash", "export"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "stackoverflow.com/questions/64589140/convert-ods-to-csv-using-command-line-when-libreoffice-instance-is-running"
+      ],
       "getterTypes": ["cloud_file", "rule", "vm_command_line", "vm_file"],
       "evaluatorFuncs": ["check_include_exclude", "compare_csv"]
     },
@@ -243,7 +316,10 @@
       "relatedApps": ["libreoffice_writer", "terminal"],
       "configStepTypes": ["download", "execute"],
       "launchedPrograms": ["/bin/bash", "export"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "www.thegeekdiary.com/libreoffice-command-examples-in-linux"
+      ],
       "getterTypes": ["cloud_file", "rule", "vm_command_line", "vm_file"],
       "evaluatorFuncs": ["check_include_exclude", "compare_archive"]
     },
@@ -254,7 +330,13 @@
       "relatedApps": ["libreoffice_calc", "chrome"],
       "configStepTypes": ["chrome_open_tabs", "download", "launch", "open"],
       "launchedPrograms": ["google-chrome", "socat"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "en.wikipedia.org/wiki/Main_Page",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "pytorch.org/tutorials",
+        "releases.ubuntu.com",
+        "superuser.com/questions/1803088/libreoffice-calc-clears-clipboard"
+      ],
       "getterTypes": ["active_tab_info", "rule"],
       "evaluatorFuncs": ["is_expected_search_query"]
     },
@@ -265,7 +347,9 @@
       "relatedApps": ["libreoffice_calc", "libreoffice_impress", "libreoffice_writer", "vlc"],
       "configStepTypes": [],
       "launchedPrograms": [],
-      "urlSources": [],
+      "urlSources": [
+        "superuser.com/questions/923171/converting-openoffice-impress-presentation-to-video-without-screen-recording"
+      ],
       "getterTypes": [],
       "evaluatorFuncs": ["infeasible"]
     },
@@ -287,7 +371,10 @@
       "relatedApps": ["libreoffice_calc", "chrome", "libreoffice_writer"],
       "configStepTypes": ["download", "open"],
       "launchedPrograms": [],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "howlongtoread.com",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+      ],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["compare_docx_files"]
     },
@@ -309,7 +396,7 @@
       "relatedApps": ["chrome", "os"],
       "configStepTypes": ["chrome_open_tabs", "execute", "launch"],
       "launchedPrograms": ["google-chrome", "mkdir", "nautilus", "socat"],
-      "urlSources": [],
+      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache", "webext.eu"],
       "getterTypes": ["cloud_file", "rule", "vm_file"],
       "evaluatorFuncs": [
         "check_json",
@@ -348,7 +435,10 @@
       "relatedApps": ["os", "chrome"],
       "configStepTypes": ["launch"],
       "launchedPrograms": ["google-chrome", "socat"],
-      "urlSources": [],
+      "urlSources": [
+        "github.com/xlang-ai/instructor-embedding",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+      ],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["compare_text_file"]
     },
@@ -359,7 +449,10 @@
       "relatedApps": ["os", "chrome", "vscode"],
       "configStepTypes": ["launch"],
       "launchedPrograms": ["google-chrome", "socat"],
-      "urlSources": [],
+      "urlSources": [
+        "colab.research.google.com/drive/1P7ivNLMosHyG7XOHmoh7CoqpXryKy3Qt",
+        "github.com/xlang-ai/instructor-embedding"
+      ],
       "getterTypes": ["rule", "vm_command_error"],
       "evaluatorFuncs": ["check_include_exclude"]
     },
@@ -436,7 +529,10 @@
       "relatedApps": ["libreoffice_calc", "chrome", "os"],
       "configStepTypes": ["download", "open"],
       "launchedPrograms": [],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "arxiv.org/list/cs.CL/2023-10",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+      ],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["compare_table"]
     },
@@ -579,7 +675,10 @@
       "relatedApps": ["chrome", "os", "vscode"],
       "configStepTypes": ["chrome_open_tabs", "command", "download", "execute", "launch"],
       "launchedPrograms": ["google-chrome", "mkdir", "socat", "tar"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "academicpages.github.io",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+      ],
       "getterTypes": ["rule", "vm_file"],
       "evaluatorFuncs": ["check_json"]
     },
@@ -601,7 +700,7 @@
       "relatedApps": ["os", "browser"],
       "configStepTypes": ["activate_window", "chrome_open_tabs", "execute", "launch"],
       "launchedPrograms": ["google-chrome", "python", "socat"],
-      "urlSources": [],
+      "urlSources": ["www.speedtest.net"],
       "getterTypes": ["rule", "vm_file"],
       "evaluatorFuncs": ["file_contains"]
     },
@@ -612,7 +711,24 @@
       "relatedApps": ["chrome", "pdf"],
       "configStepTypes": ["download", "execute", "launch", "open", "sleep"],
       "launchedPrograms": ["google-chrome", "python", "socat"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "ai.stanford.edu/~dahuang",
+        "en.wikipedia.org/wiki/Anima_Anandkumar",
+        "experts.utexas.edu/yuke_zhu",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "jimfan.me",
+        "research.nvidia.com/person/de-an-huang",
+        "research.nvidia.com/person/linxi-jim-fan",
+        "research.nvidia.com/person/yuke-zhu",
+        "tensorlab.cms.caltech.edu/users/anima",
+        "www.cs.utexas.edu/people/faculty-researchers/yuke-zhu",
+        "www.eas.caltech.edu/people/anima",
+        "www.linkedin.com/in/anima-anandkumar",
+        "www.linkedin.com/in/de-an-huang-38242a69",
+        "www.linkedin.com/in/drjimfan",
+        "www.linkedin.com/in/yukez",
+        "yukezhu.me"
+      ],
       "getterTypes": ["bookmarks", "rule"],
       "evaluatorFuncs": ["is_expected_bookmarks"]
     },
@@ -623,7 +739,10 @@
       "relatedApps": ["OS", "Chrome"],
       "configStepTypes": ["download", "execute", "open", "sleep"],
       "launchedPrograms": ["python"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "scholar.google.com/citations"
+      ],
       "getterTypes": ["active_url_from_accessTree", "rule"],
       "evaluatorFuncs": ["is_expected_url_pattern_match"]
     },
@@ -656,7 +775,10 @@
       "relatedApps": ["chrome", "os"],
       "configStepTypes": ["download", "execute", "launch"],
       "launchedPrograms": ["echo", "google-chrome", "socat"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "support.google.com/chrome/thread/205881926"
+      ],
       "getterTypes": ["find_unpacked_extension_path", "rule"],
       "evaluatorFuncs": ["is_in_list"]
     },
@@ -678,7 +800,11 @@
       "relatedApps": ["chrome", "os"],
       "configStepTypes": ["chrome_open_tabs", "launch"],
       "launchedPrograms": ["google-chrome", "socat"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "lilianweng.github.io/posts/2023-06-23-agent",
+        "lilianweng.github.io/posts/2024-02-05-human-data-quality"
+      ],
       "getterTypes": ["rule", "vm_command_line"],
       "evaluatorFuncs": ["exact_match"]
     },
@@ -788,7 +914,10 @@
       "relatedApps": ["gimp", "libreoffice_impress", "os"],
       "configStepTypes": ["download", "open"],
       "launchedPrograms": [],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "www.quora.com/How-do-I-edit-a-photo-in-GIMP"
+      ],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["check_brightness_decrease_and_structure_sim"]
     },
@@ -821,7 +950,7 @@
       "relatedApps": ["libreoffice_calc", "chrome"],
       "configStepTypes": ["chrome_open_tabs", "download", "launch"],
       "launchedPrograms": ["google-chrome", "libreoffice", "socat"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache", "www.imdb.com"],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["compare_table"]
     },
@@ -890,7 +1019,10 @@
       "relatedApps": ["chrome", "os", "writer"],
       "configStepTypes": ["chrome_open_tabs", "launch"],
       "launchedPrograms": ["google-chrome", "socat"],
-      "urlSources": [],
+      "urlSources": [
+        "colab.research.google.com/drive/1JMLa53HDuA-i7ZBmqV7ZnA3c_fvtXnx-",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+      ],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["compare_python_pure_text"]
     },
@@ -912,7 +1044,11 @@
       "relatedApps": ["os", "picard"],
       "configStepTypes": ["chrome_open_tabs", "download", "execute", "launch"],
       "launchedPrograms": ["google-chrome", "mkdir", "nautilus", "socat", "tar"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "kid3.kde.org",
+        "picard.musicbrainz.org"
+      ],
       "getterTypes": ["rule", "vm_file"],
       "evaluatorFuncs": [
         "check_mp3_meta",
@@ -940,7 +1076,7 @@
       "relatedApps": ["chrome", "os"],
       "configStepTypes": [],
       "launchedPrograms": [],
-      "urlSources": [],
+      "urlSources": ["itsfoss.com/install-switch-themes-gnome-shell"],
       "getterTypes": ["cache_file", "rule"],
       "evaluatorFuncs": ["check_list"]
     },
@@ -951,7 +1087,10 @@
       "relatedApps": ["libreoffice_impress", "vlc"],
       "configStepTypes": ["download", "launch", "open"],
       "launchedPrograms": ["VLC_VERBOSE=-1"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "researchguides.case.edu/c.php"
+      ],
       "getterTypes": ["audio_in_slide", "cloud_file"],
       "evaluatorFuncs": ["compare_audios"]
     },
@@ -984,7 +1123,10 @@
       "relatedApps": ["chrome", "os"],
       "configStepTypes": ["download", "execute", "launch"],
       "launchedPrograms": ["mkdir", "nautilus", "tar"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "github.com/liangjs333/4th-year-in-tsinghua-eng",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+      ],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["diff_text_file"]
     },
@@ -1003,7 +1145,11 @@
         "tar",
         "update-desktop-database"
       ],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "docs.python.org/3",
+        "github.com",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+      ],
       "getterTypes": ["cache_file", "open_tabs_info", "rule"],
       "evaluatorFuncs": ["check_list", "is_expected_tabs"]
     },
@@ -1014,7 +1160,11 @@
       "relatedApps": ["chrome", "os"],
       "configStepTypes": ["chrome_open_tabs", "download", "execute", "launch"],
       "launchedPrograms": ["google-chrome", "mkdir", "nautilus", "socat", "tar"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "github.com/kevinboone/txt2epub",
+        "github.com/potatoeggy/noveldown",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+      ],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["compare_epub_semantic"]
     },
@@ -1047,7 +1197,7 @@
       "relatedApps": ["gimp", "os"],
       "configStepTypes": ["execute"],
       "launchedPrograms": ["python"],
-      "urlSources": [],
+      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
       "getterTypes": ["rule", "vm_file"],
       "evaluatorFuncs": ["check_image_file_size"]
     },
@@ -1102,7 +1252,10 @@
       "relatedApps": ["os", "chrome"],
       "configStepTypes": ["chrome_open_tabs", "download", "execute", "launch"],
       "launchedPrograms": ["google-chrome", "mkdir", "nautilus", "socat"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "cs50.harvard.edu/python/2022/weeks",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+      ],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["compare_archive"]
     },
@@ -1113,7 +1266,7 @@
       "relatedApps": ["chrome", "libreoffice_writer"],
       "configStepTypes": ["chrome_open_tabs", "download", "execute", "launch"],
       "launchedPrograms": ["code", "google-chrome", "libreoffice", "socat", "touch"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": ["dblp.org", "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["compare_text_file"]
     },
@@ -1146,7 +1299,13 @@
       "relatedApps": ["libreoffice_writer", "chrome"],
       "configStepTypes": ["chrome_open_tabs", "download", "googledrive", "launch", "login"],
       "launchedPrograms": ["google-chrome", "libreoffice", "socat"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "marketplace.uipath.com/listings/merge-pdfs-from-gmail-email-attachments-and-upload-to-gogle-drive",
+        "news.google.com",
+        "www.deepl.com",
+        "x.com"
+      ],
       "getterTypes": ["cloud_file", "googledrive_file"],
       "evaluatorFuncs": ["compare_pdfs"]
     },
@@ -1157,7 +1316,10 @@
       "relatedApps": ["chrome", "libreoffice_writer"],
       "configStepTypes": ["chrome_open_tabs", "download", "launch"],
       "launchedPrograms": ["google-chrome", "libreoffice", "socat"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+        "huggingface.co/papers/date/2024-03-01"
+      ],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["compare_docx_paper_records"]
     },
@@ -1168,7 +1330,10 @@
       "relatedApps": ["libreoffice_calc", "chrome"],
       "configStepTypes": ["chrome_open_tabs", "download", "launch", "open"],
       "launchedPrograms": ["google-chrome", "socat"],
-      "urlSources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+      "urlSources": [
+        "aclanthology.org",
+        "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+      ],
       "getterTypes": ["cloud_file", "vm_file"],
       "evaluatorFuncs": ["compare_table_records"]
     }

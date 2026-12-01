@@ -39,9 +39,9 @@
     "n": 56,
     "span": "calc 31, writer 27, impress 8, unspecified LibreOffice 1; 9 tasks name two or more LibreOffice apps; 1 task is infeasible (6d72aad6)",
     "snapshot": "docs/product/capability-prereg/p-v2/upstream-snapshot.json",
-    "snapshotSha256": "6b725b9db788fc639c05c6f24ad6a54ea4e2b847ca91d5b9d82d3cbda743f72c",
+    "snapshotSha256": "af9c4014ddd39c28d585c079dd6cd203a14243c9e490bcf967212bba732fae3f",
     "manifest": "docs/product/capability-prereg/p-v2/tasks.json",
-    "manifestSha256": "3c3ee76dd091ac3a68dbf9ab0b63682f717ca489eff0704120a13b5316c64163",
+    "manifestSha256": "216957c96c2ea728dce35350f92b8606beb0302a81686b596790eec7696f961e",
     "digestRule": "snapshotSha256 and manifestSha256 are SHA-256 over the canonical JSON (keys sorted, no whitespace) of the parsed file, so reformatting does not change them; module and script digests are over file bytes",
     "builder": "scripts/p-v2.ts snapshot <osworld-checkout> (refuses a checkout not at the pin) then scripts/p-v2.ts manifest (src/benchmark/p-v2-select.ts)",
     "perTask": "tasks.json records, per task: the task config path and SHA-256, related apps, placement (fleet or vm) with reason codes, asset sources and licence status, and the checkpoint oracle families it needs",
@@ -114,7 +114,7 @@
   },
   "assets": {
     "taskConfigs": "Apache-2.0: OSWorld's LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec",
-    "files": "Per-task sources in tasks.json. The committed snapshot is schema /1: its extractor read only members named url, so it misses every gold-file URL a cloud_file or cache_file getter names in its path. tasks.json therefore records every task's source list as incomplete (sourcesComplete false), names each unextracted gold-file getter (notExtracted; 43 of the 56 selected tasks: 42 with a cloud_file getter, 2 with a cache_file getter), and records no task as having no asset. The URLs it does hold are config downloads (huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache, 52 tasks) and one scholar.google.com page; which hosts the gold files sit on is not established until the snapshot is re-extracted at the pin with the /2 extractor (requiredWork). No per-file licence is stated at the pin; every asset file is UNVERIFIED and covered by #741's pending asset-license ruling. No asset was downloaded for this pre-registration."
+    "files": "Per-task sources in tasks.json, from the schema /2 snapshot re-extracted from an OSWorld checkout at the pin (scripts/p-v2.ts snapshot): every http(s) URL in any string of each task config, recorded as host plus up to three path segments. Every source list is complete (sourcesComplete true for 56 of 56; notExtracted empty). Gold files: 42 tasks have a cloud_file getter, whose path is 'the url to download from' (desktop_env/evaluators/getters/file.py:55 at the pin); all 49 such URLs are on huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache. A cache_file getter (2 tasks, e1fc0df3 and 415ef462) names no URL: its path is a 'relative path in cache dir' (file.py:235), joined to env.cache_dir (file.py:238); the file is the stdout a command step writes there (desktop_env/controllers/setup.py:679-680). 53 of 56 tasks name the huggingface.co file cache (config downloads, a Drive upload, gold files). One task (5990457f) is graded against a live web page (an info_from_website getter on scholar.google.com). The other web pages listed are not files: a task's source field (14 tasks), browser tabs a setup step opens (9 tasks) and a page an instruction names (2 tasks). 6d72aad6 (infeasible) names only web pages. 2373b66a and e1fc0df3 name no URL and are recorded 'none' (2373b66a installs a system package with apt, which is a package install, not a task file). No per-file licence is stated at the pin; every task with a source is UNVERIFIED and covered by #741's pending asset-license ruling. No asset was downloaded for this pre-registration."
   },
   "checkpointOracles": {
     "status": "required work: none is built",
@@ -208,7 +208,7 @@
       },
       {
         "path": "src/benchmark/p-v2-select.ts",
-        "sha256": "656299a33a80952d9c21b404496b185cc25bbc2b0f441ff24954b7ada658e824"
+        "sha256": "1920d6e44748e08b16c85d277c2c061148a2b99997e02ccc4d195c96fa27b8f1"
       }
     ],
     "guard": "the shared capability-analysis guard (#716) runs first; the verdict is shown only through guardedVerdict",
@@ -216,7 +216,6 @@
     "command": "npx tsx scripts/p-v2.ts analyze <pack.json>"
   },
   "requiredWork": [
-    "Re-extract upstream-snapshot.json from an OSWorld checkout at the pin with the schema /2 extractor (npx tsx scripts/p-v2.ts snapshot <checkout>; it records every URL in the task config, gold files included), rebuild tasks.json (manifest), re-pin (digests) and correct the asset counts here and in README.md. Until then every task's source list is incomplete and no file licence is recorded as none",
     "The per-step checkpoint oracles in tasks.json checkpointOracleFamilies, each with an R5 self-test before use",
     "A pre-declared step split per task (OSWorld defines no steps)",
     "The run harness that writes p-v2 packs: OSWorld's runner with the gate hook (#741 / #818), upstreamScore from r1-grade.ts, plannerModelId stamped from the planner the run reports and simulated: true for any simulated planner",
@@ -228,9 +227,9 @@
     "planner model id (#741's pending model and model-access rulings)",
     "step budget (OSWorld's runner default or a stated value)",
     "assignment and bootstrap seeds (set at freeze)",
-    "asset licence for every asset and gold file the tasks name, the huggingface.co file cache and the one live-web task among them (#741's asset-license); the full source list needs the /2 re-extraction first",
+    "asset licence for every asset and gold file the tasks name, the huggingface.co file cache (53 of 56 tasks; every gold file is on it) and the one live-web task among them (#741's asset-license)",
     "pass threshold: a pass is an upstream score of exactly 1.0, as #741's pending pass-threshold ruling reads it (most OSWorld metrics are 0/1; a few return fractions)",
-    "#954 (2026-11-30) ruled (a) model access, (b) a 50-step / 30-minute budget and (c) the huggingface.co licence path for the R1 public path only, and the #682 licence check came back UNCLEAR: rule whether (a), (b) and (c) extend to track P. Under (c) with the UNCLEAR verdict, the tasks that depend on the huggingface.co cache (at least 52 of 56) would stay out",
+    "#954 (2026-11-30) ruled (a) model access, (b) a 50-step / 30-minute budget and (c) the huggingface.co licence path for the R1 public path only, and the #682 licence check came back UNCLEAR: rule whether (a), (b) and (c) extend to track P. Under (c) with the UNCLEAR verdict, the tasks that depend on the huggingface.co cache (53 of 56) would stay out",
     "per-step grading: OSWorld grades the end state only, so intermediate checkpoints and masked steps have no independent grade; rule whether the end-state guardrail suffices or a per-step grader is required",
     "step splits and checkpoint oracles on public tasks are Myco-authored content: rule whether they need the #671 value audit",
     "the infeasible task 6d72aad6: how a done claim and the gate apply when the correct answer is that the task cannot be done",

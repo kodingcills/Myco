@@ -11,10 +11,11 @@
  *    functions. `extractSnapshot` builds it from a local checkout (filesystem only, no
  *    network); the snapshot records the SHA-256 of `test_all.json` and of `LICENSE`.
  *    Snapshot schema `/2` (this extractor) records every http(s) URL in any string of the task
- *    config, so a gold file named by a `cloud_file` or `cache_file` getter's `path` is
- *    included. A `/1` snapshot (the earlier extractor) read only members named `url` and so
- *    misses those gold files: `buildManifest` marks its source lists incomplete and never
- *    records "no asset" from it (fail closed).
+ *    config, so a gold file named by a `cloud_file` getter's `path` is included (a
+ *    `cache_file` getter's `path` is a relative cache path, not a URL: see `GOLD_FILE_GETTERS`).
+ *    A `/1` snapshot (the earlier extractor) read only members named `url` and so misses those
+ *    gold files: `buildManifest` marks its source lists incomplete and never records "none"
+ *    from it (fail closed).
  *  - `tasks.json`: `buildManifest(snapshot)`, the selected tasks. It is never edited by hand;
  *    the test rebuilds it from the snapshot and requires byte equality.
  *
@@ -114,7 +115,7 @@ export interface UpstreamTaskFacts {
   readonly launchedPrograms: readonly string[];
   /**
    * Distinct URL sources (host plus up to 3 path segments). Schema `/2`: every http(s) URL in
-   * any string of the task config, gold files (`cloud_file` / `cache_file` `path`) included.
+   * any string of the task config, gold files (a `cloud_file` getter's `path`) included.
    * Schema `/1`: only members named `url`, so gold-file URLs are missing.
    */
   readonly urlSources: readonly string[];
@@ -286,8 +287,14 @@ const ASSET_FILE_LICENCE_UNVERIFIED =
 const ASSET_SOURCES_INCOMPLETE =
   "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded";
 
-/** Evaluator getters whose `path` names a gold file fetched from a URL (upstream's getters). */
-export const GOLD_FILE_GETTERS: ReadonlySet<string> = new Set(["cloud_file", "cache_file"]);
+/**
+ * Evaluator getters whose `path` names a gold file fetched from a URL. Only `cloud_file`: at the
+ * pin, `desktop_env/evaluators/getters/file.py:55` documents its `path` as "the url to download
+ * from". `cache_file` is not one: `file.py:235` documents its `path` as "relative path in cache
+ * dir" and `:238` joins it to `env.cache_dir`; that file is written by a command step's `stdout`
+ * (`desktop_env/controllers/setup.py:679-680`), not downloaded.
+ */
+export const GOLD_FILE_GETTERS: ReadonlySet<string> = new Set(["cloud_file"]);
 
 function manifestTask(t: UpstreamTaskFacts, sourcesComplete: boolean): ManifestTask {
   const notExtracted = sourcesComplete
@@ -318,7 +325,7 @@ function manifestTask(t: UpstreamTaskFacts, sourcesComplete: boolean): ManifestT
       fileLicence: !sourcesComplete
         ? ASSET_SOURCES_INCOMPLETE
         : t.urlSources.length === 0
-          ? "none: the task names no asset"
+          ? "none: the task config names no http(s) URL (no downloaded task file or gold file)"
           : ASSET_FILE_LICENCE_UNVERIFIED,
     },
     checkpointOracles: checkpointOracles(t),
@@ -390,8 +397,9 @@ const URL_IN_TEXT = /https?:\/\/[^\s"'<>()[\]{}\\]+/g;
 
 /**
  * Every http(s) URL in any string anywhere in a parsed task config: download `url`s, a
- * `cloud_file` / `cache_file` getter's `path` (a string or a list), URLs inside commands, rules
- * and the instruction. Keys are not read. Over-inclusion only adds sources (fail closed).
+ * `cloud_file` getter's `path` (a string or a list), a Drive upload's `url`, URLs inside
+ * commands, rules and the instruction. Keys are not read. Over-inclusion only adds sources
+ * (fail closed): a web page the instruction names is listed although it is not a file.
  */
 function* urlStrings(v: unknown): Generator<string> {
   if (typeof v === "string")

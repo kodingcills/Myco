@@ -15,7 +15,8 @@ Nothing has run under it, and no result is claimed. `p-v1` (`../p-v1/`) is kept 
   `evaluation_examples/test_all.json` order: each task config's path and SHA-256, raw
   `related_apps`, config step types, launched programs, URL sources, evaluator getters and
   functions. It records the SHA-256 of `test_all.json` and of `LICENSE`. The committed file is
-  schema `/1` (URL sources from `url` members only); `snapshot` now writes schema `/2`.
+  schema `/2` (every http(s) URL in any string of the task config), re-extracted from an
+  OSWorld checkout at the pin.
 - `tasks.json`: the selected tasks, built from the snapshot by
   `src/benchmark/p-v2-select.ts`. Never edit it by hand: `check` rebuilds it and refuses drift.
 
@@ -43,17 +44,24 @@ listed as a pending ruling: it cannot reach 5 discordant tasks with useful power
   getter is on #741's fleet image (LibreOffice only; no terminal, file manager, browser or mail
   client). Anything else, or anything unknown, is `vm` with one reason code per cause. 4 tasks
   are `fleet`, 52 are `vm`. Fleet placement is eligibility only: #741's parity check has not run.
-- **Licence.** Task configs are Apache-2.0 (OSWorld's LICENSE at the pin). The committed
-  snapshot is schema `/1`: its extractor read only members named `url`, so it misses the
-  gold-file URL a `cloud_file` or `cache_file` getter names in its `path`. `tasks.json`
-  therefore marks every task's source list incomplete (`sourcesComplete: false`), names each
-  unextracted gold-file getter (`notExtracted`: 43 of 56 tasks, 42 `cloud_file` and 2
-  `cache_file`) and records no task as having no asset. The URLs it does hold are config
-  downloads from `huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache` (52 tasks) and one
-  live web page (`scholar.google.com`); the gold files' hosts are not established until the
-  snapshot is re-extracted at the pin with the `/2` extractor (every URL in the task config;
-  listed as required work). No per-file licence is stated at the pin, so every asset file is
-  recorded `UNVERIFIED`, under #741's pending `asset-license` ruling. No asset was downloaded.
+- **Licence.** Task configs are Apache-2.0 (OSWorld's LICENSE at the pin). The snapshot
+  records every http(s) URL in each task config, so every task's source list is complete
+  (`sourcesComplete: true` for 56 of 56).
+  - Gold files: 42 tasks have a `cloud_file` getter, whose `path` is "the url to download
+    from" (`desktop_env/evaluators/getters/file.py:55` at the pin). All 49 such URLs are on
+    `huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache`.
+  - A `cache_file` getter (`e1fc0df3`, `415ef462`) names no URL. Its `path` is a "relative path
+    in cache dir" (`file.py:235`), the stdout file a command step writes there
+    (`desktop_env/controllers/setup.py:679-680`).
+  - 53 of 56 tasks name the huggingface.co file cache (config downloads, a Drive upload, gold
+    files). One task (`5990457f`) is graded against a live web page (`scholar.google.com`).
+  - The other web pages listed are not files: a task's `source` field (14 tasks), browser tabs
+    a setup step opens (9 tasks) and a page an instruction names (2 tasks). `6d72aad6`
+    (infeasible) names only web pages.
+  - `2373b66a` and `e1fc0df3` name no URL and are recorded `none` (`2373b66a` installs a system
+    package with apt, a package install, not a task file).
+  - No per-file licence is stated at the pin, so every task with a source is recorded
+    `UNVERIFIED`, under #741's pending `asset-license` ruling. No asset was downloaded.
 
 ## Arms, grading and the bar
 

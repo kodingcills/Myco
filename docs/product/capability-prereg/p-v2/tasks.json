@@ -10,7 +10,7 @@
     "testAllSha256": "47c54203369bd438abf279f6b9836bffc5aa43de6cbaccdfed546993f3fe9149",
     "domain": "multi_apps"
   },
-  "snapshotSha256": "6b725b9db788fc639c05c6f24ad6a54ea4e2b847ca91d5b9d82d3cbda743f72c",
+  "snapshotSha256": "af9c4014ddd39c28d585c079dd6cd203a14243c9e490bcf967212bba732fae3f",
   "selectionRule": "Every task id that evaluation_examples/test_all.json lists under multi_apps at OSWorld 0ad41bee56565efe7bb3c3a5ebc67590a1b8276f whose task config's related_apps, each entry trimmed, lower-cased and mapped through the alias table (libreoffice_calc|calc -> calc, libreoffice_writer|writer -> writer, libreoffice_impress|impress -> impress, libreoffice -> unspecified), names at least one LibreOffice app. Nothing else is looked at: no task is dropped for difficulty, feasibility, evaluator, the other apps it needs, its assets or its placement. The exclusion list is empty; any entry must be decided before any run, with a reason code, never for difficulty or outcome.",
   "exclusions": {},
   "counts": {
@@ -28,8 +28,8 @@
       "fleet": 4,
       "vm": 52
     },
-    "sourcesComplete": 0,
-    "goldFileUrlsNotExtracted": 43
+    "sourcesComplete": 56,
+    "goldFileUrlsNotExtracted": 0
   },
   "checkpointOracleFamilies": [
     {
@@ -122,11 +122,14 @@
         ]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
+        "sources": [
+          "devicetests.com/kill-libreoffice-writer-command-line-ubuntu",
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+        ],
+        "sourcesComplete": true,
         "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-writer-saved-state"]
     },
@@ -147,11 +150,14 @@
         ]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+          "unix.stackexchange.com/questions/510850/how-to-open-calc-from-terminal-and-insert-files"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-calc-saved-state"]
     },
@@ -175,11 +181,16 @@
         ]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+          "marketplace.uipath.com/listings/extract-data-from-a-new-invoice-file-in-google-drive-and-store-it-in-google-sheets4473",
+          "news.google.com",
+          "x.com"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "lo-calc-saved-state"]
     },
@@ -196,11 +207,14 @@
         "reasons": []
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "github.com/danielrcollins1/ImpressExtractNotes",
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["lo-impress-saved-state", "lo-writer-saved-state"]
     },
@@ -225,11 +239,18 @@
         ]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+          "marketplace.uipath.com/listings/convert-word-file-to-pdf-and-store-in-onedrive",
+          "www.coursera.org",
+          "www.deepl.com",
+          "www.wikidata.org/wiki/Wikidata:Main_Page",
+          "www.zhihu.com"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "lo-writer-saved-state"]
     },
@@ -250,11 +271,14 @@
         ]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+          "www.sync.blue/en/sync/mozilla-thunderbird"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["lo-calc-saved-state", "thunderbird-state"]
     },
@@ -275,11 +299,14 @@
         ]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+          "marketplace.uipath.com/listings/extract-the-first-1000-gmail-emails-from-the-current-month-in-a-new-google-sheets-report"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["lo-calc-saved-state", "thunderbird-state"]
     },
@@ -301,11 +328,14 @@
         ]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+          "stackoverflow.com/questions/64589140/convert-ods-to-csv-using-command-line-when-libreoffice-instance-is-running"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-calc-saved-state"]
     },
@@ -327,11 +357,14 @@
         ]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+          "www.thegeekdiary.com/libreoffice-command-examples-in-linux"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-writer-saved-state"]
     },
@@ -354,11 +387,17 @@
         ]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
+        "sources": [
+          "en.wikipedia.org/wiki/Main_Page",
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+          "pytorch.org/tutorials",
+          "releases.ubuntu.com",
+          "superuser.com/questions/1803088/libreoffice-calc-clears-clipboard"
+        ],
+        "sourcesComplete": true,
         "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "lo-calc-saved-state"]
     },
@@ -375,11 +414,13 @@
         "reasons": ["APP_NOT_ON_FLEET:vlc"]
       },
       "assets": {
-        "sources": [],
-        "sourcesComplete": false,
+        "sources": [
+          "superuser.com/questions/923171/converting-openoffice-impress-presentation-to-video-without-screen-recording"
+        ],
+        "sourcesComplete": true,
         "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": [
         "lo-calc-saved-state",
@@ -401,11 +442,14 @@
         "reasons": ["APP_NOT_ON_FLEET:chrome"]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "howlongtoread.com",
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "lo-calc-saved-state", "lo-writer-saved-state"]
     },
@@ -423,10 +467,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["lo-calc-saved-state", "lo-writer-saved-state"]
     },
@@ -444,10 +488,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-calc-saved-state"]
     },
@@ -465,10 +509,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-calc-saved-state", "lo-writer-saved-state"]
     },
@@ -490,10 +534,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "lo-calc-saved-state"]
     },
@@ -511,10 +555,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["lo-impress-saved-state", "lo-writer-saved-state"]
     },
@@ -540,10 +584,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "fs-state", "lo-calc-saved-state"]
     },
@@ -565,10 +609,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "lo-calc-saved-state"]
     },
@@ -586,10 +630,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "fs-state", "lo-calc-saved-state"]
     },
@@ -606,11 +650,14 @@
         "reasons": ["APP_NOT_ON_FLEET:chrome", "APP_NOT_ON_FLEET:os"]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "arxiv.org/list/cs.CL/2023-10",
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "fs-state", "lo-calc-saved-state"]
     },
@@ -628,10 +675,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "image-file-state", "lo-calc-saved-state", "pdf-file-state"]
     },
@@ -649,10 +696,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
+        "sourcesComplete": true,
         "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-calc-saved-state", "pdf-file-state"]
     },
@@ -674,10 +721,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
+        "sourcesComplete": true,
         "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": [
         "fs-state",
@@ -700,10 +747,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-calc-saved-state"]
     },
@@ -721,10 +768,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-writer-saved-state"]
     },
@@ -742,10 +789,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-calc-saved-state"]
     },
@@ -763,10 +810,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-calc-saved-state"]
     },
@@ -784,10 +831,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["lo-writer-saved-state"]
     },
@@ -811,10 +858,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
+        "sourcesComplete": true,
         "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "fs-state", "lo-writer-saved-state"]
     },
@@ -832,10 +879,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
+        "sourcesComplete": true,
         "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "fs-state", "lo-calc-saved-state"]
     },
@@ -853,10 +900,10 @@
       },
       "assets": {
         "sources": [],
-        "sourcesComplete": false,
+        "sourcesComplete": true,
         "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "none: the task config names no http(s) URL (no downloaded task file or gold file)"
       },
       "checkpointOracles": ["fs-state", "lo-calc-saved-state"]
     },
@@ -874,10 +921,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-calc-saved-state", "lo-writer-saved-state"]
     },
@@ -895,10 +942,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-impress-saved-state", "lo-writer-saved-state"]
     },
@@ -916,10 +963,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "image-file-state", "lo-writer-saved-state"]
     },
@@ -941,10 +988,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-writer-saved-state", "vscode-state"]
     },
@@ -962,10 +1009,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-writer-saved-state"]
     },
@@ -983,10 +1030,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
+        "sourcesComplete": true,
         "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-writer-saved-state"]
     },
@@ -1003,11 +1050,14 @@
         "reasons": ["APP_NOT_ON_FLEET:gimp", "APP_NOT_ON_FLEET:os"]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+          "www.quora.com/How-do-I-edit-a-photo-in-GIMP"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "image-file-state", "lo-impress-saved-state"]
     },
@@ -1025,10 +1075,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "image-file-state", "lo-writer-saved-state"]
     },
@@ -1050,11 +1100,11 @@
         ]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache", "www.imdb.com"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "lo-calc-saved-state"]
     },
@@ -1079,10 +1129,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
+        "sourcesComplete": true,
         "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-calc-saved-state", "thunderbird-state"]
     },
@@ -1109,10 +1159,10 @@
           "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
           "scholar.google.com/citations"
         ],
-        "sourcesComplete": false,
+        "sourcesComplete": true,
         "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "lo-calc-saved-state"]
     },
@@ -1136,13 +1186,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": [
-          "GOLD_FILE_URLS_NOT_EXTRACTED:cache_file",
-          "GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"
-        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-calc-saved-state", "thunderbird-state"]
     },
@@ -1160,10 +1207,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
+        "sourcesComplete": true,
         "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "fs-state", "lo-writer-saved-state"]
     },
@@ -1186,11 +1233,14 @@
         ]
       },
       "assets": {
-        "sources": [],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "colab.research.google.com/drive/1JMLa53HDuA-i7ZBmqV7ZnA3c_fvtXnx-",
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "fs-state", "lo-writer-saved-state"]
     },
@@ -1208,10 +1258,10 @@
       },
       "assets": {
         "sources": [],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cache_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "none: the task config names no http(s) URL (no downloaded task file or gold file)"
       },
       "checkpointOracles": [
         "chrome-state",
@@ -1238,11 +1288,14 @@
         ]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+          "researchguides.case.edu/c.php"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["lo-impress-saved-state", "vlc-state"]
     },
@@ -1264,10 +1317,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["lo-impress-saved-state", "vlc-state"]
     },
@@ -1285,10 +1338,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
+        "sourcesComplete": true,
         "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["lo-calc-saved-state", "vscode-state"]
     },
@@ -1306,10 +1359,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["lo-writer-saved-state", "vscode-state"]
     },
@@ -1332,11 +1385,11 @@
         ]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": ["dblp.org", "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "lo-writer-saved-state"]
     },
@@ -1358,10 +1411,10 @@
       },
       "assets": {
         "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["fs-state", "lo-writer-saved-state"]
     },
@@ -1386,11 +1439,17 @@
         ]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+          "marketplace.uipath.com/listings/merge-pdfs-from-gmail-email-attachments-and-upload-to-gogle-drive",
+          "news.google.com",
+          "www.deepl.com",
+          "x.com"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "lo-writer-saved-state"]
     },
@@ -1412,11 +1471,14 @@
         ]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache",
+          "huggingface.co/papers/date/2024-03-01"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "lo-writer-saved-state"]
     },
@@ -1438,11 +1500,14 @@
         ]
       },
       "assets": {
-        "sources": ["huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"],
-        "sourcesComplete": false,
-        "notExtracted": ["GOLD_FILE_URLS_NOT_EXTRACTED:cloud_file"],
+        "sources": [
+          "aclanthology.org",
+          "huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache"
+        ],
+        "sourcesComplete": true,
+        "notExtracted": [],
         "taskConfigLicence": "Apache-2.0 (OSWorld LICENSE at the pin, sha256 a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec)",
-        "fileLicence": "UNVERIFIED: the source list is incomplete (snapshot schema /1 read only members named url, so gold-file URLs in getter paths are missing); re-extract at the pin before any licence is recorded"
+        "fileLicence": "UNVERIFIED: no per-file licence is stated at the pin; covered by the pending asset-license ruling (#741)"
       },
       "checkpointOracles": ["chrome-state", "lo-calc-saved-state"]
     }
