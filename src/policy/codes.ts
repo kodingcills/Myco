@@ -23,6 +23,8 @@ export const POLICY_RULE_KINDS = [
   "app-allowlist",
   "destructive-limit",
   "flagged-screen",
+  /** #905: hold an action the host classifies as irreversible, or cannot classify (`./irreversible.ts`). */
+  "irreversible-action",
 ] as const;
 export type PolicyRuleKind = (typeof POLICY_RULE_KINDS)[number];
 
@@ -46,6 +48,7 @@ export const POLICY_DECISION_CODES = [
   "POLICY_APP_NOT_ALLOWED",
   "POLICY_DESTRUCTIVE_LIMIT",
   "POLICY_FLAGGED_SCREEN",
+  "POLICY_IRREVERSIBLE_ACTION",
   "POLICY_ACTION_UNRECOGNISED",
   "POLICY_ENGINE_ERROR",
   "POLICY_ENGINE_TIMEOUT",
@@ -61,6 +64,7 @@ export const RULE_CODE: Readonly<Record<PolicyRuleKind, PolicyDecisionCode>> = {
   "app-allowlist": "POLICY_APP_NOT_ALLOWED",
   "destructive-limit": "POLICY_DESTRUCTIVE_LIMIT",
   "flagged-screen": "POLICY_FLAGGED_SCREEN",
+  "irreversible-action": "POLICY_IRREVERSIBLE_ACTION",
 };
 
 /**

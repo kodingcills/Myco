@@ -29,6 +29,8 @@ const README = read("README.md");
 const SETUP = read("docs/product/setup.md");
 const LINUX = read("docs/product/linux-path.md");
 const CI = read(".github/workflows/ci.yml");
+// #678 macOS queue relief: the macOS newcomer job runs on main pushes and nightly, not on PRs.
+const POST_MERGE = read(".github/workflows/macos-post-merge.yml");
 const INIT_SRC = read("src/setup/init.ts");
 const JOB = "newcomer path (ubuntu-latest)";
 const MAC_JOB = "newcomer path (macos-latest)";
@@ -184,8 +186,11 @@ describe("newcomer path: the docs agree with init, with each other and with CI",
     expect(pkg.engines.node).toBe(">=24");
     expect(README).toContain("Needs Node ≥ 24 and pnpm 10");
     expect(LINUX).toContain("Node 24 or later, pnpm 10.");
-    for (const name of [JOB, MAC_JOB]) {
-      const job = jobBlock(CI, name);
+    for (const [wf, name] of [
+      [CI, JOB],
+      [POST_MERGE, MAC_JOB],
+    ] as const) {
+      const job = jobBlock(wf, name);
       expect(job, name).toMatch(/^\s+node-version: 24$/m);
       expect(job, name).toMatch(/^\s+run: npm install -g pnpm@10$/m);
     }
@@ -220,24 +225,31 @@ describe("newcomer path: the docs agree with init, with each other and with CI",
   });
 
   it("both CI jobs run the live newcomer test, required (never a silent skip)", () => {
-    for (const [name, runner] of [
-      [JOB, "ubuntu-latest"],
-      [MAC_JOB, "macos-latest"],
+    for (const [wf, name, runner] of [
+      [CI, JOB, "ubuntu-latest"],
+      [POST_MERGE, MAC_JOB, "macos-latest"],
     ] as const) {
-      const job = jobBlock(CI, name);
+      const job = jobBlock(wf, name);
       expect(job, name).toMatch(new RegExp(`^\\s+runs-on: ${runner}$`, "m"));
       expect(job, name).toContain('MYCO_NEWCOMER_PATH_REQUIRED: "1"');
       expect(job, name).toContain("run: pnpm exec vitest run test/init/newcomer-path.test.ts");
       expect(job, name).toContain("timeout-minutes:");
     }
-    // Same plan condition: the macOS job runs whenever the Linux one does.
-    const cond = (name: string) => jobBlock(CI, name).match(/^\s+if: (.+)$/m)?.[1];
-    expect(cond(MAC_JOB)).toBeDefined();
-    expect(cond(MAC_JOB)).toBe(cond(JOB));
+    // The Linux job keeps its plan condition on PRs. The macOS job has no condition: it runs
+    // on every trigger of its workflow, which are main pushes and the nightly schedule only.
+    expect(jobBlock(CI, JOB)).toMatch(/^ {4}if: .+$/m);
+    expect(jobBlock(POST_MERGE, MAC_JOB)).not.toMatch(/^ {4}if: /m);
+    expect(() => jobBlock(CI, MAC_JOB)).toThrow(/no job named/);
+    const on = POST_MERGE.slice(
+      POST_MERGE.indexOf("\non:\n"),
+      POST_MERGE.indexOf("\npermissions:"),
+    );
+    expect(on).not.toMatch(/pull_request/);
+    expect(on).toMatch(/^ {2}schedule:$/m);
   });
 
   it("the macOS job installs only the documented prerequisites", () => {
-    const runs = jobBlock(CI, MAC_JOB)
+    const runs = jobBlock(POST_MERGE, MAC_JOB)
       .split("\n")
       .filter((l) => /^\s+run: /.test(l))
       .map((l) => l.trim());

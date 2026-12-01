@@ -54,7 +54,7 @@
  * (`scripts/myco-hcu.ts`). Its tools are classified `guest` in
  * `src/integrity/surface.ts` (`MYCO_HCU_MCP_TOOLS`), so the launch audit accepts them and
  * still refuses every host-reaching tool. (The CLI, not this module, writes the one fixed-name
- * session record in its working directory for the harness, #743: `./hcu-actuator-record.ts`.)
+ * session record beside the state file for the harness, #743, #833: `./hcu-actuator-record.ts`.)
  *
  * Mid-trial HCU loss (#743): see `createActuator`. The rule is shared with hcu+shell
  * (`../baseline/hcu-shell/hcu-loss.ts`).
@@ -376,9 +376,11 @@ export interface ActuatorOptions extends ActuatorLossHooks {
  * Loss versus trial end (sync of #769 with #767): the two latches are independent. A trial end
  * never clears or hides a loss (`onLoss` and the CLI's record already said `lost`), and a loss
  * never ends the trial. A call that arrives when BOTH apply is answered `TRIAL_ENDED` (the
- * policy's first check, unchanged); a call after a loss while the trial is still running is
+ * policy's first check, unchanged); a call after a loss once the budget is spent is answered
+ * `STEP_BUDGET_EXHAUSTED` (#833 D1); a call after a loss while the trial is still running is
  * answered `ACTUATOR_UNAVAILABLE`, unless the policy ends the trial on it first (an extra
- * screenshot or an invalid call, which never reach HCU). Either way HCU is not contacted again.
+ * screenshot, an invalid call or an unknown tool, which never reach HCU). Either way HCU is
+ * not contacted again.
  */
 export function createActuator(
   connect: () => Promise<HcuGui>,
