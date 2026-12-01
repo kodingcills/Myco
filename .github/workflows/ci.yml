@@ -133,12 +133,13 @@ jobs:
       matrix:
         os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    # TIF-256: 15 min fails a hang loudly, as "timed out" in the step that hung. It does
+    # TIF-256: a timeout fails a hang loudly, as "timed out" in the step that hung. It does
     # not cover queue time: a job no runner picks up is cancelled by GitHub; re-run it by
-    # hand (docs/ci.md, TIF-256). The macOS shards below had the same 15 (#747, #757)
-    # until #1000 raised them to 25 for runner contention; this job stays at 15.
+    # hand (docs/ci.md, TIF-256). This job and the macOS shards below had 15 (#747, #757);
+    # #1029 raised it to 25 so the pc-v1 R5 shards fit under this required check (lead
+    # ruling 11-30), and #1000 raised the shards to 25 for runner contention.
     # Pinned by test/ci-check-timeout.test.ts.
-    timeout-minutes: 15
+    timeout-minutes: 25
     # #715 (RS-04): the replay page check runs Chromium under vitest. Browsers live where the
     # `viewer verdict budget` job keeps them (gitignored), under the same cache key.
     env:
