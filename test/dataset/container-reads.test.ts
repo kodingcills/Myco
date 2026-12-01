@@ -9,12 +9,17 @@
  *  - #585: a stray entry name appears in problem text only as `#<n>`, numbered among the strays
  *    only and reported after the fixed-name problems, never as any digest of it: the text depends
  *    only on how many strays there are, so it carries no bit of any name.
+ *  - #988: the four guards above are each pinned (O_NOFOLLOW against a symlink swap, the size cap
+ *    after fstat, an upper-case 64-hex name, a dotfile stray), and an unreferenced name shaped
+ *    like a content address is numbered like any other foreign name, never printed.
  */
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs, {
+  appendFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -31,6 +36,7 @@ import {
   exportDataset,
   validateContainer,
 } from "../../src/dataset/export.ts";
+import { readContainerFile } from "../../src/dataset/nonblocking-read.ts";
 import { runFifoChild } from "./fifo-run.ts";
 import { candidate } from "./identity-fixture.ts";
 
@@ -135,6 +141,38 @@ describe("#587 item 3: no read between lstat and open can block or read another 
     15_000,
   );
 
+  it.skipIf(!POSIX).each(NAMES)(
+    "%s swapped for a symlink to the very file its lstat saw is NOT_REGULAR (O_NOFOLLOW, #988 item 1)",
+    (name) => {
+      // The symlink points at the moved-aside original, the inode the lstat saw: an open that
+      // followed it would pass the dev/ino check and read the file, so only O_NOFOLLOW refuses it.
+      const { child } = runFifoChild("swap-symlink", name);
+      expect(child.signal).toBe(null);
+      expect(child.status).toBe(0);
+      const problems = JSON.parse(child.stdout.trim()) as string[];
+      expect(problems).toContain(`NOT_REGULAR ${name}`);
+    },
+    15_000,
+  );
+
+  it("a file that grows past maxBytes between its lstat and the open is too-large (#988 item 2)", () => {
+    const b = tmp();
+    try {
+      const p = join(b, "grows.json");
+      writeFileSync(p, "12345678");
+      const st = lstatSync(p);
+      // Unchanged, exactly at the cap: read in full.
+      const same = readContainerFile(p, 8, st);
+      expect(same.ok && same.bytes.toString("utf8")).toBe("12345678");
+      // The same inode grows by one byte after the lstat: the size cap after fstat refuses it.
+      appendFileSync(p, "9");
+      expect(lstatSync(p).ino).toBe(st.ino);
+      expect(readContainerFile(p, 8, st)).toEqual({ ok: false, code: "too-large" });
+    } finally {
+      rmSync(b, { recursive: true, force: true });
+    }
+  });
+
   it("an untouched container still validates and still yields its hash ledger", () => {
     const b = tmp();
     try {
@@ -180,6 +218,10 @@ describe("#587 item 3: no read between lstat and open can block or read another 
         expect(flags[0]! & fs.constants.O_NONBLOCK, `${p} opened non-blocking`).toBe(
           fs.constants.O_NONBLOCK,
         );
+        // #988 item 1: a symlink at the last component is refused by the open itself.
+        expect(flags[0]! & fs.constants.O_NOFOLLOW, `${p} opened O_NOFOLLOW`).toBe(
+          fs.constants.O_NOFOLLOW,
+        );
       }
     } finally {
       Object.assign(fs, { openSync: realOpen, readFileSync: realReadFile });
@@ -194,8 +236,9 @@ describe("#585: a stray entry's problem text carries no bit of its name", () => 
   // Short names, the case the issue names: a digest of any of them could be brute-forced. They
   // sort before, between and after the root layout names (`episodes`, `manifest.json`,
   // `records.jsonl`, `schema.json`) and `blobs`, so a number that said where a name sorts among
-  // the directory's entries would differ between them.
-  const LONE = ["al", "Zed", "blobz", "kim", "pat", "sam", "tom", "zz-qzbo"];
+  // the directory's entries would differ between them. `.hidden` is a dotfile: a hidden extra
+  // file is reported like any other (#988 item 4).
+  const LONE = ["al", "Zed", "blobz", "kim", "pat", "sam", "tom", "zz-qzbo", ".hidden"];
   const PAIRS: ReadonlyArray<readonly [string, string]> = [
     ["al", "kim"],
     ["pat", "tom"],
@@ -253,10 +296,30 @@ describe("#585: a stray entry's problem text carries no bit of its name", () => 
     }
   });
 
-  it("a lone foreign episodes/ entry is always episodes/#1, after any content address: identical text", () => {
-    // One unreferenced content address that sorts between the foreign names below.
+  /** `problemsWith(plant)`, with every `readdirSync` result put in `order` first. */
+  const listed = (plant: (dir: string) => void, order: (names: string[]) => string[]) => {
+    const realReaddir = fs.readdirSync;
+    Object.assign(fs, {
+      readdirSync: ((p: fs.PathLike, o?: unknown) =>
+        order(
+          (realReaddir as (a: unknown, b?: unknown) => string[])(p, o).slice(),
+        )) as typeof fs.readdirSync,
+    });
+    syncBuiltinESMExports();
+    try {
+      return problemsWith(plant);
+    } finally {
+      Object.assign(fs, { readdirSync: realReaddir });
+      syncBuiltinESMExports();
+    }
+  };
+
+  it("a lone foreign episodes/ entry is always episodes/#1, beside any unreferenced address: identical text", () => {
+    // One unreferenced content-address-shaped name that sorts between the foreign names below.
     const address = `${"a".repeat(64)}.json`;
-    const names = ["0a.json", "qzjo.json", "zed.json", "A.json"];
+    // `${"A".repeat(64)}.json` is 64 upper-case hex characters, never printed (#988 item 3): a
+    // case-insensitive content-address rule would print it in full.
+    const names = ["0a.json", "qzjo.json", "zed.json", "A.json", `${"A".repeat(64)}.json`];
     for (const withAddress of [false, true]) {
       const texts = names.map((n) =>
         problemsWith((dir) => {
@@ -265,48 +328,57 @@ describe("#585: a stray entry's problem text carries no bit of its name", () => 
         }),
       );
       expect(texts[0]).toEqual([
-        ...(withAddress ? [`UNREFERENCED episodes/${address}`] : []),
         "UNREFERENCED episodes/#1",
+        ...(withAddress ? ["UNREFERENCED episodes/#2"] : []),
       ]);
       for (const [i, ps] of texts.entries()) {
         expect(ps, `episode stray ${JSON.stringify(names[i])}`).toEqual(texts[0]);
         noNameIn(ps, [names[i]!.replace(/\.json$/, ""), names[i]!]);
+        if (withAddress) noNameIn(ps, ["a".repeat(64)]);
       }
     }
   });
 
+  it("an unreferenced content-address name is numbered, never printed, in any listing order (#988 item 5)", () => {
+    // Lower-case 64-hex names, the content-address shape, that no record points at: their hex
+    // is bound to nothing the export holds, so it could carry anything (a hash of an identity).
+    const addresses = ["0", "7", "c", "f"].map((c) => `${c.repeat(64)}.json`);
+    const lone = addresses.map((a) =>
+      problemsWith((dir) => writeFileSync(join(dir, "episodes", a), "{}\n")),
+    );
+    for (const [i, ps] of lone.entries()) {
+      expect(ps, addresses[i]).toEqual(["UNREFERENCED episodes/#1"]);
+      noNameIn(ps, [addresses[i]!.replace(/\.json$/, "")]);
+    }
+    // Two such names, listed in one order and then reversed: the same text, no name in it.
+    const plantTwo = (dir: string) => {
+      for (const a of [addresses[0]!, addresses[3]!])
+        writeFileSync(join(dir, "episodes", a), "{}\n");
+    };
+    const forward = listed(plantTwo, (n) => n.sort());
+    expect(forward).toEqual(["UNREFERENCED episodes/#1", "UNREFERENCED episodes/#2"]);
+    expect(listed(plantTwo, (n) => n.sort().reverse())).toEqual(forward);
+    noNameIn(forward, [addresses[0]!.replace(/\.json$/, ""), addresses[3]!.replace(/\.json$/, "")]);
+  });
+
   it("the text does not depend on the filesystem's listing order either", () => {
-    const realReaddir = fs.readdirSync;
     const plant = (dir: string) => {
       mkdirSync(join(dir, "blobs"));
       for (const s of ["al", "tom"]) writeFileSync(join(dir, s), "x");
-      writeFileSync(join(dir, "episodes", `${"a".repeat(64)}.json`), "{}\n");
+      for (const c of ["a", "e"])
+        writeFileSync(join(dir, "episodes", `${c.repeat(64)}.json`), "{}\n");
       for (const s of ["0a.json", "zed.json"]) writeFileSync(join(dir, "episodes", s), "{}\n");
     };
-    const listed = (order: (names: string[]) => string[]) => {
-      Object.assign(fs, {
-        readdirSync: ((p: fs.PathLike, o?: unknown) =>
-          order(
-            (realReaddir as (a: unknown, b?: unknown) => string[])(p, o).slice(),
-          )) as typeof fs.readdirSync,
-      });
-      syncBuiltinESMExports();
-      try {
-        return problemsWith(plant);
-      } finally {
-        Object.assign(fs, { readdirSync: realReaddir });
-        syncBuiltinESMExports();
-      }
-    };
-    const sorted = listed((n) => n.sort());
-    expect(listed((n) => n.sort().reverse())).toEqual(sorted);
+    const sorted = listed(plant, (n) => n.sort());
+    expect(listed(plant, (n) => n.sort().reverse())).toEqual(sorted);
     expect(sorted).toEqual([
       "BLOBS_PRESENT blobs/",
       "STRAY_ENTRY #1",
       "STRAY_ENTRY #2",
-      `UNREFERENCED episodes/${"a".repeat(64)}.json`,
       "UNREFERENCED episodes/#1",
       "UNREFERENCED episodes/#2",
+      "UNREFERENCED episodes/#3",
+      "UNREFERENCED episodes/#4",
     ]);
   });
 });

@@ -1010,13 +1010,12 @@ function checkContainer(
     } catch {
       problems.push("MISSING episodes/");
     }
-    // A content-addressed name is printed as itself; every other unreferenced name is foreign and
-    // follows, as a run of `episodes/#<n>` numbered among the foreign names only (#585).
+    // Every unreferenced name is foreign, a content-address-shaped one included (#988 item 5): no
+    // record points at it, so its 64 hex characters are bound to nothing the export holds and
+    // could carry anything. All of them are one run of `episodes/#<n>` (#585), so the text
+    // depends only on how many there are, never on any name or the listing order.
     const unreferenced = names.filter((f) => !referenced.has(`episodes/${f}`));
-    const isAddress = (f: string) => /^[0-9a-f]{64}\.json$/.test(f);
-    for (const f of unreferenced.filter(isAddress)) problems.push(`UNREFERENCED episodes/${f}`);
-    for (const ref of foreignRefs(unreferenced.filter((f) => !isAddress(f))))
-      problems.push(`UNREFERENCED episodes/${ref}`);
+    for (const ref of foreignRefs(unreferenced)) problems.push(`UNREFERENCED episodes/${ref}`);
   } else if (lines.length === 0 && entries.includes("episodes")) {
     try {
       if (plain("episodes", "dir", "episodes/") && readdirSync(join(dir, "episodes")).length > 0)

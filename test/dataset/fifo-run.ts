@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-export type FifoMode = "planted" | "swap-fifo" | "swap-file" | "hold";
+export type FifoMode = "planted" | "swap-fifo" | "swap-file" | "swap-symlink" | "hold";
 
 export interface FifoRun {
   readonly child: SpawnSyncReturns<string>;

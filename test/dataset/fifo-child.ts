@@ -15,10 +15,12 @@
  *  - `swap-fifo`: the file is a regular file when `validateContainer` lstats it, and is swapped
  *    for a FIFO right after that lstat, before the read (#587 item 3, the lstat-to-read window).
  *  - `swap-file`: the same window, swapped for a regular file with the same bytes (another inode).
+ *  - `swap-symlink`: the same window, swapped for a symlink to the moved-aside original, so the
+ *    symlink's target is the very inode the lstat saw (#988 item 1): only `O_NOFOLLOW` refuses it.
  *  - `hold`: export, then block (bounded) without validating, so the parent's kill can be tested.
  */
 import { execFileSync } from "node:child_process";
-import fs, { copyFileSync, existsSync, renameSync, unlinkSync } from "node:fs";
+import fs, { copyFileSync, existsSync, renameSync, symlinkSync, unlinkSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { candidate } from "./identity-fixture.ts";
@@ -27,11 +29,15 @@ const [dir0, mode, name] = process.argv.slice(2);
 if (
   dir0 === undefined ||
   !existsSync(dir0) ||
-  (mode !== "planted" && mode !== "swap-fifo" && mode !== "swap-file" && mode !== "hold") ||
+  (mode !== "planted" &&
+    mode !== "swap-fifo" &&
+    mode !== "swap-file" &&
+    mode !== "swap-symlink" &&
+    mode !== "hold") ||
   (name !== "records.jsonl" && name !== "manifest.json")
 ) {
   process.stderr.write(
-    "usage: fifo-child.ts <work-dir> <planted|swap-fifo|swap-file|hold> <records.jsonl|manifest.json>\n",
+    "usage: fifo-child.ts <work-dir> <planted|swap-fifo|swap-file|swap-symlink|hold> <records.jsonl|manifest.json>\n",
   );
   process.exit(2);
 }
@@ -41,7 +47,7 @@ const target = join(dir, name);
 /** The swap fires only during validation, never while the container is being exported. */
 let armed = false;
 
-if (mode === "swap-fifo" || mode === "swap-file") {
+if (mode === "swap-fifo" || mode === "swap-file" || mode === "swap-symlink") {
   // Patch lstat BEFORE the exporter module is loaded, so its named import sees the patch: the
   // first lstat of the target returns the regular file's stat, then the path is swapped.
   const realLstat = fs.lstatSync;
@@ -53,8 +59,10 @@ if (mode === "swap-fifo" || mode === "swap-file") {
       const aside = join(dir0, "moved-aside");
       renameSync(target, aside);
       // swap-fifo: a FIFO (a plain read would block forever). swap-file: a regular file with
-      // the same bytes but another inode (a plain read would accept it).
+      // the same bytes but another inode (a plain read would accept it). swap-symlink: a symlink
+      // to the original, the same inode (an open that follows it passes the dev/ino check).
       if (mode === "swap-fifo") execFileSync("mkfifo", [target]);
+      else if (mode === "swap-symlink") symlinkSync(aside, target);
       else copyFileSync(aside, target);
     }
     return st;
