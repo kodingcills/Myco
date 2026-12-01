@@ -3161,6 +3161,12 @@ describe("#731 (N1 from #698): a deploy is accepted only on exit 0 AND the DEPLO
       { stdout: nearMiss(`${DEPLOY_OK_LINE}?`), code: 0 },
       /exited 0 without DEPLOY OK$/,
     ],
+    // #966 N1: the line is compared exactly, case included; a case variant is refused.
+    [
+      "exit 0 with a lower-case 'deploy ok' line (#966 N1)",
+      { stdout: nearMiss(DEPLOY_OK_LINE.toLowerCase()), code: 0 },
+      /exited 0 without DEPLOY OK$/,
+    ],
   ];
   const DEPLOY_BOUND_MS = 25;
 

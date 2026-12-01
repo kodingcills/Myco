@@ -26,7 +26,7 @@
  *
  * Tests never build `realVmBackend` (it refuses under vitest): they inject a fake `VmBackend`.
  */
-import { type ChildProcess, spawn as nodeSpawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn as nodeSpawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -86,7 +86,8 @@ export interface VmBackend {
    * per-deploy token written to the host token file, ping check). Resolves only once that
    * deploy reported success; any failure rejects. `signal` is the trial deadline's (#783 item
    * 4): once it aborts the deploy is stopped (the real backend kills its process group) and the
-   * promise rejects promptly, so a hung deploy cannot outlive the trial deadline.
+   * promise rejects once its group is gone (bounded, #966 N3), so a hung deploy cannot outlive
+   * the trial deadline and a re-run never overlaps it.
    */
   deploy(signal?: AbortSignal): Promise<void>;
   /** Open the guest channel (after a reset the old one is gone with the guest). */
@@ -323,8 +324,8 @@ export class VmTrialStep {
     // is deployed again before the channel opens, on every attempt. A failed deploy is a fault
     // of the harness (re-run in place under the runner's rules), never an agent outcome, and
     // the channel is not opened after it. The deploy gets the trial deadline's signal (#783 item
-    // 4): when it aborts, the deploy's process group is killed and the deploy rejects at once,
-    // so a hung deploy cannot outlive the deadline. Its fault class is unchanged: any failed
+    // 4): when it aborts, the deploy's process group is killed and the deploy rejects once
+    // that group is gone (bounded, #966 N3), so a hung deploy cannot outlive the deadline. Its fault class is unchanged: any failed
     // deploy, one the abort cut short included, is the same `transport-error` harness fault
     // (the #825 PAUSE latch keys on it), never an agent outcome.
     try {
@@ -536,17 +537,58 @@ export interface DeployRunOptions {
   readonly echo?: (chunk: Buffer) => void;
   /**
    * The trial deadline's signal (#783 item 4): once it aborts, the deploy's process group is
-   * killed and the promise rejects at once. Already aborted: nothing is spawned.
+   * killed and the promise rejects once the group is gone (bounded, #966 N3). Already aborted:
+   * nothing is spawned.
    */
   readonly signal?: AbortSignal;
   /** After the group's SIGTERM, how long before it gets SIGKILL. Default `DEPLOY_KILL_GRACE_MS`. */
   readonly killGraceMs?: number;
   /** Signal a process group (default `process.kill(-pgid, sig)`); tests pass a recorder. */
   readonly killGroup?: (pgid: number, signal: NodeJS.Signals) => void;
+  /** Does any process of the group still exist (default `process.kill(-pgid, 0)`)? Tests fake it. */
+  readonly groupAlive?: (pgid: number) => boolean;
+  /** After the group's SIGKILL, the longest wait for it to be gone. Default `DEPLOY_KILL_WAIT_MS`. */
+  readonly killWaitMs?: number;
+  /** Where the pilot's own interrupts arrive (default: this process); tests pass a fake. */
+  readonly interrupts?: InterruptHost;
 }
 
 /** After the deploy's group got SIGTERM (bound or abort), the wait before SIGKILL. */
 export const DEPLOY_KILL_GRACE_MS = 5_000;
+
+/** After the group's SIGKILL, the longest wait for it to be gone before the deploy settles anyway. */
+export const DEPLOY_KILL_WAIT_MS = 1_000;
+
+/** How often a stopping deploy checks whether its group is gone. */
+const DEPLOY_GROUP_POLL_MS = 20;
+
+/**
+ * #966 N2: the interrupts a terminal sends the pilot. The deploy's group is its own session
+ * (`detached`), so these no longer reach it from the terminal; `runDeploy` forwards them.
+ */
+export const DEPLOY_INTERRUPT_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGQUIT", "SIGHUP"];
+
+/** The pilot process's side of an interrupt: listen to it, and re-raise it after the deploy. */
+export interface InterruptHost {
+  on(signal: NodeJS.Signals, listener: () => void): void;
+  off(signal: NodeJS.Signals, listener: () => void): void;
+  listenerCount(signal: NodeJS.Signals): number;
+  /** Deliver `signal` to the pilot itself (its default action, once no listener is left). */
+  raise(signal: NodeJS.Signals): void;
+}
+
+const processInterrupts: InterruptHost = {
+  on: (signal, listener) => {
+    process.on(signal, listener);
+  },
+  off: (signal, listener) => {
+    process.off(signal, listener);
+  },
+  listenerCount: (signal) => process.listenerCount(signal),
+  raise: (signal) => {
+    process.kill(process.pid, signal);
+  },
+};
 
 /** The default `killGroup`: the whole process group; a group already gone is not an error. */
 function killProcessGroup(pgid: number, signal: NodeJS.Signals): void {
@@ -554,6 +596,32 @@ function killProcessGroup(pgid: number, signal: NodeJS.Signals): void {
     process.kill(-pgid, signal);
   } catch {
     // the group is already gone
+  }
+}
+
+/**
+ * The default `groupAlive`: signal 0 to the group ("no such process" means gone); when that
+ * answers, `ps` must show a member that is not a zombie, since a group left with only dead,
+ * unreaped members (a reaper-less container) is gone. Any doubt counts as alive.
+ */
+function processGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+  }
+  try {
+    const table = execFileSync("ps", ["-A", "-o", "pgid=,stat="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2_000,
+    });
+    return table.split("\n").some((row) => {
+      const [group, stat] = row.trim().split(/\s+/);
+      return Number(group) === pgid && stat !== undefined && !stat.startsWith("Z");
+    });
+  } catch {
+    return true;
   }
 }
 
@@ -566,6 +634,15 @@ function killProcessGroup(pgid: number, signal: NodeJS.Signals): void {
  * #783 item 4: the script runs as the leader of its own process group (`detached`), and at the
  * bound or on abort the WHOLE group gets SIGTERM, then SIGKILL after `killGraceMs` if it has
  * not exited, so no `ssh`/`scp` grandchild of a hung deploy outlives the trial deadline.
+ *
+ * #966 N3: a stopped deploy settles only once its group is gone (or, for a group that outlives
+ * even SIGKILL, after `killWaitMs` more), so an in-place re-run never starts its reset while
+ * the old deploy is still dying. The wait is bounded by `killGraceMs + killWaitMs`.
+ *
+ * #966 N2: while the deploy runs, an interrupt of the pilot (`DEPLOY_INTERRUPT_SIGNALS`) is
+ * forwarded to the deploy's group, which is then stopped as above. Once the group is gone the
+ * interrupt is re-raised on the pilot when no other listener handles it, so the pilot still
+ * ends as it would have without a deploy running.
  */
 export function runDeploy(o: DeployRunOptions): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -575,6 +652,8 @@ export function runDeploy(o: DeployRunOptions): Promise<void> {
     }
     const echo = o.echo ?? ((d: Buffer) => process.stderr.write(d));
     const killGroup = o.killGroup ?? killProcessGroup;
+    const groupAlive = o.groupAlive ?? processGroupAlive;
+    const interrupts = o.interrupts ?? processInterrupts;
     let child: ChildProcess;
     try {
       child = o.spawn("bash", [join(o.repoRoot, ...DEPLOY_SCRIPT)], {
@@ -590,43 +669,72 @@ export function runDeploy(o: DeployRunOptions): Promise<void> {
     let killed = false;
     let stdout = "";
     const onAbort = () => stop("deploy-to-vm.sh was killed at the trial deadline");
+    /** One listener per interrupt signal: forward it to the group, then stop the deploy. */
+    const onInterrupt = new Map<NodeJS.Signals, () => void>(
+      DEPLOY_INTERRUPT_SIGNALS.map((sig) => [
+        sig,
+        () => {
+          if (settled || killed) return;
+          if (child.pid !== undefined) killGroup(child.pid, sig);
+          stop(`deploy-to-vm.sh was interrupted (${sig})`, sig);
+        },
+      ]),
+    );
     const finish = (error: Error | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       o.signal?.removeEventListener("abort", onAbort);
+      for (const [sig, listener] of onInterrupt) interrupts.off(sig, listener);
       if (error === null) resolve();
       else reject(error);
     };
-    /** Kill the deploy's whole process group (SIGTERM, then SIGKILL) and reject with `why`. */
-    function stop(why: string): void {
-      if (settled) return;
+    /** Wait (bounded) until the group is gone: SIGKILL after the grace, then `killWaitMs` more. */
+    async function groupGone(pgid: number): Promise<void> {
+      const waitWhileAlive = async (ms: number) => {
+        const until = Date.now() + ms;
+        while (groupAlive(pgid) && Date.now() < until)
+          await new Promise((r) => setTimeout(r, DEPLOY_GROUP_POLL_MS));
+      };
+      await waitWhileAlive(o.killGraceMs ?? DEPLOY_KILL_GRACE_MS);
+      if (!groupAlive(pgid)) return;
+      // The leader may have exited while a grandchild that ignored SIGTERM still holds the group.
+      killGroup(pgid, "SIGKILL");
+      await waitWhileAlive(o.killWaitMs ?? DEPLOY_KILL_WAIT_MS);
+    }
+    /**
+     * Kill the deploy's whole process group (SIGTERM, then SIGKILL), and once it is gone reject
+     * with `why`; an `interrupt` is then re-raised on the pilot if nothing else listens to it.
+     */
+    function stop(why: string, interrupt?: NodeJS.Signals): void {
+      if (settled || killed) return;
       killed = true;
+      clearTimeout(timer);
       const pgid = child.pid;
-      if (pgid !== undefined) {
-        killGroup(pgid, "SIGTERM");
-        // Unconditional: the leader may have exited while a grandchild that ignored SIGTERM
-        // still holds the group.
-        const escalate = setTimeout(
-          () => killGroup(pgid, "SIGKILL"),
-          o.killGraceMs ?? DEPLOY_KILL_GRACE_MS,
-        );
-        escalate.unref?.();
-      }
+      if (pgid !== undefined) killGroup(pgid, "SIGTERM");
       child.kill("SIGTERM");
-      finish(new Error(why));
+      const gone = pgid === undefined ? Promise.resolve() : groupGone(pgid);
+      const done = () => {
+        finish(new Error(why));
+        if (interrupt !== undefined && interrupts.listenerCount(interrupt) === 0)
+          interrupts.raise(interrupt);
+      };
+      void gone.then(done, done);
     }
     const timer = setTimeout(
       () => stop("deploy-to-vm.sh exceeded its bound and was killed"),
       o.timeoutMs ?? DEFAULT_DEPLOY_TIMEOUT_MS,
     );
     o.signal?.addEventListener("abort", onAbort, { once: true });
+    for (const [sig, listener] of onInterrupt) interrupts.on(sig, listener);
     child.stdout?.on("data", (d: Buffer) => {
       stdout += d.toString("utf8");
       echo(d);
     });
     child.stderr?.on("data", (d: Buffer) => echo(d));
-    child.on("error", (error) => finish(error));
+    child.on("error", (error) => {
+      if (!killed) finish(error);
+    });
     child.on("close", (code) => {
       if (killed) return;
       if (code !== 0) finish(new Error(`deploy-to-vm.sh exited ${String(code)}`));
