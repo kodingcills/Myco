@@ -831,6 +831,11 @@ export async function runPool(
               "result.json": Buffer.from(JSON.stringify({ claim: w.record.claim })),
             };
           },
+          // #588 (demo spec §1.4): `linux-plain` is not isolated (the agent could rewrite a
+          // mid-run copy), so it refuses checkpointed capture; every mid-run call stays uncertain.
+          async captureCheckpoint() {
+            return { kind: "refused" } as const;
+          },
         },
       });
       if (outcome.status === "refused") {
