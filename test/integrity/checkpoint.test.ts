@@ -362,6 +362,12 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
       k: 1,
     },
     {
+      name: "an extra file under captured/",
+      tamper: () => writeFileSync(join(root, "run-a", "captured", "persisted", "extra.csv"), "x"),
+      code: "unexpected-file",
+      k: 1,
+    },
+    {
       name: "the capture manifest edited without the key",
       tamper: () => {
         const p = join(root, "run-a", "capture.json");
@@ -674,6 +680,16 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
         codes: ["checkpoint-missing"],
       },
       {
+        // #1040 round 1, N-1: the scan covers captured/ too, before any capture manifest.
+        name: "a file planted under captured/ before any capture",
+        tamper: () => {
+          mkdirSync(run("captured/persisted"), { recursive: true, mode: 0o700 });
+          writeFileSync(run(`captured/${STATE}`), RIGHT, { mode: 0o400 });
+        },
+        k: 2,
+        codes: ["unexpected-file"],
+      },
+      {
         name: "a capture manifest planted before the stop",
         tamper: () => writeFileSync(run("capture.json"), "{}\n", { mode: 0o400 }),
         k: 1,
@@ -700,6 +716,106 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
       expect(codesOf(openCheckpointForTrial(vault, b, 2))).toEqual([]);
       rewrite(join(dirOf("run-a", 1), STATE), RIGHT);
       expect(codesOf(openCheckpointForTrial(vault, b, 2))).toEqual(["checkpoint-file-hash"]);
+    });
+  });
+
+  /**
+   * #1040 round 1, D1: after the stop, every checkpoint the stop marker recorded is checked at
+   * every open, not only the ones still on disk. Three checkpoints are recorded; each one in
+   * turn (first, middle, last) is tampered, and every open, of it and of the other two, fails
+   * closed with exactly its code. Removing the last one is the case only the recorded count
+   * catches: no directory on disk names it any more.
+   */
+  describe("#1040 D1: every checkpoint recorded at the stop is checked at every open", () => {
+    const KS = [1, 2, 3] as const;
+    /** Sealed, three checkpoints, stopped (the stop marker records all three), maybe captured. */
+    function threeRecorded(capture: boolean): SealReceipt {
+      const receipt = seal("run-a");
+      for (const [i, doc] of [WRONG, WRONG, RIGHT].entries())
+        expect(vault.checkpoint("run-a", { [STATE]: Buffer.from(doc) }, ANCHOR0).k).toBe(i + 1);
+      vault.markAgentStopped("run-a");
+      if (capture) vault.capture("run-a", { [STATE]: Buffer.from(RIGHT) });
+      return receipt;
+    }
+    const tampers: {
+      name: string;
+      tamper: (j: number) => void;
+      code: IntegrityViolationCode;
+    }[] = [
+      {
+        name: "removed",
+        tamper: (j) => rmSync(dirOf("run-a", j), { recursive: true, force: true }),
+        code: "checkpoint-missing",
+      },
+      {
+        name: "its bytes edited",
+        tamper: (j) => rewrite(join(dirOf("run-a", j), STATE), docWith("TAMPERED")),
+        code: "checkpoint-file-hash",
+      },
+      {
+        name: "its manifest deleted",
+        tamper: (j) => unlinkSync(join(dirOf("run-a", j), "checkpoint.json")),
+        // Its state file is then in no manifest either.
+        code: "checkpoint-missing",
+      },
+    ];
+
+    it("untampered, all three open after the stop, each with its own bytes", () => {
+      for (const capture of [false, true]) {
+        rmSync(join(root, "run-a"), { recursive: true, force: true });
+        const receipt = threeRecorded(capture);
+        for (const k of KS) {
+          const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, k);
+          expect(codesOf(opened), `capture=${capture} k=${k}`).toEqual([]);
+          if (!opened.ok) continue;
+          expect(opened.inputs.k).toBe(k);
+          expect(
+            Buffer.from(opened.inputs.persisted[GATE_STATE_FILE] as Uint8Array).toString(),
+          ).toBe(k === 3 ? RIGHT : WRONG);
+        }
+      }
+    });
+
+    for (const t of tampers)
+      for (const [j, which] of [
+        [1, "first"],
+        [2, "middle"],
+        [3, "last"],
+      ] as const)
+        for (const capture of [false, true])
+          it(`the ${which} checkpoint ${t.name} ${capture ? "after" : "before"} the final capture: every open (1, 2, 3) refused with exactly ${t.code}`, async () => {
+            const receipt = threeRecorded(capture);
+            t.tamper(j);
+            const want: IntegrityViolationCode[] =
+              t.name === "its manifest deleted" ? [t.code, "unexpected-file"] : [t.code];
+            for (const k of KS) {
+              const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, k);
+              expect(opened.ok, `k=${k}`).toBe(false);
+              expect(codesOf(opened), `k=${k}`).toEqual(want);
+              expect(JSON.stringify(opened), `k=${k}`).not.toContain(base);
+            }
+            if (capture) expect((await finalGate("run-a", receipt)).verdict).toBe("uncertain");
+          });
+
+    /**
+     * Main's stop marker (no checkpoint taken, so no `checkpoints` field) records zero
+     * checkpoints, not "none known": a checkpoint the vault sealed after it (stop marker moved
+     * aside) is refused at the open.
+     */
+    it("a stop marker that recorded no checkpoint refuses a signed checkpoint sealed after it", () => {
+      const receipt = seal("run-a");
+      vault.markAgentStopped("run-a");
+      const stopPath = join(root, "run-a", "stop.json");
+      expect(JSON.parse(readFileSync(stopPath, "utf8"))).not.toHaveProperty("checkpoints");
+      const aside = join(base, "stop.json.aside");
+      renameSync(stopPath, aside);
+      expect(vault.checkpoint("run-a", { [STATE]: Buffer.from(RIGHT) }, ANCHOR0).k).toBe(1);
+      renameSync(aside, stopPath);
+      const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, 1);
+      expect(codesOf(opened)).toEqual(["checkpoint-signature"]);
+      expect(JSON.stringify(opened)).toMatch(
+        /checkpoint 1 was not recorded before the agent stopped/,
+      );
     });
   });
 
