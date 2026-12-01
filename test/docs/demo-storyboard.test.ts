@@ -1,12 +1,12 @@
 /**
  * docs/product/demo-storyboard.md and the README's "Getting started": every operator command is
- * runnable on main (and is run here, with its stated exit code), a watch demo that "serves until
- * Ctrl-C" (started here as written, read over loopback, then stopped), or marked "lands with
- * #<issue>" (#1019, the demo clip: its line is run here too, to prove it is still refused).
- * No VM, no model, no network beyond loopback: the commands are the mock gate demo,
- * `myco-gate check` and `myco verify` on its output, the mock watch demo (#513, #715), the
- * corrections-loop test (#514) and a `myco init --dry-run` into a scratch project with a
- * scratch HOME (#512).
+ * runnable on main (and is run here, with its stated exit code), or a watch view that "serves
+ * until Ctrl-C" (started here as written, read over loopback, then stopped). No line is pending:
+ * since #1025 the demo records each run, and the clip export runs (a "lands with #<issue>" line
+ * fails here). No VM, no model, no network beyond loopback: the commands are the mock gate demo,
+ * `myco-gate check`, `myco verify` and `myco clip export` on its output, the mock watch demo
+ * (#513, #715), the replay of a recorded run (#1025), the corrections-loop test (#514) and a
+ * `myco init --dry-run` into a scratch project with a scratch HOME (#512).
  */
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -16,23 +16,31 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { S0_TASKS } from "../../src/discovery/s0-sequence.js";
 import { SCENARIOS } from "../../src/gate/demo.js";
+import { BAND_H, MOCK_RED, watermarkMask } from "../../src/watch/clip/band.js";
+import { decodeGif } from "../watch/gif-decode.js";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const DOC = readFileSync(join(ROOT, "docs/product/demo-storyboard.md"), "utf8");
 const README = readFileSync(join(ROOT, "README.md"), "utf8");
-/** The open issues a pending line may wait on: #1019 (demo frames, timeline, clip). */
-const PENDING_ISSUES = new Set(["1019"]);
 /** `# exit N`, or for `myco init` on Linux: `# exit 0 (1 on Linux without LibreOffice)`. */
 const EXIT = / # exit (\d+)( \(1 on Linux without LibreOffice\))?$/;
-const PENDING = /# \(?lands with #(\d+)/;
-/** A watch demo: it prints its URL and `demo finished: PASS`, then serves until Ctrl-C. */
+/** A line still waiting on an issue. None is left since #1025; one appearing fails here. */
+const PENDING = /lands with #(\d+)/;
+/** A watch view: it prints its URL, then serves until Ctrl-C. */
 const SERVES = / {2,}# serves until Ctrl-C\b/;
+/** A live watch demo: it also prints `demo finished: PASS`. */
 const SERVE_LINE = /^pnpm myco-watch --demo (todo-items|calc-multi-step) --port 0( |$)/;
+/** The replay of the Calc run the runnable lines recorded, with that run's own log (#1025). */
+const REPLAY_LINE =
+  /^pnpm myco-watch --demo-frames "\$OUT\/calc\/replay" --run (ms-slip-then-repair-retry) --task calc-ms-demo --decision-log "\$OUT\/calc\/replay\/ms-slip-then-repair-retry\/gate-decisions\.jsonl" --port 0 /;
 /** The run each watch family's beats point at. */
 const SERVE_RUN: Record<string, string> = {
   "todo-items": "demo-df-s02",
   "calc-multi-step": "ms-slip-then-repair-retry",
 };
+/** The run's own log, which the demo records per run (#1025), and the log shared by all runs. */
+const OWN_LOG = '"$OUT/calc/replay/ms-slip-then-repair-retry/gate-decisions.jsonl"';
+const SHARED_LOG = '"$OUT/calc/gate-decisions.jsonl"';
 
 function shellLines(markdown: string): string[] {
   const lines: string[] = [];
@@ -99,9 +107,11 @@ function serve(line: string, env: Record<string, string>): Served {
   return { child, out: () => out, stop };
 }
 
-async function waitFor(served: Served, text: string, ms = 60_000): Promise<void> {
+async function waitFor(served: Served, text: string | RegExp, ms = 60_000): Promise<void> {
   const end = Date.now() + ms;
-  while (!served.out().includes(text)) {
+  const seen = () =>
+    typeof text === "string" ? served.out().includes(text) : text.test(served.out());
+  while (!seen()) {
     if (served.child.exitCode !== null) throw new Error(`exited early:\n${served.out()}`);
     if (Date.now() > end) throw new Error(`timed out waiting for ${text}:\n${served.out()}`);
     await new Promise((r) => setTimeout(r, 50));
@@ -158,33 +168,46 @@ describe("demo storyboard commands", () => {
   const out = mkdtempSync(join(tmpdir(), "myco-storyboard-"));
   afterAll(() => rmSync(out, { recursive: true, force: true }));
 
-  it("marks every command as runnable (with an exit code), serving, or pending a known issue", () => {
+  it("marks every command as runnable (with an exit code) or serving; none is pending", () => {
     expect(setup).toHaveLength(1);
     expect(runnable.length).toBeGreaterThanOrEqual(5);
-    expect(pending.length).toBeGreaterThanOrEqual(1);
-    for (const line of [...pending, ...readmePending]) {
-      const issue = PENDING.exec(line)?.[1] ?? "";
-      expect(PENDING_ISSUES, line).toContain(issue);
-      // Only the clip export waits on #1019; every other demo piece runs on main.
-      expect(line, line).toMatch(/bin\/myco" clip export /);
-    }
-    // The clip export is never offered as runnable or serving.
-    for (const line of [...runnable, ...serving, ...readmeRunnable, ...readmeServing])
+    // Nothing waits on an issue any more (#1025 made the clip export run), in a line or a note.
+    expect(pending).toEqual([]);
+    expect(readmePending).toEqual([]);
+    expect(DOC).not.toMatch(PENDING);
+    expect(README).not.toMatch(PENDING);
+    expect(FLAT).not.toMatch(/until #1019|#1019 lands|refused today/);
+    // The clip export is one runnable line (exit 0) that reads the recorded run with its own log.
+    const clips = runnable.filter((l) => /clip export/.test(l));
+    expect(clips).toEqual([expect.stringMatching(/^"\$PWD\/bin\/myco" clip export /)]);
+    expect(EXIT.exec(clips[0] ?? "")?.[1]).toBe("0");
+    expect(flag(clips[0] ?? "", "--demo-frames")).toBe("$OUT/calc/replay");
+    expect(clips[0]).toContain(`--decision-log ${OWN_LOG} `);
+    for (const line of [...serving, ...readmeRunnable, ...readmeServing])
       expect(line).not.toMatch(/clip export/);
+    // No line hands the shared log to a command that binds to one run's log.
+    for (const line of [...runnable, ...serving]) expect(line).not.toContain(SHARED_LOG);
     for (const line of runnable) expect(line, line).toMatch(EXIT);
     // The Linux allowance is only for `myco init`, whose Linux checks need LibreOffice.
     for (const line of runnable.filter((l) => EXIT.exec(l)?.[2]))
       expect(line).toMatch(/bin\/myco" init --dry-run /);
-    // The watch demo appears only as a serving line, on a free port, one per demo family.
+    // The watch view appears only as a serving line, on a free port: one live demo per family,
+    // and one replay of the recorded Calc run.
     for (const line of [...runnable, ...readmeRunnable]) expect(line).not.toMatch(/myco-watch/);
-    for (const line of [...serving, ...readmeServing]) expect(line, line).toMatch(SERVE_LINE);
-    expect(new Set(serving.map((l) => SERVE_LINE.exec(l)?.[1]))).toEqual(
+    for (const line of serving)
+      expect(SERVE_LINE.test(line) || REPLAY_LINE.test(line), line).toBe(true);
+    for (const line of readmeServing) expect(line, line).toMatch(SERVE_LINE);
+    expect(new Set(serving.map((l) => SERVE_LINE.exec(l)?.[1]).filter(Boolean))).toEqual(
       new Set(Object.keys(SERVE_RUN)),
     );
+    expect(serving.filter((l) => REPLAY_LINE.test(l))).toHaveLength(1);
     expect(readmeServing).toHaveLength(1);
-    // `myco verify` is runnable on main and re-verifies at least one verified and one refuted run.
+    // `myco verify` is runnable on main and re-verifies at least one verified and one refuted
+    // run, and the verified run once more bound to its own recorded log.
     const verifies = runnable.filter((l) => /bin\/myco" verify /.test(l));
-    expect(verifies.map((l) => EXIT.exec(l)?.[1]).sort()).toEqual(["0", "1"]);
+    expect(verifies.map((l) => EXIT.exec(l)?.[1]).sort()).toEqual(["0", "0", "1"]);
+    const bound = verifies.filter((l) => l.includes("--decision-log"));
+    expect(bound).toEqual([expect.stringContaining(`--decision-log ${OWN_LOG}  # exit 0`)]);
     // Nothing here is stale: no line or note still waits on the merged watch view (#513).
     expect(DOC).not.toMatch(/lands with #513/);
     expect(README).not.toMatch(/lands with #513/);
@@ -208,14 +231,11 @@ describe("demo storyboard commands", () => {
       expect(line, line).toMatch(/init --dry-run --project /);
   });
 
-  it("the status table's pending rows are exactly the pending issues", () => {
+  it("the status table says every piece is on main, the clip export and recorded replay too", () => {
     const table = section(DOC, "Status of the pieces");
-    const notYet = [...table.matchAll(/\| no \(lands with #(\d+)\) \|$/gm)].map((m) => m[1]);
-    expect(new Set(notYet)).toEqual(PENDING_ISSUES);
-    expect(notYet).toHaveLength(PENDING_ISSUES.size);
     const rows = table.split("\n").filter((r) => /^\| (?!Piece|---)/.test(r));
-    for (const row of rows) expect(row, row).toMatch(/\| (yes|no \(lands with #\d+\)) \|$/);
-    // Every demo piece has a row: watch view, scrubber, verify and clip. Only the clip waits.
+    for (const row of rows) expect(row, row).toMatch(/\| yes \|$/);
+    // Every demo piece has a row: watch view, scrubber, verify, recorded replay and clip.
     const status = (piece: RegExp) =>
       rows
         .find((r) => piece.test(r))
@@ -224,7 +244,8 @@ describe("demo storyboard commands", () => {
     expect(status(/`myco-watch`/)).toBe("yes |");
     expect(status(/Replay scrubber/)).toBe("yes |");
     expect(status(/`myco verify`/)).toBe("yes |");
-    expect(status(/`myco clip export`/)).toBe("no (lands with #1019) |");
+    expect(status(/`myco-watch --demo-frames`/)).toBe("yes |");
+    expect(status(/`myco clip export`/)).toBe("yes |");
   });
 
   it("the README's getting started never promises a write to a home config", () => {
@@ -271,6 +292,7 @@ describe("demo storyboard commands", () => {
 
   it("runs every main-today command with its stated exit code and the quoted output", () => {
     let stdout = "";
+    const outputs = new Map<string, string>();
     for (const line of runnable) {
       const [, code, linuxAllowance] = EXIT.exec(line) ?? [];
       const isInit = /bin\/myco" init /.test(line);
@@ -290,6 +312,7 @@ describe("demo storyboard commands", () => {
       }
       rmSync(home, { recursive: true, force: true });
       stdout += result.stdout;
+      outputs.set(line, result.stdout);
     }
     const quoted = [
       "refuted (not accepted): ORACLE_FAIL, CLAIM_RECORDED",
@@ -339,19 +362,69 @@ describe("demo storyboard commands", () => {
     expect(beat2).not.toContain(`Call ${decisions.length + 1}`);
     expect(beat2).toContain(`${["one", "two", "three", "four"][decisions.length - 1]} entries`);
 
-    // The pending clip line is still refused on main, as the storyboard says, and writes no
-    // GIF. When #1019 makes it run, this fails until the line is moved to the runnable block.
-    for (const line of pending) {
-      const result = run(line, { OUT: out });
+    // #1025: the demo recorded each run's frames, records, timeline and own log.
+    const recorded = join(out, "calc", "replay", "ms-slip-then-repair-retry");
+    for (const file of ["frames.jsonl", "timeline.jsonl", "gate-decisions.jsonl"])
+      expect(existsSync(join(recorded, file)), file).toBe(true);
+    expect(FLAT).toContain(
+      "its SVG frames, the records they were drawn from, its `timeline.jsonl` and its own `gate-decisions.jsonl`",
+    );
+
+    // The clip export ran (exit 0 above) and wrote a GIF whose every frame carries the MOCK
+    // watermark, as the storyboard says. A refusal or an unmarked frame fails here.
+    const clipLine = runnable.find((l) => /clip export/.test(l)) ?? "";
+    const gifPath = (flag(clipLine, "--out") ?? "").replace("$OUT", out);
+    expect(gifPath).toMatch(/\.gif$/);
+    expect(stdout).toContain("wrote a MOCK preview (not evidence)");
+    expect(DOC).toContain("`wrote a MOCK preview (not evidence)`");
+    const gif = decodeGif(readFileSync(gifPath));
+    expect(readFileSync(gifPath).subarray(0, 6).toString("latin1")).toBe("GIF89a");
+    expect(gif.frames.length).toBeGreaterThanOrEqual(11);
+    const mask = watermarkMask(gif.width, gif.height - BAND_H);
+    expect(mask.includes(1)).toBe(true);
+    gif.frames.forEach((frame, i) => {
+      for (let p = 0; p < mask.length; p += 1)
+        if (mask[p] === 1) expect(frame.pixels[p], `GIF frame ${i} pixel ${p}`).toBe(MOCK_RED);
+    });
+    expect(FLAT).toContain("Every frame of the GIF carries the `MOCK` watermark");
+    expect(FLAT).toContain("exports the retried run's 11 frames as a GIF");
+    expect(clipLine).toContain("--from 0 --to 10 ");
+
+    // ...and it still fails closed, as the storyboard says: with the shared log, or without the
+    // recorded frames (the guest frames hold no timeline), it is refused and writes nothing.
+    const refusedGif = join(out, "refused.gif");
+    for (const variant of [
+      clipLine.replace(OWN_LOG, SHARED_LOG),
+      clipLine.replace('--demo-frames "$OUT/calc/replay"', '--frames "$OUT/calc/guest"'),
+    ]) {
+      expect(variant).not.toBe(clipLine);
+      const line = variant.replace('--out "$OUT/clip.gif"', '--out "$OUT/refused.gif"');
+      const result = run(line.replace(/\s+#.*$/, ""), { OUT: out });
       expect(result.status, `${line}\n${result.stdout}\n${result.stderr}`).toBe(1);
       expect(`${result.stdout}${result.stderr}`).toContain("myco clip: refused: CLIP_TIMELINE");
-      expect(line).toContain("refused today with CLIP_TIMELINE");
-      const gif = (flag(line, "--out") ?? "").replace("$OUT", out);
-      expect(gif).toMatch(/\.gif$/);
-      expect(existsSync(gif), gif).toBe(false);
+      expect(existsSync(refusedGif), line).toBe(false);
     }
-    expect(DOC).toContain("`myco clip: refused: CLIP_TIMELINE`");
-  }, 180_000);
+    expect(FLAT).toContain(
+      "With the shared log, or without the recorded frames, it prints `myco clip: refused: CLIP_TIMELINE`, exits 1 and writes nothing.",
+    );
+
+    // `myco verify` bound to the run's own log verifies with no verify code; with the shared log
+    // it does not bind to one run. Both as the storyboard says.
+    const boundVerify = runnable.find((l) => /bin\/myco" verify .*--decision-log/.test(l)) ?? "";
+    const own = outputs.get(boundVerify) ?? "";
+    expect(own).toContain("verified (mock, not evidence): ORACLE_PASS");
+    expect(own).not.toMatch(/VERIFY_/);
+    expect(FLAT).toContain(
+      "re-verifies the retried run bound to its own decision log and gives the same `verified (mock, not evidence): ORACLE_PASS`",
+    );
+    const shared = run(boundVerify.replace(OWN_LOG, SHARED_LOG).replace(/\s+#.*$/, ""), {
+      OUT: out,
+    });
+    expect(shared.status, `${shared.stdout}\n${shared.stderr}`).toBe(2);
+    const sharedText = "uncertain (mock, not evidence): ORACLE_PASS, VERIFY_LOG_BINDING";
+    expect(shared.stdout).toContain(sharedText);
+    expect(FLAT).toContain(`\`${sharedText}\` and exits 2`);
+  }, 240_000);
 
   it.each([
     ...serving.map((line) => ["storyboard", line] as const),
@@ -359,15 +432,22 @@ describe("demo storyboard commands", () => {
   ])(
     "serves the %s watch demo as written: page, MOCK frame, timeline and clip as stated: %s",
     async (_, line) => {
-      const family = SERVE_LINE.exec(line)?.[1] ?? "";
-      const runId = SERVE_RUN[family] ?? "";
+      const replayRun = REPLAY_LINE.exec(line)?.[1];
+      const family = replayRun === undefined ? (SERVE_LINE.exec(line)?.[1] ?? "") : "replay";
+      const runId = replayRun ?? SERVE_RUN[family] ?? "";
       const scratch = mkdtempSync(join(tmpdir(), "myco-storyboard-watch-"));
-      const served = serve(line, { OUT: scratch });
+      // The replay reads what the runnable lines recorded under the shared $OUT (run above).
+      if (replayRun !== undefined)
+        expect(existsSync(join(out, "calc", "replay", replayRun, "timeline.jsonl"))).toBe(true);
+      const served = serve(line, { OUT: replayRun === undefined ? scratch : out });
       try {
-        await waitFor(served, "demo finished: PASS");
-        const url = /myco watch \(demo [^)]*mock, no VM\): (http:\/\/127\.0\.0\.1:\d+\/)/.exec(
+        if (replayRun === undefined) await waitFor(served, "demo finished: PASS");
+        else await waitFor(served, /myco watch \(read-only\): http:\/\/127\.0\.0\.1:\d+\/\n/);
+        const url = (/myco watch \(demo [^)]*mock, no VM\): (http:\/\/127\.0\.0\.1:\d+\/)/.exec(
           served.out(),
-        )?.[1];
+        ) ?? /myco watch \(read-only\): (http:\/\/127\.0\.0\.1:\d+\/)/.exec(served.out()))?.[1];
+        if (replayRun !== undefined)
+          expect(FLAT).toContain("it prints `myco watch (read-only): http://127.0.0.1:<port>/`");
         expect(url, served.out()).toBeDefined();
         const page = await fetchLoopback(url ?? "");
         expect(page.status).toBe(200);
@@ -386,7 +466,7 @@ describe("demo storyboard commands", () => {
         const clip = await fetchLoopback(`${url}clip/${runId}/0/${frameCount - 1}.gif`);
         expect(clip.mock, `${clip.status} ${clip.body.slice(0, 80)}`).toBe(true);
         if (family === "todo-items") {
-          // Nothing is pinned until #1019 (pending): no timeline, so no clip either.
+          // The live todo page binds one task while its demo binds two: nothing is pinned, no clip.
           expect(body).toMatchObject({ joined: false, code: "TL_NO_TIMELINE", decisions: [] });
           expect(FLAT).toContain(
             "for `demo-df-s02` the page says `replay: frames and decisions not joined (TL_NO_TIMELINE); nothing is pinned`",
@@ -396,6 +476,25 @@ describe("demo storyboard commands", () => {
           expect(FLAT).toContain(
             "The `todo-items` watch page's `/clip` route answers 422 `CLIP_TIMELINE`",
           );
+          expect(new Set(SCENARIOS.map((s) => s.taskId)).size).toBe(2);
+          expect(FLAT).toContain("its demo binds two tasks and the live page joins with one");
+        } else if (family === "replay") {
+          // #1025: the recorded Calc run replays joined from its own files and log.
+          expect(body).toMatchObject({ joined: true, code: null, unanchored: [] });
+          const claim =
+            /The replay is joined like the live Calc page: (call 1 \(`\w+`\) is pinned to frame \d+ and call 2 \(`\w+`\) to frame \d+) of its (\d+) frames, no call is left unpinned, and its `\/clip` route answers 200 with a MOCK-watermarked preview GIF \(mock, not evidence\)/.exec(
+              FLAT,
+            );
+          expect(claim, "the storyboard's replay sentence").not.toBeNull();
+          const decisions = body.decisions as { call: number; verdict: string; frame: number }[];
+          const said = decisions.map((d) => `call ${d.call} (\`${d.verdict}\`)`);
+          const at = decisions.map((d) => `frame ${d.frame + 1}`);
+          expect(`${said[0]} is pinned to ${at[0]} and ${said[1]} to ${at[1]}`).toBe(claim?.[1]);
+          expect(decisions).toHaveLength(2);
+          expect(String(frameCount)).toBe(claim?.[2]);
+          expect(clip.status).toBe(200);
+          expect(clip.type).toBe("image/gif");
+          expect(clip.body.startsWith("GIF89a")).toBe(true);
         } else {
           // #847: the Calc watch demo writes each run's own log and timeline, so it joins.
           expect(body).toMatchObject({ joined: true, code: null, unanchored: [] });
@@ -420,7 +519,7 @@ describe("demo storyboard commands", () => {
             "its `/clip/<run>/<from>/<to>.gif` route answers 200 with a MOCK-watermarked preview GIF (mock, not evidence)",
           );
         }
-        // `--out` keeps the demo output where the line says.
+        // `--out` keeps the live demo output where the line says.
         const kept = flag(line, "--out")?.replace("$OUT", scratch);
         if (kept !== undefined)
           expect(existsSync(join(kept, "gate-decisions.jsonl")), kept).toBe(true);
