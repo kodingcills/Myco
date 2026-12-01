@@ -300,12 +300,27 @@ export function checkCorrectionsAb(
     // The shared ledger check per arm: schema, the grade join, hashes, the split, and in
     // Stage 1 the exact fc-v1 binding (not run with `evidence`: it would refuse every
     // corrections-ON row, by its R1 rule).
+    // #785 F4: a run config that records the plan's trial snapshot (the pilot runner's arm
+    // configs do) binds every row of its arm to it.
+    const snap = input.runConfigs[side].trialSnapshot;
     const shared = checkBenchmark(input[side].arm, input[side].grades, {
+      ...(snap === undefined ? {} : { trialSnapshot: typeof snap === "string" ? snap : "" }),
       expectTrials: { "myco-gate": wantPairs },
       expectUnregistrable: { "myco-gate": unreg },
       bindTaskSet: opts.stage === 1,
     });
     errors.push(...shared.errors.map((e) => `corrections-${name} ledger: ${e}`));
+    // #948 N3: rows that record a snapshot, under a run config that records none, cannot be
+    // bound to any base (they could mix bases unseen): refused, never checked unbound.
+    if (snap === undefined) {
+      const recorded = rows.filter(
+        (r) => r !== null && typeof r === "object" && Object.hasOwn(r, "trialSnapshot"),
+      );
+      if (recorded.length > 0)
+        errors.push(
+          `corrections-${name} ledger: ${recorded.length} row(s) record a trialSnapshot (${recorded[0]?.trialKey}), but the ${name} run config records no trial snapshot to bind them to`,
+        );
+    }
     if (opts.stage === 0 && rows.length > 0) {
       const binding = bindToTaskSet(rows, { exactMultiset: false });
       errors.push(...binding.errors.map((e) => `corrections-${name} task set: ${e}`));

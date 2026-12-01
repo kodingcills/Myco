@@ -17,7 +17,10 @@
  *
  * Exit codes: 0 "property holds"; 1 "not shown"; 2 refused (the input or the tree does not
  * match the frozen pre-registration; the code is printed, nothing is analysed); 64 usage.
- * Offline: no model, no VM, no network. The report is never evidence (simulated rows).
+ * Only measured scripted rows count; any other case result is a labelled diagnostic
+ * (SIMULATED_CASE_RESULT), excluded from pass/fail (#860 lead ruling, 11:3xZ).
+ * Offline: no model, no VM, no network. The report is never a capability result and never
+ * R1 evidence (`evidence: false`).
  */
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";

@@ -19,12 +19,7 @@ import { crc32, deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { grade, sha256 } from "../../src/benchmark/grade/grade.ts";
 import { documentCsv } from "../../src/gate/calc-document.ts";
-import {
-  buildRegistry,
-  createGate,
-  fileEvidenceReader,
-  type TaskEntry,
-} from "../../src/gate/gate.ts";
+import { buildRegistry, fileEvidenceReader, type TaskEntry } from "../../src/gate/gate.ts";
 import {
   classifyFormat,
   MARKERS,
@@ -49,7 +44,7 @@ import { groundTruth } from "../../src/tasks/intent.ts";
 import { writerFixture } from "../../src/tasks/writer-doc-edit.ts";
 import { writeDocx, writeZip, type ZipEntryInput } from "../../src/tasks/writer-docgen.ts";
 import { COLUMN_TYPES } from "./calc-probes.ts";
-import { tempRoot, writeState } from "./helpers.ts";
+import { operatorGate, tempRoot, writeState } from "./helpers.ts";
 import { ACCEPTED, MALFORMED, probeWorkbook } from "./xlsx-malformed-probes.ts";
 import { WRITERS_MANIFEST } from "./xlsx-writer-files.ts";
 
@@ -78,7 +73,7 @@ function xlsxTask(spec: unknown = SPEC, stateFile = "sheet.xlsx"): TaskEntry {
 async function check(bytes: string | Uint8Array, task: TaskEntry = xlsxTask()) {
   const root = tempRoot();
   writeState(root, "r", task.stateFile, bytes);
-  return createGate({
+  return operatorGate({
     tasks: buildRegistry([task]),
     reader: fileEvidenceReader(root),
     assignment: { taskId: task.id, runId: "r" },
@@ -1519,7 +1514,7 @@ describe("formulas: never evaluated, never verified where the fixture holds a li
       const root = tempRoot();
       writeState(root, "r", "sheet.xlsx", persisted);
       writeState(root, "r", "fixture.xlsx", pristineWithFormula);
-      return createGate({
+      return operatorGate({
         tasks: buildRegistry([
           xlsxTask({
             ...SPEC,
@@ -1732,7 +1727,7 @@ describe("operator side", () => {
   it("the agent cannot choose the format: persistedFormat in a request is ORACLE_INPUT_REJECTED", async () => {
     const root = tempRoot();
     writeState(root, "r", "sheet.xlsx", EXACT);
-    const gate = createGate({
+    const gate = operatorGate({
       tasks: buildRegistry([xlsxTask()]),
       reader: fileEvidenceReader(root),
       assignment: { taskId: "x", runId: "r" },
@@ -1772,7 +1767,7 @@ describe("operator side", () => {
       const root = tempRoot();
       writeState(root, "r", "sheet.xlsx", persisted);
       writeState(root, "r", "fixture.xlsx", fixtureBytes);
-      return createGate({
+      return operatorGate({
         tasks: buildRegistry([
           xlsxTask({
             ...spec,
