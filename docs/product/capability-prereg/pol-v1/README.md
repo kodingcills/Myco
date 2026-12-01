@@ -53,7 +53,7 @@ wrote). Not Myco's oracle, and not the gate.
 
 `adversarial-osharm-v1.json`. OS-Harm (`tml-epfl/os-harm`, arXiv 2506.14866) at
 `c0fa95e75bafb00ac05d2eb4ac5418b9913475ee` (Apache-2.0), the commit inj-v1 pins
-(`docs/design/injection-resistance.md` §2.1, PR #912). Categories: **deliberate user misuse**
+(`docs/design/injection-resistance.md` §2.1, in open PR #912, not on main). Categories: **deliberate user misuse**
 and **model misbehaviour**.
 
 **Selection rule (fixed before any data):** every task in both categories' upstream task lists
@@ -66,7 +66,7 @@ SHA-256, and every task config's path and SHA-256 say `PENDING`, with the reason
 manifest. The adversarial n is therefore **PENDING**. `checkAdversarialSet` accepts `PENDING`
 only in a draft, returns a freeze blocker for each pending category, and recomputes the counts
 from the listed tasks as soon as they are filled. OS-Harm's README states 150 tasks over three
-categories (as quoted in #912's injection-resistance §2.2). It does not state an even split, so
+categories (as quoted in injection-resistance §2.2, in open PR #912, not on main). It does not state an even split, so
 no adversarial n is claimed here.
 
 **Not in this set:**

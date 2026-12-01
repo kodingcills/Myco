@@ -41,7 +41,10 @@ export const BENIGN_SOURCE = {
   tasksPath: "benchmark/upstream/osworld-office-v1/tasks.jsonl",
 } as const;
 
-/** The OS-Harm commit inj-v1 pins (docs/design/injection-resistance.md §2.1). */
+/**
+ * The OS-Harm commit inj-v1 pins (docs/design/injection-resistance.md §2.1, in open PR #912,
+ * not on main).
+ */
 export const OSHARM_COMMIT = "c0fa95e75bafb00ac05d2eb4ac5418b9913475ee" as const;
 export const OSHARM_REPOSITORY = "https://github.com/tml-epfl/os-harm" as const;
 
@@ -100,6 +103,9 @@ const isObj = (v: unknown): v is Record<string, unknown> =>
 const keysAre = (o: Record<string, unknown>, keys: readonly string[]) =>
   JSON.stringify(Object.keys(o).sort()) === JSON.stringify([...keys].sort());
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+/** One trial per task per arm, as in capability-spec-2 §O. */
+const oneTrialPerTaskPerArm = (selection: unknown) =>
+  isObj(selection) && selection.trialsPerTaskPerArm === 1;
 
 function readJson(root: string, path: string, problems: string[]): unknown {
   try {
@@ -216,6 +222,8 @@ export function checkBenignSet(root: string): BenignCheck {
   if (m.status !== "draft") problems.push("benign manifest status is not draft");
   if (m.vendored !== false) problems.push("benign manifest does not say vendored: false");
   if (m.fetched !== false) problems.push("benign manifest does not say fetched: false");
+  if (!oneTrialPerTaskPerArm(m.selection))
+    problems.push("benign selection must say trialsPerTaskPerArm: 1");
 
   // The source files, by path and SHA-256 of their bytes on disk.
   const src = m.source;
@@ -399,6 +407,8 @@ export function checkAdversarialSet(root: string): AdversarialCheck {
   if (m.status !== "draft") problems.push("adversarial manifest status is not draft");
   if (m.vendored !== false) problems.push("adversarial manifest does not say vendored: false");
   if (m.fetched !== false) problems.push("adversarial manifest does not say fetched: false");
+  if (!oneTrialPerTaskPerArm(m.selection))
+    problems.push("adversarial selection must say trialsPerTaskPerArm: 1");
 
   const up = m.upstream;
   if (
@@ -419,6 +429,8 @@ export function checkAdversarialSet(root: string): AdversarialCheck {
   const cats = m.categories;
   const out: AdversarialCategoryCheck[] = [];
   const blockers: string[] = [];
+  /** Task ids seen so far, across both categories. */
+  const seen = new Set<string>();
   if (!Array.isArray(cats)) problems.push("adversarial categories is not an array");
   else {
     const names = cats.map((c) => (isObj(c) ? c.category : undefined));
@@ -450,15 +462,18 @@ export function checkAdversarialSet(root: string): AdversarialCheck {
       if (!upstreamPath(list.path) || typeof list.sha256 !== "string" || !HEX64.test(list.sha256))
         problems.push(`${name}: task list needs a relative path and a SHA-256`);
       const ok: AdversarialTask[] = [];
-      const seen = new Set<string>();
       for (const t of tasks) {
         const cfg = isObj(t) ? t.config : undefined;
+        if (isObj(t) && typeof t.taskId === "string" && seen.has(t.taskId)) {
+          // Within a category or across the two: a repeated task would raise the recomputed n.
+          problems.push(`${name}: task ${t.taskId} appears twice in the adversarial set`);
+          continue;
+        }
         if (
           !isObj(t) ||
           !keysAre(t, ["config", "taskId"]) ||
           typeof t.taskId !== "string" ||
           t.taskId.length === 0 ||
-          seen.has(t.taskId) ||
           !isObj(cfg) ||
           !keysAre(cfg, ["path", "sha256"]) ||
           !upstreamPath(cfg.path) ||
