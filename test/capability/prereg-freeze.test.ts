@@ -235,6 +235,7 @@ const HASHERS: Record<string, (parsed: unknown) => string> = {
   "docs/product/capability-prereg/s-v1/prereg.json": (p) =>
     sHash((p as SV1PreregFile).preregistration),
   "docs/product/capability-prereg/t-v1/prereg.json": tHash,
+  "docs/product/capability-prereg/t-v2/prereg.json": tHash,
   "docs/product/capability-prereg/v-v1/prereg.json": vHash,
 };
 
@@ -246,6 +247,8 @@ describe("the real repository", () => {
   });
 
   it("each registered function gives the hash the track itself records", () => {
+    const t2 = readJson("docs/product/capability-prereg/t-v2/prereg.json");
+    expect(tHash(t2)).toBe((t2 as { preregSha256: string }).preregSha256);
     const recorded: Record<string, string> = {
       i: readFileSync(
         join(ROOT, "docs/product/capability-prereg/i-v1/prereg.sha256"),

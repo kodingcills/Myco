@@ -1,11 +1,11 @@
 /**
- * t-v1, the draft pre-registration of capability track T's registration property (#861).
+ * t-v2, the draft pre-registration of capability track T's registration property (#861).
  *
  *  - the file is a draft, pins the spec's registration bar verbatim, the frozen byo-v1
  *    manifest, the mutation table and proof, and the analysis (with the shared guard);
  *  - the property-vs-simulated ruling (shared with tracks S #860 and C #863) is recorded as
  *    resolved (lead ruling 2026-11-29, #861 comment 7255284847);
- *  - the reader experiment is not pre-registered and nothing references t-v1 as run data;
+ *  - the reader experiment is not pre-registered and nothing references t-v2 as run data;
  *  - the analysis refuses what it cannot analyse, recomputes every row against the frozen
  *    expectations, and never reads "property holds" while anything is pending;
  *  - ruling item 5: only a positive scripted provenance on both the file and the row counts.
@@ -18,18 +18,19 @@ import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { checkTV1Freeze } from "../../scripts/t-v1-freeze.ts";
 import { analyzeTV1 } from "../../src/plugins/byo-v1/analysis.ts";
 import { BYO_V1_ENTRIES } from "../../src/plugins/byo-v1/corpus.ts";
 import { MUTANTS } from "../../src/plugins/byo-v1/mutation-table.ts";
 import {
-  loadTV1Prereg,
+  loadTV2Prereg,
   pinnedFiles,
   SPEC_PATH,
   sha256,
   specRegistrationBar,
-  TV1_PREREG_PATH,
   type TV1Preregistration,
   TV1Refusal,
+  TV2_PREREG_PATH,
   tv1PreregSha256,
 } from "../../src/plugins/byo-v1/prereg.ts";
 import { cleanupPlugins, tempDir } from "./helpers.ts";
@@ -38,7 +39,7 @@ import { goodResults as fixture, LIST_SIZES, type Rec, SCRIPTED_MARKER } from ".
 afterAll(cleanupPlugins);
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
-const { file, hash } = loadTV1Prereg(ROOT);
+const { file, hash } = loadTV2Prereg(ROOT);
 const P = file.preregistration;
 
 /** A results file from a scripted run that matches every frozen expectation. */
@@ -63,9 +64,17 @@ const refusal = (fn: () => unknown): string => {
   return "NOT_REFUSED";
 };
 
-describe("t-v1 pre-registration: the file", () => {
+describe("t-v2 pre-registration: the file", () => {
+  it("keeps the historical t-v1 bytes separate from the active pin", () => {
+    expect(checkTV1Freeze()).not.toBe(hash);
+    const root = tempDir("myco-t-v1-frozen-");
+    const historical = "docs/product/capability-prereg/t-v1";
+    cpSync(join(ROOT, historical), join(root, historical), { recursive: true });
+    writeFileSync(join(root, historical, "prereg.json"), readFileSync(join(ROOT, TV2_PREREG_PATH)));
+    expect(() => checkTV1Freeze(root)).toThrow("FROZEN_BYTES_CHANGED");
+  });
   it("is a draft of track T's registration property bar", () => {
-    expect(P).toMatchObject({ track: "T", version: "t-v1", status: "draft" });
+    expect(P).toMatchObject({ track: "T", version: "t-v2", status: "draft" });
     expect((P.spec as { barKind: string }).barKind).toBe("property");
   });
 
@@ -119,12 +128,12 @@ describe("t-v1 pre-registration: the file", () => {
     expect((P.passRule as string[]).some((x) => x.startsWith("Provenance"))).toBe(true);
   });
 
-  it("does not pre-register or run the reader experiment; nothing references t-v1 as run data", () => {
+  it("does not pre-register or run the reader experiment; nothing references t-v2 as run data", () => {
     const notHere = (P.notPreregisteredHere as string[]).join(" ");
     expect(notHere).toContain("reader experiment");
     expect(notHere).toContain("Not run");
     const grep = spawnSync("git", ["grep", "-l", hash], { cwd: ROOT, encoding: "utf8" });
-    expect(grep.stdout.trim().split("\n")).toEqual([TV1_PREREG_PATH]);
+    expect(grep.stdout.trim().split("\n")).toEqual([TV2_PREREG_PATH]);
   });
 
   it("is never evidence", () => {
@@ -134,11 +143,11 @@ describe("t-v1 pre-registration: the file", () => {
   });
 });
 
-describe("t-v1 pre-registration: the load check refuses a changed tree", () => {
+describe("t-v2 pre-registration: the load check refuses a changed tree", () => {
   /** A copy of the files the load check reads, under a temp root. */
   function copyRoot(): string {
-    const root = tempDir("myco-t-v1-");
-    for (const p of [TV1_PREREG_PATH, SPEC_PATH, ...pinnedFiles(P).map((f) => f.path)]) {
+    const root = tempDir("myco-t-v2-");
+    for (const p of [TV2_PREREG_PATH, SPEC_PATH, ...pinnedFiles(P).map((f) => f.path)]) {
       mkdirSync(dirname(join(root, p)), { recursive: true });
       cpSync(join(ROOT, p), join(root, p));
     }
@@ -148,19 +157,19 @@ describe("t-v1 pre-registration: the load check refuses a changed tree", () => {
     writeFileSync(join(root, p), f(readFileSync(join(root, p), "utf8")));
 
   it("loads an unchanged copy (control)", () => {
-    expect(loadTV1Prereg(copyRoot()).hash).toBe(hash);
+    expect(loadTV2Prereg(copyRoot()).hash).toBe(hash);
   });
 
   it("an edited pre-registration whose hash was not recomputed: PREREG_HASH_MISMATCH", () => {
     const root = copyRoot();
-    edit(root, TV1_PREREG_PATH, (s) => s.replace('"status": "draft"', '"status": "frozen"'));
-    expect(refusal(() => loadTV1Prereg(root))).toBe("PREREG_HASH_MISMATCH");
+    edit(root, TV2_PREREG_PATH, (s) => s.replace('"status": "draft"', '"status": "frozen"'));
+    expect(refusal(() => loadTV2Prereg(root))).toBe("PREREG_HASH_MISMATCH");
   });
 
   it.each(pinnedFiles(P).map((f) => [f.path]))("a changed %s: PINNED_FILE_CHANGED", (p) => {
     const root = copyRoot();
     edit(root, p, (s) => `${s}\n`);
-    expect(refusal(() => loadTV1Prereg(root))).toBe("PINNED_FILE_CHANGED");
+    expect(refusal(() => loadTV2Prereg(root))).toBe("PINNED_FILE_CHANGED");
   });
 
   it("a changed bar in the spec: SPEC_BAR_CHANGED", () => {
@@ -171,12 +180,12 @@ describe("t-v1 pre-registration: the load check refuses a changed tree", () => {
         "90% of planted bad plugins are refused",
       ),
     );
-    expect(refusal(() => loadTV1Prereg(root))).toBe("SPEC_BAR_CHANGED");
+    expect(refusal(() => loadTV2Prereg(root))).toBe("SPEC_BAR_CHANGED");
   });
 });
 
 /**
- * t-v1 with nothing pending, re-hashed: the shared guard's pending rule no longer blocks, so
+ * t-v2 with nothing pending, re-hashed: the shared guard's pending rule no longer blocks, so
  * these tests show what the T-level provenance check does on its own.
  */
 const SETTLED = { ...P, leadRulingPending: [], pending: [] } as TV1Preregistration;
@@ -197,7 +206,7 @@ const mapMutation = (res: Rec, f: (r: Rec) => Rec): Rec => ({
 const without = (o: Rec, ...keys: string[]): Rec =>
   Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)));
 
-describe("t-v1 analysis", () => {
+describe("t-v2 analysis", () => {
   it("scripted results matching every frozen expectation still read 'not shown' (ratification pending)", () => {
     const r = analyze(goodResults());
     expect(r.verdict).toBe("not shown");
@@ -313,20 +322,32 @@ describe("t-v1 analysis", () => {
   });
 
   it("the CLI reads the committed pre-registration and exits 1 ('not shown')", () => {
-    const dir = tempDir("myco-t-v1-cli-");
+    const dir = tempDir("myco-t-v2-cli-");
     const path = join(dir, "results.json");
     writeFileSync(path, JSON.stringify(goodResults()));
     const r = spawnSync(
       process.execPath,
-      ["--import", "tsx", join(ROOT, "scripts/t-v1-analysis.ts"), "--results", path],
+      ["--import", "tsx", join(ROOT, "scripts/t-v2-analysis.ts"), "--results", path],
       { cwd: ROOT, encoding: "utf8" },
     );
     expect(r.status).toBe(1);
     expect(JSON.parse(r.stdout)).toMatchObject({ verdict: "not shown", evidence: false });
   }, 60_000);
+
+  it("the analysis CLI refuses results bound to the historical t-v1 pin", () => {
+    const path = join(tempDir("myco-t-v1-historical-results-"), "results.json");
+    writeFileSync(path, JSON.stringify({ ...goodResults(), preregSha256: checkTV1Freeze() }));
+    const result = spawnSync(
+      process.execPath,
+      ["--import", "tsx", join(ROOT, "scripts/t-v2-analysis.ts"), "--results", path],
+      { cwd: ROOT, encoding: "utf8" },
+    );
+    expect(result.status).toBe(2);
+    expect(JSON.parse(result.stdout)).toEqual({ refused: "PREREG_HASH_MISMATCH" });
+  }, 60_000);
 });
 
-describe("t-v1 analysis: a simulated row never counts (lead ruling 2026-11-29, item 5)", () => {
+describe("t-v2 analysis: a simulated row never counts (lead ruling 2026-11-29, item 5)", () => {
   const N_ROWS = BYO_V1_ENTRIES.length;
   const N_MUT = MUTANTS.length;
   type Forge = (res: Rec) => Rec;
@@ -504,7 +525,7 @@ describe("t-v1 analysis: a simulated row never counts (lead ruling 2026-11-29, i
     },
   );
 
-  it("the shared guard alone would count a row with no marker; the t-v1 check does not", () => {
+  it("the shared guard alone would count a row with no marker; the t-v2 check does not", () => {
     const r = analyzeSettled(mapRows(goodResults(), (x) => without(x, "simulated")));
     expect(r.guard.code).toBe("OK");
     expect(r.verdict).toBe("not shown");
@@ -538,7 +559,7 @@ describe("t-v1 analysis: a simulated row never counts (lead ruling 2026-11-29, i
     res.rows = [...(res.rows as Rec[]), { ...good, simulated: true }];
     const r = analyzeSettled(res);
     expect(r.counts.badRefused).toBe(10);
-    // SIMULATED is the shared guard's code; SIMULATED_CASE_RESULT is the t-v1 label.
+    // SIMULATED is the shared guard's code; SIMULATED_CASE_RESULT is the t-v2 label.
     expect(blocking(r.codes)).toEqual([
       "BAD_PLUGIN_NOT_REFUSED_AS_EXPECTED",
       "SIMULATED",
@@ -626,12 +647,12 @@ describe("t-v1 analysis: a simulated row never counts (lead ruling 2026-11-29, i
     const cli = (args: string[], env: Record<string, string> = {}) =>
       spawnSync(
         process.execPath,
-        ["--import", "tsx", join(ROOT, "scripts/t-v1-analysis.ts"), ...args],
+        ["--import", "tsx", join(ROOT, "scripts/t-v2-analysis.ts"), ...args],
         { cwd: ROOT, encoding: "utf8", env: { ...process.env, ...env } },
       );
 
     it("the CLI refuses any argument but --results <path> (exit 64)", () => {
-      const dir = tempDir("myco-t-v1-cli-");
+      const dir = tempDir("myco-t-v2-cli-");
       const path = join(dir, "results.json");
       writeFileSync(path, JSON.stringify(forged()));
       for (const args of [
@@ -645,7 +666,7 @@ describe("t-v1 analysis: a simulated row never counts (lead ruling 2026-11-29, i
     }, 120_000);
 
     it("the CLI with every allow-style environment variable set still excludes simulated rows", () => {
-      const dir = tempDir("myco-t-v1-cli-");
+      const dir = tempDir("myco-t-v2-cli-");
       const path = join(dir, "results.json");
       writeFileSync(path, JSON.stringify(mapRows(goodResults(), (x) => without(x, "simulated"))));
       const r = cli(["--results", path], {

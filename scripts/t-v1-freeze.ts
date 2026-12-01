@@ -1,58 +1,62 @@
-/**
- * Track T: fill in or check the hashes of the t-v1 pre-registration (draft; GitHub #861).
- *
- *   npx tsx scripts/t-v1-freeze.ts --check   # exit 0 iff prereg.json matches the tree
- *   npx tsx scripts/t-v1-freeze.ts --write   # recompute the bar text, pinned SHA-256s,
- *                                            # counts and preregSha256 in place
- *
- * `--write` is allowed only while t-v1 is a draft and no run data references it (capability
- * spec §3 item 3; `test/capability/prereg-freeze.test.ts` enforces the rule). Format the file
- * with biome afterwards. Offline, $0.
- */
-import { readFileSync, writeFileSync } from "node:fs";
+/** Verify the historical t-v1 freeze against the tree that produced its runs. */
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { buildByoV1Manifest } from "../src/plugins/byo-v1/corpus.ts";
-import { MUTANTS } from "../src/plugins/byo-v1/mutation-table.ts";
 import {
-  loadTV1Prereg,
   pinnedFiles,
   SPEC_PATH,
   sha256,
   specRegistrationBar,
-  TV1_PREREG_PATH,
   type TV1PreregFile,
-  TV1Refusal,
-  tv1PreregSha256,
+  tv1FileHash,
 } from "../src/plugins/byo-v1/prereg.ts";
+import { isEntryPoint } from "./entry-point.ts";
 
 const root = resolve(import.meta.dirname, "..");
-const mode = process.argv[2];
+const revision = "bcc7bb59c17d6057d75856f29f7d892e76f4a590";
+const directory = "docs/product/capability-prereg/t-v1";
+const readFrozen = (path: string) =>
+  execFileSync("git", ["show", `${revision}:${path}`], { cwd: root });
 
-if (mode === "--write") {
-  const path = join(root, TV1_PREREG_PATH);
-  type Mutable<T> = { -readonly [K in keyof T]: T[K] extends object ? Mutable<T[K]> : T[K] };
-  const file = JSON.parse(readFileSync(path, "utf8")) as Mutable<TV1PreregFile>;
-  const p = file.preregistration;
-  const bar = specRegistrationBar(readFileSync(join(root, SPEC_PATH), "utf8"));
-  p.bar.text = bar;
-  p.bar.sha256 = sha256(bar);
-  p.corpus.counts = buildByoV1Manifest(root).counts;
-  p.mutationTable.mutants = MUTANTS.length;
-  for (const f of pinnedFiles(p))
-    (f as Mutable<typeof f>).sha256 = sha256(readFileSync(join(root, f.path)));
-  file.preregSha256 = tv1PreregSha256(p);
-  writeFileSync(path, `${JSON.stringify(file, null, 2)}\n`);
-  process.stdout.write(`wrote ${TV1_PREREG_PATH} (${file.preregSha256})\n`);
-} else if (mode === "--check") {
+export function checkTV1Freeze(tree = root): string {
+  const frozen = {
+    "prereg.json": "1c8c4eac6a6a43022aa35faf0fa115f52208483782b46f2da9e7654395814e40",
+    "README.md": "dacf698acabf2d5bf2e062a4709bfbdd8206bb8a3840819cb7f651d870cefd98",
+  };
+  for (const [name, digest] of Object.entries(frozen)) {
+    const path = `${directory}/${name}`;
+    if (sha256(readFileSync(join(tree, path))) !== digest)
+      throw new Error(`${path}: FROZEN_BYTES_CHANGED`);
+  }
+  const file = JSON.parse(
+    readFileSync(join(tree, directory, "prereg.json"), "utf8"),
+  ) as TV1PreregFile;
+  if (tv1FileHash(file) !== file.preregSha256) throw new Error("PREREG_HASH_MISMATCH");
+  return file.preregSha256;
+}
+
+function checkHistoricalPins() {
+  const file = JSON.parse(readFrozen(`${directory}/prereg.json`).toString()) as TV1PreregFile;
+  for (const pinned of pinnedFiles(file.preregistration)) {
+    if (sha256(readFrozen(pinned.path)) !== pinned.sha256)
+      throw new Error(`${pinned.path}: PINNED_FILE_CHANGED`);
+  }
+  const bar = specRegistrationBar(readFrozen(SPEC_PATH).toString());
+  if (bar !== file.preregistration.bar.text || sha256(bar) !== file.preregistration.bar.sha256)
+    throw new Error("SPEC_BAR_CHANGED");
+}
+
+if (isEntryPoint(import.meta.url)) {
+  if (process.argv.length !== 3 || process.argv[2] !== "--check") {
+    process.stderr.write("usage: t-v1-freeze --check\n");
+    process.exit(64);
+  }
   try {
-    const { hash } = loadTV1Prereg(root);
-    process.stdout.write(`${TV1_PREREG_PATH} matches the tree (${hash})\n`);
-  } catch (e) {
-    if (!(e instanceof TV1Refusal)) throw e;
-    process.stderr.write(`${TV1_PREREG_PATH}: ${e.code}\n`);
+    const hash = checkTV1Freeze();
+    checkHistoricalPins();
+    process.stdout.write(`t-v1 matches its round-one freeze (${hash})\n`);
+  } catch (error) {
+    process.stderr.write(`${String(error)}\n`);
     process.exit(1);
   }
-} else {
-  process.stderr.write("usage: t-v1-freeze --check | --write\n");
-  process.exit(64);
 }

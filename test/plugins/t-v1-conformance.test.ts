@@ -1,5 +1,5 @@
 /**
- * The t-v1 conformance runner (#1044): it records registration bar items 2 to 4 and the
+ * The Track T conformance runner (#1044): it records registration bar items 2 to 4 and the
  * mutation proof's outcomes, and the analysis reads those rows instead of hard-coding
  * "not recorded".
  *
@@ -16,7 +16,7 @@
  *  - output of the proof that is not exactly the table is a harness fault, never an outcome.
  * No network beyond 127.0.0.1, no model, no VM. Nothing here is evidence.
  */
-import { cpSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -51,7 +51,7 @@ import {
 } from "../../src/plugins/byo-v1/mutation-proof.ts";
 import { MUTANTS, type Mutant } from "../../src/plugins/byo-v1/mutation-table.ts";
 import {
-  loadTV1Prereg,
+  loadTV2Prereg,
   type TV1Preregistration,
   tv1PreregSha256,
 } from "../../src/plugins/byo-v1/prereg.ts";
@@ -63,10 +63,10 @@ afterAll(cleanupPlugins);
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const EXAMPLE = join(ROOT, CORRECT_EXAMPLE_DIR);
-const { file, hash } = loadTV1Prereg(ROOT);
+const { file, hash } = loadTV2Prereg(ROOT);
 const P = file.preregistration;
 
-/** t-v1 with nothing pending, re-hashed: shows what the recorded rows alone decide. */
+/** t-v2 with nothing pending, re-hashed: shows what the recorded rows alone decide. */
 const SETTLED = { ...P, leadRulingPending: [], pending: [] } as TV1Preregistration;
 const SETTLED_HASH = tv1PreregSha256(SETTLED);
 const analyzeSettled = (res: Rec): TV1Report =>
@@ -112,7 +112,7 @@ describe("t-v1 conformance runner: a full pass through the unchanged host", () =
     expect(r.counts).toEqual({ badRefused: 11, bad: 11, killed: MUTANTS.length });
   });
 
-  it("under the committed t-v1 (ratification pending) the same pass reads 'not shown'", () => {
+  it("under the committed t-v2 (ratification pending) the same pass reads 'not shown'", () => {
     const r = analyzeTV1(P, hash, results, hash);
     expect(r.verdict).toBe("not shown");
     expect(r.codes).toEqual(["LEAD_RULING_PENDING"]);
@@ -594,11 +594,12 @@ describe("t-v1 mutation proof: a setup refusal is never a kill (#984, #985)", ()
   const run = (o: Partial<NamedRun> = {}): NamedRun => ({
     status: 0,
     timedOut: false,
+    assertionFailure: false,
     passed: 1,
     failed: 0,
     ...o,
   });
-  const fail = run({ status: 1, passed: 0, failed: 1 });
+  const fail = run({ status: 1, passed: 0, failed: 1, assertionFailure: true });
 
   it.each([
     ["clean baseline, clean null mutant, failing mutant", run(), run(), fail, "killed"],
@@ -624,9 +625,48 @@ describe("t-v1 mutation proof: a setup refusal is never a kill (#984, #985)", ()
       "error",
     ],
     ["two tests ran at baseline", run({ passed: 2 }), run(), fail, "error"],
+    ["two failures under the mutant", run(), run(), { ...fail, failed: 2 }, "error"],
+    ["signalled mutant process", run(), run(), { ...fail, status: null }, "error"],
+    [
+      "mutant failed without an assertion",
+      run(),
+      run(),
+      { ...fail, assertionFailure: false },
+      "error",
+    ],
   ])("%s: %s", (_, base, nul, mutated, outcome) => {
     expect(classifyMutant(base, nul, mutated)).toBe(outcome);
   });
+
+  it("a named test awaiting an unresolved promise times out without mutation credit", () => {
+    const root = tempDir("myco-t-proof-timeout-");
+    symlinkSync(join(ROOT, "node_modules"), join(root, "node_modules"), "dir");
+    writeFileSync(join(root, "package.json"), '{"private":true,"type":"module"}');
+    const flag = "export const mode = 'baseline';\n";
+    writeFileSync(join(root, "flag.ts"), flag);
+    writeFileSync(
+      join(root, "probe.test.ts"),
+      `import { expect, it } from "vitest";
+import { mode } from "./flag.ts";
+it("bounded runner", async () => {
+  if (mode === "timeout") await new Promise(() => {});
+  if (mode === "error") throw new Error("setup failed");
+  expect(mode).toBe("baseline");
+}, 100);`,
+    );
+    const results = runMutationProof({
+      root,
+      mutants: ["timeout", "error", "assertion"].map((mode) => ({
+        id: mode,
+        guard: "named test",
+        platform: null,
+        edits: [{ file: "flag.ts", anchor: "'baseline'", replacement: JSON.stringify(mode) }],
+        killedBy: { file: "probe.test.ts", name: "bounded runner" },
+      })),
+    });
+    expect(results.map((result) => result.outcome)).toEqual(["hang", "error", "killed"]);
+    expect(readFileSync(join(root, "flag.ts"), "utf8")).toBe(flag);
+  }, 30_000);
 
   /** A temp root holding a copy of every file the table edits. */
   function scratchRoot(): string {
@@ -697,6 +737,11 @@ describe("t-v1 mutation proof: a setup refusal is never a kill (#984, #985)", ()
 });
 
 describe("t-v1 conformance runner: the proof's output is recorded only when it is exactly the table", () => {
+  it("a null mutation entry is a typed PROOF_OUTPUT_INVALID harness fault", () => {
+    const proof = [null, ...allKilled().slice(1)];
+    expect(() => mutationRows(proof)).toThrow(TV1HarnessError);
+    expect(() => mutationRows(proof)).toThrow("mutation: PROOF_OUTPUT_INVALID");
+  });
   it("records every mutant in table order, stamped scripted", () => {
     const rows = mutationRows(allKilled());
     expect(rows).toEqual(

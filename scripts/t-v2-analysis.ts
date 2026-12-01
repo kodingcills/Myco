@@ -1,13 +1,13 @@
 /**
- * Track T: analyse a byo-v1 registration run against the t-v1 pre-registration (draft; #861).
+ * Track T: analyse a byo-v1 registration run against the t-v2 pre-registration (draft; #861).
  *
- *   npx tsx scripts/t-v1-analysis.ts --results <t-v1-results.json>
+ *   npx tsx scripts/t-v2-analysis.ts --results <t-v2-results.json>
  *
  * `--results` is a `myco.plugins.t-v1-results/1` file. Prints the `myco.plugins.t-v1-report/1`
  * report as JSON. The pre-registration committed at HEAD must be the one loaded (`git show`;
  * the shared capability-analysis guard, #652), else the run is refused.
  *
- * While t-v1 lists anything pending (ratification of T's bar), the verdict is "not shown"
+ * While t-v2 lists anything pending (ratification of T's bar), the verdict is "not shown"
  * (LEAD_RULING_PENDING), whatever the data says. Under the lead ruling of 2026-11-29 (#861
  * comment 7255284847), T is measured from scripted runs: a row counts only when it and the
  * file say `provenance: "scripted"` and `simulated: false`; every other row is a
@@ -16,7 +16,7 @@
  *
  * Those markers are labels inside the file, so a file can never read "property holds" on its
  * labels alone (#985, #1044): before reporting "property holds", the CLI runs a fresh
- * conformance pass (`scripts/t-v1-conformance.ts`, mutation proof included) and refuses the
+ * conformance pass (`scripts/t-v2-conformance.ts`, mutation proof included) and refuses the
  * file with RESULTS_NOT_REPRODUCED unless its bytes are exactly the fresh pass's.
  *
  * Exit codes: 0 "property holds"; 1 "not shown"; 2 refused (the code is printed) or a harness
@@ -33,16 +33,16 @@ import {
   TV1HarnessError,
 } from "../src/plugins/byo-v1/conformance.ts";
 import {
-  loadTV1Prereg,
-  TV1_PREREG_PATH,
+  loadTV2Prereg,
   TV1Refusal,
+  TV2_PREREG_PATH,
   tv1FileHash,
 } from "../src/plugins/byo-v1/prereg.ts";
 import { isEntryPoint } from "./entry-point.ts";
 
-/** The t-v1 pre-registration hash as committed at HEAD (`git show`), or null (#652 rule 3). */
+/** The t-v2 pre-registration hash as committed at HEAD (`git show`), or null (#652 rule 3). */
 function committedPreregSha256(root: string): string | null {
-  const r = spawnSync("git", ["show", `HEAD:${TV1_PREREG_PATH}`], { cwd: root, encoding: "utf8" });
+  const r = spawnSync("git", ["show", `HEAD:${TV2_PREREG_PATH}`], { cwd: root, encoding: "utf8" });
   if (r.status !== 0) return null;
   try {
     return tv1FileHash(JSON.parse(r.stdout));
@@ -58,11 +58,11 @@ export async function main(args: readonly string[]): Promise<number> {
   // Exactly `--results <path>`: any other argument is a usage error, so no flag can exist.
   const resultsPath = args.length === 2 && args[0] === "--results" ? args[1] : undefined;
   if (!resultsPath) {
-    process.stderr.write("usage: t-v1-analysis --results <t-v1-results.json>\n");
+    process.stderr.write("usage: t-v2-analysis --results <t-v2-results.json>\n");
     return 64;
   }
   try {
-    const { file, hash } = loadTV1Prereg(ROOT);
+    const { file, hash } = loadTV2Prereg(ROOT);
     let text: string;
     let results: unknown;
     try {

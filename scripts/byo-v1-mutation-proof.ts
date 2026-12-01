@@ -11,8 +11,8 @@
  * the mutant, each running ONLY the named test. A timeout is `hang`, never a kill. Prints one
  * line per mutant (`<id> [<guard>] <outcome> <seconds>s`) and a JSON summary; exits 0 only
  * when every mutant that applies to this platform is killed. Offline, $0, no model, no VM.
- * The conformance runner (`scripts/t-v1-conformance.ts`) runs the same proof and records its
- * outcomes in the t-v1 results file.
+ * The conformance runner (`scripts/t-v2-conformance.ts`) runs the same proof and records its
+ * outcomes under the t-v2 pre-registration.
  */
 import { resolve } from "node:path";
 import { runMutationProof } from "../src/plugins/byo-v1/mutation-proof.ts";

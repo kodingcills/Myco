@@ -16,7 +16,7 @@ const state = vi.hoisted(() => ({
   verdict: "property holds" as "property holds" | "not shown",
   fresh: { schema: "myco.plugins.t-v1-results/1", rows: [1, 2, 3] } as unknown,
   freshCalls: 0,
-  harnessFault: false,
+  malformedProof: false,
 }));
 
 vi.mock("../../src/plugins/byo-v1/analysis.ts", () => ({
@@ -29,13 +29,16 @@ vi.mock("../../src/plugins/byo-v1/conformance.ts", async (importOriginal) => {
     ...real,
     runTV1Conformance: async () => {
       state.freshCalls++;
-      if (state.harnessFault) throw new real.TV1HarnessError("item-4", "LISTENER_FAILED");
+      if (state.malformedProof) {
+        const { MUTANTS } = await import("../../src/plugins/byo-v1/mutation-table.ts");
+        real.mutationRows([null, ...MUTANTS.slice(1).map(({ id }) => ({ id, outcome: "killed" }))]);
+      }
       return state.fresh;
     },
   };
 });
 
-const { main } = await import("../../scripts/t-v1-analysis.ts");
+const { main } = await import("../../scripts/t-v2-analysis.ts");
 const { serializeTV1Results } = await import("../../src/plugins/byo-v1/conformance.ts");
 
 afterAll(cleanupPlugins);
@@ -45,7 +48,7 @@ beforeEach(() => {
   out = [];
   state.verdict = "property holds";
   state.freshCalls = 0;
-  state.harnessFault = false;
+  state.malformedProof = false;
   vi.spyOn(process.stdout, "write").mockImplementation((s) => {
     out.push(String(s));
     return true;
@@ -79,9 +82,9 @@ describe("t-v1 analysis CLI: 'property holds' only for a file a fresh pass repro
   });
 
   it("a harness fault in the fresh pass: exit 2, never 'property holds'", async () => {
-    state.harnessFault = true;
+    state.malformedProof = true;
     expect(await main(["--results", resultsFile(freshText())])).toBe(2);
-    expect(out.join("")).toContain("harnessFault");
+    expect(JSON.parse(out.join(""))).toEqual({ harnessFault: "mutation: PROOF_OUTPUT_INVALID" });
     expect(out.join("")).not.toContain("property holds");
   });
 

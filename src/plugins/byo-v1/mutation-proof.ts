@@ -9,7 +9,7 @@
  *     changed (a hash pin, a freeze check, a setup refusal) can never count as a kill
  *     (#984, #985);
  *  3. every anchor occurs exactly once; the edits are applied; ONLY the named test runs. The
- *     mutant is `killed` when that test fails within the time limit, `survived` when it
+ *     mutant is `killed` when that test fails an assertion within the time limit, `survived` when it
  *     passes, `hang` when the run hits the limit (never a kill), `error` when the run or the
  *     anchors go wrong. A mutant for another platform is `skipped` (never a kill);
  *  4. every file is restored byte for byte, whatever happened.
@@ -37,6 +37,7 @@ export type ProofOutcome = (typeof PROOF_OUTCOMES)[number];
 export interface NamedRun {
   readonly status: number | null;
   readonly timedOut: boolean;
+  readonly assertionFailure: boolean;
   readonly passed: number;
   readonly failed: number;
 }
@@ -58,18 +59,32 @@ const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** Run one named test alone with vitest. */
 export function vitestRunNamed(root: string, m: Mutant): NamedRun {
   // vitest matches -t against the full name with describe and it joined by a space.
-  const pattern = `^${escapeRegExp(m.killedBy.name.replace(" > ", " "))}$`;
+  const pattern = `^${escapeRegExp(m.killedBy.name.replaceAll(" > ", " "))}$`;
   const r = spawnSync(
-    "pnpm",
-    ["exec", "vitest", "run", m.killedBy.file, "-t", pattern, "--reporter=verbose"],
+    "nice",
+    [
+      "-n",
+      "10",
+      "pnpm",
+      "exec",
+      "vitest",
+      "run",
+      m.killedBy.file,
+      "-t",
+      pattern,
+      "--maxWorkers=2",
+      "--reporter",
+      join(import.meta.dirname, "mutation-reporter.ts"),
+    ],
     { cwd: root, encoding: "utf8", timeout: PROOF_LIMIT_MS, killSignal: "SIGKILL" },
   );
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: strips ANSI colour codes
-  const out = `${r.stdout ?? ""}${r.stderr ?? ""}`.replace(/\u001b\[[0-9;]*m/g, "");
-  const line = out.split("\n").find((l) => /^\s*Tests\s/.test(l)) ?? "";
-  const count = (word: string) => Number(new RegExp(`(\\d+) ${word}`).exec(line)?.[1] ?? 0);
-  const timedOut = (r.error as (Error & { code?: string }) | undefined)?.code === "ETIMEDOUT";
-  return { status: r.status, timedOut, passed: count("passed"), failed: count("failed") };
+  const prefix = "MYCO_MUTATION_RESULT ";
+  const lines = (r.stdout ?? "").split("\n").filter((line) => line.startsWith(prefix));
+  const timedOut = (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+  const empty = { status: r.status, timedOut, passed: 0, failed: 0, assertionFailure: false };
+  if (r.error || lines.length !== 1) return empty;
+  const report = JSON.parse(lines[0]?.slice(prefix.length) ?? "") as Omit<NamedRun, "status">;
+  return { ...report, status: r.status };
 }
 
 /** Exactly one test ran and it passed. */
@@ -92,7 +107,13 @@ export function classifyMutant(
   if (!cleanPass(nul)) return "null-failed";
   if (mutated === null) return "error";
   if (mutated.timedOut) return "hang";
-  if (mutated.failed >= 1 && mutated.status !== 0) return "killed";
+  if (
+    mutated.status === 1 &&
+    mutated.passed === 0 &&
+    mutated.failed === 1 &&
+    mutated.assertionFailure
+  )
+    return "killed";
   if (cleanPass(mutated)) return "survived";
   return "error";
 }

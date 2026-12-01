@@ -1,17 +1,17 @@
 /**
- * The t-v1 pre-registration of capability track T (GitHub #861): the registration property,
+ * The t-v2 pre-registration of capability track T (GitHub #861): the registration property,
  * capability-spec-2 §2 T. Status: **draft**.
  *
- * `docs/product/capability-prereg/t-v1/prereg.json` holds `{ schema, preregistration,
+ * `docs/product/capability-prereg/t-v2/prereg.json` holds `{ schema, preregistration,
  * preregSha256 }`; the pre-registration hash is the SHA-256 of the canonical JSON (keys
- * sorted, no whitespace) of `preregistration`. `loadTV1Prereg` refuses, with a code, a file
+ * sorted, no whitespace) of `preregistration`. `loadTV2Prereg` refuses, with a code, a file
  * whose hash, pinned files or spec bar text no longer match the tree.
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-export const TV1_PREREG_PATH = "docs/product/capability-prereg/t-v1/prereg.json";
+export const TV2_PREREG_PATH = "docs/product/capability-prereg/t-v2/prereg.json";
 export const TV1_PREREG_SCHEMA = "myco.capability-prereg/1" as const;
 export const SPEC_PATH = "docs/product/capability-spec-2.md";
 
@@ -39,12 +39,12 @@ export function canonicalJson(v: unknown): string {
 export const sha256 = (data: Uint8Array | string) =>
   createHash("sha256").update(data).digest("hex");
 
-/** The t-v1 pre-registration hash of a parsed `preregistration` member. */
+/** The t-v2 pre-registration hash of a parsed `preregistration` member. */
 export function tv1PreregSha256(preregistration: unknown): string {
   return sha256(canonicalJson(preregistration));
 }
 
-/** The hash of a whole parsed prereg.json file (the prereg-freeze check's hasher for t-v1). */
+/** The hash of a whole parsed prereg.json file (the prereg-freeze check's hasher for t-v2). */
 export function tv1FileHash(parsed: unknown): string {
   return tv1PreregSha256((parsed as { preregistration?: unknown }).preregistration);
 }
@@ -67,7 +67,7 @@ export interface PinnedFile {
 
 export interface TV1Preregistration {
   readonly track: "T";
-  readonly version: "t-v1";
+  readonly version: "t-v1" | "t-v2";
   readonly status: "draft";
   readonly bar: { readonly text: string; readonly sha256: string };
   readonly corpus: {
@@ -81,7 +81,7 @@ export interface TV1Preregistration {
     readonly mutants: number;
   };
   readonly analysis: { readonly script: PinnedFile; readonly modules: readonly PinnedFile[] };
-  /** The conformance runner (#1044): the one writer of t-v1 results files. */
+  /** The conformance runner (#1044): the one writer of t-v2 results files. */
   readonly conformance: { readonly script: PinnedFile; readonly modules: readonly PinnedFile[] };
   readonly leadRulingPending: readonly string[];
   readonly [k: string]: unknown;
@@ -107,19 +107,19 @@ export function pinnedFiles(p: TV1Preregistration): PinnedFile[] {
 }
 
 /**
- * Load the committed t-v1 pre-registration and check it against the tree. Refuses with a
+ * Load the committed t-v2 pre-registration and check it against the tree. Refuses with a
  * code: `PREREG_UNREADABLE`, `PREREG_HASH_MISMATCH` (the recorded hash is not the hash of the
  * content), `PINNED_FILE_CHANGED` (a pinned file's bytes differ), `SPEC_BAR_CHANGED` (the bar
  * in the spec is not the pinned text).
  */
-export function loadTV1Prereg(root: string): { file: TV1PreregFile; hash: string } {
+export function loadTV2Prereg(root: string): { file: TV1PreregFile; hash: string } {
   let file: TV1PreregFile;
   try {
-    file = JSON.parse(readFileSync(join(root, TV1_PREREG_PATH), "utf8")) as TV1PreregFile;
+    file = JSON.parse(readFileSync(join(root, TV2_PREREG_PATH), "utf8")) as TV1PreregFile;
   } catch {
     throw new TV1Refusal("PREREG_UNREADABLE");
   }
-  if (file?.schema !== TV1_PREREG_SCHEMA || typeof file.preregistration !== "object")
+  if (file?.schema !== TV1_PREREG_SCHEMA || file.preregistration?.version !== "t-v2")
     throw new TV1Refusal("PREREG_UNREADABLE");
   const hash = tv1PreregSha256(file.preregistration);
   if (file.preregSha256 !== hash) throw new TV1Refusal("PREREG_HASH_MISMATCH");

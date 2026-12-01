@@ -432,13 +432,14 @@ export type MutationProofRun = () => readonly { readonly id: string; readonly ou
  * Record the proof's outcome for exactly the frozen table's mutants, in table order. Output
  * that lists another set, repeats an id or gives an unknown outcome is a harness fault.
  */
-export function mutationRows(proof: ReturnType<MutationProofRun>): MutationRow[] {
+export function mutationRows(proof: unknown): MutationRow[] {
   if (!Array.isArray(proof) || proof.length !== MUTANTS.length)
     throw new TV1HarnessError("mutation", "PROOF_OUTPUT_INVALID");
   return MUTANTS.map((m, i) => {
     const got = proof[i];
     if (
-      got === undefined ||
+      got === null ||
+      typeof got !== "object" ||
       got.id !== m.id ||
       !(PROOF_OUTCOMES as readonly string[]).includes(got.outcome)
     )
