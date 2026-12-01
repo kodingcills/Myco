@@ -590,6 +590,10 @@ run_mutant X18-extra-module-name-unchecked "$L" 'if (!EXTRA_MODULE.test(name) ||
 run_mutant X19-extra-module-shadows-a-staged-one "$L" 'if (!EXTRA_MODULE.test(name) || staged.has(name))' 'if (!EXTRA_MODULE.test(name))' "$TL" "$B2T"
 run_mutant X20-caller-overrides-pinned-staged-digest "$R" 'want[name] = pin.sha256;' 'want[name] ??= pin.sha256;' "$TL" "$B2T"
 run_mutant X21-grade-arm-not-the-stamped-one "$R" '    arm: stamp.arm,' '    arm: "no-gate",' "$TL"
+# #1047 round 3, D2: the two refusal guards the round-2 verifier's mutants Y5 and Y12 removed.
+run_mutant Y5-unbound-ledger-line-accepted "$R" 'if (entry.runStamp !== runStampDigest)' 'if (entry.runStamp != null && entry.runStamp !== runStampDigest)' "$TL"
+run_mutant Y12-result-path-segments-unchecked "$R" '    !parts.slice(2, 5).every((p) => SEGMENT.test(p) && p !== "..") ||
+' '' "$TL"
 if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark; then
   echo "FILES LEFT MODIFIED"
   survived=1

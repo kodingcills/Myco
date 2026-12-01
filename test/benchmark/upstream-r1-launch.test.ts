@@ -517,6 +517,36 @@ describe("gradeR1Run grades a trial only from the stamp its launch wrote (#745)"
       );
       expect(gradeR1Run(r.runDir, expectFor(r)).codes, bad).toEqual(["RUN_STAMP_RESULT_PATH"]);
     }
+    // A `..`, `.` or empty segment in the model or the domain slot is refused even with the task
+    // id in its place; a passing score is planted where the path would resolve, so a read there
+    // would grade it.
+    for (const bad of [
+      "claude_computer_use/screenshot/../../task-1/result.txt",
+      "claude_computer_use/screenshot/../libreoffice_calc/task-1/result.txt",
+      "claude_computer_use/screenshot/./libreoffice_calc/task-1/result.txt",
+      "claude_computer_use/screenshot//libreoffice_calc/task-1/result.txt",
+      "claude_computer_use/screenshot/model-x/../task-1/result.txt",
+      "claude_computer_use/screenshot/model-x/./task-1/result.txt",
+      "claude_computer_use/screenshot/model-x//task-1/result.txt",
+    ]) {
+      const r = pinnedRun(tmp("r1-run-"));
+      const planted = join(r.runDir, bad);
+      expect(planted.startsWith(`${r.runDir}/`), bad).toBe(true);
+      mkdirSync(dirname(planted), { recursive: true });
+      writeFileSync(planted, "1.0\n");
+      editStamp(
+        r.runDir,
+        (s) => {
+          s.resultTxt = bad;
+        },
+        true,
+      );
+      expect(gradeR1Run(r.runDir, expectFor(r)), bad).toMatchObject({
+        status: "ungradable",
+        upstreamScore: null,
+        codes: ["RUN_STAMP_RESULT_PATH"],
+      });
+    }
     // A result.txt anywhere else in the run directory is never read.
     const r = pinnedRun(tmp("r1-run-"));
     rmSync(join(r.runDir, r.stamp.resultTxt));
@@ -600,6 +630,39 @@ describe("gradeR1Run refuses a run whose desktops did not all run the pre-regist
       status: "ungradable",
       codes: ["DESKTOP_LEDGER_OTHER_RUN", "HARNESS_IMAGE_NOT_PINNED"],
     });
+  });
+
+  it("a ledger line bound to no run stamp (null or absent, as the provider writes with the stamp variable unset or blank) is refused", () => {
+    const unbound: [string, Record<string, unknown>][] = [
+      ["null", { runStamp: null }],
+      ["absent", {}],
+    ];
+    for (const [what, stampField] of unbound) {
+      const line = JSON.stringify({
+        schema: DESKTOP_LEDGER_SCHEMA,
+        container: "c",
+        imageDigest: REGISTERED,
+        ...stampField,
+      });
+      // Next to a correctly bound line: one bound desktop does not carry an unbound one.
+      const r = pinnedRun(tmp("r1-run-"));
+      writeFileSync(join(r.runDir, DESKTOP_LEDGER_FILE), `${line}\n`, { flag: "a" });
+      expect(gradeR1Run(r.runDir, expectFor(r)), what).toMatchObject({
+        status: "ungradable",
+        upstreamScore: null,
+        imageDigest: null,
+        codes: ["DESKTOP_LEDGER_OTHER_RUN", "HARNESS_IMAGE_NOT_PINNED"],
+      });
+      // As the run's only desktop.
+      const only = pinnedRun(tmp("r1-run-"));
+      writeFileSync(join(only.runDir, DESKTOP_LEDGER_FILE), `${line}\n`);
+      expect(gradeR1Run(only.runDir, expectFor(only)), `${what}, only line`).toMatchObject({
+        status: "ungradable",
+        upstreamScore: null,
+        imageDigest: null,
+        codes: ["DESKTOP_LEDGER_OTHER_RUN", "HARNESS_IMAGE_NOT_PINNED"],
+      });
+    }
   });
 });
 
