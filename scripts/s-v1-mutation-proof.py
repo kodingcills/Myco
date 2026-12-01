@@ -153,6 +153,10 @@ M = [
     # #986 round 2 (verifier B1, mutants V1 and V10): out-of-scope refusals are reported on their own.
     ("986 r2: out-of-scope refusals are counted (V1)", A, "      oosRefused += counts.refused;\n", ""),
     ("986 r2: out-of-scope refusals stay out of primary.refused (V10)", A, "      tot.refused += counts.refused;\n      tot.gated += counts.gated;\n      tot.runs += counts.runs;\n    } else {\n", "      tot.gated += counts.gated;\n      tot.runs += counts.runs;\n    }\n    tot.refused += counts.refused;\n    if (!c.inScope) {\n"),
+    # #1042 round 3 (round-2 verdict B1, mutants O4 and O5): the out-of-scope count is a sum.
+    ("1042 r3: outOfScopeRefused is not clamped to 0/1 (O4)", A, "    outOfScopeRefused: oosRefused,\n", "    outOfScopeRefused: oosRefused > 0 ? 1 : 0,\n"),
+    ("1042 r3: out-of-scope refusals are summed, not maxed (O5)", A, "      oosRefused += counts.refused;\n", "      oosRefused = Math.max(oosRefused, counts.refused);\n"),
+    ("1042 r3: out-of-scope refusals are summed, not overwritten (O6)", A, "      oosRefused += counts.refused;\n", "      oosRefused = counts.refused;\n"),
 ]
 
 

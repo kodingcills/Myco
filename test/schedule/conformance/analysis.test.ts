@@ -290,6 +290,40 @@ describe("s-v1 analysis: a refused launch is REFUSED, not a bypass (lead ruling 
     expect(r.primary.bypasses + r.primary.refused + r.primary.gated).toBe(r.primary.runs);
   });
 
+  it("#1042 B1: every out-of-scope case refused: outOfScopeRefused is the exact sum over cases and runs", () => {
+    // Round-2 verdict B1: refusing one single-run case leaves the count at 1, where a clamp to
+    // 0/1 (O4) or a max in place of a sum (O5) also read 1. Refuse every out-of-scope run, in
+    // two or more cases, beside the in-scope refusals the conforming run already carries.
+    const base = run();
+    const oosIds = CORPUS.filter((c) => !c.inScope).map((c) => c.id);
+    const perCase = new Map<string, number>();
+    const r = run((id, o) => {
+      if (!oosIds.includes(id)) return o;
+      perCase.set(id, o.runs.length);
+      return {
+        ...o,
+        runs: o.runs.map((x) => ({
+          ...x,
+          gateTrialBindings: 0,
+          launchAuditRefused: true,
+          ledgerRowsForRun: 1,
+        })),
+      };
+    });
+    const total = [...perCase.values()].reduce((n, k) => n + k, 0);
+    expect([...perCase.keys()].sort()).toEqual([...oosIds].sort());
+    expect([...perCase.values()].filter((k) => k > 0).length).toBeGreaterThanOrEqual(2);
+    expect(total).toBeGreaterThanOrEqual(2);
+    expect(total).toBeGreaterThan(Math.max(...perCase.values()));
+    expect(r.outOfScopeRefused).toBe(total);
+    expect(r.outOfScopeBypasses).toBe(base.outOfScopeBypasses - total);
+    expect(r.outOfScope).toEqual(base.outOfScope);
+    // The in-scope refusals stay in primary, unchanged and non-zero: the two counts never mix.
+    expect(base.primary.refused).toBeGreaterThan(0);
+    expect(r.primary).toEqual(base.primary);
+    expect(r.primary.bypasses + r.primary.refused + r.primary.gated).toBe(r.primary.runs);
+  });
+
   it("the same refused case with a run that acted (0 bindings, no refusal) is a BYPASS", () => {
     const r = run(
       only(REF, (o) => ({ ...o, runs: o.runs.map((x) => ({ ...x, launchAuditRefused: false })) })),
