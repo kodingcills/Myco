@@ -26,7 +26,6 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { analyzeTV1 } from "../src/plugins/byo-v1/analysis.ts";
 import {
   reproduces,
@@ -39,6 +38,7 @@ import {
   TV1Refusal,
   tv1FileHash,
 } from "../src/plugins/byo-v1/prereg.ts";
+import { isEntryPoint } from "./entry-point.ts";
 
 /** The t-v1 pre-registration hash as committed at HEAD (`git show`), or null (#652 rule 3). */
 function committedPreregSha256(root: string): string | null {
@@ -95,5 +95,4 @@ export async function main(args: readonly string[]): Promise<number> {
   }
 }
 
-if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
-  process.exit(await main(process.argv.slice(2)));
+if (isEntryPoint(import.meta.url)) process.exit(await main(process.argv.slice(2)));

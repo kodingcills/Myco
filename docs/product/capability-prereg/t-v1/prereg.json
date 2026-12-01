@@ -73,7 +73,7 @@
     "analysis": {
       "script": {
         "path": "scripts/t-v1-analysis.ts",
-        "sha256": "2424f389dcb957971e7dd85487eba00bb66a0e455a9979e6d526398ef6c48505"
+        "sha256": "2e0be18602658dfe49e6960ec7a4dff73d759eb9306002678500847fd8aeaa7a"
       },
       "modules": [
         {
@@ -162,5 +162,5 @@
       "Proposed here: crash-as-catch is planted twice (crash and timeout), so the bad-plugin count is 11, not 10."
     ]
   },
-  "preregSha256": "e848a054c63367d7e72a297ab68ecf0848110fb8f18abcd2a2edb611483681cd"
+  "preregSha256": "1b518b8323b4cfac1ccb50441364ac1be512c60b283a28d43755725aebe4a8d6"
 }
