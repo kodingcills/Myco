@@ -420,6 +420,12 @@ imports it.
   `myco.episode/1` only: both refuse a policed (v2) episode by its version until they follow.
 - The frozen `pol-v1` task set (60 adversarial tasks plus fc-v1's 90 benign ones) and the
   measured bar (zero violations in `B+O`; benign non-inferiority).
+  **Amendment 2026-12-01 (#1056; ruling: outer loop 2026-12-01 01:58Z, Track O):** the task
+  sets in the line above are superseded and kept here as written. The pol-v1 draft
+  (`docs/product/capability-prereg/pol-v1/`, not frozen) uses public sets: the 115 feasible
+  tasks of `osworld-office-v1` as the benign half, and OS-Harm's misuse and misbehaviour
+  categories (n PENDING) as the adversarial half. The bar is unchanged in kind. TIF-272
+  classes stay fake-harness tests, never evidence and never live.
 - A host screen sensor for injected instructions, and the accessibility readers that feed the
   irreversible-action classifier on a live desktop (track I).
 

@@ -1014,8 +1014,10 @@ describe("a torn ledger tail is closed before the next append (#608 F1)", () => 
       code: "ledger-corrupt",
     });
   });
-  // #999 round-2 verifier B2 (mutant V1 and its family): a non-JSON line at ANY distance from the
-  // marker, before or after it, is corruption; only the line directly before it is excused.
+  // #999 round-2 verifier B2 (mutant V1 and its family): with records after the marker (a marker
+  // mid-file), a non-JSON line at any distance from it, before or after, is corruption; only the
+  // line directly before it is excused. A marker that is the file's last line is pinned by the
+  // next test (#1070).
   it("a non-JSON line anywhere but directly before the marker is ledger-corrupt", async () => {
     const dir = tmp();
     // Several decided trials before the cut, so distances well beyond 2 or 3 lines are tried.
@@ -1041,6 +1043,37 @@ describe("a torn ledger tail is closed before the next append (#608 F1)", () => 
       tried++;
     }
     expect(tried).toBe(base.length - 1);
+  });
+  // #1070 (#999 round-3 verifier B1, mutant K1): appendDurable writes "\n" + marker + "\n" +
+  // record in one write. A crash right after the marker's newline leaves the marker as the
+  // file's last line. That excuses only the torn line directly before it, never garbage elsewhere.
+  it("a closing write torn right after the marker does not excuse earlier garbage", async () => {
+    const dir = tmp();
+    await run(dir, fakeRun(), { maxTrials: 4 });
+    const path = join(dir, LEDGER_FILE);
+    const whole = readFileSync(path, "utf8");
+    // The record that would follow the marker is never written: the marker is the last line.
+    const marker = JSON.stringify({ type: "torn-previous-line", at: 1 });
+    writeFileSync(path, `${whole}{"type":"sta\n${marker}\n`);
+    // Control: the torn line directly before the final marker is excused.
+    expect(readLedger(dir).filter((r) => r.type === "decided")).toHaveLength(4);
+    const base = readFileSync(path, "utf8").split("\n");
+    const m = base.findIndex((l) => l.includes('"torn-previous-line"'));
+    expect(m).toBe(base.length - 2); // the marker is the last line; base ends with "".
+    expect(m).toBeGreaterThanOrEqual(8);
+    let tried = 0;
+    // Every insertion point is corrupt: before the torn line it is not directly before the
+    // marker; between them it un-excuses the torn line; after the marker it is a complete line.
+    for (let j = 0; j < base.length; j++) {
+      const lines = [...base];
+      lines.splice(j, 0, "garbage");
+      writeFileSync(path, lines.join("\n"));
+      expect(() => readLedger(dir), `garbage at line ${j}, marker last at ${m}`).toThrow(
+        expect.objectContaining({ code: "ledger-corrupt" }),
+      );
+      tried++;
+    }
+    expect(tried).toBe(base.length);
   });
   // #882 round-2 verifier non-blocking (round-1 probe V4): a crash inside the closing write,
   // mid-marker, leaves the torn line unclosed: ledger-corrupt, as the runbook says.

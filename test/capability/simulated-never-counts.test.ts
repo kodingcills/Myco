@@ -12,8 +12,8 @@
  *    would let a simulated file count; this is the killed mutant per path.
  *  - W2 control: a file declared measured (`simulated: false` and its provenance) whose rows
  *    all carry that provenance is counted by the guard (no diagnostic row), so W3 is not
- *    vacuous. Track S has no measured file on main (its results file must be declared
- *    simulated), so for S the control is that nothing ever counts.
+ *    vacuous. A track with no measured file (`measured: null`) has the control that
+ *    nothing ever counts. Track S's measured file is `"scripted"` (lead ruling 11:3xZ atop #860).
  *  - W3 fail closed: for one row with an absent, `false`, malformed, unknown or disagreeing
  *    provenance, or a `simulated` marker that is not absent or exactly false, the guard
  *    counts that row as a diagnostic; for a file that is declared simulated, or whose marker
@@ -338,8 +338,10 @@ function pAnalyse(file: Obj, rows: Obj[]) {
   return analyzePPack(pack, prereg, hash, () => hash);
 }
 
+// Track S (lead ruling 11:3xZ atop #860): a measured scripted results file counts; its case
+// results carry `provenance: "scripted"` and no `simulated` member.
 const S: Driver = {
-  measured: null,
+  measured: "scripted",
   make() {
     const results = perfectResults() as unknown as Obj;
     return { file: results, rows: (results.cases as Obj[]).map((c) => ({ ...c })) };
@@ -352,7 +354,7 @@ const S: Driver = {
     return { files: [file], rows, shown };
   },
   claimsEvidence: false,
-  controlShown: false,
+  controlShown: true,
   report: (file, rows) =>
     reportOf(
       () => sAnalyse(file, rows),
@@ -1136,11 +1138,8 @@ const W5_REFUSED: Readonly<Record<string, Readonly<Record<string, RegExp>>>> = {
     "file: provenance absent": /^PACK_SHAPE$/,
     "rows simulated": /ROW_SIMULATED/,
   },
-  "s-v1": {
-    // S's results file must be declared simulated on main (it has no measured file).
-    "file: simulated marker absent": /^NOT_SIMULATED$/,
-    'file: simulated "false" (a string)': /^NOT_SIMULATED$/,
-  },
+  // S analyses every file variant to a report that names SIMULATED_CASE_RESULT (#860 ruling).
+  "s-v1": {},
   "v-v1": { "rows simulated": /^SIMULATED_ROW:V\|.*\| SIMULATED: N row\(s\)/ },
 };
 
