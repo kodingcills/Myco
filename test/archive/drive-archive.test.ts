@@ -4,6 +4,7 @@
  * flock on a temp lock file.
  */
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -20,6 +21,7 @@ import {
   type ArchiveOptions,
   type ArchiveProbes,
   ArchiveRefused,
+  detectCaseInsensitive,
   formatReport,
   keepLocalReason,
   LOCAL_INDEX_FILE,
@@ -193,6 +195,7 @@ describe("hard refuse list: never listed, read, hashed or moved", () => {
       expect(existsSync(refused)).toBe(true);
       expect(existsSync(join(f.archive, rel))).toBe(false);
       expect(report.archived.map((a) => a.path)).toEqual(["VMs/iso/dl/ok.bin"]);
+      expect(report.failed).toEqual([]);
     });
   }
 
@@ -599,5 +602,358 @@ describe("macOS probe parsing", () => {
       "1A2B3C4D-5E6F-4A1B-8C9D-0E1F2A3B4C5D stopped  Arch Linux",
     ].join("\n");
     expect(parseUtmctlList(text)).toEqual(["myco-win11", "Arch Linux"]);
+  });
+});
+
+describe("round-2 fail-closed hardening (#1077)", () => {
+  it("refuses case variants when caseInsensitive is true or undetermined (fail closed)", async () => {
+    // refusalFor defaults to case-insensitive when ctx.caseInsensitive is omitted.
+    const ctxDefault = {
+      home: "/h",
+      inUse: ["/h/runs/active"],
+      registeredVms: ["myco-win11"],
+    };
+    expect(refusalFor("/h/.SSH/known_hosts", ctxDefault)).toBe("protected_dir");
+    expect(refusalFor("/h/.T3/userdata/state.json", ctxDefault)).toBe("protected_dir");
+    expect(refusalFor("/h/.Myco/Secrets/key.txt", ctxDefault)).toBe("protected_dir");
+    expect(refusalFor("/h/mycovms/OSWorld-Reference/a.bin", ctxDefault)).toBe("osworld_reference");
+    expect(refusalFor("/h/library/cloudstorage/x", ctxDefault)).toBe("cloud_storage");
+    expect(refusalFor("/h/VMs/MYCO-WIN11/disk.raw", ctxDefault)).toBe("registered_vm");
+    expect(refusalFor("/h/VMs/Myco-Win11.UTM/disk.raw", ctxDefault)).toBe("vm_bundle");
+    expect(refusalFor("/h/Runs/Active/frame.png", ctxDefault)).toBe("in_use");
+
+    const ctxSensitive = { ...ctxDefault, caseInsensitive: false };
+    expect(refusalFor("/h/.SSH/known_hosts", ctxSensitive)).toBeUndefined();
+    expect(refusalFor("/h/VMs/MYCO-WIN11/disk.raw", ctxSensitive)).toBeUndefined();
+    expect(refusalFor("/h/Runs/Active/frame.png", ctxSensitive)).toBeUndefined();
+
+    // Verify runArchive fails closed when volume case cannot be determined (undefined) and on real APFS.
+    const modes: ((() => boolean | undefined) | undefined)[] = [() => undefined, () => true];
+    if (detectCaseInsensitive(fixture().home) === true) modes.push(undefined);
+
+    for (const volumeProbe of modes) {
+      const f = fixture();
+      const ssh = f.write(".ssh/known_hosts");
+      const t3 = f.write(".t3/userdata/state.json");
+      const sec = f.write(".myco/secrets/keys.txt");
+      const osw = f.write("mycovms/OSWorld-Reference/a.bin");
+      const regVm = f.write("VMs/MYCO-WIN11/disk.raw");
+      const active = f.write("runs/active/a.bin");
+      const vmOk = f.write("VMs/iso/dl/a.bin");
+      f.probes.registeredVms = async () => ["myco-win11"];
+      const inUse = f.write(".myco/archive/in-use.txt", "~/Runs/Active\n");
+
+      const report = await runArchive(
+        f.options({
+          apply: true,
+          inUseFile: inUse,
+          ...(volumeProbe ? { volumeCaseInsensitive: volumeProbe } : {}),
+          sources: [
+            join(f.home, ".SSH/known_hosts"),
+            join(f.home, ".T3/userdata/state.json"),
+            join(f.home, ".MYCO/SECRETS/keys.txt"),
+            join(f.home, "MYCOVMS/osworld-reference/a.bin"),
+            join(f.home, "VMs/MYCO-WIN11/disk.raw"),
+            join(f.home, "runs/active/a.bin"),
+            join(f.home, "vms/iso/dl/a.bin"),
+          ],
+        }),
+      );
+      expect(report.refused.map((r) => r.reason)).toEqual([
+        "protected_dir",
+        "protected_dir",
+        "protected_dir",
+        "osworld_reference",
+        "registered_vm",
+        "in_use",
+      ]);
+      expect(report.vmLock).toBe("taken");
+      expect(report.archived.map((a) => a.path)).toEqual(["VMs/iso/dl/a.bin"]);
+      for (const kept of [ssh, t3, sec, osw, regVm, active]) expect(existsSync(kept)).toBe(true);
+      expect(existsSync(vmOk)).toBe(false);
+    }
+  });
+
+  it("refuses top-level symlink sources (even with trailing slash) and resolves symlinks before '..'", async () => {
+    const f = fixture();
+    const realFile = f.write("runs/r1/real.bin", "keep-me");
+    const aliasFile = join(f.home, "runs/r1/alias.bin");
+    symlinkSync(realFile, aliasFile);
+
+    const realDirFile = f.write("runs/r1/realdir/inside.bin", "keep-dir");
+    const aliasDir = join(f.home, "runs/r1/aliasdir");
+    symlinkSync(join(f.home, "runs/r1/realdir"), aliasDir);
+
+    const sshSub = join(f.home, ".ssh/sub");
+    mkdirSync(sshSub, { recursive: true });
+    const sshCfg = f.write(".ssh/config", "secret-ssh");
+    const escapeLink = join(f.home, "runs/r1/escape");
+    symlinkSync(sshSub, escapeLink);
+
+    const brokenLink = join(f.home, "runs/r1/broken");
+    symlinkSync("/nonexistent/target", brokenLink);
+
+    const report = await runArchive(
+      f.options({
+        apply: true,
+        sources: [
+          aliasFile,
+          `${aliasDir}/`,
+          `${escapeLink}/..`,
+          `${escapeLink}/../config`,
+          brokenLink,
+        ],
+      }),
+    );
+
+    expect(report.archived).toEqual([]);
+    expect(report.refused.map((r) => r.reason)).toEqual([
+      "symlink",
+      "symlink",
+      "protected_dir",
+      "protected_dir",
+      "symlink",
+    ]);
+    expect(f.hashed).toEqual([]);
+    expect(existsSync(realFile)).toBe(true);
+    expect(existsSync(realDirFile)).toBe(true);
+    expect(existsSync(sshCfg)).toBe(true);
+  });
+
+  it("fails closed on missing or invalid --in-use-file and unreadable default in-use file", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin");
+
+    // Explicit missing --in-use-file refuses the run.
+    await expect(
+      runArchive(
+        f.options({ apply: true, inUseFile: join(f.home, "missing-in-use.txt"), sources: [file] }),
+      ),
+    ).rejects.toMatchObject({ code: "IN_USE_FILE_UNAVAILABLE" });
+    expect(existsSync(file)).toBe(true);
+
+    // Relative path inside in-use file refuses the run instead of dropping the line.
+    const relInUse = f.write(".myco/archive/rel-in-use.txt", "runs/r1\n");
+    await expect(
+      runArchive(f.options({ apply: true, inUseFile: relInUse, sources: [file] })),
+    ).rejects.toMatchObject({ code: "IN_USE_INVALID" });
+    expect(existsSync(file)).toBe(true);
+
+    // Unreadable default ~/.myco/archive/in-use.txt refuses the run.
+    const defInUse = f.write(".myco/archive/in-use.txt", "~/runs/other\n");
+    chmodSync(defInUse, 0o000);
+    try {
+      await expect(runArchive(f.options({ apply: true, sources: [file] }))).rejects.toMatchObject({
+        code: "IN_USE_FILE_UNAVAILABLE",
+      });
+    } finally {
+      chmodSync(defInUse, 0o644);
+    }
+    expect(existsSync(file)).toBe(true);
+  });
+
+  it("refuses unreadable subdirectories during walk without throwing", async () => {
+    const f = fixture();
+    const ok = f.write("runs/r1/ok.bin", "ok");
+    const locked = join(f.home, "runs/r1/locked");
+    f.write("runs/r1/locked/secret.bin", "hidden");
+    chmodSync(locked, 0o000);
+    try {
+      const report = await runArchive(
+        f.options({ apply: true, sources: [join(f.home, "runs/r1")] }),
+      );
+      expect(report.refused).toEqual([{ path: "~/runs/r1/locked", reason: "unreadable" }]);
+      expect(report.archived.map((a) => a.path)).toEqual(["runs/r1/ok.bin"]);
+      expect(existsSync(ok)).toBe(false);
+    } finally {
+      chmodSync(locked, 0o755);
+    }
+  });
+
+  it("leaves local files intact and populates report.failed on mkdir/copy/hash I/O errors", async () => {
+    // 1. Obstructed archiveRoot (mkdir EEXIST)
+    const f1 = fixture();
+    const a1 = f1.write("runs/r1/a.bin", "data1");
+    writeFileSync(f1.archive, "blocker-file");
+    const r1 = await runArchive(f1.options({ apply: true, sources: [a1] }));
+    expect(r1.archived).toEqual([]);
+    expect(r1.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "mkdir_failed" }]);
+    expect(existsSync(a1)).toBe(true);
+
+    // 2. Hash failure
+    const f2 = fixture();
+    const a2 = f2.write("runs/r1/a.bin", "data2");
+    const r2 = await runArchive(
+      f2.options({
+        apply: true,
+        sources: [a2],
+        hashFile: async () => {
+          throw new Error("EIO: read error");
+        },
+      }),
+    );
+    expect(r2.archived).toEqual([]);
+    expect(r2.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "hash_failed" }]);
+    expect(existsSync(a2)).toBe(true);
+
+    // 3. Copy failure (obstructed parent directory in destination)
+    const f3 = fixture();
+    const a3 = f3.write("runs/r1/sub/a.bin", "data3");
+    mkdirSync(join(f3.archive, "runs/r1"), { recursive: true });
+    writeFileSync(join(f3.archive, "runs/r1/sub"), "not-a-dir");
+    const r3 = await runArchive(f3.options({ apply: true, sources: [a3] }));
+    expect(r3.archived).toEqual([]);
+    expect(r3.failed).toEqual([{ path: "~/runs/r1/sub/a.bin", reason: "mkdir_failed" }]);
+    expect(existsSync(a3)).toBe(true);
+
+    // 4. Manifest write failure (manifestPath is an existing directory -> EISDIR)
+    const f4 = fixture();
+    const a4 = f4.write("runs/r1/a.bin", "data4");
+    const badManifest = join(f4.home, "manifest-dir");
+    mkdirSync(badManifest, { recursive: true });
+    const r4 = await runArchive(
+      f4.options({ apply: true, manifestPath: badManifest, sources: [a4] }),
+    );
+    expect(r4.archived).toEqual([]);
+    expect(r4.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "manifest_write_failed" }]);
+    expect(existsSync(a4)).toBe(true);
+  });
+
+  it("takes and enforces the VM lock when a VM directory is reached anywhere in the walk", async () => {
+    const f = fixture();
+    const vmFile = f.write("VMs/iso/dl/a.bin", "iso");
+    const dry = await runArchive(f.options({ sources: [f.home] }));
+    expect(dry.vmLock).toBe("would-take");
+
+    const held = acquireVmLock({ path: f.lockPath, driver: "m1-sweep.sh" });
+    try {
+      await expect(runArchive(f.options({ apply: true, sources: [f.home] }))).rejects.toMatchObject(
+        {
+          code: "REFUSED_VM_LOCKED",
+        },
+      );
+      expect(existsSync(vmFile)).toBe(true);
+      expect(f.hashed).toEqual([]);
+    } finally {
+      held.release();
+    }
+
+    const applied = await runArchive(f.options({ apply: true, sources: [f.home] }));
+    expect(applied.vmLock).toBe("taken");
+    expect(applied.archived.map((a) => a.path)).toContain("VMs/iso/dl/a.bin");
+    expect(existsSync(vmFile)).toBe(false);
+  });
+
+  it("evicts BEFORE deleting local file and keeps local file solely in failed on evict error (kills V2)", async () => {
+    // 1. Order check: local file still exists when evict & isEvicted run.
+    const fOrder = fixture();
+    const fKeep = fOrder.write("runs/r1/a.bin", "payload-bytes");
+    let localExistsDuringEvict = false;
+    let localExistsDuringIsEvicted = false;
+    fOrder.probes.evict = async (target) => {
+      localExistsDuringEvict = existsSync(fKeep);
+      fOrder.evicted.push(target);
+    };
+    fOrder.probes.isEvicted = async () => {
+      localExistsDuringIsEvicted = existsSync(fKeep);
+      return true;
+    };
+    const rOrder = await runArchive(fOrder.options({ apply: true, sources: [fKeep] }));
+    expect(localExistsDuringEvict).toBe(true);
+    expect(localExistsDuringIsEvicted).toBe(true);
+    expect(existsSync(fKeep)).toBe(false);
+    expect(rOrder.archived).toHaveLength(1);
+    expect(rOrder.failed).toEqual([]);
+
+    // 2. Evict error: local stays, no manifest written, appears only in failed (not archived).
+    const fErr = fixture();
+    const fStays = fErr.write("runs/r1/a.bin", "stay-here");
+    fErr.probes.evict = async () => {
+      throw new Error("FileProvider eviction denied");
+    };
+    const rErr = await runArchive(fErr.options({ apply: true, sources: [fStays] }));
+    expect(existsSync(fStays)).toBe(true);
+    expect(rErr.archived).toEqual([]);
+    expect(rErr.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "evict_failed" }]);
+    expect(existsSync(join(fErr.archive, MANIFEST_FILE))).toBe(false);
+    expect(existsSync(join(fErr.home, ".myco/archive", MANIFEST_FILE))).toBe(false);
+    expect(existsSync(join(fErr.home, "runs/r1", LOCAL_INDEX_FILE))).toBe(false);
+  });
+
+  it("refuses SOURCE_IN_DEST when source is inside --dest (kills V3)", async () => {
+    const f = fixture();
+    const dest = join(f.home, "custom-archive");
+    const inside = f.write("custom-archive/runs/r1/a.bin");
+    await expect(runArchive(f.options({ dest, sources: [inside] }))).rejects.toMatchObject({
+      code: "SOURCE_IN_DEST",
+    });
+  });
+
+  it("CLI exits with code 3 when any file is pending or failed (kills V4)", async () => {
+    const fPending = fixture();
+    const pFile = fPending.write("runs/r1/a.bin");
+    fPending.probes.uploaded = () => false;
+    const io = { out: () => {}, err: () => {} };
+    expect(
+      await main(["--apply", "--upload-timeout-s", "0", pFile], fPending.probes, io, fPending.home),
+    ).toBe(3);
+
+    const fFailed = fixture();
+    const failFile = fFailed.write("runs/r1/b.bin");
+    fFailed.probes.evict = async () => {
+      throw new Error("evict boom");
+    };
+    expect(await main(["--apply", failFile], fFailed.probes, io, fFailed.home)).toBe(3);
+  });
+
+  it("refuses files with 'private' in the name before reading them (kills V5)", async () => {
+    const ctx = { home: "/h", inUse: [], registeredVms: [] };
+    expect(refusalFor("/h/runs/r1/private-notes.txt", ctx)).toBe("private_key");
+
+    const f = fixture();
+    const priv = f.write("runs/r1/MyPrivateNotes.txt", "sensitive");
+    const report = await runArchive(f.options({ apply: true, sources: [priv] }));
+    expect(report.refused).toEqual([
+      { path: "~/runs/r1/MyPrivateNotes.txt", reason: "private_key" },
+    ]);
+    expect(f.hashed).toEqual([]);
+    expect(existsSync(priv)).toBe(true);
+  });
+
+  it("keeps manifest.jsonl local during archive walk (kills V6)", async () => {
+    expect(keepLocalReason("/r/manifest.jsonl")).toBe("archive_index");
+    const f = fixture();
+    const run = join(f.home, "runs/r8");
+    const manifest = f.write("runs/r8/manifest.jsonl", "{}\n");
+    const frame = f.write("runs/r8/frames/0001.png", "png");
+    const report = await runArchive(f.options({ apply: true, sources: [run] }));
+    expect(report.keptLocal).toEqual([
+      { path: "~/runs/r8/manifest.jsonl", reason: "archive_index" },
+    ]);
+    expect(existsSync(manifest)).toBe(true);
+    expect(existsSync(join(f.archive, "runs/r8/manifest.jsonl"))).toBe(false);
+    expect(existsSync(frame)).toBe(false);
+  });
+
+  it("deduplicates overlapping sources (including case variants on case-insensitive volumes) (kills M27)", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin", "once");
+    const dry = await runArchive(
+      f.options({
+        volumeCaseInsensitive: () => true,
+        sources: [join(f.home, "runs/r1"), file, join(f.home, "RUNS/R1/A.BIN")],
+      }),
+    );
+    expect(dry.planned).toEqual([{ path: "~/runs/r1/a.bin", size: 4 }]);
+    const applied = await runArchive(
+      f.options({
+        apply: true,
+        volumeCaseInsensitive: () => true,
+        sources: [join(f.home, "runs/r1"), file],
+      }),
+    );
+    expect(applied.planned).toHaveLength(1);
+    expect(applied.archived).toHaveLength(1);
+    expect(applied.failed).toEqual([]);
   });
 });

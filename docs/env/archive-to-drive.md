@@ -36,9 +36,9 @@ Output never names the Drive account: the folder shows as `GoogleDrive-<account>
 1. Hash the source (SHA-256), then copy it into the archive folder under its home-relative path.
 2. Wait until Drive reports the copy uploaded. If that is not confirmed in time, the local file stays and the file is reported `pending`.
 3. Re-hash the Drive copy and compare it with the source. A mismatch, or a source that changed meanwhile, keeps the local file.
-4. Append one manifest line (path, size, sha256, source, destination, archived_at) to the manifest in the archive folder, the local manifest, and the source's local `archive-index.jsonl`.
-5. Delete the local file.
-6. Ask macOS to make the Drive copy online-only (File Provider eviction), so it stops using local disk.
+4. Ask macOS to make the Drive copy online-only (File Provider eviction), so it stops using local disk. If eviction fails, the local file stays and the file is reported `failed`.
+5. Append one manifest line (path, size, sha256, source, destination, archived_at) to the manifest in the archive folder, the local manifest, and the source's local `archive-index.jsonl`.
+6. Delete the local file.
 
 The report ends with the measured free-space change.
 
