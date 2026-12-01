@@ -205,6 +205,17 @@ patch leaves `DesktopEnv.evaluate` byte-identical. No image is built or pulled. 
 DONE gate hook's self-check probe runs in user, mount and network namespaces (#817), and its
 tests must not skip.
 
+The `fleet image (build, controller answers)` job (#1090) is not required either and skips only
+for a docs-only plan. It builds the fleet desktop image from `src/benchmark/upstream/fleet` as
+the coordinator does, starts one container as the `myco-fleet` provider starts it (ports on
+127.0.0.1 only), and runs `test/benchmark/osworld-fleet-image.test.ts` with
+`MYCO_FLEET_SMOKE_REQUIRED=1`. OSWorld's controller must answer `GET /screenshot` (a 1920x1080
+PNG) and `GET /accessibility` (an AT-SPI tree) within 90 s of `docker run`, the image must ship
+`~/.Xauthority` empty and owned by `user`, and the X server must refuse a client without the
+container's cookie. A container that exits fails the test at once, with its log. No model, task
+or OSWorld VM image is involved. Locally the test skips unless `MYCO_FLEET_SMOKE_IMAGE` names an
+image.
+
 See what the planner would do for your branch:
 
 ```sh

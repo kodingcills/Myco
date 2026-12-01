@@ -9,6 +9,10 @@
  *    bus started before any LibreOffice, pyatspi) and OSWorld's action interface (PyAutoGUI and
  *    python3-xlib at upstream's pinned versions, hash-pinned), and runs OSWorld's own controller
  *    server at the pin, byte-verified and unmodified;
+ *  - #1090: the image ships ~/.Xauthority empty and owned by user; start.sh writes a fresh cookie
+ *    per container and starts Xvfb with it (still -nolisten tcp), XAUTHORITY names that one file
+ *    everywhere, and XDG_SESSION_TYPE=x11 lets pyscreeze take the controller's screenshots
+ *    (test/benchmark/osworld-fleet-image.test.ts shows the built image answering);
  *  - the provider refuses a desktop whose accessibility tree, pyautogui/python-xlib or
  *    screenshot is missing (a stand-in controller per failure), and a desktop is used only when
  *    all three answer; it refuses an image not pinned by digest and never downloads;
@@ -182,6 +186,38 @@ describe("fleet image definition: the a11y stack and OSWorld's action interface 
     // No LibreOffice starts in the entrypoint: tasks open it later through the server.
     expect(START).not.toMatch(/soffice|libreoffice/i);
     expect(spawnSync("sh", ["-n", join(FLEET, "start.sh")]).status).toBe(0);
+  });
+
+  it("#1090: Xvfb runs with this container's own cookie in ~/.Xauthority (XAUTHORITY for every client), and the session says x11 for pyscreeze", () => {
+    // The image ships the file empty, owned by user, private; it never holds a cookie.
+    expect(APT.has("xauth")).toBe(true);
+    expect(DOCKERFILE).toMatch(
+      /^\s+&& install -o user -g user -m 0600 \/dev\/null \/home\/user\/\.Xauthority$/m,
+    );
+    expect(DOCKERFILE).not.toMatch(/mcookie|xauth\s+(-\S+\s+)*add|MIT-MAGIC-COOKIE/);
+    expect(DOCKERFILE).toMatch(/^\s+XAUTHORITY=\/home\/user\/\.Xauthority \\$/m);
+    expect(DOCKERFILE.match(/XAUTHORITY=/g)).toHaveLength(1);
+    expect(DOCKERFILE).toMatch(/^\s+XDG_SESSION_TYPE=x11 \\$/m);
+    expect(DOCKERFILE.match(/XDG_SESSION_TYPE=/g)).toHaveLength(1);
+    // start.sh: the same path, a fresh cookie per container, then Xvfb with that file, all
+    // before the controller; nothing points XAUTHORITY elsewhere later.
+    const order = [
+      "export XAUTHORITY=/home/user/.Xauthority",
+      'xauth -q -f "$XAUTHORITY" add :0 MIT-MAGIC-COOKIE-1 "$(mcookie)"',
+      "Xvfb :0 -screen 0 1920x1080x24",
+      "exec /usr/bin/python /home/user/server/main.py",
+    ].map(commandLine);
+    expect(order.every((p) => p >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(START.match(/XAUTHORITY=/g)).toHaveLength(1);
+    const xvfb = START.split("\n")[order[2] ?? -1] ?? "";
+    expect(xvfb).toContain(' -auth "$XAUTHORITY" ');
+    // The X server stays off the network, as before.
+    expect(xvfb).toContain(" -nolisten tcp ");
+    const sessionType = commandLine("export XDG_SESSION_TYPE=x11");
+    expect(sessionType).toBeGreaterThanOrEqual(0);
+    expect(sessionType).toBeLessThan(order[3] ?? -1);
+    expect(START.match(/XDG_SESSION_TYPE=/g)).toHaveLength(1);
   });
 
   it("saves Office formats on a bare Ctrl+S (OSWorld's postconfigs do) and never fetches OSWorld's VM image", () => {
