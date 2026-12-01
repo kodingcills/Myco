@@ -20,6 +20,7 @@
  */
 
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -256,3 +257,148 @@ describe.skipIf(!UNIX).each(MODES)("a swap undone before the re-check ($name)", 
     else expect([r.complete, [...r.found].sort()]).toEqual([true, ["me", "them"]]);
   });
 });
+
+/**
+ * #983: a chain dir swapped for a clean copy during a listing, then removed (renamed away)
+ * before the by-path re-check, so its path names nothing. The re-check's `lstat` throws, and
+ * the walk must fail closed: the listing was of the clean copy, and a walk that took the
+ * vanished dir as intact would pass clean with the real tree's planted file or marker hidden.
+ * By path only (forced, as on macOS; runs on Linux too): via fd the listing is the real dir.
+ */
+describe.skipIf(!UNIX)(
+  "a chain dir swapped during a listing, then gone before the re-check (by path)",
+  () => {
+    const markers = new Map([
+      ["me", "MARK-MINE"],
+      ["them", "MARK-THEIRS"],
+    ]);
+
+    /**
+     * At the next listing: rename `target` to `base/real` and `clean` over it, so the listing
+     * reads the clean copy; once it is read, rename the clean copy to `base/gone`, so nothing
+     * is left at `target` when the walk re-checks its chain.
+     */
+    function swapThenVanish(target: string, clean: string): { count: () => number } {
+      let swapped = 0;
+      hook.atOpendir = () => {
+        renameSync(target, join(base, "real"));
+        renameSync(clean, target);
+        swapped++;
+        return () => renameSync(target, join(base, "gone"));
+      };
+      return { count: () => swapped };
+    }
+
+    /** A hook that arms `swapThenVanish` just before the walk looks up `when`. */
+    function armAt(
+      when: string,
+      target: string,
+      clean: string,
+    ): {
+      lstat: (p: string, named?: string) => Stats;
+      count: () => number;
+    } {
+      let armed: { count: () => number } | undefined;
+      return {
+        lstat: (p, named) => {
+          if (!armed && named === when) armed = swapThenVanish(target, clean);
+          return lstatSync(p);
+        },
+        count: () => armed?.count() ?? 0,
+      };
+    }
+
+    it("vault: the run dir swapped during its own listing, then gone, cannot hide a planted file", () => {
+      const run = join(base, "run");
+      files(run, { "seal.json": "{}", planted: "p" });
+      const clean = join(base, "clean");
+      files(clean, { "seal.json": "{}" });
+      const swap = swapThenVanish(run, clean);
+      const violations: IntegrityViolation[] = [];
+      const listed = listRunTree(run, violations, { byPath: true });
+      expect(swap.count()).toBe(1); // the swap really happened, mid-walk...
+      expect(existsSync(run)).toBe(false); // ...and the path was empty at the re-check
+      expect(readdirSync(join(base, "real")).sort()).toEqual(["planted", "seal.json"]);
+      expect(!listed.includes("planted") && violations.length === 0).toBe(false);
+      expect(violations).toContainEqual({
+        code: "unexpected-file",
+        path: ".",
+        detail: "directory refused (swapped)",
+      });
+    });
+
+    it("vault: the run dir, an ancestor, swapped during bin's listing, then gone, cannot hide a planted file", () => {
+      // The root is the chain's first link, so its vanishing is what the re-check meets first.
+      const run = join(base, "run");
+      files(join(run, "captured", "bin"), { x: "x", planted: "p" });
+      files(run, { "seal.json": "{}" });
+      const clean = join(base, "clean");
+      files(join(clean, "captured", "bin"), { x: "x" });
+      files(clean, { "seal.json": "{}" });
+      const swap = armAt(join(run, "captured", "bin"), run, clean);
+      const violations: IntegrityViolation[] = [];
+      const listed = listRunTree(run, violations, { lstat: swap.lstat, byPath: true });
+      expect(swap.count()).toBe(1);
+      expect(existsSync(run)).toBe(false);
+      expect(readdirSync(join(base, "real", "captured", "bin")).sort()).toEqual(["planted", "x"]);
+      expect(!listed.includes("captured/bin/planted") && violations.length === 0).toBe(false);
+      expect(violations).toContainEqual({
+        code: "unexpected-file",
+        path: "captured/bin",
+        detail: "directory refused (swapped)",
+      });
+    });
+
+    it("vault: captured, an ancestor below the root, swapped during bin's listing, then gone, cannot hide a planted file", () => {
+      // Renaming captured away also moves run's ctime, so the re-check refuses at run.
+      const run = join(base, "run");
+      files(join(run, "captured", "bin"), { x: "x", planted: "p" });
+      files(run, { "seal.json": "{}" });
+      const clean = join(base, "clean");
+      files(join(clean, "bin"), { x: "x" });
+      clockPast([run, join(run, "captured"), join(run, "captured", "bin")]);
+      const swap = armAt(join(run, "captured", "bin"), join(run, "captured"), clean);
+      const violations: IntegrityViolation[] = [];
+      const listed = listRunTree(run, violations, { lstat: swap.lstat, byPath: true });
+      expect(swap.count()).toBe(1);
+      expect(existsSync(join(run, "captured"))).toBe(false);
+      expect(readdirSync(join(base, "real", "bin")).sort()).toEqual(["planted", "x"]);
+      expect(!listed.includes("captured/bin/planted") && violations.length === 0).toBe(false);
+      expect(violations).toContainEqual({
+        code: "unexpected-file",
+        path: "captured/bin",
+        detail: "directory refused (swapped)",
+      });
+    });
+
+    it("scan: the root swapped during its own listing, then gone, cannot hide a foreign marker", () => {
+      // The clean copy is empty: no listed name is left to fail its lookup, so only the
+      // chain re-check stands between the walk and a clean pass.
+      const mine = join(base, "mine");
+      files(mine, { "own.txt": "MARK-MINE", "MARK-THEIRS.txt": "MARK-THEIRS" });
+      const clean = join(base, "clean");
+      mkdirSync(clean);
+      const swap = swapThenVanish(mine, clean);
+      const r = scanTree(mine, markers, (p) => lstatSync(p), { byPath: true });
+      expect(swap.count()).toBe(1);
+      expect(existsSync(mine)).toBe(false);
+      expect(readdirSync(join(base, "real")).sort()).toEqual(["MARK-THEIRS.txt", "own.txt"]);
+      expect(r.found.has("them")).toBe(false);
+      expect(r.complete).toBe(false); // never a clean pass
+    });
+
+    it("scan: the root, an ancestor, swapped during evidence's listing, then gone, cannot hide a foreign marker", () => {
+      const mine = join(base, "mine");
+      files(join(mine, "d", "evidence"), { "MARK-THEIRS.txt": "MARK-THEIRS" });
+      const clean = join(base, "clean");
+      mkdirSync(join(clean, "d", "evidence"), { recursive: true });
+      const swap = armAt(join(mine, "d", "evidence"), mine, clean);
+      const r = scanTree(mine, markers, swap.lstat, { byPath: true });
+      expect(swap.count()).toBe(1);
+      expect(existsSync(mine)).toBe(false);
+      expect(readdirSync(join(base, "real", "d", "evidence"))).toEqual(["MARK-THEIRS.txt"]);
+      expect(r.found.has("them")).toBe(false);
+      expect(r.complete).toBe(false); // never a clean pass
+    });
+  },
+);
