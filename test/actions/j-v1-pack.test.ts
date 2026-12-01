@@ -1398,6 +1398,56 @@ describe("#826 S1: the parser properties of the frozen-commit check are held by 
     expect(verifyJV1FrozenCommit(repo.root, exec).ok).toBe(true);
   });
 
+  it("X6 (#959 V2): a `parent <side>` line in a main commit's header after `committer` is not a parent", () => {
+    const frozenTree = git(repo.root, "rev-parse", `${repo.frozen}^{tree}`);
+    const side = git(repo.root, "commit-tree", frozenTree, "-p", repo.beforePrereg, "-m", "side");
+    const genuine = git(
+      repo.root,
+      "cat-file",
+      "commit",
+      git(repo.root, "commit-tree", frozenTree, "-p", repo.frozen, "-m", "on main"),
+    );
+    const [header, message] = genuine.split("\n\n") as [string, string];
+    expect(header).toMatch(/\ncommitter [^\n]*$/);
+    // The extra line sits inside the header, after `committer`; fsck-checked writes refuse it.
+    const r = spawnSync("git", ["hash-object", "-w", "--literally", "-t", "commit", "--stdin"], {
+      cwd: repo.root,
+      encoding: "utf8",
+      env: gitEnv(),
+      input: `${header}\nparent ${side}\n\n${message}\n`,
+    });
+    expect(r.status).toBe(0);
+    const tip = r.stdout.trim();
+    git(repo.root, "update-ref", J_V1_MAIN_REF, tip);
+    const stored = git(repo.root, "cat-file", "commit", tip);
+    expect(stored.split("\n\n")[0]).toMatch(new RegExp(`\\ncommitter [^\\n]*\\nparent ${side}$`));
+    // Real git agrees: its parents are the leading `parent` lines only.
+    expect(git(repo.root, "rev-parse", `${tip}^@`)).toBe(repo.frozen);
+    expect(rawGit(repo.root, {}, "merge-base", "--is-ancestor", side, J_V1_MAIN_REF).status).toBe(
+      1,
+    );
+    expect(verifiedIsAncestor(repo.root, side, J_V1_MAIN_REF)).toBe("not-ancestor");
+    expect(verifiedIsAncestor(repo.root, repo.frozen, J_V1_MAIN_REF)).toBe("ancestor");
+    expect(verifyJV1FrozenCommit(repo.root, side)).toEqual({
+      ok: false,
+      code: "FROZEN_COMMIT_NOT_ON_MAIN",
+    });
+  });
+
+  it("X5 (#959 V3): tree entry names are compared exactly, not by prefix: a commit holding only prereg.json.bak or prereg.js holds no prereg.json", () => {
+    for (const name of ["prereg.json.bak", "prereg.js"]) {
+      const near = J_V1_PREREG_PATH.replace(/prereg\.json$/, name);
+      expect(near).not.toBe(J_V1_PREREG_PATH);
+      const c = onMain(repo.root, treeAt(repo.root, near, "100644", frozenBlob()));
+      expect(git(repo.root, "ls-tree", "-r", "--name-only", c)).toBe(near);
+      expect(readVerifiedFileAtCommit(repo.root, c, J_V1_PREREG_PATH)).toEqual({ kind: "absent" });
+      expect(verifyJV1FrozenCommit(repo.root, c)).toEqual({
+        ok: false,
+        code: "FROZEN_COMMIT_NO_PREREG",
+      });
+    }
+  });
+
   it("X14 (directories): a gitlink (160000) naming a genuine tree that holds prereg.json is not walked as a directory", () => {
     const c = onMain(
       repo.root,
@@ -1471,6 +1521,20 @@ describe("#826 S3: a damaged object fails closed under the codes the runbook nam
       });
       expect(code(() => open())).toBe("FROZEN_COMMIT_NOT_ON_MAIN");
       expect(existsSync(dir)).toBe(false);
+    });
+
+    it(`#959 V5: verifiedIsAncestor over a damaged (${how}) commit between main's tip and the freeze is not-ancestor (a failed ancestry listing is never a yes)`, () => {
+      const frozenTree = git(repo.root, "rev-parse", `${repo.frozen}^{tree}`);
+      const after1 = git(repo.root, "commit-tree", frozenTree, "-p", repo.frozen, "-m", "after 1");
+      const after2 = git(repo.root, "commit-tree", frozenTree, "-p", after1, "-m", "after 2");
+      git(repo.root, "update-ref", J_V1_MAIN_REF, after2);
+      expect(verifiedIsAncestor(repo.root, repo.frozen, J_V1_MAIN_REF)).toBe("ancestor");
+      damageLoose(repo.root, after1, how);
+      // The listing verifiedIsAncestor asks git for now fails.
+      expect(
+        jV1Git(repo.root, ["rev-list", "--ancestry-path", `${repo.frozen}..${after2}`]).status,
+      ).not.toBe(0);
+      expect(verifiedIsAncestor(repo.root, repo.frozen, J_V1_MAIN_REF)).toBe("not-ancestor");
     });
   }
 });
