@@ -35,10 +35,13 @@ import {
   type GateConfig,
   type TaskEntry,
 } from "../../src/gate/gate.ts";
+import { agentReasons } from "../../src/gate/reasons.ts";
 import { builtinTasks } from "../../src/gate/tasks.ts";
 import {
   CALC_SPEC,
   calcCsv,
+  expectAgentProjection,
+  operatorGate,
   S01_ITEMS,
   S02_ITEMS,
   S02_PERSISTED,
@@ -50,13 +53,37 @@ import {
 const STORE = ".myco-todo.json";
 const FIXED = new Date("2026-11-25T12:00:00Z");
 
+/**
+ * The gate these tests read reason text from: `check` returns the operator's copy (the
+ * oracle's and the gate's own reasons, as `onDecision` gets them) and checks the agent's
+ * copy is its code-keyed projection (H-16, #1045; `operatorGate`).
+ */
 function gateOver(
   root: string,
   assignment: Assignment,
   extra: Partial<GateConfig> = {},
   entries?: TaskEntry[],
 ) {
-  return createGate({
+  return operatorGate(configOver(root, assignment, extra, entries));
+}
+
+/** The same gate as the agent sees it: `check` returns the agent's copy. */
+function agentGateOver(
+  root: string,
+  assignment: Assignment,
+  extra: Partial<GateConfig> = {},
+  entries?: TaskEntry[],
+) {
+  return createGate(configOver(root, assignment, extra, entries));
+}
+
+function configOver(
+  root: string,
+  assignment: Assignment,
+  extra: Partial<GateConfig>,
+  entries: TaskEntry[] | undefined,
+): GateConfig {
+  return {
     assignment,
     tasks: buildRegistry(
       entries ?? [
@@ -67,7 +94,7 @@ function gateOver(
     reader: fileEvidenceReader(root),
     now: () => FIXED,
     ...extra,
-  });
+  };
 }
 
 /** Every result, whatever the path, must satisfy this. */
@@ -275,7 +302,7 @@ describe("gate: malformed requests never reach the oracle", () => {
     };
     const root = tempRoot();
     writeState(root, "r", STORE, todoStore(S01_ITEMS));
-    const gate = createGate({
+    const gate = operatorGate({
       tasks: buildRegistry(builtinTasks(), new Map([["todo-items", spy]])),
       reader: fileEvidenceReader(root),
       assignment: { taskId: "df-s01", runId: "r" },
@@ -320,7 +347,7 @@ describe("gate: the agent cannot supply or alter oracle inputs", () => {
       };
       const root = tempRoot();
       writeState(root, "r2", STORE, todoStore(S02_PERSISTED));
-      const gate = createGate({
+      const gate = operatorGate({
         tasks: buildRegistry(builtinTasks(), new Map([["todo-items", spy]])),
         reader: fileEvidenceReader(root),
         assignment: { taskId: "df-s02", runId: "r2" },
@@ -363,7 +390,7 @@ describe("gate: the agent cannot supply or alter oracle inputs", () => {
     };
     const root = tempRoot();
     writeState(root, "r2", STORE, todoStore(S02_PERSISTED));
-    const gate = createGate({
+    const gate = operatorGate({
       tasks: buildRegistry(builtinTasks(), new Map([["todo-items", spy]])),
       reader: fileEvidenceReader(root),
       assignment: { taskId: "df-s02", runId: "r2" },
@@ -386,7 +413,7 @@ describe("gate: the agent cannot supply or alter oracle inputs", () => {
     };
     const root = tempRoot();
     writeState(root, "r2", STORE, todoStore(S02_PERSISTED));
-    const gate = createGate({
+    const gate = operatorGate({
       tasks: buildRegistry(builtinTasks(), new Map([["todo-items", mutating]])),
       reader: fileEvidenceReader(root),
       assignment: { taskId: "df-s02", runId: "r2" },
@@ -439,7 +466,7 @@ describe("gate: never verified without an oracle pass", () => {
   async function checkWith(family: OracleFamily) {
     const root = tempRoot();
     writeState(root, "r", STORE, todoStore(S01_ITEMS));
-    return createGate({
+    return operatorGate({
       tasks: buildRegistry(builtinTasks(), new Map([["todo-items", family]])),
       reader: fileEvidenceReader(root),
       assignment: { taskId: "df-s01", runId: "r" },
@@ -531,7 +558,7 @@ describe("gate: never verified without an oracle pass", () => {
     // Every combination of assigned trial and request: substitutions included.
     for (const taskId of ["df-s01", "df-s02"]) {
       for (const runId of ["good", "bad", "corrupt", "missing"]) {
-        const gate = createGate({
+        const gate = operatorGate({
           tasks: buildRegistry(builtinTasks(), new Map([["todo-items", counting]])),
           reader: fileEvidenceReader(root),
           assignment: { taskId, runId },
@@ -556,7 +583,7 @@ describe("gate: decision log", () => {
     const root = tempRoot();
     writeState(root, "r1", STORE, todoStore(S01_ITEMS));
     const logged: GateResult[] = [];
-    const ok = await gateOver(
+    const ok = await agentGateOver(
       root,
       { taskId: "df-s01", runId: "r1" },
       {
@@ -568,7 +595,11 @@ describe("gate: decision log", () => {
       taskId: "df-s01",
       runId: "r1",
     });
-    expect(logged).toEqual([ok]);
+    // One logged copy per result: the agent's is the same decision with code-keyed reasons.
+    expect(logged).toHaveLength(1);
+    expectAgentProjection(ok, logged[0] as GateResult);
+    expect(ok.reasons).toEqual(agentReasons(ok.reasonCodes));
+    expect(logged[0]?.reasons).not.toEqual(ok.reasons);
 
     const failing = await gateOver(
       root,
@@ -772,7 +803,7 @@ describe("gate: an async decision log is awaited and fails closed (round 1 D2)",
     const root = tempRoot();
     writeState(root, "r1", STORE, todoStore(S01_ITEMS));
     const logged: GateResult[] = [];
-    const result = await gateOver(
+    const result = await agentGateOver(
       root,
       { taskId: "df-s01", runId: "r1" },
       {
@@ -782,7 +813,8 @@ describe("gate: an async decision log is awaited and fails closed (round 1 D2)",
         },
       },
     ).check({ taskId: "df-s01", runId: "r1" });
-    expect(logged).toEqual([result]);
+    expect(logged).toHaveLength(1);
+    expectAgentProjection(result, logged[0] as GateResult);
     expect(result.accepted).toBe(true);
   });
 });
@@ -883,7 +915,7 @@ describe("gate: round 1 nits", () => {
           },
         }) as never,
     };
-    const result = await createGate({
+    const result = await operatorGate({
       tasks: buildRegistry(builtinTasks(), new Map([["todo-items", family]])),
       reader: fileEvidenceReader(root),
       assignment: { taskId: "df-s01", runId: "r" },
@@ -930,7 +962,7 @@ describe("reader: a run directory or final component swapped around the open, an
 
   async function checkWithHooks(root: string, hooks: Parameters<typeof fileEvidenceReader>[1]) {
     const paths = hostPathsOf(root);
-    const result = await createGate({
+    const result = await operatorGate({
       tasks: buildRegistry(builtinTasks()),
       reader: fileEvidenceReader(root, hooks),
       assignment: { taskId: "df-s01", runId: "r" },
@@ -1096,7 +1128,7 @@ describe("reader: an intermediate component swapped during a walk (TIF-265 follo
     writeState(root, "good", `sub/${STORE}`, todoStore(S01_ITEMS));
     const paths = hostPathsOf(root);
     const check = async (taskId: string, hooks: Parameters<typeof fileEvidenceReader>[1]) => {
-      const result = await createGate({
+      const result = await operatorGate({
         tasks: buildRegistry([...builtinTasks(), nestedEntry()]),
         reader: fileEvidenceReader(root, hooks),
         assignment: { taskId, runId: "r" },
@@ -1204,7 +1236,7 @@ describe("reader: an intermediate component swapped during a walk (TIF-265 follo
     const { root } = raced();
     writeState(root, "ok", STORE, todoStore(S01_ITEMS));
     const gone = `${resolve(root)}-gone`;
-    const result = await createGate({
+    const result = await operatorGate({
       tasks: buildRegistry(builtinTasks()),
       reader: fileEvidenceReader(root, {
         platform: "linux",
@@ -1225,7 +1257,7 @@ describe("reader: an intermediate component swapped during a walk (TIF-265 follo
     async () => {
       const { root } = raced();
       writeState(root, "ok", STORE, todoStore(S01_ITEMS));
-      const result = await createGate({
+      const result = await operatorGate({
         tasks: buildRegistry(builtinTasks()),
         reader: fileEvidenceReader(root, {
           beforeBind: () => unlinkSync(join(root, "ok", STORE)),
@@ -1243,7 +1275,7 @@ describe("reader: an intermediate component swapped during a walk (TIF-265 follo
   it("without the binding (platform darwin) the same unlink still gives verified: the bytes are the ones opened", async () => {
     const { root } = raced();
     writeState(root, "ok", STORE, todoStore(S01_ITEMS));
-    const result = await createGate({
+    const result = await operatorGate({
       tasks: buildRegistry(builtinTasks()),
       reader: fileEvidenceReader(root, {
         platform: "darwin",
@@ -1319,7 +1351,7 @@ describe("reader: an intermediate component swapped during a walk (TIF-265 follo
     async () => {
       const { root } = raced();
       writeState(root, "ok", STORE, todoStore(S01_ITEMS));
-      const result = await createGate({
+      const result = await operatorGate({
         tasks: buildRegistry(builtinTasks()),
         reader: fileEvidenceReader(root, { procFdDir: join(root, "no-such-proc") }),
         assignment: { taskId: "df-s01", runId: "ok" },
@@ -1338,7 +1370,7 @@ describe("reader: an intermediate component swapped during a walk (TIF-265 follo
       const link = `${root}-link`;
       symlinkSync(root, link);
       for (const where of [root, link]) {
-        const result = await createGate({
+        const result = await operatorGate({
           tasks: buildRegistry(builtinTasks()),
           reader: fileEvidenceReader(where),
           assignment: { taskId: "df-s01", runId: "ok" },

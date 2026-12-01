@@ -3,6 +3,8 @@
  * generated README. Deterministic (no timestamps, no paths), so `--check` can rebuild it
  * byte for byte (M2 plan: "re-run the mutation suite and diff against the committed report").
  */
+
+import { loProfileCases, loProfileOracle } from "./lo-profile-subjects.ts";
 import { type OracleReport, runSelfTest, type SelfTestRow } from "./run.ts";
 import {
   calcCases,
@@ -30,6 +32,7 @@ export function buildSelfTest(): SelfTestBundle {
     runSelfTest(calcGateOracle, cases),
     runSelfTest(calcGateXlsxOracle, calcXlsxCases()),
     runSelfTest(writerOracle, writerCases()),
+    runSelfTest(loProfileOracle, loProfileCases()),
   ];
   return {
     schema: REPORT_SCHEMA,
@@ -94,7 +97,12 @@ export function renderReadme(bundle: SelfTestBundle): string {
   push("- **`writer-doc-edit` PASS is not whole-document correctness:** it does not claim");
   push("  collateral, and a collateral corruption verifies on it.");
   push("- Classes marked *not applicable* were not run for that oracle: a CSV has no container,");
-  push("  so `corrupt-byte`, `partial-save` and `missing-main-part` have no CSV form.", "");
+  push("  so `corrupt-byte`, `partial-save` and `missing-main-part` have no CSV form.");
+  push("- **`libreoffice-profile` (the R1 public arm (b) gate oracle) does not claim");
+  push("  collateral:** it judges the task's settings only, and LibreOffice writes unrelated");
+  push("  settings to the same profile, so a collateral corruption verifies on it. Its");
+  push("  container classes (`partial-save`, `missing-main-part`) have no form for one plain");
+  push("  XML file and were not run.", "");
   push("Agent-written oracles and the oracle-authoring cost (the rest of R5) need paid model");
   push("runs; they plug into the same runner (`OracleUnderTest`) and the same bar.", "");
   return lines.join("\n");

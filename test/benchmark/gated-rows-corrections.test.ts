@@ -22,9 +22,11 @@ import {
 } from "../../src/benchmark/gated-rows.ts";
 import { gradeRow } from "../../src/benchmark/grade/row.ts";
 import type { BenchmarkTask } from "../../src/benchmark/taskset.ts";
+import type { GateResult } from "../../src/gate/api.ts";
 import { buildRegistry } from "../../src/gate/gate.ts";
 import { runGatedTrial } from "../../src/gate/gated-trial.ts";
 import { GATE_TOOL } from "../../src/gate/mcp-server.ts";
+import { agentReasons } from "../../src/gate/reasons.ts";
 import type { AgentLaunchPlan } from "../../src/integrity/launch.ts";
 import { newVaultKey, VerdictVault } from "../../src/integrity/vault.ts";
 import { generateFixture } from "../../src/tasks/fixture.ts";
@@ -169,6 +171,7 @@ describe("R1 arm rows record gate.corrections", () => {
   it("a mid-run call with corrections on is STATE_UNREADABLE with no correction", async () => {
     const runId = `run-${T.taskId}-mid`;
     let mid: unknown;
+    const decisions: GateResult[] = [];
     const outcome = await runGatedTrial({
       vault,
       runId,
@@ -177,6 +180,9 @@ describe("R1 arm rows record gate.corrections", () => {
       plan: plan(),
       oracleSources: [join(ROOT, "src/gate/families.ts")],
       corrections: { families: ["calc-record-edit"] },
+      onDecision: (result) => {
+        decisions.push(result);
+      },
       transport: {
         async runAgent(_plan, gate) {
           mid = await gate.check({ taskId: T.taskId, runId, claim: "done" });
@@ -191,7 +197,11 @@ describe("R1 arm rows record gate.corrections", () => {
       accepted: false,
       reasonCodes: ["STATE_UNREADABLE", "CLAIM_RECORDED"],
     });
-    expect((mid as { reasons: string[] }).reasons.join("\n")).toMatch(/no sealed capture yet/);
+    // The agent's mid-run copy carries the codes' lines; the detail is the operator's (H-16).
+    const midReasons = (mid as { reasons: string[] }).reasons;
+    expect(midReasons).toEqual(agentReasons(["STATE_UNREADABLE", "CLAIM_RECORDED"]));
+    expect(midReasons.join("\n")).not.toMatch(/sealed capture/);
+    expect(decisions[0]?.reasons.join("\n")).toMatch(/no sealed capture yet/);
     expect(mid).not.toHaveProperty("corrections");
     if (outcome.status !== "decided") throw new Error("refused");
     expect(outcome.corrections).toBe("on");
