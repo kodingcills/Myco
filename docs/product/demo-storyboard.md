@@ -18,7 +18,8 @@ quotes none.
 | Replay scrubber: frame slider and decision list on the watch page | `src/watch/` ([#715](https://github.com/kodingcills/Myco/pull/715)) | yes |
 | Structured corrections: `myco-gate check --corrections` | `src/gate/` ([#514](https://github.com/kodingcills/Myco/pull/514)) | yes |
 | Re-verify a recorded run: `myco verify` | `src/verify-run/` ([#713](https://github.com/kodingcills/Myco/pull/713)) | yes |
-| Clip export: `myco clip export` (MOCK-watermarked GIF) | `src/watch/clip/` ([#714](https://github.com/kodingcills/Myco/pull/714)) | no (lands with #1019) |
+| Record and replay a demo run: `myco-watch --demo-frames` | `src/watch/` ([#1025](https://github.com/kodingcills/Myco/pull/1025)) | yes |
+| Clip export: `myco clip export` (MOCK-watermarked GIF) | `src/watch/clip/` ([#714](https://github.com/kodingcills/Myco/pull/714), [#1025](https://github.com/kodingcills/Myco/pull/1025)) | yes |
 | One-command setup: `myco init` | `src/setup/` ([#512](https://github.com/kodingcills/Myco/pull/512)) | yes |
 
 The scrubber steps through every frame of a demo run. The `calc-multi-step` watch demo writes
@@ -26,12 +27,16 @@ each run's own decision log and timeline beside its output
 ([#847](https://github.com/kodingcills/Myco/pull/847)), so its frames and decisions are joined:
 run `ms-slip-then-repair-retry` pins call 1 (`refuted`) to frame 5 and call 2 (`verified`) to
 frame 10 of its 11 frames, no call is left unpinned, and the decision-jump buttons step between
-them. The `todo-items` watch demo still writes no timeline until
-[#1019](https://github.com/kodingcills/Myco/issues/1019) lands: for `demo-df-s02` the page says
+them. The `todo-items` watch page is not joined: its demo binds two tasks and the live page
+joins with one, so for `demo-df-s02` the page says
 `replay: frames and decisions not joined (TL_NO_TIMELINE); nothing is pinned`, no decision is
-pinned to a frame, and the decision-jump buttons have no target. The clip export line below is
-still refused with `CLIP_TIMELINE` and writes no GIF: `myco-gate demo` writes no timeline for
-its runs.
+pinned to a frame, and the decision-jump buttons have no target.
+
+`myco-gate demo` and `myco-watch --demo` also record each run under `<out>/replay/<run>/`
+([#1025](https://github.com/kodingcills/Myco/pull/1025)): its SVG frames, the records they were
+drawn from, its `timeline.jsonl` and its own `gate-decisions.jsonl`. From those files the Calc
+run replays joined with both calls pinned (the replay line below), `myco verify` binds to the
+run's own log, and `myco clip export` writes a MOCK-watermarked GIF (mock, not evidence).
 
 ## Operator commands
 
@@ -52,6 +57,8 @@ pnpm exec vitest run test/gate/corrections-loop.test.ts  # exit 0
 mkdir -p "$OUT/project" && "$PWD/bin/myco" init --dry-run --project "$OUT/project"  # exit 0 (1 on Linux without LibreOffice)
 "$PWD/bin/myco" verify ms-slip-then-repair-retry --task calc-ms-demo --mock-evidence "$OUT/calc/evidence" --tasks "$OUT/calc/tasks.json" --no-builtin  # exit 0
 "$PWD/bin/myco" verify ms-slip-then-repair-no-retry --task calc-ms-demo --mock-evidence "$OUT/calc/evidence" --tasks "$OUT/calc/tasks.json" --no-builtin  # exit 1
+"$PWD/bin/myco" verify ms-slip-then-repair-retry --task calc-ms-demo --mock-evidence "$OUT/calc/evidence" --tasks "$OUT/calc/tasks.json" --no-builtin --decision-log "$OUT/calc/replay/ms-slip-then-repair-retry/gate-decisions.jsonl"  # exit 0
+"$PWD/bin/myco" clip export --run ms-slip-then-repair-retry --task calc-ms-demo --from 0 --to 10 --decision-log "$OUT/calc/replay/ms-slip-then-repair-retry/gate-decisions.jsonl" --demo-frames "$OUT/calc/replay" --out "$OUT/clip.gif"  # exit 0
 ```
 
 A refuted verdict exits 1 on purpose: `check` and `verify` exit 0 verified, 1 refuted,
@@ -59,13 +66,20 @@ A refuted verdict exits 1 on purpose: `check` and `verify` exit 0 verified, 1 re
 `.codex/config.toml` and writes nothing; on Linux it exits 1 if headless LibreOffice Calc or
 Python-UNO is missing (it says which), and still writes nothing.
 
-The last two lines re-verify two of the Calc demo's runs from their captured data, outside the
-agent loop: `verified (mock, not evidence): ORACLE_PASS` for the run that retried, and
-`refuted (mock, not evidence): ORACLE_FAIL, TARGET_MISMATCH` for the run that did not. Add
-`--json` for the machine-readable verdict (`"trust":"mock","simulated":true`). Do not add
-`--decision-log "$OUT/calc/gate-decisions.jsonl"`: the demo writes one log shared by all its
-runs, so `verify` answers `uncertain` with `VERIFY_LOG_BINDING`
-([docs/gate/verify-run.md](../gate/verify-run.md)) until #1019 writes a log per run.
+The ninth and tenth lines re-verify two of the Calc demo's runs from their captured data,
+outside the agent loop: `verified (mock, not evidence): ORACLE_PASS` for the run that retried,
+and `refuted (mock, not evidence): ORACLE_FAIL, TARGET_MISMATCH` for the run that did not. Add
+`--json` for the machine-readable verdict (`"trust":"mock","simulated":true`). The eleventh line
+re-verifies the retried run bound to its own decision log and gives the same
+`verified (mock, not evidence): ORACLE_PASS`. Do not pass the shared
+`"$OUT/calc/gate-decisions.jsonl"` as `--decision-log`: it holds every run's calls, so `verify`
+answers `uncertain (mock, not evidence): ORACLE_PASS, VERIFY_LOG_BINDING` and exits 2
+([docs/gate/verify-run.md](../gate/verify-run.md)).
+
+The last line exports the retried run's 11 frames as a GIF from the recorded files and prints
+`wrote a MOCK preview (not evidence)`. Every frame of the GIF carries the `MOCK` watermark; it is
+a preview, not evidence. With the shared log, or without the recorded frames, it prints
+`myco clip: refused: CLIP_TIMELINE`, exits 1 and writes nothing.
 
 **Replay scrubber** (runnable on `main` today; each line keeps serving after
 `demo finished: PASS` until you press Ctrl-C, and the test runs each one, waits for that line,
@@ -82,19 +96,23 @@ drag the slider or use the step buttons to move frame by frame (`ms-slip-then-re
 has 11 frames). The decision list beside it shows each call with its verdict and
 codes. Every frame carries the `MOCK` watermark and the `MOCK · NOT EVIDENCE` band.
 
-**Pending** (do not run on `main`; each line names the issue it needs):
+The `todo-items` watch page's `/clip` route answers 422 `CLIP_TIMELINE`, because that page is
+not joined. The `calc-multi-step` watch page joins its runs, so its
+`/clip/<run>/<from>/<to>.gif` route answers 200 with a MOCK-watermarked preview GIF (mock, not
+evidence); the page has no button for it.
+
+**Replay a recorded run** (runnable on `main` today, after the runnable lines above have
+recorded `$OUT/calc`; it prints `myco watch (read-only): http://127.0.0.1:<port>/` and serves
+until Ctrl-C, and the test runs it, then reads a frame, the run's timeline and a clip):
 
 ```sh
-"$PWD/bin/myco" clip export --run ms-slip-then-repair-retry --task calc-ms-demo --from 0 --to 8 --decision-log "$OUT/calc/gate-decisions.jsonl" --frames "$OUT/calc/guest" --out "$OUT/clip.gif"  # lands with #1019; refused today with CLIP_TIMELINE, no GIF written
+pnpm myco-watch --demo-frames "$OUT/calc/replay" --run ms-slip-then-repair-retry --task calc-ms-demo --decision-log "$OUT/calc/replay/ms-slip-then-repair-retry/gate-decisions.jsonl" --port 0  # serves until Ctrl-C
 ```
 
-Today this line prints `myco clip: refused: CLIP_TIMELINE`, exits 1 and writes nothing:
-`myco-gate demo` writes no frames or `timeline.jsonl` for the clip to read. The `todo-items`
-watch page's `/clip` route answers 422 `CLIP_TIMELINE` for the same reason. The
-`calc-multi-step` watch page joins its runs, so its `/clip/<run>/<from>/<to>.gif` route answers
-200 with a MOCK-watermarked preview GIF (mock, not evidence); the page has no button for it.
-#1019 makes `myco-gate demo` write them; its flags may differ from this line, and this line is
-updated when it lands.
+It serves the recorded run read-only, drawing each frame again from its record. The replay is
+joined like the live Calc page: call 1 (`refuted`) is pinned to frame 5 and call 2 (`verified`)
+to frame 10 of its 11 frames, no call is left unpinned, and its `/clip` route answers 200 with a
+MOCK-watermarked preview GIF (mock, not evidence).
 
 `myco init` without `--project` configures the current directory; run from the Myco checkout,
 it would wire the gate into the checkout itself. Keep `--project` (or run it from your project
@@ -130,10 +148,10 @@ Total: 6 + 12 + 14 + 12 + 12 + 12 + 10 + 12 = 90 seconds.
   Say "with corrections switched on" in beat 5.
 - **No numbers.** The demo prints mock counts (for example `retry 2/3, no retry 1/3`). They
   are not results; keep them off screen or label them mock.
-- **Pinned replay on the Calc demo only, and no clip yet.** Until #1019 lands, the `todo-items`
+- **Pinned replay on the Calc demo only, and the clip is a MOCK preview.** The `todo-items`
   scrubber pins no decision to a frame (`TL_NO_TIMELINE`), so do not narrate "jump to the
-  decision" in beats 2–3, and the clip export is refused (`CLIP_TIMELINE`), so do not show a
-  demo GIF. `myco verify` re-checks mock captured data: its
+  decision" in beats 2–3. The exported GIF carries the `MOCK` watermark on every frame: show it
+  only as a mock preview, never as a result. `myco verify` re-checks mock captured data: its
   verdicts read `(mock, not evidence)` and are not results.
 - **No product beyond the gate.** Say "first piece"; do not show or promise pricing, hosting
   or accounts.

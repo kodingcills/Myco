@@ -27,16 +27,15 @@ import { dirname, join } from "node:path";
 import type { AppState } from "../core/state.ts";
 import { FakeSpreadsheetApp } from "../fake/app.ts";
 import { dataRowsForSeed, FIXTURE_COLUMNS } from "../tasks/fixture.ts";
-import { TIMELINE_FILE } from "../watch/frames.ts";
 import type { GateResult } from "./api.ts";
 import { type CellEdit, documentCsv } from "./calc-document.ts";
 import {
   appendedSince,
   type DemoTrial,
   openBoundGate,
+  replayFiles,
   sizeOf,
   TrialRecorder,
-  type TrialReplayFiles,
 } from "./demo.ts";
 import type { CalcMultiStepSpec } from "./families.ts";
 import { type MultiStepTrialRecord, runMultiStepTrial } from "./multistep.ts";
@@ -206,13 +205,8 @@ export interface MsDemoOptions {
   readonly replayDir?: string;
 }
 
-/** The two files a trial's own record is written to under `replayDir`. */
-export function replayFiles(replayDir: string, runId: string): TrialReplayFiles {
-  return {
-    log: join(replayDir, runId, "gate-decisions.jsonl"),
-    manifest: join(replayDir, runId, TIMELINE_FILE),
-  };
-}
+/** The two files a trial's own record is written to under `replayDir` (shared with the todo demo). */
+export { replayFiles };
 
 export async function runMultiStepMockDemo(options: MsDemoOptions = {}): Promise<MsReport> {
   const outDir = options.outDir ?? mkdtempSync(join(tmpdir(), "myco-gate-ms-demo-"));
