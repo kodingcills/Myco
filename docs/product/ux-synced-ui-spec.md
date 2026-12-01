@@ -1,693 +1,999 @@
-# Human-agent synced desktop UI: research and spec (#1073)
+# Myco product surface: prompt to verified desktops (UX spec v2, #1073)
 
-Status: **draft for Tiffany's review.** Tier 0. No builder starts until Tiffany has reviewed
-this spec (#1073). It changes no code, no gate, no grader, no evidence rule and no test.
+Status: **draft v2 for Tiffany's review.** Tier 0, docs only. No builder starts until Tiffany
+has reviewed this spec (#1073). It changes no code, no gate, no grader, no evidence rule and no
+test.
 
-Purpose: Track UX (M2 product surface). Today a user gets a CLI and the plain `myco watch` page:
-one run, one desktop, read-only. M2 needs a product surface where the human and the agent see
-and act on the same live desktops, and the gate's and the policy's decisions are visible and
-steerable as they happen.
+Purpose: Track UX (M2 product surface). Today a user gets a CLI and the read-only `myco watch`
+page: one run, one desktop. M2 needs a product people actually use. A researcher or engineer
+types a goal. Myco plans it, gets the right number of desktops, runs agents on them in
+parallel, shows them live, lets the human step in, and hands back a result it has checked, with
+the evidence. It has to be fast.
 
-Binding context. [`docs/design/gui-spec.md`](../design/gui-spec.md) is the locked visual and
-interaction spec for every human-facing surface. This document extends it (its **Now** mode,
-journeys J4 to J6 and §9's deferred list). It does not replace it. Where the two meet, gui-spec
-wins, and every deviation is listed in §11 for sign-off.
+v2 rebuilds the v1 draft (`0eff0258`) around Tiffany's seven steers on #1073 (comments
+7305295358, 7305333611, 7305352809, 7305392477, 7305411618, 7305536634, 7305651477). The v1
+research, wireframes, override-as-record design and integrity rules are kept, shortened and
+moved behind the walkthroughs. §0.2 maps each steer to the section that answers it.
 
-Contents: 1 what exists today · 2 research (Q1) · 3 key screens and wireframes · 4 shared
-control and inline decisions (Q2) · 5 override as a record (Q2) · 6 many desktops (Q3) · 7 CLI
-to GUI (Q4) · 8 speed (Q5) · 9 phased plan · 10 open questions for Tiffany · 11 gui-spec
-deviations · 12 follow-ups.
+## 0. How to read this
+
+### 0.1 Labels
+
+- **[ON MAIN]** `path:line`: the capability exists on `origin/main` at `526ad284`, at that line.
+- **[NEW]**: not on main. Either nothing exists, or it exists only in an open PR (named).
+- **[OPEN PR #n]**: built or written in PR #n, which is open and not merged. Treated as [NEW] for
+  planning.
+- Numbers: **measured** (here, or in the cited committed record), **estimated** (arithmetic or
+  a vendor claim, said which), or **unknown**. No number is guessed.
+- **UNVERIFIED**: an outside claim I could not read in its primary text (reason given).
+
+### 0.2 The seven steers, and where each is answered
+
+| # | Steer (#1073 comment) | Answered in |
+|---|---|---|
+| 1 | Open with personas, how Myco is invoked with one diagram, 3-4 screen-by-screen walkthroughs; every feature traces to a step (7305295358) | §1, §2, §3; trace table §3.5 |
+| 2 | Myco runs and steers desktops; verification is one built-in part; label [ON MAIN] / [NEW] (7305333611) | §2.1, §2.3, every walkthrough step |
+| 3 | How Myco sees the screen (7305352809) | §6 |
+| 4 | Build on gui-spec, ui-prompt-template, tokens, dev-surface-decision; Developer API with an SDK example (7305392477) | §10 (keep / change / supersede), §7 (SDK) |
+| 5 | Prompt-to-desktops is walkthrough #1 and the spine; Speed budget; speed as its own P0 track (7305411618) | §3.1, §8, §11 |
+| 6 | Task breakdown (planner) with an audit of main and prior art (7305536634) | §5 |
+| 7 | Right-sizing and a Resource governor; show it beats naive fan-out (7305651477) | §5.7, §8.4 |
+
+Contents: 1 personas · 2 what Myco is and how it is invoked · 3 walkthroughs · 4 screens and
+interaction spec · 5 task breakdown (planner) and resource governor · 6 how Myco sees the screen
+· 7 developer API · 8 speed budget · 9 prior art (supporting evidence) · 10 what this keeps,
+changes or supersedes in the existing design docs · 11 phased plan · 12 open questions for
+Tiffany · 13 follow-ups.
 
 ---
 
-## 1. What exists today (the base this builds on)
+## 1. Who uses Myco
 
-Two human-facing surfaces exist, and they do not share code.
+Three personas. The GUI is built for the first; the other two use the same engine through other
+doors.
 
-| Piece | Where | What it gives the UI | Limit for this spec |
+| | **Maya, applied researcher / engineer** (primary GUI user) | **Theo, agent developer** | **Priya, eval and ops lead** |
 |---|---|---|---|
-| Offline viewer (React) | `viewer/src/` (`App.tsx`, `Proof.tsx`, `Scrubber.tsx`, `StepList.tsx`, `Inspector.tsx`, `VerdictBar.tsx`) | gui-spec v0: Proof and Why modes, VerdictBadge, Scrubber, Inspector. Measured budgets in `viewer/PERF.md` | **Now** mode is omitted (`viewer/DEVIATIONS.md`, Stage 2: "Now is omitted per §9"). No live data |
-| Live watch page | `src/watch/server.ts`, `src/watch/page.ts`, CLI `src/watch/cli.ts` | Frames plus the gate timeline, live over SSE (`/api/events`, `src/watch/server.ts:531`); the replay join (`/timeline/<run>`); MOCK clip (`/clip/...`); pilot view | Read-only by design: every non-GET is 405 (`src/watch/server.ts:494`). Loopback only (`src/watch/server.ts:242`). State polled every 250 ms (`src/watch/server.ts:474-481`). Frames are files, not a stream |
-| Gate | `myco.gate/v1`, `docs/gate/api.md:10-19` | `verified` / `refuted` / `uncertain` with reason codes; decision log the watch page tails | Takes `taskId`, `runId`, `claim` only. **Nothing in this spec adds an input** |
-| Policy (track O) | `src/policy/`, `docs/policy/guardrails.md:12-25` | Per action: `allow` / `deny` / `require-approval`, decided on the host before the action is forwarded; host log `myco.policy.log/1` (`guardrails.md:197-205`) | The agent sees only codes and an opaque id (`guardrails.md:21-23`) |
-| Irreversible-action classifier | `guardrails.md:239-357` | Classes such as send, delete, overwrite, or `uncertain` when the host cannot tell; `irreversible-hold` rule maps to `require-approval` | This is the "uncertain" a human should see inline |
-| Human handoff (track N) | `src/handoff/`, `docs/handoff/protocol.md` | Broker per trial; agent channel with no resolve verb; pause gate (no action forwarded while a handoff is open, `protocol.md:72-76`); operator endpoint `GET /handoff/v1/pending`, `POST /handoff/v1/resolve` with `via: "watch-view"` already in the enum (`src/handoff/protocol.ts:37`); outcomes `approve` / `reject` / `fixed-it`; fail-closed timeout (`protocol.md:115-128`) | The operator handler is not yet mounted in the watch page (`protocol.md:179`, TO FILE). Handoff sources are only `agent` and `policy` (`src/handoff/protocol.ts:34`) |
-| Handoff snapshots | `src/handoff/snapshot.ts:1-25` | Host-side, content-addressed document bytes **pre** (handoff opens, before the human is notified) and **post** (handoff closes, before the pause gate clears); any difference is a human's change | Document bytes, not the screen |
-| Assistance labels | `src/handoff/protocol.ts:104-109`, `docs/handoff/protocol.md:159-171` | `unassisted` / `human-gated` / `assisted`, recomputed from entries, never trusted; R1 refuses the last two (`src/handoff/evidence.ts:117`) | Already the rule this spec relies on |
-| Run trust and MOCK watermark | `src/watch/run-trust.ts:42-43`, `docs/gate/watch.md:186-188` | `MOCK` and `MOCK · NOT EVIDENCE` on every frame unless a verified real-run record names the run; no flag can | Kept as is |
-| Desktops | `src/desktops/backend.ts:104-114`, `docs/product/linux-scale.md:78-99` | `create` / `run` / `capture` / `destroy`; reset is destroy plus restore from a warm snapshot | **No fork, no screen stream, no input channel** in the interface |
-| Document checkpoints (track K) | `src/recovery/tools.ts:5-8` | `checkpoint_take`, `checkpoint_restore`, `snapshot_restore_start` of the guest document | Document-level only, not a desktop fork |
-| Fleet runner (track L) | `src/desktops/fleet.ts:122` (`runFleet`) | N isolated desktops with contamination checks | Batch, no live view |
-| CLI | `bin/myco:20-65` | `test`, `watch`, `clip`, `verify`, `init`; `myco` with no argument prints help and exits 1 (`bin/myco:39-60`) | No `myco` → UI |
-| Operator surfaces in the vision | `docs/product/vision.md:44-56` | Job board, commit-gate approval queue, live view with intent overlay, takeover and multiple cursors, debugger, time travel, lineage canvas | Vision warns: "UI scope swallowing the core" (`vision.md:56`) |
-
-Two facts shape everything below:
-
-1. **"Gate decision" means two different things.** The completion gate's verdict
-   (`verified` / `refuted` / `uncertain`) is computed from persisted bytes after the agent
-   stops. No human can approve or override it. The policy's per-action decision (`allow` /
-   `deny` / `require-approval`) happens while the agent works, and `require-approval` is the one
-   place a human decides. The issue's "allow / block / uncertain" maps to the policy: allow =
-   `allow`, block = `deny`, uncertain = `require-approval` (which includes the irreversible
-   classifier's `uncertain`). §4.4 shows both, kept visually apart.
-2. **The watch page is read-only on purpose, and stays read-only.** Every control in this spec
-   goes through a separate operator channel built like the handoff operator endpoint
-   (loopback, operator token, Origin allow-list, `docs/handoff/security.md:28-48`). The agent
-   has no route to it.
+| Who | Works on data and documents all day; not an infrastructure person. Uses Claude daily | Builds agents with Claude Code or the Agent SDK; wants desktops his agent can drive and a verdict he can trust | Runs batches of desktop tasks on a shared Linux box and reports results that must stand up |
+| Job to be done | "Collect these figures from 12 spreadsheets into one sheet, and tell me it is right" | "Give my agent a fresh desktop from code, let it act, and tell me if it really finished" | "Run 40 tasks overnight on this host without wrecking it, and show me which results are evidence" |
+| What she / he types | A prompt in the GUI | `@myco/sdk` calls, or an MCP config in Claude Code | A schedule or a batch, then reads the results in the GUI |
+| What matters most | Speed to a correct answer; seeing what the agents do; stepping in when one is stuck | A small API; the same contract as the agent's MCP tools | Right-sizing, host headroom, honest labels (MOCK, assisted, simulated never evidence) |
+| Walkthroughs | W1, W2, W3 | W4 (and W1 to watch his run) | W1 (governor, results), W3 |
 
 ---
 
-## 2. Research: what the best existing tools do (Q1)
+## 2. What Myco is, and how it is invoked
 
-### 2.1 Method and what could not be checked
+### 2.1 The mental model
 
-Checked on 2026-12-01 against each project's default branch (`main`), by fetching the file from
-`raw.githubusercontent.com`. Line numbers refer to the file as fetched that day. Quotes are
-exact.
+**Myco is the system that runs and steers agent desktops.** You give it a goal, or your agent
+calls it. It:
 
-**Blocked.** This sandbox's egress proxy refused every product-docs host I tried. The proxy
-reported each as `connect_rejected, HTTP 403 (the egress proxy refused the connection; a refusal
-most often means that the host is not allowed for this session ...)`: `docs.browserbase.com`,
-`docs.devin.ai`, `tldraw.dev`, `docs.smith.langchain.com`, `www.braintrust.dev`, and
-`openai.com` (no response). Per the standing rules I did not retry or route around the block.
-So every closed product with no public source repository is **UNVERIFIED** below: OpenAI
-Operator and ChatGPT agent, Devin, Manus and Figma. So are any open products' behaviours that
-appear only on their docs sites. Nothing in this spec depends on an UNVERIFIED claim. Those rows
-show what to check once a human can open the pages.
+1. **plans** the goal into sub-tasks, each with a done-condition it can check [NEW];
+2. **gets desktops**: decides how many are worth it (often 1 to 3), reuses warm ones first, and
+   boots fresh, isolated ones when needed [NEW for the decision; boot and isolation ON MAIN,
+   below];
+3. **runs agents** on them in parallel and **drives every action through its own host-side
+   policy**, so a risky action waits for a human [ON MAIN `docs/policy/guardrails.md:12-25`];
+4. **checkpoints** as it goes and **detects a wrong step** the moment a checkpoint fails
+   [ON MAIN for Calc multi-step: `src/gate/multistep.ts`, `docs/gate/api.md:833-866`];
+5. **corrects and retries from the last good checkpoint**, or hands the desktop to a human, or
+   forks a new branch [retry ON MAIN `docs/gate/api.md:858-866`; handoff ON MAIN
+   `src/handoff/`; fork NEW];
+6. **proves the outcome**: its gate reads the saved result, not the agent's word, and returns
+   verified, refuted or uncertain, with the evidence [ON MAIN `docs/gate/api.md:3-5,10-19`].
 
-### 2.2 Comparison table
+Verification is step 6 and is built into steps 4 and 5. It is not the whole product. The tagline
+`bin/myco:40` ("Verified GUI test runner for desktop coding agents") undersells this and should
+change [NEW, F11].
 
-| Tool | How the human takes over and hands back | How agent actions are shown | What breaks, or the gap for Myco | Source and status |
-|---|---|---|---|---|
-| **Anthropic computer-use demo** | A button flips the noVNC iframe between view-only and control by rewriting its URL: `src="http://127.0.0.1:6080/vnc.html?&resize=scale&autoconnect=1&view_only=1&reconnect=1&reconnect_delay=2000"`, and the click handler does `vncIframe.src = currentSrc.replace("view_only=1", "view_only=0")`, labelled `Toggle Screen Control (On)`. Hand-back is the same toggle | "the combined interface that includes both the agent chat and desktop view" at `localhost:8080`; desktop alone at `localhost:6080/vnc.html` | The agent is not told when the human takes control: the toggle only reloads the viewer, so both drive one pointer. The README says the parts are "weakly separated: the agent loop runs in the container being controlled by Claude, can only be used by one session at a time" | `computer-use-demo/README.md:34,140-148`; `computer-use-demo/image/static_content/index.html:36-68`, [github.com/anthropics/claude-quickstarts](https://github.com/anthropics/claude-quickstarts/tree/main/computer-use-demo). **Verified** |
-| **E2B Desktop** | Stream URL with or without input: `url = desktop.stream.get_url(view_only=True)` under the comment "Get stream URL and disable user interaction"; optional `require_auth=True` "Require authentication with an auto-generated key" | A stream of the whole desktop or one window: "if not provided the whole desktop will be streamed" | "There can be only one stream at a time"; "You need to stop the current stream before streaming another application". No notion of who holds control | `README.md:70-82,137-138,167-184`, [github.com/e2b-dev/desktop](https://github.com/e2b-dev/desktop). **Verified** |
-| **Cua (Spaces, Driver)** | "Multiplayer. You and your agents work on the same desktop, each with your own cursor. Step in to make a choice, then hand the desktop back." Keyboard: "once you click the stream it has the keyboard ... Press and release Control+Option, or click outside the stream, to give Command shortcuts back to the Mac" | Agent input without taking the human's pointer: "Background delivery lets agents work without moving your pointer or taking focus when the app and platform support it"; Driver "drives native macOS apps without stealing focus". A drawn agent cursor: "a colored pointer with a white outline over a soft, cursor-shaped glow in the same session color ... Named sessions receive a stable fill from the built-in session palette, so concurrent agents remain visually distinct" | Background delivery holds only "when the app and platform support it". No verification or commit step (also `vision.md:66`). How hand-back and arbitration work beyond the README text is UNVERIFIED (`cua.ai/docs` not fetched) | `README.md:74,95`; `apps/cua-spaces-macos/README.md:26-33`; `libs/cua-driver/README.md:3`; `libs/cua-driver/docs/cursor-themes.md:3-14`, [github.com/trycua/cua](https://github.com/trycua/cua). **Verified** (README level) |
-| **Browserbase live view** | Live URLs from `GET /v1/sessions/${id}/debug`: `debuggerFullscreenUrl`, `debuggerUrl`, per-page `pages[]`, `wsUrl`; "Time-to-live of the generated live view URLs, in seconds. If omitted, the URLs expire with the session, up to a maximum of 21600 seconds (6 hours)" | Per-page live views (`pages: Array<SessionLiveURLs.Page>`) | Whether the live view accepts input, and how takeover is arbitrated, is in docs I could not fetch: **UNVERIFIED**. Control rests on a bearer URL | `src/resources/sessions/sessions.ts:86-100,168-176,573-576`, [github.com/browserbase/sdk-node](https://github.com/browserbase/sdk-node). **Verified** (API shape only) |
-| **Steel** | **UNVERIFIED** (docs.steel.dev not fetched) | "Debugging Tools: Built-in request logging, plus a UI to watch sessions live and replay them"; "the UI at http://localhost:3000/ui" | Takeover semantics UNVERIFIED | `README.md:53,96`, [github.com/steel-dev/steel-browser](https://github.com/steel-dev/steel-browser). **Verified** (README level) |
-| **Scrapybara** | No takeover API in the SDK. `pause()` and `resume(timeout_hours=...)` pause the instance itself (they return `StopInstanceResponse` / `GetInstanceResponse`) | `get_stream_url()` on an instance | "Pause" stops the machine. It is not a co-drive pause. Product status today: **UNVERIFIED** | `src/scrapybara/client.py:555-560,850-866`, [github.com/scrapybara/scrapybara-python](https://github.com/scrapybara/scrapybara-python). **Verified** (SDK only) |
-| **OpenAI Operator / ChatGPT agent** | Reported "take over" mode where the user drives the agent's browser and hands back | Reported narrated steps beside the browser | **UNVERIFIED**: openai.com refused. To check: the Operator announcement and the ChatGPT agent help article | **UNVERIFIED** |
-| **Devin** | Reported IDE, shell and browser panes the user can step into | Reported plan and step list beside the panes | **UNVERIFIED**: docs.devin.ai refused | **UNVERIFIED** |
-| **Manus** | Reported "Manus's Computer" side window with replay and takeover | Reported step list with live screen | **UNVERIFIED**: not fetched | **UNVERIFIED** |
-| **tldraw** | n/a (canvas, not desktops) | "a feature-complete infinite canvas engine"; "Multiplayer — self-hostable real-time collaboration with `@tldraw/sync`". Follow mode: `startFollowingUser(userId)` "Start viewport-following a user", and any camera move stops it (`setCamera`: "// Stop following any user ... this.stopFollowingUser()"). Level of detail: `getEfficientZoomLevel()` "returns the debounced zoom level ... to avoid expensive re-renders during camera movements"; `getCulledShapes()` "Get culled shapes (those that should not render)" | Built for drawn shapes, not N live video tiles. Density limits for live media: UNVERIFIED | `README.md:25-27`; `packages/editor/src/lib/editor/Editor.ts:3278-3294,3647-3653,4535-4547,5808-5815`, [github.com/tldraw/tldraw](https://github.com/tldraw/tldraw). **Verified** |
-| **Figma infinite canvas** | n/a | Reported multiplayer cursors and "follow" (observation) | **UNVERIFIED**: not fetched | **UNVERIFIED** |
-| **LangSmith trace UI** | n/a | "A _run_ represents a single unit of work ... you can think of a run as a span"; "A _trace_ is a collection of runs for a single operation"; trace shape "Tree of runs". Human input is a separate record: "_Feedback_ allows you to score an individual run ... Each feedback entry consists of a tag and a score, and is bound to a run by a unique run ID" | The UI itself (waterfall, panes) is UNVERIFIED: docs site refused; the concept page is from the docs source repo | `src/langsmith/observability-concepts.mdx:32,36,56-58,86`, [github.com/langchain-ai/docs](https://github.com/langchain-ai/docs). **Verified** (concepts only) |
-| **Braintrust trace UI** | n/a | The SDK README says only: "Core JavaScript/TypeScript SDK for logging, tracing, and evals." gui-spec's "select a row → Details / Raw tabs" reference (`gui-spec.md:31`) is not re-checked here | UI **UNVERIFIED**: braintrust.dev refused | `README.md:47`, [github.com/braintrustdata/braintrust-sdk](https://github.com/braintrustdata/braintrust-sdk). SDK verified, UI **UNVERIFIED** |
-
-### 2.3 Three patterns to copy
-
-1. **View-only by default; control only by an explicit act** (Anthropic demo `view_only=1`, E2B
-   `view_only=True`). Myco fixes the demo's flaw: taking control **closes the pause gate first**
-   (`docs/handoff/protocol.md:72-76`), so the agent's next action waits. The human never fights
-   the agent for one pointer.
-2. **A separate, labelled agent cursor, plus "step in, hand back"** (Cua: "each with your own
-   cursor. Step in to make a choice, then hand the desktop back"; a session-coloured agent
-   pointer). Myco draws the agent's cursor and its proposed target as an overlay from the
-   action the policy already judged (`guardrails.md:157-160`). It never draws from the agent's
-   prose.
-3. **Human input is its own record, bound to the run, never an edit of the result** (LangSmith
-   feedback "bound to a run by a unique run ID"). Myco already does this for handoffs
-   (`myco.handoff.log/1`, pre/post snapshots, assistance labels). §5 extends it to takeover and
-   to a verdict dispute, and the verdict is never touched.
-
-Two mechanics are also adopted, from tldraw: follow mode that any manual camera move breaks
-(`Editor.ts:3647-3653`; it matches gui-spec's `Follow live ⌘L`, `gui-spec.md:189`), and
-culling plus a debounced zoom level for level of detail (`Editor.ts:3278-3294,5808-5815`).
-
-### 2.4 Three patterns to avoid
-
-1. **A control toggle the agent does not know about.** The Anthropic demo's toggle rewrites the
-   iframe URL and nothing else (`index.html:48-68`), so human and agent drive one pointer at
-   once. In Myco every takeover goes through the broker and the pause gate.
-2. **One stream per sandbox, or one stream at a time** ("There can be only one stream at a
-   time", E2B `README.md:71`). A canvas of N desktops needs many cheap, low-rate thumbnail
-   streams plus one full-rate focus stream (§6, §8).
-3. **Control by bearer URL alone.** Long-lived live-view links (up to 6 hours, Browserbase
-   `sessions.ts:573-576`) and optional stream auth (E2B `require_auth`) make the link the whole
-   security model. Myco's control channel is loopback, operator-token, Origin-checked and
-   unreachable from the agent (`docs/handoff/security.md:18-48`). Watching stays the read-only
-   watch page.
-
-Also not copied: "pause" meaning "stop the machine" (Scrapybara `pause()` returns
-`StopInstanceResponse`). Myco's pause holds the agent's actions while the desktop stays live.
-
----
-
-## 3. Key screens and wireframes
-
-### 3.1 Key screens
-
-| # | Screen | gui-spec home | Phase |
-|---|---|---|---|
-| S1 | First run: the mock demo opens itself, guided strip | Open screen (§2.11) plus Now | P0 |
-| S2 | **Co-drive, one desktop**: live frame, agent cursor and intent, decision rail | **Now** mode (J4) | P0 |
-| S3 | Inline approval: a `require-approval` card in the decision rail | Now, decision rail | P0 |
-| S4 | Human driving: takeover state, hand-back | Now | P0 |
-| S5 | Proof after a helped run: verdict plus the intervention record | **Proof** mode | P0 |
-| S6 | Canvas at 1 to 10 nodes: lineage tree of live desktops, fork and retry edges | new: **Canvas** view | P1 |
-| S7 | Pixel zoom: one frame at 1:1 with action and target overlay | Inspector › Detail lightbox (§2.9) | P1 |
-| S8 | Fleet, 100 or more nodes: grouped status grid plus the needs-human queue | new: **Fleet** view | P2 |
-
-### 3.2 S2: co-drive one desktop (Now mode)
+### 2.2 One diagram
 
 ```
-┌─ myco ─ run ms-slip-then-repair-retry ──────────────────────────── [?] ┐ App bar 40
-├─ ● Running   Edit three cells and save           calc-ms-demo · +34.2s ┤ Verdict Bar 72
-│  MOCK · NOT EVIDENCE                        1 Now  2 Why  3 Proof  4 Canvas│ (MOCK run)
+             you (GUI / CLI)                    your own agent (Claude Code, SDK script)
+                   │  a goal, approvals,                 │  MCP tool calls
+                   │  take over, fork                    │  (act, observe, verify)
+                   ▼                                     ▼
+ ┌──────────────────────────────── MYCO (runs on your machine or a host you point it at) ─┐
+ │  planner ─► resource governor ─► desktop pool (warm first, boot if needed)              │
+ │     │            "using 3 desktops because ..."                                         │
+ │     ▼                                                                                   │
+ │  agents ──► policy (allow / deny / hold for you) ──► desktop ──► checkpoints            │
+ │                       │                                             │                   │
+ │                       ▼                                             ▼                   │
+ │              hold card for you                       wrong step? retry from checkpoint, │
+ │                                                      or hand to you, or fork            │
+ │  gate: reads the SAVED result ──► verified / refuted / uncertain + evidence bundle      │
+ └─────────────────────────────────────────────────────────────────────────────────────────┘
+                   │                                     │
+                   ▼                                     ▼
+        desktops (Linux containers today,       result + evidence: verdict, what was read
+        microVMs later, one Windows VM)         (hashes), decisions, who helped, timings
+```
+
+The agent never talks to a desktop directly. It talks to Myco's tools, and Myco owns the desktop,
+the policy, the checkpoints and the verdict. The human talks to Myco through an operator channel
+that the agent cannot reach (`docs/handoff/security.md:28-48`, ON MAIN for handoffs).
+
+### 2.3 How you start it (four doors, one engine)
+
+| Door | How it starts | Who | Today |
+|---|---|---|---|
+| **GUI** | `myco` in a terminal opens the app on a TTY; or `myco ui` | Maya, Priya | [NEW]. Today `myco` with no argument prints help and exits 1 (`bin/myco:39-60`). A read-only watch page exists: `myco watch` [ON MAIN `bin/myco:23-25`, `src/watch/server.ts:494`] |
+| **CLI** | `myco run "<goal>"`, `myco watch`, `myco verify`, `myco fork` | all | `test`, `watch`, `clip`, `verify`, `init` [ON MAIN `bin/myco:20-38`]; `run "<goal>"` and `fork` [NEW] |
+| **MCP in Claude Code / Codex** | `myco init` writes the MCP config; the agent then calls Myco's tools | Theo | `myco init` writes the `myco-gate` config [ON MAIN `bin/myco:32-38,50-51`]. The runtime's tools are served by `myco-rt-mcp` [ON MAIN `runtime/crates/myco-rt-mcp/src/main.rs:262-346`]; adding it to `init` [NEW] |
+| **SDK** | `import { Myco } from "@myco/sdk"` | Theo | [NEW]: no package on main. Decided shape: wraps `myco-rt-mcp` over stdio (`docs/product/dev-surface-decision.md:11-14`). §7 |
+
+All four doors call the same host operations. The GUI has no private path (gui-spec §10,
+`docs/design/gui-spec.md:373-380`).
+
+### 2.4 What exists on main that the walkthroughs stand on
+
+| Piece | Where on main | Used in |
+|---|---|---|
+| Disposable desktops: create / run / capture / destroy | `src/desktops/backend.ts:104-114` | W1 step 4 |
+| Pool of N isolated desktops, each gated, contamination-checked, with host admission caps | `src/parallel/pool.ts:1-30`, `src/parallel/caps.ts:1-16,77-83` | W1 steps 3-5 |
+| Recursive orchestration: a planner agent spawns gated workers within hard limits; a worker counts as done only when the gate verified it | `src/orchestrate/orchestrator.ts:1-21,179-188,593-623`, `src/orchestrate/limits.ts:20-46` | W1 steps 3, 5 |
+| Scheduled and triggered runs through the same gated path | `src/schedule/scheduler.ts:1-30`, `src/schedule/executor.ts:1-13` | Priya, W1 variant |
+| Runtime MCP tools: create, observe, observe_screenshot, act, evidence, read_file, write_file, launch/kill/relaunch_process, reset, destroy | `runtime/crates/myco-rt-mcp/src/main.rs:265-346`, pinned by the test at `:830-850` | W1 step 5, W4 |
+| Gate `myco.gate/v1`: verdict from persisted bytes; five oracle families | `docs/gate/api.md:10-19`; `src/gate/families.ts:453-457`; `src/gate/gate.ts:64-80` | W1 steps 5-8 |
+| Multi-step checkpoints and one retry from the last verified checkpoint | `src/gate/multistep.ts`; `docs/gate/api.md:833-866` | W1 step 6 |
+| Document checkpoints the agent can take and restore | `src/recovery/tools.ts:5-12` | W1 step 5, W3 |
+| Host policy per action; irreversible-action classifier | `src/policy/`, `docs/policy/guardrails.md:12-25,239-357` | W1 step 7 |
+| Human handoff: broker, pause gate, operator endpoint, pre/post snapshots, assistance labels | `src/handoff/` (`protocol.ts:34-37,104-109`, `operator-server.ts:89`, `snapshot.ts:1-25`, `agent-server.ts:25`); `docs/handoff/protocol.md:72-76,115-128` | W1 step 7, W2 |
+| Read-only live watch page (frames + gate timeline over SSE) and MOCK run trust | `src/watch/server.ts:494,531`; `src/watch/run-trust.ts:42-43` | W1 steps 4-8 |
+| React viewer with Proof and Why modes | `viewer/src/` (`Proof.tsx`, `Scrubber.tsx`, `Inspector.tsx`, `VerdictBar.tsx`) | W1 step 8 |
+| Re-verify a recorded run; MOCK clip export | `bin/myco:26-31` | W1 step 9 |
+
+What is **not** on main, and what the walkthroughs need: a prompt box, a planner that turns a
+free-text goal into sub-tasks with done-conditions, a resource governor that sizes from live host
+capacity, warm reuse, a live frame stream and input path, desktop fork, the operator channel
+mounted beside the watch server (`docs/handoff/protocol.md:179`), and the SDK.
+
+---
+
+## 3. Walkthroughs, screen by screen
+
+Each step says what is on screen, what the user does, what Myco does, and the label. Screen ids
+(S1 to S8) point to §4.
+
+### 3.1 W1 (the spine): "Collect Q3 prices from 12 supplier sheets"
+
+Maya has 12 supplier price sheets (`.xlsx`) in `~/inbox/q3`. She wants one summary sheet:
+supplier, SKU count, average unit price, and a flag on any price above list. Laptop: 8 cores,
+16 GiB, her own apps running.
+
+| Step | On screen | User does | Myco does | Label |
+|---|---|---|---|---|
+| 1. Open | **S1 Home**: a prompt box (focus on load), recent runs below, one capacity line: `This Mac: up to 3 desktops (keeping 40% CPU and 6 GiB free for you)` | Types `myco` in a terminal (or opens the app) | Starts the local host service and the UI on loopback; reads live CPU, RAM, disk and load | GUI and capacity line [NEW]; loopback-only serving pattern [ON MAIN `src/watch/server.ts:242`] |
+| 2. Ask | Prompt box with the goal; the folder dropped on it shows as a chip `~/inbox/q3 (12 files, read-only)` | Types the goal, drops the folder, presses `⌘⏎` | Grants the folder read-only; nothing runs yet | [NEW]; read grant mirrors `create {read_root}` [ON MAIN `main.rs:265-275`] |
+| 3. Plan | **S2 Plan review** (a few seconds later): a node graph. `inventory (1)` → `extract ×12` → `merge (1)` → `final check`. Each node shows its done-condition in words and in machine form, e.g. `extract: acme.xlsx → row {supplier, skuCount, avgPrice, overList} equals the oracle's recompute from acme.xlsx`. Header: `Using 3 desktops because: 12 independent extracts of ~1 min each; this Mac can safely run 3; a 4th would cost your apps CPU. 9 extracts queue.` Desktop count stepper `1 2 [3]` (4+ disabled, tooltip: the cap and why) | Reads the plan; may edit a node's instruction or done-condition, delete a node, or change the desktop count within the cap; presses **Run** (`⏎`) | Decomposes the goal (§5), compiles each done-condition to a host-side check, sizes the run (§5.7). Nothing is sealed until Run | Planner, done-condition compiler, governor [NEW]. Orchestrator admission against hard limits [ON MAIN `orchestrator.ts:593-623`] |
+| 4. Desktops up | **S3 Run canvas**: three desktop tiles appear left to right, each `booting → ready 0.9 s` then a live thumbnail; the plan graph sits above them, nodes lighting up as they are assigned; a queue chip `9 waiting` | Watches | Takes warm desktops from the pool first, boots the rest; each desktop is isolated and seeded with its one input file | Pool and isolation [ON MAIN `pool.ts:1-30`]; warm pool and reuse [NEW]; Linux cold start to painted Calc 1.09 s median (`docs/benchmark/upstream/host-requirements.md:61-62`) |
+| 5. Agents work | Each tile: current action in mono (`setValue C4`), a source badge (`app-api ✓` or `pixels ~`, §6.5), a checkpoint tick row (`✓ ✓ ·`). Plan nodes turn **Verified** as their done-condition passes; a freed desktop takes the next queued node (`reused, reset 0.2 s`) | Can click a tile to zoom (S4) or just wait | Drives each action through the policy; checkpoints after each step; on node done, calls the gate for that node; resets the desktop's document and hands it the next node | Policy [ON MAIN `guardrails.md:12-25`]; checkpoints [ON MAIN `src/recovery/tools.ts:5-12`]; gate per node [ON MAIN gate, NEW per-node binding]; source badge and reuse [NEW] |
+| 6. Wrong step | Node `extract globex` shows a **Failed** mark on checkpoint 2 with `TARGET_MISMATCH`, then a dashed `retry` edge to `globex·2` that runs from checkpoint 1 and turns **Verified** | Nothing (may open it to see why) | Detects the refuted checkpoint, restores the document to the last verified checkpoint, retries once | [ON MAIN for Calc multi-step: `docs/gate/api.md:858-866`, mock demo `pnpm myco-gate demo --transport mock --family calc-multi-step`]; showing it on a canvas [NEW] |
+| 7. Hold | Needs-you strip at the top: `HOLD merge · overwrite ~/inbox/q3/q3-summary.xlsx (exists) · class overwrite` with **Approve**, **Reject**, **I'll do it** | Presses **Approve** (`⏎`) | The policy classified the save as irreversible and held it; the broker paused that desktop; on approve the held action runs; the decision is recorded | Policy hold, broker, pause gate, record [ON MAIN `guardrails.md:239-357`, `docs/handoff/protocol.md:72-76`]; card in the GUI [NEW]; the operator handler exists but is not mounted (`docs/handoff/protocol.md:179`) |
+| 8. Result | **S5 Result (Proof)**: verdict bar `✓ Verified  Q3 price summary · 12/12 nodes · 1 retry · 1 approval · 4 min 10 s · 3 desktops`, label `HUMAN-GATED`; a preview of the summary sheet; per-node verdicts; evidence: what the gate read (file, sha256, bytes), decision logs, the plan as run | Reads it; clicks a node to see its evidence | Final check: the gate reads the saved `q3-summary.xlsx` and recomputes every row from the 12 inputs | Gate and evidence refs [ON MAIN `docs/gate/api.md:10-19`]; Proof mode [ON MAIN `viewer/src/Proof.tsx`]; human-gated label [ON MAIN `src/handoff/protocol.ts:104-109`]; multi-node result [NEW] |
+| 9. Share | `Export` menu: run folder (trace + result + decisions), MOCK clip GIF for a mock run, and the CLI line `myco verify <run> ...` that re-checks it anywhere | Exports the run folder, sends it to a colleague | Writes the bundle; nothing in it can mark a run real | Verify and clip [ON MAIN `bin/myco:26-31`]; MOCK watermark [ON MAIN `run-trust.ts:42-43`]; export bundle [NEW] |
+| 10. Wind down | Tiles fade to `kept warm 2:00` then `released` | Nothing | Keeps desktops warm for a follow-up prompt, then destroys them; frees RAM | Destroy [ON MAIN `backend.ts:114`]; idle scale-down [NEW] |
+
+Variant (Priya): the same flow from a schedule (`src/schedule/`, ON MAIN) on a 16-core Linux host.
+The plan header reads `Using 8 desktops because: 40 independent tasks; host cap 8 (ruled
+ceiling, pending #1061); 32 queue`. The result screen lists each row's label (`simulated`,
+`mock`, `assisted`), and only rows that meet the evidence rules are marked as evidence.
+
+Variant (research question): "Find the list price of these 20 products on their vendors'
+sites". The planner can still give each node a structural done-condition (a row per product,
+each with a captured source page whose DOM contains the price string) [NEW, needs the browser
+source in §6]. Whether the price is *right* beyond that capture is not machine-checkable, so the
+gate answers **uncertain** for that part and the UI says **Unknown**. It never says Verified for
+what it could not check.
+
+### 3.2 W2: co-drive and take over (inside W1)
+
+Node `extract initech` opens a password-protected file.
+
+| Step | On screen | User does | Myco does | Label |
+|---|---|---|---|---|
+| 1 | Needs-you strip: `⚑ initech · agent asks: blocked · "file asks for a password"` | Clicks the card | — | Agent handoff request [ON MAIN `src/handoff/agent-server.ts:25`]; card [NEW] |
+| 2 | **S4 Focus** on that desktop: live frame at full rate, the agent cursor and its next judged action, the decision rail at right | Presses **I'll do it** (`⌘⇧T`) | Shuts the pause gate after the in-flight action settles; takes the pre-snapshot | Pause gate and snapshot [ON MAIN `protocol.md:72-76`, `snapshot.ts:5-7`]; frame stream and input path [NEW, F1] |
+| 3 | Banner `YOU HAVE CONTROL · agent paused`; agent cursor hidden | Types the password, clicks OK | Sends input over the operator channel; records only counts per input kind, never keys or text | [NEW, F2] |
+| 4 | Hand-back control: `(•) I changed things; agent looks again` | Presses **Hand back** | Post-snapshot; resolves the handoff `fixed-it`; drops the agent's held action; the agent re-observes | `fixed-it` → skip [ON MAIN `protocol.md:78-79`]; `operator` source [NEW, F2] |
+| 5 | Node continues and turns Verified; its label shows `ASSISTED` | — | The node's assistance label is recomputed from the record; the run's overall label becomes `assisted` | [ON MAIN `src/handoff/protocol.ts:104-109`; R1 refuses assisted rows, `src/handoff/evidence.ts:117`] |
+
+If Maya walks away while holding control, nothing hands back by itself. The handoff deadline
+ends the attempt with a host cause, never an agent cause (`docs/handoff/protocol.md:115-128`).
+
+### 3.3 W3: fork and retry (inside W1)
+
+Node `extract umbrella` fails twice: the SKU column is called `Item #` in that file, and the
+agent keeps reading the wrong column. Its one retry is used up.
+
+| Step | On screen | User does | Myco does | Label |
+|---|---|---|---|---|
+| 1 | Node is **Failed**; result screen shows `11/12 Verified, 1 Failed`; the merge node waits | Opens the node (S4, replay) | — | [NEW] canvas; replay of a recorded run [ON MAIN `docs/gate/replay.md`] |
+| 2 | Scrubber with checkpoint markers `cp1 ✓  cp2 ✕`; button **Fork from cp1** | Scrubs to cp1, presses **Fork from cp1**, adds a note: `SKU column is "Item #" in this file` | Restores the document to cp1 on a warm desktop (interim) or forks the desktop copy-on-write (target), and runs a child node with the note | Document restore [ON MAIN `src/recovery/tools.ts:7`]; desktop fork [NEW, F7] |
+| 3 | A child node `umbrella·f1` hangs off cp1 with a solid `fork@cp1` edge; it turns Verified and gets the 2 px `winner` edge | — | Gate verifies the child; re-plans only what depends on it (the merge) | Re-plan [NEW, §5.6] |
+| 4 | Merge re-runs, final verdict Verified; the record shows the fork, the note's hash, and that a human steered it (`human-gated`) | — | — | Record [NEW, extends `myco.handoff.log/1`] |
+
+### 3.4 W4: a developer calls Myco from code
+
+Theo wants his own agent loop to drive a fresh desktop and to get a verdict he can trust.
+
+| Step | What Theo sees or does | Label |
+|---|---|---|
+| 1 | `pnpm add @myco/sdk` | [NEW]: no package on main |
+| 2 | Writes the ~15-line script in §7.1: create a desktop, act, observe, verify, fork | each call labelled in §7.1 |
+| 3 | Runs it. Stdout prints `watch: http://127.0.0.1:8740/run/<id>` | deep link pattern [ON MAIN `docs/gate/watch.md:27`] |
+| 4 | Opens the link: the same S3/S4 screens as W1, with his run's desktop and decisions | [NEW] live; read-only watch [ON MAIN] |
+| 5 | `verify` returns `{ verdict: "verified", reasonCodes: ["ORACLE_PASS", ...] }`; the result screen is the same S5 | gate [ON MAIN]; SDK `verify` [MISSING in runtime MCP, `dev-surface-decision.md:52-53`] |
+
+### 3.5 Trace: every feature to a walkthrough step
+
+| Feature | Steps | Label |
+|---|---|---|
+| Home with prompt box and capacity line | W1.1-2 | NEW |
+| Plan review as an editable node graph with done-conditions | W1.3 | NEW |
+| "Using N desktops because …" with override within caps | W1.3 | NEW |
+| Warm pool, reuse, idle scale-down | W1.4, W1.5, W1.10 | NEW |
+| Run canvas: desktop tiles, plan graph, queue | W1.4-6, W3.3 | NEW |
+| Per-step source and confidence badge | W1.5 | NEW |
+| Checkpoint verdicts and retry from checkpoint, drawn on the canvas | W1.6 | ON MAIN (logic), NEW (display) |
+| Needs-you strip with hold cards (Approve / Reject / I'll do it) | W1.7, W2.1 | ON MAIN (policy, broker), NEW (GUI) |
+| Focus view: live frame, agent cursor and judged action, decision rail | W2.2 | NEW |
+| Take over and hand back, recorded as a handoff | W2.2-4 | ON MAIN (broker, snapshots), NEW (operator source, input path) |
+| Result (Proof) for a multi-node run, labels, evidence | W1.8, W2.5 | ON MAIN (Proof, labels), NEW (multi-node) |
+| Export bundle, re-verify, MOCK clip | W1.9 | ON MAIN (verify, clip), NEW (bundle) |
+| Fork from a checkpoint, winner edge, partial re-plan | W3.2-4 | NEW |
+| Replay of a recorded node | W3.1 | ON MAIN (`docs/gate/replay.md`) |
+| CLI equivalent on every control | W1.3, W1.9 | NEW (on controls) |
+| `@myco/sdk` and deep link to the GUI | W4 | NEW |
+
+**Cut from v1** because no walkthrough step needs them: the gate-verdict "dispute" annotation
+(v1 §5.4, F6); the narrate-before-act hold seam (v1 §4.2, F4); the 100-desktop heat grid as a
+separate Fleet screen (v1 S8). The governor never defaults to 100 desktops (§5.7); the canvas's
+group zoom (§4.4) covers Priya's 40-task batch. Each can come back with a walkthrough that needs
+it.
+
+---
+
+## 4. Screens and interaction spec
+
+### 4.1 Screens
+
+| # | Screen | Steps | gui-spec home |
+|---|---|---|---|
+| S1 | Home: prompt box, capacity line, recent runs | W1.1-2 | Open screen (`gui-spec.md:206`), changed (§10) |
+| S2 | Plan review: editable node graph, desktop count, Run | W1.3 | NEW mode **Plan** |
+| S3 | Run canvas: plan graph over desktop tiles, queue, needs-you strip | W1.4-7, W3 | **Now** (`gui-spec.md:239-244`), extended to many desktops |
+| S4 | Focus: one desktop at full rate, decision rail, take over, scrubber, fork | W2, W3.1-2 | **Now** for one desktop, Inspector slot = decision rail |
+| S5 | Result: verdict, per-node verdicts, output preview, evidence, labels | W1.8, W2.5 | **Proof** (`gui-spec.md:15`) |
+
+### 4.2 Wireframes
+
+S2 Plan review:
+
+```
+┌─ myco ─ new run ────────────────────────────────────────────────────────────── [?] ┐
+├─ PLAN  Q3 price summary from ~/inbox/q3 (12 files, read-only)                       ┤
+│  Using 3 desktops because: 12 independent extracts (~1 min each); this Mac can     │
+│  safely run 3; a 4th would cost your apps CPU. 9 extracts will queue.   [1 2 (3)]  │
+├────────────────────────────────────────────────────────┬───────────────────────────┤
+│ [inventory]──►[extract acme]   ─┐                      │ NODE  extract acme        │
+│            ├─►[extract globex] ─┤                      │ instruction (editable)    │
+│            ├─► … ×12            ├─►[merge]──►[final]   │ done when                 │
+│            └─►[extract wayne]  ─┘                      │  row(acme) == recompute   │
+│                                                         │  (acme.xlsx)  calc-collect│
+│ edges: depends-on (solid)                               │ desktop: linux-calc       │
+│                                                         │ est. 1 min · retry 1      │
+├────────────────────────────────────────────────────────┴───────────────────────────┤
+│ [Run ⏎]  [Edit goal]  [Cancel]     CLI: myco run --plan plan-7f3a.json --desktops 3 │
+└────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+S3 Run canvas:
+
+```
+┌─ myco ─ Q3 price summary ──────────────────────────────────── 3 desktops · +1:42 ┐
+├─ ● Running   7/12 extracts verified · 1 retry · 2 queued                          ┤
+│ ⚑ NEEDS YOU  HOLD merge · overwrite q3-summary.xlsx (exists)  [Approve][Reject][I'll do it]
+├───────────────────────────────────────────────────────────────────────────────────┤
+│ PLAN   [inventory ✓]─►[acme ✓][globex ✕┄►globex·2 ✓][initech ●]…[merge ⏸]─►[final]│
+├───────────────────────────────────────────────────────────────────────────────────┤
+│ ┌ d1  initech ─────────┐ ┌ d2  wayne ───────────┐ ┌ d3  merge ───────────┐         │
+│ │ ▢ live 2 fps          │ │ ▢ live 2 fps          │ │ ▢ paused (hold)       │         │
+│ │ setValue C4           │ │ keyPress ctrl+s       │ │ key ctrl+s  HOLD      │         │
+│ │ app-api ✓  cp ✓✓·     │ │ a11y ✓  cp ✓·         │ │ app-api ✓             │         │
+│ └───────────────────────┘ └───────────────────────┘ └───────────────────────┘         │
+│ queue: umbrella, stark                                                              │
+└───────────────────────────────────────────────────────────────────────────────────┘
+```
+
+S4 Focus (one desktop; v1's co-drive screen, kept):
+
+```
 ├──────────────────────────────────────────────────┬─────────────────────┤
-│ LIVE DESKTOP (16:10, letterboxed)                 │ DECISIONS (rail)    │
+│ LIVE DESKTOP d1 (16:10, letterboxed)  app-api ✓   │ DECISIONS (rail)    │
 │ ┌──────────────────────────────────────────────┐ │ #07 setValue C4     │
 │ │   A        B        C                         │ │   policy  allow     │
-│ │ 3 EMP-0002 …       415                        │ │ #08 key ctrl+s      │
-│ │ 4 EMP-0003 …     ┌4242┐ ◄─ agent cursor       │ │   policy  hold ▸    │
-│ │                   └────┘   "setValue C4"      │ │   irreversible:     │
-│ │                                               │ │   overwrite         │
-│ │                                [MOCK]         │ │  [Approve] [Reject] │
-│ └──────────────────────────────────────────────┘ │  [I'll do it]       │
-│ Control: AGENT  · you are watching (view-only)    │ ─────────────────── │
-│ [Take over  ⌘⇧T]   Follow live ⌘L                 │ GATE                │
-│ Next: key ctrl+s → held for approval              │ call 1  ✕ Failed    │
-│                                                   │  TARGET_MISMATCH    │
+│ │ 4 EMP-0003 …     ┌4242┐ ◄─ agent cursor       │ │ #08 key ctrl+s      │
+│ │                   └────┘   "setValue C4"      │ │   policy  hold ▸    │
+│ └──────────────────────────────────────────────┘ │  [Approve] [Reject] │
+│ Control: AGENT · you are watching                 │  [I'll do it]       │
+│ [Take over ⌘⇧T]  Follow live ⌘L  [Fork from here] │ GATE  cp2 ✕ Failed  │
 ├──────────────────────────────────────────────────┴─────────────────────┤
-│ SCRUBBER  ▮▮▮▮▮▮▮▮▮▮▮|▸ live    markers: ✕ call1  ◆ hold #08             │ 112
+│ SCRUBBER ▮▮▮▮▮▮|▸ live   markers: ✓cp1 ✕cp2 ◆hold#08                     │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-- The decision rail replaces the Inspector's place in Now mode (same 384 px slot, `Mod+D`).
-- The policy rows (`allow`, `deny`, `hold`) use text tokens and icons, never verdict colours
-  (gui-spec §4 rule 2). Only the GATE block uses VerdictBadge.
-- "Next:" shows the action the policy is judging, rendered from closed facts (kind plus
-  target), not agent text.
+S5 Result: gui-spec's Proof layout (Verdict Bar, Comparator, Checks; `gui-spec.md:153-178`)
+with three additions: a `NODES` list (one VerdictBadge per plan node), the `HUMAN INTERVENTION`
+block (v1 S5: each handoff with outcome, `via`, pre/post hashes), and a `RUN` line (desktops
+used and why, total time, per-phase times from §8).
 
-### 3.3 S3: inline approval card (in the rail)
+### 4.3 Shared control (from v1 §4, kept)
 
-```
-┌ HOLD  #08  key ctrl+s ───────────────────────┐
-│ policy  pol-3f9a1c0e22b1   irreversible-hold │
-│ class   overwrite (original document)        │
-│ agent note: "About to save. OK to save?"     │  ← only if the agent asked (validated note)
-│ waiting 0:41 / 15:00     handoff ho-2        │
-│ [Approve ⏎]  [Reject ⌫]  [I'll do it ⌘⇧T]    │
-│ note to agent (optional, ≤500) [_________]   │
-│ CLI: myco-handoff resolve ho-2 approve       │  ← copyable
-└──────────────────────────────────────────────┘
-```
-
-### 3.4 S4: human driving
-
-```
-├──────────────────────────────────────────────────┬─────────────────────┤
-│ LIVE DESKTOP  ── YOU HAVE CONTROL ───────────────│ DECISIONS           │
-│ ┌──────────────────────────────────────────────┐ │ ho-3 operator       │
-│ │  (your pointer; agent cursor hidden)          │ │   takeover 0:12     │
-│ │                                               │ │   pre  sha256:9c1…  │
-│ └──────────────────────────────────────────────┘ │ agent: paused       │
-│ Agent paused · its next action is held, not run   │ held: setValue C5   │
-│ [Hand back ⌘⇧T]  note (optional) [__________]     │  (dropped on        │
-│ Hand back with: ( ) approve held action           │   hand-back unless  │
-│                 (•) I changed things; agent looks │   you approve it)   │
-│                     again (fixed-it)              │                     │
-└──────────────────────────────────────────────────┴─────────────────────┘
-```
-
-### 3.5 S5: Proof after a helped run
-
-```
-├─ ✓ Verified  Edit three cells and save      ASSISTED · not R1 evidence ┤
-│ ...Comparator, Checks (gui-spec §2.5, §2.6), unchanged...               │
-│ HUMAN INTERVENTION                                                       │
-│ ho-2  policy  approve   operator:watch-view  label operator   0:41       │
-│ ho-3  operator takeover  fixed-it  pre 9c1…  post 4e7…  doc changed  0:12│
-│ What this proves / does not prove  (link to §5.3 text)                   │
-```
-
-### 3.6 S6: canvas at 10 nodes (P1)
-
-```
- time →
- [root r0 ✕]──retry──►[r0.2 ✓ winner]
-     │
-     └─fork@cp1──►[f1 ● running ▢thumb 2fps]──retry──►[f1.2 ● running]
-     │                    ⚑ needs human
-     └─fork@cp1──►[f2 ✕ Failed]
- legend: ● Running  ✓ Verified  ✕ Failed  ? Unknown   ⚑ handoff open
- edges: fork (solid) · retry (dashed) · winner (2px) · commit (double)
-```
-
-### 3.7 S8: fleet at 100 or more (P2)
-
-```
-┌ FLEET  128 desktops · 9 running · 3 ⚑ need you · 41 ✓ · 70 ✕ · 5 ? ───────┐
-│ group by: task ▾                                                          │
-│ calc-ms-demo   ✓✓✕✕✕●●✕?✓✓✕✕✓✕✕✕✕●✕✕✓  ... (one glyph cell per desktop)   │
-│ df-s02         ✕✕✕✓✕⚑✕✕✕✓✓✕●✕✕ ...                                       │
-│ NEEDS YOU (oldest first)                                                  │
-│  ⚑ f1   hold #08 key ctrl+s  overwrite      0:41   [Open]                 │
-│  ⚑ r77  agent asks: blocked  "login dialog" 3:02   [Open]                 │
-└───────────────────────────────────────────────────────────────────────────┘
-```
-
-### 3.8 S1: first run
-
-```
-┌ myco ─ demo (mock, no VM, no model) ──────────────────────────────────────┐
-│ 1 Watch the agent edit ▸ 2 See the gate refuse ▸ 3 Take over ▸ 4 Verified │
-│ ...S2 layout on the mock calc-multi-step run, MOCK band on every frame...  │
-│ Next: point your own agent at the gate:  myco init   [Copy]               │
-└───────────────────────────────────────────────────────────────────────────┘
-```
-
----
-
-## 4. Shared control and inline decisions (Q2)
-
-### 4.1 Who holds the desktop
-
-One owner at a time. The broker's pause gate is the single source of truth. The UI never
-decides ownership itself.
+One owner per desktop at a time. The broker's pause gate is the single source of truth; the UI
+never decides ownership.
 
 ```mermaid
 stateDiagram-v2
   [*] --> AgentDriving
-  AgentDriving --> Holding: policy require-approval (incl. irreversible uncertain)
-  AgentDriving --> Holding: agent myco_handoff_request
+  AgentDriving --> Holding: policy require-approval / agent handoff request
   AgentDriving --> TakeoverPending: human presses Take over
   TakeoverPending --> HumanDriving: in-flight action settled (pause gate shut)
-  Holding --> AgentDriving: Approve (held action forwarded)
-  Holding --> AgentDriving: Reject (held action refused)
+  Holding --> AgentDriving: Approve / Reject
   Holding --> HumanDriving: "I'll do it"
   HumanDriving --> AgentDriving: Hand back (fixed-it, or approve held action)
   Holding --> Ended: handoff timeout (fail closed)
   HumanDriving --> Ended: handoff timeout (fail closed)
   AgentDriving --> Ended: agent stops; gate decides
-  Ended --> [*]
 ```
 
-Rules:
+Rules, each traced to W2:
+- **Watching is passive** (W1.5). Opening, following, scrubbing and zooming tell the agent
+  nothing. The watch page stays GET-only (`src/watch/server.ts:494`).
+- **Take over is explicit** (W2.2): a button or `Mod+Shift+T`; it lands on an action boundary
+  (`guardAction` waits on the pause gate, `docs/handoff/protocol.md:72-76`).
+- **The held action is dropped on hand-back** unless the human approves it (W2.4), matching
+  `fixed-it` → skip (`protocol.md:78-79`). The agent gets a code, never human text beyond a
+  validated note (`protocol.md:52-54`).
+- **Silence fails closed** (W2, last paragraph). A timeout never approves.
+- **Human input is operator input**, sent over the operator channel, recorded by kind and count
+  only (W2.3).
+- **The agent cursor** draws the action the policy judged, from its frozen copy
+  (`guardrails.md:157-160`): kind, target, and for typing a length only. Agent prose is not shown
+  (`docs/gate/watch.md:80-83`).
 
-- **Watching is passive.** Opening the page, following, scrubbing and zooming change nothing
-  and tell the agent nothing. The watch page stays GET-only (`src/watch/server.ts:494`).
-- **Take over is explicit.** A button or `Mod+Shift+T`. Touch-to-take-over (first human input
-  takes control) is off by default (open question 2). Before takeover the stream is view-only;
-  input is not sent.
-- **Takeover lands on an action boundary.** An action already forwarded to the guest completes.
-  The pause gate shuts before the next one is forwarded (`guardAction` waits on it,
-  `protocol.md:72-76`). The UI shows `TakeoverPending: agent finishing 1 action` until the
-  broker confirms. The wait is bounded by the policy's async decision timeout (default 2 s,
-  `guardrails.md:75`) plus the in-flight action.
-- **Takeover is recorded as a handoff.** It opens a handoff with a new source, `operator`
-  (today `HandoffSource = "agent" | "policy"`, `src/handoff/protocol.ts:34`; adding it is a
-  Tier 2 schema change, follow-up F2). The pre-snapshot is taken when it opens
-  (`snapshot.ts:5-7`).
-- **The agent's held action is dropped on hand-back** unless the human explicitly approves it.
-  The screen changed under it, so the agent gets a code and looks again. This matches today's
-  `fixed-it` → `skip` (`protocol.md:78-79`). A new agent-facing code for "a human took over" is
-  follow-up F3. It is a code only: no human text unless the human wrote a validated note.
-- **Hand back** resolves the handoff `fixed-it` (the human changed things) or `approve` (the held
-  action may run as judged), with `via: "watch-view"`. The post-snapshot is taken before the
-  pause gate clears (`snapshot.ts:8-9`).
-- **Silence fails closed.** If the human leaves the page or the stream drops while holding
-  control, nothing hands back automatically. The handoff deadline (15 min default,
-  `protocol.md:115-128`) ends the attempt. A timeout never approves.
-- **Human input is trusted operator input, not agent input.** It goes to the guest through the
-  operator channel, not through the policed actuator path. The policy judges agent actions
-  only. It is recorded by kind and count only (§5.2), never by content: typed text can hold a
-  password.
+Keyboard: `Mod+Shift+T` take over / hand back · `Enter` Approve on the focused card ·
+`Backspace` Reject · `Mod+L` follow live · `F6` cycles regions · `⌘⏎` submit a prompt (S1) ·
+`⏎` Run (S2). The stream takes the keyboard only while the human has control and it has focus;
+gui-spec single-letter keys are ignored then (gui-spec §3).
 
-### 4.2 The agent's cursor and intent (narrate before acting)
-
-- **What is drawn:** the proposed action the policy judged, from its frozen copy
-  (`guardrails.md:157-160`). Kind (click, key, type, setValue, launch), target (ref and bounds
-  when the reducer resolved them), and for `type` only a length (`type 14 chars`), never the
-  text. The agent cursor is a separate overlay, not the guest pointer, in one fixed colour from
-  `tokens.json` that is not a verdict colour (deviation D3).
-- **Agent prose is not shown,** matching the watch page today: it "never shows ... the agent's
-  text or claim text" (`docs/gate/watch.md:80-83`). The one free-text channel is the handoff
-  `note`: at most 280 characters, single line, no control characters, no host paths, nothing
-  key-shaped (`protocol.md:52-54`). It is shown only on a hold the agent opened.
-- **Narrate-before-act hold (optional, off by default).** For chosen action classes (for example
-  every irreversible class), the host holds the judged action for N ms (0 by default, at most
-  2000) while the overlay shows it, so a watching human can press Take over before it lands.
-  This is a host setting, invisible to the agent, and it changes no policy decision. It needs a
-  seam in the policed wrapper (follow-up F4, Tier 2, because it sits in the actuator path).
-
-### 4.3 Keyboard and focus
-
-- The stream takes the keyboard only while the human has control and the stream has focus.
-  `Esc` held for 1 s, or a click outside the stream, releases focus to the app (cf. Cua's
-  Control+Option release, `apps/cua-spaces-macos/README.md:26-33`). gui-spec keys (`1`–`4`,
-  `J`/`K`, `?`) are ignored while the stream has focus (gui-spec §3: "Single-letter keys are
-  ignored while an editable has focus").
-- `Mod+Shift+T` take over or hand back · `Enter` Approve on the focused hold card ·
-  `Backspace` Reject · `Mod+L` follow live · `F6` cycles regions (gui-spec §3).
-
-### 4.4 Inline decisions: what is shown, where, in which words
+### 4.4 Inline decisions: two different things, kept apart
 
 | Stream | Values | Shown as | Human can |
 |---|---|---|---|
-| Policy decision per action (`myco.policy.log/1`) | `allow`, `deny`, `require-approval` | Rail row: `#NN action · policy allow` / `policy denied` / `hold ▸`. Text tokens and Lucide icons only (`check` is not used; `circle-slash` for deny, `pause` for hold) | Nothing on `allow` or `deny`. On a hold: **Approve**, **Reject**, **I'll do it** (= takeover, ends as `fixed-it`) |
-| Irreversible class | `send`, `delete`, `pay`, `overwrite`, `close-unsaved`, `publish`, `uncertain` | A `class` line on the hold card; `uncertain` reads `class: cannot tell` | Same three choices |
-| Agent-requested handoff | `uncertain`, `needs-approval`, `blocked` + validated note | Hold card with `agent asks: <reason>` and the note | Approve, Reject, I'll do it |
-| Completion gate verdict | `verified`, `refuted`, `uncertain` + `REASON_CODES` | VerdictBadge (Verified / Failed / Unknown; gui-spec §6.2 mapping); `uncertain` is shown as **Unknown** (gui-spec §4 rule 3) | **No override.** Optional **dispute** annotation (§5.4, P1), which changes nothing |
+| Policy, per action (`myco.policy.log/1`) | `allow`, `deny`, `require-approval` | Rail row text + Lucide icon (`circle-slash` deny, `pause` hold); never a verdict colour (`gui-spec.md:57`) | On a hold: Approve, Reject, I'll do it |
+| Irreversible class | `send`, `delete`, `pay`, `overwrite`, `close-unsaved`, `publish`, `uncertain` | `class:` line on the hold card; `uncertain` reads `cannot tell` | same |
+| Agent handoff request | `uncertain`, `needs-approval`, `blocked` + note | `agent asks: <reason>` | same |
+| Checkpoint and node verdicts, final gate verdict | `verified`, `refuted`, `uncertain` + reason codes | VerdictBadge: Verified / Failed / Unknown (`gui-spec.md:59-68`) | **No override, ever.** Retry, fork or take over only change what runs next |
 
-The policy id stays opaque (`pol-<12 hex>`, `guardrails.md:21-23`). The operator UI may show the
-operator's own rule id (for example `irreversible-hold`) because it is host-side and the operator
-wrote the config. That label must never reach the agent channel.
+Canvas zoom levels (W1.4-5, Priya's variant): **group** (more than ~12 nodes in view: one glyph
+cell per node, no streams), **tiles** (up to ~12: thumbnails at 1-2 fps, only for on-screen
+tiles), **focus** (S4: one full-rate stream), **pixel** (one paused frame with the target box and
+the element it resolved to). Layout is lineage, left to right, computed, not dragged
+(`docs/product/vision.md:53`). Follow mode breaks on any manual pan or zoom (tldraw mechanics,
+§9).
 
----
+### 4.5 Human acts as a record (v1 §5, kept)
 
-## 5. Override as a record (Q2)
+A human decision is recorded beside the run's evidence, never as an input to the gate or the
+grader.
 
-### 5.1 Principle
-
-A human decision is recorded **beside** the run's evidence, bound to the run, and never as an
-input to the gate or the grader. This keeps the gate's contract (`taskId`, `runId`, `claim`,
-`docs/gate/api.md:10-19`), its binding to one trial, and the grader's independence
-(`src/benchmark/grade` shares no code with the gate) exactly as they are.
-
-### 5.2 What is written, and where
-
-| Human act | Record (exists / proposed) | Fields |
+| Human act | Record | Status |
 |---|---|---|
-| Approve, reject, or fix a policy hold or an agent request | `myco.handoff.log/1` entry (**exists**, `docs/handoff/protocol.md:132-151`) and `handoff-events.jsonl` (exists) | `handoffId`, `source`, `policyId`, `reason`, `resolution`, `resolvedBy: "operator:watch-view"` (exists, `src/handoff/broker.ts:753`), `operatorLabel`, `durationMs`, validated `humanNote` |
-| Document change while the human held the desktop | Pre/post snapshot records (**exists**, `src/handoff/snapshot.ts`) | SHA-256 of the document at open and at close, bound to `runId`/`taskId`; `null` if a capture failed (fail closed) |
-| Takeover | Same handoff entry with `source: "operator"` (**proposed**, F2) | as above |
-| Human input during takeover | `human-input` summary on the handoff entry (**proposed**, F2) | counts per kind (`pointer`, `key`, `scroll`) and first/last time. **Never** key codes, typed text or coordinates |
-| Policy decisions the human saw | `myco.policy.log/1` (**exists**) | unchanged |
-| Dispute of a gate verdict | `myco.human-annotation/1` (**proposed**, F6, P1), its own file beside the run | `runId`, gate call ordinal, `stance: agree / disagree / unsure`, validated note, `operatorLabel`, time |
-| Assistance label | Recomputed (**exists**, `assistanceOf`, `src/handoff/protocol.ts:104-109`) | any `fixed-it` → `assisted`; other handoffs → `human-gated`; a takeover always ends `fixed-it` or `approve`, so it is never `unassisted` |
+| Approve / reject / fix a hold or an agent request | `myco.handoff.log/1` entry with `resolvedBy: "operator:watch-view"` | ON MAIN (`docs/handoff/protocol.md:132-151`, `src/handoff/broker.ts:753`) |
+| Document change while the human held the desktop | pre/post SHA-256 snapshots | ON MAIN (`src/handoff/snapshot.ts`) |
+| Take over | handoff with `source: "operator"` | NEW (F2; today `HandoffSource = "agent" \| "policy"`, `protocol.ts:34`) |
+| Human input during take over | counts per kind, first/last time; never keys, text or coordinates | NEW (F2) |
+| Plan edits and fork notes (W1.3, W3.2) | the approved plan file and each note's sha256 and length in the run record | NEW (F12) |
+| Assistance label | recomputed: any `fixed-it` → `assisted`; other handoffs → `human-gated` | ON MAIN (`protocol.ts:104-109`) |
 
-### 5.3 What a recorded override can and cannot prove
-
-| It can prove | It cannot prove |
-|---|---|
-| That an operator holding the operator token resolved handoff `ho-N` with outcome X, via the watch view, at time T | Who the human was. `operatorLabel` is a label the operator picks, not an identity (`protocol.md:104-107`) |
-| That the document bytes changed, or did not, between the moment the human got the desktop and the moment the agent got it back (pre/post hashes) | What the human did on screen, or why. Nothing is recorded beyond kinds and counts |
-| That the agent could not act while the human held control (the pause gate) | That the task is done. Only the gate's verdict on the persisted capture says that, and the independent grader grades it |
-| That a trial was helped, so its label is `human-gated` or `assisted` | Anything about unassisted ability. A helped trial is never R1 evidence (`src/handoff/evidence.ts:117`, R1 rules unchanged) |
-| That a human disagreed with a verdict (a dispute annotation) | That the verdict was wrong. A dispute changes no verdict, no grade and no count; it is a review flag |
-
-### 5.4 Integrity rules held, one by one
-
-- **Harness faults are never agent outcomes.** A stream drop, a UI crash, an operator who never
-  answers, or a takeover that times out ends the attempt with a host-side cause:
-  `resolvedBy: "host:timeout"` or `"host:harness"` (`protocol.md:121-128`), never an agent
-  failure. Where a pilot ledger needs a harness class and none fits, the existing fallback
-  `other` applies (`src/watch/run-dir.ts:51-60,201`) until a lead ruling adds a class. This spec
-  adds none.
+Integrity rules held, one by one:
+- **Harness faults are never agent outcomes.** A stream drop, UI crash, operator silence, a
+  governor refusal or a desktop that will not boot ends or queues the node with a host cause
+  (`resolvedBy: "host:timeout" | "host:harness"`, `protocol.md:121-128`), never an agent failure.
 - **Simulated, MOCK, smoke and plumbing rows are never evidence.** The first-run demo, every UI
-  test and every rehearsal run on the mock transport. Their records carry `mock`, every frame
-  carries `MOCK` / `MOCK · NOT EVIDENCE`, and only a verified real-run record can lift it
-  (`docs/gate/watch.md:186-188`). No UI control, flag or override can mark a run real.
-- **Agent-facing replies are codes only, and fail closed.** A takeover reaches the agent as a
-  status code. The operator's label, the policy text, the deadline clock and host paths never
-  do (`docs/handoff/security.md:53-61`).
-- **The gate and the grader are untouched.** No new gate input, no reader of these records in
-  `src/gate` or `src/benchmark/grade`. The broker still has no reference to the gate
-  (`security.md:65-68`).
-- **R1 evidence rules are unchanged.** Helped trials were already refused. A dispute annotation
-  is not a ledger row.
+  test and the measurements in §8.2 are mock or simulated; every mock frame carries
+  `MOCK · NOT EVIDENCE` and only a verified real-run record lifts it (`docs/gate/watch.md:186-188`).
+  No control, plan edit or override can mark a run real.
+- **Agent-facing replies are codes only, and fail closed** (`docs/handoff/security.md:53-61`).
+- **Gate and grader untouched.** No new gate input; the gate keeps `taskId`, `runId`, `claim`
+  (`docs/gate/api.md:10-19`) and stays bound to one trial; nothing here reads into
+  `src/benchmark/grade`. Per-node gates are separate gate instances, each bound to its own node's
+  trial (§5.4).
+- **R1 evidence rules unchanged.** Helped and planner-run rows are not R1 rows.
 
-### 5.5 Override flow (sequence)
-
-```mermaid
-sequenceDiagram
-  participant A as Agent
-  participant P as Policed actuator (host)
-  participant B as Broker (host)
-  participant O as Operator channel (loopback + token)
-  participant U as UI
-  A->>P: act(key ctrl+s)
-  P->>P: policy → require-approval (irreversible: overwrite)
-  P->>B: forced pause (policyId)
-  B->>B: pre-snapshot; handoff ho-2 opens; pause gate shut
-  B-->>U: pending (via operator channel)
-  U->>O: resolve ho-2 approve, via watch-view
-  O->>B: resolve
-  B->>B: post-snapshot; entry recorded; pause gate clears
-  B-->>P: proceed
-  P->>A: action forwarded (agent sees only its normal result)
-  Note over A,U: later: agent stops → host capture → gate verdict from bytes → grader grades → label human-gated
-```
-
----
-
-## 6. Many desktops: the canvas (Q3)
-
-### 6.1 Model
-
-- **Each desktop is a node.** One node = one desktop attempt (`runId`, plus a branch id once
-  the `branch` event exists, gui-spec §6.4).
-- **Position is lineage, not free layout** (`vision.md:53`: "position shows fork lineage, zoom
-  shows abstraction level, edges show fork, retry, winner, or commit"). Time runs left to right.
-  Children sit right of their parent. Layout is computed and deterministic, so the same run
-  tree always looks the same; the human pans and zooms but does not drag nodes.
-- **Fork from a checkpoint spawns a child node,** joined by a solid `fork@cpN` edge from the
-  parent at that checkpoint's x-position.
-- **Retries are branches.** A retry from the last verified checkpoint (today's multi-step
-  retry, `docs/gate/api.md:833-899`) is a dashed `retry` edge to a sibling.
-- **Winner and commit.** The branch whose gate verdict is `verified` gets a 2 px `winner` edge
-  and a VerdictBadge. A commit (an external effect allowed after verification) is a double edge.
-  Commit edges wait for an `external-effect` event (gui-spec §6.4).
-
-### 6.2 Information hierarchy by zoom level
-
-| Zoom | Desktops in view | Each node shows | Live media | Interaction |
-|---|---|---|---|---|
-| **Fleet** | 100 or more | One glyph cell: VerdictBadge `sm` or the Running dot, plus ⚑ when a handoff is open. Grouped by task, arm or schedule. Totals in a header | None. No streams are subscribed | Click a group → 10-level view. ⚑ queue at the side, oldest first |
-| **10** | about 10 | Tile: last frame thumbnail, node id, task line, current step `#NN`, last policy decision word, verdict or Running, ⚑ with the hold reason | Thumbnail streams at 1–2 fps, only for nodes on screen (culling) | Click → 1-level view. Edge labels readable. Fork from a node's checkpoint marker (P1) |
-| **1** | 1 | The S2 co-drive screen: full frame, agent cursor and intent, decision rail, scrubber | One focus stream at full rate (§8 targets) | Take over, approve, reject, fork from here |
-| **Pixel** | 1 frame | One frame at 1:1 (or larger), with the action's target bounds, the accessibility node it resolved to (when recorded) and the frame's source ref | Paused on one frame | Inspect; copy source ref; step frames with `←`/`→` |
-
-What you see at **1** desktop is S2. At **10** it is S6, a tree you can read: who forked from
-where, which branch is running, which needs you. At **100** it is S8: a fleet heat grid with no
-video, and the ⚑ queue is the main work surface (vision priority 2: the "commit-gate approval
-queue", `vision.md:50-51`).
-
-Level of detail follows tldraw's mechanics (§2.3): culling decides which nodes subscribe to a
-stream, and a debounced zoom level decides each node's band, so a pan does not churn streams.
-Follow mode ("Follow agent" / "Follow live") breaks on any manual pan or zoom.
-
----
-
-## 7. CLI to GUI continuity (Q4)
-
-### 7.1 Rules
-
-1. **Every GUI action has a CLI equivalent,** shown on the control as copyable text (S3). The GUI
-   calls the same operator endpoint the CLI calls. It has no private path (gui-spec §10: "GUI
-   reads only the artifacts ... never a private path").
-2. **Every CLI command that starts or follows a run prints its UI deep link,** as
-   `myco watch` already does (`myco watch (demo …): http://127.0.0.1:8740/`,
-   `docs/gate/watch.md:27`).
-3. **`myco` with no argument opens the UI** when stdout is a TTY. When stdout is not a TTY it keeps
-   today's behaviour (help, exit 1, `bin/myco:39-60`) so scripts do not hang. Open question 7.
-
-### 7.2 Action map
+### 4.6 CLI parity (W1.3, W1.9)
 
 | GUI action | CLI today | CLI proposed |
 |---|---|---|
 | Open the UI | — | `myco` (TTY) or `myco ui` |
-| Watch a run | `myco watch --run <id> --decision-log <f> ...` | unchanged |
-| Watch the demo | `myco watch --demo calc-multi-step` | `myco` on first run opens it |
-| Approve / reject / I'll do it on a hold | `pnpm myco-handoff resolve ho-N approve\|reject\|fixed-it [--note]` (`protocol.md:95-96`) | `myco handoff resolve ...` (alias) |
-| List holds | `pnpm myco-handoff list` | `myco handoff list` |
-| Take over / hand back | — | `myco takeover <run>` / `myco handback <run> [--fixed-it\|--approve] [--note]` (F2, F5) |
-| Re-verify a recorded run | `myco verify <run> ...` | unchanged |
+| Submit a goal / run an approved plan | — | `myco run "<goal>" [--dir <path>] [--desktops N]` / `myco run --plan <file>` |
+| Watch a run | `myco watch --run <id> ...` | unchanged |
+| Approve / reject / fix a hold | `pnpm myco-handoff resolve ho-N approve\|reject\|fixed-it` (`protocol.md:95-96`) | `myco handoff resolve ...` |
+| Take over / hand back | — | `myco takeover <run> <desktop>` / `myco handback ...` |
+| Fork from a checkpoint | — | `myco fork <run> <node> --from cpN [--note ...]` |
+| Re-verify a run | `myco verify <run> ...` | unchanged |
 | Export a MOCK clip | `myco clip export ...` | unchanged |
-| Fork from a checkpoint | — | `myco fork <run> --from cpN` (P1, needs a runtime fork) |
-| Point an agent at the gate | `myco init` | unchanged |
 
-### 7.3 First run under 2 minutes
+---
 
-| Step | What happens | Measured here (§8.2) | Status |
+## 5. Task breakdown (planner)
+
+### 5.1 Audit: what main does today
+
+| Area | Files on main | What it does | Does it decompose a goal? |
 |---|---|---|---|
-| 1. Get the code | `git clone` | 0.24 s from a local clone | network clone **UNKNOWN** |
-| 2. Install | `pnpm install --frozen-lockfile` | 1.34 s with a warm pnpm store, offline | cold install with network **UNKNOWN** |
-| 3. Open | `bin/myco` (proposed) → UI on the mock demo | today `myco watch --demo calc-multi-step` prints its URL in 0.50–0.56 s and finishes the demo in 1.63–1.64 s | measured (mock) |
-| 4. Guided strip | watch the edit → refuted → take over (mock) → hand back → verified | — | P0 build |
-| 5. Next step | `myco init` for the user's own agent | — | exists |
+| `src/orchestrate/` (Track V) | `orchestrator.ts` (1,079 lines), `limits.ts`, `isolation.ts`, `orch-taskset.ts`, `v-bar.ts`, `v-prereg.ts` | A **planner agent** holds a frozen `PlannerHandle` and submits sub-tasks: `{ taskId, note? }` for a worker or `{ kind: "planner", goal }` for a sub-planner (`orchestrator.ts:179-188`). The host admits each spawn against every limit, synchronously, fail closed (`:593-623`): depth, spawns per planner, total spawns, tokens, estimated cost, wall time, concurrent desktops. A worker runs through `runGatedTrial` and is `done` only when the gate verified its persisted state (`:17-21`). Limits are mandatory, strictly parsed, frozen (`limits.ts:20-46,66-86`). The ruled ceilings (maxDepth 4, maxConcurrentDesktops 8, maxSpawnsPerPlanner 16, maxTotalSpawns 24) are in **PR #1061, open, not merged**; main holds no ceiling values, only the fields | **Partly.** The decomposition is done by the planner *model*, and it can only choose from tasks already in the operator's registry (`orchestrator.ts:187`, `UNKNOWN_TASK` code). There is no host-side DAG, no dependency edges, no done-condition generation, no merge, and no plan the human sees before it runs |
+| `src/parallel/` (Track L) | `pool.ts`, `caps.ts`, `backend.ts`, `linux-backend.ts`, `throughput.ts`, `agents.ts`, `runid.ts`, `cli.ts` | Runs N isolated, disposable desktops at once, each its own gated trial, with contamination checks (`pool.ts:1-30`). Caps are validated before start and refuse oversubscription: `maxConcurrent × memoryMbPerTrial ≤ memoryBudgetMb ≤ host memory` and `maxConcurrent × cpusPerTrial ≤ cpuBudget ≤ host CPUs` (`caps.ts:12-15`); memory budget defaults to 75% of *total* host memory (`caps.ts:77`), CPU budget to `availableParallelism()` (`caps.ts:42`); hard ceiling 64 (`caps.ts:20`) | **No.** It runs a given list of trials. N is set by the operator, not derived from the work |
+| `src/schedule/` (Track S) | `scheduler.ts`, `executor.ts`, `cron.ts`, `inbox.ts`, `webhook.ts`, `manual.ts`, `service.ts`, `state.ts`, `conformance/` | A trigger names a schedule; the schedule fixes the task; admission order is the contract (pause, idempotency, runs/day, concurrency, durable claim, policy, kill) and every run goes through `runGatedTrial` (`scheduler.ts:1-30`, `executor.ts:1-13`). `conformance/trg-v1.ts` is a pure-data corpus of expected outcomes (`trg-v1.ts:1-20`) | **No.** One trigger, one fixed task |
 
-Budget: steps 3 to 5 fit in well under 2 minutes on this sandbox. The risk is the cold install
-(step 2), which this sandbox cannot measure without a network install (open question 11).
+Summary: main has the **safe execution half** of a planner (admission, limits, gated workers,
+isolation, concurrency caps) and **no planning half** (goal → DAG → done-conditions → sizing →
+merge → re-plan → human review).
+
+### 5.2 The plan object [NEW]
+
+A plan is a file the host writes and the human approves (`myco.plan/1`, proposal):
+
+```
+node: { id, kind: "work" | "merge" | "check",
+        instruction,                 // what the worker agent is told
+        inputs: [file refs],         // read grants, host-resolved
+        deps: [node ids],            // DAG edges
+        done: { family, spec },      // the done-condition, compiled to an oracle spec
+        desktop: profile,            // linux-calc | linux-browser | windows-office ...
+        estimate: { minutes, confidence },
+        retry: 0..1 }
+```
+
+### 5.3 How a goal is broken down [NEW]
+
+1. **Inventory first.** A cheap host-side read of the inputs (file list, sheet names, sizes)
+   before any desktop starts. The planner sees facts, not guesses.
+2. **Decompose** into the smallest units that are independent in their inputs and outputs (one
+   file, one product, one record range). Two units that write the same output are not
+   independent; they get an edge or a merge.
+3. **Build the DAG**: parallel where inputs and outputs are disjoint; sequential where one
+   node's output is another's input; a `merge` node wherever several outputs combine; a final
+   `check` node.
+4. **Attach a done-condition to every node** (§5.4). A node that cannot get a machine-checkable
+   one is marked `unverifiable` in the plan, and its result can only ever be **Unknown**.
+5. **Size it** with the governor (§5.7).
+6. **Show it** (S2) and wait for Run. The planner never starts work the human has not approved.
+   (Devin's default auto-proceeds after 30 s; Myco does not, §5.8.)
+
+### 5.4 The verified done-condition per node: what Myco does differently
+
+Every node's "done" is decided by a gate reading persisted state, never by the node's agent
+saying so. That is the difference from every system in §5.8.
+
+- **Where done-conditions come from.** The planner proposes them in the plan file; the host
+  **compiles** each into an oracle spec of a known family; the human **approves** the plan; then
+  the host **registers** each node as a task in a per-run registry and seals it. The worker agent
+  only ever sees its instruction and its own gate tool. It cannot send expected values, paths or
+  a verdict (`docs/gate/api.md:12-19`, `ORACLE_INPUT_REJECTED`). This keeps the gate contract and
+  independence exactly as they are: the done-condition is operator config that the human
+  approved, not agent input.
+- **Families.** Main has five (`src/gate/families.ts:453-457`). W1 needs one more:
+  `calc-collect` (recompute each output row from its input file and compare). Others follow per
+  use case (`browser-capture` for the research variant). Each new family is Tier 2 and
+  pre-registered before any run data (CLAUDE.md §6) [NEW, F13].
+- **One gate per node.** Each node is its own trial with its own bound gate, as Track V does
+  today for workers (`orchestrator.ts:12-13`). The final `check` node's gate reads the merged
+  output.
+- **Never fail-open.** If a family cannot read what it needs, the verdict is `uncertain` with a
+  code, and the node shows Unknown.
+
+### 5.5 Desktop allocation [NEW]
+
+Nodes are assigned to desktops from the ready frontier of the DAG (nodes whose deps are
+Verified), longest estimate first. A desktop that finishes a node takes the next ready node of
+the same profile after a **document reset** (track K restore, `src/recovery/tools.ts:8`) instead
+of a desktop reset, when the next node is part of the same user goal. Rows from reused desktops
+are product results, not evidence trials: an evidence trial still gets a fresh desktop per the
+cold-reset rule (§8.5).
+
+### 5.6 Merge, dedupe, re-plan [NEW]
+
+- **Merge** is a node like any other, with its own done-condition (the merged file equals the
+  union of verified node outputs, recomputed host-side). Only Verified node outputs enter a merge.
+- **Dedupe** happens in the merge oracle by a declared key (supplier id, product id). Duplicate
+  keys with different values fail the merge with a code; they are never silently resolved.
+- **Re-plan on failure.** A refuted node first gets its retry from the last verified checkpoint
+  (ON MAIN for multi-step). If it still fails, the planner may propose a replacement subgraph
+  (split the node, change the instruction), shown as a dashed branch the human approves, or the
+  human forks it (W3). Only nodes downstream of a changed node re-run. Max re-plans per run is an
+  operator limit (extends `limits.ts`).
+
+### 5.7 Resource governor [NEW, inside the planner]
+
+The governor answers one question: **how many desktops should this run use right now?** The
+default answer is small. 100 is never a default.
+
+**Inputs, read live** (not from config):
+- free RAM (not total: `caps.ts:77` uses `totalmem()`; the governor uses available memory),
+  CPU count and the 1-minute load average from the user's own processes, free disk on the run
+  root;
+- the desktop profile's measured cost: Linux Calc desktop 87 MiB idle RAM
+  (`docs/benchmark/upstream/host-requirements.md:60`; working-set RAM with an agent is unknown);
+  Windows trial VM 4-6 GiB pinned and **one at a time under the VM lock**
+  (`host-requirements.md:142`);
+- the plan: width of the ready frontier, per-node estimates;
+- operator ceilings: `HARD_MAX_CONCURRENT` 64 (`caps.ts:20`), Track V `maxConcurrentDesktops`
+  (field at `limits.ts:41`; ruled value 8 pending #1061), the model-concurrency budget.
+
+**Rule** (a proposal):
+
+```
+cap  = min( ceilings,
+            floor((freeRAM − headroomRAM) / ramPerDesktop),
+            floor((cpus − userLoad − headroomCPU) / cpuPerDesktop),
+            floor((freeDisk − diskFloor) / diskPerDesktop),
+            profileMax )                       // windows: 1
+want = smallest N where adding one more desktop saves less time than it costs
+       (boot or warm handoff + merge overhead + model-concurrency limit),
+       never above the ready frontier's width
+N    = min(want, cap, userOverride ≤ cap)
+```
+
+**Behaviour:**
+- **Admission and queueing, never overcommit.** Nodes beyond N wait in a visible queue. If live
+  capacity drops (the user opens a heavy app), no new desktop starts until it recovers; running
+  nodes are not killed. Main already refuses oversubscription at pool start (`caps.ts:12-15`);
+  measured here: `pool refused: maxConcurrent × cpusPerTrial = 8 exceeds cpuBudget 4` on a
+  4-vCPU box (§8.2). The governor turns that refusal into a queue.
+- **Warm reuse first.** A ready desktop of the right profile is used before booting one.
+- **Scale down when idle.** A desktop with no ready node is kept warm for a short grace period
+  (proposal 120 s), then destroyed.
+- **The user's machine comes first.** Proposal defaults: keep at least 25% of CPU and 4 GiB RAM
+  free, and a 20 GB disk floor. On a laptop (battery present) the default cap is 2. The owner's
+  laptop today runs a load of about 5 from the user's own apps and has roughly 30-55 GB free
+  (#1073 comment 7305651477): on it the governor would pick 1-2 Linux desktops and never the
+  Windows VM alongside them.
+- **Cloud or remote burst only when configured**: an operator-set remote host; never by default,
+  never a paid service without an explicit operator setting (CLAUDE.md §7).
+- **Tell the user why.** The plan header and the run bar say `Using N desktops because: <reason>`.
+  Reasons are a closed set: `frontier width`, `cpu headroom`, `ram headroom`, `disk floor`,
+  `operator ceiling`, `vm lock (windows: 1)`, `laptop cap`, `user override`. The stepper lets the
+  user lower N, or raise it up to the cap; above the cap it is disabled with the binding reason.
+
+### 5.8 Prior art, and how Myco differs
+
+Checked 2026-12-01 by web search only (no browser, per Tiffany's rule). Search summaries are not
+the primary text: every row below is **UNVERIFIED** at quote level unless marked, and quotes are
+from the search result text for the named page.
+
+| System | How it breaks work down | Human in the loop on the plan | "Done" decided by | Source |
+|---|---|---|---|---|
+| **Magentic-One** (Microsoft) | An Orchestrator keeps a **Task Ledger** (facts, guesses, plan) in an outer loop and a **Progress Ledger** in an inner loop; it re-plans when progress stalls ("Stall count > 2") | Not described | The Orchestrator's own self-reflection on the progress ledger | arXiv 2411.04468 (v1 HTML); Microsoft Research article. UNVERIFIED (search summary) |
+| **LangGraph plan-and-execute** | A planner node, an executor node and a replanner node in a `StateGraph`; the replanner returns either a final response or an updated plan | Optional interrupts (framework feature) | The replanner model | LangGraph.js tutorial, LangChain blog "planning agents". UNVERIFIED (search summary) |
+| **OpenAI deep research** | Multi-step browsing research; in ChatGPT, "creates a proposed research plan" that "you can review and modify ... before the research begins"; the API "will not ask for additional context" | ChatGPT: yes, plan review and mid-run interrupt; API: no | The model | developers.openai.com deep-research guide; help.openai.com article 10500283. UNVERIFIED (search summary) |
+| **Manus Wide Research** | A main agent "breaks it into independent sub-tasks"; each sub-agent has its own context; sub-agents never talk to each other; up to 100 parallel sub-agents at launch; triggered automatically | No (automatic) | The main agent collects results | manus.im/docs/features/wide-research; VentureBeat launch article. UNVERIFIED (search summary) |
+| **Devin Interactive Planning** | Devin drafts a detailed plan with code citations | Yes, but "by default, Devin will wait thirty seconds for feedback ... before automatically proceeding" | The agent (and later CI / review) | docs.devin.ai/work-with-devin/interactive-planning. UNVERIFIED (search summary) |
+| **AutoGen / Magentic-One orchestrator** | as Magentic-One above (it ships in AutoGen) | — | — | same |
+| **Agent S2** (Simular) | Manager and Worker planning modules with specialist grounding experts; "Proactive Hierarchical Planning" | No | The agent | arXiv 2504.00906 (v1). UNVERIFIED (search summary) |
+| **UFO2** (Microsoft) | A HostAgent decomposes and coordinates application-specialised AppAgents on Windows | No | The agent | arXiv 2504.14603. UNVERIFIED (search summary) |
+| **Multi-Agent Computer Use** (Koh, Salakhutdinov, Fried) | A manager builds a DAG of subtasks "executed in parallel by computer use subagents" on the ready frontier and "continuously revises the DAG"; reports +4.7% on OSWorld | No | The manager | arXiv 2606.01533. UNVERIFIED (search summary; version not checked) |
+| **ParaGUI / ParaGUIBench** | A planner decomposes a long-horizon GUI task into parallelizable subtasks dispatched to "multiple GUI workers running concurrently on separate desktop instances" | No | The planner | arXiv 2607.22689. UNVERIFIED (search summary) |
+| **Agentic Lybic** | A manager decomposes queries by DAG planning, with quality control and re-planning | No | A quality-control agent | arXiv 2509.11067. UNVERIFIED (search summary) |
+
+What Myco does differently, in three lines:
+1. **A verified done-condition per node.** Every system above lets a model decide that a sub-task
+   is done. Myco's gate decides from persisted bytes, per node, and the merge only takes Verified
+   outputs.
+2. **The plan is approved by a human before anything runs**, as an editable graph, with no
+   auto-proceed timer.
+3. **Right-sized, not maximal.** Manus advertises up to 100 sub-agents; ParaGUI and MACU
+   parallelise across desktops. Myco sizes from live host capacity and the DAG's real width and
+   explains the number (§5.7, §8.4).
 
 ---
 
-## 8. Speed (Q5)
+## 6. How Myco sees the screen
 
-### 8.1 Targets
+Two consumers, one rule. **Agents and the live view** use the best available source to perceive
+the desktop. **The completion gate** reads only persisted state (`docs/gate/api.md:3-5`). No
+perception source can make the gate say Verified; a weaker source can only make Myco say less.
 
-These are design targets, not results. "Measured" means measured in this sandbox (§8.2).
+### 6.1 Sources: what main reads today vs planned
 
-| Metric | Target | Today | Status |
+| Source | What it gives | On main today | Planned |
 |---|---|---|---|
-| Focus stream, one desktop, co-drive | ≥ 15 fps at 1024×768 (the XGA size Anthropic's demo recommends, `README.md:170`); glass-to-glass p95 ≤ 200 ms on loopback | No stream. Frames are files; the watch page refreshes state every 250 ms (`server.ts:481`), so at most 4 updates per second | **UNKNOWN**. Needs a stream source in the guest and a local VM run (VM owner, under the lock, scripted actions, no model) |
-| Thumbnail streams, canvas at 10 | 1–2 fps each, ≤ 10 concurrent, page stays at 60 fps while panning | No canvas | **UNKNOWN** |
-| Input round trip (human key → visible pixel change) | p95 ≤ 100 ms local VM; ≤ 150 ms to a remote host | No input path (watch is GET-only) | **UNKNOWN**. Measure with a scripted key plus frame diff on a local VM |
-| Take over → agent held | UI acknowledgement ≤ 250 ms; gate shut by the next action boundary; worst case ≤ 2 s plus one in-flight action | Pause gate exists (track N); no UI | **UNKNOWN** end to end; the gate itself is in-process |
-| Hold appears in the UI after the policy decides | ≤ 500 ms | SSE first byte 0.65–1.42 ms; poll period 250 ms | Transport measured; the policy → UI path **UNKNOWN** (handler not mounted) |
-| Gate verdict appears in the timeline | ≤ 500 ms after the log line | Poll 250 ms; `/api/state` 0.41–0.84 ms | measured (mock), bounded by the poll |
-| Fork, child agent-ready | p50 ≤ 1 s, p95 ≤ 2 s | No live fork. Reset: 8.3–8.6 s live snapshot restore, ~21 s warm default (`docs/research/findings/m2-05-fast-vm-reset.md:13-24`). Track U targets restore p50 ≤ 500 ms, p95 ≤ 1.5 s (`linux-scale.md:371`) | **UNKNOWN**. Needs Track U's microVM snapshot restore plus a fork op |
-| Scrub / step move | ≤ 16 ms (gui-spec §8) | Viewer budgets measured (`viewer/PERF.md`) | measured in the viewer (not re-run here) |
-| First run to watched demo | ≤ 2 min | see §7.3 | partly measured |
+| **App automation API** | Exact model: cells, formulas, sheets, document status | LibreOffice Calc over Python-UNO, read-only, bound to one trial's document: `state_list_sheets`, `state_document_status`, `state_read_range`, `state_ui_tree` [ON MAIN `src/state/api.ts:92-99`, `src/state/linux/uno.ts:1-12`, `src/state/backend.ts:1-12`]. Served to the agent only in the `structured-state` arm, never as R1 evidence [ON MAIN `src/state/arms.ts:1-22`]. Windows Calc: UIA tree in the harness [ON MAIN `src/win/calc-adapter.ts:197`] | Writer UNO backend and `state_text` [OPEN PR #994, not merged]; Windows UNO backend [NEW]; Office COM [NEW]; macOS AppleScript dictionary [NEW, #904]. AppleScript on main is only the handoff notifier (`src/handoff/notifier.ts`), not sensing |
+| **Browser DOM / CDP** | DOM, browser accessibility tree, network | None in the product. CDP appears only in test tooling (`scripts/verify-direction-a-viewer.ts`) | [NEW] (perception design row "Browsers", OPEN PR #915) |
+| **Accessibility tree** | Roles, names, values, bounds, actions | AT-SPI tree with positional refs, capped at 2,000 nodes and depth 24 [ON MAIN `runtime/crates/myco-rt-agent/src/observe.rs:1-18,69`], served by `observe` [ON MAIN `myco-rt-mcp/src/main.rs:276`]; UNO `XAccessible` via `state_ui_tree` | macOS AX [NEW] |
+| **Files on disk** | What is saved, read-only | The gate's own read of persisted state (`docs/gate/api.md:12-16`); `read_file` for the agent when granted [ON MAIN `main.rs:299`] | A perception-side parser sharing no code with the gate or grader [OPEN PR #915] |
+| **Processes and windows** | Windows, dialogs, focus, crashes | Process and window info in `observe` [ON MAIN `observe.rs:1`]; `launch_process` / `kill_process` [ON MAIN `main.rs:316-333`] | OS event feed (inotify, window events) [OPEN PR #915] |
+| **Pixels** | The screenshot | `observe_screenshot`: state version and a screenshot **path** only [ON MAIN `main.rs:281`, #910 is still open for the arm-parity follow-ups] | Return the image as MCP image content [OPEN PR #992, not merged] |
+| **OCR / vision on regions** | Text and boxes from pixels | Only the clip exporter's OCR backstop, for MOCK clips (`src/watch/clip/cli.ts:39-44`) | [NEW] for perception |
+| **Pixel diff** | What changed between frames | None | [NEW] |
 
-### 8.2 Measured in this sandbox
+PR states checked on 2026-12-01: #915 (perception design, pb-v1 arms), #994 (Writer UNO,
+`state_text`) and #992 (`observe_screenshot` as an image) are all **open, not merged**. #910 is
+an open issue; the tree-free `observe_screenshot` tool itself is on main and pinned by the tool
+list test (`main.rs:838-841`).
 
-Method: `bash` built-in `time` and `curl -w`, on a 4-vCPU Intel Xeon 2.10 GHz container, Node
-v22.23.5, tsx v4.23.15, main at `36e517e2`. No VM, no model, no network beyond loopback. Each row
-lists every sample.
+### 6.2 The fallback ladder, and what happens to confidence
 
-| What | Samples | Notes |
+The ranking is #915's chain (`docs/product/perception-beyond-pixels.md:33-49` at `30119e92`),
+extended at the bottom:
+
+| Rung | Source | When Myco drops below it | Per-step confidence shown | Effect on decisions |
+|---|---|---|---|---|
+| 1 | App API | app has none, it is locked, or not public | `exact` | Live step checks may pass a step |
+| 2 | Accessibility tree | Electron or custom-drawn UI with no nodes (Tk registers none, `act.rs:30`), canvas apps, games | `structural` | Live step checks may pass a step |
+| 3 | Files and processes | nothing saved yet, or the state is only on screen | `saved-only` | Tells saved vs unsaved; flags dialogs and crashes |
+| 4 | OCR / vision on regions | text not readable, remote desktop at low resolution | `inferred` | May **flag** a wrong step (trigger a retry or a hold); may never pass a node |
+| 5 | Pixel diff | — | `changed / unchanged` | Detects "nothing happened" and "something unexpected changed"; nothing more |
+
+The gate's rule does not move with the ladder. A node is **Verified** only when its family's
+oracle read the persisted result it needs. If the task's result exists only on screen (a canvas
+app with nothing saved, a remote desktop session), the gate returns **uncertain** and the node
+reads **Unknown**. Missing, locked or stale sources fall back with a recorded
+`{field, from, to, reason}` code (#915 `:64-75`); a reader crash is a harness fault, never an
+agent outcome. Nothing in the ladder can fail open.
+
+### 6.3 Breaking a screen down fast
+
+| Source | Per-read cost | Status |
 |---|---|---|
-| `bin/myco --help` | 0.007, 0.006, 0.006, 0.005, 0.006 s | bash only, no Node |
-| `bin/myco watch --help` (npx + tsx load) | 1.260, 0.587, 0.436, 0.396, 0.396 s | first run cold |
-| `pnpm myco-gate demo --transport mock --family calc-multi-step` (record) | 2.084, 1.743, 1.731 s | |
-| `myco clip export`, 11 frames | 1.324, 1.293, 1.196, 1.371, 1.412 s | GIF 166,493 bytes |
-| `myco watch --demo calc-multi-step --port 0`: launch → URL line | 502, 499, 555 ms | |
-| same: launch → `demo finished: PASS` | 1636, 1626, 1631 ms | |
-| `GET /` (page) | 20 samples 0.51–4.89 ms, median ≈ 0.62 ms | loopback |
-| `GET /api/state` | 20 samples 0.41–0.84 ms | |
-| `GET /timeline/ms-slip-then-repair-retry` (join) | 20 samples 0.75–2.52 ms | |
-| `GET /frames/<run>/0` and `/10` (sanitised SVG) | 20 samples each, 0.46–4.14 ms | |
-| `GET /clip/<run>/0/10.gif` | 20 samples 0.706–0.865 s | renders per request |
-| SSE `/api/events` time to first byte | 1.397, 0.973, 0.876, 1.421, 0.654 ms | |
-| `git clone` (local source) + `pnpm install --frozen-lockfile --offline` (warm store) | 0.244 s + 1.338 s | warm store only |
+| `state_*` over UNO (one call spawns the reader once, `uno.ts:1-12`) | unknown; dominated by a Python process spawn per call (estimate: tens to hundreds of ms) | **unknown**, measure in F8 |
+| AT-SPI full tree (≤ 2,000 nodes) | unknown | **unknown** |
+| Screenshot capture and PNG write | unknown | **unknown** |
+| OCR on a region | unknown here | **unknown** |
+| Pixel diff of two frames | unknown here | **unknown** |
+| Watch server serving state to the UI | 0.41-0.84 ms per `/api/state` | **measured** (v1 §8.2, loopback, mock) |
 
-The script was a scratch file outside the repo; the method above is enough to repeat it.
+Techniques [all NEW]:
+- **Diff-only observation.** Keep the last reading per source; after an action, re-read only the
+  source and region the action could touch (the cell range, the focused window, the dirty screen
+  rectangles), plus a cheap pixel diff to catch anything unexpected elsewhere.
+- **Event-driven invalidation.** An OS or app event feed (#915 `os-events`) marks what is stale,
+  so unchanged regions are never re-read.
+- **Persistent readers.** Keep one UNO reader process per trial instead of one spawn per call.
+- **Which source wins when they disagree:** the higher rung wins for that field, and the
+  disagreement is recorded. A disagreement between the app API and what is saved is information
+  (unsaved changes), not an error. A disagreement between the app API and pixels on a value the
+  agent is about to rely on holds the step and re-reads once.
 
-What these say: the watch server answers in about a millisecond, so it is not the bottleneck
-for P0. The bottlenecks are things that do not exist yet: a frame stream, an input path and a
-fork. The 250 ms poll is the one built-in latency, and it is a parameter (`pollMs`,
-`server.ts:77`).
+### 6.4 Wrong-step detection (W1.6)
 
----
+Today: Calc multi-step checkpoints decide each step from persisted bytes after the agent stops
+(`docs/gate/api.md:833-866`). Next [NEW]: a live step check after each action, from the highest
+available rung, that can flag a step as wrong *during* the run and trigger the retry early. A
+live check can trigger a retry or a hold; it can never mark a node done.
 
-## 9. Phased build plan
+### 6.5 What the user sees
 
-Every phase is cloud-builder work, testable on the mock transport with fakes, except the named
-latency measurements. Those are VM work for the local VM owner, under the VM lock, with
-scripted actions and no model. No phase may take VM time from the critical path
-(`m2-plan-draft.md` §7.0). No live model trials on Myco-authored tasks (CLAUDE.md §7).
-
-### P0: co-drive one desktop, with inline gate decisions
-
-Build:
-
-1. **One app.** The React viewer gains **Now** mode, fed live by the watch server's existing
-   API (`/api/state`, `/api/events`, `/timeline`). The plain watch page stays as the
-   no-JavaScript-build fallback (open question 1).
-2. **Operator channel.** Mount `createOperatorHandler` (`src/handoff/operator-server.ts:89`)
-   beside the watch server as its own loopback, token-gated listener (the TO FILE at
-   `docs/handoff/protocol.md:179`). The watch server keeps refusing non-GET.
-3. **Decision rail.** Policy rows from `myco.policy.log/1`, hold cards from pending handoffs,
-   gate verdicts from the decision log (§4.4).
-4. **Takeover and hand-back,** with `source: "operator"` (F2), the held-action rule (F3) and the
-   `human-input` summary.
-5. **Frame stream plus input** for one desktop: operator-side only, unreachable from the
-   agent's tool surface (F1, Tier 2, security review). Until it lands, P0 runs on the mock
-   transport's rendered frames, with takeover simulated by a scripted human.
-6. **Proof additions:** the HUMAN INTERVENTION block and the assistance label (S5).
-7. **CLI:** `myco` opens the UI (TTY), `myco takeover` / `myco handback` / `myco handoff`
-   aliases.
-
-Done when:
-
-- On the mock transport, a test drives: the agent proposes an irreversible save → hold card →
-  approve → forwarded; and takeover → the agent's next action is held → hand-back `fixed-it` →
-  held action dropped → the agent's next action runs. The run record carries both entries with
-  pre/post hashes, and the label is `assisted`.
-- The agent cannot reach the operator channel or the input path: boundary tests in the style of
-  `test/handoff/boundary.test.ts` and the launch audit refuse a plan that names them.
-- Every mock frame and record keeps `MOCK` / `MOCK · NOT EVIDENCE`. No control marks a run real.
-- A UI or stream failure mid-takeover ends the attempt with a host cause, never an agent cause.
-- gui-spec §11's checklist passes (screenshots, keyboard walk, tokens, perf, network off).
-- The latency harness exists and the VM owner has recorded focus fps, input round trip and
-  takeover latency on one local VM. The numbers are reported, not gated.
-
-Depends on: `src/watch/server.ts`, `viewer/`, `src/handoff/` (broker, operator server,
-snapshots), `src/policy/` (log, irreversible classifier), `run-trust.ts`. New: F1 to F5.
-
-### P1: a canvas of nodes, with fork
-
-Build: the **Canvas** view (S6) and pixel zoom (S7); the `branch` event (gui-spec §6.4,
-proposal); fork and retry edges from recorded episodes first (offline), then live fork on the
-Linux microVM backend; ≤ 10 live nodes with thumbnail streams; the dispute annotation (F6).
-
-Done when: a recorded multi-step run with a retry renders as a parent with a retry branch and a
-winner edge, deterministically (same input, same layout). On the Linux backend, `myco fork <run>
---from cpN` spawns a child node that appears on the canvas and can be co-driven like P0. Ten
-mock nodes pan and zoom with only on-screen nodes subscribed. Fork latency is measured by the VM
-owner and reported against §8.1.
-
-Depends on: P0; a desktop fork in `DesktopBackend` (it has none today, `backend.ts:104-114`);
-Track U snapshot restore (`linux-scale.md:78-99`); Track Q/episode format for recorded trees.
-
-### P2: a fleet
-
-Build: the **Fleet** view (S8) with grouping and totals; the ⚑ needs-you queue across runs
-(vision priority 2); deep links from the queue into P0's co-drive view; the job board's run list
-in the sidebar.
-
-Done when: 100 or more desktops from `runFleet` (`src/desktops/fleet.ts:122`), mock first,
-render without subscribing any stream at fleet zoom. Every open hold is reachable within two
-clicks and resolvable from the queue. Totals recompute from the records, never from UI state.
-
-Depends on: P1; track L fleet runner; track S schedules (for grouping); Track U density
-(`linux-scale.md:374`: ≥ 32 desktops per host).
+A badge on every step row and on each tile: `app-api ✓` (`exact`), `a11y ✓` (`structural`),
+`file ✓` (`saved-only`), `ocr ~` (`inferred`), `pixels ~` (`changed`). Text tokens and icons only,
+never verdict colours (`gui-spec.md:57`). Hover shows the fallbacks for that step
+(`state_read_range → a11y: SOURCE_MISSING`). A node whose done-condition could not be checked
+shows Unknown with `could not look` (gui-spec §4 rule 6).
 
 ---
 
-## 10. Open questions for Tiffany
+## 7. Developer API
 
-1. **One app or two?** Proposal: the React viewer (`viewer/`) becomes the only product UI, with
-   Now, Why, Proof, Canvas and Fleet; the plain watch page stays as a fallback. Yes or no?
-2. **Take over by button only, or also by touching the desktop?** Proposal: button (or
-   `Mod+Shift+T`) only; touch-to-take-over off by default.
-3. **Stream technology for P0.** Options: RFB/VNC from the guest (what the Anthropic demo and E2B
-   use), screenshot polling through `myco-rt observe`, or WebRTC. Proposal: RFB for P0, behind
-   the operator channel, with a Tier 2 security review. Agree?
-4. **Should the agent ever learn that a human is watching?** Proposal: no. Watching is passive.
-   Only a takeover or a hold reaches the agent, as a code.
-5. **Gate verdict dispute.** The gate's verdict cannot be overridden. Do you want the
-   record-only "dispute" annotation at all, and in P0 or P1? Proposal: P1.
-6. **Remote access.** The control channel is loopback only. Remote operators (and the vision's
-   "mobile approvals") need authentication, which open core defers. Proposal: loopback only
-   through M2; document SSH port forwarding.
-7. **`myco` with no argument opens the UI** on a TTY, changing today's "help, exit 1". OK?
-8. **Narrate-before-act hold** (§4.2). Ship the seam in P0 with the hold at 0 ms, or leave it out?
-9. **Who signs off UI work now?** gui-spec names "outer loop (Grok Bot) on behalf of Tiffany"
-   (`gui-spec.md:6`). Is that still the reviewer for UX PRs?
-10. **P1 before a real fork exists.** Ship the canvas on recorded episodes (offline) first, and
-    live fork when Track U lands?
-11. **First-run target.** Is "under 2 minutes" measured from a clean machine with a cold
-    `pnpm install`? This sandbox could not measure that (§7.3).
-12. **The closed products.** Operator / ChatGPT agent, Devin, Manus and Figma could not be read
-    here (egress blocked). Do you want a follow-up that checks those rows from a machine that can
-    open them, before P0 starts?
+### 7.1 The intended `@myco/sdk` usage (~15 lines)
 
----
+```ts
+import { Myco } from "@myco/sdk";                                  // [MISSING] package
+const myco = await Myco.connect();                                  // [MISSING] SDK; spawns myco-rt-mcp over stdio [ON MAIN server]
+const d = await myco.desktop.create({ readRoot: "/home/myco/work" });// [ON MAIN] tool `create` (main.rs:265)
+await d.act({ kind: "launch", app: "localc", args: ["prices.xlsx"] });// [ON MAIN] tool `act` (main.rs:286)
+const s = await d.observe();                                        // [ON MAIN] tool `observe` (main.rs:276)
+const cell = s.tree.find({ role: "table cell", name: "C4" });
+await d.act({ kind: "click", ref: cell.ref });                       // [ON MAIN] tool `act`
+await d.act({ kind: "typeText", ref: cell.ref, text: "4242\n" });   // [ON MAIN] tool `act`
+await d.act({ kind: "keyPress", keys: "ctrl+s" });                  // [ON MAIN] tool `act`
+const v = await d.verify({ taskId: "calc-ms-demo", claim: "saved" });// [MISSING] in myco-rt-mcp; gate exists as myco-gate MCP [ON MAIN]
+if (v.verdict !== "verified") {
+  const b = await d.fork({ from: "cp1" });                          // [MISSING] no fork anywhere in the runtime
+  await b.act({ kind: "keyPress", keys: "ctrl+z" });
+}
+const ev = await d.evidence();                                      // [ON MAIN] tool `evidence` (main.rs:294)
+await d.destroy();                                                  // [ON MAIN] tool `destroy` (main.rs:346)
+```
 
-## 11. gui-spec deviations needing sign-off
+The example uses only the action kinds the `act` tool lists (launch, click, typeText,
+typeTextGlobal, clickAt, keyPress; `main.rs:286-291`). The tool's schema types `action` as a
+plain object (`main.rs:288-290`), so the SDK's typed shapes must be pinned to the agent's
+parser before it ships. The wireframes' `setValue` is the policed Calc actuator's action kind
+(`src/policy/actuators.ts`), not a runtime `act` kind.
 
-| # | Deviation | Why |
+### 7.2 Today vs missing
+
+| SDK call | Backing on main | Status |
 |---|---|---|
-| D1 | A fourth and fifth mode, **Canvas** (`4`) and **Fleet** (`5`), beside Now / Why / Proof | Q3; gui-spec has three modes (`gui-spec.md:13-17`) |
-| D2 | In Now mode the Inspector slot shows the **decision rail** | the hold card must sit beside the live frame |
-| D3 | One new non-verdict colour token for the agent cursor overlay | gui-spec allows verdict colours only as accents (`gui-spec.md:57`); the cursor must not look like a verdict |
-| D4 | Hold cards carry three buttons in one row, not a modal | gui-spec §5 bans modals for anything the Inspector can show; this keeps to it |
-| D5 | Now mode and live streaming leave the "v1+ deferred" list (`gui-spec.md:371`) | P0 needs them |
+| `connect` | `myco-rt-mcp` stdio server (`main.rs:239-244`) | server ON MAIN; SDK **MISSING** |
+| `desktop.create`, `observe`, `observeScreenshot`, `act`, `evidence`, `readFile`, `writeFile`, `launchProcess`, `killProcess`, `relaunchProcess`, `reset`, `destroy` | the twelve tools at `main.rs:265-346`, pinned by `tools_list_exposes_exactly_the_six_ops` (`:830-850`) | ON MAIN as MCP tools |
+| `verify` | `myco-gate` MCP server (`src/gate/mcp-server.ts`), bound to one trial; not in `myco-rt-mcp` | **MISSING** from the runtime surface (`dev-surface-decision.md:52-53`) |
+| `fork` | none (`DesktopBackend` has create/run/capture/destroy only, `src/desktops/backend.ts:104-114`) | **MISSING** |
+| `replay` | offline replay of recorded runs (`docs/gate/replay.md`), not a runtime op | **MISSING** as an op |
+| `run(goal)` (the W1 flow from code) | none | **MISSING** (needs §5) |
 
-## 12. Follow-ups (for the coordinator to file after review; none filed by this PR)
+Note: dev-surface-decision lists "six ops" (`dev-surface-decision.md:22-23`); main now serves
+twelve. That line is stale; §10 records it.
 
-Each serves Track UX (M2 product surface); without it, P0 or P1 cannot be built.
+### 7.3 The minimal SDK (proposal: P1, with a P0 stub)
 
-- **F1** Operator-only frame stream and input channel for one desktop (Tier 2, security review).
-- **F2** Handoff source `operator` and the `human-input` summary on the entry (Tier 2, schema).
-- **F3** Agent-facing code for "a human took over; your held action was not run" (Tier 2).
-- **F4** Narrate-before-act hold seam in the policed wrappers (Tier 2, actuator path).
-- **F5** CLI: `myco` → UI on a TTY; `myco takeover`, `myco handback`, `myco handoff` aliases.
-- **F6** `myco.human-annotation/1` dispute record, outside every gate and grader import graph
-  (Tier 2, P1).
-- **F7** Desktop fork in `DesktopBackend` plus the `branch` event (Track U, P1).
-- **F8** Latency harness and the VM owner's measurement run (focus fps, input round trip,
-  takeover, fork), under the VM lock, no model.
-- **F9** Re-check the UNVERIFIED rows of §2.2 from a machine that can open those hosts.
+- **P0 stub:** `@myco/sdk` with `connect`, `desktop.create/observe/act/evidence/destroy` as
+  typed pass-throughs to `myco-rt-mcp`, plus `verify` that starts the one-trial `myco-gate`
+  beside it. Enough for W4 steps 1-5 without fork.
+- **P1:** `fork` (after F7), `run(goal)` (after the planner), progress via MCP progress
+  notifications, never MCP's experimental tasks (`dev-surface-decision.md:36-39`); screenshots
+  as files referenced by path and sha256, never inline (`:40-41`).
+
+---
+
+## 8. Speed budget
+
+### 8.1 Today, per phase
+
+"Prompt" does not exist on main, so the nearest real path stands in for each phase.
+
+| Phase | Windows R1 path (one VM) | Linux fleet path | Mock path (this sandbox) | Status |
+|---|---|---|---|---|
+| Prompt → plan | no planner | no planner | — | **unknown** (does not exist) |
+| Plan → first desktop ready | default reset **~21 s warm / ~165 s from a fresh UTM start** (`docs/research/findings/m2-05-fast-vm-reset.md:11-17`, also quoted at `docs/product/dev-surface-decision.md:28-29`); the R1 pilot measured **158 s median** (140-161) because the boot-class guard now refuses fast boots (Q1, PR #949 at `b4ab57b1`, `q1-boot-time-floor.md:64-72,130`) | fresh container to Calc painted **1.09 s median, 1.21 s max** (`host-requirements.md:61-62`; Q1 `:144`) | — | measured (committed records) |
+| Agent ready (deploy + open + seed) | **~92 s** (85-97) (Q1 `:69`) | inside the 1.09 s for Calc; agent deploy unknown | — | measured / unknown |
+| First action: observe | unknown | unknown | — | **unknown** |
+| Model call per step | episode **69.0 s median** (C1 screenshot arm, 29 rows; Q1 `:81`); per step unknown | — | none (scripted) | measured per episode; per step unknown |
+| Act | unknown | unknown | — | **unknown** |
+| Verify (gate) | post phase (capture, gate, ledger) **~1.4 s** (Q1 `:71`) | — | back-to-back gate decisions **8-10 ms** apart (§8.2) | measured |
+| Retry / reset between attempts | one more VM reset (above) | a fresh container | document checkpoint restore inside a mock episode | mixed |
+| **Trial total** | **255 s median** (234-265) (Q1 `:66`) | unknown with an agent | 8 gated mock decisions + 6 episodes in **1.55-1.63 s** warm, of which **~0.5-0.6 s** is process start | measured |
+
+**Dominant costs, in order:** (1) the Windows cold boot, 131-149 s of every reset (Q1 `:68`);
+(2) agent redeploy and seeding, ~92 s, because the base image holds no agent (Q1 `:108-110`);
+(3) model time, 69 s per episode median; (4) everything else (observe, act, gate, UI) is
+seconds or less, and most of it is unmeasured per step.
+
+### 8.2 Measured in this sandbox (for this spec)
+
+4-vCPU Intel Xeon 2.10 GHz container, 16 GiB, Node v22.23.5, main at `526ad284`, no VM, no
+model, no network beyond loopback. All rows are mock or simulated: **never evidence**.
+
+| What | Samples |
+|---|---|
+| `pnpm myco-gate demo --transport mock --family calc-multi-step` (8 gate decisions, 6 episodes) | 2,669 (cold), 1,629, 1,549 ms |
+| `pnpm myco-gate --help` (process + tsx start) | 614, 516, 599 ms |
+| Gate decision timestamps inside that demo (`checkedAt`) | back-to-back calls 8-10 ms apart; scenario to scenario 147-218 ms |
+| `pnpm myco-parallel --agent calc --display xvfb --allow-weak-isolation`, 8 trials per level (real headless Calc + own Xvfb per desktop, scripted agent, `linux-plain`, simulated) | N=1: 5.6, 6.3, 5.6 s · N=2: 3.1, 2.8, 3.0 s · N=4: 1.7, 1.8, 1.7 s. Speedup at N=4: 3.31x, 3.42x, 3.32x. Every trial got its expected verdict; 0 contaminated |
+| Same with `--n 1,2,4,8` | refused before start: `pool refused: maxConcurrent × cpusPerTrial = 8 exceeds cpuBudget 4` |
+| v1 measurements kept: `myco watch --demo` launch → URL 499-555 ms, → `PASS` 1,626-1,636 ms; `/api/state` 0.41-0.84 ms; SSE first byte 0.65-1.42 ms | (v1 §8.2, main `36e517e2`) |
+
+Reading: one Linux desktop with Calc, a scripted edit and a gated verdict costs about **0.7 s
+per trial** here (5.6 s / 8). Myco's own machinery is not the bottleneck; boot (Windows), deploy
+and the model are.
+
+### 8.3 100x targets per phase, and how
+
+| Phase | Today | 100x target | Techniques | Research tie |
+|---|---|---|---|---|
+| Prompt → plan on screen | none | ≤ 3 s (one model call; not 100x of anything) | inventory read host-side first; one planner call; template plans for repeated goals | — |
+| Plan → first desktop ready | 21 s default / 158 s pilot (Windows); 1.09 s (Linux cold) | **≤ 0.2 s** (100x of ~21 s); Linux warm handoff ≤ 50 ms | warm pool (a ready desktop handed over, not booted); memory-snapshot or copy-on-write fork per node; agent baked into the image (removes ~92 s) | Q1 #949 (where time goes), Q2 #916 W1/L1-L3 (`q2-techniques.md:84-109`): Linux L1 already ~1 s, L3 microVM snapshot "start almost instantly" [V]; Windows has **no** ~1 s path without a memory snapshot (`q2-techniques.md:60-73`) |
+| Observe | unknown | ≤ 20 ms per step | structured reads instead of screenshots; diff-only, event-invalidated reads; persistent readers (§6.3) | #909 / PR #915 |
+| Model call | 69 s per episode | **fewer calls**, not faster calls: ÷10 steps per node via structured state and batched actions; parallel nodes; speculative next action prepared while the current one is checked | batched/parallel model calls; prompt caching; a smaller model for routine steps | — |
+| Act | unknown | ≤ 20 ms | structural actions over AT-SPI/UNO, no pointer (`act.rs:153-158`) | — |
+| Verify | ~1.4 s post phase; gate 8-10 ms (mock) | ≤ 15 ms per node | gate already fast; read only the node's file | — |
+| Retry from checkpoint | a VM reset | ≤ 0.2 s | document restore (track K) today; desktop CoW fork later | Q3 #947 (what breaks on restore), Q4 #951 (fidelity) |
+
+What 100x means honestly: infrastructure phases (boot, reset, observe, act, verify) can each get
+100x or more. The model phase cannot get 100x faster per call; the end-to-end task gets its big
+cut from **fewer steps per node** and **parallel nodes**. On the Windows path, the R1 trial
+(255 s) is ~97% boot and deploy (Q1 `:66-69`); removing those is the 10x-30x that exists today
+without touching the model.
+
+Integrity limit on speed: rows from restored or reused desktops are **not evidence** until Q4's
+fidelity test passes and the lead rules (`q4-fidelity-test.md:3-5` at `1b32fd80`). Product runs
+(W1) may use them; evidence trials keep the cold-reset rule. Q3 lists what breaks on a memory
+restore (clock, shared entropy, frozen connections; `q3-restore-failure-cases.md:26-40` at
+`140f9a35`); the speed track must handle each before a restored desktop is used even for product
+runs.
+
+### 8.4 Right-sizing plus warm reuse vs naive fan-out
+
+Worked on W1 (12 extract nodes + merge). Arithmetic on the measured numbers above; per-node
+agent time **T = 60 s** is an estimate (the C1 episode median is 69 s, Q1 `:81`).
+
+**Windows path (one VM fits, VM lock):**
+
+| Strategy | Desktops booted | Wall time (estimate) |
+|---|---|---|
+| Naive: a fresh VM per node | 12 (serialised by the VM lock) | 12 × (158 reset + 92 deploy + 60 + 1.4) ≈ **3,735 s ≈ 62 min** |
+| Right-sized: 1 VM, document reset between nodes | 1 | 158 + 92 + 12 × (60 + 1.4 + ~3 s restore, estimate) ≈ **1,023 s ≈ 17 min** |
+
+3.7x faster and 11 fewer boots, with no performance trade-off, because the naive plan cannot run
+in parallel on this host anyway.
+
+**Linux path, a 4-vCPU host like this sandbox:**
+
+| Strategy | Desktops | Wall time (estimate) | Host cost |
+|---|---|---|---|
+| Naive: 12 at once | 12 | refused by today's caps on this host (§8.2). Forced, 12 agents share 4 vCPUs: no better than ~4-way parallel (measured ceiling 3.3-3.4x at N=4), so ≈ 3 × 61 s plus contention ≈ **≥ 185 s** | 12 × boot RAM (≥ 1 GiB idle, working set unknown); CPU pegged; the user's apps starve |
+| Right-sized: N = 4 (cap), warm reuse | 4 | 4 cold starts (fleet ladder: 4 ready in 0.99 s, `host-requirements.md:67`) + 3 rounds × (60 + ~0.2 s reset) ≈ **182 s** | one third of the RAM; headroom kept |
+| Right-sized on a laptop with load 5: N = 2 | 2 | 1 s + 6 × 60.2 ≈ **362 s** | user's apps keep their CPU |
+
+Right-sizing ties or beats naive fan-out on latency whenever the naive N exceeds what the host or
+the model budget can actually run in parallel, and always wins on resources: it boots fewer
+desktops, holds less RAM and keeps the user's machine responsive. When the host *can* run 12
+(Priya's 16-core box, cap 8 pending #1061), the governor picks the larger N, and the queue shows
+why it stops there.
+
+### 8.5 How this will be measured (no live model)
+
+- Per-phase fields already exist for real rows (`src/pilot/phase-timing.ts:5-16,24-45`; Q1
+  `:48-55`); no committed real row carries them yet.
+- F8: a latency harness on the Linux fleet and, under the VM lock, the VM owner's run: boot,
+  warm handoff, observe per source, act, gate, stream fps, input round trip, fork. Scripted
+  actions, no model. Numbers are reported, not gated.
+
+---
+
+## 9. Prior art for the desktop surface (supporting evidence, shortened from v1 §2)
+
+Checked 2026-12-01 against each project's default branch on GitHub (v1 method; quotes exact,
+lines as fetched). Closed products the v1 sandbox could not open are **UNVERIFIED**.
+
+| Tool | Take over / hand back | What breaks, or the gap | Source |
+|---|---|---|---|
+| Anthropic computer-use demo | A button rewrites the noVNC iframe's `view_only=1` to `view_only=0` ("Toggle Screen Control (On)") | The agent is not told; both drive one pointer | `computer-use-demo/image/static_content/index.html:36-68`, github.com/anthropics/claude-quickstarts. Verified |
+| E2B Desktop | `desktop.stream.get_url(view_only=True)`; optional `require_auth=True` | "There can be only one stream at a time" | `README.md:70-82,137-138`, github.com/e2b-dev/desktop. Verified |
+| Cua | "You and your agents work on the same desktop, each with your own cursor. Step in to make a choice, then hand the desktop back." | No verification step | `README.md:74,95`; `libs/cua-driver/docs/cursor-themes.md:3-14`, github.com/trycua/cua. Verified (README level) |
+| Browserbase | Live-view URLs valid up to 21,600 s | Control rests on a bearer URL; input semantics UNVERIFIED | `src/resources/sessions/sessions.ts:573-576`, github.com/browserbase/sdk-node. Verified (API shape) |
+| Steel, Scrapybara | live view UI; `pause()` stops the instance | not a co-drive pause | v1 §2.2 rows. Verified (README / SDK) |
+| tldraw | follow mode broken by any camera move; culling and debounced zoom | built for shapes, not N video tiles | `packages/editor/src/lib/editor/Editor.ts:3278-3294,3647-3653,5808-5815`. Verified |
+| LangSmith | feedback "bound to a run by a unique run ID" | UI UNVERIFIED | `src/langsmith/observability-concepts.mdx:86`, github.com/langchain-ai/docs. Verified (concepts) |
+| Operator / ChatGPT agent, Devin panes, Manus computer window, Figma, Braintrust UI | reported takeover and side panes | UNVERIFIED (hosts refused in v1) | — |
+
+Copy: (1) view-only by default, control only by an explicit act, tied to the pause gate;
+(2) a separate, labelled agent cursor with "step in, hand back"; (3) human input as its own record
+bound to the run. Avoid: (1) a control toggle the agent does not know about; (2) one stream at a
+time; (3) control by a bearer URL alone. The planner rows are in §5.8.
+
+---
+
+## 10. What this keeps, changes or supersedes in the existing design docs
+
+| Doc and lines | Kept | Changed | Superseded |
+|---|---|---|---|
+| `docs/design/gui-spec.md:1-6` (binding status, owner) | binding for every surface; deviations need sign-off | — | — (reviewer question, §12 Q8) |
+| `gui-spec.md:10-21` (Viewer as "flight recorder", three questions, modes) | Proof, Why, Now and their questions | The product is no longer only a recorder: it starts runs. Adds **Home** and **Plan** (S1, S2) | "It is not a chat app" stays; the prompt box is one input line, not a chat |
+| `gui-spec.md:37-104` (visual system: colours, type, space) and `docs/design/tokens.json` (`bg` :5, `text` :17, `live` :25, `verdict` :26, `motion` :284) | all of it; verdict colours stay the only accents (`gui-spec.md:57`) | one new non-verdict token for the agent-cursor overlay and one for the source badge outline (D3) | — |
+| `gui-spec.md:105-118` (layout grid) | App bar, Verdict Bar, Scrubber fixed | Center hosts the canvas (S3); Inspector slot hosts the decision rail in Now (D2) | — |
+| `gui-spec.md:239-254` (J4-J6) | J4 (live run with branch) is S3/S4's base; J5 compare and J6 replay feed W3 | J4 grows from one desktop to many; J6 "Replay" becomes "Fork from here" for live runs | — |
+| `gui-spec.md:256-284` (continuity rules, negatives) | all, including "no modal", "no toasts in v0", "Unknown never softened" | the needs-you strip is a pinned region, not a toast | — |
+| `gui-spec.md:361-371` (MVP cut line) | v0 as shipped | Now mode, live follow, branches, compare, replay leave the v1+ deferred list (D5) | the "fleet Desk overview" item is replaced by the canvas group zoom (§4.4) |
+| `gui-spec.md:373-380` (four doors, core API `create, observe, act, verify, fork, replay, close`) | thin layers, GUI never on a private path | adds `run(goal)` to the core API | — |
+| `gui-spec.md:394-398` (open questions) | — | Q2 (live transport) gets a proposal: an operator-only stream (F1) | Q3 resolved by dev-surface-decision |
+| `docs/design/ui-prompt-template.md:6-55` | the template for every UI brief | slot "Question it answers" adds `Plan`; slot "Journey(s)" adds W1-W4 (`:9-10`) | — |
+| `docs/product/dev-surface-decision.md:11-14` (SDK over MCP/stdio) | the decision | — | — |
+| `dev-surface-decision.md:22-23` ("serves six ops") | — | **stale**: main serves twelve tools (`main.rs:830-850`) | — |
+| `dev-surface-decision.md:52-53` (lacks verify, fork, replay) | still true on main | §7.3 proposes verify in the P0 stub, fork in P1 | — |
+| v1 of this spec (`0eff0258`) | research, wireframes S2-S5 → S4/S5, shared control, override-as-record, integrity rules | reordered behind personas and walkthroughs; plan, governor, sensing, SDK, speed added | dispute annotation, narrate-before-act hold, Fleet screen (cut, §3.5) |
+
+gui-spec deviations needing sign-off: **D1** new modes Home, Plan and the canvas in Now;
+**D2** decision rail in the Inspector slot; **D3** two non-verdict tokens; **D4** hold cards as an
+inline row, not a modal; **D5** Now and live streaming leave the deferred list.
+
+---
+
+## 11. Phased plan
+
+Every item is cloud-builder work testable on the mock transport with fakes, except the named
+measurements, which are VM-owner work under the VM lock with scripted actions and no model. No
+live model trials on Myco-authored tasks (CLAUDE.md §7).
+
+### P0, three tracks in parallel
+
+**P0-GUI: W1 on one host, mock first.**
+- S1 Home, S2 Plan review (with a *scripted* planner on mock tasks first), S3 canvas with up to
+  4 desktops, S4 focus, S5 result; operator channel mounted beside the watch server (watch stays
+  GET-only); hold cards; take over and hand back (F1-F3); CLI parity.
+- Done when: on the mock transport, a test drives W1 end to end: a scripted plan of 4 nodes, 2
+  desktops, one refuted checkpoint retried, one hold approved, one take over with `fixed-it`; the
+  result shows 4 node verdicts, labels `assisted`, pre/post hashes; every frame says
+  `MOCK · NOT EVIDENCE`; the agent cannot reach the operator channel (boundary tests in the style
+  of `test/handoff/boundary.test.ts`); a UI failure mid-take-over ends with a host cause;
+  gui-spec §11 checklist passes.
+
+**P0-SPEED: the 100x infrastructure track.**
+- Warm pool and warm reuse for Linux desktops; document reset between nodes; agent baked into
+  the Windows base image (removes ~92 s; Q1 `:108-110`); persistent state readers; the latency
+  harness (F8).
+- Done when: on the Linux fleet, warm handoff to a ready desktop is measured p50 ≤ 50 ms and
+  document reset ≤ 0.5 s; the VM owner reports Windows trial time with the agent baked in;
+  every number reported per phase with its sample list. Microvm snapshot restore (Q2 L3) and the
+  Windows RAM-template (Q2 W1) stay gated on Q3/Q4 and a lead ruling.
+
+**P0-GOV: resource governor.**
+- Live capacity reading, the rule in §5.7, admission queue, the closed reason set, laptop cap,
+  user override within cap.
+- Done when: with a fake host (scripted free RAM, load, disk), tests show the chosen N and reason
+  for each case in §5.7, a queue instead of overcommit when capacity drops, and no desktop
+  started below the headroom floor.
+
+### P1
+
+- **Planner for real goals:** free-text goal → plan file → compiled done-conditions → approval →
+  per-node registry and gates; `calc-collect` family (pre-registered, Tier 2); merge and dedupe;
+  partial re-plan. Builds on `src/orchestrate/` admission and limits.
+- **Minimal SDK** (§7.3): P0 stub ships with P0-GUI if cheap, otherwise P1; `fork` and `run(goal)`
+  in P1.
+- **Fork** (F7): desktop copy-on-write fork on the Linux microVM backend; canvas fork edges and
+  winner; document-restore fork as the interim.
+- **Sensing:** source badges from #915's fused observation; diff-only reads.
+- Done when: W1 runs on the Linux fleet with scripted agents (simulated, never evidence) from a
+  typed goal over 12 real `.xlsx` files, and W3's fork produces a winner edge; W4's script runs.
+
+### P2
+
+- Remote-host burst (configured only); canvas group zoom for 40+ nodes; Windows desktops in the
+  same plan (VM lock respected, N = 1 for that profile); browser DOM source and the research
+  variant.
+
+---
+
+## 12. Open questions for Tiffany
+
+1. **Identity.** Retitle Myco from "Verified GUI test runner" (`bin/myco:40`) to "the system that
+   runs and steers agent desktops"? Proposed wording in F11.
+2. **Plan approval.** Always require Run on the plan, with no auto-proceed timer (unlike Devin's
+   30 s default)? Proposal: yes; a per-user "skip review for template plans" later.
+3. **Reused desktops for product runs.** W1 resets the *document* between nodes on one desktop,
+   not the desktop. OK for product runs (never evidence), with evidence trials keeping the
+   cold-reset rule?
+4. **Governor defaults.** 25% CPU and 4 GiB RAM headroom, 20 GB disk floor, laptop cap 2, idle
+   grace 120 s. Right numbers?
+5. **Done-conditions for open-ended research.** Accept that a research-style node can at best be
+   "structure and capture verified, content Unknown"?
+6. **One app.** The React viewer becomes the one product UI (Home, Plan, Now, Why, Proof), with
+   the plain watch page as fallback?
+7. **Stream for P0.** RFB/VNC from the guest behind the operator channel, with a Tier 2 security
+   review?
+8. **Reviewer.** gui-spec names the outer loop (Grok Bot) as UI reviewer (`gui-spec.md:6`). Still
+   so?
+9. **SDK in P0 or P1?** Proposal: the stub in P0 only if it does not delay P0-GUI.
+10. **`myco` with no argument opens the UI on a TTY** (today: help, exit 1). OK?
+11. **Cuts.** Confirm cutting the dispute annotation, the narrate-before-act hold and the Fleet
+    screen until a walkthrough needs them.
+12. **Unverified prior art.** Re-check the UNVERIFIED rows (§5.8, §9) from a machine that can
+    open those pages, before P1's planner work starts?
+
+---
+
+## 13. Follow-ups (for the coordinator to file after review; none filed by this PR)
+
+Each serves Track UX (M2 product surface); without it the named phase cannot be built.
+
+- **F1** Operator-only frame stream and input channel per desktop (Tier 2, security review). P0-GUI.
+- **F2** Handoff source `operator` and the `human-input` counts summary (Tier 2, schema). P0-GUI.
+- **F3** Agent-facing code for "a human took over; your held action was not run" (Tier 2). P0-GUI.
+- **F5** CLI: `myco` → UI on a TTY; `myco run`, `takeover`, `handback`, `handoff`, `fork`. P0-GUI.
+- **F7** Desktop fork in `DesktopBackend` plus the `branch` event (Track U). P1.
+- **F8** Latency harness and the VM owner's measurement run, per phase and per source, under the
+  VM lock, no model. P0-SPEED.
+- **F9** Re-check the UNVERIFIED rows of §5.8 and §9.
+- **F10** Resource governor (live capacity, queue, reasons, laptop cap). P0-GOV.
+- **F11** Product identity: tagline and help text in `bin/myco`, docs entry points. P0-GUI.
+- **F12** `myco.plan/1` plan file and its record in the run (plan edits, fork notes by hash). P1.
+- **F13** `calc-collect` oracle family, pre-registered (Tier 2). P1.
+- **F14** Warm pool, warm reuse and document reset between nodes (Linux). P0-SPEED.
+- **F15** Bake the agent into the Windows base image (Q1's biggest non-boot cut). P0-SPEED.
+- **F16** Correct `dev-surface-decision.md:22-23` ("six ops") to the twelve tools on main. Tier 0.
+
+(F4 and F6 from v1 are cut; see §3.5.)
