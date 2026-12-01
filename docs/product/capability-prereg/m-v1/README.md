@@ -61,8 +61,8 @@ The analysis refuses a pack in each of these cases:
 - the pack's hash does not match `prereg.json`;
 - `prereg.json` is not committed at the pack's recorded commit;
 - an analysis file has changed since the freeze;
-- the pack mixes simulated and real rows (a row or pack is real only when its `simulated`
-  field is absent or exactly `false`);
+- the pack mixes simulated and real rows (by this track's own check, a row or pack is
+  simulated unless its `simulated` field is absent or exactly `false`);
 - the pack is real and `ratification.status` is not `ratified`;
 - the pack is real and a lead ruling is pending (`LEAD_RULING_PENDING`).
 

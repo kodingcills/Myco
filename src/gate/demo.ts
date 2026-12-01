@@ -22,7 +22,14 @@
  * fails the replay binding check given as either run's log, by design.
  */
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { mcpStdio } from "../baseline/mcp-stdio.ts";
@@ -133,19 +140,37 @@ export type DemoFrameObserver = (
   observation: DesktopObservation,
 ) => string | Uint8Array | undefined;
 
-/** The harness side of one bound trial: its own log and timeline, held in memory. */
-class TrialRecorder {
+/**
+ * Where a recorder also writes the trial's own log and timeline manifest, so a watch server
+ * can join them (`/timeline/<run>`). Harness-owned paths, never under the agent's guest dir.
+ */
+export interface TrialReplayFiles {
+  readonly log: string;
+  readonly manifest: string;
+}
+
+/**
+ * The harness side of one bound trial: its own log and timeline, held in memory and, when
+ * `files` is given, appended to those two files as they grow (same bytes, same order).
+ */
+export class TrialRecorder {
   #log = "";
   readonly #timeline: TimelineRecord[] = [];
 
   constructor(
     readonly taskId: string,
     readonly runId: string,
-  ) {}
+    private readonly files?: TrialReplayFiles,
+  ) {
+    if (files !== undefined) {
+      for (const path of [files.log, files.manifest]) mkdirSync(dirname(path), { recursive: true });
+    }
+  }
 
   /** Lines the trial's own bound gate appended. */
   addLines(bytes: string): void {
     this.#log += bytes;
+    if (this.files !== undefined && bytes.length > 0) appendFileSync(this.files.log, bytes);
   }
 
   /** One capture, bracketed by the trial's own log just before and just after it. */
@@ -160,7 +185,10 @@ class TrialRecorder {
           : null;
     if (bytes === null) return;
     const after = currentAnchor(Buffer.from(this.#log, "utf8"));
-    this.#timeline.push(timelineRecord(this.runId, this.#timeline.length, bytes, before, after));
+    const record = timelineRecord(this.runId, this.#timeline.length, bytes, before, after);
+    this.#timeline.push(record);
+    if (this.files !== undefined)
+      appendFileSync(this.files.manifest, `${JSON.stringify(record)}\n`);
   }
 
   snapshot(): DemoTrial {
@@ -175,7 +203,7 @@ class TrialRecorder {
 }
 
 /** The size of a file, 0 when it does not exist yet. */
-function sizeOf(path: string): number {
+export function sizeOf(path: string): number {
   try {
     return statSync(path).size;
   } catch {
@@ -187,7 +215,7 @@ function sizeOf(path: string): number {
  * What a file gained past `offset`, or nothing when it cannot be read: a gate whose log write
  * failed answered `AUDIT_FAILED` and logged no line, so its trial gains none either.
  */
-function appendedSince(path: string, offset: number): string {
+export function appendedSince(path: string, offset: number): string {
   try {
     return readFileSync(path).subarray(offset).toString("utf8");
   } catch {

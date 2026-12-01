@@ -69,6 +69,7 @@ const row = {
   seq: FIRST.seq,
   plannerModelId: "scripted-fixture",
   simulated: true,
+  provenance: "simulated",
   claim: "done",
   grade: "pass",
   steps: 4,

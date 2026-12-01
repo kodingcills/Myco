@@ -27,6 +27,7 @@
 import type { Verdict } from "../core/verify.ts";
 import {
   AUDIT_WITHOUT_RECEIPT,
+  type CheckpointInputsResult,
   type IntegrityViolation,
   type SealReceipt,
   type VerdictInputs,
@@ -161,6 +162,46 @@ export function openForTrial(
   const read = readReceipt(receipt);
   if ("problem" in read) return { ok: false, violations: [read.problem] };
   return vault.openVerdictInputs(runId, read.receipt);
+}
+
+/**
+ * #588 (demo spec §1.4): open checkpoint `k` of the bound trial. The same rules as
+ * `openForTrial`: the vault is opened only for `binding.runId`, only when the request names
+ * exactly that run, and only with the binding's well-formed receipt. There is no audit form:
+ * `AUDIT_WITHOUT_RECEIPT` is refused (`readReceipt`), so a checkpoint is always receipt-bound.
+ */
+export function openCheckpointForTrial(
+  vault: VerdictVault,
+  binding: TrialBinding,
+  k: number,
+  requestedRunId: string = binding?.runId,
+): CheckpointInputsResult {
+  let runId: unknown;
+  let receipt: unknown;
+  try {
+    runId = binding?.runId;
+    receipt = binding?.receipt;
+  } catch {
+    runId = undefined;
+  }
+  if (typeof runId !== "string" || runId.length === 0)
+    return {
+      ok: false,
+      violations: [{ code: "run-not-bound", detail: "the gate has no bound trial" }],
+    };
+  if (requestedRunId !== runId)
+    return {
+      ok: false,
+      violations: [
+        {
+          code: "run-not-bound",
+          detail: "this gate is bound to another trial; only the bound run id is checked",
+        },
+      ],
+    };
+  const read = readReceipt(receipt);
+  if ("problem" in read) return { ok: false, violations: [read.problem] };
+  return vault.openCheckpoint(runId, read.receipt, k);
 }
 
 function runOracle(opened: VerdictInputsResult, oracle: SealedOracle): Verdict {
