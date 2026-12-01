@@ -60,9 +60,11 @@ import { join } from "node:path";
 import {
   analyzeJV1,
   canonicalJson,
+  type JRowProvenance,
   type JScheduledTrial,
   type JTrialRow,
   type JV1Result,
+  jRowProvenance,
   jV1Schedule,
 } from "./j-v1-analysis.ts";
 import {
@@ -220,6 +222,11 @@ export interface JV1PackHeader {
   readonly trials: number;
   /** True for a plumbing pack: it accepts only simulated rows and is never evidence. */
   readonly simulated: boolean;
+  /**
+   * The pack's positive provenance (#936), derived from `simulated`: `"real"` or
+   * `"simulated"`. The shared guard counts rows only in a `"real"` pack.
+   */
+  readonly provenance: JRowProvenance;
 }
 
 export interface JV1HaltRecord {
@@ -273,6 +280,7 @@ function expectedHeader(check: Extract<JV1FrozenCommitCheck, { ok: true }>, simu
     analysisSha256: analysis.sha256,
     trials: jV1Schedule(check.loaded.prereg).length,
     simulated,
+    provenance: jRowProvenance(simulated),
   };
   return header;
 }
@@ -286,6 +294,7 @@ function expectedHeader(check: Extract<JV1FrozenCommitCheck, { ok: true }>, simu
 function analysisInput(
   check: Extract<JV1FrozenCommitCheck, { ok: true }>,
   lookup: (commit: string) => string | null,
+  pack: JV1PackHeader,
   rows: readonly unknown[],
 ) {
   const input = {
@@ -293,6 +302,7 @@ function analysisInput(
     packPreregHash: check.preregHash,
     packPreregCommit: check.commit,
     preregHashAtCommit: lookup,
+    pack,
     rows,
   };
   return input;
@@ -311,9 +321,10 @@ function cachedLookup(repoRoot: string, check: Extract<JV1FrozenCommitCheck, { o
 function rowMisfit(
   repoRoot: string,
   check: Extract<JV1FrozenCommitCheck, { ok: true }>,
+  header: JV1PackHeader,
   rows: readonly unknown[],
 ): "ROW_INVALID" | "ROW_NOT_SCHEDULED" | "ANALYSIS_REFUSED" | null {
-  const result = analyzeJV1(analysisInput(check, cachedLookup(repoRoot, check), rows));
+  const result = analyzeJV1(analysisInput(check, cachedLookup(repoRoot, check), header, rows));
   if (result.computed) return null;
   const { reasons } = result;
   if (reasons.some((r) => r.startsWith("ROW_INVALID"))) return "ROW_INVALID";
@@ -393,7 +404,7 @@ export function openJV1Pack(opts: OpenJV1PackOptions): JV1Pack {
         throw new JV1PackError("PACK_NOT_SCHEDULE_PREFIX");
       rows.push(row);
     }
-    if (rows.length > 0 && rowMisfit(opts.repoRoot, check, rows) !== null)
+    if (rows.length > 0 && rowMisfit(opts.repoRoot, check, header, rows) !== null)
       throw new JV1PackError("PACK_NOT_SCHEDULE_PREFIX");
     started = readLedger(attemptsPath, schedule);
     if (started === rows.length + 1) {
@@ -441,7 +452,8 @@ export function openJV1Pack(opts: OpenJV1PackOptions): JV1Pack {
       if (want === undefined) throw new JV1PackError("PACK_COMPLETE");
       if (started !== rows.length + 1) return failClosed("ROW_NOT_STARTED");
       const misfit =
-        quickMisfit(row, want, header.simulated) ?? rowMisfit(opts.repoRoot, check, [...rows, row]);
+        quickMisfit(row, want, header.simulated) ??
+        rowMisfit(opts.repoRoot, check, header, [...rows, row]);
       if (misfit !== null) return failClosed(misfit);
       const line = canonicalJson(row);
       appendFileSync(rowsPath, `${line}\n`);
@@ -582,7 +594,11 @@ export function finalizeJV1Pack(opts: {
     .split("\n")
     .map((line) => JSON.parse(line) as unknown);
   // The full hardened lookup, read fresh: the decision the analysis writes never uses a cache.
-  const result = analyzeJV1(analysisInput(check, (c) => jV1PreregHashAtCommit(repoRoot, c), rows));
+  // The guard reads the pack file exactly as it is on disk (#936); open checked it equals the
+  // header this repository derives.
+  const result = analyzeJV1(
+    analysisInput(check, (c) => jV1PreregHashAtCommit(repoRoot, c), onDisk as JV1PackHeader, rows),
+  );
   const out: JV1PackAnalysis = {
     schema: J_V1_PACK_ANALYSIS_SCHEMA,
     simulated: pack.header.simulated,
