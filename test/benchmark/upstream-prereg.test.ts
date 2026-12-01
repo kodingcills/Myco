@@ -856,6 +856,20 @@ describe("#780/#781: per-arm numbers carry arm (c)'s re-verify turn and the dump
     const zero = rows.map((r, i) => (i === 2 * n ? ({ ...r, steps: 0 } as PublicR1Row) : r));
     expect(summarizeArms(zero)["self-check"].steps).toBe(7 * n - 7);
     expect(analyze(ruled(), zero).perArm["self-check"].steps).toBe(7 * n - 7);
+    // An arm whose rows all record 0 steps meets the rule, so its total is 0, not null,
+    // and every row is still a trial (#1069 D1).
+    const allZero = rows.map((r) =>
+      r.arm === "self-check" || r.arm === "gate-before-done"
+        ? ({ ...r, steps: 0 } as PublicR1Row)
+        : r,
+    );
+    const zeroArms = {
+      "no-gate": { trials: n, steps: 5 * n, notes: [] },
+      "gate-before-done": { trials: n, steps: 0, notes: [] },
+      "self-check": { trials: n, steps: 0, notes: [...SELF_CHECK_ARM_NOTES] },
+    };
+    expect(summarizeArms(allZero)).toEqual(zeroArms);
+    expect(analyze(ruled(), allZero).perArm).toEqual(zeroArms);
     // An arm with no rows reports no steps; arm (c) still carries its notes.
     expect(summarizeArms([])).toEqual({
       "no-gate": { trials: 0, steps: null, notes: [] },

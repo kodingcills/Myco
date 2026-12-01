@@ -82,8 +82,9 @@ export const SELF_CHECK_MAY_NOT_READ = [
 /**
  * #781 (#741 N3): by design (18:11Z, pre-registered) arm (c) turns every episode's first DONE
  * into WAIT and a re-verify turn, so it spends at least one extra step on every episode with a
- * DONE, unless the step budget runs out first; arm (b) spends one only on each gate refusal. Every per-arm step, turn or cost figure carries this note
- * (`PublicR1Analysis.perArm`), so a head-to-head count is not misread.
+ * DONE, unless the step budget runs out first; arm (b) spends one only on each gate refusal.
+ * Every per-arm step, turn or cost figure carries this note (`PublicR1Analysis.perArm`), so a
+ * head-to-head count is not misread.
  */
 export const SELF_CHECK_REVERIFY_NOTE =
   "Arm (c) self-check includes one mandatory re-verification turn per episode with a DONE: its first DONE always becomes WAIT and uses that step (pre-registered, lead ruling 18:11Z). Arm (b) gate-before-done uses an extra step only on each gate refusal. Compare per-arm steps, turns and cost with this in mind.";
