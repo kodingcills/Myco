@@ -113,9 +113,17 @@ export function pinnedFiles(p: CV1Preregistration): PinnedFile[] {
  * (a pinned file's bytes differ).
  */
 export function loadCV1Prereg(root: string): { file: CV1PreregFile; hash: string } {
+  return readCV1Prereg((path) => readFileSync(join(root, path)));
+}
+
+/** Validate the pre-registration and its pins with a single source of file bytes. */
+export function readCV1Prereg(read: (path: string) => Buffer): {
+  file: CV1PreregFile;
+  hash: string;
+} {
   let file: CV1PreregFile;
   try {
-    file = JSON.parse(readFileSync(join(root, CV1_PREREG_PATH), "utf8")) as CV1PreregFile;
+    file = JSON.parse(read(CV1_PREREG_PATH).toString("utf8")) as CV1PreregFile;
   } catch {
     throw new CV1Refusal("PREREG_UNREADABLE");
   }
@@ -131,11 +139,11 @@ export function loadCV1Prereg(root: string): { file: CV1PreregFile; hash: string
   if (typeof bar?.text !== "string" || sha256(bar.text) !== bar.sha256)
     throw new CV1Refusal("BAR_HASH_MISMATCH");
   for (const f of pinnedFiles(file.preregistration)) {
-    let actual: string | null = null;
+    let actual: string;
     try {
-      actual = sha256(readFileSync(join(root, f.path)));
+      actual = sha256(read(f.path));
     } catch {
-      actual = null;
+      throw new CV1Refusal("PINNED_FILE_CHANGED");
     }
     if (actual !== f.sha256) throw new CV1Refusal("PINNED_FILE_CHANGED");
   }

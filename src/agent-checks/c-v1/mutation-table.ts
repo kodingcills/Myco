@@ -33,6 +33,7 @@ export const CV1_GUARDS = [
   "value claim",
   "provenance",
   "bar-item checks",
+  "frozen commit",
 ] as const;
 export type Guard = (typeof CV1_GUARDS)[number];
 
@@ -574,5 +575,39 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
       },
     ],
     killedBy: barItem("item 3: the known limit must deny R1 evidence"),
+  },
+  {
+    id: "unmanifested-claim-accepted",
+    guard: "bar-item checks",
+    disables: "items 2 and 3: R5 results for claims outside the manifest are accepted",
+    edits: [
+      {
+        file: ANALYSIS,
+        anchor: "Object.keys(byClaim).length !== e.claims.length ||",
+        replacement: "",
+      },
+    ],
+    killedBy: barItem("items 2 and 3: every frozen claim needs a complete passing R5 result"),
+  },
+  {
+    id: "working-tree-corpus",
+    guard: "frozen commit",
+    disables: "the corpus pin is verified and analysed using the working tree's cases",
+    edits: [
+      {
+        file: "scripts/c-v1-analysis.ts",
+        anchor: "const { file, hash } = readCV1Prereg((path) => {",
+        replacement: `const { file, hash } = readCV1Prereg((path) => {
+      if (path === "benchmark/agent-checks/pc-v1/cases.jsonl") {
+        const bytes = readFileSync(resolve(root, path));
+        blobs.set(path, bytes);
+        return bytes;
+      }`,
+      },
+    ],
+    killedBy: {
+      file: ANALYSIS_TEST,
+      name: "c-v1 CLI frozen commit > refuses tampered frozen cases even with the real corpus at HEAD",
+    },
   },
 ]);

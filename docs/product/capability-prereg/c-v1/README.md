@@ -10,7 +10,7 @@ An agent-written check is never the grader, and its signal is never evidence. Th
 | Frozen corpus | `benchmark/agent-checks/pc-v1/cases.jsonl` (49 cases) and `manifest.json`, both pinned by SHA-256 |
 | Corpus builder and freeze test | `test/agent-checks/pc-v1-corpus.ts`, `test/agent-checks/pc-v1-freeze.test.ts` |
 | Conformance (the frozen file through `proposeAgentCheck`) | `test/agent-checks/pc-v1-shard-{1,2,3}.test.ts`, via `pc-v1-run.ts` |
-| Mutation table and proof | `src/agent-checks/c-v1/mutation-table.ts` (38 mutants, 11 guards), `scripts/c-v1-mutation-proof.ts` |
+| Mutation table and proof | `src/agent-checks/c-v1/mutation-table.ts` (40 mutants, 12 guards), `scripts/c-v1-mutation-proof.ts` |
 | Analysis (through the shared guard, #716) | `scripts/c-v1-analysis.ts`, `src/agent-checks/c-v1/analysis.ts` |
 | Hashes | `npx tsx scripts/c-v1-freeze.ts --check` (or `--write` while a draft with no run data) |
 
@@ -23,7 +23,7 @@ pc-v1 is the planted bad checks of `test/agent-checks/`, each with the outcome i
 
 A changed planted check is a new corpus version (pc-v2), never an edit of pc-v1.
 
-The results pack records `frozenCommit` as the full Git commit ID. The CLI reads the preregistration at that commit and refuses the pack unless its hash agrees with the pack and the loaded draft. Both accepted rows record `documentSha256` over the exact CSV bytes sent to the check and `selftestByClaim` with `runs` and `caught` counts for every claim in the frozen manifest.
+The results pack records `frozenCommit` as the full Git commit ID. The CLI validates the preregistration and verifies the SHA-256 of every pinned file at that commit. It requires the pack's preregistration hash to match and analyses the verified corpus bytes from the commit. A missing or changed pinned blob causes `PREREG_HASH_MISMATCH` (exit 2). Both accepted rows record `documentSha256` over the exact CSV bytes sent to the check and `selftestByClaim` with `runs` and `caught` counts for exactly the claims in the frozen manifest.
 
 ## Simulated rows never count (lead ruling 2026-11-29 11:3xZ, resolved)
 

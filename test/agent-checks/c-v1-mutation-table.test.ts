@@ -75,6 +75,7 @@ describe("c-v1 mutation table", () => {
       "control-status-unchecked",
       "limit-code-unchecked",
       "limit-evidence-unchecked",
+      "unmanifested-claim-accepted",
     ]);
     for (const m of bar) {
       expect(m.killedBy.file).toBe("test/agent-checks/c-v1-analysis.test.ts");
@@ -108,6 +109,7 @@ describe("c-v1 mutation table", () => {
   it("only mutates the guards' own files", () => {
     const files = new Set(MUTANTS.flatMap((m) => m.edits.map((e) => e.file)));
     expect([...files].sort()).toEqual([
+      "scripts/c-v1-analysis.ts",
       "src/agent-checks/c-v1/analysis.ts",
       "src/agent-checks/check.ts",
       "src/plugins/host/registry.ts",

@@ -4,9 +4,8 @@
  *   npx tsx scripts/c-v1-analysis.ts --results <c-v1-results.json>
  *
  * `--results` is a `myco.agent-checks.c-v1-results/1` file. Prints the
- * `myco.agent-checks.c-v1-report/1` report as JSON. The pre-registration at the pack's frozen commit must
- * be the one loaded (`git show`; the shared capability-analysis guard, #652), else the run is
- * refused.
+ * `myco.agent-checks.c-v1-report/1` report as JSON. The pre-registration and its pinned
+ * files are verified at the pack's frozen commit, and the analysis uses that corpus.
  *
  * While c-v1 lists anything pending (ratification of C's proposed bar, the conformance runner),
  * the verdict is "not shown" (LEAD_RULING_PENDING), whatever the data says. Under the lead
@@ -21,27 +20,32 @@
  */
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { analyzeCV1, resultsFrozenCommit } from "../src/agent-checks/c-v1/analysis.ts";
 import { pcV1Expectations } from "../src/agent-checks/c-v1/corpus.ts";
-import {
-  CV1_PREREG_PATH,
-  CV1Refusal,
-  cv1FileHash,
-  loadCV1Prereg,
-} from "../src/agent-checks/c-v1/prereg.ts";
+import { CV1Refusal, readCV1Prereg } from "../src/agent-checks/c-v1/prereg.ts";
 
-/** The c-v1 pre-registration hash at the recorded commit, or null (#652 rule 3). */
-function committedPreregSha256(root: string, commit: string): string | null {
-  const r = spawnSync("git", ["show", `${commit}^{commit}:${CV1_PREREG_PATH}`], {
-    cwd: root,
-    encoding: "utf8",
-  });
-  if (r.status !== 0) return null;
+function loadFrozenCorpus(root: string, commit: string) {
+  const blobs = new Map<string, Buffer>();
   try {
-    return cv1FileHash(JSON.parse(r.stdout));
+    const { file, hash } = readCV1Prereg((path) => {
+      const r = spawnSync(
+        "git",
+        ["--no-replace-objects", "cat-file", "blob", `${commit}^{commit}:${path}`],
+        {
+          cwd: root,
+        },
+      );
+      if (r.status !== 0) throw new CV1Refusal("PREREG_HASH_MISMATCH");
+      blobs.set(path, r.stdout);
+      return r.stdout;
+    });
+    const prereg = file.preregistration;
+    const cases = blobs.get(prereg.corpus.cases.path);
+    if (!cases) throw new CV1Refusal("PREREG_HASH_MISMATCH");
+    return { prereg, hash, cases };
   } catch {
-    return null;
+    throw new CV1Refusal("PREREG_HASH_MISMATCH");
   }
 }
 
@@ -55,12 +59,6 @@ if (!resultsPath) {
 
 const root = resolve(import.meta.dirname, "..");
 try {
-  const { file, hash } = loadCV1Prereg(root);
-  const p = file.preregistration;
-  const corpus = pcV1Expectations(
-    readFileSync(join(root, p.corpus.cases.path), "utf8"),
-    p.corpus.cases.sha256,
-  );
   let results: unknown;
   try {
     results = JSON.parse(readFileSync(resultsPath, "utf8"));
@@ -68,7 +66,9 @@ try {
     throw new CV1Refusal("RESULTS_UNREADABLE");
   }
   const commit = resultsFrozenCommit(results);
-  const report = analyzeCV1(p, hash, corpus, results, committedPreregSha256(root, commit));
+  const { prereg, hash, cases } = loadFrozenCorpus(root, commit);
+  const corpus = pcV1Expectations(cases.toString("utf8"), prereg.corpus.cases.sha256);
+  const report = analyzeCV1(prereg, hash, corpus, results, hash);
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   process.exit(report.verdict === "property holds" ? 0 : 1);
 } catch (e) {

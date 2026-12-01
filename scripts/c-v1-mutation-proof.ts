@@ -1,6 +1,6 @@
 /**
  * Track C, c-v1 bar item 4: the mutation proof of the agent-written check refusal guards and
- * the analysis's provenance check (GitHub #863). Not run in CI: it edits the source in place
+ * the analysis's provenance, bar-item and frozen-commit checks (GitHub #863). Not run in CI: it edits the source in place
  * and restores every file it touched before it exits.
  *
  *   npx tsx scripts/c-v1-mutation-proof.ts            # every mutant in the table

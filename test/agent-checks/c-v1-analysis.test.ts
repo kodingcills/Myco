@@ -13,9 +13,9 @@
  * run data and nothing here is evidence.
  */
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   analyzeCV1,
@@ -36,6 +36,7 @@ import {
   type CV1Preregistration,
   CV1Refusal,
   cv1PreregSha256,
+  pinnedFiles,
   sha256,
 } from "../../src/agent-checks/c-v1/prereg.ts";
 import { AGENT_CHECK_EVIDENCE_CLASS } from "../../src/agent-checks/label.ts";
@@ -349,6 +350,9 @@ describe(BAR_ITEMS_DESCRIBE, () => {
       assertBarRefuses(i, code, (row) => {
         delete (row.selftestByClaim as Rec)[claim];
       });
+      assertBarRefuses(i, code, (row) => {
+        (row.selftestByClaim as Rec)["unmanifested-claim"] = { runs: 1, caught: 1 };
+      });
       for (const result of [
         { runs: 2, caught: 1 },
         { runs: 0, caught: 0 },
@@ -629,3 +633,91 @@ it("the CLI refuses an absent, invalid, or mismatched frozen commit", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 }, 60_000);
+
+describe("c-v1 CLI frozen commit", () => {
+  it("refuses tampered frozen cases even with the real corpus at HEAD", () => {
+    const dir = mkdtempSync(join(tmpdir(), "myco-c-v1-frozen-"));
+    const git = (cwd: string, ...args: string[]) => {
+      const run = spawnSync("git", args, { cwd });
+      expect(run.status, run.stderr.toString()).toBe(0);
+      return run.stdout;
+    };
+    const write = (path: string, bytes: string | Buffer) => {
+      const destination = join(dir, path);
+      mkdirSync(dirname(destination), { recursive: true });
+      writeFileSync(destination, bytes);
+    };
+    try {
+      // Build the frozen snapshot from committed blobs so editing the CLI under mutation
+      // does not invalidate its pin. Launch the current implementation below.
+      const committed = (path: string) => git(ROOT, "show", `HEAD:${path}`);
+      const preregBytes = committed(CV1_PREREG_PATH);
+      const snapshot = JSON.parse(preregBytes.toString("utf8")) as CV1PreregFile;
+      const prereg = snapshot.preregistration;
+      const cases = prereg.corpus.cases.path;
+      const script = prereg.analysis.script.path;
+      git(dir, "init", "-q", "--object-format=sha1");
+      const commit = () => {
+        git(dir, "add", "--", CV1_PREREG_PATH, ...pinnedFiles(prereg).map((f) => f.path));
+        git(
+          dir,
+          "-c",
+          "user.name=Fixture",
+          "-c",
+          "user.email=fixture@example.invalid",
+          "commit",
+          "-qm",
+          "fixture",
+        );
+        return git(dir, "rev-parse", "HEAD").toString().trim();
+      };
+      write(CV1_PREREG_PATH, preregBytes);
+      for (const pin of pinnedFiles(prereg)) write(pin.path, committed(pin.path));
+      write(cases, '{"id":"tampered"}\n');
+      const tampered = commit();
+      write(cases, committed(cases));
+      const restored = commit();
+
+      rmSync(join(dir, "src"), { recursive: true });
+      symlinkSync(join(ROOT, "src"), join(dir, "src"));
+      write("package.json", '{"type":"module"}\n');
+      write(script, readFileSync(join(ROOT, script)));
+      const analysis = (frozenCommit: string) => {
+        write(
+          "results.json",
+          JSON.stringify(
+            results(snapshot.preregSha256, (r) => {
+              r.frozenCommit = frozenCommit;
+            }),
+          ),
+        );
+        return spawnSync(
+          "nice",
+          ["-n", "10", join(ROOT, "node_modules/.bin/tsx"), script, "--results", "results.json"],
+          {
+            cwd: dir,
+            encoding: "utf8",
+            timeout: 10_000,
+          },
+        );
+      };
+
+      const bad = analysis(tampered);
+      expect(bad.status, bad.stderr).toBe(2);
+      expect(JSON.parse(bad.stdout)).toEqual({ refused: "PREREG_HASH_MISMATCH" });
+
+      // The inverse also works: a valid frozen commit supplies the corpus even if
+      // the current working tree contains invalid cases and has no preregistration.
+      write(cases, '{"id":"tampered"}\n');
+      rmSync(join(dir, CV1_PREREG_PATH));
+      const good = analysis(restored);
+      expect(good.status, good.stderr).toBe(1);
+      expect(JSON.parse(good.stdout)).toMatchObject({
+        codes: expect.arrayContaining(["LEAD_RULING_PENDING"]),
+        counts: { badRefused: 47, bad: 47 },
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});

@@ -61,13 +61,13 @@
     "mutationTable": {
       "table": {
         "path": "src/agent-checks/c-v1/mutation-table.ts",
-        "sha256": "8f9ec8fcd2c420c66ac1d383329b59dd32f14b8b6846f07cbab8f9fdcb8a2db7"
+        "sha256": "bbded9785063451abc47f02bb0264167cfe7ab63a5d616e1309b2ef15424dc85"
       },
       "proof": {
         "path": "scripts/c-v1-mutation-proof.ts",
-        "sha256": "f29c580f594aabbf85781eb44c80f51af32b724d3bcda9539c4c48f5cfcd727f"
+        "sha256": "858219080c47c314a0858a1a3ee514ef7148663c98912e07f1711b473d18fa15"
       },
-      "mutants": 38,
+      "mutants": 40,
       "command": "npx tsx scripts/c-v1-mutation-proof.ts"
     },
     "seeds": {
@@ -85,7 +85,7 @@
     "analysis": {
       "script": {
         "path": "scripts/c-v1-analysis.ts",
-        "sha256": "288d569b6338872c95378d34f12bdf81e3546a7648a7ff5a42906cb1068e9bc9"
+        "sha256": "699b719f409c0d65bdd49b7ae5faf99b3f55539ba9efe6a6b69364f38bb37587"
       },
       "modules": [
         {
@@ -102,11 +102,11 @@
         },
         {
           "path": "src/agent-checks/c-v1/mutation-table.ts",
-          "sha256": "8f9ec8fcd2c420c66ac1d383329b59dd32f14b8b6846f07cbab8f9fdcb8a2db7"
+          "sha256": "bbded9785063451abc47f02bb0264167cfe7ab63a5d616e1309b2ef15424dc85"
         },
         {
           "path": "src/agent-checks/c-v1/prereg.ts",
-          "sha256": "82498f6cf9a933b6477d5ce7522e8a6307f771b4c821e29290377fd1e6ee44a0"
+          "sha256": "8a6f8a5e19b20c86babbd7071a4ccc9b3a8fdc6c93a24f24ce374403a28f97a8"
         },
         {
           "path": "src/agent-checks/label.ts",
@@ -149,5 +149,5 @@
       "Ratification of C's proposal-refusal property bar itself: track C has no spec section, so the bar is proposed in this file (#863)."
     ]
   },
-  "preregSha256": "ae550c5c402e88bd7514c3fa92edccfe970e293faba63916bf3d317e46e23f05"
+  "preregSha256": "59b44a40c71b1c77643acbf1148f6da1ba0e5bc168b932085f9715d745696d86"
 }
