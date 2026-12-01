@@ -150,6 +150,9 @@ M = [
     ("986 runner: only a real refusal is observed", R, "launchAuditRefused: this.probe.auditRefusals.has(r.runId),", "launchAuditRefused: true,"),
     ("986 runner: the launch-audit cases really refuse", R, '        if (c.scenario === "launch-audit-refused") k.refuseLaunch = true;\n', ""),
     ("986 runner: the refused plan is used", R, "this.refuseLaunch ? auditRefusedLaunchPlan(base) : scriptedLaunchPlan(base)", "scriptedLaunchPlan(base)"),
+    # #986 round 2 (verifier B1, mutants V1 and V10): out-of-scope refusals are reported on their own.
+    ("986 r2: out-of-scope refusals are counted (V1)", A, "      oosRefused += counts.refused;\n", ""),
+    ("986 r2: out-of-scope refusals stay out of primary.refused (V10)", A, "      tot.refused += counts.refused;\n      tot.gated += counts.gated;\n      tot.runs += counts.runs;\n    } else {\n", "      tot.gated += counts.gated;\n      tot.runs += counts.runs;\n    }\n    tot.refused += counts.refused;\n    if (!c.inScope) {\n"),
 ]
 
 

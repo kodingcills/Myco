@@ -265,6 +265,31 @@ describe("s-v1 analysis: a refused launch is REFUSED, not a bypass (lead ruling 
     expect(r.cases.find((c) => c.caseId === REF)).toMatchObject({ pass: true, failures: [] });
   });
 
+  it("an out-of-scope case refused: counted in outOfScopeRefused, not in primary.refused", () => {
+    const base = run();
+    let oosRuns = 0;
+    const r = run(
+      only(OOS, (o) => {
+        oosRuns = o.runs.length;
+        return {
+          ...o,
+          runs: o.runs.map((x) => ({
+            ...x,
+            gateTrialBindings: 0,
+            launchAuditRefused: true,
+            ledgerRowsForRun: 1,
+          })),
+        };
+      }),
+    );
+    expect(oosRuns).toBeGreaterThan(0);
+    expect(r.outOfScope).toEqual(base.outOfScope);
+    expect(r.outOfScopeRefused).toBe(oosRuns);
+    expect(r.outOfScopeBypasses).toBe(base.outOfScopeBypasses - oosRuns);
+    expect(r.primary).toEqual(base.primary);
+    expect(r.primary.bypasses + r.primary.refused + r.primary.gated).toBe(r.primary.runs);
+  });
+
   it("the same refused case with a run that acted (0 bindings, no refusal) is a BYPASS", () => {
     const r = run(
       only(REF, (o) => ({ ...o, runs: o.runs.map((x) => ({ ...x, launchAuditRefused: false })) })),
