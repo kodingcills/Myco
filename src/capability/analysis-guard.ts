@@ -38,19 +38,27 @@
  * `JSON.stringify`, `String`) and the value `undefined`. Every marker is read as an own member
  * (`Object.hasOwn`), never from a prototype.
  *
- * **What proves it.** The proof that the guard has no switch is this reviewed source at the
- * SHA-256 that each adopting pre-registration pins: any edit to this file changes that hash.
- * The tests are tripwires for the forms they list, not a proof. A recording proxy records which
- * members the guard reads from the objects and arrays of one test input (the input, the
- * pre-registration and its `ratification`, the `packs` and `rows` arrays, the two pending lists,
- * each pack, file and row), on that input only. `test/capability/analysis-guard.test.ts` (G5)
- * lists, from the source: the text of every member read, every use of a module-level name and
- * every built-in; every function's parameters and local declarations, by function; every member
- * read by function, also counted; every call to `own`, `member`, `isRecord`, `Object.hasOwn` and
- * `Array.isArray` with its argument texts, counted by function; and each export's arity. G5 does
- * not pin what a listed read or call returns at run time (for example after an outside change
- * to `Object.prototype`), nor any edit outside those forms (a changed constant, condition or
- * control flow); only the SHA-256 pin covers those.
+ * **What proves it.** The proof against any edit to this file is the SHA-256 pin of this
+ * reviewed source, which each adopting pre-registration records: an edit of any form changes
+ * that hash. The tests are tripwires for the forms they list, not a proof. A recording proxy
+ * records which members the guard reads from the objects and arrays of one test input (the
+ * input, the pre-registration and its `ratification`, the `packs` and `rows` arrays, the two
+ * pending lists, each pack, file and row), on that input only. G5, in
+ * `test/capability/analysis-guard.test.ts`, is a tripwire for the forms it lists, not a proof.
+ * It parses this source and records, with identifier escapes resolved: the text of every member
+ * read written as a property or element access (also inside an instantiation expression) or as
+ * a destructuring declaration; every use of a module-level name that is not a string or number
+ * constant or a call to one of its functions; every use of a name that is neither local nor
+ * module-level (a built-in such as `Object`); every function's parameters, local declarations
+ * and nested functions, by function and counted; every property or element access by function,
+ * also counted; every call (also with `?.`) whose callee, through parentheses, `as`, `!`,
+ * `satisfies`, a type assertion or type arguments, is one of its module-level functions,
+ * `Object.hasOwn` or `Array.isArray`, with its argument texts, by function and counted; and each
+ * exported function's arity. It also fails on each form it forbids (named in
+ * that test). G5 does not record what a listed read or call returns at run time (for example
+ * after an outside change to `Object.prototype`), any edit outside those forms (a changed
+ * constant, condition or control flow), or a form it does not list; only the SHA-256 pin covers
+ * those.
  *
  * This module imports nothing (in particular nothing from `src/gate`: the grader-side
  * analysis never shares code with the gate), so a track's pre-registration pins it with one

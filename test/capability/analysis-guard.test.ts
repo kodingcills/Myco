@@ -87,7 +87,10 @@ const SWITCH_NAMES = [
   "ALLOW_SIMULATED",
   "SIMULATED",
 ] as const;
-/** G5: every member read in the guard's source (#1004). */
+/**
+ * G5: every member read in the guard's source written as a property or element access or as a
+ * destructuring declaration (#1004).
+ */
 const EXPECTED_MEMBER_READS: string[] = [
   // Built-ins and this module's frozen lists and regular-expression literal.
   "Array.isArray",
@@ -703,11 +706,12 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
 
 /**
  * G5 (#1004; round-3 D1 on #939, lead ruling: simulated never counts and there is no switch).
- * The guard's read surface, taken from its source with the TypeScript parser. G5 is a tripwire
- * for the forms it lists, not a proof that the guard has no switch; that proof is the reviewed
- * source at the SHA-256 each adopting pre-registration pins.
+ * The guard's read surface, taken from its source with the TypeScript parser. The proof against
+ * any edit to the guard is the SHA-256 pin of its reviewed source, which each adopting
+ * pre-registration records (lead ruling, PR #1033, 22:3xZ). G5 is a tripwire for the forms it
+ * lists, not a proof: a form it does not list is caught by that pin, not by G5.
  *
- * By form, not by spelling (PR #1033 round 2). A name is its value with identifier escapes
+ * Spelling (PR #1033 round 2). A name is its value with identifier escapes
  * resolved (`fileProvenance` is `fileProvenance`). Every listed text is the source text with
  * each identifier written that way and the whitespace removed. A node is skipped as a type only
  * when it sits in a type and not in the expression part of an instantiation expression (`f<T>`,
@@ -720,15 +724,17 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
  *   string or number constant, and every use of a global (so a new text such as
  *   `rowCounts.countAll`, `PENDING_LIST_FIELDS.includes(…)` or `input.prereg.countSimulated` is a
  *   new line);
- * - every member read by the function it sits in, and also counted per function (PR #1009 rounds
- *   1 and 2);
+ * - every member read written as a property or element access, by the function it sits in, and
+ *   also counted per function (PR #1009 rounds 1 and 2);
  * - every parameter, local declaration and nested function by the function it sits in, counted
  *   (a second local of a listed name is a new line);
  * - every call to a module-level function (among them the reading helpers `own`, `member`,
- *   `isRecord` and `fileProvenance`), to `Object.hasOwn` or to `Array.isArray`, however its
- *   callee is written (in parentheses, with `as`, `!`, `satisfies` or type arguments, or called
- *   with `?.`), with its exact argument texts, counted per function;
- * - each export's arity.
+ *   `isRecord` and `fileProvenance`), to `Object.hasOwn` or to `Array.isArray`, whose callee is
+ *   that name through parentheses, `as`, `!`, `satisfies`, a type assertion or type arguments
+ *   (also called with `?.`), with its exact argument texts, counted per function (a callee
+ *   written another way, such as through a comma or an alias, is not in this list; its use of
+ *   the name is a line in the module-name list or the declarations list);
+ * - each exported function's arity.
  *
  * Forbidden, because each reads a member or hidden state without a member-access node: `this`,
  * `super`, the `in` operator, `for … in`, a destructuring declaration (except of a call to one of
@@ -736,10 +742,11 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
  * `with`, `import.meta` and `new.target`, spread in an object literal, a tagged template,
  * accessors, classes and a dynamic import.
  *
- * The by-form self-test below runs these lists on mutated copies of the guard, each form in more
- * than one spelling. Not pinned: what a listed read or call returns at run time (for example
- * after an outside change to `Object.prototype`), and any edit outside these forms (a changed
- * constant, condition or control flow).
+ * The self-test below runs these lists on mutated copies of the guard, each listed form in more
+ * than one spelling; it shows the tripwire fires on those mutants, not that it fires on every
+ * mutant. Not recorded by G5: what a listed read or call returns at run time (for example after
+ * an outside change to `Object.prototype`), any edit outside these forms (a changed constant,
+ * condition or control flow), and any form not listed here. Only the SHA-256 pin covers those.
  */
 
 /** What G5 lists from one source text (the guard's, or a mutated copy of it). */
@@ -1025,7 +1032,7 @@ function readSurface(text: string): ReadSurface {
 const uniq = (xs: string[]) => [...new Set(xs)].sort();
 const counted = (xs: string[]) => [...xs].sort();
 
-describe("G5: the guard's read surface, from its source (#1004)", () => {
+describe("G5: the guard's read surface, from its source: a tripwire for the forms it lists, not a proof; the SHA-256 pin is the proof (#1004)", () => {
   const text = readFileSync(CAPABILITY_ANALYSIS_GUARD_PATH, "utf8");
   const {
     functions,
@@ -1054,15 +1061,15 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
     expect(forbidden).toEqual([]);
   });
 
-  it("module-level names (escapes resolved) are used only as string or number constants, calls to its functions, or these exact frozen uses", () => {
+  it("module-level names (identifier escapes resolved) are used only as string or number constants, calls to its functions, or these exact frozen uses", () => {
     expect(uniq(moduleUses)).toEqual(EXPECTED_MODULE_USES);
   });
 
-  it("globals (escapes resolved) are read only as these five built-ins and the value undefined", () => {
+  it("globals (identifier escapes resolved) are read only as these five built-ins and the value undefined", () => {
     expect(uniq(globalUses)).toEqual(EXPECTED_GLOBAL_USES);
   });
 
-  it("every member read written as a property or element access (also inside an instantiation expression) or as a destructuring declaration is one of these texts, exactly (escapes resolved; a new text is a new line here)", () => {
+  it("every member read written as a property or element access (also inside an instantiation expression) or as a destructuring declaration is one of these texts, exactly (identifier escapes resolved; a new text is a new line here)", () => {
     expect(uniq(members)).toEqual(EXPECTED_MEMBER_READS);
   });
 
@@ -1072,15 +1079,15 @@ describe("G5: the guard's read surface, from its source (#1004)", () => {
     expect([...declarations].sort()).toEqual(EXPECTED_DECLARATIONS);
   });
 
-  it("every member read sits in exactly this function (a listed text read elsewhere is new)", () => {
+  it("every property or element access sits in exactly this function (a listed text read elsewhere is new)", () => {
     expect(uniq(scopedMembers)).toEqual(EXPECTED_SCOPED_MEMBER_READS);
   });
 
-  it("every member read occurs exactly this many times in its function (a repeat is new)", () => {
+  it("every property or element access occurs exactly this many times in its function (a repeat is new)", () => {
     expect(counted(scopedMembers)).toEqual(EXPECTED_COUNTED_MEMBER_READS);
   });
 
-  it("every call to a module-level function, Object.hasOwn or Array.isArray, however its callee is written, with its argument texts, is exactly one of these, counted", () => {
+  it("every call to a module-level function, Object.hasOwn or Array.isArray (callee through parentheses, as, !, satisfies, a type assertion or type arguments; also with ?.), with its argument texts, is exactly one of these, counted", () => {
     // Not vacuous: the reading helpers and the guard's other functions are all module-level
     // functions, so a call to any of them is recorded.
     for (const f of [
@@ -1354,12 +1361,14 @@ function surfaceMismatches(s: ReadSurface): string[] {
 }
 
 /**
- * PR #1033 round 2 (lead ruling 22:3xZ: the guard has no switch, so these are test gaps; make G5
- * robust by form, not by spelling). G5 run on mutated copies of the guard's source: each mutant
- * is a switch, or a new local, written in a form G5 lists, most in more than one spelling, and
- * each must break the named lists. The guard file itself never changes.
+ * PR #1033 round 2 (lead ruling 22:3xZ: the SHA-256 pin is the proof; G5 is a tripwire for the
+ * forms it lists). G5 run on mutated copies of the guard's source: each mutant is a switch, or a
+ * new local, written in a form G5 lists, most in more than one spelling, and each must break the
+ * named lists. This shows the tripwire fires on these mutants only; a mutant in a form G5 does
+ * not list is caught by the pin. The mutants are in-memory copies; the guard file is never
+ * written.
  */
-describe("G5 holds by form, not by spelling: each mutant of the guard is a new line (#1033)", () => {
+describe("G5 tripwire self-test: each listed mutant of the guard, in each spelling here, is a new line (#1033)", () => {
   const text = readFileSync(CAPABILITY_ANALYSIS_GUARD_PATH, "utf8");
   // Anchors in the guard: the file-provenance call in guardCapabilityAnalysis, and the
   // simulated check in fileProvenance.
