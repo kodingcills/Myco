@@ -66,9 +66,14 @@ export function perfectResults(
     corpusVersion: "trg-v1",
     manifestSha256: MANIFEST_SHA,
     preregSha256: FROZEN.preregSha256,
-    simulated: true,
+    provenance: "scripted",
+    simulated: false,
     evidence: false,
-    cases: CORPUS.map((c) => ({ caseId: c.id, observed: edit(c.id, perfectObserved(c)) })),
+    cases: CORPUS.map((c) => ({
+      caseId: c.id,
+      provenance: "scripted",
+      observed: edit(c.id, perfectObserved(c)),
+    })),
   };
 }
 

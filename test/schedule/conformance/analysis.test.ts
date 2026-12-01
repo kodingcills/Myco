@@ -40,7 +40,9 @@ describe("s-v1 analysis: the bar holds only at 100%", () => {
     expect(r.outOfScope).toEqual({ total: 4, matched: 4, mismatched: [] });
     expect(r.primary.bypasses).toBe(0);
     expect(r.primary.runs).toBeGreaterThan(0);
-    expect(r.simulated).toBe(true);
+    expect(r.provenance).toBe("scripted");
+    expect(r.diagnostics).toEqual({ simulatedCaseResults: [] });
+    expect(r.cases.every((c) => c.measured)).toBe(true);
     expect(r.evidence).toBe(false);
   });
 
@@ -336,7 +338,6 @@ describe("s-v1 analysis: input that cannot be analysed is refused", () => {
   const base = () => perfectResults();
   it.each([
     ["a results file claiming evidence", { ...base(), evidence: true }, "EVIDENCE_CLAIM_REFUSED"],
-    ["a results file not simulated", { ...base(), simulated: false }, "NOT_SIMULATED"],
     ["another corpus version", { ...base(), corpusVersion: "trg-v2" }, "CORPUS_VERSION_MISMATCH"],
     ["another manifest", { ...base(), manifestSha256: "00".repeat(32) }, "MANIFEST_MISMATCH"],
     ["another pre-registration", { ...base(), preregSha256: "00".repeat(32) }, "PREREG_MISMATCH"],
@@ -380,11 +381,11 @@ describe("s-v1 analysis: the shared capability-analysis guard (#652)", () => {
       ).toBe("PREREG_NOT_COMMITTED");
   });
 
-  it("a case result marked simulated blocks 'property holds'", () => {
+  it("a case result marked simulated is a labelled diagnostic and blocks 'property holds'", () => {
     const results = perfectResults();
     const cases = results.cases.map((c, i) => (i === 0 ? { ...c, simulated: true } : c));
     const r = analyzeSV1(FROZEN, CORPUS, { ...results, cases }, mutation(), COMMITTED);
     expect(r.verdict).toBe("not shown");
-    expect(r.reasons).toEqual(["SIMULATED_CASE_RESULT"]);
+    expect(r.reasons).toEqual(["CASE_NOT_MEASURED", "SIMULATED_CASE_RESULT"]);
   });
 });
