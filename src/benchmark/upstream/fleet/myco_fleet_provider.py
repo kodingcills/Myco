@@ -23,6 +23,13 @@ Behaviour:
   screenshot, the accessibility tree comes back from the AT-SPI bus, and a pyautogui command
   that opens the X display through python-xlib runs through the controller's ``/execute``. A
   desktop missing any of these is stopped and refused with a code, never used.
+* Right after ``docker run``, ``start_emulator`` asks the container runtime which image the
+  container runs (``docker inspect --format {{.Image}}``: the image's content digest, never the
+  configured reference). A desktop without one is stopped and refused (#759). When the R1
+  launcher set ``MYCO_FLEET_DESKTOP_LEDGER`` (a path in the trial's run directory), it appends
+  one JSON line per desktop: the container, that digest and the run stamp's SHA-256 from
+  ``MYCO_FLEET_RUN_STAMP``. ``r1-grade.ts`` grades the trial only if every desktop ran the
+  pre-registered digest.
 * ``revert_to_snapshot`` stops the container: a fresh container is the reset, as with OSWorld's
   own docker provider. ``save_state`` is not supported.
 * ``read_guest_file`` (#1092) copies one file out of the running desktop on the host side,
@@ -64,6 +71,10 @@ GUEST_PORTS = (5000, 9222, 8006, 8080)
 READY_TIMEOUT_S = 180.0
 READY_POLL_S = 0.5
 IMAGE_REF = re.compile(r"^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$")
+IMAGE_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+LEDGER_ENV = "MYCO_FLEET_DESKTOP_LEDGER"
+RUN_STAMP_ENV = "MYCO_FLEET_RUN_STAMP"
+LEDGER_SCHEMA = "myco.fleet.desktop/1"
 MEMORY = re.compile(r"^[1-9][0-9]*[mg]$")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 # Run through the controller exactly as DesktopEnv runs an action: `python -c ...`.
@@ -264,6 +275,7 @@ class MycoFleetProvider(Provider):
         self.container = None
         self.ports = None
         self.ready_problems = None
+        self.image_digest = None
 
     def _memory(self):
         mem = os.environ.get(MEMORY_ENV, DEFAULT_MEMORY)
@@ -278,6 +290,26 @@ class MycoFleetProvider(Provider):
         if host != "127.0.0.1" or not port.isdigit():
             raise FleetError("PORT_NOT_PUBLISHED")
         return int(port)
+
+    def _runtime_image_digest(self):
+        """The image digest the container runtime reports for this container (not config)."""
+        out = self.docker(["inspect", "--format", "{{.Image}}", self.container]).strip()
+        if not IMAGE_DIGEST.match(out):
+            raise FleetError("IMAGE_DIGEST_UNAVAILABLE")
+        return out
+
+    def _record_desktop(self, digest):
+        """Append this desktop to the run's ledger, when the launcher named one."""
+        path = os.environ.get(LEDGER_ENV, "")
+        if not path:
+            return
+        entry = {"schema": LEDGER_SCHEMA, "container": self.container, "imageDigest": digest,
+                 "runStamp": os.environ.get(RUN_STAMP_ENV) or None}
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, sort_keys=True) + "\n")
+        except OSError as exc:
+            raise FleetError("DESKTOP_LEDGER_UNWRITABLE") from exc
 
     def start_emulator(self, path_to_vm, headless=True, os_type="Ubuntu"):
         problems = image_ref_problems(path_to_vm)
@@ -295,6 +327,8 @@ class MycoFleetProvider(Provider):
         self.docker(args)
         self.container = name
         try:
+            self.image_digest = self._runtime_image_digest()
+            self._record_desktop(self.image_digest)
             self.ports = tuple(self._published_port(p) for p in GUEST_PORTS)
             base = "http://127.0.0.1:%d" % self.ports[0]
             deadline = self.clock() + self.ready_timeout
