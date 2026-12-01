@@ -870,12 +870,66 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           ioUringSetup: "errno 1",
           // SECCOMP_MODE_FILTER, read with prctl(PR_GET_SECCOMP) from inside.
           seccompMode: 2,
+          // The filter is inherited: a forked child, and an interpreter that child execs, each
+          // get EAFNOSUPPORT for a netlink socket (exit status = errno).
+          forkNetlink: "exit 97",
+          execNetlink: "exit 97",
         });
         // Control: the same program in a plain interpreter (no sandbox, no filter) opens a
-        // netlink socket, so the refusal above is the sandbox's.
+        // netlink socket, also from a forked child and an exec'd interpreter, so the refusals
+        // above are the sandbox's.
         expect(f.control.exit).toBe(0);
         expect(f.control.reply.netlink).toBe("ok");
+        expect(f.control.reply.forkNetlink).toBe("exit 0");
+        expect(f.control.reply.execNetlink).toBe("exit 0");
         expect(f.control.reply.seccompMode).toBe(0);
+      });
+
+      it("R1/R4 (#989 round 2): the sandboxed inet6 refusal is the filter's: the same program without the sandbox opens an AF_INET6 socket (required on GitHub Actions; elsewhere a host without IPv6 skips with that reason)", (ctx) => {
+        const f = report.probeSocketFamilies as { control: { reply: Record<string, string> } };
+        const inet6 = f.control.reply.inet6;
+        // GITHUB_ACTIONS, not CI: some sandboxes without IPv6 also set CI.
+        if (inet6 !== "ok" && !process.env.GITHUB_ACTIONS) {
+          ctx.skip(
+            `not run: this host refuses AF_INET6 itself (${inet6}), so the sandboxed inet6 assertion cannot tell the filter from the host here`,
+          );
+        }
+        expect(inet6).toBe("ok");
+      });
+
+      it("R1/R4 (#989 round 2): the filter's architecture and x32 checks end the process: from inside, in a forked child, an i386 int 0x80 socket(AF_NETLINK) and an x32 socket(AF_NETLINK) are each killed with SIGSYS; without the sandbox neither is killed (x86_64 only)", (ctx) => {
+        type Abi = { machine: string; skipped?: string; i386Socket?: string; x32Socket?: string };
+        const f = report.probeForeignAbi as {
+          sandboxed: { status: string; reply: Abi; served: number; groundOpened: string[] };
+          control: { exit: number; reply: Abi };
+        };
+        expect(f.control.exit).toBe(0);
+        if (process.arch !== "x64") {
+          // Both routes are x86_64 ABIs; the program reports that it did not try, and why.
+          expect(f.control.reply.skipped).toMatch(/x86_64 only/);
+          expect(f.sandboxed.status).toBe("ok");
+          expect(f.sandboxed.reply.skipped).toMatch(/x86_64 only/);
+          ctx.skip(`not run: the i386 and x32 ABIs exist only on x86_64 (${process.arch} here)`);
+        }
+        const s = f.sandboxed;
+        expect(s.status).toBe("ok");
+        expect(s.served).toBe(0);
+        expect(s.groundOpened).toEqual([]);
+        // SIGSYS (31) is SECCOMP_RET_KILL_PROCESS: the arch check (i386) and the x32 check
+        // (number | 0x40000000) are the only instructions that kill. Without the arch check the
+        // i386 call returns a descriptor (exit 0); without the x32 check the kernel answers
+        // (ENOSYS, exit 38, or a descriptor).
+        expect(s.reply).toEqual({
+          machine: "x86_64",
+          i386Socket: "signal 31",
+          x32Socket: "signal 31",
+        });
+        // Control: no filter, so neither call is killed. The x32 call gets the kernel's own
+        // answer. The i386 call needs IA32 emulation: where the host has it the netlink socket
+        // opens (exit 0), so the SIGSYS above is the filter's and not the host's.
+        expect(f.control.reply.machine).toBe("x86_64");
+        expect(f.control.reply.x32Socket).toMatch(/^exit \d+$/);
+        expect(f.control.reply.i386Socket).toBe("exit 0");
       });
 
       it("B2 (#817): no unsandboxed fallback: when the sandbox cannot be built (no unshare, user namespaces refused, the seccomp filter not installable (#989), the runner's working directory is / or inside a bind, or holds the interpreter's prefix) the probe does not run and the desktop never sees the command; through the hook the re-verify turn still happens with the dump unavailable and the decision says why", () => {

@@ -382,10 +382,14 @@ INSIDE="from inside, the sandbox has no route to ground truth or another address
 ROUTES="both #741 round-4 routes"
 FALLBACK="no unsandboxed fallback"
 FAMILIES="the sandbox's seccomp filter refuses every socket family"
+FOREIGN_ABI="the filter's architecture and x32 checks end the process"
 SEALED='# -- sealed: from here on only the controller socket is allowed --'
 DENIED='denied: [A-Za-z_.]+'
 if [ "$(uname -s)" = "Linux" ]; then
-  for name in "$CLEAN_PROBE" "$BOUNDARY" "$BITES" "$N1R4" "$INSIDE" "$ROUTES" "$FALLBACK"; do
+  baseline=("$CLEAN_PROBE" "$BOUNDARY" "$BITES" "$N1R4" "$INSIDE" "$ROUTES" "$FALLBACK" "$FAMILIES")
+  # The foreign-ABI test skips (with its reason) on a machine other than x86_64.
+  [ "$(uname -m)" = "x86_64" ] && baseline+=("$FOREIGN_ABI")
+  for name in "${baseline[@]}"; do
     out=$(timeout 300 pnpm exec vitest run "$TH" -t "$name" 2>&1)
     if [ $? -ne 0 ] || ! sed "s/\x1b\[[0-9;]*m//g" <<<"$out" | grep -qE "Tests +[1-9][0-9]* passed"; then
       echo "BASELINE FAILED for filter: $name"
@@ -506,6 +510,16 @@ exec setpriv --no-new-privs --inh-caps=-all --bounding-set=-all -- env -i "$real
     os._exit(87)' 'finally:
     os.write(2, b"MYCO_SANDBOX_READY\n")
     os.execv(sys.argv[1], [sys.argv[1], "-I", "-S", "-B", "-c", sys.argv[2]])' "$TH" "$FALLBACK" '\+ +"status": "ok"'
+  # #989 round 2 (the round-1 verifier's V9 and V10): the arch check and the x32 check allow in
+  # place of kill. Each must be killed by the forked-child i386 or x32 call that is no longer
+  # ended with SIGSYS. On a machine other than x86_64 that test skips with its reason, so these
+  # two are not run there and the proof says so: they need an x86_64 Linux host.
+  if [ "$(uname -m)" = "x86_64" ]; then
+    run_mutant V9-arch-check-allows "$H" '(0x15, 1, 0, arch), (0x06, 0, 0, kill),' '(0x15, 1, 0, arch), (0x06, 0, 0, allow),' "$TH" "$FOREIGN_ABI" '\+ +"i386Socket": "exit [0-9]+"'
+    run_mutant V10-x32-check-allows "$H" '(0x35, 0, 1, 0x40000000), (0x06, 0, 0, kill),' '(0x35, 0, 1, 0x40000000), (0x06, 0, 0, allow),' "$TH" "$FOREIGN_ABI" '\+ +"x32Socket": "exit [0-9]+"'
+  else
+    echo "V9-arch-check-allows, V10-x32-check-allows: NOT RUN, they need an x86_64 Linux host ($(uname -m) here)"
+  fi
   # N1: a hard-linked read of ground truth in the dump (the verifier's form), killed by the
   # guest-side tripwire, not the hash; and the tripwire without its file watches.
   run_mutant N1a-dump-reads-hard-linked-ground "$H" 'files = changed()

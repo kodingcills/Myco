@@ -324,8 +324,14 @@ of documents modified during the episode); the hook's own clock.
   - checks the seccomp filter from inside (#989; a program inserted before the probe's first
     statement): AF_NETLINK, AF_VSOCK, AF_PACKET and AF_INET6 sockets and a netlink socketpair
     fail with EAFNOSUPPORT, `io_uring_setup` with EPERM, AF_UNIX and AF_INET sockets open, and
-    `prctl(PR_GET_SECCOMP)` reads filter mode; the same program without the sandbox opens a
-    netlink socket;
+    `prctl(PR_GET_SECCOMP)` reads filter mode, and a forked child and an interpreter it execs
+    also get EAFNOSUPPORT for netlink; the same program without the sandbox opens a netlink
+    socket (and, on GitHub Actions, an AF_INET6 one, so the inet6 refusal is the filter's);
+  - executes the filter's architecture and x32 checks (#989 round 2; x86_64 only, skipped with
+    the reason elsewhere): from inside, in a forked child, an i386 `int 0x80`
+    `socket(AF_NETLINK)` (an mmap'd stub called through `ctypes`) and an x32
+    `syscall(0x40000000 | 41, AF_NETLINK, SOCK_RAW, 0)` each end with SIGSYS; without the
+    sandbox the i386 call opens the socket and the x32 call gets the kernel's own answer;
   - shows there is no fallback: no `unshare`, user namespaces refused, the seccomp filter not
     installable (a 32-bit personality, so an architecture the filter does not cover), the
     runner's directory `/`, inside `/usr` or holding the interpreter all give
@@ -337,7 +343,8 @@ of documents modified during the episode); the hook's own clock.
   namespace, no pivot, the runner's directory bound, capabilities kept, binds writable, the
   overlap refusal dropped, an unsandboxed fallback, the readiness check dropped; #989: no
   seccomp filter, a filter that allows other families, misses `socketpair` or allows io_uring,
-  and an installer failure that runs the probe unfiltered); each is killed.
+  an installer failure that runs the probe unfiltered, and, on x86_64, the arch check or the
+  x32 check allowing in place of kill); each is killed.
 - Defence in depth (round 4, 00:19Z): the probe's audit hooks. The test plants 17 reads and
   escapes right after the seal (opens of the gold file, the relative cache path and the score
   file, a listing, `import gc`, `import ctypes`, `import subprocess`, a traceback frame,
@@ -391,8 +398,8 @@ change to that code could reach the environment, or weaken the sandbox, as a cha
 runner itself could; it is held by the static check, the pins and review, not by a process
 boundary. Inside the sandbox, metadata calls (`os.stat`, `os.readlink`, `os.getcwd`) see only
 the sandbox's own filesystem. Socket families other than AF_UNIX and AF_INET are refused by the
-seccomp filter (#989); the filter's own architecture check (a 32-bit or x32 call ends the
-process) is not exercised by a test. The sandbox is tested in CI with user namespaces allowed; it has not yet been built on
+seccomp filter (#989); the filter's own architecture and x32 checks (a 32-bit or x32 call ends
+the process) are exercised on x86_64 only (aarch64 has no such ABI to test). The sandbox is tested in CI with user namespaces allowed; it has not yet been built on
 the trial host (follow-up), and until every self-check row records a sandboxed probe the
 analysis refuses the arm.
 

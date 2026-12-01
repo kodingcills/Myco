@@ -4,7 +4,7 @@
 > pending ruling below is settled **and parity has passed**. The canonical record is
 > [`r1-public-prereg.json`](r1-public-prereg.json). Its hash, the SHA-256 of its canonical
 > JSON (keys sorted, no whitespace; `preregSha256` in `src/benchmark/upstream/prereg.ts`), is
-> `b1f534364d75dfdf73f28eca51801bcec267100946d2691f6da27d29335a2a4f`.
+> `b553a9cd5132bc09d802eaa87aad176ac485d52326bf72ab305111513121899a`.
 > The parity sample [`r1-parity-sample.json`](r1-parity-sample.json) is pinned in the record by
 > its hash, `b1329c467cf3a07f1e12ff7ece5cb6e76ad0d57a4441b56cc9e51a3ece692e35`.
 > `test/benchmark/upstream-prereg.test.ts` recomputes both; `npx tsx

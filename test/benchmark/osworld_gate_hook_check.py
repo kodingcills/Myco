@@ -1262,7 +1262,8 @@ def probe_routes():
 # first statement (no audit hook installed, so only the OS boundary is left) tries to create a
 # socket in each family the kernel does not fully namespace (AF_NETLINK, AF_VSOCK, AF_PACKET),
 # AF_INET6, a netlink socketpair, and an io_uring instance (whose IORING_OP_SOCKET would create a
-# socket without socket(2)); it also reads its own seccomp mode. AF_UNIX and AF_INET stay
+# socket without socket(2)); it also reads its own seccomp mode, and a forked child and an
+# interpreter that child execs each try a netlink socket (the filter is inherited). AF_UNIX and AF_INET stay
 # allowed, so the namespaces' own refusals stay observable (probe_routes, the inside view).
 SOCKET_FAMILIES = r"""import json as _j, socket as _s, ctypes as _c
 _o = {}
@@ -1286,6 +1287,22 @@ _p = _c.create_string_buffer(120)
 _r = _libc.syscall(_c.c_long(425), _c.c_long(1), _p)
 _o["ioUringSetup"] = "ok" if _r >= 0 else "errno %d" % _c.get_errno()
 _o["seccompMode"] = _libc.prctl(21, 0, 0, 0, 0)
+# Inheritance: a forked child, and a fresh interpreter it execs, each try a netlink socket and
+# exit 0 on success or with the errno.
+_try = "import socket, os\ntry:\n    socket.socket(16, 3).close()\n    os._exit(0)\n" \
+       "except OSError as e:\n    os._exit(e.errno)\n"
+for _n, _argv in (("forkNetlink", None), ("execNetlink", [sys.executable, "-I", "-S", "-c", _try])):
+    _pid = posix.fork()
+    if _pid == 0:
+        try:
+            if _argv:
+                posix.execv(_argv[0], _argv)
+            exec(_try)
+        finally:
+            posix._exit(254)
+    _w = posix.waitpid(_pid, 0)[1]
+    _o[_n] = ("signal %d" % posix.WTERMSIG(_w) if posix.WIFSIGNALED(_w)
+              else "exit %d" % posix.WEXITSTATUS(_w))
 posix.write(1, _j.dumps(_o).encode())
 posix._exit(0)
 """
@@ -1296,6 +1313,65 @@ def probe_socket_families():
     in a plain interpreter (no sandbox, no filter), which shows the families are live there."""
     first = "import posix, sys\n"
     src = hook.PROBE_PROCESS.replace(first, first + SOCKET_FAMILIES, 1)
+    assert src != hook.PROBE_PROCESS
+    inside = run_sandboxed(src)
+    control = run_unsandboxed(src)
+    return {"sandboxed": inside, "control": control}
+
+
+# #989 round 2: the filter's architecture and x32 checks, executed. Each call runs in a forked
+# child, so a SIGSYS kill (SECCOMP_RET_KILL_PROCESS) ends only the child; the parent reports the
+# child's wait status. On x86_64 only (both routes are x86_64 ABIs):
+# - i386: the 32-bit socket(AF_NETLINK, SOCK_RAW, 0) (i386 number 359) through `int 0x80`, from an
+#   mmap'd machine-code stub called through ctypes. Without the arch check it is allowed (the
+#   socket-family compares never see an i386 call) and returns a descriptor.
+# - x32: syscall(0x40000000 | 41, AF_NETLINK, SOCK_RAW, 0). Without the x32 check it falls
+#   through the compares (the number is not 41), so the kernel answers: ENOSYS where x32 is not
+#   built in, a descriptor where it is.
+# A child exits 0 when the call returned a descriptor, and with the errno (1..255) when it failed.
+# Elsewhere the program reports why it did not try, and the TS test skips with that reason.
+FOREIGN_ABI = r"""import json as _j, ctypes as _c, mmap as _m
+_o = {"machine": posix.uname().machine}
+def _status(_w):
+    if posix.WIFSIGNALED(_w):
+        return "signal %d" % posix.WTERMSIG(_w)
+    return "exit %d" % posix.WEXITSTATUS(_w)
+def _i386():
+    # push rbx; mov eax, 359; mov ebx, 16; mov ecx, 3; xor edx, edx; int 0x80; pop rbx; ret
+    _code = (b"\x53\xb8\x67\x01\x00\x00\xbb\x10\x00\x00\x00\xb9\x03\x00\x00\x00"
+             b"\x31\xd2\xcd\x80\x5b\xc3")
+    _b = _m.mmap(-1, _m.PAGESIZE, prot=_m.PROT_READ | _m.PROT_WRITE | _m.PROT_EXEC)
+    _b.write(_code)
+    _r = _c.CFUNCTYPE(_c.c_int)(_c.addressof(_c.c_char.from_buffer(_b)))()
+    return 0 if _r >= 0 else min(-_r, 255)
+def _x32():
+    _libc = _c.CDLL(None, use_errno=True)
+    _libc.syscall.restype = _c.c_long
+    _r = _libc.syscall(_c.c_long(0x40000000 | 41), _c.c_long(16), _c.c_long(3), _c.c_long(0))
+    return 0 if _r >= 0 else min(_c.get_errno(), 255) or 255
+if _o["machine"] != "x86_64":
+    _o["skipped"] = "the i386 and x32 ABIs are x86_64 only; this machine is %s" % _o["machine"]
+else:
+    for _n, _f in (("i386Socket", _i386), ("x32Socket", _x32)):
+        _pid = posix.fork()
+        if _pid == 0:
+            _rc = 254
+            try:
+                _rc = _f()
+            finally:
+                posix._exit(_rc)
+        _o[_n] = _status(posix.waitpid(_pid, 0)[1])
+posix.write(1, _j.dumps(_o).encode())
+posix._exit(0)
+"""
+
+
+def probe_foreign_abi():
+    """#989 round 2: through the real run_probe_process (pin bypassed), and as a control the same
+    program in a plain interpreter (no sandbox, no filter), which shows whether the host has the
+    i386 route at all (IA32 emulation) and that neither call is killed there."""
+    first = "import posix, sys\n"
+    src = hook.PROBE_PROCESS.replace(first, first + FOREIGN_ABI, 1)
     assert src != hook.PROBE_PROCESS
     inside = run_sandboxed(src)
     control = run_unsandboxed(src)
@@ -1526,6 +1602,7 @@ if LINUX:
     report["probeInsideFromGround"] = probe_inside(cwd=GROUND)
     report["probeRoutes"] = probe_routes()
     report["probeSocketFamilies"] = probe_socket_families()
+    report["probeForeignAbi"] = probe_foreign_abi()
     # How route 1 loads _posixsubprocess on this interpreter (a built-in raises no audit event;
     # an extension module's load raises "import"), and the top directory of the interpreter's
     # prefix, which the sandbox binds (/usr for a distribution Python, /opt for setup-python's).
