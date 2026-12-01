@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { preregHash as jHash } from "../../src/actions/j-v1-analysis.ts";
+import { cv1FileHash as cHash } from "../../src/agent-checks/c-v1/prereg.ts";
 import { preregHash as pHash } from "../../src/benchmark/cross-app-prereg.ts";
 import {
   checkPreregFreeze,
@@ -225,6 +226,7 @@ describe("scanPreregFreeze on a throwaway git repository (no real run data exist
 
 /** Each track's own pre-registration hash rule, by pre-registration file. */
 const HASHERS: Record<string, (parsed: unknown) => string> = {
+  "docs/product/capability-prereg/c-v1/prereg.json": cHash,
   "docs/product/capability-prereg/i-v1/prereg.json": iHash,
   "docs/product/capability-prereg/j-v1/prereg.json": jHash,
   "docs/product/capability-prereg/k-v1/prereg.json": (p) => kHash(p as Record<string, unknown>),
@@ -257,6 +259,8 @@ describe("the real repository", () => {
         join(ROOT, "docs/product/capability-prereg/r-v1/prereg.sha256"),
         "utf8",
       ).trim(),
+      c: (readJson("docs/product/capability-prereg/c-v1/prereg.json") as { preregSha256: string })
+        .preregSha256,
       s: (readJson("docs/product/capability-prereg/s-v1/prereg.json") as { preregSha256: string })
         .preregSha256,
       k: (
