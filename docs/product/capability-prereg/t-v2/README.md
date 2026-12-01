@@ -2,7 +2,7 @@
 
 Status: **draft** (#861). t-v2 supersedes [t-v1](../t-v1/) for new runs. Round-one runs remain bound to the original t-v1 freeze. The byo-v1 corpus and mutation table remain frozen. Ratification of the proposed registration bar is pending. The lead resolved the property-vs-simulated question on 2026-11-29.
 
-The round-one runner and its pinned sources are at commit `bcc7bb59`. Run `npx tsx scripts/t-v1-freeze.ts --check` from a checkout with that commit available to verify the historical files and pins. Both versions use the same results schema. The results file's `preregSha256` identifies the freeze used by the runner.
+The round-one runner and its pinned sources are at commit `bcc7bb59`. Use `npx tsx scripts/t-v1-freeze.ts --check` to verify the historical pre-registration files against the byte digests taken from that commit. Both versions use the same results schema. The results file's `preregSha256` identifies the freeze used by the runner.
 
 [`prereg.json`](prereg.json) pre-registers track T's **registration property**, the acceptance bar of capability-spec-2 §2 T. It is a property bar, so there is no agent arm, no model and no step budget (`stepBudget` and `modelId` are `null`, and the file says why).
 

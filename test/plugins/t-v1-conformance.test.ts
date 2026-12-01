@@ -658,7 +658,8 @@ it("bounded runner", async () => {
       root,
       mutants: ["timeout", "error", "assertion"].map((mode) => ({
         id: mode,
-        guard: "named test",
+        guard: "crash-as-catch",
+        disables: `passing baseline (${mode})`,
         platform: null,
         edits: [{ file: "flag.ts", anchor: "'baseline'", replacement: JSON.stringify(mode) }],
         killedBy: { file: "probe.test.ts", name: "bounded runner" },
