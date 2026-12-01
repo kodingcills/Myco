@@ -57,13 +57,15 @@ that ruled it.
    launch that fails any of these; tested in `test/state/i-v2-shim.test.ts`. AT-SPI is a
    documented fallback only.
 5. **Assets: RESOLVED.** OSWorld tasks are referenced by pin (ids at OSWorld `0ad41bee`,
-   #741's `tasks.jsonl` digest). Nothing is vendored (`assets.vendored` is empty) until #682
+   the `osworld-office-v1` `tasks.jsonl` digest on main at #818's merge commit `44ba230a`).
+   Nothing is vendored (`assets.vendored` is empty) until #682
    rules.
 6. **B1, Writer: RESOLVED.** Writer excluded from i-v2: the myco-state backend is Calc-only
    (`scripts/linux/calc_state.py` refuses every op on a Writer document). i-v2 pre-registers
    the 47 Calc ids (n 46 feasible). `state_text` is not added: `C1+I` stays exactly the four
    `myco-state` tools, and the checker and the parity test refuse a fifth. The 23 Writer ids
-   are recorded in `taskSet.excluded`, not in the task set. A Writer UNO backend plus
+   are not in the task set; `taskSet.excluded` records why in one sentence and does not list
+   them. A Writer UNO backend plus
    `state_text` as a fifth tool is its own issue, a separately pre-registered i-v3 (phase 2)
    alongside WAA.
 7. **B2, step cap and timeout: RESOLVED.** Step cap 30 and timeout 1800 s are the fc-v1 R1
@@ -76,13 +78,18 @@ that ruled it.
 
 - **Task set:** the 47 `libreoffice_calc` ids of `osworld-office-v1` at OSWorld pin
   `0ad41bee`, pinned by SHA-256 in the JSON and in the checker. The ids are exactly the Calc
-  rows of #741's `tasks.jsonl` (SHA-256 `ccb0ff27…`, not on main). The 46 feasible tasks are
+  rows of `benchmark/upstream/osworld-office-v1/tasks.jsonl` (SHA-256 `ccb0ff27…`) on main at
+  #818's merge commit `44ba230ae6a1fa51c5dff8babd51af67a080f40e` (`taskSet.source`). The 46 feasible tasks are
   the bar's n. The infeasible task (`2bd59342`) stands in for the invalid-target guardrail.
   k = 1.
-- **Ground truth:** upstream `DesktopEnv.evaluate()`, read through #741's `r1-grade.ts`. A
+- **Ground truth:** upstream `DesktopEnv.evaluate()`, read through `src/benchmark/upstream/r1-grade.ts` on main at
+  `44ba230a`. A
   pass is a score of exactly 1.0. A **verified** task is a last action of `DONE` with a score
   of exactly 1.0.
-- **Grade pins:** the nine `desktop_env/` files at their #741 digests. One shim bridge for
+- **Grade pins:** the nine `desktop_env/` files at their digests in
+  `src/benchmark/upstream/pins.ts` (`OSWORLD_HARNESS`) on main at #818's merge commit
+  `44ba230a` (#987 ruling: #741's branch closes and is not cited). A test re-checks all nine
+  against that file. One shim bridge for
   both arms (`runnerSha256`, `PENDING`) and the fleet image (`PENDING`); a `PENDING` pin
   refuses every pack.
 - **Bar:** capability spec §2 I as written (`capability-spec.md:230-238`), pinned by the

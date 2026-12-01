@@ -11,10 +11,12 @@
  * exactly screenshot + computer-use and C1+I exactly those plus the four myco-state tools;
  * and i-v1 is untouched. A pre-ruling draft fails the checker.
  */
+import { createHash } from "node:crypto";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { OSWORLD_HARNESS } from "../../src/benchmark/upstream/pins.ts";
 import { STATE_TOOL_NAMES } from "../../src/state/api.ts";
 import { CAPABILITY_COST_BASIS } from "../../src/state/arms.ts";
 import {
@@ -56,6 +58,8 @@ const WRITER_INFEASIBLE = "bb8ccc78-479f-4a2f-a71e-d565e439436b";
 const OSWORLD_PIN = "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f";
 const PR741_HEAD = "a0bb77a97770e67dfbc88a3fc90d5c90c1ebfe01";
 const PR741_TASKS_SHA256 = "ccb0ff275fdd92aa4d9da191a2b6c83a119f423282d731a45a80ba3792bdc3fc";
+/** #818's merge commit on main: the grade pins and tasks.jsonl are cited here (#987 ruling). */
+const UPSTREAM_MAIN_SHA = "44ba230ae6a1fa51c5dff8babd51af67a080f40e";
 const I_V1_HASH = "b8dcee32cdf0a5cac167f5a7eb53fc087abb5cac3f9602778784a536f39ae9a1";
 const RULINGS = "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482";
 const RULINGS_B = "https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317";
@@ -99,9 +103,11 @@ describe("the committed i-v2 draft", () => {
     expect(ts.phase2.join("\n")).toMatch(/Writer.*state_text.*i-v3/);
     expect(ts.upstream.commit).toBe(OSWORLD_PIN);
     expect(ts.source).toMatchObject({
-      pr: 741,
-      commit: PR741_HEAD,
+      pr: 818,
+      branch: "main",
+      commit: UPSTREAM_MAIN_SHA,
       tasksSha256: PR741_TASKS_SHA256,
+      onMain: true,
     });
     expect(ts.phase2.join("\n")).toMatch(/WAA.*phase 2/);
   });
@@ -138,6 +144,39 @@ describe("the committed i-v2 draft", () => {
     expect(JSON.stringify(gt)).not.toMatch(
       /mm_agents\/anthropic|run_multienv_claude|lib_run_single/,
     );
+  });
+
+  // #987 item 2 (lead ruling): #741's branch closes, so the grade pins and the task source cite
+  // main at #818's merge commit, and the nine digests are re-checked against pins.ts there.
+  it("#987: the grade pins and task source cite main at #818's merge commit, never #741's branch", () => {
+    const p = raw();
+    const h = p.groundTruth.harness;
+    expect(h.pinSource).toContain(
+      `src/benchmark/upstream/pins.ts on main at ${UPSTREAM_MAIN_SHA} (#818's merge commit; OSWORLD_HARNESS`,
+    );
+    const gt = p.groundTruth as unknown as { readThrough: string };
+    expect(gt.readThrough).toContain(
+      `src/benchmark/upstream/r1-grade.ts on main at ${UPSTREAM_MAIN_SHA}`,
+    );
+    expect(p.assets.rule).toContain(`tasks.jsonl digest on main at ${UPSTREAM_MAIN_SHA}`);
+    expect(JSON.stringify([p.groundTruth, p.taskSet.source, p.assets])).not.toMatch(
+      /#741|a0bb77a9|osworld-r1-harness-rework/,
+    );
+    // The nine digests are exactly pins.ts's on main: the patched digest where the run patches
+    // the file, the upstream digest otherwise.
+    const want = Object.fromEntries(
+      Object.keys(h.files).map((f) => [
+        f,
+        OSWORLD_HARNESS.patchedFiles[f] ??
+          OSWORLD_HARNESS.files[f as keyof typeof OSWORLD_HARNESS.files],
+      ]),
+    );
+    expect(Object.keys(h.files)).toHaveLength(9);
+    expect(h.files).toEqual(want);
+    expect(h.commit).toBe(OSWORLD_HARNESS.commit);
+    // The task source's digest is the committed tasks.jsonl's on main.
+    const tasks = readFileSync(join(ROOT, "benchmark/upstream/osworld-office-v1/tasks.jsonl"));
+    expect(createHash("sha256").update(tasks).digest("hex")).toBe(p.taskSet.source.tasksSha256);
   });
 
   it("no ruling is pending: all seven are RESOLVED, each citing the comment that ruled it", () => {
@@ -444,7 +483,61 @@ describe("iV2PreregProblems names every way the draft can be wrong", () => {
       (p) => (p.harness.runtime = "the Anthropic API with a key"),
       /harness\.runtime must be headless Claude Code/,
     ],
+    // #987 item 1: each half of a two-part check, removed alone, must be caught by its own case.
+    [
+      "an apiRule that drops only the capped cost estimate (X9)",
+      (p) =>
+        (p.harness.apiRule =
+          "$0 API: no arm calls the Anthropic API with a key. There is no API run without Tiffany's decision."),
+      /harness\.apiRule must record the \$0-API rule/,
+    ],
+    [
+      "a runtime with no API that is not headless Claude Code on Ultra (X18)",
+      (p) => (p.harness.runtime = "OSWorld's own episode loop on the Linux fleet"),
+      /harness\.runtime must be headless Claude Code on the Ultra subscription, no API/,
+    ],
+    [
+      "a runtime that starts with the right phrase but mentions the API (X19)",
+      (p) =>
+        (p.harness.runtime =
+          "headless Claude Code on the Ultra subscription, falling back to the Anthropic API with a key"),
+      /harness\.runtime must be headless Claude Code on the Ultra subscription, no API/,
+    ],
+    [
+      "a pacing rule at concurrency 1 with a delay that drops only the headroom phrase (X21)",
+      (p) => {
+        p.pacing.concurrency = 1;
+        p.pacing.interTrialDelayS = 90;
+        p.pacing.rule = "paced as fast as the subscription allows";
+      },
+      /pacing must copy the fc-v1 R1 pilot's/,
+    ],
     ["no pacing", (p) => delete p.pacing, /pacing must copy the fc-v1 R1 pilot's/],
+    // #987 item 2: the round-3 pinSource and task source, citing #741's branch, are refused.
+    [
+      "the round-3 pinSource citing #741's branch at a0bb77a9",
+      (p) =>
+        (p.groundTruth.harness.pinSource =
+          "The DesktopEnv files at their #741 digests (src/benchmark/upstream/pins.ts on #741's branch at a0bb77a9, OSWORLD_HARNESS)."),
+      /groundTruth\.harness\.pinSource must cite src\/benchmark\/upstream\/pins\.ts on main at 44ba230a/,
+    ],
+    [
+      "a pinSource citing main that also cites #741's branch",
+      (p) => (p.groundTruth.harness.pinSource += " Also as on #741's branch."),
+      /cite #741's branch, which closes/,
+    ],
+    [
+      "the readThrough back on #741's branch",
+      (p) =>
+        (p.groundTruth.readThrough =
+          "src/benchmark/upstream/r1-grade.ts on #741's branch (successor #818; not on main)"),
+      /cite #741's branch, which closes/,
+    ],
+    [
+      "the task source back at #741's commit",
+      (p) => (p.taskSet.source.commit = PR741_HEAD),
+      /task set's source must pin main at 44ba230a/,
+    ],
     ["pacing at concurrency 4", (p) => (p.pacing.concurrency = 4), /pacing must copy/],
     [
       "the cost label dropped from the reported cost",

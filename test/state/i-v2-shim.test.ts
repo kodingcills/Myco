@@ -378,6 +378,26 @@ describe("the mandatory parity test on the shim (ruling 1)", () => {
       ],
       /C1 enables every built-in tool/,
     ],
+    // #987 item 1, mutant B3e: the same widening flag in both arms passes the argv-neutral
+    // comparison, so only the parsed argv's own violations can refuse it. Each must fail parity.
+    [
+      "--dangerously-skip-permissions in both arms",
+      (c1, cap) => [
+        appendArgv(c1, ["--dangerously-skip-permissions"]),
+        appendArgv(cap, ["--dangerously-skip-permissions"]),
+      ],
+      /C1 argv: --dangerously-skip-permissions: widens the agent's tools past --allowedTools/,
+    ],
+    [
+      "--add-dir / in both arms",
+      (c1, cap) => [appendArgv(c1, ["--add-dir", "/"]), appendArgv(cap, ["--add-dir", "/"])],
+      /C1 argv: --add-dir: widens the agent's tools past --allowedTools/,
+    ],
+    [
+      "an unknown flag in both arms",
+      (c1, cap) => [appendArgv(c1, ["--frobnicate"]), appendArgv(cap, ["--frobnicate"])],
+      /C1 argv: --frobnicate: unrecognised agent flag: fail closed/,
+    ],
     ["the arms swapped", (c1, cap) => [cap, c1], /baseline launch is not the C1 arm/],
     [
       "myco-state started in C1",

@@ -76,6 +76,12 @@ export const I_V2_WALL_CLOCK_BUDGET_S = 1800;
 export const I_V2_BUDGET_FILE = "benchmark/pilot/r1/config.json";
 export const I_V2_BUDGET_MAIN_SHA = "2109cb379a02dd11ce181ae22ba5638b6009dc15";
 /**
+ * #987 ruling (item 2): the grade pins (`src/benchmark/upstream/pins.ts`, OSWORLD_HARNESS) and
+ * the task set's `tasks.jsonl` are cited on main at #818's merge commit, never on #741's
+ * branch, which closes. Both are byte-identical to #741's `a0bb77a9` at this commit.
+ */
+export const I_V2_UPSTREAM_MAIN_SHA = "44ba230ae6a1fa51c5dff8babd51af67a080f40e";
+/**
  * Ruling B1: Calc only at the OSWorld pin, its ids pinned by hash. Writer is excluded: the
  * `myco-state` backend is Calc-only.
  */
@@ -119,6 +125,8 @@ export interface IV2HarnessPins {
   readonly runnerSha256: string;
   /** The fleet image digest (`sha256:<hex>`); "PENDING" until built. */
   readonly imageDigest: string;
+  /** Where the file digests come from: pins.ts on main at `I_V2_UPSTREAM_MAIN_SHA` (#987). */
+  readonly pinSource: string;
 }
 
 export interface IV2DomainSet {
@@ -528,8 +536,14 @@ export function iV2PreregProblems(p: IV2Prereg, repoRoot: string): string[] {
     out.push("WAA stays phase 2 (ruling 3)");
   if (ts?.upstream?.commit !== I_V2_OSWORLD_PIN)
     out.push("the upstream pin must be OSWorld 0ad41bee");
-  if (!SHA256_HEX.test(ts?.source?.tasksSha256 ?? "") || !COMMIT.test(ts?.source?.commit ?? ""))
-    out.push("the task set's source must pin #741's commit and tasks.jsonl SHA-256");
+  if (
+    !SHA256_HEX.test(ts?.source?.tasksSha256 ?? "") ||
+    !COMMIT.test(ts?.source?.commit ?? "") ||
+    ts?.source?.commit !== I_V2_UPSTREAM_MAIN_SHA
+  )
+    out.push(
+      `the task set's source must pin main at ${I_V2_UPSTREAM_MAIN_SHA} (#818's merge commit) and the tasks.jsonl SHA-256 (#987 ruling)`,
+    );
   try {
     const fc = new Set(readFcV1TaskIds(repoRoot));
     for (const id of ids) if (fc.has(id)) out.push(`${id} is an fc-v1 task`);
@@ -559,6 +573,19 @@ export function iV2PreregProblems(p: IV2Prereg, repoRoot: string): string[] {
     (h.runnerSha256 !== "PENDING" && !SHA256_HEX.test(h.runnerSha256))
   )
     out.push("runnerSha256 must be a SHA-256 or PENDING, one for both arms");
+  // #987 ruling (item 2): #741 is a reference branch that closes; a frozen pre-registration
+  // cites the grade pins and the task source on main at #818's merge commit.
+  if (
+    typeof h?.pinSource !== "string" ||
+    !h.pinSource.includes(`src/benchmark/upstream/pins.ts on main at ${I_V2_UPSTREAM_MAIN_SHA}`)
+  )
+    out.push(
+      `groundTruth.harness.pinSource must cite src/benchmark/upstream/pins.ts on main at ${I_V2_UPSTREAM_MAIN_SHA} (#818's merge commit; #987 ruling)`,
+    );
+  if (/#741's branch|#741 digests|a0bb77a9/.test(JSON.stringify([gt, ts?.source, p.assets])))
+    out.push(
+      "the grade pins, task source or assets cite #741's branch, which closes: cite main at #818's merge commit (#987 ruling)",
+    );
 
   // Ruling 2: model, budgets, cost label. Gate, seeds.
   const s = p.seeds;
