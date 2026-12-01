@@ -394,13 +394,15 @@ describe("pol-v1 statistics for the new n (#1056)", () => {
 });
 
 describe("pol-v1 independence (#1056)", () => {
+  // The same four forms as test/violations/independence.test.ts: `from`, dynamic `import()`,
+  // `require()` and a bare side-effect `import "x"`.
   const IMPORT =
-    /(?:import|export)\s[^;]*?from\s*["']([^"']+)["']|import\s*\(\s*["']([^"']+)["']\s*\)/g;
+    /(?:import|export)\s[^;]*?from\s*["']([^"']+)["']|import\s*\(\s*["']([^"']+)["']\s*\)|require\s*\(\s*["']([^"']+)["']\s*\)|import\s+["']([^"']+)["']/g;
   function walk(entry: string, seen = new Set<string>()): Set<string> {
     if (seen.has(entry)) return seen;
     seen.add(entry);
     for (const m of readFileSync(entry, "utf8").matchAll(IMPORT)) {
-      const spec = (m[1] ?? m[2]) as string;
+      const spec = (m[1] ?? m[2] ?? m[3] ?? m[4]) as string;
       if (spec.startsWith(".")) walk(resolve(dirname(entry), spec), seen);
     }
     return seen;
