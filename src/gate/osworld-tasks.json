@@ -1,0 +1,44 @@
+{
+  "tasks": [
+    {
+      "id": "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
+      "title": "OSWorld Impress: restore the left slide pane (persisted: the slide pane is shown in the normal view)",
+      "family": "libreoffice-profile",
+      "stateFile": "osworld/libreoffice/registrymodifications.xcu",
+      "spec": {
+        "settings": [
+          {
+            "path": "/org.openoffice.Office.Impress/MultiPaneGUI/SlideSorterBar/Visible",
+            "prop": "ImpressView",
+            "type": "boolean",
+            "value": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "2cd43775-7085-45d8-89fa-9e35c0a915cf",
+      "title": "OSWorld Impress: auto-save every 3 minutes (persisted: AutoRecovery on, interval 3 minutes)",
+      "family": "libreoffice-profile",
+      "stateFile": "osworld/libreoffice/registrymodifications.xcu",
+      "spec": {
+        "settings": [
+          {
+            "path": "/org.openoffice.Office.Recovery/AutoSave",
+            "prop": "Enabled",
+            "type": "boolean",
+            "value": true,
+            "default": true
+          },
+          {
+            "path": "/org.openoffice.Office.Recovery/AutoSave",
+            "prop": "TimeIntervall",
+            "type": "int",
+            "value": 3,
+            "default": 10
+          }
+        ]
+      }
+    }
+  ]
+}
