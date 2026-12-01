@@ -23,6 +23,7 @@ import {
   TRIAL_SNAPSHOT as RUNNER_TRIAL_SNAPSHOT,
 } from "../../../src/baseline/hcu-shell-live/runner.ts";
 import { TRIAL_SNAPSHOT } from "../../../src/baseline/hcu-shell-live/snapshot.ts";
+import { rawStdoutReportsApiKeySource } from "../../../src/baseline/hcu-shell-live/subscription-faults.ts";
 import { API_CREDENTIAL_NAMES } from "../../../src/pilot/claude-cli.ts";
 import { ARGV_TEMPLATE, CHILD_ENV_ALLOWLIST, PILOT_MODEL } from "../../../src/pilot/config.ts";
 import {
@@ -281,6 +282,65 @@ describe("auth, credit, billing, quota and usage-limit faults fail closed (round
       1,
     );
     expect(codeOf(e)).toBe("planner-api-key-path");
+  });
+  // #608 F3: a torn or unparseable stream must not hide a non-none apiKeySource.
+  describe("a stream that does not parse (#608 F3)", () => {
+    // The init line whole, then the result line cut off mid-write.
+    const torn = (source: unknown) =>
+      stream(init({ apiKeySource: source }), result('{"claim":"done"}')).slice(0, -40);
+    it.each(["ANTHROPIC_API_KEY", "apiKeyHelper", "/login managed key", "", null])(
+      "a torn stream whose init names %j halts planner-api-key-path, whatever the exit",
+      async (source) => {
+        for (const code of [0, 1, null]) {
+          const e = await haltOf(torn(source), "", code);
+          expect([source, code, e instanceof PlannerHalt, codeOf(e)]).toEqual([
+            source,
+            code,
+            true,
+            "planner-api-key-path",
+          ]);
+        }
+      },
+    );
+    it("a torn stream whose init names none is a per-trial transport failure", async () => {
+      const e = await haltOf(torn("none"), "", 0);
+      expect(e).toBeInstanceOf(SubscriptionPlannerFailure);
+      expect(codeOf(e)).toBe("planner-transport-error");
+    });
+    it("plain stdout after a non-none init line halts planner-api-key-path", async () => {
+      const out = `${stream(init({ apiKeySource: "ANTHROPIC_API_KEY" }))}something went wrong`;
+      expect(codeOf(await haltOf(out, "", 1))).toBe("planner-api-key-path");
+    });
+    // #882 round-2 verifier B3 (mutant W6): the whole raw stdout is scanned, not only line 1.
+    it("a torn stream whose init says none but a later line names a source halts", async () => {
+      const later = { type: "assistant", message: {}, apiKeySource: "ANTHROPIC_API_KEY" };
+      const out = stream(init(), later, result('{"claim":"done"}')).slice(0, -40);
+      const lines = out.split("\n");
+      expect(lines[0]).toContain('"apiKeySource":"none"');
+      expect(lines[0]).not.toContain("ANTHROPIC_API_KEY");
+      expect(lines.findIndex((l) => l.includes("ANTHROPIC_API_KEY"))).toBe(1);
+      for (const code of [0, 1, null])
+        expect([code, codeOf(await haltOf(out, "", code))]).toEqual([code, "planner-api-key-path"]);
+    });
+    it("the key quoted inside an agent's text is not an API-key halt", async () => {
+      const out = `${stream(init(), result('{"apiKeySource":"ANTHROPIC_API_KEY"}'))}not json`;
+      expect(out).toContain('\\"apiKeySource\\"');
+      expect(codeOf(await haltOf(out, "", 0))).toBe("planner-transport-error");
+    });
+  });
+  // #882 round-1 verifier B3 (mutant VG): the raw scan runs only when parseStream returns null.
+  // A parsed stream is judged on its messages' own fields, so a key nested below one is ignored.
+  it("a parsed stream with apiKeySource nested below a message is not an API-key halt", () => {
+    const decision = JSON.stringify({ shell: "cat", path: "C:\\Users\\Public\\a.txt" });
+    for (const nested of [
+      { message: { apiKeySource: "ANTHROPIC_API_KEY" } },
+      { message: { content: [{ type: "tool_use", input: { apiKeySource: null } }] } },
+    ]) {
+      const out = stream(init(), { type: "assistant", ...nested }, result(decision));
+      // The raw scan alone would flag it: the key is a real (unescaped) JSON key in the text.
+      expect(rawStdoutReportsApiKeySource(out)).toBe(true);
+      expect(readPlannerCall(out, "", 0, price).text).toBe(decision);
+    }
   });
   // Round 3 (verifier N4, mutant V8): "any message" means any, not only system/init.
   it.each([
