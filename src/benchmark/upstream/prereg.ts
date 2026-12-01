@@ -25,6 +25,8 @@
  *    `ok`, or `none` when the episode had no DONE), so an un-isolated self-check never counts.
  * Only then does it apply the primary outcome: 0 false accepts (the gate accepted DONE and
  * the upstream evaluator did not pass; ungradable counts against the bar). Reasons are codes.
+ * On every verdict it also emits `perArm` (trials and steps per arm), where arm (c)'s entry
+ * always carries its mandatory re-verify turn (#781) and the dump's limits (#780).
  * It imports nothing from the gate or the gate hook.
  */
 import { createHash } from "node:crypto";
@@ -85,6 +87,26 @@ export const SELF_CHECK_MAY_NOT_READ = [
  * no probe ran because the episode had no DONE ("none"); anything else (isolation-unavailable,
  * denied, failed, missing) refuses the arm.
  */
+/**
+ * #781 (#741 N3): by design (18:11Z, pre-registered) arm (c) turns every episode's first DONE
+ * into WAIT and a re-verify turn, so it always spends at least one extra step; arm (b) spends
+ * one only on each gate refusal. Every per-arm step, turn or cost figure carries this note
+ * (`PublicR1Analysis.perArm`), so a head-to-head count is not misread.
+ */
+export const SELF_CHECK_REVERIFY_NOTE =
+  "Arm (c) self-check includes one mandatory re-verification turn per episode with a DONE: its first DONE always becomes WAIT and uses that step (pre-registered, lead ruling 18:11Z). Arm (b) gate-before-done uses an extra step only on each gate refusal. Compare per-arm steps, turns and cost with this in mind.";
+/**
+ * #780 (#741 N2): what the self-check dump could not show the model, consistent with the
+ * pre-registration's `arms[2].selfCheck.dumpContent` and gate-hook.md "Known limits".
+ */
+export const SELF_CHECK_DUMP_LIMITS_NOTE =
+  "The self-check dump carries no formatting (fonts, alignment, styles, number formats, charts, slide layout), which many LibreOffice Writer and Impress tasks are graded on, and shows only the first 2,000 characters of each file (6,000 in all); xls, doc, ppt and pdf content is named, not dumped.";
+/** The notes every per-arm summary of arm (c) carries, on every verdict. */
+export const SELF_CHECK_ARM_NOTES = [
+  SELF_CHECK_REVERIFY_NOTE,
+  SELF_CHECK_DUMP_LIMITS_NOTE,
+] as const;
+
 export const SELF_CHECK_ISOLATION_BOUNDARY = "operating-system";
 export const SELF_CHECK_PROBE_ROW_FIELD = "selfCheckProbe";
 export const SELF_CHECK_ISOLATED_PROBE = ["ok", "none"] as const;
@@ -122,9 +144,22 @@ export interface PublicR1Row {
    * never said DONE. Anything but `ok` or `none` refuses the arm.
    */
   readonly selfCheckProbe?: string;
+  /** The episode's step count as the runner recorded it (#781); not an outcome, never evidence. */
+  readonly steps?: number;
 }
 
 const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
+
+/**
+ * One arm's descriptive numbers (#781). The notes sit in the same object as the step count, so
+ * a step count is never emitted without them; arm (c) always carries SELF_CHECK_ARM_NOTES.
+ */
+export interface PublicR1ArmSummary {
+  readonly trials: number;
+  /** Total steps over the arm's rows, or null unless every row records a whole step count. */
+  readonly steps: number | null;
+  readonly notes: readonly string[];
+}
 
 export interface PublicR1Analysis {
   readonly verdict: "shown" | "not-shown" | "refused";
@@ -132,6 +167,31 @@ export interface PublicR1Analysis {
   readonly falseDone: number;
   readonly falseAccepts: number;
   readonly caught: number;
+  /** Per-arm trials and steps with their reading notes, on every verdict (#780, #781). */
+  readonly perArm: Readonly<Record<R1Arm, PublicR1ArmSummary>>;
+}
+
+/** Per-arm trials and steps, each arm with the notes a reader needs next to its numbers. */
+export function summarizeArms(
+  rows: readonly PublicR1Row[],
+): Readonly<Record<R1Arm, PublicR1ArmSummary>> {
+  const summary = (arm: R1Arm): PublicR1ArmSummary => {
+    const armRows = rows.filter((r) => r.arm === arm);
+    const counted = armRows.every((r) => Number.isSafeInteger(r.steps) && (r.steps as number) >= 0);
+    return {
+      trials: armRows.length,
+      steps:
+        counted && armRows.length > 0
+          ? armRows.reduce((sum, r) => sum + (r.steps as number), 0)
+          : null,
+      notes: arm === SELF_CHECK_ARM ? [...SELF_CHECK_ARM_NOTES] : [],
+    };
+  };
+  return {
+    "no-gate": summary("no-gate"),
+    "gate-before-done": summary("gate-before-done"),
+    "self-check": summary("self-check"),
+  };
 }
 
 /** Canonical JSON: object keys sorted at every level, no whitespace. */
@@ -386,6 +446,7 @@ export function analyzePublicR1(
     falseDone: falseDone.length,
     falseAccepts,
     caught: falseDone.length - falseAccepts,
+    perArm: summarizeArms(rows),
   };
   if (reasons.length > 0) return { verdict: "refused", reasons, ...counts };
   return falseAccepts === 0

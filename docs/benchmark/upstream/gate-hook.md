@@ -281,6 +281,17 @@ On such a task the dump says "NOT SAVED" and a correct DONE passes after the one
   these numbers from upstream's source at the pin, and the hook's and the probe's own constants
   are tested equal to them.
 
+**Reading per-arm steps, turns and cost (#781).** Arm (c) includes one mandatory
+re-verification turn per episode with a DONE: its first DONE always becomes `WAIT` and uses that
+step, by design (18:11Z, pre-registered). Arm (b) uses an extra step only on each gate refusal.
+So arm (c) always spends at least one more step than an otherwise identical episode in arm (a).
+This is not a defect, but a head-to-head step, turn or cost count is misread without it. Any
+report or table that shows steps, turns or cost per arm states it next to the numbers. The
+analysis output carries it as data: `analyzePublicR1` returns `perArm` on every verdict, and
+`perArm["self-check"].notes` always holds this note and the dump's limits below
+(`SELF_CHECK_ARM_NOTES` in `src/benchmark/upstream/prereg.ts`), in the same object as that
+arm's step count.
+
 **May read:** the guest home directory as above (names, sizes, modification times, the content
 of documents modified during the episode); the hook's own clock.
 
@@ -390,7 +401,10 @@ formats, charts, slide layout), which many writer and impress tasks are graded o
 first 2,000 characters of each file (6,000 in all); unsaved changes in an open document are not
 in the dump (the model still sees the screen); a document saved deeper than 4 levels or in a
 hidden directory is not listed. Each limit can only give the model less to check against; none
-widens what the dump reads. The dump has not yet run on a real fleet desktop; that check
+widens what the dump reads. Readers of a head-to-head result should weigh arm (c)'s numbers with
+this in mind: the self-check could not see formatting, or any text past each file's first 2,000
+characters. The analysis carries the formatting and 2,000-character limits next to arm (c)'s
+numbers (`perArm["self-check"].notes`, #780). The dump has not yet run on a real fleet desktop; that check
 belongs with the measurement run (follow-up).
 
 ## Labelled ablations (lead ruling 18:11Z), never the headline baseline
