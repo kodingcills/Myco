@@ -68,7 +68,8 @@ audit hooks are not a sandbox). What is enforced, and how:
   working directory: gold files, the evaluator configuration and the upstream cache are not in
   its filesystem at all, and a bind that would overlap the runner's working directory refuses
   the run); an empty network namespace, so no TCP, UDP or abstract Unix socket reaches any host
-  address and its only channel is descriptor 3 to the desktop; no capabilities and
+  address and its only channel is descriptor 3 to the desktop; a seccomp filter that lets
+  sockets be created only in AF_UNIX and AF_INET (#989); no capabilities and
   no_new_privs; an empty environment. Whatever code runs in it, including a process it starts,
   cannot open a ground-truth file or connect anywhere else (test/benchmark/osworld-gate-hook.
   test.ts: the inside view, and the #741 round-4 routes, a launch through
@@ -78,7 +79,7 @@ audit hooks are not a sandbox). What is enforced, and how:
   kernel's error as evidence, while the same code without the sandbox reads the gold file or
   reaches the other listener).
 * When the sandbox cannot be built (no util-linux, user namespaces refused, a bind overlapping
-  the runner's working directory), the probe does not run: status ``isolation-unavailable``,
+  the runner's working directory, the seccomp filter not installable), the probe does not run: status ``isolation-unavailable``,
   the dump is unavailable, and the R1 analysis refuses the self-check arm (prereg.ts). There
   is no unsandboxed fallback.
 * Defence in depth, not the boundary: the SHA-256 pins of ``PROBE_PROCESS`` and
@@ -96,9 +97,14 @@ handle holds the provider's address getter. A change to this module could reach 
 or weaken the sandbox as a change to the runner could; that is held by the static check
 (test/benchmark/independence.test.ts), the pins and review, not by a process boundary. Inside
 the sandbox, metadata calls (``os.stat``, ``os.readlink``, ``os.getcwd``) see only the sandbox's
-own filesystem. There is no seccomp filter, so socket families the kernel does not namespace
-(AF_VSOCK, to a hypervisor or VM peer) are not blocked; they reach no host file and no host TCP,
-UDP or Unix address.
+own filesystem. A seccomp filter (#989, in ``SANDBOX_SETUP``, installed before the probe
+interpreter starts and inherited by any process it starts) allows ``socket(2)`` and
+``socketpair(2)`` only for AF_UNIX and AF_INET, whose isolation the namespaces give and the tests
+show from inside; every other family (AF_NETLINK, AF_VSOCK, AF_PACKET, AF_INET6 and the rest)
+fails with EAFNOSUPPORT, and io_uring (which can create a socket without ``socket(2)``) with
+EPERM. A foreign system-call ABI (32-bit or x32) ends the process. If the filter cannot be
+installed (an architecture other than x86_64 or aarch64, a kernel without seccomp), the probe does
+not run (``isolation-unavailable``).
 
 Independence: this file imports only the Python standard library. It never imports
 ``desktop_env`` (the evaluator, getters, metrics), never reads evaluator output, gold
@@ -417,7 +423,11 @@ class GateError(Exception):
 # connect to any TCP or UDP address or any abstract Unix socket of the host; its only channel is
 # descriptor 3, a TCP connection to the desktop's server that the hook opened before the launch.
 # It runs with no capabilities (empty bounding set, no_new_privs), an empty environment, no
-# argument but -I -S -B -c and its source, and its three pipes.
+# argument but -I -S -B -c and its source, and its three pipes. Before its interpreter starts, a
+# seccomp filter (#989) is in force: socket(2) and socketpair(2) succeed only for AF_UNIX (1) and
+# AF_INET (2), every other family fails with EAFNOSUPPORT, io_uring_setup, io_uring_enter and
+# io_uring_register fail with EPERM, and a call through any ABI but the native 64-bit one ends
+# the process.
 #
 # Inside it, defence in depth, NOT the boundary: before anything else it installs an audit hook
 # (_guard) that allows only what importing json and socket from the standard library needs and
@@ -577,6 +587,17 @@ PROBE_ATTEMPT_TIMEOUT_S = CHECK_TIMEOUT_S + 5
 # does not run (status ``isolation-unavailable``, the dump is unavailable) and the analysis
 # refuses the self-check arm's rows (src/benchmark/upstream/prereg.ts). There is no fallback
 # to an unsandboxed run. Both are pinned in the pre-registration (probeSandboxSha256).
+#
+# The seccomp filter (#989; standard library only, through ctypes inside the sandbox, never in
+# this process): after setpriv's no_new_privs, the setup runs the interpreter on ``filter``,
+# which installs a BPF program with prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER), confirms with
+# prctl(PR_GET_SECCOMP) that it is in force, writes the readiness line and only then execs the
+# probe interpreter. The program checks the architecture (x86_64 or aarch64; anything else, and
+# x32 numbers, kill the process), refuses io_uring_setup/enter/register with EPERM, and lets
+# socket and socketpair through only for AF_UNIX and AF_INET (EAFNOSUPPORT otherwise). The probe
+# talks only over the inherited descriptor 3 and creates no socket; AF_UNIX and AF_INET stay
+# allowed so that the namespaces' own refusals stay observable and tested from inside. Any
+# failure in the installer exits 87 before the readiness line: isolation-unavailable.
 SANDBOX_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 SANDBOX_READY = "MYCO_SANDBOX_READY"
 # The setup's own refusal status (an overlap with the runner's working directory, a failed
@@ -626,8 +647,53 @@ umount /proc || fail
 rmdir /.old /proc || fail
 mount -o remount,ro,nosuid,nodev / || fail
 [ "$fd" = 3 ] || eval "exec 3<&$fd $fd<&-" || fail
-echo MYCO_SANDBOX_READY >&2
-exec setpriv --no-new-privs --inh-caps=-all --bounding-set=-all -- env -i "$real" -I -S -B -c "$probe"
+filter='import os, sys
+
+
+def install(real, probe):
+    import ctypes
+    arch, sock, pair = {"x86_64": (0xC000003E, 41, 53), "aarch64": (0xC00000B7, 198, 199)}[
+        os.uname().machine]
+    if ctypes.sizeof(ctypes.c_void_p) != 8 or sys.byteorder != "little":
+        return
+    kill, allow, eperm, eafnosupport = 0x80000000, 0x7FFF0000, 0x50001, 0x50061
+    prog = (
+        (0x20, 0, 0, 4), (0x15, 1, 0, arch), (0x06, 0, 0, kill),
+        (0x20, 0, 0, 0), (0x35, 0, 1, 0x40000000), (0x06, 0, 0, kill),
+        (0x15, 5, 0, sock), (0x15, 4, 0, pair),
+        (0x15, 8, 0, 425), (0x15, 7, 0, 426), (0x15, 6, 0, 427),
+        (0x06, 0, 0, allow),
+        (0x20, 0, 0, 16), (0x15, 2, 0, 1), (0x15, 1, 0, 2), (0x06, 0, 0, eafnosupport),
+        (0x06, 0, 0, allow),
+        (0x06, 0, 0, eperm),
+    )
+    code = b"".join(c.to_bytes(2, "little") + bytes((jt, jf)) + k.to_bytes(4, "little")
+                    for c, jt, jf, k in prog)
+    buf = ctypes.create_string_buffer(code, len(code))
+
+    class Fprog(ctypes.Structure):
+        _fields_ = (("len", ctypes.c_ushort), ("filter", ctypes.c_void_p))
+
+    fprog = Fprog(len(prog), ctypes.addressof(buf))
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong)
+    prctl.restype = ctypes.c_int
+    if prctl(38, 1, 0, 0, 0) != 0:
+        return
+    if prctl(22, 2, ctypes.addressof(fprog), 0, 0) != 0:
+        return
+    if prctl(21, 0, 0, 0, 0) != 2:
+        return
+    os.write(2, b"MYCO_SANDBOX_READY\n")
+    os.execv(real, [real, "-I", "-S", "-B", "-c", probe])
+
+
+try:
+    install(sys.argv[1], sys.argv[2])
+finally:
+    os._exit(87)
+'
+exec setpriv --no-new-privs --inh-caps=-all --bounding-set=-all -- env -i "$real" -I -S -B -c "$filter" "$real" "$probe"
 """
 SANDBOX_COMMAND = ("unshare", "--user", "--map-root-user", "--mount", "--net", "--pid", "--ipc",
                    "--uts", "--fork", "--kill-child", "--", "/bin/bash", "-c", SANDBOX_SETUP,
