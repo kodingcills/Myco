@@ -301,7 +301,15 @@ export function launchR1Trial(
   // The run's route file (#1072, #1091): built where the plumbing plan builds it, bound to this
   // run directory, model and step budget. A plumbing trial also gets the plan's manifest and
   // one-task meta file, so the plumbing check reads this same directory.
-  const routeInput = { runDir, modelId: opts.model, maxSteps: opts.maxSteps, ...opts.route };
+  // Named fields only: nothing on `opts.route` can rebind the run directory, model or budget.
+  const routeInput: ModelRouteInput = {
+    claudeCommand: opts.route?.claudeCommand ?? "",
+    ...(opts.route?.turnTimeoutS !== undefined ? { turnTimeoutS: opts.route.turnTimeoutS } : {}),
+    ...(opts.route?.taskTimeoutS !== undefined ? { taskTimeoutS: opts.route.taskTimeoutS } : {}),
+    runDir,
+    modelId: opts.model,
+    maxSteps: opts.maxSteps,
+  };
   let runFiles: Readonly<Record<string, string>>;
   if (opts.plumbing === true) {
     if (opts.arm !== PLUMBING_ARM) throw new LaunchError("PLUMBING_ARM_NOT_GATED");

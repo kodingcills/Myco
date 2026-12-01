@@ -331,9 +331,31 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
       "MODEL_ROUTE_INVALID",
     );
     expect(refused({ maxSteps: 51 })).toBe("MODEL_ROUTE_INVALID");
+    expect(refused({ route: undefined as unknown as R1TrialLaunch["route"] })).toBe(
+      "MODEL_ROUTE_INVALID",
+    );
     expect(refused({ plumbing: true })).toBe("PLUMBING_ARM_NOT_GATED");
     expect(refused({ plumbing: true, arm: "gate-before-done" })).toBe("PLUMBING_PLAN_REFUSED");
     expect(existsSync(join(results, "r1-a-task-1"))).toBe(false);
+    // Extra keys on the route input never rebind the route file to another directory, model or
+    // budget: it is bound to this run.
+    const rebound = launchR1Trial(
+      launchOpts(osw, tmp("r1-launch-results-"), {
+        taskId: "task-2",
+        route: {
+          claudeCommand: CLAUDE,
+          runDir: "/elsewhere",
+          modelId: "other",
+          stepBudget: 1,
+        } as unknown as R1TrialLaunch["route"],
+      }),
+      () => 0,
+    );
+    expect(JSON.parse(readFileSync(join(rebound.runDir, ROUTE_FILE), "utf8"))).toMatchObject({
+      runDir: rebound.runDir,
+      modelId: MODEL,
+      stepBudget: 50,
+    });
     const offPin = fakeCheckout();
     writeFileSync(join(offPin, ".git", "HEAD"), `${"0".repeat(40)}\n`);
     expect(refused({}, offPin)).toBe("OSWORLD_NOT_AT_PIN");

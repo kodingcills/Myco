@@ -609,7 +609,9 @@ run_mutant Z2-route-flag-names-another-file "$L" '    join(runDir, ROUTE_FILE),
 ' '    join(runDir, "route.json"),
 ' "$TE"
 run_mutant Z3-route-file-not-written "$L" '    writeFileSync(join(runDir, name), content, { flag: "wx" });' '    void [name, content];' "$TE"
-run_mutant Z4-route-bound-to-another-dir "$L" 'const routeInput = { runDir, modelId' 'const routeInput = { runDir: resolve(opts.resultsRoot), modelId' "$TE"
+run_mutant Z4-route-bound-to-another-dir "$L" '    runDir,
+    modelId: opts.model,' '    runDir: resolve(opts.resultsRoot),
+    modelId: opts.model,' "$TE"
 run_mutant Z5-results-at-the-run-root "$L" '    join(runDir, RUN_RESULTS_DIR),' '    runDir,' "$TE"
 run_mutant Z6-grader-reads-the-run-root "$R" 'readExampleFiles(join(runDir, RUN_RESULTS_DIR, dirname(stamp.resultTxt)))' 'readExampleFiles(join(runDir, dirname(stamp.resultTxt)))' "$TL"
 run_mutant Z7-plumbing-reads-another-stamp "$PL" 'export const STAMP_FILE = RUN_STAMP_FILE;' 'export const STAMP_FILE = "harness-stamp.json";' "$TE"
@@ -619,6 +621,10 @@ run_mutant Z10-plumbing-stands-in-a-pinned-module "$R" 'want[name] = pin.sha256;
 run_mutant Z11-launcher-route-refusal-ignored "$L" 'if ("refusals" in route) throw new LaunchError("MODEL_ROUTE_INVALID");' '' "$TL"
 run_mutant Z12-plumbing-arm-unchecked "$L" 'if (opts.arm !== PLUMBING_ARM) throw new LaunchError("PLUMBING_ARM_NOT_GATED");' '' "$TL"
 run_mutant Z13-plumbing-plan-files-dropped "$L" '    runFiles = plan.files;' '    runFiles = { [ROUTE_FILE]: plan.files[ROUTE_FILE] as string };' "$TE"
+run_mutant Z14-route-input-keys-rebind-the-run "$L" '    maxSteps: opts.maxSteps,
+  };' '    maxSteps: opts.maxSteps,
+    ...(opts.route as object),
+  };' "$TL"
 if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark; then
   echo "FILES LEFT MODIFIED"
   survived=1
