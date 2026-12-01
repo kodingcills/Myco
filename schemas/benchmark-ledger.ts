@@ -168,6 +168,17 @@ export const benchmarkArmRowSchema: JsonSchema = {
     accepted: { type: "boolean" },
     /** SHA-256 of the persisted document handed to the grader, or null if none was captured. */
     persistedSha256: nullableSha,
+    /**
+     * #737 item 2: SHA-256 of the trial's `gate-tasks.json`, written by the pilot runner on
+     * every row so the gate registry evidence is bound against change after the run. Absent
+     * on rows from other runners and on rows written before #737.
+     */
+    gateTasksSha256: sha256Hex,
+    /**
+     * #737 item 1: SHA-256 of the trial's `gate-result.json` (the gate's post-stop result,
+     * codes only), written by the pilot runner exactly when the gate decided.
+     */
+    gateResultSha256: sha256Hex,
     /** Cause for a non-accepted or harness-affected row (M2 plan §2.2), or null. */
     cause: {
       anyOf: [

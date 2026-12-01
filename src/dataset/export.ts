@@ -62,10 +62,12 @@ import {
   closeRecordFields,
   hashLedgerOf,
   joinedIdentity,
+  type ManifestFixed,
   manifestIdentity,
   OpenValueError,
   openEpisodeStrings,
   openRecordStrings,
+  schemaKeyPaths,
 } from "./closed.ts";
 import {
   canonicalJson,
@@ -84,6 +86,24 @@ import { type HygieneOptions, identityStrings, scanForLeaks } from "./hygiene.ts
 export { canonicalJson, sha256Hex };
 export const EXPORTER_VERSION = "myco-dataset-exporter/3";
 const GATE_API = "myco.gate/v1";
+
+/**
+ * What the exporter writes into manifest.json from its own fixed vocabulary (#609 round 2, N1):
+ * the manifest schema's key names and the exact constants below. The exporter checks its manifest
+ * with `manifestIdentity` and this, before writing, and `validateContainer` checks it with the
+ * same, so the two never disagree; any other manifest string (a time, an episode id, a different
+ * exporter name on a hand-edited container) is checked as before.
+ */
+export const MANIFEST_FIXED: ManifestFixed = {
+  keys: schemaKeyPaths(datasetManifestSchema),
+  values: new Map<string, ReadonlySet<string>>([
+    ["$.schema", new Set([DATASET_MANIFEST_SCHEMA_ID])],
+    ["$.exporter", new Set([EXPORTER_VERSION])],
+    ["$.episodeFormat.schema", new Set([EPISODE_SCHEMA])],
+    ["$.episodeFormat.mirrorPinnedAt", new Set([EPISODE_MIRROR_PINNED_AT])],
+    ["$.records[].label", new Set(["positive", "negative"])],
+  ]),
+};
 
 /** The fields of a `myco.gate/v1` GateResult the exporter reads (structurally compatible). */
 export interface GateLike {
@@ -601,6 +621,15 @@ export function exportDataset(
   if (manifestIssues.length > 0) {
     throw new ExportRefused("SCHEMA_INVALID", `manifest.json:${manifestIssues[0]!.path}`);
   }
+  // #609 round 2, N1: the manifest's strings by the rule `validateContainer` applies to them, so
+  // the exporter never writes a manifest its own validator refuses.
+  const manifestNamed = manifestIdentity(manifest, joined, MANIFEST_FIXED);
+  if (manifestNamed.length > 0)
+    throw new ExportRefused(
+      "LEAK",
+      `manifest.json:${manifestNamed[0]!.path}`,
+      manifestNamed[0]!.kind,
+    );
   const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
 
   // Every byte that would be written is scanned, in every file, before anything is written.
@@ -754,7 +783,9 @@ function checkContainer(dir: string, hygiene?: HygieneOptions): string[] {
     const all = [
       ...scanForLeaks(value, hygiene),
       // The manifest has no field table: every non-digest string is checked (B1 for #559).
-      ...(table === null ? manifestIdentity(value, joined) : joinedIdentity(value, joined, table)),
+      ...(table === null
+        ? manifestIdentity(value, joined, MANIFEST_FIXED)
+        : joinedIdentity(value, joined, table)),
     ];
     return all.filter((l) => {
       const k = `${l.kind}@${l.path}`;
