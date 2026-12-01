@@ -20,24 +20,26 @@ OSWorld `xlang-ai/OSWorld@98c0c708` (2026-11-29), WindowsAgentArena `microsoft/W
 
 Q1 (#896) owns the baseline boot-time table. Its PR was not open when this memo was first
 written, so baseline numbers come from the speed plan comment (#741 comment 7224699841) and the
-committed evidence it cites. Q1's PR is now open as #949 (draft, not merged); this memo was
-reconciled against it on 2026-11-30 (§0).
+committed evidence it cites. Q1's PR is now open as #949 (not merged); this memo was
+reconciled against it on 2026-11-30 and re-pinned to its latest head on 2026-12-01 (§0).
 
 ## 0. Reconciliation with Q1's baseline table
 
-Read: `docs/research/fast-desktops/q1-boot-time-floor.md` at #949 head `a322815e`
-(https://github.com/kodingcills/Myco/blob/a322815e707fb8f88ae07acb793a8e0aac43f9c4/docs/research/fast-desktops/q1-boot-time-floor.md).
-Every baseline this memo uses matches Q1's table:
+Read: `docs/research/fast-desktops/q1-boot-time-floor.md` at #949 head `b4ab57b1`
+(https://github.com/kodingcills/Myco/blob/b4ab57b1d7804d1f396e93e597a7c4c916854460/docs/research/fast-desktops/q1-boot-time-floor.md).
+First reconciled at `a322815e`; between the two heads Q1 changed wording, citations and its
+trial-total arithmetic, but none of the baselines below. Every baseline this memo uses matches
+Q1's table:
 
-| baseline | this memo | Q1 (#949 @ `a322815e`) | agree? |
+| baseline | this memo | Q1 (#949 @ `b4ab57b1`) | agree? |
 |---|---|---|---|
-| Windows pilot reset, median (range) | 158 s, restore 2–3 s, ready 131–149 s (§3, §4) | 158 s (140–161); restore 2–3, ready 131–149 s (`q1-boot-time-floor.md:66-67`) | yes |
-| Windows cold boot to first SSH, 25 boots | 122–169 s, 272–312 s guest CPU (§3) | same (`:96-97`, `:302`) | yes |
-| UTM live restore | ~8 s (8.3–8.6 s); later 42–58 s (W2) | 8.3–8.6 s; 42–58 s "under load" (`:223-224`, `:270`) | numbers yes; see note |
-| C1 agent episode, median | 69 s (§4 `t_use`) | 69.0 s (`:80`) | yes |
-| Linux fresh container to painted Calc | 1.09 s median, 1.21 s max; 87 MiB idle (L1) | 1.09 s (1.21); 87.1 MiB (`:143`, `:145`) | yes |
-| Firecracker cold boot | ≤ 125 ms to `/sbin/init` + ~1 s desktop → ~1–2 s (L2) | ≤ 125 ms + ~1 s → 1.1–1.2 s (`:282`) | yes (Q1's range is narrower) |
-| Windows ~1 s | no technique on our hosts without a memory snapshot (§1) | "no source or measurement supports about 1 s" (`:14`); RAM-restore floor ~8 s (`:273`) | yes |
+| Windows pilot reset, median (range) | 158 s, restore 2–3 s, ready 131–149 s (§3, §4) | 158 s (140–161); restore 2–3, ready 131–149 s (`q1-boot-time-floor.md:67-68`) | yes |
+| Windows cold boot to first SSH, 25 boots | 122–169 s, 272–312 s guest CPU (§3) | same (`:97-98`, `:308`) | yes |
+| UTM live restore | ~8 s (8.3–8.6 s); later 42–58 s (W2) | 8.3–8.6 s; 42–58 s "under load" (`:224-225`, `:275`) | numbers yes; see note |
+| C1 agent episode, median | 69 s (§4 `t_use`) | 69.0 s (`:81`) | yes |
+| Linux fresh container to painted Calc | 1.09 s median, 1.21 s max; 87 MiB idle (L1) | 1.09 s (1.21); 87.1 MiB (`:144`, `:146`) | yes |
+| Firecracker cold boot | ≤ 125 ms to `/sbin/init` + ~1 s desktop → ~1–2 s (L2) | ≤ 125 ms + ~1 s → 1.1–1.2 s (`:288`) | yes (Q1's range is narrower) |
+| Windows ~1 s | no technique on our hosts without a memory snapshot (§1) | "no source or measurement supports about 1 s" (`:15`); RAM-restore floor ~8 s (`:278`) | yes |
 
 **Note on the 42–58 s live runs.** Q1 quotes the runbook's summary, "42–58 s under load"
 (`docs/eval-runbook.md:381-382`). The coordination log behind it records that two of those runs,
@@ -45,7 +47,7 @@ Every baseline this memo uses matches Q1's table:
 The numbers agree; only the cause differs, and the log is the more specific source.
 
 Two points Q1 adds that strengthen this memo's ranking: Apple Virtualization runs only macOS and
-Linux guests (Q1 `:239-241`), and Firecracker supports only Linux and OSv guests (Q1 `:242-245`).
+Linux guests (Q1 `:240-242`), and Firecracker supports only Linux and OSv guests (Q1 `:243-245`).
 Both confirm that W1 and W2 (QEMU-family) are the only memory-restore paths for our Windows guest.
 
 ## 1. Answer in one paragraph
@@ -299,6 +301,9 @@ These would change what Myco builds, so they are proposals only:
   gitlab.com (the commit Q1 cites). All held. The in-repo locators spot-checked again at
   `fa0846ca` (`docs/eval-runbook.md:60, 65, 303`, `results.md:35, 38`, `m1-state.md:576, 810`,
   `tif-98…/README.md:67-68`, `scripts/reset-trial-vm.sh:12-15`) still read as cited.
+- **Fourth read (2026-12-01):** #949's head had moved from `a322815e` to `b4ab57b1`. Its diff
+  touches only Q1's wording, citations and trial-total arithmetic; every baseline in §0 is
+  unchanged, and §0's Q1 line locators now point at `b4ab57b1`.
 
 ## Sources
 
@@ -328,7 +333,9 @@ These would change what Myco builds, so they are proposals only:
 - QEMU, `qemu-img create` with a backing file: https://gitlab.com/qemu-project/qemu/-/blob/9751c62358073580cbf330a4df22077a7c6a407c/docs/tools/qemu-img.rst — lines 480-483
 
 **Sibling memo**
-- Q1 (#896), PR #949 at `a322815e`: https://github.com/kodingcills/Myco/blob/a322815e707fb8f88ae07acb793a8e0aac43f9c4/docs/research/fast-desktops/q1-boot-time-floor.md — lines 14, 66-67, 80, 96-97, 143, 145, 223-224, 239-245, 270, 273, 282, 302
+- Q1 (#896), PR #949 at `b4ab57b1`: https://github.com/kodingcills/Myco/blob/b4ab57b1d7804d1f396e93e597a7c4c916854460/docs/research/fast-desktops/q1-boot-time-floor.md — lines 15, 67-68, 81, 97-98, 144, 146, 224-225, 240-245, 275, 278, 288, 308
+
+**Vendor documentation (search summary only)**
 - Red Hat, RHEL 10, "Saving and restoring virtual machine state by using snapshots": https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/10/html/configuring_and_managing_windows_virtual_machines/saving-and-restoring-virtual-machine-state-by-using-snapshots (search summary only)
 - Microsoft, "Using checkpoints to revert virtual machines to a previous state": https://learn.microsoft.com/virtualization/hyper-v-on-windows/user-guide/checkpoints (search summary only)
 - Microsoft, "Windows Sandbox architecture": https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-architecture (search summary only)
