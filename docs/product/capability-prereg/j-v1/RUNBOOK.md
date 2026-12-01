@@ -43,7 +43,8 @@ What it trusts, and does not defend against:
   the harness can defend against a planted `git`. That is why the before-the-run step below
   checks which `git` runs.
 - **The value of `refs/remotes/origin/main`.** It comes from `git fetch origin`.
-- **The hash function.** A forged object with a SHA-1 collision is out of scope.
+- **The hash function.** A forged object with a SHA-1 collision is out of scope. The check
+  is SHA-1 only: a SHA-256 repository (64-hex object ids) is refused, never read.
 
 The pack directory holds `pack.json` (header), `rows.jsonl` (one canonical JSON row per line,
 in schedule order), `attempts.jsonl` (the append-only attempt ledger: a `start` line written
@@ -108,6 +109,12 @@ persisted bytes, and never calls the gate (j-v1 is gate-absent in both arms).
   this yet; a single-writer lock is a follow-up.)
 - **A forged-object refusal** (`FROZEN_COMMIT_OBJECT_CORRUPT`) at open or finalize means the
   repository's objects do not match their ids. Do not repair it by hand. Take it to the lead.
+- **A damaged object can also surface as `FROZEN_COMMIT_UNKNOWN` or
+  `FROZEN_COMMIT_NOT_ON_MAIN`.** Git's own `rev-parse` and `merge-base` run before the
+  hash-verified reads, so a truncated or empty object file usually makes one of them fail
+  first. Both codes still fail closed. Before reading either as "wrong commit" or "not
+  merged", run `git fsck --full` in the repository; if it reports a damaged object, treat it
+  like `FROZEN_COMMIT_OBJECT_CORRUPT`: do not repair it by hand, take it to the lead.
 
 ## After the run
 
