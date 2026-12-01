@@ -5,7 +5,7 @@
  * holds the VM lock), so no test reaches the VM or a model.
  */
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -25,8 +25,9 @@ import {
   hcuRunPlan,
   loadFcV1,
   planSha256,
+  USAGE_LIMIT_REPORT,
 } from "../../../src/baseline/hcu-shell-live/runner.ts";
-import { useClaudeTrap } from "./helpers.ts";
+import { init, result, stream, USAGE_LIMIT_PHRASES, useClaudeTrap } from "./helpers.ts";
 
 const trap = useClaudeTrap();
 const ROOT = resolve(".");
@@ -97,6 +98,33 @@ describe("launch refuses without every real-run precondition", () => {
     const r = cli(["probe-planner"]);
     expect(r.code).toBe(3);
     expect(r.stderr).toContain("--call-claude");
+  }, 120_000);
+  // #608 F4 (mutant X8): the CLI's own stderr report on exit 7. A fake `claude`, first on PATH
+  // ahead of the trap, replays a canned stream: no real CLI, no network, no model.
+  const fakeClaudeDir = (stdout: string) => {
+    const dir = mkdtempSync(join(tmpdir(), "hcu-cli-fake-claude-"));
+    const canned = join(dir, "stdout.jsonl");
+    writeFileSync(canned, stdout);
+    const bin = join(dir, "claude");
+    writeFileSync(bin, `#!/bin/sh\ncat '${canned}'\nexit 0\n`);
+    chmodSync(bin, 0o755);
+    return dir;
+  };
+  const probe = (stdout: string) =>
+    cli(["probe-planner", "--call-claude"], {
+      PATH: `${fakeClaudeDir(stdout)}${delimiter}${trap.dir}${delimiter}${process.env.PATH ?? ""}`,
+    });
+  it("probe-planner on a usage-limit reply exits 7 and prints the report for the lead", () => {
+    const r = probe(stream(init(), result(USAGE_LIMIT_PHRASES[0] ?? "")));
+    expect(r.code).toBe(7);
+    expect(r.stderr).toContain(`${USAGE_LIMIT_REPORT}\n`);
+    expect(r.stderr).toContain("m2-hcu-shell-run: stopped:");
+  }, 120_000);
+  it("no other stop prints the usage-limit report (an API-key session exits 5)", () => {
+    const r = probe(stream(init({ apiKeySource: "ANTHROPIC_API_KEY" }), result("x")));
+    expect(r.code).toBe(5);
+    expect(r.stderr).toContain("m2-hcu-shell-run: stopped:");
+    expect(r.stderr).not.toContain("USAGE LIMIT");
   }, 120_000);
   it("dry-run refuses an existing run directory without --resume", () => {
     const dir = mkdtempSync(join(tmpdir(), "hcu-cli-"));

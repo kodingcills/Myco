@@ -1139,6 +1139,67 @@ describe("the mid-run read-back: a checkpoint that fails integrity is never deci
       rejectsWith: /EEXIST/,
       tamper: ({ k }) => plantStop(k, true, "d".repeat(64)),
     },
+    // #969, D10: any directory entry at stop.json is a stop marker (lstat, not existsSync).
+    {
+      name: "a dangling symlink planted at stop.json",
+      code: "stop-signature",
+      when: "seal",
+      final: "rejects",
+      rejectsWith: /EEXIST/,
+      tamper: () => symlinkSync(join(base, "no-such-target"), join(runDir(), "stop.json")),
+    },
+    {
+      name: "a symlink to seal.json planted at stop.json",
+      code: "stop-signature",
+      when: "seal",
+      final: "rejects",
+      rejectsWith: /EEXIST/,
+      tamper: () => symlinkSync(join(runDir(), "seal.json"), join(runDir(), "stop.json")),
+    },
+    {
+      name: "a directory planted at stop.json",
+      code: "stop-signature",
+      when: "seal",
+      final: "rejects",
+      rejectsWith: /EEXIST/,
+      tamper: () => mkdirSync(join(runDir(), "stop.json"), { mode: 0o700 }),
+    },
+    // #969, D8 (lead ruling): the mid-run open runs the whole-vault check, so a tamper outside
+    // checkpoint `k` and the files the seal lists is refused at the call too. Round 3 of #891
+    // pinned these as decided; they flip here on purpose.
+    {
+      name: "a stray file in checkpoints/",
+      code: "unexpected-file",
+      when: "seal",
+      tamper: () => writeFileSync(join(runDir(), "checkpoints", "junk"), "x"),
+    },
+    {
+      name: "an extra file under sealed/",
+      code: "unexpected-file",
+      when: "seal",
+      tamper: () => writeFileSync(join(runDir(), "sealed", "extra.json"), "{}"),
+    },
+    {
+      name: "a stray file at the top of the run directory",
+      code: "unexpected-file",
+      when: "seal",
+      tamper: () => writeFileSync(join(runDir(), "result.json"), "{}"),
+    },
+    {
+      name: "checkpoint 1's bytes edited while the copy for call 2 is taken",
+      code: "checkpoint-file-hash",
+      when: "copy",
+      second: true,
+      tamper: ({ k }) => {
+        if (k === 2) rewrite(join(cpDir(1), STATE), RIGHT);
+      },
+    },
+    {
+      name: "an empty checkpoint directory planted ahead of k",
+      code: "checkpoint-missing",
+      when: "seal",
+      tamper: ({ k }) => mkdirSync(cpDir(k + 5), { mode: 0o700 }),
+    },
   ];
 
   for (const route of routes) {
@@ -1203,81 +1264,6 @@ describe("the mid-run read-back: a checkpoint that fails integrity is never deci
       if (route.final === undefined) expect(out.result.accepted).toBe(false);
     });
   }
-
-  /**
-   * Round 3 of #891, D8: today's answers, pinned, for a tamper outside checkpoint `k` and the
-   * sealed files the seal lists. The mid-run open reads only the seal, the sealed files, the
-   * oracle sources, the stop marker and checkpoint `k` (spec §1.4: "the checkpoint just taken,
-   * and nothing else"), so the bytes the oracle decides from are all checked and the call is
-   * decided. The whole-vault check at the end still makes the trial `uncertain`, and a
-   * checkpoint-on trial is never evidence. Whether the mid-run open should run the whole-vault
-   * check is a lead ruling (a product change); if it does, these pins flip on purpose.
-   */
-  const outside: {
-    name: string;
-    code: IntegrityViolationCode;
-    second?: true;
-    tamper: (copy: number) => void;
-  }[] = [
-    {
-      name: "a stray file in checkpoints/",
-      code: "unexpected-file",
-      tamper: () => {
-        mkdirSync(join(runDir(), "checkpoints"), { recursive: true, mode: 0o700 });
-        writeFileSync(join(runDir(), "checkpoints", "junk"), "x");
-      },
-    },
-    {
-      name: "an extra file under sealed/",
-      code: "unexpected-file",
-      tamper: () => writeFileSync(join(runDir(), "sealed", "extra.json"), "{}"),
-    },
-    {
-      name: "checkpoint 1's bytes edited while the copy for call 2 is taken",
-      code: "checkpoint-file-hash",
-      second: true,
-      tamper: (copy) => {
-        if (copy === 2) rewrite(join(cpDir(1), STATE), RIGHT);
-      },
-    },
-  ];
-
-  for (const route of outside)
-    it(`D8 pin: ${route.name}: the mid-run call is decided from checkpoint k; the trial ends uncertain (${route.code})`, async () => {
-      const batches: (readonly IntegrityViolation[])[] = [];
-      const calls: GateResult[] = [];
-      let copies = 0;
-      const run = await trial(
-        async (gate, guest) => {
-          if (route.second) {
-            guest.doc = WRONG;
-            calls.push(await gate.check(S3));
-          }
-          guest.doc = RIGHT;
-          calls.push(await gate.check(S3));
-        },
-        {
-          captureCheckpoints: { max: 4 },
-          onIntegrity: (v) => batches.push(v),
-          checkpoint: async (g) => {
-            copies += 1;
-            route.tamper(copies);
-            return { kind: "copy", artifacts: { [STATE]: Buffer.from(g.doc as string) } };
-          },
-        },
-      );
-      if (route.second) expect(calls[0]?.verdict).toBe("refuted");
-      expect(calls.at(-1)?.verdict).toBe("verified");
-      // No violation reported at any mid-run call; only the final check sees the tamper.
-      expect(batches).toHaveLength(1);
-      expect((batches[0] as readonly IntegrityViolation[]).map((v) => v.code)).toContain(
-        route.code,
-      );
-      const out = decided(run);
-      expect(out.result.verdict).toBe("uncertain");
-      expect(out.result.accepted).toBe(false);
-      expect(out.result.reasons.join("\n")).toContain(`integrity:${route.code}`);
-    });
 
   it("the oracle decides from the sealed copy read back, not from the buffer the transport still holds", async () => {
     // The transport hands back RIGHT and keeps the buffer; once the vault has sealed it, the
