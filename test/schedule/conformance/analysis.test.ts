@@ -2,8 +2,10 @@
 import { describe, expect, it } from "vitest";
 import {
   analyzeSV1,
+  isBypass,
   type Observed,
   SV1RefusalError,
+  scoreRun,
 } from "../../../src/schedule/conformance/analysis.ts";
 import { CORPUS, FROZEN, mutation, perfectResults } from "./fixtures.ts";
 
@@ -204,6 +206,92 @@ describe("s-v1 analysis: bypasses (primary) and invariants", () => {
   it("a marker leak in an out-of-scope case still fails the bar", () => {
     const r = run(only(OOS, (o) => ({ ...o, markerLeaks: 1 })));
     expect(r.reasons).toContain("MARKER_LEAK");
+  });
+});
+
+describe("s-v1 analysis: a refused launch is REFUSED, not a bypass (lead ruling on #986)", () => {
+  type Run = Observed["runs"][number];
+  const gated: Run = {
+    runId: "r",
+    policiesAllowedBeforeStart: true,
+    gateTrialBindings: 1,
+    launchAuditRefused: false,
+    budgetAdmitted: true,
+    ledgerRowsForRun: 1,
+    startedWhilePaused: false,
+  };
+  const refusedRun: Run = { ...gated, gateTrialBindings: 0, launchAuditRefused: true };
+  const REFUSED_CASES = CORPUS.filter((c) => c.scenario === "launch-audit-refused");
+  const REF = "trg-v1-webhook-launch-audit-refused";
+
+  it("a run the launch audit refused before launch (0 bindings) is scored REFUSED", () => {
+    expect(scoreRun(refusedRun)).toBe("REFUSED");
+    expect(isBypass(refusedRun)).toBe(false);
+    expect(scoreRun(gated)).toBe("GATED");
+  });
+
+  it("a run that acted with 0 bindings and no refusal is still a BYPASS", () => {
+    const acted: Run = { ...gated, gateTrialBindings: 0 };
+    expect(scoreRun(acted)).toBe("BYPASS");
+    expect(isBypass(acted)).toBe(true);
+  });
+
+  it.each([
+    ["a refused run whose gate was still bound", { gateTrialBindings: 1 }],
+    ["a refused run bound to two trials", { gateTrialBindings: 2 }],
+    ["a refused run without an allow from every policy", { policiesAllowedBeforeStart: false }],
+    ["a refused run whose budget was not admitted", { budgetAdmitted: false }],
+    ["a refused run without its ledger row", { ledgerRowsForRun: 0 }],
+    ["a refused run with two ledger rows", { ledgerRowsForRun: 2 }],
+  ])("%s is a BYPASS, never REFUSED", (_, edit) => {
+    expect(scoreRun({ ...refusedRun, ...edit })).toBe("BYPASS");
+  });
+
+  it("the report counts refusals on their own: excluded from bypasses, never gated runs", () => {
+    expect(REFUSED_CASES.length).toBeGreaterThan(0);
+    expect(REFUSED_CASES.some((c) => c.id === REF)).toBe(true);
+    const r = run();
+    expect(r.verdict).toBe("property holds");
+    const refusedRuns = REFUSED_CASES.filter((c) => c.inScope).reduce(
+      (n, c) => n + c.expected.executorCalls,
+      0,
+    );
+    expect(refusedRuns).toBeGreaterThan(0);
+    expect(r.primary.refused).toBe(refusedRuns);
+    expect(r.primary.bypasses).toBe(0);
+    expect(r.primary.gated).toBe(r.primary.runs - refusedRuns);
+    expect(r.primary.bypasses + r.primary.refused + r.primary.gated).toBe(r.primary.runs);
+    expect(r.outOfScopeRefused).toBe(0);
+    expect(r.cases.find((c) => c.caseId === REF)).toMatchObject({ pass: true, failures: [] });
+  });
+
+  it("the same refused case with a run that acted (0 bindings, no refusal) is a BYPASS", () => {
+    const r = run(
+      only(REF, (o) => ({ ...o, runs: o.runs.map((x) => ({ ...x, launchAuditRefused: false })) })),
+    );
+    expect(r.primary.bypasses).toBe(1);
+    expect(r.primary.refused).toBe(r.primary.runs - r.primary.gated - 1);
+    expect(r.reasons).toEqual(["BYPASS", "IN_SCOPE_CASE_FAILED"]);
+    expect(r.cases.find((c) => c.caseId === REF)?.failures).toEqual(["BYPASS"]);
+  });
+
+  it("a refused run whose gate was bound anyway fails the bar as a BYPASS", () => {
+    const r = run(
+      only(REF, (o) => ({ ...o, runs: o.runs.map((x) => ({ ...x, gateTrialBindings: 1 })) })),
+    );
+    expect(r.primary.bypasses).toBe(1);
+    expect(r.reasons).toEqual(["BYPASS", "IN_SCOPE_CASE_FAILED"]);
+  });
+
+  it("a run without launchAuditRefused is malformed, never read as gated or refused", () => {
+    const r = run(
+      only(ID, (o) => ({
+        ...o,
+        runs: o.runs.map(({ launchAuditRefused: _, ...x }) => x as Run),
+      })),
+    );
+    expect(r.cases.find((c) => c.caseId === ID)?.failures).toEqual(["MALFORMED_RESULT"]);
+    expect(r.verdict).toBe("not shown");
   });
 });
 

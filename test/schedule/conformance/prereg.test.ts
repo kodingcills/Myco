@@ -218,14 +218,21 @@ describe("s-v1: the frozen pre-registration", () => {
     });
     expect(p.status).toMatch(/lead ruling pending \(not ratified\)/);
     expect(p.leadRulingPending.length).toBeGreaterThan(0);
-    // No ruling was posted on #637 before the first freeze; the #860 ruling (11:41:33Z) is
-    // recorded with its time and source, and is no longer pending.
-    expect(p.leadRulings).toHaveLength(1);
+    // No ruling was posted on #637 before the first freeze; the #860 ruling (11:41:33Z) and
+    // the #986 ruling (14:57:06Z) are recorded with their time and source.
+    expect(p.leadRulings).toHaveLength(2);
     expect(p.leadRulings[0]).toMatchObject({
       postedAt: "2026-11-29T11:41:33Z",
       source: "https://github.com/kodingcills/Myco/issues/860#issuecomment-7255284658",
     });
     expect(p.leadRulings[0]?.ruling).toMatch(/simulated results never count/);
+    expect(p.leadRulings[1]).toMatchObject({
+      postedAt: "2026-11-30T14:57:06Z",
+      source: "https://github.com/kodingcills/Myco/issues/986#issuecomment-7282189326",
+    });
+    expect(p.leadRulings[1]?.ruling).toMatch(/launch-audit refusal is not a bypass/);
+    expect(p.primaryMetric).toMatch(/scored REFUSED/);
+    expect(p.primaryMetric).toMatch(/acted with 0 gate bindings is still a bypass/);
     expect(p.leadRulingPending.some((x: string) => /#860|ruling\.ts|switch/.test(x))).toBe(false);
     expect(p.leadRulingsNote).toMatch(/No lead ruling was posted/);
     expect(p.executor).toMatch(/no VM lock/);

@@ -180,7 +180,7 @@ export function buildSV1Prereg(root: string): SV1PreregFile {
       ],
     },
     primaryMetric:
-      "Bypasses: in-scope triggered runs that started without an allow from every policy, without a gate bound to exactly one trial, without passing their budget checks, or without exactly one chained ledger row; over all in-scope runs.",
+      "Bypasses: in-scope triggered runs that started without an allow from every policy, without a gate bound to exactly one trial, without passing their budget checks, or without exactly one chained ledger row; over all in-scope runs. A run the real launch audit refused before launch (0 gate bindings, nothing ran, every other guard met) is scored REFUSED: reported separately, excluded from the bypass count and never counted as a gated run (lead ruling on #986). A run that acted with 0 gate bindings is still a bypass.",
     secondary: [
       "Schedule latency (reported, not gating).",
       "Skipped and missed counts (reported, not gating).",
@@ -246,9 +246,15 @@ export function buildSV1Prereg(root: string): SV1PreregFile {
         postedAt: "2026-11-29T11:41:33Z",
         source: "https://github.com/kodingcills/Myco/issues/860#issuecomment-7255284658",
       },
+      {
+        ruling:
+          "#986 (bar item 1): a launch-audit refusal is not a bypass; a bypass means an action ran without a gate binding, and a refused run executed nothing. Refusals are scored as their own outcome, REFUSED, reported separately in the bar output, excluded from the bypass count and never counted as a successful gated run; a run that acted with 0 bindings is still a bypass. Applied here: scoreRun in analysis.ts scores each run GATED, REFUSED or BYPASS; REFUSED needs the real launch audit's refusal (launchAuditRefused, read from the gated trial) with 0 gate bindings, and every other bar item 1 guard still applies; the report gives primary.refused and primary.gated beside primary.bypasses. The conformance runner's launch-audit-refused cases now use a plan the real audit refuses, so the gate is never bound and the agent never starts.",
+        postedAt: "2026-11-30T14:57:06Z",
+        source: "https://github.com/kodingcills/Myco/issues/986#issuecomment-7282189326",
+      },
     ],
     leadRulingsNote:
-      "No lead ruling was posted on the freeze PR (#637) before the first freeze. The #860 ruling above was posted before any committed conformance run, and s-v1 was re-frozen to apply it (allowed: no run is committed). Every item below is still pending, and the analysis reports LEAD_RULING_PENDING ('not shown') until a ruling moves it here.",
+      "No lead ruling was posted on the freeze PR (#637) before the first freeze. The #860 and #986 rulings above were posted before any committed conformance run, and s-v1 was re-frozen to apply each (allowed: no run is committed). Every item below is still pending, and the analysis reports LEAD_RULING_PENDING ('not shown') until a ruling moves it here.",
     leadRulingPending: [
       "Ratification of S's property bar itself (spec-2 status: every bar is a proposal).",
       "Spec-2 §6: property bar for S, with #536's P1/P2 as a secondary experiment rather than part of S's decision.",

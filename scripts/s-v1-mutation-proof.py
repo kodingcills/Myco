@@ -136,6 +136,20 @@ M = [
     ("860 r2 runner: every state file is screened for markers", R, '      ...walk(this.stateDir).map((p) => readFileSync(p, "utf8")),\n', ""),
     ("860 r2 runner: the real-time cap is a harness fault", R, "return await Promise.race([p, fault]);", "return await Promise.race([p, fault.catch(() => undefined as never)]);"),
     ("860 r2 dry pass: a case with no result fails", R, 'measured: false, pass: false, failures: ["NO_RESULT"] },', 'measured: false, pass: true, failures: [] },'),
+    # #986 lead ruling: a refused launch is REFUSED, never a bypass and never a gated run; a run
+    # that acted with 0 gate bindings is still a bypass.
+    ("986: the old reading (a refused launch is a bypass) is caught", A, "(run.launchAuditRefused ? run.gateTrialBindings !== 0 : run.gateTrialBindings !== 1)", "run.gateTrialBindings !== 1"),
+    ("986: a refused run needs 0 gate bindings", A, "run.launchAuditRefused ? run.gateTrialBindings !== 0 :", "run.launchAuditRefused ? false :"),
+    ("986: 0 bindings without a refusal stays a bypass", A, "(run.launchAuditRefused ? run.gateTrialBindings", "(run.launchAuditRefused || run.gateTrialBindings === 0 ? run.gateTrialBindings"),
+    ("986: other guards still apply to a refused run", A, '  if (isBypass(run)) return "BYPASS";\n', ""),
+    ("986: a refused run is never scored gated", A, 'return run.launchAuditRefused ? "REFUSED" : "GATED";', 'return "GATED";'),
+    ("986: refusals are counted", A, 'counts.refused = scores.filter((s) => s === "REFUSED").length;', "counts.refused = 0;"),
+    ("986: refusals are never gated runs", A, 'counts.gated = scores.filter((s) => s === "GATED").length;', 'counts.gated = scores.filter((s) => s !== "BYPASS").length;'),
+    ("986: launchAuditRefused shape checked", A, '    typeof v.launchAuditRefused === "boolean" &&\n', ""),
+    ("986 runner: the audit refusal is observed", R, "launchAuditRefused: this.probe.auditRefusals.has(r.runId),", "launchAuditRefused: false,"),
+    ("986 runner: only a real refusal is observed", R, "launchAuditRefused: this.probe.auditRefusals.has(r.runId),", "launchAuditRefused: true,"),
+    ("986 runner: the launch-audit cases really refuse", R, '        if (c.scenario === "launch-audit-refused") k.refuseLaunch = true;\n', ""),
+    ("986 runner: the refused plan is used", R, "this.refuseLaunch ? auditRefusedLaunchPlan(base) : scriptedLaunchPlan(base)", "scriptedLaunchPlan(base)"),
 ]
 
 

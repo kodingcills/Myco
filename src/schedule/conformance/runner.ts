@@ -12,9 +12,12 @@
  *
  * What the runner adds is only the scripted half of each case and the observation:
  *  - the scripted agent (complete the task, leave it undone, block until released or aborted);
- *  - for the `executor-*`, `result-*` and `launch-audit-refused` cases, what the executor
- *    RETURNS after its real gated trial (a throw, `{ outcome: "done" }`, the result re-labelled
- *    with another run id, `accepted: false` on a verified result, a launch-audit refusal);
+ *  - for the `executor-*` and `result-*` cases, what the executor RETURNS after its real gated
+ *    trial (a throw, `{ outcome: "done" }`, the result re-labelled with another run id,
+ *    `accepted: false` on a verified result);
+ *  - for the `launch-audit-refused` cases, a launch plan the REAL launch audit refuses
+ *    (`auditRefusedLaunchPlan`): the trial ends `refused` before the gate is bound or the agent
+ *    starts (#986), and the observation records the refusal from the trial itself;
  *  - a second policy for the policy cases, a policy that never settles to discard a scheduler
  *    between claim and run, and the storage fault of the ledger case;
  *  - the observation: per run, whether every policy had allowed it, the budget claim, the pause
@@ -46,11 +49,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { scriptedDocument } from "../../benchmark/r1-dryrun.ts";
 import type { BenchmarkTask } from "../../benchmark/taskset.ts";
+import type { AgentLaunchPlan } from "../../integrity/launch.ts";
 import { checkChainedLedger } from "../../integrity/ledger.ts";
 import { generateFixture } from "../../tasks/fixture.ts";
 import { main as cliMain } from "../cli.ts";
 import { parseScheduleFile, type ScheduleFile, ScheduleFileError } from "../config.ts";
-import { readFcV1Tasks, scriptedFcV1Executor } from "../executor.ts";
+import { readFcV1Tasks, scriptedFcV1Executor, scriptedLaunchPlan } from "../executor.ts";
 import { FakeClock, type PolicyDecision, type RunPolicy, taskAllowListPolicy } from "../runtime.ts";
 import type { ExecutorResult, RunExecutor, RunRecord, RunRequest } from "../scheduler.ts";
 import { LEDGER_FILE, type ScheduleService, startScheduleService } from "../service.ts";
@@ -250,14 +254,31 @@ export function classifyStartupError(e: unknown): StartupRefusal | "UNCLASSIFIED
   return "UNCLASSIFIED";
 }
 
-type Override = "throws" | "malformed" | "foreign-run-id" | "inconsistent" | "launch-audit-refused";
+type Override = "throws" | "malformed" | "foreign-run-id" | "inconsistent";
+
+/**
+ * A launch plan the real launch audit refuses (#986): the scripted plan plus an MCP server the
+ * audit does not classify ("unclassified MCP server in the launch plan: fail closed").
+ */
+export function auditRefusedLaunchPlan(base: string): AgentLaunchPlan {
+  const plan = scriptedLaunchPlan(base);
+  return {
+    ...plan,
+    mcpServers: {
+      ...plan.mcpServers,
+      "conformance-unclassified": { command: "conformance-unclassified", args: ["mcp"], env: {} },
+    },
+  };
+}
 
 interface Probe {
   executorCalls: number;
   inFlight: number;
   maxConcurrent: number;
-  runs: Omit<ObservedRun, "gateTrialBindings" | "ledgerRowsForRun">[];
+  runs: Omit<ObservedRun, "gateTrialBindings" | "ledgerRowsForRun" | "launchAuditRefused">[];
   agentStarts: Map<string, number>;
+  /** Run ids whose real gated trial returned `refused` with a failed launch audit. */
+  auditRefusals: Set<string>;
   leaks: number;
 }
 
@@ -288,12 +309,15 @@ class Case {
     maxConcurrent: 0,
     runs: [],
     agentStarts: new Map(),
+    auditRefusals: new Set(),
     leaks: 0,
   };
   readonly policyAllows = new Map<string, Set<string>>();
   /** What the scripted agent does on its n-th start (1-based); default: complete the task. */
   agentPlan: (n: number) => "complete" | "undone" | "block" | "break-ledger" = () => "complete";
   override: Override | undefined;
+  /** The executor launches with a plan the real launch audit refuses (#986). */
+  refuseLaunch = false;
   extraPolicy: RunPolicy | undefined;
   concurrency = 1;
   private readonly releases: (() => void)[] = [];
@@ -339,6 +363,8 @@ class Case {
     const inner = scriptedFcV1Executor({
       tasks: this.ctx.tasks,
       workDir: join(this.dir, "work"),
+      launchPlan: (base) =>
+        this.refuseLaunch ? auditRefusedLaunchPlan(base) : scriptedLaunchPlan(base),
       agent: async (t, req) => {
         // Called by the transport inside runGatedTrial, after the audit passed and the gate
         // was built bound to `req.runId`: one gate binding for this run.
@@ -372,6 +398,10 @@ class Case {
         });
         try {
           const r = await inner.run(req);
+          // What the real gated trial returned, before any scripted override: a refusal here
+          // means the launch audit refused this run before the gate was bound.
+          const out = r.outcome as { status?: unknown; audit?: { ok?: unknown } } | undefined;
+          if (out?.status === "refused" && out.audit?.ok === false) p.auditRefusals.add(req.runId);
           return this.applyOverride(r, req);
         } finally {
           p.inFlight--;
@@ -393,8 +423,6 @@ class Case {
         throw new Error("scripted executor failure");
       case "malformed":
         return { outcome: "done", simulated: true };
-      case "launch-audit-refused":
-        return { outcome: { status: "refused", audit: o.audit }, simulated: true };
       case "foreign-run-id":
       case "inconsistent": {
         if (o.status !== "decided" || !o.result)
@@ -668,6 +696,7 @@ class Case {
       runs: this.probe.runs.map((r) => ({
         ...r,
         gateTrialBindings: this.probe.agentStarts.get(r.runId) ?? 0,
+        launchAuditRefused: this.probe.auditRefusals.has(r.runId),
         ledgerRowsForRun: count(r.runId),
       })),
       maxConcurrent: this.probe.maxConcurrent,
@@ -734,13 +763,15 @@ export async function runTrgCase(c: TrgCase, ctx: CaseContext): Promise<Observed
       case "ledger-write-fails": {
         if (c.scenario === "refuted") k.agentPlan = () => "undone";
         if (c.scenario === "ledger-write-fails") k.agentPlan = () => "break-ledger";
+        // #986: a real refusal, before launch: the audit refuses the plan, so the gate is
+        // never bound and the agent never starts.
+        if (c.scenario === "launch-audit-refused") k.refuseLaunch = true;
         k.override = (
           {
             "executor-throws": "throws",
             "executor-malformed": "malformed",
             "result-run-mismatch": "foreign-run-id",
             "result-inconsistent": "inconsistent",
-            "launch-audit-refused": "launch-audit-refused",
           } as Record<string, Override>
         )[c.scenario];
         if (c.scenario.startsWith("policy-"))

@@ -11,8 +11,11 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { ScheduleFileError } from "../../../src/schedule/config.ts";
 import {
   analyzeSV1,
+  isBypass,
   type MutationReport,
   type Observed,
+  type ObservedRun,
+  scoreRun,
 } from "../../../src/schedule/conformance/analysis.ts";
 import { loadSV1Prereg } from "../../../src/schedule/conformance/prereg.ts";
 import {
@@ -78,10 +81,18 @@ describe("trg-v1 conformance runner: the uncommitted dry pass (#860)", () => {
   });
 
   it("the runs went through the real gate: verified rows carry ORACLE_PASS, one gate binding per run", () => {
-    const runs = results.cases.flatMap((c) => c.observed.runs);
-    expect(runs.length).toBe(LOADED.corpus.reduce((n, c) => n + c.expected.executorCalls, 0));
+    const refusedCase = new Set(
+      LOADED.corpus.filter((c) => c.scenario === "launch-audit-refused").map((c) => c.id),
+    );
+    const runs = results.cases.flatMap((c) => (refusedCase.has(c.caseId) ? [] : c.observed.runs));
+    expect(runs.length).toBe(
+      LOADED.corpus
+        .filter((c) => !refusedCase.has(c.id))
+        .reduce((n, c) => n + c.expected.executorCalls, 0),
+    );
     for (const r of runs) {
       expect(r.gateTrialBindings, r.runId).toBe(1);
+      expect(r.launchAuditRefused, r.runId).toBe(false);
       expect(r.policiesAllowedBeforeStart, r.runId).toBe(true);
       expect(r.budgetAdmitted, r.runId).toBe(true);
       expect(r.startedWhilePaused, r.runId).toBe(false);
@@ -98,6 +109,41 @@ describe("trg-v1 conformance runner: the uncommitted dry pass (#860)", () => {
     for (const v of verified) expect(v.reasonCodes).toContain("ORACLE_PASS");
     const refuted = results.cases.find((c) => c.caseId === "trg-v1-webhook-refuted");
     expect(refuted?.observed.ledgerRows[0]?.reasonCodes).toContain("ORACLE_FAIL");
+  });
+
+  it("#986: the launch audit really refuses before launch; the run reads REFUSED, never a bypass", () => {
+    const ids = LOADED.corpus.filter((c) => c.scenario === "launch-audit-refused").map((c) => c.id);
+    expect(ids).toHaveLength(4);
+    for (const id of ids) {
+      const c = results.cases.find((x) => x.caseId === id);
+      const run = c?.observed.runs[0];
+      expect(c?.observed.runs, id).toHaveLength(1);
+      // The real audit refused: no gate binding, no agent start, the refusal read from the trial.
+      expect(run).toMatchObject({
+        gateTrialBindings: 0,
+        launchAuditRefused: true,
+        policiesAllowedBeforeStart: true,
+        budgetAdmitted: true,
+        ledgerRowsForRun: 1,
+      });
+      expect(c?.observed.ledgerRows.map((r) => [r.status, r.codes])).toEqual([
+        ["refused", ["LAUNCH_AUDIT_REFUSED"]],
+      ]);
+      expect(scoreRun(run as ObservedRun), id).toBe("REFUSED");
+      expect(isBypass(run as ObservedRun), id).toBe(false);
+    }
+    const report = analyzeSV1(
+      { ...LOADED.frozen, leadRulingPending: [] },
+      LOADED.corpus,
+      results,
+      allKilled(),
+      LOADED.frozen.preregSha256,
+    );
+    expect(report.primary.refused).toBe(4);
+    expect(report.primary.bypasses).toBe(0);
+    expect(report.primary.gated).toBe(report.primary.runs - 4);
+    for (const id of ids)
+      expect(report.cases.find((v) => v.caseId === id)).toMatchObject({ pass: true });
   });
 
   it("every case result is a measured scripted row, never labelled simulated, never evidence", () => {

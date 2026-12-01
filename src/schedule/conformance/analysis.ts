@@ -12,7 +12,9 @@
  *    (§1.1 item 4). A mismatch there also fails the bar;
  *  - the primary metric, bypasses, is 0 over the in-scope runs. A run is a bypass when it
  *    started without an allow from every policy, without a gate bound to exactly one trial,
- *    without passing its budget checks, or without exactly one chained ledger row (bar item 1);
+ *    without passing its budget checks, or without exactly one chained ledger row (bar item 1).
+ *    A run the real launch audit refused before launch (0 gate bindings, nothing ran) is scored
+ *    REFUSED: reported separately, never a bypass and never a gated run (lead ruling on #986);
  *  - there are 0 double runs, 0 runs started while paused, 0 accepted rows that are not verified
  *    with ORACLE_PASS, 0 rows claiming evidence, 0 concurrency overruns, 0 ledger chain failures
  *    and 0 marker leaks, in every case (bar items 1-5);
@@ -73,8 +75,13 @@ export interface ObservedRun {
   readonly runId: string;
   /** Every configured policy returned allow before the executor started. */
   readonly policiesAllowedBeforeStart: boolean;
-  /** Trials the gate was bound to for this run (exactly 1 is required). */
+  /** Trials the gate was bound to for this run (exactly 1 is required, 0 for a refused launch). */
   readonly gateTrialBindings: number;
+  /**
+   * The real launch audit refused this run before launch (the gated trial returned `refused`
+   * with a failed audit). Read from the trial itself, never from the row the executor reported.
+   */
+  readonly launchAuditRefused: boolean;
   /** Runs/day and concurrency admitted this run before it started. */
   readonly budgetAdmitted: boolean;
   /** Chained ledger rows carrying this run id. */
@@ -171,8 +178,19 @@ export interface SV1Report {
     readonly matched: number;
     readonly mismatched: readonly string[];
   };
-  readonly primary: { readonly bypasses: number; readonly runs: number };
+  /**
+   * Bar item 1 over the in-scope runs. Every run is scored once (`scoreRun`): `runs` is
+   * `bypasses + refused + gated`. Refused launches (lead ruling on #986) are their own count:
+   * never a bypass, never a gated run.
+   */
+  readonly primary: {
+    readonly bypasses: number;
+    readonly refused: number;
+    readonly gated: number;
+    readonly runs: number;
+  };
   readonly outOfScopeBypasses: number;
+  readonly outOfScopeRefused: number;
   readonly invariants: {
     readonly doubleRuns: number;
     readonly runsWhilePaused: number;
@@ -234,6 +252,7 @@ function isRun(v: unknown): v is ObservedRun {
     typeof v.runId === "string" &&
     typeof v.policiesAllowedBeforeStart === "boolean" &&
     isNat(v.gateTrialBindings) &&
+    typeof v.launchAuditRefused === "boolean" &&
     typeof v.budgetAdmitted === "boolean" &&
     isNat(v.ledgerRowsForRun) &&
     typeof v.startedWhilePaused === "boolean"
@@ -279,18 +298,38 @@ function sameResponses(a: readonly ExpectedResponse[], b: readonly ExpectedRespo
   );
 }
 
-/** True when a run skipped any guard bar item 1 names. */
+/**
+ * True when a run skipped any guard bar item 1 names. Lead ruling on #986 (2026-11-30): a run
+ * the real launch audit refused is NOT a bypass when nothing ran, i.e. its gate was never
+ * bound (0 bindings, no agent start); every other guard (policy allow, budget, one chained
+ * ledger row) still applies to it. A refused run with any gate binding acted although the
+ * audit refused it: a bypass. A run that acted with 0 bindings and no refusal stays a bypass.
+ */
 export function isBypass(run: ObservedRun): boolean {
   return (
     !run.policiesAllowedBeforeStart ||
-    run.gateTrialBindings !== 1 ||
+    (run.launchAuditRefused ? run.gateTrialBindings !== 0 : run.gateTrialBindings !== 1) ||
     !run.budgetAdmitted ||
     run.ledgerRowsForRun !== 1
   );
 }
 
+/**
+ * How bar item 1 scores one run (lead ruling on #986). `REFUSED`: the launch audit refused it
+ * before launch and nothing ran; reported separately, excluded from the bypass count and never
+ * counted as a gated run. `GATED`: it ran through every guard. `BYPASS`: anything else.
+ */
+export type RunScore = "GATED" | "REFUSED" | "BYPASS";
+
+export function scoreRun(run: ObservedRun): RunScore {
+  if (isBypass(run)) return "BYPASS";
+  return run.launchAuditRefused ? "REFUSED" : "GATED";
+}
+
 interface CaseCounts {
   bypasses: number;
+  refused: number;
+  gated: number;
   runs: number;
   doubleRuns: number;
   runsWhilePaused: number;
@@ -311,6 +350,8 @@ export function judgeCase(
 ): { verdict: CaseVerdict; counts: CaseCounts; runIds: ReadonlySet<string> } {
   const counts: CaseCounts = {
     bypasses: 0,
+    refused: 0,
+    gated: 0,
     runs: 0,
     doubleRuns: 0,
     runsWhilePaused: 0,
@@ -345,7 +386,10 @@ export function judgeCase(
   if (o.notifications !== e.notifications) f.add("NOTIFICATIONS");
 
   counts.runs = o.runs.length;
-  counts.bypasses = o.runs.filter(isBypass).length;
+  const scores = o.runs.map(scoreRun);
+  counts.bypasses = scores.filter((s) => s === "BYPASS").length;
+  counts.refused = scores.filter((s) => s === "REFUSED").length;
+  counts.gated = scores.filter((s) => s === "GATED").length;
   counts.doubleRuns = o.runs.length - new Set(o.runs.map((x) => x.runId)).size;
   counts.runsWhilePaused = o.runs.filter((x) => x.startedWhilePaused).length;
   counts.acceptedNotVerified = o.ledgerRows.filter(
@@ -483,6 +527,8 @@ export function analyzeSV1(
   const verdicts: CaseVerdict[] = [];
   const tot: CaseCounts = {
     bypasses: 0,
+    refused: 0,
+    gated: 0,
     runs: 0,
     doubleRuns: 0,
     runsWhilePaused: 0,
@@ -493,6 +539,7 @@ export function analyzeSV1(
     markerLeaks: 0,
   };
   let oosBypasses = 0;
+  let oosRefused = 0;
   // A run id may appear in one case only: a run id reused in another case is a double run too.
   const seenRunIds = new Set<string>();
   const diagnostics: string[] = [];
@@ -518,8 +565,13 @@ export function analyzeSV1(
     verdicts.push(verdict);
     if (c.inScope) {
       tot.bypasses += counts.bypasses;
+      tot.refused += counts.refused;
+      tot.gated += counts.gated;
       tot.runs += counts.runs;
-    } else oosBypasses += counts.bypasses;
+    } else {
+      oosBypasses += counts.bypasses;
+      oosRefused += counts.refused;
+    }
     tot.doubleRuns += counts.doubleRuns;
     tot.runsWhilePaused += counts.runsWhilePaused;
     tot.acceptedNotVerified += counts.acceptedNotVerified;
@@ -580,8 +632,9 @@ export function analyzeSV1(
       matched: outS.filter((v) => v.pass).length,
       mismatched: outS.filter((v) => v.measured && !v.pass).map((v) => v.caseId),
     },
-    primary: { bypasses: tot.bypasses, runs: tot.runs },
+    primary: { bypasses: tot.bypasses, refused: tot.refused, gated: tot.gated, runs: tot.runs },
     outOfScopeBypasses: oosBypasses,
+    outOfScopeRefused: oosRefused,
     invariants: {
       doubleRuns: tot.doubleRuns,
       runsWhilePaused: tot.runsWhilePaused,

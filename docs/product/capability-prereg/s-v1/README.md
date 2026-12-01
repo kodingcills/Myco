@@ -37,7 +37,7 @@ It refuses input when any of these is true: a file has changed since the freeze;
 npx tsx scripts/s-v1-conformance.ts [--out <results.json>]   # run every case, print the dry pass
 ```
 
-`src/schedule/conformance/runner.ts` drives every trg-v1 case, in the order the `caseOrder` seed fixes, through the real schedule-file parser, service (state-dir lock, claims, cursor, tick loop, MAC-chained ledger, file notifier), loopback webhook, inbox scan, manual spool and operator CLI, with the $0 scripted executor (the real gated trial on fc-v1 task `fc-v1-001`, scripted agent). Time is a fake clock. The runner adds only the scripted half of each case (what the agent does; for the `executor-*`, `result-*` and `launch-audit-refused` cases, what the executor returns after its real gated trial) and the observation. Every case result is a measured scripted row: `provenance: "scripted"` and no `simulated` member, in a file that declares `provenance: "scripted"`, `simulated: false`, `evidence: false`. A harness fault stops the pass; it is never recorded as a case outcome. The script exits 0 when every frozen expectation reproduces, 1 when one does not (a corpus case with no result counts as one that does not, `NO_RESULT`), 2 on a refusal or a harness fault. `runTrgCase` takes test-only `CaseHooks` (a shorter wait cap, a replacement agent plan, a step just before the observation) so the tests can show the observation reports a broken ledger chain, a marker in a state file and a stuck wait; the script and `runTrgV1Conformance` never pass them, and the analysis never sees them.
+`src/schedule/conformance/runner.ts` drives every trg-v1 case, in the order the `caseOrder` seed fixes, through the real schedule-file parser, service (state-dir lock, claims, cursor, tick loop, MAC-chained ledger, file notifier), loopback webhook, inbox scan, manual spool and operator CLI, with the $0 scripted executor (the real gated trial on fc-v1 task `fc-v1-001`, scripted agent). Time is a fake clock. The runner adds only the scripted half of each case (what the agent does; for the `executor-*` and `result-*` cases, what the executor returns after its real gated trial; for the `launch-audit-refused` cases, a launch plan the real launch audit refuses, so the gate is never bound and the agent never starts, #986) and the observation. Every case result is a measured scripted row: `provenance: "scripted"` and no `simulated` member, in a file that declares `provenance: "scripted"`, `simulated: false`, `evidence: false`. A harness fault stops the pass; it is never recorded as a case outcome. The script exits 0 when every frozen expectation reproduces, 1 when one does not (a corpus case with no result counts as one that does not, `NO_RESULT`), 2 on a refusal or a harness fault. `runTrgCase` takes test-only `CaseHooks` (a shorter wait cap, a replacement agent plan, a step just before the observation) so the tests can show the observation reports a broken ledger chain, a marker in a state file and a stuck wait; the script and `runTrgV1Conformance` never pass them, and the analysis never sees them.
 
 The uncommitted dry pass reproduces 92 of 92 frozen expectations. It found one gap in the code, not in the corpus: a corrupt `cursor.json` did not refuse the service start (the tick loop logged `TICK_FAILED` and the webhook kept serving), although the schedule README says it does. `startScheduleService` now reads the cursor at start, so the frozen expectation (`CURSOR_CORRUPT`) holds. The corpus and its expectations are unchanged.
 
@@ -65,6 +65,24 @@ How the analysis applies it (`isMeasuredScriptedRow` in `src/schedule/conformanc
 
 Spec-2 §1.1 (`capability-spec-2.md:84`) says property-bar rows come from scripted or mock runs; the ruling narrows that to scripted runs, which is stricter, so there is no contradiction for item 6 to fix and no spec amendment.
 
+## The #986 lead ruling (posted 2026-11-30 14:57:06Z)
+
+[The ruling](https://github.com/kodingcills/Myco/issues/986#issuecomment-7282189326) is recorded in `leadRulings`. s-v1 was re-frozen to apply it, which is allowed because no run is committed.
+
+- A launch-audit refusal is not a bypass. A bypass means an action ran without a gate binding, and a refused run executed nothing.
+- Refusals are scored as their own outcome, REFUSED, and reported separately: the report's `primary.refused` sits beside `primary.bypasses` and `primary.gated`, and `outOfScopeRefused` beside `outOfScopeBypasses`.
+- A REFUSED run is excluded from the bypass count and never counted as a gated run.
+- A run that acted with 0 gate bindings is still a bypass.
+
+How the analysis applies it (`scoreRun` and `isBypass` in `src/schedule/conformance/analysis.ts`):
+
+- A run is REFUSED only when the real launch audit refused it (`launchAuditRefused`, which the runner reads from the gated trial's own outcome) and its gate was never bound (0 bindings).
+- Every other bar item 1 guard still applies to a REFUSED run: an allow from every policy, budget admitted, and exactly one chained ledger row.
+- A refused run with any gate binding is a bypass.
+- A run without the `launchAuditRefused` member is malformed.
+
+The runner's four `launch-audit-refused` cases use a plan the real audit refuses (`auditRefusedLaunchPlan`), so the frozen expectations exercise a refusal that happens before launch.
+
 ## Lead ruling on the guard's rule 2 (2026-11-29 01:28Z, #716)
 
 Partly superseded by the #860 ruling above: S's case results are still the rows, and a simulated case result still never supports "property holds". But a measured results file now declares `simulated: false` (a file declaring `simulated: true` makes every row a diagnostic), so `NOT_SIMULATED` is no longer a refusal. The 01:28Z text, as posted:
@@ -87,4 +105,4 @@ These are listed in `preregistration.leadRulingPending`:
 - an out-of-scope mismatch fails the bar;
 - the ledger-write-fails case is out of scope for bar item 1.
 
-The #860 question (whether scripted conformance runs count) is no longer pending: it is ruled and recorded in `leadRulings`.
+The #860 question (whether scripted conformance runs count) and the #986 question (how bar item 1 reads a refused launch) are no longer pending: both are ruled and recorded in `leadRulings`.
