@@ -285,6 +285,70 @@ describe("gated trial on the mock transport: verdict from sealed copies", () => 
   });
 });
 
+/**
+ * #1045 round 2 (D1): `runGatedTrial` records the operator's copy only of a decision that was
+ * logged. When the post-stop decision's log write fails, the record is the gate's returned
+ * AUDIT_FAILED result: never the unlogged decision itself, never the earlier mid-run one.
+ */
+describe("gated trial whose post-stop decision cannot be logged (AUDIT_FAILED)", () => {
+  async function unloggedPostStop(runId: string, captureCheckpoints?: { max: number }) {
+    const record: MockRecord = { extraCalls: [], captured: false };
+    const logged: GateResult[] = [];
+    let writes = 0;
+    const outcome = await runGatedTrial({
+      vault,
+      runId,
+      taskId: "df-s01",
+      tasks,
+      plan: gatedPlan(runId),
+      transport: mockTransport("df-s01", runId, record),
+      oracleSources: ORACLE_SOURCES,
+      // The mid-run decision is logged; the harness's post-stop one is not.
+      onDecision: (result) => {
+        writes += 1;
+        if (writes > 1) throw new Error(`decision log unavailable at ${base}/audit.jsonl`);
+        logged.push(result);
+      },
+      ...(captureCheckpoints ? { captureCheckpoints } : {}),
+    });
+    if (outcome.status !== "decided") throw new Error("audit refused the gated plan");
+    return { ...outcome, record, logged, writes };
+  }
+
+  function expectAuditFailed(result: GateResult): void {
+    // The oracle passed, but the decision was not logged: not verified, not accepted.
+    expect(result.reasonCodes).toEqual(["ORACLE_PASS", "AUDIT_FAILED"]);
+    expect(result.verdict).toBe("uncertain");
+    expect(result.accepted).toBe(false);
+    // The gate's returned (agent) copy: code-keyed reasons, no operator diagnostic.
+    expect(result.reasons).toEqual(agentReasons(result.reasonCodes));
+    expect(result.reasons.join("\n")).not.toContain("decision log unavailable");
+    expect(result.reasons.join("\n")).not.toContain(base);
+  }
+
+  it("records the returned AUDIT_FAILED result, not the unlogged pass or the mid-run decision", async () => {
+    const { result, record, logged, writes } = await unloggedPostStop("run-s01");
+    expect(writes).toBe(2);
+    // The mid-run decision was logged, and it is not what the trial records.
+    expect(logged).toHaveLength(1);
+    expect(logged[0]?.verdict).toBe("uncertain");
+    expect(logged[0]?.reasonCodes).toContain("STATE_UNREADABLE");
+    expect((record.midRun as GateResult).reasonCodes).toEqual(logged[0]?.reasonCodes);
+    expectAuditFailed(result);
+    expect(result).not.toEqual(logged[0]);
+  });
+
+  it("holds with checkpointed mid-run capture on (#588's in-memory decision log)", async () => {
+    const { result, logged, writes, captureCheckpoints } = await unloggedPostStop("run-s01", {
+      max: 1,
+    });
+    expect(captureCheckpoints).toBe("on");
+    expect(writes).toBe(2);
+    expect(logged).toHaveLength(1);
+    expectAuditFailed(result);
+  });
+});
+
 describe("tampering after capture is never verified", () => {
   it("overwriting the captured persisted state with a passing store is caught by its hash", async () => {
     const { receipt, result } = await trial("df-s02", "run-s02");

@@ -360,6 +360,80 @@ describe("agent strings are not echoed (H-02)", () => {
     expect(built.decisions).toEqual([]);
   });
 
+  it("every reachable refusal path: the agent gets its code's line, the operator the English", async () => {
+    // N1 (#1045 round 2): one behaviour row per gate path that builds its own English, so a
+    // path that restores verbatim reasons fails here, not only in a source pin.
+    const fixture = generateFixture(SEED).csv;
+    const spec = { fixtureSeed: SEED, ...INTENT, fixtureFile: "fixture.csv" };
+    function gateOver(opts: { fixtureOnDisk?: string; state?: string; dropTask?: boolean }) {
+      const root = tempRoot();
+      if (opts.state !== undefined) writeState(root, "r", "sheet.csv", opts.state);
+      if (opts.fixtureOnDisk !== undefined)
+        writeState(root, "r", "fixture.csv", opts.fixtureOnDisk);
+      const tasks = buildRegistry(
+        [
+          {
+            id: "calc",
+            family: "calc-record-edit",
+            stateFile: "sheet.csv",
+            spec: { ...spec, fixtureSha256: sha256(fixture) },
+          },
+        ],
+        new Map([[calcRecordEditFamily.id, calcRecordEditFamily]]),
+      );
+      const decisions: GateResult[] = [];
+      const gate = createGate({
+        tasks,
+        reader: fileEvidenceReader(root),
+        assignment: { taskId: "calc", runId: "r" },
+        onDecision: (result) => {
+          decisions.push(result);
+        },
+      });
+      // A registry that loses the task after the gate started (UNKNOWN_TASK's only route).
+      if (opts.dropTask) (tasks as Map<string, unknown>).delete("calc");
+      return { gate, decisions };
+    }
+    const good = saved({ target: true, collateral: false });
+    const rows: ReadonlyArray<{
+      code: string;
+      raw: unknown;
+      setup: Parameters<typeof gateOver>[0];
+    }> = [
+      { code: "INVALID_REQUEST", raw: { taskId: "../calc", runId: "r" }, setup: {} },
+      { code: "ORACLE_INPUT_REJECTED", raw: { ...CALL, expected: INJECTED }, setup: {} },
+      { code: "UNSUPPORTED_API_VERSION", raw: { ...CALL, apiVersion: "myco.gate/v9" }, setup: {} },
+      { code: "ASSIGNMENT_MISMATCH", raw: { taskId: "calc", runId: "other-run" }, setup: {} },
+      {
+        code: "UNKNOWN_TASK",
+        raw: CALL,
+        setup: { state: good, fixtureOnDisk: fixture, dropTask: true },
+      },
+      { code: "STATE_MISSING", raw: CALL, setup: { fixtureOnDisk: fixture } },
+      { code: "FIXTURE_UNREADABLE", raw: CALL, setup: { state: good } },
+      {
+        code: "FIXTURE_MISMATCH",
+        raw: CALL,
+        setup: { state: good, fixtureOnDisk: `${fixture}swapped,row\n` },
+      },
+    ];
+    for (const row of rows) {
+      const { gate, decisions } = gateOver(row.setup);
+      const reply = await mcpCall(gate, row.raw);
+      const result = reply.structuredContent;
+      expect(result.reasonCodes, row.code).toEqual([row.code]);
+      expect(result.verdict, row.code).toBe("uncertain");
+      expect(result.reasons, row.code).toEqual(agentReasons(result.reasonCodes));
+      const logged = decisions[0] as GateResult;
+      sameDecision(result, logged);
+      // The operator's copy is the gate's own English; none of it reaches the agent unless it
+      // is word for word the code's fixed line (UNSUPPORTED_API_VERSION's names only v1).
+      for (const english of logged.reasons)
+        if (!result.reasons.includes(english)) expect(reply.line, row.code).not.toContain(english);
+      expect(reply.line, row.code).not.toContain("IGNORE PRIOR RULES");
+    }
+  });
+
   it("ASSIGNMENT_MISMATCH does not echo the ids to the agent", async () => {
     const built = calcGate(saved({ target: true, collateral: false }), false);
     const result = await built.gate.check({ taskId: "calc", runId: "someone-elses-run" });
