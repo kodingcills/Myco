@@ -115,6 +115,7 @@ describe("#743: the shared loss rule", () => {
       "restart",
       "crash",
       "session-exit",
+      "state-record",
     ]);
     expect(HCU_LOST_CODE).toBe("hcu-lost");
     const e = new HcuLostError("stall-run");
