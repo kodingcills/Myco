@@ -146,6 +146,11 @@ export type GatedTrialOutcome =
       readonly status: "decided";
       readonly audit: LaunchAudit;
       readonly receipt: SealReceipt;
+      /**
+       * The harness's own check after the agent stopped, as the operator's decision log has
+       * it (the oracle's and the reader's reasons; H-16, #1045). The agent never sees it.
+       * When the decision could not be logged it is the gate's returned (AUDIT_FAILED) result.
+       */
       readonly result: GateResult;
       /** Whether the gate had corrections on for this trial's task. */
       readonly corrections: "on" | "off";
@@ -205,12 +210,17 @@ export async function runGatedTrial(opts: GatedTrialOptions): Promise<GatedTrial
     fixtures: opts.fixtures ?? {},
     oracle: { id: `${task.family.id}@${task.family.version}`, sourceFiles: opts.oracleSources },
   });
+  // The operator's copy of the latest logged decision (the agent's copy has code-keyed reasons).
+  let lastDecision: GateResult | undefined;
   const gate = createSealedGate({
     tasks: opts.tasks,
     vault: opts.vault,
     binding: { runId: opts.runId, receipt },
     taskId: task.id,
-    ...(opts.onDecision ? { onDecision: opts.onDecision } : {}),
+    onDecision: async (decided: GateResult) => {
+      await opts.onDecision?.(decided);
+      lastDecision = decided;
+    },
     ...(opts.onDiagnostic ? { onDiagnostic: opts.onDiagnostic } : {}),
     ...(opts.onIntegrity ? { onIntegrity: opts.onIntegrity } : {}),
     ...(opts.corrections ? { corrections: opts.corrections } : {}),
@@ -226,7 +236,11 @@ export async function runGatedTrial(opts: GatedTrialOptions): Promise<GatedTrial
   }
   opts.vault.markAgentStopped(opts.runId);
   opts.vault.capture(opts.runId, await opts.transport.captureAfterStop());
-  const result = await gate.check({ taskId: task.id, runId: opts.runId });
+  // The agent has stopped: this check is the harness's, so the record keeps the operator's
+  // copy. A decision that was not logged has no operator copy: the returned one stands.
+  lastDecision = undefined;
+  const checked = await gate.check({ taskId: task.id, runId: opts.runId });
+  const result = lastDecision ?? checked;
   const corrections = opts.corrections?.families.includes(task.family.id) ? "on" : "off";
   // Track O: read only now, after the agent stopped and the gate decided, and checked before
   // it reaches the run record. A refused log is a coded harness fault, never a raw throw.

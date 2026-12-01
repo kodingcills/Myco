@@ -283,8 +283,9 @@ describe("demo storyboard commands", () => {
     }
     const quoted = [
       "refuted (not accepted): ORACLE_FAIL, CLAIM_RECORDED",
-      "not persisted: bug: login page crashes on save, BUG: token expires too early",
-      "step 2: TARGET_MISMATCH: cell C4 (record EMP-0003, column qty) does not hold the requested value",
+      // The agent's copy: code-keyed reason lines (H-16, #1045).
+      "the oracle ran on the persisted state and found the task not done",
+      "a cell the task targets does not hold the value the task asked for",
       "verified (accepted): ORACLE_PASS, CLAIM_RECORDED",
       'correction: {"kind":"target_value_mismatch","step":2,"cell":"C4","record":"EMP-0003","column":"qty","expected":"4242","observed":"4224"}',
       // `myco verify` on the Calc demo's runs: mock, never evidence.

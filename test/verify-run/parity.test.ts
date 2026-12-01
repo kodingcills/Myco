@@ -99,12 +99,17 @@ async function crossAppFixtures(): Promise<Fixture[]> {
       root,
       actuator: fakeCrossAppActuator,
       openGate: async (runId) => {
+        // The operator's decision log: where the oracle's reasons go (H-16).
+        const decisions: GateResult[] = [];
         const gate = createGate({
           tasks,
           reader: fileEvidenceReader(join(root, "evidence")),
           assignment: { taskId: task.taskId, runId },
+          onDecision: (result) => {
+            decisions.push(result);
+          },
         });
-        return { check: (request) => gate.check(request) };
+        return { check: (request) => gate.check(request), lastDecision: () => decisions.at(-1) };
       },
     });
     expect(run.mismatches, scenario.name).toEqual([]);
