@@ -36,6 +36,7 @@ import {
   runGatedTrial,
 } from "../../src/gate/gated-trial.ts";
 import { GATE_TOOL } from "../../src/gate/mcp-server.ts";
+import { agentReasons } from "../../src/gate/reasons.ts";
 import {
   CheckpointControl,
   type CheckpointCopy,
@@ -57,6 +58,7 @@ import {
 } from "../../src/integrity/vault.ts";
 import { generateFixture } from "../../src/tasks/fixture.ts";
 import { currentAnchor } from "../../src/watch/timeline.ts";
+import { operatorCopy } from "./helpers.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const TASKS = readFileSync(
@@ -230,13 +232,23 @@ function tree(dir: string = join(vaultRoot, RUN)): Record<string, string> {
   return out;
 }
 
-function expectNoCheckpointAnswer(r: GateResult): void {
+/**
+ * The fixed no-checkpoint answer as the agent gets it: code-keyed reasons only (H-16, #1045).
+ * Given the trial's decision log, the operator's copy of the same answer must be in it with
+ * the gate's own detail.
+ */
+function expectNoCheckpointAnswer(r: GateResult, log?: readonly string[]): void {
   expect(r.verdict).toBe("uncertain");
   expect(r.accepted).toBe(false);
   expect(r.reasonCodes).toEqual(["STATE_UNREADABLE", "CLAIM_RECORDED"]);
-  expect(r.reasons).toEqual([`could not look: ${NO_CHECKPOINT_DETAIL}`]);
+  expect(r.reasons).toEqual(agentReasons(r.reasonCodes));
   expect(r.evidenceRefs).toEqual([]);
   expect(r).not.toHaveProperty("oracle");
+  if (log)
+    expect(log.map((line) => JSON.parse(line) as GateResult)).toContainEqual({
+      ...r,
+      reasons: [`could not look: ${NO_CHECKPOINT_DETAIL}`],
+    });
 }
 
 describe("off by default (VA-16)", () => {
@@ -250,7 +262,10 @@ describe("off by default (VA-16)", () => {
     expect(run.events).toEqual([]);
     expect(mid?.verdict).toBe("uncertain");
     expect(mid?.reasonCodes).toEqual(["STATE_UNREADABLE", "CLAIM_RECORDED"]);
-    expect(mid?.reasons.join("\n")).toMatch(/no sealed capture yet/);
+    // The agent gets the codes' lines; the "no sealed capture yet" detail is the operator's.
+    expect(mid?.reasons).toEqual(agentReasons(mid?.reasonCodes ?? []));
+    const logged = JSON.parse(run.log[0] as string) as GateResult;
+    expect(logged.reasons.join("\n")).toMatch(/no sealed capture yet/);
     const out = decided(run);
     expect(out.captureCheckpoints).toBe("off");
     expect(out.result.verdict).toBe("verified");
@@ -424,7 +439,7 @@ describe("on: the done -> refuted -> retry -> verified story from sealed checkpo
       },
       { captureCheckpoints: { max: 4 } },
     );
-    expectNoCheckpointAnswer(calls[4] as GateResult);
+    expectNoCheckpointAnswer(calls[4] as GateResult, run.log);
     expect(run.copies).toBe(4);
     expect(run.events.map((e) => e.case)).toEqual([
       "taken",
@@ -478,7 +493,7 @@ describe("on: the done -> refuted -> retry -> verified story from sealed checkpo
         },
       },
     );
-    expectNoCheckpointAnswer(calls[0] as GateResult);
+    expectNoCheckpointAnswer(calls[0] as GateResult, run.log);
     expect(calls[1]?.verdict).toBe("verified");
     expect(calls[2]?.verdict).toBe("verified");
     expect(run.events.map((e) => e.case)).toEqual(["in-flight", "taken", "taken"]);
@@ -502,7 +517,7 @@ describe("on: the done -> refuted -> retry -> verified story from sealed checkpo
         },
       },
     );
-    expectNoCheckpointAnswer(calls[0] as GateResult);
+    expectNoCheckpointAnswer(calls[0] as GateResult, run.log);
     expect(calls[0]?.reasons.join("\n")).not.toContain(base);
     expect(calls[1]?.verdict).toBe("verified");
     expect(run.events[0]).toMatchObject({ case: "copy-failed" });
@@ -528,7 +543,7 @@ describe("on: the done -> refuted -> retry -> verified story from sealed checkpo
           checkpoint: async () => bad as unknown as CheckpointCopy,
         },
       );
-      expectNoCheckpointAnswer(calls[0] as GateResult);
+      expectNoCheckpointAnswer(calls[0] as GateResult, run.log);
       expect(run.events.map((e) => e.case)).toEqual(["copy-failed"]);
       expect(existsSync(join(vaultRoot, RUN, "checkpoints"))).toBe(false);
     }
@@ -670,7 +685,7 @@ describe("on: the done -> refuted -> retry -> verified story from sealed checkpo
         },
         { captureCheckpoints: { max: 4 }, checkpoint },
       );
-      for (const c of calls) expectNoCheckpointAnswer(c);
+      for (const c of calls) expectNoCheckpointAnswer(c, run.log);
       expect(run.events.every((e) => e.case === "not-isolated")).toBe(true);
       expect(run.events).toHaveLength(6);
       expect(existsSync(join(vaultRoot, RUN, "checkpoints"))).toBe(false);
@@ -766,7 +781,7 @@ describe("on: the done -> refuted -> retry -> verified story from sealed checkpo
         onFinalCapture: () => order.push("final-capture"),
       },
     );
-    expectNoCheckpointAnswer((await pending) as GateResult);
+    expectNoCheckpointAnswer((await pending) as GateResult, run.log);
     // The harness waits for the copy in flight before the stop marker and the final capture:
     // the transport is never asked for two copies at once.
     expect(order.slice(0, 2)).toEqual(["copy-done", "final-capture"]);
@@ -858,17 +873,31 @@ describe("the mid-run read-back: a checkpoint that fails integrity is never deci
     };
   }
 
-  /** The fixed agent-facing answer of a failed read-back: integrity codes only, no path. */
-  function expectIntegrityAnswer(r: GateResult, violations: readonly IntegrityViolation[]): void {
+  /**
+   * The fixed agent-facing answer of a failed read-back: code-keyed reasons only, no path and
+   * no integrity code (H-16, #1045). The operator's logged copy of the same decision carries
+   * the integrity codes.
+   */
+  function expectIntegrityAnswer(
+    r: GateResult,
+    violations: readonly IntegrityViolation[],
+    logged: GateResult | undefined,
+  ): void {
     expect(r.verdict).toBe("uncertain");
     expect(r.accepted).toBe(false);
     expect(r.reasonCodes).toEqual(["STATE_UNREADABLE", "CLAIM_RECORDED"]);
-    expect(r.reasons).toEqual([
-      `could not look: integrity check failed (${integrityCodes(violations).join(", ")})`,
-    ]);
+    expect(r.reasons).toEqual(agentReasons(r.reasonCodes));
     expect(r.reasons.join("\n")).not.toContain(base);
+    expect(r.reasons.join("\n")).not.toContain("integrity");
     expect(r.evidenceRefs).toEqual([]);
     expect(r).not.toHaveProperty("oracle");
+    expect(logged).toEqual({
+      ...r,
+      reasons: [
+        `could not look: integrity check failed (${integrityCodes(violations).join(", ")})`,
+      ],
+    });
+    expect((logged as GateResult).reasons.join("\n")).not.toContain(base);
   }
 
   interface Route {
@@ -1117,6 +1146,8 @@ describe("the mid-run read-back: a checkpoint that fails integrity is never deci
       const oracle = oracleCopy();
       const batches: (readonly IntegrityViolation[])[] = [];
       const calls: GateResult[] = [];
+      // The operator's decision log, in call order (each mid-run call settles before the next).
+      const decisions: GateResult[] = [];
       let copies = 0;
       let finalAsked = false;
       const seen: CheckpointEvent[] = [];
@@ -1134,6 +1165,9 @@ describe("the mid-run read-back: a checkpoint that fails integrity is never deci
           captureCheckpoints: { max: 4 },
           oracleSources: [oracle],
           onIntegrity: (v) => batches.push(v),
+          onDecision: (r) => {
+            decisions.push(r);
+          },
           onCheckpoint: (e) => seen.push(e),
           checkpoint: async (g) => {
             copies += 1;
@@ -1155,8 +1189,9 @@ describe("the mid-run read-back: a checkpoint that fails integrity is never deci
       // The operator hears of the failed read-back at the call itself, before any final check.
       const midBatch = batches[0] as readonly IntegrityViolation[];
       expect(midBatch.map((v) => v.code)).toContain(route.code);
-      expectIntegrityAnswer(mid, midBatch);
-      expect(mid.reasons[0]).toContain(`integrity:${route.code}`);
+      const midLogged = decisions[calls.length - 1];
+      expectIntegrityAnswer(mid, midBatch, midLogged);
+      expect(midLogged?.reasons[0]).toContain(`integrity:${route.code}`);
       // A checkpoint was sealed for the call: the refusal is the read-back's, not the copy's.
       expect(seen.map((e) => e.case)).toEqual(route.second ? ["taken", "taken"] : ["taken"]);
       if (route.final === "rejects") {
@@ -1289,19 +1324,27 @@ describe("the mid-run read-back: a checkpoint that fails integrity is never deci
     });
     const control = new CheckpointControl();
     const events: CheckpointEvent[] = [];
-    const gate = createSealedGate({
-      tasks: real,
-      vault,
-      binding: { runId: RUN, receipt },
-      taskId: T.taskId,
-      checkpoints: {
-        max: 4,
-        control,
-        capture: async () => ({ kind: "copy", artifacts: { [STATE]: Buffer.from(RIGHT) } }),
-        logBefore: () => currentAnchor(Buffer.from("")),
-        onCheckpoint: (e) => events.push(e),
+    // `check` returns the operator's copy (the reader's detail), after checking the agent's is
+    // its code-keyed projection (H-16, #1045).
+    const gate = operatorCopy(
+      {
+        tasks: real,
+        vault,
+        binding: { runId: RUN, receipt },
+        taskId: T.taskId,
+        checkpoints: {
+          max: 4,
+          control,
+          capture: async (): Promise<CheckpointCopy> => ({
+            kind: "copy",
+            artifacts: { [STATE]: Buffer.from(RIGHT) },
+          }),
+          logBefore: () => currentAnchor(Buffer.from("")),
+          onCheckpoint: (e: CheckpointEvent) => events.push(e),
+        },
       },
-    });
+      createSealedGate,
+    );
     const mid = await gate.check(S3);
     expect(events.map((e) => [e.case, e.k])).toEqual([["taken", 1]]);
     expect(mid.verdict).toBe("uncertain");
@@ -1338,7 +1381,7 @@ describe("the mid-run read-back: a checkpoint that fails integrity is never deci
         }),
       },
     );
-    expectNoCheckpointAnswer(calls[0] as GateResult);
+    expectNoCheckpointAnswer(calls[0] as GateResult, run.log);
     expect(run.events.map((e) => [e.case, e.k])).toEqual([
       ["copy-failed", undefined],
       ["taken", 1],

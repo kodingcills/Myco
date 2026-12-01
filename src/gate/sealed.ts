@@ -173,7 +173,10 @@ export interface CheckpointMode {
   readonly now?: () => number;
 }
 
-/** The single agent-facing detail of every refusal: it never names which case it was. */
+/**
+ * The single detail of every refusal: it never names which case it was. Since #1045 it goes
+ * to the operator's decision log; the agent gets STATE_UNREADABLE's fixed line.
+ */
 export const NO_CHECKPOINT_DETAIL = "no checkpoint taken";
 
 const BEFORE_CAPTURE = new Set(["integrity:agent-not-stopped", "integrity:capture-missing"]);
