@@ -542,6 +542,76 @@ run_mutant S18-rulings-skip-06-29Z "$P" '  "2026-11-29T06:29Z",
   "2026-11-30T12:38Z",' '  "2026-11-30T12:38Z",' "$TP"
 run_mutant S19-rulings-skip-954-12-38Z "$P" '  "2026-11-30T12:38Z",
 ] as const;' '] as const;' "$TP"
+
+# #745: the launcher computes the run stamp from the files it runs and writes it at launch,
+# bound to the run id and the result.txt path; gradeR1Run refuses an edited or copied stamp.
+# #759: the image digest comes from the container runtime (the fleet provider's ledger), and
+# the grader and the analysis refuse a missing digest or one other than the pre-registered one.
+L=src/benchmark/upstream/launch.ts
+TL=test/benchmark/upstream-r1-launch.test.ts
+LEDGER="#759: records, per desktop, the image digest the container runtime reports"
+run_mutant V1-edited-stamp-accepted "$R" '    out.push("RUN_STAMP_DIGEST_MISMATCH");' '    void 0;' "$TL"
+run_mutant V2-copied-stamp-run-id-unchecked "$R" 'if (s.runId !== expected.runId || expected.runDirName !== expected.runId)' 'if (expected.runDirName !== expected.runId)' "$TL"
+run_mutant V3-renamed-run-dir-unchecked "$R" 'if (s.runId !== expected.runId || expected.runDirName !== expected.runId)' 'if (s.runId !== expected.runId)' "$TL"
+run_mutant V4-other-task-stamp-accepted "$R" 'if (s.taskId !== expected.taskId) out.push("RUN_STAMP_OTHER_TASK");' '' "$TL"
+run_mutant V5-result-path-task-unchecked "$R" '    parts[4] !== s.taskId ||' '' "$TL"
+run_mutant V6-result-read-off-the-stamped-path "$R" 'files: readExampleFiles(join(runDir, dirname(stamp.resultTxt))),' 'files: readExampleFiles(runDir),' "$TL"
+run_mutant V7-image-digest-from-config "$R" 'stamp: { ...stamp.harness, imageDigest: ledger.digest },' 'stamp: { ...stamp.harness, imageDigest: expected.registeredImageDigest },' "$TL"
+run_mutant V8-mixed-digests-accepted "$R" 'if (digests.size > 1) codes.add("IMAGE_DIGEST_MIXED");' '' "$TL"
+run_mutant V9-ledger-not-bound-to-stamp "$R" 'if (entry.runStamp !== runStampDigest) codes.add("DESKTOP_LEDGER_OTHER_RUN");' '' "$TL"
+run_mutant V10-no-ledger-not-named "$R" 'if (lines.length === 0) return { digest: null, codes: ["IMAGE_DIGEST_MISSING"] };' '' "$TL"
+run_mutant V11-registered-digest-unchecked "$R" '    stamp.imageDigest !== registeredImageDigest' '    false' "$TR"
+run_mutant V12-grader-drops-registered-digest "$R" '    MYCO_FLEET.provider,
+    input.registeredImageDigest,
+  );' '    MYCO_FLEET.provider,
+  );' "$TR"
+run_mutant V13-analysis-row-digest-not-registered "$P" '    reasons.push("ROW_IMAGE_DIGEST_NOT_REGISTERED");' '    void 0;' "$TP"
+run_mutant V14-analysis-row-digest-missing "$P" '    reasons.push("ROW_IMAGE_DIGEST_MISSING");' '    void 0;' "$TP"
+run_mutant V15-analysis-arms-digests-differ "$P" '    reasons.push("IMAGE_DIGEST_DIFFERS_ACROSS_ARMS");' '    void 0;' "$TP"
+run_mutant V16-stamp-written-after-runner-starts "$L" '  writeFileSync(join(runDir, RUN_STAMP_FILE),' '  setImmediate(writeFileSync, join(runDir, RUN_STAMP_FILE),' "$TL"
+run_mutant V17-stamp-not-from-executed-files "$L" '(rel) => readOrNull(join(osworldDir, rel)),' '(rel) => (rel ? null : null),' "$TL"
+run_mutant V18-run-dir-reused "$L" 'if (existsSync(runDir)) throw new LaunchError("RUN_DIR_EXISTS");' '' "$TL"
+run_mutant V19-provider-not-run-from-stamped-dir "$L" 'env.PYTHONPATH = [moduleDir, osworldDir].join(":");' 'env.PYTHONPATH = [osworldDir, moduleDir].join(":");' "$TL"
+run_mutant V20-run-id-not-the-patch-run-id "$R" '`${runPrefix}-${taskId}`' '`${runPrefix}_${taskId}`' "$TL"
+run_mutant V21-provider-records-configured-digest "$F" '            self.image_digest = self._runtime_image_digest()' '            self.image_digest = path_to_vm.rpartition("@")[2]' "$TFL" "$LEDGER"
+run_mutant V22-provider-skips-ledger "$F" '            self._record_desktop(self.image_digest)' '            pass' "$TFL" "$LEDGER"
+run_mutant V23-provider-ledger-unbound "$F" '"runStamp": os.environ.get(RUN_STAMP_ENV) or None}' '"runStamp": None}' "$TFL" "$LEDGER"
+run_mutant V24-provider-uses-desktop-without-digest "$F" '            raise FleetError("IMAGE_DIGEST_UNAVAILABLE")' '            pass' "$TFL" "$LEDGER"
+# #1047 round 2, B1: the three refusal guards the round-1 verifier's mutants W2, W8, W9 removed.
+run_mutant W2-ledger-schema-unchecked "$R" 'entry.schema !== DESKTOP_LEDGER_SCHEMA || ' '' "$TL"
+run_mutant W8-task-in-two-domains-accepted "$L" 'hits.length === 1' 'hits.length >= 1' "$TL"
+run_mutant W9-provider-accepts-malformed-runtime-digest "$F" 'if not IMAGE_DIGEST.match(out):' 'if not out:' "$TFL" "$LEDGER"
+# #1047 round 2, B2 (#745 "from the files actually executed"): the stamp is bound to every module
+# the runner can import; the launcher fixes the search path and stages the stamped bytes.
+B2T="#745 B2: the stamp is bound to the modules the runner actually imports"
+run_mutant X1-runner-searches-its-own-directory "$L" '    "-P",
+' '' "$TL"
+run_mutant X2-checkout-modules-not-stamped "$L" '      checkout,
+    },' '      checkout: {},
+    },' "$TL"
+run_mutant X3-import-surface-unchecked "$R" '    out.push("IMPORT_SURFACE_MODIFIED");' '    void 0;' "$TL"
+run_mutant X4-staged-digest-unchecked "$R" 'else if (staged[name] !== want[name]) out.push(' 'else if (false) out.push(' "$TL"
+run_mutant X5-unexpected-staged-module-not-named "$R" 'else if (!Object.hasOwn(want, name)) out.push(' 'else if (false) out.push(' "$TL"
+run_mutant X6-missing-staged-module-accepted "$R" 'if (!Object.hasOwn(staged, name)) out.push(' 'if (false) out.push(' "$TL"
+run_mutant X7-import-layout-unchecked "$R" 'if (imports.layout !== IMPORT_LAYOUT) out.push("IMPORT_LAYOUT_MISMATCH");' '' "$TL"
+run_mutant X8-grader-drops-import-codes "$R" 'const before = [...ledger.codes, ...imports];' 'const before = [...ledger.codes];' "$TL"
+run_mutant X9-collision-not-refused "$L" 'if (names.has(name)) throw new LaunchError(`IMPORT_COLLISION:${name}`);' '' "$TL"
+run_mutant X10-runner-directory-not-checked "$L" 'for (const where of ["", runnerDir])' 'for (const where of [""])' "$TL"
+run_mutant X11-startup-modules-not-watched "$L" ', ...STARTUP_MODULES];' '];' "$TL"
+run_mutant X12-caller-interpreter-vars-passed "$L" 'if (v !== undefined && !k.startsWith("PYTHON")) env[k] = v;' 'if (v !== undefined) env[k] = v;' "$TL"
+run_mutant X13-checkout-bytecode-cache-used "$L" '  env.PYTHONPYCACHEPREFIX = join(runDir, PYCACHE_DIR);' '' "$TL"
+run_mutant X14-staged-bytes-not-the-hashed-ones "$L" 'writeFileSync(join(moduleDir, name), bytes, { flag: "wx" })' 'writeFileSync(join(moduleDir, name), "", { flag: "wx" })' "$TL"
+run_mutant X15-linked-module-ignored "$L" 'if (toDir || MODULE_FILE.test(name)) out[r] =' 'if (false) out[r] =' "$TL" "$B2T"
+run_mutant X16-subdirectories-not-hashed "$L" 'if (name !== "__pycache__") walk(r);' 'if (false) walk(r);' "$TL" "$B2T"
+run_mutant X17-pycache-hashed "$L" 'if (name !== "__pycache__") walk(r);' 'walk(r);' "$TL" "$B2T"
+run_mutant X18-extra-module-name-unchecked "$L" 'if (!EXTRA_MODULE.test(name) || staged.has(name))' 'if (staged.has(name))' "$TL" "$B2T"
+run_mutant X19-extra-module-shadows-a-staged-one "$L" 'if (!EXTRA_MODULE.test(name) || staged.has(name))' 'if (!EXTRA_MODULE.test(name))' "$TL" "$B2T"
+run_mutant X20-caller-overrides-pinned-staged-digest "$R" 'want[name] = pin.sha256;' 'want[name] ??= pin.sha256;' "$TL" "$B2T"
+run_mutant X21-grade-arm-not-the-stamped-one "$R" '    arm: stamp.arm,' '    arm: "no-gate",' "$TL"
+# #1047 round 3, D2: the two refusal guards the round-2 verifier's mutants Y5 and Y12 removed.
+run_mutant Y5-unbound-ledger-line-accepted "$R" 'if (entry.runStamp !== runStampDigest)' 'if (entry.runStamp != null && entry.runStamp !== runStampDigest)' "$TL"
+run_mutant Y12-result-path-segments-unchecked "$R" '    !parts.slice(2, 5).every((p) => SEGMENT.test(p) && p !== "..") ||
+' '' "$TL"
 if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark; then
   echo "FILES LEFT MODIFIED"
   survived=1

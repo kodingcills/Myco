@@ -194,7 +194,14 @@ describe("a run stamp records the Hugging Face pin, and the grader refuses a run
     for (const [stamp, code] of cases) {
       expect(harnessStampProblems(stamp), code).toEqual([code]);
       expect(
-        gradeR1Example({ taskId: "t", stamp, files: { resultTxt: "1.0\n", trajJsonl: null } }),
+        // The pre-registered image digest (#759) is the pinned stamp's own, so only the HF
+        // pin decides.
+        gradeR1Example({
+          taskId: "t",
+          stamp,
+          files: { resultTxt: "1.0\n", trajJsonl: null },
+          registeredImageDigest: PINNED.imageDigest as string,
+        }),
         code,
       ).toMatchObject({ status: "ungradable", upstreamScore: null, codes: [code] });
     }

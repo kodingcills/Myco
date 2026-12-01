@@ -309,6 +309,57 @@ describe.runIf(hasPython)(
       expect(report.constants.provider).toBe(MYCO_FLEET.provider);
     });
 
+    it("#759: records, per desktop, the image digest the container runtime reports (not the configured reference) in the run's desktop ledger, bound to the run stamp", () => {
+      const l = report.ledger as {
+        first: Start & { imageDigest: string };
+        second: Start & { imageDigest: string };
+        refusedDesktop: Start;
+        entries: { schema: string; container: string; imageDigest: string; runStamp: string }[];
+        noRuntimeDigest: Start;
+        noRuntimeDigestEntries: unknown;
+        unwritable: Start;
+        unset: Start & { imageDigest: string };
+        runtimeDigest: string;
+        stampSha: string;
+      };
+      // The runtime's image ID differs from the reference's digest (a...a): it is what is kept.
+      expect(l.runtimeDigest).not.toBe(`sha256:${"a".repeat(64)}`);
+      expect(l.first.error).toBeNull();
+      expect(l.first.imageDigest).toBe(l.runtimeDigest);
+      const name = (s: Start) =>
+        (s.docker[0] as string[])[(s.docker[0] as string[]).indexOf("--name") + 1];
+      expect(l.first.docker[1]).toEqual(["inspect", "--format", "{{.Image}}", name(l.first)]);
+      expect(l.entries).toEqual(
+        [l.first, l.second, l.refusedDesktop].map((s) => ({
+          schema: "myco.fleet.desktop/1",
+          container: name(s),
+          imageDigest: l.runtimeDigest,
+          runStamp: l.stampSha,
+        })),
+      );
+      expect(l.refusedDesktop.error).toBe("A11Y_TREE_UNAVAILABLE");
+      // No runtime digest: the desktop is refused, removed, never recorded or used.
+      expect(l.noRuntimeDigest).toMatchObject({ error: "IMAGE_DIGEST_UNAVAILABLE", ip: null });
+      expect(l.noRuntimeDigest.docker.at(-1)).toEqual(["rm", "-f", name(l.noRuntimeDigest)]);
+      expect(l.noRuntimeDigestEntries).toBeNull();
+      // A malformed runtime answer (not `sha256:` and 64 lower-case hex) is refused the same way.
+      const malformed = (report.ledger as { malformedRuntimeDigest: Record<string, Start> })
+        .malformedRuntimeDigest;
+      expect(Object.keys(malformed)).toHaveLength(5);
+      for (const [bad, s] of Object.entries(malformed)) {
+        expect(s, bad).toMatchObject({ error: "IMAGE_DIGEST_UNAVAILABLE", ip: null });
+        expect(s.docker.at(-1), bad).toEqual(["rm", "-f", name(s)]);
+      }
+      expect(
+        (report.ledger as { malformedRuntimeDigestEntries: unknown }).malformedRuntimeDigestEntries,
+      ).toBeNull();
+      // A ledger the launcher named but that cannot be written refuses the desktop.
+      expect(l.unwritable).toMatchObject({ error: "DESKTOP_LEDGER_UNWRITABLE", ip: null });
+      expect(l.unwritable.docker.at(-1)?.slice(0, 2)).toEqual(["rm", "-f"]);
+      // Outside a launched trial (no ledger named) the desktop still records its digest.
+      expect(l.unset).toMatchObject({ error: null, imageDigest: l.runtimeDigest });
+    });
+
     it("refuses and removes a desktop whose a11y tree or pyautogui/python-xlib is missing; never uses it", () => {
       for (const [mode, code] of [
         ["noA11y", "A11Y_TREE_UNAVAILABLE"],
