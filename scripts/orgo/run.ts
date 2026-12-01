@@ -229,12 +229,17 @@ function boundedApi(api: Api, deadlineAt: number, cleanup = false, clock = realC
   return async (method, path, payload, pollSignal) => {
     const remaining = deadlineAt - clock.now();
     if (remaining <= 0) throw deadlineError();
-    const timeout = clock.timeout(Math.ceil(Math.min(remaining, cleanup ? 5_000 : 75_000)));
+    const cap = cleanup ? 5_000 : 75_000;
+    // When the timer is set to the rest of the bound (not to the per-request cap), its firing IS
+    // the bound: the cause is read from the signal, never from a second clock read, because a
+    // timer may fire before `now()` reaches `deadlineAt` on a slow runner (#1034).
+    const atBound = remaining <= cap;
+    const timeout = clock.timeout(Math.ceil(atBound ? remaining : cap));
     const signal = pollSignal ? AbortSignal.any([timeout, pollSignal]) : timeout;
     try {
       return await api(method, path, payload, signal);
     } catch (error) {
-      if (clock.now() >= deadlineAt) throw deadlineError();
+      if ((atBound && timeout.aborted) || clock.now() >= deadlineAt) throw deadlineError();
       throw error;
     }
   };
@@ -396,15 +401,23 @@ export async function until(
   const started = clock.now();
   checkDeadline(ctx);
   const pollDeadline = Math.min(started + limitMs, ctx.deadlineAt);
+  // As in `boundedApi`: when the poll timer is set to the run bound, its firing is the run bound,
+  // and a fired timer ends the poll, whatever a second clock read says (#1034).
+  const atBound = pollDeadline === ctx.deadlineAt;
   const signal = clock.timeout(Math.max(0, Math.ceil(pollDeadline - clock.now())));
-  while (clock.now() < pollDeadline) {
-    const reply = await poll(signal).catch(() => null);
+  const bound = () => {
+    if (atBound && signal.aborted) throw new DeadlineError();
     checkDeadline(ctx);
-    if (clock.now() >= pollDeadline) break;
+  };
+  const over = () => signal.aborted || clock.now() >= pollDeadline;
+  while (!over()) {
+    const reply = await poll(signal).catch(() => null);
+    bound();
+    if (over()) break;
     if (reply && ready(reply)) return { ms: clock.now() - started, reply };
     await ctx.sleep(Math.min(1_000, Math.max(0, pollDeadline - clock.now())));
   }
-  checkDeadline(ctx);
+  bound();
   return { ms: clock.now() - started, reply: null };
 }
 

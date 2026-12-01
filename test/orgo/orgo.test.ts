@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   appendLedger,
   assessPreflight,
@@ -17,6 +17,7 @@ import {
 import { fakeOrgo, type Scenario } from "../../scripts/orgo/fake.ts";
 import {
   allow,
+  cleanupBoundMs,
   DeadlineError,
   fetchHistory,
   liveApproved,
@@ -24,6 +25,7 @@ import {
   main,
   parseArgs,
   renderResults,
+  runBoundMs,
   until,
 } from "../../scripts/orgo/run.ts";
 
@@ -390,8 +392,16 @@ describe("E5 guards and documented codes (P1-2)", () => {
 });
 
 describe("run bound (P2-1)", () => {
+  /** A phase sleep that fails a poll loop that never stops (a broken bound) instead of hanging it. */
+  const boundedSleep = () => {
+    let sleeps = 0;
+    return async () => {
+      if (++sleeps > 50) throw new Error("the poll loop did not stop at its bound");
+    };
+  };
+
   it("until throws once the deadline has passed", async () => {
-    const ctx = { sleep: async () => undefined, deadlineAt: performance.now() - 1 };
+    const ctx = { sleep: boundedSleep(), deadlineAt: performance.now() - 1 };
     await expect(
       until(
         ctx,
@@ -401,6 +411,85 @@ describe("run bound (P2-1)", () => {
         async () => ({ status: 200, ms: 0, data: {}, body: "" }),
       ),
     ).rejects.toThrow(DeadlineError);
+  });
+
+  it("the run bound is 20 minutes and the cleanup bound 60 seconds", () => {
+    expect(runBoundMs).toBe(20 * 60_000);
+    expect(cleanupBoundMs).toBe(60_000);
+  });
+
+  /** A clock frozen at 0 whose timers fire only when the test says, before `now()` moves (#1034). */
+  const earlyClock = () => {
+    const timers: { ms: number; controller: AbortController }[] = [];
+    return {
+      clock: {
+        now: () => 0,
+        timeout: (ms: number) => {
+          const controller = new AbortController();
+          timers.push({ ms, controller });
+          return controller.signal;
+        },
+      },
+      timers,
+      fire: () => {
+        for (const t of timers) t.controller.abort(new DOMException("early", "TimeoutError"));
+      },
+    };
+  };
+  /** A poll that never answers until its signal aborts, like a stalled transport. */
+  const stalledPoll = (signal: AbortSignal) =>
+    new Promise<never>((_, reject) => {
+      if (signal.aborted) reject(signal.reason);
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+
+  it("until: a poll timer set to the run bound that fires before the clock reaches it is the run bound", async () => {
+    const time = earlyClock();
+    const ctx = { sleep: boundedSleep(), deadlineAt: 450, clock: time.clock };
+    const polled = until(ctx, "x", () => false, 60_000, stalledPoll);
+    setTimeout(time.fire, 0);
+    await expect(polled).rejects.toThrow(DeadlineError);
+    expect(time.timers.map((t) => t.ms)).toEqual([450]);
+  });
+
+  it("until: a poll-limit timer that fires early ends the poll without blaming the run bound", async () => {
+    const time = earlyClock();
+    const ctx = { sleep: boundedSleep(), deadlineAt: 10 * 60_000, clock: time.clock };
+    const polled = until(ctx, "x", () => false, 1_000, stalledPoll);
+    setTimeout(time.fire, 0);
+    await expect(polled).resolves.toMatchObject({ reply: null });
+    expect(time.timers.map((t) => t.ms)).toEqual([1_000]);
+  });
+
+  it("until on the default clock aborts a stalled poll at the run bound and reports the run bound", async () => {
+    let aborted: unknown;
+    const start = performance.now();
+    const ctx = { sleep: boundedSleep(), deadlineAt: start + 200 };
+    // The Intel case on the real clock: the real timer fires while `performance.now()` is held
+    // short of the deadline, as on a runner whose timer fires early. Only the signal can tell.
+    const held = vi.spyOn(performance, "now").mockReturnValue(start);
+    try {
+      const polled = until(
+        ctx,
+        "x",
+        () => false,
+        60_000,
+        (signal) => {
+          // Give up after a guard if the run-bound timer never fires, so the test fails at once.
+          const guard = new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("the run-bound timer never fired")), 3_000),
+          );
+          return Promise.race([stalledPoll(signal), guard]).catch((error) => {
+            aborted ??= signal.aborted ? signal.reason : error;
+            throw error;
+          });
+        },
+      );
+      await expect(polled).rejects.toThrow(DeadlineError);
+    } finally {
+      held.mockRestore();
+    }
+    expect(aborted).toMatchObject({ name: "TimeoutError" });
   });
 
   it("stops before the first create when the bound is already reached, then cleans up", async () => {
@@ -877,8 +966,114 @@ describe("independent review reproductions", () => {
         now = at;
         for (const t of due(at)) t.controller.abort(reason);
       },
+      /** Fire the signals due by `at` while `now()` stays behind it (a timer that fires early). */
+      fireEarly(at: number) {
+        for (const t of due(at)) t.controller.abort(reason);
+      },
     };
   };
+
+  /** The first request of the experiment phase: the balance read after preflight's inventory. */
+  const firstExperimentCall = (calls: string[]) =>
+    calls.at(-1) === "GET /api/credits" &&
+    calls.filter((call) => call === "GET /api/credits").length === 2 &&
+    calls.some((call) => /^GET \/api\/workspaces\/[^/]+$/.test(call));
+
+  it("aborts an in-flight request at the run bound on the default clock and reports the run bound", async () => {
+    // The live path: no injected clock, so the real timer and `performance.now()` decide. The
+    // stall is the first request after the deadline is set, so no work races the deadline first.
+    // Once it stalls, `performance.now()` is held where it is: the real timer then fires while
+    // the clock is short of the deadline, the Intel case (#1034), on any runner.
+    const deadlineMs = 1_000;
+    const fake = fakeOrgo({ scenario: "free" });
+    let stalled: AbortSignal | null | undefined;
+    let held: { mockRestore: () => void } | undefined;
+    const request: typeof fetch = async (input, init) => {
+      const reply = await fake.request(input, init);
+      if (stalled === undefined && firstExperimentCall(fake.calls)) {
+        const signal = init?.signal ?? null;
+        stalled = signal;
+        const now = performance.now();
+        held = vi.spyOn(performance, "now").mockReturnValue(now);
+        // Ignore AbortSignal like a stalled transport. If the run-bound timer never fires, give up
+        // after a guard so the test fails at once instead of hanging.
+        return new Promise<Response>((resolve) => {
+          const guard = setTimeout(
+            () => resolve(new Response("the run-bound timer never fired", { status: 599 })),
+            deadlineMs + 3_000,
+          );
+          signal?.addEventListener("abort", () => clearTimeout(guard));
+        });
+      }
+      return reply;
+    };
+    const dir = await newOut();
+    const raw = await main(["run", "--dry-run", "--out", dir, "--deadline-ms", `${deadlineMs}`], {
+      fake: () => ({ ...fake, request }),
+    }).finally(() => held?.mockRestore());
+    expect(held).toBeDefined();
+    expect(stalled).toMatchObject({ aborted: true });
+    expect(stalled?.reason).toMatchObject({ name: "TimeoutError" });
+    expect(raw.errors.join()).toMatch(/run bound/);
+    expect(raw.errors.join()).not.toMatch(/request failed before a response/);
+    expect(raw.cleanup.finalCount).toBe(0);
+    expect(fake.computers.size).toBe(0);
+  }, 15_000);
+
+  it("a run-bound timer that fires before the clock reaches the deadline is still the run bound", async () => {
+    // The Intel case (#1034): the timer fires while `now()` is still short of the deadline. The
+    // cause comes from the signal, so this is the run bound, not a transport failure.
+    const deadlineMs = 450;
+    const time = manualClock();
+    const fake = fakeOrgo({ scenario: "free" });
+    let stalled: AbortSignal | null | undefined;
+    const request: typeof fetch = async (input, init) => {
+      const reply = await fake.request(input, init);
+      if (stalled === undefined && firstExperimentCall(fake.calls)) {
+        stalled = init?.signal ?? null;
+        setTimeout(() => time.fireEarly(deadlineMs), 0);
+        return new Promise<Response>(() => {});
+      }
+      return reply;
+    };
+    const raw = await main(
+      ["run", "--dry-run", "--out", await newOut(), "--deadline-ms", `${deadlineMs}`],
+      { fake: () => ({ ...fake, request }), clock: time.clock },
+    );
+    expect(stalled).toMatchObject({ aborted: true });
+    expect(stalled?.reason).toBe(time.reason);
+    expect(time.clock.now()).toBe(0);
+    expect(raw.errors.join()).toMatch(/run bound/);
+    expect(raw.errors.join()).not.toMatch(/request failed before a response/);
+    expect(raw.cleanup.finalCount).toBe(0);
+  });
+
+  it("a per-request cap timeout well before the run bound is not reported as the run bound", async () => {
+    // The 75 s request cap is a transport timeout, not the deadline: a deadline far beyond the
+    // cap must not turn a capped abort into a run-bound abort.
+    const deadlineMs = 200_000;
+    const time = manualClock();
+    const fake = fakeOrgo({ scenario: "free" });
+    let stalled: AbortSignal | null | undefined;
+    const request: typeof fetch = async (input, init) => {
+      const reply = await fake.request(input, init);
+      if (stalled === undefined && firstExperimentCall(fake.calls)) {
+        stalled = init?.signal ?? null;
+        setTimeout(() => time.advanceTo(75_000), 0);
+        return new Promise<Response>(() => {});
+      }
+      return reply;
+    };
+    const raw = await main(
+      ["run", "--dry-run", "--out", await newOut(), "--deadline-ms", `${deadlineMs}`],
+      { fake: () => ({ ...fake, request }), clock: time.clock },
+    );
+    expect(stalled).toMatchObject({ aborted: true });
+    expect(stalled?.reason).toBe(time.reason);
+    expect(raw.errors.join()).toMatch(/request failed before a response/);
+    expect(raw.errors.join()).not.toMatch(/run bound/);
+    expect(raw.cleanup.finalCount).toBe(0);
+  });
 
   it("a live run never reads an injected clock", async () => {
     const fake = fakeOrgo({ scenario: "free" });
