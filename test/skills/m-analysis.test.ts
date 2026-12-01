@@ -176,7 +176,15 @@ afterAll(() => rmSync(base, { recursive: true, force: true }));
 
 /** Rebuild a stored row with changes: its derived fields are recomputed, never copied. */
 function rebuild(r: RepRow, over: Partial<RepRowInput>): RepRow {
-  const { schema: _a, simulated: _b, verified: _c, outcome: _d, evidence: _e, ...input } = r;
+  const {
+    schema: _a,
+    simulated: _b,
+    verified: _c,
+    outcome: _d,
+    evidence: _e,
+    provenance: _f,
+    ...input
+  } = r;
   return buildRepRow({ ...input, ...over });
 }
 
@@ -231,6 +239,7 @@ function pack(v: Verdicts, opts: { loaded?: LoadedMPrereg; simulated?: boolean }
     },
     storeHead: opts.simulated ? GENESIS : storeHead,
     simulated: opts.simulated === true,
+    provenance: opts.simulated ? "simulated" : "real",
   };
   return {
     meta,
@@ -393,7 +402,11 @@ describe("refusals (capability-spec §3.2, §3.5)", () => {
     );
     const r2 = analyze({ ...p, rows });
     expect(r2.result).toBe("not-shown");
-    expect(r2.notShown).toEqual(["ROW learn-0: SIMULATED_FLAG"]);
+    expect(r2.notShown).toEqual([
+      "ROW learn-0: SIMULATED_FLAG",
+      "ROW learn-0: PROVENANCE",
+      "SIMULATED: 1 row(s) without a measured scripted or real provenance; simulated rows are never evidence",
+    ]);
   });
 
   it("a row is real only when `simulated` is absent or exactly false", () => {
@@ -406,16 +419,34 @@ describe("refusals (capability-spec §3.2, §3.5)", () => {
         "SIMULATED_ROWS_NEVER_COUNT",
       ]);
     }
-    // Absent is real: not refused as simulated (the row is still checked for its own fields).
+    // Absent is not refused as simulated by this track's own check, but (#936) an absent marker
+    // never makes a row count: the shared guard keeps the pack from being shown.
     const rows = p.rows.map((r, i) => {
       if (i !== 40) return r;
       const { simulated: _s, ...rest } = r;
       return rest as unknown as RepRow;
     });
-    expect(analyze({ ...p, rows }).refusals).toEqual([]);
+    const absent = analyze({ ...p, rows });
+    expect(absent.refusals).toEqual([]);
+    expect(absent.result).toBe("not-shown");
   });
 
-  it("a pack whose `simulated` is present and not exactly false is never shown", () => {
+  it("#936: a row counts only with the positive provenance real; simulated: false alone never does", () => {
+    const p = pack(split(8, 1, 10));
+    expect(analyze(p).result).toBe("shown");
+    for (const prov of [undefined, false, "scripted", "simulated", "REAL"]) {
+      const rows = p.rows.map((r, i) =>
+        i === 40 ? ({ ...r, provenance: prov } as unknown as RepRow) : r,
+      );
+      const r = analyze({ ...p, rows });
+      expect(r.result, String(prov)).toBe("not-shown");
+      expect(r.notShown).toContain(
+        "SIMULATED: 1 row(s) without a measured scripted or real provenance; simulated rows are never evidence",
+      );
+    }
+  });
+
+  it("a pack whose `simulated` is not exactly false, or that is not declared real, is never shown", () => {
     const p = pack(split(8, 1, 10));
     for (const flag of ["false", 1, null]) {
       const r = analyze({
@@ -424,8 +455,23 @@ describe("refusals (capability-spec §3.2, §3.5)", () => {
       });
       expect(r.result, String(flag)).not.toBe("shown");
     }
+    // #936: an absent file-level marker, or an absent or unknown provenance, never counts.
     const { simulated: _s, ...absent } = p.meta;
-    expect(analyze({ ...p, meta: absent as RepPackMeta }).result).toBe("shown");
+    expect(analyze({ ...p, meta: absent as RepPackMeta }).result).not.toBe("shown");
+    for (const provenance of [undefined, "simulated", false]) {
+      const r = analyze({ ...p, meta: { ...p.meta, provenance } });
+      expect(r.result, String(provenance)).toBe("not-shown");
+      expect(
+        r.notShown.some((x) => /^SIMULATED: pack 0 is not a measured scripted or real/.test(x)),
+        JSON.stringify(r.notShown),
+      ).toBe(true);
+    }
+    // A file declared scripted whose rows say real: every row disagrees, none counts.
+    const scripted = analyze({ ...p, meta: { ...p.meta, provenance: "scripted" } });
+    expect(scripted.result).toBe("not-shown");
+    expect(scripted.notShown).toContain(
+      `SIMULATED: ${p.rows.length} row(s) without a measured scripted or real provenance; simulated rows are never evidence`,
+    );
   });
 
   it("refuses a pack whose pre-registration hash does not match", () => {
