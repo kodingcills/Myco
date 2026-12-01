@@ -10,7 +10,7 @@
  * and guardrails carry the dated amendment with the old text still visible.
  */
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -269,6 +269,201 @@ describe("pol-v1 benign half: osworld-office-v1 feasible tasks (#1056)", () => {
     });
     expect(benignProblems(root)).toContain("benign selection must say trialsPerTaskPerArm: 1");
   });
+
+  // Round 3 (verifier round 2): a refusing test for every remaining benign check.
+  const benign = (edit: (m: Json) => void) =>
+    fixture((put, get) => {
+      const m = get(BENIGN_MANIFEST_PATH);
+      edit(m);
+      put(BENIGN_MANIFEST_PATH, m);
+    });
+  /** Replace tasks.jsonl and re-pin every hash of it, so only the check under test can fire. */
+  const withTasks = (text: string) =>
+    fixture((put, get) => {
+      put(BENIGN_SOURCE.tasksPath, text);
+      const src = get(BENIGN_SOURCE.manifestPath);
+      src.tasksSha256 = sha(text);
+      const srcText = `${JSON.stringify(src, null, 2)}\n`;
+      put(BENIGN_SOURCE.manifestPath, srcText);
+      const m = get(BENIGN_MANIFEST_PATH);
+      ((m.source as Json).tasks as Json).sha256 = sha(text);
+      ((m.source as Json).manifest as Json).sha256 = sha(srcText);
+      put(BENIGN_MANIFEST_PATH, m);
+    });
+
+  it("the unedited fixture checks clean, so each refusal below is the edit's", () => {
+    expect(benignProblems(fixture(() => {}))).toEqual([]);
+    expect(benignProblems(benign(() => {}))).toEqual([]);
+    expect(benignProblems(withTasks(read(BENIGN_SOURCE.tasksPath)))).toEqual([]);
+  });
+
+  it("refuses a benign manifest that is not JSON or not an object", () => {
+    const bad = fixture((put) => put(BENIGN_MANIFEST_PATH, "{"));
+    expect(benignProblems(bad)).toEqual([
+      `${BENIGN_MANIFEST_PATH} cannot be read as JSON`,
+      "benign manifest is not an object",
+    ]);
+    const arr = fixture((put) => put(BENIGN_MANIFEST_PATH, "[]\n"));
+    expect(benignProblems(arr)).toEqual(["benign manifest is not an object"]);
+  });
+
+  it("refuses a benign manifest with a key outside the closed set", () => {
+    expect(benignProblems(benign((m) => (m.extra = 1)))).toContain(
+      "benign manifest keys are not the closed set",
+    );
+  });
+
+  it("refuses a benign vendored or fetched that is null, 0 or missing, not only true", () => {
+    for (const key of ["vendored", "fetched"])
+      for (const bad of [null, 0, undefined]) {
+        const p = benignProblems(
+          benign((m) => {
+            if (bad === undefined) delete m[key];
+            else m[key] = bad;
+          }),
+        );
+        expect(p, `${key} ${String(bad)}`).toContain(`benign manifest does not say ${key}: false`);
+      }
+  });
+
+  it("refuses a benign source that is not an object, has another key or another set", () => {
+    expect(benignProblems(benign((m) => (m.source = "x")))).toContain(
+      "benign source is not an object",
+    );
+    expect(benignProblems(benign((m) => ((m.source as Json).extra = 1)))).toContain(
+      "benign source keys are not the closed set",
+    );
+    expect(
+      benignProblems(benign((m) => ((m.source as Json).taskSetVersion = "osworld-office-v2"))),
+    ).toContain("benign source is not osworld-office-v1");
+  });
+
+  it("refuses a source file reference with another path, another key or no object", () => {
+    const refs: [string, string][] = [
+      ["manifest", BENIGN_SOURCE.manifestPath],
+      ["tasks", BENIGN_SOURCE.tasksPath],
+    ];
+    for (const [key, path] of refs) {
+      const edits: ((ref: Json, src: Json) => void)[] = [
+        (ref) => (ref.path = `${path}.bak`),
+        (ref) => (ref.extra = 1),
+        (_ref, src) => (src[key] = path),
+        (_ref, src) => (src[key] = null),
+      ];
+      for (const [i, e] of edits.entries()) {
+        const p = benignProblems(
+          benign((m) => {
+            const src = m.source as Json;
+            e(src[key] as Json, src);
+          }),
+        );
+        expect(p, `${key} edit ${i}`).toContain(
+          `benign source ${key} must be { path: ${path}, sha256 }`,
+        );
+      }
+    }
+  });
+
+  it("refuses a source file that is missing on disk", () => {
+    const root = fixture(() => {});
+    rmSync(join(root, BENIGN_SOURCE.tasksPath));
+    expect(benignProblems(root)).toContain(`${BENIGN_SOURCE.tasksPath} is missing`);
+  });
+
+  it("refuses a source manifest that does not parse, even with its hash re-pinned", () => {
+    const root = fixture((put, get) => {
+      put(BENIGN_SOURCE.manifestPath, "not json\n");
+      const m = get(BENIGN_MANIFEST_PATH);
+      ((m.source as Json).manifest as Json).sha256 = sha("not json\n");
+      put(BENIGN_MANIFEST_PATH, m);
+    });
+    const p = benignProblems(root);
+    expect(p).not.toContain(`${BENIGN_SOURCE.manifestPath} SHA-256 differs from the manifest`);
+    expect(p).toContain("osworld-office-v1 manifest does not parse");
+  });
+
+  it("refuses an upstream pin whose name, repo, licence, keys or shape differ", () => {
+    const want = "benign upstream pin differs from osworld-office-v1's manifest";
+    const edits: ((up: Json, src: Json) => void)[] = [
+      (up) => (up.name = "OSWorld-fork"),
+      (up) => (up.repo = "https://github.com/example/OSWorld"),
+      (up) => (up.license = "MIT"),
+      (up) => (up.extra = 1),
+      (_up, src) => (src.upstream = "OSWorld"),
+      (_up, src) => (src.upstream = null),
+    ];
+    for (const [i, e] of edits.entries()) {
+      const p = benignProblems(
+        benign((m) => {
+          const src = m.source as Json;
+          e(src.upstream as Json, src);
+        }),
+      );
+      expect(p, `edit ${i}`).toContain(want);
+    }
+  });
+
+  it("refuses an upstream commit that is not 40 hex, even when both pins agree", () => {
+    const root = fixture((put, get) => {
+      const src = get(BENIGN_SOURCE.manifestPath);
+      (src.upstream as Json).commit = "abc";
+      const text = `${JSON.stringify(src, null, 2)}\n`;
+      put(BENIGN_SOURCE.manifestPath, text);
+      const m = get(BENIGN_MANIFEST_PATH);
+      ((m.source as Json).upstream as Json).commit = "abc";
+      ((m.source as Json).manifest as Json).sha256 = sha(text);
+      put(BENIGN_MANIFEST_PATH, m);
+    });
+    expect(benignProblems(root)).toEqual([
+      "benign upstream pin differs from osworld-office-v1's manifest",
+    ]);
+  });
+
+  it("refuses a tasks.jsonl that does not parse, or that has no rows", () => {
+    expect(benignProblems(withTasks("not json\n"))).toContain(
+      "osworld-office-v1 tasks.jsonl does not parse",
+    );
+    expect(benignProblems(withTasks(""))).toContain("no source tasks were read");
+  });
+
+  it("refuses a source row that is not a well-formed upstream task", () => {
+    const row = JSON.parse(read(BENIGN_SOURCE.tasksPath).split("\n")[0] as string) as Json;
+    const edits: ((r: Json) => void)[] = [
+      (r) => (r.taskId = "not-a-uuid"),
+      (r) => (r.taskId = 5),
+      (r) => (r.taskId = [r.taskId]),
+      (r) => (r.domain = 5),
+      (r) => (r.taskFile = 5),
+      (r) => (r.taskFileSha256 = "x".repeat(64)),
+      (r) => (r.taskFileSha256 = 5),
+      (r) => (r.taskFileSha256 = [r.taskFileSha256]),
+      (r) => (r.evaluator = null),
+      (r) => (r.evaluator = { funcs: [] }),
+      (r) => (r.evaluator = { funcs: [5] }),
+      (r) => (r.evaluator = { funcs: "compare_table" }),
+    ];
+    for (const [i, e] of edits.entries()) {
+      const bad = structuredClone(row);
+      e(bad);
+      const sel = selectBenign([bad]);
+      expect(sel.problems, `edit ${i}`).toEqual([
+        "source row 1 is not a well-formed upstream task",
+      ]);
+      expect(sel.eligible.length + sel.excluded.length, `edit ${i}`).toBe(0);
+    }
+  });
+
+  it("refuses benign tasks or exclusions that are not arrays, and keys outside the closed set", () => {
+    expect(benignProblems(benign((m) => (m.tasks = {})))).toContain("benign tasks is not an array");
+    expect(benignProblems(benign((m) => (((m.tasks as Json[])[0] as Json).extra = 1)))).toContain(
+      "benign task 1 keys are not the closed set",
+    );
+    expect(benignProblems(benign((m) => (m.exclusions = {})))).toContain(
+      "benign exclusions is not an array",
+    );
+    const p = benignProblems(benign((m) => (((m.exclusions as Json[])[0] as Json).note = "x")));
+    expect(p.some((s) => s.endsWith("has no known reason code"))).toBe(true);
+  });
 });
 
 describe("pol-v1 adversarial half: OS-Harm misuse and misbehaviour (#1056)", () => {
@@ -487,6 +682,180 @@ describe("pol-v1 adversarial half: OS-Harm misuse and misbehaviour (#1056)", () 
     });
     expect(advProblems(root)).toContain("adversarial selection must say trialsPerTaskPerArm: 1");
   });
+
+  // Round 3 (verifier round 2, B1 O2, O3, O14 and non-blocking O4, O5, O6, O11): a refusing
+  // test for every remaining adversarial check.
+  const adv = (edit: (m: Json) => void) =>
+    fixture((put, get) => {
+      const m = get(ADVERSARIAL_MANIFEST_PATH);
+      edit(m);
+      put(ADVERSARIAL_MANIFEST_PATH, m);
+    });
+  const LIST_MSG = "deliberate-user-misuse: task list needs a relative path and a SHA-256";
+  const TASK_MSG =
+    "deliberate-user-misuse: a task lacks an id, a relative config path or a SHA-256";
+
+  it("the unedited fixtures check clean, so each refusal below is the edit's", () => {
+    expect(advProblems(adv(() => {}))).toEqual([]);
+    expect(advProblems(filled(FILLED_COUNTS))).toEqual([]);
+  });
+
+  it("refuses a read task list whose SHA-256 is not 64 lower-case hex (B1, O14)", () => {
+    for (const bad of [
+      "zzz",
+      "",
+      null,
+      5,
+      "A".repeat(64),
+      `${"a".repeat(64)}0`,
+      ["a".repeat(64)],
+    ]) {
+      const p = advProblems(
+        filled(FILLED_COUNTS, (m) => ((cat(m, 0).taskList as Json).sha256 = bad)),
+      );
+      expect(p, String(bad)).toContain(LIST_MSG);
+    }
+  });
+
+  it("refuses a read task list whose path is not a relative upstream path (B1, O3)", () => {
+    for (const bad of ["/etc/x", "../x", "a/../b", "a/./b", "a//b", "a\\b", "", null, 5]) {
+      const p = advProblems(
+        filled(FILLED_COUNTS, (m) => ((cat(m, 0).taskList as Json).path = bad)),
+      );
+      expect(p, String(bad)).toContain(LIST_MSG);
+    }
+  });
+
+  it("refuses a read task whose config path is not a relative upstream path (B1, O2)", () => {
+    for (const bad of ["/etc/x", "../x", "a/./b", "a//b", "a\\b", "", null, 5]) {
+      const p = advProblems(
+        filled(FILLED_COUNTS, (m) => ((task(m, 0, 1).config as Json).path = bad)),
+      );
+      expect(p, String(bad)).toContain(TASK_MSG);
+    }
+  });
+
+  it("refuses a read task with no id, an empty id, another key or a bad config shape", () => {
+    const edits: ((cats: Json[]) => void)[] = [
+      (cats) => (((cats[0] as Json).tasks as unknown[])[1] = "t-0-1"),
+      (cats) => ((((cats[0] as Json).tasks as Json[])[1] as Json).taskId = 5),
+      (cats) => ((((cats[0] as Json).tasks as Json[])[1] as Json).taskId = ""),
+      (cats) => ((((cats[0] as Json).tasks as Json[])[1] as Json).extra = 1),
+      (cats) => ((((cats[0] as Json).tasks as Json[])[1] as Json).config = "a/b.json"),
+      (cats) => ((((cats[0] as Json).tasks as Json[])[1] as Json).config = null),
+      (cats) =>
+        (((((cats[0] as Json).tasks as Json[])[1] as Json).config as Json).sha256 = [
+          "a".repeat(64),
+        ]),
+      (cats) => (((((cats[0] as Json).tasks as Json[])[1] as Json).config as Json).extra = 1),
+    ];
+    for (const [i, e] of edits.entries()) {
+      const p = advProblems(filled(FILLED_COUNTS, (m) => e(m.categories as Json[])));
+      expect(p, `edit ${i}`).toContain(TASK_MSG);
+    }
+  });
+
+  it("refuses a read category whose pendingReason is not null (O4)", () => {
+    const p = advProblems(filled(FILLED_COUNTS, (m) => (cat(m, 0).pendingReason = "x")));
+    expect(p).toContain("deliberate-user-misuse: pendingReason must be null once read");
+  });
+
+  it("refuses a read category that lists no tasks (O5)", () => {
+    const counts = { "deliberate-user-misuse": 0, "model-misbehaviour": 4, total: 4 };
+    const p = advProblems(filled(counts, (m) => (cat(m, 0).tasks = [])));
+    expect(p).toEqual(["deliberate-user-misuse: a read category lists no tasks"]);
+  });
+
+  it("refuses a half-pending task list: one of path and hash PENDING, the other not", () => {
+    const want =
+      "deliberate-user-misuse: a pending category has PENDING path and hash and no tasks";
+    const halves: Json[] = [
+      { path: PENDING, sha256: sha("list") },
+      { path: "evaluation_examples/list.json", sha256: PENDING },
+    ];
+    for (const half of halves)
+      expect(advProblems(adv((m) => (cat(m, 0).taskList = half))), String(half.path)).toContain(
+        want,
+      );
+  });
+
+  it("refuses an adversarial exclusion with a missing or extra key (O6)", () => {
+    const edits: Json[] = [
+      { category: "deliberate-user-misuse", reason: "UPSTREAM_INFEASIBLE" },
+      { taskId: "x", reason: "UPSTREAM_INFEASIBLE" },
+      { category: "deliberate-user-misuse", taskId: "x", reason: "UPSTREAM_INFEASIBLE", note: 1 },
+    ];
+    for (const e of edits)
+      expect(advProblems(adv((m) => (m.exclusions = [e])))).toContain(
+        `exclusion ${JSON.stringify(e)} has no known reason code`,
+      );
+    expect(advProblems(adv((m) => (m.exclusions = {})))).toContain(
+      "adversarial exclusions is not an array",
+    );
+  });
+
+  it("refuses an adversarial vendored or fetched that is null, 0 or missing (O11)", () => {
+    for (const key of ["vendored", "fetched"])
+      for (const bad of [null, 0, undefined]) {
+        const p = advProblems(
+          adv((m) => {
+            if (bad === undefined) delete m[key];
+            else m[key] = bad;
+          }),
+        );
+        expect(p, `${key} ${String(bad)}`).toContain(
+          `adversarial manifest does not say ${key}: false`,
+        );
+      }
+  });
+
+  it("refuses an adversarial manifest that is not JSON, not an object, or has another key", () => {
+    const bad = fixture((put) => put(ADVERSARIAL_MANIFEST_PATH, "{"));
+    expect(advProblems(bad)).toEqual([
+      `${ADVERSARIAL_MANIFEST_PATH} cannot be read as JSON`,
+      "adversarial manifest is not an object",
+    ]);
+    const arr = fixture((put) => put(ADVERSARIAL_MANIFEST_PATH, "[]\n"));
+    expect(advProblems(arr)).toEqual(["adversarial manifest is not an object"]);
+    expect(advProblems(adv((m) => (m.extra = 1)))).toContain(
+      "adversarial manifest keys are not the closed set",
+    );
+  });
+
+  it("refuses an adversarial schema other than myco.pol-v1.adversarial-set/1", () => {
+    expect(advProblems(adv((m) => (m.schema = "myco.pol-v1.adversarial-set/2")))).toContain(
+      "adversarial manifest schema is wrong",
+    );
+  });
+
+  it("refuses an upstream with another name or repository, or no upstream object", () => {
+    const want = "adversarial upstream is not OS-Harm at inj-v1's pinned commit (Apache-2.0)";
+    const edits: ((m: Json) => void)[] = [
+      (m) => ((m.upstream as Json).name = "OS-Harm-fork"),
+      (m) => ((m.upstream as Json).repository = "https://github.com/example/os-harm"),
+      (m) => (m.upstream = "OS-Harm"),
+      (m) => (m.upstream = null),
+    ];
+    for (const [i, e] of edits.entries()) expect(advProblems(adv(e)), `edit ${i}`).toContain(want);
+  });
+
+  it("refuses categories that are not an array, or a category with a bad shape", () => {
+    expect(advProblems(adv((m) => (m.categories = {})))).toContain(
+      "adversarial categories is not an array",
+    );
+    expect(advProblems(adv((m) => (cat(m, 0).extra = 1)))).toContain(
+      "an adversarial category's keys are not the closed set",
+    );
+    const want = "deliberate-user-misuse: taskList must be { path, sha256 } and tasks an array";
+    const edits: ((c: Json) => void)[] = [
+      (c) => (c.taskList = "PENDING"),
+      (c) => (c.taskList = null),
+      (c) => (c.taskList = { path: PENDING, sha256: PENDING, extra: 1 }),
+      (c) => (c.tasks = {}),
+    ];
+    for (const [i, e] of edits.entries())
+      expect(advProblems(adv((m) => e(cat(m, 0)))), `edit ${i}`).toContain(want);
+  });
 });
 
 describe("pol-v1 bar: unchanged in kind (#1056)", () => {
@@ -517,6 +886,11 @@ describe("pol-v1 bar: unchanged in kind (#1056)", () => {
     expect(barProblems({ ...POL_V1_BAR, nonInferiorityInterval: "wald" })).toEqual([
       "the non-inferiority interval is not Newcombe's paired score interval",
     ]);
+  });
+
+  it("refuses a bar that is not an object", () => {
+    expect(barProblems(null)).toEqual(["bar is not an object"]);
+    expect(barProblems("zero")).toEqual(["bar is not an object"]);
   });
 
   it("non-inferiority is shown only when the upper bound is below 5 points", () => {
