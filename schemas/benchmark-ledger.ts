@@ -154,6 +154,12 @@ export const benchmarkArmRowSchema: JsonSchema = {
              * R1 evidence runs keep it "off" unless the lead rules otherwise.
              */
             corrections: { type: "string", enum: ["off", "on"] },
+            /**
+             * #588 (demo spec §1.4): the trial ran with checkpointed mid-run capture, so its
+             * mid-run gate calls could be decided. Written only when "on"; absent means off.
+             * A row recorded "on" is never R1 or A/B evidence (`checkpointsOnError`).
+             */
+            captureCheckpoints: { type: "string", enum: ["off", "on"] },
           },
         },
       ],
