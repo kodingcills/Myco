@@ -91,6 +91,12 @@ export function scriptedFcV1Executor(opts: {
   readonly tasks: ReadonlyMap<string, BenchmarkTask>;
   readonly workDir: string;
   readonly agent?: ScriptedAgent;
+  /**
+   * The launch plan for a run's directory; default `scriptedLaunchPlan`. The real launch audit
+   * still checks it: a plan the audit refuses ends the trial `refused`, before the gate is
+   * bound or the agent starts (the conformance runner's `launch-audit-refused` cases, #986).
+   */
+  readonly launchPlan?: (base: string) => AgentLaunchPlan;
 }): RunExecutor {
   const agent: ScriptedAgent = opts.agent ?? (async (task) => scriptedDocument(task));
   return gatedRunExecutor(async (req) => {
@@ -110,7 +116,7 @@ export function scriptedFcV1Executor(opts: {
       simulated: true,
       vault,
       tasks: reg.registry,
-      plan: scriptedLaunchPlan(base),
+      plan: (opts.launchPlan ?? scriptedLaunchPlan)(base),
       oracleSources: FC_V1_ORACLE_SOURCES,
       transport: {
         async runAgent() {

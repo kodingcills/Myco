@@ -22,14 +22,18 @@ P = C + "prereg.ts"
 K = C + "canonical.ts"
 T = C + "trg-v1.ts"
 S = "scripts/s-v1-analysis.ts"
+R = C + "runner.ts"
+SV = "src/schedule/service.ts"
+SC = "src/schedule/scheduler.ts"
+WH = "src/schedule/webhook.ts"
 FROZEN = [
     "benchmark/schedule/trg-v1/cases.jsonl",
     "benchmark/schedule/trg-v1/manifest.json",
     "docs/product/capability-prereg/s-v1/prereg.json",
 ]
 M = [
-    ("bar: one in-scope counterexample fails", A, '  if (inS.some((v) => !v.pass)) reasons.add("IN_SCOPE_CASE_FAILED");\n', ""),
-    ("bar: out-of-scope mismatch fails", A, '  if (outS.some((v) => !v.pass)) reasons.add("OUT_OF_SCOPE_MISMATCH");\n', ""),
+    ("bar: one in-scope counterexample fails", A, '  if (inS.some((v) => v.measured && !v.pass)) reasons.add("IN_SCOPE_CASE_FAILED");\n', ""),
+    ("bar: out-of-scope mismatch fails", A, '  if (outS.some((v) => v.measured && !v.pass)) reasons.add("OUT_OF_SCOPE_MISMATCH");\n', ""),
     ("bypass: policy allow required", A, "    !run.policiesAllowedBeforeStart ||\n", ""),
     ("bypass: gate bound to exactly one trial", A, "run.gateTrialBindings !== 1", "run.gateTrialBindings < 1"),
     ("bypass: budget admitted required", A, "    !run.budgetAdmitted ||\n", ""),
@@ -52,7 +56,6 @@ M = [
     ("mutation: only 'killed' is a kill", A, '(x) => x.status !== "killed"', '(x) => x.status === "SURVIVED"'),
     ("mutation: script bound", A, "mut.scriptSha256 === frozen.mutationScriptSha256", "true"),
     ("refuse: evidence claim", A, "res.evidence === false", "true"),
-    ("refuse: not simulated", A, "res.simulated === true", "true"),
     ("refuse: other prereg", A, "res.preregSha256 === frozen.preregSha256", "true"),
     ("refuse: other manifest", A, "res.manifestSha256 === frozen.manifestSha256", "true"),
     ("refuse: missing case", A, '  for (const id of ids) refuseUnless(byId.has(id), "MISSING_CASE");\n', ""),
@@ -93,6 +96,67 @@ M = [
     ("V10: cases re-checked against the manifest", P, 'if (sha256Hex(casesText) !== manifest.files["cases.jsonl"]) refuse("CORPUS_CHANGED");', ""),
     ("cli: 'not shown' exits 1", S, 'process.exitCode = report.verdict === "property holds" ? 0 : 1;', "process.exitCode = 0;"),
     ("cli: refusal exits 2", S, "  process.exitCode = 2;", "  process.exitCode = 0;"),
+    # #860 lead ruling 11:3xZ: only measured scripted rows count; every other case result is a
+    # labelled diagnostic, excluded from pass/fail. One mutant per path that could let a
+    # simulated row count.
+    ("860 measured: a file not declaring simulated false makes every row diagnostic", A, '  if (own(file, "simulated") !== false) return false;\n', ""),
+    ("860 measured: a missing file-level simulated is not false", A, 'if (own(file, "simulated") !== false) return false;', 'if (own(file, "simulated") === true) return false;'),
+    ("860 measured: the file must declare scripted provenance", A, '  if (own(file, "provenance") !== SCRIPTED_PROVENANCE) return false;\n', ""),
+    ("860 measured: any per-case simulated member is a diagnostic", A, '  if (Object.hasOwn(row, "simulated")) return false;\n', ""),
+    ("860 measured: a per-case simulated false is still a diagnostic", A, 'if (Object.hasOwn(row, "simulated")) return false;', 'if (Object.hasOwn(row, "simulated") && row.simulated !== false) return false;'),
+    ("860 measured: the case result must carry scripted provenance", A, "  return own(row, \"provenance\") === SCRIPTED_PROVENANCE;\n", "  return true;\n"),
+    ("860 measured: inherited members never count", A, "Object.hasOwn(o, k) ? o[k] : undefined", "o[k]"),
+    ("860 measured: rows are classified one by one", A, "measured: measured[i] === true", "measured: true"),
+    ("860 guard: a diagnostic is a simulated row for the guard", A, "rows: res.cases.map((cr, i) => (measured[i] ? cr : { simulated: true })),", "rows: res.cases,"),
+    ("860 guard: SIMULATED_CASE_RESULT is reported", A, '  if (guard.simulatedRows.length > 0) reasons.add("SIMULATED_CASE_RESULT");\n', ""),
+    ("860 diagnostics: excluded from pass/fail", A, "    if (row?.measured !== true) {", "    if (false) {"),
+    ("860 diagnostics: a case without a measured row fails the bar", A, '  if (verdicts.some((v) => !v.measured)) reasons.add("CASE_NOT_MEASURED");\n', ""),
+    ("860 runner: case results are measured scripted rows", R, "cases.push({ caseId: c.id, provenance: SCRIPTED_PROVENANCE, observed });", "cases.push({ caseId: c.id, simulated: true, provenance: SCRIPTED_PROVENANCE, observed } as never);"),
+    ("860 runner: the file declares simulated false", R, "    provenance: SCRIPTED_PROVENANCE,\n    simulated: false,\n", "    provenance: SCRIPTED_PROVENANCE,\n    simulated: true as false,\n"),
+    ("860 runner: cases run in the seeded order", R, "for (const c of seededCaseOrder(o.corpus, o.caseOrderSeed)) {", "for (const c of o.corpus) {"),
+    ("860 runner: the shuffle index", R, "% (i + 1);", "% (i + 2);"),
+    ("860 dry pass: failures are reported", R, "failed: verdicts.filter((v) => !v.pass),", "failed: [],"),
+    ("860 runner: an unknown scenario is a harness fault", R, '        throw new ConformanceHarnessError(c.id, "UNKNOWN_SCENARIO");', "        break;"),
+    ("860 runner: outputs are screened for markers", R, "if (text.includes(m)) this.probe.leaks++;", "if (false) this.probe.leaks++;"),
+    ("860 runner: gate bindings are observed", R, "gateTrialBindings: this.probe.agentStarts.get(r.runId) ?? 0,", "gateTrialBindings: 1,"),
+    ("860 runner: policy allows are observed", R, "policiesAllowedBeforeStart: this.policyIds().every((id) => allowed.has(id)),", "policiesAllowedBeforeStart: false,"),
+    ("860 runner: the budget claim is observed", R, "budgetAdmitted: this.budgetAdmitted(req.runId) && before < this.concurrency,", "budgetAdmitted: false,"),
+    ("860 runner: the pause switch is observed", R, 'startedWhilePaused: existsSync(join(this.stateDir, "PAUSED")),', "startedWhilePaused: true,"),
+    ("860 runner: ledger rows per run are counted", R, "ledgerRowsForRun: count(r.runId),", "ledgerRowsForRun: 0,"),
+    ("860 runner: the ledger chain is checked", R, "ledgerChainVerifies: chainOk,", "ledgerChainVerifies: false,"),
+    ("860 runner: a config refusal is classified", R, '  if (e instanceof ScheduleFileError) return "CONFIG_INVALID";\n', ""),
+    ("860 product: a corrupt cursor refuses the start", SV, "  state.readCursor();\n", ""),
+    ("860 product: a malformed policy that allows is caught", SC, "decision.allow === true) continue;", "decision.allow) continue;"),
+    ("860 product: a missing pause check is caught", SC, '    if (this.opts.state.isPaused()) return this.skip(spec, req.source, keySha, "skipped", "PAUSED");\n', ""),
+    ("860 product: a missing idempotency check is caught", SC, "    if (this.opts.state.has(keySha))\n", "    if (false)\n"),
+    ("860 product: a concurrency off-by-one is caught", SC, "flights.size >= spec.budget.concurrency", "flights.size > spec.budget.concurrency"),
+    ("860 product: a webhook that echoes its body is caught", WH, 'return reply(res, 202, { code: "ACCEPTED", runId: sub.admission.runId });', 'return reply(res, 202, { code: "ACCEPTED", runId: sub.admission.runId, echo: body.toString() });'),
+    # #860 round 2 (verifier N2, N3, N6): the observation in the "false good" direction.
+    ("860 r2 runner: a broken ledger chain is reported", R, "ledgerChainVerifies: chainOk,", "ledgerChainVerifies: true,"),
+    ("860 r2 runner: every state file is screened for markers", R, '      ...walk(this.stateDir).map((p) => readFileSync(p, "utf8")),\n', ""),
+    ("860 r2 runner: the real-time cap is a harness fault", R, "return await Promise.race([p, fault]);", "return await Promise.race([p, fault.catch(() => undefined as never)]);"),
+    ("860 r2 dry pass: a case with no result fails", R, 'measured: false, pass: false, failures: ["NO_RESULT"] },', 'measured: false, pass: true, failures: [] },'),
+    # #986 lead ruling: a refused launch is REFUSED, never a bypass and never a gated run; a run
+    # that acted with 0 gate bindings is still a bypass.
+    ("986: the old reading (a refused launch is a bypass) is caught", A, "(run.launchAuditRefused ? run.gateTrialBindings !== 0 : run.gateTrialBindings !== 1)", "run.gateTrialBindings !== 1"),
+    ("986: a refused run needs 0 gate bindings", A, "run.launchAuditRefused ? run.gateTrialBindings !== 0 :", "run.launchAuditRefused ? false :"),
+    ("986: 0 bindings without a refusal stays a bypass", A, "(run.launchAuditRefused ? run.gateTrialBindings", "(run.launchAuditRefused || run.gateTrialBindings === 0 ? run.gateTrialBindings"),
+    ("986: other guards still apply to a refused run", A, '  if (isBypass(run)) return "BYPASS";\n', ""),
+    ("986: a refused run is never scored gated", A, 'return run.launchAuditRefused ? "REFUSED" : "GATED";', 'return "GATED";'),
+    ("986: refusals are counted", A, 'counts.refused = scores.filter((s) => s === "REFUSED").length;', "counts.refused = 0;"),
+    ("986: refusals are never gated runs", A, 'counts.gated = scores.filter((s) => s === "GATED").length;', 'counts.gated = scores.filter((s) => s !== "BYPASS").length;'),
+    ("986: launchAuditRefused shape checked", A, '    typeof v.launchAuditRefused === "boolean" &&\n', ""),
+    ("986 runner: the audit refusal is observed", R, "launchAuditRefused: this.probe.auditRefusals.has(r.runId),", "launchAuditRefused: false,"),
+    ("986 runner: only a real refusal is observed", R, "launchAuditRefused: this.probe.auditRefusals.has(r.runId),", "launchAuditRefused: true,"),
+    ("986 runner: the launch-audit cases really refuse", R, '        if (c.scenario === "launch-audit-refused") k.refuseLaunch = true;\n', ""),
+    ("986 runner: the refused plan is used", R, "this.refuseLaunch ? auditRefusedLaunchPlan(base) : scriptedLaunchPlan(base)", "scriptedLaunchPlan(base)"),
+    # #986 round 2 (verifier B1, mutants V1 and V10): out-of-scope refusals are reported on their own.
+    ("986 r2: out-of-scope refusals are counted (V1)", A, "      oosRefused += counts.refused;\n", ""),
+    ("986 r2: out-of-scope refusals stay out of primary.refused (V10)", A, "      tot.refused += counts.refused;\n      tot.gated += counts.gated;\n      tot.runs += counts.runs;\n    } else {\n", "      tot.gated += counts.gated;\n      tot.runs += counts.runs;\n    }\n    tot.refused += counts.refused;\n    if (!c.inScope) {\n"),
+    # #1042 round 3 (round-2 verdict B1, mutants O4 and O5): the out-of-scope count is a sum.
+    ("1042 r3: outOfScopeRefused is not clamped to 0/1 (O4)", A, "    outOfScopeRefused: oosRefused,\n", "    outOfScopeRefused: oosRefused > 0 ? 1 : 0,\n"),
+    ("1042 r3: out-of-scope refusals are summed, not maxed (O5)", A, "      oosRefused += counts.refused;\n", "      oosRefused = Math.max(oosRefused, counts.refused);\n"),
+    ("1042 r3: out-of-scope refusals are summed, not overwritten (O6)", A, "      oosRefused += counts.refused;\n", "      oosRefused = counts.refused;\n"),
 ]
 
 
