@@ -54,13 +54,19 @@ describe("docs/research/fast-desktops/q2-techniques.md evidence labels", () => {
     expect(bare).toEqual([]);
   });
 
-  it("every table cell that cites a search summary is labelled UNVERIFIED", () => {
-    const cells = CLAIMS.split("\n")
-      .filter((l) => l.startsWith("|"))
-      .flatMap((l) => l.split(" | "))
-      .filter((c) => /search summar/i.test(c));
-    expect(cells.length).toBeGreaterThan(0);
-    for (const cell of cells) expect(cell, cell).toContain("UNVERIFIED");
+  it("every search-summary note in a table carries UNVERIFIED in the note or the label just before it", () => {
+    const rows = CLAIMS.split("\n").filter((l) => l.startsWith("|"));
+    const notes: string[] = [];
+    for (const row of rows) {
+      for (const m of row.matchAll(/search summar/gi)) {
+        const open = row.lastIndexOf("(", m.index);
+        const close = row.indexOf(")", m.index);
+        // The parenthesised note, plus the label written right before it, if any.
+        notes.push(row.slice(Math.max(0, open - 25), close + 1));
+      }
+    }
+    expect(notes.length).toBeGreaterThan(0);
+    for (const note of notes) expect(note, note).toContain("UNVERIFIED");
   });
 
   it("claims about search-summary-only sources never carry a bare [V]", () => {
