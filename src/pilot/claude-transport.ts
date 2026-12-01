@@ -23,7 +23,8 @@
  *    SIGKILL after `killGraceMs` if the process is still there, and throws
  *    `HarnessFault("timeout")`;
  *  - reads the final `--output-format json` result and classifies it (`interpretResult`).
- *    Only a clean result (no error flag, subtype `success`, exit 0, no structured error) is
+ *    Only a clean result (no error flag, subtype `success`, exit 0, no structured error, no
+ *    reported `errors[]`) is
  *    the agent's outcome: the claim from the last line of the final message (`DONE` /
  *    `NOT DONE`, anything else is no claim) and the token usage; a clean result with no claim
  *    whose text names the usage quota is `usage-limit` instead. Everything else is a harness
