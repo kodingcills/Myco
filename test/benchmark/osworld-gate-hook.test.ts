@@ -846,7 +846,39 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         }
       });
 
-      it("B2 (#817): no unsandboxed fallback: when the sandbox cannot be built (no unshare, user namespaces refused, the runner's working directory is / or inside a bind, or holds the interpreter's prefix) the probe does not run and the desktop never sees the command; through the hook the re-verify turn still happens with the dump unavailable and the decision says why", () => {
+      it("R1/R4 (#989): from inside, the sandbox's seccomp filter refuses every socket family but AF_UNIX and AF_INET: AF_NETLINK, AF_VSOCK, AF_PACKET and AF_INET6 sockets and a netlink socketpair fail with EAFNOSUPPORT, io_uring_setup with EPERM, and the probe runs in seccomp filter mode; the same program without the sandbox opens a netlink socket", () => {
+        type Families = Record<string, string | number>;
+        const f = report.probeSocketFamilies as {
+          sandboxed: { status: string; reply: Families; served: number; groundOpened: string[] };
+          control: { exit: number; reply: Families };
+        };
+        const s = f.sandboxed;
+        expect(s.status).toBe("ok");
+        expect(s.served).toBe(0);
+        expect(s.groundOpened).toEqual([]);
+        // EAFNOSUPPORT (97) is the filter's: without it, a netlink socket opens inside the user
+        // and network namespace and an AF_PACKET one fails with EPERM (no CAP_NET_RAW).
+        expect(s.reply).toEqual({
+          netlink: "errno 97",
+          vsock: "errno 97",
+          packet: "errno 97",
+          inet6: "errno 97",
+          unix: "ok",
+          inet: "ok",
+          pairNetlink: "errno 97",
+          pairUnix: "ok",
+          ioUringSetup: "errno 1",
+          // SECCOMP_MODE_FILTER, read with prctl(PR_GET_SECCOMP) from inside.
+          seccompMode: 2,
+        });
+        // Control: the same program in a plain interpreter (no sandbox, no filter) opens a
+        // netlink socket, so the refusal above is the sandbox's.
+        expect(f.control.exit).toBe(0);
+        expect(f.control.reply.netlink).toBe("ok");
+        expect(f.control.reply.seccompMode).toBe(0);
+      });
+
+      it("B2 (#817): no unsandboxed fallback: when the sandbox cannot be built (no unshare, user namespaces refused, the seccomp filter not installable (#989), the runner's working directory is / or inside a bind, or holds the interpreter's prefix) the probe does not run and the desktop never sees the command; through the hook the re-verify turn still happens with the dump unavailable and the decision says why", () => {
         const u = report.isolationUnavailable as Record<
           string,
           { status: string; replied: boolean; served: number }
@@ -861,6 +893,8 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
         for (const name of [
           "noUnshare",
           "userNamespacesRefused",
+          // #989: the seccomp filter cannot be installed (an architecture it has no filter for).
+          "seccompFilterUnavailable",
           "runnerCwdIsRoot",
           "runnerCwdInsideUsr",
           "runnerCwdHoldsInterpreter",

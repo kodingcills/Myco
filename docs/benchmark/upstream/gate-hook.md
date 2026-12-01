@@ -142,15 +142,31 @@ boundary is the kernel's.
   `/lib`, `/lib32`, `/lib64`, `/libx32` (those present; top-level symlinks are recreated as
   symlinks) and the interpreter's own prefix; refuses (exit 87) if a bind would contain or lie
   inside the runner's working directory; pivots into the new root and detaches the old one; and
-  remounts the root read-only. It then moves the desktop connection to descriptor 3 and execs
-  the probe with `setpriv --no-new-privs --inh-caps=-all --bounding-set=-all` and `env -i`.
+  remounts the root read-only. It then moves the desktop connection to descriptor 3 and, with
+  `setpriv --no-new-privs --inh-caps=-all --bounding-set=-all` and `env -i`, starts the
+  interpreter on the setup's seccomp filter installer, which execs the probe once the filter is
+  in force.
+- **The seccomp filter** (#989; part of `SANDBOX_SETUP`, so covered by the same pin; standard
+  library only, `ctypes` inside the sandbox, never in the hook's process): the installer loads a
+  BPF program with `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER)`, confirms with
+  `prctl(PR_GET_SECCOMP)` that it is in force, prints the readiness line and only then execs the
+  probe interpreter. The filter is inherited by the probe and by any process it starts.
+  `socket(2)` and `socketpair(2)` succeed only for AF_UNIX and AF_INET; every other family
+  (AF_NETLINK, AF_VSOCK, AF_PACKET, AF_INET6 and the rest) fails with EAFNOSUPPORT.
+  `io_uring_setup`, `io_uring_enter` and `io_uring_register` fail with EPERM (io_uring can create
+  a socket without `socket(2)`). A system call through a foreign ABI (32-bit, x32) ends the
+  process. The probe creates no socket (it talks over descriptor 3); AF_UNIX and AF_INET stay
+  allowed so the namespaces' own refusals stay observable and tested from inside. If the filter
+  cannot be installed (an architecture other than x86_64 or aarch64, a kernel without seccomp),
+  the installer exits 87 before the readiness line: `isolation-unavailable`.
 - **What it leaves the probe:** a filesystem with no `/tmp`, `/home`, `/proc`, `/etc` or
   `/dev` and none of the runner's directories, so gold files, the evaluator configuration, the
   upstream cache (`cache/<task>` under the runner's working directory), `result.txt` and the
   fixtures do not exist for it; an empty network namespace (loopback down), so no TCP or UDP
   address of the host is reachable, not even the desktop's, nor any Unix socket by path or
-  abstract name; descriptor 3, a TCP connection to the desktop's server that the hook opened
-  before the launch, as its only channel; no capabilities (no mount, no chroot escape); its own
+  abstract name; no socket in any family but AF_UNIX and AF_INET (the seccomp filter), so no
+  netlink, vsock or packet socket; descriptor 3, a TCP connection to the desktop's server that
+  the hook opened before the launch, as its only channel; no capabilities (no mount, no chroot escape); its own
   PID namespace (no host process to signal or trace); an empty environment. This holds for
   whatever code runs in it, a process it starts included.
 - **Why this mechanism:** it is what the Linux fleet host has (util-linux, unprivileged user
@@ -160,11 +176,12 @@ boundary is the kernel's.
   alone would still see world-readable host files and the whole host network; a host-side proxy
   alone would leave the filesystem open.
 - **No fallback:** when the sandbox cannot be built (no `unshare`, user namespaces refused, a
-  bind overlapping the runner's working directory, any setup step failing), the probe does not
-  run. Its status is `isolation-unavailable`, the dump is unavailable (`DUMP_UNAVAILABLE`), and
-  `analyzePublicR1` refuses the self-check arm unless every arm-(c) row records that its probe
-  ran sandboxed (`selfCheckProbe`). The setup prints a readiness line just before it execs the
-  probe; without it the hook treats the run as not isolated.
+  bind overlapping the runner's working directory, the seccomp filter not installable, any setup
+  step failing), the probe does not run. Its status is `isolation-unavailable`, the dump is
+  unavailable (`DUMP_UNAVAILABLE`), and `analyzePublicR1` refuses the self-check arm unless every
+  arm-(c) row records that its probe ran sandboxed (`selfCheckProbe`). The filter's installer
+  prints a readiness line once the filter is in force, just before it execs the probe; without
+  it the hook treats the run as not isolated.
 - **What crosses in:** stdin carries one JSON object, `{host, port, script}`: the controller
   address (for the Host header) and the fixed command. The probe's argv is `-c` and its source
   only; it gets no path argument, object or handle.
@@ -304,15 +321,23 @@ of documents modified during the episode); the hook's own clock.
     and before it, with the SHA-256 pin bypassed and with the probe's audit hooks kept and
     removed: each fails on the namespaces, with the kernel's error as evidence, while the same
     programs without the sandbox read all three files and reach all three listeners;
-  - shows there is no fallback: no `unshare`, user namespaces refused, the runner's directory
-    `/`, inside `/usr` or holding the interpreter all give `isolation-unavailable`, the desktop
+  - checks the seccomp filter from inside (#989; a program inserted before the probe's first
+    statement): AF_NETLINK, AF_VSOCK, AF_PACKET and AF_INET6 sockets and a netlink socketpair
+    fail with EAFNOSUPPORT, `io_uring_setup` with EPERM, AF_UNIX and AF_INET sockets open, and
+    `prctl(PR_GET_SECCOMP)` reads filter mode; the same program without the sandbox opens a
+    netlink socket;
+  - shows there is no fallback: no `unshare`, user namespaces refused, the seccomp filter not
+    installable (a 32-bit personality, so an architecture the filter does not cover), the
+    runner's directory `/`, inside `/usr` or holding the interpreter all give
+    `isolation-unavailable`, the desktop
     never sees the command, and through the hook the re-verify turn still happens with the dump
     unavailable;
   - checks every real self-check run's sandboxed probe ran clean.
   `scripts/upstream-mutation-proof.sh` carries mutants that weaken the sandbox (no network
   namespace, no pivot, the runner's directory bound, capabilities kept, binds writable, the
-  overlap refusal dropped, an unsandboxed fallback, the readiness check dropped); each is
-  killed.
+  overlap refusal dropped, an unsandboxed fallback, the readiness check dropped; #989: no
+  seccomp filter, a filter that allows other families, misses `socketpair` or allows io_uring,
+  and an installer failure that runs the probe unfiltered); each is killed.
 - Defence in depth (round 4, 00:19Z): the probe's audit hooks. The test plants 17 reads and
   escapes right after the seal (opens of the gold file, the relative cache path and the score
   file, a listing, `import gc`, `import ctypes`, `import subprocess`, a traceback frame,
@@ -326,7 +351,8 @@ of documents modified during the episode); the hook's own clock.
   `os.rmdir(cwd)` and `os.getcwd()`, of `sys` only `sys.executable`, of `socket` only the one
   `socket.create_connection((host, port), timeout=CHECK_TIMEOUT_S)`); the sandbox's shape (the
   launcher's namespaces; the setup's tmpfs root, binds, overlap refusal, read-only remounts,
-  pivot, detach and capability drop; the hook never starting the probe interpreter itself);
+  pivot, detach and capability drop; the seccomp filter installed and checked before the probe
+  interpreter starts; the hook never starting the probe interpreter itself);
   that its host code names no environment, evaluator, task
   configuration, gold, fixture, oracle or score file, no host file or network access, and no
   introspection route (`__closure__`, `cell_contents`, `__globals__`, `__self__`, `__dict__`,
@@ -364,9 +390,9 @@ process, which holds the environment, and the handle holds the provider's addres
 change to that code could reach the environment, or weaken the sandbox, as a change to the
 runner itself could; it is held by the static check, the pins and review, not by a process
 boundary. Inside the sandbox, metadata calls (`os.stat`, `os.readlink`, `os.getcwd`) see only
-the sandbox's own filesystem. There is no seccomp filter, so socket families the kernel does
-not namespace (AF_VSOCK) are not blocked; they reach no host file and no host TCP, UDP or Unix
-address. The sandbox is tested in CI with user namespaces allowed; it has not yet been built on
+the sandbox's own filesystem. Socket families other than AF_UNIX and AF_INET are refused by the
+seccomp filter (#989); the filter's own architecture check (a 32-bit or x32 call ends the
+process) is not exercised by a test. The sandbox is tested in CI with user namespaces allowed; it has not yet been built on
 the trial host (follow-up), and until every self-check row records a sandboxed probe the
 analysis refuses the arm.
 

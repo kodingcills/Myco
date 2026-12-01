@@ -527,7 +527,8 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
    * statement after the constants and the guard functions installs its audit hook, both hooks
    * end in a denial, the seal comes before any request code, and it imports, calls and names
    * nothing else. The OS sandbox (#817) is checked for its shape too: the launcher's namespaces,
-   * the setup's pivot, detach, read-only remounts, overlap refusal and capability drop, and the
+   * the setup's pivot, detach, read-only remounts, overlap refusal and capability drop, the
+   * seccomp socket-family filter installed and checked before the probe starts (#989), and the
    * hook never starting the probe interpreter itself (no unsandboxed fallback).
    * The runtime half is test/benchmark/osworld-gate-hook.test.ts.
    */
@@ -554,7 +555,13 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
     "pivot_root . .old || fail",
     "umount -l /.old || fail",
     "mount -o remount,ro,nosuid,nodev / || fail",
-    'exec setpriv --no-new-privs --inh-caps=-all --bounding-set=-all -- env -i "$real" -I -S -B -c "$probe"',
+    // #989: the probe interpreter starts only through the seccomp filter's installer, which
+    // installs the socket-family filter, checks it is in force, and refuses (87) otherwise.
+    'exec setpriv --no-new-privs --inh-caps=-all --bounding-set=-all -- env -i "$real" -I -S -B -c "$filter" "$real" "$probe"',
+    "if prctl(22, 2, ctypes.addressof(fprog), 0, 0) != 0:",
+    "if prctl(21, 0, 0, 0, 0) != 2:",
+    'os.execv(real, [real, "-I", "-S", "-B", "-c", probe])',
+    "os._exit(87)",
   ];
   const sandboxProblems = (raw: string) => {
     const out: string[] = [];
@@ -753,6 +760,10 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
       ]);
       expect(plant("pivot_root . .old || fail\n", "")).toEqual([
         "SANDBOX_SETUP lacks pivot_root . .old || fail",
+      ]);
+      // #989: the probe started without the seccomp filter's installer.
+      expect(plant('-I -S -B -c "$filter" "$real" "$probe"', '-I -S -B -c "$probe"')).toEqual([
+        expect.stringContaining("SANDBOX_SETUP lacks exec setpriv"),
       ]);
       expect(
         plant(

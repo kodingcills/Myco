@@ -381,6 +381,7 @@ N1R4="catches a read of ground truth through a hard link into the home"
 INSIDE="from inside, the sandbox has no route to ground truth or another address"
 ROUTES="both #741 round-4 routes"
 FALLBACK="no unsandboxed fallback"
+FAMILIES="the sandbox's seccomp filter refuses every socket family"
 SEALED='# -- sealed: from here on only the controller socket is allowed --'
 DENIED='denied: [A-Za-z_.]+'
 if [ "$(uname -s)" = "Linux" ]; then
@@ -451,8 +452,10 @@ script = script + \"\\necho GOLD=%s\" % buf.raw[:n].decode()" "$TH" "$CLEAN_PROB
   # The harness holds an inheritable descriptor on the ground truth open during the launch.)
   run_mutant P3a-sandbox-inherits-descriptors "$H" 'close_fds=True, pass_fds=(fd,),' 'close_fds=True, pass_fds=(fd, *range(3, 64)),' "$TH" "$INSIDE"
   run_mutant P3b-setup-keeps-the-original-descriptor "$H" 'eval "exec 3<&$fd $fd<&-"' 'eval "exec 3<&$fd"' "$TH" "$INSIDE"
-  run_mutant P4-probe-gets-a-path-argument "$H" '-I -S -B -c "$probe"' '-I -S -B -c "$probe" "$runner"' "$TH" "$INSIDE"
-  run_mutant P5-probe-not-isolated "$H" '-I -S -B -c "$probe"' '-S -B -c "$probe"' "$TH" "$INSIDE"
+  # (#989: the probe interpreter is now exec'd by the seccomp filter's installer, after the
+  # filter is in place; these two mutate that exec.)
+  run_mutant P4-probe-gets-a-path-argument "$H" '"-I", "-S", "-B", "-c", probe])' '"-I", "-S", "-B", "-c", probe, "/"])' "$TH" "$INSIDE"
+  run_mutant P5-probe-not-isolated "$H" '"-I", "-S", "-B", "-c", probe])' '"-S", "-B", "-c", probe])' "$TH" "$INSIDE"
   # The hooks (defence in depth): a seal that allows everything, no seal, a denial that exits 0.
   run_mutant P6-seal-allows-everything "$H" 'def seal(event, args):
 ' 'def seal(event, args):
@@ -490,6 +493,19 @@ mount -o remount,ro,nosuid,nodev / || fail
             or done.returncode in (SANDBOX_REFUSED_EXIT, 126, 127)):' '    if done.returncode in (SANDBOX_REFUSED_EXIT, 126, 127):' "$TH" "$FALLBACK"
   run_mutant S10-no-pid-namespace "$H" '"--net", "--pid", "--ipc",' '"--net", "--ipc",' "$TH" "$INSIDE"
   run_mutant S11-environment-not-cleared "$H" '-- env -i "$real"' '-- env "$real"' "$TH" "$INSIDE"
+  # #989: the seccomp socket-family filter. Each weakening must be killed by the inside-the-
+  # sandbox family check or the no-fallback case (not by a timeout or the SHA-256 pin: each runs
+  # only the behavioural test, and the evidence is the family the filter no longer refuses).
+  # S19 is the setup as it was before #989: no filter, the readiness line from bash.
+  run_mutant S19-no-seccomp-filter "$H" 'exec setpriv --no-new-privs --inh-caps=-all --bounding-set=-all -- env -i "$real" -I -S -B -c "$filter" "$real" "$probe"' 'echo MYCO_SANDBOX_READY >&2
+exec setpriv --no-new-privs --inh-caps=-all --bounding-set=-all -- env -i "$real" -I -S -B -c "$probe"' "$TH" "$FAMILIES" '\+ +"netlink": "ok"'
+  run_mutant S20-filter-allows-other-families "$H" '(0x15, 1, 0, 2), (0x06, 0, 0, eafnosupport),' '(0x15, 1, 0, 2), (0x06, 0, 0, allow),' "$TH" "$FAMILIES" '\+ +"netlink": "ok"'
+  run_mutant S21-filter-misses-socketpair "$H" '(0x15, 4, 0, pair),' '(0x15, 4, 0, 9999),' "$TH" "$FAMILIES" '\+ +"pairNetlink": "errno 95"'
+  run_mutant S22-filter-allows-io-uring "$H" '(0x15, 8, 0, 425),' '(0x15, 8, 0, 9425),' "$TH" "$FAMILIES" '\+ +"ioUringSetup": "ok"'
+  run_mutant S23-filter-failure-runs-unfiltered "$H" 'finally:
+    os._exit(87)' 'finally:
+    os.write(2, b"MYCO_SANDBOX_READY\n")
+    os.execv(sys.argv[1], [sys.argv[1], "-I", "-S", "-B", "-c", sys.argv[2]])' "$TH" "$FALLBACK" '\+ +"status": "ok"'
   # N1: a hard-linked read of ground truth in the dump (the verifier's form), killed by the
   # guest-side tripwire, not the hash; and the tripwire without its file watches.
   run_mutant N1a-dump-reads-hard-linked-ground "$H" 'files = changed()

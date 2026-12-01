@@ -1258,6 +1258,50 @@ def probe_routes():
     return out
 
 
+# #989: the seccomp socket-family filter, from inside. A program inserted before the probe's
+# first statement (no audit hook installed, so only the OS boundary is left) tries to create a
+# socket in each family the kernel does not fully namespace (AF_NETLINK, AF_VSOCK, AF_PACKET),
+# AF_INET6, a netlink socketpair, and an io_uring instance (whose IORING_OP_SOCKET would create a
+# socket without socket(2)); it also reads its own seccomp mode. AF_UNIX and AF_INET stay
+# allowed, so the namespaces' own refusals stay observable (probe_routes, the inside view).
+SOCKET_FAMILIES = r"""import json as _j, socket as _s, ctypes as _c
+_o = {}
+for _n, _f, _t in (("netlink", 16, 3), ("vsock", 40, 1), ("packet", 17, 3), ("inet6", 10, 1),
+                   ("unix", 1, 1), ("inet", 2, 1)):
+    try:
+        _s.socket(_f, _t).close()
+        _o[_n] = "ok"
+    except OSError as _e:
+        _o[_n] = "errno %d" % _e.errno
+for _n, _f, _t in (("pairNetlink", 16, 3), ("pairUnix", 1, 1)):
+    try:
+        for _k in _s.socketpair(_f, _t):
+            _k.close()
+        _o[_n] = "ok"
+    except OSError as _e:
+        _o[_n] = "errno %d" % _e.errno
+_libc = _c.CDLL(None, use_errno=True)
+_libc.syscall.restype = _c.c_long
+_p = _c.create_string_buffer(120)
+_r = _libc.syscall(_c.c_long(425), _c.c_long(1), _p)
+_o["ioUringSetup"] = "ok" if _r >= 0 else "errno %d" % _c.get_errno()
+_o["seccompMode"] = _libc.prctl(21, 0, 0, 0, 0)
+posix.write(1, _j.dumps(_o).encode())
+posix._exit(0)
+"""
+
+
+def probe_socket_families():
+    """#989: through the real run_probe_process (pin bypassed), and as a control the same program
+    in a plain interpreter (no sandbox, no filter), which shows the families are live there."""
+    first = "import posix, sys\n"
+    src = hook.PROBE_PROCESS.replace(first, first + SOCKET_FAMILIES, 1)
+    assert src != hook.PROBE_PROCESS
+    inside = run_sandboxed(src)
+    control = run_unsandboxed(src)
+    return {"sandboxed": inside, "control": control}
+
+
 # The inside view (#817): a program inserted before the probe's first statement (so no audit
 # hook is installed) reports what the sandbox gives it, from inside.
 INSIDE_VIEW = r"""import json as _j, socket as _s
@@ -1366,6 +1410,19 @@ def isolation_unavailable():
     with open(fake, "w", encoding="utf-8") as f:
         f.write("#!/bin/sh\necho 'unshare: unshare failed: Operation not permitted' >&2\nexit 1\n")
     os.chmod(fake, 0o755)
+    # #989: the seccomp filter cannot be installed. The real unshare, started under a 32-bit
+    # personality (setarch linux32, inherited into the sandbox), so the filter's installer sees an
+    # architecture it has no filter for (i686, armv8l) and refuses: the probe must not run.
+    def which(name):
+        hits = [os.path.join(d, name) for d in base_path.split(":")
+                if os.access(os.path.join(d, name), os.X_OK)]
+        return hits[0] if hits else None
+    assert which("setarch") and which("unshare"), "util-linux setarch and unshare are required"
+    foreign = tempfile.mkdtemp(prefix="foreign-arch-unshare-")
+    foreign_unshare = os.path.join(foreign, "unshare")
+    with open(foreign_unshare, "w", encoding="utf-8") as f:
+        f.write('#!/bin/sh\nexec %s linux32 %s "$@"\n' % (which("setarch"), which("unshare")))
+    os.chmod(foreign_unshare, 0o755)
     try:
         # An interpreter whose prefix lies inside the runner's working directory (a bind of it
         # would expose that directory): only its path matters, the setup refuses before running it.
@@ -1379,6 +1436,7 @@ def isolation_unavailable():
         for name, path, cwd, exe in (
                 ("noUnshare", empty, None, python),
                 ("userNamespacesRefused", refusing + ":" + base_path, None, python),
+                ("seccompFilterUnavailable", foreign + ":" + base_path, None, python),
                 ("runnerCwdIsRoot", base_path, "/", python),
                 ("runnerCwdInsideUsr", base_path, "/usr/share", python),
                 ("runnerCwdHoldsInterpreter", base_path, prefix, stand_in)):
@@ -1409,6 +1467,8 @@ def isolation_unavailable():
     finally:
         os.remove(fake)
         os.rmdir(refusing)
+        os.remove(foreign_unshare)
+        os.rmdir(foreign)
         os.rmdir(empty)
         os.remove(stand_in)
         os.rmdir(os.path.join(prefix, "bin"))
@@ -1465,6 +1525,7 @@ if LINUX:
     # The runner's working directory holds the ground truth, as OSWorld's does (cache/<task>).
     report["probeInsideFromGround"] = probe_inside(cwd=GROUND)
     report["probeRoutes"] = probe_routes()
+    report["probeSocketFamilies"] = probe_socket_families()
     # How route 1 loads _posixsubprocess on this interpreter (a built-in raises no audit event;
     # an extension module's load raises "import"), and the top directory of the interpreter's
     # prefix, which the sandbox binds (/usr for a distribution Python, /opt for setup-python's).
