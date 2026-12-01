@@ -33,15 +33,53 @@ Rules:
                         moved to new code after review.
   pin-comment           a SHA-pinned `uses:` line carries a trailing `# <version>`
                         comment, so a reviewer can see what the SHA is.
+  required-check-unique (#836) each required check name (`scripts/ci-required-checks.json`
+                        under --root, plus `attribution guard`) is reported by exactly
+                        one check run: one job, in one workflow file, in one matrix
+                        combination. Branch protection matches required checks by name,
+                        so a second job reporting a required name (a trivially green
+                        one, say) could stand in for the real one. Matrix expansions
+                        (values, `include`, `exclude`) and `${{ matrix.<key> }}` name
+                        templates are rendered (the key in any letter case, as GitHub
+                        reads it). Wherever the script cannot render a name exactly it
+                        fails closed: any other expression in a job name, a matrix key
+                        a combination does not hold, an expression whose end is not
+                        certain (one holding a quoted string runs to the last `}}`), and
+                        a matrix the script cannot resolve all match any text, and a job
+                        whose name could then render to a required name fails. Names
+                        compare case-insensitively, so a case variant also fails.
+                        (#1008) A job GitHub skips (a job-level `if`, a failed or
+                        skipped `need`) reports one check run before its matrix is
+                        applied, so a matrix job or a reusable call also counts for
+                        its skipped name: the bare name, the un-rendered name
+                        template, or ANY parts where neither is certain. Job ids,
+                        names and matrices are read with every plain scalar that
+                        YAML 1.1 (PyYAML) and YAML 1.2 (GitHub) read differently
+                        (`on`, `yes`, `010`, `1_000`, `1e3`, any float or
+                        timestamp) or that carries an explicit tag (`!` and `!!`
+                        alike, on a scalar, mapping or sequence) marked unsure, and
+                        a mapping with a duplicate key gets an unsure key; an unsure
+                        name, job id or key under `jobs:` matches any text and an
+                        unsure matrix is unresolvable. A matrix with a key that is
+                        not text or a value that is a mapping or a list is
+                        unresolvable, scalar values that a comparison could
+                        confuse (`1` and `true`) make it unresolvable, and a
+                        values suffix holding an empty or null value matches any
+                        text after the name. A workflow holding a character only
+                        YAML 1.1 reads as a line break (U+0085, U+2028, U+2029)
+                        could report any name.
 
 Exit 0 with `CI HYGIENE OK: ...` when there is no violation, 1 with
 `CI HYGIENE FAILED: <n> violations` otherwise, and 2 when there is nothing to check
-(no workflow file) or a file does not parse.
+(no workflow file), a file does not parse, or the required-check list is missing or
+malformed.
 """
 
 from __future__ import annotations
 
 import argparse
+import itertools
+import json
 import os
 import re
 import sys
@@ -57,6 +95,130 @@ SHA_PIN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[^@\s]+)?@[0-9a-f]{40}$
 DOCKER_PIN = re.compile(r"^docker://[^@\s]+@sha256:[0-9a-f]{64}$")
 USES_LINE = re.compile(r"^\s*(-\s+)?uses:\s*['\"]?([^\s'\"#]+)['\"]?\s*(#.*)?$")
 READ_ONLY = {"read", "none"}
+
+# The required-check list ci.yml's checks come from (scripts/ci-required-green.ts and
+# test/ci-hygiene/test_ci_plan.py read it too), and the sixth required check, which
+# attribution-guard.yml reports.
+REQUIRED_CHECKS_FILE = os.path.join("scripts", "ci-required-checks.json")
+EXTRA_REQUIRED = ("attribution guard",)
+# GitHub's context names ignore letter case: `Matrix.OS` reads `matrix.os`.
+MATRIX_REF = re.compile(r"^\s*matrix\.([A-Za-z0-9_-]+)\s*$", re.IGNORECASE)
+# One unresolved part of a job name: it could render to any text.
+ANY = object()
+# Characters YAML 1.1 (PyYAML) reads as line breaks and YAML 1.2 does not.
+YAML11_ONLY_BREAKS = (chr(0x85), chr(0x2028), chr(0x2029))
+
+
+@dataclass(frozen=True)
+class Unsure:
+    """(#1008) A plain scalar whose reading is not certain: YAML 1.1 (PyYAML) and YAML 1.2
+    (GitHub's parser) read it differently, it is a number whose rendering is not certain
+    (a float, `-0`, `+1`, a leading zero, 15 digits or more), or it carries an explicit tag."""
+
+    text: str
+
+    def __str__(self) -> str:
+        return self.text
+
+
+UNSURE_TAG = "tag:myco.invalid,2026:unsure"
+_STR, _BOOL, _NULL, _INT, _FLOAT = (f"tag:yaml.org,2002:{t}" for t in ("str", "bool", "null", "int", "float"))
+# The YAML 1.2 core schema, which GitHub's workflow parser follows for plain scalars.
+_CORE12 = (
+    (_NULL, re.compile(r"^(?:~|null|Null|NULL|)$")),
+    (_BOOL, re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")),
+    (_INT, re.compile(r"^(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$")),
+    (_FLOAT, re.compile(r"^(?:[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?"
+                        r"|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$")),
+)
+# An integer both readings agree on and that renders as written.
+_CANON_INT = re.compile(r"^(?:0|-?[1-9][0-9]{0,13})$")
+
+
+def core12_tag(value: str) -> str:
+    return next((tag for tag, rx in _CORE12 if rx.match(value)), _STR)
+
+
+class Yaml12SureLoader(yaml.SafeLoader):
+    """Reads plain scalars only where YAML 1.1 and YAML 1.2 agree; any other plain scalar,
+    and any scalar with an explicit tag, becomes `Unsure`."""
+
+    def resolve(self, kind, value, implicit):
+        tag = super().resolve(kind, value, implicit)
+        if kind is not yaml.ScalarNode or not implicit[0]:
+            return tag
+        if tag != core12_tag(value):
+            return UNSURE_TAG
+        if tag in (_STR, _BOOL, _NULL) or (tag == _INT and _CANON_INT.match(value)):
+            return tag
+        return UNSURE_TAG
+
+    # Any explicit tag, the non-specific `!` included, makes the node unsure. PyYAML resolves
+    # `! "true"` as the boolean true, where YAML 1.2 reads the text `true` (round-2 D1); a
+    # tagged mapping or sequence (`!!omap`, `!!set`, `!`) has no reading this checker trusts.
+    def compose_scalar_node(self, anchor):
+        return self._mark_tagged(super().compose_scalar_node, anchor)
+
+    def compose_sequence_node(self, anchor):
+        return self._mark_tagged(super().compose_sequence_node, anchor)
+
+    def compose_mapping_node(self, anchor):
+        return self._mark_tagged(super().compose_mapping_node, anchor)
+
+    def _mark_tagged(self, compose, anchor):
+        explicit = self.peek_event().tag is not None
+        node = compose(anchor)
+        if explicit:
+            node.tag = UNSURE_TAG
+        return node
+
+    def construct_mapping(self, node, deep=False):
+        """A mapping with a duplicate key (PyYAML keeps the last one; `1` and `true` collide
+        in a Python dict too) gets an `Unsure` key, so no reading of it is trusted."""
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) < len(node.value):
+            mapping[Unsure("<duplicate key>")] = None
+        return mapping
+
+
+def _construct_unsure(loader: yaml.SafeLoader, node: yaml.Node) -> Unsure:
+    return Unsure(str(node.value) if isinstance(node, yaml.ScalarNode) else f"<tagged {node.id}>")
+
+
+Yaml12SureLoader.add_constructor(UNSURE_TAG, _construct_unsure)
+
+
+@dataclass
+class CheckRun:
+    """One check run a job reports: its name as literal text and ANY parts."""
+
+    where: str
+    parts: list = field(default_factory=list)
+
+    @property
+    def concrete(self) -> bool:
+        return all(p is not ANY for p in self.parts)
+
+    def text(self) -> str:
+        return "".join(p if p is not ANY else "<any>" for p in self.parts)
+
+    def matches(self, name: str) -> bool:
+        pattern = ".*".join(re.escape(p) for p in self._literal_runs())
+        return re.fullmatch(pattern, name.strip(), re.IGNORECASE | re.DOTALL) is not None
+
+    def _literal_runs(self) -> list[str]:
+        """The literal text between ANY parts, outer whitespace stripped like GitHub does."""
+        runs, cur = [], ""
+        for p in self.parts:
+            if p is ANY:
+                runs.append(cur)
+                cur = ""
+            else:
+                cur += p
+        runs.append(cur)
+        runs[0] = runs[0].lstrip()
+        runs[-1] = runs[-1].rstrip()
+        return runs
 
 
 @dataclass
@@ -162,6 +324,330 @@ def check_runner(job: dict, where: str, res: Result) -> None:
                 res.add("runner", where, f"`{label}` is not a GitHub-hosted runner label")
 
 
+def scalar_text(value: object) -> object:
+    """A matrix value as GitHub renders it in a name, or ANY when it is not a scalar."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return ""
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    return ANY
+
+
+def holds_expression(value: object) -> bool:
+    """True when `${{` appears anywhere in the value: a key, a scalar, or nested inside."""
+    if isinstance(value, dict):
+        return any(holds_expression(k) or holds_expression(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(holds_expression(v) for v in value)
+    return isinstance(value, str) and "${{" in value
+
+
+def holds_unsure(value: object) -> bool:
+    """(#1008) True when an `Unsure` scalar appears anywhere in the value, keys included."""
+    if isinstance(value, dict):
+        return any(holds_unsure(k) or holds_unsure(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(holds_unsure(v) for v in value)
+    return isinstance(value, Unsure)
+
+
+def keys_are_ambiguous(matrix: dict, entries: list[dict]) -> bool:
+    """True when two matrix keys differ only in letter case (GitHub's contexts ignore case),
+    or a key is `include`/`exclude` in other letter case: no reading is certain."""
+    spellings: dict[str, set] = {}
+    for key in list(matrix) + [k for e in entries for k in e]:
+        spellings.setdefault(str(key).casefold(), set()).add(key)
+    if any(len(s) > 1 for s in spellings.values()):
+        return True
+    return any(str(k).casefold() in ("include", "exclude") and k not in ("include", "exclude") for k in matrix)
+
+
+def nested_or_non_text_key(matrix: dict, axes: dict, entries: list[dict]) -> bool:
+    """(Round-3 E1, E2) True when a matrix key (an axis, or a key of an include or exclude
+    entry) is not text, or a matrix value is a mapping or a list. How GitHub compares a
+    nested mapping key (`{1: x}` against `{true: x}`) or renders a container in the
+    ` (values)` suffix is not certain, so such a matrix is refused, never modelled."""
+    keys = list(matrix) + [k for e in entries for k in e]
+    values = [v for vs in axes.values() for v in vs] + [v for e in entries for v in e.values()]
+    return not all(isinstance(k, str) for k in keys) or any(isinstance(v, (dict, list)) for v in values)
+
+
+def identical(a: object, b: object) -> bool:
+    """Same type and same value: equal under any comparison GitHub could make. Matrix values
+    are scalars here (`nested_or_non_text_key` refuses containers)."""
+    return type(a) is type(b) and a == b
+
+
+def loosely_equal(a: object, b: object) -> bool:
+    """True when some comparison could call the two scalars equal: Python `==` (`1 == true`)
+    or the rendered text in any letter case (`1` and `'1'`, `x` and `X`)."""
+    if a == b:
+        return True
+    ta, tb = scalar_text(a), scalar_text(b)
+    return ta is not ANY and tb is not ANY and str(ta).casefold() == str(tb).casefold()
+
+
+def values_are_ambiguous(axes: dict, entries: list[dict]) -> bool:
+    """True when one key holds two values that are not identical but that some comparison
+    could still call equal (`loosely_equal`): `1` and `true`, `1` and `'1'`, two strings that
+    differ only in letter case. Include and exclude match values, and how GitHub compares
+    these is not certain, so the matrix fails closed."""
+    by_key: dict[str, list] = {}
+    for key, values in axes.items():
+        by_key.setdefault(str(key).casefold(), []).extend(values)
+    for entry in entries:
+        for key, value in entry.items():
+            by_key.setdefault(str(key).casefold(), []).append(value)
+    for values in by_key.values():
+        for a, b in itertools.combinations(values, 2):
+            if loosely_equal(a, b) and not identical(a, b):
+                return True
+    return False
+
+
+def matrix_combos(job: dict) -> list[dict] | None:
+    """The job's matrix combinations as GitHub expands them, [{}] for no matrix, or None
+    when the matrix is not literal (an expression, or an expression among its values, its
+    `include` or its `exclude`), has an `exclude` entry that names no axis, has two keys that
+    differ only in letter case, has a key that is not text or a value that is a mapping or a
+    list (see `nested_or_non_text_key`), has values whose comparison is not certain (see
+    `values_are_ambiguous`), or holds an `Unsure` scalar (#1008). None fails closed: every
+    value is then read as able to render any text."""
+    if "strategy" not in job:
+        return [{}]
+    strategy = job["strategy"]
+    if not isinstance(strategy, dict) or holds_unsure(strategy):
+        return None
+    if "matrix" not in strategy:
+        return [{}]
+    matrix = strategy["matrix"]
+    if not isinstance(matrix, dict) or holds_expression(matrix):
+        return None
+    include = matrix.get("include") or []
+    exclude = matrix.get("exclude") or []
+    if not isinstance(include, list) or not isinstance(exclude, list):
+        return None
+    if not all(isinstance(e, dict) for e in include + exclude):
+        return None
+    axes = {k: v for k, v in matrix.items() if k not in ("include", "exclude")}
+    if not all(isinstance(v, list) for v in axes.values()):
+        return None
+    if nested_or_non_text_key(matrix, axes, include + exclude):
+        return None
+    if keys_are_ambiguous(matrix, include + exclude) or values_are_ambiguous(axes, include + exclude):
+        return None
+    # An empty exclude entry, or one naming a key that is not an axis, has no reading this
+    # checker can trust (it would otherwise drop every combination): fail closed.
+    if any(not e or any(k not in axes for k in e) for e in exclude):
+        return None
+    originals = [dict(zip(axes, vals)) for vals in itertools.product(*axes.values())] if axes else []
+    # Include and exclude match with `identical`, never Python `==` (`1 == True`): one
+    # comparison everywhere, so a match never rests on `values_are_ambiguous` alone.
+    originals = [c for c in originals
+                 if not any(all(k in c and identical(c[k], v) for k, v in e.items()) for e in exclude)]
+    # `include`: an entry extends every ORIGINAL combination none of whose original values it
+    # would overwrite (values an earlier entry added may be overwritten); an entry that
+    # extends none is a new combination, which later entries never extend.
+    added: list[dict] = []
+    for entry in include:
+        hit = False
+        for c in originals:
+            if all(identical(c[k], v) for k, v in entry.items() if k in axes):
+                c.update({k: v for k, v in entry.items() if k not in axes})
+                hit = True
+        if not hit:
+            added.append(dict(entry))
+    return originals + added
+
+
+def expressions(template: str) -> list[tuple[int, int, str | None]]:
+    """Each `${{ ... }}` in a name as (start, end, body). The scan for the closing `}}` skips
+    single-quoted strings (`''` is an escaped quote), as GitHub's does. It fails closed where
+    a reading is not certain: an expression holding a quote runs to the LAST `}}` in the name,
+    and an unterminated one runs to the end; both have body None (render as ANY)."""
+    found: list[tuple[int, int, str | None]] = []
+    pos = 0
+    while (start := template.find("${{", pos)) != -1:
+        i, quoted, end = start + 3, False, -1
+        while i < len(template):
+            if template[i] == "'":
+                if quoted and template.startswith("''", i):
+                    i += 2
+                    continue
+                quoted = not quoted
+            elif not quoted and template.startswith("}}", i):
+                end = i + 2
+                break
+            i += 1
+        if end == -1:
+            found.append((start, len(template), None))
+            break
+        body: str | None = template[start + 3:end - 2]
+        if "'" in body:
+            end, body = max(end, template.rfind("}}") + 2), None
+        found.append((start, end, body))
+        pos = end
+    return found
+
+
+def combo_value(combo: dict, key: str) -> object:
+    """`matrix.<key>` from a combination. Contexts ignore letter case, as GitHub's do. A key
+    the combination does not hold is ANY: what GitHub renders for it is not certain."""
+    hits = [v for k, v in combo.items() if str(k).casefold() == key.casefold()]
+    return scalar_text(hits[0]) if len(hits) == 1 else ANY
+
+
+def name_parts(template: str, combo: dict | None) -> list:
+    """Render a job name: `${{ matrix.<key> }}` from the combination, anything else ANY."""
+    parts: list = []
+    pos = 0
+    for start, end, body in expressions(template):
+        parts.append(template[pos:start])
+        ref = MATRIX_REF.match(body) if body is not None else None
+        if ref and combo is not None:
+            parts.append(combo_value(combo, ref.group(1)))
+        else:
+            parts.append(ANY)
+        pos = end
+    parts.append(template[pos:])
+    return parts
+
+
+def only_matrix_refs(template: str) -> bool:
+    """True when every expression in the name is a plain `matrix.<key>` reference."""
+    return all(body is not None and MATRIX_REF.match(body) for _, _, body in expressions(template))
+
+
+def empty_render(template: str) -> list:
+    """The name with every expression rendered as empty text."""
+    parts, pos = [], 0
+    for start, end, _body in expressions(template):
+        parts.append(template[pos:start])
+        pos = end
+    return ["".join(parts) + template[pos:]]
+
+
+def skipped_runs(template: str, job: dict, combos: list[dict] | None, runs: list[CheckRun],
+                 where: str) -> list[CheckRun]:
+    """(#1008) The check run a matrix job or a reusable call reports when GitHub skips it.
+    The job-level `if` is evaluated before the matrix is applied, so a skipped job reports one
+    check run, named before any matrix expansion: a name with no expression is reported bare
+    (no values suffix, no ` / <called job>`). A matrix job named only by `matrix.<key>`
+    references reports the template un-rendered (check run 142048991785 on #978:
+    `viewer verdict budget (${{ matrix.os }})`, skipped); the same name rendered with empty
+    values is not ruled out, so it counts too. Any other expression is ANY. A reading equal
+    to one the job already reports is not counted twice. A plain job's skipped name is its
+    name, which `job_check_runs` already counts."""
+    strategy = job.get("strategy")
+    has_matrix = combos is None or (isinstance(strategy, dict) and "matrix" in strategy)
+    if not has_matrix and "uses" not in job:
+        return []
+    if "${{" not in template:
+        candidates = [[template]]
+    elif has_matrix and only_matrix_refs(template):
+        candidates = [[template], empty_render(template)]
+    else:
+        candidates = [name_parts(template, None)]
+    own = [canonical(r.parts) for r in runs]
+    return [CheckRun(f"{where}, if skipped", c) for c in candidates if canonical(c) not in own]
+
+
+def canonical(parts: list) -> list:
+    """Parts with adjacent text joined, adjacent ANYs merged and empty text dropped: two
+    readings with the same canonical parts match exactly the same names."""
+    out: list = []
+    for p in parts:
+        if p is ANY:
+            if not out or out[-1] is not ANY:
+                out.append(ANY)
+        elif p:
+            if out and out[-1] is not ANY:
+                out[-1] += p
+            else:
+                out.append(p)
+    return out
+
+
+def job_check_runs(jid: object, job: dict, where: str) -> list[CheckRun]:
+    """Every check run the job reports. A matrix job whose name has no expression gets its
+    combination's values appended as ` (v1, v2)`, as GitHub names it. A reusable-workflow
+    call reports `<name> / <called job>`. A missing, null or blank `name` falls back to the
+    job id, the reading that keeps the most names in view. A matrix job whose name holds an
+    expression other than `matrix.<key>` may or may not get the suffix (not certain), so its
+    name also matches any trailing text. A matrix job or reusable call also reports its
+    skipped name (`skipped_runs`). A job whose own keys, name or job id (when it names the
+    job) hold an `Unsure` scalar, or whose name is not text, could report any name (#1008)."""
+    name = job.get("name")
+    if any(isinstance(k, Unsure) for k in job):
+        return [CheckRun(where, [ANY])]
+    if name is None or (isinstance(name, str) and not name.strip()):
+        if not isinstance(jid, str):
+            return [CheckRun(where, [ANY])]
+        template = jid
+    elif isinstance(name, str):
+        template = name
+    else:
+        return [CheckRun(where, [ANY])]
+    combos = matrix_combos(job)
+    templated = "${{" in template
+    if combos is None:  # an unresolvable matrix: every value is unknown
+        parts = name_parts(template, None)
+        runs = [CheckRun(where, parts if templated else parts + [" (", ANY, ")"])]
+    else:
+        runs = []
+        for combo in combos:
+            parts = name_parts(template, combo)
+            if combo and not templated:
+                values = [scalar_text(v) for v in combo.values()]
+                if any(v is ANY or not v.strip() for v in values):
+                    # Round-2 D3, round-3 E2: how GitHub renders a value that is not a
+                    # non-empty scalar (an empty or null value, a mapping, a list) in the
+                    # suffix (kept as one segment, dropped, walked into, or the whole suffix
+                    # dropped) is not certain, so the suffix could be any text.
+                    runs.append(CheckRun(where, parts + [ANY]))
+                    continue
+                suffix: list = [" ("]
+                for i, v in enumerate(values):
+                    suffix += ([", "] if i else []) + [v]
+                parts = parts + suffix + [")"]
+            elif combo and not only_matrix_refs(template):
+                parts = parts + [ANY]
+            runs.append(CheckRun(where, parts))
+    if "uses" in job:
+        for run in runs:
+            run.parts = run.parts + [" / ", ANY]
+    return runs + skipped_runs(template, job, combos, runs, where)
+
+
+def load_required(root: str) -> list[str]:
+    path = os.path.join(root, REQUIRED_CHECKS_FILE)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{REQUIRED_CHECKS_FILE}: cannot read the required-check list: {exc}") from exc
+    names = cfg.get("required") if isinstance(cfg, dict) else None
+    if not isinstance(names, list) or not names or not all(isinstance(n, str) and n.strip() for n in names):
+        raise ValueError(f"{REQUIRED_CHECKS_FILE}: `required` is not a non-empty list of names")
+    return names + [n for n in EXTRA_REQUIRED if n not in names]
+
+
+def check_required_unique(required: list[str], runs: list[CheckRun], res: Result) -> None:
+    for name in required:
+        concrete = [r for r in runs if r.concrete and r.matches(name)]
+        fuzzy = [r for r in runs if not r.concrete and r.matches(name)]
+        if len(concrete) == 1 and not fuzzy:
+            continue
+        found = ", ".join(f"{r.where} ({r.text()!r})" for r in concrete + fuzzy) or "none"
+        res.add(
+            "required-check-unique",
+            f"`{name}`",
+            f"reported by {len(concrete)} check runs, could be by {len(fuzzy)} more; must be exactly one: {found}",
+        )
+
+
 def check_uses(ref: object, where: str, res: Result) -> None:
     res.uses += 1
     if not isinstance(ref, str):
@@ -204,7 +690,7 @@ def load(path: str, rel: str) -> tuple[dict, str]:
     return doc, text
 
 
-def check_workflow(path: str, rel: str, res: Result) -> None:
+def check_workflow(path: str, rel: str, res: Result, runs: list[CheckRun]) -> None:
     doc, text = load(path, rel)
     res.workflows += 1
     on = triggers(doc)
@@ -232,6 +718,39 @@ def check_workflow(path: str, rel: str, res: Result) -> None:
             check_uses(job["uses"], where, res)
         check_steps(job.get("steps"), where, res)
     check_pin_comments(text, rel, res)
+    runs += workflow_check_runs(text, rel)
+
+
+def workflow_check_runs(text: str, rel: str) -> list[CheckRun]:
+    """(#1008) Every check run the workflow's jobs report, read from a YAML 1.2-sure parse
+    (`Yaml12SureLoader`), so no YAML 1.1 reading of a job id, name or matrix is trusted."""
+    # Round-2 N2: PyYAML (YAML 1.1) ends a line at U+0085, U+2028 and U+2029; YAML 1.2 does
+    # not. Text holding one could hide a `name:` line from one reading only: any name.
+    if any(c in text for c in YAML11_ONLY_BREAKS):
+        return [CheckRun(f"{rel} (a YAML 1.1-only line break)", [ANY])]
+    try:
+        doc = yaml.load(text, Loader=Yaml12SureLoader)  # noqa: S506 (a SafeLoader subclass)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{rel}: does not parse: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise ValueError(f"{rel}: not a mapping")
+    # An unsure top-level key other than `on` (a YAML 1.1 merge key `<<`, say) could carry
+    # jobs this parse does not see: any name could then be reported.
+    if any(isinstance(k, Unsure) and k.text != "on" for k in doc):
+        return [CheckRun(rel, [ANY])]
+    jobs = doc.get("jobs")
+    if jobs is not None and not isinstance(jobs, dict):  # a tagged mapping, say
+        return [CheckRun(f"{rel} jobs", [ANY])]
+    runs: list[CheckRun] = []
+    for jid, job in (jobs or {}).items():
+        where = f"{rel} job {jid}"
+        # An unsure key under `jobs:` (a merge key `<<` whatever its value, a duplicate job
+        # id) or a job that is not a plain mapping could report any name (round-2 N4, N5).
+        if isinstance(jid, Unsure) or not isinstance(job, dict):
+            runs.append(CheckRun(where, [ANY]))
+            continue
+        runs += job_check_runs(jid, job, where)
+    return runs
 
 
 def check_action(path: str, rel: str, res: Result) -> None:
@@ -250,7 +769,7 @@ def discover(root: str) -> tuple[list[str], list[str]]:
     wf_dir = os.path.join(root, ".github", "workflows")
     workflows = sorted(
         os.path.join(wf_dir, f) for f in (os.listdir(wf_dir) if os.path.isdir(wf_dir) else [])
-        if f.endswith((".yml", ".yaml"))
+        if f.lower().endswith((".yml", ".yaml"))  # `extra.YML` too: refuse, never skip
     )
     actions: list[str] = []
     act_dir = os.path.join(root, ".github", "actions")
@@ -264,11 +783,14 @@ def run(root: str) -> tuple[int, Result, str]:
     workflows, actions = discover(root)
     if not workflows:
         return 2, res, f"no workflow files under {os.path.join(root, '.github', 'workflows')}"
+    runs: list[CheckRun] = []
     try:
+        required = load_required(root)
         for path in workflows:
-            check_workflow(path, os.path.relpath(path, root), res)
+            check_workflow(path, os.path.relpath(path, root), res, runs)
         for path in actions:
             check_action(path, os.path.relpath(path, root), res)
+        check_required_unique(required, runs, res)
     except (ValueError, OSError) as exc:
         return 2, res, str(exc)
     return (1 if res.violations else 0), res, ""

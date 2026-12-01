@@ -32,11 +32,11 @@ import { describe, expect, it } from "vitest";
 import { type ColumnType, grade } from "../../src/benchmark/grade/grade.ts";
 import { type BenchmarkTask, buildTaskSet } from "../../src/benchmark/taskset.ts";
 import { fixtureCells, parseDocument, pristineCells } from "../../src/gate/calc-document.ts";
-import { buildRegistry, createGate, fileEvidenceReader } from "../../src/gate/gate.ts";
+import { buildRegistry, fileEvidenceReader } from "../../src/gate/gate.ts";
 import { FIXTURE_COLUMNS, generateFixture } from "../../src/tasks/fixture.ts";
 import { writeZip } from "../../src/tasks/writer-docgen.ts";
 import { COLUMN_TYPES } from "./calc-probes.ts";
-import { tempRoot, writeState } from "./helpers.ts";
+import { operatorGate, tempRoot, writeState } from "./helpers.ts";
 import { type LoEdit, loParts, SHEET1, SST, WORKBOOK } from "./xlsx-lo-mutate.ts";
 import { WRITERS_MANIFEST, writerBytes } from "./xlsx-writer-files.ts";
 
@@ -151,7 +151,7 @@ async function gateSealed(
   const root = tempRoot();
   writeState(root, "r", "sheet.xlsx", persisted);
   writeState(root, "r", fixtureFile, fixture);
-  const result = await createGate({
+  const result = await operatorGate({
     tasks: buildRegistry([
       {
         id: "sealed",
