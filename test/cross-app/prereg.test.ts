@@ -241,6 +241,7 @@ function trial(
     taskId,
     ordinal,
     plannerModelId: prereg.model.plannerModelId,
+    provenance: "real",
     instructionSha256: sha256Hex(taskId),
     stepBudget: prereg.stepBudget,
     retryBudget: prereg.retryBudget[arm],
@@ -306,6 +307,8 @@ function pack(o: {
     taskSetVersion: "xa-v2",
     manifestSha256: prereg.taskSet.manifestSha256,
     trials,
+    simulated: false,
+    provenance: "real",
   };
 }
 /** A git stand-in: the commit `COMMIT` holds the pre-registration hashing to `h`. */
@@ -389,7 +392,114 @@ describe("the shared capability-analysis guard (#652)", () => {
     const p = pack({ pOnly: 8, bOnly: 0, edit: (t) => ({ ...t, simulated: undefined }) });
     const r = analyze(p);
     expect(r.decision).toBe("not-shown");
-    expect(r.reasons).toEqual(["SIMULATED: 80 row(s); simulated rows are never evidence"]);
+    expect(r.reasons).toEqual([
+      "SIMULATED: 80 row(s) without a measured scripted or real provenance; simulated rows are never evidence",
+    ]);
+  });
+
+  it("#936: a row without a positive provenance, or a pack not declared real, is never shown", () => {
+    expect(analyze(pack({ pOnly: 8, bOnly: 0 })).decision).toBe("shown");
+    // An absent or false simulated marker alone does not count (the defect #936 fixed).
+    const strip = (t: PTrial) => {
+      const { provenance: _, ...rest } = t;
+      return rest as PTrial;
+    };
+    for (const edit of [
+      strip,
+      (t: PTrial) => ({ ...strip(t), simulated: false }),
+      (t: PTrial) => ({ ...t, provenance: false }),
+      (t: PTrial) => ({ ...t, provenance: "scripted" }),
+      (t: PTrial) => ({ ...t, provenance: "REAL" }),
+    ]) {
+      const r = analyze(pack({ pOnly: 8, bOnly: 0, edit: (t) => (t.ordinal === 5 ? edit(t) : t) }));
+      expect(r.decision).toBe("not-shown");
+      expect(r.reasons).toEqual([
+        "SIMULATED: 1 row(s) without a measured scripted or real provenance; simulated rows are never evidence",
+      ]);
+    }
+    const good = pack({ pOnly: 8, bOnly: 0 });
+    for (const file of [
+      { simulated: true, provenance: "real" },
+      { simulated: undefined, provenance: "real" },
+      { simulated: false, provenance: undefined },
+      { simulated: false, provenance: "simulated" },
+    ]) {
+      const r = analyze({ ...good, ...file } as PPack);
+      expect(r.decision, JSON.stringify(file)).toBe("not-shown");
+      expect(r.reasons[0]).toMatch(/^SIMULATED: pack 0 is not a measured scripted or real/);
+      expect(r.reasons.some((x) => x.startsWith("PROVENANCE_NOT_REAL"))).toBe(false);
+    }
+  });
+  it("#1004: a pack declared simulated is named SIMULATED on every path, and no component reads shown", () => {
+    const sim = { simulated: true, provenance: "real" };
+    // A winning bar: neither component is shown, and the reason is named.
+    const won = analyze({ ...pack({ pOnly: 8, bOnly: 0 }), ...sim } as PPack);
+    expect(won.decision).toBe("not-shown");
+    expect(won.component1).toBe("not-shown");
+    expect(won.component2).toBe("not-tested");
+    expect(won.reasons.some((x) => x.startsWith("SIMULATED: pack 0"))).toBe(true);
+    // Underpowered: the other reason no longer hides the guard's.
+    const weak = analyze({ ...pack({ pOnly: 1, bOnly: 0 }), ...sim } as PPack);
+    expect(weak.decision).toBe("not-shown");
+    expect(weak.reasons.some((x) => x.startsWith("UNDERPOWERED"))).toBe(true);
+    expect(weak.reasons.some((x) => x.startsWith("SIMULATED: pack 0"))).toBe(true);
+    // Incomplete (a missing cell): still named.
+    const good = pack({ pOnly: 8, bOnly: 0 });
+    const gap = analyze({ ...good, ...sim, trials: good.trials.slice(1) } as PPack);
+    expect(gap.decision).toBe("incomplete");
+    expect(gap.reasons.some((x) => x.startsWith("SIMULATED: pack 0"))).toBe(true);
+    // A lead ruling pending (the committed p-v1): still named.
+    const h = preregHash(prereg);
+    const pending = analyzePPack(
+      { ...pack({ pOnly: 8, bOnly: 0 }), ...sim, preregSha256: h } as PPack,
+      prereg,
+      h,
+      at(h),
+    );
+    expect(pending.decision).toBe("lead-ruling-pending");
+    expect(pending.reasons[0]).toMatch(/^LEAD_RULING_PENDING/);
+    expect(pending.reasons.some((x) => x.startsWith("SIMULATED: pack 0"))).toBe(true);
+  });
+  it("#1004 (PR #1009 round 1): a row-level marker alone is named too, on every path", () => {
+    const ROW = /^SIMULATED: 1 row\(s\) without a measured scripted or real provenance/;
+    // One trial without a provenance; the pack file itself is a measured real file.
+    const rowEdit = (t: PTrial) => {
+      if (t.ordinal !== 5) return t;
+      const { provenance: _, ...rest } = t;
+      return rest as PTrial;
+    };
+    const weak = analyze(pack({ pOnly: 1, bOnly: 0, edit: rowEdit }));
+    expect(weak.decision).toBe("not-shown");
+    expect(weak.reasons.some((x) => x.startsWith("UNDERPOWERED"))).toBe(true);
+    expect(
+      weak.reasons.some((x) => ROW.test(x)),
+      JSON.stringify(weak.reasons),
+    ).toBe(true);
+    const good = pack({ pOnly: 8, bOnly: 0, edit: rowEdit });
+    const gap = analyze({ ...good, trials: good.trials.filter((t) => t.ordinal !== 0) } as PPack);
+    expect(gap.decision).toBe("incomplete");
+    expect(
+      gap.reasons.some((x) => ROW.test(x)),
+      JSON.stringify(gap.reasons),
+    ).toBe(true);
+    const h = preregHash(prereg);
+    const pending = analyzePPack(
+      { ...pack({ pOnly: 8, bOnly: 0, edit: rowEdit }), preregSha256: h } as PPack,
+      prereg,
+      h,
+      at(h),
+    );
+    expect(pending.decision).toBe("lead-ruling-pending");
+    expect(
+      pending.reasons.some((x) => ROW.test(x)),
+      JSON.stringify(pending.reasons),
+    ).toBe(true);
+  });
+  it("#936 round 2: a pack and every trial all 'scripted' is never shown; only 'real' counts on P", () => {
+    const p = pack({ pOnly: 8, bOnly: 0, edit: (t) => ({ ...t, provenance: "scripted" }) });
+    const r = analyze({ ...p, provenance: "scripted" } as PPack);
+    expect(r.decision).toBe("not-shown");
+    expect(r.reasons).toEqual(["PROVENANCE_NOT_REAL scripted"]);
   });
 });
 
@@ -677,7 +787,7 @@ describe("analysis decisions", () => {
       }),
     ) as PPack;
     expect(analyze(viaJson).reasons).toEqual(["SIMULATED_ROW"]);
-    // A real row: no marker, or exactly false.
+    // A real row (its provenance "real", #936): no simulated marker, or exactly false.
     expect(
       analyze(pack({ pOnly: 8, bOnly: 0, edit: (t) => ({ ...t, simulated: false }) })).decision,
     ).toBe("shown");
