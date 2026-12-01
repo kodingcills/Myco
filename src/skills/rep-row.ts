@@ -92,6 +92,11 @@ export interface RepRowInput {
 export interface RepRow extends RepRowInput {
   readonly schema: typeof REP_ROW_SCHEMA;
   readonly simulated: boolean;
+  /**
+   * The row's positive provenance (#936): `"real"` when the planner is a model id,
+   * `"simulated"` otherwise; it always agrees with `simulated`. Only `"real"` rows count.
+   */
+  readonly provenance: "real" | "simulated";
   readonly verified: boolean;
   readonly outcome: RepOutcome;
   readonly evidence: "never-r1";
@@ -178,6 +183,7 @@ export function repRowProblems(r: RepRowInput | RepRow): string[] {
     if (r.schema !== REP_ROW_SCHEMA) out.push("SCHEMA");
     if (r.evidence !== "never-r1") out.push("EVIDENCE");
     if (r.simulated !== isSimulatedPlanner(r.plannerModelId)) out.push("SIMULATED_FLAG");
+    if (r.provenance !== (r.simulated === false ? "real" : "simulated")) out.push("PROVENANCE");
     if (r.verified !== (repOutcome(r) === "verified")) out.push("VERIFIED_CONTRADICTS");
     if (r.outcome !== repOutcome(r)) out.push("OUTCOME_CONTRADICTS");
   }
@@ -189,11 +195,13 @@ export function buildRepRow(input: RepRowInput): RepRow {
   const problems = repRowProblems(input);
   if (problems.length > 0) throw new RepRowError(problems[0] as string);
   const outcome = repOutcome(input);
+  const simulated = isSimulatedPlanner(input.plannerModelId);
   return {
     schema: REP_ROW_SCHEMA,
     ...input,
     retrievedSkillIds: [...input.retrievedSkillIds],
-    simulated: isSimulatedPlanner(input.plannerModelId),
+    simulated,
+    provenance: simulated ? "simulated" : "real",
     verified: outcome === "verified",
     outcome,
     evidence: "never-r1",

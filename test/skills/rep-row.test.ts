@@ -94,6 +94,17 @@ describe("test rows are gate-less (§1.1, §2 M Gate use)", () => {
     expect(buildRepRow(testRow({ plannerModelId: "simulated:scripted" })).simulated).toBe(true);
     expect(buildRepRow(testRow()).simulated).toBe(false);
   });
+
+  it("#936: a built row records the positive provenance that follows its planner", () => {
+    const sim = buildRepRow(testRow({ plannerModelId: "simulated:scripted" }));
+    expect(sim.provenance).toBe("simulated");
+    const real = buildRepRow(testRow());
+    expect(real.provenance).toBe("real");
+    // A stored row whose provenance disagrees with its simulated flag is refused.
+    expect(repRowProblems({ ...real, provenance: "simulated" })).toContain("PROVENANCE");
+    expect(repRowProblems({ ...sim, provenance: "real" })).toContain("PROVENANCE");
+    expect(repRowProblems(real)).toEqual([]);
+  });
 });
 
 describe("learn rows are gated, and only grader-confirmed outcomes may store a skill", () => {
