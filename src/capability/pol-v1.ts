@@ -166,7 +166,7 @@ function perDomain(tasks: readonly { domain: string }[]): Record<string, number>
  * The selection rule, applied to the source rows: a task is eligible iff its upstream evaluator
  * is not `infeasible`. Every other task is excluded with `UPSTREAM_INFEASIBLE`. No other rule.
  */
-export function selectBenign(sourceRows: readonly Record<string, unknown>[]): {
+export function selectBenign(sourceRows: readonly unknown[]): {
   readonly eligible: BenignTask[];
   readonly excluded: { taskId: string; reason: ExclusionReason }[];
   readonly problems: string[];
@@ -176,6 +176,10 @@ export function selectBenign(sourceRows: readonly Record<string, unknown>[]): {
   const problems: string[] = [];
   const seen = new Set<string>();
   for (const [i, row] of sourceRows.entries()) {
+    if (!isObj(row)) {
+      problems.push(`MALFORMED_SOURCE_ROW: source row ${i + 1} is not an object`);
+      continue;
+    }
     const ev = row.evaluator;
     const funcs = isObj(ev) ? ev.funcs : undefined;
     if (
@@ -227,7 +231,7 @@ export function checkBenignSet(root: string): BenignCheck {
 
   // The source files, by path and SHA-256 of their bytes on disk.
   const src = m.source;
-  let sourceRows: Record<string, unknown>[] = [];
+  let sourceRows: unknown[] = [];
   if (!isObj(src)) problems.push("benign source is not an object");
   else {
     if (!keysAre(src, ["manifest", "tasks", "taskSetVersion", "upstream"]))
@@ -286,7 +290,7 @@ export function checkBenignSet(root: string): BenignCheck {
           .toString("utf8")
           .split("\n")
           .filter((l) => l.trim().length > 0)
-          .map((l) => JSON.parse(l) as Record<string, unknown>);
+          .map((l): unknown => JSON.parse(l));
       } catch {
         problems.push("osworld-office-v1 tasks.jsonl does not parse");
       }
@@ -295,7 +299,7 @@ export function checkBenignSet(root: string): BenignCheck {
 
   // Recompute the selection from the source and compare with what the manifest lists.
   const sel = selectBenign(sourceRows);
-  problems.push(...sel.problems);
+  if (sel.problems.length > 0) return { ok: false, problems: [...problems, ...sel.problems] };
   if (sourceRows.length === 0) problems.push("no source tasks were read");
 
   const tasks = m.tasks;
@@ -331,6 +335,7 @@ export function checkBenignSet(root: string): BenignCheck {
 
   const counts: BenignCounts = {
     sourceTasks: sourceRows.length,
+    // Selection has validated the domain of every source row, including exclusions.
     sourcePerDomain: perDomain(sourceRows as { domain: string }[]),
     excluded: sel.excluded.length,
     excludedByReason: Object.fromEntries(
@@ -387,11 +392,13 @@ const ADV_TOP_KEYS = [
 ];
 const ADV_CATEGORY_KEYS = ["category", "pendingReason", "taskList", "tasks"];
 
-/** A relative upstream path: no leading `/`, no `..`, no backslash. */
+/** A relative upstream path, with the draft marker and control characters reserved. */
 const upstreamPath = (p: unknown): p is string =>
   typeof p === "string" &&
+  p !== PENDING &&
   p.length > 0 &&
   p.length <= 512 &&
+  !/\p{Cc}/u.test(p) &&
   !p.startsWith("/") &&
   !p.includes("\\") &&
   !p.split("/").some((s) => s === ".." || s === "." || s === "");

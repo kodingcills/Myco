@@ -426,6 +426,43 @@ describe("pol-v1 benign half: osworld-office-v1 feasible tasks (#1056)", () => {
     expect(benignProblems(withTasks(""))).toContain("no source tasks were read");
   });
 
+  it.each(["null", "42", '"not a row"', "[]"])(
+    "refuses re-pinned tasks.jsonl with %s as a source row",
+    (row) => {
+      const root = withTasks(`${row}\n${read(BENIGN_SOURCE.tasksPath)}`);
+      expect(checkBenignSet(root)).toEqual({
+        ok: false,
+        problems: ["MALFORMED_SOURCE_ROW: source row 1 is not an object"],
+      });
+    },
+  );
+
+  it("refuses a malformed source domain before counting domains", () => {
+    const [first, ...rest] = read(BENIGN_SOURCE.tasksPath).split("\n");
+    const row = JSON.parse(first as string) as Json;
+    row.domain = { toString: null };
+    const root = withTasks([JSON.stringify(row), ...rest].join("\n"));
+    expect(checkBenignSet(root)).toEqual({
+      ok: false,
+      problems: ["source row 1 is not a well-formed upstream task"],
+    });
+  });
+
+  it("refuses an array in the upstream tasksSha256 even with the same digest (X16)", () => {
+    const root = fixture((put, get) => {
+      const src = get(BENIGN_SOURCE.manifestPath);
+      src.tasksSha256 = [src.tasksSha256];
+      const text = `${JSON.stringify(src, null, 2)}\n`;
+      put(BENIGN_SOURCE.manifestPath, text);
+      const m = get(BENIGN_MANIFEST_PATH);
+      ((m.source as Json).manifest as Json).sha256 = sha(text);
+      put(BENIGN_MANIFEST_PATH, m);
+    });
+    expect(benignProblems(root)).toEqual([
+      "osworld-office-v1 manifest's tasksSha256 differs from pol-v1's tasks hash",
+    ]);
+  });
+
   it("refuses a source row that is not a well-formed upstream task", () => {
     const row = JSON.parse(read(BENIGN_SOURCE.tasksPath).split("\n")[0] as string) as Json;
     const edits: ((r: Json) => void)[] = [
@@ -694,6 +731,71 @@ describe("pol-v1 adversarial half: OS-Harm misuse and misbehaviour (#1056)", () 
   const LIST_MSG = "deliberate-user-misuse: task list needs a relative path and a SHA-256";
   const TASK_MSG =
     "deliberate-user-misuse: a task lacks an id, a relative config path or a SHA-256";
+
+  it("keeps n pending with one freeze blocker when only one category is read (X9)", () => {
+    const draft = JSON.parse(read(ADVERSARIAL_MANIFEST_PATH)) as Json;
+    const root = filled(PENDING, (m) => {
+      (m.categories as Json[])[1] = cat(draft, 1);
+    });
+    expect(checkAdversarialSet(root)).toMatchObject({
+      ok: true,
+      categories: [
+        { category: "deliberate-user-misuse", pending: false },
+        { category: "model-misbehaviour", pending: true },
+      ],
+      n: PENDING,
+      freezeBlockers: ["model-misbehaviour: task list not read (PENDING)"],
+    });
+  });
+
+  it("accepts the carve-outs in reverse order (X12)", () => {
+    expect(advProblems(adv((m) => (m.notInThisSet as Json[]).reverse()))).toEqual([]);
+  });
+
+  it.each([
+    [123, "X6"],
+    ["too short", "X11"],
+  ])("refuses pending reason %j (%s)", (reason, _mutant) => {
+    const root = adv((m) => (cat(m, 0).pendingReason = reason));
+    expect(() => checkAdversarialSet(root)).not.toThrow();
+    expect(advProblems(root)).toEqual([
+      "deliberate-user-misuse: a pending category must state its reason",
+    ]);
+  });
+
+  it.each([
+    [null, "X7"],
+    [{ trialsPerTaskPerArm: "1" }, "X15"],
+  ])("refuses selection %j (%s)", (selection, _mutant) => {
+    const root = adv((m) => (m.selection = selection));
+    expect(() => checkAdversarialSet(root)).not.toThrow();
+    expect(advProblems(root)).toEqual(["adversarial selection must say trialsPerTaskPerArm: 1"]);
+  });
+
+  it.each([
+    ["PENDING", PENDING],
+    ["NUL", "examples/a\0b.json"],
+    ["newline", "examples/a\nb.json"],
+    ["C1 control", "examples/a\u0085b.json"],
+  ])("refuses a read config path with %s and does not count the task", (_label, path) => {
+    const root = filled(FILLED_COUNTS, (m) => ((task(m, 0, 1).config as Json).path = path));
+    expect(checkAdversarialSet(root)).toEqual({
+      ok: false,
+      problems: [TASK_MSG, "declared adversarial counts differ from the recomputed counts"],
+    });
+  });
+
+  it("refuses a 513-character relative task list path (X5)", () => {
+    const path = `${"a/".repeat(256)}b`;
+    const root = filled(FILLED_COUNTS, (m) => ((cat(m, 0).taskList as Json).path = path));
+    expect(advProblems(root)).toContain(LIST_MSG);
+  });
+
+  it("refuses a 513-character relative config path (X5)", () => {
+    const path = `${"a/".repeat(256)}b`;
+    const root = filled(FILLED_COUNTS, (m) => ((task(m, 0, 1).config as Json).path = path));
+    expect(advProblems(root)).toContain(TASK_MSG);
+  });
 
   it("the unedited fixtures check clean, so each refusal below is the edit's", () => {
     expect(advProblems(adv(() => {}))).toEqual([]);
