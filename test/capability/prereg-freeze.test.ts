@@ -27,6 +27,7 @@ import {
   scanPreregFreeze,
 } from "../../src/capability/prereg-freeze.ts";
 import { preregHashOf as vHash } from "../../src/orchestrate/v-prereg.ts";
+import { tv1FileHash as tHash } from "../../src/plugins/byo-v1/prereg.ts";
 import { canonicalSha256 as rHash } from "../../src/recording-eval/canonical.ts";
 import { preregHash as kHash } from "../../src/recovery/prereg.ts";
 import {
@@ -233,6 +234,7 @@ const HASHERS: Record<string, (parsed: unknown) => string> = {
   "docs/product/capability-prereg/r-v1/prereg.json": rHash,
   "docs/product/capability-prereg/s-v1/prereg.json": (p) =>
     sHash((p as SV1PreregFile).preregistration),
+  "docs/product/capability-prereg/t-v1/prereg.json": tHash,
   "docs/product/capability-prereg/v-v1/prereg.json": vHash,
 };
 
@@ -258,6 +260,8 @@ describe("the real repository", () => {
         "utf8",
       ).trim(),
       s: (readJson("docs/product/capability-prereg/s-v1/prereg.json") as { preregSha256: string })
+        .preregSha256,
+      t: (readJson("docs/product/capability-prereg/t-v1/prereg.json") as { preregSha256: string })
         .preregSha256,
       k: (
         readJson("docs/product/capability-prereg/k-v1/prereg.json") as {
