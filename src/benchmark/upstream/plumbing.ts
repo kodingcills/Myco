@@ -48,7 +48,12 @@ import {
   R1_BUDGET_CAP,
   R1_MODEL,
 } from "./prereg.ts";
-import { gradeR1ExampleDir, type HarnessStamp, type R1ExampleGrade } from "./r1-grade.ts";
+import {
+  gradeR1Example,
+  type HarnessStamp,
+  type R1ExampleGrade,
+  readExampleFiles,
+} from "./r1-grade.ts";
 
 export const PLUMBING_LABEL = "plumbing, not evidence" as const;
 export const OSWORLD_PLUMBING_SCHEMA = "myco.osworld.plumbing-run/1" as const;
@@ -543,7 +548,15 @@ export function evaluateOsworldPlumbingRun(
     let scored: string[];
     if (stamp === null) scored = ["STAMP_MISSING"];
     else {
-      grade = gradeR1ExampleDir(example, manifest.taskId, stamp);
+      // Plumbing, never evidence: the pre-registered image digest (#759) is checked on the R1
+      // row path (`gradeR1Run`). Here the stamp's own digest stands in, so the digest's form
+      // and every pinned harness file are still checked, as before #759.
+      grade = gradeR1Example({
+        taskId: manifest.taskId,
+        stamp,
+        files: readExampleFiles(example),
+        registeredImageDigest: String(stamp.imageDigest),
+      });
       scored = grade.status === "ungradable" ? [...grade.codes] : [];
     }
     const found: Record<OsworldPlumbingPropertyId, readonly string[]> = {
