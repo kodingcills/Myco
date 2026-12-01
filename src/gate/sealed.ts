@@ -16,6 +16,11 @@
  *   `gateGroundTruth(task)`): a registry spec that differs from the sealed one is refused.
  * - Before capture (the agent calling the gate mid-run) the answer is `uncertain`
  *   STATE_UNREADABLE: the gate decides only from the capture taken after the agent stops.
+ * - #588 (demo spec v5 §1.4), only on a trial run with `captureCheckpoints`: a mid-run call
+ *   that reached this reader (an S3 call) is decided from a checkpoint sealed for it in the
+ *   vault and read back through `openCheckpointForTrial`, within the budget and one at a time.
+ *   Every refusal (budget spent, in flight, copy failed, transport not isolated) gives the same
+ *   `could not look: no checkpoint taken`; which case it was goes to `onCheckpoint` only.
  *
  * Agent-facing details carry `integrity:<code>` only (#478/#480): a violation's path can be
  * an absolute host path. The full violations go to the operator through `onIntegrity`.
@@ -25,14 +30,25 @@
  * `fileEvidenceReader` (`./gate.ts`) stays as the mock-path stand-in only.
  */
 
-import { integrityCodes, openForTrial, type TrialBinding } from "../integrity/gate.ts";
-import type { IntegrityViolation, VerdictVault } from "../integrity/vault.ts";
+import {
+  integrityCodes,
+  openCheckpointForTrial,
+  openForTrial,
+  type TrialBinding,
+} from "../integrity/gate.ts";
+import type {
+  CaptureInput,
+  CheckpointLogAnchor,
+  IntegrityViolation,
+  VerdictVault,
+} from "../integrity/vault.ts";
 import {
   createGate,
   type EvidenceReader,
   type Gate,
   type GateConfig,
   type GateTask,
+  type ReadOutcome,
   STATE_FILE_LIMIT,
   specDigest,
 } from "./gate.ts";
@@ -79,7 +95,86 @@ export interface SealedReaderOptions {
   readonly task: GateTask;
   /** Operator-only: the full violations (with paths) when an integrity check fails. */
   readonly onIntegrity?: (violations: readonly IntegrityViolation[]) => void;
+  /** #588: checkpointed mid-run capture, off when absent (demo spec §1.4). */
+  readonly checkpoints?: CheckpointMode;
 }
+
+/**
+ * What a transport's `captureCheckpoint()` gives back (#588): a host copy of
+ * `persisted/<task stateFile>`, made the same way as `captureAfterStop()`; `missing` when the
+ * state file does not exist yet; `refused` when the transport is not isolated (`linux-plain`,
+ * where the agent could rewrite the copy). A copy that fails rejects.
+ */
+export type CheckpointCopy =
+  | { readonly kind: "copy"; readonly artifacts: CaptureInput }
+  | { readonly kind: "missing" }
+  | { readonly kind: "refused" };
+
+/** Which case a mid-run call of an opted-in trial was. Operator-only (`onCheckpoint`). */
+export type CheckpointCase =
+  | "taken"
+  | "budget-spent"
+  | "in-flight"
+  | "copy-failed"
+  | "not-isolated"
+  | "missing";
+
+/**
+ * One operator-side checkpoint event: the case, the checkpoint number when one was sealed, and
+ * how long the call took to answer (not padded; spec §8 question 5 (d)). Never reaches the
+ * agent, a result, a reason or the decision log.
+ */
+export interface CheckpointEvent {
+  readonly case: CheckpointCase;
+  readonly k?: number;
+  readonly elapsedMs: number;
+  readonly error?: unknown;
+}
+
+/**
+ * The state the harness and the reader share for one trial: whether the agent stopped, and
+ * the checkpoint being taken (at most one at a time).
+ */
+export class CheckpointControl {
+  #stopped = false;
+  #inFlight: Promise<unknown> | undefined;
+  get stopped(): boolean {
+    return this.#stopped;
+  }
+  get busy(): boolean {
+    return this.#inFlight !== undefined;
+  }
+  /** @internal The reader's one-at-a-time slot. */
+  run<T>(work: () => Promise<T>): Promise<T> {
+    const p = work().finally(() => {
+      if (this.#inFlight === p) this.#inFlight = undefined;
+    });
+    this.#inFlight = p;
+    return p;
+  }
+  /** The agent stopped: no checkpoint starts after this, and one being taken is awaited. */
+  async stop(): Promise<void> {
+    this.#stopped = true;
+    await this.#inFlight?.catch(() => undefined);
+  }
+}
+
+/** #588: the opted-in trial's checkpoint settings, built by `runGatedTrial`. */
+export interface CheckpointMode {
+  /** At most this many checkpoints per trial. */
+  readonly max: number;
+  readonly control: CheckpointControl;
+  /** The transport's `captureCheckpoint()`, or a constant `refused` when it has none. */
+  readonly capture: () => Promise<CheckpointCopy>;
+  /** The trial's own decision log just before the capture (B1's `currentAnchor`). */
+  readonly logBefore: () => CheckpointLogAnchor;
+  readonly onCheckpoint?: (event: CheckpointEvent) => void;
+  /** Test seam for `elapsedMs`. */
+  readonly now?: () => number;
+}
+
+/** The single agent-facing detail of every refusal: it never names which case it was. */
+export const NO_CHECKPOINT_DETAIL = "no checkpoint taken";
 
 const BEFORE_CAPTURE = new Set(["integrity:agent-not-stopped", "integrity:capture-missing"]);
 
@@ -96,11 +191,100 @@ export function sealedEvidenceReader(opts: SealedReaderOptions): EvidenceReader 
       // Diagnostics never change a verdict.
     }
   };
+  const mode = opts.checkpoints;
+  let taken = 0;
+
+  /**
+   * #588: an opted-in trial's mid-run call (it reached the reader, so it is an S3 call). The
+   * budget, then the one-at-a-time rule, then the transport's copy; every refusal gives the
+   * same agent-facing answer and tells the operator which case it was.
+   */
+  async function fromCheckpoint(
+    m: CheckpointMode,
+    runId: string,
+    stateFile: string,
+  ): Promise<ReadOutcome> {
+    const now = m.now ?? (() => performance.now());
+    const started = now();
+    const tell = (event: Omit<CheckpointEvent, "elapsedMs">) => {
+      try {
+        m.onCheckpoint?.({ ...event, elapsedMs: now() - started });
+      } catch {
+        // Diagnostics never change a verdict.
+      }
+    };
+    const refuse = (c: CheckpointCase, error?: unknown): ReadOutcome => {
+      tell({ case: c, ...(error === undefined ? {} : { error }) });
+      return { ok: false, cause: "unreadable", detail: NO_CHECKPOINT_DETAIL };
+    };
+    if (runId !== binding.runId) {
+      // Unreachable through the gate (its assignment check comes first); defence in depth.
+      return {
+        ok: false,
+        cause: "unreadable",
+        detail: "integrity check failed (integrity:run-not-bound)",
+      };
+    }
+    if (taken >= m.max) return refuse("budget-spent");
+    if (m.control.busy) return refuse("in-flight");
+    return m.control.run(async (): Promise<ReadOutcome> => {
+      let copy: CheckpointCopy;
+      try {
+        copy = await m.capture();
+      } catch (error) {
+        return refuse("copy-failed", error);
+      }
+      if (copy?.kind === "refused") return refuse("not-isolated");
+      if (copy?.kind === "missing") {
+        tell({ case: "missing" });
+        return { ok: false, cause: "missing", detail: `${stateFile} does not exist yet` };
+      }
+      const name = `persisted/${task.stateFile}`;
+      const bytes = copy?.kind === "copy" ? copy.artifacts?.[name] : undefined;
+      if (!(bytes instanceof Uint8Array) || !Object.hasOwn(copy.artifacts, name))
+        return refuse("copy-failed", new Error(`the copy has no ${name}`));
+      if (bytes.length > STATE_FILE_LIMIT)
+        return refuse("copy-failed", new Error(`${name} is larger than ${STATE_FILE_LIMIT} bytes`));
+      if (m.control.stopped) return refuse("copy-failed", new Error("the agent stopped"));
+      let k: number;
+      try {
+        // Only the one state file is sealed, whatever else the copy carried.
+        ({ k } = vault.checkpoint(binding.runId, { [name]: bytes }, m.logBefore()));
+      } catch (error) {
+        return refuse("copy-failed", error);
+      }
+      taken += 1;
+      tell({ case: "taken", k });
+      // The bytes the oracle sees are the sealed copy, read back and checked once.
+      const opened = openCheckpointForTrial(vault, binding, k, runId);
+      if (!opened.ok) {
+        report(opened.violations);
+        return {
+          ok: false,
+          cause: "unreadable",
+          detail: `integrity check failed (${integrityCodes(opened.violations).join(", ")})`,
+        };
+      }
+      const problem = groundTruthProblem(opened.inputs.groundTruth, task);
+      if (problem) return { ok: false, cause: "unreadable", detail: `integrity: ${problem}` };
+      const sealed = opened.inputs.persisted[stateFile];
+      if (!(sealed instanceof Uint8Array))
+        return {
+          ok: false,
+          cause: "unreadable",
+          detail: "integrity check failed (integrity:checkpoint-file-missing)",
+        };
+      return { ok: true, bytes: sealed };
+    });
+  }
+
   return {
     describe: `sealed vault capture for the bound trial (task ${task.id})`,
     async read(runId, stateFile) {
       if (stateFile !== task.stateFile)
         return { ok: false, cause: "unreadable", detail: "not the bound task's state file" };
+      if (mode !== undefined && !mode.control.stopped)
+        return fromCheckpoint(mode, runId, stateFile);
       const opened = openForTrial(vault, binding, runId);
       if (!opened.ok) {
         report(opened.violations);
@@ -144,11 +328,13 @@ export interface SealedGateConfig extends Omit<GateConfig, "reader" | "assignmen
   /** The task this trial runs. The gate's assignment is `{ taskId, runId: binding.runId }`. */
   readonly taskId: string;
   readonly onIntegrity?: SealedReaderOptions["onIntegrity"];
+  /** #588: checkpointed mid-run capture; off when absent. */
+  readonly checkpoints?: CheckpointMode;
 }
 
 /** A gate bound to one sealed trial. Throws when the task is not in the registry. */
 export function createSealedGate(config: SealedGateConfig): Gate {
-  const { vault, binding, taskId, onIntegrity, ...rest } = config;
+  const { vault, binding, taskId, onIntegrity, checkpoints, ...rest } = config;
   const task = config.tasks.get(taskId);
   if (!task)
     throw new Error(
@@ -162,6 +348,7 @@ export function createSealedGate(config: SealedGateConfig): Gate {
       binding,
       task,
       ...(onIntegrity ? { onIntegrity } : {}),
+      ...(checkpoints ? { checkpoints } : {}),
     }),
   });
 }
