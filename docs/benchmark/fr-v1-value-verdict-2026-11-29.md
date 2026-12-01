@@ -19,7 +19,7 @@ demonstration is recorded for it.
 
 | Question | Answer |
 |---|---|
-| Is fr-v1 worth running as Track R evidence? | **No.** Every task is the fc-v1 single-cell template, and each task differs from its family's demonstration only in the record and the value. The R arm passes by copying two strings from a fixed sentence into `run_workflow`. The baseline fails on driving the GUI. So the r-v1 primary comparison is decided by its design, not by the recording (§4) |
+| Is fr-v1 worth running as Track R evidence? | **No.** Every task is the fc-v1 single-cell template, and each task differs from its family's demonstration only in the record and the value. The R arm passes by copying two strings from a fixed sentence into `run_workflow` (a tool that is specified but not built yet). We expect the baseline to fail on driving the GUI; that is an expectation, not a measurement: the only measurement is the screenshot-only arm on the Windows VM, and the hcu+shell baseline has not run. So the r-v1 primary comparison is decided by its design, not by the recording (§4) |
 | 30 tasks | Keep 0, fix 30, cut 0. The fix: in `fr-v2`, near-replay tasks like these are a separately reported control stratum, never the primary. The primary is new tasks that differ from the demonstration in structure (§5.1) |
 | 4 demonstration families | Keep 0, fix 0, cut 4. "One column of one sheet" is the compiler's limit, not a family of real work. `fr-v2` replaces them with multi-step procedure families (§5.2) |
 | Public coverage | **Partial** (§3). Learning a task from a human demonstration is covered on the web (VideoWebArena) and on Windows desktop applications (AssistGUI). OSWorld and WindowsAgentArena, the subsets #675 names, have no demonstration input. No public benchmark feeds a recorder like Myco's. A full repoint is not possible today; the test tasks repoint to OSWorld Calc tasks where the compiler can reach them (follow-up 5) |
@@ -34,8 +34,11 @@ Counts by verdict:
 | fr-v1 demonstration families | 4 | 0 | 0 | 4 |
 
 The tasks get "fix", not "cut": a near-replay task is a useful control (does the replay path
-work on a fresh sheet at all?), and `capability-spec-2.md:476-478` already names a "repeat"
-and a "similar" stratum. What is wrong is using such tasks as the whole set and the
+work on a fresh sheet at all?). `capability-spec-2.md:476-478` records that an earlier draft
+of the spec proposed "repeat" and "similar" test strata, and that this split was dropped in
+favour of fr-v1, with "similar" (a family other than the demonstration's) left for a later
+version. Those lines do not name a repeat stratum that exists today; `fr-v2` would bring one
+back. What is wrong is using such tasks as the whole set and the
 headline. The families get "cut": a demonstration that is one cell edit has no procedure in
 it to learn, and no fix to the family keeps that shape.
 
@@ -67,7 +70,10 @@ positions from `src/tasks/fixture.ts` (`dataRowsForSeed`).
 - **The question r-v1 asks.** "After one real operator demonstration per family, does the
   hcu+shell agent with Myco's recorded workflow complete more fr-v1 tasks ... than the same
   agent without it?" (`prereg.json:24`). The R arm's tools are hcu+shell's plus
-  `run_workflow` (`prereg.json:30`). Step budget 30 (`prereg.json:83`).
+  `run_workflow` (`prereg.json:30`). Step budget 30 (`prereg.json:83`). The `run_workflow`
+  agent tool is not built yet: the r-v1 README lists it among the arms still to build
+  (`docs/product/capability-prereg/r-v1/README.md:49`). This verdict describes the tool as
+  the spec defines it (`capability-spec-2.md:439`).
 - **The workflow.** It addresses cells by record key and column header, and each distinct
   record and each edited value becomes a parameter (`docs/product/task-recording.md:86-90`).
   So a fr-v1 workflow is "edit column C of the record you name to the value you name, then
@@ -91,7 +97,7 @@ and S2 are the #701 audit's sources and are reused as cited there.
 | S2 | Windows Agent Arena, arXiv:2409.08264 and its project page | 154 Windows tasks across browsers, documents, video, coding and apps | **No** | #701 §3.1 (fetched there) |
 | P1 | VideoWebArena, arXiv:2410.19100 (ICLR 2025), <https://arxiv.org/abs/2410.19100> | 2,021 web tasks built on hand-made video tutorials. "Skill retention" tasks (1,621 in v2) test whether an agent can apply a human demonstration to finish a task. The authors report that tutorials made long-context models *worse* on skill retention (about 5 points on WebArena, about 10 on VisualWebArena) | **Yes**, a video tutorial; web only | Search summary |
 | P2 | AssistGUI, arXiv:2312.13108 (CVPR 2024), <https://arxiv.org/abs/2312.13108> | 100 Windows desktop tasks in nine applications, office work among the categories; the agent gets a query plus an instructional video and drives mouse and keyboard; best reported success 46% | **Yes**, an instructional video; Windows desktop | Search summary |
-| P3 | VideoGUI, arXiv:2406.10227 (NeurIPS 2024 Datasets and Benchmarks), <https://arxiv.org/abs/2406.10227> | 86 tasks from web instructional videos on visual-centric professional software, about 22.7 actions per task, graded per level (planning, narration, atomic action) | **Yes**, a video; not office documents | Search summary |
+| P3 | VideoGUI, arXiv:2406.10227 (NeurIPS 2024 Datasets and Benchmarks), <https://arxiv.org/abs/2406.10227> | 86 full tasks (the paper's statistics section also gives a 178-task figure; 86 is the full-task count) from web instructional videos on visual-centric professional software, about 22.7 actions per task, graded per level (planning, narration, atomic action) | **Yes**, a video; not office documents | Search summary |
 | P4 | WONDERBREAD, arXiv:2406.13264 (NeurIPS 2024), <https://arxiv.org/abs/2406.13264> | 2,928 human demonstrations of 598 WebArena workflows, each with a screen recording, an action trace and a written SOP; tasks include writing the SOP from a demonstration | **Yes**, but it grades documentation and understanding of a workflow, not executing it on new inputs | Search summary |
 | P5 | Agent Workflow Memory, arXiv:2409.07429 (ICML 2025), <https://arxiv.org/abs/2409.07429> | A method, evaluated on WebArena and Mind2Web: workflows induced from the agent's own past trajectories are reused on later tasks | **No human demonstration**; a method on existing web benchmarks, not a benchmark | Search summary |
 
@@ -132,18 +138,23 @@ differs from the demonstration. The #701 audit flagged this risk before the set 
 
 **R2. The R arm passes by copying two strings.** The instruction is a fixed template with the
 record key and the value in it. The R arm's whole job is to put those two strings into
-`run_workflow`'s bindings. A regular expression would score the same. A win shows that the
+`run_workflow`'s bindings (the tool as specified; it is not built yet, §2). A regular expression would score the same. A win shows that the
 tool works when it is handed the right bindings. It does not show that an agent can turn a
 demonstration into automation of new work.
 
-**R3. The baseline fails on the GUI, not on the task.** On this template the screenshot-only
-arm verified 0 of 30, 29 of them on the step budget, while Myco's compiled program verified
-29 of 30 (`docs/m1-scorecard.md:169`; the #701 audit's F7). The hcu+shell baseline drives
-the same kind of GUI with the same 30-step budget (`prereg.json:83`), and its shell is
-read-only (`docs/research/m2-hcu-shell-arm.md:125-140`). With `run_workflow`, the R arm makes
-the edit in one call and never drives the GUI. So r-v1's primary compares "a one-call write
-tool" with "pixel driving", and any non-GUI write tool would win it, with or without a
-recording. The comparison cannot tell a recording's value from a write path's value. This
+**R3. We expect the baseline to fail on the GUI, not on the task.** This is an expectation,
+not a measurement. The only measurement on this template is from another arm on another
+path: the screenshot-only arm, on the Windows VM, verified 0 of 30, 29 of them on the step
+budget, while Myco's compiled program verified 29 of 30 (`docs/m1-scorecard.md:169`; the
+#701 audit's F7). The hcu+shell baseline has not run (`docs/research/m2-hcu-shell-arm.md:3`,
+"Not run"), and r-v1 runs on the Linux path. The expectation rests on the design: the
+hcu+shell baseline drives the same kind of GUI with the same 30-step budget
+(`prereg.json:83`), and its shell is read-only (`docs/research/m2-hcu-shell-arm.md:125-140`).
+With `run_workflow` (as specified; not built yet, §2), the R arm makes the edit in one call
+and never drives the GUI. So r-v1's primary compares "a one-call write tool" with "pixel
+driving", and any non-GUI write tool would be expected to win it, with or without a
+recording. The verdict does not rest on R3: R1 and R2 alone deny the keep, and the confound
+below holds whatever the baseline's rate turns out to be. The comparison cannot tell a recording's value from a write path's value. This
 is an `r-v2` design fix (follow-up 4): a control arm with the same one-call keyed-edit tool
 and no recording.
 
@@ -173,6 +184,16 @@ arms face different tasks (R3). "On the first screen" means the record sits in t
 lands first, in `fr-v2`), **cut** (do not run).
 
 The per-row reasons repeat, because the rows are one template; each row stands alone.
+
+Oracle validity (e) is 4 for every row, including the `name` rows, where the #701 audit gave 5
+for the same template. The reason is the persisted format: fr-v1 is graded on CSV, so the
+user's native workbook is never graded (R5). This is a scoring judgment, stated here so the
+difference from #701 is not read as an error.
+
+A test pins the §5.1 and §5.2 tables, and the counts in §1, to the frozen manifest
+`docs/product/capability-prereg/r-v1/fr-v1-manifest.json` and the fixture sizes from
+`dataRowsForSeed` (`test/recording-eval/fr-v1-verdict-tables.test.ts`). Edit a table row and
+the manifest must agree, or that test fails.
 
 ### 5.1 fr-v1 tasks (30)
 
