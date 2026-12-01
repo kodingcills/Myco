@@ -361,7 +361,7 @@ the one that counts.
 
 ## Job timeouts
 
-`check (ubuntu-latest)` has `timeout-minutes: 15`, each macOS check shard has 25,
+`check (ubuntu-latest)` has `timeout-minutes: 25`, each macOS check shard has 25,
 `check (macos-latest)` (which only reads the shards' result) has 5, and
 `myco-agent tests` has 10. By 2026-11-27 the unsharded macOS `check` took 11-14 min on
 plain `main` and was cancelled at the 15-min limit (once on `main`, twice on #711); #747 step 1 (#758) raised it to 25
@@ -370,7 +370,11 @@ On 2026-11-30 contended macOS runners pushed shards past 15 min: both shards of 
 (run 46440708155) ran about 15 min and were cancelled at the limit, failing the
 required `check (macos-latest)` on a verified PR. #1000 raised each shard to
 25, the value #747 step 1 used, so a shard running 16-24 min no longer fails the check.
-This covers shard run time only: no test is retried or skipped, and Ubuntu stays at 15.
+This covers shard run time only: no test is retried or skipped.
+The same day #1029 raised `check (ubuntu-latest)` from 15 to 25 (lead ruling, option 1):
+the pc-v1 R5 shards (#881) push it past 15, and they stay under this required check, so a
+shard failure still blocks the merge. Its name and branch protection are unchanged.
+
 From 2026-11-23 to 11-25, macOS `myco-agent tests` took at most 0.9 min. A hang ends
 as "timed out" in the step that hung, not as an unexplained cancel. `viewer-perf` keeps
 20. A timeout counts from when a runner starts the job, so it never covers queue time.
@@ -419,14 +423,59 @@ tests can execute; on run 46199769827 both shards failed and the report failed. 
 pins run in `ci hygiene (workflows)`, which is not one of the six required checks: a PR
 that breaks one turns that job red, and a reviewer must not merge past it.
 
-**Not covered: files written at install time (#835, open).** The pins check the
-`package.json` scripts the steps call, their `pre`/`post` hooks (for install, only
-`preinstall` and `postinstall`) and that no `.npmrc` is committed. They do not cover code
-that runs inside the pinned `pnpm install` step: a bare `install`, `prepare`, `preprepare`
-or `postprepare` script in either `package.json`, or a root `.pnpmfile.cjs`, can write an
-`.npmrc` with `script-shell` at install time, and then a failing `pnpm typecheck`, `lint`,
-`test` or `build` exits 0 (round-3 verifier D1, measured). `main` has the same exposure.
-Until #835 closes it, review is the only guard against such a script or file.
+**Files written at install time (#835).** The pins check the `package.json` scripts the
+steps call, their `pre`/`post` hooks and that no `.npmrc` is committed. They also cover
+code that runs inside the pinned `pnpm install` step, which could otherwise write an
+`.npmrc` with `script-shell` after those checks looked, so that a failing `pnpm typecheck`,
+`lint`, `test` or `build` exits 0 (round-3 verifier D1 of #768, measured). In the root
+`package.json` and in each `pnpm-workspace.yaml` package's, no script may be named
+`preinstall`, `install`, `postinstall`, `preprepare`, `prepare`, `postprepare`,
+`prepublish`, `prepublishOnly`, `prepack`, `postpack`, `dependencies` or
+`pnpm:devPreinstall` (the names pnpm 10, which CI installs, runs for a workspace project
+during an install, plus those #835 names). There is no allowlist: an install-time need
+becomes an explicit, pinned CI step. No `.pnpmfile.cjs` or `.pnpmfile.mjs` may exist in
+any letter case (a symlink or an empty file counts), and no `pnpmfile`, `globalPnpmfile` or
+`configDependencies` setting may appear in `pnpm-workspace.yaml` or an `.npmrc`. Neither
+`package.json` may have a `packageManager` field: with one, the pinned pnpm 10 hands the
+install over to the version it names, and pnpm 9 runs the install scripts of a local
+dependency (#958 round-1 verifier D2, measured with pnpm 10.34.9 and 9.15.9). Neither
+`package.json` may have a `pnpm` or a `dependenciesMeta` field: pnpm 10 reads its
+build-allow settings (`neverBuiltDependencies`, `onlyBuiltDependencies`,
+`onlyBuiltDependenciesFile`, `allowBuilds`) and `configDependencies`, whose plugins'
+`pnpmfile.cjs` it loads, from the root's `pnpm` field, and `dependenciesMeta` injects a
+local dependency (#958 round-2 verifier B1 and B2). With a non-empty
+`neverBuiltDependencies` there, pnpm 10 ran all three install scripts of a local dependency
+written as a bare `tools/x/localdep.tgz`, or as a bare `tools/x/localdep` with
+`dependenciesMeta` injected (measured with pnpm 10.34.9); without a `pnpm` field it ran
+none, even from a lockfile hand-edited to resolve a `1.0.0` spec to that tarball. The
+dependency allowlist refuses by default (#1066). In either `package.json`, each of
+`dependencies`, `devDependencies`, `optionalDependencies`, `peerDependencies`, `overrides`
+and `resolutions` must be a map when present: an array, a string, a number, `true`,
+`false` or `null` there is refused. Inside those maps, and inside the `overrides`,
+`packageExtensions`, `catalog` and `catalogs` of `pnpm-workspace.yaml`, a map is walked,
+`true`, `false` and `null` pass, and a string must be a registry version, range or tag,
+`workspace:` with one, or `npm:<name>@` one. Every other value is refused: any other string,
+any list (even an empty one or one of registry ranges) and any number. Other strings are
+refused because pnpm reads many forms as a directory or tarball of the checkout (`file:`,
+`link:`, a bare path, `.tgz`, `.\x`, `C:x`) or as a git or URL source; arrays because pnpm
+10.34.9 installs `"dependencies": ["file:tools/x/localdep"]` (or a `.tgz` path, also in
+`devDependencies` and `optionalDependencies`, in either manifest) as dependency `0`
+(#958 round-3 verifier B5, measured). A `__proto__` key is refused anywhere in either
+`package.json`, at any depth and whatever it holds: pnpm 10.34.9 installs the specs of a
+top-level `"__proto__": {"dependencies": {...}}` (measured). A workspace package that is not
+a plain directory name fails the check, and the class-hunt test pins `pnpm-workspace.yaml`
+to `packages` alone.
+`InstallTimeCode` in `test/ci-hygiene/test_ci_plan.py` runs the class-hunt test against a
+copy of the repo with each probe added and each must fail it: a `prepare` script writing
+`script-shell`, a bare `install` script, the viewer's `prepare`, a root pnpmfile, a
+`packageManager` field, a local `file:` dependency, the verifier's P1 and P4 projects, a
+`pnpm.configDependencies` entry, an array in each dependency field and a `__proto__` key. With no `packageManager` field, no `pnpm` field, no
+committed `.npmrc` and the workspace file pinned, no package file can allow a build, so
+pnpm 10 runs no dependency's build script, a third party's included; today it reports
+"Ignored build scripts: esbuild". Not covered here: code that a pinned command itself runs
+(such as `scripts/generate-theme.mjs` inside `Lint`), and pnpm settings that come from the
+environment rather than a package file (the workflow pins above cover the install step's
+own text; the runner's global pnpm configuration is not checked).
 
 **Cost.** A PR now takes two macOS runners instead of one, so it is exposed twice to a
 no-runner cancellation (below). Re-run the cancelled shard; `check (macos-latest)` re-runs
