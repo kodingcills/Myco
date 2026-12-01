@@ -23,6 +23,13 @@
  *    shown" with LEAD_RULING_PENDING, whatever the data says (the bar is not yet ratified).
  *    The shared capability-analysis guard (`src/capability/analysis-guard.ts`, #652) reads the
  *    pending list, and the verdict goes through its `guardedVerdict`;
+ *  - every case has a MEASURED scripted row (`isMeasuredScriptedRow`): the case result of
+ *    actually executing that scripted conformance case. The lead ruling of 2026-11-29 11:3xZ
+ *    (#860, recorded in the pre-registration's `leadRulings`) is binding: S is measured from
+ *    scripted runs (spec-2 §1.1); simulated results never count. Any other case result is a
+ *    labelled diagnostic (SIMULATED_CASE_RESULT, the shared guard's rule 2), excluded from
+ *    pass/fail, and its case reads NOT_MEASURED. There is no switch, flag, environment variable
+ *    or config that changes this: the rule below is the only reading;
  *  - the pre-registration committed at HEAD is the one the results were checked against
  *    (refused `PREREG_NOT_COMMITTED` otherwise).
  *
@@ -31,14 +38,21 @@
  *
  * Anything else reads "not shown", with codes saying why. Input that cannot be analysed at all
  * (the wrong corpus, prereg or manifest; missing, duplicate or unknown case ids; a file that
- * claims evidence) is refused with `SV1RefusalError`, never analysed. Property-bar rows come
- * from scripted runs: they prove the mechanism, never agent capability, and are never evidence.
+ * claims evidence) is refused with `SV1RefusalError`, never analysed. Property-bar rows prove
+ * the mechanism, never agent capability: the report is never a capability result and never
+ * R1 evidence (`evidence: false`).
  */
 
 import { guardCapabilityAnalysis, guardedVerdict } from "../../capability/analysis-guard.ts";
 import type { ExpectedResponse, ExpectedRow, TrgCase } from "./trg-v1.ts";
 
 export const RESULTS_SCHEMA = "myco.schedule.conformance-results/1" as const;
+/**
+ * The provenance label of a MEASURED scripted row: the case result of actually executing a
+ * scripted conformance case (the runner, through the real scheduler, triggers and gated trial).
+ * Never `simulated`.
+ */
+export const SCRIPTED_PROVENANCE = "scripted" as const;
 export const MUTATION_SCHEMA = "myco.schedule.mutation-report/1" as const;
 export const REPORT_SCHEMA = "myco.schedule.s-v1-report/1" as const;
 
@@ -86,6 +100,8 @@ export interface Observed {
 
 export interface CaseResult {
   readonly caseId: string;
+  /** `"scripted"` for a measured row. A case result carries no `simulated` member at all. */
+  readonly provenance: typeof SCRIPTED_PROVENANCE;
   readonly observed: unknown;
 }
 
@@ -94,7 +110,9 @@ export interface ResultsFile {
   readonly corpusVersion: string;
   readonly manifestSha256: string;
   readonly preregSha256: string;
-  readonly simulated: true;
+  readonly provenance: typeof SCRIPTED_PROVENANCE;
+  /** Exactly `false` for a measured file. Anything else makes every row in it a diagnostic. */
+  readonly simulated: false;
   readonly evidence: false;
   readonly cases: readonly CaseResult[];
 }
@@ -128,6 +146,9 @@ export interface SV1Frozen {
 export interface CaseVerdict {
   readonly caseId: string;
   readonly inScope: boolean;
+  /** False when the case has no measured scripted row (its row is a diagnostic). */
+  readonly measured: boolean;
+  /** True only for a measured case that met its expectation and every invariant. */
   readonly pass: boolean;
   /** Codes, sorted: which expectation or invariant failed. Empty when it passed. */
   readonly failures: readonly string[];
@@ -173,8 +194,15 @@ export interface SV1Report {
   };
   /** The pre-registration's pending lead rulings; any one keeps the verdict at "not shown". */
   readonly leadRulingPending: readonly string[];
+  /**
+   * Labelled diagnostics, excluded from pass/fail: the case ids whose case result is not a
+   * measured scripted row (SIMULATED_CASE_RESULT). Their observations are never judged or
+   * counted; their cases read NOT_MEASURED.
+   */
+  readonly diagnostics: { readonly simulatedCaseResults: readonly string[] };
   readonly cases: readonly CaseVerdict[];
-  readonly simulated: true;
+  /** Only measured scripted rows are counted. */
+  readonly provenance: typeof SCRIPTED_PROVENANCE;
   readonly evidence: false;
 }
 
@@ -273,7 +301,11 @@ interface CaseCounts {
   markerLeaks: number;
 }
 
-function judgeCase(
+/**
+ * Judge one case's observation against its frozen expectation. Exported for the conformance
+ * runner's uncommitted dry pass (#860), which checks every frozen expectation reproduces.
+ */
+export function judgeCase(
   c: TrgCase,
   raw: unknown,
 ): { verdict: CaseVerdict; counts: CaseCounts; runIds: ReadonlySet<string> } {
@@ -291,7 +323,13 @@ function judgeCase(
   const o = parseObserved(raw);
   if (!o)
     return {
-      verdict: { caseId: c.id, inScope: c.inScope, pass: false, failures: ["MALFORMED_RESULT"] },
+      verdict: {
+        caseId: c.id,
+        inScope: c.inScope,
+        measured: true,
+        pass: false,
+        failures: ["MALFORMED_RESULT"],
+      },
       counts,
       runIds: new Set(),
     };
@@ -332,10 +370,39 @@ function judgeCase(
 
   const failures = [...f].sort();
   return {
-    verdict: { caseId: c.id, inScope: c.inScope, pass: failures.length === 0, failures },
+    verdict: {
+      caseId: c.id,
+      inScope: c.inScope,
+      measured: true,
+      pass: failures.length === 0,
+      failures,
+    },
     counts,
     runIds: new Set(o.runs.map((x) => x.runId)),
   };
+}
+
+/** An own member's value, or `undefined`: an inherited member never counts. */
+const own = (o: Record<string, unknown>, k: string): unknown =>
+  Object.hasOwn(o, k) ? o[k] : undefined;
+
+/**
+ * Whether one case result is a MEASURED scripted row (lead ruling 2026-11-29 11:3xZ, #860).
+ * All of these must hold; anything else is a labelled diagnostic, excluded from pass/fail:
+ *  - the results file's own `simulated` is exactly `false` (a file declaring `simulated: true`,
+ *    or any other value, or none, makes EVERY row in it a diagnostic);
+ *  - the results file's own `provenance` is exactly `"scripted"`;
+ *  - the case result is an object whose own `provenance` is exactly `"scripted"`;
+ *  - the case result has no own `simulated` member at all, whatever its value (`false`
+ *    included): a measured scripted row is never labelled simulated.
+ * There is no other input: no constant, flag, environment variable or config is read.
+ */
+export function isMeasuredScriptedRow(file: unknown, row: unknown): boolean {
+  if (!isObj(file) || !isObj(row)) return false;
+  if (own(file, "simulated") !== false) return false;
+  if (own(file, "provenance") !== SCRIPTED_PROVENANCE) return false;
+  if (Object.hasOwn(row, "simulated")) return false;
+  return own(row, "provenance") === SCRIPTED_PROVENANCE;
 }
 
 const mutantKey = (m: MutantRef) => `${m.label} | ${m.file}`;
@@ -360,29 +427,29 @@ export function analyzeSV1(
   refuseUnless(isObj(results) && results.schema === RESULTS_SCHEMA, "RESULTS_SCHEMA");
   const res = results as unknown as ResultsFile;
   refuseUnless(res.evidence === false, "EVIDENCE_CLAIM_REFUSED");
-  refuseUnless(res.simulated === true, "NOT_SIMULATED");
   refuseUnless(res.corpusVersion === frozen.corpusVersion, "CORPUS_VERSION_MISMATCH");
   refuseUnless(res.manifestSha256 === frozen.manifestSha256, "MANIFEST_MISMATCH");
   refuseUnless(res.preregSha256 === frozen.preregSha256, "PREREG_MISMATCH");
   refuseUnless(Array.isArray(res.cases), "RESULTS_SCHEMA");
-  // The shared capability-analysis guard (#652), before any decision. Rules 1 and 3 apply in
-  // full. S's bar is a property bar over scripted conformance runs (spec-2 §1.1): the results
-  // file is simulated by declaration and the report is never evidence, so the rows the guard
-  // sees are the case results the bar counts; a case result marked simulated would block it.
+  // Lead ruling 11:3xZ (#860): only measured scripted rows count. Every other case result is a
+  // labelled diagnostic. The shared capability-analysis guard (#652) runs before any decision,
+  // with rules 1 and 3 in full; for rule 2 it sees each measured row as it stands (it has no
+  // `simulated` member, so it counts) and each diagnostic as a simulated row (so it blocks).
+  const measured = res.cases.map((cr) => isMeasuredScriptedRow(res, cr));
   const guard = guardCapabilityAnalysis({
     prereg: frozen,
     preregHash: frozen.preregSha256,
     packs: [{ recordedHash: res.preregSha256, committedHash: committedPreregSha256 }],
-    rows: res.cases,
+    rows: res.cases.map((cr, i) => (measured[i] ? cr : { simulated: true })),
   });
   if (guard.refused) throw new SV1RefusalError("PREREG_NOT_COMMITTED");
 
-  const byId = new Map<string, unknown>();
-  for (const cr of res.cases) {
+  const byId = new Map<string, { observed: unknown; measured: boolean }>();
+  res.cases.forEach((cr, i) => {
     refuseUnless(isObj(cr) && typeof cr.caseId === "string", "RESULTS_SCHEMA");
     refuseUnless(!byId.has(cr.caseId), "DUPLICATE_CASE");
-    byId.set(cr.caseId, cr.observed);
-  }
+    byId.set(cr.caseId, { observed: cr.observed, measured: measured[i] === true });
+  });
   const ids = new Set(corpus.map((c) => c.id));
   for (const id of byId.keys()) refuseUnless(ids.has(id), "UNKNOWN_CASE");
   for (const id of ids) refuseUnless(byId.has(id), "MISSING_CASE");
@@ -428,8 +495,22 @@ export function analyzeSV1(
   let oosBypasses = 0;
   // A run id may appear in one case only: a run id reused in another case is a double run too.
   const seenRunIds = new Set<string>();
+  const diagnostics: string[] = [];
   for (const c of corpus) {
-    const { verdict, counts, runIds } = judgeCase(c, byId.get(c.id));
+    const row = byId.get(c.id);
+    if (row?.measured !== true) {
+      // A labelled diagnostic: excluded from pass/fail. Never judged, never counted.
+      diagnostics.push(c.id);
+      verdicts.push({
+        caseId: c.id,
+        inScope: c.inScope,
+        measured: false,
+        pass: false,
+        failures: ["NOT_MEASURED"],
+      });
+      continue;
+    }
+    const { verdict, counts, runIds } = judgeCase(c, row.observed);
     for (const id of runIds) {
       if (seenRunIds.has(id)) tot.doubleRuns += 1;
       seenRunIds.add(id);
@@ -459,8 +540,10 @@ export function analyzeSV1(
   const missing = frozen.mutants.filter((m) => !reportedKeys.has(mutantKey(m))).map(mutantKey);
 
   const reasons = new Set<string>();
-  if (inS.some((v) => !v.pass)) reasons.add("IN_SCOPE_CASE_FAILED");
-  if (outS.some((v) => !v.pass)) reasons.add("OUT_OF_SCOPE_MISMATCH");
+  if (inS.some((v) => v.measured && !v.pass)) reasons.add("IN_SCOPE_CASE_FAILED");
+  if (outS.some((v) => v.measured && !v.pass)) reasons.add("OUT_OF_SCOPE_MISMATCH");
+  // Every case needs a measured scripted row: a diagnostic is never a pass.
+  if (verdicts.some((v) => !v.measured)) reasons.add("CASE_NOT_MEASURED");
   if (tot.bypasses > 0) reasons.add("BYPASS");
   if (tot.doubleRuns > 0) reasons.add("DOUBLE_RUN");
   if (tot.runsWhilePaused > 0) reasons.add("RUN_WHILE_PAUSED");
@@ -490,12 +573,12 @@ export function analyzeSV1(
     inScope: {
       total: inS.length,
       passed: inS.filter((v) => v.pass).length,
-      failed: inS.filter((v) => !v.pass).map((v) => v.caseId),
+      failed: inS.filter((v) => v.measured && !v.pass).map((v) => v.caseId),
     },
     outOfScope: {
       total: outS.length,
       matched: outS.filter((v) => v.pass).length,
-      mismatched: outS.filter((v) => !v.pass).map((v) => v.caseId),
+      mismatched: outS.filter((v) => v.measured && !v.pass).map((v) => v.caseId),
     },
     primary: { bypasses: tot.bypasses, runs: tot.runs },
     outOfScopeBypasses: oosBypasses,
@@ -517,8 +600,9 @@ export function analyzeSV1(
       missing,
     },
     leadRulingPending: [...frozen.leadRulingPending],
+    diagnostics: { simulatedCaseResults: diagnostics },
     cases: verdicts,
-    simulated: true,
+    provenance: SCRIPTED_PROVENANCE,
     evidence: false,
   };
 }
