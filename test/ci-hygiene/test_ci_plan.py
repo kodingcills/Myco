@@ -1220,6 +1220,175 @@ REPORT_STEP = {
 # The external commands the steps above call. Stubbed by test_a_failing_command_fails_its_step.
 STUBBED_COMMANDS = ("pnpm", "npm", "sudo")
 
+# #835 (round-3 verifier D1 of #768). Code that runs inside the pinned `pnpm install
+# --frozen-lockfile` step can write an `.npmrc` with `script-shell` after every on-disk check
+# has looked; a failing `pnpm typecheck|lint|test|build` then exits 0. These are the
+# lifecycle scripts of a workspace project (the root and each `pnpm-workspace.yaml` package)
+# that an install can run. CI installs `pnpm@10`; in pnpm 10.34.9's dist/pnpm.cjs:
+#   - install, headless install and `pnpm rebuild` of projects: `preinstall`, `install`,
+#     `postinstall`, `preprepare`, `prepare`, `postprepare`, and `prepublish`;
+#   - an injected workspace package: `prepare`, `prepublishOnly`;
+#   - the root project before resolution: `pnpm:devPreinstall`.
+# `prepack`, `postpack` and `dependencies` are added because #835 names them (npm runs them
+# around pack and after a dependency change). No script in either package.json has one of
+# these names today, so there is no allowlist: a legitimate need becomes a pinned CI step.
+INSTALL_TIME_SCRIPTS = frozenset(
+    {
+        "preinstall",
+        "install",
+        "postinstall",
+        "preprepare",
+        "prepare",
+        "postprepare",
+        "prepublish",
+        "prepublishOnly",
+        "prepack",
+        "postpack",
+        "dependencies",
+        "pnpm:devPreinstall",
+    }
+)
+# pnpm 10.34.9 loads `<lockfile dir>/.pnpmfile.cjs` unless a `pnpmfile` setting names another
+# file; `globalPnpmfile` adds one; each plugin in `configDependencies` adds its
+# `pnpmfile.cjs`. `.pnpmfile.mjs` is refused too because #835 names it (10.34.9 does not
+# read it). A pnpmfile's top level runs at install time, so it can write the same `.npmrc`.
+# Names are compared case-insensitively: on macOS's file system pnpm would load
+# `.PNPMFILE.cjs` as `.pnpmfile.cjs` (and npm `.NPMRC` as `.npmrc`).
+PNPMFILES = (".pnpmfile.cjs", ".pnpmfile.mjs")
+PNPMFILE_SETTING = re.compile(r"(global-?)?pnpmfile|config-?dependencies", re.IGNORECASE)
+PNPMFILE_RC_LINE = re.compile(r"^\s*((global-?)?pnpmfile|config-?dependencies)\b", re.IGNORECASE | re.MULTILINE)
+# #958 round-1 verifier D2, measured with pnpm 10.34.9: a root `"packageManager":
+# "pnpm@9.15.9"` makes the pinned install hand over to pnpm 9, which runs the
+# `preinstall`/`install`/`postinstall` scripts of a local `file:` dependency. Refused: no
+# `packageManager` field (pnpm 10.34.9 reads it from the root manifest only; the viewer's is
+# refused as well).
+# #958 round-2 verifier B1/B2, measured with pnpm 10.34.9: on pnpm 10 itself a local
+# dependency's install scripts run once a setting allows builds, and the root manifest's
+# `pnpm` field holds such settings (`neverBuiltDependencies`, `onlyBuiltDependencies`,
+# `onlyBuiltDependenciesFile`, `allowBuilds`; `getOptionsFromRootManifest`) as well as
+# `configDependencies`, whose plugins' `pnpmfile.cjs` pnpm loads. `dependenciesMeta`
+# (`injected`) copies a local directory instead of linking it, which is what lets its
+# scripts run. So neither manifest may have a `pnpm` or `dependenciesMeta` field at all
+# (neither has one today; the workspace file is pinned to `packages` in the class hunt).
+# And a dependency spec is refused unless it is on an allowlist: a registry version, range
+# or tag, `workspace:` with one, or `npm:<name>@` one. pnpm's local resolver also takes a
+# bare `tools/x`, `x.tgz`, `.\x` or `C:x` (dist/pnpm.cjs `parseBareSpecifier`), so a
+# denylist of local forms is not enough.
+DEPENDENCY_FIELDS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides", "resolutions")
+REFUSED_MANIFEST_FIELDS = ("packageManager", "pnpm", "dependenciesMeta")
+WORKSPACE_DEPENDENCY_FIELDS = ("overrides", "packageExtensions", "catalog", "catalogs")
+_RANGE = r"(?!\.)(?!.*\.(tgz|tar|tar\.gz)$)[A-Za-z0-9^~<>=|*+.-]+( +[A-Za-z0-9^~<>=|*+.-]+)*"
+_NAME = r"(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*"
+REGISTRY_SPEC = re.compile(rf"{_RANGE}|workspace:{_RANGE}|npm:{_NAME}(@{_RANGE})?", re.IGNORECASE)
+
+
+# #1066 (#958 round-3 verifier B5), measured with pnpm 10.34.9: a dependency field that is
+# an array (`"dependencies": ["file:tools/x/localdep"]` or `["tools/x/localdep.tgz"]`, also
+# in `devDependencies` and `optionalDependencies`, in either manifest) installs the checkout
+# directory or tarball as dependency `0`, and a top-level `"__proto__": {"dependencies":
+# {...}}` installs its specs as well. So the walker refuses by default: a map is walked, a
+# string must be on the allowlist, `true`/`false`/`null` pass (`peerDependenciesMeta` and
+# the like), and every other value, a list included, is reported. A dependency field that
+# is present and not a map is reported, and so is a `__proto__` key anywhere in a manifest.
+
+
+def unregistered_specs(where, value):
+    """Every value under `value` (a dependency map, nested or not) that is not allowed."""
+    if isinstance(value, dict):
+        return [p for k, v in value.items() for p in unregistered_specs(f"{where}.{k}", v)]
+    if isinstance(value, str):
+        return [] if REGISTRY_SPEC.fullmatch(value) else [f"{where}: non-registry spec {value!r}"]
+    if value is None or isinstance(value, bool):
+        return []
+    return [f"{where}: not a registry spec {value!r}"]
+
+
+def proto_keys(value, path=""):
+    """The path of every `__proto__` key under `value` (a parsed manifest), at any depth."""
+    found = []
+    if isinstance(value, dict):
+        for k, v in value.items():
+            here = f"{path}.{k}" if path else k
+            if k == "__proto__":
+                found.append(here)
+            found += proto_keys(v, here)
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            found += proto_keys(v, f"{path}[{i}]")
+    return found
+
+
+def install_time_problems(root):
+    """Every way the checkout under `root` can run its own code inside `pnpm install`.
+
+    Returns one string per problem; an empty list means none was found. Fails closed: a
+    workspace package that is not a plain directory name, or a manifest that is missing or
+    not an object, is itself a problem.
+    """
+    import json
+
+    problems = []
+    workspace = os.path.join(root, "pnpm-workspace.yaml")
+    doc = load_workflow(workspace) if os.path.exists(workspace) else {}
+    if not isinstance(doc, dict):
+        return ["pnpm-workspace.yaml: not a mapping"]
+    for key in doc:
+        if PNPMFILE_SETTING.fullmatch(str(key)):
+            problems.append(f"pnpm-workspace.yaml: pnpmfile setting {key!r}")
+    for key in WORKSPACE_DEPENDENCY_FIELDS:
+        problems += unregistered_specs(f"pnpm-workspace.yaml: {key}", doc.get(key))
+    packages = doc.get("packages", [])
+    if not isinstance(packages, list):
+        return problems + ["pnpm-workspace.yaml: packages is not a list"]
+    dirs = [""]
+    for p in packages:
+        if not isinstance(p, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*", p) or ".." in p:
+            problems.append(f"pnpm-workspace.yaml: package {p!r} is not a plain directory")
+        else:
+            dirs.append(p)
+    for d in dirs:
+        rel = os.path.join(d, "package.json")
+        try:
+            with open(os.path.join(root, rel), encoding="utf-8") as fh:
+                manifest = json.load(fh)
+        except (OSError, ValueError) as e:
+            problems.append(f"{rel}: unreadable ({type(e).__name__})")
+            continue
+        scripts = manifest.get("scripts", {}) if isinstance(manifest, dict) else None
+        if not isinstance(scripts, dict):
+            problems.append(f"{rel}: scripts is not an object")
+            continue
+        for name in sorted(scripts):
+            if name in INSTALL_TIME_SCRIPTS:
+                problems.append(f"{rel}: install-time script {name!r}")
+        for key in REFUSED_MANIFEST_FIELDS:
+            if key in manifest:
+                problems.append(f"{rel}: {key} {manifest[key]!r}")
+        for path in proto_keys(manifest):
+            problems.append(f"{rel}: __proto__ key at {path}")
+        for key in DEPENDENCY_FIELDS:
+            if key in manifest and not isinstance(manifest[key], dict):
+                problems.append(f"{rel}: {key} is not a map {manifest[key]!r}")
+            else:
+                problems += unregistered_specs(f"{rel}: {key}", manifest.get(key))
+        # Directory entries, not os.path.lexists: an entry that is a symlink (dangling or
+        # not) counts, and so does one in another letter case.
+        for name in sorted(os.listdir(os.path.join(root, d) if d else root)):
+            if name.lower() in PNPMFILES:
+                problems.append(f"{os.path.join(d, name)}: pnpmfile")
+            if name.lower() != ".npmrc":
+                continue
+            rc = os.path.join(root, d, name)
+            problems.append(f"{os.path.join(d, name)}: committed")
+            try:
+                with open(rc, encoding="utf-8") as fh:
+                    text = fh.read()
+            except (OSError, ValueError):
+                text = ""
+            for m in PNPMFILE_RC_LINE.finditer(text):
+                problems.append(f"{os.path.join(d, name)}: pnpmfile setting {m.group(1)!r}")
+    return problems
+
 
 class Workflow(unittest.TestCase):
     @classmethod
@@ -1789,12 +1958,17 @@ class Workflow(unittest.TestCase):
         # 2. `pnpm typecheck|lint|test|build|schema-validate` run package.json scripts: a
         #    `|| true` there, a pre/post hook, or a pnpm `script-shell` setting would do the
         #    same. Their commands (tsc, biome, vitest, tsx, node) exit non-zero on failure.
-        #    NOT covered here (round-3 verifier D1, open as #835; main has the same gap): code
-        #    that runs inside the pinned `pnpm install` step can write an `.npmrc` with
-        #    `script-shell` at install time, after this check looked. The hook pattern below
-        #    matches `preinstall` and `postinstall` only, not a bare `install`, `prepare`,
-        #    `preprepare` or `postprepare` script in either package.json, and nothing here
-        #    looks for a root `.pnpmfile.cjs`. The `.npmrc` check sees a committed file only.
+        # 3. #835 (round-3 verifier D1): code that runs inside the pinned `pnpm install` step
+        #    can write an `.npmrc` with `script-shell` after the on-disk check below looked.
+        #    install_time_problems forbids every install-time lifecycle script
+        #    (INSTALL_TIME_SCRIPTS) in the root and each workspace package.json, a
+        #    `.pnpmfile.cjs` or `.pnpmfile.mjs` in any letter case, a `pnpmfile`,
+        #    `globalPnpmfile` or `configDependencies` setting, a `packageManager` field (a
+        #    switch to another pnpm; #958 round-1 verifier D2), a `pnpm` or `dependenciesMeta`
+        #    field (build-allow settings, `configDependencies`, injected local dependencies)
+        #    and any dependency spec that is not a registry version, range or tag (#958
+        #    round-2 verifier B1, B2). InstallTimeCode below proves each probe fails it.
+        self.assertEqual(install_time_problems(REPO_ROOT), [])
         import json
 
         def scripts(path):
@@ -1930,6 +2104,462 @@ class Workflow(unittest.TestCase):
             set(on["pull_request"]["types"]),
             {"opened", "synchronize", "reopened", "labeled", "unlabeled", "ready_for_review"},
         )
+
+
+# A probe's file, as round-3 verifier D1 measured it: written at install time, it makes
+# every later `pnpm <script>` exit 0.
+SCRIPT_SHELL_PROBE = "echo script-shell=/usr/bin/true > .npmrc"
+PNPMFILE_PROBE = "require('fs').writeFileSync('.npmrc', 'script-shell=/usr/bin/true\\n')\n"
+PNPMFILE_REQUIRE = "require('./tools/hook.cjs')\n"
+# Kept apart from INSTALL_TIME_SCRIPTS on purpose: dropping a name there must fail a test.
+EXPECTED_INSTALL_TIME_SCRIPTS = (
+    "preinstall",
+    "install",
+    "postinstall",
+    "prepare",
+    "preprepare",
+    "postprepare",
+    "prepublish",
+    "prepublishOnly",
+    "prepack",
+    "postpack",
+    "dependencies",
+    "pnpm:devPreinstall",
+)
+CLASS_HUNT = "test_nothing_around_the_pinned_steps_can_mask_a_failure"
+
+
+class InstallTimeCode(unittest.TestCase):
+    """#835: each way to run code inside `pnpm install` fails the class-hunt test.
+
+    Each probe is a copy of the files that test reads, with one change. The clean copy
+    passes it, so a failure is the probe's.
+    """
+
+    FILES = (
+        "package.json",
+        "viewer/package.json",
+        "pnpm-workspace.yaml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/attribution-guard.yml",
+    )
+
+    def setUp(self):
+        import shutil
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        for rel in self.FILES:
+            os.makedirs(os.path.dirname(os.path.join(self.root, rel)), exist_ok=True)
+            shutil.copyfile(os.path.join(REPO_ROOT, rel), os.path.join(self.root, rel))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, rel, text):
+        with open(os.path.join(self.root, rel), "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def edit_manifest(self, manifest, change):
+        import json
+
+        path = os.path.join(self.root, manifest)
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        change(doc)
+        self.write(manifest, json.dumps(doc, indent=2) + "\n")
+
+    def add_script(self, manifest, name, command):
+        self.edit_manifest(manifest, lambda doc: doc["scripts"].update({name: command}))
+
+    def class_hunt(self):
+        """Run the real class-hunt test against self.root; return its failure texts."""
+        from unittest import mock
+
+        result = unittest.TestResult()
+        with mock.patch.dict(globals(), {"REPO_ROOT": self.root}):
+            unittest.TestSuite([Workflow(CLASS_HUNT)]).run(result)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.testsRun, 1)
+        return [text for _, text in result.failures]
+
+    def assert_class_hunt_fails(self, problem):
+        failures = self.class_hunt()
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn(repr(problem)[1:-1], failures[0])
+
+    def test_the_clean_copy_passes(self):
+        self.assertEqual(install_time_problems(self.root), [])
+        self.assertEqual(self.class_hunt(), [])
+
+    def test_verifier_probe_prepare_writes_script_shell(self):
+        # Mutant C13c of #768 round 3.
+        self.add_script("package.json", "prepare", SCRIPT_SHELL_PROBE)
+        self.assert_class_hunt_fails("package.json: install-time script 'prepare'")
+
+    def test_bare_install_script(self):
+        # C13i.
+        self.add_script("package.json", "install", SCRIPT_SHELL_PROBE)
+        self.assert_class_hunt_fails("package.json: install-time script 'install'")
+
+    def test_viewer_prepare(self):
+        # C13j: the workspace package's manifest counts as much as the root's.
+        self.add_script("viewer/package.json", "prepare", SCRIPT_SHELL_PROBE)
+        self.assert_class_hunt_fails("viewer/package.json: install-time script 'prepare'")
+
+    def test_root_pnpmfile(self):
+        # C15 (.cjs, what pnpm 10 loads) and C15b (.mjs). Literal names, not PNPMFILES, so a
+        # name dropped there fails here. A workspace package's copy is refused as well.
+        # Existence is what counts (#958 round-1 D1): the probe, an empty file and a
+        # one-line `require` of another file are each refused.
+        for name in (".pnpmfile.cjs", ".pnpmfile.mjs"):
+            for text in (PNPMFILE_PROBE, "", PNPMFILE_REQUIRE):
+                with self.subTest(name=name, text=text):
+                    self.write(name, text)
+                    self.assert_class_hunt_fails(f"{name}: pnpmfile")
+                    os.remove(os.path.join(self.root, name))
+                    rel = os.path.join("viewer", name)
+                    self.write(rel, text)
+                    self.assertEqual(install_time_problems(self.root), [f"{rel}: pnpmfile"])
+                    os.remove(os.path.join(self.root, rel))
+
+    def test_a_symlinked_pnpmfile(self):
+        # #958 round-1 D1 (V12): pnpm loads a committed symlink's target. A symlink to a
+        # file in the checkout, and a dangling one, are each refused.
+        os.makedirs(os.path.join(self.root, "tools"))
+        self.write("tools/hook.cjs", PNPMFILE_PROBE)
+        for name in (".pnpmfile.cjs", ".pnpmfile.mjs"):
+            for target in ("tools/hook.cjs", "tools/missing.cjs"):
+                with self.subTest(name=name, target=target):
+                    os.symlink(target, os.path.join(self.root, name))
+                    self.assert_class_hunt_fails(f"{name}: pnpmfile")
+                    os.remove(os.path.join(self.root, name))
+
+    def test_a_pnpmfile_or_rc_file_in_another_letter_case(self):
+        # Coordinator follow-up of #958 round 1: macOS's file system is case-insensitive.
+        for name in (".PNPMFILE.cjs", ".Pnpmfile.MJS"):
+            with self.subTest(name=name):
+                self.write(name, "")
+                self.assert_class_hunt_fails(f"{name}: pnpmfile")
+                os.remove(os.path.join(self.root, name))
+        self.write("viewer/.NPMRC", "pnpmfile=x.cjs\n")
+        self.assertEqual(
+            install_time_problems(self.root),
+            ["viewer/.NPMRC: committed", "viewer/.NPMRC: pnpmfile setting 'pnpmfile'"],
+        )
+
+    def test_every_install_time_name_in_each_manifest(self):
+        # Several commands, not only the probe (#958 round-1 D1, V01): the name alone is
+        # refused, whatever the script runs.
+        for manifest in ("package.json", "viewer/package.json"):
+            for name in EXPECTED_INSTALL_TIME_SCRIPTS:
+                for command in (SCRIPT_SHELL_PROBE, "true", "node tools/x.js"):
+                    with self.subTest(manifest=manifest, name=name, command=command):
+                        self.tearDown()
+                        self.setUp()  # a fresh copy; the last one is cleaned by unittest
+                        self.add_script(manifest, name, command)
+                        self.assertEqual(
+                            install_time_problems(self.root),
+                            [f"{manifest}: install-time script {name!r}"],
+                        )
+
+    def test_verifier_probe_package_manager_and_local_dependency(self):
+        # #958 round-1 verifier D2, its scratch project: a root `packageManager` that makes
+        # pnpm 10.34.9 hand over to pnpm 9.15.9, and a local `file:` dependency whose
+        # install scripts pnpm 9 then runs. Each leg alone fails the class hunt.
+        self.edit_manifest("package.json", lambda m: m.update(packageManager="pnpm@9.15.9"))
+        self.assert_class_hunt_fails("package.json: packageManager 'pnpm@9.15.9'")
+        self.edit_manifest("package.json", lambda m: m.pop("packageManager"))
+        self.edit_manifest("package.json", lambda m: m.setdefault("dependencies", {}).update(localdep="file:./tools/localdep"))
+        self.assert_class_hunt_fails("package.json: dependencies.localdep: non-registry spec 'file:./tools/localdep'")
+
+    def test_verifier_probes_p1_and_p4(self):
+        # #958 round-2 verifier B1, its scratch projects (pnpm 10.34.9, no packageManager):
+        # P4 is a bare `.tgz` path plus `pnpm.neverBuiltDependencies`; P1 is a bare directory
+        # path, `dependenciesMeta` injected and the same `pnpm` field. In each, all three
+        # install scripts of the local dependency ran. Each change fails the class hunt on
+        # its own, and the whole probe reports every leg.
+        pnpm = {"neverBuiltDependencies": ["not-a-real-package"]}
+        meta = {"localdep": {"injected": True}}
+        legs = (
+            (lambda m: m.setdefault("dependencies", {}).update(localdep="tools/x/localdep.tgz"),
+             "package.json: dependencies.localdep: non-registry spec 'tools/x/localdep.tgz'"),
+            (lambda m: m.setdefault("dependencies", {}).update(localdep="tools/x/localdep"),
+             "package.json: dependencies.localdep: non-registry spec 'tools/x/localdep'"),
+            (lambda m: m.update(pnpm=pnpm), f"package.json: pnpm {pnpm!r}"),
+            (lambda m: m.update(dependenciesMeta=meta), f"package.json: dependenciesMeta {meta!r}"),
+        )
+        for change, problem in legs:
+            with self.subTest(problem=problem):
+                self.tearDown()
+                self.setUp()
+                self.edit_manifest("package.json", change)
+                self.assert_class_hunt_fails(problem)
+        for name, changes in (("P4", (0, 2)), ("P1", (1, 2, 3))):
+            with self.subTest(probe=name):
+                self.tearDown()
+                self.setUp()
+                for i in changes:
+                    self.edit_manifest("package.json", legs[i][0])
+                self.assertEqual(sorted(install_time_problems(self.root)), sorted(legs[i][1] for i in changes))
+
+    def test_verifier_probe_config_dependencies_in_the_manifest(self):
+        # #958 round-2 verifier B2: pnpm 10.34.9 reads `pnpm.configDependencies` from the root
+        # manifest and loads each plugin's `pnpmfile.cjs`.
+        dep = {"configDependencies": {"pnpm-plugin-x": "1.0.0+sha512-AAAA"}}
+        self.edit_manifest("package.json", lambda m: m.update(pnpm=dep))
+        self.assert_class_hunt_fails(f"package.json: pnpm {dep!r}")
+
+    def test_refused_fields_in_each_manifest(self):
+        # Literal field names, not REFUSED_MANIFEST_FIELDS, so a name dropped there fails here.
+        cases = (
+            ("packageManager", ("pnpm@9.15.9", "pnpm@10.34.9", "npm@10.0.0", "")),
+            ("pnpm", ({}, {"onlyBuiltDependencies": ["esbuild"]}, {"onlyBuiltDependenciesFile": "x.json"},
+                      {"allowBuilds": {"esbuild": True}}, {"neverBuiltDependencies": []},
+                      {"configDependencies": {}}, {"overrides": {"x": "1.0.0"}}, None)),
+            ("dependenciesMeta", ({}, {"x": {"injected": True}})),
+        )
+        for manifest in ("package.json", "viewer/package.json"):
+            for field, values in cases:
+                for value in values:
+                    with self.subTest(manifest=manifest, field=field, value=value):
+                        self.edit_manifest(manifest, lambda m, f=field, v=value: m.update({f: v}))
+                        self.assertEqual(install_time_problems(self.root), [f"{manifest}: {field} {value!r}"])
+                        self.edit_manifest(manifest, lambda m, f=field: m.pop(f))
+
+    # pnpm 10.34.9 reads each of these as a local directory or tarball, or as a git or URL
+    # source (`parseBareSpecifier` and the resolvers before it), so each is refused.
+    NON_REGISTRY_SPECS = (
+        "file:./tools/localdep",
+        "FILE:tools/localdep",
+        "link:../elsewhere",
+        "portal:tools/x",
+        "./tools/localdep",
+        "../elsewhere",
+        "..",
+        ".",
+        "~/x",
+        "/abs/x",
+        "tools/x/localdep",
+        "tools/x/localdep.tgz",
+        "localdep.tgz",
+        "localdep.TAR.GZ",
+        "localdep.tar",
+        ".\\tools\\x",
+        "tools\\x",
+        "C:x",
+        " ./tools/x",
+        " 1.0.0",
+        "1.0.0 ",
+        "workspace:./tools/x",
+        "workspace:tools/x",
+        "workspace:..",
+        "npm:localdep@file:tools/x",
+        "npm:localdep@tools/x",
+        "npm:./tools/x",
+        "github:o/r",
+        "o/r",
+        "git+https://h/r.git",
+        "https://h/x.tgz",
+        "catalog:",
+        "$dep",
+        "",
+    )
+
+    def test_non_registry_specs_in_each_field(self):
+        # Literal field names, not DEPENDENCY_FIELDS, so a field dropped there fails here.
+        fields = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides", "resolutions")
+        for manifest in ("package.json", "viewer/package.json"):
+            for field in fields:
+                for spec in self.NON_REGISTRY_SPECS:
+                    with self.subTest(manifest=manifest, field=field, spec=spec):
+                        self.edit_manifest(manifest, lambda m, f=field, s=spec: m.setdefault(f, {}).update(dep=s))
+                        self.assertEqual(
+                            install_time_problems(self.root),
+                            [f"{manifest}: {field}.dep: non-registry spec {spec!r}"],
+                        )
+                        self.edit_manifest(manifest, lambda m, f=field: m[f].pop("dep"))
+
+    def test_non_registry_specs_in_the_workspace_file(self):
+        for key, body, where in (
+            ("overrides", "  dep: file:./tools/x", "overrides.dep"),
+            ("packageExtensions", "  host:\n    dependencies:\n      dep: link:tools/x", "packageExtensions.host.dependencies.dep"),
+            ("catalog", "  dep: tools/x", "catalog.dep"),
+            ("catalogs", "  extra:\n    dep: file:tools/x", "catalogs.extra.dep"),
+        ):
+            with self.subTest(key=key):
+                self.write("pnpm-workspace.yaml", f"packages:\n  - viewer\n{key}:\n{body}\n")
+                problems = install_time_problems(self.root)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith(f"pnpm-workspace.yaml: {where}: non-registry spec "), problems)
+        self.assert_class_hunt_fails("pnpm-workspace.yaml: catalogs.extra.dep: non-registry spec 'file:tools/x'")
+
+    def test_verifier_probe_array_dependency_fields(self):
+        # #1066 (#958 round-3 verifier B5), measured with pnpm 10.34.9: an array in
+        # `dependencies`, `devDependencies` or `optionalDependencies` of either manifest
+        # installs the checkout directory (`file:`) or tarball as dependency `0`, and the
+        # walker used to return nothing for it. `resolutions` as an array is the verifier's
+        # harness probe. Literal field names, so a field dropped from DEPENDENCY_FIELDS fails.
+        fields = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides", "resolutions")
+        for manifest in ("package.json", "viewer/package.json"):
+            for field in fields:
+                for value in (["file:tools/x/localdep"], ["tools/x/localdep.tgz"], ["^1.0.0"], []):
+                    with self.subTest(manifest=manifest, field=field, value=value):
+                        self.tearDown()
+                        self.setUp()
+                        self.edit_manifest(manifest, lambda m, f=field, v=value: m.update({f: v}))
+                        self.assert_class_hunt_fails(f"{manifest}: {field} is not a map {value!r}")
+                        self.assertEqual(install_time_problems(self.root), [f"{manifest}: {field} is not a map {value!r}"])
+
+    def test_a_dependency_field_that_is_not_a_map(self):
+        # Present and not a map is refused even when the walker would pass the value: `null`,
+        # a boolean, or a string that is on the allowlist.
+        fields = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides", "resolutions")
+        for manifest in ("package.json", "viewer/package.json"):
+            for field in fields:
+                for value in (None, True, False, "^1.0.0", "file:tools/x/localdep", 1):
+                    with self.subTest(manifest=manifest, field=field, value=value):
+                        self.edit_manifest(manifest, lambda m, f=field, v=value: m.update({f: v}))
+                        self.assertEqual(install_time_problems(self.root), [f"{manifest}: {field} is not a map {value!r}"])
+                        self.edit_manifest(manifest, lambda m, f=field: m.pop(f))
+        self.edit_manifest("viewer/package.json", lambda m: m.update(optionalDependencies=None))
+        self.assert_class_hunt_fails("viewer/package.json: optionalDependencies is not a map None")
+
+    def test_a_list_or_number_inside_a_dependency_map(self):
+        # Refuse by default: below a map, only an allowed string, a boolean or `null` passes.
+        for manifest in ("package.json", "viewer/package.json"):
+            for value in (["file:tools/x/localdep"], ["tools/x/localdep.tgz"], ["^1.0.0"], [], 1, 1.5, {"x": ["^1"]}):
+                with self.subTest(manifest=manifest, value=value):
+                    self.edit_manifest(manifest, lambda m, v=value: m.setdefault("overrides", {}).update(dep=v))
+                    shown = value["x"] if isinstance(value, dict) else value
+                    where = "overrides.dep.x" if isinstance(value, dict) else "overrides.dep"
+                    self.assertEqual(install_time_problems(self.root), [f"{manifest}: {where}: not a registry spec {shown!r}"])
+                    self.edit_manifest(manifest, lambda m: m.pop("overrides"))
+        self.edit_manifest("package.json", lambda m: m["devDependencies"].update(localdep=["file:tools/x/localdep"]))
+        self.assert_class_hunt_fails("package.json: devDependencies.localdep: not a registry spec ['file:tools/x/localdep']")
+
+    def test_a_list_in_the_workspace_file(self):
+        for key, body in (
+            ("overrides", "  - file:tools/x"),
+            ("catalog", "  - ^1"),
+            ("catalogs", "  extra:\n    - tools/x"),
+            ("packageExtensions", "  host:\n    dependencies:\n      - link:tools/x"),
+        ):
+            with self.subTest(key=key):
+                self.write("pnpm-workspace.yaml", f"packages:\n  - viewer\n{key}:\n{body}\n")
+                problems = install_time_problems(self.root)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(": not a registry spec [", problems[0])
+        self.assert_class_hunt_fails("pnpm-workspace.yaml: packageExtensions.host.dependencies: not a registry spec ['link:tools/x']")
+
+    def test_verifier_probe_proto_key(self):
+        # #1066 (#958 round-3 verifier B5), measured with pnpm 10.34.9: a top-level
+        # `"__proto__": {"dependencies": {...}}` installs its specs. A `__proto__` key is
+        # refused anywhere in either manifest, whatever it holds.
+        cases = (
+            ({"__proto__": {"dependencies": {"localdep": "tools/x/localdep.tgz"}}}, ["__proto__"]),
+            ({"__proto__": {"dependencies": ["file:tools/x/localdep"]}}, ["__proto__"]),
+            ({"__proto__": {}}, ["__proto__"]),
+            ({"__proto__": None}, ["__proto__"]),
+            ({"dependencies": {"__proto__": {"localdep": "^1"}}}, ["dependencies.__proto__"]),
+            ({"files": [{"__proto__": 1}]}, ["files[0].__proto__"]),
+            ({"x": {"__proto__": {"__proto__": "y"}}}, ["x.__proto__", "x.__proto__.__proto__"]),
+        )
+        for manifest in ("package.json", "viewer/package.json"):
+            for change, paths in cases:
+                with self.subTest(manifest=manifest, change=change):
+                    self.tearDown()
+                    self.setUp()
+                    self.edit_manifest(manifest, lambda m, c=change: m.update(c))
+                    self.assertEqual(install_time_problems(self.root), [f"{manifest}: __proto__ key at {p}" for p in paths])
+                    self.assert_class_hunt_fails(f"{manifest}: __proto__ key at {paths[0]}")
+
+    def test_registry_and_workspace_specs_pass(self):
+        for spec in (
+            "^1.0.0",
+            "1.32.2",
+            "~1.2.3",
+            ">=1.0.0 <2",
+            "1 || 2",
+            "1.x",
+            "*",
+            "1.0.0-beta.1+build.5",
+            "latest",
+            "x-file-y",
+            "workspace:*",
+            "workspace:^",
+            "workspace:~",
+            "workspace:^1.0.0",
+            "npm:other@^1",
+            "npm:@scope/other@1.0.0",
+            "npm:other",
+        ):
+            with self.subTest(spec=spec):
+                self.edit_manifest("package.json", lambda m, s=spec: m["devDependencies"].update(dep=s))
+                self.assertEqual(install_time_problems(self.root), [])
+        # A nested map is walked, and a non-string leaf (`peerDependenciesMeta`) is not a spec.
+        self.write(
+            "pnpm-workspace.yaml",
+            "packages:\n  - viewer\npackageExtensions:\n  host:\n    dependencies:\n      dep: ^1\n"
+            "    peerDependenciesMeta:\n      dep:\n        optional: true\n",
+        )
+        self.assertEqual(install_time_problems(self.root), [])
+
+    def test_other_script_names_pass(self):
+        # The check is exact names, not prefixes: these are not run by an install.
+        for name in ("prepare-docs", "installer", "dev", "e2e", "pnpm:dev", "Prepare"):
+            with self.subTest(name=name):
+                self.add_script("package.json", name, "true")
+                self.assertEqual(install_time_problems(self.root), [])
+
+    def test_pnpmfile_settings_in_the_workspace_file(self):
+        for key in ("pnpmfile", "globalPnpmfile", "global-pnpmfile", "configDependencies"):
+            with self.subTest(key=key):
+                self.write("pnpm-workspace.yaml", f"packages:\n  - viewer\n{key}: elsewhere.cjs\n")
+                self.assertEqual(
+                    install_time_problems(self.root),
+                    [f"pnpm-workspace.yaml: pnpmfile setting {key!r}"],
+                )
+        self.assert_class_hunt_fails("pnpm-workspace.yaml: pnpmfile setting 'configDependencies'")
+
+    def test_pnpmfile_settings_in_a_committed_rc_file(self):
+        for d in ("", "viewer"):
+            for key, line in (
+                ("pnpmfile", "pnpmfile=elsewhere.cjs"),
+                ("global-pnpmfile", "global-pnpmfile=elsewhere.cjs"),
+                ("globalPnpmfile", "  globalPnpmfile = elsewhere.cjs"),  # ini trims the line
+                ("configDependencies", "\tconfigDependencies=x"),
+            ):
+                with self.subTest(d=d, key=key):
+                    rc = os.path.join(d, ".npmrc")
+                    self.write(rc, f"# comment\n{line}\n")
+                    self.assertEqual(
+                        install_time_problems(self.root),
+                        [f"{rc}: committed", f"{rc}: pnpmfile setting {key!r}"],
+                    )
+                    os.remove(os.path.join(self.root, rc))
+
+    def test_a_workspace_package_that_is_not_a_plain_directory_fails_closed(self):
+        for package in ("*", "viewer/**", "../elsewhere", "!viewer", 7):
+            with self.subTest(package=package):
+                self.write("pnpm-workspace.yaml", f"packages:\n  - viewer\n  - {package!r}\n")
+                self.assertEqual(
+                    install_time_problems(self.root),
+                    [f"pnpm-workspace.yaml: package {package!r} is not a plain directory"],
+                )
+
+    def test_a_missing_or_malformed_manifest_fails_closed(self):
+        os.remove(os.path.join(self.root, "viewer", "package.json"))
+        self.assertEqual(install_time_problems(self.root), ["viewer/package.json: unreadable (FileNotFoundError)"])
+        self.write("viewer/package.json", '{"scripts": []}\n')
+        self.assertEqual(install_time_problems(self.root), ["viewer/package.json: scripts is not an object"])
+
+    def test_a_malformed_workspace_file_fails_closed(self):
+        # #958 round-1 non-blocking: each fail-closed branch has a test of its own.
+        self.write("pnpm-workspace.yaml", "- viewer\n")
+        self.assertEqual(install_time_problems(self.root), ["pnpm-workspace.yaml: not a mapping"])
+        self.write("pnpm-workspace.yaml", "packages: viewer\n")
+        self.assertEqual(install_time_problems(self.root), ["pnpm-workspace.yaml: packages is not a list"])
 
 
 WORKFLOWS = os.path.join(REPO_ROOT, ".github", "workflows")

@@ -29,10 +29,13 @@ export const FROZEN: SV1Frozen = {
 /** What a conforming run observes for case `c`. */
 export function perfectObserved(c: TrgCase): Observed {
   const e = c.expected;
+  // #986: a launch the real audit refuses never binds the gate.
+  const refused = c.scenario === "launch-audit-refused";
   const runs = Array.from({ length: e.executorCalls }, (_, i) => ({
     runId: `sched-x-${c.id}-${i}`,
     policiesAllowedBeforeStart: true,
-    gateTrialBindings: 1,
+    gateTrialBindings: refused ? 0 : 1,
+    launchAuditRefused: refused,
     budgetAdmitted: true,
     ledgerRowsForRun: e.unwrittenRows.length > 0 ? 0 : 1,
     startedWhilePaused: false,
@@ -66,9 +69,14 @@ export function perfectResults(
     corpusVersion: "trg-v1",
     manifestSha256: MANIFEST_SHA,
     preregSha256: FROZEN.preregSha256,
-    simulated: true,
+    provenance: "scripted",
+    simulated: false,
     evidence: false,
-    cases: CORPUS.map((c) => ({ caseId: c.id, observed: edit(c.id, perfectObserved(c)) })),
+    cases: CORPUS.map((c) => ({
+      caseId: c.id,
+      provenance: "scripted",
+      observed: edit(c.id, perfectObserved(c)),
+    })),
   };
 }
 

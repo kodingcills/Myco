@@ -164,7 +164,11 @@ export interface GateResult {
   /** True exactly when `verdict` is `verified`. The only field a harness needs to gate on. */
   readonly accepted: boolean;
   readonly reasonCodes: readonly ReasonCode[];
-  /** Human-readable reasons, from the oracle or from the gate. Not a stable contract. */
+  /**
+   * Human-readable reasons. Not a stable contract. In the result `Gate.check` returns (what
+   * the agent reads) they are gate-authored text keyed by `reasonCodes` (`agentReasons` in
+   * `reasons.ts`); the oracle's own reasons go to the operator's `onDecision` only.
+   */
   readonly reasons: readonly string[];
   readonly evidenceRefs: readonly EvidenceRef[];
   /** The request fields as the gate understood them (absent when the request was unusable). */
@@ -274,8 +278,9 @@ export const CORRECTION_VALUE_LIMIT = 200;
 /** Most collateral addresses a correction lists (the rest are counted in `more`). */
 export const CORRECTION_CELL_LIMIT = 10;
 
-/** The request fields the API defines. */
-const ALLOWED_FIELDS = new Set(["apiVersion", "taskId", "runId", "claim"]);
+/** The request fields the API defines, in the order reasons list them. */
+export const REQUEST_FIELDS = ["apiVersion", "taskId", "runId", "claim"] as const;
+const ALLOWED_FIELDS = new Set<string>(REQUEST_FIELDS);
 
 /**
  * Names that would be oracle inputs if the gate accepted them. Rejected with
@@ -337,9 +342,12 @@ export type ParsedRequest =
   | {
       readonly ok: false;
       readonly code: ReasonCode;
+      /** Operator-side text (the decision log); the agent gets `agentReasons` instead. */
       readonly reason: string;
       /** Whatever usable identifiers the request did carry, for the audit record. */
       readonly partial: GateResult["request"];
+      /** UNKNOWN_FIELD only: how many fields the API does not define. Never their names. */
+      readonly unknownFields?: number;
     };
 
 function partialOf(raw: Record<string, unknown>): GateResult["request"] {
@@ -369,11 +377,13 @@ export function parseGateRequest(raw: unknown): ParsedRequest {
   }
   const unknown = keys.filter((key) => !ALLOWED_FIELDS.has(key));
   if (unknown.length > 0) {
+    // A count, never the names: a key name is agent-chosen text (H-02).
     return {
       ok: false,
       code: "UNKNOWN_FIELD",
-      reason: `unknown request field(s): ${unknown.join(", ")}; allowed: ${[...ALLOWED_FIELDS].join(", ")}`,
+      reason: `unknown request field(s): ${unknown.length}; allowed: ${REQUEST_FIELDS.join(", ")}`,
       partial,
+      unknownFields: unknown.length,
     };
   }
   if (record.apiVersion !== undefined && record.apiVersion !== GATE_API_VERSION) {

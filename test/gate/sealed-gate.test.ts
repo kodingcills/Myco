@@ -28,6 +28,7 @@ import {
   runGatedTrial,
 } from "../../src/gate/gated-trial.ts";
 import { GATE_TOOL, handleLine } from "../../src/gate/mcp-server.ts";
+import { agentReasons } from "../../src/gate/reasons.ts";
 import { createSealedGate, gateGroundTruth, sealedEvidenceReader } from "../../src/gate/sealed.ts";
 import { builtinTasks } from "../../src/gate/tasks.ts";
 import type { AgentLaunchPlan } from "../../src/integrity/launch.ts";
@@ -39,7 +40,7 @@ import {
   type SealReceipt,
   VerdictVault,
 } from "../../src/integrity/vault.ts";
-import { todoStore } from "./helpers.ts";
+import { expectAgentProjection, operatorCopy, todoStore } from "./helpers.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 /** The family oracle's sources, hashed at seal. */
@@ -174,6 +175,8 @@ async function trial(
   oracleSources: readonly string[] = ORACLE_SOURCES,
 ) {
   const record: MockRecord = { extraCalls: [], captured: false };
+  // The operator's decision log: the oracle's and the reader's own reasons (H-16, #1045).
+  const decisions: GateResult[] = [];
   const outcome = await runGatedTrial({
     vault,
     runId,
@@ -183,20 +186,28 @@ async function trial(
     transport: mockTransport(taskId, runId, record, agentAlso),
     oracleSources,
     onIntegrity: (violations) => integrity.push([...violations]),
+    onDecision: (result) => {
+      decisions.push(result);
+    },
   });
   if (outcome.status !== "decided") throw new Error("audit refused the gated plan");
-  return { ...outcome, record };
+  return { ...outcome, record, decisions };
 }
 
 /** A gate for an already-decided trial, as the harness rebuilds it to re-check. */
 function gateFor(taskId: string, runId: string, receipt: SealReceipt): Gate {
-  return createSealedGate({
-    tasks,
-    vault,
-    binding: { runId, receipt },
-    taskId,
-    onIntegrity: (violations) => integrity.push([...violations]),
-  });
+  // `check` returns the operator's copy, after checking the agent's is its code-keyed
+  // projection (H-16, #1045).
+  return operatorCopy(
+    {
+      tasks,
+      vault,
+      binding: { runId, receipt },
+      taskId,
+      onIntegrity: (violations: readonly IntegrityViolation[]) => integrity.push([...violations]),
+    },
+    createSealedGate,
+  );
 }
 
 function overwrite(path: string, content: string | Uint8Array): void {
@@ -233,10 +244,21 @@ describe("gated trial on the mock transport: verdict from sealed copies", () => 
   });
 
   it("a gate call before stop and capture is uncertain, never verified", async () => {
-    const { record, result } = await trial("df-s01", "run-s01");
+    const { record, result, decisions } = await trial("df-s01", "run-s01");
     const mid = record.midRun as GateResult;
-    expectNotVerified(mid, "STATE_UNREADABLE", /no sealed capture yet/);
-    expect(mid.reasons.join("\n")).toMatch(/integrity:agent-not-stopped/);
+    // The agent's mid-run reply: the code's line only (H-16, #1045).
+    expectNotVerified(mid, "STATE_UNREADABLE");
+    expect(mid.reasons).toEqual(agentReasons(mid.reasonCodes));
+    expect(mid.reasons.join("\n")).not.toMatch(/integrity:|sealed capture/);
+    // The detail is in the operator's decision log.
+    const logged = decisions[0] as GateResult;
+    expectAgentProjection(mid, logged);
+    expectNotVerified(logged, "STATE_UNREADABLE", /no sealed capture yet/);
+    expect(logged.reasons.join("\n")).toMatch(/integrity:agent-not-stopped/);
+    // The trial record keeps the harness's post-stop check as the operator logged it.
+    expect(decisions).toHaveLength(2);
+    expect(result).toEqual(decisions[1]);
+    expect(result.reasons).not.toEqual(agentReasons(result.reasonCodes));
     // The same gate, after capture, verifies: the difference is the sealed capture.
     expect(result.verdict).toBe("verified");
   });
@@ -260,6 +282,70 @@ describe("gated trial on the mock transport: verdict from sealed copies", () => 
       runId: "run-s02",
     });
     expect(again.verdict).toBe("refuted");
+  });
+});
+
+/**
+ * #1045 round 2 (D1): `runGatedTrial` records the operator's copy only of a decision that was
+ * logged. When the post-stop decision's log write fails, the record is the gate's returned
+ * AUDIT_FAILED result: never the unlogged decision itself, never the earlier mid-run one.
+ */
+describe("gated trial whose post-stop decision cannot be logged (AUDIT_FAILED)", () => {
+  async function unloggedPostStop(runId: string, captureCheckpoints?: { max: number }) {
+    const record: MockRecord = { extraCalls: [], captured: false };
+    const logged: GateResult[] = [];
+    let writes = 0;
+    const outcome = await runGatedTrial({
+      vault,
+      runId,
+      taskId: "df-s01",
+      tasks,
+      plan: gatedPlan(runId),
+      transport: mockTransport("df-s01", runId, record),
+      oracleSources: ORACLE_SOURCES,
+      // The mid-run decision is logged; the harness's post-stop one is not.
+      onDecision: (result) => {
+        writes += 1;
+        if (writes > 1) throw new Error(`decision log unavailable at ${base}/audit.jsonl`);
+        logged.push(result);
+      },
+      ...(captureCheckpoints ? { captureCheckpoints } : {}),
+    });
+    if (outcome.status !== "decided") throw new Error("audit refused the gated plan");
+    return { ...outcome, record, logged, writes };
+  }
+
+  function expectAuditFailed(result: GateResult): void {
+    // The oracle passed, but the decision was not logged: not verified, not accepted.
+    expect(result.reasonCodes).toEqual(["ORACLE_PASS", "AUDIT_FAILED"]);
+    expect(result.verdict).toBe("uncertain");
+    expect(result.accepted).toBe(false);
+    // The gate's returned (agent) copy: code-keyed reasons, no operator diagnostic.
+    expect(result.reasons).toEqual(agentReasons(result.reasonCodes));
+    expect(result.reasons.join("\n")).not.toContain("decision log unavailable");
+    expect(result.reasons.join("\n")).not.toContain(base);
+  }
+
+  it("records the returned AUDIT_FAILED result, not the unlogged pass or the mid-run decision", async () => {
+    const { result, record, logged, writes } = await unloggedPostStop("run-s01");
+    expect(writes).toBe(2);
+    // The mid-run decision was logged, and it is not what the trial records.
+    expect(logged).toHaveLength(1);
+    expect(logged[0]?.verdict).toBe("uncertain");
+    expect(logged[0]?.reasonCodes).toContain("STATE_UNREADABLE");
+    expect((record.midRun as GateResult).reasonCodes).toEqual(logged[0]?.reasonCodes);
+    expectAuditFailed(result);
+    expect(result).not.toEqual(logged[0]);
+  });
+
+  it("holds with checkpointed mid-run capture on (#588's in-memory decision log)", async () => {
+    const { result, logged, writes, captureCheckpoints } = await unloggedPostStop("run-s01", {
+      max: 1,
+    });
+    expect(captureCheckpoints).toBe("on");
+    expect(writes).toBe(2);
+    expect(logged).toHaveLength(1);
+    expectAuditFailed(result);
   });
 });
 
@@ -403,12 +489,10 @@ describe("the agent's run id never selects another trial's sealed bytes", () => 
         t.id === "df-s01" ? { ...t, spec: { items: [runTask("df-s01").items[0]] } } : t,
       ),
     );
-    const gate = createSealedGate({
-      tasks: weaker,
-      vault,
-      binding: { runId: "run-0", receipt },
-      taskId: "df-s01",
-    });
+    const gate = operatorCopy(
+      { tasks: weaker, vault, binding: { runId: "run-0", receipt }, taskId: "df-s01" },
+      createSealedGate,
+    );
     const r = await gate.check({ taskId: "df-s01", runId: "run-0" });
     expectNotVerified(r, "STATE_UNREADABLE", /sealed spec differs/);
   });

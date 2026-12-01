@@ -58,9 +58,28 @@ export function todoFrameSvg(observation: DesktopObservation, step: number): str
   return frame(440, 360, "myco-todo (mock transport)", body);
 }
 
+/** One grid cell as the frame draws it: its id (`A1`) and its visible value. */
+export interface GridCell {
+  readonly id: string;
+  readonly value: string;
+}
+
 /** The fake spreadsheet (`FakeSpreadsheetApp`) as a frame: the first rows of its grid. */
 export function gridFrameSvg(state: AppState, step: number, maxRows = 8): string {
-  const cells = state.nodes.filter((node) => node.role === "cell");
+  return gridCellsFrameSvg(
+    state.nodes
+      .filter((node) => node.role === "cell")
+      .map((node) => ({ id: node.id, value: node.value })),
+    step,
+    maxRows,
+  );
+}
+
+/**
+ * The same frame from the sheet's cells alone, in node order: all `gridFrameSvg` reads of the
+ * state. A recorded demo frame is re-drawn from these (`demo-frames.ts`).
+ */
+export function gridCellsFrameSvg(cells: readonly GridCell[], step: number, maxRows = 8): string {
   const byId = new Map(cells.map((node) => [node.id, node.value]));
   const cols: string[] = [];
   for (const node of cells) {

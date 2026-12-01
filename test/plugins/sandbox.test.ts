@@ -665,6 +665,13 @@ describe("D3: plugin output is bounded on the host disk during the call", () => 
     expect(calls).toHaveLength(1); // exactly one answer file, measured at its removal
     const final = calls[0] as { size: number; alloc: number };
     expect(final.size).toBeGreaterThanOrEqual(0);
+    // #1007: never pass on a watcher that sampled nothing. The answer file exists from before
+    // the child starts until the sandbox's cleanup removes it, so a watcher sampling every few
+    // milliseconds sees it for the whole of the call.
+    expect(
+      w.seen,
+      "the disk watcher took no sample of the answer file during the call",
+    ).toBeGreaterThan(0);
     expect(w.maxSize).toBeLessThanOrEqual(final.size); // a sample never beats the maximum
     return { ...w, final };
   };
@@ -796,6 +803,23 @@ export default { oracle() { return { status: "refuted", code: "X" }; } };`,
     expect(w.final.size).toBeGreaterThan(CAP);
     expect(w.final.size).toBeLessThanOrEqual(HARD_BOUND);
     expect(w.maxSize).toBeLessThanOrEqual(HARD_BOUND);
+  }, 30_000);
+
+  // #1007: a call whose answer file the watcher never saw fails, with a message saying so, even
+  // though every size bound holds trivially. The answer file here lives outside the watched
+  // TMPDIR, so no sample can ever land on it; the cleanup hook still measures it.
+  it("a watcher that took no sample of the answer file fails the call instead of passing it", async () => {
+    const outside = tempDir("myco-plugin-1007-");
+    const run = (): SandboxResult => {
+      const io = join(outside, "myco-plugin-io-unseen");
+      mkdirSync(io);
+      writeFileSync(join(io, "out.json"), "");
+      rmSync(io, { recursive: true, force: true });
+      return { ok: false, code: "PLUGIN_OUTPUT_TOO_LARGE" };
+    };
+    await expect(watched(run)).rejects.toThrow(
+      "the disk watcher took no sample of the answer file during the call",
+    );
   }, 30_000);
 
   it("an answer of exactly the cap still fits under the kernel limit (control)", async () => {

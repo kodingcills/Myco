@@ -14,14 +14,14 @@ import { EXIT_REFUTED, EXIT_UNCERTAIN, EXIT_VERIFIED, main } from "../../src/gat
 import { FAMILIES } from "../../src/gate/families.ts";
 import {
   buildRegistry,
-  createGate,
   type EvidenceReader,
   fileEvidenceReader,
   type TaskRegistry,
 } from "../../src/gate/gate.ts";
 import { decideProfile, type LoProfileSpec, loProfileFamily } from "../../src/gate/lo-profile.ts";
+import { agentReasons } from "../../src/gate/reasons.ts";
 import { loadTasksFile } from "../../src/gate/tasks.ts";
-import { tempRoot, writeState } from "./helpers.ts";
+import { expectAgentProjection, operatorGate, tempRoot, writeState } from "./helpers.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const TASKS_FILE = join(ROOT, "src", "gate", "osworld-tasks.json");
@@ -67,7 +67,8 @@ async function check(
   const root = tempRoot();
   const runId = "r1";
   if (content !== undefined) writeState(root, runId, STATE, content);
-  const gate = createGate({
+  // The operator's copy (oracle reasons); the agent's is checked to be its projection (H-16).
+  const gate = operatorGate({
     tasks: registry(),
     reader: (options.reader ?? fileEvidenceReader)(root),
     assignment: { taskId, runId },
@@ -347,6 +348,18 @@ describe("fail closed: anything the oracle cannot read or judge is uncertain, ne
       "an oor:type of boolean on the integer",
       profile(item(SAVE_PATH, "TimeIntervall", "3", ' oor:type="xs:boolean"')),
     ],
+    // #1014 (#990 round-3 B1, X5): every matching prop of one item counts, not only the first.
+    [
+      "two entries for the setting in one item",
+      profile(
+        `<item oor:path="${SAVE_PATH}"><prop oor:name="TimeIntervall" oor:op="fuse"><value>3</value></prop><prop oor:name="TimeIntervall" oor:op="fuse"><value>10</value></prop></item>`,
+      ),
+    ],
+    // #1014 (#990 round-3 B1, X6): boolean takes only xs:boolean.
+    [
+      "an oor:type that is not a boolean type on the boolean",
+      profile(item(SAVE_PATH, "Enabled", "true", ' oor:type="xs:string"'), interval("3")),
+    ],
   ];
   for (const [name, content] of unjudgeable)
     it(`${name}: uncertain ORACLE_UNCERTAIN`, async () => {
@@ -390,6 +403,20 @@ describe("fail closed: anything the oracle cannot read or judge is uncertain, ne
       ),
     ],
     ["unterminated", profile(interval("3")).replace("</oor:items>", "")],
+    // #1014 (#990 round-3 B1, X13, X14): an element LibreOffice does not write, by its
+    // namespace as well as its local name.
+    [
+      "a prop in a foreign namespace",
+      profile(
+        `<item oor:path="${SAVE_PATH}"><x:prop xmlns:x="urn:x" oor:name="TimeIntervall"><value>3</value></x:prop></item>`,
+      ),
+    ],
+    [
+      "an item in a foreign namespace",
+      profile(
+        `<x:item xmlns:x="urn:x" oor:path="${SAVE_PATH}"><prop oor:name="TimeIntervall" oor:op="fuse"><value>3</value></prop></x:item>`,
+      ),
+    ],
   ];
   for (const [name, content] of corrupt)
     it(`${name}: uncertain STATE_CORRUPT`, async () => {
@@ -606,7 +633,8 @@ describe("independence: the oracle cannot read OSWorld's evaluator inputs or the
     const reads: string[] = [];
     graderSide(root, "r1", taskId, score);
     if (persisted !== undefined) writeState(root, "r1", STATE, persisted);
-    const gate = createGate({
+    // The operator's copy (oracle reasons); the agent's is checked to be its projection (H-16).
+    const gate = operatorGate({
       tasks: registry(),
       reader: spied(root, reads),
       assignment: { taskId, runId: "r1" },
@@ -771,11 +799,19 @@ describe("the decision is persisted in the run directory (#956, as #954 item 2)"
         "--json",
       ]);
       expect(code).toBe(exit);
+      const result = JSON.parse(out);
       const lines = readFileSync(log, "utf8")
         .trim()
         .split("\n")
         .map((l) => JSON.parse(l));
-      expect(lines).toEqual([JSON.parse(out)]);
+      // One line per decision: the same decision, with the oracle's English in the audit log
+      // and code-keyed reasons on stdout (H-16, #1045).
+      expect(lines).toHaveLength(1);
+      expectAgentProjection(result, lines[0]);
+      expect(result.reasons).toEqual(agentReasons(result.reasonCodes));
+      const detail = content === undefined ? "does not exist" : "LibreOffice profile";
+      expect(lines[0].reasons.join("\n")).toContain(detail);
+      expect(out).not.toContain(detail);
       expect(lines[0]).toMatchObject({
         apiVersion: "myco.gate/v1",
         verdict,

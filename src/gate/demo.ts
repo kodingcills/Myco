@@ -36,6 +36,7 @@ import { mcpStdio } from "../baseline/mcp-stdio.ts";
 import type { DesktopObservation } from "../discovery/live-runner.ts";
 import { MockDesktop } from "../discovery/mock-desktop.ts";
 import { runTask } from "../discovery/run-tasks.ts";
+import { TIMELINE_FILE } from "../watch/frames.ts";
 import { currentAnchor, type TimelineRecord, timelineRecord } from "../watch/timeline.ts";
 import type { GateResult, ReasonCode } from "./api.ts";
 import { GATE_TOOL, PROTOCOL_VERSIONS } from "./mcp-server.ts";
@@ -147,6 +148,18 @@ export type DemoFrameObserver = (
 export interface TrialReplayFiles {
   readonly log: string;
   readonly manifest: string;
+}
+
+/**
+ * The two files a trial's own record is written to under a demo's `replayDir`:
+ * `<replayDir>/<runId>/gate-decisions.jsonl` and `<replayDir>/<runId>/timeline.jsonl`. The
+ * run's recorded frames go beside them (`src/watch/demo-record.ts`, issue #1019).
+ */
+export function replayFiles(replayDir: string, runId: string): TrialReplayFiles {
+  return {
+    log: join(replayDir, runId, "gate-decisions.jsonl"),
+    manifest: join(replayDir, runId, TIMELINE_FILE),
+  };
 }
 
 /**
@@ -343,13 +356,22 @@ async function callBoundGate(
   }
 }
 
-export async function runMockDemo(
-  options: { readonly outDir?: string; readonly onFrame?: DemoFrameObserver } = {},
-): Promise<DemoReport> {
+export interface DemoOptions {
+  readonly outDir?: string;
+  readonly onFrame?: DemoFrameObserver;
+  /**
+   * When given, each trial's own log and timeline manifest are also written to
+   * `replayFiles(replayDir, runId)` as they grow (issue #1019), for replay and the clip.
+   */
+  readonly replayDir?: string;
+}
+
+export async function runMockDemo(options: DemoOptions = {}): Promise<DemoReport> {
   const outDir = options.outDir ?? mkdtempSync(join(tmpdir(), "myco-gate-demo-"));
   const evidenceRoot = join(outDir, "evidence");
   const auditLog = join(outDir, "gate-decisions.jsonl");
   mkdirSync(evidenceRoot, { recursive: true });
+  const replayDir = options.replayDir;
 
   // One recorder per bound trial (§1.2): every scenario of a run is bound to the same trial.
   const trials = new Map<string, TrialRecorder>();
@@ -357,7 +379,13 @@ export async function runMockDemo(
     const known = trials.get(scenario.runId);
     if (known !== undefined && known.taskId !== scenario.taskId)
       throw new Error("demo scenarios bind one run to two tasks");
-    const trial = known ?? new TrialRecorder(scenario.taskId, scenario.runId);
+    const trial =
+      known ??
+      new TrialRecorder(
+        scenario.taskId,
+        scenario.runId,
+        replayDir === undefined ? undefined : replayFiles(replayDir, scenario.runId),
+      );
     trials.set(scenario.runId, trial);
     return trial;
   };
