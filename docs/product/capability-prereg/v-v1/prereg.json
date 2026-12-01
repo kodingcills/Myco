@@ -107,7 +107,7 @@
     },
     {
       "path": "src/capability/analysis-guard.ts",
-      "sha256": "21c600d2a3fa160b73c0446f095b45a8f51a475413632675ac478ef51d4dc841"
+      "sha256": "0cd2ade9e1a3cc1452ecbb4318cd6a211f689eb9e9b940e97fa2f4f7d71110d1"
     }
   ],
   "analysisCommand": "npx tsx scripts/orch-v-bar.ts --pack <pack.json>",

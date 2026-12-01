@@ -47,18 +47,24 @@
  * `test/capability/analysis-guard.test.ts`, is a tripwire for the forms it lists, not a proof.
  * It parses this source and records, with identifier escapes resolved: the text of every member
  * read written as a property or element access (also inside an instantiation expression) or as
- * a destructuring declaration; every use of a module-level name that is not a string or number
- * constant or a call to one of its functions; every use of a name that is neither local nor
- * module-level (a built-in such as `Object`); every function's parameters, local declarations
- * and nested functions, by function and counted; every property or element access by function,
- * also counted; every call (also with `?.`) whose callee, through parentheses, `as`, `!`,
- * `satisfies`, a type assertion or type arguments, is one of its module-level functions,
- * `Object.hasOwn` or `Array.isArray`, with its argument texts, by function and counted; and each
- * exported function's arity. It also fails on each form it forbids (named in
- * that test). G5 does not record what a listed read or call returns at run time (for example
- * after an outside change to `Object.prototype`), any edit outside those forms (a changed
- * constant, condition or control flow), or a form it does not list; only the SHA-256 pin covers
- * those.
+ * a destructuring declaration; for a module-level name that is not a string or number constant
+ * or a call to one of its functions, and for a name that is neither local nor module-level (a
+ * built-in such as `Object`), only the distinct shapes of its uses, not counted and not by
+ * function: `Name.member`, `Name(…)` with the arguments dropped, `callee(Name)`,
+ * `for (… of Name)`, or otherwise the kind of its parent node; every function's parameters and
+ * local declarations, and of its nested functions only the function declarations and named
+ * function expressions (an arrow function or an anonymous function expression is not listed,
+ * only its parameters and locals are; anonymous ones all share the label `λ`), by function and
+ * counted; every property or element access by function, also counted; every call (also with
+ * `?.`) whose callee, through parentheses, `as`, `!`, `satisfies`, a type assertion or type
+ * arguments, is one of its module-level functions, `Object.hasOwn` or `Array.isArray`, with its
+ * argument texts, by function and counted; and each exported function's arity. It also fails on
+ * each form it forbids (named in that test). So an edit written in a shape already listed passes
+ * G5: one more `String(…)` call that changes a result, or a new anonymous arrow function, adds no
+ * line, and only the SHA-256 pin catches it. G5 does not record what a listed read or call
+ * returns at run time (for example after an outside change to `Object.prototype`), any edit
+ * outside those forms (a changed constant, condition or control flow, or a coercion of a value
+ * such as `${row}` or `==`), or a form it does not list; only the SHA-256 pin covers those.
  *
  * This module imports nothing (in particular nothing from `src/gate`: the grader-side
  * analysis never shares code with the gate), so a track's pre-registration pins it with one

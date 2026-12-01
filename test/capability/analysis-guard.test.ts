@@ -720,14 +720,20 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
  * Listed here exactly:
  * - the text of every member read written as a property or element access, or as a destructuring
  *   declaration;
- * - every use of a module-level name that is not a call to one of its functions or a use of a
- *   string or number constant, and every use of a global (so a new text such as
- *   `rowCounts.countAll`, `PENDING_LIST_FIELDS.includes(…)` or `input.prereg.countSimulated` is a
- *   new line);
+ * - for a module-level name that is not a call to one of its functions or a use of a string or
+ *   number constant, and for a global, only the distinct shapes of its uses (`useOf`), not
+ *   counted and not by function: `Name.member`, `Name(…)` with the arguments dropped,
+ *   `callee(Name)`, `for (… of Name)`, or otherwise the kind of its parent node (so a new shape
+ *   such as `rowCounts.countAll` or `PENDING_LIST_FIELDS.includes` is a new line, but a further
+ *   use in a listed shape is not: one more `String(…)` that changes a result, the verdict's X3
+ *   and X4 on PR #1033, passes G5 and is caught only by the SHA-256 pins);
  * - every member read written as a property or element access, by the function it sits in, and
  *   also counted per function (PR #1009 rounds 1 and 2);
- * - every parameter, local declaration and nested function by the function it sits in, counted
- *   (a second local of a listed name is a new line);
+ * - every parameter and local declaration, and every nested function declaration and named
+ *   function expression, by the function it sits in, counted (a second local of a listed name is
+ *   a new line); an arrow function or an anonymous function expression is not listed, only its
+ *   parameters and locals are, so a new one with no parameter passes G5 (the verdict's X1 and
+ *   X2 on PR #1033) and is caught only by the SHA-256 pins;
  * - every call to a module-level function (among them the reading helpers `own`, `member`,
  *   `isRecord` and `fileProvenance`), to `Object.hasOwn` or to `Array.isArray`, whose callee is
  *   that name through parentheses, `as`, `!`, `satisfies`, a type assertion or type arguments
@@ -982,7 +988,8 @@ function readSurface(text: string): ReadSurface {
       const kind = n.parent.flags & ts.NodeFlags.Const ? "const" : "let";
       declarations.push(`${scopeOf(n)}: ${kind} ${canon(n.name)}`);
     }
-    // PR #1033 round 2 (N1): a nested function is a new local too.
+    // PR #1033 round 2 (N1): a nested function declaration or named function expression is a
+    // new local too (an arrow or anonymous function expression is not listed).
     if (
       (ts.isFunctionDeclaration(n) && n.parent !== sf) ||
       (ts.isFunctionExpression(n) && n.name !== undefined)
@@ -1061,11 +1068,11 @@ describe("G5: the guard's read surface, from its source: a tripwire for the form
     expect(forbidden).toEqual([]);
   });
 
-  it("module-level names (identifier escapes resolved) are used only as string or number constants, calls to its functions, or these exact frozen uses", () => {
+  it("module-level names (identifier escapes resolved) are used only as string or number constants, calls to its functions, or in these distinct shapes (not counted; a further use in a listed shape is no new line)", () => {
     expect(uniq(moduleUses)).toEqual(EXPECTED_MODULE_USES);
   });
 
-  it("globals (identifier escapes resolved) are read only as these five built-ins and the value undefined", () => {
+  it("globals (identifier escapes resolved) are read only as these five built-ins and the value undefined, in these distinct shapes (not counted; a further use in a listed shape is no new line)", () => {
     expect(uniq(globalUses)).toEqual(EXPECTED_GLOBAL_USES);
   });
 
@@ -1075,7 +1082,7 @@ describe("G5: the guard's read surface, from its source: a tripwire for the form
 
   // PR #1032 (V8): counted, not de-duplicated, so a second local of a listed name in the same
   // function (`for (const p in file)` beside `const p` in `fileProvenance`) is a new line too.
-  it("every function's parameters, local declarations and nested functions are exactly these, counted (no new parameter, no new local, not even one with a listed name)", () => {
+  it("every function's parameters, local declarations, nested function declarations and named function expressions are exactly these, counted (no new parameter, no new local, not even one with a listed name; arrow and anonymous functions are not listed)", () => {
     expect([...declarations].sort()).toEqual(EXPECTED_DECLARATIONS);
   });
 
@@ -1324,7 +1331,7 @@ const EXPECTED_READER_CALLS: string[] = [
   "rowCounts: isRecord(row)",
   'rowCounts: own(row,"provenance")',
 ].sort();
-/** G5: every use of a module-level name that is not a constant or a call to its functions. */
+/** G5: the distinct shapes (not counted) in which a module-level name that is not a constant or a call to its functions is used. */
 const EXPECTED_MODULE_USES: string[] = [
   "COUNTED_PROVENANCES.join",
   "PENDING_LIST_FIELDS.join",
@@ -1332,7 +1339,7 @@ const EXPECTED_MODULE_USES: string[] = [
   "for (… of PENDING_LIST_FIELDS)",
   "list.map(describePending)",
 ].sort();
-/** G5: every use of a global. */
+/** G5: the distinct shapes (not counted) in which a global is used. */
 const EXPECTED_GLOBAL_USES: string[] = [
   "Array.isArray",
   "JSON.stringify",
@@ -1483,7 +1490,7 @@ describe("G5 tripwire self-test: each listed mutant of the guard, in each spelli
       to: ahead("const p = null;"),
       breaks: ["declarations"],
     },
-    // N1: a nested function is a new local.
+    // N1: a nested function declaration is a new local.
     {
       name: "N1: a nested function declaration",
       from: CHECK,
