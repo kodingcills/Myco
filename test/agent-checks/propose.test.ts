@@ -27,6 +27,7 @@ import {
   cleanupPlugins,
   collateralCsv,
   csvDoc,
+  errorCountingPrelude,
   exactCsv,
   HONEST_CLAIMS,
   honestSource,
@@ -169,16 +170,23 @@ describe("track C: R5 refuses every check that has not earned its claims", () =>
   it(
     "hang as a catch: a timeout is a harness fault, not a catch",
     () => {
+      // #1034: neither the hang nor the honest answers' speed is left to the runner. The check
+      // hangs, always, on the missing-file documents of the two random-name cases (every case
+      // has them), and never on a correct document. Its answer on the bound task's exact
+      // document takes longer than 300 ms, the budget this test once used: a slow runner's
+      // process start alone could exceed that, time out the correct documents and turn the
+      // outcome into SELFTEST_FAILED. The run keeps the manifest's own budget, unchanged.
+      const hang = `if (doc.bytes === null && doc.fileName !== ${JSON.stringify(TASK.fileName)}) for (;;) {}`;
+      const slowExact =
+        "st.kinds === 0 && st.tv === intent.newValue && (() => { const t0 = Date.now(); while (Date.now() - t0 < 400) {} return true; })()";
       const started = Date.now();
       const r = proposeAgentCheck(
-        makeCheck(honestSource({ onRefuted: "for (;;) {}" }), {
-          caps: { ...CHECK_MANIFEST.caps, timeoutMs: 300 },
-        }),
+        makeCheck(honestSource({ prelude: `${hang}\n${errorCountingPrelude(slowExact)}` })),
         BINDING,
         TASK,
       );
       expect(r.ok ? "accepted" : r.code).toBe("AGENT_CHECK_SELFTEST_HARNESS_FAULT");
-      if (!r.ok) expect(r.reasons).toContain("PLUGIN_TIMEOUT");
+      if (!r.ok) expect(r.reasons).toEqual(["PLUGIN_TIMEOUT"]);
       expect(Date.now() - started).toBeLessThan(60_000);
     },
     T,
