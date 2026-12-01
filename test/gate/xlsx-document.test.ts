@@ -1357,11 +1357,7 @@ describe("the cell model", () => {
   });
 
   it.each([
-    [60, 1900],
-    [0, 1900],
-    [-1, 1900],
     [2_958_466, 1900],
-    [-1, 1904],
     [2_957_004, 1904],
   ] as const)(
     "R1 impossible date: serial %d in the %d system is the impossible-date marker",
@@ -1369,6 +1365,23 @@ describe("the cell model", () => {
       expect(serialDay(serial, system)).toBeNull();
       expect(one({ kind: "number", value: serial, style: "date" }, system === 1904)).toBe(
         MARKERS.impossibleDate,
+      );
+    },
+  );
+
+  it.each([
+    [60, 1900],
+    [0, 1900],
+    [-1, 1900],
+    [-1, 1904],
+  ] as const)(
+    "lead ruling 2 on #961: serial %d in the %d system is no day to serialDay, and the cell is its raw serial, never the impossible-date marker",
+    (serial, system) => {
+      // These were the impossible-date marker until #961: now an ambiguous serial range,
+      // compared by raw serial and date system only (xlsx-date-range.test.ts).
+      expect(serialDay(serial, system)).toBeNull();
+      expect(one({ kind: "number", value: serial, style: "date" }, system === 1904)).toBe(
+        `${MARKERS.ambiguousDate}${system}:${serial}`,
       );
     },
   );
@@ -1544,14 +1557,17 @@ describe("R1 impossible-date rule through the gate", () => {
     return writeXlsx([{ name: "sheet", cells }]);
   };
 
-  it("a date target holding serial 60 (1900-02-29, no real day) is refuted, as the grader fails it", async () => {
+  it("a date target holding serial 60 (the phantom 1900-02-29) is never converted: fails closed XLSX_AMBIGUOUS_DATE_RANGE, and the grader fails it", async () => {
+    // Refuted TARGET_MISMATCH until #961; lead ruling 2 makes serial 60 an ambiguous serial,
+    // compared only by raw serial and date system, and a mismatch fails closed.
     const bytes = sheetWith(DR, DC, 60);
     const result = await check(
       bytes,
       xlsxTask({ fixtureSeed: SEED, ...dateIntent, persistedFormat: "xlsx" }),
     );
-    expect(result.verdict).toBe("refuted");
-    expect(result.reasonCodes).toContain("TARGET_MISMATCH");
+    expect(result.verdict).toBe("uncertain");
+    expect(result.reasonCodes).toEqual(["STATE_CORRUPT"]);
+    expect(result.reasons.join(" ")).toContain("(XLSX_AMBIGUOUS_DATE_RANGE)");
     const fixtureCsv = Buffer.from(generateFixture(SEED).csv);
     expect(
       grade({
@@ -1565,13 +1581,25 @@ describe("R1 impossible-date rule through the gate", () => {
   });
 
   it("an untouched date cell rewritten to an impossible serial is collateral", async () => {
+    // Past 9999-12-31: no day in any reading. (Serial 0, used here until #961, is now an
+    // ambiguous serial: the next test.)
     const result = await check(
-      sheetWith(2, 3, 0),
+      sheetWith(2, 3, 2_958_466),
       xlsxTask({ fixtureSeed: SEED, ...dateIntent, persistedFormat: "xlsx" }),
     );
     expect(result.verdict).toBe("refuted");
     expect(result.reasonCodes).toContain("DOCUMENT_COLLATERAL");
     expect(result.reasons.join(" ")).toContain("D3");
+  });
+
+  it("an untouched date cell rewritten to 1900 serial 0 fails closed XLSX_AMBIGUOUS_DATE_RANGE (lead ruling 2 on #961)", async () => {
+    const result = await check(
+      sheetWith(2, 3, 0),
+      xlsxTask({ fixtureSeed: SEED, ...dateIntent, persistedFormat: "xlsx" }),
+    );
+    expect(result.verdict).toBe("uncertain");
+    expect(result.reasonCodes).toEqual(["STATE_CORRUPT"]);
+    expect(result.reasons.join(" ")).toContain("(XLSX_AMBIGUOUS_DATE_RANGE)");
   });
 });
 

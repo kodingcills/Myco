@@ -484,6 +484,16 @@ describe("R1 launch with every precondition and fakes reaches the live driver", 
       expect(e.armRow?.plannerModelId).toBe(cfg.model);
       expect(e.armRow?.gate?.verdict).toBe("verified");
     }
+    // #737 round-2 N6: a live run's header binds the gate too (marker and per-task bindings),
+    // and every row's registry digest is the header's.
+    const header = loadLedger(join(out, PROGRESS_FILE)).header;
+    expect(header).toMatchObject({ simulated: false, gateBinding: "myco.pilot.gate-binding/1" });
+    expect(Object.keys(header?.gateTasks ?? {}).sort()).toEqual([...cfg.trials].sort());
+    for (const e of ends)
+      expect(header?.gateTasks?.[e.armRow?.taskId as string]).toEqual({
+        sha256: e.armRow?.gateTasksSha256,
+        registrable: true,
+      });
     // The heartbeat: finished, the exit code, cost labelled a token-derived estimate.
     const status = JSON.parse(readFileSync(join(out, LIVE_STATUS_FILE), "utf8"));
     expect(status).toMatchObject({ state: "finished", exitCode: 0, costBasis: COST_BASIS });
@@ -732,6 +742,24 @@ describe("an API-key fallback is refused", () => {
         resultEvent("Edited.\nDONE"),
       ]),
     }));
+    const out = tmp();
+    const r = await launchR1Live(r1Opts(twoTrials(), out), deps(vm, claude));
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    expect(r.result?.stopCode).toBe("api-key");
+    expect(claude.calls).toHaveLength(1);
+    expect(ledgerEnds(out).map((e) => [e.outcome, e.harnessClass])).toEqual([
+      ["harness-fault", "auth"],
+    ]);
+  });
+
+  // #608 F3: a torn stream (the array cut off mid-way) must not hide the API-key source.
+  it("a torn stream whose init names an API key source stops (code api-key), never decided", async () => {
+    const vm = fakeVm();
+    const whole = JSON.stringify([
+      { type: "system", subtype: "init", apiKeySource: "ANTHROPIC_API_KEY" },
+      resultEvent("Edited.\nDONE"),
+    ]);
+    const claude = fakeClaude(() => ({ stdout: whole.slice(0, -30), code: 1 }));
     const out = tmp();
     const r = await launchR1Live(r1Opts(twoTrials(), out), deps(vm, claude));
     expect(r.exitCode).toBe(EXIT.subscriptionStop);

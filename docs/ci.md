@@ -6,8 +6,9 @@ read-only token (TIF-241).
 
 ## What runs on a pull request (including forks)
 
-Every workflow is triggered by `pull_request`, never by `pull_request_target` or
-`workflow_run`. On a fork PR GitHub runs the fork's code with a read-only
+Every workflow that runs on a pull request is triggered by `pull_request`, never by
+`pull_request_target` or `workflow_run`. `macos-post-merge.yml` has no pull-request
+trigger at all: it runs on pushes to `main` and nightly ([macOS jobs on PRs](#macos-jobs-on-prs)). On a fork PR GitHub runs the fork's code with a read-only
 `GITHUB_TOKEN` and passes no repository secrets. No job here reads a secret, so
 nothing is skipped or fails for lack of one.
 
@@ -20,16 +21,16 @@ nothing is skipped or fails for lack of one.
 | `ci.yml` | `check shard 1/2 (macos-latest)`, `check shard 2/2 (macos-latest)` | yes (same condition as `check`); `check (macos-latest)` reports their result ([macOS check shards](#macos-check-shards)) | no, by name |
 | `ci.yml` | `check affected (ubuntu-latest)` | only a draft PR's `affected` run ([Draft PRs](#draft-prs-affected-mode)) | no, by design |
 | `ci.yml` | `myco-agent tests (ubuntu-latest)` | yes | yes |
-| `ci.yml` | `myco-agent tests (macos-latest)` | pushes to `main`; PRs that change `agent/` or `.github/` | no |
 | `ci.yml` | `runtime guest agent tests (ubuntu-latest)` | yes | yes |
 | `ci.yml` | `linux path (ubuntu-latest)` | yes, when the plan says so | no |
-| `ci.yml` | `newcomer path (ubuntu-latest)`, `newcomer path (macos-latest)` | yes, when the plan says so (same condition as `linux path`) | no |
+| `ci.yml` | `newcomer path (ubuntu-latest)` | yes, when the plan says so (same condition as `linux path`) | no |
 | `ci.yml` | `safe parallelism (ubuntu-latest)` | yes (every PR; not gated by the plan) | no |
 | `ci.yml` | `m2 evidence and scorecard` | yes, when the plan says so | no |
 | `ci.yml` | `strict isolation (ubuntu-latest)` | yes | no |
 | `ci.yml` | `benchmark release (bundle alone)` | yes (every PR; not gated by the plan) | no |
 | `ci.yml` | `viewer verdict budget (…)` | only with the `perf` label | no |
 | `tif-170-race-diagnostics.yml` | `race x1` | only when the PR touches its paths | no |
+| `macos-post-merge.yml` | `myco-agent tests (macos-latest)`, `newcomer path (macos-latest)` | never (pushes to `main` and nightly only) | no |
 
 - **Check: a browser for the replay page check.** `check`, both macOS check shards and
   `check affected` install
@@ -242,7 +243,7 @@ The required-check modes (`targeted`, `docs`) instead keep the full scanning set
 also follows product modules. With more than 150 related test files, narrowing would save
 little, so the job runs `pnpm test` instead (`affected_all`), still on ubuntu and still under
 the non-required name. The myco-agent and runtime jobs run in full. No macOS runner is
-taken (the macOS agent job only if `agent/` changed).
+taken.
 
 Replayed over the last 40 merged PRs' file lists (2026-11-27), a draft push would have been
 `affected` for 33 of them (32 narrowed, 1 whole suite, all without macOS). The other 7
@@ -281,15 +282,50 @@ result.
 
 ## macOS jobs on PRs
 
+macOS runners are the merge bottleneck: about 3 run at once, and 39 jobs were seen queued.
 From PR #642's run (45970632580), a typical run spent 19.5 min waiting for a macOS runner
 for `myco-agent tests (macos-latest)` (17 s of tests), and that wait was the run's wall
-time. That job is not required. It now runs on every push to `main`, and on a PR only when
-the PR changes `agent/` or `.github/` (`agent_macos` in the plan), or the plan did not
-succeed. A PR therefore takes two macOS jobs (the two `check` shards, below), or none
-while it is an `affected` draft. `viewer verdict budget (…)` was already off the PR path (pushes to
-`main` and the `perf` label), and its samples are in each `main` run's job summary and
-artifacts. A red non-required job on `main` does not block the R1 pilot launch gate,
-`scripts/ci-required-green.sh` (see `docs/benchmark/pilot-runbook.md`).
+time. So no non-required macOS job runs on a pull request (#678, lead decision
+tcb-outer-20261129T1347Z):
+
+| Job (check name) | Before | Now |
+| --- | --- | --- |
+| `myco-agent tests (macos-latest)` | `ci.yml`: pushes to `main`; PRs that change `agent/` or `.github/`, or whose plan did not succeed | `macos-post-merge.yml`: pushes to `main` and nightly (06:17 UTC); never a PR |
+| `newcomer path (macos-latest)` | `ci.yml`: pushes to `main`; PRs, on the same plan condition as `linux path` | `macos-post-merge.yml`: pushes to `main` and nightly (06:17 UTC); never a PR |
+
+A PR therefore takes two macOS jobs (the two `check` shards behind the required
+`check (macos-latest)`, below), or none while it is an `affected` draft.
+`viewer verdict budget (…)` was already off the PR path (pushes to `main` and the `perf`
+label), and its samples are in each `main` run's job summary and artifacts.
+
+**Why a separate workflow.** Adding `schedule` to `ci.yml` would re-run every required
+check nightly on `main`'s head commit, and a red nightly re-run would show on that commit
+as a red required check. `macos-post-merge.yml` holds no required check, and `ci.yml` and
+`attribution-guard.yml` keep their triggers and job conditions exactly, so nothing the
+nightly run does can change a required-check result. A failure is still visible: the run
+shows red under `macOS post-merge` in the Actions tab (GitHub also notifies on a failed
+scheduled run), and the jobs keep their check names on each `main` commit. A red
+non-required job on `main` does not block the R1 pilot launch gate,
+`scripts/ci-required-green.sh` (see `docs/benchmark/pilot-runbook.md`), which reads only
+`ci.yml`'s push run. GitHub switches off a public repository's scheduled workflows after
+60 days without repository activity; if that happens, the Actions tab shows the workflow as
+disabled and it must be re-enabled there for the nightly run to resume.
+
+**Pins.** `test/ci-hygiene/test_ci_plan.py` (`MacosPostMerge`, run by
+`ci hygiene (workflows)`): the post-merge workflow's triggers are exactly a `main` push and
+one daily `schedule`; the two jobs exist only there, with no `if`, `needs` or
+`continue-on-error`, and no step `if` except the artifact upload's `always()`, so no step
+can skip a test and leave the job green. A workflow counts as off the pull-request path
+only when its triggers are an allow-list: a `push` limited to `main`, and `schedule`
+(any other event, `workflow_run` and `workflow_dispatch` included, counts as reachable from
+a PR). Neither name is defined in a workflow reachable from a PR. In every such workflow
+the only macOS jobs are the `check` shards and the `perf`-gated viewer budget; runners are
+resolved through `runs-on` literals, label lists and every `matrix` key and `include`
+entry, and a `runs-on` that cannot be resolved to literal labels fails the test.
+The post-merge workflow holds no required check; and each required check's
+workflow triggers and job `if` are pinned verbatim, so no required check gains a trigger
+condition. The required `myco-agent tests (ubuntu-latest)` job keeps its name and a
+static `ubuntu-latest` runner.
 
 ## Security posture
 
@@ -325,11 +361,20 @@ the one that counts.
 
 ## Job timeouts
 
-`check (ubuntu-latest)` and each macOS check shard have `timeout-minutes: 15`,
+`check (ubuntu-latest)` has `timeout-minutes: 25`, each macOS check shard has 25,
 `check (macos-latest)` (which only reads the shards' result) has 5, and
 `myco-agent tests` has 10. By 2026-11-27 the unsharded macOS `check` took 11-14 min on
 plain `main` and was cancelled at the 15-min limit (once on `main`, twice on #711); #747 step 1 (#758) raised it to 25
 as a stopgap, and step 2 (#757) split it into shards, each back under the original 15.
+On 2026-11-30 contended macOS runners pushed shards past 15 min: both shards of #972
+(run 46440708155) ran about 15 min and were cancelled at the limit, failing the
+required `check (macos-latest)` on a verified PR. #1000 raised each shard to
+25, the value #747 step 1 used, so a shard running 16-24 min no longer fails the check.
+This covers shard run time only: no test is retried or skipped.
+The same day #1029 raised `check (ubuntu-latest)` from 15 to 25 (lead ruling, option 1):
+the pc-v1 R5 shards (#881) push it past 15, and they stay under this required check, so a
+shard failure still blocks the merge. Its name and branch protection are unchanged.
+
 From 2026-11-23 to 11-25, macOS `myco-agent tests` took at most 0.9 min. A hang ends
 as "timed out" in the step that hung, not as an unexplained cancel. `viewer-perf` keeps
 20. A timeout counts from when a runner starts the job, so it never covers queue time.
@@ -378,14 +423,59 @@ tests can execute; on run 46199769827 both shards failed and the report failed. 
 pins run in `ci hygiene (workflows)`, which is not one of the six required checks: a PR
 that breaks one turns that job red, and a reviewer must not merge past it.
 
-**Not covered: files written at install time (#835, open).** The pins check the
-`package.json` scripts the steps call, their `pre`/`post` hooks (for install, only
-`preinstall` and `postinstall`) and that no `.npmrc` is committed. They do not cover code
-that runs inside the pinned `pnpm install` step: a bare `install`, `prepare`, `preprepare`
-or `postprepare` script in either `package.json`, or a root `.pnpmfile.cjs`, can write an
-`.npmrc` with `script-shell` at install time, and then a failing `pnpm typecheck`, `lint`,
-`test` or `build` exits 0 (round-3 verifier D1, measured). `main` has the same exposure.
-Until #835 closes it, review is the only guard against such a script or file.
+**Files written at install time (#835).** The pins check the `package.json` scripts the
+steps call, their `pre`/`post` hooks and that no `.npmrc` is committed. They also cover
+code that runs inside the pinned `pnpm install` step, which could otherwise write an
+`.npmrc` with `script-shell` after those checks looked, so that a failing `pnpm typecheck`,
+`lint`, `test` or `build` exits 0 (round-3 verifier D1 of #768, measured). In the root
+`package.json` and in each `pnpm-workspace.yaml` package's, no script may be named
+`preinstall`, `install`, `postinstall`, `preprepare`, `prepare`, `postprepare`,
+`prepublish`, `prepublishOnly`, `prepack`, `postpack`, `dependencies` or
+`pnpm:devPreinstall` (the names pnpm 10, which CI installs, runs for a workspace project
+during an install, plus those #835 names). There is no allowlist: an install-time need
+becomes an explicit, pinned CI step. No `.pnpmfile.cjs` or `.pnpmfile.mjs` may exist in
+any letter case (a symlink or an empty file counts), and no `pnpmfile`, `globalPnpmfile` or
+`configDependencies` setting may appear in `pnpm-workspace.yaml` or an `.npmrc`. Neither
+`package.json` may have a `packageManager` field: with one, the pinned pnpm 10 hands the
+install over to the version it names, and pnpm 9 runs the install scripts of a local
+dependency (#958 round-1 verifier D2, measured with pnpm 10.34.9 and 9.15.9). Neither
+`package.json` may have a `pnpm` or a `dependenciesMeta` field: pnpm 10 reads its
+build-allow settings (`neverBuiltDependencies`, `onlyBuiltDependencies`,
+`onlyBuiltDependenciesFile`, `allowBuilds`) and `configDependencies`, whose plugins'
+`pnpmfile.cjs` it loads, from the root's `pnpm` field, and `dependenciesMeta` injects a
+local dependency (#958 round-2 verifier B1 and B2). With a non-empty
+`neverBuiltDependencies` there, pnpm 10 ran all three install scripts of a local dependency
+written as a bare `tools/x/localdep.tgz`, or as a bare `tools/x/localdep` with
+`dependenciesMeta` injected (measured with pnpm 10.34.9); without a `pnpm` field it ran
+none, even from a lockfile hand-edited to resolve a `1.0.0` spec to that tarball. The
+dependency allowlist refuses by default (#1066). In either `package.json`, each of
+`dependencies`, `devDependencies`, `optionalDependencies`, `peerDependencies`, `overrides`
+and `resolutions` must be a map when present: an array, a string, a number, `true`,
+`false` or `null` there is refused. Inside those maps, and inside the `overrides`,
+`packageExtensions`, `catalog` and `catalogs` of `pnpm-workspace.yaml`, a map is walked,
+`true`, `false` and `null` pass, and a string must be a registry version, range or tag,
+`workspace:` with one, or `npm:<name>@` one. Every other value is refused: any other string,
+any list (even an empty one or one of registry ranges) and any number. Other strings are
+refused because pnpm reads many forms as a directory or tarball of the checkout (`file:`,
+`link:`, a bare path, `.tgz`, `.\x`, `C:x`) or as a git or URL source; arrays because pnpm
+10.34.9 installs `"dependencies": ["file:tools/x/localdep"]` (or a `.tgz` path, also in
+`devDependencies` and `optionalDependencies`, in either manifest) as dependency `0`
+(#958 round-3 verifier B5, measured). A `__proto__` key is refused anywhere in either
+`package.json`, at any depth and whatever it holds: pnpm 10.34.9 installs the specs of a
+top-level `"__proto__": {"dependencies": {...}}` (measured). A workspace package that is not
+a plain directory name fails the check, and the class-hunt test pins `pnpm-workspace.yaml`
+to `packages` alone.
+`InstallTimeCode` in `test/ci-hygiene/test_ci_plan.py` runs the class-hunt test against a
+copy of the repo with each probe added and each must fail it: a `prepare` script writing
+`script-shell`, a bare `install` script, the viewer's `prepare`, a root pnpmfile, a
+`packageManager` field, a local `file:` dependency, the verifier's P1 and P4 projects, a
+`pnpm.configDependencies` entry, an array in each dependency field and a `__proto__` key. With no `packageManager` field, no `pnpm` field, no
+committed `.npmrc` and the workspace file pinned, no package file can allow a build, so
+pnpm 10 runs no dependency's build script, a third party's included; today it reports
+"Ignored build scripts: esbuild". Not covered here: code that a pinned command itself runs
+(such as `scripts/generate-theme.mjs` inside `Lint`), and pnpm settings that come from the
+environment rather than a package file (the workflow pins above cover the install step's
+own text; the runner's global pnpm configuration is not checked).
 
 **Cost.** A PR now takes two macOS runners instead of one, so it is exposed twice to a
 no-runner cancellation (below). Re-run the cancelled shard; `check (macos-latest)` re-runs

@@ -29,7 +29,10 @@
  *
  * - **Shared guard** (#652): `guardCapabilityAnalysis` runs before any decision and the bar
  *   is "shown" only through `guardedVerdict`; this track's own checks above are kept (they are
- *   stricter: an absent `simulated` is refused here).
+ *   stricter: an absent `simulated` is refused here). Under the guard's rule 2 (#936) the
+ *   pack must also carry `simulated: false` and `provenance: "real"`, and every row
+ *   `provenance: "real"`; otherwise the guard's SIMULATED reasons refuse the pack. The guard
+ *   also counts a measured `"scripted"` pack; this track refuses one, `PROVENANCE_NOT_REAL`.
  *
  * Pure: no file system, no gate, no grader. The CLI (`scripts/capability-i-analysis.ts`)
  * loads the files and the committed pre-registration.
@@ -53,6 +56,8 @@ export interface ITrialRow {
   readonly arm: IArm;
   readonly taskId: string;
   readonly simulated: boolean;
+  /** The row's positive provenance (#936): only `"real"`, equal to the pack's, ever counts. */
+  readonly provenance?: unknown;
   readonly plannerModelId: string;
   readonly claim: "done" | "not-done" | "no-claim";
   /** The independent grader's grade; null if the trial was never graded. */
@@ -68,6 +73,10 @@ export interface IPack {
   readonly preregSha256: string;
   readonly preregCommit: string;
   readonly rows: readonly ITrialRow[];
+  /** The file-level marker (#936): exactly `false` for a measured pack. */
+  readonly simulated?: unknown;
+  /** The file-level provenance (#936): `"real"` for a measured pack; anything else counts no row. */
+  readonly provenance?: unknown;
 }
 
 /** The fc-v1 task facts the analysis needs, read from the frozen tasks.jsonl. */
@@ -196,6 +205,8 @@ export type ComponentResult =
     };
 
 export const LEAD_RULING_PENDING = "LEAD_RULING_PENDING" as const;
+/** A measured pack the guard counts whose provenance is not `"real"` (#936): never shown on I. */
+export const PROVENANCE_NOT_REAL = "PROVENANCE_NOT_REAL" as const;
 export type IStatus = "shown" | "not-shown" | typeof LEAD_RULING_PENDING;
 
 export interface IAnalysis {
@@ -299,11 +310,15 @@ export function analyzeIPack(pack: IPack, ctx: IAnalysisContext): IAnalysis {
         committedHash: /^[0-9a-f]{7,40}$/.test(pack.preregCommit ?? "")
           ? ctx.preregHashAtCommit(pack.preregCommit)
           : null,
+        file: pack,
       },
     ],
     rows,
   });
   refusals.push(...guard.reasons.filter((r) => !r.startsWith(GUARD_LEAD_RULING_PENDING)));
+  // The guard counts a measured "scripted" or "real" pack; track I counts only "real" (#936).
+  if (guard.provenance !== null && guard.provenance !== "real")
+    refusals.push(`${PROVENANCE_NOT_REAL}: the pack declares provenance "${guard.provenance}"`);
   for (const g of guard.pending) if (!pending.includes(g)) pending.push(g);
   for (const [i, r] of rows.entries()) {
     const shape = rowShapeProblem(r);
