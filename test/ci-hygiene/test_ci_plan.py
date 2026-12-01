@@ -1281,13 +1281,40 @@ _NAME = r"(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*"
 REGISTRY_SPEC = re.compile(rf"{_RANGE}|workspace:{_RANGE}|npm:{_NAME}(@{_RANGE})?", re.IGNORECASE)
 
 
+# #1066 (#958 round-3 verifier B5), measured with pnpm 10.34.9: a dependency field that is
+# an array (`"dependencies": ["file:tools/x/localdep"]` or `["tools/x/localdep.tgz"]`, also
+# in `devDependencies` and `optionalDependencies`, in either manifest) installs the checkout
+# directory or tarball as dependency `0`, and a top-level `"__proto__": {"dependencies":
+# {...}}` installs its specs as well. So the walker refuses by default: a map is walked, a
+# string must be on the allowlist, `true`/`false`/`null` pass (`peerDependenciesMeta` and
+# the like), and every other value, a list included, is reported. A dependency field that
+# is present and not a map is reported, and so is a `__proto__` key anywhere in a manifest.
+
+
 def unregistered_specs(where, value):
-    """Every string under `value` (a dependency map, nested or not) not on the allowlist."""
+    """Every value under `value` (a dependency map, nested or not) that is not allowed."""
     if isinstance(value, dict):
         return [p for k, v in value.items() for p in unregistered_specs(f"{where}.{k}", v)]
-    if isinstance(value, str) and not REGISTRY_SPEC.fullmatch(value):
-        return [f"{where}: non-registry spec {value!r}"]
-    return []
+    if isinstance(value, str):
+        return [] if REGISTRY_SPEC.fullmatch(value) else [f"{where}: non-registry spec {value!r}"]
+    if value is None or isinstance(value, bool):
+        return []
+    return [f"{where}: not a registry spec {value!r}"]
+
+
+def proto_keys(value, path=""):
+    """The path of every `__proto__` key under `value` (a parsed manifest), at any depth."""
+    found = []
+    if isinstance(value, dict):
+        for k, v in value.items():
+            here = f"{path}.{k}" if path else k
+            if k == "__proto__":
+                found.append(here)
+            found += proto_keys(v, here)
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            found += proto_keys(v, f"{path}[{i}]")
+    return found
 
 
 def install_time_problems(root):
@@ -1336,8 +1363,13 @@ def install_time_problems(root):
         for key in REFUSED_MANIFEST_FIELDS:
             if key in manifest:
                 problems.append(f"{rel}: {key} {manifest[key]!r}")
+        for path in proto_keys(manifest):
+            problems.append(f"{rel}: __proto__ key at {path}")
         for key in DEPENDENCY_FIELDS:
-            problems += unregistered_specs(f"{rel}: {key}", manifest.get(key))
+            if key in manifest and not isinstance(manifest[key], dict):
+                problems.append(f"{rel}: {key} is not a map {manifest[key]!r}")
+            else:
+                problems += unregistered_specs(f"{rel}: {key}", manifest.get(key))
         # Directory entries, not os.path.lexists: an entry that is a symlink (dangling or
         # not) counts, and so does one in another letter case.
         for name in sorted(os.listdir(os.path.join(root, d) if d else root)):
@@ -2360,6 +2392,86 @@ class InstallTimeCode(unittest.TestCase):
                 self.assertEqual(len(problems), 1, problems)
                 self.assertTrue(problems[0].startswith(f"pnpm-workspace.yaml: {where}: non-registry spec "), problems)
         self.assert_class_hunt_fails("pnpm-workspace.yaml: catalogs.extra.dep: non-registry spec 'file:tools/x'")
+
+    def test_verifier_probe_array_dependency_fields(self):
+        # #1066 (#958 round-3 verifier B5), measured with pnpm 10.34.9: an array in
+        # `dependencies`, `devDependencies` or `optionalDependencies` of either manifest
+        # installs the checkout directory (`file:`) or tarball as dependency `0`, and the
+        # walker used to return nothing for it. `resolutions` as an array is the verifier's
+        # harness probe. Literal field names, so a field dropped from DEPENDENCY_FIELDS fails.
+        fields = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides", "resolutions")
+        for manifest in ("package.json", "viewer/package.json"):
+            for field in fields:
+                for value in (["file:tools/x/localdep"], ["tools/x/localdep.tgz"], ["^1.0.0"], []):
+                    with self.subTest(manifest=manifest, field=field, value=value):
+                        self.tearDown()
+                        self.setUp()
+                        self.edit_manifest(manifest, lambda m, f=field, v=value: m.update({f: v}))
+                        self.assert_class_hunt_fails(f"{manifest}: {field} is not a map {value!r}")
+                        self.assertEqual(install_time_problems(self.root), [f"{manifest}: {field} is not a map {value!r}"])
+
+    def test_a_dependency_field_that_is_not_a_map(self):
+        # Present and not a map is refused even when the walker would pass the value: `null`,
+        # a boolean, or a string that is on the allowlist.
+        fields = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides", "resolutions")
+        for manifest in ("package.json", "viewer/package.json"):
+            for field in fields:
+                for value in (None, True, False, "^1.0.0", "file:tools/x/localdep", 1):
+                    with self.subTest(manifest=manifest, field=field, value=value):
+                        self.edit_manifest(manifest, lambda m, f=field, v=value: m.update({f: v}))
+                        self.assertEqual(install_time_problems(self.root), [f"{manifest}: {field} is not a map {value!r}"])
+                        self.edit_manifest(manifest, lambda m, f=field: m.pop(f))
+        self.edit_manifest("viewer/package.json", lambda m: m.update(optionalDependencies=None))
+        self.assert_class_hunt_fails("viewer/package.json: optionalDependencies is not a map None")
+
+    def test_a_list_or_number_inside_a_dependency_map(self):
+        # Refuse by default: below a map, only an allowed string, a boolean or `null` passes.
+        for manifest in ("package.json", "viewer/package.json"):
+            for value in (["file:tools/x/localdep"], ["tools/x/localdep.tgz"], ["^1.0.0"], [], 1, 1.5, {"x": ["^1"]}):
+                with self.subTest(manifest=manifest, value=value):
+                    self.edit_manifest(manifest, lambda m, v=value: m.setdefault("overrides", {}).update(dep=v))
+                    shown = value["x"] if isinstance(value, dict) else value
+                    where = "overrides.dep.x" if isinstance(value, dict) else "overrides.dep"
+                    self.assertEqual(install_time_problems(self.root), [f"{manifest}: {where}: not a registry spec {shown!r}"])
+                    self.edit_manifest(manifest, lambda m: m.pop("overrides"))
+        self.edit_manifest("package.json", lambda m: m["devDependencies"].update(localdep=["file:tools/x/localdep"]))
+        self.assert_class_hunt_fails("package.json: devDependencies.localdep: not a registry spec ['file:tools/x/localdep']")
+
+    def test_a_list_in_the_workspace_file(self):
+        for key, body in (
+            ("overrides", "  - file:tools/x"),
+            ("catalog", "  - ^1"),
+            ("catalogs", "  extra:\n    - tools/x"),
+            ("packageExtensions", "  host:\n    dependencies:\n      - link:tools/x"),
+        ):
+            with self.subTest(key=key):
+                self.write("pnpm-workspace.yaml", f"packages:\n  - viewer\n{key}:\n{body}\n")
+                problems = install_time_problems(self.root)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(": not a registry spec [", problems[0])
+        self.assert_class_hunt_fails("pnpm-workspace.yaml: packageExtensions.host.dependencies: not a registry spec ['link:tools/x']")
+
+    def test_verifier_probe_proto_key(self):
+        # #1066 (#958 round-3 verifier B5), measured with pnpm 10.34.9: a top-level
+        # `"__proto__": {"dependencies": {...}}` installs its specs. A `__proto__` key is
+        # refused anywhere in either manifest, whatever it holds.
+        cases = (
+            ({"__proto__": {"dependencies": {"localdep": "tools/x/localdep.tgz"}}}, ["__proto__"]),
+            ({"__proto__": {"dependencies": ["file:tools/x/localdep"]}}, ["__proto__"]),
+            ({"__proto__": {}}, ["__proto__"]),
+            ({"__proto__": None}, ["__proto__"]),
+            ({"dependencies": {"__proto__": {"localdep": "^1"}}}, ["dependencies.__proto__"]),
+            ({"files": [{"__proto__": 1}]}, ["files[0].__proto__"]),
+            ({"x": {"__proto__": {"__proto__": "y"}}}, ["x.__proto__", "x.__proto__.__proto__"]),
+        )
+        for manifest in ("package.json", "viewer/package.json"):
+            for change, paths in cases:
+                with self.subTest(manifest=manifest, change=change):
+                    self.tearDown()
+                    self.setUp()
+                    self.edit_manifest(manifest, lambda m, c=change: m.update(c))
+                    self.assertEqual(install_time_problems(self.root), [f"{manifest}: __proto__ key at {p}" for p in paths])
+                    self.assert_class_hunt_fails(f"{manifest}: __proto__ key at {paths[0]}")
 
     def test_registry_and_workspace_specs_pass(self):
         for spec in (

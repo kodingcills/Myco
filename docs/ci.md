@@ -443,18 +443,29 @@ local dependency (#958 round-2 verifier B1 and B2). With a non-empty
 `neverBuiltDependencies` there, pnpm 10 ran all three install scripts of a local dependency
 written as a bare `tools/x/localdep.tgz`, or as a bare `tools/x/localdep` with
 `dependenciesMeta` injected (measured with pnpm 10.34.9); without a `pnpm` field it ran
-none, even from a lockfile hand-edited to resolve a `1.0.0` spec to that tarball. Every
-dependency, override, package extension and catalog entry, in either `package.json` or in
-`pnpm-workspace.yaml`, must also be a registry version, range or tag, `workspace:` with one,
-or `npm:<name>@` one. Anything else is refused, because pnpm reads many other forms as a
-directory or tarball of the checkout (`file:`, `link:`, a bare path, `.tgz`, `.\x`, `C:x`)
-or as a git or URL source. A workspace package that is not a plain directory name fails the
-check, and the class-hunt test pins `pnpm-workspace.yaml` to `packages` alone.
+none, even from a lockfile hand-edited to resolve a `1.0.0` spec to that tarball. The
+dependency allowlist refuses by default (#1066). In either `package.json`, each of
+`dependencies`, `devDependencies`, `optionalDependencies`, `peerDependencies`, `overrides`
+and `resolutions` must be a map when present: an array, a string, a number, `true`,
+`false` or `null` there is refused. Inside those maps, and inside the `overrides`,
+`packageExtensions`, `catalog` and `catalogs` of `pnpm-workspace.yaml`, a map is walked,
+`true`, `false` and `null` pass, and a string must be a registry version, range or tag,
+`workspace:` with one, or `npm:<name>@` one. Every other value is refused: any other string,
+any list (even an empty one or one of registry ranges) and any number. Other strings are
+refused because pnpm reads many forms as a directory or tarball of the checkout (`file:`,
+`link:`, a bare path, `.tgz`, `.\x`, `C:x`) or as a git or URL source; arrays because pnpm
+10.34.9 installs `"dependencies": ["file:tools/x/localdep"]` (or a `.tgz` path, also in
+`devDependencies` and `optionalDependencies`, in either manifest) as dependency `0`
+(#958 round-3 verifier B5, measured). A `__proto__` key is refused anywhere in either
+`package.json`, at any depth and whatever it holds: pnpm 10.34.9 installs the specs of a
+top-level `"__proto__": {"dependencies": {...}}` (measured). A workspace package that is not
+a plain directory name fails the check, and the class-hunt test pins `pnpm-workspace.yaml`
+to `packages` alone.
 `InstallTimeCode` in `test/ci-hygiene/test_ci_plan.py` runs the class-hunt test against a
 copy of the repo with each probe added and each must fail it: a `prepare` script writing
 `script-shell`, a bare `install` script, the viewer's `prepare`, a root pnpmfile, a
-`packageManager` field, a local `file:` dependency, the verifier's P1 and P4 projects and a
-`pnpm.configDependencies` entry. With no `packageManager` field, no `pnpm` field, no
+`packageManager` field, a local `file:` dependency, the verifier's P1 and P4 projects, a
+`pnpm.configDependencies` entry, an array in each dependency field and a `__proto__` key. With no `packageManager` field, no `pnpm` field, no
 committed `.npmrc` and the workspace file pinned, no package file can allow a build, so
 pnpm 10 runs no dependency's build script, a third party's included; today it reports
 "Ignored build scripts: esbuild". Not covered here: code that a pinned command itself runs
