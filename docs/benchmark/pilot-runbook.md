@@ -430,17 +430,34 @@ It prints one line per required check plus the verdict, all codes and check name
 `launch` checks items 2, 8 and 9 itself and refuses (exit 3, every reason listed) before any VM,
 guest channel or `claude` process is touched. The other items are the operator's.
 
+**How to run the preflight (#659).** Run each preflight command as its own plain command, one
+command per call. Never chain the checks into one compound command (joined with `&&`, `;` or a
+pipe, or wrapped in a subshell): an agent harness's permission layer can refuse a compound
+command as a whole, and then nothing in it runs. The preflight has **no token-file probe**. Do
+not test for, list, stat or read the deploy token file (`--token-file PATH`, `MYCO_TOKEN_OUT`,
+`~/.myco-token`) in any form: the deploy after each reset writes it, and trial 1 is the check.
+What stops on that first fault: the one plumbing trial (#756), which `launch` requires before
+any measured trial (`--plumbing-dir`), stops on its first harness fault of any class,
+`transport-error` included (a bad token file shows up as a `transport-error`). The measured
+`launch` itself stops at once only on `auth`, `billing` or `api-key` (exit 5), or on
+`usage-limit` (exit 7); a `transport-error` re-runs the trial in place and stops the run only
+when the next fault is identical (exit 6, `repeat-failure`). On the measured run, an abort on the first
+`transport-error` is the operator's watchdog (lead ruling 08:19Z on #659), not `launch`. If a
+check exits non-zero, the preflight has failed: do not launch. If a tool or the harness refuses
+a preflight command, stop and report the refusal verbatim. Never reword, split or encode the
+command to get past it.
+
 0. The launch gate above exits 0 for the commit you launch from.
 1. The lead has approved the pilot launch. The R1 runner has no GO file of its own; the
    approval is the lead's word. The corrections A/B does need its committed GO file (below).
-2. No API-path credential is configured. The runner checks variable **names only** and refuses
-   to start if any is set: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,
-   the Bedrock / Vertex / Foundry / federation variables (`CLAUDE_CODE_USE_BEDROCK`, `_VERTEX`, `_FOUNDRY`), and
-   `MYCO_ANTHROPIC_KEY_FILE` (full list: `API_CREDENTIAL_NAMES` in `src/pilot/launch.ts`).
-   Check names the same way, never values: `env | cut -d= -f1 | grep -E '^(ANTHROPIC|CLAUDE_CODE_USE)'`.
-   That grep is a coarse look and also lists harmless names (for example
-   `CLAUDE_CODE_USE_CCR_V2`); what counts is the runner's own list, `API_CREDENTIAL_NAMES`,
-   which `launch` checks and refuses on.
+2. No API-path credential is configured. **Nothing to run for this item:** `launch` checks
+   variable **names only** and refuses to start if any is set: `ANTHROPIC_API_KEY`,
+   `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, the Bedrock / Vertex / Foundry / federation
+   variables (`CLAUDE_CODE_USE_BEDROCK`, `_VERTEX`, `_FOUNDRY`), and `MYCO_ANTHROPIC_KEY_FILE`
+   (full list: `API_CREDENTIAL_NAMES` in `src/pilot/launch.ts`). The operator's separate
+   names-only environment check was dropped from the preflight by the lead's ruling on #659,
+   because `launch` re-checks the credential names, the VM lock (item 8) and the concurrency
+   (item 9) itself.
 3. Claude Code is logged in to the subscription on this machine (`claude` uses that session;
    the agent's environment carries only `HOME`, `PATH`, `USER`, `LOGNAME`, `LANG`, `TERM` and
    `TMPDIR`).
