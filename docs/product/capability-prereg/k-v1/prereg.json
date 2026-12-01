@@ -166,11 +166,11 @@
       },
       {
         "path": "src/recovery/trial.ts",
-        "sha256": "6c904c4f114aafe19293d6bc213e9a610489647bfa564170c4813989da56cc1b"
+        "sha256": "dfda40bcdb6378e341ac87c55418e3367f7f15a1996397f04c1be28f17c59efc"
       }
     ],
     "command": "npx tsx scripts/k-recovery-analysis.ts --prereg docs/product/capability-prereg/k-v1/prereg.json --k <k-pack.json> --none <none-pack.json>"
   },
   "evidence": "experiment rows, never R1 evidence unless the lead rules otherwise (spec §3.4); simulated rows never count (§3.5)",
-  "preregistrationHash": "d43724b374caec9679a122ba70574b656e46fc69d7bb02519a6786fefac8e6a1"
+  "preregistrationHash": "e6b126ec2d3e2a95b177a343a5f2247ef48219b351c29c9b1d054235d050b6b4"
 }

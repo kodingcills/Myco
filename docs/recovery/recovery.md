@@ -15,6 +15,11 @@ other). It extends #514's harness loop (`src/gate/multistep.ts`) and reuses its
 Served as `mcp__myco-recovery__<tool>` (`RECOVERY_SERVER_CLASS`, reach `guest`). Only the K arm's
 surface audit classifies it; the default R1 audit refuses it as unclassified.
 
+The server name is `myco-recovery`, not the `myco-cap` that Part 1 §1.2 proposes (#601 N7).
+`docs/product/capability-spec-2.md` §1.4 allows this: a track may ship its own server or use
+`myco-cap`, as long as the launch audit classifies it and the TIF-266 isolation test passes with
+it attached. Both conditions go with the MCP server (follow-up below).
+
 | Tool | Arguments | Reply |
 |---|---|---|
 | `checkpoint_take` | none | `{ ok: true, id }`, an opaque random id (`ckpt_` + 32 hex) |
@@ -46,7 +51,9 @@ hash ever reaches the agent.
     evidence from being re-used;
   - the no-recovery arm received corrections (`ARM_CORRECTIONS_MISMATCH`);
   - a harness step threw (`RESTORE_FAILED`, `AGENT_RUN_FAILED`, `CAPTURE_FAILED`,
-    `GATE_CALL_FAILED`). These are logged as harness faults.
+    `GATE_CALL_FAILED`), the tools could not drain an in-flight document operation when
+    they closed (`TOOLS_DRAIN_FAILED`), or a recovery-tool write outlived its call's timeout
+    (`TOOLS_WRITE_TIMEOUT_FAILED`). These are logged as harness faults.
 - **No second chance that hides the first.** Every attempt is kept, in order, with its outcome,
   steps, time, cost and recovery-tool log, and is appended to the attempt log as it runs. That
   includes failed attempts, rolled-back ones and harness-faulted ones.
@@ -54,6 +61,22 @@ hash ever reaches the agent.
   attempts. Each agent action takes a step, and so does each tool call, refused or not. The
   retry runs only if steps are left, and gets only those. The proposed budget is 80, the same
   for both arms.
+- **Guest-document access is bounded (#601 N1, N3, F2).** `checkpoint_take` hands the size cap
+  (`RECOVERY_DOCUMENT_LIMIT`, the gate's 16 MiB) to `GuestDocument.read(maxBytes)` before
+  anything is read. A reader must return at most `maxBytes + 1` bytes, and the tools still
+  refuse anything over the cap (`DOCUMENT_TOO_LARGE`). Each read and write has a hard timeout
+  (`DOCUMENT_TIMEOUT_MS`): past it, the call returns `DOCUMENT_UNREADABLE` or
+  `DOCUMENT_WRITE_FAILED` instead of hanging. `close()` waits up to `DRAIN_TIMEOUT_MS` for
+  operations already in flight, including a write whose call already timed out. So a restore
+  that started before the close lands before capture, not after it or in the next attempt. If
+  an operation is still running at the deadline, the guest document is unknown. The attempt
+  then fails closed as a harness fault (`TOOLS_DRAIN_FAILED`): `uncertain`, nothing captured,
+  the gate not asked, no retry. A write whose call timed out is a harness fault too, even
+  once it has drained (`TOOLS_WRITE_TIMEOUT_FAILED`, the same fail-closed path). The agent
+  was told `DOCUMENT_WRITE_FAILED`, but the write may have landed afterwards, so the guest
+  document is unknown; a slow guest is never recorded as the agent's outcome. The tools latch
+  this (`close()` returns `writeTimedOut: true`), and the operator log records that write as
+  `ok: "unknown"`, not `ok: false`. Both timeouts must be 1 to 2^31-1 ms (`MAX_TIMER_MS`).
 
 ## Arms
 
@@ -224,6 +247,9 @@ it equal to the gate's `STATE_FILE_LIMIT`.
 | K20 | §3 pre-registration: fields, hash over canonical JSON, the 06:21Z lead rulings recorded, VM-hours estimate, confirmatory/exploratory, draft until the task set is built | `prereg.test.ts` P1-P9 |
 | K21 | The analysis refuses a pack whose hash or commit does not match or is off main, a draft for evidence, simulated rows for evidence and real rows for plumbing, and a gate miss; never "shown" while a lead ruling is pending, for plumbing, a draft or an exploratory pre-registration (#652) | `analysis.test.ts` A1-A9 |
 | #601 | N5 grade check, N6 evidence default, F6 fault kind, S1, S2, `"DONE"` near-miss | `batch.test.ts` "#601 follow-ups", K15 |
+| K22 | #601 N3: the size cap reaches the reader before it reads; oversized or non-byte results are refused | `bounded-document.test.ts` K22 |
+| K23 | #601 F2 (the tools' part): every guest-document read and write has a hard timeout | `bounded-document.test.ts` K23 |
+| K24 | #601 N1/F3: `close()` drains every in-flight operation before capture; an undrained close is `TOOLS_DRAIN_FAILED`; a write that outlived its call is `TOOLS_WRITE_TIMEOUT_FAILED`, logged `ok: "unknown"`, including when the call times out during the drain; a later successful write never clears it, every write tool sets it, and both codes apply on the retry attempt (#968) | `bounded-document.test.ts` K24, D1, D2, D3; `d1-guarantee.test.ts` D4, D5, D6 |
 
 ## Not built here (follow-ups)
 
@@ -238,11 +264,15 @@ it equal to the gate's `STATE_FILE_LIMIT`.
 - **Serving the tools over MCP**: a stdio `myco-recovery` server bound to one trial, wired into
   the K arm's launch plan and surface audit. It must come with the server-attached form of
   §1.2.3 (the gate on the same bytes with and without the server attached), R4 with the server
-  added, and a `close()` that drains in-flight tool calls.
+  added. `close()` already drains in-flight document operations (K24); the server must also
+  stop accepting requests and await `close()` before the harness captures.
 - **Output ceiling and pacing parity** (§1.3): the rows do not record either yet. The bar
   checks the parity it can see (planner, step budget, task set, instruction and fixture).
 - **The VM step**: a `GuestDocument` that reads and writes the trial's guest document over the
   VM transport, plus the live K and no-recovery runs. This queues for the local VM owner, under
-  the VM lock.
+  the VM lock. Of #601 F2, the tools already pass the size cap before reading and time out each
+  operation (K22, K23). The VM implementation must still refuse non-regular files (symlinks,
+  FIFOs), honour `read(maxBytes)` on the guest side, and kill its own transport call at the
+  timeout.
 - **Attempt-ledger adapter**: wiring `AttemptLog` to `src/m2/attempt-ledger.ts`. That needs the
   K arms added to the ledger's arm type.
