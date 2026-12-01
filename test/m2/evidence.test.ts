@@ -65,6 +65,31 @@ describe("M2 evidence: R1 from the shared ledger", () => {
     expect(checkPack(input(trials)).r1?.pass).toBe(true);
   });
 
+  // #588 (demo spec §1.4, §7): a checkpoint-on trial is never evidence for any row of any pack.
+  it("refuses an R1 or R3 pack with any checkpoint-on gate row (otherwise a passing pack)", () => {
+    for (const [trials, m] of [
+      [r1Trials(), manifest()],
+      [r3Trials(), r3Manifest()],
+    ] as const) {
+      const clean = checkPack(input([...trials], m));
+      expect(clean.errors).toEqual([]);
+      const t = trials[5] as Trial;
+      const marked = [...trials];
+      marked[5] = { ...t, arm: { ...t.arm, gate: { ...t.arm.gate!, captureCheckpoints: "on" } } };
+      const r = checkPack(input(marked, m));
+      expect(r.ok).toBe(false);
+      expect(r.errors).toEqual([
+        expect.stringMatching(
+          new RegExp(
+            `^1 row\\(s\\) with checkpointed mid-run capture on \\(${t.arm.trialKey}\\): a checkpoint-on trial is never R1 or A/B evidence`,
+          ),
+        ),
+      ]);
+      marked[5] = { ...t, arm: { ...t.arm, gate: { ...t.arm.gate!, captureCheckpoints: "off" } } };
+      expect(checkPack(input(marked, m)).errors).toEqual([]);
+    }
+  });
+
   it("a non-R1 pack is not held to the R1 corrections rule", () => {
     const trials = r3Trials();
     const t = trials[0] as Trial;

@@ -11,9 +11,11 @@ import {
   main,
 } from "../../src/gate/cli.ts";
 import { runMockDemo } from "../../src/gate/demo.ts";
+import { agentReasons } from "../../src/gate/reasons.ts";
 import {
   CALC_SPEC,
   calcCsv,
+  expectAgentProjection,
   S01_ITEMS,
   S02_PERSISTED,
   tempRoot,
@@ -71,12 +73,19 @@ describe("myco-gate check", () => {
     expect(code).toBe(EXIT_REFUTED);
     const result = JSON.parse(out);
     expect(result).toMatchObject({ verdict: "refuted", accepted: false });
-    expect(
-      readFileSync(audit, "utf8")
-        .trim()
-        .split("\n")
-        .map((l) => JSON.parse(l)),
-    ).toEqual([result]);
+    const logged = readFileSync(audit, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    // One line per decision: the same decision, with the oracle's English in the audit log
+    // and code-keyed reasons on stdout (H-16, #1045).
+    expect(logged).toHaveLength(1);
+    expectAgentProjection(result, logged[0]);
+    expect(result.reasons).toEqual(agentReasons(result.reasonCodes));
+    expect(logged[0].reasons.join("\n")).toContain(
+      "not persisted: bug: login page crashes on save",
+    );
+    expect(out).not.toContain("not persisted");
   });
 
   it("--tasks registers operator tasks (a calc task)", async () => {

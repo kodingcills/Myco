@@ -482,6 +482,9 @@ npx tsx scripts/benchmark-check.ts --arm runs/r1-pilot-dry-export/arm.jsonl \
   --grades runs/r1-pilot-dry-export/grades.jsonl \
   --expect myco-gate=30 --expect-unregistrable myco-gate=3
 # Adding --evidence refuses the dry run: its planner is simulated:pilot-dry-run.
+# --run-config benchmark/pilot/r1/config.json (an A/B pack: <pack>/<arm>/run-config.json)
+# binds every row to that config's trialSnapshot: a row with none or another is refused
+# (#785 F4). With --evidence, rows that record a snapshot are refused unless it is given.
 
 # Real launch (lead-approved). Needs the flag AND the configSha256 `plan` printed, under the
 # VM session lock. It prints the plan, then starts real trials or refuses with every reason.

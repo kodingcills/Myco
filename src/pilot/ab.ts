@@ -54,7 +54,11 @@ import {
 } from "node:fs";
 import { loadavg } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { type BenchmarkArmRow, checkBenchmark } from "../benchmark/check.ts";
+import {
+  type BenchmarkArmRow,
+  checkBenchmark,
+  trialSnapshotRowsError,
+} from "../benchmark/check.ts";
 import { grade } from "../benchmark/grade/grade.ts";
 import { type BenchmarkGradeRow, gradeRow } from "../benchmark/grade/row.ts";
 import type { BenchmarkTask } from "../benchmark/taskset.ts";
@@ -75,7 +79,13 @@ import {
   sha256File,
   stageTasks,
 } from "./ab-prereg.ts";
-import { canonicalJson, configSha256, type PilotConfig, pilotConfig } from "./config.ts";
+import {
+  canonicalJson,
+  checkTrialSnapshot,
+  configSha256,
+  type PilotConfig,
+  pilotConfig,
+} from "./config.ts";
 import { trialLaunchPlan } from "./launch.ts";
 import { loadLedger, PROGRESS_FILE } from "./ledger.ts";
 import type { TransportPhases } from "./phase-timing.ts";
@@ -1553,6 +1563,16 @@ export function analysisCommand(packDir: string, stage: AbStage, stage0Pack?: st
   return `npx tsx ${ANALYSIS_SCRIPT} ${analysisArgs(packDir, stage, stage0Pack).join(" ")}`;
 }
 
+/** True when `name` is a trial base the plan may name (`checkTrialSnapshot`, #785 nit 3). */
+function isTrialBase(name: string): boolean {
+  try {
+    checkTrialSnapshot(name);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * This runner's own pack check (the interface #547 also enforces): the manifest, the markers,
  * the pre-registration hash against the repository's files (a real run also requires them
@@ -1613,6 +1633,22 @@ export function checkAbPack(
     const unlabelled = rows.filter((r) => canonicalJson(r.experiment ?? null) !== want).length;
     if (rows.length === 0) errors.push(`${arm}: no arm rows`);
     if (unlabelled > 0) errors.push(`${arm}: ${unlabelled} row(s) without the experiment label`);
+    // #785 F4: every row recorded exactly the arm config's trial snapshot (none, or another
+    // base, is refused), simulated or live: the runner writes it on every row.
+    const armCfg = arm === "on" ? on : off;
+    if (armCfg !== null) {
+      if (typeof armCfg.trialSnapshot !== "string")
+        errors.push(`${arm}: run-config.json records no trialSnapshot`);
+      else if (!isTrialBase(armCfg.trialSnapshot))
+        // #948 N6: the config names an allowlisted trial base, as the plan must.
+        errors.push(
+          `${arm}: run-config.json trialSnapshot ${JSON.stringify(armCfg.trialSnapshot)} is not a Myco trial base`,
+        );
+      else {
+        const offPlan = trialSnapshotRowsError(rows, armCfg.trialSnapshot);
+        if (offPlan !== null) errors.push(`${arm}: ${offPlan}`);
+      }
+    }
     // A live pack (anything not marked simulated): every row a recorded cold boot.
     if (m.simulated !== true)
       errors.push(
@@ -1725,7 +1761,13 @@ export function analyzeAbPack(packDir: string, repoRoot: string, stage0Pack?: st
 export function evidenceRefusals(packDir: string, arm: AbArm): readonly string[] {
   const rows = readJsonl(join(packDir, arm, "arm.jsonl"));
   const grades = readJsonl(join(packDir, arm, GRADES_FILE));
+  // #785 F4: the rows are checked against the arm config's snapshot (the pack's run-config).
+  const cfgPath = join(packDir, arm, "run-config.json");
+  const snapshot = existsSync(cfgPath)
+    ? (JSON.parse(readFileSync(cfgPath, "utf8")) as { trialSnapshot?: unknown }).trialSnapshot
+    : undefined;
   return checkBenchmark(rows, grades, {
+    ...(typeof snapshot === "string" ? { trialSnapshot: snapshot } : {}),
     expectTrials: { "myco-gate": rows.length },
     expectUnregistrable: {
       "myco-gate": (rows as BenchmarkArmRow[]).filter((r) => r.gate?.unregistrable === true).length,
