@@ -410,18 +410,20 @@ describe("s-v1: the mutation log and the CLI", () => {
     expect(r.status, r.stderr).toBe(1);
     const report = JSON.parse(r.stdout);
     expect(report.verdict).toBe("not shown");
-    expect(report.reasons).toEqual(["LEAD_RULING_PENDING"]);
+    // #936: the results file is simulated by declaration, so no case result counts either.
+    expect(report.reasons).toEqual(["LEAD_RULING_PENDING", "SIMULATED_CASE_RESULT"]);
     expect(report.leadRulingPending).toEqual(committed.preregistration.leadRulingPending);
   }, 60_000);
 
-  it("with no ruling pending, exits 0 'property holds' and 1 on a surviving mutant", () => {
+  it("with no ruling pending, a simulated results file exits 1, blocked only by SIMULATED_CASE_RESULT (#936)", () => {
     const { dir, results } = ruledRoot();
     const r = cli(results, `${allKilled}\n`, dir);
-    expect(r.status, r.stderr).toBe(0);
-    expect(JSON.parse(r.stdout).verdict).toBe("property holds");
+    expect(r.status, r.stderr).toBe(1);
+    expect(JSON.parse(r.stdout).verdict).toBe("not shown");
+    expect(JSON.parse(r.stdout).reasons).toEqual(["SIMULATED_CASE_RESULT"]);
     const bad = cli(results, `${allKilled.replace(/killed$/, "SURVIVED")}\n`, dir);
     expect(bad.status, bad.stderr).toBe(1);
-    expect(JSON.parse(bad.stdout).reasons).toEqual(["MUTANT_SURVIVED"]);
+    expect(JSON.parse(bad.stdout).reasons).toEqual(["MUTANT_SURVIVED", "SIMULATED_CASE_RESULT"]);
   }, 60_000);
 
   it("a fabricated mutation log (56 made-up labels, all killed) is 'not shown' (B2)", () => {
@@ -429,7 +431,7 @@ describe("s-v1: the mutation log and the CLI", () => {
     const r = cli(results, `${fabricated}\n${MUTANT_COUNT}/${MUTANT_COUNT} mutants killed\n`, dir);
     expect(r.status, r.stderr).toBe(1);
     const report = JSON.parse(r.stdout);
-    expect(report.reasons).toEqual(["MUTANT_MISSING", "MUTANT_UNKNOWN"]);
+    expect(report.reasons).toEqual(["MUTANT_MISSING", "MUTANT_UNKNOWN", "SIMULATED_CASE_RESULT"]);
     expect(report.mutation.missing).toHaveLength(MUTANT_COUNT);
   }, 60_000);
 

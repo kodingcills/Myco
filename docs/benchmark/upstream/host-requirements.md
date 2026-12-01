@@ -24,7 +24,8 @@ What runs:
 - **On the host:** OSWorld's standard Claude runner (`scripts/python/run_multienv_claude.py`)
   with the documented patches (gate hook, `myco-fleet` provider choice, provider registration),
   OSWorld's host-side Python requirements at the pin, the docker CLI, and
-  `src/benchmark/upstream/fleet` on `PYTHONPATH`. `MYCO_FLEET_IMAGE` names the image by digest
+  `src/benchmark/upstream/fleet` and `src/benchmark/upstream` (the Hugging Face asset pin,
+  #1021) on `PYTHONPATH`. `MYCO_FLEET_IMAGE` names the image by digest
   (`name@sha256:...`); the provider refuses anything else.
 - **The `myco-gate` MCP server**, for arm (b) only (a Node process, started once per DONE check).
 - **For arm (c), the self-check probe's OS sandbox (#817):** the runner host must be Linux with
@@ -165,7 +166,12 @@ until the gap is closed or the lead rules on it.
 - **Task assets:** each task's own setup step downloads its seed files from
   `huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache` (OSWorld's SetupController does
   this on the host and uploads them through the controller). The gold files come from the same
-  place, through the `cloud_file` getter. This is gated on the pending ruling `asset-license`.
+  place, through the `cloud_file` getter. Under #954 ruling (c) (licence confirmed on #682)
+  these are runtime downloads only, by pin: the patched runner and the parity harness rewrite
+  every `resolve/main` URL to `OSWORLD_HF_ASSETS.revision` and refuse any other Hugging Face
+  fetch with a code (#1021, `src/benchmark/upstream/hf_asset_pin.py`, which must be on
+  `PYTHONPATH`). The run stamp records the pin; the R1 grader refuses a stamp without it. The
+  files are never committed or redistributed.
 - **Inbound:** only 127.0.0.1 ports. Nothing is exposed publicly.
 
 ## 4. Sizing for the R1
