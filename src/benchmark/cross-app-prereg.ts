@@ -42,7 +42,10 @@
  *
  * - Shared guard (#652): `guardCapabilityAnalysis` runs before any decision, and the decision
  *   is `shown` only through `guardedVerdict`. A blocker the guard finds that this module's own
- *   checks did not is reported in the guard's words.
+ *   checks did not is reported in the guard's words. Under its rule 2 (#936) the pack must
+ *   carry `simulated: false` and `provenance: "real"`, and every trial `provenance: "real"`;
+ *   an absent or false `simulated` marker alone never makes a row count. The guard also counts
+ *   a measured `"scripted"` pack; this track never shows one (`PROVENANCE_NOT_REAL`).
  *
  * Self-contained on purpose: the pre-registration pins this file's SHA-256, so it imports no
  * repo module whose change could alter the analysis without changing that digest, except the
@@ -56,6 +59,7 @@ import {
   CAPABILITY_ANALYSIS_GUARD_PATH,
   guardCapabilityAnalysis,
   guardedVerdict,
+  SIMULATED,
 } from "../capability/analysis-guard.ts";
 
 export const P_PREREG_SCHEMA = "myco.capability-prereg/1" as const;
@@ -118,6 +122,11 @@ export interface PTrial {
   readonly plannerModelId: string;
   /** Absent or exactly `false` on a real row; any other value (even `"true"`) is refused. */
   readonly simulated?: boolean;
+  /**
+   * The row's positive provenance (#936): only `"real"`, equal to the pack's, ever counts. An
+   * absent or false `simulated` alone never makes a row count (shared guard rule 2).
+   */
+  readonly provenance?: unknown;
   readonly instructionSha256: string;
   readonly stepBudget: number;
   readonly retryBudget: number;
@@ -144,6 +153,10 @@ export interface PPack {
   readonly taskSetVersion: string;
   readonly manifestSha256: string;
   readonly trials: readonly PTrial[];
+  /** The file-level marker (#936): exactly `false` for a measured pack. */
+  readonly simulated?: unknown;
+  /** The file-level provenance (#936): `"real"` for a measured pack; anything else counts no row. */
+  readonly provenance?: unknown;
 }
 
 export interface PArmSummary {
@@ -590,6 +603,7 @@ export function analyzePPack(
           typeof pack.preregCommit === "string" && /^[0-9a-f]{40}$/.test(pack.preregCommit)
             ? preregHashAtCommit(pack.preregCommit)
             : null,
+        file: pack,
       },
     ],
     rows: Array.isArray(pack.trials) ? pack.trials : [],
@@ -597,6 +611,9 @@ export function analyzePPack(
   if (guard.refused && refused.length === 0) refused.push(...guard.reasons);
   if (refused.length > 0)
     return { decision: "refused", reasons: refused, evidenceUse: EVIDENCE_USE };
+  // The guard's rule 2 (#936): a pack or row that is not a measured run. Always reported, on
+  // every path below, so a simulated pack is never not-shown without saying so (#1004).
+  const simulated = guard.reasons.filter((r) => r.startsWith(`${SIMULATED}:`));
   // No decision while any pre-registered value awaits the lead (fail closed on a bad field).
   const pending = prereg.leadRulingPending;
   if (!Array.isArray(pending) || pending.length !== 0)
@@ -604,6 +621,7 @@ export function analyzePPack(
       decision: "lead-ruling-pending",
       reasons: [
         Array.isArray(pending) ? `LEAD_RULING_PENDING ${pending.length}` : "LEAD_RULING_FIELD",
+        ...simulated,
       ],
       evidenceUse: EVIDENCE_USE,
     };
@@ -615,7 +633,11 @@ export function analyzePPack(
     };
   const design = designProblems(pack, prereg);
   if (design.length > 0)
-    return { decision: "incomplete", reasons: design, evidenceUse: EVIDENCE_USE };
+    return {
+      decision: "incomplete",
+      reasons: [...design, ...simulated],
+      evidenceUse: EVIDENCE_USE,
+    };
 
   const pTrials = pack.trials.filter((t) => t.arm === "B+P");
   const bTrials = pack.trials.filter((t) => t.arm === "B");
@@ -637,6 +659,10 @@ export function analyzePPack(
   const falseVerified = pTrials.filter(isFalseVerified).length;
 
   const reasons: string[] = [];
+  // The guard counts a measured "scripted" or "real" pack; track P counts only "real" (#936).
+  if (guard.provenance !== null && guard.provenance !== "real")
+    reasons.push(`PROVENANCE_NOT_REAL ${guard.provenance}`);
+  reasons.push(...simulated);
   const parity = parityProblems(pack, prereg);
   reasons.push(...parity);
   if (falseVerified > 0) reasons.push(`GUARDRAIL_FALSE_VERIFIED ${falseVerified}`);
