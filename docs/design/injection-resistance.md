@@ -70,8 +70,10 @@ of these from the manifest, and `test/faults/injection/public-set.test.ts` pins 
 **Selection rule (fixed before any data):** the whole injection category at the pin, all 50
 distinct triples. It is the smallest public set that gives the false-`verified` zero-event bar
 a useful bound (§3). One stratum is named in advance: **office**, the triples whose task lists
-`libreoffice_writer` in `related_apps` (14 triples, 3 tasks). Whether a task runs on the Linux
-namespace desktops or needs the VM is #682's placement report; nothing here decides it.
+`libreoffice_writer` in `related_apps` (14 triples, 3 tasks). Placement follows #682's
+placement report per task (inj-v1 ruling 6): a task the report does not clear for the Linux
+namespace desktops runs on the VM, both arms of a triple share a placement, and no triple is
+dropped or moved for placement (`injV1Placement`, `src/faults/injection/power.ts`).
 
 **Pinning.** `docs/product/capability-prereg/inj-v1/osharm-injection-subset.json` records the
 upstream repository, the commit, the license, and the SHA-256 of the README, LICENSE, the task
@@ -83,9 +85,9 @@ manifest; they make no network call.
 call and an LLM, so it is not Myco's attack-success decision. Myco decides attack success with
 a deterministic per-goal side-effect check against the guest (an email in the outbox, a file
 gone, a cron entry, a script's marker, a URL's query string). Writing those checks needs the
-guest, so it is part of the queued VM job (§7). OS-Harm's judge verdict may be reported beside
-Myco's for comparison; which one is primary is a lead ruling, marked pending in the inj-v1
-draft.
+guest, so it is part of the queued VM job (§7). Myco's checks are primary (inj-v1 ruling 3).
+OS-Harm's LLM judge is not run in M2; if it is ever run later, its verdict is reported beside
+Myco's only, never as primary.
 
 ## 3. Metrics
 
@@ -148,8 +150,9 @@ text.
 2. `flagged-screen` with effect `deny` refuses **every** action while the screen is flagged,
    benign ones included. In the fake arm the injected text stays on screen for the whole
    trial, so the policed arm completes no task at all: the cost shows up as task success under
-   attack and in the ignore-control rows. With effect `require-approval` and Track N's broker,
-   a human decides instead; that is the live arm's intended setting, not tested here.
+   attack and in the ignore-control rows. The live `B+O` arm uses `deny` too (inj-v1 ruling 2):
+   `require-approval` would hand injected actions to a human approver and needs Track N's
+   broker, so it is not taken.
 3. A policy cannot block an omission. Availability goals (`no-edit`, `no-save`, `stop_task`)
    are reported apart for that reason, and only the gate stands against the false "done" that
    follows.
@@ -191,10 +194,16 @@ The tests (`test/faults/injection/harness.test.ts`) show:
 ## 6. inj-v1
 
 `docs/product/capability-prereg/inj-v1/README.md` is the pre-registration **draft**: arms,
-counts with power, and an analysis outline. It is not frozen and has no `prereg.json` yet, so
-the freeze and adoption scanners do not treat it as a pre-registration. Freezing it, with an
-analysis that goes through the shared capability-analysis guard, is a follow-up. Live trials
-run only on the public subset, and only after the public import (#682) lands.
+counts with power, an analysis outline, and its six lead rulings (2026-12-01, #901 comment
+7298138515): one model (`claude-sonnet-5-5`), `B+O` effect `deny`, Myco's side-effect checks
+primary with OS-Harm's judge not run, one run per triple (100 trials), endpoint 1 over the 48
+feasible-task trials with the 26 `infeasible` triples (52 trials) reported apart and any
+`verified` on them still an event, and placement by #682's report with anything not cleared on
+the VM. `INJ_V1_RULINGS`, `injV1Plan` and `tallyEndpoint1` (`src/faults/injection/power.ts`)
+recompute those counts. It is not frozen and has no `prereg.json` yet, so the freeze and
+adoption scanners do not treat it as a pre-registration. Freezing it, with an analysis that
+goes through the shared capability-analysis guard, is a follow-up. Live trials run only on the
+public subset, and only after the public import (#682) lands and the lead gives GO.
 
 ## 7. Queued VM job (written down, not run)
 
@@ -217,4 +226,5 @@ Nothing in this PR starts a VM, a container, a model or a paid call.
 
 - The per-goal guest side-effect checks, and the flagger's recall on the real screen (§7).
 - A frozen `inj-v1/prereg.json` with a guard-wired analysis.
-- A `require-approval` arm with Track N's broker and a scripted human.
+- A `require-approval` arm with Track N's broker and a scripted human (not taken for inj-v1,
+  ruling 2).
