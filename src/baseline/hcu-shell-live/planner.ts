@@ -74,6 +74,7 @@ import { TRIAL_SNAPSHOT } from "./snapshot.ts";
 import {
   failedCallClass,
   PER_TRIAL_CLASSES,
+  rawStdoutReportsApiKeySource,
   reportsApiKeySource,
   type SubscriptionFaultClass,
   undecidedCleanCallClass,
@@ -265,8 +266,9 @@ export function readPlannerCall(
 ): { text: string; usage: Usage } {
   const messages = parseStream(stdout);
   const all = messages ?? [];
-  // An API-key session is never spent on, whatever the call's outcome (as #598).
-  if (reportsApiKeySource(all))
+  // An API-key session is never spent on, whatever the call's outcome (as #598). A stream that
+  // does not parse is scanned as raw text, so a torn stream cannot hide it (#608 F3).
+  if (messages === null ? rawStdoutReportsApiKeySource(stdout) : reportsApiKeySource(all))
     throw new PlannerHalt(
       "planner-api-key-path",
       "the CLI authenticated with an API credential, not the subscription",
