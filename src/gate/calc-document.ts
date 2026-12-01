@@ -119,6 +119,14 @@ export interface NumberJudgement {
   readonly mismatched: readonly string[];
   /** Stored numbers in a column whose type the gate does not know: not judged. */
   readonly unjudged: readonly string[];
+  /**
+   * Ambiguous-range dates (lead ruling 2 on #961) in a date column that the grader has no
+   * day for (serial 60, 1900 serials below 1, times of day, negative 1904 serials:
+   * `ambiguousDateDomain`, xlsx-document.ts). The grader fails such a cell against every
+   * fixture text, so even an exact raw match is never a pass: the family fails it closed
+   * (XLSX_AMBIGUOUS_DATE_RANGE; round-1 verdict 7298671795, D1, probes P1 to P3).
+   */
+  readonly ambiguous: readonly string[];
 }
 
 /**
@@ -139,16 +147,21 @@ export function judgeNumbers(
   const ungraded = new Set(doc.ungradedDates ?? []);
   const mismatched: string[] = [];
   const unjudged: string[] = [];
+  const ambiguous: string[] = [];
   for (const [ref, domain] of Object.entries(doc.numbers ?? {})) {
     if (ungraded.has(ref)) continue;
-    // An ambiguous-range date (lead ruling 2 on #961) is compared by its raw serial and date
-    // system only, exactly (`diffSavedDocument`), never by a column type.
-    if (isAmbiguousDateText(doc.cells[ref])) continue;
     const type = columnTypeOf(ref, expected);
-    if (type === undefined) unjudged.push(ref);
-    else if (!(domain as readonly string[]).includes(type)) mismatched.push(ref);
+    const accepted = type !== undefined && (domain as readonly string[]).includes(type);
+    // An ambiguous-range date (lead ruling 2 on #961) is compared by its raw serial and date
+    // system (`diffSavedDocument`) AND by its column's type, like every stored number: in a
+    // text, key, integer or currency column it is a mismatch, under an unknown header it is
+    // unjudged (round-1 verdict 7298671795, D1, P4 to P8). In a date column, a serial the
+    // grader has no day for is never a match, however exact.
+    if (type === "date" && !accepted && isAmbiguousDateText(doc.cells[ref])) ambiguous.push(ref);
+    else if (type === undefined) unjudged.push(ref);
+    else if (!accepted) mismatched.push(ref);
   }
-  return { mismatched, unjudged };
+  return { mismatched, unjudged, ambiguous };
 }
 
 /** The saved bytes are not a readable document of the declared format. `code` only. */
@@ -306,7 +319,10 @@ export interface SavedDocumentDiff extends DocumentDiff {
  * A date in an ambiguous serial range (1900 serials up to 60, negative 1904 serials; lead
  * ruling 2 on #961) is its raw serial and date system (`MARKERS.ambiguousDate`), so it
  * matches only exactly that serial in that system. A differing cell where either side is
- * such a date goes to `ambiguous`, never silently to a day comparison.
+ * such a date goes to `ambiguous`, never silently to a day comparison. An exact match is
+ * still judged by its column's type (`judgeNumbers`): only a whole 1900 serial from 1 to 59
+ * in a date column can pass, the one case where the grader has a day for it. Anywhere else
+ * it is a typed mismatch, unjudged, or (in a date column) `ambiguous`.
  */
 export function diffSavedDocument(
   doc: SavedDocument,
@@ -314,7 +330,8 @@ export function diffSavedDocument(
   targets: ReadonlySet<string>,
 ): SavedDocumentDiff {
   const text = diffDocument(doc.cells, expected, targets);
-  const { mismatched, unjudged } = judgeNumbers(doc, expected);
+  const judged = judgeNumbers(doc, expected);
+  const { mismatched, unjudged } = judged;
   const ambiguous: string[] = [];
   const isAmbiguous = (ref: string) =>
     isAmbiguousDateText(Object.hasOwn(doc.cells, ref) ? doc.cells[ref] : undefined) ||
@@ -331,11 +348,17 @@ export function diffSavedDocument(
     const list = targets.has(ref) ? targetDiffs : collateral;
     if (!list.includes(ref)) list.push(ref);
   }
+  for (const ref of judged.ambiguous) if (!ambiguous.includes(ref)) ambiguous.push(ref);
   return { targets: targetDiffs, collateral, unjudged, ambiguous };
 }
 
 export function ambiguousDateReason(ambiguous: readonly string[]): string {
-  return `XLSX_AMBIGUOUS_DATE_RANGE: ${ambiguous.length} cell(s) hold or expect a date serial in an ambiguous range (1900 serials up to 60, negative 1904 serials) that is not exactly the expected serial and date system: ${listRefs(ambiguous)}`;
+  return (
+    `XLSX_AMBIGUOUS_DATE_RANGE: ${ambiguous.length} cell(s) hold or expect a date serial in ` +
+    "an ambiguous range (1900 serials up to 60, negative 1904 serials) that is not exactly " +
+    "the expected serial and date system, or that has no day the grader accepts: " +
+    listRefs(ambiguous)
+  );
 }
 
 const LISTED = 10;

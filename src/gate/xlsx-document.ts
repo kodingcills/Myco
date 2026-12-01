@@ -904,6 +904,21 @@ export function isAmbiguousSerial(value: number, system: 1900 | 1904): boolean {
   return system === 1900 ? day <= 60 : day < 0;
 }
 
+/**
+ * The column types a date-styled number in an ambiguous range can stand for (round-1
+ * verdict 7298671795, D1). Its text is the raw-serial marker, never an ISO day, so
+ * `numberDomain` cannot read it. The grader accepts a date-styled number only in a date
+ * column, and only where it has a day for the serial (`serialDay` follows it): in these
+ * ranges that is a whole 1900 serial from 1 to 59. Serial 60, 1900 serials below 1, times
+ * of day and every negative 1904 serial have no day there, so no column type accepts them.
+ */
+export function ambiguousDateDomain(
+  value: number,
+  system: 1900 | 1904,
+): readonly NumberColumnType[] {
+  return serialDay(value, system) === null ? [] : ["date"];
+}
+
 /** True for cell text that is an ambiguous-range date (`MARKERS.ambiguousDate`). */
 export function isAmbiguousDateText(text: string | undefined): boolean {
   return text?.startsWith(MARKERS.ambiguousDate) === true;
@@ -1365,7 +1380,9 @@ function literalValue(
       if (isUngradedDate(value, cls, system)) {
         sink.ungradedDate = true;
         sink.domain = [];
-      } else sink.domain = numberDomain(text, value, cls);
+      } else if (cls.kind === "date" && isAmbiguousSerial(value, system))
+        sink.domain = ambiguousDateDomain(value, system);
+      else sink.domain = numberDomain(text, value, cls);
       return text;
     }
     default:

@@ -340,12 +340,12 @@ describe("judgeNumbers: each stored number compared in its column's domain (#581
 
   it("an unknown header leaves its numbers unjudged (refused), never judged as text", () => {
     const j = judgeNumbers(doc({ B4: ["integer"] }), header(["id", "label"]));
-    expect(j).toEqual({ mismatched: [], unjudged: ["B4"] });
+    expect(j).toEqual({ mismatched: [], unjudged: ["B4"], ambiguous: [] });
   });
 
   it("an ungraded date (1904 serial 0) is left to XLSX_DATE_DOMAIN, never judged as a number", () => {
     const j = judgeNumbers(doc({ D4: [] }, ["D4"]), SCHEMA_HEADER);
-    expect(j).toEqual({ mismatched: [], unjudged: [] });
+    expect(j).toEqual({ mismatched: [], unjudged: [], ambiguous: [] });
   });
 
   it("every number is judged, not only the target's (mutant M581-TARGET-ONLY)", () => {

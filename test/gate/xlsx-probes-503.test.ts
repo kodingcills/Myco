@@ -87,7 +87,7 @@ describe("#503 probes P01-P53 on a real LibreOffice workbook: the gate never ver
       expect(result.reasons).toEqual([
         code === "XLSX_AMBIGUOUS_DATE_RANGE"
           ? // Raised by the family on a readable document, not by the reader.
-            "could not look: persisted document holds a date serial in an ambiguous range that is not exactly the expected serial and date system (XLSX_AMBIGUOUS_DATE_RANGE)"
+            "could not look: persisted document holds a date serial in an ambiguous range that is not exactly the expected serial and date system, or that the grader has no day for (XLSX_AMBIGUOUS_DATE_RANGE)"
           : `could not look: persisted document is not a readable xlsx document (${code})`,
       ]);
     } else {

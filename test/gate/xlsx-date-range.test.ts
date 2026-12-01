@@ -9,6 +9,9 @@
  * to a day: a date-styled cell in those ranges is its raw serial and its workbook's date
  * system, and it matches only exactly that serial in that system (a sealed xlsx fixture's own
  * cell). A mismatch fails closed, `uncertain` XLSX_AMBIGUOUS_DATE_RANGE, never a silent pass.
+ * An exact match is still judged by its column's type, and verifies only where the grader
+ * can match it: a whole 1900 serial from 1 to 59 in a date column (round-1 verdict
+ * 7298671795, D1, probes P1 to P8).
  * Boundaries: 1900 serial 61 and 1904 serial 0 are outside the ranges and keep their rules.
  *
  * Lead ruling 1 (value-only comparison: no). The gate compares a stored number by its text
@@ -25,6 +28,7 @@ import { type ColumnType, grade } from "../../src/benchmark/grade/grade.ts";
 import { diffSavedDocument, fixtureCells } from "../../src/gate/calc-document.ts";
 import { buildRegistry, createGate, fileEvidenceReader } from "../../src/gate/gate.ts";
 import {
+  ambiguousDateDomain,
   isAmbiguousSerial,
   MARKERS,
   renderNumber,
@@ -266,6 +270,7 @@ describe("lead ruling 2 on #961: which serials are ambiguous", () => {
       ["D3", "1900-02-28"],
       ["D4", amb("1900:60")],
       ["D5", "2024-01-01"],
+      ["D6", amb("1900:60")],
     ]);
     const saved = {
       cells: {
@@ -274,19 +279,40 @@ describe("lead ruling 2 on #961: which serials are ambiguous", () => {
         D3: amb("1900:59"),
         D4: amb("1904:60"),
         D5: "2024-01-02",
+        D6: amb("1900:60"),
       },
       sheetCount: 1,
-      numbers: { D2: [], D3: [], D4: [], D5: ["date"] } as const,
+      // domains as the reader gives them (`ambiguousDateDomain`): the grader has a day for
+      // 1900 serial 59, none for 1900 serial 60; D4's marker is written by hand
+      numbers: { D2: ["date"], D3: ["date"], D4: [], D5: ["date"], D6: [] } as const,
     };
-    // D2 matches exactly. D3: a day expected, a raw serial saved. D4: same serial, other
-    // system. D5 is an ordinary text mismatch, filed as before.
+    // D2 matches exactly, and the grader has a day for it: no difference. D3: a day expected,
+    // a raw serial saved. D4: same serial, other system. D5 is an ordinary text mismatch,
+    // filed as before. D6 matches exactly, but the grader has no day for serial 60 in a date
+    // column: ambiguous, never a match (round-1 verdict 7298671795, D1).
     expect(diffSavedDocument(saved, expected, new Set(["D4"]))).toEqual({
       targets: [],
       collateral: ["D5"],
       unjudged: [],
-      // target refs first, then collateral, as `diffDocument` lists them
-      ambiguous: ["D4", "D3"],
+      // text differences first (target refs, then collateral, as `diffDocument` lists them),
+      // then the exact matches the grader has no day for
+      ambiguous: ["D4", "D3", "D6"],
     });
+  });
+
+  it("ambiguousDateDomain: only a whole 1900 serial from 1 to 59 can stand for a date column", () => {
+    expect(ambiguousDateDomain(1, 1900)).toEqual(["date"]);
+    expect(ambiguousDateDomain(59, 1900)).toEqual(["date"]);
+    for (const [serial, system] of [
+      [60, 1900],
+      [0, 1900],
+      [-1, 1900],
+      [59.5, 1900],
+      [60.5, 1900],
+      [-1, 1904],
+      [-0.5, 1904],
+    ] as const)
+      expect(ambiguousDateDomain(serial, system), `${system}:${serial}`).toEqual([]);
   });
 });
 
@@ -332,8 +358,11 @@ describe("lead ruling 2 on #961: 1900 serial 59 (Excel 1900-02-28, LibreOffice 1
 describe("lead ruling 2 on #961: 1900 serial 60 (the phantom 1900-02-29) is never converted", () => {
   const saved = () => book({ cells: { D6: dateCell("D6", 60) } });
 
-  it("matches a sealed xlsx fixture holding serial 60 in the 1900 system exactly: verified", async () => {
-    await expectVerified(saved(), sealedBook({ cells: { D6: dateCell("D6", 60) } }));
+  it("matches a sealed xlsx fixture holding serial 60 in the 1900 system exactly: still fails closed, as the grader fails it (P1)", async () => {
+    // Round 1 verified this (verdict 7298671795, D1, P1); the grader has no day for serial 60.
+    for (const csv of ["1900-02-29", "1900-02-28", "60"])
+      expect(graderSealed(saved(), sealedCsv({ D6: csv })), csv).toBe("fail");
+    await expectRefused(saved(), sealedBook({ cells: { D6: dateCell("D6", 60) } }), AMBIGUOUS);
   });
 
   it("against Excel's phantom day as text (1900-02-29): fails closed, never refuted as no day", async () => {
@@ -377,10 +406,14 @@ describe("lead ruling 2 on #961: 1900 serial 61 is outside the range, compared a
 describe("lead ruling 2 on #961: 1904 serial -1 (LibreOffice 1903-12-31, no day in Excel)", () => {
   const saved = () => book({ date1904: true, cells: { D6: dateCell("D6", -1) } });
 
-  it("matches a sealed xlsx fixture holding serial -1 in the 1904 system exactly: verified", async () => {
-    await expectVerified(
+  it("matches a sealed xlsx fixture holding serial -1 in the 1904 system exactly: still fails closed, as the grader fails it (P2)", async () => {
+    // Round 1 verified this (verdict 7298671795, D1, P2); the grader has no negative 1904 day.
+    for (const csv of ["1903-12-31", "-1"])
+      expect(graderSealed(saved(), sealedCsv({ D6: csv })), csv).toBe("fail");
+    await expectRefused(
       saved(),
       sealedBook({ date1904: true, cells: { D6: dateCell("D6", -1) } }),
+      AMBIGUOUS,
     );
   });
 
@@ -459,11 +492,230 @@ describe("lead ruling 2 on #961: the ambiguity code beside other outcomes", () =
     await expectRefused(bytes, sealedCsv({ D6: "1900-02-29" }), AMBIGUOUS);
   });
 
-  it("an ambiguous serial in the target cell fails closed, never verified", async () => {
-    // qty := 4242 but C4 holds a date-styled serial 59.
+  it("an ambiguous serial in the (integer) target cell is a typed mismatch: refuted at C4, and named", async () => {
+    // qty := 4242 but C4 holds a date-styled serial 59. A date-styled number never stands
+    // for an integer column (#933), whatever its day: refuted, as the grader fails it. Round
+    // 1 skipped the typed check here and refused it uncertain (verdict 7298671795, V8).
     const bytes = book({ cells: { C4: dateCell("C4", 59) } });
     expect(graderSealed(bytes, sealedCsv())).toBe("fail");
-    await expectRefused(bytes, sealedCsv(), AMBIGUOUS);
+    const gate = await gateSealed(bytes, sealedCsv());
+    expect(gate.verdict).toBe("refuted");
+    expect(gate.reasonCodes).toEqual(["ORACLE_FAIL", "TARGET_MISMATCH"]);
+    const reasons = gate.reasons.join(" ");
+    expect(reasons).toContain("TARGET_MISMATCH: cell C4");
+    expect(reasons).toMatch(/XLSX_AMBIGUOUS_DATE_RANGE: 1 cell\(s\) .*: C4$/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// Round-1 verdict 7298671795, D1: an ambiguous serial matching the sealed xlsx fixture
+// exactly is still judged by its column's type, and verifies only where the grader can match
+// it (`cellMatches`: a date-styled whole 1900 serial from 1 to 59 in a date column). Every
+// case: the same date-styled cell in the saved workbook and the sealed xlsx fixture, plus the
+// honest edit C4 := 4242; the grader runs on the same saved bytes against each fixture CSV.
+// ---------------------------------------------------------------------------------------
+
+type Outcome =
+  | { readonly kind: "verified" }
+  | { readonly kind: "refused"; readonly code: string }
+  | { readonly kind: "refuted"; readonly at: string };
+
+interface ExactMatchCase {
+  readonly name: string;
+  readonly ref: string;
+  readonly serial: number;
+  readonly date1904?: boolean;
+  /** Shared-string replacements in both workbooks (a header renamed). */
+  readonly strings?: Readonly<Record<string, string>>;
+  readonly want: Outcome;
+  /** Fixture CSV texts for `ref`, and the grader's status on each. */
+  readonly grader: readonly (readonly [string, "pass" | "fail" | "ungradable"])[];
+}
+
+const EXACT_MATCH: readonly ExactMatchCase[] = [
+  // The verdict's probes P1 to P8: each verified at round 1, and the grader never passes.
+  {
+    name: "P1: 1900 serial 60 in the date column",
+    ref: "D6",
+    serial: 60,
+    want: { kind: "refused", code: AMBIGUOUS },
+    grader: [
+      ["1900-02-29", "fail"],
+      ["1900-02-28", "fail"],
+      ["60", "fail"],
+    ],
+  },
+  {
+    name: "P2: 1904 serial -1 in the date column",
+    ref: "D6",
+    serial: -1,
+    date1904: true,
+    want: { kind: "refused", code: AMBIGUOUS },
+    grader: [
+      ["1903-12-31", "fail"],
+      ["-1", "fail"],
+    ],
+  },
+  {
+    name: "P3: 1900 serial 0 in the date column",
+    ref: "D6",
+    serial: 0,
+    want: { kind: "refused", code: AMBIGUOUS },
+    grader: [
+      ["1899-12-30", "fail"],
+      ["1899-12-31", "fail"],
+      ["0", "fail"],
+    ],
+  },
+  {
+    name: "P4: 1900 serial 45 in the text column (name)",
+    ref: "B6",
+    serial: 45,
+    want: { kind: "refuted", at: "B6" },
+    grader: [
+      ["45", "fail"],
+      ["1900-02-14", "fail"],
+      ["1900-02-13", "fail"],
+    ],
+  },
+  {
+    name: "P5: 1900 serial 45 in the integer column (qty)",
+    ref: "C6",
+    serial: 45,
+    want: { kind: "refuted", at: "C6" },
+    grader: [
+      ["45", "fail"],
+      ["1900-02-14", "fail"],
+    ],
+  },
+  {
+    name: "P6: 1900 serial 45 in the currency column (salary)",
+    ref: "E6",
+    serial: 45,
+    want: { kind: "refuted", at: "E6" },
+    grader: [
+      ["$45.00", "fail"],
+      ["45", "fail"],
+      ["1900-02-14", "fail"],
+    ],
+  },
+  {
+    name: "P7: 1900 serial 45 under a header the schema does not know (label)",
+    ref: "B6",
+    serial: 45,
+    strings: { name: "label" },
+    want: { kind: "refused", code: "XLSX_NUMBER_DOMAIN" },
+    grader: [["45", "ungradable"]],
+  },
+  {
+    name: "P8: 1900 serial 45 in the key column (id)",
+    ref: "A6",
+    serial: 45,
+    want: { kind: "refuted", at: "A6" },
+    grader: [["45", "fail"]],
+  },
+  // Boundaries in the date column.
+  {
+    name: "1900 serial 59 in the date column (the grader has a day: 1900-02-28)",
+    ref: "D6",
+    serial: 59,
+    want: { kind: "verified" },
+    grader: [
+      ["1900-02-28", "pass"],
+      ["1900-02-27", "fail"],
+    ],
+  },
+  {
+    name: "1900 serial 1 in the date column (the grader has a day: 1900-01-01)",
+    ref: "D6",
+    serial: 1,
+    want: { kind: "verified" },
+    grader: [["1900-01-01", "pass"]],
+  },
+  {
+    name: "1900 serial 61 in the date column (outside the range)",
+    ref: "D6",
+    serial: 61,
+    want: { kind: "verified" },
+    grader: [["1900-03-01", "pass"]],
+  },
+  {
+    name: "1900 serial -1 in the date column",
+    ref: "D6",
+    serial: -1,
+    want: { kind: "refused", code: AMBIGUOUS },
+    grader: [
+      ["1899-12-30", "fail"],
+      ["-1", "fail"],
+    ],
+  },
+  {
+    name: "1900 serial 59.5 (a time of day) in the date column",
+    ref: "D6",
+    serial: 59.5,
+    want: { kind: "refused", code: AMBIGUOUS },
+    grader: [["1900-02-28", "fail"]],
+  },
+  {
+    name: "1904 serial -0.5 (a time of day) in the date column",
+    ref: "D6",
+    serial: -0.5,
+    date1904: true,
+    want: { kind: "refused", code: AMBIGUOUS },
+    grader: [["1903-12-31", "fail"]],
+  },
+  {
+    name: "1904 serial 0 in the date column (outside the range: XLSX_DATE_DOMAIN, unchanged)",
+    ref: "D6",
+    serial: 0,
+    date1904: true,
+    want: { kind: "refused", code: "XLSX_DATE_DOMAIN" },
+    grader: [["1904-01-01", "fail"]],
+  },
+  // Boundaries in the text column: a date-styled number never stands for text.
+  ...([59, 60, 61, 0, -1] as const).map(
+    (serial): ExactMatchCase => ({
+      name: `1900 serial ${serial} in the text column (name)`,
+      ref: "B6",
+      serial,
+      want: { kind: "refuted", at: "B6" },
+      grader: [[String(serial), "fail"]],
+    }),
+  ),
+  {
+    name: "1904 serial -1 in the text column (name)",
+    ref: "B6",
+    serial: -1,
+    date1904: true,
+    want: { kind: "refuted", at: "B6" },
+    grader: [["-1", "fail"]],
+  },
+  {
+    name: "1904 serial 0 in the text column (name): XLSX_DATE_DOMAIN, unchanged",
+    ref: "B6",
+    serial: 0,
+    date1904: true,
+    want: { kind: "refused", code: "XLSX_DATE_DOMAIN" },
+    grader: [["0", "fail"]],
+  },
+];
+
+describe("round-1 verdict D1: an exact ambiguous match verifies only where the grader can match it", () => {
+  it.each(EXACT_MATCH.map((c) => [c.name, c] as const))("%s", async (_name, c) => {
+    const books = { date1904: c.date1904, strings: c.strings };
+    const cells = { [c.ref]: dateCell(c.ref, c.serial) };
+    const bytes = book({ ...books, cells });
+    const fixture = sealedBook({ ...books, cells });
+    const label = c.strings?.name;
+    const header: Record<string, string> = label === undefined ? {} : { B1: label };
+    for (const [text, status] of c.grader)
+      expect(graderSealed(bytes, sealedCsv({ ...header, [c.ref]: text })), text).toBe(status);
+    if (c.want.kind === "verified") {
+      // never a verify the grader fails on every fixture text
+      expect(c.grader.some(([, status]) => status === "pass")).toBe(true);
+      await expectVerified(bytes, fixture);
+    } else if (c.want.kind === "refused") await expectRefused(bytes, fixture, c.want.code);
+    else await expectCollateralAt(bytes, fixture, c.want.at);
   });
 });
 

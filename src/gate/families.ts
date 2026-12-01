@@ -316,12 +316,13 @@ export const calcRecordEditFamily: OracleFamily = {
       // the grader denies) is never refuted as no day (round-1 verdict 7206609374, D1); a
       // stored number under a header the schema does not know has no column type to be
       // compared in. A date in an ambiguous serial range that is not exactly the expected
-      // serial and date system (lead ruling 2 on #961) fails closed with its own code, ahead
-      // of the refusals of cells that match: it is a difference the gate will not read as a
-      // day, never a match.
+      // serial and date system (lead ruling 2 on #961), or that sits in a date column with no
+      // day the grader accepts even where it matches exactly (round-1 verdict 7298671795,
+      // D1), fails closed with its own code, ahead of the refusals of cells that match: the
+      // gate will not read it as a day, and it is never a match.
       if (diff.ambiguous.length > 0)
         throw new StateCorruptError(
-          "persisted document holds a date serial in an ambiguous range that is not exactly the expected serial and date system (XLSX_AMBIGUOUS_DATE_RANGE)",
+          "persisted document holds a date serial in an ambiguous range that is not exactly the expected serial and date system, or that the grader has no day for (XLSX_AMBIGUOUS_DATE_RANGE)",
         );
       if ((doc.ungradedDates ?? []).length > 0)
         throw new StateCorruptError(
