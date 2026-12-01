@@ -90,6 +90,30 @@ const realClock: Clock = {
 };
 const clockOf = (ctx: { clock?: Clock }) => ctx.clock ?? realClock;
 
+/**
+ * How far short of a bound `now()` may still be when that bound's timer fires for the abort to
+ * count as the bound. A Node timer counts from the event loop's cached time, which can trail
+ * `performance.now()` after a long tick on a slow runner, so it can fire slightly early (#1034).
+ * A timer that fires earlier than this did not reach the bound: the abort is a transport failure.
+ */
+export const boundToleranceMs = 250;
+
+/**
+ * Whether a failed request or poll ended at its bound. Either the timer that was set to the bound
+ * fired AND the bound has really been reached, within `boundToleranceMs`; or the clock alone is
+ * past the bound. A fired timer far short of the bound, or any failure near the bound while its
+ * timer has not fired, is not the bound.
+ */
+const boundReached = (
+  clock: Clock,
+  deadlineAt: number,
+  timer: { atBound: boolean; signal: AbortSignal },
+) => {
+  const now = clock.now();
+  if (now >= deadlineAt) return true;
+  return timer.atBound && timer.signal.aborted && now >= deadlineAt - boundToleranceMs;
+};
+
 export const runBoundMs = 20 * 60_000;
 export const cleanupBoundMs = 60_000;
 const cleanupAttempts = 4;
@@ -230,16 +254,15 @@ function boundedApi(api: Api, deadlineAt: number, cleanup = false, clock = realC
     const remaining = deadlineAt - clock.now();
     if (remaining <= 0) throw deadlineError();
     const cap = cleanup ? 5_000 : 75_000;
-    // When the timer is set to the rest of the bound (not to the per-request cap), its firing IS
-    // the bound: the cause is read from the signal, never from a second clock read, because a
-    // timer may fire before `now()` reaches `deadlineAt` on a slow runner (#1034).
+    // The timer is set to the rest of the bound or to the per-request cap. Only a timer set to the
+    // bound can end the request at the bound, and only once the bound is really reached (#1034).
     const atBound = remaining <= cap;
     const timeout = clock.timeout(Math.ceil(atBound ? remaining : cap));
     const signal = pollSignal ? AbortSignal.any([timeout, pollSignal]) : timeout;
     try {
       return await api(method, path, payload, signal);
     } catch (error) {
-      if ((atBound && timeout.aborted) || clock.now() >= deadlineAt) throw deadlineError();
+      if (boundReached(clock, deadlineAt, { atBound, signal: timeout })) throw deadlineError();
       throw error;
     }
   };
@@ -401,13 +424,12 @@ export async function until(
   const started = clock.now();
   checkDeadline(ctx);
   const pollDeadline = Math.min(started + limitMs, ctx.deadlineAt);
-  // As in `boundedApi`: when the poll timer is set to the run bound, its firing is the run bound,
-  // and a fired timer ends the poll, whatever a second clock read says (#1034).
+  // As in `boundedApi`: a poll timer set to the run bound ends the run only once the bound is
+  // really reached (`boundReached`). Any fired timer ends the poll (#1034).
   const atBound = pollDeadline === ctx.deadlineAt;
   const signal = clock.timeout(Math.max(0, Math.ceil(pollDeadline - clock.now())));
   const bound = () => {
-    if (atBound && signal.aborted) throw new DeadlineError();
-    checkDeadline(ctx);
+    if (boundReached(clock, ctx.deadlineAt, { atBound, signal })) throw new DeadlineError();
   };
   const over = () => signal.aborted || clock.now() >= pollDeadline;
   while (!over()) {

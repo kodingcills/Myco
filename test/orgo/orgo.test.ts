@@ -17,6 +17,7 @@ import {
 import { fakeOrgo, type Scenario } from "../../scripts/orgo/fake.ts";
 import {
   allow,
+  boundToleranceMs,
   cleanupBoundMs,
   DeadlineError,
   fetchHistory,
@@ -33,6 +34,16 @@ import {
 const prefixShape = ["sk", "_"].join("");
 const key = `${prefixShape}${"live"}_0123456789abcdefABCDEF0123456789`;
 const testKey = `${prefixShape}${"test"}_AAAAAAAAAAAAAAAAAAAAAAAA`;
+
+/**
+ * From now on `performance.now()` (the run's real clock) trails the real time by `lagMs`, while
+ * real timers keep real time: a deadline timer then fires when the clock is `lagMs` short of the
+ * deadline, as when a timer fires early on a slow runner (#1034). Restore the returned spy.
+ */
+const lagPerformanceNow = (lagMs: number) => {
+  const real = performance.now.bind(performance);
+  return vi.spyOn(performance, "now").mockImplementation(() => real() - lagMs);
+};
 
 describe("redact", () => {
   it("removes the key, sk_ keys, bearer and token-shaped strings", () => {
@@ -418,12 +429,15 @@ describe("run bound (P2-1)", () => {
     expect(cleanupBoundMs).toBe(60_000);
   });
 
-  /** A clock frozen at 0 whose timers fire only when the test says, before `now()` moves (#1034). */
-  const earlyClock = () => {
+  /**
+   * A clock frozen at `now` whose timers fire only when the test says, before `now()` reaches
+   * them: a timer that fires early (#1034).
+   */
+  const earlyClock = (now = 0) => {
     const timers: { ms: number; controller: AbortController }[] = [];
     return {
       clock: {
-        now: () => 0,
+        now: () => now,
         timeout: (ms: number) => {
           const controller = new AbortController();
           timers.push({ ms, controller });
@@ -443,13 +457,37 @@ describe("run bound (P2-1)", () => {
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     });
 
-  it("until: a poll timer set to the run bound that fires before the clock reaches it is the run bound", async () => {
-    const time = earlyClock();
+  it("until: a run-bound poll timer that fires within the tolerance of the bound is the run bound", async () => {
+    // The clock starts at the edge of the tolerance, so the timer is set to exactly that much.
+    const time = earlyClock(450 - boundToleranceMs);
     const ctx = { sleep: boundedSleep(), deadlineAt: 450, clock: time.clock };
     const polled = until(ctx, "x", () => false, 60_000, stalledPoll);
     setTimeout(time.fire, 0);
     await expect(polled).rejects.toThrow(DeadlineError);
-    expect(time.timers.map((t) => t.ms)).toEqual([450]);
+    expect(time.timers.map((t) => t.ms)).toEqual([boundToleranceMs]);
+  });
+
+  it("until: a run-bound poll timer that fires more than the tolerance early is not the run bound", async () => {
+    const time = earlyClock(450 - boundToleranceMs - 1);
+    const ctx = { sleep: boundedSleep(), deadlineAt: 450, clock: time.clock };
+    const polled = until(ctx, "x", () => false, 60_000, stalledPoll);
+    setTimeout(time.fire, 0);
+    await expect(polled).resolves.toMatchObject({ reply: null });
+    expect(time.timers.map((t) => t.ms)).toEqual([boundToleranceMs + 1]);
+  });
+
+  it("until: a poll-limit timer that fires within the tolerance of the run bound is not the run bound", async () => {
+    // The poll limit (400) ends before the run bound (450); its timer is not the run-bound timer.
+    const time = earlyClock(350);
+    const ctx = { sleep: boundedSleep(), deadlineAt: 450, clock: time.clock };
+    const polled = until(ctx, "x", () => false, 50, stalledPoll);
+    setTimeout(time.fire, 0);
+    await expect(polled).resolves.toMatchObject({ reply: null });
+    expect(time.timers.map((t) => t.ms)).toEqual([50]);
+  });
+
+  it("the bound tolerance is a quarter second", () => {
+    expect(boundToleranceMs).toBe(250);
   });
 
   it("until: a poll-limit timer that fires early ends the poll without blaming the run bound", async () => {
@@ -461,35 +499,83 @@ describe("run bound (P2-1)", () => {
     expect(time.timers.map((t) => t.ms)).toEqual([1_000]);
   });
 
-  it("until on the default clock aborts a stalled poll at the run bound and reports the run bound", async () => {
+  it("until: a poll that fails near the run bound while its timer has not fired is not the run bound", async () => {
+    const time = earlyClock(450 - 1);
+    const ctx = { sleep: boundedSleep(), deadlineAt: 450, clock: time.clock };
+    let polls = 0;
+    const answer = { status: 200, ms: 0, data: {}, body: "{}" };
+    const polled = until(
+      ctx,
+      "x",
+      () => true,
+      60_000,
+      async () => {
+        if (++polls === 1) throw new Error("Orgo request failed before a response was read");
+        return answer;
+      },
+    );
+    await expect(polled).resolves.toMatchObject({ reply: answer });
+    expect(polls).toBe(2);
+  });
+
+  /**
+   * Poll on the default clock (the real timer) with a deadline `deadlineMs` away. Once the poll
+   * timer is set, `performance.now()` trails the real clock by `lagMs`, so the real timer fires
+   * when the clock is `lagMs` short of the deadline: a timer that fires early (#1034).
+   */
+  const pollOnDefaultClock = async (deadlineMs: number, lagMs: number) => {
     let aborted: unknown;
-    const start = performance.now();
-    const ctx = { sleep: boundedSleep(), deadlineAt: start + 200 };
-    // The Intel case on the real clock: the real timer fires while `performance.now()` is held
-    // short of the deadline, as on a runner whose timer fires early. Only the signal can tell.
-    const held = vi.spyOn(performance, "now").mockReturnValue(start);
-    try {
-      const polled = until(
-        ctx,
-        "x",
-        () => false,
-        60_000,
-        (signal) => {
-          // Give up after a guard if the run-bound timer never fires, so the test fails at once.
-          const guard = new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error("the run-bound timer never fired")), 3_000),
-          );
-          return Promise.race([stalledPoll(signal), guard]).catch((error) => {
-            aborted ??= signal.aborted ? signal.reason : error;
-            throw error;
-          });
-        },
-      );
-      await expect(polled).rejects.toThrow(DeadlineError);
-    } finally {
-      held.mockRestore();
-    }
+    let abortedAfterMs = -1;
+    let lagged: { mockRestore: () => void } | undefined;
+    const startedWall = Date.now();
+    const ctx = { sleep: boundedSleep(), deadlineAt: performance.now() + deadlineMs };
+    const polled = until(
+      ctx,
+      "x",
+      () => false,
+      60_000,
+      (signal) => {
+        lagged ??= lagPerformanceNow(lagMs);
+        signal.addEventListener("abort", () => {
+          abortedAfterMs = Date.now() - startedWall;
+        });
+        // Give up after a guard if the run-bound timer never fires, so the test fails at once.
+        const guard = new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("the run-bound timer never fired")), 3_000),
+        );
+        return Promise.race([stalledPoll(signal), guard]).catch((error) => {
+          aborted ??= signal.aborted ? signal.reason : error;
+          throw error;
+        });
+      },
+    );
+    const outcome = await polled.then(
+      (value) => ({ value }),
+      (error: unknown) => ({ error }),
+    );
+    lagged?.mockRestore();
+    return { outcome, aborted, abortedAfterMs };
+  };
+
+  it("until on the default clock aborts a stalled poll at the run bound and reports the run bound", async () => {
+    // The Intel case on the real clock: the real timer fires while `performance.now()` is short
+    // of the deadline, by less than the tolerance.
+    const deadlineMs = 200;
+    const { outcome, aborted, abortedAfterMs } = await pollOnDefaultClock(
+      deadlineMs,
+      boundToleranceMs / 2,
+    );
     expect(aborted).toMatchObject({ name: "TimeoutError" });
+    // The real timer fired no earlier than the bound allows (a lower bound: never runner-speed).
+    expect(abortedAfterMs).toBeGreaterThanOrEqual(deadlineMs - boundToleranceMs / 2);
+    expect(outcome).toMatchObject({ error: expect.any(DeadlineError) });
+  });
+
+  it("until on the default clock: a run-bound timer that fires far too early is not the run bound", async () => {
+    // The real timer fires while `performance.now()` is a whole second short of the deadline.
+    const { outcome, aborted } = await pollOnDefaultClock(200, 1_000);
+    expect(aborted).toMatchObject({ name: "TimeoutError" });
+    expect(outcome).toMatchObject({ value: { reply: null } });
   });
 
   it("stops before the first create when the bound is already reached, then cleans up", async () => {
@@ -948,16 +1034,17 @@ describe("independent review reproductions", () => {
    */
   const manualClock = () => {
     let now = 0;
-    const timers: { at: number; controller: AbortController }[] = [];
+    const timers: { at: number; ms: number; controller: AbortController }[] = [];
     const due = (at: number) => timers.filter((t) => t.at <= at && !t.controller.signal.aborted);
     const reason = new DOMException("deadline on the injected clock", "TimeoutError");
     return {
       reason,
+      timers,
       clock: {
         now: () => now,
         timeout: (ms: number) => {
           const controller = new AbortController();
-          timers.push({ at: now + ms, controller });
+          timers.push({ at: now + ms, ms, controller });
           return controller.signal;
         },
       },
@@ -965,6 +1052,10 @@ describe("independent review reproductions", () => {
       advanceTo(at: number) {
         now = at;
         for (const t of due(at)) t.controller.abort(reason);
+      },
+      /** Move `now()` without firing any timer. */
+      setNow(at: number) {
+        now = at;
       },
       /** Fire the signals due by `at` while `now()` stays behind it (a timer that fires early). */
       fireEarly(at: number) {
@@ -979,22 +1070,25 @@ describe("independent review reproductions", () => {
     calls.filter((call) => call === "GET /api/credits").length === 2 &&
     calls.some((call) => /^GET \/api\/workspaces\/[^/]+$/.test(call));
 
-  it("aborts an in-flight request at the run bound on the default clock and reports the run bound", async () => {
-    // The live path: no injected clock, so the real timer and `performance.now()` decide. The
-    // stall is the first request after the deadline is set, so no work races the deadline first.
-    // Once it stalls, `performance.now()` is held where it is: the real timer then fires while
-    // the clock is short of the deadline, the Intel case (#1034), on any runner.
-    const deadlineMs = 1_000;
+  /**
+   * A dry run on the default clock (no injected clock: the real timer and `performance.now()`
+   * decide, as in a live run) whose first experiment request stalls. The deadline is set right
+   * before that request, so no work races it. Once the request stalls, `performance.now()` trails
+   * the real time by `lagMs`: the real run-bound timer then fires when the clock is `lagMs` short
+   * of the deadline, a timer that fires early (#1034), on any runner.
+   */
+  const stallOnDefaultClock = async (deadlineMs: number, lagMs: number) => {
     const fake = fakeOrgo({ scenario: "free" });
     let stalled: AbortSignal | null | undefined;
-    let held: { mockRestore: () => void } | undefined;
+    let lagged: { mockRestore: () => void } | undefined;
+    let abortedAfterMs = -1;
+    const startedWall = Date.now();
     const request: typeof fetch = async (input, init) => {
       const reply = await fake.request(input, init);
       if (stalled === undefined && firstExperimentCall(fake.calls)) {
         const signal = init?.signal ?? null;
         stalled = signal;
-        const now = performance.now();
-        held = vi.spyOn(performance, "now").mockReturnValue(now);
+        lagged = lagPerformanceNow(lagMs);
         // Ignore AbortSignal like a stalled transport. If the run-bound timer never fires, give up
         // after a guard so the test fails at once instead of hanging.
         return new Promise<Response>((resolve) => {
@@ -1002,36 +1096,87 @@ describe("independent review reproductions", () => {
             () => resolve(new Response("the run-bound timer never fired", { status: 599 })),
             deadlineMs + 3_000,
           );
-          signal?.addEventListener("abort", () => clearTimeout(guard));
+          signal?.addEventListener("abort", () => {
+            abortedAfterMs = Date.now() - startedWall;
+            clearTimeout(guard);
+          });
         });
       }
       return reply;
     };
-    const dir = await newOut();
-    const raw = await main(["run", "--dry-run", "--out", dir, "--deadline-ms", `${deadlineMs}`], {
-      fake: () => ({ ...fake, request }),
-    }).finally(() => held?.mockRestore());
-    expect(held).toBeDefined();
+    const raw = await main(
+      ["run", "--dry-run", "--out", await newOut(), "--deadline-ms", `${deadlineMs}`],
+      { fake: () => ({ ...fake, request }) },
+    ).finally(() => lagged?.mockRestore());
+    expect(lagged).toBeDefined();
     expect(stalled).toMatchObject({ aborted: true });
     expect(stalled?.reason).toMatchObject({ name: "TimeoutError" });
-    expect(raw.errors.join()).toMatch(/run bound/);
-    expect(raw.errors.join()).not.toMatch(/request failed before a response/);
     expect(raw.cleanup.finalCount).toBe(0);
     expect(fake.computers.size).toBe(0);
+    return { raw, abortedAfterMs };
+  };
+
+  it("aborts an in-flight request at the run bound on the default clock and reports the run bound", async () => {
+    // The Intel case (#1034): the real timer fires while the clock is short of the deadline by
+    // less than the tolerance. That is the run bound, not a transport failure.
+    const deadlineMs = 1_000;
+    const { raw, abortedAfterMs } = await stallOnDefaultClock(deadlineMs, boundToleranceMs / 2);
+    // The real timer fired no earlier than the bound allows. A lower bound on real time cannot
+    // fail on a slow runner.
+    expect(abortedAfterMs).toBeGreaterThanOrEqual(deadlineMs - boundToleranceMs / 2);
+    expect(raw.errors.join()).toMatch(/run bound/);
+    expect(raw.errors.join()).not.toMatch(/request failed before a response/);
   }, 15_000);
 
-  it("a run-bound timer that fires before the clock reaches the deadline is still the run bound", async () => {
-    // The Intel case (#1034): the timer fires while `now()` is still short of the deadline. The
-    // cause comes from the signal, so this is the run bound, not a transport failure.
+  it("on the default clock a run-bound timer that fires far too early is not reported as the run bound", async () => {
+    // The real timer fires while the clock is a whole second short of the deadline, four times
+    // the tolerance: the bound was not reached, so the abort is a transport failure.
+    const { raw } = await stallOnDefaultClock(1_000, 1_000);
+    expect(raw.errors.join()).toMatch(/request failed before a response/);
+    expect(raw.errors.join()).not.toMatch(/run bound/);
+  }, 15_000);
+
+  it("on the default clock a transport failure while the run-bound timer has not fired is not the run bound", async () => {
+    // The deadline (60 s) is under the 75 s cap, so the request's timer is set to the run bound.
+    // The request fails at once; the timer has not fired, so this is not the run bound.
+    const fake = fakeOrgo({ scenario: "free" });
+    let failed = false;
+    const request: typeof fetch = async (input, init) => {
+      const reply = await fake.request(input, init);
+      if (!failed && firstExperimentCall(fake.calls)) {
+        failed = true;
+        throw new TypeError("fetch failed");
+      }
+      return reply;
+    };
+    const raw = await main(
+      ["run", "--dry-run", "--out", await newOut(), "--deadline-ms", "60000"],
+      { fake: () => ({ ...fake, request }) },
+    );
+    expect(failed).toBe(true);
+    expect(raw.errors.join()).toMatch(/request failed before a response/);
+    expect(raw.errors.join()).not.toMatch(/run bound/);
+    expect(raw.cleanup.finalCount).toBe(0);
+  });
+
+  /**
+   * A dry run on the injected clock whose first experiment request (timer set to the run bound,
+   * 450) is ended by `act`, called with the clock still at 0 once the request is in flight.
+   */
+  const stallOnInjectedClock = async (
+    act: (time: ReturnType<typeof manualClock>) => "stall" | "fail",
+  ) => {
     const deadlineMs = 450;
     const time = manualClock();
     const fake = fakeOrgo({ scenario: "free" });
     let stalled: AbortSignal | null | undefined;
+    let timerMs = -1;
     const request: typeof fetch = async (input, init) => {
       const reply = await fake.request(input, init);
       if (stalled === undefined && firstExperimentCall(fake.calls)) {
         stalled = init?.signal ?? null;
-        setTimeout(() => time.fireEarly(deadlineMs), 0);
+        timerMs = time.timers.at(-1)?.ms ?? -1;
+        if (act(time) === "fail") throw new TypeError("fetch failed");
         return new Promise<Response>(() => {});
       }
       return reply;
@@ -1040,12 +1185,83 @@ describe("independent review reproductions", () => {
       ["run", "--dry-run", "--out", await newOut(), "--deadline-ms", `${deadlineMs}`],
       { fake: () => ({ ...fake, request }), clock: time.clock },
     );
+    expect(timerMs).toBe(deadlineMs);
+    expect(raw.cleanup.finalCount).toBe(0);
+    return { raw, stalled, time };
+  };
+
+  it("a run-bound timer that fires within the tolerance of the deadline is the run bound", async () => {
+    // The Intel case (#1034): the timer fires while `now()` is short of the deadline by exactly
+    // the tolerance.
+    const { raw, stalled, time } = await stallOnInjectedClock((time) => {
+      time.setNow(450 - boundToleranceMs);
+      setTimeout(() => time.fireEarly(450), 0);
+      return "stall";
+    });
     expect(stalled).toMatchObject({ aborted: true });
     expect(stalled?.reason).toBe(time.reason);
-    expect(time.clock.now()).toBe(0);
     expect(raw.errors.join()).toMatch(/run bound/);
     expect(raw.errors.join()).not.toMatch(/request failed before a response/);
-    expect(raw.cleanup.finalCount).toBe(0);
+  });
+
+  it("a run-bound timer that fires more than the tolerance early is not the run bound", async () => {
+    const { raw, stalled, time } = await stallOnInjectedClock((time) => {
+      time.setNow(450 - boundToleranceMs - 1);
+      setTimeout(() => time.fireEarly(450), 0);
+      return "stall";
+    });
+    expect(stalled).toMatchObject({ aborted: true });
+    expect(stalled?.reason).toBe(time.reason);
+    expect(raw.errors.join()).toMatch(/request failed before a response/);
+    expect(raw.errors.join()).not.toMatch(/run bound/);
+  });
+
+  it("a transport failure 1 ms before the deadline while the run-bound timer has not fired is not the run bound", async () => {
+    const { raw, stalled } = await stallOnInjectedClock((time) => {
+      time.setNow(450 - 1);
+      return "fail";
+    });
+    expect(stalled).toMatchObject({ aborted: false });
+    expect(raw.errors.join()).toMatch(/request failed before a response/);
+    expect(raw.errors.join()).not.toMatch(/run bound/);
+  });
+
+  it("a failure once the clock is past the deadline is the run bound even before its timer fires", async () => {
+    const { raw, stalled } = await stallOnInjectedClock((time) => {
+      time.setNow(450);
+      return "fail";
+    });
+    expect(stalled).toMatchObject({ aborted: false });
+    expect(raw.errors.join()).toMatch(/run bound/);
+    expect(raw.errors.join()).not.toMatch(/request failed before a response/);
+  });
+
+  it("a cleanup-bound timer that fires within the tolerance of the cleanup bound is the cleanup bound", async () => {
+    const time = manualClock();
+    const fake = fakeOrgo({ scenario: "free" });
+    let stalled: AbortSignal | null | undefined;
+    let timerMs = -1;
+    const request: typeof fetch = async (input, init) => {
+      if (stalled === undefined && init?.method === "DELETE") {
+        stalled = init.signal;
+        timerMs = time.timers.at(-1)?.ms ?? -1;
+        // The cleanup phase starts at 0, so its bound is at 450.
+        time.setNow(450 - boundToleranceMs);
+        setTimeout(() => time.fireEarly(450), 0);
+        return new Promise<Response>(() => {});
+      }
+      return fake.request(input, init);
+    };
+    const raw = await main(["run", "--dry-run", "--out", await newOut()], {
+      fake: () => ({ ...fake, request }),
+      clock: time.clock,
+      cleanupDeadlineMs: 450,
+    });
+    expect(timerMs).toBe(450);
+    expect(stalled).toMatchObject({ aborted: true });
+    expect(stalled?.reason).toBe(time.reason);
+    expect(raw.errors.join()).toMatch(/cleanup bound/);
+    expect(raw.errors.join()).not.toMatch(/request failed before a response/);
   });
 
   it("a per-request cap timeout well before the run bound is not reported as the run bound", async () => {
@@ -1055,10 +1271,15 @@ describe("independent review reproductions", () => {
     const time = manualClock();
     const fake = fakeOrgo({ scenario: "free" });
     let stalled: AbortSignal | null | undefined;
+    let timerMs = -1;
     const request: typeof fetch = async (input, init) => {
       const reply = await fake.request(input, init);
       if (stalled === undefined && firstExperimentCall(fake.calls)) {
         stalled = init?.signal ?? null;
+        timerMs = time.timers.at(-1)?.ms ?? -1;
+        // A timer not set to the cap would not fire at 75 s: fail at once instead of hanging.
+        if (timerMs !== 75_000)
+          return new Response("the request timer is not the 75 s cap", { status: 599 });
         setTimeout(() => time.advanceTo(75_000), 0);
         return new Promise<Response>(() => {});
       }
@@ -1068,6 +1289,7 @@ describe("independent review reproductions", () => {
       ["run", "--dry-run", "--out", await newOut(), "--deadline-ms", `${deadlineMs}`],
       { fake: () => ({ ...fake, request }), clock: time.clock },
     );
+    expect(timerMs).toBe(75_000);
     expect(stalled).toMatchObject({ aborted: true });
     expect(stalled?.reason).toBe(time.reason);
     expect(raw.errors.join()).toMatch(/request failed before a response/);
