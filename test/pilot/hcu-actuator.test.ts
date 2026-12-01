@@ -603,10 +603,12 @@ describe("#742 round 2, B1: the actuator's harness-facing state record", () => {
   it("a failed pre-send record sends nothing and spends nothing (ACTUATOR_UNAVAILABLE)", async () => {
     const { gui, executed } = fakeGui();
     let fail = false;
+    const losses: string[] = [];
     const a = createActuator(async () => gui, ACTION_BUDGET, {
       record: () => {
         if (fail) throw new Error("disk full");
       },
+      onLoss: (cause) => losses.push(cause),
     });
     fail = true;
     expect(resultBody(await call(a, "click", { x: 1, y: 1 }))).toEqual({
@@ -614,6 +616,20 @@ describe("#742 round 2, B1: the actuator's harness-facing state record", () => {
     });
     expect(executed).toEqual([]);
     expect(a.spent()).toBe(0);
+    // #790 S3: a harness loss, latched at once (the harness fails the attempt), never a
+    // refusal the agent can retry past: with the record writable again, a retried action and
+    // a screenshot are still refused and nothing reaches HCU.
+    expect(losses).toEqual(["state-record"]);
+    fail = false;
+    expect(resultBody(await call(a, "click", { x: 1, y: 1 }))).toEqual({
+      code: ACTUATOR_CODES.unavailable,
+    });
+    expect(resultBody(await call(a, "screenshot", {}))).toEqual({
+      code: ACTUATOR_CODES.unavailable,
+    });
+    expect(executed).toEqual([]);
+    expect(a.spent()).toBe(0);
+    expect(losses).toEqual(["state-record"]);
   });
 
   it("records how the trial ended, and the 30th action as the whole budget spent", async () => {

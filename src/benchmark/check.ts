@@ -69,9 +69,28 @@ export interface BenchmarkArmRow {
     readonly unregistrable?: true;
     /** Whether the gate's agent-safe corrections were on (M2 scope add B). Absent: off. */
     readonly corrections?: "off" | "on";
+    /** #588: whether the trial ran with checkpointed mid-run capture. Absent: off. */
+    readonly captureCheckpoints?: "off" | "on";
   } | null;
   readonly accepted: boolean;
   readonly persistedSha256: string | null;
+  /**
+   * #737 item 2: sha256 of the trial's `gate-tasks.json` (the gate registry the pilot runner
+   * wrote into the trial directory), so that file is bound against change after the run.
+   * Written by the pilot runner on every row; absent on rows from other runners or older ones.
+   */
+  readonly gateTasksSha256?: string;
+  /**
+   * #737 item 1: sha256 of the trial's `gate-result.json` (the gate's post-stop result, codes
+   * only, `src/pilot/gate-result.ts`). Written by the pilot runner exactly when the gate
+   * decided; absent otherwise.
+   */
+  readonly gateResultSha256?: string;
+  /**
+   * #790 S6: the steps the gate arm's actuator spent (at a loop end, by the end), written by
+   * the pilot runner from the actuator's record. Absent on simulated and other runners' rows.
+   */
+  readonly steps?: number;
   readonly cause: { readonly kind: "agent" | "oracle" | "harness"; readonly detail: string } | null;
   readonly cost: {
     readonly modelUsd: number | null;
@@ -335,6 +354,27 @@ export function correctionsOnError(rows: readonly LedgerArmRow[]): string | null
 }
 
 /**
+ * #588 (demo spec §1.4, §7): a trial run with checkpointed mid-run capture got decisive
+ * mid-run answers, feedback the agent can act on, so it ran a different arm. Such a row is
+ * never R1 or A/B evidence: `checkBenchmark` refuses it under `evidence: true` and
+ * `bindTaskSet: true`, `checkPack` refuses it in every pack, and the corrections A/B refuses it
+ * in either arm. A checkpoint-on arm becomes evidence only through its own pre-registration,
+ * which would have to change this code. Any value other than "off" counts as on.
+ */
+export function checkpointsOnError(rows: readonly LedgerArmRow[]): string | null {
+  const on = rows.filter(
+    (r) =>
+      r.gate !== null &&
+      typeof r.gate === "object" &&
+      Object.hasOwn(r.gate, "captureCheckpoints") &&
+      r.gate.captureCheckpoints !== "off",
+  );
+  if (on.length === 0) return null;
+  const keys = on.slice(0, 5).map((r) => r.trialKey);
+  return `${on.length} row(s) with checkpointed mid-run capture on (${keys.join(", ")}${on.length > 5 ? ", ..." : ""}): a checkpoint-on trial is never R1 or A/B evidence`;
+}
+
+/**
  * Capability-arm rows are experiment rows (capability-spec.md §3.4): never R1 evidence and
  * never evidence for any scorecard number unless the lead rules otherwise, which would have to
  * change this code. `checkBenchmark` refuses them under `evidence: true` and under
@@ -542,6 +582,11 @@ export function checkBenchmark(
     if (corrected !== null) errors.push(corrected);
     const experimental = experimentRowsError(armRows);
     if (experimental !== null) errors.push(experimental);
+  }
+  // #588: checkpoint-on trials, never R1 or A/B evidence.
+  if (options.evidence === true || options.bindTaskSet === true) {
+    const checkpointed = checkpointsOnError(armRows);
+    if (checkpointed !== null) errors.push(checkpointed);
   }
   // Capability arms (tracks I-V): never R1, never evidence (capability-spec.md §3.4).
   if (options.evidence === true || options.bindTaskSet === true) {

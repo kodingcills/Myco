@@ -32,6 +32,7 @@ describe("track O closed vocabularies", () => {
       "app-allowlist",
       "destructive-limit",
       "flagged-screen",
+      "irreversible-action",
     ]);
     expect(POLICY_DECISION_CODES).toEqual([
       "POLICY_ALLOWED",
@@ -41,6 +42,7 @@ describe("track O closed vocabularies", () => {
       "POLICY_APP_NOT_ALLOWED",
       "POLICY_DESTRUCTIVE_LIMIT",
       "POLICY_FLAGGED_SCREEN",
+      "POLICY_IRREVERSIBLE_ACTION",
       "POLICY_ACTION_UNRECOGNISED",
       "POLICY_ENGINE_ERROR",
       "POLICY_ENGINE_TIMEOUT",
