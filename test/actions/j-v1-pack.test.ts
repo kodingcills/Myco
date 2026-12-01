@@ -146,6 +146,7 @@ function simRow(t: JScheduledTrial, over: Partial<JTrialRow> = {}): JTrialRow {
     seq: t.seq,
     plannerModelId: "scripted-fixture",
     simulated: true,
+    provenance: "simulated",
     claim: "done",
     grade: "pass",
     steps: 4,
@@ -311,6 +312,7 @@ describe("openJV1Pack", () => {
       analysisSha256: (PREREG.analysis as { sha256: string }).sha256,
       trials: 360,
       simulated: true,
+      provenance: "simulated",
     });
     expect(readFileSync(join(dir, ROWS_FILE), "utf8")).toBe("");
     expect(pack.next()).toEqual(SCHEDULE[0]);
@@ -411,7 +413,8 @@ describe("rows that do not fit halt the pack", () => {
     ["a non-object", () => "row", "ROW_INVALID"],
     [
       "a model-id row in a simulated pack",
-      (t) => simRow(t, { plannerModelId: "claude-sonnet-5-5", simulated: false }),
+      (t) =>
+        simRow(t, { plannerModelId: "claude-sonnet-5-5", simulated: false, provenance: "real" }),
       "ROW_MODE_MISMATCH",
     ],
   ];
