@@ -501,6 +501,11 @@ report["provider"] = {
 }
 GUESTS.set_profile("direct-desktop", None)
 report["provider"]["missing"] = read("direct-desktop")
+# The copy itself is cut off (more archive than limit + slack): the default runner kills docker
+# and answers no bytes. That is a guest file over the limit, never a fault and never present.
+GUESTS.new("huge-desktop")
+GUESTS.fail["huge-desktop"] = (-9, None, "")
+report["provider"]["copyCutOff"] = read("huge-desktop")
 
 
 def archive(*members):

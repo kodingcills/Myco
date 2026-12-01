@@ -267,6 +267,7 @@ describe.runIf(hasPython)(
       expect(p.regular).toEqual({ status: "present", sha256: shas[SLIDES]?.verified });
       expect(p.missing).toEqual({ status: "missing", sha256: null });
       expect(p.overLimit).toEqual({ status: "unreadable", sha256: null });
+      expect(p.copyCutOff).toEqual({ status: "unreadable", sha256: null });
       for (const name of ["relativePath", "dotDot", "space"])
         expect(p[name], name).toEqual({ fault: "GUEST_PATH_INVALID" });
       expect(p.unpinnedImage).toEqual({ fault: "IMAGE_NOT_DIGEST_PINNED" });
