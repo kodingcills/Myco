@@ -429,16 +429,24 @@ code that runs inside the pinned `pnpm install` step, which could otherwise writ
 `prepublish`, `prepublishOnly`, `prepack`, `postpack`, `dependencies` or
 `pnpm:devPreinstall` (the names pnpm 10, which CI installs, runs for a workspace project
 during an install, plus those #835 names). There is no allowlist: an install-time need
-becomes an explicit, pinned CI step. No `.pnpmfile.cjs` or `.pnpmfile.mjs` may exist, and
-no `pnpmfile`, `globalPnpmfile` or `configDependencies` setting may appear in
-`pnpm-workspace.yaml` or an `.npmrc`. A workspace package that is not a plain directory
-name fails the check. `InstallTimeCode` in `test/ci-hygiene/test_ci_plan.py` runs the
+becomes an explicit, pinned CI step. No `.pnpmfile.cjs` or `.pnpmfile.mjs` may exist in
+any letter case (a symlink or an empty file counts), and no `pnpmfile`, `globalPnpmfile` or
+`configDependencies` setting may appear in `pnpm-workspace.yaml` or an `.npmrc`. Neither
+`package.json` may have a `packageManager` field: with one, the pinned pnpm 10 hands the
+install over to the version it names, and pnpm 9 runs the install scripts of a local
+dependency (#958 round-1 verifier D2, measured with pnpm 10.34.9 and 9.15.9). No dependency,
+override, package extension or catalog entry, in either `package.json` or in
+`pnpm-workspace.yaml`, may name a directory of the checkout (`file:`, `link:`, `portal:` or a
+path): on pnpm 10 a setting such as `dangerouslyAllowAllBuilds` runs that directory's
+install scripts too (measured). A workspace package that is not a plain directory name
+fails the check. `InstallTimeCode` in `test/ci-hygiene/test_ci_plan.py` runs the
 class-hunt test against a copy of the repo with each probe added (a `prepare` script
-writing `script-shell`, a bare `install` script, the viewer's `prepare`, a root pnpmfile)
-and each must fail it. Not covered: build scripts of third-party dependencies (pnpm 10 runs
-none unless a setting such as `onlyBuiltDependencies` allows it; today it reports
-"Ignored build scripts: esbuild"), and code that a pinned command itself runs (such as
-`scripts/generate-theme.mjs` inside `Lint`).
+writing `script-shell`, a bare `install` script, the viewer's `prepare`, a root pnpmfile, a
+`packageManager` field, a local `file:` dependency) and each must fail it. Not covered:
+build scripts of third-party dependencies (pnpm 10, which the missing `packageManager`
+field keeps in charge, runs none unless a setting such as `onlyBuiltDependencies` allows
+it; today it reports "Ignored build scripts: esbuild"), and code that a pinned command
+itself runs (such as `scripts/generate-theme.mjs` inside `Lint`).
 
 **Cost.** A PR now takes two macOS runners instead of one, so it is exposed twice to a
 no-runner cancellation (below). Re-run the cancelled shard; `check (macos-latest)` re-runs
