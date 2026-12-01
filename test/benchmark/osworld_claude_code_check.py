@@ -14,12 +14,14 @@ TypeScript test makes every assertion.
 import ast
 import json
 import os
+import queue
 import shutil
 import socket
 import stat
 import sys
 import tempfile
 import threading
+import time
 import types
 
 ADAPTER, HOOK, WORK = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -279,6 +281,124 @@ report["harnessFaults"] = {
                              relayPath=os.path.join(WORK, "no-such-relay.sock"),
                              name="relay-down-gate"),
 }
+
+
+# #1072 (the #962 fold): the race in Session._accept on a relay request the adapter cannot read.
+# The accept thread closes that connection and queues its harness fault; the close unblocks the
+# relay client, whose session goes on to print a turn's `result`, which the stdout reader thread
+# queues. If the close came first, the `result` could be queued first and graded as a DONE. This
+# arm holds that gap open deterministically, with no sleep: the session's own code runs unchanged,
+# but the connection's close() in the accept thread returns only once the client's `result` is in
+# the event queue (or the session has ended). So whatever the adapter queues after its close is
+# queued after the `result`: the worst interleaving, every run.
+GAP_HOLD_S = 10  # an upper bound only: the result is queued within milliseconds of the close.
+GAP_SESSIONS = []
+
+
+class GapQueue(queue.Queue):
+    """The session's event queue, watched: every kind put, in order, and when a result came in."""
+
+    def __init__(self):
+        super().__init__()
+        self.kinds = []
+        self.result_in = threading.Event()
+
+    def put(self, item, *args, **kwargs):
+        self.kinds.append(item[0])
+        super().put(item, *args, **kwargs)
+        if item[0] == "result":
+            self.result_in.set()
+
+
+class GapConn:
+    """A relay connection whose close(), in the accept thread, holds the gap open."""
+
+    def __init__(self, conn, session, accept_thread):
+        self._conn, self._session, self._accept_thread = conn, session, accept_thread
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def close(self):
+        s = self._session
+        if threading.current_thread() is not self._accept_thread:
+            # The main thread's replies and closes are not this race: no hold.
+            return self._conn.close()
+        s.gap["held"] = True
+        s.gap["queuedBeforeClose"] = list(s.events.kinds)
+        self._conn.close()
+        deadline = time.monotonic() + GAP_HOLD_S
+        while not (s.events.result_in.is_set() or s.ended.is_set()):
+            if time.monotonic() >= deadline:
+                break
+            s.events.result_in.wait(0.05)
+        s.gap["heldUntil"] = ("result" if s.events.result_in.is_set()
+                              else "ended" if s.ended.is_set() else "bound")
+        s.released.set()
+        return None
+
+
+class GapListener:
+    """The relay listener: each accepted connection is a GapConn; closing it ends any hold."""
+
+    def __init__(self, sock, session):
+        self._sock, self._session = sock, session
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+    def accept(self):
+        conn, addr = self._sock.accept()
+        return GapConn(conn, self._session, threading.current_thread()), addr
+
+    def close(self):
+        self._session.ended.set()
+        return self._sock.close()
+
+
+class GapSession(route.Session):
+    """route.Session with its queue and listener watched; none of its methods is overridden."""
+
+    @property
+    def events(self):
+        return self._gap_events
+
+    @events.setter
+    def events(self, _fresh):
+        self._gap_events = GapQueue()
+        self.gap = {"held": False}
+        self.ended = threading.Event()
+        self.released = threading.Event()
+        GAP_SESSIONS.append(self)
+
+    @property
+    def listener(self):
+        return self._gap_listener
+
+    @listener.setter
+    def listener(self, sock):
+        self._gap_listener = GapListener(sock, self)
+
+
+def run_accept_race():
+    del GAP_SESSIONS[:]
+    saved = route.Session
+    route.Session = GapSession
+    try:
+        out = run_arm("no-gate", turns=[[CLICK, {"relay": "not json"}, {"final": "done"}]],
+                      name="accept-race")
+    finally:
+        route.Session = saved
+    for s in GAP_SESSIONS:
+        # The episode has ended, so a hold still open releases within one 0.05 s wait.
+        if s.gap["held"]:
+            s.released.wait(GAP_HOLD_S)
+    out["gap"] = [dict(s.gap) for s in GAP_SESSIONS]
+    out["queued"] = [list(s.events.kinds) for s in GAP_SESSIONS]
+    return out
+
+
+report["acceptRace"] = run_accept_race()
 # B1 (#962 round 2): a shim that never connected, or died, and any other shim tool error that is
 # not the agent's own code. Each is the harness's fault, never a graded DONE.
 COMPUTER_TOOL = "mcp__%s__computer" % shim.SERVER_NAME

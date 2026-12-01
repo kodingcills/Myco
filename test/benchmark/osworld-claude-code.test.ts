@@ -554,6 +554,36 @@ describe("harness faults are never agent outcomes (#954 item 1)", () => {
     },
   );
 
+  // #1072 (the #962 fold): the accept thread must queue its harness fault BEFORE it closes the
+  // unreadable relay connection. The close unblocks the client, whose session then prints a turn's
+  // `result`; queued first, that `result` would be graded as a DONE. The driver holds the gap
+  // open with no sleep: the close returns only once the client's `result` is queued.
+  it("B1: an unreadable relay request is a harness fault even when the client's result is queued the instant its connection closes (the Session._accept race)", () => {
+    const r: ArmRun & {
+      gap: { held: boolean; queuedBeforeClose?: string[]; heldUntil?: string }[];
+      queued: string[][];
+    } = R.acceptRace;
+    expect(r.error).toEqual(["HarnessFault", "RELAY_REQUEST_INVALID"]);
+    expect(kinds(r)).toEqual([CLICK]);
+    expect(r.evaluations).toBe(0);
+    expect(r.decisionsFile).toBeNull();
+    expect(r.episode.at(-1)).toMatchObject({
+      event: "harness-fault",
+      code: "RELAY_REQUEST_INVALID",
+    });
+    expect(r.relayDirsLeft).toEqual([]);
+    // The gap really was held, on the one unreadable request, and the fault was already queued
+    // when the connection closed; the hold ended on the result or on the episode's end.
+    expect(r.gap).toHaveLength(1);
+    expect(r.gap[0]?.held).toBe(true);
+    expect(r.gap[0]?.queuedBeforeClose?.at(-1)).toBe("bad-request");
+    expect(["result", "ended"]).toContain(r.gap[0]?.heldUntil);
+    const queued = r.queued[0] ?? [];
+    if (queued.includes("result")) {
+      expect(queued.indexOf("bad-request")).toBeLessThan(queued.indexOf("result"));
+    }
+  });
+
   it("B1: the shim answers a relay it cannot reach, or a malformed relay reply, with a relay fault code, and the fault latches: no later call is relayed or counted", () => {
     expect(R.shim.relayFaults).toEqual({
       notJson: "SHIM_ERROR RELAY_REPLY_MALFORMED",

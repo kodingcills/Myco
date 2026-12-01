@@ -492,8 +492,10 @@ class Session:
                 request = json.loads(b"".join(chunks).decode("utf-8"))
             except (OSError, ValueError):
                 # A relay request the adapter cannot read is the harness's fault, not the agent's.
-                conn.close()
+                # Queue the fault BEFORE closing: the close unblocks the relay client, whose
+                # session can then print a turn's result; queued first, it would be graded (#1072).
                 self.events.put(("bad-request", None))
+                conn.close()
                 continue
             self.events.put(("call", (conn, request)))
 
