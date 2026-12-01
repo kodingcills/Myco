@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { getCurrentTest } from "vitest/suite";
 import {
   analyzeIPack,
   bootstrapRatioUpper95,
@@ -186,8 +187,21 @@ describe("analyzeIPack: the shared capability-analysis guard (#652)", () => {
   });
 });
 
+/**
+ * #1034 fix B: each of the three tests below runs the seeded bootstrap for bar 2. About 1.5 s
+ * each on an ubuntu dev container; 6.8 s, 8.2 s and 8.6 s on a loaded macos-15-intel shard
+ * (job 142208300655, run 46520660913), past vitest's default 5 s. 30 s is about 3.5 times
+ * the slowest Intel time. The tests are pure computation with no child process; what they
+ * check is unchanged.
+ */
+const BOOTSTRAP_TEST_TIMEOUT_MS = 30_000;
+
 describe("analyzeIPack: the fixed sequence (hypothetical ratified pre-registration)", () => {
-  it("shows both components when C1+I verifies more with fewer steps", () => {
+  it("shows both components when C1+I verifies more with fewer steps", {
+    timeout: BOOTSTRAP_TEST_TIMEOUT_MS,
+  }, () => {
+    // The explicit budget is the one in force, not vitest's 5 s default.
+    expect(getCurrentTest()?.timeout).toBe(30_000);
     const a = analyzeIPack(winning(10), ctx);
     expect(a.refusals).toEqual([]);
     expect(a.components[0]).toMatchObject({ id: 1, shown: true, favouring: 10, against: 0 });
@@ -199,7 +213,10 @@ describe("analyzeIPack: the fixed sequence (hypothetical ratified pre-registrati
     expect(a.satisfiable.base.verified).toBe(50);
   });
 
-  it("bar 2's metric is total steps over ALL satisfiable trials per verified task (hand-computed)", () => {
+  it("bar 2's metric is total steps over ALL satisfiable trials per verified task (hand-computed)", {
+    timeout: BOOTSTRAP_TEST_TIMEOUT_MS,
+  }, () => {
+    expect(getCurrentTest()?.timeout).toBe(30_000);
     // C1+I: 90 trials x 10 steps / 60 verified = 15; C1: 90 x 15 / 50 = 27; ratio 15/27.
     // Counting steps over verified trials only would give 600/60 / (750/50) = 10/15 instead.
     const a = analyzeIPack(winning(10, 10, 15), ctx);
@@ -210,7 +227,10 @@ describe("analyzeIPack: the fixed sequence (hypothetical ratified pre-registrati
     expect(c2.upper95).toBeGreaterThanOrEqual(c2.point);
   });
 
-  it("bar 2 is not shown when C1+I spends more steps per verified task", () => {
+  it("bar 2 is not shown when C1+I spends more steps per verified task", {
+    timeout: BOOTSTRAP_TEST_TIMEOUT_MS,
+  }, () => {
+    expect(getCurrentTest()?.timeout).toBe(30_000);
     const a = analyzeIPack(winning(10, 25, 10), ctx);
     expect(a.components[0]?.shown).toBe(true);
     expect(a.components[1]).toMatchObject({ shown: false });

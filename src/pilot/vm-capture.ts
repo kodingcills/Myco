@@ -252,6 +252,21 @@ export async function assertHcuHeld(
   }
 }
 
+/**
+ * #833 D3 ("log both"): the agent's run itself failed (e.g. the transport's account check,
+ * #742 round 3, refuses an attempt whose last actuator call never completed), so
+ * `assertHcuHeld` never runs. The run's own fault stands unchanged (class, message, usage);
+ * this only makes sure a loss the session record already shows is never silent: a record that
+ * says `lost` or `unconfirmed` is logged `hcu-loss: <cause>`, exactly as `assertHcuHeld` logs
+ * it. `held`, `idle` and a missing record log nothing here (a run that failed before or
+ * without the actuator has nothing of its own to report; the run's fault says why).
+ */
+export function logRecordedLoss(trialDir: string, log: (line: string) => void): void {
+  const record = readActuatorRecord(trialDir);
+  if (record.state === "lost") log(HCU_LOSS_LOG(record.cause));
+  else if (record.state === "unconfirmed") log(HCU_LOSS_LOG(HCU_UNCONFIRMED_CAUSE));
+}
+
 /** One attempt's VM step: `prepare` before the agent, `capture` after it stopped. */
 export class VmTrialStep {
   private channel: GuestChannel | null = null;
@@ -436,15 +451,20 @@ export function liveVmDriver(
       const t = inner.transport(ctx);
       return {
         async runAgent(plan, gate) {
+          const log = vm.log ?? (() => {});
+          const keyed = (line: string) => log(`${ctx.trialKey}: ${line}`);
           try {
             await step.prepare();
-            await t.runAgent(plan, gate);
+            try {
+              await t.runAgent(plan, gate);
+            } catch (error) {
+              // #833 D3: the run's own fault stands; a loss the record shows is logged too.
+              logRecordedLoss(ctx.trialDir, keyed);
+              throw error;
+            }
             // #743: HCU lost after the agent started is a harness fault, never its outcome:
             // the actuator's record, then (round 2, B1) one fresh harness screenshot.
-            const log = vm.log ?? (() => {});
-            await assertHcuHeld(ctx.trialDir, t.report().usage, vm.backend, (line) =>
-              log(`${ctx.trialKey}: ${line}`),
-            );
+            await assertHcuHeld(ctx.trialDir, t.report().usage, vm.backend, keyed);
           } catch (error) {
             await step.close();
             steps.delete(ctx.trialKey);
