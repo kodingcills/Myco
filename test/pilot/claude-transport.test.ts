@@ -15,15 +15,23 @@ import { loopEndCause } from "../../src/baseline/hcu-shell/loop-policy.ts";
 import { registerTask } from "../../src/benchmark/gated-rows.ts";
 import { scriptedDocument } from "../../src/benchmark/r1-dryrun.ts";
 import { mcpConfigJson } from "../../src/integrity/launch.ts";
+import { LOOKALIKE_LETTERS } from "../../src/pilot/claude-cli.ts";
 import {
+  AUTH_TEXT,
+  BILLING_TEXT,
+  CLEAN_RESULT_AUTH_TEXT,
+  CLEAN_RESULT_BILLING_TEXT,
   classOfStatus,
   classOfText,
   claudeDriver,
   interpretResult,
   parseClaim,
+  RATE_LIMIT_TEXT,
   readActuatorStateFile,
   type SpawnFn,
   transcriptToolCalls,
+  USAGE_LIMIT_TEXT,
+  vocabularyForms,
 } from "../../src/pilot/claude-transport.ts";
 import {
   ACTUATOR_GRANTS,
@@ -45,16 +53,32 @@ import {
   actuatorRecord,
   CLEAN_RESULT_FAULT_PHRASES,
   CLEAN_RESULT_TASK_DATA,
+  CONFUSABLE_BROAD_FAULTS,
+  CONFUSABLE_CLAIM_LINES,
+  CONFUSABLE_FAULT_PHRASES,
   config,
+  editedFaultSamples,
   FAULT_WORDING,
   FOLDED_CLAIM_LINES,
+  FOLDED_TASK_TEXT,
   FOLDED_USAGE_PHRASES,
   fakeActuatorState,
+  fieldSplitSamples,
+  fullwidth,
+  MAIN_STOPS_THE_FOLD_LOST,
+  mainClassOfClaimlessCleanResult,
+  mainClassOfResultRun,
+  mainClassOfText,
   NBSP,
   NON_CLAIM_LINES,
+  OTHER_SCRIPT_PROSE,
+  PHRASE_FOR_LETTER,
   PUBLISHED,
+  type ResultRun,
   ROOT,
+  RUSSIAN_LIMIT_PROSE,
   SOURCES,
+  STOP_CLASSES,
   spaced,
   THIN_SPACE,
   tmp,
@@ -728,6 +752,868 @@ describe("headless Claude Code transport (fake spawn)", () => {
     expect(faultOf(() => interpretResult(mapped({ error: "rate_limit" }), "", 1))).toBe(
       "rate-limit",
     );
+  });
+
+  // #648 (F-D from #607): NFKC and look-alike letters are folded before every vocabulary.
+  const ALL_VOCABULARIES = [
+    AUTH_TEXT,
+    BILLING_TEXT,
+    USAGE_LIMIT_TEXT,
+    RATE_LIMIT_TEXT,
+    CLEAN_RESULT_AUTH_TEXT,
+    CLEAN_RESULT_BILLING_TEXT,
+  ];
+  const rawMatch = (t: string) => ALL_VOCABULARIES.some((v) => v.test(t));
+
+  it("#648: quota, billing and auth wording with a look-alike letter or in fullwidth forms is classified as its ASCII spelling on every path; a claim line is never reclassified", () => {
+    for (const [name, t, cls] of CONFUSABLE_FAULT_PHRASES) {
+      // The probe is meaningful: no vocabulary matches the raw text.
+      expect([name, rawMatch(t)]).toEqual([name, false]);
+      const probe = (stdout: string, stderr: string, code: number) =>
+        faultOf(() => interpretResult(stdout, stderr, code));
+      expect([
+        name,
+        classOfText(t),
+        probe("", t, 1), // stderr, no result
+        probe(t, "", 1), // plain stdout
+        probe(t, "", 0), // plain stdout, exit 0
+        probe(result(t, { is_error: true }), "", 1), // error result
+        probe(result("API Error", { is_error: true, errors: [t] }), "", 1), // errors[]
+        probe(JSON.stringify({ api_error_status: 400 }), t, 1), // unmapped structured (B2)
+        probe(result(t), "", 0), // clean claimless result
+        probe(result("Edited."), t, 0), // clean claimless result, stderr
+      ]).toEqual([name, cls, ...Array(8).fill(cls)]);
+      // A claim line keeps the agent's outcome, whatever the text and stderr say.
+      expect([name, interpretResult(result(`${t}\nDONE`), t, 0).claim]).toEqual([name, "done"]);
+      expect([name, interpretResult(result(`${t}\nNOT DONE`), t, 0).claim]).toEqual([
+        name,
+        "not-done",
+      ]);
+    }
+    // A mapped structured limit is refined to usage-limit by folded quota wording.
+    for (const [name, t, cls] of CONFUSABLE_FAULT_PHRASES)
+      if (cls === "usage-limit")
+        expect([
+          name,
+          faultOf(() => interpretResult(JSON.stringify({ error: "rate_limit" }), t, 1)),
+        ]).toEqual([name, "usage-limit"]);
+  });
+
+  it("#648: broad-vocabulary wording in folded forms is classified on a run that did not complete normally, never on a clean result", () => {
+    for (const [name, t, cls] of CONFUSABLE_BROAD_FAULTS) {
+      expect([name, rawMatch(t)]).toEqual([name, false]);
+      expect([
+        name,
+        classOfText(t),
+        faultOf(() => interpretResult("", t, 1)),
+        faultOf(() => interpretResult(result(t, { is_error: true }), "", 1)),
+        faultOf(() => interpretResult(result(t), "", 0)),
+        faultOf(() => interpretResult(result("Edited."), t, 0)),
+      ]).toEqual([name, cls, cls, cls, "none", "none"]);
+    }
+  });
+
+  it("#648 negatives: other-script and fullwidth task text stays the agent's outcome; a look-alike or fullwidth claim line is not a claim", () => {
+    // Other-script prose names nothing once folded, even on a failed run.
+    for (const t of OTHER_SCRIPT_PROSE) {
+      expect([t, classOfText(t)]).toEqual([t, null]);
+      expect([t, faultOf(() => interpretResult(t, "", 1))]).toEqual([t, "transport-error"]);
+    }
+    for (const t of FOLDED_TASK_TEXT) {
+      expect([t, interpretResult(result(t), t, 0).claim]).toEqual([t, "no-claim"]);
+      expect([t, interpretResult(result(`${t}\nDONE`), t, 0).claim]).toEqual([t, "done"]);
+    }
+    for (const line of CONFUSABLE_CLAIM_LINES) {
+      expect([line, parseClaim(`Edited.\n${line}`)]).toEqual([line, "no-claim"]);
+      expect([line, interpretResult(result(`Edited.\n${line}`), "", 0).claim]).toEqual([
+        line,
+        "no-claim",
+      ]);
+      // Not a claim line, so quota, billing or auth wording (folded or not) still stops.
+      for (const [name, t, cls] of CONFUSABLE_FAULT_PHRASES)
+        expect([
+          line,
+          name,
+          faultOf(() => interpretResult(result(`${t}\n${line}`), "", 0)),
+        ]).toEqual([line, name, cls]);
+    }
+  });
+
+  it("#648: the fold is NFKC plus the look-alike map, then the spacing forms; it never adds a match the ASCII rendering lacks", () => {
+    const cyr = (s: string) =>
+      s.replace(/[aceiop]/g, (c) =>
+        String.fromCharCode({ a: 0x430, c: 0x441, e: 0x435, i: 0x456, o: 0x43e, p: 0x440 }[c] ?? 0),
+      );
+    for (const ascii of ["usage limit", "credit balance is too low", "please run /login"]) {
+      expect(vocabularyForms(cyr(ascii))).toEqual([ascii, ascii]);
+      expect(vocabularyForms(fullwidth(ascii))).toEqual([ascii, ascii]);
+    }
+    // Spacing still folds after the letters: fullwidth with a ZWSP inside a word.
+    expect(vocabularyForms(`us${ZWSP}${fullwidth("age limit")}`)).toEqual([
+      "usage limit",
+      "us age limit",
+    ]);
+  });
+
+  // #804 round 2 (B1, B2, N1, N2, N3): the look-alike table, pinned entry by entry.
+  const FIXTURE = readFileSync(
+    join(import.meta.dirname, "fixtures", "confusables-17.0.0-extract.txt"),
+    "utf8",
+  );
+  const SOURCE_LINES = new Map(
+    [...FIXTURE.matchAll(/^([0-9A-F]{4,5}) ;\t([0-9A-F]{4,5}) ;\tMA\t# /gm)].map((m) => [
+      Number.parseInt(m[1] ?? "", 16),
+      String.fromCodePoint(Number.parseInt(m[2] ?? "", 16)),
+    ]),
+  );
+  // Capital I look-alikes map to the letter they render as; the source's skeleton is "l".
+  const RENDERED_AS_I = new Set([0x0406, 0x0399]);
+  const MAIN_VOCABULARIES = {
+    auth: AUTH_TEXT,
+    billing: BILLING_TEXT,
+    usage: USAGE_LIMIT_TEXT,
+    rate: RATE_LIMIT_TEXT,
+    cleanAuth: CLEAN_RESULT_AUTH_TEXT,
+    cleanBilling: CLEAN_RESULT_BILLING_TEXT,
+  };
+
+  it("#804 B2/N3: the table's exact key set and letters are the pinned Unicode 17.0.0 confusables lines", () => {
+    expect(FIXTURE).toMatch(/^# {3}Version: 17\.0\.0$/m);
+    expect(FIXTURE).toMatch(
+      /sha256 of the whole file: 091c7f82fc39ef208faf8f94d29c244de99254675e09de163160c810d13ef22a/,
+    );
+    expect(SOURCE_LINES.size).toBe(66);
+    expect(LOOKALIKE_LETTERS).toHaveLength(66);
+    // The exact key set: an entry added to or removed from the table (or the fixture) fails.
+    expect([...LOOKALIKE_LETTERS.map(([code]) => code)].sort((a, b) => a - b)).toEqual(
+      [...SOURCE_LINES.keys()].sort((a, b) => a - b),
+    );
+    for (const [code, latin] of LOOKALIKE_LETTERS) {
+      const hex = code.toString(16);
+      if (RENDERED_AS_I.has(code))
+        expect([hex, latin, SOURCE_LINES.get(code)]).toEqual([hex, "I", "l"]);
+      else expect([hex, latin]).toEqual([hex, SOURCE_LINES.get(code)]);
+    }
+  });
+
+  it("#804 B2: every table entry folds to its Latin letter, and a phrase spelled with it gets its class", () => {
+    // Driven by the pinned source lines, not by the table, so a dropped entry fails here too.
+    const expected = [...SOURCE_LINES].map(
+      ([code, letter]) => [code, RENDERED_AS_I.has(code) ? "I" : letter] as const,
+    );
+    expect(expected).toHaveLength(66);
+    for (const [code, latin] of expected) {
+      const hex = code.toString(16);
+      const c = String.fromCodePoint(code);
+      expect([hex, vocabularyForms(c)]).toEqual([hex, [latin, latin]]);
+      const lower = latin.toLowerCase();
+      const entry = PHRASE_FOR_LETTER[lower];
+      if (entry === undefined) throw new Error(`no phrase for ${hex} ${latin}`);
+      const [phrase, cls] = entry;
+      // The phrase needs the letter: with it knocked out, nothing is named.
+      expect([hex, classOfText(phrase), classOfText(phrase.replaceAll(lower, "#"))]).toEqual([
+        hex,
+        cls,
+        null,
+      ]);
+      const spelled = phrase.replaceAll(lower, c);
+      expect(spelled).not.toBe(phrase);
+      expect([
+        hex,
+        classOfText(spelled),
+        faultOf(() => interpretResult("", spelled, 1)),
+        faultOf(() => interpretResult(result(spelled, { is_error: true }), "", 1)),
+      ]).toEqual([hex, cls, cls, cls]);
+    }
+  });
+
+  it("#804 B1: the lunate sigmas U+03F2 and U+03F9 fold to c and C (the map runs before NFKC), and NFKC's look-alikes fold too (the map runs after it)", () => {
+    // NFKC alone rewrites both keys into other sigmas, which the map never sees.
+    expect(String.fromCodePoint(0x03f2).normalize("NFKC")).toBe(String.fromCodePoint(0x03c2));
+    expect(String.fromCodePoint(0x03f9).normalize("NFKC")).toBe(String.fromCodePoint(0x03a3));
+    expect(vocabularyForms(String.fromCodePoint(0x03f2))).toEqual(["c", "c"]);
+    expect(vocabularyForms(String.fromCodePoint(0x03f9))).toEqual(["C", "C"]);
+    // Mathematical bold alpha U+1D6C2: NFKC gives Greek alpha, which the second map folds.
+    expect(String.fromCodePoint(0x1d6c2).normalize("NFKC")).toBe(String.fromCodePoint(0x03b1));
+    expect(vocabularyForms(String.fromCodePoint(0x1d6c2))).toEqual(["a", "a"]);
+    // The verdict's exact input, on every path: a stop, never the agent's outcome.
+    for (const t of [
+      `${String.fromCodePoint(0x03f2)}redit balance is too low`,
+      `${String.fromCodePoint(0x03f9)}REDIT BALANCE IS TOO LOW`,
+    ])
+      expect([
+        t,
+        faultOf(() => interpretResult(result(t), "", 0)), // clean claimless result
+        faultOf(() => interpretResult(result("Edited."), t, 0)), // clean, stderr
+        faultOf(() => interpretResult("", t, 1)), // stderr at exit 1
+      ]).toEqual([t, "billing", "billing", "billing"]);
+    const alpha = `us${String.fromCodePoint(0x1d6c2)}ge limit`;
+    expect([classOfText(alpha), faultOf(() => interpretResult(result(alpha), "", 0))]).toEqual([
+      "usage-limit",
+      "usage-limit",
+    ]);
+  });
+
+  it("#804 B2 (V5): Russian prose beside ASCII limit wording is never a stop; ordinary Cyrillic letters are not folded", () => {
+    for (const t of RUSSIAN_LIMIT_PROSE) {
+      expect([t, classOfText(t)]).toEqual([t, null]);
+      expect([t, interpretResult(result(t), "", 0).claim]).toEqual([t, "no-claim"]);
+      expect([t, interpretResult(result("Edited."), t, 0).claim]).toEqual([t, "no-claim"]);
+      expect([t, faultOf(() => interpretResult("", t, 1))]).toEqual([t, "transport-error"]);
+    }
+    // л, и, м, т stay themselves in the folded forms.
+    expect(vocabularyForms(String.fromCharCode(0x43b, 0x438, 0x43c, 0x438, 0x442))).toEqual([
+      String.fromCharCode(0x43b, 0x438, 0x43c, 0x438, 0x442),
+      String.fromCharCode(0x43b, 0x438, 0x43c, 0x438, 0x442),
+    ]);
+  });
+
+  it("#804 N1: the verifier's examples keep main's stop on every path", () => {
+    for (const [name, t, cls] of MAIN_STOPS_THE_FOLD_LOST) {
+      expect([name, mainClassOfText(MAIN_VOCABULARIES, t)]).toEqual([name, cls]);
+      expect([
+        name,
+        classOfText(t),
+        faultOf(() => interpretResult("", t, 1)), // stderr at exit 1
+        faultOf(() => interpretResult(t, "", 1)), // plain stdout
+        faultOf(() => interpretResult(result(t, { is_error: true }), "", 1)), // error result
+      ]).toEqual([name, cls, cls, cls, cls]);
+      // On a clean claimless result, main's stop stays a stop.
+      const clean = mainClassOfClaimlessCleanResult(MAIN_VOCABULARIES, t);
+      if (clean !== null)
+        expect([name, faultOf(() => interpretResult(result(t), "", 0))]).toEqual([name, clean]);
+    }
+  });
+
+  it("#804 N1 property: no input main classifies as a stop is no-claim or transport-error here", () => {
+    const bases = [
+      ...FAULT_WORDING.map(([t]) => t),
+      ...CLEAN_RESULT_FAULT_PHRASES.map(([t]) => t),
+      ...USAGE_LIMIT_PHRASES,
+      "HTTP 401",
+      "error 403 forbidden",
+      "resets tomorrow",
+      "Credit balance is too low",
+    ];
+    const samples = [
+      ...MAIN_STOPS_THE_FOLD_LOST.map(([, t]) => t),
+      ...editedFaultSamples(648, 3000, bases),
+    ];
+    let failedRunStops = 0;
+    let cleanStops = 0;
+    for (const t of samples) {
+      if (mainClassOfText(MAIN_VOCABULARIES, t) !== null) {
+        failedRunStops++;
+        expect([t, classOfText(t) === null]).toEqual([t, false]);
+        expect([t, faultOf(() => interpretResult("", t, 1))]).not.toEqual([t, "transport-error"]);
+        expect([
+          t,
+          faultOf(() => interpretResult(result(t, { is_error: true }), "", 1)),
+        ]).not.toEqual([t, "error-result"]);
+      }
+      if (
+        parseClaim(t) === "no-claim" &&
+        mainClassOfClaimlessCleanResult(MAIN_VOCABULARIES, t) !== null
+      ) {
+        cleanStops++;
+        expect([t, faultOf(() => interpretResult(result(t), "", 0))]).not.toEqual([t, "none"]);
+        expect([t, faultOf(() => interpretResult(result("Edited."), t, 0))]).not.toEqual([
+          t,
+          "none",
+        ]);
+      }
+    }
+    // The property is not vacuous: a third or more of the samples are stops main made.
+    expect(failedRunStops).toBeGreaterThan(1000);
+    expect(cleanStops).toBeGreaterThan(1000);
+  });
+
+  it("#804 N2: fault wording in a string errors field or in [{message}] stops with its class; other shapes stay error-result", () => {
+    const withErrors = (text: string, errors: unknown) => result(text, { errors });
+    for (const [t, cls] of FAULT_WORDING)
+      for (const errors of [t, [{ message: t }], [{ message: t, type: "x" }, "something odd"]])
+        for (const text of ["Edited.", "Edited.\nDONE", ""]) {
+          expect([
+            t,
+            errors,
+            text,
+            faultOf(() => interpretResult(withErrors(text, errors), "", 0)),
+          ]).toEqual([t, errors, text, cls]);
+          expect([
+            t,
+            errors,
+            faultOf(() => interpretResult(result(text, { is_error: true, errors }), "", 1)),
+          ]).toEqual([t, errors, cls]);
+        }
+    // Shapes with no text the classifier reads: an errored result, unclassified.
+    for (const errors of [
+      { message: "Credit balance is too low" },
+      [["Credit balance is too low"]],
+      [{ message: 7 }],
+      [{ msg: "usage limit reached" }],
+    ])
+      expect([
+        errors,
+        faultOf(() => interpretResult(withErrors("Edited.", errors), "", 0)),
+      ]).toEqual([errors, "error-result"]);
+  });
+
+  // #804 round 3 (B3, N4): no field's text runs into the next; main's stops are all kept.
+  const runOutput = (run: ResultRun) =>
+    result(run.text, { is_error: run.isError, errors: run.errors, error: run.error });
+  const headClassOfResultRun = (run: ResultRun) =>
+    faultOf(() => interpretResult(runOutput(run), run.stderr, run.code));
+
+  it("#804 B3: errors text that ends in rate beside stderr that starts with limit reached/exceeded/hit stops as usage-limit, as main did", () => {
+    const pairs = [
+      ...["reached", "exceeded", "hit"].map((v) => ["rate", `limit ${v}`] as const),
+      ["request rate", "Limit reached for this account"] as const,
+    ];
+    for (const [tail, head] of pairs) {
+      const rows: ResultRun[] = [
+        // The verdict's four rows: main never read these errors texts.
+        { text: "", isError: true, code: 1, errors: tail, stderr: head },
+        { text: "", isError: true, code: 1, errors: [{ message: tail }], stderr: head },
+        { text: "Edited.", isError: false, code: 0, errors: [tail], stderr: head },
+        { text: "Edited.", isError: false, code: 0, errors: tail, stderr: head },
+      ];
+      for (const run of rows) {
+        expect([run, mainClassOfResultRun(MAIN_VOCABULARIES, run)]).toEqual([run, "usage-limit"]);
+        expect([run, headClassOfResultRun(run)]).toEqual([run, "usage-limit"]);
+      }
+      // The shape main read too (round 2's follow-up 3): main ran the fields together into
+      // "rate limit ..." and backed off; each field alone names the quota, so it stops.
+      const mainShape: ResultRun = {
+        text: "",
+        isError: true,
+        code: 1,
+        errors: [tail],
+        stderr: head,
+      };
+      expect(mainClassOfResultRun(MAIN_VOCABULARIES, mainShape)).toBe("rate-limit");
+      expect(headClassOfResultRun(mainShape)).toBe("usage-limit");
+      // The same on the other boundaries: result text and errors, two errors entries, stdout
+      // and stderr with no result event, and under a structured rate_limit.
+      for (const run of [
+        { text: tail, isError: true, code: 1, errors: [head], stderr: "" },
+        { text: "", isError: true, code: 1, errors: [tail, head], stderr: "" },
+        { text: "", isError: true, code: 1, errors: undefined, stderr: head, error: "rate_limit" },
+      ] satisfies ResultRun[])
+        expect([run, headClassOfResultRun(run)]).toEqual([run, "usage-limit"]);
+      expect(faultOf(() => interpretResult(tail, head, 1))).toBe("usage-limit");
+      // In one field, the words still read as a transient limit (the lookbehind is unchanged).
+      const oneField = `${tail} ${head}`;
+      expect([oneField, classOfText(oneField)]).toEqual([oneField, "rate-limit"]);
+      expect(faultOf(() => interpretResult("", oneField, 1))).toBe("rate-limit");
+    }
+  });
+
+  it("#804 B3 property: on generated field-boundary splits, no run main stops is anything but a stop here", () => {
+    const texts = [
+      "rate limit reached",
+      "rate limit exceeded",
+      "rate limit hit",
+      "request rate Limit reached for this account",
+      "usage limit reached",
+      "please run /login",
+      "credit balance is too low",
+      ...USAGE_LIMIT_PHRASES,
+      ...FAULT_WORDING.map(([t]) => t),
+      ...CLEAN_RESULT_FAULT_PHRASES.map(([t]) => t),
+    ];
+    const edited = editedFaultSamples(804, 400, texts);
+    const samples = fieldSplitSamples(8043, 12000, [...texts, ...edited]);
+    let mainStops = 0;
+    let rateBoundaryStops = 0;
+    for (const run of samples) {
+      const main = mainClassOfResultRun(MAIN_VOCABULARIES, run);
+      if (!STOP_CLASSES.has(main)) continue;
+      mainStops++;
+      const errorStrings =
+        typeof run.errors === "string"
+          ? [run.errors]
+          : Array.isArray(run.errors)
+            ? run.errors.map((e) => (typeof e === "string" ? e : String(e?.message ?? "")))
+            : [];
+      const fields = [run.text, ...errorStrings, run.stderr].filter((f) => f !== "");
+      if (fields.slice(0, -1).some((f) => /rate[ _-]?$/i.test(f))) rateBoundaryStops++;
+      expect([run, main, STOP_CLASSES.has(headClassOfResultRun(run))]).toEqual([run, main, true]);
+    }
+    // Not vacuous: many stops, and B3's own shape (a field ending in "rate") among them.
+    expect(mainStops).toBeGreaterThan(2500);
+    expect(rateBoundaryStops).toBeGreaterThan(30);
+  });
+
+  it("#804 B3: with no result event, fault wording split at any space across stdout and stderr keeps main's stop (main read the two joined)", () => {
+    const texts = [
+      "usage limit reached",
+      "please run /login",
+      "credit balance is too low",
+      ...USAGE_LIMIT_PHRASES,
+      ...FAULT_WORDING.map(([t]) => t),
+      ...CLEAN_RESULT_FAULT_PHRASES.map(([t]) => t),
+    ];
+    let mainStops = 0;
+    let onlyJoined = 0;
+    for (const t of texts) {
+      const words = t.split(" ");
+      for (let i = 1; i < words.length; i++) {
+        const stdout = words.slice(0, i).join(" ");
+        const stderr = words.slice(i).join(" ");
+        const main = mainClassOfText(MAIN_VOCABULARIES, `${stdout}\n${stderr}`);
+        if (main === null || !STOP_CLASSES.has(main)) continue;
+        mainStops++;
+        // Neither half alone is a stop: only main's joined reading keeps it.
+        if (![stdout, stderr].some((f) => STOP_CLASSES.has(String(classOfText(f))))) onlyJoined++;
+        const head = faultOf(() => interpretResult(stdout, stderr, 1));
+        expect([stdout, stderr, main, STOP_CLASSES.has(head)]).toEqual([
+          stdout,
+          stderr,
+          main,
+          true,
+        ]);
+      }
+    }
+    // Not vacuous: many main stops, and some that no single field makes.
+    expect(mainStops).toBeGreaterThan(50);
+    expect(onlyJoined).toBeGreaterThan(5);
+  });
+
+  // #993 (#657 item 2): `--verbose` output prints the whole message list, and the pilot's argv
+  // has `--verbose` since #769. Each row is exit 0 and was counted on main and at #804's head.
+  const session = (...messages: Record<string, unknown>[]) =>
+    JSON.stringify([{ type: "system", subtype: "init", apiKeySource: "none" }, ...messages]);
+  const said = (text: string) => ({
+    type: "assistant",
+    message: { content: [{ type: "text", text }] },
+  });
+  const res = (text: string, extra: Record<string, unknown> = {}) =>
+    JSON.parse(result(text, extra)) as Record<string, unknown>;
+
+  it("#993 item 1: the #804 round-3 verdict's --verbose rows are harness faults, not agent outcomes", () => {
+    // Fault wording only in an assistant message, then an empty clean result (was `no-claim`).
+    expect(
+      faultOf(() => interpretResult(session(said("Credit balance is too low"), res("")), "", 0)),
+    ).toBe("billing");
+    // An error result with `errors`, then a clean result ending DONE (was `done`).
+    const erroredFirst = res("", {
+      is_error: true,
+      subtype: "error_during_execution",
+      errors: ["usage limit reached"],
+    });
+    expect(faultOf(() => interpretResult(session(erroredFirst, res("Edited.\nDONE")), "", 0))).toBe(
+      "usage-limit",
+    );
+    // A `success` result with `errors`, then a clean result (was `no-claim`).
+    const successWithErrors = res("", { errors: ["Credit balance is too low"] });
+    expect(faultOf(() => interpretResult(session(successWithErrors, res("")), "", 0))).toBe(
+      "billing",
+    );
+    expect(
+      faultOf(() => interpretResult(session(successWithErrors, res("Edited.\nDONE")), "", 0)),
+    ).toBe("billing");
+  });
+
+  it("#993 item 1: an earlier result event that is not clean makes the run a harness fault, whatever the last result says", () => {
+    for (const earlier of [
+      { is_error: true },
+      { subtype: "error_max_turns" },
+      { is_error: true, subtype: "error_during_execution" },
+      { errors: "x" },
+      { errors: [{ message: "something odd" }] },
+    ])
+      for (const last of ["Edited.\nDONE", "Edited.\nNOT DONE", "", "Edited."])
+        expect([
+          earlier,
+          last,
+          faultOf(() => interpretResult(session(res("", earlier), res(last)), "", 0)),
+        ]).toEqual([earlier, last, "error-result"]);
+    // Its texts are classified like the last result's: the result text and each errors text.
+    for (const [t, cls] of FAULT_WORDING) {
+      for (const earlier of [
+        res(t, { is_error: true }),
+        res("", { is_error: true, errors: [t] }),
+        res("", { subtype: "error_during_execution", errors: [{ message: t }] }),
+        res("", { errors: t }),
+      ])
+        expect([
+          t,
+          faultOf(() => interpretResult(session(earlier, res("Edited.\nDONE")), "", 0)),
+        ]).toEqual([t, cls]);
+    }
+    // Several clean result events stay the agent's outcome (the last one's claim is read; an
+    // earlier one's text is still checked on a claimless last result, #996 B2 below).
+    expect(interpretResult(session(res("Working."), res("Edited.\nDONE")), "", 0).claim).toBe(
+      "done",
+    );
+  });
+
+  it("#993 item 1: errors under another key (another message, or under a message) make the run a harness fault", () => {
+    const quotaErrors = ["usage limit reached"];
+    for (const carrier of [
+      { type: "assistant", message: { content: [], errors: quotaErrors } },
+      { type: "assistant", message: { content: [] }, errors: quotaErrors },
+      { type: "user", errors: "usage limit reached" },
+      { type: "system", subtype: "status", errors: [{ message: "usage limit reached" }] },
+    ])
+      for (const last of ["Edited.\nDONE", ""])
+        expect([
+          carrier,
+          last,
+          faultOf(() => interpretResult(session(carrier, res(last)), "", 0)),
+        ]).toEqual([carrier, last, "usage-limit"]);
+    // Under the last result's own `message`.
+    expect(
+      faultOf(() =>
+        interpretResult(
+          session(res("Edited.\nDONE", { message: { errors: ["Please run /login"] } })),
+          "",
+          0,
+        ),
+      ),
+    ).toBe("auth");
+    // Nothing named: still a harness fault.
+    expect(
+      faultOf(() =>
+        interpretResult(session({ type: "user", errors: [7] }, res("Edited.\nDONE")), "", 0),
+      ),
+    ).toBe("error-result");
+    // Absent, null or an empty array is no error, as on the last result (#657 item 1).
+    for (const errors of [null, []])
+      expect(
+        interpretResult(session({ type: "user", errors }, res("Edited.\nDONE")), "", 0).claim,
+      ).toBe("done");
+  });
+
+  it("#993 item 1: fault wording only in an assistant message stops a claimless clean result, never one with a claim line", () => {
+    for (const [t, cls] of CLEAN_RESULT_FAULT_PHRASES) {
+      for (const last of ["", "Edited the cell."]) {
+        expect([
+          t,
+          last,
+          faultOf(() => interpretResult(session(said(t), res(last)), "", 0)),
+        ]).toEqual([t, last, cls]);
+        // A string content and a text block among others are read too.
+        const asString = { type: "assistant", message: { content: t } };
+        expect(faultOf(() => interpretResult(session(asString, res(last)), "", 0))).toBe(cls);
+        const among = {
+          type: "assistant",
+          message: {
+            content: [
+              { type: "text", text: "Checking." },
+              { type: "tool_use", id: "t1", name: "x", input: {} },
+              { type: "text", text: t },
+            ],
+          },
+        };
+        expect(faultOf(() => interpretResult(session(among, res(last)), "", 0))).toBe(cls);
+      }
+      // A result with a claim line is never reclassified.
+      expect(interpretResult(session(said(t), res("Edited.\nDONE")), "", 0).claim).toBe("done");
+      expect(interpretResult(session(said(t), res("Edited.\nNOT DONE")), "", 0).claim).toBe(
+        "not-done",
+      );
+      // A tool's input and a tool's result are task data, never read.
+      const toolCall = {
+        type: "assistant",
+        message: { content: [{ type: "tool_use", id: "t1", name: "x", input: { note: t } }] },
+      };
+      const toolResult = {
+        type: "user",
+        message: { content: [{ type: "tool_result", tool_use_id: "t1", content: t }] },
+      };
+      expect(interpretResult(session(toolCall, toolResult, res("")), "", 0).claim).toBe("no-claim");
+    }
+    // When readings name different stops, the strongest wins (auth, billing, then the quota).
+    expect(
+      faultOf(() =>
+        interpretResult(
+          session(said("Please run /login"), res("Edited.")),
+          "usage limit reached",
+          0,
+        ),
+      ),
+    ).toBe("auth");
+    expect(
+      faultOf(() =>
+        interpretResult(
+          session(said("Credit balance is too low"), res("usage limit reached")),
+          "",
+          0,
+        ),
+      ),
+    ).toBe("billing");
+    // Wording split across two text blocks of one message is read joined.
+    const split = {
+      type: "assistant",
+      message: {
+        content: [
+          { type: "text", text: "Credit balance" },
+          { type: "text", text: "is too low" },
+        ],
+      },
+    };
+    expect(faultOf(() => interpretResult(session(split, res("")), "", 0))).toBe("billing");
+    // Benign assistant prose, broad-vocabulary task data included, stays the agent's no-claim.
+    for (const t of [
+      "qty 429; HTTP 401; quota billing",
+      "Edited the rate.",
+      "I could not log in to the form.",
+    ])
+      expect(interpretResult(session(said(t), res("")), "", 0).claim).toBe("no-claim");
+  });
+
+  it("#996 round 1 B2: stop wording in an earlier clean result event stops a claimless clean result, never one with a claim line", () => {
+    // The verdict's shape: exit 0, no stderr, a clean earlier result naming billing (was `no-claim`).
+    expect(
+      faultOf(() => interpretResult(session(res("Credit balance is too low"), res("")), "", 0)),
+    ).toBe("billing");
+    for (const [t, cls] of CLEAN_RESULT_FAULT_PHRASES) {
+      for (const last of ["", "Edited the cell."])
+        expect([
+          t,
+          last,
+          faultOf(() => interpretResult(session(res(t), res(last)), "", 0)),
+        ]).toEqual([t, last, cls]);
+      // Not only the result just before the last: any earlier result event is read.
+      expect(
+        faultOf(() =>
+          interpretResult(session(res(t), said("Retrying."), res("Ok."), res("")), "", 0),
+        ),
+      ).toBe(cls);
+      // A result with a claim line is never reclassified.
+      expect(interpretResult(session(res(t), res("Edited.\nDONE")), "", 0).claim).toBe("done");
+      expect(interpretResult(session(res(t), res("Edited.\nNOT DONE")), "", 0).claim).toBe(
+        "not-done",
+      );
+    }
+    // The strongest class wins across an earlier result, the last result and stderr.
+    expect(
+      faultOf(() =>
+        interpretResult(
+          session(res("Please run /login"), res("Credit balance is too low")),
+          "usage limit reached",
+          0,
+        ),
+      ),
+    ).toBe("auth");
+    // Benign text in an earlier clean result, broad-vocabulary task data included, is no stop.
+    for (const t of ["qty 429; HTTP 401; quota billing", "Working.", "I could not log in."])
+      expect(interpretResult(session(res(t), res("")), "", 0).claim).toBe("no-claim");
+  });
+
+  it("#996 round 1 N1 (V9): an assistant message's text blocks are each read alone, not only joined", () => {
+    const blocks = {
+      type: "assistant",
+      message: {
+        content: [
+          { type: "text", text: "I set the rate" },
+          { type: "text", text: "limit reached" },
+        ],
+      },
+    };
+    expect(faultOf(() => interpretResult(session(blocks, res("")), "", 0))).toBe("usage-limit");
+    // Not vacuous: read only joined, the two read as "rate limit reached" and nothing stops.
+    const joinedOnly = { type: "assistant", message: { content: "I set the rate\nlimit reached" } };
+    expect(interpretResult(session(joinedOnly, res("")), "", 0).claim).toBe("no-claim");
+  });
+
+  it("#996 round 1 N1 (V8): every assistant message is read, not only the last one", () => {
+    for (const [t, cls] of CLEAN_RESULT_FAULT_PHRASES) {
+      const toolCall = {
+        type: "assistant",
+        message: { content: [{ type: "tool_use", id: "t1", name: "x", input: {} }] },
+      };
+      expect(
+        faultOf(() =>
+          interpretResult(session(said(t), said("Checking the sheet."), toolCall, res("")), "", 0),
+        ),
+      ).toBe(cls);
+    }
+  });
+
+  it("#996 round 1 N1 (V5): an earlier result event with no is_error, or a non-boolean one, fails closed", () => {
+    const { is_error: _dropped, ...noFlag } = res("");
+    for (const earlier of [noFlag, res("", { is_error: null }), res("", { is_error: "false" })])
+      for (const last of ["Edited.\nDONE", ""])
+        expect([
+          earlier,
+          last,
+          faultOf(() => interpretResult(session(earlier, res(last)), "", 0)),
+        ]).toEqual([earlier, last, "error-result"]);
+  });
+
+  it("#996 round 1 N1 (V3): a user message's text is task data, never read", () => {
+    for (const [t] of CLEAN_RESULT_FAULT_PHRASES) {
+      const block = { type: "user", message: { content: [{ type: "text", text: t }] } };
+      const asString = { type: "user", message: { content: t } };
+      for (const m of [block, asString])
+        expect(interpretResult(session(m, res("")), "", 0).claim).toBe("no-claim");
+    }
+  });
+
+  it('#993 item 1: the #657 shape with an error:"unknown" result stays a harness fault', () => {
+    const unknown = res("", { error: "unknown" });
+    expect(
+      faultOf(() => interpretResult(session(said("Credit balance is too low"), unknown), "", 0)),
+    ).toBe("error-result");
+  });
+
+  it("#993 item 2: on a clean claimless result, the result text and stderr are each read alone, so stderr limit reached after text ending in rate stops", () => {
+    for (const verb of ["reached", "exceeded", "hit"]) {
+      const stderr = `limit ${verb}`;
+      for (const text of ["I set the rate", "Edited.\nI set the rate"]) {
+        // Joined, the two read as "rate limit reached", which is not the usage quota.
+        expect(classOfText(`${text} ${stderr}`)).toBe("rate-limit");
+        expect([text, stderr, faultOf(() => interpretResult(result(text), stderr, 0))]).toEqual([
+          text,
+          stderr,
+          "usage-limit",
+        ]);
+        expect(faultOf(() => interpretResult(session(res(text)), stderr, 0))).toBe("usage-limit");
+      }
+      // A result with a claim line is never reclassified; stderr never matters to it.
+      expect(interpretResult(result("I set the rate\nDONE"), stderr, 0).claim).toBe("done");
+    }
+    // Text that names the quota alone stops as before.
+    expect(faultOf(() => interpretResult(result("usage limit reached"), "", 0))).toBe(
+      "usage-limit",
+    );
+  });
+
+  it("#993 item 3 (N7 X1): on an error result, stderr limit reached after result text ending in rate is read alone and stops", () => {
+    for (const verb of ["reached", "exceeded", "hit"])
+      expect(
+        faultOf(() =>
+          interpretResult(result("I set the rate", { is_error: true }), `limit ${verb}`, 1),
+        ),
+      ).toBe("usage-limit");
+  });
+
+  it("#993 item 3 (N7 X3): the same under a structured rate_limit stops as usage-limit, not a back-off", () => {
+    for (const verb of ["reached", "exceeded", "hit"]) {
+      const out = result("I set the rate", { is_error: true, error: "rate_limit" });
+      expect(faultOf(() => interpretResult(out, `limit ${verb}`, 1))).toBe("usage-limit");
+    }
+  });
+
+  it("#993 item 3 (N7 X4): when two fields name different stops, auth ranks above billing", () => {
+    const login = "Please run /login";
+    const credit = "Credit balance is too low";
+    expect(faultOf(() => interpretResult(result(credit, { is_error: true }), login, 1))).toBe(
+      "auth",
+    );
+    expect(faultOf(() => interpretResult(result(login, { is_error: true }), credit, 1))).toBe(
+      "auth",
+    );
+    expect(
+      faultOf(() =>
+        interpretResult(result("", { is_error: true, errors: [credit, login] }), "", 1),
+      ),
+    ).toBe("auth");
+  });
+
+  it("#804 N4 (W5): a format character as the space keeps main's stop through the raw spacing form", () => {
+    const t = `r${String.fromCharCode(0x0430)}te limit${String.fromCharCode(0x2060)}reached`;
+    // Only the raw form with U+2060 as a space names the quota: folded, the lookbehind sees "rate".
+    expect(mainClassOfText(MAIN_VOCABULARIES, t)).toBe("usage-limit");
+    expect([
+      classOfText(t),
+      faultOf(() => interpretResult("", t, 1)),
+      faultOf(() => interpretResult(result(t), "", 0)),
+      faultOf(() => interpretResult(result("Edited."), t, 0)),
+    ]).toEqual(["usage-limit", "usage-limit", "usage-limit", "usage-limit"]);
+  });
+
+  it("#804 N4 (W8): fault wording in a second or later errors entry stops with its class", () => {
+    for (const [t, cls] of FAULT_WORDING)
+      for (const errors of [
+        ["something odd", t],
+        ["something odd", "other", { message: t }],
+      ]) {
+        expect([
+          t,
+          errors,
+          faultOf(() => interpretResult(result("Edited.", { errors }), "", 0)),
+        ]).toEqual([t, errors, cls]);
+        expect([
+          t,
+          errors,
+          faultOf(() => interpretResult(result("", { is_error: true, errors }), "", 1)),
+        ]).toEqual([t, errors, cls]);
+      }
+  });
+
+  it("#804 N4 (W10): the fold is NFKC, not NFKD: a precomposed accented letter stays itself", () => {
+    // w with acute, precomposed (U+1E83): NFKC keeps it, NFKD would split off the accent.
+    const wAcute = String.fromCharCode(0x1e83);
+    expect(vocabularyForms(wAcute)).toEqual([wAcute, wAcute]);
+    expect(vocabularyForms(`too lo${wAcute}`)).toEqual([`too lo${wAcute}`, `too lo${wAcute}`]);
+    // So a clean claimless result ending in "lo<w acute>" is not the narrow billing phrase,
+    // as on main: it renders as another word. (Under NFKD it would read "too low" and stop.)
+    const t = `Credit balance is too lo${wAcute}`;
+    expect(mainClassOfClaimlessCleanResult(MAIN_VOCABULARIES, t)).toBeNull();
+    expect(interpretResult(result(t), "", 0).claim).toBe("no-claim");
+    // The decomposed spelling (w + U+0301) is "too low" on its raw form: a stop, as on main.
+    const decomposed = `Credit balance is too low${String.fromCharCode(0x0301)}`;
+    expect(faultOf(() => interpretResult(result(decomposed), "", 0))).toBe("billing");
+  });
+
+  it('#804 N4 (W14): errors "" on a success result is a reported errors field: errored, never counted', () => {
+    // Decision: only an absent field, null and [] mean "no errors". An empty string is present
+    // and of no documented shape, so the result fails closed as an error result. It carries no
+    // text, so with nothing named elsewhere it is error-result (re-run in place), even with a
+    // claim line; fault wording in the result text or on stderr still stops with its class.
+    for (const text of ["Edited.", "Edited.\nDONE", "Edited.\nNOT DONE", ""])
+      expect([text, faultOf(() => interpretResult(result(text, { errors: "" }), "", 0))]).toEqual([
+        text,
+        "error-result",
+      ]);
+    expect(
+      faultOf(() =>
+        interpretResult(result("Edited.", { errors: "" }), "Credit balance is too low", 0),
+      ),
+    ).toBe("billing");
+    expect(
+      faultOf(() => interpretResult(result("usage limit reached", { errors: "" }), "", 0)),
+    ).toBe("usage-limit");
+  });
+
+  // #657 item 1 (R3-F1 from #607's final verdict): errors[] on a success result is errored.
+  it("#657: a success result (is_error false, exit 0) that reports errors[] is an error result: classified by its errors, never the agent's outcome", () => {
+    const withErrors = (text: string, errors: unknown) => result(text, { errors });
+    for (const [t, cls] of FAULT_WORDING)
+      expect([t, faultOf(() => interpretResult(withErrors("Edited.", [t]), "", 0))]).toEqual([
+        t,
+        cls,
+      ]);
+    // The verdict's exact shape: billing or usage wording only in errors[], no claim line.
+    for (const [t, cls] of [
+      ["Credit balance is too low", "billing"],
+      ["usage limit reached", "usage-limit"],
+      ["quota exceeded", "billing"],
+      ["401 Unauthorized", "auth"],
+    ] as const)
+      expect([t, faultOf(() => interpretResult(withErrors("", [t]), "", 0))]).toEqual([t, cls]);
+    // Folded wording in errors[] (#648 and #657 together).
+    for (const [name, t, cls] of CONFUSABLE_FAULT_PHRASES)
+      expect([name, faultOf(() => interpretResult(withErrors("", [t]), "", 0))]).toEqual([
+        name,
+        cls,
+      ]);
+    // Errors the classifier cannot name: error-result (re-run in place), even with a claim line.
+    for (const errors of [["something odd"], [{ code: 1 }], "a string", { a: 1 }, [""], 0, false])
+      for (const text of ["Edited.", "Edited.\nDONE", "Edited.\nNOT DONE"])
+        expect([
+          errors,
+          text,
+          faultOf(() => interpretResult(withErrors(text, errors), "", 0)),
+        ]).toEqual([errors, text, "error-result"]);
+    // No errors reported: the agent's outcome, as before.
+    for (const errors of [[], null, undefined]) {
+      expect(interpretResult(withErrors("Edited.\nDONE", errors), "", 0).claim).toBe("done");
+      expect(interpretResult(withErrors("Edited.", errors), "", 0).claim).toBe("no-claim");
+    }
   });
 
   // #607 round 3, L1: the narrow billing and auth phrases stop a claimless clean result.
