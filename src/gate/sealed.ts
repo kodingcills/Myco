@@ -24,6 +24,8 @@
  *
  * Agent-facing details carry `integrity:<code>` only (#478/#480): a violation's path can be
  * an absolute host path. The full violations go to the operator through `onIntegrity`.
+ * Since #1045 (H-16) even the `integrity:<code>` detail goes to the operator's decision log
+ * only: the agent gets STATE_UNREADABLE's code-keyed line (`agentReasons`, `./reasons.ts`).
  *
  * `fileEvidenceReader` (`./gate.ts`) stays as the mock-path stand-in only.
  */
@@ -171,7 +173,10 @@ export interface CheckpointMode {
   readonly now?: () => number;
 }
 
-/** The single agent-facing detail of every refusal: it never names which case it was. */
+/**
+ * The single detail of every refusal: it never names which case it was. Since #1045 it goes
+ * to the operator's decision log; the agent gets STATE_UNREADABLE's fixed line.
+ */
 export const NO_CHECKPOINT_DETAIL = "no checkpoint taken";
 
 const BEFORE_CAPTURE = new Set(["integrity:agent-not-stopped", "integrity:capture-missing"]);

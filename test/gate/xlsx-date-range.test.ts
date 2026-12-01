@@ -25,8 +25,10 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { type ColumnType, grade } from "../../src/benchmark/grade/grade.ts";
+import type { GateResult } from "../../src/gate/api.ts";
 import { diffSavedDocument, fixtureCells } from "../../src/gate/calc-document.ts";
 import { buildRegistry, createGate, fileEvidenceReader } from "../../src/gate/gate.ts";
+import { AGENT_REASON_TEXT } from "../../src/gate/reasons.ts";
 import {
   ambiguousDateDomain,
   isAmbiguousSerial,
@@ -37,7 +39,7 @@ import {
 import { generateFixture } from "../../src/tasks/fixture.ts";
 import { writeZip } from "../../src/tasks/writer-docgen.ts";
 import { COLUMN_TYPES } from "./calc-probes.ts";
-import { tempRoot, writeState } from "./helpers.ts";
+import { operatorGate, tempRoot, writeState } from "./helpers.ts";
 import { type LoEdit, loParts, SHEET1, SST, STYLES, WORKBOOK } from "./xlsx-lo-mutate.ts";
 import { WRITERS_MANIFEST } from "./xlsx-writer-files.ts";
 
@@ -150,7 +152,8 @@ async function gateSealed(persisted: Uint8Array, fixture: string | Uint8Array, r
   const root = tempRoot();
   writeState(root, "r", "sheet.xlsx", persisted);
   writeState(root, "r", fixtureFile, fixture);
-  const result = await createGate({
+  // The operator's copy (oracle reasons); the agent's is checked to be its projection (H-16).
+  const result = await operatorGate({
     tasks: buildRegistry([
       {
         id: "sealed",
@@ -798,5 +801,87 @@ describe("lead ruling 1 on #961: a stored number is never compared by value alon
     });
     expect(claim.verdict).toBe("refuted");
     expect(claim.reasons.join(" ")).toContain("TARGET_MISMATCH: cell C4");
+  });
+});
+
+describe("H-16 + #961 reconciliation: agent gets code-keyed reasons, operator log keeps XLSX_AMBIGUOUS_DATE_RANGE", () => {
+  it("serial 60: agent gets STATE_CORRUPT's code-keyed line; operator log keeps (XLSX_AMBIGUOUS_DATE_RANGE)", async () => {
+    const bytes = book({ cells: { D6: dateCell("D6", 60) } });
+    const fixture = sealedBook({ cells: { D6: dateCell("D6", 60) } });
+    const root = tempRoot();
+    writeState(root, "r", "sheet.xlsx", bytes);
+    writeState(root, "r", "fixture.xlsx", fixture);
+    const logged: GateResult[] = [];
+    const agent = await createGate({
+      tasks: buildRegistry([
+        {
+          id: "sealed",
+          family: "calc-record-edit",
+          stateFile: "sheet.xlsx",
+          spec: {
+            fixtureSeed: SEED,
+            ...EDIT,
+            persistedFormat: "xlsx",
+            fixtureFile: "fixture.xlsx",
+            fixtureSha256: sha(fixture),
+          },
+        },
+      ]),
+      reader: fileEvidenceReader(root),
+      assignment: { taskId: "sealed", runId: "r" },
+      onDecision: (r) => {
+        logged.push(r);
+      },
+    }).check({ taskId: "sealed", runId: "r" });
+    expect(agent.verdict).toBe("uncertain");
+    expect(agent.accepted).toBe(false);
+    expect(agent.reasonCodes).toEqual(["STATE_CORRUPT"]);
+    expect(agent.reasons).toEqual([AGENT_REASON_TEXT.STATE_CORRUPT]);
+    expect(agent.reasons.join(" ")).not.toContain(AMBIGUOUS);
+    expect(logged).toHaveLength(1);
+    expect(logged[0]?.reasons[0]).toContain(`(${AMBIGUOUS})`);
+  });
+
+  it("refuted beside an ambiguous date: agent gets no cell names; operator log keeps C4 and D6", async () => {
+    const bytes = book({
+      cells: { C4: '<c r="C4" s="0" t="n"><v>4243</v></c>', D6: dateCell("D6", 59) },
+    });
+    const fixture = sealedCsv({ D6: "1900-02-28" });
+    const root = tempRoot();
+    writeState(root, "r", "sheet.xlsx", bytes);
+    writeState(root, "r", "fixture.csv", fixture);
+    const logged: GateResult[] = [];
+    const agent = await createGate({
+      tasks: buildRegistry([
+        {
+          id: "sealed",
+          family: "calc-record-edit",
+          stateFile: "sheet.xlsx",
+          spec: {
+            fixtureSeed: SEED,
+            ...EDIT,
+            persistedFormat: "xlsx",
+            fixtureFile: "fixture.csv",
+            fixtureSha256: sha(fixture),
+          },
+        },
+      ]),
+      reader: fileEvidenceReader(root),
+      assignment: { taskId: "sealed", runId: "r" },
+      onDecision: (r) => {
+        logged.push(r);
+      },
+    }).check({ taskId: "sealed", runId: "r" });
+    expect(agent.verdict).toBe("refuted");
+    expect(agent.reasonCodes).toEqual(["ORACLE_FAIL", "TARGET_MISMATCH"]);
+    expect(agent.reasons).toEqual([
+      AGENT_REASON_TEXT.ORACLE_FAIL,
+      AGENT_REASON_TEXT.TARGET_MISMATCH,
+    ]);
+    expect(agent.reasons.join(" ")).not.toMatch(/\b(C4|D6)\b|XLSX_AMBIGUOUS_DATE_RANGE/);
+    expect(logged).toHaveLength(1);
+    const opText = logged[0]?.reasons.join(" ") ?? "";
+    expect(opText).toContain("TARGET_MISMATCH: cell C4");
+    expect(opText).toMatch(/XLSX_AMBIGUOUS_DATE_RANGE: 1 cell\(s\) .*: D6$/);
   });
 });

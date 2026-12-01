@@ -266,7 +266,11 @@ export interface CrossAppScenario {
     readonly lastVerified: number;
     /** A reason code the last result carries. */
     readonly code: string;
-    /** The step named first in the last result's reasons (refuted only). */
+    /**
+     * The step named first in the last decision's operator reasons (refuted only). Read from
+     * the operator's decision log (`onDecision` / `--audit`): the agent's copy carries
+     * code-keyed reasons only (H-16).
+     */
     readonly firstReason?: string;
     readonly retryFrom?: number;
   };
@@ -386,7 +390,7 @@ export const CROSS_APP_SCENARIOS: readonly CrossAppScenario[] = [
 export function scenarioMismatches(
   trial: MultiStepTrialRecord,
   scenario: CrossAppScenario,
-  lastResult?: GateResult,
+  lastDecision?: GateResult,
 ): string[] {
   const want = scenario.expect;
   const last = trial.attempts[trial.attempts.length - 1];
@@ -398,8 +402,9 @@ export function scenarioMismatches(
   if (!last?.reasonCodes.includes(want.code)) out.push(`codes ${last?.reasonCodes.join(",")}`);
   if (want.retryFrom !== undefined && trial.attempts[1]?.fromCheckpoint !== want.retryFrom)
     out.push(`retryFrom ${String(trial.attempts[1]?.fromCheckpoint)}`);
-  if (want.firstReason !== undefined && !lastResult?.reasons[0]?.startsWith(want.firstReason))
-    out.push(`first reason ${JSON.stringify(lastResult?.reasons[0])}`);
+  // Without the operator's decision there is nothing to check against: a mismatch, never a pass.
+  if (want.firstReason !== undefined && !lastDecision?.reasons[0]?.startsWith(want.firstReason))
+    out.push(`first reason ${JSON.stringify(lastDecision?.reasons[0])}`);
   return out;
 }
 
@@ -425,6 +430,8 @@ export async function runCrossAppScenario(opts: {
   readonly actuator: CrossAppActuator;
   readonly openGate: (runId: string) => Promise<{
     check(request: { taskId: string; runId: string; claim: string }): Promise<GateResult>;
+    /** The operator's copy of the last decision (`onDecision` / `--audit`), if any. */
+    lastDecision?(): GateResult | undefined;
     close?(): Promise<void>;
   }>;
 }): Promise<CrossAppScenarioRun> {
@@ -453,7 +460,7 @@ export async function runCrossAppScenario(opts: {
       actuator: actuator.name,
       trial,
       results,
-      mismatches: scenarioMismatches(trial, scenario, results[results.length - 1]),
+      mismatches: scenarioMismatches(trial, scenario, gate.lastDecision?.()),
     };
   } finally {
     await gate.close?.();
