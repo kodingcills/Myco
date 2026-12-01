@@ -38,7 +38,7 @@ import { guardCapabilityAnalysis, guardedVerdict } from "../../capability/analys
 import { AGENT_CHECK_EVIDENCE_CLASS } from "../label.ts";
 import { PC_V1, type PcV1Expectation, SCRIPTED } from "./corpus.ts";
 import { MUTANTS } from "./mutation-table.ts";
-import { type CV1Preregistration, CV1Refusal } from "./prereg.ts";
+import { type CV1Counts, type CV1Preregistration, CV1Refusal } from "./prereg.ts";
 
 export const CV1_RESULTS_SCHEMA = "myco.agent-checks.c-v1-results/1" as const;
 export const CV1_REPORT_SCHEMA = "myco.agent-checks.c-v1-report/1" as const;
@@ -160,6 +160,23 @@ export function endedAsExpected(e: PcV1Expectation, row: Record<string, unknown>
 }
 
 /**
+ * Whether the parsed corpus has exactly the pre-registered counts: in and out of scope, and
+ * per code over the in-scope cases (an accepted one under `ACCEPTED`).
+ */
+function countsMatch(corpus: readonly PcV1Expectation[], counts: CV1Counts): boolean {
+  const inScope = corpus.filter((e) => e.scope === "in");
+  if (inScope.length !== counts.inScope) return false;
+  if (corpus.length - inScope.length !== counts.outOfScope) return false;
+  const perCode = new Map<string, number>();
+  for (const e of inScope) {
+    const k = e.expect.outcome === "refused" ? e.expect.code : "ACCEPTED";
+    perCode.set(k, (perCode.get(k) ?? 0) + 1);
+  }
+  const pinned = Object.entries(counts.perCode);
+  return pinned.length === perCode.size && pinned.every(([k, n]) => perCode.get(k) === n);
+}
+
+/**
  * Split `list` into counted entries grouped by id and diagnostics. An entry that is not an
  * object with a string id and only its schema's members is `invalid`; one that is not
  * scripted (or sits in a file that is not) is a diagnostic. Only scripted entries in a
@@ -212,6 +229,7 @@ export function analyzeCV1(
   if (results.corpus !== PC_V1 || results.corpusSha256 !== prereg.corpus.cases.sha256)
     throw new CV1Refusal("CORPUS_MISMATCH");
   if (corpus.length !== prereg.corpus.counts.total) throw new CV1Refusal("CORPUS_MISMATCH");
+  if (!countsMatch(corpus, prereg.corpus.counts)) throw new CV1Refusal("CORPUS_MISMATCH");
   const rows = Array.isArray(results.rows) ? results.rows : null;
   const mutation = Array.isArray(results.mutation) ? results.mutation : null;
   if (rows === null || mutation === null) throw new CV1Refusal("RESULTS_INVALID");
@@ -219,7 +237,7 @@ export function analyzeCV1(
   const guard = guardCapabilityAnalysis({
     prereg,
     preregHash,
-    packs: [{ recordedHash: results.preregSha256, committedHash }],
+    packs: [{ recordedHash: results.preregSha256, committedHash, file: results }],
     rows: [...rows, ...mutation],
   });
   if (guard.refused) throw new CV1Refusal("PREREG_HASH_MISMATCH");

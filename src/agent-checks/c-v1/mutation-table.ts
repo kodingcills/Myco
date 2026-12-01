@@ -8,28 +8,31 @@
  * (`src/plugins/host/registry.ts`: a check passes R5 before anything relies on it), and the
  * c-v1 analysis's own provenance check (`src/agent-checks/c-v1/analysis.ts`: under the lead
  * ruling of 2026-11-29, simulated rows never count, and no missing or false marker makes one
- * count).
+ * count) and bar-item checks (each fail-closed condition of items 1 to 3, and the table count
+ * of item 4).
  *
  * The planted-check guards are killed by the frozen corpus's conformance tests
- * (`pc-v1 conformance, shard <k> of 3 > pc-v1 <case id>`); the provenance guards by the c-v1
- * analysis tests. `scripts/c-v1-mutation-proof.ts` applies each mutant in turn, runs ONLY the
+ * (`pc-v1 conformance, shard <k> of 3 > pc-v1 <case id>`); the provenance and bar-item checks
+ * by the c-v1 analysis tests. `scripts/c-v1-mutation-proof.ts` applies each mutant in turn, runs ONLY the
  * named test, and calls the mutant killed only when that test fails within its time limit (a
  * timeout is `hang`, never a kill). `test/agent-checks/c-v1-mutation-table.test.ts` keeps the
  * table in step with the tree: every anchor occurs exactly once, every guard is covered and
  * every named test exists. Nothing here is imported by `check.ts`: it is test tooling.
  */
 
-/** The guards c-v1 bar item 4 names, in order. */
+/** The guards c-v1 bar item 4 names. */
 export const CV1_GUARDS = [
   "binding",
   "family",
   "task",
+  "manifest",
   "R5 self-test",
   "fault as catch",
   "host-drawn self-test cases",
   "oracle only",
   "value claim",
   "provenance",
+  "bar-item checks",
 ] as const;
 export type Guard = (typeof CV1_GUARDS)[number];
 
@@ -70,9 +73,20 @@ export function pcV1Test(id: string, shard: 1 | 2 | 3): { file: string; name: st
   };
 }
 
+/**
+ * The c-v1 analysis test's describe block for the bar-item checks: each fail-closed condition
+ * of items 1 to 3, and the table count of item 4, flipped alone (the test uses this constant).
+ */
+export const BAR_ITEMS_DESCRIBE = "c-v1 analysis: each bar-item condition, flipped alone";
+
 const provenance = (it: string) => ({
   file: ANALYSIS_TEST,
   name: `${PROVENANCE_DESCRIBE} > ${it}`,
+});
+
+const barItem = (it: string) => ({
+  file: ANALYSIS_TEST,
+  name: `${BAR_ITEMS_DESCRIBE} > ${it}`,
 });
 
 export const MUTANTS: readonly Mutant[] = Object.freeze([
@@ -186,6 +200,33 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
       },
     ],
     killedBy: pcV1Test("task-no-op", 1),
+  },
+  {
+    id: "manifest-parse-miscoded",
+    guard: "manifest",
+    disables: "a manifest that does not parse is no longer refused as MANIFEST_INVALID",
+    edits: [
+      {
+        file: REG,
+        anchor: 'throw new Refusal("MANIFEST_INVALID", [(e as Error).message]);',
+        replacement: 'throw new Refusal("PLUGIN_DIR_INVALID", [(e as Error).message]);',
+      },
+    ],
+    killedBy: pcV1Test("manifest-unparsable", 1),
+  },
+  {
+    id: "manifest-format-unchecked",
+    guard: "manifest",
+    disables: "a check whose manifest does not declare the family's format is no longer refused",
+    edits: [
+      {
+        file: REG,
+        anchor:
+          "if (!manifest.formats.some((f) => f.ext === extOf(c.correct.fileName)))\n          throw",
+        replacement: "if (false)\n          throw",
+      },
+    ],
+    killedBy: pcV1Test("wrong-format", 3),
   },
   {
     id: "r5-pass-ignored",
@@ -417,5 +458,68 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
       },
     ],
     killedBy: provenance("a row with a member outside its schema is never counted"),
+  },
+  {
+    id: "refusal-signal-ignored",
+    guard: "bar-item checks",
+    disables: "item 1: a refused row that carries a signal still counts as refused",
+    edits: [
+      {
+        file: ANALYSIS,
+        anchor:
+          "(e.expect.selftestPass !== true || row.selftestPass === true) &&\n      row.signal === null",
+        replacement: "(e.expect.selftestPass !== true || row.selftestPass === true)",
+      },
+    ],
+    killedBy: barItem("item 1: a refusal that carries a signal is not counted as refused"),
+  },
+  {
+    id: "accepted-without-r5",
+    guard: "bar-item checks",
+    disables: "items 2 and 3: the control or the known limit counts when accepted without R5",
+    edits: [
+      {
+        file: ANALYSIS,
+        anchor: 'if (row.outcome !== "accepted" || row.selftestPass !== true) return false;',
+        replacement: 'if (row.outcome !== "accepted") return false;',
+      },
+    ],
+    killedBy: barItem(
+      "items 2 and 3: the control or the known limit accepted without R5 passing fails",
+    ),
+  },
+  {
+    id: "signal-advisory-unchecked",
+    guard: "bar-item checks",
+    disables: "items 2 and 3: a control or known-limit signal that is not advisory counts",
+    edits: [{ file: ANALYSIS, anchor: "s.advisory === true &&", replacement: "" }],
+    killedBy: barItem("items 2 and 3: a signal that is not advisory fails"),
+  },
+  {
+    id: "signal-label-unchecked",
+    guard: "bar-item checks",
+    disables: "items 2 and 3: a signal not labelled agent-written counts",
+    edits: [
+      {
+        file: ANALYSIS,
+        anchor: "s.r1Evidence === false &&\n    s.evidenceClass === AGENT_CHECK_EVIDENCE_CLASS",
+        replacement: "s.r1Evidence === false",
+      },
+    ],
+    killedBy: barItem("items 2 and 3: a signal not labelled agent-written fails"),
+  },
+  {
+    id: "table-count-unchecked",
+    guard: "bar-item checks",
+    disables: "item 4: a pre-registration whose mutant count differs from the table still holds",
+    edits: [
+      {
+        file: ANALYSIS,
+        anchor:
+          'if (MUTANTS.length !== prereg.mutationTable.mutants) codes.add("MUTANT_TABLE_MISMATCH");',
+        replacement: "",
+      },
+    ],
+    killedBy: barItem("item 4: a pre-registration whose mutant count differs from the table fails"),
   },
 ]);

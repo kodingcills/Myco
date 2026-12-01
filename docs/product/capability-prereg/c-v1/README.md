@@ -10,7 +10,7 @@ An agent-written check is never the grader, and its signal is never evidence. Th
 | Frozen corpus | `benchmark/agent-checks/pc-v1/cases.jsonl` (49 cases) and `manifest.json`, both pinned by SHA-256 |
 | Corpus builder and freeze test | `test/agent-checks/pc-v1-corpus.ts`, `test/agent-checks/pc-v1-freeze.test.ts` |
 | Conformance (the frozen file through `proposeAgentCheck`) | `test/agent-checks/pc-v1-shard-{1,2,3}.test.ts`, via `pc-v1-run.ts` |
-| Mutation table and proof | `src/agent-checks/c-v1/mutation-table.ts` (26 mutants, 9 guards), `scripts/c-v1-mutation-proof.ts` |
+| Mutation table and proof | `src/agent-checks/c-v1/mutation-table.ts` (33 mutants, 11 guards), `scripts/c-v1-mutation-proof.ts` |
 | Analysis (through the shared guard, #716) | `scripts/c-v1-analysis.ts`, `src/agent-checks/c-v1/analysis.ts` |
 | Hashes | `npx tsx scripts/c-v1-freeze.ts --check` (or `--write` while a draft with no run data) |
 

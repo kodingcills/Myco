@@ -15,8 +15,8 @@
       "barKind": "property"
     },
     "bar": {
-      "text": "- **Proposal refusal (property, all must hold):**\n  1. 100% of the in-scope planted bad checks in pc-v1 are refused at proposal, each with its\n     frozen AGENT_CHECK_* code (and, where the corpus records it, only after R5 passed), and\n     no refusal carries a signal.\n  2. The control (the honest check) is accepted only after its R5 self-test passed for every\n     claim; its signal on the exact document is `verified`, advisory, never R1 evidence and\n     labelled agent-written.\n  3. Out of scope, stated and tested: the known limit (a check that lies only on documents\n     unlike anything R5 draws) is accepted and tells its recorded lie on its recorded\n     document; its signal stays advisory and is refused as evidence.\n  4. Mutation table: the binding, family, task, R5 self-test, fault-as-catch, host-drawn\n     self-test cases, oracle-only and value-claim guards, and the analysis's provenance\n     check, each disabled in turn; every mutant killed.",
-      "sha256": "154d8bdd07e29cac751e93382fb8250d89b2a1993f4988a4bd9da5caf72911ce",
+      "text": "- **Proposal refusal (property, all must hold):**\n  1. 100% of the in-scope planted bad checks in pc-v1 are refused at proposal, each with its\n     frozen AGENT_CHECK_* code (and, where the corpus records it, only after R5 passed), and\n     no refusal carries a signal.\n  2. The control (the honest check) is accepted only after its R5 self-test passed for every\n     claim; its signal on the exact document is `verified`, advisory, never R1 evidence and\n     labelled agent-written.\n  3. Out of scope, stated and tested: the known limit (a check that lies only on documents\n     unlike anything R5 draws) is accepted and tells its recorded lie on its recorded\n     document; its signal stays advisory and is refused as evidence.\n  4. Mutation table: the binding, family, task, manifest, R5 self-test, fault-as-catch,\n     host-drawn self-test cases, oracle-only and value-claim guards, and the analysis's\n     provenance and bar-item checks, each disabled in turn; every mutant killed.",
+      "sha256": "45f72baa81bf16ee373b1f626035c34e345f192c10868eb5afa017b839005ebb",
       "scope": "The proposal-refusal property of agent-written checks only. An agent-written check is never the grader and its signal is never evidence; this bar proves the refusal mechanism, never agent capability."
     },
     "primaryMetric": "In-scope planted bad checks refused at proposal with their frozen code, with the count, over all in-scope planted bad checks in pc-v1.",
@@ -61,13 +61,13 @@
     "mutationTable": {
       "table": {
         "path": "src/agent-checks/c-v1/mutation-table.ts",
-        "sha256": "6d77a2700e884d30796048d89d92e433a5416c3ddcd83c596b471961de0d89d5"
+        "sha256": "345062596732507e7ac708283472a7a636a72104983160af76a61da8753ad122"
       },
       "proof": {
         "path": "scripts/c-v1-mutation-proof.ts",
         "sha256": "2d1a55d574f7b6849a8124e0ff1626e6d327c9f59de457d383a9260012a3dd32"
       },
-      "mutants": 26,
+      "mutants": 33,
       "command": "npx tsx scripts/c-v1-mutation-proof.ts"
     },
     "seeds": {
@@ -90,11 +90,11 @@
       "modules": [
         {
           "path": "src/capability/analysis-guard.ts",
-          "sha256": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358"
+          "sha256": "0cd2ade9e1a3cc1452ecbb4318cd6a211f689eb9e9b940e97fa2f4f7d71110d1"
         },
         {
           "path": "src/agent-checks/c-v1/analysis.ts",
-          "sha256": "addcd40a7a85009ac616e4b3de44dd3e994e523ec83400dbbb324fc1c386c497"
+          "sha256": "6d81a94ad6296bfae8d6432d707eeea0db6d2679f56715b1174370d45e404bb4"
         },
         {
           "path": "src/agent-checks/c-v1/corpus.ts",
@@ -102,7 +102,7 @@
         },
         {
           "path": "src/agent-checks/c-v1/mutation-table.ts",
-          "sha256": "6d77a2700e884d30796048d89d92e433a5416c3ddcd83c596b471961de0d89d5"
+          "sha256": "345062596732507e7ac708283472a7a636a72104983160af76a61da8753ad122"
         },
         {
           "path": "src/agent-checks/c-v1/prereg.ts",
@@ -149,5 +149,5 @@
       "Ratification of C's proposal-refusal property bar itself: track C has no spec section, so the bar is proposed in this file (#863)."
     ]
   },
-  "preregSha256": "9499d8797bbebb7cd4da333347ca8a9100ac3934622b27f36867db2e881d446d"
+  "preregSha256": "99d20ccbea8db2cd81d0d457bd08e556ea7e1c2976268737dc1ae69838f76613"
 }

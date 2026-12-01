@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  BAR_ITEMS_DESCRIBE,
   CV1_GUARDS,
   MUTANTS,
   PROVENANCE_DESCRIBE,
@@ -61,9 +62,35 @@ describe("c-v1 mutation table", () => {
     }
   });
 
+  it("names, for each bar-item check, a test of the c-v1 analysis that exists", () => {
+    const bar = MUTANTS.filter((m) => m.guard === "bar-item checks");
+    // V4 to V8 of the round-1 verdict: refusal signal, R5, advisory, label, table count.
+    expect(bar.map((m) => m.id)).toEqual([
+      "refusal-signal-ignored",
+      "accepted-without-r5",
+      "signal-advisory-unchecked",
+      "signal-label-unchecked",
+      "table-count-unchecked",
+    ]);
+    for (const m of bar) {
+      expect(m.killedBy.file).toBe("test/agent-checks/c-v1-analysis.test.ts");
+      expect(
+        m.edits.every((e) => e.file === "src/agent-checks/c-v1/analysis.ts"),
+        m.id,
+      ).toBe(true);
+      const prefix = `${BAR_ITEMS_DESCRIBE} > `;
+      expect(m.killedBy.name.startsWith(prefix), m.id).toBe(true);
+      const it = m.killedBy.name.slice(prefix.length);
+      expect(read(m.killedBy.file), m.id).toContain(`it("${it}"`);
+    }
+  });
+
   it("names, for every other guard, a describe and test that exist in the named file", () => {
     const others = MUTANTS.filter(
-      (m) => !m.killedBy.file.includes("pc-v1-shard-") && m.guard !== "provenance",
+      (m) =>
+        !m.killedBy.file.includes("pc-v1-shard-") &&
+        m.guard !== "provenance" &&
+        m.guard !== "bar-item checks",
     );
     for (const m of others) {
       const [describe, it, ...rest] = m.killedBy.name.split(" > ");

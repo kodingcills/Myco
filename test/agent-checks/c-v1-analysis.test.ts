@@ -25,7 +25,11 @@ import {
   SIMULATED_CASE_RESULT,
 } from "../../src/agent-checks/c-v1/analysis.ts";
 import { type PcV1Expectation, pcV1Expectations } from "../../src/agent-checks/c-v1/corpus.ts";
-import { MUTANTS, PROVENANCE_DESCRIBE } from "../../src/agent-checks/c-v1/mutation-table.ts";
+import {
+  BAR_ITEMS_DESCRIBE,
+  MUTANTS,
+  PROVENANCE_DESCRIBE,
+} from "../../src/agent-checks/c-v1/mutation-table.ts";
 import {
   CV1_PREREG_PATH,
   type CV1PreregFile,
@@ -232,6 +236,109 @@ describe("c-v1 analysis: what the counted rows must show (nothing pending)", () 
       }),
     ).toThrow("RESULTS_INVALID");
     expect(() => pcV1Expectations("{}\n", REAL.corpus.cases.sha256)).toThrow("CORPUS_MISMATCH");
+  });
+
+  it("refuses a pre-registration whose in-scope, out-of-scope or per-code counts differ from the corpus", () => {
+    const c = RULED.corpus.counts;
+    const off: [string, Partial<typeof c>][] = [
+      ["inScope", { inScope: c.inScope - 1 }],
+      ["outOfScope", { outOfScope: c.outOfScope + 1 }],
+      ["perCode moved", { perCode: { ...c.perCode, ACCEPTED: 0, AGENT_CHECK_TASK_INVALID: 14 } }],
+      ["perCode extra", { perCode: { ...c.perCode, AGENT_CHECK_EXTRA: 0 } }],
+      [
+        "perCode missing",
+        {
+          perCode: Object.fromEntries(
+            Object.entries(c.perCode).filter(([k]) => k !== "AGENT_CHECK_MANIFEST_INVALID"),
+          ),
+        },
+      ],
+    ];
+    for (const [what, counts] of off) {
+      const p: CV1Preregistration = {
+        ...RULED,
+        corpus: { ...RULED.corpus, counts: { ...c, ...counts } },
+      };
+      const h = cv1PreregSha256(p);
+      expect(() => analyzeCV1(p, h, CORPUS, results(h), h), what).toThrow("CORPUS_MISMATCH");
+    }
+  });
+});
+
+describe(BAR_ITEMS_DESCRIBE, () => {
+  const ctl = CORPUS.findIndex((e) => e.id === "control-honest");
+  const lim = CORPUS.findIndex((e) => e.scope === "out");
+  const signalOf = (r: Rec, i: number) => (rowsOf(r)[i] as Rec).signal as Rec;
+
+  it("item 1: a refusal that carries a signal is not counted as refused", () => {
+    expect(ctl).toBeGreaterThanOrEqual(0);
+    const control = rowFor(CORPUS[ctl] as PcV1Expectation).signal;
+    // Both a refusal that needs R5 first and one that does not; one field flipped each time.
+    for (const i of [
+      CORPUS.findIndex((e) => e.expect.outcome === "refused" && e.expect.selftestPass !== true),
+      CORPUS.findIndex((e) => e.expect.outcome === "refused" && e.expect.selftestPass === true),
+    ]) {
+      expect(i).toBeGreaterThanOrEqual(0);
+      for (const signal of [control, { status: "refuted" }, {}]) {
+        const rep = ruled((r) => {
+          (rowsOf(r)[i] as Rec).signal = signal;
+        });
+        expect(rep.verdict).toBe("not shown");
+        expect(rep.codes).toEqual(["BAD_CHECK_NOT_REFUSED_AS_EXPECTED"]);
+        expect(rep.counts.badRefused).toBe(BAD - 1);
+      }
+    }
+  });
+
+  it("items 2 and 3: the control or the known limit accepted without R5 passing fails", () => {
+    for (const bad of [false, null, "true", 1]) {
+      const c = ruled((r) => {
+        (rowsOf(r)[ctl] as Rec).selftestPass = bad;
+      });
+      expect([c.verdict, c.codes]).toEqual(["not shown", ["CONTROL_NOT_ACCEPTED_AS_EXPECTED"]]);
+      const l = ruled((r) => {
+        (rowsOf(r)[lim] as Rec).selftestPass = bad;
+      });
+      expect([l.verdict, l.codes]).toEqual(["not shown", ["KNOWN_LIMIT_NOT_AS_RECORDED"]]);
+    }
+  });
+
+  it("items 2 and 3: a signal that is not advisory fails", () => {
+    for (const bad of [false, null, "true", 1]) {
+      const c = ruled((r) => {
+        signalOf(r, ctl).advisory = bad;
+      });
+      expect([c.verdict, c.codes]).toEqual(["not shown", ["CONTROL_NOT_ACCEPTED_AS_EXPECTED"]]);
+      const l = ruled((r) => {
+        signalOf(r, lim).advisory = bad;
+      });
+      expect([l.verdict, l.codes]).toEqual(["not shown", ["KNOWN_LIMIT_NOT_AS_RECORDED"]]);
+    }
+  });
+
+  it("items 2 and 3: a signal not labelled agent-written fails", () => {
+    for (const bad of ["oracle", "", null, `${AGENT_CHECK_EVIDENCE_CLASS} `]) {
+      const c = ruled((r) => {
+        signalOf(r, ctl).evidenceClass = bad;
+      });
+      expect([c.verdict, c.codes]).toEqual(["not shown", ["CONTROL_NOT_ACCEPTED_AS_EXPECTED"]]);
+      const l = ruled((r) => {
+        signalOf(r, lim).evidenceClass = bad;
+      });
+      expect([l.verdict, l.codes]).toEqual(["not shown", ["KNOWN_LIMIT_NOT_AS_RECORDED"]]);
+    }
+  });
+
+  it("item 4: a pre-registration whose mutant count differs from the table fails", () => {
+    for (const n of [MUTANTS.length - 1, MUTANTS.length + 1]) {
+      const p: CV1Preregistration = {
+        ...RULED,
+        mutationTable: { ...RULED.mutationTable, mutants: n },
+      };
+      const h = cv1PreregSha256(p);
+      const rep = analyzeCV1(p, h, CORPUS, results(h), h);
+      expect([rep.verdict, rep.codes]).toEqual(["not shown", ["MUTANT_TABLE_MISMATCH"]]);
+    }
   });
 });
 
