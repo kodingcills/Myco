@@ -9,7 +9,7 @@
  * simulated row, or unless every arm covers exactly the n tasks (#652 rule). Rows and parity
  * records below are synthetic inputs to the analysis functions, not results.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { UPSTREAM_METRIC_MOCK_VERSION } from "../../src/benchmark/upstream/evaluate.ts";
@@ -852,6 +852,10 @@ describe("#780/#781: per-arm numbers carry arm (c)'s re-verify turn and the dump
       expect(s["self-check"].notes, String(bad)).toEqual([...SELF_CHECK_ARM_NOTES]);
       expect(s["gate-before-done"].steps, String(bad)).toBe(6 * n);
     }
+    // Zero is a whole, non-negative step count: a row recording 0 steps still counts.
+    const zero = rows.map((r, i) => (i === 2 * n ? ({ ...r, steps: 0 } as PublicR1Row) : r));
+    expect(summarizeArms(zero)["self-check"].steps).toBe(7 * n - 7);
+    expect(analyze(ruled(), zero).perArm["self-check"].steps).toBe(7 * n - 7);
     // An arm with no rows reports no steps; arm (c) still carries its notes.
     expect(summarizeArms([])).toEqual({
       "no-gate": { trials: 0, steps: null, notes: [] },
@@ -895,5 +899,22 @@ describe("#780/#781: per-arm numbers carry arm (c)'s re-verify turn and the dump
       "Any report or table that shows steps, turns or cost per arm states it next to the numbers.",
     );
     expect(doc).toContain('`perArm["self-check"].notes` always holds this note');
+    // The arm (b) contrast a head-to-head reader needs.
+    expect(doc).toContain("Arm (b) uses an extra step only on each gate refusal.");
+    // The extra step is bounded: only episodes with a DONE, and only while budget remains.
+    expect(doc).toContain(
+      "So on every episode with a DONE, arm (c) spends at least one more step than an otherwise identical episode in arm (a), unless the step budget runs out first.",
+    );
+    expect(doc).not.toMatch(/arm \(c\) always spends/i);
+    expect(SELF_CHECK_REVERIFY_NOTE).not.toMatch(/always spends/i);
+    // The pointer every per-arm report is given must name a real export in a real file.
+    const pointer = /\(`(\w+)` in `([\w/.-]+)`\), in the same object as that arm's step count/.exec(
+      doc,
+    );
+    expect(pointer?.slice(1)).toEqual(["SELF_CHECK_ARM_NOTES", "src/benchmark/upstream/prereg.ts"]);
+    const [, name = "", file = ""] = pointer ?? [];
+    expect(existsSync(join(ROOT, file))).toBe(true);
+    expect(readFileSync(join(ROOT, file), "utf8")).toContain(`export const ${name} = [`);
+    expect(SELF_CHECK_ARM_NOTES).toEqual([SELF_CHECK_REVERIFY_NOTE, SELF_CHECK_DUMP_LIMITS_NOTE]);
   });
 });

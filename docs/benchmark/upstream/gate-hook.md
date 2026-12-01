@@ -284,7 +284,8 @@ On such a task the dump says "NOT SAVED" and a correct DONE passes after the one
 **Reading per-arm steps, turns and cost (#781).** Arm (c) includes one mandatory
 re-verification turn per episode with a DONE: its first DONE always becomes `WAIT` and uses that
 step, by design (18:11Z, pre-registered). Arm (b) uses an extra step only on each gate refusal.
-So arm (c) always spends at least one more step than an otherwise identical episode in arm (a).
+So on every episode with a DONE, arm (c) spends at least one more step than an otherwise
+identical episode in arm (a), unless the step budget runs out first.
 This is not a defect, but a head-to-head step, turn or cost count is misread without it. Any
 report or table that shows steps, turns or cost per arm states it next to the numbers. The
 analysis output carries it as data: `analyzePublicR1` returns `perArm` on every verdict, and

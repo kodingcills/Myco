@@ -80,17 +80,9 @@ export const SELF_CHECK_MAY_NOT_READ = [
 ] as const;
 
 /**
- * #817 (lead decision 2026-11-29 06:3xZ): the self-check probe's isolation is enforced by the
- * operating system, not by Python. The record states the mechanism, pins the sandbox setup, says
- * there is no unsandboxed fallback, and names the row field that carries each episode's probe
- * status. An arm-(c) row counts only when that status says the sandboxed probe ran ("ok") or
- * no probe ran because the episode had no DONE ("none"); anything else (isolation-unavailable,
- * denied, failed, missing) refuses the arm.
- */
-/**
  * #781 (#741 N3): by design (18:11Z, pre-registered) arm (c) turns every episode's first DONE
- * into WAIT and a re-verify turn, so it always spends at least one extra step; arm (b) spends
- * one only on each gate refusal. Every per-arm step, turn or cost figure carries this note
+ * into WAIT and a re-verify turn, so it spends at least one extra step on every episode with a
+ * DONE, unless the step budget runs out first; arm (b) spends one only on each gate refusal. Every per-arm step, turn or cost figure carries this note
  * (`PublicR1Analysis.perArm`), so a head-to-head count is not misread.
  */
 export const SELF_CHECK_REVERIFY_NOTE =
@@ -107,6 +99,14 @@ export const SELF_CHECK_ARM_NOTES = [
   SELF_CHECK_DUMP_LIMITS_NOTE,
 ] as const;
 
+/**
+ * #817 (lead decision 2026-11-29 06:3xZ): the self-check probe's isolation is enforced by the
+ * operating system, not by Python. The record states the mechanism, pins the sandbox setup, says
+ * there is no unsandboxed fallback, and names the row field that carries each episode's probe
+ * status. An arm-(c) row counts only when that status says the sandboxed probe ran ("ok") or
+ * no probe ran because the episode had no DONE ("none"); anything else (isolation-unavailable,
+ * denied, failed, missing) refuses the arm.
+ */
 export const SELF_CHECK_ISOLATION_BOUNDARY = "operating-system";
 export const SELF_CHECK_PROBE_ROW_FIELD = "selfCheckProbe";
 export const SELF_CHECK_ISOLATED_PROBE = ["ok", "none"] as const;
