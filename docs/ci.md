@@ -434,19 +434,33 @@ any letter case (a symlink or an empty file counts), and no `pnpmfile`, `globalP
 `configDependencies` setting may appear in `pnpm-workspace.yaml` or an `.npmrc`. Neither
 `package.json` may have a `packageManager` field: with one, the pinned pnpm 10 hands the
 install over to the version it names, and pnpm 9 runs the install scripts of a local
-dependency (#958 round-1 verifier D2, measured with pnpm 10.34.9 and 9.15.9). No dependency,
-override, package extension or catalog entry, in either `package.json` or in
-`pnpm-workspace.yaml`, may name a directory of the checkout (`file:`, `link:`, `portal:` or a
-path): on pnpm 10 a setting such as `dangerouslyAllowAllBuilds` runs that directory's
-install scripts too (measured). A workspace package that is not a plain directory name
-fails the check. `InstallTimeCode` in `test/ci-hygiene/test_ci_plan.py` runs the
-class-hunt test against a copy of the repo with each probe added (a `prepare` script
-writing `script-shell`, a bare `install` script, the viewer's `prepare`, a root pnpmfile, a
-`packageManager` field, a local `file:` dependency) and each must fail it. Not covered:
-build scripts of third-party dependencies (pnpm 10, which the missing `packageManager`
-field keeps in charge, runs none unless a setting such as `onlyBuiltDependencies` allows
-it; today it reports "Ignored build scripts: esbuild"), and code that a pinned command
-itself runs (such as `scripts/generate-theme.mjs` inside `Lint`).
+dependency (#958 round-1 verifier D2, measured with pnpm 10.34.9 and 9.15.9). Neither
+`package.json` may have a `pnpm` or a `dependenciesMeta` field: pnpm 10 reads its
+build-allow settings (`neverBuiltDependencies`, `onlyBuiltDependencies`,
+`onlyBuiltDependenciesFile`, `allowBuilds`) and `configDependencies`, whose plugins'
+`pnpmfile.cjs` it loads, from the root's `pnpm` field, and `dependenciesMeta` injects a
+local dependency (#958 round-2 verifier B1 and B2). With a non-empty
+`neverBuiltDependencies` there, pnpm 10 ran all three install scripts of a local dependency
+written as a bare `tools/x/localdep.tgz`, or as a bare `tools/x/localdep` with
+`dependenciesMeta` injected (measured with pnpm 10.34.9); without a `pnpm` field it ran
+none, even from a lockfile hand-edited to resolve a `1.0.0` spec to that tarball. Every
+dependency, override, package extension and catalog entry, in either `package.json` or in
+`pnpm-workspace.yaml`, must also be a registry version, range or tag, `workspace:` with one,
+or `npm:<name>@` one. Anything else is refused, because pnpm reads many other forms as a
+directory or tarball of the checkout (`file:`, `link:`, a bare path, `.tgz`, `.\x`, `C:x`)
+or as a git or URL source. A workspace package that is not a plain directory name fails the
+check, and the class-hunt test pins `pnpm-workspace.yaml` to `packages` alone.
+`InstallTimeCode` in `test/ci-hygiene/test_ci_plan.py` runs the class-hunt test against a
+copy of the repo with each probe added and each must fail it: a `prepare` script writing
+`script-shell`, a bare `install` script, the viewer's `prepare`, a root pnpmfile, a
+`packageManager` field, a local `file:` dependency, the verifier's P1 and P4 projects and a
+`pnpm.configDependencies` entry. With no `packageManager` field, no `pnpm` field, no
+committed `.npmrc` and the workspace file pinned, no package file can allow a build, so
+pnpm 10 runs no dependency's build script, a third party's included; today it reports
+"Ignored build scripts: esbuild". Not covered here: code that a pinned command itself runs
+(such as `scripts/generate-theme.mjs` inside `Lint`), and pnpm settings that come from the
+environment rather than a package file (the workflow pins above cover the install step's
+own text; the runner's global pnpm configuration is not checked).
 
 **Cost.** A PR now takes two macOS runners instead of one, so it is exposed twice to a
 no-runner cancellation (below). Re-run the cancelled shard; `check (macos-latest)` re-runs
