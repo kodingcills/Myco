@@ -790,23 +790,24 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
 describe("#780/#781: per-arm numbers carry arm (c)'s re-verify turn and the dump's limits", () => {
   const GATE_HOOK = readFileSync(join(ROOT, "docs/benchmark/upstream/gate-hook.md"), "utf8");
   const flat = (s: string) => s.replace(/\s+/g, " ");
+  const knownLimits = flat(GATE_HOOK.split("**Known limits**")[1]?.split("\n## ")[0] ?? "");
   const withSteps = (rows: readonly PublicR1Row[], steps: (r: PublicR1Row) => unknown) =>
     rows.map((r) => ({ ...r, steps: steps(r) }) as PublicR1Row);
   const stepsOf = (r: PublicR1Row) =>
     r.arm === "self-check" ? 7 : r.arm === "gate-before-done" ? 6 : 5;
+  const leak = allRows((_, i) =>
+    i === 0 ? { upstreamStatus: "fail", gateVerdict: "verified" } : {},
+  );
+  const reportingCases = [
+    ["shown", ruled(), allRows()],
+    ["not-shown", ruled(), leak],
+    ["refused (draft)", PREREG, allRows()],
+    ["refused (non-LIVE row)", ruled(), allRows((_, i) => (i === 0 ? { label: "MOCK" } : {}))],
+  ] as const;
 
   it("#781: whenever per-arm step counts are emitted, arm (c)'s entry carries the mandatory re-verify note, on every verdict", () => {
     const n = SUBSET.size;
-    const leak = allRows((_, i) =>
-      i === 0 ? { upstreamStatus: "fail", gateVerdict: "verified" } : {},
-    );
-    const cases = [
-      ["shown", ruled(), allRows()],
-      ["not-shown", ruled(), leak],
-      ["refused (draft)", PREREG, allRows()],
-      ["refused (non-LIVE row)", ruled(), allRows((_, i) => (i === 0 ? { label: "MOCK" } : {}))],
-    ] as const;
-    for (const [name, p, rows] of cases) {
+    for (const [name, p, rows] of reportingCases) {
       const a = analyze(p, withSteps(rows, stepsOf));
       expect(a.verdict, name).toBe(name.split(" ")[0]);
       expect(Object.keys(a.perArm), name).toEqual([...R1_ARMS]);
@@ -826,6 +827,22 @@ describe("#780/#781: per-arm numbers carry arm (c)'s re-verify turn and the dump
       // Without step counts the note is still there (never dropped on any path).
       const bare = analyze(p, rows);
       expect(bare.perArm["self-check"].notes, name).toEqual([...SELF_CHECK_ARM_NOTES]);
+    }
+  });
+
+  it("#781: public analysis keeps arm (c)'s notes when only the other arms have step totals", () => {
+    const n = SUBSET.size;
+    for (const [name, p, rows] of reportingCases) {
+      const mixed = rows.map((r) => (r.arm === "self-check" ? r : { ...r, steps: stepsOf(r) }));
+      const result = analyze(p, mixed);
+      expect(result.verdict, name).toBe(name.split(" ")[0]);
+      expect(result.perArm["gate-before-done"].steps, name).toBe(6 * n);
+      expect(result.perArm["no-gate"].steps, name).toBe(5 * n);
+      expect(result.perArm["self-check"], name).toEqual({
+        trials: n,
+        steps: null,
+        notes: [...SELF_CHECK_ARM_NOTES],
+      });
     }
   });
 
@@ -895,13 +912,28 @@ describe("#780/#781: per-arm numbers carry arm (c)'s re-verify turn and the dump
     );
     expect(SELF_CHECK_DUMP_LIMITS_NOTE).toContain("xls, doc, ppt and pdf content is named");
 
-    const limits = flat(GATE_HOOK.split("**Known limits**")[1]?.split("\n## ")[0] ?? "");
-    expect(limits).toContain(
+    expect(knownLimits).toContain(
       "the dump carries no formatting (fonts, alignment, styles, number formats, charts, slide layout), which many writer and impress tasks are graded on",
     );
-    expect(limits).toContain("only the first 2,000 characters of each file (6,000 in all)");
-    expect(limits).toContain("pdf, xls, doc and ppt content is not dumped");
-    expect(limits).toContain('perArm["self-check"].notes');
+    expect(knownLimits).toContain("only the first 2,000 characters of each file (6,000 in all)");
+    expect(knownLimits).toContain("pdf, xls, doc and ppt content is not dumped");
+    expect(knownLimits).toContain('perArm["self-check"].notes');
+  });
+
+  it("#780: gate-hook.md gives head-to-head readers the 2,000-character cap", () => {
+    expect(knownLimits).toContain(
+      "Readers of a head-to-head result should weigh arm (c)'s numbers with this in mind: the self-check could not see formatting, or any text past each file's first 2,000 characters.",
+    );
+  });
+
+  it("#781: gate-hook.md counts the first DONE converted to WAIT as a step", () => {
+    const reporting = flat(
+      GATE_HOOK.split("**Reading per-arm steps, turns and cost (#781).**")[1]?.split("\n\n")[0] ??
+        "",
+    );
+    expect(reporting).toContain(
+      "Arm (c) includes one mandatory re-verification turn per episode with a DONE: its first DONE always becomes `WAIT` and uses that step, by design (18:11Z, pre-registered).",
+    );
   });
 
   it("#781: gate-hook.md tells every per-arm report to state the re-verify turn next to its numbers", () => {
