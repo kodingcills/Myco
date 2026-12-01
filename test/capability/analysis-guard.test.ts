@@ -727,10 +727,11 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
  *   such as `rowCounts.countAll` or `PENDING_LIST_FIELDS.includes` is a new line, but a further
  *   use in a listed shape is not: one more `String(…)` that changes a result, the verdict's X3
  *   and X4 on PR #1033, passes G5 and is caught only by the SHA-256 pins). Here "a global" means
- *   a free name that is not module-level AND is not declared as a parameter or local by ANY
- *   function in the file: names are read file-wide, not by scope, so a free global spelled like
- *   any function's parameter or local (the round-3 verdict's Z1 and Z2 on PR #1033,
- *   `typeof key`) is not listed by G5 and is caught only by the SHA-256 pins;
+ *   a free name: one that no enclosing scope declares. Each written name is resolved to its
+ *   declaration by scope with the TypeScript checker's symbol resolution over the guard's source
+ *   alone (#1064), so a global spelled like another function's parameter or local (the round-3
+ *   verdict's Z1 and Z2 on PR #1033, `typeof key` in `rowCounts`) is a free name and its use is
+ *   listed like any other global's;
  * - every member read written as a property or element access, by the function it sits in, and
  *   also counted per function (PR #1009 rounds 1 and 2);
  * - every parameter and local declaration, and every nested function declaration and named
@@ -909,6 +910,52 @@ function readSurface(text: string): ReadSurface {
   walkDecls(sf);
 
   /**
+   * #1064: each identifier is resolved to its declaration by scope, with the TypeScript checker's
+   * symbol resolution over this one source text (no lib, no imports resolved, so a built-in has no
+   * declaration). A name declared in function A and written free in function B (the round-3
+   * verdict's Z1, `typeof key` in `rowCounts`) resolves to nothing, so it is a free name here.
+   */
+  const program = ts.createProgram({
+    rootNames: [sf.fileName],
+    options: { noLib: true, noResolve: true, types: [], target: ts.ScriptTarget.Latest },
+    host: {
+      getSourceFile: (f) => (f === sf.fileName ? sf : undefined),
+      getDefaultLibFileName: () => "lib.d.ts",
+      writeFile: () => {},
+      getCurrentDirectory: () => "",
+      getCanonicalFileName: (f) => f,
+      useCaseSensitiveFileNames: () => true,
+      getNewLine: () => "\n",
+      fileExists: (f) => f === sf.fileName,
+      readFile: () => undefined,
+    },
+  });
+  const checker = program.getTypeChecker();
+  /** The function, arrow, method or accessor a node sits in, or undefined at module level. */
+  const enclosingFunction = (n: ts.Node): ts.Node | undefined => {
+    for (let p: ts.Node | undefined = n.parent; p !== undefined; p = p.parent)
+      if (ts.isFunctionLike(p)) return p;
+    return undefined;
+  };
+  /**
+   * What a written name refers to, by scope: "local" (declared in an enclosing function: a
+   * parameter, a local, or a nested or self-named function), "module" (declared at module level
+   * in this file), or "free" (declared nowhere in an enclosing scope: a built-in, `undefined`, or a
+   * global spelled like another function's parameter or local).
+   */
+  const resolve = (id: ts.Identifier): "local" | "module" | "free" => {
+    const p = id.parent;
+    const sym =
+      ts.isShorthandPropertyAssignment(p) && p.name === id
+        ? checker.getShorthandAssignmentValueSymbol(p)
+        : checker.getSymbolAtLocation(id);
+    const decls = (sym?.declarations ?? []).filter((d) => d.getSourceFile() === sf);
+    if (decls.length === 0) return "free";
+    // Module-level when any declaration sits in no function (stricter: such a use is listed).
+    return decls.some((d) => enclosingFunction(d) === undefined) ? "module" : "local";
+  };
+
+  /**
    * A destructuring assignment (PR #1032, V2): an object or array literal as the target of `=`,
    * or of a `for … of` loop. It reads members of its right side without a member-access node.
    */
@@ -951,9 +998,10 @@ function readSurface(text: string): ReadSurface {
     if (ts.isObjectBindingPattern(n)) members.push(canon(n.parent));
     if (ts.isIdentifier(n) && !isDeclName(n)) {
       const name = n.text;
-      if (locals.has(name)) {
-        // a parameter or a variable declared inside a function: derived from the input
-      } else if (moduleNames.has(name)) {
+      const scope = resolve(n);
+      if (scope === "local") {
+        // a parameter or a variable declared in an enclosing function: derived from the input
+      } else if (scope === "module") {
         const p = n.parent;
         const called = ts.isCallExpression(p) && p.expression === n;
         if (!constants.has(name) && !(called && functions.has(name))) moduleUses.push(useOf(n));
@@ -1064,7 +1112,7 @@ describe("G5: the guard's read surface, from its source: a tripwire for the form
     expect(members.length).toBeGreaterThan(40);
   });
 
-  it("no local name shadows a module-level name (names are read file-wide, not by scope: a free global spelled like any function's local is not seen by G5; the SHA-256 pins catch it)", () => {
+  it("no local name shadows a module-level name (checked file-wide by name, stricter than the scope resolution the other lists use)", () => {
     expect([...locals].filter((n) => moduleNames.has(n))).toEqual([]);
   });
 
@@ -1076,7 +1124,7 @@ describe("G5: the guard's read surface, from its source: a tripwire for the form
     expect(uniq(moduleUses)).toEqual(EXPECTED_MODULE_USES);
   });
 
-  it("free names that are not module-level and that no function in the file declares (identifier escapes resolved) are only these five built-ins and the value undefined, in these distinct shapes (not counted; a further use in a listed shape is no new line; a global spelled like any function's parameter or local is not seen here, and the SHA-256 pins catch it)", () => {
+  it("free names, resolved by scope (a name no enclosing scope declares, even one spelled like another function's parameter or local; identifier escapes resolved), are only these five built-ins and the value undefined, in these distinct shapes (not counted; a further use in a listed shape is no new line)", () => {
     expect(uniq(globalUses)).toEqual(EXPECTED_GLOBAL_USES);
   });
 
@@ -1344,9 +1392,9 @@ const EXPECTED_MODULE_USES: string[] = [
   "list.map(describePending)",
 ].sort();
 /**
- * G5: the distinct shapes (not counted) in which a free name that is not module-level and that no
- * function in the file declares as a parameter or local (a built-in) is used. A global spelled like
- * any function's parameter or local is not listed here; the SHA-256 pins catch it.
+ * G5: the distinct shapes (not counted) in which a free name, one that no enclosing scope declares
+ * (resolved by scope, #1064; a built-in here), is used. A global spelled like another function's
+ * parameter or local is a free name too, so its use would be a new line here.
  */
 const EXPECTED_GLOBAL_USES: string[] = [
   "Array.isArray",
@@ -1389,6 +1437,8 @@ describe("G5 tripwire self-test: each listed mutant of the guard, in each spelli
   // simulated check in fileProvenance.
   const CALL = "const p = fileProvenance(pack?.file);";
   const CHECK = 'if (own(file, "simulated") !== false) return null;';
+  // #1064: the row check in rowCounts.
+  const ROW_CHECK = "if (!isRecord(row)) return false;";
   const mutate = (from: string, to: string): string => {
     expect(text.split(from).length - 1, `anchor occurs once: ${from}`).toBe(1);
     return text.replace(from, () => to);
@@ -1504,6 +1554,46 @@ describe("G5 tripwire self-test: each listed mutant of the guard, in each spelli
       from: CHECK,
       to: ahead('function String(): string { return "real"; }'),
       breaks: ["declarations"],
+    },
+    // #1064 (round-3 verdict 7299424369 on PR #1033, Z1 to Z3): a free global read in
+    // `rowCounts`. Names are resolved by scope, so a global spelled like another function's
+    // parameter or local (`key` of `own`, `path` of `member`, `p` of `fileProvenance`) is a free
+    // name there, and its use is a new line in the globals list.
+    {
+      name: "Z1: typeof key in rowCounts (key is own's parameter)",
+      from: ROW_CHECK,
+      to: 'if (!isRecord(row)) return typeof key !== "undefined";',
+      breaks: ["globals"],
+    },
+    {
+      name: "Z1 with an identifier escape in the name",
+      from: ROW_CHECK,
+      to: 'if (!isRecord(row)) return typeof \\u006bey !== "undefined";',
+      breaks: ["globals"],
+    },
+    {
+      name: "Z1 as a shorthand property: String({ key }) in rowCounts",
+      from: ROW_CHECK,
+      to: 'if (!isRecord(row)) return String({ key }) === "{}";',
+      breaks: ["globals"],
+    },
+    {
+      name: "Z2: typeof path and path === row in rowCounts (path is member's parameter)",
+      from: ROW_CHECK,
+      to: 'if (!isRecord(row)) return typeof path !== "undefined" && path === row;',
+      breaks: ["globals"],
+    },
+    {
+      name: "Z2 by a local of other functions: p === row in rowCounts",
+      from: ROW_CHECK,
+      to: "if (!isRecord(row)) return p === row;",
+      breaks: ["globals"],
+    },
+    {
+      name: "Z3 (control): typeof kee in rowCounts, a name no function declares",
+      from: ROW_CHECK,
+      to: 'if (!isRecord(row)) return typeof kee !== "undefined";',
+      breaks: ["globals"],
     },
   ];
   for (const m of MUTANTS)

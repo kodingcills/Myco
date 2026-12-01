@@ -150,7 +150,7 @@
     "modules": [
       {
         "path": "src/capability/analysis-guard.ts",
-        "sha256": "0cd2ade9e1a3cc1452ecbb4318cd6a211f689eb9e9b940e97fa2f4f7d71110d1"
+        "sha256": "4778b9d8c06d954396b7b013eca383ee3a9d221983a52ead8f2a230d5437005a"
       },
       {
         "path": "src/recovery/analysis.ts",
@@ -172,5 +172,5 @@
     "command": "npx tsx scripts/k-recovery-analysis.ts --prereg docs/product/capability-prereg/k-v1/prereg.json --k <k-pack.json> --none <none-pack.json>"
   },
   "evidence": "experiment rows, never R1 evidence unless the lead rules otherwise (spec §3.4); simulated rows never count (§3.5)",
-  "preregistrationHash": "f9fe740dc9757891576ff57fccd07d4279fab636efdf94752e344db0aca976d1"
+  "preregistrationHash": "956f3d048cdef0c72ab772cdd649564584e46d3115d8d1ef580b3397c080f1d9"
 }
