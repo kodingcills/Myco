@@ -92,8 +92,11 @@ function seal(runId: string): SealReceipt {
   });
 }
 
-/** A whole checkpointed trial: two checkpoints (wrong, then right), stop, final capture right. */
-function checkpointedTrial(runId = "run-a"): SealReceipt {
+/**
+ * A whole checkpointed trial: two checkpoints (wrong, then right), stop, final capture right.
+ * `capture: false` stops there, before the final capture.
+ */
+function checkpointedTrial(runId = "run-a", capture = true): SealReceipt {
   const receipt = seal(runId);
   expect(vault.checkpoint(runId, { [STATE]: Buffer.from(WRONG) }, ANCHOR0).k).toBe(1);
   expect(
@@ -104,7 +107,7 @@ function checkpointedTrial(runId = "run-a"): SealReceipt {
     ).k,
   ).toBe(2);
   vault.markAgentStopped(runId);
-  vault.capture(runId, { [STATE]: Buffer.from(RIGHT) });
+  if (capture) vault.capture(runId, { [STATE]: Buffer.from(RIGHT) });
   return receipt;
 }
 
@@ -261,15 +264,9 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
     code: IntegrityViolationCode;
     /**
      * The checkpoint opened after the tamper (round 3 of #891: every route checks an open).
-     * It is refused with `code`, unless `opens` is set.
+     * It is refused with `code` (#969: the open runs the whole-vault check).
      */
     k: number;
-    /**
-     * Round 3, D8: today's answer, pinned. The open reads checkpoint `k` and the sealed side
-     * only, not the rest of `checkpoints/`, so this tamper does not stop it. The final
-     * verdict above still refuses the trial.
-     */
-    opens?: true;
   }[] = [
     {
       name: "checkpoint bytes edited",
@@ -345,7 +342,41 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
       tamper: () => writeFileSync(join(root, "run-a", "checkpoints", "notes"), "x"),
       code: "unexpected-file",
       k: 1,
-      opens: true,
+    },
+    {
+      name: "checkpoint 1's bytes edited, checkpoint 2 opened",
+      tamper: () => rewrite(join(dirOf("run-a", 1), STATE), RIGHT),
+      code: "checkpoint-file-hash",
+      k: 2,
+    },
+    {
+      name: "an extra file under sealed/",
+      tamper: () => writeFileSync(join(root, "run-a", "sealed", "extra.json"), "{}"),
+      code: "unexpected-file",
+      k: 1,
+    },
+    {
+      name: "a captured file edited",
+      tamper: () => rewrite(join(root, "run-a", "captured", STATE), WRONG),
+      code: "captured-file-hash",
+      k: 1,
+    },
+    {
+      name: "an extra file under captured/",
+      tamper: () => writeFileSync(join(root, "run-a", "captured", "persisted", "extra.csv"), "x"),
+      code: "unexpected-file",
+      k: 1,
+    },
+    {
+      name: "the capture manifest edited without the key",
+      tamper: () => {
+        const p = join(root, "run-a", "capture.json");
+        const m = JSON.parse(readFileSync(p, "utf8"));
+        m.files[`captured/${STATE}`] = "c".repeat(64);
+        rewrite(p, `${canonical(m)}\n`);
+      },
+      code: "capture-signature",
+      k: 2,
     },
     {
       name: "a checkpoint file made writable",
@@ -392,7 +423,7 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
   ];
 
   for (const route of routes) {
-    it(`${route.name}: ${route.code}, the final verdict never verified, and checkpoint ${route.k} ${route.opens ? "still opens (D8)" : `refused with ${route.code}`}`, async () => {
+    it(`${route.name}: ${route.code}, the final verdict never verified, and checkpoint ${route.k} refused with ${route.code}`, async () => {
       seal("run-b");
       const receipt = checkpointedTrial("run-a");
       route.tamper();
@@ -406,11 +437,8 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
       expect(result.reasons.join("\n")).toContain(`integrity:${route.code}`);
       expect(result.reasons.join("\n")).not.toContain(base);
       const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, route.k);
-      if (route.opens) expect(codesOf(opened)).toEqual([]);
-      else {
-        expect(opened.ok).toBe(false);
-        expect(codesOf(opened)).toContain(route.code);
-      }
+      expect(opened.ok).toBe(false);
+      expect(codesOf(opened)).toContain(route.code);
     });
   }
 
@@ -550,6 +578,248 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
   });
 
   /**
+   * #969 (lead ruling on D8/D10): the checkpoint open runs the whole-vault check before the
+   * agent stopped as well, and fails closed on a mismatch anywhere in the run directory, not
+   * only in checkpoint `k`. Any directory entry at stop.json is a stop marker.
+   */
+  describe("#969: mid-run, the checkpoint open runs the whole-vault check", () => {
+    /** Sealed, two checkpoints, the agent still running (no stop marker). */
+    function midRun(): SealReceipt {
+      const receipt = seal("run-a");
+      vault.checkpoint("run-a", { [STATE]: Buffer.from(WRONG) }, ANCHOR0);
+      vault.checkpoint("run-a", { [STATE]: Buffer.from(RIGHT) }, ANCHOR0);
+      return receipt;
+    }
+    const run = (rel: string) => join(root, "run-a", rel);
+
+    it("the untampered mid-run vault opens both checkpoints, each with its own bytes", () => {
+      const receipt = midRun();
+      for (const [k, doc] of [
+        [1, WRONG],
+        [2, RIGHT],
+      ] as const) {
+        const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, k);
+        expect(codesOf(opened)).toEqual([]);
+        if (!opened.ok) continue;
+        expect(opened.inputs.k).toBe(k);
+        expect(Buffer.from(opened.inputs.persisted[GATE_STATE_FILE] as Uint8Array).toString()).toBe(
+          doc,
+        );
+      }
+    });
+
+    const entries: { name: string; plant: () => void }[] = [
+      {
+        name: "a dangling symlink",
+        plant: () => symlinkSync(join(base, "nowhere"), run("stop.json")),
+      },
+      {
+        name: "a symlink to seal.json",
+        plant: () => symlinkSync(run("seal.json"), run("stop.json")),
+      },
+      { name: "a directory", plant: () => mkdirSync(run("stop.json"), { mode: 0o700 }) },
+      { name: "an empty file", plant: () => writeFileSync(run("stop.json"), "", { mode: 0o400 }) },
+    ];
+    for (const e of entries)
+      it(`${e.name} at stop.json is a stop marker: both opens refused with exactly stop-signature (D10)`, () => {
+        const receipt = midRun();
+        e.plant();
+        for (const k of [1, 2]) {
+          const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, k);
+          expect(codesOf(opened), `k=${k}`).toEqual(["stop-signature"]);
+          expect(JSON.stringify(opened), `k=${k}`).not.toContain(base);
+        }
+      });
+
+    const outside: {
+      name: string;
+      tamper: () => void;
+      k: number;
+      codes: IntegrityViolationCode[];
+    }[] = [
+      {
+        name: "a stray file at the top of the run directory",
+        tamper: () => writeFileSync(run("result.json"), "{}"),
+        k: 2,
+        codes: ["unexpected-file"],
+      },
+      {
+        name: "an extra file under sealed/",
+        tamper: () => writeFileSync(run("sealed/extra.json"), "{}"),
+        k: 2,
+        codes: ["unexpected-file"],
+      },
+      {
+        name: "a stray entry in the checkpoints directory",
+        tamper: () => writeFileSync(run("checkpoints/notes"), "x"),
+        k: 2,
+        codes: ["unexpected-file"],
+      },
+      {
+        name: "checkpoint 1's bytes edited, checkpoint 2 opened",
+        tamper: () => rewrite(join(dirOf("run-a", 1), STATE), RIGHT),
+        k: 2,
+        codes: ["checkpoint-file-hash"],
+      },
+      {
+        name: "checkpoint 2's manifest re-hashed without the key, checkpoint 1 opened",
+        tamper: () => {
+          const p = join(dirOf("run-a", 2), "checkpoint.json");
+          const m = JSON.parse(readFileSync(p, "utf8"));
+          m.files[`checkpoints/2/${STATE}`].sha256 = "b".repeat(64);
+          rewrite(p, `${canonical(m)}\n`);
+        },
+        k: 1,
+        // An unverified manifest accounts for nothing: its own two files are unexpected too.
+        codes: ["checkpoint-signature", "unexpected-file", "unexpected-file"],
+      },
+      {
+        name: "an empty checkpoint directory planted ahead",
+        tamper: () => mkdirSync(dirOf("run-a", 3), { mode: 0o700 }),
+        k: 1,
+        codes: ["checkpoint-missing"],
+      },
+      {
+        // #1040 round 1, N-1: the scan covers captured/ too, before any capture manifest.
+        name: "a file planted under captured/ before any capture",
+        tamper: () => {
+          mkdirSync(run("captured/persisted"), { recursive: true, mode: 0o700 });
+          writeFileSync(run(`captured/${STATE}`), RIGHT, { mode: 0o400 });
+        },
+        k: 2,
+        codes: ["unexpected-file"],
+      },
+      {
+        name: "a capture manifest planted before the stop",
+        tamper: () => writeFileSync(run("capture.json"), "{}\n", { mode: 0o400 }),
+        k: 1,
+        codes: ["capture-signature"],
+      },
+    ];
+    for (const route of outside)
+      it(`${route.name}: checkpoint ${route.k} refused with exactly ${route.codes.join(", ")} (D8)`, () => {
+        const receipt = midRun();
+        route.tamper();
+        const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, route.k);
+        expect(opened.ok).toBe(false);
+        expect(codesOf(opened)).toEqual(route.codes);
+        expect(JSON.stringify(opened)).not.toContain(base);
+      });
+
+    it("never skipped: a tamper between two opens of the same checkpoint is refused at the second", () => {
+      const receipt = midRun();
+      const b = { runId: "run-a", receipt };
+      expect(codesOf(openCheckpointForTrial(vault, b, 2))).toEqual([]);
+      writeFileSync(run("checkpoints/notes"), "x");
+      expect(codesOf(openCheckpointForTrial(vault, b, 2))).toEqual(["unexpected-file"]);
+      rmSync(run("checkpoints/notes"));
+      expect(codesOf(openCheckpointForTrial(vault, b, 2))).toEqual([]);
+      rewrite(join(dirOf("run-a", 1), STATE), RIGHT);
+      expect(codesOf(openCheckpointForTrial(vault, b, 2))).toEqual(["checkpoint-file-hash"]);
+    });
+  });
+
+  /**
+   * #1040 round 1, D1: after the stop, every checkpoint the stop marker recorded is checked at
+   * every open, not only the ones still on disk. Three checkpoints are recorded; each one in
+   * turn (first, middle, last) is tampered, and every open, of it and of the other two, fails
+   * closed with exactly its code. Removing the last one is the case only the recorded count
+   * catches: no directory on disk names it any more.
+   */
+  describe("#1040 D1: every checkpoint recorded at the stop is checked at every open", () => {
+    const KS = [1, 2, 3] as const;
+    /** Sealed, three checkpoints, stopped (the stop marker records all three), maybe captured. */
+    function threeRecorded(capture: boolean): SealReceipt {
+      const receipt = seal("run-a");
+      for (const [i, doc] of [WRONG, WRONG, RIGHT].entries())
+        expect(vault.checkpoint("run-a", { [STATE]: Buffer.from(doc) }, ANCHOR0).k).toBe(i + 1);
+      vault.markAgentStopped("run-a");
+      if (capture) vault.capture("run-a", { [STATE]: Buffer.from(RIGHT) });
+      return receipt;
+    }
+    const tampers: {
+      name: string;
+      tamper: (j: number) => void;
+      code: IntegrityViolationCode;
+    }[] = [
+      {
+        name: "removed",
+        tamper: (j) => rmSync(dirOf("run-a", j), { recursive: true, force: true }),
+        code: "checkpoint-missing",
+      },
+      {
+        name: "its bytes edited",
+        tamper: (j) => rewrite(join(dirOf("run-a", j), STATE), docWith("TAMPERED")),
+        code: "checkpoint-file-hash",
+      },
+      {
+        name: "its manifest deleted",
+        tamper: (j) => unlinkSync(join(dirOf("run-a", j), "checkpoint.json")),
+        // Its state file is then in no manifest either.
+        code: "checkpoint-missing",
+      },
+    ];
+
+    it("untampered, all three open after the stop, each with its own bytes", () => {
+      for (const capture of [false, true]) {
+        rmSync(join(root, "run-a"), { recursive: true, force: true });
+        const receipt = threeRecorded(capture);
+        for (const k of KS) {
+          const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, k);
+          expect(codesOf(opened), `capture=${capture} k=${k}`).toEqual([]);
+          if (!opened.ok) continue;
+          expect(opened.inputs.k).toBe(k);
+          expect(
+            Buffer.from(opened.inputs.persisted[GATE_STATE_FILE] as Uint8Array).toString(),
+          ).toBe(k === 3 ? RIGHT : WRONG);
+        }
+      }
+    });
+
+    for (const t of tampers)
+      for (const [j, which] of [
+        [1, "first"],
+        [2, "middle"],
+        [3, "last"],
+      ] as const)
+        for (const capture of [false, true])
+          it(`the ${which} checkpoint ${t.name} ${capture ? "after" : "before"} the final capture: every open (1, 2, 3) refused with exactly ${t.code}`, async () => {
+            const receipt = threeRecorded(capture);
+            t.tamper(j);
+            const want: IntegrityViolationCode[] =
+              t.name === "its manifest deleted" ? [t.code, "unexpected-file"] : [t.code];
+            for (const k of KS) {
+              const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, k);
+              expect(opened.ok, `k=${k}`).toBe(false);
+              expect(codesOf(opened), `k=${k}`).toEqual(want);
+              expect(JSON.stringify(opened), `k=${k}`).not.toContain(base);
+            }
+            if (capture) expect((await finalGate("run-a", receipt)).verdict).toBe("uncertain");
+          });
+
+    /**
+     * Main's stop marker (no checkpoint taken, so no `checkpoints` field) records zero
+     * checkpoints, not "none known": a checkpoint the vault sealed after it (stop marker moved
+     * aside) is refused at the open.
+     */
+    it("a stop marker that recorded no checkpoint refuses a signed checkpoint sealed after it", () => {
+      const receipt = seal("run-a");
+      vault.markAgentStopped("run-a");
+      const stopPath = join(root, "run-a", "stop.json");
+      expect(JSON.parse(readFileSync(stopPath, "utf8"))).not.toHaveProperty("checkpoints");
+      const aside = join(base, "stop.json.aside");
+      renameSync(stopPath, aside);
+      expect(vault.checkpoint("run-a", { [STATE]: Buffer.from(RIGHT) }, ANCHOR0).k).toBe(1);
+      renameSync(aside, stopPath);
+      const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, 1);
+      expect(codesOf(opened)).toEqual(["checkpoint-signature"]);
+      expect(JSON.stringify(opened)).toMatch(
+        /checkpoint 1 was not recorded before the agent stopped/,
+      );
+    });
+  });
+
+  /**
    * Round 3 of #891, D7: once a stop marker exists, the checkpoint open checks it before it
    * trusts its list. Each forged stop marker below still lists both true checkpoint manifests,
    * so the stop-marker check alone can refuse it: skipping it (W18) or the seal binding (W19)
@@ -612,17 +882,23 @@ describe("tamper routes on checkpoints: never verified (VA-16)", () => {
       },
     ];
 
+    // Before the final capture the stop marker is the only thing changed. After it, #969's
+    // whole-vault check also sees the capture manifest, which is bound to the true stop
+    // marker's bytes, and refuses it as well.
     for (const f of forgeries)
-      it(`${f.name}: both checkpoint opens refused with exactly stop-signature`, () => {
-        const receipt = checkpointedTrial();
-        rewrite(stopPath(), f.forge());
-        for (const k of [1, 2]) {
-          const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, k);
-          expect(opened.ok, `k=${k}`).toBe(false);
-          expect(codesOf(opened), `k=${k}`).toEqual(["stop-signature"]);
-          expect(JSON.stringify(opened), `k=${k}`).toMatch(f.detail);
-          expect(JSON.stringify(opened), `k=${k}`).not.toContain(base);
-        }
-      });
+      for (const captured of [false, true])
+        it(`${f.name}, ${captured ? "after" : "before"} the final capture: both checkpoint opens refused with exactly stop-signature${captured ? " and capture-signature" : ""}`, () => {
+          const receipt = checkpointedTrial("run-a", captured);
+          rewrite(stopPath(), f.forge());
+          for (const k of [1, 2]) {
+            const opened = openCheckpointForTrial(vault, { runId: "run-a", receipt }, k);
+            expect(opened.ok, `k=${k}`).toBe(false);
+            expect(codesOf(opened), `k=${k}`).toEqual(
+              captured ? ["stop-signature", "capture-signature"] : ["stop-signature"],
+            );
+            expect(JSON.stringify(opened), `k=${k}`).toMatch(f.detail);
+            expect(JSON.stringify(opened), `k=${k}`).not.toContain(base);
+          }
+        });
   });
 });
