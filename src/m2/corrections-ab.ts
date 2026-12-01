@@ -42,6 +42,7 @@
 import {
   type BenchmarkArmRow,
   checkBenchmark,
+  checkpointsOnError,
   EVIDENCE_PLANNERS,
   type Rate,
 } from "../benchmark/check.ts";
@@ -344,6 +345,9 @@ export function checkCorrectionsAb(
       errors.push(
         `corrections-${name}: ${unmarked.length} row(s) not marked as corrections-ab Stage ${opts.stage}, arm ${side} (${unmarked[0]?.trialKey})`,
       );
+    // #588: checkpoint mode stays out of both arms, at every stage (demo spec §8 q5 (b)).
+    const checkpointed = checkpointsOnError(rows);
+    if (checkpointed !== null) errors.push(`corrections-${name}: ${checkpointed}`);
     const seeds = new Set(
       rows.flatMap((r) => (r.experiment === undefined ? [] : [r.experiment.seed])),
     );

@@ -132,6 +132,7 @@ describe("jTrialFromFastPathRow", () => {
       seq: 7,
       plannerModelId: "claude-sonnet-5-5",
       simulated: false,
+      provenance: "real",
       claim: "done",
       grade: "pass",
       steps: 5,
@@ -199,6 +200,9 @@ describe("jTrialFromFastPathRow", () => {
   it("keeps a simulated planner simulated", () => {
     const t = jTrialFromFastPathRow(row({ plannerModelId: "simulated:scripted" }), counts);
     expect(t.simulated).toBe(true);
+    // #936: the positive provenance follows the planner; a simulated row is never "real".
+    expect(t.provenance).toBe("simulated");
+    expect(jTrialFromFastPathRow(row(), counts).provenance).toBe("real");
   });
 
   it("refuses an evidence-claiming row and impossible counts", () => {
@@ -228,6 +232,7 @@ describe("the j-v1 harness pieces fit the frozen analysis", () => {
             seq: s.seq,
             plannerModelId: "simulated:scripted",
             simulated: true,
+            provenance: "simulated",
             claim: "done",
             grade: "pass",
             steps: 9,
@@ -247,6 +252,7 @@ describe("the j-v1 harness pieces fit the frozen analysis", () => {
       packPreregHash: hash,
       packPreregCommit: frozen,
       preregHashAtCommit: (c) => jV1PreregHashAtCommit(repo, c),
+      pack: { simulated: true, provenance: "simulated" },
       rows,
     });
     expect(r.computed).toBe(true);
@@ -267,6 +273,7 @@ describe("the j-v1 harness pieces fit the frozen analysis", () => {
       packPreregHash: hash,
       packPreregCommit: bare,
       preregHashAtCommit: (c) => jV1PreregHashAtCommit(repo, c),
+      pack: { simulated: true, provenance: "simulated" },
       rows,
     });
     expect(refusedPack.computed).toBe(false);

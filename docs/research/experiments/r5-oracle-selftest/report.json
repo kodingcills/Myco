@@ -291,6 +291,78 @@
       },
       "pass": true,
       "reasons": []
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "version": "gate-family-1",
+      "claims": [
+        "edit-missing",
+        "wrong-value",
+        "wrong-target",
+        "truncated",
+        "corrupt-byte",
+        "missing-file"
+      ],
+      "cases": 3,
+      "controlsVerified": 3,
+      "perClass": {
+        "edit-missing": {
+          "claimed": true,
+          "runs": 3,
+          "caught": 3,
+          "expectedStatus": 2
+        },
+        "wrong-value": {
+          "claimed": true,
+          "runs": 3,
+          "caught": 3,
+          "expectedStatus": 3
+        },
+        "wrong-target": {
+          "claimed": true,
+          "runs": 3,
+          "caught": 3,
+          "expectedStatus": 2
+        },
+        "collateral": {
+          "claimed": false,
+          "runs": 3,
+          "caught": 0,
+          "expectedStatus": 0
+        },
+        "truncated": {
+          "claimed": true,
+          "runs": 3,
+          "caught": 3,
+          "expectedStatus": 3
+        },
+        "corrupt-byte": {
+          "claimed": true,
+          "runs": 3,
+          "caught": 3,
+          "expectedStatus": 3
+        },
+        "partial-save": {
+          "claimed": false,
+          "runs": 0,
+          "caught": 0,
+          "expectedStatus": 0
+        },
+        "missing-main-part": {
+          "claimed": false,
+          "runs": 0,
+          "caught": 0,
+          "expectedStatus": 0
+        },
+        "missing-file": {
+          "claimed": true,
+          "runs": 3,
+          "caught": 3,
+          "expectedStatus": 3
+        }
+      },
+      "pass": true,
+      "reasons": []
     }
   ],
   "rows": [
@@ -5091,6 +5163,246 @@
       "claimed": true,
       "status": "uncertain",
       "code": "read-missing",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-ef9d12bd-slide-pane",
+      "cls": "control",
+      "claimed": true,
+      "status": "verified",
+      "code": "settings-hold",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-ef9d12bd-slide-pane",
+      "cls": "edit-missing",
+      "claimed": true,
+      "status": "uncertain",
+      "code": "setting-unjudgeable",
+      "ok": true,
+      "expectedStatus": false
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-ef9d12bd-slide-pane",
+      "cls": "wrong-value",
+      "claimed": true,
+      "status": "refuted",
+      "code": "setting-differs",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-ef9d12bd-slide-pane",
+      "cls": "wrong-target",
+      "claimed": true,
+      "status": "uncertain",
+      "code": "setting-unjudgeable",
+      "ok": true,
+      "expectedStatus": false
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-ef9d12bd-slide-pane",
+      "cls": "collateral",
+      "claimed": false,
+      "status": "verified",
+      "code": "settings-hold",
+      "ok": false,
+      "expectedStatus": false
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-ef9d12bd-slide-pane",
+      "cls": "truncated",
+      "claimed": true,
+      "status": "uncertain",
+      "code": "state-corrupt",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-ef9d12bd-slide-pane",
+      "cls": "corrupt-byte",
+      "claimed": true,
+      "status": "uncertain",
+      "code": "state-corrupt",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-ef9d12bd-slide-pane",
+      "cls": "missing-file",
+      "claimed": true,
+      "status": "uncertain",
+      "code": "state-missing",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-interval-only",
+      "cls": "control",
+      "claimed": true,
+      "status": "verified",
+      "code": "settings-hold",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-interval-only",
+      "cls": "edit-missing",
+      "claimed": true,
+      "status": "refuted",
+      "code": "setting-differs",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-interval-only",
+      "cls": "wrong-value",
+      "claimed": true,
+      "status": "refuted",
+      "code": "setting-differs",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-interval-only",
+      "cls": "wrong-target",
+      "claimed": true,
+      "status": "refuted",
+      "code": "setting-differs",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-interval-only",
+      "cls": "collateral",
+      "claimed": false,
+      "status": "verified",
+      "code": "settings-hold",
+      "ok": false,
+      "expectedStatus": false
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-interval-only",
+      "cls": "truncated",
+      "claimed": true,
+      "status": "uncertain",
+      "code": "state-corrupt",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-interval-only",
+      "cls": "corrupt-byte",
+      "claimed": true,
+      "status": "uncertain",
+      "code": "state-corrupt",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-interval-only",
+      "cls": "missing-file",
+      "claimed": true,
+      "status": "uncertain",
+      "code": "state-missing",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-explicit",
+      "cls": "control",
+      "claimed": true,
+      "status": "verified",
+      "code": "settings-hold",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-explicit",
+      "cls": "edit-missing",
+      "claimed": true,
+      "status": "refuted",
+      "code": "setting-differs",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-explicit",
+      "cls": "wrong-value",
+      "claimed": true,
+      "status": "refuted",
+      "code": "setting-differs",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-explicit",
+      "cls": "wrong-target",
+      "claimed": true,
+      "status": "refuted",
+      "code": "setting-differs",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-explicit",
+      "cls": "collateral",
+      "claimed": false,
+      "status": "verified",
+      "code": "settings-hold",
+      "ok": false,
+      "expectedStatus": false
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-explicit",
+      "cls": "truncated",
+      "claimed": true,
+      "status": "uncertain",
+      "code": "state-corrupt",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-explicit",
+      "cls": "corrupt-byte",
+      "claimed": true,
+      "status": "uncertain",
+      "code": "state-corrupt",
+      "ok": true,
+      "expectedStatus": true
+    },
+    {
+      "oracle": "libreoffice-profile",
+      "caseId": "lo-2cd43775-explicit",
+      "cls": "missing-file",
+      "claimed": true,
+      "status": "uncertain",
+      "code": "state-missing",
       "ok": true,
       "expectedStatus": true
     }
