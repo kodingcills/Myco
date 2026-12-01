@@ -104,7 +104,7 @@ export const OSWORLD_HARNESS = {
    * added, changed, removed or linked) is refused; the upstream CI job recomputes it.
    */
   importSurface: "src/benchmark/upstream/osworld-import-surface.json",
-  importSurfaceSha256: "bb221bf55f0d4c17f09bbed096e80b6ce093d7690805d03e79059b395d55d840",
+  importSurfaceSha256: "34c51b472e5d8fe092c53f38ee8c4332b9020fd0202647bc4d940e0376451789",
   /** Providers the patched runner's --provider_name accepts (upstream's six plus the fleet). */
   providers: ["aws", "virtualbox", "vmware", "docker", "azure", "pyromind", "myco-fleet"],
   files: {
