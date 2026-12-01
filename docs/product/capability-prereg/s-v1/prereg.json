@@ -85,11 +85,11 @@
       "modules": [
         {
           "path": "src/capability/analysis-guard.ts",
-          "sha256": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358"
+          "sha256": "0cd2ade9e1a3cc1452ecbb4318cd6a211f689eb9e9b940e97fa2f4f7d71110d1"
         },
         {
           "path": "src/schedule/conformance/analysis.ts",
-          "sha256": "51d1bfaf053561971e6f8e4e4892c13713cd8f67e9a8d886944e3a6d88d21cc3"
+          "sha256": "2fae9508075570c30b682adcda4927c7e52ccaf3a5708042bf799bc6930057c7"
         },
         {
           "path": "src/schedule/conformance/canonical.ts",
@@ -147,5 +147,5 @@
       "Proposed here: the ledger-write-fails case is out of scope for bar item 1 (no chained row can be written when storage fails); its fail-closed report is still checked."
     ]
   },
-  "preregSha256": "3b2e5c521dc2631e13d3dde7204fb6dcf5aac2586876d28e0245e728269b2ddf"
+  "preregSha256": "8ae18d7a0735a085c1d964aa6a781591ca8b2c776256adc2a6ec9b2fa4d270e3"
 }

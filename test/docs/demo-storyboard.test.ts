@@ -108,7 +108,9 @@ async function waitFor(served: Served, text: string, ms = 60_000): Promise<void>
   }
 }
 
-function fetchLoopback(url: string): Promise<{ status: number; type: string; body: string }> {
+function fetchLoopback(
+  url: string,
+): Promise<{ status: number; type: string; mock: boolean; body: string }> {
   return new Promise((resolve, reject) => {
     get(url, (res) => {
       let body = "";
@@ -117,11 +119,19 @@ function fetchLoopback(url: string): Promise<{ status: number; type: string; bod
         body += c;
       });
       res.on("end", () =>
-        resolve({ status: res.statusCode ?? 0, type: res.headers["content-type"] ?? "", body }),
+        resolve({
+          status: res.statusCode ?? 0,
+          type: res.headers["content-type"] ?? "",
+          mock: res.headers["x-myco-mock"] === "1",
+          body,
+        }),
       );
     }).on("error", reject);
   });
 }
+
+/** The storyboard's own words, whitespace-folded, so a reflowed paragraph still matches. */
+const FLAT = DOC.replace(/\s+/g, " ");
 
 const lines = shellLines(DOC);
 const pending = lines.filter((l) => PENDING.test(l));
@@ -347,7 +357,7 @@ describe("demo storyboard commands", () => {
     ...serving.map((line) => ["storyboard", line] as const),
     ...readmeServing.map((line) => ["README", line] as const),
   ])(
-    "serves the %s watch demo as written: page, MOCK frame, unjoined timeline: %s",
+    "serves the %s watch demo as written: page, MOCK frame, timeline and clip as stated: %s",
     async (_, line) => {
       const family = SERVE_LINE.exec(line)?.[1] ?? "";
       const runId = SERVE_RUN[family] ?? "";
@@ -369,12 +379,47 @@ describe("demo storyboard commands", () => {
         expect(timeline.status).toBe(200);
         const body = JSON.parse(timeline.body) as Record<string, unknown>;
         expect(body).toMatchObject({ runId, mock: true, watermark: "MOCK · NOT EVIDENCE" });
-        expect(body.frameCount as number).toBeGreaterThan(0);
-        // The storyboard says nothing is pinned until #1019: keep that true, both ways.
-        expect(body).toMatchObject({ joined: false, code: "TL_NO_TIMELINE" });
-        expect(DOC.replace(/\s+/g, " ")).toContain(
-          "not joined (TL_NO_TIMELINE); nothing is pinned",
-        );
+        const frameCount = body.frameCount as number;
+        expect(frameCount).toBeGreaterThan(0);
+        // The storyboard's join claim for this family, kept true both ways: a doc edit or a
+        // behaviour change alone fails here.
+        const clip = await fetchLoopback(`${url}clip/${runId}/0/${frameCount - 1}.gif`);
+        expect(clip.mock, `${clip.status} ${clip.body.slice(0, 80)}`).toBe(true);
+        if (family === "todo-items") {
+          // Nothing is pinned until #1019 (pending): no timeline, so no clip either.
+          expect(body).toMatchObject({ joined: false, code: "TL_NO_TIMELINE", decisions: [] });
+          expect(FLAT).toContain(
+            "for `demo-df-s02` the page says `replay: frames and decisions not joined (TL_NO_TIMELINE); nothing is pinned`",
+          );
+          expect(clip.status).toBe(422);
+          expect(clip.body).toBe("CLIP_TIMELINE\n");
+          expect(FLAT).toContain(
+            "The `todo-items` watch page's `/clip` route answers 422 `CLIP_TIMELINE`",
+          );
+        } else {
+          // #847: the Calc watch demo writes each run's own log and timeline, so it joins.
+          expect(body).toMatchObject({ joined: true, code: null, unanchored: [] });
+          const claim =
+            /run `ms-slip-then-repair-retry` pins (call 1 \(`\w+`\) to frame \d+ and call 2 \(`\w+`\) to frame \d+) of its (\d+) frames, no call is left unpinned/.exec(
+              FLAT,
+            );
+          expect(claim, "the storyboard's pinned-calls sentence").not.toBeNull();
+          // The page numbers frames from 1 ("pinned to frame <frame + 1>").
+          const decisions = body.decisions as { call: number; verdict: string; frame: number }[];
+          expect(
+            decisions
+              .map((d) => `call ${d.call} (\`${d.verdict}\`) to frame ${d.frame + 1}`)
+              .join(" and "),
+          ).toBe(claim?.[1]);
+          expect(String(frameCount)).toBe(claim?.[2]);
+          expect(FLAT).toContain(`\`ms-slip-then-repair-retry\` has ${frameCount} frames`);
+          expect(clip.status).toBe(200);
+          expect(clip.type).toBe("image/gif");
+          expect(clip.body.startsWith("GIF89a")).toBe(true);
+          expect(FLAT).toContain(
+            "its `/clip/<run>/<from>/<to>.gif` route answers 200 with a MOCK-watermarked preview GIF (mock, not evidence)",
+          );
+        }
         // `--out` keeps the demo output where the line says.
         const kept = flag(line, "--out")?.replace("$OUT", scratch);
         if (kept !== undefined)

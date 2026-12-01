@@ -477,13 +477,17 @@ export function analyzeSV1(
   refuseUnless(Array.isArray(res.cases), "RESULTS_SCHEMA");
   // Lead ruling 11:3xZ (#860): only measured scripted rows count. Every other case result is a
   // labelled diagnostic. The shared capability-analysis guard (#652) runs before any decision,
-  // with rules 1 and 3 in full; for rule 2 it sees each measured row as it stands (it has no
-  // `simulated` member, so it counts) and each diagnostic as a simulated row (so it blocks).
+  // with rules 1 and 3 in full. For rule 2 (#936) it reads the results file itself (a file not
+  // declared a measured scripted file makes every row a diagnostic), sees each measured row as
+  // it stands (its own `provenance` is the file's, and it has no `simulated` member, so it
+  // counts) and each diagnostic as a simulated row (so it blocks).
   const measured = res.cases.map((cr) => isMeasuredScriptedRow(res, cr));
   const guard = guardCapabilityAnalysis({
     prereg: frozen,
     preregHash: frozen.preregSha256,
-    packs: [{ recordedHash: res.preregSha256, committedHash: committedPreregSha256 }],
+    packs: [
+      { recordedHash: res.preregSha256, committedHash: committedPreregSha256, file: results },
+    ],
     rows: res.cases.map((cr, i) => (measured[i] ? cr : { simulated: true })),
   });
   if (guard.refused) throw new SV1RefusalError("PREREG_NOT_COMMITTED");
@@ -613,6 +617,8 @@ export function analyzeSV1(
   // The bar is not ratified while any lead ruling is pending: the data alone never shows it.
   // The shared guard is the one reading of the pending list (#652 rule 1).
   if (guard.pending.length > 0) reasons.add("LEAD_RULING_PENDING");
+  // #936: a case result counts only as a measured scripted row of a results file declared so;
+  // any other case result is a labelled diagnostic and blocks the bar.
   if (guard.simulatedRows.length > 0) reasons.add("SIMULATED_CASE_RESULT");
 
   return {

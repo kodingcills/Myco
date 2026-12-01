@@ -39,13 +39,25 @@ const DRAFT = JSON.parse(readFileSync(resolve(ROOT, K_PREREG_PATH), "utf8"));
 const COMMIT = "c".repeat(40);
 const MANIFEST = "a".repeat(64);
 
+/**
+ * The files k-v1 pins as its analysis (script and modules) answer their pinned hash; the pin
+ * check has its own tests (test/recovery/prereg.test.ts, and the command line in A6 reads the
+ * real files). So a mutated K analysis is caught here by behaviour, not by the pin (PR #1009
+ * round 1, non-blocking: K's tests could not tell a K mutant from a pin failure).
+ */
+const PINNED = new Map<string, string>(
+  [DRAFT.analysis?.script, ...(DRAFT.analysis?.modules ?? [])]
+    .filter((m): m is { path: string; sha256: string } => typeof m?.path === "string")
+    .map((m) => [m.path, m.sha256]),
+);
 const disk: PreregFiles = {
   sha256: (p) =>
-    existsSync(resolve(ROOT, p))
+    PINNED.get(p) ??
+    (existsSync(resolve(ROOT, p))
       ? createHash("sha256")
           .update(readFileSync(resolve(ROOT, p)))
           .digest("hex")
-      : null,
+      : null),
   text: (p) => (existsSync(resolve(ROOT, p)) ? readFileSync(resolve(ROOT, p), "utf8") : null),
 };
 const withManifest: PreregFiles = {
@@ -69,6 +81,8 @@ const row = (
   faulted: boolean,
   over: Partial<RecoveryRow> = {},
 ): RecoveryRow => ({
+  // #936: the positive provenance follows the simulated flag unless a test overrides it.
+  provenance: over.simulated === undefined || over.simulated === false ? "real" : "simulated",
   schema: "myco.recovery.arm-row/1",
   taskSetVersion: "ms-long-v1",
   contrast: "K-vs-nothing",
@@ -117,12 +131,16 @@ const complete = (r: RecoveryRow[]): BatchResult => ({
   harnessAttempts: r.reduce((s, x) => s + x.attempts, 0),
 });
 function pack(arm: RecoveryArm, batch: BatchResult, prereg = FROZEN): RecoveryPack {
+  // #936: a pack of real rows is declared a measured real file; a plumbing pack is not.
+  const real = batch.rows.every((r) => r.simulated === false);
   return {
     schema: "myco.recovery.pack/1",
     arm,
     preregistrationHash: prereg.preregistrationHash,
     preregCommit: COMMIT,
     batch,
+    simulated: !real,
+    provenance: real ? "real" : "simulated",
   };
 }
 function inputs(over: Partial<AnalysisInputs> = {}): AnalysisInputs {
@@ -159,7 +177,8 @@ describe("A1: drafts and plumbing are never evidence", () => {
     expect(r.status).toBe("analyzed");
     if (r.status !== "analyzed") return;
     expect(r).toMatchObject({ frozen: false, evidence: false, shown: false });
-    expect(r.notShown).toEqual(["PLUMBING", "DRAFT"]);
+    // The plumbing packs are declared simulated, so the guard's rule 2 is named too (#1004).
+    expect(r.notShown).toEqual(["PLUMBING", "SIMULATED", "DRAFT"]);
     expect(r.leadRulingsPending).toEqual([]);
     // 5 discordant, all for K: the statistics pass, but a plumbing draft never "passes" (N1).
     expect(r.bar).toMatchObject({ evidence: false, passes: false, p: 0.03125 });
@@ -177,7 +196,7 @@ describe("A1: drafts and plumbing are never evidence", () => {
       }),
     );
     expect(r).toMatchObject({ status: "analyzed", evidence: false, frozen: true, shown: false });
-    expect(r.status === "analyzed" && r.notShown).toEqual(["PLUMBING"]);
+    expect(r.status === "analyzed" && r.notShown).toEqual(["PLUMBING", "SIMULATED"]);
     expect(r.status === "analyzed" && r.bar.passes).toBe(false);
   });
 });
@@ -431,6 +450,75 @@ describe("the shared capability-analysis guard (#652) decides shown", () => {
     const r = analyzeRecoveryPacks(inputs());
     expect(r.status === "analyzed" && r.guard).toEqual({ code: "OK", reasons: [] });
     expect(r.shown).toBe(true);
+  });
+  it("#936: a row with simulated: false but no positive provenance is refused, never shown", () => {
+    for (const prov of [undefined, false, "scripted"]) {
+      const k = complete(
+        rows("K").map((r, i) => (i === 0 ? { ...r, provenance: prov } : r)) as RecoveryRow[],
+      );
+      // K's own pack check refuses the row before any decision; the guard would block it too.
+      expect(() => analyzeRecoveryPacks(inputs({ k: pack("K", k) })), String(prov)).toThrow(
+        /provenance does not match the simulated flag/,
+      );
+    }
+  });
+  it("#936: a pack not declared a measured real file is never shown", () => {
+    for (const over of [
+      { simulated: true },
+      { simulated: undefined },
+      { provenance: "simulated" },
+      { provenance: undefined },
+    ]) {
+      for (const side of ["k", "none"] as const) {
+        const base = inputs();
+        const r = analyzeRecoveryPacks({ ...base, [side]: { ...base[side], ...over } });
+        const what = `${side} ${JSON.stringify(over)}`;
+        expect(r.status, what).toBe("analyzed");
+        if (r.status !== "analyzed") continue;
+        expect(r.shown, what).toBe(false);
+        expect(r.guard.code, what).toBe("SIMULATED");
+        // #1004 (round-3 D2 on #939): never evidence, and the reason is named.
+        expect(r.evidence, what).toBe(false);
+        expect(r.bar.evidence, what).toBe(false);
+        expect(r.bar.passes, what).toBe(false);
+        expect(r.notShown, what).toEqual(["SIMULATED"]);
+        expect(analysisExitCode(r), what).toBe(0);
+      }
+    }
+  });
+  it("#1004: the same winning packs, declared measured real files, are evidence and shown (control)", () => {
+    const r = analyzeRecoveryPacks(inputs());
+    expect(r).toMatchObject({ evidence: true, shown: true, notShown: [] });
+    expect(r.status === "analyzed" && r.bar.evidence).toBe(true);
+  });
+  it("#1004: a measured scripted pack is never evidence on K (real only)", () => {
+    const base = inputs();
+    const scripted = (p: RecoveryPack): RecoveryPack => ({
+      ...p,
+      provenance: "scripted",
+      batch: complete(
+        (p.batch.rows as RecoveryRow[]).map(
+          (r) => ({ ...r, provenance: "scripted" }) as unknown as RecoveryRow,
+        ),
+      ),
+    });
+    // PR #1009 round 1 (non-blocking): each outcome is asserted, never caught and skipped.
+    // Packs and rows all "scripted": K's own row check refuses it before any decision.
+    expect(() =>
+      analyzeRecoveryPacks({ ...base, k: scripted(base.k), none: scripted(base.none) }),
+    ).toThrow(/provenance does not match the simulated flag/);
+    // Packs declared "scripted" over real rows: analysed, never shown, never evidence.
+    const r = analyzeRecoveryPacks({
+      ...base,
+      k: { ...base.k, provenance: "scripted" },
+      none: { ...base.none, provenance: "scripted" },
+    });
+    expect(r.status).toBe("analyzed");
+    if (r.status !== "analyzed") return;
+    expect(r.shown).toBe(false);
+    expect(r.evidence).toBe(false);
+    expect(r.bar.evidence).toBe(false);
+    expect(r.notShown).toContain("SIMULATED");
   });
   it("a pending list only the guard reads (pendingRulings) keeps a winning bar not shown", () => {
     const p = structuredClone(FROZEN);

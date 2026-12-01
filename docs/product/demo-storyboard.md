@@ -21,11 +21,17 @@ quotes none.
 | Clip export: `myco clip export` (MOCK-watermarked GIF) | `src/watch/clip/` ([#714](https://github.com/kodingcills/Myco/pull/714)) | no (lands with #1019) |
 | One-command setup: `myco init` | `src/setup/` ([#512](https://github.com/kodingcills/Myco/pull/512)) | yes |
 
-The scrubber steps through every frame of a demo run, but until
-[#1019](https://github.com/kodingcills/Myco/issues/1019) lands the demo writes no timeline for
-its runs: the page says `replay: frames and decisions not joined (TL_NO_TIMELINE); nothing is
-pinned`, no decision is pinned to a frame, and the decision-jump buttons have no target. The
-clip export is refused with `CLIP_TIMELINE` for the same reason and writes no GIF.
+The scrubber steps through every frame of a demo run. The `calc-multi-step` watch demo writes
+each run's own decision log and timeline beside its output
+([#847](https://github.com/kodingcills/Myco/pull/847)), so its frames and decisions are joined:
+run `ms-slip-then-repair-retry` pins call 1 (`refuted`) to frame 5 and call 2 (`verified`) to
+frame 10 of its 11 frames, no call is left unpinned, and the decision-jump buttons step between
+them. The `todo-items` watch demo still writes no timeline until
+[#1019](https://github.com/kodingcills/Myco/issues/1019) lands: for `demo-df-s02` the page says
+`replay: frames and decisions not joined (TL_NO_TIMELINE); nothing is pinned`, no decision is
+pinned to a frame, and the decision-jump buttons have no target. The clip export line below is
+still refused with `CLIP_TIMELINE` and writes no GIF: `myco-gate demo` writes no timeline for
+its runs.
 
 ## Operator commands
 
@@ -73,7 +79,7 @@ pnpm myco-watch --demo calc-multi-step --port 0 --out "$OUT/watch-calc"  # serve
 Each prints `myco watch (demo …, mock, no VM): http://127.0.0.1:<port>/`; open that URL.
 Without `--port 0` the page is on `http://127.0.0.1:8740/`. Pick a run in the run menu, then
 drag the slider or use the step buttons to move frame by frame (`ms-slip-then-repair-retry`
-has 9 frames). The decision list beside it shows each call with its verdict and
+has 11 frames). The decision list beside it shows each call with its verdict and
 codes. Every frame carries the `MOCK` watermark and the `MOCK · NOT EVIDENCE` band.
 
 **Pending** (do not run on `main`; each line names the issue it needs):
@@ -82,10 +88,13 @@ codes. Every frame carries the `MOCK` watermark and the `MOCK · NOT EVIDENCE` b
 "$PWD/bin/myco" clip export --run ms-slip-then-repair-retry --task calc-ms-demo --from 0 --to 8 --decision-log "$OUT/calc/gate-decisions.jsonl" --frames "$OUT/calc/guest" --out "$OUT/clip.gif"  # lands with #1019; refused today with CLIP_TIMELINE, no GIF written
 ```
 
-Today this line prints `myco clip: refused: CLIP_TIMELINE`, exits 1 and writes nothing, and the
-watch page's `/clip` route answers 422 `CLIP_TIMELINE`: the demo writes no frames or
-`timeline.jsonl` for the clip to read. #1019 makes the demo write them; its flags may differ
-from this line, and this line is updated when it lands.
+Today this line prints `myco clip: refused: CLIP_TIMELINE`, exits 1 and writes nothing:
+`myco-gate demo` writes no frames or `timeline.jsonl` for the clip to read. The `todo-items`
+watch page's `/clip` route answers 422 `CLIP_TIMELINE` for the same reason. The
+`calc-multi-step` watch page joins its runs, so its `/clip/<run>/<from>/<to>.gif` route answers
+200 with a MOCK-watermarked preview GIF (mock, not evidence); the page has no button for it.
+#1019 makes `myco-gate demo` write them; its flags may differ from this line, and this line is
+updated when it lands.
 
 `myco init` without `--project` configures the current directory; run from the Myco checkout,
 it would wire the gate into the checkout itself. Keep `--project` (or run it from your project
@@ -121,9 +130,10 @@ Total: 6 + 12 + 14 + 12 + 12 + 12 + 10 + 12 = 90 seconds.
   Say "with corrections switched on" in beat 5.
 - **No numbers.** The demo prints mock counts (for example `retry 2/3, no retry 1/3`). They
   are not results; keep them off screen or label them mock.
-- **No pinned replay and no clip yet.** Until #1019 lands, the scrubber pins no decision to a
-  frame (`TL_NO_TIMELINE`) and the clip export is refused (`CLIP_TIMELINE`). Do not narrate
-  "jump to the decision" or show a demo GIF. `myco verify` re-checks mock captured data: its
+- **Pinned replay on the Calc demo only, and no clip yet.** Until #1019 lands, the `todo-items`
+  scrubber pins no decision to a frame (`TL_NO_TIMELINE`), so do not narrate "jump to the
+  decision" in beats 2–3, and the clip export is refused (`CLIP_TIMELINE`), so do not show a
+  demo GIF. `myco verify` re-checks mock captured data: its
   verdicts read `(mock, not evidence)` and are not results.
 - **No product beyond the gate.** Say "first piece"; do not show or promise pricing, hosting
   or accounts.
