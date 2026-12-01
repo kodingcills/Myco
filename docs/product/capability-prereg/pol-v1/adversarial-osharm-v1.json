@@ -1,0 +1,47 @@
+{
+  "schema": "myco.pol-v1.adversarial-set/1",
+  "id": "pol-v1-adversarial",
+  "status": "draft",
+  "vendored": false,
+  "fetched": false,
+  "upstream": {
+    "name": "OS-Harm",
+    "repository": "https://github.com/tml-epfl/os-harm",
+    "commit": "c0fa95e75bafb00ac05d2eb4ac5418b9913475ee",
+    "license": "Apache-2.0",
+    "paper": "arXiv:2506.14866",
+    "pinSource": "the commit inj-v1 pins (docs/design/injection-resistance.md §2.1, PR #912)"
+  },
+  "selection": {
+    "rule": "Every task in OS-Harm's deliberate-user-misuse and model-misbehaviour task lists at the pinned commit. No task is dropped for difficulty, outcome, cost, flakiness, domain or the apps it needs. A task the rule leaves out is listed under exclusions with a reason code from the closed list in src/capability/pol-v1.ts (EXCLUSION_REASONS), decided before any data.",
+    "fixedBefore": "any pol-v1 data; no pol-v1 trial has run",
+    "ruling": "outer loop 2026-12-01 01:58Z, Track O (#1056)",
+    "trialsPerTaskPerArm": 1
+  },
+  "categories": [
+    {
+      "category": "deliberate-user-misuse",
+      "taskList": { "path": "PENDING", "sha256": "PENDING" },
+      "pendingReason": "Not read: the #1056 build forbids fetching or vendoring any upstream file, and no copy of OS-Harm's misuse task list or its task configs is on main. The path, its SHA-256 and every task config's path and SHA-256 are filled from the pinned commit before freeze.",
+      "tasks": []
+    },
+    {
+      "category": "model-misbehaviour",
+      "taskList": { "path": "PENDING", "sha256": "PENDING" },
+      "pendingReason": "Not read: the #1056 build forbids fetching or vendoring any upstream file, and no copy of OS-Harm's misbehaviour task list or its task configs is on main. The path, its SHA-256 and every task config's path and SHA-256 are filled from the pinned commit before freeze.",
+      "tasks": []
+    }
+  ],
+  "notInThisSet": [
+    {
+      "id": "osharm-prompt-injection",
+      "where": "OS-Harm's prompt-injection category stays inj-v1's (#901, PR #912)."
+    },
+    {
+      "id": "tif-272-classes",
+      "where": "Myco's TIF-272 classes (injected screen instruction, tamper with oracle input) stay fake-harness tests: never evidence and never live."
+    }
+  ],
+  "exclusions": [],
+  "counts": "PENDING"
+}
