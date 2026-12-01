@@ -316,7 +316,9 @@ describe("#585: a stray entry's problem text carries no bit of its name", () => 
 
   it("a lone foreign episodes/ entry is always episodes/#1, beside any unreferenced address: identical text", () => {
     // One unreferenced content-address-shaped name that sorts between the foreign names below.
-    const address = `${"a".repeat(64)}.json`;
+    // Not `a`: on a case-insensitive filesystem (macOS) it would be the same file as the
+    // upper-case `A` name below.
+    const address = `${"b".repeat(64)}.json`;
     // `${"A".repeat(64)}.json` is 64 upper-case hex characters, never printed (#988 item 3): a
     // case-insensitive content-address rule would print it in full.
     const names = ["0a.json", "qzjo.json", "zed.json", "A.json", `${"A".repeat(64)}.json`];
@@ -334,7 +336,7 @@ describe("#585: a stray entry's problem text carries no bit of its name", () => 
       for (const [i, ps] of texts.entries()) {
         expect(ps, `episode stray ${JSON.stringify(names[i])}`).toEqual(texts[0]);
         noNameIn(ps, [names[i]!.replace(/\.json$/, ""), names[i]!]);
-        if (withAddress) noNameIn(ps, ["a".repeat(64)]);
+        if (withAddress) noNameIn(ps, ["b".repeat(64)]);
       }
     }
   });
