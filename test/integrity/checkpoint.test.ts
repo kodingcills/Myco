@@ -25,7 +25,9 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GATE_STATE_FILE, gateEntryFor } from "../../src/benchmark/gated-rows.ts";
 import type { BenchmarkTask } from "../../src/benchmark/taskset.ts";
+import type { GateResult } from "../../src/gate/api.ts";
 import { buildRegistry, type TaskRegistry } from "../../src/gate/gate.ts";
+import { agentReasons } from "../../src/gate/reasons.ts";
 import { createSealedGate, gateGroundTruth } from "../../src/gate/sealed.ts";
 import { openCheckpointForTrial } from "../../src/integrity/gate.ts";
 import {
@@ -114,11 +116,25 @@ function checkpointedTrial(runId = "run-a", capture = true): SealReceipt {
 const codesOf = (r: { ok: boolean; violations?: readonly { code: IntegrityViolationCode }[] }) =>
   r.ok ? [] : (r.violations ?? []).map((v) => v.code);
 
-async function finalGate(runId: string, receipt: SealReceipt) {
-  return createSealedGate({ tasks, vault, binding: { runId, receipt }, taskId: T.taskId }).check({
+/**
+ * The final check, as the operator's decision log has it (the reader's integrity detail).
+ * The agent's copy carries code-keyed reasons only (H-16, #1045); this checks that too.
+ */
+async function finalGate(runId: string, receipt: SealReceipt): Promise<GateResult> {
+  let logged: GateResult | undefined;
+  const agent = await createSealedGate({
+    tasks,
+    vault,
+    binding: { runId, receipt },
     taskId: T.taskId,
-    runId,
-  });
+    onDecision: (result) => {
+      logged = result;
+    },
+  }).check({ taskId: T.taskId, runId });
+  expect(agent.reasons).toEqual(agentReasons(agent.reasonCodes));
+  expect(agent.reasons.join("\n")).not.toContain("integrity");
+  expect(logged).toEqual({ ...agent, reasons: (logged as GateResult).reasons });
+  return logged as GateResult;
 }
 
 function rewrite(path: string, content: string | Uint8Array): void {
