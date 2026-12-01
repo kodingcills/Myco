@@ -8,3 +8,8 @@ a42510664301990fae387772edf0af7af3a253ef:test/proof/provenance.test.ts:generic-a
 # low-entropy value (`example42` repeated) instead.
 182686ab5c6939e0b5acffcc2fe19f8eecded7f6:test/benchmark/release-package.test.ts:generic-api-key:342
 182686ab5c6939e0b5acffcc2fe19f8eecded7f6:test/benchmark/release-package.test.ts:generic-api-key:359
+# PR #994 (track I i-v3, #942): not secrets. SHA-256 digests of committed source files
+# (src/state/text-api.ts, src/state/api.ts) that the i-v3 pre-registration freezes in
+# analysis.files at commit 1b7ff052; the checker recomputes them from the files.
+1b7ff05202db639f53ae058070cf28364d8d7dd0:docs/product/capability-prereg/i-v3/prereg.json:generic-api-key:469
+1b7ff05202db639f53ae058070cf28364d8d7dd0:docs/product/capability-prereg/i-v3/prereg.json:generic-api-key:470

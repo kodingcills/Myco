@@ -1,6 +1,7 @@
 /**
  * The `linux-uno` state backend (capability track I): reads a live headless LibreOffice
- * Calc over Python-UNO, through `scripts/linux/calc_state.py`.
+ * Calc over Python-UNO, through `scripts/linux/calc_state.py`, and (`state_text`, i-v3) a
+ * live Writer document through `scripts/linux/writer_state.py`, on the same pipe and binding.
  *
  * Bound at construction to ONE trial's soffice (its UNO pipe name, set by the harness) and
  * to ONE document in it (its RuntimeUID, read by the harness right after the trial's
@@ -19,9 +20,12 @@ import type {
   RangeRead,
   SheetList,
   StateBackend,
+  TextRead,
+  TextWindow,
   UiTree,
   UiTreeLimits,
 } from "../backend.ts";
+import { TEXT_CAPS } from "../text-api.ts";
 
 export const STATE_READER_SCRIPT = resolve(
   import.meta.dirname,
@@ -33,6 +37,21 @@ export const STATE_READER_SCRIPT = resolve(
   "calc_state.py",
 );
 
+/**
+ * The Writer reader for `state_text` (i-v3, GitHub #942): the same harness-opened, read-only
+ * UNO pipe and the same document-uid binding as the Calc reader, a separate script so the
+ * Calc reader is unchanged.
+ */
+export const WRITER_READER_SCRIPT = resolve(
+  import.meta.dirname,
+  "..",
+  "..",
+  "..",
+  "scripts",
+  "linux",
+  "writer_state.py",
+);
+
 /** The caps the reader applies itself; the server re-checks them. */
 const READER_CAPS = {
   maxCells: STATE_CAPS.maxCells,
@@ -40,6 +59,14 @@ const READER_CAPS = {
   maxNameChars: STATE_CAPS.maxNameChars,
   maxSheets: STATE_CAPS.maxSheets,
   maxChildrenPerNode: STATE_CAPS.maxChildrenPerNode,
+};
+
+/** The `state_text` caps the Writer reader applies itself; the server re-checks them. */
+const WRITER_CAPS = {
+  maxTextChars: TEXT_CAPS.maxTextChars,
+  maxNameChars: TEXT_CAPS.maxNameChars,
+  maxTableCells: TEXT_CAPS.maxTableCells,
+  maxOutlineLevel: TEXT_CAPS.maxOutlineLevel,
 };
 
 /** UNO pipe names the harness may bind: no separators, so never a path. */
@@ -71,12 +98,15 @@ export function linuxUnoBackend(options: LinuxUnoBackendOptions): StateBackend {
   const python = options.python ?? process.env.MYCO_PYTHON ?? "python3";
   const timeoutMs = options.timeoutMs ?? 20_000;
 
-  function run<T>(request: Record<string, unknown>): Promise<BackendResult<T>> {
+  function run<T>(
+    request: Record<string, unknown>,
+    script: string = STATE_READER_SCRIPT,
+  ): Promise<BackendResult<T>> {
     return new Promise((done) => {
       const child = spawn(
         python,
         [
-          STATE_READER_SCRIPT,
+          script,
           "--pipe",
           options.pipe,
           "--uid",
@@ -146,5 +176,10 @@ export function linuxUnoBackend(options: LinuxUnoBackendOptions): StateBackend {
     documentStatus: () => run<DocumentStatus>({ op: "document_status" }),
     uiTree: (limits: UiTreeLimits) =>
       run<UiTree>({ op: "ui_tree", maxDepth: limits.maxDepth, maxNodes: limits.maxNodes }),
+    text: (window: TextWindow) =>
+      run<TextRead>(
+        { op: "text", from: window.from, maxBlocks: window.maxBlocks, textCaps: WRITER_CAPS },
+        WRITER_READER_SCRIPT,
+      ),
   };
 }

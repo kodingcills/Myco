@@ -43,7 +43,7 @@ point it elsewhere.
 
 ## What it reads, and what it never opens
 
-The server never opens a file. `src/state/{api,backend,server,cli}.ts` and
+The server never opens a file. `src/state/{api,text-api,backend,server,cli}.ts` and
 `linux/uno.ts` import no file-system API (`test/state/state-scope.test.ts`). The only
 state module that touches the file system is the harness's own live-session launcher. It
 makes a throwaway profile and clears a lock file. The reader script takes only `--pipe`
@@ -98,6 +98,32 @@ server is not the only channel. The boundary for these is the operating system: 
 Linux path the harness must keep the pristine fixture, the vault, the oracle config and
 other trials unreadable to the trial's soffice process. That isolation is not built yet
 (TO FILE). On the Windows VM path these files are not on the guest at all.
+
+### Writer documents (`state_text`, track I i-v3)
+
+`state_text` is served only on the `sheets+text` toolset (i-v3, #942). Its reader
+(`scripts/linux/writer_state.py`) keeps the Calc reader's rules: it only reads, takes only
+`--pipe` and `--uid`, and reads only the one text document whose `RuntimeUID` the harness
+bound. A second text document open, or another file in place of the trial's, gets
+`DOCUMENT_UNAVAILABLE`.
+
+It reports two document-wide flags on every call, scanned after the body is read. A place
+it cannot read fails the call (`BACKEND_ERROR`). The server refuses a reply without either
+flag and withholds while either is true:
+
+- `documentPathFunctions`: a text field anywhere in the document (body, headers, footers,
+  frames, notes) that shows the document's own location or runs code: a file-name,
+  template-name, macro or script field. Field results reach the body text, so this cuts the
+  source, as layer 1 does for Calc's `CELL` and `INFO`.
+- `documentForeignContent`: a section linked to another file (Insert > Section, Link) or by
+  DDE, a DDE or database field, or a DDE or database field master.
+
+Every returned string then goes through the same withheld-string, separator-insensitive and
+path-scrub layers as cell text. The same limits apply as for Calc: text the agent pastes in
+as plain content becomes the document's own. The boundary for that is the operating system,
+and, for the OSWorld grader's gold files, the withheld list that must cover every grader
+input dir (the i-v3 launch audit refuses a launch whose list does not). The real-Writer
+test is `test/linux/writer-state-e2e.test.ts`.
 
 ### Host paths
 

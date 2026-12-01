@@ -133,6 +133,12 @@ export const MYCO_STATE_MCP_TOOLS: Readonly<Record<string, ToolClass>> = {
   state_read_range: { reach: "app-state", note: "bounded cell read of the trial's open document" },
   state_document_status: { reach: "app-state", note: "the trial's open document's save state" },
   state_ui_tree: { reach: "app-state", note: "bounded a11y tree of the trial's app window" },
+  // i-v3 (#942): served only by a server launched with MYCO_STATE_TOOLSET=sheets+text; the
+  // launch audit refuses a grant of it without that binding, and the binding without it.
+  state_text: {
+    reach: "app-state",
+    note: "bounded body text and structure of the trial's open text document",
+  },
 };
 
 export const STATE_SERVER_NAME = "myco-state";
@@ -148,12 +154,33 @@ export const MYCO_STATE_PIPE_ENV = "MYCO_STATE_UNO_PIPE";
 export const MYCO_STATE_DOC_ENV = "MYCO_STATE_DOC_UID";
 /** The env var listing the host paths no state reply may contain (`STATE_ENV.withheld`). */
 export const MYCO_STATE_WITHHELD_ENV = "MYCO_STATE_WITHHELD";
+/**
+ * The env var choosing the server's toolset (`STATE_ENV.toolset`): absent or `sheets` serves
+ * the four Calc tools, `sheets+text` adds `state_text` (i-v3, #942).
+ */
+export const MYCO_STATE_TOOLSET_ENV = "MYCO_STATE_TOOLSET";
+/**
+ * Each toolset value and the `myco-state` tools it serves (`STATE_TOOLSETS` in
+ * src/state/text-api.ts, spelled here because no state module imports integrity code;
+ * test/state/state-text.test.ts holds the two to one table).
+ */
+export const MYCO_STATE_TOOLSETS: Readonly<Record<string, readonly string[]>> = {
+  sheets: ["state_list_sheets", "state_read_range", "state_document_status", "state_ui_tree"],
+  "sheets+text": [
+    "state_list_sheets",
+    "state_read_range",
+    "state_document_status",
+    "state_ui_tree",
+    "state_text",
+  ],
+};
 /** The only env keys a `myco-state` server may be launched with. */
 export const MYCO_STATE_ENV_KEYS: readonly string[] = [
   MYCO_STATE_RUN_ENV,
   MYCO_STATE_PIPE_ENV,
   MYCO_STATE_DOC_ENV,
   MYCO_STATE_WITHHELD_ENV,
+  MYCO_STATE_TOOLSET_ENV,
   "MYCO_PYTHON",
 ];
 

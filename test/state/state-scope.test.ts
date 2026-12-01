@@ -122,8 +122,9 @@ describe("planted markers never reach a state tool's output", () => {
   });
 });
 
-describe("the reader script only reads", () => {
-  const reader = readFileSync(join(ROOT, "scripts", "linux", "calc_state.py"), "utf8");
+// The Calc reader, and the Writer reader for `state_text` (i-v3, #942), under the same rules.
+describe.each(["calc_state.py", "writer_state.py"])("the reader script %s only reads", (file) => {
+  const reader = readFileSync(join(ROOT, "scripts", "linux", file), "utf8");
   const code = reader
     .split("\n")
     .filter((l) => !/^\s*#/.test(l))
@@ -157,7 +158,7 @@ describe("the reader script only reads", () => {
 });
 
 describe("state modules are file-free", () => {
-  const files = ["api.ts", "backend.ts", "server.ts", "cli.ts", "linux/uno.ts"];
+  const files = ["api.ts", "text-api.ts", "backend.ts", "server.ts", "cli.ts", "linux/uno.ts"];
   it.each(files)("src/state/%s imports no file-system API", (file) => {
     const src = readFileSync(join(ROOT, "src", "state", file), "utf8");
     expect(src).not.toMatch(

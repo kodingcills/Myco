@@ -226,6 +226,8 @@ describe("scanPreregFreeze on a throwaway git repository (no real run data exist
 /** Each track's own pre-registration hash rule, by pre-registration file. */
 const HASHERS: Record<string, (parsed: unknown) => string> = {
   "docs/product/capability-prereg/i-v1/prereg.json": iHash,
+  // i-v3 (#942) uses i-v1's canonical-JSON rule.
+  "docs/product/capability-prereg/i-v3/prereg.json": iHash,
   "docs/product/capability-prereg/j-v1/prereg.json": jHash,
   "docs/product/capability-prereg/k-v1/prereg.json": (p) => kHash(p as Record<string, unknown>),
   "docs/product/capability-prereg/m-v1/prereg.json": mHash,
@@ -271,6 +273,10 @@ describe("the real repository", () => {
       expect(fn, path).toBeDefined();
       expect(fn?.(readJson(path)), path).toBe(hash);
     }
+    const iV3 = "docs/product/capability-prereg/i-v3/prereg.json";
+    expect(HASHERS[iV3]?.(readJson(iV3)), iV3).toBe(
+      readFileSync(join(ROOT, "docs/product/capability-prereg/i-v3/prereg.sha256"), "utf8").trim(),
+    );
   });
 
   it("no committed run data references a pre-registration that was edited after it", () => {
