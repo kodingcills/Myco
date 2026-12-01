@@ -78,7 +78,7 @@
       "modules": [
         {
           "path": "src/capability/analysis-guard.ts",
-          "sha256": "0cd2ade9e1a3cc1452ecbb4318cd6a211f689eb9e9b940e97fa2f4f7d71110d1"
+          "sha256": "4778b9d8c06d954396b7b013eca383ee3a9d221983a52ead8f2a230d5437005a"
         },
         {
           "path": "src/plugins/byo-v1/analysis.ts",
@@ -166,5 +166,5 @@
       "Proposed here: crash-as-catch is planted twice (crash and timeout), so the bad-plugin count is 11, not 10."
     ]
   },
-  "preregSha256": "c1c3b81249f242fefc8125dce46911308ff3e512ffd385ac6e9373848f97955c"
+  "preregSha256": "0fa53298ae4448df63a1fd931c6e60b2b1fc0ec0a94ba481c5bf9551799af144"
 }
