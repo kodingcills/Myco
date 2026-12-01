@@ -726,7 +726,11 @@ describe("G2: no switch that is not ambient (#936 round 3): no module state, no 
  *   `callee(Name)`, `for (… of Name)`, or otherwise the kind of its parent node (so a new shape
  *   such as `rowCounts.countAll` or `PENDING_LIST_FIELDS.includes` is a new line, but a further
  *   use in a listed shape is not: one more `String(…)` that changes a result, the verdict's X3
- *   and X4 on PR #1033, passes G5 and is caught only by the SHA-256 pins);
+ *   and X4 on PR #1033, passes G5 and is caught only by the SHA-256 pins). Here "a global" means
+ *   a free name that is not module-level AND is not declared as a parameter or local by ANY
+ *   function in the file: names are read file-wide, not by scope, so a free global spelled like
+ *   any function's parameter or local (the round-3 verdict's Z1 and Z2 on PR #1033,
+ *   `typeof key`) is not listed by G5 and is caught only by the SHA-256 pins;
  * - every member read written as a property or element access, by the function it sits in, and
  *   also counted per function (PR #1009 rounds 1 and 2);
  * - every parameter and local declaration, and every nested function declaration and named
@@ -1060,7 +1064,7 @@ describe("G5: the guard's read surface, from its source: a tripwire for the form
     expect(members.length).toBeGreaterThan(40);
   });
 
-  it("no local name shadows a module-level name (so the name-based reading is sound)", () => {
+  it("no local name shadows a module-level name (names are read file-wide, not by scope: a free global spelled like any function's local is not seen by G5; the SHA-256 pins catch it)", () => {
     expect([...locals].filter((n) => moduleNames.has(n))).toEqual([]);
   });
 
@@ -1072,7 +1076,7 @@ describe("G5: the guard's read surface, from its source: a tripwire for the form
     expect(uniq(moduleUses)).toEqual(EXPECTED_MODULE_USES);
   });
 
-  it("globals (identifier escapes resolved) are read only as these five built-ins and the value undefined, in these distinct shapes (not counted; a further use in a listed shape is no new line)", () => {
+  it("free names that are not module-level and that no function in the file declares (identifier escapes resolved) are only these five built-ins and the value undefined, in these distinct shapes (not counted; a further use in a listed shape is no new line; a global spelled like any function's parameter or local is not seen here, and the SHA-256 pins catch it)", () => {
     expect(uniq(globalUses)).toEqual(EXPECTED_GLOBAL_USES);
   });
 
@@ -1339,7 +1343,11 @@ const EXPECTED_MODULE_USES: string[] = [
   "for (… of PENDING_LIST_FIELDS)",
   "list.map(describePending)",
 ].sort();
-/** G5: the distinct shapes (not counted) in which a global is used. */
+/**
+ * G5: the distinct shapes (not counted) in which a free name that is not module-level and that no
+ * function in the file declares as a parameter or local (a built-in) is used. A global spelled like
+ * any function's parameter or local is not listed here; the SHA-256 pins catch it.
+ */
 const EXPECTED_GLOBAL_USES: string[] = [
   "Array.isArray",
   "JSON.stringify",
