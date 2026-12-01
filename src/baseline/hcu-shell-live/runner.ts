@@ -11,7 +11,10 @@
  *  - **A durable ledger** (`ledger.jsonl`, fsync'd appends): a header (plan hash, simulated or
  *    live), then per trial `start` and `decided` / `failed`, and a final `halt` or `abort`.
  *    Resume (`resume: true`) skips decided trials and refuses a ledger written for another
- *    plan or the other mode (simulated rows never enter a live run, or the reverse).
+ *    plan or the other mode (simulated rows never enter a live run, or the reverse). A torn
+ *    last line (a crash mid-append, no trailing newline) is dropped on read, and the next
+ *    append first closes it with a `torn-previous-line` marker, as `src/pilot/ledger.ts` does
+ *    (#608 F1): the torn bytes stay where they are, and no later record is glued onto them.
  *  - **Pacing, the myco-gate arm's (#598, `DEFAULT_PACING`).** One trial at a time, trial
  *    starts 90 s apart, a 1800 s deadline per trial attempt (reset, agent, capture), the host
  *    load gate (no attempt starts at host 1-minute load >= 10, `LOAD_GATE` of the M2 evidence
@@ -42,10 +45,12 @@ import {
   closeSync,
   copyFileSync,
   existsSync,
+  fstatSync,
   fsyncSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   renameSync,
   writeFileSync,
   writeSync,
@@ -336,31 +341,71 @@ type LedgerRecord =
   | { type: "abort"; code: string; trialKey: string; at: number }
   | { type: "pause"; code: string; trialKey: string | null; at: number };
 
-/** Append one ledger line and fsync it: a decided trial survives a crash right after. */
+/**
+ * The line that closes a torn last line (#608 F1, as `src/pilot/ledger.ts`). It is not a
+ * ledger record: `readLedger` skips it and never returns it.
+ */
+const TORN_MARKER_TYPE = "torn-previous-line";
+
+/**
+ * Append one ledger line and fsync it: a decided trial survives a crash right after. When the
+ * file ends mid-line (a crash mid-append), the torn line is closed first with a newline and a
+ * `torn-previous-line` marker, in the same write; the torn bytes are never rewritten (#608 F1).
+ */
 function appendDurable(path: string, record: LedgerRecord): void {
-  const fd = openSync(path, "a");
+  const fd = openSync(path, "a+");
   try {
-    writeSync(fd, `${JSON.stringify(record)}\n`);
+    const size = fstatSync(fd).size;
+    let close = "";
+    if (size > 0) {
+      const last = Buffer.alloc(1);
+      readSync(fd, last, 0, 1, size - 1);
+      // The marker's time is the record's own (the run's injected `now()`); a header has none.
+      const at = "at" in record ? record.at : Date.now();
+      if (last[0] !== 0x0a) close = `\n${JSON.stringify({ type: TORN_MARKER_TYPE, at })}\n`;
+    }
+    writeSync(fd, `${close}${JSON.stringify(record)}\n`);
     fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
 }
 
+/**
+ * The ledger's records, in file order. A line that is not JSON is accepted only as a torn
+ * write: the file's last line with no trailing newline, or a line closed by the
+ * `torn-previous-line` marker right after it (#608 F1). Anything else is `ledger-corrupt`.
+ */
 export function readLedger(outDir: string): LedgerRecord[] {
   const path = join(outDir, LEDGER_FILE);
   if (!existsSync(path)) return [];
-  const lines = readFileSync(path, "utf8").split("\n");
+  const text = readFileSync(path, "utf8");
+  const torn = text.length > 0 && !text.endsWith("\n");
+  const lines = text.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  const isMarker = (line: string | undefined): boolean => {
+    if (line === undefined) return false;
+    try {
+      const v = JSON.parse(line) as unknown;
+      return (
+        v !== null && typeof v === "object" && (v as { type?: unknown }).type === TORN_MARKER_TYPE
+      );
+    } catch {
+      return false;
+    }
+  };
   const out: LedgerRecord[] = [];
   for (const [i, line] of lines.entries()) {
     if (line.trim() === "") continue;
+    let parsed: unknown;
     try {
-      out.push(JSON.parse(line) as LedgerRecord);
+      parsed = JSON.parse(line) as unknown;
     } catch {
-      // A torn final line (crash mid-append) is dropped; anything earlier is corruption.
-      if (i === lines.length - 1 || lines.slice(i + 1).every((l) => l.trim() === "")) continue;
+      if ((i === lines.length - 1 && torn) || isMarker(lines[i + 1])) continue;
       throw new HcuRunRefusal("ledger-corrupt", `${path} line ${i + 1} is not JSON`);
     }
+    if (isMarker(line)) continue;
+    out.push(parsed as LedgerRecord);
   }
   return out;
 }
