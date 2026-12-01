@@ -1103,7 +1103,8 @@ CHECK_JOB_KEYS = {
     "if": "${{ !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.mode != 'affected') }}",
     "strategy": {"fail-fast": False, "matrix": {"os": ["ubuntu-latest"]}},
     "runs-on": "${{ matrix.os }}",
-    "timeout-minutes": 15,
+    # #1029: 25 so the pc-v1 R5 shards fit; the macOS shards keep their own value.
+    "timeout-minutes": 25,
     # #715: the one job-level env, exactly; no other variable can join it unseen.
     "env": {"PLAYWRIGHT_BROWSERS_PATH": BROWSERS_PATH},
 }

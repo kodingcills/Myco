@@ -9,6 +9,7 @@ import {
   LEAD_RULING_PENDING,
   mcnemarOneSided,
   NOT_EVIDENCE_LABEL,
+  NOT_REAL_LABEL,
   R_ARM,
   R_ARMS,
   type RAnalysis,
@@ -86,6 +87,140 @@ describe("run order (assignment seed)", () => {
     }
     expect([...orders.values()]).toEqual([5, 5, 5, 5, 5, 5]);
     expect([...rV1Schedule(`${seed}x`, ids).entries()]).not.toEqual([...a.entries()]);
+  });
+});
+
+describe("#936: only rows with the positive provenance real ever count", () => {
+  // With C1, so the secondary comparison is computed and its withholding is observable.
+  const winning = () =>
+    buildPack({ ruled: true, planner: MODEL, outcome: discordant(8, 1, 3), withC1: true });
+  it("control: the winning evidence pack, declared real, is shown", () => {
+    expect(analysed(run(winning())).barShown).toBe(true);
+  });
+  it("a trial or grade row whose provenance is absent, false or unknown is never shown", () => {
+    for (const edit of [
+      (r: Record<string, unknown>) => {
+        const { provenance: _p, ...rest } = r;
+        return rest;
+      },
+      (r: Record<string, unknown>) => ({ ...r, provenance: false }),
+      (r: Record<string, unknown>) => ({ ...r, provenance: "scripted" }),
+    ]) {
+      const b = winning();
+      const grades = b.grades.map((g, i) => (i === 0 ? edit(g) : g));
+      const r = run({ ...b, grades });
+      expect(r.status === "analysed" && r.barShown).toBe(false);
+      const t = winning();
+      const trials = t.trials.map((x, i) =>
+        i === 0 ? edit(x as unknown as Record<string, unknown>) : x,
+      ) as RTrialRow[];
+      const rt = run({ ...t, trials });
+      expect(rt.status === "analysed" && rt.barShown).toBe(false);
+    }
+  });
+  it("a pack not declared a measured real file is never shown", () => {
+    for (const over of [
+      { simulated: true },
+      { simulated: undefined },
+      { provenance: "simulated" },
+      { provenance: undefined },
+    ]) {
+      const b = winning();
+      const r = run({ ...b, pack: { ...b.pack, ...over } as typeof b.pack });
+      expect(r.status === "analysed" && r.barShown, JSON.stringify(over)).toBe(false);
+      expect(r.status === "analysed" && r.reading).not.toMatch(/PROVENANCE_NOT_REAL/);
+    }
+  });
+  it("#936 round 3: a pack the guard does not count is a labelled SIMULATED diagnostic in every field, never evidence", () => {
+    const control = analysed(run(winning()));
+    // The fixture computes a winning primary and a C1 comparison, so withholding is observable.
+    expect(control.primary?.shown).toBe(true);
+    expect(control.secondary.vsC1).not.toBeNull();
+    for (const over of [
+      { simulated: true },
+      { simulated: undefined },
+      { provenance: "simulated" },
+      { provenance: undefined },
+    ]) {
+      const b = winning();
+      const why = JSON.stringify(over);
+      const r = analysed(run({ ...b, pack: { ...b.pack, ...over } as typeof b.pack }));
+      expect(r.evidence, why).toBe(false);
+      expect(r.label, why).toBe(SIMULATED_LABEL);
+      expect(r.barShown, why).toBe(false);
+      expect(r.primary?.shown, why).toBe(false);
+      expect(r.secondary.vsC1?.shown, why).toBe(false);
+      for (const reading of [r.reading, r.primary?.reading, r.secondary.vsC1?.reading]) {
+        expect(reading, why).toMatch(/^SIMULATED: plumbing only/);
+        expect(reading, why).toMatch(/; SIMULATED: pack 0 is not a measured scripted or real/);
+        expect(reading, why).not.toMatch(/^shown|\bshown:/);
+      }
+    }
+  });
+  it("#936 round 3: a row the guard does not count is refused or reported SIMULATED in every field, never evidence", () => {
+    for (const edit of [
+      (r: Record<string, unknown>) => {
+        const { provenance: _p, ...rest } = r;
+        return rest;
+      },
+      (r: Record<string, unknown>) => ({ ...r, provenance: false }),
+      (r: Record<string, unknown>) => ({ ...r, provenance: "simulated" }),
+      (r: Record<string, unknown>) => ({ ...r, provenance: "scripted" }),
+    ]) {
+      for (const which of ["trials", "grades"] as const) {
+        const b = winning();
+        const rows = (b[which] as unknown as Record<string, unknown>[]).map((x, i) =>
+          i === 0 ? edit(x) : x,
+        );
+        const r = run({ ...b, [which]: rows } as Built);
+        const why = `${which} ${edit.toString()}`;
+        if (r.status === "refused") {
+          expect(r.codes.length, why).toBeGreaterThan(0);
+          continue;
+        }
+        expect(r.evidence, why).toBe(false);
+        expect(r.label, why).toBe(SIMULATED_LABEL);
+        expect(r.barShown, why).toBe(false);
+        expect(r.primary?.shown, why).toBe(false);
+        expect(r.secondary.vsC1?.shown, why).toBe(false);
+        expect(r.reading, why).toMatch(/; SIMULATED: 1 row\(s\) without a measured/);
+      }
+    }
+  });
+  it("#936 round 3: at least one row edit is analysed (not refused), so the SIMULATED report is exercised", () => {
+    const b = winning();
+    const grades = (b.grades as unknown as Record<string, unknown>[]).map((g, i) => {
+      if (i !== 0) return g;
+      const { provenance: _p, ...rest } = g;
+      return rest;
+    });
+    const r = analysed(run({ ...b, grades } as unknown as Built));
+    expect(r.evidence).toBe(false);
+    expect(r.label).toBe(SIMULATED_LABEL);
+    expect(r.primary?.shown).toBe(false);
+  });
+  it("#936 round 2: a pack and every trial and grade row all 'scripted' is never shown; only 'real' counts on R", () => {
+    const b = winning();
+    const s = <T>(r: T): T => ({ ...r, provenance: "scripted" });
+    const r = analysed(
+      run({
+        ...b,
+        pack: s(b.pack),
+        trials: b.trials.map(s),
+        grades: b.grades.map(s),
+      }),
+    );
+    expect(r.barShown).toBe(false);
+    expect(r.reading).toMatch(
+      /not shown: PROVENANCE_NOT_REAL: the pack declares provenance "scripted"$/,
+    );
+    // #936 round 3: not evidence in any field, and every comparison is withheld.
+    expect(r.evidence).toBe(false);
+    expect(r.label).toBe(NOT_REAL_LABEL);
+    expect(r.primary?.shown).toBe(false);
+    expect(r.primary?.reading).toMatch(/^PROVENANCE_NOT_REAL: .*computed, not a result/);
+    expect(r.secondary.vsC1?.shown).toBe(false);
+    expect(r.secondary.vsC1?.reading).toMatch(/^PROVENANCE_NOT_REAL: /);
   });
 });
 
