@@ -27,8 +27,12 @@ const sha256 = (d: string | Uint8Array) => createHash("sha256").update(d).digest
 const raw = readFileSync(join(ROOT, V_PREREG_PATH), "utf8");
 const prereg = JSON.parse(raw) as VPreregFile & Record<string, unknown>;
 
-/** The v-v1 pre-registration hash. Packs record it; it changes only with a new version. */
-const V_V1_PREREG_HASH = "d3f4960e53f593b33d94f4812d8eea2d07ccec526bdfd46ddc9b481e4f624bf7";
+/**
+ * The v-v1 pre-registration hash. Packs record it; after the first run it changes only with a
+ * new version. (Re-pinned before any run, with no run data, for the shared guard fixes #936
+ * and #1004.)
+ */
+const V_V1_PREREG_HASH = "a19a73d3ff5d2e574c9308505449a42df5cf4e9ded5917142592c27171ae4565";
 
 const temps: string[] = [];
 afterAll(() => {
@@ -224,6 +228,8 @@ describe("scripts/orch-v-bar.ts", () => {
           arm,
           taskId,
           simulated,
+          // A measured real row (#936): V names SIMULATED for any other (#1004).
+          provenance: "real",
           modelId: prereg.modelId,
           claim: ok ? ("done" as const) : ("not-done" as const),
           parts: (loaded.tasks.get(taskId) ?? []).map((partId) => ({
@@ -253,6 +259,8 @@ describe("scripts/orch-v-bar.ts", () => {
   };
 
   const COMMIT = "f".repeat(40);
+  /** A measured real pack file (#936); without it V names SIMULATED on every path (#1004). */
+  const REAL = { simulated: false, provenance: "real" } as const;
 
   it("a winning pack under the committed (unratified) pre-registration is NOT shown: LEAD_RULING_PENDING, exit 3, numbers printed", {
     timeout: 60_000,
@@ -262,6 +270,7 @@ describe("scripts/orch-v-bar.ts", () => {
     const r = run({
       preregHash: V_V1_PREREG_HASH,
       preregCommit: head.stdout.trim(),
+      ...REAL,
       rows: rows(false),
     });
     // Exit 3 (#652 rule 1): a lead ruling is pending, so the analysis never exits 0.
@@ -276,6 +285,20 @@ describe("scripts/orch-v-bar.ts", () => {
     expect(out.decision).toBe("not-shown");
     expect(out.reasons).toEqual(["LEAD_RULING_PENDING"]);
     expect(out.primary).toMatchObject({ treatmentOnly: 10, discordant: 10 });
+    // #1004 (PR #1009 round 1 D2): the same pack declared simulated names SIMULATED beside
+    // LEAD_RULING_PENDING; the pending ruling no longer hides it.
+    const sim = run({
+      preregHash: V_V1_PREREG_HASH,
+      preregCommit: head.stdout.trim(),
+      ...REAL,
+      simulated: true,
+      rows: rows(false),
+    });
+    expect(sim.status, sim.stderr).toBe(3);
+    const simOut = JSON.parse(sim.stdout) as { decision: string; reasons: string[] };
+    expect(simOut.decision).toBe("not-shown");
+    expect(simOut.reasons[0]).toBe("LEAD_RULING_PENDING");
+    expect(simOut.reasons.some((x) => x.startsWith("SIMULATED: pack 0"))).toBe(true);
   });
 
   it("refuses a pack with another hash, and a simulated pack: exit 2", { timeout: 60_000 }, () => {
@@ -286,7 +309,12 @@ describe("scripts/orch-v-bar.ts", () => {
     expect(simulated.status).toBe(2);
     expect(JSON.parse(simulated.stdout).decision).toBe("refused");
     // The shared guard (#652): a real pack recorded at a commit git does not have is refused.
-    const orphan = run({ preregHash: V_V1_PREREG_HASH, preregCommit: COMMIT, rows: rows(false) });
+    const orphan = run({
+      preregHash: V_V1_PREREG_HASH,
+      preregCommit: COMMIT,
+      ...REAL,
+      rows: rows(false),
+    });
     expect(orphan.status).toBe(2);
     expect(JSON.parse(orphan.stdout)).toMatchObject({
       decision: "refused",
