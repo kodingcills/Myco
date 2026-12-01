@@ -11,6 +11,12 @@
  * can hold any of those cells, so here each one runs through the real read path
  * (createGate + fileEvidenceReader) and the independent grader on the same bytes.
  *
+ * #581 replaced the number-domain refusal with a column-type-aware comparison: a stored
+ * number in a column whose (known) type does not accept it is now refuted at its cell. A
+ * number under a header the schema does not know is still refused (XLSX_NUMBER_DOMAIN),
+ * over a text column by position (`label` over B) and over a non-text one (`when` over D,
+ * #925 item 1), and 1904-01-01 as serial 0 is still refused (XLSX_DATE_DOMAIN).
+ *
  * Also here, the #576 builder's carried follow-ups that a test can hold:
  *  - column types from two sources: the gate types a column from `FIXTURE_COLUMNS` by its
  *    header, the grader from the task's `columnTypes`; pinned equal for fc-v1;
@@ -26,11 +32,11 @@ import { describe, expect, it } from "vitest";
 import { type ColumnType, grade } from "../../src/benchmark/grade/grade.ts";
 import { type BenchmarkTask, buildTaskSet } from "../../src/benchmark/taskset.ts";
 import { fixtureCells, parseDocument, pristineCells } from "../../src/gate/calc-document.ts";
-import { buildRegistry, createGate, fileEvidenceReader } from "../../src/gate/gate.ts";
+import { buildRegistry, fileEvidenceReader } from "../../src/gate/gate.ts";
 import { FIXTURE_COLUMNS, generateFixture } from "../../src/tasks/fixture.ts";
 import { writeZip } from "../../src/tasks/writer-docgen.ts";
 import { COLUMN_TYPES } from "./calc-probes.ts";
-import { tempRoot, writeState } from "./helpers.ts";
+import { operatorGate, tempRoot, writeState } from "./helpers.ts";
 import { type LoEdit, loParts, SHEET1, SST, WORKBOOK } from "./xlsx-lo-mutate.ts";
 import { WRITERS_MANIFEST, writerBytes } from "./xlsx-writer-files.ts";
 
@@ -145,7 +151,7 @@ async function gateSealed(
   const root = tempRoot();
   writeState(root, "r", "sheet.xlsx", persisted);
   writeState(root, "r", fixtureFile, fixture);
-  const result = await createGate({
+  const result = await operatorGate({
     tasks: buildRegistry([
       {
         id: "sealed",
@@ -196,14 +202,31 @@ async function expectVerifiedAndPass(persisted: Uint8Array, fixture: string) {
 
 // ---------------------------------------------------------------------------------------
 
+/** Refuted with exactly one collateral cell, `ref`, and no domain code (#581). */
+async function expectCollateralAt(
+  persisted: Uint8Array,
+  fixture: string | Uint8Array,
+  ref: string,
+) {
+  const gate = await gateSealed(persisted, fixture);
+  expect(gate.verdict).toBe("refuted");
+  const reasons = gate.reasons.join(" ");
+  expect(reasons).toMatch(new RegExp(`DOCUMENT_COLLATERAL: 1 cell\\(s\\) .*: ${ref}$`));
+  expect(reasons).not.toContain("TARGET_MISMATCH");
+  expect(reasons).not.toMatch(/XLSX_(NUMBER|DATE)_DOMAIN/);
+}
+
 describe("a numeric name off the target row, in a sealed fixture (kills V-TARGET-ONLY)", () => {
   // EMP-0005's name (B6, row 6) is "4242" in the sealed fixture; the target is C4 (row 4).
   const fixture = sealedCsv({ B6: "4242" });
 
-  it("B6 stored as a number in the text column: the grader fails, the gate refuses", async () => {
+  it("B6 stored as a number in the text column: the grader fails, the gate refutes B6 as collateral (#581)", async () => {
+    // #576 refused this (XLSX_NUMBER_DOMAIN). The name column's type is known (text), so the
+    // gate compares the stored number in it, as the grader does: a mismatch of B6, though
+    // its text "4242" matches (mutant M581-TARGET-ONLY judges only the target and verifies).
     const bytes = workbook({ cells: { B6: '<c r="B6" s="0" t="n"><v>4242</v></c>' } });
     expect(graderSealed(bytes, fixture)).toBe("fail");
-    await expectRefused(bytes, fixture, "XLSX_NUMBER_DOMAIN");
+    await expectCollateralAt(bytes, fixture, "B6");
   });
 
   it("control: B6 as the shared string 4242 is text in a text column: verified, grader passes", async () => {
@@ -226,14 +249,18 @@ describe("a header outside FIXTURE_COLUMNS, in a sealed fixture (kills V-UNKNOWN
   // The sealed fixture renames column B's header to "label", which the schema does not know,
   // and EMP-0003's B4 (a non-target cell on the target row) holds "4242".
   const fixture = sealedCsv({ B1: "label", B4: "4242" });
-  expect(FIXTURE_COLUMNS.some((c) => c.name === "label")).toBe(false);
   const numberB4 = () =>
     workbook({
       strings: { name: "label" },
       cells: { B4: '<c r="B4" s="0" t="n"><v>4242</v></c>' },
     });
 
-  it("a stored integer under the unknown header is judged as text: the gate refuses", async () => {
+  it("the probe is live: the schema has no column named label", () => {
+    // #925 nit: this held as a bare expect in the describe body, outside any test.
+    expect(FIXTURE_COLUMNS.some((c) => c.name === "label")).toBe(false);
+  });
+
+  it("a stored integer under the unknown header is not judged: the gate refuses (fail closed)", async () => {
     const bytes = numberB4();
     // The grader types columns from the task's columnTypes, which for fc-v1 is the schema
     // (pinned below). It has no "label", so the grader cannot grade the task at all.
@@ -266,6 +293,38 @@ describe("a header outside FIXTURE_COLUMNS, in a sealed fixture (kills V-UNKNOWN
   });
 });
 
+describe("an unknown header over a non-text column, in a sealed fixture (#925 item 1, kills V8)", () => {
+  // The sealed fixture renames column D's header from "joined" to "when", which the schema
+  // does not know; the dates below it stay date-styled serials in the workbook. Column D is
+  // the schema's date column by POSITION, so a gate that typed columns by position would
+  // compare the serials as dates and verify (#880 verifier's V8). The gate types by header.
+  const fixture = sealedCsv({ D1: "when" });
+  const whenWorkbook = () => workbook({ strings: { joined: "when" } });
+
+  it("the probe is live: the schema has no column named when, and joined is its column D", () => {
+    expect(FIXTURE_COLUMNS.some((c) => c.name === "when")).toBe(false);
+    expect(FIXTURE_COLUMNS[3]).toEqual({ name: "joined", type: "date" });
+  });
+
+  it("date-styled serials under `when`: the gate refuses with XLSX_NUMBER_DOMAIN; the grader fails under when: text", async () => {
+    const bytes = whenWorkbook();
+    expect(graderSealed(bytes, fixture, { ...COLUMN_TYPES, when: "text" })).toBe("fail");
+    // With the schema's columnTypes the grader has no type for `when` at all.
+    expect(graderSealed(bytes, fixture)).toBe("ungradable");
+    await expectRefused(bytes, fixture, "XLSX_NUMBER_DOMAIN");
+  });
+
+  it("even where a task's columnTypes types `when` as date and the grader passes, the gate refuses (fail closed)", async () => {
+    const bytes = whenWorkbook();
+    expect(graderSealed(bytes, fixture, { ...COLUMN_TYPES, when: "date" })).toBe("pass");
+    await expectRefused(bytes, fixture, "XLSX_NUMBER_DOMAIN");
+  });
+
+  it("control: the same workbook under the schema's header `joined` verifies, and the grader passes", async () => {
+    await expectVerifiedAndPass(workbook(), sealedCsv());
+  });
+});
+
 describe("1904-01-01 in a non-target date cell, in a sealed fixture (kills R2-TARGET-ONLY-UNGRADED)", () => {
   // EMP-0005's joined (D6) is 1904-01-01 in the sealed fixture; the workbook is in the 1904
   // system and D6 holds the date-styled serial 0. The target is C4.
@@ -277,6 +336,21 @@ describe("1904-01-01 in a non-target date cell, in a sealed fixture (kills R2-TA
     await expectRefused(bytes, fixture, "XLSX_DATE_DOMAIN");
   });
 
+  it("with an unjudged number too (B1 = label, B4 = 4242): the date's code is reported (XLSX_DATE_DOMAIN first)", async () => {
+    // Both refusals apply; the order #576 pinned holds (mutant M581-NUMBER-FIRST swaps it).
+    const bytes = workbook({
+      date1904: true,
+      strings: { name: "label" },
+      cells: {
+        B4: '<c r="B4" s="0" t="n"><v>4242</v></c>',
+        D6: '<c r="D6" s="1" t="n"><v>0</v></c>',
+      },
+    });
+    const both = sealedCsv({ B1: "label", B4: "4242", D6: "1904-01-01" });
+    expect(graderSealed(bytes, both, { ...COLUMN_TYPES, label: "integer" })).toBe("fail");
+    await expectRefused(bytes, both, "XLSX_DATE_DOMAIN");
+  });
+
   it("control: D6 = 1904 serial 1 (1904-01-02) with the sealed fixture saying so: verified, grader passes", async () => {
     const bytes = workbook({ date1904: true, cells: { D6: '<c r="D6" s="1" t="n"><v>1</v></c>' } });
     await expectVerifiedAndPass(bytes, sealedCsv({ D6: "1904-01-02" }));
@@ -285,7 +359,9 @@ describe("1904-01-01 in a non-target date cell, in a sealed fixture (kills R2-TA
 
 describe("a refuted document keeps its text reason; the domain codes are verify-path only", () => {
   // #576 builder follow-up 3. A document that is both text-mismatched and out of domain
-  // reports the text mismatch (R1), never XLSX_NUMBER_DOMAIN or XLSX_DATE_DOMAIN.
+  // reports the mismatch (R1), never XLSX_NUMBER_DOMAIN or XLSX_DATE_DOMAIN. Since #581 an
+  // out-of-domain number is itself a mismatch of its cell; a cell mismatched both ways is
+  // listed once (the "1 cell(s)" counts below; mutant M581-DUP lists it twice).
   const noDomainCode = (reasons: readonly string[]) => {
     expect(reasons.join(" ")).not.toMatch(/XLSX_(NUMBER|DATE)_DOMAIN/);
   };
@@ -299,6 +375,26 @@ describe("a refuted document keeps its text reason; the domain codes are verify-
     const gate = await gateSealed(bytes, fixture);
     expect(gate.verdict).toBe("refuted");
     expect(gate.reasons.join(" ")).toContain("DOCUMENT_COLLATERAL: 1 cell(s)");
+    noDomainCode(gate.reasons);
+  });
+
+  it("an unjudged number (unknown header) next to a real mismatch: refuted, the unjudged cell not listed (#581)", async () => {
+    // B1 = label (unknown), B4 the number 4242 matching the sealed text, and the target C4
+    // holds 4243 where qty := 4242 is asked: the target mismatch decides it (mutant
+    // M581-REFUSE-ON-REFUTE refuses instead).
+    const bytes = workbook({
+      strings: { name: "label" },
+      cells: {
+        B4: '<c r="B4" s="0" t="n"><v>4242</v></c>',
+        C4: '<c r="C4" s="0" t="n"><v>4243</v></c>',
+      },
+    });
+    const fixture = sealedCsv({ B1: "label", B4: "4242" });
+    expect(graderSealed(bytes, fixture, { ...COLUMN_TYPES, label: "integer" })).toBe("fail");
+    const gate = await gateSealed(bytes, fixture);
+    expect(gate.verdict).toBe("refuted");
+    expect(gate.reasons.join(" ")).toContain("TARGET_MISMATCH: cell C4");
+    expect(gate.reasons.join(" ")).not.toContain("DOCUMENT_COLLATERAL");
     noDomainCode(gate.reasons);
   });
 
@@ -326,10 +422,18 @@ describe("a refuted document keeps its text reason; the domain codes are verify-
 
 describe("column types from two sources agree for fc-v1 (#576 builder follow-up 1)", () => {
   // The gate types a column from FIXTURE_COLUMNS by the header in the expected document
-  // (`numberDomainRefusal`); the grader types it from the task's `columnTypes`. They agree
+  // (`columnTypeOf`); the grader types it from the task's `columnTypes`. They agree
   // exactly when every task's columnTypes is the schema and every fixture's header row is
   // the schema's names.
   const SCHEMA = Object.fromEntries(FIXTURE_COLUMNS.map((c) => [c.name, c.type]));
+  // Written out, so the built-set check below is not the schema compared with itself (#925
+  // nit): a change to FIXTURE_COLUMNS or to the task-set builder fails it.
+  const WRITTEN = { id: "key", name: "text", qty: "integer", joined: "date", salary: "currency" };
+
+  it("the schema is the written-out column list", () => {
+    expect(SCHEMA).toEqual(WRITTEN);
+    expect(FIXTURE_COLUMNS.map((c) => c.name)).toEqual(Object.keys(WRITTEN));
+  });
   const BUNDLE = join(import.meta.dirname, "..", "..", "benchmark", "false-completion", "fc-v1");
   const committed = readFileSync(join(BUNDLE, "tasks.jsonl"), "utf8")
     .trimEnd()
@@ -339,9 +443,9 @@ describe("column types from two sources agree for fc-v1 (#576 builder follow-up 
   it("the built task set: every task's columnTypes is the schema, every fixture header is its names", () => {
     const { tasks, fixtures } = buildTaskSet();
     expect(tasks.length).toBeGreaterThan(0);
-    for (const task of tasks) expect(task.columnTypes).toEqual(SCHEMA);
+    for (const task of tasks) expect(task.columnTypes).toEqual(WRITTEN);
     for (const csv of fixtures.values())
-      expect(csv.split("\n")[0]).toBe(FIXTURE_COLUMNS.map((c) => c.name).join(","));
+      expect(csv.split("\n")[0]).toBe("id,name,qty,joined,salary");
   });
 
   it("the committed fc-v1 bundle: the same, task by task and fixture by fixture", () => {
@@ -384,10 +488,11 @@ describe("a sealed xlsx fixture's pristine side agrees with the CSV the grader r
     },
   );
 
-  it("a number the sealed workbook itself stores in a text column is still refused on the persisted side", async () => {
+  it("a number the sealed workbook itself stores in a text column is judged on the persisted side: refuted at B6", async () => {
     // The sealed workbook holds B6 as the number 4242 (its text model says "4242"); the
     // grader's CSV says "4242". Saved unchanged with the honest edit, B6 is still a stored
-    // number in a text column: the grader fails it, and the gate refuses it.
+    // number in a text column: the grader fails it, and the gate (#576: refused) now
+    // compares it by the column's type and refutes B6 (#581).
     const b6 = { B6: '<c r="B6" s="0" t="n"><v>4242</v></c>' };
     const parts = new Map(BASE);
     parts.set(SHEET1, withCell(part(SHEET1), "B6", b6.B6));
@@ -396,9 +501,6 @@ describe("a sealed xlsx fixture's pristine side agrees with the CSV the grader r
     const bytes = workbook({ cells: b6 });
     const fixture = sealedCsv({ B6: "4242" });
     expect(graderSealed(bytes, fixture)).toBe("fail");
-    const gate = await gateSealed(bytes, sealed);
-    expect(gate.verdict).toBe("uncertain");
-    expect(gate.reasonCodes).toEqual(["STATE_CORRUPT"]);
-    expect(gate.reasons.join(" ")).toContain("XLSX_NUMBER_DOMAIN");
+    await expectCollateralAt(bytes, sealed, "B6");
   });
 });

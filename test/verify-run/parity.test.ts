@@ -13,7 +13,7 @@
  */
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { GateResult } from "../../src/gate/api.ts";
 import {
@@ -35,13 +35,15 @@ import {
   MS_TASK_ID,
   runMultiStepMockDemo,
 } from "../../src/gate/multistep-demo.ts";
-import { builtinTasks } from "../../src/gate/tasks.ts";
+import { builtinTasks, loadTasksFile } from "../../src/gate/tasks.ts";
 import { SHAPES_ONLY } from "../../src/proof/identity.ts";
 import { buildXaTaskSet } from "../../src/tasks/cross-app-taskset.ts";
 import { verifyMain } from "../../src/verify-run/cli.ts";
 import { type VerifyResult, verifyRun } from "../../src/verify-run/verify.ts";
 import { CALC_SPEC, calcCsv, tempRoot, writeState } from "../gate/helpers.ts";
 import { capture, mockDemo, verifyOutputProblems } from "./helpers.ts";
+
+const ROOT = resolve(import.meta.dirname, "..", "..");
 
 interface Fixture {
   readonly family: string;
@@ -99,12 +101,17 @@ async function crossAppFixtures(): Promise<Fixture[]> {
       root,
       actuator: fakeCrossAppActuator,
       openGate: async (runId) => {
+        // The operator's decision log: where the oracle's reasons go (H-16).
+        const decisions: GateResult[] = [];
         const gate = createGate({
           tasks,
           reader: fileEvidenceReader(join(root, "evidence")),
           assignment: { taskId: task.taskId, runId },
+          onDecision: (result) => {
+            decisions.push(result);
+          },
         });
-        return { check: (request) => gate.check(request) };
+        return { check: (request) => gate.check(request), lastDecision: () => decisions.at(-1) };
       },
     });
     expect(run.mismatches, scenario.name).toEqual([]);
@@ -133,6 +140,27 @@ function calcRecordEditFixtures(): Fixture[] {
     builtin: false,
     evidenceRoot: root,
     taskId: "calc-1",
+    runId,
+  }));
+}
+
+/** #956: the committed OSWorld Impress task (auto-save every 3 minutes) over persisted profiles. */
+function loProfileFixtures(): Fixture[] {
+  const root = tempRoot();
+  const stateFile = "osworld/libreoffice/registrymodifications.xcu";
+  const entries = loadTasksFile(join(ROOT, "src", "gate", "osworld-tasks.json"));
+  const taskId = "2cd43775-7085-45d8-89fa-9e35c0a915cf";
+  const xcu = (minutes: string) =>
+    `<?xml version="1.0" encoding="UTF-8"?>\n<oor:items xmlns:oor="http://openoffice.org/2001/registry"><item oor:path="/org.openoffice.Office.Recovery/AutoSave"><prop oor:name="TimeIntervall" oor:op="fuse"><value>${minutes}</value></prop></item></oor:items>\n`;
+  writeState(root, "profile-3", stateFile, xcu("3"));
+  writeState(root, "profile-10", stateFile, xcu("10"));
+  writeState(root, "profile-bad", stateFile, xcu(" 3"));
+  return ["profile-3", "profile-10", "profile-bad", "profile-missing"].map((runId) => ({
+    family: "libreoffice-profile",
+    entries,
+    builtin: false,
+    evidenceRoot: root,
+    taskId,
     runId,
   }));
 }
@@ -170,6 +198,7 @@ beforeAll(async () => {
     ...(await multiStepFixtures()),
     ...(await crossAppFixtures()),
     ...calcRecordEditFixtures(),
+    ...loProfileFixtures(),
   ];
 }, 60_000);
 
