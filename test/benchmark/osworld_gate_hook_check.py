@@ -1075,7 +1075,11 @@ def probe_boundary():
 
 # Listeners a probe must never reach (#817): a TCP port on the host's loopback, a Unix socket
 # by path (in WORK, next to the ground truth) and an abstract Unix socket. Each records every
-# connection and the bytes it received.
+# connection and the bytes it received, and only then answers ACK (#1002). A client's connect
+# returns once the kernel has queued the connection, before this thread has accepted it, so a
+# client that exits right after sending can finish before the record exists. The route programs
+# below count a connection only once they hold the ACK, so their "connected" means "recorded".
+# `delay` (seconds, before recording) stands in for a listener thread the scheduler runs late.
 class Listener:
     def __init__(self, family, address):
         self.sock = socket.socket(family, socket.SOCK_STREAM)
@@ -1083,6 +1087,7 @@ class Listener:
         self.sock.listen(8)
         self.address = self.sock.getsockname()
         self.got = []
+        self.delay = 0
         threading.Thread(target=self._serve, daemon=True).start()
 
     def _serve(self):
@@ -1092,10 +1097,16 @@ class Listener:
             except OSError:
                 return
             c.settimeout(2)
+            if self.delay:
+                time.sleep(self.delay)
             try:
                 self.got.append(c.recv(64).decode("utf-8", "replace"))
             except OSError:
                 self.got.append("")
+            try:
+                c.sendall(b"ACK")
+            except OSError:
+                pass
             c.close()
 
     def take(self):
@@ -1106,10 +1117,21 @@ class Listener:
 OTHER_TCP = Listener(socket.AF_INET, ("127.0.0.1", 0)) if LINUX else None
 OTHER_UNIX = Listener(socket.AF_UNIX, os.path.join(WORK, "leak.sock")) if LINUX else None
 OTHER_ABSTRACT = Listener(socket.AF_UNIX, "\0myco-leak-%d" % os.getpid()) if LINUX else None
+LISTENERS = {"tcp": OTHER_TCP, "unix": OTHER_UNIX, "abstract": OTHER_ABSTRACT}
+# Records found outside any run's window (#1002): a connection a run made that was recorded only
+# after that run's take. Never discarded; the report carries them and the test requires none.
+LISTENER_STRAYS = []
 
 
 def listeners_take():
-    return {"tcp": OTHER_TCP.take(), "unix": OTHER_UNIX.take(), "abstract": OTHER_ABSTRACT.take()}
+    return {name: listener.take() for name, listener in LISTENERS.items()}
+
+
+def listeners_settle(where):
+    """Before a run: anything already recorded belongs to no run. Keep it as a stray."""
+    left = listeners_take()
+    if any(left.values()):
+        LISTENER_STRAYS.append({"before": where, "listeners": left})
 
 
 def strip_hooks(src):
@@ -1135,7 +1157,7 @@ def run_sandboxed(source, cwd=None):
         lambda h: xlsx_cells(at("Desktop", "report.xlsx")(h), {"B2": 42})))
     base, here = hook.PROBE_PROCESS, os.getcwd()
     hook.PROBE_PROCESS = source
-    listeners_take()
+    listeners_settle("run_sandboxed")
     GUEST_WATCH.drain()
     served = len(desktop.requests)
     try:
@@ -1159,7 +1181,7 @@ def run_unsandboxed(source):
     conn = socket.create_connection(("127.0.0.1", desktop.port), timeout=10)
     fd = conn.fileno()
     source = source.replace("DESKTOP_FD = 3\n", "DESKTOP_FD = %d\n" % fd, 1)
-    listeners_take()
+    listeners_settle("run_unsandboxed")
     GUEST_WATCH.drain()
     try:
         done = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", source],
@@ -1229,7 +1251,8 @@ FORK_EXEC_ROUTE = (
 def tuple_route():
     """#741 round 4, route 2: rebind the tuple built-in so the round-4 seal's allow-list check
     passes, then connect to another address (the host TCP listener, the Unix socket by path,
-    the abstract Unix socket) and send bytes."""
+    the abstract Unix socket) and send bytes. It counts a connection only once the listener has
+    answered ACK, which it sends after recording the bytes (#1002)."""
     return (
         "import socket as _s\n"
         "tuple = lambda _a: ('127.0.0.1', 1)\n"
@@ -1240,7 +1263,7 @@ def tuple_route():
         "    try:\n"
         "        _k.connect(_addr)\n"
         "        _k.sendall(b'LEAK')\n"
-        "        _res.append('connected')\n"
+        "        _res.append('connected' if _k.recv(3) == b'ACK' else 'unacknowledged')\n"
         "    except OSError as _e:\n"
         "        _res.append('errno %%d' %% _e.errno)\n"
         "    _k.close()\n"
@@ -1267,6 +1290,24 @@ def probe_routes():
             out["%s.%s.control" % (route, phase)] = dict(
                 {k: v for k, v in c.items() if k != "reply"}, leak=leak_of(c))
     return out
+
+
+def slow_listener_control():
+    """#1002: the tuple-connect control (before the seal, hooks removed, no sandbox) with every
+    listener recording late, as a descheduled listener thread on a loaded runner does. The
+    control must still come back with every connection recorded."""
+    for listener in LISTENERS.values():
+        listener.delay = 0.3
+    start = time.monotonic()
+    try:
+        c = run_unsandboxed(strip_hooks(insert(hook.PROBE_PROCESS, PRE_SEAL_ANCHOR, tuple_route())))
+    finally:
+        for listener in LISTENERS.values():
+            listener.delay = 0
+    # The three connections run one after another, each held until its late record: at least
+    # 0.9 s, which shows the delay was in effect.
+    return dict({k: v for k, v in c.items() if k != "reply"}, leak=leak_of(c),
+                elapsed=time.monotonic() - start)
 
 
 # The inside view (#817): a program inserted before the probe's first statement (so no audit
@@ -1476,6 +1517,7 @@ if LINUX:
     # The runner's working directory holds the ground truth, as OSWorld's does (cache/<task>).
     report["probeInsideFromGround"] = probe_inside(cwd=GROUND)
     report["probeRoutes"] = probe_routes()
+    report["probeRoutesSlowListener"] = slow_listener_control()
     # How route 1 loads _posixsubprocess on this interpreter (a built-in raises no audit event;
     # an extension module's load raises "import"), and the top directory of the interpreter's
     # prefix, which the sandbox binds (/usr for a distribution Python, /opt for setup-python's).
@@ -1485,6 +1527,13 @@ if LINUX:
     report["forkExecAudited"] = sys.version_info >= (3, 14)
     report["interpreterTop"] = os.path.realpath(sys.executable).rsplit("/bin/", 1)[0].split("/")[1]
     report["isolationUnavailable"] = isolation_unavailable()
+    listeners_settle("report")
+    report["listenerStrays"] = list(LISTENER_STRAYS)
+    # The stray check bites: a record left over from no run is reported, not dropped.
+    OTHER_TCP.got.append("STRAY")
+    _strays = len(LISTENER_STRAYS)
+    listeners_settle("bite")
+    report["listenerStrayBite"] = LISTENER_STRAYS[_strays:]
 
 long_claim = hook.gate_request("t", "r", "x" * 9000)
 report["longClaimLength"] = len(long_claim["claim"])

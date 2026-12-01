@@ -236,6 +236,31 @@ describe.runIf(Boolean(OSW) || REQUIRED)("against a fresh OSWorld clone at the p
     expect(runner).toMatch(/from mm_agents\.anthropic import AnthropicAgent/);
   });
 
+  it("#1021: the HF asset pin rewrites every one of the 117 pinned office task JSONs: 253 resolve/main URLs to the pinned revision, none left on main, none refused, nothing else changed (fakes, no network)", () => {
+    const done = spawnSync(
+      "python3",
+      [
+        "-I",
+        join(ROOT, "test/benchmark/hf_asset_pin_check.py"),
+        join(ROOT, "src/benchmark/upstream"),
+        join(ROOT, "benchmark/upstream/osworld-office-v1/tasks.jsonl"),
+        root,
+      ],
+      { encoding: "utf8", timeout: 60_000, env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+    );
+    expect(done.status, done.stderr).toBe(0);
+    const report = JSON.parse(done.stdout) as { clone: unknown; network: unknown };
+    expect(report.network).toEqual([]);
+    expect(report.clone).toEqual({
+      tasks: 117,
+      rewritten: 253,
+      kept: 0,
+      leftOnMain: 0,
+      refused: [],
+      unchangedOutsideUrls: true,
+    });
+  });
+
   it("the documented runner patch applies to the pinned runner and yields the pinned patched digest", () => {
     const d = mkdtempSync(join(tmpdir(), "runner-patch-"));
     dirs.push(d);
