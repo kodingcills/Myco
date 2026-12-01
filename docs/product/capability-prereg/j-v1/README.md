@@ -6,9 +6,9 @@ pre-registration, and no result is claimed.**
 | | |
 |---|---|
 | Pre-registration | `prereg.json` (this directory) |
-| Pre-registration hash (SHA-256 over canonical JSON) | `2629ab991d4dd726b044ebb4489e268b44aeac455db37dda6ddc0d3dff2453c2` |
+| Pre-registration hash (SHA-256 over canonical JSON) | `1d26fe56c2b722ba69b50e236d7d8838ec2b0993009893da34daca36a27f88f3` |
 | Analysis script | `src/actions/j-v1-analysis.ts`, entry `analyzeJV1` |
-| Analysis script SHA-256 | `c7bb5fc6110a80a393a16888e60447eec238595cc060fc8da74ddb12e7d180c8` |
+| Analysis script SHA-256 | `c316d6a24c52b7b6bd5ff01272a42fc4b866b378dda3356977e918f63f33c2fd` |
 | Harness side (loader, schedule, J row adapter, frozen-commit lookup) | `src/actions/j-v1-harness.ts` |
 | Hardened, hash-verified git reads | `src/actions/j-v1-git.ts` |
 | Pack writer and runbook | `src/actions/j-v1-pack.ts`, `RUNBOOK.md` (this directory) |
@@ -109,10 +109,12 @@ can change any of them before the first run. After it, only a `j-v2` can.
   `src/capability/analysis-guard.ts`, which imports nothing and is pinned by its own SHA-256
   under `analysis.modules` (the loader checks both hashes). It refuses a pack whose
   pre-registration hash does not match (`PREREG_HASH_MISMATCH`), and the verdict is never
-  "shown" while `leadRulingPending` is non-empty (`LEAD_RULING_PENDING`, `exitCode` 3) or any
-  row's `simulated` is anything but absent or `false` (`SIMULATED`). Adopting it changed the
-  analysis script and so this pre-registration's hash; no run had used j-v1, so this is an
-  edit before the first run (spec §3 item 3), not a new version.
+  "shown" while `leadRulingPending` is non-empty (`LEAD_RULING_PENDING`, `exitCode` 3), the
+  pack file is not `simulated: false` with `provenance: "real"`, or any row lacks the positive
+  provenance `"real"` (`SIMULATED`; fail closed per #936: an absent or false `simulated`
+  marker alone never makes a row count). Adopting it, and the #936 fix, changed the analysis
+  script and so this pre-registration's hash; no run had used j-v1, so each is an edit before
+  the first run (spec §3 item 3), not a new version.
 - **No gate.** The J row adapter refuses a fast-path row that carries a gate verdict: j-v1 is
   gate-absent in both arms, and only the independent grader's grade is read.
 - **Model id.** `claude-sonnet-5-5`, the R1 pilot's model, so the J pair shares its planner
