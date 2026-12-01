@@ -96,6 +96,15 @@ export const OSWORLD_HARNESS = {
     "desktop_env/providers/__init__.py":
       "39a50578665bb0b798e1f7123be9d5e8b079cc4fc703bbcd8e2aed84ac336c43",
   } as Readonly<Record<string, string>>,
+  /**
+   * Every module file the runner can import from the checkout (#745 B2): the listing of the
+   * pinned checkout with both documented patches applied (path -> SHA-256, as `launch.ts`
+   * `checkoutImportSurface` computes it), and the SHA-256 of its canonical JSON
+   * (`r1-grade.ts` `importSurfaceSha256`). A launched trial whose checkout differs (a module
+   * added, changed, removed or linked) is refused; the upstream CI job recomputes it.
+   */
+  importSurface: "src/benchmark/upstream/osworld-import-surface.json",
+  importSurfaceSha256: "34c51b472e5d8fe092c53f38ee8c4332b9020fd0202647bc4d940e0376451789",
   /** Providers the patched runner's --provider_name accepts (upstream's six plus the fleet). */
   providers: ["aws", "virtualbox", "vmware", "docker", "azure", "pyromind", "myco-fleet"],
   files: {
@@ -152,13 +161,13 @@ export const MYCO_FLEET = {
     "src/benchmark/upstream/fleet/server.sha256":
       "7310403b5101629194d409b6f36b6bac3cd292bcfef0580a3b0de604aefd7ac1",
     "src/benchmark/upstream/fleet/myco_fleet_provider.py":
-      "40d442ab66c59d520a0f0046d19597f4320ac6063def6505845ac18adf130920",
+      "c7e69f74580d531bd74a1a75d5d53e13ba1ec2cd855dfc1e8945b2710baa7944",
     "src/benchmark/upstream/fleet/desktop_env_providers.patch":
       "70222e0cc0cda0397958b94e4f7fd0370bcbf98aab463551cdf87eac897b2e7d",
   } as Readonly<Record<string, string>>,
   referenceFiles: {
     "src/benchmark/upstream/fleet/myco_fleet_provider.py":
-      "40d442ab66c59d520a0f0046d19597f4320ac6063def6505845ac18adf130920",
+      "c7e69f74580d531bd74a1a75d5d53e13ba1ec2cd855dfc1e8945b2710baa7944",
     "src/benchmark/upstream/fleet/utm_reference_provider.py":
       "515cafae189b00b28380e3ad327783928860f2c2b5a82b11ba81ac10469d0150",
     "src/benchmark/upstream/fleet/desktop_env_providers.patch":
