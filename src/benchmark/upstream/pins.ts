@@ -42,7 +42,7 @@ export const OSWORLD_HF_ASSETS = {
   license: "apache-2.0",
   /** The runtime rewrite and fetch guard the patched runner loads (see gate-hook.md). */
   module: "src/benchmark/upstream/hf_asset_pin.py",
-  moduleSha256: "bf722d3e65c49dc32f7a1525a31714492055ef42ef9052732776d4b2de1e9d47",
+  moduleSha256: "eb01e56e0238284bfbbb553e755b60bc44e54d903ad7a4c5823a5d0d6251d225",
 } as const;
 
 /**

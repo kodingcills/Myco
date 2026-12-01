@@ -109,7 +109,9 @@ to be applied to a pinned checkout only when a run is approved. It makes five ch
    before `run_single_example`, `example = myco_pin_hf_assets(example)` rewrites every
    `…/ubuntu_osworld_file_cache/resolve/main/…` URL in the task configuration to the pinned
    revision (`OSWORLD_HF_ASSETS` in `src/benchmark/upstream/pins.ts`). Any other Hugging Face
-   URL, and any request to the hub that is not the pinned revision, raises with a code
+   URL, and any request to the hub that is not the pinned revision (the host is normalised
+   first: trailing dot, case, IDNA, percent-encoding; a host that cannot be normalised is
+   refused), raises with a code
    (`HF_*`), so the task errors before setup and writes no score: a harness fault, never an
    agent outcome. The task JSONs on disk are not edited. The gate and the hook never see the
    pin; this change is independent of them.

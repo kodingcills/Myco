@@ -67,6 +67,38 @@ URL_CASES = {
     "notHf": "https://example.invalid/seed.xlsx",
     "lookalikeHost": "https://huggingface.co.example.invalid/datasets/x/resolve/main/a",
 }
+# Round 2 (B2): the path check on an already-pinned URL. requests normalises a dot hop after
+# the pinned prefix to resolve/main/..., so each of these must be refused, never kept.
+PINNED_PATH_CASES = {
+    "pinnedDotHop": BASE + pin.HF_REVISION + "/../main/" + FILE,
+    "pinnedEncodedDotHop": BASE + pin.HF_REVISION + "/%2e%2e/main/" + FILE,
+    "pinnedSingleDot": BASE + pin.HF_REVISION + "/./" + FILE,
+    "pinnedQuery": BASE + pin.HF_REVISION + "/" + FILE + "?download=true",
+    "pinnedFragment": BASE + pin.HF_REVISION + "/" + FILE + "#x",
+    "pinnedEmptySegment": BASE + pin.HF_REVISION + "//" + FILE,
+    "pinnedEmptyPath": BASE + pin.HF_REVISION + "/",
+}
+# Round 2 (B1): other spellings of a hub host. Each names huggingface.co (or hf.co) to a
+# resolver, so none may pass as a non-Hugging Face URL, and none may be sent.
+HF_PATH = "/datasets/xlangai/ubuntu_osworld_file_cache/resolve/"
+HOST_FORMS = {
+    "trailingDot": "huggingface.co.",
+    "trailingDots": "huggingface.co..",
+    "upperTrailingDot": "HUGGINGFACE.CO.",
+    "fullWidth": "ｈｕｇｇｉｎｇｆａｃｅ.co",
+    "ideographicDot": "huggingface。co",
+    "ideographicTrailingDot": "huggingface.co。",
+    "percentEncodedDot": "huggingface%2Eco",
+    "wwwTrailingDot": "www.huggingface.co.",
+    "aliasTrailingDot": "hf.co.",
+}
+HOST_CASES = {}
+for name, host in HOST_FORMS.items():
+    HOST_CASES[name + "Main"] = "https://" + host + HF_PATH + "main/" + FILE
+    HOST_CASES[name + "Pinned"] = "https://" + host + HF_PATH + pin.HF_REVISION + "/" + FILE
+HOST_CASES["unencodableHost"] = "https://a..huggingface.co" + HF_PATH + "main/" + FILE
+URL_CASES.update(PINNED_PATH_CASES)
+URL_CASES.update(HOST_CASES)
 report["pinUrl"] = {k: outcome(pin.pin_url, v) for k, v in URL_CASES.items()}
 
 EXAMPLE = {
@@ -119,6 +151,9 @@ report["exampleRefusals"] = {
         "command": "curl -o x " + BASE + pin.HF_REVISION + "/" + FILE}}]}),
     "bareHostMention": outcome(pin.pin_example, {"config": [{"type": "command", "parameters": {
         "command": "wget huggingface.co/datasets/x/resolve/main/a"}}]}),
+    "trailingDotHost": outcome(pin.pin_example, with_url(HOST_CASES["trailingDotMain"])),
+    "fullWidthHost": outcome(pin.pin_example, with_url(HOST_CASES["fullWidthMain"])),
+    "pinnedDotHop": outcome(pin.pin_example, with_url(PINNED_PATH_CASES["pinnedDotHop"])),
 }
 
 # Every asset URL the committed task set records (taken from the pinned task JSONs).
@@ -193,7 +228,11 @@ GUARD_CASES = {
     "bytesMain": (BASE + "main/" + FILE).encode(),
     "cdn": URL_CASES["cdn"],
     "notHf": URL_CASES["notHf"],
+    "cdnTrailingDot": "https://cdn-lfs.huggingface.co./repos/ab/cd/blob",
+    "notHfTrailingDot": "https://example.invalid./seed.xlsx",
 }
+GUARD_CASES.update(PINNED_PATH_CASES)
+GUARD_CASES.update(HOST_CASES)
 guard = {}
 for name, url in GUARD_CASES.items():
     n = len(FakeSession.calls)

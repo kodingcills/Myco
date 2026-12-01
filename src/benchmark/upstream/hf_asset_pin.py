@@ -28,7 +28,7 @@ run stamp carries this file's SHA-256 (src/benchmark/upstream/r1-grade.ts).
 
 import copy
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 HF_REPO = "xlangai/ubuntu_osworld_file_cache"
 HF_REVISION = "e28460ae734cb1b33901d232cef8747c20ccd677"
@@ -66,15 +66,32 @@ class HfPinRefused(Exception):
 
 
 def _host(url):
+    """The URL's host as a resolver would see it, or ``None`` when it cannot be normalised.
+
+    Percent-decoded, IDNA-mapped (full-width letters and the ideographic full stop map to their
+    ASCII forms), lower case, with no trailing dot: ``huggingface.co.`` and
+    ``HUGGINGFACE.CO`` are the hub. ``None`` (an unparsable or unencodable host) makes every
+    caller fail closed.
+    """
     try:
-        return (urlsplit(url).hostname or "").lower()
+        host = urlsplit(url).hostname
     except ValueError:
+        return None
+    if not host:
         return ""
+    try:
+        host = unquote(host).encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    return host.lower().rstrip(".")
 
 
 def is_hf_url(url):
-    """True when the URL's host is a Hugging Face host (the hub or any of its subdomains)."""
+    """True when the URL's host is a Hugging Face host (the hub or any of its subdomains), or
+    when its host cannot be normalised (fail closed)."""
     host = _host(url)
+    if host is None:
+        return True
     return any(host == d or host.endswith("." + d) for d in HF_DOMAINS)
 
 
@@ -101,6 +118,8 @@ def pin_url(url):
         return url
     if is_pinned_url(url):
         return url
+    if url.startswith(PINNED_PREFIX):  # pinned prefix, but a dot hop, query or bad segment
+        raise HfPinRefused(BAD_URL)
     if url.startswith(MOVING_PREFIX):
         rest = url[len(MOVING_PREFIX):]
         if _file_path_ok(rest):
@@ -108,8 +127,9 @@ def pin_url(url):
         raise HfPinRefused(BAD_URL)
     parts = urlsplit(url)
     path = parts.path.split("/")
-    # /datasets/<owner>/<name>/resolve/<rev>/...
-    if (parts.scheme == "https" and _host(url) == "huggingface.co" and len(path) > 5
+    # /datasets/<owner>/<name>/resolve/<rev>/... on exactly the hub host (any other spelling
+    # of the host, such as a trailing dot or upper case, is refused below as BAD_URL)
+    if (parts.scheme == "https" and parts.netloc == "huggingface.co" and len(path) > 5
             and path[1] == "datasets" and path[4] == "resolve"):
         if "/".join(path[2:4]) != HF_REPO:
             raise HfPinRefused(OTHER_REPO)
@@ -153,11 +173,17 @@ def pin_example(example):
 
 
 def check_fetch(url):
-    """Refuse a request to a Hugging Face hub host unless it is a pinned dataset URL."""
+    """Refuse a request to a Hugging Face hub host unless it is a pinned dataset URL.
+
+    The host is normalised first (``_host``), so any spelling of a hub host is a hub request,
+    and a hub request passes only as the exact pinned prefix on ``huggingface.co``. A host
+    that cannot be normalised is refused (fail closed).
+    """
     if isinstance(url, bytes):
         url = url.decode("utf-8", "replace")
     url = str(url)
-    if _host(url) in HF_HUB_HOSTS and not is_pinned_url(url):
+    host = _host(url)
+    if host is None or (host in HF_HUB_HOSTS and not is_pinned_url(url)):
         raise HfPinRefused(FETCH_UNPINNED)
 
 

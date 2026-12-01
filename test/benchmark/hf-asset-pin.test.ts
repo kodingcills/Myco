@@ -36,7 +36,38 @@ const ZERO_DOWNLOAD = [
   "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
 ];
 
+// Round 2: the case names hf_asset_pin_check.py adds to both the pin_url and the guard cases.
+// B2: an already-pinned URL with a bad path.
+const PINNED_PATH_CASES = [
+  "pinnedDotHop",
+  "pinnedEncodedDotHop",
+  "pinnedSingleDot",
+  "pinnedQuery",
+  "pinnedFragment",
+  "pinnedEmptySegment",
+  "pinnedEmptyPath",
+];
+// B1: other spellings of a hub host, each with a main and a pinned path, plus a host that
+// cannot be normalised (refused, fail closed).
+const HOST_CASES = [
+  ...[
+    "trailingDot",
+    "trailingDots",
+    "upperTrailingDot",
+    "fullWidth",
+    "ideographicDot",
+    "ideographicTrailingDot",
+    "percentEncodedDot",
+    "wwwTrailingDot",
+    "aliasTrailingDot",
+  ].flatMap((h) => [`${h}Main`, `${h}Pinned`]),
+  "unencodableHost",
+];
+
 type Obj = Record<string, unknown>;
+function refusedAll<T>(names: string[], value: T): Record<string, T> {
+  return Object.fromEntries(names.map((n) => [n, value]));
+}
 function runCheck(): Obj {
   const args = [
     "-I",
@@ -208,7 +239,25 @@ describe.runIf(hasPython)("hf_asset_pin.py (fakes only, no network)", () => {
       cdn: "refused:HF_ASSET_URL_REFUSED",
       notHf: "https://example.invalid/seed.xlsx",
       lookalikeHost: "https://huggingface.co.example.invalid/datasets/x/resolve/main/a",
+      ...refusedAll([...PINNED_PATH_CASES, ...HOST_CASES], "refused:HF_ASSET_URL_REFUSED"),
     });
+  });
+
+  it("refuses an already-pinned URL whose path has a dot hop (plain or encoded), a query, a fragment or an empty segment: requests would normalise /<pin>/../main/ to main (round 2, B2)", () => {
+    const u = report.pinUrl as Obj;
+    for (const name of PINNED_PATH_CASES) expect(u[name]).toBe("refused:HF_ASSET_URL_REFUSED");
+    const g = (report.guard as { cases: Obj }).cases;
+    for (const name of PINNED_PATH_CASES)
+      expect(g[name]).toEqual({ result: "refused:HF_FETCH_UNPINNED", sent: false });
+  });
+
+  it("normalises the host (trailing dot, case, IDNA, percent-encoding) before every check: no other spelling of a hub host passes as non-HF or is sent, pinned or not (round 2, B1)", () => {
+    const u = report.pinUrl as Obj;
+    const g = (report.guard as { cases: Obj }).cases;
+    for (const name of HOST_CASES) {
+      expect(u[name]).toBe("refused:HF_ASSET_URL_REFUSED");
+      expect(g[name]).toEqual({ result: "refused:HF_FETCH_UNPINNED", sent: false });
+    }
   });
 
   it("pins every HF URL in a task config (download steps and gold cloud_file paths, single and multi) and changes nothing else; the input is not mutated", () => {
@@ -248,6 +297,9 @@ describe.runIf(hasPython)("hf_asset_pin.py (fakes only, no network)", () => {
       embeddedInCommand: "refused:HF_ASSET_URL_EMBEDDED",
       embeddedPinned: "refused:HF_ASSET_URL_EMBEDDED",
       bareHostMention: "refused:HF_ASSET_URL_EMBEDDED",
+      trailingDotHost: "refused:HF_ASSET_URL_REFUSED",
+      fullWidthHost: "refused:HF_ASSET_URL_REFUSED",
+      pinnedDotHop: "refused:HF_ASSET_URL_REFUSED",
     });
   });
 
@@ -279,6 +331,9 @@ describe.runIf(hasPython)("hf_asset_pin.py (fakes only, no network)", () => {
       bytesMain: refused,
       cdn: sent,
       notHf: sent,
+      cdnTrailingDot: sent,
+      notHfTrailingDot: sent,
+      ...refusedAll([...PINNED_PATH_CASES, ...HOST_CASES], refused),
     });
     expect(g.idempotent).toBe(true);
     expect(g.marked).toBe(true);

@@ -438,6 +438,20 @@ describe.runIf(hasPython)(
       });
     });
 
+    it("#1021: a real parity run (real_env_factory) installs the Hugging Face fetch guard before it imports upstream's DesktopEnv; a main fetch is then refused unsent (round 2, B3)", () => {
+      const refused = { result: "refused:HF_FETCH_UNPINNED", sent: false };
+      expect(report.parity.realFactory).toEqual({
+        guardInstalled: true,
+        guardAtImport: true,
+        provider: "myco-fleet",
+        fetch: {
+          main: refused,
+          pinned: { result: "response", sent: true },
+          trailingDotMain: refused,
+        },
+      });
+    });
+
     it("the parity harness stamps the same OSWorld and Myco files the pins name", () => {
       expect([...(report.parity.harnessFiles as string[])].sort()).toEqual(
         Object.keys(OSWORLD_HARNESS.files).sort(),
