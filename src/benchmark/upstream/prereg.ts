@@ -22,7 +22,9 @@
  *    `upstream-metric-mock/1` is refused like any other grader);
  *  - any arm's LIVE rows do not cover exactly the pre-registered n distinct subset tasks;
  *  - any self-check row's probe did not run in the OS sandbox (#817: `selfCheckProbe` must be
- *    `ok`, or `none` when the episode had no DONE), so an un-isolated self-check never counts.
+ *    `ok`, or `none` when the episode had no DONE), so an un-isolated self-check never counts;
+ *  - any row's stamped image digest is missing or is not the pre-registered one, or the arms'
+ *    digests differ (#759).
  * Only then does it apply the primary outcome: 0 false accepts (the gate accepted DONE and
  * the upstream evaluator did not pass; ungradable counts against the bar). Reasons are codes.
  * It imports nothing from the gate or the gate hook.
@@ -122,6 +124,11 @@ export interface PublicR1Row {
    * never said DONE. Anything but `ok` or `none` refuses the arm.
    */
   readonly selfCheckProbe?: string;
+  /**
+   * The image digest the row's desktops ran, from its run stamp (`r1-grade.ts` `gradeR1Run`,
+   * #759). Refused unless it is exactly the pre-registered digest, the same in every arm.
+   */
+  readonly imageDigest?: string | null;
 }
 
 const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
@@ -371,6 +378,19 @@ export function analyzePublicR1(
     )
   )
     reasons.push("SELF_CHECK_NOT_ISOLATED");
+  // #759: every row's desktops ran the pre-registered image digest, and every arm the same one.
+  const registeredDigest = obj(obj(prereg.harness).provider).imageDigest;
+  if (rows.some((r) => !IMAGE_DIGEST.test(String(r.imageDigest))))
+    reasons.push("ROW_IMAGE_DIGEST_MISSING");
+  // (An unpinned registration is already IMAGE_DIGEST_NOT_PINNED above.)
+  if (
+    IMAGE_DIGEST.test(String(registeredDigest)) &&
+    rows.some((r) => IMAGE_DIGEST.test(String(r.imageDigest)) && r.imageDigest !== registeredDigest)
+  )
+    reasons.push("ROW_IMAGE_DIGEST_NOT_REGISTERED");
+  // Checked on its own too, so two arms on different digests are refused by name.
+  if (new Set(rows.map((r) => String(r.imageDigest))).size > 1)
+    reasons.push("IMAGE_DIGEST_DIFFERS_ACROSS_ARMS");
   // Every arm's rows cover exactly the n pre-registered tasks, once each (the paired tables
   // need all three arms, not just the gated one).
   for (const arm of R1_ARMS) {

@@ -18,10 +18,10 @@ import { sha256Hex } from "../../src/benchmark/upstream/import.ts";
 import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
 import {
   gradeR1Example,
-  gradeR1ExampleDir,
   type HarnessStamp,
   harnessStampProblems,
   OSWORLD_EVALUATE_GRADER,
+  readExampleFiles,
   stampHarness,
 } from "../../src/benchmark/upstream/r1-grade.ts";
 import { pinnedStamp } from "./upstream-fixture.ts";
@@ -38,8 +38,15 @@ afterAll(() => {
 /** The stamp of a run on the pinned harness with the documented patches, on the fleet. */
 const PINNED: HarnessStamp = pinnedStamp();
 const PROVIDER_PATCH = join(ROOT, "src/benchmark/upstream/fleet/desktop_env_providers.patch");
+/** The digest the pinned stamp's desktops ran, taken as the pre-registered one. */
+const REGISTERED = PINNED.imageDigest as string;
 const grade = (resultTxt: string | null, stamp = PINNED, trajJsonl: string | null = null) =>
-  gradeR1Example({ taskId: "t", stamp, files: { resultTxt, trajJsonl } });
+  gradeR1Example({
+    taskId: "t",
+    stamp,
+    files: { resultTxt, trajJsonl },
+    registeredImageDigest: REGISTERED,
+  });
 
 describe("R1 grader: reads the score OSWorld's own evaluate path wrote", () => {
   it("is stamped with the upstream evaluate path at the pinned commit", () => {
@@ -119,11 +126,45 @@ describe("R1 grader: reads the score OSWorld's own evaluate path wrote", () => {
       });
     }
     expect(harnessStampProblems(PINNED)).toEqual([]);
+    expect(grade("1.0\n")).toMatchObject({ status: "pass", imageDigest: REGISTERED });
     // The parity reference stamp is checked against its own provider and files.
     expect(harnessStampProblems(pinnedStamp("utm-reference"), "utm-reference")).toEqual([]);
     expect(harnessStampProblems(pinnedStamp("utm-reference"))).toContain(
       "HARNESS_PROVIDER_MISMATCH",
     );
+  });
+
+  it("#759: refuses a stamp whose image digest differs from the pre-registered one, or has none; accepts the matching digest", () => {
+    const other = `sha256:${"c".repeat(64)}`;
+    const mismatched = { ...PINNED, imageDigest: other };
+    expect(harnessStampProblems(mismatched, "myco-fleet", REGISTERED)).toEqual([
+      "HARNESS_IMAGE_NOT_REGISTERED",
+    ]);
+    expect(grade("1.0\n", mismatched)).toMatchObject({
+      status: "ungradable",
+      upstreamScore: null,
+      imageDigest: other,
+      codes: ["HARNESS_IMAGE_NOT_REGISTERED"],
+    });
+    for (const missing of [null, undefined, "", "sha256:abc"]) {
+      const stamp = { ...PINNED, imageDigest: missing as string | null };
+      expect(grade("1.0\n", stamp), String(missing)).toMatchObject({
+        status: "ungradable",
+        imageDigest: missing === null || missing === undefined ? null : missing,
+        codes: ["HARNESS_IMAGE_NOT_PINNED"],
+      });
+    }
+    expect(harnessStampProblems(PINNED, "myco-fleet", REGISTERED)).toEqual([]);
+    expect(grade("1.0\n")).toMatchObject({ status: "pass", codes: ["UPSTREAM_EVALUATE_PASS"] });
+    // A pre-registration whose digest is still PENDING grades nothing.
+    const pending = gradeR1Example({
+      taskId: "t",
+      stamp: { ...PINNED, imageDigest: "PENDING: built later" },
+      files: { resultTxt: "1.0\n", trajJsonl: null },
+      registeredImageDigest: "PENDING: built later",
+    });
+    expect(pending.status).toBe("ungradable");
+    expect(pending.codes).toEqual(["HARNESS_IMAGE_NOT_PINNED", "REGISTERED_IMAGE_NOT_PINNED"]);
   });
 
   it("pins every harness file the rulings name: runner, loop, agent, environment, controllers, provider registry, controller server", () => {
@@ -179,9 +220,11 @@ describe("R1 grader: reads the score OSWorld's own evaluate path wrote", () => {
   it("reads result.txt and traj.jsonl from an example result directory", () => {
     const d = mkdtempSync(join(tmpdir(), "r1-grade-"));
     dirs.push(d);
-    expect(gradeR1ExampleDir(d, "t", PINNED).codes).toEqual(["RESULT_MISSING"]);
+    expect(readExampleFiles(d)).toEqual({ resultTxt: null, trajJsonl: null });
+    expect(grade(readExampleFiles(d).resultTxt).codes).toEqual(["RESULT_MISSING"]);
     writeFileSync(join(d, "result.txt"), "1.0\n");
-    expect(gradeR1ExampleDir(d, "t", PINNED)).toMatchObject({ status: "pass", taskId: "t" });
+    writeFileSync(join(d, "traj.jsonl"), '{"action":"DONE"}\n');
+    expect(readExampleFiles(d)).toEqual({ resultTxt: "1.0\n", trajJsonl: '{"action":"DONE"}\n' });
   });
 
   it("never evaluates anything itself: no MOCK metric runner, no process, no getter", () => {
