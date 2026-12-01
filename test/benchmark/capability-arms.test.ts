@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { getCurrentTest } from "vitest/suite";
 import {
   benchmarkArmRowSchema,
   CAPABILITY_ARM_PAIRS,
@@ -265,8 +266,24 @@ describe("capability arms: refused under --require-r1 and --evidence", () => {
   });
 });
 
+/**
+ * #1034 fix B: four sequential `npx tsx` CLI spawns. About 1.8 s on an ubuntu dev container,
+ * 7.7 s on a loaded macos-15-intel shard (job 142208300655, run 46520660913), past vitest's
+ * default 5 s. 30 s is about 4 times the Intel time. The test is synchronous, so this timer
+ * cannot end a hung child: CLI_SPAWN_TIMEOUT_MS kills each spawn and the test then fails on
+ * its exit status. What the test checks is unchanged.
+ */
+const CLI_TEST_TIMEOUT_MS = 30_000;
+const CLI_SPAWN_TIMEOUT_MS = 20_000;
+
 describe("capability arms: the CLI refuses them under --require-r1 and --evidence", () => {
-  it("exit 0 for a plumbing check, exit 1 with --evidence or --require-r1", () => {
+  it("exit 0 for a plumbing check, exit 1 with --evidence or --require-r1", {
+    timeout: CLI_TEST_TIMEOUT_MS,
+  }, () => {
+    // The explicit budget is the one in force, not vitest's 5 s default, and the spawn cap
+    // that ends a hang sits below it.
+    expect(getCurrentTest()?.timeout).toBe(30_000);
+    expect(CLI_SPAWN_TIMEOUT_MS).toBeLessThan(CLI_TEST_TIMEOUT_MS);
     const dir = mkdtempSync(join(tmpdir(), "myco-cap-arms-"));
     try {
       const { rows, grades } = capLedger(["C1+I", "C1"]);
@@ -288,7 +305,7 @@ describe("capability arms: the CLI refuses them under --require-r1 and --evidenc
             "C1=1",
             ...extra,
           ],
-          { cwd: ROOT, encoding: "utf8" },
+          { cwd: ROOT, encoding: "utf8", timeout: CLI_SPAWN_TIMEOUT_MS },
         );
       const plain = run([]);
       expect(plain.status).toBe(0);
