@@ -8,3 +8,9 @@ a42510664301990fae387772edf0af7af3a253ef:test/proof/provenance.test.ts:generic-a
 # low-entropy value (`example42` repeated) instead.
 182686ab5c6939e0b5acffcc2fe19f8eecded7f6:test/benchmark/release-package.test.ts:generic-api-key:342
 182686ab5c6939e0b5acffcc2fe19f8eecded7f6:test/benchmark/release-package.test.ts:generic-api-key:359
+# PR #875 (track I, #856): not a secret. The pre-registration pins its analysis files by SHA-256;
+# the rule matched the JSON key "src/state/api.ts" (the word "api") beside the public SHA-256 of
+# that committed source file (sha256sum src/state/api.ts), at commit ba3a87c3, and the same
+# digest at its new line after the round-2 rulings edit, at commit 89a7414c.
+ba3a87c3a770f3694644bdae6bec53b64781d3e5:docs/product/capability-prereg/i-v2/prereg.json:generic-api-key:245
+89a7414ca518f6d5ad93052f4b5ab1ce5e7f5c91:docs/product/capability-prereg/i-v2/prereg.json:generic-api-key:427
