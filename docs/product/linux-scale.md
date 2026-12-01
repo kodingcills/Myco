@@ -252,11 +252,28 @@ set's declared fixture digest, and U's desktop facts. It writes one directory:
   it too ([`docs/data/README.md`](../data/README.md)); no exporter writes that README, so
   publishing it with a container is a manual release step, and this limit reaches the
   container's users only if the release includes it.
-- **`validateContainer`** never throws. Every problem is `CODE location`, with a fixed code from
-  `CONTAINER_PROBLEM_CODES`. A location never echoes foreign text: a foreign entry name appears
-  only as `h-<12 hex>`, a JSON key that is not a plain identifier, or that holds an identity,
-  appears as `<key>`, and the manifest's `counts.excluded` is closed over the exclusion codes
-  (each a non-negative integer), so no other key can appear there. It refuses:
+- **Known limit: a hex-letter identity inside a digest (accepted residual risk, #585).** A
+  configured identity spelled only in `a` to `f` (`fadedbead`) can occur by chance inside a real
+  64-hex digest field. Digest fields are exempt from the identity check, since refusing them would
+  refuse real digests. An `h-<60 hex>` the harness did not produce is still re-hashed (#579 O3).
+  Pinned by `test/dataset/identity-r2.test.ts` (S1, a hex-letter identity inside a digest) and
+  `test/dataset/provenance.test.ts` (O3, the hex-letter identity case), and stated in the dataset
+  README.
+- **`validateContainer`** never throws and never blocks. Every problem is `CODE location`, with a
+  fixed code from `CONTAINER_PROBLEM_CODES`. A location never echoes foreign text: a foreign entry
+  name appears only as `#<n>`, never as a digest of the name (#585). The k foreign names of a
+  directory are numbered `#1` to `#<k>` among themselves only (never sorted with the layout
+  names) and reported as one run after that directory's fixed-name problems, so the text depends
+  only on k: no bit of a name, not even where it sorts, can be read from it; a JSON key
+  that is not a plain identifier, or that holds an identity, appears as `<key>`; and the
+  manifest's `counts.excluded` is closed over the exclusion codes (each a non-negative integer),
+  so no other key can appear there. Every file is read through `readContainerFile`
+  (`src/dataset/nonblocking-read.ts`) on the file its `lstat` saw (#587). It is the technique of
+  `src/integrity/nonblocking-read.ts`, kept inside the module because the track U import boundary
+  forbids `src/integrity/`. A path swapped for a FIFO between the lstat and the read is
+  `NOT_REGULAR` at once instead of blocking, and one swapped for another file is `SWAPPED`.
+  `containerHashLedger` builds its ledger from the bytes the validation read, never reading a
+  file twice. It refuses:
   - links, non-regular files and hard links, and files over 64 MiB;
   - JSON nested deeper than 32;
   - record lines that fail `datasetRecordSchema` or the closed record-field grammar, or that
