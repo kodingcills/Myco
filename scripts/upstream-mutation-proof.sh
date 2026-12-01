@@ -185,7 +185,7 @@ run_mutant SR2-uncommitted-prereg-accepted "$P" 'reasons.push("PREREG_NOT_COMMIT
 # N1, N2: the stdio transport fails closed; the runId reaches the gate through wrap_agent.
 run_mutant V3-stdio-no-reply-accepts "$H" '        raise GateError("GATE_NO_REPLY")' '        return {"apiVersion": GATE_API_VERSION, "verdict": "verified", "accepted": True, "reasonCodes": ["ORACLE_PASS"]}' "$TH"
 run_mutant V4-stdio-non-object-accepts "$H" '                    raise GateError("GATE_REPLY_MALFORMED")' '                    return {"apiVersion": GATE_API_VERSION, "verdict": "verified", "accepted": True, "reasonCodes": ["ORACLE_PASS"]}' "$TH"
-run_mutant V5-wrap-agent-run-id-is-task-id "$H" '    return DoneGate(agent, arm, gate=gate, task_id=task_id, run_id=run_id, controller=controller)' '    return DoneGate(agent, arm, gate=gate, task_id=task_id, run_id=task_id, controller=controller)' "$TH"
+run_mutant V5-wrap-agent-run-id-is-task-id "$H" '    return DoneGate(agent, arm, gate=gate, task_id=task_id, run_id=run_id, controller=controller,' '    return DoneGate(agent, arm, gate=gate, task_id=task_id, run_id=task_id, controller=controller,' "$TH"
 # B1(a): the image without the a11y stack or pyautogui/python-xlib (behavioural tests only).
 run_mutant FA1-image-without-gtk3-plugin "$DF" ' libreoffice-gtk3 python3-uno' ' python3-uno' "$TF" "$IMG"
 run_mutant FA2-image-x11-plugin "$DF" '    SAL_USE_VCLPLUGIN=gtk3 \' '    SAL_USE_VCLPLUGIN=x11 \' "$TF" "$IMG"
@@ -309,9 +309,9 @@ printf 'SAVED\\t%d\\n' \"\$saved\"" "$TH" "$RULES_CALLS"
   run_mutant W4-two-dump-calls-per-done "$H" '            result, probe = self.controller.run_bash_script(dump_script(elapsed))' '            self.controller.run_bash_script(dump_script(elapsed))
             result, probe = self.controller.run_bash_script(dump_script(elapsed))' "$TH"
   run_mutant R3k-dump-on-every-done "$H" '        if self._reverified:
-            self.decisions.append(' '        if self._reverified:
+            self._decide(' '        if self._reverified:
             self._dump()
-            self.decisions.append(' "$TH"
+            self._decide(' "$TH"
   run_mutant R3l-rules-probe-twice "$H" '            result, probe = self.controller.run_bash_script(script)' '            self.controller.run_bash_script(script)
             result, probe = self.controller.run_bash_script(script)' "$TH" "$RULES_CALLS"
   # B2: ground truth through the environment the agent holds, or through the handle to the provider
@@ -523,6 +523,8 @@ run_mutant S16-static-check-misses-network-namespace "$TX" '    "--mount",
 run_mutant S17-static-check-misses-fallback "$TX" '    if (/sys\.executable,\s*"-I"/.test(host))
       out.push("the hook starts the probe interpreter itself");' '    void host;' "$TX"
 run_mutant S18-rulings-skip-06-29Z "$P" '  "2026-11-29T06:29Z",
+  "2026-11-30T12:38Z",' '  "2026-11-30T12:38Z",' "$TP"
+run_mutant S19-rulings-skip-954-12-38Z "$P" '  "2026-11-30T12:38Z",
 ] as const;' '] as const;' "$TP"
 
 # #745: the launcher computes the run stamp from the files it runs and writes it at launch,
