@@ -19,7 +19,9 @@ loop, controller and server, exactly as the stock agent's actions do.
 A relay the shim cannot reach, or one that answers badly, is a harness fault, never the agent's:
 the call is answered with one of ``RELAY_FAULT_CODES``, and every later call gets the same code
 without being relayed (the fault latches). The adapter sees that code in the session's own tool
-results and ends the episode with ``HarnessFault`` (no result, no evaluation).
+results and ends the episode with ``HarnessFault`` (no result, no evaluation). So does any other
+error result of a shim tool that is not one of the agent's codes (``SHIM_AGENT_CODES`` and the
+adapter's refusal codes), such as Claude Code's own error when this server died.
 
 The step budget is counted here: each ``computer`` call the adapter delivered as an action is
 one step (a screenshot, or a call refused with a code, is not); past the budget a call is
@@ -43,6 +45,10 @@ RELAY_TIMEOUT_S = 900
 REPLY_LIMIT = 16 * 1024 * 1024
 # The relay failed, not the agent: the adapter turns each of these into a HarnessFault.
 RELAY_FAULT_CODES = ("RELAY_UNAVAILABLE", "RELAY_REPLY_TOO_LARGE", "RELAY_REPLY_MALFORMED")
+# The shim's other codes: the agent's own (a call it should not have made, or its budget). Any
+# error result of a shim tool that carries neither these nor the adapter's refusal codes is a
+# harness fault (myco_claude_code_agent.shim_result_fault).
+SHIM_AGENT_CODES = ("UNKNOWN_TOOL", "BAD_ARGUMENTS", "STEP_BUDGET_EXHAUSTED")
 
 # The computer-use actions the adapter maps to OSWorld actions (myco_claude_code_agent.py).
 COMPUTER_ACTIONS = ("left_click", "right_click", "middle_click", "double_click", "triple_click",

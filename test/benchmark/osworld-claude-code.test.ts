@@ -20,8 +20,9 @@
  *    path named claude, recorded in launch.json and audited; the process gets allowlisted,
  *    non-secret env names only; the session's init line must report the subscription login;
  *  - harness faults are never agent outcomes: a session that exits, errors or times out, a
- *    misbound or broken relay, and an observation with no screenshot each raise, record a
- *    harness-fault event, and nothing is evaluated;
+ *    misbound or broken relay, an observation with no screenshot, a shim that never connected
+ *    or died, session tools that are not exactly the shim's two, and any shim tool error that is
+ *    not the agent's own code each raise, record a harness-fault event, and nothing is evaluated;
  *  - ruling (b): at most 50 steps and a 30-minute wall clock per task; running out of the clock
  *    ends the episode and the end state is scored (the agent's budget, never a harness fault);
  *  - the launch the adapter actually used passes the shared launch audit
@@ -569,6 +570,142 @@ describe("harness faults are never agent outcomes (#954 item 1)", () => {
       assistantText: null,
       userText: null,
     });
+  });
+
+  // B1 (#962 round 2): a shim that never connected or died ended as an evaluated DONE (score 0).
+  it.each([
+    [
+      "neverConnected",
+      "SHIM_NOT_CONNECTED",
+      [],
+      "the init line shows myco-osworld failed, no tools",
+    ],
+    ["neverConnectedGate", "SHIM_NOT_CONNECTED", [], "the same, in the gate arm"],
+    [
+      "died",
+      "SHIM_TOOL_ERROR",
+      [],
+      "the first tool result is 'MCP error -32000: Connection closed'",
+    ],
+    ["diedMidEpisode", "SHIM_TOOL_ERROR", [CLICK], "the shim dies after one delivered action"],
+    ["diedGate", "SHIM_TOOL_ERROR", [], "the shim dies, in the gate arm"],
+    ["extraServer", "SHIM_NOT_CONNECTED", [], "a second MCP server next to the shim"],
+    ["pendingServer", "SHIM_NOT_CONNECTED", [], "the shim listed but not connected"],
+    ["noServers", "SHIM_NOT_CONNECTED", [], "an init line with no mcp_servers"],
+    ["extraTool", "SESSION_TOOLS_INVALID", [], "a tool beyond the shim's two"],
+    ["missingTool", "SESSION_TOOLS_INVALID", [], "one of the shim's tools missing"],
+    ["duplicateTool", "SESSION_TOOLS_INVALID", [], "one shim tool listed twice"],
+    [
+      "nonStringTool",
+      "SESSION_TOOLS_INVALID",
+      [],
+      "the shim's two tools and one that is not a name",
+    ],
+    ["noTools", "SESSION_TOOLS_INVALID", [], "an init line with no tools"],
+    ["unknownCode", "SHIM_TOOL_ERROR", [], "a shim tool error with a code that is not the agent's"],
+    ["mcpErrorUnflagged", "SHIM_TOOL_ERROR", [], "Claude Code's MCP failure text without the flag"],
+    ["unmatchedError", "SHIM_TOOL_ERROR", [], "an error result whose call was never seen"],
+  ])(
+    "B1 (round 2): %s raises HarnessFault %s before any DONE: no evaluation, no decision, no gate call, a recorded harness-fault event (%s)",
+    (name, code, actions) => {
+      const r: ArmRun = R.shimFaults[name];
+      expect(r.error).toEqual(["HarnessFault", code]);
+      expect(kinds(r)).toEqual(actions);
+      expect(kinds(r)).not.toContain("DONE");
+      expect(r.evaluations).toBe(0);
+      expect(r.decisionsFile).toBeNull();
+      expect(r.gateCalls ?? []).toEqual([]);
+      expect(r.episode.at(-1)).toMatchObject({ event: "harness-fault", code });
+      expect(r.episode.map((e) => e.event)).not.toContain("turn-end");
+      expect(r.relayDirsLeft).toEqual([]);
+    },
+  );
+
+  it("B1 (round 2): the init line is recorded (names only) and must show the shim connected with exactly its two tools", () => {
+    const tools = SHIM_TOOL_NAMES.map((t) => `mcp__${SHIM_SERVER_NAME}__${t}`);
+    for (const arm of ["no-gate", "gate-before-done", "self-check"]) {
+      expect((R.arms[arm] as ArmRun).episode.find((e) => e.event === "init")).toMatchObject({
+        apiKeySource: "none",
+        mcpServers: [[SHIM_SERVER_NAME, "connected"]],
+        tools,
+      });
+    }
+    expect(
+      (R.shimFaults.neverConnected as ArmRun).episode.find((e) => e.event === "init"),
+    ).toMatchObject({ mcpServers: [[SHIM_SERVER_NAME, "failed"]], tools: [] });
+    // The fake really started no shim, and the model really had nothing to call.
+    const fake = (R.shimFaults.neverConnected as ArmRun).fake;
+    expect(fake.find((e) => e.kind === "tools")?.names).toEqual([]);
+    expect(fake.filter((e) => e.kind === "result")).toEqual([]);
+    // The died case: the session saw Claude Code's transport error, and nothing reached the desktop.
+    const died = (R.shimFaults.died as ArmRun).fake.filter((e) => e.kind === "result");
+    expect(died).toEqual([
+      expect.objectContaining({
+        isError: true,
+        content: [{ text: "MCP error -32000: Connection closed" }],
+      }),
+    ]);
+  });
+
+  it("B1 (round 2): only the agent's own codes stay the agent's; every other shim tool error is a harness fault, read from tool results only", () => {
+    expect(R.shimResultParse).toEqual({
+      connectionClosed: "SHIM_TOOL_ERROR",
+      agentCode: null,
+      budgetCode: null,
+      relayCode: "RELAY_UNAVAILABLE",
+      unknownCode: "SHIM_TOOL_ERROR",
+      codeAndMcpError: "SHIM_TOOL_ERROR",
+      agentCodeAndImage: "SHIM_TOOL_ERROR",
+      noText: "SHIM_TOOL_ERROR",
+      noContent: "SHIM_TOOL_ERROR",
+      success: null,
+      successNoFlag: null,
+      mcpErrorNoFlag: "SHIM_TOOL_ERROR",
+      otherTool: null,
+      unseenCall: "SHIM_TOOL_ERROR",
+      assistantLine: null,
+    });
+    expect(R.toolUses).toEqual({ toolu_7: `mcp__${SHIM_SERVER_NAME}__computer` });
+    // Controls in a live episode: a tool the session was never given, and an agent code Claude
+    // Code prefixed, stay the agent's and the episode goes on to an evaluated DONE.
+    for (const name of ["notGivenTool", "prefixedAgentCode"]) {
+      const r: ArmRun = R.shimAgentResults[name];
+      expect(r.error, name).toBeNull();
+      expect(kinds(r), name).toEqual(["DONE"]);
+      expect(r.evaluations, name).toBe(1);
+    }
+  });
+
+  it("B1 (round 2): every code the shim or the adapter answers with is classed, either a relay fault or an agent code; nothing else is the agent's", () => {
+    const c = R.codeClasses as {
+      refused: string[];
+      shimErrors: string[];
+      adapterCodeResults: string[];
+      agentCodes: string[];
+      relayFaults: string[];
+    };
+    expect(c.agentCodes).toEqual([
+      "ACTION_UNSUPPORTED",
+      "BAD_ARGUMENTS",
+      "COORDINATE_INVALID",
+      "COORDINATE_OFF_SCREEN",
+      "KEY_INVALID",
+      "KEY_UNKNOWN",
+      "SCROLL_AMOUNT_INVALID",
+      "SCROLL_DIRECTION_INVALID",
+      "STEP_BUDGET_EXHAUSTED",
+      "TEXT_INVALID",
+      "UNKNOWN_TOOL",
+    ]);
+    for (const code of c.refused) expect(c.agentCodes, code).toContain(code);
+    for (const code of c.shimErrors) {
+      expect([...c.agentCodes, ...c.relayFaults], code).toContain(code);
+    }
+    for (const code of c.relayFaults) expect(c.agentCodes).not.toContain(code);
+    // EPISODE_ENDED answers a call left open when the adapter closes the session; nothing reads
+    // the session after that, so it is never an agent outcome.
+    expect(c.adapterCodeResults).toEqual(["EPISODE_ENDED"]);
+    expect(c.agentCodes).not.toContain("EPISODE_ENDED");
   });
 
   it("budget and bad-argument codes stay the agent's: an off-screen click and an exhausted step budget are codes, and the episode goes on to its DONE and is evaluated", () => {

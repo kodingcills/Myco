@@ -126,8 +126,8 @@ run_mutant F4-action-reply-without-screenshot-goes-on "$A" '            if shot 
                 conn.close()
                 raise HarnessFault("NO_SCREENSHOT")
             session.reply(conn, tool_result([{"type": "text", "text": "ok"}, shot]))' '            session.reply(conn, tool_result([{"type": "text", "text": "ok"}] + ([shot] if shot else [])))' "$TC"
-run_mutant F5-relay-fault-ignored "$A" '            if kind == "relay-fault":
-                raise HarnessFault(value)' '            if kind == "relay-fault":
+run_mutant F5-relay-fault-ignored "$A" '            if kind == "shim-fault":
+                raise HarnessFault(value)' '            if kind == "shim-fault":
                 continue' "$TC"
 run_mutant F6-shim-fault-not-latched "$S" '        if self.fault is not None:
             return error_result(self.fault)' '        if False:
@@ -157,6 +157,34 @@ run_mutant A4-patch-builds-stock-agent src/gate-hooks/osworld/run_multienv_claud
 # N2: the session's key source.
 run_mutant A5-any-key-source "$A" '        if source != SUBSCRIPTION_KEY_SOURCE:' '        if False:' "$TC"
 run_mutant A6-init-line-not-required "$A" '            if not session.init_seen:' '            if False:' "$TC"
+# #962 round 2, B1: the init line must show the shim connected and exactly its two tools.
+run_mutant G1-shim-connection-unchecked "$A" '        if not (isinstance(servers, list) and len(servers) == 1' '        if False and (isinstance(servers, list) and len(servers) == 1' "$TC"
+run_mutant G2-any-shim-status "$A" '                and servers[0].get("status") == SHIM_CONNECTED):' '                ):' "$TC"
+run_mutant G3-extra-server-accepted "$A" 'isinstance(servers, list) and len(servers) == 1 and' 'isinstance(servers, list) and len(servers) >= 1 and' "$TC"
+run_mutant G4-session-tools-unchecked "$A" '        if (not isinstance(tools, list) or len(tools) != len(ALLOWED_TOOLS)' '        if False and (not isinstance(tools, list) or len(tools) != len(ALLOWED_TOOLS)' "$TC"
+run_mutant G5-tool-count-unchecked "$A" ' or len(tools) != len(ALLOWED_TOOLS)' '' "$TC"
+# #962 round 2, B1: a shim tool error that is not the agent's own code is a harness fault.
+run_mutant G6-only-relay-codes-read "$A" '                code = shim_result_fault(msg, uses)' '                code = relay_fault(msg)' "$TC"
+run_mutant G7-unflagged-mcp-error-ignored "$A" '        if block.get("is_error") is not True and not mcp_failed:' '        if block.get("is_error") is not True:' "$TC"
+run_mutant G8-any-shim-code-is-the-agents "$A" 'c is not None and c.group(1) in AGENT_CODES' 'c is not None' "$TC"
+run_mutant G9-mcp-error-with-a-code-accepted "$A" '        if mcp_failed or not texts or not all(' '        if not texts or not all(' "$TC"
+run_mutant G10-unseen-call-skipped "$A" '        if name is not None and name not in ALLOWED_TOOLS:' '        if name not in ALLOWED_TOOLS:' "$TC"
+run_mutant G11-not-given-tool-counted "$A" '        if name is not None and name not in ALLOWED_TOOLS:
+            continue' '        if False:
+            continue' "$TC"
+run_mutant G12-tool-uses-not-tracked "$A" '                uses.update(tool_uses(msg))' '                pass' "$TC"
+run_mutant G13-refusal-code-unclassed "$A" '"KEY_INVALID", "KEY_UNKNOWN", ' '"KEY_INVALID", ' "$TC"
+run_mutant G14-budget-code-unclassed "$S" 'SHIM_AGENT_CODES = ("UNKNOWN_TOOL", "BAD_ARGUMENTS", "STEP_BUDGET_EXHAUSTED")' 'SHIM_AGENT_CODES = ("UNKNOWN_TOOL", "BAD_ARGUMENTS")' "$TC"
+run_mutant G15-relay-codes-are-the-agents "$A" 'AGENT_CODES = frozenset(SHIM_AGENT_CODES + REFUSAL_CODES)' 'AGENT_CODES = frozenset(SHIM_AGENT_CODES + REFUSAL_CODES + RELAY_FAULT_CODES)' "$TC"
+run_mutant G16-error-without-text-accepted "$A" '        if mcp_failed or not texts or not all(' '        if mcp_failed or not all(' "$TC"
+# #962 follow-up 3: the seam (the route's and the recorder's own files through the real check).
+TS=test/benchmark/osworld-plumbing-seam.test.ts
+run_mutant J1-seam-shim-connection-unchecked "$A" '        if not (isinstance(servers, list) and len(servers) == 1' '        if False and (isinstance(servers, list) and len(servers) == 1' "$TS"
+run_mutant J2-seam-harness-fault-not-flagged "$PL" '    if (e.event === "harness-fault") errors.push(' '    if (false) errors.push(' "$TS"
+run_mutant J3-seam-decision-not-persisted "$H" '        if recorder is None:
+            raise ValueError(RECORDER_REQUIRED)' '        if recorder is None:
+            raise ValueError(RECORDER_REQUIRED)
+        recorder = (lambda entry: None)' "$TS"
 # Ruling (b): the cap and the per-task clock.
 run_mutant B1-route-step-cap-dropped "$A" 'not 1 <= step_budget <= R1_MAX_STEPS' 'not 1 <= step_budget' "$TC"
 run_mutant B2-route-clock-cap-dropped "$A" 'not 1 <= task_timeout_s <= R1_TASK_TIMEOUT_S' 'not 1 <= task_timeout_s' "$TC"

@@ -279,6 +279,65 @@ report["harnessFaults"] = {
                              relayPath=os.path.join(WORK, "no-such-relay.sock"),
                              name="relay-down-gate"),
 }
+# B1 (#962 round 2): a shim that never connected, or died, and any other shim tool error that is
+# not the agent's own code. Each is the harness's fault, never a graded DONE.
+COMPUTER_TOOL = "mcp__%s__computer" % shim.SERVER_NAME
+report["shimFaults"] = {
+    # The init line shows myco-osworld failed and no tools; the model has nothing to call.
+    "neverConnected": run_arm("no-gate", turns=[[{"final": "done"}]], shimFailed=True,
+                              name="never-connected"),
+    "neverConnectedGate": run_arm("gate-before-done", turns=[[{"final": "done"}]],
+                                  replies=[reply("verified", True, ["ORACLE_PASS"])],
+                                  shimFailed=True, name="never-connected-gate"),
+    # The init line shows it connected; the first tool result is Claude Code's transport error.
+    "died": run_arm("no-gate", turns=[[{"killShim": True}, SHOT, {"final": "done"}]],
+                    name="died"),
+    # It dies after one delivered action.
+    "diedMidEpisode": run_arm("no-gate", turns=[[CLICK, {"killShim": True}, CLICK,
+                                                 {"final": "done"}]], name="died-mid"),
+    "diedGate": run_arm("gate-before-done", turns=[[{"killShim": True}, SHOT, {"final": "done"}]],
+                        replies=[reply("verified", True, ["ORACLE_PASS"])], name="died-gate"),
+    # A second server next to the shim, or a connected shim listed twice.
+    "extraServer": run_arm("no-gate", turns=[[{"final": "done"}]], initMcpServers=[
+        {"name": shim.SERVER_NAME, "status": "connected"}, {"name": "other", "status": "connected"}],
+        name="extra-server"),
+    "pendingServer": run_arm("no-gate", turns=[[{"final": "done"}]], initMcpServers=[
+        {"name": shim.SERVER_NAME, "status": "pending"}], name="pending-server"),
+    "noServers": run_arm("no-gate", turns=[[{"final": "done"}]], initMcpServers=None,
+                         name="no-servers"),
+    # Tools that are not exactly the shim's two.
+    "extraTool": run_arm("no-gate", turns=[[{"final": "done"}]],
+                         initTools=list(route.ALLOWED_TOOLS) + ["Bash"], name="extra-tool"),
+    "missingTool": run_arm("no-gate", turns=[[{"final": "done"}]],
+                           initTools=[route.ALLOWED_TOOLS[0]], name="missing-tool"),
+    "duplicateTool": run_arm("no-gate", turns=[[{"final": "done"}]],
+                             initTools=[route.ALLOWED_TOOLS[0]] * 2, name="duplicate-tool"),
+    "nonStringTool": run_arm("no-gate", turns=[[{"final": "done"}]],
+                             initTools=list(route.ALLOWED_TOOLS) + [7], name="non-string-tool"),
+    "noTools": run_arm("no-gate", turns=[[{"final": "done"}]], initTools=None, name="no-tools"),
+    # A shim tool error carrying a code that is not the agent's.
+    "unknownCode": run_arm("no-gate", turns=[[{"toolResult": {"is_error": True, "content": [
+        {"type": "text", "text": "SHIM_ERROR SOMETHING_NEW"}]}, "useName": COMPUTER_TOOL},
+        {"final": "done"}]], name="unknown-code"),
+    # Claude Code's MCP failure text without the error flag.
+    "mcpErrorUnflagged": run_arm("no-gate", turns=[[{"toolResult": {"content": [
+        {"type": "text", "text": "MCP error -32001: Request timed out"}]},
+        "useName": COMPUTER_TOOL}, {"final": "done"}]], name="mcp-unflagged"),
+    # An error result whose call was never seen: fails closed.
+    "unmatchedError": run_arm("no-gate", turns=[[{"toolResult": {"is_error": True,
+                                                                 "content": "boom"}},
+                                                 {"final": "done"}]], name="unmatched"),
+}
+# Controls: these stay the agent's. A tool the session was never given (the shim never saw the
+# call), and an agent code Claude Code prefixed, both go on to an evaluated DONE.
+report["shimAgentResults"] = {
+    "notGivenTool": run_arm("no-gate", turns=[[{"toolResult": {"is_error": True, "content":
+        "<tool_use_error>Error: No such tool available: Bash</tool_use_error>"},
+        "useName": "Bash"}, {"final": "done"}]], name="not-given-tool"),
+    "prefixedAgentCode": run_arm("no-gate", turns=[[{"toolResult": {"is_error": True, "content":
+        "Error: SHIM_ERROR KEY_UNKNOWN"}, "useName": COMPUTER_TOOL}, {"final": "done"}]],
+        name="prefixed-agent-code"),
+}
 # N2: the session's init line must report the subscription login; anything else fails closed.
 report["keySource"] = {
     "apiKey": run_arm("no-gate", turns=[[CLICK, {"final": "done"}]],
@@ -598,6 +657,64 @@ report["relayFaultParse"] = {
         {"type": "text", "text": "SHIM_ERROR RELAY_UNAVAILABLE"}]}}),
     "userText": route.relay_fault({"type": "user", "message": {"content": [
         {"type": "text", "text": "SHIM_ERROR RELAY_UNAVAILABLE"}]}}),
+}
+
+
+def tool_line(block, use_id="toolu_1"):
+    return {"type": "user", "message": {"role": "user", "content": [
+        dict(block, type="tool_result", tool_use_id=use_id)]}}
+
+
+_shim_uses = {"toolu_1": COMPUTER_TOOL, "toolu_2": "Bash"}
+report["shimResultParse"] = {
+    name: route.shim_result_fault(tool_line(block, use_id), _shim_uses)
+    for name, (block, use_id) in {
+        "connectionClosed": ({"is_error": True, "content": [
+            {"type": "text", "text": "MCP error -32000: Connection closed"}]}, "toolu_1"),
+        "agentCode": ({"is_error": True, "content": [
+            {"type": "text", "text": "SHIM_ERROR COORDINATE_OFF_SCREEN"}]}, "toolu_1"),
+        "budgetCode": ({"is_error": True, "content": "SHIM_ERROR STEP_BUDGET_EXHAUSTED"},
+                       "toolu_1"),
+        "relayCode": ({"is_error": True, "content": "SHIM_ERROR RELAY_UNAVAILABLE"}, "toolu_1"),
+        "unknownCode": ({"is_error": True, "content": "SHIM_ERROR NOT_A_CODE"}, "toolu_1"),
+        "codeAndMcpError": ({"is_error": True, "content":
+                             "SHIM_ERROR KEY_UNKNOWN MCP error -32000"}, "toolu_1"),
+        "agentCodeAndImage": ({"is_error": True, "content": [
+            {"type": "text", "text": "SHIM_ERROR KEY_UNKNOWN"},
+            {"type": "image", "data": "x"}]}, "toolu_1"),
+        "noText": ({"is_error": True, "content": []}, "toolu_1"),
+        "noContent": ({"is_error": True}, "toolu_1"),
+        "success": ({"is_error": False, "content": [{"type": "text", "text": "ok"}]}, "toolu_1"),
+        "successNoFlag": ({"content": [{"type": "text", "text": "ok"}]}, "toolu_1"),
+        "mcpErrorNoFlag": ({"content": "MCP error -32001: Request timed out"}, "toolu_1"),
+        "otherTool": ({"is_error": True, "content": "No such tool available: Bash"}, "toolu_2"),
+        "unseenCall": ({"is_error": True, "content": "boom"}, "toolu_9"),
+    }.items()
+}
+report["shimResultParse"]["assistantLine"] = route.shim_result_fault(
+    {"type": "assistant", "message": {"content": [{"type": "text",
+                                                   "text": "MCP error -32000"}]}}, _shim_uses)
+report["toolUses"] = route.tool_uses({"type": "assistant", "message": {"content": [
+    {"type": "text", "text": "x"}, {"type": "tool_use", "id": "toolu_7", "name": COMPUTER_TOOL},
+    {"type": "tool_use", "id": 7, "name": "nope"}]}})
+
+
+# Every code the shim and the adapter can answer the agent with is classified: either a relay
+# fault (harness) or an agent code. A code added to either file without a class fails here.
+def literal_codes(path, call):
+    with open(path, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    return sorted({n.args[0].value for n in ast.walk(tree)
+                   if isinstance(n, ast.Call) and getattr(n.func, "id", None) == call
+                   and n.args and isinstance(n.args[0], ast.Constant)})
+
+
+report["codeClasses"] = {
+    "refused": literal_codes(route.__file__, "ActionRefused"),
+    "shimErrors": literal_codes(shim.__file__, "error_result"),
+    "adapterCodeResults": literal_codes(route.__file__, "code_result"),
+    "agentCodes": sorted(route.AGENT_CODES),
+    "relayFaults": list(shim.RELAY_FAULT_CODES),
 }
 
 # The recorder: one trial, in order, closed codes-only shapes, never over an old file.

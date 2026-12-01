@@ -49,12 +49,20 @@ Never the paid API:
   Console login) ends the episode as ``PaidRouteRefused`` before any action reaches the desktop,
   and a session that never reports its init line is a harness fault.
 
+The same init line must show the ``myco-osworld`` server connected (``mcp_servers`` exactly that
+one server, status ``connected``) and the session's tools exactly the shim's two
+(``ALLOWED_TOOLS``); otherwise the episode ends as ``HarnessFault`` (``SHIM_NOT_CONNECTED`` or
+``SESSION_TOOLS_INVALID``) before any action: a shim that never connected leaves the model
+nothing to call, and its turn's end must never become a DONE (#962 round 2, B1).
+
 No key passes through this module, its argv or its records; it reads names, never values.
 
 Harness faults are never agent outcomes: a session that exits, errors or times out before its
 turn ends, a relayed call bound to another trial or naming no shim tool, an observation with no
-screenshot, and a relay the shim could not reach or that answered badly (the shim's
-``RELAY_FAULT_CODES``, seen in the session's own tool results) each raise ``HarnessFault``. The
+screenshot, a relay the shim could not reach or that answered badly (the shim's
+``RELAY_FAULT_CODES``, seen in the session's own tool results), and any other error result of a
+shim tool that is not one of the agent's own codes (``AGENT_CODES``; for example Claude Code's
+``MCP error -32000: Connection closed`` when the shim died) each raise ``HarnessFault``. The
 episode ends with no result and no evaluation (the R1 grader reads it as ungradable), never a
 DONE or a FAIL, and the route records a ``harness-fault`` event.
 
@@ -85,7 +93,14 @@ import threading
 import time
 from base64 import b64encode
 
-from myco_osworld_shim import RELAY_FAULT_CODES, RUN_ENV, SERVER_NAME, STEP_BUDGET_ENV, TOOL_NAMES
+from myco_osworld_shim import (
+    RELAY_FAULT_CODES,
+    RUN_ENV,
+    SERVER_NAME,
+    SHIM_AGENT_CODES,
+    STEP_BUDGET_ENV,
+    TOOL_NAMES,
+)
 from myco_run_record import NAME, DecisionRecorder
 
 ROUTE = "headless-claude-code-ultra"
@@ -102,6 +117,19 @@ INIT_GRACE_S = 10
 RELAY_FAULT = re.compile(r"SHIM_ERROR (%s)\b" % "|".join(RELAY_FAULT_CODES))
 SHIM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "myco_osworld_shim.py")
 ALLOWED_TOOLS = tuple("mcp__%s__%s" % (SERVER_NAME, t) for t in TOOL_NAMES)
+# What the init line's mcp_servers must hold: the shim, connected, and nothing else.
+SHIM_CONNECTED = "connected"
+# The codes the adapter answers a computer call with when it maps to no OSWorld action
+# (ActionRefused): the agent's own, never a harness fault.
+REFUSAL_CODES = ("BAD_ARGUMENTS", "ACTION_UNSUPPORTED", "COORDINATE_INVALID",
+                 "COORDINATE_OFF_SCREEN", "KEY_INVALID", "KEY_UNKNOWN", "TEXT_INVALID",
+                 "SCROLL_AMOUNT_INVALID", "SCROLL_DIRECTION_INVALID")
+# Every code a shim tool's error result may carry and still be the agent's outcome. Any other
+# error result of a shim tool is a harness fault (SHIM_TOOL_ERROR).
+AGENT_CODES = frozenset(SHIM_AGENT_CODES + REFUSAL_CODES)
+SHIM_CODE = re.compile(r"\bSHIM_ERROR ([A-Z_]+)\b")
+# Claude Code's own text for a failed MCP call (transport closed, server gone, timeout).
+MCP_ERROR = re.compile(r"\bMCP error\b")
 # The one system-prompt addition: how to end, in AnthropicAgent's terms (a turn without a tool
 # call is DONE). Identical in every arm; it names no gate.
 SYSTEM_PROMPT = ("Use the screenshot and computer tools to do the task on the desktop. When the "
@@ -233,6 +261,11 @@ def computer_action(arguments, screen):
     raise ActionRefused("ACTION_UNSUPPORTED")
 
 
+def _plain(value):
+    """A recordable name: a plain string, or None (the record never carries free text)."""
+    return value if isinstance(value, str) and NAME.match(value) else None
+
+
 def child_env(parent):
     """The claude process's environment: allowlisted non-secret names only, never a paid route."""
     env = {k: parent[k] for k in CHILD_ENV_KEYS if k in parent and isinstance(parent[k], str)}
@@ -284,6 +317,67 @@ def relay_fault(msg):
             found = RELAY_FAULT.search(text) if isinstance(text, str) else None
             if found:
                 return found.group(1)
+    return None
+
+
+def tool_uses(msg):
+    """{tool_use_id: tool name} for the tool calls in one stream-json ``assistant`` line."""
+    if not isinstance(msg, dict) or msg.get("type") != "assistant":
+        return {}
+    message = msg.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    uses = {}
+    for block in content if isinstance(content, list) else []:
+        if (isinstance(block, dict) and block.get("type") == "tool_use"
+                and isinstance(block.get("id"), str)):
+            uses[block["id"]] = block.get("name")
+    return uses
+
+
+def _result_texts(block):
+    inner = block.get("content")
+    if isinstance(inner, str):
+        return [inner]
+    if isinstance(inner, list):
+        return [b.get("text") if isinstance(b, dict) and b.get("type") == "text" else None
+                for b in inner]
+    return [None]
+
+
+def shim_result_fault(msg, uses):
+    """The harness fault one stream-json line's shim tool results show, or None (#962 B1).
+
+    A relay fault code (``relay_fault``) is returned as itself. Any other error result of a shim
+    tool is ``SHIM_TOOL_ERROR`` unless every text in it is the agent's own code
+    (``SHIM_ERROR <code>``, code in ``AGENT_CODES``): Claude Code's own MCP failure text (the
+    shim died, never answered, or its transport closed), an error with no text, or an unknown
+    code all end the episode as a harness fault. A result is a shim tool's unless its call
+    (``uses``, from the session's assistant lines) named another tool; a result whose call was
+    never seen counts as the shim's, so an unmatched error fails closed. A result of a tool the
+    session does not have (the model called a name it was not given) stays the agent's: the shim
+    never saw it.
+    """
+    code = relay_fault(msg)
+    if code is not None:
+        return code
+    if not isinstance(msg, dict) or msg.get("type") != "user":
+        return None
+    message = msg.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    for block in content if isinstance(content, list) else []:
+        if not isinstance(block, dict) or block.get("type") != "tool_result":
+            continue
+        name = uses.get(block.get("tool_use_id"))
+        if name is not None and name not in ALLOWED_TOOLS:
+            continue
+        texts = _result_texts(block)
+        mcp_failed = any(isinstance(t, str) and MCP_ERROR.search(t) for t in texts)
+        if block.get("is_error") is not True and not mcp_failed:
+            continue
+        codes = [SHIM_CODE.search(t) if isinstance(t, str) else None for t in texts]
+        if mcp_failed or not texts or not all(c is not None and c.group(1) in AGENT_CODES
+                                              for c in codes):
+            return "SHIM_TOOL_ERROR"
     return None
 
 
@@ -359,6 +453,7 @@ class Session:
         threading.Thread(target=self._accept, daemon=True).start()
 
     def _read(self):
+        uses = {}
         for raw in self.proc.stdout:
             try:
                 msg = json.loads(raw)
@@ -371,9 +466,10 @@ class Session:
             elif msg.get("type") == "result":
                 self.events.put(("result", msg))
             else:
-                code = relay_fault(msg)
+                uses.update(tool_uses(msg))
+                code = shim_result_fault(msg, uses)
                 if code is not None:
-                    self.events.put(("relay-fault", code))
+                    self.events.put(("shim-fault", code))
         self.events.put(("eof", None))
 
     def _accept(self):
@@ -601,13 +697,31 @@ class ClaudeCodeAgent:
         return session
 
     def _check_init(self, session, msg):
-        """The session's init line: it must report the subscription login, or the episode ends."""
+        """The session's init line: the subscription login, the shim connected, exactly its tools.
+
+        Anything else ends the episode before any action: another key source is
+        ``PaidRouteRefused``; a shim that is not the one connected server is ``HarnessFault``
+        ``SHIM_NOT_CONNECTED``; tools that are not exactly the shim's two are ``HarnessFault``
+        ``SESSION_TOOLS_INVALID`` (#962 round 2, B1).
+        """
         source = msg.get("apiKeySource")
+        servers = msg.get("mcp_servers")
+        tools = msg.get("tools")
         session.init_seen = True
-        self._record({"event": "init", "apiKeySource": source if isinstance(source, str)
-                      and NAME.match(source) else None})
+        self._record({"event": "init", "apiKeySource": _plain(source),
+                      "mcpServers": [[_plain(s.get("name")), _plain(s.get("status"))]
+                                     if isinstance(s, dict) else None
+                                     for s in servers] if isinstance(servers, list) else None,
+                      "tools": [_plain(t) for t in tools] if isinstance(tools, list) else None})
         if source != SUBSCRIPTION_KEY_SOURCE:
             raise PaidRouteRefused("PAID_KEY_SOURCE_REFUSED")
+        if not (isinstance(servers, list) and len(servers) == 1 and isinstance(servers[0], dict)
+                and servers[0].get("name") == SERVER_NAME
+                and servers[0].get("status") == SHIM_CONNECTED):
+            raise HarnessFault("SHIM_NOT_CONNECTED")
+        if (not isinstance(tools, list) or len(tools) != len(ALLOWED_TOOLS)
+                or sorted(t for t in tools if isinstance(t, str)) != sorted(ALLOWED_TOOLS)):
+            raise HarnessFault("SESSION_TOOLS_INVALID")
 
     def _await_init(self, session, first):
         """Hold events that arrived before the init line until it comes; fail closed if not."""
@@ -690,7 +804,7 @@ class ClaudeCodeAgent:
             if kind == "init":
                 self._check_init(session, value)
                 continue
-            if kind == "relay-fault":
+            if kind == "shim-fault":
                 raise HarnessFault(value)
             if kind == "bad-request":
                 raise HarnessFault("RELAY_REQUEST_INVALID")

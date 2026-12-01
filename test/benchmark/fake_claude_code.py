@@ -15,10 +15,18 @@ argv, its environment's NAMES (never values), the tools the server listed, the u
 and each tool result (codes and decoded screenshot bytes).
 
 Script: {"report": path, "turns": [[step, ...], ...], "serverEnv"?: {...}, "relayPath"?: path,
-"apiKeySource"?: str, "noInit"?: bool}. A step is one of {"call": tool, "input": {...}},
+"apiKeySource"?: str, "noInit"?: bool, "shimFailed"?: bool, "initMcpServers"?: [...],
+"initTools"?: [...]}. A step is one of {"call": tool, "input": {...}},
 {"relay": request-object-or-raw-string} (sent straight to the adapter's relay socket, as a
 misbound or broken shim would), {"final": text}, {"errorResult": true}, {"exit": code},
-{"sleep": seconds}.
+{"sleep": seconds}, {"killShim": true}, {"toolResult": {...}} (one raw tool_result block,
+printed as the session's user line, after an assistant tool_use line for ``"useName"``).
+
+As Claude Code does, the init line lists each MCP server's status (``mcp_servers``) and the
+session's tools. ``shimFailed`` is a shim that never connected: it is not started, the init line
+shows it ``failed`` with no tools, and the model has nothing to call. ``killShim`` kills the
+running shim; a later call is answered as Claude Code answers a call to a dead server, with the
+error result ``MCP error -32000: Connection closed``.
 """
 
 import base64
@@ -62,10 +70,11 @@ RELAY = ARGS[1]
 if "relayPath" in PLAN:
     # A shim pointed at a relay that is not there (the test's unreachable-relay case).
     ARGS[1] = PLAN["relayPath"]
-server = subprocess.Popen([SERVER["command"]] + ARGS,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                          env=server_env)
+server = None if PLAN.get("shimFailed") else subprocess.Popen(
+    [SERVER["command"]] + ARGS, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    env=server_env)
 _ids = [0]
+MCP_CLOSED = "MCP error -32000: Connection closed"
 
 
 def rpc(method, params=None, notify=False):
@@ -102,15 +111,34 @@ def raw_relay(request):
     return b"".join(chunks).decode("utf-8", "replace")
 
 
-init = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                          "clientInfo": {"name": "fake-claude", "version": "1"}})
-rpc("notifications/initialized", notify=True)
-tools = rpc("tools/list")["result"]["tools"]
-note("tools", server=NAME, names=[t["name"] for t in tools], serverInfo=init["result"]["serverInfo"])
+if server is None:
+    tools = []
+    note("tools", server=NAME, names=[], serverInfo=None)
+else:
+    init = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                              "clientInfo": {"name": "fake-claude", "version": "1"}})
+    rpc("notifications/initialized", notify=True)
+    tools = rpc("tools/list")["result"]["tools"]
+    note("tools", server=NAME, names=[t["name"] for t in tools],
+         serverInfo=init["result"]["serverInfo"])
 if not PLAN.get("noInit"):
     emit({"type": "system", "subtype": "init", "session_id": "fake-session",
           "apiKeySource": PLAN.get("apiKeySource", "none"),
-          "tools": ["mcp__%s__%s" % (NAME, t["name"]) for t in tools]})
+          "mcp_servers": PLAN.get("initMcpServers", [
+              {"name": NAME, "status": "failed" if server is None else "connected"}]),
+          "tools": PLAN.get("initTools", ["mcp__%s__%s" % (NAME, t["name"]) for t in tools])})
+
+
+def tool_call(name, arguments):
+    """One tool call as Claude Code makes it: the MCP result, or its error for a dead server."""
+    if server is None or server.poll() is not None:
+        return {"content": [{"type": "text", "text": MCP_CLOSED}], "isError": True}
+    return rpc("tools/call", {"name": name, "arguments": arguments})["result"]
+
+
+def emit_tool_use(use_id, name, arguments):
+    emit({"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": use_id, "name": name, "input": arguments}]}})
 
 turns = list(PLAN["turns"])
 n = 0
@@ -124,8 +152,10 @@ for line in sys.stdin:
     n += 1
     for step in steps:
         if "call" in step:
-            res = rpc("tools/call", {"name": step["call"], "arguments": step.get("input", {})})
-            result = res["result"]
+            _ids[0] += 1
+            use_id = "toolu_%d" % _ids[0]
+            emit_tool_use(use_id, "mcp__%s__%s" % (NAME, step["call"]), step.get("input", {}))
+            result = tool_call(step["call"], step.get("input", {}))
             seen = []
             echoed = []
             for block in result["content"]:
@@ -139,8 +169,20 @@ for line in sys.stdin:
                  isError=result["isError"], content=seen)
             # As Claude Code's verbose stream-json does: the tool result, as a user message.
             emit({"type": "user", "message": {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "toolu_%d" % _ids[0],
+                {"type": "tool_result", "tool_use_id": use_id,
                  "content": echoed, "is_error": result["isError"]}]}})
+        elif "toolResult" in step:
+            _ids[0] += 1
+            use_id = "toolu_%d" % _ids[0]
+            if "useName" in step:
+                emit_tool_use(use_id, step["useName"], {})
+            emit({"type": "user", "message": {"role": "user", "content": [
+                dict(step["toolResult"], type="tool_result", tool_use_id=use_id)]}})
+            note("toolResult", block=step["toolResult"])
+        elif step.get("killShim"):
+            server.kill()
+            server.wait()
+            note("killShim")
         elif "relay" in step:
             note("relay", reply=raw_relay(step["relay"]))
         elif "sleep" in step:

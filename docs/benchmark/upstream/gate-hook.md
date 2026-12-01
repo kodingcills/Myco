@@ -461,10 +461,15 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
     unreadable;
   - an observation with no screenshot;
   - a relay the shim cannot reach or that answers badly. The shim answers with a relay fault
-    code and latches it; the route reads the code from the session's own tool results.
+    code and latches it; the route reads the code from the session's own tool results;
+  - an init line that does not show `myco-osworld` as the one connected MCP server
+    (`SHIM_NOT_CONNECTED`), or whose tools are not exactly the shim's two
+    (`SESSION_TOOLS_INVALID`), before any action;
+  - any other error result of a shim tool, such as Claude Code's own
+    `MCP error -32000: Connection closed` when the shim died (`SHIM_TOOL_ERROR`).
 
-  Budget and bad-argument codes (`STEP_BUDGET_EXHAUSTED`, `COORDINATE_OFF_SCREEN` and the
-  like) stay the agent's: they are codes, and the episode goes on.
+  Only the agent's own codes stay the agent's (`AGENT_CODES`: `STEP_BUDGET_EXHAUSTED`,
+  `COORDINATE_OFF_SCREEN` and the other refusal codes): they are codes, and the episode goes on.
 - **Budget (ruling (b)):** at most 50 steps (counted by the shim) and a 30-minute wall clock
   per task, from the session's start. When the clock runs out the session ends and OSWorld
   scores the end state. That is the agent's budget, never a harness fault. Every route record
