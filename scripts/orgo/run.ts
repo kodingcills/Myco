@@ -70,10 +70,48 @@ export type Context = {
   created: Set<string>;
   /** Computer ids present at preflight; anything else present later is ours to delete. */
   baseline: Set<string>;
-  /** `performance.now()` value after which no further polling or allocation happens. */
+  /** `clock.now()` value after which no further polling or allocation happens. */
   deadlineAt: number;
+  /** The clock every deadline decision reads; the real one unless a test injects its own. */
+  clock?: Clock;
   probe: boolean;
   lowestCents: number;
+};
+
+/**
+ * The time source of the run and cleanup bounds: `now` for every deadline comparison and
+ * `timeout` for every deadline-bound abort signal. Injected only by tests, so a deadline
+ * abort is reached when the test says, not when a runner happens to be fast or slow.
+ */
+export type Clock = { now: () => number; timeout: (ms: number) => AbortSignal };
+const realClock: Clock = {
+  now: () => performance.now(),
+  timeout: (ms) => AbortSignal.timeout(ms),
+};
+const clockOf = (ctx: { clock?: Clock }) => ctx.clock ?? realClock;
+
+/**
+ * How far short of a bound `now()` may still be when that bound's timer fires for the abort to
+ * count as the bound. A Node timer counts from the event loop's cached time, which can trail
+ * `performance.now()` after a long tick on a slow runner, so it can fire slightly early (#1034).
+ * A timer that fires earlier than this did not reach the bound: the abort is a transport failure.
+ */
+export const boundToleranceMs = 250;
+
+/**
+ * Whether a failed request or poll ended at its bound. Either the timer that was set to the bound
+ * fired AND the bound has really been reached, within `boundToleranceMs`; or the clock alone is
+ * past the bound. A fired timer far short of the bound, or any failure near the bound while its
+ * timer has not fired, is not the bound.
+ */
+const boundReached = (
+  clock: Clock,
+  deadlineAt: number,
+  timer: { atBound: boolean; signal: AbortSignal },
+) => {
+  const now = clock.now();
+  if (now >= deadlineAt) return true;
+  return timer.atBound && timer.signal.aborted && now >= deadlineAt - boundToleranceMs;
 };
 
 export const runBoundMs = 20 * 60_000;
@@ -133,7 +171,7 @@ async function billable(
   const beforeCents = ctx.lastCents;
   const reply = await call();
   const immediateCents = await credit(ctx).catch(() => null);
-  if (performance.now() < ctx.deadlineAt) await ctx.sleep(3_000);
+  if (clockOf(ctx).now() < ctx.deadlineAt) await ctx.sleep(3_000);
   const delayedCents = await credit(ctx).catch(() => null);
   const observed = delayedCents ?? immediateCents;
   if (observed !== null) ctx.lastCents = observed;
@@ -177,15 +215,22 @@ async function liveInventory(ctx: Pick<Context, "api" | "workspaceId">): Promise
 }
 
 const limitsFor = (ctx: Pick<Context, "probe">) => (ctx.probe ? probeLimits : smallLimits);
-const checkDeadline = (ctx: Pick<Context, "deadlineAt">) => {
-  if (performance.now() >= ctx.deadlineAt) throw new DeadlineError();
+const checkDeadline = (ctx: Pick<Context, "deadlineAt" | "clock">) => {
+  if (clockOf(ctx).now() >= ctx.deadlineAt) throw new DeadlineError();
 };
 
 /** Refresh credit and inventory before a potentially billable transition. */
 export async function allow(
   ctx: Pick<
     Context,
-    "api" | "workspaceId" | "probe" | "startCents" | "lastCents" | "lowestCents" | "deadlineAt"
+    | "api"
+    | "workspaceId"
+    | "probe"
+    | "startCents"
+    | "lastCents"
+    | "lowestCents"
+    | "deadlineAt"
+    | "clock"
   >,
   additional: number,
   gateObservation = false,
@@ -202,18 +247,22 @@ export async function allow(
 const succeeded = (reply: Reply) => reply.status >= 200 && reply.status < 300;
 const deletedOrAbsent = (reply: Reply) => succeeded(reply) || reply.status === 404;
 
-function boundedApi(api: Api, deadlineAt: number, cleanup = false): Api {
+function boundedApi(api: Api, deadlineAt: number, cleanup = false, clock = realClock): Api {
   const deadlineError = () =>
     cleanup ? new Error("60 second cleanup bound reached") : new DeadlineError();
   return async (method, path, payload, pollSignal) => {
-    const remaining = deadlineAt - performance.now();
+    const remaining = deadlineAt - clock.now();
     if (remaining <= 0) throw deadlineError();
-    const timeout = AbortSignal.timeout(Math.ceil(Math.min(remaining, cleanup ? 5_000 : 75_000)));
+    const cap = cleanup ? 5_000 : 75_000;
+    // The timer is set to the rest of the bound or to the per-request cap. Only a timer set to the
+    // bound can end the request at the bound, and only once the bound is really reached (#1034).
+    const atBound = remaining <= cap;
+    const timeout = clock.timeout(Math.ceil(atBound ? remaining : cap));
     const signal = pollSignal ? AbortSignal.any([timeout, pollSignal]) : timeout;
     try {
       return await api(method, path, payload, signal);
     } catch (error) {
-      if (performance.now() >= deadlineAt) throw deadlineError();
+      if (boundReached(clock, deadlineAt, { atBound, signal: timeout })) throw deadlineError();
       throw error;
     }
   };
@@ -350,7 +399,7 @@ async function bash(
   signal?: AbortSignal,
 ): Promise<Reply> {
   checkDeadline(ctx);
-  const remainingSeconds = Math.ceil((ctx.deadlineAt - performance.now()) / 1_000);
+  const remainingSeconds = Math.ceil((ctx.deadlineAt - clockOf(ctx).now()) / 1_000);
   return ctx.api(
     "POST",
     `/api/computers/${id}/bash`,
@@ -365,25 +414,33 @@ function text(reply: Reply): string {
 
 /** Poll until ready or `limitMs`; throws DeadlineError once the run bound is reached. */
 export async function until(
-  ctx: Pick<Context, "sleep" | "deadlineAt">,
+  ctx: Pick<Context, "sleep" | "deadlineAt" | "clock">,
   _id: string,
   ready: (reply: Reply) => boolean,
   limitMs: number,
   poll: (signal: AbortSignal) => Promise<Reply>,
 ): Promise<{ ms: number; reply: Reply | null }> {
-  const started = performance.now();
+  const clock = clockOf(ctx);
+  const started = clock.now();
   checkDeadline(ctx);
   const pollDeadline = Math.min(started + limitMs, ctx.deadlineAt);
-  const signal = AbortSignal.timeout(Math.max(0, Math.ceil(pollDeadline - performance.now())));
-  while (performance.now() < pollDeadline) {
+  // As in `boundedApi`: a poll timer set to the run bound ends the run only once the bound is
+  // really reached (`boundReached`). Any fired timer ends the poll (#1034).
+  const atBound = pollDeadline === ctx.deadlineAt;
+  const signal = clock.timeout(Math.max(0, Math.ceil(pollDeadline - clock.now())));
+  const bound = () => {
+    if (boundReached(clock, ctx.deadlineAt, { atBound, signal })) throw new DeadlineError();
+  };
+  const over = () => signal.aborted || clock.now() >= pollDeadline;
+  while (!over()) {
     const reply = await poll(signal).catch(() => null);
-    checkDeadline(ctx);
-    if (performance.now() >= pollDeadline) break;
-    if (reply && ready(reply)) return { ms: performance.now() - started, reply };
-    await ctx.sleep(Math.min(1_000, Math.max(0, pollDeadline - performance.now())));
+    bound();
+    if (over()) break;
+    if (reply && ready(reply)) return { ms: clock.now() - started, reply };
+    await ctx.sleep(Math.min(1_000, Math.max(0, pollDeadline - clock.now())));
   }
-  checkDeadline(ctx);
-  return { ms: performance.now() - started, reply: null };
+  bound();
+  return { ms: clock.now() - started, reply: null };
 }
 
 const status = (value: string) => (reply: Reply) =>
@@ -731,14 +788,14 @@ export async function cleanup(ctx: Context): Promise<Raw["cleanup"]> {
   let remaining = await liveInventory(ctx).catch(record);
   for (
     let attempt = 0;
-    attempt < cleanupAttempts && performance.now() < ctx.deadlineAt;
+    attempt < cleanupAttempts && clockOf(ctx).now() < ctx.deadlineAt;
     attempt++
   ) {
     for (const { id } of discoveries(remaining)) {
       await rememberComputer(ctx, id).catch(record);
     }
     for (const id of ctx.created) {
-      if (performance.now() >= ctx.deadlineAt) break;
+      if (clockOf(ctx).now() >= ctx.deadlineAt) break;
       const reply = await ctx.api("DELETE", `/api/computers/${id}`).catch(record);
       if (reply && deletedOrAbsent(reply)) {
         ctx.created.delete(id);
@@ -1038,6 +1095,8 @@ export async function main(
     fetch?: typeof fetch;
     fake?: typeof fakeOrgo;
     cleanupDeadlineMs?: number;
+    /** Dry runs only (like `cleanupDeadlineMs`): a live run always uses the real clock. */
+    clock?: Clock;
   } = {},
 ): Promise<Raw> {
   const args = parseArgs(argv);
@@ -1071,8 +1130,9 @@ export async function main(
   const ledgerPath = join(out, "ledger.jsonl");
   const log = (message: string) => process.stderr.write(`${redact(message, key)}\n`);
   const cleanupMs = dryRun ? (dependencies.cleanupDeadlineMs ?? cleanupBoundMs) : cleanupBoundMs;
-  const preflightDeadline = performance.now() + (recovery ? cleanupMs : runBoundMs);
-  const preflightApi = boundedApi(api, preflightDeadline);
+  const clock = dryRun ? (dependencies.clock ?? realClock) : realClock;
+  const preflightDeadline = clock.now() + (recovery ? cleanupMs : runBoundMs);
+  const preflightApi = boundedApi(api, preflightDeadline, false, clock);
   const { workspaceId, result, baseline } = recovery
     ? {
         workspaceId: recovery.workspaceId,
@@ -1094,12 +1154,13 @@ export async function main(
   const state = recovery ?? { version: 1 as const, workspaceId, dryRun, baseline, created: [] };
   const known = new Set(state.created);
   const deadlineAt =
-    args.deadlineMs === undefined ? preflightDeadline : performance.now() + args.deadlineMs;
+    args.deadlineMs === undefined ? preflightDeadline : clock.now() + args.deadlineMs;
   const phase = (deadlineAt: number, cleanup = false) => ({
     deadlineAt,
-    api: boundedApi(api, deadlineAt, cleanup),
+    clock,
+    api: boundedApi(api, deadlineAt, cleanup, clock),
     sleep: async (ms: number) => {
-      const remaining = deadlineAt - performance.now();
+      const remaining = deadlineAt - clock.now();
       if (remaining > 0) await delay(Math.min(dryRun ? 1 : ms, remaining));
     },
   });
@@ -1123,7 +1184,7 @@ export async function main(
   };
   let reconciliationApi = preflightApi;
   const clean = () => {
-    const cleanupDeadline = recovery ? preflightDeadline : performance.now() + cleanupMs;
+    const cleanupDeadline = recovery ? preflightDeadline : clock.now() + cleanupMs;
     const cleanupCtx = { ...ctx, ...phase(cleanupDeadline, true) };
     reconciliationApi = cleanupCtx.api;
     return cleanup(cleanupCtx);

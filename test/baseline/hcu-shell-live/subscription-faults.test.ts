@@ -77,7 +77,12 @@ describe("one classifier: the arm imports the myco-gate arm's, it holds no copy 
         ? n.importClause?.namedBindings?.getText()
         : undefined,
     ).join(" ");
-    for (const f of ["classOfUncleanRun", "classOfClaimlessCleanResult", "apiKeySourceProblem"])
+    for (const f of [
+      "classOfUncleanRun",
+      "classOfClaimlessCleanResult",
+      "apiKeySourceProblem",
+      "rawApiKeySourceProblem",
+    ])
       expect(named).toContain(f);
   });
   it("the pilot transport re-exports the very same classifier functions", async () => {
