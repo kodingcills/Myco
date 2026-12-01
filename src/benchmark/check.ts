@@ -86,6 +86,11 @@ export interface BenchmarkArmRow {
    * decided; absent otherwise.
    */
   readonly gateResultSha256?: string;
+  /**
+   * #790 S6: the steps the gate arm's actuator spent (at a loop end, by the end), written by
+   * the pilot runner from the actuator's record. Absent on simulated and other runners' rows.
+   */
+  readonly steps?: number;
   readonly cause: { readonly kind: "agent" | "oracle" | "harness"; readonly detail: string } | null;
   readonly cost: {
     readonly modelUsd: number | null;

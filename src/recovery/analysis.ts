@@ -12,9 +12,10 @@
  *    pre-registration"; #652 rule 3);
  *  - the pre-registration is a draft and the run is not plumbing: a draft never analyses
  *    evidence (§3.1, frozen before measurement);
- *  - a row is simulated under evidence, or real under plumbing (#652 rule 2: a row is real
- *    only when its `simulated` member is absent or exactly `false`; any other value is
- *    simulated). Plumbing never analyses real rows, so a draft cannot be used to peek at data;
+ *  - a row is simulated under evidence, or real under plumbing (K's own check: a row is
+ *    simulated unless its `simulated` member is absent or exactly `false`; the shared guard is
+ *    stricter, #936: a row counts only with the positive provenance `"real"`). Plumbing never
+ *    analyses real rows, so a draft cannot be used to peek at data;
  *  - a complete batch holds a gate miss (a `verified` verdict the grader did not grade
  *    `pass`): the run should have halted on it (spec K guardrail);
  *  - a row disagrees with the pre-registration: task set version, step budget; and for
@@ -27,14 +28,21 @@
  * `shown` is true only when the bar passes AND the run is evidence AND the pre-registration
  * is frozen AND it is confirmatory AND no lead ruling is pending (#652 rule 1). Otherwise
  * `shown` is false, `bar.passes` is false, and `notShown` lists every reason as a code:
- * `PLUMBING`, `DRAFT`, `LEAD_RULING_PENDING`, `EXPLORATORY`, `UNDERPOWERED`, `P_ABOVE_ALPHA`.
- * The statistics (`p`, the discordant counts) are reported unchanged. The command line exits
- * non-zero on `LEAD_RULING_PENDING`.
+ * `PLUMBING`, `SIMULATED`, `DRAFT`, `LEAD_RULING_PENDING`, `EXPLORATORY`, `UNDERPOWERED`,
+ * `P_ABOVE_ALPHA`. The statistics (`p`, the discordant counts) are reported unchanged. The
+ * command line exits non-zero on `LEAD_RULING_PENDING`.
+ *
+ * `SIMULATED` (#936, #1004): the shared guard's rule 2 counted a pack or a row as not a
+ * measured real run (a pack declared simulated, or with an absent, false or unknown marker or
+ * provenance). Such a run is never evidence: `evidence` and `bar.evidence` are then false, as
+ * for plumbing.
  *
  * The shared capability-analysis guard (`src/capability/analysis-guard.ts`, #652) runs after
  * the pack checks and before any decision: `shown` goes through `guardedVerdict`, and the
  * guard's code and reasons are reported under `guard`. K's own checks are kept; they refuse
- * every pack the guard's rule 3 would (and also a commit that is not on main).
+ * every pack the guard's rule 3 would (and also a commit that is not on main). Under the
+ * guard's rule 2 (#936) each pack must carry `simulated: false` and `provenance: "real"`,
+ * and every row `provenance: "real"`; an absent or false marker never makes a row count.
  */
 import { guardCapabilityAnalysis, guardedVerdict } from "../capability/analysis-guard.ts";
 import {
@@ -53,6 +61,7 @@ const COMMIT = /^[0-9a-f]{40}$/;
 
 export const NOT_SHOWN_CODES = [
   "PLUMBING",
+  "SIMULATED",
   "DRAFT",
   "LEAD_RULING_PENDING",
   "EXPLORATORY",
@@ -68,6 +77,10 @@ export interface RecoveryPack {
   /** The commit the pre-registration was frozen in (40-hex). */
   readonly preregCommit: string;
   readonly batch: BatchResult;
+  /** The file-level marker (#936): exactly `false` for a measured pack. */
+  readonly simulated?: unknown;
+  /** The file-level provenance (#936): `"real"` for a measured pack; anything else counts no row. */
+  readonly provenance?: unknown;
 }
 
 export interface AnalysisInputs {
@@ -112,7 +125,10 @@ export function analysisExitCode(result: AnalysisResult): 0 | 1 {
   return result.status === "analyzed" && result.notShown.includes("LEAD_RULING_PENDING") ? 1 : 0;
 }
 
-/** #652 rule 2: a row is real only when `simulated` is absent or exactly `false`. */
+/**
+ * K's own simulated check (defence in depth): any `simulated` but absent or exactly `false` is
+ * simulated. Not counting is stricter and is the shared guard's (#936): positive provenance.
+ */
 export function isSimulatedRow(row: unknown): boolean {
   if (typeof row !== "object" || row === null) return true;
   return Object.hasOwn(row, "simulated") && (row as { simulated: unknown }).simulated !== false;
@@ -162,6 +178,7 @@ export function analyzeRecoveryPacks(inputs: AnalysisInputs): AnalysisResult {
       committedHash: COMMIT.test(String(p.preregCommit))
         ? inputs.committedPreregHash(p.preregCommit)
         : null,
+      file: p,
     })),
     rows: [inputs.k, inputs.none].flatMap((p) => {
       const rows = (p.batch as { rows?: unknown }).rows;
@@ -212,13 +229,18 @@ export function analyzeRecoveryPacks(inputs: AnalysisInputs): AnalysisResult {
     }
   }
 
-  const bar = recoveryBar(inputs.k.batch, inputs.none.batch, { simulated: plumbing });
+  // Rule 2 of the shared guard (#936): a pack or row that is not a measured real run is never
+  // evidence, whatever this run's plumbing flag says (#1004).
+  const simulated = guard.provenance !== "real" || guard.simulatedRows.length > 0;
+  const computed = recoveryBar(inputs.k.batch, inputs.none.batch, { simulated: plumbing });
+  const bar = simulated ? { ...computed, evidence: false } : computed;
   // K's own reading of what awaits a lead ruling (its `pending` list also holds freeze
   // prerequisites, which are DRAFT, not rulings). The guard reads every `pending` item as
   // pending, so it is the stricter of the two; its blockers are reported under `guard`.
   const open = leadRulingsPending(inputs.prereg);
   const notShown: NotShownCode[] = [];
-  if (plumbing || !bar.evidence) notShown.push("PLUMBING");
+  if (plumbing || !computed.evidence) notShown.push("PLUMBING");
+  if (simulated) notShown.push("SIMULATED");
   if (!check.frozen) notShown.push("DRAFT");
   if (open.length > 0) notShown.push("LEAD_RULING_PENDING");
   if (prereg.designation !== "confirmatory") notShown.push("EXPLORATORY");
@@ -229,7 +251,8 @@ export function analyzeRecoveryPacks(inputs: AnalysisInputs): AnalysisResult {
     status: "analyzed",
     preregistrationHash: hash,
     frozen: check.frozen,
-    // False for plumbing (`simulated: true` above); a draft never reaches here without it.
+    // False for plumbing (`simulated: true` above; a draft never reaches here without it) and
+    // whenever the guard's rule 2 counts a pack or row as not a measured real run.
     evidence: bar.evidence,
     designation: prereg.designation,
     shown,
