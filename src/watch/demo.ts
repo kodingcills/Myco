@@ -17,9 +17,10 @@ import {
   MS_SCENARIOS,
   MS_TASK_ID,
   type MsReport,
+  replayFiles,
   runMultiStepMockDemo,
 } from "../gate/multistep-demo.ts";
-import { renderedFrameSource } from "./frames.ts";
+import { type FrameSource, renderedFrameSource } from "./frames.ts";
 import { gridFrameSvg, todoFrameSvg } from "./render-frame.ts";
 import { startWatchServer, type WatchServer, type WatchServerOptions } from "./server.ts";
 
@@ -61,7 +62,23 @@ export async function startWatchDemo(opts: WatchDemoOptions): Promise<WatchDemo>
   mkdirSync(outDir, { recursive: true });
   const decisionLog = join(outDir, "gate-decisions.jsonl");
   const plan = demoPlan(opts.family);
-  const frames = renderedFrameSource(new Set(plan.runs));
+  const listed = new Set(plan.runs);
+  const frames = renderedFrameSource(listed);
+  // Replay (issue #805, RS-04 demo variant): the multi-step demo writes each bound trial's own
+  // log and timeline manifest under `replay/<runId>/`, a harness-owned directory beside the
+  // shared log (never under the agent's guest dir). The server joins them for
+  // `/timeline/<run>`: each run's own log, never the shared one (§1.2).
+  const replayDir = opts.family === "calc-multi-step" ? join(outDir, "replay") : undefined;
+  const served: FrameSource =
+    replayDir === undefined
+      ? frames
+      : {
+          provenance: frames.provenance,
+          count: (runId) => frames.count(runId),
+          read: (runId, index) => frames.read(runId, index),
+          timelineFile: (runId) =>
+            listed.has(runId) ? replayFiles(replayDir, runId).manifest : null,
+        };
   const server = await startWatchServer({
     ...(opts.host === undefined ? {} : { host: opts.host }),
     ...(opts.port === undefined ? {} : { port: opts.port }),
@@ -70,7 +87,14 @@ export async function startWatchDemo(opts: WatchDemoOptions): Promise<WatchDemo>
     runs: plan.runs,
     tasks: plan.tasks,
     decisionLog,
-    frames,
+    ...(replayDir === undefined
+      ? {}
+      : {
+          decisionLogs: new Map(
+            plan.runs.map((runId) => [runId, replayFiles(replayDir, runId).log] as const),
+          ),
+        }),
+    frames: served,
   });
   const steps = new Map<string, number>();
   /**
@@ -89,6 +113,7 @@ export async function startWatchDemo(opts: WatchDemoOptions): Promise<WatchDemo>
     opts.family === "calc-multi-step"
       ? runMultiStepMockDemo({
           outDir,
+          ...(replayDir === undefined ? {} : { replayDir }),
           onFrame: (runId, state) => writeFrame(runId, (step) => gridFrameSvg(state, step)),
         })
       : runMockDemo({
