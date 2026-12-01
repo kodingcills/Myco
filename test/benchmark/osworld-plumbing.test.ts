@@ -16,9 +16,9 @@
  *  - the run is refused as a whole when it is not one plumbing trial of a pinned task;
  *  - plumbing rows are refused by the R1 analysis and by every benchmark check and pack.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import {
   PLUMBING_GATE_CODES,
@@ -39,6 +39,7 @@ import {
   PLUMBING_LABEL,
   PLUMBING_RULINGS,
   planOsworldPlumbing,
+  RESULTS_DIR,
   ROUTE_EPISODE_FILE,
   ROUTE_FILE,
   ROUTE_LAUNCH_FILE,
@@ -46,13 +47,14 @@ import {
   STAMP_FILE,
 } from "../../src/benchmark/upstream/plumbing.ts";
 import { analyzePublicR1, R1_BUDGET_CAP } from "../../src/benchmark/upstream/prereg.ts";
+import { DESKTOP_LEDGER_FILE } from "../../src/benchmark/upstream/r1-grade.ts";
 import {
   auditOsworldRouteRecord,
   OSWORLD_ROUTE,
   osworldRouteLaunch,
 } from "../../src/integrity/osworld-shim.ts";
 import { gateDecisionCodes } from "../../src/pilot/plumbing.ts";
-import { pinnedStamp } from "./upstream-fixture.ts";
+import { pinnedStamp, writePinnedRunStamp } from "./upstream-fixture.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const work = mkdtempSync(join(tmpdir(), "myco-osworld-plumbing-"));
@@ -131,7 +133,8 @@ interface RunSpec {
   traj?: unknown[] | null;
   result?: string | null;
   decisions?: unknown[] | null;
-  stamp?: unknown;
+  /** null leaves the run stamp out; a function edits it before it is hashed. */
+  stamp?: ((s: Record<string, unknown>) => void) | null;
   manifest?: Partial<OsworldPlumbingManifest> | null;
   exampleTask?: string;
   extraExample?: boolean;
@@ -144,7 +147,8 @@ interface RunSpec {
 
 /** A plumbing run directory as the plan, OSWorld's runner, the route and the hook's recorder leave it. */
 function runDir(spec: RunSpec = {}): string {
-  const dir = join(work, `run-${n++}`);
+  // Named by the run id, as the R1 launcher names it (#1091).
+  const dir = join(work, `run-${n++}`, RUN);
   const plan = planOsworldPlumbing({ runDir: dir, ...PLAN_INPUT });
   if ("refusals" in plan) throw new Error(plan.refusals.join("; "));
   mkdirSync(dir, { recursive: true });
@@ -182,8 +186,16 @@ function runDir(spec: RunSpec = {}): string {
       decisions.map((d) => `${typeof d === "string" ? d : JSON.stringify(d)}\n`).join(""),
     );
   }
+  // The R1 launcher's run stamp and the provider's ledger at the run directory's root (#1091).
   if (spec.stamp !== null)
-    writeFileSync(join(dir, STAMP_FILE), JSON.stringify(spec.stamp ?? pinnedStamp()));
+    writePinnedRunStamp(dir, {
+      runId: RUN,
+      taskId: TASK,
+      arm: "gate-before-done",
+      model: "claude-opus-5-5",
+      domain: "libreoffice_impress",
+      ...(spec.stamp ? { edit: spec.stamp } : {}),
+    });
   if (spec.simulated) writeFileSync(join(dir, "SIMULATED"), "");
   const trial = join(dir, ROUTE_RECORD_DIR, RUN);
   mkdirSync(trial, { recursive: true });
@@ -590,13 +602,101 @@ describe("the plumbing check shows (a), (b) and (c) from recorded fields only (#
     expect(prop(runDir({ result: null }), "evaluator-scored")).toEqual(["RESULT_MISSING"]);
     expect(prop(runDir({ result: "error\n" }), "evaluator-scored")).toEqual(["RESULT_UNPARSEABLE"]);
     expect(
-      prop(runDir({ stamp: { ...pinnedStamp(), commit: "f".repeat(40) } }), "evaluator-scored"),
+      prop(
+        runDir({
+          stamp: (s) => {
+            (s.harness as Record<string, unknown>).commit = "f".repeat(40);
+          },
+        }),
+        "evaluator-scored",
+      ),
     ).toEqual(["HARNESS_COMMIT_MISMATCH"]);
     const noStamp = evaluate(runDir({ stamp: null }));
     expect(noStamp.errors).toContain("STAMP_MISSING");
     expect(noStamp.properties.find((p) => p.id === "evaluator-scored")?.codes).toEqual([
       "STAMP_MISSING",
     ]);
+  });
+
+  it("#1091: (c) reads the R1 launcher's run stamp through the R1 grader, so the stamp stays bound to its run, task, result path and desktop ledger", () => {
+    // The pre-#1091 flat harness stamp is not a run stamp: alone, the run has no stamp.
+    const legacy = runDir({ stamp: null });
+    writeFileSync(join(legacy, "harness-stamp.json"), JSON.stringify(pinnedStamp()));
+    expect(evaluate(legacy).errors).toContain("STAMP_MISSING");
+    // Another run's or another task's stamp, an edited stamp, or another result path.
+    const scored = (edit: (s: Record<string, unknown>) => void) =>
+      prop(runDir({ stamp: edit }), "evaluator-scored");
+    expect(
+      scored((s) => {
+        s.runId = "plumb-other";
+      }),
+    ).toEqual(["RUN_STAMP_OTHER_RUN"]);
+    expect(
+      scored((s) => {
+        s.taskId = "2cd43775-7085-45d8-89fa-9e35c0a915cf";
+      }),
+    ).toEqual(expect.arrayContaining(["RUN_STAMP_OTHER_TASK"]));
+    expect(
+      scored((s) => {
+        s.resultTxt = "claude_computer_use/screenshot/claude-opus-5-5/other/x/result.txt";
+      }),
+    ).toEqual(["RUN_STAMP_RESULT_PATH"]);
+    const edited = runDir();
+    const p = join(edited, STAMP_FILE);
+    writeFileSync(p, readFileSync(p, "utf8").replace('"gate-before-done"', '"no-gate"'));
+    expect(prop(edited, "evaluator-scored")).toEqual(["RUN_STAMP_DIGEST_MISMATCH"]);
+    // The desktop ledger must hold one digest bound to this stamp.
+    const noLedger = runDir();
+    rmSync(join(noLedger, DESKTOP_LEDGER_FILE));
+    expect(prop(noLedger, "evaluator-scored")).toEqual(
+      expect.arrayContaining(["IMAGE_DIGEST_MISSING"]),
+    );
+    const otherLedger = runDir();
+    writeFileSync(
+      join(otherLedger, DESKTOP_LEDGER_FILE),
+      readFileSync(join(otherLedger, DESKTOP_LEDGER_FILE), "utf8").replace(
+        /"runStamp":"[0-9a-f]+"/,
+        `"runStamp":"${"0".repeat(64)}"`,
+      ),
+    );
+    expect(prop(otherLedger, "evaluator-scored")).toEqual(
+      expect.arrayContaining(["DESKTOP_LEDGER_OTHER_RUN"]),
+    );
+    // Upstream's outputs at the run directory's root (the pre-#1091 --result_dir) are no trial.
+    const atRoot = runDir();
+    renameSync(
+      join(atRoot, RESULTS_DIR, "claude_computer_use"),
+      join(atRoot, "claude_computer_use"),
+    );
+    expect(evaluate(atRoot).errors).toContain("NO_TRIAL");
+    // A run directory not named by its run id (a copied or renamed directory).
+    const renamed = runDir();
+    const moved = join(dirname(renamed), "plumb-renamed");
+    renameSync(renamed, moved);
+    expect(prop(moved, "evaluator-scored")).toEqual(["RUN_STAMP_OTHER_RUN"]);
+    // The pinned staged modules are checked; only extra myco_*.py modules are taken as stamped.
+    expect(
+      scored((s) => {
+        (s.imports as { staged: Record<string, string> }).staged["hf_asset_pin.py"] = "0".repeat(
+          64,
+        );
+      }),
+    ).toEqual(["IMPORT_STAGED_MODIFIED:hf_asset_pin.py"]);
+    // The pinned fleet provider is named myco_*.py too: it is still checked, never stood in.
+    expect(
+      scored((s) => {
+        (s.imports as { staged: Record<string, string> }).staged["myco_fleet_provider.py"] =
+          "3".repeat(64);
+      }),
+    ).toEqual(["IMPORT_STAGED_MODIFIED:myco_fleet_provider.py"]);
+    expect(
+      scored((s) => {
+        Object.assign((s.imports as { staged: Record<string, string> }).staged, {
+          "myco_done_gate.py": "1".repeat(64),
+          "sitecustomize.py": "2".repeat(64),
+        });
+      }),
+    ).toEqual(["IMPORT_STAGED_UNEXPECTED:sitecustomize.py"]);
   });
 
   it("refuses the run as a whole unless it is one plumbing trial of a pinned task, in the gated arm, on the $0 route", () => {

@@ -14,6 +14,10 @@
  * path named `claude` (no arguments, no `env` prefix, no `--settings`), and `--max-steps` and
  * `--task-timeout` are at most the ruled cap (50 steps, 1800 s).
  *
+ * The trial itself is started by the R1 launcher (src/benchmark/upstream/launch.ts, `plumbing:
+ * true`), which writes the same plan files into the trial's run directory with the run stamp
+ * (#1091): `check --run-dir` takes that directory, `<results root>/<run id>`.
+ *
  * `check` evaluates the directory from its recorded files (`evaluateOsworldPlumbingRun`, with
  * the Windows plumbing check's gate code vocabulary and decision rule and the route launch audit
  * from src/integrity/osworld-shim.ts) and prints one PASS/FAIL line per property plus the steps

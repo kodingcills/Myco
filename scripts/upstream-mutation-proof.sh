@@ -539,7 +539,7 @@ run_mutant V2-copied-stamp-run-id-unchecked "$R" 'if (s.runId !== expected.runId
 run_mutant V3-renamed-run-dir-unchecked "$R" 'if (s.runId !== expected.runId || expected.runDirName !== expected.runId)' 'if (s.runId !== expected.runId)' "$TL"
 run_mutant V4-other-task-stamp-accepted "$R" 'if (s.taskId !== expected.taskId) out.push("RUN_STAMP_OTHER_TASK");' '' "$TL"
 run_mutant V5-result-path-task-unchecked "$R" '    parts[4] !== s.taskId ||' '' "$TL"
-run_mutant V6-result-read-off-the-stamped-path "$R" 'files: readExampleFiles(join(runDir, dirname(stamp.resultTxt))),' 'files: readExampleFiles(runDir),' "$TL"
+run_mutant V6-result-read-off-the-stamped-path "$R" 'files: readExampleFiles(join(runDir, RUN_RESULTS_DIR, dirname(stamp.resultTxt))),' 'files: readExampleFiles(runDir),' "$TL"
 run_mutant V7-image-digest-from-config "$R" 'stamp: { ...stamp.harness, imageDigest: ledger.digest },' 'stamp: { ...stamp.harness, imageDigest: expected.registeredImageDigest },' "$TL"
 run_mutant V8-mixed-digests-accepted "$R" 'if (digests.size > 1) codes.add("IMAGE_DIGEST_MIXED");' '' "$TL"
 run_mutant V9-ledger-not-bound-to-stamp "$R" 'if (entry.runStamp !== runStampDigest) codes.add("DESKTOP_LEDGER_OTHER_RUN");' '' "$TL"
@@ -596,6 +596,29 @@ run_mutant X21-grade-arm-not-the-stamped-one "$R" '    arm: stamp.arm,' '    arm
 run_mutant Y5-unbound-ledger-line-accepted "$R" 'if (entry.runStamp !== runStampDigest)' 'if (entry.runStamp != null && entry.runStamp !== runStampDigest)' "$TL"
 run_mutant Y12-result-path-segments-unchecked "$R" '    !parts.slice(2, 5).every((p) => SEGMENT.test(p) && p !== "..") ||
 ' '' "$TL"
+# #1091: the launcher passes the patched runner's required route flag, and the launcher, the R1
+# grader and the plumbing check use one run directory (stamp and route file at its root,
+# upstream's outputs under results/). TE drives the real route through a fake patched runner.
+TE=test/benchmark/upstream-r1-launch-e2e.test.ts
+TPL=test/benchmark/osworld-plumbing.test.ts
+PL=src/benchmark/upstream/plumbing.ts
+run_mutant Z1-route-flag-not-passed "$L" '    "--myco_model_route",
+    join(runDir, ROUTE_FILE),
+' '' "$TE"
+run_mutant Z2-route-flag-names-another-file "$L" '    join(runDir, ROUTE_FILE),
+' '    join(runDir, "route.json"),
+' "$TE"
+run_mutant Z3-route-file-not-written "$L" '    writeFileSync(join(runDir, name), content, { flag: "wx" });' '    void [name, content];' "$TE"
+run_mutant Z4-route-bound-to-another-dir "$L" 'const routeInput = { runDir, modelId' 'const routeInput = { runDir: resolve(opts.resultsRoot), modelId' "$TE"
+run_mutant Z5-results-at-the-run-root "$L" '    join(runDir, RUN_RESULTS_DIR),' '    runDir,' "$TE"
+run_mutant Z6-grader-reads-the-run-root "$R" 'readExampleFiles(join(runDir, RUN_RESULTS_DIR, dirname(stamp.resultTxt)))' 'readExampleFiles(join(runDir, dirname(stamp.resultTxt)))' "$TL"
+run_mutant Z7-plumbing-reads-another-stamp "$PL" 'export const STAMP_FILE = RUN_STAMP_FILE;' 'export const STAMP_FILE = "harness-stamp.json";' "$TE"
+run_mutant Z8-plumbing-results-elsewhere "$PL" 'export const RESULTS_DIR = RUN_RESULTS_DIR;' 'export const RESULTS_DIR = ".";' "$TPL"
+run_mutant Z9-plumbing-stands-in-any-module "$PL" 'if (/^myco_[a-z0-9_]+\.py$/.test(name) && typeof digest === "string")' 'if (typeof digest === "string")' "$TPL"
+run_mutant Z10-plumbing-stands-in-a-pinned-module "$R" 'want[name] = pin.sha256;' 'want[name] ??= pin.sha256;' "$TPL"
+run_mutant Z11-launcher-route-refusal-ignored "$L" 'if ("refusals" in route) throw new LaunchError("MODEL_ROUTE_INVALID");' '' "$TL"
+run_mutant Z12-plumbing-arm-unchecked "$L" 'if (opts.arm !== PLUMBING_ARM) throw new LaunchError("PLUMBING_ARM_NOT_GATED");' '' "$TL"
+run_mutant Z13-plumbing-plan-files-dropped "$L" '    runFiles = plan.files;' '    runFiles = { [ROUTE_FILE]: plan.files[ROUTE_FILE] as string };' "$TE"
 if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark; then
   echo "FILES LEFT MODIFIED"
   survived=1

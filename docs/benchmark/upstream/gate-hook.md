@@ -529,6 +529,19 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
 
 - `plan` writes a new run directory: the manifest (`plumbing: true`, "plumbing, not
   evidence"), OSWorld's one-task meta file, and the route file.
+- **One run directory (#1091).** The R1 launcher (`src/benchmark/upstream/launch.ts`) writes
+  the same three files itself when it launches a plumbing trial (`plumbing: true`), so the
+  launcher, the R1 grader (`gradeR1Run`) and `check` all read one directory:
+  - `<results root>/<run id>/`, named by the run id;
+  - at its root, the run stamp (`myco-run-stamp.json`), the desktop ledger
+    (`myco-fleet-desktops.jsonl`) and the route file (`model-route.json`);
+  - the runner's `--result_dir` at `results/`, where upstream writes `result.txt` and
+    `traj.jsonl` at the stamp's `resultTxt`;
+  - the route's `claude-code/<run id>/` and the recorder's `myco-decisions/` beside them,
+    because the route file's `runDir` is this directory.
+- The launcher builds the route file with the plan's own builder (`planModelRoute`), for every
+  trial, and passes it as `--myco_model_route`, which the runner patch requires. It starts the
+  runner once and nothing else.
 - It plans exactly one pinned Impress task that downloads no asset (`ef9d12bd…` by default,
   or `2cd43775…`, the two tasks ruling (c) names), in the gated arm, on the $0 route.
 - The step budget and the task clock are at most the ruled cap (50 steps, 1800 s), and
@@ -542,7 +555,12 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
   - (a) a desktop action before the DONE in OSWorld's `traj.jsonl`;
   - (b) every persisted check is a bound `myco.gate/v1` decision with its codes, under the
     Windows plumbing check's decision rule;
-  - (c) a score from OSWorld's `env.evaluate()` read by the R1 grader under the pinned stamp.
+  - (c) a score from OSWorld's `env.evaluate()` read by the R1 grader (`gradeR1Run`) under
+    the launcher's run stamp with the pinned harness. The stamp stays bound to the run, the
+    task, the result path and the desktop ledger. Because a plumbing trial is never evidence,
+    two inputs that only the pre-registration fixes stand in: the image digest is the one digest
+    the ledger records for the stamp, and the extra `myco_*.py` modules (the route and the
+    hook) count as stamped. The pinned staged modules are always checked.
 - Plumbing rows are refused by `analyzePublicR1` (`PLUMBING_ROW`) and by `plumbingRowsError`
   in every benchmark check and pack.
 

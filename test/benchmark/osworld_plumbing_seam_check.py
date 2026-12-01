@@ -15,6 +15,16 @@ VM.
 
 Scenarios: ``pass`` (two actions, a refused DONE, a verified DONE) and ``never-connected`` (the
 init line shows the shim failed; the route must end the episode as a harness fault).
+
+Runner mode (#1091, test/benchmark/upstream-r1-launch-e2e.test.ts):
+
+    python3 -I osworld_plumbing_seam_check.py <module_dir> <module_dir> - <scenario> <runner.json>
+
+The fake patched runner hands over what the real one takes from its argv: the route file
+(``--myco_model_route``), the result dir (``--result_dir``), the arm, the task, the run id
+(``<--myco_run_prefix>-<task>``), the model, the task's domain and the step budget, plus a
+directory for the test's fakes. Nothing is read from a plumbing manifest: the route builds
+itself from the route file alone, and writes its records to the run directory that file names.
 """
 
 import json
@@ -87,11 +97,19 @@ def no_desktop(_vm_path):
     raise RuntimeError("no desktop in this test")
 
 
-with open(os.path.join(RUN_DIR, "plumbing-run.json"), encoding="utf-8") as f:
-    manifest = json.load(f)
-with open(os.path.join(RUN_DIR, "model-route.json"), encoding="utf-8") as f:
+if len(sys.argv) > 5:
+    with open(sys.argv[5], encoding="utf-8") as f:
+        runner = json.load(f)
+    manifest = {k: runner[k] for k in ("arm", "taskId", "runId", "modelId", "domain", "maxSteps")}
+    route_file, result_dir, side = runner["routeFile"], runner["resultDir"], runner["fakesDir"]
+else:
+    with open(os.path.join(RUN_DIR, "plumbing-run.json"), encoding="utf-8") as f:
+        manifest = json.load(f)
+    route_file = os.path.join(RUN_DIR, "model-route.json")
+    result_dir = os.path.join(RUN_DIR, "results")
+    side = os.path.join(RUN_DIR, "test-fakes")
+with open(route_file, encoding="utf-8") as f:
     claude = json.load(f)["claudeCommand"]
-side = os.path.join(RUN_DIR, "test-fakes")
 os.makedirs(side, exist_ok=True)
 plan = {"report": os.path.join(side, "fake-report.jsonl"),
         "turns": [[CLICK, SAVE, {"final": "Saved."}], [{"final": "Checked; done."}]]}
@@ -103,8 +121,7 @@ with open(script, "w", encoding="utf-8") as f:
 write_fake_claude(claude, script)
 
 environ = {"HOME": side, "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8"}
-agent = route.ClaudeCodeAgent.from_route_file(os.path.join(RUN_DIR, "model-route.json"),
-                                              environ=environ)
+agent = route.ClaudeCodeAgent.from_route_file(route_file, environ=environ)
 wrapped = hook.wrap_agent(
     agent, manifest["arm"],
     gate_server(side, [reply("refuted", False, ["ORACLE_FAIL", "TARGET_MISMATCH"]),
@@ -112,7 +129,7 @@ wrapped = hook.wrap_agent(
     task_id=manifest["taskId"], run_id=manifest["runId"],
     controller=hook.ControllerHandle(no_desktop, "fleet@sha256:" + "a" * 64))
 
-example = os.path.join(RUN_DIR, "results", "claude_computer_use", "screenshot",
+example = os.path.join(result_dir, "claude_computer_use", "screenshot",
                        manifest["modelId"], manifest["domain"], manifest["taskId"])
 os.makedirs(example, exist_ok=True)
 env = FakeEnv()
