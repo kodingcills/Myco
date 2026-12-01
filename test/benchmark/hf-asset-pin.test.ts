@@ -60,9 +60,44 @@ const HOST_CASES = [
     "percentEncodedDot",
     "wwwTrailingDot",
     "aliasTrailingDot",
+    // Round 3, B6: a percent-encoded upper-case host (kills mutant X1, no lower()).
+    "percentUpper",
+    "percentAllUpper",
+    // Round 3, B5: userinfo and an explicit port.
+    "userinfo",
+    "cdnUserinfo",
+    "port",
   ].flatMap((h) => [`${h}Main`, `${h}Pinned`]),
   "unencodableHost",
+  // Round 3, N2/N3: urlsplit raises ValueError; refused with a code, never treated as non-HF.
+  "unparsableOpenBracket",
+  "unparsableCloseBracket",
 ];
+// Round 3, B5: a backslash, an ASCII control character or whitespace, whatever the host.
+const UNSAFE_CASES = [
+  "backslashCdnUserinfo",
+  "backslashOtherUserinfo",
+  "backslashPath",
+  "backslashPinnedPath",
+  "backslashNotHf",
+  "tabInHost",
+  "newlineInPath",
+  "nulInHost",
+  "delInPath",
+  "spaceInPath",
+  "leadingSpace",
+  "ideographicSpace",
+  "spaceInRevision",
+];
+// Round 3, N4: a path segment is judged percent-decoded too.
+const ENCODED_SEGMENT_CASES = [
+  "pinnedEncodedSlashHop",
+  "pinnedEncodedSlash",
+  "pinnedEncodedBackslash",
+  "pinnedEncodedNul",
+  "mainEncodedSlashHop",
+];
+const ENCODED_FILE_NAME = "libreoffice_writer/0a0faba3/04%20Purchasing%20info%23.docx";
 
 type Obj = Record<string, unknown>;
 function refusedAll<T>(names: string[], value: T): Record<string, T> {
@@ -239,7 +274,94 @@ describe.runIf(hasPython)("hf_asset_pin.py (fakes only, no network)", () => {
       cdn: "refused:HF_ASSET_URL_REFUSED",
       notHf: "https://example.invalid/seed.xlsx",
       lookalikeHost: "https://huggingface.co.example.invalid/datasets/x/resolve/main/a",
-      ...refusedAll([...PINNED_PATH_CASES, ...HOST_CASES], "refused:HF_ASSET_URL_REFUSED"),
+      mainEncodedFileName: PINNED_PREFIX + ENCODED_FILE_NAME,
+      pinnedEncodedFileName: PINNED_PREFIX + ENCODED_FILE_NAME,
+      ...refusedAll(
+        [...PINNED_PATH_CASES, ...HOST_CASES, ...UNSAFE_CASES, ...ENCODED_SEGMENT_CASES],
+        "refused:HF_ASSET_URL_REFUSED",
+      ),
+    });
+  });
+
+  it("refuses any URL with a backslash, an ASCII control character or whitespace, whatever the host: urlsplit and urllib3 would read different hosts (the verdict's three backslash forms prepare to huggingface.co) (round 3, B5)", () => {
+    const u = report.pinUrl as Obj;
+    const g = (report.guard as { cases: Obj }).cases;
+    for (const name of UNSAFE_CASES) {
+      expect(u[name], name).toBe("refused:HF_ASSET_URL_REFUSED");
+      expect(g[name], name).toEqual({ result: "refused:HF_FETCH_UNPINNED", sent: false });
+    }
+    expect(g.notHfSpace).toEqual({ result: "refused:HF_FETCH_UNPINNED", sent: false });
+  });
+
+  it("refuses the userinfo and port spellings of the hub, pinned path or main, in pin_url and the guard (round 3, B5)", () => {
+    const u = report.pinUrl as Obj;
+    const g = (report.guard as { cases: Obj }).cases;
+    for (const h of ["userinfo", "cdnUserinfo", "port"])
+      for (const name of [`${h}Main`, `${h}Pinned`]) {
+        expect(u[name], name).toBe("refused:HF_ASSET_URL_REFUSED");
+        expect(g[name], name).toEqual({ result: "refused:HF_FETCH_UNPINNED", sent: false });
+      }
+  });
+
+  it("lower-cases a percent-encoded host after decoding it: %48uggingface.co and an all-upper encoded host are the hub, pinned path or main (round 3, B6, kills X1)", () => {
+    const u = report.pinUrl as Obj;
+    const g = (report.guard as { cases: Obj }).cases;
+    for (const h of ["percentUpper", "percentAllUpper"])
+      for (const name of [`${h}Main`, `${h}Pinned`]) {
+        expect(u[name], name).toBe("refused:HF_ASSET_URL_REFUSED");
+        expect(g[name], name).toEqual({ result: "refused:HF_FETCH_UNPINNED", sent: false });
+      }
+  });
+
+  it("fails closed, with a code, on a URL that cannot be parsed (the ValueError branch): pin_url raises HF_ASSET_URL_REFUSED, not a bare ValueError, and the guard refuses it unsent (round 3, N2, N3)", () => {
+    const u = report.pinUrl as Obj;
+    const g = (report.guard as { cases: Obj }).cases;
+    for (const name of ["unparsableOpenBracket", "unparsableCloseBracket"]) {
+      expect(u[name], name).toBe("refused:HF_ASSET_URL_REFUSED");
+      expect(g[name], name).toEqual({ result: "refused:HF_FETCH_UNPINNED", sent: false });
+    }
+  });
+
+  it("judges each path segment percent-decoded: an encoded separator, backslash or control character is refused; encoded file-name characters (%20, %23) are kept (round 3, N4)", () => {
+    const u = report.pinUrl as Obj;
+    const g = (report.guard as { cases: Obj }).cases;
+    for (const name of ENCODED_SEGMENT_CASES) {
+      expect(u[name], name).toBe("refused:HF_ASSET_URL_REFUSED");
+      expect(g[name], name).toEqual({ result: "refused:HF_FETCH_UNPINNED", sent: false });
+    }
+    expect(u.mainEncodedFileName).toBe(PINNED_PREFIX + ENCODED_FILE_NAME);
+    expect(g.pinnedEncodedFileName).toEqual({ result: "response", sent: true });
+    expect(g.mainEncodedFileName).toEqual({ result: "refused:HF_FETCH_UNPINNED", sent: false });
+  });
+
+  it("guards the prepared request in Session.send: the exact URL the adapter gets, on the first hop and every redirect hop; a hop to an unpinned hub URL is refused unsent, a pinned hop to the CDN passes (round 3, B5 option 2, N1)", () => {
+    const s = (report.guard as { send: Obj }).send;
+    const pinnedFile = `${PINNED_PREFIX}${FILE}`;
+    const refusedNothingSent = { result: "refused:HF_FETCH_UNPINNED", sent: [] };
+    expect(s).toEqual({
+      // The caller's URL passes the request check; the prepared URL is the hub's main.
+      preparedToHubMain: refusedNothingSent,
+      // A non-HF URL redirects to the hub's main: the first hop goes, the second does not.
+      redirectToHubMain: {
+        result: "refused:HF_FETCH_UNPINNED",
+        sent: ["https://example.invalid/redirects-to-hub-main"],
+      },
+      pinnedRedirectToCdn: {
+        result: "response",
+        sent: [
+          `${PINNED_PREFIX}redirects/to-cdn.xlsx`,
+          "https://cdn-lfs.huggingface.co/repos/ab/cd/blob",
+        ],
+      },
+      pinnedRedirectToHubMain: {
+        result: "refused:HF_FETCH_UNPINNED",
+        sent: [`${PINNED_PREFIX}redirects/to-hub-main.xlsx`],
+      },
+      directSendMain: refusedNothingSent,
+      directSendPinned: { result: "response", sent: [pinnedFile] },
+      directSendBackslash: refusedNothingSent,
+      directSendUnparsable: refusedNothingSent,
+      directSendNoUrl: refusedNothingSent,
     });
   });
 
@@ -300,6 +422,9 @@ describe.runIf(hasPython)("hf_asset_pin.py (fakes only, no network)", () => {
       trailingDotHost: "refused:HF_ASSET_URL_REFUSED",
       fullWidthHost: "refused:HF_ASSET_URL_REFUSED",
       pinnedDotHop: "refused:HF_ASSET_URL_REFUSED",
+      backslashHost: "refused:HF_ASSET_URL_REFUSED",
+      percentUpperHost: "refused:HF_ASSET_URL_REFUSED",
+      unparsableHost: "refused:HF_ASSET_URL_REFUSED",
     });
   });
 
@@ -333,7 +458,13 @@ describe.runIf(hasPython)("hf_asset_pin.py (fakes only, no network)", () => {
       notHf: sent,
       cdnTrailingDot: sent,
       notHfTrailingDot: sent,
-      ...refusedAll([...PINNED_PATH_CASES, ...HOST_CASES], refused),
+      notHfSpace: refused,
+      pinnedEncodedFileName: sent,
+      mainEncodedFileName: refused,
+      ...refusedAll(
+        [...PINNED_PATH_CASES, ...HOST_CASES, ...UNSAFE_CASES, ...ENCODED_SEGMENT_CASES],
+        refused,
+      ),
     });
     expect(g.idempotent).toBe(true);
     expect(g.marked).toBe(true);

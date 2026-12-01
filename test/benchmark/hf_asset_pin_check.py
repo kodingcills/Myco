@@ -3,7 +3,7 @@
     python3 -I hf_asset_pin_check.py <src/benchmark/upstream> <tasks.jsonl> [<OSWorld clone>]
 
 No network: an audit hook refuses every socket connect and name lookup, and the fetch guard
-is installed on a fake ``requests`` module whose ``Session.request`` only records its calls.
+is installed on a fake ``requests`` module whose ``Session.send`` only records its calls.
 Nothing is downloaded. With an OSWorld clone at the pin (the upstream CI job), every pinned
 task JSON of the office subset is pinned too.
 """
@@ -39,6 +39,8 @@ def outcome(fn, *args):
         return fn(*args)
     except pin.HfPinRefused as exc:
         return "refused:" + exc.code
+    except Exception as exc:  # noqa: BLE001 - any other exception is an uncoded failure, recorded
+        return "error:" + type(exc).__name__
 
 
 report = {
@@ -91,14 +93,60 @@ HOST_FORMS = {
     "percentEncodedDot": "huggingface%2Eco",
     "wwwTrailingDot": "www.huggingface.co.",
     "aliasTrailingDot": "hf.co.",
+    # Round 3 (B6): urlsplit lower-cases before it percent-decodes, so these decode to
+    # "Huggingface.co" and "HUGGINGFACE.CO"; only the final lower() makes them the hub.
+    "percentUpper": "%48uggingface.co",
+    "percentAllUpper": "%48%55%47%47%49%4E%47%46%41%43%45.%43%4F",
+    # Round 3 (B5): userinfo and an explicit port name the hub too.
+    "userinfo": "x@huggingface.co",
+    "cdnUserinfo": "cdn-lfs.huggingface.co@huggingface.co",
+    "port": "huggingface.co:443",
 }
 HOST_CASES = {}
 for name, host in HOST_FORMS.items():
     HOST_CASES[name + "Main"] = "https://" + host + HF_PATH + "main/" + FILE
     HOST_CASES[name + "Pinned"] = "https://" + host + HF_PATH + pin.HF_REVISION + "/" + FILE
 HOST_CASES["unencodableHost"] = "https://a..huggingface.co" + HF_PATH + "main/" + FILE
+# Round 3 (N2, N3): a URL urlsplit cannot parse (ValueError) is refused with a code by pin_url
+# and refused unsent by the guard, never treated as a non-Hugging Face URL.
+HOST_CASES["unparsableOpenBracket"] = "https://[huggingface.co" + HF_PATH + "main/" + FILE
+HOST_CASES["unparsableCloseBracket"] = "https://huggingface.co]" + HF_PATH + "main/" + FILE
+# Round 3 (B5): a backslash, an ASCII control character or whitespace. urlsplit and urllib3
+# (under requests) can read different hosts from such a URL, so it is refused, whatever the
+# host. The first three are the verdict's forms: requests prepares each to host huggingface.co.
+MAIN_PATH = HF_PATH + "main/" + FILE
+UNSAFE_CASES = {
+    "backslashCdnUserinfo": "https://huggingface.co\\@cdn-lfs.huggingface.co" + MAIN_PATH,
+    "backslashOtherUserinfo": "https://huggingface.co\\@example.com" + MAIN_PATH,
+    "backslashPath": "https://huggingface.co" + MAIN_PATH.replace("/", "\\", 6),
+    "backslashPinnedPath": BASE + pin.HF_REVISION + "/libreoffice_calc\\" + FILE.split("/", 1)[1],
+    "backslashNotHf": "https://example.invalid\\@huggingface.co" + MAIN_PATH,
+    "tabInHost": "https://hugging\tface.co" + MAIN_PATH,
+    "newlineInPath": BASE + pin.HF_REVISION + "/\n" + FILE,
+    "nulInHost": "https://huggingface.co\x00.example.invalid" + MAIN_PATH,
+    "delInPath": BASE + pin.HF_REVISION + "/" + FILE + "\x7f",
+    "spaceInPath": BASE + "main/" + FILE.replace("/", " /", 1),
+    "leadingSpace": " " + BASE + "main/" + FILE,
+    "ideographicSpace": "https://huggingface.co　" + MAIN_PATH,
+    "spaceInRevision": BASE + "ma in/" + FILE,
+}
+# Round 3 (N4): each path segment is judged percent-decoded too. An encoded separator,
+# backslash or control character is refused; encoded file-name characters (%20, %23, both in
+# the pinned task set) are kept.
+ENCODED_SEGMENT_CASES = {
+    "pinnedEncodedSlashHop": BASE + pin.HF_REVISION + "/%2e%2e%2fmain/" + FILE,
+    "pinnedEncodedSlash": BASE + pin.HF_REVISION + "/libreoffice_calc%2F" + FILE.split("/", 1)[1],
+    "pinnedEncodedBackslash": BASE + pin.HF_REVISION + "/libreoffice_calc%5c" + FILE.split("/", 1)[1],
+    "pinnedEncodedNul": BASE + pin.HF_REVISION + "/" + FILE + "%00",
+    "mainEncodedSlashHop": BASE + "main/%2E%2E%2F" + OTHER_SHA + "/" + FILE,
+}
+FILE_NAME_CHARS = "libreoffice_writer/0a0faba3/04%20Purchasing%20info%23.docx"
+URL_CASES["mainEncodedFileName"] = BASE + "main/" + FILE_NAME_CHARS
+URL_CASES["pinnedEncodedFileName"] = BASE + pin.HF_REVISION + "/" + FILE_NAME_CHARS
 URL_CASES.update(PINNED_PATH_CASES)
 URL_CASES.update(HOST_CASES)
+URL_CASES.update(UNSAFE_CASES)
+URL_CASES.update(ENCODED_SEGMENT_CASES)
 report["pinUrl"] = {k: outcome(pin.pin_url, v) for k, v in URL_CASES.items()}
 
 EXAMPLE = {
@@ -154,6 +202,9 @@ report["exampleRefusals"] = {
     "trailingDotHost": outcome(pin.pin_example, with_url(HOST_CASES["trailingDotMain"])),
     "fullWidthHost": outcome(pin.pin_example, with_url(HOST_CASES["fullWidthMain"])),
     "pinnedDotHop": outcome(pin.pin_example, with_url(PINNED_PATH_CASES["pinnedDotHop"])),
+    "backslashHost": outcome(pin.pin_example, with_url(UNSAFE_CASES["backslashOtherUserinfo"])),
+    "percentUpperHost": outcome(pin.pin_example, with_url(HOST_CASES["percentUpperMain"])),
+    "unparsableHost": outcome(pin.pin_example, with_url(HOST_CASES["unparsableOpenBracket"])),
 }
 
 # Every asset URL the committed task set records (taken from the pinned task JSONs).
@@ -201,12 +252,45 @@ if OSWORLD:
 
 
 # The fetch guard on a fake requests module (OSWorld's setup controller and cloud-file getter
-# call requests.get, which goes through requests.sessions.Session.request).
+# call requests.get, which goes through requests.sessions.Session.request). Like the real one,
+# the fake's request prepares the URL and hands the prepared request to self.send, and send
+# follows a redirect by calling self.send again with the next prepared hop. Only send "sends"
+# (records the URL); nothing leaves the process.
+class Prepared:
+    def __init__(self, url):
+        self.url = url
+
+
+# What the fake's prepare step turns a given URL into, where it differs from the input: a
+# stand-in for a URL parser that reads another host than the guard's (round 3, B5 option 2).
+PREPARE = {
+    "https://example.invalid/prepares-to-hub-main": BASE + "main/" + FILE,
+    # What requests 2.34 really prepares (urllib3 ends the authority at the backslash and the
+    # URL is re-quoted): to a non-HF host, so only the request-level check refuses these.
+    "https://example.invalid\\@huggingface.co" + MAIN_PATH:
+        "https://example.invalid/%5C@huggingface.co" + MAIN_PATH,
+    "https://example.invalid/seed file.xlsx": "https://example.invalid/seed%20file.xlsx",
+}
+# The fake server's redirects: url -> Location of the next hop.
+REDIRECTS = {
+    "https://example.invalid/redirects-to-hub-main": BASE + "main/" + FILE,
+    BASE + pin.HF_REVISION + "/redirects/to-cdn.xlsx": "https://cdn-lfs.huggingface.co/repos/ab/cd/blob",
+    BASE + pin.HF_REVISION + "/redirects/to-hub-main.xlsx": BASE + "main/" + FILE,
+}
+
+
 class FakeSession:
     calls = []
 
     def request(self, method, url, *args, **kwargs):
-        FakeSession.calls.append([method, url])
+        if isinstance(url, bytes):
+            url = url.decode()
+        return self.send(Prepared(PREPARE.get(url, url)))
+
+    def send(self, prepared, *args, **kwargs):
+        FakeSession.calls.append(prepared.url)
+        if prepared.url in REDIRECTS:
+            return self.send(Prepared(REDIRECTS[prepared.url]))
         return "response"
 
 
@@ -214,6 +298,7 @@ fake = types.ModuleType("requests")
 fake.sessions = types.SimpleNamespace(Session=FakeSession)
 pin.install_fetch_guard(fake)
 first = FakeSession.request
+first_send = FakeSession.send
 pin.install_fetch_guard(fake)
 s = FakeSession()
 GUARD_CASES = {
@@ -233,14 +318,47 @@ GUARD_CASES = {
 }
 GUARD_CASES.update(PINNED_PATH_CASES)
 GUARD_CASES.update(HOST_CASES)
+GUARD_CASES.update(UNSAFE_CASES)
+GUARD_CASES.update(ENCODED_SEGMENT_CASES)
+GUARD_CASES["pinnedEncodedFileName"] = URL_CASES["pinnedEncodedFileName"]
+GUARD_CASES["mainEncodedFileName"] = URL_CASES["mainEncodedFileName"]
+GUARD_CASES["notHfSpace"] = "https://example.invalid/seed file.xlsx"
 guard = {}
 for name, url in GUARD_CASES.items():
     n = len(FakeSession.calls)
     guard[name] = {"result": outcome(s.request, "GET", url), "sent": len(FakeSession.calls) > n}
+
+
+# Round 3 (B5 option 2, N1): the send check judges each prepared request, the exact URL the
+# adapter gets, for the first hop and every redirect hop. "sent" lists the hops that went out.
+def via_send(fn, *args):
+    n = len(FakeSession.calls)
+    result = outcome(fn, *args)
+    return {"result": result, "sent": FakeSession.calls[n:]}
+
+
+class NoUrl:
+    pass
+
+
+send = {
+    "preparedToHubMain": via_send(s.request, "GET", "https://example.invalid/prepares-to-hub-main"),
+    "redirectToHubMain": via_send(s.request, "GET", "https://example.invalid/redirects-to-hub-main"),
+    "pinnedRedirectToCdn": via_send(s.request, "GET", BASE + pin.HF_REVISION + "/redirects/to-cdn.xlsx"),
+    "pinnedRedirectToHubMain": via_send(s.request, "GET",
+                                        BASE + pin.HF_REVISION + "/redirects/to-hub-main.xlsx"),
+    "directSendMain": via_send(s.send, Prepared(BASE + "main/" + FILE)),
+    "directSendPinned": via_send(s.send, Prepared(BASE + pin.HF_REVISION + "/" + FILE)),
+    "directSendBackslash": via_send(s.send, Prepared(UNSAFE_CASES["backslashOtherUserinfo"])),
+    "directSendUnparsable": via_send(s.send, Prepared(HOST_CASES["unparsableOpenBracket"])),
+    "directSendNoUrl": via_send(s.send, NoUrl()),
+}
 report["guard"] = {
     "cases": guard,
-    "idempotent": FakeSession.request is first,
-    "marked": getattr(FakeSession.request, "myco_hf_guard", False) is True,
+    "send": send,
+    "idempotent": FakeSession.request is first and FakeSession.send is first_send,
+    "marked": getattr(FakeSession.request, "myco_hf_guard", False) is True
+    and getattr(FakeSession.send, "myco_hf_guard", False) is True,
 }
 report["network"] = NETWORK
 print(json.dumps(report, sort_keys=True))

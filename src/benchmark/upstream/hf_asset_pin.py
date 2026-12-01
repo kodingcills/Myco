@@ -13,9 +13,16 @@ pinned), so the pin is applied here, in the harness layer Myco controls:
   URL inside a longer string such as a shell command) raises ``HfPinRefused`` with a code, so
   the task never starts on an unpinned input.
 - ``install_fetch_guard()`` wraps ``requests.sessions.Session.request`` (the call under
-  ``requests.get``, which OSWorld's setup controller and cloud-file getter use) so that any
-  request to a Hugging Face host that is not a pinned dataset URL raises ``HfPinRefused``
-  before it is sent. A fetch from ``main`` that bypassed ``pin_example`` is refused, not made.
+  ``requests.get``, which OSWorld's setup controller and cloud-file getter use) and
+  ``Session.send`` (which gets the prepared request, for the first hop and for every redirect
+  hop) so that any request to a Hugging Face hub host that is not a pinned dataset URL raises
+  ``HfPinRefused`` before it is sent. The send check judges the prepared URL, the exact host
+  and path requests sends to. A fetch from ``main`` that bypassed ``pin_example`` is refused,
+  not made.
+
+A URL that contains a backslash, an ASCII control character or whitespace is refused by every
+check (two URL parsers can read a different host from it), and so is any URL that cannot be
+parsed: the guard fails closed.
 
 The documented runner patch (src/gate-hooks/osworld/run_multienv_claude.gate.patch) installs
 the guard once at import and pins each example before ``run_single_example``. A refusal is a
@@ -39,8 +46,8 @@ MOVING_PREFIX = "https://huggingface.co/datasets/" + HF_REPO + "/resolve/" + HF_
 
 # Hosts whose content changes with a branch: the hub itself (and its short alias). Content
 # delivery subdomains (cdn-lfs.huggingface.co, *.xethub.hf.co) serve content-addressed blobs
-# that a pinned resolve URL redirects to; requests follows those redirects inside
-# Session.send, past the guard, which is intended.
+# that a pinned resolve URL redirects to; they are not hub hosts, so the send check lets those
+# redirect hops through, and refuses any hop back to a hub host that is not pinned.
 HF_HUB_HOSTS = ("huggingface.co", "www.huggingface.co", "hf.co", "www.hf.co")
 HF_DOMAINS = ("huggingface.co", "hf.co")
 
@@ -65,14 +72,25 @@ class HfPinRefused(Exception):
         self.code = code
 
 
+def _unsafe(url):
+    """True when the URL holds a backslash, an ASCII control character or any whitespace.
+
+    ``urlsplit`` keeps a backslash inside the authority, while urllib3 (under requests) ends
+    the authority there, so the two would judge different hosts. No such URL is judged at all.
+    """
+    return any(c == "\\" or c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url)
+
+
 def _host(url):
     """The URL's host as a resolver would see it, or ``None`` when it cannot be normalised.
 
     Percent-decoded, IDNA-mapped (full-width letters and the ideographic full stop map to their
     ASCII forms), lower case, with no trailing dot: ``huggingface.co.`` and
-    ``HUGGINGFACE.CO`` are the hub. ``None`` (an unparsable or unencodable host) makes every
-    caller fail closed.
+    ``HUGGINGFACE.CO`` are the hub. ``None`` (an unsafe character, an unparsable or an
+    unencodable host) makes every caller fail closed.
     """
+    if _unsafe(url):
+        return None
     try:
         host = urlsplit(url).hostname
     except ValueError:
@@ -96,12 +114,20 @@ def is_hf_url(url):
 
 
 def _file_path_ok(rest):
-    """The ``<domain>/<taskId>/<file>`` part: plain segments, no query, fragment or dot hops."""
+    """The ``<domain>/<taskId>/<file>`` part: plain segments, no query, fragment or dot hops.
+
+    Each segment is also judged percent-decoded: an encoded dot hop, path separator,
+    backslash or control character (``%2e%2e``, ``%2f``, ``%5c``, ``%00``) is refused, so no
+    segment can mean anything but one file-path segment to the server. Encoded characters
+    that are part of a file name (``%20``, ``%23``: the pinned task set uses both) are kept.
+    """
     if not rest or "?" in rest or "#" in rest:
         return False
-    segments = rest.split("/")
-    for s in segments:
-        if not _SEGMENT.match(s) or s in (".", "..") or s.lower().replace("%2e", ".") in (".", ".."):
+    for s in rest.split("/"):
+        if not _SEGMENT.match(s):
+            return False
+        decoded = unquote(s)
+        if decoded in (".", "..") or any(c in "/\\" or ord(c) < 0x20 or ord(c) == 0x7F for c in decoded):
             return False
     return True
 
@@ -116,6 +142,8 @@ def pin_url(url):
     """The pinned form of one URL. Non-Hugging Face URLs are returned unchanged."""
     if not is_hf_url(url):
         return url
+    if _unsafe(url):  # backslash, control character or whitespace: never judged, never kept
+        raise HfPinRefused(BAD_URL)
     if is_pinned_url(url):
         return url
     if url.startswith(PINNED_PREFIX):  # pinned prefix, but a dot hop, query or bad segment
@@ -125,7 +153,10 @@ def pin_url(url):
         if _file_path_ok(rest):
             return PINNED_PREFIX + rest
         raise HfPinRefused(BAD_URL)
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:  # unparsable (for example an unclosed IPv6 bracket): fail closed, coded
+        raise HfPinRefused(BAD_URL) from None
     path = parts.path.split("/")
     # /datasets/<owner>/<name>/resolve/<rev>/... on exactly the hub host (any other spelling
     # of the host, such as a trailing dot or upper case, is refused below as BAD_URL)
@@ -176,8 +207,9 @@ def check_fetch(url):
     """Refuse a request to a Hugging Face hub host unless it is a pinned dataset URL.
 
     The host is normalised first (``_host``), so any spelling of a hub host is a hub request,
-    and a hub request passes only as the exact pinned prefix on ``huggingface.co``. A host
-    that cannot be normalised is refused (fail closed).
+    and a hub request passes only as the exact pinned prefix on ``huggingface.co``. A URL with
+    a backslash, a control character or whitespace, and a host that cannot be parsed or
+    normalised, are refused whatever the host (fail closed).
     """
     if isinstance(url, bytes):
         url = url.decode("utf-8", "replace")
@@ -188,17 +220,35 @@ def check_fetch(url):
 
 
 def install_fetch_guard(requests_module=None):
-    """Wrap ``requests.sessions.Session.request`` with ``check_fetch``. Idempotent."""
+    """Wrap ``Session.request`` and ``Session.send`` of ``requests.sessions`` with
+    ``check_fetch``. Idempotent.
+
+    ``request`` is judged on the URL the caller gives. ``send`` is judged on the prepared
+    request's ``url``: the exact URL requests hands its adapter, after its own parsing and
+    re-quoting, for the first hop and for every redirect hop (requests sends each hop through
+    ``Session.send``). A prepared request without a ``url`` is refused.
+    """
     if requests_module is None:
         import requests as requests_module  # noqa: PLC0415 - the runner's own dependency
     session = requests_module.sessions.Session
-    original = session.request
-    if getattr(original, "myco_hf_guard", False):
-        return
+    original_request = session.request
+    original_send = session.send
+    if not getattr(original_request, "myco_hf_guard", False):
 
-    def request(self, method, url, *args, **kwargs):
-        check_fetch(url)
-        return original(self, method, url, *args, **kwargs)
+        def request(self, method, url, *args, **kwargs):
+            check_fetch(url)
+            return original_request(self, method, url, *args, **kwargs)
 
-    request.myco_hf_guard = True
-    session.request = request
+        request.myco_hf_guard = True
+        session.request = request
+    if not getattr(original_send, "myco_hf_guard", False):
+
+        def send(self, prepared, *args, **kwargs):
+            url = getattr(prepared, "url", None)
+            if url is None:
+                raise HfPinRefused(FETCH_UNPINNED)
+            check_fetch(url)
+            return original_send(self, prepared, *args, **kwargs)
+
+        send.myco_hf_guard = True
+        session.send = send

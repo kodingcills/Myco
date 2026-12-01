@@ -335,16 +335,24 @@ def real_factory_report():
     the fetch guard, and whether that happened before upstream's DesktopEnv was imported."""
     seen = {"guardAtImport": None, "made": None}
 
+    class Prepared:
+        def __init__(self, url):
+            self.url = url
+
     class FakeSession:
         calls = []
 
         def request(self, method, url, *args, **kwargs):
-            FakeSession.calls.append(url)
+            return self.send(Prepared(url))
+
+        def send(self, prepared, *args, **kwargs):
+            FakeSession.calls.append(prepared.url)
             return "response"
 
     fake_requests = types.ModuleType("requests")
     fake_requests.sessions = types.SimpleNamespace(Session=FakeSession)
     original_request = FakeSession.request
+    original_send = FakeSession.send
 
     class FakeDesktopEnv:
         def __init__(self, **kwargs):
@@ -355,7 +363,8 @@ def real_factory_report():
             return None
 
         def exec_module(self, module):
-            seen["guardAtImport"] = getattr(FakeSession.request, "myco_hf_guard", False) is True
+            seen["guardAtImport"] = (getattr(FakeSession.request, "myco_hf_guard", False) is True
+                                     and getattr(FakeSession.send, "myco_hf_guard", False) is True)
             module.DesktopEnv = FakeDesktopEnv
 
     class Finder(importlib.abc.MetaPathFinder):
@@ -384,9 +393,17 @@ def real_factory_report():
             except parity.hf_asset_pin.HfPinRefused as exc:
                 result = "refused:" + exc.code
             fetch[name] = {"result": result, "sent": len(FakeSession.calls) > n}
+        n = len(FakeSession.calls)
+        try:
+            result = session.send(Prepared(HF_BASE + "main/libreoffice_calc/t/a.xlsx"))
+        except parity.hf_asset_pin.HfPinRefused as exc:
+            result = "refused:" + exc.code
+        fetch["sendMain"] = {"result": result, "sent": len(FakeSession.calls) > n}
         return {
             "guardInstalled": FakeSession.request is not original_request
-            and getattr(FakeSession.request, "myco_hf_guard", False) is True,
+            and getattr(FakeSession.request, "myco_hf_guard", False) is True
+            and FakeSession.send is not original_send
+            and getattr(FakeSession.send, "myco_hf_guard", False) is True,
             "guardAtImport": seen["guardAtImport"],
             "provider": (seen["made"] or {}).get("provider_name"),
             "fetch": fetch,

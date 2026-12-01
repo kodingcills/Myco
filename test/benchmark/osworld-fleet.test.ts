@@ -448,6 +448,8 @@ describe.runIf(hasPython)(
           main: refused,
           pinned: { result: "response", sent: true },
           trailingDotMain: refused,
+          // Round 3: the prepared-request (Session.send) guard is installed too.
+          sendMain: refused,
         },
       });
     });

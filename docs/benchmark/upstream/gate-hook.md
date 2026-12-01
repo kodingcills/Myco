@@ -110,10 +110,12 @@ to be applied to a pinned checkout only when a run is approved. It makes five ch
    `…/ubuntu_osworld_file_cache/resolve/main/…` URL in the task configuration to the pinned
    revision (`OSWORLD_HF_ASSETS` in `src/benchmark/upstream/pins.ts`). Any other Hugging Face
    URL, and any request to the hub that is not the pinned revision (the host is normalised
-   first: trailing dot, case, IDNA, percent-encoding; a host that cannot be normalised is
-   refused), raises with a code
-   (`HF_*`), so the task errors before setup and writes no score: a harness fault, never an
-   agent outcome. The task JSONs on disk are not edited. The gate and the hook never see the
+   first: trailing dot, case, IDNA, percent-encoding; a host that cannot be parsed or
+   normalised is refused, and so is any URL with a backslash, an ASCII control character or
+   whitespace), raises with a code (`HF_*`), so the task errors before setup and writes no
+   score: a harness fault, never an agent outcome. The fetch guard checks both the URL the
+   caller gives (`Session.request`) and the prepared request (`Session.send`), so it judges
+   the exact URL `requests` sends, for the first hop and every redirect hop. The task JSONs on disk are not edited. The gate and the hook never see the
    pin; this change is independent of them.
 
 **What the hook gets (lead ruling 18:11Z, B2, and exception ruling 2026-11-29 00:19Z).** The
