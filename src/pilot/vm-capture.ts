@@ -84,9 +84,11 @@ export interface VmBackend {
    * holds no agent, so every reset wipes it. The real backend runs the M1 sweep's verified
    * deploy (`agent/bootstrap/deploy-to-vm.sh`: verified copy, install, scheduled task, a fresh
    * per-deploy token written to the host token file, ping check). Resolves only once that
-   * deploy reported success; any failure rejects.
+   * deploy reported success; any failure rejects. `signal` is the trial deadline's (#783 item
+   * 4): once it aborts the deploy is stopped (the real backend kills its process group) and the
+   * promise rejects promptly, so a hung deploy cannot outlive the trial deadline.
    */
-  deploy(): Promise<void>;
+  deploy(signal?: AbortSignal): Promise<void>;
   /** Open the guest channel (after a reset the old one is gone with the guest). */
   open(): Promise<GuestChannel>;
   /**
@@ -320,9 +322,13 @@ export class VmTrialStep {
     // The reset wiped the in-guest agent (the trial snapshot holds none; TIF-274, #691), so it
     // is deployed again before the channel opens, on every attempt. A failed deploy is a fault
     // of the harness (re-run in place under the runner's rules), never an agent outcome, and
-    // the channel is not opened after it.
+    // the channel is not opened after it. The deploy gets the trial deadline's signal (#783 item
+    // 4): when it aborts, the deploy's process group is killed and the deploy rejects at once,
+    // so a hung deploy cannot outlive the deadline. Its fault class is unchanged: any failed
+    // deploy, one the abort cut short included, is the same `transport-error` harness fault
+    // (the #825 PAUSE latch keys on it), never an agent outcome.
     try {
-      await this.opts.backend.deploy();
+      await this.opts.backend.deploy(this.ctx.signal);
     } catch {
       throw new HarnessFault("transport-error", VM_FAULT.deploy);
     }
@@ -528,41 +534,93 @@ export interface DeployRunOptions {
   readonly timeoutMs?: number;
   /** Where the deploy's own output goes (default: the host's stderr, as the reset's). */
   readonly echo?: (chunk: Buffer) => void;
+  /**
+   * The trial deadline's signal (#783 item 4): once it aborts, the deploy's process group is
+   * killed and the promise rejects at once. Already aborted: nothing is spawned.
+   */
+  readonly signal?: AbortSignal;
+  /** After the group's SIGTERM, how long before it gets SIGKILL. Default `DEPLOY_KILL_GRACE_MS`. */
+  readonly killGraceMs?: number;
+  /** Signal a process group (default `process.kill(-pgid, sig)`); tests pass a recorder. */
+  readonly killGroup?: (pgid: number, signal: NodeJS.Signals) => void;
+}
+
+/** After the deploy's group got SIGTERM (bound or abort), the wait before SIGKILL. */
+export const DEPLOY_KILL_GRACE_MS = 5_000;
+
+/** The default `killGroup`: the whole process group; a group already gone is not an error. */
+function killProcessGroup(pgid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pgid, signal);
+  } catch {
+    // the group is already gone
+  }
 }
 
 /**
  * Run `agent/bootstrap/deploy-to-vm.sh` once. Resolves only when it exited 0 AND printed
- * `DEPLOY OK`; a non-zero exit, a missing success line, a spawn error or the bound (killed)
- * rejects. The token never passes through here: the script writes it to `tokenOut` itself.
+ * `DEPLOY OK` as a line of its stdout; a non-zero exit, a missing success line, a spawn error,
+ * the bound or the trial deadline's abort (both kill it) rejects. The token never passes
+ * through here: the script writes it to `tokenOut` itself.
+ *
+ * #783 item 4: the script runs as the leader of its own process group (`detached`), and at the
+ * bound or on abort the WHOLE group gets SIGTERM, then SIGKILL after `killGraceMs` if it has
+ * not exited, so no `ssh`/`scp` grandchild of a hung deploy outlives the trial deadline.
  */
 export function runDeploy(o: DeployRunOptions): Promise<void> {
   return new Promise((resolve, reject) => {
+    if (o.signal?.aborted) {
+      reject(new Error("deploy-to-vm.sh was not started: the trial deadline had passed"));
+      return;
+    }
     const echo = o.echo ?? ((d: Buffer) => process.stderr.write(d));
+    const killGroup = o.killGroup ?? killProcessGroup;
     let child: ChildProcess;
     try {
       child = o.spawn("bash", [join(o.repoRoot, ...DEPLOY_SCRIPT)], {
         stdio: ["ignore", "pipe", "pipe"],
         env: { ...o.env, MYCO_TOKEN_OUT: o.tokenOut },
+        detached: true,
       });
     } catch (error) {
       reject(error);
       return;
     }
     let settled = false;
-    let timedOut = false;
+    let killed = false;
     let stdout = "";
+    const onAbort = () => stop("deploy-to-vm.sh was killed at the trial deadline");
     const finish = (error: Error | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      o.signal?.removeEventListener("abort", onAbort);
       if (error === null) resolve();
       else reject(error);
     };
-    const timer = setTimeout(() => {
-      timedOut = true;
+    /** Kill the deploy's whole process group (SIGTERM, then SIGKILL) and reject with `why`. */
+    function stop(why: string): void {
+      if (settled) return;
+      killed = true;
+      const pgid = child.pid;
+      if (pgid !== undefined) {
+        killGroup(pgid, "SIGTERM");
+        // Unconditional: the leader may have exited while a grandchild that ignored SIGTERM
+        // still holds the group.
+        const escalate = setTimeout(
+          () => killGroup(pgid, "SIGKILL"),
+          o.killGraceMs ?? DEPLOY_KILL_GRACE_MS,
+        );
+        escalate.unref?.();
+      }
       child.kill("SIGTERM");
-      finish(new Error("deploy-to-vm.sh exceeded its bound and was killed"));
-    }, o.timeoutMs ?? DEFAULT_DEPLOY_TIMEOUT_MS);
+      finish(new Error(why));
+    }
+    const timer = setTimeout(
+      () => stop("deploy-to-vm.sh exceeded its bound and was killed"),
+      o.timeoutMs ?? DEFAULT_DEPLOY_TIMEOUT_MS,
+    );
+    o.signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout?.on("data", (d: Buffer) => {
       stdout += d.toString("utf8");
       echo(d);
@@ -570,7 +628,7 @@ export function runDeploy(o: DeployRunOptions): Promise<void> {
     child.stderr?.on("data", (d: Buffer) => echo(d));
     child.on("error", (error) => finish(error));
     child.on("close", (code) => {
-      if (timedOut) return;
+      if (killed) return;
       if (code !== 0) finish(new Error(`deploy-to-vm.sh exited ${String(code)}`));
       else if (!stdout.split(/\r?\n/).includes(DEPLOY_OK_LINE))
         finish(new Error(`deploy-to-vm.sh exited 0 without ${DEPLOY_OK_LINE}`));
@@ -814,13 +872,14 @@ export function realVmBackend(opts: RealVmBackendOptions): VmBackend {
   const spawn = opts.spawn ?? (nodeSpawn as unknown as SpawnFn);
   const tokenOut = agentTokenFile(opts.tokenFile, process.env, homedir());
   return {
-    deploy() {
+    deploy(signal) {
       return runDeploy({
         repoRoot: opts.repoRoot,
         spawn,
         tokenOut,
         env: process.env,
         ...(opts.deployTimeoutMs === undefined ? {} : { timeoutMs: opts.deployTimeoutMs }),
+        ...(signal === undefined ? {} : { signal }),
       });
     },
     reset: (snapshot) =>
