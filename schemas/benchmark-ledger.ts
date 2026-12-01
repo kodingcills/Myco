@@ -173,6 +173,12 @@ export const benchmarkArmRowSchema: JsonSchema = {
      * codes only), written by the pilot runner exactly when the gate decided.
      */
     gateResultSha256: sha256Hex,
+    /**
+     * #790 S6: the actions the gate arm's actuator sent (its steps; at a loop end, those spent
+     * by the end), written by the pilot runner from the actuator's record, as the `hcu+shell`
+     * row carries its `steps`. Absent on simulated rows, rows from other runners and older rows.
+     */
+    steps: { type: "integer", minimum: 0 },
     /** Cause for a non-accepted or harness-affected row (M2 plan §2.2), or null. */
     cause: {
       anyOf: [
