@@ -19,6 +19,7 @@ import {
   LEAD_RULING_PENDING,
   mcnemarOneSidedP,
   type PairedTask,
+  PROVENANCE_NOT_REAL,
   pendingLeadRulings,
   rowShapeProblem,
   verified,
@@ -68,6 +69,7 @@ function pack(
         arm,
         taskId: t.taskId,
         simulated: false,
+        provenance: "real",
         plannerModelId: prereg.modelId,
         toolOutputBreach: false,
         ...o,
@@ -75,7 +77,14 @@ function pack(
       });
     }
   }
-  return { schema: I_PACK_SCHEMA, preregSha256: hash, preregCommit: COMMIT, rows };
+  return {
+    schema: I_PACK_SCHEMA,
+    preregSha256: hash,
+    preregCommit: COMMIT,
+    rows,
+    simulated: false,
+    provenance: "real",
+  };
 }
 
 /** C1+I verifies the first `wins` tasks C1 fails; both verify the rest equally. */
@@ -184,6 +193,37 @@ describe("analyzeIPack: the shared capability-analysis guard (#652)", () => {
     const a = analyzeIPack(rowEdit(winning(10), 2, { simulated: "false" as never }), ctx);
     expect(a.barShown).toBe(false);
     expect(a.refusals.some((r) => r.startsWith("SIMULATED: "))).toBe(true);
+  });
+  it("#936: a row with simulated: false but no positive provenance, or a pack not declared real, refuses", () => {
+    expect(analyzeIPack(winning(10), ctx).barShown).toBe(true);
+    for (const pack of [
+      rowDrop(winning(10), 2, "provenance"),
+      rowEdit(winning(10), 2, { provenance: false }),
+      rowEdit(winning(10), 2, { provenance: "scripted" }),
+      { ...winning(10), simulated: true },
+      { ...winning(10), simulated: undefined },
+      { ...winning(10), provenance: undefined },
+      { ...winning(10), provenance: "simulated" },
+    ]) {
+      const a = analyzeIPack(pack, ctx);
+      expect(a.barShown).toBe(false);
+      expect(a.status).toBe("not-shown");
+      expect(a.refusals.some((r) => r.startsWith("SIMULATED: "))).toBe(true);
+      // The guard already refuses these; the real-only refusal is for a counted pack alone.
+      expect(a.refusals.some((r) => r.startsWith(PROVENANCE_NOT_REAL))).toBe(false);
+    }
+  });
+  it("#936 round 2: a pack and every row all 'scripted' is refused PROVENANCE_NOT_REAL; only 'real' counts on I", () => {
+    const w = winning(10);
+    const scripted: IPack = {
+      ...w,
+      provenance: "scripted",
+      rows: w.rows.map((r) => ({ ...r, provenance: "scripted" })),
+    };
+    const a = analyzeIPack(scripted, ctx);
+    expect(a.barShown).toBe(false);
+    expect(a.status).toBe("not-shown");
+    expect(a.refusals).toEqual([`${PROVENANCE_NOT_REAL}: the pack declares provenance "scripted"`]);
   });
 });
 

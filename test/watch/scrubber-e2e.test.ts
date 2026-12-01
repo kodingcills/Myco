@@ -18,6 +18,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Browser, chromium, type Page, type Route } from "@playwright/test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { MsReport } from "../../src/gate/multistep-demo.ts";
+import { startWatchDemo } from "../../src/watch/demo.ts";
 import { directoryFrameSource } from "../../src/watch/frames.ts";
 import { startWatchServer, type WatchServer } from "../../src/watch/server.ts";
 import { encodePng, tempDir } from "./helpers.ts";
@@ -337,6 +339,63 @@ describe("scrubber page", () => {
       await page.close();
     }
   }, 60_000);
+});
+
+describe("scrubber page on the calc-multi-step demo (RS-04 demo variant, #805)", () => {
+  it("drags the slider over ms-slip-then-repair-retry: each verdict shows only from its pinned frame on", async () => {
+    // The browser first, so a missing one fails this test with the install hint, never a skip.
+    const b = await browser();
+    const demo = await startWatchDemo({
+      family: "calc-multi-step",
+      outDir: tempDir(),
+      port: 0,
+      pollMs: 20,
+    });
+    try {
+      const report = (await demo.done) as MsReport;
+      expect(report.ok).toBe(true);
+      const run = "ms-slip-then-repair-retry";
+      const trial = report.trials.find((t) => t.runId === run);
+      if (trial === undefined) throw new Error("no in-memory trial");
+      // The in-memory join (§2.2): the largest frame whose logAfter.lines is below the ordinal.
+      const pin = (d: number) =>
+        trial.timeline.filter((r) => r.logAfter.lines < d).at(-1)?.frame ?? null;
+      const [f1, f2] = [pin(1), pin(2)];
+      if (f1 === null || f2 === null) throw new Error("a call is not pinned");
+      expect(f1).toBeLessThan(f2);
+      const n = trial.timeline.length;
+      const page = await b.newPage();
+      await page.goto(demo.server.url);
+      await page.locator("#run").selectOption(run);
+      await page.locator("#joininfo").filter({ hasText: "replay:" }).waitFor();
+      for (let i = 0; i < n; i += 1) {
+        await page.locator("#scrub").fill(String(i));
+        expect(await page.locator("#frameinfo").textContent()).toBe(`frame ${i + 1} / ${n}`);
+        const pinned = (await page.locator("#pinned").textContent()) ?? "";
+        const want =
+          i < f1
+            ? "no decision yet"
+            : i < f2
+              ? `call 1: refuted ORACLE_FAIL`
+              : `call 2: verified ORACLE_PASS`;
+        expect(pinned, `frame ${i}`).toContain(want);
+        if (i >= f1)
+          expect(pinned, `frame ${i}`).toContain(`pinned to frame ${(i < f2 ? f1 : f2) + 1}`);
+        expect(await page.locator("#unanchored").textContent(), `frame ${i}`).toBe("");
+        expect(await page.locator("#wm").isVisible(), `frame ${i}`).toBe(true);
+        expect(await page.locator("#wmband").textContent()).toBe("MOCK · NOT EVIDENCE");
+      }
+      // Jump by decision from the first frame: call 1's frame, then call 2's.
+      await page.locator("#scrub").fill("0");
+      await page.locator("#nextdec").click();
+      expect(await page.locator("#frameinfo").textContent()).toBe(`frame ${f1 + 1} / ${n}`);
+      await page.locator("#nextdec").click();
+      expect(await page.locator("#frameinfo").textContent()).toBe(`frame ${f2 + 1} / ${n}`);
+      await page.close();
+    } finally {
+      await demo.server.close();
+    }
+  }, 120_000);
 });
 
 describe("scrubber page, two runs", () => {

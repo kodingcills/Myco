@@ -63,6 +63,8 @@ export function buildPack(options: BuildOptions = {}) {
   const prereg = options.ruled ? { ...committed, leadRulingPending: [] } : committed;
   const manifest = readManifest();
   const planner = options.planner ?? "simulated:scripted";
+  // #936: every row and the pack carry a positive provenance; only "real" ever counts.
+  const provenance = planner.startsWith("simulated:") ? "simulated" : "real";
   const seeds = prereg.seeds as { assignment: string };
   const schedule = rV1Schedule(
     seeds.assignment,
@@ -77,6 +79,7 @@ export function buildPack(options: BuildOptions = {}) {
       const trialKey = `r-v1-${task.taskId}-${arm}`;
       const persistedSha256 = sha256Hex(`doc:${trialKey}`);
       trials.push({
+        provenance,
         schema: "myco.capability.r-trial/1",
         trialKey,
         taskId: task.taskId,
@@ -119,6 +122,7 @@ export function buildPack(options: BuildOptions = {}) {
         target: "B2",
         targetSatisfied: o.grade === "pass",
         mismatchCount: o.grade === "pass" ? 0 : 1,
+        provenance,
       });
     }
   });
@@ -133,6 +137,8 @@ export function buildPack(options: BuildOptions = {}) {
       recordingSha256: recordingSha(family),
       simulated: options.simulatedDemo ?? planner.startsWith("simulated:"),
     })),
+    simulated: provenance !== "real",
+    provenance,
   };
   return { prereg, manifest, pack, trials, grades };
 }
