@@ -23,6 +23,7 @@ import {
   DEPLOY_OK_LINE,
   DEPLOY_SCRIPT,
   type InterruptHost,
+  psGroupHasLiveMember,
   runDeploy,
   VM_FAULT,
   type VmBackend,
@@ -59,11 +60,13 @@ function fakeDeploy(
   const kills: (NodeJS.Signals | number | undefined)[] = [];
   const groupKills: [number, NodeJS.Signals][] = [];
   const log: string[] = [];
+  const children: (ChildProcess & EventEmitter)[] = [];
   let alive = run === "hang";
   let seenGone = false;
   const spawn: SpawnFn = (_command, args, options) => {
     calls.push({ args, detached: options.detached });
     const child = new EventEmitter() as ChildProcess & EventEmitter;
+    children.push(child);
     const out = new PassThrough();
     const err = new PassThrough();
     Object.assign(child, {
@@ -98,7 +101,7 @@ function fakeDeploy(
     }
     return alive;
   };
-  return { spawn, calls, kills, groupKills, killGroup, groupAlive, log };
+  return { spawn, calls, kills, groupKills, killGroup, groupAlive, log, children };
 }
 
 /** A fake pilot process for interrupts (#966 N2): listeners per signal, and re-raises. */
@@ -278,6 +281,57 @@ describe("runDeploy: a stopped deploy settles only once its group is gone, bound
   it("the default wait after SIGKILL is 1 s", () => {
     expect(DEPLOY_KILL_WAIT_MS).toBe(1_000);
   });
+
+  it("a child error or close after the stop began settles nothing early: the deploy still rejects only once the group is gone", async () => {
+    const ac = new AbortController();
+    const f = fakeDeploy("hang", "KILL");
+    const settled = settleInto(deployWith(f, { signal: ac.signal, killGraceMs: 60 }), f.log);
+    setTimeout(() => ac.abort(), 10);
+    setTimeout(() => {
+      f.log.push("child error");
+      f.children[0]?.emit("error", new Error("spawn EPIPE"));
+      f.log.push("child close");
+      f.children[0]?.emit("close", null);
+    }, 25);
+    const error = await within(settled);
+    expect(String(error)).toMatch(/killed at the trial deadline/);
+    expect(f.log).toEqual([
+      "group SIGTERM",
+      "child error",
+      "child close",
+      "group SIGKILL",
+      "group gone",
+      "rejected",
+    ]);
+  });
+});
+
+describe("psGroupHasLiveMember: a group left with only zombies is gone (#966 N3)", () => {
+  const table = [" 4242 Ss", " 4242 Z", "  77 R+", " 5000 Z+", " 5000 Z", "42420 S", ""].join("\n");
+
+  it("a group with a live member (any state but Z) is alive", () => {
+    expect(psGroupHasLiveMember(table, 4242)).toBe(true);
+    expect(psGroupHasLiveMember(table, 77)).toBe(true);
+  });
+
+  it("a group whose only members are zombies is gone", () => {
+    expect(psGroupHasLiveMember(table, 5000)).toBe(false);
+    expect(psGroupHasLiveMember(" 4242 Z\n 4242 Zs\n", 4242)).toBe(false);
+  });
+
+  it("a group with no row is gone, and only the exact group id matches", () => {
+    expect(psGroupHasLiveMember(table, 9999)).toBe(false);
+    expect(psGroupHasLiveMember(" 42420 S\n 424 S\n", 4242)).toBe(false);
+    expect(psGroupHasLiveMember("", 4242)).toBe(false);
+  });
+
+  it("the default group probe reads ps through this parser (the wiring)", () => {
+    const src = readFileSync(join(ROOT, "src", "pilot", "vm-capture.ts"), "utf8");
+    const probe = src.slice(src.indexOf("function processGroupAlive("));
+    expect(probe).toMatch(
+      /execFileSync\("ps", \["-A", "-o", "pgid=,stat="\][^;]*;\s*return psGroupHasLiveMember\(table, pgid\);/,
+    );
+  });
 });
 
 describe("runDeploy: an interrupt of the pilot reaches the deploy's group (#966 N2)", () => {
@@ -341,19 +395,87 @@ describe("runDeploy: an interrupt of the pilot reaches the deploy's group (#966 
     expect(f.log).toEqual([]);
   });
 
-  it("an interrupt while the deploy is already stopping is not forwarded again", async () => {
+  for (const sig of DEPLOY_INTERRUPT_SIGNALS)
+    it(`#1041 B1: ${sig} while an aborted deploy is stopping: not forwarded again, but re-raised on the pilot once the group is gone`, async () => {
+      const ac = new AbortController();
+      const f = fakeDeploy("hang", "KILL");
+      const pilot = fakeInterrupts(f.log);
+      const settled = settleInto(
+        deployWith(f, { signal: ac.signal, interrupts: pilot.host, killGraceMs: 60 }),
+        f.log,
+      );
+      setTimeout(() => ac.abort(), 10);
+      setTimeout(() => {
+        f.log.push(`send ${sig}`);
+        pilot.send(sig);
+      }, 30);
+      const error = await within(settled);
+      expect(String(error)).toMatch(/killed at the trial deadline/);
+      expect(f.log).toEqual([
+        "group SIGTERM",
+        `send ${sig}`,
+        "group SIGKILL",
+        "group gone",
+        `raise ${sig}`,
+        "rejected",
+      ]);
+    });
+
+  it("#1041 B1: an interrupt while the deploy is stopping at the bound (60 s in production) is re-raised too", async () => {
+    const f = fakeDeploy("hang", "KILL");
+    const pilot = fakeInterrupts(f.log);
+    const settled = settleInto(
+      deployWith(f, { timeoutMs: 10, interrupts: pilot.host, killGraceMs: 60 }),
+      f.log,
+    );
+    setTimeout(() => {
+      f.log.push("send SIGHUP");
+      pilot.send("SIGHUP");
+    }, 30);
+    const error = await within(settled);
+    expect(String(error)).toMatch(/exceeded its bound/);
+    expect(f.log).toEqual([
+      "group SIGTERM",
+      "send SIGHUP",
+      "group SIGKILL",
+      "group gone",
+      "raise SIGHUP",
+      "rejected",
+    ]);
+  });
+
+  it("#1041 B1: an interrupt during the stop that another listener handles is not re-raised", async () => {
     const ac = new AbortController();
     const f = fakeDeploy("hang", "KILL");
     const pilot = fakeInterrupts(f.log);
+    pilot.host.on("SIGINT", () => {});
     const settled = settleInto(
       deployWith(f, { signal: ac.signal, interrupts: pilot.host, killGraceMs: 60 }),
       f.log,
     );
     setTimeout(() => ac.abort(), 10);
     setTimeout(() => pilot.send("SIGINT"), 30);
-    const error = await within(settled);
-    expect(String(error)).toMatch(/killed at the trial deadline/);
+    await within(settled);
     expect(f.log).toEqual(["group SIGTERM", "group SIGKILL", "group gone", "rejected"]);
+  });
+
+  it("#1041 B1: several interrupts during the deploy and its stop: the first is forwarded once and re-raised once", async () => {
+    const f = fakeDeploy("hang", "KILL");
+    const pilot = fakeInterrupts(f.log);
+    const settled = settleInto(deployWith(f, { interrupts: pilot.host, killGraceMs: 60 }), f.log);
+    setTimeout(() => pilot.send("SIGINT"), 10);
+    setTimeout(() => pilot.send("SIGHUP"), 25);
+    setTimeout(() => pilot.send("SIGQUIT"), 40);
+    const error = await within(settled);
+    expect(String(error)).toMatch(/was interrupted \(SIGINT\)/);
+    expect(f.log).toEqual([
+      "group SIGINT",
+      "group SIGTERM",
+      "group SIGKILL",
+      "group gone",
+      "raise SIGINT",
+      "rejected",
+    ]);
   });
 
   it("by default the pilot process itself is listened to, only while the deploy runs", async () => {
@@ -499,6 +621,119 @@ describe("runDeploy over a real process: no grandchild outlives the abort (#783 
     expect(Date.now() - abortedAt).toBeGreaterThanOrEqual(graceMs - 20);
     expect(aliveAtSettle).toBe(false);
   });
+});
+
+/**
+ * #966 N2 / #1041 B1 over real processes: a stand-in pilot (`deploy-interrupt-child.ts`) runs
+ * the real `runDeploy` with every default on a local stand-in deploy, and the test signals the
+ * pilot's pid only. The stand-in's leader logs the interrupts that reach it; its group ignores
+ * SIGTERM, so a stop waits out the grace.
+ */
+describe("runDeploy over real processes: an interrupt of the pilot is never swallowed (#966 N2, #1041 B1)", () => {
+  const CHILD = join(ROOT, "test", "pilot", "deploy-interrupt-child.ts");
+  const GRACE_MS = 800;
+  const leftovers: number[] = [];
+  afterEach(() => {
+    for (const pid of leftovers.splice(0)) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+  });
+
+  /** Start the stand-in pilot; resolves its outcome once it exits. */
+  function startPilot(mode: "run" | "abort" | "bound", stopAtMs: number) {
+    const repo = tmp("myco-deploy-interrupt-");
+    const script = join(repo, ...DEPLOY_SCRIPT);
+    mkdirSync(join(repo, ...DEPLOY_SCRIPT.slice(0, -1)), { recursive: true });
+    const pidFile = join(repo, "grandchild.pid");
+    const sigLog = join(repo, "signals.log");
+    writeFileSync(
+      script,
+      [
+        `trap 'echo SIGINT >> "${sigLog}"' INT`,
+        `trap 'echo SIGQUIT >> "${sigLog}"' QUIT`,
+        `trap 'echo SIGHUP >> "${sigLog}"' HUP`,
+        // The whole group ignores SIGTERM (as a stuck ssh might), so the leader lives until the
+        // SIGKILL after the grace and surely runs the forwarded interrupt's trap first.
+        "trap '' TERM",
+        "sleep 30 &",
+        `echo "$!" > "${pidFile}"`,
+        'while kill -0 "$!" 2>/dev/null; do wait; done',
+        "",
+      ].join("\n"),
+    );
+    chmodSync(script, 0o755);
+    const pilot = nodeSpawn(
+      process.execPath,
+      ["--import", "tsx", CHILD, repo, mode, String(stopAtMs), String(GRACE_MS)],
+      { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    if (pilot.pid !== undefined) leftovers.push(pilot.pid);
+    let stdout = "";
+    pilot.stdout?.on("data", (d: Buffer) => {
+      stdout += d.toString("utf8");
+    });
+    pilot.stderr?.resume();
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) =>
+      pilot.on("exit", (code, signal) => r({ code, signal })),
+    );
+    const grandchild = async (): Promise<number> => {
+      for (let i = 0; i < 250; i++) {
+        if (existsSync(pidFile)) {
+          const pid = Number(readFileSync(pidFile, "utf8").trim()) || 0;
+          if (pid > 0) {
+            leftovers.push(pid);
+            return pid;
+          }
+        }
+        await sleep(20);
+      }
+      throw new Error("the stand-in deploy never started");
+    };
+    const printed = async (line: string): Promise<void> => {
+      for (let i = 0; i < 250; i++) {
+        if (stdout.split("\n").includes(line)) return;
+        await sleep(20);
+      }
+      throw new Error(`the pilot never printed ${line}`);
+    };
+    const signals = () => (existsSync(sigLog) ? readFileSync(sigLog, "utf8").split("\n") : []);
+    return { pilot, exited, grandchild, printed, signals, stdout: () => stdout };
+  }
+
+  for (const sig of ["SIGINT", "SIGHUP"] as const)
+    it(`${sig} while the deploy runs: it reaches the deploy's group, the group is gone, and the pilot dies of ${sig}`, async () => {
+      const p = startPilot("run", 0);
+      const pid = await p.grandchild();
+      await sleep(100); // let the stand-in install its traps
+      p.pilot.kill(sig);
+      const end = await within(p.exited, GRACE_MS + DEPLOY_KILL_WAIT_MS + 4_000);
+      expect(end.signal).toBe(sig);
+      expect(p.stdout()).not.toMatch(/ALIVE/);
+      expect(p.signals()).toContain(sig);
+      expect(alive(pid)).toBe(false);
+    }, 15_000);
+
+  for (const [mode, sig] of [
+    ["abort", "SIGINT"],
+    ["abort", "SIGHUP"],
+    ["bound", "SIGINT"],
+  ] as const)
+    it(`#1041 B1: ${sig} while the deploy is stopping after the ${mode === "bound" ? "bound (60 s in production)" : "abort"}: the pilot still dies of ${sig} once the group is gone, never re-running in place`, async () => {
+      const p = startPilot(mode, 300);
+      const pid = await p.grandchild();
+      await p.printed("STOPPING");
+      await sleep(100); // well inside the grace: the group is still being stopped
+      expect(alive(pid)).toBe(true);
+      p.pilot.kill(sig);
+      const end = await within(p.exited, GRACE_MS + DEPLOY_KILL_WAIT_MS + 4_000);
+      expect(end.signal).toBe(sig);
+      expect(p.stdout()).not.toMatch(/ALIVE/);
+      expect(alive(pid)).toBe(false);
+    }, 15_000);
 });
 
 /** A backend whose deploy is `deploy`; records events. */

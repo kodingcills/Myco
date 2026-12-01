@@ -325,9 +325,10 @@ export class VmTrialStep {
     // of the harness (re-run in place under the runner's rules), never an agent outcome, and
     // the channel is not opened after it. The deploy gets the trial deadline's signal (#783 item
     // 4): when it aborts, the deploy's process group is killed and the deploy rejects once
-    // that group is gone (bounded, #966 N3), so a hung deploy cannot outlive the deadline. Its fault class is unchanged: any failed
-    // deploy, one the abort cut short included, is the same `transport-error` harness fault
-    // (the #825 PAUSE latch keys on it), never an agent outcome.
+    // that group is gone (bounded, #966 N3), so a hung deploy cannot outlive the deadline. Its
+    // fault class is unchanged: any failed deploy, one the abort cut short included, is the
+    // same `transport-error` harness fault (the #825 PAUSE latch keys on it), never an agent
+    // outcome.
     try {
       await this.opts.backend.deploy(this.ctx.signal);
     } catch {
@@ -616,13 +617,21 @@ function processGroupAlive(pgid: number): boolean {
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 2_000,
     });
-    return table.split("\n").some((row) => {
-      const [group, stat] = row.trim().split(/\s+/);
-      return Number(group) === pgid && stat !== undefined && !stat.startsWith("Z");
-    });
+    return psGroupHasLiveMember(table, pgid);
   } catch {
     return true;
   }
+}
+
+/**
+ * Reads a `ps -A -o pgid=,stat=` table: does group `pgid` have a member that is not a zombie
+ * (state `Z`)? A group left with only zombies is gone.
+ */
+export function psGroupHasLiveMember(table: string, pgid: number): boolean {
+  return table.split("\n").some((row) => {
+    const [group, stat] = row.trim().split(/\s+/);
+    return Number(group) === pgid && stat !== undefined && !stat.startsWith("Z");
+  });
 }
 
 /**
@@ -640,9 +649,10 @@ function processGroupAlive(pgid: number): boolean {
  * the old deploy is still dying. The wait is bounded by `killGraceMs + killWaitMs`.
  *
  * #966 N2: while the deploy runs, an interrupt of the pilot (`DEPLOY_INTERRUPT_SIGNALS`) is
- * forwarded to the deploy's group, which is then stopped as above. Once the group is gone the
- * interrupt is re-raised on the pilot when no other listener handles it, so the pilot still
- * ends as it would have without a deploy running.
+ * forwarded to the deploy's group, which is then stopped as above. An interrupt that arrives
+ * while the deploy is already stopping (abort or bound) is not forwarded again but remembered.
+ * Either way, once the group is gone the interrupt is re-raised on the pilot when no other
+ * listener handles it, so the pilot still ends as it would have without a deploy running.
  */
 export function runDeploy(o: DeployRunOptions): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -667,16 +677,24 @@ export function runDeploy(o: DeployRunOptions): Promise<void> {
     }
     let settled = false;
     let killed = false;
+    /** The first interrupt of the pilot while the deploy runs or stops; re-raised once it is gone. */
+    let interrupted: NodeJS.Signals | undefined;
     let stdout = "";
     const onAbort = () => stop("deploy-to-vm.sh was killed at the trial deadline");
-    /** One listener per interrupt signal: forward it to the group, then stop the deploy. */
+    /**
+     * One listener per interrupt signal. While the deploy runs: forward it to the group, then
+     * stop the deploy. While it is already stopping (abort or bound): only remember it, so it is
+     * re-raised once the group is gone instead of being swallowed (#1041 B1).
+     */
     const onInterrupt = new Map<NodeJS.Signals, () => void>(
       DEPLOY_INTERRUPT_SIGNALS.map((sig) => [
         sig,
         () => {
-          if (settled || killed) return;
+          if (settled) return;
+          interrupted ??= sig;
+          if (killed) return;
           if (child.pid !== undefined) killGroup(child.pid, sig);
-          stop(`deploy-to-vm.sh was interrupted (${sig})`, sig);
+          stop(`deploy-to-vm.sh was interrupted (${sig})`);
         },
       ]),
     );
@@ -704,9 +722,10 @@ export function runDeploy(o: DeployRunOptions): Promise<void> {
     }
     /**
      * Kill the deploy's whole process group (SIGTERM, then SIGKILL), and once it is gone reject
-     * with `why`; an `interrupt` is then re-raised on the pilot if nothing else listens to it.
+     * with `why`; an interrupt that arrived meanwhile (before or during the stop) is then
+     * re-raised on the pilot if nothing else listens to it.
      */
-    function stop(why: string, interrupt?: NodeJS.Signals): void {
+    function stop(why: string): void {
       if (settled || killed) return;
       killed = true;
       clearTimeout(timer);
@@ -716,8 +735,8 @@ export function runDeploy(o: DeployRunOptions): Promise<void> {
       const gone = pgid === undefined ? Promise.resolve() : groupGone(pgid);
       const done = () => {
         finish(new Error(why));
-        if (interrupt !== undefined && interrupts.listenerCount(interrupt) === 0)
-          interrupts.raise(interrupt);
+        if (interrupted !== undefined && interrupts.listenerCount(interrupted) === 0)
+          interrupts.raise(interrupted);
       };
       void gone.then(done, done);
     }
