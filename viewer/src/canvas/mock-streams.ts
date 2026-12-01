@@ -1,7 +1,9 @@
 import tokens from "../../../docs/design/tokens.json";
-import type { CanvasNode, ZoomLevel } from "./types.ts";
+import { setCanvasFont } from "./canvas-font.ts";
+import type { CanvasNode, CanvasScenario, ZoomLevel } from "./types.ts";
 
 export const MAX_ACTIVE_STREAMS = 12;
+export const MOCK_FRAME_LABEL = "MOCK · NOT EVIDENCE";
 
 export function selectActiveStreamIds(params: {
   nodes: readonly CanvasNode[];
@@ -9,12 +11,30 @@ export function selectActiveStreamIds(params: {
   focusedNodeId?: string;
   previewsEnabled: boolean;
   visibleNodeIds?: ReadonlySet<string>;
+  scenario?: CanvasScenario;
+  liveShelfNodeIds?: readonly string[];
 }): string[] {
-  const { nodes, zoomLevel, focusedNodeId, previewsEnabled, visibleNodeIds } = params;
+  const {
+    nodes,
+    zoomLevel,
+    focusedNodeId,
+    previewsEnabled,
+    visibleNodeIds,
+    scenario = "w1",
+    liveShelfNodeIds = [],
+  } = params;
+
   if (focusedNodeId) {
     return nodes.some((n) => n.id === focusedNodeId) ? [focusedNodeId] : [];
   }
-  if (zoomLevel === "group" || !previewsEnabled) {
+  if (!previewsEnabled) {
+    return [];
+  }
+  // Scale mode shows the 12-node Live shelf at Group zoom; those 12 mini-cards stream at 2 fps.
+  if (scenario === "scale" && liveShelfNodeIds.length > 0) {
+    return liveShelfNodeIds.slice(0, MAX_ACTIVE_STREAMS);
+  }
+  if (zoomLevel === "group") {
     return [];
   }
   const active: string[] = [];
@@ -32,7 +52,7 @@ export function selectActiveStreamIds(params: {
   return active;
 }
 
-/** Catmull-Rom spline interpolation over 2D waypoints for smooth agent cursor motion. */
+/** Catmull-Rom spline interpolation over 2D waypoints for smooth agent cursor motion (4 Hz samples). */
 export function evaluateSplineCursor(
   waypoints: ReadonlyArray<{ x: number; y: number; label: string }>,
   phase: number,
@@ -64,6 +84,24 @@ export function evaluateSplineCursor(
   return { x, y, label: p1.label };
 }
 
+function roundRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+) {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+
 export function drawSpreadsheetMockFrame(
   ctx: CanvasRenderingContext2D,
   w: number,
@@ -74,75 +112,87 @@ export function drawSpreadsheetMockFrame(
 ) {
   const { color, font } = tokens;
   const detailed = options.detailed ?? false;
+  const sansBody = `400 ${font.size.body.size}px ${font.family.sans}`;
+  const sansSmall = `500 ${font.size.small.size}px ${font.family.sans}`;
+  const monoData = `400 ${font.size.data.size}px ${font.family.mono}`;
+
+  ctx.save();
   ctx.fillStyle = color.bg.canvas;
   ctx.fillRect(0, 0, w, h);
 
-  // Title / formula bar
-  const barH = detailed ? 32 : 16;
+  // Top app bar with mandatory "MOCK · NOT EVIDENCE" label on EVERY mock frame
+  const barH = detailed ? 32 : 20;
   ctx.fillStyle = color.bg.surface2;
   ctx.fillRect(0, 0, w, barH);
-  ctx.fillStyle = color.border.subtle;
-  ctx.fillRect(0, barH - 1, w, 1);
 
-  ctx.font = `${detailed ? 11 : 9}px ${font.family.mono}`;
   ctx.textBaseline = "middle";
-  ctx.fillStyle = color.text.secondary;
-  const headerText = `${node.appTarget} · Q3_Prices`;
-  ctx.fillText(headerText, detailed ? 10 : 5, barH / 2);
-
-  // EXAMPLE DATA watermark pill in live mock frame (never real evidence)
   if (detailed) {
-    const badgeW = 94;
-    ctx.fillStyle = color.bg.surface3;
-    ctx.fillRect(w - badgeW - 8, 6, badgeW, 20);
-    ctx.strokeStyle = color.border.strong;
-    ctx.strokeRect(w - badgeW - 8 + 0.5, 6.5, badgeW - 1, 19);
+    setCanvasFont(ctx, sansSmall);
     ctx.fillStyle = color.text.secondary;
-    ctx.fillText("EXAMPLE DATA", w - badgeW - 2, 16);
+    ctx.fillText(`${node.appTarget}  Q3_Prices`, 12, barH / 2);
+
+    setCanvasFont(ctx, monoData);
+    const labelW = ctx.measureText(MOCK_FRAME_LABEL).width;
+    const pillW = labelW + 16;
+    const pillX = w - pillW - 8;
+    roundRect(ctx, pillX, 6, pillW, 20, tokens.radius.control);
+    ctx.fillStyle = color.bg.surface3;
+    ctx.fill();
+    ctx.fillStyle = color.text.secondary;
+    ctx.fillText(MOCK_FRAME_LABEL, pillX + 8, barH / 2);
+  } else {
+    // Compact thumbnail still carries MOCK · NOT EVIDENCE at >= 12 px
+    setCanvasFont(ctx, monoData);
+    ctx.fillStyle = color.text.secondary;
+    ctx.fillText(MOCK_FRAME_LABEL, 6, barH / 2);
   }
 
-  // Grid dimensions
+  // Spreadsheet grid (28px row height in Focus; scaled rows in mini thumbnail)
   const cols = detailed ? 5 : 4;
-  const rows = detailed ? 9 : 5;
-  const gutterW = detailed ? 36 : 18;
+  const gutterW = detailed ? 36 : 20;
   const gridTop = barH;
+  const rowH = detailed ? 28 : Math.max(16, Math.floor((h - gridTop) / 4));
+  const rows = detailed
+    ? Math.max(5, Math.min(12, Math.floor((h - gridTop) / rowH) - 1))
+    : Math.max(2, Math.floor((h - gridTop) / rowH) - 1);
   const cellW = (w - gutterW) / cols;
-  const cellH = (h - gridTop) / (rows + 1);
 
-  const colHeaders = [
-    "A · Item #",
-    "B · Category",
-    "C · UnitPrice",
-    "D · AvgPrice",
-    "E · OverList",
-  ];
+  const colHeaders = ["A  Item #", "B  Category", "C  UnitPrice", "D  AvgPrice", "E  OverList"];
   ctx.fillStyle = color.bg.surface1;
-  ctx.fillRect(0, gridTop, w, cellH);
+  ctx.fillRect(0, gridTop, w, rowH);
 
-  // Column & row lines
+  // Subtle internal spreadsheet gridlines
   ctx.strokeStyle = color.border.subtle;
   ctx.lineWidth = 1;
   for (let c = 0; c <= cols; c++) {
     const x = Math.round(gutterW + c * cellW) + 0.5;
     ctx.beginPath();
     ctx.moveTo(x, gridTop);
-    ctx.lineTo(x, h);
+    ctx.lineTo(x, gridTop + (rows + 1) * rowH);
     ctx.stroke();
   }
-  for (let r = 0; r <= rows; r++) {
-    const y = Math.round(gridTop + (r + 1) * cellH) + 0.5;
+  for (let r = 0; r <= rows + 1; r++) {
+    const y = Math.round(gridTop + r * rowH) + 0.5;
     ctx.beginPath();
     ctx.moveTo(0, y);
     ctx.lineTo(w, y);
     ctx.stroke();
   }
 
-  // Header labels
-  ctx.font = `${detailed ? 11 : 8}px ${font.family.mono}`;
-  ctx.fillStyle = color.text.tertiary;
-  for (let c = 0; c < cols; c++) {
-    const label = detailed ? colHeaders[c]! : colHeaders[c]!.slice(0, 5);
-    ctx.fillText(label, gutterW + c * cellW + 4, gridTop + cellH / 2);
+  // Column header text (Inter 12px)
+  if (detailed) {
+    setCanvasFont(ctx, sansSmall);
+    ctx.fillStyle = color.text.tertiary;
+    for (let c = 0; c < cols; c++) {
+      ctx.fillText(colHeaders[c] ?? "", gutterW + c * cellW + 8, gridTop + rowH / 2);
+    }
+  } else {
+    setCanvasFont(ctx, monoData);
+    ctx.fillStyle = color.text.tertiary;
+    const shortCols = ["A", "B", "C", "D"];
+    for (let c = 0; c < cols; c++) {
+      ctx.fillText(shortCols[c] ?? "", gutterW + c * cellW + 6, gridTop + rowH / 2);
+    }
   }
 
   const priceField =
@@ -150,80 +200,83 @@ export function drawSpreadsheetMockFrame(
   const avgField = node.pinnedFields.find((f) => f.id === "avgPrice")?.value ?? "3.12";
   const overField = node.pinnedFields.find((f) => f.id === "overList")?.value ?? "false";
 
-  const activeRow = node.paused ? 2 : Math.floor((tickMs / 900) % Math.max(1, rows - 1)) + 1;
+  const isPaused = Boolean(node.paused || options.pixelMode || node.status === "failed");
+  const activeRow = isPaused ? 2 : Math.floor((tickMs / 1000) % Math.max(1, rows - 1)) + 1;
+  const parsedPrice = Number.parseFloat(priceField.replace(/,/g, "")) || 2.75;
 
   for (let r = 0; r < rows; r++) {
-    const ry = gridTop + (r + 1) * cellH;
+    const ry = gridTop + (r + 1) * rowH;
     ctx.fillStyle = color.bg.surface1;
-    ctx.fillRect(0, ry, gutterW, cellH - 1);
+    ctx.fillRect(0, ry, gutterW, rowH - 1);
+
+    setCanvasFont(ctx, monoData);
     ctx.fillStyle = color.text.tertiary;
-    ctx.fillText(String(r + 1), 6, ry + cellH / 2);
+    ctx.fillText(String(r + 1), detailed ? 10 : 5, ry + rowH / 2);
 
     const rowValues = [
       `SKU-${1040 + r}`,
       r % 2 === 0 ? "Fasteners" : "Valves",
-      r === activeRow
-        ? priceField
-        : (Number.parseFloat(priceField || "2.75") + r * 0.35).toFixed(2),
+      r === activeRow ? priceField : (parsedPrice + r * 0.35).toFixed(2),
       avgField,
       r === activeRow ? overField : "false",
     ];
+    const isNumericCol = [false, false, true, true, false];
+
     for (let c = 0; c < cols; c++) {
       const cx = gutterW + c * cellW;
       if (r === activeRow && c === 2 && !options.pixelMode) {
         ctx.fillStyle = color.bg.surface3;
-        ctx.fillRect(cx + 1, ry + 1, cellW - 2, cellH - 2);
+        ctx.fillRect(cx + 1, ry + 1, cellW - 2, rowH - 2);
+        // 1.5px text.primary outline on target element
         ctx.strokeStyle = color.text.primary;
-        ctx.strokeRect(cx + 1.5, ry + 1.5, cellW - 3, cellH - 3);
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(cx + 1, ry + 1, cellW - 2, rowH - 2);
       }
-      ctx.fillStyle = r === activeRow && c === 2 ? color.text.primary : color.text.secondary;
-      ctx.fillText(rowValues[c] ?? "", cx + 4, ry + cellH / 2);
+
+      if (detailed) {
+        setCanvasFont(ctx, isNumericCol[c] ? monoData : sansBody);
+        ctx.fillStyle = r === activeRow && c === 2 ? color.text.primary : color.text.secondary;
+        ctx.fillText(rowValues[c] ?? "", cx + 8, ry + rowH / 2);
+      } else if (c === 2) {
+        setCanvasFont(ctx, monoData);
+        ctx.fillStyle = r === activeRow ? color.text.primary : color.text.tertiary;
+        const compactVal = rowValues[c] ?? "";
+        ctx.fillText(compactVal.slice(0, 5), cx + 2, ry + rowH / 2);
+      }
     }
   }
 
-  // Pixel mode overlay (target box vs expected element on failed `extract umbrella`)
+  // Pixel mode overlay on umbrella: Row 3 (r = 2, 1-indexed row 3) -> B3 resolved (red), A3 expected (green dashed)
   if (options.pixelMode && node.pixelTarget) {
-    const { resolvedElement, expectedElement, confidence, cause } = node.pixelTarget;
-    const expectedX = gutterW;
-    const targetX = gutterW + cellW;
-    const boxY = gridTop + cellH * 3;
+    const row3Index = 2; // 0-indexed row 2 = spreadsheet row 3 (A3, B3)
+    const expectedX = gutterW; // col A
+    const targetX = gutterW + cellW; // col B
+    const boxY = gridTop + (row3Index + 1) * rowH;
 
-    // Expected element box (col A · Item # — Verified green dashed)
+    // Expected element A3 'Item #' — 1.5px dashed 4/4 in verdict.verified.fg
     ctx.save();
-    ctx.setLineDash([4, 3]);
+    ctx.setLineDash([4, 4]);
     ctx.strokeStyle = color.verdict.verified.fg;
     ctx.lineWidth = 1.5;
-    ctx.strokeRect(expectedX + 2, boxY + 2, cellW - 4, cellH - 4);
+    ctx.strokeRect(expectedX + 2, boxY + 2, cellW - 4, rowH - 4);
     ctx.restore();
 
-    // Actual target box (col B · Category — Failed red solid)
+    // Resolved target B3 'Category' — 1.5px solid in verdict.failed.fg
     ctx.fillStyle = color.verdict.failed.tint;
-    ctx.globalAlpha = 0.45;
-    ctx.fillRect(targetX + 2, boxY + 2, cellW - 4, cellH - 4);
+    ctx.globalAlpha = 0.4;
+    ctx.fillRect(targetX + 2, boxY + 2, cellW - 4, rowH - 4);
     ctx.globalAlpha = 1;
     ctx.strokeStyle = color.verdict.failed.fg;
-    ctx.lineWidth = 2;
-    ctx.strokeRect(targetX + 2, boxY + 2, cellW - 4, cellH - 4);
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(targetX + 2, boxY + 2, cellW - 4, rowH - 4);
 
-    if (detailed) {
-      const infoY = h - 44;
-      ctx.fillStyle = color.bg.surface3;
-      ctx.fillRect(8, infoY, w - 16, 36);
-      ctx.strokeStyle = color.verdict.failed.fg;
-      ctx.lineWidth = 1;
-      ctx.strokeRect(8.5, infoY + 0.5, w - 17, 35);
-      ctx.font = `11px ${font.family.mono}`;
-      ctx.fillStyle = color.verdict.failed.fg;
-      ctx.fillText(`resolved: ${resolvedElement} (conf ${confidence.toFixed(2)})`, 16, infoY + 12);
-      ctx.fillStyle = color.text.primary;
-      ctx.fillText(`expected: ${expectedElement} · ${cause}`, 16, infoY + 26);
-    }
+    ctx.restore();
     return;
   }
 
-  // Agent cursor (hidden during human YOU takeover!)
-  const hideCursor = node.status === "takeover" || node.takeover?.active;
-  if (!hideCursor && node.cursor?.waypoints.length && !node.paused) {
+  // Agent cursor: 12px arrow in text.primary smoothed with Catmull-Rom spline between 4 Hz samples
+  const hideCursor = node.status === "takeover" || Boolean(node.takeover?.active) || isPaused;
+  if (!hideCursor && node.cursor?.waypoints.length) {
     const phase = (tickMs % 3600) / 3600;
     const pt = evaluateSplineCursor(node.cursor.waypoints, phase);
     const cx = Math.max(8, Math.min(w - 16, pt.x * w));
@@ -231,25 +284,14 @@ export function drawSpreadsheetMockFrame(
     ctx.fillStyle = color.text.primary;
     ctx.beginPath();
     ctx.moveTo(cx, cy);
-    ctx.lineTo(cx + 8, cy + 5);
-    ctx.lineTo(cx + 3, cy + 6);
-    ctx.lineTo(cx + 1, cy + 11);
+    ctx.lineTo(cx + 9, cy + 6);
+    ctx.lineTo(cx + 4, cy + 7);
+    ctx.lineTo(cx + 1.5, cy + 12);
     ctx.closePath();
     ctx.fill();
-
-    if (detailed && pt.label) {
-      ctx.font = `11px ${font.family.mono}`;
-      const tw = ctx.measureText(pt.label).width + 12;
-      const pillX = Math.min(w - tw - 6, cx + 10);
-      const pillY = Math.min(h - 22, cy + 8);
-      ctx.fillStyle = color.bg.surface3;
-      ctx.fillRect(pillX, pillY, tw, 18);
-      ctx.strokeStyle = color.border.strong;
-      ctx.strokeRect(pillX + 0.5, pillY + 0.5, tw - 1, 17);
-      ctx.fillStyle = color.text.primary;
-      ctx.fillText(pt.label, pillX + 6, pillY + 9);
-    }
   }
+
+  ctx.restore();
 }
 
 interface StreamBuffer {
@@ -258,10 +300,10 @@ interface StreamBuffer {
   lastDrawMs: number;
 }
 
-/** Manages up to 12 offscreen mock stream frame buffers, staggered at ~4 fps for Card thumbnails. */
+/** Manages up to 12 offscreen mock stream buffers at ~2 fps staggered for Scale Live shelf and Card previews. */
 export class MockStreamPool {
   private buffers = new Map<string, StreamBuffer>();
-  private frameIntervalMs = 240; // ~4.1 fps within 2-10 fps budget
+  private frameIntervalMs = 500; // 2 fps per §4 Scale mode spec
 
   getThumbnail(node: CanvasNode, nowMs: number, slotIndex: number): HTMLCanvasElement | undefined {
     if (typeof document === "undefined") return undefined;
@@ -272,16 +314,16 @@ export class MockStreamPool {
         if (oldest) this.buffers.delete(oldest);
       }
       const canvas = document.createElement("canvas");
-      canvas.width = 128;
-      canvas.height = 68;
+      canvas.width = 184;
+      canvas.height = 76;
       const ctx = canvas.getContext("2d");
       if (!ctx) return undefined;
       buf = { canvas, ctx, lastDrawMs: -Infinity };
       this.buffers.set(node.id, buf);
     }
-    const staggerOffset = (slotIndex % MAX_ACTIVE_STREAMS) * 20;
+    const staggerOffset = (slotIndex % MAX_ACTIVE_STREAMS) * 38;
     if (nowMs - buf.lastDrawMs >= this.frameIntervalMs) {
-      buf.lastDrawMs = nowMs - (nowMs % this.frameIntervalMs) + staggerOffset * 0.25;
+      buf.lastDrawMs = nowMs - (nowMs % this.frameIntervalMs) + staggerOffset * 0.2;
       drawSpreadsheetMockFrame(buf.ctx, buf.canvas.width, buf.canvas.height, node, nowMs);
     }
     return buf.canvas;

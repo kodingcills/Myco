@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import tokens from "../../docs/design/tokens.json" with { type: "json" };
@@ -7,36 +7,247 @@ import { checkOffline, html, screenshotDir } from "./support.ts";
 const mod = process.platform === "darwin" ? "Meta" : "Control";
 const canvasShotDir = join(screenshotDir, "canvas");
 
-async function openCanvas(page: Page) {
-  await page.goto(`${html.href}#/canvas`);
-  await expect(
-    page.getByRole("heading", { name: "Collect Q3 prices from 12 supplier sheets" }),
-  ).toBeVisible();
-  await expect(page.locator("[data-example-badge]")).toContainText("EXAMPLE DATA");
-  await page.waitForTimeout(120);
+const BANNED_HTML_STRINGS = [
+  "Gate verdicts cannot be overridden",
+  "Hand back resolves as",
+  "agent cursor hidden",
+  "PASSIVE STREAM",
+  "NEVER A GATE INPUT",
+  "STEER FIELD",
+  "Next: ",
+  "nodes / 12 streams",
+  "280×168",
+  "structured cards",
+  "class: ",
+  "Hold: Approve",
+];
+
+async function openCanvas(page: Page, query = "") {
+  await page.addInitScript(() => {
+    (globalThis as Record<string, unknown>).__MYCO_ASSERT_CANVAS_FONT__ = true;
+  });
+  const suffix = query ? `?${query}` : "";
+  await page.goto(`${html.href}#/canvas${suffix}`);
+  await expect(page.locator("[data-canvas-app]")).toBeVisible();
+  await expect(page.locator("[data-example-badge]")).toContainText("Example data");
+  await page.waitForTimeout(160);
+  await page.evaluate(
+    () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+  );
 }
 
 async function shotCanvas(page: Page, name: string) {
   await mkdir(canvasShotDir, { recursive: true });
-  await page.screenshot({ path: join(canvasShotDir, `${name}.png`), animations: "disabled" });
+  await page.screenshot({ path: join(canvasShotDir, `${name}.png`) });
 }
 
-test("canvas renders W1 at Card zoom offline with token typography and captures screenshots", async ({
-  page,
+async function stitchStrip(
+  page: Page,
+  frames: Array<{ label: string; png: Buffer }>,
+  outPath: string,
+) {
+  const dataUrls = frames.map((f) => ({
+    label: f.label,
+    url: `data:image/png;base64,${f.png.toString("base64")}`,
+  }));
+  const stitchedBase64 = await page.evaluate(async (items) => {
+    const imgs = await Promise.all(
+      items.map(
+        (item) =>
+          new Promise<{ label: string; img: HTMLImageElement }>((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => resolve({ label: item.label, img });
+            img.onerror = reject;
+            img.src = item.url;
+          }),
+      ),
+    );
+    const tileW = 480;
+    const tileH = 300;
+    const labelH = 28;
+    const gap = 8;
+    const pad = 12;
+    const canvas = document.createElement("canvas");
+    canvas.width = pad * 2 + imgs.length * tileW + (imgs.length - 1) * gap;
+    canvas.height = pad * 2 + tileH + labelH;
+    const ctx = canvas.getContext("2d")!;
+    ctx.fillStyle = "#0B0C0E";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.font = '500 14px "JetBrains Mono", ui-monospace, monospace';
+    ctx.textBaseline = "middle";
+    for (let i = 0; i < imgs.length; i++) {
+      const { label, img } = imgs[i]!;
+      const x = pad + i * (tileW + gap);
+      ctx.drawImage(img, x, pad, tileW, tileH);
+      ctx.fillStyle = "#A3AAB4";
+      ctx.fillText(label, x + 4, pad + tileH + labelH / 2);
+    }
+    return canvas.toDataURL("image/png").split(",")[1]!;
+  }, dataUrls);
+  await mkdir(canvasShotDir, { recursive: true });
+  await writeFile(outPath, Buffer.from(stitchedBase64, "base64"));
+}
+
+test("automated §10 assertions: layout bounds, non-overlap, font >= 12px, zero borders, banned strings, single-line status at 1024", async ({
+  browser,
 }) => {
+  // Check built HTML for §7 banned strings
+  const builtHtml = await readFile(html, "utf8");
+  for (const banned of BANNED_HTML_STRINGS) {
+    expect(builtHtml, `Banned string in built HTML: ${banned}`).not.toContain(banned);
+  }
+
+  const context = await browser.newContext({
+    offline: true,
+    reducedMotion: "no-preference",
+    viewport: { width: 1440, height: 900 },
+    deviceScaleFactor: 2,
+  });
+  const page = await context.newPage();
   const offline = checkOffline(page);
+
+  // 1. Load (#/canvas): autoplays from 0:00, nothing selected, all nodes inside canvas rect
   await openCanvas(page);
+  const loadCheck = await page.evaluate(() => {
+    const state = window.__MYCO_CANVAS__?.getState();
+    const stage = document.querySelector("[data-canvas-stage]")!.getBoundingClientRect();
+    const boxes = (window.__MYCO_CANVAS__?.getHitBoxes() ?? []).filter((b) => b.kind === "node");
+    const outside = boxes.filter(
+      (b) => b.x < -1 || b.y < -1 || b.x + b.w > stage.width + 1 || b.y + b.h > stage.height + 1,
+    );
+    return { state, nodeCount: boxes.length, outside };
+  });
+  expect(loadCheck.state?.selectedNodeId).toBeUndefined();
+  expect(loadCheck.state?.zoomLevel).toBe("card");
+  expect(loadCheck.state?.minCanvasFontPx).toBeGreaterThanOrEqual(12);
+  expect(loadCheck.nodeCount).toBeGreaterThanOrEqual(15);
+  expect(loadCheck.outside).toEqual([]);
 
-  const initialState = await page.evaluate(() => window.__MYCO_CANVAS__?.getState());
-  expect(initialState?.zoomLevel).toBe("card");
-  expect(initialState?.activeStreamCount).toBe(0);
+  // Check t=0: every Queued node has no fields and no actions
+  await openCanvas(page, "t=0");
+  const t0State = await page.evaluate(() => {
+    const state = window.__MYCO_CANVAS__?.getState();
+    return {
+      state,
+      hasMiddotInStatus: document
+        .querySelector("[data-canvas-status]")
+        ?.textContent?.includes(" · "),
+    };
+  });
+  expect(t0State.state?.timelineT).toBe(0);
+  expect(t0State.state?.playing).toBe(false);
+  expect(t0State.hasMiddotInStatus).toBe(false);
 
-  // Verify every rendered text node uses a token font-size / line-height pair.
+  // Check t=41&fork=1: all nodes inside canvas rect, zero 1px borders on data-canvas-btn,
+  // DOM typography >= 12px and within tokens (excluding verbatim .proto-picker chrome)
+  await openCanvas(page, "t=41&fork=1");
+  const t41Check = await page.evaluate(() => {
+    const stage = document.querySelector("[data-canvas-stage]")!.getBoundingClientRect();
+    const boxes = (window.__MYCO_CANVAS__?.getHitBoxes() ?? []).filter((b) => b.kind === "node");
+    const outside = boxes.filter(
+      (b) => b.x < -1 || b.y < -1 || b.x + b.w > stage.width + 1 || b.y + b.h > stage.height + 1,
+    );
+    const badBtnBorders = [...document.querySelectorAll("[data-canvas-btn]")].flatMap((el) => {
+      const cs = getComputedStyle(el);
+      const widths = [
+        cs.borderTopWidth,
+        cs.borderRightWidth,
+        cs.borderBottomWidth,
+        cs.borderLeftWidth,
+      ];
+      return widths.some((w) => w !== "0px") ? [{ text: el.textContent, widths }] : [];
+    });
+    const picker = document.querySelector(".proto-picker")?.getBoundingClientRect();
+    const pickerIntersects = picker
+      ? boxes.filter((b) => {
+          const sx = stage.left + b.x;
+          const sy = stage.top + b.y;
+          return (
+            picker.left < sx + b.w &&
+            picker.right > sx &&
+            picker.top < sy + b.h &&
+            picker.bottom > sy
+          );
+        })
+      : [];
+    const domFontIssues = [...document.querySelectorAll("[data-canvas-app] *")].flatMap((el) => {
+      if (el.closest(".proto-picker")) return [];
+      if (![...el.childNodes].some((n) => n.nodeType === 3 && n.textContent?.trim())) return [];
+      const cs = getComputedStyle(el);
+      const px = Number.parseFloat(cs.fontSize);
+      return px < 12 ? [{ text: el.textContent?.trim(), fontSize: cs.fontSize }] : [];
+    });
+    return {
+      outside,
+      badBtnBorders,
+      pickerIntersects,
+      domFontIssues,
+      minCanvasFontPx: window.__MYCO_CANVAS__?.getState().minCanvasFontPx ?? 0,
+    };
+  });
+  expect(t41Check.outside).toEqual([]);
+  expect(t41Check.badBtnBorders).toEqual([]);
+  expect(t41Check.pickerIntersects).toEqual([]);
+  expect(t41Check.domFontIssues).toEqual([]);
+  expect(t41Check.minCanvasFontPx).toBeGreaterThanOrEqual(12);
+
+  // Hover quick-action toolbar never intersects selected node or any other node
+  const stageBox = await page.locator("[data-canvas-stage]").boundingBox();
+  const initechBox = await page.evaluate(() =>
+    window.__MYCO_CANVAS__
+      ?.getHitBoxes()
+      .find((b) => b.kind === "node" && b.id === "extract-initech"),
+  );
+  expect(initechBox).toBeDefined();
+  await page.mouse.move(stageBox!.x + initechBox!.x + 40, stageBox!.y + initechBox!.y + 20);
+  const toolbar = page.locator("[data-canvas-quick-toolbar]");
+  await expect(toolbar).toBeVisible();
+  const toolbarOverlap = await page.evaluate(() => {
+    const tb = document.querySelector("[data-canvas-quick-toolbar]")!.getBoundingClientRect();
+    const stage = document.querySelector("[data-canvas-stage]")!.getBoundingClientRect();
+    const nodes = (window.__MYCO_CANVAS__?.getHitBoxes() ?? []).filter((b) => b.kind === "node");
+    return nodes.filter((b) => {
+      const sx = stage.left + b.x;
+      const sy = stage.top + b.y;
+      return tb.left < sx + b.w && tb.right > sx && tb.top < sy + b.h && tb.bottom > sy;
+    });
+  });
+  expect(toolbarOverlap).toEqual([]);
+
+  // Fork creates exactly one new node, and only after user acts
+  await openCanvas(page, "t=30");
+  const beforeForkCount = await page.evaluate(() => window.__MYCO_CANVAS__?.getState().nodeCount);
+  await page
+    .locator("[data-canvas-needs-you]")
+    .getByRole("button", { name: "Fork from cp1" })
+    .click();
+  await page.waitForTimeout(100);
+  const afterForkCount = await page.evaluate(() => window.__MYCO_CANVAS__?.getState().nodeCount);
+  expect(afterForkCount).toBe((beforeForkCount ?? 0) + 1);
+
+  // Status bar is a single line at 1024 wide
+  await page.setViewportSize({ width: 1024, height: 700 });
+  await openCanvas(page, "t=50&fork=1&sel=merge");
+  const statusMetrics = await page.evaluate(() => {
+    const el = document.querySelector("[data-canvas-status]")!;
+    const rect = el.getBoundingClientRect();
+    return {
+      height: Math.round(rect.height),
+      scrollHeight: el.scrollHeight,
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    };
+  });
+  expect(statusMetrics.height).toBeLessThanOrEqual(30);
+  expect(statusMetrics.scrollHeight).toBeLessThanOrEqual(32);
+
+  // Verify token font-size/line-height pairs on DOM (excluding verbatim .proto-picker)
   const allowedPairs = new Set(
     Object.values(tokens.font.size).map((s) => `${s.size}px/${s.lineHeight}px`),
   );
   const offPairs = await page.evaluate(() =>
-    [...document.querySelectorAll("body *")].flatMap((el) => {
+    [...document.querySelectorAll("[data-canvas-app] *")].flatMap((el) => {
+      if (el.closest(".proto-picker")) return [];
       if (![...el.childNodes].some((node) => node.nodeType === 3 && node.textContent?.trim())) {
         return [];
       }
@@ -46,199 +257,301 @@ test("canvas renders W1 at Card zoom offline with token typography and captures 
   );
   expect([...new Set(offPairs)].filter((pair) => !allowedPairs.has(pair))).toEqual([]);
 
-  // Screenshot 1: Card zoom (default W1 landing with hold & failed visible)
-  await shotCanvas(page, "card-1440");
-
-  // Screenshot 2: Hold state focused in Needs-you + node overlay
-  await page.getByRole("button", { name: "Group" }).click();
-  await page.waitForTimeout(150);
-  const groupState = await page.evaluate(() => window.__MYCO_CANVAS__?.getState());
-  expect(groupState?.zoomLevel).toBe("group");
-  expect(groupState?.activeStreamCount).toBe(0);
-  await shotCanvas(page, "group-1440");
-
-  // Expand `extract ×12` back to Card zoom using Enter
-  await page.locator("[data-canvas-stage]").focus();
-  await page.keyboard.press("Enter");
-  await page.waitForTimeout(150);
-  const expandedState = await page.evaluate(() => window.__MYCO_CANVAS__?.getState());
-  expect(expandedState?.zoomLevel).toBe("card");
-
-  // Screenshot 3: Hold state (`merge` overwrite hold selected & centered at Card zoom)
-  await page.keyboard.press(`${mod}+k`);
-  await page.getByLabel("Filter commands").fill("Select merge");
-  await page.keyboard.press("Enter");
-  await page.evaluate(() => {
-    window.__MYCO_CANVAS__?.setCamera(-220, -640, 0.9);
-  });
-  await page.waitForTimeout(150);
-  await shotCanvas(page, "hold-1440");
-
-  // Screenshot 4: Failed `extract umbrella` + fork `umbrella·f1` (`fork@cp1` + 2px winner edge)
-  await page.keyboard.press(`${mod}+k`);
-  await page.getByLabel("Filter commands").fill("Select extract umbrella");
-  await page.keyboard.press("Enter");
-  await page.evaluate(() => {
-    window.__MYCO_CANVAS__?.setCamera(-80, -480, 0.88);
-  });
-  await page.waitForTimeout(150);
-  await shotCanvas(page, "failed-fork-1440");
-
-  // Screenshot 5: Focus view (S4) on `extract initech` (takeover YOU state)
-  await page.keyboard.press(`${mod}+k`);
-  await page.getByLabel("Filter commands").fill("Focus extract initech");
-  await page.keyboard.press("Enter");
-  await expect(page.getByRole("region", { name: "Focus view: extract initech" })).toBeVisible();
-  await page.waitForTimeout(120);
-  await shotCanvas(page, "focus-1440");
-  await page.keyboard.press("Escape");
-
-  // Screenshot 6: Pixel mode on failed `extract umbrella`
-  await page.keyboard.press(`${mod}+k`);
-  await page.getByLabel("Filter commands").fill("Open Pixel mode on extract umbrella");
-  await page.keyboard.press("Enter");
-  await expect(page.getByRole("region", { name: "Focus view: extract umbrella" })).toBeVisible();
-  await page.waitForTimeout(120);
-  await shotCanvas(page, "pixel-1440");
-
   offline();
+  await context.close();
 });
 
-test("keyboard navigation (J/K, Enter, Esc, ⌘K) and instant 0ms transitions", async ({ page }) => {
-  const offline = checkOffline(page);
-  await openCanvas(page);
-
-  const stage = page.locator("[data-canvas-stage]");
-  await stage.focus();
-  await expect(stage).toBeFocused();
-
-  // Walk nodes with J and K
-  await page.keyboard.press("j");
-  const overlayAfterJ = page.locator("[data-canvas-node-overlay]");
-  await expect(overlayAfterJ).toBeVisible();
-  const firstLabel = await overlayAfterJ.getAttribute("aria-label");
-
-  await page.keyboard.press("j");
-  const secondLabel = await overlayAfterJ.getAttribute("aria-label");
-  expect(secondLabel).not.toBe(firstLabel);
-
-  await page.keyboard.press("k");
-  await expect(overlayAfterJ).toHaveAttribute("aria-label", firstLabel!);
-
-  // Enter opens Focus in-place with 0ms keyboard transition
-  await page.keyboard.press("Enter");
-  const focusShell = page.locator("[data-canvas-focus-shell]");
-  await expect(focusShell).toBeVisible();
-  await expect(focusShell).toHaveAttribute("data-instant", "true");
-  expect(await focusShell.evaluate((el) => getComputedStyle(el).transitionDuration)).toBe("0s");
-
-  // Esc steps out with 0ms
-  await page.keyboard.press("Escape");
-  await expect(focusShell).toHaveCount(0);
-  await expect(stage).toBeFocused();
-
-  // ⌘K command menu opens and executes
-  await page.keyboard.press(`${mod}+k`);
-  await expect(page.getByRole("dialog", { name: "Command menu" })).toBeVisible();
-  await page.getByLabel("Filter commands").fill("Scale");
-  await page.keyboard.press("Enter");
-  await page.waitForTimeout(120);
-  const scaleState = await page.evaluate(() => window.__MYCO_CANVAS__?.getState());
-  expect(scaleState?.nodeCount).toBe(100);
-
-  offline();
-});
-
-test("steering edits and injected actions require confirmation and stream cap stays <= 12", async ({
-  page,
+test("keyboard Enter/Esc produce 0ms animation, reduced motion uses no transform, and group persistence survives reload", async ({
+  browser,
 }) => {
-  const offline = checkOffline(page);
-  await openCanvas(page);
-
-  // Check operator steering hold workflow
-  await page.keyboard.press(`${mod}+k`);
-  await page.getByLabel("Filter commands").fill("Focus extract umbrella");
-  await page.keyboard.press("Enter");
-  await page.getByRole("tab", { name: "Steer" }).click();
-  await page.getByLabel("C9").fill("19.50");
-  await page.getByRole("button", { name: "Propose" }).first().click();
-
-  await expect(page.getByText("Pending operator holds")).toBeVisible();
-  await page.getByRole("button", { name: "Confirm handoff" }).first().click();
-  await expect(page.getByText("operator-handoff (gate impact: none)")).toBeVisible();
-
-  // Verdict on umbrella remains Failed
-  await page.getByRole("tab", { name: "Decisions" }).click();
-  await expect(page.getByText('TARGET_MISMATCH: mapped "Category", not "Item #"')).toBeVisible();
-  await page.keyboard.press("Escape");
-
-  // Scale mode + expand group + Previews ON: assert <= 12 active streams (exactly 12 running)
-  await page.getByRole("button", { name: "Scale · 100" }).click();
-  await page.keyboard.press(`${mod}+k`);
-  await page.getByLabel("Filter commands").fill("Expand extract ×96");
-  await page.keyboard.press("Enter");
-  await page.getByRole("button", { name: "Previews" }).click();
-  await page.evaluate(() => {
-    window.__MYCO_CANVAS__?.setCamera(-680, 10, 0.7);
-  });
-  await page.waitForTimeout(200);
-  const state = await page.evaluate(() => window.__MYCO_CANVAS__?.getState());
-  expect(state?.nodeCount).toBe(100);
-  expect(state?.zoomLevel).toBe("card");
-  expect(state?.activeStreamCount).toBe(12);
-
-  offline();
-});
-
-test("reduced motion uses opacity only without transform animations", async ({ browser }) => {
+  // Normal motion context for keyboard 0ms check + group persistence check
   const context = await browser.newContext({
     offline: true,
-    reducedMotion: "reduce",
+    reducedMotion: "no-preference",
     viewport: { width: 1440, height: 900 },
   });
   const page = await context.newPage();
   const offline = checkOffline(page);
-  await openCanvas(page);
 
-  await page.locator("[data-canvas-node-overlay]").getByRole("button", { name: "Focus" }).click();
+  await openCanvas(page, "t=30");
+  const stage = page.locator("[data-canvas-stage]");
+  await stage.focus();
+
+  // J selects first node, Enter opens Focus with 0ms (zero animations)
+  await page.keyboard.press("j");
+  await expect(page.locator("[data-canvas-quick-toolbar]")).toBeVisible();
+  await page.keyboard.press("Enter");
   const focusShell = page.locator("[data-canvas-focus-shell]");
   await expect(focusShell).toBeVisible();
-  const style = await focusShell.evaluate((el) => {
-    const cs = getComputedStyle(el);
-    return {
-      transitionProperty: cs.transitionProperty,
-      transformAnimations: el
+  await expect(focusShell).toHaveAttribute("data-instant", "true");
+  const enterAnims = await focusShell.evaluate((el) => el.getAnimations().length);
+  expect(enterAnims).toBe(0);
+
+  // Esc closes Focus in 0ms
+  await page.keyboard.press("Escape");
+  await expect(focusShell).toHaveCount(0);
+
+  // Group drag/pin persistence across reload
+  await page.keyboard.press(`${mod}+k`);
+  await page.getByLabel("Filter commands").fill("Allow moving nodes");
+  await page.keyboard.press("Enter");
+
+  const stageRect = await stage.boundingBox();
+  const groupBox = await page.evaluate(() =>
+    window.__MYCO_CANVAS__
+      ?.getHitBoxes()
+      .find((b) => b.kind === "group" && b.id === "group-extract"),
+  );
+  expect(groupBox).toBeDefined();
+  const startX = stageRect!.x + groupBox!.x + 40;
+  const startY = stageRect!.y + groupBox!.y + 16;
+  await page.mouse.move(startX, startY);
+  await page.mouse.down();
+  await page.mouse.move(startX + 48, startY + 24, { steps: 5 });
+  await page.mouse.up();
+  await page.waitForTimeout(120);
+
+  const movedBox = await page.evaluate(() =>
+    window.__MYCO_CANVAS__
+      ?.getHitBoxes()
+      .find((b) => b.kind === "group" && b.id === "group-extract"),
+  );
+  expect(Math.round(movedBox!.worldX)).toBeGreaterThan(Math.round(groupBox!.worldX) + 20);
+
+  await page.reload();
+  await expect(page.locator("[data-canvas-app]")).toBeVisible();
+  await page.waitForTimeout(160);
+  const reloadedBox = await page.evaluate(() =>
+    window.__MYCO_CANVAS__
+      ?.getHitBoxes()
+      .find((b) => b.kind === "group" && b.id === "group-extract"),
+  );
+  expect(Math.round(reloadedBox!.worldX)).toBe(Math.round(movedBox!.worldX));
+
+  offline();
+  await context.close();
+
+  // Reduced motion context: zero transform animations on pointer Focus enter
+  const rmContext = await browser.newContext({
+    offline: true,
+    reducedMotion: "reduce",
+    viewport: { width: 1440, height: 900 },
+  });
+  const rmPage = await rmContext.newPage();
+  const rmOffline = checkOffline(rmPage);
+  await openCanvas(rmPage, "t=30");
+  await rmPage.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("extract-initech"));
+  const rmShell = rmPage.locator("[data-canvas-focus-shell]");
+  await expect(rmShell).toBeVisible();
+  const transformAnims = await rmPage.evaluate(() => {
+    const els = [
+      document.querySelector("[data-canvas-focus-shell]"),
+      document.querySelector("[data-canvas-focus-morph]"),
+    ].filter((e): e is Element => Boolean(e));
+    return els.flatMap((el) =>
+      el
         .getAnimations()
         .filter(
           (a) =>
             a.effect instanceof KeyframeEffect &&
             a.effect.getKeyframes().some((k) => "transform" in k),
-        ).length,
-    };
+        ),
+    ).length;
   });
-  expect(style.transitionProperty).toBe("opacity");
-  expect(style.transformAnimations).toBe(0);
+  expect(transformAnims).toBe(0);
+  rmOffline();
+  await rmContext.close();
+});
+
+test("captures all 13 screenshots (1440x900@2x, reducedMotion OFF), 1280/1024 responsive shots, and 6-frame motion strips", async ({
+  browser,
+}) => {
+  test.setTimeout(90_000);
+  const context = await browser.newContext({
+    offline: true,
+    reducedMotion: "no-preference",
+    viewport: { width: 1440, height: 900 },
+    deviceScaleFactor: 2,
+  });
+  const page = await context.newPage();
+  const offline = checkOffline(page);
+
+  // 1. Load
+  await openCanvas(page);
+  await shotCanvas(page, "01-load-1440");
+
+  // 2. Mid run (Ledger + Lane comparison)
+  await openCanvas(page, "t=20");
+  await shotCanvas(page, "02-mid-run-1440");
+
+  await openCanvas(page, "t=20&v=2");
+  await shotCanvas(page, "02-mid-run-lane-1440");
+
+  // 3. Failure pause
+  await openCanvas(page, "t=30");
+  await shotCanvas(page, "03-failure-pause-1440");
+
+  // 4. Hold, merge selected
+  await openCanvas(page, "t=50&fork=1&sel=merge");
+  await shotCanvas(page, "04-hold-merge-1440");
+
+  // 5. Hover toolbar on initech
+  await openCanvas(page, "t=28");
+  const stRect = await page.locator("[data-canvas-stage]").boundingBox();
+  const iniBox = await page.evaluate(() =>
+    window.__MYCO_CANVAS__
+      ?.getHitBoxes()
+      .find((b) => b.kind === "node" && b.id === "extract-initech"),
+  );
+  await page.mouse.move(stRect!.x + iniBox!.x + 40, stRect!.y + iniBox!.y + 20);
+  await expect(page.locator("[data-canvas-quick-toolbar]")).toBeVisible();
+  await page.waitForTimeout(80);
+  await shotCanvas(page, "05-hover-toolbar-initech-1440");
+
+  // 6. After fork
+  await openCanvas(page, "t=45&fork=1");
+  await shotCanvas(page, "06-after-fork-1440");
+
+  // 7. End, Verified and Assisted
+  await openCanvas(page, "t=60&fork=1");
+  await shotCanvas(page, "07-end-verified-assisted-1440");
+
+  // 8. Group
+  await openCanvas(page, "t=45&fork=1&zoom=0.4");
+  await shotCanvas(page, "08-group-1440");
+
+  // 9. Focus initech
+  await openCanvas(page, "focus=extract-initech");
+  await expect(page.getByRole("region", { name: "Focus view: extract initech" })).toBeVisible();
+  await page.waitForTimeout(160);
+  await shotCanvas(page, "09-focus-initech-1440");
+
+  // 10. Pixel on umbrella
+  await openCanvas(page, "focus=extract-umbrella&pixel=1");
+  await expect(page.locator("[data-pixel-caption]")).toContainText(
+    "resolved B3 'Category' via ocr ~ 0.61, expected A3 'Item #'",
+  );
+  await page.waitForTimeout(160);
+  await shotCanvas(page, "10-pixel-umbrella-1440");
+
+  // 11. Scale (0 live)
+  await openCanvas(page, "scenario=scale");
+  await expect(page.locator("[data-live-count]")).toContainText("0 live");
+  await shotCanvas(page, "11-scale-1440");
+
+  // 12. Scale with previews (12 live)
+  await openCanvas(page, "scenario=scale&previews=1");
+  await expect(page.locator("[data-live-count]")).toContainText("12 live");
+  await shotCanvas(page, "12-scale-previews-1440");
+
+  // 13. Worst case
+  await openCanvas(page, "worst=1");
+  await expect(page.locator("[data-needs-you-count]")).toContainText("14 need you");
+  await shotCanvas(page, "13-worst-case-1440");
+
+  // Responsive captures: states 1 and 9 at 1280x800 and 1024x700
+  for (const [w, h] of [
+    [1280, 800],
+    [1024, 700],
+  ] as const) {
+    await page.setViewportSize({ width: w, height: h });
+    await openCanvas(page);
+    await shotCanvas(page, `01-load-${w}`);
+    await openCanvas(page, "focus=extract-initech");
+    await page.waitForTimeout(160);
+    await shotCanvas(page, `09-focus-initech-${w}`);
+  }
+
+  // Motion strips (6 frames at 0, 40, 80, 120, 160, 220 ms) at 1440x900
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const timestamps = [0, 40, 80, 120, 160, 220];
+
+  // Strip A: Focus enter (paused WAAPI animations stepped to exact ms)
+  await openCanvas(page, "t=28");
+  const focusFrames: Array<{ label: string; png: Buffer }> = [];
+  await page.evaluate(() => {
+    window.__MYCO_CANVAS__?.openFocusWithOrigin("extract-initech");
+  });
+  await page.waitForSelector("[data-canvas-focus-shell]");
+  for (const ms of timestamps) {
+    await page.evaluate((t) => {
+      for (const a of document.getAnimations()) {
+        a.pause();
+        a.currentTime = t;
+      }
+    }, ms);
+    await page.waitForTimeout(20);
+    focusFrames.push({ label: `${ms} ms`, png: await page.screenshot() });
+  }
+  await stitchStrip(page, focusFrames, join(canvasShotDir, "strip-focus-enter.png"));
+
+  // Strip B: Verified fold (acme folding at t=16, cropped tightly to extract-acme)
+  await openCanvas(page, "t=16");
+  const stageBoxForCrop = await page.locator("[data-canvas-stage]").boundingBox();
+  const acmeFoldBox = await page.evaluate(() =>
+    window.__MYCO_CANVAS__?.getHitBoxes().find((b) => b.kind === "node" && b.id === "extract-acme"),
+  );
+  const foldClip =
+    acmeFoldBox && stageBoxForCrop
+      ? {
+          x: Math.max(0, Math.round(stageBoxForCrop.x + acmeFoldBox.x - 40)),
+          y: Math.max(0, Math.round(stageBoxForCrop.y + acmeFoldBox.y - 20)),
+          width: 360,
+          height: 215,
+        }
+      : undefined;
+  const foldFrames: Array<{ label: string; png: Buffer }> = [];
+  for (const ms of timestamps) {
+    await page.evaluate((t) => {
+      window.__MYCO_CANVAS__?.triggerMotionState("verified", "extract-acme", t);
+    }, ms);
+    await page.waitForTimeout(24);
+    foldFrames.push({ label: `${ms} ms`, png: await page.screenshot({ clip: foldClip }) });
+  }
+  await stitchStrip(page, foldFrames, join(canvasShotDir, "strip-verified-fold.png"));
+
+  // Strip C: Chip starts running (acme expanding at t=4, cropped tightly around acme)
+  await openCanvas(page, "t=4");
+  const acmeStartBox = await page.evaluate(() =>
+    window.__MYCO_CANVAS__?.getHitBoxes().find((b) => b.kind === "node" && b.id === "extract-acme"),
+  );
+  const startClip =
+    acmeStartBox && stageBoxForCrop
+      ? {
+          x: Math.max(0, Math.round(stageBoxForCrop.x + acmeStartBox.x - 40)),
+          y: Math.max(0, Math.round(stageBoxForCrop.y + acmeStartBox.y - 28)),
+          width: 360,
+          height: 225,
+        }
+      : undefined;
+  const startFrames: Array<{ label: string; png: Buffer }> = [];
+  for (const ms of timestamps) {
+    await page.evaluate((t) => {
+      window.__MYCO_CANVAS__?.triggerMotionState("chipStart", "extract-acme", t);
+    }, ms);
+    await page.waitForTimeout(24);
+    startFrames.push({ label: `${ms} ms`, png: await page.screenshot({ clip: startClip }) });
+  }
+  await stitchStrip(page, startFrames, join(canvasShotDir, "strip-chip-starts-running.png"));
 
   offline();
   await context.close();
 });
 
-test("100 nodes with 12 live streams stays under 8ms p95 frame time and 50ms long-task limit", async ({
-  page,
+test("100 nodes with 12 live previews stays under 8ms p95 frame time and 50ms long-task limit", async ({
+  browser,
 }) => {
   test.setTimeout(60_000);
-  const offline = checkOffline(page);
-  await openCanvas(page);
-
-  await page.getByRole("button", { name: "Scale · 100" }).click();
-  await page.keyboard.press(`${mod}+k`);
-  await page.getByLabel("Filter commands").fill("Expand extract ×96");
-  await page.keyboard.press("Enter");
-  await page.getByRole("button", { name: "Previews" }).click();
-  await page.evaluate(() => {
-    window.__MYCO_CANVAS__?.setCamera(-680, 10, 0.7);
+  const context = await browser.newContext({
+    offline: true,
+    reducedMotion: "no-preference",
+    viewport: { width: 1440, height: 900 },
   });
-  await page.waitForTimeout(200);
+  const page = await context.newPage();
+  const offline = checkOffline(page);
+
+  await openCanvas(page, "scenario=scale&previews=1");
+  await expect(page.locator("[data-live-count]")).toContainText("12 live");
 
   const metrics = await page.evaluate(async () => {
     const longTasks: number[] = [];
@@ -261,10 +574,9 @@ test("100 nodes with 12 live streams stays under 8ms p95 frame time and 50ms lon
           return;
         }
         const phase = elapsed / durationMs;
-        // Sweep across the 12 live streams (col 2-3, rows 0-5) and surrounding 100-node grid at Card zoom.
-        const panX = -680 - Math.sin(phase * Math.PI * 4) * 140;
-        const panY = 10 - Math.cos(phase * Math.PI * 3) * 60;
-        const zoom = 0.68 + 0.08 * Math.sin(phase * Math.PI * 2);
+        const panX = Math.sin(phase * Math.PI * 4) * 80;
+        const panY = Math.cos(phase * Math.PI * 3) * 40;
+        const zoom = 0.4 + 0.06 * Math.sin(phase * Math.PI * 2);
         window.__MYCO_CANVAS__?.setCamera(panX, panY, zoom);
         requestAnimationFrame(tick);
       };
@@ -289,12 +601,12 @@ test("100 nodes with 12 live streams stays under 8ms p95 frame time and 50ms lon
 
   process.stdout.write(`CANVAS_PERF=${JSON.stringify(metrics)}\n`);
   expect(metrics.state?.nodeCount).toBe(100);
-  expect(metrics.state?.zoomLevel).toBe("card");
-  expect(metrics.state?.activeStreamCount).toBeGreaterThan(0);
-  expect(metrics.state?.activeStreamCount).toBeLessThanOrEqual(12);
+  expect(metrics.state?.activeStreamCount).toBe(12);
+  expect(metrics.state?.minCanvasFontPx).toBeGreaterThanOrEqual(12);
   expect(metrics.longTasks).toEqual([]);
   expect(metrics.n).toBeGreaterThan(250);
   expect(metrics.p95).toBeLessThan(8);
 
   offline();
+  await context.close();
 });

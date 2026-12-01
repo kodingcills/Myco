@@ -3,55 +3,99 @@ import type {
   CanvasNode,
   CanvasScenario,
   CanvasSnapshot,
+  CardVariant,
   NodeOverride,
   OperatorActLog,
   PendingOperatorAction,
   ZoomLevel,
 } from "./types.ts";
-import { buildCanvasSnapshot } from "./w1-timeline.ts";
+import { buildCanvasSnapshot, TIMELINE_DURATION_SEC, UMBRELLA_FAIL_SEC } from "./w1-timeline.ts";
 
-export const LAYOUT_STORAGE_KEY = "myco-canvas-layout-v1";
-export const GROUP_ZOOM_THRESHOLD = 0.4;
+export const LAYOUT_STORAGE_KEY = "myco-canvas-layout-v2";
+export const GROUP_ZOOM_THRESHOLD = 0.5;
+export const CARD_ZOOM_MIN = 1.0;
 export const FOCUS_ZOOM_THRESHOLD = 1.5;
 
-export type FocusTab = "decisions" | "tree" | "steer";
-
-interface SavedLayoutPayload {
-  movableLayout?: boolean;
-  positions?: Record<string, { x: number; y: number; pinned?: boolean }>;
+export interface SavedCoord {
+  x: number;
+  y: number;
+  pinned?: boolean;
 }
 
-function loadSavedLayout(): SavedLayoutPayload {
-  if (typeof localStorage === "undefined") return {};
+export interface SavedLayoutPayload {
+  movableLayout: boolean;
+  positions: Record<string, SavedCoord>;
+  groupPositions: Record<string, SavedCoord>;
+  expandedGroups: Record<string, boolean>;
+}
+
+function sanitizeCoords(raw: unknown): Record<string, SavedCoord> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, SavedCoord> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (
+      v &&
+      typeof v === "object" &&
+      typeof (v as SavedCoord).x === "number" &&
+      Number.isFinite((v as SavedCoord).x) &&
+      typeof (v as SavedCoord).y === "number" &&
+      Number.isFinite((v as SavedCoord).y)
+    ) {
+      out[k] = {
+        x: Math.round((v as SavedCoord).x),
+        y: Math.round((v as SavedCoord).y),
+        pinned: Boolean((v as SavedCoord).pinned),
+      };
+    }
+  }
+  return out;
+}
+
+function sanitizeBooleans(raw: unknown): Record<string, boolean> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === "boolean") out[k] = v;
+  }
+  return out;
+}
+
+export function loadSavedLayout(): SavedLayoutPayload {
+  const empty: SavedLayoutPayload = {
+    movableLayout: false,
+    positions: {},
+    groupPositions: {},
+    expandedGroups: {},
+  };
+  if (typeof localStorage === "undefined") return empty;
   try {
     const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as SavedLayoutPayload;
-    return parsed && typeof parsed === "object" ? parsed : {};
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<SavedLayoutPayload>;
+    if (!parsed || typeof parsed !== "object") return empty;
+    return {
+      movableLayout: Boolean(parsed.movableLayout),
+      positions: sanitizeCoords(parsed.positions),
+      groupPositions: sanitizeCoords(parsed.groupPositions),
+      expandedGroups: sanitizeBooleans(parsed.expandedGroups),
+    };
   } catch {
-    return {};
+    return empty;
   }
 }
 
-function persistSavedLayout(
-  movableLayout: boolean,
-  positions: Record<string, { x: number; y: number; pinned?: boolean }>,
-) {
+export function persistSavedLayout(payload: SavedLayoutPayload) {
   if (typeof localStorage === "undefined") return;
   try {
-    localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify({ movableLayout, positions }));
+    localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(payload));
   } catch {
-    // Ignore storage quota / privacy mode refusals.
+    // Ignore storage quota or private mode refusals.
   }
 }
 
-export function deriveZoomLevel(
-  zoom: number,
-  visibleNodeCount: number,
-  focusedNodeId?: string,
-): ZoomLevel {
+export function deriveZoomLevel(zoom: number, focusedNodeId?: string): ZoomLevel {
   if (focusedNodeId || zoom >= FOCUS_ZOOM_THRESHOLD) return "focus";
-  if (zoom < GROUP_ZOOM_THRESHOLD || visibleNodeCount > 12) return "group";
+  if (zoom < CARD_ZOOM_MIN) return "group";
   return "card";
 }
 
@@ -62,23 +106,34 @@ export interface RectBox {
   height: number;
 }
 
+export interface CameraPanRequest {
+  seq: number;
+  nodeId: string;
+  instant: boolean;
+}
+
 export interface CanvasStoreState {
   scenario: CanvasScenario;
+  cardVariant: CardVariant;
+  worstCase: boolean;
+  forkParam: boolean;
   timelineT: number;
   playing: boolean;
   previewsEnabled: boolean;
   movableLayout: boolean;
-  savedPositions: Record<string, { x: number; y: number; pinned?: boolean }>;
+  savedPositions: Record<string, SavedCoord>;
+  groupPositions: Record<string, SavedCoord>;
   expandedGroups: Record<string, boolean>;
   selectedNodeId?: string;
+  selectedByKeyboard: boolean;
   focusedNodeId?: string;
   focusOriginRect: RectBox | null;
   focusInstant: boolean;
+  focusExpandTree: boolean;
   pixelMode: boolean;
   followRun: boolean;
   commandMenuOpen: boolean;
   shortcutsOpen: boolean;
-  focusTab: FocusTab;
   zoomPercent: number;
   zoomLevel: ZoomLevel;
   activeStreamCount: number;
@@ -86,35 +141,45 @@ export interface CanvasStoreState {
   pendingActions: PendingOperatorAction[];
   operatorLog: OperatorActLog[];
   fitRequestCount: number;
+  cameraPanRequest: CameraPanRequest | null;
+  replayCount: number;
 
   setScenario(scenario: CanvasScenario): void;
+  setCardVariant(variant: CardVariant): void;
+  setWorstCase(enabled: boolean): void;
+  setForkParam(enabled: boolean): void;
   setTimelineT(t: number): void;
   setPlaying(playing: boolean): void;
   setPreviewsEnabled(enabled: boolean): void;
   setMovableLayout(enabled: boolean): void;
   setNodePosition(id: string, x: number, y: number, pinned?: boolean): void;
+  setGroupPosition(id: string, x: number, y: number, pinned?: boolean): void;
   togglePinNode(id: string, currentX: number, currentY: number): void;
+  togglePinGroup(id: string, currentX: number, currentY: number): void;
   resetLayout(): void;
   toggleGroupExpanded(groupId: string): void;
-  selectNode(id?: string): void;
+  selectNode(id?: string, byKeyboard?: boolean): void;
+  panToNode(id: string, instant?: boolean): void;
   openFocus(
     id: string,
-    opts?: { instant?: boolean; originRect?: RectBox | null; tab?: FocusTab },
+    opts?: { instant?: boolean; originRect?: RectBox | null; expandTree?: boolean },
   ): void;
   closeFocus(instant?: boolean): void;
   setPixelMode(enabled: boolean): void;
   setFollowRun(enabled: boolean): void;
   setCommandMenuOpen(open: boolean): void;
   setShortcutsOpen(open: boolean): void;
-  setFocusTab(tab: FocusTab): void;
   setZoomMetrics(zoomPercent: number, zoomLevel: ZoomLevel, activeStreamCount: number): void;
   requestFit(): void;
+  replayDemo(): void;
+  reloadPersistedLayout(): void;
 
   togglePauseNode(id: string): void;
   retryFromCp1(id: string): void;
   forkFromCp1(id: string): void;
   takeOverNode(id: string): void;
   handBackFixedIt(id: string): void;
+  answerAsk(id: string): void;
   recordOperatorInput(id: string, kind: "key" | "click"): void;
   resolveHold(id: string, resolution: "approved" | "rejected" | "fixed-it"): void;
   pinElement(nodeId: string, elementId: string, label: string, value: string): void;
@@ -127,79 +192,148 @@ export interface CanvasStoreState {
 
 const initialLayout = loadSavedLayout();
 
+function persistFromState(s: {
+  movableLayout: boolean;
+  savedPositions: Record<string, SavedCoord>;
+  groupPositions: Record<string, SavedCoord>;
+  expandedGroups: Record<string, boolean>;
+}) {
+  persistSavedLayout({
+    movableLayout: s.movableLayout,
+    positions: s.savedPositions,
+    groupPositions: s.groupPositions,
+    expandedGroups: s.expandedGroups,
+  });
+}
+
 export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   scenario: "w1",
-  timelineT: 68,
-  playing: false,
+  cardVariant: "ledger",
+  worstCase: false,
+  forkParam: false,
+  timelineT: 0,
+  playing: true,
   previewsEnabled: false,
-  movableLayout: initialLayout.movableLayout ?? false,
-  savedPositions: initialLayout.positions ?? {},
-  expandedGroups: {},
-  selectedNodeId: "extract-umbrella",
+  movableLayout: initialLayout.movableLayout,
+  savedPositions: initialLayout.positions,
+  groupPositions: initialLayout.groupPositions,
+  expandedGroups: initialLayout.expandedGroups,
+  selectedNodeId: undefined,
+  selectedByKeyboard: false,
   focusedNodeId: undefined,
   focusOriginRect: null,
   focusInstant: false,
+  focusExpandTree: false,
   pixelMode: false,
   followRun: false,
   commandMenuOpen: false,
   shortcutsOpen: false,
-  focusTab: "decisions",
-  zoomPercent: 95,
+  zoomPercent: 100,
   zoomLevel: "card",
   activeStreamCount: 0,
   nodeOverrides: {},
   pendingActions: [],
   operatorLog: [],
   fitRequestCount: 0,
+  cameraPanRequest: null,
+  replayCount: 0,
 
   setScenario: (scenario) =>
     set({
       scenario,
-      selectedNodeId: scenario === "scale" ? "scale-ext-049" : "extract-umbrella",
+      selectedNodeId: undefined,
+      selectedByKeyboard: false,
       focusedNodeId: undefined,
       pixelMode: false,
       fitRequestCount: get().fitRequestCount + 1,
     }),
-  setTimelineT: (t) => set({ timelineT: Math.max(0, Math.min(100, t)) }),
+  setCardVariant: (cardVariant) => set({ cardVariant }),
+  setWorstCase: (worstCase) =>
+    set((s) => ({
+      worstCase,
+      timelineT: worstCase && s.timelineT < UMBRELLA_FAIL_SEC ? UMBRELLA_FAIL_SEC : s.timelineT,
+      playing: worstCase ? false : s.playing,
+    })),
+  setForkParam: (forkParam) => set({ forkParam }),
+  setTimelineT: (t) => set({ timelineT: Math.max(0, Math.min(TIMELINE_DURATION_SEC, t)) }),
   setPlaying: (playing) => set({ playing }),
   setPreviewsEnabled: (previewsEnabled) => set({ previewsEnabled }),
   setMovableLayout: (movableLayout) => {
-    persistSavedLayout(movableLayout, get().savedPositions);
+    const s = get();
+    persistFromState({ ...s, movableLayout });
     set({ movableLayout });
   },
   setNodePosition: (id, x, y, pinned = true) => {
-    const next = { ...get().savedPositions, [id]: { x: Math.round(x), y: Math.round(y), pinned } };
-    persistSavedLayout(get().movableLayout, next);
-    set({ savedPositions: next });
+    const s = get();
+    const savedPositions = {
+      ...s.savedPositions,
+      [id]: { x: Math.round(x), y: Math.round(y), pinned },
+    };
+    persistFromState({ ...s, savedPositions });
+    set({ savedPositions });
+  },
+  setGroupPosition: (id, x, y, pinned = true) => {
+    const s = get();
+    const groupPositions = {
+      ...s.groupPositions,
+      [id]: { x: Math.round(x), y: Math.round(y), pinned },
+    };
+    persistFromState({ ...s, groupPositions });
+    set({ groupPositions });
   },
   togglePinNode: (id, currentX, currentY) => {
-    const existing = get().savedPositions[id];
-    const next = { ...get().savedPositions };
+    const s = get();
+    const existing = s.savedPositions[id];
+    const savedPositions = { ...s.savedPositions };
     if (existing?.pinned) {
-      delete next[id];
+      delete savedPositions[id];
     } else {
-      next[id] = { x: Math.round(currentX), y: Math.round(currentY), pinned: true };
+      savedPositions[id] = { x: Math.round(currentX), y: Math.round(currentY), pinned: true };
     }
-    const movableLayout = true;
-    persistSavedLayout(movableLayout, next);
-    set({ movableLayout, savedPositions: next });
+    persistFromState({ ...s, savedPositions });
+    set({ savedPositions });
+  },
+  togglePinGroup: (id, currentX, currentY) => {
+    const s = get();
+    const existing = s.groupPositions[id];
+    const groupPositions = { ...s.groupPositions };
+    if (existing?.pinned) {
+      delete groupPositions[id];
+    } else {
+      groupPositions[id] = { x: Math.round(currentX), y: Math.round(currentY), pinned: true };
+    }
+    persistFromState({ ...s, groupPositions });
+    set({ groupPositions });
   },
   resetLayout: () => {
-    persistSavedLayout(get().movableLayout, {});
-    set({ savedPositions: {}, fitRequestCount: get().fitRequestCount + 1 });
+    const s = get();
+    const savedPositions = {};
+    const groupPositions = {};
+    persistFromState({ ...s, savedPositions, groupPositions });
+    set({ savedPositions, groupPositions, fitRequestCount: s.fitRequestCount + 1 });
   },
   toggleGroupExpanded: (groupId) =>
+    set((s) => {
+      const expandedGroups = { ...s.expandedGroups, [groupId]: !s.expandedGroups[groupId] };
+      persistFromState({ ...s, expandedGroups });
+      return { expandedGroups };
+    }),
+  selectNode: (selectedNodeId, byKeyboard = false) =>
+    set({ selectedNodeId, selectedByKeyboard: Boolean(selectedNodeId && byKeyboard) }),
+  panToNode: (nodeId, instant = false) =>
     set((s) => ({
-      expandedGroups: { ...s.expandedGroups, [groupId]: !s.expandedGroups[groupId] },
+      selectedNodeId: nodeId,
+      selectedByKeyboard: instant,
+      cameraPanRequest: { seq: (s.cameraPanRequest?.seq ?? 0) + 1, nodeId, instant },
     })),
-  selectNode: (selectedNodeId) => set({ selectedNodeId }),
   openFocus: (id, opts) =>
     set({
       selectedNodeId: id,
+      selectedByKeyboard: Boolean(opts?.instant),
       focusedNodeId: id,
       focusOriginRect: opts?.originRect ?? null,
       focusInstant: opts?.instant ?? false,
-      focusTab: opts?.tab ?? "decisions",
+      focusExpandTree: opts?.expandTree ?? false,
       pixelMode: false,
     }),
   closeFocus: (instant = false) =>
@@ -207,12 +341,12 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       focusedNodeId: undefined,
       pixelMode: false,
       focusInstant: instant,
+      focusExpandTree: false,
     }),
   setPixelMode: (pixelMode) => set({ pixelMode }),
   setFollowRun: (followRun) => set({ followRun }),
   setCommandMenuOpen: (commandMenuOpen) => set({ commandMenuOpen }),
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
-  setFocusTab: (focusTab) => set({ focusTab }),
   setZoomMetrics: (zoomPercent, zoomLevel, activeStreamCount) =>
     set((s) =>
       s.zoomPercent === zoomPercent &&
@@ -222,6 +356,29 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         : { zoomPercent, zoomLevel, activeStreamCount },
     ),
   requestFit: () => set((s) => ({ fitRequestCount: s.fitRequestCount + 1 })),
+  replayDemo: () =>
+    set((s) => ({
+      timelineT: 0,
+      playing: true,
+      forkParam: false,
+      selectedNodeId: undefined,
+      selectedByKeyboard: false,
+      focusedNodeId: undefined,
+      pixelMode: false,
+      nodeOverrides: {},
+      pendingActions: [],
+      operatorLog: [],
+      replayCount: s.replayCount + 1,
+    })),
+  reloadPersistedLayout: () => {
+    const loaded = loadSavedLayout();
+    set({
+      movableLayout: loaded.movableLayout,
+      savedPositions: loaded.positions,
+      groupPositions: loaded.groupPositions,
+      expandedGroups: loaded.expandedGroups,
+    });
+  },
 
   togglePauseNode: (id) =>
     set((s) => {
@@ -235,6 +392,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       const prev = s.nodeOverrides[id] ?? {};
       return {
         nodeOverrides: { ...s.nodeOverrides, [id]: { ...prev, retriedFromCp1: true } },
+        playing: id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing,
       };
     }),
   forkFromCp1: (id) =>
@@ -242,6 +400,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       const prev = s.nodeOverrides[id] ?? {};
       return {
         nodeOverrides: { ...s.nodeOverrides, [id]: { ...prev, forkedFromCp1: true } },
+        playing: id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing,
       };
     }),
   takeOverNode: (id) =>
@@ -258,6 +417,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
             takeoverClicks: prev.takeoverClicks ?? 0,
           },
         },
+        playing: id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing,
       };
     }),
   handBackFixedIt: (id) =>
@@ -279,8 +439,45 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
             nodeId: id,
             nodeName: id,
             kind: "takeover-handback",
-            detail: `keys: ${prev.takeoverKeys ?? 4}, clicks: ${prev.takeoverClicks ?? 2}`,
+            detail: `${prev.takeoverKeys ?? 4} keys, ${prev.takeoverClicks ?? 2} clicks`,
             resolvedAs: "fixed-it",
+            timestamp: new Date().toISOString().slice(11, 19),
+            gateImpact: "none",
+          },
+        ],
+      };
+    }),
+  answerAsk: (id) =>
+    set((s) => {
+      const prev = s.nodeOverrides[id] ?? {};
+      return {
+        nodeOverrides: {
+          ...s.nodeOverrides,
+          [id]: {
+            ...prev,
+            askAnswered: true,
+            extraActions: [
+              ...(prev.extraActions ?? []),
+              {
+                id: `op-ask-${Date.now()}`,
+                timeOffset: "you",
+                label: "use row 2 as header",
+                policy: "allow",
+                source: "a11y",
+                isOperator: true,
+              },
+            ],
+          },
+        },
+        operatorLog: [
+          ...s.operatorLog,
+          {
+            id: `op-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            nodeId: id,
+            nodeName: id,
+            kind: "answer-ask",
+            detail: "use row 2 as header",
+            resolvedAs: "answered",
             timestamp: new Date().toISOString().slice(11, 19),
             gateImpact: "none",
           },
@@ -304,10 +501,19 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   resolveHold: (id, resolution) =>
     set((s) => {
       const prev = s.nodeOverrides[id] ?? {};
+      const nextOv: NodeOverride = {
+        ...prev,
+        holdResolution: resolution,
+      };
+      if (resolution === "fixed-it") {
+        nextOv.takeoverActive = true;
+        nextOv.takeoverKeys = prev.takeoverKeys ?? 0;
+        nextOv.takeoverClicks = prev.takeoverClicks ?? 0;
+      }
       return {
         nodeOverrides: {
           ...s.nodeOverrides,
-          [id]: { ...prev, holdResolution: resolution },
+          [id]: nextOv,
         },
         operatorLog: [
           ...s.operatorLog,
@@ -316,7 +522,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
             nodeId: id,
             nodeName: id,
             kind: "hold-resolve",
-            detail: `operator:${resolution}`,
+            detail: resolution,
             resolvedAs: resolution,
             timestamp: new Date().toISOString().slice(11, 19),
             gateImpact: "none",
@@ -333,6 +539,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         s.savedPositions,
         s.movableLayout,
         s.expandedGroups,
+        { forkParam: s.forkParam, worstCase: s.worstCase, groupPositions: s.groupPositions },
       );
       const node = snap.nodes.find((n) => n.id === nodeId);
       if (!node) return s;
@@ -353,13 +560,15 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   proposeFieldEdit: (nodeId, nodeName, fieldId, newValue) =>
     set((s) => ({
       pendingActions: [
-        ...s.pendingActions,
+        ...s.pendingActions.filter(
+          (a) => !(a.nodeId === nodeId && a.fieldId === fieldId && a.status === "pending"),
+        ),
         {
           id: `steer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           nodeId,
           nodeName,
           kind: "edit-field",
-          summary: `set ${fieldId} = ${newValue}`,
+          summary: `Set ${fieldId} to ${newValue}?`,
           fieldId,
           newValue,
           status: "pending",
@@ -377,7 +586,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           nodeId,
           nodeName,
           kind: "inject-action",
-          summary: actionLabel,
+          summary: `Run ${actionLabel}?`,
           actionLabel,
           status: "pending",
           timestamp: new Date().toISOString().slice(11, 19),
@@ -396,15 +605,27 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         s.savedPositions,
         s.movableLayout,
         s.expandedGroups,
+        { forkParam: s.forkParam, worstCase: s.worstCase, groupPositions: s.groupPositions },
       );
       const node = snap.nodes.find((n) => n.id === target.nodeId);
       if (!node) return s;
       const prev = s.nodeOverrides[target.nodeId] ?? {};
-      let nextOverride = { ...prev };
+      let nextOverride: NodeOverride = { ...prev };
       if (target.kind === "edit-field" && target.fieldId && target.newValue !== undefined) {
-        const fields = (prev.pinnedFields ?? node.pinnedFields).map((f) =>
-          f.id === target.fieldId ? { ...f, value: target.newValue! } : f,
-        );
+        const baseFields = prev.pinnedFields ?? node.pinnedFields;
+        const exists = baseFields.some((f) => f.id === target.fieldId);
+        const fields = exists
+          ? baseFields.map((f) => (f.id === target.fieldId ? { ...f, value: target.newValue! } : f))
+          : [
+              ...baseFields,
+              {
+                id: target.fieldId,
+                label: target.fieldId,
+                value: target.newValue,
+                source: node.source,
+                editable: true,
+              },
+            ];
         nextOverride = {
           ...nextOverride,
           pinnedFields: fields,
@@ -412,10 +633,11 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
             ...(prev.extraActions ?? []),
             {
               id: `op-act-${actionId}`,
-              timeOffset: "operator",
-              label: `operator: set ${target.fieldId} = ${target.newValue}`,
+              timeOffset: "you",
+              label: `set ${target.fieldId} = ${target.newValue}`,
               policy: "allow",
               source: node.source,
+              isOperator: true,
             },
           ],
         };
@@ -426,10 +648,11 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
             ...(prev.extraActions ?? []),
             {
               id: `op-act-${actionId}`,
-              timeOffset: "operator",
-              label: `operator: ${target.actionLabel}`,
+              timeOffset: "you",
+              label: target.actionLabel,
               policy: "allow",
               source: node.source,
+              isOperator: true,
             },
           ],
         };
@@ -446,7 +669,10 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
             nodeId: target.nodeId,
             nodeName: target.nodeName,
             kind: target.kind,
-            detail: target.summary,
+            detail:
+              target.kind === "edit-field"
+                ? `set ${target.fieldId} = ${target.newValue}`
+                : (target.actionLabel ?? target.summary),
             resolvedAs: "operator-handoff",
             timestamp: target.timestamp,
             gateImpact: "none",
@@ -472,6 +698,7 @@ export function getActiveSnapshot(): CanvasSnapshot {
     s.savedPositions,
     s.movableLayout,
     s.expandedGroups,
+    { forkParam: s.forkParam, worstCase: s.worstCase, groupPositions: s.groupPositions },
   );
 }
 

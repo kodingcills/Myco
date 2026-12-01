@@ -1,21 +1,98 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, expect, test } from "vitest";
-import { useCanvasStore } from "../src/canvas/canvas-store.ts";
-import { MAX_ACTIVE_STREAMS, selectActiveStreamIds } from "../src/canvas/mock-streams.ts";
+import tokens from "../../docs/design/tokens.json" with { type: "json" };
+import { setCanvasFont } from "../src/canvas/canvas-font.ts";
+import { statusStyleFor } from "../src/canvas/canvas-renderer.ts";
+import { LAYOUT_STORAGE_KEY, loadSavedLayout, useCanvasStore } from "../src/canvas/canvas-store.ts";
+import {
+  drawSpreadsheetMockFrame,
+  MAX_ACTIVE_STREAMS,
+  MOCK_FRAME_LABEL,
+  selectActiveStreamIds,
+} from "../src/canvas/mock-streams.ts";
 import { buildCanvasSnapshot, W1_SUPPLIERS } from "../src/canvas/w1-timeline.ts";
 import { CanvasApp } from "../src/components/canvas/CanvasApp.tsx";
 
+function createFakeStorage() {
+  const map = new Map<string, string>();
+  return {
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      map.set(k, v);
+    },
+    removeItem: (k: string) => {
+      map.delete(k);
+    },
+    clear: () => map.clear(),
+  };
+}
+
+function createRecordingCanvasCtx() {
+  const texts: string[] = [];
+  const fonts: string[] = [];
+  let currentFont = "";
+  const ctx = {
+    get font() {
+      return currentFont;
+    },
+    set font(v: string) {
+      currentFont = v;
+      fonts.push(v);
+    },
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    globalAlpha: 1,
+    textBaseline: "middle",
+    textAlign: "left",
+    save() {},
+    restore() {},
+    fillRect() {},
+    strokeRect() {},
+    beginPath() {},
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    arcTo() {},
+    arc() {},
+    stroke() {},
+    fill() {},
+    setLineDash() {},
+    measureText(s: string) {
+      return { width: s.length * 7 };
+    },
+    fillText(s: string) {
+      texts.push(s);
+    },
+  } as unknown as CanvasRenderingContext2D;
+  return { ctx, texts, fonts };
+}
+
 beforeEach(() => {
+  const storage = createFakeStorage();
+  Object.defineProperty(globalThis, "localStorage", {
+    value: storage,
+    configurable: true,
+    writable: true,
+  });
   useCanvasStore.setState({
     scenario: "w1",
-    timelineT: 68,
-    playing: false,
+    cardVariant: "ledger",
+    worstCase: false,
+    forkParam: false,
+    timelineT: 0,
+    playing: true,
     previewsEnabled: false,
     movableLayout: false,
     savedPositions: {},
+    groupPositions: {},
     expandedGroups: {},
-    selectedNodeId: "extract-umbrella",
+    selectedNodeId: undefined,
+    selectedByKeyboard: false,
     focusedNodeId: undefined,
+    focusOriginRect: null,
+    focusInstant: false,
+    focusExpandTree: false,
     pixelMode: false,
     followRun: false,
     commandMenuOpen: false,
@@ -26,85 +103,270 @@ beforeEach(() => {
   });
 });
 
-test("W1 snapshot includes all 12 suppliers and every run state across the scripted timeline", () => {
-  const s68 = buildCanvasSnapshot("w1", 68);
-  expect(s68.runTitle).toBe("Collect Q3 prices from 12 supplier sheets");
+test("W1 timeline is coherent: t=0 queued nodes empty, 0:30 pauses without auto-fork, decisions include allow/hold/deny", () => {
+  const s0 = buildCanvasSnapshot("w1", 0);
+  expect(s0.runTitle).toBe("Collect Q3 prices from 12 supplier sheets");
   for (const supplier of W1_SUPPLIERS) {
-    expect(s68.nodes.some((n) => n.id === `extract-${supplier}`)).toBe(true);
+    const node = s0.nodes.find((n) => n.id === `extract-${supplier}`)!;
+    expect(node.status).toBe("queued");
+    expect(node.pinnedFields).toEqual([]);
+    expect(node.actions).toEqual([]);
+    expect(node.hasSensed).toBe(false);
   }
-  const statuses = new Set(s68.nodes.map((n) => n.status));
-  expect(statuses).toContain("verified");
-  expect(statuses).toContain("failed");
-  expect(statuses).toContain("hold");
-  expect(statuses).toContain("asks");
-  expect(statuses).toContain("takeover");
-  expect(statuses).toContain("running");
-  expect(statuses).toContain("queued");
+  expect(s0.nodes.find((n) => n.id === "merge")?.pinnedFields).toEqual([]);
+  expect(s0.nodes.find((n) => n.id === "final-check")?.actions).toEqual([]);
 
-  const umbrella = s68.nodes.find((n) => n.id === "extract-umbrella")!;
-  expect(umbrella.source).toBe("ocr");
-  expect(umbrella.causeLine).toBe('TARGET_MISMATCH: mapped "Category", not "Item #"');
-  expect(umbrella.pixelTarget).toBeDefined();
+  // Past 0:30 without fork or user action clamps to paused failure at 0:30 and creates NO umbrella·f1
+  const sPaused = buildCanvasSnapshot("w1", 45);
+  expect(sPaused.timelineT).toBe(30);
+  expect(sPaused.pausedForFailure).toBe(true);
+  expect(sPaused.nodes.some((n) => n.id === "extract-umbrella-f1")).toBe(false);
+  expect(sPaused.needsYouNodeIds).toContain("extract-umbrella");
 
-  const forkNode = s68.nodes.find((n) => n.id === "extract-umbrella-f1")!;
+  // Automatic agent retry globex·2 exists at t=30 without user action
+  expect(sPaused.nodes.some((n) => n.id === "extract-globex-2")).toBe(true);
+  expect(sPaused.edges.some((e) => e.kind === "retry" && e.to === "extract-globex-2")).toBe(true);
+
+  // Fork creates exactly one new node (umbrella·f1) with fork@cp1 and winner edge
+  const sFork = buildCanvasSnapshot("w1", 45, { "extract-umbrella": { forkedFromCp1: true } });
+  expect(sFork.nodes.length).toBe(sPaused.nodes.length + 1);
+  const forkNode = sFork.nodes.find((n) => n.id === "extract-umbrella-f1")!;
   expect(forkNode.fork?.fromCheckpoint).toBe("cp1");
-  expect(forkNode.fork?.noteSha256).toBeTruthy();
-  expect(forkNode.fork?.noteLength).toBeGreaterThan(0);
+  expect(sFork.edges.some((e) => e.kind === "fork" && e.to === "extract-umbrella-f1")).toBe(true);
+  expect(sFork.edges.some((e) => e.kind === "winner" && e.from === "extract-umbrella-f1")).toBe(
+    true,
+  );
 
-  expect(s68.edges.some((e) => e.kind === "retry" && e.to === "extract-globex-2")).toBe(true);
-  expect(s68.edges.some((e) => e.kind === "fork" && e.to === "extract-umbrella-f1")).toBe(true);
-  expect(s68.edges.some((e) => e.kind === "winner" && e.from === "extract-umbrella-f1")).toBe(true);
+  // Decisions list includes allow, hold (require-approval), and deny
+  const s50 = buildCanvasSnapshot("w1", 50, {}, {}, false, {}, { forkParam: true });
+  const allActions = s50.nodes.flatMap((n) => n.actions);
+  expect(allActions.some((a) => a.policy === "allow")).toBe(true);
+  expect(allActions.some((a) => a.policy === "require-approval")).toBe(true);
+  expect(
+    allActions.some(
+      (a) =>
+        a.policy === "deny" &&
+        a.label === "open ~/Downloads/old-prices.xlsx, outside the task folder",
+    ),
+  ).toBe(true);
 
-  const s100 = buildCanvasSnapshot("w1", 100);
-  expect(s100.assisted).toBe(true);
-  expect(s100.nodes.find((n) => n.id === "final-check")?.status).toBe("verified");
+  // Pixel target on umbrella matches row 3 (B3 vs A3)
+  const umbrella = s50.nodes.find((n) => n.id === "extract-umbrella")!;
+  expect(umbrella.pixelTarget?.caption).toBe(
+    "resolved B3 'Category' via ocr ~ 0.61, expected A3 'Item #'",
+  );
+
+  // Final check turns Verified at 0:58 ONLY if merge was approved
+  const s58Unapproved = buildCanvasSnapshot("w1", 58, {}, {}, false, {}, { forkParam: true });
+  expect(s58Unapproved.nodes.find((n) => n.id === "final-check")?.status).toBe("queued");
+
+  const s58Approved = buildCanvasSnapshot(
+    "w1",
+    58,
+    { merge: { holdResolution: "approved" }, "extract-soylent": { askAnswered: true } },
+    {},
+    false,
+    {},
+    { forkParam: true },
+  );
+  expect(s58Approved.nodes.find((n) => n.id === "final-check")?.status).toBe("verified");
+  expect(s58Approved.assisted).toBe(true);
 });
 
-test("Scale mode creates 100 nodes and stream selection never exceeds 12 active streams", () => {
-  const scale = buildCanvasSnapshot("scale", 68);
-  expect(scale.nodes).toHaveLength(100);
+test("operator decisions (Approve, Reject, I'll do it, Hand back) NEVER set or overwrite gate verdicts at fixed time", () => {
+  const fixedT = 50;
+  const base = buildCanvasSnapshot("w1", fixedT, {}, {}, false, {}, { forkParam: true });
+  const baseMerge = base.nodes.find((n) => n.id === "merge")!;
+  expect(baseMerge.status).toBe("hold");
+  expect(baseMerge.verdictLabel).toBeUndefined();
 
-  expect(
-    selectActiveStreamIds({
-      nodes: scale.nodes,
-      zoomLevel: "card",
-      previewsEnabled: false,
-    }),
-  ).toEqual([]);
+  // Approve records operator decision separately and resumes running — never sets Verified
+  const store = useCanvasStore.getState();
+  store.resolveHold("merge", "approved");
+  const afterApprove = buildCanvasSnapshot(
+    "w1",
+    fixedT,
+    useCanvasStore.getState().nodeOverrides,
+    {},
+    false,
+    {},
+    { forkParam: true },
+  );
+  const approvedMerge = afterApprove.nodes.find((n) => n.id === "merge")!;
+  expect(approvedMerge.hold?.resolution).toBe("approved");
+  expect(approvedMerge.status).toBe("running");
+  expect(approvedMerge.status).not.toBe("verified");
+  expect(approvedMerge.verdictLabel).toBeUndefined();
+
+  // Reject records operator decision separately and pauses — never sets Failed
+  useCanvasStore.setState({ nodeOverrides: {} });
+  useCanvasStore.getState().resolveHold("merge", "rejected");
+  const afterReject = buildCanvasSnapshot(
+    "w1",
+    fixedT,
+    useCanvasStore.getState().nodeOverrides,
+    {},
+    false,
+    {},
+    { forkParam: true },
+  );
+  const rejectedMerge = afterReject.nodes.find((n) => n.id === "merge")!;
+  expect(rejectedMerge.hold?.resolution).toBe("rejected");
+  expect(rejectedMerge.status).not.toBe("failed");
+  expect(rejectedMerge.verdictLabel).toBeUndefined();
+
+  // I'll do it enters human control (takeover) — never sets Verified
+  useCanvasStore.setState({ nodeOverrides: {} });
+  useCanvasStore.getState().resolveHold("merge", "fixed-it");
+  const afterFixedIt = buildCanvasSnapshot(
+    "w1",
+    fixedT,
+    useCanvasStore.getState().nodeOverrides,
+    {},
+    false,
+    {},
+    { forkParam: true },
+  );
+  const fixedItMerge = afterFixedIt.nodes.find((n) => n.id === "merge")!;
+  expect(fixedItMerge.hold?.resolution).toBe("fixed-it");
+  expect(fixedItMerge.status).toBe("takeover");
+  expect(fixedItMerge.takeover?.active).toBe(true);
+  expect(fixedItMerge.status).not.toBe("verified");
+  expect(fixedItMerge.verdictLabel).toBeUndefined();
+
+  // Hand back on initech takeover at fixed t=30 returns to running — never sets Verified
+  useCanvasStore.setState({ nodeOverrides: {} });
+  useCanvasStore.getState().handBackFixedIt("extract-initech");
+  const afterHandBack = buildCanvasSnapshot("w1", 30, useCanvasStore.getState().nodeOverrides);
+  const initech = afterHandBack.nodes.find((n) => n.id === "extract-initech")!;
+  expect(initech.takeover?.resolvedAs).toBe("fixed-it");
+  expect(initech.takeover?.active).toBe(false);
+  expect(initech.status).toBe("running");
+  expect(initech.status).not.toBe("verified");
+  expect(initech.verdictLabel).toBeUndefined();
+});
+
+test("verdict colors are accents only: policy holds, asks, and vision-fallback never use verdict colors", () => {
+  const verdictColors = new Set([
+    tokens.color.verdict.verified.fg,
+    tokens.color.verdict.recovered.fg,
+    tokens.color.verdict.failed.fg,
+    tokens.color.verdict.unknown.fg,
+  ]);
+  expect(verdictColors.has(statusStyleFor("hold").fg)).toBe(false);
+  expect(verdictColors.has(statusStyleFor("hold").ringColor ?? "")).toBe(false);
+  expect(verdictColors.has(statusStyleFor("asks").fg)).toBe(false);
+  expect(verdictColors.has(statusStyleFor("vision-fallback").fg)).toBe(false);
+  expect(statusStyleFor("verified").fg).toBe(tokens.color.verdict.verified.fg);
+  expect(statusStyleFor("failed").fg).toBe(tokens.color.verdict.failed.fg);
+});
+
+test("canvas font guard throws below 12px and every mock frame renders MOCK · NOT EVIDENCE", () => {
+  const rec = createRecordingCanvasCtx();
+  expect(() => setCanvasFont(rec.ctx, "11px Inter")).toThrow("below 12px floor");
+  expect(() => setCanvasFont(rec.ctx, "12px Inter")).not.toThrow();
+
+  const snap = buildCanvasSnapshot("w1", 20);
+  const node = snap.nodes.find((n) => n.id === "extract-initech")!;
+
+  const detailedRec = createRecordingCanvasCtx();
+  drawSpreadsheetMockFrame(detailedRec.ctx, 640, 400, node, 1000, { detailed: true });
+  expect(detailedRec.texts).toContain(MOCK_FRAME_LABEL);
+
+  const thumbRec = createRecordingCanvasCtx();
+  drawSpreadsheetMockFrame(thumbRec.ctx, 184, 76, node, 1000, { detailed: false });
+  expect(thumbRec.texts).toContain(MOCK_FRAME_LABEL);
+});
+
+test("group layout persistence survives reload and handles missing storage keys", () => {
+  // Missing keys in stored payload must normalize cleanly
+  localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify({ movableLayout: true }));
+  const partial = loadSavedLayout();
+  expect(partial.movableLayout).toBe(true);
+  expect(partial.positions).toEqual({});
+  expect(partial.groupPositions).toEqual({});
+  expect(partial.expandedGroups).toEqual({});
+
+  // Persist group position + expanded state and reload
+  const store = useCanvasStore.getState();
+  store.setGroupPosition("group-extract", 320, 48, true);
+  store.toggleGroupExpanded("group-extract");
+
+  useCanvasStore.setState({ groupPositions: {}, expandedGroups: {} });
+  useCanvasStore.getState().reloadPersistedLayout();
+
+  const reloaded = useCanvasStore.getState();
+  expect(reloaded.groupPositions["group-extract"]).toEqual({ x: 320, y: 48, pinned: true });
+  expect(reloaded.expandedGroups["group-extract"]).toBe(true);
+
+  const snap = buildCanvasSnapshot(
+    "w1",
+    20,
+    {},
+    reloaded.savedPositions,
+    reloaded.movableLayout,
+    reloaded.expandedGroups,
+    { groupPositions: reloaded.groupPositions },
+  );
+  expect(snap.stageFrame.x).toBe(320);
+  expect(snap.stageFrame.y).toBe(48);
+});
+
+test("Scale mode has 100 nodes with 12-node Live shelf and stream cap <= 12", () => {
+  const scale = buildCanvasSnapshot("scale", 20);
+  expect(scale.runTitle).toBe("Collect Q3 prices from 96 supplier sheets");
+  expect(scale.nodes).toHaveLength(100);
+  expect(scale.liveShelfNodeIds).toHaveLength(12);
 
   expect(
     selectActiveStreamIds({
       nodes: scale.nodes,
       zoomLevel: "group",
-      previewsEnabled: true,
+      previewsEnabled: false,
+      scenario: "scale",
+      liveShelfNodeIds: scale.liveShelfNodeIds,
     }),
   ).toEqual([]);
 
-  const cardStreams = selectActiveStreamIds({
+  const scaleStreams = selectActiveStreamIds({
     nodes: scale.nodes,
-    zoomLevel: "card",
+    zoomLevel: "group",
     previewsEnabled: true,
+    scenario: "scale",
+    liveShelfNodeIds: scale.liveShelfNodeIds,
   });
-  expect(cardStreams.length).toBeLessThanOrEqual(MAX_ACTIVE_STREAMS);
-  expect(cardStreams.length).toBe(12);
+  expect(scaleStreams.length).toBeLessThanOrEqual(MAX_ACTIVE_STREAMS);
+  expect(scaleStreams.length).toBe(12);
+});
 
-  const focusStreams = selectActiveStreamIds({
-    nodes: scale.nodes,
-    zoomLevel: "focus",
-    focusedNodeId: "scale-ext-049",
-    previewsEnabled: false,
-  });
-  expect(focusStreams).toEqual(["scale-ext-049"]);
+test("worst-case mode includes all break-ui stress fixtures", () => {
+  const s20 = buildCanvasSnapshot("w1", 20, {}, {}, false, {}, { worstCase: true });
+  expect(s20.needsYouNodeIds).toHaveLength(1);
+
+  const s30 = buildCanvasSnapshot("w1", 30, {}, {}, false, {}, { worstCase: true });
+  expect(s30.needsYouNodeIds).toHaveLength(14);
+  const acme = s30.nodes.find((n) => n.id === "extract-acme")!;
+  expect(acme.name).toBe("Wiśniewska-Kowalczyk Industrial Holdings");
+  expect(acme.appTarget).toBe("northwind-industries-holdings-price-list-final-v7.xlsx");
+  expect(
+    acme.pinnedFields.some(
+      (f) => f.label === "averageUnitPriceExVat" && f.value === "1,284,906.55",
+    ),
+  ).toBe(true);
+  expect(s30.nodes.find((n) => n.id === "extract-globex")?.name).toBe("高橋精密工業株式会社");
+  expect(s30.nodes.find((n) => n.id === "extract-wayne")?.actions).toEqual([]);
+  expect(s30.nodes.find((n) => n.id === "extract-stark")?.actions[0]?.label.length).toBe(80);
 });
 
 test("steering edits and injected actions require confirmation and never alter verdicts", () => {
+  useCanvasStore.setState({ timelineT: 30, playing: false });
   const store = useCanvasStore.getState();
-  store.proposeFieldEdit("extract-umbrella", "extract umbrella", "C9", "9.99");
+  store.proposeFieldEdit("extract-umbrella", "extract umbrella", "C9", "6.80");
   store.proposeInjectAction("extract-umbrella", "extract umbrella", "keyPress ctrl+s");
 
   let state = useCanvasStore.getState();
   expect(state.pendingActions).toHaveLength(2);
-  expect(state.pendingActions.every((a) => a.status === "pending")).toBe(true);
+  expect(state.pendingActions[0]?.summary).toBe("Set C9 to 6.80?");
 
   for (const act of state.pendingActions) {
     store.confirmOperatorAction(act.id);
@@ -114,20 +376,22 @@ test("steering edits and injected actions require confirmation and never alter v
   expect(state.operatorLog).toHaveLength(2);
   expect(state.operatorLog.every((l) => l.gateImpact === "none")).toBe(true);
 
-  const snap = buildCanvasSnapshot("w1", 68, state.nodeOverrides);
+  const snap = buildCanvasSnapshot("w1", 30, state.nodeOverrides);
   const umbrella = snap.nodes.find((n) => n.id === "extract-umbrella")!;
   expect(umbrella.status).toBe("failed");
   expect(umbrella.verdictLabel).toBe("Failed");
-  expect(umbrella.pinnedFields.find((f) => f.id === "C9")?.value).toBe("9.99");
-  expect(umbrella.actions.at(-1)?.label).toBe("operator: keyPress ctrl+s");
+  expect(umbrella.pinnedFields.find((f) => f.id === "C9")?.value).toBe("6.80");
+  expect(umbrella.actions.at(-1)?.isOperator).toBe(true);
 });
 
-test("CanvasApp renders EXAMPLE DATA, Needs-you strip, and status bar", () => {
+test("CanvasApp renders Example data, Ledger/Lane picker, and zero banned strings", () => {
   const html = renderToStaticMarkup(<CanvasApp />);
-  expect(html).toContain("EXAMPLE DATA");
+  expect(html).toContain("Example data");
   expect(html).toContain("Collect Q3 prices from 12 supplier sheets");
-  expect(html).toContain("Needs you");
-  expect(html).toContain("Approve");
-  expect(html).toContain("Reject");
-  expect(html).toContain("I&#x27;ll do it");
+  expect(html).toContain("Ledger");
+  expect(html).toContain("Lane");
+  expect(html).not.toContain("Gate verdicts cannot be overridden");
+  expect(html).not.toContain("Hand back resolves as");
+  expect(html).not.toContain("PASSIVE STREAM");
+  expect(html).not.toContain("NEVER A GATE INPUT");
 });

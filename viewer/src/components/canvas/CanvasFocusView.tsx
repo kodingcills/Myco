@@ -1,10 +1,56 @@
-import { Tabs } from "@base-ui/react/tabs";
-import { ArrowLeft, Check, CircleSlash, Crosshair, Pause, Pin, Play, Undo2, X } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { clsx } from "clsx";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Circle,
+  CircleHelp,
+  CircleSlash,
+  Crosshair,
+  Hand,
+  Pause,
+  Pin,
+  Play,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { statusStyleFor } from "../../canvas/canvas-renderer.ts";
 import { useCanvasStore } from "../../canvas/canvas-store.ts";
+import { type MorphHandle, runFocusEnterMorph } from "../../canvas/focus-morph.ts";
 import { drawSpreadsheetMockFrame } from "../../canvas/mock-streams.ts";
-import type { CanvasNode, ElementTreeNode } from "../../canvas/types.ts";
-import { sourceBadgeText } from "../../canvas/w1-timeline.ts";
+import type { CanvasNode, ElementTreeNode, NodeStatus } from "../../canvas/types.ts";
+import {
+  formatTimelineClock,
+  sourceBadgeText,
+  TIMELINE_DURATION_SEC,
+} from "../../canvas/w1-timeline.ts";
+
+function StateGlyph({ status }: { status: NodeStatus }) {
+  switch (status) {
+    case "verified":
+      return <Check aria-hidden="true" className="text-verdict-verified-fg shrink-0" />;
+    case "failed":
+      return <X aria-hidden="true" className="text-verdict-failed-fg shrink-0" />;
+    case "hold":
+      return <Pause aria-hidden="true" className="text-text-primary shrink-0" />;
+    case "asks":
+      return <CircleHelp aria-hidden="true" className="text-text-primary shrink-0" />;
+    case "takeover":
+      return <Hand aria-hidden="true" className="text-text-primary shrink-0" />;
+    case "queued":
+      return <Circle aria-hidden="true" className="text-text-tertiary shrink-0" />;
+    default:
+      return <Circle aria-hidden="true" className="text-text-primary fill-current shrink-0" />;
+  }
+}
+
+function stateTextClass(status: NodeStatus): string {
+  if (status === "verified") return "text-verdict-verified-fg";
+  if (status === "failed") return "text-verdict-failed-fg";
+  if (status === "queued") return "text-text-tertiary";
+  if (status === "vision-fallback") return "text-text-secondary";
+  return "text-text-primary";
+}
 
 function TreeRows({
   nodes,
@@ -19,19 +65,19 @@ function TreeRows({
     <>
       {nodes.map((el) => (
         <div key={el.id} className="flex flex-col">
-          <div className="flex items-center justify-between gap-2 py-1 px-2 hover:bg-bg-surface2 rounded-control">
+          <div
+            data-canvas-tree-row
+            style={{ paddingLeft: depth * 12 }}
+            className="flex items-center justify-between gap-2"
+          >
             <div className="min-w-0 flex items-center gap-2">
-              <span className="type-data-small text-text-tertiary shrink-0">
-                {"·".repeat(depth)} {el.role}
-              </span>
+              <span className="type-small text-text-tertiary shrink-0">{el.role}</span>
               <span className="type-data text-text-primary truncate">{el.name}</span>
-              {el.value && (
-                <span className="type-data-small text-text-secondary truncate">{el.value}</span>
-              )}
             </div>
             <button
               type="button"
               data-canvas-btn
+              data-compact="true"
               data-ghost="true"
               className="type-small shrink-0"
               aria-label={`Pin ${el.name}`}
@@ -49,20 +95,31 @@ function TreeRows({
   );
 }
 
-export function CanvasFocusView({ node }: { node: CanvasNode }) {
+export function CanvasFocusView({
+  node,
+  stageRef,
+  onRegisterClose,
+}: {
+  node: CanvasNode;
+  stageRef: React.RefObject<HTMLDivElement | null>;
+  onRegisterClose: (fn: ((instant: boolean) => void) | null) => void;
+}) {
   const focusOriginRect = useCanvasStore((s) => s.focusOriginRect);
   const focusInstant = useCanvasStore((s) => s.focusInstant);
+  const focusExpandTree = useCanvasStore((s) => s.focusExpandTree);
   const pixelMode = useCanvasStore((s) => s.pixelMode);
-  const focusTab = useCanvasStore((s) => s.focusTab);
+  const timelineT = useCanvasStore((s) => s.timelineT);
   const pendingActions = useCanvasStore((s) => s.pendingActions);
   const operatorLog = useCanvasStore((s) => s.operatorLog);
 
   const closeFocus = useCanvasStore((s) => s.closeFocus);
   const setPixelMode = useCanvasStore((s) => s.setPixelMode);
-  const setFocusTab = useCanvasStore((s) => s.setFocusTab);
+  const setTimelineT = useCanvasStore((s) => s.setTimelineT);
+  const setPlaying = useCanvasStore((s) => s.setPlaying);
   const togglePauseNode = useCanvasStore((s) => s.togglePauseNode);
   const takeOverNode = useCanvasStore((s) => s.takeOverNode);
   const handBackFixedIt = useCanvasStore((s) => s.handBackFixedIt);
+  const answerAsk = useCanvasStore((s) => s.answerAsk);
   const recordOperatorInput = useCanvasStore((s) => s.recordOperatorInput);
   const retryFromCp1 = useCanvasStore((s) => s.retryFromCp1);
   const forkFromCp1 = useCanvasStore((s) => s.forkFromCp1);
@@ -73,68 +130,114 @@ export function CanvasFocusView({ node }: { node: CanvasNode }) {
   const confirmOperatorAction = useCanvasStore((s) => s.confirmOperatorAction);
   const cancelOperatorAction = useCanvasStore((s) => s.cancelOperatorAction);
 
+  const morphRef = useRef<HTMLDivElement>(null);
   const shellRef = useRef<HTMLElement>(null);
   const frameCanvasRef = useRef<HTMLCanvasElement>(null);
-  const closeBtnRef = useRef<HTMLButtonElement>(null);
-  const [injectInput, setInjectInput] = useState("keyPress ctrl+s");
-  const [fieldDrafts, setFieldDrafts] = useState<Record<string, string>>({});
+  const trackRef = useRef<HTMLDivElement>(null);
+  const morphHandleRef = useRef<MorphHandle | null>(null);
+  const closingRef = useRef(false);
+
+  const [editingFieldId, setEditingFieldId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState("");
+  const [injectInput, setInjectInput] = useState("");
+  const [treeOpen, setTreeOpen] = useState(focusExpandTree);
+  const [hoveredTick, setHoveredTick] = useState<{ label: string; pct: number } | null>(null);
 
   const isTakeover = node.status === "takeover" || Boolean(node.takeover?.active);
-
-  // Shared-element transition (220ms cubic-bezier(0.2, 0, 0, 1)) from node rect, or 0ms on keyboard/reduced motion.
-  useLayoutEffect(() => {
-    const el = shellRef.current;
-    if (!el) return;
-    const reduced =
-      typeof window !== "undefined" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (focusInstant || reduced || !focusOriginRect) {
-      el.style.transform = "";
-      el.style.opacity = "1";
-      return;
-    }
-    const target = el.getBoundingClientRect();
-    if (!target.width || !target.height) return;
-    const dx = focusOriginRect.left - target.left;
-    const dy = focusOriginRect.top - target.top;
-    const sx = Math.max(0.2, focusOriginRect.width / target.width);
-    const sy = Math.max(0.2, focusOriginRect.height / target.height);
-    el.style.transition = "none";
-    el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`;
-    el.style.opacity = "0.75";
-    // Force style flush once on mount before animating to settled identity transform.
-    void el.offsetWidth;
-    el.style.transition = "";
-    el.style.transform = "translate3d(0, 0, 0) scale(1, 1)";
-    el.style.opacity = "1";
-  }, [focusInstant, focusOriginRect]);
+  const st = statusStyleFor(node.status);
 
   useEffect(() => {
-    closeBtnRef.current?.focus({ preventScroll: true });
-  }, []);
+    setTreeOpen(focusExpandTree);
+  }, [focusExpandTree]);
 
-  // Full-rate mock frame stream loop (~15 fps) for the focused desktop only.
+  const requestClose = useCallback(
+    (instant: boolean) => {
+      if (closingRef.current) return;
+      if (instant || !morphHandleRef.current) {
+        morphHandleRef.current?.cancel();
+        closeFocus(true);
+        return;
+      }
+      closingRef.current = true;
+      morphHandleRef.current.reverseToOrigin(() => {
+        closingRef.current = false;
+        closeFocus(false);
+      });
+    },
+    [closeFocus],
+  );
+
+  useEffect(() => {
+    onRegisterClose(requestClose);
+    return () => onRegisterClose(null);
+  }, [onRegisterClose, requestClose]);
+
+  // §6 Focus enter morph: empty surface1 rect moves card -> panel; content mounts at final size & fades 120..220ms
+  useLayoutEffect(() => {
+    const morphEl = morphRef.current;
+    const contentEl = shellRef.current;
+    const stageEl = stageRef.current;
+    if (!morphEl || !contentEl) return;
+
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    if (focusInstant || !focusOriginRect || !stageEl) {
+      morphEl.style.opacity = "0";
+      contentEl.style.opacity = "1";
+      morphHandleRef.current = null;
+      return;
+    }
+
+    const handle = runFocusEnterMorph({
+      morphEl,
+      contentEl,
+      originRect: focusOriginRect,
+      stageRect: stageEl.getBoundingClientRect(),
+      reducedMotion,
+    });
+    morphHandleRef.current = handle;
+    return () => {
+      handle.cancel();
+      morphHandleRef.current = null;
+    };
+  }, [focusInstant, focusOriginRect, stageRef]);
+
+  // Live mock desktop frame at 10 fps (100ms); paused completely in Pixel mode
   useEffect(() => {
     let raf = 0;
     let lastDraw = -Infinity;
-    const render = (now: number) => {
+    const isPixel = pixelMode && Boolean(node.pixelTarget);
+
+    const drawOnce = (now: number) => {
       const canvas = frameCanvasRef.current;
-      if (canvas && now - lastDraw >= 64) {
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.max(320, Math.round(rect.width || 640));
+      const h = Math.max(200, Math.round(rect.height || 400));
+      if (canvas.width !== Math.round(w * dpr)) canvas.width = Math.round(w * dpr);
+      if (canvas.height !== Math.round(h * dpr)) canvas.height = Math.round(h * dpr);
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        drawSpreadsheetMockFrame(ctx, w, h, node, now, {
+          pixelMode: isPixel,
+          detailed: true,
+        });
+      }
+    };
+
+    if (isPixel) {
+      drawOnce(0);
+      return;
+    }
+
+    const render = (now: number) => {
+      if (now - lastDraw >= 100) {
         lastDraw = now;
-        const rect = canvas.getBoundingClientRect();
-        const dpr = window.devicePixelRatio || 1;
-        const w = Math.max(320, Math.round(rect.width || 640));
-        const h = Math.max(200, Math.round(rect.height || 400));
-        if (canvas.width !== Math.round(w * dpr)) canvas.width = Math.round(w * dpr);
-        if (canvas.height !== Math.round(h * dpr)) canvas.height = Math.round(h * dpr);
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-          drawSpreadsheetMockFrame(ctx, w, h, node, now, {
-            pixelMode: pixelMode && Boolean(node.pixelTarget),
-            detailed: true,
-          });
-        }
+        drawOnce(now);
       }
       raf = requestAnimationFrame(render);
     };
@@ -142,440 +245,601 @@ export function CanvasFocusView({ node }: { node: CanvasNode }) {
     return () => cancelAnimationFrame(raf);
   }, [node, pixelMode]);
 
+  const scrubAtClientX = useCallback(
+    (clientX: number) => {
+      const track = trackRef.current;
+      if (!track) return;
+      const rect = track.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      setPlaying(false);
+      setTimelineT(frac * TIMELINE_DURATION_SEC);
+    },
+    [setPlaying, setTimelineT],
+  );
+
   const nodePending = pendingActions.filter((a) => a.nodeId === node.id && a.status === "pending");
   const nodeHistory = operatorLog.filter((l) => l.nodeId === node.id);
+  const actionsNewestFirst = [...node.actions].reverse();
+  const playheadPct = Math.max(0, Math.min(100, (timelineT / TIMELINE_DURATION_SEC) * 100));
+
+  function commitInlineEdit(fieldId: string) {
+    const trimmed = editDraft.trim();
+    setEditingFieldId(null);
+    if (trimmed) {
+      proposeFieldEdit(node.id, node.name, fieldId, trimmed);
+    }
+  }
 
   return (
-    <section
-      ref={shellRef}
-      data-canvas-focus-shell
-      data-instant={focusInstant ? "true" : undefined}
-      aria-label={`Focus view: ${node.name}`}
-    >
-      <header className="flex items-center justify-between gap-3 px-3 py-2 bg-bg-surface2 border-b border-border-default">
-        <div className="min-w-0 flex items-center gap-2">
-          <button
-            ref={closeBtnRef}
-            type="button"
-            data-canvas-btn
-            className="type-small"
-            onClick={() => closeFocus(false)}
-          >
-            <ArrowLeft aria-hidden="true" />
-            Canvas <span data-kbd>Esc</span>
-          </button>
-          <h2 className="type-title text-text-primary truncate">{node.name}</h2>
-          <span className="type-data-small text-text-tertiary shrink-0">{node.desktopId}</span>
-          <span className="type-data-small text-text-secondary bg-bg-surface3 px-2 py-0.5 rounded-control shrink-0">
-            {sourceBadgeText(node.source)}
-          </span>
-          <span className="type-data-small text-text-primary shrink-0">
-            <span className="text-text-tertiary">{node.appPath}</span>
-            {node.appTarget}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          {node.pixelTarget && (
-            <button
-              type="button"
-              data-canvas-btn
-              aria-pressed={pixelMode}
-              className="type-small"
-              onClick={() => setPixelMode(!pixelMode)}
-            >
-              <Crosshair aria-hidden="true" />
-              Pixel mode
-            </button>
-          )}
-          <button
-            type="button"
-            data-canvas-btn
-            aria-pressed={Boolean(node.paused)}
-            className="type-small"
-            onClick={() => togglePauseNode(node.id)}
-          >
-            {node.paused ? <Play aria-hidden="true" /> : <Pause aria-hidden="true" />}
-            {node.paused ? "Resume" : "Pause"}
-          </button>
-          {isTakeover ? (
-            <button
-              type="button"
-              data-canvas-btn
-              className="type-body-strong"
-              onClick={() => handBackFixedIt(node.id)}
-            >
-              Hand back (fixed-it)
-            </button>
-          ) : (
-            <button
-              type="button"
-              data-canvas-btn
-              className="type-body-strong"
-              onClick={() => takeOverNode(node.id)}
-            >
-              Take over <span data-kbd>⌘⇧T</span>
-            </button>
-          )}
-          <button
-            type="button"
-            data-canvas-btn
-            className="type-small"
-            onClick={() => forkFromCp1(node.id)}
-          >
-            Fork from cp1
-          </button>
-        </div>
-      </header>
-
-      <div data-canvas-focus-body>
-        <div data-canvas-focus-main>
-          <div className="flex items-center justify-between gap-2">
-            <span className="type-micro text-text-secondary">
-              {isTakeover
-                ? "Control: YOU · agent cursor hidden · input counts only"
-                : pixelMode && node.pixelTarget
-                  ? "Pixel inspection · paused frame + target box"
-                  : "Control: AGENT · passive stream (1-stream focus)"}
-            </span>
-            {isTakeover && (
-              <span className="type-data-small text-text-primary">
-                keys: {node.takeover?.keys ?? 0} · clicks: {node.takeover?.clicks ?? 0}
-              </span>
-            )}
-          </div>
-
-          <div
-            data-focus-frame
-            role="application"
-            // biome-ignore lint/a11y/noNoninteractiveTabindex: live desktop frame captures operator input during YOU takeover
-            tabIndex={0}
-            aria-label={
-              isTakeover
-                ? `Interactive desktop frame for ${node.name} (YOU control active)`
-                : `Live desktop frame for ${node.name}`
-            }
-            onClick={() => {
-              if (isTakeover) recordOperatorInput(node.id, "click");
-            }}
-            onKeyDown={(event) => {
-              if (isTakeover && event.key !== "Escape") {
-                event.stopPropagation();
-                recordOperatorInput(node.id, "key");
-              }
-            }}
-            className="relative flex-1 min-h-0 border border-border-default rounded-control bg-bg-canvas overflow-hidden"
-          >
-            <canvas ref={frameCanvasRef} className="w-full h-full block" />
-          </div>
-
-          {/* Checkpoint timeline lane */}
-          <div className="flex items-center justify-between gap-2 px-2 py-2 bg-bg-surface2 rounded-control border border-border-subtle">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="type-micro text-text-tertiary">Checkpoints</span>
-              {node.checkpoints.map((cp) => (
+    <>
+      <div ref={morphRef} data-canvas-focus-morph aria-hidden="true" />
+      <section
+        ref={shellRef}
+        data-canvas-focus-shell
+        data-instant={focusInstant ? "true" : undefined}
+        aria-label={`Focus view: ${node.name}`}
+      >
+        <div data-canvas-focus-body>
+          <div data-canvas-focus-main>
+            <header data-canvas-focus-header>
+              <div className="min-w-0 flex items-center gap-2">
+                <h2 className="type-body-strong text-text-primary truncate">{node.name}</h2>
+                <span className="type-data text-text-tertiary shrink-0">{node.desktopId}</span>
                 <span
-                  key={cp.id}
-                  data-verdict={
-                    cp.status === "verified"
-                      ? "Verified"
-                      : cp.status === "failed"
-                        ? "Failed"
-                        : "Unknown"
-                  }
-                  className="type-data-small inline-flex items-center gap-1 px-2 py-0.5 rounded-control bg-bg-surface3"
-                >
-                  {cp.status === "verified" ? (
-                    <Check aria-hidden="true" />
-                  ) : cp.status === "failed" ? (
-                    <X aria-hidden="true" />
-                  ) : (
-                    <Undo2 aria-hidden="true" />
+                  data-focus-state
+                  className={clsx(
+                    "type-small inline-flex items-center gap-1 shrink-0",
+                    stateTextClass(node.status),
                   )}
-                  {cp.label} · {cp.timeOffset}
-                </span>
-              ))}
-            </div>
-            <span className="type-data-small text-text-tertiary">
-              {node.actions.length} semantic actions
-            </span>
-          </div>
-        </div>
-
-        <aside data-canvas-focus-rail aria-label="Decision rail and element tree">
-          <Tabs.Root
-            value={focusTab}
-            onValueChange={(value) => setFocusTab(value as "decisions" | "tree" | "steer")}
-            className="flex flex-col flex-1 min-h-0"
-          >
-            <Tabs.List
-              aria-label="Focus inspector tabs"
-              className="flex items-center gap-1 p-2 border-b border-border-default"
-            >
-              <Tabs.Tab value="decisions" data-canvas-btn className="type-small flex-1">
-                Decisions
-              </Tabs.Tab>
-              <Tabs.Tab value="tree" data-canvas-btn className="type-small flex-1">
-                Element tree
-              </Tabs.Tab>
-              <Tabs.Tab value="steer" data-canvas-btn className="type-small flex-1">
-                Steer
-              </Tabs.Tab>
-            </Tabs.List>
-
-            <Tabs.Panel value="decisions" className="flex-1 overflow-auto p-3 flex flex-col gap-3">
-              {node.status === "failed" && (
-                <div className="p-2 rounded-control bg-verdict-failed-tint border border-verdict-failed-fg flex flex-col gap-2">
-                  <div className="flex items-center gap-1 text-verdict-failed-fg type-body-strong">
-                    <X aria-hidden="true" />
-                    Failed
-                  </div>
-                  <p className="type-data-small text-text-primary">{node.causeLine}</p>
-                  <p className="type-small text-text-secondary">
-                    Gate verdicts cannot be overridden. Choose a next action:
-                  </p>
-                  <div className="flex flex-wrap gap-1">
-                    <button
-                      type="button"
-                      data-canvas-btn
-                      className="type-small"
-                      onClick={() => retryFromCp1(node.id)}
-                    >
-                      Retry from cp1
-                    </button>
-                    <button
-                      type="button"
-                      data-canvas-btn
-                      className="type-small"
-                      onClick={() => forkFromCp1(node.id)}
-                    >
-                      Fork from cp1
-                    </button>
-                    <button
-                      type="button"
-                      data-canvas-btn
-                      className="type-small"
-                      onClick={() => takeOverNode(node.id)}
-                    >
-                      Take over
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {node.status === "hold" && node.hold && !node.hold.resolution && (
-                <div className="p-2 rounded-control bg-bg-surface2 border border-border-strong flex flex-col gap-2">
-                  <span className="type-micro text-text-secondary">
-                    Policy hold · class: {node.hold.irreversibleClass}
-                  </span>
-                  <p className="type-data-small text-text-primary">{node.hold.reason}</p>
-                  <div className="flex flex-wrap gap-1">
-                    <button
-                      type="button"
-                      data-canvas-btn
-                      className="type-small"
-                      onClick={() => resolveHold(node.id, "approved")}
-                    >
-                      Approve
-                    </button>
-                    <button
-                      type="button"
-                      data-canvas-btn
-                      className="type-small"
-                      onClick={() => resolveHold(node.id, "rejected")}
-                    >
-                      Reject
-                    </button>
-                    <button
-                      type="button"
-                      data-canvas-btn
-                      className="type-small"
-                      onClick={() => resolveHold(node.id, "fixed-it")}
-                    >
-                      I'll do it
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {node.fork && (
-                <div className="p-2 rounded-control bg-bg-surface2 border border-border-subtle flex flex-col gap-1">
-                  <span className="type-micro text-text-tertiary">
-                    Fork provenance · fork@{node.fork.fromCheckpoint}
-                  </span>
-                  <p className="type-small text-text-primary">{node.fork.noteText}</p>
-                  <p className="type-data-small text-text-secondary break-all">
-                    <span className="text-text-tertiary">sha256:</span>
-                    {node.fork.noteSha256} · {node.fork.noteLength} B
-                  </p>
-                </div>
-              )}
-
-              <div>
-                <h3 className="type-micro text-text-tertiary mb-1">Semantic action log</h3>
-                <div className="flex flex-col gap-1">
-                  {node.actions.map((act) => (
-                    <div
-                      key={act.id}
-                      className="flex items-start justify-between gap-2 p-2 rounded-control bg-bg-surface2"
-                    >
-                      <div className="min-w-0 flex flex-col">
-                        <span className="type-data-small text-text-primary break-words">
-                          {act.label}
-                        </span>
-                        <span className="type-data-small text-text-tertiary">
-                          {act.timeOffset} · {act.source}
-                        </span>
-                      </div>
-                      <span className="type-data-small text-text-secondary inline-flex items-center gap-1 shrink-0">
-                        {act.policy === "deny" ? (
-                          <CircleSlash aria-hidden="true" />
-                        ) : act.policy === "require-approval" ? (
-                          <Pause aria-hidden="true" />
-                        ) : null}
-                        {act.policy}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </Tabs.Panel>
-
-            <Tabs.Panel value="tree" className="flex-1 overflow-auto p-3 flex flex-col gap-2">
-              <h3 className="type-micro text-text-tertiary">
-                Element tree ({sourceBadgeText(node.source)})
-              </h3>
-              <TreeRows
-                nodes={node.elementTree}
-                depth={0}
-                onPin={(el) => pinElement(node.id, el.id, el.name, el.value ?? "observed")}
-              />
-            </Tabs.Panel>
-
-            <Tabs.Panel value="steer" className="flex-1 overflow-auto p-3 flex flex-col gap-3">
-              <div>
-                <h3 className="type-micro text-text-tertiary mb-1">Pinned fields</h3>
-                <div className="flex flex-col gap-2">
-                  {node.pinnedFields.map((field) => (
-                    <form
-                      key={field.id}
-                      className="flex items-center gap-2"
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        const val = fieldDrafts[field.id] ?? field.value;
-                        if (val.trim()) {
-                          proposeFieldEdit(node.id, node.name, field.id, val.trim());
-                        }
-                      }}
-                    >
-                      <label
-                        htmlFor={`steer-${node.id}-${field.id}`}
-                        className="type-data-small text-text-secondary w-12 shrink-0 truncate"
-                      >
-                        {field.label}
-                      </label>
-                      <input
-                        id={`steer-${node.id}-${field.id}`}
-                        type="text"
-                        value={fieldDrafts[field.id] ?? field.value}
-                        disabled={!field.editable}
-                        onChange={(event) =>
-                          setFieldDrafts((d) => ({ ...d, [field.id]: event.target.value }))
-                        }
-                        className="type-data flex-1 min-w-0 px-2 py-1 rounded-control bg-bg-surface2 border border-border-default text-text-primary"
-                      />
-                      {field.editable && (
-                        <button type="submit" data-canvas-btn className="type-small">
-                          Propose
-                        </button>
-                      )}
-                    </form>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <h3 className="type-micro text-text-tertiary mb-1">Inject semantic action</h3>
-                <form
-                  className="flex items-center gap-2"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    if (injectInput.trim()) {
-                      proposeInjectAction(node.id, node.name, injectInput.trim());
-                    }
-                  }}
                 >
-                  <input
-                    type="text"
-                    value={injectInput}
-                    onChange={(event) => setInjectInput(event.target.value)}
-                    aria-label="Inject semantic action"
-                    className="type-data flex-1 min-w-0 px-2 py-1 rounded-control bg-bg-surface2 border border-border-default text-text-primary"
-                  />
-                  <button type="submit" data-canvas-btn className="type-small">
-                    Propose
-                  </button>
-                </form>
-              </div>
-
-              {nodePending.length > 0 && (
-                <div className="p-2 rounded-control bg-bg-surface2 border border-border-strong flex flex-col gap-2">
-                  <span className="type-micro text-text-primary">
-                    Pending operator holds (confirm handoff)
+                  <StateGlyph status={node.status} />
+                  {st.word}
+                </span>
+                <span className="type-small text-text-secondary shrink-0">{node.appName}</span>
+                <span
+                  className="type-data truncate min-w-0"
+                  title={`${node.appPath}${node.appTarget}`}
+                >
+                  <span className="text-text-tertiary">{node.appPath}</span>
+                  <span className="text-text-primary">{node.appTarget}</span>
+                </span>
+                {node.hasSensed && (
+                  <span className="type-data text-text-secondary shrink-0">
+                    {sourceBadgeText(node.source)}
                   </span>
-                  {nodePending.map((act) => (
-                    <div key={act.id} className="flex items-center justify-between gap-2">
-                      <span className="type-data-small text-text-primary truncate">
-                        {act.summary}
-                      </span>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          data-canvas-btn
-                          className="type-small"
-                          onClick={() => confirmOperatorAction(act.id)}
-                        >
-                          Confirm handoff
-                        </button>
-                        <button
-                          type="button"
-                          data-canvas-btn
-                          data-ghost="true"
-                          className="type-small"
-                          onClick={() => cancelOperatorAction(act.id)}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div>
-                <h3 className="type-micro text-text-tertiary mb-1">
-                  Recorded human acts (never a gate input)
-                </h3>
-                {nodeHistory.length === 0 ? (
-                  <p className="type-small text-text-tertiary">No operator acts recorded yet.</p>
-                ) : (
-                  <div className="flex flex-col gap-1">
-                    {nodeHistory.map((log) => (
-                      <div
-                        key={log.id}
-                        className="type-data-small text-text-secondary p-2 rounded-control bg-bg-surface2"
-                      >
-                        {log.timestamp} · {log.detail} · {log.resolvedAs} (gate impact:{" "}
-                        {log.gateImpact})
-                      </div>
-                    ))}
-                  </div>
                 )}
               </div>
-            </Tabs.Panel>
-          </Tabs.Root>
-        </aside>
-      </div>
-    </section>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  data-canvas-btn
+                  aria-pressed={Boolean(node.paused)}
+                  className="type-small"
+                  onClick={() => togglePauseNode(node.id)}
+                >
+                  {node.paused ? <Play aria-hidden="true" /> : <Pause aria-hidden="true" />}
+                  {node.paused ? "Resume" : "Pause"}
+                </button>
+                {isTakeover ? (
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    data-primary="true"
+                    className="type-small"
+                    title="You fixed this step. The run will show as Assisted."
+                    onClick={() => handBackFixedIt(node.id)}
+                  >
+                    Hand back
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    className="type-small"
+                    onClick={() => takeOverNode(node.id)}
+                  >
+                    Take over <kbd data-canvas-kbd>⌘⇧T</kbd>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-canvas-btn
+                  className="type-small"
+                  onClick={() => forkFromCp1(node.id)}
+                >
+                  Fork from cp1
+                </button>
+                {node.pixelTarget && (
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    aria-pressed={pixelMode}
+                    className="type-small"
+                    onClick={() => setPixelMode(!pixelMode)}
+                  >
+                    <Crosshair aria-hidden="true" />
+                    Pixel
+                  </button>
+                )}
+              </div>
+            </header>
+
+            <div data-canvas-focus-stage>
+              <div
+                data-focus-frame
+                role="application"
+                // biome-ignore lint/a11y/noNoninteractiveTabindex: live desktop frame captures operator input during takeover
+                tabIndex={0}
+                aria-label={
+                  isTakeover
+                    ? `Interactive desktop frame for ${node.name}`
+                    : `Live desktop frame for ${node.name}`
+                }
+                onClick={() => {
+                  if (isTakeover) recordOperatorInput(node.id, "click");
+                }}
+                onKeyDown={(event) => {
+                  if (isTakeover && event.key !== "Escape") {
+                    event.stopPropagation();
+                    recordOperatorInput(node.id, "key");
+                  }
+                }}
+              >
+                <canvas ref={frameCanvasRef} className="w-full h-full block" />
+              </div>
+
+              {pixelMode && node.pixelTarget && (
+                <p data-pixel-caption className="type-data text-text-primary">
+                  {node.pixelTarget.caption}
+                </p>
+              )}
+
+              {/* Timeline lane (48 tall), draggable to scrub */}
+              <div data-canvas-focus-timeline>
+                <span className="type-data text-text-tertiary shrink-0">0:00</span>
+                <div
+                  ref={trackRef}
+                  data-canvas-timeline-track
+                  role="slider"
+                  tabIndex={0}
+                  aria-label="Node timeline scrubber"
+                  aria-valuemin={0}
+                  aria-valuemax={TIMELINE_DURATION_SEC}
+                  aria-valuenow={Math.round(timelineT)}
+                  onPointerDown={(e) => {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    scrubAtClientX(e.clientX);
+                  }}
+                  onPointerMove={(e) => {
+                    if (e.buttons === 1) scrubAtClientX(e.clientX);
+                  }}
+                >
+                  <div data-canvas-timeline-line />
+                  <div
+                    data-canvas-timeline-head
+                    style={{ left: `${playheadPct}%` }}
+                    aria-hidden="true"
+                  />
+                  {node.actions.map((act, idx) => {
+                    const sec = act.atSec ?? Math.min(TIMELINE_DURATION_SEC, idx * 8 + 4);
+                    const pct = (sec / TIMELINE_DURATION_SEC) * 100;
+                    return (
+                      <button
+                        type="button"
+                        key={act.id}
+                        data-canvas-timeline-tick
+                        style={{ left: `${pct}%` }}
+                        title={act.label}
+                        aria-label={act.label}
+                        onClick={() => useCanvasStore.getState().setTimelineT(sec)}
+                        onMouseEnter={() => setHoveredTick({ label: act.label, pct })}
+                        onMouseLeave={() => setHoveredTick(null)}
+                      />
+                    );
+                  })}
+                  {node.checkpoints.map((cp, idx) => {
+                    const sec = cp.atSec ?? (idx === 0 ? 15 : 40);
+                    const pct = (sec / TIMELINE_DURATION_SEC) * 100;
+                    return (
+                      <span
+                        key={cp.id}
+                        data-canvas-timeline-bead
+                        data-status={cp.status}
+                        style={{ left: `${pct}%` }}
+                        title={`${cp.label} ${cp.timeOffset}`}
+                      />
+                    );
+                  })}
+                  {hoveredTick && (
+                    <span
+                      data-canvas-timeline-tip
+                      style={{ left: `${hoveredTick.pct}%` }}
+                      className="type-data text-text-primary"
+                    >
+                      {hoveredTick.label}
+                    </span>
+                  )}
+                </div>
+                <span className="type-data text-text-tertiary shrink-0">
+                  {formatTimelineClock(TIMELINE_DURATION_SEC)}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <aside data-canvas-focus-rail aria-label="Node details">
+            {node.status === "failed" && (
+              <section data-rail-section className="flex flex-col gap-3">
+                <p className="type-data text-verdict-failed-fg">{node.causeLine}</p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    data-compact="true"
+                    className="type-small"
+                    onClick={() => retryFromCp1(node.id)}
+                  >
+                    Retry from cp1
+                  </button>
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    data-compact="true"
+                    className="type-small"
+                    onClick={() => forkFromCp1(node.id)}
+                  >
+                    Fork from cp1
+                  </button>
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    data-compact="true"
+                    className="type-small"
+                    onClick={() => takeOverNode(node.id)}
+                  >
+                    Take over
+                  </button>
+                </div>
+              </section>
+            )}
+
+            {node.status === "hold" && node.hold && !node.hold.resolution && (
+              <section data-rail-section className="flex flex-col gap-2">
+                <span className="type-body-strong text-text-primary">Overwrite</span>
+                <span className="type-data text-text-primary truncate">{node.hold.target}</span>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    data-primary="true"
+                    data-compact="true"
+                    className="type-small"
+                    onClick={() => resolveHold(node.id, "approved")}
+                  >
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    data-compact="true"
+                    className="type-small"
+                    onClick={() => resolveHold(node.id, "rejected")}
+                  >
+                    Reject
+                  </button>
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    data-compact="true"
+                    className="type-small"
+                    onClick={() => resolveHold(node.id, "fixed-it")}
+                  >
+                    I'll do it
+                  </button>
+                </div>
+              </section>
+            )}
+
+            {node.status === "asks" && (
+              <section data-rail-section className="flex flex-col gap-2">
+                <p className="type-body text-text-primary">{node.asksReason}</p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    data-primary="true"
+                    data-compact="true"
+                    className="type-small"
+                    onClick={() => answerAsk(node.id)}
+                  >
+                    Answer
+                  </button>
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    data-compact="true"
+                    className="type-small"
+                    onClick={() => takeOverNode(node.id)}
+                  >
+                    Take over
+                  </button>
+                </div>
+              </section>
+            )}
+
+            {/* Fields section */}
+            <section data-rail-section className="flex flex-col gap-2">
+              <h3 className="type-small text-text-secondary">Fields</h3>
+              <div className="flex flex-col">
+                {node.pinnedFields.length === 0 ? (
+                  <span className="type-small text-text-tertiary">No fields yet</span>
+                ) : (
+                  node.pinnedFields.map((field) => {
+                    const isEditing = editingFieldId === field.id;
+                    const pendingForField = nodePending.find(
+                      (a) => a.kind === "edit-field" && a.fieldId === field.id,
+                    );
+                    return (
+                      <div key={field.id} className="flex flex-col">
+                        {isEditing ? (
+                          <div data-canvas-rail-field>
+                            <span
+                              data-canvas-field-label
+                              className="type-small text-text-tertiary truncate"
+                              title={field.label}
+                            >
+                              {field.label}
+                            </span>
+                            <input
+                              type="text"
+                              aria-label={field.label}
+                              value={editDraft}
+                              // biome-ignore lint/a11y/noAutofocus: inline edit activated explicitly by user
+                              autoFocus
+                              onChange={(e) => setEditDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  commitInlineEdit(field.id);
+                                } else if (e.key === "Escape") {
+                                  e.stopPropagation();
+                                  setEditingFieldId(null);
+                                }
+                              }}
+                              onBlur={() => commitInlineEdit(field.id)}
+                              data-canvas-inline-input
+                              className="type-data text-text-primary flex-1 min-w-0"
+                            />
+                          </div>
+                        ) : field.editable ? (
+                          <button
+                            type="button"
+                            data-canvas-rail-field
+                            onDoubleClick={() => {
+                              setEditingFieldId(field.id);
+                              setEditDraft(field.value);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                setEditingFieldId(field.id);
+                                setEditDraft(field.value);
+                              }
+                            }}
+                          >
+                            <span
+                              data-canvas-field-label
+                              className="type-small text-text-tertiary truncate"
+                              title={field.label}
+                            >
+                              {field.label}
+                            </span>
+                            <span className="type-data text-text-primary flex-1 min-w-0 truncate">
+                              {field.value}
+                            </span>
+                          </button>
+                        ) : (
+                          <div data-canvas-rail-field>
+                            <span
+                              data-canvas-field-label
+                              className="type-small text-text-tertiary truncate"
+                              title={field.label}
+                            >
+                              {field.label}
+                            </span>
+                            <span className="type-data text-text-primary flex-1 min-w-0 truncate">
+                              {field.value}
+                            </span>
+                          </div>
+                        )}
+                        {pendingForField && (
+                          <div data-canvas-pending-row>
+                            <span className="type-body text-text-primary flex-1 min-w-0 truncate">
+                              {pendingForField.summary}
+                            </span>
+                            <button
+                              type="button"
+                              data-canvas-btn
+                              data-primary="true"
+                              data-compact="true"
+                              className="type-small"
+                              onClick={() => confirmOperatorAction(pendingForField.id)}
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              data-canvas-btn
+                              data-compact="true"
+                              className="type-small"
+                              onClick={() => cancelOperatorAction(pendingForField.id)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </section>
+
+            {/* Actions section (newest first, 24 tall rows, no boxes) */}
+            <section data-rail-section className="flex flex-col gap-2">
+              <h3 className="type-small text-text-secondary">Actions</h3>
+              <form
+                className="flex items-center gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (injectInput.trim()) {
+                    proposeInjectAction(node.id, node.name, injectInput.trim());
+                    setInjectInput("");
+                  }
+                }}
+              >
+                <input
+                  type="text"
+                  value={injectInput}
+                  onChange={(e) => setInjectInput(e.target.value)}
+                  placeholder="Inject action"
+                  aria-label="Inject action"
+                  data-canvas-inline-input
+                  className="type-data text-text-primary flex-1 min-w-0"
+                />
+                <button
+                  type="submit"
+                  data-canvas-btn
+                  data-compact="true"
+                  className="type-small shrink-0"
+                >
+                  Run
+                </button>
+              </form>
+
+              {nodePending
+                .filter((a) => a.kind === "inject-action")
+                .map((act) => (
+                  <div key={act.id} data-canvas-pending-row>
+                    <span className="type-body text-text-primary flex-1 min-w-0 truncate">
+                      {act.summary}
+                    </span>
+                    <button
+                      type="button"
+                      data-canvas-btn
+                      data-primary="true"
+                      data-compact="true"
+                      className="type-small"
+                      onClick={() => confirmOperatorAction(act.id)}
+                    >
+                      Confirm
+                    </button>
+                    <button
+                      type="button"
+                      data-canvas-btn
+                      data-compact="true"
+                      className="type-small"
+                      onClick={() => cancelOperatorAction(act.id)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ))}
+
+              <div className="flex flex-col">
+                {actionsNewestFirst.length === 0 ? (
+                  <span className="type-small text-text-tertiary">No actions yet</span>
+                ) : (
+                  actionsNewestFirst.map((act) => {
+                    const policyWord = act.policy === "require-approval" ? "hold" : act.policy;
+                    const highlightPolicy = policyWord === "hold" || policyWord === "deny";
+                    return (
+                      <div key={act.id} data-canvas-rail-action>
+                        <span
+                          data-canvas-action-time
+                          className="type-data text-text-tertiary shrink-0"
+                        >
+                          {act.timeOffset}
+                        </span>
+                        <span
+                          className="type-data text-text-primary flex-1 min-w-0 truncate"
+                          title={act.label}
+                        >
+                          {act.label}
+                        </span>
+                        {act.isOperator && (
+                          <span className="type-small text-text-secondary shrink-0">you</span>
+                        )}
+                        <span
+                          className={
+                            highlightPolicy
+                              ? "type-small text-text-primary inline-flex items-center gap-1 shrink-0"
+                              : "type-small text-text-tertiary shrink-0"
+                          }
+                        >
+                          {policyWord === "deny" ? (
+                            <CircleSlash aria-hidden="true" />
+                          ) : policyWord === "hold" ? (
+                            <Pause aria-hidden="true" />
+                          ) : null}
+                          {policyWord}
+                        </span>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </section>
+
+            {/* Your actions section */}
+            {nodeHistory.length > 0 && (
+              <section data-rail-section className="flex flex-col gap-2">
+                <h3 className="type-small text-text-secondary">Your actions</h3>
+                <div className="flex flex-col">
+                  {nodeHistory.map((log) => (
+                    <div key={log.id} data-canvas-rail-action>
+                      <span className="type-data text-text-tertiary shrink-0">{log.timestamp}</span>
+                      <span className="type-data text-text-secondary flex-1 min-w-0 truncate">
+                        {log.detail}
+                      </span>
+                      <span className="type-small text-text-secondary shrink-0">you</span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* Element tree section (collapsed by default behind a disclosure) */}
+            <section data-rail-section className="flex flex-col gap-2">
+              <button
+                type="button"
+                data-canvas-disclosure
+                aria-expanded={treeOpen}
+                className="type-small text-text-secondary flex items-center gap-1 text-left"
+                onClick={() => setTreeOpen((v) => !v)}
+              >
+                {treeOpen ? (
+                  <ChevronDown aria-hidden="true" />
+                ) : (
+                  <ChevronRight aria-hidden="true" />
+                )}
+                Element tree
+              </button>
+              {treeOpen && (
+                <div className="flex flex-col">
+                  <TreeRows
+                    nodes={node.elementTree}
+                    depth={0}
+                    onPin={(el) => pinElement(node.id, el.id, el.name, el.value ?? "observed")}
+                  />
+                </div>
+              )}
+            </section>
+          </aside>
+        </div>
+      </section>
+    </>
   );
 }

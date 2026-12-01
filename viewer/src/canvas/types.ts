@@ -1,4 +1,5 @@
 export type CanvasScenario = "w1" | "scale";
+export type CardVariant = "ledger" | "lane";
 export type ZoomLevel = "group" | "card" | "focus";
 export type SensingSource = "app-api" | "a11y" | "file" | "ocr" | "pixels";
 export type SensingConfidence = "exact" | "structural" | "saved-only" | "inferred";
@@ -19,6 +20,7 @@ export interface CheckpointBead {
   label: string;
   status: CheckpointStatus;
   timeOffset: string;
+  atSec?: number;
   cause?: string;
 }
 
@@ -33,10 +35,12 @@ export interface PinnedField {
 export interface SemanticAction {
   id: string;
   timeOffset: string;
+  atSec?: number;
   label: string;
   policy: "allow" | "deny" | "require-approval";
   irreversibleClass?: string;
   source: SensingSource;
+  isOperator?: boolean;
 }
 
 export interface ElementTreeNode {
@@ -56,6 +60,7 @@ export interface PixelTargetInfo {
   expectedElement: string;
   confidence: number;
   cause: string;
+  caption: string;
 }
 
 export interface AgentCursorState {
@@ -95,21 +100,27 @@ export interface CanvasNode {
   stageGroup?: string;
   layer: number;
   row: number;
+  subColumn?: 0 | 1;
   desktopId: string;
+  appName: string;
   appPath: string;
   appTarget: string;
   source: SensingSource;
   sourceConfidence: SensingConfidence;
+  hasSensed: boolean;
   status: NodeStatus;
   paused?: boolean;
   verdictLabel?: "Verified" | "Failed" | "Unknown";
   causeLine?: string;
+  queuedReason?: string;
   pinnedFields: PinnedField[];
   actions: SemanticAction[];
   checkpoints: CheckpointBead[];
   elementTree: ElementTreeNode[];
   hold?: HoldDetail;
   asksReason?: string;
+  asksResolved?: boolean;
+  needsYouReason?: string;
   takeover?: TakeoverMeta;
   fork?: ForkMeta;
   pixelTarget?: PixelTargetInfo;
@@ -127,6 +138,37 @@ export interface CanvasEdge {
   to: string;
   kind: EdgeKind;
   label?: string;
+}
+
+export interface StageFrameLayout {
+  id: string;
+  label: string;
+  count: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  tallies: {
+    verified: number;
+    failed: number;
+    asks: number;
+    hold: number;
+    takeover: number;
+    running: number;
+    queued: number;
+  };
+}
+
+export interface ColumnEdgeLayout {
+  id: string;
+  fromId: string;
+  toId: string;
+  fromX: number;
+  fromY: number;
+  toX: number;
+  toY: number;
+  complete: boolean;
+  hoverLabel?: string;
 }
 
 export interface GroupCluster {
@@ -170,6 +212,7 @@ export interface NodeOverride {
   takeoverKeys?: number;
   takeoverClicks?: number;
   holdResolution?: "approved" | "rejected" | "fixed-it";
+  askAnswered?: boolean;
   retriedFromCp1?: boolean;
   forkedFromCp1?: boolean;
   pinnedFields?: PinnedField[];
@@ -182,9 +225,14 @@ export interface CanvasSnapshot {
   runTitle: string;
   runId: string;
   timelineT: number;
+  pausedForFailure: boolean;
   assisted: boolean;
+  worstCase: boolean;
   nodes: CanvasNode[];
   edges: CanvasEdge[];
   groups: GroupCluster[];
+  stageFrame: StageFrameLayout;
+  columnEdges: ColumnEdgeLayout[];
+  liveShelfNodeIds: string[];
   needsYouNodeIds: string[];
 }

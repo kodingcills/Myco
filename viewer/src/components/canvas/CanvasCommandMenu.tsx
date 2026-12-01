@@ -1,6 +1,7 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { Command } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { statusStyleFor } from "../../canvas/canvas-renderer.ts";
 import { nodeSortOrder, useCanvasStore } from "../../canvas/canvas-store.ts";
 import type { CanvasSnapshot } from "../../canvas/types.ts";
 
@@ -10,6 +11,11 @@ export interface CanvasCommand {
   detail?: string;
   shortcut?: string;
   run: () => void;
+}
+
+const pluralRules = new Intl.PluralRules("en-US");
+function countWord(n: number, one: string, other: string) {
+  return `${n} ${pluralRules.select(n) === "one" ? one : other}`;
 }
 
 export function CanvasCommandMenu({
@@ -26,6 +32,7 @@ export function CanvasCommandMenu({
   const followRun = useCanvasStore((s) => s.followRun);
   const pixelMode = useCanvasStore((s) => s.pixelMode);
   const scenario = useCanvasStore((s) => s.scenario);
+  const worstCase = useCanvasStore((s) => s.worstCase);
 
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
@@ -36,14 +43,12 @@ export function CanvasCommandMenu({
     const list: CanvasCommand[] = [
       {
         id: "zoom-card",
-        label: "Zoom: Card level (default)",
-        detail: "280×168 structured cards",
+        label: "Zoom to Card level",
         run: () => onZoomLevel("card"),
       },
       {
         id: "zoom-group",
-        label: "Zoom: Group level",
-        detail: "Collapsed stage strips",
+        label: "Zoom to Group level",
         run: () => onZoomLevel("group"),
       },
       {
@@ -54,36 +59,34 @@ export function CanvasCommandMenu({
       },
       {
         id: "toggle-follow",
-        label: followRun ? "Disable follow run" : "Enable follow run",
+        label: followRun ? "Stop following run" : "Follow run",
         shortcut: "F",
         run: () => store.setFollowRun(!followRun),
       },
       {
         id: "toggle-previews",
-        label: previewsEnabled ? "Turn off live card previews" : "Turn on live card previews",
-        detail: "1-2 fps mock streams on active cards",
+        label: previewsEnabled ? "Hide live previews" : "Show live previews",
         run: () => store.setPreviewsEnabled(!previewsEnabled),
       },
       {
         id: "toggle-movable",
-        label: movableLayout
-          ? "Switch to computed lineage layout"
-          : "Enable movable & pinned layout",
-        detail: "Persists moved/pinned coordinates in localStorage",
+        label: movableLayout ? "Use automatic layout" : "Allow moving nodes",
         run: () => store.setMovableLayout(!movableLayout),
       },
       {
         id: "reset-layout",
-        label: "Reset layout to computed lineage",
+        label: "Reset pinned positions",
         run: () => store.resetLayout(),
       },
       {
         id: "toggle-scenario",
-        label:
-          scenario === "w1"
-            ? "Switch to Scale mode (100 nodes / 12 streams)"
-            : "Switch to W1 walkthrough (12 suppliers)",
+        label: scenario === "w1" ? "Switch to Scale 100" : "Switch to W1 (12 suppliers)",
         run: () => store.setScenario(scenario === "w1" ? "scale" : "w1"),
+      },
+      {
+        id: "toggle-worst",
+        label: worstCase ? "Switch to demo data" : "Switch to worst case data",
+        run: () => store.setWorstCase(!worstCase),
       },
     ];
 
@@ -91,7 +94,7 @@ export function CanvasCommandMenu({
       list.push({
         id: `group-${group.id}`,
         label: group.expanded ? `Collapse ${group.label}` : `Expand ${group.label}`,
-        detail: `${group.nodeIds.length} nodes`,
+        detail: countWord(group.nodeIds.length, "node", "nodes"),
         run: () => store.toggleGroupExpanded(group.id),
       });
     }
@@ -103,15 +106,16 @@ export function CanvasCommandMenu({
         label: pixelMode
           ? "Exit Pixel mode on extract umbrella"
           : "Open Pixel mode on extract umbrella",
-        detail: 'TARGET_MISMATCH · "Category" vs "Item #"',
+        detail: `${statusStyleFor(umbrella.status).word}, ${umbrella.desktopId}`,
         run: () => {
-          store.openFocus(umbrella.id, { instant: true, tab: "decisions" });
+          store.openFocus(umbrella.id, { instant: true });
           store.setPixelMode(true);
         },
       });
       list.push({
         id: "umbrella-fork",
         label: "Fork extract umbrella from cp1",
+        detail: `${statusStyleFor(umbrella.status).word}, ${umbrella.desktopId}`,
         run: () => store.forkFromCp1(umbrella.id),
       });
     }
@@ -120,34 +124,46 @@ export function CanvasCommandMenu({
     if (mergeNode) {
       list.push({
         id: "merge-approve",
-        label: "Approve merge overwrite hold (q3-summary.xlsx)",
+        label: "Approve merge overwrite",
+        detail: `${statusStyleFor(mergeNode.status).word}, ${mergeNode.desktopId}`,
         run: () => store.resolveHold("merge", "approved"),
       });
       list.push({
         id: "merge-reject",
-        label: "Reject merge overwrite hold",
+        label: "Reject merge overwrite",
+        detail: `${statusStyleFor(mergeNode.status).word}, ${mergeNode.desktopId}`,
         run: () => store.resolveHold("merge", "rejected"),
       });
     }
 
     for (const node of nodeSortOrder(snapshot.nodes).slice(0, 24)) {
+      const subtitle = `${statusStyleFor(node.status).word}, ${node.desktopId}`;
       list.push({
         id: `select-${node.id}`,
         label: `Select ${node.name}`,
-        detail: `${node.desktopId} · ${node.status} · ${node.appTarget}`,
-        run: () => store.selectNode(node.id),
+        detail: subtitle,
+        run: () => store.panToNode(node.id, true),
       });
       list.push({
         id: `focus-${node.id}`,
         label: `Focus ${node.name}`,
-        detail: `${node.desktopId} · ${node.status} · ${node.appTarget}`,
+        detail: subtitle,
         shortcut: "Enter",
         run: () => store.openFocus(node.id, { instant: true }),
       });
     }
 
     return list;
-  }, [snapshot, previewsEnabled, movableLayout, followRun, pixelMode, scenario, onZoomLevel]);
+  }, [
+    snapshot,
+    previewsEnabled,
+    movableLayout,
+    followRun,
+    pixelMode,
+    scenario,
+    worstCase,
+    onZoomLevel,
+  ]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -194,7 +210,7 @@ export function CanvasCommandMenu({
             }
           }}
         >
-          <div className="flex items-center gap-2 px-3 py-2 border-b border-border-default">
+          <div className="flex items-center gap-2 px-4 py-3 bg-bg-surface2">
             <Command aria-hidden="true" className="text-text-secondary shrink-0" />
             <input
               ref={inputRef}
@@ -204,13 +220,17 @@ export function CanvasCommandMenu({
                 setQuery(event.target.value);
                 setActiveIndex(0);
               }}
-              placeholder="Jump to node, zoom, steer, or toggle mode…"
+              placeholder="Jump to node, zoom, or toggle view"
               aria-label="Filter commands"
               className="w-full min-w-0 bg-transparent type-body text-text-primary outline-none"
             />
-            <span data-kbd>Esc</span>
+            <kbd data-canvas-kbd>esc</kbd>
           </div>
-          <div role="listbox" aria-label="Commands" className="overflow-auto p-1">
+          <div
+            role="listbox"
+            aria-label="Commands"
+            className="overflow-auto p-2 flex flex-col gap-1"
+          >
             {filtered.length === 0 ? (
               <p className="type-small text-text-tertiary px-3 py-2">No matching commands</p>
             ) : (
@@ -224,19 +244,17 @@ export function CanvasCommandMenu({
                   onClick={() => execute(cmd)}
                   className={
                     idx === boundedIndex
-                      ? "w-full flex items-center justify-between gap-2 px-3 py-1 rounded-control bg-bg-surface2 text-left"
-                      : "w-full flex items-center justify-between gap-2 px-3 py-1 rounded-control text-left hover:bg-bg-surface2"
+                      ? "w-full flex items-center justify-between gap-2 px-3 py-2 rounded-control bg-bg-surface2 text-left"
+                      : "w-full flex items-center justify-between gap-2 px-3 py-2 rounded-control text-left"
                   }
                 >
                   <span className="min-w-0 flex flex-col">
                     <span className="type-body-strong text-text-primary truncate">{cmd.label}</span>
                     {cmd.detail && (
-                      <span className="type-data-small text-text-tertiary truncate">
-                        {cmd.detail}
-                      </span>
+                      <span className="type-small text-text-tertiary truncate">{cmd.detail}</span>
                     )}
                   </span>
-                  {cmd.shortcut && <span data-kbd>{cmd.shortcut}</span>}
+                  {cmd.shortcut && <kbd data-canvas-kbd>{cmd.shortcut}</kbd>}
                 </button>
               ))
             )}

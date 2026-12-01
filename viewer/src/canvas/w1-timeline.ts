@@ -1,9 +1,11 @@
+import tokens from "../../../docs/design/tokens.json";
 import type {
   CanvasEdge,
   CanvasNode,
   CanvasScenario,
   CanvasSnapshot,
   CheckpointBead,
+  ColumnEdgeLayout,
   ElementTreeNode,
   GroupCluster,
   NodeOverride,
@@ -12,6 +14,7 @@ import type {
   SemanticAction,
   SensingConfidence,
   SensingSource,
+  StageFrameLayout,
 } from "./types.ts";
 
 export const W1_SUPPLIERS = [
@@ -29,13 +32,34 @@ export const W1_SUPPLIERS = [
   "oscorp",
 ] as const;
 
-export const CARD_W = 280;
-export const CARD_H = 168;
-export const VERIFIED_CHIP_W = 196;
-export const VERIFIED_CHIP_H = 44;
-export const GROUP_CELL_SIZE = 24;
-export const LAYER_GAP_X = 360;
-export const ROW_GAP_Y = 200;
+export const CARD_W = tokens.layout.canvasCardWidth; // 280
+export const CARD_H = tokens.layout.canvasCardHeight; // 168
+export const CHIP_W_STANDALONE = tokens.layout.canvasChipWidth; // 200
+export const CHIP_W_STAGE = CARD_W; // 280 inside stage frame
+export const CHIP_H = tokens.layout.canvasChipHeight; // 40
+export const GROUP_CELL_SIZE = tokens.layout.canvasGroupCell; // 24
+
+export const STAGE_PAD = tokens.space["3"]; // 12
+export const STAGE_HEADER_H = tokens.layout.canvasToolbar; // 28
+export const SUBCOL_GAP = tokens.space["2"]; // 8
+export const STAGE_FRAME_W = STAGE_PAD + CARD_W + SUBCOL_GAP + CARD_W + STAGE_PAD; // 592
+export const COL_GAP = tokens.space["12"]; // 48
+export const CHILD_GAP = tokens.space["6"]; // 24
+
+export const TIMELINE_DURATION_SEC = 60;
+export const UMBRELLA_FAIL_SEC = 30;
+export const MERGE_HOLD_SEC = 50;
+
+export function formatTimelineClock(sec: number): string {
+  const clamped = Math.max(0, Math.min(TIMELINE_DURATION_SEC, Math.floor(sec)));
+  const m = Math.floor(clamped / 60);
+  const s = clamped % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+export function formatTimeOffset(sec: number): string {
+  return `+${sec.toFixed(1).padStart(4, "0")}s`;
+}
 
 export function sourceConfidenceFor(source: SensingSource): SensingConfidence {
   switch (source) {
@@ -55,6 +79,23 @@ export function sourceBadgeText(source: SensingSource): string {
   return source === "ocr" || source === "pixels" ? `${source} ~` : `${source} ✓`;
 }
 
+export function isChipStatus(status: NodeStatus): boolean {
+  return status === "verified" || status === "queued";
+}
+
+export function cardOrChipDimensions(node: { status: NodeStatus; stageGroup?: string }): {
+  w: number;
+  h: number;
+} {
+  if (isChipStatus(node.status)) {
+    return {
+      w: node.stageGroup ? CHIP_W_STAGE : CHIP_W_STANDALONE,
+      h: CHIP_H,
+    };
+  }
+  return { w: CARD_W, h: CARD_H };
+}
+
 function buildCalcTree(supplier: string, sheetVal: string, avgVal: string): ElementTreeNode[] {
   return [
     {
@@ -68,49 +109,49 @@ function buildCalcTree(supplier: string, sheetVal: string, avgVal: string): Elem
           name: "Q3_Prices",
           children: [
             {
-              id: `${supplier}-a1`,
+              id: `${supplier}-a3`,
               role: "cell",
-              name: "A1 · Item #",
+              name: "A3 Item #",
               value: "SKU-1042",
-              bounds: "24,68 96,24",
+              bounds: "36,112 120,28",
               pinned: true,
             },
             {
-              id: `${supplier}-b1`,
+              id: `${supplier}-b3`,
               role: "cell",
-              name: "B1 · Category",
+              name: "B3 Category",
               value: "Fasteners",
-              bounds: "120,68 104,24",
+              bounds: "156,112 120,28",
             },
             {
               id: `${supplier}-c9`,
               role: "cell",
-              name: "C9 · UnitPrice",
+              name: "C9 UnitPrice",
               value: sheetVal,
-              bounds: "224,140 84,24",
+              bounds: "276,224 120,28",
               pinned: true,
             },
             {
               id: `${supplier}-d9`,
               role: "cell",
-              name: "D9 · AvgPrice",
+              name: "D9 AvgPrice",
               value: avgVal,
-              bounds: "308,140 84,24",
+              bounds: "396,224 120,28",
               pinned: true,
             },
             {
               id: `${supplier}-e2`,
               role: "cell",
-              name: "E2 · OverList",
+              name: "E2 OverList",
               value: "false",
-              bounds: "392,92 72,24",
+              bounds: "516,84 120,28",
             },
             {
               id: `${supplier}-save`,
               role: "button",
               name: "Save",
               value: "enabled",
-              bounds: "18,28 52,22",
+              bounds: "16,8 56,24",
             },
           ],
         },
@@ -120,7 +161,6 @@ function buildCalcTree(supplier: string, sheetVal: string, avgVal: string): Elem
 }
 
 function makePinnedFields(
-  supplier: string,
   skuCount: number,
   unitPrice: string,
   avgPrice: string,
@@ -128,7 +168,6 @@ function makePinnedFields(
   source: SensingSource,
 ): PinnedField[] {
   return [
-    { id: "supplier", label: "supplier", value: supplier, source, editable: false },
     { id: "skuCount", label: "skuCount", value: String(skuCount), source, editable: true },
     { id: "C9", label: "C9", value: unitPrice, source, editable: true },
     { id: "avgPrice", label: "avgPrice", value: avgPrice, source, editable: true },
@@ -136,43 +175,11 @@ function makePinnedFields(
   ];
 }
 
-function makeActions(
-  supplier: string,
-  unitPrice: string,
-  source: SensingSource,
-  extra: SemanticAction[] = [],
+function filterActionsByTime(
+  templates: ReadonlyArray<SemanticAction & { atSec: number }>,
+  t: number,
 ): SemanticAction[] {
-  const base: SemanticAction[] = [
-    {
-      id: `${supplier}-a1`,
-      timeOffset: "+04.2s",
-      label: `open ~/inbox/q3/${supplier}.xlsx`,
-      policy: "allow",
-      source,
-    },
-    {
-      id: `${supplier}-a2`,
-      timeOffset: "+11.8s",
-      label: `set C9 = ${unitPrice}`,
-      policy: "allow",
-      source,
-    },
-    {
-      id: `${supplier}-a3`,
-      timeOffset: "+14.1s",
-      label: "clicked Save",
-      policy: "allow",
-      source,
-    },
-    {
-      id: `${supplier}-a4`,
-      timeOffset: "+15.0s",
-      label: "keyPress ctrl+s",
-      policy: "allow",
-      source,
-    },
-  ];
-  return [...base, ...extra];
+  return templates.filter((a) => a.atSec <= t);
 }
 
 function applyPinOverrides(tree: ElementTreeNode[], pinnedIds: string[]): ElementTreeNode[] {
@@ -184,36 +191,47 @@ function applyPinOverrides(tree: ElementTreeNode[], pinnedIds: string[]): Elemen
   }));
 }
 
+/**
+ * Applies operator overrides strictly WITHOUT manufacturing or overwriting gate verdicts.
+ * Approve/Reject/I'll do it/Hand back record operator decisions separately; only a subsequent
+ * scripted gate event in the timeline may set verdictLabel to Verified or Failed.
+ */
 function applyNodeOverride(node: CanvasNode, ov?: NodeOverride): CanvasNode {
   if (!ov) return node;
-  const next = { ...node };
+  const next: CanvasNode = { ...node };
   if (ov.pinnedFields) next.pinnedFields = ov.pinnedFields;
   if (ov.extraActions?.length) next.actions = [...next.actions, ...ov.extraActions];
   if (ov.pinnedElementIds?.length) {
     next.elementTree = applyPinOverrides(next.elementTree, ov.pinnedElementIds);
   }
   if (ov.paused !== undefined) next.paused = ov.paused;
+
+  if (ov.askAnswered && next.status === "asks") {
+    next.asksResolved = true;
+    next.status = "running";
+  }
+
   if (ov.holdResolution && next.hold) {
     next.hold = { ...next.hold, resolution: ov.holdResolution };
     if (ov.holdResolution === "approved") {
-      next.status = "verified";
-      next.verdictLabel = "Verified";
+      if (next.status === "hold") {
+        next.status = "running";
+      }
     } else if (ov.holdResolution === "fixed-it") {
-      next.status = "verified";
-      next.verdictLabel = "Verified";
-      next.takeover = {
-        active: false,
-        handoffId: next.hold.id,
-        keys: 3,
-        clicks: 2,
-        resolvedAs: "fixed-it",
-      };
+      if (next.status === "hold") {
+        next.status = "takeover";
+        next.takeover = {
+          active: true,
+          handoffId: next.hold.id,
+          keys: ov.takeoverKeys ?? 0,
+          clicks: ov.takeoverClicks ?? 0,
+        };
+      }
     } else if (ov.holdResolution === "rejected") {
-      next.status = "failed";
-      next.verdictLabel = "Failed";
-      next.causeLine = "OPERATOR_REJECTED: overwrite declined";
+      next.paused = true;
     }
   }
+
   if (ov.takeoverActive !== undefined) {
     const existing = next.takeover ?? {
       active: ov.takeoverActive,
@@ -230,8 +248,6 @@ function applyNodeOverride(node: CanvasNode, ov?: NodeOverride): CanvasNode {
         clicks: ov.takeoverClicks ?? existing.clicks,
       };
     } else if (ov.takeoverResolvedAs === "fixed-it") {
-      next.status = "verified";
-      next.verdictLabel = "Verified";
       next.takeover = {
         ...existing,
         active: false,
@@ -239,449 +255,710 @@ function applyNodeOverride(node: CanvasNode, ov?: NodeOverride): CanvasNode {
         clicks: ov.takeoverClicks ?? existing.clicks,
         resolvedAs: "fixed-it",
       };
+      if (next.status === "takeover") {
+        next.status = "running";
+      }
     }
   }
   return next;
 }
 
-function positionNode(
-  id: string,
-  layer: number,
-  row: number,
-  savedPositions: Record<string, { x: number; y: number; pinned?: boolean }>,
-  movableLayout: boolean,
-): { x: number; y: number; pinnedPosition: boolean } {
-  const defaultX = layer * LAYER_GAP_X;
-  const defaultY = row * ROW_GAP_Y;
-  if (movableLayout && savedPositions[id]) {
-    return {
-      x: savedPositions[id]!.x,
-      y: savedPositions[id]!.y,
-      pinnedPosition: Boolean(savedPositions[id]!.pinned),
-    };
+interface SupplierSchedule {
+  name: (typeof W1_SUPPLIERS)[number];
+  desktopId: string;
+  initialSource: SensingSource;
+  fallbackSource?: SensingSource;
+  fallbackAt?: number;
+  startAt: number;
+  endAt: number;
+  skuCount: number;
+  unitPrice: string;
+  avgPrice: string;
+  overList: string;
+}
+
+const SUPPLIER_SCHEDULE: readonly SupplierSchedule[] = [
+  {
+    name: "acme",
+    desktopId: "d1",
+    initialSource: "app-api",
+    startAt: 4,
+    endAt: 16,
+    skuCount: 48,
+    unitPrice: "2.75",
+    avgPrice: "3.12",
+    overList: "false",
+  },
+  {
+    name: "globex",
+    desktopId: "d2",
+    initialSource: "app-api",
+    startAt: 4,
+    endAt: 18,
+    skuCount: 64,
+    unitPrice: "4.10",
+    avgPrice: "4.05",
+    overList: "false",
+  },
+  {
+    name: "initech",
+    desktopId: "d3",
+    initialSource: "a11y",
+    startAt: 4,
+    endAt: 41,
+    skuCount: 31,
+    unitPrice: "6.40",
+    avgPrice: "6.95",
+    overList: "true",
+  },
+  {
+    name: "umbrella",
+    desktopId: "d1",
+    initialSource: "a11y",
+    fallbackSource: "ocr",
+    fallbackAt: 20,
+    startAt: 4,
+    endAt: 30,
+    skuCount: 52,
+    unitPrice: "8.25",
+    avgPrice: "7.80",
+    overList: "true",
+  },
+  {
+    name: "wayne",
+    desktopId: "d2",
+    initialSource: "app-api",
+    startAt: 4,
+    endAt: 20,
+    skuCount: 90,
+    unitPrice: "12.50",
+    avgPrice: "11.90",
+    overList: "false",
+  },
+  {
+    name: "stark",
+    desktopId: "d3",
+    initialSource: "app-api",
+    startAt: 4,
+    endAt: 22,
+    skuCount: 74,
+    unitPrice: "15.00",
+    avgPrice: "14.20",
+    overList: "false",
+  },
+  {
+    name: "hooli",
+    desktopId: "d1",
+    initialSource: "a11y",
+    startAt: 17,
+    endAt: 28,
+    skuCount: 29,
+    unitPrice: "3.40",
+    avgPrice: "3.35",
+    overList: "false",
+  },
+  {
+    name: "soylent",
+    desktopId: "d2",
+    initialSource: "a11y",
+    fallbackSource: "pixels",
+    fallbackAt: 26,
+    startAt: 21,
+    endAt: 46,
+    skuCount: 41,
+    unitPrice: "5.80",
+    avgPrice: "5.40",
+    overList: "true",
+  },
+  {
+    name: "cyberdyne",
+    desktopId: "d3",
+    initialSource: "app-api",
+    startAt: 22,
+    endAt: 30,
+    skuCount: 83,
+    unitPrice: "9.15",
+    avgPrice: "8.90",
+    overList: "false",
+  },
+  {
+    name: "tyrell",
+    desktopId: "d1",
+    initialSource: "app-api",
+    startAt: 31,
+    endAt: 39,
+    skuCount: 37,
+    unitPrice: "7.30",
+    avgPrice: "7.10",
+    overList: "false",
+  },
+  {
+    name: "wonka",
+    desktopId: "d2",
+    initialSource: "file",
+    startAt: 34,
+    endAt: 41,
+    skuCount: 55,
+    unitPrice: "2.95",
+    avgPrice: "2.85",
+    overList: "false",
+  },
+  {
+    name: "oscorp",
+    desktopId: "d3",
+    initialSource: "app-api",
+    startAt: 38,
+    endAt: 45,
+    skuCount: 61,
+    unitPrice: "11.20",
+    avgPrice: "10.75",
+    overList: "false",
+  },
+];
+
+function attentionRank(status: NodeStatus): number {
+  switch (status) {
+    case "hold":
+    case "asks":
+    case "failed":
+    case "takeover":
+      return 0;
+    case "running":
+    case "vision-fallback":
+      return 1;
+    case "queued":
+      return 2;
+    case "verified":
+      return 3;
   }
-  return { x: defaultX, y: defaultY, pinnedPosition: false };
+}
+
+export interface BuildSnapshotOptions {
+  forkParam?: boolean;
+  worstCase?: boolean;
+  groupPositions?: Record<string, { x: number; y: number; pinned?: boolean }>;
+}
+
+function buildSupplierActions(
+  spec: SupplierSchedule,
+  activeSource: SensingSource,
+  t: number,
+  extra: Array<SemanticAction & { atSec: number }> = [],
+): SemanticAction[] {
+  const s = spec.startAt;
+  const templates: Array<SemanticAction & { atSec: number }> = [
+    {
+      id: `${spec.name}-a1`,
+      atSec: s,
+      timeOffset: formatTimeOffset(s),
+      label: `open ~/inbox/q3/${spec.name}.xlsx`,
+      policy: "allow",
+      source: spec.initialSource,
+    },
+    {
+      id: `${spec.name}-a2`,
+      atSec: s + 3,
+      timeOffset: formatTimeOffset(s + 3),
+      label: `read A3..E12 (${spec.skuCount} rows)`,
+      policy: "allow",
+      source: activeSource,
+    },
+    {
+      id: `${spec.name}-a3`,
+      atSec: s + 6,
+      timeOffset: formatTimeOffset(s + 6),
+      label: `set C9 = ${spec.unitPrice}`,
+      policy: "allow",
+      source: activeSource,
+    },
+    {
+      id: `${spec.name}-a4`,
+      atSec: s + 9,
+      timeOffset: formatTimeOffset(s + 9),
+      label: "keyPress ctrl+s",
+      policy: "allow",
+      source: activeSource,
+    },
+    ...extra,
+  ];
+  return filterActionsByTime(templates, t);
 }
 
 export function buildW1Snapshot(
-  t: number,
+  rawT: number,
   overrides: Record<string, NodeOverride> = {},
   savedPositions: Record<string, { x: number; y: number; pinned?: boolean }> = {},
   movableLayout = false,
   expandedGroups: Record<string, boolean> = {},
+  options: BuildSnapshotOptions = {},
 ): CanvasSnapshot {
+  const clampedRawT = Math.max(0, Math.min(TIMELINE_DURATION_SEC, rawT));
+  const forkParam = Boolean(options.forkParam);
+  const worstCase = Boolean(options.worstCase);
+  const groupPositions = options.groupPositions ?? {};
+
+  const umbrellaOv = overrides["extract-umbrella"];
+  const umbrellaForked = Boolean(forkParam || umbrellaOv?.forkedFromCp1);
+  const umbrellaRetried = Boolean(umbrellaOv?.retriedFromCp1);
+  const umbrellaTakeover = Boolean(umbrellaOv?.takeoverActive || umbrellaOv?.takeoverResolvedAs);
+  const umbrellaResolved = umbrellaForked || umbrellaRetried || umbrellaTakeover;
+
+  // A t past 0:30 without fork=1 (or user action) shows the paused failure state at 0:30.
+  const t = !umbrellaResolved && clampedRawT > UMBRELLA_FAIL_SEC ? UMBRELLA_FAIL_SEC : clampedRawT;
+  const pausedForFailure = !umbrellaResolved && clampedRawT >= UMBRELLA_FAIL_SEC;
+
   const nodes: CanvasNode[] = [];
   const edges: CanvasEdge[] = [];
 
-  // Layer 0: inventory
-  const invDone = t >= 10;
-  const invPos = positionNode("inventory", 0, 5.5, savedPositions, movableLayout);
-  nodes.push(
-    applyNodeOverride(
+  // Layer 0: inventory (runs 0..4, verified at 4)
+  const invDone = t >= 4;
+  const invActions = filterActionsByTime(
+    [
       {
-        id: "inventory",
-        name: "inventory",
-        layer: 0,
-        row: 5.5,
-        desktopId: "d1",
-        appPath: "Files · ~/inbox/",
-        appTarget: "q3 (12 xlsx)",
+        id: "inv-1",
+        atSec: 0,
+        timeOffset: formatTimeOffset(0),
+        label: "scan ~/inbox/q3",
+        policy: "allow",
         source: "file",
-        sourceConfidence: "saved-only",
-        status: invDone ? "verified" : "running",
-        verdictLabel: invDone ? "Verified" : undefined,
-        pinnedFields: [
-          { id: "dir", label: "dir", value: "~/inbox/q3", source: "file" },
-          { id: "files", label: "files", value: "12", source: "file" },
-          { id: "mode", label: "grant", value: "read-only", source: "file" },
-        ],
-        actions: [
-          {
-            id: "inv-1",
-            timeOffset: "+00.2s",
-            label: "scan ~/inbox/q3",
-            policy: "allow",
-            source: "file",
-          },
-          {
-            id: "inv-2",
-            timeOffset: "+00.4s",
-            label: "manifest 12 xlsx",
-            policy: "allow",
-            source: "file",
-          },
-          {
-            id: "inv-3",
-            timeOffset: "+00.6s",
-            label: "emit plan extract ×12",
-            policy: "allow",
-            source: "file",
-          },
-        ],
-        checkpoints: [
-          {
-            id: "cp1",
-            label: "cp1",
-            status: invDone ? "verified" : "running",
-            timeOffset: "+00.6s",
-          },
-        ],
-        elementTree: [
-          {
-            id: "inv-root",
-            role: "directory",
-            name: "~/inbox/q3",
-            value: "12 files (read-only)",
-            pinned: true,
-          },
-        ],
-        ...invPos,
       },
-      overrides.inventory,
-    ),
+      {
+        id: "inv-2",
+        atSec: 1.5,
+        timeOffset: formatTimeOffset(1.5),
+        label: "manifest 12 xlsx",
+        policy: "allow",
+        source: "file",
+      },
+      {
+        id: "inv-3",
+        atSec: 3,
+        timeOffset: formatTimeOffset(3),
+        label: "emit plan extract x12",
+        policy: "allow",
+        source: "file",
+      },
+    ],
+    t,
   );
 
-  // Layer 1: 12 supplier extracts (plus globex·2 retry and umbrella·f1 fork)
-  const supplierSpecs: Array<{
-    name: string;
-    desktopId: string;
-    source: SensingSource;
-    skuCount: number;
-    unitPrice: string;
-    avgPrice: string;
-    overList: string;
-  }> = [
+  const inventoryNode = applyNodeOverride(
     {
-      name: "acme",
+      id: "inventory",
+      name: "inventory",
+      layer: 0,
+      row: 0,
       desktopId: "d1",
-      source: "app-api",
-      skuCount: 48,
-      unitPrice: "2.75",
-      avgPrice: "3.12",
-      overList: "false",
-    },
-    {
-      name: "globex",
-      desktopId: "d2",
-      source: "app-api",
-      skuCount: 64,
-      unitPrice: "4.10",
-      avgPrice: "4.05",
-      overList: "false",
-    },
-    {
-      name: "initech",
-      desktopId: "d3",
-      source: "a11y",
-      skuCount: 31,
-      unitPrice: "6.40",
-      avgPrice: "6.95",
-      overList: "true",
-    },
-    {
-      name: "umbrella",
-      desktopId: "d1",
-      source: "ocr",
-      skuCount: 52,
-      unitPrice: "8.25",
-      avgPrice: "7.80",
-      overList: "true",
-    },
-    {
-      name: "wayne",
-      desktopId: "d2",
-      source: "app-api",
-      skuCount: 90,
-      unitPrice: "12.50",
-      avgPrice: "11.90",
-      overList: "false",
-    },
-    {
-      name: "stark",
-      desktopId: "d3",
-      source: "app-api",
-      skuCount: 74,
-      unitPrice: "15.00",
-      avgPrice: "14.20",
-      overList: "false",
-    },
-    {
-      name: "hooli",
-      desktopId: "d1",
-      source: "a11y",
-      skuCount: 29,
-      unitPrice: "3.40",
-      avgPrice: "3.35",
-      overList: "false",
-    },
-    {
-      name: "soylent",
-      desktopId: "d2",
-      source: "pixels",
-      skuCount: 41,
-      unitPrice: "5.80",
-      avgPrice: "5.40",
-      overList: "true",
-    },
-    {
-      name: "cyberdyne",
-      desktopId: "d3",
-      source: "app-api",
-      skuCount: 83,
-      unitPrice: "9.15",
-      avgPrice: "8.90",
-      overList: "false",
-    },
-    {
-      name: "tyrell",
-      desktopId: "d1",
-      source: "app-api",
-      skuCount: 37,
-      unitPrice: "7.30",
-      avgPrice: "7.10",
-      overList: "false",
-    },
-    {
-      name: "wonka",
-      desktopId: "d2",
+      appName: "Files",
+      appPath: "~/inbox/",
+      appTarget: "q3",
       source: "file",
-      skuCount: 55,
-      unitPrice: "2.95",
-      avgPrice: "2.85",
-      overList: "false",
+      sourceConfidence: "saved-only",
+      hasSensed: true,
+      status: invDone ? "verified" : "running",
+      verdictLabel: invDone ? "Verified" : undefined,
+      pinnedFields: [
+        { id: "dir", label: "dir", value: "~/inbox/q3", source: "file" },
+        { id: "files", label: "files", value: "12", source: "file" },
+        { id: "grant", label: "grant", value: "read-only", source: "file" },
+      ],
+      actions: invActions,
+      checkpoints: [
+        {
+          id: "cp1",
+          label: "cp1",
+          status: invDone ? "verified" : "running",
+          timeOffset: formatTimeOffset(3.8),
+          atSec: 3.8,
+        },
+      ],
+      elementTree: [
+        {
+          id: "inv-root",
+          role: "directory",
+          name: "~/inbox/q3",
+          value: "12 files",
+          pinned: true,
+        },
+      ],
+      x: 0,
+      y: 0,
     },
-    {
-      name: "oscorp",
-      desktopId: "d3",
-      source: "app-api",
-      skuCount: 61,
-      unitPrice: "11.20",
-      avgPrice: "10.75",
-      overList: "false",
-    },
-  ];
+    overrides.inventory,
+  );
 
-  // Row assignments leave breathing room for globex·2 below globex and umbrella·f1 below umbrella.
-  const rowOffsets = [0, 1, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13];
-  const extractOutputIds: string[] = [];
+  // Layer 1: 12 suppliers inside stage frame + automatic globex·2 + user-triggered umbrella·f1
+  const stageParents: CanvasNode[] = [];
+  const childByParent = new Map<string, CanvasNode>();
 
-  for (let i = 0; i < supplierSpecs.length; i++) {
-    const spec = supplierSpecs[i]!;
+  for (let i = 0; i < SUPPLIER_SCHEDULE.length; i++) {
+    const spec = SUPPLIER_SCHEDULE[i]!;
     const id = `extract-${spec.name}`;
-    const row = rowOffsets[i]!;
+    const hasStarted = t >= spec.startAt;
+    const activeSource: SensingSource =
+      spec.fallbackSource && spec.fallbackAt !== undefined && t >= spec.fallbackAt
+        ? spec.fallbackSource
+        : spec.initialSource;
+
     let status: NodeStatus = "queued";
     let verdictLabel: CanvasNode["verdictLabel"];
     let causeLine: string | undefined;
     let asksReason: string | undefined;
+    let needsYouReason: string | undefined;
     let takeover: CanvasNode["takeover"];
     let checkpoints: CheckpointBead[] = [
-      { id: "cp1", label: "cp1", status: "pending", timeOffset: "+08.0s" },
-      { id: "cp2", label: "cp2", status: "pending", timeOffset: "+15.0s" },
+      { id: "cp1", label: "cp1", status: "pending", timeOffset: "—", atSec: spec.startAt + 5 },
+      { id: "cp2", label: "cp2", status: "pending", timeOffset: "—", atSec: spec.endAt },
     ];
 
-    if (spec.name === "acme") {
-      if (t >= 20) {
-        status = "verified";
-        verdictLabel = "Verified";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+06.1s" },
-          { id: "cp2", label: "cp2", status: "verified", timeOffset: "+12.4s" },
-        ];
-      } else if (t >= 5) {
-        status = "running";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+06.1s" },
-          { id: "cp2", label: "cp2", status: "running", timeOffset: "+10.0s" },
-        ];
-      }
-    } else if (spec.name === "globex") {
-      if (t >= 24) {
-        status = "failed";
-        verdictLabel = "Failed";
-        causeLine = "STALE_CELL_REF: worksheet locked during cp1";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "failed", timeOffset: "+07.4s", cause: causeLine },
-          { id: "cp2", label: "cp2", status: "pending", timeOffset: "—" },
-        ];
-      } else if (t >= 8) {
-        status = "running";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "running", timeOffset: "+06.8s" },
-          { id: "cp2", label: "cp2", status: "pending", timeOffset: "—" },
-        ];
-      }
-    } else if (spec.name === "initech") {
-      if (t >= 76) {
-        status = "verified";
-        verdictLabel = "Verified";
-        takeover = { active: false, handoffId: "ho-3", keys: 4, clicks: 2, resolvedAs: "fixed-it" };
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+09.2s" },
-          { id: "cp2", label: "cp2", status: "verified", timeOffset: "+22.6s" },
-        ];
-      } else if (t >= 58) {
-        status = "takeover";
-        takeover = { active: true, handoffId: "ho-3", keys: 4, clicks: 2 };
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+09.2s" },
-          { id: "cp2", label: "cp2", status: "running", timeOffset: "+18.1s" },
-        ];
-      } else if (t >= 12) {
-        status = "running";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+09.2s" },
-          { id: "cp2", label: "cp2", status: "running", timeOffset: "+14.0s" },
-        ];
-      }
-    } else if (spec.name === "umbrella") {
-      if (t >= 44) {
-        status = "failed";
-        verdictLabel = "Failed";
-        causeLine = 'TARGET_MISMATCH: mapped "Category", not "Item #"';
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+08.4s" },
-          { id: "cp2", label: "cp2", status: "failed", timeOffset: "+16.2s", cause: causeLine },
-        ];
-      } else if (t >= 26) {
-        status = "vision-fallback";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+08.4s" },
-          { id: "cp2", label: "cp2", status: "running", timeOffset: "+13.5s" },
-        ];
-      }
-    } else if (spec.name === "wayne" || spec.name === "stark" || spec.name === "hooli") {
-      if (t >= 52) {
-        status = "verified";
-        verdictLabel = "Verified";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+07.0s" },
-          { id: "cp2", label: "cp2", status: "verified", timeOffset: "+14.8s" },
-        ];
-      } else if (t >= 30) {
-        status = "running";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+07.0s" },
-          { id: "cp2", label: "cp2", status: "running", timeOffset: "+11.9s" },
-        ];
-      }
-    } else if (spec.name === "soylent") {
-      if (t >= 86) {
-        status = "verified";
-        verdictLabel = "Verified";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+10.3s" },
-          { id: "cp2", label: "cp2", status: "verified", timeOffset: "+24.1s" },
-        ];
-      } else if (t >= 56) {
-        status = "asks";
-        asksReason = "UNCERTAIN_HEADER: merged cells in row 2 (pixels ~)";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+10.3s" },
-          { id: "cp2", label: "cp2", status: "running", timeOffset: "+17.4s" },
-        ];
-      } else if (t >= 32) {
-        status = "vision-fallback";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+10.3s" },
-          { id: "cp2", label: "cp2", status: "running", timeOffset: "+14.2s" },
-        ];
-      }
-    } else if (spec.name === "cyberdyne") {
-      if (t >= 62) {
-        status = "verified";
-        verdictLabel = "Verified";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+06.4s" },
-          { id: "cp2", label: "cp2", status: "verified", timeOffset: "+13.2s" },
-        ];
-      } else if (t >= 40) {
-        status = "running";
-      }
-    } else if (spec.name === "tyrell" || spec.name === "wonka") {
-      if (t >= 88) {
-        status = "verified";
-        verdictLabel = "Verified";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+07.2s" },
-          { id: "cp2", label: "cp2", status: "verified", timeOffset: "+15.1s" },
-        ];
-      } else if (t >= 60) {
-        status = "running";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+07.2s" },
-          { id: "cp2", label: "cp2", status: "running", timeOffset: "+11.5s" },
-        ];
-      }
-    } else if (spec.name === "oscorp") {
-      if (t >= 90) {
-        status = "verified";
-        verdictLabel = "Verified";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+06.9s" },
-          { id: "cp2", label: "cp2", status: "verified", timeOffset: "+14.4s" },
-        ];
-      } else if (t >= 76) {
-        status = "running";
-        checkpoints = [
-          { id: "cp1", label: "cp1", status: "verified", timeOffset: "+06.9s" },
-          { id: "cp2", label: "cp2", status: "running", timeOffset: "+10.2s" },
-        ];
+    if (hasStarted) {
+      if (spec.name === "globex") {
+        if (t >= 18) {
+          status = "failed";
+          verdictLabel = "Failed";
+          causeLine = "STALE_CELL_REF: worksheet locked during cp1";
+          checkpoints = [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: "failed",
+              timeOffset: formatTimeOffset(18),
+              atSec: 18,
+              cause: causeLine,
+            },
+            { id: "cp2", label: "cp2", status: "pending", timeOffset: "—", atSec: 26 },
+          ];
+        } else {
+          status = "running";
+          checkpoints = [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: "running",
+              timeOffset: formatTimeOffset(12),
+              atSec: 12,
+            },
+            { id: "cp2", label: "cp2", status: "pending", timeOffset: "—", atSec: 18 },
+          ];
+        }
+      } else if (spec.name === "initech") {
+        if (t >= 41) {
+          status = "verified";
+          verdictLabel = "Verified";
+          takeover = {
+            active: false,
+            handoffId: "ho-3",
+            keys: 4,
+            clicks: 2,
+            resolvedAs: "fixed-it",
+          };
+          checkpoints = [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: "verified",
+              timeOffset: formatTimeOffset(14),
+              atSec: 14,
+            },
+            {
+              id: "cp2",
+              label: "cp2",
+              status: "verified",
+              timeOffset: formatTimeOffset(41),
+              atSec: 41,
+            },
+          ];
+        } else if (t >= 40) {
+          status = "running";
+          takeover = {
+            active: false,
+            handoffId: "ho-3",
+            keys: 4,
+            clicks: 2,
+            resolvedAs: "fixed-it",
+          };
+          checkpoints = [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: "verified",
+              timeOffset: formatTimeOffset(14),
+              atSec: 14,
+            },
+            {
+              id: "cp2",
+              label: "cp2",
+              status: "running",
+              timeOffset: formatTimeOffset(40),
+              atSec: 40,
+            },
+          ];
+        } else if (t >= 24) {
+          status = "takeover";
+          takeover = { active: true, handoffId: "ho-3", keys: 4, clicks: 2 };
+          checkpoints = [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: "verified",
+              timeOffset: formatTimeOffset(14),
+              atSec: 14,
+            },
+            {
+              id: "cp2",
+              label: "cp2",
+              status: "running",
+              timeOffset: formatTimeOffset(24),
+              atSec: 24,
+            },
+          ];
+        } else {
+          status = "running";
+          checkpoints = [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: t >= 14 ? "verified" : "running",
+              timeOffset: formatTimeOffset(14),
+              atSec: 14,
+            },
+            { id: "cp2", label: "cp2", status: "pending", timeOffset: "—", atSec: 40 },
+          ];
+        }
+      } else if (spec.name === "umbrella") {
+        if (t >= UMBRELLA_FAIL_SEC) {
+          status = "failed";
+          verdictLabel = "Failed";
+          causeLine = 'TARGET_MISMATCH: mapped "Category", not "Item #"';
+          needsYouReason = "failed at cp2";
+          checkpoints = [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: "verified",
+              timeOffset: formatTimeOffset(15),
+              atSec: 15,
+            },
+            {
+              id: "cp2",
+              label: "cp2",
+              status: "failed",
+              timeOffset: formatTimeOffset(UMBRELLA_FAIL_SEC),
+              atSec: UMBRELLA_FAIL_SEC,
+              cause: causeLine,
+            },
+          ];
+        } else if (t >= 20) {
+          status = "vision-fallback";
+          checkpoints = [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: "verified",
+              timeOffset: formatTimeOffset(15),
+              atSec: 15,
+            },
+            {
+              id: "cp2",
+              label: "cp2",
+              status: "running",
+              timeOffset: formatTimeOffset(25),
+              atSec: 25,
+            },
+          ];
+        } else {
+          status = "running";
+          checkpoints = [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: t >= 15 ? "verified" : "running",
+              timeOffset: formatTimeOffset(15),
+              atSec: 15,
+            },
+            { id: "cp2", label: "cp2", status: "pending", timeOffset: "—", atSec: 30 },
+          ];
+        }
+      } else if (spec.name === "soylent") {
+        const answered = Boolean(overrides[id]?.askAnswered);
+        if (answered && t >= 46) {
+          status = "verified";
+          verdictLabel = "Verified";
+          checkpoints = [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: "verified",
+              timeOffset: formatTimeOffset(29),
+              atSec: 29,
+            },
+            {
+              id: "cp2",
+              label: "cp2",
+              status: "verified",
+              timeOffset: formatTimeOffset(46),
+              atSec: 46,
+            },
+          ];
+        } else if (t >= 35) {
+          status = answered ? "running" : "asks";
+          asksReason = "Merged cells in row 2. Use row 2 or row 3 as header?";
+          needsYouReason = "asks about merged cells in row 2";
+          checkpoints = [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: "verified",
+              timeOffset: formatTimeOffset(29),
+              atSec: 29,
+            },
+            {
+              id: "cp2",
+              label: "cp2",
+              status: "running",
+              timeOffset: formatTimeOffset(35),
+              atSec: 35,
+            },
+          ];
+        } else if (t >= 26) {
+          status = "vision-fallback";
+          checkpoints = [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: t >= 29 ? "verified" : "running",
+              timeOffset: formatTimeOffset(29),
+              atSec: 29,
+            },
+            { id: "cp2", label: "cp2", status: "pending", timeOffset: "—", atSec: 46 },
+          ];
+        } else {
+          status = "running";
+          checkpoints = [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: "running",
+              timeOffset: formatTimeOffset(25),
+              atSec: 25,
+            },
+            { id: "cp2", label: "cp2", status: "pending", timeOffset: "—", atSec: 46 },
+          ];
+        }
+      } else {
+        if (t >= spec.endAt) {
+          status = "verified";
+          verdictLabel = "Verified";
+          checkpoints = [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: "verified",
+              timeOffset: formatTimeOffset(spec.startAt + 5),
+              atSec: spec.startAt + 5,
+            },
+            {
+              id: "cp2",
+              label: "cp2",
+              status: "verified",
+              timeOffset: formatTimeOffset(spec.endAt),
+              atSec: spec.endAt,
+            },
+          ];
+        } else {
+          const cp1Done = t >= spec.startAt + 5;
+          status = "running";
+          checkpoints = [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: cp1Done ? "verified" : "running",
+              timeOffset: formatTimeOffset(spec.startAt + 5),
+              atSec: spec.startAt + 5,
+            },
+            {
+              id: "cp2",
+              label: "cp2",
+              status: cp1Done ? "running" : "pending",
+              timeOffset: formatTimeOffset(spec.endAt),
+              atSec: spec.endAt,
+            },
+          ];
+        }
       }
     }
 
-    const pos = positionNode(id, 1, row, savedPositions, movableLayout);
+    const extraActions: Array<SemanticAction & { atSec: number }> = [];
+    if (spec.name === "umbrella") {
+      extraActions.push(
+        {
+          id: "umbrella-deny",
+          atSec: 14.5,
+          timeOffset: formatTimeOffset(14.5),
+          label: "open ~/Downloads/old-prices.xlsx, outside the task folder",
+          policy: "deny",
+          source: "file",
+        },
+        {
+          id: "umbrella-a5",
+          atSec: 29.8,
+          timeOffset: formatTimeOffset(29.8),
+          label: "map col B Category to ref",
+          policy: "allow",
+          source: "ocr",
+        },
+      );
+    } else if (spec.name === "initech") {
+      extraActions.push({
+        id: "initech-deny",
+        atSec: 16.0,
+        timeOffset: formatTimeOffset(16.0),
+        label: "open ~/Downloads/old-prices.xlsx, outside the task folder",
+        policy: "deny",
+        source: "file",
+      });
+    }
+
+    const actions = hasStarted ? buildSupplierActions(spec, activeSource, t, extraActions) : [];
+    const pinnedFields = hasStarted
+      ? makePinnedFields(spec.skuCount, spec.unitPrice, spec.avgPrice, spec.overList, activeSource)
+      : [];
+
     const node: CanvasNode = applyNodeOverride(
       {
         id,
         name: `extract ${spec.name}`,
         stageGroup: "extract",
         layer: 1,
-        row,
+        row: i,
         desktopId: spec.desktopId,
-        appPath: "Calc · ~/inbox/q3/",
+        appName: "Calc",
+        appPath: "~/inbox/q3/",
         appTarget: `${spec.name}.xlsx`,
-        source: spec.source,
-        sourceConfidence: sourceConfidenceFor(spec.source),
+        source: activeSource,
+        sourceConfidence: sourceConfidenceFor(activeSource),
+        hasSensed: hasStarted,
         status,
         verdictLabel,
         causeLine,
+        queuedReason: hasStarted ? undefined : "waits for inventory",
         asksReason,
+        needsYouReason,
         takeover,
-        pinnedFields: makePinnedFields(
-          spec.name,
-          spec.skuCount,
-          spec.unitPrice,
-          spec.avgPrice,
-          spec.overList,
-          spec.source,
-        ),
-        actions: makeActions(
-          spec.name,
-          spec.unitPrice,
-          spec.source,
-          spec.name === "umbrella"
-            ? [
-                {
-                  id: "umbrella-a5",
-                  timeOffset: "+16.2s",
-                  label: "map col B Category → ref",
-                  policy: "allow",
-                  source: "ocr",
-                },
-              ]
-            : [],
-        ),
+        pinnedFields,
+        actions,
         checkpoints,
         elementTree: buildCalcTree(spec.name, spec.unitPrice, spec.avgPrice),
         pixelTarget:
           spec.name === "umbrella"
             ? {
-                targetBox: { x: 200, y: 112, w: 144, h: 36 },
-                expectedBox: { x: 56, y: 112, w: 132, h: 36 },
-                resolvedElement: 'cell B1 ("Category") via ocr ~',
-                expectedElement: 'cell A1 ("Item #")',
+                targetBox: { x: 156, y: 112, w: 120, h: 28 },
+                expectedBox: { x: 36, y: 112, w: 120, h: 28 },
+                resolvedElement: "B3 'Category'",
+                expectedElement: "A3 'Item #'",
                 confidence: 0.61,
                 cause: 'TARGET_MISMATCH: mapped "Category", not "Item #"',
+                caption: "resolved B3 'Category' via ocr ~ 0.61, expected A3 'Item #'",
               }
             : undefined,
         cursor:
@@ -698,62 +975,99 @@ export function buildW1Snapshot(
                 ],
               }
             : undefined,
-        ...pos,
+        x: 0,
+        y: 0,
       },
       overrides[id],
     );
-    nodes.push(node);
-    edges.push({ id: `e-inv-${id}`, from: "inventory", to: id, kind: "depends" });
 
-    // globex·2 retry edge (from globex cp1)
-    if (spec.name === "globex" && (t >= 26 || overrides[id]?.retriedFromCp1)) {
+    stageParents.push(node);
+
+    // Automatic agent retry for globex at t >= 19
+    if (spec.name === "globex" && (t >= 19 || overrides[id]?.retriedFromCp1)) {
       const retryId = "extract-globex-2";
-      const retryPos = positionNode(retryId, 2.02, 2, savedPositions, movableLayout);
-      const retryDone = t >= 42;
-      nodes.push(
-        applyNodeOverride(
-          {
-            id: retryId,
-            name: "globex·2",
-            stageGroup: "extract",
-            layer: 1,
-            row: 2,
-            desktopId: "d2",
-            appPath: "Calc · ~/inbox/q3/",
-            appTarget: "globex.xlsx",
-            source: "app-api",
-            sourceConfidence: "exact",
-            status: retryDone ? "verified" : "running",
-            verdictLabel: retryDone ? "Verified" : undefined,
-            pinnedFields: makePinnedFields("globex", 64, "4.10", "4.05", "false", "app-api"),
-            actions: makeActions("globex-2", "4.10", "app-api"),
-            checkpoints: [
-              { id: "cp1", label: "cp1", status: "verified", timeOffset: "+04.2s" },
+      const retryDone = t >= 28;
+      const retryNode = applyNodeOverride(
+        {
+          id: retryId,
+          name: "globex·2",
+          stageGroup: "extract",
+          layer: 1,
+          row: i + 0.5,
+          desktopId: "d2",
+          appName: "Calc",
+          appPath: "~/inbox/q3/",
+          appTarget: "globex.xlsx",
+          source: "app-api",
+          sourceConfidence: "exact",
+          hasSensed: true,
+          status: retryDone ? "verified" : "running",
+          verdictLabel: retryDone ? "Verified" : undefined,
+          pinnedFields: makePinnedFields(64, "4.10", "4.05", "false", "app-api"),
+          actions: filterActionsByTime(
+            [
               {
-                id: "cp2",
-                label: "cp2",
-                status: retryDone ? "verified" : "running",
-                timeOffset: "+09.1s",
+                id: "globex2-a1",
+                atSec: 19,
+                timeOffset: formatTimeOffset(19),
+                label: "restore cp1",
+                policy: "allow",
+                source: "app-api",
+              },
+              {
+                id: "globex2-a2",
+                atSec: 23,
+                timeOffset: formatTimeOffset(23),
+                label: "set C9 = 4.10",
+                policy: "allow",
+                source: "app-api",
+              },
+              {
+                id: "globex2-a3",
+                atSec: 27,
+                timeOffset: formatTimeOffset(27),
+                label: "keyPress ctrl+s",
+                policy: "allow",
+                source: "app-api",
               },
             ],
-            elementTree: buildCalcTree("globex", "4.10", "4.05"),
-            cursor: !retryDone
-              ? {
-                  x: 0.54,
-                  y: 0.52,
-                  actionLabel: "setValue C9 = 4.10",
-                  waypoints: [
-                    { x: 0.34, y: 0.4, label: "restore cp1" },
-                    { x: 0.54, y: 0.52, label: "setValue C9 = 4.10" },
-                    { x: 0.14, y: 0.18, label: "keyPress ctrl+s" },
-                  ],
-                }
-              : undefined,
-            ...retryPos,
-          },
-          overrides[retryId],
-        ),
+            t,
+          ),
+          checkpoints: [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: "verified",
+              timeOffset: formatTimeOffset(21),
+              atSec: 21,
+            },
+            {
+              id: "cp2",
+              label: "cp2",
+              status: retryDone ? "verified" : "running",
+              timeOffset: formatTimeOffset(28),
+              atSec: 28,
+            },
+          ],
+          elementTree: buildCalcTree("globex", "4.10", "4.05"),
+          cursor: !retryDone
+            ? {
+                x: 0.54,
+                y: 0.52,
+                actionLabel: "setValue C9 = 4.10",
+                waypoints: [
+                  { x: 0.34, y: 0.4, label: "restore cp1" },
+                  { x: 0.54, y: 0.52, label: "setValue C9 = 4.10" },
+                  { x: 0.14, y: 0.18, label: "keyPress ctrl+s" },
+                ],
+              }
+            : undefined,
+          x: 0,
+          y: 0,
+        },
+        overrides[retryId],
       );
+      childByParent.set(id, retryNode);
       edges.push({
         id: "e-globex-retry",
         from: id,
@@ -761,76 +1075,109 @@ export function buildW1Snapshot(
         kind: "retry",
         label: "retry@cp1",
       });
-      extractOutputIds.push(retryId);
-    } else if (spec.name !== "umbrella") {
-      extractOutputIds.push(id);
     }
 
-    // umbrella·f1 fork node (on fork@cp1 dashed edge, winning with 2px winner edge)
-    if (spec.name === "umbrella" && (t >= 48 || overrides[id]?.forkedFromCp1)) {
+    // User-triggered fork only: umbrella·f1 NEVER exists unless fork=1 or user clicks Fork
+    if (spec.name === "umbrella" && umbrellaForked && t >= UMBRELLA_FAIL_SEC) {
       const forkId = "extract-umbrella-f1";
-      const forkPos = positionNode(forkId, 2.02, 4.75, savedPositions, movableLayout);
-      const forkDone = t >= 60;
+      const forkDone = t >= 44;
       const noteText = "Map col A Item # instead of col B Category";
-      nodes.push(
-        applyNodeOverride(
-          {
-            id: forkId,
-            name: "umbrella·f1",
-            stageGroup: "extract",
-            layer: 1,
-            row: 5,
-            desktopId: "d3",
-            appPath: "Calc · ~/inbox/q3/",
-            appTarget: "umbrella.xlsx",
-            source: "app-api",
-            sourceConfidence: "exact",
-            status: forkDone ? "verified" : "running",
-            verdictLabel: forkDone ? "Verified" : undefined,
-            pinnedFields: makePinnedFields("umbrella", 52, "8.25", "7.80", "true", "app-api"),
-            actions: makeActions("umbrella-f1", "8.25", "app-api", [
+      const forkNode = applyNodeOverride(
+        {
+          id: forkId,
+          name: "umbrella·f1",
+          stageGroup: "extract",
+          layer: 1,
+          row: i + 0.5,
+          desktopId: "d3",
+          appName: "Calc",
+          appPath: "~/inbox/q3/",
+          appTarget: "umbrella.xlsx",
+          source: "app-api",
+          sourceConfidence: "exact",
+          hasSensed: true,
+          status: forkDone ? "verified" : "running",
+          verdictLabel: forkDone ? "Verified" : undefined,
+          pinnedFields: makePinnedFields(52, "8.25", "7.80", "true", "app-api"),
+          actions: filterActionsByTime(
+            [
               {
-                id: "umbrella-f1-a5",
-                timeOffset: "+12.8s",
-                label: "re-map col A Item # → ref",
+                id: "umbrella-f1-a1",
+                atSec: 30,
+                timeOffset: formatTimeOffset(30),
+                label: "fork from cp1",
                 policy: "allow",
                 source: "app-api",
               },
-            ]),
-            checkpoints: [
-              { id: "cp1", label: "cp1", status: "verified", timeOffset: "+05.1s" },
               {
-                id: "cp2",
-                label: "cp2",
-                status: forkDone ? "verified" : "running",
-                timeOffset: "+11.4s",
+                id: "umbrella-f1-a2",
+                atSec: 35,
+                timeOffset: formatTimeOffset(35),
+                label: "map col A Item # to ref",
+                policy: "allow",
+                source: "app-api",
+              },
+              {
+                id: "umbrella-f1-a3",
+                atSec: 40,
+                timeOffset: formatTimeOffset(40),
+                label: "set C9 = 8.25",
+                policy: "allow",
+                source: "app-api",
+              },
+              {
+                id: "umbrella-f1-a4",
+                atSec: 43.5,
+                timeOffset: formatTimeOffset(43.5),
+                label: "keyPress ctrl+s",
+                policy: "allow",
+                source: "app-api",
               },
             ],
-            elementTree: buildCalcTree("umbrella", "8.25", "7.80"),
-            fork: {
-              fromNodeId: id,
-              fromCheckpoint: "cp1",
-              noteText,
-              noteSha256: "4a91e8b3c7049f12801e56f0b81c4a92d1c02d77",
-              noteLength: noteText.length,
+            t,
+          ),
+          checkpoints: [
+            {
+              id: "cp1",
+              label: "cp1",
+              status: "verified",
+              timeOffset: formatTimeOffset(32),
+              atSec: 32,
             },
-            cursor: !forkDone
-              ? {
-                  x: 0.42,
-                  y: 0.46,
-                  actionLabel: "map col A Item #",
-                  waypoints: [
-                    { x: 0.25, y: 0.35, label: "fork@cp1" },
-                    { x: 0.42, y: 0.46, label: "map col A Item #" },
-                    { x: 0.72, y: 0.56, label: "verify readback" },
-                  ],
-                }
-              : undefined,
-            ...forkPos,
+            {
+              id: "cp2",
+              label: "cp2",
+              status: forkDone ? "verified" : "running",
+              timeOffset: formatTimeOffset(44),
+              atSec: 44,
+            },
+          ],
+          elementTree: buildCalcTree("umbrella", "8.25", "7.80"),
+          fork: {
+            fromNodeId: id,
+            fromCheckpoint: "cp1",
+            noteText,
+            noteSha256: "4a91e8b3c7049f12801e56f0b81c4a92d1c02d77",
+            noteLength: noteText.length,
           },
-          overrides[forkId],
-        ),
+          cursor: !forkDone
+            ? {
+                x: 0.42,
+                y: 0.46,
+                actionLabel: "map col A Item #",
+                waypoints: [
+                  { x: 0.25, y: 0.35, label: "fork@cp1" },
+                  { x: 0.42, y: 0.46, label: "map col A Item #" },
+                  { x: 0.72, y: 0.56, label: "verify readback" },
+                ],
+              }
+            : undefined,
+          x: 0,
+          y: 0,
+        },
+        overrides[forkId],
       );
+      childByParent.set(id, forkNode);
       edges.push({
         id: "e-umbrella-fork",
         from: id,
@@ -838,152 +1185,196 @@ export function buildW1Snapshot(
         kind: "fork",
         label: "fork@cp1",
       });
-      extractOutputIds.push(forkId);
-    } else if (spec.name === "umbrella") {
-      extractOutputIds.push(id);
+      edges.push({
+        id: "e-umbrella-f1-winner",
+        from: forkId,
+        to: "merge",
+        kind: "winner",
+        label: "winner",
+      });
     }
   }
 
-  // Layer 2: merge (overwrite hold on q3-summary.xlsx)
-  const mergeId = "merge";
-  const mergePos = positionNode(mergeId, 2.95, 5.5, savedPositions, movableLayout);
-  const mergeHoldActive = t >= 62 && t < 88;
-  const mergeDone = t >= 90;
-  const mergeStatus: NodeStatus = mergeDone ? "verified" : mergeHoldActive ? "hold" : "queued";
+  // Layer 2: merge (runs 47..50, holds at 50; gate verifies at 54 ONLY after approval/handback)
+  const mergeOv = overrides.merge;
+  const mergeApprovedForGate =
+    mergeOv?.holdResolution === "approved" || mergeOv?.takeoverResolvedAs === "fixed-it";
+  const mergeStarted = t >= 47 && umbrellaResolved;
+  const mergeGateVerified = t >= 54 && mergeApprovedForGate;
+  const mergeHoldActive = t >= MERGE_HOLD_SEC && umbrellaResolved && !mergeGateVerified;
+
+  let mergeBaseStatus: NodeStatus = "queued";
+  let mergeVerdict: CanvasNode["verdictLabel"];
+  if (mergeGateVerified) {
+    mergeBaseStatus = "verified";
+    mergeVerdict = "Verified";
+  } else if (mergeHoldActive) {
+    mergeBaseStatus = "hold";
+  } else if (mergeStarted) {
+    mergeBaseStatus = "running";
+  }
+
+  const mergeActions = mergeStarted
+    ? filterActionsByTime(
+        [
+          {
+            id: "m-1",
+            atSec: 47,
+            timeOffset: formatTimeOffset(47),
+            label: "collect 12 supplier rows",
+            policy: "allow",
+            source: "app-api",
+          },
+          {
+            id: "m-2",
+            atSec: 48.5,
+            timeOffset: formatTimeOffset(48.5),
+            label: "compute avgPrice and flags",
+            policy: "allow",
+            source: "app-api",
+          },
+          {
+            id: "m-3",
+            atSec: 50,
+            timeOffset: formatTimeOffset(50),
+            label: "write q3-summary.xlsx",
+            policy: "require-approval",
+            irreversibleClass: "overwrite",
+            source: "app-api",
+          },
+        ],
+        t,
+      )
+    : [];
+
   const mergeNode = applyNodeOverride(
     {
-      id: mergeId,
+      id: "merge",
       name: "merge",
       layer: 2,
-      row: 5.5,
+      row: 0,
       desktopId: "d1",
-      appPath: "Calc · ~/outbox/",
+      appName: "Calc",
+      appPath: "~/outbox/",
       appTarget: "q3-summary.xlsx",
       source: "app-api",
       sourceConfidence: "exact",
-      status: mergeStatus,
-      verdictLabel: mergeDone ? "Verified" : undefined,
+      hasSensed: mergeStarted,
+      status: mergeBaseStatus,
+      verdictLabel: mergeVerdict,
+      queuedReason: mergeStarted ? undefined : "waits for extract",
+      needsYouReason: "wants to overwrite q3-summary.xlsx",
       hold:
-        mergeHoldActive || overrides[mergeId]?.holdResolution
+        mergeHoldActive || mergeOv?.holdResolution
           ? {
               id: "ho-4",
               irreversibleClass: "overwrite",
               target: "~/outbox/q3-summary.xlsx",
-              reason: "Overwrite existing q3-summary.xlsx with 12 supplier rows",
+              reason: "Overwrite ~/outbox/q3-summary.xlsx",
             }
           : undefined,
-      pinnedFields: [
-        { id: "target", label: "target", value: "q3-summary.xlsx", source: "app-api" },
-        { id: "rows", label: "rows", value: "12", source: "app-api", editable: true },
-        { id: "flagged", label: "overList", value: "3", source: "app-api", editable: true },
-      ],
-      actions: [
-        {
-          id: "m-1",
-          timeOffset: "+38.4s",
-          label: "collect 12 supplier rows",
-          policy: "allow",
-          source: "app-api",
-        },
-        {
-          id: "m-2",
-          timeOffset: "+40.1s",
-          label: "compute avgPrice & flags",
-          policy: "allow",
-          source: "app-api",
-        },
-        {
-          id: "m-3",
-          timeOffset: "+41.0s",
-          label: "write q3-summary.xlsx",
-          policy: "require-approval",
-          irreversibleClass: "overwrite",
-          source: "app-api",
-        },
-      ],
+      pinnedFields: mergeStarted
+        ? [
+            { id: "target", label: "target", value: "q3-summary.xlsx", source: "app-api" },
+            { id: "rows", label: "rows", value: "12", source: "app-api", editable: true },
+            { id: "overList", label: "overList", value: "3", source: "app-api", editable: true },
+          ]
+        : [],
+      actions: mergeActions,
       checkpoints: [
         {
           id: "cp1",
           label: "cp1",
-          status: mergeHoldActive || mergeDone ? "verified" : "pending",
-          timeOffset: "+40.1s",
+          status: mergeStarted ? (t >= 49 ? "verified" : "running") : "pending",
+          timeOffset: formatTimeOffset(49),
+          atSec: 49,
         },
         {
           id: "cp2",
           label: "cp2",
-          status: mergeDone ? "verified" : "pending",
-          timeOffset: "+44.2s",
+          status: mergeGateVerified ? "verified" : "pending",
+          timeOffset: formatTimeOffset(54),
+          atSec: 54,
         },
       ],
       elementTree: buildCalcTree("q3-summary", "12 rows", "6.92"),
-      ...mergePos,
+      x: 0,
+      y: 0,
     },
-    overrides[mergeId],
+    mergeOv,
   );
-  nodes.push(mergeNode);
 
-  for (const outId of extractOutputIds) {
-    edges.push({
-      id: `e-${outId}-merge`,
-      from: outId,
-      to: mergeId,
-      kind: outId === "extract-umbrella-f1" ? "winner" : "depends",
-      label: outId === "extract-umbrella-f1" ? "winner" : undefined,
-    });
-  }
+  // Layer 3: final check (runs 54..58, verified at 58 ONLY if merge was approved and verified)
+  const finalStarted = t >= 54 && mergeNode.status === "verified";
+  const finalDone = t >= 58 && mergeNode.status === "verified";
+  const finalActions = finalStarted
+    ? filterActionsByTime(
+        [
+          {
+            id: "fc-1",
+            atSec: 54.5,
+            timeOffset: formatTimeOffset(54.5),
+            label: "recompute 12 supplier sheets",
+            policy: "allow",
+            source: "file",
+          },
+          {
+            id: "fc-2",
+            atSec: 56.5,
+            timeOffset: formatTimeOffset(56.5),
+            label: "compare persisted cells",
+            policy: "allow",
+            source: "file",
+          },
+          {
+            id: "fc-3",
+            atSec: 58,
+            timeOffset: formatTimeOffset(58),
+            label: "emit gate verdict",
+            policy: "allow",
+            source: "file",
+          },
+        ],
+        t,
+      )
+    : [];
 
-  // Layer 3: final check
-  const finalId = "final-check";
-  const finalPos = positionNode(finalId, 3.9, 5.5, savedPositions, movableLayout);
-  const finalDone = t >= 96;
-  const finalRunning = t >= 91 && t < 96;
   const finalNode = applyNodeOverride(
     {
-      id: finalId,
+      id: "final-check",
       name: "final check",
       layer: 3,
-      row: 5.5,
+      row: 0,
       desktopId: "d1",
-      appPath: "Gate · ~/outbox/",
+      appName: "Gate",
+      appPath: "~/outbox/",
       appTarget: "q3-summary.xlsx",
       source: "file",
       sourceConfidence: "saved-only",
-      status: finalDone ? "verified" : finalRunning ? "running" : "queued",
+      hasSensed: finalStarted,
+      status: finalDone ? "verified" : finalStarted ? "running" : "queued",
       verdictLabel: finalDone ? "Verified" : undefined,
-      pinnedFields: [
-        { id: "oracle", label: "oracle", value: "calc-collect", source: "file" },
-        { id: "rows", label: "persisted", value: finalDone ? "12/12" : "pending", source: "file" },
-        { id: "sha256", label: "sha256", value: "9f8e7d…3a1b", source: "file" },
-      ],
-      actions: [
-        {
-          id: "fc-1",
-          timeOffset: "+44.8s",
-          label: "recompute 12 supplier sheets",
-          policy: "allow",
-          source: "file",
-        },
-        {
-          id: "fc-2",
-          timeOffset: "+45.5s",
-          label: "compare persisted cells",
-          policy: "allow",
-          source: "file",
-        },
-        {
-          id: "fc-3",
-          timeOffset: "+45.9s",
-          label: "emit gate verdict",
-          policy: "allow",
-          source: "file",
-        },
-      ],
+      queuedReason: finalStarted ? undefined : "waits for merge",
+      pinnedFields: finalStarted
+        ? [
+            { id: "oracle", label: "oracle", value: "calc-collect", source: "file" },
+            {
+              id: "persisted",
+              label: "persisted",
+              value: finalDone ? "12/12" : "checking",
+              source: "file",
+            },
+            { id: "sha256", label: "sha256", value: "9f8e7d3a", source: "file" },
+          ]
+        : [],
+      actions: finalActions,
       checkpoints: [
         {
           id: "cp1",
           label: "cp1",
-          status: finalDone ? "verified" : finalRunning ? "running" : "pending",
-          timeOffset: "+45.9s",
+          status: finalDone ? "verified" : finalStarted ? "running" : "pending",
+          timeOffset: formatTimeOffset(58),
+          atSec: 58,
         },
       ],
       elementTree: [
@@ -995,24 +1386,254 @@ export function buildW1Snapshot(
           pinned: true,
         },
       ],
-      ...finalPos,
+      x: 0,
+      y: 0,
     },
-    overrides[finalId],
+    overrides["final-check"],
   );
-  nodes.push(finalNode);
-  edges.push({ id: "e-merge-final", from: mergeId, to: finalId, kind: "depends" });
 
-  // Group cluster for Group zoom (`extract ×12`)
-  const extractGroupNodes = nodes.filter((n) => n.stageGroup === "extract");
-  const extractGroupPos = positionNode("group-extract", 1, 5.5, savedPositions, movableLayout);
+  // Apply worst-case data boundary overrides (break-ui §10.5)
+  if (worstCase) {
+    const acme = stageParents.find((n) => n.id === "extract-acme");
+    if (acme) {
+      acme.name = "Wiśniewska-Kowalczyk Industrial Holdings";
+      acme.appPath = "~/inbox/q3/regional/emea/";
+      acme.appTarget = "northwind-industries-holdings-price-list-final-v7.xlsx";
+      acme.status = "running";
+      acme.hasSensed = true;
+      acme.pinnedFields = [
+        {
+          id: "averageUnitPriceExVat",
+          label: "averageUnitPriceExVat",
+          value: "1,284,906.55",
+          source: acme.source,
+          editable: true,
+        },
+        { id: "skuCount", label: "skuCount", value: "1,284", source: acme.source, editable: true },
+        { id: "C9", label: "C9", value: "1,284,906.55", source: acme.source, editable: true },
+        { id: "overList", label: "overList", value: "true", source: acme.source, editable: true },
+      ];
+    }
+    const globex = stageParents.find((n) => n.id === "extract-globex");
+    if (globex) {
+      globex.name = "高橋精密工業株式会社";
+      globex.status = "running";
+      globex.hasSensed = true;
+      globex.pinnedFields = makePinnedFields(64, "4.10", "4.05", "false", "app-api");
+    }
+    const wayne = stageParents.find((n) => n.id === "extract-wayne");
+    if (wayne) {
+      wayne.status = "running";
+      wayne.hasSensed = true;
+      wayne.actions = [];
+      wayne.pinnedFields = makePinnedFields(90, "12.50", "11.90", "false", "app-api");
+    }
+    const stark = stageParents.find((n) => n.id === "extract-stark");
+    if (stark) {
+      stark.status = "running";
+      stark.hasSensed = true;
+      stark.actions = [
+        {
+          id: "stark-long-80",
+          atSec: 12,
+          timeOffset: "+12.0s",
+          label: "setCell C9 = 1,284,906.55 in northwind-industries-holdings-price-list-final-v7.x",
+          policy: "allow",
+          source: "app-api",
+        },
+      ];
+      stark.pinnedFields = makePinnedFields(74, "15.00", "14.20", "false", "app-api");
+    }
+    const umbrella = stageParents.find((n) => n.id === "extract-umbrella");
+    if (umbrella) {
+      umbrella.status = "failed";
+      umbrella.verdictLabel = "Failed";
+      umbrella.hasSensed = true;
+      umbrella.causeLine =
+        'TARGET_MISMATCH: mapped column B "Category" instead of column A "Item #" on sheet Q3_Prices';
+      umbrella.needsYouReason = "failed at cp2";
+    }
+    // Keep non-stress suppliers as verified chips so all 5 worst-case cards fit at zoom 1.0,
+    // while still populating 14 needs-you items in the strip when t >= 30.
+    for (const n of stageParents) {
+      if (
+        n.id !== "extract-acme" &&
+        n.id !== "extract-globex" &&
+        n.id !== "extract-wayne" &&
+        n.id !== "extract-stark" &&
+        n.id !== "extract-umbrella"
+      ) {
+        n.status = "verified";
+        n.verdictLabel = "Verified";
+        n.needsYouReason = "asks about merged cells in row 2";
+      }
+    }
+    if (t >= 30) {
+      mergeNode.status = "hold";
+      mergeNode.hasSensed = true;
+      mergeNode.hold = {
+        id: "ho-worst",
+        irreversibleClass: "overwrite",
+        target: "~/outbox/q3-summary.xlsx",
+        reason: "Overwrite ~/outbox/q3-summary.xlsx",
+      };
+      mergeNode.needsYouReason = "wants to overwrite q3-summary.xlsx";
+    }
+  }
+
+  // Attention-first greedy two-sub-column layout inside `extract ×12` stage frame
+  const orderedParents = [...stageParents].sort(
+    (a, b) => attentionRank(a.status) - attentionRank(b.status) || a.row - b.row,
+  );
+
+  const invDim = cardOrChipDimensions(inventoryNode);
+  const mergeDim = cardOrChipDimensions(mergeNode);
+  const finalDim = cardOrChipDimensions(finalNode);
+
+  const defaultStageX = invDim.w + COL_GAP;
+  const rawSavedStage = groupPositions["group-extract"];
+  const savedStage = movableLayout || rawSavedStage?.pinned ? rawSavedStage : undefined;
+  const stageX = savedStage ? savedStage.x : defaultStageX;
+  const stageY = savedStage ? savedStage.y : 0;
+
+  const colY: [number, number] = [0, 0];
+  const stageNodes: CanvasNode[] = [];
+  const bodyTop = stageY + STAGE_PAD + STAGE_HEADER_H + SUBCOL_GAP;
+
+  for (const parent of orderedParents) {
+    const child = childByParent.get(parent.id);
+    const subCol: 0 | 1 = colY[0] <= colY[1] ? 0 : 1;
+    const pDim = cardOrChipDimensions(parent);
+    const defaultPX = stageX + STAGE_PAD + subCol * (CARD_W + SUBCOL_GAP);
+    const defaultPY = bodyTop + colY[subCol];
+
+    const rawSavedP = savedPositions[parent.id];
+    const savedP = movableLayout || rawSavedP?.pinned ? rawSavedP : undefined;
+    parent.subColumn = subCol;
+    parent.x = savedP ? savedP.x : defaultPX;
+    parent.y = savedP ? savedP.y : defaultPY;
+    parent.pinnedPosition = Boolean(savedP?.pinned);
+    stageNodes.push(parent);
+
+    colY[subCol] += pDim.h;
+
+    if (child) {
+      colY[subCol] += CHILD_GAP;
+      const cDim = cardOrChipDimensions(child);
+      const defaultCX = defaultPX;
+      const defaultCY = bodyTop + colY[subCol];
+      const rawSavedC = savedPositions[child.id];
+      const savedC = movableLayout || rawSavedC?.pinned ? rawSavedC : undefined;
+      child.subColumn = subCol;
+      child.x = savedC ? savedC.x : defaultCX;
+      child.y = savedC ? savedC.y : defaultCY;
+      child.pinnedPosition = Boolean(savedC?.pinned);
+      stageNodes.push(child);
+      colY[subCol] += cDim.h;
+    }
+
+    colY[subCol] += SUBCOL_GAP;
+  }
+
+  const bodyH = Math.max(CHIP_H, Math.max(colY[0], colY[1]) - SUBCOL_GAP);
+  const stageH = STAGE_PAD + STAGE_HEADER_H + SUBCOL_GAP + bodyH + STAGE_PAD;
+  const stageCenterY = stageY + stageH / 2;
+
+  // Position standalone columns (0, 2, 3), vertically centered against stage frame
+  const placeStandalone = (node: CanvasNode, defaultX: number, dim: { w: number; h: number }) => {
+    const rawSaved = savedPositions[node.id];
+    const saved = movableLayout || rawSaved?.pinned ? rawSaved : undefined;
+    node.x = saved ? saved.x : defaultX;
+    node.y = saved ? saved.y : Math.round(stageCenterY - dim.h / 2);
+    node.pinnedPosition = Boolean(saved?.pinned);
+  };
+
+  placeStandalone(inventoryNode, 0, invDim);
+  const col2X = defaultStageX + STAGE_FRAME_W + COL_GAP;
+  placeStandalone(mergeNode, col2X, mergeDim);
+  const col3X = col2X + mergeDim.w + COL_GAP;
+  placeStandalone(finalNode, col3X, finalDim);
+
+  nodes.push(inventoryNode, ...stageNodes, mergeNode, finalNode);
+
+  // Stage frame tallies (count over the 12 primary suppliers + active retry/fork outcomes)
+  const tallies = {
+    verified: 0,
+    failed: 0,
+    asks: 0,
+    hold: 0,
+    takeover: 0,
+    running: 0,
+    queued: 0,
+  };
+  for (const p of stageParents) {
+    const child = childByParent.get(p.id);
+    const effectiveStatus = child && child.status === "verified" ? "verified" : p.status;
+    if (effectiveStatus === "verified") tallies.verified++;
+    else if (effectiveStatus === "failed") tallies.failed++;
+    else if (effectiveStatus === "asks") tallies.asks++;
+    else if (effectiveStatus === "hold") tallies.hold++;
+    else if (effectiveStatus === "takeover") tallies.takeover++;
+    else if (effectiveStatus === "running" || effectiveStatus === "vision-fallback")
+      tallies.running++;
+    else tallies.queued++;
+  }
+
+  const stageFrame: StageFrameLayout = {
+    id: "group-extract",
+    label: "extract",
+    count: W1_SUPPLIERS.length,
+    x: stageX,
+    y: stageY,
+    w: STAGE_FRAME_W,
+    h: stageH,
+    tallies,
+  };
+
+  const allStageVerified = tallies.verified === W1_SUPPLIERS.length;
+  const columnEdges: ColumnEdgeLayout[] = [
+    {
+      id: "col-inv-stage",
+      fromId: "inventory",
+      toId: "group-extract",
+      fromX: inventoryNode.x + invDim.w,
+      fromY: inventoryNode.y + invDim.h / 2,
+      toX: stageFrame.x,
+      toY: stageFrame.y + stageFrame.h / 2,
+      complete: inventoryNode.status === "verified",
+    },
+    {
+      id: "col-stage-merge",
+      fromId: "group-extract",
+      toId: "merge",
+      fromX: stageFrame.x + stageFrame.w,
+      fromY: stageFrame.y + stageFrame.h / 2,
+      toX: mergeNode.x,
+      toY: mergeNode.y + mergeDim.h / 2,
+      complete: allStageVerified,
+      hoverLabel: "12 price rows",
+    },
+    {
+      id: "col-merge-final",
+      fromId: "merge",
+      toId: "final-check",
+      fromX: mergeNode.x + mergeDim.w,
+      fromY: mergeNode.y + mergeDim.h / 2,
+      toX: finalNode.x,
+      toY: finalNode.y + finalDim.h / 2,
+      complete: mergeNode.status === "verified",
+      hoverLabel: "q3-summary.xlsx",
+    },
+  ];
+
   const groups: GroupCluster[] = [
     {
       id: "group-extract",
       stageGroup: "extract",
       label: "extract ×12",
-      nodeIds: extractGroupNodes.map((n) => n.id),
-      x: extractGroupPos.x,
-      y: extractGroupPos.y,
+      nodeIds: stageNodes.map((n) => n.id),
+      x: stageFrame.x,
+      y: stageFrame.y,
       expanded: Boolean(expandedGroups["group-extract"]),
     },
   ];
@@ -1020,157 +1641,224 @@ export function buildW1Snapshot(
   const assisted = nodes.some(
     (n) => n.takeover?.resolvedAs === "fixed-it" || n.hold?.resolution === "fixed-it",
   );
-  const needsYouNodeIds = nodes
-    .filter((n) => (n.status === "hold" && !n.hold?.resolution) || n.status === "asks")
-    .map((n) => n.id);
+
+  // Needs-you items: unresolved holds, unresolved asks, and umbrella after it fails (if unresolved)
+  let needsYouNodeIds: string[] = [];
+  if (worstCase && t >= 30) {
+    // 14 items needing you in worst-case stress mode
+    needsYouNodeIds = [mergeNode.id, ...stageNodes.map((n) => n.id), finalNode.id].slice(0, 14);
+  } else if (worstCase && t < 30) {
+    needsYouNodeIds = ["extract-umbrella"];
+  } else {
+    if (mergeNode.status === "hold" && !mergeNode.hold?.resolution) {
+      needsYouNodeIds.push(mergeNode.id);
+    }
+    for (const n of stageParents) {
+      if (n.status === "asks" && !n.asksResolved) {
+        needsYouNodeIds.push(n.id);
+      } else if (n.id === "extract-umbrella" && n.status === "failed" && !umbrellaResolved) {
+        needsYouNodeIds.push(n.id);
+      }
+    }
+  }
 
   return {
     scenario: "w1",
     runTitle: "Collect Q3 prices from 12 supplier sheets",
     runId: "run-w1-q3-20261201",
     timelineT: t,
+    pausedForFailure,
     assisted,
+    worstCase,
     nodes,
     edges,
     groups,
+    stageFrame,
+    columnEdges,
+    liveShelfNodeIds: [],
     needsYouNodeIds,
   };
 }
 
 export function buildScaleSnapshot(
-  t: number,
+  rawT: number,
   overrides: Record<string, NodeOverride> = {},
   savedPositions: Record<string, { x: number; y: number; pinned?: boolean }> = {},
   movableLayout = false,
   expandedGroups: Record<string, boolean> = {},
+  options: BuildSnapshotOptions = {},
 ): CanvasSnapshot {
+  const t = Math.max(0, Math.min(TIMELINE_DURATION_SEC, rawT));
+  const groupPositions = options.groupPositions ?? {};
   const nodes: CanvasNode[] = [];
   const edges: CanvasEdge[] = [];
 
-  const invPos = positionNode("scale-inv", 0, 7.5, savedPositions, movableLayout);
-  nodes.push(
-    applyNodeOverride(
-      {
-        id: "scale-inv",
-        name: "inventory",
-        layer: 0,
-        row: 7.5,
-        desktopId: "d1",
-        appPath: "Files · ~/fleet/",
-        appTarget: "q3-batch (96 xlsx)",
-        source: "file",
-        sourceConfidence: "saved-only",
-        status: "verified",
-        verdictLabel: "Verified",
-        pinnedFields: [
-          { id: "files", label: "files", value: "96", source: "file" },
-          { id: "desktops", label: "pool", value: "12", source: "file" },
-          { id: "grant", label: "grant", value: "read-only", source: "file" },
-        ],
-        actions: [
-          {
-            id: "s-inv-1",
-            timeOffset: "+00.3s",
-            label: "manifest 96 sheets",
-            policy: "allow",
-            source: "file",
-          },
-        ],
-        checkpoints: [{ id: "cp1", label: "cp1", status: "verified", timeOffset: "+00.3s" }],
-        elementTree: [
-          {
-            id: "s-inv-root",
-            role: "directory",
-            name: "~/fleet/q3-batch",
-            value: "96 files",
-            pinned: true,
-          },
-        ],
-        ...invPos,
-      },
-      overrides["scale-inv"],
-    ),
+  const invNode = applyNodeOverride(
+    {
+      id: "scale-inv",
+      name: "inventory",
+      layer: 0,
+      row: 0,
+      desktopId: "d1",
+      appName: "Files",
+      appPath: "~/fleet/",
+      appTarget: "q3-batch",
+      source: "file",
+      sourceConfidence: "saved-only",
+      hasSensed: true,
+      status: "verified",
+      verdictLabel: "Verified",
+      pinnedFields: [
+        { id: "files", label: "files", value: "96", source: "file" },
+        { id: "pool", label: "pool", value: "12", source: "file" },
+        { id: "grant", label: "grant", value: "read-only", source: "file" },
+      ],
+      actions: [
+        {
+          id: "s-inv-1",
+          atSec: 0.3,
+          timeOffset: "+00.3s",
+          label: "manifest 96 sheets",
+          policy: "allow",
+          source: "file",
+        },
+      ],
+      checkpoints: [
+        { id: "cp1", label: "cp1", status: "verified", timeOffset: "+00.3s", atSec: 0.3 },
+      ],
+      elementTree: [
+        {
+          id: "s-inv-root",
+          role: "directory",
+          name: "~/fleet/q3-batch",
+          value: "96 files",
+          pinned: true,
+        },
+      ],
+      x: 0,
+      y: 0,
+    },
+    overrides["scale-inv"],
   );
+  nodes.push(invNode);
 
-  // 96 extract nodes arranged across 6 columns x 16 rows (layers 1..6, rows 0..15) = 96 + 1 + 2 + 1 = 100 nodes!
-  // Exactly 12 nodes are in `running` state so up to 12 live mock streams run at 2-10 fps.
-  const extractIds: string[] = [];
+  // 96 extract nodes: 1 failed, 1 hold, 1 asks, 9 running (= 12 on the Live shelf), 52 verified, 32 queued.
+  const extractNodes: CanvasNode[] = [];
+  const liveShelfNodeIds: string[] = [];
+  const tallies = {
+    verified: 0,
+    failed: 0,
+    asks: 0,
+    hold: 0,
+    takeover: 0,
+    running: 0,
+    queued: 0,
+  };
+
   for (let i = 0; i < 96; i++) {
-    const col = Math.floor(i / 16);
-    const row = i % 16;
     const id = `scale-ext-${String(i + 1).padStart(3, "0")}`;
     const desktopNum = (i % 12) + 1;
-    const isLive = (col === 2 || col === 3) && row < 6; // 12 live running streams clustered for simultaneous view
     const isFailed = i === 19;
-    const isHold = i === 61;
-    const isAsks = i === 62;
-    const isVerified = !isLive && !isFailed && !isHold && !isAsks && i < 64;
-    const source: SensingSource =
-      i % 11 === 0 ? "ocr" : i % 7 === 0 ? "a11y" : i % 13 === 0 ? "file" : "app-api";
-    const status: NodeStatus = isLive
-      ? "running"
-      : isFailed
-        ? "failed"
-        : isHold
-          ? "hold"
-          : isAsks
-            ? "asks"
+    const isHold = i === 55;
+    const isAsks = i === 56;
+    const isRunning = i >= 57 && i <= 65; // 9 running + 3 needs-you = 12 live shelf nodes
+    const isVerified = !isFailed && !isHold && !isAsks && !isRunning && i < 55;
+
+    const status: NodeStatus = isFailed
+      ? "failed"
+      : isHold
+        ? "hold"
+        : isAsks
+          ? "asks"
+          : isRunning
+            ? "running"
             : isVerified
               ? "verified"
               : "queued";
+
+    const source: SensingSource =
+      i % 11 === 0 ? "ocr" : i % 7 === 0 ? "a11y" : i % 13 === 0 ? "file" : "app-api";
     const price = (2.15 + (i % 19) * 0.45).toFixed(2);
-    const pos = positionNode(id, 1 + col, row, savedPositions, movableLayout);
-    nodes.push(
-      applyNodeOverride(
-        {
-          id,
-          name: `extract s-${String(i + 1).padStart(2, "0")}`,
-          stageGroup: "extract",
-          layer: 1 + col,
-          row,
-          desktopId: `d${desktopNum}`,
-          appPath: "Calc · ~/fleet/",
-          appTarget: `sheet-${String(i + 1).padStart(3, "0")}.xlsx`,
-          source,
-          sourceConfidence: sourceConfidenceFor(source),
-          status,
-          verdictLabel:
-            status === "verified" ? "Verified" : status === "failed" ? "Failed" : undefined,
-          causeLine: isFailed ? 'TARGET_MISMATCH: mapped "Notes", not "Price"' : undefined,
-          asksReason: isAsks ? "UNCERTAIN_HEADER: duplicate SKU column" : undefined,
-          hold: isHold
-            ? {
-                id: "ho-scale-1",
-                irreversibleClass: "overwrite",
-                target: `~/fleet/sheet-${String(i + 1).padStart(3, "0")}.xlsx`,
-                reason: "Confirm sheet write",
-              }
-            : undefined,
-          pinnedFields: makePinnedFields(
-            `s-${i + 1}`,
-            20 + (i % 60),
-            price,
-            price,
-            i % 5 === 0 ? "true" : "false",
-            source,
-          ),
-          actions: makeActions(id, price, source),
-          checkpoints: [
-            {
-              id: "cp1",
-              label: "cp1",
-              status: isVerified || isLive ? "verified" : isFailed ? "failed" : "pending",
-              timeOffset: "+04.2s",
-            },
-            {
-              id: "cp2",
-              label: "cp2",
-              status: isVerified ? "verified" : isLive ? "running" : "pending",
-              timeOffset: "+09.8s",
-            },
-          ],
-          elementTree: buildCalcTree(id, price, price),
-          cursor: isLive
+    const hasSensed = status !== "queued";
+
+    const saved = movableLayout ? savedPositions[id] : undefined;
+    const node = applyNodeOverride(
+      {
+        id,
+        name: `extract s-${String(i + 1).padStart(2, "0")}`,
+        stageGroup: "extract",
+        layer: 1,
+        row: i,
+        desktopId: `d${desktopNum}`,
+        appName: "Calc",
+        appPath: "~/fleet/",
+        appTarget: `sheet-${String(i + 1).padStart(3, "0")}.xlsx`,
+        source,
+        sourceConfidence: sourceConfidenceFor(source),
+        hasSensed,
+        status,
+        verdictLabel:
+          status === "verified" ? "Verified" : status === "failed" ? "Failed" : undefined,
+        causeLine: isFailed ? 'TARGET_MISMATCH: mapped "Notes", not "Price"' : undefined,
+        queuedReason: hasSensed ? undefined : "waits for inventory",
+        asksReason: isAsks ? "Duplicate SKU column in header row" : undefined,
+        needsYouReason: isFailed
+          ? "failed at cp2"
+          : isHold
+            ? `wants to overwrite sheet-${String(i + 1).padStart(3, "0")}.xlsx`
+            : isAsks
+              ? "asks about duplicate SKU column"
+              : undefined,
+        hold: isHold
+          ? {
+              id: "ho-scale-1",
+              irreversibleClass: "overwrite",
+              target: `~/fleet/sheet-${String(i + 1).padStart(3, "0")}.xlsx`,
+              reason: `Overwrite sheet-${String(i + 1).padStart(3, "0")}.xlsx`,
+            }
+          : undefined,
+        pinnedFields: hasSensed
+          ? makePinnedFields(20 + (i % 60), price, price, i % 5 === 0 ? "true" : "false", source)
+          : [],
+        actions: hasSensed
+          ? [
+              {
+                id: `${id}-a1`,
+                atSec: 4,
+                timeOffset: "+04.2s",
+                label: `open ~/fleet/sheet-${String(i + 1).padStart(3, "0")}.xlsx`,
+                policy: "allow",
+                source,
+              },
+              {
+                id: `${id}-a2`,
+                atSec: 11,
+                timeOffset: "+11.4s",
+                label: `set C9 = ${price}`,
+                policy: "allow",
+                source,
+              },
+            ]
+          : [],
+        checkpoints: [
+          {
+            id: "cp1",
+            label: "cp1",
+            status: isVerified || isRunning ? "verified" : isFailed ? "failed" : "pending",
+            timeOffset: "+04.2s",
+            atSec: 4.2,
+          },
+          {
+            id: "cp2",
+            label: "cp2",
+            status: isVerified ? "verified" : isRunning ? "running" : "pending",
+            timeOffset: "+09.8s",
+            atSec: 9.8,
+          },
+        ],
+        elementTree: buildCalcTree(id, price, price),
+        cursor:
+          isRunning || isHold || isAsks
             ? {
                 x: 0.35 + ((i * 7) % 40) / 100,
                 y: 0.4 + ((i * 11) % 30) / 100,
@@ -1182,109 +1870,111 @@ export function buildScaleSnapshot(
                 ],
               }
             : undefined,
-          ...pos,
-        },
-        overrides[id],
-      ),
+        x: saved ? saved.x : 248 + (i % 6) * (CARD_W + SUBCOL_GAP),
+        y: saved ? saved.y : Math.floor(i / 6) * (CHIP_H + SUBCOL_GAP),
+        pinnedPosition: Boolean(saved?.pinned),
+      },
+      overrides[id],
     );
-    extractIds.push(id);
-    if (col === 0) {
-      edges.push({ id: `e-s-inv-${id}`, from: "scale-inv", to: id, kind: "depends" });
-    } else {
-      const prevId = `scale-ext-${String(i - 16 + 1).padStart(3, "0")}`;
-      edges.push({ id: `e-s-${prevId}-${id}`, from: prevId, to: id, kind: "depends" });
+
+    extractNodes.push(node);
+    nodes.push(node);
+
+    if (
+      node.status === "failed" ||
+      node.status === "hold" ||
+      node.status === "asks" ||
+      node.status === "running" ||
+      node.status === "takeover"
+    ) {
+      if (liveShelfNodeIds.length < 12) liveShelfNodeIds.push(node.id);
     }
+
+    if (node.status === "verified") tallies.verified++;
+    else if (node.status === "failed") tallies.failed++;
+    else if (node.status === "asks") tallies.asks++;
+    else if (node.status === "hold") tallies.hold++;
+    else if (node.status === "takeover") tallies.takeover++;
+    else if (node.status === "running" || node.status === "vision-fallback") tallies.running++;
+    else tallies.queued++;
   }
 
   for (const [idx, mId] of ["scale-merge-1", "scale-merge-2"].entries()) {
-    const pos = positionNode(mId, 7, idx === 0 ? 4 : 11, savedPositions, movableLayout);
-    nodes.push(
-      applyNodeOverride(
-        {
-          id: mId,
-          name: `merge shard ${idx + 1}`,
-          layer: 7,
-          row: idx === 0 ? 4 : 11,
-          desktopId: `d${idx + 1}`,
-          appPath: "Calc · ~/fleet/",
-          appTarget: `part-${idx + 1}.xlsx`,
-          source: "app-api",
-          sourceConfidence: "exact",
-          status: "queued",
-          pinnedFields: [
-            { id: "rows", label: "rows", value: "48", source: "app-api" },
-            { id: "target", label: "target", value: `part-${idx + 1}.xlsx`, source: "app-api" },
-          ],
-          actions: [
-            {
-              id: `${mId}-a1`,
-              timeOffset: "—",
-              label: "waiting for extracts",
-              policy: "allow",
-              source: "app-api",
-            },
-          ],
-          checkpoints: [{ id: "cp1", label: "cp1", status: "pending", timeOffset: "—" }],
-          elementTree: buildCalcTree(mId, "48 rows", "6.10"),
-          ...pos,
-        },
-        overrides[mId],
-      ),
+    const node = applyNodeOverride(
+      {
+        id: mId,
+        name: `merge part ${idx + 1}`,
+        layer: 2,
+        row: idx,
+        desktopId: `d${idx + 1}`,
+        appName: "Calc",
+        appPath: "~/fleet/",
+        appTarget: `part-${idx + 1}.xlsx`,
+        source: "app-api",
+        sourceConfidence: "exact",
+        hasSensed: false,
+        status: "queued",
+        queuedReason: "waits for extract",
+        pinnedFields: [],
+        actions: [],
+        checkpoints: [{ id: "cp1", label: "cp1", status: "pending", timeOffset: "—" }],
+        elementTree: buildCalcTree(mId, "48 rows", "6.10"),
+        x: 0,
+        y: 0,
+      },
+      overrides[mId],
     );
-    for (let r = idx * 8; r < idx * 8 + 8; r++) {
-      const tailId = `scale-ext-${String(80 + r + 1).padStart(3, "0")}`;
-      edges.push({ id: `e-s-${tailId}-${mId}`, from: tailId, to: mId, kind: "depends" });
-    }
+    nodes.push(node);
   }
 
-  const finalPos = positionNode("scale-final", 8, 7.5, savedPositions, movableLayout);
-  nodes.push(
-    applyNodeOverride(
-      {
-        id: "scale-final",
-        name: "final check",
-        layer: 8,
-        row: 7.5,
-        desktopId: "d1",
-        appPath: "Gate · ~/fleet/",
-        appTarget: "q3-fleet-summary.xlsx",
-        source: "file",
-        sourceConfidence: "saved-only",
-        status: "queued",
-        pinnedFields: [
-          { id: "oracle", label: "oracle", value: "calc-collect", source: "file" },
-          { id: "nodes", label: "nodes", value: "100", source: "file" },
-        ],
-        actions: [
-          {
-            id: "s-f-1",
-            timeOffset: "—",
-            label: "awaiting merges",
-            policy: "allow",
-            source: "file",
-          },
-        ],
-        checkpoints: [{ id: "cp1", label: "cp1", status: "pending", timeOffset: "—" }],
-        elementTree: [
-          { id: "s-f-root", role: "oracle", name: "calc-collect", value: "pending", pinned: true },
-        ],
-        ...finalPos,
-      },
-      overrides["scale-final"],
-    ),
+  const finalNode = applyNodeOverride(
+    {
+      id: "scale-final",
+      name: "final check",
+      layer: 3,
+      row: 0,
+      desktopId: "d1",
+      appName: "Gate",
+      appPath: "~/fleet/",
+      appTarget: "q3-fleet-summary.xlsx",
+      source: "file",
+      sourceConfidence: "saved-only",
+      hasSensed: false,
+      status: "queued",
+      queuedReason: "waits for merge",
+      pinnedFields: [],
+      actions: [],
+      checkpoints: [{ id: "cp1", label: "cp1", status: "pending", timeOffset: "—" }],
+      elementTree: [
+        { id: "s-f-root", role: "oracle", name: "calc-collect", value: "pending", pinned: true },
+      ],
+      x: 0,
+      y: 0,
+    },
+    overrides["scale-final"],
   );
-  edges.push({ id: "e-s-m1-f", from: "scale-merge-1", to: "scale-final", kind: "depends" });
-  edges.push({ id: "e-s-m2-f", from: "scale-merge-2", to: "scale-final", kind: "depends" });
+  nodes.push(finalNode);
 
-  const gPos = positionNode("group-extract", 3, 7.5, savedPositions, movableLayout);
+  const savedGroup = movableLayout ? groupPositions["group-extract"] : undefined;
+  const stageFrame: StageFrameLayout = {
+    id: "group-extract",
+    label: "extract",
+    count: 96,
+    x: savedGroup ? savedGroup.x : 248,
+    y: savedGroup ? savedGroup.y : 0,
+    w: 988,
+    h: 556,
+    tallies,
+  };
+
   const groups: GroupCluster[] = [
     {
       id: "group-extract",
       stageGroup: "extract",
       label: "extract ×96",
-      nodeIds: extractIds,
-      x: gPos.x,
-      y: gPos.y,
+      nodeIds: extractNodes.map((n) => n.id),
+      x: stageFrame.x,
+      y: stageFrame.y,
       expanded: Boolean(expandedGroups["group-extract"]),
     },
   ];
@@ -1293,18 +1983,28 @@ export function buildScaleSnapshot(
     (n) => n.takeover?.resolvedAs === "fixed-it" || n.hold?.resolution === "fixed-it",
   );
   const needsYouNodeIds = nodes
-    .filter((n) => (n.status === "hold" && !n.hold?.resolution) || n.status === "asks")
+    .filter(
+      (n) =>
+        (n.status === "hold" && !n.hold?.resolution) ||
+        (n.status === "asks" && !n.asksResolved) ||
+        n.status === "failed",
+    )
     .map((n) => n.id);
 
   return {
     scenario: "scale",
-    runTitle: "Fleet batch: 96 supplier sheets (100 nodes / 12 streams)",
+    runTitle: "Collect Q3 prices from 96 supplier sheets",
     runId: "run-scale-100-20261201",
     timelineT: t,
+    pausedForFailure: false,
     assisted,
+    worstCase: false,
     nodes,
     edges,
     groups,
+    stageFrame,
+    columnEdges: [],
+    liveShelfNodeIds,
     needsYouNodeIds,
   };
 }
@@ -1316,8 +2016,9 @@ export function buildCanvasSnapshot(
   savedPositions: Record<string, { x: number; y: number; pinned?: boolean }> = {},
   movableLayout = false,
   expandedGroups: Record<string, boolean> = {},
+  options: BuildSnapshotOptions = {},
 ): CanvasSnapshot {
   return scenario === "scale"
-    ? buildScaleSnapshot(t, overrides, savedPositions, movableLayout, expandedGroups)
-    : buildW1Snapshot(t, overrides, savedPositions, movableLayout, expandedGroups);
+    ? buildScaleSnapshot(t, overrides, savedPositions, movableLayout, expandedGroups, options)
+    : buildW1Snapshot(t, overrides, savedPositions, movableLayout, expandedGroups, options);
 }
