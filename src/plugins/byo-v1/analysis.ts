@@ -5,7 +5,7 @@
  * It goes through the shared capability-analysis guard (`src/capability/analysis-guard.ts`,
  * #652/#716): the pack must record this pre-registration's hash, and the pre-registration
  * committed at the pack's commit must hash to the same value, or nothing is analysed. While
- * t-v1 lists anything pending (ratification of T's bar; the conformance runner), the verdict
+ * t-v1 lists anything pending (ratification of T's bar), the verdict
  * is "not shown", whatever the rows say.
  *
  * Provenance, under the lead ruling of 2026-11-29 (#861 comment 7255284847): T is measured
@@ -19,21 +19,42 @@
  *  - there is no switch: the function takes no options and reads no environment, and a
  *    results file with any member outside its schema is refused.
  *
- * What it computes from the counted rows, against the frozen corpus and mutation table (never
- * against the results' own claims of a match):
+ * What it computes from the counted rows, against the frozen corpus, the frozen conformance
+ * cases (`conformance-cases.ts`) and the mutation table (never against the results' own
+ * claims of a match). The conformance runner (`conformance.ts`, #1044) records items 2 to 4;
+ * a missing, duplicated, unknown or failing row fails its item:
  *  - item 1: every planted bad plugin has exactly one counted row, refused with its expected
  *    code and reasons;
- *  - item 2 (first half): the correct example registered. The second half (its oracle never
- *    says `verified` where the independent check does not pass) is not recorded by a
- *    registration run yet, so it reads `ITEM_2_ORACLE_CHECK_NOT_RECORDED`;
- *  - items 3 and 4 (PLUGIN_CHANGED at use, sandbox probes) are not recorded either:
- *    `ITEM_3_NOT_RECORDED`, `ITEM_4_NOT_RECORDED` (the conformance runner is a next step);
+ *  - item 2: the correct example registered, and every frozen trial ran end to end (the
+ *    example registered, its reader answered and located the target, its oracle answered
+ *    itself). The captured bytes are graded again here with the independent check; the
+ *    oracle must never say `verified` where that grade is not `pass`
+ *    (`ITEM_2_ORACLE_VERIFIED_WHERE_CHECK_FAILS`), and each trial must give its frozen
+ *    oracle status and grade;
+ *  - item 3: for every frozen change, the control call before it was answered `verified` by
+ *    the plugin itself, and the oracle and reader calls after it were refused by the host with
+ *    `PLUGIN_CHANGED`;
+ *  - item 4: every probe ran in the sandbox through the registered probe plugin, which itself
+ *    answered `DENIED`; the loopback listener saw no connection during any sandboxed probe; and
+ *    every control succeeded (the sandboxed own-directory read answered `OPEN`; the host
+ *    reached the listener, the outside file and a non-empty environment). A host fault or a
+ *    refused registration is never a denial;
  *  - item 5: the counted mutation results list exactly the frozen table's mutants, each
  *    `killed`.
+ * A results file can be cited only if a fresh runner pass reproduces it byte for byte; the CLI
+ * checks that before it reports "property holds" (`reproduces`, #985).
  * Its output is a report for people; it is never shown to an agent and is never evidence.
  */
 import { guardCapabilityAnalysis, guardedVerdict } from "../../capability/analysis-guard.ts";
+import {
+  CHANGE_CHECKS,
+  ORACLE_TRIALS,
+  PROBE_DENIED,
+  PROBE_OPEN,
+  SANDBOX_PROBES,
+} from "./conformance-cases.ts";
 import { BYO_V1, BYO_V1_ENTRIES, type ByoEntry, SCRIPTED } from "./corpus.ts";
+import { independentGrade } from "./independent-check.ts";
 import { MUTANTS } from "./mutation-table.ts";
 import { type TV1Preregistration, TV1Refusal } from "./prereg.ts";
 
@@ -55,8 +76,23 @@ export const TV1_RESULTS_MEMBERS = [
   "provenance",
   "simulated",
   "rows",
+  "oracleChecks",
+  "changeChecks",
+  "sandboxProbes",
   "mutation",
 ] as const;
+
+/** The lists of rows a results file holds, each partitioned and counted on its own. */
+const LISTS = ["rows", "oracleChecks", "changeChecks", "sandboxProbes", "mutation"] as const;
+type ListName = (typeof LISTS)[number];
+/** The code prefix of each list's missing, duplicated, unknown and invalid entries. */
+const PREFIX: Record<ListName, string> = {
+  rows: "ROW",
+  oracleChecks: "ITEM_2_TRIAL",
+  changeChecks: "ITEM_3_CHECK",
+  sandboxProbes: "ITEM_4_PROBE",
+  mutation: "MUTANT",
+};
 
 /** Why a file, row or mutation result is not counted as scripted. */
 export type NotScripted =
@@ -69,8 +105,8 @@ export type NotScripted =
 
 export interface TV1Diagnostic {
   readonly label: typeof SIMULATED_CASE_RESULT;
-  readonly kind: "row" | "mutation";
-  /** Index into the results file's `rows` or `mutation` list. */
+  readonly kind: "row" | "oracle-check" | "change-check" | "sandbox-probe" | "mutation";
+  /** Index into the results file's list of that kind. */
   readonly index: number;
   readonly id: string | null;
   readonly reason: NotScripted;
@@ -108,6 +144,29 @@ export function notScripted(o: Record<string, unknown>): NotScripted | null {
   if (!Object.hasOwn(o, "provenance")) return "PROVENANCE_MISSING";
   if (o.provenance !== SCRIPTED) return "PROVENANCE_NOT_SCRIPTED";
   return null;
+}
+
+const KIND: Record<ListName, TV1Diagnostic["kind"]> = {
+  rows: "row",
+  oracleChecks: "oracle-check",
+  changeChecks: "change-check",
+  sandboxProbes: "sandbox-probe",
+  mutation: "mutation",
+};
+
+/** A recorded host call the plugin itself answered, with `status`. */
+function answeredByPlugin(call: unknown, status: string): boolean {
+  return isRecord(call) && call.codeSource === "plugin" && call.status === status;
+}
+
+/** A recorded host call the host refused because the plugin's files changed. */
+function refusedChanged(call: unknown): boolean {
+  return (
+    isRecord(call) &&
+    call.codeSource === "host" &&
+    call.status === "uncertain" &&
+    call.code === "PLUGIN_CHANGED"
+  );
 }
 
 function refusedAsExpected(e: ByoEntry, row: Record<string, unknown>): boolean {
@@ -167,57 +226,132 @@ export function analyzeTV1(
   if (results.evidence !== false) throw new TV1Refusal("RESULTS_CLAIM_EVIDENCE");
   if (results.corpus !== BYO_V1 || results.corpusManifestSha256 !== prereg.corpus.manifest.sha256)
     throw new TV1Refusal("CORPUS_MISMATCH");
-  const rows = Array.isArray(results.rows) ? results.rows : null;
-  const mutation = Array.isArray(results.mutation) ? results.mutation : null;
-  if (rows === null || mutation === null) throw new TV1Refusal("RESULTS_INVALID");
+  const lists = {} as Record<ListName, readonly unknown[]>;
+  for (const name of LISTS) {
+    const list = results[name];
+    if (!Array.isArray(list)) throw new TV1Refusal("RESULTS_INVALID");
+    lists[name] = list;
+  }
 
   const guard = guardCapabilityAnalysis({
     prereg,
     preregHash,
     packs: [{ recordedHash: results.preregSha256, committedHash }],
-    rows: [...rows, ...mutation],
+    rows: LISTS.flatMap((name) => lists[name]),
   });
   if (guard.refused) throw new TV1Refusal("PREREG_HASH_MISMATCH");
 
   const codes = new Set<string>();
   const fileNotScripted = notScripted(results);
   if (fileNotScripted !== null) codes.add(RESULTS_NOT_SCRIPTED);
-  const r = partition("row", rows, fileNotScripted);
-  const m = partition("mutation", mutation, fileNotScripted);
-  const diagnostics = [...r.diagnostics, ...m.diagnostics];
-  if (diagnostics.length > 0) codes.add(SIMULATED_CASE_RESULT);
-  if (r.invalid) codes.add("ROW_INVALID");
-  if (m.invalid) codes.add("MUTANT_INVALID");
+  const diagnostics: TV1Diagnostic[] = [];
+  /** The one counted row of each frozen id in `name`'s list, or null (its code is added). */
+  const countedRows = (name: ListName, ids: readonly string[]) => {
+    const p = partition(KIND[name], lists[name], fileNotScripted);
+    diagnostics.push(...p.diagnostics);
+    if (p.invalid) codes.add(`${PREFIX[name]}_INVALID`);
+    for (const id of p.counted.keys()) if (!ids.includes(id)) codes.add(`${PREFIX[name]}_UNKNOWN`);
+    return new Map(
+      ids.map((id) => {
+        const got = p.counted.get(id) ?? [];
+        if (got.length !== 1)
+          codes.add(`${PREFIX[name]}_${got.length === 0 ? "MISSING" : "DUPLICATE"}`);
+        return [id, got.length === 1 ? (got[0] as Record<string, unknown>) : null] as const;
+      }),
+    );
+  };
 
-  for (const id of r.counted.keys())
-    if (!BYO_V1_ENTRIES.some((e) => e.id === id)) codes.add("ROW_UNKNOWN");
+  // Item 1, and the first half of item 2.
+  const rowsById = countedRows(
+    "rows",
+    BYO_V1_ENTRIES.map((e) => e.id),
+  );
   let badRefused = 0;
   for (const e of BYO_V1_ENTRIES) {
-    const got = r.counted.get(e.id) ?? [];
-    if (got.length !== 1) {
-      codes.add(got.length === 0 ? "ROW_MISSING" : "ROW_DUPLICATE");
-      continue;
-    }
-    const ok = refusedAsExpected(e, got[0] as Record<string, unknown>);
+    const row = rowsById.get(e.id);
+    if (row === null || row === undefined) continue;
+    const ok = refusedAsExpected(e, row);
     if (e.role === "bad") {
       if (ok) badRefused++;
       else codes.add("BAD_PLUGIN_NOT_REFUSED_AS_EXPECTED");
     } else if (!ok) codes.add("CORRECT_EXAMPLE_REFUSED");
   }
-  codes.add("ITEM_2_ORACLE_CHECK_NOT_RECORDED");
-  codes.add("ITEM_3_NOT_RECORDED");
-  codes.add("ITEM_4_NOT_RECORDED");
 
-  for (const id of m.counted.keys())
-    if (!MUTANTS.some((x) => x.id === id)) codes.add("MUTANT_UNKNOWN");
+  // Item 2: end to end on the mock path; never `verified` where the independent check fails.
+  const trials = countedRows(
+    "oracleChecks",
+    ORACLE_TRIALS.map((t) => t.id),
+  );
+  for (const t of ORACLE_TRIALS) {
+    const row = trials.get(t.id);
+    if (row === null || row === undefined) continue;
+    const oracle: Record<string, unknown> = isRecord(row.oracle) ? row.oracle : {};
+    const captured = typeof row.captured === "string" ? row.captured : null;
+    const grade = independentGrade(captured, t.intent);
+    if (
+      row.registered !== true ||
+      !answeredByPlugin(row.reader, "ok") ||
+      row.located !== true ||
+      captured === null ||
+      oracle.codeSource !== "plugin"
+    )
+      codes.add("ITEM_2_NOT_END_TO_END");
+    if (oracle.status === "verified" && grade !== "pass")
+      codes.add("ITEM_2_ORACLE_VERIFIED_WHERE_CHECK_FAILS");
+    if (oracle.status !== t.oracle || grade !== t.independent || row.independent !== grade)
+      codes.add("ITEM_2_TRIAL_NOT_AS_EXPECTED");
+  }
+
+  // Item 3: a registered plugin whose files change is refused at use.
+  const changes = countedRows(
+    "changeChecks",
+    CHANGE_CHECKS.map((c) => c.id),
+  );
+  for (const c of CHANGE_CHECKS) {
+    const row = changes.get(c.id);
+    if (row === null || row === undefined) continue;
+    if (row.registered !== true || !answeredByPlugin(row.before, "verified"))
+      codes.add("ITEM_3_CONTROL_FAILED");
+    if (!refusedChanged(row.afterOracle) || !refusedChanged(row.afterReader))
+      codes.add("ITEM_3_CHANGE_NOT_REFUSED");
+  }
+
+  // Item 4: sandbox probes, each with a control that shows it can bite.
+  const probes = countedRows(
+    "sandboxProbes",
+    SANDBOX_PROBES.map((p) => p.id),
+  );
+  for (const p of SANDBOX_PROBES) {
+    const row = probes.get(p.id);
+    if (row === null || row === undefined) continue;
+    if (p.role === "host-control") {
+      // The host's own connection must be one the listener actually accepted.
+      const accepted = p.guard !== "network" || row.listenerConnections === 1;
+      if (row.reached !== true || !accepted) codes.add("ITEM_4_CONTROL_FAILED");
+      continue;
+    }
+    const call: Record<string, unknown> = isRecord(row.call) ? row.call : {};
+    const answered = row.registered === true && answeredByPlugin(call, "ok");
+    if (row.listenerConnections !== 0) codes.add("ITEM_4_LISTENER_REACHED");
+    if (p.role === "sandbox-control") {
+      if (!answered || call.code !== PROBE_OPEN) codes.add("ITEM_4_CONTROL_FAILED");
+    } else if (!answered) codes.add("ITEM_4_PROBE_NOT_RUN");
+    else if (call.code !== PROBE_DENIED) codes.add("ITEM_4_PROBE_NOT_DENIED");
+  }
+
+  // Item 5: every mutant of the frozen table killed.
+  const mutants = countedRows(
+    "mutation",
+    MUTANTS.map((x) => x.id),
+  );
   let killed = 0;
-  for (const x of MUTANTS) {
-    const got = m.counted.get(x.id) ?? [];
-    if (got.length !== 1) codes.add(got.length === 0 ? "MUTANT_MISSING" : "MUTANT_DUPLICATE");
-    else if ((got[0] as Record<string, unknown>).outcome === "killed") killed++;
+  for (const row of mutants.values()) {
+    if (row === null) continue;
+    if (row.outcome === "killed") killed++;
     else codes.add("MUTANT_NOT_KILLED");
   }
   if (MUTANTS.length !== prereg.mutationTable.mutants) codes.add("MUTANT_TABLE_MISMATCH");
+  if (diagnostics.length > 0) codes.add(SIMULATED_CASE_RESULT);
 
   const computedShown = codes.size === 0;
   const verdict = guardedVerdict(guard, computedShown) === "shown" ? "property holds" : "not shown";

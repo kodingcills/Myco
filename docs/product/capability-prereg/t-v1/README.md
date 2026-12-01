@@ -10,6 +10,7 @@ Status: **draft** (#861). The byo-v1 corpus and the mutation table are frozen. T
 | Corpus | `byo-v1` in [`benchmark/plugins/byo-v1/`](../../../../benchmark/plugins/byo-v1/README.md): 11 planted bad plugins and the correct example (csv-ledger), with the manifest SHA-256 |
 | Mutation table (bar item 5) | `src/plugins/byo-v1/mutation-table.ts` (16 mutants over the six guards item 5 names) and its proof `scripts/byo-v1-mutation-proof.ts`, each with its SHA-256 |
 | Analysis | `scripts/t-v1-analysis.ts` and its modules, including the shared capability-analysis guard (`src/capability/analysis-guard.ts`), each with its SHA-256 |
+| Conformance runner (#1044) | `scripts/t-v1-conformance.ts` and its modules (the runner, its frozen cases, the independent check, the probe plugin, the mutation proof), each with its SHA-256 |
 | Seeds | none: registration has no randomness (fixed host corruption offsets, corpus order) |
 | Lead rulings | `leadRulings` (the property-vs-simulated ruling of 2026-11-29) and `leadRulingPending` |
 | Pre-registration hash | `preregSha256`: the SHA-256 of the canonical JSON (sorted keys, no whitespace) of `preregistration` |
@@ -20,12 +21,16 @@ Status: **draft** (#861). The byo-v1 corpus and the mutation table are frozen. T
 npx tsx scripts/t-v1-freeze.ts --check            # prereg.json matches the tree
 npx tsx scripts/byo-v1-freeze.ts --check          # the corpus manifest matches the tree
 npx tsx scripts/byo-v1-mutation-proof.ts          # bar item 5: every mutant killed by its named test
+npx tsx scripts/t-v1-conformance.ts --out <t-v1-results.json>    # one full pass, items 1 to 5
+npx tsx scripts/t-v1-conformance.ts --check <t-v1-results.json>  # a fresh pass reproduces the file?
 npx tsx scripts/t-v1-analysis.ts --results <t-v1-results.json>
 ```
 
+The conformance runner is the one writer of results files. It registers byo-v1 through the unchanged `registerPlugin` (item 1), runs the correct example end to end on the mock path over the frozen trials (item 2: the analysis grades each captured save again with an independent check that imports nothing from the plugin), edits a registered copy of the example (item 3), runs the sandbox probes through a registered probe plugin against a loopback listener, a file outside the plugin, a repo file and the environment, each with a control that shows it can bite (item 4), and runs the mutation proof (item 5). Every row is a step it executed, stamped `provenance: "scripted"`, `simulated: false`. A failure of the runner itself is a harness fault that stops the pass and is never an outcome; a refused registration never reads as a pass. The mutation proof counts a kill only when the named test passed on the clean tree and under a null mutant (bytes changed, behaviour unchanged), so a setup refusal or a hash pin is never a kill. The output holds no time, path, port or host name, so a fresh pass reproduces it byte for byte. The runner runs the mutation proof, which edits `src/plugins` in place: run it on a quiet tree.
+
 The analysis exits 0 for "property holds", 1 for "not shown" (the report gives the codes) and 2 when the input is refused. It refuses a pack whose pre-registration hash is not this file's, or whose commit does not hold this file (the shared guard), results from another corpus, and results that claim to be evidence. It recomputes every row against the frozen expectations; a row's own `matches` is never trusted.
 
-While `leadRulingPending` or `pending` lists anything, the analysis never reads "property holds" (`LEAD_RULING_PENDING`).
+While `leadRulingPending` or `pending` lists anything, the analysis never reads "property holds" (`LEAD_RULING_PENDING`). Items 2 to 4 are read from the rows the runner records; a missing, duplicated, unknown or failing row fails its item (`ITEM_2_*`, `ITEM_3_*`, `ITEM_4_*`). Before the CLI reports "property holds", it runs a fresh conformance pass and refuses the file with `RESULTS_NOT_REPRODUCED` unless the bytes are identical: the scripted markers are labels inside the file, so a hand-written file with the same labels can never be cited.
 
 The analysis fails closed on simulation, on its own and whatever the shared guard does with an absent marker. A row (or a mutation result) counts toward any bar item, item 1 included, only when the results file and the row each carry `provenance: "scripted"` and `simulated: false` as own members. Anything else makes it a `SIMULATED_CASE_RESULT` diagnostic: the report lists it with its reason (`SIMULATED`, `SIMULATED_MARKER_MISSING`, `SIMULATED_MARKER_MALFORMED`, `PROVENANCE_MISSING`, `PROVENANCE_NOT_SCRIPTED`, or `FILE_NOT_SCRIPTED` when the file itself is not a scripted run), it adds to no count, and the verdict reads "not shown". A file that is not a scripted run also reads `RESULTS_NOT_SCRIPTED`. There is no switch: the analysis takes no option and reads no environment variable, the command takes only `--results <path>`, and a results file with a member outside its schema is refused.
 
@@ -38,9 +43,9 @@ The analysis fails closed on simulation, on its own and whatever the shared guar
 - Ratification of T's registration bar itself.
 - Proposed here: crash-as-catch is planted twice (a crash and a timeout), so the bad-plugin count is 11.
 
-## Not built yet
+## No results file yet
 
-The **conformance runner**: it registers byo-v1, runs the item 2 independent check, the item 3 edit and the item 4 sandbox probes, and writes the results file with the mutation proof's outcomes. Until it records items 2 to 4, the analysis reads `ITEM_2_ORACLE_CHECK_NOT_RECORDED`, `ITEM_3_NOT_RECORDED` and `ITEM_4_NOT_RECORDED`. The same properties are already tested in CI (`test/plugins/byo-v1-corpus.test.ts`, `test/plugins/sandbox.test.ts`, `test/plugins/csv-ledger-e2e.test.ts`). While no run data references t-v1, it may be re-hashed in place; after the first committed run, any change is t-v2.
+No results file is committed until the lead ratifies T's bar and t-v1 is re-frozen (#876). While no run data references t-v1, it may be re-hashed in place; after the first committed run, any change is t-v2.
 
 ## Not pre-registered here
 

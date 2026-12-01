@@ -10,15 +10,15 @@
  *    expectations, and never reads "property holds" while anything is pending;
  *  - ruling item 5: only a positive scripted provenance on both the file and the row counts.
  *    A missing, false, malformed or disagreeing marker is a SIMULATED_CASE_RESULT diagnostic,
- *    and no option, flag, environment variable or configuration changes that. Each of these
- *    tests asserts a blocking code other than the hard-coded ITEM_*_NOT_RECORDED ones, so it
- *    keeps holding once the conformance runner records items 2 to 4.
+ *    and no option, flag, environment variable or configuration changes that.
+ * Items 2 to 4 are read from the rows the conformance runner records (#1044); their own
+ * tests are in `t-v1-conformance.test.ts`.
  */
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { analyzeTV1, TV1_RESULTS_SCHEMA } from "../../src/plugins/byo-v1/analysis.ts";
+import { analyzeTV1 } from "../../src/plugins/byo-v1/analysis.ts";
 import { BYO_V1_ENTRIES } from "../../src/plugins/byo-v1/corpus.ts";
 import { MUTANTS } from "../../src/plugins/byo-v1/mutation-table.ts";
 import {
@@ -33,6 +33,7 @@ import {
   tv1PreregSha256,
 } from "../../src/plugins/byo-v1/prereg.ts";
 import { cleanupPlugins, tempDir } from "./helpers.ts";
+import { goodResults as fixture, LIST_SIZES, type Rec, SCRIPTED_MARKER } from "./t-v1-fixtures.ts";
 
 afterAll(cleanupPlugins);
 
@@ -40,39 +41,14 @@ const ROOT = resolve(import.meta.dirname, "..", "..");
 const { file, hash } = loadTV1Prereg(ROOT);
 const P = file.preregistration;
 
-const SCRIPTED_MARKER = { provenance: "scripted", simulated: false } as const;
-
 /** A results file from a scripted run that matches every frozen expectation. */
-function goodResults(): Record<string, unknown> {
-  return {
-    schema: TV1_RESULTS_SCHEMA,
-    preregSha256: hash,
-    corpus: "byo-v1",
-    corpusManifestSha256: P.corpus.manifest.sha256,
-    evidence: false,
-    ...SCRIPTED_MARKER,
-    rows: BYO_V1_ENTRIES.map((e) => ({
-      id: e.id,
-      role: e.role,
-      registered: e.expected.ok,
-      code: e.expected.ok ? null : e.expected.code,
-      reasons: e.expected.ok ? [] : [...e.expected.reasons],
-      matches: true,
-      ...SCRIPTED_MARKER,
-    })),
-    mutation: MUTANTS.map((m) => ({ id: m.id, outcome: "killed", ...SCRIPTED_MARKER })),
-  };
-}
+const goodResults = (): Rec => fixture(hash, P.corpus.manifest.sha256);
 
-/** The codes `analyzeTV1` hard-codes until the conformance runner records items 2 to 4. */
-const UNRECORDED = [
-  "ITEM_2_ORACLE_CHECK_NOT_RECORDED",
-  "ITEM_3_NOT_RECORDED",
-  "ITEM_4_NOT_RECORDED",
-] as const;
-/** The codes that would still block once those three lines are gone. */
-const blocking = (codes: readonly string[]) =>
-  codes.filter((c) => !(UNRECORDED as readonly string[]).includes(c));
+/**
+ * The codes that block the verdict. Items 2 to 4 are now read from recorded rows (#1044), so
+ * no code is hard-coded any more and every code blocks.
+ */
+const blocking = (codes: readonly string[]) => [...codes];
 
 const analyze = (results: unknown, committed: string | null = hash, prereg = P, h = hash) =>
   analyzeTV1(prereg, h, results, committed);
@@ -210,7 +186,6 @@ const analyzeSettled = (res: Record<string, unknown>, prereg = SETTLED) => {
   return analyzeTV1(prereg, h, { ...res, preregSha256: h }, h);
 };
 
-type Rec = Record<string, unknown>;
 const mapRows = (res: Rec, f: (r: Rec) => Rec): Rec => ({
   ...res,
   rows: (res.rows as Rec[]).map(f),
@@ -230,18 +205,18 @@ describe("t-v1 analysis", () => {
     expect(r.diagnostics).toEqual([]);
     expect(r.counts).toEqual({ badRefused: 11, bad: 11, killed: MUTANTS.length });
     expect(r.guard.code).toBe("LEAD_RULING_PENDING");
-    expect(r.codes).toEqual([...UNRECORDED, "LEAD_RULING_PENDING"]);
+    // Only the pending ratification blocks: items 2 to 4 are read from the recorded rows.
+    expect(r.codes).toEqual(["LEAD_RULING_PENDING"]);
     expect(r.evidence).toBe(false);
   });
 
-  it("with nothing pending, scripted rows leave only the unrecorded items blocking (control)", () => {
+  it("with nothing pending, scripted rows matching every expectation read 'property holds' (control)", () => {
     const r = analyzeSettled(goodResults());
     expect(r.guard.code).toBe("OK");
-    expect(r.verdict).toBe("not shown");
-    expect(r.codes).toEqual([...UNRECORDED]);
-    // Nothing else blocks: once items 2 to 4 are recorded, these rows would hold. So each
-    // forged case below is "not shown" because of its own blocking code, not these three.
-    expect(blocking(r.codes)).toEqual([]);
+    expect(r.verdict).toBe("property holds");
+    // Nothing blocks, so each forged case below is "not shown" because of its own code.
+    expect(r.codes).toEqual([]);
+    expect(r.diagnostics).toEqual([]);
     expect(r.counts).toEqual({ badRefused: 11, bad: 11, killed: MUTANTS.length });
   });
 
@@ -483,7 +458,9 @@ describe("t-v1 analysis: a simulated row never counts (lead ruling 2026-11-29, i
       const r = analyzeSettled(forge(goodResults()));
       expect(r.verdict).toBe("not shown");
       expect(blocking(r.codes)).toContain("SIMULATED_CASE_RESULT");
-      const n = scope === "rows" ? N_ROWS : scope === "mutation" ? N_MUT : N_ROWS + N_MUT;
+      // A file that is not scripted makes every entry of every list a diagnostic.
+      const all = Object.values(LIST_SIZES).reduce((a, b) => a + b, 0);
+      const n = scope === "rows" ? N_ROWS : scope === "mutation" ? N_MUT : all;
       expect(r.diagnostics).toHaveLength(n);
       for (const d of r.diagnostics) {
         expect(d.label).toBe("SIMULATED_CASE_RESULT");

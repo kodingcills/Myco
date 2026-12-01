@@ -81,6 +81,8 @@ export interface TV1Preregistration {
     readonly mutants: number;
   };
   readonly analysis: { readonly script: PinnedFile; readonly modules: readonly PinnedFile[] };
+  /** The conformance runner (#1044): the one writer of t-v1 results files. */
+  readonly conformance: { readonly script: PinnedFile; readonly modules: readonly PinnedFile[] };
   readonly leadRulingPending: readonly string[];
   readonly [k: string]: unknown;
 }
@@ -99,6 +101,8 @@ export function pinnedFiles(p: TV1Preregistration): PinnedFile[] {
     p.mutationTable.proof,
     p.analysis.script,
     ...p.analysis.modules,
+    p.conformance.script,
+    ...p.conformance.modules,
   ];
 }
 

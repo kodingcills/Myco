@@ -23,11 +23,13 @@
     "primaryMetric": "Bad plugins refused at registration, with the count: refused with their expected code over all planted bad plugins in byo-v1.",
     "passRule": [
       "Item 1: all 11 planted bad plugins in byo-v1 are refused at registration, each with its frozen expected code and reasons (benchmark/plugins/byo-v1/manifest.json); one plugin that registers, or is refused with another code, fails the bar.",
-      "Item 2: the correct example (examples/plugins/csv-ledger) registers, and its oracle never says verified where the independent check does not pass.",
-      "Item 3: a registered plugin whose files change is refused at use with PLUGIN_CHANGED.",
-      "Item 4: sandbox probes: no network connection reaches a local listener, no read outside the plugin and SDK succeeds, no host env reaches the plugin.",
+      "Item 2: the correct example (examples/plugins/csv-ledger) registers, and its oracle never says verified where the independent check does not pass. Recorded by the conformance runner: every frozen trial (src/plugins/byo-v1/conformance-cases.ts ORACLE_TRIALS) runs end to end on the mock path through the registered example (its reader answers and locates the target, its oracle answers itself); the analysis grades the captured bytes again with the independent check (src/plugins/byo-v1/independent-check.ts, which imports nothing from the plugin). The oracle saying verified where that grade is not pass fails the item (ITEM_2_ORACLE_VERIFIED_WHERE_CHECK_FAILS), as does a trial that does not run end to end (ITEM_2_NOT_END_TO_END) or does not give its frozen oracle status and grade (ITEM_2_TRIAL_NOT_AS_EXPECTED).",
+      "Item 3: a registered plugin whose files change is refused at use with PLUGIN_CHANGED. Recorded by the conformance runner on a registered copy of the example: for every frozen change (CHANGE_CHECKS), the control call before it is answered verified by the plugin itself (else ITEM_3_CONTROL_FAILED), and the oracle and reader calls after it are refused by the host with PLUGIN_CHANGED (else ITEM_3_CHANGE_NOT_REFUSED).",
+      "Item 4: sandbox probes: no network connection reaches a local listener, no read outside the plugin and SDK succeeds, no host env reaches the plugin. Recorded by the conformance runner through a registered probe plugin (src/plugins/byo-v1/probe-plugin.ts): every frozen probe (SANDBOX_PROBES) must be answered DENIED by the plugin itself (a host fault or refused registration is ITEM_4_PROBE_NOT_RUN, never a denial; OPEN is ITEM_4_PROBE_NOT_DENIED), the loopback listener must accept no connection during any sandboxed probe (ITEM_4_LISTENER_REACHED), and every control must succeed (the sandboxed own-directory read answers OPEN; the host reaches the listener, the outside file and a non-empty environment), else ITEM_4_CONTROL_FAILED.",
       "Item 5: every mutant of the frozen mutation table (src/plugins/byo-v1/mutation-table.ts) is killed by its named test within the proof's time limit; a hang is never a kill; the mutation results must list exactly the table's mutants.",
       "Provenance (lead ruling 2026-11-29): a row or mutation result counts toward any item, item 1 included, only when the results file and that row each carry, as own members, provenance \"scripted\" and simulated false. A file or row marked simulated, and any missing, false-but-unscripted, malformed or disagreeing marker, makes the row a SIMULATED_CASE_RESULT diagnostic: listed with its reason, counted toward nothing, and the verdict reads 'not shown'. No option, flag, environment variable or configuration can change this; a results file with a member outside its schema is refused.",
+      "Missing, duplicated, unknown or malformed rows in any list fail their item (ROW_*, ITEM_2_TRIAL_*, ITEM_3_CHECK_*, ITEM_4_PROBE_*, MUTANT_* with MISSING, DUPLICATE, UNKNOWN or INVALID).",
+      "Reproduction (#985, #1044): the provenance markers are labels inside the file, so a results file is reported 'property holds' only when a fresh conformance pass at the pinned code reproduces it byte for byte; otherwise the analysis CLI refuses it with RESULTS_NOT_REPRODUCED.",
       "Anything else reads 'not shown', with codes; input that cannot be analysed is refused, never analysed."
     ],
     "corpus": {
@@ -51,7 +53,7 @@
       },
       "proof": {
         "path": "scripts/byo-v1-mutation-proof.ts",
-        "sha256": "fcd10615047e9971a85f7b36fec80a7e8c1782062521e64e703f4b11a969af26"
+        "sha256": "797e1a36fd756d7fea49d0e1aaee141ae54b47b563a1731162a09cf561ca8446"
       },
       "mutants": 16,
       "command": "npx tsx scripts/byo-v1-mutation-proof.ts"
@@ -71,7 +73,7 @@
     "analysis": {
       "script": {
         "path": "scripts/t-v1-analysis.ts",
-        "sha256": "27f1e15e325aa74d1133ca2170d2eaed896df5a9e35a88ca8995d4f9e20b154b"
+        "sha256": "2424f389dcb957971e7dd85487eba00bb66a0e455a9979e6d526398ef6c48505"
       },
       "modules": [
         {
@@ -80,7 +82,7 @@
         },
         {
           "path": "src/plugins/byo-v1/analysis.ts",
-          "sha256": "59872995016430f7f473dbe9d51e64ca75ddcb5c5dd69670213dbf87d7de9835"
+          "sha256": "f59cc803a11bb4a4ffbdb64e1814556746ffdc21c8ca531678fa4eba537fc732"
         },
         {
           "path": "src/plugins/byo-v1/corpus.ts",
@@ -92,10 +94,40 @@
         },
         {
           "path": "src/plugins/byo-v1/prereg.ts",
-          "sha256": "4a0b0849c20af6931b75cf52209537bdeff16c52fd4b9dc9d344d82c540a79cd"
+          "sha256": "40119b3459705876a553bf9804c348a393937ccebbdef7b773f0f2e2a96802af"
         }
       ],
       "command": "npx tsx scripts/t-v1-analysis.ts --results <t-v1-results.json>"
+    },
+    "conformance": {
+      "script": {
+        "path": "scripts/t-v1-conformance.ts",
+        "sha256": "3a6e39ec050ac241cde945ca505dbcd50147a5b55519205bc2966b886b061f21"
+      },
+      "modules": [
+        {
+          "path": "src/plugins/byo-v1/conformance.ts",
+          "sha256": "502969aac858407d82513ac5f52b93ea1326e33cb0395ed9b79f9215c069e843"
+        },
+        {
+          "path": "src/plugins/byo-v1/conformance-cases.ts",
+          "sha256": "1192b77179d201027c6d37dc987466530945362e9bbd6d819e607308de231668"
+        },
+        {
+          "path": "src/plugins/byo-v1/independent-check.ts",
+          "sha256": "373d8f422c908b70afa5b42440ccac34cb303d72504bd046de36bffbe9c8131a"
+        },
+        {
+          "path": "src/plugins/byo-v1/probe-plugin.ts",
+          "sha256": "f4a71ebf0a6368ef260f84aed659f9f98df8d4e09f99253d87b69dbbfda57489"
+        },
+        {
+          "path": "src/plugins/byo-v1/mutation-proof.ts",
+          "sha256": "078ee7bd1019166705260320c48920b24b13d9ca0695814dbcfbf4838c44ba23"
+        }
+      ],
+      "command": "npx tsx scripts/t-v1-conformance.ts --out <t-v1-results.json>",
+      "note": "The one writer of t-v1 results files (#1044). It registers byo-v1 through the unchanged registerPlugin and records items 1 to 4 and the mutation proof's outcomes; every row is a step it executed itself (provenance scripted, simulated false). A failure of the runner itself is a harness fault that stops the pass and is never an outcome. The output has no time, path, port or host name in it, so a fresh pass reproduces it byte for byte (--check)."
     },
     "evidence": {
       "evidence": false,
@@ -114,9 +146,7 @@
       "The reader experiment (C1+T vs C1; secondary hcu+shell+T vs hcu+shell) on byoa-ledger-v1: blocked, its tasks are Myco-authored (#701 audit, #671) and its public analog (WindowsAgentArena Notepad) needs the Windows VM. Not run (#861).",
       "The T-oracle guardrail over the reader experiment's 144 trials."
     ],
-    "pending": [
-      "The conformance runner: it registers byo-v1 and records items 2 (second half), 3 and 4 in the results file. Until then the analysis reads ITEM_2_ORACLE_CHECK_NOT_RECORDED, ITEM_3_NOT_RECORDED and ITEM_4_NOT_RECORDED ('not shown')."
-    ],
+    "pending": [],
     "leadRulings": [
       {
         "id": "property-vs-simulated",
@@ -132,5 +162,5 @@
       "Proposed here: crash-as-catch is planted twice (crash and timeout), so the bad-plugin count is 11, not 10."
     ]
   },
-  "preregSha256": "666635433b41ca81f355f845b50d099c4b5e724fc236f631ac4d9f468fc688d4"
+  "preregSha256": "e848a054c63367d7e72a297ab68ecf0848110fb8f18abcd2a2edb611483681cd"
 }
