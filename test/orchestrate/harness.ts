@@ -43,7 +43,7 @@ export const LIMITS = {
   maxDepth: 3,
   maxConcurrentDesktops: 4,
   maxSpawnsPerPlanner: 8,
-  maxTotalSpawns: 32,
+  maxTotalSpawns: 24,
 } as const;
 
 /** What a scripted worker does. */

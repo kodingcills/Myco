@@ -48,21 +48,28 @@ recorded tree. Spawn before you return.
 required and must be a positive integer no larger than its absolute ceiling; unknown fields
 are refused. There is no "unlimited", and no huge value makes a cap effectively unbounded.
 
-The ceilings are defined in one place, `LIMIT_CEILINGS` in `src/orchestrate/limits.ts`, at 10x
-the frozen v-v1 values. They are PROPOSED, pending the lead's confirmation:
+The ceilings are defined in one place, `LIMIT_CEILINGS` in `src/orchestrate/limits.ts`. They are
+the lead's ruled values (comment 7281516885 on #866, 2026-11-30). Against the frozen v-v1 values,
+the token, cost, price and wall ceilings are 10x. The four structural ceilings (depth, desktops,
+spawns per planner, total spawns) are 2x: depth and desktop fan-out are the runaway risk, and
+nothing in M2 needs more than twice v-v1.
 
-| Limit | Ceiling | v-v1 value |
-|---|---|---|
-| `maxTotalTokens` | 4 000 000 | 400 000 |
-| `maxTokensPerWorker` | 800 000 | 80 000 |
-| `maxEstimatedCostMicroUsd` | 40 000 000 | 4 000 000 |
-| `estimateMicroUsdPerMInputTokens` | 20 000 000 | 2 000 000 |
-| `estimateMicroUsdPerMOutputTokens` | 100 000 000 | 10 000 000 |
-| `maxWallMs` | 18 000 000 (5 h) | 1 800 000 |
-| `maxDepth` | 20 | 2 |
-| `maxConcurrentDesktops` | 40 | 4 |
-| `maxSpawnsPerPlanner` | 80 | 8 |
-| `maxTotalSpawns` | 120 | 12 |
+| Limit | Ceiling | v-v1 value | Ceiling / v-v1 |
+|---|---|---|---|
+| `maxTotalTokens` | 4 000 000 | 400 000 | 10x |
+| `maxTokensPerWorker` | 800 000 | 80 000 | 10x |
+| `maxEstimatedCostMicroUsd` | 40 000 000 | 4 000 000 | 10x |
+| `estimateMicroUsdPerMInputTokens` | 20 000 000 | 2 000 000 | 10x |
+| `estimateMicroUsdPerMOutputTokens` | 100 000 000 | 10 000 000 | 10x |
+| `maxWallMs` | 18 000 000 (5 h) | 1 800 000 | 10x |
+| `maxDepth` | 4 | 2 | 2x |
+| `maxConcurrentDesktops` | 8 | 4 | 2x |
+| `maxSpawnsPerPlanner` | 16 | 8 | 2x |
+| `maxTotalSpawns` | 24 | 12 | 2x |
+
+Any real run above these ceilings needs a lead ruling. Any run whose real spend exceeds the
+approved caps needs Tiffany. A test pins each ceiling's exact value, and another checks this
+table against `LIMIT_CEILINGS`.
 
 `maxWallMs` stays far below 24 h and below `setTimeout`'s 2^31-1 ms limit, so the wall timer is
 always armed with the real budget; a value above the ceiling is refused at construction, before
@@ -200,6 +207,30 @@ assertion, never by a hang. All of it is $0: mock transport, mock desktop, no mo
 | V-M51 | halt before launch (never metered, so never zero usage) | `orchestrator.ts` `#runWorker`: a worker halted before launch reports zero usage | halted before launch, settled before run end: the worker's own verdict row says killed with no usage, and it is counted unmetered with a null cost, never zero usage (mock and live) |
 | V-M52 | halt before launch (a halt, not an isolation failure) | `orchestrator.ts` `#runWorker`: a halt before launch is treated as an isolation failure | halted before launch, settled before run end: the worker's own verdict row says killed with no usage, and it is counted unmetered with a null cost, never zero usage (mock and live) |
 | V-M53 | kill file not the ledger | `orchestrator.ts` `mandatoryKillFile`: drop the ledger-path check | kill file is not the ledger: construction refuses a killSwitchFile that resolves to the ledger path (mock and live) |
+| V-M54 | ruled ceiling value (maxTotalTokens -1) | `limits.ts` `LIMIT_CEILINGS`: 4 000 000 → 3 999 999 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M55 | ruled ceiling value (maxTotalTokens +1) | `limits.ts` `LIMIT_CEILINGS`: 4 000 000 → 4 000 001 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M56 | ruled ceiling value (maxTokensPerWorker -1) | `limits.ts` `LIMIT_CEILINGS`: 800 000 → 799 999 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M57 | ruled ceiling value (maxTokensPerWorker +1) | `limits.ts` `LIMIT_CEILINGS`: 800 000 → 800 001 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M58 | ruled ceiling value (maxEstimatedCostMicroUsd -1) | `limits.ts` `LIMIT_CEILINGS`: 40 000 000 → 39 999 999 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M59 | ruled ceiling value (maxEstimatedCostMicroUsd +1) | `limits.ts` `LIMIT_CEILINGS`: 40 000 000 → 40 000 001 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M60 | ruled ceiling value (estimateMicroUsdPerMInputTokens -1) | `limits.ts` `LIMIT_CEILINGS`: 20 000 000 → 19 999 999 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M61 | ruled ceiling value (estimateMicroUsdPerMInputTokens +1) | `limits.ts` `LIMIT_CEILINGS`: 20 000 000 → 20 000 001 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M62 | ruled ceiling value (estimateMicroUsdPerMOutputTokens -1) | `limits.ts` `LIMIT_CEILINGS`: 100 000 000 → 99 999 999 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M63 | ruled ceiling value (estimateMicroUsdPerMOutputTokens +1) | `limits.ts` `LIMIT_CEILINGS`: 100 000 000 → 100 000 001 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M64 | ruled ceiling value (maxWallMs -1) | `limits.ts` `LIMIT_CEILINGS`: 18 000 000 → 17 999 999 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M65 | ruled ceiling value (maxWallMs +1) | `limits.ts` `LIMIT_CEILINGS`: 18 000 000 → 18 000 001 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M66 | ruled ceiling value (maxDepth -1) | `limits.ts` `LIMIT_CEILINGS`: 4 → 3 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M67 | ruled ceiling value (maxDepth +1) | `limits.ts` `LIMIT_CEILINGS`: 4 → 5 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M68 | ruled ceiling value (maxConcurrentDesktops -1) | `limits.ts` `LIMIT_CEILINGS`: 8 → 7 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M69 | ruled ceiling value (maxConcurrentDesktops +1) | `limits.ts` `LIMIT_CEILINGS`: 8 → 9 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M70 | ruled ceiling value (maxSpawnsPerPlanner -1) | `limits.ts` `LIMIT_CEILINGS`: 16 → 15 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M71 | ruled ceiling value (maxSpawnsPerPlanner +1) | `limits.ts` `LIMIT_CEILINGS`: 16 → 17 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M72 | ruled ceiling value (maxTotalSpawns -1) | `limits.ts` `LIMIT_CEILINGS`: 24 → 23 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M73 | ruled ceiling value (maxTotalSpawns +1) | `limits.ts` `LIMIT_CEILINGS`: 24 → 25 | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M74 | ruled ceiling value (maxDepth back to 20) | `limits.ts` `LIMIT_CEILINGS`: 4 → 20, the proposed value the ruling replaced | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M75 | ruled ceiling value (maxConcurrentDesktops back to 40) | `limits.ts` `LIMIT_CEILINGS`: 8 → 40, the proposed value the ruling replaced | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M76 | ruled ceiling value (maxSpawnsPerPlanner back to 80) | `limits.ts` `LIMIT_CEILINGS`: 16 → 80, the proposed value the ruling replaced | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
+| V-M77 | ruled ceiling value (maxTotalSpawns back to 120) | `limits.ts` `LIMIT_CEILINGS`: 24 → 120, the proposed value the ruling replaced | ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it |
 
 A test checks that this table lists every mutant with its control and killing test.
 

@@ -117,8 +117,38 @@ function operatorWriteSeen(path: string): boolean {
   return existsSync(path);
 }
 
-/** The frozen v-v1 limits (the ceilings are at most 10x these). */
-function frozenV1Limits(): Record<string, number> {
+/**
+ * The lead's ruled ceilings (comment 7281516885 on #866, 2026-11-30), written out literally and
+ * never derived from `LIMIT_CEILINGS`, so a move of any ceiling in either direction fails a test.
+ */
+export const RULED_CEILINGS = {
+  maxTotalTokens: 4_000_000,
+  maxTokensPerWorker: 800_000,
+  maxEstimatedCostMicroUsd: 40_000_000,
+  estimateMicroUsdPerMInputTokens: 20_000_000,
+  estimateMicroUsdPerMOutputTokens: 100_000_000,
+  maxWallMs: 18_000_000,
+  maxDepth: 4,
+  maxConcurrentDesktops: 8,
+  maxSpawnsPerPlanner: 16,
+  maxTotalSpawns: 24,
+} as const;
+
+/** The four structural ceilings the ruling tightened, with the proposed values it replaced. */
+export const TIGHTENED_FROM = {
+  maxDepth: 20,
+  maxConcurrentDesktops: 40,
+  maxSpawnsPerPlanner: 80,
+  maxTotalSpawns: 120,
+} as const;
+
+/** `n` as it is written in `limits.ts` (underscore thousands separators). */
+export function sourceNumber(n: number): string {
+  return n.toLocaleString("en-US").replaceAll(",", "_");
+}
+
+/** The frozen v-v1 limits (the ceilings are 10x these, the four structural ones 2x). */
+export function frozenV1Limits(): Record<string, number> {
   const path = join(
     import.meta.dirname,
     "..",
@@ -805,12 +835,13 @@ export const SCENARIOS = {
       withEnv(async (env) => {
         const fields = Object.keys(LIMITS).filter((k) => k !== "version");
         expect(Object.keys(LIMIT_CEILINGS).sort()).toEqual([...fields].sort());
-        // Ceilings: at most 10x the frozen v-v1 values; wall time at most 24 h and below
-        // setTimeout's 2^31-1 ms limit.
+        // Ceilings: at most 10x the frozen v-v1 values, the four ruled structural ones at most
+        // 2x; wall time at most 24 h and below setTimeout's 2^31-1 ms limit.
         const v1 = frozenV1Limits();
         for (const field of fields) {
           const ceiling = LIMIT_CEILINGS[field as keyof typeof LIMIT_CEILINGS];
-          expect(ceiling, field).toBeLessThanOrEqual(10 * (v1[field] as number));
+          const factor = field in TIGHTENED_FROM ? 2 : 10;
+          expect(ceiling, field).toBeLessThanOrEqual(factor * (v1[field] as number));
         }
         expect(LIMIT_CEILINGS.maxWallMs).toBeLessThanOrEqual(24 * 3_600_000);
         expect(LIMIT_CEILINGS.maxWallMs).toBeLessThan(2 ** 31 - 1);
@@ -836,6 +867,26 @@ export const SCENARIOS = {
         } finally {
           timeout.mockRestore();
           interval.mockRestore();
+        }
+      }),
+  },
+  ceilingValues: {
+    name: "ruled ceiling values: each of the 10 limits accepts exactly its ruled ceiling and refuses one above it",
+    run: (ctor) =>
+      withEnv(async (env) => {
+        const fields = Object.keys(LIMITS).filter((k) => k !== "version");
+        expect(Object.keys(RULED_CEILINGS).sort()).toEqual([...fields].sort());
+        // The repo's table holds exactly the ruled values (catches a moved value in src/).
+        expect({ ...LIMIT_CEILINGS }).toEqual(RULED_CEILINGS);
+        // The class under test enforces exactly the ruled values (catches a moved value in the
+        // copy a mutant loads): the ruled value is accepted, one above it is refused.
+        const make = (limits: unknown) => () => new ctor({ ...orchestratorConfig(env), limits });
+        for (const field of Object.keys(RULED_CEILINGS) as (keyof typeof RULED_CEILINGS)[]) {
+          const ruled = RULED_CEILINGS[field];
+          expect(make({ ...LIMITS, [field]: ruled }), `${field} = ${ruled} (ruled)`).not.toThrow();
+          expect(make({ ...LIMITS, [field]: ruled + 1 }), `${field} = ${ruled + 1}`).toThrow(
+            new RegExp(`limits\\.${field} exceeds its ceiling ${ruled}$`),
+          );
         }
       }),
   },
@@ -1329,4 +1380,48 @@ export const MUTANTS: readonly MutantRow[] = [
     },
     killedBy: "killFileNotLedger",
   },
+  // Each ruled ceiling moved one step down, then one step up (V-M54 to V-M73), then each of the
+  // four tightened ceilings put back to the proposed value the ruling replaced (V-M74 to V-M77).
+  // The table requires a distinct `find` per row, and V-M36 to V-M45 already use the full
+  // indented line, so each family anchors on a different, still exactly-once, slice of that
+  // same `LIMIT_CEILINGS` line: `-1` drops the indent, `+1` drops the newline, the revert both.
+  ...(Object.keys(RULED_CEILINGS) as (keyof typeof RULED_CEILINGS)[]).flatMap(
+    (field, i): MutantRow[] => {
+      const ruled = sourceNumber(RULED_CEILINGS[field]);
+      return [
+        {
+          id: `V-M${54 + 2 * i}`,
+          control: `ruled ceiling value (${field} -1)`,
+          mutation: {
+            file: LIM,
+            find: `${field}: ${ruled},\n`,
+            replace: `${field}: ${sourceNumber(RULED_CEILINGS[field] - 1)},\n`,
+          },
+          killedBy: "ceilingValues",
+        },
+        {
+          id: `V-M${55 + 2 * i}`,
+          control: `ruled ceiling value (${field} +1)`,
+          mutation: {
+            file: LIM,
+            find: `  ${field}: ${ruled},`,
+            replace: `  ${field}: ${sourceNumber(RULED_CEILINGS[field] + 1)},`,
+          },
+          killedBy: "ceilingValues",
+        },
+      ];
+    },
+  ),
+  ...(Object.keys(TIGHTENED_FROM) as (keyof typeof TIGHTENED_FROM)[]).map(
+    (field, i): MutantRow => ({
+      id: `V-M${74 + i}`,
+      control: `ruled ceiling value (${field} back to ${TIGHTENED_FROM[field]})`,
+      mutation: {
+        file: LIM,
+        find: `${field}: ${sourceNumber(RULED_CEILINGS[field])},`,
+        replace: `${field}: ${sourceNumber(TIGHTENED_FROM[field])},`,
+      },
+      killedBy: "ceilingValues",
+    }),
+  ),
 ];

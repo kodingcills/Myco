@@ -8,8 +8,16 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { LIMIT_CEILINGS } from "../../src/orchestrate/limits.ts";
 import { Orchestrator } from "../../src/orchestrate/orchestrator.ts";
-import { MUTANTS, SCENARIOS, type ScenarioId } from "./control-table.ts";
+import {
+  frozenV1Limits,
+  MUTANTS,
+  RULED_CEILINGS,
+  SCENARIOS,
+  type ScenarioId,
+  TIGHTENED_FROM,
+} from "./control-table.ts";
 import { loadCopy, occurrences, originalSource } from "./mutant-loader.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..");
@@ -67,7 +75,14 @@ describe("mutation table: each control disabled in turn, each mutant killed by i
         "maxConcurrentDesktops",
         "maxSpawnsPerPlanner",
         "maxTotalSpawns",
-      ].map((field) => `limit ceiling (${field})`),
+      ].flatMap((field) => [
+        `limit ceiling (${field})`,
+        `ruled ceiling value (${field} -1)`,
+        `ruled ceiling value (${field} +1)`,
+      ]),
+      ...Object.entries(TIGHTENED_FROM).map(
+        ([field, old]) => `ruled ceiling value (${field} back to ${old})`,
+      ),
     ];
     for (const control of named)
       expect(
@@ -149,6 +164,38 @@ describe("docs state each control and its test", () => {
       expect(line, m.id).toBeDefined();
       expect(line).toContain(m.control);
       expect(line).toContain(SCENARIOS[m.killedBy].name);
+    }
+  });
+
+  it("docs/orchestrate/recursive-orchestration.md states every ceiling exactly as LIMIT_CEILINGS holds it, with its v-v1 multiple", () => {
+    const doc = readFileSync(
+      join(ROOT, "docs", "orchestrate", "recursive-orchestration.md"),
+      "utf8",
+    );
+    const row = /^\| `(\w+)` \| ([\d ]+?)(?: \([^)]*\))? \| ([\d ]+) \| (\d+)x \|$/;
+    const rows = doc
+      .split("\n")
+      .map((line) => row.exec(line))
+      .filter((m): m is RegExpExecArray => m !== null);
+    const num = (text: string | undefined) => Number(String(text).replaceAll(" ", ""));
+    const v1 = frozenV1Limits();
+    expect(rows.map((m) => m[1]).sort()).toEqual(Object.keys(LIMIT_CEILINGS).sort());
+    for (const [, field, ceiling, v1Value, multiple] of rows) {
+      const key = field as keyof typeof LIMIT_CEILINGS;
+      expect(num(ceiling), `${field} ceiling`).toBe(LIMIT_CEILINGS[key]);
+      expect(num(ceiling), `${field} ruled`).toBe(RULED_CEILINGS[key]);
+      expect(num(v1Value), `${field} v-v1`).toBe(v1[key]);
+      expect(num(multiple), `${field} multiple`).toBe(LIMIT_CEILINGS[key] / (v1[key] as number));
+    }
+  });
+
+  it("no ceiling is still marked as proposed or pending the lead in the doc or limits.ts", () => {
+    for (const rel of [
+      ["docs", "orchestrate", "recursive-orchestration.md"],
+      ["src", "orchestrate", "limits.ts"],
+    ]) {
+      const text = readFileSync(join(ROOT, ...rel), "utf8");
+      expect(text, rel.join("/")).not.toMatch(/PROPOSED|pending the lead's confirmation/);
     }
   });
 });
