@@ -98,9 +98,12 @@ import {
   actuatorStatePath,
   CLEAN_RESULT_FAULT_PHRASES,
   CLEAN_RESULT_TASK_DATA,
+  CONFUSABLE_CLAIM_LINES,
+  CONFUSABLE_FAULT_PHRASES,
   config,
   FAULT_WORDING,
   FOLDED_CLAIM_LINES,
+  FOLDED_TASK_TEXT,
   FOLDED_USAGE_PHRASES,
   fakeActuatorState,
   NBSP,
@@ -1851,6 +1854,74 @@ describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and
         { stdout: resultJson("Edited."), stderr: spaced(t, NBSP), code: 0 },
       ])
         expect([t, await launchWith(output)]).toEqual([t, decidedAs("no-claim")]);
+  });
+
+  // #648, end to end: look-alike letters and fullwidth forms are folded before the vocabulary.
+  it.each(CONFUSABLE_FAULT_PHRASES)(
+    "#648: %s stops as its class on every shape, the attempt unspent; with a claim line it is decided",
+    async (_name, t, cls) => {
+      for (const [shape, output] of [
+        ["stderr", { stdout: "", stderr: t, code: 1 }],
+        ["plain stdout", { stdout: t, code: 1 }],
+        ["plain stdout, exit 0", { stdout: t, code: 0 }],
+        ["error result", { stdout: resultJson(t, { is_error: true }), code: 1 }],
+        ["clean claimless result", { stdout: resultJson(t), code: 0 }],
+        ["stderr, claimless clean result", { stdout: resultJson("Edited."), stderr: t, code: 0 }],
+      ] as const)
+        expect([shape, await launchWith(output)]).toEqual([shape, expectedFor(cls)]);
+      expect(await launchWith({ stdout: resultJson(`${t}\nDONE`), stderr: t, code: 0 })).toEqual(
+        decidedAs("done"),
+      );
+      expect(await launchWith({ stdout: resultJson(`${t}\nNOT DONE`), code: 0 })).toEqual(
+        decidedAs("not-done"),
+      );
+    },
+    60_000,
+  );
+
+  it("#648 negatives: other-script and fullwidth task text is decided; a look-alike or fullwidth claim line is no claim, and with quota wording it stops", async () => {
+    for (const t of FOLDED_TASK_TEXT) {
+      expect([t, await launchWith({ stdout: resultJson(t), stderr: t, code: 0 })]).toEqual([
+        t,
+        decidedAs("no-claim"),
+      ]);
+      expect([t, await launchWith({ stdout: resultJson(`${t}\nDONE`), code: 0 })]).toEqual([
+        t,
+        decidedAs("done"),
+      ]);
+    }
+    for (const line of CONFUSABLE_CLAIM_LINES) {
+      expect([line, await launchWith({ stdout: resultJson(`Edited.\n${line}`), code: 0 })]).toEqual(
+        [line, decidedAs("no-claim")],
+      );
+      expect([
+        line,
+        await launchWith({ stdout: resultJson(`You've hit your limit\n${line}`), code: 0 }),
+      ]).toEqual([line, STOPPED]);
+    }
+  });
+
+  // #657 item 1, end to end: a success result that reports errors[] is never the agent's.
+  it("#657: a success result (is_error false, exit 0) with quota, billing or auth wording only in errors[] stops as its class; other errors are an unclassified error result", async () => {
+    for (const [t, cls] of FAULT_WORDING)
+      for (const text of ["", "Edited.", "Edited.\nDONE"])
+        expect([
+          t,
+          text,
+          await launchWith({ stdout: resultJson(text, { errors: [t] }), code: 0 }),
+        ]).toEqual([t, text, expectedFor(cls)]);
+    // Errors the classifier cannot name: re-run as `error-result`, never decided.
+    const odd = await launchWith({
+      stdout: resultJson("Edited.\nDONE", { errors: ["something odd"] }),
+      code: 0,
+    });
+    expect(odd.classes[0]).toBe("error-result");
+    expect(odd.outcomes[0]).toBe("harness-fault");
+    expect(odd.claim).toBeNull();
+    // An empty errors[] (or none) is still the agent's outcome.
+    expect(
+      await launchWith({ stdout: resultJson("Edited.\nDONE", { errors: [] }), code: 0 }),
+    ).toEqual(decidedAs("done"));
   });
 
   // #611: the claim line is folded as the vocabularies are, and a folded claim line is never

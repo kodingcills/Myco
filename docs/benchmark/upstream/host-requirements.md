@@ -155,11 +155,12 @@ until the gap is closed or the lead rules on it.
 
 ## 3. Network and egress (both environments)
 
-- **Model API:** the runner calls the Anthropic API (or Bedrock or Vertex) through
-  `mm_agents/anthropic/utils.py`, so it needs an API key or cloud credentials. This conflicts
-  with M2's $0-API rule (Claude Ultra plan) and is the pending ruling `model-access`. Under
-  the secret rules, any key is loaded from a file at the point of use and never passed in
-  argv or the environment of a Myco process. The parity harness uses no model.
+- **Model API:** none. Lead ruling (a) on #954 (2026-11-30, comment 7278713346): the stock
+  runner's `AnthropicAgent`, which calls the Anthropic API (or Bedrock or Vertex) through
+  `mm_agents/anthropic/utils.py`, never runs. The patched runner builds the $0 route instead
+  (`gate-hook.md`, "The $0 model route"): headless Claude Code on the Ultra plan, which reaches
+  the model through Claude Code's own subscription login and is never given an API key or
+  cloud credentials. The parity harness uses no model.
 - **Fleet image build:** `github.com` (OSWorld at the pin, for the controller server), the
   Ubuntu apt archive and PyPI (hash-pinned). The reference image needs `huggingface.co`
   (12.29 GB), only after the OK.
