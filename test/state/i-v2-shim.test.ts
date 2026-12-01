@@ -412,6 +412,28 @@ describe("the mandatory parity test on the shim (ruling 1)", () => {
     expect(iV2ShimParityProblems(a, b).join("\n")).toMatch(re);
   });
 
+  // #1050 round-1 verdict N1 (mutant V9): the same widening flag in both arms is named under
+  // each arm, so C1+I's own parsed violations cannot be dropped unnoticed.
+  it.each<[string, string[], string]>([
+    [
+      "--dangerously-skip-permissions",
+      ["--dangerously-skip-permissions"],
+      "--dangerously-skip-permissions: widens the agent's tools past --allowedTools",
+    ],
+    ["--add-dir /", ["--add-dir", "/"], "--add-dir: widens the agent's tools past --allowedTools"],
+    ["an unknown flag", ["--frobnicate"], "--frobnicate: unrecognised agent flag: fail closed"],
+  ])("names %s in both arms under each arm's own label", (_name, extra, detail) => {
+    const problems = iV2ShimParityProblems(
+      appendArgv(launch("C1"), extra),
+      appendArgv(launch("C1+I"), extra),
+    );
+    for (const arm of ["C1", "C1+I"])
+      expect(
+        problems.some((x) => x.startsWith(`${arm} argv: ${detail}`)),
+        arm,
+      ).toBe(true);
+  });
+
   it("the run id is the only shim difference allowed (each arm is its own trial)", () => {
     const b = launch("C1+I", { runId: "run-i-v2-0002" });
     expect(iV2ShimParityProblems(launch("C1"), b)).toEqual([]);

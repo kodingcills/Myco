@@ -60,7 +60,7 @@ const PR741_HEAD = "a0bb77a97770e67dfbc88a3fc90d5c90c1ebfe01";
 const PR741_TASKS_SHA256 = "ccb0ff275fdd92aa4d9da191a2b6c83a119f423282d731a45a80ba3792bdc3fc";
 /** #818's merge commit on main: the grade pins and tasks.jsonl are cited here (#987 ruling). */
 const UPSTREAM_MAIN_SHA = "44ba230ae6a1fa51c5dff8babd51af67a080f40e";
-const I_V1_HASH = "b8dcee32cdf0a5cac167f5a7eb53fc087abb5cac3f9602778784a536f39ae9a1";
+const I_V1_HASH = "8f248d1aa8bc8f76ed4466375ab93184d5df0a036699c3d3b81c7d43bffcfa0e";
 const RULINGS = "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482";
 const RULINGS_B = "https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317";
 const BUDGET_MAIN_SHA = "2109cb379a02dd11ce181ae22ba5638b6009dc15";
@@ -524,19 +524,62 @@ describe("iV2PreregProblems names every way the draft can be wrong", () => {
     [
       "a pinSource citing main that also cites #741's branch",
       (p) => (p.groundTruth.harness.pinSource += " Also as on #741's branch."),
-      /cite #741's branch, which closes/,
+      /cite #741 or its branch, which closes/,
     ],
     [
       "the readThrough back on #741's branch",
       (p) =>
         (p.groundTruth.readThrough =
           "src/benchmark/upstream/r1-grade.ts on #741's branch (successor #818; not on main)"),
-      /cite #741's branch, which closes/,
+      /cite #741 or its branch, which closes/,
     ],
     [
       "the task source back at #741's commit",
       (p) => (p.taskSet.source.commit = PR741_HEAD),
       /task set's source must pin main at 44ba230a/,
+    ],
+    // #1050 round-1 verdict D1: the exact round-3 wording of the assets rule, the assets
+    // ruling and the task source, each restored alone, is refused by the checker itself.
+    [
+      "the round-3 assets.rule citing #741's tasks.jsonl digest",
+      (p) =>
+        (p.assets.rule =
+          "OSWorld tasks are referenced by pin (ids at OSWorld 0ad41bee, #741's tasks.jsonl digest); no task asset is vendored into the repo until #682 rules them OK (lead ruling 5)"),
+      /grade pins, task source, assets or assets ruling cite #741 or its branch/,
+    ],
+    [
+      "an assets.vendored entry citing #741's branch",
+      (p) => (p.assets.vendored = ["tasks.jsonl from claude/osworld-r1-harness-rework"]),
+      /grade pins, task source, assets or assets ruling cite #741 or its branch/,
+    ],
+    [
+      "the round-3 assets ruling's applied citing #741's tasks.jsonl digest",
+      (p) => {
+        const r = p.leadRulings.resolved.find((x: { id: string }) => x.id === "assets");
+        r.applied =
+          "assets: tasks are referenced by id at OSWorld 0ad41bee and by #741's tasks.jsonl digest; nothing is vendored (assets.vendored is empty).";
+      },
+      /grade pins, task source, assets or assets ruling cite #741 or its branch/,
+    ],
+    [
+      "the round-3 task source pr 741",
+      (p) => (p.taskSet.source.pr = 741),
+      /task set's source must be #818 on branch main, onMain true/,
+    ],
+    [
+      "the round-3 task source branch",
+      (p) => (p.taskSet.source.branch = "claude/osworld-r1-harness-rework"),
+      /task set's source must be #818 on branch main, onMain true/,
+    ],
+    [
+      "a task source on a branch other than main that names no #741",
+      (p) => (p.taskSet.source.branch = "release"),
+      /task set's source must be #818 on branch main, onMain true/,
+    ],
+    [
+      "the round-3 task source onMain false",
+      (p) => (p.taskSet.source.onMain = false),
+      /task set's source must be #818 on branch main, onMain true/,
     ],
     ["pacing at concurrency 4", (p) => (p.pacing.concurrency = 4), /pacing must copy/],
     [

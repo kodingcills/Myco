@@ -89,7 +89,7 @@ that ruled it.
 - **Grade pins:** the nine `desktop_env/` files at their digests in
   `src/benchmark/upstream/pins.ts` (`OSWORLD_HARNESS`) on main at #818's merge commit
   `44ba230a` (#987 ruling: #741's branch closes and is not cited). A test re-checks all nine
-  against that file. One shim bridge for
+  against `OSWORLD_HARNESS` in `src/benchmark/upstream/pins.ts`. One shim bridge for
   both arms (`runnerSha256`, `PENDING`) and the fleet image (`PENDING`); a `PENDING` pin
   refuses every pack.
 - **Bar:** capability spec §2 I as written (`capability-spec.md:230-238`), pinned by the

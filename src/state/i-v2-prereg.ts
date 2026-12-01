@@ -81,6 +81,8 @@ export const I_V2_BUDGET_MAIN_SHA = "2109cb379a02dd11ce181ae22ba5638b6009dc15";
  * branch, which closes. Both are byte-identical to #741's `a0bb77a9` at this commit.
  */
 export const I_V2_UPSTREAM_MAIN_SHA = "44ba230ae6a1fa51c5dff8babd51af67a080f40e";
+/** The PR whose merge commit is `I_V2_UPSTREAM_MAIN_SHA`: the task set's source PR. */
+export const I_V2_UPSTREAM_MAIN_PR = 818;
 /**
  * Ruling B1: Calc only at the OSWorld pin, its ids pinned by hash. Writer is excluded: the
  * `myco-state` backend is Calc-only.
@@ -201,7 +203,13 @@ export interface IV2Prereg {
     readonly version: "osworld-office-v1";
     readonly domains: Readonly<Record<IV2Domain, IV2DomainSet>>;
     readonly excluded: Readonly<Record<string, string>>;
-    readonly source: { readonly pr: number; readonly commit: string; readonly tasksSha256: string };
+    readonly source: {
+      readonly pr: number;
+      readonly branch: string;
+      readonly commit: string;
+      readonly tasksSha256: string;
+      readonly onMain: boolean;
+    };
     readonly upstream: { readonly repo: string; readonly commit: string };
     readonly taskIds: readonly string[];
     readonly taskIdsSha256: string;
@@ -582,9 +590,21 @@ export function iV2PreregProblems(p: IV2Prereg, repoRoot: string): string[] {
     out.push(
       `groundTruth.harness.pinSource must cite src/benchmark/upstream/pins.ts on main at ${I_V2_UPSTREAM_MAIN_SHA} (#818's merge commit; #987 ruling)`,
     );
-  if (/#741's branch|#741 digests|a0bb77a9/.test(JSON.stringify([gt, ts?.source, p.assets])))
+  // Any #741 citation at all, in any of the four places the round-3 draft had one: the grade
+  // pins, the task source, the assets rule and the assets ruling (ruling text and how it applies).
+  const assetsRuling = resolved.find((r) => r?.id === "assets");
+  const pinCitations = { gt, source: ts?.source, assets: p.assets, assetsRuling };
+  if (/#741|a0bb77a9|osworld-r1-harness-rework/.test(JSON.stringify(pinCitations)))
     out.push(
-      "the grade pins, task source or assets cite #741's branch, which closes: cite main at #818's merge commit (#987 ruling)",
+      "the grade pins, task source, assets or assets ruling cite #741 or its branch, which closes: cite main at #818's merge commit (#987 ruling)",
+    );
+  if (
+    ts?.source?.pr !== I_V2_UPSTREAM_MAIN_PR ||
+    ts.source.branch !== "main" ||
+    ts.source.onMain !== true
+  )
+    out.push(
+      `the task set's source must be #${I_V2_UPSTREAM_MAIN_PR} on branch main, onMain true (#987 ruling)`,
     );
 
   // Ruling 2: model, budgets, cost label. Gate, seeds.

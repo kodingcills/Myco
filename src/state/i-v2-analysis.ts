@@ -25,7 +25,10 @@
  *   `GRADER_VERSION_MISMATCH`, `TOOL_LIST_PARITY`, `MODEL_PENDING`, `PLANNER_MISMATCH`,
  *   `STEP_BUDGET_PENDING`, `STEPS_OUT_OF_BUDGET`, `NOT_IN_TASK_SET`, `NOT_A_PRIMARY_ARM`,
  *   `DUPLICATE_TRIAL`, `MISSING_TRIAL`, `MALFORMED_ROW`, `TOOL_OUTPUT_BREACH`,
- *   `GUARDRAIL_INFEASIBLE_DONE`, `PREREG_HASH_MISMATCH` (the shared guard).
+ *   `GUARDRAIL_INFEASIBLE_DONE`, `PREREG_HASH_MISMATCH` (the shared guard). Under the guard's
+ *   rule 2 (#936) the pack must carry `simulated: false` and `provenance: "real"`, and every
+ *   row `provenance: "real"`; otherwise the guard's `SIMULATED` reasons refuse it. The guard
+ *   also counts a measured `"scripted"` pack; track I refuses one, `PROVENANCE_NOT_REAL`.
  * - **Pending:** while the pre-registration lists a pending lead ruling, or its status is not
  *   `frozen`, the status is `LEAD_RULING_PENDING` and nothing is shown.
  *
@@ -57,6 +60,8 @@ import {
 
 export const I_V2_PACK_SCHEMA = "myco.capability.i-v2-pack/1" as const;
 export const LEAD_RULING_PENDING = "LEAD_RULING_PENDING" as const;
+/** A measured pack the guard counts whose provenance is not `"real"` (#936): never shown on I. */
+export const PROVENANCE_NOT_REAL = "PROVENANCE_NOT_REAL" as const;
 
 export interface IV2HarnessStamp {
   readonly repo: string;
@@ -70,6 +75,8 @@ export interface IV2TrialRow {
   readonly arm: IV2Arm;
   readonly taskId: string;
   readonly simulated: false;
+  /** The row's positive provenance (#936): only `"real"`, equal to the pack's, ever counts. */
+  readonly provenance?: unknown;
   readonly plannerModelId: string;
   readonly graderVersion: string;
   /** The last action upstream logged (`DONE`, `FAIL`, `WAIT` or a command), or null. */
@@ -87,6 +94,10 @@ export interface IV2Pack {
   readonly stamps: Readonly<Record<IV2Arm, IV2HarnessStamp>>;
   readonly toolLists: Readonly<Record<IV2Arm, readonly string[]>>;
   readonly rows: readonly IV2TrialRow[];
+  /** The file-level marker (#936): exactly `false` for a measured pack. */
+  readonly simulated?: unknown;
+  /** The file-level provenance (#936): `"real"` for a measured pack; anything else counts no row. */
+  readonly provenance?: unknown;
 }
 
 export interface IV2AnalysisContext {
@@ -235,11 +246,15 @@ export function analyzeIV2Pack(pack: IV2Pack, ctx: IV2AnalysisContext): IV2Analy
       {
         recordedHash: packObj.preregSha256,
         committedHash: HEX_COMMIT.test(commit) ? ctx.preregHashAtCommit(commit) : null,
+        file: pack,
       },
     ],
     rows,
   });
   refusals.push(...guard.reasons.filter((r) => !r.startsWith(GUARD_LEAD_RULING_PENDING)));
+  // The guard counts a measured "scripted" or "real" pack; track I counts only "real" (#936).
+  if (guard.provenance !== null && guard.provenance !== "real")
+    refusals.push(`${PROVENANCE_NOT_REAL}: the pack declares provenance "${guard.provenance}"`);
   // Read from the pre-registration itself: a guard that refused the pack reports no pending
   // list, and the output must still name every pending ruling.
   const pending = pendingRulings(p);

@@ -78,6 +78,8 @@ import { analyzeMPack, type RepPack } from "../../src/skills/m-analysis.ts";
 import { readMPrereg, repoFileSha256 } from "../../src/skills/m-prereg.ts";
 import type { RepRow } from "../../src/skills/rep-row.ts";
 import { analyzeIPack, type IPack } from "../../src/state/i-analysis.ts";
+import { analyzeIV2Pack, I_V2_PACK_SCHEMA, type IV2Pack } from "../../src/state/i-v2-analysis.ts";
+import type { IV2Prereg } from "../../src/state/i-v2-prereg.ts";
 import type { IPrereg } from "../../src/state/prereg.ts";
 import { preregHash as iPreregHash } from "../../src/state/prereg.ts";
 import { buildPack } from "../recording-eval/helpers.ts";
@@ -415,6 +417,67 @@ function iAnalyse(file: Obj, rows: Obj[]) {
     prereg,
     preregSha256: hash,
     tasks: [],
+    preregHashAtCommit: () => hash,
+  });
+}
+
+/** Track I v2 (#856): the same real-only path as i-v1, through its own analysis. */
+const iV2Prereg = () => {
+  const prereg = readJson(`${PREREG_DIR}/i-v2/prereg.json`) as IV2Prereg;
+  return { prereg, hash: iPreregHash(prereg) };
+};
+const IV2: Driver = {
+  measured: "real",
+  make() {
+    const { prereg, hash } = iV2Prereg();
+    return {
+      file: {
+        schema: I_V2_PACK_SCHEMA,
+        preregSha256: hash,
+        preregCommit: COMMIT,
+        simulated: false,
+        provenance: "real",
+      },
+      rows: [0, 1].map((i) => ({
+        arm: "C1+I",
+        taskId: `t${i}`,
+        simulated: false,
+        provenance: "real",
+        plannerModelId: prereg.modelId,
+        graderVersion: prereg.groundTruth.graderVersion,
+        lastAction: "DONE",
+        upstreamScore: 1,
+        steps: 1,
+        toolOutputBreach: false,
+      })),
+    };
+  },
+  run(file, rows) {
+    const shown = shownBy(
+      () => iV2Analyse(file, rows),
+      (r) => r.barShown,
+    );
+    return { files: [file], rows, shown };
+  },
+  claimsEvidence: false,
+  controlShown: false,
+  report: (file, rows) =>
+    reportOf(
+      () => iV2Analyse(file, rows),
+      (r) => ({
+        refused: false,
+        shown: r.barShown,
+        reasons: [...r.refusals, ...(r.status === "shown" ? [] : [r.status])],
+      }),
+    ),
+};
+function iV2Analyse(file: Obj, rows: Obj[]) {
+  const { prereg, hash } = iV2Prereg();
+  const pack = Object.assign(file, { rows }) as unknown as IV2Pack;
+  return analyzeIV2Pack(pack, {
+    prereg,
+    preregSha256: hash,
+    fcV1TaskIds: [],
     preregHashAtCommit: () => hash,
   });
 }
@@ -861,6 +924,7 @@ function mPinned(p: string): string | null {
 /** Every adopting track's driver, by pre-registration directory. */
 const DRIVERS: Readonly<Record<string, Driver>> = {
   "i-v1": I,
+  "i-v2": IV2,
   "j-v1": J,
   "k-v1": K,
   "m-v1": M,
@@ -1122,6 +1186,7 @@ function w5Cases(d: Driver): [string, Report][] {
  */
 const W5_REFUSED: Readonly<Record<string, Readonly<Record<string, RegExp>>>> = {
   "i-v1": {},
+  "i-v2": {},
   "j-v1": { "rows simulated": /^ROW_INVALID: row N: simulated flag disagrees with the planner id/ },
   "k-v1": { "rows simulated": /holds a simulated row: simulated rows are never evidence/ },
   "m-v1": {

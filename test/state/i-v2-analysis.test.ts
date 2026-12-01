@@ -98,12 +98,15 @@ interface MutablePack {
 
 function goodPack(p: IV2Prereg): MutablePack {
   const feasible = p.taskSet.taskIds.filter(isFeasible);
+  // provenance: the shared guard (#936) counts only a row and a pack that declare a measured
+  // provenance, and track I counts only "real".
   const rows: IV2TrialRow[] = [];
   const row = (arm: IV2Arm, taskId: string, done: boolean, score: number, steps: number) =>
     rows.push({
       arm,
       taskId,
       simulated: false,
+      provenance: "real",
       plannerModelId: MODEL,
       graderVersion: p.groundTruth.graderVersion,
       lastAction: done ? "DONE" : "FAIL",
@@ -126,6 +129,8 @@ function goodPack(p: IV2Prereg): MutablePack {
     stamps: { C1: stampFor(p), "C1+I": stampFor(p) },
     toolLists: { C1: [...I_V2_C1_TOOLS], "C1+I": [...I_V2_ARM_TOOLS["C1+I"]] },
     rows,
+    simulated: false,
+    provenance: "real",
   };
 }
 
@@ -213,6 +218,18 @@ describe("refusals: each turns a shown pack into not shown, with its code", () =
     ["simulated: true", (k) => (rowAt(k).simulated = true), "SIMULATED"],
     ["simulated: 'false'", (k) => (rowAt(k).simulated = "false"), "SIMULATED"],
     ["simulated absent", (k) => delete rowAt(k).simulated, "SIMULATED"],
+    // The shared guard's rule 2 (#936), on main since this branch's merge of origin/main.
+    ["a row with no provenance", (k) => delete rowAt(k).provenance, "SIMULATED"],
+    ["a pack with no provenance", (k) => delete k.provenance, "SIMULATED"],
+    ["a pack with simulated absent", (k) => delete k.simulated, "SIMULATED"],
+    [
+      "a pack and every row 'scripted' (only 'real' counts on track I)",
+      (k) => {
+        k.provenance = "scripted";
+        for (const r of k.rows) (r as { provenance?: unknown }).provenance = "scripted";
+      },
+      "PROVENANCE_NOT_REAL",
+    ],
     // Harness / grade digests.
     [
       "a modified evaluator file",
