@@ -57,10 +57,13 @@
  *    provided the value is exact at that many decimals; thousands grouping is display only
  *    and is not rendered (the fixture has none);
  *  - a number in a date format: the ISO day "YYYY-MM-DD" (1900 or 1904 date system). A
- *    serial no real day has (below 1 in the 1900 system, below 0 in the 1904 system; the
- *    phantom 1900-02-29 = serial 60; past 9999-12-31) is the impossible-date marker, which equals no expected cell: refuted (R1's
- *    impossible-date rule, as an impossible date written as text is refuted on the CSV
- *    path). A serial with a time of day is not a date and is refuted the same way;
+ *    serial past 9999-12-31 is the impossible-date marker, which equals no expected cell:
+ *    refuted (R1's impossible-date rule, as an impossible date written as text is refuted
+ *    on the CSV path). A serial with a time of day is not a date and is refuted the same
+ *    way. A serial in an ambiguous range (every 1900 serial up to 60, the phantom
+ *    1900-02-29 included; every negative 1904 serial: `isAmbiguousSerial`) is never
+ *    converted to a day (lead ruling 2 on #961): it is the ambiguous-date marker with the
+ *    date system and the raw serial, equal only to that serial in that system;
  *  - booleans, error values, numbers whose format the gate does not render (percent,
  *    scientific, fractions, times, literal text, another currency) and numbers not exact
  *    at their format's decimals become markers that equal no expected cell: refuted.
@@ -73,9 +76,11 @@
  * matches only an integer column (digits, not date-styled), a date column (an ISO day,
  * date-styled) or a currency column (`$` amount, not date-styled), never a text or key
  * column. So the reader also returns, for every literal number cell, the column types its
- * rendered text can stand for (`numberDomain`, `XlsxDocument.numbers`); the family refuses a
- * number cell in any other column (XLSX_NUMBER_DOMAIN, `numberDomainRefusal` in
- * calc-document.ts). Re-derived here from the grader's documented semantics, never imported.
+ * rendered text can stand for (`numberDomain`, `XlsxDocument.numbers`), and the comparison
+ * is column-type-aware (#581: `judgeNumbers` in calc-document.ts): a number cell in a column
+ * of any other type is a mismatch of that cell, refuted; one under a header the schema does
+ * not know is refused (XLSX_NUMBER_DOMAIN). Re-derived here from the grader's documented
+ * semantics, never imported.
  * A date-styled 1904 serial 0 is the real day 1904-01-01, which the grader denies: the
  * reader lists it (`isUngradedDate`, `XlsxDocument.ungradedDates`) and the family refuses
  * it (XLSX_DATE_DOMAIN), never refutes it as no day.
@@ -752,6 +757,11 @@ export const MARKERS = {
   inexact: `${MARK}INEXACT_AT_FORMAT_DECIMALS`,
   /** Prefix of a formula cell: the formula and its cached value follow (never evaluated). */
   formula: `${MARK}FORMULA\n`,
+  /**
+   * Prefix of a date-styled number in an ambiguous serial range (`isAmbiguousSerial`): the
+   * workbook's date system and the raw serial follow, never a calendar day.
+   */
+  ambiguousDate: `${MARK}AMBIGUOUS_DATE_RANGE\n`,
 } as const;
 
 /** How the gate renders a number in a given format. */
@@ -881,6 +891,39 @@ export function isUngradedDate(value: number, cls: NumberClass, system: 1900 | 1
   return cls.kind === "date" && system === 1904 && value === 0;
 }
 
+/**
+ * True for a stored number whose day the apps do not agree on (lead ruling 2 on #961, which
+ * also answers #925 item 2): in the 1900 system every serial up to 60 (LibreOffice counts
+ * serial 1 as 1899-12-31 and serial 60 as 1900-02-28, Excel as 1900-01-01 and the phantom
+ * 1900-02-29; serials below 1 are days in LibreOffice and none in Excel), and in the 1904
+ * system every negative serial (a day in LibreOffice, none in Excel). A time of day counts by
+ * its day (`Math.floor`). 1900 serial 61 and 1904 serial 0 are outside: both apps agree.
+ */
+export function isAmbiguousSerial(value: number, system: 1900 | 1904): boolean {
+  const day = Math.floor(value);
+  return system === 1900 ? day <= 60 : day < 0;
+}
+
+/**
+ * The column types a date-styled number in an ambiguous range can stand for (round-1
+ * verdict 7298671795, D1). Its text is the raw-serial marker, never an ISO day, so
+ * `numberDomain` cannot read it. The grader accepts a date-styled number only in a date
+ * column, and only where it has a day for the serial (`serialDay` follows it): in these
+ * ranges that is a whole 1900 serial from 1 to 59. Serial 60, 1900 serials below 1, times
+ * of day and every negative 1904 serial have no day there, so no column type accepts them.
+ */
+export function ambiguousDateDomain(
+  value: number,
+  system: 1900 | 1904,
+): readonly NumberColumnType[] {
+  return serialDay(value, system) === null ? [] : ["date"];
+}
+
+/** True for cell text that is an ambiguous-range date (`MARKERS.ambiguousDate`). */
+export function isAmbiguousDateText(text: string | undefined): boolean {
+  return text?.startsWith(MARKERS.ambiguousDate) === true;
+}
+
 /** Render a stored number as the CSV path's cell text (see the module comment). */
 export function renderNumber(value: number, cls: NumberClass, system: 1900 | 1904): string {
   switch (cls.kind) {
@@ -892,6 +935,11 @@ export function renderNumber(value: number, cls: NumberClass, system: 1900 | 190
       return `${cls.currency ? "$" : ""}${text}`;
     }
     case "date": {
+      // An ambiguous serial range (lead ruling 2 on #961) is never converted to a day: the
+      // cell is the workbook's date system and the raw serial, so it equals only the same
+      // serial in the same system (a sealed xlsx fixture's own cell), never an ISO day.
+      if (isAmbiguousSerial(value, system))
+        return `${MARKERS.ambiguousDate}${system}:${String(value)}`;
       // 1904 serial 0 (and its times of day) is the real day 1904-01-01, not an impossible
       // date: rendered as that day, then refused on the verify path (`isUngradedDate`,
       // round-1 verdict 7206609374, D1), never refuted as no day.
@@ -1332,7 +1380,9 @@ function literalValue(
       if (isUngradedDate(value, cls, system)) {
         sink.ungradedDate = true;
         sink.domain = [];
-      } else sink.domain = numberDomain(text, value, cls);
+      } else if (cls.kind === "date" && isAmbiguousSerial(value, system))
+        sink.domain = ambiguousDateDomain(value, system);
+      else sink.domain = numberDomain(text, value, cls);
       return text;
     }
     default:
@@ -1350,7 +1400,7 @@ export interface XlsxDocument {
   readonly cells: Readonly<Record<string, string>>;
   /**
    * Every literal number cell of the first worksheet, by A1 ref: the column types its
-   * rendered text can stand for (`numberDomain`; empty: none, so any column refuses it).
+   * rendered text can stand for (`numberDomain`; empty: none, so no column type accepts it).
    */
   readonly numbers: Readonly<Record<string, readonly NumberColumnType[]>>;
   /** Literal number cells of the first worksheet the gate does not judge (`isUngradedDate`). */
