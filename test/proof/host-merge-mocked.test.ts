@@ -74,9 +74,22 @@ describe("D1 with node:os mocked to a developer's Mac", () => {
       const b = assembleProofBundle(runFor(value), EMPTY);
       expect(b.run.runId, value).toBe(value);
     }
-    // The whole hostname and its first DNS label stay needles (also pinned by PLANTS above).
+    // Every value holding the mocked hostname here also holds the mocked account `zqmariela`,
+    // which `names` refuses on its own. So this file does NOT pin the hostname's own needles:
+    // the next test does, through a real writer, with a host that overlaps no name.
     const b = assembleProofBundle(runFor("zqmariela-macbook-pro-1"), EMPTY);
     expect(b.run.runId).toBe(hashedId("zqmariela-macbook-pro-1"));
+  });
+
+  it("#609 r2 B1: a `hostnames` entry alone holds its first DNS label in a real writer", () => {
+    // `zqbox7` overlaps neither the mocked account nor any other name: only the first-label
+    // needle of the `hostnames` entry can digest `run-zqbox7-1` (whole `zqbox7local` is absent).
+    const host: IdentityContext = { names: [], homes: [], hostnames: ["Zqbox7.local"] };
+    for (const value of ["run-zqbox7-1", "zqbox7.local"]) {
+      expect(assembleProofBundle(runFor(value), host).run.runId, value).toBe(hashedId(value));
+      expect(exportProofBundle(runFor(value), NO_CTX, host).run.runId, value).toBe(hashedId(value));
+    }
+    expect(assembleProofBundle(runFor("run-zqbox-1"), host).run.runId).toBe("run-zqbox-1");
   });
 
   const writers: ReadonlyArray<

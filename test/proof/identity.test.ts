@@ -277,6 +277,26 @@ describe("the identity guard (unit, synthetic names)", () => {
     expect(g.hit("homezqhomeuser")).toBe("home-path");
   });
 
+  it("#609 r2 B1: a `hostnames` entry ALONE is held whole and by its first DNS label", () => {
+    // No name or account overlaps the host, so only the `hostnames` loop can hold these.
+    const box = compileIdentity({ names: [], homes: [], hostnames: ["Zqbox7.local"] });
+    // `runzqbox71` does not contain the whole `zqbox7local`: only the label `zqbox7` holds it.
+    expect(box.hit("run-zqbox7-1")).toBe("identity");
+    expect(box.hit("ZQBOX7_trial")).toBe("identity");
+    expect(box.hit("zqbox7.local")).toBe("identity");
+    expect(box.hit("run-zqbox-1")).toBeNull();
+    // A Mac host name: its first label is held (no `.local` in the value), its parts are not.
+    const mac = compileIdentity({
+      names: [],
+      homes: [],
+      hostnames: ["Zqhostq-MacBook-Pro.local"],
+    });
+    expect(mac.hit("run-zqhostq-macbook-pro-1")).toBe("identity");
+    expect(mac.hit("Zqhostq-MacBook-Pro.local")).toBe("identity");
+    for (const v of ["zqhostq_t", "macbook_t", "pro_trial", "run-1"])
+      expect(mac.hit(v), v).toBeNull();
+  });
+
   it("generic shapes: key-like, home paths, user@host", () => {
     expect(SHAPES_ONLY.hit(`sk_${"PLANTEDPLANTED"}`)).toBe("key-like");
     expect(SHAPES_ONLY.hit(`ghp_${"A".repeat(20)}`)).toBe("key-like");

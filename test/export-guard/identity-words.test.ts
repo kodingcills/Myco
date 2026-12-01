@@ -244,6 +244,20 @@ describe("#609 item 2: hyphens and apostrophes split the words of a full name", 
       expect(surfaces(v, { lines: [`${A}-${B}'${C}`] })).toEqual(ALL);
   });
 
+  it("#609 r2 N1: hyphen look-alikes outside \\p{Pd} split too, on all four", () => {
+    // U+2212 minus, U+2043 hyphen bullet, U+02D7 modifier minus, U+2796 heavy minus, U+00AD.
+    const LOOKALIKES = [0x2212, 0x2043, 0x02d7, 0x2796, 0x00ad].map((c) => String.fromCodePoint(c));
+    for (const [i, sep] of LOOKALIKES.entries()) {
+      for (const cfg of [{ lines: [`${A}${sep}${B}`] }, { lines: [`${A}${sep}${B} ${LAST}`] }]) {
+        for (const v of [`${A.toLowerCase()}_t`, `xx${B.toUpperCase()}2`, `${A}${B}7`])
+          expect(surfaces(v, cfg), `look-alike ${i}`).toEqual(ALL);
+        expect(surfaces("run-1", cfg), `look-alike ${i}`).toEqual(NONE);
+      }
+      // A host name stays one word with a look-alike too.
+      expect(surfaces(`${A.toLowerCase()}_t`, { host: `${A}${sep}MacBook` })).toEqual(NONE);
+    }
+  });
+
   it("strongest reading: an ACCOUNT without whitespace is split too, on all four", () => {
     const acct = `${A.toLowerCase()}-${B.toLowerCase()}`;
     expect(surfaces(`${B.toLowerCase()}_t`, { account: acct })).toEqual(ALL);

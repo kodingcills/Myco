@@ -20,7 +20,8 @@
  *    looked for alone (it would match nearly every id).
  *
  * WORDS (#609 item 2). A string with whitespace in it is a full name: each whitespace-separated
- * word is looked for, AND each part of a word split on hyphens (any `\p{Pd}` dash) and
+ * word is looked for, AND each part of a word split on hyphens (any `\p{Pd}` dash, and the
+ * look-alikes in `NAME_HYPHEN_LOOKALIKES`, such as the minus sign `−`) and
  * apostrophes (`'`, `‘`, `’`, `ʼ`, `＇` and the others in `NAME_APOSTROPHES`), so with `Jean-Luc X` configured, `jean_t` and `luc_t`
  * match, and with `O'Brien X`, `brien_t`. The whole word stays a needle beside its parts, so a
  * word whose parts are each under 3 characters (`Al-Li X`: `alli`) is still looked for, as before
@@ -84,8 +85,18 @@ export const GENERIC_ACCOUNTS: ReadonlySet<string> = new Set([
  */
 export const NAME_APOSTROPHES = "'‘’‛ʼ＇`´′ʻʹʾʿꞌ՚׳";
 
-/** Part separators inside a word of a full name: any dash, the apostrophes above (#609 item 2). */
-const NAME_PART_SEPARATORS = new RegExp(`[\\p{Pd}${NAME_APOSTROPHES}]+`, "u");
+/**
+ * Hyphen look-alikes outside `\p{Pd}` that also split a word of a full name (#609 round 2, N1):
+ * the minus sign U+2212, the hyphen bullet U+2043, the modifier letter minus U+02D7, the heavy
+ * minus U+2796 and the soft hyphen U+00AD. So `Jean−Luc` (with U+2212) gives `jean` and `luc`.
+ */
+export const NAME_HYPHEN_LOOKALIKES = String.fromCodePoint(0x2212, 0x2043, 0x02d7, 0x2796, 0x00ad);
+
+/** Part separators inside a word of a full name: any dash, its look-alikes, the apostrophes. */
+const NAME_PART_SEPARATORS = new RegExp(
+  `[\\p{Pd}${NAME_HYPHEN_LOOKALIKES}${NAME_APOSTROPHES}]+`,
+  "u",
+);
 
 /**
  * The entry class of a host name on the episode export, track U and release packaging: the one
