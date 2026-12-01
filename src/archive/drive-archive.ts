@@ -30,16 +30,29 @@
 
 import { createHash } from "node:crypto";
 import {
+  constants,
   createReadStream,
   existsSync,
+  linkSync,
   lstatSync,
   readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
+  rmSync,
+  type Stats,
   statfsSync,
 } from "node:fs";
-import { appendFile, copyFile, lstat, mkdir, readdir, rm, stat } from "node:fs/promises";
+import {
+  appendFile,
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rmdir,
+  unlink,
+} from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { acquireVmLock, VmLockedError } from "../integration/vm-lock.ts";
 
@@ -133,7 +146,7 @@ export interface ArchiveReport {
   mode: "dry-run" | "apply";
   destination: string;
   syncMode: "stream" | "mirror" | "unknown";
-  /** True when mirror mode was reported or detected: archiving frees no disk there. */
+  /** True when mirror mode was explicitly confirmed. */
   mirrorMode: boolean;
   planned: { path: string; size: number }[];
   totalBytes: number;
@@ -155,8 +168,23 @@ interface PlanItem {
   /** Path inside the archive folder. */
   rel: string;
   size: number;
+  identity: Stats;
   /** The source root this file was found under; its local index lives there. */
   indexDir: string;
+}
+
+function fileIdentity(info: Stats): string {
+  return `${info.dev}:${info.ino}`;
+}
+
+function sameFile(before: Stats, after: Stats): boolean {
+  return (
+    after.isFile() &&
+    fileIdentity(before) === fileIdentity(after) &&
+    before.size === after.size &&
+    before.mtimeMs === after.mtimeMs &&
+    before.ctimeMs === after.ctimeMs
+  );
 }
 
 const PROTECTED_HOME_DIRS: readonly (readonly string[])[] = [
@@ -287,20 +315,19 @@ function isCaseInsensitiveAt(
   return probe(targetPath) ?? true;
 }
 
+function comparisonName(name: string, caseInsensitive: boolean): string {
+  return (caseInsensitive ? name.toLowerCase() : name).normalize("NFC");
+}
+
 function within(path: string, root: string, caseInsensitive = true): boolean {
-  const cleanP = stripTrailingSep(path);
-  const cleanR = stripTrailingSep(root);
-  const p = caseInsensitive ? cleanP.toLowerCase() : cleanP;
-  const r = caseInsensitive ? cleanR.toLowerCase() : cleanR;
+  const p = comparisonName(stripTrailingSep(path), caseInsensitive);
+  const r = comparisonName(stripTrailingSep(root), caseInsensitive);
   return p === r || p.startsWith(r.endsWith(sep) ? r : r + sep);
 }
 
 function sliceWithin(path: string, root: string): string {
-  const cleanP = stripTrailingSep(path);
-  const cleanR = stripTrailingSep(root);
-  if (cleanP.length <= cleanR.length) return "";
-  const offset = cleanR === sep ? 1 : cleanR.length + 1;
-  return cleanP.slice(offset);
+  const rootDepth = root.split(sep).filter(Boolean).length;
+  return path.split(sep).filter(Boolean).slice(rootDepth).join(sep);
 }
 
 /** Path components below home (or of the whole path when outside home). */
@@ -337,9 +364,9 @@ export function refusalFor(path: string, ctx: RefusalContext): string | undefine
     if (part.toLowerCase() === "seed.iso") return "seed_iso";
     if (part.toLowerCase() === "payload") return "install_payload";
     if (VM_BUNDLE_EXTENSIONS.test(part)) return "vm_bundle";
-    const partCmp = ci ? part.toLowerCase() : part;
+    const partCmp = comparisonName(part, ci);
     for (const vm of ctx.registeredVms) {
-      const vmCmp = ci ? vm.toLowerCase() : vm;
+      const vmCmp = comparisonName(vm, ci);
       if (partCmp === vmCmp || partCmp === `${vmCmp}.utm`) return "registered_vm";
     }
   }
@@ -365,9 +392,8 @@ export function keepLocalReason(path: string): string | undefined {
 /** Replace the home prefix with `~` and the Drive account with a placeholder. */
 export function redactPath(path: string, home: string, caseInsensitive = true): string {
   const cleanH = stripTrailingSep(home);
-  const shown = within(path, cleanH, caseInsensitive)
-    ? `~${path.slice(cleanH === sep ? 0 : cleanH.length)}`
-    : path;
+  const relative = within(path, cleanH, caseInsensitive) ? sliceWithin(path, cleanH) : undefined;
+  const shown = relative === undefined ? path : relative === "" ? "~" : `~/${relative}`;
   return shown.replace(/GoogleDrive-[^/\\]+/gi, "GoogleDrive-<account>");
 }
 
@@ -388,7 +414,8 @@ export function vmDirectories(home: string, extra: readonly string[] = []): stri
 export function findArchiveRoot(home: string, dest?: string, caseInsensitive = true): string {
   if (dest !== undefined) {
     if (dest.trim() === "") throw new ArchiveRefused("DEST_INVALID", "destination cannot be empty");
-    return resolveRealPath(dest);
+    const raw = isAbsolute(dest) ? dest : `${realpathSync.native(".")}/${dest}`;
+    return validatedArchiveRoot(raw);
   }
   const cloud = join(home, "Library", "CloudStorage");
   let entries: string[] = [];
@@ -411,7 +438,33 @@ export function findArchiveRoot(home: string, dest?: string, caseInsensitive = t
       `found ${drives.length} Google Drive folders under ~/Library/CloudStorage; pass --dest`,
     );
   }
-  return join(resolveRealPath(drives[0]!), ARCHIVE_FOLDER);
+  return validatedArchiveRoot(join(drives[0]!, ARCHIVE_FOLDER));
+}
+
+function validatedArchiveRoot(raw: string): string {
+  const root = resolve(raw);
+  try {
+    assertNoDestinationLinks(raw);
+    if (root !== raw) assertNoDestinationLinks(root);
+  } catch (error) {
+    if (error instanceof ArchiveRefused) throw error;
+    throw new ArchiveRefused("DEST_INVALID", "cannot inspect the destination path");
+  }
+  return root;
+}
+
+function assertNoDestinationLinks(path: string): void {
+  let prefix = "";
+  for (const segment of path.split(sep).filter(Boolean)) {
+    prefix += sep + segment;
+    try {
+      if (lstatSync(prefix).isSymbolicLink()) {
+        throw new ArchiveRefused("DEST_SYMLINK", "destination path contains a symbolic link");
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
 }
 
 /** Reads the operator's "in use" list: one path per line, `#` comments, `~` expanded. */
@@ -431,11 +484,18 @@ export function readInUse(file: string, home: string, required = false): string[
   for (const rawLine of text.split("\n")) {
     const line = rawLine.trim();
     if (line === "" || line.startsWith("#")) continue;
-    const expanded = line === "~" || line.startsWith("~/") ? join(home, line.slice(1)) : line;
+    const expanded = line === "~" || line.startsWith("~/") ? home + line.slice(1) : line;
     if (!isAbsolute(expanded)) {
       throw new ArchiveRefused("IN_USE_INVALID", `in-use entry must be an absolute path: ${line}`);
     }
-    out.push(resolveRealPath(expanded));
+    try {
+      out.push(realpathSync.native(expanded));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw new ArchiveRefused("IN_USE_INVALID", "cannot resolve an in-use entry");
+      }
+      out.push(resolveRealPath(expanded));
+    }
   }
   return out;
 }
@@ -475,7 +535,7 @@ export function resolveRealPath(rawPath: string, depth = 0): string {
             const parentPrefix =
               i > 1 ? (absFlag ? sep : "") + parts.slice(0, i - 1).join(sep) : absFlag ? sep : ".";
             const realParent = resolveRealPath(parentPrefix, depth + 1);
-            const combined = isAbsolute(target) ? target : join(realParent, target);
+            const combined = isAbsolute(target) ? target : `${realParent}/${target}`;
             const tail = parts.slice(i);
             const full = tail.length === 0 ? combined : [combined, ...tail].join(sep);
             return resolveRealPath(full, depth + 1);
@@ -561,11 +621,21 @@ export async function runArchive(options: ArchiveOptions): Promise<ArchiveReport
     registeredVms,
     caseInsensitive: homeCi,
   };
+  const inUseIdentities = new Set<string>();
+  for (const used of ctx.inUse) {
+    try {
+      inUseIdentities.add(fileIdentity(lstatSync(used)));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw new ArchiveRefused("IN_USE_INVALID", "cannot inspect an in-use entry");
+      }
+    }
+  }
 
   const report: ArchiveReport = {
     mode: options.apply ? "apply" : "dry-run",
     destination: show(archiveRoot),
-    syncMode: await probes.syncMode(archiveRoot),
+    syncMode: await probes.syncMode(archiveRoot).catch(() => "unknown" as const),
     mirrorMode: false,
     planned: [],
     totalBytes: 0,
@@ -650,6 +720,10 @@ export async function runArchive(options: ArchiveOptions): Promise<ArchiveReport
       report.refused.push({ path: show(abs), reason: "symlink" });
       return;
     }
+    if (inUseIdentities.has(fileIdentity(info))) {
+      report.refused.push({ path: show(abs), reason: "in_use" });
+      return;
+    }
     const entryCi = info.isDirectory() ? homeCi || isCaseInsensitiveAt(abs, probeCase) : dirCi;
     if (vmDirs.some((d) => within(abs, d, entryCi))) needsLock = true;
     if (info.isDirectory()) {
@@ -673,10 +747,16 @@ export async function runArchive(options: ArchiveOptions): Promise<ArchiveReport
       return;
     }
     // Overlapping sources (a directory and a file inside it) must not plan a file twice.
-    const seenKey = entryCi ? abs.toLowerCase() : abs;
+    const seenKey = comparisonName(abs, entryCi);
     if (seen.has(seenKey)) return;
     seen.add(seenKey);
-    plan.push({ abs, rel: archiveRel(abs, home, homeCi), size: info.size, indexDir });
+    plan.push({
+      abs,
+      rel: archiveRel(abs, home, homeCi),
+      size: info.size,
+      identity: info,
+      indexDir,
+    });
   }
 
   report.planned = plan.map((p) => ({ path: show(p.abs), size: p.size }));
@@ -704,6 +784,7 @@ export async function runArchive(options: ArchiveOptions): Promise<ArchiveReport
   try {
     if (plan.length > 0) {
       try {
+        assertNoDestinationLinks(archiveRoot);
         await mkdir(archiveRoot, { recursive: true });
         await mkdir(dirname(localManifest), { recursive: true });
       } catch {
@@ -735,11 +816,19 @@ export async function runArchive(options: ArchiveOptions): Promise<ArchiveReport
     const shown = show(item.abs);
     const target = join(archiveRoot, item.rel);
 
-    let before: Awaited<ReturnType<typeof stat>>;
+    const fail = (reason: string) => {
+      report.failed.push({ path: shown, reason });
+    };
+
+    let before: Stats;
     try {
-      before = await stat(item.abs);
+      before = await lstat(item.abs);
     } catch {
-      report.failed.push({ path: shown, reason: "stat_failed" });
+      fail("stat_failed");
+      return;
+    }
+    if (!sameFile(item.identity, before) || resolveRealPath(item.abs) !== item.abs) {
+      fail("source_changed");
       return;
     }
 
@@ -751,24 +840,77 @@ export async function runArchive(options: ArchiveOptions): Promise<ArchiveReport
       return;
     }
 
+    const targetParent = dirname(target);
     try {
-      await mkdir(dirname(target), { recursive: true });
-    } catch {
-      report.failed.push({ path: shown, reason: "mkdir_failed" });
+      assertNoDestinationLinks(targetParent);
+      await mkdir(targetParent, { recursive: true });
+      assertNoDestinationLinks(targetParent);
+    } catch (error) {
+      fail(error instanceof ArchiveRefused ? "destination_symlink" : "mkdir_failed");
       return;
     }
-
     try {
-      await copyFile(item.abs, target);
-    } catch {
-      report.failed.push({ path: shown, reason: "copy_failed" });
+      await lstat(target);
+      fail("destination_exists");
       return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        fail("destination_unavailable");
+        return;
+      }
+    }
+
+    let stagingDir: string;
+    try {
+      assertNoDestinationLinks(targetParent);
+      stagingDir = await mkdtemp(join(targetParent, ".myco-archive-"));
+    } catch {
+      fail("mkdir_failed");
+      return;
+    }
+    const staged = join(stagingDir, "data");
+    try {
+      try {
+        assertNoDestinationLinks(stagingDir);
+        await copyFile(item.abs, staged, constants.COPYFILE_EXCL);
+      } catch {
+        fail("copy_failed");
+        return;
+      }
+      const stageCheck = await verifyCopy(staged);
+      if ("reason" in stageCheck) {
+        fail(stageCheck.reason);
+        return;
+      }
+      try {
+        // Publish without replacement. rename() can overwrite a name created after lstat().
+        assertNoDestinationLinks(staged);
+        linkSync(staged, target);
+      } catch (error) {
+        fail(
+          (error as NodeJS.ErrnoException).code === "EEXIST"
+            ? "destination_exists"
+            : "publish_failed",
+        );
+        return;
+      }
+    } finally {
+      try {
+        assertNoDestinationLinks(stagingDir);
+        await unlink(staged).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        await rmdir(stagingDir);
+      } catch {
+        // A leftover staging name is never used as evidence of a verified archive.
+      }
     }
 
     let uploaded = false;
     try {
       for (let waited = 0; ; waited += pollMs) {
-        if (await probes.isUploaded(target)) {
+        assertNoDestinationLinks(target);
+        if ((await probes.isUploaded(target)) === true) {
           uploaded = true;
           break;
         }
@@ -784,42 +926,31 @@ export async function runArchive(options: ArchiveOptions): Promise<ArchiveReport
       return;
     }
 
-    let copyHash: string;
-    let copyInfo: Awaited<ReturnType<typeof stat>>;
-    try {
-      copyHash = await hashFile(target);
-      copyInfo = await stat(target);
-    } catch {
-      report.failed.push({ path: shown, reason: "verify_failed" });
-      return;
-    }
-    if (copyHash !== sourceHash || copyInfo.size !== before.size) {
-      report.failed.push({ path: shown, reason: "verify_mismatch" });
+    const targetCheck = await verifyCopy(target);
+    if ("reason" in targetCheck) {
+      fail(targetCheck.reason);
       return;
     }
 
-    let after: Awaited<ReturnType<typeof stat>>;
-    try {
-      after = await stat(item.abs);
-    } catch {
-      report.failed.push({ path: shown, reason: "stat_failed" });
-      return;
+    // A confirmed mirror still needs a confirmed upload and a verified copy.
+    if (!report.mirrorMode) {
+      let evicted: boolean;
+      try {
+        assertNoDestinationLinks(target);
+        await probes.evict(target);
+        assertNoDestinationLinks(target);
+        evicted = await probes.isEvicted(target);
+      } catch {
+        fail("evict_failed");
+        return;
+      }
+      if (evicted !== true) {
+        fail("eviction_unconfirmed");
+        return;
+      }
     }
-    if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) {
-      report.failed.push({ path: shown, reason: "source_changed" });
-      return;
-    }
-
-    // Eviction / online-only confirmation runs BEFORE recording or deleting the local copy.
-    let evicted: boolean;
-    try {
-      await probes.evict(target);
-      evicted = await probes.isEvicted(target);
-    } catch {
-      report.failed.push({ path: shown, reason: "evict_failed" });
-      return;
-    }
-    if (!evicted) report.mirrorMode = true;
+    if (!sourceStillMatches()) return;
+    if (!targetStillMatches(targetCheck.info)) return;
 
     const entry: ManifestEntry = {
       path: item.rel.split(sep).join("/"),
@@ -832,20 +963,84 @@ export async function runArchive(options: ArchiveOptions): Promise<ArchiveReport
     const line = `${JSON.stringify(entry)}\n`;
     // Every record is durable before the only destructive step.
     try {
-      await appendFile(remoteManifest, line);
-      await appendFile(localManifest, line);
-      await appendFile(join(item.indexDir, LOCAL_INDEX_FILE), line);
+      assertNoDestinationLinks(remoteManifest);
+      const appendFlags =
+        constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW;
+      await appendFile(remoteManifest, line, { flag: appendFlags });
+      await appendFile(localManifest, line, { flag: appendFlags });
+      await appendFile(join(item.indexDir, LOCAL_INDEX_FILE), line, { flag: appendFlags });
     } catch {
       report.failed.push({ path: shown, reason: "manifest_write_failed" });
       return;
     }
+    let currentHash: string;
     try {
-      await rm(item.abs);
+      currentHash = await hashFile(item.abs);
+    } catch {
+      fail("source_changed");
+      return;
+    }
+    if (currentHash !== sourceHash) {
+      fail("source_changed");
+      return;
+    }
+    if (!targetStillMatches(targetCheck.info)) return;
+    if (!sourceStillMatches()) return;
+    try {
+      rmSync(item.abs);
     } catch {
       report.failed.push({ path: shown, reason: "delete_failed" });
       return;
     }
     report.archived.push(entry);
+
+    function targetStillMatches(verified: Stats): boolean {
+      try {
+        assertNoDestinationLinks(target);
+        const current = lstatSync(target);
+        if (
+          fileIdentity(current) === fileIdentity(verified) &&
+          current.size === verified.size &&
+          current.mtimeMs === verified.mtimeMs
+        )
+          return true;
+      } catch {
+        // A missing or uninspectable destination cannot authorize removal.
+      }
+      fail("verify_failed");
+      return false;
+    }
+
+    function sourceStillMatches(): boolean {
+      let current: Stats;
+      try {
+        current = lstatSync(item.abs);
+      } catch {
+        fail("stat_failed");
+        return false;
+      }
+      if (!sameFile(before, current) || resolveRealPath(item.abs) !== item.abs) {
+        fail("source_changed");
+        return false;
+      }
+      return true;
+    }
+
+    async function verifyCopy(path: string): Promise<{ info: Stats } | { reason: string }> {
+      try {
+        assertNoDestinationLinks(path);
+        const initial = await lstat(path);
+        if (!initial.isFile()) return { reason: "verify_failed" };
+        const hash = await hashFile(path);
+        assertNoDestinationLinks(path);
+        if (!sameFile(initial, lstatSync(path))) return { reason: "verify_failed" };
+        if (hash !== sourceHash || initial.size !== before.size)
+          return { reason: "verify_mismatch" };
+        return { info: initial };
+      } catch {
+        return { reason: "verify_failed" };
+      }
+    }
   }
 }
 

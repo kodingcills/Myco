@@ -11,8 +11,8 @@
  *   Automation (`osascript -l JavaScript`), which File Provider domains such as Google Drive for
  *   Desktop answer: `NSURLUbiquitousItemIsUploadedKey`,
  *   `NSFileManager.evictUbiquitousItemAtURL:error:` and `NSURLUbiquitousItemDownloadingStatusKey`.
- * - `syncMode`: "unknown" up front. Mirror mode is detected after the first eviction, when the file
- *   still holds local data; the report then says archiving frees no disk.
+ * - `syncMode`: "unknown". The client probe cannot establish mirror mode. The archive needs
+ *   positive online-only confirmation before deleting a source in unknown mode.
  * - `freeBytes`: `statfs`, which works on any platform.
  *
  * None of these reads a secret, a credential store or the Drive client's account settings.

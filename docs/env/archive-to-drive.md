@@ -33,12 +33,12 @@ Output never names the Drive account: the folder shows as `GoogleDrive-<account>
 
 ## What happens to each file
 
-1. Hash the source (SHA-256), then copy it into the archive folder under its home-relative path.
-2. Wait until Drive reports the copy uploaded. If that is not confirmed in time, the local file stays and the file is reported `pending`.
-3. Re-hash the Drive copy and compare it with the source. A mismatch, or a source that changed meanwhile, keeps the local file.
-4. Ask macOS to make the Drive copy online-only (File Provider eviction), so it stops using local disk. If eviction fails, the local file stays and the file is reported `failed`.
+1. Hash the source (SHA-256), copy it to a fresh staging path in the archive folder and verify the staged bytes. Publish the verified copy under its home-relative path with a no-replace filesystem operation. Existing targets and symlinked destination paths fail closed.
+2. Wait until Drive confirms upload at the final path. If confirmation times out, the report marks the file `pending` and keeps the source. A later run refuses the occupied archive path.
+3. Re-hash the uploaded copy and compare its size and checksum to the source.
+4. Ask macOS to make the Drive copy online-only (File Provider eviction) and require positive confirmation. An eviction error or an unconfirmed result keeps the source and reports `failed`. An explicitly confirmed mirror mode still requires upload and checksum verification.
 5. Append one manifest line (path, size, sha256, source, destination, archived_at) to the manifest in the archive folder, the local manifest, and the source's local `archive-index.jsonl`.
-6. Delete the local file.
+6. Recheck the source identity and checksum immediately before deletion. A change keeps the source and reports `failed`.
 
 The report ends with the measured free-space change.
 
@@ -59,7 +59,7 @@ When a source is under `~/VMs`, `~/MycoVMs` or UTM's container, the tool takes t
 
 ## Mirror mode
 
-The Drive folder is on the same disk as everything else. Moving a file there frees disk only once Drive has uploaded it and the local copy is evicted (streaming mode). In mirror mode, Drive keeps every file local, so archiving frees nothing. When the tool detects mirror mode (a file stays local after eviction), the report says so.
+The Drive folder is on the same disk as everything else. Moving a file there frees disk only once Drive has uploaded it and the local copy is evicted (streaming mode). In mirror mode, Drive keeps every file local, so archiving frees nothing. The macOS probe reports unknown mode, so it requires confirmed eviction.
 
 ## Not tested in CI
 

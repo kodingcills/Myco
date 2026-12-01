@@ -6,11 +6,14 @@
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -288,7 +291,7 @@ describe("hard refuse list: never listed, read, hashed or moved", () => {
 });
 
 describe("verified move", () => {
-  it("copies, waits for upload, re-hashes, records, then deletes and evicts", async () => {
+  it("verifies the staged copy before publishing, then verifies upload and eviction before deletion", async () => {
     const f = fixture();
     const content = "frame-bytes".repeat(10);
     const file = f.write("runs/r1/frames/0001.png", content);
@@ -302,7 +305,7 @@ describe("verified move", () => {
     expect(order).toEqual(["uploaded? local=true copy=true"]);
     expect(existsSync(file)).toBe(false);
     expect(readFileSync(target, "utf8")).toBe(content);
-    expect(f.hashed).toEqual([file, target]);
+    expect(f.hashed).toEqual([file, expect.stringContaining("/.myco-archive-"), target, file]);
     expect(f.evicted).toEqual([target]);
     expect(report.pending).toEqual([]);
     expect(report.failed).toEqual([]);
@@ -578,20 +581,35 @@ describe("destination, disk guard and mirror mode", () => {
     expect(report.neededFreeBytes).toBe(160);
   });
 
-  it("says archiving frees no disk in mirror mode, reported or detected", async () => {
+  it("reports explicit mirror mode and verifies the uploaded copy without eviction", async () => {
     const f = fixture();
     const file = f.write("runs/r1/a.bin");
     f.probes.syncMode = async () => "mirror";
     const dry = await runArchive(f.options({ sources: [file] }));
     expect(formatReport(dry)).toContain("mirror mode");
 
-    const g = fixture();
-    const other = g.write("runs/r1/a.bin");
-    g.probes.isEvicted = async () => false;
-    const applied = await runArchive(g.options({ apply: true, sources: [other] }));
+    const applied = await runArchive(f.options({ apply: true, sources: [file] }));
     expect(applied.mirrorMode).toBe(true);
     expect(formatReport(applied)).toContain("archiving frees no disk");
+    expect(applied.archived).toHaveLength(1);
+    expect(f.evicted).toEqual([]);
+    expect(existsSync(file)).toBe(false);
   });
+
+  it.each(["stream", "unknown"] as const)(
+    "keeps a source without positive eviction in %s mode",
+    async (mode) => {
+      const f = fixture();
+      const file = f.write("runs/r1/a.bin");
+      f.probes.syncMode = async () => mode;
+      f.probes.isEvicted = async () => false;
+      const applied = await runArchive(f.options({ apply: true, sources: [file] }));
+      expect(applied.mirrorMode).toBe(false);
+      expect(applied.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "eviction_unconfirmed" }]);
+      expect(applied.archived).toEqual([]);
+      expect(existsSync(file)).toBe(true);
+    },
+  );
 });
 
 describe("macOS probe parsing", () => {
@@ -602,6 +620,336 @@ describe("macOS probe parsing", () => {
       "1A2B3C4D-5E6F-4A1B-8C9D-0E1F2A3B4C5D stopped  Arch Linux",
     ].join("\n");
     expect(parseUtmctlList(text)).toEqual(["myco-win11", "Arch Linux"]);
+  });
+});
+
+describe("archive integrity regressions", () => {
+  it.each(["evict", "isEvicted"] as const)("keeps source edits made during %s", async (step) => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin", "old");
+    const evict = f.probes.evict;
+    const isEvicted = f.probes.isEvicted;
+    f.probes.evict = async (target) => {
+      if (step === "evict") writeFileSync(file, "new");
+      await evict(target);
+    };
+    f.probes.isEvicted = async (target) => {
+      if (step === "isEvicted") writeFileSync(file, "new");
+      return isEvicted(target);
+    };
+    const report = await runArchive(f.options({ apply: true, sources: [file] }));
+    expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "source_changed" }]);
+    expect(report.archived).toEqual([]);
+    expect(readFileSync(file, "utf8")).toBe("new");
+    expect(readFileSync(join(f.archive, "runs/r1/a.bin"), "utf8")).toBe("old");
+    expect(existsSync(join(f.archive, MANIFEST_FILE))).toBe(false);
+  });
+
+  it("rejects a different final source hash even when metadata matches", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin", "old");
+    let reads = 0;
+    const report = await runArchive(
+      f.options({
+        apply: true,
+        sources: [file],
+        hashFile: (path) =>
+          path === file && ++reads === 2 ? Promise.resolve("changed") : sha256File(path),
+      }),
+    );
+    expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "source_changed" }]);
+    expect(readFileSync(file, "utf8")).toBe("old");
+  });
+
+  it("reports stat failure when the planned source disappears before copying", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin");
+    let checks = 0;
+    f.probes.freeBytes = () => {
+      if (++checks === 3) unlinkSync(file);
+      return f.probes.free;
+    };
+    const report = await runArchive(f.options({ apply: true, sources: [file] }));
+    expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "stat_failed" }]);
+    expect(f.hashed).toEqual([]);
+  });
+
+  it("refuses a different inode at a planned source path", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin", "old");
+    const replacement = f.write("replacement.bin", "new");
+    let checks = 0;
+    f.probes.freeBytes = () => {
+      if (++checks === 3) renameSync(replacement, file);
+      return f.probes.free;
+    };
+    const report = await runArchive(f.options({ apply: true, sources: [file] }));
+    expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "source_changed" }]);
+    expect(f.hashed).toEqual([]);
+    expect(readFileSync(file, "utf8")).toBe("new");
+  });
+
+  it("checks source metadata again after reading the final hash", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin", "old");
+    let reads = 0;
+    const report = await runArchive(
+      f.options({
+        apply: true,
+        sources: [file],
+        async hashFile(path) {
+          const hash = await sha256File(path);
+          if (path === file && ++reads === 2) writeFileSync(file, "newer");
+          return hash;
+        },
+      }),
+    );
+    expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "source_changed" }]);
+    expect(readFileSync(file, "utf8")).toBe("newer");
+  });
+
+  it("checks the verified destination again after eviction", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin", "original");
+    const evict = f.probes.evict;
+    f.probes.evict = async (target) => {
+      writeFileSync(target, "corrupted archive");
+      await evict(target);
+    };
+    const report = await runArchive(f.options({ apply: true, sources: [file] }));
+    expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "verify_failed" }]);
+    expect(readFileSync(file, "utf8")).toBe("original");
+    expect(existsSync(join(f.archive, MANIFEST_FILE))).toBe(false);
+  });
+
+  it("checks the verified destination again after recording the manifest", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin", "original");
+    const target = join(f.archive, "runs/r1/a.bin");
+    let reads = 0;
+    const report = await runArchive(
+      f.options({
+        apply: true,
+        sources: [file],
+        async hashFile(path) {
+          if (path === file && ++reads === 2) unlinkSync(target);
+          return sha256File(path);
+        },
+      }),
+    );
+    expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "verify_failed" }]);
+    expect(readFileSync(file, "utf8")).toBe("original");
+  });
+
+  it("requires literal confirmation when the sync mode probe cannot answer", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin");
+    f.probes.syncMode = async () => {
+      throw new Error("mode unavailable");
+    };
+    f.probes.isEvicted = async () => "uncertain" as unknown as boolean;
+    const report = await runArchive(f.options({ apply: true, sources: [file] }));
+    expect(report.syncMode).toBe("unknown");
+    expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "eviction_unconfirmed" }]);
+    expect(existsSync(file)).toBe(true);
+  });
+
+  it("requires verified upload in explicitly confirmed mirror mode", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin");
+    f.probes.syncMode = async () => "mirror";
+    f.probes.uploaded = () => "uncertain" as unknown as boolean;
+    const report = await runArchive(f.options({ apply: true, sources: [file] }));
+    expect(report.mirrorMode).toBe(true);
+    expect(report.pending).toEqual([{ path: "~/runs/r1/a.bin", reason: "upload_unconfirmed" }]);
+    expect(existsSync(file)).toBe(true);
+  });
+
+  it("refuses a symlinked archive manifest before appending", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin");
+    const kept = f.write("runs/active/keep.txt", "keep");
+    mkdirSync(f.archive);
+    symlinkSync(kept, join(f.archive, MANIFEST_FILE));
+    const report = await runArchive(f.options({ apply: true, sources: [file] }));
+    expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "manifest_write_failed" }]);
+    expect(readFileSync(kept, "utf8")).toBe("keep");
+    expect(existsSync(file)).toBe(true);
+  });
+
+  it("reports copy failure when the source disappears after hashing", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin");
+    const report = await runArchive(
+      f.options({
+        apply: true,
+        sources: [file],
+        async hashFile(path) {
+          const hash = await sha256File(path);
+          if (path === file) renameSync(file, `${file}.saved`);
+          return hash;
+        },
+      }),
+    );
+    expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "copy_failed" }]);
+    expect(existsSync(`${file}.saved`)).toBe(true);
+    expect(existsSync(join(f.archive, "runs/r1/a.bin"))).toBe(false);
+  });
+
+  it("reports verify failure when the uploaded copy cannot be hashed", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin");
+    const target = join(f.archive, "runs/r1/a.bin");
+    const report = await runArchive(
+      f.options({
+        apply: true,
+        sources: [file],
+        hashFile(path) {
+          if (path === target) return Promise.reject(new Error("EIO"));
+          return sha256File(path);
+        },
+      }),
+    );
+    expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "verify_failed" }]);
+    expect(existsSync(file)).toBe(true);
+  });
+
+  it("reports delete failure when the source directory becomes read-only", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin");
+    const parent = dirname(file);
+    let reads = 0;
+    try {
+      const report = await runArchive(
+        f.options({
+          apply: true,
+          sources: [file],
+          async hashFile(path) {
+            const hash = await sha256File(path);
+            if (path === file && ++reads === 2) chmodSync(parent, 0o555);
+            return hash;
+          },
+        }),
+      );
+      expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "delete_failed" }]);
+      expect(report.archived).toEqual([]);
+      expect(existsSync(file)).toBe(true);
+    } finally {
+      chmodSync(parent, 0o755);
+    }
+  });
+
+  it.each(["file", "directory", "symlink", "broken symlink"] as const)(
+    "refuses a destination occupied by a %s",
+    async (kind) => {
+      const f = fixture();
+      const file = f.write("runs/r1/a.bin", "new");
+      const protectedFile = f.write("runs/active/kept.bin", "keep");
+      const inUse = f.write("in-use.txt", protectedFile);
+      const target = join(f.archive, "runs/r1/a.bin");
+      mkdirSync(dirname(target), { recursive: true });
+      if (kind === "file") writeFileSync(target, "previous");
+      if (kind === "directory") mkdirSync(target);
+      if (kind === "symlink") symlinkSync(protectedFile, target);
+      if (kind === "broken symlink") symlinkSync(join(f.home, "missing"), target);
+      const report = await runArchive(
+        f.options({ apply: true, sources: [file], inUseFile: inUse }),
+      );
+      expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "destination_exists" }]);
+      expect(f.hashed).toEqual([file]);
+      expect(readFileSync(file, "utf8")).toBe("new");
+      expect(readFileSync(protectedFile, "utf8")).toBe("keep");
+      if (kind === "file") expect(readFileSync(target, "utf8")).toBe("previous");
+      expect(existsSync(join(f.home, "missing"))).toBe(false);
+    },
+  );
+
+  it("refuses symlinked archive roots and destination parents", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin", "new");
+    const protectedFile = f.write("protected/r1/a.bin", "keep");
+    const alias = join(f.home, "alias");
+    symlinkSync(join(f.home, "protected"), alias);
+    await expect(
+      runArchive(f.options({ apply: true, sources: [file], dest: alias })),
+    ).rejects.toMatchObject({ code: "DEST_SYMLINK" });
+    mkdirSync(f.archive);
+    symlinkSync(join(f.home, "protected"), join(f.archive, "runs"));
+    const report = await runArchive(f.options({ apply: true, sources: [file] }));
+    expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "destination_symlink" }]);
+    expect(readFileSync(file, "utf8")).toBe("new");
+    expect(readFileSync(protectedFile, "utf8")).toBe("keep");
+  });
+
+  it("never replaces a destination created during staging", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin", "new");
+    const target = join(f.archive, "runs/r1/a.bin");
+    const report = await runArchive(
+      f.options({
+        apply: true,
+        sources: [file],
+        async hashFile(path) {
+          if (path.includes("/.myco-archive-")) writeFileSync(target, "previous");
+          return sha256File(path);
+        },
+      }),
+    );
+    expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "destination_exists" }]);
+    expect(readFileSync(target, "utf8")).toBe("previous");
+    expect(readFileSync(file, "utf8")).toBe("new");
+  });
+
+  it("verifies staged bytes before publishing the archive name", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin", "new");
+    const target = join(f.archive, "runs/r1/a.bin");
+    const report = await runArchive(
+      f.options({
+        apply: true,
+        sources: [file],
+        async hashFile(path) {
+          if (path.includes("/.myco-archive-")) {
+            expect(existsSync(target)).toBe(false);
+            return "bad-checksum";
+          }
+          return sha256File(path);
+        },
+      }),
+    );
+    expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "verify_mismatch" }]);
+    expect(existsSync(target)).toBe(false);
+    expect(readFileSync(file, "utf8")).toBe("new");
+  });
+
+  it("refuses in-use paths through symlink/.. and in-use hard-link aliases", async () => {
+    const f = fixture();
+    const file = f.write("runs/active/a.bin", "keep");
+    const alias = join(f.home, "alias.bin");
+    const hop = join(f.home, "hop");
+    mkdirSync(join(dirname(file), "child"));
+    symlinkSync(join(dirname(file), "child"), hop);
+    linkSync(file, alias);
+    const inUse = f.write("in-use.txt", "~/hop/../a.bin\n");
+    const report = await runArchive(
+      f.options({ apply: true, sources: [file, alias], inUseFile: inUse }),
+    );
+    expect(report.refused).toEqual([
+      { path: "~/runs/active/a.bin", reason: "in_use" },
+      { path: "~/alias.bin", reason: "in_use" },
+    ]);
+    expect(f.hashed).toEqual([]);
+    expect(readFileSync(file, "utf8")).toBe("keep");
+    expect(readFileSync(alias, "utf8")).toBe("keep");
+  });
+
+  it("matches Unicode-equivalent exclusions with case folding independent of on-disk lookup", () => {
+    const ctx = { home: "/h", inUse: ["/h/Runs/Café"], registeredVms: ["VM É"] };
+    expect(refusalFor("/h/runs/cafe\u0301/a.bin", ctx)).toBe("in_use");
+    expect(refusalFor("/h/vms/vm e\u0301/a.bin", ctx)).toBe("registered_vm");
+    expect(refusalFor("/h/vms/VM E\u0301/a.bin", { ...ctx, caseInsensitive: false })).toBe(
+      "registered_vm",
+    );
   });
 });
 
@@ -639,7 +987,7 @@ describe("round-2 fail-closed hardening (#1077)", () => {
       const osw = f.write("mycovms/OSWorld-Reference/a.bin");
       const regVm = f.write("VMs/MYCO-WIN11/disk.raw");
       const active = f.write("runs/active/a.bin");
-      const vmOk = f.write("VMs/iso/dl/a.bin");
+      const vmOk = f.write("vms/iso/dl/a.bin");
       f.probes.registeredVms = async () => ["myco-win11"];
       const inUse = f.write(".myco/archive/in-use.txt", "~/Runs/Active\n");
 
@@ -655,7 +1003,7 @@ describe("round-2 fail-closed hardening (#1077)", () => {
             join(f.home, "MYCOVMS/osworld-reference/a.bin"),
             join(f.home, "VMs/MYCO-WIN11/disk.raw"),
             join(f.home, "runs/active/a.bin"),
-            join(f.home, "vms/iso/dl/a.bin"),
+            vmOk,
           ],
         }),
       );
@@ -668,7 +1016,7 @@ describe("round-2 fail-closed hardening (#1077)", () => {
         "in_use",
       ]);
       expect(report.vmLock).toBe("taken");
-      expect(report.archived.map((a) => a.path)).toEqual(["VMs/iso/dl/a.bin"]);
+      expect(report.archived.map((a) => a.path.toLowerCase())).toEqual(["vms/iso/dl/a.bin"]);
       for (const kept of [ssh, t3, sec, osw, regVm, active]) expect(existsSync(kept)).toBe(true);
       expect(existsSync(vmOk)).toBe(false);
     }
@@ -770,7 +1118,7 @@ describe("round-2 fail-closed hardening (#1077)", () => {
     }
   });
 
-  it("leaves local files intact and populates report.failed on mkdir/copy/hash I/O errors", async () => {
+  it("leaves local files intact on mkdir, source hash and manifest I/O errors", async () => {
     // 1. Obstructed archiveRoot (mkdir EEXIST)
     const f1 = fixture();
     const a1 = f1.write("runs/r1/a.bin", "data1");
@@ -796,7 +1144,7 @@ describe("round-2 fail-closed hardening (#1077)", () => {
     expect(r2.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "hash_failed" }]);
     expect(existsSync(a2)).toBe(true);
 
-    // 3. Copy failure (obstructed parent directory in destination)
+    // 3. mkdir failure (obstructed parent directory in destination)
     const f3 = fixture();
     const a3 = f3.write("runs/r1/sub/a.bin", "data3");
     mkdirSync(join(f3.archive, "runs/r1"), { recursive: true });
