@@ -103,3 +103,12 @@ Read AGENTS.md too; it is imported here:
 
 - The first line of every brief is a short task title, such as `#856 Track I builder` or `#827 round-2 verifier`. The session is named from that line.
 - After the title, a brief says "Follow CLAUDE.md" and adds only task-specific rules.
+
+## 11. Usage budget
+
+1. Briefs state exact acceptance tests up front; builders run them (plus lint/typecheck and the relevant e2e) BEFORE marking Ready, so verifier rounds are not spent on things a test would catch.
+2. Max 2 concurrent model sessions per provider (critical path first). Do not relaunch several builders at once right after a quota reset.
+3. Model time is for judgment only: tests, mutation runs, CI waits, re-syncs and polling run as scripts or in CI; sessions read the result instead of babysitting.
+4. Verifier depth follows the tier strictly: Tier 0 and test-only/docs changes merge on green CI with no verifier; Tier 1 one light round; full adversarial verifiers only for Tier 2 (gate integrity, security, evidence numbers).
+5. When a limit interrupts a session, resume that same session/branch with its pushed work; never start a fresh builder that re-reads everything unless the session is gone.
+6. Keep Coordinator turns short: no full re-listing of all threads or PRs each wake; act on what changed.
