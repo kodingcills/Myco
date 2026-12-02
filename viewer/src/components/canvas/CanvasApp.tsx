@@ -22,7 +22,7 @@ import {
   renderCanvasWorld,
   type ScreenBox,
 } from "../../canvas/canvas-renderer.ts";
-import { hasPendingCeilingGate, nodeSortOrder, useCanvasStore } from "../../canvas/canvas-store.ts";
+import { nodeSortOrder, startAutoplayLoop, useCanvasStore } from "../../canvas/canvas-store.ts";
 import { MockStreamPool } from "../../canvas/mock-streams.ts";
 import type { CanvasNode, NodeOverride, NodeStatus, ZoomLevel } from "../../canvas/types.ts";
 import {
@@ -107,6 +107,8 @@ declare global {
         zoom: number;
         timelineT: number;
         playing: boolean;
+        playbackEventSeq: number;
+        playbackSessionId: number;
         selectedNodeId?: string;
         focusedNodeId?: string;
         minCanvasFontPx: number;
@@ -169,6 +171,7 @@ export function CanvasApp() {
   const forkParam = useCanvasStore((s) => s.forkParam);
   const timelineT = useCanvasStore((s) => s.timelineT);
   const playing = useCanvasStore((s) => s.playing);
+  const playbackSessionId = useCanvasStore((s) => s.playbackSessionId);
   const previewsEnabled = useCanvasStore((s) => s.previewsEnabled);
   const movableLayout = useCanvasStore((s) => s.movableLayout);
   const savedPositions = useCanvasStore((s) => s.savedPositions);
@@ -310,6 +313,7 @@ export function CanvasApp() {
         pixelMode: Boolean(focus && pixel),
         nodeOverrides: overrides,
         playbackEventSeq: 0,
+        playbackSessionId: prevStore.playbackSessionId + 1,
         forkGateVerifiedAt:
           fork && safeT >= UMBRELLA_FORK_GATE_SEC ? UMBRELLA_FORK_GATE_SEC : undefined,
         forkGateVerifiedSeq: undefined,
@@ -671,51 +675,12 @@ export function CanvasApp() {
   // 1x autoplay timeline loop (0:00 -> 1:00 over 60s), pausing at 0:30 failure & 0:50 merge hold
   useEffect(() => {
     if (!playing || scenario !== "w1") return;
-    let raf = 0;
-    let last = performance.now();
-    const step = (now: number) => {
-      const dtSec = Math.min(0.1, Math.max(0, (now - last) / 1000));
-      last = now;
-      const store = useCanvasStore.getState();
-      const prevT = store.timelineT;
-      const nextT = prevT + dtSec;
-
-      const uOv = store.nodeOverrides["extract-umbrella"];
-      const umbrellaResolved = Boolean(
-        store.forkParam ||
-          uOv?.forkedFromCp1 ||
-          uOv?.retriedFromCp1 ||
-          uOv?.takeoverActive ||
-          uOv?.takeoverResolvedAs,
-      );
-      if (!umbrellaResolved && prevT < UMBRELLA_FAIL_SEC && nextT >= UMBRELLA_FAIL_SEC) {
-        store.setTimelineT(UMBRELLA_FAIL_SEC);
-        store.setPlaying(false);
-        return;
-      }
-
-      const mOv = store.nodeOverrides.merge;
-      const mergeResolved = Boolean(mOv?.holdResolution || mOv?.takeoverResolvedAs);
-      if (!mergeResolved && prevT < MERGE_HOLD_SEC && nextT >= MERGE_HOLD_SEC) {
-        store.setTimelineT(MERGE_HOLD_SEC);
-        store.setPlaying(false);
-        return;
-      }
-
-      store.advancePlayback(nextT, umbrellaResolved);
-      if (
-        nextT >= TIMELINE_DURATION_SEC &&
-        !hasPendingCeilingGate(useCanvasStore.getState(), umbrellaResolved)
-      ) {
-        store.setPlaying(false);
-        return;
-      }
-
-      raf = requestAnimationFrame(step);
-    };
-    raf = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(raf);
-  }, [playing, scenario]);
+    const live = useCanvasStore.getState();
+    if (!live.playing || live.scenario !== "w1" || live.playbackSessionId !== playbackSessionId) {
+      return;
+    }
+    return startAutoplayLoop(playbackSessionId);
+  }, [playing, scenario, playbackSessionId]);
 
   // Follow run tracks the active attention/running node
   useEffect(() => {
@@ -773,6 +738,8 @@ export function CanvasApp() {
           zoom: cameraRef.current.zoom,
           timelineT: s.timelineT,
           playing: s.playing,
+          playbackEventSeq: s.playbackEventSeq,
+          playbackSessionId: s.playbackSessionId,
           selectedNodeId: s.selectedNodeId,
           focusedNodeId: s.focusedNodeId,
           minCanvasFontPx: getMinCanvasFontObserved(),
@@ -1695,7 +1662,10 @@ export function CanvasApp() {
             data-compact="true"
             data-icon-only="true"
             aria-label={playing ? "Pause demo" : "Play demo"}
-            onClick={() => useCanvasStore.getState().setPlaying(!playing)}
+            onClick={() => {
+              const s = useCanvasStore.getState();
+              s.setPlaying(!s.playing);
+            }}
           >
             {playing ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
           </button>

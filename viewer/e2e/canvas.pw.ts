@@ -887,6 +887,361 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   await context.close();
 });
 
+test("gate integrity: queued rAF after Pause or Pause/Play never records Final check gate while resumed Play completes", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    offline: true,
+    reducedMotion: "no-preference",
+    viewport: { width: 1440, height: 900 },
+    deviceScaleFactor: 2,
+  });
+  const page = await context.newPage();
+  const offline = checkOffline(page);
+
+  await page.addInitScript(() => {
+    type CapturedRaf = {
+      id: number;
+      cb: FrameRequestCallback;
+      scheduledAt: number;
+      nativeTs: number | null;
+      cancelled: boolean;
+      dispatched: boolean;
+    };
+    const origRAF = window.requestAnimationFrame.bind(window);
+    const origCAF = window.cancelAnimationFrame.bind(window);
+    const knownIdleCallbacks = new Set<FrameRequestCallback>();
+    const captured: CapturedRaf[] = [];
+    let recordingIdle = false;
+    let capturingPlayback = false;
+    let nextFakeId = 1_000_000;
+
+    window.requestAnimationFrame = (cb: FrameRequestCallback): number => {
+      if (recordingIdle) {
+        knownIdleCallbacks.add(cb);
+        return origRAF(cb);
+      }
+      if (capturingPlayback && !knownIdleCallbacks.has(cb)) {
+        const entry: CapturedRaf = {
+          id: ++nextFakeId,
+          cb,
+          scheduledAt: performance.now(),
+          nativeTs: null,
+          cancelled: false,
+          dispatched: false,
+        };
+        captured.push(entry);
+        const recordNativeTs = (ts: number) => {
+          if (ts <= entry.scheduledAt) {
+            origRAF(recordNativeTs);
+            return;
+          }
+          entry.nativeTs = ts;
+        };
+        origRAF(recordNativeTs);
+        return entry.id;
+      }
+      return origRAF(cb);
+    };
+
+    window.cancelAnimationFrame = (id: number): void => {
+      const entry = captured.find((item) => item.id === id);
+      if (entry) {
+        entry.cancelled = true;
+        return;
+      }
+      origCAF(id);
+    };
+
+    (globalThis as Record<string, unknown>).__MYCO_RAF_PROBE__ = {
+      recordIdleCallbacks: () =>
+        new Promise<number>((resolve) => {
+          recordingIdle = true;
+          origRAF(() =>
+            origRAF(() =>
+              origRAF(() => {
+                recordingIdle = false;
+                resolve(knownIdleCallbacks.size);
+              }),
+            ),
+          );
+        }),
+      startCapture: () => {
+        captured.length = 0;
+        capturingPlayback = true;
+      },
+      stopCapture: () => {
+        capturingPlayback = false;
+      },
+      getSummary: () =>
+        captured.map((e) => ({
+          id: e.id,
+          hasNativeTs: e.nativeTs !== null,
+          cancelled: e.cancelled,
+          dispatched: e.dispatched,
+        })),
+      dispatchCaptured: (index: number) => {
+        const entry = captured[index];
+        if (!entry || entry.nativeTs === null) {
+          throw new Error(`No ready captured rAF at index ${index}`);
+        }
+        entry.dispatched = true;
+        entry.cb(entry.nativeTs);
+        return { capturedCount: captured.length };
+      },
+      clickPausePlaySyncAndDispatch: (index: number) => {
+        const entry = captured[index];
+        if (!entry || entry.nativeTs === null) {
+          throw new Error(`No ready captured rAF at index ${index}`);
+        }
+        const btn = document.querySelector<HTMLButtonElement>(
+          '[data-canvas-status] button[aria-label="Pause demo"]',
+        );
+        if (!btn) {
+          throw new Error("Pause demo button not found");
+        }
+        // Synchronously toggle playing true -> false -> true before React effect cleanup runs.
+        btn.click();
+        btn.click();
+        entry.dispatched = true;
+        entry.cb(entry.nativeTs);
+        return { capturedCount: captured.length };
+      },
+    };
+  });
+
+  // Exact R1 FAIL setup: fork-parameter W1 demo, approve Merge at 58.875s, advance to 59.125s
+  // for Merge's gate, scrub to 60s. Final check is Running and playback is paused.
+  await openCanvas(page, "t=50&fork=1&sel=merge&case=r2-queued-raf");
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(58.875, false));
+  await page.waitForTimeout(80);
+  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59.125));
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(60, false));
+  await page.waitForTimeout(80);
+
+  const initial = await page.evaluate(() => {
+    const st = window.__MYCO_CANVAS__?.getState();
+    const boxes = window.__MYCO_CANVAS__?.getHitBoxes() ?? [];
+    return {
+      timelineT: st?.timelineT,
+      playing: st?.playing,
+      playbackEventSeq: st?.playbackEventSeq,
+      mergeH: boxes.find((b) => b.kind === "node" && b.id === "merge")?.worldH,
+      finalH: boxes.find((b) => b.kind === "node" && b.id === "final-check")?.worldH,
+    };
+  });
+  expect(initial.timelineT).toBe(60);
+  expect(initial.playing).toBe(false);
+  expect(initial.mergeH).toBe(tokens.layout.canvasChipHeight);
+  expect(initial.finalH).toBe(tokens.layout.canvasCardHeight);
+  const seqBefore = initial.playbackEventSeq!;
+
+  // Identify steady-state render-loop rAF callbacks so only playback callbacks are interposed.
+  const idleCount = await page.evaluate(() =>
+    (
+      globalThis as unknown as {
+        __MYCO_RAF_PROBE__: { recordIdleCallbacks: () => Promise<number> };
+      }
+    ).__MYCO_RAF_PROBE__.recordIdleCallbacks(),
+  );
+  expect(idleCount).toBeGreaterThan(0);
+
+  // 1. Exact R1 FAIL race: Play queues a playback rAF callback; click real Pause immediately
+  //    before dispatching that callback with a real native frame timestamp.
+  await page.evaluate(() =>
+    (
+      globalThis as unknown as { __MYCO_RAF_PROBE__: { startCapture: () => void } }
+    ).__MYCO_RAF_PROBE__.startCapture(),
+  );
+  await page.locator("[data-canvas-status]").getByRole("button", { name: "Play demo" }).click();
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const list = (
+            globalThis as unknown as {
+              __MYCO_RAF_PROBE__: {
+                getSummary: () => Array<{ hasNativeTs: boolean; cancelled: boolean }>;
+              };
+            }
+          ).__MYCO_RAF_PROBE__.getSummary();
+          return list.length >= 1 && list[0]!.hasNativeTs;
+        }),
+      { timeout: 3000 },
+    )
+    .toBe(true);
+
+  await page.locator("[data-canvas-status]").getByRole("button", { name: "Pause demo" }).click();
+  const pausedBeforeDispatch = await page.evaluate(() => window.__MYCO_CANVAS__?.getState());
+  expect(pausedBeforeDispatch?.playing).toBe(false);
+
+  const afterPausedDispatch = await page.evaluate(() => {
+    const res = (
+      globalThis as unknown as {
+        __MYCO_RAF_PROBE__: { dispatchCaptured: (index: number) => { capturedCount: number } };
+      }
+    ).__MYCO_RAF_PROBE__.dispatchCaptured(0);
+    const st = window.__MYCO_CANVAS__?.getState();
+    const boxes = window.__MYCO_CANVAS__?.getHitBoxes() ?? [];
+    return {
+      capturedCount: res.capturedCount,
+      playing: st?.playing,
+      timelineT: st?.timelineT,
+      playbackEventSeq: st?.playbackEventSeq,
+      finalH: boxes.find((b) => b.kind === "node" && b.id === "final-check")?.worldH,
+    };
+  });
+  expect(afterPausedDispatch.playing).toBe(false);
+  expect(afterPausedDispatch.timelineT).toBe(60);
+  expect(afterPausedDispatch.playbackEventSeq).toBe(seqBefore);
+  expect(afterPausedDispatch.finalH).toBe(tokens.layout.canvasCardHeight);
+  expect(afterPausedDispatch.capturedCount).toBe(1);
+
+  // Stop capturing before opening/closing Focus so Focus/Escape rAF callbacks run normally.
+  await page.evaluate(() =>
+    (
+      globalThis as unknown as { __MYCO_RAF_PROBE__: { stopCapture: () => void } }
+    ).__MYCO_RAF_PROBE__.stopCapture(),
+  );
+  await page.waitForTimeout(80);
+  await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("final-check"));
+  const finalFocus = page.getByRole("region", { name: "Focus view: final check" });
+  await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Running");
+  await page.keyboard.press("Escape");
+  await expect(finalFocus).toHaveCount(0);
+  // Drain Escape's focus-restore rAF before capturing playback callbacks for the Pause/Play cycle.
+  await page.evaluate(
+    () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+  );
+
+  // 2a. Stale callback dispatched AFTER a full Pause -> Play cycle while live playback is playing.
+  await page.evaluate(() =>
+    (
+      globalThis as unknown as { __MYCO_RAF_PROBE__: { startCapture: () => void } }
+    ).__MYCO_RAF_PROBE__.startCapture(),
+  );
+  await page.locator("[data-canvas-status]").getByRole("button", { name: "Play demo" }).click();
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const list = (
+            globalThis as unknown as {
+              __MYCO_RAF_PROBE__: { getSummary: () => Array<{ hasNativeTs: boolean }> };
+            }
+          ).__MYCO_RAF_PROBE__.getSummary();
+          return list.length >= 1 && list[0]!.hasNativeTs;
+        }),
+      { timeout: 3000 },
+    )
+    .toBe(true);
+  await page.locator("[data-canvas-status]").getByRole("button", { name: "Pause demo" }).click();
+  expect(await page.evaluate(() => window.__MYCO_CANVAS__?.getState().playing)).toBe(false);
+  await page.locator("[data-canvas-status]").getByRole("button", { name: "Play demo" }).click();
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const list = (
+            globalThis as unknown as {
+              __MYCO_RAF_PROBE__: { getSummary: () => Array<{ hasNativeTs: boolean }> };
+            }
+          ).__MYCO_RAF_PROBE__.getSummary();
+          return list.length >= 2 && list[1]!.hasNativeTs;
+        }),
+      { timeout: 3000 },
+    )
+    .toBe(true);
+
+  const afterStaleCycleDispatch = await page.evaluate(() => {
+    const res = (
+      globalThis as unknown as {
+        __MYCO_RAF_PROBE__: { dispatchCaptured: (index: number) => { capturedCount: number } };
+      }
+    ).__MYCO_RAF_PROBE__.dispatchCaptured(0);
+    const st = window.__MYCO_CANVAS__?.getState();
+    const boxes = window.__MYCO_CANVAS__?.getHitBoxes() ?? [];
+    return {
+      capturedCount: res.capturedCount,
+      playing: st?.playing,
+      timelineT: st?.timelineT,
+      playbackEventSeq: st?.playbackEventSeq,
+      finalH: boxes.find((b) => b.kind === "node" && b.id === "final-check")?.worldH,
+    };
+  });
+  expect(afterStaleCycleDispatch.playing).toBe(true);
+  expect(afterStaleCycleDispatch.timelineT).toBe(60);
+  expect(afterStaleCycleDispatch.playbackEventSeq).toBe(seqBefore);
+  expect(afterStaleCycleDispatch.finalH).toBe(tokens.layout.canvasCardHeight);
+  expect(afterStaleCycleDispatch.capturedCount).toBe(2);
+
+  // 2b. Synchronous Pause + Play before React effect cleanup runs: stale frame from session 2
+  //     must still be rejected by live playbackSessionId even though playing is already true again.
+  const afterSyncCycleDispatch = await page.evaluate(() => {
+    const res = (
+      globalThis as unknown as {
+        __MYCO_RAF_PROBE__: {
+          clickPausePlaySyncAndDispatch: (index: number) => { capturedCount: number };
+        };
+      }
+    ).__MYCO_RAF_PROBE__.clickPausePlaySyncAndDispatch(1);
+    const st = window.__MYCO_CANVAS__?.getState();
+    const boxes = window.__MYCO_CANVAS__?.getHitBoxes() ?? [];
+    return {
+      capturedCount: res.capturedCount,
+      playing: st?.playing,
+      timelineT: st?.timelineT,
+      playbackEventSeq: st?.playbackEventSeq,
+      finalH: boxes.find((b) => b.kind === "node" && b.id === "final-check")?.worldH,
+    };
+  });
+  expect(afterSyncCycleDispatch.playing).toBe(true);
+  expect(afterSyncCycleDispatch.timelineT).toBe(60);
+  expect(afterSyncCycleDispatch.playbackEventSeq).toBe(seqBefore);
+  expect(afterSyncCycleDispatch.finalH).toBe(tokens.layout.canvasCardHeight);
+
+  // 3. Positive control: release capture and let ordinary resumed forward playback complete
+  //    Final check cleanly at the 60s ceiling.
+  await page.evaluate(() =>
+    (
+      globalThis as unknown as { __MYCO_RAF_PROBE__: { stopCapture: () => void } }
+    ).__MYCO_RAF_PROBE__.stopCapture(),
+  );
+  await page.locator("[data-canvas-status]").getByRole("button", { name: "Pause demo" }).click();
+  await page.locator("[data-canvas-status]").getByRole("button", { name: "Play demo" }).click();
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const st = window.__MYCO_CANVAS__?.getState();
+          const boxes = window.__MYCO_CANVAS__?.getHitBoxes() ?? [];
+          return {
+            timelineT: st?.timelineT,
+            playing: st?.playing,
+            progressed: (st?.playbackEventSeq ?? 0) > 0,
+            finalH: boxes.find((b) => b.kind === "node" && b.id === "final-check")?.worldH,
+          };
+        }),
+      { timeout: 3000 },
+    )
+    .toEqual({
+      timelineT: 60,
+      playing: false,
+      progressed: true,
+      finalH: tokens.layout.canvasChipHeight,
+    });
+
+  const finalSeq = await page.evaluate(() => window.__MYCO_CANVAS__?.getState().playbackEventSeq);
+  expect(finalSeq).toBeGreaterThan(seqBefore);
+  await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("final-check"));
+  await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Verified");
+  await page.keyboard.press("Escape");
+
+  offline();
+  await context.close();
+});
+
 test("keyboard Enter/Esc produce 0ms animation, reduced motion uses no transform, and group persistence survives reload", async ({
   browser,
 }) => {

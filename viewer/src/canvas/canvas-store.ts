@@ -13,6 +13,7 @@ import {
   FINAL_CHECK_GATE_SEC,
   isStrictlyAfterCausalPoint,
   MERGE_GATE_SEC,
+  MERGE_HOLD_SEC,
   SOYLENT_GATE_SEC,
   TIMELINE_DURATION_SEC,
   UMBRELLA_FAIL_SEC,
@@ -146,6 +147,7 @@ export interface CanvasStoreState {
   activeStreamCount: number;
   nodeOverrides: Record<string, NodeOverride>;
   playbackEventSeq: number;
+  playbackSessionId: number;
   forkGateVerifiedAt?: number;
   forkGateVerifiedSeq?: number;
   soylentGateVerifiedAt?: number;
@@ -324,6 +326,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   activeStreamCount: 0,
   nodeOverrides: {},
   playbackEventSeq: 0,
+  playbackSessionId: 0,
   forkGateVerifiedAt: undefined,
   forkGateVerifiedSeq: undefined,
   soylentGateVerifiedAt: undefined,
@@ -341,20 +344,26 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   replayCount: 0,
 
   setScenario: (scenario) =>
-    set({
+    set((s) => ({
       scenario,
       selectedNodeId: undefined,
       selectedByKeyboard: false,
       focusedNodeId: undefined,
       pixelMode: false,
-      fitRequestCount: get().fitRequestCount + 1,
-    }),
-  setWorstCase: (worstCase) =>
-    set((s) => ({
-      worstCase,
-      timelineT: worstCase && s.timelineT < UMBRELLA_FAIL_SEC ? UMBRELLA_FAIL_SEC : s.timelineT,
-      playing: worstCase ? false : s.playing,
+      playbackSessionId: scenario !== s.scenario ? s.playbackSessionId + 1 : s.playbackSessionId,
+      fitRequestCount: s.fitRequestCount + 1,
     })),
+  setWorstCase: (worstCase) =>
+    set((s) => {
+      const nextPlaying = worstCase ? false : s.playing;
+      return {
+        worstCase,
+        timelineT: worstCase && s.timelineT < UMBRELLA_FAIL_SEC ? UMBRELLA_FAIL_SEC : s.timelineT,
+        playing: nextPlaying,
+        playbackSessionId:
+          nextPlaying !== s.playing ? s.playbackSessionId + 1 : s.playbackSessionId,
+      };
+    }),
   setForkParam: (forkParam) => set({ forkParam }),
   setTimelineT: (t) =>
     set((s) =>
@@ -525,7 +534,10 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         nodeGateVerifiedSeq,
       };
     }),
-  setPlaying: (playing) => set({ playing }),
+  setPlaying: (playing) =>
+    set((s) =>
+      s.playing === playing ? s : { playing, playbackSessionId: s.playbackSessionId + 1 },
+    ),
   setPreviewsEnabled: (previewsEnabled) => set({ previewsEnabled }),
   setMovableLayout: (movableLayout) => {
     const s = get();
@@ -636,6 +648,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       pixelMode: false,
       nodeOverrides: {},
       playbackEventSeq: 0,
+      playbackSessionId: s.playbackSessionId + 1,
       forkGateVerifiedAt: undefined,
       forkGateVerifiedSeq: undefined,
       soylentGateVerifiedAt: undefined,
@@ -672,8 +685,12 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       const prev = s.nodeOverrides[id] ?? {};
       const nextSeq = s.playbackEventSeq + 1;
       const clearedIds = id === "extract-globex" ? [id, "extract-globex-2"] : [id];
+      const nextPlaying =
+        id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing;
       return {
         playbackEventSeq: nextSeq,
+        playbackSessionId:
+          nextPlaying !== s.playing ? s.playbackSessionId + 1 : s.playbackSessionId,
         nodeOverrides: {
           ...s.nodeOverrides,
           [id]: { ...prev, retriedFromCp1: true, retriedAt: s.timelineT, retriedSeq: nextSeq },
@@ -690,7 +707,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedSeq,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, ...clearedIds),
         nodeGateVerifiedSeq: clearGateEntries(s.nodeGateVerifiedSeq, ...clearedIds),
-        playing: id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing,
+        playing: nextPlaying,
       };
     }),
   forkFromCp1: (id) =>
@@ -698,8 +715,12 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       const prev = s.nodeOverrides[id] ?? {};
       const nextSeq = s.playbackEventSeq + 1;
       const clearedIds = id === "extract-umbrella" ? [id, "extract-umbrella-f1"] : [id];
+      const nextPlaying =
+        id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing;
       return {
         playbackEventSeq: nextSeq,
+        playbackSessionId:
+          nextPlaying !== s.playing ? s.playbackSessionId + 1 : s.playbackSessionId,
         nodeOverrides: {
           ...s.nodeOverrides,
           [id]: { ...prev, forkedFromCp1: true, forkedAt: s.timelineT, forkedSeq: nextSeq },
@@ -708,7 +729,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         forkGateVerifiedSeq: id === "extract-umbrella" ? undefined : s.forkGateVerifiedSeq,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, ...clearedIds),
         nodeGateVerifiedSeq: clearGateEntries(s.nodeGateVerifiedSeq, ...clearedIds),
-        playing: id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing,
+        playing: nextPlaying,
         operatorLog: [
           ...s.operatorLog,
           {
@@ -728,8 +749,12 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
     set((s) => {
       const prev = s.nodeOverrides[id] ?? {};
       const nextSeq = s.playbackEventSeq + 1;
+      const nextPlaying =
+        id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing;
       return {
         playbackEventSeq: nextSeq,
+        playbackSessionId:
+          nextPlaying !== s.playing ? s.playbackSessionId + 1 : s.playbackSessionId,
         nodeOverrides: {
           ...s.nodeOverrides,
           [id]: {
@@ -754,7 +779,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedSeq,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
         nodeGateVerifiedSeq: clearGateEntries(s.nodeGateVerifiedSeq, id),
-        playing: id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing,
+        playing: nextPlaying,
       };
     }),
   handBackFixedIt: (id) =>
@@ -1130,6 +1155,95 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       ),
     })),
 }));
+
+export interface AutoplayScheduler {
+  requestFrame: (cb: (now: number) => void) => number;
+  cancelFrame: (id: number) => void;
+  now: () => number;
+}
+
+/**
+ * 1x autoplay timeline loop (0:00 -> 1:00 over 60s), pausing at 0:30 failure & 0:50 merge hold.
+ * Checks live store state (`playing`, `scenario`, and `playbackSessionId`) plus per-frame token
+ * so queued or stale animation-frame callbacks dispatched after Pause or a Pause/Play cycle
+ * can never advance time, record gate events, or reschedule themselves.
+ */
+export function startAutoplayLoop(
+  sessionId: number,
+  scheduler: AutoplayScheduler = {
+    requestFrame: (cb) => requestAnimationFrame(cb),
+    cancelFrame: (id) => cancelAnimationFrame(id),
+    now: () => performance.now(),
+  },
+): () => void {
+  let active = true;
+  let raf = 0;
+  let frameSeq = 0;
+  let last = scheduler.now();
+
+  const scheduleNext = () => {
+    const expectedSeq = ++frameSeq;
+    raf = scheduler.requestFrame((now) => step(now, expectedSeq));
+  };
+
+  const step = (now: number, expectedSeq: number) => {
+    if (!active || expectedSeq !== frameSeq) return;
+    const store = useCanvasStore.getState();
+    if (!store.playing || store.scenario !== "w1" || store.playbackSessionId !== sessionId) {
+      return;
+    }
+
+    const dtSec = Math.min(0.1, Math.max(0, (now - last) / 1000));
+    last = now;
+    const prevT = store.timelineT;
+    const nextT = prevT + dtSec;
+
+    const uOv = store.nodeOverrides["extract-umbrella"];
+    const umbrellaResolved = Boolean(
+      store.forkParam ||
+        uOv?.forkedFromCp1 ||
+        uOv?.retriedFromCp1 ||
+        uOv?.takeoverActive ||
+        uOv?.takeoverResolvedAs,
+    );
+    if (!umbrellaResolved && prevT < UMBRELLA_FAIL_SEC && nextT >= UMBRELLA_FAIL_SEC) {
+      store.setTimelineT(UMBRELLA_FAIL_SEC);
+      store.setPlaying(false);
+      return;
+    }
+
+    const mOv = store.nodeOverrides.merge;
+    const mergeResolved = Boolean(mOv?.holdResolution || mOv?.takeoverResolvedAs);
+    if (!mergeResolved && prevT < MERGE_HOLD_SEC && nextT >= MERGE_HOLD_SEC) {
+      store.setTimelineT(MERGE_HOLD_SEC);
+      store.setPlaying(false);
+      return;
+    }
+
+    store.advancePlayback(nextT, umbrellaResolved);
+    const afterStore = useCanvasStore.getState();
+    if (
+      !afterStore.playing ||
+      afterStore.scenario !== "w1" ||
+      afterStore.playbackSessionId !== sessionId
+    ) {
+      return;
+    }
+    if (nextT >= TIMELINE_DURATION_SEC && !hasPendingCeilingGate(afterStore, umbrellaResolved)) {
+      afterStore.setPlaying(false);
+      return;
+    }
+
+    scheduleNext();
+  };
+
+  scheduleNext();
+  return () => {
+    active = false;
+    frameSeq += 1;
+    scheduler.cancelFrame(raf);
+  };
+}
 
 export function getActiveSnapshot(): CanvasSnapshot {
   const s = useCanvasStore.getState();

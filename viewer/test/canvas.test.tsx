@@ -8,10 +8,12 @@ import {
   statusStyleFor,
 } from "../src/canvas/canvas-renderer.ts";
 import {
+  type AutoplayScheduler,
   getActiveSnapshot,
   hasPendingCeilingGate,
   LAYOUT_STORAGE_KEY,
   loadSavedLayout,
+  startAutoplayLoop,
   useCanvasStore,
 } from "../src/canvas/canvas-store.ts";
 import {
@@ -180,6 +182,7 @@ beforeEach(() => {
     shortcutsOpen: false,
     nodeOverrides: {},
     playbackEventSeq: 0,
+    playbackSessionId: 0,
     forkGateVerifiedAt: undefined,
     forkGateVerifiedSeq: undefined,
     soylentGateVerifiedAt: undefined,
@@ -895,6 +898,134 @@ test("scrub-to-60s, seek, pause/resume, zero-elapsed, and negative-elapsed NEVER
       getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.verdictLabel,
       variant.name,
     ).toBe("Verified");
+  }
+});
+
+test("queued autoplay animation frames cannot advance playback or record gates after Pause or a Pause/Play cycle", () => {
+  const variants = [
+    { name: "w1-operator-fork", forkParam: false, worstCase: false },
+    { name: "w1-fork-param", forkParam: true, worstCase: false },
+    { name: "w1-worst-operator-fork", forkParam: false, worstCase: true },
+  ] as const;
+
+  for (const variant of variants) {
+    useCanvasStore.getState().replayDemo();
+    const store = useCanvasStore.getState();
+    store.setWorstCase(variant.worstCase);
+    store.setForkParam(variant.forkParam);
+    store.setPlaying(false);
+
+    // Establish verified fork + Merge gate at 59.125s, then scrub to 60s while paused.
+    store.setTimelineT(30);
+    if (!variant.forkParam) {
+      store.forkFromCp1("extract-umbrella");
+      store.setPlaying(false);
+    }
+    store.advancePlayback(UMBRELLA_FORK_GATE_SEC, true);
+    store.setTimelineT(58.875);
+    store.resolveHold("merge", "approved");
+    store.advancePlayback(59.125, true);
+    store.setTimelineT(60);
+
+    expect(useCanvasStore.getState().mergeGateVerifiedAt, variant.name).toBe(59.125);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(useCanvasStore.getState().playing, variant.name).toBe(false);
+    const seqBefore = useCanvasStore.getState().playbackEventSeq;
+
+    let clockMs = 1_000;
+    const frames: Array<{ id: number; cb: (now: number) => void; cancelled: boolean }> = [];
+    let nextId = 1;
+    const scheduler: AutoplayScheduler = {
+      requestFrame: (cb) => {
+        const id = nextId++;
+        frames.push({ id, cb, cancelled: false });
+        return id;
+      },
+      cancelFrame: (id) => {
+        const entry = frames.find((f) => f.id === id);
+        if (entry) entry.cancelled = true;
+      },
+      now: () => clockMs,
+    };
+
+    // Case 1: Queued callback dispatched AFTER Pause (even before effect cleanup runs).
+    store.setPlaying(true);
+    const session1 = useCanvasStore.getState().playbackSessionId;
+    const cleanup1 = startAutoplayLoop(session1, scheduler);
+    const queuedAfterPlay = frames.at(-1)!;
+    const countBeforeDispatch = frames.length;
+
+    store.setPlaying(false);
+    expect(useCanvasStore.getState().playing, variant.name).toBe(false);
+    clockMs += 32;
+    queuedAfterPlay.cb(clockMs);
+
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(useCanvasStore.getState().playbackEventSeq, variant.name).toBe(seqBefore);
+    expect(useCanvasStore.getState().playing, variant.name).toBe(false);
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.status,
+      variant.name,
+    ).toBe("running");
+    expect(frames.length, variant.name).toBe(countBeforeDispatch);
+    cleanup1();
+
+    // Case 2a: Stale callback dispatched AFTER a synchronous Pause -> Play before cleanup runs.
+    store.setPlaying(true);
+    const session2 = useCanvasStore.getState().playbackSessionId;
+    const cleanup2 = startAutoplayLoop(session2, scheduler);
+    const staleCbBeforeCleanup = frames.at(-1)!;
+
+    store.setPlaying(false);
+    store.setPlaying(true);
+    const session3 = useCanvasStore.getState().playbackSessionId;
+    expect(session3, variant.name).toBeGreaterThan(session2);
+    expect(useCanvasStore.getState().playing, variant.name).toBe(true);
+
+    const countBeforeStale = frames.length;
+    clockMs += 32;
+    staleCbBeforeCleanup.cb(clockMs);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(useCanvasStore.getState().playbackEventSeq, variant.name).toBe(seqBefore);
+    expect(useCanvasStore.getState().playing, variant.name).toBe(true);
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.status,
+      variant.name,
+    ).toBe("running");
+    expect(frames.length, variant.name).toBe(countBeforeStale);
+
+    // Case 2b: Same stale callback dispatched after cleanup while live session 3 is active.
+    cleanup2();
+    const cleanup3 = startAutoplayLoop(session3, scheduler);
+    const liveCb3 = frames.at(-1)!;
+    const countWithLive3 = frames.length;
+    clockMs += 32;
+    staleCbBeforeCleanup.cb(clockMs);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(useCanvasStore.getState().playbackEventSeq, variant.name).toBe(seqBefore);
+    expect(useCanvasStore.getState().playing, variant.name).toBe(true);
+    expect(frames.length, variant.name).toBe(countWithLive3);
+
+    // Case 3 (positive control): Ordinary resumed forward playback via live session 3 verifies
+    // final-check at the 60s ceiling and stops cleanly; duplicate invocation is ignored.
+    clockMs += 32;
+    liveCb3.cb(clockMs);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBe(60);
+    expect(useCanvasStore.getState().playbackEventSeq, variant.name).toBe(seqBefore + 1);
+    expect(useCanvasStore.getState().playing, variant.name).toBe(false);
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.status,
+      variant.name,
+    ).toBe("verified");
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.verdictLabel,
+      variant.name,
+    ).toBe("Verified");
+
+    clockMs += 32;
+    liveCb3.cb(clockMs);
+    expect(useCanvasStore.getState().playbackEventSeq, variant.name).toBe(seqBefore + 1);
+    cleanup3();
   }
 });
 
