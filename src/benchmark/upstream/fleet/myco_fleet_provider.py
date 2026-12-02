@@ -32,15 +32,27 @@ Behaviour:
   pre-registered digest.
 * ``revert_to_snapshot`` stops the container: a fresh container is the reset, as with OSWorld's
   own docker provider. ``save_state`` is not supported.
+* ``read_guest_file`` (#1092) copies one file out of the running desktop on the host side,
+  with ``docker cp <container>:<path> -``: the docker daemon reads the container's filesystem,
+  so no guest process (the agent's, the controller server, the evaluator's getters) is asked
+  for the bytes, and a link in the guest is never followed. It answers ``("present", bytes)``
+  for a regular file within the size limit, ``("missing", None)`` when the running desktop has
+  no such file, and ``("unreadable", None)`` for a link, a directory, any other file type or a
+  file over the limit. Anything else (no container, docker failing, an archive that is not one
+  member named as asked) raises ``FleetError``: a harness fault, never a guest state.
 
 The docker CLI and the HTTP client are injectable so the tests drive this module with fakes
 (test/benchmark/osworld-fleet.test.ts). It reads no secret and passes none through argv.
 """
 
+import io
 import json
 import os
 import re
+import selectors
+import signal
 import subprocess
+import tarfile
 import time
 import urllib.error
 import urllib.request
@@ -71,6 +83,15 @@ PYAUTOGUI_PROBE = (
     "import pyautogui, Xlib.display; Xlib.display.Display(); "
     "w, h = pyautogui.size(); print('MYCO_PYAUTOGUI_OK %dx%d' % (w, h))"
 )
+# read_guest_file: an absolute guest path of plain segments; the archive docker writes for one
+# file is its header blocks, the data and the end blocks, so it may exceed the file's limit by
+# at most this much before the file itself is over the limit.
+GUEST_PATH = re.compile(r"^(/[A-Za-z0-9._-]+)+$")
+ARCHIVE_SLACK = 64 * 1024
+COPY_TIMEOUT_S = 120
+STDERR_LIMIT = 65536
+# What docker prints when the path does not exist in the container (CLI and daemon wordings).
+COPY_MISSING = re.compile(r"No such container:path|Could not find the file")
 
 
 class FleetError(RuntimeError):
@@ -146,6 +167,114 @@ def _docker(args):
     return done.stdout
 
 
+def _kill_copy(proc):
+    """Kill a docker copy and everything still in its process group (started as its own)."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _docker_copy(args, limit):
+    """Default bounded docker runner for ``docker cp ... -``: (returncode, stdout, stderr).
+
+    stdout is the archive bytes, or None when docker wrote more than ``limit`` bytes (the
+    process is killed: an oversized guest file never fills the host's memory). A docker that
+    cannot start raises FleetError; one that runs past ``COPY_TIMEOUT_S`` (read when the call
+    runs) is killed and reported as returncode -9 with no bytes and no stderr.
+
+    Both pipes are read together, without blocking, against one deadline. On the cut-off or the
+    deadline the call stops reading, kills docker's process group and closes its pipe ends, so
+    a writer that still holds a pipe open (a child docker left behind, even one outside the
+    group) can never keep this call waiting. A docker that closes both pipes but does not exit
+    is waited for only until the same deadline, then killed with its group and reported as -9.
+    """
+    try:
+        proc = subprocess.Popen(["docker"] + list(args), stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, start_new_session=True)
+    except OSError as exc:
+        raise FleetError("DOCKER_UNAVAILABLE") from exc
+    deadline = time.monotonic() + COPY_TIMEOUT_S
+    out_fd, err_fd = proc.stdout.fileno(), proc.stderr.fileno()
+    data, err = bytearray(), bytearray()
+    over = timed_out = False
+    selector = selectors.DefaultSelector()
+    try:
+        selector.register(out_fd, selectors.EVENT_READ)
+        selector.register(err_fd, selectors.EVENT_READ)
+        while selector.get_map() and not over:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                timed_out = True
+                break
+            for key, _events in selector.select(left):
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    selector.unregister(key.fd)
+                elif key.fd == out_fd:
+                    data += chunk
+                    over = len(data) > limit
+                    if over:
+                        # Stop at once: no more is read from either pipe.
+                        break
+                else:
+                    err += chunk[:max(0, STDERR_LIMIT - len(err))]
+    finally:
+        selector.close()
+        if over or timed_out:
+            _kill_copy(proc)
+        proc.stdout.close()
+        proc.stderr.close()
+    if over or timed_out:
+        # Killed above: the wait returns at once.
+        code = proc.wait()
+    else:
+        try:
+            code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            _kill_copy(proc)
+            proc.wait()
+            timed_out = True
+    if timed_out:
+        return -9, b"", ""
+    return code, (None if over else bytes(data)), err.decode("utf-8", "replace")
+
+
+def guest_archive_file(data, name, limit):
+    """Read the one file docker's archive holds: (status, bytes), as ``read_guest_file`` returns.
+
+    The first member must be named ``name``. A regular file alone in the archive and within
+    ``limit`` is ``present``; a link, a directory, another file type or a file over the limit
+    is ``unreadable``. An archive that cannot be read, is empty, names another file or holds a
+    regular file next to other members raises FleetError (GUEST_ARCHIVE_INVALID).
+    """
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            members = archive.getmembers()
+            if not members or members[0].name != name:
+                raise FleetError("GUEST_ARCHIVE_INVALID")
+            first = members[0]
+            if not first.isreg():
+                return "unreadable", None
+            if len(members) != 1:
+                raise FleetError("GUEST_ARCHIVE_INVALID")
+            if first.size > limit:
+                return "unreadable", None
+            body = archive.extractfile(first).read()
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        raise FleetError("GUEST_ARCHIVE_INVALID") from exc
+    # Belt and braces, not reachable today: tarfile raises ReadError first at every cut of a
+    # member's data (#1096 round 1, V7). Kept so a short read can never be "present" if a later
+    # tarfile stops raising there.
+    if len(body) != first.size:
+        raise FleetError("GUEST_ARCHIVE_INVALID")
+    return "present", body
+
+
 class MycoFleetVMManager(VMManager):
     """No registry: every desktop is a fresh container from one digest-pinned image."""
 
@@ -184,9 +313,10 @@ class MycoFleetProvider(Provider):
     """One container per desktop; a fresh container is the reset."""
 
     def __init__(self, region=None, docker=None, http=None, sleep=time.sleep,
-                 clock=time.monotonic, ready_timeout=READY_TIMEOUT_S):
+                 clock=time.monotonic, ready_timeout=READY_TIMEOUT_S, docker_copy=None):
         super().__init__(region)
         self.docker = docker or _docker
+        self.docker_copy = docker_copy or _docker_copy
         self.http = http or _http
         self.sleep = sleep
         self.clock = clock
@@ -266,6 +396,37 @@ class MycoFleetProvider(Provider):
         if self.ports is None:
             raise FleetError("NOT_STARTED")
         return "127.0.0.1:%d:%d:%d:%d" % self.ports
+
+    def read_guest_file(self, path_to_vm, guest_path, limit):
+        """Copy one file out of this provider's running desktop, on the host side (#1092).
+
+        Returns ``("present", bytes)``, ``("missing", None)`` or ``("unreadable", None)`` (see the
+        module docstring). Raises FleetError for a harness fault: no started desktop, an image
+        reference or guest path that is not well formed, docker failing, a "missing" answer
+        from a desktop docker does not report running, or an archive that is not as asked.
+        """
+        if image_ref_problems(path_to_vm):
+            raise FleetError("IMAGE_NOT_DIGEST_PINNED")
+        if (not isinstance(guest_path, str) or not GUEST_PATH.match(guest_path)
+                or any(seg in (".", "..") for seg in guest_path.split("/"))):
+            raise FleetError("GUEST_PATH_INVALID")
+        if type(limit) is not int or limit < 1:
+            raise FleetError("GUEST_LIMIT_INVALID")
+        name = self.container
+        if name is None:
+            raise FleetError("NOT_STARTED")
+        code, data, err = self.docker_copy(["cp", "%s:%s" % (name, guest_path), "-"],
+                                           limit + ARCHIVE_SLACK)
+        if data is None:
+            # More archive than the limit allows: the guest file is over the limit.
+            return "unreadable", None
+        if code != 0:
+            if COPY_MISSING.search(err or ""):
+                running = self.docker(["inspect", "--format", "{{.State.Running}}", name])
+                if running.strip() == "true":
+                    return "missing", None
+            raise FleetError("GUEST_COPY_FAILED")
+        return guest_archive_file(data, guest_path.rsplit("/", 1)[1], limit)
 
     def save_state(self, path_to_vm, snapshot_name):
         raise NotImplementedError("myco-fleet has no snapshots: a fresh container is the reset")

@@ -27,6 +27,7 @@ sys.path.insert(0, ADAPTER)
 sys.path.insert(0, HOOK)
 import myco_claude_code_agent as route  # noqa: E402
 import myco_done_gate as hook  # noqa: E402
+import myco_profile_capture as capture  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FAKE = os.path.join(HERE, "fake_claude_code.py")
@@ -105,12 +106,17 @@ write_fake_claude(claude, script)
 environ = {"HOME": side, "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8"}
 agent = route.ClaudeCodeAgent.from_route_file(os.path.join(RUN_DIR, "model-route.json"),
                                               environ=environ)
+evidence = os.path.join(side, "evidence")
+os.makedirs(evidence, exist_ok=True)
 wrapped = hook.wrap_agent(
     agent, manifest["arm"],
     gate_server(side, [reply("refuted", False, ["ORACLE_FAIL", "TARGET_MISMATCH"]),
-                       reply("verified", True, ["ORACLE_PASS"])]),
+                       reply("verified", True, ["ORACLE_PASS"])]) + ["--evidence-root", evidence],
     task_id=manifest["taskId"], run_id=manifest["runId"],
-    controller=hook.ControllerHandle(no_desktop, "fleet@sha256:" + "a" * 64))
+    controller=hook.ControllerHandle(no_desktop, "fleet@sha256:" + "a" * 64),
+    # #1092: the real capture, with a desktop that has no profile (the fake gate reads nothing).
+    profile=capture.GuestProfile(lambda vm, path, limit: ("missing", None),
+                                 "fleet@sha256:" + "a" * 64))
 
 example = os.path.join(RUN_DIR, "results", "claude_computer_use", "screenshot",
                        manifest["modelId"], manifest["domain"], manifest["taskId"])
