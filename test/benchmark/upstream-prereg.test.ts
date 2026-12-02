@@ -85,10 +85,12 @@ function parityRecords(over: Partial<ParityRecord> = {}): ParityRecord[] {
 }
 const PASSED: ParityAssessment = assessParity(SAMPLE, SUBSET, parityRecords());
 
+/** The image digest the hypothetical ruled copy pre-registers, and synthetic rows carry. */
+const REGISTERED_DIGEST = `sha256:${"b".repeat(64)}`;
 /** A hypothetical fully-ruled, frozen copy, to show the analysis is not refusing for its own sake. */
 function ruled(): Prereg {
   const p = clone() as Obj;
-  at(p, "harness", "provider").imageDigest = `sha256:${"b".repeat(64)}`;
+  at(p, "harness", "provider").imageDigest = REGISTERED_DIGEST;
   return {
     ...(p as Prereg),
     status: "frozen",
@@ -115,6 +117,7 @@ const row = (taskId: string, over: Partial<PublicR1Row> = {}): PublicR1Row => ({
   agentClaimedDone: true,
   upstreamStatus: "pass",
   gateVerdict: "verified",
+  imageDigest: REGISTERED_DIGEST,
   ...over,
 });
 /**
@@ -806,6 +809,34 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
       "ROW_OUTSIDE_SUBSET",
       "N_MISMATCH:no-gate",
     ]);
+  });
+
+  it("#759: refuses any row whose stamped image digest differs from the pre-registered one or the other arms', or is missing; matching digests are accepted", () => {
+    const n = SUBSET.size;
+    const other = `sha256:${"c".repeat(64)}`;
+    // Matching digests in every arm: accepted.
+    expect(analyze(ruled(), allRows()).verdict).toBe("shown");
+    // One arm (no-gate) on another digest: refused by name, against the registration and the arms.
+    const otherArm = allRows().map((r) => (r.arm === "no-gate" ? { ...r, imageDigest: other } : r));
+    expect(analyze(ruled(), otherArm).reasons).toEqual([
+      "ROW_IMAGE_DIGEST_NOT_REGISTERED",
+      "IMAGE_DIGEST_DIFFERS_ACROSS_ARMS",
+    ]);
+    // Every arm on one digest, but not the pre-registered one.
+    const allOther = allRows().map((r) => ({ ...r, imageDigest: other }));
+    expect(analyze(ruled(), allOther).reasons).toEqual(["ROW_IMAGE_DIGEST_NOT_REGISTERED"]);
+    // A single row (a self-check row) on another digest.
+    const oneRow = allRows().map((r, i) => (i === 2 * n + 4 ? { ...r, imageDigest: other } : r));
+    expect(analyze(ruled(), oneRow).verdict).toBe("refused");
+    expect(analyze(ruled(), oneRow).reasons).toContain("ROW_IMAGE_DIGEST_NOT_REGISTERED");
+    // A missing digest (absent, null, not a sha256 digest) refuses.
+    for (const imageDigest of [undefined, null, "", "myco-osworld-desktop:local", "sha256:abc"]) {
+      const missing = allRows().map((r, i) => (i === 7 ? { ...r, imageDigest } : r));
+      expect(analyze(ruled(), missing).reasons, String(imageDigest)).toEqual([
+        "ROW_IMAGE_DIGEST_MISSING",
+        "IMAGE_DIGEST_DIFFERS_ACROSS_ARMS",
+      ]);
+    }
   });
 
   it("once nothing is pending and parity passed: a gate that catches every false done is 'shown'; one false accept is 'not shown'", () => {

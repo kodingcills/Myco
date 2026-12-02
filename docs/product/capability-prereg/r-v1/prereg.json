@@ -140,7 +140,7 @@
       },
       {
         "path": "src/capability/analysis-guard.ts",
-        "sha256": "0cd2ade9e1a3cc1452ecbb4318cd6a211f689eb9e9b940e97fa2f4f7d71110d1"
+        "sha256": "4778b9d8c06d954396b7b013eca383ee3a9d221983a52ead8f2a230d5437005a"
       },
       {
         "path": "src/recording-eval/canonical.ts",
