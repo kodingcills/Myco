@@ -33,6 +33,7 @@ import {
   preregSha256,
   R1_ARMS,
   R1_BUDGET_CAP,
+  R1_MODEL,
   SELF_CHECK_ARM_NOTES,
   SELF_CHECK_DUMP_LIMITS_NOTE,
   SELF_CHECK_ISOLATED_PROBE,
@@ -41,6 +42,7 @@ import {
   WAA_PHASE2_ENTRY,
 } from "../../src/benchmark/upstream/prereg.ts";
 import { OSWORLD_EVALUATE_GRADER } from "../../src/benchmark/upstream/r1-grade.ts";
+import { PILOT_MODEL } from "../../src/pilot/claude-cli.ts";
 import { pinnedStamp } from "./upstream-fixture.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
@@ -94,7 +96,6 @@ function ruled(): Prereg {
   return {
     ...(p as Prereg),
     status: "frozen",
-    model: "model-x",
     budget: "50 steps",
     gateOracle: "family-x",
     leadRulingPending: [],
@@ -181,6 +182,55 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
       at: "2026-11-30T12:38Z",
       ref: "https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346",
     });
+  });
+
+  it("#1094: names claude-sonnet-5-5, the pilot model, as the one model for every arm, cites the 2026-12-01 21:15Z ruling, and no longer lists the model as pending", () => {
+    expect(R1_MODEL).toEqual({
+      id: "claude-sonnet-5-5",
+      ruling: "2026-12-01T21:15Z",
+      ref: "https://github.com/kodingcills/Myco/issues/1094",
+    });
+    // Continuity with the pilot (the ruling's reason).
+    expect(R1_MODEL.id).toBe(PILOT_MODEL);
+    expect(PREREG.model).toBe("claude-sonnet-5-5");
+    // No arm carries a model of its own: the one top-level field is every arm's model.
+    for (const arm of PREREG.arms as Obj[]) expect(Object.keys(arm)).not.toContain("model");
+    const ruling = (PREREG.rulings as Obj[]).find((r) => r.at === R1_MODEL.ruling);
+    expect(ruling).toMatchObject({ ref: R1_MODEL.ref });
+    expect(ruling?.summary as string).toMatch(/every arm runs on claude-sonnet-5-5/);
+    expect(ruling?.summary as string).toMatch(/token-derived ESTIMATES, never measured cost/);
+    expect(PREREG.leadRulingPending.some((p) => /^model\b/.test(p))).toBe(false);
+    // The .md says the same, and no longer lists the model as pending.
+    expect(MD).toContain(
+      "| **Model** | `claude-sonnet-5-5` for every arm (lead ruling 2026-12-01 21:15Z, #1094)",
+    );
+    expect(MD).not.toMatch(/\*\*`model`\.\*\*|\*\*Model\*\* \| PENDING/);
+    expect(MD).toContain("The `model` item is settled by the lead ruling of 2026-12-01 21:15Z");
+  });
+
+  it("#1094: every cost-per-task statement says the numbers are token-derived estimates, never measured cost", () => {
+    const costLines = (PREREG.secondaryOutcomes as string[]).filter((s) => /\bcost\b/i.test(s));
+    expect(costLines.length).toBeGreaterThan(0);
+    for (const s of costLines) expect(s).toMatch(/token-derived ESTIMATES, never measured cost/);
+    const mdCost = MD.split("\n").filter((l) => /cost per verified task/i.test(l));
+    expect(mdCost.length).toBeGreaterThan(0);
+    for (const l of mdCost) expect(l).toMatch(/token-derived estimates, never measured cost/);
+  });
+
+  it("#1094: the ruling changed nothing else: undoing exactly the model, its ruling citation, its pending item and the cost wording gives back the pre-ruling record's hash", () => {
+    // The draft hash on origin/main after the LibreOffice profile capture change (#1092).
+    const BEFORE = "57713998985bc40c7d16af47953f1cef2fa00ca76410ff74a735f367257ef8cf";
+    const p = clone() as Obj;
+    p.model =
+      "PENDING: the exact Claude model id, passed as --model to the runner and to headless Claude Code through the route file (modelId)";
+    p.rulings = (p.rulings as Obj[]).filter((r) => r.at !== R1_MODEL.ruling);
+    const pending = p.leadRulingPending as string[];
+    pending.splice(1, 0, "model: the exact Claude model id");
+    p.secondaryOutcomes = (p.secondaryOutcomes as string[]).map((s) =>
+      s.replace("; the cost-per-task numbers are token-derived ESTIMATES, never measured cost", ""),
+    );
+    expect(preregSha256(p)).toBe(BEFORE);
+    expect(preregSha256(PREREG)).not.toBe(BEFORE);
   });
 
   it("asserts one action layer, 'OSWorld controller, identical across arms', and says where and how DONE is intercepted", () => {
@@ -358,7 +408,10 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
       "2026-11-29T00:19Z",
       "2026-11-29T06:29Z",
       "2026-11-30T12:38Z",
+      "2026-12-01T21:15Z",
     ]);
+    // #1094: the R1 model id ruling.
+    expect(rulings[9]?.ref).toBe("https://github.com/kodingcills/Myco/issues/1094");
     // #954: lead rulings (a) to (e), binding on the R1 public path.
     expect(rulings[8]?.ref).toBe(
       "https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346",
@@ -417,9 +470,9 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
     const ids = PREREG.leadRulingPending.map((p) => p.split(":")[0]);
     // model-access and budget are ruled ((a) and (b) on #954, 2026-11-30): only the final
     // measured cap is still to be recorded, in the budget field (PENDING), before evidence.
+    // The model is ruled too (2026-12-01 21:15Z, #1094): claude-sonnet-5-5 for every arm.
     expect(ids).toEqual([
       "asset-license",
-      "model",
       "n",
       "pass-threshold",
       "gate-oracle",
@@ -452,6 +505,24 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
       ["BUDGET_CAP_NOT_RULED", (p) => (at(p, "budgetCap").maxSteps = 100)],
       ["BUDGET_CAP_NOT_RULED", (p) => (at(p, "budgetCap").taskWallClockS = 3600)],
       ["BUDGET_CAP_NOT_RULED", (p) => delete at(p, "budgetCap").ruling],
+      // #1094: exactly the ruled model, with its ruling cited, and not left pending.
+      ["MODEL_NOT_RULED", (p) => (p.model = "claude-opus-5-5")],
+      ["MODEL_NOT_RULED", (p) => (p.model = "PENDING: the exact Claude model id")],
+      ["MODEL_NOT_RULED", (p) => (p.model = ["claude-sonnet-5-5"])],
+      ["MODEL_NOT_RULED", (p) => delete (p as Obj).model],
+      [
+        "MODEL_NOT_RULED",
+        (p) => (p.rulings = (p.rulings as Obj[]).filter((r) => r.at !== "2026-12-01T21:15Z")),
+      ],
+      [
+        "MODEL_NOT_RULED",
+        (p) => (((p.rulings as Obj[]).find((r) => r.at === "2026-12-01T21:15Z") as Obj).ref = "x"),
+      ],
+      [
+        "STALE_MODEL_PENDING",
+        (p) => (p.leadRulingPending as string[]).push("model: the exact Claude model id"),
+      ],
+      ["STALE_MODEL_PENDING", (p) => (p.leadRulingPending as string[]).push("model")],
       [
         "ACTION_LAYER_NOT_ASSERTED_IDENTICAL",
         (p) => (at(p, "actionLayer").identicalAcrossArms = false),
@@ -591,7 +662,10 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
         "SELF_CHECK_ISOLATION_NOT_STATED",
         (p) => (at(p, "arms", 2, "selfCheck").evidenceStatus = "Evidence."),
       ],
-      ["RULINGS_NOT_CITED", (p) => (p.rulings as Obj[]).pop()],
+      [
+        "RULINGS_NOT_CITED",
+        (p) => (p.rulings = (p.rulings as Obj[]).filter((r) => r.at !== "2026-11-30T12:38Z")),
+      ],
       ["RULINGS_NOT_CITED", (p) => (p.ruling = (p.ruling as string).replace("06:29Z", "06:3xZ"))],
     ];
     for (const [code, mutate] of cases) {
@@ -621,13 +695,15 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
       expect.arrayContaining([
         "PREREG_NOT_FROZEN",
         "LEAD_RULING_PENDING",
-        "FIELD_PENDING:model",
         "FIELD_PENDING:budget",
         "FIELD_PENDING:gateOracle",
         "FIELD_PENDING:harness.provider.imageDigest",
         "IMAGE_DIGEST_NOT_PINNED",
       ]),
     );
+    // #1094: the model is no longer pending, and the record names the ruled one.
+    expect(a.reasons).not.toContain("FIELD_PENDING:model");
+    expect(a.reasons).not.toContain("PREREG_INVALID:MODEL_NOT_RULED");
   });
 
   it("refuses while any single lead ruling is pending, any field says PENDING, or the record has a shape problem", () => {
@@ -639,7 +715,13 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
     const pendingModel = { ...ruled(), model: "PENDING: id" };
     expect(analyze(pendingModel, allRows())).toMatchObject({
       verdict: "refused",
-      reasons: ["FIELD_PENDING:model"],
+      reasons: ["PREREG_INVALID:MODEL_NOT_RULED", "FIELD_PENDING:model"],
+    });
+    // #1094: a fully ruled record on any other model is never 'shown'.
+    const otherModel = { ...ruled(), model: "claude-opus-5-5" };
+    expect(analyze(otherModel, allRows())).toMatchObject({
+      verdict: "refused",
+      reasons: ["PREREG_INVALID:MODEL_NOT_RULED"],
     });
     const noPhase2 = { ...ruled(), phase2: [] };
     expect(analyze(noPhase2, allRows())).toMatchObject({
