@@ -199,6 +199,22 @@ run_mutant FA5-image-without-xlib "$RQ" 'python3-xlib==0.15 \
 ' '' "$TF" "$IMG"
 run_mutant FA6-no-at-spi-bus-before-server "$SS" '/usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/at-spi-bus.log 2>&1 &' '' "$TF" "$IMG"
 run_mutant FA7-server-unverified "$DF" 'RUN cd /osworld && sha256sum -c /server.sha256' 'RUN true' "$TF" "$IMG"
+# #1090: the X authority file and session type the controller needs (static guards; the built
+# image is exercised by test/benchmark/osworld-fleet-image.test.ts in CI's fleet image job).
+run_mutant XA1-xvfb-without-auth "$SS" ' -auth "$XAUTHORITY" -nolisten tcp' ' -nolisten tcp' "$TF" "$IMG"
+run_mutant XA2-no-cookie-written "$SS" 'xauth -q -f "$XAUTHORITY" add :0 MIT-MAGIC-COOKIE-1 "$(mcookie)"' 'true' "$TF" "$IMG"
+run_mutant XA3-xauthority-not-exported "$SS" 'export XAUTHORITY=/home/user/.Xauthority' 'true' "$TF" "$IMG"
+run_mutant XA4-xvfb-on-tcp "$SS" ' -auth "$XAUTHORITY" -nolisten tcp' ' -auth "$XAUTHORITY"' "$TF" "$IMG"
+run_mutant XA5-image-without-xauthority-file "$DF" ' \
+  && install -o user -g user -m 0600 /dev/null /home/user/.Xauthority' '' "$TF" "$IMG"
+run_mutant XA6-image-without-xauthority-env "$DF" '    XAUTHORITY=/home/user/.Xauthority \' '' "$TF" "$IMG"
+run_mutant XA7-image-without-xauth "$DF" 'xvfb xauth x11-utils' 'xvfb x11-utils' "$TF" "$IMG"
+run_mutant XA8-cookie-baked-into-image "$DF" 'COPY start.sh /usr/local/bin/myco-fleet-start' 'RUN xauth -f /home/user/.Xauthority add :0 MIT-MAGIC-COOKIE-1 00112233445566778899aabbccddeeff
+COPY start.sh /usr/local/bin/myco-fleet-start' "$TF" "$IMG"
+run_mutant XA9-image-without-session-type "$DF" '    XDG_SESSION_TYPE=x11 \' '' "$TF" "$IMG"
+run_mutant XA10-start-without-session-type "$SS" 'export XDG_SESSION_TYPE=x11' 'true' "$TF" "$IMG"
+run_mutant XA11-xauthority-repointed-later "$SS" 'openbox >/tmp/openbox.log 2>&1 &' 'openbox >/tmp/openbox.log 2>&1 &
+export XAUTHORITY=/tmp/other' "$TF" "$IMG"
 # B1(b): the provider uses a desktop without the a11y tree or pyautogui/xlib, or an unpinned image.
 run_mutant FB1-provider-ignores-a11y "$F" '        out.append("A11Y_TREE_UNAVAILABLE")' '        pass' "$TF" "a desktop is ready only when"
 run_mutant FB2-provider-ignores-pyautogui "$F" '        out.append("PYAUTOGUI_UNAVAILABLE")' '        pass' "$TF" "a desktop is ready only when"
