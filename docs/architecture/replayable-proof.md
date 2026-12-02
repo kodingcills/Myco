@@ -87,7 +87,13 @@ only by path. A temporary file that neither path reaches any more (its directory
 the file was created, or the path changed and changed back between the create and the lookup of
 its real directory) is left where it is, which can be an input directory; the write is still
 refused, and nothing is renamed. A concurrent local writer inside the output path is outside the
-harness trust model. An `--out` with a `..` after a symlinked directory (where the kernel and a textual
+harness trust model. A raced run ends in the out code, never an uncoded error (#834): a path
+component that vanishes or changes type while `--out` is resolved, while the temporary file is
+created, or at the rename is refused like any other `--out` (an error not caused by a path
+changing, such as no space or no permission, is not reported as a refusal). **Runbook:** a
+leftover temporary file makes the closed-layout readers (the episode store, the M2 packs) reject
+their directory until it is removed. After a `PROOF_OUT` or `PROOF_PILOT_OUT` under a concurrent
+writer, look for `.*.<pid>.tmp` in the input directories and remove it. An `--out` with a `..` after a symlinked directory (where the kernel and a textual
 reading of the path disagree) is refused outright, wherever it points, and so is a `..` after a
 directory that does not exist, a path ending in `..`, and one that cannot be resolved (a symlink
 loop, a name under a file). First, `--out` may not lie inside an input directory, and may not
