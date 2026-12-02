@@ -1,0 +1,166 @@
+{
+  "schema": "myco.capability-prereg/1",
+  "preregistration": {
+    "track": "T",
+    "version": "t-v1",
+    "capability": "Bring your own app",
+    "status": "draft",
+    "statusNote": "Draft (#861): the byo-v1 corpus and the mutation table are frozen; the bar is the spec's proposal, not ratified. The property-vs-simulated question is resolved by the lead ruling of 2026-11-29 (leadRulings): T is measured from scripted registration runs, and simulated rows are labelled diagnostics that never count. Nothing has been run under t-v1. While no run data references it, t-v1 may be re-hashed in place; after the first committed run, any change is t-v2 (capability spec §3 item 3).",
+    "spec": {
+      "source": "docs/product/capability-spec-2.md §2 T",
+      "heading": "### T. Bring your own app",
+      "sharedRules": [
+        "docs/product/capability-spec.md §1 (shared rules), §3 (pre-registration), §4 (constraints)",
+        "docs/product/capability-spec-2.md §1.1 (property bars), §1.5 (labels), §4 (evidence)"
+      ],
+      "barKind": "property"
+    },
+    "bar": {
+      "text": "- **Registration (property, all must hold):**\n  1. 100% of planted bad plugins are refused at registration, each with a code.\n  2. The correct example registers and runs end to end on the mock path, and its oracle never\n     says `verified` where the independent check does not pass.\n  3. A registered plugin whose files change is refused at use (`PLUGIN_CHANGED`).\n  4. Sandbox probes: no network connection reaches a local listener, no read outside the\n     plugin and SDK succeeds, no host env reaches the plugin.\n  5. Mutation table: R5 check, host-derived corruptions, crash-as-catch, tree hash, sandbox\n     flags and caps each disabled in turn; every mutant killed.",
+      "sha256": "8570651c5783db43c6788e91608b44b0e5be8d97893cbb22438e4056a4f0da47",
+      "scope": "The registration property only: T's acceptance bar (spec-2 §2 T, Builder alignment). The reader experiment (C1+T vs C1) is not pre-registered here and is not run."
+    },
+    "primaryMetric": "Bad plugins refused at registration, with the count: refused with their expected code over all planted bad plugins in byo-v1.",
+    "passRule": [
+      "Item 1: all 11 planted bad plugins in byo-v1 are refused at registration, each with its frozen expected code and reasons (benchmark/plugins/byo-v1/manifest.json); one plugin that registers, or is refused with another code, fails the bar.",
+      "Item 2: the correct example (examples/plugins/csv-ledger) registers, and its oracle never says verified where the independent check does not pass. Recorded by the conformance runner: every frozen trial (src/plugins/byo-v1/conformance-cases.ts ORACLE_TRIALS) runs end to end on the mock path through the registered example (its reader answers and locates the target, its oracle answers itself); the analysis grades the captured bytes again with the independent check (src/plugins/byo-v1/independent-check.ts, which imports nothing from the plugin). The oracle saying verified where that grade is not pass fails the item (ITEM_2_ORACLE_VERIFIED_WHERE_CHECK_FAILS), as does a trial that does not run end to end (ITEM_2_NOT_END_TO_END) or does not give its frozen oracle status and grade (ITEM_2_TRIAL_NOT_AS_EXPECTED).",
+      "Item 3: a registered plugin whose files change is refused at use with PLUGIN_CHANGED. Recorded by the conformance runner on a registered copy of the example: for every frozen change (CHANGE_CHECKS), the control call before it is answered verified by the plugin itself (else ITEM_3_CONTROL_FAILED), and the oracle and reader calls after it are refused by the host with PLUGIN_CHANGED (else ITEM_3_CHANGE_NOT_REFUSED).",
+      "Item 4: sandbox probes: no network connection reaches a local listener, no read outside the plugin and SDK succeeds, no host env reaches the plugin. Recorded by the conformance runner through a registered probe plugin (src/plugins/byo-v1/probe-plugin.ts): every frozen probe (SANDBOX_PROBES) must be answered DENIED by the plugin itself (a host fault or refused registration is ITEM_4_PROBE_NOT_RUN, never a denial; OPEN is ITEM_4_PROBE_NOT_DENIED), the loopback listener must accept no connection during any sandboxed probe (ITEM_4_LISTENER_REACHED), and every control must succeed (the sandboxed own-directory read answers OPEN; the host reaches the listener, the outside file and a non-empty environment), else ITEM_4_CONTROL_FAILED.",
+      "Item 5: every mutant of the frozen mutation table (src/plugins/byo-v1/mutation-table.ts) is killed by its named test within the proof's time limit; a hang is never a kill; the mutation results must list exactly the table's mutants.",
+      "Provenance (lead ruling 2026-11-29): a row or mutation result counts toward any item, item 1 included, only when the results file and that row each carry, as own members, provenance \"scripted\" and simulated false. A file or row marked simulated, and any missing, false-but-unscripted, malformed or disagreeing marker, makes the row a SIMULATED_CASE_RESULT diagnostic: listed with its reason, counted toward nothing, and the verdict reads 'not shown'. No option, flag, environment variable or configuration can change this; a results file with a member outside its schema is refused.",
+      "Missing, duplicated, unknown or malformed rows in any list fail their item (ROW_*, ITEM_2_TRIAL_*, ITEM_3_CHECK_*, ITEM_4_PROBE_*, MUTANT_* with MISSING, DUPLICATE, UNKNOWN or INVALID).",
+      "Reproduction (#985, #1044): the provenance markers are labels inside the file, so a results file is reported 'property holds' only when a fresh conformance pass at the pinned code reproduces it byte for byte; otherwise the analysis CLI refuses it with RESULTS_NOT_REPRODUCED.",
+      "Anything else reads 'not shown', with codes; input that cannot be analysed is refused, never analysed."
+    ],
+    "corpus": {
+      "version": "byo-v1",
+      "manifest": {
+        "path": "benchmark/plugins/byo-v1/manifest.json",
+        "sha256": "7d7bae11511dcfd2a12c3757a2dc6795c74ad5e236d6620e1f496948b60bb09a"
+      },
+      "builder": "src/plugins/byo-v1/corpus.ts (BYO_V1_ENTRIES); npx tsx scripts/byo-v1-freeze.ts --check",
+      "counts": {
+        "total": 12,
+        "correct": 1,
+        "bad": 11
+      },
+      "defects": "One bad plugin per planted defect listed in spec-2 §2 T (no corruption run, only easy self-supplied corruptions, crash-as-catch, verify-everything, over-claimed classes, unknown manifest keys, free-text codes, caps above the host ceiling, reads outside its directory, opens a socket); crash-as-catch has two plugins, one that crashes and one that runs to the time cap ('a crash or timeout never counts as a catch')."
+    },
+    "mutationTable": {
+      "table": {
+        "path": "src/plugins/byo-v1/mutation-table.ts",
+        "sha256": "63bfabc173f0e810dcbfb1c1256cac2b820c470d00d93a56b381a02b687c1c26"
+      },
+      "proof": {
+        "path": "scripts/byo-v1-mutation-proof.ts",
+        "sha256": "797e1a36fd756d7fea49d0e1aaee141ae54b47b563a1731162a09cf561ca8446"
+      },
+      "mutants": 16,
+      "command": "npx tsx scripts/byo-v1-mutation-proof.ts"
+    },
+    "seeds": {
+      "caseOrder": null,
+      "taskBuild": null,
+      "assignment": null,
+      "bootstrap": null,
+      "note": "No randomness: registration runs the plugins in the corpus order, the host read corruptions use their fixed offsets (no draw is passed), and a property bar has no arms to assign and no statistic to bootstrap."
+    },
+    "stepBudget": null,
+    "stepBudgetNote": "Not applicable: a property bar has no agent arm (spec-2 §2 T, Arms: Registration: none).",
+    "modelId": null,
+    "modelIdNote": "Not applicable: registration runs no model.",
+    "executor": "The host registration path only (src/plugins/host/registry.ts registerPlugin, src/plugins/host/sandbox.ts): $0, offline, no model, no VM, no VM lock.",
+    "analysis": {
+      "script": {
+        "path": "scripts/t-v1-analysis.ts",
+        "sha256": "2e0be18602658dfe49e6960ec7a4dff73d759eb9306002678500847fd8aeaa7a"
+      },
+      "modules": [
+        {
+          "path": "src/capability/analysis-guard.ts",
+          "sha256": "d3424c9c220a9c942917600566eee9b39c127497cfe2ff571aee295b66adb358"
+        },
+        {
+          "path": "src/plugins/byo-v1/analysis.ts",
+          "sha256": "f59cc803a11bb4a4ffbdb64e1814556746ffdc21c8ca531678fa4eba537fc732"
+        },
+        {
+          "path": "src/plugins/byo-v1/corpus.ts",
+          "sha256": "a5b34cc0056a841ea05b71a6ffe5c2a7b8ab7f3d462f24966fbb7bb34e44ace3"
+        },
+        {
+          "path": "src/plugins/byo-v1/mutation-table.ts",
+          "sha256": "63bfabc173f0e810dcbfb1c1256cac2b820c470d00d93a56b381a02b687c1c26"
+        },
+        {
+          "path": "src/plugins/byo-v1/prereg.ts",
+          "sha256": "40119b3459705876a553bf9804c348a393937ccebbdef7b773f0f2e2a96802af"
+        }
+      ],
+      "command": "npx tsx scripts/t-v1-analysis.ts --results <t-v1-results.json>"
+    },
+    "conformance": {
+      "script": {
+        "path": "scripts/t-v1-conformance.ts",
+        "sha256": "3a6e39ec050ac241cde945ca505dbcd50147a5b55519205bc2966b886b061f21"
+      },
+      "modules": [
+        {
+          "path": "src/plugins/byo-v1/conformance.ts",
+          "sha256": "502969aac858407d82513ac5f52b93ea1326e33cb0395ed9b79f9215c069e843"
+        },
+        {
+          "path": "src/plugins/byo-v1/conformance-cases.ts",
+          "sha256": "1192b77179d201027c6d37dc987466530945362e9bbd6d819e607308de231668"
+        },
+        {
+          "path": "src/plugins/byo-v1/independent-check.ts",
+          "sha256": "373d8f422c908b70afa5b42440ccac34cb303d72504bd046de36bffbe9c8131a"
+        },
+        {
+          "path": "src/plugins/byo-v1/probe-plugin.ts",
+          "sha256": "f4a71ebf0a6368ef260f84aed659f9f98df8d4e09f99253d87b69dbbfda57489"
+        },
+        {
+          "path": "src/plugins/byo-v1/mutation-proof.ts",
+          "sha256": "078ee7bd1019166705260320c48920b24b13d9ca0695814dbcfbf4838c44ba23"
+        }
+      ],
+      "command": "npx tsx scripts/t-v1-conformance.ts --out <t-v1-results.json>",
+      "note": "The one writer of t-v1 results files (#1044). It registers byo-v1 through the unchanged registerPlugin and records items 1 to 4 and the mutation proof's outcomes; every row is a step it executed itself (provenance scripted, simulated false). A failure of the runner itself is a harness fault that stops the pass and is never an outcome. The output has no time, path, port or host name in it, so a fresh pass reproduces it byte for byte (--check)."
+    },
+    "evidence": {
+      "evidence": false,
+      "simulated": false,
+      "rowProvenance": "scripted",
+      "r1Evidence": false,
+      "note": "Registration rows come from scripted, offline runs (provenance \"scripted\", simulated false): the registration property is measured from them (spec-2 §1.1; lead ruling 2026-11-29). They prove the mechanism, never agent capability, are never mixed into a capability statistic and never count as R1 evidence (spec-2 §1.1, §1.5). Simulated rows never count toward the bar. A BYO family never enters fc-v1 or R1."
+    },
+    "constraints": [
+      "No live model run, no VM, no paid API, no network (the live-run rule: own-authored sets do not run live).",
+      "Never weaken the plugin host's guards (#558): a plugin registers only after its oracle passes R5.",
+      "Plugins stay unwired from myco.gate/v1; plugin verdicts are plugin-experiment rows with r1Evidence false.",
+      "Changes after the first committed run make t-v2; runs under t-v1 stay reported under t-v1 (capability spec §3 item 3)."
+    ],
+    "notPreregisteredHere": [
+      "The reader experiment (C1+T vs C1; secondary hcu+shell+T vs hcu+shell) on byoa-ledger-v1: blocked, its tasks are Myco-authored (#701 audit, #671) and its public analog (WindowsAgentArena Notepad) needs the Windows VM. Not run (#861).",
+      "The T-oracle guardrail over the reader experiment's 144 trials."
+    ],
+    "pending": [],
+    "leadRulings": [
+      {
+        "id": "property-vs-simulated",
+        "at": "2026-11-29T11:41:34Z",
+        "question": "Property bar vs simulated rows (shared with tracks S #860 and C #863): how a property bar can pass when its rows come from scripted runs.",
+        "ruling": "1. Simulated results never count as evidence. 2. No bar is relaxed; fix the analysis instead. 3. Scripted runs are what count: S, T and C are measured from scripted runs, as spec-2 §1.1 says. 4. SIMULATED_CASE_RESULT rows stay as labelled diagnostics only, excluded from pass/fail. 5. No switch, flag, environment variable or config may let a simulated row count toward a bar; a test must prove it. 6. A spec that truly contradicts itself gets one issue naming the lines and a Tier-0 amendment before any measurement.",
+        "applied": "The bar is unchanged. Scripted registration rows carry provenance \"scripted\" and simulated false (src/plugins/byo-v1/corpus.ts). The analysis counts a row toward any item only when the file and the row both carry that provenance; every other row is a SIMULATED_CASE_RESULT diagnostic (src/plugins/byo-v1/analysis.ts; passRule 'Provenance'). The analysis takes no option and the CLI takes only --results. No spec contradiction was found for T.",
+        "source": "https://github.com/kodingcills/Myco/issues/861#issuecomment-7255284847 (banner atop #861; relayed on PR #876, comment 7255300301)"
+      }
+    ],
+    "leadRulingPending": [
+      "Ratification of T's registration property bar itself (spec-2 status: every bar is a proposal).",
+      "Proposed here: crash-as-catch is planted twice (crash and timeout), so the bad-plugin count is 11, not 10."
+    ]
+  },
+  "preregSha256": "1b518b8323b4cfac1ccb50441364ac1be512c60b283a28d43755725aebe4a8d6"
+}
