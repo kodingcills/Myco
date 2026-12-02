@@ -21,6 +21,17 @@ What runs:
   PyAutoGUI 0.9.54 and python3-xlib 0.15 (hash-pinned), and OSWorld's own
   `desktop_env/server` at the pin, byte-verified and run unmodified on guest port 5000.
   A fresh container per task is the reset (no snapshots). Ports are published on 127.0.0.1 only.
+- **X authority and session type (#1090).** python3-xlib 0.15 refuses to open the display
+  without `~/.Xauthority`, so a container without one exits at the controller's
+  `import pyautogui` and every trial fails at `env.reset`. The image ships
+  `/home/user/.Xauthority` empty, owned by `user`, mode 0600. `start.sh` writes a fresh
+  MIT-MAGIC-COOKIE-1 into it per container and starts Xvfb with `-auth` on that file (still
+  `-nolisten tcp`), so an X client without the cookie is refused. `XAUTHORITY` names that one
+  file for the controller, everything it starts, and `docker exec`. `XDG_SESSION_TYPE=x11`, as
+  OSWorld's GNOME X11 session sets it, makes pyscreeze take the controller's screenshots with
+  scrot; without it `/screenshot` raises. CI's `fleet image` job builds the image and needs
+  `/screenshot` and `/accessibility` to answer within 90 s of `docker run`
+  (`test/benchmark/osworld-fleet-image.test.ts`; locally they answered in about 2 s).
 - **On the host:** OSWorld's standard Claude runner (`scripts/python/run_multienv_claude.py`)
   with the documented patches (gate hook, `myco-fleet` provider choice, provider registration),
   OSWorld's host-side Python requirements at the pin, the docker CLI, and
