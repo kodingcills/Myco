@@ -69,6 +69,9 @@ function identityFile(...lines: string[]): string {
 const FIRST = ["Qzx", "first"].join("");
 const LAST = ["Qzx", "last"].join("");
 const FULL = `${FIRST} ${LAST}`;
+// Independent of the production separator set.
+const LOOKALIKES = [0x2212, 0x2043, 0x02d7, 0x2796, 0x00ad].map((c) => String.fromCodePoint(c));
+const MIXED_SEPARATOR_NAME = "Qj−Wv-X Zxlast";
 
 /** The three surfaces' verdict on `value`, each configured exactly as an exporter would be. */
 interface Config {
@@ -246,7 +249,6 @@ describe("#609 item 2: hyphens and apostrophes split the words of a full name", 
 
   it("#609 r2 N1: hyphen look-alikes outside \\p{Pd} split too, on all four", () => {
     // U+2212 minus, U+2043 hyphen bullet, U+02D7 modifier minus, U+2796 heavy minus, U+00AD.
-    const LOOKALIKES = [0x2212, 0x2043, 0x02d7, 0x2796, 0x00ad].map((c) => String.fromCodePoint(c));
     for (const [i, sep] of LOOKALIKES.entries()) {
       for (const cfg of [{ lines: [`${A}${sep}${B}`] }, { lines: [`${A}${sep}${B} ${LAST}`] }]) {
         for (const v of [`${A.toLowerCase()}_t`, `xx${B.toUpperCase()}2`, `${A}${B}7`])
@@ -257,6 +259,15 @@ describe("#609 item 2: hyphens and apostrophes split the words of a full name", 
       expect(surfaces(`${A.toLowerCase()}_t`, { host: `${A}${sep}MacBook` })).toEqual(NONE);
     }
   });
+
+  it.each(["episode", "track U", "release", "Q"].map((surface, index) => ({ surface, index })))(
+    "#609 r3: a mixed-separator fragment is still held on $surface",
+    ({ index }) => {
+      const cfg = { lines: [MIXED_SEPARATOR_NAME] };
+      expect(surfaces("QJWV_trial", cfg)[index]).toBe(true);
+      expect(surfaces("QJ_trial", cfg)[index]).toBe(false);
+    },
+  );
 
   it("strongest reading: an ACCOUNT without whitespace is split too, on all four", () => {
     const acct = `${A.toLowerCase()}-${B.toLowerCase()}`;
@@ -315,10 +326,10 @@ function qNeedlesBefore609(raw: string): string[] {
 }
 
 /**
- * #811's needle rule (main before #609 item 2's strongest reading; a frozen copy): words and
- * dash/apostrophe parts only for a string with whitespace.
+ * Frozen copy of #811's needle rule, with `splitLoneWord` for round 1's broader name rule.
+ * Both use Unicode dashes and apostrophes, before the look-alike expansion.
  */
-function needlesAt811(raw: string, wholeMin: number): string[] {
+function needlesBeforeLookalikes(raw: string, wholeMin: number, splitLoneWord = false): string[] {
   const out: string[] = [];
   const add = (f: string, min: number) => {
     if (f.length >= min && !out.includes(f)) out.push(f);
@@ -328,7 +339,7 @@ function needlesAt811(raw: string, wholeMin: number): string[] {
   if (label !== undefined && label !== raw) add(identityFold(label), wholeMin);
   const words = raw.trim().split(/\s+/);
   const sep = new RegExp(`[\\p{Pd}${"'‘’‛ʼ＇`´′ʻʹʾʿꞌ՚׳"}]+`, "u");
-  if (words.length > 1)
+  if (words.length > 1 || splitLoneWord)
     for (const w of words) {
       const parts = w.split(sep);
       for (const f of [w, parts.join(""), ...parts]) add(identityFold(f), 3);
@@ -353,12 +364,12 @@ function prng(seed: number): () => number {
 }
 
 /** Synthetic configured strings: 1-3 words of 1-3 parts of 1-5 letters, mixed separators. */
-function fuzzNames(count: number, seed: number): string[] {
+function fuzzNames(count: number, seed: number, extraSeparators: readonly string[]): string[] {
   const rand = prng(seed);
   const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rand() * xs.length)] as T;
   const letters = [..."qzxjwvkQZXJWVKéøß"];
   const spaces = [" ", "  ", "\t", " ", " "];
-  const inner = ["-", "‐", "–", "—", "－", "'", "’", "ʼ", "＇", ".", "_", ""];
+  const inner = ["-", "‐", "–", "—", "－", "'", "’", "ʼ", "＇", ".", "_", "", ...extraSeparators];
   const piece = () =>
     Array.from({ length: 1 + Math.floor(rand() * 5) }, () => pick(letters)).join("");
   const word = () => {
@@ -376,14 +387,14 @@ function fuzzNames(count: number, seed: number): string[] {
 }
 
 describe("#609: nothing refused before can now pass", () => {
-  const NAMES = [
+  const EXAMPLES = [
     `${["Q", "j"].join("")}-${["W", "v"].join("")} ${LAST}`,
     `${["Q", "j"].join("")}'${["W", "v"].join("")}`,
     `${FIRST}.${LAST}`,
     `${FIRST}-${LAST}`,
     FULL,
-    ...fuzzNames(3000, 0x609),
   ];
+  const NAMES = [...EXAMPLES, ...fuzzNames(3000, 0x609, LOOKALIKES)];
 
   it("every needle of main's rule is covered by a needle of the new one, on every surface", () => {
     let episodeMisses = 0;
@@ -402,8 +413,10 @@ describe("#609: nothing refused before can now pass", () => {
     let lost = 0;
     let hostChanged = 0;
     let added = 0;
-    for (const name of NAMES) {
-      const before = needlesAt811(name, IDENTITY_WHOLE_MIN_CHARS);
+    // Keep the original corpus for exact hostname parity. The expanded corpus below checks
+    // inclusion because a multi-word host can gain needles from the round-2 separators.
+    for (const name of [...EXAMPLES, ...fuzzNames(3000, 0x609, [])]) {
+      const before = needlesBeforeLookalikes(name, IDENTITY_WHOLE_MIN_CHARS);
       const after = identityNeedles(name, IDENTITY_WHOLE_MIN_CHARS);
       if (!before.every((n) => after.includes(n))) lost++;
       if (after.length > before.length) added++;
@@ -414,6 +427,18 @@ describe("#609: nothing refused before can now pass", () => {
     expect(hostChanged).toBe(0);
     // The fuzz has lone hyphenated and apostrophe lines, so the reading changes something.
     expect(added).toBeGreaterThan(100);
+  });
+
+  it("#609 r3: the needle set contains every round-1 needle for names and hosts", () => {
+    let lost = 0;
+    for (const name of [MIXED_SEPARATOR_NAME, ...NAMES]) {
+      for (const host of [false, true]) {
+        const before = needlesBeforeLookalikes(name, IDENTITY_WHOLE_MIN_CHARS, !host);
+        const after = identityNeedles(name, IDENTITY_WHOLE_MIN_CHARS, host);
+        if (!before.every((needle) => after.includes(needle))) lost++;
+      }
+    }
+    expect(lost).toBe(0);
   });
 
   it("no identity-file line with a needle is dropped at the source (episode, U, release)", () => {

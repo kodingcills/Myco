@@ -25,8 +25,9 @@
  * apostrophes (`'`, `‘`, `’`, `ʼ`, `＇` and the others in `NAME_APOSTROPHES`), so with `Jean-Luc X` configured, `jean_t` and `luc_t`
  * match, and with `O'Brien X`, `brien_t`. The whole word stays a needle beside its parts, so a
  * word whose parts are each under 3 characters (`Al-Li X`: `alli`) is still looked for, as before
- * #609: the split only adds needles. So does the word with its separators removed, which differs
- * from the whole word only for `ʼ` (a modifier letter, which the fold keeps). A string WITHOUT
+ * #609. The parts from splitting on dashes and apostrophes alone also stay as needles when
+ * look-alikes split them further. Both splits add the word with their separators removed,
+ * because the fold keeps modifier letters such as `ʼ`. A string WITHOUT
  * whitespace is split the same way (#609 item 2, the strongest reading): with a lone `Jean-Luc`
  * line configured, `jean_t` matches, and with an account `jean-luc`, `luc_t`. The one exception
  * is a HOST NAME (class `HOST_NAME_CLASS` on the episode export, track U and release packaging;
@@ -92,7 +93,7 @@ export const NAME_APOSTROPHES = "'‘’‛ʼ＇`´′ʻʹʾʿꞌ՚׳";
  */
 export const NAME_HYPHEN_LOOKALIKES = String.fromCodePoint(0x2212, 0x2043, 0x02d7, 0x2796, 0x00ad);
 
-/** Part separators inside a word of a full name: any dash, its look-alikes, the apostrophes. */
+const DASH_AND_APOSTROPHE_SEPARATORS = new RegExp(`[\\p{Pd}${NAME_APOSTROPHES}]+`, "u");
 const NAME_PART_SEPARATORS = new RegExp(
   `[\\p{Pd}${NAME_HYPHEN_LOOKALIKES}${NAME_APOSTROPHES}]+`,
   "u",
@@ -140,11 +141,14 @@ export function identityNeedles(raw: string, wholeMin: number, hostName = false)
   const words = raw.trim().split(/\s+/);
   if (words.length > 1 || !hostName)
     for (const w of words) {
-      // The whole word (#603's rule, so `Al-Li` is still looked for as `alli`), the word with its
-      // separators removed (`ʼ` is a letter the fold keeps, so `Qjʼwv` also gives `qjwv`), and
-      // each part.
+      add(identityFold(w), IDENTITY_WORD_MIN_CHARS);
       const parts = w.split(NAME_PART_SEPARATORS);
-      for (const f of [w, parts.join(""), ...parts]) add(identityFold(f), IDENTITY_WORD_MIN_CHARS);
+      for (const f of [parts.join(""), ...parts]) add(identityFold(f), IDENTITY_WORD_MIN_CHARS);
+
+      // A look-alike may split a previously matched part into pieces below the floor.
+      const dashAndApostropheParts = w.split(DASH_AND_APOSTROPHE_SEPARATORS);
+      for (const f of [dashAndApostropheParts.join(""), ...dashAndApostropheParts])
+        add(identityFold(f), IDENTITY_WORD_MIN_CHARS);
     }
   return out;
 }

@@ -75,7 +75,7 @@ describe("D1 with node:os mocked to a developer's Mac", () => {
       expect(b.run.runId, value).toBe(value);
     }
     // Every value holding the mocked hostname here also holds the mocked account `zqmariela`,
-    // which `names` refuses on its own. So this file does NOT pin the hostname's own needles:
+    // which `names` refuses on its own. So this test does NOT pin the hostname's own needles:
     // the next test does, through a real writer, with a host that overlaps no name.
     const b = assembleProofBundle(runFor("zqmariela-macbook-pro-1"), EMPTY);
     expect(b.run.runId).toBe(hashedId("zqmariela-macbook-pro-1"));
@@ -90,6 +90,7 @@ describe("D1 with node:os mocked to a developer's Mac", () => {
       expect(exportProofBundle(runFor(value), NO_CTX, host).run.runId, value).toBe(hashedId(value));
     }
     expect(assembleProofBundle(runFor("run-zqbox-1"), host).run.runId).toBe("run-zqbox-1");
+    expect(exportProofBundle(runFor("run-zqbox-1"), NO_CTX, host).run.runId).toBe("run-zqbox-1");
   });
 
   const writers: ReadonlyArray<
