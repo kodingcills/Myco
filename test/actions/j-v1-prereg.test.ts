@@ -35,7 +35,7 @@ const SPEC = readFileSync("docs/product/capability-spec.md", "utf8");
 const flat = (s: string) => s.replace(/\s+/g, " ");
 
 /** The pre-registration hash, stated in the README and the PR. Changing j-v1 changes this. */
-const J_V1_PREREG_HASH = "2629ab991d4dd726b044ebb4489e268b44aeac455db37dda6ddc0d3dff2453c2";
+const J_V1_PREREG_HASH = "c34cd23a22737fa08231bec4599b40dc53b2c3a2ae4656e0ad4b76a53cb610be";
 
 let tmp: string | null = null;
 afterEach(() => {

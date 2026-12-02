@@ -14,3 +14,15 @@ a42510664301990fae387772edf0af7af3a253ef:test/proof/provenance.test.ts:generic-a
 # digest at its new line after the round-2 rulings edit, at commit 89a7414c.
 ba3a87c3a770f3694644bdae6bec53b64781d3e5:docs/product/capability-prereg/i-v2/prereg.json:generic-api-key:245
 89a7414ca518f6d5ad93052f4b5ab1ce5e7f5c91:docs/product/capability-prereg/i-v2/prereg.json:generic-api-key:427
+# PR #1047 (#745, round 3): verified false positives, not secrets. Each flagged line of
+# src/benchmark/upstream/osworld-import-surface.json at commit a58cdc2d maps an OSWorld module
+# path to the 64-hex SHA-256 digest of that file; the rules fire on path words ("token",
+# "credentials", "key", "discord"), not on a credential.
+a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-surface.json:generic-api-key:339
+a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-surface.json:generic-api-key:346
+a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-surface.json:generic-api-key:363
+a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-surface.json:generic-api-key:364
+a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-surface.json:generic-api-key:365
+a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-surface.json:discord-api-token:376
+a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-surface.json:generic-api-key:599
+a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-surface.json:generic-api-key:686

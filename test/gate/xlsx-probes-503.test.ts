@@ -45,7 +45,9 @@ const EXPECTED: Readonly<Record<string, readonly [string, string, string]>> = {
   P31: ["uncertain", "XLSX_CELL_MALFORMED", "pass"],
   P32: ["uncertain", "XLSX_CELL_MALFORMED", "pass"],
   P33: ["refuted", "TARGET_MISMATCH", "fail"],
-  P34: ["refuted", "DOCUMENT_COLLATERAL", "fail"],
+  // Refuted DOCUMENT_COLLATERAL until #961: serial 60 is now an ambiguous serial (lead
+  // ruling 2), never converted, and a mismatch fails closed. Still never verified.
+  P34: ["uncertain", "XLSX_AMBIGUOUS_DATE_RANGE", "fail"],
   P35: ["uncertain", "XLSX_PRESCAN_ENTITY", "pass"],
   P36: ["uncertain", "XLSX_PRESCAN_SYNTAX", "pass"],
   P37: ["uncertain", "XLSX_CELL_MALFORMED", "pass"],
@@ -83,7 +85,10 @@ describe("#503 probes P01-P53 on a real LibreOffice workbook: the gate never ver
     if (verdict === "uncertain") {
       expect(result.reasonCodes).toEqual(["STATE_CORRUPT"]);
       expect(result.reasons).toEqual([
-        `could not look: persisted document is not a readable xlsx document (${code})`,
+        code === "XLSX_AMBIGUOUS_DATE_RANGE"
+          ? // Raised by the family on a readable document, not by the reader.
+            "could not look: persisted document holds a date serial in an ambiguous range that is not exactly the expected serial and date system, or that the grader has no day for (XLSX_AMBIGUOUS_DATE_RANGE)"
+          : `could not look: persisted document is not a readable xlsx document (${code})`,
       ]);
     } else {
       expect(result.reasonCodes).toEqual(["ORACLE_FAIL", code]);

@@ -575,7 +575,9 @@ describe("#756 the launch refusal, the trial base, and what the check reads", ()
 
   it("the actuator CLI records into the trial directory, beside its --state-file (#769 sync)", () => {
     const cli = readFileSync(join(ROOT, "scripts/myco-hcu.ts"), "utf8");
-    expect(cli).toContain("actionRecorder(join(dirname(stateFile), HCU_ACTION_LOG_FILE))");
+    // #833 hardening: `trialDir` is `dirname(stateFile)`.
+    expect(cli).toContain("const trialDir = dirname(stateFile);");
+    expect(cli).toContain("actionRecorder(join(trialDir, HCU_ACTION_LOG_FILE))");
     // Sync with #767: the state recorder is `stateRecord` beside #743's session `record`.
     expect(cli).toMatch(/\{\n\s+record: stateRecord,\n\s+onActionSent,\n/);
     // The plan's --state-file is `{TRIAL_DIR}/actuator-state.json`, so its directory is the

@@ -9,12 +9,12 @@
  * verifies and the grader passes it.
  */
 import { grade, sha256 } from "../../src/benchmark/grade/grade.ts";
-import { buildRegistry, createGate, fileEvidenceReader } from "../../src/gate/gate.ts";
+import { buildRegistry, fileEvidenceReader } from "../../src/gate/gate.ts";
 import { readZipEntries } from "../../src/gate/xlsx-document.ts";
 import { generateFixture } from "../../src/tasks/fixture.ts";
 import { writeZip } from "../../src/tasks/writer-docgen.ts";
 import { COLUMN_TYPES } from "./calc-probes.ts";
-import { tempRoot, writeState } from "./helpers.ts";
+import { operatorGate, tempRoot, writeState } from "./helpers.ts";
 import { WRITERS_MANIFEST, writerBytes } from "./xlsx-writer-files.ts";
 
 export const LO_BASE = "exact.lo.xlsx";
@@ -80,7 +80,8 @@ export type LoEdit = typeof WRITERS_MANIFEST.edit;
 export async function gateOn(bytes: Uint8Array, edit: LoEdit = WRITERS_MANIFEST.edit) {
   const root = tempRoot();
   writeState(root, "r", "sheet.xlsx", bytes);
-  const result = await createGate({
+  // The operator's copy (oracle reasons); the agent's is checked to be its projection (H-16).
+  const result = await operatorGate({
     tasks: buildRegistry([
       {
         id: "lo",
