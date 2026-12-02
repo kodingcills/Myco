@@ -612,7 +612,18 @@ run_mutant X21-grade-arm-not-the-stamped-one "$R" '    arm: stamp.arm,' '    arm
 run_mutant Y5-unbound-ledger-line-accepted "$R" 'if (entry.runStamp !== runStampDigest)' 'if (entry.runStamp != null && entry.runStamp !== runStampDigest)' "$TL"
 run_mutant Y12-result-path-segments-unchecked "$R" '    !parts.slice(2, 5).every((p) => SEGMENT.test(p) && p !== "..") ||
 ' '' "$TL"
-if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark; then
+# #1094: the pre-registered R1 model (lead ruling 2026-12-01T21:15Z), claude-sonnet-5-5, pinned
+# in the record, the plumbing plan and check, the plumbing CLI and the launcher.
+PL=src/benchmark/upstream/plumbing.ts
+TPL=test/benchmark/osworld-plumbing.test.ts
+run_mutant MP1-prereg-model-unchecked "$P" '    prereg.model !== R1_MODEL.id ||' '' "$TP"
+run_mutant MP2-prereg-says-pending "$J" '"model": "claude-sonnet-5-5",' '"model": "PENDING: the exact Claude model id",' "$TP"
+run_mutant MP3-stale-model-pending-accepted "$P" '    out.push("STALE_MODEL_PENDING");' '    void 0;' "$TP"
+run_mutant MP4-plan-accepts-other-model "$PL" '  else if (input.modelId !== R1_MODEL.id)' '  else if (false)' "$TPL"
+run_mutant MP5-check-accepts-other-model "$PL" 'if (manifest.modelId !== R1_MODEL.id) errors.push("MODEL_NOT_PREREGISTERED");' '' "$TPL"
+run_mutant MP6-cli-default-not-the-r1-model scripts/osworld-plumbing.ts 'option(rest, "--model") ?? R1_MODEL.id' 'option(rest, "--model") ?? ""' "$TPL"
+run_mutant MP7-launcher-accepts-other-model "$L" 'if (opts.model !== R1_MODEL.id) throw new LaunchError("MODEL_NOT_PREREGISTERED");' '' "$TL"
+if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/osworld-plumbing.ts; then
   echo "FILES LEFT MODIFIED"
   survived=1
 fi
