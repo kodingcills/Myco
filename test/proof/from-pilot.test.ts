@@ -1630,6 +1630,74 @@ describe("symlinks above the evidence files are refused (round-1 N3)", () => {
   });
 });
 
+describe("export-pilot: gate-result containment in a marked run (#1006)", () => {
+  function markedRunThroughLink() {
+    const dir = realpathSync.native(copyRun(plain.dir));
+    const key = plain.keys[0] as string;
+    expect(loadLedger(join(dir, PROGRESS_FILE)).header?.gateBinding).toBe(GATE_BINDING);
+    const link = join(tmp("myco-proof-gate-result-link-"), "run");
+    symlinkSync(dir, link);
+    const trial = join(dir, "trials", key);
+    return { dir, key, link, trial, result: join(trial, PILOT_GATE_RESULT_FILE) };
+  }
+
+  it("reads the gate result from the pinned run after the named run link is retargeted", () => {
+    const { key, link, trial } = markedRunThroughLink();
+    const other = copyRun(plain.dir);
+    unlinkSync(join(other, "trials", key, PILOT_GATE_RESULT_FILE));
+    const doc = join(trial, PILOT_DOC_FILE);
+    hooks.beforeLstat.set(doc, () => {
+      unlinkSync(link);
+      symlinkSync(other, link);
+    });
+    try {
+      const out = join(tmp(), "bundle.json");
+      const output: string[] = [];
+      const code = main(["export-pilot", link, "--trial", key, "--out", out], {
+        out: (line) => output.push(line),
+        err: () => {},
+      });
+      expect(code, output.join("")).toBe(0);
+      expect(realpathSync.native(link)).toBe(realpathSync.native(other));
+      expect(JSON.parse(output.join(""))).toMatchObject({ ok: true, verdictCarried: true });
+    } finally {
+      hooks.beforeLstat.delete(doc);
+    }
+  });
+
+  it("refuses a byte-identical gate result reached through a trial directory swapped during its lookup", () => {
+    const { key, link, trial, result } = markedRunThroughLink();
+    const otherTrial = join(copyRun(plain.dir), "trials", key);
+    hooks.beforeLstat.set(result, () => {
+      renameSync(trial, `${trial}-original`);
+      symlinkSync(otherTrial, trial);
+    });
+    try {
+      expect(messageOf(() => pilotProofInput(link, key))).toBe(
+        "PROOF_PILOT_OUT: an input file was not read from the pinned run directory",
+      );
+    } finally {
+      hooks.beforeLstat.delete(result);
+    }
+  });
+
+  it("refuses the write when only the pinned gate result is replaced with identical bytes", () => {
+    const { dir, key, link, result } = markedRunThroughLink();
+    const pilot = pilotProofInput(link, key);
+    expect(pilot.verdictCarried).toBe(true);
+    const bundle = serializeProofBundle(exportProofBundle(pilot.input, hostRedaction()));
+    const out = join(dirname(dir), "bundle.json");
+    expect(codeOf(() => assertPilotOutside(link, out))).toBe("no refusal");
+    cpSync(result, `${result}.replacement`);
+    renameSync(`${result}.replacement`, result);
+
+    expect(messageOf(() => writePilotBundle(link, out, bundle, pilot.roots))).toBe(
+      "PROOF_PILOT_OUT: an input file moved during the write",
+    );
+    expect(existsSync(out)).toBe(false);
+  });
+});
+
 /**
  * #851 round 2 B3: a run named through a link that changes while export-pilot runs. The path
  * roots (`assertPilotOutside`) cover the run only as its path names it when they are resolved;
