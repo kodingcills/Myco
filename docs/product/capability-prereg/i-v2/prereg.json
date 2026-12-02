@@ -7,7 +7,7 @@
   "runData": "none: no trial has run under this file or any earlier draft of it, so in-place edits before freezing are allowed (the -v2 rule applies once run data exists)",
   "predecessor": {
     "path": "docs/product/capability-prereg/i-v1/prereg.json",
-    "preregSha256": "8f248d1aa8bc8f76ed4466375ab93184d5df0a036699c3d3b81c7d43bffcfa0e",
+    "preregSha256": "3144e70a3fbdd810c6db5dbaef4069d7fd1c49ea8a7b41e84d8f5ea99679a296",
     "note": "i-v1 is left untouched. It has no run data, so an in-place edit would be allowed, but a new file keeps the fc-v1 record (#856)."
   },
   "spec": {
@@ -386,7 +386,7 @@
       "src/state/i-v2-analysis.ts": "3cecf302ab4d8ff3e4de915287fd3df87563173915b192c472dd03dccd650045",
       "src/state/i-v2-analysis-cli.ts": "7942fad06a4e3a5d967aa587354b9002a8a1f7cf3bb6078c6b8355155d79290b",
       "src/state/i-v2-prereg.ts": "18d0d5f53cf8c7da23f91da87522b207ffc99aa9844eff0807a60c2c69c403c4",
-      "src/capability/analysis-guard.ts": "0cd2ade9e1a3cc1452ecbb4318cd6a211f689eb9e9b940e97fa2f4f7d71110d1",
+      "src/capability/analysis-guard.ts": "4778b9d8c06d954396b7b013eca383ee3a9d221983a52ead8f2a230d5437005a",
       "src/state/i-analysis.ts": "b32e43f4fbefabe91aa6bdef992292bd63738466381c520dea6ffa1269832022",
       "src/state/prereg.ts": "d401a27e8c212ec84119453b150dd35f4a65473d920280549762ed91d95699ac",
       "src/state/api.ts": "69cb478152a741357ce449b20f528ac5c9d56924fead2b8b07ff5020431d3683",

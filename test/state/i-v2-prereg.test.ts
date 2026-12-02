@@ -60,7 +60,8 @@ const PR741_HEAD = "a0bb77a97770e67dfbc88a3fc90d5c90c1ebfe01";
 const PR741_TASKS_SHA256 = "ccb0ff275fdd92aa4d9da191a2b6c83a119f423282d731a45a80ba3792bdc3fc";
 /** #818's merge commit on main: the grade pins and tasks.jsonl are cited here (#987 ruling). */
 const UPSTREAM_MAIN_SHA = "44ba230ae6a1fa51c5dff8babd51af67a080f40e";
-const I_V1_HASH = "8f248d1aa8bc8f76ed4466375ab93184d5df0a036699c3d3b81c7d43bffcfa0e";
+/** i-v1's recorded hash on main since #1065 re-recorded it (`8063d10e`); this PR leaves it untouched. */
+const I_V1_HASH = "3144e70a3fbdd810c6db5dbaef4069d7fd1c49ea8a7b41e84d8f5ea99679a296";
 const RULINGS = "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482";
 const RULINGS_B = "https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317";
 const BUDGET_MAIN_SHA = "2109cb379a02dd11ce181ae22ba5638b6009dc15";
