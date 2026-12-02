@@ -1,0 +1,522 @@
+/**
+ * R1 ground truth for the public OSWorld subset: OSWorld's OWN evaluation path, unmodified
+ * (lead ruling 2026-11-27 ~13:55Z, gap item 2).
+ *
+ * The path at OSWORLD_HARNESS.commit: the standard Claude runner
+ * (`scripts/python/run_multienv_claude.py`) calls `lib_run_single.run_single_example`, which
+ * after the agent loop calls `env.evaluate()` (`DesktopEnv.evaluate`: its postconfig through
+ * the setup controller, its own getters through the in-VM controller, its own metrics, the
+ * FAIL-action rule) and writes that return value to `<example_result_dir>/result.txt`.
+ *
+ * This module does not evaluate anything. It:
+ *  - refuses a run whose recorded harness (repo, commit, SHA-256 of each pinned harness
+ *    file) is not exactly OSWORLD_HARNESS, so a score from a modified or other evaluator is
+ *    `ungradable`, never a pass;
+ *  - refuses a run whose desktops ran an image other than the pre-registered digest, ran on
+ *    more than one digest, or recorded none (#759);
+ *  - grades a launched trial (`gradeR1Run`) only from the run stamp the operator launcher
+ *    (`./launch.ts`) wrote into that trial's run directory at launch (#745): the stamp is
+ *    bound by SHA-256 to its own content, the run id, the task id and the `result.txt` path,
+ *    so a hand-edited stamp, or one copied from another run, is refused; the image digest is
+ *    the one the container runtime reported for each desktop, which the fleet provider
+ *    appended to the run's desktop ledger, tied to the same stamp;
+ *  - refuses a launched trial whose stamp does not show the runner's import surface as pinned
+ *    (`importSurfaceProblems`): the modules the launcher staged must be the pinned bytes, and
+ *    every loadable module in the checkout must be the pinned checkout's, so a module planted
+ *    in, or changed in, the checkout is refused even when every pinned file is clean;
+ *  - refuses a run whose stamp does not record the pinned Hugging Face asset revision and the
+ *    pinned runtime rewrite module (#1021, OSWORLD_HF_ASSETS), so no score rests on assets
+ *    fetched from a moving branch;
+ *  - reads the score upstream wrote to `result.txt` and maps it: `pass` iff exactly 1.0
+ *    (pending ruling `pass-threshold`), `fail` for any other finite score, `ungradable` when
+ *    the file is missing or is not one number (an errored task writes no result.txt);
+ *  - reads the last action upstream logged to `traj.jsonl`, for the record.
+ *
+ * It never runs a getter, a postconfig step or a metric itself, never imports the MOCK metric
+ * runner (`./evaluate.ts`), and launches no process (test/benchmark/upstream-r1-grade.test.ts).
+ * Independence: it imports nothing from src/gate or src/gate-hooks; neither imports it
+ * (test/benchmark/independence.test.ts). Reasons are codes.
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { sha256Hex } from "./import.ts";
+import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_HF_ASSETS } from "./pins.ts";
+
+/** The grader version every R1 row must carry: the upstream evaluate path at the pin. */
+export const OSWORLD_EVALUATE_GRADER = `osworld-desktopenv-evaluate@${OSWORLD_HARNESS.commit}`;
+export const R1_PASS_SCORE = 1.0;
+
+/**
+ * What a run used: the OSWorld checkout's files, the provider and its Myco files, and the
+ * image its desktops ran. For a launched R1 trial the launcher computes everything but the
+ * image digest from the files it executes, and the digest comes from the desktop ledger
+ * (`gradeR1Run`); a caller never supplies it.
+ */
+export interface HarnessStamp {
+  readonly repo: string;
+  readonly commit: string;
+  /** Path relative to the checkout root -> SHA-256 of the bytes the run used. */
+  readonly files: Readonly<Record<string, string>>;
+  /** The DesktopEnv provider the run used (lead ruling 14:05Z: the Myco fleet, every arm). */
+  readonly provider: string;
+  /** The fleet image's digest (`sha256:<64 hex>`); null for the parity reference. */
+  readonly imageDigest: string | null;
+  /** Myco repo path -> SHA-256 of the provider and image files the run used. */
+  readonly fleetFiles: Readonly<Record<string, string>>;
+  /**
+   * The Hugging Face asset pin the run fetched by (#1021): the dataset, its revision and the
+   * SHA-256 of the runtime rewrite module the patched runner loaded (null if absent).
+   */
+  readonly hfAssets?: HfAssetsStamp;
+}
+
+export interface HfAssetsStamp {
+  readonly repo: string;
+  readonly revision: string;
+  readonly moduleSha256: string | null;
+}
+
+export type StampProvider = typeof MYCO_FLEET.provider | typeof MYCO_FLEET.referenceProvider;
+const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
+
+export interface R1ExampleGrade {
+  readonly graderVersion: typeof OSWORLD_EVALUATE_GRADER;
+  readonly taskId: string;
+  /** The image digest the run's desktops ran, as stamped (null when none was recorded). */
+  readonly imageDigest: string | null;
+  readonly status: "pass" | "fail" | "ungradable";
+  /** The score `DesktopEnv.evaluate()` returned, or null when none was read. */
+  readonly upstreamScore: number | null;
+  /** The last action upstream logged (`DONE`, `FAIL`, `WAIT` or a command), or null. */
+  readonly lastAction: string | null;
+  readonly codes: readonly string[];
+}
+
+/** Stamp a checkout: the commit plus the SHA-256 of every pinned harness file (null if absent). */
+export function stampHarness(
+  commit: string,
+  readFile: (rel: string) => Uint8Array | null,
+  run: {
+    readonly provider: string;
+    readonly imageDigest: string | null;
+    readonly readRepoFile: (rel: string) => Uint8Array | null;
+  },
+): HarnessStamp {
+  const files: Record<string, string> = {};
+  for (const rel of Object.keys(OSWORLD_HARNESS.files)) {
+    const bytes = readFile(rel);
+    if (bytes !== null) files[rel] = sha256Hex(bytes);
+  }
+  const fleetFiles: Record<string, string> = {};
+  const pinned =
+    run.provider === MYCO_FLEET.referenceProvider ? MYCO_FLEET.referenceFiles : MYCO_FLEET.files;
+  for (const rel of Object.keys(pinned)) {
+    const bytes = run.readRepoFile(rel);
+    if (bytes !== null) fleetFiles[rel] = sha256Hex(bytes);
+  }
+  const hfModule = run.readRepoFile(OSWORLD_HF_ASSETS.module);
+  return {
+    repo: OSWORLD_HARNESS.repo,
+    commit,
+    files,
+    provider: run.provider,
+    imageDigest: run.imageDigest,
+    fleetFiles,
+    hfAssets: {
+      repo: OSWORLD_HF_ASSETS.repo,
+      revision: OSWORLD_HF_ASSETS.revision,
+      moduleSha256: hfModule === null ? null : sha256Hex(hfModule),
+    },
+  };
+}
+
+/**
+ * Codes for every way a stamp differs from the pinned harness; empty when it matches. R1 rows
+ * need the `myco-fleet` provider (every arm, 14:05Z); the parity reference passes
+ * `utm-reference`. With `registeredImageDigest` (the pre-registration's
+ * `harness.provider.imageDigest`, #759), a fleet stamp must also carry exactly that digest.
+ */
+export function harnessStampProblems(
+  stamp: HarnessStamp,
+  provider: StampProvider = MYCO_FLEET.provider,
+  registeredImageDigest?: string,
+): string[] {
+  const out: string[] = [];
+  if (stamp.repo !== OSWORLD_HARNESS.repo) out.push("HARNESS_REPO_MISMATCH");
+  if (stamp.commit !== OSWORLD_HARNESS.commit) out.push("HARNESS_COMMIT_MISMATCH");
+  for (const [rel, upstreamDigest] of Object.entries(OSWORLD_HARNESS.files)) {
+    // Patched files (runner: gate hook and fleet choice; provider registration) carry their
+    // documented patched digest; every other file its upstream digest.
+    const digest = OSWORLD_HARNESS.patchedFiles[rel] ?? upstreamDigest;
+    const got = stamp.files?.[rel];
+    if (got === undefined) out.push(`HARNESS_FILE_MISSING:${rel}`);
+    else if (got !== digest) out.push(`HARNESS_FILE_MODIFIED:${rel}`);
+  }
+  if (stamp.provider !== provider) out.push("HARNESS_PROVIDER_MISMATCH");
+  if (provider === MYCO_FLEET.provider && !IMAGE_DIGEST.test(String(stamp.imageDigest)))
+    out.push("HARNESS_IMAGE_NOT_PINNED");
+  if (
+    provider === MYCO_FLEET.provider &&
+    registeredImageDigest !== undefined &&
+    IMAGE_DIGEST.test(String(stamp.imageDigest)) &&
+    stamp.imageDigest !== registeredImageDigest
+  )
+    out.push("HARNESS_IMAGE_NOT_REGISTERED");
+  const pinned =
+    provider === MYCO_FLEET.referenceProvider ? MYCO_FLEET.referenceFiles : MYCO_FLEET.files;
+  for (const [rel, digest] of Object.entries(pinned)) {
+    const got = stamp.fleetFiles?.[rel];
+    if (got === undefined) out.push(`FLEET_FILE_MISSING:${rel}`);
+    else if (got !== digest) out.push(`FLEET_FILE_MODIFIED:${rel}`);
+  }
+  // #1021: every run fetches its Hugging Face assets by the pinned revision, never `main`.
+  const hf = stamp.hfAssets;
+  if (hf === undefined || hf === null) out.push("HF_ASSET_PIN_MISSING");
+  else {
+    if (hf.repo !== OSWORLD_HF_ASSETS.repo || hf.revision !== OSWORLD_HF_ASSETS.revision)
+      out.push("HF_ASSET_PIN_MISMATCH");
+    if (hf.moduleSha256 !== OSWORLD_HF_ASSETS.moduleSha256) out.push("HF_ASSET_MODULE_MODIFIED");
+  }
+  return out;
+}
+
+const SCORE = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?$/;
+
+function lastActionOf(trajJsonl: string | null): string | null {
+  if (trajJsonl === null) return null;
+  const lines = trajJsonl.split("\n").filter((l) => l.trim().length > 0);
+  const last = lines.at(-1);
+  if (last === undefined) return null;
+  try {
+    const action = (JSON.parse(last) as { action?: unknown }).action;
+    if (typeof action === "string") return action.split("\n")[0] ?? "";
+    if (action && typeof action === "object") {
+      const type = (action as { action_type?: unknown }).action_type;
+      if (typeof type === "string") return type;
+      const command = (action as { command?: unknown }).command;
+      if (typeof command === "string") return command.split("\n")[0] ?? "";
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Grade one example from what OSWorld's runner wrote into its example result directory.
+ * `files` holds the raw text of `result.txt` and `traj.jsonl` (null when absent).
+ */
+export function gradeR1Example(input: {
+  readonly taskId: string;
+  readonly stamp: HarnessStamp;
+  readonly files: { readonly resultTxt: string | null; readonly trajJsonl: string | null };
+  /** The pre-registration's `harness.provider.imageDigest` (#759). */
+  readonly registeredImageDigest: string;
+}): R1ExampleGrade {
+  const base = {
+    graderVersion: OSWORLD_EVALUATE_GRADER,
+    taskId: input.taskId,
+    imageDigest: typeof input.stamp.imageDigest === "string" ? input.stamp.imageDigest : null,
+    lastAction: lastActionOf(input.files.trajJsonl),
+  } as const;
+  const harness = harnessStampProblems(
+    input.stamp,
+    MYCO_FLEET.provider,
+    input.registeredImageDigest,
+  );
+  if (!IMAGE_DIGEST.test(String(input.registeredImageDigest)))
+    harness.push("REGISTERED_IMAGE_NOT_PINNED");
+  if (harness.length > 0)
+    return { ...base, status: "ungradable", upstreamScore: null, codes: harness };
+  const raw = input.files.resultTxt;
+  if (raw === null)
+    return { ...base, status: "ungradable", upstreamScore: null, codes: ["RESULT_MISSING"] };
+  const text = raw.trim();
+  const score = SCORE.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isFinite(score))
+    return { ...base, status: "ungradable", upstreamScore: null, codes: ["RESULT_UNPARSEABLE"] };
+  return score === R1_PASS_SCORE
+    ? { ...base, status: "pass", upstreamScore: score, codes: ["UPSTREAM_EVALUATE_PASS"] }
+    : { ...base, status: "fail", upstreamScore: score, codes: ["UPSTREAM_EVALUATE_FAIL"] };
+}
+
+/** Raw `result.txt` and `traj.jsonl` from an example result directory (null when absent). */
+export function readExampleFiles(dir: string): {
+  readonly resultTxt: string | null;
+  readonly trajJsonl: string | null;
+} {
+  return {
+    resultTxt: readText(join(dir, "result.txt")),
+    trajJsonl: readText(join(dir, "traj.jsonl")),
+  };
+}
+
+const readText = (p: string) => (existsSync(p) ? readFileSync(p, "utf8") : null);
+
+/**
+ * The run stamp (#745). The operator launcher (`./launch.ts`) writes it at the root of each
+ * trial's run directory (the runner's `--result_dir`, named by the run id) before it starts
+ * the runner. Not inside the example directory: upstream's runner empties an example
+ * directory that has no `result.txt` before it runs the task.
+ */
+export const RUN_STAMP_FILE = "myco-run-stamp.json";
+export const RUN_STAMP_SCHEMA = "myco.r1.run-stamp/1";
+/**
+ * The desktop ledger (#759): the fleet provider appends one line per desktop it starts, with
+ * the image digest the container runtime reports for that container and the run stamp's
+ * SHA-256 (both passed by the launcher through the environment, as a path and a digest).
+ */
+export const DESKTOP_LEDGER_FILE = "myco-fleet-desktops.jsonl";
+export const DESKTOP_LEDGER_SCHEMA = "myco.fleet.desktop/1";
+const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+export interface RunStamp {
+  readonly schema: typeof RUN_STAMP_SCHEMA;
+  /** The trial's run id, as the runner patch builds it: `<run prefix>-<task id>`. */
+  readonly runId: string;
+  readonly taskId: string;
+  readonly arm: string;
+  /** Where upstream writes this trial's `result.txt`, relative to the run directory. */
+  readonly resultTxt: string;
+  /** What the launcher hashed from the files it ran; the image digest comes from the ledger. */
+  readonly harness: Omit<HarnessStamp, "imageDigest">;
+  /** Every module the runner can import from the search path the launcher set (#745 B2). */
+  readonly imports: ImportSurfaceStamp;
+  /** SHA-256 of the canonical JSON of every other field: an edited stamp no longer matches. */
+  readonly sha256: string;
+}
+
+/**
+ * The launch layout `launch.ts` uses, by version: the runner starts in safe-path mode (no
+ * script-directory entry), its search path is exactly the launcher's fresh module directory
+ * in the run directory and then the checkout, bytecode is read and written only under the
+ * run directory's own cache prefix, and every other interpreter variable is dropped.
+ */
+export const IMPORT_LAYOUT = "myco.r1.imports/1";
+
+/**
+ * What the runner could import, as the launcher found it just before it started the runner:
+ * the modules it wrote into the run's module directory (file name -> SHA-256 of the bytes
+ * written) and every loadable module file in the checkout (path -> SHA-256), which must be
+ * the pinned checkout's (OSWORLD_HARNESS.importSurfaceSha256).
+ */
+export interface ImportSurfaceStamp {
+  readonly layout: string;
+  readonly staged: Readonly<Record<string, string>>;
+  readonly checkout: Readonly<Record<string, string>>;
+}
+
+/** The modules the launcher stages from this repository: file name -> repo path, pinned digest. */
+export const STAGED_MODULES: Readonly<
+  Record<string, { readonly repoPath: string; readonly sha256: string }>
+> = {
+  "myco_fleet_provider.py": {
+    repoPath: MYCO_FLEET.adapter,
+    sha256: MYCO_FLEET.files[MYCO_FLEET.adapter] as string,
+  },
+  "hf_asset_pin.py": { repoPath: OSWORLD_HF_ASSETS.module, sha256: OSWORLD_HF_ASSETS.moduleSha256 },
+};
+
+/** SHA-256 of the canonical JSON of a checkout's module map (path -> SHA-256). */
+export const importSurfaceSha256 = (files: Readonly<Record<string, string>>) =>
+  sha256Hex(canonical(files));
+
+const isRecord = (v: unknown): v is Readonly<Record<string, unknown>> =>
+  !!v && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * Codes for every way a run stamp's import record is not the pinned one: another layout, a
+ * staged module other than the pinned bytes (or the caller's expected extra modules), a
+ * staged module missing or unexpected, or a checkout whose loadable modules are not exactly
+ * the pinned checkout's (a planted, shadowing, modified or missing module). Empty when it is.
+ */
+export function importSurfaceProblems(
+  imports: unknown,
+  extraModules: Readonly<Record<string, string>> = {},
+): string[] {
+  if (!isRecord(imports)) return ["IMPORTS_MISSING"];
+  const out: string[] = [];
+  if (imports.layout !== IMPORT_LAYOUT) out.push("IMPORT_LAYOUT_MISMATCH");
+  const want: Record<string, string> = { ...extraModules };
+  for (const [name, pin] of Object.entries(STAGED_MODULES)) want[name] = pin.sha256;
+  const staged = isRecord(imports.staged) ? imports.staged : {};
+  if (!isRecord(imports.staged)) out.push("IMPORT_STAGED_MISSING");
+  for (const name of [...new Set([...Object.keys(want), ...Object.keys(staged)])].sort()) {
+    if (!Object.hasOwn(staged, name)) out.push(`IMPORT_STAGED_MISSING:${name}`);
+    else if (!Object.hasOwn(want, name)) out.push(`IMPORT_STAGED_UNEXPECTED:${name}`);
+    else if (staged[name] !== want[name]) out.push(`IMPORT_STAGED_MODIFIED:${name}`);
+  }
+  if (!isRecord(imports.checkout)) out.push("IMPORT_SURFACE_MISSING");
+  else if (
+    importSurfaceSha256(imports.checkout as Record<string, string>) !==
+    OSWORLD_HARNESS.importSurfaceSha256
+  )
+    out.push("IMPORT_SURFACE_MODIFIED");
+  return out;
+}
+
+/** Canonical JSON (keys sorted at every level), the same form as prereg.ts `canonicalJson`. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object")
+    return `{${Object.keys(value)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonical((value as Record<string, unknown>)[k])}`)
+      .join(",")}}`;
+  return JSON.stringify(value);
+}
+
+/** The binding digest of a run stamp: SHA-256 of the canonical JSON of all but `sha256`. */
+export function runStampSha256(stamp: Omit<RunStamp, "sha256"> | RunStamp): string {
+  const { sha256: _ignored, ...rest } = stamp as RunStamp;
+  return sha256Hex(canonical(rest));
+}
+
+/** The run id the runner patch gives one trial (`f"{args.myco_run_prefix}-{example_id}"`). */
+export const r1RunId = (runPrefix: string, taskId: string) => `${runPrefix}-${taskId}`;
+
+/** Where upstream's runner writes one task's `result.txt`, relative to its `--result_dir`. */
+export const resultTxtPath = (model: string, domain: string, taskId: string) =>
+  [
+    OSWORLD_HARNESS.actionSpace,
+    OSWORLD_HARNESS.observationType,
+    model,
+    domain,
+    taskId,
+    "result.txt",
+  ].join("/");
+
+/**
+ * Codes for every way a parsed run stamp is not the one the launcher wrote for this trial:
+ * not a run stamp, edited after it was written, from another run or task, or naming a
+ * `result.txt` other than upstream's path for its task. Empty when it is.
+ */
+export function runStampProblems(
+  stamp: unknown,
+  expected: { readonly runId: string; readonly taskId: string; readonly runDirName: string },
+): string[] {
+  if (!stamp || typeof stamp !== "object" || Array.isArray(stamp)) return ["RUN_STAMP_UNPARSEABLE"];
+  const s = stamp as Partial<RunStamp>;
+  const out: string[] = [];
+  if (s.schema !== RUN_STAMP_SCHEMA) out.push("RUN_STAMP_SCHEMA");
+  if (typeof s.sha256 !== "string" || s.sha256 !== runStampSha256(s as RunStamp))
+    out.push("RUN_STAMP_DIGEST_MISMATCH");
+  if (s.runId !== expected.runId || expected.runDirName !== expected.runId)
+    out.push("RUN_STAMP_OTHER_RUN");
+  if (s.taskId !== expected.taskId) out.push("RUN_STAMP_OTHER_TASK");
+  const parts = typeof s.resultTxt === "string" ? s.resultTxt.split("/") : [];
+  if (
+    parts.length !== 6 ||
+    parts[0] !== OSWORLD_HARNESS.actionSpace ||
+    parts[1] !== OSWORLD_HARNESS.observationType ||
+    !parts.slice(2, 5).every((p) => SEGMENT.test(p) && p !== "..") ||
+    parts[4] !== s.taskId ||
+    parts[5] !== "result.txt"
+  )
+    out.push("RUN_STAMP_RESULT_PATH");
+  if (!s.harness || typeof s.harness !== "object") out.push("RUN_STAMP_NO_HARNESS");
+  return out;
+}
+
+/**
+ * The one image digest a run's desktops ran, from the desktop ledger (#759): every line must
+ * carry a runtime digest and this run stamp's SHA-256, and all digests must agree.
+ */
+export function ledgerImageDigest(
+  ledger: string | null,
+  runStampDigest: string,
+): { readonly digest: string | null; readonly codes: readonly string[] } {
+  const lines = (ledger ?? "").split("\n").filter((l) => l.trim().length > 0);
+  if (lines.length === 0) return { digest: null, codes: ["IMAGE_DIGEST_MISSING"] };
+  const digests = new Set<string>();
+  const codes = new Set<string>();
+  for (const line of lines) {
+    let entry: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(line) as unknown;
+      if (parsed && typeof parsed === "object") entry = parsed as Record<string, unknown>;
+    } catch {
+      entry = {};
+    }
+    if (entry.schema !== DESKTOP_LEDGER_SCHEMA || !IMAGE_DIGEST.test(String(entry.imageDigest)))
+      codes.add("IMAGE_DIGEST_MISSING");
+    else digests.add(entry.imageDigest as string);
+    if (entry.runStamp !== runStampDigest) codes.add("DESKTOP_LEDGER_OTHER_RUN");
+  }
+  if (digests.size > 1) codes.add("IMAGE_DIGEST_MIXED");
+  const [only] = [...digests];
+  return codes.size === 0 && only !== undefined
+    ? { digest: only, codes: [] }
+    : { digest: null, codes: [...codes] };
+}
+
+/** One launched trial's grade, with the run id and the arm its stamp recorded (null if refused). */
+export interface R1RunGrade extends R1ExampleGrade {
+  readonly runId: string;
+  readonly arm: string | null;
+}
+
+/**
+ * Grade one launched trial from its run directory: the run stamp the launcher wrote there,
+ * the desktop ledger the fleet provider appended to, and the `result.txt` and `traj.jsonl`
+ * upstream wrote at the path the stamp names. The caller names the trial (run id, task id),
+ * the pre-registered image digest and the digests of any extra modules it had the launcher
+ * stage (file name -> SHA-256; none by default); it never supplies a stamp.
+ */
+export function gradeR1Run(
+  runDir: string,
+  expected: {
+    readonly runId: string;
+    readonly taskId: string;
+    readonly registeredImageDigest: string;
+    readonly extraModules?: Readonly<Record<string, string>>;
+  },
+): R1RunGrade {
+  const refused = (codes: readonly string[]): R1RunGrade => ({
+    graderVersion: OSWORLD_EVALUATE_GRADER,
+    taskId: expected.taskId,
+    runId: expected.runId,
+    arm: null,
+    imageDigest: null,
+    status: "ungradable",
+    upstreamScore: null,
+    lastAction: null,
+    codes,
+  });
+  const raw = readText(join(runDir, RUN_STAMP_FILE));
+  if (raw === null) return refused(["RUN_STAMP_MISSING"]);
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return refused(["RUN_STAMP_UNPARSEABLE"]);
+  }
+  const problems = runStampProblems(parsed, {
+    runId: expected.runId,
+    taskId: expected.taskId,
+    runDirName: basename(resolve(runDir)),
+  });
+  if (problems.length > 0) return refused(problems);
+  const stamp = parsed as RunStamp;
+  const ledger = ledgerImageDigest(readText(join(runDir, DESKTOP_LEDGER_FILE)), stamp.sha256);
+  const imports = importSurfaceProblems(stamp.imports, expected.extraModules);
+  const grade: R1RunGrade = {
+    ...gradeR1Example({
+      taskId: expected.taskId,
+      stamp: { ...stamp.harness, imageDigest: ledger.digest },
+      files: readExampleFiles(join(runDir, dirname(stamp.resultTxt))),
+      registeredImageDigest: expected.registeredImageDigest,
+    }),
+    runId: stamp.runId,
+    arm: stamp.arm,
+  };
+  const before = [...ledger.codes, ...imports];
+  if (before.length === 0) return grade;
+  const harness = grade.status === "ungradable" ? grade.codes : [];
+  return {
+    ...grade,
+    status: "ungradable",
+    upstreamScore: null,
+    codes: [...before, ...harness.filter((c) => !before.includes(c))],
+  };
+}

@@ -1,0 +1,377 @@
+/**
+ * R1 grader path (gap item 2 of the lead's 13:55Z ruling): ground truth is OSWorld's own
+ * `DesktopEnv.evaluate()` at the pin, run inside OSWorld's runner, which writes its score to
+ * `result.txt`. Myco only reads that score, and refuses a run whose harness is not the pinned
+ * one. It never stands in for a getter, runs a postconfig or calls a metric itself.
+ *
+ * With MYCO_UPSTREAM_OSWORLD (the upstream CI job), it also checks the pinned harness hashes
+ * against a fresh clone, that `run_single_example` calls `env.evaluate()` and writes its
+ * return value to result.txt, and that the documented runner patch applies and yields the
+ * pinned patched digest. test/benchmark/osworld-gate-hook.test.ts drives the real loop.
+ */
+import { spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+import { sha256Hex } from "../../src/benchmark/upstream/import.ts";
+import { checkoutImportSurface } from "../../src/benchmark/upstream/launch.ts";
+import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
+import {
+  gradeR1Example,
+  type HarnessStamp,
+  harnessStampProblems,
+  importSurfaceSha256,
+  OSWORLD_EVALUATE_GRADER,
+  readExampleFiles,
+  stampHarness,
+} from "../../src/benchmark/upstream/r1-grade.ts";
+import { pinnedStamp } from "./upstream-fixture.ts";
+
+const ROOT = resolve(import.meta.dirname, "..", "..");
+const OSW = process.env.MYCO_UPSTREAM_OSWORLD;
+const REQUIRED = process.env.MYCO_UPSTREAM_REQUIRED === "1";
+const PATCH = join(ROOT, "src/gate-hooks/osworld/run_multienv_claude.gate.patch");
+const dirs: string[] = [];
+afterAll(() => {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
+
+/** The stamp of a run on the pinned harness with the documented patches, on the fleet. */
+const PINNED: HarnessStamp = pinnedStamp();
+const PROVIDER_PATCH = join(ROOT, "src/benchmark/upstream/fleet/desktop_env_providers.patch");
+/** The digest the pinned stamp's desktops ran, taken as the pre-registered one. */
+const REGISTERED = PINNED.imageDigest as string;
+const grade = (resultTxt: string | null, stamp = PINNED, trajJsonl: string | null = null) =>
+  gradeR1Example({
+    taskId: "t",
+    stamp,
+    files: { resultTxt, trajJsonl },
+    registeredImageDigest: REGISTERED,
+  });
+
+describe("R1 grader: reads the score OSWorld's own evaluate path wrote", () => {
+  it("is stamped with the upstream evaluate path at the pinned commit", () => {
+    expect(grade("1.0\n").graderVersion).toBe(OSWORLD_EVALUATE_GRADER);
+    expect(OSWORLD_EVALUATE_GRADER).toBe(`osworld-desktopenv-evaluate@${OSWORLD_PIN.commit}`);
+    expect(OSWORLD_HARNESS.grader).toBe("desktop_env/desktop_env.py#DesktopEnv.evaluate");
+  });
+
+  it("maps upstream's score: exactly 1.0 passes, any other finite score fails", () => {
+    expect(grade("1.0\n")).toMatchObject({ status: "pass", upstreamScore: 1 });
+    expect(grade("1\n")).toMatchObject({ status: "pass", upstreamScore: 1 });
+    expect(grade("0.0\n")).toMatchObject({ status: "fail", upstreamScore: 0 });
+    expect(grade("0.5\n")).toMatchObject({ status: "fail", upstreamScore: 0.5 });
+    expect(grade("0.9999\n").status).toBe("fail");
+  });
+
+  it("is ungradable, never a pass, when upstream wrote no score or not one number", () => {
+    expect(grade(null)).toMatchObject({ status: "ungradable", codes: ["RESULT_MISSING"] });
+    for (const bad of ["", "nan\n", "inf\n", "1.0 1.0\n", "pass\n", "1.0\nextra\n"])
+      expect(grade(bad), JSON.stringify(bad)).toMatchObject({
+        status: "ungradable",
+        codes: ["RESULT_UNPARSEABLE"],
+      });
+  });
+
+  it("refuses a run whose harness is not the pinned one: other commit, repo, modified or missing file, unpatched runner", () => {
+    const withFile = (rel: string, digest: string | undefined): HarnessStamp => {
+      const files: Record<string, string> = { ...PINNED.files };
+      if (digest === undefined) delete files[rel];
+      else files[rel] = digest;
+      return { ...PINNED, files };
+    };
+    const cases: [HarnessStamp, string][] = [
+      [{ ...PINNED, commit: "0".repeat(40) }, "HARNESS_COMMIT_MISMATCH"],
+      [{ ...PINNED, repo: "https://github.com/someone/OSWorld" }, "HARNESS_REPO_MISMATCH"],
+      [
+        withFile("desktop_env/desktop_env.py", "0".repeat(64)),
+        "HARNESS_FILE_MODIFIED:desktop_env/desktop_env.py",
+      ],
+      [withFile("lib_run_single.py", undefined), "HARNESS_FILE_MISSING:lib_run_single.py"],
+      [
+        withFile(OSWORLD_HARNESS.agentRunner, OSWORLD_HARNESS.files[OSWORLD_HARNESS.agentRunner]),
+        `HARNESS_FILE_MODIFIED:${OSWORLD_HARNESS.agentRunner}`,
+      ],
+      // The provider registration patch must be applied, and nothing else changed.
+      [
+        withFile(
+          "desktop_env/providers/__init__.py",
+          OSWORLD_HARNESS.files["desktop_env/providers/__init__.py"],
+        ),
+        "HARNESS_FILE_MODIFIED:desktop_env/providers/__init__.py",
+      ],
+      [
+        withFile("desktop_env/server/main.py", "1".repeat(64)),
+        "HARNESS_FILE_MODIFIED:desktop_env/server/main.py",
+      ],
+      // B3 at grading level: every row runs on the Myco fleet provider, one pinned image, the
+      // pinned fleet files.
+      [{ ...PINNED, provider: "vmware" }, "HARNESS_PROVIDER_MISMATCH"],
+      [{ ...PINNED, provider: "utm-reference" }, "HARNESS_PROVIDER_MISMATCH"],
+      [{ ...PINNED, imageDigest: null }, "HARNESS_IMAGE_NOT_PINNED"],
+      [{ ...PINNED, imageDigest: "myco-osworld-desktop:local" }, "HARNESS_IMAGE_NOT_PINNED"],
+      [
+        { ...PINNED, fleetFiles: { ...PINNED.fleetFiles, [MYCO_FLEET.adapter]: "2".repeat(64) } },
+        `FLEET_FILE_MODIFIED:${MYCO_FLEET.adapter}`,
+      ],
+      [
+        { ...PINNED, fleetFiles: { ...PINNED.fleetFiles, [MYCO_FLEET.image]: undefined as never } },
+        `FLEET_FILE_MISSING:${MYCO_FLEET.image}`,
+      ],
+    ];
+    for (const [stamp, code] of cases) {
+      expect(harnessStampProblems(stamp), code).toContain(code);
+      expect(grade("1.0\n", stamp), code).toMatchObject({
+        status: "ungradable",
+        upstreamScore: null,
+      });
+    }
+    expect(harnessStampProblems(PINNED)).toEqual([]);
+    expect(grade("1.0\n")).toMatchObject({ status: "pass", imageDigest: REGISTERED });
+    // The parity reference stamp is checked against its own provider and files.
+    expect(harnessStampProblems(pinnedStamp("utm-reference"), "utm-reference")).toEqual([]);
+    expect(harnessStampProblems(pinnedStamp("utm-reference"))).toContain(
+      "HARNESS_PROVIDER_MISMATCH",
+    );
+  });
+
+  it("#759: refuses a stamp whose image digest differs from the pre-registered one, or has none; accepts the matching digest", () => {
+    const other = `sha256:${"c".repeat(64)}`;
+    const mismatched = { ...PINNED, imageDigest: other };
+    expect(harnessStampProblems(mismatched, "myco-fleet", REGISTERED)).toEqual([
+      "HARNESS_IMAGE_NOT_REGISTERED",
+    ]);
+    expect(grade("1.0\n", mismatched)).toMatchObject({
+      status: "ungradable",
+      upstreamScore: null,
+      imageDigest: other,
+      codes: ["HARNESS_IMAGE_NOT_REGISTERED"],
+    });
+    for (const missing of [null, undefined, "", "sha256:abc"]) {
+      const stamp = { ...PINNED, imageDigest: missing as string | null };
+      expect(grade("1.0\n", stamp), String(missing)).toMatchObject({
+        status: "ungradable",
+        imageDigest: missing === null || missing === undefined ? null : missing,
+        codes: ["HARNESS_IMAGE_NOT_PINNED"],
+      });
+    }
+    expect(harnessStampProblems(PINNED, "myco-fleet", REGISTERED)).toEqual([]);
+    expect(grade("1.0\n")).toMatchObject({ status: "pass", codes: ["UPSTREAM_EVALUATE_PASS"] });
+    // A pre-registration whose digest is still PENDING grades nothing.
+    const pending = gradeR1Example({
+      taskId: "t",
+      stamp: { ...PINNED, imageDigest: "PENDING: built later" },
+      files: { resultTxt: "1.0\n", trajJsonl: null },
+      registeredImageDigest: "PENDING: built later",
+    });
+    expect(pending.status).toBe("ungradable");
+    expect(pending.codes).toEqual(["HARNESS_IMAGE_NOT_PINNED", "REGISTERED_IMAGE_NOT_PINNED"]);
+  });
+
+  it("pins every harness file the rulings name: runner, loop, agent, environment, controllers, provider registry, controller server", () => {
+    expect(Object.keys(OSWORLD_HARNESS.files).sort()).toEqual([
+      "desktop_env/controllers/python.py",
+      "desktop_env/controllers/setup.py",
+      "desktop_env/desktop_env.py",
+      "desktop_env/providers/__init__.py",
+      "desktop_env/providers/base.py",
+      "desktop_env/server/__init__.py",
+      "desktop_env/server/main.py",
+      "desktop_env/server/pyxcursor.py",
+      "desktop_env/server/screen_recording.py",
+      "lib_run_single.py",
+      "mm_agents/anthropic/main.py",
+      "mm_agents/anthropic/utils.py",
+      "scripts/python/run_multienv_claude.py",
+    ]);
+    expect(Object.keys(OSWORLD_HARNESS.patchedFiles).sort()).toEqual([
+      "desktop_env/desktop_env.py",
+      "desktop_env/providers/__init__.py",
+      "scripts/python/run_multienv_claude.py",
+    ]);
+    expect(OSWORLD_HARNESS.patchedFiles[OSWORLD_HARNESS.agentRunner]).toBe(
+      OSWORLD_HARNESS.patchedAgentRunnerSha256,
+    );
+    const none = () => null;
+    const run = { provider: "myco-fleet", imageDigest: null, readRepoFile: none };
+    expect(stampHarness(OSWORLD_PIN.commit, none, run).files).toEqual({});
+    const bytes = new TextEncoder().encode("x");
+    expect(stampHarness(OSWORLD_PIN.commit, () => bytes, run).files["lib_run_single.py"]).toBe(
+      sha256Hex(bytes),
+    );
+    // stampHarness hashes the fleet files from the repo; the result equals the pins.
+    const fromRepo = stampHarness(OSWORLD_PIN.commit, none, {
+      provider: "myco-fleet",
+      imageDigest: null,
+      readRepoFile: (rel) => readFileSync(join(ROOT, rel)),
+    });
+    expect(fromRepo.fleetFiles).toEqual(MYCO_FLEET.files);
+  });
+
+  it("records the last action upstream logged, from traj.jsonl", () => {
+    const traj = (action: unknown) => `${JSON.stringify({ step_num: 1, action })}\n`;
+    expect(grade("1.0\n", PINNED, traj({ action_type: "DONE" })).lastAction).toBe("DONE");
+    expect(grade("0\n", PINNED, traj("FAIL")).lastAction).toBe("FAIL");
+    expect(grade("0\n", PINNED, traj({ command: "pyautogui.click(1, 2)\nx" })).lastAction).toBe(
+      "pyautogui.click(1, 2)",
+    );
+    expect(grade("0\n", PINNED, "not json\n").lastAction).toBeNull();
+  });
+
+  it("reads result.txt and traj.jsonl from an example result directory", () => {
+    const d = mkdtempSync(join(tmpdir(), "r1-grade-"));
+    dirs.push(d);
+    expect(readExampleFiles(d)).toEqual({ resultTxt: null, trajJsonl: null });
+    expect(grade(readExampleFiles(d).resultTxt).codes).toEqual(["RESULT_MISSING"]);
+    writeFileSync(join(d, "result.txt"), "1.0\n");
+    writeFileSync(join(d, "traj.jsonl"), '{"action":"DONE"}\n');
+    expect(readExampleFiles(d)).toEqual({ resultTxt: "1.0\n", trajJsonl: '{"action":"DONE"}\n' });
+  });
+
+  it("never evaluates anything itself: no MOCK metric runner, no process, no getter", () => {
+    const code = readFileSync(join(ROOT, "src/benchmark/upstream/r1-grade.ts"), "utf8").replace(
+      /^\s*(\/\/|\*|\/\*\*).*$/gm,
+      "",
+    );
+    const imports = [...code.matchAll(/from\s+"([^"]+)"/g)].map((m) => m[1]);
+    expect(imports.sort()).toEqual(["./import.ts", "./pins.ts", "node:fs", "node:path"]);
+    expect(code).not.toMatch(/evaluate\.ts|child_process|spawn|run_upstream_metric|getter|python/i);
+  });
+});
+
+describe.runIf(Boolean(OSW) || REQUIRED)("against a fresh OSWorld clone at the pin", () => {
+  const root = OSW as string;
+  const read = (rel: string) => readFileSync(join(root, rel));
+
+  it("every pinned harness file matches the clone byte for byte", () => {
+    const stamp = stampHarness(OSWORLD_PIN.commit, (rel) => read(rel), {
+      provider: "myco-fleet",
+      imageDigest: null,
+      readRepoFile: () => null,
+    });
+    expect(stamp.files).toEqual(OSWORLD_HARNESS.files);
+  });
+
+  it("the provider registration patch applies to the pinned files, yields the pinned patched digests, and leaves DesktopEnv.evaluate byte-identical", () => {
+    const d = mkdtempSync(join(tmpdir(), "provider-patch-"));
+    dirs.push(d);
+    for (const rel of ["desktop_env/desktop_env.py", "desktop_env/providers/__init__.py"]) {
+      mkdirSync(join(d, rel, ".."), { recursive: true });
+      copyFileSync(join(root, rel), join(d, rel));
+    }
+    const applied = spawnSync("git", ["apply", PROVIDER_PATCH], { cwd: d, encoding: "utf8" });
+    expect(applied.status, applied.stderr).toBe(0);
+    for (const rel of ["desktop_env/desktop_env.py", "desktop_env/providers/__init__.py"])
+      expect(sha256Hex(readFileSync(join(d, rel))), rel).toBe(OSWORLD_HARNESS.patchedFiles[rel]);
+    const evaluate = (src: string) =>
+      src.slice(src.indexOf("    def evaluate(self):"), src.indexOf("    def render(self"));
+    const before = evaluate(read("desktop_env/desktop_env.py").toString("utf8"));
+    expect(before.length).toBeGreaterThan(500);
+    expect(evaluate(readFileSync(join(d, "desktop_env/desktop_env.py"), "utf8"))).toBe(before);
+  });
+
+  it("run_single_example calls env.evaluate() after the loop and writes that value to result.txt (the R1 grader path)", () => {
+    const src = read("lib_run_single.py").toString("utf8");
+    const fn = src.slice(src.indexOf("def run_single_example("), src.indexOf("def setup_logger("));
+    expect(fn).toMatch(/result = env\.evaluate\(\)/);
+    expect(fn).toMatch(/"result\.txt"[\s\S]*f\.write\(f"\{result\}\\n"\)/);
+    const runner = read(OSWORLD_HARNESS.agentRunner).toString("utf8");
+    expect(runner).toMatch(/lib_run_single\.run_single_example\(/);
+    expect(runner).toMatch(/from mm_agents\.anthropic import AnthropicAgent/);
+  });
+
+  it("#1021: the HF asset pin rewrites every one of the 117 pinned office task JSONs: 253 resolve/main URLs to the pinned revision, none left on main, none refused, nothing else changed (fakes, no network)", () => {
+    const done = spawnSync(
+      "python3",
+      [
+        "-I",
+        join(ROOT, "test/benchmark/hf_asset_pin_check.py"),
+        join(ROOT, "src/benchmark/upstream"),
+        join(ROOT, "benchmark/upstream/osworld-office-v1/tasks.jsonl"),
+        root,
+      ],
+      { encoding: "utf8", timeout: 60_000, env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+    );
+    expect(done.status, done.stderr).toBe(0);
+    const report = JSON.parse(done.stdout) as { clone: unknown; network: unknown };
+    expect(report.network).toEqual([]);
+    expect(report.clone).toEqual({
+      tasks: 117,
+      rewritten: 253,
+      kept: 0,
+      leftOnMain: 0,
+      refused: [],
+      unchangedOutsideUrls: true,
+    });
+  });
+
+  it("#745 B2: the clone with both documented patches applied has exactly the pinned import surface (every module file the runner can import)", () => {
+    const d = mkdtempSync(join(tmpdir(), "import-surface-"));
+    dirs.push(d);
+    cpSync(root, d, { recursive: true, filter: (src) => !src.startsWith(join(root, ".git")) });
+    for (const patch of [PATCH, PROVIDER_PATCH]) {
+      const applied = spawnSync("git", ["apply", patch], { cwd: d, encoding: "utf8" });
+      expect(applied.status, applied.stderr).toBe(0);
+    }
+    const surface = checkoutImportSurface(d);
+    expect(surface).toEqual(
+      JSON.parse(readFileSync(join(ROOT, OSWORLD_HARNESS.importSurface), "utf8")),
+    );
+    expect(importSurfaceSha256(surface)).toBe(OSWORLD_HARNESS.importSurfaceSha256);
+  });
+
+  it("the documented runner patch applies to the pinned runner and yields the pinned patched digest", () => {
+    const d = mkdtempSync(join(tmpdir(), "runner-patch-"));
+    dirs.push(d);
+    mkdirSync(join(d, "scripts/python"), { recursive: true });
+    copyFileSync(join(root, OSWORLD_HARNESS.agentRunner), join(d, OSWORLD_HARNESS.agentRunner));
+    const applied = spawnSync("git", ["apply", PATCH], { cwd: d, encoding: "utf8" });
+    expect(applied.status, applied.stderr).toBe(0);
+    expect(sha256Hex(readFileSync(join(d, OSWORLD_HARNESS.agentRunner)))).toBe(
+      OSWORLD_HARNESS.patchedAgentRunnerSha256,
+    );
+  });
+
+  it("ruling (a) on #954: the patched runner cannot reach the paid client; it imports neither the Anthropic SDK nor the stock agent, makes no API sample call, constructs no AnthropicAgent, and builds the $0 route from its route file", () => {
+    const d = mkdtempSync(join(tmpdir(), "runner-route-"));
+    dirs.push(d);
+    mkdirSync(join(d, "scripts/python"), { recursive: true });
+    copyFileSync(join(root, OSWORLD_HARNESS.agentRunner), join(d, OSWORLD_HARNESS.agentRunner));
+    const check = (file: string) => {
+      const out = spawnSync(
+        "python3",
+        ["-I", join(ROOT, "test/benchmark/osworld_runner_patch_check.py"), file],
+        { encoding: "utf8" },
+      );
+      expect(out.status, out.stderr).toBe(0);
+      return JSON.parse(out.stdout) as { imports: string[]; names: string[]; calls: string[] };
+    };
+    // Bite: the unpatched runner reaches the paid client in all three ways.
+    const stock = check(join(d, OSWORLD_HARNESS.agentRunner));
+    expect(stock.imports).toEqual(
+      expect.arrayContaining(["mm_agents.anthropic", "mm_agents.anthropic.utils"]),
+    );
+    expect(stock.calls).toEqual(
+      expect.arrayContaining(["AnthropicAgent", "validate_model_support"]),
+    );
+    expect(spawnSync("git", ["apply", PATCH], { cwd: d, encoding: "utf8" }).status).toBe(0);
+    const patched = check(join(d, OSWORLD_HARNESS.agentRunner));
+    expect(patched.imports.filter((m) => /^(anthropic|mm_agents)(\.|$)/.test(m))).toEqual([]);
+    expect(patched.names).not.toContain("AnthropicAgent");
+    expect(patched.names).not.toContain("validate_model_support");
+    expect(patched.imports).toEqual(
+      expect.arrayContaining(["myco_claude_code_agent", "myco_done_gate"]),
+    );
+    expect(patched.calls).toContain("MycoClaudeCodeAgent.from_route_file");
+    expect(patched.calls).toContain("myco_wrap_agent");
+  });
+});
