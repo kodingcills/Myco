@@ -129,12 +129,24 @@ run_mutant N2-drain-stdout-after-kill "$F" '        proc.stdout.close()
         proc.stdout.close()
         proc.stderr.close()' "$TC"
 # N4: only the capture's own stale temporary files are removed.
-run_mutant N4a-stale-temp-kept "$C" '                         if TEMP_FILE.match(e.name) and e.is_file(follow_symlinks=False)]' '                         if False]' "$TC"
-run_mutant N4b-stale-temp-link-removed "$C" '                         if TEMP_FILE.match(e.name) and e.is_file(follow_symlinks=False)]' '                         if TEMP_FILE.match(e.name) and not e.is_dir(follow_symlinks=False)]' "$TC"
-run_mutant N4c-foreign-name-removed "$C" '                         if TEMP_FILE.match(e.name) and e.is_file(follow_symlinks=False)]' '                         if e.name.endswith(".tmp") and e.is_file(follow_symlinks=False)]' "$TC"
+run_mutant N4a-stale-temp-kept "$C" '                         if TEMP_FILE.fullmatch(e.name) and e.is_file(follow_symlinks=False)]' '                         if False]' "$TC"
+run_mutant N4b-stale-temp-link-removed "$C" '                         if TEMP_FILE.fullmatch(e.name) and e.is_file(follow_symlinks=False)]' '                         if TEMP_FILE.fullmatch(e.name) and not e.is_dir(follow_symlinks=False)]' "$TC"
+run_mutant N4c-foreign-name-removed "$C" '                         if TEMP_FILE.fullmatch(e.name) and e.is_file(follow_symlinks=False)]' '                         if e.name.endswith(".tmp") and e.is_file(follow_symlinks=False)]' "$TC"
 # N1: no "." or ".." segment in the evidence root, in the hook and in the capture.
 run_mutant N1a-hook-dot-segment-accepted "$H" '    if any(seg in (".", "..") for seg in root.split("/")):' '    if False:' "$TH"
 run_mutant N1b-capture-dot-segment-accepted "$C" '                and not any(seg in (".", "..") for seg in evidence_root.split("/"))' '                and True' "$TC"
+
+# Round 3 (#1096 verdict 7330274647): the round-2 verifier's surviving mutants and nits.
+# B5: the cut-off and the deadline kill docker's whole process group, not docker alone.
+run_mutant W1-group-kill-dropped "$F" '        os.killpg(proc.pid, signal.SIGKILL)' '        pass' "$TC"
+run_mutant W2-group-kill-signal-0 "$F" '        os.killpg(proc.pid, signal.SIGKILL)' '        os.killpg(proc.pid, 0)' "$TC"
+# B6: both pipes are read to their own EOF; the first EOF never ends the read.
+run_mutant W3b-read-stops-at-first-eof "$F" '        while selector.get_map() and not over:' '        while len(selector.get_map()) == 2 and not over:' "$TC"
+# N-a: after both pipes close, the wait for docker is bounded by the same deadline.
+run_mutant Na-wait-unbounded "$F" '            code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))' '            code = proc.wait()' "$TC"
+# N-b: a trailing newline is part of the name ("$" alone matches before it).
+run_mutant Nb1-name-trailing-newline-plain "$C" '    return isinstance(value, str) and bool(NAME.fullmatch(value)) and value not in (".", "..")' '    return isinstance(value, str) and bool(NAME.match(value)) and value not in (".", "..")' "$TC"
+run_mutant Nb2-temp-name-trailing-newline-removed "$C" '                         if TEMP_FILE.fullmatch(e.name) and e.is_file(follow_symlinks=False)]' '                         if TEMP_FILE.match(e.name) and e.is_file(follow_symlinks=False)]' "$TC"
 
 after=$(git diff -- src scripts test | sha256sum)
 if [ "$before" != "$after" ]; then

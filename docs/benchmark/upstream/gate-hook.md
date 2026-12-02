@@ -700,7 +700,10 @@ headers); a larger copy is cut off at once. docker runs in its own process group
 its pipes are read together, without blocking, against one deadline (`COPY_TIMEOUT_S`, 120 s).
 On the cut-off or the deadline the read stops, the whole group is killed and the pipe ends are
 closed, so a child process that still holds a pipe open, even one that left the group, cannot
-keep the capture waiting. A copy past the deadline is reported as code -9, a harness fault.
+keep the capture waiting. Each pipe is read to its own end, so an early end on one never cuts
+the other short. A docker that closes both pipes but does not exit is waited for only until the
+same deadline, then its group is killed. A copy past the deadline is reported as code -9, a
+harness fault.
 
 **What one capture does.** It checks the call names its trial, makes
 `<runId>/osworld/libreoffice` under the evidence root (refusing a link or a non-directory on the
@@ -745,7 +748,11 @@ are removed and nothing else is; the agent's feedback is codes only; the profile
 nothing of the environment. The default docker runner is driven against a fake `docker`: an
 oversized copy is cut off at once, and a docker that never exits, with a child outside its
 process group holding stdout open, is killed at the deadline (lowered to 1 s in the check):
-code -9, then `GUEST_COPY_FAILED` through `read_guest_file`, in seconds. Mutants:
+code -9, then `GUEST_COPY_FAILED` through `read_guest_file`, in seconds. A child the fake leaves
+inside docker's process group is gone once the runner returns, after the cut-off and after the
+deadline. stderr closed first and stdout written a second later returns every byte; stdout
+closed first and docker's "missing" text a second later is still read. A docker that closes both
+pipes and sleeps on is killed at the deadline (-9). Mutants:
 `scripts/osworld-capture-mutation-proof.sh`.
 
 **Staging the modules for a launch (#1096 F1).** The patched runner imports

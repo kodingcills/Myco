@@ -190,7 +190,8 @@ def _docker_copy(args, limit):
     Both pipes are read together, without blocking, against one deadline. On the cut-off or the
     deadline the call stops reading, kills docker's process group and closes its pipe ends, so
     a writer that still holds a pipe open (a child docker left behind, even one outside the
-    group) can never keep this call waiting.
+    group) can never keep this call waiting. A docker that closes both pipes but does not exit
+    is waited for only until the same deadline, then killed with its group and reported as -9.
     """
     try:
         proc = subprocess.Popen(["docker"] + list(args), stdout=subprocess.PIPE,
@@ -228,7 +229,16 @@ def _docker_copy(args, limit):
             _kill_copy(proc)
         proc.stdout.close()
         proc.stderr.close()
-    code = proc.wait()
+    if over or timed_out:
+        # Killed above: the wait returns at once.
+        code = proc.wait()
+    else:
+        try:
+            code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            _kill_copy(proc)
+            proc.wait()
+            timed_out = True
     if timed_out:
         return -9, b"", ""
     return code, (None if over else bytes(data)), err.decode("utf-8", "replace")

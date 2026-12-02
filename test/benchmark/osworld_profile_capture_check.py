@@ -28,6 +28,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import threading
@@ -473,7 +474,9 @@ for name in (".registrymodifications.xcu.1.tmp", ".registrymodifications.xcu.2.t
         f.write(b"half-written")
 os.symlink(link_target, os.path.join(folder, ".registrymodifications.xcu.3.tmp"))
 os.makedirs(os.path.join(folder, ".registrymodifications.xcu.4.tmp"))
-for name in ("notes.txt", ".registrymodifications.xcu.5.tmp.keep", "registrymodifications.xcu.6.tmp"):
+# N-b: the capture's name plus a trailing newline is another name ("$" alone would match it).
+for name in ("notes.txt", ".registrymodifications.xcu.5.tmp.keep", "registrymodifications.xcu.6.tmp",
+             ".registrymodifications.xcu.7.tmp\n"):
     with open(os.path.join(folder, name), "wb") as f:
         f.write(b"foreign")
 staleTmp = {"before": entries_of(trial.run_id), "done": trial.done()}
@@ -526,7 +529,10 @@ for name, args in {"relativeRoot": (SLIDES, "r", "evidence"),
                    "dotRun": (SLIDES, "..", EVIDENCE),
                    "dotDotInRoot": (SLIDES, "r", EVIDENCE + "/../evidence"),
                    "dotInRoot": (SLIDES, "r", EVIDENCE + "/."),
-                   "slashRun": (SLIDES, "a/b", EVIDENCE)}.items():
+                   "slashRun": (SLIDES, "a/b", EVIDENCE),
+                   # N-b: a trailing newline is not a plain id ("$" alone would match it).
+                   "newlineRun": (SLIDES, "r\n", EVIDENCE),
+                   "newlineTask": (SLIDES + "\n", "r", EVIDENCE)}.items():
     try:
         capture.GuestProfile(lambda *a: None, IMAGE).bind(*args)
         report["bindRefusals"][name] = None
@@ -674,6 +680,7 @@ os.makedirs(fakebin, exist_ok=True)
 # exits, past the worker's deadline.
 CHILD_HOLD_S = 25
 HANG_PID = os.path.join(WORK, "hang-child.pid")
+GROUP_PID = os.path.join(WORK, "%s-group-child.pid")
 with open(os.path.join(fakebin, "hang.py"), "w", encoding="utf-8") as f:
     f.write("import os, sys, time\n"
             "pid = os.fork()\n"
@@ -681,20 +688,42 @@ with open(os.path.join(fakebin, "hang.py"), "w", encoding="utf-8") as f:
             "    os.setsid()\n"
             "    time.sleep(%d)\n"
             "    os._exit(0)\n"
+            # B5: a second child stays in docker's process group, its stdio away from the pipes,
+            # so only the group kill ends it.
+            "grp = os.fork()\n"
+            "if grp == 0:\n"
+            "    null = os.open(os.devnull, os.O_RDWR)\n"
+            "    for fd in (0, 1, 2):\n"
+            "        os.dup2(null, fd)\n"
+            "    time.sleep(%d)\n"
+            "    os._exit(0)\n"
+            "with open(%r, 'w') as out:\n"
+            "    out.write('%%d' %% grp)\n"
             "with open(%r, 'w') as out:\n"
             "    out.write('%%d %%d' %% (pid, os.getpid()))\n"
             "sys.stdout.write('partial'); sys.stdout.flush()\n"
-            "time.sleep(1000)\n" % (CHILD_HOLD_S, HANG_PID))
+            "time.sleep(1000)\n" % (CHILD_HOLD_S, CHILD_HOLD_S, GROUP_PID % "hang", HANG_PID))
 with open(os.path.join(fakebin, "docker"), "w", encoding="utf-8") as f:
     f.write("#!/bin/sh\n"
             "case \"$2\" in\n"
-            # After the cut-off the shell lives on: only a kill ends it (K25).
-            "  big:*) head -c 5000000 /dev/zero; sleep 30; exit 0 ;;\n"
+            # After the cut-off the shell lives on: only a kill ends it (K25). B5: a background
+            # sleep stays in docker's process group (no job control in sh), its stdio away from
+            # the pipes, so only the group kill ends it; its pid is written first.
+            "  big:*) sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '%s'\n"
+            "         head -c 5000000 /dev/zero; sleep 30; exit 0 ;;\n"
             "  small:*) printf 'archive-bytes'; exit 0 ;;\n"
             "  err:*) echo 'Error response from daemon: Could not find the file' >&2; exit 1 ;;\n"
-            "  hang:*) exec '%s' -I '%s' ;;\n"
+            # hang-desktop is the container run_read names (it fell through to "exit 2" before).
+            "  hang:*|hang-desktop:*) exec '%s' -I '%s' ;;\n"
+            # B6: one pipe reaches EOF well before the other; both must be read to the end.
+            "  early:*) exec 2>&-; sleep 1; printf 'archive-bytes-after-stderr-closed'; exit 0 ;;\n"
+            "  late-err:*) exec >&-; sleep 1\n"
+            "              echo 'Error response from daemon: Could not find the file' >&2\n"
+            "              exit 1 ;;\n"
+            # N-a: both pipes closed, docker itself still running.
+            "  closed:*) exec >&- 2>&-; sleep 6; exit 0 ;;\n"
             "esac\n"
-            "exit 2\n" % (sys.executable, os.path.join(fakebin, "hang.py")))
+            "exit 2\n" % (GROUP_PID % "big", sys.executable, os.path.join(fakebin, "hang.py")))
 os.chmod(os.path.join(fakebin, "docker"), stat.S_IRWXU)
 _path = os.environ.get("PATH", "")
 os.environ["PATH"] = fakebin + os.pathsep + _path
@@ -752,8 +781,49 @@ def reap_hang_child(key):
             pass
 
 
+def _alive(pid):
+    """False once the pid is gone. A killed child whose new parent has not reaped it yet (a
+    zombie) is dead too: ``os.kill(pid, 0)`` still succeeds on it, ``ps`` says Z."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    ps = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
+                        check=False)
+    return not ps.stdout.strip().startswith("Z")
+
+
+def group_child(kind, key, reap_s=3.0):
+    """B5: the fake's child left in docker's process group is gone after the runner returned,
+    within a short reap window; recorded as "gone", "alive" (then killed here) or "no pid"."""
+    try:
+        with open(GROUP_PID % kind, encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        os.unlink(GROUP_PID % kind)
+    except (OSError, ValueError):
+        runner[key + "GroupChild"] = "no pid"
+        return
+    end = time.monotonic() + reap_s
+    while _alive(pid) and time.monotonic() < end:
+        time.sleep(0.05)
+    if _alive(pid):
+        runner[key + "GroupChild"] = "alive"
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    else:
+        runner[key + "GroupChild"] = "gone"
+
+
 for name, limit in (("big", 1000), ("small", 1000), ("err", 1000)):
     bounded(run_copy, (name, limit, runner), name)
+group_child("big", "big")
+# B6: the pipe that is still open after the other's EOF is read to its end.
+for name in ("early", "late-err"):
+    bounded(run_copy, (name, 1000, runner), name)
 # The documented kill of a hung docker, with COPY_TIMEOUT_S lowered (it is read when the call
 # runs); the worker's deadline is well inside the child's hold, so only a runner that kills on
 # time and never waits on the held pipe finishes.
@@ -761,9 +831,13 @@ _timeout = fleet.COPY_TIMEOUT_S
 fleet.COPY_TIMEOUT_S = 1
 runner["copyTimeout"] = fleet.COPY_TIMEOUT_S
 bounded(run_copy, ("hang", 1000, runner), "hang", deadline=10)
+group_child("hang", "hang")
 reap_hang_child("hang")
 bounded(run_read, (runner,), "hangRead", deadline=10)
+group_child("hang", "hangRead")
 reap_hang_child("hangRead")
+# N-a: a docker that closed both pipes but runs on is waited for only until the deadline.
+bounded(run_copy, ("closed", 1000, runner), "closed", deadline=10)
 fleet.COPY_TIMEOUT_S = _timeout
 runner["childHoldS"] = CHILD_HOLD_S
 os.environ["PATH"] = os.path.join(WORK, "no-docker-here")

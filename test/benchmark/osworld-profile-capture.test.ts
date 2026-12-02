@@ -238,6 +238,8 @@ describe.runIf(hasPython)(
         ".registrymodifications.xcu.5.tmp.keep",
         "notes.txt",
         "registrymodifications.xcu.6.tmp",
+        // N-b: the capture's own name plus a trailing newline is another name: kept.
+        ".registrymodifications.xcu.7.tmp\n",
       ];
       expect(s.before).toEqual(
         [...kept, ".registrymodifications.xcu.1.tmp", ".registrymodifications.xcu.2.tmp"].sort(),
@@ -291,6 +293,9 @@ describe.runIf(hasPython)(
         dotDotInRoot: "a capture needs an existing absolute evidence root",
         dotInRoot: "a capture needs an existing absolute evidence root",
         slashRun: "a capture needs plain task and run ids",
+        // N-b: an id with a trailing newline is not plain.
+        newlineRun: "a capture needs plain task and run ids",
+        newlineTask: "a capture needs plain task and run ids",
         noReader: "a guest profile needs the provider's guest file reader",
       });
     });
@@ -331,6 +336,33 @@ describe.runIf(hasPython)(
       expect(r.noDocker).toBe("DOCKER_UNAVAILABLE");
     });
 
+    it("B5: the cut-off kills docker's whole process group: a child the fake left in the group (stdio away from the pipes) is gone once the runner returns", () => {
+      const r = report.runner as Record<string, unknown>;
+      expect(r.bigGroupChild).toBe("gone");
+      expect(r.hangGroupChild).toBe("gone");
+      expect(r.hangReadGroupChild).toBe("gone");
+    });
+
+    it("B6: both pipes are read to their own EOF: an early EOF on one never ends the read of the other", () => {
+      const r = report.runner as Record<string, Record<string, unknown>>;
+      // stderr closed first, the archive written a second later: every byte comes back.
+      expect(r.early).toMatchObject({
+        code: 0,
+        data: "archive-bytes-after-stderr-closed",
+        stderrMissing: false,
+      });
+      // stdout closed first, docker's "missing" text a second later: it is still read.
+      expect(r["late-err"]).toMatchObject({ code: 1, data: "", stderrMissing: true });
+    });
+
+    it("N-a: a docker that closes both pipes but runs on is waited for only until COPY_TIMEOUT_S, then killed (-9, no bytes)", () => {
+      const r = report.runner as Record<string, Record<string, unknown>>;
+      // The fake sleeps 6 s after closing its pipes; COPY_TIMEOUT_S is 1.
+      expect(r.closed).toMatchObject({ code: -9, data: "", stderrMissing: false });
+      expect(r.closed?.seconds as number).toBeGreaterThanOrEqual(1);
+      expect(r.closed?.seconds as number).toBeLessThan(4);
+    });
+
     it("B3/N2: a hung docker is killed at COPY_TIMEOUT_S (code -9, no bytes) even while a child outside its process group holds stdout open, and read_guest_file then raises GUEST_COPY_FAILED", () => {
       const r = report.runner as Record<string, Record<string, unknown> | string | number>;
       expect(r.copyTimeout).toBe(1);
@@ -342,6 +374,8 @@ describe.runIf(hasPython)(
       expect(r.childHoldS as number).toBeGreaterThan(20);
       const read = r.hangRead as Record<string, unknown>;
       expect(read).toMatchObject({ fault: "GUEST_COPY_FAILED" });
+      // The hung fake really ran: the read ended at the timeout, not at a quick docker error.
+      expect(read.seconds as number).toBeGreaterThanOrEqual(1);
       expect(read.seconds as number).toBeLessThan(8);
     });
 

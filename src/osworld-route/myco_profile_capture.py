@@ -61,7 +61,8 @@ class CaptureFault(Exception):
 
 
 def _plain(value):
-    return isinstance(value, str) and bool(NAME.match(value)) and value not in (".", "..")
+    # fullmatch: "$" alone also matches before a trailing newline (#1096 N-b).
+    return isinstance(value, str) and bool(NAME.fullmatch(value)) and value not in (".", "..")
 
 
 class GuestProfile:
@@ -155,13 +156,13 @@ class ProfileCapture:
             raise CaptureFault("STALE_COPY_NOT_REMOVED")
         # A crashed earlier episode of this run id can leave ``.<file>.<seq>.tmp`` behind; its
         # O_EXCL open would then fail every later capture at that seq. Only a regular file with
-        # exactly this name is removed: a link, a directory or any other name is left alone
-        # (never followed, never deleted), and a leftover the write cannot replace still fails
-        # closed at the O_EXCL open.
+        # exactly this name (fullmatch: not the name plus a trailing newline) is removed: a link,
+        # a directory or any other name is left alone (never followed, never deleted), and a
+        # leftover the write cannot replace still fails closed at the O_EXCL open.
         try:
             with os.scandir(self.folder) as entries:
                 stale = [e.path for e in entries
-                         if TEMP_FILE.match(e.name) and e.is_file(follow_symlinks=False)]
+                         if TEMP_FILE.fullmatch(e.name) and e.is_file(follow_symlinks=False)]
         except OSError as exc:
             raise CaptureFault("STALE_COPY_NOT_REMOVED") from exc
         for path in stale:
