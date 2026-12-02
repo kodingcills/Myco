@@ -160,6 +160,14 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
     expect(runner.agent).toBe("src/osworld-route/myco_claude_code_agent.py#ClaudeCodeAgent");
     expect(runner.agent).toBe(OSWORLD_HARNESS.agent);
     expect(runner.modifications).toMatch(/^Lead ruling \(a\)/);
+    // #1092: both narrow handles the patch passes every arm are named, with the arm keeping each.
+    expect(runner.modifications).toContain(
+      "ControllerHandle(env.provider.get_ip_address, env.path_to_vm)",
+    );
+    expect(runner.modifications).toContain(
+      "GuestProfile(env.provider.read_guest_file, env.path_to_vm)",
+    );
+    expect(runner.modifications).toContain("arm gate-before-done alone keeps it");
     expect(R1_BUDGET_CAP).toEqual({ maxSteps: 50, taskWallClockS: 1800 });
     expect(PREREG.budgetCap).toMatchObject({
       ruling: LEAD_RULINGS_954.at,
