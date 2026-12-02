@@ -799,8 +799,8 @@ class RelatedTests(unittest.TestCase):
 
     def test_real_repo_draft_examples_stay_narrow(self):
         srcs = cp.read_sources(REPO_ROOT)
-        # runner.ts: 41 is honest (#798 D1): each test loads the runner via src/ or scripts/; blanking every test helper only reaches 39.
-        caps = {"src/watch/server.ts": 40, "src/pilot/runner.ts": 50, "src/recording/compile.ts": 40}
+        # runner.ts: 51 is honest (#798 D1, #1006): each test loads the runner via src/ or scripts/ (test/proof/* via cli.ts -> from-pilot.ts -> SIMULATED_FILE); blanking every test helper only reaches 48.
+        caps = {"src/watch/server.ts": 40, "src/pilot/runner.ts": 60, "src/recording/compile.ts": 40}
         for f, cap in caps.items():
             if f in srcs:
                 n = len(cp.related_tests([f], srcs))
