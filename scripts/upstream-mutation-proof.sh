@@ -198,6 +198,22 @@ run_mutant FA5-image-without-xlib "$RQ" 'python3-xlib==0.15 \
 ' '' "$TF" "$IMG"
 run_mutant FA6-no-at-spi-bus-before-server "$SS" '/usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/at-spi-bus.log 2>&1 &' '' "$TF" "$IMG"
 run_mutant FA7-server-unverified "$DF" 'RUN cd /osworld && sha256sum -c /server.sha256' 'RUN true' "$TF" "$IMG"
+# #1090: the X authority file and session type the controller needs (static guards; the built
+# image is exercised by test/benchmark/osworld-fleet-image.test.ts in CI's fleet image job).
+run_mutant XA1-xvfb-without-auth "$SS" ' -auth "$XAUTHORITY" -nolisten tcp' ' -nolisten tcp' "$TF" "$IMG"
+run_mutant XA2-no-cookie-written "$SS" 'xauth -q -f "$XAUTHORITY" add :0 MIT-MAGIC-COOKIE-1 "$(mcookie)"' 'true' "$TF" "$IMG"
+run_mutant XA3-xauthority-not-exported "$SS" 'export XAUTHORITY=/home/user/.Xauthority' 'true' "$TF" "$IMG"
+run_mutant XA4-xvfb-on-tcp "$SS" ' -auth "$XAUTHORITY" -nolisten tcp' ' -auth "$XAUTHORITY"' "$TF" "$IMG"
+run_mutant XA5-image-without-xauthority-file "$DF" ' \
+  && install -o user -g user -m 0600 /dev/null /home/user/.Xauthority' '' "$TF" "$IMG"
+run_mutant XA6-image-without-xauthority-env "$DF" '    XAUTHORITY=/home/user/.Xauthority \' '' "$TF" "$IMG"
+run_mutant XA7-image-without-xauth "$DF" 'xvfb xauth x11-utils' 'xvfb x11-utils' "$TF" "$IMG"
+run_mutant XA8-cookie-baked-into-image "$DF" 'COPY start.sh /usr/local/bin/myco-fleet-start' 'RUN xauth -f /home/user/.Xauthority add :0 MIT-MAGIC-COOKIE-1 00112233445566778899aabbccddeeff
+COPY start.sh /usr/local/bin/myco-fleet-start' "$TF" "$IMG"
+run_mutant XA9-image-without-session-type "$DF" '    XDG_SESSION_TYPE=x11 \' '' "$TF" "$IMG"
+run_mutant XA10-start-without-session-type "$SS" 'export XDG_SESSION_TYPE=x11' 'true' "$TF" "$IMG"
+run_mutant XA11-xauthority-repointed-later "$SS" 'openbox >/tmp/openbox.log 2>&1 &' 'openbox >/tmp/openbox.log 2>&1 &
+export XAUTHORITY=/tmp/other' "$TF" "$IMG"
 # B1(b): the provider uses a desktop without the a11y tree or pyautogui/xlib, or an unpinned image.
 run_mutant FB1-provider-ignores-a11y "$F" '        out.append("A11Y_TREE_UNAVAILABLE")' '        pass' "$TF" "a desktop is ready only when"
 run_mutant FB2-provider-ignores-pyautogui "$F" '        out.append("PYAUTOGUI_UNAVAILABLE")' '        pass' "$TF" "a desktop is ready only when"
@@ -596,7 +612,18 @@ run_mutant X21-grade-arm-not-the-stamped-one "$R" '    arm: stamp.arm,' '    arm
 run_mutant Y5-unbound-ledger-line-accepted "$R" 'if (entry.runStamp !== runStampDigest)' 'if (entry.runStamp != null && entry.runStamp !== runStampDigest)' "$TL"
 run_mutant Y12-result-path-segments-unchecked "$R" '    !parts.slice(2, 5).every((p) => SEGMENT.test(p) && p !== "..") ||
 ' '' "$TL"
-if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark; then
+# #1094: the pre-registered R1 model (lead ruling 2026-12-01T21:15Z), claude-sonnet-5-5, pinned
+# in the record, the plumbing plan and check, the plumbing CLI and the launcher.
+PL=src/benchmark/upstream/plumbing.ts
+TPL=test/benchmark/osworld-plumbing.test.ts
+run_mutant MP1-prereg-model-unchecked "$P" '    prereg.model !== R1_MODEL.id ||' '' "$TP"
+run_mutant MP2-prereg-says-pending "$J" '"model": "claude-sonnet-5-5",' '"model": "PENDING: the exact Claude model id",' "$TP"
+run_mutant MP3-stale-model-pending-accepted "$P" '    out.push("STALE_MODEL_PENDING");' '    void 0;' "$TP"
+run_mutant MP4-plan-accepts-other-model "$PL" '  else if (input.modelId !== R1_MODEL.id)' '  else if (false)' "$TPL"
+run_mutant MP5-check-accepts-other-model "$PL" 'if (manifest.modelId !== R1_MODEL.id) errors.push("MODEL_NOT_PREREGISTERED");' '' "$TPL"
+run_mutant MP6-cli-default-not-the-r1-model scripts/osworld-plumbing.ts 'option(rest, "--model") ?? R1_MODEL.id' 'option(rest, "--model") ?? ""' "$TPL"
+run_mutant MP7-launcher-accepts-other-model "$L" 'if (opts.model !== R1_MODEL.id) throw new LaunchError("MODEL_NOT_PREREGISTERED");' '' "$TL"
+if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/osworld-plumbing.ts; then
   echo "FILES LEFT MODIFIED"
   survived=1
 fi
