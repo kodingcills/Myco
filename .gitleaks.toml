@@ -48,3 +48,19 @@ paths = ['''^src/benchmark/upstream/osworld-import-surface\.json$''']
 regexes = [
   '''^discord\.py": "c5cfd9b3ee48546760a765a92927d287013a3e7abf79f35e20ff3264164444a1"$''',
 ]
+
+# #1105 (#875, Track I i-v2): one verified false positive in the i-v2 pre-registration. The draft
+# pins its analysis files by SHA-256, and `generic-api-key` fires on the word "api" in the key
+# "src/state/api.ts" next to the public SHA-256 of that committed file. Same content-bound rule as
+# above: this rule, this file, and only this exact match text, anchored at both ends. When
+# src/state/api.ts changes and the pin is re-recorded, gitleaks reports the new line; re-review it
+# and replace the exact string here. Never widen the pattern.
+[[allowlists]]
+description = "#1105 i-v2 prereg pin of src/state/api.ts (generic-api-key): exact path-tail + SHA-256 match only"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "match"
+paths = ['''^docs/product/capability-prereg/i-v2/prereg\.json$''']
+regexes = [
+  '''^api\.ts": "69cb478152a741357ce449b20f528ac5c9d56924fead2b8b07ff5020431d3683"$''',
+]
