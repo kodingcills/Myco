@@ -43,6 +43,7 @@ import {
   OSWORLD_HF_ASSETS,
   OSWORLD_PIN,
 } from "../../src/benchmark/upstream/pins.ts";
+import { ROUTE_FILE } from "../../src/benchmark/upstream/plumbing.ts";
 import { R1_MODEL } from "../../src/benchmark/upstream/prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
@@ -50,6 +51,7 @@ import {
   gradeR1Run,
   IMPORT_LAYOUT,
   importSurfaceSha256,
+  RUN_RESULTS_DIR,
   RUN_STAMP_FILE,
   RUN_STAMP_SCHEMA,
   type RunStamp,
@@ -74,6 +76,7 @@ const OTHER = `sha256:${"c".repeat(64)}`;
 const IMAGE_REF = `myco-osworld-desktop@sha256:${"a".repeat(64)}`;
 /** The pre-registered R1 model (#1094); the launcher refuses any other. */
 const MODEL = R1_MODEL.id;
+const CLAUDE = "/opt/claude/bin/claude";
 
 /** A synthetic OSWorld checkout at the pinned commit: every harness file present, NOT pinned bytes. */
 function fakeCheckout(): string {
@@ -115,6 +118,7 @@ const launchOpts = (osworldDir: string, resultsRoot: string, over: Partial<R1Tri
     maxSteps: 50,
     imageRef: IMAGE_REF,
     extraModules: [HOOK],
+    route: { claudeCommand: CLAUDE },
     ...over,
   }) satisfies R1TrialLaunch;
 
@@ -123,7 +127,7 @@ function fakeUpstream(score: string, digests: readonly string[]) {
   const seen: { inv: RunnerInvocation; stampAtStart: string | null }[] = [];
   const run = (inv: RunnerInvocation) => {
     const resultDir = inv.args[inv.args.indexOf("--result_dir") + 1] as string;
-    const stampPath = join(resultDir, RUN_STAMP_FILE);
+    const stampPath = join(dirname(resultDir), RUN_STAMP_FILE);
     seen.push({
       inv,
       stampAtStart: existsSync(stampPath) ? readFileSync(stampPath, "utf8") : null,
@@ -239,7 +243,20 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
     expect(inv.cwd).toBe(osw);
     const flag = (f: string) => inv.args[inv.args.indexOf(f) + 1];
     expect(flag("--provider_name")).toBe("myco-fleet");
-    expect(flag("--result_dir")).toBe(out.runDir);
+    // #1091: upstream writes under the run directory's results/, the stamp stays at its root.
+    expect(flag("--result_dir")).toBe(join(out.runDir, RUN_RESULTS_DIR));
+    // #1072/#1091: the patched runner's required route flag names the run's own route file.
+    expect(flag("--myco_model_route")).toBe(join(out.runDir, ROUTE_FILE));
+    expect(JSON.parse(readFileSync(join(out.runDir, ROUTE_FILE), "utf8"))).toEqual({
+      schema: "myco.osworld.model-route/1",
+      route: "headless-claude-code-ultra",
+      modelId: MODEL,
+      stepBudget: 50,
+      runDir: out.runDir,
+      claudeCommand: CLAUDE,
+      turnTimeoutS: 900,
+      taskTimeoutS: 1800,
+    });
     expect(flag("--specific_task_id")).toBe("task-1");
     expect(flag("--num_envs")).toBe("1");
     expect(flag("--myco_arm")).toBe("gate-before-done");
@@ -308,8 +325,43 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
     // #1094: only the pre-registered R1 model, claude-sonnet-5-5, launches; any other is refused.
     for (const model of ["claude-opus-5-5", "claude-haiku-5-5", "model-x"])
       expect(refused({ model }), model).toBe("MODEL_NOT_PREREGISTERED");
-    expect(existsSync(join(results, "r1-a-task-1"))).toBe(false);
     expect(refused({ maxSteps: 0 })).toBe("MAX_STEPS_INVALID");
+    // #1091: the route file the runner needs is refused as the plumbing plan refuses it (one
+    // absolute `claude`, the ruled 50-step and 1800 s cap), and a plumbing trial needs the
+    // plan's own task and the gated arm. Nothing is created for a refused launch.
+    expect(refused({ route: { claudeCommand: "claude" } })).toBe("MODEL_ROUTE_INVALID");
+    expect(refused({ route: { claudeCommand: `${CLAUDE} --settings x` } })).toBe(
+      "MODEL_ROUTE_INVALID",
+    );
+    expect(refused({ route: { claudeCommand: CLAUDE, taskTimeoutS: 1801 } })).toBe(
+      "MODEL_ROUTE_INVALID",
+    );
+    expect(refused({ maxSteps: 51 })).toBe("MODEL_ROUTE_INVALID");
+    expect(refused({ route: undefined as unknown as R1TrialLaunch["route"] })).toBe(
+      "MODEL_ROUTE_INVALID",
+    );
+    expect(refused({ plumbing: true })).toBe("PLUMBING_ARM_NOT_GATED");
+    expect(refused({ plumbing: true, arm: "gate-before-done" })).toBe("PLUMBING_PLAN_REFUSED");
+    expect(existsSync(join(results, "r1-a-task-1"))).toBe(false);
+    // Extra keys on the route input never rebind the route file to another directory, model or
+    // budget: it is bound to this run.
+    const rebound = launchR1Trial(
+      launchOpts(osw, tmp("r1-launch-results-"), {
+        taskId: "task-2",
+        route: {
+          claudeCommand: CLAUDE,
+          runDir: "/elsewhere",
+          modelId: "other",
+          stepBudget: 1,
+        } as unknown as R1TrialLaunch["route"],
+      }),
+      () => 0,
+    );
+    expect(JSON.parse(readFileSync(join(rebound.runDir, ROUTE_FILE), "utf8"))).toMatchObject({
+      runDir: rebound.runDir,
+      modelId: MODEL,
+      stepBudget: 50,
+    });
     const offPin = fakeCheckout();
     writeFileSync(join(offPin, ".git", "HEAD"), `${"0".repeat(40)}\n`);
     expect(refused({}, offPin)).toBe("OSWORLD_NOT_AT_PIN");
@@ -370,7 +422,7 @@ function pinnedRun(
     }),
   );
   if (lines.length > 0) writeFileSync(join(runDir, DESKTOP_LEDGER_FILE), `${lines.join("\n")}\n`);
-  const result = join(runDir, stamp.resultTxt);
+  const result = join(runDir, RUN_RESULTS_DIR, stamp.resultTxt);
   mkdirSync(dirname(result), { recursive: true });
   writeFileSync(result, opts.score ?? "1.0\n");
   return { runDir, runId, taskId, stamp };
@@ -537,8 +589,8 @@ describe("gradeR1Run grades a trial only from the stamp its launch wrote (#745)"
       "claude_computer_use/screenshot/claude-sonnet-5-5//task-1/result.txt",
     ]) {
       const r = pinnedRun(tmp("r1-run-"));
-      const planted = join(r.runDir, bad);
-      expect(planted.startsWith(`${r.runDir}/`), bad).toBe(true);
+      const planted = join(r.runDir, RUN_RESULTS_DIR, bad);
+      expect(planted.startsWith(`${join(r.runDir, RUN_RESULTS_DIR)}/`), bad).toBe(true);
       mkdirSync(dirname(planted), { recursive: true });
       writeFileSync(planted, "1.0\n");
       editStamp(
@@ -556,8 +608,12 @@ describe("gradeR1Run grades a trial only from the stamp its launch wrote (#745)"
     }
     // A result.txt anywhere else in the run directory is never read.
     const r = pinnedRun(tmp("r1-run-"));
-    rmSync(join(r.runDir, r.stamp.resultTxt));
+    rmSync(join(r.runDir, RUN_RESULTS_DIR, r.stamp.resultTxt));
     writeFileSync(join(r.runDir, "result.txt"), "1.0\n");
+    writeFileSync(join(r.runDir, RUN_RESULTS_DIR, "result.txt"), "1.0\n");
+    // #1091: nor the stamped path taken from the run directory instead of its results/.
+    mkdirSync(join(r.runDir, dirname(r.stamp.resultTxt)), { recursive: true });
+    writeFileSync(join(r.runDir, r.stamp.resultTxt), "1.0\n");
     expect(gradeR1Run(r.runDir, expectFor(r)).codes).toEqual(["RESULT_MISSING"]);
   });
 });
