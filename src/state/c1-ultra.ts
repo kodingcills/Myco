@@ -177,30 +177,49 @@ export function ultraArmPlan(input: UltraArmPlanInput): AgentLaunchPlan {
     };
   } else if (input.state) throw new Error("the C1 arm starts no myco-state server");
   return {
-    argv: [
-      "-p",
-      input.instruction,
-      "--model",
-      input.modelId,
-      "--output-format",
-      "json",
-      "--setting-sources",
-      "",
-      "--strict-mcp-config",
-      "--mcp-config",
+    argv: ultraArgv({
+      instruction: input.instruction,
+      modelId: input.modelId,
       mcpConfigPath,
-      "--tools",
-      "",
-      "--allowedTools",
-      ULTRA_ARM_TOOLS[input.arm].join(","),
-      "--permission-mode",
-      "dontAsk",
-      "--append-system-prompt",
-      ULTRA_SYSTEM_PROMPT,
-    ],
+      tools: ULTRA_ARM_TOOLS[input.arm],
+    }),
     mcpConfigPath,
     mcpServers: servers,
   };
+}
+
+/**
+ * The Ultra harness's headless Claude Code argv. Every arm on this harness (C1, C1+I, and the
+ * pb-v1 perception arms in `./pb-arms.ts`) is launched with exactly this argv; only the
+ * `--allowedTools` value differs between arms.
+ */
+export function ultraArgv(input: {
+  readonly instruction: string;
+  readonly modelId: string;
+  readonly mcpConfigPath: string;
+  readonly tools: readonly string[];
+}): string[] {
+  return [
+    "-p",
+    input.instruction,
+    "--model",
+    input.modelId,
+    "--output-format",
+    "json",
+    "--setting-sources",
+    "",
+    "--strict-mcp-config",
+    "--mcp-config",
+    input.mcpConfigPath,
+    "--tools",
+    "",
+    "--allowedTools",
+    input.tools.join(","),
+    "--permission-mode",
+    "dontAsk",
+    "--append-system-prompt",
+    ULTRA_SYSTEM_PROMPT,
+  ];
 }
 
 export interface UltraArmAudit {

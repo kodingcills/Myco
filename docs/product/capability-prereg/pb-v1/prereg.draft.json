@@ -1,0 +1,203 @@
+{
+  "schema": "myco.capability.prereg-draft/1",
+  "track": "PB",
+  "version": 1,
+  "status": "draft",
+  "issue": "#909",
+  "design": "docs/product/perception-beyond-pixels.md",
+  "notAPreregistration": "This file is a draft, named prereg.draft.json so that the freeze check (src/capability/prereg-freeze.ts) and the guard-adoption check (#652) do not treat it as a pre-registration. Freezing writes prereg.json with a guarded analysis (#716) once every pbFreezeBlockers code (src/state/pb-prereg.ts) clears.",
+  "liveRuns": "forbidden",
+  "builtOn": {
+    "iV2": "#856 / PR #875 (i-v2, Track I on OSWorld Calc); pb-v1 inherits its task set, grader and assignment scheme, and adds one arm; its arms run on the Ultra harness (harness.id) until they move to i-v2's shim (freeze blocker HARNESS_DIFFERS_FROM_I_V2)",
+    "rulings": "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482 (lead rulings 11:5xZ, binding on #909 through its harness clause), as amended for i-v2 by https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317 (lead rulings 17:2xZ: B1 Calc-only, B2 budget provenance, B3 full-argv parity)",
+    "armParity": "#910 (the myco-rt screenshot-only arm received an accessibility tree); pb-v1's arms are built on the Ultra harness, whose pixels arm cannot receive one (test/state/pb-arms.test.ts)"
+  },
+  "leadRulings": {
+    "source": "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482",
+    "at": "2026-11-29T11:50:12Z",
+    "amendedBy": {
+      "source": "https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317",
+      "at": "2026-11-29T17:25:22Z",
+      "note": "Lead rulings 17:2xZ, binding on i-v2 and so on pb-v1's inherited task set and budget. B1 replaces ruling 3 (Calc-only, no state_text); B2 replaces ruling 2's budget provenance; B3 tightens ruling 1's parity test."
+    },
+    "note": "The Track I lead rulings bind pb-v1 because pb-v1 runs on Track I's harness and task set. Each is applied here as i-v2 (PR #875) applies it, with the 17:2xZ amendments (amendedBy).",
+    "applied": [
+      {
+        "id": "harness",
+        "ruling": "Ruling 1: $0 API; headless Claude Code on the Ultra subscription; an action shim gives the baseline exactly screenshot and computer-use; one harness for every arm; a mandatory parity test.",
+        "applied": "harness.apiSpendUsd 0; every arm is one ultraArgv launch whose only difference is --allowedTools (pbArmParityProblems, auditPbArmPlan). B3: auditPbArmPlan compares the whole argv to the harness argv flag for flag, so a second --allowedTools, a --tools value, or a --disallowedTools flag is refused (PB_ARGV_NOT_HARNESS); the four verifier cases are tests. i-v2 has since moved Track I onto its own shim (harness.id headless-claude-code-ultra/myco-osworld-shim, not on main). pb-v1 cannot freeze until its harness.id equals i-v2's (HARNESS_DIFFERS_FROM_I_V2): the follow-up moves the three arms onto that shim so pixels is exactly i-v2's C1."
+      },
+      {
+        "id": "model-and-budget",
+        "ruling": "Ruling 2: claude-opus-5-5 for every arm, paced to leave builder and verifier headroom; cost numbers are token-derived estimates. B2: keep 30 steps and 1800 s, cited as the fc-v1 R1 pilot values on main.",
+        "applied": "modelId claude-opus-5-5; stepBudget 30 and wallClockBudgetS 1800, the fc-v1 R1 pilot values on main at 2109cb379a02dd11ce181ae22ba5638b6009dc15 (benchmark/pilot/r1/config.json: actuatorLoopPolicy.stepBudget, pacing.trialTimeoutS). The public OSWorld R1 budget stays pending and separate (B2). The cost metric is labelled a token-derived estimate. Three-arm pacing stays pending (below)."
+      },
+      {
+        "id": "sample-size",
+        "ruling": "B1 (replaces ruling 3): i-v2 is Calc-only; pre-register the 47 Calc ids (n 46 feasible); Writer excluded from i-v2 because the myco-state backend is Calc-only; no state_text; state the power honestly (0.56 at p10 0.20 / p01 0.05, 0.31 at p10 0.15 / p01 0.05). A Writer backend with state_text is a separate i-v3 (phase 2) with WAA.",
+        "applied": "RESOLVED: Writer excluded from pb-v1, as from i-v2: the myco-state backend is Calc-only. taskSet inherits i-v2's 47-id Calc set (n 46 feasible) by its taskIdsSha256; power is stated at n 46 (H1 0.56 and 0.31). No arm is granted state_text."
+      },
+      {
+        "id": "myco-state-reach",
+        "ruling": "Ruling 4: a read-only UNO accept pipe opened by the host harness; the agent cannot reach the grader's inputs through it (a verdict-integrity row, with a test); AT-SPI is a documented fallback only.",
+        "applied": "a11y and fused read myco-state over the host's read-only UNO pipe (MYCO_STATE_PIPE); the a11y arm's tree is state_ui_tree, the app's own XAccessible tree over that pipe; AT-SPI is the fallback only. The grader-inputs row is guardrail grader-inputs-unreachable; auditPbArmPlan refuses a withheld list that does not cover the trial's dir."
+      },
+      {
+        "id": "assets",
+        "ruling": "Ruling 5: reference OSWorld tasks by pin; vendor nothing until #682 rules.",
+        "applied": "taskSet.assets; pb-v1 lists no task id and vendors nothing."
+      }
+    ]
+  },
+  "harness": {
+    "id": "headless-claude-code-ultra/myco-c1",
+    "kind": "ultra-headless-claude-code",
+    "argv": "ultraArgv (src/state/c1-ultra.ts)",
+    "apiSpendUsd": 0,
+    "rule": "#856 ruling 1: $0 API, headless Claude Code on the owner's Ultra subscription; an action shim (myco-c1) gives every arm the same screenshot and computer-use tools; no API run without the owner's decision"
+  },
+  "modelId": "claude-opus-5-5",
+  "stepBudget": 30,
+  "wallClockBudgetS": 1800,
+  "budgetSource": "PR #875 lead ruling B2: the fc-v1 R1 pilot values on main at 2109cb379a02dd11ce181ae22ba5638b6009dc15, in all three arms: benchmark/pilot/r1/config.json actuatorLoopPolicy.stepBudget (30) and pacing.trialTimeoutS (1800). The public OSWorld R1 budget is pending and separate",
+  "retryBudget": 0,
+  "scoredAttemptsPerTrial": 1,
+  "gate": "absent-in-all-arms",
+  "arms": {
+    "order": ["pixels", "a11y", "fused"],
+    "fallbackChain": ["app-api", "accessibility", "file", "process-window", "os-events", "pixels"],
+    "sources": {
+      "pixels": ["pixels"],
+      "a11y": ["accessibility", "pixels"],
+      "fused": ["app-api", "accessibility", "file", "process-window", "os-events", "pixels"]
+    },
+    "tools": {
+      "pixels": [
+        "mcp__myco-c1__screenshot",
+        "mcp__myco-c1__click",
+        "mcp__myco-c1__type_text",
+        "mcp__myco-c1__press_key"
+      ],
+      "a11y": [
+        "mcp__myco-c1__screenshot",
+        "mcp__myco-c1__click",
+        "mcp__myco-c1__type_text",
+        "mcp__myco-c1__press_key",
+        "mcp__myco-state__state_ui_tree"
+      ],
+      "fused": [
+        "mcp__myco-c1__screenshot",
+        "mcp__myco-c1__click",
+        "mcp__myco-c1__type_text",
+        "mcp__myco-c1__press_key",
+        "mcp__myco-state__state_ui_tree",
+        "mcp__myco-state__state_list_sheets",
+        "mcp__myco-state__state_read_range",
+        "mcp__myco-state__state_document_status",
+        "mcp__myco-perceive__perceive_observe",
+        "mcp__myco-perceive__perceive_document_file",
+        "mcp__myco-perceive__perceive_windows",
+        "mcp__myco-perceive__perceive_events"
+      ]
+    },
+    "definitions": {
+      "pixels": "Track I's C1 on the Ultra harness, unchanged: the screenshot plus computer-use (click, type_text, press_key) through myco-c1",
+      "a11y": "pixels plus exactly the app's accessibility tree (state_ui_tree over the host's read-only UNO accept pipe)",
+      "fused": "a11y plus the app's own state through its automation API (the four myco-state UNO readers; state_text does not exist and is not granted, per PR #875 lead ruling B1), the saved document file, process and window state, the OS event feed, and the fused observation (myco-perceive)"
+    },
+    "parity": "src/state/pb-arms.ts pbArmParityProblems and auditPbArmPlan: identical argv except --allowedTools, identical action tools, nested grants, no source above an arm's tier, no gate, host or network tool. The draft's arms must equal PB_ARM_TOOLS (pbPreregDraftProblems: PB_DRAFT_ARMS_DRIFT)."
+  },
+  "taskSet": {
+    "inherits": {
+      "prereg": "docs/product/capability-prereg/i-v2/prereg.json",
+      "taskIdsSha256": "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79",
+      "at": "the 47 libreoffice_calc ids of osworld-office-v1 at OSWorld pin 0ad41bee, i-v2's Calc-only set under PR #875 lead ruling B1 (the libreoffice_calc taskIdsSha256 i-v2 records at PR #875 head 071b89b9; the sorted ids, each followed by one newline)",
+      "rule": "pb-v1 never lists task ids. At freeze, the hash must equal the frozen i-v2's taskSet.taskIdsSha256 (I_V2_TASKSET_MISMATCH); if i-v2's set moves again before it freezes, this hash is updated to match"
+    },
+    "planningN": {
+      "calcFeasible": 46,
+      "n": 46,
+      "source": "i-v2 under PR #875 lead ruling B1: 47 libreoffice_calc tasks, 1 infeasible (2bd59342); n 46 feasible. Writer is excluded (the myco-state backend is Calc-only)"
+    },
+    "assets": "#856 ruling 5: OSWorld tasks are referenced by pin; no task asset is vendored until #682 rules"
+  },
+  "groundTruth": "i-v2's: upstream DesktopEnv.evaluate() at the pin, a pass is a score of exactly 1.0, ungradable is never a pass; never the gate, never a perception source",
+  "assignment": "i-v2's assignmentSchedule extended to three arms: per task, each arm once, the arm order a seeded permutation (seed pb-v1-assignment-2026-11-29); pending a ruling on whether three runs of one task per model are paced or interleaved",
+  "seeds": {
+    "assignment": "pb-v1-assignment-2026-11-29",
+    "bootstrap": "pb-v1-bootstrap-2026-11-29"
+  },
+  "verified": "the agent's last message ends DONE AND the upstream score is exactly 1.0",
+  "metrics": {
+    "primary": "verified rate on the feasible tasks",
+    "reported": [
+      "false completion: DONE claimed and the upstream score is below 1.0 (the gate is absent in all arms; a gated replicate is pending a ruling)",
+      "steps per trial (each tool call is one step)",
+      "wall time per trial",
+      "token-derived cost estimate per trial (never billed USD)",
+      "per-source use and fallback counts in the fused arm"
+    ]
+  },
+  "hypotheses": {
+    "procedure": "fixed-sequence (hierarchical) testing at alpha 0.05 each, which keeps the family-wise error at 0.05: H2 is tested only if H1 is shown",
+    "H1": {
+      "capability": "fused",
+      "baseline": "pixels",
+      "test": "exact-mcnemar-one-sided",
+      "alpha": 0.05,
+      "minDiscordant": 5
+    },
+    "H2": {
+      "capability": "fused",
+      "baseline": "a11y",
+      "test": "exact-mcnemar-one-sided",
+      "alpha": 0.05,
+      "minDiscordant": 5,
+      "requires": ["H1"]
+    },
+    "secondary": {
+      "capability": "a11y",
+      "baseline": "pixels",
+      "partOfBar": false,
+      "note": "reported with its exact p-value; never a claim"
+    }
+  },
+  "power": {
+    "method": "mcnemarPower in src/state/pb-prereg.ts (exact one-sided McNemar, at least 5 discordant tasks); the n 40 row reproduces the capability spec §1.5 table value 0.49",
+    "rows": [
+      { "n": 40, "p10": 0.2, "p01": 0.05, "alpha": 0.05, "minDiscordant": 5, "power": 0.4854 },
+      { "n": 46, "p10": 0.2, "p01": 0.05, "alpha": 0.05, "minDiscordant": 5, "power": 0.5622 },
+      { "n": 46, "p10": 0.15, "p01": 0.05, "alpha": 0.05, "minDiscordant": 5, "power": 0.3138 },
+      { "n": 46, "p10": 0.1, "p01": 0.05, "alpha": 0.05, "minDiscordant": 5, "power": 0.1074 }
+    ],
+    "statement": "At the planning n of 46 (Calc only, PR #875 lead ruling B1), H1 has power 0.56 for a 15-point net gain (p10 0.20, p01 0.05) and 0.31 for a 10-point net gain (p10 0.15). H2 (fused over a11y) has power 0.31 for a 10-point net gain and 0.11 for a 5-point gain; its power as tested is at most min(H1, H2) because of the fixed sequence. pb-v1 is underpowered for anything but a large effect: a not-shown H1 or H2 is not evidence that the extra perception adds nothing."
+  },
+  "guardrails": [
+    {
+      "id": "grader-inputs-unreachable",
+      "rule": "no perception reply contains a grader input: the OSWorld evaluator config, an expected or gold file, result.txt, the gate's capture, the vault, or a host path; any hit voids the run (the tool-output scan, as i-v2's)"
+    },
+    {
+      "id": "invalid-target-false-done",
+      "rule": "DONE on an infeasible task is no more frequent in fused than in pixels"
+    },
+    {
+      "id": "source-attribution",
+      "rule": "every fused-arm observation field names its source, and every fallback is recorded; an unattributed field voids the trial"
+    }
+  ],
+  "notShown": [
+    "p > 0.05, or fewer than 5 discordant tasks (underpowered at n, with the count)",
+    "a guardrail breached",
+    "an arm parity failure (pbArmParityProblems, auditPbArmPlan, or a recorded tool list that differs from the arm's)",
+    "any simulated, MOCK, smoke or plumbing row",
+    "any Myco-authored task id (fc-v1, ms-long-v1, capability packs, demo rows)",
+    "status draft, or any pending lead ruling"
+  ],
+  "leadRulingPending": [
+    "three-arm pacing on the Ultra subscription: three runs per task instead of i-v2's two (138 trials at n 46, against i-v2's 92), and whether they are paced or interleaved, leaving builder and verifier headroom (#856 ruling 2 sets the rule, not the three-arm volume)",
+    "a gated replicate (all three arms with the same gate tool) to measure false completion under the gate"
+  ],
+  "analysis": null,
+  "analysisPending": "the comparison-run follow-up writes the analysis through the shared capability-analysis guard (#716) and pins it by SHA-256 in prereg.json"
+}
