@@ -610,13 +610,19 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   const finalFocus = page.getByRole("region", { name: "Focus view: final check" });
   await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Running");
 
-  // Scrubbing forward without playback must keep final-check Running.
+  // Scrubbing forward and calling backward advancePlaybackTo(59.2) from 60 must keep final-check Running.
   await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(60, false));
   await page.waitForTimeout(60);
   await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Running");
-
-  // Positive control: a subsequent eligible playback tick at 59.2 verifies final-check.
   await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59.2));
+  await page.waitForTimeout(60);
+  await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Running");
+
+  // Positive control: genuine forward playback (59.1 -> 59.2) verifies final-check.
+  await page.evaluate(() => {
+    window.__MYCO_CANVAS__?.setTimelineT(59.1, false);
+    window.__MYCO_CANVAS__?.advancePlaybackTo(59.2);
+  });
   await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Verified");
   await page.keyboard.press("Escape");
   await page.waitForTimeout(60);
@@ -801,6 +807,81 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
       mergeH: tokens.layout.canvasChipHeight,
       finalH: tokens.layout.canvasChipHeight,
     });
+
+  // 7. Dedicated entry-path regression (R3 FINAL FAIL): Merge verifies at 59.125s, then verify
+  //    final-check stays Running across scrub, seek, pause/resume, zero-elapsed (60->60),
+  //    negative-elapsed (60->59.5), and clamped ceiling, and verifies ONLY on genuine forward playback.
+  await openCanvas(page, "t=50&fork=1&sel=merge&case=r3-entry-paths");
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(58.875, false));
+  await page.waitForTimeout(80);
+  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59.125));
+  await page.waitForTimeout(80);
+
+  await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("final-check"));
+  await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Running");
+
+  // (a) Scrub to 60s while paused -> stays Running
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(60, false));
+  await page.waitForTimeout(60);
+  await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Running");
+
+  // (b) Zero-elapsed ceiling tick (60 -> 60) -> stays Running (exact R3 FINAL FAIL)
+  await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(60));
+  await page.waitForTimeout(60);
+  await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Running");
+
+  // (c) Negative-elapsed playback call (60 -> 59.5) and sub-ceiling zero-elapsed (59.5 -> 59.5) -> stays Running
+  await page.evaluate(() => {
+    window.__MYCO_CANVAS__?.advancePlaybackTo(59.5);
+    window.__MYCO_CANVAS__?.advancePlaybackTo(59.5);
+  });
+  await page.waitForTimeout(60);
+  await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Running");
+
+  // (d) Seek via focus timeline bar click to end (60s) -> stays Running
+  const scrubberTrack = finalFocus.locator("[data-canvas-timeline-track]");
+  const trackBox = await scrubberTrack.boundingBox();
+  expect(trackBox).not.toBeNull();
+  await page.mouse.click(trackBox!.x + trackBox!.width - 1, trackBox!.y + trackBox!.height / 2);
+  await page.waitForTimeout(60);
+  const soughtT = await page.evaluate(() => window.__MYCO_CANVAS__?.getState().timelineT);
+  expect(soughtT).toBeGreaterThanOrEqual(59.5);
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(60, false));
+  await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(60));
+  await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Running");
+
+  // (e) Pause/resume toggle with zero elapsed -> stays Running
+  await page.evaluate(() => {
+    window.__MYCO_CANVAS__?.setTimelineT(60, true);
+    window.__MYCO_CANVAS__?.setTimelineT(60, false);
+    window.__MYCO_CANVAS__?.advancePlaybackTo(60);
+  });
+  await page.waitForTimeout(60);
+  await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Running");
+
+  // (f) Positive control: genuine forward playback (via real Play at ceiling) verifies final-check and stops
+  await page.keyboard.press("Escape");
+  await page.locator("[data-canvas-status]").getByRole("button", { name: "Play" }).click();
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const st = window.__MYCO_CANVAS__?.getState();
+          const boxes = window.__MYCO_CANVAS__?.getHitBoxes() ?? [];
+          return {
+            timelineT: st?.timelineT,
+            playing: st?.playing,
+            finalH: boxes.find((b) => b.kind === "node" && b.id === "final-check")?.worldH,
+          };
+        }),
+      { timeout: 3000 },
+    )
+    .toEqual({ timelineT: 60, playing: false, finalH: tokens.layout.canvasChipHeight });
+
+  await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("final-check"));
+  await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Verified");
+  await page.keyboard.press("Escape");
 
   offline();
   await context.close();

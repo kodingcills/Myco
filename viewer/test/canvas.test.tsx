@@ -509,7 +509,15 @@ test("final-check requires its own gate event after eligibility: late merge appr
     expect(scrubbed.verdictLabel).toBeUndefined();
   }
 
-  // Positive control: a subsequent eligible playback tick (59.2 > 59.1 && >= 58) verifies final-check.
+  // Negative control: backward playback call from 60 -> 59.2 must NOT verify final-check.
+  store.advancePlayback(59.2, true);
+  expect(useCanvasStore.getState().finalCheckGateVerifiedAt).toBeUndefined();
+  expect(
+    getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.verdictLabel,
+  ).toBeUndefined();
+
+  // Positive control: genuine forward playback (59.1 -> 59.2, > 59.1 && >= 58) verifies final-check.
+  store.setTimelineT(59.1);
   store.advancePlayback(59.2, true);
   expect(useCanvasStore.getState().finalCheckGateVerifiedAt).toBe(59.2);
   const finalAt592 = getActiveSnapshot().nodes.find((n) => n.id === "final-check")!;
@@ -538,6 +546,11 @@ test("final-check requires its own gate event after eligibility: late merge appr
   expect(
     getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.verdictLabel,
   ).toBeUndefined();
+  // Negative control: backward playback from 60 -> 59.4 does not re-verify.
+  store.advancePlayback(59.4, true);
+  expect(useCanvasStore.getState().finalCheckGateVerifiedAt).toBeUndefined();
+  // Positive control: genuine forward playback from 59.3 -> 59.4 re-verifies.
+  store.setTimelineT(59.3);
   store.advancePlayback(59.4, true);
   expect(useCanvasStore.getState().finalCheckGateVerifiedAt).toBe(59.4);
   expect(getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.verdictLabel).toBe(
@@ -762,6 +775,126 @@ test("final-check completes via a distinct later playback event at the 60s ceili
     expect(useCanvasStore.getState().mergeGateVerifiedAt, variant.name).toBeUndefined();
     expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
     expect(hasPendingCeilingGate(useCanvasStore.getState(), true), variant.name).toBe(false);
+  }
+});
+
+test("scrub-to-60s, seek, pause/resume, zero-elapsed, and negative-elapsed NEVER manufacture final-check Verified across all three W1 variants", () => {
+  const variants = [
+    { name: "w1-operator-fork", forkParam: false, worstCase: false },
+    { name: "w1-fork-param", forkParam: true, worstCase: false },
+    { name: "w1-worst-operator-fork", forkParam: false, worstCase: true },
+  ] as const;
+
+  for (const variant of variants) {
+    useCanvasStore.getState().replayDemo();
+    const store = useCanvasStore.getState();
+    store.setWorstCase(variant.worstCase);
+    store.setForkParam(variant.forkParam);
+    store.setPlaying(false);
+
+    // 1. Legitimately verify umbrella fork.
+    store.setTimelineT(30);
+    if (!variant.forkParam) {
+      store.forkFromCp1("extract-umbrella");
+      store.setPlaying(false);
+    }
+    store.advancePlayback(UMBRELLA_FORK_GATE_SEC, true);
+    expect(useCanvasStore.getState().forkGateVerifiedAt, variant.name).toBe(UMBRELLA_FORK_GATE_SEC);
+
+    // 2. Exact R3 FAIL setup: approve Merge at 58.875 s, advance to 59.125 s so Merge verifies
+    //    and Final check has no gate yet.
+    store.setTimelineT(58.875);
+    store.resolveHold("merge", "approved");
+    store.advancePlayback(59.125, true);
+    expect(useCanvasStore.getState().mergeGateVerifiedAt, variant.name).toBe(59.125);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.status,
+      variant.name,
+    ).toBe("running");
+    const seqAfterMerge = useCanvasStore.getState().playbackEventSeq;
+
+    // Entry path A (scrub to 60s while paused): must keep Final check Running.
+    store.setTimelineT(60);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(useCanvasStore.getState().playbackEventSeq, variant.name).toBe(seqAfterMerge);
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.status,
+      variant.name,
+    ).toBe("running");
+
+    // Entry path B (zero-elapsed ceiling tick from 60s — exact R3 FINAL FAIL): must stay Running.
+    store.advancePlayback(60, true);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(useCanvasStore.getState().playbackEventSeq, variant.name).toBe(seqAfterMerge);
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.status,
+      variant.name,
+    ).toBe("running");
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.verdictLabel,
+      variant.name,
+    ).toBeUndefined();
+
+    // Entry path C (pause/resume toggle without forward time): must stay Running.
+    store.setPlaying(true);
+    store.setPlaying(false);
+    store.advancePlayback(60, true);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.status,
+      variant.name,
+    ).toBe("running");
+
+    // Entry path D (negative-elapsed playback call from 60s -> 59.5s & sub-ceiling zero-elapsed 59.5 -> 59.5):
+    store.advancePlayback(59.5, true);
+    expect(useCanvasStore.getState().timelineT, variant.name).toBe(59.5);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(useCanvasStore.getState().playbackEventSeq, variant.name).toBe(seqAfterMerge);
+    store.advancePlayback(59.5, true);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.status,
+      variant.name,
+    ).toBe("running");
+
+    // Entry path E (seek back to 59.125s and forward to 60s, plus NaN guard):
+    store.setTimelineT(Number.NaN);
+    store.advancePlayback(Number.NaN, true);
+    store.setTimelineT(59.125);
+    store.setTimelineT(60);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.status,
+      variant.name,
+    ).toBe("running");
+
+    // Positive control 1 (sub-ceiling genuine forward playback: 59.125 -> 59.25):
+    store.setTimelineT(59.125);
+    store.advancePlayback(59.25, true);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBe(59.25);
+    expect(useCanvasStore.getState().playbackEventSeq, variant.name).toBe(seqAfterMerge + 1);
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.status,
+      variant.name,
+    ).toBe("verified");
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.verdictLabel,
+      variant.name,
+    ).toBe("Verified");
+
+    // Positive control 2 (ceiling genuine forward playback after hand-back at 60s):
+    store.setTimelineT(60);
+    store.takeOverNode("final-check");
+    store.handBackFixedIt("final-check");
+    store.advancePlayback(60, true);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    store.advancePlayback(60.016, true);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBe(60);
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.verdictLabel,
+      variant.name,
+    ).toBe("Verified");
   }
 });
 

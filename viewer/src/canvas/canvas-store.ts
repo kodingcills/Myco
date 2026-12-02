@@ -356,17 +356,22 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       playing: worstCase ? false : s.playing,
     })),
   setForkParam: (forkParam) => set({ forkParam }),
-  setTimelineT: (t) => set({ timelineT: Math.max(0, Math.min(TIMELINE_DURATION_SEC, t)) }),
+  setTimelineT: (t) =>
+    set((s) =>
+      Number.isFinite(t) ? { timelineT: Math.max(0, Math.min(TIMELINE_DURATION_SEC, t)) } : s,
+    ),
   advancePlayback: (t, umbrellaResolved) =>
     set((s) => {
+      if (!Number.isFinite(t)) return s;
       const timelineT = Math.max(0, Math.min(TIMELINE_DURATION_SEC, t));
-      // At the clamped 60s ceiling, only a genuine forward playback tick (`t > 60` or crossing
-      // into 60 from `< 60`) advances the causal sequence; zero-delta repeats at 60 keep the
-      // same sequence and never emit a ceiling gate.
-      const advancesCeilingSeq =
-        timelineT === TIMELINE_DURATION_SEC &&
-        (t > TIMELINE_DURATION_SEC || s.timelineT < TIMELINE_DURATION_SEC);
-      const nextSeq = advancesCeilingSeq ? s.playbackEventSeq + 1 : s.playbackEventSeq;
+      // Gate events require genuine forward playback progression (`t > s.timelineT`, including
+      // ticks crossing or advancing past the clamped 60s ceiling). Zero-delta or backward calls
+      // (after scrub/seek, pause/resume with dt <= 0, or non-advancing ceiling ticks) never emit
+      // gate events or advance the causal sequence.
+      if (!(t > s.timelineT)) {
+        return timelineT === s.timelineT ? s : { timelineT };
+      }
+      const nextSeq = s.playbackEventSeq + 1;
 
       const umbrellaOv = s.nodeOverrides["extract-umbrella"];
       const forkOv = s.nodeOverrides["extract-umbrella-f1"];
