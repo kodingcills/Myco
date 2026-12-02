@@ -40,10 +40,13 @@ import {
 } from "../../src/benchmark/release/package.ts";
 import {
   EPISODE_FIELD_TREATMENT,
+  EPISODE_SCHEMA_KEY_TEMPLATES,
   manifestIdentity,
   openEpisodeStrings,
   RECORD_FIELD_TREATMENT,
+  RECORD_SCHEMA_KEY_TEMPLATES,
   schemaKeyPaths,
+  schemaKeyTemplates,
   joinedIdentity as uJoined,
 } from "../../src/dataset/closed.ts";
 import { episodeMirrorSchema } from "../../src/dataset/episode.ts";
@@ -445,9 +448,12 @@ describe("#609 r2 N1: the U exporter and validateContainer agree on the manifest
     }
     expect(exported + refused).toBe(676);
     expect(disagree).toBe(0);
+    // #927 item 5: the counts #811 states, pinned. A schema change that moves them is seen here.
+    expect(exported).toBe(634);
+    expect(refused).toBe(42);
     // A line that sits inside a schema key (and nowhere in the candidate's values) exports and
     // validates: the key is the format's vocabulary, on episodes, records and the manifest.
-    expect(keyPiecesClean).toBeGreaterThan(10);
+    expect(keyPiecesClean).toBe(158);
     // Lines only inside the exporter's own manifest strings (its version, `records.jsonl`, the
     // episode format) export and validate.
     for (const line of ["Xp", "Js"]) {
@@ -644,11 +650,12 @@ describe("#609 r3 D2: U's schema keys come from the JSON schemas, every type", H
       const r = attempt(candidate(), hygieneFor([line]));
       if (r.refused !== null || r.valid.length > 0) failed.push(line);
     }
-    expect(KEY_LINES.length).toBeGreaterThan(300);
+    // #927 item 5: pinned, not bounded.
+    expect(KEY_LINES.length).toBe(973);
     // Lines that also sit in a clean checked VALUE (`ORACLE_PASS`, `calc-record-edit`, the
     // grader's version, the arm) are refused for that value, as before: a value is checked. The
     // rest sit only in schema keys, and every one of them exports and validates.
-    expect(keyOnly.length).toBeGreaterThan(700);
+    expect(keyOnly.length).toBe(707);
     expect(failed).toEqual([]);
   });
 
@@ -733,12 +740,108 @@ describe("#609 r3 D2: U's schema keys come from the JSON schemas, every type", H
     expect(
       uJoined({ ...ep, networkEnforced: 0 }, identityStrings(hygieneFor(["Enforced"]))),
     ).toEqual([{ kind: expect.any(String), path: "$.<key>" }]);
-    // And `validateContainer` refuses the hand-edited container.
+    // And `validateContainer` refuses the hand-edited container. #927 item 2: by its SCHEMA, for
+    // the edited key (rewriting the file alone gives `EPISODE_HASH`, which proves nothing about
+    // the key).
     const edited = join(clean.dir, "..", "edited");
     cpSync(clean.dir, edited, { recursive: true });
     const file = readdirSync(join(edited, "episodes"))[0] as string;
     writeFileSync(join(edited, "episodes", file), JSON.stringify(editedCost));
-    expect(validateContainer(edited, hygieneFor([`Ken ${LAST}`])).length).toBeGreaterThan(0);
+    const problems = validateContainer(edited, hygieneFor([`Ken ${LAST}`]));
+    expect(problems).toContain(
+      `EPISODE_SCHEMA episodes/${file}:$.harness.cost additionalProperties`,
+    );
+    // The unedited container is valid, so the schema line is the edit's.
+    expect(validateContainer(clean.dir, hygieneFor([`Ken ${LAST}`]))).toEqual([]);
+  });
+
+  it("(d) a key at the OTHER table's schema path is not a schema key there (#927 item 1)", () => {
+    const ep = clean.episode as Record<string, unknown>;
+    const rec = clean.record as Record<string, unknown>;
+    // The paths are a schema path of one table and of that table only.
+    expect(RECORD_KEYS).toContain("$.desktop.networkEnforced");
+    expect(EPISODE_KEYS).not.toContain("$.desktop.networkEnforced");
+    expect(EPISODE_KEYS).toContain("$.harness.cost.outputTokens");
+    expect(RECORD_KEYS).not.toContain("$.harness.cost.outputTokens");
+    // A record's key inside an episode, at the record's own path: refused, masked.
+    const enforced = identityStrings(hygieneFor(["Enforced"]));
+    expect(uJoined({ ...ep, desktop: { networkEnforced: true } }, enforced)).toEqual([
+      { kind: expect.any(String), path: "$.desktop.<key>" },
+    ]);
+    // ...and the same key in the record, where the schema names it, is not.
+    expect(uJoined(rec, enforced, "record")).toEqual([]);
+    // An episode's key inside a record, at the episode's own path: refused, masked.
+    const tokens = identityStrings(hygieneFor(["outputTokens"]));
+    expect(uJoined({ ...rec, harness: { cost: { outputTokens: 1 } } }, tokens, "record")).toEqual([
+      { kind: expect.any(String), path: "$.harness.cost.<key>" },
+    ]);
+    expect(uJoined(ep, tokens)).toEqual([]);
+  });
+});
+
+describe("#927 item 3: a key is one segment; a key holding `.` or `[` is never a schema path", () => {
+  const hygieneFor = (lines: readonly string[]) => ({
+    hostIdentity: false,
+    identity: { user: "zz", host: "zz" },
+    identityFile: identityFile(lines),
+  });
+  /** A digits-only configured string: only digits could ride a bracketed key before. */
+  const DIGITS = identityStrings(hygieneFor(["31"]));
+
+  it("the templated key paths are one quoted segment per key", () => {
+    expect(EPISODE_SCHEMA_KEY_TEMPLATES.has('$."actions"."items"[]."seq"')).toBe(true);
+    expect(RECORD_SCHEMA_KEY_TEMPLATES.has('$."desktop"."networkEnforced"')).toBe(true);
+    expect(MANIFEST_FIXED.keyTemplates.has('$."files"."records.jsonl"')).toBe(true);
+    expect(MANIFEST_FIXED.keyTemplates.has('$."files"."records"."jsonl"')).toBe(false);
+    // The same set of key paths as the readable form, each schema.
+    for (const [schema, plain] of [
+      [episodeMirrorSchema, EPISODE_KEYS],
+      [datasetRecordSchema, RECORD_KEYS],
+    ] as const)
+      expect(
+        [...schemaKeyTemplates(schema)]
+          .map((t) => t.replace(/\."((?:[^"\\]|\\.)*)"/g, (_m, k: string) => `.${k}`))
+          .sort(),
+      ).toEqual(plain);
+  });
+
+  it("episode: a key `items[31].seq` under `$.actions` is checked and reported as `<key>`", () => {
+    const ep = { actions: { "items[31].seq": 0 } };
+    expect(uJoined(ep, DIGITS)).toEqual([{ kind: expect.any(String), path: "$.actions.<key>" }]);
+    // The real item at the real schema path is not a key leaf at all.
+    expect(uJoined({ actions: { items: [{ seq: 31 }] } }, DIGITS)).toEqual([]);
+  });
+
+  it("episode: a dotted key spelling a schema path, holding a configured string, is checked", () => {
+    const cost = identityStrings(hygieneFor(["Cost"]));
+    expect(uJoined({ "harness.cost": { outputTokens: 0 } }, cost)).toEqual([
+      { kind: expect.any(String), path: "$.<key>" },
+    ]);
+    // The real nesting is the schema's key and is not checked.
+    expect(uJoined({ harness: { cost: { outputTokens: 0 } } }, cost)).toEqual([]);
+  });
+
+  it("record: a bracketed or dotted key templating onto a schema path is checked", () => {
+    const enforced = identityStrings(hygieneFor(["Enforced"]));
+    expect(uJoined({ "desktop.networkEnforced": true }, enforced, "record")).toEqual([
+      { kind: expect.any(String), path: "$.<key>" },
+    ]);
+    expect(uJoined({ desktop: { networkEnforced: true } }, enforced, "record")).toEqual([]);
+  });
+
+  it("manifest (round 2's N9): `records[31].label` is checked; the real `records.jsonl` key is exempt", () => {
+    expect(manifestIdentity({ "records[31].label": "positive" }, DIGITS, MANIFEST_FIXED)).toEqual([
+      { kind: expect.any(String), path: "$.<key>" },
+    ]);
+    // `Js` sits in the manifest's real key `records.jsonl` under `files`: exempt there...
+    const js = identityStrings(hygieneFor(["Js"]));
+    expect(
+      manifestIdentity({ files: { "records.jsonl": "0".repeat(64) } }, js, MANIFEST_FIXED),
+    ).toEqual([]);
+    // ...but the two keys `records` and `jsonl` are not that schema key.
+    expect(manifestIdentity({ files: { records: { jsonl: 1 } } }, js, MANIFEST_FIXED)).toEqual([
+      { kind: expect.any(String), path: "$.files.records.<key>" },
+    ]);
   });
 });
 
