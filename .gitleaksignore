@@ -20,21 +20,3 @@ a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-s
 a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-surface.json:discord-api-token:376
 a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-surface.json:generic-api-key:599
 a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-surface.json:generic-api-key:686
-# The same 8 #1047 false positives, as file:rule:line fingerprints with no commit. The commit-bound
-# entries above match only history scans of a58cdc2d. The pre-commit hook (`--staged`) and tree
-# scans fingerprint a finding as file:rule:line, so every local merge of main into a branch cut
-# before #1047 was refused. Each entry is one exact line of
-# src/benchmark/upstream/osworld-import-surface.json that maps an OSWorld module path to the
-# 64-hex SHA-256 digest of that file, not a credential. The file must equal the pinned OSWorld
-# checkout's module map: CI's upstream evaluators job compares it, and its `importSurfaceSha256`
-# pin, in test/benchmark/upstream-r1-grade.test.ts. Editing an entry fails that test. If an edit
-# shifts these lines, the digests are flagged again and these entries must be re-checked, never
-# widened.
-src/benchmark/upstream/osworld-import-surface.json:generic-api-key:339
-src/benchmark/upstream/osworld-import-surface.json:generic-api-key:346
-src/benchmark/upstream/osworld-import-surface.json:generic-api-key:363
-src/benchmark/upstream/osworld-import-surface.json:generic-api-key:364
-src/benchmark/upstream/osworld-import-surface.json:generic-api-key:365
-src/benchmark/upstream/osworld-import-surface.json:discord-api-token:376
-src/benchmark/upstream/osworld-import-surface.json:generic-api-key:599
-src/benchmark/upstream/osworld-import-surface.json:generic-api-key:686
