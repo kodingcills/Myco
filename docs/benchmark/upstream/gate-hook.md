@@ -542,6 +542,12 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
 - The launcher builds the route file with the plan's own builder (`planModelRoute`), for every
   trial, and passes it as `--myco_model_route`, which the runner patch requires. It starts the
   runner once and nothing else.
+- **The operator command (#1097)** is `scripts/r1-launch.ts`. It only parses its options and
+  calls `launchR1Trial`; refusals are the launcher's codes. The plumbing trial is `--task
+  ef9d12bd-bcee-4ba0-a40e-918400f43ddf --arm gate-before-done --provider myco-fleet
+  --plumbing`. The extra modules it stages are one committed list (`R1_ROUTE_MODULES`): the
+  DONE hook (`myco_done_gate.py`) and the route (`myco_claude_code_agent.py`,
+  `myco_osworld_shim.py`, `myco_run_record.py`).
 - It plans exactly one pinned Impress task that downloads no asset (`ef9d12bd…` by default,
   or `2cd43775…`, the two tasks ruling (c) names), in the gated arm, on the $0 route.
 - The step budget and the task clock are at most the ruled cap (50 steps, 1800 s), and

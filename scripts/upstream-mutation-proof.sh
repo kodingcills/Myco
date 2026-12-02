@@ -625,7 +625,35 @@ run_mutant Z14-route-input-keys-rebind-the-run "$L" '    maxSteps: opts.maxSteps
   };' '    maxSteps: opts.maxSteps,
     ...(opts.route as object),
   };' "$TL"
-if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark; then
+# #1097: the R1 operator command (scripts/r1-launch.ts) only parses its options and calls
+# launchR1Trial. TC runs it end to end on the e2e fakes; TE's fake runner imports every module
+# the committed patch imports at the top of the runner, read from the patch (F2).
+C=scripts/r1-launch.ts
+TC=test/benchmark/r1-launch-cli.test.ts
+GP=src/gate-hooks/osworld/run_multienv_claude.gate.patch
+run_mutant C1-cli-launches-under-another-results-root "$C" '    resultsRoot: v.resultsRoot as string,' '    resultsRoot: join(v.resultsRoot as string, "other"),' "$TC"
+run_mutant C2-cli-launches-another-run-id "$C" '    runPrefix: v.runPrefix as string,' '    runPrefix: `${v.runPrefix}-x`,' "$TC"
+run_mutant C3-cli-drops-the-plumbing-flag "$C" '    plumbing,
+' '    plumbing: false,
+' "$TC"
+run_mutant C4a-cli-stages-no-done-hook "$C" '  "src/gate-hooks/osworld/myco_done_gate.py",
+' '' "$TC" "produces one run directory" 'runner exit 1'
+run_mutant C4b-cli-stages-no-route-agent "$C" '  "src/osworld-route/myco_claude_code_agent.py",
+' '' "$TC" "produces one run directory" 'runner exit 1'
+run_mutant C4c-cli-stages-no-route-shim "$C" '  "src/osworld-route/myco_osworld_shim.py",
+' '' "$TC" "produces one run directory" 'runner exit 1'
+run_mutant C4d-cli-stages-no-run-recorder "$C" '  "src/osworld-route/myco_run_record.py",
+' '' "$TC" "produces one run directory" 'runner exit 1'
+run_mutant C4e-e2e-launch-stages-one-module-fewer "$C" '  "src/osworld-route/myco_run_record.py",
+' '' "$TE" "the launcher's, route's" 'expected 1 to be \+0'
+run_mutant C5-cli-swallows-a-refusal "$C" '      out(`REFUSED: ${e.message}\n`);
+      return 2;' '      out(`REFUSED: ${e.message}\n`);
+      return 0;' "$TC"
+run_mutant C6-cli-rewrites-the-route "$C" '{ turnTimeoutS: Number(v.turnTimeoutS) }' '{ turnTimeoutS: 60 }' "$TC"
+run_mutant C7-cli-accepts-another-provider "$C" '  if (v.provider !== MYCO_FLEET.provider) return null;' '' "$TC"
+run_mutant C8-patch-imports-a-module-no-launch-stages "$GP" '+import shlex' '+import shlex
++from myco_profile_capture import GuestProfile  # mutant: a module no launch stages' "$TE" "the launcher's, route's"
+if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts; then
   echo "FILES LEFT MODIFIED"
   survived=1
 fi

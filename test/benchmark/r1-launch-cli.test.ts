@@ -1,0 +1,307 @@
+/**
+ * #1097: the R1 operator command (scripts/r1-launch.ts) only parses its options and calls the
+ * R1 launcher (`launchR1Trial`). End to end on the launcher e2e test's fakes (a synthetic
+ * OSWorld checkout and a fake patched runner held to the committed patch's argparse and
+ * top-level imports, running the REAL route and DONE hook). No model, no network, no VM, no
+ * container, no paid API. PLUMBING, NOT EVIDENCE: every row here is synthetic.
+ *
+ * Claims proved:
+ *  - the plumbing trial's command line (pinned task, `myco-fleet`, arm `gate-before-done`,
+ *    `--plumbing`) produces one run directory, `<results root>/<run prefix>-<task>`, that
+ *    `scripts/osworld-plumbing.ts check` and `gradeR1Run` both pass (with the stamp the launcher
+ *    computes on the pinned checkout), and starts the runner exactly once;
+ *  - the argv that reaches the runner is the one the committed patch's argparse defines, with
+ *    the run's own route file, and the route options, the plumbing flag, the task, the arm and
+ *    the gate command reach the launcher unchanged;
+ *  - the staged extra modules are exactly the committed list, and the runner can import every
+ *    module the patch imports from them;
+ *  - a launch the launcher refuses exits 2 with the launcher's own code and creates no run
+ *    directory; a usage error exits 2 and starts nothing.
+ */
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+import { runOsworldPlumbingCli } from "../../scripts/osworld-plumbing.ts";
+import {
+  parseR1LaunchArgs,
+  R1_ROUTE_MODULES,
+  REPO_ROOT,
+  runR1LaunchCli,
+} from "../../scripts/r1-launch.ts";
+import { sha256Hex } from "../../src/benchmark/upstream/import.ts";
+import {
+  LaunchError,
+  launchR1Trial,
+  type RunnerInvocation,
+} from "../../src/benchmark/upstream/launch.ts";
+import { MYCO_FLEET } from "../../src/benchmark/upstream/pins.ts";
+import { MANIFEST_FILE, ROUTE_FILE } from "../../src/benchmark/upstream/plumbing.ts";
+import {
+  gradeR1Run,
+  RUN_RESULTS_DIR,
+  STAGED_MODULES,
+} from "../../src/benchmark/upstream/r1-grade.ts";
+import {
+  asOnPinnedCheckout,
+  check,
+  fakeCheckout,
+  IMAGE_REF,
+  MODEL,
+  PATCH_FLAGS,
+  PATCH_IMPORTS,
+  patchedArgparse,
+  patchedRunner,
+  REGISTERED,
+  ROOT,
+  TASK,
+} from "./upstream-r1-launch-fakes.ts";
+
+const work = mkdtempSync(join(tmpdir(), "myco-r1-launch-cli-"));
+afterAll(() => rmSync(work, { recursive: true, force: true }));
+let n = 0;
+
+const GATE_CMD = "myco-gate {taskId} {runId}";
+const ENV = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
+const MODULE_DIGESTS = Object.fromEntries(
+  R1_ROUTE_MODULES.map((rel) => [basename(rel), sha256Hex(readFileSync(join(ROOT, rel)))]),
+);
+
+/** A fresh trial location: the synthetic checkout, the results root and the claude path. */
+function trial() {
+  const base = join(work, `trial-${n++}`);
+  return {
+    osworld: fakeCheckout(work),
+    results: join(base, "results-root"),
+    claude: join(base, "bin", "claude"),
+  };
+}
+
+/** The plumbing trial's command line, with options replaced or dropped (`null`). */
+function argv(t: ReturnType<typeof trial>, change: Record<string, string | null> = {}): string[] {
+  const opts: Record<string, string | null> = {
+    "--osworld": t.osworld,
+    "--results-root": t.results,
+    "--run-prefix": "plumb",
+    "--task": TASK,
+    "--arm": "gate-before-done",
+    "--provider": MYCO_FLEET.provider,
+    "--model": MODEL,
+    "--max-steps": "15",
+    "--image": IMAGE_REF,
+    "--claude": t.claude,
+    "--turn-timeout": "20",
+    "--gate-cmd": GATE_CMD,
+    ...change,
+  };
+  const out: string[] = [];
+  for (const [k, v] of Object.entries(opts)) if (v !== null) out.push(k, v);
+  return [...out, "--plumbing"];
+}
+
+function cli(args: readonly string[], run?: (inv: RunnerInvocation) => number) {
+  const runner = patchedRunner(work);
+  const calls: RunnerInvocation[] = [];
+  let text = "";
+  const code = runR1LaunchCli(
+    args,
+    (s) => {
+      text += s;
+    },
+    (inv) => {
+      calls.push(inv);
+      return (run ?? runner.run)(inv);
+    },
+    ENV,
+  );
+  return { code, text, calls, importFailures: runner.importFailures };
+}
+
+const runDirOf = (t: ReturnType<typeof trial>) => join(t.results, `plumb-${TASK}`);
+
+describe("#1097: the plumbing trial's command line", () => {
+  it("produces one run directory that the plumbing check and gradeR1Run both pass, and starts the runner once", () => {
+    const t = trial();
+    const r = cli(argv(t));
+    expect(r.code, r.text).toBe(0);
+    expect(r.calls).toHaveLength(1);
+    expect(r.importFailures).toEqual([[]]);
+    const runDir = runDirOf(t);
+    expect(r.text).toContain(`run dir ${runDir}\n`);
+    expect(r.text).toContain(`LAUNCHED: run plumb-${TASK}, arm gate-before-done, task ${TASK}`);
+    expect(r.text).toContain("runner exit 0");
+    // Only the launcher's own results root holds anything: the one run directory.
+    expect(readdirSync(t.results)).toEqual([`plumb-${TASK}`]);
+    // With the stamp the launcher computes on the pinned checkout, both readers pass.
+    asOnPinnedCheckout(runDir);
+    const c = check(runDir);
+    expect(c.errors).toEqual([]);
+    expect(c.pass).toBe(true);
+    let out = "";
+    expect(
+      runOsworldPlumbingCli(["check", "--run-dir", runDir], (s) => (out += s)),
+      out,
+    ).toBe(0);
+    expect(
+      gradeR1Run(runDir, {
+        runId: `plumb-${TASK}`,
+        taskId: TASK,
+        registeredImageDigest: REGISTERED,
+        extraModules: MODULE_DIGESTS,
+      }),
+    ).toMatchObject({ status: "pass", upstreamScore: 1, codes: ["UPSTREAM_EVALUATE_PASS"] });
+  }, 120_000);
+
+  it("its argv reaches the runner exactly as the committed patch's argparse defines, with the run's own route file", () => {
+    const t = trial();
+    const r = cli(argv(t, { "--task-timeout": "600" }));
+    expect(r.code, r.text).toBe(0);
+    const args = r.calls[0]?.args as readonly string[];
+    const flags = patchedArgparse(args.slice(2));
+    expect(flags).not.toBeNull();
+    const runDir = runDirOf(t);
+    const passed = args.filter((a) => a.startsWith("--myco_"));
+    for (const f of PATCH_FLAGS.filter((x) => x.required)) expect(passed, f.flag).toContain(f.flag);
+    for (const a of passed) expect(PATCH_FLAGS.map((f) => f.flag)).toContain(a);
+    expect(flags?.get("--myco_model_route")).toBe(join(runDir, ROUTE_FILE));
+    expect(flags?.get("--myco_arm")).toBe("gate-before-done");
+    expect(flags?.get("--myco_run_prefix")).toBe("plumb");
+    expect(flags?.get("--myco_gate_cmd")).toBe(GATE_CMD);
+    expect(flags?.get("--provider_name")).toBe(MYCO_FLEET.provider);
+    expect(flags?.get("--specific_task_id")).toBe(TASK);
+    expect(flags?.get("--model")).toBe(MODEL);
+    expect(flags?.get("--max_steps")).toBe("15");
+    expect(flags?.get("--result_dir")).toBe(join(runDir, RUN_RESULTS_DIR));
+    // The route options reach the route file unchanged; the plumbing flag wrote the plan files.
+    const route = JSON.parse(readFileSync(join(runDir, ROUTE_FILE), "utf8"));
+    expect(route).toMatchObject({
+      runDir,
+      claudeCommand: t.claude,
+      turnTimeoutS: 20,
+      taskTimeoutS: 600,
+    });
+    expect(JSON.parse(readFileSync(join(runDir, MANIFEST_FILE), "utf8")).plumbing).toBe(true);
+  }, 120_000);
+
+  it("the launch it hands the launcher is the options, unchanged, with the committed module list", () => {
+    const t = trial();
+    expect(parseR1LaunchArgs(argv(t, { "--task-timeout": "600" }))).toEqual({
+      osworldDir: t.osworld,
+      repoRoot: REPO_ROOT,
+      resultsRoot: t.results,
+      runPrefix: "plumb",
+      taskId: TASK,
+      arm: "gate-before-done",
+      model: MODEL,
+      maxSteps: 15,
+      imageRef: IMAGE_REF,
+      gateCmd: GATE_CMD,
+      extraModules: R1_ROUTE_MODULES.map((rel) => join(REPO_ROOT, rel)),
+      route: { claudeCommand: t.claude, turnTimeoutS: 20, taskTimeoutS: 600 },
+      plumbing: true,
+    });
+    const noPlumbing = argv(t).filter((a) => a !== "--plumbing");
+    expect(parseR1LaunchArgs(noPlumbing)?.plumbing).toBe(false);
+  });
+});
+
+describe("#1097: the staged modules are one committed list", () => {
+  it("names the DONE hook and the route's modules (gate-hook.md), each a file in this checkout", () => {
+    expect([...R1_ROUTE_MODULES].sort()).toEqual(
+      [
+        "src/gate-hooks/osworld/myco_done_gate.py",
+        "src/osworld-route/myco_claude_code_agent.py",
+        "src/osworld-route/myco_osworld_shim.py",
+        "src/osworld-route/myco_run_record.py",
+      ].sort(),
+    );
+    for (const rel of R1_ROUTE_MODULES) expect(existsSync(join(REPO_ROOT, rel)), rel).toBe(true);
+  });
+
+  it("the run stamp stages exactly the launcher's pinned modules and that list, and the runner imports every module the patch imports from them", () => {
+    const t = trial();
+    const r = cli(argv(t));
+    expect(r.code, r.text).toBe(0);
+    const stamp = JSON.parse(readFileSync(join(runDirOf(t), "myco-run-stamp.json"), "utf8"));
+    expect(Object.keys(stamp.imports.staged).sort()).toEqual(
+      [...Object.keys(STAGED_MODULES), ...R1_ROUTE_MODULES.map((p) => basename(p))].sort(),
+    );
+    for (const [name, digest] of Object.entries(MODULE_DIGESTS))
+      expect(stamp.imports.staged[name], name).toBe(digest);
+    expect(PATCH_IMPORTS.length).toBeGreaterThan(0);
+    expect(r.importFailures).toEqual([[]]);
+  }, 120_000);
+});
+
+describe("#1097: refusals are the launcher's own codes", () => {
+  const cases: [string, Record<string, string | null>, string][] = [
+    [
+      "an invalid route (a relative claude path)",
+      { "--claude": "bin/claude" },
+      "PLUMBING_PLAN_REFUSED",
+    ],
+    ["a non-gated plumbing arm", { "--arm": "no-gate" }, "PLUMBING_ARM_NOT_GATED"],
+    ["an unpinned task", { "--task": "other-task" }, "PLUMBING_PLAN_REFUSED"],
+    ["an unregistered arm", { "--arm": "best-of-3" }, "ARM_NOT_REGISTERED"],
+    [
+      "an image not pinned by digest",
+      { "--image": "myco-osworld-desktop:latest" },
+      "IMAGE_NOT_DIGEST_PINNED",
+    ],
+    ["a step budget that is not a number", { "--max-steps": "many" }, "MAX_STEPS_INVALID"],
+  ];
+  for (const [what, change, code] of cases) {
+    it(`${what}: exit 2, REFUSED: ${code}, no run directory, nothing started`, () => {
+      const t = trial();
+      const args = argv(t, change);
+      const r = cli(args);
+      expect(r.code).toBe(2);
+      expect(r.text).toBe(`REFUSED: ${code}\n`);
+      expect(r.calls).toEqual([]);
+      expect(existsSync(t.results)).toBe(false);
+      // The code is the launcher's own for the same launch.
+      const opts = parseR1LaunchArgs(args);
+      expect(opts).not.toBeNull();
+      expect(() => launchR1Trial(opts as NonNullable<typeof opts>, () => 0, ENV)).toThrow(
+        new LaunchError(code),
+      );
+    });
+  }
+
+  it("an invalid route without --plumbing: MODEL_ROUTE_INVALID, no run directory", () => {
+    const t = trial();
+    const r = cli(argv(t, { "--claude": "bin/claude" }).filter((a) => a !== "--plumbing"));
+    expect(r.code).toBe(2);
+    expect(r.text).toBe("REFUSED: MODEL_ROUTE_INVALID\n");
+    expect(r.calls).toEqual([]);
+    expect(existsSync(t.results)).toBe(false);
+  });
+
+  it("a runner that exits non-zero: exit 1", () => {
+    const t = trial();
+    const r = cli(argv(t), () => 3);
+    expect(r.code).toBe(1);
+    expect(r.text).toContain("runner exit 3");
+  });
+});
+
+describe("#1097: usage errors start nothing", () => {
+  const cases: [string, (t: ReturnType<typeof trial>) => string[]][] = [
+    ["a missing required option", (t) => argv(t, { "--image": null })],
+    ["an unknown option (a misspelt --plumbing)", (t) => [...argv(t), "--plumbng"]],
+    ["a repeated option", (t) => [...argv(t), "--arm", "no-gate"]],
+    ["a repeated --plumbing", (t) => [...argv(t), "--plumbing"]],
+    ["another provider", (t) => argv(t, { "--provider": "docker" })],
+    ["an option without a value", (t) => [...argv(t, { "--python": null }), "--python"]],
+  ];
+  for (const [what, make] of cases) {
+    it(`${what}: exit 2 with the usage line, no run directory`, () => {
+      const t = trial();
+      const r = cli(make(t));
+      expect(r.code).toBe(2);
+      expect(r.text).toMatch(/^usage: r1-launch\.ts /);
+      expect(r.calls).toEqual([]);
+      expect(existsSync(t.results)).toBe(false);
+    });
+  }
+});

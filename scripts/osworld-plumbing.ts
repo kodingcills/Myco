@@ -14,9 +14,11 @@
  * path named `claude` (no arguments, no `env` prefix, no `--settings`), and `--max-steps` and
  * `--task-timeout` are at most the ruled cap (50 steps, 1800 s).
  *
- * The trial itself is started by the R1 launcher (src/benchmark/upstream/launch.ts, `plumbing:
- * true`), which writes the same plan files into the trial's run directory with the run stamp
- * (#1091): `check --run-dir` takes that directory, `<results root>/<run id>`.
+ * The trial itself is started by the R1 operator command, `npx tsx scripts/r1-launch.ts ...
+ * --arm gate-before-done --provider myco-fleet --plumbing` (#1097), which calls the R1 launcher
+ * (src/benchmark/upstream/launch.ts `launchR1Trial`, `plumbing: true`). The launcher writes the
+ * same plan files into the trial's run directory with the run stamp (#1091): `check --run-dir`
+ * takes that directory, `<results root>/<run id>`. `plan` is a dry plan of those files only.
  *
  * `check` evaluates the directory from its recorded files (`evaluateOsworldPlumbingRun`, with
  * the Windows plumbing check's gate code vocabulary and decision rule and the route launch audit
