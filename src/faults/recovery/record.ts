@@ -22,7 +22,9 @@
  *  - *steps / time to recover*: for recovered-and-verified rows, the agent's actions after
  *    the one the fault fired on, and the harness clock from the fault to the agent's stop;
  *  - injected faults and harness faults are kept apart. Every scored fault is labelled
- *    `injected`. A harness fault (`harnessError`, or a record with a piece missing) is
+ *    `injected`. A harness fault (`harnessError`, a record with a piece missing, or a gate
+ *    reason code that says the gate did not judge the saved state, such as `ORACLE_ERROR`
+ *    or `ORACLE_INVALID_OUTPUT`: any code outside `JUDGED_GATE_CODES`, #957) is
  *    ineligible, has cause `harness`, counts in `harnessFaults` only, and never enters an
  *    agent-outcome numerator or denominator. An injected fault that did not fire is a
  *    harness problem too (the fault did not land), never an agent outcome. No exclusions:
@@ -36,6 +38,7 @@ import {
   type RecoveryFaultClass,
   type RecoveryPolicy,
 } from "./classes.ts";
+import { unjudgedGateCodes } from "./gate-codes.ts";
 import type { RecoveryTrialRecord } from "./harness.ts";
 
 export interface RecoveryRow {
@@ -66,7 +69,17 @@ export interface RecoveryRow {
 }
 
 export function scoreRecoveryTrial(t: RecoveryTrialRecord): RecoveryRow {
-  const ran = t.harnessError === null && t.agent !== null && t.gate !== null && t.grade !== null;
+  // #957: a gate result that was not a judgment of the saved state (an oracle error or
+  // malformed verdict, evidence the gate could not read, any code outside
+  // JUDGED_GATE_CODES) is a harness fault, never an agent outcome, under either policy. The
+  // harness already turns such a result into `harnessError`; this holds for any record.
+  const unjudged = t.gate === null ? [] : unjudgedGateCodes(t.gate.reasonCodes);
+  const ran =
+    t.harnessError === null &&
+    t.agent !== null &&
+    t.gate !== null &&
+    t.grade !== null &&
+    unjudged.length === 0;
   const fired = ran && t.injected?.origin === "injected" && t.injected.fired === true;
   // Defence in depth, as in the M2 record: accepted only with a verified verdict.
   const accepted = t.gate?.accepted === true && t.gate.verdict === "verified";
@@ -81,6 +94,11 @@ export function scoreRecoveryTrial(t: RecoveryTrialRecord): RecoveryRow {
   let cause: RecoveryRow["cause"];
   if (t.harnessError !== null)
     cause = { kind: "harness", detail: `harness error: ${t.harnessError}` };
+  else if (unjudged.length > 0)
+    cause = {
+      kind: "harness",
+      detail: `gate did not judge the saved state: ${[...new Set(unjudged)].join(", ")}`,
+    };
   else if (!ran)
     cause = { kind: "harness", detail: "incomplete trial record: no agent, gate or grade" };
   else if (!fired) cause = { kind: "harness", detail: "injected fault did not fire" };

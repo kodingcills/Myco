@@ -25,10 +25,12 @@
  * throws `GateEvidenceFault` when the gate's vault reader met an integrity violation (any
  * code in its sink, which covers a missing or altered vault run directory and a changed or
  * missing oracle source), answered `missing` or `unreadable`, or threw; when the gate
- * reported a reader, gate or decision-log diagnostic; or when its reason codes say it could
- * not read the trial's evidence or serve the harness's own request (`HARNESS_GATE_CODES`).
+ * reported a reader, gate or decision-log diagnostic; or when its reason codes say it did
+ * not judge the saved state (any code outside `JUDGED_GATE_CODES`: an oracle that threw or
+ * returned a malformed verdict, evidence it could not read, a request it did not serve).
  * The row then has `harnessError` set and no injected, agent, gate or grade record, so it
- * is never scored as an agent outcome (`./record.ts`).
+ * is never scored as an agent outcome (`./record.ts`, which also scores any record whose
+ * gate codes say so as a harness fault).
  */
 import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -66,6 +68,7 @@ import {
   type RecoveryPolicy,
   recoveryVariant,
 } from "./classes.ts";
+import { unjudgedGateCodes } from "./gate-codes.ts";
 import type { FaultLogEntry } from "./hooks.ts";
 import { RecoveryFaultApp, SimulatedClock } from "./inject.ts";
 
@@ -89,22 +92,9 @@ const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes
 // Vault failures the gate meets without throwing
 // ---------------------------------------------------------------------------
 
-/**
- * Gate reason codes that mean the gate could not read the trial's evidence through the
- * vault, or could not serve the request the harness itself wrote. In this suite the agent
- * writes neither the vault nor the request, so each is the harness failing, never an agent
- * outcome. (STATE_CORRUPT is not here: it is the gate's reading of a document the agent
- * saved.)
- */
-export const HARNESS_GATE_CODES: ReadonlySet<string> = new Set([
-  "STATE_MISSING",
-  "STATE_UNREADABLE",
-  "FIXTURE_UNREADABLE",
-  "FIXTURE_MISMATCH",
-  "ASSIGNMENT_MISMATCH",
-  "UNKNOWN_TASK",
-  "AUDIT_FAILED",
-]);
+// The gate reason codes that are, and are not, a judgment of the saved state (#957):
+// `./gate-codes.ts`, shared with scoring.
+export { HARNESS_GATE_CODES, JUDGED_GATE_CODES, unjudgedGateCodes } from "./gate-codes.ts";
 
 /** Gate diagnostic stages that only a harness-side failure can produce. */
 const HARNESS_DIAGNOSTIC_STAGES: ReadonlySet<GateDiagnostic["stage"]> = new Set([
@@ -168,20 +158,16 @@ export class GateEvidenceWatch {
 /**
  * Throws `GateEvidenceFault` when the vault reader's integrity sink holds a code, the reader
  * answered `missing` or `unreadable` or threw, the gate reported a harness-side diagnostic,
- * or the gate's reason codes include one of `HARNESS_GATE_CODES`.
+ * or the gate's reason codes include any code outside `JUDGED_GATE_CODES` (every
+ * `HARNESS_GATE_CODES` entry, among them `ORACLE_ERROR` and `ORACLE_INVALID_OUTPUT`, and any
+ * code the gate API does not define).
  */
 export function assertGateEvidenceRead(
   integrity: readonly string[],
   watch: GateEvidenceWatch,
   reasonCodes: readonly string[],
 ): void {
-  const found = [
-    ...new Set([
-      ...integrity,
-      ...watch.failures,
-      ...reasonCodes.filter((c) => HARNESS_GATE_CODES.has(c)),
-    ]),
-  ];
+  const found = [...new Set([...integrity, ...watch.failures, ...unjudgedGateCodes(reasonCodes)])];
   if (found.length > 0) throw new GateEvidenceFault(found);
 }
 
@@ -401,8 +387,10 @@ export function openRecoverySuite(options: RecoverySuiteOptions = {}): RecoveryS
       // The reader keeps its integrity sink, and every reader outcome is watched: a vault the
       // gate cannot open (a broken run directory, altered vault files, a changed or missing
       // oracle source) answers `unreadable` or `missing` instead of throwing, and the gate
-      // turns that into `uncertain`. No agent in this suite can cause any of it, so after the
-      // gate answers, `assertGateEvidenceRead` throws into the catch below: a harness fault.
+      // turns that into `uncertain`. An oracle that throws or returns a malformed verdict comes
+      // back the same way (`ORACLE_ERROR`, `ORACLE_INVALID_OUTPUT`). No agent in this suite can
+      // cause any of it, so after the gate answers, `assertGateEvidenceRead` throws into the
+      // catch below: a harness fault, under either policy.
       const integrity: string[] = [];
       const watch = new GateEvidenceWatch();
       const gate = createGate({
