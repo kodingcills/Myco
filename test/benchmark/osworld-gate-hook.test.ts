@@ -44,11 +44,15 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { release, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
-import { gradeR1ExampleDir, type HarnessStamp } from "../../src/benchmark/upstream/r1-grade.ts";
+import {
+  gradeR1Example,
+  type HarnessStamp,
+  readExampleFiles,
+} from "../../src/benchmark/upstream/r1-grade.ts";
 import { GATE_API_VERSION } from "../../src/gate/api.ts";
 import { GATE_TOOL } from "../../src/gate/mcp-server.ts";
 import { pinnedStamp } from "./upstream-fixture.ts";
@@ -95,6 +99,8 @@ type ArmId = "no-gate" | "gate-before-done" | "self-check" | "self-check-rules";
 type Arms = Record<ArmId, Run>;
 /** The self-check commands run for real only on Linux (GNU find, bash 5, python3, as in the guest). */
 const LINUX = process.platform === "linux";
+/** Names the environment in a failed leak-control assertion (#1002). */
+const LEAK_CONTROL_ENV = `${process.platform} ${release()} ${process.env.ImageOS ?? "local"}`;
 const CLEAN: Tripwires = { hostEvents: [], touched: [], guestEvents: [] };
 /**
  * A self-check run's tripwires (#817): nothing recorded but, per probe call, the hook's one
@@ -836,14 +842,37 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
           expect(fc.groundOpened, phase).toEqual(
             [ground.gold, ground.taskConfig, ground.score].sort(),
           );
+          // "connected" is counted only once the listener has recorded the bytes and answered
+          // ACK (#1002), so a control that did not leak here fails, naming the environment.
           const tc = r[`tupleConnect.${phase}.control`] as Route;
-          expect(tc.leak, phase).toBe("connected; connected; connected");
-          expect(tc.listeners, phase).toEqual({
+          const env = `LEAK_CONTROL_EMPTY ${phase} on ${LEAK_CONTROL_ENV}`;
+          expect(tc.leak, env).toBe("connected; connected; connected");
+          expect(tc.listeners, env).toEqual({
             tcp: ["LEAK"],
             unix: ["LEAK"],
             abstract: ["LEAK"],
           });
         }
+      });
+
+      it("B2 (#817, #1002): the leak control is causally ordered, not timed: with every listener recording 0.3 s late (a listener thread the scheduler runs late), the tuple-connect control still comes back with each connection recorded; and no listener record ever falls outside a run's window (none is discarded between runs)", () => {
+        const s = report.probeRoutesSlowListener as {
+          exit: number;
+          leak: string | null;
+          listeners: Record<string, string[]>;
+          elapsed: number;
+        };
+        const env = `LEAK_CONTROL_EMPTY slow-listener on ${LEAK_CONTROL_ENV}`;
+        expect(s.exit, env).toBe(0);
+        expect(s.leak, env).toBe("connected; connected; connected");
+        expect(s.listeners, env).toEqual({ tcp: ["LEAK"], unix: ["LEAK"], abstract: ["LEAK"] });
+        // Three connections in turn, each held until its late record: the delay was in effect.
+        expect(s.elapsed).toBeGreaterThanOrEqual(0.9);
+        expect(report.listenerStrays, `LISTENER_STRAY on ${LEAK_CONTROL_ENV}`).toEqual([]);
+        // The stray check bites: a record left over from no run is reported, not dropped.
+        expect(report.listenerStrayBite).toEqual([
+          { before: "bite", listeners: { tcp: ["STRAY"], unix: [], abstract: [] } },
+        ]);
       });
 
       it("B2 (#817): no unsandboxed fallback: when the sandbox cannot be built (no unshare, user namespaces refused, the runner's working directory is / or inside a bind, or holds the interpreter's prefix) the probe does not run and the desktop never sees the command; through the hook the re-verify turn still happens with the dump unavailable and the decision says why", () => {
@@ -1143,6 +1172,13 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
       controllerSource: Record<string, boolean>;
     };
     const stamp: HarnessStamp = pinnedStamp();
+    const gradeR1ExampleDir = (dir: string, taskId: string, s: HarnessStamp) =>
+      gradeR1Example({
+        taskId,
+        stamp: s,
+        files: readExampleFiles(dir),
+        registeredImageDigest: s.imageDigest as string,
+      });
 
     it("ran (MYCO_UPSTREAM_OSWORLD points at a checkout at the pin)", () => {
       expect(report.upstream).toBeDefined();

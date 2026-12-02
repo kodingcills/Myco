@@ -104,6 +104,32 @@ describe("tool-surface audit", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  // #588, VA-16: a checkpoint is sealed inside the vault root, so the vault's reachability
+  // rule keeps every agent root away from it, in both directions.
+  it("the reachability rule covers the checkpoint directory", () => {
+    const dir = mkdtempSync(join(tmpdir(), "myco-588-surface-"));
+    try {
+      const root = join(dir, "v");
+      const key = newVaultKey();
+      const vault = new VerdictVault({ root, key, agentRoots: [join(dir, "agent")] });
+      vault.seal("run-cp", { groundTruth: {}, fixtures: {}, oracle: { id: "x", sourceFiles: [] } });
+      const { k } = vault.checkpoint(
+        "run-cp",
+        { "persisted/doc.csv": Buffer.from("a\n") },
+        { lines: 0, prefixSha256: "0".repeat(64) },
+      );
+      const cpDir = join(root, "run-cp", "checkpoints", String(k));
+      const cpFile = join(cpDir, "persisted", "doc.csv");
+      expect(readFileSync(cpFile, "utf8")).toBe("a\n");
+      for (const agentRoot of [cpDir, join(root, "run-cp", "checkpoints"), cpFile]) {
+        expect(vault.reachableFrom([agentRoot])).toMatch(/inside vault/);
+        expect(() => new VerdictVault({ root, key, agentRoots: [agentRoot] })).toThrow(/reachable/);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("catalog drift", () => {

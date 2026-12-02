@@ -30,7 +30,12 @@ import {
   type ParitySample,
   paritySampleProblems,
 } from "../../src/benchmark/upstream/parity.ts";
-import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
+import {
+  MYCO_FLEET,
+  OSWORLD_HARNESS,
+  OSWORLD_HF_ASSETS,
+  OSWORLD_PIN,
+} from "../../src/benchmark/upstream/pins.ts";
 import { preregSha256 } from "../../src/benchmark/upstream/prereg.ts";
 import { OSWORLD_EVALUATE_GRADER } from "../../src/benchmark/upstream/r1-grade.ts";
 
@@ -268,6 +273,57 @@ describe.runIf(hasPython)(
       expect(report.constants.provider).toBe(MYCO_FLEET.provider);
     });
 
+    it("#759: records, per desktop, the image digest the container runtime reports (not the configured reference) in the run's desktop ledger, bound to the run stamp", () => {
+      const l = report.ledger as {
+        first: Start & { imageDigest: string };
+        second: Start & { imageDigest: string };
+        refusedDesktop: Start;
+        entries: { schema: string; container: string; imageDigest: string; runStamp: string }[];
+        noRuntimeDigest: Start;
+        noRuntimeDigestEntries: unknown;
+        unwritable: Start;
+        unset: Start & { imageDigest: string };
+        runtimeDigest: string;
+        stampSha: string;
+      };
+      // The runtime's image ID differs from the reference's digest (a...a): it is what is kept.
+      expect(l.runtimeDigest).not.toBe(`sha256:${"a".repeat(64)}`);
+      expect(l.first.error).toBeNull();
+      expect(l.first.imageDigest).toBe(l.runtimeDigest);
+      const name = (s: Start) =>
+        (s.docker[0] as string[])[(s.docker[0] as string[]).indexOf("--name") + 1];
+      expect(l.first.docker[1]).toEqual(["inspect", "--format", "{{.Image}}", name(l.first)]);
+      expect(l.entries).toEqual(
+        [l.first, l.second, l.refusedDesktop].map((s) => ({
+          schema: "myco.fleet.desktop/1",
+          container: name(s),
+          imageDigest: l.runtimeDigest,
+          runStamp: l.stampSha,
+        })),
+      );
+      expect(l.refusedDesktop.error).toBe("A11Y_TREE_UNAVAILABLE");
+      // No runtime digest: the desktop is refused, removed, never recorded or used.
+      expect(l.noRuntimeDigest).toMatchObject({ error: "IMAGE_DIGEST_UNAVAILABLE", ip: null });
+      expect(l.noRuntimeDigest.docker.at(-1)).toEqual(["rm", "-f", name(l.noRuntimeDigest)]);
+      expect(l.noRuntimeDigestEntries).toBeNull();
+      // A malformed runtime answer (not `sha256:` and 64 lower-case hex) is refused the same way.
+      const malformed = (report.ledger as { malformedRuntimeDigest: Record<string, Start> })
+        .malformedRuntimeDigest;
+      expect(Object.keys(malformed)).toHaveLength(5);
+      for (const [bad, s] of Object.entries(malformed)) {
+        expect(s, bad).toMatchObject({ error: "IMAGE_DIGEST_UNAVAILABLE", ip: null });
+        expect(s.docker.at(-1), bad).toEqual(["rm", "-f", name(s)]);
+      }
+      expect(
+        (report.ledger as { malformedRuntimeDigestEntries: unknown }).malformedRuntimeDigestEntries,
+      ).toBeNull();
+      // A ledger the launcher named but that cannot be written refuses the desktop.
+      expect(l.unwritable).toMatchObject({ error: "DESKTOP_LEDGER_UNWRITABLE", ip: null });
+      expect(l.unwritable.docker.at(-1)?.slice(0, 2)).toEqual(["rm", "-f"]);
+      // Outside a launched trial (no ledger named) the desktop still records its digest.
+      expect(l.unset).toMatchObject({ error: null, imageDigest: l.runtimeDigest });
+    });
+
     it("refuses and removes a desktop whose a11y tree or pyautogui/python-xlib is missing; never uses it", () => {
       for (const [mode, code] of [
         ["noA11y", "A11Y_TREE_UNAVAILABLE"],
@@ -352,6 +408,19 @@ describe.runIf(hasPython)(
           });
           expect(r.stamp.fleetFiles).toEqual(MYCO_FLEET.files);
         }
+        // #1021: the parity harness pins each task config before env.reset and refuses any
+        // other Hugging Face revision with a code.
+        expect(p.hfPin).toEqual({
+          main: `https://huggingface.co/datasets/${OSWORLD_HF_ASSETS.repo}/resolve/${OSWORLD_HF_ASSETS.revision}/libreoffice_calc/t/a.xlsx`,
+          otherRevision: "refused:HF_ASSET_REVISION_UNPINNED",
+        });
+        // #1021: every parity record carries the Hugging Face asset pin it fetched by.
+        for (const r of [...fleet, ...(p.reference as ParityRecord[])])
+          expect(r.stamp.hfAssets).toEqual({
+            repo: OSWORLD_HF_ASSETS.repo,
+            revision: OSWORLD_HF_ASSETS.revision,
+            moduleSha256: OSWORLD_HF_ASSETS.moduleSha256,
+          });
         for (const r of p.reference as ParityRecord[]) {
           expect(r.stamp.fleetFiles).toEqual(MYCO_FLEET.referenceFiles);
           expect(r.stamp.imageDigest).toBeNull();
@@ -417,6 +486,22 @@ describe.runIf(hasPython)(
         ]);
         expect(unpinned.passed).toBe(false);
         expect(unpinned.reasons[0]).toMatch(/^RECORD_HARNESS_NOT_PINNED:fleet:calc-a:known-good$/);
+      });
+    });
+
+    it("#1021: a real parity run (real_env_factory) installs the Hugging Face fetch guard before it imports upstream's DesktopEnv; a main fetch is then refused unsent (round 2, B3)", () => {
+      const refused = { result: "refused:HF_FETCH_UNPINNED", sent: false };
+      expect(report.parity.realFactory).toEqual({
+        guardInstalled: true,
+        guardAtImport: true,
+        provider: "myco-fleet",
+        fetch: {
+          main: refused,
+          pinned: { result: "response", sent: true },
+          trailingDotMain: refused,
+          // Round 3: the prepared-request (Session.send) guard is installed too.
+          sendMain: refused,
+        },
       });
     });
 
@@ -548,6 +633,11 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
     provider,
     imageDigest: provider === "myco-fleet" ? `sha256:${"c".repeat(64)}` : null,
     fleetFiles: { ...(provider === "myco-fleet" ? MYCO_FLEET.files : MYCO_FLEET.referenceFiles) },
+    hfAssets: {
+      repo: OSWORLD_HF_ASSETS.repo,
+      revision: OSWORLD_HF_ASSETS.revision,
+      moduleSha256: OSWORLD_HF_ASSETS.moduleSha256,
+    },
   });
   const records = (
     score: (env: string, seq: string, id: string) => number | null = (_e, s) =>
