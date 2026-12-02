@@ -443,6 +443,155 @@ test("automated assertions: bounds, font >= 12px serif, zero borders, Reject/Und
   await context.close();
 });
 
+test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never manufacture Verified", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    offline: true,
+    reducedMotion: "no-preference",
+    viewport: { width: 1440, height: 900 },
+    deviceScaleFactor: 2,
+  });
+  const page = await context.newPage();
+  const offline = checkOffline(page);
+
+  // 1. Paused Answer on extract-soylent at frozen t=50&fork=1 must transition to Running, NEVER Verified
+  await openCanvas(page, "t=50&fork=1&focus=extract-soylent");
+  const focusRegion = page.getByRole("region", { name: "Focus view: extract soylent" });
+  await expect(focusRegion).toBeVisible();
+  await expect(focusRegion.locator("[data-focus-state]")).toHaveText("Asks");
+  const beforeAnswerState = await page.evaluate(() => window.__MYCO_CANVAS__?.getState());
+  expect(beforeAnswerState?.timelineT).toBe(50);
+  expect(beforeAnswerState?.playing).toBe(false);
+
+  await focusRegion.getByRole("button", { name: "Answer" }).click();
+  await expect(focusRegion.locator("[data-focus-state]")).toHaveText("Running");
+  const afterAnswerState = await page.evaluate(() => window.__MYCO_CANVAS__?.getState());
+  expect(afterAnswerState?.timelineT).toBe(50);
+  expect(afterAnswerState?.playing).toBe(false);
+
+  await page.keyboard.press("Escape");
+  await expect(focusRegion).toHaveCount(0);
+  await page.waitForTimeout(80);
+  const soylentBoxAt50 = await page.evaluate(() =>
+    window.__MYCO_CANVAS__
+      ?.getHitBoxes()
+      .find((b) => b.kind === "node" && b.id === "extract-soylent"),
+  );
+  expect(soylentBoxAt50?.worldH).toBe(tokens.layout.canvasCardHeight);
+
+  // Scrubbing forward without playback must still keep extract-soylent Running (not 40px Verified chip)
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(58, false));
+  await page.waitForTimeout(80);
+  const soylentBoxAt58 = await page.evaluate(() =>
+    window.__MYCO_CANVAS__
+      ?.getHitBoxes()
+      .find((b) => b.kind === "node" && b.id === "extract-soylent"),
+  );
+  expect(soylentBoxAt58?.worldH).toBe(tokens.layout.canvasCardHeight);
+  await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("extract-soylent"));
+  await expect(focusRegion.locator("[data-focus-state]")).toHaveText("Running");
+  await page.keyboard.press("Escape");
+
+  // 2. Reject / Undo on merge never sets Verified across subsequent scrub forward,
+  //    and invalidating a previously playback-verified merge clears its Verified state on scrub forward.
+  await openCanvas(page, "t=50&fork=1&sel=merge");
+  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Reject" }).click();
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(55, false));
+  await page.waitForTimeout(80);
+  const mergeBoxAfterReject = await page.evaluate(() =>
+    window.__MYCO_CANVAS__?.getHitBoxes().find((b) => b.kind === "node" && b.id === "merge"),
+  );
+  expect(mergeBoxAfterReject?.worldH).toBe(156);
+  await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("merge"));
+  const mergeFocus = page.getByRole("region", { name: "Focus view: merge" });
+  await expect(mergeFocus.locator("[data-focus-state]")).toHaveText("Hold");
+  await expect(mergeFocus).toContainText("Rejected by you");
+
+  await mergeFocus.getByRole("button", { name: "Undo" }).click();
+  await expect(mergeFocus.locator("[data-focus-state]")).toHaveText("Hold");
+  await expect(mergeFocus.getByRole("button", { name: "Approve" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(58, false));
+  await page.waitForTimeout(80);
+  const mergeBoxAfterUndo = await page.evaluate(() =>
+    window.__MYCO_CANVAS__?.getHitBoxes().find((b) => b.kind === "node" && b.id === "merge"),
+  );
+  expect(mergeBoxAfterUndo?.worldH).toBe(156);
+
+  // Verify merge via real playback past 54s, scrub back to 50s, take over, then scrub forward to 55s.
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(50, false));
+  await page.waitForTimeout(80);
+  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(53.8, true));
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          () =>
+            window.__MYCO_CANVAS__?.getHitBoxes().find((b) => b.kind === "node" && b.id === "merge")
+              ?.worldH,
+        ),
+      { timeout: 3000 },
+    )
+    .toBe(tokens.layout.canvasChipHeight);
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(50, false));
+  await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("merge"));
+  await mergeFocus.getByRole("button", { name: /Take over/ }).click();
+  await expect(mergeFocus.locator("[data-focus-state]")).toHaveText("You");
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(55, false));
+  await page.waitForTimeout(80);
+  await expect(mergeFocus.locator("[data-focus-state]")).toHaveText("You");
+  await page.keyboard.press("Escape");
+  const mergeBoxAfterTakeoverScrub = await page.evaluate(() =>
+    window.__MYCO_CANVAS__?.getHitBoxes().find((b) => b.kind === "node" && b.id === "merge"),
+  );
+  expect(mergeBoxAfterTakeoverScrub?.worldH).toBe(156);
+
+  // 3. Late-time Fork from cp1 on extract-umbrella at frozen t=50 (fork=false) spawns Running,
+  //    never pre-verified, and keeps extract-umbrella unretired across scrub forward.
+  await openCanvas(page, "t=50");
+  await page
+    .locator("[data-canvas-needs-you]")
+    .getByRole("button", { name: "Fork from cp1" })
+    .click();
+  await page.waitForTimeout(100);
+  const forkCheck = await page.evaluate(() => {
+    const state = window.__MYCO_CANVAS__?.getState();
+    const boxes = window.__MYCO_CANVAS__?.getHitBoxes() ?? [];
+    return {
+      timelineT: state?.timelineT,
+      playing: state?.playing,
+      parentH: boxes.find((b) => b.kind === "node" && b.id === "extract-umbrella")?.worldH,
+      childH: boxes.find((b) => b.kind === "node" && b.id === "extract-umbrella-f1")?.worldH,
+    };
+  });
+  expect(forkCheck.timelineT).toBe(50);
+  expect(forkCheck.playing).toBe(false);
+  expect(forkCheck.parentH).toBe(156);
+  expect(forkCheck.childH).toBe(tokens.layout.canvasCardHeight);
+
+  await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("extract-umbrella-f1"));
+  const forkFocus = page.getByRole("region", { name: "Focus view: umbrella·f1" });
+  await expect(forkFocus.locator("[data-focus-state]")).toHaveText("Running");
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(60, false));
+  await page.waitForTimeout(80);
+  await expect(forkFocus.locator("[data-focus-state]")).toHaveText("Running");
+  await page.keyboard.press("Escape");
+  const forkAfterScrub = await page.evaluate(() => {
+    const boxes = window.__MYCO_CANVAS__?.getHitBoxes() ?? [];
+    return {
+      parentH: boxes.find((b) => b.kind === "node" && b.id === "extract-umbrella")?.worldH,
+      childH: boxes.find((b) => b.kind === "node" && b.id === "extract-umbrella-f1")?.worldH,
+    };
+  });
+  expect(forkAfterScrub.parentH).toBe(156);
+  expect(forkAfterScrub.childH).toBe(tokens.layout.canvasCardHeight);
+
+  offline();
+  await context.close();
+});
+
 test("keyboard Enter/Esc produce 0ms animation, reduced motion uses no transform, and group persistence survives reload", async ({
   browser,
 }) => {

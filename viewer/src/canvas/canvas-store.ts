@@ -11,8 +11,10 @@ import type {
 import {
   buildCanvasSnapshot,
   MERGE_GATE_SEC,
+  SOYLENT_GATE_SEC,
   TIMELINE_DURATION_SEC,
   UMBRELLA_FAIL_SEC,
+  UMBRELLA_FORK_GATE_SEC,
 } from "./w1-timeline.ts";
 
 export const LAYOUT_STORAGE_KEY = "myco-canvas-layout-v2";
@@ -141,7 +143,10 @@ export interface CanvasStoreState {
   zoomLevel: ZoomLevel;
   activeStreamCount: number;
   nodeOverrides: Record<string, NodeOverride>;
+  forkGateVerifiedAt?: number;
+  soylentGateVerifiedAt?: number;
   mergeGateVerifiedAt?: number;
+  nodeGateVerifiedAt: Record<string, number>;
   pendingActions: PendingOperatorAction[];
   operatorLog: OperatorActLog[];
   fitRequestCount: number;
@@ -211,6 +216,25 @@ function persistFromState(s: {
   });
 }
 
+function clearGateEntries(
+  current: Record<string, number>,
+  ...ids: string[]
+): Record<string, number> {
+  let changed = false;
+  for (const id of ids) {
+    if (id in current) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return current;
+  const next = { ...current };
+  for (const id of ids) {
+    delete next[id];
+  }
+  return next;
+}
+
 export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   scenario: "w1",
   worstCase: false,
@@ -236,6 +260,10 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   zoomLevel: "card",
   activeStreamCount: 0,
   nodeOverrides: {},
+  forkGateVerifiedAt: undefined,
+  soylentGateVerifiedAt: undefined,
+  mergeGateVerifiedAt: undefined,
+  nodeGateVerifiedAt: {},
   pendingActions: [],
   operatorLog: [],
   fitRequestCount: 0,
@@ -261,16 +289,61 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   setTimelineT: (t) => set({ timelineT: Math.max(0, Math.min(TIMELINE_DURATION_SEC, t)) }),
   advancePlayback: (t, umbrellaResolved) =>
     set((s) => {
-      const timelineT = Math.min(TIMELINE_DURATION_SEC, t);
+      const timelineT = Math.max(0, Math.min(TIMELINE_DURATION_SEC, t));
+
+      const umbrellaOv = s.nodeOverrides["extract-umbrella"];
+      const forkOv = s.nodeOverrides["extract-umbrella-f1"];
+      const umbrellaForked = Boolean(s.forkParam || umbrellaOv?.forkedFromCp1);
+      const forkGateFires =
+        umbrellaForked &&
+        !forkOv?.takeoverActive &&
+        timelineT >= UMBRELLA_FORK_GATE_SEC &&
+        (umbrellaOv?.forkedAt === undefined || timelineT > umbrellaOv.forkedAt) &&
+        (forkOv?.takeoverHandedBackAt === undefined || timelineT > forkOv.takeoverHandedBackAt);
+      const forkGateVerifiedAt = s.forkGateVerifiedAt ?? (forkGateFires ? timelineT : undefined);
+
+      const soylentOv = s.nodeOverrides["extract-soylent"];
+      const soylentGateFires =
+        Boolean(soylentOv?.askAnswered) &&
+        !soylentOv?.takeoverActive &&
+        timelineT >= SOYLENT_GATE_SEC &&
+        (soylentOv?.askAnsweredAt === undefined || timelineT > soylentOv.askAnsweredAt) &&
+        (soylentOv?.takeoverHandedBackAt === undefined ||
+          timelineT > soylentOv.takeoverHandedBackAt);
+      const soylentGateVerifiedAt =
+        s.soylentGateVerifiedAt ?? (soylentGateFires ? timelineT : undefined);
+
       const merge = s.nodeOverrides.merge;
       const mergeResumed =
         !merge?.takeoverActive &&
         merge?.holdResolution !== "rejected" &&
         (merge?.holdResolution === "approved" || merge?.takeoverResolvedAs === "fixed-it");
-      const gateFires = umbrellaResolved && mergeResumed && timelineT >= MERGE_GATE_SEC;
+      const mergeGateFires =
+        umbrellaResolved &&
+        mergeResumed &&
+        timelineT >= MERGE_GATE_SEC &&
+        (merge?.holdResolvedAt === undefined || timelineT > merge.holdResolvedAt) &&
+        (merge?.takeoverHandedBackAt === undefined || timelineT > merge.takeoverHandedBackAt);
+      const mergeGateVerifiedAt = s.mergeGateVerifiedAt ?? (mergeGateFires ? timelineT : undefined);
+
+      let nodeGateVerifiedAt = s.nodeGateVerifiedAt;
+      const initechOv = s.nodeOverrides["extract-initech"];
+      if (
+        initechOv?.takeoverResolvedAs === "fixed-it" &&
+        !initechOv.takeoverActive &&
+        nodeGateVerifiedAt["extract-initech"] === undefined &&
+        timelineT >= 41 &&
+        (initechOv.takeoverHandedBackAt === undefined || timelineT > initechOv.takeoverHandedBackAt)
+      ) {
+        nodeGateVerifiedAt = { ...nodeGateVerifiedAt, "extract-initech": timelineT };
+      }
+
       return {
         timelineT,
-        mergeGateVerifiedAt: s.mergeGateVerifiedAt ?? (gateFires ? timelineT : undefined),
+        forkGateVerifiedAt,
+        soylentGateVerifiedAt,
+        mergeGateVerifiedAt,
+        nodeGateVerifiedAt,
       };
     }),
   setPlaying: (playing) => set({ playing }),
@@ -383,7 +456,10 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       focusedNodeId: undefined,
       pixelMode: false,
       nodeOverrides: {},
+      forkGateVerifiedAt: undefined,
+      soylentGateVerifiedAt: undefined,
       mergeGateVerifiedAt: undefined,
+      nodeGateVerifiedAt: {},
       pendingActions: [],
       operatorLog: [],
       replayCount: s.replayCount + 1,
@@ -408,17 +484,44 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   retryFromCp1: (id) =>
     set((s) => {
       const prev = s.nodeOverrides[id] ?? {};
+      const clearedIds = id === "extract-globex" ? [id, "extract-globex-2"] : [id];
       return {
-        nodeOverrides: { ...s.nodeOverrides, [id]: { ...prev, retriedFromCp1: true } },
+        nodeOverrides: {
+          ...s.nodeOverrides,
+          [id]: { ...prev, retriedFromCp1: true, retriedAt: s.timelineT },
+        },
+        forkGateVerifiedAt: id === "extract-umbrella-f1" ? undefined : s.forkGateVerifiedAt,
+        soylentGateVerifiedAt: id === "extract-soylent" ? undefined : s.soylentGateVerifiedAt,
+        mergeGateVerifiedAt: id === "merge" ? undefined : s.mergeGateVerifiedAt,
+        nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, ...clearedIds),
         playing: id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing,
       };
     }),
   forkFromCp1: (id) =>
     set((s) => {
       const prev = s.nodeOverrides[id] ?? {};
+      const clearedIds = id === "extract-umbrella" ? [id, "extract-umbrella-f1"] : [id];
       return {
-        nodeOverrides: { ...s.nodeOverrides, [id]: { ...prev, forkedFromCp1: true } },
+        nodeOverrides: {
+          ...s.nodeOverrides,
+          [id]: { ...prev, forkedFromCp1: true, forkedAt: s.timelineT },
+        },
+        forkGateVerifiedAt: id === "extract-umbrella" ? undefined : s.forkGateVerifiedAt,
+        nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, ...clearedIds),
         playing: id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing,
+        operatorLog: [
+          ...s.operatorLog,
+          {
+            id: `op-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            nodeId: id,
+            nodeName: id,
+            kind: "fork-from-cp1",
+            detail: "fork from cp1",
+            resolvedAs: "forked",
+            timestamp: new Date().toISOString().slice(11, 19),
+            gateImpact: "none",
+          },
+        ],
       };
     }),
   takeOverNode: (id) =>
@@ -430,11 +533,16 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           [id]: {
             ...prev,
             takeoverActive: true,
+            takeoverStartedAt: s.timelineT,
             takeoverResolvedAs: undefined,
             takeoverKeys: prev.takeoverKeys ?? 0,
             takeoverClicks: prev.takeoverClicks ?? 0,
           },
         },
+        forkGateVerifiedAt: id === "extract-umbrella-f1" ? undefined : s.forkGateVerifiedAt,
+        soylentGateVerifiedAt: id === "extract-soylent" ? undefined : s.soylentGateVerifiedAt,
+        mergeGateVerifiedAt: id === "merge" ? undefined : s.mergeGateVerifiedAt,
+        nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
         playing: id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing,
       };
     }),
@@ -448,8 +556,13 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
             ...prev,
             takeoverActive: false,
             takeoverResolvedAs: "fixed-it",
+            takeoverHandedBackAt: s.timelineT,
           },
         },
+        forkGateVerifiedAt: id === "extract-umbrella-f1" ? undefined : s.forkGateVerifiedAt,
+        soylentGateVerifiedAt: id === "extract-soylent" ? undefined : s.soylentGateVerifiedAt,
+        mergeGateVerifiedAt: id === "merge" ? undefined : s.mergeGateVerifiedAt,
+        nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
         operatorLog: [
           ...s.operatorLog,
           {
@@ -474,6 +587,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           [id]: {
             ...prev,
             askAnswered: true,
+            askAnsweredAt: s.timelineT,
             extraActions: [
               ...(prev.extraActions ?? []),
               {
@@ -487,6 +601,8 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
             ],
           },
         },
+        soylentGateVerifiedAt: id === "extract-soylent" ? undefined : s.soylentGateVerifiedAt,
+        nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
         operatorLog: [
           ...s.operatorLog,
           {
@@ -522,17 +638,25 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       const nextOv: NodeOverride = {
         ...prev,
         holdResolution: resolution,
+        holdResolvedAt: s.timelineT,
       };
       if (resolution === "fixed-it") {
         nextOv.takeoverActive = true;
+        nextOv.takeoverStartedAt = s.timelineT;
+        nextOv.takeoverResolvedAs = undefined;
         nextOv.takeoverKeys = prev.takeoverKeys ?? 0;
         nextOv.takeoverClicks = prev.takeoverClicks ?? 0;
+      } else if (resolution === "rejected") {
+        nextOv.takeoverActive = undefined;
+        nextOv.takeoverResolvedAs = undefined;
       }
       return {
         nodeOverrides: {
           ...s.nodeOverrides,
           [id]: nextOv,
         },
+        mergeGateVerifiedAt: id === "merge" ? undefined : s.mergeGateVerifiedAt,
+        nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
         operatorLog: [
           ...s.operatorLog,
           {
@@ -554,6 +678,11 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       const nextOv: NodeOverride = {
         ...prev,
         holdResolution: undefined,
+        holdResolvedAt: undefined,
+        takeoverActive: undefined,
+        takeoverStartedAt: undefined,
+        takeoverResolvedAs: undefined,
+        takeoverHandedBackAt: undefined,
         paused: false,
       };
       return {
@@ -561,6 +690,8 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           ...s.nodeOverrides,
           [id]: nextOv,
         },
+        mergeGateVerifiedAt: id === "merge" ? undefined : s.mergeGateVerifiedAt,
+        nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
       };
     }),
   pinElement: (nodeId, elementId, label, value) =>
@@ -576,7 +707,10 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           forkParam: s.forkParam,
           worstCase: s.worstCase,
           groupPositions: s.groupPositions,
+          forkGateVerifiedAt: s.forkGateVerifiedAt,
+          soylentGateVerifiedAt: s.soylentGateVerifiedAt,
           mergeGateVerifiedAt: s.mergeGateVerifiedAt,
+          nodeGateVerifiedAt: s.nodeGateVerifiedAt,
         },
       );
       const node = snap.nodes.find((n) => n.id === nodeId);
@@ -647,7 +781,10 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           forkParam: s.forkParam,
           worstCase: s.worstCase,
           groupPositions: s.groupPositions,
+          forkGateVerifiedAt: s.forkGateVerifiedAt,
+          soylentGateVerifiedAt: s.soylentGateVerifiedAt,
           mergeGateVerifiedAt: s.mergeGateVerifiedAt,
+          nodeGateVerifiedAt: s.nodeGateVerifiedAt,
         },
       );
       const node = snap.nodes.find((n) => n.id === target.nodeId);
@@ -745,7 +882,10 @@ export function getActiveSnapshot(): CanvasSnapshot {
       forkParam: s.forkParam,
       worstCase: s.worstCase,
       groupPositions: s.groupPositions,
+      forkGateVerifiedAt: s.forkGateVerifiedAt,
+      soylentGateVerifiedAt: s.soylentGateVerifiedAt,
       mergeGateVerifiedAt: s.mergeGateVerifiedAt,
+      nodeGateVerifiedAt: s.nodeGateVerifiedAt,
     },
   );
 }

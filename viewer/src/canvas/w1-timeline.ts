@@ -50,6 +50,8 @@ export const CHILD_GAP = tokens.space["6"]; // 24
 
 export const TIMELINE_DURATION_SEC = 60;
 export const UMBRELLA_FAIL_SEC = 30;
+export const UMBRELLA_FORK_GATE_SEC = 44;
+export const SOYLENT_GATE_SEC = 46;
 export const MERGE_HOLD_SEC = 50;
 export const MERGE_GATE_SEC = 54;
 
@@ -209,11 +211,32 @@ function applyPinOverrides(tree: ElementTreeNode[], pinnedIds: string[]): Elemen
 }
 
 /**
- * Applies operator overrides strictly WITHOUT manufacturing or overwriting gate verdicts.
- * Approve/Reject/I'll do it/Hand back record operator decisions separately; only a subsequent
- * scripted gate event in the timeline may set verdictLabel to Verified or Failed.
+ * Returns true strictly when an explicit gate event timestamp exists at or before `t`
+ * AND strictly after every triggering operator intervention timestamp.
  */
-function applyNodeOverride(node: CanvasNode, ov?: NodeOverride): CanvasNode {
+function hasGateEventAtOrBefore(
+  gateAt: number | undefined,
+  t: number,
+  ...afterTimes: Array<number | undefined>
+): boolean {
+  if (gateAt === undefined || !Number.isFinite(gateAt) || t < gateAt) return false;
+  for (const actionT of afterTimes) {
+    if (actionT !== undefined && gateAt <= actionT) return false;
+  }
+  return true;
+}
+
+/**
+ * Applies operator overrides strictly WITHOUT manufacturing or preserving Verified verdicts.
+ * Approve/Reject/I'll do it/Hand back/Answer/Retry/Take over record operator decisions
+ * separately; only an explicit gate event strictly after the operator action may verify a node.
+ */
+function applyNodeOverride(
+  node: CanvasNode,
+  ov?: NodeOverride,
+  t?: number,
+  nodeGateAt?: number,
+): CanvasNode {
   if (!ov) return node;
   const next: CanvasNode = { ...node };
   if (ov.pinnedFields) next.pinnedFields = ov.pinnedFields;
@@ -223,20 +246,38 @@ function applyNodeOverride(node: CanvasNode, ov?: NodeOverride): CanvasNode {
   }
   if (ov.paused !== undefined) next.paused = ov.paused;
 
-  if (ov.askAnswered && next.status === "asks") {
+  const hasGateAfter = (...afterTimes: Array<number | undefined>): boolean =>
+    t !== undefined && hasGateEventAtOrBefore(nodeGateAt, t, ...afterTimes);
+
+  if (ov.askAnswered) {
     next.asksResolved = true;
+    if (next.status === "asks") {
+      next.status = "running";
+    } else if (next.status === "verified" && !hasGateAfter(ov.askAnsweredAt)) {
+      next.status = "running";
+      next.verdictLabel = undefined;
+    }
+  }
+
+  if (ov.retriedFromCp1 && next.status === "verified" && !hasGateAfter(ov.retriedAt)) {
     next.status = "running";
+    next.verdictLabel = undefined;
   }
 
   if (ov.holdResolution && next.hold) {
     next.hold = { ...next.hold, resolution: ov.holdResolution };
     if (ov.holdResolution === "approved") {
-      if (next.status === "hold") {
+      if (
+        next.status === "hold" ||
+        (next.status === "verified" && !hasGateAfter(ov.holdResolvedAt))
+      ) {
         next.status = "running";
+        next.verdictLabel = undefined;
       }
     } else if (ov.holdResolution === "fixed-it") {
-      if (next.status === "hold") {
+      if (next.status === "hold" || next.status === "verified") {
         next.status = "takeover";
+        next.verdictLabel = undefined;
         next.takeover = {
           active: true,
           handoffId: next.hold.id,
@@ -246,7 +287,20 @@ function applyNodeOverride(node: CanvasNode, ov?: NodeOverride): CanvasNode {
       }
     } else if (ov.holdResolution === "rejected") {
       next.paused = true;
+      if (next.status === "verified") {
+        next.status = "hold";
+        next.verdictLabel = undefined;
+      }
     }
+  } else if (ov.holdResolution && next.status === "verified" && !hasGateAfter(ov.holdResolvedAt)) {
+    next.status =
+      ov.holdResolution === "fixed-it"
+        ? "takeover"
+        : ov.holdResolution === "rejected"
+          ? "hold"
+          : "running";
+    next.verdictLabel = undefined;
+    if (ov.holdResolution === "rejected") next.paused = true;
   }
 
   if (ov.takeoverActive !== undefined) {
@@ -258,6 +312,7 @@ function applyNodeOverride(node: CanvasNode, ov?: NodeOverride): CanvasNode {
     };
     if (ov.takeoverActive) {
       next.status = "takeover";
+      if (next.verdictLabel === "Verified") next.verdictLabel = undefined;
       next.takeover = {
         ...existing,
         active: true,
@@ -274,11 +329,17 @@ function applyNodeOverride(node: CanvasNode, ov?: NodeOverride): CanvasNode {
       };
       if (
         next.status === "takeover" ||
-        (next.status === "hold" && ov.holdResolution !== "rejected")
+        (next.status === "hold" && ov.holdResolution !== "rejected") ||
+        (next.status === "verified" && !hasGateAfter(ov.takeoverStartedAt, ov.takeoverHandedBackAt))
       ) {
         next.status = "running";
+        if (next.verdictLabel === "Verified") next.verdictLabel = undefined;
       }
     }
+  }
+
+  if (next.status !== "verified" && next.verdictLabel === "Verified") {
+    next.verdictLabel = undefined;
   }
   return next;
 }
@@ -456,7 +517,10 @@ function attentionRank(node: { status: NodeStatus; supersededBy?: string }): num
 
 export interface BuildSnapshotOptions {
   forkParam?: boolean;
+  forkGateVerifiedAt?: number;
+  soylentGateVerifiedAt?: number;
   mergeGateVerifiedAt?: number;
+  nodeGateVerifiedAt?: Readonly<Record<string, number>>;
   worstCase?: boolean;
   stageCols?: 1 | 2;
   groupPositions?: Record<string, { x: number; y: number; pinned?: boolean }>;
@@ -609,6 +673,8 @@ export function buildW1Snapshot(
       y: 0,
     },
     overrides.inventory,
+    t,
+    options.nodeGateVerifiedAt?.inventory,
   );
 
   // Layer 1: 12 suppliers inside stage frame + automatic globex·2 + user-triggered umbrella·f1
@@ -807,8 +873,20 @@ export function buildW1Snapshot(
           ];
         }
       } else if (spec.name === "soylent") {
-        const answered = Boolean(overrides[id]?.askAnswered);
-        if (answered && t >= 46) {
+        const soylentOv = overrides[id];
+        const answered = Boolean(soylentOv?.askAnswered);
+        const soylentGateAt = options.soylentGateVerifiedAt ?? options.nodeGateVerifiedAt?.[id];
+        const soylentGateVerified =
+          answered &&
+          hasGateEventAtOrBefore(
+            soylentGateAt,
+            t,
+            soylentOv?.askAnsweredAt,
+            soylentOv?.takeoverStartedAt,
+            soylentOv?.takeoverHandedBackAt,
+            soylentOv?.retriedAt,
+          );
+        if (soylentGateVerified) {
           status = "verified";
           verdictLabel = "Verified";
           checkpoints = [
@@ -823,8 +901,8 @@ export function buildW1Snapshot(
               id: "cp2",
               label: "cp2",
               status: "verified",
-              timeOffset: formatTimeOffset(46),
-              atSec: 46,
+              timeOffset: formatTimeOffset(soylentGateAt!),
+              atSec: soylentGateAt!,
             },
           ];
         } else if (t >= 35) {
@@ -951,70 +1029,80 @@ export function buildW1Snapshot(
       ? makePinnedFields(spec.skuCount, spec.unitPrice, spec.avgPrice, spec.overList, activeSource)
       : [];
 
-    const node: CanvasNode = applyNodeOverride(
-      {
-        id,
-        name: `extract ${spec.name}`,
-        stageGroup: "extract",
-        layer: 1,
-        row: i,
-        desktopId: spec.desktopId,
-        appName: "Calc",
-        appPath: "~/inbox/q3/",
-        appTarget: `${spec.name}.xlsx`,
-        source: activeSource,
-        sourceConfidence: sourceConfidenceFor(activeSource),
-        hasSensed: hasStarted,
-        status,
-        verdictLabel,
-        causeLine,
-        errorCode,
-        queuedReason: hasStarted ? undefined : "waits for inventory",
-        asksReason,
-        needsYouReason,
-        takeover,
-        pinnedFields,
-        actions,
-        checkpoints,
-        elementTree: buildCalcTree(spec.name, spec.unitPrice, spec.avgPrice),
-        pixelTarget:
-          spec.name === "umbrella"
-            ? {
-                targetBox: { x: 156, y: 112, w: 120, h: 28 },
-                expectedBox: { x: 36, y: 112, w: 120, h: 28 },
-                resolvedElement: "B3 'Category'",
-                expectedElement: "A3 'Item #'",
-                confidence: 0.61,
-                cause: "Mapped “Category” instead of “Item #”",
-                caption: "resolved B3 'Category' via ocr ~ 0.61, expected A3 'Item #'",
-              }
-            : undefined,
-        cursor:
-          status === "running" || status === "vision-fallback"
-            ? {
-                x: 0.62,
-                y: 0.48,
-                actionLabel: `setValue C9 = ${spec.unitPrice}`,
-                waypoints: [
-                  { x: 0.25, y: 0.35, label: "focus sheet Q3_Prices" },
-                  { x: 0.62, y: 0.48, label: `setValue C9 = ${spec.unitPrice}` },
-                  { x: 0.78, y: 0.48, label: `read D9 (${spec.avgPrice})` },
-                  { x: 0.14, y: 0.18, label: "keyPress ctrl+s" },
-                ],
-              }
-            : undefined,
-        x: 0,
-        y: 0,
-      },
-      overrides[id],
-    );
+    const node: CanvasNode = {
+      id,
+      name: `extract ${spec.name}`,
+      stageGroup: "extract",
+      layer: 1,
+      row: i,
+      desktopId: spec.desktopId,
+      appName: "Calc",
+      appPath: "~/inbox/q3/",
+      appTarget: `${spec.name}.xlsx`,
+      source: activeSource,
+      sourceConfidence: sourceConfidenceFor(activeSource),
+      hasSensed: hasStarted,
+      status,
+      verdictLabel,
+      causeLine,
+      errorCode,
+      queuedReason: hasStarted ? undefined : "waits for inventory",
+      asksReason,
+      asksResolved: spec.name === "soylent" && overrides[id]?.askAnswered ? true : undefined,
+      needsYouReason,
+      takeover,
+      pinnedFields,
+      actions,
+      checkpoints,
+      elementTree: buildCalcTree(spec.name, spec.unitPrice, spec.avgPrice),
+      pixelTarget:
+        spec.name === "umbrella"
+          ? {
+              targetBox: { x: 156, y: 112, w: 120, h: 28 },
+              expectedBox: { x: 36, y: 112, w: 120, h: 28 },
+              resolvedElement: "B3 'Category'",
+              expectedElement: "A3 'Item #'",
+              confidence: 0.61,
+              cause: "Mapped “Category” instead of “Item #”",
+              caption: "resolved B3 'Category' via ocr ~ 0.61, expected A3 'Item #'",
+            }
+          : undefined,
+      cursor:
+        status === "running" || status === "vision-fallback"
+          ? {
+              x: 0.62,
+              y: 0.48,
+              actionLabel: `setValue C9 = ${spec.unitPrice}`,
+              waypoints: [
+                { x: 0.25, y: 0.35, label: "focus sheet Q3_Prices" },
+                { x: 0.62, y: 0.48, label: `setValue C9 = ${spec.unitPrice}` },
+                { x: 0.78, y: 0.48, label: `read D9 (${spec.avgPrice})` },
+                { x: 0.14, y: 0.18, label: "keyPress ctrl+s" },
+              ],
+            }
+          : undefined,
+      x: 0,
+      y: 0,
+    };
 
     stageParents.push(node);
 
     // Automatic agent retry for globex at t >= 19
     if (spec.name === "globex" && (t >= 19 || overrides[id]?.retriedFromCp1)) {
       const retryId = "extract-globex-2";
-      const retryDone = t >= 28;
+      const globexOv = overrides[id];
+      const retryOv = overrides[retryId];
+      const retryGateAt = options.nodeGateVerifiedAt?.[retryId];
+      const retryDone = globexOv?.retriedFromCp1
+        ? hasGateEventAtOrBefore(
+            retryGateAt,
+            t,
+            globexOv.retriedAt,
+            retryOv?.takeoverStartedAt,
+            retryOv?.takeoverHandedBackAt,
+            retryOv?.retriedAt,
+          )
+        : t >= 28;
       const retryNode = applyNodeOverride(
         {
           id: retryId,
@@ -1073,8 +1161,8 @@ export function buildW1Snapshot(
               id: "cp2",
               label: "cp2",
               status: retryDone ? "verified" : "running",
-              timeOffset: formatTimeOffset(28),
-              atSec: 28,
+              timeOffset: formatTimeOffset(retryGateAt ?? 28),
+              atSec: retryGateAt ?? 28,
             },
           ],
           elementTree: buildCalcTree("globex", "4.10", "4.05"),
@@ -1093,12 +1181,11 @@ export function buildW1Snapshot(
           x: 0,
           y: 0,
         },
-        overrides[retryId],
+        retryOv,
+        t,
+        retryGateAt,
       );
       childByParent.set(id, retryNode);
-      if (retryNode.status === "verified" && node.status === "failed") {
-        node.supersededBy = retryNode.name;
-      }
       edges.push({
         id: "e-globex-retry",
         from: id,
@@ -1108,10 +1195,20 @@ export function buildW1Snapshot(
       });
     }
 
-    // User-triggered fork only: umbrella·f1 NEVER exists unless fork=1 or user clicks Fork
+    // User-triggered fork only: umbrella·f1 NEVER exists unless fork=1 or user clicks Fork,
+    // and NEVER becomes Verified without an explicit fork gate event recorded after the fork.
     if (spec.name === "umbrella" && umbrellaForked && t >= UMBRELLA_FAIL_SEC) {
       const forkId = "extract-umbrella-f1";
-      const forkDone = t >= 44;
+      const forkOv = overrides[forkId];
+      const forkGateAt = options.forkGateVerifiedAt ?? options.nodeGateVerifiedAt?.[forkId];
+      const forkDone = hasGateEventAtOrBefore(
+        forkGateAt,
+        t,
+        umbrellaOv?.forkedAt,
+        forkOv?.takeoverStartedAt,
+        forkOv?.takeoverHandedBackAt,
+        forkOv?.retriedAt,
+      );
       const noteText = "Map col A Item # instead of col B Category";
       const forkNode = applyNodeOverride(
         {
@@ -1179,8 +1276,8 @@ export function buildW1Snapshot(
               id: "cp2",
               label: "cp2",
               status: forkDone ? "verified" : "running",
-              timeOffset: formatTimeOffset(44),
-              atSec: 44,
+              timeOffset: formatTimeOffset(forkGateAt ?? UMBRELLA_FORK_GATE_SEC),
+              atSec: forkGateAt ?? UMBRELLA_FORK_GATE_SEC,
             },
           ],
           elementTree: buildCalcTree("umbrella", "8.25", "7.80"),
@@ -1206,12 +1303,11 @@ export function buildW1Snapshot(
           x: 0,
           y: 0,
         },
-        overrides[forkId],
+        forkOv,
+        t,
+        forkGateAt,
       );
       childByParent.set(id, forkNode);
-      if (forkNode.status === "verified" && node.status === "failed") {
-        node.supersededBy = forkNode.name;
-      }
       edges.push({
         id: "e-umbrella-fork",
         from: id,
@@ -1232,8 +1328,22 @@ export function buildW1Snapshot(
   // Layer 2: merge (runs 47..50, then waits for the recorded gate event)
   const mergeOv = overrides.merge;
   const mergeStarted = t >= 47 && umbrellaResolved;
-  const mergeGateAt = options.mergeGateVerifiedAt;
-  const mergeGateVerified = mergeStarted && mergeGateAt !== undefined && t >= mergeGateAt;
+  const mergeResumed =
+    !mergeOv?.takeoverActive &&
+    mergeOv?.holdResolution !== "rejected" &&
+    (mergeOv?.holdResolution === "approved" || mergeOv?.takeoverResolvedAs === "fixed-it");
+  const mergeGateAt = options.mergeGateVerifiedAt ?? options.nodeGateVerifiedAt?.merge;
+  const mergeGateVerified =
+    mergeStarted &&
+    mergeResumed &&
+    hasGateEventAtOrBefore(
+      mergeGateAt,
+      t,
+      mergeOv?.holdResolvedAt,
+      mergeOv?.takeoverStartedAt,
+      mergeOv?.takeoverHandedBackAt,
+      mergeOv?.retriedAt,
+    );
   const mergeHoldActive = t >= MERGE_HOLD_SEC && umbrellaResolved && !mergeGateVerified;
 
   let mergeBaseStatus: NodeStatus = "queued";
@@ -1280,62 +1390,175 @@ export function buildW1Snapshot(
       )
     : [];
 
-  const mergeNode = applyNodeOverride(
-    {
-      id: "merge",
-      name: "merge",
-      layer: 2,
-      row: 0,
-      desktopId: "d1",
-      appName: "Calc",
-      appPath: "~/outbox/",
-      appTarget: "q3-summary.xlsx",
-      source: "app-api",
-      sourceConfidence: "exact",
-      hasSensed: mergeStarted,
-      status: mergeBaseStatus,
-      verdictLabel: mergeVerdict,
-      queuedReason: mergeStarted ? undefined : "waits for extract",
-      needsYouReason: "wants to overwrite q3-summary.xlsx",
-      hold:
-        mergeHoldActive || mergeOv?.holdResolution
-          ? {
-              id: "ho-4",
-              irreversibleClass: "overwrite",
-              target: "~/outbox/q3-summary.xlsx",
-              reason: "Overwrite ~/outbox/q3-summary.xlsx",
-            }
-          : undefined,
-      pinnedFields: mergeStarted
-        ? [
-            { id: "target", label: "target", value: "q3-summary.xlsx", source: "app-api" },
-            { id: "rows", label: "rows", value: "12", source: "app-api", editable: true },
-            { id: "overList", label: "overList", value: "3", source: "app-api", editable: true },
-          ]
-        : [],
-      actions: mergeActions,
-      checkpoints: [
+  let mergeNode: CanvasNode = {
+    id: "merge",
+    name: "merge",
+    layer: 2,
+    row: 0,
+    desktopId: "d1",
+    appName: "Calc",
+    appPath: "~/outbox/",
+    appTarget: "q3-summary.xlsx",
+    source: "app-api",
+    sourceConfidence: "exact",
+    hasSensed: mergeStarted,
+    status: mergeBaseStatus,
+    verdictLabel: mergeVerdict,
+    queuedReason: mergeStarted ? undefined : "waits for extract",
+    needsYouReason: "wants to overwrite q3-summary.xlsx",
+    hold:
+      mergeHoldActive || mergeOv?.holdResolution
+        ? {
+            id: "ho-4",
+            irreversibleClass: "overwrite",
+            target: "~/outbox/q3-summary.xlsx",
+            reason: "Overwrite ~/outbox/q3-summary.xlsx",
+          }
+        : undefined,
+    pinnedFields: mergeStarted
+      ? [
+          { id: "target", label: "target", value: "q3-summary.xlsx", source: "app-api" },
+          { id: "rows", label: "rows", value: "12", source: "app-api", editable: true },
+          { id: "overList", label: "overList", value: "3", source: "app-api", editable: true },
+        ]
+      : [],
+    actions: mergeActions,
+    checkpoints: [
+      {
+        id: "cp1",
+        label: "cp1",
+        status: mergeStarted ? (t >= 49 ? "verified" : "running") : "pending",
+        timeOffset: formatTimeOffset(49),
+        atSec: 49,
+      },
+      {
+        id: "cp2",
+        label: "cp2",
+        status: mergeGateVerified ? "verified" : "pending",
+        timeOffset: formatTimeOffset(mergeGateAt ?? MERGE_GATE_SEC),
+        atSec: mergeGateAt ?? MERGE_GATE_SEC,
+      },
+    ],
+    elementTree: buildCalcTree("q3-summary", "12 rows", "6.92"),
+    x: 0,
+    y: 0,
+  };
+
+  // Apply worst-case data boundary baseline fixtures (break-ui §10.5) BEFORE operator overrides
+  // so operator actions in worst-case mode obey the exact same gate-integrity invariants.
+  if (worstCase) {
+    const acme = stageParents.find((n) => n.id === "extract-acme");
+    if (acme) {
+      acme.name = "Wiśniewska-Kowalczyk Industrial Holdings";
+      acme.appPath = "~/inbox/q3/regional/emea/";
+      acme.appTarget = "northwind-industries-holdings-price-list-final-v7.xlsx";
+      acme.status = "running";
+      acme.verdictLabel = undefined;
+      acme.hasSensed = true;
+      acme.pinnedFields = [
         {
-          id: "cp1",
-          label: "cp1",
-          status: mergeStarted ? (t >= 49 ? "verified" : "running") : "pending",
-          timeOffset: formatTimeOffset(49),
-          atSec: 49,
+          id: "averageUnitPriceExVat",
+          label: "averageUnitPriceExVat",
+          value: "1,284,906.55",
+          source: acme.source,
+          editable: true,
         },
+        { id: "skuCount", label: "skuCount", value: "1,284", source: acme.source, editable: true },
+        { id: "C9", label: "C9", value: "1,284,906.55", source: acme.source, editable: true },
+        { id: "overList", label: "overList", value: "true", source: acme.source, editable: true },
+      ];
+    }
+    const globex = stageParents.find((n) => n.id === "extract-globex");
+    if (globex) {
+      globex.name = "高橋精密工業株式会社";
+      globex.status = "running";
+      globex.verdictLabel = undefined;
+      globex.hasSensed = true;
+      globex.pinnedFields = makePinnedFields(64, "4.10", "4.05", "false", "app-api");
+    }
+    const wayne = stageParents.find((n) => n.id === "extract-wayne");
+    if (wayne) {
+      wayne.status = "running";
+      wayne.verdictLabel = undefined;
+      wayne.hasSensed = true;
+      wayne.actions = [];
+      wayne.pinnedFields = makePinnedFields(90, "12.50", "11.90", "false", "app-api");
+    }
+    const stark = stageParents.find((n) => n.id === "extract-stark");
+    if (stark) {
+      stark.status = "running";
+      stark.verdictLabel = undefined;
+      stark.hasSensed = true;
+      stark.actions = [
         {
-          id: "cp2",
-          label: "cp2",
-          status: mergeGateVerified ? "verified" : "pending",
-          timeOffset: formatTimeOffset(mergeGateAt ?? MERGE_GATE_SEC),
-          atSec: mergeGateAt ?? MERGE_GATE_SEC,
+          id: "stark-long-80",
+          atSec: 12,
+          timeOffset: "+12.0s",
+          label: "setCell C9 = 1,284,906.55 in northwind-industries-holdings-price-list-final-v7.x",
+          policy: "allow",
+          source: "app-api",
         },
-      ],
-      elementTree: buildCalcTree("q3-summary", "12 rows", "6.92"),
-      x: 0,
-      y: 0,
-    },
-    mergeOv,
-  );
+      ];
+      stark.pinnedFields = makePinnedFields(74, "15.00", "14.20", "false", "app-api");
+    }
+    const umbrella = stageParents.find((n) => n.id === "extract-umbrella");
+    if (umbrella) {
+      umbrella.status = "failed";
+      umbrella.verdictLabel = "Failed";
+      umbrella.supersededBy = undefined;
+      umbrella.hasSensed = true;
+      umbrella.causeLine =
+        "Mapped column B (“Category”) instead of column A (“Item #”) on sheet Q3_Prices";
+      umbrella.errorCode = "TARGET_MISMATCH";
+      umbrella.needsYouReason = "failed at cp2";
+    }
+    // Keep non-stress suppliers as verified chips so all 5 worst-case cards fit at zoom 1.0,
+    // while still populating 14 needs-you items in the strip when t >= 30.
+    for (const n of stageParents) {
+      if (
+        n.id !== "extract-acme" &&
+        n.id !== "extract-globex" &&
+        n.id !== "extract-wayne" &&
+        n.id !== "extract-stark" &&
+        n.id !== "extract-umbrella"
+      ) {
+        n.status = "verified";
+        n.verdictLabel = "Verified";
+        n.takeover = undefined;
+        n.needsYouReason = "asks about merged cells in row 2";
+      }
+    }
+    if (t >= 30 && !mergeGateVerified) {
+      mergeNode.status = "hold";
+      mergeNode.verdictLabel = undefined;
+      mergeNode.hasSensed = true;
+      mergeNode.hold = {
+        id: "ho-worst",
+        irreversibleClass: "overwrite",
+        target: "~/outbox/q3-summary.xlsx",
+        reason: "Overwrite ~/outbox/q3-summary.xlsx",
+      };
+      mergeNode.needsYouReason = "wants to overwrite q3-summary.xlsx";
+    }
+  }
+
+  // Apply operator overrides after baseline/worst-case construction so no operator action
+  // can set or keep Verified without an explicit subsequent gate event.
+  for (let i = 0; i < stageParents.length; i++) {
+    const parent = stageParents[i]!;
+    const gateAt =
+      parent.id === "extract-soylent"
+        ? (options.soylentGateVerifiedAt ?? options.nodeGateVerifiedAt?.[parent.id])
+        : options.nodeGateVerifiedAt?.[parent.id];
+    const resolvedParent = applyNodeOverride(parent, overrides[parent.id], t, gateAt);
+    const child = childByParent.get(resolvedParent.id);
+    if (child && child.status === "verified" && resolvedParent.status === "failed") {
+      resolvedParent.supersededBy = child.name;
+    }
+    stageParents[i] = resolvedParent;
+  }
+
+  mergeNode = applyNodeOverride(mergeNode, mergeOv, t, mergeGateAt);
 
   // Layer 3: final check (runs 54..58, verified at 58 ONLY if merge was approved and verified)
   const finalStarted = t >= 54 && mergeNode.status === "verified";
@@ -1423,98 +1646,9 @@ export function buildW1Snapshot(
       y: 0,
     },
     overrides["final-check"],
+    t,
+    options.nodeGateVerifiedAt?.["final-check"],
   );
-
-  // Apply worst-case data boundary overrides (break-ui §10.5)
-  if (worstCase) {
-    const acme = stageParents.find((n) => n.id === "extract-acme");
-    if (acme) {
-      acme.name = "Wiśniewska-Kowalczyk Industrial Holdings";
-      acme.appPath = "~/inbox/q3/regional/emea/";
-      acme.appTarget = "northwind-industries-holdings-price-list-final-v7.xlsx";
-      acme.status = "running";
-      acme.hasSensed = true;
-      acme.pinnedFields = [
-        {
-          id: "averageUnitPriceExVat",
-          label: "averageUnitPriceExVat",
-          value: "1,284,906.55",
-          source: acme.source,
-          editable: true,
-        },
-        { id: "skuCount", label: "skuCount", value: "1,284", source: acme.source, editable: true },
-        { id: "C9", label: "C9", value: "1,284,906.55", source: acme.source, editable: true },
-        { id: "overList", label: "overList", value: "true", source: acme.source, editable: true },
-      ];
-    }
-    const globex = stageParents.find((n) => n.id === "extract-globex");
-    if (globex) {
-      globex.name = "高橋精密工業株式会社";
-      globex.status = "running";
-      globex.hasSensed = true;
-      globex.pinnedFields = makePinnedFields(64, "4.10", "4.05", "false", "app-api");
-    }
-    const wayne = stageParents.find((n) => n.id === "extract-wayne");
-    if (wayne) {
-      wayne.status = "running";
-      wayne.hasSensed = true;
-      wayne.actions = [];
-      wayne.pinnedFields = makePinnedFields(90, "12.50", "11.90", "false", "app-api");
-    }
-    const stark = stageParents.find((n) => n.id === "extract-stark");
-    if (stark) {
-      stark.status = "running";
-      stark.hasSensed = true;
-      stark.actions = [
-        {
-          id: "stark-long-80",
-          atSec: 12,
-          timeOffset: "+12.0s",
-          label: "setCell C9 = 1,284,906.55 in northwind-industries-holdings-price-list-final-v7.x",
-          policy: "allow",
-          source: "app-api",
-        },
-      ];
-      stark.pinnedFields = makePinnedFields(74, "15.00", "14.20", "false", "app-api");
-    }
-    const umbrella = stageParents.find((n) => n.id === "extract-umbrella");
-    if (umbrella) {
-      umbrella.status = "failed";
-      umbrella.verdictLabel = "Failed";
-      umbrella.supersededBy = undefined;
-      umbrella.hasSensed = true;
-      umbrella.causeLine =
-        "Mapped column B (“Category”) instead of column A (“Item #”) on sheet Q3_Prices";
-      umbrella.errorCode = "TARGET_MISMATCH";
-      umbrella.needsYouReason = "failed at cp2";
-    }
-    // Keep non-stress suppliers as verified chips so all 5 worst-case cards fit at zoom 1.0,
-    // while still populating 14 needs-you items in the strip when t >= 30.
-    for (const n of stageParents) {
-      if (
-        n.id !== "extract-acme" &&
-        n.id !== "extract-globex" &&
-        n.id !== "extract-wayne" &&
-        n.id !== "extract-stark" &&
-        n.id !== "extract-umbrella"
-      ) {
-        n.status = "verified";
-        n.verdictLabel = "Verified";
-        n.needsYouReason = "asks about merged cells in row 2";
-      }
-    }
-    if (t >= 30) {
-      mergeNode.status = "hold";
-      mergeNode.hasSensed = true;
-      mergeNode.hold = {
-        id: "ho-worst",
-        irreversibleClass: "overwrite",
-        target: "~/outbox/q3-summary.xlsx",
-        reason: "Overwrite ~/outbox/q3-summary.xlsx",
-      };
-      mergeNode.needsYouReason = "wants to overwrite q3-summary.xlsx";
-    }
-  }
 
   // Attention-first greedy layout inside `extract ×12` stage frame (2 cols at >=1440, 1 col <1440)
   const orderedParents = [...stageParents].sort(
@@ -1776,6 +1910,8 @@ export function buildScaleSnapshot(
       y: 0,
     },
     overrides["scale-inv"],
+    t,
+    options.nodeGateVerifiedAt?.["scale-inv"],
   );
   nodes.push(invNode);
 
@@ -1913,6 +2049,8 @@ export function buildScaleSnapshot(
         pinnedPosition: Boolean(saved?.pinned),
       },
       overrides[id],
+      t,
+      options.nodeGateVerifiedAt?.[id],
     );
 
     extractNodes.push(node);
@@ -1961,6 +2099,8 @@ export function buildScaleSnapshot(
         y: 0,
       },
       overrides[mId],
+      t,
+      options.nodeGateVerifiedAt?.[mId],
     );
     nodes.push(node);
   }
@@ -1990,6 +2130,8 @@ export function buildScaleSnapshot(
       y: 0,
     },
     overrides["scale-final"],
+    t,
+    options.nodeGateVerifiedAt?.["scale-final"],
   );
   nodes.push(finalNode);
 

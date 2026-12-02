@@ -30,8 +30,10 @@ import {
   formatTimelineClock,
   MERGE_GATE_SEC,
   MERGE_HOLD_SEC,
+  SOYLENT_GATE_SEC,
   TIMELINE_DURATION_SEC,
   UMBRELLA_FAIL_SEC,
+  UMBRELLA_FORK_GATE_SEC,
 } from "../../canvas/w1-timeline.ts";
 import { CanvasCommandMenu } from "./CanvasCommandMenu.tsx";
 import { CanvasFocusView } from "./CanvasFocusView.tsx";
@@ -179,7 +181,10 @@ export function CanvasApp() {
   const zoomLevel = useCanvasStore((s) => s.zoomLevel);
   const activeStreamCount = useCanvasStore((s) => s.activeStreamCount);
   const nodeOverrides = useCanvasStore((s) => s.nodeOverrides);
+  const forkGateVerifiedAt = useCanvasStore((s) => s.forkGateVerifiedAt);
+  const soylentGateVerifiedAt = useCanvasStore((s) => s.soylentGateVerifiedAt);
   const mergeGateVerifiedAt = useCanvasStore((s) => s.mergeGateVerifiedAt);
+  const nodeGateVerifiedAt = useCanvasStore((s) => s.nodeGateVerifiedAt);
   const fitRequestCount = useCanvasStore((s) => s.fitRequestCount);
   const cameraPanRequest = useCanvasStore((s) => s.cameraPanRequest);
 
@@ -268,11 +273,11 @@ export function CanvasApp() {
 
       const overrides: Record<string, NodeOverride> = {};
       if (fork) {
-        overrides["extract-umbrella"] = { forkedFromCp1: true };
+        overrides["extract-umbrella"] = { forkedFromCp1: true, forkedAt: UMBRELLA_FAIL_SEC };
       }
       if (fork && safeT >= 58) {
-        overrides["extract-soylent"] = { askAnswered: true };
-        overrides.merge = { holdResolution: "approved" };
+        overrides["extract-soylent"] = { askAnswered: true, askAnsweredAt: 35 };
+        overrides.merge = { holdResolution: "approved", holdResolvedAt: MERGE_HOLD_SEC };
       }
 
       if (zoomParam !== null && Number.isFinite(Number.parseFloat(zoomParam))) {
@@ -296,7 +301,11 @@ export function CanvasApp() {
         focusInstant: Boolean(focus),
         pixelMode: Boolean(focus && pixel),
         nodeOverrides: overrides,
+        forkGateVerifiedAt:
+          fork && safeT >= UMBRELLA_FORK_GATE_SEC ? UMBRELLA_FORK_GATE_SEC : undefined,
+        soylentGateVerifiedAt: fork && safeT >= 58 ? SOYLENT_GATE_SEC : undefined,
         mergeGateVerifiedAt: fork && safeT >= 58 ? MERGE_GATE_SEC : undefined,
+        nodeGateVerifiedAt: {},
         fitRequestCount: prevStore.fitRequestCount + 1,
       });
       initializedCameraRef.current = false;
@@ -318,7 +327,16 @@ export function CanvasApp() {
         savedPositions,
         movableLayout,
         expandedGroups,
-        { forkParam, worstCase, stageCols, groupPositions, mergeGateVerifiedAt },
+        {
+          forkParam,
+          worstCase,
+          stageCols,
+          groupPositions,
+          forkGateVerifiedAt,
+          soylentGateVerifiedAt,
+          mergeGateVerifiedAt,
+          nodeGateVerifiedAt,
+        },
       ),
     [
       scenario,
@@ -331,7 +349,10 @@ export function CanvasApp() {
       worstCase,
       stageCols,
       groupPositions,
+      forkGateVerifiedAt,
+      soylentGateVerifiedAt,
       mergeGateVerifiedAt,
+      nodeGateVerifiedAt,
     ],
   );
 

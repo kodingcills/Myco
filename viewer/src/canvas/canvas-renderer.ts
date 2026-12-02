@@ -88,9 +88,9 @@ interface StatusStyle {
 }
 
 /**
- * Verdict colors are accents ONLY for verification outcomes (Verified / Failed)
- * and recovery edges (retry / fork). Policy holds, agent asks, and vision fallback
- * use neutral text/border tokens with distinct glyphs.
+ * Verdict colors are accents ONLY for verification outcomes (Verified / Failed).
+ * Retry/fork connectors use neutral strong border tokens; policy holds, agent asks,
+ * and vision fallback use neutral text/border tokens with distinct glyphs.
  */
 export function statusStyleFor(status: NodeStatus): StatusStyle {
   switch (status) {

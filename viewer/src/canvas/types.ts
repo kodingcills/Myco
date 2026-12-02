@@ -212,10 +212,16 @@ export interface NodeOverride {
   takeoverResolvedAs?: "fixed-it";
   takeoverKeys?: number;
   takeoverClicks?: number;
+  takeoverStartedAt?: number;
+  takeoverHandedBackAt?: number;
   holdResolution?: "approved" | "rejected" | "fixed-it";
+  holdResolvedAt?: number;
   askAnswered?: boolean;
+  askAnsweredAt?: number;
   retriedFromCp1?: boolean;
+  retriedAt?: number;
   forkedFromCp1?: boolean;
+  forkedAt?: number;
   pinnedFields?: PinnedField[];
   extraActions?: SemanticAction[];
   pinnedElementIds?: string[];

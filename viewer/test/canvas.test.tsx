@@ -20,10 +20,14 @@ import {
   MockStreamPool,
   selectActiveStreamIds,
 } from "../src/canvas/mock-streams.ts";
+import type { NodeOverride } from "../src/canvas/types.ts";
 import {
   buildCanvasSnapshot,
   isChipStatus,
+  MERGE_GATE_SEC,
+  SOYLENT_GATE_SEC,
   STAGE_FRAME_W_SINGLE,
+  UMBRELLA_FORK_GATE_SEC,
   W1_SUPPLIERS,
 } from "../src/canvas/w1-timeline.ts";
 import { CanvasApp } from "../src/components/canvas/CanvasApp.tsx";
@@ -136,7 +140,10 @@ beforeEach(() => {
     commandMenuOpen: false,
     shortcutsOpen: false,
     nodeOverrides: {},
+    forkGateVerifiedAt: undefined,
+    soylentGateVerifiedAt: undefined,
     mergeGateVerifiedAt: undefined,
+    nodeGateVerifiedAt: {},
     pendingActions: [],
     operatorLog: [],
   });
@@ -177,7 +184,24 @@ test("W1 timeline is coherent: t=0 queued nodes empty, 0:30 pauses without auto-
   );
 
   // Decisions list includes allow, hold (require-approval), and deny (concise verb + target)
-  const s50 = buildCanvasSnapshot("w1", 50, {}, {}, false, {}, { forkParam: true });
+  const s50NoForkGate = buildCanvasSnapshot("w1", 50, {}, {}, false, {}, { forkParam: true });
+  expect(s50NoForkGate.nodes.find((n) => n.id === "extract-umbrella-f1")?.status).toBe("running");
+  expect(
+    s50NoForkGate.nodes.find((n) => n.id === "extract-umbrella-f1")?.verdictLabel,
+  ).toBeUndefined();
+  expect(
+    s50NoForkGate.nodes.find((n) => n.id === "extract-umbrella")?.supersededBy,
+  ).toBeUndefined();
+
+  const s50 = buildCanvasSnapshot(
+    "w1",
+    50,
+    {},
+    {},
+    false,
+    {},
+    { forkParam: true, forkGateVerifiedAt: UMBRELLA_FORK_GATE_SEC },
+  );
   const allActions = s50.nodes.flatMap((n) => n.actions);
   expect(allActions.some((a) => a.policy === "allow")).toBe(true);
   expect(allActions.some((a) => a.policy === "require-approval")).toBe(true);
@@ -366,7 +390,514 @@ test("replay records the merge gate event separately from operator resolution an
   expect(verdict()).toBe("Verified");
   store.replayDemo();
   expect(useCanvasStore.getState().mergeGateVerifiedAt).toBeUndefined();
+  expect(useCanvasStore.getState().soylentGateVerifiedAt).toBeUndefined();
+  expect(useCanvasStore.getState().forkGateVerifiedAt).toBeUndefined();
 });
+
+test("extract-soylent answerAsk NEVER manufactures Verified at frozen time or scrub; requires a later gate event", () => {
+  for (const frozenT of [46, 50, 60, 68]) {
+    useCanvasStore.getState().replayDemo();
+    const store = useCanvasStore.getState();
+    store.setForkParam(true);
+    store.setPlaying(false);
+    store.setTimelineT(frozenT);
+
+    const before = getActiveSnapshot().nodes.find((n) => n.id === "extract-soylent")!;
+    expect(before.status).toBe("asks");
+    expect(before.verdictLabel).toBeUndefined();
+
+    store.answerAsk("extract-soylent");
+    expect(useCanvasStore.getState().soylentGateVerifiedAt).toBeUndefined();
+    expect(useCanvasStore.getState().operatorLog.at(-1)?.gateImpact).toBe("none");
+
+    const after = getActiveSnapshot().nodes.find((n) => n.id === "extract-soylent")!;
+    expect(after.status).toBe("running");
+    expect(after.asksResolved).toBe(true);
+    expect(after.verdictLabel).toBeUndefined();
+
+    for (const scrubT of [35, 45, 46, 50, 58, 60, 68]) {
+      store.setTimelineT(scrubT);
+      const scrubbed = getActiveSnapshot().nodes.find((n) => n.id === "extract-soylent")!;
+      expect(scrubbed.status).not.toBe("verified");
+      expect(scrubbed.verdictLabel).toBeUndefined();
+    }
+  }
+
+  // Zero-delta playback tick at the exact answer timestamp must not fire a gate event;
+  // only strictly later playback >= SOYLENT_GATE_SEC records the gate event.
+  useCanvasStore.getState().replayDemo();
+  const store = useCanvasStore.getState();
+  store.setForkParam(true);
+  store.setPlaying(false);
+  store.setTimelineT(50);
+  store.answerAsk("extract-soylent");
+  store.advancePlayback(50, true);
+  expect(useCanvasStore.getState().soylentGateVerifiedAt).toBeUndefined();
+  expect(
+    getActiveSnapshot().nodes.find((n) => n.id === "extract-soylent")?.verdictLabel,
+  ).toBeUndefined();
+
+  store.advancePlayback(50.1, true);
+  expect(useCanvasStore.getState().soylentGateVerifiedAt).toBe(50.1);
+  expect(getActiveSnapshot().nodes.find((n) => n.id === "extract-soylent")?.status).toBe(
+    "verified",
+  );
+  expect(getActiveSnapshot().nodes.find((n) => n.id === "extract-soylent")?.verdictLabel).toBe(
+    "Verified",
+  );
+
+  // Scrubbing before the recorded gate timestamp clears the verified projection.
+  store.setTimelineT(50);
+  expect(getActiveSnapshot().nodes.find((n) => n.id === "extract-soylent")?.status).toBe("running");
+  expect(
+    getActiveSnapshot().nodes.find((n) => n.id === "extract-soylent")?.verdictLabel,
+  ).toBeUndefined();
+
+  // Answering early (t=36) waits for playback to reach SOYLENT_GATE_SEC (46).
+  useCanvasStore.getState().replayDemo();
+  store.setForkParam(true);
+  store.setPlaying(false);
+  store.setTimelineT(36);
+  store.answerAsk("extract-soylent");
+  store.advancePlayback(SOYLENT_GATE_SEC - 0.1, true);
+  expect(useCanvasStore.getState().soylentGateVerifiedAt).toBeUndefined();
+  store.advancePlayback(SOYLENT_GATE_SEC, true);
+  expect(useCanvasStore.getState().soylentGateVerifiedAt).toBe(SOYLENT_GATE_SEC);
+  expect(getActiveSnapshot().nodes.find((n) => n.id === "extract-soylent")?.verdictLabel).toBe(
+    "Verified",
+  );
+});
+
+test("Reject and Undo clear stale mergeGateVerifiedAt and NEVER verify on subsequent scrub forward", () => {
+  const verifyMergeViaPlayback = () => {
+    useCanvasStore.getState().replayDemo();
+    const store = useCanvasStore.getState();
+    store.setForkParam(true);
+    store.setPlaying(false);
+    store.setTimelineT(50);
+    store.resolveHold("merge", "approved");
+    store.advancePlayback(54.1, true);
+    expect(useCanvasStore.getState().mergeGateVerifiedAt).toBe(54.1);
+    const verifiedMerge = getActiveSnapshot().nodes.find((n) => n.id === "merge")!;
+    expect(verifiedMerge.status).toBe("verified");
+    expect(verifiedMerge.verdictLabel).toBe("Verified");
+    return store;
+  };
+
+  // Path A: verify -> scrub back to 50 -> Reject -> scrub forward & advance playback
+  const storeA = verifyMergeViaPlayback();
+  storeA.setTimelineT(50);
+  storeA.resolveHold("merge", "rejected");
+  expect(useCanvasStore.getState().mergeGateVerifiedAt).toBeUndefined();
+
+  for (const forwardT of [50, 54, 54.1, 55, 58, 60, 68]) {
+    storeA.setTimelineT(forwardT);
+    const snap = getActiveSnapshot();
+    const merge = snap.nodes.find((n) => n.id === "merge")!;
+    const finalCheck = snap.nodes.find((n) => n.id === "final-check")!;
+    expect(merge.hold?.resolution).toBe("rejected");
+    expect(merge.status).toBe("hold");
+    expect(merge.verdictLabel).toBeUndefined();
+    expect(finalCheck.status).toBe("queued");
+    expect(finalCheck.verdictLabel).toBeUndefined();
+  }
+  storeA.advancePlayback(56, true);
+  expect(useCanvasStore.getState().mergeGateVerifiedAt).toBeUndefined();
+  expect(getActiveSnapshot().nodes.find((n) => n.id === "merge")?.verdictLabel).toBeUndefined();
+
+  // Path B: verify -> scrub back to 50 -> Undo -> scrub forward & advance playback
+  const storeB = verifyMergeViaPlayback();
+  storeB.setTimelineT(50);
+  storeB.undoHoldResolution("merge");
+  expect(useCanvasStore.getState().mergeGateVerifiedAt).toBeUndefined();
+
+  for (const forwardT of [50, 54, 54.1, 55, 58, 60, 68]) {
+    storeB.setTimelineT(forwardT);
+    const snap = getActiveSnapshot();
+    const merge = snap.nodes.find((n) => n.id === "merge")!;
+    const finalCheck = snap.nodes.find((n) => n.id === "final-check")!;
+    expect(merge.hold?.resolution).toBeUndefined();
+    expect(merge.status).toBe("hold");
+    expect(merge.verdictLabel).toBeUndefined();
+    expect(finalCheck.status).toBe("queued");
+    expect(finalCheck.verdictLabel).toBeUndefined();
+  }
+  storeB.advancePlayback(56, true);
+  expect(useCanvasStore.getState().mergeGateVerifiedAt).toBeUndefined();
+  expect(getActiveSnapshot().nodes.find((n) => n.id === "merge")?.verdictLabel).toBeUndefined();
+
+  // Defense-in-depth: even a direct snapshot call with stale mergeGateVerifiedAt cannot verify
+  // a rejected or unresolved hold.
+  const staleOverrideCases: Array<Record<string, NodeOverride>> = [
+    { merge: { holdResolution: "rejected" } },
+    {},
+  ];
+  for (const overrides of staleOverrideCases) {
+    const staleSnap = buildCanvasSnapshot(
+      "w1",
+      55,
+      overrides,
+      {},
+      false,
+      {},
+      { forkParam: true, mergeGateVerifiedAt: 54.1 },
+    );
+    const merge = staleSnap.nodes.find((n) => n.id === "merge")!;
+    expect(merge.status).toBe("hold");
+    expect(merge.verdictLabel).toBeUndefined();
+  }
+});
+
+test("forkFromCp1 NEVER couples extract-umbrella-f1 to clock time; requires a subsequent gate event", () => {
+  for (const frozenT of [30, 44, 45, 50, 60, 68]) {
+    useCanvasStore.getState().replayDemo();
+    const store = useCanvasStore.getState();
+    store.setForkParam(false);
+    store.setPlaying(false);
+    store.setTimelineT(frozenT);
+
+    store.forkFromCp1("extract-umbrella");
+    expect(useCanvasStore.getState().forkGateVerifiedAt).toBeUndefined();
+    expect(useCanvasStore.getState().operatorLog.at(-1)?.gateImpact).toBe("none");
+
+    const snap = getActiveSnapshot();
+    const parent = snap.nodes.find((n) => n.id === "extract-umbrella")!;
+    const child = snap.nodes.find((n) => n.id === "extract-umbrella-f1")!;
+    expect(child.status).toBe("running");
+    expect(child.verdictLabel).toBeUndefined();
+    expect(parent.status).toBe("failed");
+    expect(parent.verdictLabel).toBe("Failed");
+    expect(parent.supersededBy).toBeUndefined();
+
+    // Scrubbing to any t without a playback gate event never verifies the fork child.
+    for (const scrubT of [30, 44, 45, 50, 58, 60, 68]) {
+      store.setTimelineT(scrubT);
+      const scrubbed = getActiveSnapshot();
+      const sParent = scrubbed.nodes.find((n) => n.id === "extract-umbrella")!;
+      const sChild = scrubbed.nodes.find((n) => n.id === "extract-umbrella-f1")!;
+      expect(sChild.status).toBe("running");
+      expect(sChild.verdictLabel).toBeUndefined();
+      expect(sParent.supersededBy).toBeUndefined();
+    }
+  }
+
+  // Zero-delta playback at the fork timestamp does not fire a gate event;
+  // strictly later playback >= UMBRELLA_FORK_GATE_SEC verifies the fork child and retires parent.
+  useCanvasStore.getState().replayDemo();
+  const store = useCanvasStore.getState();
+  store.setForkParam(false);
+  store.setPlaying(false);
+  store.setTimelineT(50);
+  store.forkFromCp1("extract-umbrella");
+  store.advancePlayback(50, true);
+  expect(useCanvasStore.getState().forkGateVerifiedAt).toBeUndefined();
+  expect(
+    getActiveSnapshot().nodes.find((n) => n.id === "extract-umbrella-f1")?.verdictLabel,
+  ).toBeUndefined();
+
+  store.advancePlayback(50.1, true);
+  expect(useCanvasStore.getState().forkGateVerifiedAt).toBe(50.1);
+  const afterGate = getActiveSnapshot();
+  expect(afterGate.nodes.find((n) => n.id === "extract-umbrella-f1")?.status).toBe("verified");
+  expect(afterGate.nodes.find((n) => n.id === "extract-umbrella-f1")?.verdictLabel).toBe(
+    "Verified",
+  );
+  expect(afterGate.nodes.find((n) => n.id === "extract-umbrella")?.supersededBy).toBe(
+    "umbrella·f1",
+  );
+});
+
+test("hard gate-integrity invariant: no operator action sets or preserves Verified across all timelines and sampled times", () => {
+  type Variant = {
+    name: string;
+    scenario: "w1" | "scale";
+    forkParam: boolean;
+    worstCase: boolean;
+    targets: string[];
+    sampledTimes: number[];
+    scrubTimes: number[];
+  };
+  const w1SampledTimes = [0, 18, 30, 35, 44, 46, 50, 54, 58, 60, 68];
+  const w1ScrubTimes = [0, 30, 44, 46, 50, 55, 60, 68];
+  const variants: Variant[] = [
+    {
+      name: "w1",
+      scenario: "w1",
+      forkParam: false,
+      worstCase: false,
+      targets: [
+        "extract-soylent",
+        "extract-umbrella",
+        "extract-initech",
+        "extract-globex",
+        "extract-acme",
+        "merge",
+        "final-check",
+      ],
+      sampledTimes: w1SampledTimes,
+      scrubTimes: w1ScrubTimes,
+    },
+    {
+      name: "w1-fork",
+      scenario: "w1",
+      forkParam: true,
+      worstCase: false,
+      targets: [
+        "extract-soylent",
+        "extract-umbrella",
+        "extract-umbrella-f1",
+        "extract-initech",
+        "merge",
+        "final-check",
+      ],
+      sampledTimes: w1SampledTimes,
+      scrubTimes: w1ScrubTimes,
+    },
+    {
+      name: "w1-worst",
+      scenario: "w1",
+      forkParam: false,
+      worstCase: true,
+      targets: ["extract-soylent", "extract-umbrella", "extract-acme", "merge", "final-check"],
+      sampledTimes: [0, 20, 30, 50, 60],
+      scrubTimes: [0, 30, 50, 60],
+    },
+    {
+      name: "scale",
+      scenario: "scale",
+      forkParam: false,
+      worstCase: false,
+      targets: [
+        "scale-ext-001",
+        "scale-ext-020",
+        "scale-ext-056",
+        "scale-ext-057",
+        "scale-ext-058",
+        "scale-merge-1",
+        "scale-final",
+      ],
+      sampledTimes: [0, 30, 60],
+      scrubTimes: [0, 30, 60],
+    },
+  ];
+
+  type ActionSpec = {
+    name: string;
+    invalidatesTargetVerified: boolean;
+    run: (targetId: string) => void;
+  };
+  const actions: ActionSpec[] = [
+    {
+      name: "answerAsk",
+      invalidatesTargetVerified: true,
+      run: (id) => useCanvasStore.getState().answerAsk(id),
+    },
+    {
+      name: "Approve",
+      invalidatesTargetVerified: true,
+      run: (id) => useCanvasStore.getState().resolveHold(id, "approved"),
+    },
+    {
+      name: "I'll do it",
+      invalidatesTargetVerified: true,
+      run: (id) => useCanvasStore.getState().resolveHold(id, "fixed-it"),
+    },
+    {
+      name: "Reject",
+      invalidatesTargetVerified: true,
+      run: (id) => useCanvasStore.getState().resolveHold(id, "rejected"),
+    },
+    {
+      name: "Undo",
+      invalidatesTargetVerified: false,
+      run: (id) => useCanvasStore.getState().undoHoldResolution(id),
+    },
+    {
+      name: "forkFromCp1",
+      invalidatesTargetVerified: false,
+      run: (id) => useCanvasStore.getState().forkFromCp1(id),
+    },
+    {
+      name: "retryFromCp1",
+      invalidatesTargetVerified: true,
+      run: (id) => useCanvasStore.getState().retryFromCp1(id),
+    },
+    {
+      name: "takeOver",
+      invalidatesTargetVerified: true,
+      run: (id) => useCanvasStore.getState().takeOverNode(id),
+    },
+    {
+      name: "handBackFixedIt",
+      invalidatesTargetVerified: true,
+      run: (id) => useCanvasStore.getState().handBackFixedIt(id),
+    },
+    {
+      name: "confirmFieldEdit",
+      invalidatesTargetVerified: false,
+      run: (id) => {
+        const s = useCanvasStore.getState();
+        s.proposeFieldEdit(id, id, "C9", "9.99");
+        const pending = useCanvasStore.getState().pendingActions.at(-1);
+        if (pending) s.confirmOperatorAction(pending.id);
+      },
+    },
+    {
+      name: "togglePause",
+      invalidatesTargetVerified: false,
+      run: (id) => useCanvasStore.getState().togglePauseNode(id),
+    },
+  ];
+
+  const assertCoherence = (snap: ReturnType<typeof getActiveSnapshot>, ctx: string) => {
+    for (const node of snap.nodes) {
+      if (node.status !== "verified") {
+        expect(node.verdictLabel, `${ctx}: non-verified ${node.id} had Verified label`).not.toBe(
+          "Verified",
+        );
+      } else {
+        expect(node.hold?.resolution, `${ctx}: verified ${node.id} has rejected hold`).not.toBe(
+          "rejected",
+        );
+        expect(node.takeover?.active, `${ctx}: verified ${node.id} has active takeover`).not.toBe(
+          true,
+        );
+      }
+    }
+  };
+
+  for (const variant of variants) {
+    for (const t of variant.sampledTimes) {
+      for (const targetId of variant.targets) {
+        for (const action of actions) {
+          useCanvasStore.setState({
+            scenario: variant.scenario,
+            worstCase: variant.worstCase,
+            forkParam: variant.forkParam,
+            timelineT: t,
+            playing: false,
+            nodeOverrides: {},
+            forkGateVerifiedAt: undefined,
+            soylentGateVerifiedAt: undefined,
+            mergeGateVerifiedAt: undefined,
+            nodeGateVerifiedAt: {},
+            pendingActions: [],
+            operatorLog: [],
+          });
+
+          const beforeSnap = getActiveSnapshot();
+          const beforeVerifiedIds = new Set(
+            beforeSnap.nodes
+              .filter((n) => n.status === "verified" || n.verdictLabel === "Verified")
+              .map((n) => n.id),
+          );
+          const beforeTarget = beforeSnap.nodes.find((n) => n.id === targetId);
+          const ctx = `${variant.name} t=${t} ${action.name}(${targetId})`;
+
+          action.run(targetId);
+
+          // No operator action may record any gate timestamp.
+          const st = useCanvasStore.getState();
+          expect(st.forkGateVerifiedAt, `${ctx}: set forkGateVerifiedAt`).toBeUndefined();
+          expect(st.soylentGateVerifiedAt, `${ctx}: set soylentGateVerifiedAt`).toBeUndefined();
+          expect(st.mergeGateVerifiedAt, `${ctx}: set mergeGateVerifiedAt`).toBeUndefined();
+          expect(st.nodeGateVerifiedAt, `${ctx}: set nodeGateVerifiedAt`).toEqual({});
+
+          const afterSnap = getActiveSnapshot();
+          assertCoherence(afterSnap, ctx);
+
+          // 1. No operator action may flip the target or any spawned child to Verified at frozen t.
+          const afterTarget = afterSnap.nodes.find((n) => n.id === targetId);
+          if (
+            afterTarget &&
+            (action.invalidatesTargetVerified || !beforeVerifiedIds.has(targetId))
+          ) {
+            expect(afterTarget.status, `${ctx}: target became/stayed verified`).not.toBe(
+              "verified",
+            );
+            expect(afterTarget.verdictLabel, `${ctx}: target verdictLabel Verified`).not.toBe(
+              "Verified",
+            );
+          }
+
+          // Any newly spawned node (e.g. fork child extract-umbrella-f1 or retry child extract-globex-2)
+          // must never spawn Verified.
+          for (const node of afterSnap.nodes) {
+            if (!beforeSnap.nodes.some((b) => b.id === node.id)) {
+              expect(node.status, `${ctx}: spawned ${node.id} verified`).not.toBe("verified");
+              expect(node.verdictLabel, `${ctx}: spawned ${node.id} Verified label`).not.toBe(
+                "Verified",
+              );
+            }
+          }
+
+          // When unclamping did not jump timelineT (beforeSnap.timelineT === afterSnap.timelineT),
+          // no node at all may newly become Verified.
+          if (beforeSnap.timelineT === afterSnap.timelineT) {
+            for (const node of afterSnap.nodes) {
+              if (!beforeVerifiedIds.has(node.id)) {
+                expect(node.status, `${ctx}: ${node.id} newly verified`).not.toBe("verified");
+                expect(node.verdictLabel, `${ctx}: ${node.id} newly Verified label`).not.toBe(
+                  "Verified",
+                );
+              }
+            }
+          }
+
+          // 2. Scrubbing to any sampled t without playback must never verify the acted-upon target
+          // (or any operator-triggered fork/retry child).
+          for (const scrubT of variant.scrubTimes) {
+            useCanvasStore.getState().setTimelineT(scrubT);
+            const scrubSnap = getActiveSnapshot();
+            assertCoherence(scrubSnap, `${ctx} scrub=${scrubT}`);
+            const scrubTarget = scrubSnap.nodes.find((n) => n.id === targetId);
+            if (scrubTarget && action.invalidatesTargetVerified) {
+              expect(
+                scrubTarget.status,
+                `${ctx} scrub=${scrubT}: target verified without gate`,
+              ).not.toBe("verified");
+              expect(
+                scrubTarget.verdictLabel,
+                `${ctx} scrub=${scrubT}: target Verified label without gate`,
+              ).not.toBe("Verified");
+            }
+            if (action.name === "forkFromCp1" && targetId === "extract-umbrella") {
+              const forkChild = scrubSnap.nodes.find((n) => n.id === "extract-umbrella-f1");
+              if (forkChild) {
+                expect(forkChild.status, `${ctx} scrub=${scrubT}: fork child verified`).not.toBe(
+                  "verified",
+                );
+                expect(
+                  forkChild.verdictLabel,
+                  `${ctx} scrub=${scrubT}: fork child Verified label`,
+                ).not.toBe("Verified");
+              }
+            }
+            if (action.name === "retryFromCp1" && targetId === "extract-globex") {
+              const retryChild = scrubSnap.nodes.find((n) => n.id === "extract-globex-2");
+              if (retryChild) {
+                expect(retryChild.status, `${ctx} scrub=${scrubT}: retry child verified`).not.toBe(
+                  "verified",
+                );
+                expect(
+                  retryChild.verdictLabel,
+                  `${ctx} scrub=${scrubT}: retry child Verified label`,
+                ).not.toBe("Verified");
+              }
+            }
+            // Unused variable guard: verify beforeTarget was sampled cleanly
+            void beforeTarget;
+          }
+        }
+      }
+    }
+  }
+
+  // Confirm constants remain aligned with the scripted timeline milestones.
+  expect(MERGE_GATE_SEC).toBe(54);
+  expect(SOYLENT_GATE_SEC).toBe(46);
+  expect(UMBRELLA_FORK_GATE_SEC).toBe(44);
+}, 15_000);
 
 test("changing layout tokens changes running cards and rendered group cells", async () => {
   vi.resetModules();
