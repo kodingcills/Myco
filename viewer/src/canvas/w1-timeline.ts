@@ -51,6 +51,7 @@ export const CHILD_GAP = tokens.space["6"]; // 24
 export const TIMELINE_DURATION_SEC = 60;
 export const UMBRELLA_FAIL_SEC = 30;
 export const MERGE_HOLD_SEC = 50;
+export const MERGE_GATE_SEC = 54;
 
 export function formatTimelineClock(sec: number): string {
   const clamped = Math.max(0, Math.min(TIMELINE_DURATION_SEC, Math.floor(sec)));
@@ -271,7 +272,10 @@ function applyNodeOverride(node: CanvasNode, ov?: NodeOverride): CanvasNode {
         clicks: ov.takeoverClicks ?? existing.clicks,
         resolvedAs: "fixed-it",
       };
-      if (next.status === "takeover") {
+      if (
+        next.status === "takeover" ||
+        (next.status === "hold" && ov.holdResolution !== "rejected")
+      ) {
         next.status = "running";
       }
     }
@@ -452,6 +456,7 @@ function attentionRank(node: { status: NodeStatus; supersededBy?: string }): num
 
 export interface BuildSnapshotOptions {
   forkParam?: boolean;
+  mergeGateVerifiedAt?: number;
   worstCase?: boolean;
   stageCols?: 1 | 2;
   groupPositions?: Record<string, { x: number; y: number; pinned?: boolean }>;
@@ -1224,12 +1229,11 @@ export function buildW1Snapshot(
     }
   }
 
-  // Layer 2: merge (runs 47..50, holds at 50; gate verifies at 54 ONLY after approval/handback)
+  // Layer 2: merge (runs 47..50, then waits for the recorded gate event)
   const mergeOv = overrides.merge;
-  const mergeApprovedForGate =
-    mergeOv?.holdResolution === "approved" || mergeOv?.takeoverResolvedAs === "fixed-it";
   const mergeStarted = t >= 47 && umbrellaResolved;
-  const mergeGateVerified = t >= 54 && mergeApprovedForGate;
+  const mergeGateAt = options.mergeGateVerifiedAt;
+  const mergeGateVerified = mergeStarted && mergeGateAt !== undefined && t >= mergeGateAt;
   const mergeHoldActive = t >= MERGE_HOLD_SEC && umbrellaResolved && !mergeGateVerified;
 
   let mergeBaseStatus: NodeStatus = "queued";
@@ -1322,8 +1326,8 @@ export function buildW1Snapshot(
           id: "cp2",
           label: "cp2",
           status: mergeGateVerified ? "verified" : "pending",
-          timeOffset: formatTimeOffset(54),
-          atSec: 54,
+          timeOffset: formatTimeOffset(mergeGateAt ?? MERGE_GATE_SEC),
+          atSec: mergeGateAt ?? MERGE_GATE_SEC,
         },
       ],
       elementTree: buildCalcTree("q3-summary", "12 rows", "6.92"),

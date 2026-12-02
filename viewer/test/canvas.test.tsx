@@ -1,13 +1,23 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { beforeEach, expect, test } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import tokens from "../../docs/design/tokens.json" with { type: "json" };
 import { setCanvasFont } from "../src/canvas/canvas-font.ts";
-import { statusStyleFor } from "../src/canvas/canvas-renderer.ts";
-import { LAYOUT_STORAGE_KEY, loadSavedLayout, useCanvasStore } from "../src/canvas/canvas-store.ts";
+import {
+  createCanvasMotionState,
+  renderCanvasWorld,
+  statusStyleFor,
+} from "../src/canvas/canvas-renderer.ts";
+import {
+  getActiveSnapshot,
+  LAYOUT_STORAGE_KEY,
+  loadSavedLayout,
+  useCanvasStore,
+} from "../src/canvas/canvas-store.ts";
 import {
   drawSpreadsheetMockFrame,
   MAX_ACTIVE_STREAMS,
   MOCK_FRAME_LABEL,
+  MockStreamPool,
   selectActiveStreamIds,
 } from "../src/canvas/mock-streams.ts";
 import {
@@ -35,7 +45,10 @@ function createFakeStorage() {
 function createRecordingCanvasCtx() {
   const texts: string[] = [];
   const fonts: string[] = [];
+  const dashedStrokes: string[] = [];
+  const savedDash: boolean[] = [];
   let currentFont = "";
+  let dashed = false;
   const ctx = {
     get font() {
       return currentFont;
@@ -50,8 +63,12 @@ function createRecordingCanvasCtx() {
     globalAlpha: 1,
     textBaseline: "middle",
     textAlign: "left",
-    save() {},
-    restore() {},
+    save() {
+      savedDash.push(dashed);
+    },
+    restore() {
+      dashed = savedDash.pop() ?? false;
+    },
     fillRect() {},
     strokeRect() {},
     beginPath() {},
@@ -60,9 +77,18 @@ function createRecordingCanvasCtx() {
     lineTo() {},
     arcTo() {},
     arc() {},
-    stroke() {},
+    stroke() {
+      if (dashed) dashedStrokes.push(this.strokeStyle);
+    },
     fill() {},
-    setLineDash() {},
+    setLineDash(pattern: number[]) {
+      dashed = pattern.length > 0;
+    },
+    setTransform() {},
+    bezierCurveTo() {},
+    translate() {},
+    scale() {},
+    clip() {},
     measureText(s: string) {
       return { width: s.length * 7 };
     },
@@ -70,7 +96,7 @@ function createRecordingCanvasCtx() {
       texts.push(s);
     },
   } as unknown as CanvasRenderingContext2D;
-  return { ctx, texts, fonts };
+  return { ctx, texts, fonts, dashedStrokes };
 }
 
 beforeEach(() => {
@@ -102,6 +128,7 @@ beforeEach(() => {
     commandMenuOpen: false,
     shortcutsOpen: false,
     nodeOverrides: {},
+    mergeGateVerifiedAt: undefined,
     pendingActions: [],
     operatorLog: [],
   });
@@ -174,7 +201,7 @@ test("W1 timeline is coherent: t=0 queued nodes empty, 0:30 pauses without auto-
     "resolved B3 'Category' via ocr ~ 0.61, expected A3 'Item #'",
   );
 
-  // Final check turns Verified at 0:58 ONLY if merge was approved
+  // Final check turns Verified at 0:58 after the merge gate event.
   const s58Unapproved = buildCanvasSnapshot("w1", 58, {}, {}, false, {}, { forkParam: true });
   expect(s58Unapproved.nodes.find((n) => n.id === "final-check")?.status).toBe("queued");
 
@@ -185,14 +212,14 @@ test("W1 timeline is coherent: t=0 queued nodes empty, 0:30 pauses without auto-
     {},
     false,
     {},
-    { forkParam: true },
+    { forkParam: true, mergeGateVerifiedAt: 54 },
   );
   expect(s58Approved.nodes.find((n) => n.id === "final-check")?.status).toBe("verified");
   expect(s58Approved.assisted).toBe(true);
 });
 
 test("operator decisions (Approve, Reject, I'll do it, Hand back) NEVER set or overwrite gate verdicts at fixed time", () => {
-  const fixedT = 50;
+  const fixedT = 68;
   const base = buildCanvasSnapshot("w1", fixedT, {}, {}, false, {}, { forkParam: true });
   const baseMerge = base.nodes.find((n) => n.id === "merge")!;
   expect(baseMerge.status).toBe("hold");
@@ -268,6 +295,22 @@ test("operator decisions (Approve, Reject, I'll do it, Hand back) NEVER set or o
   expect(fixedItMerge.status).not.toBe("verified");
   expect(fixedItMerge.verdictLabel).toBeUndefined();
 
+  // Handing back the same merge preserves its verdict at the same late snapshot.
+  useCanvasStore.getState().handBackFixedIt("merge");
+  const afterMergeHandBack = buildCanvasSnapshot(
+    "w1",
+    fixedT,
+    useCanvasStore.getState().nodeOverrides,
+    {},
+    false,
+    {},
+    { forkParam: true },
+  );
+  const handedBackMerge = afterMergeHandBack.nodes.find((n) => n.id === "merge")!;
+  expect(handedBackMerge.takeover).toMatchObject({ active: false, resolvedAs: "fixed-it" });
+  expect(handedBackMerge.status).toBe("running");
+  expect(handedBackMerge.verdictLabel).toBeUndefined();
+
   // Hand back on initech takeover at fixed t=30 returns to running — never sets Verified
   useCanvasStore.setState({ nodeOverrides: {} });
   useCanvasStore.getState().handBackFixedIt("extract-initech");
@@ -278,6 +321,68 @@ test("operator decisions (Approve, Reject, I'll do it, Hand back) NEVER set or o
   expect(initech.status).toBe("running");
   expect(initech.status).not.toBe("verified");
   expect(initech.verdictLabel).toBeUndefined();
+});
+
+test("replay records the merge gate event separately from operator resolution and scrubbing", () => {
+  const store = useCanvasStore.getState();
+  store.setForkParam(true);
+  store.setTimelineT(50);
+  store.resolveHold("merge", "approved");
+  store.advancePlayback(53.9, true);
+  const verdict = () => getActiveSnapshot().nodes.find((node) => node.id === "merge")?.verdictLabel;
+  expect(verdict()).toBeUndefined();
+  store.setTimelineT(54);
+  expect(verdict()).toBeUndefined();
+  store.advancePlayback(54.1, true);
+  expect(verdict()).toBe("Verified");
+  store.setTimelineT(54);
+  expect(verdict()).toBeUndefined();
+  store.setTimelineT(58);
+  expect(verdict()).toBe("Verified");
+  store.replayDemo();
+  expect(useCanvasStore.getState().mergeGateVerifiedAt).toBeUndefined();
+});
+
+test("changing layout tokens changes running cards and rendered group cells", async () => {
+  vi.resetModules();
+  vi.doMock("../../docs/design/tokens.json", () => ({
+    default: {
+      ...tokens,
+      layout: {
+        ...tokens.layout,
+        canvasCardWidth: 316,
+        canvasCardHeight: 224,
+        canvasGroupCell: 32,
+      },
+    },
+  }));
+  try {
+    const { buildCanvasSnapshot } = await import("../src/canvas/w1-timeline.ts");
+    const { createCanvasMotionState, nodeDimensions, renderCanvasWorld } = await import(
+      "../src/canvas/canvas-renderer.ts"
+    );
+    const snapshot = buildCanvasSnapshot("w1", 10);
+    const acme = snapshot.nodes.find((node) => node.id === "extract-acme")!;
+    expect(acme.status).toBe("running");
+    expect(nodeDimensions(acme)).toEqual({ w: 316, h: 224 });
+    const { hitBoxes } = renderCanvasWorld({
+      ctx: createRecordingCanvasCtx().ctx,
+      width: 1440,
+      height: 900,
+      dpr: 1,
+      snapshot,
+      camera: { panX: 0, panY: 0, zoom: 0.4 },
+      previewsEnabled: false,
+      nowMs: 0,
+      reducedMotion: true,
+      streamPool: new MockStreamPool(),
+      motionState: createCanvasMotionState(),
+    });
+    expect(hitBoxes.find((box) => box.id === acme.id)).toMatchObject({ w: 32, h: 32 });
+  } finally {
+    vi.doUnmock("../../docs/design/tokens.json");
+    vi.resetModules();
+  }
 });
 
 test("verdict colors are accents only: policy holds, asks, and vision-fallback never use verdict colors", () => {
@@ -295,7 +400,29 @@ test("verdict colors are accents only: policy holds, asks, and vision-fallback n
   expect(statusStyleFor("failed").fg).toBe(tokens.color.verdict.failed.fg);
 });
 
-test("canvas font guard throws below 12px and every mock frame renders MOCK · NOT EVIDENCE", () => {
+test("fork and retry draw neutral lineage connectors", () => {
+  const snapshot = buildCanvasSnapshot("w1", 41, {}, {}, false, {}, { forkParam: true });
+  expect(
+    snapshot.edges.filter((edge) => edge.kind === "fork" || edge.kind === "retry"),
+  ).toHaveLength(2);
+  const { ctx, dashedStrokes } = createRecordingCanvasCtx();
+  renderCanvasWorld({
+    ctx,
+    width: 1440,
+    height: 900,
+    dpr: 1,
+    snapshot,
+    camera: { panX: 0, panY: 0, zoom: 1 },
+    previewsEnabled: false,
+    nowMs: 0,
+    reducedMotion: true,
+    streamPool: new MockStreamPool(),
+    motionState: createCanvasMotionState(),
+  });
+  expect(dashedStrokes).toEqual([tokens.color.border.strong, tokens.color.border.strong]);
+});
+
+test("canvas font guard throws below 12px and mock frames use sentence-case provenance in Source Serif", () => {
   const rec = createRecordingCanvasCtx();
   expect(() => setCanvasFont(rec.ctx, "11px Inter")).toThrow("below 12px floor");
   expect(() => setCanvasFont(rec.ctx, "12px Inter")).not.toThrow();
@@ -305,11 +432,18 @@ test("canvas font guard throws below 12px and every mock frame renders MOCK · N
 
   const detailedRec = createRecordingCanvasCtx();
   drawSpreadsheetMockFrame(detailedRec.ctx, 640, 400, node, 1000, { detailed: true });
+  expect(MOCK_FRAME_LABEL).toBe("Mock · Not evidence");
   expect(detailedRec.texts).toContain(MOCK_FRAME_LABEL);
 
   const thumbRec = createRecordingCanvasCtx();
   drawSpreadsheetMockFrame(thumbRec.ctx, 184, 76, node, 1000, { detailed: false });
   expect(thumbRec.texts).toContain(MOCK_FRAME_LABEL);
+  for (const recorded of [detailedRec, thumbRec]) {
+    expect(recorded.fonts.length).toBeGreaterThan(0);
+    for (const font of recorded.fonts) {
+      expect(font).toMatch(/px "Source Serif 4 Variable", serif$/);
+    }
+  }
 });
 
 test("group layout persistence survives reload and handles missing storage keys", () => {

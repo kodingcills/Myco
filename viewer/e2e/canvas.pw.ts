@@ -299,9 +299,20 @@ test("automated assertions: bounds, font >= 12px serif, zero borders, Reject/Und
       if (![...el.childNodes].some((n) => n.nodeType === 3 && n.textContent?.trim())) return [];
       const cs = getComputedStyle(el);
       const px = Number.parseFloat(cs.fontSize);
-      const hasMono = /mono/i.test(cs.fontFamily);
-      return px < 12 || hasMono
-        ? [{ text: el.textContent?.trim(), fontSize: cs.fontSize, fontFamily: cs.fontFamily }]
+      const text = el.textContent?.trim();
+      const allCaps = /^[^a-z]*[A-Z]{2}[^a-z]*$/.test(text ?? "");
+      return px < 12 ||
+        cs.fontFamily !== '"Source Serif 4 Variable", serif' ||
+        cs.textTransform === "uppercase" ||
+        allCaps
+        ? [
+            {
+              text,
+              fontSize: cs.fontSize,
+              fontFamily: cs.fontFamily,
+              textTransform: cs.textTransform,
+            },
+          ]
         : [];
     });
     return {

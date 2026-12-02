@@ -8,7 +8,12 @@ import type {
   PendingOperatorAction,
   ZoomLevel,
 } from "./types.ts";
-import { buildCanvasSnapshot, TIMELINE_DURATION_SEC, UMBRELLA_FAIL_SEC } from "./w1-timeline.ts";
+import {
+  buildCanvasSnapshot,
+  MERGE_GATE_SEC,
+  TIMELINE_DURATION_SEC,
+  UMBRELLA_FAIL_SEC,
+} from "./w1-timeline.ts";
 
 export const LAYOUT_STORAGE_KEY = "myco-canvas-layout-v2";
 export const GROUP_ZOOM_THRESHOLD = 0.5;
@@ -136,6 +141,7 @@ export interface CanvasStoreState {
   zoomLevel: ZoomLevel;
   activeStreamCount: number;
   nodeOverrides: Record<string, NodeOverride>;
+  mergeGateVerifiedAt?: number;
   pendingActions: PendingOperatorAction[];
   operatorLog: OperatorActLog[];
   fitRequestCount: number;
@@ -146,6 +152,7 @@ export interface CanvasStoreState {
   setWorstCase(enabled: boolean): void;
   setForkParam(enabled: boolean): void;
   setTimelineT(t: number): void;
+  advancePlayback(t: number, umbrellaResolved: boolean): void;
   setPlaying(playing: boolean): void;
   setPreviewsEnabled(enabled: boolean): void;
   setMovableLayout(enabled: boolean): void;
@@ -252,6 +259,20 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
     })),
   setForkParam: (forkParam) => set({ forkParam }),
   setTimelineT: (t) => set({ timelineT: Math.max(0, Math.min(TIMELINE_DURATION_SEC, t)) }),
+  advancePlayback: (t, umbrellaResolved) =>
+    set((s) => {
+      const timelineT = Math.min(TIMELINE_DURATION_SEC, t);
+      const merge = s.nodeOverrides.merge;
+      const mergeResumed =
+        !merge?.takeoverActive &&
+        merge?.holdResolution !== "rejected" &&
+        (merge?.holdResolution === "approved" || merge?.takeoverResolvedAs === "fixed-it");
+      const gateFires = umbrellaResolved && mergeResumed && timelineT >= MERGE_GATE_SEC;
+      return {
+        timelineT,
+        mergeGateVerifiedAt: s.mergeGateVerifiedAt ?? (gateFires ? timelineT : undefined),
+      };
+    }),
   setPlaying: (playing) => set({ playing }),
   setPreviewsEnabled: (previewsEnabled) => set({ previewsEnabled }),
   setMovableLayout: (movableLayout) => {
@@ -362,6 +383,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       focusedNodeId: undefined,
       pixelMode: false,
       nodeOverrides: {},
+      mergeGateVerifiedAt: undefined,
       pendingActions: [],
       operatorLog: [],
       replayCount: s.replayCount + 1,
@@ -550,7 +572,12 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         s.savedPositions,
         s.movableLayout,
         s.expandedGroups,
-        { forkParam: s.forkParam, worstCase: s.worstCase, groupPositions: s.groupPositions },
+        {
+          forkParam: s.forkParam,
+          worstCase: s.worstCase,
+          groupPositions: s.groupPositions,
+          mergeGateVerifiedAt: s.mergeGateVerifiedAt,
+        },
       );
       const node = snap.nodes.find((n) => n.id === nodeId);
       if (!node) return s;
@@ -616,7 +643,12 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         s.savedPositions,
         s.movableLayout,
         s.expandedGroups,
-        { forkParam: s.forkParam, worstCase: s.worstCase, groupPositions: s.groupPositions },
+        {
+          forkParam: s.forkParam,
+          worstCase: s.worstCase,
+          groupPositions: s.groupPositions,
+          mergeGateVerifiedAt: s.mergeGateVerifiedAt,
+        },
       );
       const node = snap.nodes.find((n) => n.id === target.nodeId);
       if (!node) return s;
@@ -709,7 +741,12 @@ export function getActiveSnapshot(): CanvasSnapshot {
     s.savedPositions,
     s.movableLayout,
     s.expandedGroups,
-    { forkParam: s.forkParam, worstCase: s.worstCase, groupPositions: s.groupPositions },
+    {
+      forkParam: s.forkParam,
+      worstCase: s.worstCase,
+      groupPositions: s.groupPositions,
+      mergeGateVerifiedAt: s.mergeGateVerifiedAt,
+    },
   );
 }
 

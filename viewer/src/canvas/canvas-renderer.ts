@@ -782,7 +782,7 @@ export function renderCanvasWorld(params: {
 
       const endY = cp1Y + (childTopY - cp1Y) * progress;
       ctx.save();
-      ctx.strokeStyle = color.verdict.recovered.fg;
+      ctx.strokeStyle = color.border.strong;
       ctx.lineWidth = 1;
       ctx.setLineDash([4, 4]);
       ctx.beginPath();

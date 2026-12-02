@@ -28,6 +28,7 @@ import type { CanvasNode, NodeOverride, NodeStatus, ZoomLevel } from "../../canv
 import {
   buildCanvasSnapshot,
   formatTimelineClock,
+  MERGE_GATE_SEC,
   MERGE_HOLD_SEC,
   TIMELINE_DURATION_SEC,
   UMBRELLA_FAIL_SEC,
@@ -178,6 +179,7 @@ export function CanvasApp() {
   const zoomLevel = useCanvasStore((s) => s.zoomLevel);
   const activeStreamCount = useCanvasStore((s) => s.activeStreamCount);
   const nodeOverrides = useCanvasStore((s) => s.nodeOverrides);
+  const mergeGateVerifiedAt = useCanvasStore((s) => s.mergeGateVerifiedAt);
   const fitRequestCount = useCanvasStore((s) => s.fitRequestCount);
   const cameraPanRequest = useCanvasStore((s) => s.cameraPanRequest);
 
@@ -294,6 +296,7 @@ export function CanvasApp() {
         focusInstant: Boolean(focus),
         pixelMode: Boolean(focus && pixel),
         nodeOverrides: overrides,
+        mergeGateVerifiedAt: fork && safeT >= 58 ? MERGE_GATE_SEC : undefined,
         fitRequestCount: prevStore.fitRequestCount + 1,
       });
       initializedCameraRef.current = false;
@@ -315,7 +318,7 @@ export function CanvasApp() {
         savedPositions,
         movableLayout,
         expandedGroups,
-        { forkParam, worstCase, stageCols, groupPositions },
+        { forkParam, worstCase, stageCols, groupPositions, mergeGateVerifiedAt },
       ),
     [
       scenario,
@@ -328,6 +331,7 @@ export function CanvasApp() {
       worstCase,
       stageCols,
       groupPositions,
+      mergeGateVerifiedAt,
     ],
   );
 
@@ -642,20 +646,19 @@ export function CanvasApp() {
       }
 
       const mOv = store.nodeOverrides.merge;
-      const mergeResolved = Boolean(mOv?.holdResolution);
+      const mergeResolved = Boolean(mOv?.holdResolution || mOv?.takeoverResolvedAs);
       if (!mergeResolved && prevT < MERGE_HOLD_SEC && nextT >= MERGE_HOLD_SEC) {
         store.setTimelineT(MERGE_HOLD_SEC);
         store.setPlaying(false);
         return;
       }
 
+      store.advancePlayback(nextT, umbrellaResolved);
       if (nextT >= TIMELINE_DURATION_SEC) {
-        store.setTimelineT(TIMELINE_DURATION_SEC);
         store.setPlaying(false);
         return;
       }
 
-      store.setTimelineT(nextT);
       raf = requestAnimationFrame(step);
     };
     raf = requestAnimationFrame(step);
