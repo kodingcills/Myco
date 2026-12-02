@@ -73,6 +73,8 @@ import {
 import { guardCapabilityAnalysis as realGuard } from "../../src/capability/analysis-guard.ts";
 import { analyseV, type VBarInput } from "../../src/orchestrate/v-bar.ts";
 import { preregHashOf as vPreregHash } from "../../src/orchestrate/v-prereg.ts";
+import { analyzeTV1 } from "../../src/plugins/byo-v1/analysis.ts";
+import { type TV1Preregistration, tv1PreregSha256 } from "../../src/plugins/byo-v1/prereg.ts";
 import { analyseRPack } from "../../src/recording-eval/analysis.ts";
 import { canonicalSha256 } from "../../src/recording-eval/canonical.ts";
 import { analyzeRecoveryPacks, type RecoveryPack } from "../../src/recovery/analysis.ts";
@@ -89,6 +91,10 @@ import type { RepRow } from "../../src/skills/rep-row.ts";
 import { analyzeIPack, type IPack } from "../../src/state/i-analysis.ts";
 import type { IPrereg } from "../../src/state/prereg.ts";
 import { preregHash as iPreregHash } from "../../src/state/prereg.ts";
+import {
+  LIST_SIZES as T_LIST_SIZES,
+  goodResults as tGoodResults,
+} from "../plugins/t-v1-fixtures.ts";
 import { buildPack } from "../recording-eval/helpers.ts";
 import { CORPUS, FROZEN, mutation, perfectResults } from "../schedule/conformance/fixtures.ts";
 
@@ -952,6 +958,54 @@ function mPinned(p: string): string | null {
   return pinned.find((f) => f.path === p)?.sha256 ?? repoFileSha256(ROOT)(p);
 }
 
+/**
+ * Track T (#1044). Both freezes use the same results schema. Rebuild its five row lists
+ * around the original row objects so W1 sees them by identity. Clear pending rulings in
+ * the fixtures so each case is decided by the rows and markers.
+ */
+const T_LISTS = ["rows", "oracleChecks", "changeChecks", "sandboxProbes", "mutation"] as const;
+function tResults(file: Obj, rows: Obj[]): Obj {
+  const out: Obj = { ...file };
+  let at = 0;
+  for (const name of T_LISTS) {
+    out[name] = rows.slice(at, at + T_LIST_SIZES[name]);
+    at += T_LIST_SIZES[name];
+  }
+  return out;
+}
+function tDriver(version: TV1Preregistration["version"]): Driver {
+  const committed = readJson(`${PREREG_DIR}/${version}/prereg.json`)
+    .preregistration as TV1Preregistration;
+  const prereg = { ...committed, leadRulingPending: [], pending: [] };
+  const hash = tv1PreregSha256(prereg);
+  const analyze = (results: Obj) => analyzeTV1(prereg, hash, results, hash);
+  return {
+    measured: "scripted",
+    make() {
+      const full = tGoodResults(hash, prereg.corpus.manifest.sha256);
+      const file: Obj = {};
+      for (const [k, v] of Object.entries(full))
+        if (!(T_LISTS as readonly string[]).includes(k)) file[k] = v;
+      return { file, rows: T_LISTS.flatMap((name) => full[name] as Obj[]) };
+    },
+    run(file, rows) {
+      const results = tResults(file, rows);
+      const shown = shownBy(
+        () => analyze(results),
+        (r) => r.verdict === "property holds",
+      );
+      return { files: [results], rows, shown };
+    },
+    claimsEvidence: false,
+    controlShown: true,
+    report: (file, rows) =>
+      reportOf(
+        () => analyze(tResults(file, rows)),
+        (r) => ({ refused: false, shown: r.verdict === "property holds", reasons: [...r.codes] }),
+      ),
+  };
+}
+
 /** Every adopting track's driver, by pre-registration directory. */
 const DRIVERS: Readonly<Record<string, Driver>> = {
   "i-v1": I,
@@ -961,6 +1015,8 @@ const DRIVERS: Readonly<Record<string, Driver>> = {
   "p-v1": P,
   "r-v1": R,
   "s-v1": S,
+  "t-v1": tDriver("t-v1"),
+  "t-v2": tDriver("t-v2"),
   "v-v1": V,
   "c-v1": C,
 };
@@ -1234,6 +1290,8 @@ const W5_REFUSED: Readonly<Record<string, Readonly<Record<string, RegExp>>>> = {
   },
   // S analyses every file variant to a report that names SIMULATED_CASE_RESULT (#860 ruling).
   "s-v1": {},
+  "t-v1": {},
+  "t-v2": {},
   "v-v1": { "rows simulated": /^SIMULATED_ROW:V\|.*\| SIMULATED: N row\(s\)/ },
 };
 
