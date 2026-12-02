@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { preregHash as jHash } from "../../src/actions/j-v1-analysis.ts";
+import { cv1FileHash as cHash } from "../../src/agent-checks/c-v1/prereg.ts";
 import { preregHash as pHash } from "../../src/benchmark/cross-app-prereg.ts";
 import {
   checkPreregFreeze,
@@ -27,6 +28,7 @@ import {
   scanPreregFreeze,
 } from "../../src/capability/prereg-freeze.ts";
 import { preregHashOf as vHash } from "../../src/orchestrate/v-prereg.ts";
+import { tv1FileHash as tHash } from "../../src/plugins/byo-v1/prereg.ts";
 import { canonicalSha256 as rHash } from "../../src/recording-eval/canonical.ts";
 import { preregHash as kHash } from "../../src/recovery/prereg.ts";
 import {
@@ -225,6 +227,7 @@ describe("scanPreregFreeze on a throwaway git repository (no real run data exist
 
 /** Each track's own pre-registration hash rule, by pre-registration file. */
 const HASHERS: Record<string, (parsed: unknown) => string> = {
+  "docs/product/capability-prereg/c-v1/prereg.json": cHash,
   "docs/product/capability-prereg/i-v1/prereg.json": iHash,
   "docs/product/capability-prereg/j-v1/prereg.json": jHash,
   "docs/product/capability-prereg/k-v1/prereg.json": (p) => kHash(p as Record<string, unknown>),
@@ -233,6 +236,8 @@ const HASHERS: Record<string, (parsed: unknown) => string> = {
   "docs/product/capability-prereg/r-v1/prereg.json": rHash,
   "docs/product/capability-prereg/s-v1/prereg.json": (p) =>
     sHash((p as SV1PreregFile).preregistration),
+  "docs/product/capability-prereg/t-v1/prereg.json": tHash,
+  "docs/product/capability-prereg/t-v2/prereg.json": tHash,
   "docs/product/capability-prereg/v-v1/prereg.json": vHash,
 };
 
@@ -244,6 +249,8 @@ describe("the real repository", () => {
   });
 
   it("each registered function gives the hash the track itself records", () => {
+    const t2 = readJson("docs/product/capability-prereg/t-v2/prereg.json");
+    expect(tHash(t2)).toBe((t2 as { preregSha256: string }).preregSha256);
     const recorded: Record<string, string> = {
       i: readFileSync(
         join(ROOT, "docs/product/capability-prereg/i-v1/prereg.sha256"),
@@ -257,7 +264,11 @@ describe("the real repository", () => {
         join(ROOT, "docs/product/capability-prereg/r-v1/prereg.sha256"),
         "utf8",
       ).trim(),
+      c: (readJson("docs/product/capability-prereg/c-v1/prereg.json") as { preregSha256: string })
+        .preregSha256,
       s: (readJson("docs/product/capability-prereg/s-v1/prereg.json") as { preregSha256: string })
+        .preregSha256,
+      t: (readJson("docs/product/capability-prereg/t-v1/prereg.json") as { preregSha256: string })
         .preregSha256,
       k: (
         readJson("docs/product/capability-prereg/k-v1/prereg.json") as {
