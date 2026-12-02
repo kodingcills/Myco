@@ -669,7 +669,6 @@ export function renderCanvasWorld(params: {
         const rowCy = sn.y + sDim.h / 2;
         const isHighlighted = sn.id === brushNodeId && brushAlpha > 0.01;
         const isVerified = sn.status === "verified";
-        const isWinner = sn.id === "extract-umbrella-f1";
 
         // Fan-out: inventory -> stage left edge at node's vertical center
         drawCubicEdge(
@@ -695,7 +694,7 @@ export function renderCanvasWorld(params: {
           mergeInX,
           mergeInY,
           isHighlighted
-            ? isWinner || isVerified
+            ? isVerified
               ? color.verdict.verified.fg
               : color.text.primary
             : isVerified

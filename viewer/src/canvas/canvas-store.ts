@@ -10,6 +10,7 @@ import type {
 } from "./types.ts";
 import {
   buildCanvasSnapshot,
+  FINAL_CHECK_GATE_SEC,
   MERGE_GATE_SEC,
   SOYLENT_GATE_SEC,
   TIMELINE_DURATION_SEC,
@@ -146,6 +147,7 @@ export interface CanvasStoreState {
   forkGateVerifiedAt?: number;
   soylentGateVerifiedAt?: number;
   mergeGateVerifiedAt?: number;
+  finalCheckGateVerifiedAt?: number;
   nodeGateVerifiedAt: Record<string, number>;
   pendingActions: PendingOperatorAction[];
   operatorLog: OperatorActLog[];
@@ -263,6 +265,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   forkGateVerifiedAt: undefined,
   soylentGateVerifiedAt: undefined,
   mergeGateVerifiedAt: undefined,
+  finalCheckGateVerifiedAt: undefined,
   nodeGateVerifiedAt: {},
   pendingActions: [],
   operatorLog: [],
@@ -299,6 +302,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         !forkOv?.takeoverActive &&
         timelineT >= UMBRELLA_FORK_GATE_SEC &&
         (umbrellaOv?.forkedAt === undefined || timelineT > umbrellaOv.forkedAt) &&
+        (forkOv?.takeoverStartedAt === undefined || timelineT > forkOv.takeoverStartedAt) &&
         (forkOv?.takeoverHandedBackAt === undefined || timelineT > forkOv.takeoverHandedBackAt);
       const forkGateVerifiedAt = s.forkGateVerifiedAt ?? (forkGateFires ? timelineT : undefined);
 
@@ -308,6 +312,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         !soylentOv?.takeoverActive &&
         timelineT >= SOYLENT_GATE_SEC &&
         (soylentOv?.askAnsweredAt === undefined || timelineT > soylentOv.askAnsweredAt) &&
+        (soylentOv?.takeoverStartedAt === undefined || timelineT > soylentOv.takeoverStartedAt) &&
         (soylentOv?.takeoverHandedBackAt === undefined ||
           timelineT > soylentOv.takeoverHandedBackAt);
       const soylentGateVerifiedAt =
@@ -323,8 +328,34 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         mergeResumed &&
         timelineT >= MERGE_GATE_SEC &&
         (merge?.holdResolvedAt === undefined || timelineT > merge.holdResolvedAt) &&
+        (merge?.takeoverStartedAt === undefined || timelineT > merge.takeoverStartedAt) &&
         (merge?.takeoverHandedBackAt === undefined || timelineT > merge.takeoverHandedBackAt);
       const mergeGateVerifiedAt = s.mergeGateVerifiedAt ?? (mergeGateFires ? timelineT : undefined);
+
+      // Final-check gate requires merge to have ALREADY been verified on an earlier tick
+      // (strictly timelineT > s.mergeGateVerifiedAt) and timelineT >= FINAL_CHECK_GATE_SEC.
+      const finalOv = s.nodeOverrides["final-check"];
+      const priorMergeGateAt = s.mergeGateVerifiedAt;
+      const mergeAlreadyVerified =
+        umbrellaResolved &&
+        mergeResumed &&
+        priorMergeGateAt !== undefined &&
+        timelineT >= priorMergeGateAt &&
+        (merge?.holdResolvedAt === undefined || priorMergeGateAt > merge.holdResolvedAt) &&
+        (merge?.takeoverStartedAt === undefined || priorMergeGateAt > merge.takeoverStartedAt) &&
+        (merge?.takeoverHandedBackAt === undefined ||
+          priorMergeGateAt > merge.takeoverHandedBackAt) &&
+        (merge?.retriedAt === undefined || priorMergeGateAt > merge.retriedAt);
+      const finalCheckGateFires =
+        mergeAlreadyVerified &&
+        !finalOv?.takeoverActive &&
+        timelineT >= FINAL_CHECK_GATE_SEC &&
+        timelineT > priorMergeGateAt &&
+        (finalOv?.takeoverStartedAt === undefined || timelineT > finalOv.takeoverStartedAt) &&
+        (finalOv?.takeoverHandedBackAt === undefined || timelineT > finalOv.takeoverHandedBackAt) &&
+        (finalOv?.retriedAt === undefined || timelineT > finalOv.retriedAt);
+      const finalCheckGateVerifiedAt =
+        s.finalCheckGateVerifiedAt ?? (finalCheckGateFires ? timelineT : undefined);
 
       let nodeGateVerifiedAt = s.nodeGateVerifiedAt;
       const initechOv = s.nodeOverrides["extract-initech"];
@@ -343,6 +374,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         forkGateVerifiedAt,
         soylentGateVerifiedAt,
         mergeGateVerifiedAt,
+        finalCheckGateVerifiedAt,
         nodeGateVerifiedAt,
       };
     }),
@@ -459,6 +491,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       forkGateVerifiedAt: undefined,
       soylentGateVerifiedAt: undefined,
       mergeGateVerifiedAt: undefined,
+      finalCheckGateVerifiedAt: undefined,
       nodeGateVerifiedAt: {},
       pendingActions: [],
       operatorLog: [],
@@ -493,6 +526,8 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         forkGateVerifiedAt: id === "extract-umbrella-f1" ? undefined : s.forkGateVerifiedAt,
         soylentGateVerifiedAt: id === "extract-soylent" ? undefined : s.soylentGateVerifiedAt,
         mergeGateVerifiedAt: id === "merge" ? undefined : s.mergeGateVerifiedAt,
+        finalCheckGateVerifiedAt:
+          id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedAt,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, ...clearedIds),
         playing: id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing,
       };
@@ -542,6 +577,8 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         forkGateVerifiedAt: id === "extract-umbrella-f1" ? undefined : s.forkGateVerifiedAt,
         soylentGateVerifiedAt: id === "extract-soylent" ? undefined : s.soylentGateVerifiedAt,
         mergeGateVerifiedAt: id === "merge" ? undefined : s.mergeGateVerifiedAt,
+        finalCheckGateVerifiedAt:
+          id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedAt,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
         playing: id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing,
       };
@@ -562,6 +599,8 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         forkGateVerifiedAt: id === "extract-umbrella-f1" ? undefined : s.forkGateVerifiedAt,
         soylentGateVerifiedAt: id === "extract-soylent" ? undefined : s.soylentGateVerifiedAt,
         mergeGateVerifiedAt: id === "merge" ? undefined : s.mergeGateVerifiedAt,
+        finalCheckGateVerifiedAt:
+          id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedAt,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
         operatorLog: [
           ...s.operatorLog,
@@ -602,6 +641,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           },
         },
         soylentGateVerifiedAt: id === "extract-soylent" ? undefined : s.soylentGateVerifiedAt,
+        finalCheckGateVerifiedAt: id === "final-check" ? undefined : s.finalCheckGateVerifiedAt,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
         operatorLog: [
           ...s.operatorLog,
@@ -656,6 +696,8 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           [id]: nextOv,
         },
         mergeGateVerifiedAt: id === "merge" ? undefined : s.mergeGateVerifiedAt,
+        finalCheckGateVerifiedAt:
+          id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedAt,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
         operatorLog: [
           ...s.operatorLog,
@@ -691,6 +733,8 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           [id]: nextOv,
         },
         mergeGateVerifiedAt: id === "merge" ? undefined : s.mergeGateVerifiedAt,
+        finalCheckGateVerifiedAt:
+          id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedAt,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
       };
     }),
@@ -710,6 +754,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           forkGateVerifiedAt: s.forkGateVerifiedAt,
           soylentGateVerifiedAt: s.soylentGateVerifiedAt,
           mergeGateVerifiedAt: s.mergeGateVerifiedAt,
+          finalCheckGateVerifiedAt: s.finalCheckGateVerifiedAt,
           nodeGateVerifiedAt: s.nodeGateVerifiedAt,
         },
       );
@@ -784,6 +829,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           forkGateVerifiedAt: s.forkGateVerifiedAt,
           soylentGateVerifiedAt: s.soylentGateVerifiedAt,
           mergeGateVerifiedAt: s.mergeGateVerifiedAt,
+          finalCheckGateVerifiedAt: s.finalCheckGateVerifiedAt,
           nodeGateVerifiedAt: s.nodeGateVerifiedAt,
         },
       );
@@ -885,6 +931,7 @@ export function getActiveSnapshot(): CanvasSnapshot {
       forkGateVerifiedAt: s.forkGateVerifiedAt,
       soylentGateVerifiedAt: s.soylentGateVerifiedAt,
       mergeGateVerifiedAt: s.mergeGateVerifiedAt,
+      finalCheckGateVerifiedAt: s.finalCheckGateVerifiedAt,
       nodeGateVerifiedAt: s.nodeGateVerifiedAt,
     },
   );

@@ -27,6 +27,7 @@ import { MockStreamPool } from "../../canvas/mock-streams.ts";
 import type { CanvasNode, NodeOverride, NodeStatus, ZoomLevel } from "../../canvas/types.ts";
 import {
   buildCanvasSnapshot,
+  FINAL_CHECK_GATE_SEC,
   formatTimelineClock,
   MERGE_GATE_SEC,
   MERGE_HOLD_SEC,
@@ -114,6 +115,7 @@ declare global {
       drainFrameTimes: () => number[];
       getHitBoxes: () => ScreenBox[];
       setTimelineT: (t: number, playing?: boolean) => void;
+      advancePlaybackTo: (t: number) => void;
       openFocusWithOrigin: (nodeId: string) => void;
       triggerMotionState: (
         kind: "verified" | "chipStart",
@@ -184,6 +186,7 @@ export function CanvasApp() {
   const forkGateVerifiedAt = useCanvasStore((s) => s.forkGateVerifiedAt);
   const soylentGateVerifiedAt = useCanvasStore((s) => s.soylentGateVerifiedAt);
   const mergeGateVerifiedAt = useCanvasStore((s) => s.mergeGateVerifiedAt);
+  const finalCheckGateVerifiedAt = useCanvasStore((s) => s.finalCheckGateVerifiedAt);
   const nodeGateVerifiedAt = useCanvasStore((s) => s.nodeGateVerifiedAt);
   const fitRequestCount = useCanvasStore((s) => s.fitRequestCount);
   const cameraPanRequest = useCanvasStore((s) => s.cameraPanRequest);
@@ -303,8 +306,10 @@ export function CanvasApp() {
         nodeOverrides: overrides,
         forkGateVerifiedAt:
           fork && safeT >= UMBRELLA_FORK_GATE_SEC ? UMBRELLA_FORK_GATE_SEC : undefined,
-        soylentGateVerifiedAt: fork && safeT >= 58 ? SOYLENT_GATE_SEC : undefined,
-        mergeGateVerifiedAt: fork && safeT >= 58 ? MERGE_GATE_SEC : undefined,
+        soylentGateVerifiedAt: fork && safeT >= FINAL_CHECK_GATE_SEC ? SOYLENT_GATE_SEC : undefined,
+        mergeGateVerifiedAt: fork && safeT >= FINAL_CHECK_GATE_SEC ? MERGE_GATE_SEC : undefined,
+        finalCheckGateVerifiedAt:
+          fork && safeT >= FINAL_CHECK_GATE_SEC ? FINAL_CHECK_GATE_SEC : undefined,
         nodeGateVerifiedAt: {},
         fitRequestCount: prevStore.fitRequestCount + 1,
       });
@@ -335,6 +340,7 @@ export function CanvasApp() {
           forkGateVerifiedAt,
           soylentGateVerifiedAt,
           mergeGateVerifiedAt,
+          finalCheckGateVerifiedAt,
           nodeGateVerifiedAt,
         },
       ),
@@ -352,6 +358,7 @@ export function CanvasApp() {
       forkGateVerifiedAt,
       soylentGateVerifiedAt,
       mergeGateVerifiedAt,
+      finalCheckGateVerifiedAt,
       nodeGateVerifiedAt,
     ],
   );
@@ -760,6 +767,18 @@ export function CanvasApp() {
       setTimelineT: (t: number, isPlaying = false) => {
         useCanvasStore.getState().setPlaying(isPlaying);
         useCanvasStore.getState().setTimelineT(t);
+      },
+      advancePlaybackTo: (t: number) => {
+        const store = useCanvasStore.getState();
+        const uOv = store.nodeOverrides["extract-umbrella"];
+        const umbrellaResolved = Boolean(
+          store.forkParam ||
+            uOv?.forkedFromCp1 ||
+            uOv?.retriedFromCp1 ||
+            uOv?.takeoverActive ||
+            uOv?.takeoverResolvedAs,
+        );
+        store.advancePlayback(t, umbrellaResolved);
       },
       openFocusWithOrigin: (nodeId: string) => {
         const box = hitBoxesRef.current.find((b) => b.kind === "node" && b.id === nodeId);

@@ -54,6 +54,7 @@ export const UMBRELLA_FORK_GATE_SEC = 44;
 export const SOYLENT_GATE_SEC = 46;
 export const MERGE_HOLD_SEC = 50;
 export const MERGE_GATE_SEC = 54;
+export const FINAL_CHECK_GATE_SEC = 58;
 
 export function formatTimelineClock(sec: number): string {
   const clamped = Math.max(0, Math.min(TIMELINE_DURATION_SEC, Math.floor(sec)));
@@ -520,6 +521,7 @@ export interface BuildSnapshotOptions {
   forkGateVerifiedAt?: number;
   soylentGateVerifiedAt?: number;
   mergeGateVerifiedAt?: number;
+  finalCheckGateVerifiedAt?: number;
   nodeGateVerifiedAt?: Readonly<Record<string, number>>;
   worstCase?: boolean;
   stageCols?: 1 | 2;
@@ -1560,9 +1562,22 @@ export function buildW1Snapshot(
 
   mergeNode = applyNodeOverride(mergeNode, mergeOv, t, mergeGateAt);
 
-  // Layer 3: final check (runs 54..58, verified at 58 ONLY if merge was approved and verified)
-  const finalStarted = t >= 54 && mergeNode.status === "verified";
-  const finalDone = t >= 58 && mergeNode.status === "verified";
+  // Layer 3: final check (starts once merge is verified; verifies ONLY from its own gate event
+  // recorded strictly after mergeGateAt and any operator intervention on final-check).
+  const finalOv = overrides["final-check"];
+  const finalStarted = t >= MERGE_GATE_SEC && mergeNode.status === "verified";
+  const finalGateAt =
+    options.finalCheckGateVerifiedAt ?? options.nodeGateVerifiedAt?.["final-check"];
+  const finalDone =
+    finalStarted &&
+    hasGateEventAtOrBefore(
+      finalGateAt,
+      t,
+      mergeGateAt,
+      finalOv?.takeoverStartedAt,
+      finalOv?.takeoverHandedBackAt,
+      finalOv?.retriedAt,
+    );
   const finalActions = finalStarted
     ? filterActionsByTime(
         [
@@ -1584,8 +1599,8 @@ export function buildW1Snapshot(
           },
           {
             id: "fc-3",
-            atSec: 58,
-            timeOffset: formatTimeOffset(58),
+            atSec: finalGateAt ?? FINAL_CHECK_GATE_SEC,
+            timeOffset: formatTimeOffset(finalGateAt ?? FINAL_CHECK_GATE_SEC),
             label: "emit gate verdict",
             policy: "allow",
             source: "file",
@@ -1629,8 +1644,8 @@ export function buildW1Snapshot(
           id: "cp1",
           label: "cp1",
           status: finalDone ? "verified" : finalStarted ? "running" : "pending",
-          timeOffset: formatTimeOffset(58),
-          atSec: 58,
+          timeOffset: formatTimeOffset(finalGateAt ?? FINAL_CHECK_GATE_SEC),
+          atSec: finalGateAt ?? FINAL_CHECK_GATE_SEC,
         },
       ],
       elementTree: [
@@ -1645,9 +1660,9 @@ export function buildW1Snapshot(
       x: 0,
       y: 0,
     },
-    overrides["final-check"],
+    finalOv,
     t,
-    options.nodeGateVerifiedAt?.["final-check"],
+    finalGateAt,
   );
 
   // Attention-first greedy layout inside `extract ×12` stage frame (2 cols at >=1440, 1 col <1440)

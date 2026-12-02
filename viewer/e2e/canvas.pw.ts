@@ -588,6 +588,135 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   expect(forkAfterScrub.parentH).toBe(156);
   expect(forkAfterScrub.childH).toBe(tokens.layout.canvasCardHeight);
 
+  // 4. Late merge approval at paused t=59: first playback tick at 59.1 verifies merge ONLY,
+  //    leaving final-check Running until its own later gate tick at 59.2.
+  await openCanvas(page, "t=50&fork=1&sel=merge");
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(59, false));
+  await page.waitForTimeout(80);
+  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59.1));
+  await page.waitForTimeout(80);
+  const at591 = await page.evaluate(() => {
+    const boxes = window.__MYCO_CANVAS__?.getHitBoxes() ?? [];
+    return {
+      mergeH: boxes.find((b) => b.kind === "node" && b.id === "merge")?.worldH,
+      finalH: boxes.find((b) => b.kind === "node" && b.id === "final-check")?.worldH,
+    };
+  });
+  expect(at591.mergeH).toBe(tokens.layout.canvasChipHeight);
+  expect(at591.finalH).toBe(tokens.layout.canvasCardHeight);
+
+  await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("final-check"));
+  const finalFocus = page.getByRole("region", { name: "Focus view: final check" });
+  await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Running");
+
+  // Scrubbing forward without playback must keep final-check Running.
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(60, false));
+  await page.waitForTimeout(60);
+  await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Running");
+
+  // Positive control: a subsequent eligible playback tick at 59.2 verifies final-check.
+  await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59.2));
+  await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Verified");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(60);
+  const finalHAfterGate = await page.evaluate(
+    () =>
+      window.__MYCO_CANVAS__?.getHitBoxes().find((b) => b.kind === "node" && b.id === "final-check")
+        ?.worldH,
+  );
+  expect(finalHAfterGate).toBe(tokens.layout.canvasChipHeight);
+
+  // 5. Hovering a still-running extract-umbrella-f1 at paused t=50 paints its fan-in connector
+  //    neutral text.primary (#E6E8EB), while hovering a verified extract-umbrella-f1 paints
+  //    Verified green (#3FB950).
+  const strokePage = await context.newPage();
+  const strokeOffline = checkOffline(strokePage);
+  await strokePage.addInitScript(() => {
+    const strokes: Array<{ strokeStyle: string; lineWidth: number }> = [];
+    (globalThis as Record<string, unknown>).__MYCO_FAN_IN_STROKES__ = strokes;
+    let isBezier = false;
+    const proto = CanvasRenderingContext2D.prototype;
+    const origBeginPath = proto.beginPath;
+    const origBezier = proto.bezierCurveTo;
+    const origStroke = proto.stroke;
+    proto.beginPath = function (...args) {
+      isBezier = false;
+      return origBeginPath.apply(this, args);
+    };
+    proto.bezierCurveTo = function (...args) {
+      isBezier = true;
+      return origBezier.apply(this, args);
+    };
+    proto.stroke = function (this: CanvasRenderingContext2D, path?: Path2D) {
+      if (isBezier && Math.abs(this.lineWidth - 1.75) < 0.05) {
+        strokes.push({ strokeStyle: String(this.strokeStyle), lineWidth: this.lineWidth });
+      }
+      Reflect.apply(origStroke, this, path !== undefined ? [path] : []);
+    };
+  });
+
+  await openCanvas(strokePage, "t=50");
+  await strokePage
+    .locator("[data-canvas-needs-you]")
+    .getByRole("button", { name: "Fork from cp1" })
+    .click();
+  await strokePage.waitForTimeout(100);
+  const runStageBox = await strokePage.locator("[data-canvas-stage]").boundingBox();
+  const runForkBox = await strokePage.evaluate(() =>
+    window.__MYCO_CANVAS__
+      ?.getHitBoxes()
+      .find((b) => b.kind === "node" && b.id === "extract-umbrella-f1"),
+  );
+  expect(runForkBox).toBeDefined();
+  await strokePage.mouse.move(
+    runStageBox!.x + runForkBox!.x + runForkBox!.w / 2,
+    runStageBox!.y + runForkBox!.y + runForkBox!.h / 2,
+  );
+  const runningHoverStrokes = await strokePage.evaluate(async () => {
+    const list = (globalThis as Record<string, unknown>).__MYCO_FAN_IN_STROKES__ as Array<{
+      strokeStyle: string;
+      lineWidth: number;
+    }>;
+    list.length = 0;
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return list.map((s) => s.strokeStyle.toLowerCase());
+  });
+  expect(runningHoverStrokes.length).toBeGreaterThan(0);
+  for (const stroke of runningHoverStrokes) {
+    expect(stroke).toBe(tokens.color.text.primary.toLowerCase());
+    expect(stroke).not.toBe(tokens.color.verdict.verified.fg.toLowerCase());
+  }
+
+  // Positive control: verified extract-umbrella-f1 hover connector paints Verified green.
+  await openCanvas(strokePage, "t=50&fork=1");
+  const verStageBox = await strokePage.locator("[data-canvas-stage]").boundingBox();
+  const verForkBox = await strokePage.evaluate(() =>
+    window.__MYCO_CANVAS__
+      ?.getHitBoxes()
+      .find((b) => b.kind === "node" && b.id === "extract-umbrella-f1"),
+  );
+  expect(verForkBox).toBeDefined();
+  await strokePage.mouse.move(
+    verStageBox!.x + verForkBox!.x + verForkBox!.w / 2,
+    verStageBox!.y + verForkBox!.y + verForkBox!.h / 2,
+  );
+  const verifiedHoverStrokes = await strokePage.evaluate(async () => {
+    const list = (globalThis as Record<string, unknown>).__MYCO_FAN_IN_STROKES__ as Array<{
+      strokeStyle: string;
+      lineWidth: number;
+    }>;
+    list.length = 0;
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return list.map((s) => s.strokeStyle.toLowerCase());
+  });
+  expect(verifiedHoverStrokes.length).toBeGreaterThan(0);
+  for (const stroke of verifiedHoverStrokes) {
+    expect(stroke).toBe(tokens.color.verdict.verified.fg.toLowerCase());
+  }
+  strokeOffline();
+  await strokePage.close();
+
   offline();
   await context.close();
 });
