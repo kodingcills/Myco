@@ -11,7 +11,9 @@
  * `LEAD_RULINGS_954`): (a) the route is the only model route, and the `claude` command is one
  * absolute executable path named `claude`, nothing else; (b) the step budget and the per-task
  * wall clock are at most the ruled cap (`R1_BUDGET_CAP`: 50 steps, 30 minutes), and this trial
- * measures both; (c) the task is one of the two ruled zero-download Impress tasks.
+ * measures both; (c) the task is one of the two ruled zero-download Impress tasks. The model is
+ * the pre-registered R1 model (`R1_MODEL`, #1094): the plan refuses any other id, and the check
+ * refuses a manifest that names one (`MODEL_NOT_PREREGISTERED`).
  *
  * `evaluateOsworldPlumbingRun` first requires the route's own record of the trial (N1): its
  * `claude-code/<runId>/launch.json`, audited by the caller's route audit (src/integrity, passed
@@ -27,9 +29,13 @@
  *      code or `refuted` with its fail code). The code vocabulary and the decision rule are the
  *      Windows plumbing check's (`src/pilot/plumbing.ts`), passed in by the caller because no
  *      module here imports gate code;
- *  (c) `evaluator-scored`: Myco's R1 grader read (`r1-grade.ts`) finds a score OSWorld's own
- *      `env.evaluate()` wrote to `result.txt`, under the pinned harness stamp (pass or fail, never
- *      ungradable).
+ *  (c) `evaluator-scored`: Myco's R1 grader (`r1-grade.ts` `gradeR1Run`) finds a score OSWorld's
+ *      own `env.evaluate()` wrote to `result.txt`, under the run stamp the R1 launcher wrote for
+ *      this trial with the pinned harness (pass or fail, never ungradable).
+ * The run directory is the R1 launcher's (`./launch.ts`, #1091): named by the run id, with the
+ * run stamp and desktop ledger at its root, the route file the runner got as
+ * `--myco_model_route`, and upstream's outputs under `results/` (r1-grade.ts, "One trial's run
+ * directory").
  * A failure is a harness or plumbing problem, never counted. The result and the row it yields
  * carry `plumbing: true`: `analyzePublicR1` refuses them (`PLUMBING_ROW`), and
  * `plumbingRowsError` (src/benchmark/check.ts) refuses them in every benchmark check and pack.
@@ -39,12 +45,20 @@
 import { type Dirent, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { basename, isAbsolute, join, normalize, resolve } from "node:path";
 import { OSWORLD_PIN } from "./pins.ts";
-import { GATED_ARM, LEAD_RULINGS_954, type PublicR1Row, R1_BUDGET_CAP } from "./prereg.ts";
 import {
-  gradeR1Example,
-  type HarnessStamp,
+  GATED_ARM,
+  LEAD_RULINGS_954,
+  type PublicR1Row,
+  R1_BUDGET_CAP,
+  R1_MODEL,
+} from "./prereg.ts";
+import {
+  DESKTOP_LEDGER_FILE,
+  gradeR1Run,
+  ledgerImageDigest,
   type R1ExampleGrade,
-  readExampleFiles,
+  RUN_RESULTS_DIR,
+  RUN_STAMP_FILE,
 } from "./r1-grade.ts";
 
 export const PLUMBING_LABEL = "plumbing, not evidence" as const;
@@ -69,12 +83,16 @@ export const GATE_CHECK_SCHEMA = "myco.pilot.gate-check/1" as const;
 const GATE_API = "myco.gate/v1";
 
 export const MANIFEST_FILE = "plumbing-run.json";
+/** The route file in the run directory, which the launcher passes as `--myco_model_route`. */
 export const ROUTE_FILE = "model-route.json";
 export const META_FILE = "plumbing-meta.json";
-/** The operator's harness stamp for the run (r1-grade.ts `stampHarness`). */
-export const STAMP_FILE = "harness-stamp.json";
-/** The runner's --result_dir, inside the run directory. */
-export const RESULTS_DIR = "results";
+/**
+ * The run stamp the R1 launcher wrote for the trial (#1091: one layout, r1-grade.ts): the
+ * check grades the trial through the R1 grader's own `gradeR1Run`.
+ */
+export const STAMP_FILE = RUN_STAMP_FILE;
+/** The runner's --result_dir, inside the run directory (r1-grade.ts `RUN_RESULTS_DIR`). */
+export const RESULTS_DIR = RUN_RESULTS_DIR;
 /** The route's own records of one trial (myco_claude_code_agent.py): `<dir>/<runId>/...`. */
 export const ROUTE_RECORD_DIR = "claude-code";
 export const ROUTE_LAUNCH_FILE = "launch.json";
@@ -135,23 +153,37 @@ export type OsworldPlumbingPlan =
 
 const json = (v: unknown) => `${JSON.stringify(v, null, 2)}\n`;
 
-/** Plan the one plumbing trial, or say why not. Starts nothing. */
-export function planOsworldPlumbing(input: OsworldPlumbingInput): OsworldPlumbingPlan {
+/** What the $0 model route's file is built from (one trial's run directory, model and budget). */
+export type ModelRouteInput = Pick<
+  OsworldPlumbingInput,
+  "runDir" | "modelId" | "maxSteps" | "claudeCommand" | "turnTimeoutS" | "taskTimeoutS"
+>;
+
+export type ModelRoutePlan =
+  | {
+      /** The route file's exact content (`myco_claude_code_agent.py` `from_route_file`). */
+      readonly content: string;
+      readonly taskTimeoutS: number;
+    }
+  | { readonly refusals: readonly string[] };
+
+/**
+ * The $0 model route's file for one trial, or why not (#1091). The runner patch builds its only
+ * agent from this file (`--myco_model_route`); the plumbing plan and the R1 launcher
+ * (`./launch.ts`) both build it here, so the file is one shape whoever writes it. Its `runDir`
+ * is the trial's run directory: the route writes its own records and the recorder its decisions
+ * there. Starts nothing.
+ */
+export function planModelRoute(input: ModelRouteInput): ModelRoutePlan {
   const refusals: string[] = [];
-  const taskId = input.taskId ?? PLUMBING_DEFAULT_TASK;
-  const domain = Object.hasOwn(OSWORLD_PLUMBING_TASKS, taskId)
-    ? OSWORLD_PLUMBING_TASKS[taskId]
-    : undefined;
-  if (domain === undefined)
-    refusals.push(
-      `task ${taskId} is not a pinned plumbing task (${Object.keys(OSWORLD_PLUMBING_TASKS).join(", ")}): the plumbing trial downloads no asset`,
-    );
   if (!(isAbsolute(input.runDir) && normalize(input.runDir) === input.runDir))
     refusals.push("the run directory must be an absolute, normalised path");
-  if (!NAME.test(input.runPrefix) || !NAME.test(`${input.runPrefix}-${taskId}`))
-    refusals.push("the run prefix must be a plain name");
   if (!/^[A-Za-z0-9._:-]{1,128}$/.test(input.modelId))
     refusals.push("the model id must be a plain id");
+  else if (input.modelId !== R1_MODEL.id)
+    refusals.push(
+      `the model id must be the pre-registered R1 model ${R1_MODEL.id} (lead ruling ${R1_MODEL.ruling}, #1094)`,
+    );
   if (
     !(
       Number.isInteger(input.maxSteps) &&
@@ -188,7 +220,38 @@ export function planOsworldPlumbing(input: OsworldPlumbingInput): OsworldPlumbin
   const timeout = input.turnTimeoutS ?? 900;
   if (!(Number.isInteger(timeout) && timeout >= 1 && timeout <= taskTimeout))
     refusals.push("the turn timeout must be a positive integer within the task wall clock");
-  if (refusals.length > 0 || domain === undefined) return { refusals };
+  if (refusals.length > 0) return { refusals };
+  return {
+    taskTimeoutS: taskTimeout,
+    content: json({
+      schema: MODEL_ROUTE_SCHEMA,
+      route: MODEL_ROUTE,
+      modelId: input.modelId,
+      stepBudget: input.maxSteps,
+      runDir: input.runDir,
+      claudeCommand: claude,
+      turnTimeoutS: timeout,
+      taskTimeoutS: taskTimeout,
+    }),
+  };
+}
+
+/** Plan the one plumbing trial, or say why not. Starts nothing. */
+export function planOsworldPlumbing(input: OsworldPlumbingInput): OsworldPlumbingPlan {
+  const refusals: string[] = [];
+  const taskId = input.taskId ?? PLUMBING_DEFAULT_TASK;
+  const domain = Object.hasOwn(OSWORLD_PLUMBING_TASKS, taskId)
+    ? OSWORLD_PLUMBING_TASKS[taskId]
+    : undefined;
+  if (domain === undefined)
+    refusals.push(
+      `task ${taskId} is not a pinned plumbing task (${Object.keys(OSWORLD_PLUMBING_TASKS).join(", ")}): the plumbing trial downloads no asset`,
+    );
+  if (!NAME.test(input.runPrefix) || !NAME.test(`${input.runPrefix}-${taskId}`))
+    refusals.push("the run prefix must be a plain name");
+  const route = planModelRoute(input);
+  if ("refusals" in route) refusals.push(...route.refusals);
+  if (refusals.length > 0 || domain === undefined || "refusals" in route) return { refusals };
   const runId = `${input.runPrefix}-${taskId}`;
   const manifest: OsworldPlumbingManifest = {
     schema: OSWORLD_PLUMBING_SCHEMA,
@@ -203,7 +266,7 @@ export function planOsworldPlumbing(input: OsworldPlumbingInput): OsworldPlumbin
     modelRoute: MODEL_ROUTE,
     modelId: input.modelId,
     maxSteps: input.maxSteps,
-    taskTimeoutS: taskTimeout,
+    taskTimeoutS: route.taskTimeoutS,
     budget: PLUMBING_BUDGET_STATEMENT,
     rulings: PLUMBING_RULINGS,
   };
@@ -212,16 +275,7 @@ export function planOsworldPlumbing(input: OsworldPlumbingInput): OsworldPlumbin
     files: {
       [MANIFEST_FILE]: json(manifest),
       [META_FILE]: json({ [domain]: [taskId] }),
-      [ROUTE_FILE]: json({
-        schema: MODEL_ROUTE_SCHEMA,
-        route: MODEL_ROUTE,
-        modelId: input.modelId,
-        stepBudget: input.maxSteps,
-        runDir: input.runDir,
-        claudeCommand: claude,
-        turnTimeoutS: timeout,
-        taskTimeoutS: taskTimeout,
-      }),
+      [ROUTE_FILE]: route.content,
     },
   };
 }
@@ -399,6 +453,20 @@ function gateFired(
   return [...codes];
 }
 
+/**
+ * The extra modules a stamp records as staged: its `myco_*.py` names. A pinned staged module
+ * among them (the fleet provider) is still checked against its pin: `importSurfaceProblems`
+ * puts the pinned digest over any the caller supplies.
+ */
+function stampedExtraModules(imports: unknown): Record<string, string> {
+  const staged = (imports as { staged?: unknown } | null)?.staged;
+  if (!staged || typeof staged !== "object" || Array.isArray(staged)) return {};
+  const out: Record<string, string> = {};
+  for (const [name, digest] of Object.entries(staged))
+    if (/^myco_[a-z0-9_]+\.py$/.test(name) && typeof digest === "string") out[name] = digest;
+  return out;
+}
+
 function isManifest(v: unknown): v is OsworldPlumbingManifest {
   const m = v as Record<string, unknown> | null;
   return (
@@ -494,6 +562,7 @@ export function evaluateOsworldPlumbingRun(
       errors.push("TASK_SET_MISMATCH");
     if (manifest.arm !== PLUMBING_ARM) errors.push("ARM_NOT_GATED");
     if (manifest.modelRoute !== MODEL_ROUTE) errors.push("MODEL_ROUTE_NOT_ZERO_COST");
+    if (manifest.modelId !== R1_MODEL.id) errors.push("MODEL_NOT_PREREGISTERED");
     if (!manifest.runId.endsWith(`-${manifest.taskId}`) || !NAME.test(manifest.runId))
       errors.push("RUN_ID_UNBOUND");
     if (
@@ -513,7 +582,9 @@ export function evaluateOsworldPlumbingRun(
   if (readRegular(join(root, "SIMULATED")) !== null) errors.push("SIMULATED_RUN");
   const stampRaw = readJson(join(root, STAMP_FILE));
   const stamp =
-    stampRaw !== null && typeof stampRaw === "object" ? (stampRaw as HarnessStamp) : null;
+    stampRaw !== null && typeof stampRaw === "object" && !Array.isArray(stampRaw)
+      ? (stampRaw as Readonly<Record<string, unknown>>)
+      : null;
   if (stampRaw === null) errors.push("STAMP_MISSING");
   else if (stamp === null) errors.push("STAMP_MALFORMED");
   const examples = exampleDirs(join(root, RESULTS_DIR));
@@ -535,14 +606,22 @@ export function evaluateOsworldPlumbingRun(
     let scored: string[];
     if (stamp === null) scored = ["STAMP_MISSING"];
     else {
-      // Plumbing, never evidence: the pre-registered image digest (#759) is checked on the R1
-      // row path (`gradeR1Run`). Here the stamp's own digest stands in, so the digest's form
-      // and every pinned harness file are still checked, as before #759.
-      grade = gradeR1Example({
+      // #1091: the R1 grader's own read of the launcher's run directory (`gradeR1Run`): the run
+      // stamp bound to this run, task and result path, the desktop ledger bound to that stamp,
+      // every pinned harness file and the import record. Plumbing, never evidence, so two
+      // inputs only the pre-registration fixes for an R1 row stand in: the image digest is the
+      // one digest the ledger records for this stamp (its form, its binding and its being one
+      // digest are still checked), and the extra staged modules (the route and the DONE hook,
+      // `myco_*.py`) are taken as stamped. The pinned staged modules are always checked.
+      const ledger = ledgerImageDigest(
+        readRegular(join(root, DESKTOP_LEDGER_FILE)) ?? null,
+        String(stamp.sha256),
+      );
+      grade = gradeR1Run(root, {
+        runId: manifest.runId,
         taskId: manifest.taskId,
-        stamp,
-        files: readExampleFiles(example),
-        registeredImageDigest: String(stamp.imageDigest),
+        registeredImageDigest: ledger.digest ?? "",
+        extraModules: stampedExtraModules(stamp.imports),
       });
       scored = grade.status === "ungradable" ? [...grade.codes] : [];
     }

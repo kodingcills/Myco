@@ -194,6 +194,15 @@ def no_desktop(_vm_path):
     raise RuntimeError("no desktop in this test: the dump is unavailable")
 
 
+class NoCapture:
+    """Stands in for the runner patch's GuestProfile (#1092): arm gate-before-done binds it and
+    calls the bound capture on each DONE. The gate here is a fake that reads nothing; the real
+    capture is covered in test/benchmark/osworld-profile-capture.test.ts."""
+
+    def bind(self, task_id, run_id, evidence_root):
+        return lambda entry: None
+
+
 def run_arm(arm, turns=TURNS, replies=None, max_steps=15, turn_timeout_s=10, server_env=None,
             name=None, task_timeout_s=1800, init_grace_s=10, blank_from=None, **fake_extra):
     run_dir = fresh_dir("arm-" + (name or arm))
@@ -205,8 +214,10 @@ def run_arm(arm, turns=TURNS, replies=None, max_steps=15, turn_timeout_s=10, ser
                         else (None, None))
     controller = hook.ControllerHandle(no_desktop, "fleet@sha256:" + "a" * 64)
     run_id = "plumb-" + arm
+    if gate_argv is not None:
+        gate_argv = gate_argv + ["--evidence-root", run_dir]
     wrapped = hook.wrap_agent(agent, arm, gate_argv, task_id="ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
-                              run_id=run_id, controller=controller)
+                              run_id=run_id, controller=controller, profile=NoCapture())
     env = FakeEnv(blank_from)
     out = {"error": None}
     try:
@@ -915,7 +926,7 @@ def boom(entry):
 
 
 g = hook.DoneGate(Agent(), "gate-before-done", gate=Gate(), task_id="t", run_id="r",
-                  recorder=boom)
+                  recorder=boom, capture=lambda entry: None)
 try:
     report["unrecorded"] = {"returned": g.predict("x", {})}
 except hook.DecisionNotRecorded as exc:
@@ -933,7 +944,8 @@ except ValueError as exc:
 # N5: DoneGate built directly with no recorder refuses, in every arm, as wrap_agent does.
 report["doneGateWithoutRecorder"] = {}
 for arm in hook.RUNNER_ARMS:
-    kwargs = {"gate": Gate(), "task_id": "t", "run_id": "r"} if arm == "gate-before-done" else {}
+    kwargs = ({"gate": Gate(), "task_id": "t", "run_id": "r", "capture": lambda entry: None}
+              if arm == "gate-before-done" else {})
     if arm in hook.SELF_CHECK_ARMS:
         kwargs["controller"] = hook.ControllerHandle(no_desktop, "img")
     try:
