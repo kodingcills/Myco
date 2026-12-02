@@ -1,0 +1,50 @@
+# gitleaks configuration (TIF-206). The repo's pre-commit hook and CI's `secret scan (gitleaks)`
+# job both load this file from the repository root.
+#
+# It keeps gitleaks' full default rule set and default allowlist (`useDefault`), and adds only the
+# two content-bound allowlists below.
+
+[extend]
+useDefault = true
+
+# #1047 / #1099: eight verified false positives in src/benchmark/upstream/osworld-import-surface.json.
+# Each flagged line maps an OSWorld module path to the 64-hex SHA-256 digest of that file. The
+# rules fire on path words ("token", "credentials", "key", "discord"), not on a credential.
+#
+# The allowlists are bound to content, not position (lead ruling 2026-12-02 00:1xZ). A finding is
+# allowed only when ALL of these hold (condition AND):
+#   - its rule is the listed rule (targetRules);
+#   - its file is exactly that import-surface file (paths);
+#   - its full match text is exactly one of the reviewed `<path tail>": "<digest>"` strings
+#     below, anchored at both ends (regexTarget = "match").
+# Any other value, any other key, any other rule, or the same value in any other file is still
+# reported, on any line, including a new line inserted next to these.
+#
+# If an OSWorld pin bump changes one of these files, its digest changes, and gitleaks reports the
+# new line. Re-review the line and replace the exact string here; never widen a pattern.
+
+[[allowlists]]
+description = "#1047 import-surface digests (generic-api-key): exact path-tail + SHA-256 matches only"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "match"
+paths = ['''^src/benchmark/upstream/osworld-import-surface\.json$''']
+regexes = [
+  '''^chat_completion_token_logprob\.py": "197a4d023da13ca8a6016f44d34093da9f75c644ea2b45c64badcc676998105a"$''',
+  '''^token_count_utils\.py": "845e4b3f9c83ee59e259286c12e53496a4ad15aabcee1df62254bd28183a5ddb"$''',
+  '''^credentials_hosted_provider\.py": "2dd32198c1aa09c81036cc37c5eb5e4b04e52a9f9491358924b531271ee57b00"$''',
+  '''^credentials_local_provider\.py": "8377b0c216a1b44607c948f86b6856556c9a2e0ee78a4ff692872c2a5d93f191"$''',
+  '''^credentials_provider\.py": "990671eed0e7f05cd5d14df535fdbbb634e38052bcc7c3312baee2fec1bc7b6f"$''',
+  '''^check_key_autorepeat\.py": "06f8d3b6bb5da59db0bab2c3bc09ee9f45bbdc9505b8a256b3ad04474ad7d766"$''',
+  '''^test_key_autorepeat\.py": "7f4f04d44b2464f89b98cfe385a6051ea9447d6bf9fce78049268b985f19afa9"$''',
+]
+
+[[allowlists]]
+description = "#1047 import-surface digest (discord-api-token): exact path-tail + SHA-256 match only"
+targetRules = ["discord-api-token"]
+condition = "AND"
+regexTarget = "match"
+paths = ['''^src/benchmark/upstream/osworld-import-surface\.json$''']
+regexes = [
+  '''^discord\.py": "c5cfd9b3ee48546760a765a92927d287013a3e7abf79f35e20ff3264164444a1"$''',
+]
