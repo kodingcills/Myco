@@ -581,6 +581,33 @@ describe("iV2PreregProblems names every way the draft can be wrong", () => {
       (p) => (p.taskSet.source.onMain = false),
       /task set's source must be #818 on branch main, onMain true/,
     ],
+    [
+      "a pinSource with only the first eight characters of the main SHA correct",
+      (p) =>
+        (p.groundTruth.harness.pinSource = p.groundTruth.harness.pinSource.replace(
+          UPSTREAM_MAIN_SHA,
+          UPSTREAM_MAIN_SHA.slice(0, 8) + "0".repeat(32),
+        )),
+      /groundTruth\.harness\.pinSource must cite src\/benchmark\/upstream\/pins\.ts on main at 44ba230ae6a1fa51c5dff8babd51af67a080f40e/,
+    ],
+    [
+      "a readThrough with the bare a0bb77a9 citation appended",
+      (p) => (p.groundTruth.readThrough += " a0bb77a9"),
+      /cite #741 or its branch, which closes/,
+    ],
+    [
+      "an otherwise valid task source with a closed-branch note",
+      (p) => (p.taskSet.source.note = "osworld-r1-harness-rework"),
+      /cite #741 or its branch, which closes/,
+    ],
+    [
+      "the assets ruling text with #741 appended and applied unchanged",
+      (p) => {
+        const ruling = p.leadRulings.resolved.find((r: { id: string }) => r.id === "assets");
+        ruling.ruling += " #741";
+      },
+      /cite #741 or its branch, which closes/,
+    ],
     ["pacing at concurrency 4", (p) => (p.pacing.concurrency = 4), /pacing must copy/],
     [
       "the cost label dropped from the reported cost",
