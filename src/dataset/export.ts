@@ -36,18 +36,8 @@
  * the code and a location (file and JSON path, or candidate index), never the offending
  * value. A dataset is never scorecard evidence (`evidence: false`).
  */
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   DATASET_EXCLUSION_CODES,
   DATASET_MANIFEST_SCHEMA_ID,
@@ -57,6 +47,7 @@ import {
 } from "../../schemas/dataset-export.ts";
 import { validateSchema } from "../../schemas/validate.ts";
 import type { HashLedger } from "../export-guard/provenance.ts";
+import { type OutwardFile, OutwardRefused, writeOutwardTree } from "../leak-guard/serialize.ts";
 import {
   closeEpisode,
   closeRecordFields,
@@ -656,15 +647,18 @@ export function exportDataset(
   const leak = firstLeak(rawOutputs, options.hygiene) ?? firstLeak(outputs, options.hygiene);
   if (leak !== null) throw new ExportRefused("LEAK", leak.where, leak.kind);
 
-  // Write to a sibling temp directory and rename, so a failed write leaves no partial export.
-  const staging = mkdtempSync(join(dirname(options.outDir), `.${basename(options.outDir)}.tmp-`));
+  // Every byte leaves through the shared outward helper (TIF-98): its backstop scans every file,
+  // then it writes to a sibling temp directory and renames, so a failed write leaves no partial
+  // export. The `episodes/` directory is always present, even with no episode in it.
+  const files: OutwardFile[] = outputs.map(([path, bytes]) => ({ path, bytes }));
   try {
-    mkdirSync(join(staging, "episodes"));
-    for (const [name, text] of outputs) writeFileSync(join(staging, name), text, { flag: "wx" });
-    if (existsSync(options.outDir)) throw new ExportRefused("OUT_EXISTS", "outDir");
-    renameSync(staging, options.outDir);
+    writeOutwardTree(options.outDir, files, {
+      onExists: () => new ExportRefused("OUT_EXISTS", "outDir"),
+      directories: ["episodes"],
+    });
   } catch (error) {
-    rmSync(staging, { recursive: true, force: true });
+    if (error instanceof OutwardRefused && error.code === "BACKSTOP")
+      throw new ExportRefused("LEAK", error.path, error.leakClass);
     throw error;
   }
   return { outDir: options.outDir, manifest, excluded };

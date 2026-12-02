@@ -218,6 +218,17 @@ class Decisions(unittest.TestCase):
         ):
             self.assertEqual(pr([f]).mode, "full", f)
 
+    def test_shared_leak_guard_is_tier2(self):
+        # TIF-98 (#816 round 1, V18): the detector, its allowlist and the guard tests are Tier 2.
+        for f in (
+            "src/leak-guard/detect.ts",
+            "src/leak-guard/serialize.ts",
+            "src/leak-guard/scan.ts",
+            "src/leak-guard/allowlist.json",
+            "test/leak-guard/serialize.test.ts",
+        ):
+            self.assertEqual(cp.classify(f), "tier2", f)
+
     def test_unknown_kinds_force_full(self):
         for f in ("tasks/todo-save.yaml", "scripts/vm-lock.sh", "test/fixtures/x.xlsx", "Makefile"):
             self.assertEqual(pr([f]).mode, "full", f)
@@ -286,6 +297,9 @@ SMOKE_PINNED = (
     "test/gate/gate.test.ts",
     "test/integrity/isolation.test.ts",
     "test/oracle-selftest/selftest.test.ts",
+    "test/leak-guard/leak-guard.test.ts",
+    "test/leak-guard/detect.property.test.ts",
+    "test/leak-guard/routing.test.ts",
 )
 
 
@@ -455,6 +469,7 @@ REPO_GUARDS = (
     "test/baseline/probe-directory.test.ts",
     "test/benchmark/independence.test.ts",  # grader independence
     "test/no-home-paths.test.ts",
+    "test/leak-guard/leak-guard.test.ts",  # TIF-98 shared leak guard (tracked files, writers)
     "test/claim-isolation.test.ts",
     "test/baseline/secret-file.test.ts",
     "test/sai/harness.test.ts",

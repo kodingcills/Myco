@@ -1,0 +1,201 @@
+{
+  "$comment": "TIF-98 leak guard allowlist (src/leak-guard/). Applies to TRACKED files only, never to produced outputs. 'accounts' are documented placeholder account names: a home path whose account segment is one of these is not a leak. 'files' skip whole leak classes in one file. Every entry needs a reason, and an entry that no longer suppresses anything fails the guard (stale). Do not add an entry to get a red guard green: fix the leak. Generic CI/sandbox accounts (user, runner, ubuntu, agent) are deliberately NOT account-level entries, because a real leak of a CI or cloud-sandbox checkout path uses exactly those names; they are file-scoped instead.",
+  "accounts": [
+    {
+      "account": "myco",
+      "reason": "The trial VM's own guest account (Windows C:\\Users\\myco, Linux /home/myco), created by agent/bootstrap and runtime/guest; never a host account."
+    },
+    {
+      "account": "x",
+      "reason": "Single-letter placeholder account in test inputs and doc examples of a home path."
+    },
+    {
+      "account": "op",
+      "reason": "Placeholder operator account in scheduler/session-info tests and docs/schedule examples."
+    },
+    {
+      "account": "someone",
+      "reason": "Placeholder account in tests that plant a home path to prove a scrubber or refusal."
+    },
+    {
+      "account": "me",
+      "reason": "Placeholder account in shell-tool and episode clean tests (planted home paths)."
+    },
+    {
+      "account": "episode-tester",
+      "reason": "The fixed fake host account test/episode/helpers.ts plants so episode tests never depend on the machine."
+    },
+    {
+      "account": "planted",
+      "reason": "Planted fake account in test/skills/record-markers.test.ts (the leak it must refuse)."
+    },
+    {
+      "account": "bob",
+      "reason": "Conventional placeholder account in src/dataset/hygiene.ts comments (backslash home-root examples)."
+    },
+    {
+      "account": "alice",
+      "reason": "Conventional placeholder account in src/dataset/hygiene.ts comments and handoff tests."
+    },
+    {
+      "account": "Public",
+      "reason": "Windows' built-in shared profile C:\\Users\\Public (the SAI fixture drop folder); not a person's account."
+    },
+    {
+      "account": "First Last",
+      "reason": "The placeholder full name of #553's probe corpus (a spaced Windows profile folder), quoted in the export allowlist comments, docs/data/episode-format.md and their tests."
+    },
+    {
+      "account": "name",
+      "reason": "Placeholder account in src/proof/backstop.ts comments (a rootless backslash home path example)."
+    },
+    {
+      "account": "a",
+      "reason": "Single-letter placeholder account in src/proof/backstop.ts comments (mixed-separator and \\\\?\\ home path examples)."
+    },
+    {
+      "account": "Alice Zqplant",
+      "reason": "Synthetic spaced full name (zq prefix) in src/proof/backstop.ts comments, from a verifier probe of the path backstop."
+    },
+    {
+      "account": "Jo Smith",
+      "reason": "Synthetic spaced account the track U allowlist test plants (assembled at runtime) to prove a path field and a key are refused."
+    },
+    {
+      "account": "Qzfirst Qzlast",
+      "reason": "Synthetic spaced full name (qz prefix) the Q bundle allowlist test plants to prove free text is digested."
+    },
+    {
+      "account": "qzjdoe",
+      "reason": "Synthetic account (qz prefix) in test/proof/allowlist.test.ts, a digest input."
+    },
+    {
+      "account": "zqjdoe",
+      "reason": "Synthetic account (zq prefix) in test/proof/episode-ref.test.ts, a planted host path the episode reference must refuse."
+    },
+    {
+      "account": "jsmith",
+      "reason": "Conventional placeholder account in Q bundle tests (hashed-form digest inputs, a path-like value the closed vocabulary refuses)."
+    },
+    {
+      "account": "zqmariela",
+      "reason": "Synthetic account (zq prefix) the mocked os module returns in test/proof/host-merge-mocked.test.ts."
+    },
+    {
+      "account": "zqfake",
+      "reason": "Synthetic account (zq prefix) of a fake identity context in test/proof/host-merge-mocked.test.ts."
+    },
+    {
+      "account": "zqfakeacct",
+      "reason": "Synthetic account (zq prefix) of a fake identity context in test/proof/host-merge.test.ts."
+    },
+    {
+      "account": "zqhomeuser",
+      "reason": "Synthetic account (zq prefix) of a fake identity context in test/proof/identity.test.ts."
+    },
+    {
+      "account": "zqx",
+      "reason": "Synthetic account (zq prefix) in test/proof/identity.test.ts, a home path the shapes-only guard must flag."
+    },
+    {
+      "account": "secret",
+      "reason": "Placeholder account in test/recovery/tools.test.ts error messages (a planted unreadable path)."
+    },
+    {
+      "account": "u",
+      "reason": "Single-letter placeholder desktop account in state-server and violation-checker tests (window titles and document paths on the desktop)."
+    }
+  ],
+  "files": [
+    {
+      "file": "docs/research/eval-frameworks.md",
+      "classes": ["home-path"],
+      "reason": "Quotes OSWorld task JSON verbatim; OSWorld's VM account is literally named 'user', under the POSIX home root."
+    },
+    {
+      "file": "docs/baseline/screenshot-agent.md",
+      "classes": ["home-path"],
+      "reason": "Quotes OSWorld's task paths (VM account 'user') to explain why those tasks need their own image."
+    },
+    {
+      "file": "docs/coordination/m1-state.md",
+      "classes": ["home-path"],
+      "reason": "Same OSWorld task-path quote (VM account 'user') as docs/baseline/screenshot-agent.md (post-M1 benchmark note)."
+    },
+    {
+      "file": "docs/env/dogfood-runtime-runbook.md",
+      "classes": ["home-path"],
+      "reason": "Example read_root under the 'ubuntu' account of a stock Ubuntu cloud image, in a runtime API call."
+    },
+    {
+      "file": "test/baseline/hcu-shell/shell-tool.test.ts",
+      "classes": ["home-path"],
+      "reason": "Desktop-side document paths under the desktop's own 'agent' account that the shell tool must accept; not a host account."
+    },
+    {
+      "file": "test/benchmark/check.test.ts",
+      "classes": ["home-path"],
+      "reason": "A planted harness-fault detail (a CI 'runner' home path) the benchmark check must accept as text."
+    },
+    {
+      "file": "docs/research/experiments/fleet-first-numbers-2026-11-27/Dockerfile",
+      "classes": ["home-path"],
+      "reason": "The experiment container's own 'user' account (WORKDIR in the image); not a host account."
+    },
+    {
+      "file": "docs/research/experiments/fleet-first-numbers-2026-11-27/start.sh",
+      "classes": ["home-path"],
+      "reason": "Writes the seed file under the same container 'user' account as the experiment's Dockerfile."
+    },
+    {
+      "file": "test/dataset/path-fuzz.ts",
+      "classes": ["home-path"],
+      "reason": "Path fuzzer for track U: plants a CI 'runner' workspace path around a generated account; the file exists to contain planted paths."
+    },
+    {
+      "file": "test/episode/path-fuzz.ts",
+      "classes": ["home-path"],
+      "reason": "Path fuzzer for the episode export (same corpus as test/dataset/path-fuzz.ts): planted CI 'runner' workspace paths."
+    },
+    {
+      "file": "test/proof/path-fuzz.ts",
+      "classes": ["home-path"],
+      "reason": "Path fuzzer for Q bundles (same corpus as test/dataset/path-fuzz.ts): planted CI 'runner' workspace paths."
+    },
+    {
+      "file": "test/dataset/probe-corpus.ts",
+      "classes": ["home-path"],
+      "reason": "#553's probe corpus for track U: planted home paths in every spelling, built from generated names; the file exists to contain them."
+    },
+    {
+      "file": "test/episode/probe-corpus.ts",
+      "classes": ["home-path"],
+      "reason": "#553's probe corpus for the episode export: planted home paths in every spelling, built from generated names."
+    },
+    {
+      "file": "test/proof/probe-corpus.ts",
+      "classes": ["home-path"],
+      "reason": "#553's probe corpus for Q bundles: planted home paths in every spelling, built from generated names."
+    },
+    {
+      "file": "test/plugins/protocol.test.ts",
+      "classes": ["home-path"],
+      "reason": "A planted path under the generic 'user' account that the plugin protocol must refuse as a free-text code."
+    },
+    {
+      "file": "test/state/state-scope.test.ts",
+      "classes": ["home-path"],
+      "reason": "A vault path under the desktop's own 'agent' account that the state scope must refuse; not a host account."
+    },
+    {
+      "file": "test/proof/identity-words.test.ts",
+      "classes": ["home-path", "hostname"],
+      "reason": "Host identity tables for the shared identity rule: CI and cloud default accounts and hosts (runner, ubuntu, Owner, admin) and a synthetic Mac host shape; the test exists to contain them."
+    },
+    {
+      "file": "test/proof/host-merge-mocked.test.ts",
+      "classes": ["hostname"],
+      "reason": "A synthetic Mac host shape (zq prefix) the mocked os module returns, to prove host merging."
+    }
+  ]
+}

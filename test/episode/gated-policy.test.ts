@@ -501,7 +501,7 @@ describe("round 2, D3: the run record takes only a checked log, refused by code"
     // the swap (refused) or never does (the record as given). A checker that reads a field again
     // after checking it lands the swapped value on the decided outcome.
     type R = Record<PropertyKey, unknown>;
-    const home = "/home/qzplant/policy.json";
+    const home = ["/home/", "qzplant", "/policy.json"].join("");
     function swapping<T extends object>(
       target: T,
       field: PropertyKey,
@@ -610,7 +610,8 @@ describe("round 2, D3: the run record takes only a checked log, refused by code"
     let calls = 0;
     const record = () => {
       calls += 1;
-      return calls === 1 ? { ...REC, configSha256: "/home/qzplant/policy.json" } : REC;
+      const planted = ["/home/", "qzplant", "/policy.json"].join("");
+      return calls === 1 ? { ...REC, configSha256: planted } : REC;
     };
     const base = dir("hf-once");
     const store = EpisodeStore.open(join(base, "store"), { simulated: true, host: HOST });

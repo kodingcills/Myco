@@ -53,18 +53,9 @@
  *
  * Refusals are `ProofExportError("PROOF_OUT")` with a structural message: never a path.
  */
-import {
-  closeSync,
-  fstatSync,
-  lstatSync,
-  openSync,
-  readlinkSync,
-  realpathSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { OutwardRefused, replaceOutwardFile } from "../leak-guard/serialize.ts";
 import { ProofExportError } from "./bundle.ts";
 
 const fail = (code: string, message: string): never => {
@@ -251,36 +242,6 @@ function assertTargetOutside(target: string, roots: readonly string[], code: str
     if (isInside(target, root)) fail(code, "the output path is inside an input directory");
 }
 
-/** The real path of the directory holding `path`, or `undefined` when it cannot be resolved. */
-function realDirOf(path: string): string | undefined {
-  try {
-    return realpathSync.native(dirname(path));
-  } catch {
-    return undefined;
-  }
-}
-
-/** Whether `path` (not followed) is now the file this call created: same device and inode. */
-function isCreated(path: string, created: { dev: number; ino: number }): boolean {
-  try {
-    const st = lstatSync(path);
-    return st.isFile() && st.dev === created.dev && st.ino === created.ino;
-  } catch {
-    // Gone, or no longer reachable at this path.
-    return false;
-  }
-}
-
-/** Remove `path` only while it is still the file this call created (same device and inode). */
-function unlinkIfCreated(path: string, created: { dev: number; ino: number }): void {
-  if (!isCreated(path, created)) return;
-  try {
-    unlinkSync(path);
-  } catch {
-    // Gone in the meantime: nothing this call may remove is there.
-  }
-}
-
 /**
  * Write `text` to `out` through a temporary file in the real directory of `out`'s resolved target
  * and a rename onto that target (see the header). `roots` are the command's input directories:
@@ -294,6 +255,11 @@ function unlinkIfCreated(path: string, created: { dev: number; ino: number }): v
  * directory and from the path it was created through, only while it is still the file this call
  * created. A temporary file that neither path reaches any more is left where it is (see LIMIT in
  * the header).
+ *
+ * The temporary file, its confirmed real directory, the rename and the cleanup are the shared
+ * outward helper's (`replaceOutwardFile`, TIF-98), whose backstop scans every byte first (a
+ * finding refuses and nothing is written). The #793 re-check runs in its `beforeRename` hook:
+ * nothing but the rename follows it.
  */
 export function replaceFile(
   out: string,
@@ -303,41 +269,22 @@ export function replaceFile(
 ): void {
   const target = resolveOut(out, code);
   assertTargetOutside(target, roots, code);
-  const base = `.${parse(target).base}.${process.pid}.tmp`;
-  const temp = join(dirname(target), base);
-  // Only an entry this call created is removed: a file or symlink already at the temporary name
-  // (which made the exclusive create fail) is left alone (round 1, N2), and so is a different
-  // file found at the temporary name later (its device and inode are compared first).
-  let created: { dev: number; ino: number } | undefined;
-  let tempDir: string | undefined;
   try {
-    const fd = openSync(temp, "wx");
-    try {
-      const st = fstatSync(fd);
-      created = { dev: st.dev, ino: st.ino };
-      // The real directory counts only when the file found there by name is the file just
-      // created: a path swapped between the create and this lookup is not taken for the file's
-      // directory. An unconfirmed directory stays `undefined`, and the re-check refuses it.
-      const dir = realDirOf(temp);
-      if (dir !== undefined && isCreated(join(dir, base), created)) tempDir = dir;
-      writeFileSync(fd, text);
-    } finally {
-      closeSync(fd);
-    }
-    // The pre-rename re-check (#793): nothing but the rename follows it.
-    if (resolveOut(out, code) !== target) fail(code, "the output path changed during the write");
-    assertTargetOutside(target, roots, code);
-    if (tempDir === undefined)
-      throw new ProofExportError(code, "the temporary file's directory cannot be confirmed");
-    for (const root of roots)
-      if (isInside(tempDir, root)) fail(code, "the output path is inside an input directory");
-    renameSync(temp, target);
-    created = undefined;
-  } finally {
-    if (created !== undefined) {
-      if (tempDir !== undefined) unlinkIfCreated(join(tempDir, base), created);
-      unlinkIfCreated(temp, created);
-    }
+    replaceOutwardFile(target, text, {
+      beforeRename: (tempDir) => {
+        if (resolveOut(out, code) !== target)
+          fail(code, "the output path changed during the write");
+        assertTargetOutside(target, roots, code);
+        if (tempDir === undefined)
+          throw new ProofExportError(code, "the temporary file's directory cannot be confirmed");
+        for (const root of roots)
+          if (isInside(tempDir, root)) fail(code, "the output path is inside an input directory");
+      },
+    });
+  } catch (e) {
+    if (e instanceof OutwardRefused && e.code === "BACKSTOP")
+      fail(code, `the output carries a ${e.leakClass} (outward backstop)`);
+    throw e;
   }
 }
 
