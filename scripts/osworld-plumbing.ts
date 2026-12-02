@@ -16,6 +16,12 @@
  * R1 model (`R1_MODEL` in src/benchmark/upstream/prereg.ts, #1094): `--model` defaults to it, and
  * any other id is refused.
  *
+ * The trial itself is started by the R1 operator command, `npx tsx scripts/r1-launch.ts ...
+ * --arm gate-before-done --provider myco-fleet --plumbing` (#1097), which calls the R1 launcher
+ * (src/benchmark/upstream/launch.ts `launchR1Trial`, `plumbing: true`). The launcher writes the
+ * same plan files into the trial's run directory with the run stamp (#1091): `check --run-dir`
+ * takes that directory, `<results root>/<run id>`. `plan` is a dry plan of those files only.
+ *
  * `check` evaluates the directory from its recorded files (`evaluateOsworldPlumbingRun`, with
  * the Windows plumbing check's gate code vocabulary and decision rule and the route launch audit
  * from src/integrity/osworld-shim.ts) and prints one PASS/FAIL line per property plus the steps
