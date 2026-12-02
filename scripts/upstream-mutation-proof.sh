@@ -670,6 +670,16 @@ run_mutant C6-cli-rewrites-the-route "$C" '{ turnTimeoutS: Number(v.turnTimeoutS
 run_mutant C7-cli-accepts-another-provider "$C" '  if (v.provider !== MYCO_FLEET.provider) return null;' '' "$TC"
 run_mutant C8-patch-imports-a-module-no-launch-stages "$GP" '+import shlex' '+import shlex
 +import myco_missing_runner_module  # mutant: a module no launch stages' "$TE" "the launcher's, route's"
+
+# #1094: the pre-registered R1 model (lead ruling 2026-12-01T21:15Z), claude-sonnet-5-5, pinned
+# in the record, the plumbing plan and check, the plumbing CLI and the launcher.
+run_mutant MP1-prereg-model-unchecked "$P" '    prereg.model !== R1_MODEL.id ||' '' "$TP"
+run_mutant MP2-prereg-says-pending "$J" '"model": "claude-sonnet-5-5",' '"model": "PENDING: the exact Claude model id",' "$TP"
+run_mutant MP3-stale-model-pending-accepted "$P" '    out.push("STALE_MODEL_PENDING");' '    void 0;' "$TP"
+run_mutant MP4-plan-accepts-other-model "$PL" '  else if (input.modelId !== R1_MODEL.id)' '  else if (false)' "$TPL"
+run_mutant MP5-check-accepts-other-model "$PL" 'if (manifest.modelId !== R1_MODEL.id) errors.push("MODEL_NOT_PREREGISTERED");' '' "$TPL"
+run_mutant MP6-cli-default-not-the-r1-model scripts/osworld-plumbing.ts 'option(rest, "--model") ?? R1_MODEL.id' 'option(rest, "--model") ?? ""' "$TPL"
+run_mutant MP7-launcher-accepts-other-model "$L" 'if (opts.model !== R1_MODEL.id) throw new LaunchError("MODEL_NOT_PREREGISTERED");' '' "$TL"
 fi
 
 echo "R3 launcher controls"
@@ -684,7 +694,8 @@ run_mutant R3-no-profile-module "$C" '  "src/osworld-route/myco_profile_capture.
 run_mutant R3-no-evidence-directory "$SEAM" 'os.makedirs(evidence, exist_ok=True)
 ' '' "$TC" 'launches the fake runner process once' 'a capture needs an existing absolute evidence root'
 run_mutant R3-missing-imported-symbol "$GP" 'from myco_claude_code_agent import ClaudeCodeAgent as' 'from myco_claude_code_agent import NoSuchExport as' "$TC" 'launches the fake runner process once' 'Runner imports failed: from myco_claude_code_agent import NoSuchExport'
-if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts; then
+
+if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts scripts/osworld-plumbing.ts; then
   echo "FILES LEFT MODIFIED"
   survived=1
 fi

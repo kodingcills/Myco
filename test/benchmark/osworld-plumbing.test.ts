@@ -16,7 +16,15 @@
  *  - the run is refused as a whole when it is not one plumbing trial of a pinned task;
  *  - plumbing rows are refused by the R1 analysis and by every benchmark check and pack.
  */
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -46,7 +54,7 @@ import {
   ROUTE_RECORD_DIR,
   STAMP_FILE,
 } from "../../src/benchmark/upstream/plumbing.ts";
-import { analyzePublicR1, R1_BUDGET_CAP } from "../../src/benchmark/upstream/prereg.ts";
+import { analyzePublicR1, R1_BUDGET_CAP, R1_MODEL } from "../../src/benchmark/upstream/prereg.ts";
 import { DESKTOP_LEDGER_FILE } from "../../src/benchmark/upstream/r1-grade.ts";
 import {
   auditOsworldRouteRecord,
@@ -82,7 +90,7 @@ const VERIFIED = check("verified", true, ["ORACLE_PASS"], 2);
 const CLAUDE = "/opt/claude/bin/claude";
 const PLAN_INPUT = {
   runPrefix: "plumb",
-  modelId: "claude-opus-5-5",
+  modelId: "claude-sonnet-5-5",
   maxSteps: 15,
   claudeCommand: CLAUDE,
 };
@@ -91,7 +99,7 @@ const PLAN_INPUT = {
 function launchRecord(dir: string, over: Record<string, unknown> = {}): Record<string, unknown> {
   const l = osworldRouteLaunch({
     runId: RUN,
-    modelId: "claude-opus-5-5",
+    modelId: "claude-sonnet-5-5",
     stepBudget: 15,
     configDir: join(dir, ROUTE_RECORD_DIR, RUN),
     python: "/usr/bin/python3",
@@ -158,7 +166,7 @@ function runDir(spec: RunSpec = {}): string {
     writeFileSync(join(dir, MANIFEST_FILE), JSON.stringify({ ...plan.manifest, ...spec.manifest }));
   const example = join(
     dir,
-    "results/claude_computer_use/screenshot/claude-opus-5-5/libreoffice_impress",
+    "results/claude_computer_use/screenshot/claude-sonnet-5-5/libreoffice_impress",
     spec.exampleTask ?? TASK,
   );
   mkdirSync(example, { recursive: true });
@@ -192,7 +200,7 @@ function runDir(spec: RunSpec = {}): string {
       runId: RUN,
       taskId: TASK,
       arm: "gate-before-done",
-      model: "claude-opus-5-5",
+      model: R1_MODEL.id,
       domain: "libreoffice_impress",
       ...(spec.stamp ? { edit: spec.stamp } : {}),
     });
@@ -253,7 +261,7 @@ describe("the plumbing plan: exactly one pinned public task, labelled plumbing, 
     expect(JSON.parse(plan.files[ROUTE_FILE] as string)).toEqual({
       schema: "myco.osworld.model-route/1",
       route: OSWORLD_ROUTE,
-      modelId: "claude-opus-5-5",
+      modelId: "claude-sonnet-5-5",
       stepBudget: 15,
       runDir: dir,
       claudeCommand: CLAUDE,
@@ -288,7 +296,7 @@ describe("the plumbing plan: exactly one pinned public task, labelled plumbing, 
     const base = {
       runDir: "/runs/p",
       runPrefix: "plumb",
-      modelId: "m",
+      modelId: R1_MODEL.id,
       maxSteps: 10,
       claudeCommand: CLAUDE,
     };
@@ -305,6 +313,11 @@ describe("the plumbing plan: exactly one pinned public task, labelled plumbing, 
     expect(refused({ runDir: "/runs/../p" })).toMatch(/absolute, normalised/);
     expect(refused({ runPrefix: "a b" })).toMatch(/run prefix/);
     expect(refused({ modelId: "--dangerously-skip-permissions x" })).toMatch(/model id/);
+    // #1094: only the pre-registered R1 model, claude-sonnet-5-5; any other plain id is refused.
+    for (const modelId of ["claude-opus-5-5", "claude-haiku-5-5", "claude-sonnet-5-5-x", "m"])
+      expect(refused({ modelId }), modelId).toBe(
+        "the model id must be the pre-registered R1 model claude-sonnet-5-5 (lead ruling 2026-12-01T21:15Z, #1094)",
+      );
     expect(R1_BUDGET_CAP).toEqual({ maxSteps: 50, taskWallClockS: 1800 });
     for (const maxSteps of [0, 51, 100, 1.5, Number.NaN])
       expect(refused({ maxSteps })).toMatch(
@@ -348,7 +361,7 @@ describe("the plumbing plan: exactly one pinned public task, labelled plumbing, 
       "--run-prefix",
       "plumb",
       "--model",
-      "claude-opus-5-5",
+      "claude-sonnet-5-5",
       "--max-steps",
       "15",
       "--claude",
@@ -390,6 +403,27 @@ describe("the plumbing plan: exactly one pinned public task, labelled plumbing, 
         () => {},
       ),
     ).toBe(2);
+    // #1094: without --model the launcher reads the pre-registered R1 model; another is refused.
+    const noModel = join(work, "cli-nomodel");
+    const withoutModel = [...args.slice(0, 2), noModel, ...args.slice(3, 5), ...args.slice(7)];
+    expect(withoutModel).not.toContain("--model");
+    expect(runOsworldPlumbingCli(withoutModel, () => {})).toBe(0);
+    expect(JSON.parse(readFileSync(join(noModel, ROUTE_FILE), "utf8")).modelId).toBe(
+      "claude-sonnet-5-5",
+    );
+    expect(JSON.parse(readFileSync(join(noModel, MANIFEST_FILE), "utf8")).modelId).toBe(
+      "claude-sonnet-5-5",
+    );
+    const otherOut: string[] = [];
+    const otherDir = join(work, "cli-othermodel");
+    expect(
+      runOsworldPlumbingCli(
+        [...args.slice(0, 2), otherDir, ...args.slice(3, 6), "claude-opus-5-5", ...args.slice(7)],
+        (s) => otherOut.push(s),
+      ),
+    ).toBe(2);
+    expect(otherOut.join("")).toMatch(/REFUSED: .*pre-registered R1 model claude-sonnet-5-5/);
+    expect(existsSync(otherDir)).toBe(false);
     const again: string[] = [];
     expect(runOsworldPlumbingCli(args, (s) => again.push(s))).toBe(2);
     expect(again.join("")).toMatch(/not empty/);
@@ -714,6 +748,17 @@ describe("the plumbing check shows (a), (b) and (c) from recorded fields only (#
     expect(
       errors({ manifest: { modelRoute: "anthropic-api" as unknown as typeof OSWORLD_ROUTE } }),
     ).toEqual(["MODEL_ROUTE_NOT_ZERO_COST"]);
+    // #1094: a manifest on any model but the pre-registered R1 model is refused, even when the
+    // route's launch record is bound to that same model.
+    expect(
+      errors({
+        manifest: { modelId: "claude-opus-5-5" },
+        launch: { modelId: "claude-opus-5-5" },
+      }),
+    ).toContain("MODEL_NOT_PREREGISTERED");
+    expect(errors({ manifest: { modelId: "claude-opus-5-5" } })).toContain(
+      "MODEL_NOT_PREREGISTERED",
+    );
     expect(errors({ manifest: { osworldCommit: "f".repeat(40) } })).toEqual(["TASK_SET_MISMATCH"]);
     expect(errors({ extraExample: true })).toEqual(["NOT_ONE_TRIAL"]);
     expect(errors({ exampleTask: "2cd43775-7085-45d8-89fa-9e35c0a915cf" })).toEqual([

@@ -14,7 +14,8 @@
  * (`plumbing.ts` `planModelRoute`, bound to this run directory, model and step budget) and
  * passes it as `--myco_model_route`, which the patch requires. It starts nothing else.
  *
- * Before anything starts, the launcher:
+ * Before anything starts, the launcher refuses any model but the pre-registered R1 model
+ * (`R1_MODEL`, #1094), then:
  *  - reads the OSWorld checkout's commit and hashes every pinned harness file in it (the
  *    patched runner, `lib_run_single.py` with the task loop, the provider registry and the
  *    controllers) and every Myco fleet file (the provider and the image files), exactly the
@@ -69,7 +70,7 @@ import {
   planOsworldPlumbing,
   ROUTE_FILE,
 } from "./plumbing.ts";
-import { R1_ARMS } from "./prereg.ts";
+import { R1_ARMS, R1_MODEL } from "./prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
   IMPORT_LAYOUT,
@@ -250,6 +251,9 @@ export function launchR1Trial(
   if (!SEGMENT.test(opts.runPrefix)) throw new LaunchError("RUN_PREFIX_INVALID");
   if (!SEGMENT.test(opts.taskId)) throw new LaunchError("TASK_ID_INVALID");
   if (!SEGMENT.test(opts.model)) throw new LaunchError("MODEL_INVALID");
+  // #1094: every arm runs on the pre-registered R1 model; any other is refused before anything
+  // starts.
+  if (opts.model !== R1_MODEL.id) throw new LaunchError("MODEL_NOT_PREREGISTERED");
   if (!Number.isInteger(opts.maxSteps) || opts.maxSteps < 1)
     throw new LaunchError("MAX_STEPS_INVALID");
   if (!IMAGE_REF.test(opts.imageRef)) throw new LaunchError("IMAGE_NOT_DIGEST_PINNED");

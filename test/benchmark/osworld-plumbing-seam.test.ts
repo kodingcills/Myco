@@ -23,6 +23,7 @@ import {
   PLUMBING_DEFAULT_TASK,
   planOsworldPlumbing,
 } from "../../src/benchmark/upstream/plumbing.ts";
+import { R1_MODEL } from "../../src/benchmark/upstream/prereg.ts";
 import { writePinnedRunStamp } from "./upstream-fixture.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
@@ -36,7 +37,7 @@ function seam(scenario: "pass" | "never-connected") {
   const plan = planOsworldPlumbing({
     runDir: dir,
     runPrefix: "plumb",
-    modelId: "claude-opus-5-5",
+    modelId: R1_MODEL.id,
     maxSteps: 15,
     claudeCommand: join(dir, "bin", "claude"),
     turnTimeoutS: 20,

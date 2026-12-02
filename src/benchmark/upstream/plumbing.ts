@@ -11,7 +11,9 @@
  * `LEAD_RULINGS_954`): (a) the route is the only model route, and the `claude` command is one
  * absolute executable path named `claude`, nothing else; (b) the step budget and the per-task
  * wall clock are at most the ruled cap (`R1_BUDGET_CAP`: 50 steps, 30 minutes), and this trial
- * measures both; (c) the task is one of the two ruled zero-download Impress tasks.
+ * measures both; (c) the task is one of the two ruled zero-download Impress tasks. The model is
+ * the pre-registered R1 model (`R1_MODEL`, #1094): the plan refuses any other id, and the check
+ * refuses a manifest that names one (`MODEL_NOT_PREREGISTERED`).
  *
  * `evaluateOsworldPlumbingRun` first requires the route's own record of the trial (N1): its
  * `claude-code/<runId>/launch.json`, audited by the caller's route audit (src/integrity, passed
@@ -43,7 +45,13 @@
 import { type Dirent, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { basename, isAbsolute, join, normalize, resolve } from "node:path";
 import { OSWORLD_PIN } from "./pins.ts";
-import { GATED_ARM, LEAD_RULINGS_954, type PublicR1Row, R1_BUDGET_CAP } from "./prereg.ts";
+import {
+  GATED_ARM,
+  LEAD_RULINGS_954,
+  type PublicR1Row,
+  R1_BUDGET_CAP,
+  R1_MODEL,
+} from "./prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
   gradeR1Run,
@@ -172,6 +180,10 @@ export function planModelRoute(input: ModelRouteInput): ModelRoutePlan {
     refusals.push("the run directory must be an absolute, normalised path");
   if (!/^[A-Za-z0-9._:-]{1,128}$/.test(input.modelId))
     refusals.push("the model id must be a plain id");
+  else if (input.modelId !== R1_MODEL.id)
+    refusals.push(
+      `the model id must be the pre-registered R1 model ${R1_MODEL.id} (lead ruling ${R1_MODEL.ruling}, #1094)`,
+    );
   if (
     !(
       Number.isInteger(input.maxSteps) &&
@@ -550,6 +562,7 @@ export function evaluateOsworldPlumbingRun(
       errors.push("TASK_SET_MISMATCH");
     if (manifest.arm !== PLUMBING_ARM) errors.push("ARM_NOT_GATED");
     if (manifest.modelRoute !== MODEL_ROUTE) errors.push("MODEL_ROUTE_NOT_ZERO_COST");
+    if (manifest.modelId !== R1_MODEL.id) errors.push("MODEL_NOT_PREREGISTERED");
     if (!manifest.runId.endsWith(`-${manifest.taskId}`) || !NAME.test(manifest.runId))
       errors.push("RUN_ID_UNBOUND");
     if (

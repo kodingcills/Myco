@@ -32,6 +32,7 @@ import {
   evaluateOsworldPlumbingRun,
   PLUMBING_DEFAULT_TASK,
 } from "../../src/benchmark/upstream/plumbing.ts";
+import { R1_MODEL } from "../../src/benchmark/upstream/prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
   DESKTOP_LEDGER_SCHEMA,
@@ -43,7 +44,7 @@ import { pinnedImports, pinnedStamp } from "./upstream-fixture.ts";
 
 export const ROOT = resolve(import.meta.dirname, "..", "..");
 export const TASK = PLUMBING_DEFAULT_TASK;
-export const MODEL = "claude-opus-5-5";
+export const MODEL = R1_MODEL.id;
 export const REGISTERED = `sha256:${"b".repeat(64)}`;
 export const IMAGE_REF = `myco-osworld-desktop@sha256:${"a".repeat(64)}`;
 

@@ -1,8 +1,8 @@
 /**
  * The Linux OSWorld public path's one-trial plumbing mode (#954 item 3). PLUMBING, NOT EVIDENCE.
  *
- *   npx tsx scripts/osworld-plumbing.ts plan --run-dir DIR --run-prefix P --model M --max-steps N
- *                                            --claude /ABS/PATH/claude [--task ID]
+ *   npx tsx scripts/osworld-plumbing.ts plan --run-dir DIR --run-prefix P --max-steps N
+ *                                            --claude /ABS/PATH/claude [--model M] [--task ID]
  *                                            [--task-timeout SECONDS]
  *   npx tsx scripts/osworld-plumbing.ts check --run-dir DIR
  *
@@ -12,7 +12,9 @@
  * rulings (a) to (e) on #954 (2026-11-30, comment 7278713346): the route is the only model route
  * (the runner patch builds it from the route file), `--claude` is exactly one absolute executable
  * path named `claude` (no arguments, no `env` prefix, no `--settings`), and `--max-steps` and
- * `--task-timeout` are at most the ruled cap (50 steps, 1800 s).
+ * `--task-timeout` are at most the ruled cap (50 steps, 1800 s). The model is the pre-registered
+ * R1 model (`R1_MODEL` in src/benchmark/upstream/prereg.ts, #1094): `--model` defaults to it, and
+ * any other id is refused.
  *
  * The trial itself is started by the R1 operator command, `npx tsx scripts/r1-launch.ts ...
  * --arm gate-before-done --provider myco-fleet --plumbing` (#1097), which calls the R1 launcher
@@ -37,6 +39,7 @@ import {
   type PlumbingRouteAudit,
   planOsworldPlumbing,
 } from "../src/benchmark/upstream/plumbing.ts";
+import { R1_MODEL } from "../src/benchmark/upstream/prereg.ts";
 import { REASON_CODES } from "../src/gate/api.ts";
 import { auditOsworldRouteRecord } from "../src/integrity/osworld-shim.ts";
 import { gateDecisionCodes } from "../src/pilot/plumbing.ts";
@@ -76,7 +79,8 @@ export function runOsworldPlumbingCli(
   const plan = planOsworldPlumbing({
     runDir,
     runPrefix: option(rest, "--run-prefix") ?? "",
-    modelId: option(rest, "--model") ?? "",
+    // #1094: the pre-registered R1 model unless --model is given; the plan refuses any other.
+    modelId: option(rest, "--model") ?? R1_MODEL.id,
     maxSteps: Number(option(rest, "--max-steps")),
     claudeCommand: option(rest, "--claude") ?? "",
     ...(task !== undefined ? { taskId: task } : {}),

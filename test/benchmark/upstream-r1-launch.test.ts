@@ -44,6 +44,7 @@ import {
   OSWORLD_PIN,
 } from "../../src/benchmark/upstream/pins.ts";
 import { ROUTE_FILE } from "../../src/benchmark/upstream/plumbing.ts";
+import { R1_MODEL } from "../../src/benchmark/upstream/prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
   DESKTOP_LEDGER_SCHEMA,
@@ -73,7 +74,8 @@ const tmp = (prefix: string) => {
 const REGISTERED = `sha256:${"b".repeat(64)}`;
 const OTHER = `sha256:${"c".repeat(64)}`;
 const IMAGE_REF = `myco-osworld-desktop@sha256:${"a".repeat(64)}`;
-const MODEL = "model-x";
+/** The pre-registered R1 model (#1094); the launcher refuses any other. */
+const MODEL = R1_MODEL.id;
 const CLAUDE = "/opt/claude/bin/claude";
 
 /** A synthetic OSWorld checkout at the pinned commit: every harness file present, NOT pinned bytes. */
@@ -165,7 +167,8 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
       runId: "r1-a-task-1",
       taskId: "task-1",
       arm: "no-gate",
-      resultTxt: "claude_computer_use/screenshot/model-x/libreoffice_calc/task-1/result.txt",
+      resultTxt:
+        "claude_computer_use/screenshot/claude-sonnet-5-5/libreoffice_calc/task-1/result.txt",
     });
     expect(s.sha256).toBe(runStampSha256(s));
     // The harness digests are those of the checkout's actual bytes (not the pins), and the
@@ -319,6 +322,9 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
     expect(refused({ arm: "self-check-rules" })).toBe("ARM_NOT_REGISTERED");
     expect(refused({ runPrefix: "../x" })).toBe("RUN_PREFIX_INVALID");
     expect(refused({ model: "a/b" })).toBe("MODEL_INVALID");
+    // #1094: only the pre-registered R1 model, claude-sonnet-5-5, launches; any other is refused.
+    for (const model of ["claude-opus-5-5", "claude-haiku-5-5", "model-x"])
+      expect(refused({ model }), model).toBe("MODEL_NOT_PREREGISTERED");
     expect(refused({ maxSteps: 0 })).toBe("MAX_STEPS_INVALID");
     // #1091: the route file the runner needs is refused as the plumbing plan refuses it (one
     // absolute `claude`, the ruled 50-step and 1800 s cap), and a plumbing trial needs the
@@ -554,10 +560,10 @@ describe("gradeR1Run grades a trial only from the stamp its launch wrote (#745)"
 
   it("reads result.txt only at the path the stamp names, which must be upstream's path for the task", () => {
     for (const bad of [
-      "claude_computer_use/screenshot/model-x/libreoffice_calc/task-2/result.txt",
-      "claude_computer_use/screenshot/model-x/../../result.txt",
-      "pyautogui/screenshot/model-x/libreoffice_calc/task-1/result.txt",
-      "claude_computer_use/screenshot/model-x/libreoffice_calc/task-1/score.txt",
+      "claude_computer_use/screenshot/claude-sonnet-5-5/libreoffice_calc/task-2/result.txt",
+      "claude_computer_use/screenshot/claude-sonnet-5-5/../../result.txt",
+      "pyautogui/screenshot/claude-sonnet-5-5/libreoffice_calc/task-1/result.txt",
+      "claude_computer_use/screenshot/claude-sonnet-5-5/libreoffice_calc/task-1/score.txt",
       "result.txt",
     ]) {
       const r = pinnedRun(tmp("r1-run-"));
@@ -578,9 +584,9 @@ describe("gradeR1Run grades a trial only from the stamp its launch wrote (#745)"
       "claude_computer_use/screenshot/../libreoffice_calc/task-1/result.txt",
       "claude_computer_use/screenshot/./libreoffice_calc/task-1/result.txt",
       "claude_computer_use/screenshot//libreoffice_calc/task-1/result.txt",
-      "claude_computer_use/screenshot/model-x/../task-1/result.txt",
-      "claude_computer_use/screenshot/model-x/./task-1/result.txt",
-      "claude_computer_use/screenshot/model-x//task-1/result.txt",
+      "claude_computer_use/screenshot/claude-sonnet-5-5/../task-1/result.txt",
+      "claude_computer_use/screenshot/claude-sonnet-5-5/./task-1/result.txt",
+      "claude_computer_use/screenshot/claude-sonnet-5-5//task-1/result.txt",
     ]) {
       const r = pinnedRun(tmp("r1-run-"));
       const planted = join(r.runDir, RUN_RESULTS_DIR, bad);
