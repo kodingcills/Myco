@@ -6,12 +6,19 @@
 # finds the AT-SPI bus already up and registers its GTK3 UI on it.
 set -eu
 export DISPLAY=:0
+# pyscreeze (the controller's /screenshot) uses scrot only on a session that says x11 (#1090).
+export XDG_SESSION_TYPE=x11
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-user}"
 mkdir -p "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
 
-# 1. X server at OSWorld's default screen size.
-Xvfb :0 -screen 0 1920x1080x24 -nolisten tcp -noreset >/tmp/xvfb.log 2>&1 &
+# 1. X server at OSWorld's default screen size, with this container's own MIT-MAGIC-COOKIE-1
+# (#1090). python3-xlib 0.15 (pyautogui's display) refuses to connect without an Xauthority file,
+# so the controller exited at `import pyautogui`. The cookie is made here, per container, never
+# in the image; every X client below, and the controller with all it starts, reads XAUTHORITY.
+export XAUTHORITY=/home/user/.Xauthority
+xauth -q -f "$XAUTHORITY" add :0 MIT-MAGIC-COOKIE-1 "$(mcookie)"
+Xvfb :0 -screen 0 1920x1080x24 -auth "$XAUTHORITY" -nolisten tcp -noreset >/tmp/xvfb.log 2>&1 &
 i=0
 until xdpyinfo -display :0 >/dev/null 2>&1; do
   i=$((i + 1)); [ "$i" -gt 600 ] && { echo "MYCO_FLEET_X_NOT_READY" >&2; exit 1; }

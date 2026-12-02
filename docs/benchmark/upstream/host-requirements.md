@@ -21,6 +21,17 @@ What runs:
   PyAutoGUI 0.9.54 and python3-xlib 0.15 (hash-pinned), and OSWorld's own
   `desktop_env/server` at the pin, byte-verified and run unmodified on guest port 5000.
   A fresh container per task is the reset (no snapshots). Ports are published on 127.0.0.1 only.
+- **X authority and session type (#1090).** python3-xlib 0.15 refuses to open the display
+  without `~/.Xauthority`, so a container without one exits at the controller's
+  `import pyautogui` and every trial fails at `env.reset`. The image ships
+  `/home/user/.Xauthority` empty, owned by `user`, mode 0600. `start.sh` writes a fresh
+  MIT-MAGIC-COOKIE-1 into it per container and starts Xvfb with `-auth` on that file (still
+  `-nolisten tcp`), so an X client without the cookie is refused. `XAUTHORITY` names that one
+  file for the controller, everything it starts, and `docker exec`. `XDG_SESSION_TYPE=x11`, as
+  OSWorld's GNOME X11 session sets it, makes pyscreeze take the controller's screenshots with
+  scrot; without it `/screenshot` raises. CI's `fleet image` job builds the image and needs
+  `/screenshot` and `/accessibility` to answer within 90 s of `docker run`
+  (`test/benchmark/osworld-fleet-image.test.ts`; locally they answered in about 2 s).
 - **On the host:** OSWorld's standard Claude runner (`scripts/python/run_multienv_claude.py`)
   with the documented patches (gate hook, `myco-fleet` provider choice, provider registration),
   OSWorld's host-side Python requirements at the pin, the docker CLI, and
@@ -155,11 +166,12 @@ until the gap is closed or the lead rules on it.
 
 ## 3. Network and egress (both environments)
 
-- **Model API:** the runner calls the Anthropic API (or Bedrock or Vertex) through
-  `mm_agents/anthropic/utils.py`, so it needs an API key or cloud credentials. This conflicts
-  with M2's $0-API rule (Claude Ultra plan) and is the pending ruling `model-access`. Under
-  the secret rules, any key is loaded from a file at the point of use and never passed in
-  argv or the environment of a Myco process. The parity harness uses no model.
+- **Model API:** none. Lead ruling (a) on #954 (2026-11-30, comment 7278713346): the stock
+  runner's `AnthropicAgent`, which calls the Anthropic API (or Bedrock or Vertex) through
+  `mm_agents/anthropic/utils.py`, never runs. The patched runner builds the $0 route instead
+  (`gate-hook.md`, "The $0 model route"): headless Claude Code on the Ultra plan, which reaches
+  the model through Claude Code's own subscription login and is never given an API key or
+  cloud credentials. The parity harness uses no model.
 - **Fleet image build:** `github.com` (OSWorld at the pin, for the controller server), the
   Ubuntu apt archive and PyPI (hash-pinned). The reference image needs `huggingface.co`
   (12.29 GB), only after the OK.

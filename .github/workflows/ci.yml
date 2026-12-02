@@ -966,3 +966,34 @@ jobs:
           MYCO_UPSTREAM_OSWORLD: ${{ runner.temp }}/osworld
           MYCO_UPSTREAM_REQUIRED: "1"
         run: pnpm exec vitest run test/benchmark/upstream-r1-grade.test.ts test/benchmark/osworld-gate-hook.test.ts test/benchmark/osworld-fleet.test.ts
+
+  # #1090: the Myco fleet desktop image, built from src/benchmark/upstream/fleet exactly as the
+  # coordinator builds it, then one container started as the myco-fleet provider starts it. The
+  # test needs OSWorld's controller to answer /screenshot and /accessibility within its stated
+  # deadline, and the X server to refuse a client without the container's cookie. Must not skip
+  # (MYCO_FLEET_SMOKE_REQUIRED). No model, no task, no OSWorld VM image. Not required; skipped
+  # only for a docs-only plan.
+  fleet-image:
+    name: fleet image (build, controller answers)
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.mode != 'docs') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install pnpm
+        run: npm install -g pnpm@10
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build the fleet desktop image
+        run: docker build -t myco-osworld-desktop:ci src/benchmark/upstream/fleet
+      - name: OSWorld's controller answers /screenshot and /accessibility (must not skip)
+        env:
+          MYCO_FLEET_SMOKE_IMAGE: myco-osworld-desktop:ci
+          MYCO_FLEET_SMOKE_REQUIRED: "1"
+        run: pnpm exec vitest run test/benchmark/osworld-fleet-image.test.ts

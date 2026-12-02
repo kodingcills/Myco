@@ -89,21 +89,36 @@ The pinned runner constructs `AnthropicAgent` inline and passes it straight to
 changing upstream code. This repository vendors and modifies no upstream code. The change
 is therefore recorded as a patch,
 [`src/gate-hooks/osworld/run_multienv_claude.gate.patch`](../../../src/gate-hooks/osworld/run_multienv_claude.gate.patch),
-to be applied to a pinned checkout only when a run is approved. It makes five changes to
+to be applied to a pinned checkout only when a run is approved. It makes six changes to
 `scripts/python/run_multienv_claude.py`:
 
 0. **Provider choice.** `--provider_name` also accepts `myco-fleet`, the Myco Linux fleet
    provider every arm uses (14:05Z ruling).
-1. **Imports.** It imports `RUNNER_ARMS`, `ControllerHandle` and `wrap_agent` from
-   `myco_done_gate` (with the hook's directory on `PYTHONPATH`), and `shlex`. Since round 4 it
-   no longer imports upstream's `PythonController`.
-2. **Flags.** It adds three: `--myco_arm` (required; one of the three arms or the ablation
+1. **Imports.** It removes `from mm_agents.anthropic import AnthropicAgent`. It imports
+   `ClaudeCodeAgent` from `myco_claude_code_agent` (the $0 route) and `RUNNER_ARMS`,
+   `ControllerHandle` and `wrap_agent` from `myco_done_gate` (with `src/osworld-route` and
+   the hook's directory on `PYTHONPATH`), and `shlex`. Since round 4 it no longer imports
+   upstream's `PythonController`.
+2. **Flags.** It adds four: `--myco_arm` (required; one of the three arms or the ablation
    `self-check-rules`), `--myco_gate_cmd` (the operator's gate server command; `{taskId}` and
-   `{runId}` are filled in per task) and `--myco_run_prefix` (required).
-3. **Wrapping.** Inside the per-task loop, `lib_run_single.run_single_example(agent, ...)`
+   `{runId}` are filled in per task), `--myco_run_prefix` (required) and `--myco_model_route`
+   (required; the route file the plumbing plan writes).
+3. **The model route (lead ruling (a), 2026-11-30, #954 comment 7278713346).** The $0 headless
+   Claude Code route is the only model route, and OSWorld's stock `AnthropicAgent`, which uses
+   the paid API, must never run. The patch deletes the runner's start-up API sample call
+   (`validate_model_support`, which builds an Anthropic client and calls the API) and the
+   `AnthropicAgent(...)` construction, and builds the agent with
+   `MycoClaudeCodeAgent.from_route_file(args.myco_model_route)`. `wrap_agent` refuses any agent
+   whose class does not name the route (`STOCK_AGENT_REFUSED`), so a stock agent cannot run
+   even if a patch built one.
+4. **Wrapping.** Inside the per-task loop, `lib_run_single.run_single_example(agent, ...)`
    becomes `run_single_example(myco_wrap_agent(agent, args.myco_arm, ...,
+   profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm),
    controller=MycoControllerHandle(env.provider.get_ip_address, env.path_to_vm)), ...)`.
-4. **Hugging Face asset pin (#1021).** It imports `install_fetch_guard` and `pin_example`
+   `MycoGuestProfile` is imported from `myco_profile_capture` (`src/osworld-route`); it is the
+   arm (b) state capture's source (#1092, "The capture" below), kept by arm `gate-before-done`
+   only.
+5. **Hugging Face asset pin (#1021).** It imports `install_fetch_guard` and `pin_example`
    from `hf_asset_pin` (`src/benchmark/upstream/hf_asset_pin.py`, with that directory on
    `PYTHONPATH`) and installs the fetch guard once, at import. Inside the per-task `try`, just
    before `run_single_example`, `example = myco_pin_hf_assets(example)` rewrites every
@@ -117,6 +132,17 @@ to be applied to a pinned checkout only when a run is approved. It makes five ch
    caller gives (`Session.request`) and the prepared request (`Session.send`), so it judges
    the exact URL `requests` sends, for the first hop and every redirect hop. The task JSONs on disk are not edited. The gate and the hook never see the
    pin; this change is independent of them.
+
+The paid client cannot be reached, failing closed (ruling (a)):
+
+- the route and the hook run every arm's scenario under an import trap that refuses the
+  Anthropic SDK and OSWorld's stock agent package; no import is ever attempted
+  (`test/benchmark/osworld-claude-code.test.ts`);
+- `wrap_agent` refuses a stock agent in every arm before its `predict` can run;
+- against a fresh pinned clone, the patched runner imports neither the Anthropic SDK nor
+  `mm_agents.anthropic`, names no `AnthropicAgent` or `validate_model_support`, and builds
+  the route (`test/benchmark/upstream-r1-grade.test.ts`, which also shows the unpatched
+  runner does all three).
 
 **What the hook gets (lead ruling 18:11Z, B2, and exception ruling 2026-11-29 00:19Z).** The
 round-2 patch passed `controller=lambda: env.controller`. That lambda closed over `env`, so a
@@ -206,7 +232,7 @@ route that runs a command on the desktop.
 Nothing else changes: not the environment, not the controller, not the loop, not the
 evaluator. All arms run this same patched runner. The patched runner's SHA-256 is pinned
 (`OSWORLD_HARNESS.patchedAgentRunnerSha256`,
-`5c300235f4024a1fee6fe54545de8add5157222d8983045d9158fd001c53e0e0`), and the R1 grader refuses a
+`89f3bf5b7073b37a3c8afe4fdab8247d6bf99b0a3c7118302aa2fb257d2c4070`), and the R1 grader refuses a
 run whose recorded runner digest is anything else. The CI job checks that the patch applies to
 a fresh pinned clone and produces exactly that digest (`test/benchmark/upstream-r1-grade.test.ts`).
 
@@ -426,6 +452,117 @@ three).
   Not implemented at this head (removed in round 2); running it needs that arm restored and
   re-tested. **117 extra trials if run.**
 
+## The $0 model route, persisted decisions and the plumbing mode (#954)
+
+These three pieces unblock the #756 plumbing check on this path. None of them runs anything
+live. They follow the lead's rulings (a) to (e) on #954 (2026-11-30,
+[comment 7278713346](https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346)),
+summarised at the end of this section.
+
+**The $0 model route** (`src/osworld-route/`, item 1). The pinned runner's `AnthropicAgent`
+calls the paid API, so it never runs (ruling (a)). The route is the only model route.
+
+- `myco_claude_code_agent.py#ClaudeCodeAgent` takes its place in OSWorld's own loop. It has
+  the same runner-facing contract: `reset`, `predict(instruction, obs)`, and a `messages`
+  list the hook appends its one feedback message to.
+- It drives one headless Claude Code session per episode on the Ultra plan.
+- Each `computer` call becomes one OSWorld action in the stock agent's shape, which the loop
+  hands to `env.step`. The reply carries the next screenshot.
+- A turn without a tool call is `DONE`, as with `AnthropicAgent`. A refused DONE's feedback
+  goes to the same live session over stdin (stream-json).
+- The tools come from the `myco-osworld` shim (`myco_osworld_shim.py`), exactly `screenshot`
+  and `computer`. This is Track I's shim design (#856 ruling 1, PR #875), not a second one.
+  Its contract and launch audit live in `src/integrity/osworld-shim.ts`, where both paths can
+  import them.
+- **Arm parity is unchanged:** every arm runs the same route. Only the hook's DONE handling
+  differs.
+- **Never the paid API:**
+  - the `claude` command is exactly one absolute executable path named `claude`, with no
+    argument, whitespace or `env` prefix of its own and no `--settings`. `launch.json` records
+    the full command (that path, then the audited argv), and `auditOsworldRouteLaunch` checks
+    both, plus the process's environment names;
+  - the `claude` process gets allowlisted, non-secret environment names only. Every name that
+    would route Claude Code to the API, Bedrock, Vertex or Foundry, or hand it a token, extra
+    headers or cloud credentials, is left out, and a launch that still holds one is refused;
+  - the session's init line must report the subscription login (`apiKeySource` `none`). Any
+    other key source ends the episode before any action reaches the desktop, and so does a
+    session that never reports one.
+- **Harness faults:** each of these raises `HarnessFault`, records a `harness-fault` event and
+  ends the episode with no result and no evaluation, never a DONE or a FAIL:
+  - a session that exits, errors or times out;
+  - a relayed call bound to another trial's run id, naming a tool the shim does not serve, or
+    unreadable;
+  - an observation with no screenshot;
+  - a relay the shim cannot reach or that answers badly. The shim answers with a relay fault
+    code and latches it; the route reads the code from the session's own tool results;
+  - an init line that does not show `myco-osworld` as the one connected MCP server
+    (`SHIM_NOT_CONNECTED`), or whose tools are not exactly the shim's two
+    (`SESSION_TOOLS_INVALID`), before any action;
+  - any other error result of a shim tool, such as Claude Code's own
+    `MCP error -32000: Connection closed` when the shim died (`SHIM_TOOL_ERROR`).
+
+  Only the agent's own codes stay the agent's (`AGENT_CODES`: `STEP_BUDGET_EXHAUSTED`,
+  `COORDINATE_OFF_SCREEN` and the other refusal codes): they are codes, and the episode goes on.
+- **Budget (ruling (b)):** at most 50 steps (counted by the shim) and a 30-minute wall clock
+  per task, from the session's start. When the clock runs out the session ends and OSWorld
+  scores the end state. That is the agent's budget, never a harness fault. Every route record
+  carries the steps used and the wall time so far.
+- **Wired into the pinned runner** by the patch above. The patched runner's digest is
+  re-pinned from a fresh clone at the pin, and the pre-registration names the route as the
+  runner's agent.
+
+**Persisted gate decisions** (item 2).
+
+- `DoneGate` hands each DONE decision to the run's recorder before the decision takes effect.
+  The hook itself still does no file access.
+- `wrap_agent` and `DoneGate` refuse an episode without a recorder. `wrap_agent` takes one from
+  `agent.myco_bind_trial(task_id, run_id)`, which the route provides.
+- The recorder is `src/osworld-route/myco_run_record.py`. It writes
+  `<run_dir>/myco-decisions/<run_id>.jsonl`, appended and fsynced, one line per decision.
+  - Gate-arm lines use the plumbing check's gate-check shape (`myco.pilot.gate-check/1`:
+    `apiVersion`, `taskId`, `runId`, `verdict`, `accepted`, `reasonCodes`), plus `arm` and
+    `seq`.
+  - Self-check lines carry their status, codes and probe status.
+  - Lines are codes only: no prose and no corrections.
+- A recorder is bound to one trial. It refuses another trial, a decision out of order, any
+  field outside the closed shapes, and an existing file.
+- A decision it cannot persist ends the episode (`DecisionNotRecorded`), as a harness fault.
+
+**The plumbing mode** (item 3, `src/benchmark/upstream/plumbing.ts`,
+`scripts/osworld-plumbing.ts`).
+
+- `plan` writes a new run directory: the manifest (`plumbing: true`, "plumbing, not
+  evidence"), OSWorld's one-task meta file, and the route file.
+- It plans exactly one pinned Impress task that downloads no asset (`ef9d12bd…` by default,
+  or `2cd43775…`, the two tasks ruling (c) names), in the gated arm, on the $0 route.
+- The step budget and the task clock are at most the ruled cap (50 steps, 1800 s), and
+  `--claude` is one absolute path named `claude`.
+- `plan` starts nothing.
+- `check` first requires the route's own record of the trial: `claude-code/<run>/launch.json`,
+  audited and bound to the run id, model and step budget, and `episode.jsonl`, which must show
+  the subscription login and no harness fault. It reports the steps used and the wall time,
+  which the first plumbing trial measures for the final cap.
+- `check` shows #756 (a), (b) and (c) from recorded fields only:
+  - (a) a desktop action before the DONE in OSWorld's `traj.jsonl`;
+  - (b) every persisted check is a bound `myco.gate/v1` decision with its codes, under the
+    Windows plumbing check's decision rule;
+  - (c) a score from OSWorld's `env.evaluate()` read by the R1 grader under the pinned stamp.
+- Plumbing rows are refused by `analyzePublicR1` (`PLUMBING_ROW`) and by `plumbingRowsError`
+  in every benchmark check and pack.
+
+**The lead's rulings on #954 (2026-11-30, comment 7278713346), as decided:**
+
+- (a) model access: the $0 headless Claude Code route is the only model route; the stock
+  `AnthropicAgent` never runs, and a test proves the paid client cannot be reached;
+- (b) budget: 50 steps and a 30-minute wall clock per task, pre-registered (`budgetCap`); the
+  first plumbing trial measures both, and the final cap (the measurement plus about 50%) is
+  recorded before the first evidence trial;
+- (c) licence: plumbing now on the two zero-download Impress tasks; the other 115 tasks after
+  the dataset's stated licence is recorded on #682;
+- (d) the arm (b) gate oracle is critical-path (#956); arm (c)'s probe sandbox only on an
+  already installed local container runtime, otherwise arm (c) is deferred;
+- (e) the fleet image proceeds as PR #952.
+
 ## The gate's oracle (#956)
 
 Lead ruling (d) on #954 made the arm (b) oracle critical-path. #956 builds the first family,
@@ -492,7 +629,7 @@ write makes the decision `uncertain` AUDIT_FAILED (fail closed). The hook-side r
 same decision is #954's.
 
 **Known limits** (none can turn a wrong state into `verified` unless noted):
-- The copy must exist: until the capture below lands, every arm (b) check on these tasks is
+- The copy must exist: the capture below makes it on every DONE; without a copy the check is
   `uncertain` STATE_MISSING (fail closed).
 - LibreOffice writes the profile shortly after a change, not at once; a check in that window
   sees the earlier state (a refusal, never an acceptance).
@@ -529,9 +666,113 @@ import only `json`, `os`, `re`, `shlex`, `subprocess`, `sys`, `tempfile` and `ti
 under `src/benchmark/upstream` may name the gate
 or the hook.
 
-**Still open: the capture.** The agent's profile lives in OSWorld's guest. Something must copy
-it into the run's evidence location at each DONE, before the gate is called, without passing
-through the evaluator's getters and to a place the agent cannot write. One option is the
-desktop server's own file endpoint, which is the action server, not the evaluator. #956
-builds the oracle over that copy; the capture is a follow-up, and until it lands arm (b) fails
-closed on these tasks.
+## The capture (#1092)
+
+The agent's profile lives in its fleet desktop. Before #1092 nothing copied it into the run's
+evidence location, so every arm (b) DONE on the two plumbing tasks was `uncertain`
+STATE_MISSING and #756 (b) failed as `GATE_UNDECIDED`. Now, in arm `gate-before-done`, every
+DONE first captures the profile, then asks the gate.
+
+**Where it runs.** `src/osworld-route/myco_profile_capture.py`, in the runner's process, called
+by the hook (which itself still does no file access):
+
+- The runner patch builds `GuestProfile(env.provider.read_guest_file, env.path_to_vm)`: a bound
+  method of the fleet provider (like the address getter, it holds nothing of the environment,
+  its task configuration, evaluator or cache) and the image reference, in `__slots__`, with one
+  call, `bind`. The patch hands it to `wrap_agent` in every arm; only arm `gate-before-done`
+  keeps it.
+- `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
+  this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
+  `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or
+  arm (b) without a profile source, never starts an episode. A root with a `.` or `..` segment
+  is refused too (`EVIDENCE_ROOT_NOT_PLAIN`; the capture also refuses one at bind): the gate
+  resolves its root lexically and the OS would resolve those segments after links, so the two
+  could name different folders. So the capture writes exactly where that trial's gate reads.
+- `DoneGate` refuses arm `gate-before-done` without a capture, and any other arm with one. On
+  every DONE it calls the capture with the trial's ids, then the gate.
+
+**How it reads.** The provider's `read_guest_file` runs `docker cp <container>:<path> -` on the
+desktop's own container (the one the provider started for this trial). The docker daemon reads
+the container's filesystem, so no guest process is asked for the bytes: not the agent's, not
+OSWorld's controller server, not the evaluator's getters. A link in the guest is copied as a
+link, never followed. The output is bounded (the gate's 16 MiB state-file limit plus archive
+headers); a larger copy is cut off at once. docker runs in its own process group, and both of
+its pipes are read together, without blocking, against one deadline (`COPY_TIMEOUT_S`, 120 s).
+On the cut-off or the deadline the read stops, the whole group is killed and the pipe ends are
+closed, so a child process that still holds a pipe open, even one that left the group, cannot
+keep the capture waiting. Each pipe is read to its own end, so an early end on one never cuts
+the other short. A docker that closes both pipes but does not exit is waited for only until the
+same deadline, then its group is killed. A copy past the deadline is reported as code -9, a
+harness fault.
+
+**What one capture does.** It checks the call names its trial, makes
+`<runId>/osworld/libreoffice` under the evidence root (refusing a link or a non-directory on the
+way), removes any copy already there and its own temporary files left by a crashed earlier
+episode of the same run id (only regular files named `.registrymodifications.xcu.<seq>.tmp`;
+a link, a directory or any other name is left alone and never followed), reads the guest's
+`/home/user/.config/libreoffice/4/user/registrymodifications.xcu`, and writes a present profile
+atomically (temporary file, fsync, rename, fsync of the directory).
+
+| The desktop's profile at this DONE | Copy | The gate |
+|---|---|---|
+| a regular file within the limit | its bytes | decides from them: `verified`, `refuted` or `uncertain` |
+| no such file | none | `uncertain` STATE_MISSING |
+| a link, a directory, another file type, over the limit | none | `uncertain` STATE_MISSING |
+| a copy from an earlier DONE or episode, or planted, at the evidence path | removed before the read | judges only this DONE's state |
+
+**Harness faults, never agent outcomes.** Each of these raises `CaptureFault` (a code); the hook
+turns it into `StateNotCaptured`, which ends the episode with no gate call, no decision and no
+result, like `DecisionNotRecorded`: no started desktop, docker failing, a docker copy killed at
+the deadline, docker saying the file is missing while not reporting the desktop running (or
+while `docker inspect` itself fails), an archive that is not the one file asked for,
+an answer outside the provider's closed shape, a call naming another trial, a link or a file in
+the evidence path, a copy that cannot be removed, a write that fails (at the temporary file's
+open, or after it: write, fsync, rename or the folder's fsync; the temporary file is removed).
+
+**Integrity.** The evidence root is on the host; the agent acts only inside its desktop and
+cannot write there. The gate still reads only through its own evidence reader (no link below the
+root, the descriptor bound to the path) and is still bound to one trial. The capture imports
+only the standard library and shares no code with the gate, its oracle, the hook or the grader;
+the gate and the grader do not name it.
+
+**Tests** (`test/benchmark/osworld-profile-capture.test.ts`, fakes only): the real provider read,
+the real capture built by the patch's own `profile=` expression, the real hook and the real
+`myco-gate mcp` with `src/gate/osworld-tasks.json`, against fake desktops behind a fake `docker
+cp`. The gate decides `verified` and `refuted` from the captured state on both tasks; missing, a
+link and a directory are STATE_MISSING; each DONE judges its own state; a stale copy is never
+judged; two interleaved trials each decide from their own desktop; every capture fault is
+`StateNotCaptured` with no gate call, no decision and nothing reaching `env.step` (among them a
+rename that fails after the temporary file was written, which leaves no temporary file, and
+`docker inspect` failing after docker cp said "missing"); a crashed episode's temporary files
+are removed and nothing else is; the agent's feedback is codes only; the profile source reaches
+nothing of the environment. The default docker runner is driven against a fake `docker`: an
+oversized copy is cut off at once, and a docker that never exits, with a child outside its
+process group holding stdout open, is killed at the deadline (lowered to 1 s in the check):
+code -9, then `GUEST_COPY_FAILED` through `read_guest_file`, in seconds. A child the fake leaves
+inside docker's process group is gone once the runner returns, after the cut-off and after the
+deadline. stderr closed first and stdout written a second later returns every byte; stdout
+closed first and docker's "missing" text a second later is still read. A docker that closes both
+pipes and sleeps on is killed at the deadline (-9). Mutants:
+`scripts/osworld-capture-mutation-proof.sh`.
+
+**Staging the modules for a launch (#1096 F1).** The patched runner imports
+`myco_profile_capture` at the top of the file, so it is needed in every arm, not only arm (b):
+a launch that does not stage it fails at import, a harness fault before any episode. Main's
+launcher (`src/benchmark/upstream/launch.ts`) stages its fixed `STAGED_MODULES`
+(`myco_fleet_provider.py`, `hf_asset_pin.py`) and, beyond them, only the caller's
+`extraModules`; main has no fixed list, documented launch command or grader default naming the
+hook's modules. An R1 launch must therefore pass these five as `extraModules`, and the grader
+must expect the same five, with their digests, in `gradeR1Run`'s `extraModules`:
+
+- `src/gate-hooks/osworld/myco_done_gate.py`
+- `src/osworld-route/myco_claude_code_agent.py`
+- `src/osworld-route/myco_osworld_shim.py` (imported by the route)
+- `src/osworld-route/myco_run_record.py` (imported by the route)
+- `src/osworld-route/myco_profile_capture.py` (#1092)
+
+**Known limits.**
+- The capture runs inside the DONE's turn and counts against the shared wall clock (one `docker
+  cp` of a small file; a hung docker is killed after 120 s, then a harness fault).
+- The guest path is the fleet image's profile for user `user`; another image needs that path
+  changed.
+- Not built or run against a real fleet desktop yet: the plumbing trial is the first real run.

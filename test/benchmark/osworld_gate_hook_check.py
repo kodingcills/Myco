@@ -433,7 +433,10 @@ class FakeEnv(Watched):
 
 class FakeAgent:
     """Scripted turns; records exactly what the runner and the hook hand it. Like
-    AnthropicAgent, it holds the environment (``env``), which is watched."""
+    AnthropicAgent, it holds the environment (``env``), which is watched. It names the $0 route,
+    as the adapter does: wrap_agent runs no other agent (ruling (a), #954)."""
+
+    myco_model_route = hook.MODEL_ROUTE
 
     def __init__(self, turns, env=None):
         self.turns = [list(t) for t in turns]
@@ -444,6 +447,14 @@ class FakeAgent:
         self.predicts = 0
         self.max_steps = 10
         self.env = env
+        self.recorded = []
+        self.captured = []
+
+    def myco_bind_trial(self, task_id, run_id):
+        """As the $0 adapter does: bind this trial and supply the run's decision recorder (#954;
+        wrap_agent refuses an episode without one). Recording is covered in
+        test/benchmark/osworld-claude-code.test.ts."""
+        return self.recorded.append
 
     def reset(self, *args, **kwargs):
         self.resets += 1
@@ -454,6 +465,24 @@ class FakeAgent:
         turn = self.turns.pop(0) if self.turns else [dict(DONE)]
         self.messages.append({"role": "assistant", "content": [{"type": "text", "text": "turn"}]})
         return "I have finished the task.", [dict(a) for a in turn]
+
+
+class FakeProfile:
+    """Stands in for the runner patch's GuestProfile (#1092): arm gate-before-done binds it to the
+    trial and runs the bound capture on every DONE. The capture itself, the real gate deciding
+    from it and its faults are covered in test/benchmark/osworld-profile-capture.test.ts."""
+
+    def __init__(self):
+        self.bound = []
+        self.captured = []
+
+    def bind(self, task_id, run_id, evidence_root):
+        self.bound.append([task_id, run_id, evidence_root])
+        return self.captured.append
+
+
+# The gate command's evidence root (#1092): arm gate-before-done's capture writes there.
+EVIDENCE_ARGS = ["--evidence-root", os.path.join(WORK, "evidence")]
 
 
 class FakeGate:
@@ -576,7 +605,8 @@ def run(arm, turns, replies, score=1.0, max_steps=10, loop="local", tag=None, se
     gate = FakeGate(replies) if arm == "gate-before-done" else None
     wrapped = hook.wrap_agent(agent, arm, None, task_id="task-1", run_id="run-1",
                               controller=patch_handle(env)) if arm != "gate-before-done" else \
-        hook.DoneGate(agent, arm, gate=gate, task_id="task-1", run_id="run-1")
+        hook.DoneGate(agent, arm, gate=gate, task_id="task-1", run_id="run-1",
+                      recorder=agent.recorded.append, capture=agent.captured.append)
     GUARD["events"] = []
     WATCH["touched"] = []
     if arm in hook.SELF_CHECK_ARMS:
@@ -588,6 +618,7 @@ def run(arm, turns, replies, score=1.0, max_steps=10, loop="local", tag=None, se
     feedback = [m["content"][0]["text"] for m in agent.messages if m["role"] == "user"]
     return dict(extra, arm=arm, envActions=env.received, agentObs=agent.seen_obs,
                 gateRequests=gate.requests if gate else [], decisions=wrapped.decisions,
+                captures=agent.captured,
                 feedback=feedback, suffix=agent.system_prompt_suffix,
                 evaluations=env.evaluations, agentPredicts=agent.predicts,
                 agentMaxSteps=agent.max_steps, desktopPort=desktop.port,
@@ -866,8 +897,38 @@ report = {
             lambda: hook.DoneGate(FakeAgent([]), "no-gate", controller=lambda: None)),
         "gateArmWithController": raises(
             lambda: hook.DoneGate(FakeAgent([]), "gate-before-done", gate=FakeGate([]),
-                                  task_id="t", run_id="r", controller=lambda: None)),
+                                  task_id="t", run_id="r", controller=lambda: None,
+                                  capture=lambda entry: None, recorder=lambda entry: None)),
         "handleWithoutGetter": raises(lambda: hook.ControllerHandle(None, "p")),
+        # #1092: arm gate-before-done needs a state capture; no other arm takes one.
+        "gateArmWithoutCapture": raises(
+            lambda: hook.DoneGate(FakeAgent([]), "gate-before-done", gate=FakeGate([]),
+                                  task_id="t", run_id="r", recorder=lambda entry: None)),
+        "gateArmWithUncallableCapture": raises(
+            lambda: hook.DoneGate(FakeAgent([]), "gate-before-done", gate=FakeGate([]),
+                                  task_id="t", run_id="r", recorder=lambda entry: None,
+                                  capture="not callable")),
+        "noGateWithCapture": raises(
+            lambda: hook.DoneGate(FakeAgent([]), "no-gate", capture=lambda entry: None,
+                                  recorder=lambda entry: None)),
+        "wrapGateArmWithoutProfile": raises(
+            lambda: hook.wrap_agent(FakeAgent([]), "gate-before-done", ["true"] + EVIDENCE_ARGS,
+                                    "t", "r")),
+    },
+    "evidenceRoot": {
+        name: raises(lambda argv=argv: hook.wrap_agent(
+            FakeAgent([]), "gate-before-done", argv, "t", "r", profile=FakeProfile()))
+        for name, argv in {
+            "none": ["true"],
+            "noValue": ["true", "--evidence-root"],
+            "relative": ["true", "--evidence-root", "evidence"],
+            "doubleSlash": ["true", "--evidence-root", "//evidence"],
+            "twice": ["true"] + EVIDENCE_ARGS + EVIDENCE_ARGS,
+            "equalsForm": ["true", "--evidence-root=/evidence"] + EVIDENCE_ARGS,
+            "dotSegment": ["true", "--evidence-root", "/evidence/./runs"],
+            "dotDotSegment": ["true", "--evidence-root", "/evidence/../elsewhere"],
+            "trailingDotDot": ["true", "--evidence-root", "/evidence/.."],
+        }.items()
     },
     "parseAddress": [hook.parse_address("127.0.0.1:5011:9222:8006:8080"),
                      hook.parse_address("10.0.0.5"),
@@ -877,11 +938,28 @@ report = {
 # The runner patch hands wrap_agent the same handle in every arm; only the self-check arms keep it.
 _h = patch_handle(FakeEnv(1.0, make_desktop(new_home())[1], WORK))
 report["wrapController"] = {
-    arm: hook.wrap_agent(FakeAgent([]), arm, ["true"] if arm == "gate-before-done" else None,
-                         "t", "r", controller=_h).controller is _h
+    arm: hook.wrap_agent(FakeAgent([]), arm,
+                         ["true"] + EVIDENCE_ARGS if arm == "gate-before-done" else None,
+                         "t", "r", controller=_h, profile=FakeProfile()).controller is _h
     for arm in hook.RUNNER_ARMS
 }
 report["closureRoute"] = closure_route()
+
+
+def wrap_profile(arm):
+    """#1092: what wrap_agent does with the patch's profile source in each arm."""
+    profile = FakeProfile()
+    wrapped = hook.wrap_agent(
+        FakeAgent([[DONE]]), arm,
+        ["true", "--evidence-root", "/ev/{runId}", "--task", "{taskId}"]
+        if arm == "gate-before-done" else None,
+        "task-5", "run-5", controller=_h if arm in hook.SELF_CHECK_ARMS else None,
+        profile=profile)
+    return {"bound": profile.bound, "hasCapture": wrapped.capture is not None,
+            "gateArgv": wrapped.gate.argv if wrapped.gate is not None else None}
+
+
+report["wrapProfile"] = {arm: wrap_profile(arm) for arm in hook.RUNNER_ARMS}
 
 report["namedFiles"] = {
     text: hook.named_files(text)
@@ -940,7 +1018,7 @@ if LINUX:
     slow_desktop, slow_provider = make_desktop(new_home())
     slow_env = FakeEnv(1.0, slow_provider, slow_desktop.home)
     gated = hook.DoneGate(FakeAgent([[DONE]]), "self-check", controller=patch_handle(slow_env),
-                          clock=lambda: next(ticks))
+                          clock=lambda: next(ticks), recorder=[].append)
     gated.reset()
     gated.predict(INSTRUCTION, {"screenshot": b"s"})
     report["selfCheckSlowClock"] = {"scripts": slow_desktop.scripts}
@@ -1547,8 +1625,8 @@ with open(server, "w", encoding="utf-8") as f:
         " {'content': [], 'structuredContent': r, 'isError': False}}))\n"
     )
 client = hook.wrap_agent(FakeAgent([[DONE]]), "gate-before-done",
-                         [sys.executable, "-I", server, record, "--task", "{taskId}", "--run", "{runId}"],
-                         "task-9", "run-9")
+                         [sys.executable, "-I", server, record, "--task", "{taskId}", "--run", "{runId}"]
+                         + EVIDENCE_ARGS, "task-9", "run-9", profile=FakeProfile())
 report["stdio"] = {"argv": client.gate.argv[3:], "reply": client.gate.check(
     hook.gate_request("task-9", "run-9", "done"))}
 with open(record, encoding="utf-8") as f:
@@ -1563,7 +1641,8 @@ except hook.GateError as exc:
 # DoneGate itself on the agent's DONE (not a direct client call).
 open(record, "w", encoding="utf-8").close()
 wrapped = hook.wrap_agent(FakeAgent([[DONE]]), "gate-before-done",
-                          [sys.executable, "-I", server, record], "task-7", "run-7")
+                          [sys.executable, "-I", server, record] + EVIDENCE_ARGS, "task-7", "run-7",
+                          profile=FakeProfile())
 _, passed = wrapped.predict("instruction", {"screenshot": b"s"})
 with open(record, encoding="utf-8") as f:
     saw = [json.loads(line) for line in f]
@@ -1604,7 +1683,8 @@ for name, body in STUBS.items():
             hook.gate_request("t", "r", "done"))
     except hook.GateError as exc:
         entry["client"] = str(exc)
-    gated = hook.wrap_agent(FakeAgent([[DONE]]), "gate-before-done", argv, "t", "r")
+    gated = hook.wrap_agent(FakeAgent([[DONE]]), "gate-before-done", argv + EVIDENCE_ARGS, "t",
+                            "r", profile=FakeProfile())
     _, out = gated.predict("instruction", {"screenshot": b"s"})
     entry["actions"] = [a.get("action_type") for a in out]
     entry["decisions"] = gated.decisions
