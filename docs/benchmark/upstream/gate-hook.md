@@ -547,11 +547,12 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
   trial, and passes it as `--myco_model_route`, which the runner patch requires. It starts the
   runner once and nothing else.
 - **The operator command (#1097)** is `scripts/r1-launch.ts`. It only parses its options and
-  calls `launchR1Trial`; refusals are the launcher's codes. The plumbing trial is `--task
+  calls `launchR1Trial`. Missing option values produce usage and exit 2 before staging or
+  starting the runner. Launcher refusals keep their codes. The plumbing trial is `--task
   ef9d12bd-bcee-4ba0-a40e-918400f43ddf --arm gate-before-done --provider myco-fleet
   --plumbing`. The extra modules it stages are one committed list (`R1_ROUTE_MODULES`): the
   DONE hook (`myco_done_gate.py`) and the route (`myco_claude_code_agent.py`,
-  `myco_osworld_shim.py`, `myco_run_record.py`).
+  `myco_osworld_shim.py`, `myco_run_record.py`), plus `myco_profile_capture.py` in every arm.
 - It plans exactly one pinned Impress task that downloads no asset (`ef9d12bd…` by default,
   or `2cd43775…`, the two tasks ruling (c) names), in the gated arm, on the $0 route.
 - The step budget and the task clock are at most the ruled cap (50 steps, 1800 s), and
@@ -781,12 +782,11 @@ pipes and sleeps on is killed at the deadline (-9). Mutants:
 
 **Staging the modules for a launch (#1096 F1).** The patched runner imports
 `myco_profile_capture` at the top of the file, so it is needed in every arm, not only arm (b):
-a launch that does not stage it fails at import, a harness fault before any episode. Main's
+a launch that does not stage it fails at import, a harness fault before any episode. The
 launcher (`src/benchmark/upstream/launch.ts`) stages its fixed `STAGED_MODULES`
-(`myco_fleet_provider.py`, `hf_asset_pin.py`) and, beyond them, only the caller's
-`extraModules`; main has no fixed list, documented launch command or grader default naming the
-hook's modules. An R1 launch must therefore pass these five as `extraModules`, and the grader
-must expect the same five, with their digests, in `gradeR1Run`'s `extraModules`:
+(`myco_fleet_provider.py`, `hf_asset_pin.py`) and the caller's `extraModules`. The operator
+command passes the following five files as `extraModules`. Callers of `gradeR1Run` must expect
+the same five files with their digests:
 
 - `src/gate-hooks/osworld/myco_done_gate.py`
 - `src/osworld-route/myco_claude_code_agent.py`

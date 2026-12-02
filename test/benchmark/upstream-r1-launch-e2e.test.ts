@@ -118,9 +118,14 @@ const grade = (runDir: string, runId: string) =>
     extraModules: ROUTE_MODULE_DIGESTS,
   });
 describe("#1097 F2: the fake runner imports what the committed patch imports at the top of the runner", () => {
-  it("reads the patch's top-level imports from the patch file (the route, the hook, the asset pin)", () => {
+  it("reads the patch's top-level import statements, including profile capture", () => {
     expect(PATCH_IMPORTS).toEqual(
-      expect.arrayContaining(["myco_claude_code_agent", "myco_done_gate", "hf_asset_pin"]),
+      expect.arrayContaining([
+        expect.stringMatching(/^from myco_claude_code_agent import ClaudeCodeAgent /),
+        expect.stringMatching(/^from myco_done_gate import /),
+        expect.stringMatching(/^from myco_profile_capture import GuestProfile /),
+        expect.stringMatching(/^from hf_asset_pin import /),
+      ]),
     );
   });
 

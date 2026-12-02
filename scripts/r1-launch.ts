@@ -43,13 +43,14 @@ export const REPO_ROOT = resolve(import.meta.dirname, "..");
 
 /**
  * The single-file modules the patched runner imports beyond the launcher's own pinned ones
- * (docs/benchmark/upstream/gate-hook.md): the DONE hook, the $0 route and the route's two
- * modules. Repository-relative. Staged and stamped on every launch.
+ * (docs/benchmark/upstream/gate-hook.md): the DONE hook, model route and profile capture.
+ * Repository-relative. Staged and stamped on every launch.
  */
 export const R1_ROUTE_MODULES: readonly string[] = [
   "src/gate-hooks/osworld/myco_done_gate.py",
   "src/osworld-route/myco_claude_code_agent.py",
   "src/osworld-route/myco_osworld_shim.py",
+  "src/osworld-route/myco_profile_capture.py",
   "src/osworld-route/myco_run_record.py",
 ];
 
@@ -100,9 +101,10 @@ export function parseR1LaunchArgs(argv: readonly string[]): R1TrialLaunch | null
       plumbing = true;
       continue;
     }
-    const key = (VALUE_OPTIONS as Record<string, Key>)[a];
+    if (!Object.hasOwn(VALUE_OPTIONS, a)) return null;
+    const key = VALUE_OPTIONS[a as keyof typeof VALUE_OPTIONS];
     const value = argv[i + 1];
-    if (key === undefined || value === undefined || key in v) return null;
+    if (!value || value.startsWith("--") || key in v) return null;
     v[key] = value;
     i++;
   }

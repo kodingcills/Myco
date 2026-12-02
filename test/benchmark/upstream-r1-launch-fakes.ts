@@ -17,10 +17,10 @@
  *     DONE hook (test/benchmark/osworld_plumbing_seam_check.py, runner mode, with a fake
  *     `claude` and a fake gate server), with OSWorld's outputs under `--result_dir`.
  */
+import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { expect } from "vitest";
 import { PLUMBING_GATE_CODES, PLUMBING_ROUTE_AUDIT } from "../../scripts/osworld-plumbing.ts";
 import {
   DESKTOP_LEDGER_ENV,
@@ -55,14 +55,10 @@ const PATCH = readFileSync(
 export const PATCH_FLAGS = [
   ...PATCH.matchAll(/^\+\s*parser\.add_argument\("(--myco_[a-z_]+)",([^\n]*)\)$/gm),
 ].map((m) => ({ flag: m[1] as string, required: /\brequired=True\b/.test(m[2] as string) }));
-/** The modules the committed runner patch imports at the top of the runner (#1097 F2). */
-export const PATCH_IMPORTS = [
-  ...new Set(
-    [...PATCH.matchAll(/^\+(?:from ([A-Za-z_][\w.]*) import |import ([A-Za-z_][\w.]*)\s*$)/gm)].map(
-      (m) => (m[1] ?? m[2]) as string,
-    ),
-  ),
-];
+/** The import statements the committed runner patch adds at module scope. */
+export const PATCH_IMPORTS = [...PATCH.matchAll(/^\+((?:from|import) .+)$/gm)].map(
+  (m) => m[1] as string,
+);
 /** Upstream's own flags the launcher passes (`--headless` takes no value). */
 const UPSTREAM_FLAGS = new Set([
   "--provider_name",
@@ -115,7 +111,10 @@ export function patchedArgparse(args: readonly string[]): Map<string, string | t
 }
 
 /** The patched runner's top-level imports from the run's module directory; failures by name. */
-export function patchImportFailures(moduleDir: string): string[] {
+export function patchImportFailures(
+  moduleDir: string,
+  imports: readonly string[] = PATCH_IMPORTS,
+): string[] {
   const r = spawnSync(
     "python3",
     [
@@ -123,11 +122,13 @@ export function patchImportFailures(moduleDir: string): string[] {
       "-B",
       join(ROOT, "test/benchmark/osworld_runner_imports_check.py"),
       moduleDir,
-      ...PATCH_IMPORTS,
+      ...imports,
     ],
     { encoding: "utf8", timeout: 60_000 },
   );
-  const failed = [...r.stdout.matchAll(/^IMPORT_FAILED:(\S+)$/gm)].map((m) => m[1] as string);
+  const failed = [...(r.stdout ?? "").matchAll(/^IMPORT_FAILED:(.+)$/gm)].map(
+    (m) => m[1] as string,
+  );
   if (r.status !== 0 && failed.length === 0) return [`IMPORT_CHECK_ERROR:${r.status}`];
   return failed;
 }
@@ -138,14 +139,17 @@ export function patchedRunner(work: string) {
   const importFailures: string[][] = [];
   const run = (inv: RunnerInvocation): number => {
     calls.push(inv);
-    expect(inv.args[0]).toBe("-P");
-    expect(inv.args[1]).toBe(join(inv.cwd, OSWORLD_HARNESS.agentRunner));
+    assert.equal(inv.args[0], "-P");
+    assert.equal(inv.args[1], join(inv.cwd, OSWORLD_HARNESS.agentRunner));
     const flags = patchedArgparse(inv.args.slice(2));
     if (flags === null) return 2;
     const moduleDir = (inv.env.PYTHONPATH ?? "").split(":")[0] as string;
     const failed = patchImportFailures(moduleDir);
     importFailures.push(failed);
-    if (failed.length > 0) return 1;
+    if (failed.length > 0) {
+      process.stderr.write(`Runner imports failed: ${failed.join(", ")}\n`);
+      return 1;
+    }
     const get = (f: string) => flags.get(f) as string;
     const taskId = get("--specific_task_id");
     const list = JSON.parse(
@@ -189,11 +193,11 @@ export function patchedRunner(work: string) {
       ],
       { encoding: "utf8", timeout: 90_000 },
     );
-    expect(done.status, done.stderr).toBe(0);
+    assert.equal(done.status, 0, done.stderr);
     const episode = JSON.parse(done.stdout.trim().split("\n").at(-1) ?? "null") as {
       error: unknown;
     };
-    expect(episode.error).toBeNull();
+    assert.equal(episode.error, null);
     return 0;
   };
   return { run, calls, importFailures };

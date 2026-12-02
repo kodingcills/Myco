@@ -18,7 +18,16 @@
  *  - a launch the launcher refuses exits 2 with the launcher's own code and creates no run
  *    directory; a usage error exits 2 and starts nothing.
  */
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -52,12 +61,13 @@ import {
   PATCH_IMPORTS,
   patchedArgparse,
   patchedRunner,
+  patchImportFailures,
   REGISTERED,
   ROOT,
   TASK,
 } from "./upstream-r1-launch-fakes.ts";
 
-const work = mkdtempSync(join(tmpdir(), "myco-r1-launch-cli-"));
+const work = realpathSync(mkdtempSync(join(tmpdir(), "myco-r1-launch-cli-")));
 afterAll(() => rmSync(work, { recursive: true, force: true }));
 let n = 0;
 
@@ -118,6 +128,67 @@ function cli(args: readonly string[], run?: (inv: RunnerInvocation) => number) {
 }
 
 const runDirOf = (t: ReturnType<typeof trial>) => join(t.results, `plumb-${TASK}`);
+
+function executable(t: ReturnType<typeof trial>, args: string[]) {
+  const fakeDir = mkdtempSync(join(work, "process-"));
+  const python = join(fakeDir, "fake-python");
+  const fake = join(ROOT, "test/benchmark/r1-launch-fake-process.ts");
+  const tsx = join(ROOT, "node_modules/tsx/dist/cli.mjs");
+  writeFileSync(
+    python,
+    '#!/bin/sh\nexec "$MYCO_TEST_NODE" "$MYCO_TEST_TSX" "$MYCO_TEST_FAKE" "$@"\n',
+    {
+      mode: 0o700,
+    },
+  );
+  const child = spawnSync(
+    process.execPath,
+    [tsx, join(ROOT, "scripts/r1-launch.ts"), "--python", python, ...args],
+    {
+      cwd: t.osworld,
+      env: {
+        ...ENV,
+        MYCO_TEST_NODE: process.execPath,
+        MYCO_TEST_TSX: tsx,
+        MYCO_TEST_FAKE: fake,
+        MYCO_TEST_RUNNER_DIR: fakeDir,
+      },
+      encoding: "utf8",
+      timeout: 90_000,
+    },
+  );
+  if (child.error) throw child.error;
+  return { ...child, marker: join(fakeDir, "invocations.jsonl") };
+}
+
+describe("r1-launch executable", () => {
+  it("launches the fake runner process once with the route and completes the DONE seam", () => {
+    const t = trial();
+    const r = executable(t, argv(t));
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain("runner exit 0");
+    const calls = readFileSync(r.marker, "utf8").trim().split("\n");
+    expect(calls).toHaveLength(1);
+    const args = JSON.parse(calls[0] as string) as string[];
+    expect(patchedArgparse(args.slice(2))?.get("--myco_model_route")).toBe(
+      join(runDirOf(t), ROUTE_FILE),
+    );
+    expect(existsSync(join(runDirOf(t), RUN_RESULTS_DIR))).toBe(true);
+  }, 120_000);
+
+  it.each(["--plumbing", "--unknown", "", undefined])(
+    "refuses a missing gate command followed by %s before staging or spawning",
+    (next) => {
+      const t = trial();
+      const args = argv(t, { "--gate-cmd": null }).slice(0, -1);
+      const r = executable(t, [...args, "--gate-cmd", ...(next === undefined ? [] : [next])]);
+      expect(r.status, r.stdout + r.stderr).toBe(2);
+      expect(r.stdout).toMatch(/^usage: r1-launch\.ts /);
+      expect(existsSync(t.results)).toBe(false);
+      expect(existsSync(r.marker)).toBe(false);
+    },
+  );
+});
 
 describe("#1097: the plumbing trial's command line", () => {
   it("produces one run directory that the plumbing check and gradeR1Run both pass, and starts the runner once", () => {
@@ -212,6 +283,7 @@ describe("#1097: the staged modules are one committed list", () => {
         "src/gate-hooks/osworld/myco_done_gate.py",
         "src/osworld-route/myco_claude_code_agent.py",
         "src/osworld-route/myco_osworld_shim.py",
+        "src/osworld-route/myco_profile_capture.py",
         "src/osworld-route/myco_run_record.py",
       ].sort(),
     );
@@ -230,6 +302,10 @@ describe("#1097: the staged modules are one committed list", () => {
       expect(stamp.imports.staged[name], name).toBe(digest);
     expect(PATCH_IMPORTS.length).toBeGreaterThan(0);
     expect(r.importFailures).toEqual([[]]);
+    const moduleDir = r.calls[0]?.env.PYTHONPATH?.split(":")[0];
+    expect(moduleDir).toBeDefined();
+    const missingExport = "from myco_claude_code_agent import NoSuchExport as MycoClaudeCodeAgent";
+    expect(patchImportFailures(moduleDir as string, [missingExport])).toEqual([missingExport]);
   }, 120_000);
 });
 

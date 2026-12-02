@@ -4,7 +4,7 @@
 # runs the test file that pins it (with a time limit, so no kill by hang), expects a FAILURE,
 # and restores the file. Exits 1 if any mutant survives or any file is left modified.
 #
-#   bash scripts/upstream-mutation-proof.sh
+#   bash scripts/upstream-mutation-proof.sh [--r3-only]
 #
 # Runs on the synthetic upstream tree, the committed manifests and scripted fakes only (no
 # network, no upstream checkout, no VM, standard-library Python).
@@ -54,6 +54,7 @@ run_mutant() {
   mv "$file.mutation-backup" "$file"
 }
 
+if [ "${1:-}" != "--r3-only" ]; then
 E=src/benchmark/upstream/evaluate.ts
 D=src/benchmark/upstream/run_upstream_metric.py
 I=src/benchmark/upstream/import.ts
@@ -652,7 +653,21 @@ run_mutant C5-cli-swallows-a-refusal "$C" '      out(`REFUSED: ${e.message}\n`);
 run_mutant C6-cli-rewrites-the-route "$C" '{ turnTimeoutS: Number(v.turnTimeoutS) }' '{ turnTimeoutS: 60 }' "$TC"
 run_mutant C7-cli-accepts-another-provider "$C" '  if (v.provider !== MYCO_FLEET.provider) return null;' '' "$TC"
 run_mutant C8-patch-imports-a-module-no-launch-stages "$GP" '+import shlex' '+import shlex
-+from myco_profile_capture import GuestProfile  # mutant: a module no launch stages' "$TE" "the launcher's, route's"
++import myco_missing_runner_module  # mutant: a module no launch stages' "$TE" "the launcher's, route's"
+fi
+
+echo "R3 launcher controls"
+C=scripts/r1-launch.ts
+TC=test/benchmark/r1-launch-cli.test.ts
+GP=src/gate-hooks/osworld/run_multienv_claude.gate.patch
+SEAM=test/benchmark/osworld_plumbing_seam_check.py
+run_mutant R3-missing-value-consumes-option "$C" ' || value.startsWith("--")' '' "$TC" 'missing gate command followed by --plumbing' 'expected 1 to be 2'
+run_mutant R3-entry-point-disabled "$C" 'if (isEntryPoint(import.meta.url))' 'if (false)' "$TC" 'launches the fake runner process once' 'expected .* to contain'
+run_mutant R3-no-profile-module "$C" '  "src/osworld-route/myco_profile_capture.py",
+' '' "$TC" 'launches the fake runner process once' 'Runner imports failed: from myco_profile_capture'
+run_mutant R3-no-evidence-directory "$SEAM" 'os.makedirs(evidence, exist_ok=True)
+' '' "$TC" 'launches the fake runner process once' 'a capture needs an existing absolute evidence root'
+run_mutant R3-missing-imported-symbol "$GP" 'from myco_claude_code_agent import ClaudeCodeAgent as' 'from myco_claude_code_agent import NoSuchExport as' "$TC" 'launches the fake runner process once' 'Runner imports failed: from myco_claude_code_agent import NoSuchExport'
 if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts; then
   echo "FILES LEFT MODIFIED"
   survived=1
