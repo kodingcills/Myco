@@ -161,6 +161,14 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
     expect(runner.agent).toBe("src/osworld-route/myco_claude_code_agent.py#ClaudeCodeAgent");
     expect(runner.agent).toBe(OSWORLD_HARNESS.agent);
     expect(runner.modifications).toMatch(/^Lead ruling \(a\)/);
+    // #1092: both narrow handles the patch passes every arm are named, with the arm keeping each.
+    expect(runner.modifications).toContain(
+      "ControllerHandle(env.provider.get_ip_address, env.path_to_vm)",
+    );
+    expect(runner.modifications).toContain(
+      "GuestProfile(env.provider.read_guest_file, env.path_to_vm)",
+    );
+    expect(runner.modifications).toContain("arm gate-before-done alone keeps it");
     expect(R1_BUDGET_CAP).toEqual({ maxSteps: 50, taskWallClockS: 1800 });
     expect(PREREG.budgetCap).toMatchObject({
       ruling: LEAD_RULINGS_954.at,
@@ -210,8 +218,8 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
   });
 
   it("#1094: the ruling changed nothing else: undoing exactly the model, its ruling citation, its pending item and the cost wording gives back the pre-ruling record's hash", () => {
-    // The record's hash before the ruling, as the .md quoted it at 8063d10e.
-    const BEFORE = "e403b5f8cb0f43d26106187b5958f9adedae986cd332d0951aa630c34fd158ee";
+    // The draft hash on origin/main after the LibreOffice profile capture change (#1092).
+    const BEFORE = "57713998985bc40c7d16af47953f1cef2fa00ca76410ff74a735f367257ef8cf";
     const p = clone() as Obj;
     p.model =
       "PENDING: the exact Claude model id, passed as --model to the runner and to headless Claude Code through the route file (modelId)";
