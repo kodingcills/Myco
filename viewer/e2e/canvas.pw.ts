@@ -717,6 +717,91 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   strokeOffline();
   await strokePage.close();
 
+  // 6. Ceiling playback at 59.95s -> 60.05s: Merge verifies on tick 1 (clamped 60s) while
+  //    final-check stays Running across zero-delta ticks and scrubs, and actual rAF Play
+  //    delivers the distinct later ceiling gate event so final-check verifies and stops cleanly.
+  await openCanvas(page, "t=50&fork=1&sel=merge&case=ceiling1");
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(59.95, false));
+  await page.waitForTimeout(80);
+  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(60.05));
+  await page.waitForTimeout(80);
+
+  const ceilingTick1 = await page.evaluate(() => {
+    const state = window.__MYCO_CANVAS__?.getState();
+    const boxes = window.__MYCO_CANVAS__?.getHitBoxes() ?? [];
+    return {
+      timelineT: state?.timelineT,
+      mergeH: boxes.find((b) => b.kind === "node" && b.id === "merge")?.worldH,
+      finalH: boxes.find((b) => b.kind === "node" && b.id === "final-check")?.worldH,
+    };
+  });
+  expect(ceilingTick1.timelineT).toBe(60);
+  expect(ceilingTick1.mergeH).toBe(tokens.layout.canvasChipHeight);
+  expect(ceilingTick1.finalH).toBe(tokens.layout.canvasCardHeight);
+
+  // Zero-delta ceiling tick and scrub must keep final-check Running.
+  await page.evaluate(() => {
+    window.__MYCO_CANVAS__?.advancePlaybackTo(60);
+    window.__MYCO_CANVAS__?.setTimelineT(59.95, false);
+    window.__MYCO_CANVAS__?.setTimelineT(60, false);
+  });
+  await page.waitForTimeout(60);
+  await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("final-check"));
+  await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Running");
+  await page.keyboard.press("Escape");
+
+  // Click real Play button: actual rAF autoplay delivers the later ceiling event and stops cleanly.
+  await page.locator("[data-canvas-status]").getByRole("button", { name: "Play" }).click();
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const st = window.__MYCO_CANVAS__?.getState();
+          const boxes = window.__MYCO_CANVAS__?.getHitBoxes() ?? [];
+          return {
+            timelineT: st?.timelineT,
+            playing: st?.playing,
+            finalH: boxes.find((b) => b.kind === "node" && b.id === "final-check")?.worldH,
+          };
+        }),
+      { timeout: 3000 },
+    )
+    .toEqual({ timelineT: 60, playing: false, finalH: tokens.layout.canvasChipHeight });
+
+  await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("final-check"));
+  await expect(finalFocus.locator("[data-focus-state]")).toHaveText("Verified");
+  await page.keyboard.press("Escape");
+
+  // Pure real rAF playback from 59.995s (guaranteed to cross 60s on frame 1) with no direct
+  // advancePlaybackTo calls completes both Merge and final-check on separate frames and stops.
+  await openCanvas(page, "t=50&fork=1&sel=merge&case=ceiling2");
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(59.995, false));
+  await page.waitForTimeout(80);
+  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await page.locator("[data-canvas-status]").getByRole("button", { name: "Play" }).click();
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const st = window.__MYCO_CANVAS__?.getState();
+          const boxes = window.__MYCO_CANVAS__?.getHitBoxes() ?? [];
+          return {
+            timelineT: st?.timelineT,
+            playing: st?.playing,
+            mergeH: boxes.find((b) => b.kind === "node" && b.id === "merge")?.worldH,
+            finalH: boxes.find((b) => b.kind === "node" && b.id === "final-check")?.worldH,
+          };
+        }),
+      { timeout: 3000 },
+    )
+    .toEqual({
+      timelineT: 60,
+      playing: false,
+      mergeH: tokens.layout.canvasChipHeight,
+      finalH: tokens.layout.canvasChipHeight,
+    });
+
   offline();
   await context.close();
 });

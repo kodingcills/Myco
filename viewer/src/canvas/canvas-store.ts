@@ -11,6 +11,7 @@ import type {
 import {
   buildCanvasSnapshot,
   FINAL_CHECK_GATE_SEC,
+  isStrictlyAfterCausalPoint,
   MERGE_GATE_SEC,
   SOYLENT_GATE_SEC,
   TIMELINE_DURATION_SEC,
@@ -144,11 +145,17 @@ export interface CanvasStoreState {
   zoomLevel: ZoomLevel;
   activeStreamCount: number;
   nodeOverrides: Record<string, NodeOverride>;
+  playbackEventSeq: number;
   forkGateVerifiedAt?: number;
+  forkGateVerifiedSeq?: number;
   soylentGateVerifiedAt?: number;
+  soylentGateVerifiedSeq?: number;
   mergeGateVerifiedAt?: number;
+  mergeGateVerifiedSeq?: number;
   finalCheckGateVerifiedAt?: number;
+  finalCheckGateVerifiedSeq?: number;
   nodeGateVerifiedAt: Record<string, number>;
+  nodeGateVerifiedSeq: Record<string, number>;
   pendingActions: PendingOperatorAction[];
   operatorLog: OperatorActLog[];
   fitRequestCount: number;
@@ -237,6 +244,60 @@ function clearGateEntries(
   return next;
 }
 
+export function hasPendingCeilingGate(
+  s: Pick<
+    CanvasStoreState,
+    | "timelineT"
+    | "forkParam"
+    | "nodeOverrides"
+    | "forkGateVerifiedAt"
+    | "soylentGateVerifiedAt"
+    | "mergeGateVerifiedAt"
+    | "finalCheckGateVerifiedAt"
+  >,
+  umbrellaResolved: boolean,
+): boolean {
+  if (s.timelineT < TIMELINE_DURATION_SEC) return false;
+
+  const umbrellaOv = s.nodeOverrides["extract-umbrella"];
+  const forkOv = s.nodeOverrides["extract-umbrella-f1"];
+  const umbrellaForked = Boolean(s.forkParam || umbrellaOv?.forkedFromCp1);
+  if (umbrellaForked && !forkOv?.takeoverActive && s.forkGateVerifiedAt === undefined) {
+    return true;
+  }
+
+  const soylentOv = s.nodeOverrides["extract-soylent"];
+  if (
+    soylentOv?.askAnswered &&
+    !soylentOv?.takeoverActive &&
+    s.soylentGateVerifiedAt === undefined
+  ) {
+    return true;
+  }
+
+  const merge = s.nodeOverrides.merge;
+  const mergeResumed =
+    !merge?.takeoverActive &&
+    merge?.holdResolution !== "rejected" &&
+    (merge?.holdResolution === "approved" || merge?.takeoverResolvedAs === "fixed-it");
+  if (umbrellaResolved && mergeResumed && s.mergeGateVerifiedAt === undefined) {
+    return true;
+  }
+
+  const finalOv = s.nodeOverrides["final-check"];
+  if (
+    umbrellaResolved &&
+    mergeResumed &&
+    s.mergeGateVerifiedAt !== undefined &&
+    !finalOv?.takeoverActive &&
+    s.finalCheckGateVerifiedAt === undefined
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   scenario: "w1",
   worstCase: false,
@@ -262,11 +323,17 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   zoomLevel: "card",
   activeStreamCount: 0,
   nodeOverrides: {},
+  playbackEventSeq: 0,
   forkGateVerifiedAt: undefined,
+  forkGateVerifiedSeq: undefined,
   soylentGateVerifiedAt: undefined,
+  soylentGateVerifiedSeq: undefined,
   mergeGateVerifiedAt: undefined,
+  mergeGateVerifiedSeq: undefined,
   finalCheckGateVerifiedAt: undefined,
+  finalCheckGateVerifiedSeq: undefined,
   nodeGateVerifiedAt: {},
+  nodeGateVerifiedSeq: {},
   pendingActions: [],
   operatorLog: [],
   fitRequestCount: 0,
@@ -293,30 +360,57 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   advancePlayback: (t, umbrellaResolved) =>
     set((s) => {
       const timelineT = Math.max(0, Math.min(TIMELINE_DURATION_SEC, t));
+      // At the clamped 60s ceiling, only a genuine forward playback tick (`t > 60` or crossing
+      // into 60 from `< 60`) advances the causal sequence; zero-delta repeats at 60 keep the
+      // same sequence and never emit a ceiling gate.
+      const advancesCeilingSeq =
+        timelineT === TIMELINE_DURATION_SEC &&
+        (t > TIMELINE_DURATION_SEC || s.timelineT < TIMELINE_DURATION_SEC);
+      const nextSeq = advancesCeilingSeq ? s.playbackEventSeq + 1 : s.playbackEventSeq;
 
       const umbrellaOv = s.nodeOverrides["extract-umbrella"];
       const forkOv = s.nodeOverrides["extract-umbrella-f1"];
       const umbrellaForked = Boolean(s.forkParam || umbrellaOv?.forkedFromCp1);
       const forkGateFires =
+        s.forkGateVerifiedAt === undefined &&
         umbrellaForked &&
         !forkOv?.takeoverActive &&
         timelineT >= UMBRELLA_FORK_GATE_SEC &&
-        (umbrellaOv?.forkedAt === undefined || timelineT > umbrellaOv.forkedAt) &&
-        (forkOv?.takeoverStartedAt === undefined || timelineT > forkOv.takeoverStartedAt) &&
-        (forkOv?.takeoverHandedBackAt === undefined || timelineT > forkOv.takeoverHandedBackAt);
-      const forkGateVerifiedAt = s.forkGateVerifiedAt ?? (forkGateFires ? timelineT : undefined);
+        isStrictlyAfterCausalPoint(timelineT, nextSeq, {
+          at: umbrellaOv?.forkedAt,
+          seq: umbrellaOv?.forkedSeq,
+        }) &&
+        isStrictlyAfterCausalPoint(timelineT, nextSeq, {
+          at: forkOv?.takeoverStartedAt,
+          seq: forkOv?.takeoverStartedSeq,
+        }) &&
+        isStrictlyAfterCausalPoint(timelineT, nextSeq, {
+          at: forkOv?.takeoverHandedBackAt,
+          seq: forkOv?.takeoverHandedBackSeq,
+        });
+      const forkGateVerifiedAt = forkGateFires ? timelineT : s.forkGateVerifiedAt;
+      const forkGateVerifiedSeq = forkGateFires ? nextSeq : s.forkGateVerifiedSeq;
 
       const soylentOv = s.nodeOverrides["extract-soylent"];
       const soylentGateFires =
+        s.soylentGateVerifiedAt === undefined &&
         Boolean(soylentOv?.askAnswered) &&
         !soylentOv?.takeoverActive &&
         timelineT >= SOYLENT_GATE_SEC &&
-        (soylentOv?.askAnsweredAt === undefined || timelineT > soylentOv.askAnsweredAt) &&
-        (soylentOv?.takeoverStartedAt === undefined || timelineT > soylentOv.takeoverStartedAt) &&
-        (soylentOv?.takeoverHandedBackAt === undefined ||
-          timelineT > soylentOv.takeoverHandedBackAt);
-      const soylentGateVerifiedAt =
-        s.soylentGateVerifiedAt ?? (soylentGateFires ? timelineT : undefined);
+        isStrictlyAfterCausalPoint(timelineT, nextSeq, {
+          at: soylentOv?.askAnsweredAt,
+          seq: soylentOv?.askAnsweredSeq,
+        }) &&
+        isStrictlyAfterCausalPoint(timelineT, nextSeq, {
+          at: soylentOv?.takeoverStartedAt,
+          seq: soylentOv?.takeoverStartedSeq,
+        }) &&
+        isStrictlyAfterCausalPoint(timelineT, nextSeq, {
+          at: soylentOv?.takeoverHandedBackAt,
+          seq: soylentOv?.takeoverHandedBackSeq,
+        });
+      const soylentGateVerifiedAt = soylentGateFires ? timelineT : s.soylentGateVerifiedAt;
+      const soylentGateVerifiedSeq = soylentGateFires ? nextSeq : s.soylentGateVerifiedSeq;
 
       const merge = s.nodeOverrides.merge;
       const mergeResumed =
@@ -324,58 +418,106 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         merge?.holdResolution !== "rejected" &&
         (merge?.holdResolution === "approved" || merge?.takeoverResolvedAs === "fixed-it");
       const mergeGateFires =
+        s.mergeGateVerifiedAt === undefined &&
         umbrellaResolved &&
         mergeResumed &&
         timelineT >= MERGE_GATE_SEC &&
-        (merge?.holdResolvedAt === undefined || timelineT > merge.holdResolvedAt) &&
-        (merge?.takeoverStartedAt === undefined || timelineT > merge.takeoverStartedAt) &&
-        (merge?.takeoverHandedBackAt === undefined || timelineT > merge.takeoverHandedBackAt);
-      const mergeGateVerifiedAt = s.mergeGateVerifiedAt ?? (mergeGateFires ? timelineT : undefined);
+        isStrictlyAfterCausalPoint(timelineT, nextSeq, {
+          at: merge?.holdResolvedAt,
+          seq: merge?.holdResolvedSeq,
+        }) &&
+        isStrictlyAfterCausalPoint(timelineT, nextSeq, {
+          at: merge?.takeoverStartedAt,
+          seq: merge?.takeoverStartedSeq,
+        }) &&
+        isStrictlyAfterCausalPoint(timelineT, nextSeq, {
+          at: merge?.takeoverHandedBackAt,
+          seq: merge?.takeoverHandedBackSeq,
+        });
+      const mergeGateVerifiedAt = mergeGateFires ? timelineT : s.mergeGateVerifiedAt;
+      const mergeGateVerifiedSeq = mergeGateFires ? nextSeq : s.mergeGateVerifiedSeq;
 
       // Final-check gate requires merge to have ALREADY been verified on an earlier tick
-      // (strictly timelineT > s.mergeGateVerifiedAt) and timelineT >= FINAL_CHECK_GATE_SEC.
+      // (so priorMergeGateAt was already set before this tick) AND strictly after priorMergeGate
+      // in causal order (greater time, or greater sequence at the clamped 60s ceiling).
       const finalOv = s.nodeOverrides["final-check"];
       const priorMergeGateAt = s.mergeGateVerifiedAt;
+      const priorMergeGateSeq = s.mergeGateVerifiedSeq;
       const mergeAlreadyVerified =
         umbrellaResolved &&
         mergeResumed &&
         priorMergeGateAt !== undefined &&
         timelineT >= priorMergeGateAt &&
-        (merge?.holdResolvedAt === undefined || priorMergeGateAt > merge.holdResolvedAt) &&
-        (merge?.takeoverStartedAt === undefined || priorMergeGateAt > merge.takeoverStartedAt) &&
-        (merge?.takeoverHandedBackAt === undefined ||
-          priorMergeGateAt > merge.takeoverHandedBackAt) &&
-        (merge?.retriedAt === undefined || priorMergeGateAt > merge.retriedAt);
+        isStrictlyAfterCausalPoint(priorMergeGateAt, priorMergeGateSeq, {
+          at: merge?.holdResolvedAt,
+          seq: merge?.holdResolvedSeq,
+        }) &&
+        isStrictlyAfterCausalPoint(priorMergeGateAt, priorMergeGateSeq, {
+          at: merge?.takeoverStartedAt,
+          seq: merge?.takeoverStartedSeq,
+        }) &&
+        isStrictlyAfterCausalPoint(priorMergeGateAt, priorMergeGateSeq, {
+          at: merge?.takeoverHandedBackAt,
+          seq: merge?.takeoverHandedBackSeq,
+        }) &&
+        isStrictlyAfterCausalPoint(priorMergeGateAt, priorMergeGateSeq, {
+          at: merge?.retriedAt,
+          seq: merge?.retriedSeq,
+        });
       const finalCheckGateFires =
+        s.finalCheckGateVerifiedAt === undefined &&
         mergeAlreadyVerified &&
         !finalOv?.takeoverActive &&
         timelineT >= FINAL_CHECK_GATE_SEC &&
-        timelineT > priorMergeGateAt &&
-        (finalOv?.takeoverStartedAt === undefined || timelineT > finalOv.takeoverStartedAt) &&
-        (finalOv?.takeoverHandedBackAt === undefined || timelineT > finalOv.takeoverHandedBackAt) &&
-        (finalOv?.retriedAt === undefined || timelineT > finalOv.retriedAt);
-      const finalCheckGateVerifiedAt =
-        s.finalCheckGateVerifiedAt ?? (finalCheckGateFires ? timelineT : undefined);
+        isStrictlyAfterCausalPoint(timelineT, nextSeq, {
+          at: priorMergeGateAt,
+          seq: priorMergeGateSeq,
+        }) &&
+        isStrictlyAfterCausalPoint(timelineT, nextSeq, {
+          at: finalOv?.takeoverStartedAt,
+          seq: finalOv?.takeoverStartedSeq,
+        }) &&
+        isStrictlyAfterCausalPoint(timelineT, nextSeq, {
+          at: finalOv?.takeoverHandedBackAt,
+          seq: finalOv?.takeoverHandedBackSeq,
+        }) &&
+        isStrictlyAfterCausalPoint(timelineT, nextSeq, {
+          at: finalOv?.retriedAt,
+          seq: finalOv?.retriedSeq,
+        });
+      const finalCheckGateVerifiedAt = finalCheckGateFires ? timelineT : s.finalCheckGateVerifiedAt;
+      const finalCheckGateVerifiedSeq = finalCheckGateFires ? nextSeq : s.finalCheckGateVerifiedSeq;
 
       let nodeGateVerifiedAt = s.nodeGateVerifiedAt;
+      let nodeGateVerifiedSeq = s.nodeGateVerifiedSeq;
       const initechOv = s.nodeOverrides["extract-initech"];
       if (
         initechOv?.takeoverResolvedAs === "fixed-it" &&
         !initechOv.takeoverActive &&
         nodeGateVerifiedAt["extract-initech"] === undefined &&
         timelineT >= 41 &&
-        (initechOv.takeoverHandedBackAt === undefined || timelineT > initechOv.takeoverHandedBackAt)
+        isStrictlyAfterCausalPoint(timelineT, nextSeq, {
+          at: initechOv.takeoverHandedBackAt,
+          seq: initechOv.takeoverHandedBackSeq,
+        })
       ) {
         nodeGateVerifiedAt = { ...nodeGateVerifiedAt, "extract-initech": timelineT };
+        nodeGateVerifiedSeq = { ...nodeGateVerifiedSeq, "extract-initech": nextSeq };
       }
 
       return {
         timelineT,
+        playbackEventSeq: nextSeq,
         forkGateVerifiedAt,
+        forkGateVerifiedSeq,
         soylentGateVerifiedAt,
+        soylentGateVerifiedSeq,
         mergeGateVerifiedAt,
+        mergeGateVerifiedSeq,
         finalCheckGateVerifiedAt,
+        finalCheckGateVerifiedSeq,
         nodeGateVerifiedAt,
+        nodeGateVerifiedSeq,
       };
     }),
   setPlaying: (playing) => set({ playing }),
@@ -488,11 +630,17 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       focusedNodeId: undefined,
       pixelMode: false,
       nodeOverrides: {},
+      playbackEventSeq: 0,
       forkGateVerifiedAt: undefined,
+      forkGateVerifiedSeq: undefined,
       soylentGateVerifiedAt: undefined,
+      soylentGateVerifiedSeq: undefined,
       mergeGateVerifiedAt: undefined,
+      mergeGateVerifiedSeq: undefined,
       finalCheckGateVerifiedAt: undefined,
+      finalCheckGateVerifiedSeq: undefined,
       nodeGateVerifiedAt: {},
+      nodeGateVerifiedSeq: {},
       pendingActions: [],
       operatorLog: [],
       replayCount: s.replayCount + 1,
@@ -517,32 +665,44 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   retryFromCp1: (id) =>
     set((s) => {
       const prev = s.nodeOverrides[id] ?? {};
+      const nextSeq = s.playbackEventSeq + 1;
       const clearedIds = id === "extract-globex" ? [id, "extract-globex-2"] : [id];
       return {
+        playbackEventSeq: nextSeq,
         nodeOverrides: {
           ...s.nodeOverrides,
-          [id]: { ...prev, retriedFromCp1: true, retriedAt: s.timelineT },
+          [id]: { ...prev, retriedFromCp1: true, retriedAt: s.timelineT, retriedSeq: nextSeq },
         },
         forkGateVerifiedAt: id === "extract-umbrella-f1" ? undefined : s.forkGateVerifiedAt,
+        forkGateVerifiedSeq: id === "extract-umbrella-f1" ? undefined : s.forkGateVerifiedSeq,
         soylentGateVerifiedAt: id === "extract-soylent" ? undefined : s.soylentGateVerifiedAt,
+        soylentGateVerifiedSeq: id === "extract-soylent" ? undefined : s.soylentGateVerifiedSeq,
         mergeGateVerifiedAt: id === "merge" ? undefined : s.mergeGateVerifiedAt,
+        mergeGateVerifiedSeq: id === "merge" ? undefined : s.mergeGateVerifiedSeq,
         finalCheckGateVerifiedAt:
           id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedAt,
+        finalCheckGateVerifiedSeq:
+          id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedSeq,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, ...clearedIds),
+        nodeGateVerifiedSeq: clearGateEntries(s.nodeGateVerifiedSeq, ...clearedIds),
         playing: id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing,
       };
     }),
   forkFromCp1: (id) =>
     set((s) => {
       const prev = s.nodeOverrides[id] ?? {};
+      const nextSeq = s.playbackEventSeq + 1;
       const clearedIds = id === "extract-umbrella" ? [id, "extract-umbrella-f1"] : [id];
       return {
+        playbackEventSeq: nextSeq,
         nodeOverrides: {
           ...s.nodeOverrides,
-          [id]: { ...prev, forkedFromCp1: true, forkedAt: s.timelineT },
+          [id]: { ...prev, forkedFromCp1: true, forkedAt: s.timelineT, forkedSeq: nextSeq },
         },
         forkGateVerifiedAt: id === "extract-umbrella" ? undefined : s.forkGateVerifiedAt,
+        forkGateVerifiedSeq: id === "extract-umbrella" ? undefined : s.forkGateVerifiedSeq,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, ...clearedIds),
+        nodeGateVerifiedSeq: clearGateEntries(s.nodeGateVerifiedSeq, ...clearedIds),
         playing: id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing,
         operatorLog: [
           ...s.operatorLog,
@@ -562,31 +722,42 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   takeOverNode: (id) =>
     set((s) => {
       const prev = s.nodeOverrides[id] ?? {};
+      const nextSeq = s.playbackEventSeq + 1;
       return {
+        playbackEventSeq: nextSeq,
         nodeOverrides: {
           ...s.nodeOverrides,
           [id]: {
             ...prev,
             takeoverActive: true,
             takeoverStartedAt: s.timelineT,
+            takeoverStartedSeq: nextSeq,
             takeoverResolvedAs: undefined,
             takeoverKeys: prev.takeoverKeys ?? 0,
             takeoverClicks: prev.takeoverClicks ?? 0,
           },
         },
         forkGateVerifiedAt: id === "extract-umbrella-f1" ? undefined : s.forkGateVerifiedAt,
+        forkGateVerifiedSeq: id === "extract-umbrella-f1" ? undefined : s.forkGateVerifiedSeq,
         soylentGateVerifiedAt: id === "extract-soylent" ? undefined : s.soylentGateVerifiedAt,
+        soylentGateVerifiedSeq: id === "extract-soylent" ? undefined : s.soylentGateVerifiedSeq,
         mergeGateVerifiedAt: id === "merge" ? undefined : s.mergeGateVerifiedAt,
+        mergeGateVerifiedSeq: id === "merge" ? undefined : s.mergeGateVerifiedSeq,
         finalCheckGateVerifiedAt:
           id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedAt,
+        finalCheckGateVerifiedSeq:
+          id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedSeq,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
+        nodeGateVerifiedSeq: clearGateEntries(s.nodeGateVerifiedSeq, id),
         playing: id === "extract-umbrella" && s.timelineT === UMBRELLA_FAIL_SEC ? true : s.playing,
       };
     }),
   handBackFixedIt: (id) =>
     set((s) => {
       const prev = s.nodeOverrides[id] ?? {};
+      const nextSeq = s.playbackEventSeq + 1;
       return {
+        playbackEventSeq: nextSeq,
         nodeOverrides: {
           ...s.nodeOverrides,
           [id]: {
@@ -594,14 +765,21 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
             takeoverActive: false,
             takeoverResolvedAs: "fixed-it",
             takeoverHandedBackAt: s.timelineT,
+            takeoverHandedBackSeq: nextSeq,
           },
         },
         forkGateVerifiedAt: id === "extract-umbrella-f1" ? undefined : s.forkGateVerifiedAt,
+        forkGateVerifiedSeq: id === "extract-umbrella-f1" ? undefined : s.forkGateVerifiedSeq,
         soylentGateVerifiedAt: id === "extract-soylent" ? undefined : s.soylentGateVerifiedAt,
+        soylentGateVerifiedSeq: id === "extract-soylent" ? undefined : s.soylentGateVerifiedSeq,
         mergeGateVerifiedAt: id === "merge" ? undefined : s.mergeGateVerifiedAt,
+        mergeGateVerifiedSeq: id === "merge" ? undefined : s.mergeGateVerifiedSeq,
         finalCheckGateVerifiedAt:
           id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedAt,
+        finalCheckGateVerifiedSeq:
+          id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedSeq,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
+        nodeGateVerifiedSeq: clearGateEntries(s.nodeGateVerifiedSeq, id),
         operatorLog: [
           ...s.operatorLog,
           {
@@ -620,13 +798,16 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   answerAsk: (id) =>
     set((s) => {
       const prev = s.nodeOverrides[id] ?? {};
+      const nextSeq = s.playbackEventSeq + 1;
       return {
+        playbackEventSeq: nextSeq,
         nodeOverrides: {
           ...s.nodeOverrides,
           [id]: {
             ...prev,
             askAnswered: true,
             askAnsweredAt: s.timelineT,
+            askAnsweredSeq: nextSeq,
             extraActions: [
               ...(prev.extraActions ?? []),
               {
@@ -641,8 +822,11 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           },
         },
         soylentGateVerifiedAt: id === "extract-soylent" ? undefined : s.soylentGateVerifiedAt,
+        soylentGateVerifiedSeq: id === "extract-soylent" ? undefined : s.soylentGateVerifiedSeq,
         finalCheckGateVerifiedAt: id === "final-check" ? undefined : s.finalCheckGateVerifiedAt,
+        finalCheckGateVerifiedSeq: id === "final-check" ? undefined : s.finalCheckGateVerifiedSeq,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
+        nodeGateVerifiedSeq: clearGateEntries(s.nodeGateVerifiedSeq, id),
         operatorLog: [
           ...s.operatorLog,
           {
@@ -675,14 +859,17 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   resolveHold: (id, resolution) =>
     set((s) => {
       const prev = s.nodeOverrides[id] ?? {};
+      const nextSeq = s.playbackEventSeq + 1;
       const nextOv: NodeOverride = {
         ...prev,
         holdResolution: resolution,
         holdResolvedAt: s.timelineT,
+        holdResolvedSeq: nextSeq,
       };
       if (resolution === "fixed-it") {
         nextOv.takeoverActive = true;
         nextOv.takeoverStartedAt = s.timelineT;
+        nextOv.takeoverStartedSeq = nextSeq;
         nextOv.takeoverResolvedAs = undefined;
         nextOv.takeoverKeys = prev.takeoverKeys ?? 0;
         nextOv.takeoverClicks = prev.takeoverClicks ?? 0;
@@ -691,14 +878,19 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         nextOv.takeoverResolvedAs = undefined;
       }
       return {
+        playbackEventSeq: nextSeq,
         nodeOverrides: {
           ...s.nodeOverrides,
           [id]: nextOv,
         },
         mergeGateVerifiedAt: id === "merge" ? undefined : s.mergeGateVerifiedAt,
+        mergeGateVerifiedSeq: id === "merge" ? undefined : s.mergeGateVerifiedSeq,
         finalCheckGateVerifiedAt:
           id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedAt,
+        finalCheckGateVerifiedSeq:
+          id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedSeq,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
+        nodeGateVerifiedSeq: clearGateEntries(s.nodeGateVerifiedSeq, id),
         operatorLog: [
           ...s.operatorLog,
           {
@@ -717,25 +909,34 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   undoHoldResolution: (id) =>
     set((s) => {
       const prev = s.nodeOverrides[id] ?? {};
+      const nextSeq = s.playbackEventSeq + 1;
       const nextOv: NodeOverride = {
         ...prev,
         holdResolution: undefined,
         holdResolvedAt: undefined,
+        holdResolvedSeq: undefined,
         takeoverActive: undefined,
         takeoverStartedAt: undefined,
+        takeoverStartedSeq: undefined,
         takeoverResolvedAs: undefined,
         takeoverHandedBackAt: undefined,
+        takeoverHandedBackSeq: undefined,
         paused: false,
       };
       return {
+        playbackEventSeq: nextSeq,
         nodeOverrides: {
           ...s.nodeOverrides,
           [id]: nextOv,
         },
         mergeGateVerifiedAt: id === "merge" ? undefined : s.mergeGateVerifiedAt,
+        mergeGateVerifiedSeq: id === "merge" ? undefined : s.mergeGateVerifiedSeq,
         finalCheckGateVerifiedAt:
           id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedAt,
+        finalCheckGateVerifiedSeq:
+          id === "merge" || id === "final-check" ? undefined : s.finalCheckGateVerifiedSeq,
         nodeGateVerifiedAt: clearGateEntries(s.nodeGateVerifiedAt, id),
+        nodeGateVerifiedSeq: clearGateEntries(s.nodeGateVerifiedSeq, id),
       };
     }),
   pinElement: (nodeId, elementId, label, value) =>
@@ -752,10 +953,15 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           worstCase: s.worstCase,
           groupPositions: s.groupPositions,
           forkGateVerifiedAt: s.forkGateVerifiedAt,
+          forkGateVerifiedSeq: s.forkGateVerifiedSeq,
           soylentGateVerifiedAt: s.soylentGateVerifiedAt,
+          soylentGateVerifiedSeq: s.soylentGateVerifiedSeq,
           mergeGateVerifiedAt: s.mergeGateVerifiedAt,
+          mergeGateVerifiedSeq: s.mergeGateVerifiedSeq,
           finalCheckGateVerifiedAt: s.finalCheckGateVerifiedAt,
+          finalCheckGateVerifiedSeq: s.finalCheckGateVerifiedSeq,
           nodeGateVerifiedAt: s.nodeGateVerifiedAt,
+          nodeGateVerifiedSeq: s.nodeGateVerifiedSeq,
         },
       );
       const node = snap.nodes.find((n) => n.id === nodeId);
@@ -827,10 +1033,15 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
           worstCase: s.worstCase,
           groupPositions: s.groupPositions,
           forkGateVerifiedAt: s.forkGateVerifiedAt,
+          forkGateVerifiedSeq: s.forkGateVerifiedSeq,
           soylentGateVerifiedAt: s.soylentGateVerifiedAt,
+          soylentGateVerifiedSeq: s.soylentGateVerifiedSeq,
           mergeGateVerifiedAt: s.mergeGateVerifiedAt,
+          mergeGateVerifiedSeq: s.mergeGateVerifiedSeq,
           finalCheckGateVerifiedAt: s.finalCheckGateVerifiedAt,
+          finalCheckGateVerifiedSeq: s.finalCheckGateVerifiedSeq,
           nodeGateVerifiedAt: s.nodeGateVerifiedAt,
+          nodeGateVerifiedSeq: s.nodeGateVerifiedSeq,
         },
       );
       const node = snap.nodes.find((n) => n.id === target.nodeId);
@@ -929,10 +1140,15 @@ export function getActiveSnapshot(): CanvasSnapshot {
       worstCase: s.worstCase,
       groupPositions: s.groupPositions,
       forkGateVerifiedAt: s.forkGateVerifiedAt,
+      forkGateVerifiedSeq: s.forkGateVerifiedSeq,
       soylentGateVerifiedAt: s.soylentGateVerifiedAt,
+      soylentGateVerifiedSeq: s.soylentGateVerifiedSeq,
       mergeGateVerifiedAt: s.mergeGateVerifiedAt,
+      mergeGateVerifiedSeq: s.mergeGateVerifiedSeq,
       finalCheckGateVerifiedAt: s.finalCheckGateVerifiedAt,
+      finalCheckGateVerifiedSeq: s.finalCheckGateVerifiedSeq,
       nodeGateVerifiedAt: s.nodeGateVerifiedAt,
+      nodeGateVerifiedSeq: s.nodeGateVerifiedSeq,
     },
   );
 }

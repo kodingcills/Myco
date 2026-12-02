@@ -22,7 +22,7 @@ import {
   renderCanvasWorld,
   type ScreenBox,
 } from "../../canvas/canvas-renderer.ts";
-import { nodeSortOrder, useCanvasStore } from "../../canvas/canvas-store.ts";
+import { hasPendingCeilingGate, nodeSortOrder, useCanvasStore } from "../../canvas/canvas-store.ts";
 import { MockStreamPool } from "../../canvas/mock-streams.ts";
 import type { CanvasNode, NodeOverride, NodeStatus, ZoomLevel } from "../../canvas/types.ts";
 import {
@@ -184,10 +184,15 @@ export function CanvasApp() {
   const activeStreamCount = useCanvasStore((s) => s.activeStreamCount);
   const nodeOverrides = useCanvasStore((s) => s.nodeOverrides);
   const forkGateVerifiedAt = useCanvasStore((s) => s.forkGateVerifiedAt);
+  const forkGateVerifiedSeq = useCanvasStore((s) => s.forkGateVerifiedSeq);
   const soylentGateVerifiedAt = useCanvasStore((s) => s.soylentGateVerifiedAt);
+  const soylentGateVerifiedSeq = useCanvasStore((s) => s.soylentGateVerifiedSeq);
   const mergeGateVerifiedAt = useCanvasStore((s) => s.mergeGateVerifiedAt);
+  const mergeGateVerifiedSeq = useCanvasStore((s) => s.mergeGateVerifiedSeq);
   const finalCheckGateVerifiedAt = useCanvasStore((s) => s.finalCheckGateVerifiedAt);
+  const finalCheckGateVerifiedSeq = useCanvasStore((s) => s.finalCheckGateVerifiedSeq);
   const nodeGateVerifiedAt = useCanvasStore((s) => s.nodeGateVerifiedAt);
+  const nodeGateVerifiedSeq = useCanvasStore((s) => s.nodeGateVerifiedSeq);
   const fitRequestCount = useCanvasStore((s) => s.fitRequestCount);
   const cameraPanRequest = useCanvasStore((s) => s.cameraPanRequest);
 
@@ -304,13 +309,19 @@ export function CanvasApp() {
         focusInstant: Boolean(focus),
         pixelMode: Boolean(focus && pixel),
         nodeOverrides: overrides,
+        playbackEventSeq: 0,
         forkGateVerifiedAt:
           fork && safeT >= UMBRELLA_FORK_GATE_SEC ? UMBRELLA_FORK_GATE_SEC : undefined,
+        forkGateVerifiedSeq: undefined,
         soylentGateVerifiedAt: fork && safeT >= FINAL_CHECK_GATE_SEC ? SOYLENT_GATE_SEC : undefined,
+        soylentGateVerifiedSeq: undefined,
         mergeGateVerifiedAt: fork && safeT >= FINAL_CHECK_GATE_SEC ? MERGE_GATE_SEC : undefined,
+        mergeGateVerifiedSeq: undefined,
         finalCheckGateVerifiedAt:
           fork && safeT >= FINAL_CHECK_GATE_SEC ? FINAL_CHECK_GATE_SEC : undefined,
+        finalCheckGateVerifiedSeq: undefined,
         nodeGateVerifiedAt: {},
+        nodeGateVerifiedSeq: {},
         fitRequestCount: prevStore.fitRequestCount + 1,
       });
       initializedCameraRef.current = false;
@@ -338,10 +349,15 @@ export function CanvasApp() {
           stageCols,
           groupPositions,
           forkGateVerifiedAt,
+          forkGateVerifiedSeq,
           soylentGateVerifiedAt,
+          soylentGateVerifiedSeq,
           mergeGateVerifiedAt,
+          mergeGateVerifiedSeq,
           finalCheckGateVerifiedAt,
+          finalCheckGateVerifiedSeq,
           nodeGateVerifiedAt,
+          nodeGateVerifiedSeq,
         },
       ),
     [
@@ -356,10 +372,15 @@ export function CanvasApp() {
       stageCols,
       groupPositions,
       forkGateVerifiedAt,
+      forkGateVerifiedSeq,
       soylentGateVerifiedAt,
+      soylentGateVerifiedSeq,
       mergeGateVerifiedAt,
+      mergeGateVerifiedSeq,
       finalCheckGateVerifiedAt,
+      finalCheckGateVerifiedSeq,
       nodeGateVerifiedAt,
+      nodeGateVerifiedSeq,
     ],
   );
 
@@ -653,7 +674,7 @@ export function CanvasApp() {
     let raf = 0;
     let last = performance.now();
     const step = (now: number) => {
-      const dtSec = Math.min(0.1, (now - last) / 1000);
+      const dtSec = Math.min(0.1, Math.max(0, (now - last) / 1000));
       last = now;
       const store = useCanvasStore.getState();
       const prevT = store.timelineT;
@@ -682,7 +703,10 @@ export function CanvasApp() {
       }
 
       store.advancePlayback(nextT, umbrellaResolved);
-      if (nextT >= TIMELINE_DURATION_SEC) {
+      if (
+        nextT >= TIMELINE_DURATION_SEC &&
+        !hasPendingCeilingGate(useCanvasStore.getState(), umbrellaResolved)
+      ) {
         store.setPlaying(false);
         return;
       }

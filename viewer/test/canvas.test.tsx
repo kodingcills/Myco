@@ -9,6 +9,7 @@ import {
 } from "../src/canvas/canvas-renderer.ts";
 import {
   getActiveSnapshot,
+  hasPendingCeilingGate,
   LAYOUT_STORAGE_KEY,
   loadSavedLayout,
   useCanvasStore,
@@ -178,11 +179,17 @@ beforeEach(() => {
     commandMenuOpen: false,
     shortcutsOpen: false,
     nodeOverrides: {},
+    playbackEventSeq: 0,
     forkGateVerifiedAt: undefined,
+    forkGateVerifiedSeq: undefined,
     soylentGateVerifiedAt: undefined,
+    soylentGateVerifiedSeq: undefined,
     mergeGateVerifiedAt: undefined,
+    mergeGateVerifiedSeq: undefined,
     finalCheckGateVerifiedAt: undefined,
+    finalCheckGateVerifiedSeq: undefined,
     nodeGateVerifiedAt: {},
+    nodeGateVerifiedSeq: {},
     pendingActions: [],
     operatorLog: [],
   });
@@ -586,6 +593,178 @@ test("final-check requires its own gate event after eligibility: late merge appr
   );
 });
 
+test("final-check completes via a distinct later playback event at the 60s ceiling across all three W1 variants", () => {
+  const ceilingVariants = [
+    { name: "w1-operator-fork", forkParam: false, worstCase: false },
+    { name: "w1-fork-param", forkParam: true, worstCase: false },
+    { name: "w1-worst-operator-fork", forkParam: false, worstCase: true },
+  ] as const;
+
+  for (const variant of ceilingVariants) {
+    useCanvasStore.getState().replayDemo();
+    const store = useCanvasStore.getState();
+    store.setWorstCase(variant.worstCase);
+    store.setForkParam(variant.forkParam);
+    store.setPlaying(false);
+
+    // Establish a legitimately verified umbrella fork first.
+    if (!variant.forkParam) {
+      store.setTimelineT(30);
+      store.forkFromCp1("extract-umbrella");
+      store.setPlaying(false);
+    } else {
+      store.setTimelineT(30);
+    }
+    store.advancePlayback(UMBRELLA_FORK_GATE_SEC, true);
+    expect(useCanvasStore.getState().forkGateVerifiedAt, variant.name).toBe(UMBRELLA_FORK_GATE_SEC);
+
+    // Approve Merge at 59.95 s while paused, then advance across 60 s (60.05 s -> clamped 60 s).
+    store.setTimelineT(59.95);
+    store.resolveHold("merge", "approved");
+    store.advancePlayback(60.05, true);
+
+    const afterMergeTick = useCanvasStore.getState();
+    expect(afterMergeTick.timelineT, variant.name).toBe(60);
+    expect(afterMergeTick.mergeGateVerifiedAt, variant.name).toBe(60);
+    expect(afterMergeTick.mergeGateVerifiedSeq, variant.name).toBeDefined();
+    expect(afterMergeTick.finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(hasPendingCeilingGate(afterMergeTick, true), variant.name).toBe(true);
+
+    const snap1 = getActiveSnapshot();
+    expect(snap1.nodes.find((n) => n.id === "merge")?.status, variant.name).toBe("verified");
+    expect(snap1.nodes.find((n) => n.id === "merge")?.verdictLabel, variant.name).toBe("Verified");
+    expect(snap1.nodes.find((n) => n.id === "final-check")?.status, variant.name).toBe("running");
+    expect(
+      snap1.nodes.find((n) => n.id === "final-check")?.verdictLabel,
+      variant.name,
+    ).toBeUndefined();
+
+    // Negative control 1: zero-delta repeat at 60 s does not record final-check's gate.
+    store.advancePlayback(60, true);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.status,
+      variant.name,
+    ).toBe("running");
+
+    // Negative control 2: scrubbing alone never records final-check's gate.
+    store.setTimelineT(59.95);
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.status,
+      variant.name,
+    ).toBe("queued");
+    store.setTimelineT(60);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.status,
+      variant.name,
+    ).toBe("running");
+
+    // Negative control 3: direct snapshot with equal ceiling timestamps & equal/missing seq cannot verify.
+    const sameSeqSnap = buildCanvasSnapshot(
+      "w1",
+      60,
+      useCanvasStore.getState().nodeOverrides,
+      {},
+      false,
+      {},
+      {
+        forkParam: variant.forkParam,
+        worstCase: variant.worstCase,
+        forkGateVerifiedAt: UMBRELLA_FORK_GATE_SEC,
+        mergeGateVerifiedAt: 60,
+        mergeGateVerifiedSeq: afterMergeTick.mergeGateVerifiedSeq,
+        finalCheckGateVerifiedAt: 60,
+        finalCheckGateVerifiedSeq: afterMergeTick.mergeGateVerifiedSeq,
+      },
+    );
+    expect(sameSeqSnap.nodes.find((n) => n.id === "final-check")?.status, variant.name).toBe(
+      "running",
+    );
+    expect(
+      sameSeqSnap.nodes.find((n) => n.id === "final-check")?.verdictLabel,
+      variant.name,
+    ).toBeUndefined();
+
+    // Positive control: a distinct later eligible playback tick at the ceiling (e.g. 60 + 0.016s)
+    // records final-check's own gate event even though display time remains clamped at 60 s.
+    store.advancePlayback(60.016, true);
+    const afterFinalTick = useCanvasStore.getState();
+    expect(afterFinalTick.timelineT, variant.name).toBe(60);
+    expect(afterFinalTick.finalCheckGateVerifiedAt, variant.name).toBe(60);
+    expect(afterFinalTick.finalCheckGateVerifiedSeq, variant.name).toBeGreaterThan(
+      afterFinalTick.mergeGateVerifiedSeq!,
+    );
+    expect(hasPendingCeilingGate(afterFinalTick, true), variant.name).toBe(false);
+    const snap2 = getActiveSnapshot();
+    expect(snap2.nodes.find((n) => n.id === "final-check")?.status, variant.name).toBe("verified");
+    expect(snap2.nodes.find((n) => n.id === "final-check")?.verdictLabel, variant.name).toBe(
+      "Verified",
+    );
+
+    // Stale lifecycle controls at the ceiling: takeover + hand-back clears prior gate,
+    // same-tick & scrub stay Running, stale seq snapshot stays Running, later tick re-verifies.
+    const staleFinalSeq = afterFinalTick.finalCheckGateVerifiedSeq!;
+    store.takeOverNode("final-check");
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.verdictLabel,
+      variant.name,
+    ).toBeUndefined();
+    store.handBackFixedIt("final-check");
+    store.advancePlayback(60, true);
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    store.setTimelineT(59.9);
+    store.setTimelineT(60);
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.status,
+      variant.name,
+    ).toBe("running");
+
+    const staleFinalSnap = buildCanvasSnapshot(
+      "w1",
+      60,
+      useCanvasStore.getState().nodeOverrides,
+      {},
+      false,
+      {},
+      {
+        forkParam: variant.forkParam,
+        worstCase: variant.worstCase,
+        forkGateVerifiedAt: UMBRELLA_FORK_GATE_SEC,
+        mergeGateVerifiedAt: 60,
+        mergeGateVerifiedSeq: afterFinalTick.mergeGateVerifiedSeq,
+        finalCheckGateVerifiedAt: 60,
+        finalCheckGateVerifiedSeq: staleFinalSeq,
+      },
+    );
+    expect(staleFinalSnap.nodes.find((n) => n.id === "final-check")?.status, variant.name).toBe(
+      "running",
+    );
+
+    store.advancePlayback(60.05, true);
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.verdictLabel,
+      variant.name,
+    ).toBe("Verified");
+
+    // Reject & Undo clear both merge and final-check ceiling gates and never keep autoplay pending.
+    store.resolveHold("merge", "rejected");
+    expect(useCanvasStore.getState().mergeGateVerifiedAt, variant.name).toBeUndefined();
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(hasPendingCeilingGate(useCanvasStore.getState(), true), variant.name).toBe(false);
+    expect(
+      getActiveSnapshot().nodes.find((n) => n.id === "final-check")?.status,
+      variant.name,
+    ).toBe("queued");
+
+    store.undoHoldResolution("merge");
+    expect(useCanvasStore.getState().mergeGateVerifiedAt, variant.name).toBeUndefined();
+    expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
+    expect(hasPendingCeilingGate(useCanvasStore.getState(), true), variant.name).toBe(false);
+  }
+});
+
 test("extract-soylent answerAsk NEVER manufactures Verified at frozen time or scrub; requires a later gate event", () => {
   for (const frozenT of [46, 50, 60, 68]) {
     useCanvasStore.getState().replayDemo();
@@ -969,11 +1148,17 @@ test("hard gate-integrity invariant: no operator action sets or preserves Verifi
             timelineT: t,
             playing: false,
             nodeOverrides: {},
+            playbackEventSeq: 0,
             forkGateVerifiedAt: undefined,
+            forkGateVerifiedSeq: undefined,
             soylentGateVerifiedAt: undefined,
+            soylentGateVerifiedSeq: undefined,
             mergeGateVerifiedAt: undefined,
+            mergeGateVerifiedSeq: undefined,
             finalCheckGateVerifiedAt: undefined,
+            finalCheckGateVerifiedSeq: undefined,
             nodeGateVerifiedAt: {},
+            nodeGateVerifiedSeq: {},
             pendingActions: [],
             operatorLog: [],
           });

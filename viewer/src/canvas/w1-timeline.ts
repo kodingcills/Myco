@@ -211,18 +211,49 @@ function applyPinOverrides(tree: ElementTreeNode[], pinnedIds: string[]): Elemen
   }));
 }
 
+export interface CausalPoint {
+  at?: number;
+  seq?: number;
+}
+
+/**
+ * Returns true when a gate event `(gateAt, gateSeq)` occurred strictly after `prior`.
+ * Below the timeline ceiling, strictly greater timestamp is required; at the clamped
+ * ceiling (`TIMELINE_DURATION_SEC`), a strictly greater monotonic event sequence proves
+ * a distinct later playback event without conflating same-tick or stale ceiling events.
+ */
+export function isStrictlyAfterCausalPoint(
+  gateAt: number,
+  gateSeq: number | undefined,
+  prior: CausalPoint,
+): boolean {
+  if (prior.at === undefined) return true;
+  if (gateAt > prior.at) return true;
+  if (
+    gateAt === prior.at &&
+    gateAt === TIMELINE_DURATION_SEC &&
+    gateSeq !== undefined &&
+    prior.seq !== undefined &&
+    gateSeq > prior.seq
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Returns true strictly when an explicit gate event timestamp exists at or before `t`
- * AND strictly after every triggering operator intervention timestamp.
+ * AND strictly after every triggering causal point (prior gate or operator intervention).
  */
 function hasGateEventAtOrBefore(
   gateAt: number | undefined,
   t: number,
-  ...afterTimes: Array<number | undefined>
+  gateSeq: number | undefined,
+  ...afterPoints: CausalPoint[]
 ): boolean {
   if (gateAt === undefined || !Number.isFinite(gateAt) || t < gateAt) return false;
-  for (const actionT of afterTimes) {
-    if (actionT !== undefined && gateAt <= actionT) return false;
+  for (const prior of afterPoints) {
+    if (!isStrictlyAfterCausalPoint(gateAt, gateSeq, prior)) return false;
   }
   return true;
 }
@@ -237,6 +268,7 @@ function applyNodeOverride(
   ov?: NodeOverride,
   t?: number,
   nodeGateAt?: number,
+  nodeGateSeq?: number,
 ): CanvasNode {
   if (!ov) return node;
   const next: CanvasNode = { ...node };
@@ -247,20 +279,27 @@ function applyNodeOverride(
   }
   if (ov.paused !== undefined) next.paused = ov.paused;
 
-  const hasGateAfter = (...afterTimes: Array<number | undefined>): boolean =>
-    t !== undefined && hasGateEventAtOrBefore(nodeGateAt, t, ...afterTimes);
+  const hasGateAfter = (...afterPoints: CausalPoint[]): boolean =>
+    t !== undefined && hasGateEventAtOrBefore(nodeGateAt, t, nodeGateSeq, ...afterPoints);
 
   if (ov.askAnswered) {
     next.asksResolved = true;
     if (next.status === "asks") {
       next.status = "running";
-    } else if (next.status === "verified" && !hasGateAfter(ov.askAnsweredAt)) {
+    } else if (
+      next.status === "verified" &&
+      !hasGateAfter({ at: ov.askAnsweredAt, seq: ov.askAnsweredSeq })
+    ) {
       next.status = "running";
       next.verdictLabel = undefined;
     }
   }
 
-  if (ov.retriedFromCp1 && next.status === "verified" && !hasGateAfter(ov.retriedAt)) {
+  if (
+    ov.retriedFromCp1 &&
+    next.status === "verified" &&
+    !hasGateAfter({ at: ov.retriedAt, seq: ov.retriedSeq })
+  ) {
     next.status = "running";
     next.verdictLabel = undefined;
   }
@@ -270,7 +309,8 @@ function applyNodeOverride(
     if (ov.holdResolution === "approved") {
       if (
         next.status === "hold" ||
-        (next.status === "verified" && !hasGateAfter(ov.holdResolvedAt))
+        (next.status === "verified" &&
+          !hasGateAfter({ at: ov.holdResolvedAt, seq: ov.holdResolvedSeq }))
       ) {
         next.status = "running";
         next.verdictLabel = undefined;
@@ -293,7 +333,11 @@ function applyNodeOverride(
         next.verdictLabel = undefined;
       }
     }
-  } else if (ov.holdResolution && next.status === "verified" && !hasGateAfter(ov.holdResolvedAt)) {
+  } else if (
+    ov.holdResolution &&
+    next.status === "verified" &&
+    !hasGateAfter({ at: ov.holdResolvedAt, seq: ov.holdResolvedSeq })
+  ) {
     next.status =
       ov.holdResolution === "fixed-it"
         ? "takeover"
@@ -331,7 +375,11 @@ function applyNodeOverride(
       if (
         next.status === "takeover" ||
         (next.status === "hold" && ov.holdResolution !== "rejected") ||
-        (next.status === "verified" && !hasGateAfter(ov.takeoverStartedAt, ov.takeoverHandedBackAt))
+        (next.status === "verified" &&
+          !hasGateAfter(
+            { at: ov.takeoverStartedAt, seq: ov.takeoverStartedSeq },
+            { at: ov.takeoverHandedBackAt, seq: ov.takeoverHandedBackSeq },
+          ))
       ) {
         next.status = "running";
         if (next.verdictLabel === "Verified") next.verdictLabel = undefined;
@@ -519,10 +567,15 @@ function attentionRank(node: { status: NodeStatus; supersededBy?: string }): num
 export interface BuildSnapshotOptions {
   forkParam?: boolean;
   forkGateVerifiedAt?: number;
+  forkGateVerifiedSeq?: number;
   soylentGateVerifiedAt?: number;
+  soylentGateVerifiedSeq?: number;
   mergeGateVerifiedAt?: number;
+  mergeGateVerifiedSeq?: number;
   finalCheckGateVerifiedAt?: number;
+  finalCheckGateVerifiedSeq?: number;
   nodeGateVerifiedAt?: Readonly<Record<string, number>>;
+  nodeGateVerifiedSeq?: Readonly<Record<string, number>>;
   worstCase?: boolean;
   stageCols?: 1 | 2;
   groupPositions?: Record<string, { x: number; y: number; pinned?: boolean }>;
@@ -677,6 +730,7 @@ export function buildW1Snapshot(
     overrides.inventory,
     t,
     options.nodeGateVerifiedAt?.inventory,
+    options.nodeGateVerifiedSeq?.inventory,
   );
 
   // Layer 1: 12 suppliers inside stage frame + automatic globex·2 + user-triggered umbrella·f1
@@ -878,15 +932,20 @@ export function buildW1Snapshot(
         const soylentOv = overrides[id];
         const answered = Boolean(soylentOv?.askAnswered);
         const soylentGateAt = options.soylentGateVerifiedAt ?? options.nodeGateVerifiedAt?.[id];
+        const soylentGateSeq =
+          options.soylentGateVerifiedAt !== undefined
+            ? options.soylentGateVerifiedSeq
+            : options.nodeGateVerifiedSeq?.[id];
         const soylentGateVerified =
           answered &&
           hasGateEventAtOrBefore(
             soylentGateAt,
             t,
-            soylentOv?.askAnsweredAt,
-            soylentOv?.takeoverStartedAt,
-            soylentOv?.takeoverHandedBackAt,
-            soylentOv?.retriedAt,
+            soylentGateSeq,
+            { at: soylentOv?.askAnsweredAt, seq: soylentOv?.askAnsweredSeq },
+            { at: soylentOv?.takeoverStartedAt, seq: soylentOv?.takeoverStartedSeq },
+            { at: soylentOv?.takeoverHandedBackAt, seq: soylentOv?.takeoverHandedBackSeq },
+            { at: soylentOv?.retriedAt, seq: soylentOv?.retriedSeq },
           );
         if (soylentGateVerified) {
           status = "verified";
@@ -1095,14 +1154,16 @@ export function buildW1Snapshot(
       const globexOv = overrides[id];
       const retryOv = overrides[retryId];
       const retryGateAt = options.nodeGateVerifiedAt?.[retryId];
+      const retryGateSeq = options.nodeGateVerifiedSeq?.[retryId];
       const retryDone = globexOv?.retriedFromCp1
         ? hasGateEventAtOrBefore(
             retryGateAt,
             t,
-            globexOv.retriedAt,
-            retryOv?.takeoverStartedAt,
-            retryOv?.takeoverHandedBackAt,
-            retryOv?.retriedAt,
+            retryGateSeq,
+            { at: globexOv.retriedAt, seq: globexOv.retriedSeq },
+            { at: retryOv?.takeoverStartedAt, seq: retryOv?.takeoverStartedSeq },
+            { at: retryOv?.takeoverHandedBackAt, seq: retryOv?.takeoverHandedBackSeq },
+            { at: retryOv?.retriedAt, seq: retryOv?.retriedSeq },
           )
         : t >= 28;
       const retryNode = applyNodeOverride(
@@ -1186,6 +1247,7 @@ export function buildW1Snapshot(
         retryOv,
         t,
         retryGateAt,
+        retryGateSeq,
       );
       childByParent.set(id, retryNode);
       edges.push({
@@ -1203,13 +1265,18 @@ export function buildW1Snapshot(
       const forkId = "extract-umbrella-f1";
       const forkOv = overrides[forkId];
       const forkGateAt = options.forkGateVerifiedAt ?? options.nodeGateVerifiedAt?.[forkId];
+      const forkGateSeq =
+        options.forkGateVerifiedAt !== undefined
+          ? options.forkGateVerifiedSeq
+          : options.nodeGateVerifiedSeq?.[forkId];
       const forkDone = hasGateEventAtOrBefore(
         forkGateAt,
         t,
-        umbrellaOv?.forkedAt,
-        forkOv?.takeoverStartedAt,
-        forkOv?.takeoverHandedBackAt,
-        forkOv?.retriedAt,
+        forkGateSeq,
+        { at: umbrellaOv?.forkedAt, seq: umbrellaOv?.forkedSeq },
+        { at: forkOv?.takeoverStartedAt, seq: forkOv?.takeoverStartedSeq },
+        { at: forkOv?.takeoverHandedBackAt, seq: forkOv?.takeoverHandedBackSeq },
+        { at: forkOv?.retriedAt, seq: forkOv?.retriedSeq },
       );
       const noteText = "Map col A Item # instead of col B Category";
       const forkNode = applyNodeOverride(
@@ -1308,6 +1375,7 @@ export function buildW1Snapshot(
         forkOv,
         t,
         forkGateAt,
+        forkGateSeq,
       );
       childByParent.set(id, forkNode);
       edges.push({
@@ -1335,16 +1403,21 @@ export function buildW1Snapshot(
     mergeOv?.holdResolution !== "rejected" &&
     (mergeOv?.holdResolution === "approved" || mergeOv?.takeoverResolvedAs === "fixed-it");
   const mergeGateAt = options.mergeGateVerifiedAt ?? options.nodeGateVerifiedAt?.merge;
+  const mergeGateSeq =
+    options.mergeGateVerifiedAt !== undefined
+      ? options.mergeGateVerifiedSeq
+      : options.nodeGateVerifiedSeq?.merge;
   const mergeGateVerified =
     mergeStarted &&
     mergeResumed &&
     hasGateEventAtOrBefore(
       mergeGateAt,
       t,
-      mergeOv?.holdResolvedAt,
-      mergeOv?.takeoverStartedAt,
-      mergeOv?.takeoverHandedBackAt,
-      mergeOv?.retriedAt,
+      mergeGateSeq,
+      { at: mergeOv?.holdResolvedAt, seq: mergeOv?.holdResolvedSeq },
+      { at: mergeOv?.takeoverStartedAt, seq: mergeOv?.takeoverStartedSeq },
+      { at: mergeOv?.takeoverHandedBackAt, seq: mergeOv?.takeoverHandedBackSeq },
+      { at: mergeOv?.retriedAt, seq: mergeOv?.retriedSeq },
     );
   const mergeHoldActive = t >= MERGE_HOLD_SEC && umbrellaResolved && !mergeGateVerified;
 
@@ -1552,7 +1625,11 @@ export function buildW1Snapshot(
       parent.id === "extract-soylent"
         ? (options.soylentGateVerifiedAt ?? options.nodeGateVerifiedAt?.[parent.id])
         : options.nodeGateVerifiedAt?.[parent.id];
-    const resolvedParent = applyNodeOverride(parent, overrides[parent.id], t, gateAt);
+    const gateSeq =
+      parent.id === "extract-soylent" && options.soylentGateVerifiedAt !== undefined
+        ? options.soylentGateVerifiedSeq
+        : options.nodeGateVerifiedSeq?.[parent.id];
+    const resolvedParent = applyNodeOverride(parent, overrides[parent.id], t, gateAt, gateSeq);
     const child = childByParent.get(resolvedParent.id);
     if (child && child.status === "verified" && resolvedParent.status === "failed") {
       resolvedParent.supersededBy = child.name;
@@ -1560,23 +1637,28 @@ export function buildW1Snapshot(
     stageParents[i] = resolvedParent;
   }
 
-  mergeNode = applyNodeOverride(mergeNode, mergeOv, t, mergeGateAt);
+  mergeNode = applyNodeOverride(mergeNode, mergeOv, t, mergeGateAt, mergeGateSeq);
 
   // Layer 3: final check (starts once merge is verified; verifies ONLY from its own gate event
-  // recorded strictly after mergeGateAt and any operator intervention on final-check).
+  // recorded strictly after mergeGate and any operator intervention on final-check).
   const finalOv = overrides["final-check"];
   const finalStarted = t >= MERGE_GATE_SEC && mergeNode.status === "verified";
   const finalGateAt =
     options.finalCheckGateVerifiedAt ?? options.nodeGateVerifiedAt?.["final-check"];
+  const finalGateSeq =
+    options.finalCheckGateVerifiedAt !== undefined
+      ? options.finalCheckGateVerifiedSeq
+      : options.nodeGateVerifiedSeq?.["final-check"];
   const finalDone =
     finalStarted &&
     hasGateEventAtOrBefore(
       finalGateAt,
       t,
-      mergeGateAt,
-      finalOv?.takeoverStartedAt,
-      finalOv?.takeoverHandedBackAt,
-      finalOv?.retriedAt,
+      finalGateSeq,
+      { at: mergeGateAt, seq: mergeGateSeq },
+      { at: finalOv?.takeoverStartedAt, seq: finalOv?.takeoverStartedSeq },
+      { at: finalOv?.takeoverHandedBackAt, seq: finalOv?.takeoverHandedBackSeq },
+      { at: finalOv?.retriedAt, seq: finalOv?.retriedSeq },
     );
   const finalActions = finalStarted
     ? filterActionsByTime(
@@ -1663,6 +1745,7 @@ export function buildW1Snapshot(
     finalOv,
     t,
     finalGateAt,
+    finalGateSeq,
   );
 
   // Attention-first greedy layout inside `extract ×12` stage frame (2 cols at >=1440, 1 col <1440)
@@ -1927,6 +2010,7 @@ export function buildScaleSnapshot(
     overrides["scale-inv"],
     t,
     options.nodeGateVerifiedAt?.["scale-inv"],
+    options.nodeGateVerifiedSeq?.["scale-inv"],
   );
   nodes.push(invNode);
 
@@ -2066,6 +2150,7 @@ export function buildScaleSnapshot(
       overrides[id],
       t,
       options.nodeGateVerifiedAt?.[id],
+      options.nodeGateVerifiedSeq?.[id],
     );
 
     extractNodes.push(node);
@@ -2116,6 +2201,7 @@ export function buildScaleSnapshot(
       overrides[mId],
       t,
       options.nodeGateVerifiedAt?.[mId],
+      options.nodeGateVerifiedSeq?.[mId],
     );
     nodes.push(node);
   }
@@ -2147,6 +2233,7 @@ export function buildScaleSnapshot(
     overrides["scale-final"],
     t,
     options.nodeGateVerifiedAt?.["scale-final"],
+    options.nodeGateVerifiedSeq?.["scale-final"],
   );
   nodes.push(finalNode);
 
