@@ -5,10 +5,17 @@
  *
  * One launch is one trial: one task, one arm, one fresh run directory named by the trial's
  * run id (`<run prefix>-<task id>`, as the runner patch names it) under the results root. The
- * run directory is the runner's `--result_dir`; it must not exist yet, so upstream's runner
- * can never skip the task as finished on an old `result.txt`.
+ * run directory must not exist yet, so upstream's runner can never skip the task as finished on
+ * an old `result.txt`. Its layout is the one the grader and the plumbing check read (#1091,
+ * r1-grade.ts "One trial's run directory"): the run stamp, the desktop ledger and the route
+ * file at its root, and the runner's `--result_dir` at `results/` inside it.
  *
- * Before anything starts, the launcher:
+ * The runner is the patched one (#1072): the launcher writes the run's $0 model route file
+ * (`plumbing.ts` `planModelRoute`, bound to this run directory, model and step budget) and
+ * passes it as `--myco_model_route`, which the patch requires. It starts nothing else.
+ *
+ * Before anything starts, the launcher refuses any model but the pre-registered R1 model
+ * (`R1_MODEL`, #1094), then:
  *  - reads the OSWorld checkout's commit and hashes every pinned harness file in it (the
  *    patched runner, `lib_run_single.py` with the task loop, the provider registry and the
  *    controllers) and every Myco fleet file (the provider and the image files), exactly the
@@ -56,10 +63,18 @@ import {
 import { basename, join, resolve } from "node:path";
 import { sha256Hex } from "./import.ts";
 import { MYCO_FLEET, OSWORLD_HARNESS } from "./pins.ts";
-import { R1_ARMS } from "./prereg.ts";
+import {
+  type ModelRouteInput,
+  PLUMBING_ARM,
+  planModelRoute,
+  planOsworldPlumbing,
+  ROUTE_FILE,
+} from "./plumbing.ts";
+import { R1_ARMS, R1_MODEL } from "./prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
   IMPORT_LAYOUT,
+  RUN_RESULTS_DIR,
   RUN_STAMP_FILE,
   RUN_STAMP_SCHEMA,
   type RunStamp,
@@ -113,6 +128,19 @@ export interface R1TrialLaunch {
    * their digests (`gradeR1Run` `extraModules`).
    */
   readonly extraModules?: readonly string[];
+  /**
+   * The $0 model route (#1072): the one `claude` executable and the clocks. The launcher writes
+   * the route file into the run directory (`model-route.json`, bound to the run directory,
+   * `model` and `maxSteps`) and passes it as `--myco_model_route`, which the patched runner
+   * requires.
+   */
+  readonly route: Pick<ModelRouteInput, "claudeCommand" | "turnTimeoutS" | "taskTimeoutS">;
+  /**
+   * A plumbing trial (#954 item 3): the run directory also gets the plumbing plan's manifest and
+   * one-task meta file (`planOsworldPlumbing`), so `scripts/osworld-plumbing.ts check` reads this
+   * same directory. The plan's own refusals apply, and the arm must be the gated arm.
+   */
+  readonly plumbing?: boolean;
   readonly python?: string;
 }
 
@@ -209,8 +237,9 @@ function domainOf(osworldDir: string, taskId: string): string | null {
 }
 
 /**
- * Stamp and launch one trial. Writes `<resultsRoot>/<runId>/myco-run-stamp.json`, then runs
- * the patched runner once through `run` and returns its exit code with the stamp.
+ * Stamp and launch one trial. Writes `<resultsRoot>/<runId>/myco-run-stamp.json` and the run's
+ * route file, then runs the patched runner once through `run` and returns its exit code with
+ * the stamp.
  */
 export function launchR1Trial(
   opts: R1TrialLaunch,
@@ -222,6 +251,9 @@ export function launchR1Trial(
   if (!SEGMENT.test(opts.runPrefix)) throw new LaunchError("RUN_PREFIX_INVALID");
   if (!SEGMENT.test(opts.taskId)) throw new LaunchError("TASK_ID_INVALID");
   if (!SEGMENT.test(opts.model)) throw new LaunchError("MODEL_INVALID");
+  // #1094: every arm runs on the pre-registered R1 model; any other is refused before anything
+  // starts.
+  if (opts.model !== R1_MODEL.id) throw new LaunchError("MODEL_NOT_PREREGISTERED");
   if (!Number.isInteger(opts.maxSteps) || opts.maxSteps < 1)
     throw new LaunchError("MAX_STEPS_INVALID");
   if (!IMAGE_REF.test(opts.imageRef)) throw new LaunchError("IMAGE_NOT_DIGEST_PINNED");
@@ -270,6 +302,33 @@ export function launchR1Trial(
 
   const runId = r1RunId(opts.runPrefix, opts.taskId);
   const runDir = join(resolve(opts.resultsRoot), runId);
+  // The run's route file (#1072, #1091): built where the plumbing plan builds it, bound to this
+  // run directory, model and step budget. A plumbing trial also gets the plan's manifest and
+  // one-task meta file, so the plumbing check reads this same directory.
+  // Named fields only: nothing on `opts.route` can rebind the run directory, model or budget.
+  const routeInput: ModelRouteInput = {
+    claudeCommand: opts.route?.claudeCommand ?? "",
+    ...(opts.route?.turnTimeoutS !== undefined ? { turnTimeoutS: opts.route.turnTimeoutS } : {}),
+    ...(opts.route?.taskTimeoutS !== undefined ? { taskTimeoutS: opts.route.taskTimeoutS } : {}),
+    runDir,
+    modelId: opts.model,
+    maxSteps: opts.maxSteps,
+  };
+  let runFiles: Readonly<Record<string, string>>;
+  if (opts.plumbing === true) {
+    if (opts.arm !== PLUMBING_ARM) throw new LaunchError("PLUMBING_ARM_NOT_GATED");
+    const plan = planOsworldPlumbing({
+      ...routeInput,
+      runPrefix: opts.runPrefix,
+      taskId: opts.taskId,
+    });
+    if ("refusals" in plan) throw new LaunchError("PLUMBING_PLAN_REFUSED");
+    runFiles = plan.files;
+  } else {
+    const route = planModelRoute(routeInput);
+    if ("refusals" in route) throw new LaunchError("MODEL_ROUTE_INVALID");
+    runFiles = { [ROUTE_FILE]: route.content };
+  }
   if (existsSync(runDir)) throw new LaunchError("RUN_DIR_EXISTS");
   mkdirSync(resolve(opts.resultsRoot), { recursive: true });
   mkdirSync(runDir);
@@ -293,6 +352,8 @@ export function launchR1Trial(
   writeFileSync(join(runDir, RUN_STAMP_FILE), `${JSON.stringify(stamp, null, 2)}\n`, {
     flag: "wx",
   });
+  for (const [name, content] of Object.entries(runFiles))
+    writeFileSync(join(runDir, name), content, { flag: "wx" });
 
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(baseEnv))
@@ -318,7 +379,7 @@ export function launchR1Trial(
     "--max_steps",
     String(opts.maxSteps),
     "--result_dir",
-    runDir,
+    join(runDir, RUN_RESULTS_DIR),
     "--specific_task_id",
     opts.taskId,
     "--num_envs",
@@ -327,6 +388,8 @@ export function launchR1Trial(
     opts.arm,
     "--myco_run_prefix",
     opts.runPrefix,
+    "--myco_model_route",
+    join(runDir, ROUTE_FILE),
     ...(opts.gateCmd ? ["--myco_gate_cmd", opts.gateCmd] : []),
   ];
   const exitCode = run({ command: opts.python ?? "python3", args, cwd: osworldDir, env });

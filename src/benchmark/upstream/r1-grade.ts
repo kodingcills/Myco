@@ -254,12 +254,24 @@ export function readExampleFiles(dir: string): {
 const readText = (p: string) => (existsSync(p) ? readFileSync(p, "utf8") : null);
 
 /**
- * The run stamp (#745). The operator launcher (`./launch.ts`) writes it at the root of each
- * trial's run directory (the runner's `--result_dir`, named by the run id) before it starts
- * the runner. Not inside the example directory: upstream's runner empties an example
- * directory that has no `result.txt` before it runs the task.
+ * One trial's run directory (#1091): the one layout the launcher (`./launch.ts`) writes, this
+ * grader (`gradeR1Run`) reads and the plumbing check (`./plumbing.ts`) reads.
+ *
+ *   <results root>/<run id>/            the run directory, named by the trial's run id
+ *     myco-run-stamp.json               the run stamp (`RUN_STAMP_FILE`)
+ *     myco-fleet-desktops.jsonl         the desktop ledger (`DESKTOP_LEDGER_FILE`)
+ *     model-route.json                  the route file, passed as `--myco_model_route`
+ *     results/                          the runner's `--result_dir` (`RUN_RESULTS_DIR`)
+ *       <stamp.resultTxt>               where upstream writes `result.txt` and `traj.jsonl`
+ *     claude-code/<run id>/, myco-decisions/   the route's and the recorder's own records
+ *
+ * The run stamp (#745). The operator launcher writes it at the root of the run directory
+ * before it starts the runner: outside the runner's `--result_dir`, so upstream's runner,
+ * which empties an example directory that has no `result.txt`, never touches it.
  */
 export const RUN_STAMP_FILE = "myco-run-stamp.json";
+/** The runner's `--result_dir`, inside the run directory; the stamp's `resultTxt` is relative to it. */
+export const RUN_RESULTS_DIR = "results";
 export const RUN_STAMP_SCHEMA = "myco.r1.run-stamp/1";
 /**
  * The desktop ledger (#759): the fleet provider appends one line per desktop it starts, with
@@ -276,7 +288,7 @@ export interface RunStamp {
   readonly runId: string;
   readonly taskId: string;
   readonly arm: string;
-  /** Where upstream writes this trial's `result.txt`, relative to the run directory. */
+  /** Where upstream writes this trial's `result.txt`, relative to the runner's `--result_dir`. */
   readonly resultTxt: string;
   /** What the launcher hashed from the files it ran; the image digest comes from the ledger. */
   readonly harness: Omit<HarnessStamp, "imageDigest">;
@@ -459,7 +471,7 @@ export interface R1RunGrade extends R1ExampleGrade {
 /**
  * Grade one launched trial from its run directory: the run stamp the launcher wrote there,
  * the desktop ledger the fleet provider appended to, and the `result.txt` and `traj.jsonl`
- * upstream wrote at the path the stamp names. The caller names the trial (run id, task id),
+ * upstream wrote at the path the stamp names, under the run's `results/`. The caller names the trial (run id, task id),
  * the pre-registered image digest and the digests of any extra modules it had the launcher
  * stage (file name -> SHA-256; none by default); it never supplies a stamp.
  */
@@ -504,7 +516,7 @@ export function gradeR1Run(
     ...gradeR1Example({
       taskId: expected.taskId,
       stamp: { ...stamp.harness, imageDigest: ledger.digest },
-      files: readExampleFiles(join(runDir, dirname(stamp.resultTxt))),
+      files: readExampleFiles(join(runDir, RUN_RESULTS_DIR, dirname(stamp.resultTxt))),
       registeredImageDigest: expected.registeredImageDigest,
     }),
     runId: stamp.runId,

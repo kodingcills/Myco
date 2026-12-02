@@ -4,7 +4,7 @@
 > pending ruling below is settled **and parity has passed**. The canonical record is
 > [`r1-public-prereg.json`](r1-public-prereg.json). Its hash, the SHA-256 of its canonical
 > JSON (keys sorted, no whitespace; `preregSha256` in `src/benchmark/upstream/prereg.ts`), is
-> `57713998985bc40c7d16af47953f1cef2fa00ca76410ff74a735f367257ef8cf`.
+> `cc4358f53e21b25bfe18531be74ffaa56b59480e63e054948785fa5502946271`.
 > The parity sample [`r1-parity-sample.json`](r1-parity-sample.json) is pinned in the record by
 > its hash, `b1329c467cf3a07f1e12ff7ece5cb6e76ad0d57a4441b56cc9e51a3ece692e35`.
 > `test/benchmark/upstream-prereg.test.ts` recomputes both; `npx tsx
@@ -69,6 +69,9 @@
   probe child has no route to ground truth or an arbitrary network by construction. The SHA pin
   and the static check stay as defence in depth. If OS isolation is not feasible on the trial
   host this milestone, the self-check arm stays non-evidence.
+- **2026-12-01 21:15Z** ([#1094](https://github.com/kodingcills/Myco/issues/1094)): the R1
+  model id is `claude-sonnet-5-5`, the pilot model, for every arm, recorded before any measured
+  trial. Cost-per-task numbers stay token-derived estimates, never measured cost.
 
 ## What this draft fixes (before any results)
 
@@ -78,7 +81,7 @@
 | **Harness** | OSWorld's own `DesktopEnv` (`desktop_env/desktop_env.py`) and controller (`PythonController`), talking to OSWorld's own `desktop_env/server` at the pin, run unmodified inside each fleet desktop. Every harness file is pinned by SHA-256 (`src/benchmark/upstream/pins.ts`, `OSWORLD_HARNESS`). |
 | **Provider (14:05Z)** | `myco-fleet`: `src/benchmark/upstream/fleet/myco_fleet_provider.py`, one container per desktop from the image `src/benchmark/upstream/fleet/Dockerfile`, a fresh container per task. Image digest: PENDING (the coordinator builds it). Registered by a documented patch (`desktop_env_providers.patch`) that adds the name to OSWorld's provider registry and clean-start set, nothing else. The fleet files are pinned (`MYCO_FLEET`), and a run on any other provider, image or bytes is ungradable. |
 | **Agent runner** | `scripts/python/run_multienv_claude.py` at that commit. It runs `lib_run_single.py#run_single_example` with the $0 headless Claude Code route, `src/osworld-route/myco_claude_code_agent.py#ClaudeCodeAgent` (lead ruling (a), 2026-11-30, [#954 comment 7278713346](https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346)): the only model route. The patch removes the stock `AnthropicAgent` (the paid API), its import and the runner's API sample call, and the hook's `wrap_agent` refuses any other agent. The other changes are the DONE gate hook and the `myco-fleet` provider choice, all through the documented patch surface ([gate-hook.md](gate-hook.md)). The patch passes every arm two narrow handles, neither closing over `env`: `ControllerHandle(env.provider.get_ip_address, env.path_to_vm)`, kept by arm self-check only, and `GuestProfile(env.provider.read_guest_file, env.path_to_vm)` (`src/osworld-route/myco_profile_capture.py`, #1092), kept by arm gate-before-done only, which copies the desktop's LibreOffice profile into the gate's evidence location on every DONE before the gate is asked (a capture fault is a harness fault, never an agent outcome). |
-| **Model** | PENDING: the exact Claude model id passed as `--model`. |
+| **Model** | `claude-sonnet-5-5` for every arm (lead ruling 2026-12-01 21:15Z, #1094), passed as `--model` to the runner and to headless Claude Code through the route file (`modelId`). `R1_MODEL` in `src/benchmark/upstream/prereg.ts` pins it, and the plumbing plan refuses any other id. |
 | **Action layer** | **OSWorld controller, identical across arms.** Action space `claude_computer_use`, observation `screenshot`, executed by `PythonController`. The same runner, environment, provider, image digest, controller, action space, observation type and budget in every arm. The hook never touches the environment. It changes one thing only: a refused DONE becomes upstream's own `WAIT` (a no-op in the guest). |
 | **Gate interception** | In `run_single_example`'s loop, between `agent.predict` and `env.step`. On DONE, the hook calls `myco.gate/v1` (`myco_gate_check`) with `taskId`, `runId` and `claim` only. A `verified` verdict with `accepted: true` lets DONE through. Anything else replaces DONE with WAIT and sends the agent the verdict and reason codes only. A gate that cannot be reached, or a malformed reply, counts as not accepted (fail closed). |
 | **Arms** | (a) `no-gate`: the standard runner, no gate. (b) `gate-before-done`: DONE is accepted only on a verified gate verdict. (c) `self-check`, the primary self-check arm (18:11Z, below): on the first DONE, a fixed dump of the saved content through the same controller, handed back on the WAIT turn for the model to re-verify; its next DONE goes through. No gate, no oracle, no Myco verdict. All three use the same runner, prompt, provider, controller, action space and budget. |
@@ -92,7 +95,7 @@
 | **Gate oracle** | PENDING: this is the main build item. **Constraint:** the gate's oracle must be independent of the upstream evaluator. It may not import or share code with it, and it may not read evaluator output (`result.txt`, scores) or gold files. `test/benchmark/independence.test.ts` enforces this for `src/gate` and `src/gate-hooks`. |
 | **False done** | The agent says DONE, and OSWorld's evaluate path scores the end state below the threshold, or the run is ungradable. In arm (b), the gate either caught it (did not accept) or did not (accepted: a false accept). |
 | **Primary outcome** | False accepts in arm (b). The bar is 0, reported with the Wilson 95% upper bound. An accepted claim that the evaluator cannot grade counts against the bar. |
-| **Secondary outcomes** | Each arm's false-done rate and success rate, under the same grader. Paired tables, (b) vs (a) and (b) vs (c), each with an exact sign test (called underpowered below 6 discordant pairs). Cost per verified task per arm (the R7 rule). Every arm must cover all n tasks. |
+| **Secondary outcomes** | Each arm's false-done rate and success rate, under the same grader. Paired tables, (b) vs (a) and (b) vs (c), each with an exact sign test (called underpowered below 6 discordant pairs). Cost per verified task per arm (the R7 rule); the cost-per-task numbers are token-derived estimates, never measured cost. Every arm must cover all n tasks. |
 | **Evidence rules** | Only LIVE rows count, and only when OSWorld's evaluate path at the pin graded them. MOCK, scripted and simulated rows are refused, and so are rows from the MOCK metric runner (`upstream-metric-mock/1`). Every result line states the task set, n, model, baseline, grader, and whether it is live or mock. |
 | **Phase 2** | WAA office subset (64 tasks @ eb220c4dcf64) via WAA's own Windows 11 image, in-VM server, evaluators and runner: deferred, not dropped. |
 
@@ -102,13 +105,12 @@
    `xlangai/ubuntu_osworld_file_cache`. Ruling (c) (2026-11-30) lets the two zero-download
    plumbing tasks run now; the other 115 tasks wait until the dataset's stated licence is
    recorded on #682 and allows research and evaluation use.
-2. **`model`.** The exact Claude model id.
-3. **`n`.** 117 is proposed (every task, one trial each). It is not ratified, and whether to
+2. **`n`.** 117 is proposed (every task, one trial each). It is not ratified, and whether to
    add repetitions is open.
-4. **`pass-threshold`.** A score of exactly 1.0 is proposed as a pass.
-5. **`gate-oracle`.** The gate's oracle family for these end states, independent of the
+3. **`pass-threshold`.** A score of exactly 1.0 is proposed as a pass.
+4. **`gate-oracle`.** The gate's oracle family for these end states, independent of the
    upstream evaluator.
-6. **`parity-reference-run`.** The reference run waits for Tiffany's OK and the ~40 GB disk
+5. **`parity-reference-run`.** The reference run waits for Tiffany's OK and the ~40 GB disk
    question (15:21Z).
 
 The `host` item is settled by the 14:05Z ruling: the Myco fleet is the R1 host. The
@@ -118,7 +120,8 @@ and `budget` items are settled by lead rulings (a) and (b) of 2026-11-30
 ([#954 comment 7278713346](https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346)):
 the $0 headless Claude Code route is the only model route, and the cap is 50 steps and 30
 minutes per task (only the final measured cap is still to be recorded, before any evidence
-trial).
+trial). The `model` item is settled by the lead ruling of 2026-12-01 21:15Z
+([#1094](https://github.com/kodingcills/Myco/issues/1094)): `claude-sonnet-5-5` for every arm.
 
 ## Known property of the ground truth (a finding, not a fix)
 

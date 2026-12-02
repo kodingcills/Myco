@@ -36,8 +36,10 @@
  *    So `Alice`, `ALICE`, `a.l.i.c.e`, `run-alice-1` and `alice_smith` all contain `alice`,
  *    and a full name `First Last` is matched JOINED, as `firstlast` (`FirstLast`,
  *    `first.last`, `first_last`, `First-Last`, `FIRSTLAST`), and by each of its words of
- *    three or more characters (`First` alone). A hostname is matched whole and by its first
- *    DNS label (`box` for `box.local`). A home directory is matched whole and by its last
+ *    three or more characters (`First` alone). Any name is also matched by each part of three
+ *    or more characters split on dashes and apostrophes, with or without whitespace (#609 item
+ *    2: `jean` for a lone `Jean-Luc`). A hostname is matched whole and by its first DNS label
+ *    (`box` for `box.local`), and never split into parts (`hostnames`). A home directory is matched whole and by its last
  *    segment.
  *  - Generic shapes (key-like strings, home-root and other host paths, `DOMAIN\user`,
  *    `user@host`) are the backstop's own patterns (`backstop.ts`), run on the raw value.
@@ -62,10 +64,16 @@ export type IdentityClass = "identity" | "home-path" | "key-like";
 
 /** The configured identity strings. Values only ever flow into `compileIdentity`. */
 export interface IdentityContext {
-  /** Account names, full names, hostnames: matched whole and by part (see above). */
+  /** Account names, full names: matched whole and by part (see above). */
   readonly names: readonly string[];
   /** Home directories: matched whole and by their last segment. */
   readonly homes: readonly string[];
+  /**
+   * Host names (`os.hostname()`): matched like `names`, except that one without whitespace is
+   * not split on dashes or apostrophes (`Tiffanys-MacBook-Pro` is not a name; its parts are
+   * common words). Every other string is (#609 item 2, `identityNeedles`).
+   */
+  readonly hostnames?: readonly string[];
 }
 
 /** No configured strings. Internal: it is never an export or verify argument (#562, D1). */
@@ -75,12 +83,14 @@ const EMPTY_IDENTITY: IdentityContext = { names: [], homes: [] };
 export function mergeIdentity(...ctxs: readonly (IdentityContext | undefined)[]): IdentityContext {
   const names = new Set<string>();
   const homes = new Set<string>();
+  const hostnames = new Set<string>();
   for (const c of ctxs) {
     if (c === undefined) continue;
     for (const n of c.names) names.add(n);
     for (const h of c.homes) homes.add(h);
+    for (const h of c.hostnames ?? []) hostnames.add(h);
   }
-  return { names: [...names], homes: [...homes] };
+  return { names: [...names], homes: [...homes], hostnames: [...hostnames] };
 }
 
 /** Needles shorter than this (after normalisation) are not matched (shared floor, #609 item 1). */
@@ -121,13 +131,15 @@ export function compileIdentity(ctx: IdentityContext): IdentityGuard {
     const n = identityNormal(raw);
     if (n.length >= min && !needles.has(n)) needles.set(n, cls);
   };
-  for (const name of ctx.names) {
-    // The whole name, its first dotted label and each word of 3+ characters of a multi-word
-    // one: the rule shared by every export surface (#580 O1, #609,
-    // `src/export-guard/identity-words.ts`).
+  // The whole name, its first dotted label and each word and dash/apostrophe part of 3+
+  // characters (a host name's only when it has several words): the rule shared by every export
+  // surface (#580 O1, #609, `src/export-guard/identity-words.ts`).
+  for (const name of ctx.names)
     for (const n of identityNeedles(name, MIN_IDENTITY))
       if (!needles.has(n)) needles.set(n, "identity");
-  }
+  for (const host of ctx.hostnames ?? [])
+    for (const n of identityNeedles(host, MIN_IDENTITY, true))
+      if (!needles.has(n)) needles.set(n, "identity");
   for (const home of ctx.homes) {
     add(home, "home-path");
     const last = home
@@ -169,13 +181,14 @@ export function hostIdentity(
   opts: { identityFile?: string; names?: readonly string[] } = {},
 ): IdentityContext {
   const names: string[] = [];
+  const hostnames: string[] = [];
   try {
     names.push(userInfo().username);
   } catch {
     // No account name to add.
   }
   try {
-    names.push(hostname());
+    hostnames.push(hostname());
   } catch {
     // No hostname to add.
   }
@@ -189,6 +202,7 @@ export function hostIdentity(
   return {
     names: names.filter((n) => n.length > 0),
     homes: home.length > 1 ? [home] : [],
+    hostnames: hostnames.filter((h) => h.length > 0),
   };
 }
 
