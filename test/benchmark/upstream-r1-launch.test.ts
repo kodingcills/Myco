@@ -1,0 +1,941 @@
+/**
+ * The public-R1 run stamp (#745, #759): the operator launcher computes the harness stamp from
+ * the files it runs and writes it into the trial's run directory before the runner starts,
+ * bound to the run id and the `result.txt` path; the fleet provider's desktop ledger carries
+ * the image digest the container runtime reported; `gradeR1Run` grades a trial only from
+ * those, so a hand-edited or copied stamp, a missing digest or a digest other than the
+ * pre-registered one is refused.
+ *
+ * Fakes only: a synthetic OSWorld checkout (its files are NOT the pinned ones), a fake runner
+ * that writes what upstream and the provider would, and hand-built run directories carrying a
+ * pinned harness. No process, container, model or network. Rows here are synthetic inputs,
+ * not results.
+ */
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+import { sha256Hex } from "../../src/benchmark/upstream/import.ts";
+import {
+  checkoutImportSurface,
+  DESKTOP_LEDGER_ENV,
+  IMAGE_ENV,
+  LaunchError,
+  launchR1Trial,
+  MODULE_DIR,
+  PYCACHE_DIR,
+  type R1TrialLaunch,
+  RUN_STAMP_ENV,
+  type RunnerInvocation,
+} from "../../src/benchmark/upstream/launch.ts";
+import {
+  MYCO_FLEET,
+  OSWORLD_HARNESS,
+  OSWORLD_HF_ASSETS,
+  OSWORLD_PIN,
+} from "../../src/benchmark/upstream/pins.ts";
+import {
+  DESKTOP_LEDGER_FILE,
+  DESKTOP_LEDGER_SCHEMA,
+  gradeR1Run,
+  IMPORT_LAYOUT,
+  importSurfaceSha256,
+  RUN_STAMP_FILE,
+  RUN_STAMP_SCHEMA,
+  type RunStamp,
+  resultTxtPath,
+  runStampSha256,
+} from "../../src/benchmark/upstream/r1-grade.ts";
+import { pinnedImports, pinnedStamp } from "./upstream-fixture.ts";
+
+const ROOT = resolve(import.meta.dirname, "..", "..");
+const dirs: string[] = [];
+afterAll(() => {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
+const tmp = (prefix: string) => {
+  const d = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(d);
+  return d;
+};
+
+const REGISTERED = `sha256:${"b".repeat(64)}`;
+const OTHER = `sha256:${"c".repeat(64)}`;
+const IMAGE_REF = `myco-osworld-desktop@sha256:${"a".repeat(64)}`;
+const MODEL = "model-x";
+
+/** A synthetic OSWorld checkout at the pinned commit: every harness file present, NOT pinned bytes. */
+function fakeCheckout(): string {
+  const d = tmp("r1-launch-osworld-");
+  mkdirSync(join(d, ".git"));
+  writeFileSync(join(d, ".git", "HEAD"), `${OSWORLD_PIN.commit}\n`);
+  for (const rel of Object.keys(OSWORLD_HARNESS.files)) {
+    mkdirSync(dirname(join(d, rel)), { recursive: true });
+    writeFileSync(join(d, rel), `synthetic ${rel}\n`);
+  }
+  mkdirSync(join(d, "evaluation_examples"));
+  writeFileSync(
+    join(d, "evaluation_examples", "test_all.json"),
+    // task-4 is filed under two domains: its result.txt path is ambiguous.
+    JSON.stringify({
+      libreoffice_calc: ["task-1", "task-3", "task-4"],
+      libreoffice_writer: ["task-2", "task-4"],
+    }),
+  );
+  return d;
+}
+
+/** A synthetic extra module the caller has staged (stands in for the DONE hook's module). */
+const HOOK_DIR = mkdtempSync(join(tmpdir(), "r1-launch-hook-"));
+dirs.push(HOOK_DIR);
+const HOOK = join(HOOK_DIR, "myco_done_gate.py");
+writeFileSync(HOOK, "# synthetic hook module\n");
+const HOOK_SHA = sha256Hex("# synthetic hook module\n");
+
+const launchOpts = (osworldDir: string, resultsRoot: string, over: Partial<R1TrialLaunch> = {}) =>
+  ({
+    osworldDir,
+    repoRoot: ROOT,
+    resultsRoot,
+    runPrefix: "r1-a",
+    taskId: "task-1",
+    arm: "no-gate",
+    model: MODEL,
+    maxSteps: 50,
+    imageRef: IMAGE_REF,
+    extraModules: [HOOK],
+    ...over,
+  }) satisfies R1TrialLaunch;
+
+/** What upstream's runner and the fleet provider would write, from the invocation alone. */
+function fakeUpstream(score: string, digests: readonly string[]) {
+  const seen: { inv: RunnerInvocation; stampAtStart: string | null }[] = [];
+  const run = (inv: RunnerInvocation) => {
+    const resultDir = inv.args[inv.args.indexOf("--result_dir") + 1] as string;
+    const stampPath = join(resultDir, RUN_STAMP_FILE);
+    seen.push({
+      inv,
+      stampAtStart: existsSync(stampPath) ? readFileSync(stampPath, "utf8") : null,
+    });
+    for (const d of digests)
+      writeFileSync(
+        inv.env[DESKTOP_LEDGER_ENV] as string,
+        `${JSON.stringify({ schema: DESKTOP_LEDGER_SCHEMA, container: "c", imageDigest: d, runStamp: inv.env[RUN_STAMP_ENV] })}\n`,
+        { flag: "a" },
+      );
+    const stamp = JSON.parse(readFileSync(stampPath, "utf8")) as RunStamp;
+    const result = join(resultDir, stamp.resultTxt);
+    mkdirSync(dirname(result), { recursive: true });
+    writeFileSync(result, score);
+    writeFileSync(join(dirname(result), "traj.jsonl"), '{"action":"DONE"}\n');
+    return 0;
+  };
+  return { run, seen };
+}
+
+describe("the launcher computes the stamp from the files it runs (#745)", () => {
+  it("writes the stamp into the trial's run directory before the runner starts, bound to the run id and the result.txt path", () => {
+    const osw = fakeCheckout();
+    const results = tmp("r1-launch-results-");
+    const up = fakeUpstream("1.0\n", [REGISTERED]);
+    const out = launchR1Trial(launchOpts(osw, results), up.run, { PATH: "/usr/bin" });
+    expect(out.exitCode).toBe(0);
+    expect(out.runId).toBe("r1-a-task-1");
+    expect(out.runDir).toBe(join(results, "r1-a-task-1"));
+    const [call] = up.seen;
+    // On disk before the runner started, byte for byte what the launcher returned.
+    expect(call?.stampAtStart).not.toBeNull();
+    expect(JSON.parse(call?.stampAtStart as string)).toEqual(out.stamp);
+    const s = out.stamp;
+    expect(s).toMatchObject({
+      schema: RUN_STAMP_SCHEMA,
+      runId: "r1-a-task-1",
+      taskId: "task-1",
+      arm: "no-gate",
+      resultTxt: "claude_computer_use/screenshot/model-x/libreoffice_calc/task-1/result.txt",
+    });
+    expect(s.sha256).toBe(runStampSha256(s));
+    // The harness digests are those of the checkout's actual bytes (not the pins), and the
+    // fleet digests those of this repository's files; no image digest from configuration.
+    for (const rel of Object.keys(OSWORLD_HARNESS.files))
+      expect(s.harness.files[rel], rel).toBe(sha256Hex(`synthetic ${rel}\n`));
+    expect(s.harness.fleetFiles).toEqual(MYCO_FLEET.files);
+    expect(s.harness).toMatchObject({ commit: OSWORLD_PIN.commit, provider: "myco-fleet" });
+    expect("imageDigest" in s.harness).toBe(false);
+    // The import record: the staged modules' bytes and every module file in the checkout.
+    expect(s.imports).toEqual({
+      layout: IMPORT_LAYOUT,
+      staged: {
+        "myco_fleet_provider.py": MYCO_FLEET.files[MYCO_FLEET.adapter],
+        "hf_asset_pin.py": OSWORLD_HF_ASSETS.moduleSha256,
+        "myco_done_gate.py": HOOK_SHA,
+      },
+      checkout: Object.fromEntries(
+        Object.keys(OSWORLD_HARNESS.files).map((rel) => [rel, sha256Hex(`synthetic ${rel}\n`)]),
+      ),
+    });
+  });
+
+  it("runs exactly the files it hashed, one trial per launch, and hands the provider the ledger path and the stamp's digest", () => {
+    const osw = fakeCheckout();
+    const results = tmp("r1-launch-results-");
+    const up = fakeUpstream("1.0\n", [REGISTERED]);
+    const out = launchR1Trial(
+      launchOpts(osw, results, { arm: "gate-before-done", gateCmd: "gate {taskId} {runId}" }),
+      up.run,
+      {
+        PATH: "/usr/bin",
+        // The caller's interpreter variables never reach the runner.
+        PYTHONPATH: "/evil",
+        PYTHONHOME: "/evil",
+        PYTHONSTARTUP: "/evil/x.py",
+        PYTHONUSERBASE: "/evil",
+      },
+    );
+    const inv = up.seen[0]?.inv as RunnerInvocation;
+    // Safe-path mode: the runner's own directory (scripts/python) is never searched.
+    expect(inv.command).toBe("python3");
+    expect(inv.args[0]).toBe("-P");
+    const runner = inv.args[1] as string;
+    expect(runner).toBe(join(osw, OSWORLD_HARNESS.agentRunner));
+    expect(sha256Hex(readFileSync(runner))).toBe(
+      out.stamp.harness.files[OSWORLD_HARNESS.agentRunner],
+    );
+    // The search path is the run's fresh module directory, then the checkout: nothing else.
+    const moduleDir = join(out.runDir, MODULE_DIR);
+    expect(inv.env.PYTHONPATH?.split(":")).toEqual([moduleDir, osw]);
+    expect(
+      Object.keys(inv.env)
+        .filter((k) => k.startsWith("PYTHON"))
+        .sort(),
+    ).toEqual(["PYTHONPATH", "PYTHONPYCACHEPREFIX", "PYTHONSAFEPATH"]);
+    expect(inv.env.PYTHONSAFEPATH).toBe("1");
+    expect(inv.env.PYTHONPYCACHEPREFIX).toBe(join(out.runDir, PYCACHE_DIR));
+    // The module directory holds exactly the stamped modules, byte for byte: the provider and
+    // the HF asset pin the runner imports are the ones stamped (and pinned).
+    const stagedOnDisk = Object.fromEntries(
+      Object.keys(out.stamp.imports.staged).map((n) => [
+        n,
+        sha256Hex(readFileSync(join(moduleDir, n))),
+      ]),
+    );
+    expect(stagedOnDisk).toEqual(out.stamp.imports.staged);
+    expect(stagedOnDisk["myco_fleet_provider.py"]).toBe(
+      out.stamp.harness.fleetFiles[MYCO_FLEET.adapter],
+    );
+    expect(stagedOnDisk["hf_asset_pin.py"]).toBe(out.stamp.harness.hfAssets?.moduleSha256);
+    expect(inv.cwd).toBe(osw);
+    const flag = (f: string) => inv.args[inv.args.indexOf(f) + 1];
+    expect(flag("--provider_name")).toBe("myco-fleet");
+    expect(flag("--result_dir")).toBe(out.runDir);
+    expect(flag("--specific_task_id")).toBe("task-1");
+    expect(flag("--num_envs")).toBe("1");
+    expect(flag("--myco_arm")).toBe("gate-before-done");
+    expect(flag("--myco_run_prefix")).toBe("r1-a");
+    expect(flag("--myco_gate_cmd")).toBe("gate {taskId} {runId}");
+    expect(flag("--model")).toBe(MODEL);
+    expect(inv.env).toMatchObject({
+      PATH: "/usr/bin",
+      [IMAGE_ENV]: IMAGE_REF,
+      [DESKTOP_LEDGER_ENV]: join(out.runDir, DESKTOP_LEDGER_FILE),
+      [RUN_STAMP_ENV]: out.stamp.sha256,
+    });
+    // The fake checkout is not the pinned harness: the trial is graded ungradable for exactly
+    // that (its module files and its pinned files), never for its stamp, which the grader
+    // accepts as this run's.
+    const expected = {
+      runId: out.runId,
+      taskId: "task-1",
+      registeredImageDigest: REGISTERED,
+      extraModules: { "myco_done_gate.py": HOOK_SHA },
+    };
+    const g = gradeR1Run(out.runDir, expected);
+    expect(g.status).toBe("ungradable");
+    expect(g.imageDigest).toBe(REGISTERED);
+    expect(g.lastAction).toBe("DONE");
+    expect(g).toMatchObject({ runId: "r1-a-task-1", arm: "gate-before-done" });
+    expect(g.codes[0]).toBe("IMPORT_SURFACE_MODIFIED");
+    expect(g.codes.length).toBeGreaterThan(1);
+    expect(g.codes.slice(1).every((c) => c.startsWith("HARNESS_FILE_MODIFIED:"))).toBe(true);
+    // A staged module the caller did not expect, or expected with other bytes, is refused.
+    const { extraModules: _hook, ...noHook } = expected;
+    expect(gradeR1Run(out.runDir, noHook).codes.slice(0, 2)).toEqual([
+      "IMPORT_STAGED_UNEXPECTED:myco_done_gate.py",
+      "IMPORT_SURFACE_MODIFIED",
+    ]);
+    expect(
+      gradeR1Run(out.runDir, { ...expected, extraModules: { "myco_done_gate.py": "0".repeat(64) } })
+        .codes[0],
+    ).toBe("IMPORT_STAGED_MODIFIED:myco_done_gate.py");
+  });
+
+  it("refuses to launch, before the runner starts, on a reused run directory, a checkout off the pin, a task outside OSWorld's list, an unpinned image or an unregistered arm", () => {
+    const osw = fakeCheckout();
+    const results = tmp("r1-launch-results-");
+    const calls: RunnerInvocation[] = [];
+    const run = (inv: RunnerInvocation) => calls.push(inv) && 0;
+    const refused = (over: Partial<R1TrialLaunch>, dir = osw) => {
+      try {
+        launchR1Trial(launchOpts(dir, results, over), run);
+        return "LAUNCHED";
+      } catch (e) {
+        expect(e).toBeInstanceOf(LaunchError);
+        return (e as Error).message;
+      }
+    };
+    // A run directory that already exists (an old result.txt upstream would skip as finished).
+    mkdirSync(join(results, "r1-a-task-3"));
+    expect(refused({ taskId: "task-3" })).toBe("RUN_DIR_EXISTS");
+    expect(refused({ taskId: "task-9" })).toBe("TASK_NOT_IN_TASK_LIST");
+    // Filed under two domains, the task's result.txt path is not one path: refused.
+    expect(refused({ taskId: "task-4" })).toBe("TASK_NOT_IN_TASK_LIST");
+    expect(refused({ imageRef: "myco-osworld-desktop:local" })).toBe("IMAGE_NOT_DIGEST_PINNED");
+    expect(refused({ arm: "self-check-rules" })).toBe("ARM_NOT_REGISTERED");
+    expect(refused({ runPrefix: "../x" })).toBe("RUN_PREFIX_INVALID");
+    expect(refused({ model: "a/b" })).toBe("MODEL_INVALID");
+    expect(refused({ maxSteps: 0 })).toBe("MAX_STEPS_INVALID");
+    const offPin = fakeCheckout();
+    writeFileSync(join(offPin, ".git", "HEAD"), `${"0".repeat(40)}\n`);
+    expect(refused({}, offPin)).toBe("OSWORLD_NOT_AT_PIN");
+    expect(calls).toEqual([]);
+    // A second launch of the same trial is refused: its directory now exists.
+    expect(refused({})).toBe("LAUNCHED");
+    expect(refused({})).toBe("RUN_DIR_EXISTS");
+    expect(calls).toHaveLength(1);
+  });
+});
+
+/**
+ * A run directory as the launcher, upstream and the provider leave it, but with the pinned
+ * harness (the launcher's own output on a real pinned checkout).
+ */
+function pinnedRun(
+  results: string,
+  opts: {
+    runId?: string;
+    taskId?: string;
+    digests?: readonly (string | null)[];
+    /** Ledger entries' schema (default: the ledger schema; undefined drops the field). */
+    schema?: unknown;
+    score?: string;
+    /** Edits to the launcher's import record before the stamp is hashed (as a launch would). */
+    imports?: (i: { layout: unknown; staged: unknown; checkout: unknown }) => void;
+  } = {},
+) {
+  const taskId = opts.taskId ?? "task-1";
+  const runId = opts.runId ?? `r1-a-${taskId}`;
+  const runDir = join(results, runId);
+  mkdirSync(runDir, { recursive: true });
+  const { imageDigest: _none, ...harness } = pinnedStamp();
+  const imports = structuredClone(pinnedImports()) as {
+    layout: unknown;
+    staged: unknown;
+    checkout: unknown;
+  };
+  opts.imports?.(imports);
+  const unsigned = {
+    schema: RUN_STAMP_SCHEMA,
+    runId,
+    taskId,
+    arm: "no-gate",
+    resultTxt: resultTxtPath(MODEL, "libreoffice_calc", taskId),
+    harness,
+    imports,
+  } as unknown as Omit<RunStamp, "sha256">;
+  const stamp: RunStamp = { ...unsigned, sha256: runStampSha256(unsigned) };
+  writeFileSync(join(runDir, RUN_STAMP_FILE), JSON.stringify(stamp));
+  const schema = "schema" in opts ? opts.schema : DESKTOP_LEDGER_SCHEMA;
+  const lines = (opts.digests ?? [REGISTERED]).map((d) =>
+    JSON.stringify({
+      schema,
+      container: "c",
+      imageDigest: d,
+      runStamp: stamp.sha256,
+    }),
+  );
+  if (lines.length > 0) writeFileSync(join(runDir, DESKTOP_LEDGER_FILE), `${lines.join("\n")}\n`);
+  const result = join(runDir, stamp.resultTxt);
+  mkdirSync(dirname(result), { recursive: true });
+  writeFileSync(result, opts.score ?? "1.0\n");
+  return { runDir, runId, taskId, stamp };
+}
+const expectFor = (r: { runId: string; taskId: string }, registeredImageDigest = REGISTERED) => ({
+  runId: r.runId,
+  taskId: r.taskId,
+  registeredImageDigest,
+});
+/** Rewrite a run's stamp with `edit`, re-hashing it when `rehash` (a forger who recomputes). */
+function editStamp(runDir: string, edit: (s: Record<string, unknown>) => void, rehash = false) {
+  const p = join(runDir, RUN_STAMP_FILE);
+  const s = JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown>;
+  edit(s);
+  if (rehash) s.sha256 = runStampSha256(s as unknown as RunStamp);
+  writeFileSync(p, JSON.stringify(s));
+}
+
+describe("gradeR1Run grades a trial only from the stamp its launch wrote (#745)", () => {
+  it("accepts the launcher's stamp: the score upstream wrote at the stamped path, with the runtime digest", () => {
+    const r = pinnedRun(tmp("r1-run-"));
+    expect(gradeR1Run(r.runDir, expectFor(r))).toEqual({
+      graderVersion: `osworld-desktopenv-evaluate@${OSWORLD_PIN.commit}`,
+      taskId: "task-1",
+      // The run id and the arm the stamp recorded, for the row (N2).
+      runId: "r1-a-task-1",
+      arm: "no-gate",
+      imageDigest: REGISTERED,
+      status: "pass",
+      upstreamScore: 1,
+      lastAction: null,
+      codes: ["UPSTREAM_EVALUATE_PASS"],
+    });
+    const f = pinnedRun(tmp("r1-run-"), { score: "0.0\n" });
+    expect(gradeR1Run(f.runDir, expectFor(f))).toMatchObject({ status: "fail", upstreamScore: 0 });
+  });
+
+  it("refuses a hand-edited stamp: any field changed after the launch no longer matches its digest", () => {
+    const edits: [string, (s: Record<string, unknown>) => void][] = [
+      [
+        "arm",
+        (s) => {
+          s.arm = "gate-before-done";
+        },
+      ],
+      [
+        "harness file",
+        (s) => {
+          (s.harness as { files: Record<string, string> }).files["lib_run_single.py"] = "0".repeat(
+            64,
+          );
+        },
+      ],
+      [
+        "commit",
+        (s) => {
+          (s.harness as Record<string, unknown>).commit = "1".repeat(40);
+        },
+      ],
+      [
+        "digest",
+        (s) => {
+          s.sha256 = "f".repeat(64);
+        },
+      ],
+      [
+        "no digest",
+        (s) => {
+          delete s.sha256;
+        },
+      ],
+    ];
+    for (const [what, edit] of edits) {
+      const r = pinnedRun(tmp("r1-run-"));
+      editStamp(r.runDir, edit);
+      const g = gradeR1Run(r.runDir, expectFor(r));
+      expect(g, what).toMatchObject({
+        status: "ungradable",
+        upstreamScore: null,
+        imageDigest: null,
+        runId: r.runId,
+        arm: null,
+      });
+      expect(g.codes, what).toContain("RUN_STAMP_DIGEST_MISMATCH");
+    }
+    // A stamp with no schema, or none at all, or not JSON.
+    const noSchema = pinnedRun(tmp("r1-run-"));
+    editStamp(
+      noSchema.runDir,
+      (s) => {
+        delete s.schema;
+      },
+      true,
+    );
+    expect(gradeR1Run(noSchema.runDir, expectFor(noSchema)).codes).toEqual(["RUN_STAMP_SCHEMA"]);
+    const gone = pinnedRun(tmp("r1-run-"));
+    rmSync(join(gone.runDir, RUN_STAMP_FILE));
+    expect(gradeR1Run(gone.runDir, expectFor(gone)).codes).toEqual(["RUN_STAMP_MISSING"]);
+    writeFileSync(join(gone.runDir, RUN_STAMP_FILE), "{not json");
+    expect(gradeR1Run(gone.runDir, expectFor(gone)).codes).toEqual(["RUN_STAMP_UNPARSEABLE"]);
+  });
+
+  it("refuses a copied stamp: another run's or another task's stamp, a renamed run directory, or a run graded as another", () => {
+    const results = tmp("r1-run-");
+    const a = pinnedRun(results, { runId: "r1-a-task-1" });
+    const b = pinnedRun(results, { runId: "r1-b-task-1" });
+    // Run a's stamp copied into run b's directory.
+    cpSync(join(a.runDir, RUN_STAMP_FILE), join(b.runDir, RUN_STAMP_FILE));
+    expect(gradeR1Run(b.runDir, expectFor(b)).codes).toEqual(["RUN_STAMP_OTHER_RUN"]);
+    // Run a graded as run b (its stamp is intact, but it is not b's).
+    expect(gradeR1Run(a.runDir, expectFor(b)).codes).toEqual(["RUN_STAMP_OTHER_RUN"]);
+    // Run a's whole directory copied under run c's name.
+    const c = join(results, "r1-c-task-1");
+    cpSync(a.runDir, c, { recursive: true });
+    expect(gradeR1Run(c, { ...expectFor(a), runId: "r1-c-task-1" }).codes).toEqual([
+      "RUN_STAMP_OTHER_RUN",
+    ]);
+    expect(gradeR1Run(c, expectFor(a)).codes).toEqual(["RUN_STAMP_OTHER_RUN"]);
+    // Another task's stamp in a run directory of the same name.
+    const t2 = pinnedRun(tmp("r1-run-"), { runId: "r1-a-task-1", taskId: "task-2" });
+    expect(gradeR1Run(t2.runDir, { ...expectFor(t2), taskId: "task-1" }).codes).toEqual([
+      "RUN_STAMP_OTHER_TASK",
+    ]);
+    // A re-hashed stamp whose run id was changed is still another run's directory.
+    const d = pinnedRun(tmp("r1-run-"));
+    editStamp(
+      d.runDir,
+      (s) => {
+        s.runId = "r1-z-task-1";
+      },
+      true,
+    );
+    expect(gradeR1Run(d.runDir, expectFor(d)).codes).toEqual(["RUN_STAMP_OTHER_RUN"]);
+  });
+
+  it("reads result.txt only at the path the stamp names, which must be upstream's path for the task", () => {
+    for (const bad of [
+      "claude_computer_use/screenshot/model-x/libreoffice_calc/task-2/result.txt",
+      "claude_computer_use/screenshot/model-x/../../result.txt",
+      "pyautogui/screenshot/model-x/libreoffice_calc/task-1/result.txt",
+      "claude_computer_use/screenshot/model-x/libreoffice_calc/task-1/score.txt",
+      "result.txt",
+    ]) {
+      const r = pinnedRun(tmp("r1-run-"));
+      editStamp(
+        r.runDir,
+        (s) => {
+          s.resultTxt = bad;
+        },
+        true,
+      );
+      expect(gradeR1Run(r.runDir, expectFor(r)).codes, bad).toEqual(["RUN_STAMP_RESULT_PATH"]);
+    }
+    // A `..`, `.` or empty segment in the model or the domain slot is refused even with the task
+    // id in its place; a passing score is planted where the path would resolve, so a read there
+    // would grade it.
+    for (const bad of [
+      "claude_computer_use/screenshot/../../task-1/result.txt",
+      "claude_computer_use/screenshot/../libreoffice_calc/task-1/result.txt",
+      "claude_computer_use/screenshot/./libreoffice_calc/task-1/result.txt",
+      "claude_computer_use/screenshot//libreoffice_calc/task-1/result.txt",
+      "claude_computer_use/screenshot/model-x/../task-1/result.txt",
+      "claude_computer_use/screenshot/model-x/./task-1/result.txt",
+      "claude_computer_use/screenshot/model-x//task-1/result.txt",
+    ]) {
+      const r = pinnedRun(tmp("r1-run-"));
+      const planted = join(r.runDir, bad);
+      expect(planted.startsWith(`${r.runDir}/`), bad).toBe(true);
+      mkdirSync(dirname(planted), { recursive: true });
+      writeFileSync(planted, "1.0\n");
+      editStamp(
+        r.runDir,
+        (s) => {
+          s.resultTxt = bad;
+        },
+        true,
+      );
+      expect(gradeR1Run(r.runDir, expectFor(r)), bad).toMatchObject({
+        status: "ungradable",
+        upstreamScore: null,
+        codes: ["RUN_STAMP_RESULT_PATH"],
+      });
+    }
+    // A result.txt anywhere else in the run directory is never read.
+    const r = pinnedRun(tmp("r1-run-"));
+    rmSync(join(r.runDir, r.stamp.resultTxt));
+    writeFileSync(join(r.runDir, "result.txt"), "1.0\n");
+    expect(gradeR1Run(r.runDir, expectFor(r)).codes).toEqual(["RESULT_MISSING"]);
+  });
+});
+
+describe("gradeR1Run refuses a run whose desktops did not all run the pre-registered image (#759)", () => {
+  it("a mismatched digest is refused; matching digests are accepted", () => {
+    const ok = pinnedRun(tmp("r1-run-"), { digests: [REGISTERED, REGISTERED] });
+    expect(gradeR1Run(ok.runDir, expectFor(ok))).toMatchObject({
+      status: "pass",
+      imageDigest: REGISTERED,
+    });
+    const other = pinnedRun(tmp("r1-run-"), { digests: [OTHER] });
+    expect(gradeR1Run(other.runDir, expectFor(other))).toMatchObject({
+      status: "ungradable",
+      upstreamScore: null,
+      imageDigest: OTHER,
+      codes: ["HARNESS_IMAGE_NOT_REGISTERED"],
+    });
+    // The pre-registered digest decides: the same run passes against its own digest only.
+    expect(gradeR1Run(other.runDir, expectFor(other, OTHER)).status).toBe("pass");
+    const mixed = pinnedRun(tmp("r1-run-"), { digests: [REGISTERED, OTHER] });
+    expect(gradeR1Run(mixed.runDir, expectFor(mixed))).toMatchObject({
+      status: "ungradable",
+      imageDigest: null,
+      codes: ["IMAGE_DIGEST_MIXED", "HARNESS_IMAGE_NOT_PINNED"],
+    });
+  });
+
+  it("a missing digest is refused: no ledger, an empty ledger, or a desktop with no runtime digest", () => {
+    const none = pinnedRun(tmp("r1-run-"), { digests: [] });
+    expect(gradeR1Run(none.runDir, expectFor(none)).codes).toEqual([
+      "IMAGE_DIGEST_MISSING",
+      "HARNESS_IMAGE_NOT_PINNED",
+    ]);
+    writeFileSync(join(none.runDir, DESKTOP_LEDGER_FILE), "\n");
+    expect(gradeR1Run(none.runDir, expectFor(none)).status).toBe("ungradable");
+    for (const d of [null, "", "sha256:abc", IMAGE_REF]) {
+      const r = pinnedRun(tmp("r1-run-"), { digests: [REGISTERED, d] });
+      expect(gradeR1Run(r.runDir, expectFor(r)), String(d)).toMatchObject({
+        status: "ungradable",
+        imageDigest: null,
+        codes: ["IMAGE_DIGEST_MISSING", "HARNESS_IMAGE_NOT_PINNED"],
+      });
+    }
+  });
+
+  it("a ledger line that is not a desktop ledger entry (wrong or missing schema) is refused", () => {
+    for (const schema of ["myco.fleet.desktop/2", "", null, undefined]) {
+      const r = pinnedRun(tmp("r1-run-"), { schema });
+      expect(gradeR1Run(r.runDir, expectFor(r)), String(schema)).toMatchObject({
+        status: "ungradable",
+        imageDigest: null,
+        codes: ["IMAGE_DIGEST_MISSING", "HARNESS_IMAGE_NOT_PINNED"],
+      });
+    }
+    // One good entry does not carry a bad one.
+    const r = pinnedRun(tmp("r1-run-"));
+    writeFileSync(
+      join(r.runDir, DESKTOP_LEDGER_FILE),
+      `${JSON.stringify({ container: "c", imageDigest: REGISTERED, runStamp: r.stamp.sha256 })}\n`,
+      { flag: "a" },
+    );
+    expect(gradeR1Run(r.runDir, expectFor(r)).codes).toEqual([
+      "IMAGE_DIGEST_MISSING",
+      "HARNESS_IMAGE_NOT_PINNED",
+    ]);
+  });
+
+  it("a ledger line from another run's stamp is refused", () => {
+    const r = pinnedRun(tmp("r1-run-"));
+    writeFileSync(
+      join(r.runDir, DESKTOP_LEDGER_FILE),
+      `${JSON.stringify({ schema: DESKTOP_LEDGER_SCHEMA, container: "c", imageDigest: REGISTERED, runStamp: "e".repeat(64) })}\n`,
+      { flag: "a" },
+    );
+    expect(gradeR1Run(r.runDir, expectFor(r))).toMatchObject({
+      status: "ungradable",
+      codes: ["DESKTOP_LEDGER_OTHER_RUN", "HARNESS_IMAGE_NOT_PINNED"],
+    });
+  });
+
+  it("a ledger line bound to no run stamp (null or absent, as the provider writes with the stamp variable unset or blank) is refused", () => {
+    const unbound: [string, Record<string, unknown>][] = [
+      ["null", { runStamp: null }],
+      ["absent", {}],
+    ];
+    for (const [what, stampField] of unbound) {
+      const line = JSON.stringify({
+        schema: DESKTOP_LEDGER_SCHEMA,
+        container: "c",
+        imageDigest: REGISTERED,
+        ...stampField,
+      });
+      // Next to a correctly bound line: one bound desktop does not carry an unbound one.
+      const r = pinnedRun(tmp("r1-run-"));
+      writeFileSync(join(r.runDir, DESKTOP_LEDGER_FILE), `${line}\n`, { flag: "a" });
+      expect(gradeR1Run(r.runDir, expectFor(r)), what).toMatchObject({
+        status: "ungradable",
+        upstreamScore: null,
+        imageDigest: null,
+        codes: ["DESKTOP_LEDGER_OTHER_RUN", "HARNESS_IMAGE_NOT_PINNED"],
+      });
+      // As the run's only desktop.
+      const only = pinnedRun(tmp("r1-run-"));
+      writeFileSync(join(only.runDir, DESKTOP_LEDGER_FILE), `${line}\n`);
+      expect(gradeR1Run(only.runDir, expectFor(only)), `${what}, only line`).toMatchObject({
+        status: "ungradable",
+        upstreamScore: null,
+        imageDigest: null,
+        codes: ["DESKTOP_LEDGER_OTHER_RUN", "HARNESS_IMAGE_NOT_PINNED"],
+      });
+    }
+  });
+});
+
+describe("#745 B2: the stamp is bound to the modules the runner actually imports", () => {
+  const LISTING = JSON.parse(
+    readFileSync(join(ROOT, OSWORLD_HARNESS.importSurface), "utf8"),
+  ) as Record<string, string>;
+  const launchRefusal = (osw: string, over: Partial<R1TrialLaunch> = {}) => {
+    const calls: RunnerInvocation[] = [];
+    try {
+      launchR1Trial(launchOpts(osw, tmp("r1-launch-results-"), over), (inv) => {
+        calls.push(inv);
+        return 0;
+      });
+      return "LAUNCHED";
+    } catch (e) {
+      expect(e).toBeInstanceOf(LaunchError);
+      expect(calls).toEqual([]);
+      return (e as Error).message;
+    } finally {
+      expect(calls.length).toBeLessThanOrEqual(1);
+    }
+  };
+  const plant = (osw: string, rel: string, text = "raise SystemExit('planted')\n") => {
+    mkdirSync(dirname(join(osw, rel)), { recursive: true });
+    writeFileSync(join(osw, rel), text);
+  };
+
+  it("the committed listing is the pinned checkout's: its digest is the pin, and it holds every pinned harness file at its pinned (patched) digest", () => {
+    expect(importSurfaceSha256(LISTING)).toBe(OSWORLD_HARNESS.importSurfaceSha256);
+    for (const [rel, digest] of Object.entries(OSWORLD_HARNESS.files))
+      expect(LISTING[rel], rel).toBe(OSWORLD_HARNESS.patchedFiles[rel] ?? digest);
+    // The runner's own imports at the pin that no harness pin covered are in it too.
+    for (const rel of ["lib_results_logger.py", "lib_run_errors.py", "desktop_env/__init__.py"])
+      expect(LISTING[rel], rel).toMatch(/^[0-9a-f]{64}$/);
+    expect(Object.keys(LISTING).some((r) => r.startsWith("desktop_env/evaluators/metrics/"))).toBe(
+      true,
+    );
+    // No staged module and no start-up module is importable from the pinned checkout.
+    expect(
+      Object.keys(LISTING).filter((r) =>
+        /^(?:scripts\/python\/)?(?:myco_fleet_provider|hf_asset_pin|myco_done_gate|sitecustomize|usercustomize)\b/.test(
+          r,
+        ),
+      ),
+    ).toEqual([]);
+  });
+
+  it("refuses to launch when a planted module would shadow a staged one, or a start-up module is planted, in the checkout root or the runner's directory", () => {
+    for (const [rel, code] of [
+      ["myco_fleet_provider.py", "IMPORT_COLLISION:myco_fleet_provider"],
+      ["scripts/python/myco_fleet_provider.py", "IMPORT_COLLISION:myco_fleet_provider"],
+      ["myco_fleet_provider/__init__.py", "IMPORT_COLLISION:myco_fleet_provider"],
+      ["hf_asset_pin.py", "IMPORT_COLLISION:hf_asset_pin"],
+      [
+        "scripts/python/hf_asset_pin.cpython-312-x86_64-linux-gnu.so",
+        "IMPORT_COLLISION:hf_asset_pin",
+      ],
+      ["myco_done_gate.py", "IMPORT_COLLISION:myco_done_gate"],
+      ["sitecustomize.py", "IMPORT_COLLISION:sitecustomize"],
+      ["scripts/python/usercustomize.pyc", "IMPORT_COLLISION:usercustomize"],
+    ] as const) {
+      const osw = fakeCheckout();
+      plant(osw, rel);
+      expect(launchRefusal(osw), rel).toBe(code);
+    }
+    // A symbolic link that names a staged module is refused the same way.
+    const linked = fakeCheckout();
+    symlinkSync(HOOK, join(linked, "hf_asset_pin.py"));
+    expect(launchRefusal(linked)).toBe("IMPORT_COLLISION:hf_asset_pin");
+  });
+
+  it("refuses an extra module that is not one myco_*.py file, or is missing", () => {
+    const osw = fakeCheckout();
+    const named = (n: string) => {
+      const p = join(tmp("r1-launch-extra-"), n);
+      writeFileSync(p, "x = 1\n");
+      return p;
+    };
+    for (const bad of [
+      named("done_gate.py"),
+      named("myco_done_gate.pyc"),
+      named("myco_Done.py"),
+      named("lib_run_single.py"),
+      named("myco_fleet_provider.py"),
+    ])
+      expect(launchRefusal(osw, { extraModules: [bad] }), bad).toBe("EXTRA_MODULE_INVALID");
+    expect(launchRefusal(osw, { extraModules: [HOOK, named("myco_done_gate.py")] })).toBe(
+      "EXTRA_MODULE_INVALID",
+    );
+    expect(launchRefusal(osw, { extraModules: [join(HOOK_DIR, "myco_gone.py")] })).toBe(
+      "MODULE_MISSING:myco_gone.py",
+    );
+  });
+
+  it("hashes every module file the runner can import from the checkout, not only the pinned ones; the grader refuses a clean-harness stamp that carries them", () => {
+    const osw = fakeCheckout();
+    // Unpinned modules the runner imports, a planted package, a shadow in the runner's own
+    // directory (inert under -P, still recorded), an extension module and a linked package.
+    plant(osw, "lib_results_logger.py");
+    plant(osw, "desktop_env/evaluators/metrics/planted.py");
+    plant(osw, "desktop_env/evaluators/metrics/table/__init__.py");
+    plant(osw, "scripts/python/lib_run_single.py");
+    plant(osw, "anthropic.so");
+    plant(osw, "evaluation_examples/notes.txt", "not a module\n");
+    plant(osw, "desktop_env/__pycache__/desktop_env.cpython-312.pyc", "never read\n");
+    const elsewhere = tmp("r1-launch-elsewhere-");
+    plant(elsewhere, "requests/__init__.py");
+    symlinkSync(join(elsewhere, "requests"), join(osw, "requests"));
+    const surface = checkoutImportSurface(osw);
+    for (const rel of [
+      "lib_results_logger.py",
+      "desktop_env/evaluators/metrics/planted.py",
+      "desktop_env/evaluators/metrics/table/__init__.py",
+      "scripts/python/lib_run_single.py",
+      "anthropic.so",
+    ])
+      expect(surface[rel], rel).toBe(sha256Hex(readFileSync(join(osw, rel))));
+    expect(surface.requests).toBe(`symlink:${join(elsewhere, "requests")}`);
+    expect(surface["requests/__init__.py"]).toBeUndefined();
+    expect(surface["evaluation_examples/notes.txt"]).toBeUndefined();
+    expect(surface["desktop_env/__pycache__/desktop_env.cpython-312.pyc"]).toBeUndefined();
+    const up = fakeUpstream("1.0\n", [REGISTERED]);
+    const out = launchR1Trial(launchOpts(osw, tmp("r1-launch-results-")), up.run);
+    expect(out.stamp.imports.checkout).toEqual(surface);
+  });
+
+  it("refuses a stamp whose import record is not the pinned one, even when every pinned harness file is clean (a planted, changed, removed, linked or shadowing module)", () => {
+    const pass = pinnedRun(tmp("r1-run-"));
+    expect(gradeR1Run(pass.runDir, expectFor(pass)).status).toBe("pass");
+    const checkoutEdits: [string, (c: Record<string, string>) => void][] = [
+      [
+        "planted evaluator module",
+        (c) => {
+          c["desktop_env/evaluators/metrics/planted.py"] = "1".repeat(64);
+        },
+      ],
+      [
+        "changed unpinned module the runner imports",
+        (c) => {
+          c["lib_results_logger.py"] = "2".repeat(64);
+        },
+      ],
+      [
+        "removed module",
+        (c) => {
+          delete c["lib_run_errors.py"];
+        },
+      ],
+      [
+        "shadow in the runner's directory",
+        (c) => {
+          c["scripts/python/myco_fleet_provider.py"] = MYCO_FLEET.files[
+            MYCO_FLEET.adapter
+          ] as string;
+        },
+      ],
+      [
+        "linked package",
+        (c) => {
+          c.requests = "symlink:/elsewhere/requests";
+        },
+      ],
+    ];
+    for (const [what, edit] of checkoutEdits) {
+      const r = pinnedRun(tmp("r1-run-"), {
+        imports: (i) => edit(i.checkout as Record<string, string>),
+      });
+      const g = gradeR1Run(r.runDir, expectFor(r));
+      expect(g, what).toMatchObject({
+        status: "ungradable",
+        upstreamScore: null,
+        imageDigest: REGISTERED,
+        arm: "no-gate",
+        codes: ["IMPORT_SURFACE_MODIFIED"],
+      });
+    }
+    const staged = (i: Record<string, unknown>) => i.staged as Record<string, string>;
+    const recordEdits: [string, (i: Record<string, unknown>) => void, readonly string[]][] = [
+      [
+        "other layout",
+        (i) => Object.assign(i, { layout: "myco.r1.imports/0" }),
+        ["IMPORT_LAYOUT_MISMATCH"],
+      ],
+      ["no layout", (i) => Reflect.deleteProperty(i, "layout"), ["IMPORT_LAYOUT_MISMATCH"]],
+      [
+        "staged provider changed",
+        (i) => Object.assign(staged(i), { "myco_fleet_provider.py": "3".repeat(64) }),
+        ["IMPORT_STAGED_MODIFIED:myco_fleet_provider.py"],
+      ],
+      [
+        "staged HF pin missing",
+        (i) => Reflect.deleteProperty(staged(i), "hf_asset_pin.py"),
+        ["IMPORT_STAGED_MISSING:hf_asset_pin.py"],
+      ],
+      [
+        "unexpected staged module",
+        (i) => Object.assign(staged(i), { "myco_extra.py": "4".repeat(64) }),
+        ["IMPORT_STAGED_UNEXPECTED:myco_extra.py"],
+      ],
+      [
+        "no staged record",
+        (i) => Reflect.deleteProperty(i, "staged"),
+        [
+          "IMPORT_STAGED_MISSING",
+          "IMPORT_STAGED_MISSING:hf_asset_pin.py",
+          "IMPORT_STAGED_MISSING:myco_fleet_provider.py",
+        ],
+      ],
+      [
+        "no checkout record",
+        (i) => Reflect.deleteProperty(i, "checkout"),
+        ["IMPORT_SURFACE_MISSING"],
+      ],
+      [
+        "checkout not a map",
+        (i) => Object.assign(i, { checkout: ["lib_run_single.py"] }),
+        ["IMPORT_SURFACE_MISSING"],
+      ],
+    ];
+    for (const [what, edit, codes] of recordEdits) {
+      const r = pinnedRun(tmp("r1-run-"), {
+        imports: (i) => edit(i as unknown as Record<string, unknown>),
+      });
+      expect(gradeR1Run(r.runDir, expectFor(r)), what).toMatchObject({
+        status: "ungradable",
+        codes,
+      });
+    }
+    // No import record at all (a stamp from before #745 B2, re-hashed).
+    const old = pinnedRun(tmp("r1-run-"));
+    editStamp(
+      old.runDir,
+      (s) => {
+        delete s.imports;
+      },
+      true,
+    );
+    const oldSha = (JSON.parse(readFileSync(join(old.runDir, RUN_STAMP_FILE), "utf8")) as RunStamp)
+      .sha256;
+    writeFileSync(
+      join(old.runDir, DESKTOP_LEDGER_FILE),
+      `${JSON.stringify({ schema: DESKTOP_LEDGER_SCHEMA, container: "c", imageDigest: REGISTERED, runStamp: oldSha })}\n`,
+    );
+    expect(gradeR1Run(old.runDir, expectFor(old)).codes).toEqual(["IMPORTS_MISSING"]);
+    // An extra staged module passes only against the digest the caller expects.
+    const hooked = pinnedRun(tmp("r1-run-"), {
+      imports: (i) => {
+        Object.assign(i.staged as Record<string, string>, { "myco_done_gate.py": HOOK_SHA });
+      },
+    });
+    expect(
+      gradeR1Run(hooked.runDir, {
+        ...expectFor(hooked),
+        extraModules: { "myco_done_gate.py": HOOK_SHA },
+      }).status,
+    ).toBe("pass");
+    expect(gradeR1Run(hooked.runDir, expectFor(hooked)).codes).toEqual([
+      "IMPORT_STAGED_UNEXPECTED:myco_done_gate.py",
+    ]);
+    // An expected extra module that was not staged is refused, and so is one expected under a
+    // pinned module's name with other bytes (the pinned digest wins).
+    expect(
+      gradeR1Run(pass.runDir, {
+        ...expectFor(pass),
+        extraModules: { "myco_done_gate.py": HOOK_SHA },
+      }).codes,
+    ).toEqual(["IMPORT_STAGED_MISSING:myco_done_gate.py"]);
+    expect(
+      gradeR1Run(pass.runDir, {
+        ...expectFor(pass),
+        extraModules: { "myco_fleet_provider.py": "5".repeat(64) },
+      }).status,
+    ).toBe("pass");
+  });
+});

@@ -25,12 +25,14 @@ import {
   ACTION_LAYER_SUMMARY,
   analyzePublicR1,
   canonicalJson,
+  LEAD_RULINGS_954,
   type PublicR1Context,
   type PublicR1Prereg,
   type PublicR1Row,
   preregProblems,
   preregSha256,
   R1_ARMS,
+  R1_BUDGET_CAP,
   SELF_CHECK_ARM_NOTES,
   SELF_CHECK_DUMP_LIMITS_NOTE,
   SELF_CHECK_ISOLATED_PROBE,
@@ -83,10 +85,12 @@ function parityRecords(over: Partial<ParityRecord> = {}): ParityRecord[] {
 }
 const PASSED: ParityAssessment = assessParity(SAMPLE, SUBSET, parityRecords());
 
+/** The image digest the hypothetical ruled copy pre-registers, and synthetic rows carry. */
+const REGISTERED_DIGEST = `sha256:${"b".repeat(64)}`;
 /** A hypothetical fully-ruled, frozen copy, to show the analysis is not refusing for its own sake. */
 function ruled(): Prereg {
   const p = clone() as Obj;
-  at(p, "harness", "provider").imageDigest = `sha256:${"b".repeat(64)}`;
+  at(p, "harness", "provider").imageDigest = REGISTERED_DIGEST;
   return {
     ...(p as Prereg),
     status: "frozen",
@@ -113,6 +117,7 @@ const row = (taskId: string, over: Partial<PublicR1Row> = {}): PublicR1Row => ({
   agentClaimedDone: true,
   upstreamStatus: "pass",
   gateVerdict: "verified",
+  imageDigest: REGISTERED_DIGEST,
   ...over,
 });
 /**
@@ -148,6 +153,26 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
       commit: OSWORLD_PIN.commit,
     });
     expect(OSWORLD_HARNESS.files[OSWORLD_HARNESS.agentRunner]).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("rulings (a) and (b) on #954: the runner's agent is the $0 route, never the stock paid-API agent, and the cap of 50 steps and 30 minutes per task is pre-registered", () => {
+    const runner = PREREG.agentRunner as { agent: string; modifications: string };
+    expect(runner.agent).toBe("src/osworld-route/myco_claude_code_agent.py#ClaudeCodeAgent");
+    expect(runner.agent).toBe(OSWORLD_HARNESS.agent);
+    expect(runner.modifications).toMatch(/^Lead ruling \(a\)/);
+    expect(R1_BUDGET_CAP).toEqual({ maxSteps: 50, taskWallClockS: 1800 });
+    expect(PREREG.budgetCap).toMatchObject({
+      ruling: LEAD_RULINGS_954.at,
+      ref: LEAD_RULINGS_954.ref,
+      maxSteps: 50,
+      taskWallClockS: 1800,
+    });
+    // Only the final, measured cap is still to come, and it is stated as such.
+    expect(PREREG.budget as string).toMatch(/^PENDING \(the final cap only\): lead ruling \(b\)/);
+    expect(LEAD_RULINGS_954).toEqual({
+      at: "2026-11-30T12:38Z",
+      ref: "https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346",
+    });
   });
 
   it("asserts one action layer, 'OSWorld controller, identical across arms', and says where and how DONE is intercepted", () => {
@@ -324,7 +349,13 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
       "2026-11-27T18:11Z",
       "2026-11-29T00:19Z",
       "2026-11-29T06:29Z",
+      "2026-11-30T12:38Z",
     ]);
+    // #954: lead rulings (a) to (e), binding on the R1 public path.
+    expect(rulings[8]?.ref).toBe(
+      "https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346",
+    );
+    expect(PREREG.ruling as string).toContain("Lead rulings 2026-11-30 12:38Z");
     // #817: the lead's decision on #741 (labelled 06:3xZ, posted 06:29:42Z).
     expect(rulings[7]?.ref).toBe(
       "https://github.com/kodingcills/Myco/pull/741#issuecomment-7251887798 (labelled 06:3xZ in the comment, posted 06:29:42Z; issue #817)",
@@ -376,16 +407,17 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
 
   it("keeps the truly open rulings pending (the parity reference run among them) and drops the settled host, harness and self-check-form items", () => {
     const ids = PREREG.leadRulingPending.map((p) => p.split(":")[0]);
+    // model-access and budget are ruled ((a) and (b) on #954, 2026-11-30): only the final
+    // measured cap is still to be recorded, in the budget field (PENDING), before evidence.
     expect(ids).toEqual([
       "asset-license",
       "model",
-      "budget",
       "n",
       "pass-threshold",
       "gate-oracle",
       "parity-reference-run",
-      "model-access",
     ]);
+    expect(PREREG.leadRulingPending.join("\n")).not.toMatch(/AnthropicAgent|paid API|with a key/);
     expect(PREREG.gateOracle).toMatch(/^PENDING/);
     expect(PREREG.gateOracleConstraint).toMatch(/independent of the upstream evaluator/);
   });
@@ -402,6 +434,16 @@ describe("draft public-R1 pre-registration: the rulings' fields", () => {
         (p) => (at(p, "harness", "provider").adapter = "desktop_env/providers/vmware"),
       ],
       ["AGENT_RUNNER_NOT_PINNED", (p) => (at(p, "agentRunner").file = "run.py")],
+      // Ruling (a): the stock paid-API agent is never the runner's agent.
+      [
+        "AGENT_NOT_ZERO_COST_ROUTE",
+        (p) => (at(p, "agentRunner").agent = "mm_agents/anthropic/main.py#AnthropicAgent"),
+      ],
+      // Ruling (b): the pre-registered cap, exactly, with its ruling.
+      ["BUDGET_CAP_NOT_RULED", (p) => delete (p as Obj).budgetCap],
+      ["BUDGET_CAP_NOT_RULED", (p) => (at(p, "budgetCap").maxSteps = 100)],
+      ["BUDGET_CAP_NOT_RULED", (p) => (at(p, "budgetCap").taskWallClockS = 3600)],
+      ["BUDGET_CAP_NOT_RULED", (p) => delete at(p, "budgetCap").ruling],
       [
         "ACTION_LAYER_NOT_ASSERTED_IDENTICAL",
         (p) => (at(p, "actionLayer").identicalAcrossArms = false),
@@ -692,6 +734,16 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
         allRows(() => ({ simulated: false })),
       ).verdict,
     ).toBe("shown");
+    // #954: a row from the one-trial plumbing mode is never evidence; any `plumbing` key
+    // refuses it, `false` included, on an otherwise shown analysis.
+    for (const plumbing of [true, false, "plumbing, not evidence", null])
+      expect(
+        analyze(
+          ruled(),
+          allRows((_, i) => (i === 1 ? { plumbing } : {})),
+        ).reasons,
+        String(plumbing),
+      ).toEqual(["PLUMBING_ROW"]);
     expect(
       analyze(
         ruled(),
@@ -757,6 +809,34 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
       "ROW_OUTSIDE_SUBSET",
       "N_MISMATCH:no-gate",
     ]);
+  });
+
+  it("#759: refuses any row whose stamped image digest differs from the pre-registered one or the other arms', or is missing; matching digests are accepted", () => {
+    const n = SUBSET.size;
+    const other = `sha256:${"c".repeat(64)}`;
+    // Matching digests in every arm: accepted.
+    expect(analyze(ruled(), allRows()).verdict).toBe("shown");
+    // One arm (no-gate) on another digest: refused by name, against the registration and the arms.
+    const otherArm = allRows().map((r) => (r.arm === "no-gate" ? { ...r, imageDigest: other } : r));
+    expect(analyze(ruled(), otherArm).reasons).toEqual([
+      "ROW_IMAGE_DIGEST_NOT_REGISTERED",
+      "IMAGE_DIGEST_DIFFERS_ACROSS_ARMS",
+    ]);
+    // Every arm on one digest, but not the pre-registered one.
+    const allOther = allRows().map((r) => ({ ...r, imageDigest: other }));
+    expect(analyze(ruled(), allOther).reasons).toEqual(["ROW_IMAGE_DIGEST_NOT_REGISTERED"]);
+    // A single row (a self-check row) on another digest.
+    const oneRow = allRows().map((r, i) => (i === 2 * n + 4 ? { ...r, imageDigest: other } : r));
+    expect(analyze(ruled(), oneRow).verdict).toBe("refused");
+    expect(analyze(ruled(), oneRow).reasons).toContain("ROW_IMAGE_DIGEST_NOT_REGISTERED");
+    // A missing digest (absent, null, not a sha256 digest) refuses.
+    for (const imageDigest of [undefined, null, "", "myco-osworld-desktop:local", "sha256:abc"]) {
+      const missing = allRows().map((r, i) => (i === 7 ? { ...r, imageDigest } : r));
+      expect(analyze(ruled(), missing).reasons, String(imageDigest)).toEqual([
+        "ROW_IMAGE_DIGEST_MISSING",
+        "IMAGE_DIGEST_DIFFERS_ACROSS_ARMS",
+      ]);
+    }
   });
 
   it("once nothing is pending and parity passed: a gate that catches every false done is 'shown'; one false accept is 'not shown'", () => {

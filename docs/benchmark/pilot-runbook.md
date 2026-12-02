@@ -304,7 +304,18 @@ start hitting limits, raise `--delay-s`. Override per invocation with `--concurr
 - **Folding before any text match (#606 S2, #607 round 2):** every vocabulary (auth, billing,
   usage limit, transient limit) is matched on folded text (`vocabularyForms`), on every path:
   stderr, plain stdout, error results, structured limits and the clean-result exception
-  below. Hyphen variants U+2010-U+2015 become "-"; Unicode format characters (zero-width
+  below. First the letters (#648): Unicode NFKC (fullwidth "ｕｓａｇｅ ｌｉｍｉｔ", ligatures,
+  the fullwidth "／" of "/login") and a small map of look-alike letters (Cyrillic, Greek,
+  Armenian, dotless ı) to their Latin letter, so "You've hit your lіmit" with a Cyrillic і or
+  "Crеdit balance is too low" with a Cyrillic е is classified as its ASCII spelling. The map
+  runs before and after NFKC (NFKC would otherwise turn the Greek lunate sigma ϲ, a "c"
+  look-alike, into another letter), and its entries are taken from Unicode's `confusables.txt`
+  version 17.0.0 (pinned extract: `test/pilot/fixtures/confusables-17.0.0-extract.txt`).
+  Every vocabulary is also tried on the unfolded text, so the fold only adds stops and never
+  loses one the unfolded text made (#804 round 2). The claim
+  line is not letter-folded: a look-alike or fullwidth "DONE" is no claim, so the wording
+  above still stops a claimless result. Then
+  hyphen variants U+2010-U+2015 become "-"; Unicode format characters (zero-width
   space U+200B-U+200D, word joiner U+2060, U+FEFF, U+180E) are tried both removed and as a
   space; then every whitespace run (no-break space U+00A0, U+2000-U+200A, U+202F, U+3000,
   tabs, newlines, repeated spaces) becomes one space. So "Credit balance is too low" with
@@ -325,13 +336,27 @@ start hitting limits, raise `--delay-s`. Override per invocation with `--concurr
   vocabulary only as a fallback (`src/pilot/claude-transport.ts`). Any error result it cannot
   name is `error-result`: a harness fault, never an agent outcome. The text vocabulary is
   applied **only** to runs that did not complete normally (no result event: stdout and stderr
-  both; an error result: its text, `errors[]` and stderr; a non-zero or null exit; a
-  structured error), never to a clean result: fc-v1's fixtures hold values such as qty 401,
+  both; an error result: its text, its `errors` (a string, an array's strings, or the
+  `message` of an array's objects, since #804 round 2) and stderr; a non-zero or null exit; a
+  structured error; and, since #657, a `success` result that reports a non-empty `errors`
+  field, which the CLI only puts on error subtypes; and, since #993, a `--verbose` run with an
+  earlier result event that is not clean, or with `errors` on another message or under a
+  `message`, whose texts are classified as more fields). Since #804 round 3 each of those fields
+  is classified on its own, so one field's text never runs into the next (`errors: "rate"`
+  beside stderr `limit reached` is the usage quota, not "rate limit reached"), and so is
+  each joined text the classifier read before #804; the strongest class any of them gives
+  wins (auth, billing, usage limit, then rate limit), so no stop made before is lost. The
+  vocabulary is never applied to a clean result: fc-v1's fixtures hold values such as qty 401,
   403 and 429, so a clean result with no `DONE`/`NOT DONE` line is the agent's "no claim",
   decided and never re-run. One narrow, fail-closed exception (PR #598 round 3): a clean
   result with no claim line whose text **or stderr** matches the usage-limit vocabulary (no
   bare numbers; stderr since #606 S1, lead ruling 03:58Z) is `usage-limit` (exit 7, nothing
   counted); a clean result with a claim line is never reclassified, whatever stderr says.
+  Since #993 the text and stderr are each read alone as well as joined (text ending "I set the
+  rate" beside stderr `limit reached` is the quota, not "rate limit reached"), and so is the
+  text of each assistant message (its `text` blocks, never a tool's input or result) and the
+  `result` text of each earlier result event (#996), because under `--verbose` the wording can
+  appear only there; the strongest class wins.
   Since #607 round 3 (L1, lead rule 04:52Z) the same exception covers a narrow, numberless
   set of exact CLI billing and auth phrases, folded like the rest: "credit balance is too
   low" and "out of extra usage" (`billing`), "please run /login", "not logged in", "invalid
@@ -405,17 +430,34 @@ It prints one line per required check plus the verdict, all codes and check name
 `launch` checks items 2, 8 and 9 itself and refuses (exit 3, every reason listed) before any VM,
 guest channel or `claude` process is touched. The other items are the operator's.
 
+**How to run the preflight (#659).** Run each preflight command as its own plain command, one
+command per call. Never chain the checks into one compound command (joined with `&&`, `;` or a
+pipe, or wrapped in a subshell): an agent harness's permission layer can refuse a compound
+command as a whole, and then nothing in it runs. The preflight has **no token-file probe**. Do
+not test for, list, stat or read the deploy token file (`--token-file PATH`, `MYCO_TOKEN_OUT`,
+`~/.myco-token`) in any form: the deploy after each reset writes it, and trial 1 is the check.
+What stops on that first fault: the one plumbing trial (#756), which `launch` requires before
+any measured trial (`--plumbing-dir`), stops on its first harness fault of any class,
+`transport-error` included (a bad token file shows up as a `transport-error`). The measured
+`launch` itself stops at once only on `auth`, `billing` or `api-key` (exit 5), or on
+`usage-limit` (exit 7); a `transport-error` re-runs the trial in place and stops the run only
+when the next fault is identical (exit 6, `repeat-failure`). On the measured run, an abort on the first
+`transport-error` is the operator's watchdog (lead ruling 08:19Z on #659), not `launch`. If a
+check exits non-zero, the preflight has failed: do not launch. If a tool or the harness refuses
+a preflight command, stop and report the refusal verbatim. Never reword, split or encode the
+command to get past it.
+
 0. The launch gate above exits 0 for the commit you launch from.
 1. The lead has approved the pilot launch. The R1 runner has no GO file of its own; the
    approval is the lead's word. The corrections A/B does need its committed GO file (below).
-2. No API-path credential is configured. The runner checks variable **names only** and refuses
-   to start if any is set: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,
-   the Bedrock / Vertex / Foundry / federation variables (`CLAUDE_CODE_USE_BEDROCK`, `_VERTEX`, `_FOUNDRY`), and
-   `MYCO_ANTHROPIC_KEY_FILE` (full list: `API_CREDENTIAL_NAMES` in `src/pilot/launch.ts`).
-   Check names the same way, never values: `env | cut -d= -f1 | grep -E '^(ANTHROPIC|CLAUDE_CODE_USE)'`.
-   That grep is a coarse look and also lists harmless names (for example
-   `CLAUDE_CODE_USE_CCR_V2`); what counts is the runner's own list, `API_CREDENTIAL_NAMES`,
-   which `launch` checks and refuses on.
+2. No API-path credential is configured. **Nothing to run for this item:** `launch` checks
+   variable **names only** and refuses to start if any is set: `ANTHROPIC_API_KEY`,
+   `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, the Bedrock / Vertex / Foundry / federation
+   variables (`CLAUDE_CODE_USE_BEDROCK`, `_VERTEX`, `_FOUNDRY`), and `MYCO_ANTHROPIC_KEY_FILE`
+   (full list: `API_CREDENTIAL_NAMES` in `src/pilot/launch.ts`). The operator's separate
+   names-only environment check was dropped from the preflight by the lead's ruling on #659,
+   because `launch` re-checks the credential names, the VM lock (item 8) and the concurrency
+   (item 9) itself.
 3. Claude Code is logged in to the subscription on this machine (`claude` uses that session;
    the agent's environment carries only `HOME`, `PATH`, `USER`, `LOGNAME`, `LANG`, `TERM` and
    `TMPDIR`).
