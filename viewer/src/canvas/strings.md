@@ -1,93 +1,51 @@
-# S3 Run canvas UI strings
+# Canvas UI string inventory (`#/canvas`)
 
-Complete inventory of user-visible strings rendered in `#/canvas` (DOM chrome, Focus view, Command menu, Quick actions, Picker, Canvas 2D `fillText`, and mock desktop frames), audited with `unslop`.
+Every visible string in the S3 Run canvas prototype, audited for directness, sentence case, and zero all-caps / monospace jargon.
 
-## App bar (`CanvasApp.tsx`)
-
+## App bar
 - `myco`
-- `Collect Q3 prices from 12 supplier sheets` (W1 run title)
-- `Collect Q3 prices from 96 supplier sheets` (Scale run title)
-- `Running`
-- `Verified`
-- `Assisted`
-- `Follow`
-- `Cmd+K`
-- `?` (aria-label: `Canvas shortcuts`)
-- `Shortcuts` (popover title)
-- Shortcut descriptions: `Open command menu`, `Move between nodes`, `Open selected node`, `Return to canvas`, `Follow active run`, `Fit graph in view`, `Pin selected node or group`, `Take over or hand back`, `Switch Ledger or Lane card`, `Replay demo timeline`, `Zoom in or out`, `Show shortcuts`
+- `Collect Q3 prices from 12 supplier sheets` / `Collect Q3 prices from 96 supplier sheets`
+- `Running` / `Verified` / `Assisted`
+- Quiet menu (`Run menu` popover): `Follow active run`, `Command menu`, `Fit graph in view`, `Replay timeline`, `Shortcuts`
 
-## Needs-you line (`CanvasApp.tsx`, `w1-timeline.ts`)
+## Needs-you strip (one line, one primary action)
+- `1 needs you` / `2 need you` / `14 need you`
+- `<node name>` + reason (`wants to overwrite q3-summary.xlsx`, `failed at cp2`, `asks about merged cells in row 2`, `asks about duplicate item column`)
+- Primary action: `Approve` | `Fork from cp1` | `Answer` | `Hand back`
+- Overflow link: `+<N> more`
 
-- Count (via `Intl.PluralRules`): `1 needs you`, `2 need you`, `14 need you`
-- Reasons (word for word):
-  - `wants to overwrite q3-summary.xlsx`
-  - `asks about merged cells in row 2`
-  - `failed at cp2`
-- Buttons: `Approve`, `Reject`, `I'll do it`, `Answer`, `Take over`, `Retry from cp1`, `Fork from cp1`
+## Unified card & chips
+- States: `Running`, `Hold`, `Asks`, `You`, `Failed`, `Verified`, `Queued`
+- Retired failure chip: `Failed, replaced by globex·2` / `Failed, replaced by umbrella·f1`
+- Queued chip subtitle: `waits for inventory` / `waits for extract` / `waits for merge`
+- Sensing badges: `app-api ✓`, `a11y ✓`, `file ✓`, `ocr ~`, `pixels ~`
+- Sentence-case failure causes (no all-caps error codes on cards):
+  - `Worksheet was locked during cp1`
+  - `Mapped “Category” instead of “Item #”`
+  - `Mapped “Notes” instead of “Price”`
+- Denied action marker on card: `⊘ deny`
+- Hold prompt: `Overwrite` / `~/outbox/q3-summary.xlsx` — actions: `Approve`, `Reject`, `I'll do it`
+- Hold after Reject: `Rejected by you` — actions: `Undo`, `Approve instead`
+- Asks prompt: `Merged cells in row 2. Use row 2 or row 3 as header?` — actions: `Answer`, `Take over`
+- Takeover: `You have control`, `ho-3`, `4 keys, 2 clicks` — action: `Hand back`
+- Empty states: `No pinned fields`, `No actions yet`
+- Concise verb + target actions: `open acme.xlsx`, `open old-prices.xlsx`, `read A3..E12`, `set C9 = 2.75`, `save workbook`, `map col B Category`, `restore cp1`, `fork from cp1`
 
-## Status bar (`CanvasApp.tsx`)
-
-- `Example data`
-- `<N> node` / `<N> nodes` (via `Intl.PluralRules`)
-- `<N> live`
-- `<N> needs you` / `<N> need you` (via `Intl.PluralRules`)
-- `<N>%`
-- `Layout: auto` / `Layout: <N> pinned`, `Reset`
-- `Demo`, `Pause demo` / `Play demo`, `0:41 / 1:00`
-- `W1`, `Scale 100`, `Previews`, `Demo data`, `Worst case`
-- Key hints: `J` `K` `move`, `↵` `open`, `esc` `back`, `⌘K` `commands`
-
-## Canvas 2D renderer (`canvas-renderer.ts`)
-
-- Stage header: `extract`, `×12` / `×96`, `Live`, `You <N>`
-- Node state words: `Queued`, `Running`, `Hold`, `Asks`, `You`, `Failed`, `Verified`
-- Source badges: `app-api ✓`, `a11y ✓`, `file ✓`, `ocr ~`, `pixels ~`
-- Queued chip subtitles: `waits for inventory`, `waits for extract`, `waits for merge`
-- Card bodies:
-  - Hold: `Overwrite`, `~/outbox/`, `q3-summary.xlsx`
-  - Takeover: `You have control`, `ho-3`, `<N> key` / `<N> keys`, `<N> click` / `<N> clicks` (via `Intl.PluralRules`)
-  - Lane empty state: `No actions yet`
-  - Edge hover labels: `12 price rows`, `q3-summary.xlsx`
-  - Recovery edge labels: `retry@cp1`, `fork@cp1`
-  - Checkpoint labels: `cp1`, `cp2`
-
-## Quick-action toolbar (`CanvasQuickToolbar.tsx`)
-
-- Tooltips / aria-labels: `Pause` / `Resume`, `Take over` / `Hand back`, `Inject action`, `Element tree`, `Pin` / `Unpin`, `Fork from cp1`
-
-## Focus view (`CanvasFocusView.tsx`)
-
-- Header buttons: `Pause` / `Resume`, `Take over` `⌘⇧T`, `Hand back` (tooltip: `You fixed this step. The run will show as Assisted.`), `Fork from cp1`, `Pixel`
+## Focus view
+- Mock desktop badge on every simulated frame (Focus & compact thumbnails): `Mock · Not evidence`
+- Toolbar: `Pause` / `Resume`, `Take over ⌘⇧T` / `Hand back`, `Fork from cp1`, `Pixel`
 - Pixel caption: `resolved B3 'Category' via ocr ~ 0.61, expected A3 'Item #'`
-- Rail section headings (sentence case): `Fields`, `Actions`, `Your actions`, `Element tree`
-- Inline pending rows: `Set <field> to <value>?`, `Run <action>?`, `Confirm`, `Cancel`
-- Empty states: `No fields yet`, `No actions yet`
-- Action controls: `Inject action`, `Run`, `you`, `allow`, `hold`, `deny`, `Pin`, `Pinned`
+- Failure code detail (quiet small muted text inside Focus only): `Code: STALE_CELL_REF` / `Code: TARGET_MISMATCH`
+- Right rail sections: `Fields`, `Actions`, `Your actions`, `Element tree`
+- Input placeholder: `Inject action` + `Run`
 
-## Command menu (`CanvasCommandMenu.tsx`)
+## Bottom status bar & Demo popover
+- Visible status bar: play/pause button, scrubber, `0:00 / 1:00`, `100%`, `Demo`
+- Inside `Demo` popover: `Example data`, `<N> nodes · <M> live · <K> need you`, `Scenario` (`Run 1` / `Scale 100`), `Dataset` (`Demo data` / `Worst case`), `Live previews` (`On` / `Off`), `Layout: auto` / `Layout: <N> pinned`, `Reset`, `Replay`, `J / K move · Enter open · Esc back · ⌘K commands`
 
-- Placeholder: `Jump to node, zoom, or toggle view`
-- Empty state: `No matching commands`
-- Commands: `Zoom to Card level`, `Zoom to Group level`, `Fit all nodes in view`, `Follow run` / `Stop following run`, `Show live previews` / `Hide live previews`, `Allow moving nodes` / `Use automatic layout`, `Reset pinned positions`, `Switch to Scale 100` / `Switch to W1 (12 suppliers)`, `Switch to worst case data` / `Switch to demo data`, `Expand <group>` / `Collapse <group>`, `Open Pixel mode on extract umbrella` / `Exit Pixel mode on extract umbrella`, `Fork extract umbrella from cp1`, `Approve merge overwrite`, `Reject merge overwrite`, `Select <node>`, `Focus <node>`
-- Node subtitles: `<State>, <desktopId>` (for example `Verified, d2`)
-
-## Mock desktop frames (`mock-streams.ts`)
-
-- Frame provenance label (all frames, detailed and thumbnail): `MOCK · NOT EVIDENCE`
-- Spreadsheet headers: `A  Item #`, `B  Category`, `C  UnitPrice`, `D  AvgPrice`, `E  OverList`
-
-## Card variant picker (`CanvasPicker.tsx`)
-
-- `Ledger`, `Lane`, `↻` (aria-label: `Replay animation (R)`)
-
-## Unslop changes made from PR #1088 round 1
-
-1. Deleted `"Gate verdicts cannot be overridden. Choose a next action:"` (spec prose in chrome; unslop rule 27).
-2. Deleted `"Hand back resolves as fixed-it (assisted)"` and moved explanation into `"Hand back"` button tooltip `"You fixed this step. The run will show as Assisted."` (unslop rules 27, 33).
-3. Replaced `"YOU · ho-3 (agent cursor hidden)"` with `"You have control"` followed by `ho-3` (unslop rule 33).
-4. Replaced `"RECORDED HUMAN ACTS (NEVER A GATE INPUT)"` with `"Your actions"` (unslop rules 17, 27).
-5. Deleted `"CONTROL: AGENT · PASSIVE STREAM (1-STREAM FOCUS)"`, `"PIXEL INSPECTION · PAUSED FRAME + TARGET BOX"`, `"SEMANTIC ACTION LOG"`, and `"STEER FIELD:"` (unslop rules 17, 27, 33).
-6. Replaced `"Fleet batch: 96 supplier sheets (100 nodes / 12 streams)"` with `"Collect Q3 prices from 96 supplier sheets"` (unslop rule 33).
-7. Deleted Cmd+K implementation subtitles (`"280×168 structured cards"`, `"Persists moved/pinned coordinates in localStorage"`) and replaced node subtitles with `"<State>, <desktopId>"` (unslop rule 27).
-8. Deleted `"class: overwrite"`, `"Next: Retry cp1 · Fork cp1 · Take over"`, `"Hold: Approve · Reject · I'll do it"`, and every middot chain (`" · "`) in status bar, card rows, and log rows (unslop rule 33).
-9. Replaced raw counts with `Intl.PluralRules` (`"1 needs you"` / `"2 need you"`, `"1 key, 1 click"` / `"4 keys, 2 clicks"`, `"17 nodes"`).
+## Changes from round 1 & round 2 review
+- Removed all-caps error codes (`STALE_CELL_REF`, `TARGET_MISMATCH`, `ORACLE_PASS`, `SKU-1042`) from cards and chrome; converted mock label to sentence case (`Mock · Not evidence`).
+- Removed the `Ledger | Lane` floating picker and replaced two card variants with one unified card.
+- Moved `Follow`, `Cmd+K`, and `?` out of the top bar into one quiet right menu, and reduced the needs-you strip to one line with one primary action.
+- Moved `Example data`, node counts, scenario toggles, `Previews`, `Demo data / Worst case`, and keyboard hints out of the bottom bar into one quiet `Demo` popover so the bottom bar shows only playback, zoom, and `Demo`.
+- Replaced `keyPress ctrl+s` and long paths in card action rows with concise verb + target labels (`save workbook`, `open acme.xlsx`, `open old-prices.xlsx` with `⊘ deny`).

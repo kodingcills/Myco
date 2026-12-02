@@ -3,7 +3,7 @@ import { setCanvasFont } from "./canvas-font.ts";
 import type { CanvasNode, CanvasScenario, ZoomLevel } from "./types.ts";
 
 export const MAX_ACTIVE_STREAMS = 12;
-export const MOCK_FRAME_LABEL = "MOCK · NOT EVIDENCE";
+export const MOCK_FRAME_LABEL = "Mock · Not evidence";
 
 export function selectActiveStreamIds(params: {
   nodes: readonly CanvasNode[];
@@ -112,26 +112,26 @@ export function drawSpreadsheetMockFrame(
 ) {
   const { color, font } = tokens;
   const detailed = options.detailed ?? false;
-  const sansBody = `400 ${font.size.body.size}px ${font.family.sans}`;
-  const sansSmall = `500 ${font.size.small.size}px ${font.family.sans}`;
-  const monoData = `400 ${font.size.data.size}px ${font.family.mono}`;
+  const serifBody = `400 ${font.size.body.size}px ${font.family.serif}`;
+  const serifSmall = `500 ${font.size.small.size}px ${font.family.serif}`;
+  const serifData = `400 ${font.size.data.size}px ${font.family.serif}`;
 
   ctx.save();
   ctx.fillStyle = color.bg.canvas;
   ctx.fillRect(0, 0, w, h);
 
-  // Top app bar with mandatory "MOCK · NOT EVIDENCE" label on EVERY mock frame
+  // Top app bar with mandatory "Mock · Not evidence" label on EVERY mock frame
   const barH = detailed ? 32 : 20;
   ctx.fillStyle = color.bg.surface2;
   ctx.fillRect(0, 0, w, barH);
 
   ctx.textBaseline = "middle";
   if (detailed) {
-    setCanvasFont(ctx, sansSmall);
+    setCanvasFont(ctx, serifSmall);
     ctx.fillStyle = color.text.secondary;
     ctx.fillText(`${node.appTarget}  Q3_Prices`, 12, barH / 2);
 
-    setCanvasFont(ctx, monoData);
+    setCanvasFont(ctx, serifData);
     const labelW = ctx.measureText(MOCK_FRAME_LABEL).width;
     const pillW = labelW + 16;
     const pillX = w - pillW - 8;
@@ -141,8 +141,8 @@ export function drawSpreadsheetMockFrame(
     ctx.fillStyle = color.text.secondary;
     ctx.fillText(MOCK_FRAME_LABEL, pillX + 8, barH / 2);
   } else {
-    // Compact thumbnail still carries MOCK · NOT EVIDENCE at >= 12 px
-    setCanvasFont(ctx, monoData);
+    // Compact thumbnail still carries Mock · Not evidence at >= 12 px
+    setCanvasFont(ctx, serifData);
     ctx.fillStyle = color.text.secondary;
     ctx.fillText(MOCK_FRAME_LABEL, 6, barH / 2);
   }
@@ -179,15 +179,15 @@ export function drawSpreadsheetMockFrame(
     ctx.stroke();
   }
 
-  // Column header text (Inter 12px)
+  // Column header text (Source Serif 4 12px)
   if (detailed) {
-    setCanvasFont(ctx, sansSmall);
+    setCanvasFont(ctx, serifSmall);
     ctx.fillStyle = color.text.tertiary;
     for (let c = 0; c < cols; c++) {
       ctx.fillText(colHeaders[c] ?? "", gutterW + c * cellW + 8, gridTop + rowH / 2);
     }
   } else {
-    setCanvasFont(ctx, monoData);
+    setCanvasFont(ctx, serifData);
     ctx.fillStyle = color.text.tertiary;
     const shortCols = ["A", "B", "C", "D"];
     for (let c = 0; c < cols; c++) {
@@ -209,12 +209,12 @@ export function drawSpreadsheetMockFrame(
     ctx.fillStyle = color.bg.surface1;
     ctx.fillRect(0, ry, gutterW, rowH - 1);
 
-    setCanvasFont(ctx, monoData);
+    setCanvasFont(ctx, serifData);
     ctx.fillStyle = color.text.tertiary;
     ctx.fillText(String(r + 1), detailed ? 10 : 5, ry + rowH / 2);
 
     const rowValues = [
-      `SKU-${1040 + r}`,
+      `Item-${1040 + r}`,
       r % 2 === 0 ? "Fasteners" : "Valves",
       r === activeRow ? priceField : (parsedPrice + r * 0.35).toFixed(2),
       avgField,
@@ -234,11 +234,11 @@ export function drawSpreadsheetMockFrame(
       }
 
       if (detailed) {
-        setCanvasFont(ctx, isNumericCol[c] ? monoData : sansBody);
+        setCanvasFont(ctx, isNumericCol[c] ? serifData : serifBody);
         ctx.fillStyle = r === activeRow && c === 2 ? color.text.primary : color.text.secondary;
         ctx.fillText(rowValues[c] ?? "", cx + 8, ry + rowH / 2);
       } else if (c === 2) {
-        setCanvasFont(ctx, monoData);
+        setCanvasFont(ctx, serifData);
         ctx.fillStyle = r === activeRow ? color.text.primary : color.text.tertiary;
         const compactVal = rowValues[c] ?? "";
         ctx.fillText(compactVal.slice(0, 5), cx + 2, ry + rowH / 2);

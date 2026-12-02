@@ -848,7 +848,23 @@
   white-space: nowrap;
 }
 
-/* S3 Run canvas (#/canvas) */
+/* S3 Run canvas (#/canvas) — single serif family (Source Serif 4), tabular/lining figures, zero monospace */
+[data-canvas-app],
+[data-canvas-sheet],
+[data-canvas-cmdk-popup] {
+  font-family: var(--font-serif);
+  font-feature-settings: var(--font-serif--font-feature-settings);
+  font-variant-numeric: lining-nums tabular-nums;
+}
+
+[data-canvas-app] *,
+[data-canvas-sheet] *,
+[data-canvas-cmdk-popup] * {
+  font-family: var(--font-serif);
+  font-feature-settings: var(--font-serif--font-feature-settings);
+  font-variant-numeric: lining-nums tabular-nums;
+}
+
 [data-canvas-app] {
   display: flex;
   flex-direction: column;
@@ -856,6 +872,31 @@
   overflow: hidden;
   background-color: var(--color-bg-canvas);
   color: var(--color-text-primary);
+}
+
+[data-canvas-menu-item] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-4);
+  width: 100%;
+  height: var(--layout-control-height);
+  padding-inline: var(--spacing-2);
+  border: 0;
+  border-radius: var(--radius-control);
+  background-color: transparent;
+  color: var(--color-text-primary);
+  text-align: left;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  [data-canvas-menu-item]:hover {
+    background-color: var(--color-bg-surface3);
+  }
+}
+
+[data-canvas-menu-item][aria-pressed="true"] {
+  background-color: var(--color-bg-surface3);
 }
 
 [data-canvas-header] {
@@ -1311,10 +1352,10 @@
   border-radius: var(--radius-control);
   background-color: var(--color-bg-surface3);
   color: var(--color-text-secondary);
-  font-family: var(--font-mono);
+  font-family: var(--font-serif);
   font-size: var(--text-data);
   line-height: var(--text-data--line-height);
-  font-feature-settings: var(--font-mono--font-feature-settings);
+  font-feature-settings: var(--font-serif--font-feature-settings);
 }
 
 [data-canvas-btn] {
@@ -1394,29 +1435,10 @@
   color: var(--color-text-primary);
 }
 
-/* Status bar responsive: hide key hints below 1280, then Demo label */
-@media (max-width: 79.9375rem) {
-  [data-status-key-hints] {
-    display: none;
-  }
-}
-
 @media (max-width: 72rem) {
-  [data-status-demo-label] {
-    display: none;
-  }
-
   [data-canvas-status] {
     gap: var(--spacing-2);
-    padding-inline: var(--spacing-2);
-  }
-
-  [data-canvas-status] > div:first-child {
-    gap: var(--spacing-2);
-  }
-
-  [data-canvas-scrub] {
-    width: calc(var(--spacing-12) + var(--spacing-6));
+    padding-inline: var(--spacing-3);
   }
 }
 

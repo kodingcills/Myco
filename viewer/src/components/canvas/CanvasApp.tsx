@@ -3,15 +3,15 @@ import {
   Check,
   Circle,
   CircleHelp,
-  Command,
   Hand,
-  LocateFixed,
+  MoreHorizontal,
   Pause,
   Play,
+  RotateCcw,
+  SlidersHorizontal,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CanvasPicker } from "../../canvas/CanvasPicker.tsx";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getMinCanvasFontObserved } from "../../canvas/canvas-font.ts";
 import {
   type CameraState,
@@ -45,10 +45,9 @@ const CANVAS_SHORTCUTS = [
   ["0", "Fit graph in view"],
   ["P", "Pin selected node or group"],
   ["T / ⌘⇧T", "Take over or hand back"],
-  ["1 / 2", "Switch Ledger or Lane card"],
   ["R", "Replay demo timeline"],
   ["+ / −", "Zoom in or out"],
-  ["?", "Show shortcuts"],
+  ["?", "Show menu and shortcuts"],
 ] as const;
 
 const pluralRules = new Intl.PluralRules("en-US");
@@ -106,7 +105,6 @@ declare global {
         playing: boolean;
         selectedNodeId?: string;
         focusedNodeId?: string;
-        cardVariant: string;
         minCanvasFontPx: number;
       };
       setCamera: (panX: number, panY: number, zoom: number) => void;
@@ -162,7 +160,6 @@ function NeedsYouGlyph({ status }: { status: NodeStatus }) {
 
 export function CanvasApp() {
   const scenario = useCanvasStore((s) => s.scenario);
-  const cardVariant = useCanvasStore((s) => s.cardVariant);
   const worstCase = useCanvasStore((s) => s.worstCase);
   const forkParam = useCanvasStore((s) => s.forkParam);
   const timelineT = useCanvasStore((s) => s.timelineT);
@@ -227,7 +224,11 @@ export function CanvasApp() {
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string>();
   const [toolbarHovered, setToolbarHovered] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
-  const [stageSize, setStageSize] = useState({ width: 1440, height: 792 });
+  const [demoMenuOpen, setDemoMenuOpen] = useState(false);
+  const initialW = typeof window !== "undefined" ? window.innerWidth : 1440;
+  const initialH = typeof window !== "undefined" ? Math.max(400, window.innerHeight - 72) : 828;
+  const [stageSize, setStageSize] = useState({ width: initialW, height: initialH });
+  const stageSizeRef = useRef({ width: initialW, height: initialH });
   const [renderedBoxes, setRenderedBoxes] = useState<ScreenBox[]>([]);
   const dragRef = useRef<DragSession | null>(null);
   const syncTimerRef = useRef<number | undefined>(undefined);
@@ -254,7 +255,6 @@ export function CanvasApp() {
       const sel = params.get("sel") ?? undefined;
       const focus = params.get("focus") ?? undefined;
       const pixel = params.get("pixel") === "1";
-      const vParam = params.get("v");
       const tParam = params.get("t");
       const zoomParam = params.get("zoom");
 
@@ -282,7 +282,6 @@ export function CanvasApp() {
       const prevStore = useCanvasStore.getState();
       useCanvasStore.setState({
         scenario: scenarioParam,
-        cardVariant: vParam === "2" ? "lane" : "ledger",
         worstCase: worst,
         forkParam: fork,
         timelineT: focus && !hasT && !worst ? UMBRELLA_FAIL_SEC : safeT,
@@ -305,6 +304,8 @@ export function CanvasApp() {
     return () => window.removeEventListener("hashchange", applyParams);
   }, []);
 
+  const stageCols: 1 | 2 = stageSize.width > 0 && stageSize.width < 1440 ? 1 : 2;
+
   const snapshot = useMemo(
     () =>
       buildCanvasSnapshot(
@@ -314,7 +315,7 @@ export function CanvasApp() {
         savedPositions,
         movableLayout,
         expandedGroups,
-        { forkParam, worstCase, groupPositions },
+        { forkParam, worstCase, stageCols, groupPositions },
       ),
     [
       scenario,
@@ -325,6 +326,7 @@ export function CanvasApp() {
       expandedGroups,
       forkParam,
       worstCase,
+      stageCols,
       groupPositions,
     ],
   );
@@ -405,35 +407,183 @@ export function CanvasApp() {
     }
   }, [snapshot]);
 
-  // Measure canvas stage size
-  useEffect(() => {
+  const renderParamsRef = useRef({
+    snapshot,
+    selectedNodeId,
+    hoveredNodeId,
+    hoveredEdgeId,
+    focusedNodeId,
+    previewsEnabled,
+  });
+  renderParamsRef.current = {
+    snapshot,
+    selectedNodeId,
+    hoveredNodeId,
+    hoveredEdgeId,
+    focusedNodeId,
+    previewsEnabled,
+  };
+
+  const drawFrameNow = useCallback((now: number) => {
+    const panAnim = cameraPanAnimRef.current;
+    if (panAnim) {
+      const p = Math.min(1, (now - panAnim.startMs) / panAnim.durationMs);
+      const e = 1 - (1 - p) ** 3;
+      cameraRef.current = {
+        panX: panAnim.fromX + (panAnim.toX - panAnim.fromX) * e,
+        panY: panAnim.fromY + (panAnim.toY - panAnim.fromY) * e,
+        zoom: panAnim.zoom,
+      };
+      if (p >= 1) cameraPanAnimRef.current = null;
+    }
+
+    const canvas = canvasRef.current;
+    const stageEl = stageRef.current;
+    if (!canvas || !stageEl) return;
+
+    const liveRect = stageEl.getBoundingClientRect();
+    const width = liveRect.width > 0 ? liveRect.width : stageSizeRef.current.width;
+    const height = liveRect.height > 0 ? liveRect.height : stageSizeRef.current.height;
+    if (width <= 0 || height <= 0) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const targetW = Math.round(width * dpr);
+    const targetH = Math.round(height * dpr);
+    if (canvas.width !== targetW) canvas.width = targetW;
+    if (canvas.height !== targetH) canvas.height = targetH;
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const rp = renderParamsRef.current;
+    const t0 = performance.now();
+    const out = renderCanvasWorld({
+      ctx,
+      width,
+      height,
+      dpr,
+      snapshot: rp.snapshot,
+      camera: cameraRef.current,
+      selectedNodeId: rp.selectedNodeId,
+      hoveredNodeId: rp.hoveredNodeId,
+      hoveredEdgeId: rp.hoveredEdgeId,
+      focusedNodeId: rp.focusedNodeId,
+      previewsEnabled: rp.previewsEnabled,
+      nowMs: frozenMotionNowRef.current ?? now,
+      reducedMotion,
+      streamPool: streamPoolRef.current!,
+      motionState: motionStateRef.current,
+    });
+    const frameMs = performance.now() - t0;
+    frameTimesRef.current.push(frameMs);
+    if (frameTimesRef.current.length > 1200) frameTimesRef.current.shift();
+    hitBoxesRef.current = out.hitBoxes;
+
+    const prev = lastRenderMetricsRef.current;
+    lastRenderMetricsRef.current = {
+      zoomLevel: out.zoomLevel,
+      zoomPercent: out.zoomPercent,
+      activeStreamCount: out.activeStreamIds.length,
+      visibleNodeCount: out.visibleNodeIds.size,
+    };
+    if (zoomReadoutRef.current) {
+      zoomReadoutRef.current.textContent = `${out.zoomPercent}%`;
+    }
+    if (
+      prev.zoomLevel !== out.zoomLevel ||
+      prev.zoomPercent !== out.zoomPercent ||
+      prev.activeStreamCount !== out.activeStreamIds.length
+    ) {
+      useCanvasStore
+        .getState()
+        .setZoomMetrics(out.zoomPercent, out.zoomLevel, out.activeStreamIds.length);
+    }
+
+    if (!dragRef.current && !panAnim) {
+      setRenderedBoxes((current) => {
+        if (current.length !== out.hitBoxes.length) return out.hitBoxes.slice();
+        for (let i = 0; i < current.length; i++) {
+          const a = current[i]!;
+          const b = out.hitBoxes[i]!;
+          if (
+            a.id !== b.id ||
+            Math.abs(a.x - b.x) > 0.5 ||
+            Math.abs(a.y - b.y) > 0.5 ||
+            Math.abs(a.w - b.w) > 0.5 ||
+            Math.abs(a.h - b.h) > 0.5
+          ) {
+            return out.hitBoxes.slice();
+          }
+        }
+        return current;
+      });
+    }
+  }, []);
+
+  // Synchronously size canvas from getBoundingClientRect in first layout effect and redraw on every ResizeObserver tick
+  useLayoutEffect(() => {
     const el = stageRef.current;
     if (!el) return;
-    const update = () => {
+    const syncAndDraw = () => {
       const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const prevW = stageSizeRef.current.width;
+      const prevH = stageSizeRef.current.height;
+      stageSizeRef.current = { width: rect.width, height: rect.height };
+      if (prevW < 1440 !== rect.width < 1440) {
+        initializedCameraRef.current = false;
+      }
+      if (!initializedCameraRef.current) {
+        initializedCameraRef.current = true;
+        cameraRef.current =
+          pendingZoomParamRef.current !== null
+            ? { panX: 0, panY: 0, zoom: pendingZoomParamRef.current }
+            : computeDefaultCardCamera(renderParamsRef.current.snapshot, rect.width, rect.height);
+      }
+      drawFrameNow(performance.now());
+      if (Math.abs(prevW - rect.width) > 0.5 || Math.abs(prevH - rect.height) > 0.5) {
         setStageSize({ width: rect.width, height: rect.height });
       }
     };
-    const observer = new ResizeObserver(update);
+    syncAndDraw();
+    const observer = new ResizeObserver(syncAndDraw);
     observer.observe(el);
-    update();
     return () => observer.disconnect();
-  }, []);
+  }, [drawFrameNow]);
 
-  // Initialize camera on first mount or fit/scenario/URL-param switch
-  useEffect(() => {
-    if (!stageSize.width || !stageSize.height) return;
+  // Re-initialize camera when fitRequestCount or snapshot layout changes
+  useLayoutEffect(() => {
+    const el = stageRef.current;
+    const rect = el?.getBoundingClientRect();
+    const w = rect && rect.width > 0 ? rect.width : stageSize.width;
+    const h = rect && rect.height > 0 ? rect.height : stageSize.height;
+    if (!w || !h) return;
     if (!initializedCameraRef.current || fitRequestCount > 0) {
       initializedCameraRef.current = true;
       cameraPanAnimRef.current = null;
       if (pendingZoomParamRef.current !== null) {
         cameraRef.current = { panX: 0, panY: 0, zoom: pendingZoomParamRef.current };
       } else {
-        cameraRef.current = computeDefaultCardCamera(snapshot, stageSize.width, stageSize.height);
+        cameraRef.current = computeDefaultCardCamera(snapshot, w, h);
       }
+      drawFrameNow(performance.now());
     }
-  }, [fitRequestCount, snapshot, stageSize.width, stageSize.height]);
+  }, [fitRequestCount, snapshot, stageSize.width, stageSize.height, drawFrameNow]);
+
+  // Redraw as soon as bundled Source Serif 4 fonts finish loading
+  useEffect(() => {
+    if (typeof document === "undefined" || !("fonts" in document)) return;
+    let active = true;
+    void document.fonts.ready.then(() => {
+      if (active) drawFrameNow(performance.now());
+    });
+    return () => {
+      active = false;
+    };
+  }, [drawFrameNow]);
 
   // Camera pan request (220ms cubic-bezier(0.2, 0, 0, 1) on pointer, 0ms on keyboard/reduced motion)
   useEffect(() => {
@@ -546,112 +696,14 @@ export function CanvasApp() {
   // Main Canvas 2D render loop (zero React re-renders during pan/zoom)
   useEffect(() => {
     let raf = 0;
-    const reducedMotion =
-      typeof window !== "undefined" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
     const frame = (now: number) => {
-      // Advance smooth camera pan if active
-      const panAnim = cameraPanAnimRef.current;
-      if (panAnim) {
-        const p = Math.min(1, (now - panAnim.startMs) / panAnim.durationMs);
-        const e = 1 - (1 - p) ** 3;
-        cameraRef.current = {
-          panX: panAnim.fromX + (panAnim.toX - panAnim.fromX) * e,
-          panY: panAnim.fromY + (panAnim.toY - panAnim.fromY) * e,
-          zoom: panAnim.zoom,
-        };
-        if (p >= 1) cameraPanAnimRef.current = null;
-      }
-
-      const canvas = canvasRef.current;
-      if (canvas && stageSize.width > 0 && stageSize.height > 0) {
-        const dpr = window.devicePixelRatio || 1;
-        const targetW = Math.round(stageSize.width * dpr);
-        const targetH = Math.round(stageSize.height * dpr);
-        if (canvas.width !== targetW) canvas.width = targetW;
-        if (canvas.height !== targetH) canvas.height = targetH;
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          const t0 = performance.now();
-          const out = renderCanvasWorld({
-            ctx,
-            width: stageSize.width,
-            height: stageSize.height,
-            dpr,
-            snapshot,
-            camera: cameraRef.current,
-            cardVariant,
-            selectedNodeId,
-            hoveredNodeId,
-            hoveredEdgeId,
-            focusedNodeId,
-            previewsEnabled,
-            nowMs: frozenMotionNowRef.current ?? now,
-            reducedMotion,
-            streamPool: streamPoolRef.current!,
-            motionState: motionStateRef.current,
-          });
-          const frameMs = performance.now() - t0;
-          frameTimesRef.current.push(frameMs);
-          if (frameTimesRef.current.length > 1200) frameTimesRef.current.shift();
-          hitBoxesRef.current = out.hitBoxes;
-
-          const prev = lastRenderMetricsRef.current;
-          lastRenderMetricsRef.current = {
-            zoomLevel: out.zoomLevel,
-            zoomPercent: out.zoomPercent,
-            activeStreamCount: out.activeStreamIds.length,
-            visibleNodeCount: out.visibleNodeIds.size,
-          };
-          if (zoomReadoutRef.current) {
-            zoomReadoutRef.current.textContent = `${out.zoomPercent}%`;
-          }
-          if (
-            prev.zoomLevel !== out.zoomLevel ||
-            prev.zoomPercent !== out.zoomPercent ||
-            prev.activeStreamCount !== out.activeStreamIds.length
-          ) {
-            useCanvasStore
-              .getState()
-              .setZoomMetrics(out.zoomPercent, out.zoomLevel, out.activeStreamIds.length);
-          }
-
-          if (!dragRef.current && !panAnim) {
-            setRenderedBoxes((current) => {
-              if (current.length !== out.hitBoxes.length) return out.hitBoxes.slice();
-              for (let i = 0; i < current.length; i++) {
-                const a = current[i]!;
-                const b = out.hitBoxes[i]!;
-                if (
-                  a.id !== b.id ||
-                  Math.abs(a.x - b.x) > 0.5 ||
-                  Math.abs(a.y - b.y) > 0.5 ||
-                  Math.abs(a.w - b.w) > 0.5 ||
-                  Math.abs(a.h - b.h) > 0.5
-                ) {
-                  return out.hitBoxes.slice();
-                }
-              }
-              return current;
-            });
-          }
-        }
-      }
+      drawFrameNow(now);
       raf = requestAnimationFrame(frame);
     };
+    drawFrameNow(performance.now());
     raf = requestAnimationFrame(frame);
     return () => cancelAnimationFrame(raf);
-  }, [
-    snapshot,
-    stageSize,
-    cardVariant,
-    selectedNodeId,
-    hoveredNodeId,
-    hoveredEdgeId,
-    focusedNodeId,
-    previewsEnabled,
-  ]);
+  }, [drawFrameNow]);
 
   // Deterministic inspection, perf, and motion-strip hook on window
   useEffect(() => {
@@ -668,7 +720,6 @@ export function CanvasApp() {
           playing: s.playing,
           selectedNodeId: s.selectedNodeId,
           focusedNodeId: s.focusedNodeId,
-          cardVariant: s.cardVariant,
           minCanvasFontPx: getMinCanvasFontObserved(),
         };
       },
@@ -714,6 +765,25 @@ export function CanvasApp() {
       const rect = stageRef.current?.getBoundingClientRect();
       const cx = clientX !== undefined && rect ? clientX - rect.left : stageSize.width / 2;
       const cy = clientY !== undefined && rect ? clientY - rect.top : stageSize.height / 2;
+      // Hit-test pointer target BEFORE updating camera so wheel-zoom-to-Focus targets the node under the pointer
+      let pointerHitNode: ScreenBox | undefined;
+      if (clientX !== undefined && clientY !== undefined && rect) {
+        const px = clientX - rect.left;
+        const py = clientY - rect.top;
+        for (let i = hitBoxesRef.current.length - 1; i >= 0; i--) {
+          const box = hitBoxesRef.current[i]!;
+          if (
+            box.kind === "node" &&
+            px >= box.x &&
+            px <= box.x + box.w &&
+            py >= box.y &&
+            py <= box.y + box.h
+          ) {
+            pointerHitNode = box;
+            break;
+          }
+        }
+      }
       const cur = cameraRef.current;
       const nextZoom = Math.max(0.2, Math.min(2.0, cur.zoom * factor));
       const worldX = (cx - cur.panX) / cur.zoom;
@@ -725,8 +795,21 @@ export function CanvasApp() {
       };
       useCanvasStore.getState().setFollowRun(false);
       if (triggerFocus && nextZoom >= 1.5 && !useCanvasStore.getState().focusedNodeId) {
-        const sel = useCanvasStore.getState().selectedNodeId ?? snapshot.nodes[0]?.id;
-        if (sel) useCanvasStore.getState().openFocus(sel, { instant: true });
+        const targetId =
+          pointerHitNode?.id ?? useCanvasStore.getState().selectedNodeId ?? snapshot.nodes[0]?.id;
+        if (targetId) {
+          useCanvasStore.getState().openFocus(targetId, {
+            instant: !pointerHitNode,
+            originRect: pointerHitNode
+              ? {
+                  left: pointerHitNode.x,
+                  top: pointerHitNode.y,
+                  width: pointerHitNode.w,
+                  height: pointerHitNode.h,
+                }
+              : null,
+          });
+        }
       }
       scheduleMetricsSync();
     },
@@ -967,7 +1050,7 @@ export function CanvasApp() {
     ? renderedBoxes.find((b) => b.kind === "node" && b.id === toolbarTargetId)
     : undefined;
 
-  // Interactive card action button rows (Card zoom only, placed strictly inside each card at y+104)
+  // Interactive card action button rows (Card zoom only, placed strictly inside each compact card at y+96)
   const interactiveCardBoxes = useMemo(() => {
     if (focusedNode || isDragging || zoomLevel !== "card") return [];
     const byId = new Map<string, CanvasNode>();
@@ -978,8 +1061,9 @@ export function CanvasApp() {
       const node = byId.get(box.id);
       if (!node) continue;
       if (
-        node.status === "failed" ||
-        (node.status === "hold" && !node.hold?.resolution) ||
+        (node.status === "failed" && !node.supersededBy) ||
+        (node.status === "hold" &&
+          (!node.hold?.resolution || node.hold.resolution === "rejected")) ||
         node.status === "asks" ||
         node.status === "takeover"
       ) {
@@ -1003,218 +1087,209 @@ export function CanvasApp() {
 
   return (
     <div data-canvas-app>
-      {/* App bar: 44 tall, bg.surface1, no bottom border */}
+      {/* App bar: 40 tall, bg.surface1, no bottom border — title + status left, one quiet menu right */}
       <header data-canvas-header>
-        <div className="min-w-0 flex items-center gap-4">
-          <a href="#/" className="type-body-strong text-text-secondary shrink-0">
+        <div className="min-w-0 flex items-center gap-3">
+          <a href="#/" className="type-body-strong text-text-tertiary shrink-0">
             myco
           </a>
-          <div className="min-w-0 flex items-center gap-3">
-            <h1
-              className="type-run-title text-text-primary truncate min-w-0"
-              title={snapshot.runTitle}
-            >
-              {snapshot.runTitle}
-            </h1>
-            <span
-              data-run-state
-              className={
-                runVerified
-                  ? "type-small text-verdict-verified-fg inline-flex items-center gap-1 shrink-0"
-                  : "type-small text-text-primary inline-flex items-center gap-1 shrink-0"
-              }
-            >
-              {runVerified ? (
-                <Check aria-hidden="true" />
-              ) : (
-                <Circle aria-hidden="true" className="fill-current" />
-              )}
-              {runVerified ? "Verified" : "Running"}
-            </span>
-            {runVerified && snapshot.assisted && (
-              <span data-assisted-badge className="type-small text-text-secondary shrink-0">
-                Assisted
-              </span>
+          <h1
+            className="type-run-title text-text-primary truncate min-w-0"
+            title={snapshot.runTitle}
+          >
+            {snapshot.runTitle}
+          </h1>
+          <span
+            data-run-state
+            className={
+              runVerified
+                ? "type-small text-verdict-verified-fg inline-flex items-center gap-1 shrink-0"
+                : "type-small text-text-secondary inline-flex items-center gap-1 shrink-0"
+            }
+          >
+            {runVerified ? (
+              <Check aria-hidden="true" />
+            ) : (
+              <Circle aria-hidden="true" className="fill-current" />
             )}
-          </div>
+            {runVerified ? "Verified" : "Running"}
+          </span>
+          {runVerified && snapshot.assisted && (
+            <span data-assisted-badge className="type-small text-text-tertiary shrink-0">
+              Assisted
+            </span>
+          )}
         </div>
 
         <div className="grow" />
 
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
+        <Popover.Root
+          open={shortcutsOpen}
+          onOpenChange={(open) => useCanvasStore.getState().setShortcutsOpen(open)}
+        >
+          <Popover.Trigger
             data-canvas-btn
-            aria-pressed={followRun}
-            className="type-small"
-            onClick={() => useCanvasStore.getState().setFollowRun(!followRun)}
+            data-ghost="true"
+            data-icon-only="true"
+            aria-label="Run menu"
+            className="type-small shrink-0"
           >
-            <LocateFixed aria-hidden="true" />
-            Follow
-          </button>
-
-          <button
-            type="button"
-            data-canvas-btn
-            className="type-small"
-            onClick={() => useCanvasStore.getState().setCommandMenuOpen(true)}
-          >
-            <Command aria-hidden="true" />
-            Cmd+K
-          </button>
-
-          <Popover.Root
-            open={shortcutsOpen}
-            onOpenChange={(open) => useCanvasStore.getState().setShortcutsOpen(open)}
-          >
-            <Popover.Trigger data-canvas-btn aria-label="Canvas shortcuts" className="type-small">
-              <CircleHelp aria-hidden="true" />?
-            </Popover.Trigger>
-            <Popover.Portal>
-              <Popover.Positioner align="end">
-                <Popover.Popup data-canvas-sheet className="p-4">
-                  <Popover.Title className="type-body-strong text-text-primary mb-2">
-                    Shortcuts
-                  </Popover.Title>
-                  <dl data-shortcuts>
-                    {CANVAS_SHORTCUTS.map(([k, desc]) => (
-                      <div key={k}>
-                        <dt className="type-data">{k}</dt>
-                        <dd className="type-small text-text-secondary">{desc}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                </Popover.Popup>
-              </Popover.Positioner>
-            </Popover.Portal>
-          </Popover.Root>
-        </div>
+            <MoreHorizontal aria-hidden="true" />
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Positioner align="end" sideOffset={6}>
+              <Popover.Popup data-canvas-sheet className="p-3">
+                <div className="flex flex-col gap-1 mb-3">
+                  <button
+                    type="button"
+                    data-canvas-menu-item
+                    aria-pressed={followRun}
+                    className="type-small"
+                    onClick={() => useCanvasStore.getState().setFollowRun(!followRun)}
+                  >
+                    <span>Follow active run</span>
+                    <span className="text-text-tertiary">{followRun ? "On" : "F"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-canvas-menu-item
+                    className="type-small"
+                    onClick={() => {
+                      useCanvasStore.getState().setShortcutsOpen(false);
+                      useCanvasStore.getState().setCommandMenuOpen(true);
+                    }}
+                  >
+                    <span>Command menu</span>
+                    <span className="text-text-tertiary">⌘K</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-canvas-menu-item
+                    className="type-small"
+                    onClick={() => {
+                      useCanvasStore.getState().setShortcutsOpen(false);
+                      applyNamedZoomLevel("fit");
+                    }}
+                  >
+                    <span>Fit graph in view</span>
+                    <span className="text-text-tertiary">0</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-canvas-menu-item
+                    className="type-small"
+                    onClick={() => {
+                      useCanvasStore.getState().setShortcutsOpen(false);
+                      useCanvasStore.getState().replayDemo();
+                    }}
+                  >
+                    <span>Replay timeline</span>
+                    <span className="text-text-tertiary">R</span>
+                  </button>
+                </div>
+                <Popover.Title className="type-small text-text-tertiary mb-2">
+                  Shortcuts
+                </Popover.Title>
+                <dl data-shortcuts>
+                  {CANVAS_SHORTCUTS.map(([k, desc]) => (
+                    <div key={k}>
+                      <dt className="type-small text-text-secondary">{k}</dt>
+                      <dd className="type-small text-text-tertiary">{desc}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </Popover.Popup>
+            </Popover.Positioner>
+          </Popover.Portal>
+        </Popover.Root>
       </header>
 
-      {/* Needs-you line: 36 tall, bg.canvas, no border, plain text items 24 apart */}
-      {needsYouCount > 0 && (
+      {/* Needs-you strip: one quiet line, one primary action; secondary actions live on the card */}
+      {needsYouCount > 0 && needsYouNodes[0] && (
         <section data-canvas-needs-you aria-label="Needs you">
-          <span data-needs-you-count className="type-small text-text-primary shrink-0">
+          <span data-needs-you-count className="type-small text-text-secondary shrink-0">
             {needsYouCountText(needsYouCount)}
           </span>
-          {needsYouNodes.slice(0, 2).map((node) => (
-            <div key={node.id} data-canvas-needs-item>
-              <NeedsYouGlyph status={node.status} />
-              <button
-                type="button"
-                data-canvas-text-link
-                className="type-body-strong text-text-primary shrink-0"
-                onClick={(e) => useCanvasStore.getState().panToNode(node.id, e.detail === 0)}
-              >
-                {node.name}
-              </button>
-              <span className="type-body text-text-secondary shrink-0">
-                {node.needsYouReason ??
-                  (node.status === "hold"
-                    ? "wants to overwrite q3-summary.xlsx"
-                    : node.status === "asks"
-                      ? "asks about merged cells in row 2"
-                      : "failed at cp2")}
-              </span>
-              <div className="flex items-center gap-2 shrink-0">
-                {node.status === "hold" ? (
-                  <>
-                    <button
-                      type="button"
-                      data-canvas-btn
-                      data-primary="true"
-                      data-compact="true"
-                      className="type-small"
-                      onClick={() => useCanvasStore.getState().resolveHold(node.id, "approved")}
-                    >
-                      Approve
-                    </button>
-                    <button
-                      type="button"
-                      data-canvas-btn
-                      data-compact="true"
-                      className="type-small"
-                      onClick={() => useCanvasStore.getState().resolveHold(node.id, "rejected")}
-                    >
-                      Reject
-                    </button>
-                    <button
-                      type="button"
-                      data-canvas-btn
-                      data-compact="true"
-                      className="type-small"
-                      onClick={() => useCanvasStore.getState().resolveHold(node.id, "fixed-it")}
-                    >
-                      I'll do it
-                    </button>
-                  </>
-                ) : node.status === "asks" ? (
-                  <>
-                    <button
-                      type="button"
-                      data-canvas-btn
-                      data-primary="true"
-                      data-compact="true"
-                      className="type-small"
-                      onClick={() => useCanvasStore.getState().answerAsk(node.id)}
-                    >
-                      Answer
-                    </button>
-                    <button
-                      type="button"
-                      data-canvas-btn
-                      data-compact="true"
-                      className="type-small"
-                      onClick={() => useCanvasStore.getState().takeOverNode(node.id)}
-                    >
-                      Take over
-                    </button>
-                  </>
+          {(() => {
+            const top = needsYouNodes[0];
+            return (
+              <div data-canvas-needs-item className="min-w-0">
+                <NeedsYouGlyph status={top.status} />
+                <button
+                  type="button"
+                  data-canvas-text-link
+                  className="type-body-strong text-text-primary shrink-0"
+                  onClick={(e) => useCanvasStore.getState().panToNode(top.id, e.detail === 0)}
+                >
+                  {top.name}
+                </button>
+                <span className="type-body text-text-secondary truncate min-w-0">
+                  {top.needsYouReason ??
+                    (top.status === "hold"
+                      ? "wants to overwrite q3-summary.xlsx"
+                      : top.status === "asks"
+                        ? "asks about merged cells in row 2"
+                        : "failed at cp2")}
+                </span>
+                {top.status === "hold" ? (
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    data-primary="true"
+                    data-compact="true"
+                    className="type-small shrink-0"
+                    onClick={() => useCanvasStore.getState().resolveHold(top.id, "approved")}
+                  >
+                    Approve
+                  </button>
+                ) : top.status === "asks" ? (
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    data-primary="true"
+                    data-compact="true"
+                    className="type-small shrink-0"
+                    onClick={() => useCanvasStore.getState().answerAsk(top.id)}
+                  >
+                    Answer
+                  </button>
+                ) : top.status === "takeover" ? (
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    data-primary="true"
+                    data-compact="true"
+                    className="type-small shrink-0"
+                    onClick={() => useCanvasStore.getState().handBackFixedIt(top.id)}
+                  >
+                    Hand back
+                  </button>
                 ) : (
-                  <>
-                    <button
-                      type="button"
-                      data-canvas-btn
-                      data-compact="true"
-                      className="type-small"
-                      onClick={() => useCanvasStore.getState().retryFromCp1(node.id)}
-                    >
-                      Retry from cp1
-                    </button>
-                    <button
-                      type="button"
-                      data-canvas-btn
-                      data-compact="true"
-                      className="type-small"
-                      onClick={() => useCanvasStore.getState().forkFromCp1(node.id)}
-                    >
-                      Fork from cp1
-                    </button>
-                    <button
-                      type="button"
-                      data-canvas-btn
-                      data-compact="true"
-                      className="type-small"
-                      onClick={() => useCanvasStore.getState().takeOverNode(node.id)}
-                    >
-                      Take over
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    data-primary="true"
+                    data-compact="true"
+                    className="type-small shrink-0"
+                    onClick={() => useCanvasStore.getState().forkFromCp1(top.id)}
+                  >
+                    Fork from cp1
+                  </button>
                 )}
               </div>
-            </div>
-          ))}
-          {needsYouCount > 2 && (
+            );
+          })()}
+          {needsYouCount > 1 && (
             <button
               type="button"
               data-canvas-text-link
-              className="type-small text-text-secondary shrink-0"
+              className="type-small text-text-tertiary shrink-0"
               onClick={(e) => {
-                const third = needsYouNodes[2];
-                if (third) useCanvasStore.getState().panToNode(third.id, e.detail === 0);
+                const second = needsYouNodes[1];
+                if (second) useCanvasStore.getState().panToNode(second.id, e.detail === 0);
               }}
             >
-              +{needsYouCount - 2} more
+              +{needsYouCount - 1} more
             </button>
           )}
         </section>
@@ -1227,6 +1302,15 @@ export function CanvasApp() {
         // biome-ignore lint/a11y/noNoninteractiveTabindex: interactive canvas stage receives keyboard focus for J/K/Enter navigation
         tabIndex={0}
         aria-label="Run canvas"
+        onPointerLeave={() => {
+          if (hoverClearTimerRef.current !== undefined) {
+            window.clearTimeout(hoverClearTimerRef.current);
+            hoverClearTimerRef.current = undefined;
+          }
+          setToolbarHovered(false);
+          setHoveredNodeId(undefined);
+          setHoveredEdgeId(undefined);
+        }}
       >
         <canvas
           ref={canvasRef}
@@ -1362,19 +1446,19 @@ export function CanvasApp() {
           }}
         />
 
-        {/* In-card interactive button rows (y + 104 inside failed, hold, asks, takeover cards) */}
+        {/* In-card interactive button rows (y + 96 inside failed, hold, asks, takeover cards) */}
         {interactiveCardBoxes.map(({ node, box }) => (
           <div
             key={`card-actions-${node.id}`}
             data-canvas-card-actions
             style={{
               left: Math.round(box.x + 12 * cameraRef.current.zoom),
-              top: Math.round(box.y + 104 * cameraRef.current.zoom),
+              top: Math.round(box.y + 96 * cameraRef.current.zoom),
               maxWidth: Math.round(box.w - 24 * cameraRef.current.zoom),
             }}
             onPointerEnter={() => setHoveredNodeId(node.id)}
           >
-            {node.status === "failed" && (
+            {node.status === "failed" && !node.supersededBy && (
               <>
                 <button
                   type="button"
@@ -1405,7 +1489,30 @@ export function CanvasApp() {
                 </button>
               </>
             )}
-            {node.status === "hold" && (
+            {node.status === "hold" && node.hold?.resolution === "rejected" && (
+              <>
+                <button
+                  type="button"
+                  data-canvas-btn
+                  data-compact="true"
+                  className="type-small"
+                  onClick={() => useCanvasStore.getState().undoHoldResolution(node.id)}
+                >
+                  Undo
+                </button>
+                <button
+                  type="button"
+                  data-canvas-btn
+                  data-primary="true"
+                  data-compact="true"
+                  className="type-small"
+                  onClick={() => useCanvasStore.getState().resolveHold(node.id, "approved")}
+                >
+                  Approve instead
+                </button>
+              </>
+            )}
+            {node.status === "hold" && !node.hold?.resolution && (
               <>
                 <button
                   type="button"
@@ -1511,173 +1618,191 @@ export function CanvasApp() {
         )}
       </main>
 
-      {/* Status bar: 28 tall, bg.surface1, no top border, single line */}
-      <footer data-canvas-status>
-        <div className="flex items-center gap-4 min-w-0">
-          <span data-example-badge className="type-small text-text-tertiary shrink-0">
-            Example data
-          </span>
+      {/* Status bar: quiet playback + zoom + single Demo popover (zero collisions at 1024/1280/1440) */}
+      <footer data-canvas-status data-live-count={statusLiveCount}>
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            data-canvas-btn
+            data-ghost="true"
+            data-compact="true"
+            data-icon-only="true"
+            aria-label={playing ? "Pause demo" : "Play demo"}
+            onClick={() => useCanvasStore.getState().setPlaying(!playing)}
+          >
+            {playing ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
+          </button>
+          <input
+            type="range"
+            min={0}
+            max={TIMELINE_DURATION_SEC}
+            step={1}
+            value={Math.round(snapshot.timelineT)}
+            aria-label="Demo timeline"
+            onChange={(event) => {
+              useCanvasStore.getState().setPlaying(false);
+              useCanvasStore.getState().setTimelineT(Number(event.target.value));
+            }}
+            data-canvas-scrub
+          />
           <span className="type-small text-text-secondary shrink-0">
-            <span className="type-data">{snapshot.nodes.length}</span>{" "}
-            {nodesCountWord(snapshot.nodes.length)}
-          </span>
-          <span data-live-count className="type-small text-text-secondary shrink-0">
-            <span className="type-data">{statusLiveCount}</span> live
-          </span>
-          <span className="type-small text-text-secondary shrink-0">
-            <span className="type-data">{needsYouCount}</span>{" "}
-            {pluralRules.select(needsYouCount) === "one" ? "needs" : "need"} you
-          </span>
-          <span ref={zoomReadoutRef} className="type-data text-text-secondary shrink-0">
-            {zoomPercent}%
-          </span>
-          <span className="type-small text-text-secondary inline-flex items-center gap-2 shrink-0">
-            {pinnedCount > 0 ? (
-              <>
-                Layout: <span className="type-data">{pinnedCount}</span> pinned
-                <button
-                  type="button"
-                  data-canvas-text-link
-                  className="type-small text-text-primary"
-                  onClick={() => useCanvasStore.getState().resetLayout()}
-                >
-                  Reset
-                </button>
-              </>
-            ) : (
-              "Layout: auto"
-            )}
+            {formatTimelineClock(snapshot.timelineT)} / 1:00
           </span>
         </div>
 
-        <div className="flex items-center gap-6 shrink-0">
-          {/* Demo controls */}
-          <div className="flex items-center gap-2 shrink-0">
-            <span data-status-demo-label className="type-small text-text-tertiary shrink-0">
+        <div className="flex items-center gap-3 shrink-0">
+          <span ref={zoomReadoutRef} className="type-small text-text-secondary shrink-0">
+            {zoomPercent}%
+          </span>
+
+          <Popover.Root open={demoMenuOpen} onOpenChange={setDemoMenuOpen}>
+            <Popover.Trigger
+              data-canvas-btn
+              data-ghost="true"
+              data-compact="true"
+              aria-label="Demo controls"
+              className="type-small text-text-secondary"
+            >
+              <SlidersHorizontal aria-hidden="true" />
               Demo
-            </span>
-            <button
-              type="button"
-              data-canvas-btn
-              data-compact="true"
-              data-icon-only="true"
-              aria-label={playing ? "Pause demo" : "Play demo"}
-              onClick={() => useCanvasStore.getState().setPlaying(!playing)}
-            >
-              {playing ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
-            </button>
-            <input
-              type="range"
-              min={0}
-              max={TIMELINE_DURATION_SEC}
-              step={1}
-              value={Math.round(snapshot.timelineT)}
-              aria-label="Demo timeline"
-              onChange={(event) => {
-                useCanvasStore.getState().setPlaying(false);
-                useCanvasStore.getState().setTimelineT(Number(event.target.value));
-              }}
-              data-canvas-scrub
-            />
-            <span className="type-data text-text-secondary shrink-0">
-              {formatTimelineClock(snapshot.timelineT)} / 1:00
-            </span>
+            </Popover.Trigger>
+            <Popover.Portal>
+              <Popover.Positioner align="end" side="top" sideOffset={8}>
+                <Popover.Popup data-canvas-sheet className="p-4">
+                  <div className="flex flex-col gap-3">
+                    <div className="flex items-center justify-between gap-4">
+                      <span data-example-badge className="type-small text-text-tertiary">
+                        Example data
+                      </span>
+                      <span className="type-small text-text-secondary">
+                        {snapshot.nodes.length} {nodesCountWord(snapshot.nodes.length)} ·{" "}
+                        {statusLiveCount} live · {needsYouCountText(needsYouCount)}
+                      </span>
+                    </div>
 
-            <fieldset data-canvas-segmented aria-label="Scenario">
-              <button
-                type="button"
-                data-canvas-btn
-                data-compact="true"
-                aria-pressed={scenario === "w1"}
-                className="type-small"
-                onClick={() => {
-                  useCanvasStore.getState().setScenario("w1");
-                  updateHashParam("scenario", null);
-                }}
-              >
-                W1
-              </button>
-              <button
-                type="button"
-                data-canvas-btn
-                data-compact="true"
-                aria-pressed={scenario === "scale"}
-                className="type-small"
-                onClick={() => {
-                  useCanvasStore.getState().setScenario("scale");
-                  updateHashParam("scenario", "scale");
-                }}
-              >
-                Scale 100
-              </button>
-            </fieldset>
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="type-small text-text-secondary">Scenario</span>
+                      <fieldset data-canvas-segmented aria-label="Scenario">
+                        <button
+                          type="button"
+                          data-canvas-btn
+                          data-compact="true"
+                          aria-pressed={scenario === "w1"}
+                          className="type-small"
+                          onClick={() => {
+                            useCanvasStore.getState().setScenario("w1");
+                            updateHashParam("scenario", null);
+                          }}
+                        >
+                          Run 1
+                        </button>
+                        <button
+                          type="button"
+                          data-canvas-btn
+                          data-compact="true"
+                          aria-pressed={scenario === "scale"}
+                          className="type-small"
+                          onClick={() => {
+                            useCanvasStore.getState().setScenario("scale");
+                            updateHashParam("scenario", "scale");
+                          }}
+                        >
+                          Scale 100
+                        </button>
+                      </fieldset>
+                    </div>
 
-            <button
-              type="button"
-              data-canvas-btn
-              data-compact="true"
-              aria-pressed={previewsEnabled}
-              className="type-small"
-              onClick={() => {
-                const next = !previewsEnabled;
-                useCanvasStore.getState().setPreviewsEnabled(next);
-                updateHashParam("previews", next ? "1" : null);
-              }}
-            >
-              Previews
-            </button>
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="type-small text-text-secondary">Dataset</span>
+                      <fieldset data-canvas-segmented aria-label="Dataset">
+                        <button
+                          type="button"
+                          data-canvas-btn
+                          data-compact="true"
+                          aria-pressed={!worstCase}
+                          className="type-small"
+                          onClick={() => {
+                            useCanvasStore.getState().setWorstCase(false);
+                            updateHashParam("worst", null);
+                          }}
+                        >
+                          Demo data
+                        </button>
+                        <button
+                          type="button"
+                          data-canvas-btn
+                          data-compact="true"
+                          aria-pressed={worstCase}
+                          className="type-small"
+                          onClick={() => {
+                            useCanvasStore.getState().setWorstCase(true);
+                            updateHashParam("worst", "1");
+                          }}
+                        >
+                          Worst case
+                        </button>
+                      </fieldset>
+                    </div>
 
-            <fieldset data-canvas-segmented aria-label="Dataset">
-              <button
-                type="button"
-                data-canvas-btn
-                data-compact="true"
-                aria-pressed={!worstCase}
-                className="type-small"
-                onClick={() => {
-                  useCanvasStore.getState().setWorstCase(false);
-                  updateHashParam("worst", null);
-                }}
-              >
-                Demo data
-              </button>
-              <button
-                type="button"
-                data-canvas-btn
-                data-compact="true"
-                aria-pressed={worstCase}
-                className="type-small"
-                onClick={() => {
-                  useCanvasStore.getState().setWorstCase(true);
-                  updateHashParam("worst", "1");
-                }}
-              >
-                Worst case
-              </button>
-            </fieldset>
-          </div>
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="type-small text-text-secondary">Live previews</span>
+                      <button
+                        type="button"
+                        data-canvas-btn
+                        data-compact="true"
+                        aria-pressed={previewsEnabled}
+                        className="type-small"
+                        onClick={() => {
+                          const next = !previewsEnabled;
+                          useCanvasStore.getState().setPreviewsEnabled(next);
+                          updateHashParam("previews", next ? "1" : null);
+                        }}
+                      >
+                        {previewsEnabled ? "On" : "Off"}
+                      </button>
+                    </div>
 
-          {/* Key hints (hide below 1280) */}
-          <div data-status-key-hints className="flex items-center gap-2 shrink-0">
-            <span className="inline-flex items-center gap-1 type-small text-text-tertiary">
-              <kbd data-canvas-kbd>J</kbd>
-              <kbd data-canvas-kbd>K</kbd> move
-            </span>
-            <span className="inline-flex items-center gap-1 type-small text-text-tertiary">
-              <kbd data-canvas-kbd>↵</kbd> open
-            </span>
-            <span className="inline-flex items-center gap-1 type-small text-text-tertiary">
-              <kbd data-canvas-kbd>esc</kbd> back
-            </span>
-            <span className="inline-flex items-center gap-1 type-small text-text-tertiary">
-              <kbd data-canvas-kbd>⌘K</kbd> commands
-            </span>
-          </div>
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="type-small text-text-secondary">
+                        {pinnedCount > 0 ? `Layout: ${pinnedCount} pinned` : "Layout: auto"}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {pinnedCount > 0 && (
+                          <button
+                            type="button"
+                            data-canvas-btn
+                            data-compact="true"
+                            className="type-small"
+                            onClick={() => useCanvasStore.getState().resetLayout()}
+                          >
+                            Reset
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          data-canvas-btn
+                          data-compact="true"
+                          className="type-small"
+                          onClick={() => useCanvasStore.getState().replayDemo()}
+                        >
+                          <RotateCcw aria-hidden="true" />
+                          Replay
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="type-small text-text-tertiary">
+                      J / K move · Enter open · Esc back · ⌘K commands
+                    </div>
+                  </div>
+                </Popover.Popup>
+              </Popover.Positioner>
+            </Popover.Portal>
+          </Popover.Root>
         </div>
       </footer>
 
       <CanvasCommandMenu snapshot={snapshot} onZoomLevel={applyNamedZoomLevel} />
-      {!focusedNode && <CanvasPicker />}
     </div>
   );
 }

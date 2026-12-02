@@ -33,7 +33,8 @@ export const W1_SUPPLIERS = [
 ] as const;
 
 export const CARD_W = tokens.layout.canvasCardWidth; // 280
-export const CARD_H = tokens.layout.canvasCardHeight; // 168
+export const CARD_H = tokens.layout.canvasCardHeight; // 196 (unified card: fields + 3-line action lane + ticks)
+export const COMPACT_CARD_H = 156; // failed, hold, asks, takeover cards
 export const CHIP_W_STANDALONE = tokens.layout.canvasChipWidth; // 200
 export const CHIP_W_STAGE = CARD_W; // 280 inside stage frame
 export const CHIP_H = tokens.layout.canvasChipHeight; // 40
@@ -42,7 +43,8 @@ export const GROUP_CELL_SIZE = tokens.layout.canvasGroupCell; // 24
 export const STAGE_PAD = tokens.space["3"]; // 12
 export const STAGE_HEADER_H = tokens.layout.canvasToolbar; // 28
 export const SUBCOL_GAP = tokens.space["2"]; // 8
-export const STAGE_FRAME_W = STAGE_PAD + CARD_W + SUBCOL_GAP + CARD_W + STAGE_PAD; // 592
+export const STAGE_FRAME_W = STAGE_PAD + CARD_W + SUBCOL_GAP + CARD_W + STAGE_PAD; // 592 (2-col)
+export const STAGE_FRAME_W_SINGLE = STAGE_PAD + CARD_W + STAGE_PAD; // 304 (1-col < 1440)
 export const COL_GAP = tokens.space["12"]; // 48
 export const CHILD_GAP = tokens.space["6"]; // 24
 
@@ -79,19 +81,33 @@ export function sourceBadgeText(source: SensingSource): string {
   return source === "ocr" || source === "pixels" ? `${source} ~` : `${source} ✓`;
 }
 
-export function isChipStatus(status: NodeStatus): boolean {
-  return status === "verified" || status === "queued";
+export function isChipStatus(status: NodeStatus, supersededBy?: string): boolean {
+  return (
+    status === "verified" || status === "queued" || (status === "failed" && Boolean(supersededBy))
+  );
 }
 
-export function cardOrChipDimensions(node: { status: NodeStatus; stageGroup?: string }): {
+export function cardOrChipDimensions(node: {
+  status: NodeStatus;
+  stageGroup?: string;
+  supersededBy?: string;
+}): {
   w: number;
   h: number;
 } {
-  if (isChipStatus(node.status)) {
+  if (isChipStatus(node.status, node.supersededBy)) {
     return {
       w: node.stageGroup ? CHIP_W_STAGE : CHIP_W_STANDALONE,
       h: CHIP_H,
     };
+  }
+  if (
+    node.status === "failed" ||
+    node.status === "hold" ||
+    node.status === "asks" ||
+    node.status === "takeover"
+  ) {
+    return { w: CARD_W, h: COMPACT_CARD_H };
   }
   return { w: CARD_W, h: CARD_H };
 }
@@ -112,7 +128,7 @@ function buildCalcTree(supplier: string, sheetVal: string, avgVal: string): Elem
               id: `${supplier}-a3`,
               role: "cell",
               name: "A3 Item #",
-              value: "SKU-1042",
+              value: "Item-1042",
               bounds: "36,112 120,28",
               pinned: true,
             },
@@ -350,7 +366,7 @@ const SUPPLIER_SCHEDULE: readonly SupplierSchedule[] = [
     name: "hooli",
     desktopId: "d1",
     initialSource: "a11y",
-    startAt: 17,
+    startAt: 21,
     endAt: 28,
     skuCount: 29,
     unitPrice: "3.40",
@@ -416,8 +432,9 @@ const SUPPLIER_SCHEDULE: readonly SupplierSchedule[] = [
   },
 ];
 
-function attentionRank(status: NodeStatus): number {
-  switch (status) {
+function attentionRank(node: { status: NodeStatus; supersededBy?: string }): number {
+  if (node.status === "failed" && node.supersededBy) return 3;
+  switch (node.status) {
     case "hold":
     case "asks":
     case "failed":
@@ -436,6 +453,7 @@ function attentionRank(status: NodeStatus): number {
 export interface BuildSnapshotOptions {
   forkParam?: boolean;
   worstCase?: boolean;
+  stageCols?: 1 | 2;
   groupPositions?: Record<string, { x: number; y: number; pinned?: boolean }>;
 }
 
@@ -451,7 +469,7 @@ function buildSupplierActions(
       id: `${spec.name}-a1`,
       atSec: s,
       timeOffset: formatTimeOffset(s),
-      label: `open ~/inbox/q3/${spec.name}.xlsx`,
+      label: `open ${spec.name}.xlsx`,
       policy: "allow",
       source: spec.initialSource,
     },
@@ -459,7 +477,7 @@ function buildSupplierActions(
       id: `${spec.name}-a2`,
       atSec: s + 3,
       timeOffset: formatTimeOffset(s + 3),
-      label: `read A3..E12 (${spec.skuCount} rows)`,
+      label: "read A3..E12",
       policy: "allow",
       source: activeSource,
     },
@@ -475,7 +493,7 @@ function buildSupplierActions(
       id: `${spec.name}-a4`,
       atSec: s + 9,
       timeOffset: formatTimeOffset(s + 9),
-      label: "keyPress ctrl+s",
+      label: "save workbook",
       policy: "allow",
       source: activeSource,
     },
@@ -495,6 +513,7 @@ export function buildW1Snapshot(
   const clampedRawT = Math.max(0, Math.min(TIMELINE_DURATION_SEC, rawT));
   const forkParam = Boolean(options.forkParam);
   const worstCase = Boolean(options.worstCase);
+  const stageCols: 1 | 2 = options.stageCols === 1 ? 1 : 2;
   const groupPositions = options.groupPositions ?? {};
 
   const umbrellaOv = overrides["extract-umbrella"];
@@ -603,6 +622,7 @@ export function buildW1Snapshot(
     let status: NodeStatus = "queued";
     let verdictLabel: CanvasNode["verdictLabel"];
     let causeLine: string | undefined;
+    let errorCode: string | undefined;
     let asksReason: string | undefined;
     let needsYouReason: string | undefined;
     let takeover: CanvasNode["takeover"];
@@ -616,7 +636,8 @@ export function buildW1Snapshot(
         if (t >= 18) {
           status = "failed";
           verdictLabel = "Failed";
-          causeLine = "STALE_CELL_REF: worksheet locked during cp1";
+          causeLine = "Worksheet was locked during cp1";
+          errorCode = "STALE_CELL_REF";
           checkpoints = [
             {
               id: "cp1",
@@ -729,7 +750,8 @@ export function buildW1Snapshot(
         if (t >= UMBRELLA_FAIL_SEC) {
           status = "failed";
           verdictLabel = "Failed";
-          causeLine = 'TARGET_MISMATCH: mapped "Category", not "Item #"';
+          causeLine = "Mapped “Category” instead of “Item #”";
+          errorCode = "TARGET_MISMATCH";
           needsYouReason = "failed at cp2";
           checkpoints = [
             {
@@ -895,7 +917,7 @@ export function buildW1Snapshot(
           id: "umbrella-deny",
           atSec: 14.5,
           timeOffset: formatTimeOffset(14.5),
-          label: "open ~/Downloads/old-prices.xlsx, outside the task folder",
+          label: "open old-prices.xlsx",
           policy: "deny",
           source: "file",
         },
@@ -903,7 +925,7 @@ export function buildW1Snapshot(
           id: "umbrella-a5",
           atSec: 29.8,
           timeOffset: formatTimeOffset(29.8),
-          label: "map col B Category to ref",
+          label: "map col B Category",
           policy: "allow",
           source: "ocr",
         },
@@ -913,7 +935,7 @@ export function buildW1Snapshot(
         id: "initech-deny",
         atSec: 16.0,
         timeOffset: formatTimeOffset(16.0),
-        label: "open ~/Downloads/old-prices.xlsx, outside the task folder",
+        label: "open old-prices.xlsx",
         policy: "deny",
         source: "file",
       });
@@ -941,6 +963,7 @@ export function buildW1Snapshot(
         status,
         verdictLabel,
         causeLine,
+        errorCode,
         queuedReason: hasStarted ? undefined : "waits for inventory",
         asksReason,
         needsYouReason,
@@ -957,7 +980,7 @@ export function buildW1Snapshot(
                 resolvedElement: "B3 'Category'",
                 expectedElement: "A3 'Item #'",
                 confidence: 0.61,
-                cause: 'TARGET_MISMATCH: mapped "Category", not "Item #"',
+                cause: "Mapped “Category” instead of “Item #”",
                 caption: "resolved B3 'Category' via ocr ~ 0.61, expected A3 'Item #'",
               }
             : undefined,
@@ -1026,7 +1049,7 @@ export function buildW1Snapshot(
                 id: "globex2-a3",
                 atSec: 27,
                 timeOffset: formatTimeOffset(27),
-                label: "keyPress ctrl+s",
+                label: "save workbook",
                 policy: "allow",
                 source: "app-api",
               },
@@ -1068,6 +1091,9 @@ export function buildW1Snapshot(
         overrides[retryId],
       );
       childByParent.set(id, retryNode);
+      if (retryNode.status === "verified" && node.status === "failed") {
+        node.supersededBy = retryNode.name;
+      }
       edges.push({
         id: "e-globex-retry",
         from: id,
@@ -1129,7 +1155,7 @@ export function buildW1Snapshot(
                 id: "umbrella-f1-a4",
                 atSec: 43.5,
                 timeOffset: formatTimeOffset(43.5),
-                label: "keyPress ctrl+s",
+                label: "save workbook",
                 policy: "allow",
                 source: "app-api",
               },
@@ -1178,6 +1204,9 @@ export function buildW1Snapshot(
         overrides[forkId],
       );
       childByParent.set(id, forkNode);
+      if (forkNode.status === "verified" && node.status === "failed") {
+        node.supersededBy = forkNode.name;
+      }
       edges.push({
         id: "e-umbrella-fork",
         from: id,
@@ -1382,7 +1411,7 @@ export function buildW1Snapshot(
           id: "fc-root",
           role: "oracle",
           name: "calc-collect",
-          value: finalDone ? "ORACLE_PASS" : "pending",
+          value: finalDone ? "passed" : "pending",
           pinned: true,
         },
       ],
@@ -1448,9 +1477,11 @@ export function buildW1Snapshot(
     if (umbrella) {
       umbrella.status = "failed";
       umbrella.verdictLabel = "Failed";
+      umbrella.supersededBy = undefined;
       umbrella.hasSensed = true;
       umbrella.causeLine =
-        'TARGET_MISMATCH: mapped column B "Category" instead of column A "Item #" on sheet Q3_Prices';
+        "Mapped column B (“Category”) instead of column A (“Item #”) on sheet Q3_Prices";
+      umbrella.errorCode = "TARGET_MISMATCH";
       umbrella.needsYouReason = "failed at cp2";
     }
     // Keep non-stress suppliers as verified chips so all 5 worst-case cards fit at zoom 1.0,
@@ -1481,16 +1512,18 @@ export function buildW1Snapshot(
     }
   }
 
-  // Attention-first greedy two-sub-column layout inside `extract ×12` stage frame
+  // Attention-first greedy layout inside `extract ×12` stage frame (2 cols at >=1440, 1 col <1440)
   const orderedParents = [...stageParents].sort(
-    (a, b) => attentionRank(a.status) - attentionRank(b.status) || a.row - b.row,
+    (a, b) => attentionRank(a) - attentionRank(b) || a.row - b.row,
   );
 
   const invDim = cardOrChipDimensions(inventoryNode);
   const mergeDim = cardOrChipDimensions(mergeNode);
   const finalDim = cardOrChipDimensions(finalNode);
+  const effectiveColGap = stageCols === 1 ? 36 : COL_GAP;
+  const stageFrameW = stageCols === 1 ? STAGE_FRAME_W_SINGLE : STAGE_FRAME_W;
 
-  const defaultStageX = invDim.w + COL_GAP;
+  const defaultStageX = invDim.w + effectiveColGap;
   const rawSavedStage = groupPositions["group-extract"];
   const savedStage = movableLayout || rawSavedStage?.pinned ? rawSavedStage : undefined;
   const stageX = savedStage ? savedStage.x : defaultStageX;
@@ -1502,7 +1535,7 @@ export function buildW1Snapshot(
 
   for (const parent of orderedParents) {
     const child = childByParent.get(parent.id);
-    const subCol: 0 | 1 = colY[0] <= colY[1] ? 0 : 1;
+    const subCol: 0 | 1 = stageCols === 1 ? 0 : colY[0] <= colY[1] ? 0 : 1;
     const pDim = cardOrChipDimensions(parent);
     const defaultPX = stageX + STAGE_PAD + subCol * (CARD_W + SUBCOL_GAP);
     const defaultPY = bodyTop + colY[subCol];
@@ -1549,14 +1582,14 @@ export function buildW1Snapshot(
   };
 
   placeStandalone(inventoryNode, 0, invDim);
-  const col2X = defaultStageX + STAGE_FRAME_W + COL_GAP;
+  const col2X = defaultStageX + stageFrameW + effectiveColGap;
   placeStandalone(mergeNode, col2X, mergeDim);
-  const col3X = col2X + mergeDim.w + COL_GAP;
+  const col3X = col2X + mergeDim.w + effectiveColGap;
   placeStandalone(finalNode, col3X, finalDim);
 
   nodes.push(inventoryNode, ...stageNodes, mergeNode, finalNode);
 
-  // Stage frame tallies (count over the 12 primary suppliers + active retry/fork outcomes)
+  // Stage frame tallies (count verified outcomes AND include retired/superseded failed nodes)
   const tallies = {
     verified: 0,
     failed: 0,
@@ -1568,15 +1601,15 @@ export function buildW1Snapshot(
   };
   for (const p of stageParents) {
     const child = childByParent.get(p.id);
+    if (p.status === "failed") tallies.failed++;
     const effectiveStatus = child && child.status === "verified" ? "verified" : p.status;
     if (effectiveStatus === "verified") tallies.verified++;
-    else if (effectiveStatus === "failed") tallies.failed++;
     else if (effectiveStatus === "asks") tallies.asks++;
     else if (effectiveStatus === "hold") tallies.hold++;
     else if (effectiveStatus === "takeover") tallies.takeover++;
     else if (effectiveStatus === "running" || effectiveStatus === "vision-fallback")
       tallies.running++;
-    else tallies.queued++;
+    else if (effectiveStatus === "queued") tallies.queued++;
   }
 
   const stageFrame: StageFrameLayout = {
@@ -1585,7 +1618,7 @@ export function buildW1Snapshot(
     count: W1_SUPPLIERS.length,
     x: stageX,
     y: stageY,
-    w: STAGE_FRAME_W,
+    w: stageFrameW,
     h: stageH,
     tallies,
   };
@@ -1799,15 +1832,16 @@ export function buildScaleSnapshot(
         status,
         verdictLabel:
           status === "verified" ? "Verified" : status === "failed" ? "Failed" : undefined,
-        causeLine: isFailed ? 'TARGET_MISMATCH: mapped "Notes", not "Price"' : undefined,
+        causeLine: isFailed ? "Mapped “Notes” instead of “Price”" : undefined,
+        errorCode: isFailed ? "TARGET_MISMATCH" : undefined,
         queuedReason: hasSensed ? undefined : "waits for inventory",
-        asksReason: isAsks ? "Duplicate SKU column in header row" : undefined,
+        asksReason: isAsks ? "Duplicate item column in header row" : undefined,
         needsYouReason: isFailed
           ? "failed at cp2"
           : isHold
             ? `wants to overwrite sheet-${String(i + 1).padStart(3, "0")}.xlsx`
             : isAsks
-              ? "asks about duplicate SKU column"
+              ? "asks about duplicate item column"
               : undefined,
         hold: isHold
           ? {
@@ -1826,7 +1860,7 @@ export function buildScaleSnapshot(
                 id: `${id}-a1`,
                 atSec: 4,
                 timeOffset: "+04.2s",
-                label: `open ~/fleet/sheet-${String(i + 1).padStart(3, "0")}.xlsx`,
+                label: `open sheet-${String(i + 1).padStart(3, "0")}.xlsx`,
                 policy: "allow",
                 source,
               },

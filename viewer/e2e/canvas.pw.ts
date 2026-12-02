@@ -29,8 +29,11 @@ async function openCanvas(page: Page, query = "") {
   const suffix = query ? `?${query}` : "";
   await page.goto(`${html.href}#/canvas${suffix}`);
   await expect(page.locator("[data-canvas-app]")).toBeVisible();
-  await expect(page.locator("[data-example-badge]")).toContainText("Example data");
-  await page.waitForTimeout(160);
+  await expect(page.locator("[data-canvas-status]")).toBeVisible();
+  await page.evaluate(async () => {
+    if ("fonts" in document) await document.fonts.ready;
+  });
+  await page.waitForTimeout(140);
   await page.evaluate(
     () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
   );
@@ -45,50 +48,184 @@ async function stitchStrip(
   page: Page,
   frames: Array<{ label: string; png: Buffer }>,
   outPath: string,
+  tileW = 360,
+  tileH = 260,
 ) {
   const dataUrls = frames.map((f) => ({
     label: f.label,
     url: `data:image/png;base64,${f.png.toString("base64")}`,
   }));
-  const stitchedBase64 = await page.evaluate(async (items) => {
-    const imgs = await Promise.all(
-      items.map(
-        (item) =>
-          new Promise<{ label: string; img: HTMLImageElement }>((resolve, reject) => {
-            const img = new Image();
-            img.onload = () => resolve({ label: item.label, img });
-            img.onerror = reject;
-            img.src = item.url;
-          }),
-      ),
-    );
-    const tileW = 480;
-    const tileH = 300;
-    const labelH = 28;
-    const gap = 8;
-    const pad = 12;
-    const canvas = document.createElement("canvas");
-    canvas.width = pad * 2 + imgs.length * tileW + (imgs.length - 1) * gap;
-    canvas.height = pad * 2 + tileH + labelH;
-    const ctx = canvas.getContext("2d")!;
-    ctx.fillStyle = "#0B0C0E";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.font = '500 14px "JetBrains Mono", ui-monospace, monospace';
-    ctx.textBaseline = "middle";
-    for (let i = 0; i < imgs.length; i++) {
-      const { label, img } = imgs[i]!;
-      const x = pad + i * (tileW + gap);
-      ctx.drawImage(img, x, pad, tileW, tileH);
-      ctx.fillStyle = "#A3AAB4";
-      ctx.fillText(label, x + 4, pad + tileH + labelH / 2);
-    }
-    return canvas.toDataURL("image/png").split(",")[1]!;
-  }, dataUrls);
+  const stitchedBase64 = await page.evaluate(
+    async ({ items, w, h }) => {
+      const imgs = await Promise.all(
+        items.map(
+          (item) =>
+            new Promise<{ label: string; img: HTMLImageElement }>((resolve, reject) => {
+              const img = new Image();
+              img.onload = () => resolve({ label: item.label, img });
+              img.onerror = reject;
+              img.src = item.url;
+            }),
+        ),
+      );
+      const labelH = 26;
+      const gap = 10;
+      const pad = 12;
+      const canvas = document.createElement("canvas");
+      canvas.width = pad * 2 + imgs.length * w + (imgs.length - 1) * gap;
+      canvas.height = pad * 2 + h + labelH;
+      const ctx = canvas.getContext("2d")!;
+      ctx.fillStyle = "#0B0C0E";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.font = '500 14px "Source Serif 4 Variable", "Source Serif 4", Georgia, serif';
+      ctx.textBaseline = "middle";
+      for (let i = 0; i < imgs.length; i++) {
+        const { label, img } = imgs[i]!;
+        const x = pad + i * (w + gap);
+        ctx.drawImage(img, x, pad, w, h);
+        ctx.fillStyle = "#A3AAB4";
+        ctx.fillText(label, x + 4, pad + h + labelH / 2);
+      }
+      return canvas.toDataURL("image/png").split(",")[1]!;
+    },
+    { items: dataUrls, w: tileW, h: tileH },
+  );
   await mkdir(canvasShotDir, { recursive: true });
   await writeFile(outPath, Buffer.from(stitchedBase64, "base64"));
 }
 
-test("automated §10 assertions: layout bounds, non-overlap, font >= 12px, zero borders, banned strings, single-line status at 1024", async ({
+async function stitchBeforeAfter(
+  page: Page,
+  beforePng: Buffer,
+  afterPng: Buffer,
+  beforeCrop: { x: number; y: number; w: number; h: number },
+  afterCrop: { x: number; y: number; w: number; h: number },
+  layout: "side-by-side" | "stacked",
+  outPath: string,
+) {
+  const beforeUrl = `data:image/png;base64,${beforePng.toString("base64")}`;
+  const afterUrl = `data:image/png;base64,${afterPng.toString("base64")}`;
+  const stitchedBase64 = await page.evaluate(
+    async ({ bUrl, aUrl, bCrop, aCrop, mode }) => {
+      const load = (src: string) =>
+        new Promise<HTMLImageElement>((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => resolve(img);
+          img.onerror = reject;
+          img.src = src;
+        });
+      const [bImg, aImg] = await Promise.all([load(bUrl), load(aUrl)]);
+      const pad = 16;
+      const gap = 16;
+      const labelH = 26;
+      const canvas = document.createElement("canvas");
+      if (mode === "side-by-side") {
+        const maxH = Math.max(bCrop.h, aCrop.h);
+        canvas.width = pad * 2 + bCrop.w + gap + aCrop.w;
+        canvas.height = pad * 2 + labelH + maxH;
+      } else {
+        const maxW = Math.max(bCrop.w, aCrop.w);
+        canvas.width = pad * 2 + maxW;
+        canvas.height = pad * 2 + labelH + bCrop.h + gap + labelH + aCrop.h;
+      }
+      const ctx = canvas.getContext("2d")!;
+      ctx.fillStyle = "#0B0C0E";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.font = '600 16px "Source Serif 4 Variable", "Source Serif 4", Georgia, serif';
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = "#A3AAB4";
+
+      if (mode === "side-by-side") {
+        ctx.fillText("Before (398aebfc)", pad, pad + labelH / 2);
+        ctx.drawImage(
+          bImg,
+          bCrop.x,
+          bCrop.y,
+          bCrop.w,
+          bCrop.h,
+          pad,
+          pad + labelH,
+          bCrop.w,
+          bCrop.h,
+        );
+        const ax = pad + bCrop.w + gap;
+        ctx.fillText("After (round 2)", ax, pad + labelH / 2);
+        ctx.drawImage(aImg, aCrop.x, aCrop.y, aCrop.w, aCrop.h, ax, pad + labelH, aCrop.w, aCrop.h);
+      } else {
+        ctx.fillText("Before (398aebfc)", pad, pad + labelH / 2);
+        ctx.drawImage(
+          bImg,
+          bCrop.x,
+          bCrop.y,
+          bCrop.w,
+          bCrop.h,
+          pad,
+          pad + labelH,
+          bCrop.w,
+          bCrop.h,
+        );
+        const ay = pad + labelH + bCrop.h + gap;
+        ctx.fillText("After (round 2)", pad, ay + labelH / 2);
+        ctx.drawImage(aImg, aCrop.x, aCrop.y, aCrop.w, aCrop.h, pad, ay + labelH, aCrop.w, aCrop.h);
+      }
+      return canvas.toDataURL("image/png").split(",")[1]!;
+    },
+    { bUrl: beforeUrl, aUrl: afterUrl, bCrop: beforeCrop, aCrop: afterCrop, mode: layout },
+  );
+  await mkdir(canvasShotDir, { recursive: true });
+  await writeFile(outPath, Buffer.from(stitchedBase64, "base64"));
+}
+
+test("loads 20 times and asserts synchronous canvas sizing (canvas.width === round(css * dpr)) with zero blank canvases", async ({
+  browser,
+}) => {
+  test.setTimeout(60_000);
+  const context = await browser.newContext({
+    offline: true,
+    reducedMotion: "no-preference",
+    viewport: { width: 1440, height: 900 },
+    deviceScaleFactor: 2,
+  });
+  let passed = 0;
+  const total = 20;
+  for (let i = 0; i < total; i++) {
+    const loadPage = await context.newPage();
+    const loadOffline = checkOffline(loadPage);
+    await loadPage.goto(`${html.href}#/canvas?t=20&run=${i}`);
+    await expect(loadPage.locator("[data-canvas-world]")).toBeVisible();
+    const check = await loadPage.evaluate(() => {
+      const canvas = document.querySelector("[data-canvas-world]") as HTMLCanvasElement;
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const expectedW = Math.round(rect.width * dpr);
+      const expectedH = Math.round(rect.height * dpr);
+      const hitBoxes = window.__MYCO_CANVAS__?.getHitBoxes() ?? [];
+      const dataUrl = canvas.toDataURL("image/png");
+      return {
+        width: canvas.width,
+        height: canvas.height,
+        expectedW,
+        expectedH,
+        nodeCount: hitBoxes.filter((b) => b.kind === "node").length,
+        dataUrlLen: dataUrl.length,
+      };
+    });
+    expect(check.width).toBe(check.expectedW);
+    expect(check.height).toBe(check.expectedH);
+    expect(check.width).toBeGreaterThan(0);
+    expect(check.nodeCount).toBeGreaterThanOrEqual(15);
+    expect(check.dataUrlLen).toBeGreaterThan(2000);
+    loadOffline();
+    await loadPage.close();
+    passed++;
+  }
+  process.stdout.write(`CANVAS_20LOAD=${JSON.stringify({ passed, total })}\n`);
+  expect(passed).toBe(total);
+
+  await context.close();
+});
+
+test("automated assertions: bounds, font >= 12px serif, zero borders, Reject/Undo, wheel-zoom target, 1-col < 1440", async ({
   browser,
 }) => {
   // Check built HTML for §7 banned strings
@@ -157,41 +294,65 @@ test("automated §10 assertions: layout bounds, non-overlap, font >= 12px, zero 
       ];
       return widths.some((w) => w !== "0px") ? [{ text: el.textContent, widths }] : [];
     });
-    const picker = document.querySelector(".proto-picker")?.getBoundingClientRect();
-    const pickerIntersects = picker
-      ? boxes.filter((b) => {
-          const sx = stage.left + b.x;
-          const sy = stage.top + b.y;
-          return (
-            picker.left < sx + b.w &&
-            picker.right > sx &&
-            picker.top < sy + b.h &&
-            picker.bottom > sy
-          );
-        })
-      : [];
+    const pickerCount = document.querySelectorAll(".proto-picker").length;
     const domFontIssues = [...document.querySelectorAll("[data-canvas-app] *")].flatMap((el) => {
-      if (el.closest(".proto-picker")) return [];
       if (![...el.childNodes].some((n) => n.nodeType === 3 && n.textContent?.trim())) return [];
       const cs = getComputedStyle(el);
       const px = Number.parseFloat(cs.fontSize);
-      return px < 12 ? [{ text: el.textContent?.trim(), fontSize: cs.fontSize }] : [];
+      const hasMono = /mono/i.test(cs.fontFamily);
+      return px < 12 || hasMono
+        ? [{ text: el.textContent?.trim(), fontSize: cs.fontSize, fontFamily: cs.fontFamily }]
+        : [];
     });
     return {
       outside,
       badBtnBorders,
-      pickerIntersects,
+      pickerCount,
       domFontIssues,
       minCanvasFontPx: window.__MYCO_CANVAS__?.getState().minCanvasFontPx ?? 0,
     };
   });
   expect(t41Check.outside).toEqual([]);
   expect(t41Check.badBtnBorders).toEqual([]);
-  expect(t41Check.pickerIntersects).toEqual([]);
+  expect(t41Check.pickerCount).toBe(0);
   expect(t41Check.domFontIssues).toEqual([]);
   expect(t41Check.minCanvasFontPx).toBeGreaterThanOrEqual(12);
 
+  // Reject decision shows "Undo" and "Approve instead", and Undo restores pending Hold
+  await openCanvas(page, "t=50&fork=1&sel=merge");
+  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Reject" }).click();
+  await expect(
+    page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Undo" }),
+  ).toBeVisible();
+  await expect(
+    page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve instead" }),
+  ).toBeVisible();
+  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Undo" }).click();
+  await expect(
+    page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }),
+  ).toBeVisible();
+
+  // Wheel-zoom-to-Focus targets the exact node under the pointer
+  await openCanvas(page, "t=28");
+  const stForWheel = await page.locator("[data-canvas-stage]").boundingBox();
+  const initechForWheel = await page.evaluate(() =>
+    window.__MYCO_CANVAS__
+      ?.getHitBoxes()
+      .find((b) => b.kind === "node" && b.id === "extract-initech"),
+  );
+  expect(initechForWheel).toBeDefined();
+  await page.mouse.move(
+    stForWheel!.x + initechForWheel!.x + initechForWheel!.w / 2,
+    stForWheel!.y + initechForWheel!.y + initechForWheel!.h / 2,
+  );
+  for (let i = 0; i < 6; i++) {
+    await page.mouse.wheel(0, -120);
+    await page.waitForTimeout(20);
+  }
+  await expect(page.getByRole("region", { name: "Focus view: extract initech" })).toBeVisible();
+
   // Hover quick-action toolbar never intersects selected node or any other node
+  await openCanvas(page, "t=41&fork=1");
   const stageBox = await page.locator("[data-canvas-stage]").boundingBox();
   const initechBox = await page.evaluate(() =>
     window.__MYCO_CANVAS__
@@ -225,21 +386,31 @@ test("automated §10 assertions: layout bounds, non-overlap, font >= 12px, zero 
   const afterForkCount = await page.evaluate(() => window.__MYCO_CANVAS__?.getState().nodeCount);
   expect(afterForkCount).toBe((beforeForkCount ?? 0) + 1);
 
-  // Status bar is a single line at 1024 wide
+  // Status bar is a single line at 1024 wide AND < 1440 stays in 1-column Card zoom (not Group)
   await page.setViewportSize({ width: 1024, height: 700 });
   await openCanvas(page, "t=50&fork=1&sel=merge");
   const statusMetrics = await page.evaluate(() => {
     const el = document.querySelector("[data-canvas-status]")!;
     const rect = el.getBoundingClientRect();
+    const st = window.__MYCO_CANVAS__?.getState();
+    const groupBox = window.__MYCO_CANVAS__
+      ?.getHitBoxes()
+      .find((b) => b.kind === "group" && b.id === "group-extract");
     return {
       height: Math.round(rect.height),
       scrollHeight: el.scrollHeight,
       scrollWidth: el.scrollWidth,
       clientWidth: el.clientWidth,
+      zoomLevel: st?.zoomLevel,
+      zoom: st?.zoom,
+      stageWidth: groupBox?.worldW ?? 0,
     };
   });
   expect(statusMetrics.height).toBeLessThanOrEqual(30);
   expect(statusMetrics.scrollHeight).toBeLessThanOrEqual(32);
+  expect(statusMetrics.zoomLevel).toBe("card");
+  expect(statusMetrics.zoom).toBe(1);
+  expect(statusMetrics.stageWidth).toBeLessThanOrEqual(320);
 
   // Verify token font-size/line-height pairs on DOM (excluding verbatim .proto-picker)
   const allowedPairs = new Set(
@@ -380,12 +551,9 @@ test("captures all 13 screenshots (1440x900@2x, reducedMotion OFF), 1280/1024 re
   await openCanvas(page);
   await shotCanvas(page, "01-load-1440");
 
-  // 2. Mid run (Ledger + Lane comparison)
+  // 2. Mid run (unified card)
   await openCanvas(page, "t=20");
   await shotCanvas(page, "02-mid-run-1440");
-
-  await openCanvas(page, "t=20&v=2");
-  await shotCanvas(page, "02-mid-run-lane-1440");
 
   // 3. Failure pause
   await openCanvas(page, "t=30");
@@ -407,6 +575,9 @@ test("captures all 13 screenshots (1440x900@2x, reducedMotion OFF), 1280/1024 re
   await expect(page.locator("[data-canvas-quick-toolbar]")).toBeVisible();
   await page.waitForTimeout(80);
   await shotCanvas(page, "05-hover-toolbar-initech-1440");
+  // Move pointer off the stage so later shots don't show a stray hover toolbar
+  await page.mouse.move(4, 4);
+  await page.waitForTimeout(160);
 
   // 6. After fork
   await openCanvas(page, "t=45&fork=1");
@@ -436,12 +607,12 @@ test("captures all 13 screenshots (1440x900@2x, reducedMotion OFF), 1280/1024 re
 
   // 11. Scale (0 live)
   await openCanvas(page, "scenario=scale");
-  await expect(page.locator("[data-live-count]")).toContainText("0 live");
+  await expect(page.locator("[data-canvas-status]")).toHaveAttribute("data-live-count", "0");
   await shotCanvas(page, "11-scale-1440");
 
   // 12. Scale with previews (12 live)
   await openCanvas(page, "scenario=scale&previews=1");
-  await expect(page.locator("[data-live-count]")).toContainText("12 live");
+  await expect(page.locator("[data-canvas-status]")).toHaveAttribute("data-live-count", "12");
   await shotCanvas(page, "12-scale-previews-1440");
 
   // 13. Worst case
@@ -462,12 +633,21 @@ test("captures all 13 screenshots (1440x900@2x, reducedMotion OFF), 1280/1024 re
     await shotCanvas(page, `09-focus-initech-${w}`);
   }
 
-  // Motion strips (6 frames at 0, 40, 80, 120, 160, 220 ms) at 1440x900
+  // Motion strips (6 tightly-cropped readable frames at 0, 40, 80, 120, 160, 220 ms) at 1440x900
   await page.setViewportSize({ width: 1440, height: 900 });
   const timestamps = [0, 40, 80, 120, 160, 220];
 
-  // Strip A: Focus enter (paused WAAPI animations stepped to exact ms)
+  // Strip A: Focus enter (cropped cleanly to just the Focus stage area without app/status bars)
   await openCanvas(page, "t=28");
+  const focusStageBox = await page.locator("[data-canvas-stage]").boundingBox();
+  const focusClip = focusStageBox
+    ? {
+        x: Math.round(focusStageBox.x + 12),
+        y: Math.round(focusStageBox.y + 12),
+        width: Math.round(focusStageBox.width - 24),
+        height: Math.round(focusStageBox.height - 24),
+      }
+    : undefined;
   const focusFrames: Array<{ label: string; png: Buffer }> = [];
   await page.evaluate(() => {
     window.__MYCO_CANVAS__?.openFocusWithOrigin("extract-initech");
@@ -481,12 +661,20 @@ test("captures all 13 screenshots (1440x900@2x, reducedMotion OFF), 1280/1024 re
       }
     }, ms);
     await page.waitForTimeout(20);
-    focusFrames.push({ label: `${ms} ms`, png: await page.screenshot() });
+    focusFrames.push({ label: `${ms} ms`, png: await page.screenshot({ clip: focusClip }) });
   }
-  await stitchStrip(page, focusFrames, join(canvasShotDir, "strip-focus-enter.png"));
+  await stitchStrip(page, focusFrames, join(canvasShotDir, "strip-focus-enter.png"), 420, 240);
 
-  // Strip B: Verified fold (acme folding at t=16, cropped tightly to extract-acme)
+  // Strip B: Verified fold (cropped tightly to JUST extract-acme card, overlapping fade-out + fade-in)
   await openCanvas(page, "t=16");
+  // Pan slightly upward so the full 196px unfolding card sits well above the bottom bar
+  await page.evaluate(() => {
+    const st = window.__MYCO_CANVAS__?.getState();
+    if (st) window.__MYCO_CANVAS__?.setCamera(st.panX, st.panY - 140, st.zoom);
+  });
+  await page.evaluate(
+    () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+  );
   const stageBoxForCrop = await page.locator("[data-canvas-stage]").boundingBox();
   const acmeFoldBox = await page.evaluate(() =>
     window.__MYCO_CANVAS__?.getHitBoxes().find((b) => b.kind === "node" && b.id === "extract-acme"),
@@ -494,10 +682,10 @@ test("captures all 13 screenshots (1440x900@2x, reducedMotion OFF), 1280/1024 re
   const foldClip =
     acmeFoldBox && stageBoxForCrop
       ? {
-          x: Math.max(0, Math.round(stageBoxForCrop.x + acmeFoldBox.x - 40)),
-          y: Math.max(0, Math.round(stageBoxForCrop.y + acmeFoldBox.y - 20)),
-          width: 360,
-          height: 215,
+          x: Math.max(0, Math.round(stageBoxForCrop.x + acmeFoldBox.x - 16)),
+          y: Math.max(0, Math.round(stageBoxForCrop.y + acmeFoldBox.y - 12)),
+          width: 312,
+          height: 220,
         }
       : undefined;
   const foldFrames: Array<{ label: string; png: Buffer }> = [];
@@ -508,9 +696,9 @@ test("captures all 13 screenshots (1440x900@2x, reducedMotion OFF), 1280/1024 re
     await page.waitForTimeout(24);
     foldFrames.push({ label: `${ms} ms`, png: await page.screenshot({ clip: foldClip }) });
   }
-  await stitchStrip(page, foldFrames, join(canvasShotDir, "strip-verified-fold.png"));
+  await stitchStrip(page, foldFrames, join(canvasShotDir, "strip-verified-fold.png"), 312, 220);
 
-  // Strip C: Chip starts running (acme expanding at t=4, cropped tightly around acme)
+  // Strip C: Chip starts running (cropped tightly to JUST extract-acme card)
   await openCanvas(page, "t=4");
   const acmeStartBox = await page.evaluate(() =>
     window.__MYCO_CANVAS__?.getHitBoxes().find((b) => b.kind === "node" && b.id === "extract-acme"),
@@ -518,10 +706,10 @@ test("captures all 13 screenshots (1440x900@2x, reducedMotion OFF), 1280/1024 re
   const startClip =
     acmeStartBox && stageBoxForCrop
       ? {
-          x: Math.max(0, Math.round(stageBoxForCrop.x + acmeStartBox.x - 40)),
-          y: Math.max(0, Math.round(stageBoxForCrop.y + acmeStartBox.y - 28)),
-          width: 360,
-          height: 225,
+          x: Math.max(0, Math.round(stageBoxForCrop.x + acmeStartBox.x - 16)),
+          y: Math.max(0, Math.round(stageBoxForCrop.y + acmeStartBox.y - 12)),
+          width: 312,
+          height: 220,
         }
       : undefined;
   const startFrames: Array<{ label: string; png: Buffer }> = [];
@@ -532,7 +720,69 @@ test("captures all 13 screenshots (1440x900@2x, reducedMotion OFF), 1280/1024 re
     await page.waitForTimeout(24);
     startFrames.push({ label: `${ms} ms`, png: await page.screenshot({ clip: startClip }) });
   }
-  await stitchStrip(page, startFrames, join(canvasShotDir, "strip-chip-starts-running.png"));
+  await stitchStrip(
+    page,
+    startFrames,
+    join(canvasShotDir, "strip-chip-starts-running.png"),
+    312,
+    220,
+  );
+
+  // Optional before/after comparison crops when MYCO_BEFORE_DIR is provided
+  const beforeDir = process.env.MYCO_BEFORE_DIR;
+  if (beforeDir) {
+    const beforeMid = await readFile(join(beforeDir, "02-mid-run-1440.png"));
+    const afterMid = await readFile(join(canvasShotDir, "02-mid-run-1440.png"));
+    const beforeFail = await readFile(join(beforeDir, "03-failure-pause-1440.png"));
+    const afterFail = await readFile(join(canvasShotDir, "03-failure-pause-1440.png"));
+
+    // Card crop (2x Retina PNG = 2880x1800): extract initech card
+    await openCanvas(page, "t=20");
+    const st20 = await page.locator("[data-canvas-stage]").boundingBox();
+    const afterCardBox = await page.evaluate(() =>
+      window.__MYCO_CANVAS__
+        ?.getHitBoxes()
+        .find((b) => b.kind === "node" && b.id === "extract-initech"),
+    );
+    if (st20 && afterCardBox) {
+      await stitchBeforeAfter(
+        page,
+        beforeMid,
+        afterMid,
+        { x: 1188, y: 240, w: 600, h: 376 },
+        {
+          x: Math.max(0, Math.round((st20.x + afterCardBox.x - 10) * 2)),
+          y: Math.max(0, Math.round((st20.y + afterCardBox.y - 10) * 2)),
+          w: 600,
+          h: 432,
+        },
+        "side-by-side",
+        join(canvasShotDir, "before-after-card.png"),
+      );
+    }
+
+    // Top bar + needs-you strip crop (full 2880 width, top 176 px)
+    await stitchBeforeAfter(
+      page,
+      beforeFail,
+      afterFail,
+      { x: 0, y: 0, w: 2880, h: 176 },
+      { x: 0, y: 0, w: 2880, h: 164 },
+      "stacked",
+      join(canvasShotDir, "before-after-topbar.png"),
+    );
+
+    // Bottom bar + picker crop (full 2880 width, bottom 160 px)
+    await stitchBeforeAfter(
+      page,
+      beforeMid,
+      afterMid,
+      { x: 0, y: 1640, w: 2880, h: 160 },
+      { x: 0, y: 1690, w: 2880, h: 110 },
+      "stacked",
+      join(canvasShotDir, "before-after-bottombar.png"),
+    );
+  }
 
   offline();
   await context.close();
@@ -551,7 +801,7 @@ test("100 nodes with 12 live previews stays under 8ms p95 frame time and 50ms lo
   const offline = checkOffline(page);
 
   await openCanvas(page, "scenario=scale&previews=1");
-  await expect(page.locator("[data-live-count]")).toContainText("12 live");
+  await expect(page.locator("[data-canvas-status]")).toHaveAttribute("data-live-count", "12");
 
   const metrics = await page.evaluate(async () => {
     const longTasks: number[] = [];

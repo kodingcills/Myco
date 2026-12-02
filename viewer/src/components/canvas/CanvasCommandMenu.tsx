@@ -80,7 +80,7 @@ export function CanvasCommandMenu({
       },
       {
         id: "toggle-scenario",
-        label: scenario === "w1" ? "Switch to Scale 100" : "Switch to W1 (12 suppliers)",
+        label: scenario === "w1" ? "Switch to Scale 100" : "Switch to Run 1 (12 suppliers)",
         run: () => store.setScenario(scenario === "w1" ? "scale" : "w1"),
       },
       {

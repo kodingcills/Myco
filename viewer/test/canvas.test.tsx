@@ -10,7 +10,12 @@ import {
   MOCK_FRAME_LABEL,
   selectActiveStreamIds,
 } from "../src/canvas/mock-streams.ts";
-import { buildCanvasSnapshot, W1_SUPPLIERS } from "../src/canvas/w1-timeline.ts";
+import {
+  buildCanvasSnapshot,
+  isChipStatus,
+  STAGE_FRAME_W_SINGLE,
+  W1_SUPPLIERS,
+} from "../src/canvas/w1-timeline.ts";
 import { CanvasApp } from "../src/components/canvas/CanvasApp.tsx";
 
 function createFakeStorage() {
@@ -77,7 +82,6 @@ beforeEach(() => {
   });
   useCanvasStore.setState({
     scenario: "w1",
-    cardVariant: "ledger",
     worstCase: false,
     forkParam: false,
     timelineT: 0,
@@ -137,22 +141,36 @@ test("W1 timeline is coherent: t=0 queued nodes empty, 0:30 pauses without auto-
     true,
   );
 
-  // Decisions list includes allow, hold (require-approval), and deny
+  // Decisions list includes allow, hold (require-approval), and deny (concise verb + target)
   const s50 = buildCanvasSnapshot("w1", 50, {}, {}, false, {}, { forkParam: true });
   const allActions = s50.nodes.flatMap((n) => n.actions);
   expect(allActions.some((a) => a.policy === "allow")).toBe(true);
   expect(allActions.some((a) => a.policy === "require-approval")).toBe(true);
+  expect(allActions.some((a) => a.policy === "deny" && a.label === "open old-prices.xlsx")).toBe(
+    true,
+  );
+
+  // Retired / superseded Failed nodes collapse to chips and stay included in stage failed tally
+  const globexRetired = s50.nodes.find((n) => n.id === "extract-globex")!;
+  expect(globexRetired.status).toBe("failed");
+  expect(globexRetired.supersededBy).toBe("globex·2");
+  expect(isChipStatus(globexRetired.status, globexRetired.supersededBy)).toBe(true);
+
+  const umbrellaRetired = s50.nodes.find((n) => n.id === "extract-umbrella")!;
+  expect(umbrellaRetired.status).toBe("failed");
+  expect(umbrellaRetired.supersededBy).toBe("umbrella·f1");
+  expect(isChipStatus(umbrellaRetired.status, umbrellaRetired.supersededBy)).toBe(true);
+  expect(s50.stageFrame.tallies.failed).toBe(2);
+
+  // Single-column stage layout for widths < 1440
+  const sSingle = buildCanvasSnapshot("w1", 20, {}, {}, false, {}, { stageCols: 1 });
+  expect(sSingle.stageFrame.w).toBe(STAGE_FRAME_W_SINGLE);
   expect(
-    allActions.some(
-      (a) =>
-        a.policy === "deny" &&
-        a.label === "open ~/Downloads/old-prices.xlsx, outside the task folder",
-    ),
+    sSingle.nodes.filter((n) => n.stageGroup === "extract").every((n) => n.subColumn === 0),
   ).toBe(true);
 
   // Pixel target on umbrella matches row 3 (B3 vs A3)
-  const umbrella = s50.nodes.find((n) => n.id === "extract-umbrella")!;
-  expect(umbrella.pixelTarget?.caption).toBe(
+  expect(umbrellaRetired.pixelTarget?.caption).toBe(
     "resolved B3 'Category' via ocr ~ 0.61, expected A3 'Item #'",
   );
 
@@ -212,8 +230,24 @@ test("operator decisions (Approve, Reject, I'll do it, Hand back) NEVER set or o
   );
   const rejectedMerge = afterReject.nodes.find((n) => n.id === "merge")!;
   expect(rejectedMerge.hold?.resolution).toBe("rejected");
+  expect(rejectedMerge.status).toBe("hold");
   expect(rejectedMerge.status).not.toBe("failed");
   expect(rejectedMerge.verdictLabel).toBeUndefined();
+
+  // Undo restores pending hold cleanly
+  useCanvasStore.getState().undoHoldResolution("merge");
+  const afterUndo = buildCanvasSnapshot(
+    "w1",
+    fixedT,
+    useCanvasStore.getState().nodeOverrides,
+    {},
+    false,
+    {},
+    { forkParam: true },
+  );
+  const undoneMerge = afterUndo.nodes.find((n) => n.id === "merge")!;
+  expect(undoneMerge.hold?.resolution).toBeUndefined();
+  expect(undoneMerge.status).toBe("hold");
 
   // I'll do it enters human control (takeover) — never sets Verified
   useCanvasStore.setState({ nodeOverrides: {} });
@@ -384,12 +418,14 @@ test("steering edits and injected actions require confirmation and never alter v
   expect(umbrella.actions.at(-1)?.isOperator).toBe(true);
 });
 
-test("CanvasApp renders Example data, Ledger/Lane picker, and zero banned strings", () => {
+test("CanvasApp renders quiet chrome, no Ledger/Lane picker, sentence-case errors, and zero banned strings", () => {
   const html = renderToStaticMarkup(<CanvasApp />);
-  expect(html).toContain("Example data");
   expect(html).toContain("Collect Q3 prices from 12 supplier sheets");
-  expect(html).toContain("Ledger");
-  expect(html).toContain("Lane");
+  expect(html).toContain("Demo");
+  expect(html).not.toContain("Ledger");
+  expect(html).not.toContain("Lane");
+  expect(html).not.toContain("STALE_CELL_REF");
+  expect(html).not.toContain("TARGET_MISMATCH");
   expect(html).not.toContain("Gate verdicts cannot be overridden");
   expect(html).not.toContain("Hand back resolves as");
   expect(html).not.toContain("PASSIVE STREAM");

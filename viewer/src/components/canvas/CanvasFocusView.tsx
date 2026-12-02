@@ -124,6 +124,7 @@ export function CanvasFocusView({
   const retryFromCp1 = useCanvasStore((s) => s.retryFromCp1);
   const forkFromCp1 = useCanvasStore((s) => s.forkFromCp1);
   const resolveHold = useCanvasStore((s) => s.resolveHold);
+  const undoHoldResolution = useCanvasStore((s) => s.undoHoldResolution);
   const pinElement = useCanvasStore((s) => s.pinElement);
   const proposeFieldEdit = useCanvasStore((s) => s.proposeFieldEdit);
   const proposeInjectAction = useCanvasStore((s) => s.proposeInjectAction);
@@ -471,35 +472,70 @@ export function CanvasFocusView({
 
           <aside data-canvas-focus-rail aria-label="Node details">
             {node.status === "failed" && (
-              <section data-rail-section className="flex flex-col gap-3">
-                <p className="type-data text-verdict-failed-fg">{node.causeLine}</p>
+              <section data-rail-section className="flex flex-col gap-2">
+                <p className="type-body text-verdict-failed-fg">{node.causeLine}</p>
+                {node.errorCode && (
+                  <p className="type-small text-text-tertiary">Code: {node.errorCode}</p>
+                )}
+                {node.supersededBy ? (
+                  <p className="type-small text-text-secondary">Replaced by {node.supersededBy}</p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      data-canvas-btn
+                      data-compact="true"
+                      className="type-small"
+                      onClick={() => retryFromCp1(node.id)}
+                    >
+                      Retry from cp1
+                    </button>
+                    <button
+                      type="button"
+                      data-canvas-btn
+                      data-compact="true"
+                      className="type-small"
+                      onClick={() => forkFromCp1(node.id)}
+                    >
+                      Fork from cp1
+                    </button>
+                    <button
+                      type="button"
+                      data-canvas-btn
+                      data-compact="true"
+                      className="type-small"
+                      onClick={() => takeOverNode(node.id)}
+                    >
+                      Take over
+                    </button>
+                  </div>
+                )}
+              </section>
+            )}
+
+            {node.status === "hold" && node.hold?.resolution === "rejected" && (
+              <section data-rail-section className="flex flex-col gap-2">
+                <span className="type-body-strong text-text-primary">Rejected by you</span>
+                <span className="type-small text-text-secondary truncate">{node.hold.target}</span>
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
                     data-canvas-btn
                     data-compact="true"
                     className="type-small"
-                    onClick={() => retryFromCp1(node.id)}
+                    onClick={() => undoHoldResolution(node.id)}
                   >
-                    Retry from cp1
+                    Undo
                   </button>
                   <button
                     type="button"
                     data-canvas-btn
+                    data-primary="true"
                     data-compact="true"
                     className="type-small"
-                    onClick={() => forkFromCp1(node.id)}
+                    onClick={() => resolveHold(node.id, "approved")}
                   >
-                    Fork from cp1
-                  </button>
-                  <button
-                    type="button"
-                    data-canvas-btn
-                    data-compact="true"
-                    className="type-small"
-                    onClick={() => takeOverNode(node.id)}
-                  >
-                    Take over
+                    Approve instead
                   </button>
                 </div>
               </section>

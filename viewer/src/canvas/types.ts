@@ -1,5 +1,4 @@
 export type CanvasScenario = "w1" | "scale";
-export type CardVariant = "ledger" | "lane";
 export type ZoomLevel = "group" | "card" | "focus";
 export type SensingSource = "app-api" | "a11y" | "file" | "ocr" | "pixels";
 export type SensingConfidence = "exact" | "structural" | "saved-only" | "inferred";
@@ -112,6 +111,8 @@ export interface CanvasNode {
   paused?: boolean;
   verdictLabel?: "Verified" | "Failed" | "Unknown";
   causeLine?: string;
+  errorCode?: string;
+  supersededBy?: string;
   queuedReason?: string;
   pinnedFields: PinnedField[];
   actions: SemanticAction[];

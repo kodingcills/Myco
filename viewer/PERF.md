@@ -347,9 +347,9 @@ Target: with 100 nodes on the canvas, 12 showing live mock streams at 2-10 fps, 
 
 | Workload | N (frames) | Min (ms) | Median (ms) | p95 (ms) | Max (ms) | Long tasks > 50 ms | Budget (p95 < 8 ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 100 nodes, 12 live mock streams, 10 s pan-and-zoom | 601 | 0.10 | 0.30 | 0.40 | 0.70 | 0 | Pass |
+| 100 nodes, 12 live mock streams, 10 s pan-and-zoom | 601 | 0.20 | 0.50 | 0.70 | 1.80 | 0 | Pass |
 
-**Renderer choice:** Canvas 2D (`viewer/src/canvas/canvas-renderer.ts`) for the dot grid, edges, and all 100 nodes, paired with an offscreen 12-slot `MockStreamPool` (`viewer/src/canvas/mock-streams.ts`) and DOM overlays restricted to interactive card buttons, the single quick-action toolbar, and the S4 Focus panel. Keeping camera state (`panX`, `panY`, `zoom`) in a mutable ref eliminates React reconciliation and DOM layout recalculation during pan-and-zoom, while staggered 2 fps offscreen thumbnail draws keep p95 frame work at 0.40 ms (20x below the 8 ms budget, 0.70 ms max, 0 long tasks > 50 ms). A virtualized DOM card grid was not chosen because zooming across 20+ visible cards would still require mounting, laying out, and compositing dozens of text-heavy DOM trees during rapid zoom sweeps.
+**Renderer choice:** Canvas 2D (`viewer/src/canvas/canvas-renderer.ts`) for the dot grid, edges, and all 100 nodes, paired with an offscreen 12-slot `MockStreamPool` (`viewer/src/canvas/mock-streams.ts`) and DOM overlays restricted to interactive card buttons, the single quick-action toolbar, and the S4 Focus panel. Keeping camera state (`panX`, `panY`, `zoom`) in a mutable ref eliminates React reconciliation and DOM layout recalculation during pan-and-zoom, while staggered 2 fps offscreen thumbnail draws keep p95 frame work at 0.70 ms (11x below the 8 ms budget, 1.80 ms max, 0 long tasks > 50 ms). A virtualized DOM card grid was not chosen because zooming across 20+ visible cards would still require mounting, laying out, and compositing dozens of text-heavy DOM trees during rapid zoom sweeps.
 
 ### Reproduce
 

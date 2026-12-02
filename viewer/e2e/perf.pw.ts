@@ -332,7 +332,7 @@ test("measure GUI spec §8 on real and generated runs", async ({ browser, contex
   const fonts = [...css.matchAll(encodedFont)].map(([url]) =>
     Buffer.from(url.split(",")[1]!, "base64"),
   );
-  expect(fonts).toHaveLength(2);
+  expect(fonts.length).toBeGreaterThanOrEqual(2);
   const bytes = (data: string | Buffer) => ({
     raw: Buffer.byteLength(data),
     gzip: gzipSync(data).length,

@@ -3,7 +3,6 @@ import type {
   CanvasNode,
   CanvasScenario,
   CanvasSnapshot,
-  CardVariant,
   NodeOverride,
   OperatorActLog,
   PendingOperatorAction,
@@ -114,7 +113,6 @@ export interface CameraPanRequest {
 
 export interface CanvasStoreState {
   scenario: CanvasScenario;
-  cardVariant: CardVariant;
   worstCase: boolean;
   forkParam: boolean;
   timelineT: number;
@@ -145,7 +143,6 @@ export interface CanvasStoreState {
   replayCount: number;
 
   setScenario(scenario: CanvasScenario): void;
-  setCardVariant(variant: CardVariant): void;
   setWorstCase(enabled: boolean): void;
   setForkParam(enabled: boolean): void;
   setTimelineT(t: number): void;
@@ -182,6 +179,7 @@ export interface CanvasStoreState {
   answerAsk(id: string): void;
   recordOperatorInput(id: string, kind: "key" | "click"): void;
   resolveHold(id: string, resolution: "approved" | "rejected" | "fixed-it"): void;
+  undoHoldResolution(id: string): void;
   pinElement(nodeId: string, elementId: string, label: string, value: string): void;
 
   proposeFieldEdit(nodeId: string, nodeName: string, fieldId: string, newValue: string): void;
@@ -208,7 +206,6 @@ function persistFromState(s: {
 
 export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
   scenario: "w1",
-  cardVariant: "ledger",
   worstCase: false,
   forkParam: false,
   timelineT: 0,
@@ -247,7 +244,6 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
       pixelMode: false,
       fitRequestCount: get().fitRequestCount + 1,
     }),
-  setCardVariant: (cardVariant) => set({ cardVariant }),
   setWorstCase: (worstCase) =>
     set((s) => ({
       worstCase,
@@ -528,6 +524,21 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
             gateImpact: "none",
           },
         ],
+      };
+    }),
+  undoHoldResolution: (id) =>
+    set((s) => {
+      const prev = s.nodeOverrides[id] ?? {};
+      const nextOv: NodeOverride = {
+        ...prev,
+        holdResolution: undefined,
+        paused: false,
+      };
+      return {
+        nodeOverrides: {
+          ...s.nodeOverrides,
+          [id]: nextOv,
+        },
       };
     }),
   pinElement: (nodeId, elementId, label, value) =>

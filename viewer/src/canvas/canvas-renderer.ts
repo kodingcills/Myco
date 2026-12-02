@@ -1,7 +1,7 @@
 import tokens from "../../../docs/design/tokens.json";
 import { setCanvasFont } from "./canvas-font.ts";
 import { type MockStreamPool, selectActiveStreamIds } from "./mock-streams.ts";
-import type { CanvasNode, CanvasSnapshot, CardVariant, NodeStatus, ZoomLevel } from "./types.ts";
+import type { CanvasNode, CanvasSnapshot, NodeStatus, ZoomLevel } from "./types.ts";
 import {
   CARD_H,
   CHIP_H,
@@ -17,11 +17,11 @@ import {
 
 const { color, font, space, radius, motion } = tokens;
 
-const FONT_BODY_STRONG = `${font.size.bodyStrong.weight} ${font.size.bodyStrong.size}px ${font.family.sans}`;
-const FONT_BODY = `${font.size.body.weight} ${font.size.body.size}px ${font.family.sans}`;
-const FONT_SMALL = `${font.size.small.weight} ${font.size.small.size}px ${font.family.sans}`;
-const FONT_SMALL_MED = `500 ${font.size.small.size}px ${font.family.sans}`;
-const FONT_DATA = `${font.size.data.weight} ${font.size.data.size}px ${font.family.mono}`;
+const FONT_BODY_STRONG = `600 ${font.size.bodyStrong.size}px ${font.family.serif}`;
+const FONT_BODY = `400 ${font.size.body.size}px ${font.family.serif}`;
+const FONT_SMALL = `400 ${font.size.small.size}px ${font.family.serif}`;
+const FONT_SMALL_MED = `500 ${font.size.small.size}px ${font.family.serif}`;
+const FONT_DATA = `400 ${font.size.data.size}px ${font.family.serif}`;
 
 const pluralRules = new Intl.PluralRules("en-US");
 function pluralCount(n: number, singular: string, plural: string): string {
@@ -127,7 +127,7 @@ export function statusStyleFor(status: NodeStatus): StatusStyle {
     case "takeover":
       return { fg: color.text.primary, word: "You", glyph: "hand" };
     case "running":
-      return { fg: color.text.primary, word: "Running", glyph: "running" };
+      return { fg: color.text.secondary, word: "Running", glyph: "running" };
     case "queued":
       return { fg: color.text.tertiary, word: "Queued", glyph: "queued" };
   }
@@ -272,7 +272,8 @@ function wrapLines(
   const lines: string[] = [];
   let current = "";
 
-  for (const word of words) {
+  for (let wi = 0; wi < words.length; wi++) {
+    const word = words[wi]!;
     const candidate = current ? `${current} ${word}` : word;
     if (ctx.measureText(candidate).width <= maxWidth) {
       current = candidate;
@@ -282,8 +283,7 @@ function wrapLines(
     } else {
       lines.push(current);
       if (lines.length === maxLines - 1) {
-        const restIdx = words.indexOf(word);
-        const remainder = words.slice(restIdx).join(" ");
+        const remainder = words.slice(wi).join(" ");
         lines.push(truncateEnd(ctx, remainder, maxWidth));
         return lines;
       }
@@ -316,9 +316,10 @@ export function computeGraphBounds(snapshot: CanvasSnapshot): {
 }
 
 /**
- * Default camera (§4):
- * - W1: fit whole graph at zoom 1.0, centred vertically in the canvas.
- *   If content does not fit at zoom 1.0, switch to Group level (zoom 0.4). Never Card below 1.0.
+ * Default camera:
+ * - W1: always Card zoom 1.0 with 24 px breathing room from edges.
+ *   Centers horizontally/vertically when it fits; at widths < 1440 (single-column stage)
+ *   stays at Card zoom 1.0 anchored with 24 px top/left breathing room instead of dropping to Group.
  * - Scale: defaults to Group level (zoom 0.4).
  */
 export function computeDefaultCardCamera(
@@ -326,22 +327,24 @@ export function computeDefaultCardCamera(
   viewW: number,
   viewH: number,
 ): CameraState {
-  if (!viewW || !viewH) return { panX: 12, panY: 12, zoom: 1.0 };
+  const pad = space["6"]; // 24px breathing room from canvas edges
+  if (!viewW || !viewH) return { panX: pad, panY: pad, zoom: 1.0 };
   if (snapshot.scenario === "scale") {
     return { panX: 0, panY: 0, zoom: 0.4 };
   }
   const { minX, minY, maxX, maxY } = computeGraphBounds(snapshot);
   const contentW = maxX - minX;
   const contentH = maxY - minY;
-  const pad = STAGE_PAD; // 12px padding each side
 
-  if (contentW + pad * 2 <= viewW && contentH + pad * 2 <= viewH) {
-    const panX = Math.round((viewW - contentW) / 2 - minX);
-    const panY = Math.round((viewH - contentH) / 2 - minY);
-    return { panX, panY, zoom: 1.0 };
-  }
-  // Does not fit at 1.0 -> switch to Group level (never show Card level below zoom 1.0)
-  return { panX: 0, panY: 0, zoom: 0.4 };
+  const panX =
+    contentW + pad * 2 <= viewW
+      ? Math.round((viewW - contentW) / 2 - minX)
+      : Math.round(pad - minX);
+  const panY =
+    contentH + pad * 2 <= viewH
+      ? Math.round((viewH - contentH) / 2 - minY)
+      : Math.round(pad - minY);
+  return { panX, panY, zoom: 1.0 };
 }
 
 export function computeFitCamera(
@@ -410,7 +413,6 @@ export function renderCanvasWorld(params: {
   dpr: number;
   snapshot: CanvasSnapshot;
   camera: CameraState;
-  cardVariant: CardVariant;
   selectedNodeId?: string;
   hoveredNodeId?: string;
   hoveredEdgeId?: string;
@@ -428,7 +430,6 @@ export function renderCanvasWorld(params: {
     dpr,
     snapshot,
     camera,
-    cardVariant,
     selectedNodeId,
     hoveredNodeId,
     hoveredEdgeId,
@@ -626,16 +627,96 @@ export function renderCanvasWorld(params: {
       }
     }
 
-    // 3b. Column edges (3 total in W1)
+    // 3b. Visible graph edges at Card zoom:
+    // - Faint fan-out strokes from inventory -> each stage node row
+    // - 12 faint fan-in strokes from extract stage -> merge (highlighting on node hover/selection)
+    // - Clean trunk edge merge -> final check
+    const invNodeForEdges = snapshot.nodes.find((n) => n.layer === 0);
+    const mergeNodeForEdges = snapshot.nodes.find((n) => n.layer === 2);
+    const stagePrimaryNodes = snapshot.nodes.filter(
+      (n) => n.stageGroup === "extract" && !n.supersededBy,
+    );
+
+    const activeStageNodeId =
+      (hoveredNodeId && nodeMap.get(hoveredNodeId)?.stageGroup === "extract" && hoveredNodeId) ||
+      (selectedNodeId && nodeMap.get(selectedNodeId)?.stageGroup === "extract" && selectedNodeId) ||
+      undefined;
+    let brushNodeId = activeStageNodeId;
+    let brushAlpha = activeStageNodeId ? 1 : 0;
+    if (activeStageNodeId) {
+      motionState.lastHoverEdge = { nodeId: activeStageNodeId, leftAtMs: nowMs };
+    } else if (motionState.lastHoverEdge && !reducedMotion) {
+      const dt = nowMs - motionState.lastHoverEdge.leftAtMs;
+      if (dt < motion.duration.hoverOut) {
+        brushNodeId = motionState.lastHoverEdge.nodeId;
+        brushAlpha = 1 - dt / motion.duration.hoverOut;
+      } else {
+        motionState.lastHoverEdge = null;
+      }
+    }
+
+    if (invNodeForEdges && mergeNodeForEdges && stagePrimaryNodes.length > 0) {
+      const invDim = nodeDimensions(invNodeForEdges);
+      const mergeDim = nodeDimensions(mergeNodeForEdges);
+      const invOutX = invNodeForEdges.x + invDim.w;
+      const invOutY = invNodeForEdges.y + invDim.h / 2;
+      const mergeInX = mergeNodeForEdges.x;
+      const mergeInY = mergeNodeForEdges.y + mergeDim.h / 2;
+      const invComplete = invNodeForEdges.status === "verified";
+
+      for (const sn of stagePrimaryNodes) {
+        const sDim = nodeDimensions(sn);
+        const rowCy = sn.y + sDim.h / 2;
+        const isHighlighted = sn.id === brushNodeId && brushAlpha > 0.01;
+        const isVerified = sn.status === "verified";
+        const isWinner = sn.id === "extract-umbrella-f1";
+
+        // Fan-out: inventory -> stage left edge at node's vertical center
+        drawCubicEdge(
+          ctx,
+          invOutX,
+          invOutY,
+          sf.x,
+          rowCy,
+          isHighlighted
+            ? color.text.primary
+            : invComplete
+              ? color.verdict.verified.fg
+              : color.border.strong,
+          isHighlighted ? 1.5 : 1,
+          isHighlighted ? 0.75 * brushAlpha : invComplete ? 0.2 : 0.22,
+        );
+
+        // Fan-in: stage right edge at node's vertical center -> merge left edge
+        drawCubicEdge(
+          ctx,
+          sf.x + sf.w,
+          rowCy,
+          mergeInX,
+          mergeInY,
+          isHighlighted
+            ? isWinner || isVerified
+              ? color.verdict.verified.fg
+              : color.text.primary
+            : isVerified
+              ? color.verdict.verified.fg
+              : color.border.strong,
+          isHighlighted ? 1.75 : 1,
+          isHighlighted ? 0.9 * brushAlpha : isVerified ? 0.28 : 0.2,
+        );
+      }
+    }
+
+    // Column trunk edges (3 total in W1)
     for (const edge of snapshot.columnEdges) {
       const isHovered = hoveredEdgeId === edge.id;
       let strokeColor = edge.complete ? color.verdict.verified.fg : color.border.strong;
-      let edgeAlpha = edge.complete ? 0.6 : 1;
+      let edgeAlpha = edge.complete ? 0.65 : 0.85;
       if (edge.complete && !reducedMotion) {
         const compAt = motionState.edgeCompleteAt.get(edge.id);
         if (compAt !== undefined) {
           const p = Math.min(1, (nowMs - compAt) / motion.duration.nodeState);
-          edgeAlpha = 0.6 + 0.4 * (1 - p);
+          edgeAlpha = 0.65 + 0.35 * (1 - p);
         }
       }
       if (isHovered) {
@@ -678,41 +759,6 @@ export function renderCanvasWorld(params: {
       }
     }
 
-    // Linked brushing edge on hover/focus of an extract node (0ms in, 120ms out)
-    const activeStageNodeId =
-      (hoveredNodeId && nodeMap.get(hoveredNodeId)?.stageGroup === "extract" && hoveredNodeId) ||
-      (selectedNodeId && nodeMap.get(selectedNodeId)?.stageGroup === "extract" && selectedNodeId) ||
-      undefined;
-    let brushNodeId = activeStageNodeId;
-    let brushAlpha = activeStageNodeId ? 1 : 0;
-    if (activeStageNodeId) {
-      motionState.lastHoverEdge = { nodeId: activeStageNodeId, leftAtMs: nowMs };
-    } else if (motionState.lastHoverEdge && !reducedMotion) {
-      const dt = nowMs - motionState.lastHoverEdge.leftAtMs;
-      if (dt < motion.duration.hoverOut) {
-        brushNodeId = motionState.lastHoverEdge.nodeId;
-        brushAlpha = 1 - dt / motion.duration.hoverOut;
-      } else {
-        motionState.lastHoverEdge = null;
-      }
-    }
-    if (brushNodeId && brushAlpha > 0.01) {
-      const mergeColEdge = snapshot.columnEdges.find((e) => e.id === "col-stage-merge");
-      if (mergeColEdge) {
-        const isWinner = brushNodeId === "extract-umbrella-f1";
-        drawCubicEdge(
-          ctx,
-          mergeColEdge.fromX,
-          mergeColEdge.fromY,
-          mergeColEdge.toX,
-          mergeColEdge.toY,
-          isWinner ? color.verdict.verified.fg : color.text.secondary,
-          isWinner ? 2 : 1.5,
-          brushAlpha,
-        );
-      }
-    }
-
     // 3c. Retry and fork vertical dashed lines from parent's cp1 bead straight down to child's top edge
     for (const edge of snapshot.edges) {
       if (edge.kind !== "retry" && edge.kind !== "fork") continue;
@@ -721,7 +767,9 @@ export function renderCanvasWorld(params: {
       if (!parent || !child) continue;
       const pDim = nodeDimensions(parent);
       const cp1X = parent.x + STAGE_PAD + 5; // cp1 bead center X
-      const cp1Y = isChipStatus(parent.status) ? parent.y + pDim.h : parent.y + 148 + 5;
+      const cp1Y = isChipStatus(parent.status, parent.supersededBy)
+        ? parent.y + pDim.h
+        : parent.y + pDim.h - 16 + 5;
       const childTopY = child.y;
 
       let progress = 1;
@@ -800,7 +848,7 @@ export function renderCanvasWorld(params: {
       const isSelected = node.id === selectedNodeId;
       const isHovered = node.id === hoveredNodeId;
 
-      if (isChipStatus(node.status)) {
+      if (isChipStatus(node.status, node.supersededBy)) {
         drawNodeChip({
           ctx,
           node,
@@ -822,7 +870,6 @@ export function renderCanvasWorld(params: {
           y: drawY,
           w,
           h,
-          variant: cardVariant,
           selected: isSelected,
           hovered: isHovered,
           thumbCanvas: activeStreamSet.has(node.id)
@@ -878,14 +925,11 @@ function drawNodeChip(params: {
     } else if (dt < motion.duration.verdictSettle) {
       const p = Math.min(1, dt / motion.duration.verdictSettle);
       const e = easeOutStrong(p);
-      // Fold from full card height (168) down to 40px Verified chip
+      // Fold from full card height down to 40px Verified chip
       foldHeight = CARD_H - (CARD_H - h) * e;
-      // Running body fades out over 0..80ms while Verified row fades in over 80..180ms
-      bodyGhostAlpha = Math.max(0, 1 - dt / motion.duration.chipFade);
-      chipContentAlpha =
-        dt < motion.duration.chipFade
-          ? 0
-          : Math.min(1, (dt - motion.duration.chipFade) / (motion.duration.nodeState - 60));
+      // Overlapping crossfade: outgoing body fades 0..110ms while incoming Verified chip fades 50..160ms
+      bodyGhostAlpha = Math.max(0, 1 - dt / 110);
+      chipContentAlpha = dt < 50 ? 0 : Math.min(1, (dt - 50) / 110);
     }
   }
 
@@ -905,7 +949,7 @@ function drawNodeChip(params: {
     ctx.stroke();
   }
 
-  // During 0..80ms of Verified fold, show outgoing active card header + body fading out cleanly
+  // During 0..110ms of Verified fold, show outgoing active card header + body fading out smoothly
   if (bodyGhostAlpha > 0.01 && node.status === "verified") {
     ctx.save();
     ctx.beginPath();
@@ -916,24 +960,25 @@ function drawNodeChip(params: {
     ctx.textBaseline = "middle";
     setCanvasFont(ctx, FONT_BODY_STRONG);
     ctx.fillStyle = color.text.primary;
-    ctx.fillText(node.name, x + gPad, y + 22);
+    ctx.fillText(node.name, x + gPad, y + 20);
+    const nw = ctx.measureText(node.name).width;
     setCanvasFont(ctx, FONT_DATA);
     ctx.fillStyle = color.text.tertiary;
-    const nw = ctx.measureText(node.name).width;
-    ctx.fillText(node.desktopId, x + gPad + nw + space["2"], y + 22);
+    ctx.fillText(node.desktopId, x + gPad + nw + space["2"], y + 20);
     setCanvasFont(ctx, FONT_SMALL);
-    ctx.fillStyle = color.text.secondary;
-    ctx.fillText(`${node.appName}  ${node.appPath}${node.appTarget}`, x + gPad, y + 40);
+    ctx.fillStyle = color.text.tertiary;
+    ctx.fillText(`${node.appName}  …/${node.appTarget}`, x + gPad, y + 36);
     const ghostFields = node.pinnedFields.slice(0, 3);
     for (let i = 0; i < ghostFields.length; i++) {
       const f = ghostFields[i]!;
-      const fy = y + 64 + i * 18;
+      const fy = y + 58 + i * 17;
       setCanvasFont(ctx, FONT_SMALL);
       ctx.fillStyle = color.text.tertiary;
       ctx.fillText(f.label, x + gPad, fy);
       setCanvasFont(ctx, FONT_DATA);
-      ctx.fillStyle = color.text.primary;
-      ctx.fillText(f.value, x + gPad + 64, fy);
+      ctx.fillStyle = color.text.secondary;
+      const vw = ctx.measureText(f.value).width;
+      ctx.fillText(f.value, x + w - gPad - vw, fy);
     }
     ctx.restore();
   }
@@ -959,7 +1004,7 @@ function drawNodeChip(params: {
     const nameX = x + pad + stateW + space["2"];
     const maxNameW = x + w - pad - deskW - space["2"] - nameX;
     setCanvasFont(ctx, FONT_BODY_STRONG);
-    ctx.fillStyle = color.text.primary;
+    ctx.fillStyle = color.text.secondary;
     ctx.fillText(truncateEnd(ctx, node.name, maxNameW), nameX, r1Y);
 
     if (node.queuedReason) {
@@ -971,11 +1016,35 @@ function drawNodeChip(params: {
     return;
   }
 
+  // Retired / superseded Failed chip: "× Failed, replaced by globex·2" with no buttons
+  if (node.status === "failed" && node.supersededBy) {
+    const cy = y + h / 2;
+    drawStatusGlyph(ctx, "x", x + pad + 5, cy, color.verdict.failed.fg, 11);
+    setCanvasFont(ctx, FONT_SMALL_MED);
+    ctx.fillStyle = color.verdict.failed.fg;
+    ctx.fillText("Failed", x + pad + 14, cy);
+    const failedW = 14 + ctx.measureText("Failed").width;
+
+    setCanvasFont(ctx, FONT_DATA);
+    const deskW = ctx.measureText(node.desktopId).width;
+    ctx.fillStyle = color.text.tertiary;
+    ctx.fillText(node.desktopId, x + w - pad - deskW, cy);
+
+    const repX = x + pad + failedW;
+    const maxRepW = x + w - pad - deskW - space["2"] - repX;
+    setCanvasFont(ctx, FONT_SMALL);
+    ctx.fillStyle = color.text.tertiary;
+    const repLabel = `, replaced by ${node.supersededBy}`;
+    ctx.fillText(truncateEnd(ctx, repLabel, maxRepW), repX, cy);
+    ctx.restore();
+    return;
+  }
+
   if (chipContentAlpha > 0.01) {
     ctx.save();
     ctx.globalAlpha *= chipContentAlpha;
     const cy = y + Math.min(foldHeight, h) / 2;
-    // Verified chip: state glyph + word, 8px, node name, right-aligned desktopId (or source badge on hover)
+    // Verified chip: state glyph + word, 8px, node name (muted secondary), right-aligned desktopId
     drawStatusGlyph(ctx, st.glyph, x + pad + 5, cy, st.fg, 12);
     setCanvasFont(ctx, FONT_SMALL_MED);
     ctx.fillStyle = st.fg;
@@ -983,7 +1052,7 @@ function drawNodeChip(params: {
     const stateW = 14 + ctx.measureText(st.word).width;
 
     const rightText = hovered && node.hasSensed ? sourceBadgeText(node.source) : node.desktopId;
-    const rightColor = hovered && node.hasSensed ? color.text.secondary : color.text.tertiary;
+    const rightColor = color.text.tertiary;
     setCanvasFont(ctx, FONT_DATA);
     const rightFitted = truncateEnd(ctx, rightText, 84);
     const rightW = ctx.measureText(rightFitted).width;
@@ -993,7 +1062,7 @@ function drawNodeChip(params: {
     const nameX = x + pad + stateW + space["2"];
     const maxNameW = x + w - pad - rightW - space["2"] - nameX;
     setCanvasFont(ctx, FONT_BODY_STRONG);
-    ctx.fillStyle = color.text.primary;
+    ctx.fillStyle = color.text.secondary;
     ctx.fillText(truncateEnd(ctx, node.name, maxNameW), nameX, cy);
     ctx.restore();
   }
@@ -1008,7 +1077,6 @@ function drawNodeCard(params: {
   y: number;
   w: number;
   h: number;
-  variant: CardVariant;
   selected: boolean;
   hovered: boolean;
   thumbCanvas?: HTMLCanvasElement;
@@ -1016,20 +1084,8 @@ function drawNodeCard(params: {
   reducedMotion: boolean;
   motionState: CanvasMotionState;
 }) {
-  const {
-    ctx,
-    node,
-    x,
-    y,
-    w,
-    h,
-    variant,
-    selected,
-    thumbCanvas,
-    nowMs,
-    reducedMotion,
-    motionState,
-  } = params;
+  const { ctx, node, x, y, w, h, selected, thumbCanvas, nowMs, reducedMotion, motionState } =
+    params;
   const st = statusStyleFor(node.status);
 
   // Chip starts running -> becomes card (scale 0.96 -> 1, height 40 -> h, opacity 0.25 -> 1, 160ms, origin top-left)
@@ -1087,8 +1143,8 @@ function drawNodeCard(params: {
   const innerW = w - pad * 2; // 256
   ctx.textBaseline = "middle";
 
-  // Row 1 (y 12..32 -> center 22): node name + 8 + desktopId, right-aligned glyph + state word (no pill)
-  const r1Y = y + 22;
+  // Row 1 (center y + 20): node name (brightest text.primary) + desktopId (tertiary), right-aligned glyph + state word
+  const r1Y = y + 20;
   setCanvasFont(ctx, FONT_SMALL_MED);
   const stateWordW = ctx.measureText(st.word).width;
   const stateBlockW = 14 + stateWordW;
@@ -1110,8 +1166,8 @@ function drawNodeCard(params: {
   ctx.fillStyle = color.text.tertiary;
   ctx.fillText(node.desktopId, x + pad + fittedTitleW + space["2"], r1Y);
 
-  // Row 2 (y 32..48 -> center 40): appName (small secondary) + 8 + path (dir tertiary, file primary), right-aligned source badge
-  const r2Y = y + 40;
+  // Row 2 (center y + 36): muted appName + path ("…/filename" when full path doesn't fit), right-aligned muted source badge
+  const r2Y = y + 36;
   let badgeStartX = x + w - pad;
   if (node.hasSensed) {
     const srcText = sourceBadgeText(node.source);
@@ -1119,12 +1175,14 @@ function drawNodeCard(params: {
     const srcW = ctx.measureText(srcText).width;
     badgeStartX = x + w - pad - srcW;
     ctx.fillStyle =
-      node.source === "ocr" || node.source === "pixels" ? color.text.primary : color.text.secondary;
+      node.source === "ocr" || node.source === "pixels"
+        ? color.text.secondary
+        : color.text.tertiary;
     ctx.fillText(srcText, badgeStartX, r2Y);
   }
 
   setCanvasFont(ctx, FONT_SMALL);
-  ctx.fillStyle = color.text.secondary;
+  ctx.fillStyle = color.text.tertiary;
   ctx.fillText(node.appName, x + pad, r2Y);
   const appW = ctx.measureText(node.appName).width;
 
@@ -1133,49 +1191,58 @@ function drawNodeCard(params: {
   setCanvasFont(ctx, FONT_DATA);
   const fileW = ctx.measureText(node.appTarget).width;
   const dirW = ctx.measureText(node.appPath).width;
+  const shortPrefix = "…/";
+  const shortPrefixW = ctx.measureText(shortPrefix).width;
   if (dirW + fileW <= maxPathW) {
     ctx.fillStyle = color.text.tertiary;
     ctx.fillText(node.appPath, pathX, r2Y);
-    ctx.fillStyle = color.text.primary;
+    ctx.fillStyle = color.text.secondary;
     ctx.fillText(node.appTarget, pathX + dirW, r2Y);
+  } else if (shortPrefixW + fileW <= maxPathW) {
+    ctx.fillStyle = color.text.tertiary;
+    ctx.fillText(shortPrefix, pathX, r2Y);
+    ctx.fillStyle = color.text.secondary;
+    ctx.fillText(node.appTarget, pathX + shortPrefixW, r2Y);
   } else if (fileW <= maxPathW) {
-    const availDirW = maxPathW - fileW;
-    const fittedDir = availDirW > 18 ? truncateMiddle(ctx, node.appPath, availDirW) : "";
-    const fittedDirW = fittedDir ? ctx.measureText(fittedDir).width : 0;
-    if (fittedDir) {
-      ctx.fillStyle = color.text.tertiary;
-      ctx.fillText(fittedDir, pathX, r2Y);
-    }
-    ctx.fillStyle = color.text.primary;
-    ctx.fillText(node.appTarget, pathX + fittedDirW, r2Y);
+    ctx.fillStyle = color.text.secondary;
+    ctx.fillText(node.appTarget, pathX, r2Y);
   } else {
     // Filename alone wider than slot (worst-case 49-char filename): middle-truncate cleanly inside slot
-    ctx.fillStyle = color.text.primary;
+    ctx.fillStyle = color.text.secondary;
     ctx.fillText(truncateMiddle(ctx, node.appTarget, maxPathW), pathX, r2Y);
   }
 
-  // Body (y 56..128)
-  const bodyTop = y + 56;
+  // Body
+  const bodyTop = y + 52;
   if (node.status === "failed") {
-    setCanvasFont(ctx, FONT_DATA);
+    setCanvasFont(ctx, FONT_BODY);
     ctx.fillStyle = color.verdict.failed.fg;
     const lines = wrapLines(ctx, node.causeLine ?? "Checkpoint failed", innerW, 2);
     for (let i = 0; i < lines.length; i++) {
       ctx.fillText(lines[i]!, x + pad, bodyTop + 9 + i * 18);
     }
-    // Button row at y + 104 is rendered by real DOM buttons in CanvasApp
+    // Button row at y + 96 is rendered by real DOM buttons in CanvasApp
   } else if (node.status === "hold" && node.hold) {
-    setCanvasFont(ctx, FONT_BODY_STRONG);
-    ctx.fillStyle = color.text.primary;
-    ctx.fillText("Overwrite", x + pad, bodyTop + 9);
-    setCanvasFont(ctx, FONT_DATA);
-    const dir = "~/outbox/";
-    const file = "q3-summary.xlsx";
-    const dw = ctx.measureText(dir).width;
-    ctx.fillStyle = color.text.tertiary;
-    ctx.fillText(dir, x + pad, bodyTop + 28);
-    ctx.fillStyle = color.text.primary;
-    ctx.fillText(truncateEnd(ctx, file, innerW - dw), x + pad + dw, bodyTop + 28);
+    if (node.hold.resolution === "rejected") {
+      setCanvasFont(ctx, FONT_BODY_STRONG);
+      ctx.fillStyle = color.text.primary;
+      ctx.fillText("Rejected by you", x + pad, bodyTop + 9);
+      setCanvasFont(ctx, FONT_SMALL);
+      ctx.fillStyle = color.text.secondary;
+      ctx.fillText(truncateEnd(ctx, node.hold.target, innerW), x + pad, bodyTop + 28);
+    } else {
+      setCanvasFont(ctx, FONT_BODY_STRONG);
+      ctx.fillStyle = color.text.primary;
+      ctx.fillText("Overwrite", x + pad, bodyTop + 9);
+      setCanvasFont(ctx, FONT_DATA);
+      const dir = "~/outbox/";
+      const file = "q3-summary.xlsx";
+      const dw = ctx.measureText(dir).width;
+      ctx.fillStyle = color.text.tertiary;
+      ctx.fillText(dir, x + pad, bodyTop + 28);
+      ctx.fillStyle = color.text.secondary;
+      ctx.fillText(truncateEnd(ctx, file, innerW - dw), x + pad + dw, bodyTop + 28);
+    }
   } else if (node.status === "asks") {
     setCanvasFont(ctx, FONT_BODY);
     ctx.fillStyle = color.text.primary;
@@ -1194,105 +1261,70 @@ function drawNodeCard(params: {
     ctx.fillText(node.takeover.handoffId, x + pad + hw + space["2"], bodyTop + 9);
     ctx.fillStyle = color.text.secondary;
     const counts = `${pluralCount(node.takeover.keys, "key", "keys")}, ${pluralCount(node.takeover.clicks, "click", "clicks")}`;
-    ctx.fillText(counts, x + pad, bodyTop + 29);
+    ctx.fillText(counts, x + pad, bodyTop + 28);
   } else if (thumbCanvas) {
     // Live preview thumbnail when Previews is ON in Card mode
-    ctx.drawImage(thumbCanvas, x + pad, bodyTop, 148, 72);
-    const fx = x + pad + 148 + space["2"];
-    const fw = innerW - 148 - space["2"];
+    ctx.drawImage(thumbCanvas, x + pad, bodyTop, 152, 82);
+    const fx = x + pad + 152 + space["2"];
+    const fw = innerW - 152 - space["2"];
     const fields = node.pinnedFields.slice(0, 4);
     for (let i = 0; i < fields.length; i++) {
       const f = fields[i]!;
-      const fy = bodyTop + 9 + i * 18;
+      const fy = bodyTop + 9 + i * 19;
       setCanvasFont(ctx, FONT_DATA);
-      ctx.fillStyle = color.text.primary;
+      ctx.fillStyle = color.text.secondary;
       ctx.fillText(truncateEnd(ctx, f.value, fw), fx, fy);
     }
-  } else if (variant === "lane") {
-    // Lane variant (§9): fields on one row as label/value pairs + 32-tall full-width action lane
-    let fx = x + pad;
-    const maxFx = x + w - pad;
-    for (const f of node.pinnedFields.slice(0, 3)) {
-      setCanvasFont(ctx, FONT_SMALL);
-      const lw = Math.min(48, ctx.measureText(f.label).width);
-      const lText = truncateEnd(ctx, f.label, lw);
-      setCanvasFont(ctx, FONT_DATA);
-      const vw = ctx.measureText(f.value).width;
-      if (fx + lw + 4 + vw > maxFx && fx > x + pad) break;
+  } else {
+    // Unified card: Ledger's pinned fields (up to 4, full-width label left / value right, no clipped labels)
+    // + Lane's full-width action lane underneath (latest action in full + 2 before it muted, plus deny marker)
+    const fieldChanges = motionState.valueChanges.get(node.id);
+    const fields = node.pinnedFields.slice(0, 4);
+    if (fields.length === 0) {
       setCanvasFont(ctx, FONT_SMALL);
       ctx.fillStyle = color.text.tertiary;
-      ctx.fillText(lText, fx, bodyTop + 9);
-      setCanvasFont(ctx, FONT_DATA);
-      ctx.fillStyle = color.text.primary;
-      ctx.fillText(f.value, fx + lw + 4, bodyTop + 9);
-      fx += lw + 4 + vw + space["3"];
+      ctx.fillText("No pinned fields", x + pad, bodyTop + 9);
+    } else {
+      for (let i = 0; i < fields.length; i++) {
+        const f = fields[i]!;
+        const fy = bodyTop + 8 + i * 16;
+        setCanvasFont(ctx, FONT_DATA);
+        const valW = ctx.measureText(f.value).width;
+        const valX = x + w - pad - valW;
+
+        const maxLabelW = Math.max(32, valX - (x + pad) - 10);
+        setCanvasFont(ctx, FONT_SMALL);
+        ctx.fillStyle = color.text.tertiary;
+        ctx.fillText(truncateEnd(ctx, f.label, maxLabelW), x + pad, fy);
+
+        // Value-change indicator bar: 2x10 text.secondary left of value, holds 600ms, fades 160ms
+        const changedAt = fieldChanges?.get(f.id);
+        if (changedAt !== undefined) {
+          const dt = nowMs - changedAt;
+          if (dt < 760) {
+            const barAlpha =
+              dt <= 600 ? 1 : Math.max(0, 1 - (dt - 600) / motion.duration.nodeState);
+            ctx.save();
+            ctx.globalAlpha *= barAlpha;
+            ctx.fillStyle = color.text.secondary;
+            ctx.fillRect(valX - 6, fy - 5, 2, 10);
+            ctx.restore();
+          }
+        }
+
+        setCanvasFont(ctx, FONT_DATA);
+        ctx.fillStyle = color.text.secondary;
+        ctx.fillText(f.value, valX, fy);
+      }
     }
 
-    // Full-width 32-tall action lane at y = bodyTop + 28 (y 84..116)
-    const laneY = bodyTop + 28;
-    const laneH = 32;
-    roundRectPath(ctx, x + pad, laneY, innerW, laneH, radius.control);
+    // Full-width action lane (y + 118 .. y + 172, height 54): latest action + 2 prior muted
+    const actLaneY = y + 118;
+    const actLaneH = 54;
+    roundRectPath(ctx, x + pad, actLaneY, innerW, actLaneH, radius.control);
     ctx.fillStyle = color.bg.surface3;
     ctx.fill();
 
-    const newest = node.actions.at(-1);
-    const totalActs = node.actions.length;
-    for (let i = 0; i < totalActs; i++) {
-      const frac = totalActs === 1 ? 0.12 : 0.08 + (i / (totalActs - 1)) * 0.24;
-      const tickX = x + pad + Math.round(frac * innerW);
-      ctx.fillStyle = i === totalActs - 1 ? color.text.primary : color.text.tertiary;
-      ctx.fillRect(tickX, laneY + 10, 2, 12);
-    }
-    setCanvasFont(ctx, FONT_DATA);
-    ctx.fillStyle = newest ? color.text.primary : color.text.tertiary;
-    const laneTextX = x + pad + (totalActs > 0 ? 92 : 8);
-    const laneLabel = newest ? newest.label : "No actions yet";
-    ctx.fillText(
-      truncateEnd(ctx, laneLabel, x + w - pad - 8 - laneTextX),
-      laneTextX,
-      laneY + laneH / 2,
-    );
-  } else {
-    // Ledger variant (§4 default): Fields left (124px) + 12px gap (no divider) + Actions right (120px)
-    const fieldColW = 124;
-    const fieldChanges = motionState.valueChanges.get(node.id);
-    const fields = node.pinnedFields.slice(0, 4);
-    for (let i = 0; i < fields.length; i++) {
-      const f = fields[i]!;
-      const fy = bodyTop + 9 + i * 18;
-      setCanvasFont(ctx, FONT_DATA);
-      const valW = ctx.measureText(f.value).width;
-      // Never truncate numbers/values; shrink label first and keep 8px gutter for optional change bar
-      const gutter = 8;
-      const labelSlotW = Math.max(24, Math.min(58, fieldColW - valW - gutter));
-      setCanvasFont(ctx, FONT_SMALL);
-      ctx.fillStyle = color.text.tertiary;
-      ctx.fillText(truncateEnd(ctx, f.label, labelSlotW), x + pad, fy);
-
-      const valX = x + pad + labelSlotW + gutter;
-      // Value-change indicator bar: 2x12 text.secondary left of value, holds 600ms, fades 160ms
-      const changedAt = fieldChanges?.get(f.id);
-      if (changedAt !== undefined) {
-        const dt = nowMs - changedAt;
-        if (dt < 760) {
-          const barAlpha = dt <= 600 ? 1 : Math.max(0, 1 - (dt - 600) / motion.duration.nodeState);
-          ctx.save();
-          ctx.globalAlpha *= barAlpha;
-          ctx.fillStyle = color.text.secondary;
-          ctx.fillRect(valX - 5, fy - 6, 2, 12);
-          ctx.restore();
-        }
-      }
-
-      setCanvasFont(ctx, FONT_DATA);
-      ctx.fillStyle = color.text.primary;
-      const availValW = x + pad + fieldColW - valX;
-      ctx.fillText(valW <= availValW ? f.value : truncateEnd(ctx, f.value, availValW), valX, fy);
-    }
-
-    // Actions right (120px wide, newest at top in text.primary, other two in text.secondary)
-    const actX = x + pad + fieldColW + space["3"]; // x + 148
-    const actW = 120;
     const recent = node.actions.slice(-3).reverse();
     const arrival = motionState.actionArrivals.get(node.id);
     let arrivalP = 1;
@@ -1303,48 +1335,65 @@ function drawNodeCard(params: {
       }
     }
 
-    setCanvasFont(ctx, FONT_DATA);
-    for (let i = 0; i < recent.length; i++) {
-      const act = recent[i]!;
-      const offsetY =
-        !reducedMotion && arrivalP < 1 ? (i === 0 ? (1 - arrivalP) * 6 : (1 - arrivalP) * -18) : 0;
-      const rowAlpha = i === 0 ? arrivalP : 1;
+    const actInnerX = x + pad + 8;
+    const actInnerW = innerW - 16;
+    if (recent.length === 0) {
+      setCanvasFont(ctx, FONT_SMALL);
+      ctx.fillStyle = color.text.tertiary;
+      ctx.fillText("No actions yet", actInnerX, actLaneY + actLaneH / 2);
+    } else {
       ctx.save();
-      ctx.globalAlpha *= rowAlpha;
-      ctx.fillStyle = i === 0 ? color.text.primary : color.text.secondary;
-      ctx.fillText(truncateEnd(ctx, act.label, actW), actX, bodyTop + 9 + i * 18 + offsetY);
-      ctx.restore();
-    }
-
-    // 4th row fading out over 100ms
-    if (arrival?.droppedLabel) {
-      const dt = nowMs - arrival.atMs;
-      if (dt < motion.duration.rowFade) {
+      ctx.beginPath();
+      roundRectPath(ctx, x + pad, actLaneY, innerW, actLaneH, radius.control);
+      ctx.clip();
+      for (let i = 0; i < recent.length; i++) {
+        const act = recent[i]!;
+        const offsetY =
+          !reducedMotion && arrivalP < 1
+            ? i === 0
+              ? (1 - arrivalP) * 5
+              : (1 - arrivalP) * -16
+            : 0;
+        const rowAlpha = i === 0 ? arrivalP : 1;
+        const ry = actLaneY + 11 + i * 16 + offsetY;
         ctx.save();
-        ctx.globalAlpha *= 1 - dt / motion.duration.rowFade;
-        ctx.fillStyle = color.text.secondary;
-        ctx.fillText(truncateEnd(ctx, arrival.droppedLabel, actW), actX, bodyTop + 9 + 3 * 18);
+        ctx.globalAlpha *= rowAlpha;
+
+        let maxLabelW = actInnerW;
+        if (act.policy === "deny") {
+          setCanvasFont(ctx, FONT_SMALL_MED);
+          const denyTag = "⊘ deny";
+          const denyW = ctx.measureText(denyTag).width;
+          ctx.fillStyle = color.text.primary;
+          ctx.fillText(denyTag, actInnerX + actInnerW - denyW, ry);
+          maxLabelW = Math.max(24, actInnerW - denyW - 8);
+        }
+
+        setCanvasFont(ctx, i === 0 ? FONT_DATA : FONT_SMALL);
+        ctx.fillStyle = i === 0 ? color.text.secondary : color.text.tertiary;
+        ctx.fillText(truncateEnd(ctx, act.label, maxLabelW), actInnerX, ry);
         ctx.restore();
       }
+      ctx.restore();
     }
   }
 
-  // Checkpoint lane (y 140..156 -> line at y + 148)
-  const laneY = y + 148;
+  // Ticks + Checkpoint lane underneath (y + h - 14)
+  const laneY = y + h - 14;
   ctx.fillStyle = color.border.default;
   ctx.fillRect(x + pad, laneY, innerW, 1);
 
-  // Small 4x8 ticks on the lane in text.tertiary, placed clear of checkpoint beads and labels
+  // Small 3x8 ticks on the lane in text.tertiary, placed clear of checkpoint beads and labels
   const cpCount = node.checkpoints.length;
   if (node.actions.length > 0) {
     ctx.fillStyle = color.text.tertiary;
-    const count = Math.min(5, node.actions.length);
+    const count = Math.min(6, node.actions.length);
     const spanStart = x + pad + 44;
     const spanEnd = cpCount > 1 ? x + pad + 114 : x + w - pad - 12;
     const span = Math.max(16, spanEnd - spanStart);
     for (let i = 0; i < count; i++) {
       const tickX = Math.round(spanStart + ((i + 0.5) / count) * span);
-      ctx.fillRect(tickX, laneY - 4, 4, 8);
+      ctx.fillRect(tickX, laneY - 4, 3, 8);
     }
   }
 
@@ -1370,7 +1419,7 @@ function drawNodeCard(params: {
       ctx.arc(bx, laneY, 4.25, 0, Math.PI * 2);
       ctx.fillStyle = color.bg.surface2;
       ctx.fill();
-      ctx.strokeStyle = cp.status === "running" ? color.text.primary : color.text.tertiary;
+      ctx.strokeStyle = cp.status === "running" ? color.text.secondary : color.text.tertiary;
       ctx.lineWidth = 1.5;
       ctx.stroke();
     }
