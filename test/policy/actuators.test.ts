@@ -102,6 +102,8 @@ const IMPLEMENTATIONS: Record<string, string> = {
   "src/win/calc-adapter.ts": "implements AppAdapter",
   "src/faults/arm.ts": "AppAdapter decorator (fault injection) around an AppAdapter",
   "src/faults/security/agent.ts": "AppAdapter decorator (security suite) around an AppAdapter",
+  "src/faults/injection/harness.ts":
+    "AppAdapter decorator (#901 host action trace) around the adapter the agent is given (the policed one in B+O)",
   "src/integration/trial.ts": "AppAdapter decorator inside the trial runner",
   "src/discovery/mock-desktop.ts": "implements DesktopTransport",
   "src/discovery/runtime-transport.ts": "implements DesktopTransport",
