@@ -47,10 +47,12 @@
  * `test/capability/analysis-guard.test.ts`, is a tripwire for the forms it lists, not a proof.
  * It parses this source and records, with identifier escapes resolved: the text of every member
  * read written as a property or element access (also inside an instantiation expression) or as
- * a destructuring declaration; for a module-level name that is not a string or number constant
- * or a call to one of its functions, and for a name that is neither local nor module-level (a
- * built-in such as `Object`), only the distinct shapes of its uses, not counted and not by
- * function: `Name.member`, `Name(…)` with the arguments dropped, `callee(Name)`,
+ * a destructuring declaration; each written name resolved to its declaration by scope (the
+ * TypeScript checker's symbol resolution over this source alone), for a module-level name that
+ * is not a string or number constant or a call to one of its functions, and for a free name (one
+ * that no enclosing scope declares: a built-in such as `Object`, or an outside name spelled like
+ * another function's parameter or local), only the distinct shapes of its uses, not counted and
+ * not by function: `Name.member`, `Name(…)` with the arguments dropped, `callee(Name)`,
  * `for (… of Name)`, or otherwise the kind of its parent node; every function's parameters and
  * local declarations, and of its nested functions only the function declarations and named
  * function expressions (an arrow function or an anonymous function expression is not listed,

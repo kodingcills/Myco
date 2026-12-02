@@ -113,8 +113,11 @@ export interface BenchmarkArmRow {
     readonly startSpacingMs?: number | null;
   };
   /**
-   * The trial VM snapshot the trial reset onto (#770): written by the pilot runner on every
-   * row (R1 pilot and corrections A/B arms). Absent on rows from other runners.
+   * The plan's trial snapshot (#770), written by the pilot runner on every row (R1 pilot and
+   * corrections A/B arms). On a live row it is the snapshot the trial's VM reset restored. A
+   * simulated dry run resets no VM: its rows still record the plan's snapshot, which then says
+   * nothing about any VM (#785 nit 1). Absent on rows from other runners. Checked against the
+   * arm config's snapshot when one is given (`CheckOptions.trialSnapshot`, #785 F4).
    */
   readonly trialSnapshot?: string;
   /** Only on rows from an experiment run (the corrections A/B); such rows are never evidence. */
@@ -294,6 +297,14 @@ export interface CheckOptions {
    * operator typed.
    */
   readonly bindTaskSet?: boolean;
+  /**
+   * The arm config's `trialSnapshot` (#785 F4; the CLI's `--run-config`). When given, every
+   * arm row must record exactly this snapshot: a row with none, or with another, is refused
+   * (`trialSnapshotRowsError`), so rows exported from a run on another base cannot be checked
+   * as this plan's. Under `evidence: true`, rows that record a snapshot need this option: they
+   * are never evidence unchecked.
+   */
+  readonly trialSnapshot?: string;
 }
 
 /**
@@ -336,6 +347,27 @@ export function plumbingRowsError(rows: readonly unknown[]): string | null {
   if (marked.length === 0) return null;
   const keys = marked.slice(0, 5).map((r) => String(r.trialKey));
   return `${marked.length} plumbing-check row(s) (${keys.join(", ")}${marked.length > 5 ? ", ..." : ""}): a plumbing check is never evidence and never cited as a number`;
+}
+
+/**
+ * The rows that did not record `planSnapshot`, the arm config's trial snapshot (#785 F4): a
+ * row with no `trialSnapshot` or with another one. The input is read raw (own keys, exact
+ * string), so a schema-invalid row is counted too. Null when every row recorded it.
+ */
+export function trialSnapshotRowsError(
+  rows: readonly unknown[],
+  planSnapshot: string,
+): string | null {
+  const off = rows.filter((r) => {
+    if (r === null || typeof r !== "object") return true;
+    const rec = r as { trialSnapshot?: unknown };
+    return !Object.hasOwn(rec, "trialSnapshot") || rec.trialSnapshot !== planSnapshot;
+  }) as ({ trialKey?: unknown; trialSnapshot?: unknown } | null)[];
+  if (off.length === 0) return null;
+  const shown = off
+    .slice(0, 5)
+    .map((r) => `${String(r?.trialKey)}: ${JSON.stringify(r?.trialSnapshot ?? null)}`);
+  return `${off.length} row(s) not recorded on the arm config's trial snapshot ${planSnapshot} (${shown.join(", ")}${off.length > 5 ? ", ..." : ""})`;
 }
 
 /**
@@ -569,6 +601,11 @@ export function checkBenchmark(
   // #756: plumbing-check rows are never evidence and never cited as numbers, in any mode.
   const plumbingRows = plumbingRowsError(armInput);
   if (plumbingRows !== null) errors.push(plumbingRows);
+  // #785 F4: with the arm config's snapshot, every row must have recorded exactly it.
+  if (options.trialSnapshot !== undefined) {
+    const offPlan = trialSnapshotRowsError(armInput, options.trialSnapshot);
+    if (offPlan !== null) errors.push(offPlan);
+  }
   if (armInput.length === 0) errors.push("arm ledger is empty");
   if (options.evidence === true) {
     const unproven = armRows.filter((r) => !EVIDENCE_PLANNERS.has(r.plannerModelId));
@@ -582,6 +619,15 @@ export function checkBenchmark(
     if (corrected !== null) errors.push(corrected);
     const experimental = experimentRowsError(armRows);
     if (experimental !== null) errors.push(experimental);
+    // #785 F4: a row that records a trial snapshot (the pilot runner's) is evidence only when
+    // checked against its arm config's snapshot; without one the check cannot tell its base.
+    if (options.trialSnapshot === undefined) {
+      const recorded = armRows.filter((r) => r.trialSnapshot !== undefined);
+      if (recorded.length > 0)
+        errors.push(
+          `${recorded.length} row(s) record a trialSnapshot (${recorded[0]?.trialKey}), but no arm config's snapshot was given to check them against (--run-config): never evidence unchecked`,
+        );
+    }
   }
   // #588: checkpoint-on trials, never R1 or A/B evidence.
   if (options.evidence === true || options.bindTaskSet === true) {
