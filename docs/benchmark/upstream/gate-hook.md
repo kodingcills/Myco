@@ -89,7 +89,7 @@ The pinned runner constructs `AnthropicAgent` inline and passes it straight to
 changing upstream code. This repository vendors and modifies no upstream code. The change
 is therefore recorded as a patch,
 [`src/gate-hooks/osworld/run_multienv_claude.gate.patch`](../../../src/gate-hooks/osworld/run_multienv_claude.gate.patch),
-to be applied to a pinned checkout only when a run is approved. It makes six changes to
+to be applied to a pinned checkout only when a run is approved. It makes seven changes to
 `scripts/python/run_multienv_claude.py`:
 
 0. **Provider choice.** `--provider_name` also accepts `myco-fleet`, the Myco Linux fleet
@@ -132,6 +132,15 @@ to be applied to a pinned checkout only when a run is approved. It makes six cha
    caller gives (`Session.request`) and the prepared request (`Session.send`), so it judges
    the exact URL `requests` sends, for the first hop and every redirect hop. The task JSONs on disk are not edited. The gate and the hook never see the
    pin; this change is independent of them.
+6. **AWS image lookup only on `aws` (#1117).** Upstream's `run_env_tasks` imports
+   `IMAGE_ID_MAP` from `desktop_env.providers.aws.manager` and looks up an AMI for every
+   provider. That module calls `dotenv.load_dotenv()` and raises without `AWS_REGION`,
+   `AWS_SUBNET_ID` and `AWS_SECURITY_GROUP_ID`, so every `myco-fleet` trial died there. The
+   patch runs the import and the lookup only when `--provider_name` is `aws`; any other
+   provider gets `DesktopEnv`'s default snapshot name, `init_state`. On `myco-fleet` nothing
+   under `desktop_env.providers.aws` is imported. Against a fresh pinned clone, the test drives
+   the patched `run_env_tasks` with `--provider_name myco-fleet` and no AWS variables, and
+   asserts no such import is attempted (`test/benchmark/upstream-r1-grade.test.ts`).
 
 The paid client cannot be reached, failing closed (ruling (a)):
 
@@ -232,7 +241,7 @@ route that runs a command on the desktop.
 Nothing else changes: not the environment, not the controller, not the loop, not the
 evaluator. All arms run this same patched runner. The patched runner's SHA-256 is pinned
 (`OSWORLD_HARNESS.patchedAgentRunnerSha256`,
-`89f3bf5b7073b37a3c8afe4fdab8247d6bf99b0a3c7118302aa2fb257d2c4070`), and the R1 grader refuses a
+`b9a76b52896ee4f09ed22472f4b42ef01380f4a9a9e9a4b47ed45bf68a825430`), and the R1 grader refuses a
 run whose recorded runner digest is anything else. The CI job checks that the patch applies to
 a fresh pinned clone and produces exactly that digest (`test/benchmark/upstream-r1-grade.test.ts`).
 

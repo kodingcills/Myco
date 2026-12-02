@@ -4,10 +4,12 @@
 # runs the test file that pins it (with a time limit, so no kill by hang), expects a FAILURE,
 # and restores the file. Exits 1 if any mutant survives or any file is left modified.
 #
-#   bash scripts/upstream-mutation-proof.sh [--r3-only]
+#   MYCO_UPSTREAM_OSWORLD=<checkout at the pin> bash scripts/upstream-mutation-proof.sh [--r3-only]
 #
 # Runs on the synthetic upstream tree, the committed manifests and scripted fakes only (no
-# network, no upstream checkout, no VM, standard-library Python).
+# network, no VM, standard-library Python). One mutant (AW1, #1117) also needs the OSWorld
+# checkout at the pin that CI's upstream evaluators job clones; without it, AW1 is not run and
+# the script fails.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -680,6 +682,20 @@ run_mutant MP4-plan-accepts-other-model "$PL" '  else if (input.modelId !== R1_M
 run_mutant MP5-check-accepts-other-model "$PL" 'if (manifest.modelId !== R1_MODEL.id) errors.push("MODEL_NOT_PREREGISTERED");' '' "$TPL"
 run_mutant MP6-cli-default-not-the-r1-model scripts/osworld-plumbing.ts 'option(rest, "--model") ?? R1_MODEL.id' 'option(rest, "--model") ?? ""' "$TPL"
 run_mutant MP7-launcher-accepts-other-model "$L" 'if (opts.model !== R1_MODEL.id) throw new LaunchError("MODEL_NOT_PREREGISTERED");' '' "$TL"
+
+# #1117: the runner patch imports the AWS provider only on --provider_name aws. The test drives
+# the patched run_env_tasks from a checkout at the pin, so this mutant needs MYCO_UPSTREAM_OSWORLD
+# (as CI's upstream evaluators job sets it). Without one it is not run, and counts as a survivor.
+GP=src/gate-hooks/osworld/run_multienv_claude.gate.patch
+if [ -n "${MYCO_UPSTREAM_OSWORLD:-}" ]; then
+  run_mutant AW1-patch-imports-aws-on-every-provider "$GP" '+        if args.provider_name == "aws":  # Myco (#1117): no other provider imports desktop_env.providers.aws
++            from desktop_env.providers.aws.manager import IMAGE_ID_MAP' '+        from desktop_env.providers.aws.manager import IMAGE_ID_MAP  # mutant: unconditional again
++        if args.provider_name == "aws":  # Myco (#1117): no other provider imports desktop_env.providers.aws' "$TR" "#1117" "expected \[ 'desktop_env\.providers\.aws\.manager' \] to deeply equal \[\]"
+else
+  mutants=$((mutants + 1))
+  echo "AW1-patch-imports-aws-on-every-provider: NOT RUN: needs MYCO_UPSTREAM_OSWORLD (an OSWorld checkout at the pin)"
+  survived=1
+fi
 fi
 
 echo "R3 launcher controls"
