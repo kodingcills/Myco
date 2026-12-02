@@ -114,6 +114,14 @@ effect, with this trial's arm, task id, run id and its place in the episode. ``w
 persist ends the episode as a harness fault (``DecisionNotRecorded``). The recorder that writes
 the run directory is src/osworld-route/myco_run_record.py; this file does no file access.
 
+Capture (#1092): in arm ``gate-before-done`` every DONE first captures the desktop's persisted
+state into the gate's evidence location, then asks the gate. ``wrap_agent`` binds the runner
+patch's ``GuestProfile`` to this one trial, with the evidence root of this trial's own gate
+command, and ``DoneGate`` refuses arm ``gate-before-done`` without a capture (and any other arm
+with one). A capture that fails ends the episode as a harness fault (``StateNotCaptured``), with
+no gate call and no decision. The capture is src/osworld-route/myco_profile_capture.py; this file
+does no file access.
+
 Wiring: the pinned runner constructs ``AnthropicAgent`` inline. The documented runner patch
 (``docs/benchmark/upstream/gate-hook.md``, "Patch surface") removes that construction, its
 import and the runner's paid API sample call, builds the $0 route from its route file instead,
@@ -146,6 +154,18 @@ STOCK_AGENT_REFUSED = ("STOCK_AGENT_REFUSED: the R1 public path runs only the $0
                        "Code route (lead ruling (a), #954)")
 RECORDER_REQUIRED = ("every arm needs the run's decision recorder: DONE decisions are persisted "
                      "in the run directory (#954)")
+# #1092: arm gate-before-done captures the desktop's persisted state into the gate's evidence
+# location on every DONE, before the gate is asked; no capture, no episode.
+CAPTURE_REQUIRED = ("arm gate-before-done needs the trial's state capture: the gate decides "
+                    "from the desktop's persisted state, captured on each DONE (#1092)")
+EVIDENCE_ROOT_FLAG = "--evidence-root"
+EVIDENCE_ROOT_REQUIRED = ("arm gate-before-done needs exactly one --evidence-root <absolute dir> "
+                          "in the gate server command: the capture writes where the gate reads "
+                          "(#1092)")
+# A "." or ".." segment: the gate resolves its root lexically, the capture's OS after links, so
+# the two could name different folders; refused before any episode starts.
+EVIDENCE_ROOT_NOT_PLAIN = ("EVIDENCE_ROOT_NOT_PLAIN: the gate command's --evidence-root has a "
+                           "'.' or '..' segment (#1092)")
 
 # One DONE check's time allowance, the same in every checking arm.
 CHECK_TIMEOUT_S = 120
@@ -420,6 +440,12 @@ class GateError(Exception):
 class DecisionNotRecorded(Exception):
     """The run's recorder could not persist a DONE decision (#954). A harness fault: it ends
     the episode with no result, so it is never an agent outcome and never an acceptance."""
+
+
+class StateNotCaptured(Exception):
+    """The trial's state capture failed before the gate was asked (#1092). A harness fault: it
+    ends the episode with no result and no decision, so it is never an agent outcome and never
+    an acceptance."""
 
 
 # The probe process (B2). Lead exception ruling 2026-11-29T00:19Z put it in a separate process;
@@ -896,14 +922,18 @@ class DoneGate:
     """Wraps the runner's agent. Only DONE handling differs between arms."""
 
     def __init__(self, agent, arm, gate=None, task_id=None, run_id=None, feedback=None,
-                 controller=None, clock=time.monotonic, recorder=None):
+                 controller=None, clock=time.monotonic, recorder=None, capture=None):
         if arm not in RUNNER_ARMS:
             raise ValueError("unknown arm: %r" % (arm,))
         if arm == "gate-before-done":
             if gate is None or not task_id or not run_id:
                 raise ValueError("arm gate-before-done needs a gate, a task id and a run id")
+            if not callable(capture):
+                raise ValueError(CAPTURE_REQUIRED)
         elif gate is not None:
             raise ValueError("arm %s takes no gate" % arm)
+        elif capture is not None:
+            raise ValueError("arm %s takes no state capture" % arm)
         if arm in SELF_CHECK_ARMS:
             if not isinstance(controller, ControllerHandle):
                 raise ValueError("arm %s needs a ControllerHandle" % arm)
@@ -923,6 +953,7 @@ class DoneGate:
         self.feedback = feedback or append_user_message
         self.clock = clock
         self.recorder = recorder
+        self.capture = capture
         self.started = clock()
         self.decisions = []
         self._pending = None
@@ -951,6 +982,7 @@ class DoneGate:
                 out.append(action)
                 continue
             if self.arm == "gate-before-done":
+                self._capture()
                 accepted, verdict, codes = self._check(response)
                 self._decide({"verdict": verdict, "accepted": accepted, "reasonCodes": codes})
                 pending = feedback_text(verdict, codes)
@@ -985,6 +1017,20 @@ class DoneGate:
             self.recorder(entry)
         except Exception as exc:  # noqa: BLE001 - any recorder failure is a harness fault
             raise DecisionNotRecorded("DECISION_NOT_RECORDED") from exc
+
+    def _capture(self):
+        """Capture this trial's persisted state into the gate's evidence location (#1092).
+
+        Runs on every DONE in arm gate-before-done, before the gate is asked, so the gate reads
+        the state as it is at this DONE. The capture lives outside this file, which does no
+        file access. If it fails, the episode stops here with ``StateNotCaptured``: a harness
+        fault, with no gate call and no decision, never an outcome and never an acceptance.
+        """
+        try:
+            self.capture({"taskId": self.task_id, "runId": self.run_id,
+                          "seq": len(self.decisions) + 1})
+        except Exception as exc:  # noqa: BLE001 - any capture failure is a harness fault
+            raise StateNotCaptured("STATE_NOT_CAPTURED") from exc
 
     def _check(self, response):
         try:
@@ -1069,7 +1115,24 @@ class StdioGateClient:
         raise GateError("GATE_NO_REPLY")
 
 
-def wrap_agent(agent, arm, gate_argv=None, task_id=None, run_id=None, controller=None):
+def gate_evidence_root(argv):
+    """The evidence root the operator's (trial-bound) gate command reads: its one
+    ``--evidence-root`` value, absolute. Anything else raises ``EVIDENCE_ROOT_REQUIRED``; a
+    value with a ``.`` or ``..`` segment raises ``EVIDENCE_ROOT_NOT_PLAIN``."""
+    flags = [i for i, a in enumerate(argv) if a == EVIDENCE_ROOT_FLAG]
+    if (len(flags) != 1 or flags[0] + 1 >= len(argv)
+            or any(a.startswith(EVIDENCE_ROOT_FLAG + "=") for a in argv)):
+        raise ValueError(EVIDENCE_ROOT_REQUIRED)
+    root = argv[flags[0] + 1]
+    if not root.startswith("/") or root.startswith("//"):
+        raise ValueError(EVIDENCE_ROOT_REQUIRED)
+    if any(seg in (".", "..") for seg in root.split("/")):
+        raise ValueError(EVIDENCE_ROOT_NOT_PLAIN)
+    return root
+
+
+def wrap_agent(agent, arm, gate_argv=None, task_id=None, run_id=None, controller=None,
+               profile=None):
     """Entry point for the runner patch, called once per task (the gate is bound to one trial).
 
     ``gate_argv`` is the operator's server command; ``{taskId}`` and ``{runId}`` in it are
@@ -1086,20 +1149,30 @@ def wrap_agent(agent, arm, gate_argv=None, task_id=None, run_id=None, controller
     ``myco_bind_trial(task_id, run_id)`` binds it to this one trial and returns the run's
     decision recorder (src/osworld-route/myco_claude_code_agent.py does). No recorder, no
     episode. The recorder lives outside this file, which does no file access.
+
+    ``profile`` is the ``GuestProfile`` the patch builds (src/osworld-route/
+    myco_profile_capture.py, #1092). Only arm gate-before-done keeps it: it is bound to this
+    trial with the evidence root of this trial's own gate command (``gate_evidence_root``), and
+    the bound capture runs on every DONE before the gate is asked. No capture, no episode.
     """
     bind = getattr(agent, "myco_bind_trial", None)
     if getattr(type(agent), "myco_model_route", None) != MODEL_ROUTE or not callable(bind):
         raise ValueError(STOCK_AGENT_REFUSED)
     gate = None
+    capture = None
     if arm == "gate-before-done":
         if not gate_argv:
             raise ValueError("arm gate-before-done needs the gate server command")
-        gate = StdioGateClient(
-            [a.replace("{taskId}", task_id or "").replace("{runId}", run_id or "") for a in gate_argv]
-        )
+        argv = [a.replace("{taskId}", task_id or "").replace("{runId}", run_id or "")
+                for a in gate_argv]
+        evidence_root = gate_evidence_root(argv)
+        if profile is None:
+            raise ValueError(CAPTURE_REQUIRED)
+        capture = profile.bind(task_id, run_id, evidence_root)
+        gate = StdioGateClient(argv)
     if arm not in SELF_CHECK_ARMS:
         controller = None
     # DoneGate refuses a missing or non-callable recorder (RECORDER_REQUIRED): no episode starts.
     recorder = bind(task_id, run_id)
     return DoneGate(agent, arm, gate=gate, task_id=task_id, run_id=run_id, controller=controller,
-                    recorder=recorder)
+                    recorder=recorder, capture=capture)

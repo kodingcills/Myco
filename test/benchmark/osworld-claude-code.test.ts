@@ -1176,10 +1176,11 @@ describe("the route is independent of the evaluator and the gate (#954)", () => 
   const FORBIDDEN =
     /desktop_env|evaluat|result\.txt|\bgold\b|cache_dir|task_config|evaluation_examples|oracle|myco_done_gate|import\s+mm_agents|anthropic\s+import|requests|urllib|http\.client/;
 
-  it("has the three route files", () => {
+  it("has the four route files (#1092 adds the arm (b) state capture)", () => {
     expect(files.sort()).toEqual([
       "myco_claude_code_agent.py",
       "myco_osworld_shim.py",
+      "myco_profile_capture.py",
       "myco_run_record.py",
     ]);
   });
