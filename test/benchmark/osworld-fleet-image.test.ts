@@ -30,9 +30,10 @@ const IMAGE = process.env.MYCO_FLEET_SMOKE_IMAGE ?? "";
 const REQUIRED = process.env.MYCO_FLEET_SMOKE_REQUIRED === "1";
 /** The stated time: from `docker run` to both routes answering. The issue's smoke gave up at 125 s. */
 const CONTROLLER_DEADLINE_S = 90;
+const DOCKER_TIMEOUT_MS = 60_000;
 const NAME = `myco-fleet-smoke-${randomBytes(6).toString("hex")}`;
 
-const docker = (args: string[], timeoutMs = 60_000) => {
+const docker = (args: string[], timeoutMs = DOCKER_TIMEOUT_MS) => {
   const r = spawnSync("docker", args, { encoding: "utf8", timeout: timeoutMs });
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 };
@@ -129,21 +130,27 @@ describe.runIf(Boolean(IMAGE) || REQUIRED)(
       if (started) docker(["rm", "-f", NAME]);
     });
 
-    it("the image ships ~/.Xauthority empty, owned by user, mode 0600 (no cookie baked in)", () => {
-      expect(IMAGE, "MYCO_FLEET_SMOKE_IMAGE must name the image CI just built").not.toBe("");
-      const r = docker([
-        "run",
-        "--rm",
-        "--entrypoint",
-        "stat",
-        IMAGE,
-        "-c",
-        "%s:%U:%G:%a",
-        "/home/user/.Xauthority",
-      ]);
-      expect(r.stderr).toBe("");
-      expect(r.stdout.trim()).toBe("0:user:user:600");
-    });
+    // The first docker run exceeded Vitest's default 5 s in CI. Let Docker's timeout fire first.
+    it(
+      "the image ships ~/.Xauthority empty, owned by user, mode 0600 (no cookie baked in)",
+      () => {
+        expect(IMAGE, "MYCO_FLEET_SMOKE_IMAGE must name the image CI just built").not.toBe("");
+        const r = docker([
+          "run",
+          "--rm",
+          "--entrypoint",
+          "stat",
+          IMAGE,
+          "-c",
+          "%s:%U:%G:%a",
+          "/home/user/.Xauthority",
+        ]);
+        expect(r.status, r.stderr).toBe(0);
+        expect(r.stderr).toBe("");
+        expect(r.stdout.trim()).toBe("0:user:user:600");
+      },
+      DOCKER_TIMEOUT_MS + 5_000,
+    );
 
     it(
       `from docker run, GET /screenshot (1920x1080 PNG) and GET /accessibility (AT-SPI tree) answer within ${CONTROLLER_DEADLINE_S} s`,
