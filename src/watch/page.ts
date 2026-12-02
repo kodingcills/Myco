@@ -17,7 +17,9 @@
  * `MOCK · NOT EVIDENCE`. It comes off only when both marks say real: the state names the run in
  * `realRuns`, and that run's `/timeline` has arrived and says `mock: false`. Neither mark alone
  * is enough. With no timeline for the shown run (still loading, aborted, a non-2xx answer, or
- * just after a run switch) the watermark stays on, whatever the state says.
+ * just after a run switch) the watermark stays on, whatever the state says. The held timeline
+ * is dropped on a run switch and on a failed refresh (#824 NB2), so a stale `mock: false`
+ * from an earlier view can never keep it off.
  */
 
 export const PAGE_HTML = `<!doctype html>
@@ -135,17 +137,40 @@ export const PAGE_JS = `"use strict";
   }
   var timeline = null;
   var timelineKey = "";
+  // Numbers every /timeline request. A key can come back into use (run-p, run-q, run-p), so
+  // only the request number says which request is the latest (#849 B1).
+  var timelineReq = 0;
   function loadTimeline() {
+    // A held timeline is only ever the shown run's: on a run switch it is dropped, so a run
+    // seen earlier is never shown from its old view when it is selected again (#824 NB2).
+    if (timeline !== null && timeline.runId !== selected) timeline = null;
     var info = runInfo();
     if (!info) { timeline = null; timelineKey = ""; return; }
     var key = selected + "|" + info.frames + "|" + state.events.length;
     if (key === timelineKey) return;
     timelineKey = key;
     var want = selected;
+    var req = ++timelineReq;
+    // An answer is used only while its request is the latest one sent: a superseded request's
+    // late answer (say an older request's mock: false arriving after a newer one with the same
+    // key answered or failed) is ignored, never shown.
+    var stale = function () { return req !== timelineReq || want !== selected; };
+    // A failed refresh (non-2xx, unreadable, aborted, or not this run's) drops the held
+    // timeline too, so an earlier mock: false never keeps the watermark off; the next state
+    // tries again.
+    var failed = function () {
+      if (stale()) return;
+      timeline = null;
+      timelineKey = "";
+      renderFrame();
+    };
     fetch("/timeline/" + encodeURIComponent(want), { method: "GET", credentials: "omit" })
       .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (t) { if (t && t.runId === want && want === selected) { timeline = t; renderFrame(); } })
-      .catch(function () { /* keep the last timeline */ });
+      .then(function (t) {
+        if (stale()) return;
+        if (t && t.runId === want) { timeline = t; renderFrame(); } else failed();
+      })
+      .catch(failed);
   }
   function currentTimeline() { return timeline && timeline.runId === selected ? timeline : null; }
   function renderWatermark() {
