@@ -42,6 +42,7 @@ import {
   OSWORLD_HARNESS,
   OSWORLD_HF_ASSETS,
   OSWORLD_PIN,
+  OSWORLD_ROUTE_MODULES,
 } from "../../src/benchmark/upstream/pins.ts";
 import { ROUTE_FILE } from "../../src/benchmark/upstream/plumbing.ts";
 import { R1_MODEL } from "../../src/benchmark/upstream/prereg.ts";
@@ -51,6 +52,7 @@ import {
   gradeR1Run,
   IMPORT_LAYOUT,
   importSurfaceSha256,
+  ROUTE_MODULES,
   RUN_RESULTS_DIR,
   RUN_STAMP_FILE,
   RUN_STAMP_SCHEMA,
@@ -99,12 +101,16 @@ function fakeCheckout(): string {
   return d;
 }
 
-/** A synthetic extra module the caller has staged (stands in for the DONE hook's module). */
-const HOOK_DIR = mkdtempSync(join(tmpdir(), "r1-launch-hook-"));
-dirs.push(HOOK_DIR);
-const HOOK = join(HOOK_DIR, "myco_done_gate.py");
-writeFileSync(HOOK, "# synthetic hook module\n");
-const HOOK_SHA = sha256Hex("# synthetic hook module\n");
+/**
+ * The extra modules every launch stages: the committed route, DONE hook and capture modules,
+ * each held to its pin (#1103, `OSWORLD_ROUTE_MODULES`).
+ */
+const HOOK_REL = "src/gate-hooks/osworld/myco_done_gate.py";
+const HOOK = join(ROOT, HOOK_REL);
+const ROUTE_PATHS = Object.keys(OSWORLD_ROUTE_MODULES).map((rel) => join(ROOT, rel));
+const ROUTE_STAGED = Object.fromEntries(
+  Object.entries(ROUTE_MODULES).map(([name, pin]) => [name, pin.sha256]),
+);
 
 const launchOpts = (osworldDir: string, resultsRoot: string, over: Partial<R1TrialLaunch> = {}) =>
   ({
@@ -117,7 +123,7 @@ const launchOpts = (osworldDir: string, resultsRoot: string, over: Partial<R1Tri
     model: MODEL,
     maxSteps: 50,
     imageRef: IMAGE_REF,
-    extraModules: [HOOK],
+    extraModules: ROUTE_PATHS,
     route: { claudeCommand: CLAUDE },
     ...over,
   }) satisfies R1TrialLaunch;
@@ -184,7 +190,7 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
       staged: {
         "myco_fleet_provider.py": MYCO_FLEET.files[MYCO_FLEET.adapter],
         "hf_asset_pin.py": OSWORLD_HF_ASSETS.moduleSha256,
-        "myco_done_gate.py": HOOK_SHA,
+        ...ROUTE_STAGED,
       },
       checkout: Object.fromEntries(
         Object.keys(OSWORLD_HARNESS.files).map((rel) => [rel, sha256Hex(`synthetic ${rel}\n`)]),
@@ -276,7 +282,6 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
       runId: out.runId,
       taskId: "task-1",
       registeredImageDigest: REGISTERED,
-      extraModules: { "myco_done_gate.py": HOOK_SHA },
     };
     const g = gradeR1Run(out.runDir, expected);
     expect(g.status).toBe("ungradable");
@@ -286,16 +291,11 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
     expect(g.codes[0]).toBe("IMPORT_SURFACE_MODIFIED");
     expect(g.codes.length).toBeGreaterThan(1);
     expect(g.codes.slice(1).every((c) => c.startsWith("HARNESS_FILE_MODIFIED:"))).toBe(true);
-    // A staged module the caller did not expect, or expected with other bytes, is refused.
-    const { extraModules: _hook, ...noHook } = expected;
-    expect(gradeR1Run(out.runDir, noHook).codes.slice(0, 2)).toEqual([
-      "IMPORT_STAGED_UNEXPECTED:myco_done_gate.py",
-      "IMPORT_SURFACE_MODIFIED",
-    ]);
-    expect(
-      gradeR1Run(out.runDir, { ...expected, extraModules: { "myco_done_gate.py": "0".repeat(64) } })
-        .codes[0],
-    ).toBe("IMPORT_STAGED_MODIFIED:myco_done_gate.py");
+    // #1103: the staged route modules are graded against their pins only. A module digest a
+    // caller supplies changes nothing, and the stamp binds the route file the launcher wrote.
+    const callerSays = { ...expected, extraModules: { "myco_done_gate.py": "0".repeat(64) } };
+    expect(gradeR1Run(out.runDir, callerSays as typeof expected).codes).toEqual(g.codes);
+    expect(out.stamp.routeSha256).toBe(sha256Hex(readFileSync(join(out.runDir, ROUTE_FILE))));
   });
 
   it("refuses to launch, before the runner starts, on a reused run directory, a checkout off the pin, a task outside OSWorld's list, an unpinned image or an unregistered arm", () => {
@@ -401,6 +401,8 @@ function pinnedRun(
     checkout: unknown;
   };
   opts.imports?.(imports);
+  const route = `${JSON.stringify({ synthetic: "route", runDir })}\n`;
+  writeFileSync(join(runDir, ROUTE_FILE), route);
   const unsigned = {
     schema: RUN_STAMP_SCHEMA,
     runId,
@@ -409,6 +411,7 @@ function pinnedRun(
     resultTxt: resultTxtPath(MODEL, "libreoffice_calc", taskId),
     harness,
     imports,
+    routeSha256: sha256Hex(route),
   } as unknown as Omit<RunStamp, "sha256">;
   const stamp: RunStamp = { ...unsigned, sha256: runStampSha256(unsigned) };
   writeFileSync(join(runDir, RUN_STAMP_FILE), JSON.stringify(stamp));
@@ -816,9 +819,49 @@ describe("#745 B2: the stamp is bound to the modules the runner actually imports
     expect(launchRefusal(osw, { extraModules: [HOOK, named("myco_done_gate.py")] })).toBe(
       "EXTRA_MODULE_INVALID",
     );
-    expect(launchRefusal(osw, { extraModules: [join(HOOK_DIR, "myco_gone.py")] })).toBe(
-      "MODULE_MISSING:myco_gone.py",
-    );
+    expect(
+      launchRefusal(osw, { extraModules: [join(tmp("r1-launch-extra-"), "myco_gone.py")] }),
+    ).toBe("MODULE_MISSING:myco_gone.py");
+  });
+
+  it("#1103: refuses an extra module that is not a pinned route, hook or capture module, or is at any other digest, before anything is written or started", () => {
+    const osw = fakeCheckout();
+    const results = tmp("r1-launch-results-");
+    const refusal = (extraModules: readonly string[]) => {
+      try {
+        launchR1Trial(launchOpts(osw, results, { extraModules }), () => {
+          throw new Error("the runner must not start");
+        });
+        return "LAUNCHED";
+      } catch (e) {
+        expect(e).toBeInstanceOf(LaunchError);
+        return (e as Error).message;
+      }
+    };
+    const copyOf = (rel: string, extra: string) => {
+      const p = join(tmp("r1-launch-extra-"), rel.split("/").at(-1) as string);
+      writeFileSync(p, Buffer.concat([readFileSync(join(ROOT, rel)), Buffer.from(extra)]));
+      return p;
+    };
+    // An unpinned myco_*.py name.
+    const unpinned = join(tmp("r1-launch-extra-"), "myco_extra.py");
+    writeFileSync(unpinned, "x = 1\n");
+    expect(refusal([...ROUTE_PATHS, unpinned])).toBe("EXTRA_MODULE_NOT_PINNED:myco_extra.py");
+    // Each pinned module, one byte off (or replaced outright), is refused by name.
+    for (const rel of Object.keys(OSWORLD_ROUTE_MODULES)) {
+      const name = rel.split("/").at(-1) as string;
+      const others = ROUTE_PATHS.filter((p) => !p.endsWith(`/${name}`));
+      expect(refusal([...others, copyOf(rel, "\n")]), name).toBe(`MODULE_NOT_AT_PIN:${name}`);
+      expect(refusal([...others, copyOf(rel, "\nimport os\n")]), name).toBe(
+        `MODULE_NOT_AT_PIN:${name}`,
+      );
+    }
+    // Nothing was written: no run directory exists under the results root.
+    expect(existsSync(join(results, "r1-a-task-1"))).toBe(false);
+    // The committed bytes launch.
+    const up = fakeUpstream("1.0\n", [REGISTERED]);
+    expect(launchR1Trial(launchOpts(osw, results), up.run).exitCode).toBe(0);
+    expect(up.seen).toHaveLength(1);
   });
 
   it("hashes every module file the runner can import from the checkout, not only the pinned ones; the grader refuses a clean-harness stamp that carries them", () => {
@@ -932,7 +975,12 @@ describe("#745 B2: the stamp is bound to the modules the runner actually imports
         [
           "IMPORT_STAGED_MISSING",
           "IMPORT_STAGED_MISSING:hf_asset_pin.py",
+          "IMPORT_STAGED_MISSING:myco_claude_code_agent.py",
+          "IMPORT_STAGED_MISSING:myco_done_gate.py",
           "IMPORT_STAGED_MISSING:myco_fleet_provider.py",
+          "IMPORT_STAGED_MISSING:myco_osworld_shim.py",
+          "IMPORT_STAGED_MISSING:myco_profile_capture.py",
+          "IMPORT_STAGED_MISSING:myco_run_record.py",
         ],
       ],
       [
@@ -971,34 +1019,71 @@ describe("#745 B2: the stamp is bound to the modules the runner actually imports
       `${JSON.stringify({ schema: DESKTOP_LEDGER_SCHEMA, container: "c", imageDigest: REGISTERED, runStamp: oldSha })}\n`,
     );
     expect(gradeR1Run(old.runDir, expectFor(old)).codes).toEqual(["IMPORTS_MISSING"]);
-    // An extra staged module passes only against the digest the caller expects.
-    const hooked = pinnedRun(tmp("r1-run-"), {
-      imports: (i) => {
-        Object.assign(i.staged as Record<string, string>, { "myco_done_gate.py": HOOK_SHA });
-      },
+  });
+
+  it("#1103: grades the route, hook and capture modules against their pins only, never a digest the caller supplies", () => {
+    const pass = pinnedRun(tmp("r1-run-"));
+    expect(gradeR1Run(pass.runDir, expectFor(pass)).status).toBe("pass");
+    expect(
+      (JSON.parse(readFileSync(join(pass.runDir, RUN_STAMP_FILE), "utf8")) as RunStamp).imports
+        .staged,
+    ).toMatchObject(ROUTE_STAGED);
+    /** `gradeR1Run` with a module map from its caller (no longer a parameter: it must be ignored). */
+    const withCaller = (r: { runId: string; taskId: string; runDir: string }, mods: object) =>
+      gradeR1Run(r.runDir, { ...expectFor(r), extraModules: mods } as ReturnType<typeof expectFor>);
+    for (const name of Object.keys(ROUTE_MODULES)) {
+      const other = "6".repeat(64);
+      // Staged at another digest: refused, even when the caller vouches for that digest.
+      const changed = pinnedRun(tmp("r1-run-"), {
+        imports: (i) => Object.assign(i.staged as Record<string, string>, { [name]: other }),
+      });
+      const want = { status: "ungradable", upstreamScore: null };
+      expect(gradeR1Run(changed.runDir, expectFor(changed)), name).toMatchObject({
+        ...want,
+        codes: [`IMPORT_STAGED_MODIFIED:${name}`],
+      });
+      expect(withCaller(changed, { [name]: other }), name).toMatchObject({
+        ...want,
+        codes: [`IMPORT_STAGED_MODIFIED:${name}`],
+      });
+      // Not staged: refused, even when the caller expects no such module.
+      const dropped = pinnedRun(tmp("r1-run-"), {
+        imports: (i) => Reflect.deleteProperty(i.staged as Record<string, string>, name),
+      });
+      expect(withCaller(dropped, {}), name).toMatchObject({
+        ...want,
+        codes: [`IMPORT_STAGED_MISSING:${name}`],
+      });
+      // The pinned run passes whatever digest the caller names.
+      expect(withCaller(pass, { [name]: other }).status, name).toBe("pass");
+    }
+  });
+
+  it("#1103 F3: refuses a run whose route file on disk is not the one its stamp records", () => {
+    const r = pinnedRun(tmp("r1-run-"));
+    expect(gradeR1Run(r.runDir, expectFor(r)).status).toBe("pass");
+    const p = join(r.runDir, ROUTE_FILE);
+    const original = readFileSync(p);
+    writeFileSync(p, original.toString("utf8").replace("route", "rout3"));
+    expect(gradeR1Run(r.runDir, expectFor(r))).toMatchObject({
+      status: "ungradable",
+      upstreamScore: null,
+      codes: ["ROUTE_FILE_MODIFIED"],
     });
-    expect(
-      gradeR1Run(hooked.runDir, {
-        ...expectFor(hooked),
-        extraModules: { "myco_done_gate.py": HOOK_SHA },
-      }).status,
-    ).toBe("pass");
-    expect(gradeR1Run(hooked.runDir, expectFor(hooked)).codes).toEqual([
-      "IMPORT_STAGED_UNEXPECTED:myco_done_gate.py",
-    ]);
-    // An expected extra module that was not staged is refused, and so is one expected under a
-    // pinned module's name with other bytes (the pinned digest wins).
-    expect(
-      gradeR1Run(pass.runDir, {
-        ...expectFor(pass),
-        extraModules: { "myco_done_gate.py": HOOK_SHA },
-      }).codes,
-    ).toEqual(["IMPORT_STAGED_MISSING:myco_done_gate.py"]);
-    expect(
-      gradeR1Run(pass.runDir, {
-        ...expectFor(pass),
-        extraModules: { "myco_fleet_provider.py": "5".repeat(64) },
-      }).status,
-    ).toBe("pass");
+    rmSync(p);
+    expect(gradeR1Run(r.runDir, expectFor(r)).codes).toEqual(["ROUTE_FILE_MISSING"]);
+    writeFileSync(p, original);
+    expect(gradeR1Run(r.runDir, expectFor(r)).status).toBe("pass");
+    // Re-stamping the edited file needs the stamp re-signed, and that breaks the ledger binding.
+    writeFileSync(p, `${original.toString("utf8")} `);
+    editStamp(r.runDir, (s) => Object.assign(s, { routeSha256: sha256Hex(readFileSync(p)) }), true);
+    expect(gradeR1Run(r.runDir, expectFor(r))).toMatchObject({
+      status: "ungradable",
+      codes: expect.arrayContaining(["DESKTOP_LEDGER_OTHER_RUN"]),
+    });
+    // A stamp without the route digest is refused outright.
+    const none = pinnedRun(tmp("r1-run-"));
+    editStamp(none.runDir, (s) => Reflect.deleteProperty(s, "routeSha256"), true);
+    expect(gradeR1Run(none.runDir, expectFor(none)).codes).toEqual(["RUN_STAMP_NO_ROUTE"]);
   });
 });

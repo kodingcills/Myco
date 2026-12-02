@@ -546,6 +546,11 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
 - The launcher builds the route file with the plan's own builder (`planModelRoute`), for every
   trial, and passes it as `--myco_model_route`, which the runner patch requires. It starts the
   runner once and nothing else.
+- **The route file is bound into the run stamp (#1103).** The stamp records the route file's
+  SHA-256 (`routeSha256`). `gradeR1Run`, and so `check`, refuse a stamp without it
+  (`RUN_STAMP_NO_ROUTE`), a run whose route file is gone (`ROUTE_FILE_MISSING`), and one whose
+  route file differs from the stamped digest (`ROUTE_FILE_MODIFIED`), such as one edited after
+  launch.
 - **The operator command (#1097)** is `scripts/r1-launch.ts`. It only parses its options and
   calls `launchR1Trial`. Missing option values produce usage and exit 2 before staging or
   starting the runner. Launcher refusals keep their codes. The plumbing trial is `--task
@@ -568,10 +573,11 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
     Windows plumbing check's decision rule;
   - (c) a score from OSWorld's `env.evaluate()` read by the R1 grader (`gradeR1Run`) under
     the launcher's run stamp with the pinned harness. The stamp stays bound to the run, the
-    task, the result path and the desktop ledger. Because a plumbing trial is never evidence,
-    two inputs that only the pre-registration fixes stand in: the image digest is the one digest
-    the ledger records for the stamp, and the extra `myco_*.py` modules (the route and the
-    hook) count as stamped. The pinned staged modules are always checked.
+    task, the result path, the desktop ledger and the route file (#1103). Every staged module
+    is checked against its pin, the route, hook and capture modules included (#1103): a
+    stamped digest that is not the pin fails (c). Because a plumbing trial is never evidence,
+    one input that only the pre-registration fixes stands in: the image digest is the one
+    digest the ledger records for the stamp.
 - Plumbing rows are refused by `analyzePublicR1` (`PLUMBING_ROW`) and by `plumbingRowsError`
   in every benchmark check and pack.
 
@@ -785,14 +791,25 @@ pipes and sleeps on is killed at the deadline (-9). Mutants:
 a launch that does not stage it fails at import, a harness fault before any episode. The
 launcher (`src/benchmark/upstream/launch.ts`) stages its fixed `STAGED_MODULES`
 (`myco_fleet_provider.py`, `hf_asset_pin.py`) and the caller's `extraModules`. The operator
-command passes the following five files as `extraModules`. Callers of `gradeR1Run` must expect
-the same five files with their digests:
+command passes the following five files as `extraModules`:
 
 - `src/gate-hooks/osworld/myco_done_gate.py`
 - `src/osworld-route/myco_claude_code_agent.py`
 - `src/osworld-route/myco_osworld_shim.py` (imported by the route)
 - `src/osworld-route/myco_run_record.py` (imported by the route)
 - `src/osworld-route/myco_profile_capture.py` (#1092)
+
+**The five are pinned by SHA-256 (#1103)** in `OSWORLD_ROUTE_MODULES`
+(`src/benchmark/upstream/pins.ts`). Re-pin them whenever one changes: `sha256Hex` (or
+`sha256sum`) of the committed file; `test/benchmark/upstream-r1-grade.test.ts` recomputes
+them.
+- The launcher refuses an extra module whose name is not one of the five
+  (`EXTRA_MODULE_NOT_PINNED:<name>`) or whose bytes are not at its pin
+  (`MODULE_NOT_AT_PIN:<name>`), before it writes or starts anything.
+- `gradeR1Run` and the plumbing check take the expected digests from the pins only. Neither
+  the caller nor the run stamp supplies one: `gradeR1Run` takes no module digests, and a
+  stamped digest that is not the pin is `IMPORT_STAGED_MODIFIED:<name>`. All five must be
+  staged (`IMPORT_STAGED_MISSING:<name>` otherwise).
 
 **Known limits.**
 - The capture runs inside the DONE's turn and counts against the shared wall clock (one `docker

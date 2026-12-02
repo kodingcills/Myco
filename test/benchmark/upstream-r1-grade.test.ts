@@ -24,14 +24,23 @@ import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { sha256Hex } from "../../src/benchmark/upstream/import.ts";
 import { checkoutImportSurface } from "../../src/benchmark/upstream/launch.ts";
-import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
+import {
+  MYCO_FLEET,
+  OSWORLD_HARNESS,
+  OSWORLD_PIN,
+  OSWORLD_ROUTE_MODULES,
+} from "../../src/benchmark/upstream/pins.ts";
 import {
   gradeR1Example,
   type HarnessStamp,
   harnessStampProblems,
+  IMPORT_LAYOUT,
+  importSurfaceProblems,
   importSurfaceSha256,
   OSWORLD_EVALUATE_GRADER,
+  ROUTE_MODULES,
   readExampleFiles,
+  STAGED_MODULES,
   stampHarness,
 } from "../../src/benchmark/upstream/r1-grade.ts";
 import { pinnedStamp } from "./upstream-fixture.ts";
@@ -373,5 +382,59 @@ describe.runIf(Boolean(OSW) || REQUIRED)("against a fresh OSWorld clone at the p
     );
     expect(patched.calls).toContain("MycoClaudeCodeAgent.from_route_file");
     expect(patched.calls).toContain("myco_wrap_agent");
+  });
+});
+
+describe("#1103 F1: the route, DONE hook and capture modules are pinned by SHA-256", () => {
+  it("pins exactly the five modules the patched runner imports, each at the digest of the committed file", () => {
+    expect(Object.keys(OSWORLD_ROUTE_MODULES).sort()).toEqual([
+      "src/gate-hooks/osworld/myco_done_gate.py",
+      "src/osworld-route/myco_claude_code_agent.py",
+      "src/osworld-route/myco_osworld_shim.py",
+      "src/osworld-route/myco_profile_capture.py",
+      "src/osworld-route/myco_run_record.py",
+    ]);
+    // Recomputed from the repo: a changed module needs a re-pin (sha256sum the file).
+    for (const [rel, digest] of Object.entries(OSWORLD_ROUTE_MODULES))
+      expect(sha256Hex(readFileSync(join(ROOT, rel))), rel).toBe(digest);
+    // The grader's view of the pins, by the file name the launcher stages each one under.
+    expect(Object.keys(ROUTE_MODULES).sort()).toEqual([
+      "myco_claude_code_agent.py",
+      "myco_done_gate.py",
+      "myco_osworld_shim.py",
+      "myco_profile_capture.py",
+      "myco_run_record.py",
+    ]);
+    for (const [name, pin] of Object.entries(ROUTE_MODULES)) {
+      expect(pin.repoPath.endsWith(`/${name}`), name).toBe(true);
+      expect(pin.sha256, name).toBe(OSWORLD_ROUTE_MODULES[pin.repoPath]);
+    }
+    // No route module shares a name with a launcher-staged module.
+    for (const name of Object.keys(ROUTE_MODULES))
+      expect(Object.hasOwn(STAGED_MODULES, name), name).toBe(false);
+  });
+
+  it("the import record must stage all five at their pins; the expected digests are the pins alone", () => {
+    const listing = JSON.parse(
+      readFileSync(join(ROOT, OSWORLD_HARNESS.importSurface), "utf8"),
+    ) as Record<string, string>;
+    const staged = Object.fromEntries(
+      Object.entries({ ...STAGED_MODULES, ...ROUTE_MODULES }).map(([n, p]) => [n, p.sha256]),
+    );
+    const record = (s: Record<string, string>) => ({
+      layout: IMPORT_LAYOUT,
+      staged: s,
+      checkout: listing,
+    });
+    expect(importSurfaceProblems(record(staged))).toEqual([]);
+    expect(
+      importSurfaceProblems(record({ ...staged, "myco_done_gate.py": "1".repeat(64) })),
+    ).toEqual(["IMPORT_STAGED_MODIFIED:myco_done_gate.py"]);
+    const { "myco_profile_capture.py": _capture, ...noCapture } = staged;
+    expect(importSurfaceProblems(record(noCapture))).toEqual([
+      "IMPORT_STAGED_MISSING:myco_profile_capture.py",
+    ]);
+    // The check takes one argument: there is no way to hand it an expected digest.
+    expect(importSurfaceProblems.length).toBe(1);
   });
 });

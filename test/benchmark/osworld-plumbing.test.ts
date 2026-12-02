@@ -16,6 +16,7 @@
  *  - the run is refused as a whole when it is not one plumbing trial of a pinned task;
  *  - plumbing rows are refused by the R1 analysis and by every benchmark check and pack.
  */
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -55,7 +56,7 @@ import {
   STAMP_FILE,
 } from "../../src/benchmark/upstream/plumbing.ts";
 import { analyzePublicR1, R1_BUDGET_CAP, R1_MODEL } from "../../src/benchmark/upstream/prereg.ts";
-import { DESKTOP_LEDGER_FILE } from "../../src/benchmark/upstream/r1-grade.ts";
+import { DESKTOP_LEDGER_FILE, ROUTE_MODULES } from "../../src/benchmark/upstream/r1-grade.ts";
 import {
   auditOsworldRouteRecord,
   OSWORLD_ROUTE,
@@ -708,7 +709,7 @@ describe("the plumbing check shows (a), (b) and (c) from recorded fields only (#
     const moved = join(dirname(renamed), "plumb-renamed");
     renameSync(renamed, moved);
     expect(prop(moved, "evaluator-scored")).toEqual(["RUN_STAMP_OTHER_RUN"]);
-    // The pinned staged modules are checked; only extra myco_*.py modules are taken as stamped.
+    // Every staged module is checked against its pin (#1103): none is taken as stamped.
     expect(
       scored((s) => {
         (s.imports as { staged: Record<string, string> }).staged["hf_asset_pin.py"] = "0".repeat(
@@ -730,7 +731,50 @@ describe("the plumbing check shows (a), (b) and (c) from recorded fields only (#
           "sitecustomize.py": "2".repeat(64),
         });
       }),
-    ).toEqual(["IMPORT_STAGED_UNEXPECTED:sitecustomize.py"]);
+    ).toEqual([
+      "IMPORT_STAGED_MODIFIED:myco_done_gate.py",
+      "IMPORT_STAGED_UNEXPECTED:sitecustomize.py",
+    ]);
+  });
+
+  it("#1103: (c) holds the route, DONE hook and capture modules to their pins, never to the stamp's digest (#1097 N2)", () => {
+    expect(prop(runDir(), "evaluator-scored")).toEqual([]);
+    for (const name of Object.keys(ROUTE_MODULES)) {
+      const staged = (s: Record<string, unknown>) =>
+        (s.imports as { staged: Record<string, string> }).staged;
+      // The stamp records the module at another digest: a plumbing PASS must prove the
+      // committed module ran, so the check fails (c) and the run.
+      const changed = runDir({
+        stamp: (s) => {
+          staged(s)[name] = "1".repeat(64);
+        },
+      });
+      expect(prop(changed, "evaluator-scored"), name).toEqual([`IMPORT_STAGED_MODIFIED:${name}`]);
+      expect(evaluate(changed).pass, name).toBe(false);
+      const dropped = runDir({ stamp: (s) => Reflect.deleteProperty(staged(s), name) });
+      expect(prop(dropped, "evaluator-scored"), name).toEqual([`IMPORT_STAGED_MISSING:${name}`]);
+    }
+  });
+
+  it("#1103 F3: (c) fails when the route file on disk is not the one the run stamp records", () => {
+    const dir = runDir();
+    const route = join(dir, ROUTE_FILE);
+    const original = readFileSync(route, "utf8");
+    // The stamp binds the plan's own route file, as the launcher writes it.
+    const stamp = JSON.parse(readFileSync(join(dir, STAMP_FILE), "utf8"));
+    expect(stamp.routeSha256).toBe(createHash("sha256").update(original).digest("hex"));
+    writeFileSync(route, original.replace('"stepBudget": 15', '"stepBudget": 50'));
+    expect(readFileSync(route, "utf8")).not.toBe(original);
+    expect(prop(dir, "evaluator-scored")).toEqual(["ROUTE_FILE_MODIFIED"]);
+    expect(evaluate(dir).pass).toBe(false);
+    rmSync(route);
+    expect(prop(dir, "evaluator-scored")).toEqual(["ROUTE_FILE_MISSING"]);
+    writeFileSync(route, original);
+    expect(evaluate(dir).pass).toBe(true);
+    // A stamp without the route digest is refused, even re-signed.
+    expect(
+      prop(runDir({ stamp: (s) => Reflect.deleteProperty(s, "routeSha256") }), "evaluator-scored"),
+    ).toEqual(["RUN_STAMP_NO_ROUTE"]);
   });
 
   it("refuses the run as a whole unless it is one plumbing trial of a pinned task, in the gated arm, on the $0 route", () => {

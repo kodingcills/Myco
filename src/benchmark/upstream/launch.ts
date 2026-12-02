@@ -26,12 +26,15 @@
  *  - finds the task's domain in the checkout's own task list, which fixes where upstream will
  *    write `result.txt`;
  *  - writes the run stamp (`r1-grade.ts` `RunStamp`): the run id, task id, arm, that
- *    `result.txt` path and the harness, bound by the SHA-256 of their canonical JSON.
+ *    `result.txt` path, the harness and the SHA-256 of the route file it writes (#1103), bound
+ *    by the SHA-256 of their canonical JSON.
  *
  * It also fixes what the runner can import (#745 B2), and stamps it (`RunStamp.imports`):
  *  - the Myco modules the runner imports (the fleet provider, the Hugging Face asset pin and
  *    any extra single-file module the caller names, such as the DONE hook) are written, from
- *    the very bytes it hashed, into a fresh module directory inside the run directory;
+ *    the very bytes it hashed, into a fresh module directory inside the run directory; an
+ *    extra module must be one of the pinned route, hook and capture modules
+ *    (`OSWORLD_ROUTE_MODULES`) at its pin, or the launch is refused (#1103);
  *  - the runner starts in safe-path mode (`-P`, `PYTHONSAFEPATH`), so the script's own
  *    directory is not searched; its search path is that module directory, then the checkout;
  *    bytecode is read only under the run directory's own cache prefix, so no `__pycache__`
@@ -74,6 +77,7 @@ import { R1_ARMS, R1_MODEL } from "./prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
   IMPORT_LAYOUT,
+  ROUTE_MODULES,
   RUN_RESULTS_DIR,
   RUN_STAMP_FILE,
   RUN_STAMP_SCHEMA,
@@ -124,8 +128,9 @@ export interface R1TrialLaunch {
   readonly gateCmd?: string | null;
   /**
    * Further single-file modules the patched runner imports (the DONE hook's module): each is
-   * staged and stamped by file name, which must be `myco_<lower-case>.py`. The grader needs
-   * their digests (`gradeR1Run` `extraModules`).
+   * staged and stamped by file name, which must be `myco_<lower-case>.py` and name one of the
+   * pinned route, hook and capture modules, at its pin (`r1-grade.ts` `ROUTE_MODULES`, #1103).
+   * The grader expects all of them at their pins.
    */
   readonly extraModules?: readonly string[];
   /**
@@ -288,6 +293,10 @@ export function launchR1Trial(
     if (!EXTRA_MODULE.test(name) || staged.has(name)) throw new LaunchError("EXTRA_MODULE_INVALID");
     const bytes = readOrNull(resolve(path));
     if (bytes === null) throw new LaunchError(`MODULE_MISSING:${name}`);
+    // #1103: an extra module is one of the pinned route, hook and capture modules, at its pin.
+    const pin = Object.hasOwn(ROUTE_MODULES, name) ? ROUTE_MODULES[name] : undefined;
+    if (pin === undefined) throw new LaunchError(`EXTRA_MODULE_NOT_PINNED:${name}`);
+    if (sha256Hex(bytes) !== pin.sha256) throw new LaunchError(`MODULE_NOT_AT_PIN:${name}`);
     staged.set(name, bytes);
   }
   // A staged or start-up module the checkout root or the runner's directory also provides.
@@ -329,6 +338,8 @@ export function launchR1Trial(
     if ("refusals" in route) throw new LaunchError("MODEL_ROUTE_INVALID");
     runFiles = { [ROUTE_FILE]: route.content };
   }
+  const routeContent = runFiles[ROUTE_FILE];
+  if (routeContent === undefined) throw new LaunchError("MODEL_ROUTE_INVALID");
   if (existsSync(runDir)) throw new LaunchError("RUN_DIR_EXISTS");
   mkdirSync(resolve(opts.resultsRoot), { recursive: true });
   mkdirSync(runDir);
@@ -347,6 +358,8 @@ export function launchR1Trial(
       staged: Object.fromEntries([...staged].map(([name, bytes]) => [name, sha256Hex(bytes)])),
       checkout,
     },
+    // #1103: the route file is bound into the stamp; the grader refuses one edited after launch.
+    routeSha256: sha256Hex(routeContent),
   };
   const stamp: RunStamp = { ...unsigned, sha256: runStampSha256(unsigned) };
   writeFileSync(join(runDir, RUN_STAMP_FILE), `${JSON.stringify(stamp, null, 2)}\n`, {

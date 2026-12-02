@@ -4,7 +4,7 @@
  * evaluator driver are exercised in every CI job. Labelled MOCK wherever a verdict is shown.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { UpstreamPin } from "../../src/benchmark/upstream/import.ts";
@@ -20,6 +20,8 @@ import {
   type HarnessStamp,
   IMPORT_LAYOUT,
   type ImportSurfaceStamp,
+  ROUTE_MODULES,
+  RUN_ROUTE_FILE,
   RUN_STAMP_FILE,
   RUN_STAMP_SCHEMA,
   type RunStamp,
@@ -50,15 +52,18 @@ export function pinnedStamp(provider: "myco-fleet" | "utm-reference" = "myco-fle
 }
 
 /**
- * The import record of a launch on the pinned checkout: the pinned staged modules (plus any
- * `extra` ones) and the committed listing of the pinned checkout's module files.
+ * The import record of a launch on the pinned checkout: the pinned staged modules, the route,
+ * DONE hook and capture modules at their pins (#1103), plus any `extra` ones, and the
+ * committed listing of the pinned checkout's module files.
  */
 export function pinnedImports(extra: Readonly<Record<string, string>> = {}): ImportSurfaceStamp {
   const listing = join(import.meta.dirname, "..", "..", OSWORLD_HARNESS.importSurface);
   return {
     layout: IMPORT_LAYOUT,
     staged: {
-      ...Object.fromEntries(Object.entries(STAGED_MODULES).map(([n, p]) => [n, p.sha256])),
+      ...Object.fromEntries(
+        Object.entries({ ...STAGED_MODULES, ...ROUTE_MODULES }).map(([n, p]) => [n, p.sha256]),
+      ),
       ...extra,
     },
     checkout: JSON.parse(readFileSync(listing, "utf8")) as Record<string, string>,
@@ -69,8 +74,9 @@ export function pinnedImports(extra: Readonly<Record<string, string>> = {}): Imp
  * What the R1 launcher and the fleet provider leave at the root of a trial's run directory on
  * the pinned harness (#1091, r1-grade.ts "One trial's run directory"): the run stamp (the
  * pinned harness and import record, bound to the run, task and result path) and the desktop
- * ledger (one desktop on `imageDigest`, bound to that stamp). `edit` changes the stamp before
- * it is hashed, as a launch on another harness would.
+ * ledger (one desktop on `imageDigest`, bound to that stamp). The stamp records the SHA-256 of
+ * the run directory's route file (#1103), written here as a synthetic one when absent. `edit`
+ * changes the stamp before it is hashed, as a launch on another harness would.
  */
 export function writePinnedRunStamp(
   runDir: string,
@@ -86,6 +92,8 @@ export function writePinnedRunStamp(
   },
 ): RunStamp {
   const { imageDigest: _none, ...harness } = pinnedStamp();
+  const routeFile = join(runDir, RUN_ROUTE_FILE);
+  if (!existsSync(routeFile)) writeFileSync(routeFile, '{"synthetic": "route"}\n');
   const unsigned: Record<string, unknown> = {
     schema: RUN_STAMP_SCHEMA,
     runId: opts.runId,
@@ -94,6 +102,7 @@ export function writePinnedRunStamp(
     resultTxt: resultTxtPath(opts.model, opts.domain, opts.taskId),
     harness: structuredClone(harness),
     imports: structuredClone(pinnedImports(opts.extra)),
+    routeSha256: createHash("sha256").update(readFileSync(routeFile)).digest("hex"),
   };
   opts.edit?.(unsigned);
   const stamp = {
