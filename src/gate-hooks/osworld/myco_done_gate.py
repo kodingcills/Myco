@@ -6,7 +6,9 @@ server (the in-VM controller) and evaluator, with Claude via OSWorld's standard 
 completion gate before "done" is accepted. This module is that addition, plus the
 self-check baseline arm (lead rulings 15:26Z and 18:11Z, #741).
 
-How it hooks in: ``DoneGate`` wraps the runner's agent object (``AnthropicAgent``). The
+How it hooks in: ``DoneGate`` wraps the runner's agent object (the $0 headless Claude Code
+route, src/osworld-route/myco_claude_code_agent.py, which takes ``AnthropicAgent``'s place:
+lead ruling (a), 2026-11-30, #954 comment 7278713346; ``wrap_agent`` refuses any other). The
 runner's loop (``lib_run_single.run_single_example``) calls ``agent.predict(instruction,
 obs)`` and passes each returned action to ``env.step``. ``DoneGate.predict`` returns the
 inner agent's actions unchanged, object for object, except upstream's ``DONE`` special
@@ -105,10 +107,18 @@ Independence: this file imports only the Python standard library. It never impor
 files, fixtures or the task configuration, and Myco's MOCK metric runner and R1 grader
 never import it (test/benchmark/independence.test.ts).
 
-Wiring: the pinned runner constructs ``AnthropicAgent`` inline. Using this hook needs a
-small change there (see ``docs/benchmark/upstream/gate-hook.md``, "Patch surface"); this
-repository does not vendor or modify upstream code, so that patch is documented, not
-applied, until a run is approved.
+Persistence (#954): every DONE decision (the gate's verdict, accepted flag and reason codes;
+the self-check's status, codes and probe status) goes to the run's recorder before it takes
+effect, with this trial's arm, task id, run id and its place in the episode. ``wrap_agent`` and
+``DoneGate`` refuse to start an episode without a recorder, and a decision the recorder cannot
+persist ends the episode as a harness fault (``DecisionNotRecorded``). The recorder that writes
+the run directory is src/osworld-route/myco_run_record.py; this file does no file access.
+
+Wiring: the pinned runner constructs ``AnthropicAgent`` inline. The documented runner patch
+(``docs/benchmark/upstream/gate-hook.md``, "Patch surface") removes that construction, its
+import and the runner's paid API sample call, builds the $0 route from its route file instead,
+and wraps it with ``wrap_agent``. This repository does not vendor or modify upstream code, so
+that patch is documented, not applied, until a run is approved.
 """
 
 import json
@@ -130,6 +140,12 @@ ABLATION_ARMS = ("self-check-rules",)
 RUNNER_ARMS = ARMS + ABLATION_ARMS
 SELF_CHECK_ARMS = ("self-check", "self-check-rules")
 CLAIM_LIMIT = 4000
+# Lead ruling (a), 2026-11-30: the only model route the runner may wrap (its class names it).
+MODEL_ROUTE = "headless-claude-code-ultra"
+STOCK_AGENT_REFUSED = ("STOCK_AGENT_REFUSED: the R1 public path runs only the $0 headless Claude "
+                       "Code route (lead ruling (a), #954)")
+RECORDER_REQUIRED = ("every arm needs the run's decision recorder: DONE decisions are persisted "
+                     "in the run directory (#954)")
 
 # One DONE check's time allowance, the same in every checking arm.
 CHECK_TIMEOUT_S = 120
@@ -399,6 +415,11 @@ SELF_CHECK_CODES = ("SAVED_FILE_MISSING", "SAVED_FILE_FORMAT_MISMATCH", "NOTHING
 
 class GateError(Exception):
     """The gate could not be asked or did not answer well-formed. Never an acceptance."""
+
+
+class DecisionNotRecorded(Exception):
+    """The run's recorder could not persist a DONE decision (#954). A harness fault: it ends
+    the episode with no result, so it is never an agent outcome and never an acceptance."""
 
 
 # The probe process (B2). Lead exception ruling 2026-11-29T00:19Z put it in a separate process;
@@ -875,7 +896,7 @@ class DoneGate:
     """Wraps the runner's agent. Only DONE handling differs between arms."""
 
     def __init__(self, agent, arm, gate=None, task_id=None, run_id=None, feedback=None,
-                 controller=None, clock=time.monotonic):
+                 controller=None, clock=time.monotonic, recorder=None):
         if arm not in RUNNER_ARMS:
             raise ValueError("unknown arm: %r" % (arm,))
         if arm == "gate-before-done":
@@ -888,6 +909,11 @@ class DoneGate:
                 raise ValueError("arm %s needs a ControllerHandle" % arm)
         elif controller is not None:
             raise ValueError("arm %s takes no controller" % arm)
+        # Every DONE decision is persisted before it takes effect (#954): no recorder, no episode.
+        if recorder is None:
+            raise ValueError(RECORDER_REQUIRED)
+        if not callable(recorder):
+            raise ValueError("a decision recorder must be callable")
         self.agent = agent
         self.arm = arm
         self.gate = gate
@@ -896,6 +922,7 @@ class DoneGate:
         self.run_id = run_id
         self.feedback = feedback or append_user_message
         self.clock = clock
+        self.recorder = recorder
         self.started = clock()
         self.decisions = []
         self._pending = None
@@ -925,17 +952,15 @@ class DoneGate:
                 continue
             if self.arm == "gate-before-done":
                 accepted, verdict, codes = self._check(response)
-                self.decisions.append(
-                    {"verdict": verdict, "accepted": accepted, "reasonCodes": codes})
+                self._decide({"verdict": verdict, "accepted": accepted, "reasonCodes": codes})
                 pending = feedback_text(verdict, codes)
             elif self.arm == "self-check":
                 accepted, pending = self._reverify()
             else:
                 codes, probe = self._rules_check(instruction)
                 accepted = not codes
-                self.decisions.append({"selfCheck": "ok" if accepted else "problem",
-                                       "accepted": accepted, "reasonCodes": codes,
-                                       "probe": probe})
+                self._decide({"selfCheck": "ok" if accepted else "problem",
+                              "accepted": accepted, "reasonCodes": codes, "probe": probe})
                 pending = self_check_feedback_text(codes)
             if accepted:
                 out.append(action)
@@ -944,6 +969,22 @@ class DoneGate:
                 self._pending = pending
             break
         return response, out
+
+    def _decide(self, decision):
+        """Keep one DONE decision and hand it to the run's recorder before it takes effect (#954).
+
+        The recorder (``wrap_agent`` requires one) persists it in the run directory; this hook
+        does no file access itself. It gets a copy with this trial's arm, task id, run id and the
+        decision's place in the episode. If it cannot record, the episode stops here with
+        ``DecisionNotRecorded``: a harness fault, never an outcome and never an acceptance.
+        """
+        self.decisions.append(decision)
+        entry = dict(decision, arm=self.arm, taskId=self.task_id, runId=self.run_id,
+                     seq=len(self.decisions))
+        try:
+            self.recorder(entry)
+        except Exception as exc:  # noqa: BLE001 - any recorder failure is a harness fault
+            raise DecisionNotRecorded("DECISION_NOT_RECORDED") from exc
 
     def _check(self, response):
         try:
@@ -955,14 +996,13 @@ class DoneGate:
     def _reverify(self):
         """Primary self-check: the first DONE gets the dump and a re-verify turn; the model judges."""
         if self._reverified:
-            self.decisions.append({"selfCheck": "model-finished", "accepted": True,
-                                   "reasonCodes": []})
+            self._decide({"selfCheck": "model-finished", "accepted": True, "reasonCodes": []})
             return True, None
         self._reverified = True
         dump, probe = self._dump()
-        self.decisions.append({"selfCheck": "reverify", "accepted": False,
-                               "reasonCodes": [] if dump is not None else [DUMP_UNAVAILABLE],
-                               "probe": probe})
+        self._decide({"selfCheck": "reverify", "accepted": False,
+                      "reasonCodes": [] if dump is not None else [DUMP_UNAVAILABLE],
+                      "probe": probe})
         return False, reverify_text(dump)
 
     def _dump(self):
@@ -1036,7 +1076,20 @@ def wrap_agent(agent, arm, gate_argv=None, task_id=None, run_id=None, controller
     replaced with this trial's ids. ``controller`` is the ``ControllerHandle`` the patch
     builds; only the self-check arms keep it. Arms other than gate-before-done build no gate
     client.
+
+    Only the $0 model route runs (lead ruling (a), 2026-11-30, #954 comment 7278713346): the
+    agent's class must name ``MODEL_ROUTE`` (``myco_model_route``) and bind the trial. Any other
+    agent, OSWorld's stock ``AnthropicAgent`` (the paid API) above all, is refused with
+    ``STOCK_AGENT_REFUSED`` before the episode starts, so its ``predict`` never runs.
+
+    Every DONE decision is persisted in the run directory (#954): the agent's
+    ``myco_bind_trial(task_id, run_id)`` binds it to this one trial and returns the run's
+    decision recorder (src/osworld-route/myco_claude_code_agent.py does). No recorder, no
+    episode. The recorder lives outside this file, which does no file access.
     """
+    bind = getattr(agent, "myco_bind_trial", None)
+    if getattr(type(agent), "myco_model_route", None) != MODEL_ROUTE or not callable(bind):
+        raise ValueError(STOCK_AGENT_REFUSED)
     gate = None
     if arm == "gate-before-done":
         if not gate_argv:
@@ -1046,4 +1099,7 @@ def wrap_agent(agent, arm, gate_argv=None, task_id=None, run_id=None, controller
         )
     if arm not in SELF_CHECK_ARMS:
         controller = None
-    return DoneGate(agent, arm, gate=gate, task_id=task_id, run_id=run_id, controller=controller)
+    # DoneGate refuses a missing or non-callable recorder (RECORDER_REQUIRED): no episode starts.
+    recorder = bind(task_id, run_id)
+    return DoneGate(agent, arm, gate=gate, task_id=task_id, run_id=run_id, controller=controller,
+                    recorder=recorder)

@@ -48,7 +48,11 @@ import { release, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
-import { gradeR1ExampleDir, type HarnessStamp } from "../../src/benchmark/upstream/r1-grade.ts";
+import {
+  gradeR1Example,
+  type HarnessStamp,
+  readExampleFiles,
+} from "../../src/benchmark/upstream/r1-grade.ts";
 import { GATE_API_VERSION } from "../../src/gate/api.ts";
 import { GATE_TOOL } from "../../src/gate/mcp-server.ts";
 import { pinnedStamp } from "./upstream-fixture.ts";
@@ -1168,6 +1172,13 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
       controllerSource: Record<string, boolean>;
     };
     const stamp: HarnessStamp = pinnedStamp();
+    const gradeR1ExampleDir = (dir: string, taskId: string, s: HarnessStamp) =>
+      gradeR1Example({
+        taskId,
+        stamp: s,
+        files: readExampleFiles(dir),
+        registeredImageDigest: s.imageDigest as string,
+      });
 
     it("ran (MYCO_UPSTREAM_OSWORLD points at a checkout at the pin)", () => {
       expect(report.upstream).toBeDefined();

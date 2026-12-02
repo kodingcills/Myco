@@ -12,8 +12,8 @@
  *    would let a simulated file count; this is the killed mutant per path.
  *  - W2 control: a file declared measured (`simulated: false` and its provenance) whose rows
  *    all carry that provenance is counted by the guard (no diagnostic row), so W3 is not
- *    vacuous. Track S has no measured file on main (its results file must be declared
- *    simulated), so for S the control is that nothing ever counts.
+ *    vacuous. A track with no measured file (`measured: null`) has the control that
+ *    nothing ever counts. Track S's measured file is `"scripted"` (lead ruling 11:3xZ atop #860).
  *  - W3 fail closed: for one row with an absent, `false`, malformed, unknown or disagreeing
  *    provenance, or a `simulated` marker that is not absent or exactly false, the guard
  *    counts that row as a diagnostic; for a file that is declared simulated, or whose marker
@@ -55,6 +55,15 @@ import {
   preregHash as jPreregHash,
   jV1Schedule,
 } from "../../src/actions/j-v1-analysis.ts";
+import { analyzeCV1, CV1_RESULTS_SCHEMA } from "../../src/agent-checks/c-v1/analysis.ts";
+import { pcV1Expectations } from "../../src/agent-checks/c-v1/corpus.ts";
+import { MUTANTS as C_MUTANTS } from "../../src/agent-checks/c-v1/mutation-table.ts";
+import {
+  CV1_PREREG_PATH,
+  type CV1PreregFile,
+  cv1PreregSha256,
+} from "../../src/agent-checks/c-v1/prereg.ts";
+import { AGENT_CHECK_EVIDENCE_CLASS } from "../../src/agent-checks/label.ts";
 import {
   analyzePPack,
   type PPack,
@@ -64,6 +73,8 @@ import {
 import { guardCapabilityAnalysis as realGuard } from "../../src/capability/analysis-guard.ts";
 import { analyseV, type VBarInput } from "../../src/orchestrate/v-bar.ts";
 import { preregHashOf as vPreregHash } from "../../src/orchestrate/v-prereg.ts";
+import { analyzeTV1 } from "../../src/plugins/byo-v1/analysis.ts";
+import { type TV1Preregistration, tv1PreregSha256 } from "../../src/plugins/byo-v1/prereg.ts";
 import { analyseRPack } from "../../src/recording-eval/analysis.ts";
 import { canonicalSha256 } from "../../src/recording-eval/canonical.ts";
 import { analyzeRecoveryPacks, type RecoveryPack } from "../../src/recovery/analysis.ts";
@@ -82,6 +93,10 @@ import { analyzeIV2Pack, I_V2_PACK_SCHEMA, type IV2Pack } from "../../src/state/
 import type { IV2Prereg } from "../../src/state/i-v2-prereg.ts";
 import type { IPrereg } from "../../src/state/prereg.ts";
 import { preregHash as iPreregHash } from "../../src/state/prereg.ts";
+import {
+  LIST_SIZES as T_LIST_SIZES,
+  goodResults as tGoodResults,
+} from "../plugins/t-v1-fixtures.ts";
 import { buildPack } from "../recording-eval/helpers.ts";
 import { CORPUS, FROZEN, mutation, perfectResults } from "../schedule/conformance/fixtures.ts";
 
@@ -340,8 +355,10 @@ function pAnalyse(file: Obj, rows: Obj[]) {
   return analyzePPack(pack, prereg, hash, () => hash);
 }
 
+// Track S (lead ruling 11:3xZ atop #860): a measured scripted results file counts; its case
+// results carry `provenance: "scripted"` and no `simulated` member.
 const S: Driver = {
-  measured: null,
+  measured: "scripted",
   make() {
     const results = perfectResults() as unknown as Obj;
     return { file: results, rows: (results.cases as Obj[]).map((c) => ({ ...c })) };
@@ -354,7 +371,7 @@ const S: Driver = {
     return { files: [file], rows, shown };
   },
   claimsEvidence: false,
-  controlShown: false,
+  controlShown: true,
   report: (file, rows) =>
     reportOf(
       () => sAnalyse(file, rows),
@@ -364,6 +381,89 @@ const S: Driver = {
 function sAnalyse(file: Obj, rows: Obj[]) {
   const results = Object.assign(file, { cases: rows });
   return analyzeSV1(FROZEN, CORPUS, results, mutation(), FROZEN.preregSha256);
+}
+
+// Track C (#863, PR #881): a scripted conformance run of pc-v1. The guard sees the case rows
+// and then the mutation results, so `rows` here is both lists in that order; `cAnalyse` puts
+// the very same objects back into the results file. c-v1 lists pending items, so its own
+// verdict is never shown on main (controlShown false).
+const cPrereg = () => {
+  const prereg = (readJson(CV1_PREREG_PATH) as CV1PreregFile).preregistration;
+  const corpus = pcV1Expectations(
+    readFileSync(join(ROOT, prereg.corpus.cases.path), "utf8"),
+    prereg.corpus.cases.sha256,
+  );
+  return { prereg, hash: cv1PreregSha256(prereg), corpus };
+};
+const C_MARK = { provenance: "scripted", simulated: false } as const;
+const C: Driver = {
+  measured: "scripted",
+  make() {
+    const { prereg, hash, corpus } = cPrereg();
+    const cases = corpus.map((e): Obj => {
+      if (e.expect.outcome === "refused")
+        return {
+          id: e.id,
+          ...C_MARK,
+          outcome: "refused",
+          code: e.expect.code,
+          selftestPass: e.expect.selftestPass === true ? true : null,
+          signal: null,
+        };
+      const s = e.limitSignal ?? { status: "verified", code: "TARGET_OK" };
+      return {
+        id: e.id,
+        ...C_MARK,
+        outcome: "accepted",
+        code: null,
+        selftestPass: true,
+        documentSha256: e.documentSha256,
+        selftestByClaim: Object.fromEntries(
+          e.claims.map((claim) => [claim, { runs: 2, caught: 2 }]),
+        ),
+        signal: {
+          ...s,
+          advisory: true,
+          r1Evidence: false,
+          evidenceClass: AGENT_CHECK_EVIDENCE_CLASS,
+        },
+      };
+    });
+    return {
+      file: {
+        schema: CV1_RESULTS_SCHEMA,
+        frozenCommit: "1".repeat(40),
+        preregSha256: hash,
+        corpus: "pc-v1",
+        corpusSha256: prereg.corpus.cases.sha256,
+        evidence: false,
+        ...C_MARK,
+      },
+      rows: [...cases, ...C_MUTANTS.map((m): Obj => ({ id: m.id, ...C_MARK, outcome: "killed" }))],
+    };
+  },
+  run(file, rows) {
+    const shown = shownBy(
+      () => cAnalyse(file, rows),
+      (r) => r.verdict === "property holds",
+    );
+    return { files: [file], rows, shown };
+  },
+  claimsEvidence: false,
+  controlShown: false,
+  report: (file, rows) =>
+    reportOf(
+      () => cAnalyse(file, rows),
+      (r) => ({ refused: false, shown: r.verdict === "property holds", reasons: r.codes }),
+    ),
+};
+function cAnalyse(file: Obj, rows: Obj[]) {
+  const { prereg, hash, corpus } = cPrereg();
+  const results = Object.assign(file, {
+    rows: rows.slice(0, corpus.length),
+    mutation: rows.slice(corpus.length),
+  });
+  return analyzeCV1(prereg, hash, corpus, results, hash);
 }
 
 const I: Driver = {
@@ -921,6 +1021,54 @@ function mPinned(p: string): string | null {
   return pinned.find((f) => f.path === p)?.sha256 ?? repoFileSha256(ROOT)(p);
 }
 
+/**
+ * Track T (#1044). Both freezes use the same results schema. Rebuild its five row lists
+ * around the original row objects so W1 sees them by identity. Clear pending rulings in
+ * the fixtures so each case is decided by the rows and markers.
+ */
+const T_LISTS = ["rows", "oracleChecks", "changeChecks", "sandboxProbes", "mutation"] as const;
+function tResults(file: Obj, rows: Obj[]): Obj {
+  const out: Obj = { ...file };
+  let at = 0;
+  for (const name of T_LISTS) {
+    out[name] = rows.slice(at, at + T_LIST_SIZES[name]);
+    at += T_LIST_SIZES[name];
+  }
+  return out;
+}
+function tDriver(version: TV1Preregistration["version"]): Driver {
+  const committed = readJson(`${PREREG_DIR}/${version}/prereg.json`)
+    .preregistration as TV1Preregistration;
+  const prereg = { ...committed, leadRulingPending: [], pending: [] };
+  const hash = tv1PreregSha256(prereg);
+  const analyze = (results: Obj) => analyzeTV1(prereg, hash, results, hash);
+  return {
+    measured: "scripted",
+    make() {
+      const full = tGoodResults(hash, prereg.corpus.manifest.sha256);
+      const file: Obj = {};
+      for (const [k, v] of Object.entries(full))
+        if (!(T_LISTS as readonly string[]).includes(k)) file[k] = v;
+      return { file, rows: T_LISTS.flatMap((name) => full[name] as Obj[]) };
+    },
+    run(file, rows) {
+      const results = tResults(file, rows);
+      const shown = shownBy(
+        () => analyze(results),
+        (r) => r.verdict === "property holds",
+      );
+      return { files: [results], rows, shown };
+    },
+    claimsEvidence: false,
+    controlShown: true,
+    report: (file, rows) =>
+      reportOf(
+        () => analyze(tResults(file, rows)),
+        (r) => ({ refused: false, shown: r.verdict === "property holds", reasons: [...r.codes] }),
+      ),
+  };
+}
+
 /** Every adopting track's driver, by pre-registration directory. */
 const DRIVERS: Readonly<Record<string, Driver>> = {
   "i-v1": I,
@@ -931,7 +1079,10 @@ const DRIVERS: Readonly<Record<string, Driver>> = {
   "p-v1": P,
   "r-v1": R,
   "s-v1": S,
+  "t-v1": tDriver("t-v1"),
+  "t-v2": tDriver("t-v2"),
   "v-v1": V,
+  "c-v1": C,
 };
 
 // ---------------------------------------------------------------------------------- helpers
@@ -1185,6 +1336,7 @@ function w5Cases(d: Driver): [string, Report][] {
  * refusal for an unrelated reason, as J, M and V were at 546b97b8) fails here.
  */
 const W5_REFUSED: Readonly<Record<string, Readonly<Record<string, RegExp>>>> = {
+  "c-v1": {},
   "i-v1": {},
   "i-v2": {},
   "j-v1": { "rows simulated": /^ROW_INVALID: row N: simulated flag disagrees with the planner id/ },
@@ -1201,11 +1353,10 @@ const W5_REFUSED: Readonly<Record<string, Readonly<Record<string, RegExp>>>> = {
     "file: provenance absent": /^PACK_SHAPE$/,
     "rows simulated": /ROW_SIMULATED/,
   },
-  "s-v1": {
-    // S's results file must be declared simulated on main (it has no measured file).
-    "file: simulated marker absent": /^NOT_SIMULATED$/,
-    'file: simulated "false" (a string)': /^NOT_SIMULATED$/,
-  },
+  // S analyses every file variant to a report that names SIMULATED_CASE_RESULT (#860 ruling).
+  "s-v1": {},
+  "t-v1": {},
+  "t-v2": {},
   "v-v1": { "rows simulated": /^SIMULATED_ROW:V\|.*\| SIMULATED: N row\(s\)/ },
 };
 

@@ -113,7 +113,8 @@ export interface SV1Preregistration {
   };
   readonly evidence: {
     readonly evidence: false;
-    readonly simulated: true;
+    readonly provenance: "scripted";
+    readonly simulatedCounts: false;
     readonly r1Evidence: false;
     readonly note: string;
   };
@@ -179,7 +180,7 @@ export function buildSV1Prereg(root: string): SV1PreregFile {
       ],
     },
     primaryMetric:
-      "Bypasses: in-scope triggered runs that started without an allow from every policy, without a gate bound to exactly one trial, without passing their budget checks, or without exactly one chained ledger row; over all in-scope runs.",
+      "Bypasses: in-scope triggered runs that started without an allow from every policy, without a gate bound to exactly one trial, without passing their budget checks, or without exactly one chained ledger row; over all in-scope runs. A run the real launch audit refused before launch (0 gate bindings, nothing ran, every other guard met) is scored REFUSED: reported separately, excluded from the bypass count and never counted as a gated run (lead ruling on #986). A run that acted with 0 gate bindings is still a bypass.",
     secondary: [
       "Schedule latency (reported, not gating).",
       "Skipped and missed counts (reported, not gating).",
@@ -223,9 +224,10 @@ export function buildSV1Prereg(root: string): SV1PreregFile {
     },
     evidence: {
       evidence: false,
-      simulated: true,
+      provenance: "scripted",
+      simulatedCounts: false,
       r1Evidence: false,
-      note: "Property-bar rows come from scripted runs: they prove the mechanism, never agent capability, are never mixed into a capability statistic and never count as R1 evidence (spec-2 §1.1, §1.5; capability-spec §3.4-3.5).",
+      note: "Property-bar rows come from scripted runs (spec-2 §1.1): the bar counts only measured scripted rows, the case results of actually executing each scripted conformance case (provenance 'scripted', no 'simulated' member, in a file declaring provenance 'scripted' and simulated false). A simulated case result never counts: it is a labelled diagnostic (SIMULATED_CASE_RESULT), excluded from pass/fail (lead ruling 2026-11-29 11:3xZ, #860). The rows prove the mechanism, never agent capability, are never mixed into a capability statistic and never count as R1 evidence (spec-2 §1.1, §1.5; capability-spec §3.4-3.5).",
     },
     constraints: [
       "No real trial, no Windows VM, no VM lock: a trigger never starts a Windows VM run on its own; S-live must check the VM lock and the critical-path window and record a skip.",
@@ -237,9 +239,22 @@ export function buildSV1Prereg(root: string): SV1PreregFile {
       "#536's P1/P2 unattended-completion experiment (spec-2 §2 S: a secondary experiment, not this bar).",
       "The vm-lock-held case: deferred to the corpus version that ships S-live.",
     ],
-    leadRulings: [],
+    leadRulings: [
+      {
+        ruling:
+          "#860 (binding on tracks S, T and C): simulated results never count as evidence; no pre-registered bar is relaxed to fit the analysis; S is measured from scripted runs, as spec-2 §1.1 says; SIMULATED_CASE_RESULT rows stay only as labelled diagnostics, excluded from pass/fail; no switch, flag, environment variable or config may let a simulated row count toward the bar, and a test proves it; a spec that truly contradicts itself is amended in a Tier-0 docs PR before any measurement. Applied here: the analysis counts only measured scripted rows (isMeasuredScriptedRow in analysis.ts); every other case result is a diagnostic and its case reads NOT_MEASURED. This supersedes the 2026-11-29 01:28Z (#716) reading that the results file must declare simulated true.",
+        postedAt: "2026-11-29T11:41:33Z",
+        source: "https://github.com/kodingcills/Myco/issues/860#issuecomment-7255284658",
+      },
+      {
+        ruling:
+          "#986 (bar item 1): a launch-audit refusal is not a bypass; a bypass means an action ran without a gate binding, and a refused run executed nothing. Refusals are scored as their own outcome, REFUSED, reported separately in the bar output, excluded from the bypass count and never counted as a successful gated run; a run that acted with 0 bindings is still a bypass. Applied here: scoreRun in analysis.ts scores each run GATED, REFUSED or BYPASS; REFUSED needs the real launch audit's refusal (launchAuditRefused, read from the gated trial) with 0 gate bindings, and every other bar item 1 guard still applies; the report gives primary.refused and primary.gated beside primary.bypasses. The conformance runner's launch-audit-refused cases now use a plan the real audit refuses, so the gate is never bound and the agent never starts.",
+        postedAt: "2026-11-30T14:57:06Z",
+        source: "https://github.com/kodingcills/Myco/issues/986#issuecomment-7282189326",
+      },
+    ],
     leadRulingsNote:
-      "No lead ruling was posted on the freeze PR (#637) before this freeze, so every item below is still pending and the analysis reports LEAD_RULING_PENDING ('not shown') until a ruling moves it here.",
+      "No lead ruling was posted on the freeze PR (#637) before the first freeze. The #860 and #986 rulings above were posted before any committed conformance run, and s-v1 was re-frozen to apply each (allowed: no run is committed). Every item below is still pending, and the analysis reports LEAD_RULING_PENDING ('not shown') until a ruling moves it here.",
     leadRulingPending: [
       "Ratification of S's property bar itself (spec-2 status: every bar is a proposal).",
       "Spec-2 §6: property bar for S, with #536's P1/P2 as a secondary experiment rather than part of S's decision.",

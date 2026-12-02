@@ -46,7 +46,7 @@ import {
 import { CORRECTIONS_INSTRUCTIONS, GATE_TOOL, handleLine } from "../../src/gate/mcp-server.ts";
 import { MS_SPEC } from "../../src/gate/multistep-demo.ts";
 import { generateFixture } from "../../src/tasks/fixture.ts";
-import { CALC_SPEC, tempRoot, writeState } from "./helpers.ts";
+import { CALC_SPEC, expectAgentProjection, tempRoot, writeState } from "./helpers.ts";
 
 const sha = (b: string | Uint8Array) => createHash("sha256").update(b).digest("hex");
 const TASK = "calc-task";
@@ -308,14 +308,18 @@ describe("1. unsupported cases get none", () => {
     expect(result).not.toHaveProperty("corrections");
   });
 
-  it("the decision log sees exactly what the agent sees (corrections included)", async () => {
+  it("the decision log sees the decision the agent sees (corrections included), with the oracle's reasons", async () => {
     const logged: GateResult[] = [];
     const result = await checkDoc(withCells(PRISTINE, { [RECORD_TARGET]: "Gate Opz" }), {
       onDecision: (r) => {
         logged.push(r);
       },
     });
-    expect(logged).toEqual([result]);
+    expect(logged).toHaveLength(1);
+    // Everything but `reasons` is identical, corrections included (H-16, #1045).
+    expectAgentProjection(result, logged[0] as GateResult);
+    expect(logged[0]?.corrections).toEqual(result.corrections);
+    expect(result.corrections?.length).toBeGreaterThan(0);
   });
 });
 
