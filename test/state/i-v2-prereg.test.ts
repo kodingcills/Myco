@@ -866,6 +866,25 @@ describe("iV2PreregProblems names every way the draft can be wrong", () => {
       expect(problems).toMatch(re);
   });
 
+  it.each([
+    ["extra hex character", `${UPSTREAM_MAIN_SHA}0`],
+    ["leading hex character", `0${UPSTREAM_MAIN_SHA}`],
+    ["short SHA", UPSTREAM_MAIN_SHA.slice(0, 8)],
+    ["uppercase SHA", UPSTREAM_MAIN_SHA.toUpperCase()],
+    ["leading whitespace", ` ${UPSTREAM_MAIN_SHA}`],
+    ["trailing whitespace", `${UPSTREAM_MAIN_SHA} `],
+  ])("refuses a pinSource with %s", (_description, token) => {
+    const problems = problemsOf((p) => {
+      p.groundTruth.harness.pinSource = p.groundTruth.harness.pinSource.replace(
+        UPSTREAM_MAIN_SHA,
+        token,
+      );
+    });
+    expect(problems).toContain(
+      `groundTruth.harness.pinSource must cite src/benchmark/upstream/pins.ts on main at ${UPSTREAM_MAIN_SHA}`,
+    );
+  });
+
   it("loadIV2Prereg refuses a prereg.sha256 that is not the canonical hash, or a bad draft", () => {
     const tmp = mkdtempSync(join(tmpdir(), "i-v2-prereg-"));
     try {

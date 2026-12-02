@@ -585,7 +585,8 @@ export function iV2PreregProblems(p: IV2Prereg, repoRoot: string): string[] {
   // cites the grade pins and the task source on main at #818's merge commit.
   if (
     typeof h?.pinSource !== "string" ||
-    !h.pinSource.includes(`src/benchmark/upstream/pins.ts on main at ${I_V2_UPSTREAM_MAIN_SHA}`)
+    // Include the parenthetical's opening delimiter so the SHA cannot match as a prefix.
+    !h.pinSource.includes(`src/benchmark/upstream/pins.ts on main at ${I_V2_UPSTREAM_MAIN_SHA} (`)
   )
     out.push(
       `groundTruth.harness.pinSource must cite src/benchmark/upstream/pins.ts on main at ${I_V2_UPSTREAM_MAIN_SHA} (#818's merge commit; #987 ruling)`,
