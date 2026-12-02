@@ -77,7 +77,7 @@ async function stitchStrip(
       const ctx = canvas.getContext("2d")!;
       ctx.fillStyle = "#0B0C0E";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.font = '500 14px "Source Serif 4 Variable", "Source Serif 4", Georgia, serif';
+      ctx.font = '500 14px "Source Serif 4 Variable", serif';
       ctx.textBaseline = "middle";
       for (let i = 0; i < imgs.length; i++) {
         const { label, img } = imgs[i]!;
@@ -131,7 +131,7 @@ async function stitchBeforeAfter(
       const ctx = canvas.getContext("2d")!;
       ctx.fillStyle = "#0B0C0E";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.font = '600 16px "Source Serif 4 Variable", "Source Serif 4", Georgia, serif';
+      ctx.font = '600 16px "Source Serif 4 Variable", serif';
       ctx.textBaseline = "middle";
       ctx.fillStyle = "#A3AAB4";
 

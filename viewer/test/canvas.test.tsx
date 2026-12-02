@@ -46,8 +46,9 @@ function createRecordingCanvasCtx() {
   const texts: string[] = [];
   const fonts: string[] = [];
   const dashedStrokes: string[] = [];
-  const savedDash: boolean[] = [];
+  const savedState: Array<{ dashed: boolean; strokeStyle: string }> = [];
   let currentFont = "";
+  let currentStrokeStyle = "";
   let dashed = false;
   const ctx = {
     get font() {
@@ -58,16 +59,23 @@ function createRecordingCanvasCtx() {
       fonts.push(v);
     },
     fillStyle: "",
-    strokeStyle: "",
+    get strokeStyle() {
+      return currentStrokeStyle;
+    },
+    set strokeStyle(v: string) {
+      currentStrokeStyle = v;
+    },
     lineWidth: 1,
     globalAlpha: 1,
     textBaseline: "middle",
     textAlign: "left",
     save() {
-      savedDash.push(dashed);
+      savedState.push({ dashed, strokeStyle: currentStrokeStyle });
     },
     restore() {
-      dashed = savedDash.pop() ?? false;
+      const prev = savedState.pop();
+      dashed = prev?.dashed ?? false;
+      currentStrokeStyle = prev?.strokeStyle ?? "";
     },
     fillRect() {},
     strokeRect() {},
@@ -78,7 +86,7 @@ function createRecordingCanvasCtx() {
     arcTo() {},
     arc() {},
     stroke() {
-      if (dashed) dashedStrokes.push(this.strokeStyle);
+      if (dashed) dashedStrokes.push(currentStrokeStyle);
     },
     fill() {},
     setLineDash(pattern: number[]) {
@@ -311,6 +319,23 @@ test("operator decisions (Approve, Reject, I'll do it, Hand back) NEVER set or o
   expect(handedBackMerge.status).toBe("running");
   expect(handedBackMerge.verdictLabel).toBeUndefined();
 
+  // Standalone hand-back on merge at fixed t=68 also preserves its verdict.
+  useCanvasStore.setState({ nodeOverrides: {} });
+  useCanvasStore.getState().handBackFixedIt("merge");
+  const afterStandaloneHandBack = buildCanvasSnapshot(
+    "w1",
+    fixedT,
+    useCanvasStore.getState().nodeOverrides,
+    {},
+    false,
+    {},
+    { forkParam: true },
+  );
+  const standaloneMerge = afterStandaloneHandBack.nodes.find((n) => n.id === "merge")!;
+  expect(standaloneMerge.takeover).toMatchObject({ active: false, resolvedAs: "fixed-it" });
+  expect(standaloneMerge.status).toBe("running");
+  expect(standaloneMerge.verdictLabel).toBeUndefined();
+
   // Hand back on initech takeover at fixed t=30 returns to running — never sets Verified
   useCanvasStore.setState({ nodeOverrides: {} });
   useCanvasStore.getState().handBackFixedIt("extract-initech");
@@ -365,6 +390,23 @@ test("changing layout tokens changes running cards and rendered group cells", as
     const acme = snapshot.nodes.find((node) => node.id === "extract-acme")!;
     expect(acme.status).toBe("running");
     expect(nodeDimensions(acme)).toEqual({ w: 316, h: 224 });
+    const cardWorld = renderCanvasWorld({
+      ctx: createRecordingCanvasCtx().ctx,
+      width: 1440,
+      height: 900,
+      dpr: 1,
+      snapshot,
+      camera: { panX: 0, panY: 0, zoom: 1 },
+      previewsEnabled: false,
+      nowMs: 0,
+      reducedMotion: true,
+      streamPool: new MockStreamPool(),
+      motionState: createCanvasMotionState(),
+    });
+    expect(cardWorld.hitBoxes.find((box) => box.id === acme.id)).toMatchObject({
+      w: 316,
+      h: 224,
+    });
     const { hitBoxes } = renderCanvasWorld({
       ctx: createRecordingCanvasCtx().ctx,
       width: 1440,
@@ -405,7 +447,7 @@ test("fork and retry draw neutral lineage connectors", () => {
   expect(
     snapshot.edges.filter((edge) => edge.kind === "fork" || edge.kind === "retry"),
   ).toHaveLength(2);
-  const { ctx, dashedStrokes } = createRecordingCanvasCtx();
+  const { ctx, dashedStrokes, fonts } = createRecordingCanvasCtx();
   renderCanvasWorld({
     ctx,
     width: 1440,
@@ -420,6 +462,10 @@ test("fork and retry draw neutral lineage connectors", () => {
     motionState: createCanvasMotionState(),
   });
   expect(dashedStrokes).toEqual([tokens.color.border.strong, tokens.color.border.strong]);
+  expect(fonts.length).toBeGreaterThan(0);
+  for (const font of fonts) {
+    expect(font).toMatch(/px "Source Serif 4 Variable", serif$/);
+  }
 });
 
 test("canvas font guard throws below 12px and mock frames use sentence-case provenance in Source Serif", () => {
