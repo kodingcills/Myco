@@ -1,19 +1,20 @@
 --- a/scripts/python/run_multienv_claude.py
 +++ b/scripts/python/run_multienv_claude.py
-@@ -17,7 +17,11 @@
+@@ -17,7 +17,12 @@
  import lib_run_single
  from lib_results_logger import log_task_error
  from desktop_env.desktop_env import DesktopEnv
 -from mm_agents.anthropic import AnthropicAgent
 +from myco_claude_code_agent import ClaudeCodeAgent as MycoClaudeCodeAgent  # Myco $0 model route (#954 ruling (a)): never the paid API
 +from myco_done_gate import RUNNER_ARMS as MYCO_ARMS, ControllerHandle as MycoControllerHandle, wrap_agent as myco_wrap_agent  # Myco DONE gate hook
++from myco_profile_capture import GuestProfile as MycoGuestProfile  # Myco arm (b) state capture (#1092)
 +from hf_asset_pin import install_fetch_guard as myco_hf_fetch_guard, pin_example as myco_pin_hf_assets  # Myco HF asset pin (#1021)
 +myco_hf_fetch_guard()
 +import shlex
 
  # Global variables for signal handling
  active_environments = []
-@@ -49,7 +53,7 @@
+@@ -49,7 +54,7 @@
          help="Observation type",
      )
      parser.add_argument(
@@ -22,7 +23,7 @@
      )
      parser.add_argument(
          "--client_password", type=str, default="", help="Client password"
-@@ -98,6 +102,10 @@
+@@ -98,6 +103,10 @@
                          help="Step-prompt mode: full (system warning + per-turn reminder, default), system-only (warning only), none")
      parser.add_argument("--system-prompt", type=str, default=None,
                         help="Custom system prompt: inline string, or file path if it exists on disk")
@@ -33,7 +34,7 @@
 
      # example config
      parser.add_argument("--domain", type=str, default="all")
-@@ -145,21 +153,6 @@
+@@ -145,21 +154,6 @@
      print("Available models can be found in mm_agents/anthropic/utils.py")
      sys.exit(1)
 
@@ -55,7 +56,7 @@
  logger = logging.getLogger()
  log_level = getattr(logging, args.log_level.upper())
  logger.setLevel(log_level)
-@@ -265,26 +258,7 @@
+@@ -265,26 +259,7 @@
          )
          active_environments.append(env)
          if True:
@@ -83,7 +84,7 @@
          logger.info(f"Process {current_process().name} started.")
          while True:
              try:
-@@ -311,8 +285,14 @@
+@@ -311,8 +286,15 @@
                  )
                  os.makedirs(example_result_dir, exist_ok=True)
                  try:
@@ -94,6 +95,7 @@
 +                            agent, args.myco_arm,
 +                            shlex.split(args.myco_gate_cmd) if args.myco_gate_cmd else None,
 +                            task_id=example_id, run_id=f"{args.myco_run_prefix}-{example_id}",
++                            profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm),
 +                            controller=MycoControllerHandle(
 +                                env.provider.get_ip_address, env.path_to_vm)),
                          env,
