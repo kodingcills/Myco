@@ -73,6 +73,13 @@ FLEET_FILES = {
     ),
 }
 REPO_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
+# #1021: the Hugging Face asset pin (src/benchmark/upstream/hf_asset_pin.py). Every task config
+# is pinned before env.reset, a real run installs the fetch guard, and the stamp records the pin.
+UPSTREAM_DIR = os.path.dirname(HERE)
+HF_PIN_MODULE = "src/benchmark/upstream/hf_asset_pin.py"
+if UPSTREAM_DIR not in sys.path:
+    sys.path.insert(0, UPSTREAM_DIR)
+import hf_asset_pin  # noqa: E402
 
 
 class ParityError(Exception):
@@ -107,8 +114,10 @@ def stamp(osworld_dir, commit, provider, image_digest):
         digest = sha256_file(os.path.join(REPO_ROOT, rel))
         if digest is not None:
             fleet[rel] = digest
+    hf_assets = {"repo": hf_asset_pin.HF_REPO, "revision": hf_asset_pin.HF_REVISION,
+                 "moduleSha256": sha256_file(os.path.join(REPO_ROOT, HF_PIN_MODULE))}
     return {"repo": OSWORLD_REPO, "commit": commit, "files": files, "provider": provider,
-            "imageDigest": image_digest, "fleetFiles": fleet}
+            "imageDigest": image_digest, "fleetFiles": fleet, "hfAssets": hf_assets}
 
 
 def run_sequence(make_env, task_config, actions):
@@ -136,7 +145,11 @@ def load_task(osworld_dir, task):
     if sha256_file(path) != task["taskFileSha256"]:
         raise ParityError("TASK_FILE_CHANGED")
     with open(path, encoding="utf-8") as f:
-        return json.load(f)
+        config = json.load(f)
+    try:
+        return hf_asset_pin.pin_example(config)
+    except hf_asset_pin.HfPinRefused as exc:
+        raise ParityError(exc.code) from None
 
 
 def records_for(sample, osworld_dir, env_name, make_env, host_label, image_digest, commit,
@@ -176,6 +189,7 @@ def real_env_factory(osworld_dir, provider):
     for path in (HERE, osworld_dir):
         if path not in sys.path:
             sys.path.insert(0, path)
+    hf_asset_pin.install_fetch_guard()
     from desktop_env.desktop_env import DesktopEnv  # noqa: PLC0415 - only in a real run
 
     def make():

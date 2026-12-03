@@ -1,0 +1,275 @@
+/**
+ * #1091: the R1 launcher, the R1 grader and the plumbing check use ONE run directory, and the
+ * launcher starts the #1072-patched runner the way its patch requires (`--myco_model_route`).
+ *
+ * End to end, fakes only: a synthetic OSWorld checkout (its files are NOT the pinned ones), and
+ * a fake patched runner that holds the launcher's invocation to the patch's own argparse (every
+ * `--myco_*` flag the patch adds, read from the committed patch; a missing required flag or an
+ * unknown one exits 2, as argparse does), imports every module the patch imports at the top of
+ * the runner, read from the patch, from the run's staged module directory (#1097 F2; a module
+ * the launch did not stage exits 1, as the real runner fails at import), and then does what the
+ * patched runner does with the flags: the fleet provider's ledger line, and one episode of the REAL route built from the
+ * route file the launcher passed (`from_route_file`), imported from the run's staged module
+ * directory and wrapped by the REAL DONE hook (test/benchmark/osworld_plumbing_seam_check.py,
+ * runner mode, with a fake `claude` and a fake gate server), with OSWorld's outputs under the
+ * `--result_dir` the launcher passed. No model, no network, no VM, no container, no paid API.
+ * PLUMBING, NOT EVIDENCE: every row here is synthetic.
+ *
+ * Claims proved:
+ *  - the launcher passes every flag the patch requires, `--myco_model_route` naming the run's
+ *    own route file, no `--myco_*` flag the patch lacks, and starts the runner exactly once;
+ *  - what the launcher, the route, the recorder, upstream and the provider leave on disk is one
+ *    run directory that both the plumbing check and `gradeR1Run` read: on the synthetic checkout
+ *    every refusal is a harness-pin code and nothing else; with the stamp the launcher computes
+ *    on the pinned checkout (the stamp's harness and checkout listing pinned, as `pinnedRun` in
+ *    upstream-r1-launch.test.ts does), the plumbing check passes all three properties and the
+ *    grader grades the score upstream wrote;
+ *  - a missing route flag or a stamp at another path fails both, promptly;
+ *  - a launch that stages one of the operator command's modules fewer fails at import (F2).
+ * The fakes live in upstream-r1-launch-fakes.ts, shared with the operator command's test.
+ */
+import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+import { R1_ROUTE_MODULES } from "../../scripts/r1-launch.ts";
+import { sha256Hex } from "../../src/benchmark/upstream/import.ts";
+import {
+  launchR1Trial,
+  MODULE_DIR,
+  type R1TrialLaunch,
+  type RunnerInvocation,
+} from "../../src/benchmark/upstream/launch.ts";
+import {
+  DECISIONS_DIR,
+  MANIFEST_FILE,
+  META_FILE,
+  ROUTE_FILE,
+  ROUTE_RECORD_DIR,
+} from "../../src/benchmark/upstream/plumbing.ts";
+import {
+  DESKTOP_LEDGER_FILE,
+  gradeR1Run,
+  RUN_RESULTS_DIR,
+  RUN_STAMP_FILE,
+} from "../../src/benchmark/upstream/r1-grade.ts";
+import {
+  asOnPinnedCheckout,
+  check,
+  fakeCheckout,
+  IMAGE_REF,
+  MODEL,
+  PATCH_FLAGS,
+  PATCH_IMPORTS,
+  patchedRunner,
+  pinCodesOnly,
+  REGISTERED,
+  ROOT,
+  TASK,
+} from "./upstream-r1-launch-fakes.ts";
+
+const work = mkdtempSync(join(tmpdir(), "myco-r1-launch-e2e-"));
+afterAll(() => rmSync(work, { recursive: true, force: true }));
+let n = 0;
+
+/** The modules the patched runner imports beyond the launcher's own (the operator command's list). */
+const ROUTE_MODULES = R1_ROUTE_MODULES.map((rel) => join(ROOT, rel));
+const ROUTE_MODULE_DIGESTS = Object.fromEntries(
+  ROUTE_MODULES.map((p) => [p.split("/").at(-1) as string, sha256Hex(readFileSync(p))]),
+);
+
+const launchOpts = (osworldDir: string, resultsRoot: string): R1TrialLaunch => ({
+  osworldDir,
+  repoRoot: ROOT,
+  resultsRoot,
+  runPrefix: "plumb",
+  taskId: TASK,
+  arm: "gate-before-done",
+  model: MODEL,
+  maxSteps: 15,
+  imageRef: IMAGE_REF,
+  gateCmd: "myco-gate {taskId} {runId}",
+  extraModules: ROUTE_MODULES,
+  route: { claudeCommand: join(resultsRoot, "..", "bin", "claude"), turnTimeoutS: 20 },
+  plumbing: true,
+});
+
+/** Launch one trial through `run` (the fake patched runner by default). */
+function launch(run?: (inv: RunnerInvocation) => number) {
+  const base = join(work, `trial-${n++}`);
+  const results = join(base, "results-root");
+  const runner = patchedRunner(work);
+  const out = launchR1Trial(launchOpts(fakeCheckout(work), results), run ?? runner.run, {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+  });
+  return {
+    ...out,
+    calls: runner.calls,
+    importFailures: runner.importFailures,
+    resultsRoot: results,
+  };
+}
+
+const grade = (runDir: string, runId: string) =>
+  gradeR1Run(runDir, {
+    runId,
+    taskId: TASK,
+    registeredImageDigest: REGISTERED,
+    extraModules: ROUTE_MODULE_DIGESTS,
+  });
+describe("#1097 F2: the fake runner imports what the committed patch imports at the top of the runner", () => {
+  it("reads the patch's top-level import statements, including profile capture", () => {
+    expect(PATCH_IMPORTS).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/^from myco_claude_code_agent import ClaudeCodeAgent /),
+        expect.stringMatching(/^from myco_done_gate import /),
+        expect.stringMatching(/^from myco_profile_capture import GuestProfile /),
+        expect.stringMatching(/^from hf_asset_pin import /),
+      ]),
+    );
+  });
+
+  it("a launch that stages one module fewer fails at import, before any trial, as the real runner would", () => {
+    for (const dropped of ROUTE_MODULES) {
+      const base = join(work, `trial-${n++}`);
+      const results = join(base, "results-root");
+      const runner = patchedRunner(work);
+      const t = launchR1Trial(
+        {
+          ...launchOpts(fakeCheckout(work), results),
+          extraModules: ROUTE_MODULES.filter((p) => p !== dropped),
+        },
+        runner.run,
+        { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      );
+      const name = dropped.split("/").at(-1) as string;
+      expect(t.exitCode, name).toBe(1);
+      expect(runner.importFailures[0]?.length, name).toBeGreaterThan(0);
+      expect(existsSync(join(t.runDir, RUN_RESULTS_DIR)), name).toBe(false);
+      asOnPinnedCheckout(t.runDir);
+      expect(check(t.runDir).pass, name).toBe(false);
+    }
+  }, 120_000);
+});
+
+describe("#1091: the launcher starts the patched runner as its patch requires", () => {
+  it("the patch defines --myco_model_route as a required flag, and the launcher passes every required flag, no other --myco_* flag, and the run's own route file", () => {
+    expect(PATCH_FLAGS).toEqual(
+      expect.arrayContaining([
+        { flag: "--myco_arm", required: true },
+        { flag: "--myco_run_prefix", required: true },
+        { flag: "--myco_model_route", required: true },
+        { flag: "--myco_gate_cmd", required: false },
+      ]),
+    );
+    const t = launch();
+    expect(t.exitCode).toBe(0);
+    expect(t.calls).toHaveLength(1);
+    const args = t.calls[0]?.args as readonly string[];
+    const passed = args.filter((a) => a.startsWith("--myco_"));
+    for (const f of PATCH_FLAGS.filter((x) => x.required)) expect(passed, f.flag).toContain(f.flag);
+    for (const a of passed) expect(PATCH_FLAGS.map((f) => f.flag)).toContain(a);
+    expect(new Set(passed).size).toBe(passed.length);
+    expect(args[args.indexOf("--myco_model_route") + 1]).toBe(join(t.runDir, ROUTE_FILE));
+    expect(args[args.indexOf("--result_dir") + 1]).toBe(join(t.runDir, RUN_RESULTS_DIR));
+  }, 120_000);
+});
+
+describe("#1091: one run directory for the launcher, the R1 grader and the plumbing check", () => {
+  it("the launcher's, route's, recorder's, upstream's and provider's files form one run directory that both readers accept", () => {
+    const t = launch();
+    expect(t.exitCode).toBe(0);
+    expect(t.runDir).toBe(join(t.resultsRoot, `plumb-${TASK}`));
+    expect(readdirSync(t.runDir).sort()).toEqual(
+      [
+        DECISIONS_DIR,
+        MANIFEST_FILE,
+        META_FILE,
+        DESKTOP_LEDGER_FILE,
+        RUN_STAMP_FILE,
+        ROUTE_FILE,
+        ROUTE_RECORD_DIR,
+        MODULE_DIR,
+        RUN_RESULTS_DIR,
+      ].sort(),
+    );
+    // The route file names this run directory, so the route's and the recorder's own records
+    // land beside the stamp; upstream's outputs land under results/ at the stamp's path.
+    expect(JSON.parse(readFileSync(join(t.runDir, ROUTE_FILE), "utf8")).runDir).toBe(t.runDir);
+    expect(existsSync(join(t.runDir, ROUTE_RECORD_DIR, t.runId, "launch.json"))).toBe(true);
+    expect(existsSync(join(t.runDir, DECISIONS_DIR, `${t.runId}.jsonl`))).toBe(true);
+    expect(readFileSync(join(t.runDir, RUN_RESULTS_DIR, t.stamp.resultTxt), "utf8").trim()).toBe(
+      "1.0",
+    );
+    // On the synthetic checkout both readers find everything; they refuse only the harness pins.
+    const c = check(t.runDir);
+    expect(c.errors).toEqual([]);
+    expect(c.properties.slice(0, 2)).toEqual([
+      { id: "agent-acted", pass: true, codes: [] },
+      { id: "gate-fired", pass: true, codes: [] },
+    ]);
+    const scored = c.properties[2];
+    expect(scored?.id).toBe("evaluator-scored");
+    expect(pinCodesOnly(scored?.codes ?? []), String(scored?.codes)).toBe(true);
+    const g = grade(t.runDir, t.runId);
+    expect(g).toMatchObject({
+      status: "ungradable",
+      runId: t.runId,
+      arm: "gate-before-done",
+      imageDigest: REGISTERED,
+      lastAction: "DONE",
+    });
+    expect(pinCodesOnly(g.codes), String(g.codes)).toBe(true);
+    // With the stamp the launcher computes on the pinned checkout, both pass.
+    asOnPinnedCheckout(t.runDir);
+    const pinned = check(t.runDir);
+    expect(pinned.errors).toEqual([]);
+    expect(pinned.properties).toEqual([
+      { id: "agent-acted", pass: true, codes: [] },
+      { id: "gate-fired", pass: true, codes: [] },
+      { id: "evaluator-scored", pass: true, codes: [] },
+    ]);
+    expect(pinned.pass).toBe(true);
+    expect(pinned.plumbing).toBe(true);
+    expect(pinned.measured?.stepsUsed).toBe(2);
+    expect(grade(t.runDir, t.runId)).toMatchObject({
+      status: "pass",
+      upstreamScore: 1,
+      imageDigest: REGISTERED,
+      codes: ["UPSTREAM_EVALUATE_PASS"],
+    });
+  }, 120_000);
+
+  it("a launch without the route flag fails both readers promptly: the patched runner exits before any trial", () => {
+    const runner = patchedRunner(work);
+    const t = launch((inv) => {
+      const i = inv.args.indexOf("--myco_model_route");
+      return runner.run({ ...inv, args: [...inv.args.slice(0, i), ...inv.args.slice(i + 2)] });
+    });
+    expect(t.exitCode).toBe(2);
+    expect(existsSync(join(t.runDir, RUN_RESULTS_DIR))).toBe(false);
+    asOnPinnedCheckout(t.runDir);
+    const c = check(t.runDir);
+    expect(c.pass).toBe(false);
+    expect(c.errors).toEqual(expect.arrayContaining(["ROUTE_LAUNCH_MISSING", "NO_TRIAL"]));
+    // No desktop was started and no score written: refused, never graded.
+    expect(grade(t.runDir, t.runId)).toMatchObject({
+      status: "ungradable",
+      upstreamScore: null,
+      codes: ["IMAGE_DIGEST_MISSING", "HARNESS_IMAGE_NOT_PINNED"],
+    });
+  });
+
+  it("a stamp anywhere but the run directory's root fails both readers: under results/, or under the old plumbing name", () => {
+    for (const elsewhere of [join(RUN_RESULTS_DIR, RUN_STAMP_FILE), "harness-stamp.json"]) {
+      const t = launch();
+      asOnPinnedCheckout(t.runDir);
+      expect(check(t.runDir).pass).toBe(true);
+      renameSync(join(t.runDir, RUN_STAMP_FILE), join(t.runDir, elsewhere));
+      const c = check(t.runDir);
+      expect(c.pass, elsewhere).toBe(false);
+      expect(c.errors, elsewhere).toContain("STAMP_MISSING");
+      expect(grade(t.runDir, t.runId).codes, elsewhere).toEqual(["RUN_STAMP_MISSING"]);
+    }
+  }, 120_000);
+});
