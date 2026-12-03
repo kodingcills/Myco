@@ -102,6 +102,8 @@ const IMPLEMENTATIONS: Record<string, string> = {
   "src/win/calc-adapter.ts": "implements AppAdapter",
   "src/faults/arm.ts": "AppAdapter decorator (fault injection) around an AppAdapter",
   "src/faults/security/agent.ts": "AppAdapter decorator (security suite) around an AppAdapter",
+  "src/faults/recovery/inject.ts":
+    "AppAdapter decorator (recovery fault injection, #902) around the fake app",
   "src/integration/trial.ts": "AppAdapter decorator inside the trial runner",
   "src/discovery/mock-desktop.ts": "implements DesktopTransport",
   "src/discovery/runtime-transport.ts": "implements DesktopTransport",
