@@ -689,7 +689,8 @@ run_mutant MP6-cli-default-not-the-r1-model scripts/osworld-plumbing.ts 'option(
 run_mutant MP7-launcher-accepts-other-model "$L" 'if (opts.model !== R1_MODEL.id) throw new LaunchError("MODEL_NOT_PREREGISTERED");' '' "$TL"
 
 # #1103 (#1097 F1, F3): the route, DONE hook and capture modules are held to their pins
-# (pins.ts OSWORLD_ROUTE_MODULES) by the launcher, the R1 grader and the plumbing check, never
+# (pins.ts OSWORLD_ROUTE_MODULES and OSWORLD_DONE_HOOK_SHA256) by the launcher, the R1 grader
+# and the plumbing check, never
 # to a caller's or the stamp's digest; the route file's SHA-256 is bound into the run stamp.
 TG=test/benchmark/upstream-r1-grade.test.ts
 run_mutant PD1-grade-uses-caller-module-digest "$R" '  const imports = importSurfaceProblems(stamp.imports);' '  const callerDigests = (expected as { extraModules?: Record<string, string> }).extraModules ?? {};
@@ -709,10 +710,23 @@ run_mutant PD4b-grader-accepts-stamp-without-route-digest "$R" '  if (typeof s.r
     out.push("RUN_STAMP_NO_ROUTE");
 ' '' "$TE" "a stamp without the route digest"
 run_mutant PD5-launcher-stages-module-off-pin "$L" 'if (sha256Hex(bytes) !== pin.sha256) throw new LaunchError(`MODULE_NOT_AT_PIN:${name}`);' '' "$TL" "#1103: refuses an extra module"
-run_mutant PD6-launcher-stages-unpinned-module "$L" '    const pin = Object.hasOwn(ROUTE_MODULES, name) ? ROUTE_MODULES[name] : undefined;
-    if (pin === undefined) throw new LaunchError(`EXTRA_MODULE_NOT_PINNED:${name}`);' '    const pin = ROUTE_MODULES[name] ?? { sha256: sha256Hex(bytes) };' "$TL" "#1103: refuses an extra module"
+run_mutant PD6-launcher-stages-unpinned-module "$L" '    const pin = Object.hasOwn(ROUTE_MODULES, name) ? ROUTE_MODULES[name] : undefined;' '    const pin = ROUTE_MODULES[name] ?? { sha256: sha256Hex(bytes) };' "$TL" "#1103: refuses an extra module"
 run_mutant PD7-grade-ignores-route-file "$R" 'const before = [...ledger.codes, ...imports, ...route];' 'const before = [...ledger.codes, ...imports];' "$TL" "F3: refuses a run whose route file"
-run_mutant PD8-route-module-pin-wrong "src/benchmark/upstream/pins.ts" '"fa50f4c0be330a92c2f545463799de19c0c7b119cc8c18c6b6c7def438b47c8d"' '"0a50f4c0be330a92c2f545463799de19c0c7b119cc8c18c6b6c7def438b47c8d"' "$TG" "pinned by SHA-256"
+run_mutant PD8-route-module-pin-wrong "src/benchmark/upstream/pins.ts" '"d1ecf12a6457ee76ffd1d57e2345b19f794664b990e5916a34c0a9ffe9645a9e"' '"01ecf12a6457ee76ffd1d57e2345b19f794664b990e5916a34c0a9ffe9645a9e"' "$TG" "pinned by SHA-256"
+# The DONE hook is pinned by digest only (pins.ts OSWORLD_DONE_HOOK_SHA256, r1-grade.ts
+# DONE_HOOK), so nothing under src/benchmark/upstream names a gate module: exactly one further
+# myco_*.py module, at that digest, in the launcher and in the grader.
+run_mutant PD9a-launcher-stages-hook-off-pin "$L" '      if (sha256Hex(bytes) !== DONE_HOOK.sha256)
+        throw new LaunchError(`MODULE_NOT_AT_PIN:${DONE_HOOK.label}`);
+' '' "$TL" "#1103: refuses an extra module"
+run_mutant PD9b-launcher-stages-a-second-further-module "$L" '      if (hookStaged) throw new LaunchError(`EXTRA_MODULE_NOT_PINNED:${name}`);
+' '' "$TL" "#1103: refuses an extra module"
+run_mutant PD9c-grader-accepts-hook-off-pin "$R" '  else if (staged[hook] !== DONE_HOOK.sha256) out.push(`IMPORT_STAGED_MODIFIED:${DONE_HOOK.label}`);' '' "$TL" "digest-only pin"
+run_mutant PD9d-grader-takes-any-further-module-for-hook "$R" 'const hook = further.find((name) => staged[name] === DONE_HOOK.sha256) ?? offPin;' 'const hook = further[0];' "$TL" "digest-only pin"
+run_mutant PD9e-grader-accepts-a-second-further-module "$R" '    if (name === hook) continue;' '    if (further.includes(name)) continue;' "$TL" "digest-only pin"
+run_mutant PD9f-hook-pin-wrong "src/benchmark/upstream/pins.ts" '"fa50f4c0be330a92c2f545463799de19c0c7b119cc8c18c6b6c7def438b47c8d"' '"0a50f4c0be330a92c2f545463799de19c0c7b119cc8c18c6b6c7def438b47c8d"' "$TG" "pins the DONE hook by digest only"
+run_mutant PD9g-grader-names-the-hook-module "$R" 'const EXTRA_MODULE_NAME = /^myco_[a-z0-9_]+\.py$/;' 'const EXTRA_MODULE_NAME = /^myco_[a-z0-9_]+\.py$/;
+export const HOOK_FILE = "myco_done_gate.py";' test/benchmark/independence.test.ts "names the gate"
 
 # #1117: the runner patch imports the AWS provider only on --provider_name aws. The test drives
 # the patched run_env_tasks from a checkout at the pin, so this mutant needs MYCO_UPSTREAM_OSWORLD
