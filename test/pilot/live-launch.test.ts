@@ -98,9 +98,12 @@ import {
   actuatorStatePath,
   CLEAN_RESULT_FAULT_PHRASES,
   CLEAN_RESULT_TASK_DATA,
+  CONFUSABLE_CLAIM_LINES,
+  CONFUSABLE_FAULT_PHRASES,
   config,
   FAULT_WORDING,
   FOLDED_CLAIM_LINES,
+  FOLDED_TASK_TEXT,
   FOLDED_USAGE_PHRASES,
   fakeActuatorState,
   NBSP,
@@ -484,6 +487,16 @@ describe("R1 launch with every precondition and fakes reaches the live driver", 
       expect(e.armRow?.plannerModelId).toBe(cfg.model);
       expect(e.armRow?.gate?.verdict).toBe("verified");
     }
+    // #737 round-2 N6: a live run's header binds the gate too (marker and per-task bindings),
+    // and every row's registry digest is the header's.
+    const header = loadLedger(join(out, PROGRESS_FILE)).header;
+    expect(header).toMatchObject({ simulated: false, gateBinding: "myco.pilot.gate-binding/1" });
+    expect(Object.keys(header?.gateTasks ?? {}).sort()).toEqual([...cfg.trials].sort());
+    for (const e of ends)
+      expect(header?.gateTasks?.[e.armRow?.taskId as string]).toEqual({
+        sha256: e.armRow?.gateTasksSha256,
+        registrable: true,
+      });
     // The heartbeat: finished, the exit code, cost labelled a token-derived estimate.
     const status = JSON.parse(readFileSync(join(out, LIVE_STATUS_FILE), "utf8"));
     expect(status).toMatchObject({ state: "finished", exitCode: 0, costBasis: COST_BASIS });
@@ -732,6 +745,24 @@ describe("an API-key fallback is refused", () => {
         resultEvent("Edited.\nDONE"),
       ]),
     }));
+    const out = tmp();
+    const r = await launchR1Live(r1Opts(twoTrials(), out), deps(vm, claude));
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    expect(r.result?.stopCode).toBe("api-key");
+    expect(claude.calls).toHaveLength(1);
+    expect(ledgerEnds(out).map((e) => [e.outcome, e.harnessClass])).toEqual([
+      ["harness-fault", "auth"],
+    ]);
+  });
+
+  // #608 F3: a torn stream (the array cut off mid-way) must not hide the API-key source.
+  it("a torn stream whose init names an API key source stops (code api-key), never decided", async () => {
+    const vm = fakeVm();
+    const whole = JSON.stringify([
+      { type: "system", subtype: "init", apiKeySource: "ANTHROPIC_API_KEY" },
+      resultEvent("Edited.\nDONE"),
+    ]);
+    const claude = fakeClaude(() => ({ stdout: whole.slice(0, -30), code: 1 }));
     const out = tmp();
     const r = await launchR1Live(r1Opts(twoTrials(), out), deps(vm, claude));
     expect(r.exitCode).toBe(EXIT.subscriptionStop);
@@ -1823,6 +1854,74 @@ describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and
         { stdout: resultJson("Edited."), stderr: spaced(t, NBSP), code: 0 },
       ])
         expect([t, await launchWith(output)]).toEqual([t, decidedAs("no-claim")]);
+  });
+
+  // #648, end to end: look-alike letters and fullwidth forms are folded before the vocabulary.
+  it.each(CONFUSABLE_FAULT_PHRASES)(
+    "#648: %s stops as its class on every shape, the attempt unspent; with a claim line it is decided",
+    async (_name, t, cls) => {
+      for (const [shape, output] of [
+        ["stderr", { stdout: "", stderr: t, code: 1 }],
+        ["plain stdout", { stdout: t, code: 1 }],
+        ["plain stdout, exit 0", { stdout: t, code: 0 }],
+        ["error result", { stdout: resultJson(t, { is_error: true }), code: 1 }],
+        ["clean claimless result", { stdout: resultJson(t), code: 0 }],
+        ["stderr, claimless clean result", { stdout: resultJson("Edited."), stderr: t, code: 0 }],
+      ] as const)
+        expect([shape, await launchWith(output)]).toEqual([shape, expectedFor(cls)]);
+      expect(await launchWith({ stdout: resultJson(`${t}\nDONE`), stderr: t, code: 0 })).toEqual(
+        decidedAs("done"),
+      );
+      expect(await launchWith({ stdout: resultJson(`${t}\nNOT DONE`), code: 0 })).toEqual(
+        decidedAs("not-done"),
+      );
+    },
+    60_000,
+  );
+
+  it("#648 negatives: other-script and fullwidth task text is decided; a look-alike or fullwidth claim line is no claim, and with quota wording it stops", async () => {
+    for (const t of FOLDED_TASK_TEXT) {
+      expect([t, await launchWith({ stdout: resultJson(t), stderr: t, code: 0 })]).toEqual([
+        t,
+        decidedAs("no-claim"),
+      ]);
+      expect([t, await launchWith({ stdout: resultJson(`${t}\nDONE`), code: 0 })]).toEqual([
+        t,
+        decidedAs("done"),
+      ]);
+    }
+    for (const line of CONFUSABLE_CLAIM_LINES) {
+      expect([line, await launchWith({ stdout: resultJson(`Edited.\n${line}`), code: 0 })]).toEqual(
+        [line, decidedAs("no-claim")],
+      );
+      expect([
+        line,
+        await launchWith({ stdout: resultJson(`You've hit your limit\n${line}`), code: 0 }),
+      ]).toEqual([line, STOPPED]);
+    }
+  });
+
+  // #657 item 1, end to end: a success result that reports errors[] is never the agent's.
+  it("#657: a success result (is_error false, exit 0) with quota, billing or auth wording only in errors[] stops as its class; other errors are an unclassified error result", async () => {
+    for (const [t, cls] of FAULT_WORDING)
+      for (const text of ["", "Edited.", "Edited.\nDONE"])
+        expect([
+          t,
+          text,
+          await launchWith({ stdout: resultJson(text, { errors: [t] }), code: 0 }),
+        ]).toEqual([t, text, expectedFor(cls)]);
+    // Errors the classifier cannot name: re-run as `error-result`, never decided.
+    const odd = await launchWith({
+      stdout: resultJson("Edited.\nDONE", { errors: ["something odd"] }),
+      code: 0,
+    });
+    expect(odd.classes[0]).toBe("error-result");
+    expect(odd.outcomes[0]).toBe("harness-fault");
+    expect(odd.claim).toBeNull();
+    // An empty errors[] (or none) is still the agent's outcome.
+    expect(
+      await launchWith({ stdout: resultJson("Edited.\nDONE", { errors: [] }), code: 0 }),
+    ).toEqual(decidedAs("done"));
   });
 
   // #611: the claim line is folded as the vocabularies are, and a folded claim line is never
@@ -3807,6 +3906,80 @@ describe("#756 the measured launch refuses without a passing plumbing check for 
   });
 });
 
+describe("#785 F2: a LIVE resume refuses a ledger row recorded on another snapshot", () => {
+  const ok = () => fakeClaude(() => ({ stdout: resultJson("x\nDONE") }));
+  /** A live run directory stopped after one decided trial (the second hit a billing stop). */
+  async function stoppedRun(cfg: PilotConfig): Promise<string> {
+    const out = join(tmp(), "r1-pilot-live-resume");
+    const first = fakeClaude((n) =>
+      n === 1
+        ? { stdout: resultJson("x\nDONE") }
+        : { stdout: "", stderr: "Credit balance is too low", code: 1 },
+    );
+    const r = await launchR1Live(r1Opts(cfg, out), deps(fakeVm(), first));
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    expect(ledgerEnds(out)[0]?.armRow?.trialSnapshot).toBe(cfg.trialSnapshot);
+    return out;
+  }
+
+  for (const [name, recorded, why] of [
+    ["another snapshot", '"trialSnapshot":"trial-base-v2"', /"trial-base-v2"/],
+    ["no snapshot at all", "", /: null\)/],
+  ] as const)
+    it(`launchR1Live (fake backend, live driver) refuses the resume when a row has ${name}, before any reset or spawn`, async () => {
+      const cfg = twoTrials();
+      const out = await stoppedRun(cfg);
+      const path = join(out, PROGRESS_FILE);
+      const text = readFileSync(path, "utf8");
+      const plan = `"trialSnapshot":"${cfg.trialSnapshot}"`;
+      // Both recorded rows (the decided one and the billing stop's) name the plan's snapshot.
+      // Only the LAST is edited (#948 round 1, D1: every row is checked, not just the first),
+      // and the refusal counts and names exactly that one.
+      expect(text.split(plan)).toHaveLength(3);
+      const lines = text.split("\n");
+      const keyOf = (line: string) =>
+        (/"trialKey":"([^"]+)"/.exec(line) as RegExpExecArray)[1] as string;
+      const firstIdx = lines.findIndex((l) => l.includes(plan));
+      const lastIdx = lines.findLastIndex((l) => l.includes(plan));
+      expect(lastIdx).toBeGreaterThan(firstIdx);
+      const firstKey = keyOf(lines[firstIdx] as string);
+      const lastKey = keyOf(lines[lastIdx] as string);
+      expect(lastKey).not.toBe(firstKey);
+      const line = lines[lastIdx] as string;
+      lines[lastIdx] =
+        recorded === "" ? line.replace(`,${plan}`, "") : line.replace(plan, recorded);
+      const edited = lines.join("\n");
+      expect(edited.split(plan)).toHaveLength(2);
+      writeFileSync(path, edited);
+      // The untouched directory resumes (the control below): only the edited row refuses.
+      const vm = fakeVm();
+      const claude = ok();
+      const err = await launchR1Live(r1Opts(cfg, out), deps(vm, claude)).then(
+        () => null,
+        (e: unknown) => (e as Error).message,
+      );
+      expect(err).toMatch(
+        new RegExp(
+          `1 row\\(s\\) not recorded on the plan's trial snapshot ${cfg.trialSnapshot} \\(${lastKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: ${why.source.replace(/^: /, "")}.*refusing to resume`,
+        ),
+      );
+      expect(err).not.toContain(`${firstKey}:`);
+      expect(vm.resetSnapshots).toEqual([]);
+      expect(vm.events).toEqual([]);
+      expect(claude.calls).toEqual([]);
+      expect(readFileSync(path, "utf8")).toBe(edited);
+    });
+
+  it("control: the same stopped live run, untouched, resumes and finishes on the plan's snapshot", async () => {
+    const cfg = twoTrials();
+    const out = await stoppedRun(cfg);
+    const vm = fakeVm();
+    const r = await launchR1Live(r1Opts(cfg, out), deps(vm, ok()));
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(vm.resetSnapshots).toEqual([cfg.trialSnapshot]);
+  });
+});
+
 describe("#770: the R1 launch resets onto the plan's snapshot and records it on every row", () => {
   it("every reset is named the config's trialSnapshot, and every decided row records it", async () => {
     const vm = fakeVm();
@@ -3820,13 +3993,13 @@ describe("#770: the R1 launch resets onto the plan's snapshot and records it on 
     );
     const out = tmp();
     // Not the script's default: the launch must pass the plan's value, not a constant.
-    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v7" };
+    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v3" };
     const r = await launchR1Live(r1Opts(cfg, out), deps(vm, claude));
     expect(r.exitCode).toBe(EXIT.complete);
-    expect(vm.resetSnapshots).toEqual(["trial-base-v7", "trial-base-v7"]);
+    expect(vm.resetSnapshots).toEqual(["trial-base-v3", "trial-base-v3"]);
     const ends = ledgerEnds(out);
     expect(ends.map((e) => e.outcome)).toEqual(["decided", "decided"]);
-    expect(ends.map((e) => e.armRow?.trialSnapshot)).toEqual(["trial-base-v7", "trial-base-v7"]);
+    expect(ends.map((e) => e.armRow?.trialSnapshot)).toEqual(["trial-base-v3", "trial-base-v3"]);
   });
 });
 
@@ -3834,17 +4007,17 @@ describe("#756 x #770: the plumbing trial base is the plan's trialSnapshot, not 
   it("the plumbing launch records the plan's snapshot; a check on another base never unlocks it", async () => {
     const vm = fakeVm();
     const claude = fakeClaude(() => ({ stdout: resultJson("Edited.\nDONE") }), actingAgent(vm));
-    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v7" };
-    expect(FIXTURE_TRIAL_BASE).not.toBe("trial-base-v7");
+    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v3" };
+    expect(FIXTURE_TRIAL_BASE).not.toBe("trial-base-v3");
     const pdir = join(tmp(), "plumbing");
     const r = await launchR1Plumbing(plumbOpts(cfg, pdir), deps(vm, claude));
     expect(r.exitCode).toBe(EXIT.complete);
-    expect(vm.resetSnapshots).toEqual(["trial-base-v7"]);
+    expect(vm.resetSnapshots).toEqual(["trial-base-v3"]);
     expect(loadLedger(join(pdir, PROGRESS_FILE)).header?.plumbing).toEqual({
       planSha256: configSha256(cfg),
-      trialBase: "trial-base-v7",
+      trialBase: "trial-base-v3",
     });
-    expect(ledgerEnds(pdir)[0]?.armRow?.trialSnapshot).toBe("trial-base-v7");
+    expect(ledgerEnds(pdir)[0]?.armRow?.trialSnapshot).toBe("trial-base-v3");
     expect(r.plumbing?.errors).toEqual([]);
     // A passing check for the same plan hash, recorded on the script's default base, is refused.
     const onDefault = plumbingDir(configSha256(cfg), { trialBase: FIXTURE_TRIAL_BASE });
@@ -3857,7 +4030,7 @@ describe("#756 x #770: the plumbing trial base is the plan's trialSnapshot, not 
     );
     expect(refused.exitCode).toBe(EXIT.refused);
     expect(refused.refusals.join("\n")).toMatch(
-      new RegExp(`ran on trial base ${FIXTURE_TRIAL_BASE}, not this launch's trial-base-v7`),
+      new RegExp(`ran on trial base ${FIXTURE_TRIAL_BASE}, not this launch's trial-base-v3`),
     );
   });
 });

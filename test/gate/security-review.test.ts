@@ -10,9 +10,10 @@
  *     open PRs carry a tripwire that fails when they merge (round 2, D1').
  *  2. The round-1 refs anchored to `12c35ea`, and the claims round 1 got wrong ("codes
  *     only", the #514 lock), do not come back.
- *  3. The behaviour H-16 and H-17 describe is real: oracle reason text and the sealed
- *     fixture's name and digest reach the agent through the MCP reply. When a fix changes
- *     that, this test fails and the doc must change with it.
+ *  3. The behaviour H-16 and H-17 describe is real: since #1045 the agent's reasons are
+ *     code-keyed gate text (no cell name, no collateral list with corrections off), and the
+ *     sealed fixture's name and digest reach the agent through the MCP reply. When a fix
+ *     changes that, this test fails and the doc must change with it.
  *
  * Fakes only: a temp evidence root and the in-process MCP handler. No model, no VM.
  */
@@ -21,9 +22,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
+import type { ReasonCode } from "../../src/gate/api.ts";
 import { calcRecordEditFamily } from "../../src/gate/families.ts";
 import { buildRegistry, createGate, fileEvidenceReader } from "../../src/gate/gate.ts";
 import { GATE_TOOL, handleLine } from "../../src/gate/mcp-server.ts";
+import { agentReasons } from "../../src/gate/reasons.ts";
 import { generateFixture } from "../../src/tasks/fixture.ts";
 import { groundTruth } from "../../src/tasks/intent.ts";
 import { tempRoot, writeState } from "./helpers.ts";
@@ -128,7 +131,6 @@ const ANCHORS: ReadonlyArray<readonly [string, RegExp] | readonly [string, RegEx
   ["api.ts › GateResult", /export interface GateResult/],
   ["mcp-server.ts › callTool", /structuredContent: result/],
   ["cli.ts › operatorGate", /function operatorGate/],
-  ["api.ts › parseGateRequest", /unknown request field\(s\): \$\{unknown\.join/],
   ["sealed.ts › createSealedGate", /export function createSealedGate/],
   [
     "gate.ts › createGate › decide",
@@ -146,9 +148,10 @@ const ANCHORS: ReadonlyArray<readonly [string, RegExp] | readonly [string, RegEx
   ["mcp-server.ts › serveStdio", /createInterface\(/],
   ["mcp-server.ts › handleLine", /export async function handleLine/],
   ["api.ts › parseGateRequest", /record\.claim\.length > CLAIM_LIMIT/],
-  // H-02
-  ["mcp-server.ts › callTool", /unknown tool: \$\{params\.name\}/],
-  ["mcp-server.ts › handleLine", /method not found: \$\{request\.method\}/],
+  // H-02 (fixed by #1045): fixed MCP error text, a count instead of key names
+  ["mcp-server.ts › callTool", /message: "unknown tool" \}/],
+  ["mcp-server.ts › handleLine", /message: "method not found" \}/],
+  ["api.ts › parseGateRequest", /unknown request field\(s\): \$\{unknown\.length\}/],
   // H-03
   ["api.ts › parseGateRequest", /claim is longer than/],
   ["cli.ts › operatorGate", /appendFileSync\(audit/],
@@ -202,8 +205,14 @@ const ANCHORS: ReadonlyArray<readonly [string, RegExp] | readonly [string, RegEx
   ],
   ["vault.ts › VerdictVault › seal", /oracle source \$\{path\} is not absolute/],
   ["gate.ts › GateConfig", /export interface GateConfig/],
-  // H-16
+  // H-16 (fixed by #1045): the oracle's reasons go to onDecision; the agent's are code-keyed
   ["gate.ts › createGate › decide", /reasons: \[\.\.\.valid\.reasons\]/],
+  [
+    "gate.ts › createGate › finish",
+    /reasons: agentReasons\(result\.reasonCodes, parts\.agentDetail\)[\s\S]*await config\.onDecision\(result\);\s*return agent;/,
+  ],
+  ["reasons.ts › agentReasons", /out\.push\(AGENT_REASON_TEXT\[code\]\)/],
+  ["reasons.ts › AGENT_REASON_TEXT", /DOCUMENT_COLLATERAL: "a cell the task does not target/],
   ["families.ts › targetReason", /TARGET_MISMATCH: cell \$\{ref\}/],
   ["calc-document.ts › collateralReason", /DOCUMENT_COLLATERAL: \$\{collateral\.length\}/],
   ["families.ts › calcRecordEditFamily › decide", /persisted as \$\{JSON\.stringify\(newValue\)\}/],
@@ -517,7 +526,8 @@ describe("the security review's symbol refs hold on main (D1)", () => {
       "H-04: `corrections[].observed` carries document free text (Low; TO FILE on main)",
     );
     expect(FLAT).toContain("Fix (re-decided: unlocked, fix next)");
-    expect(FLAT).toContain("MCP half (re-decided):");
+    // H-02's MCP half was re-decided here, then fixed by #1045 with the `api.ts` half.
+    expect(FLAT).toContain("**Fix (done, #1045):** the reason lists only the count");
     expect(FLAT).toContain("Fix (re-decided: still deferred)");
     expect(FLAT).toContain("Smallest future seam, now unblocked:");
   });
@@ -601,15 +611,29 @@ describe("the security review names no merged PR as open or pending (D1')", () =
 });
 
 describe("the security review records what round 1 missed", () => {
-  it("D2: H-16, oracle reason text reaches the agent, with a decision; 'codes' is scoped to error text", () => {
+  it("D2: H-16, oracle reason text reached the agent; fixed by #1045, with the doc and this pin together", () => {
     expect(DOC).toMatch(
-      /^### H-16: Oracle reason text reaches the agent verbatim \(Low; defer\)$/m,
+      /^### H-16: Oracle reason text reached the agent verbatim \(Low; fixed by #1045\)$/m,
     );
     expect(FLAT).toContain("even with corrections off");
-    expect(FLAT).toContain("TO FILE 9");
+    expect(FLAT).toContain("TO FILE 9 is done");
+    expect(FLAT).toContain("9. **H-16 (done, #1045):**");
     expect(FLAT).not.toContain("Agent-facing reasons carry codes (");
     expect(FLAT).not.toContain("- Agent-facing reasons carry codes.");
-    expect(FLAT).toContain("Agent-facing *reasons* as a whole are not codes only");
+    expect(FLAT).not.toContain("Agent-facing *reasons* as a whole are not codes only");
+    expect(FLAT).toContain("Since #1045 agent-facing *reasons* as a whole are codes only");
+    expect(FLAT).toContain("collateral addresses reach the agent only through `corrections`");
+  });
+
+  it("H-02: fixed by #1045, in the heading, the summary table and TO FILE 1", () => {
+    expect(DOC).toMatch(
+      /^### H-02: Agent-controlled strings in agent-facing text \(Low; fixed by #1045\)$/m,
+    );
+    expect(FLAT).toContain(
+      "**fixed** (#1045): a count and the allowed fields; fixed MCP error text",
+    );
+    expect(FLAT).toContain("1. **H-02 (done, #1045):**");
+    expect(FLAT).not.toContain("still deferred while #503 owns `api.ts`");
   });
 
   it("D3: H-17, evidenceRefs carry the sealed fixture's name and sha256, with a decision", () => {
@@ -643,7 +667,7 @@ describe("the security review records what round 1 missed", () => {
     expect(FLAT).not.toContain("about 250 times");
     expect(FLAT).toContain("about 43 times the largest valid request");
     expect(FLAT).toContain(
-      "`ASSIGNMENT_MISMATCH` (`gate.ts › createGate › decide`) also echoes the agent's task and run ids",
+      "`ASSIGNMENT_MISMATCH` (`gate.ts › createGate › decide`) also echoes the agent's task and run ids, now into the operator's log only",
     );
   });
 });
@@ -707,14 +731,23 @@ async function agentReply(saved: string) {
 }
 
 describe("H-16 and H-17 describe what the agent actually receives", () => {
-  it("H-16: oracle reasons, including the collateral cell list, reach the agent with corrections off (mock/dev reader)", async () => {
+  it("H-16 (fixed by #1045): with corrections off the agent gets code-keyed reasons, no cell name and no collateral list (mock/dev reader)", async () => {
     const { fixture, reply } = await agentReply(collateralOnly(generateFixture(SEED).csv));
-    const result = reply.structuredContent as { verdict: string; reasons: string[] };
+    const result = reply.structuredContent as {
+      verdict: string;
+      reasonCodes: ReasonCode[];
+      reasons: string[];
+    };
     expect(result.verdict).toBe("refuted");
+    expect(result.reasonCodes).toEqual(["ORACLE_FAIL", "TARGET_MISMATCH", "DOCUMENT_COLLATERAL"]);
     expect(result).not.toHaveProperty("corrections");
+    expect(result.reasons).toEqual(agentReasons(result.reasonCodes));
     const text = reply.content[0]?.text ?? "";
-    expect(text).toMatch(/TARGET_MISMATCH: cell [A-Z]+\d+ \(/);
-    expect(text).toMatch(/DOCUMENT_COLLATERAL: 1 cell\(s\)[^"]*: B2/);
+    expect(text).not.toMatch(/TARGET_MISMATCH: cell/);
+    expect(text).not.toMatch(/DOCUMENT_COLLATERAL: \d/);
+    expect(text).not.toMatch(/\bB2\b/);
+    const { cellRef } = groundTruth({ fixtureSeed: SEED, ...INTENT });
+    expect(text).not.toMatch(new RegExp(`\\b${cellRef}\\b`));
     // No document value reaches a reason: not the agent's text, not the fixture's.
     expect(text).not.toContain("changed by the agent");
     expect(result.reasons.join("\n")).not.toContain(fixture.split("\n")[1]?.split(",")[1] ?? "?");

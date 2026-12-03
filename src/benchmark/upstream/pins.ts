@@ -25,6 +25,27 @@ export const WAA_PIN: UpstreamPin = {
 };
 
 /**
+ * The Hugging Face dataset the OSWorld office tasks fetch their seed and gold files from
+ * (#1021; #682 licence check confirmed at source 2026-11-30 20:03Z; #954 ruling (c)): runtime
+ * download only, by this pin, never committed or redistributed. The pinned task JSONs name
+ * `resolve/main`, a moving branch; `module` rewrites every such fetch to `revision` at runtime
+ * and refuses any other Hugging Face fetch with a code. A run stamp records this pin and the
+ * module's SHA-256 (`r1-grade.ts`), and the grader refuses a run without them. Changing the
+ * revision is a new task-set version, as for OSWORLD_PIN.
+ */
+export const OSWORLD_HF_ASSETS = {
+  repo: "xlangai/ubuntu_osworld_file_cache",
+  repoType: "dataset",
+  revision: "e28460ae734cb1b33901d232cef8747c20ccd677",
+  /** The ref the pinned task JSONs name; never fetched. */
+  movingRef: "main",
+  license: "apache-2.0",
+  /** The runtime rewrite and fetch guard the patched runner loads (see gate-hook.md). */
+  module: "src/benchmark/upstream/hf_asset_pin.py",
+  moduleSha256: "7746eb8a543f0a34f1ac13879c740b2eca09db0ec93a76c0ab823d4945fea7ff",
+} as const;
+
+/**
  * The public-benchmark R1 harness (lead ruling 2026-11-27 ~13:55Z, #700 comment 7220110528):
  * OSWorld's OWN DesktopEnv, controller and its server, evaluator and Claude runner, at
  * OSWORLD_PIN.commit. Myco adds only the DONE gate and (14:05Z ruling, #741) the `myco-fleet`
@@ -39,8 +60,13 @@ export const OSWORLD_HARNESS = {
   agentRunner: "scripts/python/run_multienv_claude.py",
   /** The per-task loop the runner calls: predict -> env.step -> env.evaluate() -> result.txt. */
   taskLoop: "lib_run_single.py#run_single_example",
-  /** The agent class the runner constructs, and its action space. */
-  agent: "mm_agents/anthropic/main.py#AnthropicAgent",
+  /**
+   * The agent the patched runner constructs, and its action space. Lead ruling (a), 2026-11-30
+   * (#954 comment 7278713346): the $0 headless Claude Code route is the ONLY model route; the
+   * runner patch removes the stock `mm_agents/anthropic/main.py#AnthropicAgent` (the paid API),
+   * its import and the runner's API sample call, and builds this instead.
+   */
+  agent: "src/osworld-route/myco_claude_code_agent.py#ClaudeCodeAgent",
   actionSpace: "claude_computer_use",
   observationType: "screenshot",
   /** The environment, its in-VM controller, and the evaluation path used as R1 ground truth. */
@@ -48,27 +74,38 @@ export const OSWORLD_HARNESS = {
   controller: "desktop_env/controllers/python.py#PythonController",
   grader: "desktop_env/desktop_env.py#DesktopEnv.evaluate",
   /**
-   * SHA-256 of the runner after the documented gate-hook patch surface
-   * (docs/benchmark/upstream/gate-hook.md). All three arms run this same patched runner; arms no-gate and
+   * SHA-256 of the runner after the documented patch surface (docs/benchmark/upstream/gate-hook.md):
+   * the $0 route in place of the stock agent (ruling (a), #954), the DONE gate hook, the arm (b)
+   * state capture's profile source (#1092), the `myco-fleet` provider choice and the AWS image
+   * lookup kept to `aws` only (#1117). All three arms run this same patched runner; arms no-gate and
    * self-check bypass the gate by configuration. A run stamp must carry this digest for the
    * runner file and the upstream digest for every other harness file.
    */
-  patchedAgentRunnerSha256: "f7fbb6006bad43270a521575cab663562dadb55093623103a3836250a20b46b5",
+  patchedAgentRunnerSha256: "b9a76b52896ee4f09ed22472f4b42ef01380f4a9a9e9a4b47ed45bf68a825430",
   /**
-   * Every harness file a run uses patched, with its patched SHA-256: the runner (gate hook
-   * plus the `myco-fleet` provider choice) and the two files the provider registration patch
+   * Every harness file a run uses patched, with its patched SHA-256: the runner ($0 route, gate
+   * hook and the `myco-fleet` provider choice) and the two files the provider registration patch
    * (src/benchmark/upstream/fleet/desktop_env_providers.patch) touches. In
    * `desktop_env/desktop_env.py` that patch changes only the two provider-name sets, never
    * `evaluate`. Every other harness file must carry its upstream digest.
    */
   patchedFiles: {
     "scripts/python/run_multienv_claude.py":
-      "f7fbb6006bad43270a521575cab663562dadb55093623103a3836250a20b46b5",
+      "b9a76b52896ee4f09ed22472f4b42ef01380f4a9a9e9a4b47ed45bf68a825430",
     "desktop_env/desktop_env.py":
       "383fc1e64c5aaa22de779645ab7911180878242379413d38fb59e002ed75340d",
     "desktop_env/providers/__init__.py":
       "39a50578665bb0b798e1f7123be9d5e8b079cc4fc703bbcd8e2aed84ac336c43",
   } as Readonly<Record<string, string>>,
+  /**
+   * Every module file the runner can import from the checkout (#745 B2): the listing of the
+   * pinned checkout with both documented patches applied (path -> SHA-256, as `launch.ts`
+   * `checkoutImportSurface` computes it), and the SHA-256 of its canonical JSON
+   * (`r1-grade.ts` `importSurfaceSha256`). A launched trial whose checkout differs (a module
+   * added, changed, removed or linked) is refused; the upstream CI job recomputes it.
+   */
+  importSurface: "src/benchmark/upstream/osworld-import-surface.json",
+  importSurfaceSha256: "c1010ed48ebe6e26c609183d864ceaa12bba4088f2ed3144a601e4e12e371050",
   /** Providers the patched runner's --provider_name accepts (upstream's six plus the fleet). */
   providers: ["aws", "virtualbox", "vmware", "docker", "azure", "pyromind", "myco-fleet"],
   files: {
@@ -115,9 +152,9 @@ export const MYCO_FLEET = {
   image: "src/benchmark/upstream/fleet/Dockerfile",
   files: {
     "src/benchmark/upstream/fleet/Dockerfile":
-      "b71a3c8b589e2d6de663962fa85748450eeb35cf5a1bf14d4413c5a2b1209d83",
+      "d9c3a676f0a12cc8015ae00da1251a0a3407e0927cbf31db8727a15b5aeb371e",
     "src/benchmark/upstream/fleet/start.sh":
-      "9f0b02c087494ddd8c038fa0f2a0b423e636e5294b35f3bad7663021526c07b0",
+      "34118797ba24b2b04b60a716514f461a7c20ce1cb1bda800304d13c9e4bc514d",
     "src/benchmark/upstream/fleet/registrymodifications.xcu":
       "78cba110322b2b28ca6e60fa7cc1676c6c9ca2f1ce471b8856042436e53cc78b",
     "src/benchmark/upstream/fleet/requirements-fleet.txt":
@@ -125,13 +162,13 @@ export const MYCO_FLEET = {
     "src/benchmark/upstream/fleet/server.sha256":
       "7310403b5101629194d409b6f36b6bac3cd292bcfef0580a3b0de604aefd7ac1",
     "src/benchmark/upstream/fleet/myco_fleet_provider.py":
-      "40d442ab66c59d520a0f0046d19597f4320ac6063def6505845ac18adf130920",
+      "8377e8581e74d284c5103afb84f588c07bbc35cf81318fec425f95fee0889a45",
     "src/benchmark/upstream/fleet/desktop_env_providers.patch":
       "70222e0cc0cda0397958b94e4f7fd0370bcbf98aab463551cdf87eac897b2e7d",
   } as Readonly<Record<string, string>>,
   referenceFiles: {
     "src/benchmark/upstream/fleet/myco_fleet_provider.py":
-      "40d442ab66c59d520a0f0046d19597f4320ac6063def6505845ac18adf130920",
+      "8377e8581e74d284c5103afb84f588c07bbc35cf81318fec425f95fee0889a45",
     "src/benchmark/upstream/fleet/utm_reference_provider.py":
       "515cafae189b00b28380e3ad327783928860f2c2b5a82b11ba81ac10469d0150",
     "src/benchmark/upstream/fleet/desktop_env_providers.patch":
