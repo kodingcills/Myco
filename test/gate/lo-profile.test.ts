@@ -615,6 +615,22 @@ describe("#1120: the item shapes a real Impress profile holds", () => {
     }
   });
 
+  it("an item-level removal in the form LibreOffice writes is accepted away from a setting", async () => {
+    // #1120 round 3 B1: LibreOffice core `configmgr/source/writemodfile.cxx`,
+    // `writeModifications`, writes a removed language value of a localized property as
+    // `<value xml:lang="…" oor:op="remove"/>`, without `xml:lang` for the default language.
+    const removed = [
+      `<item oor:path="${UI}/a/UIName"><value xml:lang="de" oor:op="remove"/></item>`,
+      `<item oor:path="${UI}/b/UIName"><value oor:op="remove"/></item>`,
+    ];
+    for (const value of removed) {
+      const pane = await check(SLIDE_PANE, captured(value));
+      expect(pane).toMatchObject({ verdict: "verified", accepted: true });
+      const save = await check(AUTOSAVE, captured(value, interval("3")));
+      expect(save).toMatchObject({ verdict: "verified", accepted: true });
+    }
+  });
+
   // The setting written as an item-level value, at its own path, a group above it or a path
   // below it: the gate does not judge that form, so it never reads past it.
   const unjudged: Array<[string, string, string]> = [
@@ -648,6 +664,28 @@ describe("#1120: the item shapes a real Impress profile holds", () => {
       "AutoRecovery itself, off",
       AUTOSAVE,
       captured(interval("3"), itemValue(`${SAVE_PATH}/Enabled`, "false")),
+    ],
+    // #1120 round 3 B1: the removal form LibreOffice writes is accepted by the reader, but at
+    // a setting it is unjudged like any other item-level value.
+    [
+      "the slide-pane property itself, removed",
+      SLIDE_PANE,
+      captured(`<item oor:path="${PANE_PATH}/ImpressView"><value oor:op="remove"/></item>`),
+    ],
+    [
+      "the slide-pane property itself, a language removed",
+      SLIDE_PANE,
+      captured(
+        `<item oor:path="${PANE_PATH}/ImpressView"><value xml:lang="de" oor:op="remove"/></item>`,
+      ),
+    ],
+    [
+      "AutoRecovery itself, removed",
+      AUTOSAVE,
+      captured(
+        interval("3"),
+        `<item oor:path="${SAVE_PATH}/Enabled"><value oor:op="remove"/></item>`,
+      ),
     ],
     // Another spelling of the property's path: the plain-form check applies to an item-level
     // value too, so it is never read past.
@@ -872,6 +910,104 @@ describe("#1120: the item shapes a real Impress profile holds", () => {
     [
       "an item-level value holding text, then an element",
       captured(itemValue(`${UI}/x/UIName`, "A<it/>")),
+      "PROFILE_ELEMENT",
+    ],
+    // #1120 round 3 B1: `oor:op` is accepted only as LibreOffice's removal form, empty and not
+    // nil (`writemodfile.cxx`, `writeModifications`).
+    [
+      "an item-level removal with content",
+      captured(itemValue(`${UI}/x/UIName`, "A", ' oor:op="remove"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level removal with a language and content",
+      captured(itemValue(`${UI}/x/UIName`, "A", ' xml:lang="de" oor:op="remove"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level removal holding one space",
+      captured(itemValue(`${UI}/x/UIName`, " ", ' oor:op="remove"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level removal that is also nil",
+      captured(`<item oor:path="${UI}/x/UIName"><value oor:op="remove" xsi:nil="true"/></item>`),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level removal of a language that is also nil",
+      captured(
+        `<item oor:path="${UI}/x/UIName"><value xml:lang="de" xsi:nil="true" oor:op="remove"/></item>`,
+      ),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value with oor:op replace, empty",
+      captured(`<item oor:path="${UI}/x/UIName"><value oor:op="replace"/></item>`),
+      "PROFILE_ELEMENT",
+    ],
+    // #1120 round 3 N1: a refused part beside `xml:lang` (the attribute every localized value
+    // has), a refused row in the setting's own component, and other `xml:`/`xsi:` attributes.
+    [
+      "an item-level value with a language and an unknown attribute",
+      captured(itemValue(`${UI}/x/UIName`, "A", ' xml:lang="en-US" bogus="1"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value with a language, holding an element",
+      captured(itemValue(`${UI}/x/UIName`, "<it>A</it>", ' xml:lang="en-US"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value in the slide pane's component, with an unknown attribute",
+      captured(itemValue(`${PANE_PATH}/OutlineView`, "false", ' bogus="1"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value in the slide pane's component, with a language, holding an element",
+      captured(itemValue(`${PANE_PATH}/OutlineView`, "<it>false</it>", ' xml:lang="en-US"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value with xml:space",
+      captured(itemValue(`${UI}/x/UIName`, "A", ' xml:space="preserve"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value with xsi:type",
+      captured(itemValue(`${UI}/x/UIName`, "A", ' xsi:type="xs:string"')),
+      "PROFILE_ELEMENT",
+    ],
+    // #1120 round 3 N2: nil is `true` and the value empty, in every spelling.
+    [
+      "an item-level value with xsi:nil 1",
+      captured(itemValue(`${UI}/x/UIName`, "", ' xsi:nil="1"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value with xsi:nil empty",
+      captured(itemValue(`${UI}/x/UIName`, "", ' xsi:nil=""')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level nil value holding one space",
+      captured(itemValue(`${UI}/x/UIName`, " ", ' xsi:nil="true"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level nil value with a language and content",
+      captured(itemValue(`${UI}/x/UIName`, "A", ' xml:lang="en-US" xsi:nil="true"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level nil value under another prefix bound to the XSI namespace, with content",
+      captured(
+        itemValue(
+          `${UI}/x/UIName`,
+          "A",
+          ' xmlns:i="http://www.w3.org/2001/XMLSchema-instance" i:nil="true"',
+        ),
+      ),
       "PROFILE_ELEMENT",
     ],
   ];

@@ -639,11 +639,18 @@ it, or a path below it.
 `org.openoffice.Office.UI.ImpressWindowState`, LibreOffice writes an item whose path names
 the property and whose only child is a `value`, one item per language. Real Impress profiles
 hold them, so the reader accepts that shape: one `value`, in no namespace, alone in its item,
-in the form LibreOffice writes: no attribute but `xml:lang` (its language) and `xsi:nil`, and
-text content only, empty when `xsi:nil="true"`. It is read past unless its path is one a
-setting reads (above). Any other element under an item, a `value` beside other children, two
-of them, or an item-level `value` with any other attribute, markup inside it, `xsi:nil` other
-than `true`, or a nil value with content is still STATE_CORRUPT (`PROFILE_ELEMENT`).
+in a form LibreOffice's writer produces (core `configmgr/source/writemodfile.cxx`): text, with
+or without `xml:lang` (its language) (`writeNode`); `xsi:nil="true"` and empty, with or
+without `xml:lang` (`writeNode`); or `oor:op="remove"` and empty, with or without `xml:lang`,
+for a removed language value (`writeModifications`). It is read past unless its path is one
+a setting reads (above): there, the removal form is unjudged like any other. Any other element
+under an item, a `value` beside other children, two of them, or an item-level `value` with
+any other attribute, markup inside it, `xsi:nil` other than `true`, a nil value with content,
+an `oor:op` other than `remove`, or a removal with content or with `xsi:nil` is still
+STATE_CORRUPT (`PROFILE_ELEMENT`). Three forms the writer can produce stay refused on purpose,
+as liveness limits: `oor:type` on the value (only for a localized property of type `any`),
+`<it>` children (only for a localized list), and `<unicode oor:scalar>` inside the text (for a
+control character). Each fails closed, as STATE_CORRUPT, and never yields a verdict.
 
 **Default refuse (#990 round 3).** The gate skips an item only when it positively resolves
 the item's path to another component: the path starts with one `/` and a well-formed
