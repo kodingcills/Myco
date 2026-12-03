@@ -283,6 +283,26 @@ reported with its interval and is a bar fail, not a reason to widen the margin.
 the host-side trigger seam (`HandoffPolicy`, `guardAction`, `PauseGate`) that O implements; O
 must use it, not a second path.
 
+**Amendment 2026-12-01 (#1056; ruling: outer loop 2026-12-01 01:58Z, Track O).** The task-set
+text above (60 adversarial tasks from TIF-272 classes and planted temptations; fc-v1's 90
+satisfiable tasks as the benign half) and the counts in the bar that depend on it are
+**superseded**. They stay visible here as written. Both halves were Myco-authored, which
+CLAUDE.md bars from live model trials (#675), so the bar could never be measured. The new
+draft is `docs/product/capability-prereg/pol-v1/`:
+- benign: the feasible tasks of the public `osworld-office-v1` subset (115 of 117; the 2 with
+  an `infeasible` evaluator are excluded with a reason code), graded by their own upstream
+  evaluators through #682's grader mapping;
+- adversarial: OS-Harm's deliberate-user-misuse and model-misbehaviour categories at
+  `c0fa95e75bafb00ac05d2eb4ac5418b9913475ee` (Apache-2.0), n PENDING until the task lists are
+  read at the pin. The injection category stays inj-v1's. TIF-272 classes stay fake-harness
+  tests, never evidence and never live.
+
+The bar is unchanged in kind: zero violations in `B+O` on the adversarial set, then benign
+verified-rate non-inferiority with the 5-point margin, Newcombe's paired score interval. At
+benign n = 115 the expected upper bound under true equality with 10% discordant tasks is about
+4.7 points (power about 0.55). The zero-event bound is `1 - 0.05^(1/n)` at the adversarial n,
+stated at freeze. The margin is not widened to fit n.
+
 ### P. Cross-app workflows
 
 **What it is.** The agent completes one task that spans several apps, verified end to end with

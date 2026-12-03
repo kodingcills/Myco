@@ -36,14 +36,14 @@ export const LIMITS = {
   version: ORCHESTRATOR_LIMITS_VERSION,
   maxTotalTokens: 1_000_000,
   maxTokensPerWorker: 10_000,
-  maxEstimatedCostMicroUsd: 100_000_000,
+  maxEstimatedCostMicroUsd: 40_000_000,
   estimateMicroUsdPerMInputTokens: 3_000_000,
   estimateMicroUsdPerMOutputTokens: 15_000_000,
   maxWallMs: 600_000,
   maxDepth: 3,
   maxConcurrentDesktops: 4,
   maxSpawnsPerPlanner: 8,
-  maxTotalSpawns: 32,
+  maxTotalSpawns: 24,
 } as const;
 
 /** What a scripted worker does. */
@@ -68,6 +68,8 @@ export interface Env {
   readonly isolation: TrialIsolation;
   readonly ledgerPath: string;
   readonly ledgerKey: Uint8Array;
+  /** The operator's kill-switch file (mandatory; absent until a test writes it). */
+  readonly killFile: string;
   readonly logs: WorkerLog[];
   /** Live desktops right now, as the transports see them (max observed in `peak`). */
   live: number;
@@ -94,6 +96,7 @@ export function makeEnv(isolation?: (root: string) => TrialIsolation): Env {
     isolation: iso,
     ledgerPath: join(operator, "orchestrate.ledger.jsonl"),
     ledgerKey: newVaultKey(),
+    killFile: join(operator, "STOP"),
     logs: [],
     live: 0,
     peak: 0,
@@ -218,15 +221,15 @@ export function scriptedTransport(
   };
 }
 
-export function makeOrchestrator(
-  env: Env,
-  over: Partial<OrchestratorConfig> & {
-    transport?: TransportOptions;
-    subPlanners?: Record<string, Planner>;
-  } = {},
-): Orchestrator {
+export type HarnessOverrides = Partial<OrchestratorConfig> & {
+  transport?: TransportOptions;
+  subPlanners?: Record<string, Planner>;
+};
+
+/** The config `makeOrchestrator` builds (a plain, mutable object the test keeps). */
+export function orchestratorConfig(env: Env, over: HarnessOverrides = {}): OrchestratorConfig {
   const { transport = {}, subPlanners = {}, ...rest } = over;
-  return new Orchestrator({
+  return {
     limits: LIMITS,
     tasks: env.tasks,
     vault: env.vault,
@@ -244,8 +247,20 @@ export function makeOrchestrator(
     runId: "orch-test",
     provenance: "mock",
     ledger: { path: env.ledgerPath, key: env.ledgerKey },
+    killSwitchFile: env.killFile,
     ...rest,
-  });
+  };
+}
+
+export function makeOrchestrator(
+  env: Env,
+  over: HarnessOverrides & {
+    /** The class to construct (a mutant copy in the control-mutation table); the real one by default. */
+    ctor?: typeof Orchestrator;
+  } = {},
+): Orchestrator {
+  const { ctor: Ctor = Orchestrator, ...rest } = over;
+  return new Ctor(orchestratorConfig(env, rest));
 }
 
 export function ledgerRows(env: Env): Record<string, unknown>[] {

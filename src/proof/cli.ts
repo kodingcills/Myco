@@ -51,7 +51,13 @@ import { assertPilotOutside, pilotProofInput, writePilotBundle } from "./from-pi
 import { hostIdentity, type IdentityContext } from "./identity.ts";
 import { parseLedgerJsonl } from "./ledger.ts";
 import { ProofReportError, renderProofReport } from "./report.ts";
-import { assertOutOutside, fileRoots, writeOutside } from "./safe-out.ts";
+import {
+  assertOutOutside,
+  type FixedRoot,
+  fileRoots,
+  readPinned,
+  writeOutside,
+} from "./safe-out.ts";
 
 export interface CliIo {
   readonly out: (text: string) => void;
@@ -179,11 +185,19 @@ type RawStep =
  * Load RUN.json. Every file it references is pushed onto `reads` (resolved), so `export` can
  * refuse an `--out` inside the directory of any file it read (#737). A reference is read at
  * exactly the string pushed (already normalised by `resolve`, so no `..` is left in it), and
- * `fileRoots` resolves that same string as the kernel does: the roots are the files read.
+ * `fileRoots` resolves that same string as the kernel does: the roots are the files read. Each
+ * file, RUN.json included, is read pinned (`readPinned`), and the directory it was really read
+ * from is pushed onto `roots`.
  */
-function loadRunInput(path: string, reads: string[]): ProofRunInput {
+function loadRunInput(path: string, reads: string[], roots: FixedRoot[]): ProofRunInput {
+  // Every file is read pinned: the directory it was really read from is a root (#851 round 2 B3).
+  const read = (p: string): Buffer => {
+    const r = readPinned(p, "PROOF_OUT");
+    roots.push(r.root);
+    return r.bytes;
+  };
   const base = dirname(resolve(path));
-  const raw = JSON.parse(readFileSync(path, "utf8")) as Omit<ProofRunInput, "steps" | "ledger"> & {
+  const raw = JSON.parse(read(path).toString("utf8")) as Omit<ProofRunInput, "steps" | "ledger"> & {
     steps: RawStep[];
     episodeFile?: string;
     ledger?: {
@@ -202,7 +216,7 @@ function loadRunInput(path: string, reads: string[]): ProofRunInput {
   const steps: ProofStep[] = raw.steps.map((s) => {
     if (s.kind === "evidence" && "contentFile" in s) {
       const { contentFile, ...rest } = s;
-      return { ...rest, content: new Uint8Array(readFileSync(within(contentFile))) };
+      return { ...rest, content: new Uint8Array(read(within(contentFile))) };
     }
     return s as ProofStep;
   });
@@ -210,7 +224,7 @@ function loadRunInput(path: string, reads: string[]): ProofRunInput {
   if (raw.ledger !== undefined) {
     let lines = raw.ledger.lines;
     if (raw.ledger.attemptsFile !== undefined) {
-      const parsed = parseLedgerJsonl(readFileSync(within(raw.ledger.attemptsFile), "utf8"));
+      const parsed = parseLedgerJsonl(read(within(raw.ledger.attemptsFile)).toString("utf8"));
       if (parsed.errors.length > 0)
         throw new ProofExportError("PROOF_LEDGER_CHAIN", parsed.errors.join("; "));
       lines = parsed.lines;
@@ -221,7 +235,7 @@ function loadRunInput(path: string, reads: string[]): ProofRunInput {
   const episode =
     episodeFile === undefined
       ? undefined
-      : (JSON.parse(readFileSync(within(episodeFile), "utf8")) as unknown);
+      : (JSON.parse(read(within(episodeFile)).toString("utf8")) as unknown);
   return {
     ...run,
     steps,
@@ -261,11 +275,17 @@ export function main(argv: readonly string[], io: CliIo): number {
       const runRoots = fileRoots(input);
       assertOutOutside(out, runRoots);
       const reads: string[] = [];
-      const run = loadRunInput(input, reads);
+      const pinned: FixedRoot[] = [];
+      const run = loadRunInput(input, reads, pinned);
       const bundle = exportProofBundle(run, hostRedaction(forbid, users), identity);
       // Nor into the directory of any file RUN.json referenced (one may sit outside runDir),
-      // as named or real (a referenced file may be a symlink out of its directory).
-      writeOutside(out, [...runRoots, ...reads.flatMap(fileRoots)], serializeProofBundle(bundle));
+      // as named or real (a referenced file may be a symlink out of its directory), nor into
+      // the directory any file was actually read from (pinned: no raced link narrows it, #851).
+      writeOutside(
+        out,
+        [...runRoots, ...reads.flatMap(fileRoots), ...pinned],
+        serializeProofBundle(bundle),
+      );
       emit(io, { ok: true, head: bundle.head, records: bundle.records.length }, outCtx);
       return 0;
     }
@@ -279,7 +299,8 @@ export function main(argv: readonly string[], io: CliIo): number {
       assertPilotOutside(input, out);
       const pilot = pilotProofInput(input, trial);
       const bundle = exportProofBundle(pilot.input, hostRedaction(forbid, users), identity);
-      writePilotBundle(input, out, serializeProofBundle(bundle));
+      // Checked against the run as named and the directories actually read (#851).
+      writePilotBundle(input, out, serializeProofBundle(bundle), pilot.roots);
       // The evidence directory is a host path: never printed (it is `<RUN_DIR>/trials/<trial>`).
       emit(
         io,

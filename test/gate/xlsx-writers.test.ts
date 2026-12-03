@@ -12,11 +12,11 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { grade, sha256 } from "../../src/benchmark/grade/grade.ts";
-import { buildRegistry, createGate, fileEvidenceReader } from "../../src/gate/gate.ts";
+import { buildRegistry, fileEvidenceReader } from "../../src/gate/gate.ts";
 import { readXlsxDocument, readZipEntries } from "../../src/gate/xlsx-document.ts";
 import { generateFixture } from "../../src/tasks/fixture.ts";
 import { COLUMN_TYPES, INTENT, SEED } from "./calc-probes.ts";
-import { tempRoot, writeState } from "./helpers.ts";
+import { operatorGate, tempRoot, writeState } from "./helpers.ts";
 import { WRITERS_MANIFEST, writerBytes } from "./xlsx-writer-files.ts";
 
 /**
@@ -61,7 +61,7 @@ const EXPECTED: Record<
 async function gateResult(bytes: Uint8Array) {
   const root = tempRoot();
   writeState(root, "r", "sheet.xlsx", bytes);
-  return createGate({
+  return operatorGate({
     tasks: buildRegistry([
       {
         id: "w",

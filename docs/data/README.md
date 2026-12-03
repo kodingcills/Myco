@@ -21,9 +21,11 @@ Before writing, every id, token and closed field is checked for identity strings
 host's account name and host name (always), and each line of the identity file the exporter was
 given (full names, other accounts). The check folds case and accents and ignores separators, so a
 configured `First Last` is caught as `FirstLast`, `first.last`, `First-Last`, and by each word of
-3 or more characters alone (`<first>_trial`, `<Last>2`, `xx<first>`). In a name with a space in
-it, hyphens and apostrophes also separate words, so a configured `Jean-Luc X` catches `jean_t`
-and `O'Brien X` catches `brien_t`. A configured string is caught whole from 2 characters, and so
+3 or more characters alone (`<first>_trial`, `<Last>2`, `xx<first>`). Hyphens and apostrophes
+also separate words, so a configured `Jean-Luc X` catches `jean_t` and `O'Brien X` catches
+`brien_t`. This holds without a space too: a lone `Jean-Luc` line, or an account `jean-luc`,
+catches `jean_t`. Only the host name is never split into parts (`My-MacBook-Pro` is caught whole,
+not as `pro`). A configured string is caught whole from 2 characters, and so
 is its first dotted label (`first` of `first.last`). An id or token holding one is written as a
 digest (`h-` and 60 hex digits); any other closed field holding one refuses the export. Each
 field is checked at its real place, so a schema key that happens to contain a configured string

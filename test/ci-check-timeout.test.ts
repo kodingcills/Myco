@@ -5,9 +5,10 @@
  * it took 11-14 min and was cancelled at the old 15-min limit. Step 2 (#757) splits the
  * macOS work over `check-macos-shard` (two runners) and reports the required name
  * `check (macos-latest)` from `check-macos`, so every job is back on a plain integer:
- * 15 for `check (ubuntu-latest)`, 5 for the reporting job, which only reads a result,
- * and 25 for each macOS shard (#1000: under runner contention shards ran past 15 and
- * were cancelled). This pins those values, the matrices that produce the required
+ * 25 for `check (ubuntu-latest)` (#1029: the pc-v1 R5 shards fit under that required
+ * check; lead ruling 2026-11-30, option 1), 5 for the reporting job, which only reads a
+ * result, and 25 for each macOS shard (#1000: under runner contention shards ran past 15
+ * and were cancelled). This pins those values, the matrices that produce the required
  * names, and the shard count against the `--shard` the test step passes. The workflow
  * logic itself (partition, step equality, aggregation) is executed in
  * test/ci-hygiene/test_ci_plan.py.
@@ -60,11 +61,11 @@ describe("required check jobs: names and timeouts (#747, #757)", () => {
   const shards = jobByKey(CI, "check-macos-shard");
   const macos = jobByKey(CI, "check-macos");
 
-  it("`check` is ubuntu only and reports `check (ubuntu-latest)` with 15 minutes", () => {
+  it("`check` is ubuntu only and reports `check (ubuntu-latest)` with 25 minutes (#1029)", () => {
     expect(ubuntu).toMatch(/^ {8}os: \[ubuntu-latest\]$/m);
     expect(jobField(ubuntu, "runs-on")).toBe(gha("matrix.os"));
     expect(ubuntu).not.toMatch(/^ {4}name:/m);
-    expect(minutes(jobTimeout(ubuntu))).toBe(15);
+    expect(minutes(jobTimeout(ubuntu))).toBe(25);
   });
 
   it("`check-macos` reports `check (macos-latest)` from the shards, on an ubuntu runner, with 5", () => {
@@ -84,9 +85,9 @@ describe("required check jobs: names and timeouts (#747, #757)", () => {
     expect(shards).toContain('--shard "$SHARD/$SHARDS"');
   });
 
-  it("documents the reasons next to the timeouts, pointing at #747 and #757", () => {
+  it("documents the reasons next to the timeouts, pointing at #747, #757 and #1029", () => {
     for (const [job, refs] of [
-      [ubuntu, ["#747", "#757"]],
+      [ubuntu, ["#747", "#757", "#1029"]],
       [shards, ["#747", "#1000"]],
     ] as const) {
       const lines = job.split("\n");
@@ -117,8 +118,10 @@ describe("docs/ci.md states the job timeouts and the reason for the shard value 
   const doc = readFileSync(join(REPO, "docs/ci.md"), "utf8");
   const section = doc.slice(doc.indexOf("## Job timeouts"), doc.indexOf("## macOS check shards"));
 
-  it("names 15 for ubuntu and 25 for each macOS shard, with the contention reason", () => {
-    expect(section).toContain("`check (ubuntu-latest)` has `timeout-minutes: 15`");
+  it("names 25 for ubuntu (#1029) and 25 for each macOS shard, with the contention reason", () => {
+    expect(section).toContain("`check (ubuntu-latest)` has `timeout-minutes: 25`");
+    expect(section).toContain("#1029");
+    expect(section).toMatch(/pc-v1 R5 shards/);
     expect(section).toContain("each macOS check shard has 25");
     expect(section).toContain("#1000");
     expect(section).toMatch(/contended macOS runners/);

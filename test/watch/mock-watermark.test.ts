@@ -9,6 +9,7 @@ import {
   BAND_H,
   BAND_SCALE,
   type BandFields,
+  bandIds,
   bandLines,
   displayId,
   drawBand,
@@ -83,6 +84,10 @@ function checkDemoPreview(run: DemoRunClip, expected: (f: number) => JoinedDecis
   const contentH = gif.height - BAND_H;
   const mask = watermarkMask(width, contentH);
   expect(mask.reduce((n, v) => n + v, 0)).toBeGreaterThan(500);
+  // The ids band line 1 shows, by the product's fit rule (verdict #714 NB2): `displayId`'s forms
+  // when the line fits on every frame, else each long id in its `H-` form.
+  const ids = bandIds(run.runId, run.taskId, total, width, SHAPES_ONLY);
+  if (ids === null) throw new Error(`${run.runId}: band line 1 does not fit`);
   gif.frames.forEach((frame, i) => {
     const f = Math.min(i, total - 1);
     for (let p = 0; p < mask.length; p += 1)
@@ -90,8 +95,8 @@ function checkDemoPreview(run: DemoRunClip, expected: (f: number) => JoinedDecis
         expect(frame.pixels[p], `${run.runId} frame ${i} pixel ${p}`).toBe(MOCK_RED);
     const d = expected(f);
     const fields: BandFields = {
-      run: displayId(run.runId, SHAPES_ONLY),
-      task: displayId(run.taskId, SHAPES_ONLY),
+      run: ids.run,
+      task: ids.task,
       frame: f,
       frames: total,
       decision:
@@ -137,7 +142,13 @@ describe("the demo runs the spec names: every exported frame watermarked, band =
     checkDemoPreview(todo, () => null);
   });
 
-  it("ms-slip-then-repair-retry: the refuted first call is shown from its frame on; the late verified call never", () => {
+  // Spec #589 (docs/product/demo-replay-and-verify-any-agent.md):
+  // RS-04, refuted by "a decision shown before its pinned frame, a verdict shown on a frame
+  //   before its decision"; "call 1's pinned frame is before call 2's".
+  // RS-08: "Every frame of `exportMockPreview` for `demo-df-s02` and `ms-slip-then-repair-retry`
+  //   has the watermark band equal to its reference render, pixel for pixel, and band line 3 is
+  //   `GATE myco.gate/v1  MOCK · NOT EVIDENCE`."
+  it("ms-slip-then-repair-retry: each call is shown from its frame on, the refuted call 1, then the verified call 2", () => {
     if (!multi.join.joined) throw new Error("ms-slip-then-repair-retry did not join");
     const last = multi.join.frames.at(-1)?.frame as number;
     const [first, second] = multi.join.decisions;
@@ -148,12 +159,16 @@ describe("the demo runs the spec names: every exported frame watermarked, band =
       2,
       "verified",
     ]);
-    // The retry's frames were captured after call 1, so it is anchored; call 2 is after the
-    // last capture.
+    // The demo captures after each gate call (#805 item 1), so both calls are anchored: call 1
+    // before call 2, and a later capture closes call 2.
     expect(first.frame).not.toBeNull();
     expect(first.frame as number).toBeLessThan(last);
-    expect(second.frame).toBe(last);
-    checkDemoPreview(multi, (f) => (f >= (first.frame as number) ? first : null));
+    expect(second.frame).not.toBeNull();
+    expect(second.frame as number).toBeGreaterThan(first.frame as number);
+    expect(second.frame as number).toBeLessThan(last);
+    checkDemoPreview(multi, (f) =>
+      f >= (second.frame as number) ? second : f >= (first.frame as number) ? first : null,
+    );
   });
 });
 

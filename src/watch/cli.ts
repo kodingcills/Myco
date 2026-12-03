@@ -13,6 +13,7 @@
 import type { Writable } from "node:stream";
 import { isSafeId } from "../gate/api.ts";
 import { type DemoFamily, startWatchDemo } from "./demo.ts";
+import { recordedDemoFrameSource } from "./demo-frames.ts";
 import { directoryFrameSource } from "./frames.ts";
 import { pilotRunSource } from "./run-dir.ts";
 import { hostNeedles } from "./sanitize-frame.ts";
@@ -24,7 +25,7 @@ export const DEFAULT_PORT = 8740;
 export const USAGE = `usage:
   myco watch --run <runId> [--run <runId> ...] [--task <id> ...]
              [--decision-log <file> | --decision-log <runId>=<file> ...]
-             [--frames <dir> | --sealed-capture <vaultRoot>]
+             [--frames <dir> | --sealed-capture <vaultRoot> | --demo-frames <replayDir>]
              [--host 127.0.0.1] [--port ${DEFAULT_PORT}] [--allow-non-loopback]
   myco watch --pilot <runDir> [--run <runId> ... --decision-log <file> ...] [--host …] [--port …]
   myco watch --demo todo-items|calc-multi-step [--out <dir>] [--host …] [--port …]
@@ -41,6 +42,10 @@ export const USAGE = `usage:
                            metadata dropped; other image types are never served)
   --sealed-capture <dir>   frames from the vault: <dir>/<runId>/captured/**.png (PNG only;
                            captured/persisted and everything outside captured/ is never read)
+  --demo-frames <dir>      a recorded mock demo: <dir> is a demo's <out>/replay. Each frame is
+                           re-drawn in this process from <dir>/<runId>/frames.jsonl and shown
+                           only when it equals the recorded SVG; the run's timeline manifest is
+                           <dir>/<runId>/timeline.jsonl. Always MOCK, never evidence
   --pilot <runDir>         follow an R1 pilot run directory, or an A/B stage root (on/, off/),
                            as it runs: attempts, the agent's actions (counts and closed tool
                            names), gate calls, verdicts, the heartbeat. Read-only; only the
@@ -62,6 +67,7 @@ const VALUE_FLAGS = new Set([
   "--decision-log",
   "--frames",
   "--sealed-capture",
+  "--demo-frames",
   "--host",
   "--port",
   "--demo",
@@ -79,6 +85,8 @@ export interface ParsedWatchArgs {
   readonly decisionLogs?: ReadonlyMap<string, string>;
   readonly frames?: string;
   readonly sealedCapture?: string;
+  /** A recorded mock demo's `replay` directory (`demo-frames.ts`). */
+  readonly demoFrames?: string;
   readonly host: string;
   readonly port: number;
   readonly allowNonLoopback: boolean;
@@ -158,13 +166,13 @@ export function parseWatchArgs(argv: readonly string[]): ParsedWatchArgs {
   const demo = single.get("--demo");
   if (demo !== undefined && demo !== "todo-items" && demo !== "calc-multi-step")
     throw new WatchUsageError("--demo must be todo-items or calc-multi-step");
-  if (single.has("--frames") && single.has("--sealed-capture"))
-    throw new WatchUsageError("give --frames or --sealed-capture, not both");
+  if (["--frames", "--sealed-capture", "--demo-frames"].filter((f) => single.has(f)).length > 1)
+    throw new WatchUsageError("give one of --frames, --sealed-capture or --demo-frames");
   const logs = splitDecisionLogs(multi.get("--decision-log") ?? [], new Set(runs));
   if (demo !== undefined) {
     if (logs.plain !== undefined || logs.perRun.size > 0)
       throw new WatchUsageError("--decision-log does not go with --demo");
-    for (const flag of ["--frames", "--sealed-capture", "--pilot"])
+    for (const flag of ["--frames", "--sealed-capture", "--demo-frames", "--pilot"])
       if (single.has(flag)) throw new WatchUsageError(`${flag} does not go with --demo`);
     if (runs.length > 0 || tasks.length > 0)
       throw new WatchUsageError("--run/--task do not go with --demo (the demo names its runs)");
@@ -184,6 +192,7 @@ export function parseWatchArgs(argv: readonly string[]): ParsedWatchArgs {
     ...(logs.perRun.size === 0 ? {} : { decisionLogs: logs.perRun }),
     ...(opt("--frames") === undefined ? {} : { frames: opt("--frames") }),
     ...(opt("--sealed-capture") === undefined ? {} : { sealedCapture: opt("--sealed-capture") }),
+    ...(opt("--demo-frames") === undefined ? {} : { demoFrames: opt("--demo-frames") }),
     ...(demo === undefined ? {} : { demo }),
     ...(opt("--out") === undefined ? {} : { out: opt("--out") }),
     ...(opt("--pilot") === undefined ? {} : { pilot: opt("--pilot") }),
@@ -218,7 +227,9 @@ export async function startFromArgs(args: ParsedWatchArgs, stdout: Writable): Pr
       ? directoryFrameSource(args.frames, "per-run", runSet)
       : args.sealedCapture !== undefined
         ? directoryFrameSource(args.sealedCapture, "sealed", runSet)
-        : undefined;
+        : args.demoFrames !== undefined
+          ? recordedDemoFrameSource(args.demoFrames, runSet)
+          : undefined;
   const server = await startWatchServer({
     ...bind,
     runs: args.runs,

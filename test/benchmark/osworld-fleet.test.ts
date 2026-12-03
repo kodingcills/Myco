@@ -9,6 +9,10 @@
  *    bus started before any LibreOffice, pyatspi) and OSWorld's action interface (PyAutoGUI and
  *    python3-xlib at upstream's pinned versions, hash-pinned), and runs OSWorld's own controller
  *    server at the pin, byte-verified and unmodified;
+ *  - #1090: the image ships ~/.Xauthority empty and owned by user; start.sh writes a fresh cookie
+ *    per container and starts Xvfb with it (still -nolisten tcp), XAUTHORITY names that one file
+ *    everywhere, and XDG_SESSION_TYPE=x11 lets pyscreeze take the controller's screenshots
+ *    (test/benchmark/osworld-fleet-image.test.ts shows the built image answering);
  *  - the provider refuses a desktop whose accessibility tree, pyautogui/python-xlib or
  *    screenshot is missing (a stand-in controller per failure), and a desktop is used only when
  *    all three answer; it refuses an image not pinned by digest and never downloads;
@@ -30,7 +34,12 @@ import {
   type ParitySample,
   paritySampleProblems,
 } from "../../src/benchmark/upstream/parity.ts";
-import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
+import {
+  MYCO_FLEET,
+  OSWORLD_HARNESS,
+  OSWORLD_HF_ASSETS,
+  OSWORLD_PIN,
+} from "../../src/benchmark/upstream/pins.ts";
 import { preregSha256 } from "../../src/benchmark/upstream/prereg.ts";
 import { OSWORLD_EVALUATE_GRADER } from "../../src/benchmark/upstream/r1-grade.ts";
 
@@ -179,6 +188,38 @@ describe("fleet image definition: the a11y stack and OSWorld's action interface 
     expect(spawnSync("sh", ["-n", join(FLEET, "start.sh")]).status).toBe(0);
   });
 
+  it("#1090: Xvfb runs with this container's own cookie in ~/.Xauthority (XAUTHORITY for every client), and the session says x11 for pyscreeze", () => {
+    // The image ships the file empty, owned by user, private; it never holds a cookie.
+    expect(APT.has("xauth")).toBe(true);
+    expect(DOCKERFILE).toMatch(
+      /^\s+&& install -o user -g user -m 0600 \/dev\/null \/home\/user\/\.Xauthority$/m,
+    );
+    expect(DOCKERFILE).not.toMatch(/mcookie|xauth\s+(-\S+\s+)*add|MIT-MAGIC-COOKIE/);
+    expect(DOCKERFILE).toMatch(/^\s+XAUTHORITY=\/home\/user\/\.Xauthority \\$/m);
+    expect(DOCKERFILE.match(/XAUTHORITY=/g)).toHaveLength(1);
+    expect(DOCKERFILE).toMatch(/^\s+XDG_SESSION_TYPE=x11 \\$/m);
+    expect(DOCKERFILE.match(/XDG_SESSION_TYPE=/g)).toHaveLength(1);
+    // start.sh: the same path, a fresh cookie per container, then Xvfb with that file, all
+    // before the controller; nothing points XAUTHORITY elsewhere later.
+    const order = [
+      "export XAUTHORITY=/home/user/.Xauthority",
+      'xauth -q -f "$XAUTHORITY" add :0 MIT-MAGIC-COOKIE-1 "$(mcookie)"',
+      "Xvfb :0 -screen 0 1920x1080x24",
+      "exec /usr/bin/python /home/user/server/main.py",
+    ].map(commandLine);
+    expect(order.every((p) => p >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(START.match(/XAUTHORITY=/g)).toHaveLength(1);
+    const xvfb = START.split("\n")[order[2] ?? -1] ?? "";
+    expect(xvfb).toContain(' -auth "$XAUTHORITY" ');
+    // The X server stays off the network, as before.
+    expect(xvfb).toContain(" -nolisten tcp ");
+    const sessionType = commandLine("export XDG_SESSION_TYPE=x11");
+    expect(sessionType).toBeGreaterThanOrEqual(0);
+    expect(sessionType).toBeLessThan(order[3] ?? -1);
+    expect(START.match(/XDG_SESSION_TYPE=/g)).toHaveLength(1);
+  });
+
   it("saves Office formats on a bare Ctrl+S (OSWorld's postconfigs do) and never fetches OSWorld's VM image", () => {
     expect(read("src/benchmark/upstream/fleet/registrymodifications.xcu")).toMatch(
       /<prop oor:name="WarnAlienFormat" oor:op="fuse"><value>false<\/value><\/prop>/,
@@ -268,6 +309,57 @@ describe.runIf(hasPython)(
       expect(report.constants.provider).toBe(MYCO_FLEET.provider);
     });
 
+    it("#759: records, per desktop, the image digest the container runtime reports (not the configured reference) in the run's desktop ledger, bound to the run stamp", () => {
+      const l = report.ledger as {
+        first: Start & { imageDigest: string };
+        second: Start & { imageDigest: string };
+        refusedDesktop: Start;
+        entries: { schema: string; container: string; imageDigest: string; runStamp: string }[];
+        noRuntimeDigest: Start;
+        noRuntimeDigestEntries: unknown;
+        unwritable: Start;
+        unset: Start & { imageDigest: string };
+        runtimeDigest: string;
+        stampSha: string;
+      };
+      // The runtime's image ID differs from the reference's digest (a...a): it is what is kept.
+      expect(l.runtimeDigest).not.toBe(`sha256:${"a".repeat(64)}`);
+      expect(l.first.error).toBeNull();
+      expect(l.first.imageDigest).toBe(l.runtimeDigest);
+      const name = (s: Start) =>
+        (s.docker[0] as string[])[(s.docker[0] as string[]).indexOf("--name") + 1];
+      expect(l.first.docker[1]).toEqual(["inspect", "--format", "{{.Image}}", name(l.first)]);
+      expect(l.entries).toEqual(
+        [l.first, l.second, l.refusedDesktop].map((s) => ({
+          schema: "myco.fleet.desktop/1",
+          container: name(s),
+          imageDigest: l.runtimeDigest,
+          runStamp: l.stampSha,
+        })),
+      );
+      expect(l.refusedDesktop.error).toBe("A11Y_TREE_UNAVAILABLE");
+      // No runtime digest: the desktop is refused, removed, never recorded or used.
+      expect(l.noRuntimeDigest).toMatchObject({ error: "IMAGE_DIGEST_UNAVAILABLE", ip: null });
+      expect(l.noRuntimeDigest.docker.at(-1)).toEqual(["rm", "-f", name(l.noRuntimeDigest)]);
+      expect(l.noRuntimeDigestEntries).toBeNull();
+      // A malformed runtime answer (not `sha256:` and 64 lower-case hex) is refused the same way.
+      const malformed = (report.ledger as { malformedRuntimeDigest: Record<string, Start> })
+        .malformedRuntimeDigest;
+      expect(Object.keys(malformed)).toHaveLength(5);
+      for (const [bad, s] of Object.entries(malformed)) {
+        expect(s, bad).toMatchObject({ error: "IMAGE_DIGEST_UNAVAILABLE", ip: null });
+        expect(s.docker.at(-1), bad).toEqual(["rm", "-f", name(s)]);
+      }
+      expect(
+        (report.ledger as { malformedRuntimeDigestEntries: unknown }).malformedRuntimeDigestEntries,
+      ).toBeNull();
+      // A ledger the launcher named but that cannot be written refuses the desktop.
+      expect(l.unwritable).toMatchObject({ error: "DESKTOP_LEDGER_UNWRITABLE", ip: null });
+      expect(l.unwritable.docker.at(-1)?.slice(0, 2)).toEqual(["rm", "-f"]);
+      // Outside a launched trial (no ledger named) the desktop still records its digest.
+      expect(l.unset).toMatchObject({ error: null, imageDigest: l.runtimeDigest });
+    });
+
     it("refuses and removes a desktop whose a11y tree or pyautogui/python-xlib is missing; never uses it", () => {
       for (const [mode, code] of [
         ["noA11y", "A11Y_TREE_UNAVAILABLE"],
@@ -352,6 +444,19 @@ describe.runIf(hasPython)(
           });
           expect(r.stamp.fleetFiles).toEqual(MYCO_FLEET.files);
         }
+        // #1021: the parity harness pins each task config before env.reset and refuses any
+        // other Hugging Face revision with a code.
+        expect(p.hfPin).toEqual({
+          main: `https://huggingface.co/datasets/${OSWORLD_HF_ASSETS.repo}/resolve/${OSWORLD_HF_ASSETS.revision}/libreoffice_calc/t/a.xlsx`,
+          otherRevision: "refused:HF_ASSET_REVISION_UNPINNED",
+        });
+        // #1021: every parity record carries the Hugging Face asset pin it fetched by.
+        for (const r of [...fleet, ...(p.reference as ParityRecord[])])
+          expect(r.stamp.hfAssets).toEqual({
+            repo: OSWORLD_HF_ASSETS.repo,
+            revision: OSWORLD_HF_ASSETS.revision,
+            moduleSha256: OSWORLD_HF_ASSETS.moduleSha256,
+          });
         for (const r of p.reference as ParityRecord[]) {
           expect(r.stamp.fleetFiles).toEqual(MYCO_FLEET.referenceFiles);
           expect(r.stamp.imageDigest).toBeNull();
@@ -417,6 +522,22 @@ describe.runIf(hasPython)(
         ]);
         expect(unpinned.passed).toBe(false);
         expect(unpinned.reasons[0]).toMatch(/^RECORD_HARNESS_NOT_PINNED:fleet:calc-a:known-good$/);
+      });
+    });
+
+    it("#1021: a real parity run (real_env_factory) installs the Hugging Face fetch guard before it imports upstream's DesktopEnv; a main fetch is then refused unsent (round 2, B3)", () => {
+      const refused = { result: "refused:HF_FETCH_UNPINNED", sent: false };
+      expect(report.parity.realFactory).toEqual({
+        guardInstalled: true,
+        guardAtImport: true,
+        provider: "myco-fleet",
+        fetch: {
+          main: refused,
+          pinned: { result: "response", sent: true },
+          trailingDotMain: refused,
+          // Round 3: the prepared-request (Session.send) guard is installed too.
+          sendMain: refused,
+        },
       });
     });
 
@@ -548,6 +669,11 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
     provider,
     imageDigest: provider === "myco-fleet" ? `sha256:${"c".repeat(64)}` : null,
     fleetFiles: { ...(provider === "myco-fleet" ? MYCO_FLEET.files : MYCO_FLEET.referenceFiles) },
+    hfAssets: {
+      repo: OSWORLD_HF_ASSETS.repo,
+      revision: OSWORLD_HF_ASSETS.revision,
+      moduleSha256: OSWORLD_HF_ASSETS.moduleSha256,
+    },
   });
   const records = (
     score: (env: string, seq: string, id: string) => number | null = (_e, s) =>

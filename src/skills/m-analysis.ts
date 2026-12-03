@@ -13,8 +13,9 @@
  * It REFUSES a pack (result `refused`) whose pre-registration hash does not match the committed
  * pre-registration, whose analysis files changed since the freeze, or that mixes simulated and
  * real rows; a real pack is also refused while the pre-registration is not ratified or any lead
- * ruling is pending (`LEAD_RULING_PENDING`). A row or pack is real only when its `simulated`
- * field is absent or exactly `false` (and its planner is a model id). Otherwise it computes the
+ * ruling is pending (`LEAD_RULING_PENDING`). By this track's own check a row or pack is simulated
+ * unless its `simulated` field is absent or exactly `false` (and its planner is a model id);
+ * counting needs more (#936, below). Otherwise it computes the
  * bar and reports `shown` or `not-shown` with every reason. Simulated packs are plumbing: their
  * result is `simulated`, never `shown`.
  *
@@ -23,7 +24,10 @@
  *
  * The shared capability-analysis guard (`src/capability/analysis-guard.ts`, #652) runs before
  * any decision; a real pack's `shown` goes through `guardedVerdict`, and a ruling pending in
- * any list the guard reads refuses a real pack (`LEAD_RULING_PENDING`, exit 3).
+ * any list the guard reads refuses a real pack (`LEAD_RULING_PENDING`, exit 3). Under the
+ * guard's rule 2 (#936) a real pack's `pack.json` must carry `simulated: false` and
+ * `provenance: "real"`, and every row `provenance: "real"` (`buildRepRow` stamps it); an
+ * absent or false marker never makes a row count, and the guard's reasons join `notShown`.
  *
  * The primary metric is the grader-verified rate on the 60 test units (§1.1 via
  * `repOutcome`); the gate's verdict is never the measurement. Nothing here is R1 evidence.
@@ -36,6 +40,7 @@ import {
   guardCapabilityAnalysis,
   guardedVerdict,
   LEAD_RULING_PENDING,
+  SIMULATED,
 } from "../capability/analysis-guard.ts";
 import { wilson } from "../foundry/stats.ts";
 import {
@@ -68,6 +73,8 @@ export interface RepPackMeta {
   readonly storeHead: string;
   /** Declared up front: a simulated pack is plumbing and never shown. */
   readonly simulated: boolean;
+  /** The file-level provenance (#936): `"real"` for a measured pack; anything else counts no row. */
+  readonly provenance?: unknown;
 }
 
 export interface RepPack {
@@ -79,7 +86,10 @@ export interface RepPack {
   readonly gateAuditText: string | null;
 }
 
-/** A row or pack is real only when `simulated` is absent or exactly false. */
+/**
+ * This track's own simulated flag check (defence in depth): anything but absent or exactly
+ * false is simulated. Counting needs the shared guard's positive provenance (#936).
+ */
 const flaggedSimulated = (x: { readonly simulated?: unknown } | null | undefined) =>
   x?.simulated !== undefined && x.simulated !== false;
 
@@ -279,7 +289,7 @@ export function analyzeMPack(pack: RepPack, o: AnalyzeOptions): MReport {
     committedHash = null;
   }
   if (committedHash !== hash) refusals.push("PREREG_NOT_COMMITTED");
-  // A pack or row is real only when `simulated` is absent or exactly false.
+  // This track's own check: a pack or row is simulated unless `simulated` is absent or false.
   const simulated = flaggedSimulated(meta);
   const simulatedRows = pack.rows.filter(
     (r) => isSimulatedPlanner(r.plannerModelId) || flaggedSimulated(r),
@@ -301,7 +311,7 @@ export function analyzeMPack(pack: RepPack, o: AnalyzeOptions): MReport {
   const guard = guardCapabilityAnalysis({
     prereg: p,
     preregHash: hash,
-    packs: [{ recordedHash: meta?.preregHash, committedHash }],
+    packs: [{ recordedHash: meta?.preregHash, committedHash, file: meta }],
     rows: Array.isArray(pack.rows) ? pack.rows : [],
   });
   // A real pack is refused while any ruling is pending (exit 3), whichever list holds it.
@@ -468,6 +478,8 @@ export function analyzeMPack(pack: RepPack, o: AnalyzeOptions): MReport {
     notShown.push(`UNDERPOWERED_AT_N: ${primary.discordant} discordant of ${primary.units}`);
   else if (primary.skillsOnOnly <= primary.coldOnly) notShown.push("DIRECTION");
   else if (!(primary.p <= p.bar.alpha)) notShown.push(`P_ABOVE_ALPHA: ${primary.p}`);
+  // #936: a real pack whose file or rows lack a measured provenance is never shown, and says so.
+  if (!simulated) notShown.push(...guard.reasons.filter((r) => r.startsWith(SIMULATED)));
 
   return {
     ...base,

@@ -256,6 +256,15 @@ describe("gatedArmRow", () => {
       detail: "agent made no claim",
     });
   });
+  it("#790 S6: the record's step count is written on the row, schema-checked; absent when the record has none", () => {
+    for (const steps of [0, 7, 30]) {
+      expect(row({ steps }).steps).toBe(steps);
+      expect(row({ agentClaim: "no-claim", loopEnd: "step-budget", steps }).steps).toBe(steps);
+    }
+    expect("steps" in row()).toBe(false);
+    for (const steps of [-1, 1.5])
+      expect(() => row({ steps }), String(steps)).toThrow(/not schema-valid/);
+  });
   it("keeps the corrections A/B marker on every row it writes, so an A/B row is never R1 evidence (#547 R2-D4)", () => {
     const experiment = {
       id: "corrections-ab" as const,
