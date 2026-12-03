@@ -630,6 +630,23 @@ describe("#1120: the item shapes a real Impress profile holds", () => {
       AUTOSAVE,
       captured(interval("3"), itemValue(`${SAVE_PATH}/Enabled`, "false")),
     ],
+    // Another spelling of the property's path: the plain-form check applies to an item-level
+    // value too, so it is never read past.
+    [
+      "the slide-pane property, spelled with a doubled slash",
+      SLIDE_PANE,
+      captured(
+        itemValue(
+          "/org.openoffice.Office.Impress//MultiPaneGUI/SlideSorterBar/Visible/ImpressView",
+          "false",
+        ),
+      ),
+    ],
+    [
+      "the slide-pane property, spelled as a quoted segment",
+      SLIDE_PANE,
+      captured(itemValue(`${PANE_PATH}/['ImpressView']`, "false")),
+    ],
   ];
   for (const [name, task, content] of unjudged)
     it(`an item-level value at ${name}: uncertain ORACLE_UNCERTAIN`, async () => {
