@@ -33,8 +33,9 @@
  *  - the Myco modules the runner imports (the fleet provider, the Hugging Face asset pin and
  *    any extra single-file module the caller names, such as the DONE hook) are written, from
  *    the very bytes it hashed, into a fresh module directory inside the run directory; an
- *    extra module must be one of the pinned route, hook and capture modules
- *    (`OSWORLD_ROUTE_MODULES`) at its pin, or the launch is refused (#1103);
+ *    extra module must be one of the pinned route and capture modules
+ *    (`OSWORLD_ROUTE_MODULES`) at its pin, or the one DONE hook at its digest-only pin
+ *    (`r1-grade.ts` `DONE_HOOK`), or the launch is refused (#1103);
  *  - the runner starts in safe-path mode (`-P`, `PYTHONSAFEPATH`), so the script's own
  *    directory is not searched; its search path is that module directory, then the checkout;
  *    bytecode is read only under the run directory's own cache prefix, so no `__pycache__`
@@ -76,6 +77,7 @@ import {
 import { R1_ARMS, R1_MODEL } from "./prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
+  DONE_HOOK,
   IMPORT_LAYOUT,
   ROUTE_MODULES,
   RUN_RESULTS_DIR,
@@ -128,9 +130,10 @@ export interface R1TrialLaunch {
   readonly gateCmd?: string | null;
   /**
    * Further single-file modules the patched runner imports (the DONE hook's module): each is
-   * staged and stamped by file name, which must be `myco_<lower-case>.py` and name one of the
-   * pinned route, hook and capture modules, at its pin (`r1-grade.ts` `ROUTE_MODULES`, #1103).
-   * The grader expects all of them at their pins.
+   * staged and stamped by file name, which must be `myco_<lower-case>.py`. Each is one of the
+   * pinned route and capture modules at its pin (`r1-grade.ts` `ROUTE_MODULES`), or the one
+   * DONE hook at its digest-only pin (`DONE_HOOK`), #1103. The grader expects all of them at
+   * their pins.
    */
   readonly extraModules?: readonly string[];
   /**
@@ -288,15 +291,23 @@ export function launchR1Trial(
     if (bytes === null) throw new LaunchError(`MODULE_MISSING:${name}`);
     staged.set(name, bytes);
   }
+  let hookStaged = false;
   for (const path of opts.extraModules ?? []) {
     const name = basename(path);
     if (!EXTRA_MODULE.test(name) || staged.has(name)) throw new LaunchError("EXTRA_MODULE_INVALID");
     const bytes = readOrNull(resolve(path));
     if (bytes === null) throw new LaunchError(`MODULE_MISSING:${name}`);
-    // #1103: an extra module is one of the pinned route, hook and capture modules, at its pin.
+    // #1103: an extra module is one of the pinned route and capture modules, at its pin, or
+    // the one DONE hook, pinned by digest only.
     const pin = Object.hasOwn(ROUTE_MODULES, name) ? ROUTE_MODULES[name] : undefined;
-    if (pin === undefined) throw new LaunchError(`EXTRA_MODULE_NOT_PINNED:${name}`);
-    if (sha256Hex(bytes) !== pin.sha256) throw new LaunchError(`MODULE_NOT_AT_PIN:${name}`);
+    if (pin !== undefined) {
+      if (sha256Hex(bytes) !== pin.sha256) throw new LaunchError(`MODULE_NOT_AT_PIN:${name}`);
+    } else {
+      if (hookStaged) throw new LaunchError(`EXTRA_MODULE_NOT_PINNED:${name}`);
+      if (sha256Hex(bytes) !== DONE_HOOK.sha256)
+        throw new LaunchError(`MODULE_NOT_AT_PIN:${DONE_HOOK.label}`);
+      hookStaged = true;
+    }
     staged.set(name, bytes);
   }
   // A staged or start-up module the checkout root or the runner's directory also provides.

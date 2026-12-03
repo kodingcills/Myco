@@ -15,6 +15,7 @@ import {
   cpSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -26,11 +27,13 @@ import { sha256Hex } from "../../src/benchmark/upstream/import.ts";
 import { checkoutImportSurface } from "../../src/benchmark/upstream/launch.ts";
 import {
   MYCO_FLEET,
+  OSWORLD_DONE_HOOK_SHA256,
   OSWORLD_HARNESS,
   OSWORLD_PIN,
   OSWORLD_ROUTE_MODULES,
 } from "../../src/benchmark/upstream/pins.ts";
 import {
+  DONE_HOOK,
   gradeR1Example,
   type HarnessStamp,
   harnessStampProblems,
@@ -43,7 +46,12 @@ import {
   STAGED_MODULES,
   stampHarness,
 } from "../../src/benchmark/upstream/r1-grade.ts";
-import { pinnedStamp } from "./upstream-fixture.ts";
+import {
+  DONE_HOOK_NAME,
+  DONE_HOOK_REL,
+  EXTRA_MODULE_PINS,
+  pinnedStamp,
+} from "./upstream-fixture.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const OSW = process.env.MYCO_UPSTREAM_OSWORLD;
@@ -475,9 +483,28 @@ describe.runIf(Boolean(OSW) || REQUIRED)("against a fresh OSWorld clone at the p
 });
 
 describe("#1103 F1: the route, DONE hook and capture modules are pinned by SHA-256", () => {
-  it("pins exactly the five modules the patched runner imports, each at the digest of the committed file", () => {
+  it("pins the DONE hook by digest only: the committed hook's SHA-256, its path and module name never written under src/benchmark/upstream", () => {
+    // Recomputed from the committed file: a changed hook needs a re-pin (sha256sum the file).
+    expect(sha256Hex(readFileSync(join(ROOT, DONE_HOOK_REL)))).toBe(OSWORLD_DONE_HOOK_SHA256);
+    expect(DONE_HOOK).toEqual({ label: "done-hook", sha256: OSWORLD_DONE_HOOK_SHA256 });
+    // Not among the named pins, by path or by staged file name.
+    expect(Object.hasOwn(OSWORLD_ROUTE_MODULES, DONE_HOOK_REL)).toBe(false);
+    expect(Object.hasOwn(ROUTE_MODULES, DONE_HOOK_NAME)).toBe(false);
+    expect(Object.values(OSWORLD_ROUTE_MODULES)).not.toContain(OSWORLD_DONE_HOOK_SHA256);
+    // Neither the path, the file name nor the module name appears in the upstream modules.
+    const dir = join(ROOT, "src", "benchmark", "upstream");
+    const files = readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((f) =>
+      /\.(ts|py)$/.test(f),
+    );
+    expect(files.length).toBeGreaterThan(5);
+    for (const f of files)
+      expect(readFileSync(join(dir, f), "utf8"), f).not.toContain(
+        DONE_HOOK_NAME.replace(/\.py$/, ""),
+      );
+  });
+
+  it("pins exactly the four route and capture modules the patched runner imports by name, each at the digest of the committed file", () => {
     expect(Object.keys(OSWORLD_ROUTE_MODULES).sort()).toEqual([
-      "src/gate-hooks/osworld/myco_done_gate.py",
       "src/osworld-route/myco_claude_code_agent.py",
       "src/osworld-route/myco_osworld_shim.py",
       "src/osworld-route/myco_profile_capture.py",
@@ -489,7 +516,6 @@ describe("#1103 F1: the route, DONE hook and capture modules are pinned by SHA-2
     // The grader's view of the pins, by the file name the launcher stages each one under.
     expect(Object.keys(ROUTE_MODULES).sort()).toEqual([
       "myco_claude_code_agent.py",
-      "myco_done_gate.py",
       "myco_osworld_shim.py",
       "myco_profile_capture.py",
       "myco_run_record.py",
@@ -508,7 +534,7 @@ describe("#1103 F1: the route, DONE hook and capture modules are pinned by SHA-2
       readFileSync(join(ROOT, OSWORLD_HARNESS.importSurface), "utf8"),
     ) as Record<string, string>;
     const staged = Object.fromEntries(
-      Object.entries({ ...STAGED_MODULES, ...ROUTE_MODULES }).map(([n, p]) => [n, p.sha256]),
+      Object.entries({ ...STAGED_MODULES, ...EXTRA_MODULE_PINS }).map(([n, p]) => [n, p.sha256]),
     );
     const record = (s: Record<string, string>) => ({
       layout: IMPORT_LAYOUT,
@@ -516,9 +542,15 @@ describe("#1103 F1: the route, DONE hook and capture modules are pinned by SHA-2
       checkout: listing,
     });
     expect(importSurfaceProblems(record(staged))).toEqual([]);
+    expect(importSurfaceProblems(record({ ...staged, [DONE_HOOK_NAME]: "1".repeat(64) }))).toEqual([
+      "IMPORT_STAGED_MODIFIED:done-hook",
+    ]);
+    const { [DONE_HOOK_NAME]: _hook, ...noHook } = staged;
+    expect(importSurfaceProblems(record(noHook))).toEqual(["IMPORT_STAGED_MISSING:done-hook"]);
+    // Pinned by digest, not by name: the hook's bytes staged under another myco_*.py name pass.
     expect(
-      importSurfaceProblems(record({ ...staged, "myco_done_gate.py": "1".repeat(64) })),
-    ).toEqual(["IMPORT_STAGED_MODIFIED:myco_done_gate.py"]);
+      importSurfaceProblems(record({ ...noHook, "myco_renamed.py": DONE_HOOK.sha256 })),
+    ).toEqual([]);
     const { "myco_profile_capture.py": _capture, ...noCapture } = staged;
     expect(importSurfaceProblems(record(noCapture))).toEqual([
       "IMPORT_STAGED_MISSING:myco_profile_capture.py",

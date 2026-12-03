@@ -49,6 +49,7 @@ import { R1_MODEL } from "../../src/benchmark/upstream/prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
   DESKTOP_LEDGER_SCHEMA,
+  DONE_HOOK,
   gradeR1Run,
   IMPORT_LAYOUT,
   importSurfaceSha256,
@@ -60,7 +61,13 @@ import {
   resultTxtPath,
   runStampSha256,
 } from "../../src/benchmark/upstream/r1-grade.ts";
-import { pinnedImports, pinnedStamp } from "./upstream-fixture.ts";
+import {
+  DONE_HOOK_NAME,
+  DONE_HOOK_REL,
+  EXTRA_MODULE_PINS,
+  pinnedImports,
+  pinnedStamp,
+} from "./upstream-fixture.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const dirs: string[] = [];
@@ -102,14 +109,14 @@ function fakeCheckout(): string {
 }
 
 /**
- * The extra modules every launch stages: the committed route, DONE hook and capture modules,
- * each held to its pin (#1103, `OSWORLD_ROUTE_MODULES`).
+ * The extra modules every launch stages: the committed route and capture modules, each held to
+ * its pin (`OSWORLD_ROUTE_MODULES`), and the DONE hook at its digest-only pin (#1103).
  */
-const HOOK_REL = "src/gate-hooks/osworld/myco_done_gate.py";
+const HOOK_REL = DONE_HOOK_REL;
 const HOOK = join(ROOT, HOOK_REL);
-const ROUTE_PATHS = Object.keys(OSWORLD_ROUTE_MODULES).map((rel) => join(ROOT, rel));
+const ROUTE_PATHS = Object.values(EXTRA_MODULE_PINS).map((pin) => join(ROOT, pin.repoPath));
 const ROUTE_STAGED = Object.fromEntries(
-  Object.entries(ROUTE_MODULES).map(([name, pin]) => [name, pin.sha256]),
+  Object.entries(EXTRA_MODULE_PINS).map(([name, pin]) => [name, pin.sha256]),
 );
 
 const launchOpts = (osworldDir: string, resultsRoot: string, over: Partial<R1TrialLaunch> = {}) =>
@@ -847,13 +854,26 @@ describe("#745 B2: the stamp is bound to the modules the runner actually imports
     const unpinned = join(tmp("r1-launch-extra-"), "myco_extra.py");
     writeFileSync(unpinned, "x = 1\n");
     expect(refusal([...ROUTE_PATHS, unpinned])).toBe("EXTRA_MODULE_NOT_PINNED:myco_extra.py");
-    // Each pinned module, one byte off (or replaced outright), is refused by name.
-    for (const rel of Object.keys(OSWORLD_ROUTE_MODULES)) {
-      const name = rel.split("/").at(-1) as string;
+    // The DONE hook is pinned by digest only: with the hook not yet staged, any further module
+    // is taken for the hook and must be at its digest.
+    const routeOnly = ROUTE_PATHS.filter((p) => !p.endsWith(`/${DONE_HOOK_NAME}`));
+    expect(routeOnly).toHaveLength(Object.keys(OSWORLD_ROUTE_MODULES).length);
+    expect(refusal([...routeOnly, unpinned])).toBe(`MODULE_NOT_AT_PIN:${DONE_HOOK.label}`);
+    // Exactly one further module: a second copy of the hook's very bytes, under another
+    // name, is refused even at the hook's digest.
+    const second = join(tmp("r1-launch-extra-"), "myco_second.py");
+    writeFileSync(second, readFileSync(HOOK));
+    expect(refusal([...ROUTE_PATHS, second])).toBe("EXTRA_MODULE_NOT_PINNED:myco_second.py");
+    // Each pinned module, one byte off (or replaced outright), is refused: a route or capture
+    // module by name, the hook by its neutral label.
+    for (const [name, pin] of Object.entries(EXTRA_MODULE_PINS)) {
+      const label = name === DONE_HOOK_NAME ? DONE_HOOK.label : name;
       const others = ROUTE_PATHS.filter((p) => !p.endsWith(`/${name}`));
-      expect(refusal([...others, copyOf(rel, "\n")]), name).toBe(`MODULE_NOT_AT_PIN:${name}`);
-      expect(refusal([...others, copyOf(rel, "\nimport os\n")]), name).toBe(
-        `MODULE_NOT_AT_PIN:${name}`,
+      expect(refusal([...others, copyOf(pin.repoPath, "\n")]), name).toBe(
+        `MODULE_NOT_AT_PIN:${label}`,
+      );
+      expect(refusal([...others, copyOf(pin.repoPath, "\nimport os\n")]), name).toBe(
+        `MODULE_NOT_AT_PIN:${label}`,
       );
     }
     // Nothing was written: no run directory exists under the results root.
@@ -976,11 +996,11 @@ describe("#745 B2: the stamp is bound to the modules the runner actually imports
           "IMPORT_STAGED_MISSING",
           "IMPORT_STAGED_MISSING:hf_asset_pin.py",
           "IMPORT_STAGED_MISSING:myco_claude_code_agent.py",
-          "IMPORT_STAGED_MISSING:myco_done_gate.py",
           "IMPORT_STAGED_MISSING:myco_fleet_provider.py",
           "IMPORT_STAGED_MISSING:myco_osworld_shim.py",
           "IMPORT_STAGED_MISSING:myco_profile_capture.py",
           "IMPORT_STAGED_MISSING:myco_run_record.py",
+          "IMPORT_STAGED_MISSING:done-hook",
         ],
       ],
       [
@@ -1031,7 +1051,10 @@ describe("#745 B2: the stamp is bound to the modules the runner actually imports
     /** `gradeR1Run` with a module map from its caller (no longer a parameter: it must be ignored). */
     const withCaller = (r: { runId: string; taskId: string; runDir: string }, mods: object) =>
       gradeR1Run(r.runDir, { ...expectFor(r), extraModules: mods } as ReturnType<typeof expectFor>);
-    for (const name of Object.keys(ROUTE_MODULES)) {
+    expect(Object.keys(EXTRA_MODULE_PINS)).toHaveLength(Object.keys(ROUTE_MODULES).length + 1);
+    for (const name of Object.keys(EXTRA_MODULE_PINS)) {
+      // The DONE hook is reported under its neutral label (pinned by digest only).
+      const label = name === DONE_HOOK_NAME ? DONE_HOOK.label : name;
       const other = "6".repeat(64);
       // Staged at another digest: refused, even when the caller vouches for that digest.
       const changed = pinnedRun(tmp("r1-run-"), {
@@ -1040,11 +1063,11 @@ describe("#745 B2: the stamp is bound to the modules the runner actually imports
       const want = { status: "ungradable", upstreamScore: null };
       expect(gradeR1Run(changed.runDir, expectFor(changed)), name).toMatchObject({
         ...want,
-        codes: [`IMPORT_STAGED_MODIFIED:${name}`],
+        codes: [`IMPORT_STAGED_MODIFIED:${label}`],
       });
       expect(withCaller(changed, { [name]: other }), name).toMatchObject({
         ...want,
-        codes: [`IMPORT_STAGED_MODIFIED:${name}`],
+        codes: [`IMPORT_STAGED_MODIFIED:${label}`],
       });
       // Not staged: refused, even when the caller expects no such module.
       const dropped = pinnedRun(tmp("r1-run-"), {
@@ -1052,11 +1075,71 @@ describe("#745 B2: the stamp is bound to the modules the runner actually imports
       });
       expect(withCaller(dropped, {}), name).toMatchObject({
         ...want,
-        codes: [`IMPORT_STAGED_MISSING:${name}`],
+        codes: [`IMPORT_STAGED_MISSING:${label}`],
       });
       // The pinned run passes whatever digest the caller names.
       expect(withCaller(pass, { [name]: other }).status, name).toBe("pass");
     }
+  });
+
+  it("#1103: grades the DONE hook by its digest-only pin: exactly one further staged module, at that digest", () => {
+    const want = { status: "ungradable", upstreamScore: null };
+    const run = (edit: (s: Record<string, string>) => void) => {
+      const r = pinnedRun(tmp("r1-run-"), {
+        imports: (i) => edit(i.staged as Record<string, string>),
+      });
+      return gradeR1Run(r.runDir, expectFor(r));
+    };
+    // The committed hook's digest is the pin (the grader never names its path).
+    expect(sha256Hex(readFileSync(HOOK))).toBe(DONE_HOOK.sha256);
+    // The hook at another digest, under its own name: refused under the neutral label.
+    expect(
+      run((s) => {
+        s[DONE_HOOK_NAME] = "7".repeat(64);
+      }),
+    ).toMatchObject({ ...want, codes: [`IMPORT_STAGED_MODIFIED:${DONE_HOOK.label}`] });
+    // The hook at another digest, under another myco_*.py name: the same refusal.
+    expect(
+      run((s) => {
+        delete s[DONE_HOOK_NAME];
+        s["myco_other.py"] = "7".repeat(64);
+      }),
+    ).toMatchObject({ ...want, codes: [`IMPORT_STAGED_MODIFIED:${DONE_HOOK.label}`] });
+    // A second further module beside the hook at its pin: unexpected, whatever its digest.
+    for (const digest of ["8".repeat(64), DONE_HOOK.sha256])
+      expect(
+        run((s) => {
+          s["myco_second.py"] = digest;
+        }),
+        digest,
+      ).toMatchObject({ ...want, codes: ["IMPORT_STAGED_UNEXPECTED:myco_second.py"] });
+    // Two further modules, neither at the pin: the hook is missing and both are unexpected.
+    expect(
+      run((s) => {
+        delete s[DONE_HOOK_NAME];
+        Object.assign(s, { "myco_a.py": "8".repeat(64), "myco_b.py": "9".repeat(64) });
+      }),
+    ).toMatchObject({
+      ...want,
+      codes: [
+        "IMPORT_STAGED_UNEXPECTED:myco_a.py",
+        "IMPORT_STAGED_UNEXPECTED:myco_b.py",
+        `IMPORT_STAGED_MISSING:${DONE_HOOK.label}`,
+      ],
+    });
+    // A non-myco module at the hook's digest is never taken for the hook.
+    expect(
+      run((s) => {
+        delete s[DONE_HOOK_NAME];
+        s["sitecustomize.py"] = DONE_HOOK.sha256;
+      }),
+    ).toMatchObject({
+      ...want,
+      codes: [
+        "IMPORT_STAGED_UNEXPECTED:sitecustomize.py",
+        `IMPORT_STAGED_MISSING:${DONE_HOOK.label}`,
+      ],
+    });
   });
 
   it("#1103 F3: refuses a run whose route file on disk is not the one its stamp records", () => {

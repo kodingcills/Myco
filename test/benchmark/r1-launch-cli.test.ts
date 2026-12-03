@@ -47,11 +47,13 @@ import {
 import { MYCO_FLEET, OSWORLD_ROUTE_MODULES } from "../../src/benchmark/upstream/pins.ts";
 import { MANIFEST_FILE, ROUTE_FILE } from "../../src/benchmark/upstream/plumbing.ts";
 import {
+  DONE_HOOK,
   gradeR1Run,
   ROUTE_MODULES,
   RUN_RESULTS_DIR,
   STAGED_MODULES,
 } from "../../src/benchmark/upstream/r1-grade.ts";
+import { DONE_HOOK_NAME, DONE_HOOK_REL, EXTRA_MODULE_PINS } from "./upstream-fixture.ts";
 import {
   asOnPinnedCheckout,
   check,
@@ -290,10 +292,15 @@ describe("#1097: the staged modules are one committed list", () => {
     for (const rel of R1_ROUTE_MODULES) expect(existsSync(join(REPO_ROOT, rel)), rel).toBe(true);
   });
 
-  it("#1103: that list is exactly the pinned route, hook and capture modules, so every one it stages is held to a pin", () => {
-    expect([...R1_ROUTE_MODULES].sort()).toEqual(Object.keys(OSWORLD_ROUTE_MODULES).sort());
+  it("#1103: that list is exactly the pinned route and capture modules and the DONE hook, so every one it stages is held to a pin", () => {
+    expect([...R1_ROUTE_MODULES].sort()).toEqual(
+      [...Object.keys(OSWORLD_ROUTE_MODULES), DONE_HOOK_REL].sort(),
+    );
     for (const [name, digest] of Object.entries(MODULE_DIGESTS))
-      expect(ROUTE_MODULES[name]?.sha256, name).toBe(digest);
+      expect(EXTRA_MODULE_PINS[name]?.sha256, name).toBe(digest);
+    // The hook, pinned by digest only (`DONE_HOOK`), is the one further module.
+    expect(MODULE_DIGESTS[DONE_HOOK_NAME]).toBe(DONE_HOOK.sha256);
+    expect(Object.hasOwn(ROUTE_MODULES, DONE_HOOK_NAME)).toBe(false);
   });
 
   it("the run stamp stages exactly the launcher's pinned modules and that list, and the runner imports every module the patch imports from them", () => {

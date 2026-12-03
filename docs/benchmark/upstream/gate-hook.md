@@ -808,17 +808,28 @@ command passes the following five files as `extraModules`:
 - `src/osworld-route/myco_run_record.py` (imported by the route)
 - `src/osworld-route/myco_profile_capture.py` (#1092)
 
-**The five are pinned by SHA-256 (#1103)** in `OSWORLD_ROUTE_MODULES`
-(`src/benchmark/upstream/pins.ts`). Re-pin them whenever one changes: `sha256Hex` (or
-`sha256sum`) of the committed file; `test/benchmark/upstream-r1-grade.test.ts` recomputes
-them.
-- The launcher refuses an extra module whose name is not one of the five
-  (`EXTRA_MODULE_NOT_PINNED:<name>`) or whose bytes are not at its pin
-  (`MODULE_NOT_AT_PIN:<name>`), before it writes or starts anything.
+**The five are pinned by SHA-256 (#1103)** in `src/benchmark/upstream/pins.ts`. Re-pin one
+whenever it changes: `sha256Hex` (or `sha256sum`) of the committed file;
+`test/benchmark/upstream-r1-grade.test.ts` recomputes every pin from the repo.
+- The four route and capture modules are pinned by path in `OSWORLD_ROUTE_MODULES`.
+- The DONE hook is pinned **by digest only**, in `OSWORLD_DONE_HOOK_SHA256`. Nothing under
+  `src/benchmark/upstream` spells the hook's path or module name: the R1 grader stays
+  independent of the gate and names no gate-side module
+  (`test/benchmark/independence.test.ts`). The grader and the plumbing check report it under
+  the neutral label `done-hook` (`r1-grade.ts` `DONE_HOOK`).
+- The launcher refuses a route or capture module whose bytes are not at its pin
+  (`MODULE_NOT_AT_PIN:<name>`). Beyond those four it accepts exactly one further `myco_*.py`
+  module, the DONE hook, and only at the hook's digest (`MODULE_NOT_AT_PIN:done-hook`
+  otherwise). A second further module is `EXTRA_MODULE_NOT_PINNED:<name>`, even at the
+  hook's digest. It refuses before it writes or starts anything.
 - `gradeR1Run` and the plumbing check take the expected digests from the pins only. Neither
-  the caller nor the run stamp supplies one: `gradeR1Run` takes no module digests, and a
-  stamped digest that is not the pin is `IMPORT_STAGED_MODIFIED:<name>`. All five must be
-  staged (`IMPORT_STAGED_MISSING:<name>` otherwise).
+  the caller nor the run stamp supplies one: `gradeR1Run` takes no module digests.
+  - A route or capture module at another digest is `IMPORT_STAGED_MODIFIED:<name>`; one not
+    staged is `IMPORT_STAGED_MISSING:<name>`.
+  - Exactly one further `myco_*.py` staged module must be at the hook's digest. A lone further
+    module at another digest is `IMPORT_STAGED_MODIFIED:done-hook`; none at the hook's digest
+    is `IMPORT_STAGED_MISSING:done-hook`; every other further module is
+    `IMPORT_STAGED_UNEXPECTED:<name>`. The hook is matched by digest, not by name.
 
 **Known limits.**
 - The capture runs inside the DONE's turn and counts against the shared wall clock (one `docker

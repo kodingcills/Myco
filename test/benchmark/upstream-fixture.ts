@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { UpstreamPin } from "../../src/benchmark/upstream/import.ts";
 import {
   MYCO_FLEET,
@@ -17,6 +17,7 @@ import {
 import {
   DESKTOP_LEDGER_FILE,
   DESKTOP_LEDGER_SCHEMA,
+  DONE_HOOK,
   type HarnessStamp,
   IMPORT_LAYOUT,
   type ImportSurfaceStamp,
@@ -52,8 +53,26 @@ export function pinnedStamp(provider: "myco-fleet" | "utm-reference" = "myco-fle
 }
 
 /**
- * The import record of a launch on the pinned checkout: the pinned staged modules, the route,
- * DONE hook and capture modules at their pins (#1103), plus any `extra` ones, and the
+ * The DONE hook's committed path. Only tests name it: src/benchmark/upstream pins the hook by
+ * digest alone (`DONE_HOOK`, #1103), so the grader names no gate-side module.
+ */
+export const DONE_HOOK_REL = "src/gate-hooks/osworld/myco_done_gate.py";
+export const DONE_HOOK_NAME = basename(DONE_HOOK_REL);
+
+/**
+ * Every extra module a launch stages, file name -> repo path and pin: the route and capture
+ * modules (`ROUTE_MODULES`) and the DONE hook at its digest-only pin (#1103).
+ */
+export const EXTRA_MODULE_PINS: Readonly<
+  Record<string, { readonly repoPath: string; readonly sha256: string }>
+> = {
+  ...ROUTE_MODULES,
+  [DONE_HOOK_NAME]: { repoPath: DONE_HOOK_REL, sha256: DONE_HOOK.sha256 },
+};
+
+/**
+ * The import record of a launch on the pinned checkout: the pinned staged modules, the route
+ * and capture modules and the DONE hook at their pins (#1103), plus any `extra` ones, and the
  * committed listing of the pinned checkout's module files.
  */
 export function pinnedImports(extra: Readonly<Record<string, string>> = {}): ImportSurfaceStamp {
@@ -62,7 +81,7 @@ export function pinnedImports(extra: Readonly<Record<string, string>> = {}): Imp
     layout: IMPORT_LAYOUT,
     staged: {
       ...Object.fromEntries(
-        Object.entries({ ...STAGED_MODULES, ...ROUTE_MODULES }).map(([n, p]) => [n, p.sha256]),
+        Object.entries({ ...STAGED_MODULES, ...EXTRA_MODULE_PINS }).map(([n, p]) => [n, p.sha256]),
       ),
       ...extra,
     },

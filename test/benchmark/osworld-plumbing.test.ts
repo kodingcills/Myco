@@ -56,14 +56,23 @@ import {
   STAMP_FILE,
 } from "../../src/benchmark/upstream/plumbing.ts";
 import { analyzePublicR1, R1_BUDGET_CAP, R1_MODEL } from "../../src/benchmark/upstream/prereg.ts";
-import { DESKTOP_LEDGER_FILE, ROUTE_MODULES } from "../../src/benchmark/upstream/r1-grade.ts";
+import {
+  DESKTOP_LEDGER_FILE,
+  DONE_HOOK,
+  ROUTE_MODULES,
+} from "../../src/benchmark/upstream/r1-grade.ts";
 import {
   auditOsworldRouteRecord,
   OSWORLD_ROUTE,
   osworldRouteLaunch,
 } from "../../src/integrity/osworld-shim.ts";
 import { gateDecisionCodes } from "../../src/pilot/plumbing.ts";
-import { pinnedStamp, writePinnedRunStamp } from "./upstream-fixture.ts";
+import {
+  DONE_HOOK_NAME,
+  EXTRA_MODULE_PINS,
+  pinnedStamp,
+  writePinnedRunStamp,
+} from "./upstream-fixture.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const work = mkdtempSync(join(tmpdir(), "myco-osworld-plumbing-"));
@@ -731,15 +740,17 @@ describe("the plumbing check shows (a), (b) and (c) from recorded fields only (#
           "sitecustomize.py": "2".repeat(64),
         });
       }),
-    ).toEqual([
-      "IMPORT_STAGED_MODIFIED:myco_done_gate.py",
-      "IMPORT_STAGED_UNEXPECTED:sitecustomize.py",
-    ]);
+    ).toEqual(["IMPORT_STAGED_UNEXPECTED:sitecustomize.py", "IMPORT_STAGED_MODIFIED:done-hook"]);
   });
 
   it("#1103: (c) holds the route, DONE hook and capture modules to their pins, never to the stamp's digest (#1097 N2)", () => {
     expect(prop(runDir(), "evaluator-scored")).toEqual([]);
-    for (const name of Object.keys(ROUTE_MODULES)) {
+    // The route and capture modules by name, and the DONE hook (pinned by digest only) under
+    // its neutral label.
+    expect(Object.keys(EXTRA_MODULE_PINS)).toHaveLength(Object.keys(ROUTE_MODULES).length + 1);
+    for (const [name, label] of Object.keys(EXTRA_MODULE_PINS).map(
+      (n) => [n, n === DONE_HOOK_NAME ? DONE_HOOK.label : n] as const,
+    )) {
       const staged = (s: Record<string, unknown>) =>
         (s.imports as { staged: Record<string, string> }).staged;
       // The stamp records the module at another digest: a plumbing PASS must prove the
@@ -749,10 +760,10 @@ describe("the plumbing check shows (a), (b) and (c) from recorded fields only (#
           staged(s)[name] = "1".repeat(64);
         },
       });
-      expect(prop(changed, "evaluator-scored"), name).toEqual([`IMPORT_STAGED_MODIFIED:${name}`]);
+      expect(prop(changed, "evaluator-scored"), name).toEqual([`IMPORT_STAGED_MODIFIED:${label}`]);
       expect(evaluate(changed).pass, name).toBe(false);
       const dropped = runDir({ stamp: (s) => Reflect.deleteProperty(staged(s), name) });
-      expect(prop(dropped, "evaluator-scored"), name).toEqual([`IMPORT_STAGED_MISSING:${name}`]);
+      expect(prop(dropped, "evaluator-scored"), name).toEqual([`IMPORT_STAGED_MISSING:${label}`]);
     }
   });
 
