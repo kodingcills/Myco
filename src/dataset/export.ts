@@ -68,6 +68,7 @@ import {
   openEpisodeStrings,
   openRecordStrings,
   schemaKeyPaths,
+  schemaKeyTemplates,
 } from "./closed.ts";
 import {
   canonicalJson,
@@ -104,6 +105,7 @@ const GATE_API = "myco.gate/v1";
  */
 export const MANIFEST_FIXED: ManifestFixed = {
   keys: schemaKeyPaths(datasetManifestSchema),
+  keyTemplates: schemaKeyTemplates(datasetManifestSchema),
   values: new Map<string, ReadonlySet<string>>([
     ["$.schema", new Set([DATASET_MANIFEST_SCHEMA_ID])],
     ["$.exporter", new Set([EXPORTER_VERSION])],

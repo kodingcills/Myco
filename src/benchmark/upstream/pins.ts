@@ -76,11 +76,12 @@ export const OSWORLD_HARNESS = {
   /**
    * SHA-256 of the runner after the documented patch surface (docs/benchmark/upstream/gate-hook.md):
    * the $0 route in place of the stock agent (ruling (a), #954), the DONE gate hook, the arm (b)
-   * state capture's profile source (#1092) and the `myco-fleet` provider choice. All three arms run this same patched runner; arms no-gate and
+   * state capture's profile source (#1092), the `myco-fleet` provider choice and the AWS image
+   * lookup kept to `aws` only (#1117). All three arms run this same patched runner; arms no-gate and
    * self-check bypass the gate by configuration. A run stamp must carry this digest for the
    * runner file and the upstream digest for every other harness file.
    */
-  patchedAgentRunnerSha256: "89f3bf5b7073b37a3c8afe4fdab8247d6bf99b0a3c7118302aa2fb257d2c4070",
+  patchedAgentRunnerSha256: "b9a76b52896ee4f09ed22472f4b42ef01380f4a9a9e9a4b47ed45bf68a825430",
   /**
    * Every harness file a run uses patched, with its patched SHA-256: the runner ($0 route, gate
    * hook and the `myco-fleet` provider choice) and the two files the provider registration patch
@@ -90,7 +91,7 @@ export const OSWORLD_HARNESS = {
    */
   patchedFiles: {
     "scripts/python/run_multienv_claude.py":
-      "89f3bf5b7073b37a3c8afe4fdab8247d6bf99b0a3c7118302aa2fb257d2c4070",
+      "b9a76b52896ee4f09ed22472f4b42ef01380f4a9a9e9a4b47ed45bf68a825430",
     "desktop_env/desktop_env.py":
       "383fc1e64c5aaa22de779645ab7911180878242379413d38fb59e002ed75340d",
     "desktop_env/providers/__init__.py":
@@ -104,7 +105,7 @@ export const OSWORLD_HARNESS = {
    * added, changed, removed or linked) is refused; the upstream CI job recomputes it.
    */
   importSurface: "src/benchmark/upstream/osworld-import-surface.json",
-  importSurfaceSha256: "8c028617f4c05605edfd1e084f8baa150836cccddc8ee3cfd9917d40997fbc18",
+  importSurfaceSha256: "c1010ed48ebe6e26c609183d864ceaa12bba4088f2ed3144a601e4e12e371050",
   /** Providers the patched runner's --provider_name accepts (upstream's six plus the fleet). */
   providers: ["aws", "virtualbox", "vmware", "docker", "azure", "pyromind", "myco-fleet"],
   files: {
@@ -151,9 +152,9 @@ export const MYCO_FLEET = {
   image: "src/benchmark/upstream/fleet/Dockerfile",
   files: {
     "src/benchmark/upstream/fleet/Dockerfile":
-      "b71a3c8b589e2d6de663962fa85748450eeb35cf5a1bf14d4413c5a2b1209d83",
+      "d9c3a676f0a12cc8015ae00da1251a0a3407e0927cbf31db8727a15b5aeb371e",
     "src/benchmark/upstream/fleet/start.sh":
-      "9f0b02c087494ddd8c038fa0f2a0b423e636e5294b35f3bad7663021526c07b0",
+      "34118797ba24b2b04b60a716514f461a7c20ce1cb1bda800304d13c9e4bc514d",
     "src/benchmark/upstream/fleet/registrymodifications.xcu":
       "78cba110322b2b28ca6e60fa7cc1676c6c9ca2f1ce471b8856042436e53cc78b",
     "src/benchmark/upstream/fleet/requirements-fleet.txt":

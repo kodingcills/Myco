@@ -343,9 +343,10 @@ matches a configured `Groß`. A configured string of several words is also match
 word of 3 or more characters alone** (#580 O1, lead ruling 02:55Z): with `First Last` configured,
 `<first>_trial`, `<Last>2`, `xx<first>`, `<first>Trial` and `run<First>` are digested in an id or
 token and refused in any other closed field, exactly as Q bundles and the track U container do
-(one shared rule, `src/export-guard/identity-words.ts`). Words are split on whitespace, and, in a
-string with whitespace in it, also on hyphens and apostrophes (#609: `Jean-Luc X` catches
-`jean_t`); a string without whitespace (`my-box`) is one word. A word of 1 or 2 characters is not
+(one shared rule, `src/export-guard/identity-words.ts`). Words are split on whitespace, and
+also on hyphens and apostrophes (#609: `Jean-Luc X` catches `jean_t`), with or without
+whitespace (a lone `Jean-Luc` line or a `jean-luc` account catches `jean_t` too); only a host
+name without whitespace (`my-box`) is one word. A word of 1 or 2 characters is not
 looked for alone. Every configured string, and every host value, is also matched by its first
 dotted label from 2 characters (`first` of `first.last`), as in Q bundles. Enum values, digests and content-addressed blob names are exempt,
 because a match there could only be a false refusal. A harness-produced hashed id or token is kept

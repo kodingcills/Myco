@@ -20,10 +20,11 @@ import { afterAll, describe, expect, it } from "vitest";
 import { PLUMBING_GATE_CODES, PLUMBING_ROUTE_AUDIT } from "../../scripts/osworld-plumbing.ts";
 import {
   evaluateOsworldPlumbingRun,
+  PLUMBING_DEFAULT_TASK,
   planOsworldPlumbing,
-  STAMP_FILE,
 } from "../../src/benchmark/upstream/plumbing.ts";
-import { pinnedStamp } from "./upstream-fixture.ts";
+import { R1_MODEL } from "../../src/benchmark/upstream/prereg.ts";
+import { writePinnedRunStamp } from "./upstream-fixture.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const work = mkdtempSync(join(tmpdir(), "myco-plumbing-seam-"));
@@ -31,11 +32,12 @@ afterAll(() => rmSync(work, { recursive: true, force: true }));
 
 /** Plan a run directory, run one real gated episode in it, then run the real plumbing check. */
 function seam(scenario: "pass" | "never-connected") {
-  const dir = join(work, scenario);
+  // Named by the run id, as the R1 launcher names it (#1091).
+  const dir = join(work, scenario, `plumb-${PLUMBING_DEFAULT_TASK}`);
   const plan = planOsworldPlumbing({
     runDir: dir,
     runPrefix: "plumb",
-    modelId: "claude-opus-5-5",
+    modelId: R1_MODEL.id,
     maxSteps: 15,
     claudeCommand: join(dir, "bin", "claude"),
     turnTimeoutS: 20,
@@ -43,8 +45,14 @@ function seam(scenario: "pass" | "never-connected") {
   if ("refusals" in plan) throw new Error(plan.refusals.join("; "));
   mkdirSync(dir, { recursive: true });
   for (const [name, content] of Object.entries(plan.files)) writeFileSync(join(dir, name), content);
-  // The operator's harness stamp for the pinned harness (what the runner wrapper writes).
-  writeFileSync(join(dir, STAMP_FILE), JSON.stringify(pinnedStamp()));
+  // The R1 launcher's run stamp and the provider's ledger on the pinned harness (#1091).
+  writePinnedRunStamp(dir, {
+    runId: plan.manifest.runId,
+    taskId: plan.manifest.taskId,
+    arm: plan.manifest.arm,
+    model: plan.manifest.modelId,
+    domain: plan.manifest.domain,
+  });
   const done = spawnSync(
     "python3",
     [

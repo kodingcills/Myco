@@ -4,10 +4,12 @@
 # runs the test file that pins it (with a time limit, so no kill by hang), expects a FAILURE,
 # and restores the file. Exits 1 if any mutant survives or any file is left modified.
 #
-#   bash scripts/upstream-mutation-proof.sh
+#   MYCO_UPSTREAM_OSWORLD=<checkout at the pin> bash scripts/upstream-mutation-proof.sh [--r3-only]
 #
 # Runs on the synthetic upstream tree, the committed manifests and scripted fakes only (no
-# network, no upstream checkout, no VM, standard-library Python).
+# network, no VM, standard-library Python). One mutant (AW1, #1117) also needs the OSWorld
+# checkout at the pin that CI's upstream evaluators job clones; without it, AW1 is not run and
+# the script fails.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -54,6 +56,7 @@ run_mutant() {
   mv "$file.mutation-backup" "$file"
 }
 
+if [ "${1:-}" != "--r3-only" ]; then
 E=src/benchmark/upstream/evaluate.ts
 D=src/benchmark/upstream/run_upstream_metric.py
 I=src/benchmark/upstream/import.ts
@@ -198,6 +201,22 @@ run_mutant FA5-image-without-xlib "$RQ" 'python3-xlib==0.15 \
 ' '' "$TF" "$IMG"
 run_mutant FA6-no-at-spi-bus-before-server "$SS" '/usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/at-spi-bus.log 2>&1 &' '' "$TF" "$IMG"
 run_mutant FA7-server-unverified "$DF" 'RUN cd /osworld && sha256sum -c /server.sha256' 'RUN true' "$TF" "$IMG"
+# #1090: the X authority file and session type the controller needs (static guards; the built
+# image is exercised by test/benchmark/osworld-fleet-image.test.ts in CI's fleet image job).
+run_mutant XA1-xvfb-without-auth "$SS" ' -auth "$XAUTHORITY" -nolisten tcp' ' -nolisten tcp' "$TF" "$IMG"
+run_mutant XA2-no-cookie-written "$SS" 'xauth -q -f "$XAUTHORITY" add :0 MIT-MAGIC-COOKIE-1 "$(mcookie)"' 'true' "$TF" "$IMG"
+run_mutant XA3-xauthority-not-exported "$SS" 'export XAUTHORITY=/home/user/.Xauthority' 'true' "$TF" "$IMG"
+run_mutant XA4-xvfb-on-tcp "$SS" ' -auth "$XAUTHORITY" -nolisten tcp' ' -auth "$XAUTHORITY"' "$TF" "$IMG"
+run_mutant XA5-image-without-xauthority-file "$DF" ' \
+  && install -o user -g user -m 0600 /dev/null /home/user/.Xauthority' '' "$TF" "$IMG"
+run_mutant XA6-image-without-xauthority-env "$DF" '    XAUTHORITY=/home/user/.Xauthority \' '' "$TF" "$IMG"
+run_mutant XA7-image-without-xauth "$DF" 'xvfb xauth x11-utils' 'xvfb x11-utils' "$TF" "$IMG"
+run_mutant XA8-cookie-baked-into-image "$DF" 'COPY start.sh /usr/local/bin/myco-fleet-start' 'RUN xauth -f /home/user/.Xauthority add :0 MIT-MAGIC-COOKIE-1 00112233445566778899aabbccddeeff
+COPY start.sh /usr/local/bin/myco-fleet-start' "$TF" "$IMG"
+run_mutant XA9-image-without-session-type "$DF" '    XDG_SESSION_TYPE=x11 \' '' "$TF" "$IMG"
+run_mutant XA10-start-without-session-type "$SS" 'export XDG_SESSION_TYPE=x11' 'true' "$TF" "$IMG"
+run_mutant XA11-xauthority-repointed-later "$SS" 'openbox >/tmp/openbox.log 2>&1 &' 'openbox >/tmp/openbox.log 2>&1 &
+export XAUTHORITY=/tmp/other' "$TF" "$IMG"
 # B1(b): the provider uses a desktop without the a11y tree or pyautogui/xlib, or an unpinned image.
 run_mutant FB1-provider-ignores-a11y "$F" '        out.append("A11Y_TREE_UNAVAILABLE")' '        pass' "$TF" "a desktop is ready only when"
 run_mutant FB2-provider-ignores-pyautogui "$F" '        out.append("PYAUTOGUI_UNAVAILABLE")' '        pass' "$TF" "a desktop is ready only when"
@@ -539,7 +558,7 @@ run_mutant V2-copied-stamp-run-id-unchecked "$R" 'if (s.runId !== expected.runId
 run_mutant V3-renamed-run-dir-unchecked "$R" 'if (s.runId !== expected.runId || expected.runDirName !== expected.runId)' 'if (s.runId !== expected.runId)' "$TL"
 run_mutant V4-other-task-stamp-accepted "$R" 'if (s.taskId !== expected.taskId) out.push("RUN_STAMP_OTHER_TASK");' '' "$TL"
 run_mutant V5-result-path-task-unchecked "$R" '    parts[4] !== s.taskId ||' '' "$TL"
-run_mutant V6-result-read-off-the-stamped-path "$R" 'files: readExampleFiles(join(runDir, dirname(stamp.resultTxt))),' 'files: readExampleFiles(runDir),' "$TL"
+run_mutant V6-result-read-off-the-stamped-path "$R" 'files: readExampleFiles(join(runDir, RUN_RESULTS_DIR, dirname(stamp.resultTxt))),' 'files: readExampleFiles(runDir),' "$TL"
 run_mutant V7-image-digest-from-config "$R" 'stamp: { ...stamp.harness, imageDigest: ledger.digest },' 'stamp: { ...stamp.harness, imageDigest: expected.registeredImageDigest },' "$TL"
 run_mutant V8-mixed-digests-accepted "$R" 'if (digests.size > 1) codes.add("IMAGE_DIGEST_MIXED");' '' "$TL"
 run_mutant V9-ledger-not-bound-to-stamp "$R" 'if (entry.runStamp !== runStampDigest) codes.add("DESKTOP_LEDGER_OTHER_RUN");' '' "$TL"
@@ -596,7 +615,103 @@ run_mutant X21-grade-arm-not-the-stamped-one "$R" '    arm: stamp.arm,' '    arm
 run_mutant Y5-unbound-ledger-line-accepted "$R" 'if (entry.runStamp !== runStampDigest)' 'if (entry.runStamp != null && entry.runStamp !== runStampDigest)' "$TL"
 run_mutant Y12-result-path-segments-unchecked "$R" '    !parts.slice(2, 5).every((p) => SEGMENT.test(p) && p !== "..") ||
 ' '' "$TL"
-if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark; then
+# #1091: the launcher passes the patched runner's required route flag, and the launcher, the R1
+# grader and the plumbing check use one run directory (stamp and route file at its root,
+# upstream's outputs under results/). TE drives the real route through a fake patched runner.
+TE=test/benchmark/upstream-r1-launch-e2e.test.ts
+TPL=test/benchmark/osworld-plumbing.test.ts
+PL=src/benchmark/upstream/plumbing.ts
+run_mutant Z1-route-flag-not-passed "$L" '    "--myco_model_route",
+    join(runDir, ROUTE_FILE),
+' '' "$TE"
+run_mutant Z2-route-flag-names-another-file "$L" '    join(runDir, ROUTE_FILE),
+' '    join(runDir, "route.json"),
+' "$TE"
+run_mutant Z3-route-file-not-written "$L" '    writeFileSync(join(runDir, name), content, { flag: "wx" });' '    void [name, content];' "$TE"
+run_mutant Z4-route-bound-to-another-dir "$L" '    runDir,
+    modelId: opts.model,' '    runDir: resolve(opts.resultsRoot),
+    modelId: opts.model,' "$TE"
+run_mutant Z5-results-at-the-run-root "$L" '    join(runDir, RUN_RESULTS_DIR),' '    runDir,' "$TE"
+run_mutant Z6-grader-reads-the-run-root "$R" 'readExampleFiles(join(runDir, RUN_RESULTS_DIR, dirname(stamp.resultTxt)))' 'readExampleFiles(join(runDir, dirname(stamp.resultTxt)))' "$TL"
+run_mutant Z7-plumbing-reads-another-stamp "$PL" 'export const STAMP_FILE = RUN_STAMP_FILE;' 'export const STAMP_FILE = "harness-stamp.json";' "$TE"
+run_mutant Z8-plumbing-results-elsewhere "$PL" 'export const RESULTS_DIR = RUN_RESULTS_DIR;' 'export const RESULTS_DIR = ".";' "$TPL"
+run_mutant Z9-plumbing-stands-in-any-module "$PL" 'if (/^myco_[a-z0-9_]+\.py$/.test(name) && typeof digest === "string")' 'if (typeof digest === "string")' "$TPL"
+run_mutant Z10-plumbing-stands-in-a-pinned-module "$R" 'want[name] = pin.sha256;' 'want[name] ??= pin.sha256;' "$TPL"
+run_mutant Z11-launcher-route-refusal-ignored "$L" 'if ("refusals" in route) throw new LaunchError("MODEL_ROUTE_INVALID");' '' "$TL"
+run_mutant Z12-plumbing-arm-unchecked "$L" 'if (opts.arm !== PLUMBING_ARM) throw new LaunchError("PLUMBING_ARM_NOT_GATED");' '' "$TL"
+run_mutant Z13-plumbing-plan-files-dropped "$L" '    runFiles = plan.files;' '    runFiles = { [ROUTE_FILE]: plan.files[ROUTE_FILE] as string };' "$TE"
+run_mutant Z14-route-input-keys-rebind-the-run "$L" '    maxSteps: opts.maxSteps,
+  };' '    maxSteps: opts.maxSteps,
+    ...(opts.route as object),
+  };' "$TL"
+# #1097: the R1 operator command (scripts/r1-launch.ts) only parses its options and calls
+# launchR1Trial. TC runs it end to end on the e2e fakes; TE's fake runner imports every module
+# the committed patch imports at the top of the runner, read from the patch (F2).
+C=scripts/r1-launch.ts
+TC=test/benchmark/r1-launch-cli.test.ts
+GP=src/gate-hooks/osworld/run_multienv_claude.gate.patch
+run_mutant C1-cli-launches-under-another-results-root "$C" '    resultsRoot: v.resultsRoot as string,' '    resultsRoot: join(v.resultsRoot as string, "other"),' "$TC"
+run_mutant C2-cli-launches-another-run-id "$C" '    runPrefix: v.runPrefix as string,' '    runPrefix: `${v.runPrefix}-x`,' "$TC"
+run_mutant C3-cli-drops-the-plumbing-flag "$C" '    plumbing,
+' '    plumbing: false,
+' "$TC"
+run_mutant C4a-cli-stages-no-done-hook "$C" '  "src/gate-hooks/osworld/myco_done_gate.py",
+' '' "$TC" "produces one run directory" 'runner exit 1'
+run_mutant C4b-cli-stages-no-route-agent "$C" '  "src/osworld-route/myco_claude_code_agent.py",
+' '' "$TC" "produces one run directory" 'runner exit 1'
+run_mutant C4c-cli-stages-no-route-shim "$C" '  "src/osworld-route/myco_osworld_shim.py",
+' '' "$TC" "produces one run directory" 'runner exit 1'
+run_mutant C4d-cli-stages-no-run-recorder "$C" '  "src/osworld-route/myco_run_record.py",
+' '' "$TC" "produces one run directory" 'runner exit 1'
+run_mutant C4e-e2e-launch-stages-one-module-fewer "$C" '  "src/osworld-route/myco_run_record.py",
+' '' "$TE" "the launcher's, route's" 'expected 1 to be \+0'
+run_mutant C5-cli-swallows-a-refusal "$C" '      out(`REFUSED: ${e.message}\n`);
+      return 2;' '      out(`REFUSED: ${e.message}\n`);
+      return 0;' "$TC"
+run_mutant C6-cli-rewrites-the-route "$C" '{ turnTimeoutS: Number(v.turnTimeoutS) }' '{ turnTimeoutS: 60 }' "$TC"
+run_mutant C7-cli-accepts-another-provider "$C" '  if (v.provider !== MYCO_FLEET.provider) return null;' '' "$TC"
+run_mutant C8-patch-imports-a-module-no-launch-stages "$GP" '+import shlex' '+import shlex
++import myco_missing_runner_module  # mutant: a module no launch stages' "$TE" "the launcher's, route's"
+
+# #1094: the pre-registered R1 model (lead ruling 2026-12-01T21:15Z), claude-sonnet-5-5, pinned
+# in the record, the plumbing plan and check, the plumbing CLI and the launcher.
+run_mutant MP1-prereg-model-unchecked "$P" '    prereg.model !== R1_MODEL.id ||' '' "$TP"
+run_mutant MP2-prereg-says-pending "$J" '"model": "claude-sonnet-5-5",' '"model": "PENDING: the exact Claude model id",' "$TP"
+run_mutant MP3-stale-model-pending-accepted "$P" '    out.push("STALE_MODEL_PENDING");' '    void 0;' "$TP"
+run_mutant MP4-plan-accepts-other-model "$PL" '  else if (input.modelId !== R1_MODEL.id)' '  else if (false)' "$TPL"
+run_mutant MP5-check-accepts-other-model "$PL" 'if (manifest.modelId !== R1_MODEL.id) errors.push("MODEL_NOT_PREREGISTERED");' '' "$TPL"
+run_mutant MP6-cli-default-not-the-r1-model scripts/osworld-plumbing.ts 'option(rest, "--model") ?? R1_MODEL.id' 'option(rest, "--model") ?? ""' "$TPL"
+run_mutant MP7-launcher-accepts-other-model "$L" 'if (opts.model !== R1_MODEL.id) throw new LaunchError("MODEL_NOT_PREREGISTERED");' '' "$TL"
+
+# #1117: the runner patch imports the AWS provider only on --provider_name aws. The test drives
+# the patched run_env_tasks from a checkout at the pin, so this mutant needs MYCO_UPSTREAM_OSWORLD
+# (as CI's upstream evaluators job sets it). Without one it is not run, and counts as a survivor.
+GP=src/gate-hooks/osworld/run_multienv_claude.gate.patch
+if [ -n "${MYCO_UPSTREAM_OSWORLD:-}" ]; then
+  run_mutant AW1-patch-imports-aws-on-every-provider "$GP" '+        if args.provider_name == "aws":  # Myco (#1117): no other provider imports desktop_env.providers.aws
++            from desktop_env.providers.aws.manager import IMAGE_ID_MAP' '+        from desktop_env.providers.aws.manager import IMAGE_ID_MAP  # mutant: unconditional again
++        if args.provider_name == "aws":  # Myco (#1117): no other provider imports desktop_env.providers.aws' "$TR" "#1117" "expected \[ 'desktop_env\.providers\.aws\.manager' \] to deeply equal \[\]"
+else
+  mutants=$((mutants + 1))
+  echo "AW1-patch-imports-aws-on-every-provider: NOT RUN: needs MYCO_UPSTREAM_OSWORLD (an OSWorld checkout at the pin)"
+  survived=1
+fi
+fi
+
+echo "R3 launcher controls"
+C=scripts/r1-launch.ts
+TC=test/benchmark/r1-launch-cli.test.ts
+GP=src/gate-hooks/osworld/run_multienv_claude.gate.patch
+SEAM=test/benchmark/osworld_plumbing_seam_check.py
+run_mutant R3-missing-value-consumes-option "$C" ' || value.startsWith("--")' '' "$TC" 'missing gate command followed by --plumbing' 'expected 1 to be 2'
+run_mutant R3-entry-point-disabled "$C" 'if (isEntryPoint(import.meta.url))' 'if (false)' "$TC" 'launches the fake runner process once' 'expected .* to contain'
+run_mutant R3-no-profile-module "$C" '  "src/osworld-route/myco_profile_capture.py",
+' '' "$TC" 'launches the fake runner process once' 'Runner imports failed: from myco_profile_capture'
+run_mutant R3-no-evidence-directory "$SEAM" 'os.makedirs(evidence, exist_ok=True)
+' '' "$TC" 'launches the fake runner process once' 'a capture needs an existing absolute evidence root'
+run_mutant R3-missing-imported-symbol "$GP" 'from myco_claude_code_agent import ClaudeCodeAgent as' 'from myco_claude_code_agent import NoSuchExport as' "$TC" 'launches the fake runner process once' 'Runner imports failed: from myco_claude_code_agent import NoSuchExport'
+
+if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts scripts/osworld-plumbing.ts; then
   echo "FILES LEFT MODIFIED"
   survived=1
 fi

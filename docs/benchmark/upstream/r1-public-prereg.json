@@ -48,6 +48,11 @@
       "at": "2026-11-30T12:38Z",
       "ref": "https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346",
       "summary": "Lead rulings (a) to (e) on #954, binding on the R1 public path. (a) Model access: the Track I ruling (headless Claude Code on the Claude Ultra subscription, $0) covers this path; OSWorld's stock AnthropicAgent, which uses the paid API, must never run; #954's adapter is the only model route, and a test proves the paid client cannot be reached (fail closed). (b) Budget: 50 steps and a 30-minute wall-clock timeout per task, pre-registered; the first plumbing trial measures the actual steps and time; before the first evidence trial the final cap is set to the measured value plus about 50% headroom and recorded here; it cannot change after evidence trials start. (c) Licence (#682): plumbing now on the two zero-download Impress tasks ef9d12bd-bcee-4ba0-a40e-918400f43ddf and 2cd43775-7085-45d8-89fa-9e35c0a915cf; the other 115 tasks download their Hugging Face assets at runtime only, by pin, never committed or redistributed, with the dataset's stated licence recorded on #682; if it is unclear or restrictive those tasks stay out and the lead is told. (d) The arm (b) gate oracle is critical-path (Tier 2); arm (c)'s probe sandbox may use a local container runtime only if one is already installed, otherwise arm (c) is deferred. (e) The fleet desktop image proceeds as PR #952 (#668), Tier 2."
+    },
+    {
+      "at": "2026-12-01T21:15Z",
+      "ref": "https://github.com/kodingcills/Myco/issues/1094",
+      "summary": "Lead ruling on the R1 model id (#1094): every arm runs on claude-sonnet-5-5, the pilot model, for continuity with the pilot and to keep every R1 trial cheap on the subscription quota. It is passed as --model to the runner and to headless Claude Code through the route file (modelId); the plumbing plan refuses any other id. Recorded before any measured trial. Cost-per-task numbers stay token-derived ESTIMATES, never measured cost."
     }
   ],
   "taskSet": "osworld-office-v1",
@@ -75,7 +80,7 @@
     "agent": "src/osworld-route/myco_claude_code_agent.py#ClaudeCodeAgent",
     "modifications": "Lead ruling (a) (2026-11-30, #954 comment 7278713346): the runner's agent is the $0 headless Claude Code route (src/osworld-route/myco_claude_code_agent.py, ClaudeCodeAgent.from_route_file), the only model route; the patch removes the stock mm_agents/anthropic/main.py#AnthropicAgent (the paid API), its import and the runner's API sample call (validate_model_support), and the DONE gate hook's wrap_agent refuses any other agent. Otherwise none except the DONE gate hook (src/gate-hooks/osworld/myco_done_gate.py), wired by the documented patch surface in docs/benchmark/upstream/gate-hook.md. Arms no-gate and self-check run the same wrapper with the gate bypassed by configuration. The patch passes every arm the same narrow handle, ControllerHandle(env.provider.get_ip_address, env.path_to_vm), built without closing over env; arm self-check alone keeps it and uses only its run_bash_script for the pre-registered dump (lead ruling 18:11Z). The patch also passes every arm a second narrow handle, GuestProfile(env.provider.read_guest_file, env.path_to_vm) (src/osworld-route/myco_profile_capture.py, #1092): the fleet provider's host-side docker cp of one guest file and the image reference, built without closing over env; arm gate-before-done alone keeps it, binds it to the trial with its gate command's evidence root, and on every DONE copies the desktop's LibreOffice profile into the gate's evidence location before the gate is asked (a capture fault ends the episode as a harness fault, never an agent outcome)."
   },
-  "model": "PENDING: the exact Claude model id, passed as --model to the runner and to headless Claude Code through the route file (modelId)",
+  "model": "claude-sonnet-5-5",
   "actionLayer": {
     "summary": "OSWorld controller, identical across arms",
     "actionSpace": "claude_computer_use",
@@ -254,7 +259,7 @@
   "secondaryOutcomes": [
     "Each arm's false-done rate and success rate under the same upstream grader",
     "Paired gate-before-done vs no-gate and gate-before-done vs self-check tables with exact sign tests on discordant pairs (underpowered below 6 discordant pairs, as R2)",
-    "Cost per verified task per arm (R7 rule: totals over all trials over the verified count)"
+    "Cost per verified task per arm (R7 rule: totals over all trials over the verified count); the cost-per-task numbers are token-derived ESTIMATES, never measured cost"
   ],
   "evidenceRules": [
     "Only LIVE rows graded by OSWorld's evaluate path at the pin count. MOCK, scripted or simulated rows, and rows from the MOCK metric runner (upstream-metric-mock/1), are refused.",
@@ -266,7 +271,6 @@
   ],
   "leadRulingPending": [
     "asset-license: OSWorld's own setup downloads the seed and gold files from the xlangai/ubuntu_osworld_file_cache dataset; ruling (c) (2026-11-30, #954 comment 7278713346) lets the two zero-download plumbing tasks run now, and the other 115 tasks wait until the dataset's stated licence is recorded on #682 and allows research and evaluation use (otherwise they stay out and the lead is told)",
-    "model: the exact Claude model id",
     "n: 117 (every task in the three LibreOffice domains, one trial each) is this draft's proposal, not ratified; whether to add repetitions is open",
     "pass-threshold: an upstream score of exactly 1.0 is a pass (most OSWorld metrics are 0/1; a few return fractions)",
     "gate-oracle: which gate oracle family the gate-before-done arm uses on these end states, independent of the upstream evaluator",
