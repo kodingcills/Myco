@@ -24,6 +24,11 @@
  * hcu+shell needs no such cause: its loop screenshots on its one session before every decision,
  * so a dead session throws there (`screenshot`).
  *
+ * And one more (#790 S3): `state-record`, the harness's state record could not be written just
+ * before an action was sent, so nothing was sent. hcu+shell has no such record (its harness
+ * counts steps in its own loop). Like every other cause it ends nothing for the agent and is a
+ * harness fault, never a refusal the agent can retry past.
+ *
  * Losing HCU is a fault of the HARNESS, never an agent outcome: the attempt is kept and
  * re-runs in place under each arm's existing attempt and abort rules, and the partial run is
  * never scored. What the agent sees stays codes only. The limit is a fixed harness constant:
@@ -44,6 +49,7 @@ export const HCU_LOSS_CAUSES = [
   "restart",
   "crash",
   "session-exit",
+  "state-record",
 ] as const;
 export type HcuLossCause = (typeof HCU_LOSS_CAUSES)[number];
 

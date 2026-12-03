@@ -1,0 +1,94 @@
+{
+  "schema": "myco.capability.prereg-draft/1",
+  "track": "R",
+  "version": "r-v2",
+  "capability": "Task recording to automation",
+  "status": "draft: not frozen, not hashed, no run data. It becomes docs/product/capability-prereg/r-v2/prereg.json (with prereg.sha256 and an analysis adopting the shared guard, #652) only at the freeze, after every freezeBlockers item is closed. Until then it may be edited in place; once any run data exists, a change is a new -v3 file",
+  "replaces": "r-v1 on fr-v1, which the independent value verdict labels plumbing only, never run live (docs/benchmark/fr-v1-value-verdict-2026-11-29.md, section 7). r-v1's files stay as frozen",
+  "taskSet": {
+    "version": "fr-v2",
+    "builder": "src/recording-eval/fr-v2.ts",
+    "manifest": "docs/product/capability-prereg/r-v2/fr-v2-manifest.json",
+    "manifestSha256": "36e4f970b0c730dbe7b6eca7aaf19cca836595d8c405f555323b20187c30c379",
+    "manifestHash": "SHA-256 over canonical JSON (sorted keys, no whitespace) of the manifest; npx tsx scripts/fr-v2-manifest.ts --hash",
+    "tasks": 39,
+    "primaryTasks": 30,
+    "repeatTasks": 9,
+    "families": ["slip-entry", "rule-update"],
+    "persistedFormat": "csv",
+    "grader": {
+      "version": "multi-step-grader/1",
+      "module": "src/benchmark/grade/multi-step.ts",
+      "why": "every fr-v2 task makes several keyed edits; this entry grades the final document against the pristine fixture plus all the task's edits, every cell, and never sees the claim, the derived gate or a trace"
+    }
+  },
+  "strata": {
+    "primary": "tasks for which no binding of one call of their family demonstration's workflow leaves the sheet as the task asks, judged the way the compiler binds and the replay accepts: two record parameters may name one record, and every step must change its cell (a step that writes a cell's own value back fails the replay's R5 self-test). Every bar component is computed on these tasks only",
+    "repeat": "tasks that one call of their family demonstration's workflow can produce under some binding: the demonstration with other bindings, or with two of its records merged into one (#870). An equal edit shape (per record, the set of edited columns; as a multiset over records) is always repeat. Reported apart, with their own per-arm verified rate, and never a bar component. An order-only or condition-only difference does not make a task primary, because a keyed workflow ignores it",
+    "rule": "the stratum is the manifest's label, computed by the builder's oneCallBindable (src/recording-eval/fr-v2.ts). test/recording-eval/fr-v2.test.ts compiles each demonstration with the real compiler, replays every repeat task from one call to a multi-step-grader/1 pass, shows by an exhaustive binding search that no primary task has a one-call binding, and replays each primary task's no-op binding (where one exists) to a SELFTEST_FAILED refusal. The r-v2 analysis passes the task ids it counts toward the primary through assertPrimaryOnly (src/recording-eval/fr-v2.ts), which refuses any repeat-stratum id (REPEAT_STRATUM_IN_PRIMARY), and splits rows with partitionByStratum, which refuses an id the manifest lacks (UNKNOWN_TASK) or one listed twice (DUPLICATE_TASK)"
+  },
+  "demonstration": {
+    "perFamily": 1,
+    "families": ["slip-entry", "rule-update"],
+    "simulated": false,
+    "operatorStarted": true,
+    "fixtures": "the manifest's demonstrationFamilies seeds, disjoint from every task fixture; the operator follows the demonstration's instruction and source document",
+    "notBefore": "fr-v2's own independent #671 value verdict with a keep (#869). No demonstration is recorded for fr-v2 before it"
+  },
+  "liveRuns": "none. fr-v2 is a Myco-authored task set: no live model trial unless it gets a keep from the independent value audit and no public benchmark covers the capability (#675, #671; CLAUDE.md section 7)",
+  "notEvidence": [
+    "simulated planners, scripted-human demonstrations and the builder's own plumbing tests (capability-spec 3.5)",
+    "R1 evidence: R rows are experiment rows (r1Evidence false)",
+    "repeat-stratum rows: reported as a control, never toward the primary"
+  ],
+  "freezeRules": [
+    {
+      "source": "#869",
+      "rule": "demonstration families are routines of several dependent steps, of a kind a person repeats",
+      "status": "met: slip-entry (enter a slip's lines into the sheet, save) and rule-update (find the rows matching a rule, set them, save); each demonstration makes 3 edits"
+    },
+    {
+      "source": "#869",
+      "rule": "test tasks differ from the demonstration in structure, not only in record and value",
+      "status": "met for the primary stratum: all 30 primary tasks differ in edit shape (another number of edits, a column the demonstration did not edit, several fields in one record, another mix of the demonstration's columns) in a way no one call of the workflow covers; the 9 tasks one call can produce are the repeat stratum"
+    },
+    {
+      "source": "#869",
+      "rule": "at least half the primary tasks need values the agent must find in a document, not in the instruction",
+      "status": "met: 23 of 30 primary tasks (every primary slip-entry task and 7 primary rule-update tasks whose rule is in the memo)"
+    },
+    {
+      "source": "#869",
+      "rule": "the builder does not copy fr-v1's comment slip (a listed seed list no task uses)",
+      "status": "met: the manifest lists only the seeds its tasks use, each exactly once"
+    },
+    {
+      "source": "#869",
+      "rule": "fr-v2 gets its own independent #671 verdict before any demonstration is recorded or any live run",
+      "status": "pending: listed under freezeBlockers"
+    },
+    {
+      "source": "#870",
+      "rule": "tasks equal to the demonstration except for the bindings form a separate repeat stratum, reported apart and never a bar component; the analysis refuses to count them toward the primary",
+      "status": "met in the task set and this draft (strata); the r-v2 analysis module must call assertPrimaryOnly, pending under freezeBlockers"
+    },
+    {
+      "source": "#871",
+      "rule": "every value fits its column (real-looking names, not REVISED-...)",
+      "status": "met: names are the record's first name with another last name; quantities, dates and salaries are in the fixture's own ranges and forms"
+    },
+    {
+      "source": "#871",
+      "rule": "once the recorder and the derived family support it, tasks persist .xlsx or .ods, graded by the independent grader's xlsx path",
+      "status": "pending: the recorder and the derived family are CSV-only today (docs/product/task-recording.md, 'Not in this change'); checked again at the freeze"
+    }
+  ],
+  "freezeBlockers": [
+    "the independent #671 value verdict on fr-v2, with a keep, before any demonstration (#869)",
+    "a recording-free control arm with the same one-call edit tool (#872)",
+    "the survey of the OSWorld calc tasks the compiler can reach (#873)",
+    "the native-format check of #871 (xlsx if the recorder and the derived family support it by then)",
+    "the r-v2 analysis module and script: they adopt the shared capability-analysis guard (#652), call assertPrimaryOnly before counting any primary row, and are pinned by SHA-256 in prereg.json",
+    "the bar, arms, seeds, budgets and model id, fixed at the freeze from capability-spec-2 section R and the items above, with the lead's rulings recorded"
+  ]
+}

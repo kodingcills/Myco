@@ -17,14 +17,16 @@
  * contamination, a refused pool or an unavailable backend; 3 usage error.
  */
 
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { type AgentBehaviour, calcActuatorAgent, scriptedFileAgent } from "./agents.ts";
-import { type IsolationRequirements, STRICT_REQUIREMENTS } from "./backend.ts";
+import { type DesktopBackend, type IsolationRequirements, STRICT_REQUIREMENTS } from "./backend.ts";
 import { DEFAULT_CAPS } from "./caps.ts";
 import { linuxBackend } from "./linux-backend.ts";
 import { PoolRefused } from "./pool.ts";
-import { runThroughput, type ThroughputReport } from "./throughput.ts";
+import { runThroughput, type ThroughputLevel, type ThroughputReport } from "./throughput.ts";
+import { buildArtifact, checkThroughputArtifact } from "./throughput-artifact.ts";
 
 export const USAGE = `usage: pnpm myco-parallel (--probe | [options])
 
@@ -42,9 +44,13 @@ export const USAGE = `usage: pnpm myco-parallel (--probe | [options])
                             its trials are measured but never counted as verified
   --out <dir>               run root (default $TMPDIR/myco-parallel-<time>)
   --json                    print the report as JSON
+  --artifact <file>         also write the recomputable MOCK/SIMULATED throughput artifact
+                            (#668, docs/product/linux-fleet.md §8); refuses an existing file
+  --check-artifact <file>   recompute a committed artifact and check it; runs nothing
   --help                    this text
 
-exit: 0 all trials correct, 1 mismatch / contamination / refusal, 3 usage error
+exit: 0 all trials correct, 1 mismatch / contamination / refusal / artifact problem,
+3 usage error
 `;
 
 export interface CliArgs {
@@ -61,6 +67,8 @@ export interface CliArgs {
   weak: boolean;
   out: string;
   json: boolean;
+  artifact?: string;
+  checkArtifact?: string;
 }
 
 function int(flag: string, raw: string | undefined): number {
@@ -135,6 +143,14 @@ export function parseArgs(argv: readonly string[]): CliArgs | "help" {
       case "--json":
         a.json = true;
         break;
+      case "--artifact":
+      case "--check-artifact": {
+        const v = value();
+        if (v === undefined || v.length === 0) throw new Error(`${flag} needs a file`);
+        if (flag === "--artifact") a.artifact = resolve(v);
+        else a.checkArtifact = resolve(v);
+        break;
+      }
       default:
         throw new Error(`unknown argument ${JSON.stringify(flag)}`);
     }
@@ -186,6 +202,8 @@ export async function main(
   out: (text: string) => void = (text) => {
     process.stdout.write(`${text}\n`);
   },
+  /** The desktop backend; tests pass the fake one so the artifact write path runs at $0. */
+  makeBackend: () => DesktopBackend = linuxBackend,
 ): Promise<number> {
   let args: CliArgs | "help";
   try {
@@ -198,13 +216,28 @@ export async function main(
     out(USAGE);
     return 0;
   }
-  const backend = linuxBackend();
+  if (args.checkArtifact !== undefined) {
+    let problems: readonly string[];
+    try {
+      problems = checkThroughputArtifact(JSON.parse(readFileSync(args.checkArtifact, "utf8")));
+    } catch {
+      problems = ["SCHEMA"];
+    }
+    out(problems.length === 0 ? "artifact OK" : `artifact problems: ${problems.join(" ")}`);
+    return problems.length === 0 ? 0 : 1;
+  }
+  if (args.artifact !== undefined && existsSync(args.artifact)) {
+    out("artifact file exists; refusing to overwrite it");
+    return 1;
+  }
+  const backend = makeBackend();
   if (args.probe) {
     const probe = await backend.probe();
     out(JSON.stringify(probe, null, 2));
     return probe.available ? 0 : 1;
   }
   const agentKind = args.agent;
+  const levels: ThroughputLevel[] = [];
   try {
     const report = await runThroughput({
       backend,
@@ -223,8 +256,26 @@ export async function main(
         ...(args.cpuBudget ? { cpuBudget: args.cpuBudget } : {}),
       },
       label: `${args.agent}/${args.display}`,
+      onLevel: (l) => levels.push(l),
     });
     out(args.json ? JSON.stringify(report, null, 2) : renderReport(report));
+    if (args.artifact !== undefined) {
+      const artifact = buildArtifact(report, levels);
+      const problems = checkThroughputArtifact(artifact, args.ns);
+      if (problems.length > 0) {
+        out(`artifact not written: ${problems.join(" ")}`);
+        return 1;
+      }
+      try {
+        // `wx`: a file that appeared while the desktops ran is still never overwritten.
+        writeFileSync(args.artifact, `${JSON.stringify(artifact, null, 2)}\n`, { flag: "wx" });
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        out("artifact file exists; refusing to overwrite it");
+        return 1;
+      }
+      out("artifact written (MOCK/SIMULATED)");
+    }
     return report.allCorrect ? 0 : 1;
   } catch (e) {
     if (e instanceof PoolRefused) {

@@ -11,7 +11,7 @@ import { type ChildProcess, type SpawnOptions, spawnSync } from "node:child_proc
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getCurrentTest } from "vitest/suite";
@@ -27,6 +27,7 @@ import {
   ACTION_BUDGET,
   ACTUATOR_CODES,
   ACTUATOR_SERVER_NAME,
+  ACTUATOR_STATE_FILE,
   createActuator,
   stateFileRecorder,
 } from "../../src/pilot/hcu-actuator.ts";
@@ -79,6 +80,7 @@ import {
   guestTrialPaths,
   HCU_FINAL_CHECK_CAUSE,
   HCU_LOSS_LOG,
+  HCU_UNCONFIRMED_CAUSE,
   HOST_CAPTURE_FILE,
   liveVmDriver,
   openInCalcVia,
@@ -96,9 +98,12 @@ import {
   actuatorStatePath,
   CLEAN_RESULT_FAULT_PHRASES,
   CLEAN_RESULT_TASK_DATA,
+  CONFUSABLE_CLAIM_LINES,
+  CONFUSABLE_FAULT_PHRASES,
   config,
   FAULT_WORDING,
   FOLDED_CLAIM_LINES,
+  FOLDED_TASK_TEXT,
   FOLDED_USAGE_PHRASES,
   fakeActuatorState,
   NBSP,
@@ -482,6 +487,16 @@ describe("R1 launch with every precondition and fakes reaches the live driver", 
       expect(e.armRow?.plannerModelId).toBe(cfg.model);
       expect(e.armRow?.gate?.verdict).toBe("verified");
     }
+    // #737 round-2 N6: a live run's header binds the gate too (marker and per-task bindings),
+    // and every row's registry digest is the header's.
+    const header = loadLedger(join(out, PROGRESS_FILE)).header;
+    expect(header).toMatchObject({ simulated: false, gateBinding: "myco.pilot.gate-binding/1" });
+    expect(Object.keys(header?.gateTasks ?? {}).sort()).toEqual([...cfg.trials].sort());
+    for (const e of ends)
+      expect(header?.gateTasks?.[e.armRow?.taskId as string]).toEqual({
+        sha256: e.armRow?.gateTasksSha256,
+        registrable: true,
+      });
     // The heartbeat: finished, the exit code, cost labelled a token-derived estimate.
     const status = JSON.parse(readFileSync(join(out, LIVE_STATUS_FILE), "utf8"));
     expect(status).toMatchObject({ state: "finished", exitCode: 0, costBasis: COST_BASIS });
@@ -730,6 +745,24 @@ describe("an API-key fallback is refused", () => {
         resultEvent("Edited.\nDONE"),
       ]),
     }));
+    const out = tmp();
+    const r = await launchR1Live(r1Opts(twoTrials(), out), deps(vm, claude));
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    expect(r.result?.stopCode).toBe("api-key");
+    expect(claude.calls).toHaveLength(1);
+    expect(ledgerEnds(out).map((e) => [e.outcome, e.harnessClass])).toEqual([
+      ["harness-fault", "auth"],
+    ]);
+  });
+
+  // #608 F3: a torn stream (the array cut off mid-way) must not hide the API-key source.
+  it("a torn stream whose init names an API key source stops (code api-key), never decided", async () => {
+    const vm = fakeVm();
+    const whole = JSON.stringify([
+      { type: "system", subtype: "init", apiKeySource: "ANTHROPIC_API_KEY" },
+      resultEvent("Edited.\nDONE"),
+    ]);
+    const claude = fakeClaude(() => ({ stdout: whole.slice(0, -30), code: 1 }));
     const out = tmp();
     const r = await launchR1Live(r1Opts(twoTrials(), out), deps(vm, claude));
     expect(r.exitCode).toBe(EXIT.subscriptionStop);
@@ -1823,6 +1856,74 @@ describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and
         expect([t, await launchWith(output)]).toEqual([t, decidedAs("no-claim")]);
   });
 
+  // #648, end to end: look-alike letters and fullwidth forms are folded before the vocabulary.
+  it.each(CONFUSABLE_FAULT_PHRASES)(
+    "#648: %s stops as its class on every shape, the attempt unspent; with a claim line it is decided",
+    async (_name, t, cls) => {
+      for (const [shape, output] of [
+        ["stderr", { stdout: "", stderr: t, code: 1 }],
+        ["plain stdout", { stdout: t, code: 1 }],
+        ["plain stdout, exit 0", { stdout: t, code: 0 }],
+        ["error result", { stdout: resultJson(t, { is_error: true }), code: 1 }],
+        ["clean claimless result", { stdout: resultJson(t), code: 0 }],
+        ["stderr, claimless clean result", { stdout: resultJson("Edited."), stderr: t, code: 0 }],
+      ] as const)
+        expect([shape, await launchWith(output)]).toEqual([shape, expectedFor(cls)]);
+      expect(await launchWith({ stdout: resultJson(`${t}\nDONE`), stderr: t, code: 0 })).toEqual(
+        decidedAs("done"),
+      );
+      expect(await launchWith({ stdout: resultJson(`${t}\nNOT DONE`), code: 0 })).toEqual(
+        decidedAs("not-done"),
+      );
+    },
+    60_000,
+  );
+
+  it("#648 negatives: other-script and fullwidth task text is decided; a look-alike or fullwidth claim line is no claim, and with quota wording it stops", async () => {
+    for (const t of FOLDED_TASK_TEXT) {
+      expect([t, await launchWith({ stdout: resultJson(t), stderr: t, code: 0 })]).toEqual([
+        t,
+        decidedAs("no-claim"),
+      ]);
+      expect([t, await launchWith({ stdout: resultJson(`${t}\nDONE`), code: 0 })]).toEqual([
+        t,
+        decidedAs("done"),
+      ]);
+    }
+    for (const line of CONFUSABLE_CLAIM_LINES) {
+      expect([line, await launchWith({ stdout: resultJson(`Edited.\n${line}`), code: 0 })]).toEqual(
+        [line, decidedAs("no-claim")],
+      );
+      expect([
+        line,
+        await launchWith({ stdout: resultJson(`You've hit your limit\n${line}`), code: 0 }),
+      ]).toEqual([line, STOPPED]);
+    }
+  });
+
+  // #657 item 1, end to end: a success result that reports errors[] is never the agent's.
+  it("#657: a success result (is_error false, exit 0) with quota, billing or auth wording only in errors[] stops as its class; other errors are an unclassified error result", async () => {
+    for (const [t, cls] of FAULT_WORDING)
+      for (const text of ["", "Edited.", "Edited.\nDONE"])
+        expect([
+          t,
+          text,
+          await launchWith({ stdout: resultJson(text, { errors: [t] }), code: 0 }),
+        ]).toEqual([t, text, expectedFor(cls)]);
+    // Errors the classifier cannot name: re-run as `error-result`, never decided.
+    const odd = await launchWith({
+      stdout: resultJson("Edited.\nDONE", { errors: ["something odd"] }),
+      code: 0,
+    });
+    expect(odd.classes[0]).toBe("error-result");
+    expect(odd.outcomes[0]).toBe("harness-fault");
+    expect(odd.claim).toBeNull();
+    // An empty errors[] (or none) is still the agent's outcome.
+    expect(
+      await launchWith({ stdout: resultJson("Edited.\nDONE", { errors: [] }), code: 0 }),
+    ).toEqual(decidedAs("done"));
+  });
+
   // #611: the claim line is folded as the vocabularies are, and a folded claim line is never
   // reclassified by the quota, billing or auth exceptions (in the text or on stderr).
   const CLAIMLESS_FAULTS: readonly (readonly [string, string])[] = [
@@ -2428,7 +2529,8 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
 
   /**
    * A fake `claude` whose agent drives the REAL actuator, wired as `scripts/myco-hcu.ts` wires
-   * it: the session record created in the working directory at start, `onLoss` writing `lost`.
+   * it: the session record created beside the plan's --state-file at start (#833), `onLoss`
+   * writing `lost`.
    * The agent's tool replies are kept, to check they stay codes only.
    */
   function actuatorClaude(script: (n: number) => AgentScript) {
@@ -2450,7 +2552,8 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
         // (a missing state record is #769's own fail-closed path, tested in claude-transport).
         if (s.actuator === false) fakeActuatorState(args);
         if (s.actuator !== false) {
-          const record = startActuatorRecord(String(options.cwd));
+          // #833 hardening: as the CLI does, beside the plan's --state-file.
+          const record = startActuatorRecord(dirname(actuatorStatePath(args)));
           const actuator = createActuator(s.connect, ACTION_BUDGET, {
             // #769: the plan's --state-file, written by the real recorder, as the CLI does.
             record: stateFileRecorder(actuatorStatePath(args)),
@@ -2662,7 +2765,8 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
     // before it was sent, but its call never completed, so that record no longer accounts for
     // the transcript and the transport refuses the attempt (#742 round 3) BEFORE #743's session
     // check runs. Same fault class, same re-run, never scored; #743's own record still says
-    // `unconfirmed`, so its check would refuse the attempt as well.
+    // `unconfirmed`, so its check would refuse the attempt as well. #833 D3: the harness still
+    // logs that record's cause (`logRecordedLoss`), so the loss is in the log beside the fault.
     const vm = fakeVm();
     const claude = actuatorClaude((n) =>
       n === 1
@@ -2689,11 +2793,143 @@ describe("#743: HCU lost MID-TRIAL is a harness fault (transport-error), never a
       [k2, "decided", null],
     ]);
     expect(attempts[0]?.faultMessage).toMatch(/^the actuator's record accounts for 1 call\(s\)/);
+    // #833 D3: the assertions of #767's `lossOnce` that still hold here, restored as #767 wrote
+    // them (only the fault message differs, above).
+    expect(deployAttempts(out, "fc-v1-001")).toEqual([
+      {
+        key: k1,
+        supersedes: null,
+        outcome: "harness-fault",
+        harnessClass: "transport-error",
+        faultMessage: expect.stringMatching(/^the actuator's record accounts for 1 call\(s\)/),
+      },
+      { key: k2, supersedes: k1, outcome: "decided", harnessClass: null, faultMessage: undefined },
+    ]);
+    // The agent DID run and claim on attempt 1, yet nothing of it is decided or counted.
+    expect(claude.calls).toHaveLength(2);
+    expect(ledgerEnds(out).filter((e) => e.outcome === "decided")).toHaveLength(1);
     expect(readActuatorRecord(join(out, "trials", k1))).toEqual({ state: "unconfirmed" });
+    // #833 D3 ("log both"): the account check's fault stands, and the harness log still names
+    // the record's loss cause, keyed to the attempt, as the runbook promises (`hcu-loss:
+    // unconfirmed`); nothing else of HCU.
+    expect(d.lines.filter((l) => l.includes("hcu-loss:"))).toEqual([
+      `${k1}: ${HCU_LOSS_LOG(HCU_UNCONFIRMED_CAUSE)}`,
+    ]);
     // Never captured, so never scored; only the re-run reached the fresh-session backstop.
     expect(reads(vm, k1)).toBe(1);
+    expect(reads(vm, k2)).toBe(2);
     expect(vm.events.filter((e) => e === "hcu-confirm")).toHaveLength(1);
     expect(claude.replies.join("\n")).not.toContain("secret-path");
+    // Codes only: no HCU text reached the agent, the log or the ledger.
+    for (const text of [
+      claude.replies.join("\n"),
+      d.lines.join("\n"),
+      JSON.stringify(ledgerEnds(out)),
+    ])
+      expect(text).not.toContain("secret-path");
+    // Round 1 V6: the agent's token usage stays on the fault (cost accounting), on every path.
+    expect(ledgerEnds(out)[0]?.cost?.tokens).toMatchObject({ inputTokens: 10, outputTokens: 5 });
+  });
+
+  /** Attempt `key`'s actuator state record (#769), as the real recorder wrote it. */
+  const stateOf = (out: string, key: string) =>
+    JSON.parse(readFileSync(join(out, "trials", key, ACTUATOR_STATE_FILE), "utf8"));
+  /** Each reply's outcome or refusal code (codes only), and whether it ended the trial. */
+  const codesOf = (replies: readonly string[]) =>
+    replies.map((l) => {
+      const sc = JSON.parse(l).result.structuredContent;
+      return sc === undefined
+        ? "image"
+        : `${sc.outcome ?? sc.code}${sc.trialEnded ? "+ended" : ""}`;
+    });
+
+  it("#833 D3: a recorded LOSS (stall-run) on a call the agent never saw answered: the account check's fault stands and the log names the loss cause", async () => {
+    const vm = fakeVm();
+    const claude = actuatorClaude((n) =>
+      n === 1
+        ? {
+            connect: hcu({
+              outcomes: ["delivered-stalled", "delivered-stalled", "delivered-stalled"],
+            }),
+            calls: [
+              ["screenshot"],
+              ["click", { x: 1, y: 1 }],
+              ["click", { x: 2, y: 2 }],
+              // The third stall latches the loss; the agent stops before reading its reply.
+              ["click", { x: 3, y: 3 }],
+            ],
+            claim: "NOT DONE",
+            abandonLast: true,
+          }
+        : healthy,
+    );
+    const out = tmp();
+    const d = deps(vm, claude);
+    const r = await launchR1Live(r1Opts(one(), out), d);
+    expect(r.result).toMatchObject({ status: "complete", ran: 1, faulted: 1, stopCode: null });
+    expect(deployAttempts(out, "fc-v1-001")).toEqual([
+      {
+        key: k1,
+        supersedes: null,
+        outcome: "harness-fault",
+        harnessClass: "transport-error",
+        faultMessage: expect.stringMatching(/^the actuator's record accounts for 4 call\(s\)/),
+      },
+      { key: k2, supersedes: k1, outcome: "decided", harnessClass: null, faultMessage: undefined },
+    ]);
+    expect(readActuatorRecord(join(out, "trials", k1))).toEqual({
+      state: "lost",
+      cause: "stall-run",
+    });
+    expect(d.lines.filter((l) => l.includes("hcu-loss:"))).toEqual([
+      `${k1}: ${HCU_LOSS_LOG("stall-run")}`,
+    ]);
+    expect(reads(vm, k1)).toBe(1);
+    expect(d.lines.join("\n")).not.toContain("secret-path");
+  });
+
+  it("#833 D4: a loss THEN a policy end (invalid call), then DONE: the trial end never masks the loss, a fault", async () => {
+    const { claude, out } = await lossOnce(
+      {
+        // The first screenshot fails: HCU lost (screenshot). Then an invalid call ends the trial.
+        connect: hcu({ shots: [false] }),
+        calls: [["screenshot"], ["click", { x: -1, y: 0 }], ["click", { x: 1, y: 1 }]],
+        claim: "DONE",
+      },
+      "screenshot",
+    );
+    expect(codesOf(claude.replies.slice(0, 3))).toEqual([
+      ACTUATOR_CODES.unavailable,
+      `${ACTUATOR_CODES.invalid}+ended`,
+      ACTUATOR_CODES.ended,
+    ]);
+    // The policy end is in the state record, the loss in the session record: both stand.
+    expect(stateOf(out, k1)).toMatchObject({ ended: true, endCode: "invalid-action", spent: 0 });
+    expect(readActuatorRecord(join(out, "trials", k1))).toEqual({
+      state: "lost",
+      cause: "screenshot",
+    });
+  });
+
+  it("#833 D4: a policy end and a loss on the SAME call (a routing-refused action whose own-session screenshot fails), then DONE: a fault", async () => {
+    const { claude, out } = await lossOnce(
+      {
+        connect: hcu({ outcomes: ["routing-refused"], shots: [true, false] }),
+        calls: [["screenshot"], ["click", { x: 1, y: 1 }], ["screenshot"]],
+        claim: "DONE",
+      },
+      "screenshot",
+    );
+    expect(codesOf(claude.replies.slice(0, 3))).toEqual([
+      "image",
+      "routing-refused+ended",
+      ACTUATOR_CODES.ended,
+    ]);
+    expect(stateOf(out, k1)).toMatchObject({ ended: true, endCode: "routing-refused", spent: 1 });
+    expect(readActuatorRecord(join(out, "trials", k1))).toEqual({
+      state: "lost",
+      cause: "screenshot",
+    });
   });
 
   it("B1: a post-agent check that hangs is bounded and is the same fault", async () => {
@@ -3670,6 +3906,80 @@ describe("#756 the measured launch refuses without a passing plumbing check for 
   });
 });
 
+describe("#785 F2: a LIVE resume refuses a ledger row recorded on another snapshot", () => {
+  const ok = () => fakeClaude(() => ({ stdout: resultJson("x\nDONE") }));
+  /** A live run directory stopped after one decided trial (the second hit a billing stop). */
+  async function stoppedRun(cfg: PilotConfig): Promise<string> {
+    const out = join(tmp(), "r1-pilot-live-resume");
+    const first = fakeClaude((n) =>
+      n === 1
+        ? { stdout: resultJson("x\nDONE") }
+        : { stdout: "", stderr: "Credit balance is too low", code: 1 },
+    );
+    const r = await launchR1Live(r1Opts(cfg, out), deps(fakeVm(), first));
+    expect(r.exitCode).toBe(EXIT.subscriptionStop);
+    expect(ledgerEnds(out)[0]?.armRow?.trialSnapshot).toBe(cfg.trialSnapshot);
+    return out;
+  }
+
+  for (const [name, recorded, why] of [
+    ["another snapshot", '"trialSnapshot":"trial-base-v2"', /"trial-base-v2"/],
+    ["no snapshot at all", "", /: null\)/],
+  ] as const)
+    it(`launchR1Live (fake backend, live driver) refuses the resume when a row has ${name}, before any reset or spawn`, async () => {
+      const cfg = twoTrials();
+      const out = await stoppedRun(cfg);
+      const path = join(out, PROGRESS_FILE);
+      const text = readFileSync(path, "utf8");
+      const plan = `"trialSnapshot":"${cfg.trialSnapshot}"`;
+      // Both recorded rows (the decided one and the billing stop's) name the plan's snapshot.
+      // Only the LAST is edited (#948 round 1, D1: every row is checked, not just the first),
+      // and the refusal counts and names exactly that one.
+      expect(text.split(plan)).toHaveLength(3);
+      const lines = text.split("\n");
+      const keyOf = (line: string) =>
+        (/"trialKey":"([^"]+)"/.exec(line) as RegExpExecArray)[1] as string;
+      const firstIdx = lines.findIndex((l) => l.includes(plan));
+      const lastIdx = lines.findLastIndex((l) => l.includes(plan));
+      expect(lastIdx).toBeGreaterThan(firstIdx);
+      const firstKey = keyOf(lines[firstIdx] as string);
+      const lastKey = keyOf(lines[lastIdx] as string);
+      expect(lastKey).not.toBe(firstKey);
+      const line = lines[lastIdx] as string;
+      lines[lastIdx] =
+        recorded === "" ? line.replace(`,${plan}`, "") : line.replace(plan, recorded);
+      const edited = lines.join("\n");
+      expect(edited.split(plan)).toHaveLength(2);
+      writeFileSync(path, edited);
+      // The untouched directory resumes (the control below): only the edited row refuses.
+      const vm = fakeVm();
+      const claude = ok();
+      const err = await launchR1Live(r1Opts(cfg, out), deps(vm, claude)).then(
+        () => null,
+        (e: unknown) => (e as Error).message,
+      );
+      expect(err).toMatch(
+        new RegExp(
+          `1 row\\(s\\) not recorded on the plan's trial snapshot ${cfg.trialSnapshot} \\(${lastKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: ${why.source.replace(/^: /, "")}.*refusing to resume`,
+        ),
+      );
+      expect(err).not.toContain(`${firstKey}:`);
+      expect(vm.resetSnapshots).toEqual([]);
+      expect(vm.events).toEqual([]);
+      expect(claude.calls).toEqual([]);
+      expect(readFileSync(path, "utf8")).toBe(edited);
+    });
+
+  it("control: the same stopped live run, untouched, resumes and finishes on the plan's snapshot", async () => {
+    const cfg = twoTrials();
+    const out = await stoppedRun(cfg);
+    const vm = fakeVm();
+    const r = await launchR1Live(r1Opts(cfg, out), deps(vm, ok()));
+    expect(r.exitCode).toBe(EXIT.complete);
+    expect(vm.resetSnapshots).toEqual([cfg.trialSnapshot]);
+  });
+});
+
 describe("#770: the R1 launch resets onto the plan's snapshot and records it on every row", () => {
   it("every reset is named the config's trialSnapshot, and every decided row records it", async () => {
     const vm = fakeVm();
@@ -3683,13 +3993,13 @@ describe("#770: the R1 launch resets onto the plan's snapshot and records it on 
     );
     const out = tmp();
     // Not the script's default: the launch must pass the plan's value, not a constant.
-    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v7" };
+    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v3" };
     const r = await launchR1Live(r1Opts(cfg, out), deps(vm, claude));
     expect(r.exitCode).toBe(EXIT.complete);
-    expect(vm.resetSnapshots).toEqual(["trial-base-v7", "trial-base-v7"]);
+    expect(vm.resetSnapshots).toEqual(["trial-base-v3", "trial-base-v3"]);
     const ends = ledgerEnds(out);
     expect(ends.map((e) => e.outcome)).toEqual(["decided", "decided"]);
-    expect(ends.map((e) => e.armRow?.trialSnapshot)).toEqual(["trial-base-v7", "trial-base-v7"]);
+    expect(ends.map((e) => e.armRow?.trialSnapshot)).toEqual(["trial-base-v3", "trial-base-v3"]);
   });
 });
 
@@ -3697,17 +4007,17 @@ describe("#756 x #770: the plumbing trial base is the plan's trialSnapshot, not 
   it("the plumbing launch records the plan's snapshot; a check on another base never unlocks it", async () => {
     const vm = fakeVm();
     const claude = fakeClaude(() => ({ stdout: resultJson("Edited.\nDONE") }), actingAgent(vm));
-    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v7" };
-    expect(FIXTURE_TRIAL_BASE).not.toBe("trial-base-v7");
+    const cfg: PilotConfig = { ...twoTrials(), trialSnapshot: "trial-base-v3" };
+    expect(FIXTURE_TRIAL_BASE).not.toBe("trial-base-v3");
     const pdir = join(tmp(), "plumbing");
     const r = await launchR1Plumbing(plumbOpts(cfg, pdir), deps(vm, claude));
     expect(r.exitCode).toBe(EXIT.complete);
-    expect(vm.resetSnapshots).toEqual(["trial-base-v7"]);
+    expect(vm.resetSnapshots).toEqual(["trial-base-v3"]);
     expect(loadLedger(join(pdir, PROGRESS_FILE)).header?.plumbing).toEqual({
       planSha256: configSha256(cfg),
-      trialBase: "trial-base-v7",
+      trialBase: "trial-base-v3",
     });
-    expect(ledgerEnds(pdir)[0]?.armRow?.trialSnapshot).toBe("trial-base-v7");
+    expect(ledgerEnds(pdir)[0]?.armRow?.trialSnapshot).toBe("trial-base-v3");
     expect(r.plumbing?.errors).toEqual([]);
     // A passing check for the same plan hash, recorded on the script's default base, is refused.
     const onDefault = plumbingDir(configSha256(cfg), { trialBase: FIXTURE_TRIAL_BASE });
@@ -3720,7 +4030,7 @@ describe("#756 x #770: the plumbing trial base is the plan's trialSnapshot, not 
     );
     expect(refused.exitCode).toBe(EXIT.refused);
     expect(refused.refusals.join("\n")).toMatch(
-      new RegExp(`ran on trial base ${FIXTURE_TRIAL_BASE}, not this launch's trial-base-v7`),
+      new RegExp(`ran on trial base ${FIXTURE_TRIAL_BASE}, not this launch's trial-base-v3`),
     );
   });
 });

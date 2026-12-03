@@ -219,7 +219,17 @@ describe("proof export --out: temp file and rename, never through a hard link (#
     const out = join(l.outDir, "b.json");
     const planted = join(l.outDir, `.b.json.${process.pid}.tmp`);
     writeFileSync(planted, "not mine\n");
-    expect(codeOf(() => replaceFile(out, "abc", [l.runDir]))).toMatch(/EEXIST/);
+    // #834: the failed exclusive create is a coded refusal; its message names the errno only.
+    let thrown: unknown;
+    try {
+      replaceFile(out, "abc", [l.runDir]);
+    } catch (e) {
+      thrown = e;
+    }
+    expect(thrown).toBeInstanceOf(ProofExportError);
+    expect((thrown as InstanceType<typeof ProofExportError>).code).toBe("PROOF_OUT");
+    expect((thrown as Error).message).toMatch(/\(EEXIST\)$/);
+    expect((thrown as Error).message).not.toContain(l.root);
     expect(readFileSync(planted, "utf8")).toBe("not mine\n");
     expect(existsSync(out)).toBe(false);
   });

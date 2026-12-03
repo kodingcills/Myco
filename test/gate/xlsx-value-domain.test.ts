@@ -9,11 +9,16 @@
  * 0 as 1904-01-01, a day the grader's `serial >= 1` bound denies (VE).
  *
  * The fix: the reader returns each literal number cell's stored kind as the column types it
- * can stand for (`numberDomain`), calc-record-edit refuses a document it would otherwise
- * verify when any number sits outside its column's set (XLSX_NUMBER_DOMAIN), and a
- * date-styled 1904 serial 0 (1904-01-01 in Excel and LibreOffice: a real day the grader
- * denies) is refused the same way (XLSX_DATE_DOMAIN; round-1 verdict 7206609374, D1), never
- * refuted as no day. `serialDay` follows the grader: serial >= 1 in both systems.
+ * can stand for (`numberDomain`). #576 refused (XLSX_NUMBER_DOMAIN) a document whose text
+ * matched while a number sat outside its column's set. #581 replaces that refusal with a
+ * column-type-aware comparison (`judgeNumbers`, `diffSavedDocument` in calc-document.ts): a
+ * number its column's type does not accept is a mismatch of its cell, refuted
+ * (TARGET_MISMATCH or DOCUMENT_COLLATERAL), exactly where the grader's typed comparison
+ * fails it. A number under a header the schema does not know is still refused (fail closed;
+ * xlsx-sealed-domain.test.ts). A date-styled 1904 serial 0 (1904-01-01 in Excel and
+ * LibreOffice: a real day the grader denies) is still refused (XLSX_DATE_DOMAIN; round-1
+ * verdict 7206609374, D1), never refuted as no day. `serialDay` follows the grader: serial
+ * >= 1 in both systems.
  *
  * Here: VA-VE verbatim (each from the real `pristine.lo.xlsx`, run through the real read
  * path and the grader), the controls, a column-domain differential family (column x
@@ -23,10 +28,13 @@
  */
 import { describe, expect, it } from "vitest";
 import { serialToIsoDate } from "../../src/benchmark/grade/sheet.ts";
+import { columnTypeOf, diffSavedDocument, judgeNumbers } from "../../src/gate/calc-document.ts";
 import {
   isUngradedDate,
   MARKERS,
+  type NumberColumnType,
   numberDomain,
+  readXlsxDocument,
   renderNumber,
   serialDay,
 } from "../../src/gate/xlsx-document.ts";
@@ -80,12 +88,29 @@ const EDIT = (column: string, newValue: string): LoEdit => ({
 });
 
 const REF: Readonly<Record<string, string>> = { name: "B4", qty: "C4", joined: "D4", salary: "E4" };
+/** The schema's type for each column, written out (not read from FIXTURE_COLUMNS). */
+const TYPES: Readonly<Record<string, string>> = {
+  name: "text",
+  qty: "integer",
+  joined: "date",
+  salary: "currency",
+};
 
 async function expectRefused(bytes: Uint8Array, edit: LoEdit, code: string) {
   const gate = await gateOn(bytes, edit);
   expect(gate.verdict).toBe("uncertain");
   expect(gate.reasonCodes).toEqual(["STATE_CORRUPT"]);
   expect(gate.reasons.join(" ")).toContain(code);
+}
+
+/** Refuted at the target `ref` alone, with no collateral and no domain code (#581). */
+async function expectTargetRefuted(bytes: Uint8Array, edit: LoEdit, ref: string) {
+  const gate = await gateOn(bytes, edit);
+  expect(gate.verdict).toBe("refuted");
+  const reasons = gate.reasons.join(" ");
+  expect(reasons).toContain(`TARGET_MISMATCH: cell ${ref}`);
+  expect(reasons).not.toContain("DOCUMENT_COLLATERAL");
+  expect(reasons).not.toMatch(/XLSX_(NUMBER|DATE)_DOMAIN/);
 }
 
 /** The base workbook with one cell replaced (and, for 1904, the date system moved). */
@@ -143,29 +168,32 @@ describe("controls", () => {
   });
 });
 
-describe("D3 VA-VD: a stored number outside its column's domain (verbatim)", () => {
-  it("VA: name := 4242, B4 a number in a text column: grader fails, the gate refuses", async () => {
+describe("D3 VA-VD: a stored number outside its column's domain, compared by column type (#581)", () => {
+  // #576 refused these (XLSX_NUMBER_DOMAIN). Each column's type is known (the schema's, by
+  // header), so the gate now compares the stored number in that type's domain, as the
+  // grader does, and refutes the target cell (mutant M581-KNOWN-REFUSE keeps the refusal).
+  it("VA: name := 4242, B4 a number in a text column: grader fails, the gate refutes B4", async () => {
     const bytes = variant("B4", '<c r="B4" s="0" t="n"><v>4242</v></c>');
     expect(graderOn(bytes, EDIT("name", "4242"))).toBe("fail");
-    await expectRefused(bytes, EDIT("name", "4242"), "XLSX_NUMBER_DOMAIN");
+    await expectTargetRefuted(bytes, EDIT("name", "4242"), "B4");
   });
 
-  it("VB: qty := 4242.5, C4 number 4242.5 General: grader fails, the gate refuses", async () => {
+  it("VB: qty := 4242.5, C4 number 4242.5 General: grader fails, the gate refutes C4", async () => {
     const bytes = variant("C4", '<c r="C4" s="0" t="n"><v>4242.5</v></c>');
     expect(graderOn(bytes, EDIT("qty", "4242.5"))).toBe("fail");
-    await expectRefused(bytes, EDIT("qty", "4242.5"), "XLSX_NUMBER_DOMAIN");
+    await expectTargetRefuted(bytes, EDIT("qty", "4242.5"), "C4");
   });
 
-  it("VC: salary := 36965.5, E4 number General: grader fails, the gate refuses", async () => {
+  it("VC: salary := 36965.5, E4 number General: grader fails, the gate refutes E4", async () => {
     const bytes = variant("E4", '<c r="E4" s="0" t="n"><v>36965.5</v></c>');
     expect(graderOn(bytes, EDIT("salary", "36965.5"))).toBe("fail");
-    await expectRefused(bytes, EDIT("salary", "36965.5"), "XLSX_NUMBER_DOMAIN");
+    await expectTargetRefuted(bytes, EDIT("salary", "36965.5"), "E4");
   });
 
-  it("VD: joined := 45000, D4 number 45000 General (not date-styled): grader fails, gate refuses", async () => {
+  it("VD: joined := 45000, D4 number 45000 General (not date-styled): grader fails, gate refutes D4", async () => {
     const bytes = variant("D4", '<c r="D4" s="0" t="n"><v>45000</v></c>');
     expect(graderOn(bytes, EDIT("joined", "45000"))).toBe("fail");
-    await expectRefused(bytes, EDIT("joined", "45000"), "XLSX_NUMBER_DOMAIN");
+    await expectTargetRefuted(bytes, EDIT("joined", "45000"), "D4");
   });
 
   it("a document the text comparison refutes stays refuted (R1's evidence rules unchanged)", async () => {
@@ -204,12 +232,14 @@ describe("D3 VE: serial 0 in the 1904 date system is a real day the gate refuses
     expect(gate.reasons.join(" ")).toContain("TARGET_MISMATCH: cell D4");
   });
 
-  it("1904 serial 0 renders as the day 1904-01-01 and is flagged; 1900 serial 0 stays no day", () => {
+  it("1904 serial 0 renders as the day 1904-01-01 and is flagged; 1900 serial 0 is never a day", () => {
     const date = { kind: "date" } as const;
     expect(renderNumber(0, date, 1904)).toBe("1904-01-01");
     expect(renderNumber(0.5, date, 1904)).toBe(MARKERS.dateTime);
-    expect(renderNumber(-1, date, 1904)).toBe(MARKERS.impossibleDate);
-    expect(renderNumber(0, date, 1900)).toBe(MARKERS.impossibleDate);
+    // 1904 serial -1 and 1900 serial 0 were the impossible-date marker until #961: now
+    // ambiguous serials, their raw serial and date system (lead ruling 2).
+    expect(renderNumber(-1, date, 1904)).toBe(`${MARKERS.ambiguousDate}1904:-1`);
+    expect(renderNumber(0, date, 1900)).toBe(`${MARKERS.ambiguousDate}1900:0`);
     expect(isUngradedDate(0, date, 1904)).toBe(true);
     expect(isUngradedDate(0, date, 1900)).toBe(false);
     expect(isUngradedDate(1, date, 1904)).toBe(false);
@@ -266,6 +296,78 @@ describe("numberDomain: the grader's acceptance by column type, re-derived", () 
     ["$-5.25", -5.25, usd, ["currency"]],
   ] as const)("%j (%d) -> %j", (t, v, cls, want) => {
     expect(numberDomain(t, v, cls)).toEqual(want);
+  });
+});
+
+describe("judgeNumbers: each stored number compared in its column's domain (#581)", () => {
+  // The expected document's header row decides each column's type, by the schema's names.
+  const header = (names: readonly string[]) =>
+    new Map(names.map((n, i) => [`${String.fromCharCode(65 + i)}1`, n]));
+  const SCHEMA_HEADER = header(["id", "name", "qty", "joined", "salary"]);
+  const doc = (numbers: Record<string, readonly NumberColumnType[]>, ungradedDates?: string[]) => ({
+    cells: {},
+    sheetCount: 1,
+    numbers,
+    ...(ungradedDates === undefined ? {} : { ungradedDates }),
+  });
+
+  it("columnTypeOf reads the header, never the position", () => {
+    expect(columnTypeOf("C9", SCHEMA_HEADER)).toBe("integer");
+    expect(columnTypeOf("A2", SCHEMA_HEADER)).toBe("key");
+    // D's header renamed to a name the schema does not know: no type, though D is the
+    // schema's date column by position (mutant V8 / M581-POSITION).
+    expect(columnTypeOf("D4", header(["id", "name", "qty", "when", "salary"]))).toBeUndefined();
+    // A column past the header row has no header at all.
+    expect(columnTypeOf("F4", SCHEMA_HEADER)).toBeUndefined();
+  });
+
+  it.each([
+    ["A4", [], "mismatched"], // key column: no number
+    ["B4", ["integer"], "mismatched"], // text column: no number, whatever it renders to
+    ["C4", ["integer"], "match"],
+    ["C4", [], "mismatched"], // 4242.5 or date-styled in the integer column
+    ["C4", ["currency"], "mismatched"],
+    ["D4", ["date"], "match"],
+    ["D4", ["integer"], "mismatched"], // not date-styled in the date column
+    ["E4", ["currency"], "match"],
+    ["E4", ["integer"], "mismatched"], // no `$` in the currency column
+    ["F4", ["integer"], "unjudged"], // no header: no type
+  ] as const)("%s with domain %j: %s", (ref, domain, want) => {
+    const j = judgeNumbers(doc({ [ref]: domain }), SCHEMA_HEADER);
+    expect(j.mismatched).toEqual(want === "mismatched" ? [ref] : []);
+    expect(j.unjudged).toEqual(want === "unjudged" ? [ref] : []);
+  });
+
+  it("an unknown header leaves its numbers unjudged (refused), never judged as text", () => {
+    const j = judgeNumbers(doc({ B4: ["integer"] }), header(["id", "label"]));
+    expect(j).toEqual({ mismatched: [], unjudged: ["B4"], ambiguous: [] });
+  });
+
+  it("an ungraded date (1904 serial 0) is left to XLSX_DATE_DOMAIN, never judged as a number", () => {
+    const j = judgeNumbers(doc({ D4: [] }, ["D4"]), SCHEMA_HEADER);
+    expect(j).toEqual({ mismatched: [], unjudged: [], ambiguous: [] });
+  });
+
+  it("every number is judged, not only the target's (mutant M581-TARGET-ONLY)", () => {
+    const j = judgeNumbers(doc({ B6: ["integer"], C4: ["integer"] }), SCHEMA_HEADER);
+    expect(j.mismatched).toEqual(["B6"]);
+  });
+
+  it("diffSavedDocument files a typed mismatch under the target or collateral, once", () => {
+    const expected = new Map([...SCHEMA_HEADER, ["B4", "4242"], ["B6", "4243"], ["C4", "7"]]);
+    const saved = {
+      cells: { ...Object.fromEntries(SCHEMA_HEADER), B4: "4242", B6: "4242", C4: "7" },
+      sheetCount: 1,
+      numbers: { B4: ["integer"], B6: ["integer"], C4: ["integer"] } as const,
+    };
+    // B4 (target) matches on text but is a number in a text column; B6 differs on text AND
+    // is a number in a text column: listed once.
+    expect(diffSavedDocument(saved, expected, new Set(["B4"]))).toEqual({
+      targets: ["B4"],
+      collateral: ["B6"],
+      unjudged: [],
+      ambiguous: [],
+    });
   });
 });
 
@@ -399,11 +501,39 @@ describe("column-domain differential family: gate VERIFIED implies grader PASS",
     };
     const violations: string[] = [];
     const n3ReadErrors: string[] = [];
+    // #581: the variants #576 refused (the target's text matches, its stored number's
+    // domain lacks the column's type), and what the gate and the grader now do with them.
+    const typedMismatch: string[] = [];
+    const typedWrong: string[] = [];
     for (const v of variants) {
       const gate = await gateOn(v.bytes, v.edit);
       const grader = graderOn(v.bytes, v.edit);
       tally[gate.verdict as "verified" | "refuted" | "uncertain"] += 1;
       const reasons = gate.reasons.join(" ");
+      const ref = REF[v.edit.column] as string;
+      let saved: ReturnType<typeof readXlsxDocument> | undefined;
+      try {
+        saved = readXlsxDocument(v.bytes);
+      } catch {
+        saved = undefined;
+      }
+      const domain = saved?.numbers[ref];
+      if (
+        saved !== undefined &&
+        saved.cells[ref] === v.edit.newValue &&
+        domain !== undefined &&
+        !saved.ungradedDates.includes(ref) &&
+        !(domain as readonly string[]).includes(TYPES[v.edit.column] as string)
+      ) {
+        typedMismatch.push(v.label);
+        // Refuted at the target, with the grader failing it: never refused, never verified.
+        if (
+          gate.verdict !== "refuted" ||
+          !reasons.includes(`TARGET_MISMATCH: cell ${ref}`) ||
+          grader !== "fail"
+        )
+          typedWrong.push(`${v.label}: ${gate.verdict}/${grader}`);
+      }
       if (reasons.includes("XLSX_NUMBER_DOMAIN")) tally.domain += 1;
       if (reasons.includes("XLSX_DATE_DOMAIN")) tally.dateDomain += 1;
       if (v.label.endsWith(" as n3")) {
@@ -422,10 +552,14 @@ describe("column-domain differential family: gate VERIFIED implies grader PASS",
     expect(tally.n3Verified).toBeGreaterThan(0);
     // 1904 joined := 1904-01-01 date-styled (serial 0) is refused with its own code.
     expect(tally.dateDomain).toBeGreaterThan(0);
-    // Live: the family reaches every outcome, and the new refusal fires on the D3 shapes.
+    // Live: the family reaches every outcome.
     expect(tally.verified).toBeGreaterThan(100);
     expect(tally.refuted).toBeGreaterThan(100);
-    expect(tally.domain).toBeGreaterThan(20);
+    // #581: every column here has a known type, so no number is refused as unjudged; the
+    // D3 shapes #576 refused are now each refuted at the target, where the grader fails.
+    expect(tally.domain).toBe(0);
+    expect(typedMismatch.length).toBeGreaterThan(20);
+    expect(typedWrong).toEqual([]);
     // Every verified variant passes the grader (above), so verified <= graderPass.
     expect(tally.verified).toBeLessThanOrEqual(tally.graderPass);
   }, 120_000);
@@ -469,7 +603,19 @@ describe("serial sweep: serialDay agrees with the grader on every serial, both s
       }
     expect(violations).toEqual([]);
     expect(disagreements).toEqual([]);
-    // The only refusal is the real day the grader denies: 1904 serial 0 (D1).
-    expect(refused).toEqual(["1904:0"]);
+    // The refusals: the ambiguous serial ranges (lead ruling 2 on #961: 1900 serials up to 60
+    // and negative 1904 serials, compared by raw serial only, so an ISO day in the task never
+    // equals one), and the real day the grader denies, 1904 serial 0 (D1). Until #961 only
+    // 1904:0 was refused here: 1900 serials 1, 2 and 59 verified, -1, 0 and 60 were refuted.
+    expect(refused).toEqual([
+      "1900:-1",
+      "1900:0",
+      "1900:1",
+      "1900:2",
+      "1900:59",
+      "1900:60",
+      "1904:-1",
+      "1904:0",
+    ]);
   });
 });
