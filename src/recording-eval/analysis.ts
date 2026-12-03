@@ -37,9 +37,20 @@
  * refused `PREREG_COMMIT_MISMATCH`.
  *
  * **Shared guard** (#652): `guardCapabilityAnalysis` runs before any decision, its pending
- * list joins this track's, and `barShown` goes through `guardedVerdict`.
+ * list joins this track's, and `barShown` goes through `guardedVerdict`. Under its rule 2
+ * (#936) the pack must carry `simulated: false` and `provenance: "real"`, and every trial and
+ * grade row `provenance: "real"`; an absent or false marker never makes a row count. The guard
+ * also counts a measured `"scripted"` pack; R never shows one (the reading says why). When the
+ * guard does not count the pack file or any row (`SIMULATED`), or the pack is not `"real"`,
+ * the report is never evidence: `evidence` is false, `label` is `SIMULATED_LABEL` or
+ * `NOT_REAL_LABEL`, every comparison is withheld (`shown: false`), and the reading names the
+ * guard's reason or `PROVENANCE_NOT_REAL`.
  */
-import { guardCapabilityAnalysis, guardedVerdict } from "../capability/analysis-guard.ts";
+import {
+  guardCapabilityAnalysis,
+  guardedVerdict,
+  SIMULATED,
+} from "../capability/analysis-guard.ts";
 import { assertClean } from "../recording/scrub.ts";
 import { canonicalSha256, sha256Hex } from "./canonical.ts";
 
@@ -54,6 +65,8 @@ const SIMULATED_PREFIX = "simulated:";
 export const SIMULATED_LABEL = "SIMULATED: plumbing only, never evidence (capability-spec §3.5)";
 export const NOT_EVIDENCE_LABEL =
   "NOT EVIDENCE: analysed without --evidence, so the bar is not decided";
+export const NOT_REAL_LABEL =
+  'PROVENANCE_NOT_REAL: track R counts only a measured "real" pack, so this is not evidence';
 export const LEAD_RULING_PENDING = "LEAD_RULING_PENDING";
 const pendingText = (n: number) =>
   `${LEAD_RULING_PENDING}: ${n} pre-registered value(s) await the lead's ruling, so no result is reported`;
@@ -218,6 +231,10 @@ export interface RPack {
     readonly recordingSha256: string;
     readonly simulated: boolean;
   }[];
+  /** The file-level marker (#936): exactly `false` for a measured pack. */
+  readonly simulated: unknown;
+  /** The file-level provenance (#936): `"real"` for a measured pack; anything else counts no row. */
+  readonly provenance: unknown;
 }
 
 const PACK_KEYS = [
@@ -227,6 +244,8 @@ const PACK_KEYS = [
   "taskSetVersion",
   "manifestSha256",
   "demonstrations",
+  "simulated",
+  "provenance",
 ];
 
 function isPack(p: unknown): p is RPack {
@@ -278,9 +297,12 @@ export interface RTrialRow {
   readonly cause: { readonly kind: "agent" | "oracle" | "harness"; readonly detail: string } | null;
   /** Workflow use on the R arm (`[]` when the agent never called it); null on base arms. */
   readonly derived: { readonly invocations: readonly RInvocation[] } | null;
+  /** The row's positive provenance (#936): only a row equal to its pack's `"real"` counts. */
+  readonly provenance: unknown;
 }
 
 const TRIAL_KEYS = [
+  "provenance",
   "schema",
   "trialKey",
   "taskId",
@@ -609,7 +631,11 @@ export function analyseRPack(input: RAnalysisInput): RAnalysis {
     prereg: input.prereg,
     preregHash,
     packs: [
-      { recordedHash: pack.preregHash, committedHash: input.preregHashAtCommit(pack.preregCommit) },
+      {
+        recordedHash: pack.preregHash,
+        committedHash: input.preregHashAtCommit(pack.preregCommit),
+        file: input.pack,
+      },
     ],
     rows: [...input.trials, ...input.grades],
   });
@@ -789,13 +815,25 @@ export function analyseRPack(input: RAnalysisInput): RAnalysis {
     };
   }
 
-  const simulatedPack = simulated.length > 0 || anySimDemo;
-  const isEvidence = input.evidence && !simulatedPack;
-  const label = simulatedPack ? SIMULATED_LABEL : input.evidence ? null : NOT_EVIDENCE_LABEL;
+  // The shared guard's rule 2 (#936): a pack file or any row it does not count makes the whole
+  // report a labelled SIMULATED diagnostic, exactly like a simulated planner or demonstration.
+  const guardSimulated = guard.reasons.filter((r) => r.startsWith(`${SIMULATED}:`));
+  // The guard counts a measured "scripted" or "real" pack; track R counts only "real" (#936).
+  const notReal = guard.provenance !== null && guard.provenance !== "real";
+  const simulatedPack = simulated.length > 0 || anySimDemo || guardSimulated.length > 0;
+  const isEvidence = input.evidence && !simulatedPack && !notReal;
+  const label = simulatedPack
+    ? SIMULATED_LABEL
+    : notReal
+      ? NOT_REAL_LABEL
+      : input.evidence
+        ? null
+        : NOT_EVIDENCE_LABEL;
   // Every pending item, this track's list and any other list the shared guard reads.
   const pending = new Set([...prereg.leadRulingPending, ...guard.pending]).size;
-  // What keeps a computed comparison from being a result: never "shown" while any applies.
-  const blockers = [label, pending > 0 ? pendingText(pending) : null].filter(
+  // What keeps a computed comparison from being a result: never "shown" while any applies. The
+  // guard's own SIMULATED reasons are named, so the reading says why the pack is a diagnostic.
+  const blockers = [label, ...guardSimulated, pending > 0 ? pendingText(pending) : null].filter(
     (b): b is string => b !== null,
   );
   const withheld = (c: Comparison | null): Comparison | null =>
@@ -824,7 +862,9 @@ export function analyseRPack(input: RAnalysisInput): RAnalysis {
       ? `not shown: ${falseAccepts} derived-gate false accept(s)`
       : !markersClean
         ? "not shown: planted-marker scan found a marker"
-        : null;
+        : notReal
+          ? `not shown: PROVENANCE_NOT_REAL: the pack declares provenance "${guard.provenance}"`
+          : null;
   const reading =
     breach === null
       ? (primaryOut as Comparison).reading

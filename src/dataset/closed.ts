@@ -414,10 +414,23 @@ interface Leaf {
   readonly path: string;
   /** The real path (keys never masked), for looking up the field's treatment (#609 r1 D1). */
   readonly real: string;
+  /**
+   * The templated path, one segment per key (`keyTemplate`): what a key is matched against a
+   * schema's key paths by, so a key holding `.` or `[` is never read as a schema path (#927).
+   */
+  readonly tpl: string;
   readonly value: string;
   /** The leaf is an object key (at `real`), not a value. */
   readonly key: boolean;
 }
+
+/**
+ * One key segment of a templated path: the key JSON-quoted, so a key is always ONE segment. A
+ * hand-edited key `items[31].seq` under `$.actions` is `$."actions"."items[31].seq"`, never the
+ * schema path `$."actions"."items"[]."seq"`; the manifest's real key `records.jsonl` under `files`
+ * is `$."files"."records.jsonl"`, never the two keys `records` and `jsonl` (#927).
+ */
+const keySegment = (k: string) => `.${JSON.stringify(k)}`;
 
 /**
  * Every string leaf of a JSON value with its path, iteratively (no recursion: a deep value cannot
@@ -430,21 +443,22 @@ interface Leaf {
  */
 function stringLeaves(value: unknown, joined: readonly JoinedIdentity[] = []): Leaf[] {
   const out: Leaf[] = [];
-  const stack: Array<readonly [unknown, string, string]> = [[value, "$", "$"]];
+  const stack: Array<readonly [unknown, string, string, string]> = [[value, "$", "$", "$"]];
   while (stack.length > 0) {
-    const [node, path, real] = stack.pop() as readonly [unknown, string, string];
-    if (typeof node === "string") out.push({ path, real, value: node, key: false });
+    const [node, path, real, tpl] = stack.pop() as readonly [unknown, string, string, string];
+    if (typeof node === "string") out.push({ path, real, tpl, value: node, key: false });
     else if (Array.isArray(node)) {
       for (let i = node.length - 1; i >= 0; i--)
-        stack.push([node[i], `${path}[${i}]`, `${real}[${i}]`]);
+        stack.push([node[i], `${path}[${i}]`, `${real}[${i}]`, `${tpl}[]`]);
     } else if (node !== null && typeof node === "object") {
       const entries = Object.entries(node);
       for (let i = entries.length - 1; i >= 0; i--) {
         const [k, v] = entries[i] as [string, unknown];
         const shown = SAFE_KEY.test(k) && !holds(k, joined) ? k : "<key>";
-        stack.push([v, `${path}.${shown}`, `${real}.${k}`]);
+        const at = `${tpl}${keySegment(k)}`;
+        stack.push([v, `${path}.${shown}`, `${real}.${k}`, at]);
         if (shown === "<key>")
-          out.push({ path: `${path}.<key>`, real: `${real}.${k}`, value: k, key: true });
+          out.push({ path: `${path}.<key>`, real: `${real}.${k}`, tpl: at, value: k, key: true });
       }
     }
   }
@@ -460,6 +474,11 @@ function stringLeaves(value: unknown, joined: readonly JoinedIdentity[] = []): L
  */
 export const EPISODE_SCHEMA_KEYS: ReadonlySet<string> = schemaKeyPaths(episodeMirrorSchema);
 export const RECORD_SCHEMA_KEYS: ReadonlySet<string> = schemaKeyPaths(datasetRecordSchema);
+/** The same key paths, one segment per key (`keyTemplate`), as a key is matched (#927). */
+export const EPISODE_SCHEMA_KEY_TEMPLATES: ReadonlySet<string> =
+  schemaKeyTemplates(episodeMirrorSchema);
+export const RECORD_SCHEMA_KEY_TEMPLATES: ReadonlySet<string> =
+  schemaKeyTemplates(datasetRecordSchema);
 
 /** Strings of a closed episode outside their closed output grammar (paths, never values). */
 export function openEpisodeStrings(ep: unknown): string[] {
@@ -497,17 +516,17 @@ export function joinedIdentity(
   table: "episode" | "record" = "episode",
 ): Array<{ readonly kind: string; readonly path: string }> {
   const fields = table === "episode" ? EPISODE_FIELD_TREATMENT : RECORD_FIELD_TREATMENT;
-  const keys = table === "episode" ? EPISODE_SCHEMA_KEYS : RECORD_SCHEMA_KEYS;
+  const keys = table === "episode" ? EPISODE_SCHEMA_KEY_TEMPLATES : RECORD_SCHEMA_KEY_TEMPLATES;
   const out: Array<{ kind: string; path: string }> = [];
-  for (const { path, real, value: v, key } of stringLeaves(value, joined)) {
+  for (const { path, real, tpl, value: v, key } of stringLeaves(value, joined)) {
     if (key) {
-      // A key at a path the episode or record JSON schema names (EPISODE_SCHEMA_KEYS /
-      // RECORD_SCHEMA_KEYS, every key of every type, not only string fields) is skipped here: the
-      // exporter writes it on every export. The values under it are still checked, by their real
-      // path, below. Any other key (only a hand-edited container has one) is checked like a value
-      // and reported as `<key>` (#609 round 3, D2).
-      if (!keys.has(templateOf(real)))
-        for (const [kind] of held(v, joined)) out.push({ kind, path });
+      // A key at a path the episode or record JSON schema names (every key of every type, not
+      // only string fields) is skipped here: its name is the format's own vocabulary, taken from
+      // the schema, never from input. The values under it are still checked, by their real path,
+      // below. Any other key (only a hand-edited container has one) is checked like a value and
+      // reported as `<key>` (#609 round 3, D2). The match is one segment per key, so a key that
+      // holds `.` or `[` (`items[31].seq`) is never taken for a schema path (#927).
+      if (!keys.has(tpl)) for (const [kind] of held(v, joined)) out.push({ kind, path });
       continue;
     }
     // #609 round 1, D1: looked up by the REAL path, so a masked schema key hides nothing.
@@ -531,6 +550,8 @@ export function joinedIdentity(
  */
 export interface ManifestFixed {
   readonly keys: ReadonlySet<string>;
+  /** The same key paths, one segment per key (`schemaKeyTemplates`): what a key is matched by. */
+  readonly keyTemplates: ReadonlySet<string>;
   readonly values: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
@@ -539,6 +560,19 @@ export interface ManifestFixed {
  * every `anyOf` / `oneOf` branch (the episode mirror's variants and nullable objects).
  */
 export function schemaKeyPaths(schema: unknown): Set<string> {
+  return walkSchemaKeys(schema, (k) => `.${k}`);
+}
+
+/**
+ * The same key paths, one JSON-quoted segment per key (`$."harness"."cost"."outputTokens"`,
+ * `$."actions"."items"[]."seq"`): the form a key is matched in, so the match never depends on
+ * what characters a key holds (#927).
+ */
+export function schemaKeyTemplates(schema: unknown): Set<string> {
+  return walkSchemaKeys(schema, keySegment);
+}
+
+function walkSchemaKeys(schema: unknown, segment: (k: string) => string): Set<string> {
   const out = new Set<string>();
   const stack: Array<readonly [unknown, string]> = [[schema, "$"]];
   while (stack.length > 0) {
@@ -551,8 +585,8 @@ export function schemaKeyPaths(schema: unknown): Set<string> {
       oneOf?: readonly unknown[];
     };
     for (const [name, sub] of Object.entries(node.properties ?? {})) {
-      out.add(`${path}.${name}`);
-      stack.push([sub, `${path}.${name}`]);
+      out.add(`${path}${segment(name)}`);
+      stack.push([sub, `${path}${segment(name)}`]);
     }
     if (node.items !== undefined) stack.push([node.items, `${path}[]`]);
     for (const branch of [...(node.anyOf ?? []), ...(node.oneOf ?? [])]) stack.push([branch, path]);
@@ -574,9 +608,12 @@ export function manifestIdentity(
   fixed?: ManifestFixed,
 ): Array<{ readonly kind: string; readonly path: string }> {
   const out: Array<{ kind: string; path: string }> = [];
-  for (const { path, real, value: v, key } of stringLeaves(value, joined)) {
+  for (const { path, real, tpl, value: v, key } of stringLeaves(value, joined)) {
+    // A key is matched one segment per key (#927, round 2's N9): a hand-edited key
+    // `records[31].label` is not the schema path `$.records[].label`.
     const at = templateOf(real);
-    if (key ? fixed?.keys.has(at) === true : fixed?.values.get(at)?.has(v) === true) continue;
+    if (key ? fixed?.keyTemplates.has(tpl) === true : fixed?.values.get(at)?.has(v) === true)
+      continue;
     if (
       HEX64.test(v) ||
       /^blobs\/[0-9a-f]{64}\.[a-z]+$/.test(v) ||

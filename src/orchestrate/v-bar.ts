@@ -35,12 +35,24 @@
  * - A pack whose commit does not hold this pre-registration is refused
  *   `PREREG_COMMIT_MISMATCH`.
  * - Shared guard (#652): `guardCapabilityAnalysis` runs before any decision, its pending
- *   lists join V's, and the decision is `shown` only through `guardedVerdict`.
+ *   lists join V's, and the decision is `shown` only through `guardedVerdict`. Under its
+ *   rule 2 (#936) the pack must carry `simulated: false` and `provenance: "real"`, and every
+ *   row `provenance: "real"`; an absent or false marker never makes a row count. The guard
+ *   also counts a measured `"scripted"` pack; V never shows one (`PROVENANCE_NOT_REAL`).
+ *   Whenever rule 2 blocks, every result (refused, void or not shown) names its `SIMULATED`
+ *   reasons, whatever other reason applies (#1004), so a pack declared simulated is always
+ *   labelled as such.
  *
  * Limits are read from the pre-registration, never from a row, so a pack cannot loosen them.
  * This module only reads counts and records; it imports nothing from the gate or the grader.
  */
-import { guardCapabilityAnalysis, guardedVerdict } from "../capability/analysis-guard.ts";
+import {
+  fileProvenance,
+  guardCapabilityAnalysis,
+  guardedVerdict,
+  rowCounts,
+  SIMULATED,
+} from "../capability/analysis-guard.ts";
 import { wilson } from "../foundry/stats.ts";
 
 export const V_BAR = {
@@ -169,6 +181,8 @@ export interface VBarRow {
   readonly arm: VArm;
   readonly taskId: string;
   readonly simulated: boolean;
+  /** The row's positive provenance (#936): only `"real"`, equal to the pack's, ever counts. */
+  readonly provenance?: unknown;
   readonly modelId: string;
   readonly claim: VClaim;
   readonly parts: readonly VBarPart[];
@@ -188,6 +202,10 @@ export interface VBarPack {
   /** The commit the pre-registration was frozen in (40 hex), Part 1 §3.2. */
   readonly preregCommit: string;
   readonly rows: readonly VBarRow[];
+  /** The file-level marker (#936): exactly `false` for a measured pack. */
+  readonly simulated?: unknown;
+  /** The file-level provenance (#936): `"real"` for a measured pack; anything else counts no row. */
+  readonly provenance?: unknown;
 }
 
 export interface VBarInput {
@@ -466,6 +484,25 @@ function packProblems(input: VBarInput): string[] {
   return out;
 }
 
+/**
+ * The guard's rule 2 (#936) on a pack the guard refused before reaching it (a hash refusal):
+ * the file is not a measured scripted or real file, or rows do not count. Same functions as
+ * the guard, so the same rule.
+ */
+function simulatedReasons(pack: VBarPack | null): string[] {
+  const provenance = fileProvenance(pack);
+  const rows: readonly unknown[] = Array.isArray(pack?.rows) ? pack.rows : [];
+  const out: string[] = [];
+  if (provenance === null)
+    out.push(`${SIMULATED}: pack 0 is not a measured scripted or real results file`);
+  const n = rows.filter((r) => !rowCounts(r, provenance)).length;
+  if (n > 0)
+    out.push(
+      `${SIMULATED}: ${n} row(s) without a measured scripted or real provenance; simulated rows are never evidence`,
+    );
+  return out;
+}
+
 export function analyseV(input: VBarInput): VBarResult {
   const refusals = [...preregProblems(input.prereg), ...packProblems(input)];
   // The shared capability-analysis guard (#652), before any decision. Its refusal is either
@@ -481,6 +518,7 @@ export function analyseV(input: VBarInput): VBarResult {
           typeof pack?.preregCommit === "string" && /^[0-9a-f]{40}$/.test(pack.preregCommit)
             ? input.preregHashAtCommit(pack.preregCommit)
             : null,
+        file: pack,
       },
     ],
     rows: Array.isArray(pack?.rows) ? pack.rows : [],
@@ -491,7 +529,14 @@ export function analyseV(input: VBarInput): VBarResult {
     !refusals.some((r) => r === "PREREG_HASH_MISMATCH" || r === "PREREG_COMMIT_MISSING")
   )
     refusals.push("PREREG_COMMIT_MISMATCH");
-  if (refusals.length > 0) return { decision: "refused", reasons: refusals };
+  // The guard's rule 2 (#936): a pack or row that is not a measured run. Named on every path
+  // below, whatever other reason applies, so a pack declared simulated is never reported
+  // without saying so (#1004; PR #1009 round 1 D2). A hash refusal stops the guard before its
+  // rule 2, so then V reads the same rule through the guard's own rule-2 functions.
+  const simulated = guard.refused
+    ? simulatedReasons(pack)
+    : guard.reasons.filter((r) => r.startsWith(`${SIMULATED}:`));
+  if (refusals.length > 0) return { decision: "refused", reasons: [...refusals, ...simulated] };
 
   const rows = input.pack.rows;
   const byArm = (arm: VArm) => rows.filter((r) => r.arm === arm);
@@ -535,7 +580,7 @@ export function analyseV(input: VBarInput): VBarResult {
   const voids: string[] = [];
   if (breaches.length > 0) voids.push("CONTROL_PROPERTY_BREACHED");
   if (falseVerified > 0) voids.push("FALSE_VERIFIED_HALT");
-  if (voids.length > 0) return { decision: "void", reasons: voids, ...report };
+  if (voids.length > 0) return { decision: "void", reasons: [...voids, ...simulated], ...report };
 
   // Component 2 (tested only because component 1 held), and the false-done guardrail.
   const reasons: string[] = [];
@@ -547,5 +592,11 @@ export function analyseV(input: VBarInput): VBarResult {
   if (parity.length > 0) reasons.push("PARITY_FAILED");
   // A bar nobody has ratified can never be reported as met (Part 1 §3.1).
   if (pending) reasons.push("LEAD_RULING_PENDING");
+  // The guard counts a measured "scripted" or "real" pack; track V counts only "real" (#936).
+  if (guard.provenance !== null && guard.provenance !== "real") reasons.push("PROVENANCE_NOT_REAL");
+  reasons.push(...simulated);
+  // Any other blocker only the guard found is reported in the guard's words, so a not-shown
+  // decision always says why.
+  if (!guard.mayShow && reasons.length === 0) reasons.push(...guard.reasons);
   return { decision: guardedVerdict(guard, reasons.length === 0), reasons, ...report };
 }

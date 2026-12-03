@@ -26,6 +26,7 @@ import {
   sourceLines,
   stepDir,
 } from "../../src/tasks/cross-app.ts";
+import { operatorCopy } from "../gate/helpers.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const SPEC = crossAppSpecFor("xa-sealed-path");
@@ -89,7 +90,11 @@ describe("cross-app on the sealed vault path (documented limit)", () => {
 
   it("a complete, correct capture is uncertain STATE_UNREADABLE, never verified", async () => {
     const { tasks, receipt } = sealCorrectTrial();
-    const gate = createSealedGate({ tasks, vault, binding: { runId: RUN, receipt }, taskId: TASK });
+    // The operator's copy; the agent's is checked to be its code-keyed projection (H-16).
+    const gate = operatorCopy(
+      { tasks, vault, binding: { runId: RUN, receipt }, taskId: TASK },
+      createSealedGate,
+    );
     const result = await gate.check({ taskId: TASK, runId: RUN, claim: "done" });
     expect(result.verdict).toBe("uncertain");
     expect(result.accepted).toBe(false);

@@ -8,8 +8,8 @@
  * so the two hashes pin the whole computation: a change to any line here or there is a change
  * to the pre-registration, which after the first run means a new version (`j-v2`), never an
  * edit. The guard runs before any decision: it refuses a pack whose pre-registration hash
- * does not match, and no verdict is "shown" while a lead ruling is pending or any row's
- * `simulated` is anything but absent or `false`.
+ * does not match, and no verdict is "shown" while a lead ruling is pending, the pack file is
+ * not a measured real file, or any row lacks the positive provenance `"real"` (#936).
  *
  * What it computes (capability spec §2 J and §1.5), on paired rows over fc-v1's 90
  * satisfiable tasks, k trials per task per arm (k = 2 by the lead's ruling of 2026-11-27
@@ -259,6 +259,14 @@ export function jV1Schedule(
 // ---------------------------------------------------------------------------------------
 // Analysis rows.
 
+/** A j-v1 row's or pack's provenance (#936). Only `"real"` is ever counted by the shared guard. */
+export type JRowProvenance = "real" | "simulated";
+
+/** The provenance a row or pack with this `simulated` flag must carry. */
+export function jRowProvenance(simulated: boolean): JRowProvenance {
+  return simulated === false ? "real" : "simulated";
+}
+
 /** One trial, as the analysis reads it. Built by the harness from the arm's own record. */
 export interface JTrialRow {
   readonly schema: typeof J_V1_TRIAL_SCHEMA;
@@ -269,6 +277,11 @@ export interface JTrialRow {
   readonly plannerModelId: string;
   /** True when the planner is not a model id (scripted, dry run): never evidence. */
   readonly simulated: boolean;
+  /**
+   * The row's positive provenance (#936): `"real"` for a real model's trial, `"simulated"`
+   * otherwise. It must agree with `simulated`; only `"real"` rows ever count (shared guard).
+   */
+  readonly provenance: JRowProvenance;
   readonly claim: "done" | "not-done" | "no-claim";
   /** The independent grader's status on the captured persisted bytes; null if never graded. */
   readonly grade: "pass" | "fail" | "ungradable" | null;
@@ -300,6 +313,7 @@ const ROW_KEYS = [
   "instructionSha256",
   "outputCeiling",
   "plannerModelId",
+  "provenance",
   "schema",
   "seq",
   "simulated",
@@ -324,6 +338,8 @@ function rowProblem(r: unknown, stepBudget: number): string | null {
   if (typeof r.simulated !== "boolean") return "no simulated flag";
   if (r.simulated !== !MODEL_ID.test(r.plannerModelId))
     return "simulated flag disagrees with the planner id";
+  if (r.provenance !== jRowProvenance(r.simulated))
+    return "provenance disagrees with the simulated flag";
   if (!CLAIMS.has(r.claim)) return "bad claim";
   if (!GRADES.has(r.grade)) return "bad grade";
   if (!Number.isSafeInteger(r.steps) || (r.steps as number) < 0) return "bad steps";
@@ -527,6 +543,11 @@ export interface JV1Input {
    * the analysis asks it about the pack's own commit and gives the answer to the shared guard.
    */
   readonly preregHashAtCommit: (commit: string) => string | null;
+  /**
+   * The pack's header file (`pack.json`) as read (#936): the shared guard counts a row only
+   * when this file's own `simulated` is exactly false and its own `provenance` is `"real"`.
+   */
+  readonly pack: unknown;
   readonly rows: readonly unknown[];
 }
 
@@ -639,7 +660,13 @@ export function analyzeJV1(input: JV1Input): JV1Result {
   const guard = guardCapabilityAnalysis({
     prereg: input.prereg,
     preregHash: hash,
-    packs: [{ recordedHash: input.packPreregHash, committedHash: committedHashAt(input, commit) }],
+    packs: [
+      {
+        recordedHash: input.packPreregHash,
+        committedHash: committedHashAt(input, commit),
+        file: input.pack,
+      },
+    ],
     rows: input.rows,
   });
   if (guard.refused) return refused(hash, null, [...guard.reasons]);

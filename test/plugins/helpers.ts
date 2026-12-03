@@ -142,13 +142,38 @@ export async function watchDisk<T>(run: () => T) {
   }
   const ms = Date.now() - started;
   writeFileSync(stop, "");
-  await new Promise<void>((r) => w.on("exit", () => r()));
+  // "close", not "exit" (#1007): "exit" can fire while the report line is still unread in the
+  // pipe. Each child the synchronous call spawned and reaped leaves a SIGCHLD queued for this
+  // blocked loop; libuv handles it at the end of the next poll batch and reaps every exited
+  // child, so a watcher that wrote its report and exited while that batch ran is reported
+  // exited before its stdout is read. "close" waits for stdout to end as well.
+  const [code, signal] = await new Promise<[number | null, NodeJS.Signals | null]>((r) =>
+    w.on("close", (c, s) => r([c, s])),
+  );
   rmSync(stop, { force: true });
-  const line = out.split("\n").find((l) => l.startsWith("{")) ?? "{}";
-  return {
-    result,
-    ms,
-    leftover: readdirSync(root),
-    ...(JSON.parse(line) as { maxSize: number; maxAlloc: number; seen: number }),
+  return { result, ms, leftover: readdirSync(root), ...watcherReport(out, code, signal) };
+}
+
+/** The watcher's report, or a thrown error naming what is missing: never an empty object. */
+export function watcherReport(out: string, code: number | null, signal: NodeJS.Signals | null) {
+  const fail = (why: string): never => {
+    throw new Error(
+      `disk watcher: ${why} (exit code ${code}, signal ${signal}, stdout ${JSON.stringify(out)})`,
+    );
   };
+  const line = out.split("\n").find((l) => l.startsWith("{"));
+  if (line === undefined) return fail("no report, so no sample of the disk");
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = JSON.parse(line) as Record<string, unknown>;
+  } catch {
+    fail("malformed report");
+  }
+  const field = (name: string): number => {
+    const v = parsed[name];
+    return typeof v === "number" && Number.isSafeInteger(v) && v >= 0
+      ? v
+      : fail(`report has no ${name}`);
+  };
+  return { maxSize: field("maxSize"), maxAlloc: field("maxAlloc"), seen: field("seen") };
 }
