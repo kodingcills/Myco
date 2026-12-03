@@ -4,10 +4,12 @@
 # runs the test file that pins it (with a time limit, so no kill by hang), expects a FAILURE,
 # and restores the file. Exits 1 if any mutant survives or any file is left modified.
 #
-#   bash scripts/upstream-mutation-proof.sh [--r3-only]
+#   MYCO_UPSTREAM_OSWORLD=<checkout at the pin> bash scripts/upstream-mutation-proof.sh [--r3-only]
 #
 # Runs on the synthetic upstream tree, the committed manifests and scripted fakes only (no
-# network, no upstream checkout, no VM, standard-library Python).
+# network, no VM, standard-library Python). One mutant (AW1, #1117) also needs the OSWorld
+# checkout at the pin that CI's upstream evaluators job clones; without it, AW1 is not run and
+# the script fails.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -711,6 +713,20 @@ run_mutant PD6-launcher-stages-unpinned-module "$L" '    const pin = Object.hasO
     if (pin === undefined) throw new LaunchError(`EXTRA_MODULE_NOT_PINNED:${name}`);' '    const pin = ROUTE_MODULES[name] ?? { sha256: sha256Hex(bytes) };' "$TL" "#1103: refuses an extra module"
 run_mutant PD7-grade-ignores-route-file "$R" 'const before = [...ledger.codes, ...imports, ...route];' 'const before = [...ledger.codes, ...imports];' "$TL" "F3: refuses a run whose route file"
 run_mutant PD8-route-module-pin-wrong "src/benchmark/upstream/pins.ts" '"fa50f4c0be330a92c2f545463799de19c0c7b119cc8c18c6b6c7def438b47c8d"' '"0a50f4c0be330a92c2f545463799de19c0c7b119cc8c18c6b6c7def438b47c8d"' "$TG" "pinned by SHA-256"
+
+# #1117: the runner patch imports the AWS provider only on --provider_name aws. The test drives
+# the patched run_env_tasks from a checkout at the pin, so this mutant needs MYCO_UPSTREAM_OSWORLD
+# (as CI's upstream evaluators job sets it). Without one it is not run, and counts as a survivor.
+GP=src/gate-hooks/osworld/run_multienv_claude.gate.patch
+if [ -n "${MYCO_UPSTREAM_OSWORLD:-}" ]; then
+  run_mutant AW1-patch-imports-aws-on-every-provider "$GP" '+        if args.provider_name == "aws":  # Myco (#1117): no other provider imports desktop_env.providers.aws
++            from desktop_env.providers.aws.manager import IMAGE_ID_MAP' '+        from desktop_env.providers.aws.manager import IMAGE_ID_MAP  # mutant: unconditional again
++        if args.provider_name == "aws":  # Myco (#1117): no other provider imports desktop_env.providers.aws' "$TR" "#1117" "expected \[ 'desktop_env\.providers\.aws\.manager' \] to deeply equal \[\]"
+else
+  mutants=$((mutants + 1))
+  echo "AW1-patch-imports-aws-on-every-provider: NOT RUN: needs MYCO_UPSTREAM_OSWORLD (an OSWorld checkout at the pin)"
+  survived=1
+fi
 fi
 
 echo "R3 launcher controls"

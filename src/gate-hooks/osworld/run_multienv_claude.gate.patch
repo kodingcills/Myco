@@ -56,7 +56,22 @@
  logger = logging.getLogger()
  log_level = getattr(logging, args.log_level.upper())
  logger.setLevel(log_level)
-@@ -265,26 +259,7 @@
+@@ -246,10 +240,12 @@
+     active_environments = []
+     env = None
+     try:
+-        from desktop_env.providers.aws.manager import IMAGE_ID_MAP
+         REGION = args.region
+         screen_size = (args.screen_width, args.screen_height)
+-        ami_id = IMAGE_ID_MAP[REGION].get(screen_size, IMAGE_ID_MAP[REGION][(1920, 1080)])
++        ami_id = "init_state"  # DesktopEnv's default snapshot name; only aws maps the screen size to an AMI
++        if args.provider_name == "aws":  # Myco (#1117): no other provider imports desktop_env.providers.aws
++            from desktop_env.providers.aws.manager import IMAGE_ID_MAP
++            ami_id = IMAGE_ID_MAP[REGION].get(screen_size, IMAGE_ID_MAP[REGION][(1920, 1080)])
+         env = DesktopEnv(
+             path_to_vm=args.path_to_vm,
+             action_space=args.action_space,
+@@ -265,26 +261,7 @@
          )
          active_environments.append(env)
          if True:
@@ -84,7 +99,7 @@
          logger.info(f"Process {current_process().name} started.")
          while True:
              try:
-@@ -311,8 +286,15 @@
+@@ -311,8 +288,15 @@
                  )
                  os.makedirs(example_result_dir, exist_ok=True)
                  try:
