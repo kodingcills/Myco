@@ -20,6 +20,7 @@ import {
 } from "../../src/gate/gate.ts";
 import { decideProfile, type LoProfileSpec, loProfileFamily } from "../../src/gate/lo-profile.ts";
 import { agentReasons } from "../../src/gate/reasons.ts";
+import { StateCorruptError } from "../../src/gate/state-corrupt.ts";
 import { loadTasksFile } from "../../src/gate/tasks.ts";
 import { expectAgentProjection, operatorGate, tempRoot, writeState } from "./helpers.ts";
 
@@ -521,6 +522,215 @@ describe("fail closed: anything the oracle cannot read or judge is uncertain, ne
       for (const reason of result.reasons) {
         expect(reason).not.toMatch(/\b(10|3)\b(?! of)|TimeIntervall|Enabled|org\.openoffice/);
       }
+    }
+  });
+});
+
+describe("#1120: the item shapes a real Impress profile holds", () => {
+  // The structure of the profile captured by the R1 plumbing rerun (cc187887, ef9d12bd):
+  // toolbar UIName items whose direct child is an item-level value, window-state nodes, a nil
+  // value elsewhere, and the slide-pane setting. Structure only, no personal data.
+  const CAPTURED = readFileSync(
+    join(ROOT, "test", "fixtures", "lo-profile", "impress-captured-shape.xcu"),
+    "utf8",
+  );
+  const PANE_TRUE = `<item oor:path="${PANE_PATH}"><prop oor:name="ImpressView" oor:op="fuse"><value>true</value></prop></item>`;
+  const UI = "/org.openoffice.Office.UI.ImpressWindowState/UIElements/States";
+  const captured = (...items: string[]) =>
+    CAPTURED.replace("</oor:items>", `${items.map((i) => `${i}\n`).join("")}</oor:items>`);
+  /** An item-level value, as LibreOffice writes one for a localized property. */
+  const itemValue = (path: string, value: string, attrs = "") =>
+    `<item oor:path="${path}"><value${attrs}>${value}</value></item>`;
+  const utf8 = (text: string) => new TextEncoder().encode(text);
+
+  /** The internal code a refused profile names (the agent gets STATE_CORRUPT only). */
+  function corruptCode(text: string): string | undefined {
+    try {
+      decideProfile(utf8(text), specOf(SLIDE_PANE));
+    } catch (error) {
+      if (!(error instanceof StateCorruptError)) throw error;
+      return /\(([A-Z_]+)\)$/.exec(error.message)?.[1];
+    }
+    return undefined;
+  }
+
+  it("the fixture has the shape the reader refused: item-level values under the toolbars' UIName", () => {
+    expect(CAPTURED).toContain(PANE_TRUE);
+    expect(CAPTURED).toContain(
+      `<item oor:path="${UI}/org.openoffice.Office.UI.WindowState:WindowStateType['private:resource/toolbar/standardbar']/UIName"><value>Standard</value></item>`,
+    );
+    expect(CAPTURED).toContain(
+      `WindowStateType['private:resource/toolbar/toolbar']/UIName"><value xml:lang="en-US">`,
+    );
+    expect(CAPTURED).not.toMatch(/\/home\/|file:\/\/|@/);
+  });
+
+  it("ef9d12bd decides on the captured shape: verified with the pane shown, never STATE_CORRUPT", async () => {
+    const result = await check(SLIDE_PANE, CAPTURED);
+    expect(result).toMatchObject({ verdict: "verified", accepted: true });
+    expect(result.reasonCodes).toEqual(["ORACLE_PASS"]);
+  });
+
+  it("ef9d12bd decides on the captured shape: refuted with the pane hidden", async () => {
+    const hidden = CAPTURED.replace(PANE_TRUE, PANE_TRUE.replace(">true<", ">false<"));
+    expect(hidden).not.toBe(CAPTURED);
+    const result = await check(SLIDE_PANE, hidden);
+    expect(result).toMatchObject({ verdict: "refuted", accepted: false });
+    expect(result.reasonCodes).toEqual(["ORACLE_FAIL"]);
+  });
+
+  it("without the slide-pane entry the captured shape is unjudged (no default), not corrupt", async () => {
+    const result = await check(SLIDE_PANE, CAPTURED.replace(`${PANE_TRUE}\n`, ""));
+    expect(result.reasonCodes).toEqual(["ORACLE_UNCERTAIN"]);
+  });
+
+  it("2cd43775 decides on the captured shape too", async () => {
+    expect((await check(AUTOSAVE, CAPTURED)).verdict).toBe("refuted");
+    expect((await check(AUTOSAVE, captured(interval("3")))).verdict).toBe("verified");
+  });
+
+  it("an item-level value in the setting's component but at another property is read past", async () => {
+    const other = itemValue(`${PANE_PATH}/OutlineView`, "false");
+    expect((await check(SLIDE_PANE, captured(other))).verdict).toBe("verified");
+    const sibling = itemValue(`${SAVE_PATH}/UserAutoSave`, "true");
+    expect((await check(AUTOSAVE, captured(sibling, interval("3")))).verdict).toBe("verified");
+  });
+
+  // The setting written as an item-level value, at its own path, a group above it or a path
+  // below it: the gate does not judge that form, so it never reads past it.
+  const unjudged: Array<[string, string, string]> = [
+    [
+      "the slide-pane property itself, hidden",
+      SLIDE_PANE,
+      captured(itemValue(`${PANE_PATH}/ImpressView`, "false")),
+    ],
+    [
+      "the slide-pane property itself, localized",
+      SLIDE_PANE,
+      captured(itemValue(`${PANE_PATH}/ImpressView`, "false", ' xml:lang="en-US"')),
+    ],
+    ["the slide-pane group", SLIDE_PANE, captured(itemValue(PANE_PATH, "false"))],
+    [
+      "a group above the slide-pane group",
+      SLIDE_PANE,
+      captured(itemValue("/org.openoffice.Office.Impress/MultiPaneGUI", "false")),
+    ],
+    [
+      "a path below the slide-pane property",
+      SLIDE_PANE,
+      captured(itemValue(`${PANE_PATH}/ImpressView/Value`, "false")),
+    ],
+    [
+      "the interval itself, before the right entry",
+      AUTOSAVE,
+      captured(itemValue(`${SAVE_PATH}/TimeIntervall`, "10"), interval("3")),
+    ],
+    [
+      "AutoRecovery itself, off",
+      AUTOSAVE,
+      captured(interval("3"), itemValue(`${SAVE_PATH}/Enabled`, "false")),
+    ],
+  ];
+  for (const [name, task, content] of unjudged)
+    it(`an item-level value at ${name}: uncertain ORACLE_UNCERTAIN`, async () => {
+      const result = await check(task, content);
+      expect(result).toMatchObject({ verdict: "uncertain", accepted: false });
+      expect(result.reasonCodes).toEqual(["ORACLE_UNCERTAIN"]);
+    });
+
+  it("a nil value on the setting stays refused, on the captured shape", async () => {
+    for (const nil of ['<value xsi:nil="true">true</value>', '<value xsi:nil="true"/>']) {
+      const content = CAPTURED.replace(PANE_TRUE, PANE_TRUE.replace("<value>true</value>", nil));
+      expect(content).not.toBe(CAPTURED);
+      expect((await check(SLIDE_PANE, content)).reasonCodes).toEqual(["ORACLE_UNCERTAIN"]);
+    }
+    const onProp = CAPTURED.replace(
+      PANE_TRUE,
+      PANE_TRUE.replace('op="fuse"', 'op="fuse" xsi:nil="true"'),
+    );
+    expect(onProp).not.toBe(CAPTURED);
+    expect((await check(SLIDE_PANE, onProp)).reasonCodes).toEqual(["ORACLE_UNCERTAIN"]);
+  });
+
+  // Only one value, alone, in no namespace, is a shape LibreOffice writes at item level.
+  const malformed: Array<[string, string, string]> = [
+    [
+      "an unknown element under an item",
+      captured(`<item oor:path="${UI}/x/UIName"><extra>Standard</extra></item>`),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an unknown element beside a prop",
+      captured(
+        `<item oor:path="${PANE_PATH}"><prop oor:name="OutlineView" oor:op="fuse"><value>true</value></prop><extra/></item>`,
+      ),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value beside a prop",
+      captured(
+        `<item oor:path="${PANE_PATH}"><value>false</value><prop oor:name="OutlineView" oor:op="fuse"><value>true</value></prop></item>`,
+      ),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "a prop beside an item-level value",
+      captured(
+        `<item oor:path="${PANE_PATH}"><prop oor:name="OutlineView" oor:op="fuse"><value>true</value></prop><value>false</value></item>`,
+      ),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "two item-level values",
+      captured(`<item oor:path="${UI}/x/UIName"><value>A</value><value>B</value></item>`),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value in a foreign namespace",
+      captured(`<item oor:path="${UI}/x/UIName"><x:value xmlns:x="urn:x">A</x:value></item>`),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value in LibreOffice's namespace",
+      captured(`<item oor:path="${UI}/x/UIName"><oor:value>A</oor:value></item>`),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "text beside an item-level value",
+      captured(`<item oor:path="${UI}/x/UIName">stray<value>A</value></item>`),
+      "PROFILE_TEXT",
+    ],
+    [
+      "an item-level value with no item path",
+      captured(`<item><value>A</value></item>`),
+      "PROFILE_ITEM_PATH",
+    ],
+    [
+      "an item-level value directly under the root",
+      captured(`<value>A</value>`),
+      "PROFILE_ELEMENT",
+    ],
+  ];
+  for (const [name, content, code] of malformed)
+    it(`${name}: uncertain STATE_CORRUPT (${code})`, async () => {
+      expect(corruptCode(content)).toBe(code);
+      const result = await check(SLIDE_PANE, content);
+      expect(result).toMatchObject({ verdict: "uncertain", accepted: false });
+      expect(result.reasonCodes).toEqual(["STATE_CORRUPT"]);
+    });
+
+  it("on the captured shape the reasons name no value or path, and the agent gets codes only", async () => {
+    const contents = [
+      CAPTURED,
+      captured(itemValue(`${PANE_PATH}/ImpressView`, "false")),
+      captured(`<item oor:path="${UI}/x/UIName"><extra/></item>`),
+    ];
+    for (const content of contents) {
+      // `check` asserts the agent's copy is the operator's, with code-keyed reasons (H-16);
+      // the operator's copy may name the internal profile code, never a value or a path.
+      const result = await check(SLIDE_PANE, content);
+      for (const reason of result.reasons)
+        expect(reason).not.toMatch(/org\.openoffice|UIName|Standard|ImpressView|false/);
     }
   });
 });

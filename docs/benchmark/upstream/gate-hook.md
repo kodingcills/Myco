@@ -632,7 +632,16 @@ trailing or doubled slash, spaces: the gate does not resolve another spelling, #
 (`xs:boolean`; `xs:short`, `xs:int` or `xs:long`); a nil, localized, repeated or missing
 value; a value not of the declared type (`true`/`false`; a plain integer, no padding or
 leading zero); an attribute LibreOffice does not write there (on any item in the component,
-or on the property).
+or on the property); an item-level `value` (below) at the setting's property, a group above
+it, or a path below it.
+
+**Item-level values (#1120).** For a localized property, such as a toolbar's `UIName` in
+`org.openoffice.Office.UI.ImpressWindowState`, LibreOffice writes an item whose path names
+the property and whose only child is a `value`, one item per language. Real Impress profiles
+hold them, so the reader accepts that shape: one `value`, in no namespace, alone in its item.
+It is read past unless its path is one a setting reads (above). Any other element under an
+item, a `value` beside other children, or two of them is still STATE_CORRUPT
+(`PROFILE_ELEMENT`).
 
 **Default refuse (#990 round 3).** The gate skips an item only when it positively resolves
 the item's path to another component: the path starts with one `/` and a well-formed
