@@ -374,4 +374,93 @@ describe.runIf(Boolean(OSW) || REQUIRED)("against a fresh OSWorld clone at the p
     expect(patched.calls).toContain("MycoClaudeCodeAgent.from_route_file");
     expect(patched.calls).toContain("myco_wrap_agent");
   });
+
+  it("#1117: the patched run_env_tasks sets up a myco-fleet environment with no AWS variables and imports nothing under desktop_env.providers.aws; on aws it still looks up the AMI", () => {
+    const d = mkdtempSync(join(tmpdir(), "runner-provider-"));
+    dirs.push(d);
+    mkdirSync(join(d, "scripts/python"), { recursive: true });
+    mkdirSync(join(d, "cwd"));
+    copyFileSync(join(root, OSWORLD_HARNESS.agentRunner), join(d, OSWORLD_HARNESS.agentRunner));
+    expect(spawnSync("git", ["apply", PATCH], { cwd: d, encoding: "utf8" }).status).toBe(0);
+    const route = join(d, "route.json");
+    // The launcher's flags (src/benchmark/upstream/launch.ts), parsed by the runner's own config().
+    const flags = (provider: string) => [
+      "--provider_name",
+      provider,
+      "--headless",
+      "--action_space",
+      OSWORLD_HARNESS.actionSpace,
+      "--observation_type",
+      OSWORLD_HARNESS.observationType,
+      "--model",
+      "plumbing",
+      "--max_steps",
+      "50",
+      "--result_dir",
+      join(d, "results"),
+      "--specific_task_id",
+      "ef9d12bd",
+      "--num_envs",
+      "1",
+      "--myco_arm",
+      "gate-before-done",
+      "--myco_run_prefix",
+      "r1-1117",
+      "--myco_model_route",
+      route,
+    ];
+    const setUp = (provider: string) => {
+      const out = spawnSync(
+        "python3",
+        [
+          "-I",
+          "-B",
+          join(ROOT, "test/benchmark/osworld_runner_provider_import_check.py"),
+          join(d, OSWORLD_HARNESS.agentRunner),
+          root,
+          join(ROOT, "src/gate-hooks/osworld"),
+          "--",
+          ...flags(provider),
+        ],
+        // PATH only: no AWS variable reaches the runner, and none is faked.
+        {
+          cwd: join(d, "cwd"),
+          encoding: "utf8",
+          env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        },
+      );
+      expect(out.status, out.stderr).toBe(0);
+      return JSON.parse(out.stdout) as {
+        awsImportAttempts: string[];
+        awsModulesLoaded: string[];
+        dotenvLoaded: boolean;
+        awsEnvPresent: boolean;
+        desktopEnv: { provider_name: string; region: string; snapshot_name: string } | null;
+        agentRoute: string | null;
+        envClosed: boolean;
+        errors: string[];
+      };
+    };
+    const fleet = setUp(MYCO_FLEET.provider);
+    expect(fleet.awsEnvPresent).toBe(false);
+    expect(fleet.awsImportAttempts).toEqual([]);
+    expect(fleet.awsModulesLoaded).toEqual([]);
+    expect(fleet.dotenvLoaded).toBe(false);
+    expect(fleet.errors).toEqual([]);
+    expect(fleet.desktopEnv).toEqual({
+      provider_name: "myco-fleet",
+      region: "us-east-1",
+      snapshot_name: "init_state",
+    });
+    expect(fleet.agentRoute).toBe(route);
+    expect(fleet.envClosed).toBe(true);
+    // Bite: the same harness sees the import on aws, where upstream's AMI lookup is kept.
+    const aws = setUp("aws");
+    expect(aws.awsEnvPresent).toBe(false);
+    expect(aws.awsImportAttempts).toEqual(["desktop_env.providers.aws.manager"]);
+    expect(aws.desktopEnv).toBeNull();
+    expect(aws.errors.join("\n")).toContain(
+      "MYCO_AWS_IMPORT_TRAPPED:desktop_env.providers.aws.manager",
+    );
+  });
 });

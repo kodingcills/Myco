@@ -609,7 +609,7 @@
   "scripts/python/run_multienv_autoglm.py": "546741fab39868569547ae7681a4ace212c725f842fae138a62585c9556b1c95",
   "scripts/python/run_multienv_autoglm_v.py": "04a13cddab8994a6b03f44cfb1acb4147ded617879983f10b9535f4dc7c9e243",
   "scripts/python/run_multienv_aworldguiagent.py": "12365aa3749fd92883b5b369b3f89b1d8d12be516c8d8eaea6529fd5fe06800e",
-  "scripts/python/run_multienv_claude.py": "89f3bf5b7073b37a3c8afe4fdab8247d6bf99b0a3c7118302aa2fb257d2c4070",
+  "scripts/python/run_multienv_claude.py": "b9a76b52896ee4f09ed22472f4b42ef01380f4a9a9e9a4b47ed45bf68a825430",
   "scripts/python/run_multienv_dart_gui.py": "9957f8c8409f6cb8422eae24ab6f80f76872393393fa36b1fdccbe872be0aad2",
   "scripts/python/run_multienv_evocua.py": "c2a667473b07043a981b50be5d76a3e8dfc94414eafb5d309e785c5a6e4a9169",
   "scripts/python/run_multienv_gemini.py": "8770cb8f853e720a896f452d2dda38dd41ef48e0373388fd75cd3308ff55a9e9",
