@@ -575,6 +575,9 @@ describe("watch: passive (changes no file, holds no gate handle)", () => {
       "clip/gif.ts",
       "clip/png-decode.ts",
       "clip/svg-raster.ts",
+      // Issue #1019: the recorded demo frame source (re-draws each frame with render-frame.ts);
+      // extended, never relaxed. Its writer, demo-record.ts, is harness code and not listed.
+      "demo-frames.ts",
     ];
     const writes =
       /(?<!\.)\b(writeFile|writeSync|appendFile|createWriteStream|mkdir|rmSync|rmdir|unlink|rename|truncate|chmod|chown|utimes|copyFile|symlink|link|cp|cpSync|spawn|exec|fork)\w*\s*\(|["']w\+?["']|O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND/;
@@ -618,6 +621,8 @@ describe("watch: passive (changes no file, holds no gate handle)", () => {
             "./gif.ts",
             "./png-decode.ts",
             "./svg-raster.ts",
+            // Issue #1019: demo-frames.ts draws with the passive renderer (scanned above).
+            "./render-frame.ts",
             "../frames.ts",
             "../sanitize-frame.ts",
             "../timeline.ts",

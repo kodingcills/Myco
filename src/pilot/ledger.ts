@@ -205,7 +205,14 @@ export const R1_ATTEMPT_LEDGER_FILE = "attempts.jsonl";
 
 export function loadLedger(path: string): LedgerState {
   if (!existsSync(path)) return { header: null, byTask: new Map(), ends: [], torn: false };
-  const text = readFileSync(path, "utf8");
+  return parseLedger(readFileSync(path, "utf8"), path);
+}
+
+/**
+ * `loadLedger` on text already read (`path` only labels its errors), for a reader that must
+ * parse exactly the bytes it read from one file descriptor (`src/proof/from-pilot.ts`, #851).
+ */
+export function parseLedger(text: string, path: string): LedgerState {
   const torn = text.length > 0 && !text.endsWith("\n");
   const lines = text.split("\n");
   if (lines[lines.length - 1] === "") lines.pop();

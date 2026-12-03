@@ -106,9 +106,45 @@ to a new temporary file in the real directory of the resolved `--out` and rename
 an existing `--out` that is a hard link to an input is replaced, never written through. So
 write bundles and reports to a directory of their own.
 
+**Raced writes (#834).** A write raced by another process ends in a refusal (`PROOF_OUT`, or
+`PROOF_PILOT_OUT` for `export-pilot`), never a raw error: a symlink that is removed or replaced
+between the lookup that finds it and the read of its target makes the path unresolvable
+(refused; an input whose real path was not found then counts as containing every path), and a
+failed exclusive create or rename of the temporary file (a path component gone or changed type,
+an entry already at the temporary name) is refused with a message that names the error code
+only, never a path.
+
+**Raced inputs (#851).** An input directory named by a path is checked as that path resolves at
+the moment of the check, so a link to an input that is absent, or points elsewhere, at that
+moment does not name the directory actually read. `export` and `export-pilot` therefore pin
+their reads: each input file is read from one file descriptor, then its path is resolved again
+and the file found there must be the file read (same device and inode), or the command is
+refused (`PROOF_OUT`, `PROOF_PILOT_OUT`). The real directory of every file read is then an input
+directory fixed for the rest of the command, never resolved again, and the file must still be at
+that real path at every check, so an input directory moved away during the command is refused.
+`export-pilot` also resolves the run directory once: its real path must be an existing directory,
+or the command is refused before any run file is read (a run that is a plain file when it is
+resolved is refused, even if a raced link makes it the real run again later, #1005). It reads
+every run file through that real path, and refuses a run file whose real path is not the path
+it was read by: a directory at that path (the run, or one above it) that was replaced by a link
+after it was resolved sends a read to another directory, and that read is refused (#1005 B6).
+It fixes the run's real directory (pinned by device and inode) and the anchor directory of that
+real path. So no link to an input, changed before, during or after the read, lets `--out` land
+in a directory `export` or `export-pilot` read from. What still holds only as a limit: the
+window after the last check (Limit, above); a file with several hard links counts only under the
+name its path resolves to; and `report` does not pin its reads, so its inputs are covered by
+their paths at the moments those are checked.
+
+**Runbook: leftover temporary files (#834).** The temporary file is named `.<name>.<pid>.tmp`,
+beside `--out`'s resolved target. A refused write can leave it where neither of its paths reaches
+it (Limit, above), which can be an input directory, and the closed-layout readers (the episode
+store, M2 packs) then reject that directory until the file is removed. After a `PROOF_OUT` or
+`PROOF_PILOT_OUT` under a concurrent writer, look for `.*.<pid>.tmp` in the inputs and remove what
+the refused write left.
+
 | Out code | Refused when |
 |---|---|
-| `PROOF_OUT` | `export` or `report`: `--out` is inside an input directory, is a symlink, has a `..` after a symlinked or missing directory, or cannot be resolved (above) |
+| `PROOF_OUT` | `export` or `report`: `--out` is inside an input directory, is a symlink, has a `..` after a symlinked or missing directory, or cannot be resolved (above), or a raced step of the write failed (#834) |
 
 Exit codes: 0 ok, 1 refused, 2 usage. `RUN.json` is a `ProofRunInput` (`src/proof/bundle.ts`)
 written by the harness, never by the agent. `RUN.json` may name `episodeFile`, the attempt's

@@ -77,8 +77,8 @@ because the operator chose it. The reader:
    `<root>-evil/<runId>` beside the root) does not match.
 
 The bytes come from the checked descriptor. Every failure is `uncertain`
-`STATE_UNREADABLE` (or `STATE_MISSING`). Reasons reach the agent, so the reader's reasons
-name paths only relative to the root and carry an errno code (for example
+`STATE_UNREADABLE` (or `STATE_MISSING`). The reader's reasons go to the operator's decision
+log (the agent gets the code's line), and they name paths only relative to the root and carry an errno code (for example
 `open failed: ENOENT`), never Node's error message, which contains the absolute host path.
 
 | Case | Linux | macOS and other non-Linux (no binding) |
@@ -184,10 +184,32 @@ across trials would have to, which is why the API does not allow it: build one g
 trial. `reasons` is for people and may change wording. `reasonCodes` is the stable,
 machine-readable explanation.
 
-### Agent-facing reasons never carry host paths or raw error messages
+### Agent-facing reasons are code-keyed gate text (H-16, H-02)
 
-Everything in a `GateResult` reaches the agent (the MCP tool result's `structuredContent`
-and text, and `check --json`). So no reason carries an absolute host path (the evidence
+Everything in the `GateResult` that `Gate.check` returns reaches the agent (the MCP tool
+result's `structuredContent` and text, `check --json`, and a harness that hands the gate
+to the agent). Its `reasons` are gate-authored text keyed by reason code: one fixed line per
+code in `reasonCodes`, in order (`AGENT_REASON_TEXT` and `agentReasons` in
+`src/gate/reasons.ts`). The one value that varies is the number of unknown request fields
+in `UNKNOWN_FIELD`'s line (`unknown request field(s): 2; allowed: apiVersion, taskId, runId,
+claim`), never their names. The example result above shows the operator's copy; the agent
+reads `["the oracle ran on the persisted state and found the task not done", "your claim was
+recorded; it never changes the verdict"]` for the same codes.
+
+The oracle's own English and the gate's detail go to the operator only, through
+`GateConfig.onDecision` (the CLI's `--audit` log): a target cell's name, the requested
+`newValue` a `verified` reason restates, the collateral cell list, the "could not look"
+detail and `StateCorruptError` text. Both copies carry the same `verdict`, `accepted`,
+`reasonCodes`, evidence refs and corrections. So collateral addresses reach the agent only
+through `corrections`, which are on only when the operator enabled them: with corrections
+off, no agent-facing field names a cell (`test/gate/agent-reasons.test.ts`).
+
+The MCP server's own errors carry fixed text too: `unknown tool` and `method not found`,
+without the caller's value.
+
+### Operator reasons never carry host paths or raw error messages
+
+The operator's copy is path-free as well, because decision logs travel. So no reason carries an absolute host path (the evidence
 root as given, resolved or real; the audit-log path; any other operator path) or a raw
 error message, which can contain one. When something throws, the reason carries only a
 short code: the error's errno-style `code` (`ENOENT`, `EACCES`) if it has one, else its
@@ -201,7 +223,7 @@ ignored, and the message is never used. The gate-level reasons are:
 |---|---|
 | A reader threw or rejected | `could not look: reader threw: EACCES` |
 | The oracle threw | `oracle threw: TypeError` |
-| The decision log could not be written | `decision log write failed: ENOENT` |
+| The decision log could not be written | no operator reason (there is no log to hold one): the agent gets `AUDIT_FAILED`'s line and `onDiagnostic` gets the error |
 | The gate itself errored (defensive; no known path reaches it) | `gate error: Error` |
 | The todo-items store does not parse | `could not look: store does not parse (SyntaxError)` |
 | The file reader failed (#478) | `could not look: r1/.myco-todo.json: open failed: EACCES` |
@@ -217,12 +239,13 @@ error each time one of these happens; it is never shown to the agent, and a thro
 it is ignored. The CLI (`check` and `mcp`) writes each diagnostic to **stderr** as
 `myco-gate: <stage> error (<code>): <message>`. In `mcp` mode stdout is the agent's
 JSON-RPC channel and stderr is the operator's. The decision log (`--audit`) records the
-same path-free result the agent gets.
+operator's path-free copy: the agent's result with the oracle's and the gate's own reasons
+in place of the code-keyed lines.
 
 **Rules for operator code that feeds reasons.** A custom `EvidenceReader`'s failure
-`detail`, a family's `StateCorruptError` message and an oracle's `reasons` are shown to the
-agent verbatim, so they must name paths only relative to the run and must not embed a raw
-error message. A family that wraps a parser error puts it in the `StateCorruptError`'s
+`detail`, a family's `StateCorruptError` message and an oracle's `reasons` are written to the
+operator's decision log verbatim (never to the agent), so they must name paths only
+relative to the run and must not embed a raw error message. A family that wraps a parser error puts it in the `StateCorruptError`'s
 `cause`, which goes to `onDiagnostic`, not to the agent. The shipped reader and families
 follow this; `test/gate/reason-paths.test.ts` pins each case in process and through the
 MCP server.
@@ -264,6 +287,7 @@ MCP server.
 | `calc-record-edit` (version 3) | whole-document check (`src/gate/calc-document.ts`): the saved sheet must equal the pristine fixture with the edit applied | the saved sheet as CSV, or with `"persistedFormat": "xlsx"` the saved workbook itself (state file `*.xlsx`; [Reading xlsx](#reading-xlsx-tif-274-prerequisite)) | `{ "fixtureSeed", "rowKey", "column", "newValue" }`, plus optionally `"persistedFormat"` (`"csv"`, the default, or `"xlsx"`) and `"fixtureFile"` and `"fixtureSha256"` (both or neither; see *Sealed fixture*) |
 | `calc-multi-step` (version 1) | per-checkpoint whole-document checks (TIF-270) | the saved sheet as CSV | `{ "fixtureSeed", "steps": [ { "rowKey", "column", "newValue" }, … ] }` (2-10 steps) |
 | `cross-app-steps` (version 1) | per-step checkpoints over a multi-app task (PDF -> Calc -> Writer; capability track P, `src/gate/cross-app.ts`), each from that step's own snapshot of every document | several files: `step-<k>/sheet.csv` and `step-<k>/report.txt` per step, `end/sheet.csv` (the `stateFile`) and `end/report.txt`, plus the sealed `source.pdf` | `{ "fixtureSeed", "source": { "file", "sha256" }, "reportTitle", "steps": [ { "app": "calc" \| "writer", "edits": [ { "rowKey", "column", "newValue" }, … ] }, … ] }`; see [cross-app.md](cross-app.md) |
+| `libreoffice-profile` (version 1) | LibreOffice settings in the persisted user profile (`src/gate/lo-profile.ts`; #956, the arm (b) oracle of the public OSWorld R1 path): every setting must hold; one that provably differs is refuted; anything the gate cannot judge is `uncertain` | the guest's `registrymodifications.xcu`, captured into the run's evidence (`osworld/libreoffice/registrymodifications.xcu` in `src/gate/osworld-tasks.json`) | `{ "settings": [ { "path", "prop", "type": "boolean" \| "int", "value", "default"? }, … ] }` (1-16); see [gate-hook.md](../benchmark/upstream/gate-hook.md#the-gates-oracle-956) |
 
 A family may read more than one persisted file (`OracleFamily.stateFiles`, capability track P):
 the registry records the list (`GateTask.stateFiles`, `stateFile` first), and the gate reads
@@ -282,7 +306,8 @@ column added, a row deleted, a date saved as a serial number) is `refuted` with
 expected sheet is regenerated on the host from `fixtureSeed` (`src/tasks/fixture.ts`),
 unless the spec names a sealed fixture (below); the gate reuses nothing from the independent grader in `src/benchmark/grade/`
 (`test/gate/calc-multistep.test.ts` walks the gate's import graph, and
-`test/benchmark/independence.test.ts` walks the grader's). Refuted reasons name cells
+`test/benchmark/independence.test.ts` walks the grader's). Refuted operator reasons (the
+decision log; the agent gets code-keyed lines) name cells
 (`B5, D7`), never a cell value: neither a fixture value nor the requested new value (a
 `verified` reason may restate the requested value, which the agent was given). Version 1 checked the target cell only and returned
 `uncertain` for an absent target; version 2 refutes, because the gate reads the whole
@@ -323,8 +348,8 @@ real LibreOffice workbook of a seed's fixture (`pristine.lo.xlsx`): its cell mod
 cell for cell, and the four LibreOffice workbooks judged against it as a sealed fixture get
 the grader's outcome on the CSV and the same verdict as with the CSV sealed. The pristine
 reading is text only, so it never decides a stored kind: a number the sealed workbook itself
-stores in a text column is still refused on the saved side (`XLSX_NUMBER_DOMAIN`). See
-`test/gate/xlsx-sealed-domain.test.ts`.
+stores in a text column is still judged on the saved side, by the column's type, and refuted
+there (`DOCUMENT_COLLATERAL` at that cell; #581). See `test/gate/xlsx-sealed-domain.test.ts`.
 
 *Row structure is exact.* The gate parses the saved CSV strictly (`parseDocument` in
 `src/gate/calc-document.ts`), not with the M1 reader, which drops empty lines before
@@ -385,10 +410,12 @@ the stored value is exactly the value the text denotes:
 | number, General or `@` format | shortest round-trip decimal: `451` |
 | number, fixed format (`0`, `0.00`, `#,##0.00`, optionally `$`) | `$` if the format carries it, then the value at the format's decimals: `$45678.90`, `4242.00`; only if the value is exact at those decimals. Thousands grouping is display only |
 | number, date format (any day order) | the ISO day `YYYY-MM-DD`, in the workbook's 1900 or 1904 date system |
-| a date serial no real day has (below 1 in the 1900 system, below 0 in the 1904 system; serial 60 = the phantom 1900-02-29; past 9999-12-31) | the impossible-date marker: equals no expected cell, so `refuted` (R1's impossible-date rule; on the CSV path an impossible date is text that equals nothing) |
+| a date-styled serial in an ambiguous range, where LibreOffice and Excel do not agree on the day: every 1900 serial up to 60 (LibreOffice: serial 1 is 1899-12-31, 60 is 1900-02-28, serials below 1 are days; Excel: serial 1 is 1900-01-01, 60 is the phantom 1900-02-29, below 1 no day) and every negative 1904 serial (a day in LibreOffice, none in Excel); a time of day counts by its day | never converted to a day (lead ruling 2 on #961, which also answers #925 item 2): an ambiguous-date marker carrying the workbook's date system and the raw serial. It equals only the same serial in the same system, which only a sealed xlsx fixture's own cell can hold. A match is still compared by its column's type, like every stored number, and passes only where the grader can match it (`cellMatches`): a whole 1900 serial from 1 to 59 in a date column, the one case where the grader has a day for it. Elsewhere a match never verifies: in a text, key, integer or currency column it is a typed mismatch, refuted at its cell; under a header the schema does not know it is not judged (`uncertain` `XLSX_NUMBER_DOMAIN`); in a date column with no grader day (1900 serial 60, 1900 serials below 1, a time of day, negative 1904 serials) it fails closed, `uncertain` `XLSX_AMBIGUOUS_DATE_RANGE`. Any other difference (an ISO day expected, another serial, the other date system) is never read as a day: a document that would otherwise verify is `uncertain` `XLSX_AMBIGUOUS_DATE_RANGE`, and a document refuted elsewhere (a typed mismatch of the same cell included) stays refuted and also names the cells in an `XLSX_AMBIGUOUS_DATE_RANGE:` reason line. 1900 serial 61 and 1904 serial 0 are outside the ranges |
+| a date serial no real day has (past 9999-12-31) | the impossible-date marker: equals no expected cell, so `refuted` (R1's impossible-date rule; on the CSV path an impossible date is text that equals nothing). Until #961 this row also held 1900 serials below 1 and serial 60 and negative 1904 serials; those are now the ambiguous-date row above |
 | date with a time of day; boolean; error value; percent, scientific, fraction, time, literal-text or non-dollar currency format; a value not exact at its format's decimals | a marker that equals no expected cell: `refuted` |
 | 1904 serial 0, date-styled: 1904-01-01 in Excel and LibreOffice, a real day the independent grader denies (its bound is serial `>= 1` in both systems) | the ISO day `1904-01-01`, but a real day the gate does not judge: a document that would otherwise verify is `uncertain` `XLSX_DATE_DOMAIN` instead, never refuted as no day (round-1 verdict 7206609374, D1). A document the text comparison refutes stays refuted; with a time of day, the date-with-time marker |
-| a number in a column whose type does not accept it (a text or key column; in an integer column, not digits or date-styled; in a date column, not a date-styled real day; in a currency column, not a `$` amount) | the rendered text as above, but a document that would otherwise verify is `uncertain` `XLSX_NUMBER_DOMAIN` instead: the independent grader compares a stored number by column type and fails it. A document the text comparison refutes stays refuted |
+| a number in a column whose type does not accept it (a text or key column; in an integer column, not digits or date-styled; in a date column, not a date-styled real day; in a currency column, not a `$` amount) | the rendered text as above, with its stored kind; the comparison is column-type-aware (#581, `judgeNumbers` in `calc-document.ts`), so the cell differs from the expected one even where its text matches, exactly as the independent grader's typed comparison fails it: `refuted` (`TARGET_MISMATCH` in the target, `DOCUMENT_COLLATERAL` elsewhere). The column's type is the fixture schema's for the column's header; nothing else |
+| a number in a column whose header the fixture schema does not know (a sealed fixture's own header name, whatever the column's position; or no header) | not judged (fail closed): a document that would otherwise verify is `uncertain` `XLSX_NUMBER_DOMAIN` instead. A document refuted elsewhere stays refuted |
 | a formula (any cell) | a formula marker carrying the formula and its cached value: it equals no literal, so a formula where the pristine fixture holds a literal is `refuted` (`TARGET_MISMATCH` in the target, `DOCUMENT_COLLATERAL` elsewhere), whatever its cached value; a sealed xlsx fixture's own formula cell saved unchanged equals itself. Formulas are never evaluated. With no cached value: `uncertain` `XLSX_FORMULA_UNCACHED` |
 
 Markers begin with U+0000 and a line feed, which no expected cell can hold (XML 1.0 cannot
@@ -408,7 +435,8 @@ pre-scan. That property is TESTED, over those workbooks, round 1's decoy shapes
 the 6,400 variants of `test/gate/xlsx-differential.test.ts`, the value-domain tests
 (`test/gate/xlsx-value-domain.test.ts`) and the sealed-fixture domain tests
 (`test/gate/xlsx-sealed-domain.test.ts`: a stored number off the target row, a header the
-schema does not know, 1904-01-01 in a non-target cell); it is not proved for every
+schema does not know over a text column and over the date column, 1904-01-01 in a
+non-target cell); it is not proved for every
 input. An earlier version of this section said "with no exception": round 1 of the
 gate-integrity PR found six shapes (decoys nested inside elements the reader skipped, and a
 decoy archive in the EOCD comment) that the gate verified and the grader failed, and round 2
@@ -419,8 +447,15 @@ them. #550's round 3 found two more, in value semantics: a stored number whose r
 equals the expected text in a column whose type does not accept a number (the grader
 compares by column type), and 1904 serial 0, which the gate verified as 1904-01-01 while the
 grader's `serial >= 1` bound denies it. The `XLSX_NUMBER_DOMAIN` and `XLSX_DATE_DOMAIN`
-refusals close them: 1904 serial 0 is a real day, so the gate refuses it rather than refuting
-it.
+refusals closed them: 1904 serial 0 is a real day, so the gate refuses it rather than refuting
+it. #581 then replaced the number refusal with a column-type-aware comparison: a number in a
+column of known type that does not accept it is refuted at its cell, and `XLSX_NUMBER_DOMAIN`
+is left for a number whose column type the gate does not know. That refusal never stood in
+front of a grader pass (each refused cell's text equalled the expected text, and for such a
+cell the reader's domain lacks the column's type exactly when the grader fails it), so the
+comparison moves `uncertain` to `refuted` and verifies nothing new. The cell model is
+unchanged: a number the grader accepts whose rendered text is not the expected text (the
+display-format differences listed under "Known differences") is still refuted.
 
 *Raw-byte pre-scan and fixed part names (replaces #503, round 3 D8).* Before any XML is
 parsed, every entry must be one of LibreOffice's fixed part names and every part's bytes must
@@ -554,13 +589,15 @@ fails if a code is added to `XlsxErrorCode` without one):
 | a formula with no cached value | `XLSX_FORMULA_UNCACHED` |
 | a cell style index that is not a canonical number (`s="00"`) or is past `cellXfs`, a `numFmt` without a code or an integer id, an `xf` whose `numFmtId` is not a number | `XLSX_STYLE_MALFORMED` |
 | an unknown built-in number format; a style whose date-ness depends on the section read (round 3, T2: `General;d`, `0;[Red]yyyy`: a day or year token outside the first section, or a first-section date the whole code does not carry) | `XLSX_NUMFMT_UNSUPPORTED` |
-| calc-record-edit only, on a document whose every cell's text matches: a stored number in a column whose type does not accept it (#550 round 3, D3: `name := 4242` stored as a number; `qty := 4242.5`; `salary := 36965.5` in General; `joined := 45000` not date-styled). Raised by the family (`numberDomainRefusal`), not the reader | `XLSX_NUMBER_DOMAIN` |
+| calc-record-edit only, on a document where every cell the gate can judge matches: a stored number in a column whose header the fixture schema does not know, so it has no type to be compared in (a sealed fixture's `label` over column B, or `when` over the schema's date column D). Raised by the family (`judgeNumbers`' unjudged cells), not the reader. Until #581 it was also raised for a number in a known column whose type does not accept it (#550 round 3, D3: `name := 4242` stored as a number; `qty := 4242.5`; `salary := 36965.5` in General; `joined := 45000` not date-styled); those are now `refuted` at the cell | `XLSX_NUMBER_DOMAIN` |
+| calc-record-edit only, on a document where every other cell matches: a cell that differs where the saved or the expected cell is a date-styled serial in an ambiguous range (1900 serials up to 60, negative 1904 serials), so not exactly the expected raw serial in the expected date system (lead ruling 2 on #961); or a date-column cell that matches exactly but holds a serial the grader has no day for (1900 serial 60, 1900 serials below 1, a time of day, negative 1904 serials). Reported ahead of `XLSX_DATE_DOMAIN` and `XLSX_NUMBER_DOMAIN`, which refuse cells that match. Raised by the family (`diffSavedDocument`'s ambiguous cells) | `XLSX_AMBIGUOUS_DATE_RANGE` |
 | calc-record-edit only, on a document whose every cell's text matches: a date-styled 1904 serial 0 (1904-01-01, a real day the grader's `serial >= 1` bound denies; round-1 verdict 7206609374, D1). Raised by the family from the reader's `ungradedDates` | `XLSX_DATE_DOMAIN` |
 
 `XLSX_NUMBER_DOMAIN` and `XLSX_DATE_DOMAIN` are reported only on the verify path, for a
-document whose every cell's text matches. A document that is both text-mismatched and out of
-domain is `refuted` with its text reason (`TARGET_MISMATCH`, `DOCUMENT_COLLATERAL`), never
-with a domain code, so R1's evidence rules decide it. Do not read the absence of a domain
+document where every cell the gate can judge matches. A document that is also mismatched
+(by text, or since #581 by a stored number's column type) is `refuted` with its mismatch
+reason (`TARGET_MISMATCH`, `DOCUMENT_COLLATERAL`; a cell mismatched both ways is listed
+once), never with a domain code, so R1's evidence rules decide it. Do not read the absence of a domain
 code on a refuted document as "every number is in domain". Pinned by
 `test/gate/xlsx-sealed-domain.test.ts` ("a refuted document keeps its text reason").
 
@@ -583,17 +620,32 @@ never verifies a workbook the grader fails):
   writes them as `&#9;` / `&#10;`); the grader decodes them.
 - An integer target in a fixed-decimals cell (`4242` with format `0.00`) renders as
   `4242.00`, which is not the requested text, so it is refuted (`TARGET_MISMATCH`); the
-  grader compares the number and passes it.
+  grader compares the number and passes it. This stays (lead ruling 1 on #961): the gate
+  never compares a stored number by value alone. Value-only comparison is allowed only for
+  a column the task's oracle spec explicitly marks untyped, never chosen by the agent; no
+  oracle spec has such a marking, so no column is compared that way. Pinned by
+  `test/gate/xlsx-date-range.test.ts` (with a `$` amount stored as a General number, and a
+  request that tries to mark a column untyped).
 - openpyxl writes every formula with an empty cache (`<f>…</f><v></v>`). An empty cache is a
   cached empty value, not a missing one, so such a cell is refuted (`TARGET_MISMATCH` or
   `DOCUMENT_COLLATERAL`), not `uncertain` `XLSX_FORMULA_UNCACHED`. That code is for a formula
   with no `<v>` at all.
-- LibreOffice writes `workbookPr dateCompatibility="false"`. The gate ignores it and reads
-  serials in the 1900 system with the phantom 1900-02-29, as the grader does (serial 59 is
-  1900-02-28 on both). An app that honours the flag may show serials below 61 (before
-  1900-03-01) one day apart. That is reachable only if a task asks for a date before
-  1900-03-01; no fixture or fc-v1 task does (fixture dates start in 2020). Listed under TO
-  FILE.
+- LibreOffice writes `workbookPr dateCompatibility="false"`, and shows 1900 serials up to
+  60 one day apart from Excel (and days for 1900 serials below 1 and negative 1904 serials,
+  which Excel does not have). The gate converts none of these serials to a day (lead ruling
+  2 on #961): it compares the raw serial and the date system exactly, and the column's type
+  as for every stored number. A document with such a cell verifies only where a sealed xlsx
+  fixture holds the same serial in the same system, in a date column, and the serial is a
+  whole 1900 serial from 1 to 59 (the grader's only day in these ranges). Otherwise it is
+  refuted (a typed mismatch) or `uncertain` (`XLSX_AMBIGUOUS_DATE_RANGE`, or
+  `XLSX_NUMBER_DOMAIN` under an unknown header). The grader converts these serials the Excel
+  way (serial 59 is 1900-02-28), so where a task asks for 1900-02-28 and the workbook holds
+  serial 59, the grader passes and the gate refuses. Pinned in `test/gate/xlsx-date-range.test.ts`
+  ("round-1 verdict D1"), with the grader run on every case: the gate verifies none that the
+  grader fails on every fixture text. One limit stays: the gate cannot see the fixture CSV,
+  so a sealed xlsx fixture holding 1900 serial 1 to 59 in a date column verifies whichever
+  day that CSV names, exactly as before #961 (the grader passes only Excel's day). No fixture
+  or fc-v1 task holds a date before 1900-03-01 (fixture dates start in 2020).
 - Cell or string structure outside the accepted shapes is `uncertain`; the grader reads some
   of it (c01 and c02, an `inlineStr` cell with a stray `<v>`, pass there).
 - Column types come from two sources. The gate types a column from the fixture schema
@@ -601,9 +653,15 @@ never verifies a workbook the grader fails):
   fc-v1 they agree: every task's `columnTypes` is the schema and every fixture's header row
   is the schema's names, for the built task set and the committed bundle
   (`test/gate/xlsx-sealed-domain.test.ts`). A sealed fixture may name a header the schema
-  does not know. The gate treats it as text whatever `columnTypes` says, so a stored number
-  under it is `uncertain` `XLSX_NUMBER_DOMAIN`, even where `columnTypes` types the header as
-  integer and the grader passes. (With no type for the header, the grader is `ungradable`.)
+  does not know. The gate does not judge a stored number under it, whatever `columnTypes`
+  says and whatever the column's position, so the document is `uncertain`
+  `XLSX_NUMBER_DOMAIN`, even where `columnTypes` types the header as integer or date and the
+  grader passes. (With no type for the header, the grader is `ungradable`.)
+- A number in a column whose known type does not accept it is refuted at its cell (#581),
+  as the grader fails it. Where a non-fc-v1 task's `columnTypes` gave a schema header
+  another type than the schema's, the gate would still compare by the schema's, so it could
+  refute what that grader passes (never verify what it fails). For fc-v1 the two are pinned
+  equal (above).
 
 The built-in tasks are `myco-run`'s `df-s01` (clean, verifies) and `df-s02` (the app
 silently drops `BUG` items while its status line says "saved 4"; refutes). Their state
@@ -818,8 +876,10 @@ verified checkpoints. Anything else is `uncertain` `ORACLE_INVALID_OUTPUT`.
 
 **What the agent can and cannot do.** The agent's request is unchanged: `taskId`, `runId`,
 `claim`. It cannot send steps, values, a checkpoint number or a verdict
-(`ORACLE_INPUT_REJECTED`). It sees per-checkpoint verdicts and the cell refs that are wrong;
-refuted reasons carry no cell value (neither a fixture value nor the requested one).
+(`ORACLE_INPUT_REJECTED`). It sees per-checkpoint verdicts and reason codes; the cell refs
+that are wrong are in the operator's reasons, and reach the agent only as `corrections`
+with corrections on. Refuted reasons carry no cell value (neither a fixture value nor the
+requested one).
 
 **One retry** (`src/gate/multistep.ts`, `runMultiStepTrial`). The harness, never the agent:
 
@@ -956,8 +1016,7 @@ or vault and receipt details.
 
 **Collateral addresses are safe; collateral values are not.** An address says "your save
 changed this cell", not what belongs there. The agent can see that cell in the app; the
-address is already in the agent-facing `DOCUMENT_COLLATERAL` reason (TIF-270 round 2), so the
-correction adds no information; and without the pristine value an address cannot be turned
+address names a change the agent made itself; and without the pristine value an address cannot be turned
 into a passing document except by undoing the change in the app (or by the harness's
 checkpoint restore on the retry). The pristine value would let an agent rebuild the expected
 document without doing the task, so it is never included; the agent's own value there is
