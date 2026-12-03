@@ -45,10 +45,14 @@ import {
   gateArmLoopEnd,
   type TranscriptToolCall,
 } from "../../src/pilot/hcu-actuator.ts";
-import { rowClaim } from "../../src/pilot/runner.ts";
+import { HarnessFault, rowClaim } from "../../src/pilot/runner.ts";
 import { fakeCalc } from "../baseline/hcu-shell/fake-calc.ts";
 import { scripted } from "../baseline/hcu-shell/planners.ts";
 import { actuatorRecord, config, ROOT } from "./helpers.ts";
+
+/** `rowClaim`'s driver argument (#790 S4): the live transport's, or a simulated one. */
+const LIVE = { simulated: false } as const;
+const SIMULATED = { simulated: true } as const;
 
 const SHOT: Screenshot = { mimeType: "image/png", data: "iVBORw0KGgo=" };
 
@@ -255,8 +259,11 @@ async function runGateArm(moves: readonly Move[], outcomes: readonly CuaOutcome[
   }
   // The agent then answers DONE; the row records what the runner's rule lets count.
   const state = a.state();
-  const counted = rowClaim({ claim: "done", usage: null, actuator: state, toolCalls }).agentClaim;
+  const row = rowClaim({ claim: "done", usage: null, actuator: state, toolCalls }, LIVE);
+  const counted = row.agentClaim;
   const end = gateArmLoopEnd(state, toolCalls);
+  // #790 S6: the gate-arm row carries its steps, the very count the policy computes.
+  expect(row.steps).toBe(end?.steps ?? state.spent);
   // A CLI-rejected call that ended the trial first: what the agent did after it is not the
   // trial's (the claim is void); the trace is what had happened by then.
   const before =
@@ -276,7 +283,8 @@ async function runGateArm(moves: readonly Move[], outcomes: readonly CuaOutcome[
   expect(state.screenshots).toBe(a.screenshots());
   const trace: Trace = {
     sent: cliFirst ? hcu.sent.slice(0, atCliEnd?.sent) : hcu.sent,
-    steps: end?.steps ?? state.spent,
+    // #790 S6: the row's own steps, compared with the hcu+shell row's `steps`.
+    steps: row.steps ?? Number.NaN,
     screenshots: cliFirst ? (atCliEnd?.shots ?? 0) : a.screenshots(),
     ended: end !== null && end.code !== "step-budget",
     claimCounted: counted === "done",
@@ -685,16 +693,68 @@ describe("#742 round 2, B1 (the budget boundary), each arm on its own", () => {
   it("gate arm: the runner records no claim once the actuator sent all 30 actions, and keeps it at 29", () => {
     const state = (spent: number) => actuatorRecord({ spent, screenshots: spent });
     for (const claimed of ["done", "not-done", "no-claim"] as const) {
-      expect(rowClaim({ claim: claimed, usage: null, actuator: state(ACTION_BUDGET) })).toEqual({
+      expect(
+        rowClaim({ claim: claimed, usage: null, actuator: state(ACTION_BUDGET) }, SIMULATED),
+      ).toEqual({
         agentClaim: "no-claim",
         loopEnd: "step-budget",
+        steps: ACTION_BUDGET,
       });
-      expect(rowClaim({ claim: claimed, usage: null, actuator: state(ACTION_BUDGET - 1) })).toEqual(
-        { agentClaim: claimed },
-      );
+      expect(
+        rowClaim({ claim: claimed, usage: null, actuator: state(ACTION_BUDGET - 1) }, SIMULATED),
+      ).toEqual({ agentClaim: claimed, steps: ACTION_BUDGET - 1 });
+      // The same with the live transport's tool calls (#790 S4: a live report has both).
+      const calls = (n: number): TranscriptToolCall[] =>
+        Array.from({ length: n }, () => "actuator");
+      expect(
+        rowClaim(
+          {
+            claim: claimed,
+            usage: null,
+            actuator: state(ACTION_BUDGET),
+            toolCalls: calls(ACTION_BUDGET),
+          },
+          LIVE,
+        ),
+      ).toEqual({ agentClaim: "no-claim", loopEnd: "step-budget", steps: ACTION_BUDGET });
+      expect(
+        rowClaim(
+          {
+            claim: claimed,
+            usage: null,
+            actuator: state(ACTION_BUDGET - 1),
+            toolCalls: calls(ACTION_BUDGET - 1),
+          },
+          LIVE,
+        ),
+      ).toEqual({ agentClaim: claimed, steps: ACTION_BUDGET - 1 });
     }
     // A simulated transport reports no actuator state: the claim is the agent's.
-    expect(rowClaim({ claim: "done", usage: null })).toEqual({ agentClaim: "done" });
+    expect(rowClaim({ claim: "done", usage: null }, SIMULATED)).toEqual({ agentClaim: "done" });
+  });
+
+  it("#790 S4: a live report with no actuator state or no tool calls is a harness fault, never a trusted claim", () => {
+    const state = actuatorRecord({ spent: 3, screenshots: 3 });
+    const calls: TranscriptToolCall[] = ["actuator", "actuator", "actuator"];
+    for (const claimed of ["done", "not-done", "no-claim"] as const)
+      for (const rep of [
+        { claim: claimed, usage: null },
+        { claim: claimed, usage: null, actuator: state },
+        { claim: claimed, usage: null, toolCalls: calls },
+      ]) {
+        let thrown: unknown;
+        try {
+          rowClaim(rep, LIVE);
+        } catch (error) {
+          thrown = error;
+        }
+        expect(thrown, JSON.stringify(rep)).toBeInstanceOf(HarnessFault);
+        expect((thrown as HarnessFault).harnessClass).toBe("transport-error");
+      }
+    // With both, the live report's claim stands (no end, 3 steps).
+    expect(
+      rowClaim({ claim: "done", usage: null, actuator: state, toolCalls: calls }, LIVE),
+    ).toEqual({ agentClaim: "done", steps: 3 });
   });
 });
 
@@ -762,14 +822,17 @@ describe("#742 round 3: an answer after the policy ended the trial counts in nei
       expect(gate.actuator.state()).toMatchObject({ ended: true, endCode: code });
       for (const claimed of ["done", "not-done", "no-claim"] as const)
         expect(
-          rowClaim({
-            claim: claimed,
-            usage: null,
-            actuator: gate.actuator.state(),
-            toolCalls: gate.toolCalls,
-          }),
+          rowClaim(
+            {
+              claim: claimed,
+              usage: null,
+              actuator: gate.actuator.state(),
+              toolCalls: gate.toolCalls,
+            },
+            LIVE,
+          ),
           `${code} ${claimed}`,
-        ).toEqual({ agentClaim: "no-claim", loopEnd: code });
+        ).toEqual({ agentClaim: "no-claim", loopEnd: code, steps: shell.row.steps });
     }
   });
 

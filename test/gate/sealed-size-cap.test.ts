@@ -20,7 +20,7 @@ import {
 import { createSealedGate, gateGroundTruth } from "../../src/gate/sealed.ts";
 import { builtinTasks } from "../../src/gate/tasks.ts";
 import { newVaultKey, VerdictVault } from "../../src/integrity/vault.ts";
-import { todoStore, writeState } from "./helpers.ts";
+import { operatorCopy, todoStore, writeState } from "./helpers.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const ORACLE_SOURCES = ["src/gate/families.ts", "src/discovery/s0-sequence.ts"].map((rel) =>
@@ -66,7 +66,11 @@ function sealedGateWith(runId: string, bytes: Buffer) {
   });
   vault.markAgentStopped(runId);
   vault.capture(runId, { [`persisted/${task.stateFile}`]: bytes });
-  return createSealedGate({ tasks, vault, binding: { runId, receipt }, taskId: TASK });
+  // The operator's copy; the agent's is checked to be its code-keyed projection (H-16).
+  return operatorCopy(
+    { tasks, vault, binding: { runId, receipt }, taskId: TASK },
+    createSealedGate,
+  );
 }
 
 describe("sealed reader: STATE_FILE_LIMIT (H-06)", () => {

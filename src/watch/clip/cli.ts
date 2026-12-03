@@ -3,7 +3,8 @@
  * recorded run's frame span, and refuse to verify a clip that has no sidecar.
  *
  *   myco clip export --run <runId> --task <taskId> --from <i> --to <j> --decision-log <file>
- *                    (--frames <dir> | --sealed-capture <vaultRoot>) --out <path.gif>
+ *                    (--frames <dir> | --sealed-capture <vaultRoot> | --demo-frames <replayDir>)
+ *                    --out <path.gif>
  *                    [--width <px>] [--identity-file <file>] [--user-file <file>] [--json]
  *   myco clip verify <clip.gif> --sidecar <clip.myco.json> --decision-log <file> [--json]
  *
@@ -30,6 +31,7 @@ import { isSafeId } from "../../gate/api.ts";
 import { ProofExportError } from "../../proof/bundle.ts";
 import { guardWithHost, readIdentityLines } from "../../proof/identity.ts";
 import { assertOutOutside, fileRoots, resolveOut } from "../../proof/safe-out.ts";
+import { recordedDemoFrameSource } from "../demo-frames.ts";
 import { directoryFrameSource, isAbsent, readRegular } from "../frames.ts";
 import { MOCK_BAND } from "../run-trust.ts";
 import { hostNeedles } from "../sanitize-frame.ts";
@@ -53,10 +55,13 @@ export const EXIT_USAGE = 3;
 
 export const CLIP_USAGE = `usage:
   myco clip export --run <runId> --task <taskId> --from <i> --to <j> --decision-log <file>
-                   (--frames <dir> | --sealed-capture <vaultRoot>) --out <path.gif>
-                   [--width <px>] [--identity-file <file>] [--user-file <file>] [--json]
+                   (--frames <dir> | --sealed-capture <vaultRoot> | --demo-frames <replayDir>)
+                   --out <path.gif> [--width <px>] [--identity-file <file>] [--user-file <file>]
+                   [--json]
   myco clip verify <clip.gif> --sidecar <clip.myco.json> --decision-log <file> [--json]
 
+--demo-frames is a recorded mock demo's <out>/replay (myco-gate demo, myco watch --demo):
+each frame is re-drawn here and used only when it equals the recorded SVG.
 export writes one MOCK-watermarked preview GIF to --out (never overwritten) and nothing else.
 verify refuses a clip without a sidecar (CLIP_NO_SIDECAR); a mock preview never has one.
 exit: 0 exported, 1 refused (a CLIP_* code), ${EXIT_USAGE} usage
@@ -71,6 +76,7 @@ export const EXPORT_FLAGS: readonly string[] = [
   "--decision-log",
   "--frames",
   "--sealed-capture",
+  "--demo-frames",
   "--out",
   "--width",
   "--identity-file",
@@ -203,9 +209,10 @@ function runExport(
   const out = need("--out");
   const framesDir = values.get("--frames");
   const sealed = values.get("--sealed-capture");
-  if ((framesDir === undefined) === (sealed === undefined))
-    throw new UsageError("give --frames or --sealed-capture (exactly one)");
-  const frameRoot = (framesDir ?? sealed) as string;
+  const demoFrames = values.get("--demo-frames");
+  if ([framesDir, sealed, demoFrames].filter((v) => v !== undefined).length !== 1)
+    throw new UsageError("give --frames, --sealed-capture or --demo-frames (exactly one)");
+  const frameRoot = (framesDir ?? sealed ?? demoFrames) as string;
   const identityFiles = [values.get("--identity-file"), values.get("--user-file")].filter(
     (p): p is string => p !== undefined,
   );
@@ -225,11 +232,16 @@ function runExport(
     return refuseIdentity(io, json);
   }
   const guard = guardWithHost({ names, homes: [] });
-  const source = directoryFrameSource(
-    frameRoot,
-    framesDir !== undefined ? "per-run" : "sealed",
-    new Set([runId]),
-  );
+  // A recorded mock demo's frames are re-drawn in this process and used only when they equal
+  // the recorded SVG (`demo-frames.ts`, issue #1019); the other two layouts are PNG files.
+  const source =
+    demoFrames !== undefined
+      ? recordedDemoFrameSource(frameRoot, new Set([runId]))
+      : directoryFrameSource(
+          frameRoot,
+          framesDir !== undefined ? "per-run" : "sealed",
+          new Set([runId]),
+        );
   const manifestPath = source.timelineFile?.(runId) ?? null;
   // As the watch view reads a run's own log: a missing log is an empty one; anything at the path
   // that is not a readable regular file (a symlink, a FIFO, a directory) is never read as empty.

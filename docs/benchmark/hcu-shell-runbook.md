@@ -150,7 +150,12 @@ ledger (`ledger.jsonl`, fsync'd appends) and in `progress.json`. Fix the cause, 
 the same command with `--resume`. Decided trials are kept, exhausted trials stay closed, and
 the other trials run again. A halt spends no attempt, so the trial it stopped re-runs on
 resume. A resume under a different plan, or in a run directory of the other mode (simulated
-or live), is refused.
+or live), is refused. A ledger line torn by a crash mid-append is dropped on read (a
+complete record that lacks only its newline is kept), and the next append first closes it,
+once, with a `torn-previous-line` marker, so later resumes still read the ledger. Any other
+line that is not JSON refuses the resume with `ledger-corrupt`. That includes a second crash
+inside the closing write itself: the run then stops with `ledger-corrupt` and the ledger
+needs a hand repair before `--resume`.
 
 The repeat-failure rule survives `--resume`. Each failure's signature (its code) is in the
 ledger, and a resumed run starts from the last one, unless a decided trial came after it. A
@@ -161,7 +166,7 @@ resume that hits the same failure again aborts after that one attempt.
 | `planner-auth` | 5 | The CLI reported an authentication fault (a lost or refused login). | Log in again (`/login`, subscription account), run the probe, then `--resume`. |
 | `planner-billing` | 5 | Credit, billing or quota (`billing_error`, HTTP 402, "Credit balance is too low", "out of extra usage", "Payment required"). | Fix the subscription account. Do not switch to an API key. Then `--resume`. |
 | `planner-usage-limit` | 7 | The subscription's own usage quota ("usage limit reached", "5-hour limit", "Weekly limit reached", "resets at ..."), on stderr, on plain (non-JSON) stdout, in an error result, or as a clean result with no parseable decision. A clean result that carries a valid decision is never reclassified. No retry, no attempt spent, no row; the report below goes to stderr, the log and `live-status.json` `lastLog`. | **Report it to the lead.** Do not resume until the lead decides when the run continues. |
-| `planner-api-key-path` | 5 | The CLI authenticated with an API credential (any message's `apiKeySource` is not `none`), for example from a settings file or an `apiKeyHelper`. | Remove that credential so that `claude` uses the subscription. The planner already runs with `--setting-sources ""`; check the host's managed settings. |
+| `planner-api-key-path` | 5 | The CLI authenticated with an API credential (any message's `apiKeySource` is not `none`, or, when the stream does not parse, any readable `"apiKeySource"` value other than `"none"` in the raw stdout), for example from a settings file or an `apiKeyHelper`. | Remove that credential so that `claude` uses the subscription. The planner already runs with `--setting-sources ""`; check the host's managed settings. |
 | `planner-auth-source-unknown` | 5 | The CLI did not report how it authenticated. | Fail-closed. A CLI upgrade that changed its init event needs a reviewed code change, not a workaround. |
 | `planner-model-mismatch` | 5 | The CLI ran a model other than the plan's. | Check the CLI version and plan access. |
 | `planner-fault-unknown` | 5 | A fault class this planner does not know. Every class halts unless it is on the explicit per-trial list. | Needs a reviewed code change. |

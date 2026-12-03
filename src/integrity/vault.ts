@@ -75,6 +75,14 @@ export type IntegrityViolationCode =
   | "captured-file-not-regular"
   | "captured-file-writable"
   | "captured-file-hash"
+  // Checkpointed mid-run capture (#588, demo spec §1.4): a checkpoint manifest that is
+  // missing, unsigned, bound elsewhere or not the one the stop marker recorded, and its files.
+  | "checkpoint-missing"
+  | "checkpoint-signature"
+  | "checkpoint-file-missing"
+  | "checkpoint-file-not-regular"
+  | "checkpoint-file-writable"
+  | "checkpoint-file-hash"
   | "unexpected-file";
 
 export interface IntegrityViolation {
@@ -149,7 +157,47 @@ interface StopManifest {
   runId: string;
   stoppedAt: string;
   sealDigest: string;
+  /**
+   * #588: sha256 of each checkpoint manifest taken before the stop, in `k` order. Written only
+   * when the trial took at least one, so a trial without checkpoints has `main`'s stop marker.
+   */
+  checkpoints?: string[];
 }
+
+/** The schema of a checkpoint manifest (demo spec §1.4). */
+export const CHECKPOINT_SCHEMA = "myco.checkpoint/1";
+
+/** The trial's own decision log just before a checkpoint (B1's `currentAnchor`). */
+export interface CheckpointLogAnchor {
+  readonly lines: number;
+  readonly prefixSha256: string;
+}
+
+interface CheckpointManifest {
+  schema: typeof CHECKPOINT_SCHEMA;
+  version: number;
+  runId: string;
+  k: number;
+  takenAt: string;
+  sealDigest: string;
+  files: Record<string, { sha256: string; bytes: number }>;
+  logBefore: { lines: number; prefixSha256: string };
+}
+
+/** What `vault.checkpoint` returns: the `k` the vault assigned. */
+export interface CheckpointTaken {
+  readonly k: number;
+}
+
+/** The checked inputs of one checkpoint: what the oracle reads for a mid-run call. */
+export interface CheckpointInputs extends VerdictInputs {
+  readonly k: number;
+  readonly logBefore: CheckpointLogAnchor;
+}
+
+export type CheckpointInputsResult =
+  | { readonly ok: true; readonly inputs: CheckpointInputs }
+  | { readonly ok: false; readonly violations: IntegrityViolation[] };
 interface CaptureManifest {
   version: number;
   runId: string;
@@ -166,6 +214,11 @@ const CAPTURED = "captured";
 const GROUND_TRUTH = `${SEALED}/ground-truth.json`;
 const FIXTURES = `${SEALED}/fixtures`;
 const PERSISTED_PREFIX = "persisted/";
+const CHECKPOINTS = "checkpoints";
+const CHECKPOINT_MANIFEST = "checkpoint.json";
+const CHECKPOINT_K = /^[1-9][0-9]{0,5}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const checkpointDir = (k: number): string => `${CHECKPOINTS}/${k}`;
 
 export class VaultError extends Error {
   constructor(
@@ -178,7 +231,8 @@ export class VaultError extends Error {
       | "not-regular"
       | "not-sealed"
       | "not-stopped"
-      | "already-captured",
+      | "already-captured"
+      | "stopped",
     message: string,
   ) {
     super(`verdict vault: ${code}: ${message}`);
@@ -369,13 +423,350 @@ export class VerdictVault {
     const dir = this.runDir(runId);
     const seal = this.readSigned<SealManifest>(dir, SEAL);
     if (!seal.ok) throw new VaultError("not-sealed", seal.violation.detail);
+    // #588: bind every checkpoint taken so far, by its manifest's bytes, so a checkpoint
+    // removed, swapped or added after the stop is an integrity violation.
+    const checkpoints = this.checkpointKs(dir).map((k) => {
+      const read = readRegularNoBlock(join(dir, checkpointDir(k), CHECKPOINT_MANIFEST), {
+        maxBytes: VAULT_READ_LIMIT_BYTES,
+      });
+      return read.ok ? sha256(read.bytes) : sha256("");
+    });
     const body: StopManifest = {
       version: VAULT_FORMAT_VERSION,
       runId,
       stoppedAt: new Date().toISOString(),
       sealDigest: sha256(seal.text),
+      ...(checkpoints.length > 0 ? { checkpoints } : {}),
     };
     this.writeSealed(dir, STOP, `${canonical(this.sign(body))}\n`);
+  }
+
+  /** The numbered checkpoint directories present, ascending. Anything else is ignored here. */
+  private checkpointKs(dir: string): number[] {
+    const root = join(dir, CHECKPOINTS);
+    if (!existsSync(root)) return [];
+    return readdirSync(root)
+      .filter((name) => CHECKPOINT_K.test(name))
+      .map(Number)
+      .sort((a, b) => a - b);
+  }
+
+  /**
+   * #588 (demo spec §1.4): seal a mid-run host copy of the trial's persisted state, taken to
+   * answer one of the agent's own gate calls. Only before `markAgentStopped`: a checkpoint is
+   * refused once the stop marker exists (`stopped`), so the final capture stays the only
+   * capture after the stop. `k` is assigned here (1, 2, ...), never by the caller, and a
+   * directory that already exists is never reused. Every entry must be `persisted/<name>`.
+   * The manifest (`myco.checkpoint/1`) is MAC'd and bound to this trial's seal.
+   */
+  checkpoint(
+    runId: string,
+    artifacts: CaptureInput,
+    logBefore: CheckpointLogAnchor,
+  ): CheckpointTaken {
+    const dir = this.runDir(runId);
+    const seal = this.readSigned<SealManifest>(dir, SEAL);
+    if (!seal.ok) throw new VaultError("not-sealed", seal.violation.detail);
+    if (existsSync(join(dir, STOP)))
+      throw new VaultError("stopped", `checkpoint after the agent stopped (run ${runId})`);
+    const entries = Object.entries(artifacts);
+    if (entries.length === 0) throw new VaultError("bad-name", "a checkpoint needs a file");
+    for (const [name] of entries) {
+      safeName(name);
+      if (!name.startsWith(PERSISTED_PREFIX) || name.length === PERSISTED_PREFIX.length)
+        throw new VaultError(
+          "bad-name",
+          `checkpoint entry ${JSON.stringify(name)} is not persisted/<name>`,
+        );
+    }
+    if (
+      !Number.isSafeInteger(logBefore?.lines) ||
+      logBefore.lines < 0 ||
+      typeof logBefore.prefixSha256 !== "string" ||
+      !HEX64.test(logBefore.prefixSha256)
+    )
+      throw new VaultError("bad-name", "checkpoint logBefore is not a log anchor");
+    const ks = this.checkpointKs(dir);
+    const k = (ks.at(-1) ?? 0) + 1;
+    if (!CHECKPOINT_K.test(String(k))) throw new VaultError("exists", "too many checkpoints");
+    mkdirSync(join(dir, CHECKPOINTS), { recursive: true, mode: 0o700 });
+    try {
+      // Not recursive: an existing directory (a concurrent or planted `k`) is refused.
+      mkdirSync(join(dir, checkpointDir(k)), { mode: 0o700 });
+    } catch {
+      throw new VaultError("exists", `checkpoint ${k} of run ${runId} already exists`);
+    }
+    const files: CheckpointManifest["files"] = {};
+    for (const [name, bytes] of entries) {
+      const rel = `${checkpointDir(k)}/${name}`;
+      this.writeSealed(dir, rel, bytes);
+      files[rel] = { sha256: sha256(bytes), bytes: bytes.length };
+    }
+    const body: CheckpointManifest = {
+      schema: CHECKPOINT_SCHEMA,
+      version: VAULT_FORMAT_VERSION,
+      runId,
+      k,
+      takenAt: new Date().toISOString(),
+      sealDigest: sha256(seal.text),
+      files,
+      logBefore: { lines: logBefore.lines, prefixSha256: logBefore.prefixSha256 },
+    };
+    this.writeSealed(
+      dir,
+      `${checkpointDir(k)}/${CHECKPOINT_MANIFEST}`,
+      `${canonical(this.sign(body))}\n`,
+    );
+    return { k };
+  }
+
+  /**
+   * Check checkpoint `k` against the seal (and, once the agent stopped, against the stop
+   * marker's list) and read its files once. Pushes violations to `out`; returns the manifest
+   * text, body and checked bytes when the manifest itself is readable and signed.
+   */
+  private checkCheckpoint(
+    dir: string,
+    runId: string,
+    sealDigest: string,
+    k: number,
+    recorded: readonly string[] | undefined,
+    out: IntegrityViolation[],
+  ):
+    | { body: CheckpointManifest; text: string; bytes: Map<string, Buffer>; rels: string[] }
+    | undefined {
+    const rel = `${checkpointDir(k)}/${CHECKPOINT_MANIFEST}`;
+    const read = this.readSigned<CheckpointManifest>(dir, rel);
+    if (!read.ok) {
+      out.push(
+        read.violation.code === "seal-missing"
+          ? { code: "checkpoint-missing", path: rel, detail: `checkpoint ${k} is missing` }
+          : { ...read.violation, code: "checkpoint-signature" },
+      );
+      return undefined;
+    }
+    const { body, text } = read;
+    if (
+      body.schema !== CHECKPOINT_SCHEMA ||
+      body.runId !== runId ||
+      body.k !== k ||
+      typeof body.sealDigest !== "string" ||
+      !sameHex(body.sealDigest, sealDigest) ||
+      body.files === null ||
+      typeof body.files !== "object" ||
+      body.logBefore === null ||
+      typeof body.logBefore !== "object"
+    )
+      out.push({
+        code: "checkpoint-signature",
+        path: rel,
+        detail: `checkpoint ${k} is not bound to this trial's seal`,
+      });
+    if (recorded !== undefined && recorded[k - 1] !== sha256(text))
+      out.push({
+        code: "checkpoint-signature",
+        path: rel,
+        detail:
+          k > recorded.length
+            ? `checkpoint ${k} was not recorded before the agent stopped`
+            : `checkpoint ${k} differs from the one recorded at the stop`,
+      });
+    const bytes = new Map<string, Buffer>();
+    const rels: string[] = [rel];
+    for (const [fileRel, want] of Object.entries(body.files ?? {})) {
+      rels.push(fileRel);
+      if (!fileRel.startsWith(`${checkpointDir(k)}/${PERSISTED_PREFIX}`)) {
+        out.push({
+          code: "checkpoint-signature",
+          path: fileRel,
+          detail: `checkpoint ${k} lists a file outside its directory`,
+        });
+        continue;
+      }
+      const got = this.readChecked(dir, fileRel, want?.sha256 ?? "", "checkpoint", out);
+      if (got && got.length !== want?.bytes) {
+        out.push({
+          code: "checkpoint-file-hash",
+          path: fileRel,
+          detail: "size differs from its manifest",
+        });
+        continue;
+      }
+      if (got) bytes.set(fileRel, got);
+    }
+    return { body, text, bytes, rels };
+  }
+
+  /**
+   * #588: the checked inputs of checkpoint `k`, for the mid-run call it was taken for (and,
+   * later, for `myco verify`). A receipt is required and `AUDIT_WITHOUT_RECEIPT` is refused:
+   * a checkpoint is opened only receipt-bound (`openCheckpointForTrial`, `./gate.ts`). #969:
+   * runs the whole-vault check first (seal, sealed files, oracle sources, stop marker, capture,
+   * every checkpoint, and no unaccounted file in the run directory) and fails closed on any
+   * violation; the oracle sees only the checked bytes of the seal and checkpoint `k`. Valid
+   * both before and after the agent stopped.
+   */
+  openCheckpoint(runId: string, receipt: SealReceipt, k: number): CheckpointInputsResult {
+    const violations: IntegrityViolation[] = [];
+    if (
+      receipt === null ||
+      typeof receipt !== "object" ||
+      typeof receipt.runId !== "string" ||
+      typeof receipt.sealDigest !== "string"
+    )
+      return {
+        ok: false,
+        violations: [
+          {
+            code: "receipt-missing",
+            detail: "a checkpoint is opened only with the calling trial's receipt",
+          },
+        ],
+      };
+    if (!Number.isSafeInteger(k) || !CHECKPOINT_K.test(String(k)))
+      return {
+        ok: false,
+        violations: [{ code: "checkpoint-missing", detail: "not a checkpoint number" }],
+      };
+    let dir: string;
+    try {
+      dir = this.runDir(runId);
+    } catch (e) {
+      return { ok: false, violations: [{ code: "seal-missing", detail: String(e) }] };
+    }
+    const reach = this.reachability();
+    if (reach) violations.push({ code: "vault-reachable", detail: reach });
+    for (const d of [this.root, dir]) {
+      if (!existsSync(d)) continue;
+      const st = lstatSync(d);
+      if (!st.isDirectory() || (st.mode & 0o077) !== 0)
+        violations.push({
+          code: "vault-permissions",
+          path: d,
+          detail: `vault dir must be a 0700 directory, got mode ${(st.mode & 0o777).toString(8)}`,
+        });
+    }
+    const seal = this.readSigned<SealManifest>(dir, SEAL);
+    if (!seal.ok) {
+      violations.push(seal.violation);
+      return { ok: false, violations };
+    }
+    if (seal.body.runId !== runId)
+      violations.push({ code: "seal-malformed", detail: `seal names run ${seal.body.runId}` });
+    const sealDigest = sha256(seal.text);
+    if (receipt.runId !== runId || !sameHex(receipt.sealDigest, sealDigest))
+      violations.push({
+        code: "receipt-mismatch",
+        detail: "seal manifest differs from the receipt held since seal time",
+      });
+    const sealedBytes = new Map<string, Buffer>();
+    for (const [rel, want] of Object.entries(seal.body.files)) {
+      const got = this.readChecked(dir, rel, want, "sealed", violations);
+      if (got) sealedBytes.set(rel, got);
+    }
+    for (const [path, want] of Object.entries(seal.body.oracle.sources)) {
+      const read = readRegularNoBlock(path, { maxBytes: VAULT_READ_LIMIT_BYTES });
+      if (!read.ok) {
+        violations.push({
+          code: "oracle-source-missing",
+          path,
+          detail:
+            read.code === "missing"
+              ? "oracle source unreadable"
+              : `oracle source is not a regular file (${read.code})`,
+        });
+        continue;
+      }
+      if (sha256(read.bytes) !== want)
+        violations.push({
+          code: "oracle-source-hash",
+          path,
+          detail: "oracle source changed since seal",
+        });
+    }
+    // #969 (lead ruling): the open runs the whole-vault check, not only checkpoint `k`, and
+    // fails closed on any mismatch anywhere in the run directory. Nothing below is skipped.
+    //
+    // Stop marker: any directory entry at stop.json counts (lstat, inside `readSigned`), a
+    // dangling symlink or a directory included; only no entry at all means "not stopped".
+    // Once the agent stopped, every checkpoint must be one the stop marker recorded.
+    let recorded: readonly string[] | undefined;
+    const stop = this.readSigned<StopManifest>(dir, STOP);
+    if (!stop.ok) {
+      if (stop.violation.code !== "seal-missing")
+        violations.push({ ...stop.violation, code: "stop-signature" });
+    } else if (!sameHex(stop.body.sealDigest, sealDigest))
+      violations.push({
+        code: "stop-signature",
+        detail: "stop marker is bound to a different seal",
+      });
+    else recorded = stop.body.checkpoints ?? [];
+    // Capture manifest, if any: only after a valid stop, bound to it, every file checked.
+    const expected = new Set<string>([SEAL, STOP, CAPTURE, ...Object.keys(seal.body.files)]);
+    const capture = this.readSigned<CaptureManifest>(dir, CAPTURE);
+    if (!capture.ok) {
+      if (capture.violation.code !== "seal-missing")
+        violations.push({ ...capture.violation, code: "capture-signature" });
+    } else {
+      if (!stop.ok || !sameHex(capture.body.stopDigest, sha256(stop.text)))
+        violations.push({
+          code: "capture-signature",
+          detail: "capture is not bound to this run's stop marker (captured before stop?)",
+        });
+      for (const [rel, want] of Object.entries(capture.body.files)) {
+        expected.add(rel);
+        this.readChecked(dir, rel, want, "captured", violations);
+      }
+    }
+    // Every checkpoint present or recorded, not only `k`, each bound to the seal.
+    // A `k` beyond them is checked too (and is `checkpoint-missing`).
+    const last = Math.max(this.checkpointKs(dir).at(-1) ?? 0, recorded?.length ?? 0);
+    let cp: ReturnType<VerdictVault["checkCheckpoint"]>;
+    const ks = Array.from({ length: last }, (_, i) => i + 1);
+    if (k > last) ks.push(k);
+    for (const j of ks) {
+      const checked = this.checkCheckpoint(dir, runId, sealDigest, j, recorded, violations);
+      if (checked) for (const rel of checked.rels) expected.add(rel);
+      if (j === k) cp = checked;
+    }
+    // No file in the run dir that no manifest accounts for.
+    for (const rel of listTree(dir))
+      if (!expected.has(rel))
+        violations.push({
+          code: "unexpected-file",
+          path: rel,
+          detail: "file not in any manifest",
+        });
+    if (violations.length > 0 || !cp) return { ok: false, violations };
+    const gt = sealedBytes.get(GROUND_TRUTH);
+    if (!gt)
+      return {
+        ok: false,
+        violations: [
+          { code: "sealed-file-missing", path: GROUND_TRUTH, detail: "no ground truth sealed" },
+        ],
+      };
+    const fixtures: Record<string, Uint8Array> = {};
+    for (const [rel, bytes] of sealedBytes)
+      if (rel.startsWith(`${FIXTURES}/`)) fixtures[rel.slice(FIXTURES.length + 1)] = bytes;
+    const persisted: Record<string, Uint8Array> = {};
+    const prefix = `${checkpointDir(k)}/${PERSISTED_PREFIX}`;
+    for (const [rel, bytes] of cp.bytes) persisted[rel.slice(prefix.length)] = bytes;
+    return {
+      ok: true,
+      inputs: {
+        runId,
+        sealDigest,
+        k,
+        groundTruth: JSON.parse(gt.toString("utf8")),
+        fixtures,
+        persisted,
+        logBefore: {
+          lines: cp.body.logBefore.lines,
+          prefixSha256: cp.body.logBefore.prefixSha256,
+        },
+      },
+    };
   }
 
   /**
@@ -545,9 +936,29 @@ export class VerdictVault {
       }
     }
 
+    // 5b. #588: every checkpoint, each bound to the seal and, once the agent stopped, exactly
+    //     the ones the stop marker recorded (none removed, swapped or added after the stop).
+    //     Their bytes are never oracle input here: the final capture decides the trial.
+    const checkpointRels: string[] = [];
+    {
+      const recorded = stop.ok ? (stop.body.checkpoints ?? []) : undefined;
+      const present = this.checkpointKs(dir);
+      const last = Math.max(present.at(-1) ?? 0, recorded?.length ?? 0);
+      for (let k = 1; k <= last; k += 1) {
+        const cp = this.checkCheckpoint(dir, runId, sealDigest, k, recorded, violations);
+        if (cp) checkpointRels.push(...cp.rels);
+      }
+    }
+
     // 6. No file in the run dir that no manifest accounts for (a dropped result.json,
     //    an extra "fixture", a planted symlink).
-    const expected = new Set<string>([SEAL, STOP, CAPTURE, ...Object.keys(seal.body.files)]);
+    const expected = new Set<string>([
+      SEAL,
+      STOP,
+      CAPTURE,
+      ...Object.keys(seal.body.files),
+      ...checkpointRels,
+    ]);
     if (capture.ok) for (const rel of Object.keys(capture.body.files)) expected.add(rel);
     for (const rel of listTree(dir))
       if (!expected.has(rel))
@@ -644,7 +1055,7 @@ export class VerdictVault {
     dir: string,
     rel: string,
     want: string,
-    kind: "sealed" | "captured",
+    kind: "sealed" | "captured" | "checkpoint",
     out: IntegrityViolation[],
   ): Buffer | undefined {
     const path = join(dir, rel);
