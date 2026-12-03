@@ -324,6 +324,8 @@ export function launchR1Trial(
     maxSteps: opts.maxSteps,
   };
   let runFiles: Readonly<Record<string, string>>;
+  // #1103: the route file's bytes, which the stamp binds by SHA-256.
+  let routeContent: string;
   if (opts.plumbing === true) {
     if (opts.arm !== PLUMBING_ARM) throw new LaunchError("PLUMBING_ARM_NOT_GATED");
     const plan = planOsworldPlumbing({
@@ -332,14 +334,16 @@ export function launchR1Trial(
       taskId: opts.taskId,
     });
     if ("refusals" in plan) throw new LaunchError("PLUMBING_PLAN_REFUSED");
+    const planned = plan.files[ROUTE_FILE];
+    if (planned === undefined) throw new LaunchError("PLUMBING_PLAN_REFUSED");
     runFiles = plan.files;
+    routeContent = planned;
   } else {
     const route = planModelRoute(routeInput);
     if ("refusals" in route) throw new LaunchError("MODEL_ROUTE_INVALID");
     runFiles = { [ROUTE_FILE]: route.content };
+    routeContent = route.content;
   }
-  const routeContent = runFiles[ROUTE_FILE];
-  if (routeContent === undefined) throw new LaunchError("MODEL_ROUTE_INVALID");
   if (existsSync(runDir)) throw new LaunchError("RUN_DIR_EXISTS");
   mkdirSync(resolve(opts.resultsRoot), { recursive: true });
   mkdirSync(runDir);
