@@ -638,10 +638,12 @@ it, or a path below it.
 **Item-level values (#1120).** For a localized property, such as a toolbar's `UIName` in
 `org.openoffice.Office.UI.ImpressWindowState`, LibreOffice writes an item whose path names
 the property and whose only child is a `value`, one item per language. Real Impress profiles
-hold them, so the reader accepts that shape: one `value`, in no namespace, alone in its item.
-It is read past unless its path is one a setting reads (above). Any other element under an
-item, a `value` beside other children, or two of them is still STATE_CORRUPT
-(`PROFILE_ELEMENT`).
+hold them, so the reader accepts that shape: one `value`, in no namespace, alone in its item,
+in the form LibreOffice writes: no attribute but `xml:lang` (its language) and `xsi:nil`, and
+text content only, empty when `xsi:nil="true"`. It is read past unless its path is one a
+setting reads (above). Any other element under an item, a `value` beside other children, two
+of them, or an item-level `value` with any other attribute, markup inside it, `xsi:nil` other
+than `true`, or a nil value with content is still STATE_CORRUPT (`PROFILE_ELEMENT`).
 
 **Default refuse (#990 round 3).** The gate skips an item only when it positively resolves
 the item's path to another component: the path starts with one `/` and a well-formed

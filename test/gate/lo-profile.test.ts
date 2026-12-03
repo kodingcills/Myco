@@ -539,8 +539,10 @@ describe("#1120: the item shapes a real Impress profile holds", () => {
   const captured = (...items: string[]) =>
     CAPTURED.replace("</oor:items>", `${items.map((i) => `${i}\n`).join("")}</oor:items>`);
   /** An item-level value, as LibreOffice writes one for a localized property. */
-  const itemValue = (path: string, value: string, attrs = "") =>
-    `<item oor:path="${path}"><value${attrs}>${value}</value></item>`;
+  const itemValue = (path: string, value: string, attrs = "", itemAttrs = "") =>
+    `<item oor:path="${path}"${itemAttrs}><value${attrs}>${value}</value></item>`;
+  /** The slide-pane property's path under another spelling of the component part. */
+  const PANE_TAIL = "MultiPaneGUI/SlideSorterBar/Visible/ImpressView";
   const utf8 = (text: string) => new TextEncoder().encode(text);
 
   /** The internal code a refused profile names (the agent gets STATE_CORRUPT only). */
@@ -596,6 +598,23 @@ describe("#1120: the item shapes a real Impress profile holds", () => {
     expect((await check(AUTOSAVE, captured(sibling, interval("3")))).verdict).toBe("verified");
   });
 
+  it("an item-level value in the form LibreOffice writes is accepted: a language, a nil value, empty text", async () => {
+    // #1120 round 2 N1: the form allowlist admits what LibreOffice writes on an item-level
+    // value, and only that (the refused forms are in the STATE_CORRUPT rows below).
+    const written = [
+      itemValue(`${UI}/a/UIName`, "Standard", ' xml:lang="en-US"'),
+      itemValue(`${UI}/b/UIName`, "", ' xml:lang="de" xsi:nil="true"'),
+      itemValue(`${UI}/c/UIName`, "", ' xsi:nil="true"'),
+      `<item oor:path="${UI}/d/UIName"><value xml:lang="fr" xsi:nil="true"/></item>`,
+      itemValue(`${UI}/e/UIName`, ""),
+      itemValue(`${UI}/f/UIName`, "Standard &amp; more"),
+    ];
+    for (const value of written) {
+      const result = await check(SLIDE_PANE, captured(value));
+      expect(result).toMatchObject({ verdict: "verified", accepted: true });
+    }
+  });
+
   // The setting written as an item-level value, at its own path, a group above it or a path
   // below it: the gate does not judge that form, so it never reads past it.
   const unjudged: Array<[string, string, string]> = [
@@ -646,6 +665,77 @@ describe("#1120: the item shapes a real Impress profile holds", () => {
       "the slide-pane property, spelled as a quoted segment",
       SLIDE_PANE,
       captured(itemValue(`${PANE_PATH}/['ImpressView']`, "false")),
+    ],
+    // #1120 round 2 N2: a trailing slash is another spelling too (`.../Visible/` would read as
+    // the group above the property).
+    [
+      "the slide-pane group, spelled with a trailing slash",
+      SLIDE_PANE,
+      captured(itemValue(`${PANE_PATH}/`, "false")),
+    ],
+    [
+      "the slide-pane property, spelled with a trailing slash",
+      SLIDE_PANE,
+      captured(itemValue(`${PANE_PATH}/ImpressView/`, "false")),
+    ],
+    // #1120 round 2 B1: the item attribute check applies to an item-level value item, even
+    // at a property no setting reads (LibreOffice writes only `oor:path` on an item).
+    [
+      "another property in the component, with an unknown attribute on the item",
+      SLIDE_PANE,
+      captured(itemValue(`${PANE_PATH}/OutlineView`, "false", "", ' bogus="1"')),
+    ],
+    [
+      "another property in the component, with oor:op on the item",
+      SLIDE_PANE,
+      captured(itemValue(`${PANE_PATH}/OutlineView`, "false", "", ' oor:op="fuse"')),
+    ],
+    [
+      "another AutoSave property, with an unknown attribute on the item",
+      AUTOSAVE,
+      captured(interval("3"), itemValue(`${SAVE_PATH}/UserAutoSave`, "true", "", ' bogus="1"')),
+    ],
+    [
+      "the slide-pane property, with an unknown attribute on the item",
+      SLIDE_PANE,
+      captured(itemValue(`${PANE_PATH}/ImpressView`, "false", "", ' bogus="1"')),
+    ],
+    [
+      "the slide-pane property, with oor:op on the item",
+      SLIDE_PANE,
+      captured(itemValue(`${PANE_PATH}/ImpressView`, "false", "", ' oor:op="fuse"')),
+    ],
+    // #1120 round 2 B2: default refuse applies to an item-level value item. A path the gate
+    // does not resolve to a component can name the setting, so it is never read past.
+    [
+      "the slide-pane property, with no leading slash",
+      SLIDE_PANE,
+      captured(itemValue(`org.openoffice.Office.Impress/${PANE_TAIL}`, "false")),
+    ],
+    [
+      "the slide-pane property, with a doubled leading slash",
+      SLIDE_PANE,
+      captured(itemValue(`//org.openoffice.Office.Impress/${PANE_TAIL}`, "false")),
+    ],
+    [
+      "the slide-pane property, with a leading space",
+      SLIDE_PANE,
+      captured(itemValue(` /org.openoffice.Office.Impress/${PANE_TAIL}`, "false")),
+    ],
+    [
+      "the slide-pane property, with the component in another letter case",
+      SLIDE_PANE,
+      captured(itemValue(`/org.openoffice.office.impress/${PANE_TAIL}`, "false")),
+    ],
+    ["the root path", SLIDE_PANE, captured(itemValue("/", "false"))],
+    ["an empty path", SLIDE_PANE, captured(itemValue("", "false"))],
+    [
+      "AutoRecovery, off, with the component in another letter case",
+      AUTOSAVE,
+      captured(
+        interval("3"),
+        itemValue("/org.openoffice.office.recovery/AutoSave/Enabled", "false"),
+      ),
     ],
   ];
   for (const [name, task, content] of unjudged)
@@ -725,6 +815,63 @@ describe("#1120: the item shapes a real Impress profile holds", () => {
     [
       "an item-level value directly under the root",
       captured(`<value>A</value>`),
+      "PROFILE_ELEMENT",
+    ],
+    // #1120 round 2 N1: an item-level value has the form LibreOffice writes, or the file is
+    // not a profile. Each away from any setting, where it would otherwise be read past.
+    [
+      "an item-level value with an unknown attribute",
+      captured(itemValue(`${UI}/x/UIName`, "A", ' bogus="1"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value with oor:op",
+      captured(itemValue(`${UI}/x/UIName`, "A", ' oor:op="fuse"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value with oor:separator",
+      captured(itemValue(`${UI}/x/UIName`, "A", ' oor:separator=";"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value with oor:type",
+      captured(itemValue(`${UI}/x/UIName`, "A", ' oor:type="xs:string"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value with a foreign-namespace attribute",
+      captured(itemValue(`${UI}/x/UIName`, "A", ' xmlns:x="urn:x" x:lang="en-US"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value with an unprefixed lang attribute",
+      captured(itemValue(`${UI}/x/UIName`, "A", ' lang="en-US"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value with xsi:nil other than true",
+      captured(itemValue(`${UI}/x/UIName`, "", ' xsi:nil="false"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level nil value with content",
+      captured(itemValue(`${UI}/x/UIName`, "A", ' xsi:nil="true"')),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value holding an element",
+      captured(itemValue(`${UI}/x/UIName`, "<it>A</it>")),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value holding a value",
+      captured(itemValue(`${UI}/x/UIName`, "<value>A</value>")),
+      "PROFILE_ELEMENT",
+    ],
+    [
+      "an item-level value holding text, then an element",
+      captured(itemValue(`${UI}/x/UIName`, "A<it/>")),
       "PROFILE_ELEMENT",
     ],
   ];

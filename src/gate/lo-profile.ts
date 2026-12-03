@@ -39,7 +39,8 @@
  *    declared type, an attribute LibreOffice does not write there, an item-level `value` at
  *    the setting's property, a group above it or a path below it): unknown;
  *  - an item-level `value` anywhere else (LibreOffice writes one for a localized property,
- *    such as a toolbar's `UIName`, #1120) is read past;
+ *    such as a toolbar's `UIName`, #1120) is read past; one with an attribute other than
+ *    `xml:lang` or `xsi:nil`, markup inside it, or a nil value with content is not a profile;
  *  - default refuse (#990 B1): any item whose path the gate does not positively resolve to
  *    the setting's component or to another component (no leading slash, the root `/`, a
  *    malformed first segment, the component's name in another letter case) makes every
@@ -157,10 +158,27 @@ function isValue(el: XmlElement): boolean {
   return el.local === "value" && el.ns === undefined;
 }
 
+const XML_NS = "http://www.w3.org/XML/1998/namespace";
+const XSI_NS = "http://www.w3.org/2001/XMLSchema-instance";
+/** The attributes LibreOffice writes on an item-level value: its language, and nil. */
+const ITEM_VALUE_ATTRS = new Set([`{${XML_NS}}lang`, `{${XSI_NS}}nil`]);
+
+/**
+ * Whether an item-level value has the form LibreOffice writes (#1120 round 2 N1): only
+ * `xml:lang` and `xsi:nil` attributes, and text content only; a nil value is `xsi:nil="true"`
+ * and empty. Anything else is not a value LibreOffice writes there.
+ */
+function isWrittenItemValue(value: XmlElement): boolean {
+  if (!expandedAttrs(value).every((name) => ITEM_VALUE_ATTRS.has(name))) return false;
+  if (!value.children.every((c) => typeof c === "string")) return false;
+  const nil = nsAttr(value, XSI_NS, "nil");
+  return nil === undefined || (nil === "true" && value.children.join("") === "");
+}
+
 /**
  * The profile's `item` elements, checked against the shape LibreOffice writes: each holds
- * `prop` and `node` children, or one `value` and nothing else (#1120). Any other element is
- * not one LibreOffice writes there.
+ * `prop` and `node` children, or one `value` and nothing else, in the form LibreOffice writes
+ * (#1120). Any other element, or a value in another form, is not one LibreOffice writes there.
  */
 function readItems(bytes: Uint8Array): XmlElement[] {
   let root: XmlElement;
@@ -178,7 +196,11 @@ function readItems(bytes: Uint8Array): XmlElement[] {
     if (nsAttr(item, OOR_NS, "path") === undefined) corrupt("PROFILE_ITEM_PATH");
     if (!onlyWhitespaceText(item)) corrupt("PROFILE_TEXT");
     const children = elements(item);
-    if (children.length === 1 && isValue(children[0] as XmlElement)) continue;
+    const only = children.length === 1 ? (children[0] as XmlElement) : undefined;
+    if (only !== undefined && isValue(only)) {
+      if (!isWrittenItemValue(only)) corrupt("PROFILE_ELEMENT");
+      continue;
+    }
     for (const child of children)
       if ((child.local !== "prop" && child.local !== "node") || child.ns !== undefined)
         corrupt("PROFILE_ELEMENT");
