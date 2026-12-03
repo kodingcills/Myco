@@ -74,6 +74,22 @@ Cases: 24. Correct documents verified: 24/24.
 | `missing-main-part` | yes | uncertain | 24/24 | 24/24 |
 | `missing-file` | yes | uncertain | 24/24 | 24/24 |
 
+## `libreoffice-profile` (version gate-family-1): PASS
+
+Cases: 3. Correct documents verified: 3/3.
+
+| Class | Claimed | Expected verdict | Caught (not verified) | With the expected verdict |
+|---|---|---|---|---|
+| `edit-missing` | yes | refuted | 3/3 | 2/3 |
+| `wrong-value` | yes | refuted | 3/3 | 3/3 |
+| `wrong-target` | yes | refuted | 3/3 | 2/3 |
+| `collateral` | no | refuted | 0/3 | 0/3 |
+| `truncated` | yes | uncertain | 3/3 | 3/3 |
+| `corrupt-byte` | yes | uncertain | 3/3 | 3/3 |
+| `partial-save` | no | uncertain | not applicable to this format (not run) | n/a |
+| `missing-main-part` | no | uncertain | not applicable to this format (not run) | n/a |
+| `missing-file` | yes | uncertain | 3/3 | 3/3 |
+
 ## What this report shows (each statement is asserted by `test/oracle-selftest/`)
 
 - **Collateral damage** (target right, other content changed) verifies on M1's
@@ -87,6 +103,11 @@ Cases: 24. Correct documents verified: 24/24.
   collateral, and a collateral corruption verifies on it.
 - Classes marked *not applicable* were not run for that oracle: a CSV has no container,
   so `corrupt-byte`, `partial-save` and `missing-main-part` have no CSV form.
+- **`libreoffice-profile` (the R1 public arm (b) gate oracle) does not claim
+  collateral:** it judges the task's settings only, and LibreOffice writes unrelated
+  settings to the same profile, so a collateral corruption verifies on it. Its
+  container classes (`partial-save`, `missing-main-part`) have no form for one plain
+  XML file and were not run.
 
 Agent-written oracles and the oracle-authoring cost (the rest of R5) need paid model
 runs; they plug into the same runner (`OracleUnderTest`) and the same bar.

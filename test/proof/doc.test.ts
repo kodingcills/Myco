@@ -140,4 +140,19 @@ describe("docs/architecture/replayable-proof.md matches the code", () => {
     expect(DOC).toContain("TO FILE: consolidate this scanner and #542's episode cleanliness scan");
     expect(DOC).toContain("#528's `handoffs` field");
   });
+
+  it("the leftover-temporary-file runbook line names the temporary name the write uses (#834)", () => {
+    const src = readFileSync(join(ROOT, "src", "proof", "safe-out.ts"), "utf8");
+    // The name the write creates: `.<name>.<pid>.tmp` beside the resolved target.
+    expect(src).toMatch(/const base = `\.\$\{parse\(target\)\.base\}\.\$\{process\.pid\}\.tmp`;/);
+    expect(src).toContain("const temp = join(dirname(target), base);");
+    const at = DOC.indexOf("**Runbook: leftover temporary files (#834).**");
+    expect(at).toBeGreaterThan(-1);
+    const runbook = DOC.slice(at);
+    const para = runbook.slice(0, runbook.indexOf("\n\n"));
+    expect(para).toContain("`.<name>.<pid>.tmp`");
+    expect(para).toContain("look for `.*.<pid>.tmp` in the inputs");
+    expect(para).toContain("the closed-layout readers (the episode");
+    expect(para).toContain("`PROOF_PILOT_OUT`");
+  });
 });
