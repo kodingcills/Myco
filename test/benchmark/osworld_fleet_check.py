@@ -17,12 +17,15 @@ names. No container, VM, image, model or network beyond 127.0.0.1.
 
 import hashlib
 import http.server
+import importlib.abc
+import importlib.machinery
 import json
 import os
 import shutil
 import subprocess
 import sys
 import threading
+import types
 
 FLEET_DIR, WORK = sys.argv[1], sys.argv[2]
 OSWORLD = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None
@@ -115,31 +118,56 @@ MODES = ["healthy", "noA11y", "a11yNotTree", "noPyautogui", "noXlib", "wrongSize
 servers = {m: serve(m) for m in MODES}
 
 
+# The image ID the fake container runtime reports: deliberately not the reference's digest, so
+# a provider that copied the configured digest instead of asking the runtime is caught.
+RUNTIME_DIGEST = "sha256:" + "c" * 64
+
+
 class FakeDocker:
-    def __init__(self, port):
+    def __init__(self, port, image_id=RUNTIME_DIGEST):
         self.port = port
+        self.image_id = image_id
         self.calls = []
 
     def __call__(self, args):
         self.calls.append(list(args))
         if args[0] == "port":
             return "127.0.0.1:%d\n" % (self.port if args[2] == "5000/tcp" else 40000 + len(self.calls))
+        if args[0] == "inspect":
+            return self.image_id + "\n"
         return ""
 
 
-def fleet_start(mode, image=DIGEST_REF):
-    docker = FakeDocker(servers[mode].server_address[1])
+def fleet_start(mode, image=DIGEST_REF, image_id=RUNTIME_DIGEST, ledger=None, run_stamp=None):
+    docker = FakeDocker(servers[mode].server_address[1], image_id)
     provider = fleet.MycoFleetProvider(docker=docker, sleep=lambda s: None, ready_timeout=0)
     out = {"error": None, "ip": None}
+    saved = dict(os.environ)
+    for key, value in ((fleet.LEDGER_ENV, ledger), (fleet.RUN_STAMP_ENV, run_stamp)):
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
     try:
         provider.start_emulator(image, True, "Ubuntu")
         out["ip"] = provider.get_ip_address(image)
+        out["imageDigest"] = provider.image_digest
         provider.revert_to_snapshot(image, "init_state")
     except fleet.FleetError as exc:
         out["error"] = str(exc)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
     out["docker"] = docker.calls
     out["containerAfter"] = provider.container
     return out
+
+
+def read_ledger(path):
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
 
 
 report = {"constants": {"provider": fleet.PROVIDER_NAME, "ref": ref.PROVIDER_NAME,
@@ -151,6 +179,35 @@ report["readyUnreachable"] = fleet.desktop_ready("http://127.0.0.1:9")
 report["executeSent"] = [b for (meth, path, b) in servers["healthy"].seen if path == "/execute"][0]
 report["start"] = {m: fleet_start(m) for m in ("healthy", "noA11y", "noPyautogui", "noXlib")}
 report["startTagImage"] = fleet_start("healthy", image="myco-osworld-desktop:local")
+
+# #759: the desktop ledger records the digest the container runtime reports, per desktop.
+ledger_path = os.path.join(WORK, "ledger", "myco-fleet-desktops.jsonl")
+os.makedirs(os.path.dirname(ledger_path), exist_ok=True)
+STAMP_SHA = "d" * 64
+report["ledger"] = {
+    "first": fleet_start("healthy", ledger=ledger_path, run_stamp=STAMP_SHA),
+    "second": fleet_start("healthy", ledger=ledger_path, run_stamp=STAMP_SHA),
+    # A desktop that fails readiness was still started: it is recorded too.
+    "refusedDesktop": fleet_start("noA11y", ledger=ledger_path, run_stamp=STAMP_SHA),
+}
+report["ledger"]["entries"] = read_ledger(ledger_path)
+no_digest_path = os.path.join(WORK, "ledger", "no-digest.jsonl")
+report["ledger"]["noRuntimeDigest"] = fleet_start("healthy", image_id="", ledger=no_digest_path,
+                                                  run_stamp=STAMP_SHA)
+report["ledger"]["noRuntimeDigestEntries"] = read_ledger(no_digest_path)
+# A runtime answer that is not a sha256 image ID (short, upper-case, a tag, a repo digest) is
+# refused like an empty one, and never recorded.
+malformed_path = os.path.join(WORK, "ledger", "malformed-digest.jsonl")
+report["ledger"]["malformedRuntimeDigest"] = {
+    bad: fleet_start("healthy", image_id=bad, ledger=malformed_path, run_stamp=STAMP_SHA)
+    for bad in ["sha256:abc", "sha256:" + "A" * 64, "myco-osworld-desktop:local",
+                "myco-osworld-desktop@sha256:" + "e" * 64, "e" * 64]}
+report["ledger"]["malformedRuntimeDigestEntries"] = read_ledger(malformed_path)
+report["ledger"]["unwritable"] = fleet_start(
+    "healthy", ledger=os.path.join(WORK, "ledger", "missing-dir", "x.jsonl"), run_stamp=STAMP_SHA)
+report["ledger"]["unset"] = fleet_start("healthy")
+report["ledger"]["runtimeDigest"] = RUNTIME_DIGEST
+report["ledger"]["stampSha"] = STAMP_SHA
 report["imageRefs"] = {r: fleet.image_ref_problems(r) for r in
                        [DIGEST_REF, "myco-osworld-desktop:local", "", "x@sha256:" + "a" * 63,
                         "ubuntu@sha256:" + "A" * 64]}
@@ -302,6 +359,120 @@ report["parity"] = {
     "fleetFiles": {k: list(v) for k, v in parity.FLEET_FILES.items()},
     "grader": parity.GRADER_VERSION,
 }
+
+
+def hf_load(url):
+    """#1021: what the parity harness hands env.reset for a task whose download names ``url``."""
+    rel = "evaluation_examples/examples/x/hf.json"
+    body = json.dumps({"id": "hf", "config": [{"type": "download", "parameters": {
+        "files": [{"url": url, "path": "/home/user/a.xlsx"}]}}]}).encode()
+    with open(os.path.join(osw, rel), "wb") as f:
+        f.write(body)
+    try:
+        config = parity.load_task(osw, {"taskFile": rel,
+                                        "taskFileSha256": hashlib.sha256(body).hexdigest()})
+        return config["config"][0]["parameters"]["files"][0]["url"]
+    except parity.ParityError as exc:
+        return "refused:" + str(exc)
+
+
+HF_BASE = "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/"
+report["parity"]["hfPin"] = {
+    "main": hf_load(HF_BASE + "main/libreoffice_calc/t/a.xlsx"),
+    "otherRevision": hf_load(HF_BASE + "0123456789abcdef0123456789abcdef01234567/libreoffice_calc/t/a.xlsx"),
+}
+
+
+def real_factory_report():
+    """#1021 round 2 (B3): run the real-run entry point, real_env_factory, with a fake
+    ``requests`` module and a fake ``desktop_env.desktop_env``, and record whether it installed
+    the fetch guard, and whether that happened before upstream's DesktopEnv was imported."""
+    seen = {"guardAtImport": None, "made": None}
+
+    class Prepared:
+        def __init__(self, url):
+            self.url = url
+
+    class FakeSession:
+        calls = []
+
+        def request(self, method, url, *args, **kwargs):
+            return self.send(Prepared(url))
+
+        def send(self, prepared, *args, **kwargs):
+            FakeSession.calls.append(prepared.url)
+            return "response"
+
+    fake_requests = types.ModuleType("requests")
+    fake_requests.sessions = types.SimpleNamespace(Session=FakeSession)
+    original_request = FakeSession.request
+    original_send = FakeSession.send
+
+    class FakeDesktopEnv:
+        def __init__(self, **kwargs):
+            seen["made"] = kwargs
+
+    class Loader(importlib.abc.Loader):
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            seen["guardAtImport"] = (getattr(FakeSession.request, "myco_hf_guard", False) is True
+                                     and getattr(FakeSession.send, "myco_hf_guard", False) is True)
+            module.DesktopEnv = FakeDesktopEnv
+
+    class Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path=None, target=None):
+            if name == "desktop_env.desktop_env":
+                return importlib.machinery.ModuleSpec(name, Loader())
+            return None
+
+    saved = {k: sys.modules.pop(k, None) for k in ("requests", "desktop_env.desktop_env")}
+    saved_path = list(sys.path)
+    finder = Finder()
+    sys.modules["requests"] = fake_requests
+    sys.meta_path.insert(0, finder)
+    try:
+        make = parity.real_env_factory(osw, "myco-fleet")
+        make()
+        session = FakeSession()
+        fetch = {}
+        for name, url in (("main", HF_BASE + "main/libreoffice_calc/t/a.xlsx"),
+                          ("pinned", HF_BASE + parity.hf_asset_pin.HF_REVISION + "/libreoffice_calc/t/a.xlsx"),
+                          ("trailingDotMain", HF_BASE.replace("huggingface.co/", "huggingface.co./")
+                           + "main/libreoffice_calc/t/a.xlsx")):
+            n = len(FakeSession.calls)
+            try:
+                result = session.request("GET", url)
+            except parity.hf_asset_pin.HfPinRefused as exc:
+                result = "refused:" + exc.code
+            fetch[name] = {"result": result, "sent": len(FakeSession.calls) > n}
+        n = len(FakeSession.calls)
+        try:
+            result = session.send(Prepared(HF_BASE + "main/libreoffice_calc/t/a.xlsx"))
+        except parity.hf_asset_pin.HfPinRefused as exc:
+            result = "refused:" + exc.code
+        fetch["sendMain"] = {"result": result, "sent": len(FakeSession.calls) > n}
+        return {
+            "guardInstalled": FakeSession.request is not original_request
+            and getattr(FakeSession.request, "myco_hf_guard", False) is True
+            and FakeSession.send is not original_send
+            and getattr(FakeSession.send, "myco_hf_guard", False) is True,
+            "guardAtImport": seen["guardAtImport"],
+            "provider": (seen["made"] or {}).get("provider_name"),
+            "fetch": fetch,
+        }
+    finally:
+        sys.meta_path.remove(finder)
+        sys.path[:] = saved_path
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+report["parity"]["realFactory"] = real_factory_report()
 with open(os.path.join(osw, tasks[0]["taskFile"]), "ab") as f:
     f.write(b" ")
 try:

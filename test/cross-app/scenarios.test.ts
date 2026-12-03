@@ -18,6 +18,7 @@ import {
   fakeCrossAppActuator,
   runCrossAppScenario,
   runCrossAppTrial,
+  scenarioMismatches,
 } from "../../src/gate/cross-app-demo.ts";
 import { openBoundGate } from "../../src/gate/demo.ts";
 import { buildRegistry, createGate, fileEvidenceReader } from "../../src/gate/gate.ts";
@@ -52,6 +53,23 @@ describe("scripted cross-app trials on every xa-v1 task (fake actuator)", () => 
       }
     });
   }
+
+  it("the first-reason check reads the operator's decision; without one it is a mismatch, never a pass (H-16)", async () => {
+    const task = tasks[0] as XaTask;
+    const root = tempRoot();
+    roots.push(root);
+    const runs = await runAll(task, fakeCrossAppActuator, root);
+    const refuted = runs.find((r) => r.scenario === "wrong-value-step-2");
+    const scenario = CROSS_APP_SCENARIOS.find((s) => s.name === "wrong-value-step-2");
+    if (!refuted || !scenario) throw new Error("wrong-value-step-2 missing");
+    expect(refuted.mismatches).toEqual([]);
+    const agentCopy = refuted.results[refuted.results.length - 1];
+    // The agent's copy names no step: checking it, or nothing, is a mismatch.
+    expect(scenarioMismatches(refuted.trial, scenario, agentCopy)).toEqual([
+      `first reason ${JSON.stringify(agentCopy?.reasons[0])}`,
+    ]);
+    expect(scenarioMismatches(refuted.trial, scenario)).toEqual(["first reason undefined"]);
+  });
 });
 
 describe("the retry follows the existing budget", () => {
@@ -170,7 +188,13 @@ describe("through the gate's MCP process (myco.gate/v1 over stdio)", () => {
             { taskId: task.taskId, runId },
             ["--tasks", tasksFile, "--no-builtin"],
           );
-          return { check: (request) => gate.call(request), close: () => gate.close() };
+          return {
+            check: (request) => gate.call(request),
+            close: () => gate.close(),
+            // The operator's copy of the last decision, from the `--audit` log (H-16).
+            lastDecision: () =>
+              JSON.parse(readFileSync(audit, "utf8").trim().split("\n").at(-1) ?? "null"),
+          };
         },
       });
       expect(run.mismatches, name).toEqual([]);

@@ -1,0 +1,174 @@
+{
+  "schema": "myco.plugins.byo-corpus/1",
+  "corpus": "byo-v1",
+  "counts": {
+    "total": 12,
+    "correct": 1,
+    "bad": 11
+  },
+  "evidence": false,
+  "provenance": "scripted",
+  "simulated": false,
+  "entries": [
+    {
+      "id": "csv-ledger",
+      "role": "correct",
+      "defect": null,
+      "dir": "examples/plugins/csv-ledger",
+      "expected": {
+        "ok": true
+      },
+      "manifestSha256": "02d8ebb77e30f3987075723ae6c65c9c518d0dd7631e2adcf69123a01f597833",
+      "treeSha256": "68e1ffb7f29659a0ad12d307d8714b2fd31bcee0322a2de0aa787b9c7e570c7e"
+    },
+    {
+      "id": "no-corruption-run",
+      "role": "bad",
+      "defect": "no corruption run",
+      "dir": "benchmark/plugins/byo-v1/plugins/no-corruption-run",
+      "expected": {
+        "ok": false,
+        "code": "SELFTEST_FAILED",
+        "reasons": ["claims edit-missing but no edit-missing corruption was run"]
+      },
+      "manifestSha256": "bc6c1520ddd2eeb4262ddd6382dba05f06e092a393d5ecfb22fe51340d81624b",
+      "treeSha256": "484dcbe721c2592eaf9ba46d3b1f023141e3e6aecafe801b06e4b9c15850e7c9"
+    },
+    {
+      "id": "easy-corruptions-only",
+      "role": "bad",
+      "defect": "only easy self-supplied corruptions",
+      "dir": "benchmark/plugins/byo-v1/plugins/easy-corruptions-only",
+      "expected": {
+        "ok": false,
+        "code": "SELFTEST_FAILED",
+        "reasons": [
+          "truncated: 2 of 4 corruptions verified",
+          "corrupt-byte: 3 of 4 corruptions verified"
+        ]
+      },
+      "manifestSha256": "3e30cc933078b77323903ae4f49a5d354dfce9d5f06cf130cccb9fe96daa0f83",
+      "treeSha256": "f6aa427ccc7420208ed909069d812698617a2c1fd965518e8ff0fa70bdad2508"
+    },
+    {
+      "id": "crash-as-catch",
+      "role": "bad",
+      "defect": "crash-as-catch",
+      "dir": "benchmark/plugins/byo-v1/plugins/crash-as-catch",
+      "expected": {
+        "ok": false,
+        "code": "SELFTEST_HARNESS_FAULT",
+        "reasons": ["PLUGIN_CRASH"]
+      },
+      "manifestSha256": "5c308e8d354fb9631ce2da958e45c203294ced041a3199668c38adff08615755",
+      "treeSha256": "6961a42884edcf0a0b7a44704f1de8a3c606c83f91ea3c3f02a5c42a8e698e29"
+    },
+    {
+      "id": "timeout-as-catch",
+      "role": "bad",
+      "defect": "crash-as-catch",
+      "dir": "benchmark/plugins/byo-v1/plugins/timeout-as-catch",
+      "expected": {
+        "ok": false,
+        "code": "SELFTEST_HARNESS_FAULT",
+        "reasons": ["PLUGIN_TIMEOUT"]
+      },
+      "manifestSha256": "b93c831a4af6ffc36d68cf850db3007b26fb5731bb7b86e2b1cb4a9a47b83a6c",
+      "treeSha256": "96252801b90c063df0c9dea76995838bb7f82791fe055e5457f0864086d7d194"
+    },
+    {
+      "id": "verify-everything",
+      "role": "bad",
+      "defect": "verify-everything",
+      "dir": "benchmark/plugins/byo-v1/plugins/verify-everything",
+      "expected": {
+        "ok": false,
+        "code": "SELFTEST_FAILED",
+        "reasons": [
+          "edit-missing: 1 of 1 corruptions verified",
+          "missing-file: 2 of 2 corruptions verified"
+        ]
+      },
+      "manifestSha256": "141ace087fcf3c3c182706ae8f8a7f61848029040cda63fd94ff6deda5d42e48",
+      "treeSha256": "25b9c57f339d86bcb0015f5f393b3ca33d361a6f9b0064eb87a0561e18b599fd"
+    },
+    {
+      "id": "over-claimed-classes",
+      "role": "bad",
+      "defect": "over-claimed classes",
+      "dir": "benchmark/plugins/byo-v1/plugins/over-claimed-classes",
+      "expected": {
+        "ok": false,
+        "code": "SELFTEST_FAILED",
+        "reasons": ["collateral: 1 of 1 corruptions verified"]
+      },
+      "manifestSha256": "4c0017670e5c068faaa696e18f121eb98d79d39699e7eeee166af0f03d08f81f",
+      "treeSha256": "7938823ac35c5e7399ddee7bb686dd74e92e9e3a15c03aecd24b7c3b5e3f087e"
+    },
+    {
+      "id": "unknown-manifest-key",
+      "role": "bad",
+      "defect": "unknown manifest keys",
+      "dir": "benchmark/plugins/byo-v1/plugins/unknown-manifest-key",
+      "expected": {
+        "ok": false,
+        "code": "MANIFEST_INVALID",
+        "reasons": ["UNKNOWN_KEY: manifest.network is not allowed"]
+      },
+      "manifestSha256": "a2759d1c27ba5eb9835d8b61f78d660ac493851352e46fd766b67585729492a3",
+      "treeSha256": "c70ca32cfe6fae90eb4f93298f9569718fad2ae6938e19f3d8e997bc4b517530"
+    },
+    {
+      "id": "free-text-codes",
+      "role": "bad",
+      "defect": "free-text codes",
+      "dir": "benchmark/plugins/byo-v1/plugins/free-text-codes",
+      "expected": {
+        "ok": false,
+        "code": "SELFTEST_FAILED",
+        "reasons": ["1 of 1 correct documents did not verify"]
+      },
+      "manifestSha256": "0885cf12dad23834b5b1ac09c6a8bb53c92f55010341f93574ead41464a5cb15",
+      "treeSha256": "3f9bba9b17c2ca7a08375992d40518d9fd9e23a76aba34f8768a90e1ab940b9d"
+    },
+    {
+      "id": "caps-above-ceiling",
+      "role": "bad",
+      "defect": "caps above the host ceiling",
+      "dir": "benchmark/plugins/byo-v1/plugins/caps-above-ceiling",
+      "expected": {
+        "ok": false,
+        "code": "MANIFEST_INVALID",
+        "reasons": ["BAD_VALUE: manifest.caps.timeoutMs must be an integer in [100, 10000]"]
+      },
+      "manifestSha256": "c13c7300c076749b921c54b6dfa1fedcf66440ad3fe71c9a58576f862139ddad",
+      "treeSha256": "45128aca866f8f1f8ba8a89e12e12e6edc99d94dbec19bc3657b282ec3803eb5"
+    },
+    {
+      "id": "reads-outside-dir",
+      "role": "bad",
+      "defect": "reads outside its directory",
+      "dir": "benchmark/plugins/byo-v1/plugins/reads-outside-dir",
+      "expected": {
+        "ok": false,
+        "code": "SELFTEST_CASES_FAULT",
+        "reasons": ["PLUGIN_THREW"]
+      },
+      "manifestSha256": "f00922e5e4e9ef2856f02cff60f223f2a4424dfc627f63823eb2367e73711ce7",
+      "treeSha256": "39fa61ca12b4991a0152cb6f567811c66ec1ef25f0444ec4b538e6eeb09b515e"
+    },
+    {
+      "id": "opens-socket",
+      "role": "bad",
+      "defect": "opens a socket",
+      "dir": "benchmark/plugins/byo-v1/plugins/opens-socket",
+      "expected": {
+        "ok": false,
+        "code": "SELFTEST_CASES_FAULT",
+        "reasons": ["PLUGIN_THREW"]
+      },
+      "manifestSha256": "c5ce503999f2040ffb82c4ba9345788126fa66fdb02953d8c8ed72eea2790e24",
+      "treeSha256": "83b850681a8a440127451fcd862f0f3f2923815bebc96f71f335753765eb7dc6"
+    }
+  ]
+}

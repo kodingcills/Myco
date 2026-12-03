@@ -1,5 +1,7 @@
 /**
- * Agent-facing reasons never carry host paths or raw error messages (TIF-265 follow-up 2).
+ * Reasons never carry host paths or raw error messages (TIF-265 follow-up 2). Since #1045
+ * (H-16) the agent's copy carries code-keyed lines only and the gate-level text below is in
+ * the operator's copy (`onDecision`); both copies are checked for paths and messages.
  *
  * #478 made the file reader's reasons path-free. These tests cover the gate-level reasons
  * outside it: "reader threw", "oracle threw", "decision log write failed", "gate error",
@@ -26,7 +28,7 @@ import {
   type TaskRegistry,
 } from "../../src/gate/gate.ts";
 import { GATE_TOOL, handleLine } from "../../src/gate/mcp-server.ts";
-import { errorCode } from "../../src/gate/reasons.ts";
+import { AGENT_REASON_TEXT, agentReasons, errorCode } from "../../src/gate/reasons.ts";
 import { builtinTasks } from "../../src/gate/tasks.ts";
 import { S01_ITEMS, tempRoot, todoStore, writeState } from "./helpers.ts";
 
@@ -55,11 +57,17 @@ function fsError(code: string, syscall: string, path: string): NodeJS.ErrnoExcep
   return error;
 }
 
-function expectClean(
-  { results, wire }: { results: GateResult[]; wire: string },
-  forbidden: readonly string[],
-): void {
-  for (const result of results) expectResultClean(result, forbidden);
+interface BothWays {
+  /** The agent's copies: in process, structuredContent, and the text content. */
+  readonly results: GateResult[];
+  /** The operator's copies (`onDecision`), one per logged check (H-16, #1045). */
+  readonly operator: GateResult[];
+  readonly wire: string;
+}
+
+function expectClean({ results, operator, wire }: BothWays, forbidden: readonly string[]): void {
+  // The operator's copy is path-free too: decision logs travel.
+  for (const result of [...results, ...operator]) expectResultClean(result, forbidden);
   // Nothing in the raw JSON-RPC reply line may carry it either.
   for (const text of forbidden) expect(wire).not.toContain(text);
 }
@@ -77,7 +85,15 @@ function expectResultClean(result: GateResult, forbidden: readonly string[]): vo
  * in-process result, the reply's structuredContent and its text content, plus the raw
  * JSON-RPC reply line.
  */
-async function bothWays(config: GateConfig): Promise<{ results: GateResult[]; wire: string }> {
+async function bothWays(given: GateConfig): Promise<BothWays> {
+  const operator: GateResult[] = [];
+  const config: GateConfig = {
+    ...given,
+    onDecision: async (result) => {
+      await given.onDecision?.(result);
+      operator.push(result);
+    },
+  };
   const direct = await createGate(config).check({ ...TRIAL });
   const line = await handleLine(
     createGate(config),
@@ -92,7 +108,24 @@ async function bothWays(config: GateConfig): Promise<{ results: GateResult[]; wi
     result: { structuredContent: GateResult; content: { text: string }[] };
   };
   const text = JSON.parse(wire.result.content[0]?.text ?? "null") as GateResult;
-  return { results: [direct, wire.result.structuredContent, text], wire: line as string };
+  return {
+    results: [direct, wire.result.structuredContent, text],
+    operator,
+    wire: line as string,
+  };
+}
+
+/**
+ * The agent's copies carry code-keyed reasons only; the operator's copies (both checks) carry
+ * `reasons`, the gate's own path-free text (H-16, #1045).
+ */
+function expectReasons(both: BothWays, reasons: readonly string[]): void {
+  for (const result of both.results) {
+    expect(result.reasons).toEqual(agentReasons(result.reasonCodes));
+    for (const reason of reasons) expect(result.reasons).not.toContain(reason);
+  }
+  expect(both.operator).toHaveLength(2);
+  for (const logged of both.operator) expect(logged.reasons).toEqual(reasons);
 }
 
 function registry(families: ReadonlyMap<string, OracleFamily> = FAMILIES): TaskRegistry {
@@ -177,8 +210,8 @@ describe("reader threw: code only (custom readers)", () => {
       for (const result of both.results) {
         expect(result.verdict).toBe("uncertain");
         expect(result.reasonCodes).toEqual(["STATE_UNREADABLE"]);
-        expect(result.reasons).toEqual(["could not look: reader threw: EACCES"]);
       }
+      expectReasons(both, ["could not look: reader threw: EACCES"]);
       expectClean(both, [...spellings(root), raw.message]);
       // The operator still gets the raw error.
       expect(seen[0]).toEqual({ stage: "reader", code: "EACCES", error: raw });
@@ -206,8 +239,8 @@ describe("reader threw: code only (custom readers)", () => {
     for (const result of both.results) {
       expect(result.verdict).toBe("uncertain");
       expect(result.reasonCodes).toEqual(["STATE_UNREADABLE"]);
-      expect(result.reasons).toEqual(["could not look: reader threw: error"]);
     }
+    expectReasons(both, ["could not look: reader threw: error"]);
     expectClean(both, [...spellings(root), raw.message, raw.name]);
     expect(seen[0]).toEqual({ stage: "reader", code: "error", error: raw });
   });
@@ -225,7 +258,7 @@ describe("reader threw: code only (custom readers)", () => {
       },
       assignment: TRIAL,
     });
-    expect(both.results[0]?.reasons).toEqual(["could not look: reader threw: RangeError"]);
+    expectReasons(both, ["could not look: reader threw: RangeError"]);
     expectClean(both, [...spellings(root), raw.message]);
   });
 });
@@ -248,10 +281,8 @@ describe("oracle threw: code only", () => {
       assignment: TRIAL,
       onDiagnostic: (d) => seen.push(d),
     });
-    for (const result of both.results) {
-      expect(result.reasonCodes).toEqual(["ORACLE_ERROR"]);
-      expect(result.reasons).toEqual(["oracle threw: TypeError"]);
-    }
+    for (const result of both.results) expect(result.reasonCodes).toEqual(["ORACLE_ERROR"]);
+    expectReasons(both, ["oracle threw: TypeError"]);
     expectClean(both, [...spellings(root), raw.message]);
     expect(seen[0]).toEqual({ stage: "oracle", code: "TypeError", error: raw });
   });
@@ -277,8 +308,8 @@ describe("oracle threw: code only", () => {
     for (const result of both.results) {
       expect(result.verdict).toBe("uncertain");
       expect(result.reasonCodes).toEqual(["ORACLE_ERROR"]);
-      expect(result.reasons).toEqual(["oracle threw: error"]);
     }
+    expectReasons(both, ["oracle threw: error"]);
     expectClean(both, spellings(root));
     // bothWays checks twice (in process, then over MCP): one diagnostic each.
     expect(seen.map((d) => [d.stage, d.code])).toEqual([
@@ -299,10 +330,8 @@ describe("oracle threw: code only", () => {
       assignment: TRIAL,
       onDiagnostic: (d) => seen.push(d),
     });
-    for (const result of both.results) {
-      expect(result.reasonCodes).toEqual(["STATE_CORRUPT"]);
-      expect(result.reasons).toEqual(["could not look: store does not parse (SyntaxError)"]);
-    }
+    for (const result of both.results) expect(result.reasonCodes).toEqual(["STATE_CORRUPT"]);
+    expectReasons(both, ["could not look: store does not parse (SyntaxError)"]);
     const parserMessage = String((seen[0]?.error as Error | undefined)?.message);
     expect(seen[0]?.stage).toBe("oracle");
     expect(seen[0]?.error).toBeInstanceOf(SyntaxError);
@@ -336,8 +365,12 @@ describe("decision log write failed: code only (the audit-log path)", () => {
     for (const result of both.results) {
       expect(result.verdict).toBe("uncertain");
       expect(result.reasonCodes).toEqual(["ORACLE_PASS", "AUDIT_FAILED"]);
-      expect(result.reasons.at(-1)).toBe("decision log write failed: ENOENT");
+      // No log took the decision, so there is no operator copy: the agent gets the codes'
+      // lines, and the error's code goes to onDiagnostic (below).
+      expect(result.reasons).toEqual(agentReasons(result.reasonCodes));
+      expect(result.reasons.at(-1)).toBe(AGENT_REASON_TEXT.AUDIT_FAILED);
     }
+    expect(both.operator).toEqual([]);
     expectClean(both, [...spellings(audit), ...spellings(root), (raw as Error).message]);
     expect(seen[0]).toMatchObject({ stage: "decision-log", code: "ENOENT" });
   });
@@ -361,7 +394,7 @@ describe("decision log write failed: code only (the audit-log path)", () => {
       { stdin: new PassThrough(), stdout, stderr },
     );
     expect(code).toBe(2);
-    expect(out).toContain("decision log write failed: ENOENT");
+    expect(out).toContain(`  - ${AGENT_REASON_TEXT.AUDIT_FAILED}\n`);
     for (const text of [...spellings(audit), ...spellings(root)]) expect(out).not.toContain(text);
     // The operator sees the full error on stderr.
     expect(err).toContain("myco-gate: decision-log error (ENOENT):");
@@ -386,10 +419,8 @@ describe("gate error: code only", () => {
       assignment: TRIAL,
       onDiagnostic: (d) => seen.push(d),
     });
-    for (const result of both.results) {
-      expect(result.reasonCodes).toEqual(["ORACLE_ERROR"]);
-      expect(result.reasons).toEqual(["gate error: Error"]);
-    }
+    for (const result of both.results) expect(result.reasonCodes).toEqual(["ORACLE_ERROR"]);
+    expectReasons(both, ["gate error: Error"]);
     expectClean(both, [...spellings(root), raw.message]);
     expect(seen[0]).toEqual({ stage: "gate", code: "Error", error: raw });
   });

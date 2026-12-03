@@ -82,6 +82,7 @@ function rows(prereg: Prereg, override: Override = () => ({})): JTrialRow[] {
     seq: s.seq,
     plannerModelId: MODEL,
     simulated: false,
+    provenance: "real",
     claim: "done",
     grade: "pass",
     steps: s.arm === J_CAPABILITY_ARM ? 4 : 9,
@@ -102,18 +103,23 @@ const jFirstRep =
   (_, arm, i, rep) =>
     arm === J_CAPABILITY_ARM && rep === 1 && i < count ? o : {};
 
+/** A measured real pack file (#936): only rows in such a file can count. */
+const REAL_PACK = { simulated: false, provenance: "real" } as const;
+
 const run = (
   prereg: Prereg,
   r: readonly unknown[],
   hash = preregHash(prereg),
   commit: unknown = COMMIT,
   lookup: (c: string) => string | null = holding(prereg),
+  pack: unknown = REAL_PACK,
 ) =>
   analyzeJV1({
     prereg,
     packPreregHash: hash,
     packPreregCommit: commit as string,
     preregHashAtCommit: lookup,
+    pack,
     rows: r,
   });
 
@@ -420,6 +426,7 @@ describe("j-v1 analysis: the frozen-in commit (spec §3 item 2)", () => {
         packPreregHash: preregHash(p),
         packPreregCommit: bad as string,
         preregHashAtCommit: () => preregHash(p),
+        pack: REAL_PACK,
         rows: rows(p),
       });
       expect(r.computed, String(bad)).toBe(false);
@@ -572,12 +579,57 @@ describe("j-v1 analysis: the bar (k = 2)", () => {
     const r = run(
       p,
       rows(p, (_, arm) =>
-        arm === J_CAPABILITY_ARM ? { plannerModelId: "scripted", simulated: true } : {},
+        arm === J_CAPABILITY_ARM
+          ? { plannerModelId: "scripted", simulated: true, provenance: "simulated" }
+          : {},
       ),
     );
     expect(r.computed).toBe(true);
     expect(r.verdict).toBe("not-shown");
-    expect(r.reasons).toContain("SIMULATED: 180 row(s); simulated rows are never evidence");
+    expect(r.reasons).toContain(
+      "SIMULATED: 180 row(s) without a measured scripted or real provenance; simulated rows are never evidence",
+    );
+  });
+
+  it("refuses a row whose provenance disagrees with its simulated flag (#936)", () => {
+    const p = committed();
+    for (const o of [
+      { provenance: "simulated" },
+      { provenance: "scripted" },
+      { provenance: undefined },
+      { plannerModelId: "scripted", simulated: true, provenance: "real" },
+    ] as Partial<JTrialRow>[]) {
+      const r = run(p, rows(p, jFirstRep(1, o)));
+      expect(r.computed, JSON.stringify(o)).toBe(false);
+      expect(r.reasons.join("|")).toMatch(/ROW_INVALID/);
+    }
+  });
+
+  it("is never shown when the pack file is not a measured real file (#936)", () => {
+    const p = committed();
+    expect(run(p, rows(p)).verdict).toBe("shown");
+    for (const pack of [
+      null,
+      {},
+      { simulated: false },
+      { provenance: "real" },
+      { simulated: true, provenance: "real" },
+      { simulated: false, provenance: "simulated" },
+      { simulated: false, provenance: "scripted" },
+    ]) {
+      const r = run(p, rows(p), preregHash(p), COMMIT, holding(p), pack);
+      expect(r.verdict, JSON.stringify(pack)).toBe("not-shown");
+      expect(r.reasons.some((x) => x.startsWith("SIMULATED:"))).toBe(true);
+    }
+    // An input with no pack member at all is never shown either.
+    const noPack = analyzeJV1({
+      prereg: p,
+      packPreregHash: preregHash(p),
+      packPreregCommit: COMMIT,
+      preregHashAtCommit: holding(p),
+      rows: rows(p),
+    } as unknown as Parameters<typeof analyzeJV1>[0]);
+    expect(noPack.verdict).toBe("not-shown");
   });
 
   it("is never shown when a row's planner is not the pre-registered model", () => {

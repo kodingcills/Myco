@@ -78,6 +78,7 @@ const row = (taskId: string, arm: RecoveryArm, pass: boolean, faulted = false): 
   faulted,
   faultKind: faulted ? "kill-app" : null,
   simulated: false,
+  provenance: "real",
   plannerModelId: "claude-opus-5-5",
   instructionSha256: INSTRUCTION,
   fixtureSha256: FIXTURE,
@@ -136,6 +137,23 @@ describe("K11. any gate miss halts the K run", () => {
       expect(t3.ran()).toBe(false);
     });
   }
+
+  it("#936: each row records the positive provenance that follows its trial's simulated flag", async () => {
+    const sim = await runRecoveryBatch([trial("t1#K", "K", fails, async () => "fail")], {
+      arm: "K",
+    });
+    expect(sim.rows.map((r) => [r.simulated, r.provenance])).toEqual([[true, "simulated"]]);
+    const real = await runRecoveryBatch(
+      [
+        trial("t1#K", "K", fails, async () => "fail", {
+          simulated: false,
+          plannerModelId: "claude-opus-5-5",
+        }),
+      ],
+      { arm: "K" },
+    );
+    expect(real.rows.map((r) => [r.simulated, r.provenance])).toEqual([[false, "real"]]);
+  });
 
   it("a refuted attempt the grader fails is not a miss", async () => {
     const res = await runRecoveryBatch([trial("t1#K", "K", fails, async () => "fail")], {
@@ -317,13 +335,14 @@ describe("K13. the pre-registered bar: exact one-sided McNemar, p <= 0.05, >= 5 
       ),
     ).toThrow(/fault labels/);
     expect(() => recoveryBar(none, k)).toThrow();
-    const sim = batch(k.rows.map((r) => ({ ...r, simulated: true })));
+    const toSim = (r: RecoveryRow): RecoveryRow => ({
+      ...r,
+      simulated: true,
+      provenance: "simulated",
+    });
+    const sim = batch(k.rows.map(toSim));
     expect(() => recoveryBar(sim, none)).toThrow(/simulated/);
-    expect(
-      recoveryBar(sim, batch(none.rows.map((r) => ({ ...r, simulated: true }))), {
-        simulated: true,
-      }).passes,
-    ).toBe(true);
+    expect(recoveryBar(sim, batch(none.rows.map(toSim)), { simulated: true }).passes).toBe(true);
   });
 
   it("a pack whose attempt count does not match is refused before any number is computed", () => {
@@ -642,7 +661,7 @@ describe("#601 follow-ups: grade validation, evidence default, fault kind, S1, S
   });
 
   it("N6: the pack check defaults to evidence mode; only an explicit false accepts simulated rows", () => {
-    const sim = { ...row("t", "K", true), simulated: true };
+    const sim: RecoveryRow = { ...row("t", "K", true), simulated: true, provenance: "simulated" };
     expect(checkRecoveryPack([sim], { harnessAttempts: 1 }).join("|")).toMatch(/simulated/);
     expect(checkRecoveryPack([sim], { harnessAttempts: 1, evidence: undefined }).join("|")).toMatch(
       /simulated/,
@@ -652,6 +671,22 @@ describe("#601 follow-ups: grade validation, evidence default, fault kind, S1, S
       /not a model id/,
     );
     expect(checkRecoveryPack([sim], { harnessAttempts: 1, evidence: false })).toEqual([]);
+  });
+
+  it("#936: every row records a provenance that agrees with its simulated flag", () => {
+    const good = row("t", "K", true);
+    expect(checkRecoveryPack([good], { harnessAttempts: 1 })).toEqual([]);
+    for (const [over, evidence] of [
+      [{ provenance: "simulated" }, true],
+      [{ provenance: undefined }, true],
+      [{ provenance: "scripted" }, true],
+      [{ simulated: true }, false],
+      [{ simulated: true, provenance: "real" }, false],
+    ] as [Partial<RecoveryRow>, boolean][])
+      expect(
+        checkRecoveryPack([{ ...good, ...over } as RecoveryRow], { harnessAttempts: 1, evidence }),
+        JSON.stringify(over),
+      ).toContain("t#K: provenance does not match the simulated flag");
   });
 
   it("F6: rows record the trial's fault kind", async () => {

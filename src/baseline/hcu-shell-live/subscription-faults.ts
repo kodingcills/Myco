@@ -28,6 +28,7 @@ import {
   apiKeySourceProblem,
   classOfClaimlessCleanResult,
   classOfUncleanRun,
+  rawApiKeySourceProblem,
 } from "../../pilot/claude-cli.ts";
 import type { PilotHarnessClass } from "../../pilot/ledger.ts";
 
@@ -72,4 +73,13 @@ export function undecidedCleanCallClass(
  */
 export function reportsApiKeySource(messages: readonly Record<string, unknown>[]): boolean {
   return apiKeySourceProblem(messages) !== null;
+}
+
+/**
+ * The myco-gate arm's `rawApiKeySourceProblem` (#608 F3): for a stream that does not parse,
+ * the raw stdout naming an `apiKeySource` other than `none`, so a torn stream cannot hide an
+ * API-key session.
+ */
+export function rawStdoutReportsApiKeySource(stdout: string): boolean {
+  return rawApiKeySourceProblem(stdout) !== null;
 }
