@@ -27,8 +27,8 @@
  *    and every loadable module in the checkout must be
  *    the pinned checkout's, so a module planted in, or changed in, the checkout is refused even
  *    when every pinned file is clean;
- *  - refuses a launched trial whose route file (`model-route.json`) on disk is not the one the
- *    launcher wrote, by the SHA-256 the run stamp records (#1103);
+ *  - requires the route file (`model-route.json`) to be a regular file with one link and the
+ *    SHA-256 the run stamp records (#1103, #1123);
  *  - refuses a run whose stamp does not record the pinned Hugging Face asset revision and the
  *    pinned runtime rewrite module (#1021, OSWORLD_HF_ASSETS), so no score rests on assets
  *    fetched from a moving branch;
@@ -42,7 +42,15 @@
  * Independence: it imports nothing from src/gate or src/gate-hooks; neither imports it
  * (test/benchmark/independence.test.ts). Reasons are codes.
  */
-import { existsSync, readFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+} from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { sha256Hex } from "./import.ts";
 import {
@@ -484,14 +492,30 @@ export function runStampProblems(
 
 const SHA256 = /^[0-9a-f]{64}$/;
 
-/**
- * Codes for a route file on disk that is not the one the launcher stamped (#1103): missing, or
- * at a SHA-256 other than the stamp's `routeSha256`. Empty when it is the stamped file.
- */
+/** Checks the launcher's route file and its stamped digest for both grading and plumbing. */
 export function routeFileProblems(runDir: string, stamp: RunStamp): string[] {
-  const p = join(runDir, RUN_ROUTE_FILE);
-  if (!existsSync(p)) return ["ROUTE_FILE_MISSING"];
-  return sha256Hex(readFileSync(p)) === stamp.routeSha256 ? [] : ["ROUTE_FILE_MODIFIED"];
+  const path = join(runDir, RUN_ROUTE_FILE);
+  try {
+    const entry = lstatSync(path);
+    if (!entry.isFile()) return ["ROUTE_FILE_INVALID"];
+    // Refuse a symlink swapped in after lstat and avoid waiting for a writer on a swapped-in FIFO.
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.dev !== entry.dev || stat.ino !== entry.ino)
+        return ["ROUTE_FILE_INVALID"];
+      if (stat.nlink !== 1) return ["ROUTE_FILE_INVALID"];
+      return sha256Hex(readFileSync(fd)) === stamp.routeSha256 ? [] : ["ROUTE_FILE_MODIFIED"];
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    return [
+      (error as NodeJS.ErrnoException).code === "ENOENT"
+        ? "ROUTE_FILE_MISSING"
+        : "ROUTE_FILE_INVALID",
+    ];
+  }
 }
 
 /**
