@@ -805,7 +805,7 @@ export function buildW1Snapshot(
         if (t >= 18) {
           status = "failed";
           verdictLabel = "Failed";
-          causeLine = "Worksheet was locked during cp1";
+          causeLine = "The worksheet was locked during checkpoint 1";
           errorCode = "STALE_CELL_REF";
           checkpoints = [
             {
@@ -921,7 +921,7 @@ export function buildW1Snapshot(
           verdictLabel = "Failed";
           causeLine = "Mapped “Category” instead of “Item #”";
           errorCode = "TARGET_MISMATCH";
-          needsYouReason = "failed at cp2";
+          needsYouReason = "failed at checkpoint 2";
           checkpoints = [
             {
               id: "cp1",
@@ -1628,7 +1628,7 @@ export function buildW1Snapshot(
       umbrella.causeLine =
         "Mapped column B (“Category”) instead of column A (“Item #”) on sheet Q3_Prices";
       umbrella.errorCode = "TARGET_MISMATCH";
-      umbrella.needsYouReason = "failed at cp2";
+      umbrella.needsYouReason = "failed at checkpoint 2";
     }
     // Keep non-stress suppliers as verified chips so all 5 worst-case cards fit at zoom 1.0,
     // while still populating 14 needs-you items in the strip when t >= 30.
@@ -2149,7 +2149,7 @@ export function buildScaleSnapshot(
         queuedReason: hasSensed ? undefined : "waits for inventory",
         asksReason: isAsks ? "Duplicate item column in header row" : undefined,
         needsYouReason: isFailed
-          ? "failed at cp2"
+          ? "failed at checkpoint 2"
           : isHold
             ? `wants to overwrite sheet-${String(i + 1).padStart(3, "0")}.xlsx`
             : isAsks

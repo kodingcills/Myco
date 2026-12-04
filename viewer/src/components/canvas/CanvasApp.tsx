@@ -1296,7 +1296,7 @@ export function CanvasApp() {
                       ? "wants to overwrite q3-summary.xlsx"
                       : top.status === "asks"
                         ? "asks about merged cells in row 2"
-                        : "failed at cp2")}
+                        : "failed at checkpoint 2")}
                 </span>
                 {top.status === "hold" ? (
                   <button

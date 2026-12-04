@@ -1294,10 +1294,8 @@ function drawNodeCard(params: {
     ctx.fillStyle = color.text.primary;
     const heading = "You have control";
     ctx.fillText(heading, x + pad, bodyTop + 9);
-    const hw = ctx.measureText(heading).width;
+    // The internal handoff id (ho-3) is not shown: it means nothing to the operator.
     setCanvasFont(ctx, FONT_DATA);
-    ctx.fillStyle = color.text.tertiary;
-    ctx.fillText(node.takeover.handoffId, x + pad + hw + space["2"], bodyTop + 9);
     ctx.fillStyle = color.text.secondary;
     const counts = `${pluralCount(node.takeover.keys, "key", "keys")}, ${pluralCount(node.takeover.clicks, "click", "clicks")}`;
     ctx.fillText(counts, x + pad, bodyTop + 28);
