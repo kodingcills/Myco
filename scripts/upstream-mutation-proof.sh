@@ -763,7 +763,7 @@ run_mutant T5-launcher-runner-unbounded "$L" '    timeoutS: taskTimeoutS + TRIAL
 run_mutant T6-launcher-bound-ignores-task-clock "$L" '    timeoutS: taskTimeoutS + TRIAL_OVERHEAD_S,' '    timeoutS: 1800 + TRIAL_OVERHEAD_S,' "$TL" "#1122" 'expected \[ 3300 \] to deeply equal \[ 2100 \]'
 run_mutant T7-launcher-timeout-not-reported "$L" 'timedOut: exitCode === RUNNER_TIMED_OUT_EXIT }' 'timedOut: false }' "$TL" "#1122" 'expected false to be true'
 run_mutant T8-runner-start-unbounded "$C" '    timeout: inv.timeoutS * 1000,
-' '' "$TC" '#1122: the real runner start is bounded' 'expected 0 to be 124'
+' '' "$TC" '#1122: the real runner start is bounded' 'expected \+0 to be 124'
 run_mutant T9-runner-timeout-reported-as-exit "$C" '  if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT")
     return RUNNER_TIMED_OUT_EXIT;
 ' '' "$TC" '#1122: the real runner start is bounded' 'expected 1 to be 124'
