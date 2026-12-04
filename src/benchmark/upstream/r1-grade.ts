@@ -21,9 +21,14 @@
  *    the one the container runtime reported for each desktop, which the fleet provider
  *    appended to the run's desktop ledger, tied to the same stamp;
  *  - refuses a launched trial whose stamp does not show the runner's import surface as pinned
- *    (`importSurfaceProblems`): the modules the launcher staged must be the pinned bytes, and
- *    every loadable module in the checkout must be the pinned checkout's, so a module planted
- *    in, or changed in, the checkout is refused even when every pinned file is clean;
+ *    (`importSurfaceProblems`): the modules the launcher staged must be the pinned bytes (the
+ *    fleet provider, the asset pin, the route and capture modules at their
+ *    `OSWORLD_ROUTE_MODULES` pins and the DONE hook at its digest-only pin `DONE_HOOK`, #1103),
+ *    and every loadable module in the checkout must be
+ *    the pinned checkout's, so a module planted in, or changed in, the checkout is refused even
+ *    when every pinned file is clean;
+ *  - refuses a launched trial whose route file (`model-route.json`) on disk is not the one the
+ *    launcher wrote, by the SHA-256 the run stamp records (#1103);
  *  - refuses a run whose stamp does not record the pinned Hugging Face asset revision and the
  *    pinned runtime rewrite module (#1021, OSWORLD_HF_ASSETS), so no score rests on assets
  *    fetched from a moving branch;
@@ -40,7 +45,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { sha256Hex } from "./import.ts";
-import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_HF_ASSETS } from "./pins.ts";
+import {
+  MYCO_FLEET,
+  OSWORLD_DONE_HOOK_SHA256,
+  OSWORLD_HARNESS,
+  OSWORLD_HF_ASSETS,
+  OSWORLD_ROUTE_MODULES,
+} from "./pins.ts";
 
 /** The grader version every R1 row must carry: the upstream evaluate path at the pin. */
 export const OSWORLD_EVALUATE_GRADER = `osworld-desktopenv-evaluate@${OSWORLD_HARNESS.commit}`;
@@ -261,6 +272,7 @@ const readText = (p: string) => (existsSync(p) ? readFileSync(p, "utf8") : null)
  *     myco-run-stamp.json               the run stamp (`RUN_STAMP_FILE`)
  *     myco-fleet-desktops.jsonl         the desktop ledger (`DESKTOP_LEDGER_FILE`)
  *     model-route.json                  the route file, passed as `--myco_model_route`
+ *                                       (`RUN_ROUTE_FILE`; its SHA-256 is in the stamp)
  *     results/                          the runner's `--result_dir` (`RUN_RESULTS_DIR`)
  *       <stamp.resultTxt>               where upstream writes `result.txt` and `traj.jsonl`
  *     claude-code/<run id>/, myco-decisions/   the route's and the recorder's own records
@@ -270,6 +282,8 @@ const readText = (p: string) => (existsSync(p) ? readFileSync(p, "utf8") : null)
  * which empties an example directory that has no `result.txt`, never touches it.
  */
 export const RUN_STAMP_FILE = "myco-run-stamp.json";
+/** The run's $0 model route file, passed as `--myco_model_route`; the stamp records its SHA-256. */
+export const RUN_ROUTE_FILE = "model-route.json";
 /** The runner's `--result_dir`, inside the run directory; the stamp's `resultTxt` is relative to it. */
 export const RUN_RESULTS_DIR = "results";
 export const RUN_STAMP_SCHEMA = "myco.r1.run-stamp/1";
@@ -294,6 +308,8 @@ export interface RunStamp {
   readonly harness: Omit<HarnessStamp, "imageDigest">;
   /** Every module the runner can import from the search path the launcher set (#745 B2). */
   readonly imports: ImportSurfaceStamp;
+  /** SHA-256 of the route file the launcher wrote (`RUN_ROUTE_FILE`), as written (#1103). */
+  readonly routeSha256: string;
   /** SHA-256 of the canonical JSON of every other field: an edited stamp no longer matches. */
   readonly sha256: string;
 }
@@ -329,6 +345,31 @@ export const STAGED_MODULES: Readonly<
   "hf_asset_pin.py": { repoPath: OSWORLD_HF_ASSETS.module, sha256: OSWORLD_HF_ASSETS.moduleSha256 },
 };
 
+/**
+ * The route and capture modules every R1 launch stages as extra modules (#1103): file name ->
+ * repo path and its `OSWORLD_ROUTE_MODULES` pin. The launcher refuses one at any other digest;
+ * the grader expects exactly these digests, whatever its caller or the stamp says.
+ */
+export const ROUTE_MODULES: Readonly<
+  Record<string, { readonly repoPath: string; readonly sha256: string }>
+> = Object.fromEntries(
+  Object.entries(OSWORLD_ROUTE_MODULES).map(([repoPath, sha256]) => [
+    basename(repoPath),
+    { repoPath, sha256 },
+  ]),
+);
+
+/**
+ * The DONE hook every R1 launch stages as its one further extra module (#1103), pinned by
+ * digest only (`OSWORLD_DONE_HOOK_SHA256`): this module never names it. The launcher stages
+ * exactly one `myco_*.py` module beyond `ROUTE_MODULES`, and only at this digest; the grader
+ * expects exactly one such staged module at this digest, and reports it under `label`.
+ */
+export const DONE_HOOK = { label: "done-hook", sha256: OSWORLD_DONE_HOOK_SHA256 } as const;
+
+/** The file names an extra staged module may have (the launcher's own rule, `launch.ts`). */
+const EXTRA_MODULE_NAME = /^myco_[a-z0-9_]+\.py$/;
+
 /** SHA-256 of the canonical JSON of a checkout's module map (path -> SHA-256). */
 export const importSurfaceSha256 = (files: Readonly<Record<string, string>>) =>
   sha256Hex(canonical(files));
@@ -338,26 +379,35 @@ const isRecord = (v: unknown): v is Readonly<Record<string, unknown>> =>
 
 /**
  * Codes for every way a run stamp's import record is not the pinned one: another layout, a
- * staged module other than the pinned bytes (or the caller's expected extra modules), a
- * staged module missing or unexpected, or a checkout whose loadable modules are not exactly
- * the pinned checkout's (a planted, shadowing, modified or missing module). Empty when it is.
+ * staged module other than the pinned bytes (`STAGED_MODULES`, `ROUTE_MODULES` and `DONE_HOOK`,
+ * from `pins.ts` only: no caller and no stamp supplies an expected digest, #1103), a staged module
+ * missing or unexpected, or a checkout whose loadable modules are not exactly the pinned
+ * checkout's (a planted, shadowing, modified or missing module). Empty when it is.
  */
-export function importSurfaceProblems(
-  imports: unknown,
-  extraModules: Readonly<Record<string, string>> = {},
-): string[] {
+export function importSurfaceProblems(imports: unknown): string[] {
   if (!isRecord(imports)) return ["IMPORTS_MISSING"];
   const out: string[] = [];
   if (imports.layout !== IMPORT_LAYOUT) out.push("IMPORT_LAYOUT_MISMATCH");
-  const want: Record<string, string> = { ...extraModules };
-  for (const [name, pin] of Object.entries(STAGED_MODULES)) want[name] = pin.sha256;
   const staged = isRecord(imports.staged) ? imports.staged : {};
   if (!isRecord(imports.staged)) out.push("IMPORT_STAGED_MISSING");
+  const want: Record<string, string> = {};
+  for (const [name, pin] of Object.entries(ROUTE_MODULES)) want[name] = pin.sha256;
+  for (const [name, pin] of Object.entries(STAGED_MODULES)) want[name] = pin.sha256;
+  // The DONE hook, by digest only: exactly one further `myco_*.py` staged module, at its pin.
+  // A lone further module at another digest is the hook modified; none at all is it missing.
+  const further = Object.keys(staged)
+    .filter((name) => !Object.hasOwn(want, name) && EXTRA_MODULE_NAME.test(name))
+    .sort();
+  const offPin = further.length === 1 ? further[0] : undefined;
+  const hook = further.find((name) => staged[name] === DONE_HOOK.sha256) ?? offPin;
   for (const name of [...new Set([...Object.keys(want), ...Object.keys(staged)])].sort()) {
+    if (name === hook) continue;
     if (!Object.hasOwn(staged, name)) out.push(`IMPORT_STAGED_MISSING:${name}`);
     else if (!Object.hasOwn(want, name)) out.push(`IMPORT_STAGED_UNEXPECTED:${name}`);
     else if (staged[name] !== want[name]) out.push(`IMPORT_STAGED_MODIFIED:${name}`);
   }
+  if (hook === undefined) out.push(`IMPORT_STAGED_MISSING:${DONE_HOOK.label}`);
+  else if (staged[hook] !== DONE_HOOK.sha256) out.push(`IMPORT_STAGED_MODIFIED:${DONE_HOOK.label}`);
   if (!isRecord(imports.checkout)) out.push("IMPORT_SURFACE_MISSING");
   else if (
     importSurfaceSha256(imports.checkout as Record<string, string>) !==
@@ -427,7 +477,21 @@ export function runStampProblems(
   )
     out.push("RUN_STAMP_RESULT_PATH");
   if (!s.harness || typeof s.harness !== "object") out.push("RUN_STAMP_NO_HARNESS");
+  if (typeof s.routeSha256 !== "string" || !SHA256.test(s.routeSha256))
+    out.push("RUN_STAMP_NO_ROUTE");
   return out;
+}
+
+const SHA256 = /^[0-9a-f]{64}$/;
+
+/**
+ * Codes for a route file on disk that is not the one the launcher stamped (#1103): missing, or
+ * at a SHA-256 other than the stamp's `routeSha256`. Empty when it is the stamped file.
+ */
+export function routeFileProblems(runDir: string, stamp: RunStamp): string[] {
+  const p = join(runDir, RUN_ROUTE_FILE);
+  if (!existsSync(p)) return ["ROUTE_FILE_MISSING"];
+  return sha256Hex(readFileSync(p)) === stamp.routeSha256 ? [] : ["ROUTE_FILE_MODIFIED"];
 }
 
 /**
@@ -471,9 +535,10 @@ export interface R1RunGrade extends R1ExampleGrade {
 /**
  * Grade one launched trial from its run directory: the run stamp the launcher wrote there,
  * the desktop ledger the fleet provider appended to, and the `result.txt` and `traj.jsonl`
- * upstream wrote at the path the stamp names, under the run's `results/`. The caller names the trial (run id, task id),
- * the pre-registered image digest and the digests of any extra modules it had the launcher
- * stage (file name -> SHA-256; none by default); it never supplies a stamp.
+ * upstream wrote at the path the stamp names, under the run's `results/`. The route file must
+ * be the one the stamp records (#1103). The caller names the trial (run id, task id) and the
+ * pre-registered image digest; it never supplies a stamp or a module digest: the staged
+ * modules are held to their pins (`importSurfaceProblems`).
  */
 export function gradeR1Run(
   runDir: string,
@@ -481,7 +546,6 @@ export function gradeR1Run(
     readonly runId: string;
     readonly taskId: string;
     readonly registeredImageDigest: string;
-    readonly extraModules?: Readonly<Record<string, string>>;
   },
 ): R1RunGrade {
   const refused = (codes: readonly string[]): R1RunGrade => ({
@@ -511,7 +575,8 @@ export function gradeR1Run(
   if (problems.length > 0) return refused(problems);
   const stamp = parsed as RunStamp;
   const ledger = ledgerImageDigest(readText(join(runDir, DESKTOP_LEDGER_FILE)), stamp.sha256);
-  const imports = importSurfaceProblems(stamp.imports, expected.extraModules);
+  const imports = importSurfaceProblems(stamp.imports);
+  const route = routeFileProblems(runDir, stamp);
   const grade: R1RunGrade = {
     ...gradeR1Example({
       taskId: expected.taskId,
@@ -522,7 +587,7 @@ export function gradeR1Run(
     runId: stamp.runId,
     arm: stamp.arm,
   };
-  const before = [...ledger.codes, ...imports];
+  const before = [...ledger.codes, ...imports, ...route];
   if (before.length === 0) return grade;
   const harness = grade.status === "ungradable" ? grade.codes : [];
   return {

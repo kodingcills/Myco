@@ -31,7 +31,8 @@
  *      module here imports gate code;
  *  (c) `evaluator-scored`: Myco's R1 grader (`r1-grade.ts` `gradeR1Run`) finds a score OSWorld's
  *      own `env.evaluate()` wrote to `result.txt`, under the run stamp the R1 launcher wrote for
- *      this trial with the pinned harness (pass or fail, never ungradable).
+ *      this trial with the pinned harness, the pinned staged modules and the stamped route file
+ *      (pass or fail, never ungradable).
  * The run directory is the R1 launcher's (`./launch.ts`, #1091): named by the run id, with the
  * run stamp and desktop ledger at its root, the route file the runner got as
  * `--myco_model_route`, and upstream's outputs under `results/` (r1-grade.ts, "One trial's run
@@ -58,6 +59,7 @@ import {
   ledgerImageDigest,
   type R1ExampleGrade,
   RUN_RESULTS_DIR,
+  RUN_ROUTE_FILE,
   RUN_STAMP_FILE,
 } from "./r1-grade.ts";
 
@@ -84,7 +86,7 @@ const GATE_API = "myco.gate/v1";
 
 export const MANIFEST_FILE = "plumbing-run.json";
 /** The route file in the run directory, which the launcher passes as `--myco_model_route`. */
-export const ROUTE_FILE = "model-route.json";
+export const ROUTE_FILE = RUN_ROUTE_FILE;
 export const META_FILE = "plumbing-meta.json";
 /**
  * The run stamp the R1 launcher wrote for the trial (#1091: one layout, r1-grade.ts): the
@@ -453,20 +455,6 @@ function gateFired(
   return [...codes];
 }
 
-/**
- * The extra modules a stamp records as staged: its `myco_*.py` names. A pinned staged module
- * among them (the fleet provider) is still checked against its pin: `importSurfaceProblems`
- * puts the pinned digest over any the caller supplies.
- */
-function stampedExtraModules(imports: unknown): Record<string, string> {
-  const staged = (imports as { staged?: unknown } | null)?.staged;
-  if (!staged || typeof staged !== "object" || Array.isArray(staged)) return {};
-  const out: Record<string, string> = {};
-  for (const [name, digest] of Object.entries(staged))
-    if (/^myco_[a-z0-9_]+\.py$/.test(name) && typeof digest === "string") out[name] = digest;
-  return out;
-}
-
 function isManifest(v: unknown): v is OsworldPlumbingManifest {
   const m = v as Record<string, unknown> | null;
   return (
@@ -608,11 +596,12 @@ export function evaluateOsworldPlumbingRun(
     else {
       // #1091: the R1 grader's own read of the launcher's run directory (`gradeR1Run`): the run
       // stamp bound to this run, task and result path, the desktop ledger bound to that stamp,
-      // every pinned harness file and the import record. Plumbing, never evidence, so two
-      // inputs only the pre-registration fixes for an R1 row stand in: the image digest is the
+      // every pinned harness file, the import record and the stamped route file. Every staged
+      // module, the route, DONE hook and capture modules included, is held to its pin
+      // (`pins.ts`), never to the stamp's digest (#1103). Plumbing, never evidence, so one
+      // input only the pre-registration fixes for an R1 row stands in: the image digest is the
       // one digest the ledger records for this stamp (its form, its binding and its being one
-      // digest are still checked), and the extra staged modules (the route and the DONE hook,
-      // `myco_*.py`) are taken as stamped. The pinned staged modules are always checked.
+      // digest are still checked).
       const ledger = ledgerImageDigest(
         readRegular(join(root, DESKTOP_LEDGER_FILE)) ?? null,
         String(stamp.sha256),
@@ -621,7 +610,6 @@ export function evaluateOsworldPlumbingRun(
         runId: manifest.runId,
         taskId: manifest.taskId,
         registeredImageDigest: ledger.digest ?? "",
-        extraModules: stampedExtraModules(stamp.imports),
       });
       scored = grade.status === "ungradable" ? [...grade.codes] : [];
     }

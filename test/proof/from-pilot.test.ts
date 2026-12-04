@@ -12,14 +12,16 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { registerTask } from "../../src/benchmark/gated-rows.ts";
 import { anchorPathFor } from "../../src/m2/attempt-ledger.ts";
 import { R1AttemptSink } from "../../src/pilot/ab.ts";
@@ -50,6 +52,43 @@ import {
 } from "../../src/proof/from-pilot.ts";
 import { sha256Hex } from "../../src/proof/ledger.ts";
 import { config, PUBLISHED, ROOT, SOURCES, tmp } from "../pilot/helpers.ts";
+import { type FlipMode, startFlipper } from "./flipper.ts";
+
+const hooks = vi.hoisted(() => ({
+  /**
+   * One-shot hooks on `existsSync` (#1005 B4): the function for a path runs once, inside the
+   * first `existsSync` of exactly that path, before the real lookup. Every other call passes
+   * through unchanged. Each hook removes itself when it runs.
+   */
+  beforeExists: new Map<string, () => void>(),
+  /** The same, on `lstatSync` (#1005 B6: the attempt ledger is looked up with `lstat`). */
+  beforeLstat: new Map<string, () => void>(),
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs")>();
+  const runHook = (map: Map<string, () => void>, p: unknown) => {
+    const h = map.get(String(p));
+    if (h !== undefined) {
+      map.delete(String(p));
+      h();
+    }
+  };
+  const existsSync = ((p: unknown) => {
+    runHook(hooks.beforeExists, p);
+    return real.existsSync(p as string);
+  }) as typeof real.existsSync;
+  const lstatSync = ((p: unknown, ...rest: unknown[]) => {
+    runHook(hooks.beforeLstat, p);
+    return (real.lstatSync as (...a: unknown[]) => unknown)(p, ...rest);
+  }) as typeof real.lstatSync;
+  return {
+    ...real,
+    default: { ...real, existsSync, lstatSync },
+    existsSync,
+    lstatSync,
+  };
+});
 
 /** A small simulated run: the first `n` trials of the reviewed config. */
 async function simulatedRun(opts: {
@@ -707,14 +746,23 @@ describe("the gate registry and the gate result are bound to the arm row (#737 i
     for (const [name, text] of [
       ["free text", JSON.stringify({ ...record, reasons: ["looks fine"] })],
       ["a non-code reason", JSON.stringify({ ...record, reasonCodes: ["LOOKS_FINE"] })],
+      [
+        "a non-code reason on a non-verified result",
+        JSON.stringify({
+          ...record,
+          verdict: "refuted",
+          accepted: false,
+          reasonCodes: ["LOOKS_FINE"],
+        }),
+      ],
       ["not JSON", "{torn"],
     ] as const) {
       const dir = copyRun(plain.dir);
       rebindGateResult(dir, key(), text);
       expect(
-        codeOf(() => pilotProofInput(dir, key())),
+        messageOf(() => pilotProofInput(dir, key())),
         name,
-      ).toBe("PROOF_PILOT_VERDICT");
+      ).toBe("PROOF_PILOT_VERDICT: the gate result is not the closed codes-only shape");
     }
   });
 
@@ -1580,4 +1628,439 @@ describe("symlinks above the evidence files are refused (round-1 N3)", () => {
     symlinkSync(join(tmp(), "gone"), join(dir, SIMULATED_FILE));
     expect(pilotProofInput(dir, plain.keys[0] as string).input.simulated).toBe(true);
   });
+});
+
+describe("export-pilot: gate-result containment in a marked run (#1006)", () => {
+  function markedRunThroughLink() {
+    const dir = realpathSync.native(copyRun(plain.dir));
+    const key = plain.keys[0] as string;
+    expect(loadLedger(join(dir, PROGRESS_FILE)).header?.gateBinding).toBe(GATE_BINDING);
+    const link = join(tmp("myco-proof-gate-result-link-"), "run");
+    symlinkSync(dir, link);
+    const trial = join(dir, "trials", key);
+    return { dir, key, link, trial, result: join(trial, PILOT_GATE_RESULT_FILE) };
+  }
+
+  it("reads the gate result from the pinned run after the named run link is retargeted", () => {
+    const { key, link, trial } = markedRunThroughLink();
+    const other = copyRun(plain.dir);
+    unlinkSync(join(other, "trials", key, PILOT_GATE_RESULT_FILE));
+    const doc = join(trial, PILOT_DOC_FILE);
+    hooks.beforeLstat.set(doc, () => {
+      unlinkSync(link);
+      symlinkSync(other, link);
+    });
+    try {
+      const out = join(tmp(), "bundle.json");
+      const output: string[] = [];
+      const code = main(["export-pilot", link, "--trial", key, "--out", out], {
+        out: (line) => output.push(line),
+        err: () => {},
+      });
+      expect(code, output.join("")).toBe(0);
+      expect(realpathSync.native(link)).toBe(realpathSync.native(other));
+      expect(JSON.parse(output.join(""))).toMatchObject({ ok: true, verdictCarried: true });
+    } finally {
+      hooks.beforeLstat.delete(doc);
+    }
+  });
+
+  it("refuses a byte-identical gate result reached through a trial directory swapped during its lookup", () => {
+    const { key, link, trial, result } = markedRunThroughLink();
+    const otherTrial = join(copyRun(plain.dir), "trials", key);
+    hooks.beforeLstat.set(result, () => {
+      renameSync(trial, `${trial}-original`);
+      symlinkSync(otherTrial, trial);
+    });
+    try {
+      expect(messageOf(() => pilotProofInput(link, key))).toBe(
+        "PROOF_PILOT_OUT: an input file was not read from the pinned run directory",
+      );
+    } finally {
+      hooks.beforeLstat.delete(result);
+    }
+  });
+
+  it("refuses the write when only the pinned gate result is replaced with identical bytes", () => {
+    const { dir, key, link, result } = markedRunThroughLink();
+    const pilot = pilotProofInput(link, key);
+    expect(pilot.verdictCarried).toBe(true);
+    const bundle = serializeProofBundle(exportProofBundle(pilot.input, hostRedaction()));
+    const out = join(dirname(dir), "bundle.json");
+    expect(codeOf(() => assertPilotOutside(link, out))).toBe("no refusal");
+    cpSync(result, `${result}.replacement`);
+    renameSync(`${result}.replacement`, result);
+
+    expect(messageOf(() => writePilotBundle(link, out, bundle, pilot.roots))).toBe(
+      "PROOF_PILOT_OUT: an input file moved during the write",
+    );
+    expect(existsSync(out)).toBe(false);
+  });
+});
+
+/**
+ * #851 round 2 B3: a run named through a link that changes while export-pilot runs. The path
+ * roots (`assertPilotOutside`) cover the run only as its path names it when they are resolved;
+ * the run actually read is covered by `pilotProofInput`'s pinned roots, which `writePilotBundle`
+ * is given. Layout: `parent/run` (with #518's ledger) and its anchor in `parent/attempt-anchors`,
+ * named through `links/lnk`, with a copy of the anchor where the reader looks for it
+ * (`links/attempt-anchors/lnk.jsonl`); `--out` is in the REAL run's anchor directory, which the
+ * path as named does not name. `else` is another run (no ledger, run id `else-run`).
+ */
+describe("export-pilot: a raced link to the run never gets a write into the run it read (#851 round 2 B3)", () => {
+  const cliRun = (argv: string[]) => {
+    const out: string[] = [];
+    const io: CliIo = { out: (t) => out.push(t), err: () => {} };
+    return { code: main(argv, io), out: out.join("") };
+  };
+  const key = () => withLedger.keys[0] as string;
+
+  // Keep the original race fixtures' legacy layout. Gate-result validation would
+  // otherwise reject a mixed read before the test reaches the containment check.
+  function legacyRaceRun(source: string): string {
+    const dir = unmarkedCopy(source);
+    editArmRow(dir, key(), ({ gateResultSha256: _digest, ...row }) => row);
+    unlinkSync(join(dir, "trials", key(), PILOT_GATE_RESULT_FILE));
+    return dir;
+  }
+
+  function raceLayout() {
+    const dir = legacyRaceRun(withLedger.dir);
+    const anchorDir = dirname(anchorPathFor(dir));
+    const links = tmp("myco-proof-pilot-links-");
+    const lnk = join(links, "lnk");
+    symlinkSync(dir, lnk);
+    mkdirSync(dirname(anchorPathFor(lnk)), { recursive: true });
+    cpSync(anchorPathFor(dir), anchorPathFor(lnk));
+    expect(plain.keys).toContain(key());
+    // Another run holding the same trial key, its progress ledger under another run id.
+    const other = legacyRaceRun(plain.dir);
+    const progress = join(other, PROGRESS_FILE);
+    writeFileSync(
+      progress,
+      readFileSync(progress, "utf8").replaceAll(`"runId":"${key()}"`, '"runId":"else-run"'),
+    );
+    // A plain file that can stand at the link's place (the flipper's `file` mode, #1005 B4).
+    const decoy = join(links, "decoy");
+    writeFileSync(decoy, "not a run\n");
+    return { dir, anchorDir, lnk, other, decoy, out: join(anchorDir, "bundle.json") };
+  }
+
+  /** Put a plain file with the decoy's bytes at the link's place, or a link to the real run. */
+  const toFile = (l: ReturnType<typeof raceLayout>) => {
+    unlinkSync(l.lnk);
+    cpSync(l.decoy, l.lnk);
+  };
+  const toLink = (l: ReturnType<typeof raceLayout>) => {
+    unlinkSync(l.lnk);
+    symlinkSync(l.dir, l.lnk);
+  };
+
+  it("B4 (#1005): the run a plain file when it is checked and pinned, a link to the real run for the reads, a plain file again for the write: refused before any run file is read, nothing lands", () => {
+    const l = raceLayout();
+    const anchorBefore = readdirSync(l.anchorDir).sort();
+    toFile(l);
+    // The path roots alone pass: a plain file at the link's place names no run.
+    expect(codeOf(() => assertPilotOutside(l.lnk, l.out))).toBe("no refusal");
+    // At head before #1005 the progress ledger's lookup saw the real run through the link, and
+    // the last lookup (the external anchor) turned it back into a plain file for the write.
+    hooks.beforeExists.clear();
+    hooks.beforeExists.set(join(l.lnk, PROGRESS_FILE), () => toLink(l));
+    hooks.beforeExists.set(anchorPathFor(l.lnk), () => toFile(l));
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+    const ran = [...hooks.beforeExists.keys()];
+    hooks.beforeExists.clear();
+    expect(JSON.parse(r.out)).toEqual({
+      ok: false,
+      code: "PROOF_PILOT_PROGRESS",
+      message: "PROOF_PILOT_PROGRESS: the run is not a directory",
+    });
+    // Refused when the run was pinned: no run file was looked up through the link.
+    expect(ran).toHaveLength(2);
+    expect(existsSync(l.out)).toBe(false);
+    expect(readdirSync(l.anchorDir).sort()).toEqual(anchorBefore);
+  });
+
+  it("B4 (#1005): the run files are read through the pinned real path, not the link: a link re-pointed after the pin does not change what is read", () => {
+    const l = raceLayout();
+    // Re-point the link at the other run right before the progress ledger would be looked up
+    // through it. Read through the pinned real path, that lookup never happens.
+    hooks.beforeExists.clear();
+    hooks.beforeExists.set(join(l.lnk, PROGRESS_FILE), () => {
+      unlinkSync(l.lnk);
+      symlinkSync(l.other, l.lnk);
+    });
+    const pilot = pilotProofInput(l.lnk, key());
+    const ran = [...hooks.beforeExists.keys()];
+    hooks.beforeExists.clear();
+    expect(ran).toHaveLength(1);
+    expect(pilot.input.runId).not.toBe("else-run");
+    expect(pilot.roots.map((r) => r.dir)).not.toContain(realpathSync.native(l.other));
+  });
+
+  it("B4 (#1005): the pinned run directory replaced by another run after the pin (same real path, another directory): the reads see the other run, and the write is refused by identity", () => {
+    const l = raceLayout();
+    const real = realpathSync.native(l.dir);
+    const free = join(tmp("myco-proof-pilot-free-"), "bundle.json");
+    // Right before the progress ledger is looked up through the pinned real path, move the run
+    // away and put the other run at that path: same name, another directory.
+    hooks.beforeExists.clear();
+    hooks.beforeExists.set(join(real, PROGRESS_FILE), () => {
+      renameSync(real, `${real}-moved`);
+      cpSync(l.other, real, { recursive: true });
+    });
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", free]);
+    const ran = [...hooks.beforeExists.keys()];
+    hooks.beforeExists.clear();
+    expect(ran).toHaveLength(0);
+    expect(JSON.parse(r.out)).toEqual({
+      ok: false,
+      code: "PROOF_PILOT_OUT",
+      message: "PROOF_PILOT_OUT: an input file moved during the write",
+    });
+    expect(existsSync(free)).toBe(false);
+  });
+
+  it("B4 (#1005): a run that is a plain file is refused by pilotProofInput as not a directory, before anything is read", () => {
+    const l = raceLayout();
+    toFile(l);
+    expect(messageOf(() => pilotProofInput(l.lnk, key()))).toBe(
+      "PROOF_PILOT_PROGRESS: the run is not a directory",
+    );
+    // A run named through a link to a plain file is the same refusal.
+    unlinkSync(l.lnk);
+    symlinkSync(l.decoy, l.lnk);
+    expect(messageOf(() => pilotProofInput(l.lnk, key()))).toBe(
+      "PROOF_PILOT_PROGRESS: the run is not a directory",
+    );
+  });
+
+  /**
+   * #1005 B6: a real directory at the link's place, renamed there from `parked` (so it keeps its
+   * device and inode), and renamed back to `parked` before a link to the real run is put there.
+   */
+  const toDir = (l: ReturnType<typeof raceLayout>, parked: string) => {
+    unlinkSync(l.lnk);
+    renameSync(parked, l.lnk);
+  };
+  const toLinkFromDir = (l: ReturnType<typeof raceLayout>, parked: string) => {
+    renameSync(l.lnk, parked);
+    symlinkSync(l.dir, l.lnk);
+  };
+  /** The real path the run is pinned at while a real directory stands at the link's place. */
+  const pinnedAt = (l: ReturnType<typeof raceLayout>) =>
+    join(realpathSync.native(dirname(l.lnk)), basename(l.lnk));
+  const B6_REFUSAL = {
+    ok: false,
+    code: "PROOF_PILOT_OUT",
+    message: "PROOF_PILOT_OUT: an input file was not read from the pinned run directory",
+  };
+
+  it("B6 (#1005): the run an empty real directory when it is checked and pinned, a link to the real run for the progress ledger, the same directory again for the write: refused at that read, nothing lands", () => {
+    const l = raceLayout();
+    const parked = join(dirname(l.lnk), "empty-dir");
+    mkdirSync(parked);
+    const anchorBefore = readdirSync(l.anchorDir).sort();
+    toDir(l, parked);
+    // The path roots alone pass: the directory at the link's place is not the real run.
+    expect(codeOf(() => assertPilotOutside(l.lnk, l.out))).toBe("no refusal");
+    // The verifier's interleaving: at head before B6 the progress ledger was read through the
+    // link from the real run, and the directory was back (same inode) for the write.
+    hooks.beforeExists.clear();
+    hooks.beforeExists.set(join(pinnedAt(l), PROGRESS_FILE), () => toLinkFromDir(l, parked));
+    hooks.beforeExists.set(anchorPathFor(l.lnk), () => toDir(l, parked));
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+    const ran = [...hooks.beforeExists.keys()];
+    hooks.beforeExists.clear();
+    expect(JSON.parse(r.out)).toEqual(B6_REFUSAL);
+    // The read through the link happened (its hook ran) and the command stopped there.
+    expect(ran).toEqual([anchorPathFor(l.lnk)]);
+    expect(existsSync(l.out)).toBe(false);
+    expect(readdirSync(l.anchorDir).sort()).toEqual(anchorBefore);
+  });
+
+  it("B6 (#1005): the run another run's real directory when pinned, a link to the real run for the progress ledger only, the directory again for every later read and the write: refused at that read, nothing lands", () => {
+    const l = raceLayout();
+    const anchorBefore = readdirSync(l.anchorDir).sort();
+    toDir(l, l.other);
+    hooks.beforeExists.clear();
+    hooks.beforeLstat.clear();
+    hooks.beforeExists.set(join(pinnedAt(l), PROGRESS_FILE), () => toLinkFromDir(l, l.other));
+    // Back before the trials directory is looked up: only the progress ledger's own binding
+    // can refuse this interleaving.
+    hooks.beforeLstat.set(join(pinnedAt(l), "trials"), () => toDir(l, l.other));
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+    const ran = [...hooks.beforeExists.keys(), ...hooks.beforeLstat.keys()];
+    hooks.beforeExists.clear();
+    hooks.beforeLstat.clear();
+    expect(JSON.parse(r.out)).toEqual(B6_REFUSAL);
+    expect(ran).toEqual([join(pinnedAt(l), "trials")]);
+    expect(existsSync(l.out)).toBe(false);
+    expect(readdirSync(l.anchorDir).sort()).toEqual(anchorBefore);
+  });
+
+  it("B6 (#1005): the run another run's real directory when pinned (its progress ledger read there), a link to the real run for the trial files only, the directory again for every later read and the write: refused at that read, nothing lands", () => {
+    const l = raceLayout();
+    const anchorBefore = readdirSync(l.anchorDir).sort();
+    toDir(l, l.other);
+    const trialFile = join(pinnedAt(l), "trials", key(), PILOT_GATE_TASKS_FILE);
+    hooks.beforeExists.clear();
+    hooks.beforeLstat.clear();
+    hooks.beforeExists.set(trialFile, () => toLinkFromDir(l, l.other));
+    // Back before the attempt ledger is looked up (the other run has none): only the trial
+    // files' own binding can refuse this interleaving.
+    hooks.beforeLstat.set(join(pinnedAt(l), PILOT_ATTEMPTS_FILE), () => toDir(l, l.other));
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+    // The hooks that did not run (each removes itself when it runs).
+    const ran = [...hooks.beforeExists.keys(), ...hooks.beforeLstat.keys()];
+    hooks.beforeExists.clear();
+    hooks.beforeLstat.clear();
+    expect(JSON.parse(r.out)).toEqual(B6_REFUSAL);
+    expect(ran).toEqual([join(pinnedAt(l), PILOT_ATTEMPTS_FILE)]);
+    expect(existsSync(l.out)).toBe(false);
+    expect(readdirSync(l.anchorDir).sort()).toEqual(anchorBefore);
+  });
+
+  it("B6 (#1005): the same with the link put there right before the attempt ledger is looked up: refused at that read, nothing lands", () => {
+    const l = raceLayout();
+    const anchorBefore = readdirSync(l.anchorDir).sort();
+    toDir(l, l.other);
+    hooks.beforeExists.clear();
+    hooks.beforeLstat.clear();
+    hooks.beforeLstat.set(join(pinnedAt(l), PILOT_ATTEMPTS_FILE), () => toLinkFromDir(l, l.other));
+    hooks.beforeExists.set(anchorPathFor(l.lnk), () => toDir(l, l.other));
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+    const ran = [...hooks.beforeLstat.keys(), ...hooks.beforeExists.keys()];
+    hooks.beforeExists.clear();
+    hooks.beforeLstat.clear();
+    expect(JSON.parse(r.out)).toEqual(B6_REFUSAL);
+    expect(ran).toEqual([anchorPathFor(l.lnk)]);
+    expect(existsSync(l.out)).toBe(false);
+    expect(readdirSync(l.anchorDir).sort()).toEqual(anchorBefore);
+  });
+
+  it("B6 (#1005): undisturbed, another run's real directory at the link's place exports that run (the binding refuses nothing it should not)", () => {
+    const l = raceLayout();
+    toDir(l, l.other);
+    const pilot = pilotProofInput(l.lnk, key());
+    expect(pilot.input.runId).toBe("else-run");
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+    expect(r.code, r.out).toBe(0);
+    expect(JSON.parse(readFileSync(l.out, "utf8")).run.runId).toBe("else-run");
+  });
+
+  it("undisturbed: --out in the real run's anchor directory is refused via the link, and allowed for the other run", () => {
+    const l = raceLayout();
+    const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+    expect(JSON.parse(r.out)).toMatchObject({ ok: false, code: "PROOF_PILOT_OUT" });
+    const ok = cliRun(["export-pilot", l.other, "--trial", key(), "--out", l.out]);
+    expect(ok.code, ok.out).toBe(0);
+    expect(JSON.parse(readFileSync(l.out, "utf8")).run.runId).toBe("else-run");
+  });
+
+  it("pilotProofInput pins the run it read: its real directory and anchor directory are fixed roots", () => {
+    const l = raceLayout();
+    const pilot = pilotProofInput(l.lnk, key());
+    const dirs = pilot.roots.map((r) => r.dir);
+    expect(dirs).toContain(realpathSync.native(l.dir));
+    expect(dirs).toContain(realpathSync.native(l.anchorDir));
+    // The run directory itself is pinned by its device and inode.
+    const runRoot = pilot.roots.find((r) => r.dir === realpathSync.native(l.dir));
+    expect(runRoot?.pin?.ino).toBe(statSync(l.dir).ino);
+  });
+
+  it("D3: link absent for both path checks, present for the read: the write is refused by the pinned roots, and nothing lands", () => {
+    const l = raceLayout();
+    const anchorBefore = readdirSync(l.anchorDir).sort();
+    unlinkSync(l.lnk);
+    // The path roots alone pass: the link names nothing, so they do not name the real run.
+    expect(codeOf(() => assertPilotOutside(l.lnk, l.out))).toBe("no refusal");
+    symlinkSync(l.dir, l.lnk);
+    const pilot = pilotProofInput(l.lnk, key());
+    unlinkSync(l.lnk);
+    // Without the pinned roots the write would land inside the real run's anchor directory.
+    expect(codeOf(() => writePilotBundle(l.lnk, l.out, "{}", pilot.roots))).toBe("PROOF_PILOT_OUT");
+    expect(readdirSync(l.anchorDir).sort()).toEqual(anchorBefore);
+  });
+
+  it("a run whose link is gone when it is pinned is refused as PROOF_PILOT_OUT, before any file is read", () => {
+    const l = raceLayout();
+    unlinkSync(l.lnk);
+    expect(codeOf(() => pilotProofInput(l.lnk, key()))).toBe("PROOF_PILOT_OUT");
+    expect(messageOf(() => pilotProofInput(l.lnk, key()))).toBe(
+      "PROOF_PILOT_OUT: the run directory cannot be confirmed",
+    );
+  });
+
+  /**
+   * Runs per `file`- and `dir`-mode flipper test (for `file` the verifier saw 2-5 landings in
+   * 3000 at head; `dir` is rarer, so its deterministic B6 tests above carry the evidence).
+   */
+  const FILE_MODE_RUNS = 1500;
+  // Each mode flat out and with each state held up to 2 ms (long enough for a whole read). The
+  // `file` mode (#1005 B4, the round-3 verifier's) alternates the link with a plain file; it is
+  // run at 1 and 2 ms, where the verifier saw bundles from the real run land, and for more runs.
+  const modes: [FlipMode, number, string][] = [
+    ["absent", 0, "the link alternates with no entry"],
+    ["absent", 2, "the link alternates with no entry, each held up to 2 ms"],
+    ["elsewhere", 0, "the link alternates with a link to another run"],
+    ["elsewhere", 2, "the link alternates with a link to another run, each held up to 2 ms"],
+    ["file", 1, "the link alternates with a plain file, each held up to 1 ms (#1005 B4)"],
+    ["file", 2, "the link alternates with a plain file, each held up to 2 ms (#1005 B4)"],
+    // `dir` (#1005 B6, the round-1 verifier's): the link alternates with the other run's real
+    // directory, renamed in and out (same inode), so a pin can see the directory, a read the
+    // link, and the write the directory again.
+    [
+      "dir",
+      0.5,
+      "the link alternates with another run's real directory, each held up to 0.5 ms (#1005 B6)",
+    ],
+    [
+      "dir",
+      1,
+      "the link alternates with another run's real directory, each held up to 1 ms (#1005 B6)",
+    ],
+  ];
+  for (const [mode, dwellMs, what] of modes) {
+    it(`real concurrent flipper, ${what}: every write into the real run's anchor directory read only the other run`, async () => {
+      const l = raceLayout();
+      const anchorBefore = readdirSync(l.anchorDir).sort();
+      const stop = join(l.anchorDir, "..", "stop");
+      const b = mode === "file" ? l.decoy : l.other;
+      const runs = mode === "file" || mode === "dir" ? FILE_MODE_RUNS : 400;
+      const flipper = await startFlipper(l.lnk, mode, l.dir, b, stop, dwellMs);
+      const tally = new Map<string, number>();
+      const landed: string[] = [];
+      try {
+        // At least `runs` runs, and on until 20 reached the coded refusal (under load the
+        // flipper can sit in one state for a long time), within a time cap.
+        const deadline = Date.now() + 30_000;
+        const live = () => tally.get("PROOF_PILOT_OUT") ?? 0;
+        for (let i = 0; i < runs || (live() < 20 && Date.now() < deadline); i++) {
+          const r = cliRun(["export-pilot", l.lnk, "--trial", key(), "--out", l.out]);
+          let k = `exit ${r.code}`;
+          if (r.out !== "") {
+            const parsed = JSON.parse(r.out) as { ok: boolean; code?: string };
+            k = parsed.ok ? "written" : String(parsed.code);
+          }
+          tally.set(k, (tally.get(k) ?? 0) + 1);
+          if (existsSync(l.out)) {
+            landed.push(JSON.parse(readFileSync(l.out, "utf8")).run.runId as string);
+            rmSync(l.out);
+          }
+        }
+      } finally {
+        await flipper.stop().then((flips) => tally.set("flips", flips));
+      }
+      const summary = JSON.stringify([...tally, ["landed", landed.length]]);
+      expect(tally.get("flips") ?? 0, summary).toBeGreaterThan(0);
+      expect(tally.get("PROOF_PILOT_OUT") ?? 0, summary).toBeGreaterThan(0);
+      expect(
+        landed.filter((id) => id !== "else-run"),
+        summary,
+      ).toEqual([]);
+      // No temporary file is left in the anchor directory.
+      expect(readdirSync(l.anchorDir).sort(), summary).toEqual(anchorBefore);
+    }, 120_000);
+  }
 });

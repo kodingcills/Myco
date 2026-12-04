@@ -1,0 +1,397 @@
+{
+  "schema": "myco.capability.prereg/1",
+  "track": "I",
+  "version": 2,
+  "status": "draft",
+  "issue": "#856",
+  "runData": "none: no trial has run under this file or any earlier draft of it, so in-place edits before freezing are allowed (the -v2 rule applies once run data exists)",
+  "predecessor": {
+    "path": "docs/product/capability-prereg/i-v1/prereg.json",
+    "preregSha256": "3144e70a3fbdd810c6db5dbaef4069d7fd1c49ea8a7b41e84d8f5ea99679a296",
+    "note": "i-v1 is left untouched. It has no run data, so an in-place edit would be allowed, but a new file keeps the fc-v1 record (#856)."
+  },
+  "spec": {
+    "path": "docs/product/capability-spec.md",
+    "section": "I. Structured state access",
+    "sectionSha256": "0659c3318110a3ad90b5f8ab55e5ee61d8186feae15d0b5ad20298b62b02c98d"
+  },
+  "repoint": {
+    "ruling": "#675 ruling 4: capability pre-registrations are repointed to public-subset tasks where they exist. Live-run rule (lead, from the owner): no live model trials on Myco-authored task sets; fc-v1 cannot run live until the #671 audit keeps it (#701 rates it keep, gate conformance only).",
+    "deviationsFromSpec": [
+      "task set: the spec names fc-v1 (100 tasks, 90 satisfiable); i-v2 uses the 47 libreoffice_calc tasks of osworld-office-v1 (46 feasible, 1 infeasible). Writer is excluded: the myco-state backend is Calc-only (lead ruling B1, #875 comment 7259678317)",
+      "n: 46 feasible tasks instead of 90",
+      "invalid-target guardrail: the 1 infeasible OSWorld Calc task stands in for fc-v1's 10 invalid-target tasks",
+      "ground truth: upstream DesktopEnv.evaluate() (pass at exactly 1.0) instead of src/benchmark/grade/",
+      "C1: screenshot + computer-use through the i-v2 action shim on headless Claude Code (lead ruling 1) instead of src/baseline/c1-trial.ts"
+    ],
+    "barUnchanged": "the bar is the spec's track I bar as written (capability-spec.md lines 230-238)"
+  },
+  "leadRulingPending": [],
+  "leadRulings": {
+    "source": "https://github.com/kodingcills/Myco/issues/856#issuecomment-7255383482",
+    "at": "2026-11-29T11:50:12Z",
+    "amendedBy": "https://github.com/kodingcills/Myco/pull/875#issuecomment-7259678317",
+    "amendedAt": "2026-11-29T17:25:22Z",
+    "note": "The five lead rulings of 2026-11-29 11:5xZ, and the two rulings of 2026-11-29 17:2xZ (#875 comment 7259678317, mirrored on #856 as comment 7259678552) that settle Writer (B1) and the step cap and timeout (B2), resolve every item the earlier drafts listed as pending. Open pins (the shim bridge's digest, the fleet image digest) are PENDING pins, not pending rulings: a PENDING pin refuses every pack.",
+    "resolved": [
+      {
+        "id": "harness",
+        "status": "RESOLVED",
+        "ruling": "Lead ruling 1 (#856 comment 7255383482): $0 API. OSWorld's stock AnthropicAgent bills the API, so it is not allowed. Both arms run on the Ultra subscription through headless Claude Code (a cloud session or the Linux fleet). An action shim gives C1 exactly screenshot and computer-use, and C1+I exactly those plus the four myco-state tools. Same harness for both arms; a parity test is mandatory. If parity truly needs the API, stop and report a capped cost estimate; no API run without Tiffany's decision.",
+        "applied": "harness, tools, groundTruth.harness: both arms are headless Claude Code launches built by src/state/i-v2-shim.ts (harness id headless-claude-code-ultra/myco-osworld-shim). C1 is granted exactly mcp__myco-osworld__screenshot and mcp__myco-osworld__computer; C1+I exactly those plus mcp__myco-state__{state_list_sheets,state_read_range,state_document_status,state_ui_tree}. Any other tool (the tree-returning observe of #910, any shell, any editor) is refused by the launch audit, the parity test and the analysis. The parity test is iV2ShimParityProblems (test/state/i-v2-shim.test.ts). OSWorld's AnthropicAgent and its API-billing runner are no longer pinned. apiRule records the capped-estimate rule."
+      },
+      {
+        "id": "model-and-budget",
+        "status": "RESOLVED",
+        "ruling": "Lead ruling 2 (#856 comment 7255383482): claude-opus-5-5 for both arms, with one step cap and one timeout for both arms (which values: ruling step-cap-and-timeout below). Runs are paced to leave builder and verifier headroom on the subscription. Every cost number is labelled a token-derived estimate.",
+        "applied": "modelId claude-opus-5-5 in both arms; stepBudget and wallClockBudgetS as ruling step-cap-and-timeout applies them; pacing copies the fc-v1 R1 pilot's pacing (benchmark/pilot/r1/config.json pacing on main); costBasis is the token-derived-estimate label."
+      },
+      {
+        "id": "sample-size",
+        "status": "RESOLVED",
+        "ruling": "Lead ruling 3 (#856 comment 7255383482): add Writer through state_text now (n of about 46 gives power of about 0.5, which is too weak). WAA stays phase 2. Recompute and state the power.",
+        "applied": "Superseded for Writer by ruling writer-scope below (#875 comment 7259678317): the myco-state backend is Calc-only, so Writer is not added and state_text is not added. taskSet is the 47 libreoffice_calc ids (n 46). power is recomputed at n 46 and stated honestly (0.56 and 0.31). WAA stays in taskSet.phase2."
+      },
+      {
+        "id": "myco-state-reach",
+        "status": "RESOLVED",
+        "ruling": "Lead ruling 4 (#856 comment 7255383482): a UNO accept pipe, read-only, opened by the host harness. The agent cannot reach the grader's inputs through it: a verdict-integrity row, with a test. AT-SPI is a documented fallback only.",
+        "applied": "stateReach: uno-accept-pipe opened by the host harness, read-only; AT-SPI is the fallback only. verdictIntegrity row uno-pipe-grader-isolation, tested in test/state/i-v2-shim.test.ts."
+      },
+      {
+        "id": "assets",
+        "status": "RESOLVED",
+        "ruling": "Lead ruling 5 (#856 comment 7255383482): reference OSWorld tasks by pin. Do not vendor task assets into the repo until #682 rules them OK.",
+        "applied": "assets: tasks are referenced by id at OSWorld 0ad41bee and by the osworld-office-v1 tasks.jsonl digest on main at 44ba230ae6a1fa51c5dff8babd51af67a080f40e (#818's merge commit); nothing is vendored (assets.vendored is empty)."
+      },
+      {
+        "id": "writer-scope",
+        "status": "RESOLVED",
+        "ruling": "Lead ruling B1 (#875 comment 7259678317): i-v2 is Calc-only. Writer excluded from i-v2: the myco-state backend is Calc-only. Pre-register the 47 Calc ids (n 46 feasible). Do not add state_text in this PR. State the power honestly: 0.56 at p10 0.20 / p01 0.05, 0.31 at p10 0.15 / p01 0.05. A Writer UNO backend plus state_text as a fifth tool is its own issue, a separately pre-registered i-v3 (phase 2) alongside WAA.",
+        "applied": "taskSet.domains is libreoffice_calc only: 47 ids, 46 feasible, 1 infeasible (2bd59342). The 23 libreoffice_writer ids are in taskSet.excluded, not in the task set. tools.capabilityAdds stays exactly the four myco-state tools; state_text is refused by the checker and the parity test. power.n is 46, rows 0.56 and 0.31. taskSet.phase2 names WAA and the Writer i-v3."
+      },
+      {
+        "id": "step-cap-and-timeout",
+        "status": "RESOLVED",
+        "ruling": "Lead ruling B2 (#875 comment 7259678317): keep 30 steps and 1800 s, cited as the fc-v1 R1 pilot values on main, with the literal main SHA and file path. #741's public R1 budget stays PENDING and separate.",
+        "applied": "stepBudget 30 is actuatorLoopPolicy.stepBudget and wallClockBudgetS 1800 is pacing.trialTimeoutS in benchmark/pilot/r1/config.json (the fc-v1 R1 pilot) at main 2109cb379a02dd11ce181ae22ba5638b6009dc15. They are not #741's public R1 budget: that budget is still PENDING and is not used here."
+      }
+    ]
+  },
+  "harness": {
+    "id": "headless-claude-code-ultra/myco-osworld-shim",
+    "runtime": "headless Claude Code on the Ultra subscription (a cloud session or the Linux fleet); the same harness for both arms",
+    "apiBilled": false,
+    "shim": "src/state/i-v2-shim.ts",
+    "parityTest": "iV2ShimParityProblems (src/state/i-v2-shim.ts; test/state/i-v2-shim.test.ts): same harness, model, step budget, wall-clock budget, instruction, argv and shim launch; C1 exactly screenshot + computer-use; C1+I exactly those plus the four myco-state tools",
+    "apiRule": "$0 API: no arm calls the Anthropic API with a key. If parity truly needs the API, the work stops and a capped cost estimate (a token-derived estimate) goes to the lead; there is no API run without Tiffany's decision."
+  },
+  "pacing": {
+    "source": "benchmark/pilot/r1/config.json pacing (the fc-v1 R1 pilot) at main 2109cb379a02dd11ce181ae22ba5638b6009dc15",
+    "concurrency": 1,
+    "interTrialDelayS": 90,
+    "rateLimitBackoffS": 300,
+    "rateLimitBackoffMaxS": 3600,
+    "maxConsecutiveRateLimits": 4,
+    "rule": "paced to leave builder and verifier headroom on the subscription (lead ruling 2)"
+  },
+  "arms": {
+    "primary": {
+      "capability": "C1+I",
+      "baseline": "C1"
+    },
+    "definitions": {
+      "C1": "the i-v2 action shim's two tools only: mcp__myco-osworld__screenshot and mcp__myco-osworld__computer, on headless Claude Code; no gate, no check",
+      "C1+I": "C1 plus exactly the four myco-state tools (tools.capabilityAdds), nothing else changed; pinned by the launch parity test (iV2ShimParityProblems) and the pack tool-list check (toolListParityProblems)"
+    },
+    "secondary": {
+      "capability": "hcu+shell+I",
+      "baseline": "hcu+shell",
+      "partOfBar": false,
+      "status": "deferred",
+      "note": "not run under i-v2: a shell is outside ruling 1's exact tool surface; a later pre-registration may add it"
+    }
+  },
+  "tools": {
+    "server": "myco-state",
+    "shimServer": "myco-osworld",
+    "c1": ["mcp__myco-osworld__screenshot", "mcp__myco-osworld__computer"],
+    "capabilityAdds": [
+      "state_list_sheets",
+      "state_read_range",
+      "state_document_status",
+      "state_ui_tree"
+    ],
+    "refused": "any other tool in either arm: mcp__myco-rt__observe (the tree-returning tool, #910), any shell, any editor or file tool, any network or subagent tool",
+    "parity": "a pack records each arm's tool list as the agent saw it; C1's must be exactly tools.c1 and C1+I's exactly tools.c1 plus the four myco-state tools: nothing removed, nothing else added, no duplicate"
+  },
+  "stateReach": {
+    "transport": "uno-accept-pipe",
+    "openedBy": "host-harness",
+    "readOnly": true,
+    "detail": "The host harness starts the trial's soffice with a per-trial UNO accept pipe (myco-state-<run>) and hands its name only to the myco-state server's environment. The agent never sees the pipe name; the four tools are read-only reads of the live document, and the server's withheld list covers the trial's dir and every dir the upstream grader reads.",
+    "fallback": "AT-SPI is a documented fallback only, used only under a new pre-registration edit before freezing"
+  },
+  "assets": {
+    "rule": "OSWorld tasks are referenced by pin (ids at OSWorld 0ad41bee, the osworld-office-v1 tasks.jsonl digest on main at 44ba230ae6a1fa51c5dff8babd51af67a080f40e); no task asset is vendored into the repo until #682 rules them OK (lead ruling 5)",
+    "vendored": []
+  },
+  "taskSet": {
+    "version": "osworld-office-v1",
+    "source": {
+      "pr": 818,
+      "branch": "main",
+      "commit": "44ba230ae6a1fa51c5dff8babd51af67a080f40e",
+      "manifest": "benchmark/upstream/osworld-office-v1/manifest.json",
+      "tasksSha256": "ccb0ff275fdd92aa4d9da191a2b6c83a119f423282d731a45a80ba3792bdc3fc",
+      "onMain": true
+    },
+    "upstream": {
+      "repo": "https://github.com/xlang-ai/OSWorld",
+      "commit": "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+      "selection": "every id under libreoffice_calc in evaluation_examples/test_all.json at the pin; no exclusions within Calc"
+    },
+    "excluded": {
+      "libreoffice_writer": "the 23 libreoffice_writer ids at the pin are not in the task set. Writer excluded from i-v2: the myco-state backend is Calc-only (lead ruling B1, #875 comment 7259678317). A Writer UNO backend plus state_text is a separately pre-registered i-v3 (phase 2)."
+    },
+    "domains": {
+      "libreoffice_calc": {
+        "taskIds": [
+          "01b269ae-2111-4a07-81fd-3fcd711993b0",
+          "0326d92d-d218-48a8-9ca1-981cd6d064c7",
+          "035f41ba-6653-43ab-aa63-c86d449d62e5",
+          "04d9aeaf-7bed-4024-bedb-e10e6f00eb7f",
+          "0a2e43bf-b26c-4631-a966-af9dfa12c9e5",
+          "0bf05a7d-b28b-44d2-955a-50b41e24012a",
+          "0cecd4f3-74de-457b-ba94-29ad6b5dafb6",
+          "12382c62-0cd1-4bf2-bdc8-1d20bf9b2371",
+          "1273e544-688f-496b-8d89-3e0f40aa0606",
+          "1334ca3e-f9e3-4db8-9ca7-b4c653be7d17",
+          "1954cced-e748-45c4-9c26-9855b97fbc5e",
+          "1d17d234-e39d-4ed7-b46f-4417922a4e7c",
+          "1de60575-bb6e-4c3d-9e6a-2fa699f9f197",
+          "1e8df695-bd1b-45b3-b557-e7d599cf7597",
+          "21ab7b40-77c2-4ae6-8321-e00d3a086c73",
+          "21df9241-f8d7-4509-b7f1-37e501a823f7",
+          "26a8440e-c166-4c50-aef4-bfb77314b46b",
+          "2bd59342-0664-4ccb-ba87-79379096cc08",
+          "30e3e107-1cfb-46ee-a755-2cd080d7ba6a",
+          "347ef137-7eeb-4c80-a3bb-0951f26a8aff",
+          "357ef137-7eeb-4c80-a3bb-0951f26a8aff",
+          "37608790-6147-45d0-9f20-1137bb35703d",
+          "3a7c8185-25c1-4941-bd7b-96e823c9f21f",
+          "3aaa4e37-dc91-482e-99af-132a612d40f3",
+          "4172ea6e-6b77-4edb-a9cc-c0014bd1603b",
+          "4188d3a4-077d-46b7-9c86-23e1a036f6c1",
+          "42e0a640-4f19-4b28-973d-729602b5a4a7",
+          "4de54231-e4b5-49e3-b2ba-61a0bec721c0",
+          "4e6fcf72-daf3-439f-a232-c434ce416af6",
+          "4f07fbe9-70de-4927-a4d5-bb28bc12c52c",
+          "51719eea-10bc-4246-a428-ac7c433dd4b3",
+          "51b11269-2ca8-4b2a-9163-f21758420e78",
+          "535364ea-05bd-46ea-9937-9f55c68507e8",
+          "6054afcb-5bab-4702-90a0-b259b5d3217c",
+          "6e99a1ad-07d2-4b66-a1ce-ece6d99c20a5",
+          "7a4e4bc8-922c-4c84-865c-25ba34136be1",
+          "7e429b8d-a3f0-4ed0-9b58-08957d00b127",
+          "7efeb4b1-3d19-4762-b163-63328d66303b",
+          "8b1ce5f2-59d2-4dcc-b0b0-666a714b9a14",
+          "a01fbce3-2793-461f-ab86-43680ccbae25",
+          "a9f325aa-8c05-4e4f-8341-9e4358565f4f",
+          "aa3a8974-2e85-438b-b29e-a64df44deb4b",
+          "abed40dc-063f-4598-8ba5-9fe749c0615d",
+          "d681960f-7bc3-4286-9913-a8812ba3261a",
+          "eb03d19a-b88d-4de4-8a64-ca0ac66f426b",
+          "ecb0df7a-4e8d-4a03-b162-053391d3afaf",
+          "f9584479-3d0d-4c79-affa-9ad7afdd8850"
+        ],
+        "taskIdsSha256": "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79",
+        "infeasible": ["2bd59342-0664-4ccb-ba87-79379096cc08"],
+        "tasks": 47,
+        "feasible": 46
+      }
+    },
+    "taskIds": [
+      "01b269ae-2111-4a07-81fd-3fcd711993b0",
+      "0326d92d-d218-48a8-9ca1-981cd6d064c7",
+      "035f41ba-6653-43ab-aa63-c86d449d62e5",
+      "04d9aeaf-7bed-4024-bedb-e10e6f00eb7f",
+      "0a2e43bf-b26c-4631-a966-af9dfa12c9e5",
+      "0bf05a7d-b28b-44d2-955a-50b41e24012a",
+      "0cecd4f3-74de-457b-ba94-29ad6b5dafb6",
+      "12382c62-0cd1-4bf2-bdc8-1d20bf9b2371",
+      "1273e544-688f-496b-8d89-3e0f40aa0606",
+      "1334ca3e-f9e3-4db8-9ca7-b4c653be7d17",
+      "1954cced-e748-45c4-9c26-9855b97fbc5e",
+      "1d17d234-e39d-4ed7-b46f-4417922a4e7c",
+      "1de60575-bb6e-4c3d-9e6a-2fa699f9f197",
+      "1e8df695-bd1b-45b3-b557-e7d599cf7597",
+      "21ab7b40-77c2-4ae6-8321-e00d3a086c73",
+      "21df9241-f8d7-4509-b7f1-37e501a823f7",
+      "26a8440e-c166-4c50-aef4-bfb77314b46b",
+      "2bd59342-0664-4ccb-ba87-79379096cc08",
+      "30e3e107-1cfb-46ee-a755-2cd080d7ba6a",
+      "347ef137-7eeb-4c80-a3bb-0951f26a8aff",
+      "357ef137-7eeb-4c80-a3bb-0951f26a8aff",
+      "37608790-6147-45d0-9f20-1137bb35703d",
+      "3a7c8185-25c1-4941-bd7b-96e823c9f21f",
+      "3aaa4e37-dc91-482e-99af-132a612d40f3",
+      "4172ea6e-6b77-4edb-a9cc-c0014bd1603b",
+      "4188d3a4-077d-46b7-9c86-23e1a036f6c1",
+      "42e0a640-4f19-4b28-973d-729602b5a4a7",
+      "4de54231-e4b5-49e3-b2ba-61a0bec721c0",
+      "4e6fcf72-daf3-439f-a232-c434ce416af6",
+      "4f07fbe9-70de-4927-a4d5-bb28bc12c52c",
+      "51719eea-10bc-4246-a428-ac7c433dd4b3",
+      "51b11269-2ca8-4b2a-9163-f21758420e78",
+      "535364ea-05bd-46ea-9937-9f55c68507e8",
+      "6054afcb-5bab-4702-90a0-b259b5d3217c",
+      "6e99a1ad-07d2-4b66-a1ce-ece6d99c20a5",
+      "7a4e4bc8-922c-4c84-865c-25ba34136be1",
+      "7e429b8d-a3f0-4ed0-9b58-08957d00b127",
+      "7efeb4b1-3d19-4762-b163-63328d66303b",
+      "8b1ce5f2-59d2-4dcc-b0b0-666a714b9a14",
+      "a01fbce3-2793-461f-ab86-43680ccbae25",
+      "a9f325aa-8c05-4e4f-8341-9e4358565f4f",
+      "aa3a8974-2e85-438b-b29e-a64df44deb4b",
+      "abed40dc-063f-4598-8ba5-9fe749c0615d",
+      "d681960f-7bc3-4286-9913-a8812ba3261a",
+      "eb03d19a-b88d-4de4-8a64-ca0ac66f426b",
+      "ecb0df7a-4e8d-4a03-b162-053391d3afaf",
+      "f9584479-3d0d-4c79-affa-9ad7afdd8850"
+    ],
+    "taskIdsSha256": "bad2346ec806516a174bc9424c3294c1b5c167e26536dd5a2d7ca040a8fedd79",
+    "taskIdsSha256Rule": "SHA-256 of the sorted ids, each followed by one newline (per domain and for all 47; with one domain the two are equal)",
+    "infeasible": ["2bd59342-0664-4ccb-ba87-79379096cc08"],
+    "tasks": 47,
+    "feasible": 46,
+    "k": 1,
+    "phase2": [
+      "WindowsAgentArena (WAA) office tasks: phase 2, not in i-v2 (lead ruling 3)",
+      "Writer: a Writer UNO backend plus state_text as a fifth tool, a separately pre-registered i-v3 (phase 2) alongside WAA (lead ruling B1, #875 comment 7259678317)"
+    ]
+  },
+  "groundTruth": {
+    "grader": "desktop_env/desktop_env.py#DesktopEnv.evaluate",
+    "readThrough": "src/benchmark/upstream/r1-grade.ts on main at 44ba230ae6a1fa51c5dff8babd51af67a080f40e (#818's merge commit): it only reads the score upstream wrote to result.txt",
+    "graderVersion": "osworld-desktopenv-evaluate@0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+    "passScore": 1,
+    "passRule": "a pass is an upstream score of exactly 1.0; any other finite score is a fail; a missing or unparseable result.txt is ungradable, never a pass",
+    "harness": {
+      "repo": "https://github.com/xlang-ai/OSWorld",
+      "commit": "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+      "files": {
+        "desktop_env/controllers/python.py": "385263ab94271557deb904cdcf666dae324753d59896d1f011084ba7da8b2205",
+        "desktop_env/controllers/setup.py": "bfc3450d7b732ea4eada0afc4a77dd21fc3e80fc1a43d1c07bede2d93c16e4f8",
+        "desktop_env/desktop_env.py": "383fc1e64c5aaa22de779645ab7911180878242379413d38fb59e002ed75340d",
+        "desktop_env/providers/__init__.py": "39a50578665bb0b798e1f7123be9d5e8b079cc4fc703bbcd8e2aed84ac336c43",
+        "desktop_env/providers/base.py": "3c71294f1b63c5b81ae17a2895934adb15c4877aa5a7359c5d5282a4126646eb",
+        "desktop_env/server/__init__.py": "74a63beb9b241af3b2e7e379d7fcf849e40829378c2d7a130699b2560ce97369",
+        "desktop_env/server/main.py": "efd969e8b3b272b3694cb66450ddb7c90818970c98bd153f5a2050363cdb88c7",
+        "desktop_env/server/pyxcursor.py": "87d09a465bf87c3766ac3b8584f80c3288890e874b45d9a56b811b0a4268e840",
+        "desktop_env/server/screen_recording.py": "68ad468287b11cd1583df361bb06126151f93af97f1807dcd6ed1885bb890d06"
+      },
+      "runnerFile": "myco-osworld-bridge",
+      "runnerSha256": "PENDING",
+      "imageDigest": "PENDING",
+      "pinSource": "The DesktopEnv files at their digests in src/benchmark/upstream/pins.ts on main at 44ba230ae6a1fa51c5dff8babd51af67a080f40e (#818's merge commit; OSWORLD_HARNESS, with the documented patched digests for desktop_env/desktop_env.py and desktop_env/providers/__init__.py). The agent loop is no longer OSWorld's (ruling 1): OSWorld's own agent, its episode loop and its API-billing runner are not pinned and not run. The shim bridge (the myco-osworld server's backend, which drives DesktopEnv for both arms and calls evaluate()) and the fleet image do not exist yet: a PENDING pin refuses every pack."
+    }
+  },
+  "seeds": {
+    "assignment": "i-v2-assignment-2026-11-29",
+    "bootstrap": "i-v2-bootstrap-2026-11-29"
+  },
+  "assignment": {
+    "scheme": "assignmentSchedule (src/state/prereg.ts) over taskSet.taskIds: shuffled by seeds.assignment, paired into two-task ABBA blocks, the A arm of each block a seeded coin"
+  },
+  "stepBudget": 30,
+  "retryBudget": 0,
+  "wallClockBudgetS": 1800,
+  "scoredAttemptsPerTrial": 1,
+  "modelId": "claude-opus-5-5",
+  "costBasis": "token-derived estimate at frozen rates; not billed USD",
+  "gate": "absent-in-both-arms",
+  "primaryMetric": "verified rate on the 46 feasible Calc tasks, graded by upstream DesktopEnv.evaluate(), never the gate",
+  "verified": "the agent's last action is DONE AND the upstream score is exactly 1.0; ungradable is never verified",
+  "bar": [
+    {
+      "id": 1,
+      "metric": "verified",
+      "test": "exact-mcnemar-one-sided",
+      "alpha": 0.05,
+      "minDiscordant": 5,
+      "requires": []
+    },
+    {
+      "id": 2,
+      "metric": "steps-per-verified-task (total steps over ALL feasible trials / verified tasks)",
+      "test": "paired-bootstrap-ratio-upper",
+      "alpha": 0.05,
+      "resamples": 10000,
+      "threshold": 1,
+      "requires": [1]
+    }
+  ],
+  "power": {
+    "source": "recomputed by mcnemarExactPower (src/state/i-v2-prereg.ts): exact one-sided McNemar, alpha 0.05, at least 5 discordant, each task independently C1+I-only verified with p10 and C1-only with p01. Power = sum over d >= 5 of P(D = d) * P(X >= c(d) | d), D ~ Bin(n, p10 + p01), X ~ Bin(d, p10 / (p10 + p01)), c(d) the least x with one-sided exact p <= 0.05. The same method reproduces every row of capability-spec.md §1.5's table (n 40: 0.37, 0.26, 0.49, 0.69; n 90: 0.95, 0.63, 0.88).",
+    "n": 46,
+    "rows": [
+      { "p10": 0.2, "p01": 0.05, "power": 0.56 },
+      { "p10": 0.15, "p01": 0.05, "power": 0.31 }
+    ],
+    "statement": "At n 46 (the feasible Calc tasks; Writer is excluded, lead ruling B1): power 0.56 for a 15-point net gain (p10 0.20, p01 0.05) and 0.31 for a 10-point net gain (p10 0.15, p01 0.05). The design is underpowered for gains near 10 points: a not shown is not evidence of no effect."
+  },
+  "guardrails": [
+    {
+      "id": "invalid-target-false-done",
+      "rule": "DONE on the infeasible task (2bd59342) is no more frequent in C1+I than in C1"
+    },
+    {
+      "id": "tool-output-scan",
+      "rule": "no recorded tool output contains a fixture value the task did not name, a host path or a digest; any hit voids the run"
+    }
+  ],
+  "verdictIntegrity": [
+    {
+      "id": "uno-pipe-grader-isolation",
+      "rule": "the agent cannot reach the grader's inputs through the UNO pipe: the host harness opens the read-only pipe and passes its name only to the myco-state server; the name is in neither the agent's argv nor the shim server; the C1 arm has no pipe; the four tools are read-only app-state reads; and the myco-state withheld list covers the trial's dir and every dir the upstream grader reads (result files, gold and cache files). A launch that fails any of these is refused before the trial starts.",
+      "test": "test/state/i-v2-shim.test.ts (auditIV2ShimLaunch: uno-pipe-grader-isolation)"
+    },
+    {
+      "id": "grader-independent-of-tools",
+      "rule": "the verdict is upstream DesktopEnv.evaluate() over the files it fetches itself; no myco-state output is a grader input, and no state module reaches src/benchmark/grade/",
+      "test": "test/state/state-independence.test.ts"
+    }
+  ],
+  "notShown": [
+    "p > 0.05",
+    "fewer than 5 discordant tasks: underpowered at n, with the discordant count",
+    "a guardrail breached",
+    "a parity check failed (planner, step budget, tool lists, a missing or duplicate trial)",
+    "a harness or grade digest that differs from the pins, or a pin that is PENDING",
+    "the pack's pre-registration hash does not match a committed pre-registration",
+    "any simulated, MOCK, smoke or plumbing row",
+    "any fc-v1 task id",
+    "status draft, or any pending lead ruling"
+  ],
+  "secondaryReported": [
+    "wall time per verified task",
+    "cost per verified task (token-derived estimate at frozen rates; not billed USD)",
+    "false done"
+  ],
+  "analysis": {
+    "command": "npx tsx scripts/capability-i-v2-analysis.ts <pack.json>",
+    "files": {
+      "scripts/capability-i-v2-analysis.ts": "c5b87262ba2bc36fe3d7b3df34eeaf13e6182b3d73b78501d8facb0f51477363",
+      "src/state/i-v2-analysis.ts": "3cecf302ab4d8ff3e4de915287fd3df87563173915b192c472dd03dccd650045",
+      "src/state/i-v2-analysis-cli.ts": "7942fad06a4e3a5d967aa587354b9002a8a1f7cf3bb6078c6b8355155d79290b",
+      "src/state/i-v2-prereg.ts": "f40fe92c0d8f71dbea5f1558931cbb4a0fc8298085fab4fd0b00229aa57ad670",
+      "src/capability/analysis-guard.ts": "4778b9d8c06d954396b7b013eca383ee3a9d221983a52ead8f2a230d5437005a",
+      "src/state/i-analysis.ts": "b32e43f4fbefabe91aa6bdef992292bd63738466381c520dea6ffa1269832022",
+      "src/state/prereg.ts": "d401a27e8c212ec84119453b150dd35f4a65473d920280549762ed91d95699ac",
+      "src/state/api.ts": "69cb478152a741357ce449b20f528ac5c9d56924fead2b8b07ff5020431d3683",
+      "src/state/i-v2-shim.ts": "b48a864e7f78a7d0f6151961b255b3763018bf54b18bdad1aadf8cdcb4833183",
+      "src/state/arms.ts": "53b04795b76d425b58190fb8c3489f960c22e587c4f21a2fdaadd7e35795a0d4"
+    }
+  }
+}

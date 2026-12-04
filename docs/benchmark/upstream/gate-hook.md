@@ -89,7 +89,7 @@ The pinned runner constructs `AnthropicAgent` inline and passes it straight to
 changing upstream code. This repository vendors and modifies no upstream code. The change
 is therefore recorded as a patch,
 [`src/gate-hooks/osworld/run_multienv_claude.gate.patch`](../../../src/gate-hooks/osworld/run_multienv_claude.gate.patch),
-to be applied to a pinned checkout only when a run is approved. It makes six changes to
+to be applied to a pinned checkout only when a run is approved. It makes seven changes to
 `scripts/python/run_multienv_claude.py`:
 
 0. **Provider choice.** `--provider_name` also accepts `myco-fleet`, the Myco Linux fleet
@@ -132,6 +132,15 @@ to be applied to a pinned checkout only when a run is approved. It makes six cha
    caller gives (`Session.request`) and the prepared request (`Session.send`), so it judges
    the exact URL `requests` sends, for the first hop and every redirect hop. The task JSONs on disk are not edited. The gate and the hook never see the
    pin; this change is independent of them.
+6. **AWS image lookup only on `aws` (#1117).** Upstream's `run_env_tasks` imports
+   `IMAGE_ID_MAP` from `desktop_env.providers.aws.manager` and looks up an AMI for every
+   provider. That module calls `dotenv.load_dotenv()` and raises without `AWS_REGION`,
+   `AWS_SUBNET_ID` and `AWS_SECURITY_GROUP_ID`, so every `myco-fleet` trial died there. The
+   patch runs the import and the lookup only when `--provider_name` is `aws`; any other
+   provider gets `DesktopEnv`'s default snapshot name, `init_state`. On `myco-fleet` nothing
+   under `desktop_env.providers.aws` is imported. Against a fresh pinned clone, the test drives
+   the patched `run_env_tasks` with `--provider_name myco-fleet` and no AWS variables, and
+   asserts no such import is attempted (`test/benchmark/upstream-r1-grade.test.ts`).
 
 The paid client cannot be reached, failing closed (ruling (a)):
 
@@ -232,7 +241,7 @@ route that runs a command on the desktop.
 Nothing else changes: not the environment, not the controller, not the loop, not the
 evaluator. All arms run this same patched runner. The patched runner's SHA-256 is pinned
 (`OSWORLD_HARNESS.patchedAgentRunnerSha256`,
-`89f3bf5b7073b37a3c8afe4fdab8247d6bf99b0a3c7118302aa2fb257d2c4070`), and the R1 grader refuses a
+`b9a76b52896ee4f09ed22472f4b42ef01380f4a9a9e9a4b47ed45bf68a825430`), and the R1 grader refuses a
 run whose recorded runner digest is anything else. The CI job checks that the patch applies to
 a fresh pinned clone and produces exactly that digest (`test/benchmark/upstream-r1-grade.test.ts`).
 
@@ -546,6 +555,11 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
 - The launcher builds the route file with the plan's own builder (`planModelRoute`), for every
   trial, and passes it as `--myco_model_route`, which the runner patch requires. It starts the
   runner once and nothing else.
+- **The route file is bound into the run stamp (#1103).** The stamp records the route file's
+  SHA-256 (`routeSha256`). `gradeR1Run`, and so `check`, refuse a stamp without it
+  (`RUN_STAMP_NO_ROUTE`), a run whose route file is gone (`ROUTE_FILE_MISSING`), and one whose
+  route file differs from the stamped digest (`ROUTE_FILE_MODIFIED`), such as one edited after
+  launch.
 - **The operator command (#1097)** is `scripts/r1-launch.ts`. It only parses its options and
   calls `launchR1Trial`. Missing option values produce usage and exit 2 before staging or
   starting the runner. Launcher refusals keep their codes. The plumbing trial is `--task
@@ -568,10 +582,11 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
     Windows plumbing check's decision rule;
   - (c) a score from OSWorld's `env.evaluate()` read by the R1 grader (`gradeR1Run`) under
     the launcher's run stamp with the pinned harness. The stamp stays bound to the run, the
-    task, the result path and the desktop ledger. Because a plumbing trial is never evidence,
-    two inputs that only the pre-registration fixes stand in: the image digest is the one digest
-    the ledger records for the stamp, and the extra `myco_*.py` modules (the route and the
-    hook) count as stamped. The pinned staged modules are always checked.
+    task, the result path, the desktop ledger and the route file (#1103). Every staged module
+    is checked against its pin, the route, hook and capture modules included (#1103): a
+    stamped digest that is not the pin fails (c). Because a plumbing trial is never evidence,
+    one input that only the pre-registration fixes stands in: the image digest is the one
+    digest the ledger records for the stamp.
 - Plumbing rows are refused by `analyzePublicR1` (`PLUMBING_ROW`) and by `plumbingRowsError`
   in every benchmark check and pack.
 
@@ -623,7 +638,25 @@ trailing or doubled slash, spaces: the gate does not resolve another spelling, #
 (`xs:boolean`; `xs:short`, `xs:int` or `xs:long`); a nil, localized, repeated or missing
 value; a value not of the declared type (`true`/`false`; a plain integer, no padding or
 leading zero); an attribute LibreOffice does not write there (on any item in the component,
-or on the property).
+or on the property); an item-level `value` (below) at the setting's property, a group above
+it, or a path below it.
+
+**Item-level values (#1120).** For a localized property, such as a toolbar's `UIName` in
+`org.openoffice.Office.UI.ImpressWindowState`, LibreOffice writes an item whose path names
+the property and whose only child is a `value`, one item per language. Real Impress profiles
+hold them, so the reader accepts that shape: one `value`, in no namespace, alone in its item,
+in a form LibreOffice's writer produces (core `configmgr/source/writemodfile.cxx`): text, with
+or without `xml:lang` (its language) (`writeNode`); `xsi:nil="true"` and empty, with or
+without `xml:lang` (`writeNode`); or `oor:op="remove"` and empty, with or without `xml:lang`,
+for a removed language value (`writeModifications`). It is read past unless its path is one
+a setting reads (above): there, the removal form is unjudged like any other. Any other element
+under an item, a `value` beside other children, two of them, or an item-level `value` with
+any other attribute, markup inside it, `xsi:nil` other than `true`, a nil value with content,
+an `oor:op` other than `remove`, or a removal with content or with `xsi:nil` is still
+STATE_CORRUPT (`PROFILE_ELEMENT`). Three forms the writer can produce stay refused on purpose,
+as liveness limits: `oor:type` on the value (only for a localized property of type `any`),
+`<it>` children (only for a localized list), and `<unicode oor:scalar>` inside the text (for a
+control character). Each fails closed, as STATE_CORRUPT, and never yields a verdict.
 
 **Default refuse (#990 round 3).** The gate skips an item only when it positively resolves
 the item's path to another component: the path starts with one `/` and a well-formed
@@ -785,14 +818,36 @@ pipes and sleeps on is killed at the deadline (-9). Mutants:
 a launch that does not stage it fails at import, a harness fault before any episode. The
 launcher (`src/benchmark/upstream/launch.ts`) stages its fixed `STAGED_MODULES`
 (`myco_fleet_provider.py`, `hf_asset_pin.py`) and the caller's `extraModules`. The operator
-command passes the following five files as `extraModules`. Callers of `gradeR1Run` must expect
-the same five files with their digests:
+command passes the following five files as `extraModules`:
 
 - `src/gate-hooks/osworld/myco_done_gate.py`
 - `src/osworld-route/myco_claude_code_agent.py`
 - `src/osworld-route/myco_osworld_shim.py` (imported by the route)
 - `src/osworld-route/myco_run_record.py` (imported by the route)
 - `src/osworld-route/myco_profile_capture.py` (#1092)
+
+**The five are pinned by SHA-256 (#1103)** in `src/benchmark/upstream/pins.ts`. Re-pin one
+whenever it changes: `sha256Hex` (or `sha256sum`) of the committed file;
+`test/benchmark/upstream-r1-grade.test.ts` recomputes every pin from the repo.
+- The four route and capture modules are pinned by path in `OSWORLD_ROUTE_MODULES`.
+- The DONE hook is pinned **by digest only**, in `OSWORLD_DONE_HOOK_SHA256`. Nothing under
+  `src/benchmark/upstream` spells the hook's path or module name: the R1 grader stays
+  independent of the gate and names no gate-side module
+  (`test/benchmark/independence.test.ts`). The grader and the plumbing check report it under
+  the neutral label `done-hook` (`r1-grade.ts` `DONE_HOOK`).
+- The launcher refuses a route or capture module whose bytes are not at its pin
+  (`MODULE_NOT_AT_PIN:<name>`). Beyond those four it accepts exactly one further `myco_*.py`
+  module, the DONE hook, and only at the hook's digest (`MODULE_NOT_AT_PIN:done-hook`
+  otherwise). A second further module is `EXTRA_MODULE_NOT_PINNED:<name>`, even at the
+  hook's digest. It refuses before it writes or starts anything.
+- `gradeR1Run` and the plumbing check take the expected digests from the pins only. Neither
+  the caller nor the run stamp supplies one: `gradeR1Run` takes no module digests.
+  - A route or capture module at another digest is `IMPORT_STAGED_MODIFIED:<name>`; one not
+    staged is `IMPORT_STAGED_MISSING:<name>`.
+  - Exactly one further `myco_*.py` staged module must be at the hook's digest. A lone further
+    module at another digest is `IMPORT_STAGED_MODIFIED:done-hook`; none at the hook's digest
+    is `IMPORT_STAGED_MISSING:done-hook`; every other further module is
+    `IMPORT_STAGED_UNEXPECTED:<name>`. The hook is matched by digest, not by name.
 
 **Known limits.**
 - The capture runs inside the DONE's turn and counts against the shared wall clock (one `docker
