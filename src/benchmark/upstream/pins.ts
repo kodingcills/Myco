@@ -81,7 +81,7 @@ export const OSWORLD_HARNESS = {
    * self-check bypass the gate by configuration. A run stamp must carry this digest for the
    * runner file and the upstream digest for every other harness file.
    */
-  patchedAgentRunnerSha256: "b9a76b52896ee4f09ed22472f4b42ef01380f4a9a9e9a4b47ed45bf68a825430",
+  patchedAgentRunnerSha256: "783a06f0e8f7ad142e42952494eaf92b69798fb95761b58907cdd755ae4e7738",
   /**
    * Every harness file a run uses patched, with its patched SHA-256: the runner ($0 route, gate
    * hook and the `myco-fleet` provider choice) and the two files the provider registration patch
@@ -91,7 +91,7 @@ export const OSWORLD_HARNESS = {
    */
   patchedFiles: {
     "scripts/python/run_multienv_claude.py":
-      "b9a76b52896ee4f09ed22472f4b42ef01380f4a9a9e9a4b47ed45bf68a825430",
+      "783a06f0e8f7ad142e42952494eaf92b69798fb95761b58907cdd755ae4e7738",
     "desktop_env/desktop_env.py":
       "383fc1e64c5aaa22de779645ab7911180878242379413d38fb59e002ed75340d",
     "desktop_env/providers/__init__.py":
@@ -105,7 +105,7 @@ export const OSWORLD_HARNESS = {
    * added, changed, removed or linked) is refused; the upstream CI job recomputes it.
    */
   importSurface: "src/benchmark/upstream/osworld-import-surface.json",
-  importSurfaceSha256: "c1010ed48ebe6e26c609183d864ceaa12bba4088f2ed3144a601e4e12e371050",
+  importSurfaceSha256: "05face740c898a2fdc2637a55aaed510939528837cc8e8b6f5f3ed76c19fc65c",
   /** Providers the patched runner's --provider_name accepts (upstream's six plus the fleet). */
   providers: ["aws", "virtualbox", "vmware", "docker", "azure", "pyromind", "myco-fleet"],
   files: {
@@ -149,11 +149,11 @@ export const OSWORLD_HARNESS = {
  */
 export const OSWORLD_ROUTE_MODULES: Readonly<Record<string, string>> = {
   "src/osworld-route/myco_claude_code_agent.py":
-    "23811f8f8c8fedf45ec97461eb16078215d259e1deb16c73e7e4ec7ca403391f",
+    "db789345bb8d356beca0fc05daeb928f19b1ff92ae5f2dc9b3b2a7b2a97cad2b",
   "src/osworld-route/myco_osworld_shim.py":
     "8f51ae980c21d428d3d833e83a3c1d9ad4ae8194f970a2f3862eff2aeebd0063",
   "src/osworld-route/myco_profile_capture.py":
-    "d1ecf12a6457ee76ffd1d57e2345b19f794664b990e5916a34c0a9ffe9645a9e",
+    "68d30f9f233b8b9f3e1d022bb04ec3f06b5bc9f9dbb52e9a92463431a4003177",
   "src/osworld-route/myco_run_record.py":
     "b184da3d40c53048c58af9187b99c4fa3a5cbfae502e36d17db2bd100acebd70",
 };
@@ -194,13 +194,13 @@ export const MYCO_FLEET = {
     "src/benchmark/upstream/fleet/server.sha256":
       "7310403b5101629194d409b6f36b6bac3cd292bcfef0580a3b0de604aefd7ac1",
     "src/benchmark/upstream/fleet/myco_fleet_provider.py":
-      "8377e8581e74d284c5103afb84f588c07bbc35cf81318fec425f95fee0889a45",
+      "bd39e6fbc5479a6ea1bae1751acfb59e5ccfc3a3d7d0b940476e6d5756662b62",
     "src/benchmark/upstream/fleet/desktop_env_providers.patch":
       "70222e0cc0cda0397958b94e4f7fd0370bcbf98aab463551cdf87eac897b2e7d",
   } as Readonly<Record<string, string>>,
   referenceFiles: {
     "src/benchmark/upstream/fleet/myco_fleet_provider.py":
-      "8377e8581e74d284c5103afb84f588c07bbc35cf81318fec425f95fee0889a45",
+      "bd39e6fbc5479a6ea1bae1751acfb59e5ccfc3a3d7d0b940476e6d5756662b62",
     "src/benchmark/upstream/fleet/utm_reference_provider.py":
       "515cafae189b00b28380e3ad327783928860f2c2b5a82b11ba81ac10469d0150",
     "src/benchmark/upstream/fleet/desktop_env_providers.patch":

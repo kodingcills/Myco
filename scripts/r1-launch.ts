@@ -21,10 +21,13 @@
  * - The extra modules the patched runner imports, the route and the DONE hook, are one
  *   committed list (`R1_ROUTE_MODULES`), read from this checkout. The operator cannot change it.
  * - It writes nothing itself and starts nothing except through the launcher, which starts the
- *   runner once (`spawnSync`, inheriting stdio). The runner's environment is this process's,
- *   minus every interpreter variable (the launcher drops them).
+ *   runner once (`spawnSync`, inheriting stdio) and bounds it (#1122): a runner still running
+ *   after the trial's bound (the task clock plus `TRIAL_OVERHEAD_S`) is sent SIGTERM and
+ *   reported as `RUNNER_TIMED_OUT`, a harness fault with no result. The runner's environment is
+ *   this process's, minus every interpreter variable (the launcher drops them).
  *
- * Exit 0 when the runner exited 0, 1 when it did not, 2 on a usage error or a refusal. The
+ * Exit 0 when the runner exited 0, 1 when it did not or was stopped at its bound, 2 on a usage
+ * error or a refusal. The
  * output is codes and paths only.
  */
 import { spawnSync } from "node:child_process";
@@ -33,6 +36,7 @@ import {
   LaunchError,
   launchR1Trial,
   type R1TrialLaunch,
+  RUNNER_TIMED_OUT_EXIT,
   type RunnerInvocation,
 } from "../src/benchmark/upstream/launch.ts";
 import { MYCO_FLEET } from "../src/benchmark/upstream/pins.ts";
@@ -159,15 +163,33 @@ export function runR1LaunchCli(
       `  run dir ${launched.runDir}`,
       `  run stamp ${launched.stamp.sha256}`,
       `  runner exit ${launched.exitCode}`,
+      ...(launched.timedOut
+        ? [
+            "  RUNNER_TIMED_OUT: stopped at the trial's bound (task clock + allowance); no result, a harness fault",
+          ]
+        : []),
       "",
     ].join("\n"),
   );
   return launched.exitCode === 0 ? 0 : 1;
 }
 
-/** The real runner: started once, in the foreground, with the launcher's argv, cwd and env. */
-function spawnRunner(inv: RunnerInvocation): number {
-  const r = spawnSync(inv.command, [...inv.args], { cwd: inv.cwd, env: inv.env, stdio: "inherit" });
+/**
+ * The real runner: started once, in the foreground, with the launcher's argv, cwd and env, and
+ * stopped at the trial's bound (#1122): a runner still running after `timeoutS` is sent SIGTERM,
+ * the runner's own graceful shutdown (it closes its desktops), and reported as
+ * `RUNNER_TIMED_OUT_EXIT` whatever it exits with.
+ */
+export function spawnRunner(inv: RunnerInvocation): number {
+  const r = spawnSync(inv.command, [...inv.args], {
+    cwd: inv.cwd,
+    env: inv.env,
+    stdio: "inherit",
+    timeout: inv.timeoutS * 1000,
+    killSignal: "SIGTERM",
+  });
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT")
+    return RUNNER_TIMED_OUT_EXIT;
   return r.status ?? 1;
 }
 

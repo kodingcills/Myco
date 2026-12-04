@@ -113,7 +113,7 @@ to be applied to a pinned checkout only when a run is approved. It makes seven c
    even if a patch built one.
 4. **Wrapping.** Inside the per-task loop, `lib_run_single.run_single_example(agent, ...)`
    becomes `run_single_example(myco_wrap_agent(agent, args.myco_arm, ...,
-   profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm),
+   profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call),
    controller=MycoControllerHandle(env.provider.get_ip_address, env.path_to_vm)), ...)`.
    `MycoGuestProfile` is imported from `myco_profile_capture` (`src/osworld-route`); it is the
    arm (b) state capture's source (#1092, "The capture" below), kept by arm `gate-before-done`
@@ -241,7 +241,7 @@ route that runs a command on the desktop.
 Nothing else changes: not the environment, not the controller, not the loop, not the
 evaluator. All arms run this same patched runner. The patched runner's SHA-256 is pinned
 (`OSWORLD_HARNESS.patchedAgentRunnerSha256`,
-`b9a76b52896ee4f09ed22472f4b42ef01380f4a9a9e9a4b47ed45bf68a825430`), and the R1 grader refuses a
+`783a06f0e8f7ad142e42952494eaf92b69798fb95761b58907cdd755ae4e7738`), and the R1 grader refuses a
 run whose recorded runner digest is anything else. The CI job checks that the patch applies to
 a fresh pinned clone and produces exactly that digest (`test/benchmark/upstream-r1-grade.test.ts`).
 
@@ -516,6 +516,22 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
   per task, from the session's start. When the clock runs out the session ends and OSWorld
   scores the end state. That is the agent's budget, never a harness fault. Every route record
   carries the steps used and the wall time so far.
+  - **The clock is checked on every event of a turn (#1122),** not only when the wait for the
+    next event times out. Before #1122 a turn whose events kept arriving (free screenshot
+    calls, refused actions, init lines) outlived the clock, and a turn's end taken after it
+    became a DONE that the hook captured and gated after the clock. Now a tool call that comes
+    in after the clock is answered `EPISODE_ENDED` and not run, and a turn's end after the clock
+    is the clock's (`budget-exhausted` `TASK_TIME_EXHAUSTED`), never a DONE. The clock is
+    checked only after every harness-fault check, so a fault that comes in after the clock
+    (`CLAUDE_TURN_ERROR`, a relay fault, the session exiting) is still a harness fault, never
+    the agent's budget (`test/benchmark/osworld-claude-code.test.ts`, "#1122").
+  - **The trial is bounded too (#1122).** The 1800 s is the agent's session clock. What runs
+    outside it (two desktop starts, the reset, OSWorld's 60 s and 20 s settles, the step or DONE
+    check in flight, the evaluator, shutdown) had no bound, and the launcher started the
+    runner with none, so a stuck trial ran on until someone stopped it. The launcher now gives
+    the runner the task clock plus `TRIAL_OVERHEAD_S` (1500 s, the documented worst cases
+    summed in `launch.ts`); `scripts/r1-launch.ts` sends a runner still running then SIGTERM
+    and reports `RUNNER_TIMED_OUT` (exit 124): a harness fault with no result.
 - **Wired into the pinned runner** by the patch above. The patched runner's digest is
   re-pinned from a fresh clone at the pin, and the pre-registration names the route as the
   runner's agent.
@@ -691,9 +707,10 @@ same decision is #954's.
   `uncertain` STATE_MISSING (fail closed).
 - LibreOffice writes the profile shortly after a change, not at once; a check in that window
   sees the earlier state (a refusal, never an acceptance).
-- When the slide pane's visibility is written is LibreOffice's choice; if it is written only
-  when Impress closes, a correct DONE on ef9d12bd is refused (never accepted). The plumbing
-  trial measures it.
+- The slide pane's visibility is written only when Impress closes (the 2026-12-03/04 plumbing
+  trial's DONE-time copy had no `MultiPaneGUI` entry). Since #1122 the capture closes
+  LibreOffice cleanly and waits for it to exit before it copies the profile ("The capture"
+  below).
 - The two defaults for 2cd43775 are LibreOffice's schema values; the plumbing trial reads the
   fleet build's schema to confirm them. A wrong `Enabled` default could accept a profile with
   AutoRecovery off (noted: it can turn a wrong state into `verified`).
@@ -734,11 +751,14 @@ DONE first captures the profile, then asks the gate.
 **Where it runs.** `src/osworld-route/myco_profile_capture.py`, in the runner's process, called
 by the hook (which itself still does no file access):
 
-- The runner patch builds `GuestProfile(env.provider.read_guest_file, env.path_to_vm)`: a bound
-  method of the fleet provider (like the address getter, it holds nothing of the environment,
-  its task configuration, evaluator or cache) and the image reference, in `__slots__`, with one
-  call, `bind`. The patch hands it to `wrap_agent` in every arm; only arm `gate-before-done`
-  keeps it.
+- The runner patch builds `GuestProfile(env.provider.read_guest_file, env.path_to_vm,
+  env.provider.desktop_call)`: two bound methods of the fleet provider (like the address getter,
+  they hold nothing of the environment, its task configuration, evaluator or cache) and the
+  image reference, in `__slots__`, with one call, `bind`. The patch hands it to `wrap_agent` in
+  every arm; only arm `gate-before-done` keeps it. `desktop_call` (#1122) posts one JSON body
+  to the desktop's own controller server on one of three routes (`/execute`,
+  `/setup/close_window`, `/setup/launch`) and returns `(status, bytes)`; the capture holds no
+  network client of its own (the route's independence test forbids one).
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or
@@ -849,9 +869,55 @@ whenever it changes: `sha256Hex` (or `sha256sum`) of the committed file;
     is `IMPORT_STAGED_MISSING:done-hook`; every other further module is
     `IMPORT_STAGED_UNEXPECTED:<name>`. The hook is matched by digest, not by name.
 
+**Close before copy (#1122).** LibreOffice keeps some settings in memory and writes them to the
+profile only when it shuts down: the 2026-12-03/04 plumbing trial's DONE-time copy was a valid
+profile with no `/org.openoffice.Office.Impress/MultiPaneGUI` entry, although the agent had
+changed View > Slide Pane, so every gate decision was `uncertain`. OSWorld at the pin reads an
+application's persisted state after closing it, with its `close_window` setup step: the
+controller server's `/setup/close_window` (`desktop_env/server/main.py`), which runs `wmctrl -c`,
+the window manager's close request that a title bar's close button sends. Neither R1 Impress task
+has a postconfig, so the capture does the same itself, on every DONE, through the provider's
+`desktop_call` only (`src/osworld-route/myco_profile_capture.py`):
+
+1. It asks whether `soffice.bin` runs (`pgrep -x` through `/execute`). If not, the profile on
+   disk is final: it is copied as it is, and nothing is closed or reopened.
+2. Otherwise it sends `close_window` for every window whose title names LibreOffice
+   (`{"window_name": "LibreOffice", "strict": false, "by_class": false}`), again on each 0.5 s
+   poll while `soffice.bin` runs, and waits at most `CLOSE_TIMEOUT_S` (30 s) for the process to
+   exit. Only then is the profile copied.
+3. Faults, each a `CaptureFault`, so the hook ends the episode as a harness fault
+   (`StateNotCaptured`) before the gate is asked, never an agent outcome or a verdict:
+   `CLOSE_TIMEOUT` (still running after 30 s, as when an unsaved document's "Save changes?"
+   prompt holds it open), `CLOSE_REQUEST_FAILED` (the server refuses the close),
+   `SERVER_UNREACHABLE` (no answer, or the provider fails), `SERVER_ANSWER_INVALID`,
+   `PROFILE_MISSING_AFTER_CLOSE` (LibreOffice closed, yet no profile), `REOPEN_REQUEST_FAILED`
+   and `REOPEN_TIMEOUT` (below).
+4. It reopens Impress through `/setup/launch` with the tasks' own launch command
+   (`["libreoffice", "--impress"]`, the `launch` step of both R1 Impress tasks at the pin) and
+   waits at most `REOPEN_TIMEOUT_S` (60 s) for a window titled "LibreOffice Impress". The server
+   must start it: only the server's environment holds the desktop's session D-Bus, without
+   which LibreOffice's UI is not on the accessibility bus.
+
+Why reopen. Every DONE in arm `gate-before-done` is judged, and either way the episode needs
+Impress back: a refused DONE hands the agent its next turn, which it cannot use with Impress
+closed, and an accepted DONE goes to OSWorld's evaluation, which for `ef9d12bd` reads the live
+accessibility tree of Impress. Impress reopens from the profile it just wrote, so the settings
+the R1 Impress tasks are about (the slide pane, auto-save) are as the agent left them. A
+document opens new and untitled, as the task's own launch step opened it. A document with
+unsaved changes never reaches the reopen: its save prompt holds the close, which is the
+`CLOSE_TIMEOUT` fault. Arms `no-gate` and `self-check` take no capture, so they never close
+Impress. The acceptance test scripts a slide-pane change that the fake LibreOffice writes only
+as it exits; the copy holds the `MultiPaneGUI` entry, and the order is close, exit, copy, gate,
+reopen (`test/benchmark/osworld-profile-capture.test.ts`, "#1122").
+
 **Known limits.**
 - The capture runs inside the DONE's turn and counts against the shared wall clock (one `docker
-  cp` of a small file; a hung docker is killed after 120 s, then a harness fault).
+  cp` of a small file; a hung docker is killed after 120 s, then a harness fault). With
+  LibreOffice running, the close and reopen add their time too: at most 30 s and 60 s, then a
+  harness fault.
+- Only arm `gate-before-done` closes and reopens LibreOffice at a DONE. On a task that OSWorld
+  grades from a file the agent saved, or from the profile, the flush can differ from the other
+  arms (a follow-up for the arms' parity).
 - The guest path is the fleet image's profile for user `user`; another image needs that path
   changed.
 - Not built or run against a real fleet desktop yet: the plumbing trial is the first real run.

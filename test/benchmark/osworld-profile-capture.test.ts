@@ -18,7 +18,13 @@
  *  - a capture fault is a harness fault: the hook raises StateNotCaptured, the gate is never
  *    asked, no decision is recorded, nothing reaches env.step, nothing is evaluated;
  *  - the agent gets codes only; what the patch hands the hook process reaches nothing of the
- *    environment; the capture shares no code with the gate or the grader.
+ *    environment; the capture shares no code with the gate or the grader;
+ *  - #1122: with LibreOffice running, the capture closes it through the desktop's own server
+ *    (the provider's `desktop_call`), waits for it to exit and only then copies the profile, so a
+ *    setting LibreOffice writes only as it shuts down (the slide pane's MultiPaneGUI entry) is
+ *    in the copy; it then reopens Impress. A close that does not end LibreOffice in time, a
+ *    refused close, no server answer, a profile missing after the close or a failed reopen is a
+ *    harness fault before the gate is asked. With LibreOffice not running nothing is closed.
  */
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -104,7 +110,7 @@ describe.runIf(hasPython)(
     it("captures through the runner patch's own profile= expression: the provider's host-side read and the image reference", () => {
       const c = report.constants as Record<string, unknown>;
       expect(c.patchProfileExpr).toBe(
-        "MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm)",
+        "MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call)",
       );
       expect(c.guestProfile).toBe(GUEST);
       // The gate's own state-file limit (src/gate/gate.ts STATE_FILE_LIMIT).
@@ -297,6 +303,7 @@ describe.runIf(hasPython)(
         newlineRun: "a capture needs plain task and run ids",
         newlineTask: "a capture needs plain task and run ids",
         noReader: "a guest profile needs the provider's guest file reader",
+        noDesktopCall: "a guest profile needs the provider's desktop call",
       });
     });
 
@@ -379,6 +386,149 @@ describe.runIf(hasPython)(
       expect(read.seconds as number).toBeLessThan(8);
     });
 
+    type Closing = Done & {
+      seconds: number;
+      timeline: string[];
+      routes: string[];
+      closeRequests: unknown[];
+      launches: unknown[];
+      runningAfter: boolean;
+      windowAfter: boolean;
+      copyHasSlidePane: boolean | null;
+    };
+    const closing = report.closing as Record<string, Closing> & {
+      onDisk: { hasSlidePane: boolean };
+      constants: Record<string, unknown>;
+    };
+    const CLOSE_REQUEST = { window_name: "LibreOffice", strict: false, by_class: false };
+    const REOPEN = { command: ["libreoffice", "--impress"], shell: false };
+
+    it("#1122 acceptance: after a scripted slide-pane change that LibreOffice writes only as it shuts down, the capture closes it cleanly, waits for it to exit, copies a profile WITH the MultiPaneGUI entry, and the gate decides verified", () => {
+      // As in the plumbing trial: the profile on disk has no slide-pane entry at the DONE.
+      expect(closing.onDisk.hasSlidePane).toBe(false);
+      const d = closing.slidePane;
+      expect(d.raised).toBeNull();
+      expect(d.copyHasSlidePane).toBe(true);
+      expect(d.copy).toBe(shas[SLIDES]?.verified);
+      expect(d.gate).toEqual(VERIFIED);
+      expect(d.decision).toEqual(VERIFIED);
+      expect(d.actions).toEqual(["DONE"]);
+      expect(d.gateRefs).toEqual([
+        { path: STATE_FILE, runId: "close-slide-pane", sha256: shas[SLIDES]?.verified },
+      ]);
+      // In order: the close request, LibreOffice exiting, only then the copy, then the reopen.
+      const t = d.timeline;
+      expect(t.indexOf("close-request")).toBeGreaterThanOrEqual(0);
+      expect(t.indexOf("close-request")).toBeLessThan(t.indexOf("exited"));
+      expect(t.indexOf("exited")).toBeLessThan(t.indexOf("copy"));
+      expect(t.filter((e) => e === "copy")).toHaveLength(1);
+      expect(t.indexOf("copy")).toBeLessThan(t.indexOf("launch"));
+      expect(t.indexOf("launch")).toBeLessThan(t.indexOf("up"));
+      // The evaluator's own close route (OSWorld's close_window step) and the task's own launch.
+      expect(d.closeRequests.length).toBeGreaterThanOrEqual(1);
+      for (const body of d.closeRequests) expect(body).toEqual(CLOSE_REQUEST);
+      expect(d.launches).toEqual([REOPEN]);
+      expect([...new Set(d.routes)].sort()).toEqual(
+        ["/execute", "/setup/close_window", "/setup/launch"].sort(),
+      );
+      // Impress is back, with its window, before the gate's verdict takes effect.
+      expect(d.runningAfter).toBe(true);
+      expect(d.windowAfter).toBe(true);
+    });
+
+    it("#1122: after a refused DONE the episode goes on in the reopened Impress, and the next DONE is judged from what that LibreOffice wrote as it closed", () => {
+      const first = closing.refusedThenFixed;
+      expect(first.gate).toEqual(REFUTED);
+      expect(first.actions).toEqual(["WAIT"]);
+      expect(first.copy).toBe(shas[SLIDES]?.refuted);
+      expect(first.runningAfter).toBe(true);
+      const second = closing.refusedThenFixed2;
+      expect(second.raised).toBeNull();
+      expect(second.gate).toEqual(VERIFIED);
+      expect(second.copy).toBe(shas[SLIDES]?.verified);
+      expect(second.timeline.indexOf("exited")).toBeLessThan(second.timeline.indexOf("copy"));
+      expect(second.launches).toEqual([REOPEN]);
+      expect(second.envActions).toEqual(["WAIT", "DONE"]);
+    });
+
+    it("#1122: a close that times out (a save prompt holds LibreOffice open) is a harness fault: StateNotCaptured, nothing copied, the gate never asked, nothing reopened, nothing reaches env.step", () => {
+      const d = closing.closeTimeout;
+      expect(d.raised).toBe("StateNotCaptured");
+      expect(d.message).toBe("STATE_NOT_CAPTURED");
+      expect(d.cause).toEqual(["CaptureFault", "CLOSE_TIMEOUT"]);
+      expect(d.timeline).not.toContain("copy");
+      expect(d.copiedFrom).toEqual([]);
+      expect(d.copy).toBeNull();
+      expect(d.gateCalls).toBe(0);
+      expect(d.decision).toBeNull();
+      expect(d.recorded).toBe(0);
+      expect(d.envActions).toEqual([]);
+      expect(d.evaluations).toBe(0);
+      expect(d.launches).toEqual([]);
+      // It waited the whole (lowered) close timeout, re-asking while LibreOffice still ran.
+      expect(closing.constants.closeTimeoutS).toBe(30);
+      expect(d.seconds).toBeGreaterThanOrEqual(2);
+      expect(d.closeRequests.length).toBeGreaterThan(1);
+    });
+
+    it("#1122: every other close or reopen failure is a harness fault too, never an agent outcome and never a verdict", () => {
+      const want: Record<string, string> = {
+        missingAfterClose: "PROFILE_MISSING_AFTER_CLOSE",
+        closeRefused: "CLOSE_REQUEST_FAILED",
+        serverDown: "SERVER_UNREACHABLE",
+        reopenTimeout: "REOPEN_TIMEOUT",
+      };
+      for (const [name, code] of Object.entries(want)) {
+        const d = closing[name] as Closing;
+        expect(d.raised, name).toBe("StateNotCaptured");
+        expect(d.cause, name).toEqual(["CaptureFault", code]);
+        expect(d.gateCalls, name).toBe(0);
+        expect(d.decision, name).toBeNull();
+        expect(d.recorded, name).toBe(0);
+        expect(d.envActions, name).toEqual([]);
+      }
+      // Before the close, never read: no copy at all when the close itself failed.
+      for (const name of ["closeRefused", "serverDown"])
+        expect((closing[name] as Closing).copiedFrom, name).toEqual([]);
+      expect(closing.constants.reopenTimeoutS).toBe(60);
+      expect(closing.constants.closeRequest).toEqual(CLOSE_REQUEST);
+      expect(closing.constants.reopenCommand).toEqual(REOPEN.command);
+    });
+
+    it("#1122: the capture reaches the desktop's server only through the provider's desktop_call: three fixed routes, a JSON object, a started desktop with a pinned image; an answer outside (status, bytes), no answer or a provider failure is a harness fault", () => {
+      expect(closing.desktopAnswers).toEqual({
+        ok: { returned: [200, "{}"] },
+        noAnswer: { fault: "SERVER_UNREACHABLE" },
+        providerRaises: { fault: "SERVER_UNREACHABLE" },
+        notATuple: { fault: "SERVER_ANSWER_INVALID" },
+        textBody: { fault: "SERVER_ANSWER_INVALID" },
+        statusNotInt: { fault: "SERVER_ANSWER_INVALID" },
+        overLimit: { length: 1024 * 1024 },
+      });
+      expect(closing.providerCall).toEqual({
+        notStarted: { fault: "NOT_STARTED" },
+        otherRoute: { fault: "DESKTOP_ROUTE_INVALID" },
+        notAnObject: { fault: "DESKTOP_BODY_INVALID" },
+        unpinnedImage: { fault: "IMAGE_NOT_DIGEST_PINNED" },
+        sent: {
+          method: "POST",
+          url: "http://127.0.0.1:5001/setup/launch",
+          body: { command: ["x"] },
+          timeout: 10,
+        },
+        routes: ["/execute", "/setup/close_window", "/setup/launch"],
+      });
+    });
+
+    it("#1122: with LibreOffice not running at the DONE the profile on disk is final: it is copied as it is, nothing is closed or reopened", () => {
+      const d = closing.notRunning;
+      expect(d.raised).toBeNull();
+      expect(d.gate).toEqual(VERIFIED);
+      expect(d.closeRequests).toEqual([]);
+      expect(d.launches).toEqual([]);
+      expect(d.routes).toEqual(["/execute"]);
+    });
+
     it("B2: what the patch hands the hook process for the capture reaches nothing of the environment, its task config or its cache; a getter that closes over env does", () => {
       expect(report.graph).toEqual({
         type: "GuestProfile",
@@ -390,17 +540,18 @@ describe.runIf(hasPython)(
       });
     });
 
-    it("independence: the capture imports only os and re and names no gate, oracle, hook or grader; neither the gate nor the grader names the capture", () => {
+    it("independence: the capture imports only json, os, re and time (no network client: it reaches the desktop's server only through the provider's desktop_call, #1122) and names no gate, oracle, hook or grader; neither the gate nor the grader names the capture", () => {
       const src = readFileSync(join(ROUTE, "myco_profile_capture.py"), "utf8")
         .replace(/"""[\s\S]*?"""/g, "")
         .replace(/^\s*#.*$/gm, "");
       const imports = [...src.matchAll(/^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.]+))/gm)].map(
         (m) => m[1] ?? m[2],
       );
-      expect(imports).toEqual(["os", "re"]);
+      expect(imports).toEqual(["json", "os", "re", "time"]);
       expect(src).not.toMatch(
         /src\/gate|lo-profile|oracle|myco_done_gate|benchmark\/grade|desktop_env|evaluat|result\.txt/,
       );
+      expect(src).not.toMatch(/urllib|requests|http\.client|socket/);
       const filesUnder = (dir: string): string[] =>
         readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
           e.isDirectory() ? filesUnder(join(dir, e.name)) : [join(dir, e.name)],

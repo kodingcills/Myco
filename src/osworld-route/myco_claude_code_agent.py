@@ -70,8 +70,12 @@ Budget (lead ruling (b)): at most ``R1_MAX_STEPS`` actions (counted by the shim)
 of at most ``R1_TASK_TIMEOUT_S`` per task, from the session's start. When the clock runs out the
 session ends and every later ``predict`` returns no action, so OSWorld's loop runs out its
 ``--max_steps`` and scores the end state: running out of budget is the agent's, never a harness
-fault. Every record carries the steps used and the wall time so far, which the plumbing check
-reports.
+fault. The clock is checked when ``predict`` starts and on every event of the turn it waits on
+(#1122), after every harness-fault check: a turn whose events keep arriving never outlives it,
+and a turn that ends after it is not a DONE. Time outside ``predict`` (the runner's action, the
+DONE hook's check) counts against it and ends the episode at the next ``predict``; the R1
+launcher bounds the whole trial (src/benchmark/upstream/launch.ts ``TRIAL_OVERHEAD_S``). Every
+record carries the steps used and the wall time so far, which the plumbing check reports.
 
 The trial binding (``myco_bind_trial``, called by the hook's ``wrap_agent``) names the trial's
 task and run ids and returns the run's decision recorder (myco_run_record.py), so every DONE
@@ -797,6 +801,12 @@ class ClaudeCodeAgent:
         while True:
             task_deadline = self._task_deadline()
             kind, value = session.next_event(min(turn_deadline, task_deadline) - self.clock())
+            # #1122: the task clock is checked on every event, not only when the wait times out,
+            # so a turn whose events keep arriving (free screenshot calls, refused actions, init
+            # lines) never outlives it, and a turn's end taken after it ran out is the clock's,
+            # never a DONE the hook checks after the clock. It is checked only where the turn
+            # would otherwise go on: every harness fault below is raised first, so a fault is
+            # never turned into the agent's budget.
             if kind == "timeout":
                 if self.clock() >= task_deadline:
                     return self._time_up()
@@ -805,6 +815,8 @@ class ClaudeCodeAgent:
                 raise HarnessFault("CLAUDE_EXITED")
             if kind == "init":
                 self._check_init(session, value)
+                if self.clock() >= task_deadline:
+                    return self._time_up()
                 continue
             if kind == "shim-fault":
                 raise HarnessFault(value)
@@ -825,6 +837,8 @@ class ClaudeCodeAgent:
                               "costLabel": "token-derived estimate"})
                 if value.get("is_error") is not False or value.get("subtype") != "success":
                     raise HarnessFault("CLAUDE_TURN_ERROR")
+                if self.clock() >= task_deadline:
+                    return self._time_up()
                 session.idle = True
                 result = value.get("result")
                 self._claim = result if isinstance(result, str) else ""
@@ -837,11 +851,16 @@ class ClaudeCodeAgent:
                 conn.close()
                 raise HarnessFault("RELAY_REQUEST_INVALID")
             arguments = request.get("input")
-            if request["tool"] == "screenshot" or (
-                    isinstance(arguments, dict) and arguments.get("action") == "screenshot"):
-                if shot is None:
-                    conn.close()
-                    raise HarnessFault("NO_SCREENSHOT")
+            is_shot = request["tool"] == "screenshot" or (
+                isinstance(arguments, dict) and arguments.get("action") == "screenshot")
+            if is_shot and shot is None:
+                conn.close()
+                raise HarnessFault("NO_SCREENSHOT")
+            if self.clock() >= task_deadline:
+                # The call is answered as every call is at the episode's end, and not run.
+                session.reply(conn, code_result("EPISODE_ENDED"))
+                return self._time_up()
+            if is_shot:
                 session.reply(conn, tool_result([shot]))
                 continue
             try:

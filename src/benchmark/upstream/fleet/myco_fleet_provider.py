@@ -40,6 +40,11 @@ Behaviour:
   no such file, and ``("unreadable", None)`` for a link, a directory, any other file type or a
   file over the limit. Anything else (no container, docker failing, an archive that is not one
   member named as asked) raises ``FleetError``: a harness fault, never a guest state.
+* ``desktop_call`` (#1122) posts one JSON body to the desktop's own controller server on one of
+  ``DESKTOP_ROUTES`` (``/execute``, ``/setup/close_window``, ``/setup/launch``) and returns
+  ``(status, bytes)``, status 0 when no answer came back. The arm (b) capture closes
+  LibreOffice through it before copying the profile and starts Impress again after, so the
+  route modules hold no network client of their own.
 
 The docker CLI and the HTTP client are injectable so the tests drive this module with fakes
 (test/benchmark/osworld-fleet.test.ts). It reads no secret and passes none through argv.
@@ -92,6 +97,9 @@ COPY_TIMEOUT_S = 120
 STDERR_LIMIT = 65536
 # What docker prints when the path does not exist in the container (CLI and daemon wordings).
 COPY_MISSING = re.compile(r"No such container:path|Could not find the file")
+# desktop_call (#1122): the desktop server's routes the arm (b) capture uses, and nothing else.
+DESKTOP_ROUTES = ("/execute", "/setup/close_window", "/setup/launch")
+DESKTOP_CALL_TIMEOUT_S = 10.0
 
 
 class FleetError(RuntimeError):
@@ -427,6 +435,26 @@ class MycoFleetProvider(Provider):
                     return "missing", None
             raise FleetError("GUEST_COPY_FAILED")
         return guest_archive_file(data, guest_path.rsplit("/", 1)[1], limit)
+
+    def desktop_call(self, path_to_vm, route, body):
+        """POST one JSON body to this provider's desktop server, on one of three routes (#1122).
+
+        The arm (b) capture closes LibreOffice and starts Impress again through it
+        (src/osworld-route/myco_profile_capture.py), the way OSWorld's own setup and postconfig
+        steps reach the same server. Returns ``(status, bytes)``; status 0 when no HTTP answer
+        came back. Raises FleetError for no started desktop, an image reference not pinned by
+        digest, a route outside ``DESKTOP_ROUTES`` or a body that is not a JSON object.
+        """
+        if image_ref_problems(path_to_vm):
+            raise FleetError("IMAGE_NOT_DIGEST_PINNED")
+        if route not in DESKTOP_ROUTES:
+            raise FleetError("DESKTOP_ROUTE_INVALID")
+        if not isinstance(body, dict):
+            raise FleetError("DESKTOP_BODY_INVALID")
+        if self.ports is None:
+            raise FleetError("NOT_STARTED")
+        return self.http("POST", "http://127.0.0.1:%d%s" % (self.ports[0], route), body,
+                         DESKTOP_CALL_TIMEOUT_S)
 
     def save_state(self, path_to_vm, snapshot_name):
         raise NotImplementedError("myco-fleet has no snapshots: a fresh container is the reset")

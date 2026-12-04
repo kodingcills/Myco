@@ -110,7 +110,7 @@
 +                            agent, args.myco_arm,
 +                            shlex.split(args.myco_gate_cmd) if args.myco_gate_cmd else None,
 +                            task_id=example_id, run_id=f"{args.myco_run_prefix}-{example_id}",
-+                            profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm),
++                            profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call),
 +                            controller=MycoControllerHandle(
 +                                env.provider.get_ip_address, env.path_to_vm)),
                          env,

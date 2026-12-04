@@ -15,7 +15,11 @@ Drives the arm (b) capture end to end with the REAL pieces and fake desktops:
   stdio client;
 * the REAL gate: ``myco-gate mcp`` (scripts/myco-gate.ts) with the operator's OSWorld task file
   (src/gate/osworld-tasks.json), reading the captured copy through its own evidence reader and
-  writing its decision log.
+  writing its decision log;
+* #1122: per desktop, a fake of OSWorld's controller server on a loopback port (the routes the
+  capture uses: ``/execute``, ``/setup/close_window``, ``/setup/launch``), holding a fake
+  LibreOffice that, like the real one, writes its pending settings to the profile only when it
+  shuts down after a close request, a little later.
 
 No container, VM, model, network or paid API. Writes <work_dir>/report.json; the TypeScript test
 makes every assertion.
@@ -23,6 +27,7 @@ makes every assertion.
 
 import gc
 import hashlib
+import http.server
 import io
 import json
 import os
@@ -97,6 +102,114 @@ def sha(data):
 
 # -- fake desktops --------------------------------------------------------------------------
 
+# One timeline for every desktop: what each fake LibreOffice did and when docker copied a file.
+TIMELINE = []
+
+
+class FakeOffice:
+    """One desktop's LibreOffice as its controller server sees it (#1122).
+
+    ``pending`` is what LibreOffice holds in memory and writes to the profile only as it shuts
+    down: a close request ends it ``exit_delay`` seconds later, after that write (``None``: it
+    writes nothing; ``remove_on_exit``: the profile is gone after it). ``hold`` is a save prompt:
+    the close never ends it. A launch brings it back with an Impress window after
+    ``launch_delay`` seconds, unless ``launch_works`` is False. ``status`` overrides a route's
+    HTTP status.
+    """
+
+    def __init__(self, name):
+        self.name = name
+        self.running = False
+        self.window = False
+        self.pending = None
+        self.remove_on_exit = False
+        self.exit_delay = 0.6
+        self.hold = False
+        self.closing = False
+        self.launch_delay = 0.2
+        self.launch_works = True
+        self.status = {}
+        self.requests = []
+        self.lock = threading.Lock()
+
+    def start(self, pending=None):
+        self.running, self.window, self.closing, self.pending = True, True, False, pending
+
+    def _exit(self):
+        with self.lock:
+            if self.pending is not None:
+                GUESTS.set_profile(self.name, self.pending)
+            elif self.remove_on_exit:
+                GUESTS.set_profile(self.name, None)
+            self.running = self.window = self.closing = False
+            TIMELINE.append((self.name, "exited"))
+
+    def _up(self):
+        with self.lock:
+            self.running = self.window = True
+            self.pending = None
+            TIMELINE.append((self.name, "up"))
+
+    def handle(self, route, body):
+        self.requests.append([route, body])
+        if route in self.status:
+            return self.status[route], b"error"
+        if route == "/execute":
+            command = body.get("command")
+            if command == ["pgrep", "-x", "soffice.bin"]:
+                code = 0 if self.running else 1
+                out = "4242\n" if self.running else ""
+            elif command == ["wmctrl", "-l"]:
+                code = 0
+                out = ("0x01000003  0 desktop Untitled 1 - LibreOffice Impress\n"
+                       if self.window else "")
+            else:
+                code, out = 127, ""
+            return 200, json.dumps({"status": "success", "output": out, "error": "",
+                                    "returncode": code}).encode()
+        if route == "/setup/close_window":
+            TIMELINE.append((self.name, "close-request"))
+            with self.lock:
+                if self.running and not self.hold and not self.closing:
+                    self.closing = True
+                    threading.Timer(self.exit_delay, self._exit).start()
+            return 200, b"Window closed successfully."
+        if route == "/setup/launch":
+            TIMELINE.append((self.name, "launch"))
+            if self.launch_works:
+                threading.Timer(self.launch_delay, self._up).start()
+            return 200, b"launched successfully"
+        return 404, b"not found"
+
+
+class ControllerServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+
+class ControllerHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):  # noqa: N802 - http.server's name
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            body = None
+        status, out = self.server.office.handle(self.path, body)
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def log_message(self, *args):
+        pass
+
+
+def serve(office):
+    server = ControllerServer(("127.0.0.1", 0), ControllerHandler)
+    server.office = office
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server.server_address[1]
+
+
 class Guests:
     """One guest root per container name; the fake docker CLI reads only these."""
 
@@ -108,12 +221,17 @@ class Guests:
         # Containers whose ``docker inspect`` fails, and a step run while a copy is under way.
         self.inspect_fails = set()
         self.during = {}
+        # #1122: each desktop's LibreOffice and the port of its controller server.
+        self.offices = {}
+        self.ports = {}
 
     def new(self, name):
         root = os.path.join(WORK, "guests", name)
         os.makedirs(root, exist_ok=True)
         self.roots[name] = root
         self.running[name] = True
+        self.offices[name] = FakeOffice(name)
+        self.ports[name] = serve(self.offices[name])
         return root
 
     def set_profile(self, name, data=None, link_to=None, directory=False):
@@ -144,6 +262,7 @@ class Guests:
     def docker_copy(self, args, limit):
         self.copies.append(list(args))
         name, _, path = args[1].partition(":")
+        TIMELINE.append((name, "copy"))
         if name in self.during:
             self.during[name]()
         if name in self.fail:
@@ -168,6 +287,8 @@ GUESTS = Guests()
 def new_provider(name):
     provider = fleet.MycoFleetProvider(docker=GUESTS.docker, docker_copy=GUESTS.docker_copy)
     provider.container = name
+    # The address the provider reports: the desktop's controller server first (#1122).
+    provider.ports = (GUESTS.ports.get(name, 9), 9222, 8006, 8080)
     return provider
 
 
@@ -485,12 +606,143 @@ with open(link_target, "rb") as f:
 report["staleTmp"] = staleTmp
 
 
-# 7. The capture's own refusals of a malformed answer or a call for another trial.
+# 6c. #1122: close before copy. The desktop's profile on disk has no slide-pane entry (as in the
+# 2026-12-03/04 plumbing trial); the running LibreOffice holds the agent's View > Slide Pane change
+# and writes it only as it shuts down, 0.6 s after the close request.
+def mark(trial):
+    """Where this DONE starts: in the shared timeline and in the desktop's server requests."""
+    return len(TIMELINE), len(GUESTS.offices[trial.container].requests)
+
+
+def office_view(trial, since):
+    office = GUESTS.offices[trial.container]
+    requests = office.requests[since[1]:]
+    return {"timeline": [e for n, e in TIMELINE[since[0]:] if n == trial.container],
+            "routes": [r for r, _ in requests],
+            "closeRequests": [b for r, b in requests if r == "/setup/close_window"],
+            "launches": [b for r, b in requests if r == "/setup/launch"],
+            "runningAfter": office.running, "windowAfter": office.window}
+
+
+def close_case(run_id, setup=None, profile_on_disk=BASE.encode("utf-8"),
+               pending=PROFILES[SLIDES]["verified"]):
+    trial = Trial(SLIDES, run_id)
+    GUESTS.set_profile(trial.container, profile_on_disk)
+    GUESTS.offices[trial.container].start(pending)
+    if setup is not None:
+        setup(trial, GUESTS.offices[trial.container])
+    since = mark(trial)
+    t0 = time.monotonic()
+    out = trial.done()
+    out["seconds"] = round(time.monotonic() - t0, 2)
+    out.update(office_view(trial, since))
+    path = os.path.join(folder_of(run_id), "registrymodifications.xcu")
+    if os.path.isfile(path) and not os.path.islink(path):
+        with open(path, "rb") as f:
+            out["copyHasSlidePane"] = PANE.encode() in f.read()
+    else:
+        out["copyHasSlidePane"] = None
+    return trial, out
+
+
+_timeouts = (capture.CLOSE_TIMEOUT_S, capture.REOPEN_TIMEOUT_S)
+capture.CLOSE_TIMEOUT_S, capture.REOPEN_TIMEOUT_S = 2, 2
+closing = {"onDisk": {"hasSlidePane": PANE.encode() in BASE.encode("utf-8")}}
+# Acceptance: after a scripted slide-pane change, the captured profile holds the MultiPaneGUI entry.
+_trial, closing["slidePane"] = close_case("close-slide-pane")
+# The episode goes on after a refused DONE: Impress was reopened, the agent changes the pane again
+# in it, and the next DONE is judged from what that LibreOffice wrote as it closed.
+_trial, closing["refusedThenFixed"] = close_case(
+    "close-continue", pending=PROFILES[SLIDES]["refuted"])
+GUESTS.offices[_trial.container].pending = PROFILES[SLIDES]["verified"]
+_since = mark(_trial)
+closing["refusedThenFixed2"] = _trial.done()
+closing["refusedThenFixed2"].update(office_view(_trial, _since))
+# A save prompt holds the close: the close times out, a harness fault; nothing is copied, the gate
+# is never asked, nothing is reopened.
+_trial, closing["closeTimeout"] = close_case(
+    "close-timeout", setup=lambda t, o: setattr(o, "hold", True))
+# LibreOffice closed cleanly but no profile is there afterwards: a harness fault, never STATE_MISSING.
+_trial, closing["missingAfterClose"] = close_case(
+    "close-missing", pending=None,
+    setup=lambda t, o: setattr(o, "remove_on_exit", True))
+# The close request is refused by the server, or no server answers at all.
+_trial, closing["closeRefused"] = close_case(
+    "close-refused", setup=lambda t, o: o.status.__setitem__("/setup/close_window", 500))
+_trial, closing["serverDown"] = close_case(
+    "close-server-down", setup=lambda t, o: setattr(t.env.provider, "ports", (9, 9222, 8006, 8080)))
+# Impress does not come back after the reopen: a harness fault.
+_trial, closing["reopenTimeout"] = close_case(
+    "close-reopen-timeout", setup=lambda t, o: setattr(o, "launch_works", False))
+# Not running at the DONE (the agent closed it itself): nothing is closed or reopened.
+_trial = Trial(SLIDES, "close-not-running")
+GUESTS.set_profile(_trial.container, PROFILES[SLIDES]["verified"])
+_since = mark(_trial)
+closing["notRunning"] = _trial.done()
+closing["notRunning"].update(office_view(_trial, _since))
+capture.CLOSE_TIMEOUT_S, capture.REOPEN_TIMEOUT_S = _timeouts
+closing["constants"] = {"closeTimeoutS": capture.CLOSE_TIMEOUT_S,
+                        "reopenTimeoutS": capture.REOPEN_TIMEOUT_S,
+                        "closeRequest": capture.CLOSE_REQUEST,
+                        "reopenCommand": capture.REOPEN_COMMAND}
+
+
+def desktop_answer(answer):
+    """What the capture makes of a provider answer outside its (status, bytes) shape."""
+    def call(vm, route, body):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    try:
+        status, raw = capture.Desktop(call, IMAGE).post("/execute", {})
+        return {"returned": [status, raw.decode("utf-8")]}
+    except capture.CaptureFault as exc:
+        return {"fault": str(exc)}
+
+
+closing["desktopAnswers"] = {
+    "ok": desktop_answer((200, b"{}")),
+    "noAnswer": desktop_answer((0, b"")),
+    "providerRaises": desktop_answer(fleet.FleetError("NOT_STARTED")),
+    "notATuple": desktop_answer([200, b"{}"]),
+    "textBody": desktop_answer((200, "{}")),
+    "statusNotInt": desktop_answer(("200", b"{}")),
+    "overLimit": {"length": len(capture.Desktop(
+        lambda vm, route, body: (200, b"x" * (capture.RESPONSE_LIMIT + 5)), IMAGE).post(
+            "/execute", {})[1])},
+}
+# The provider's own call: only its three routes, only a JSON object, only a started desktop.
+_p = fleet.MycoFleetProvider(http=lambda m, url, body, timeout: (200, json.dumps(
+    {"method": m, "url": url, "body": body, "timeout": timeout}).encode()))
+closing["providerCall"] = {}
+for name, args in {"notStarted": (IMAGE, "/execute", {}),
+                   "otherRoute": (IMAGE, "/run_bash_script", {}),
+                   "notAnObject": (IMAGE, "/execute", ["x"]),
+                   "unpinnedImage": ("fleet:latest", "/execute", {})}.items():
+    if name != "notStarted":
+        _p.ports = (5001, 9222, 8006, 8080)
+    try:
+        closing["providerCall"][name] = {"returned": _p.desktop_call(*args)[0]}
+    except fleet.FleetError as exc:
+        closing["providerCall"][name] = {"fault": str(exc)}
+_p.ports = (5001, 9222, 8006, 8080)
+closing["providerCall"]["sent"] = json.loads(
+    _p.desktop_call(IMAGE, "/setup/launch", {"command": ["x"]})[1])
+closing["providerCall"]["routes"] = list(fleet.DESKTOP_ROUTES)
+report["closing"] = closing
+
+
+# 7. The capture's own refusals of a malformed answer or a call for another trial. The desktop's
+# controller server answers that LibreOffice is not running, so nothing is closed.
+GUESTS.new("direct-idle")
+idle_call = new_provider("direct-idle").desktop_call
+
+
 def capture_with(answer):
     folder = os.path.join(WORK, "direct")
     os.makedirs(folder, exist_ok=True)
     reader = (lambda vm, path, limit: answer) if not callable(answer) else answer
-    cap = capture.GuestProfile(reader, IMAGE).bind(SLIDES, "direct-run", folder)
+    cap = capture.GuestProfile(reader, IMAGE, idle_call).bind(SLIDES, "direct-run", folder)
     try:
         return {"returned": cap({"taskId": SLIDES, "runId": "direct-run", "seq": 1})}
     except capture.CaptureFault as exc:
@@ -512,8 +764,8 @@ report["answers"] = {
     "missing": capture_with(("missing", None)),
     "unreadable": capture_with(("unreadable", None)),
 }
-_cap = capture.GuestProfile(lambda vm, path, limit: ("missing", None), IMAGE).bind(
-    SLIDES, "bound-run", os.path.join(WORK, "direct"))
+_cap = capture.GuestProfile(lambda vm, path, limit: ("missing", None), IMAGE,
+                            idle_call).bind(SLIDES, "bound-run", os.path.join(WORK, "direct"))
 report["trialBinding"] = {}
 for name, entry in {"otherRun": {"taskId": SLIDES, "runId": "other-run", "seq": 1},
                     "otherTask": {"taskId": AUTOSAVE, "runId": "bound-run", "seq": 1},
@@ -534,15 +786,17 @@ for name, args in {"relativeRoot": (SLIDES, "r", "evidence"),
                    "newlineRun": (SLIDES, "r\n", EVIDENCE),
                    "newlineTask": (SLIDES + "\n", "r", EVIDENCE)}.items():
     try:
-        capture.GuestProfile(lambda *a: None, IMAGE).bind(*args)
+        capture.GuestProfile(lambda *a: None, IMAGE, idle_call).bind(*args)
         report["bindRefusals"][name] = None
     except ValueError as exc:
         report["bindRefusals"][name] = str(exc)
-try:
-    capture.GuestProfile(None, IMAGE)
-    report["bindRefusals"]["noReader"] = None
-except ValueError as exc:
-    report["bindRefusals"]["noReader"] = str(exc)
+for name, args in {"noReader": (None, IMAGE, idle_call),
+                   "noDesktopCall": (lambda *a: None, IMAGE, None)}.items():
+    try:
+        capture.GuestProfile(*args)
+        report["bindRefusals"][name] = None
+    except ValueError as exc:
+        report["bindRefusals"][name] = str(exc)
 
 
 # 8. The provider's host-side read, directly.

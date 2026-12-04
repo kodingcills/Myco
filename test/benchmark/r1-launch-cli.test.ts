@@ -37,11 +37,13 @@ import {
   R1_ROUTE_MODULES,
   REPO_ROOT,
   runR1LaunchCli,
+  spawnRunner,
 } from "../../scripts/r1-launch.ts";
 import { sha256Hex } from "../../src/benchmark/upstream/import.ts";
 import {
   LaunchError,
   launchR1Trial,
+  RUNNER_TIMED_OUT_EXIT,
   type RunnerInvocation,
 } from "../../src/benchmark/upstream/launch.ts";
 import { MYCO_FLEET, OSWORLD_ROUTE_MODULES } from "../../src/benchmark/upstream/pins.ts";
@@ -371,6 +373,35 @@ describe("#1097: refusals are the launcher's own codes", () => {
     const r = cli(argv(t), () => 3);
     expect(r.code).toBe(1);
     expect(r.text).toContain("runner exit 3");
+    expect(r.text).not.toContain("RUNNER_TIMED_OUT");
+  });
+
+  it("#1122: a runner stopped at the trial's bound: exit 1 and RUNNER_TIMED_OUT, a harness fault", () => {
+    const t = trial();
+    const r = cli(argv(t), () => RUNNER_TIMED_OUT_EXIT);
+    expect(r.code).toBe(1);
+    expect(r.text).toContain(`runner exit ${RUNNER_TIMED_OUT_EXIT}\n  RUNNER_TIMED_OUT: `);
+  });
+});
+
+describe("#1122: the real runner start is bounded", () => {
+  const inv = (command: string, args: string[], timeoutS: number): RunnerInvocation => ({
+    command,
+    args,
+    cwd: tmpdir(),
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    timeoutS,
+  });
+
+  it("a runner still running at timeoutS is stopped (SIGTERM) and reported as RUNNER_TIMED_OUT_EXIT", () => {
+    const t0 = Date.now();
+    expect(spawnRunner(inv("sleep", ["30"], 0.5))).toBe(RUNNER_TIMED_OUT_EXIT);
+    expect(Date.now() - t0).toBeLessThan(10_000);
+  });
+
+  it("a runner that ends within its bound keeps its own exit code", () => {
+    expect(spawnRunner(inv("sh", ["-c", "exit 3"], 30))).toBe(3);
+    expect(spawnRunner(inv("true", [], 30))).toBe(0);
   });
 });
 

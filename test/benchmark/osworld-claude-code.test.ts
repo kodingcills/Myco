@@ -807,6 +807,65 @@ describe("ruling (b): at most 50 steps and a 30-minute wall clock per task (#954
     }
   });
 
+  type ClockCase = {
+    error: [string, string] | null;
+    returned?: [string, unknown[]];
+    eventsSeen: number;
+    elapsedS: number;
+    sessionClosed: boolean;
+    replies: unknown[];
+    episode: { event: string; code?: string }[] | null;
+    after: [string, unknown[]] | null;
+  };
+
+  it("#1122: the task clock ends the turn on every event, not only when the wait times out: a stream of free screenshot calls, refused actions or init lines never outlives it", () => {
+    const c = R.taskClock as Record<string, ClockCase>;
+    for (const name of ["screenshots", "refused", "inits"]) {
+      const r = c[name] as ClockCase;
+      // The clock is 60 s and moves one second per event: the turn ends at the clock, not at
+      // the session's cap of 5000 events (EVENTS_NEVER_STOPPED).
+      expect(r.error, name).toBeNull();
+      expect(r.returned, name).toEqual(["", []]);
+      expect(r.eventsSeen, name).toBe(60);
+      expect(r.elapsedS, name).toBe(60);
+      expect(r.sessionClosed, name).toBe(true);
+      expect(r.episode?.at(-1), name).toMatchObject({
+        event: "budget-exhausted",
+        code: "TASK_TIME_EXHAUSTED",
+      });
+      expect(
+        r.episode?.some((e) => e.event === "harness-fault"),
+        name,
+      ).toBe(false);
+      // Every later predict returns no action: OSWorld's loop runs out and scores the end state.
+      expect(r.after, name).toEqual(["", []]);
+    }
+    // The call that came in after the clock is answered with the episode's end, never run.
+    expect(c.screenshots?.replies.at(-2)).toEqual({
+      content: [{ type: "text", text: "SHIM_ERROR EPISODE_ENDED" }],
+      isError: true,
+    });
+  });
+
+  it("#1122: a turn's end taken after the clock ran out is the clock's, never a DONE (no DONE check after the clock); a harness fault that comes in after the clock is still a harness fault", () => {
+    const c = R.taskClock as Record<string, ClockCase>;
+    const late = c.lateResult as ClockCase;
+    expect(late.error).toBeNull();
+    expect(late.returned).toEqual(["", []]);
+    expect(late.episode?.at(-1)).toMatchObject({
+      event: "budget-exhausted",
+      code: "TASK_TIME_EXHAUSTED",
+    });
+    expect(late.after).toEqual(["", []]);
+    expect(c.lateErrorResult?.error).toEqual(["HarnessFault", "CLAUDE_TURN_ERROR"]);
+    expect(c.lateShimFault?.error).toEqual(["HarnessFault", "RELAY_UNAVAILABLE"]);
+    for (const name of ["lateErrorResult", "lateShimFault"])
+      expect(
+        (c[name] as ClockCase).episode?.some((e) => e.event === "budget-exhausted"),
+        name,
+      ).toBe(false);
+  });
+
   it("every route record carries the steps used and the wall time so far (what the first plumbing trial measures)", () => {
     const ep = (R.arms["gate-before-done"] as ArmRun).episode as {
       event: string;

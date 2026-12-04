@@ -101,7 +101,7 @@ run_mutant K25-runner-not-killed "$F" '        if over or timed_out:
 run_mutant K26-runner-reads-on-after-cut-off "$F" '        while selector.get_map() and not over:' '        while selector.get_map():' "$TC"
 
 # The runner patch: the profile source is handed to the hook.
-run_mutant K27-patch-drops-profile "$P" '+                            profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm),
+run_mutant K27-patch-drops-profile "$P" '+                            profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call),
 ' '' "$TC"
 
 # Round 2 (#1096 verdict 7327842518): the round-1 verifier's surviving mutants, and the
@@ -147,6 +147,33 @@ run_mutant Na-wait-unbounded "$F" '            code = proc.wait(timeout=max(0.0,
 # N-b: a trailing newline is part of the name ("$" alone matches before it).
 run_mutant Nb1-name-trailing-newline-plain "$C" '    return isinstance(value, str) and bool(NAME.fullmatch(value)) and value not in (".", "..")' '    return isinstance(value, str) and bool(NAME.match(value)) and value not in (".", "..")' "$TC"
 run_mutant Nb2-temp-name-trailing-newline-removed "$C" '                         if TEMP_FILE.fullmatch(e.name) and e.is_file(follow_symlinks=False)]' '                         if TEMP_FILE.match(e.name) and e.is_file(follow_symlinks=False)]' "$TC"
+
+# #1122: close LibreOffice cleanly, wait for it to exit, only then copy; a close that does not
+# end it in time is a harness fault; Impress is reopened after a close.
+run_mutant C1-capture-before-close "$C" '        closed = close_libreoffice(base)
+        try:
+            answer = self._read(self._vm_path, GUEST_PROFILE, PROFILE_LIMIT)' '        try:
+            answer = self._read(self._vm_path, GUEST_PROFILE, PROFILE_LIMIT)
+            closed = close_libreoffice(base)' "$TC"
+run_mutant C2-no-wait-for-exit "$C" '        sleep(POLL_S)
+        if not libreoffice_running(base):
+            return True' '        return True' "$TC"
+run_mutant C3-close-timeout-is-success "$C" '            raise CaptureFault("CLOSE_TIMEOUT")' '            return True' "$TC"
+run_mutant C4-close-skipped "$C" '        closed = close_libreoffice(base)' '        closed = False' "$TC"
+run_mutant C5-close-refusal-ignored "$C" '        if status != 200:
+            raise CaptureFault("CLOSE_REQUEST_FAILED")' '        pass' "$TC"
+run_mutant C6-missing-after-close-is-state-missing "$C" '                raise CaptureFault("PROFILE_MISSING_AFTER_CLOSE")' '                pass' "$TC"
+run_mutant C7-no-reopen "$C" '        if closed:
+            reopen_impress(base)' '        pass' "$TC"
+run_mutant C8-reopen-timeout-ignored "$C" '            raise CaptureFault("REOPEN_TIMEOUT")' '            return' "$TC"
+run_mutant C9-no-answer-is-an-answer "$C" '        if status == 0:
+            raise CaptureFault("SERVER_UNREACHABLE")' '        pass' "$TC"
+run_mutant C10-provider-answer-unchecked "$C" '        if not (isinstance(answer, tuple) and len(answer) == 2 and type(answer[0]) is int
+                and isinstance(answer[1], bytes)):' '        if False:' "$TC"
+run_mutant C11-provider-any-route "$F" '        if route not in DESKTOP_ROUTES:' '        if False:' "$TC"
+run_mutant C12-provider-call-unstarted "$F" '        if self.ports is None:
+            raise FleetError("NOT_STARTED")
+        return self.http(' '        return self.http(' "$TC"
 
 after=$(git diff -- src scripts test | sha256sum)
 if [ "$before" != "$after" ]; then
