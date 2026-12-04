@@ -2,6 +2,7 @@ import tokens from "../../../docs/design/tokens.json";
 import { setCanvasFont } from "./canvas-font.ts";
 import { CANVAS_FONT_FAMILY, canvasColor } from "./canvas-palette.ts";
 import { type MockStreamPool, selectActiveStreamIds } from "./mock-streams.ts";
+import { isRetired } from "./run-verdict.ts";
 import type { CanvasNode, CanvasSnapshot, NodeStatus, ZoomLevel } from "./types.ts";
 import {
   CARD_H,
@@ -1777,7 +1778,9 @@ function drawGroupCell(
   } else {
     ctx.fillStyle = color.bg.surface2;
     ctx.fill();
-    drawStatusGlyph(ctx, st.glyph, x + s / 2, y + s / 2, st.fg, 12);
+    // A failure already replaced by a verified retry is retired: grey, at every zoom level.
+    const glyphColor = isRetired(node) ? color.verdict.retired.fg : st.fg;
+    drawStatusGlyph(ctx, st.glyph, x + s / 2, y + s / 2, glyphColor, 12);
   }
 
   if (selected) {
@@ -1791,7 +1794,7 @@ function drawGroupCell(
   const needsYou =
     (node.status === "hold" && !node.hold?.resolution) ||
     (node.status === "asks" && !node.asksResolved) ||
-    node.status === "failed";
+    (node.status === "failed" && !isRetired(node) && !node.replacementRunning);
   if (needsYou && !pulledToShelf) {
     ctx.beginPath();
     ctx.arc(x + s - 3, y + 3, 3, 0, Math.PI * 2);
