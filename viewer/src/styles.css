@@ -848,21 +848,54 @@
   white-space: nowrap;
 }
 
-/* S3 Run canvas (#/canvas) — single serif family (Source Serif 4), tabular/lining figures, zero monospace */
+/* S3 Run canvas (#/canvas). Colours come only from the canvas tokens (color.canvas.*): while the
+   canvas is mounted, the shared colour variables point at them, so popovers in portals follow and
+   the older viewer screens, which never mount the canvas, keep their palette. */
+:root:has([data-canvas-app]) {
+  --color-bg-canvas: var(--color-canvas-bg);
+  --color-bg-grid-dot: var(--color-canvas-grid-dot);
+  --color-bg-surface1: var(--color-canvas-surface1);
+  --color-bg-surface2: var(--color-canvas-surface2);
+  --color-bg-surface3: var(--color-canvas-surface3);
+  --color-bg-scrim: var(--color-canvas-scrim);
+  --color-border-subtle: var(--color-canvas-border-subtle);
+  --color-border-default: var(--color-canvas-border-default);
+  --color-border-strong: var(--color-canvas-border-strong);
+  --color-text-primary: var(--color-canvas-text-primary);
+  --color-text-secondary: var(--color-canvas-text-secondary);
+  --color-text-tertiary: var(--color-canvas-text-tertiary);
+  --color-text-disabled: var(--color-canvas-text-disabled);
+  --color-text-inverse: var(--color-canvas-text-inverse);
+  --color-focus: var(--color-canvas-accent);
+  --color-live: var(--color-canvas-accent);
+  --color-verdict-verified-fg: var(--color-canvas-verdict-verified);
+  --color-verdict-recovered-fg: var(--color-canvas-verdict-needs-you);
+  --color-verdict-failed-fg: var(--color-canvas-verdict-failed);
+  --color-verdict-failed-tint: var(--color-canvas-verdict-failed-fill);
+  --color-verdict-unknown-fg: var(--color-canvas-verdict-retired);
+  /* One family everywhere on the canvas: General Sans, then system sans. No monospace. */
+  --font-sans: var(--font-canvas);
+  --font-mono: var(--font-canvas);
+  --text-micro--text-transform: none;
+  background-color: var(--color-canvas-bg);
+  accent-color: var(--color-canvas-accent);
+}
+
 [data-canvas-app],
 [data-canvas-sheet],
 [data-canvas-cmdk-popup] {
-  font-family: var(--font-serif);
-  font-feature-settings: var(--font-serif--font-feature-settings);
+  font-family: var(--font-canvas);
+  font-feature-settings: var(--font-canvas--font-feature-settings);
   font-variant-numeric: lining-nums tabular-nums;
 }
 
 [data-canvas-app] *,
 [data-canvas-sheet] *,
 [data-canvas-cmdk-popup] * {
-  font-family: var(--font-serif);
-  font-feature-settings: var(--font-serif--font-feature-settings);
+  font-family: var(--font-canvas);
+  font-feature-settings: var(--font-canvas--font-feature-settings);
   font-variant-numeric: lining-nums tabular-nums;
+  text-transform: none;
 }
 
 [data-canvas-app] {
@@ -907,6 +940,19 @@
   padding-inline: var(--spacing-4);
   background-color: var(--color-bg-surface1);
   flex: none;
+}
+
+/* Verdict colours are accents only: the glyph carries the colour, the words stay neutral text. */
+[data-verdict-accent="verified"] {
+  color: var(--color-canvas-verdict-verified);
+}
+
+[data-verdict-accent="needs-you"] {
+  color: var(--color-canvas-verdict-needs-you);
+}
+
+[data-verdict-accent="neutral"] {
+  color: var(--color-text-tertiary);
 }
 
 [data-canvas-header] svg,
@@ -1320,7 +1366,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--spacing-4);
-  height: var(--layout-status-bar);
+  height: var(--layout-canvas-status-bar);
   padding-inline: var(--spacing-4);
   background-color: var(--color-bg-surface1);
   white-space: nowrap;
@@ -1329,8 +1375,8 @@
 }
 
 [data-canvas-scrub] {
-  width: var(--layout-canvas-scrub-width);
-  flex: none;
+  flex: 0 1 var(--layout-canvas-scrub-width);
+  min-width: var(--layout-canvas-scrub-min-width);
 }
 
 [data-canvas-segmented] {
@@ -1352,10 +1398,10 @@
   border-radius: var(--radius-control);
   background-color: var(--color-bg-surface3);
   color: var(--color-text-secondary);
-  font-family: var(--font-serif);
+  font-family: var(--font-canvas);
   font-size: var(--text-data);
   line-height: var(--text-data--line-height);
-  font-feature-settings: var(--font-serif--font-feature-settings);
+  font-feature-settings: var(--font-canvas--font-feature-settings);
 }
 
 [data-canvas-btn] {
@@ -1385,9 +1431,10 @@
   padding-inline: 0;
 }
 
+/* The one accent: primary actions, focus ring, selection and the scrubber's played track. */
 [data-canvas-btn][data-primary="true"] {
-  background-color: var(--color-text-primary);
-  color: var(--color-text-inverse);
+  background-color: var(--color-canvas-accent);
+  color: var(--color-canvas-text-inverse);
 }
 
 [data-canvas-btn][data-ghost="true"] {
@@ -1401,7 +1448,7 @@
   }
 
   [data-canvas-btn][data-primary="true"]:hover {
-    background-color: var(--color-text-primary);
+    background-color: var(--color-canvas-accent);
     opacity: 0.9;
   }
 }

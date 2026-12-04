@@ -1,5 +1,6 @@
 import tokens from "../../../docs/design/tokens.json";
 import { setCanvasFont } from "./canvas-font.ts";
+import { CANVAS_FONT_FAMILY, canvasColor } from "./canvas-palette.ts";
 import { type MockStreamPool, selectActiveStreamIds } from "./mock-streams.ts";
 import type { CanvasNode, CanvasSnapshot, NodeStatus, ZoomLevel } from "./types.ts";
 import {
@@ -7,6 +8,7 @@ import {
   CHIP_H,
   COL_GAP,
   cardOrChipDimensions,
+  desktopLabel,
   GROUP_CELL_SIZE,
   isChipStatus,
   STAGE_HEADER_H,
@@ -15,13 +17,14 @@ import {
   sourceBadgeText,
 } from "./w1-timeline.ts";
 
-const { color, font, space, radius, motion } = tokens;
+const { font, space, radius, motion } = tokens;
 
-const FONT_BODY_STRONG = `600 ${font.size.bodyStrong.size}px ${font.family.serif}`;
-const FONT_BODY = `400 ${font.size.body.size}px ${font.family.serif}`;
-const FONT_SMALL = `400 ${font.size.small.size}px ${font.family.serif}`;
-const FONT_SMALL_MED = `500 ${font.size.small.size}px ${font.family.serif}`;
-const FONT_DATA = `400 ${font.size.data.size}px ${font.family.serif}`;
+const color = canvasColor;
+const FONT_BODY_STRONG = `600 ${font.size.bodyStrong.size}px ${CANVAS_FONT_FAMILY}`;
+const FONT_BODY = `400 ${font.size.body.size}px ${CANVAS_FONT_FAMILY}`;
+const FONT_SMALL = `400 ${font.size.small.size}px ${CANVAS_FONT_FAMILY}`;
+const FONT_SMALL_MED = `500 ${font.size.small.size}px ${CANVAS_FONT_FAMILY}`;
+const FONT_DATA = `400 ${font.size.data.size}px ${CANVAS_FONT_FAMILY}`;
 
 const pluralRules = new Intl.PluralRules("en-US");
 function pluralCount(n: number, singular: string, plural: string): string {
@@ -347,6 +350,19 @@ export function computeDefaultCardCamera(
   return { panX, panY, zoom: 1.0 };
 }
 
+/** Smallest breathing room the fit camera keeps between the graph and the canvas edge. */
+export const FIT_MIN_PAD = space["2"]; // 8px
+/** Fit zoom never exceeds the Group level, so text stays screen-space and >= 12px. */
+export const FIT_GROUP_MAX_ZOOM = 0.5;
+
+/**
+ * Fit-to-bounds camera, used by default, on Fit, and on every resize (issue 1111):
+ * - W1: every node is in view. Cards render at 100% when the whole graph fits with at least
+ *   8 px of breathing room (padding shrinks from 24 px to 8 px before giving up on 100%).
+ *   Otherwise the camera drops to the Group level (<= 50%), whose labels are drawn in screen
+ *   space, because scaling cards below 100% would push their text under the 12 px floor.
+ * - Scale: defaults to Group level (zoom 0.4).
+ */
 export function computeFitCamera(
   snapshot: CanvasSnapshot,
   viewW: number,
@@ -356,7 +372,25 @@ export function computeFitCamera(
   if (forceGroup || snapshot.scenario === "scale") {
     return { panX: 0, panY: 0, zoom: 0.4 };
   }
-  return computeDefaultCardCamera(snapshot, viewW, viewH);
+  if (!viewW || !viewH) return { panX: space["6"], panY: space["6"], zoom: 1.0 };
+  const { minX, minY, maxX, maxY } = computeGraphBounds(snapshot);
+  const contentW = Math.max(1, maxX - minX);
+  const contentH = Math.max(1, maxY - minY);
+  const center = (zoom: number): CameraState => ({
+    panX: Math.round((viewW - contentW * zoom) / 2 - minX * zoom),
+    panY: Math.round((viewH - contentH * zoom) / 2 - minY * zoom),
+    zoom,
+  });
+  if (contentW + FIT_MIN_PAD * 2 <= viewW && contentH + FIT_MIN_PAD * 2 <= viewH) {
+    return center(1.0);
+  }
+  const pad = space["6"];
+  const zoom = Math.min(
+    FIT_GROUP_MAX_ZOOM,
+    (viewW - pad * 2) / contentW,
+    (viewH - pad * 2) / contentH,
+  );
+  return center(Math.max(0.1, zoom));
 }
 
 export function countVisibleNodes(
@@ -963,7 +997,7 @@ function drawNodeChip(params: {
     const nw = ctx.measureText(node.name).width;
     setCanvasFont(ctx, FONT_DATA);
     ctx.fillStyle = color.text.tertiary;
-    ctx.fillText(node.desktopId, x + gPad + nw + space["2"], y + 20);
+    ctx.fillText(desktopLabel(node.desktopId), x + gPad + nw + space["2"], y + 20);
     setCanvasFont(ctx, FONT_SMALL);
     ctx.fillStyle = color.text.tertiary;
     ctx.fillText(`${node.appName}  …/${node.appTarget}`, x + gPad, y + 36);
@@ -996,9 +1030,9 @@ function drawNodeChip(params: {
     const stateW = 14 + ctx.measureText(st.word).width;
 
     setCanvasFont(ctx, FONT_DATA);
-    const deskW = ctx.measureText(node.desktopId).width;
+    const deskW = ctx.measureText(desktopLabel(node.desktopId)).width;
     ctx.fillStyle = color.text.tertiary;
-    ctx.fillText(node.desktopId, x + w - pad - deskW, r1Y);
+    ctx.fillText(desktopLabel(node.desktopId), x + w - pad - deskW, r1Y);
 
     const nameX = x + pad + stateW + space["2"];
     const maxNameW = x + w - pad - deskW - space["2"] - nameX;
@@ -1015,19 +1049,20 @@ function drawNodeChip(params: {
     return;
   }
 
-  // Retired / superseded Failed chip: "× Failed, replaced by globex·2" with no buttons
+  // Retired / superseded Failed chip: "× Failed, replaced by globex·2" with no buttons. It is
+  // settled history, so it is grey (verdict.retired), never the red of a live failure.
   if (node.status === "failed" && node.supersededBy) {
     const cy = y + h / 2;
-    drawStatusGlyph(ctx, "x", x + pad + 5, cy, color.verdict.failed.fg, 11);
+    drawStatusGlyph(ctx, "x", x + pad + 5, cy, color.verdict.retired.fg, 11);
     setCanvasFont(ctx, FONT_SMALL_MED);
-    ctx.fillStyle = color.verdict.failed.fg;
+    ctx.fillStyle = color.verdict.retired.fg;
     ctx.fillText("Failed", x + pad + 14, cy);
     const failedW = 14 + ctx.measureText("Failed").width;
 
     setCanvasFont(ctx, FONT_DATA);
-    const deskW = ctx.measureText(node.desktopId).width;
+    const deskW = ctx.measureText(desktopLabel(node.desktopId)).width;
     ctx.fillStyle = color.text.tertiary;
-    ctx.fillText(node.desktopId, x + w - pad - deskW, cy);
+    ctx.fillText(desktopLabel(node.desktopId), x + w - pad - deskW, cy);
 
     const repX = x + pad + failedW;
     const maxRepW = x + w - pad - deskW - space["2"] - repX;
@@ -1043,14 +1078,19 @@ function drawNodeChip(params: {
     ctx.save();
     ctx.globalAlpha *= chipContentAlpha;
     const cy = y + Math.min(foldHeight, h) / 2;
-    // Verified chip: state glyph + word, 8px, node name (muted secondary), right-aligned desktopId
+    // Collapsed Verified chip: the check mark alone carries the verdict (no repeated word), then
+    // the node name (muted secondary) and the right-aligned desktop.
     drawStatusGlyph(ctx, st.glyph, x + pad + 5, cy, st.fg, 12);
-    setCanvasFont(ctx, FONT_SMALL_MED);
-    ctx.fillStyle = st.fg;
-    ctx.fillText(st.word, x + pad + 14, cy);
-    const stateW = 14 + ctx.measureText(st.word).width;
+    let stateW = 10;
+    if (node.status !== "verified") {
+      setCanvasFont(ctx, FONT_SMALL_MED);
+      ctx.fillStyle = st.fg;
+      ctx.fillText(st.word, x + pad + 14, cy);
+      stateW = 14 + ctx.measureText(st.word).width;
+    }
 
-    const rightText = hovered && node.hasSensed ? sourceBadgeText(node.source) : node.desktopId;
+    const rightText =
+      hovered && node.hasSensed ? sourceBadgeText(node.source) : desktopLabel(node.desktopId);
     const rightColor = color.text.tertiary;
     setCanvasFont(ctx, FONT_DATA);
     const rightFitted = truncateEnd(ctx, rightText, 84);
@@ -1153,7 +1193,7 @@ function drawNodeCard(params: {
   ctx.fillText(st.word, stateStartX + 14, r1Y);
 
   setCanvasFont(ctx, FONT_DATA);
-  const deskW = ctx.measureText(node.desktopId).width;
+  const deskW = ctx.measureText(desktopLabel(node.desktopId)).width;
   const maxTitleW = stateStartX - space["2"] - deskW - space["2"] - (x + pad);
   setCanvasFont(ctx, FONT_BODY_STRONG);
   const fittedTitle = truncateEnd(ctx, node.name, maxTitleW);
@@ -1163,7 +1203,7 @@ function drawNodeCard(params: {
 
   setCanvasFont(ctx, FONT_DATA);
   ctx.fillStyle = color.text.tertiary;
-  ctx.fillText(node.desktopId, x + pad + fittedTitleW + space["2"], r1Y);
+  ctx.fillText(desktopLabel(node.desktopId), x + pad + fittedTitleW + space["2"], r1Y);
 
   // Row 2 (center y + 36): muted appName + path ("…/filename" when full path doesn't fit), right-aligned muted source badge
   const r2Y = y + 36;
@@ -1680,7 +1720,7 @@ function drawGroupLevelScreenSpace(params: {
         const newest = node.actions.at(-1)?.label ?? node.causeLine ?? node.asksReason ?? "";
         ctx.fillText(truncateEnd(ctx, newest, miniW - pad * 2), mx + pad, my + 52);
         ctx.fillStyle = color.text.tertiary;
-        ctx.fillText(node.desktopId, mx + pad, my + 74);
+        ctx.fillText(desktopLabel(node.desktopId), mx + pad, my + 74);
       }
 
       hitBoxes.push({

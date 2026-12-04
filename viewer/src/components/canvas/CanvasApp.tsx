@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getMinCanvasFontObserved } from "../../canvas/canvas-font.ts";
+import { ensureGeneralSansStylesheet } from "../../canvas/canvas-palette.ts";
 import {
   type CameraState,
   computeDefaultCardCamera,
@@ -24,6 +25,7 @@ import {
 } from "../../canvas/canvas-renderer.ts";
 import { nodeSortOrder, startAutoplayLoop, useCanvasStore } from "../../canvas/canvas-store.ts";
 import { MockStreamPool } from "../../canvas/mock-streams.ts";
+import { deriveRunVerdict } from "../../canvas/run-verdict.ts";
 import type { CanvasNode, NodeOverride, NodeStatus, ZoomLevel } from "../../canvas/types.ts";
 import {
   buildCanvasSnapshot,
@@ -112,6 +114,10 @@ declare global {
         selectedNodeId?: string;
         focusedNodeId?: string;
         minCanvasFontPx: number;
+        nodeStatuses: Record<string, NodeStatus>;
+        mergeGateVerifiedAt?: number;
+        finalCheckGateVerifiedAt?: number;
+        soylentGateVerifiedAt?: number;
       };
       setCamera: (panX: number, panY: number, zoom: number) => void;
       drainFrameTimes: () => number[];
@@ -254,6 +260,10 @@ export function CanvasApp() {
   const zoomReadoutRef = useRef<HTMLSpanElement>(null);
   const focusCloseFnRef = useRef<((instant: boolean) => void) | null>(null);
   const initializedCameraRef = useRef(false);
+  // Fit-to-window is the default (issue 1111): the camera refits to the graph on every layout change
+  // and resize until the operator pans or zooms. Fit turns it back on.
+  const autoFitRef = useRef(true);
+  const lastFitRequestRef = useRef(-1);
   const frameTimesRef = useRef<number[]>([]);
   const frozenMotionNowRef = useRef<number | null>(null);
 
@@ -593,12 +603,14 @@ export function CanvasApp() {
       if (prevW < 1440 !== rect.width < 1440) {
         initializedCameraRef.current = false;
       }
-      if (!initializedCameraRef.current) {
+      const resized = Math.abs(prevW - rect.width) > 0.5 || Math.abs(prevH - rect.height) > 0.5;
+      if (!initializedCameraRef.current || (resized && autoFitRef.current)) {
         initializedCameraRef.current = true;
+        cameraPanAnimRef.current = null;
         cameraRef.current =
           pendingZoomParamRef.current !== null
             ? { panX: 0, panY: 0, zoom: pendingZoomParamRef.current }
-            : computeDefaultCardCamera(renderParamsRef.current.snapshot, rect.width, rect.height);
+            : computeFitCamera(renderParamsRef.current.snapshot, rect.width, rect.height);
       }
       drawFrameNow(performance.now());
       if (Math.abs(prevW - rect.width) > 0.5 || Math.abs(prevH - rect.height) > 0.5) {
@@ -618,27 +630,36 @@ export function CanvasApp() {
     const w = rect && rect.width > 0 ? rect.width : stageSize.width;
     const h = rect && rect.height > 0 ? rect.height : stageSize.height;
     if (!w || !h) return;
-    if (!initializedCameraRef.current || fitRequestCount > 0) {
+    const fitRequested = fitRequestCount !== lastFitRequestRef.current;
+    lastFitRequestRef.current = fitRequestCount;
+    if (fitRequested && pendingZoomParamRef.current === null) autoFitRef.current = true;
+    const autoRefit = autoFitRef.current && !useCanvasStore.getState().focusedNodeId;
+    if (!initializedCameraRef.current || fitRequested || autoRefit) {
       initializedCameraRef.current = true;
-      cameraPanAnimRef.current = null;
       if (pendingZoomParamRef.current !== null) {
+        cameraPanAnimRef.current = null;
         cameraRef.current = { panX: 0, panY: 0, zoom: pendingZoomParamRef.current };
-      } else {
-        cameraRef.current = computeDefaultCardCamera(snapshot, w, h);
+        autoFitRef.current = false;
+      } else if (!cameraPanAnimRef.current) {
+        cameraRef.current = computeFitCamera(snapshot, w, h);
       }
       drawFrameNow(performance.now());
     }
   }, [fitRequestCount, snapshot, stageSize.width, stageSize.height, drawFrameNow]);
 
-  // Redraw as soon as bundled Source Serif 4 fonts finish loading
+  // Link General Sans (online only) and redraw the canvas whenever a font finishes loading.
   useEffect(() => {
     if (typeof document === "undefined" || !("fonts" in document)) return;
+    ensureGeneralSansStylesheet();
     let active = true;
-    void document.fonts.ready.then(() => {
+    const redraw = () => {
       if (active) drawFrameNow(performance.now());
-    });
+    };
+    void document.fonts.ready.then(redraw);
+    document.fonts.addEventListener("loadingdone", redraw);
     return () => {
       active = false;
+      document.fonts.removeEventListener("loadingdone", redraw);
     };
   }, [drawFrameNow]);
 
@@ -656,6 +677,7 @@ export function CanvasApp() {
       typeof window !== "undefined" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+    autoFitRef.current = false;
     if (cameraPanRequest.instant || reduced) {
       cameraPanAnimRef.current = null;
       cameraRef.current = { panX: toX, panY: toY, zoom };
@@ -696,6 +718,7 @@ export function CanvasApp() {
     if (!target) return;
     const { w, h } = nodeDimensions(target);
     const zoom = Math.max(1.0, cameraRef.current.zoom);
+    autoFitRef.current = false;
     cameraRef.current = {
       zoom,
       panX: Math.round(stageSize.width / 2 - (target.x + w / 2) * zoom),
@@ -743,10 +766,17 @@ export function CanvasApp() {
           selectedNodeId: s.selectedNodeId,
           focusedNodeId: s.focusedNodeId,
           minCanvasFontPx: getMinCanvasFontObserved(),
+          nodeStatuses: Object.fromEntries(
+            renderParamsRef.current.snapshot.nodes.map((n) => [n.id, n.status]),
+          ),
+          mergeGateVerifiedAt: s.mergeGateVerifiedAt,
+          finalCheckGateVerifiedAt: s.finalCheckGateVerifiedAt,
+          soylentGateVerifiedAt: s.soylentGateVerifiedAt,
         };
       },
       setCamera: (panX: number, panY: number, zoom: number) => {
         cameraPanAnimRef.current = null;
+        autoFitRef.current = false;
         cameraRef.current = { panX, panY, zoom };
       },
       drainFrameTimes: () => {
@@ -820,6 +850,7 @@ export function CanvasApp() {
       }
       const cur = cameraRef.current;
       const nextZoom = Math.max(0.2, Math.min(2.0, cur.zoom * factor));
+      autoFitRef.current = false;
       const worldX = (cx - cur.panX) / cur.zoom;
       const worldY = (cy - cur.panY) / cur.zoom;
       cameraRef.current = {
@@ -856,13 +887,11 @@ export function CanvasApp() {
       pendingZoomParamRef.current = null;
       cameraPanAnimRef.current = null;
       if (store.focusedNodeId) store.closeFocus(true);
+      autoFitRef.current = level === "fit";
       if (level === "group") {
         cameraRef.current = computeFitCamera(snapshot, stageSize.width, stageSize.height, true);
       } else if (level === "card") {
         cameraRef.current = computeDefaultCardCamera(snapshot, stageSize.width, stageSize.height);
-        if (cameraRef.current.zoom < 1.0) {
-          cameraRef.current = { panX: 12, panY: 12, zoom: 1.0 };
-        }
       } else {
         cameraRef.current = computeFitCamera(snapshot, stageSize.width, stageSize.height, false);
       }
@@ -883,6 +912,7 @@ export function CanvasApp() {
         zoomAt(factor, event.clientX, event.clientY, true);
       } else {
         cameraPanAnimRef.current = null;
+        autoFitRef.current = false;
         const cur = cameraRef.current;
         cameraRef.current = {
           ...cur,
@@ -1057,8 +1087,11 @@ export function CanvasApp() {
   const pinnedGroupCount = Object.values(groupPositions).filter((p) => p.pinned).length;
   const pinnedCount = pinnedNodeCount + pinnedGroupCount;
 
-  const finalCheckNode = snapshot.nodes.find((n) => n.layer === 3);
-  const runVerified = finalCheckNode?.status === "verified";
+  // The run verdict derives from EVERY node (spec §4.4, §4.5), never from the final check alone:
+  // one open question anywhere keeps the run out of Verified.
+  const runVerdict = deriveRunVerdict(snapshot);
+  const runVerified = runVerdict.verified;
+  const runNeedsYou = !runVerified && (runVerdict.openAsks.length > 0 || needsYouCount > 0);
 
   // Live count in status bar: Scale mode shows 12 live when previews ON and 0 live when OFF;
   // W1 shows active stream count when previews ON, or currently active running/takeover nodes otherwise.
@@ -1095,7 +1128,7 @@ export function CanvasApp() {
       const node = byId.get(box.id);
       if (!node) continue;
       if (
-        (node.status === "failed" && !node.supersededBy) ||
+        (node.status === "failed" && !node.supersededBy && !node.replacementRunning) ||
         (node.status === "hold" &&
           (!node.hold?.resolution || node.hold.resolution === "rejected")) ||
         node.status === "asks" ||
@@ -1134,19 +1167,19 @@ export function CanvasApp() {
             {snapshot.runTitle}
           </h1>
           <span
-            data-run-state
-            className={
-              runVerified
-                ? "type-small text-verdict-verified-fg inline-flex items-center gap-1 shrink-0"
-                : "type-small text-text-secondary inline-flex items-center gap-1 shrink-0"
-            }
+            data-run-state={runVerified ? "verified" : runNeedsYou ? "needs-you" : "running"}
+            className="type-small text-text-secondary inline-flex items-center gap-1 shrink-0"
           >
             {runVerified ? (
-              <Check aria-hidden="true" />
+              <Check aria-hidden="true" data-verdict-accent="verified" />
             ) : (
-              <Circle aria-hidden="true" className="fill-current" />
+              <Circle
+                aria-hidden="true"
+                className="fill-current"
+                data-verdict-accent={runNeedsYou ? "needs-you" : "neutral"}
+              />
             )}
-            {runVerified ? "Verified" : "Running"}
+            {runVerified ? "Verified" : runNeedsYou ? "Needs you" : "Running"}
           </span>
           {runVerified && snapshot.assisted && (
             <span data-assisted-badge className="type-small text-text-tertiary shrink-0">
@@ -1307,7 +1340,7 @@ export function CanvasApp() {
                     className="type-small shrink-0"
                     onClick={() => useCanvasStore.getState().forkFromCp1(top.id)}
                   >
-                    Fork from cp1
+                    Fork from checkpoint 1
                   </button>
                 )}
               </div>
@@ -1406,6 +1439,7 @@ export function CanvasApp() {
               if (dist > 4) drag.moved = true;
               if (drag.kind === "pan") {
                 cameraPanAnimRef.current = null;
+                if (drag.moved) autoFitRef.current = false;
                 useCanvasStore.getState().setFollowRun(false);
                 cameraRef.current = {
                   ...cameraRef.current,
@@ -1492,7 +1526,7 @@ export function CanvasApp() {
             }}
             onPointerEnter={() => setHoveredNodeId(node.id)}
           >
-            {node.status === "failed" && !node.supersededBy && (
+            {node.status === "failed" && !node.supersededBy && !node.replacementRunning && (
               <>
                 <button
                   type="button"
@@ -1501,7 +1535,7 @@ export function CanvasApp() {
                   className="type-small"
                   onClick={() => useCanvasStore.getState().retryFromCp1(node.id)}
                 >
-                  Retry from cp1
+                  Retry from checkpoint 1
                 </button>
                 <button
                   type="button"
@@ -1510,7 +1544,7 @@ export function CanvasApp() {
                   className="type-small"
                   onClick={() => useCanvasStore.getState().forkFromCp1(node.id)}
                 >
-                  Fork from cp1
+                  Fork from checkpoint 1
                 </button>
                 <button
                   type="button"
@@ -1654,7 +1688,7 @@ export function CanvasApp() {
 
       {/* Status bar: quiet playback + zoom + single Demo popover (zero collisions at 1024/1280/1440) */}
       <footer data-canvas-status data-live-count={statusLiveCount}>
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2 min-w-0 grow">
           <button
             type="button"
             data-canvas-btn

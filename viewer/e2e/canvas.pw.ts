@@ -39,6 +39,15 @@ async function openCanvas(page: Page, query = "") {
   );
 }
 
+/** Answers soylent's open question through its Focus view, then closes Focus. */
+async function answerSoylentInFocus(page: Page) {
+  await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("extract-soylent"));
+  const soylentFocus = page.getByRole("region", { name: "Focus view: extract soylent" });
+  await soylentFocus.getByRole("button", { name: "Answer" }).click();
+  await page.keyboard.press("Escape");
+  await expect(soylentFocus).toHaveCount(0);
+}
+
 async function shotCanvas(page: Page, name: string) {
   await mkdir(canvasShotDir, { recursive: true });
   await page.screenshot({ path: join(canvasShotDir, `${name}.png`) });
@@ -77,7 +86,7 @@ async function stitchStrip(
       const ctx = canvas.getContext("2d")!;
       ctx.fillStyle = "#0B0C0E";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.font = '500 14px "Source Serif 4 Variable", serif';
+      ctx.font = "500 14px system-ui, sans-serif";
       ctx.textBaseline = "middle";
       for (let i = 0; i < imgs.length; i++) {
         const { label, img } = imgs[i]!;
@@ -131,7 +140,7 @@ async function stitchBeforeAfter(
       const ctx = canvas.getContext("2d")!;
       ctx.fillStyle = "#0B0C0E";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.font = '600 16px "Source Serif 4 Variable", serif';
+      ctx.font = "600 16px system-ui, sans-serif";
       ctx.textBaseline = "middle";
       ctx.fillStyle = "#A3AAB4";
 
@@ -278,7 +287,7 @@ test("automated assertions: bounds, font >= 12px serif, zero borders, Reject/Und
   // Check t=41&fork=1: all nodes inside canvas rect, zero 1px borders on data-canvas-btn,
   // DOM typography >= 12px and within tokens (excluding verbatim .proto-picker chrome)
   await openCanvas(page, "t=41&fork=1");
-  const t41Check = await page.evaluate(() => {
+  const t41Check = await page.evaluate((canvasFamily) => {
     const stage = document.querySelector("[data-canvas-stage]")!.getBoundingClientRect();
     const boxes = (window.__MYCO_CANVAS__?.getHitBoxes() ?? []).filter((b) => b.kind === "node");
     const outside = boxes.filter(
@@ -302,7 +311,7 @@ test("automated assertions: bounds, font >= 12px serif, zero borders, Reject/Und
       const text = el.textContent?.trim();
       const allCaps = /^[^a-z]*[A-Z]{2}[^a-z]*$/.test(text ?? "");
       return px < 12 ||
-        cs.fontFamily !== '"Source Serif 4 Variable", serif' ||
+        cs.fontFamily !== canvasFamily ||
         cs.textTransform === "uppercase" ||
         allCaps
         ? [
@@ -322,7 +331,7 @@ test("automated assertions: bounds, font >= 12px serif, zero borders, Reject/Und
       domFontIssues,
       minCanvasFontPx: window.__MYCO_CANVAS__?.getState().minCanvasFontPx ?? 0,
     };
-  });
+  }, tokens.font.family.canvas);
   expect(t41Check.outside).toEqual([]);
   expect(t41Check.badBtnBorders).toEqual([]);
   expect(t41Check.pickerCount).toBe(0);
@@ -391,7 +400,7 @@ test("automated assertions: bounds, font >= 12px serif, zero borders, Reject/Und
   const beforeForkCount = await page.evaluate(() => window.__MYCO_CANVAS__?.getState().nodeCount);
   await page
     .locator("[data-canvas-needs-you]")
-    .getByRole("button", { name: "Fork from cp1" })
+    .getByRole("button", { name: "Fork from checkpoint 1" })
     .click();
   await page.waitForTimeout(100);
   const afterForkCount = await page.evaluate(() => window.__MYCO_CANVAS__?.getState().nodeCount);
@@ -520,8 +529,10 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   expect(mergeBoxAfterUndo?.worldH).toBe(156);
 
   // Verify merge via real playback past 54s, scrub back to 50s, take over, then scrub forward to 55s.
+  // Merge waits on every extract (issue 1111), so soylent's question is answered first.
   await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(50, false));
   await page.waitForTimeout(80);
+  await answerSoylentInFocus(page);
   await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
   await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(53.8, true));
   await expect
@@ -548,12 +559,12 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   );
   expect(mergeBoxAfterTakeoverScrub?.worldH).toBe(156);
 
-  // 3. Late-time Fork from cp1 on extract-umbrella at frozen t=50 (fork=false) spawns Running,
+  // 3. Late-time Fork from checkpoint 1 on extract-umbrella at frozen t=50 (fork=false) spawns Running,
   //    never pre-verified, and keeps extract-umbrella unretired across scrub forward.
   await openCanvas(page, "t=50");
   await page
     .locator("[data-canvas-needs-you]")
-    .getByRole("button", { name: "Fork from cp1" })
+    .getByRole("button", { name: "Fork from checkpoint 1" })
     .click();
   await page.waitForTimeout(100);
   const forkCheck = await page.evaluate(() => {
@@ -665,7 +676,7 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   await openCanvas(strokePage, "t=50");
   await strokePage
     .locator("[data-canvas-needs-you]")
-    .getByRole("button", { name: "Fork from cp1" })
+    .getByRole("button", { name: "Fork from checkpoint 1" })
     .click();
   await strokePage.waitForTimeout(100);
   const runStageBox = await strokePage.locator("[data-canvas-stage]").boundingBox();
@@ -814,7 +825,11 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   await openCanvas(page, "t=50&fork=1&sel=merge&case=r3-entry-paths");
   await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(58.875, false));
   await page.waitForTimeout(80);
+  // Merge waits on every extract (issue 1111): answer soylent, and let one tick record the fork and
+  // soylent gates before the tick that records merge's gate.
+  await answerSoylentInFocus(page);
   await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59));
   await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59.125));
   await page.waitForTimeout(80);
 
@@ -1015,7 +1030,11 @@ test("gate integrity: queued rAF after Pause or Pause/Play never records Final c
   await openCanvas(page, "t=50&fork=1&sel=merge&case=r2-queued-raf");
   await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(58.875, false));
   await page.waitForTimeout(80);
+  // Merge waits on every extract (issue 1111): answer soylent, and let one tick record the fork and
+  // soylent gates before the tick that records merge's gate.
+  await answerSoylentInFocus(page);
   await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59));
   await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59.125));
   await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(60, false));
   await page.waitForTimeout(80);
@@ -1410,7 +1429,7 @@ test("captures all 13 screenshots (1440x900@2x, reducedMotion OFF), 1280/1024 re
   // 10. Pixel on umbrella
   await openCanvas(page, "focus=extract-umbrella&pixel=1");
   await expect(page.locator("[data-pixel-caption]")).toContainText(
-    "resolved B3 'Category' via ocr ~ 0.61, expected A3 'Item #'",
+    "Read cell B3 (Category) with text recognition, 61% sure. Expected cell A3 (Item #).",
   );
   await page.waitForTimeout(160);
   await shotCanvas(page, "10-pixel-umbrella-1440");

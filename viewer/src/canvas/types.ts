@@ -113,6 +113,8 @@ export interface CanvasNode {
   causeLine?: string;
   errorCode?: string;
   supersededBy?: string;
+  /** Name of a retry or fork of this failed node that is still running (no recovery buttons). */
+  replacementRunning?: string;
   queuedReason?: string;
   pinnedFields: PinnedField[];
   actions: SemanticAction[];

@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { hasOpenAsk, isRetired } from "./run-verdict.ts";
 import type {
   CanvasNode,
   CanvasScenario,
@@ -246,19 +247,29 @@ function clearGateEntries(
   return next;
 }
 
-export function hasPendingCeilingGate(
-  s: Pick<
-    CanvasStoreState,
-    | "timelineT"
-    | "forkParam"
-    | "nodeOverrides"
-    | "forkGateVerifiedAt"
-    | "soylentGateVerifiedAt"
-    | "mergeGateVerifiedAt"
-    | "finalCheckGateVerifiedAt"
-  >,
-  umbrellaResolved: boolean,
-): boolean {
+/**
+ * Reads the run as the canvas shows it BEFORE this tick. Merge's gate may fire only once every
+ * upstream node is settled, and final check's only once merge reads Verified and no node in the
+ * run has an open question (spec §4.4 "No override, ever"; §4.5). An Approve, Answer or Hand
+ * back never satisfies these by itself: they read node statuses, which only gate events verify.
+ */
+export function priorGateReadiness(s: CanvasStoreState): {
+  upstreamSettled: boolean;
+  mergeVerified: boolean;
+  anyOpenAsk: boolean;
+} {
+  const snap = snapshotFromState(s);
+  const upstream = snap.nodes.filter((n) => n.layer < 2);
+  return {
+    upstreamSettled: upstream.every(
+      (n) => (n.status === "verified" || isRetired(n)) && !hasOpenAsk(n),
+    ),
+    mergeVerified: snap.nodes.some((n) => n.id === "merge" && n.status === "verified"),
+    anyOpenAsk: snap.nodes.some(hasOpenAsk),
+  };
+}
+
+export function hasPendingCeilingGate(s: CanvasStoreState, umbrellaResolved: boolean): boolean {
   if (s.timelineT < TIMELINE_DURATION_SEC) return false;
 
   const umbrellaOv = s.nodeOverrides["extract-umbrella"];
@@ -282,7 +293,14 @@ export function hasPendingCeilingGate(
     !merge?.takeoverActive &&
     merge?.holdResolution !== "rejected" &&
     (merge?.holdResolution === "approved" || merge?.takeoverResolvedAs === "fixed-it");
-  if (umbrellaResolved && mergeResumed && s.mergeGateVerifiedAt === undefined) {
+  // A merge blocked by an open upstream node (for example an unanswered question) has no pending
+  // gate: playback stops at the ceiling instead of spinning until the operator answers.
+  if (
+    umbrellaResolved &&
+    mergeResumed &&
+    s.mergeGateVerifiedAt === undefined &&
+    priorGateReadiness(s).upstreamSettled
+  ) {
     return true;
   }
 
@@ -292,7 +310,8 @@ export function hasPendingCeilingGate(
     mergeResumed &&
     s.mergeGateVerifiedAt !== undefined &&
     !finalOv?.takeoverActive &&
-    s.finalCheckGateVerifiedAt === undefined
+    s.finalCheckGateVerifiedAt === undefined &&
+    priorGateReadiness(s).mergeVerified
   ) {
     return true;
   }
@@ -431,11 +450,18 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         !merge?.takeoverActive &&
         merge?.holdResolution !== "rejected" &&
         (merge?.holdResolution === "approved" || merge?.takeoverResolvedAs === "fixed-it");
+      // Read the run as shown before this tick, at most once, and only when a gate could fire.
+      let readiness: ReturnType<typeof priorGateReadiness> | undefined;
+      const prior = () => {
+        readiness ??= priorGateReadiness(s);
+        return readiness;
+      };
       const mergeGateFires =
         s.mergeGateVerifiedAt === undefined &&
         umbrellaResolved &&
         mergeResumed &&
         timelineT >= MERGE_GATE_SEC &&
+        prior().upstreamSettled &&
         isStrictlyAfterCausalPoint(timelineT, nextSeq, {
           at: merge?.holdResolvedAt,
           seq: merge?.holdResolvedSeq,
@@ -483,6 +509,8 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         mergeAlreadyVerified &&
         !finalOv?.takeoverActive &&
         timelineT >= FINAL_CHECK_GATE_SEC &&
+        prior().mergeVerified &&
+        !prior().anyOpenAsk &&
         isStrictlyAfterCausalPoint(timelineT, nextSeq, {
           at: priorMergeGateAt,
           seq: priorMergeGateSeq,
@@ -1246,7 +1274,10 @@ export function startAutoplayLoop(
 }
 
 export function getActiveSnapshot(): CanvasSnapshot {
-  const s = useCanvasStore.getState();
+  return snapshotFromState(useCanvasStore.getState());
+}
+
+function snapshotFromState(s: CanvasStoreState): CanvasSnapshot {
   return buildCanvasSnapshot(
     s.scenario,
     s.timelineT,

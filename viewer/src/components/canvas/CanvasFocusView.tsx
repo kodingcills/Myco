@@ -20,6 +20,7 @@ import { type MorphHandle, runFocusEnterMorph } from "../../canvas/focus-morph.t
 import { drawSpreadsheetMockFrame } from "../../canvas/mock-streams.ts";
 import type { CanvasNode, ElementTreeNode, NodeStatus } from "../../canvas/types.ts";
 import {
+  desktopLabel,
   formatTimelineClock,
   sourceBadgeText,
   TIMELINE_DURATION_SEC,
@@ -286,7 +287,9 @@ export function CanvasFocusView({
             <header data-canvas-focus-header>
               <div className="min-w-0 flex items-center gap-2">
                 <h2 className="type-body-strong text-text-primary truncate">{node.name}</h2>
-                <span className="type-data text-text-tertiary shrink-0">{node.desktopId}</span>
+                <span className="type-data text-text-tertiary shrink-0">
+                  {desktopLabel(node.desktopId)}
+                </span>
                 <span
                   data-focus-state
                   className={clsx(
@@ -350,7 +353,7 @@ export function CanvasFocusView({
                   className="type-small"
                   onClick={() => forkFromCp1(node.id)}
                 >
-                  Fork from cp1
+                  Fork from checkpoint 1
                 </button>
                 {node.pixelTarget && (
                   <button
@@ -473,12 +476,21 @@ export function CanvasFocusView({
           <aside data-canvas-focus-rail aria-label="Node details">
             {node.status === "failed" && (
               <section data-rail-section className="flex flex-col gap-2">
-                <p className="type-body text-verdict-failed-fg">{node.causeLine}</p>
+                <p className="type-body text-text-primary">{node.causeLine}</p>
                 {node.errorCode && (
-                  <p className="type-small text-text-tertiary">Code: {node.errorCode}</p>
+                  <details data-error-details className="type-small text-text-tertiary">
+                    <summary data-canvas-text-link className="text-text-secondary">
+                      Details
+                    </summary>
+                    <p className="type-small text-text-tertiary">Error code {node.errorCode}</p>
+                  </details>
                 )}
                 {node.supersededBy ? (
                   <p className="type-small text-text-secondary">Replaced by {node.supersededBy}</p>
+                ) : node.replacementRunning ? (
+                  <p data-replacement-running className="type-small text-text-secondary">
+                    {node.replacementRunning} is running
+                  </p>
                 ) : (
                   <div className="flex flex-wrap gap-2">
                     <button
@@ -488,7 +500,7 @@ export function CanvasFocusView({
                       className="type-small"
                       onClick={() => retryFromCp1(node.id)}
                     >
-                      Retry from cp1
+                      Retry from checkpoint 1
                     </button>
                     <button
                       type="button"
@@ -497,7 +509,7 @@ export function CanvasFocusView({
                       className="type-small"
                       onClick={() => forkFromCp1(node.id)}
                     >
-                      Fork from cp1
+                      Fork from checkpoint 1
                     </button>
                     <button
                       type="button"

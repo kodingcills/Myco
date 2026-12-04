@@ -250,21 +250,19 @@ async function measureScrub(page: Page, lastStep: number) {
   return { updates, frames, inspector };
 }
 
-test("bundles exactly four offline fonts", async () => {
+test("bundles only the two offline fonts of the older screens; General Sans is never bundled", async () => {
   const markup = await readFile(html, "utf8");
   const css = [...markup.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)]
     .map((match) => match[1])
     .join("\n");
-  expect([...css.matchAll(encodedFont)]).toHaveLength(4);
+  expect([...css.matchAll(encodedFont)]).toHaveLength(2);
   const families = [...css.matchAll(/@font-face\s*\{([^}]+)\}/g)]
     .filter(([, rule]) => [...rule!.matchAll(encodedFont)].length > 0)
     .map(([, rule]) => /font-family:\s*["']?([^;"']+)/.exec(rule!)?.[1]?.trim());
-  expect(families.sort()).toEqual([
-    "Inter Variable",
-    "JetBrains Mono Variable",
-    "Source Serif 4 Variable",
-    "Source Serif 4 Variable",
-  ]);
+  expect(families.sort()).toEqual(["Inter Variable", "JetBrains Mono Variable"]);
+  // General Sans redistribution terms are unconfirmed: it loads from Fontshare's stylesheet only.
+  expect(markup).not.toContain("Source Serif");
+  expect(families).not.toContain("General Sans");
 });
 
 test("measure GUI spec §8 on real and generated runs", async ({ browser, context }) => {
@@ -349,7 +347,7 @@ test("measure GUI spec §8 on real and generated runs", async ({ browser, contex
   const fonts = [...css.matchAll(encodedFont)].map(([url]) =>
     Buffer.from(url.split(",")[1]!, "base64"),
   );
-  expect(fonts).toHaveLength(4);
+  expect(fonts).toHaveLength(2);
   const bytes = (data: string | Buffer) => ({
     raw: Buffer.byteLength(data),
     gzip: gzipSync(data).length,

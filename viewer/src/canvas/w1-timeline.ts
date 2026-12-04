@@ -1,4 +1,5 @@
 import tokens from "../../../docs/design/tokens.json";
+import { hasOpenAsk, isRetired } from "./run-verdict.ts";
 import type {
   CanvasEdge,
   CanvasNode,
@@ -81,8 +82,26 @@ export function sourceConfidenceFor(source: SensingSource): SensingConfidence {
   }
 }
 
+/** Plain words for how a value was read. Estimates say so; nothing uses symbols or acronyms. */
 export function sourceBadgeText(source: SensingSource): string {
-  return source === "ocr" || source === "pixels" ? `${source} ~` : `${source} ✓`;
+  switch (source) {
+    case "app-api":
+      return "From the app";
+    case "a11y":
+      return "From the screen reader tree";
+    case "file":
+      return "From the saved file";
+    case "ocr":
+      return "Read from text, estimate";
+    case "pixels":
+      return "Read from pixels, estimate";
+  }
+}
+
+/** "d1" becomes "Desktop 1". */
+export function desktopLabel(desktopId: string): string {
+  const m = /^d(\d+)$/.exec(desktopId);
+  return m ? `Desktop ${m[1]}` : desktopId;
 }
 
 export function isChipStatus(status: NodeStatus, supersededBy?: string): boolean {
@@ -188,10 +207,10 @@ function makePinnedFields(
   source: SensingSource,
 ): PinnedField[] {
   return [
-    { id: "skuCount", label: "skuCount", value: String(skuCount), source, editable: true },
-    { id: "C9", label: "C9", value: unitPrice, source, editable: true },
-    { id: "avgPrice", label: "avgPrice", value: avgPrice, source, editable: true },
-    { id: "overList", label: "overList", value: overList, source, editable: true },
+    { id: "skuCount", label: "SKU count", value: String(skuCount), source, editable: true },
+    { id: "C9", label: "Cell C9", value: unitPrice, source, editable: true },
+    { id: "avgPrice", label: "Average price", value: avgPrice, source, editable: true },
+    { id: "overList", label: "Over list", value: overList, source, editable: true },
   ];
 }
 
@@ -245,6 +264,23 @@ export function isStrictlyAfterCausalPoint(
  * Returns true strictly when an explicit gate event timestamp exists at or before `t`
  * AND strictly after every triggering causal point (prior gate or operator intervention).
  */
+/** Every upstream node is Verified, or failed and already replaced by a Verified retry. */
+function upstreamSettled(nodes: readonly CanvasNode[]): boolean {
+  return nodes.every((n) => (n.status === "verified" || isRetired(n)) && !hasOpenAsk(n));
+}
+
+/** Strips a Verified projection the gate rules do not support. Never adds a verdict. */
+function withoutVerdict(node: CanvasNode): CanvasNode {
+  return {
+    ...node,
+    status: "running",
+    verdictLabel: undefined,
+    checkpoints: node.checkpoints.map((cp, i, all) =>
+      i === all.length - 1 && cp.status === "verified" ? { ...cp, status: "pending" } : cp,
+    ),
+  };
+}
+
 function hasGateEventAtOrBefore(
   gateAt: number | undefined,
   t: number,
@@ -669,7 +705,7 @@ export function buildW1Snapshot(
         id: "inv-2",
         atSec: 1.5,
         timeOffset: formatTimeOffset(1.5),
-        label: "manifest 12 xlsx",
+        label: "list 12 spreadsheets",
         policy: "allow",
         source: "file",
       },
@@ -677,7 +713,7 @@ export function buildW1Snapshot(
         id: "inv-3",
         atSec: 3,
         timeOffset: formatTimeOffset(3),
-        label: "emit plan extract x12",
+        label: "plan 12 extracts",
         policy: "allow",
         source: "file",
       },
@@ -701,7 +737,7 @@ export function buildW1Snapshot(
       status: invDone ? "verified" : "running",
       verdictLabel: invDone ? "Verified" : undefined,
       pinnedFields: [
-        { id: "dir", label: "dir", value: "~/inbox/q3", source: "file" },
+        { id: "dir", label: "Folder", value: "~/inbox/q3", source: "file" },
         { id: "files", label: "files", value: "12", source: "file" },
         { id: "grant", label: "grant", value: "read-only", source: "file" },
       ],
@@ -709,7 +745,7 @@ export function buildW1Snapshot(
       checkpoints: [
         {
           id: "cp1",
-          label: "cp1",
+          label: "Checkpoint 1",
           status: invDone ? "verified" : "running",
           timeOffset: formatTimeOffset(3.8),
           atSec: 3.8,
@@ -754,8 +790,14 @@ export function buildW1Snapshot(
     let needsYouReason: string | undefined;
     let takeover: CanvasNode["takeover"];
     let checkpoints: CheckpointBead[] = [
-      { id: "cp1", label: "cp1", status: "pending", timeOffset: "—", atSec: spec.startAt + 5 },
-      { id: "cp2", label: "cp2", status: "pending", timeOffset: "—", atSec: spec.endAt },
+      {
+        id: "cp1",
+        label: "Checkpoint 1",
+        status: "pending",
+        timeOffset: "—",
+        atSec: spec.startAt + 5,
+      },
+      { id: "cp2", label: "Checkpoint 2", status: "pending", timeOffset: "—", atSec: spec.endAt },
     ];
 
     if (hasStarted) {
@@ -768,25 +810,25 @@ export function buildW1Snapshot(
           checkpoints = [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: "failed",
               timeOffset: formatTimeOffset(18),
               atSec: 18,
               cause: causeLine,
             },
-            { id: "cp2", label: "cp2", status: "pending", timeOffset: "—", atSec: 26 },
+            { id: "cp2", label: "Checkpoint 2", status: "pending", timeOffset: "—", atSec: 26 },
           ];
         } else {
           status = "running";
           checkpoints = [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: "running",
               timeOffset: formatTimeOffset(12),
               atSec: 12,
             },
-            { id: "cp2", label: "cp2", status: "pending", timeOffset: "—", atSec: 18 },
+            { id: "cp2", label: "Checkpoint 2", status: "pending", timeOffset: "—", atSec: 18 },
           ];
         }
       } else if (spec.name === "initech") {
@@ -803,14 +845,14 @@ export function buildW1Snapshot(
           checkpoints = [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: "verified",
               timeOffset: formatTimeOffset(14),
               atSec: 14,
             },
             {
               id: "cp2",
-              label: "cp2",
+              label: "Checkpoint 2",
               status: "verified",
               timeOffset: formatTimeOffset(41),
               atSec: 41,
@@ -828,14 +870,14 @@ export function buildW1Snapshot(
           checkpoints = [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: "verified",
               timeOffset: formatTimeOffset(14),
               atSec: 14,
             },
             {
               id: "cp2",
-              label: "cp2",
+              label: "Checkpoint 2",
               status: "running",
               timeOffset: formatTimeOffset(40),
               atSec: 40,
@@ -847,14 +889,14 @@ export function buildW1Snapshot(
           checkpoints = [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: "verified",
               timeOffset: formatTimeOffset(14),
               atSec: 14,
             },
             {
               id: "cp2",
-              label: "cp2",
+              label: "Checkpoint 2",
               status: "running",
               timeOffset: formatTimeOffset(24),
               atSec: 24,
@@ -865,12 +907,12 @@ export function buildW1Snapshot(
           checkpoints = [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: t >= 14 ? "verified" : "running",
               timeOffset: formatTimeOffset(14),
               atSec: 14,
             },
-            { id: "cp2", label: "cp2", status: "pending", timeOffset: "—", atSec: 40 },
+            { id: "cp2", label: "Checkpoint 2", status: "pending", timeOffset: "—", atSec: 40 },
           ];
         }
       } else if (spec.name === "umbrella") {
@@ -883,14 +925,14 @@ export function buildW1Snapshot(
           checkpoints = [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: "verified",
               timeOffset: formatTimeOffset(15),
               atSec: 15,
             },
             {
               id: "cp2",
-              label: "cp2",
+              label: "Checkpoint 2",
               status: "failed",
               timeOffset: formatTimeOffset(UMBRELLA_FAIL_SEC),
               atSec: UMBRELLA_FAIL_SEC,
@@ -902,14 +944,14 @@ export function buildW1Snapshot(
           checkpoints = [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: "verified",
               timeOffset: formatTimeOffset(15),
               atSec: 15,
             },
             {
               id: "cp2",
-              label: "cp2",
+              label: "Checkpoint 2",
               status: "running",
               timeOffset: formatTimeOffset(25),
               atSec: 25,
@@ -920,12 +962,12 @@ export function buildW1Snapshot(
           checkpoints = [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: t >= 15 ? "verified" : "running",
               timeOffset: formatTimeOffset(15),
               atSec: 15,
             },
-            { id: "cp2", label: "cp2", status: "pending", timeOffset: "—", atSec: 30 },
+            { id: "cp2", label: "Checkpoint 2", status: "pending", timeOffset: "—", atSec: 30 },
           ];
         }
       } else if (spec.name === "soylent") {
@@ -953,14 +995,14 @@ export function buildW1Snapshot(
           checkpoints = [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: "verified",
               timeOffset: formatTimeOffset(29),
               atSec: 29,
             },
             {
               id: "cp2",
-              label: "cp2",
+              label: "Checkpoint 2",
               status: "verified",
               timeOffset: formatTimeOffset(soylentGateAt!),
               atSec: soylentGateAt!,
@@ -973,14 +1015,14 @@ export function buildW1Snapshot(
           checkpoints = [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: "verified",
               timeOffset: formatTimeOffset(29),
               atSec: 29,
             },
             {
               id: "cp2",
-              label: "cp2",
+              label: "Checkpoint 2",
               status: "running",
               timeOffset: formatTimeOffset(35),
               atSec: 35,
@@ -991,24 +1033,24 @@ export function buildW1Snapshot(
           checkpoints = [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: t >= 29 ? "verified" : "running",
               timeOffset: formatTimeOffset(29),
               atSec: 29,
             },
-            { id: "cp2", label: "cp2", status: "pending", timeOffset: "—", atSec: 46 },
+            { id: "cp2", label: "Checkpoint 2", status: "pending", timeOffset: "—", atSec: 46 },
           ];
         } else {
           status = "running";
           checkpoints = [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: "running",
               timeOffset: formatTimeOffset(25),
               atSec: 25,
             },
-            { id: "cp2", label: "cp2", status: "pending", timeOffset: "—", atSec: 46 },
+            { id: "cp2", label: "Checkpoint 2", status: "pending", timeOffset: "—", atSec: 46 },
           ];
         }
       } else {
@@ -1018,14 +1060,14 @@ export function buildW1Snapshot(
           checkpoints = [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: "verified",
               timeOffset: formatTimeOffset(spec.startAt + 5),
               atSec: spec.startAt + 5,
             },
             {
               id: "cp2",
-              label: "cp2",
+              label: "Checkpoint 2",
               status: "verified",
               timeOffset: formatTimeOffset(spec.endAt),
               atSec: spec.endAt,
@@ -1037,14 +1079,14 @@ export function buildW1Snapshot(
           checkpoints = [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: cp1Done ? "verified" : "running",
               timeOffset: formatTimeOffset(spec.startAt + 5),
               atSec: spec.startAt + 5,
             },
             {
               id: "cp2",
-              label: "cp2",
+              label: "Checkpoint 2",
               status: cp1Done ? "running" : "pending",
               timeOffset: formatTimeOffset(spec.endAt),
               atSec: spec.endAt,
@@ -1069,7 +1111,7 @@ export function buildW1Snapshot(
           id: "umbrella-a5",
           atSec: 29.8,
           timeOffset: formatTimeOffset(29.8),
-          label: "map col B Category",
+          label: "map column B (Category)",
           policy: "allow",
           source: "ocr",
         },
@@ -1125,7 +1167,8 @@ export function buildW1Snapshot(
               expectedElement: "A3 'Item #'",
               confidence: 0.61,
               cause: "Mapped “Category” instead of “Item #”",
-              caption: "resolved B3 'Category' via ocr ~ 0.61, expected A3 'Item #'",
+              caption:
+                "Read cell B3 (Category) with text recognition, 61% sure. Expected cell A3 (Item #).",
             }
           : undefined,
       cursor:
@@ -1189,7 +1232,7 @@ export function buildW1Snapshot(
                 id: "globex2-a1",
                 atSec: 19,
                 timeOffset: formatTimeOffset(19),
-                label: "restore cp1",
+                label: "restore checkpoint 1",
                 policy: "allow",
                 source: "app-api",
               },
@@ -1215,14 +1258,14 @@ export function buildW1Snapshot(
           checkpoints: [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: "verified",
               timeOffset: formatTimeOffset(21),
               atSec: 21,
             },
             {
               id: "cp2",
-              label: "cp2",
+              label: "Checkpoint 2",
               status: retryDone ? "verified" : "running",
               timeOffset: formatTimeOffset(retryGateAt ?? 28),
               atSec: retryGateAt ?? 28,
@@ -1233,9 +1276,9 @@ export function buildW1Snapshot(
             ? {
                 x: 0.54,
                 y: 0.52,
-                actionLabel: "setValue C9 = 4.10",
+                actionLabel: "set cell C9 to 4.10",
                 waypoints: [
-                  { x: 0.34, y: 0.4, label: "restore cp1" },
+                  { x: 0.34, y: 0.4, label: "restore checkpoint 1" },
                   { x: 0.54, y: 0.52, label: "setValue C9 = 4.10" },
                   { x: 0.14, y: 0.18, label: "keyPress ctrl+s" },
                 ],
@@ -1255,7 +1298,7 @@ export function buildW1Snapshot(
         from: id,
         to: retryId,
         kind: "retry",
-        label: "retry@cp1",
+        label: "retry from checkpoint 1",
       });
     }
 
@@ -1302,7 +1345,7 @@ export function buildW1Snapshot(
                 id: "umbrella-f1-a1",
                 atSec: 30,
                 timeOffset: formatTimeOffset(30),
-                label: "fork from cp1",
+                label: "fork from checkpoint 1",
                 policy: "allow",
                 source: "app-api",
               },
@@ -1310,7 +1353,7 @@ export function buildW1Snapshot(
                 id: "umbrella-f1-a2",
                 atSec: 35,
                 timeOffset: formatTimeOffset(35),
-                label: "map col A Item # to ref",
+                label: "map column A (Item #) to reference",
                 policy: "allow",
                 source: "app-api",
               },
@@ -1336,14 +1379,14 @@ export function buildW1Snapshot(
           checkpoints: [
             {
               id: "cp1",
-              label: "cp1",
+              label: "Checkpoint 1",
               status: "verified",
               timeOffset: formatTimeOffset(32),
               atSec: 32,
             },
             {
               id: "cp2",
-              label: "cp2",
+              label: "Checkpoint 2",
               status: forkDone ? "verified" : "running",
               timeOffset: formatTimeOffset(forkGateAt ?? UMBRELLA_FORK_GATE_SEC),
               atSec: forkGateAt ?? UMBRELLA_FORK_GATE_SEC,
@@ -1361,10 +1404,10 @@ export function buildW1Snapshot(
             ? {
                 x: 0.42,
                 y: 0.46,
-                actionLabel: "map col A Item #",
+                actionLabel: "map column A (Item #)",
                 waypoints: [
-                  { x: 0.25, y: 0.35, label: "fork@cp1" },
-                  { x: 0.42, y: 0.46, label: "map col A Item #" },
+                  { x: 0.25, y: 0.35, label: "fork from checkpoint 1" },
+                  { x: 0.42, y: 0.46, label: "map column A (Item #)" },
                   { x: 0.72, y: 0.56, label: "verify readback" },
                 ],
               }
@@ -1383,14 +1426,14 @@ export function buildW1Snapshot(
         from: id,
         to: forkId,
         kind: "fork",
-        label: "fork@cp1",
+        label: "fork from checkpoint 1",
       });
       edges.push({
         id: "e-umbrella-f1-winner",
         from: forkId,
         to: "merge",
         kind: "winner",
-        label: "winner",
+        label: "chosen result",
       });
     }
   }
@@ -1447,7 +1490,7 @@ export function buildW1Snapshot(
             id: "m-2",
             atSec: 48.5,
             timeOffset: formatTimeOffset(48.5),
-            label: "compute avgPrice and flags",
+            label: "compute average price and flags",
             policy: "allow",
             source: "app-api",
           },
@@ -1492,23 +1535,23 @@ export function buildW1Snapshot(
         : undefined,
     pinnedFields: mergeStarted
       ? [
-          { id: "target", label: "target", value: "q3-summary.xlsx", source: "app-api" },
-          { id: "rows", label: "rows", value: "12", source: "app-api", editable: true },
-          { id: "overList", label: "overList", value: "3", source: "app-api", editable: true },
+          { id: "target", label: "Target", value: "q3-summary.xlsx", source: "app-api" },
+          { id: "rows", label: "Rows", value: "12", source: "app-api", editable: true },
+          { id: "overList", label: "Over list", value: "3", source: "app-api", editable: true },
         ]
       : [],
     actions: mergeActions,
     checkpoints: [
       {
         id: "cp1",
-        label: "cp1",
+        label: "Checkpoint 1",
         status: mergeStarted ? (t >= 49 ? "verified" : "running") : "pending",
         timeOffset: formatTimeOffset(49),
         atSec: 49,
       },
       {
         id: "cp2",
-        label: "cp2",
+        label: "Checkpoint 2",
         status: mergeGateVerified ? "verified" : "pending",
         timeOffset: formatTimeOffset(mergeGateAt ?? MERGE_GATE_SEC),
         atSec: mergeGateAt ?? MERGE_GATE_SEC,
@@ -1533,14 +1576,14 @@ export function buildW1Snapshot(
       acme.pinnedFields = [
         {
           id: "averageUnitPriceExVat",
-          label: "averageUnitPriceExVat",
+          label: "Average unit price (ex VAT)",
           value: "1,284,906.55",
           source: acme.source,
           editable: true,
         },
-        { id: "skuCount", label: "skuCount", value: "1,284", source: acme.source, editable: true },
-        { id: "C9", label: "C9", value: "1,284,906.55", source: acme.source, editable: true },
-        { id: "overList", label: "overList", value: "true", source: acme.source, editable: true },
+        { id: "skuCount", label: "SKU count", value: "1,284", source: acme.source, editable: true },
+        { id: "C9", label: "Cell C9", value: "1,284,906.55", source: acme.source, editable: true },
+        { id: "overList", label: "Over list", value: "true", source: acme.source, editable: true },
       ];
     }
     const globex = stageParents.find((n) => n.id === "extract-globex");
@@ -1633,11 +1676,36 @@ export function buildW1Snapshot(
     const child = childByParent.get(resolvedParent.id);
     if (child && child.status === "verified" && resolvedParent.status === "failed") {
       resolvedParent.supersededBy = child.name;
+    } else if (child && child.status !== "failed" && resolvedParent.status === "failed") {
+      // A retry or fork is already running: offer no second Retry, Fork or Take over.
+      resolvedParent.replacementRunning = child.name;
     }
     stageParents[i] = resolvedParent;
   }
 
   mergeNode = applyNodeOverride(mergeNode, mergeOv, t, mergeGateAt, mergeGateSeq);
+
+  // Merge waits on EVERY upstream node, not only the umbrella retry (spec §4.4 "No override,
+  // ever"; §4.5). It stays non-Verified while any upstream node is open or still asks, and its
+  // gate must be recorded strictly after every upstream gate event. An Approve on the merge hold
+  // only lets merge resume; it can never stand in for another node's answer.
+  const upstreamNodes = [inventoryNode, ...stageParents, ...childByParent.values()];
+  const upstreamGatePoints: CausalPoint[] = [
+    { at: options.forkGateVerifiedAt, seq: options.forkGateVerifiedSeq },
+    { at: options.soylentGateVerifiedAt, seq: options.soylentGateVerifiedSeq },
+    ...upstreamNodes.map((n) => ({
+      at: options.nodeGateVerifiedAt?.[n.id],
+      seq: options.nodeGateVerifiedSeq?.[n.id],
+    })),
+  ];
+  if (
+    mergeNode.status === "verified" &&
+    (!upstreamSettled(upstreamNodes) ||
+      mergeGateAt === undefined ||
+      !upstreamGatePoints.every((p) => isStrictlyAfterCausalPoint(mergeGateAt, mergeGateSeq, p)))
+  ) {
+    mergeNode = withoutVerdict(mergeNode);
+  }
 
   // Layer 3: final check (starts once merge is verified; verifies ONLY from its own gate event
   // recorded strictly after mergeGate and any operator intervention on final-check).
@@ -1683,7 +1751,7 @@ export function buildW1Snapshot(
             id: "fc-3",
             atSec: finalGateAt ?? FINAL_CHECK_GATE_SEC,
             timeOffset: formatTimeOffset(finalGateAt ?? FINAL_CHECK_GATE_SEC),
-            label: "emit gate verdict",
+            label: "record the check result",
             policy: "allow",
             source: "file",
           },
@@ -1692,7 +1760,7 @@ export function buildW1Snapshot(
       )
     : [];
 
-  const finalNode = applyNodeOverride(
+  let finalNode = applyNodeOverride(
     {
       id: "final-check",
       name: "final check",
@@ -1710,21 +1778,21 @@ export function buildW1Snapshot(
       queuedReason: finalStarted ? undefined : "waits for merge",
       pinnedFields: finalStarted
         ? [
-            { id: "oracle", label: "oracle", value: "calc-collect", source: "file" },
+            { id: "oracle", label: "Checker", value: "calc-collect", source: "file" },
             {
               id: "persisted",
-              label: "persisted",
+              label: "Saved",
               value: finalDone ? "12/12" : "checking",
               source: "file",
             },
-            { id: "sha256", label: "sha256", value: "9f8e7d3a", source: "file" },
+            { id: "sha256", label: "File hash", value: "9f8e7d3a", source: "file" },
           ]
         : [],
       actions: finalActions,
       checkpoints: [
         {
           id: "cp1",
-          label: "cp1",
+          label: "Checkpoint 1",
           status: finalDone ? "verified" : finalStarted ? "running" : "pending",
           timeOffset: formatTimeOffset(finalGateAt ?? FINAL_CHECK_GATE_SEC),
           atSec: finalGateAt ?? FINAL_CHECK_GATE_SEC,
@@ -1747,6 +1815,11 @@ export function buildW1Snapshot(
     finalGateAt,
     finalGateSeq,
   );
+
+  // Final check never reads Verified while any node in the run still has an open question.
+  if (finalNode.status === "verified" && [...upstreamNodes, mergeNode].some(hasOpenAsk)) {
+    finalNode = withoutVerdict(finalNode);
+  }
 
   // Attention-first greedy layout inside `extract ×12` stage frame (2 cols at >=1440, 1 col <1440)
   const orderedParents = [...stageParents].sort(
@@ -1987,13 +2060,13 @@ export function buildScaleSnapshot(
           id: "s-inv-1",
           atSec: 0.3,
           timeOffset: "+00.3s",
-          label: "manifest 96 sheets",
+          label: "list 96 sheets",
           policy: "allow",
           source: "file",
         },
       ],
       checkpoints: [
-        { id: "cp1", label: "cp1", status: "verified", timeOffset: "+00.3s", atSec: 0.3 },
+        { id: "cp1", label: "Checkpoint 1", status: "verified", timeOffset: "+00.3s", atSec: 0.3 },
       ],
       elementTree: [
         {
@@ -2116,14 +2189,14 @@ export function buildScaleSnapshot(
         checkpoints: [
           {
             id: "cp1",
-            label: "cp1",
+            label: "Checkpoint 1",
             status: isVerified || isRunning ? "verified" : isFailed ? "failed" : "pending",
             timeOffset: "+04.2s",
             atSec: 4.2,
           },
           {
             id: "cp2",
-            label: "cp2",
+            label: "Checkpoint 2",
             status: isVerified ? "verified" : isRunning ? "running" : "pending",
             timeOffset: "+09.8s",
             atSec: 9.8,
@@ -2137,7 +2210,7 @@ export function buildScaleSnapshot(
                 y: 0.4 + ((i * 11) % 30) / 100,
                 actionLabel: `setValue C9 = ${price}`,
                 waypoints: [
-                  { x: 0.28, y: 0.38, label: "select C9" },
+                  { x: 0.28, y: 0.38, label: "select cell C9" },
                   { x: 0.62, y: 0.48, label: `setValue C9 = ${price}` },
                   { x: 0.16, y: 0.2, label: "keyPress ctrl+s" },
                 ],
@@ -2193,7 +2266,7 @@ export function buildScaleSnapshot(
         queuedReason: "waits for extract",
         pinnedFields: [],
         actions: [],
-        checkpoints: [{ id: "cp1", label: "cp1", status: "pending", timeOffset: "—" }],
+        checkpoints: [{ id: "cp1", label: "Checkpoint 1", status: "pending", timeOffset: "—" }],
         elementTree: buildCalcTree(mId, "48 rows", "6.10"),
         x: 0,
         y: 0,
@@ -2223,7 +2296,7 @@ export function buildScaleSnapshot(
       queuedReason: "waits for merge",
       pinnedFields: [],
       actions: [],
-      checkpoints: [{ id: "cp1", label: "cp1", status: "pending", timeOffset: "—" }],
+      checkpoints: [{ id: "cp1", label: "Checkpoint 1", status: "pending", timeOffset: "—" }],
       elementTree: [
         { id: "s-f-root", role: "oracle", name: "calc-collect", value: "pending", pinned: true },
       ],

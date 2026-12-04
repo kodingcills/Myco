@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { statusStyleFor } from "../../canvas/canvas-renderer.ts";
 import { nodeSortOrder, useCanvasStore } from "../../canvas/canvas-store.ts";
 import type { CanvasSnapshot } from "../../canvas/types.ts";
+import { desktopLabel } from "../../canvas/w1-timeline.ts";
 
 export interface CanvasCommand {
   id: string;
@@ -106,7 +107,7 @@ export function CanvasCommandMenu({
         label: pixelMode
           ? "Exit Pixel mode on extract umbrella"
           : "Open Pixel mode on extract umbrella",
-        detail: `${statusStyleFor(umbrella.status).word}, ${umbrella.desktopId}`,
+        detail: `${statusStyleFor(umbrella.status).word}, ${desktopLabel(umbrella.desktopId)}`,
         run: () => {
           store.openFocus(umbrella.id, { instant: true });
           store.setPixelMode(true);
@@ -114,8 +115,8 @@ export function CanvasCommandMenu({
       });
       list.push({
         id: "umbrella-fork",
-        label: "Fork extract umbrella from cp1",
-        detail: `${statusStyleFor(umbrella.status).word}, ${umbrella.desktopId}`,
+        label: "Fork extract umbrella from checkpoint 1",
+        detail: `${statusStyleFor(umbrella.status).word}, ${desktopLabel(umbrella.desktopId)}`,
         run: () => store.forkFromCp1(umbrella.id),
       });
     }
@@ -125,19 +126,19 @@ export function CanvasCommandMenu({
       list.push({
         id: "merge-approve",
         label: "Approve merge overwrite",
-        detail: `${statusStyleFor(mergeNode.status).word}, ${mergeNode.desktopId}`,
+        detail: `${statusStyleFor(mergeNode.status).word}, ${desktopLabel(mergeNode.desktopId)}`,
         run: () => store.resolveHold("merge", "approved"),
       });
       list.push({
         id: "merge-reject",
         label: "Reject merge overwrite",
-        detail: `${statusStyleFor(mergeNode.status).word}, ${mergeNode.desktopId}`,
+        detail: `${statusStyleFor(mergeNode.status).word}, ${desktopLabel(mergeNode.desktopId)}`,
         run: () => store.resolveHold("merge", "rejected"),
       });
     }
 
     for (const node of nodeSortOrder(snapshot.nodes).slice(0, 24)) {
-      const subtitle = `${statusStyleFor(node.status).word}, ${node.desktopId}`;
+      const subtitle = `${statusStyleFor(node.status).word}, ${desktopLabel(node.desktopId)}`;
       list.push({
         id: `select-${node.id}`,
         label: `Select ${node.name}`,

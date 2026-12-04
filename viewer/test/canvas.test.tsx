@@ -152,6 +152,39 @@ function createRecordingCanvasCtx() {
   return { ctx, texts, fonts, dashedStrokes, cubicStrokes };
 }
 
+/**
+ * Merge waits on every extract (spec §4.4, issue 1111): soylent's question must be answered and its
+ * gate recorded by real forward playback before any merge gate can fire. Records that gate at
+ * `at` and restores the clock, without touching any other node's gate.
+ */
+/**
+ * The worst-case fixture keeps four extracts running and fourteen items waiting on the operator,
+ * so merge and final check must never record a gate or read Verified, whatever the operator does.
+ */
+function expectWorstCaseStaysUnverified(name: string) {
+  const s = useCanvasStore.getState();
+  expect(s.mergeGateVerifiedAt, name).toBeUndefined();
+  expect(s.finalCheckGateVerifiedAt, name).toBeUndefined();
+  const snap = getActiveSnapshot();
+  expect(snap.nodes.find((n) => n.id === "merge")?.status, name).not.toBe("verified");
+  expect(snap.nodes.find((n) => n.id === "final-check")?.status, name).not.toBe("verified");
+  expect(hasPendingCeilingGate(s, true), name).toBe(false);
+}
+
+function settleSoylentGate(at = SOYLENT_GATE_SEC + 1) {
+  const store = useCanvasStore.getState();
+  const restoreT = store.timelineT;
+  store.setTimelineT(at - 0.05);
+  store.answerAsk("extract-soylent");
+  const seq = useCanvasStore.getState().playbackEventSeq + 1;
+  useCanvasStore.setState({
+    playbackEventSeq: seq,
+    soylentGateVerifiedAt: at,
+    soylentGateVerifiedSeq: seq,
+  });
+  useCanvasStore.getState().setTimelineT(restoreT);
+}
+
 beforeEach(() => {
   const storage = createFakeStorage();
   Object.defineProperty(globalThis, "localStorage", {
@@ -279,7 +312,7 @@ test("W1 timeline is coherent: t=0 queued nodes empty, 0:30 pauses without auto-
 
   // Pixel target on umbrella matches row 3 (B3 vs A3)
   expect(umbrellaRetired.pixelTarget?.caption).toBe(
-    "resolved B3 'Category' via ocr ~ 0.61, expected A3 'Item #'",
+    "Read cell B3 (Category) with text recognition, 61% sure. Expected cell A3 (Item #).",
   );
 
   // Final check turns Verified at 0:58 ONLY after its own gate event following merge verification.
@@ -293,7 +326,12 @@ test("W1 timeline is coherent: t=0 queued nodes empty, 0:30 pauses without auto-
     {},
     false,
     {},
-    { forkParam: true, mergeGateVerifiedAt: MERGE_GATE_SEC },
+    {
+      forkParam: true,
+      forkGateVerifiedAt: UMBRELLA_FORK_GATE_SEC,
+      soylentGateVerifiedAt: SOYLENT_GATE_SEC,
+      mergeGateVerifiedAt: MERGE_GATE_SEC,
+    },
   );
   expect(s58MergeOnly.nodes.find((n) => n.id === "final-check")?.status).toBe("running");
   expect(s58MergeOnly.nodes.find((n) => n.id === "final-check")?.verdictLabel).toBeUndefined();
@@ -307,11 +345,31 @@ test("W1 timeline is coherent: t=0 queued nodes empty, 0:30 pauses without auto-
     {},
     {
       forkParam: true,
+      forkGateVerifiedAt: UMBRELLA_FORK_GATE_SEC,
+      soylentGateVerifiedAt: SOYLENT_GATE_SEC,
       mergeGateVerifiedAt: MERGE_GATE_SEC,
       finalCheckGateVerifiedAt: FINAL_CHECK_GATE_SEC,
     },
   );
   expect(s58Approved.nodes.find((n) => n.id === "final-check")?.status).toBe("verified");
+  // The same fixture without soylent's gate: merge and final check must refuse their gates.
+  const s58NoSoylentGate = buildCanvasSnapshot(
+    "w1",
+    58,
+    { merge: { holdResolution: "approved" } },
+    {},
+    false,
+    {},
+    {
+      forkParam: true,
+      forkGateVerifiedAt: UMBRELLA_FORK_GATE_SEC,
+      mergeGateVerifiedAt: MERGE_GATE_SEC,
+      finalCheckGateVerifiedAt: FINAL_CHECK_GATE_SEC,
+    },
+  );
+  expect(s58NoSoylentGate.nodes.find((n) => n.id === "extract-soylent")?.status).toBe("asks");
+  expect(s58NoSoylentGate.nodes.find((n) => n.id === "merge")?.status).not.toBe("verified");
+  expect(s58NoSoylentGate.nodes.find((n) => n.id === "final-check")?.status).not.toBe("verified");
   expect(s58Approved.nodes.find((n) => n.id === "final-check")?.verdictLabel).toBe("Verified");
   expect(s58Approved.assisted).toBe(true);
 });
@@ -442,6 +500,7 @@ test("replay records the merge gate event separately from operator resolution an
   const store = useCanvasStore.getState();
   store.setForkParam(true);
   store.setTimelineT(50);
+  settleSoylentGate();
   store.resolveHold("merge", "approved");
   store.advancePlayback(53.9, true);
   const verdict = () => getActiveSnapshot().nodes.find((node) => node.id === "merge")?.verdictLabel;
@@ -482,6 +541,7 @@ test("final-check requires its own gate event after eligibility: late merge appr
   });
 
   const store = useCanvasStore.getState();
+  settleSoylentGate();
   store.resolveHold("merge", "approved");
   expect(useCanvasStore.getState().mergeGateVerifiedAt).toBeUndefined();
   expect(useCanvasStore.getState().finalCheckGateVerifiedAt).toBeUndefined();
@@ -575,13 +635,14 @@ test("final-check requires its own gate event after eligibility: late merge appr
   const sameTickSnap = buildCanvasSnapshot(
     "w1",
     59.1,
-    { merge: { holdResolution: "approved" } },
+    { merge: { holdResolution: "approved" }, "extract-soylent": { askAnswered: true } },
     {},
     false,
     {},
     {
       forkParam: true,
       forkGateVerifiedAt: UMBRELLA_FORK_GATE_SEC,
+      soylentGateVerifiedAt: SOYLENT_GATE_SEC,
       mergeGateVerifiedAt: 59.1,
       finalCheckGateVerifiedAt: 59.1,
     },
@@ -595,6 +656,8 @@ test("final-check requires its own gate event after eligibility: late merge appr
   store.setForkParam(true);
   store.setPlaying(false);
   store.setTimelineT(50);
+  store.advancePlayback(50.05, true); // records the fork gate on its own tick
+  settleSoylentGate();
   store.resolveHold("merge", "approved");
   store.advancePlayback(54.1, true);
   expect(useCanvasStore.getState().mergeGateVerifiedAt).toBe(54.1);
@@ -636,8 +699,14 @@ test("final-check completes via a distinct later playback event at the 60s ceili
 
     // Approve Merge at 59.95 s while paused, then advance across 60 s (60.05 s -> clamped 60 s).
     store.setTimelineT(59.95);
+    settleSoylentGate();
     store.resolveHold("merge", "approved");
     store.advancePlayback(60.05, true);
+    if (variant.worstCase) {
+      store.advancePlayback(60.1, true);
+      expectWorstCaseStaysUnverified(variant.name);
+      continue;
+    }
 
     const afterMergeTick = useCanvasStore.getState();
     expect(afterMergeTick.timelineT, variant.name).toBe(60);
@@ -688,6 +757,8 @@ test("final-check completes via a distinct later playback event at the 60s ceili
         forkParam: variant.forkParam,
         worstCase: variant.worstCase,
         forkGateVerifiedAt: UMBRELLA_FORK_GATE_SEC,
+        soylentGateVerifiedAt: afterMergeTick.soylentGateVerifiedAt,
+        soylentGateVerifiedSeq: afterMergeTick.soylentGateVerifiedSeq,
         mergeGateVerifiedAt: 60,
         mergeGateVerifiedSeq: afterMergeTick.mergeGateVerifiedSeq,
         finalCheckGateVerifiedAt: 60,
@@ -748,6 +819,8 @@ test("final-check completes via a distinct later playback event at the 60s ceili
         forkParam: variant.forkParam,
         worstCase: variant.worstCase,
         forkGateVerifiedAt: UMBRELLA_FORK_GATE_SEC,
+        soylentGateVerifiedAt: afterFinalTick.soylentGateVerifiedAt,
+        soylentGateVerifiedSeq: afterFinalTick.soylentGateVerifiedSeq,
         mergeGateVerifiedAt: 60,
         mergeGateVerifiedSeq: afterFinalTick.mergeGateVerifiedSeq,
         finalCheckGateVerifiedAt: 60,
@@ -807,8 +880,14 @@ test("scrub-to-60s, seek, pause/resume, zero-elapsed, and negative-elapsed NEVER
     // 2. Exact R3 FAIL setup: approve Merge at 58.875 s, advance to 59.125 s so Merge verifies
     //    and Final check has no gate yet.
     store.setTimelineT(58.875);
+    settleSoylentGate();
     store.resolveHold("merge", "approved");
     store.advancePlayback(59.125, true);
+    if (variant.worstCase) {
+      store.advancePlayback(59.25, true);
+      expectWorstCaseStaysUnverified(variant.name);
+      continue;
+    }
     expect(useCanvasStore.getState().mergeGateVerifiedAt, variant.name).toBe(59.125);
     expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
     expect(
@@ -923,9 +1002,14 @@ test("queued autoplay animation frames cannot advance playback or record gates a
     }
     store.advancePlayback(UMBRELLA_FORK_GATE_SEC, true);
     store.setTimelineT(58.875);
+    settleSoylentGate();
     store.resolveHold("merge", "approved");
     store.advancePlayback(59.125, true);
     store.setTimelineT(60);
+    if (variant.worstCase) {
+      expectWorstCaseStaysUnverified(variant.name);
+      continue;
+    }
 
     expect(useCanvasStore.getState().mergeGateVerifiedAt, variant.name).toBe(59.125);
     expect(useCanvasStore.getState().finalCheckGateVerifiedAt, variant.name).toBeUndefined();
@@ -1110,6 +1194,8 @@ test("Reject and Undo clear stale mergeGateVerifiedAt and NEVER verify on subseq
     store.setForkParam(true);
     store.setPlaying(false);
     store.setTimelineT(50);
+    store.advancePlayback(50.05, true); // records the fork gate on its own tick
+    settleSoylentGate();
     store.resolveHold("merge", "approved");
     store.advancePlayback(54.1, true);
     expect(useCanvasStore.getState().mergeGateVerifiedAt).toBe(54.1);
@@ -1607,17 +1693,16 @@ test("changing layout tokens changes running cards and rendered group cells", as
 
 test("verdict colors are accents only: policy holds, asks, and vision-fallback never use verdict colors", () => {
   const verdictColors = new Set([
-    tokens.color.verdict.verified.fg,
-    tokens.color.verdict.recovered.fg,
-    tokens.color.verdict.failed.fg,
-    tokens.color.verdict.unknown.fg,
+    tokens.color.canvas.verdict.verified,
+    tokens.color.canvas.verdict.needsYou,
+    tokens.color.canvas.verdict.failed,
   ]);
   expect(verdictColors.has(statusStyleFor("hold").fg)).toBe(false);
   expect(verdictColors.has(statusStyleFor("hold").ringColor ?? "")).toBe(false);
   expect(verdictColors.has(statusStyleFor("asks").fg)).toBe(false);
   expect(verdictColors.has(statusStyleFor("vision-fallback").fg)).toBe(false);
-  expect(statusStyleFor("verified").fg).toBe(tokens.color.verdict.verified.fg);
-  expect(statusStyleFor("failed").fg).toBe(tokens.color.verdict.failed.fg);
+  expect(statusStyleFor("verified").fg).toBe(tokens.color.canvas.verdict.verified);
+  expect(statusStyleFor("failed").fg).toBe(tokens.color.canvas.verdict.failed);
 });
 
 test("fork and retry draw neutral lineage connectors, and hovering a still-running fork stays neutral while verified outcomes keep green", () => {
@@ -1639,10 +1724,13 @@ test("fork and retry draw neutral lineage connectors, and hovering a still-runni
     streamPool: new MockStreamPool(),
     motionState: createCanvasMotionState(),
   });
-  expect(dashedStrokes).toEqual([tokens.color.border.strong, tokens.color.border.strong]);
+  expect(dashedStrokes).toEqual([
+    tokens.color.canvas.border.strong,
+    tokens.color.canvas.border.strong,
+  ]);
   expect(fonts.length).toBeGreaterThan(0);
   for (const font of fonts) {
-    expect(font).toMatch(/px "Source Serif 4 Variable", serif$/);
+    expect(font).toMatch(/px "General Sans", system-ui, -apple-system, "Segoe UI", sans-serif$/);
   }
 
   // Hovering a still-running extract-umbrella-f1 at paused t=50 must paint its fan-in connector
@@ -1680,8 +1768,8 @@ test("fork and retry draw neutral lineage connectors, and hovering a still-runni
     (s) => s.lineWidth === 1.75 && Math.abs(s.fromX - sfRightRunning) < 1,
   );
   expect(highlightedRunningFanIn).toHaveLength(1);
-  expect(highlightedRunningFanIn[0]?.strokeStyle).toBe(tokens.color.text.primary);
-  expect(highlightedRunningFanIn[0]?.strokeStyle).not.toBe(tokens.color.verdict.verified.fg);
+  expect(highlightedRunningFanIn[0]?.strokeStyle).toBe(tokens.color.canvas.text.primary);
+  expect(highlightedRunningFanIn[0]?.strokeStyle).not.toBe(tokens.color.canvas.verdict.verified);
 
   // Positive control: once extract-umbrella-f1 has an actual Verified gate outcome,
   // hovering its fan-in connector paints Verified green (#3FB950).
@@ -1718,10 +1806,10 @@ test("fork and retry draw neutral lineage connectors, and hovering a still-runni
     (s) => s.lineWidth === 1.75 && Math.abs(s.fromX - sfRightVerified) < 1,
   );
   expect(highlightedVerifiedFanIn).toHaveLength(1);
-  expect(highlightedVerifiedFanIn[0]?.strokeStyle).toBe(tokens.color.verdict.verified.fg);
+  expect(highlightedVerifiedFanIn[0]?.strokeStyle).toBe(tokens.color.canvas.verdict.verified);
 });
 
-test("canvas font guard throws below 12px and mock frames use sentence-case provenance in Source Serif", () => {
+test("canvas font guard throws below 12px and mock frames use sentence-case provenance in General Sans", () => {
   const rec = createRecordingCanvasCtx();
   expect(() => setCanvasFont(rec.ctx, "11px Inter")).toThrow("below 12px floor");
   expect(() => setCanvasFont(rec.ctx, "12px Inter")).not.toThrow();
@@ -1740,7 +1828,7 @@ test("canvas font guard throws below 12px and mock frames use sentence-case prov
   for (const recorded of [detailedRec, thumbRec]) {
     expect(recorded.fonts.length).toBeGreaterThan(0);
     for (const font of recorded.fonts) {
-      expect(font).toMatch(/px "Source Serif 4 Variable", serif$/);
+      expect(font).toMatch(/px "General Sans", system-ui, -apple-system, "Segoe UI", sans-serif$/);
     }
   }
 });
@@ -1817,7 +1905,7 @@ test("worst-case mode includes all break-ui stress fixtures", () => {
   expect(acme.appTarget).toBe("northwind-industries-holdings-price-list-final-v7.xlsx");
   expect(
     acme.pinnedFields.some(
-      (f) => f.label === "averageUnitPriceExVat" && f.value === "1,284,906.55",
+      (f) => f.label === "Average unit price (ex VAT)" && f.value === "1,284,906.55",
     ),
   ).toBe(true);
   expect(s30.nodes.find((n) => n.id === "extract-globex")?.name).toBe("高橋精密工業株式会社");

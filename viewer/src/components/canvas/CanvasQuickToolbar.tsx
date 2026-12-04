@@ -189,12 +189,13 @@ export function CanvasQuickToolbar({
     },
     {
       id: "fork",
-      label: "Fork from cp1",
+      label: "Fork from checkpoint 1",
       icon: <GitBranch aria-hidden="true" />,
       pressed: false,
       onClick: () => forkFromCp1(node.id),
     },
-  ];
+    // A node whose retry or fork is already running, or already replaced, offers no second fork.
+  ].filter((a) => a.id !== "fork" || (!node.replacementRunning && !node.supersededBy));
 
   const activeTip = actions.find((a) => a.id === shownTooltipId && a.id === hoveredId);
 
