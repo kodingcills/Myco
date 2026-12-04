@@ -23,6 +23,27 @@ export function isRetired(node: Pick<CanvasNode, "status" | "supersededBy">): bo
   return node.status === "failed" && Boolean(node.supersededBy);
 }
 
+/**
+ * The final check may read Verified, and its gate may fire, only while no node in the run has an
+ * open question. Today the merge guards already block this state; this predicate is the second,
+ * independent line (store `priorGateReadiness`, snapshot final-check guard).
+ */
+export function finalCheckMayVerify(
+  nodes: ReadonlyArray<Pick<CanvasNode, "status" | "asksResolved">>,
+): boolean {
+  return !nodes.some(hasOpenAsk);
+}
+
+/**
+ * A failed node whose retry or fork is already running, or already replaced it, offers no second
+ * Retry, Fork or Take over anywhere: cards, Focus, the strip, keyboard T and the command menu.
+ */
+export function recoveryLocked(
+  node: Pick<CanvasNode, "status" | "supersededBy" | "replacementRunning">,
+): boolean {
+  return node.status === "failed" && Boolean(node.supersededBy || node.replacementRunning);
+}
+
 export function deriveRunVerdict(
   snapshot: Pick<CanvasSnapshot, "nodes" | "needsYouNodeIds">,
 ): RunVerdict {

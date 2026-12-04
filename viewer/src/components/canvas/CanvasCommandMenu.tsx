@@ -3,6 +3,7 @@ import { Command } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { statusStyleFor } from "../../canvas/canvas-renderer.ts";
 import { nodeSortOrder, useCanvasStore } from "../../canvas/canvas-store.ts";
+import { recoveryLocked } from "../../canvas/run-verdict.ts";
 import type { CanvasSnapshot } from "../../canvas/types.ts";
 import { desktopLabel } from "../../canvas/w1-timeline.ts";
 
@@ -113,12 +114,15 @@ export function CanvasCommandMenu({
           store.setPixelMode(true);
         },
       });
-      list.push({
-        id: "umbrella-fork",
-        label: "Fork extract umbrella from checkpoint 1",
-        detail: `${statusStyleFor(umbrella.status).word}, ${desktopLabel(umbrella.desktopId)}`,
-        run: () => store.forkFromCp1(umbrella.id),
-      });
+      // No second fork while a retry or fork of the umbrella is running or already replaced it.
+      if (!recoveryLocked(umbrella)) {
+        list.push({
+          id: "umbrella-fork",
+          label: "Fork extract umbrella from checkpoint 1",
+          detail: `${statusStyleFor(umbrella.status).word}, ${desktopLabel(umbrella.desktopId)}`,
+          run: () => store.forkFromCp1(umbrella.id),
+        });
+      }
     }
 
     const mergeNode = snapshot.nodes.find((n) => n.id === "merge" && n.status === "hold");

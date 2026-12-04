@@ -7,6 +7,8 @@ import {
   FIT_MIN_PAD,
   nodeDimensions,
   renderCanvasWorld,
+  type StableFitState,
+  stableFitCamera,
 } from "../src/canvas/canvas-renderer.ts";
 import { MockStreamPool } from "../src/canvas/mock-streams.ts";
 import type { CanvasSnapshot } from "../src/canvas/types.ts";
@@ -57,6 +59,56 @@ test("fit camera keeps cards at 100% when the graph fits with the minimum paddin
   expect(FIT_MIN_PAD).toBe(tokens.space["2"]);
   expect(computeFitCamera(snap, 1440, 780).zoom).toBe(1);
   expect(computeFitCamera(snap, 600, 400).zoom).toBeLessThanOrEqual(FIT_GROUP_MAX_ZOOM);
+});
+
+test("stable fit: during a played run the level changes at most once and the Group zoom only shrinks, with every node in view", () => {
+  for (const [w, cols] of [
+    [1440, 2],
+    [1280, 1],
+    [1024, 1],
+  ] as const) {
+    for (const h of [820, 780, 720]) {
+      let state: StableFitState | null = null;
+      let levelSwitches = 0;
+      let plainSwitches = 0;
+      let lastPlain: number | undefined;
+      const groupZooms = new Set<number>();
+      for (let t = 0; t <= 60; t += 0.25) {
+        const snap = buildCanvasSnapshot(
+          "w1",
+          t,
+          { "extract-umbrella": { forkedFromCp1: true } },
+          {},
+          false,
+          {},
+          { stageCols: cols },
+        );
+        const plain = computeFitCamera(snap, w, h).zoom >= 1 ? 1 : 0;
+        if (lastPlain !== undefined && plain !== lastPlain) plainSwitches++;
+        lastPlain = plain;
+        const prevLevel: StableFitState["level"] | undefined = state?.level;
+        const next = stableFitCamera(snap, w, h, state);
+        if (prevLevel && next.state.level !== prevLevel) levelSwitches++;
+        if (prevLevel === "group") expect(next.state.level).toBe("group");
+        if (state?.level === "group") expect(next.state.zoom).toBeLessThanOrEqual(state.zoom);
+        if (next.state.level === "group") groupZooms.add(next.state.zoom);
+        state = next.state;
+        const cam = next.camera;
+        for (const n of snap.nodes) {
+          const d = nodeDimensions(n);
+          const x = n.x * cam.zoom + cam.panX;
+          const y = n.y * cam.zoom + cam.panY;
+          expect(x >= 0 && y >= 0 && x + d.w * cam.zoom <= w && y + d.h * cam.zoom <= h).toBe(true);
+        }
+      }
+      expect(levelSwitches, `${w}x${h}`).toBeLessThanOrEqual(1);
+      expect(groupZooms.size, `${w}x${h}`).toBeLessThanOrEqual(4);
+      if (w === 1440 && h === 820) {
+        // The plain fit is what thrashed in round 1; the stable fit removes that.
+        expect(plainSwitches).toBeGreaterThanOrEqual(2);
+      }
+    }
+  }
 });
 
 function recordingCtx() {

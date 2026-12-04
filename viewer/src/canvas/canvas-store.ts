@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { hasOpenAsk, isRetired } from "./run-verdict.ts";
+import { finalCheckMayVerify, hasOpenAsk, isRetired } from "./run-verdict.ts";
 import type {
   CanvasNode,
   CanvasScenario,
@@ -265,7 +265,7 @@ export function priorGateReadiness(s: CanvasStoreState): {
       (n) => (n.status === "verified" || isRetired(n)) && !hasOpenAsk(n),
     ),
     mergeVerified: snap.nodes.some((n) => n.id === "merge" && n.status === "verified"),
-    anyOpenAsk: snap.nodes.some(hasOpenAsk),
+    anyOpenAsk: !finalCheckMayVerify(snap.nodes),
   };
 }
 
@@ -1138,7 +1138,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
             {
               id: `op-act-${actionId}`,
               timeOffset: "you",
-              label: `set ${target.fieldId} = ${target.newValue}`,
+              label: `set ${target.fieldId} to ${target.newValue}`,
               policy: "allow",
               source: node.source,
               isOperator: true,
@@ -1175,7 +1175,7 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
             kind: target.kind,
             detail:
               target.kind === "edit-field"
-                ? `set ${target.fieldId} = ${target.newValue}`
+                ? `set ${target.fieldId} to ${target.newValue}`
                 : (target.actionLabel ?? target.summary),
             resolvedAs: "operator-handoff",
             timestamp: target.timestamp,

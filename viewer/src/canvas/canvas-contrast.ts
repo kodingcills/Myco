@@ -14,6 +14,8 @@ export interface CanvasPalette {
   surface2: string;
   surface3: string;
   control: string;
+  /** Pending edges and lineage connectors carry information, so they are UI, not decoration. */
+  borderStrong: string;
   accent: string;
   text: { primary: string; secondary: string; tertiary: string };
   verdict: { verified: string; needsYou: string; failed: string; retired: string };
@@ -68,6 +70,7 @@ export function canvasContrastPairs(p: CanvasPalette): Omit<ContrastRow, "ratio"
   const ui: Array<[string, string]> = [
     ["accent", p.accent],
     ["control", p.control],
+    ["border.strong", p.borderStrong],
     ["verdict.verified", p.verdict.verified],
     ["verdict.needsYou", p.verdict.needsYou],
     ["verdict.failed", p.verdict.failed],

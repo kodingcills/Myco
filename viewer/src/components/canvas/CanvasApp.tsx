@@ -22,10 +22,12 @@ import {
   nodeDimensions,
   renderCanvasWorld,
   type ScreenBox,
+  type StableFitState,
+  stableFitCamera,
 } from "../../canvas/canvas-renderer.ts";
 import { nodeSortOrder, startAutoplayLoop, useCanvasStore } from "../../canvas/canvas-store.ts";
 import { MockStreamPool } from "../../canvas/mock-streams.ts";
-import { deriveRunVerdict } from "../../canvas/run-verdict.ts";
+import { deriveRunVerdict, recoveryLocked } from "../../canvas/run-verdict.ts";
 import type { CanvasNode, NodeOverride, NodeStatus, ZoomLevel } from "../../canvas/types.ts";
 import {
   buildCanvasSnapshot,
@@ -171,6 +173,90 @@ function NeedsYouGlyph({ status }: { status: NodeStatus }) {
   return <Hand aria-hidden="true" className="text-text-primary shrink-0" />;
 }
 
+/**
+ * After the needs-you strip shows a new item, its action ignores activations for this long, so a
+ * double-click, a key repeat or a second Enter aimed at the previous item can never act on the
+ * next one (issue 1111 round 2, B1).
+ */
+export const NEEDS_YOU_GUARD_MS = 500;
+
+function needsYouAction(node: CanvasNode): { label: string; run: () => void } {
+  const store = useCanvasStore.getState();
+  if (node.status === "hold") {
+    return { label: "Approve", run: () => store.resolveHold(node.id, "approved") };
+  }
+  if (node.status === "asks") return { label: "Answer", run: () => store.answerAsk(node.id) };
+  if (node.status === "takeover") {
+    return { label: "Hand back", run: () => store.handBackFixedIt(node.id) };
+  }
+  return { label: "Fork from checkpoint 1", run: () => store.forkFromCp1(node.id) };
+}
+
+/**
+ * One needs-you item. It is keyed by node and status, so every item gets its own button. An
+ * activation counts only when it starts with a pointer-down (or a key-down) on this very button,
+ * after the guard window has passed since the item appeared. After acting, focus moves to the
+ * strip itself, which is a neutral target, so a second Enter does nothing.
+ */
+function NeedsYouItem({
+  node,
+  changedAt,
+  onActed,
+}: {
+  node: CanvasNode;
+  /** When the strip last switched to this item (-Infinity when it was there on load). */
+  changedAt: number;
+  onActed: () => void;
+}) {
+  const pressedRef = useRef(false);
+  const armed = () => performance.now() - changedAt >= NEEDS_YOU_GUARD_MS;
+  const action = needsYouAction(node);
+  return (
+    <div data-canvas-needs-item data-needs-you-node={node.id} className="min-w-0">
+      <NeedsYouGlyph status={node.status} />
+      <button
+        type="button"
+        data-canvas-text-link
+        className="type-body-strong text-text-primary shrink-0"
+        onClick={(e) => useCanvasStore.getState().panToNode(node.id, e.detail === 0)}
+      >
+        {node.name}
+      </button>
+      <span className="type-body text-text-secondary truncate min-w-0">
+        {node.needsYouReason ??
+          (node.status === "hold"
+            ? "wants to overwrite q3-summary.xlsx"
+            : node.status === "asks"
+              ? "asks about merged cells in row 2"
+              : "failed at checkpoint 2")}
+      </span>
+      <button
+        type="button"
+        data-canvas-btn
+        data-primary="true"
+        data-compact="true"
+        data-needs-you-action={node.id}
+        className="type-small shrink-0"
+        onPointerDown={() => {
+          pressedRef.current = armed();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") pressedRef.current = armed() && !e.repeat;
+        }}
+        onClick={() => {
+          const fresh = pressedRef.current;
+          pressedRef.current = false;
+          if (!fresh || !armed()) return;
+          action.run();
+          onActed();
+        }}
+      >
+        {action.label}
+      </button>
+    </div>
+  );
+}
+
 export function CanvasApp() {
   const scenario = useCanvasStore((s) => s.scenario);
   const worstCase = useCanvasStore((s) => s.worstCase);
@@ -264,6 +350,14 @@ export function CanvasApp() {
   // and resize until the operator pans or zooms. Fit turns it back on.
   const autoFitRef = useRef(true);
   const lastFitRequestRef = useRef(-1);
+  const stableFitRef = useRef<StableFitState | null>(null);
+  const lastFitTRef = useRef(0);
+  const lastFitSizeRef = useRef({ w: 0, h: 0 });
+  const needsYouStripRef = useRef<HTMLElement>(null);
+  const needsYouChangeRef = useRef<{ key: string | null; at: number }>({
+    key: null,
+    at: Number.NEGATIVE_INFINITY,
+  });
   const frameTimesRef = useRef<number[]>([]);
   const frozenMotionNowRef = useRef<number | null>(null);
 
@@ -641,7 +735,18 @@ export function CanvasApp() {
         cameraRef.current = { panX: 0, panY: 0, zoom: pendingZoomParamRef.current };
         autoFitRef.current = false;
       } else if (!cameraPanAnimRef.current) {
-        cameraRef.current = computeFitCamera(snapshot, w, h);
+        // Automatic refits keep a stable level for the run; Fit, a resize, a scrub backwards,
+        // a replay and the end of the run start fresh.
+        const s = useCanvasStore.getState();
+        const runEnded = !s.playing && snapshot.timelineT >= TIMELINE_DURATION_SEC;
+        const wentBack = snapshot.timelineT < lastFitTRef.current;
+        const sizeChanged = w !== lastFitSizeRef.current.w || h !== lastFitSizeRef.current.h;
+        if (fitRequested || runEnded || wentBack || sizeChanged) stableFitRef.current = null;
+        const next = stableFitCamera(snapshot, w, h, stableFitRef.current);
+        stableFitRef.current = next.state;
+        cameraRef.current = next.camera;
+        lastFitTRef.current = snapshot.timelineT;
+        lastFitSizeRef.current = { w, h };
       }
       drawFrameNow(performance.now());
     }
@@ -950,7 +1055,7 @@ export function CanvasApp() {
         if (targetId) {
           const n = snapshot.nodes.find((item) => item.id === targetId);
           if (n?.status === "takeover" || n?.takeover?.active) store.handBackFixedIt(targetId);
-          else store.takeOverNode(targetId);
+          else if (n && !recoveryLocked(n)) store.takeOverNode(targetId);
         }
         return;
       }
@@ -1009,6 +1114,8 @@ export function CanvasApp() {
       if (event.key === "Enter" && !store.focusedNodeId) {
         const targetEl = event.target;
         if (targetEl instanceof HTMLElement && targetEl.matches("button, a, input")) return;
+        // Focus parks on the needs-you strip after an action: Enter there does nothing.
+        if (targetEl instanceof HTMLElement && targetEl.closest("[data-canvas-needs-you]")) return;
         event.preventDefault();
         const targetId = store.selectedNodeId ?? snapshot.nodes[0]?.id;
         if (targetId) store.openFocus(targetId, { instant: true });
@@ -1049,7 +1156,7 @@ export function CanvasApp() {
         if (targetId) {
           const n = snapshot.nodes.find((item) => item.id === targetId);
           if (n?.status === "takeover" || n?.takeover?.active) store.handBackFixedIt(targetId);
-          else store.takeOverNode(targetId);
+          else if (n && !recoveryLocked(n)) store.takeOverNode(targetId);
         }
         return;
       }
@@ -1082,6 +1189,19 @@ export function CanvasApp() {
     .map((id) => snapshot.nodes.find((n) => n.id === id))
     .filter((n): n is CanvasNode => Boolean(n));
   const needsYouCount = needsYouNodes.length;
+  // The strip's top item: when it changes, the new item's action waits out the guard window.
+  const needsYouTopKey = needsYouNodes[0]
+    ? `${needsYouNodes[0].id}:${needsYouNodes[0].status}`
+    : "";
+  if (needsYouChangeRef.current.key !== needsYouTopKey) {
+    // Only a swap from one item to another needs the guard. An item that appears in an empty
+    // strip (first render, a deep link, a reload) has no earlier item to be mistaken for.
+    const replacesItem = Boolean(needsYouChangeRef.current.key);
+    needsYouChangeRef.current = {
+      key: needsYouTopKey,
+      at: replacesItem ? performance.now() : Number.NEGATIVE_INFINITY,
+    };
+  }
 
   const pinnedNodeCount = Object.values(savedPositions).filter((p) => p.pinned).length;
   const pinnedGroupCount = Object.values(groupPositions).filter((p) => p.pinned).length;
@@ -1273,79 +1393,16 @@ export function CanvasApp() {
 
       {/* Needs-you strip: one quiet line, one primary action; secondary actions live on the card */}
       {needsYouCount > 0 && needsYouNodes[0] && (
-        <section data-canvas-needs-you aria-label="Needs you">
+        <section data-canvas-needs-you aria-label="Needs you" ref={needsYouStripRef} tabIndex={-1}>
           <span data-needs-you-count className="type-small text-text-secondary shrink-0">
             {needsYouCountText(needsYouCount)}
           </span>
-          {(() => {
-            const top = needsYouNodes[0];
-            return (
-              <div data-canvas-needs-item className="min-w-0">
-                <NeedsYouGlyph status={top.status} />
-                <button
-                  type="button"
-                  data-canvas-text-link
-                  className="type-body-strong text-text-primary shrink-0"
-                  onClick={(e) => useCanvasStore.getState().panToNode(top.id, e.detail === 0)}
-                >
-                  {top.name}
-                </button>
-                <span className="type-body text-text-secondary truncate min-w-0">
-                  {top.needsYouReason ??
-                    (top.status === "hold"
-                      ? "wants to overwrite q3-summary.xlsx"
-                      : top.status === "asks"
-                        ? "asks about merged cells in row 2"
-                        : "failed at checkpoint 2")}
-                </span>
-                {top.status === "hold" ? (
-                  <button
-                    type="button"
-                    data-canvas-btn
-                    data-primary="true"
-                    data-compact="true"
-                    className="type-small shrink-0"
-                    onClick={() => useCanvasStore.getState().resolveHold(top.id, "approved")}
-                  >
-                    Approve
-                  </button>
-                ) : top.status === "asks" ? (
-                  <button
-                    type="button"
-                    data-canvas-btn
-                    data-primary="true"
-                    data-compact="true"
-                    className="type-small shrink-0"
-                    onClick={() => useCanvasStore.getState().answerAsk(top.id)}
-                  >
-                    Answer
-                  </button>
-                ) : top.status === "takeover" ? (
-                  <button
-                    type="button"
-                    data-canvas-btn
-                    data-primary="true"
-                    data-compact="true"
-                    className="type-small shrink-0"
-                    onClick={() => useCanvasStore.getState().handBackFixedIt(top.id)}
-                  >
-                    Hand back
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    data-canvas-btn
-                    data-primary="true"
-                    data-compact="true"
-                    className="type-small shrink-0"
-                    onClick={() => useCanvasStore.getState().forkFromCp1(top.id)}
-                  >
-                    Fork from checkpoint 1
-                  </button>
-                )}
-              </div>
-            );
-          })()}
+          <NeedsYouItem
+            key={needsYouTopKey}
+            node={needsYouNodes[0]}
+            changedAt={needsYouChangeRef.current.at}
+            onActed={() => needsYouStripRef.current?.focus({ preventScroll: true })}
+          />
           {needsYouCount > 1 && (
             <button
               type="button"

@@ -977,6 +977,11 @@
   flex: none;
 }
 
+/* After a strip action, focus parks on the strip itself (a neutral target, never a button). */
+[data-canvas-needs-you]:focus {
+  outline: none;
+}
+
 [data-needs-you-count] {
   font-weight: 500;
 }

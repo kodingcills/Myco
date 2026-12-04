@@ -394,6 +394,50 @@ export function computeFitCamera(
   return center(Math.max(0.1, zoom));
 }
 
+/** The level and zoom the automatic fit has settled on during the current run. */
+export interface StableFitState {
+  level: "card" | "group";
+  zoom: number;
+}
+
+/**
+ * Automatic refits while a run plays, without thrashing (issue 1111 round 2, UX concern 1).
+ * Starting from the plain fit, the level only ever moves from Card to Group, never back, and
+ * once in Group the zoom only shrinks, and only when the graph would no longer fit at the
+ * current zoom. Every node stays in view. The caller resets the state (passes `null`) on an
+ * explicit Fit, a resize, a scrub backwards or a replay, and when the run has ended.
+ */
+export function stableFitCamera(
+  snapshot: CanvasSnapshot,
+  viewW: number,
+  viewH: number,
+  prev: StableFitState | null,
+): { camera: CameraState; state: StableFitState } {
+  const fresh = computeFitCamera(snapshot, viewW, viewH);
+  const freshLevel: StableFitState["level"] = fresh.zoom >= 1 ? "card" : "group";
+  if (!prev || snapshot.scenario === "scale" || (prev.level === "card" && freshLevel === "card")) {
+    return { camera: fresh, state: { level: freshLevel, zoom: fresh.zoom } };
+  }
+  if (prev.level === "card") {
+    // The graph outgrew the window: drop to Group once, for the rest of the run.
+    return { camera: fresh, state: { level: "group", zoom: fresh.zoom } };
+  }
+  const { minX, minY, maxX, maxY } = computeGraphBounds(snapshot);
+  const contentW = Math.max(1, maxX - minX);
+  const contentH = Math.max(1, maxY - minY);
+  const stillFits =
+    contentW * prev.zoom + FIT_MIN_PAD * 2 <= viewW &&
+    contentH * prev.zoom + FIT_MIN_PAD * 2 <= viewH;
+  const groupFreshZoom = Math.min(fresh.zoom, FIT_GROUP_MAX_ZOOM);
+  const zoom = stillFits ? prev.zoom : Math.min(prev.zoom, groupFreshZoom);
+  const camera: CameraState = {
+    panX: Math.round((viewW - contentW * zoom) / 2 - minX * zoom),
+    panY: Math.round((viewH - contentH * zoom) / 2 - minY * zoom),
+    zoom,
+  };
+  return { camera, state: { level: "group", zoom } };
+}
+
 export function countVisibleNodes(
   snapshot: CanvasSnapshot,
   camera: CameraState,
@@ -485,7 +529,7 @@ export function renderCanvasWorld(params: {
   const zoomLevel: ZoomLevel =
     focusedNodeId || camera.zoom >= 1.5 ? "focus" : camera.zoom < 1.0 ? "group" : "card";
 
-  // 1. Dot grid: 1px dots in #191C21 every 24 world px, hidden below zoom 0.5, never under Focus panel
+  // 1. Dot grid: 1px dots in canvas.gridDot every 24 world px, hidden below zoom 0.5, never under Focus panel
   if (camera.zoom >= 0.5) {
     const step = 24 * camera.zoom;
     const startX = ((camera.panX % step) + step) % step;

@@ -176,12 +176,9 @@ function settleSoylentGate(at = SOYLENT_GATE_SEC + 1) {
   const restoreT = store.timelineT;
   store.setTimelineT(at - 0.05);
   store.answerAsk("extract-soylent");
-  const seq = useCanvasStore.getState().playbackEventSeq + 1;
-  useCanvasStore.setState({
-    playbackEventSeq: seq,
-    soylentGateVerifiedAt: at,
-    soylentGateVerifiedSeq: seq,
-  });
+  // One genuine forward playback tick records soylent's gate through the store's own rules.
+  store.advancePlayback(at, true);
+  expect(useCanvasStore.getState().soylentGateVerifiedAt).toBe(at);
   useCanvasStore.getState().setTimelineT(restoreT);
 }
 
@@ -395,7 +392,9 @@ test("operator decisions (Approve, Reject, I'll do it, Hand back) NEVER set or o
   );
   const approvedMerge = afterApprove.nodes.find((n) => n.id === "merge")!;
   expect(approvedMerge.hold?.resolution).toBe("approved");
-  expect(approvedMerge.status).toBe("running");
+  // Soylent still asks, so the approved merge waits and says why (round 2, UX concern 3).
+  expect(approvedMerge.status).toBe("queued");
+  expect(approvedMerge.queuedReason).toBe("waits for extract soylent to be answered");
   expect(approvedMerge.status).not.toBe("verified");
   expect(approvedMerge.verdictLabel).toBeUndefined();
 
@@ -464,7 +463,9 @@ test("operator decisions (Approve, Reject, I'll do it, Hand back) NEVER set or o
   );
   const handedBackMerge = afterMergeHandBack.nodes.find((n) => n.id === "merge")!;
   expect(handedBackMerge.takeover).toMatchObject({ active: false, resolvedAs: "fixed-it" });
-  expect(handedBackMerge.status).toBe("running");
+  // Soylent still asks, so the handed-back merge waits for it (round 2, UX concern 3).
+  expect(handedBackMerge.status).toBe("queued");
+  expect(handedBackMerge.queuedReason).toBe("waits for extract soylent to be answered");
   expect(handedBackMerge.verdictLabel).toBeUndefined();
 
   // Standalone hand-back on merge at fixed t=68 also preserves its verdict.
@@ -481,7 +482,8 @@ test("operator decisions (Approve, Reject, I'll do it, Hand back) NEVER set or o
   );
   const standaloneMerge = afterStandaloneHandBack.nodes.find((n) => n.id === "merge")!;
   expect(standaloneMerge.takeover).toMatchObject({ active: false, resolvedAs: "fixed-it" });
-  expect(standaloneMerge.status).toBe("running");
+  expect(standaloneMerge.status).toBe("queued");
+  expect(standaloneMerge.queuedReason).toBe("waits for extract soylent to be answered");
   expect(standaloneMerge.verdictLabel).toBeUndefined();
 
   // Hand back on initech takeover at fixed t=30 returns to running — never sets Verified

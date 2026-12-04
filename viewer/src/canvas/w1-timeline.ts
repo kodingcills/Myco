@@ -1,5 +1,5 @@
 import tokens from "../../../docs/design/tokens.json";
-import { hasOpenAsk, isRetired } from "./run-verdict.ts";
+import { finalCheckMayVerify, hasOpenAsk, isRetired } from "./run-verdict.ts";
 import type {
   CanvasEdge,
   CanvasNode,
@@ -637,7 +637,7 @@ function buildSupplierActions(
       id: `${spec.name}-a2`,
       atSec: s + 3,
       timeOffset: formatTimeOffset(s + 3),
-      label: "read A3..E12",
+      label: "read cells A3 to E12",
       policy: "allow",
       source: activeSource,
     },
@@ -645,7 +645,7 @@ function buildSupplierActions(
       id: `${spec.name}-a3`,
       atSec: s + 6,
       timeOffset: formatTimeOffset(s + 6),
-      label: `set C9 = ${spec.unitPrice}`,
+      label: `set cell C9 to ${spec.unitPrice}`,
       policy: "allow",
       source: activeSource,
     },
@@ -1176,10 +1176,10 @@ export function buildW1Snapshot(
           ? {
               x: 0.62,
               y: 0.48,
-              actionLabel: `setValue C9 = ${spec.unitPrice}`,
+              actionLabel: `set cell C9 to ${spec.unitPrice}`,
               waypoints: [
                 { x: 0.25, y: 0.35, label: "focus sheet Q3_Prices" },
-                { x: 0.62, y: 0.48, label: `setValue C9 = ${spec.unitPrice}` },
+                { x: 0.62, y: 0.48, label: `set cell C9 to ${spec.unitPrice}` },
                 { x: 0.78, y: 0.48, label: `read D9 (${spec.avgPrice})` },
                 { x: 0.14, y: 0.18, label: "keyPress ctrl+s" },
               ],
@@ -1240,7 +1240,7 @@ export function buildW1Snapshot(
                 id: "globex2-a2",
                 atSec: 23,
                 timeOffset: formatTimeOffset(23),
-                label: "set C9 = 4.10",
+                label: "set cell C9 to 4.10",
                 policy: "allow",
                 source: "app-api",
               },
@@ -1279,7 +1279,7 @@ export function buildW1Snapshot(
                 actionLabel: "set cell C9 to 4.10",
                 waypoints: [
                   { x: 0.34, y: 0.4, label: "restore checkpoint 1" },
-                  { x: 0.54, y: 0.52, label: "setValue C9 = 4.10" },
+                  { x: 0.54, y: 0.52, label: "set cell C9 to 4.10" },
                   { x: 0.14, y: 0.18, label: "keyPress ctrl+s" },
                 ],
               }
@@ -1361,7 +1361,7 @@ export function buildW1Snapshot(
                 id: "umbrella-f1-a3",
                 atSec: 40,
                 timeOffset: formatTimeOffset(40),
-                label: "set C9 = 8.25",
+                label: "set cell C9 to 8.25",
                 policy: "allow",
                 source: "app-api",
               },
@@ -1612,7 +1612,7 @@ export function buildW1Snapshot(
           id: "stark-long-80",
           atSec: 12,
           timeOffset: "+12.0s",
-          label: "setCell C9 = 1,284,906.55 in northwind-industries-holdings-price-list-final-v7.x",
+          label: "set cell C9 to 1,284,906.55 in northwind-industries-holdings-price-list-final-v7",
           policy: "allow",
           source: "app-api",
         },
@@ -1705,6 +1705,17 @@ export function buildW1Snapshot(
       !upstreamGatePoints.every((p) => isStrictlyAfterCausalPoint(mergeGateAt, mergeGateSeq, p)))
   ) {
     mergeNode = withoutVerdict(mergeNode);
+  }
+
+  // Approved but blocked by an open question upstream: merge says what it waits for instead of
+  // reading "Running" (round 2, UX concern 3). It is waiting, so it shows as Queued with a reason.
+  const askingUpstream = upstreamNodes.filter(hasOpenAsk);
+  if (mergeResumed && mergeNode.status === "running" && askingUpstream.length > 0) {
+    mergeNode = {
+      ...mergeNode,
+      status: "queued",
+      queuedReason: `waits for ${askingUpstream.map((n) => n.name).join(", ")} to be answered`,
+    };
   }
 
   // Layer 3: final check (starts once merge is verified; verifies ONLY from its own gate event
@@ -1817,7 +1828,7 @@ export function buildW1Snapshot(
   );
 
   // Final check never reads Verified while any node in the run still has an open question.
-  if (finalNode.status === "verified" && [...upstreamNodes, mergeNode].some(hasOpenAsk)) {
+  if (finalNode.status === "verified" && !finalCheckMayVerify([...upstreamNodes, mergeNode])) {
     finalNode = withoutVerdict(finalNode);
   }
 
@@ -2180,7 +2191,7 @@ export function buildScaleSnapshot(
                 id: `${id}-a2`,
                 atSec: 11,
                 timeOffset: "+11.4s",
-                label: `set C9 = ${price}`,
+                label: `set cell C9 to ${price}`,
                 policy: "allow",
                 source,
               },
@@ -2208,10 +2219,10 @@ export function buildScaleSnapshot(
             ? {
                 x: 0.35 + ((i * 7) % 40) / 100,
                 y: 0.4 + ((i * 11) % 30) / 100,
-                actionLabel: `setValue C9 = ${price}`,
+                actionLabel: `set cell C9 to ${price}`,
                 waypoints: [
                   { x: 0.28, y: 0.38, label: "select cell C9" },
-                  { x: 0.62, y: 0.48, label: `setValue C9 = ${price}` },
+                  { x: 0.62, y: 0.48, label: `set cell C9 to ${price}` },
                   { x: 0.16, y: 0.2, label: "keyPress ctrl+s" },
                 ],
               }

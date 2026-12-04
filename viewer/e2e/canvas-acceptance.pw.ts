@@ -125,6 +125,152 @@ test("trust bug: Play from 0:00, Fork from checkpoint 1 at 0:30, Approve at 0:50
   await context.close();
 });
 
+/**
+ * Round 2, B1: the strip shows merge's Approve on top and soylent's Answer next. A double
+ * activation aimed at Approve must never answer soylent. Approve at the hold resumes playback,
+ * so the run plays to 1:00 and must stop there NOT Verified, with soylent still asking.
+ */
+async function expectDoubleApproveLeavesSoylentOpen(page: Page, label: string) {
+  await waitForStop(page, 60, 30_000);
+  const end = await state(page);
+  expect(end.nodeStatuses["extract-soylent"], label).toBe("asks");
+  expect(end.soylentGateVerifiedAt, label).toBeUndefined();
+  expect(end.nodeStatuses.merge, label).not.toBe("verified");
+  expect(end.nodeStatuses["final-check"], label).not.toBe("verified");
+  const runState = page.locator("[data-canvas-header] [data-run-state]");
+  await expect(runState, label).toHaveAttribute("data-run-state", "needs-you");
+  // The strip still offers soylent's Answer: the question was never answered.
+  await expect(
+    page.locator("[data-canvas-needs-you]").getByRole("button", { name: "Answer" }),
+    label,
+  ).toBeVisible();
+}
+
+for (const width of [1440, 1024] as const) {
+  test(`B1 keyboard: Enter twice on the strip's Approve never answers soylent (${width})`, async ({
+    browser,
+  }) => {
+    test.setTimeout(90_000);
+    const { context, page, offline } = await newPage(browser, width);
+    await openCanvas(page, "t=50&fork=1");
+    const strip = page.locator("[data-canvas-needs-you]");
+    const approve = strip.getByRole("button", { name: "Approve" });
+    await expect(approve).toBeVisible();
+    await approve.focus();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
+    // Focus parked on the strip itself, never on the next item's button.
+    const active = await page.evaluate(() => {
+      const el = document.activeElement as HTMLElement | null;
+      return { tag: el?.tagName, strip: el?.hasAttribute("data-canvas-needs-you") };
+    });
+    expect(active).toEqual({ tag: "SECTION", strip: true });
+    await page.keyboard.press("Enter");
+    await expectDoubleApproveLeavesSoylentOpen(page, `keyboard ${width}`);
+    offline();
+    await context.close();
+  });
+
+  test(`B1 mouse: double-click at the right side of the strip's Approve never answers soylent (${width})`, async ({
+    browser,
+  }) => {
+    test.setTimeout(90_000);
+    const { context, page, offline } = await newPage(browser, width);
+    await openCanvas(page, "t=50&fork=1");
+    const approve = page
+      .locator("[data-canvas-needs-you]")
+      .getByRole("button", { name: "Approve" });
+    const box = (await approve.boundingBox())!;
+    // The second click of the double-click lands where soylent's Answer now sits.
+    await page.mouse.dblclick(box.x + box.width * 0.8, box.y + box.height / 2);
+    await expectDoubleApproveLeavesSoylentOpen(page, `mouse ${width}`);
+    offline();
+    await context.close();
+  });
+}
+
+test("B1 control: after the guard window a deliberate click on Answer still works", async ({
+  browser,
+}) => {
+  test.setTimeout(90_000);
+  const { context, page, offline } = await newPage(browser, 1440);
+  await openCanvas(page, "t=50&fork=1");
+  const strip = page.locator("[data-canvas-needs-you]");
+  await strip.getByRole("button", { name: "Approve" }).click();
+  await page.waitForTimeout(700);
+  await strip.getByRole("button", { name: "Answer" }).click();
+  await expect
+    .poll(async () => (await state(page)).soylentGateVerifiedAt !== undefined, { timeout: 15_000 })
+    .toBe(true);
+  offline();
+  await context.close();
+});
+
+test("B2: while a retry or fork runs, Focus, keyboard T and the command menu offer no Take over or Fork", async ({
+  browser,
+}) => {
+  const { context, page, offline } = await newPage(browser, 1440);
+  const mod = process.platform === "darwin" ? "Meta" : "Control";
+
+  // globex failed at t=24 while its automatic retry globex·2 runs.
+  await openCanvas(page, "t=24&focus=extract-globex");
+  const focus = page.getByRole("region", { name: "Focus view: extract globex" });
+  await expect(focus).toBeVisible();
+  await expect(focus.locator("[data-replacement-running]")).toContainText("globex·2 is running");
+  await expect(focus.getByRole("button", { name: /Take over/ })).toHaveCount(0);
+  await expect(focus.getByRole("button", { name: /Fork from checkpoint 1/ })).toHaveCount(0);
+  await expect(focus.getByRole("button", { name: /Retry from checkpoint 1/ })).toHaveCount(0);
+
+  // Keyboard T and its Cmd/Ctrl+Shift+T twin leave the failed node alone.
+  await page.keyboard.press("t");
+  await page.keyboard.press(`${mod}+Shift+T`);
+  await settle(page);
+  expect((await state(page)).nodeStatuses["extract-globex"]).toBe("failed");
+  await page.keyboard.press("Escape");
+  await openCanvas(page, "t=24&sel=extract-globex");
+  await page.locator("[data-canvas-stage]").focus();
+  await page.keyboard.press("t");
+  await settle(page);
+  expect((await state(page)).nodeStatuses["extract-globex"]).toBe("failed");
+
+  // Command menu: no second fork of the umbrella while umbrella·f1 runs.
+  await openCanvas(page, "t=35&fork=1");
+  expect((await state(page)).nodeStatuses["extract-umbrella-f1"]).not.toBe("verified");
+  await page.keyboard.press(`${mod}+k`);
+  const menu = page.getByRole("dialog", { name: "Command menu" });
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole("option", { name: /Fork extract umbrella/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  // Control: with the umbrella failed and no fork yet (0:30), the menu does offer the fork.
+  await openCanvas(page, "t=30");
+  await page.keyboard.press(`${mod}+k`);
+  await expect(
+    page.getByRole("dialog", { name: "Command menu" }).getByRole("option", {
+      name: /Fork extract umbrella/,
+    }),
+  ).toHaveCount(1);
+  offline();
+  await context.close();
+});
+
+test("UX 3: an approved merge blocked by soylent's open question says it waits for the answer", async ({
+  browser,
+}) => {
+  const { context, page, offline } = await newPage(browser, 1440);
+  await openCanvas(page, "t=50&fork=1");
+  await page.locator("[data-canvas-needs-you]").getByRole("button", { name: "Approve" }).click();
+  await page.locator("[data-canvas-status]").getByRole("button", { name: "Pause demo" }).click();
+  await page.evaluate(() => window.__MYCO_CANVAS__!.setTimelineT(55, false));
+  await settle(page);
+  expect((await state(page)).nodeStatuses.merge).toBe("queued");
+  await page.evaluate(() => window.__MYCO_CANVAS__!.openFocusWithOrigin("merge"));
+  const mergeFocus = page.getByRole("region", { name: "Focus view: merge" });
+  await expect(mergeFocus).toContainText("waits for extract soylent to be answered");
+  offline();
+  await context.close();
+});
+
 test("fit to window: every node is in view at t=20 and at the end, at 1024, 1280 and 1440", async ({
   browser,
 }) => {

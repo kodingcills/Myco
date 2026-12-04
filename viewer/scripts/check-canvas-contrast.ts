@@ -10,6 +10,7 @@ const rows = checkCanvasContrast({
   surface2: c.surface2,
   surface3: c.surface3,
   control: c.control,
+  borderStrong: c.border.strong,
   accent: c.accent,
   text: c.text,
   verdict: c.verdict,

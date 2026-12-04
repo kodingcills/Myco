@@ -18,6 +18,7 @@ import { statusStyleFor } from "../../canvas/canvas-renderer.ts";
 import { useCanvasStore } from "../../canvas/canvas-store.ts";
 import { type MorphHandle, runFocusEnterMorph } from "../../canvas/focus-morph.ts";
 import { drawSpreadsheetMockFrame } from "../../canvas/mock-streams.ts";
+import { recoveryLocked } from "../../canvas/run-verdict.ts";
 import type { CanvasNode, ElementTreeNode, NodeStatus } from "../../canvas/types.ts";
 import {
   desktopLabel,
@@ -300,6 +301,11 @@ export function CanvasFocusView({
                   <StateGlyph status={node.status} />
                   {st.word}
                 </span>
+                {node.status === "queued" && node.queuedReason && (
+                  <span data-focus-waiting className="type-small text-text-secondary shrink-0">
+                    {node.queuedReason}
+                  </span>
+                )}
                 <span className="type-small text-text-secondary shrink-0">{node.appName}</span>
                 <span
                   className="type-data truncate min-w-0"
@@ -337,7 +343,7 @@ export function CanvasFocusView({
                   >
                     Hand back
                   </button>
-                ) : (
+                ) : recoveryLocked(node) ? null : (
                   <button
                     type="button"
                     data-canvas-btn
@@ -347,14 +353,16 @@ export function CanvasFocusView({
                     Take over <kbd data-canvas-kbd>⌘⇧T</kbd>
                   </button>
                 )}
-                <button
-                  type="button"
-                  data-canvas-btn
-                  className="type-small"
-                  onClick={() => forkFromCp1(node.id)}
-                >
-                  Fork from checkpoint 1
-                </button>
+                {!recoveryLocked(node) && (
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    className="type-small"
+                    onClick={() => forkFromCp1(node.id)}
+                  >
+                    Fork from checkpoint 1
+                  </button>
+                )}
                 {node.pixelTarget && (
                   <button
                     type="button"
