@@ -556,10 +556,12 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
   trial, and passes it as `--myco_model_route`, which the runner patch requires. It starts the
   runner once and nothing else.
 - **The route file is bound into the run stamp (#1103).** The stamp records the route file's
-  SHA-256 (`routeSha256`). `gradeR1Run`, and so `check`, refuse a stamp without it
-  (`RUN_STAMP_NO_ROUTE`), a run whose route file is gone (`ROUTE_FILE_MISSING`), and one whose
-  route file differs from the stamped digest (`ROUTE_FILE_MODIFIED`), such as one edited after
-  launch.
+  SHA-256 (`routeSha256`). `gradeR1Run` and the plumbing `check` refuse a stamp without the
+  digest (`RUN_STAMP_NO_ROUTE`), a missing route file (`ROUTE_FILE_MISSING`), or a digest
+  mismatch (`ROUTE_FILE_MODIFIED`). They hash the bytes from an open descriptor for a regular
+  file with exactly one link. A symlink, hard link, directory, other non-regular file, or
+  unreadable route file returns `ROUTE_FILE_INVALID` (#1123). Links are refused even when their
+  bytes match the stamped digest.
 - **The operator command (#1097)** is `scripts/r1-launch.ts`. It only parses its options and
   calls `launchR1Trial`. Missing option values produce usage and exit 2 before staging or
   starting the runner. Launcher refusals keep their codes. The plumbing trial is `--task
