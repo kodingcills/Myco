@@ -110,8 +110,9 @@ import {
  *    getter (3 x 60 s with 5 s pauses): 250 s;
  *  - shutting the desktop down (one docker call, 120 s).
  * That is 1270 s; the allowance rounds it up. A runner still running at the bound is sent SIGTERM
- * (the runner's own shutdown: it closes its desktops) and reported as `RUNNER_TIMED_OUT_EXIT`:
- * the trial has no result, a harness fault, never an agent outcome.
+ * (the runner's own shutdown: it closes its desktops), then SIGKILL with its process group after
+ * a short grace (scripts/r1-launch.ts `spawnRunner`), and reported as `RUNNER_TIMED_OUT_EXIT`
+ * whatever it exits with: the trial has no result, a harness fault, never an agent outcome.
  */
 export const TRIAL_OVERHEAD_S = 1500;
 /** The exit code a runner stopped at the trial's bound is reported with (coreutils' timeout's). */

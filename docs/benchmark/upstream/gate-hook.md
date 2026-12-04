@@ -533,8 +533,14 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
     check in flight, the evaluator, shutdown) had no bound, and the launcher started the
     runner with none, so a stuck trial ran on until someone stopped it. The launcher now gives
     the runner the task clock plus `TRIAL_OVERHEAD_S` (1500 s, the documented worst cases
-    summed in `launch.ts`); `scripts/r1-launch.ts` sends a runner still running then SIGTERM
-    and reports `RUNNER_TIMED_OUT` (exit 124): a harness fault with no result.
+    summed in `launch.ts`). The bound is hard (round 2): `scripts/r1-launch.ts` starts the
+    runner in its own process group through `scripts/r1-runner-bound.mjs`, sends a runner
+    still running at the bound SIGTERM (OSWorld's handler closes its desktops), and sends
+    SIGKILL to the whole group a grace later (a tenth of the bound, at least 1 s, at most
+    30 s), so a runner that ignores SIGTERM or hangs in its shutdown cannot outlive the bound by
+    more than the grace. A runner stopped at the bound is reported as `RUNNER_TIMED_OUT`
+    (exit 124) whatever it exits with (OSWorld's handler exits 0): a harness fault with no
+    result.
 - **Wired into the pinned runner** by the patch above. The patched runner's digest is
   re-pinned from a fresh clone at the pin, and the pre-registration names the route as the
   runner's agent.

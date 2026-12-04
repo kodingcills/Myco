@@ -36,6 +36,7 @@ import {
   parseR1LaunchArgs,
   R1_ROUTE_MODULES,
   REPO_ROOT,
+  runnerKillGraceS,
   runR1LaunchCli,
   spawnRunner,
 } from "../../scripts/r1-launch.ts";
@@ -403,6 +404,45 @@ describe("#1122: the real runner start is bounded", () => {
   it("a runner that ends within its bound keeps its own exit code", () => {
     expect(spawnRunner(inv("sh", ["-c", "exit 3"], 30))).toBe(3);
     expect(spawnRunner(inv("true", [], 30))).toBe(0);
+  });
+
+  it("round 2, B3: the bound is hard: a runner that ignores SIGTERM is killed (SIGKILL, with its process group) a short grace after the bound, and reported as RUNNER_TIMED_OUT_EXIT", () => {
+    const dir = mkdtempSync(join(tmpdir(), "r1-bound-"));
+    const t0 = Date.now();
+    // The child sleep inherits the ignored SIGTERM, so only the group's SIGKILL ends either.
+    const code = spawnRunner(
+      inv("sh", ["-c", `trap '' TERM; sleep 8 & echo $! > ${dir}/sleep.pid; wait; sleep 8`], 0.5),
+    );
+    const elapsed = Date.now() - t0;
+    expect(code).toBe(RUNNER_TIMED_OUT_EXIT);
+    // 0.5 s bound plus the 1 s grace, not the 8 s the runner would take.
+    expect(elapsed).toBeLessThan(3_000);
+    expect(elapsed).toBeGreaterThanOrEqual(1_400);
+    // Its background child went with it (the whole group was killed).
+    const pid = Number(readFileSync(join(dir, "sleep.pid"), "utf8"));
+    expect(pid).toBeGreaterThan(0);
+    // Gone, or a zombie its new parent has not reaped yet: it no longer runs.
+    const state = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+    expect(state.stdout.trim().replace(/^Z.*/, "")).toBe("");
+  }, 20_000);
+
+  it("round 2, B4: a runner stopped at the bound that then exits 0 by itself (as OSWorld's SIGTERM handler does) is still reported as RUNNER_TIMED_OUT_EXIT, never its own exit code", () => {
+    const dir = mkdtempSync(join(tmpdir(), "r1-bound-"));
+    const t0 = Date.now();
+    const code = spawnRunner(
+      inv("sh", ["-c", `trap 'echo stopped > ${dir}/marker; exit 0' TERM; sleep 8 & wait`], 0.5),
+    );
+    const elapsed = Date.now() - t0;
+    expect(code).toBe(RUNNER_TIMED_OUT_EXIT);
+    // It really ran its own handler and exited 0 at the SIGTERM, before any SIGKILL.
+    expect(readFileSync(join(dir, "marker"), "utf8")).toBe("stopped\n");
+    expect(elapsed).toBeLessThan(1_400);
+  }, 20_000);
+
+  it("round 2, B3: the grace is a tenth of the bound, at least 1 s and at most 30 s", () => {
+    expect(runnerKillGraceS(0.5)).toBe(1);
+    expect(runnerKillGraceS(100)).toBe(10);
+    expect(runnerKillGraceS(1800 + 1500)).toBe(30);
   });
 });
 
