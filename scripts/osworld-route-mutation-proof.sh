@@ -118,10 +118,12 @@ run_mutant F1-wrong-run-id-answered-with-a-code "$A" '                conn.close
                 continue
             arguments' "$TC"
 run_mutant F2-V1-adapter-tool-check-dropped "$A" '                    or request.get("tool") not in TOOL_NAMES):' '                    ):' "$TC"
-run_mutant F3-no-screenshot-answered-with-a-code "$A" '                if shot is None:
-                    conn.close()
-                    raise HarnessFault("NO_SCREENSHOT")
-                session.reply(conn, tool_result([shot]))' '                session.reply(conn, tool_result([shot]) if shot else code_result("NO_SCREENSHOT"))' "$TC"
+# #1122 moved the screenshot call's reply below the task-clock check (`is_shot`); same guard.
+run_mutant F3-no-screenshot-answered-with-a-code "$A" '            if is_shot and shot is None:
+                conn.close()
+                raise HarnessFault("NO_SCREENSHOT")' '            if is_shot and shot is None:
+                session.reply(conn, code_result("NO_SCREENSHOT"))
+                continue' "$TC"
 run_mutant F4-action-reply-without-screenshot-goes-on "$A" '            if shot is None:
                 conn.close()
                 raise HarnessFault("NO_SCREENSHOT")
