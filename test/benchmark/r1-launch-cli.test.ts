@@ -395,8 +395,9 @@ describe("#1122: the real runner start is bounded", () => {
 
   it("a runner still running at timeoutS is stopped (SIGTERM) and reported as RUNNER_TIMED_OUT_EXIT", () => {
     const t0 = Date.now();
-    expect(spawnRunner(inv("sleep", ["30"], 0.5))).toBe(RUNNER_TIMED_OUT_EXIT);
-    expect(Date.now() - t0).toBeLessThan(10_000);
+    // Shorter than the test's own timeout, so an unbounded start fails by assertion (exit 0).
+    expect(spawnRunner(inv("sleep", ["3"], 0.5))).toBe(RUNNER_TIMED_OUT_EXIT);
+    expect(Date.now() - t0).toBeLessThan(2_500);
   });
 
   it("a runner that ends within its bound keeps its own exit code", () => {
