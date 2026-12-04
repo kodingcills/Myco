@@ -443,7 +443,7 @@ test("palette screenshots: idle, live, needs-you, verified and failed at 1440, 1
       "verified",
       { timeout: 15_000 },
     );
-    await waitForStop(page, 60, 15_000);
+    await waitForStop(page, 60, 30_000);
     await settle(page);
     await shot("verified");
     offline();

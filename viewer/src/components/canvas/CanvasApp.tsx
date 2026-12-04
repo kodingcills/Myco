@@ -195,21 +195,21 @@ function needsYouAction(node: CanvasNode): { label: string; run: () => void } {
 /**
  * One needs-you item. It is keyed by node and status, so every item gets its own button. An
  * activation counts only when it starts with a pointer-down (or a key-down) on this very button,
- * after the guard window has passed since the item appeared. After acting, focus moves to the
- * strip itself, which is a neutral target, so a second Enter does nothing.
+ * after the guard window has passed since the last strip action. After acting, focus moves to
+ * the strip itself, which is a neutral target, so a second Enter does nothing.
  */
 function NeedsYouItem({
   node,
-  changedAt,
+  lastActionAtRef,
   onActed,
 }: {
   node: CanvasNode;
-  /** When the strip last switched to this item (-Infinity when it was there on load). */
-  changedAt: number;
+  /** When the operator last acted on any strip item. */
+  lastActionAtRef: { current: number };
   onActed: () => void;
 }) {
   const pressedRef = useRef(false);
-  const armed = () => performance.now() - changedAt >= NEEDS_YOU_GUARD_MS;
+  const armed = () => performance.now() - lastActionAtRef.current >= NEEDS_YOU_GUARD_MS;
   const action = needsYouAction(node);
   return (
     <div data-canvas-needs-item data-needs-you-node={node.id} className="min-w-0">
@@ -354,10 +354,10 @@ export function CanvasApp() {
   const lastFitTRef = useRef(0);
   const lastFitSizeRef = useRef({ w: 0, h: 0 });
   const needsYouStripRef = useRef<HTMLElement>(null);
-  const needsYouChangeRef = useRef<{ key: string | null; at: number }>({
-    key: null,
-    at: Number.NEGATIVE_INFINITY,
-  });
+  // When the operator last acted on the strip. The next item's action ignores activations for
+  // the guard window after that, so the rest of a double-click or a repeated key that was aimed
+  // at the item just acted on can never act on the item that replaced it.
+  const lastStripActionAtRef = useRef(Number.NEGATIVE_INFINITY);
   const frameTimesRef = useRef<number[]>([]);
   const frozenMotionNowRef = useRef<number | null>(null);
 
@@ -735,13 +735,12 @@ export function CanvasApp() {
         cameraRef.current = { panX: 0, panY: 0, zoom: pendingZoomParamRef.current };
         autoFitRef.current = false;
       } else if (!cameraPanAnimRef.current) {
-        // Automatic refits keep a stable level for the run; Fit, a resize, a scrub backwards,
-        // a replay and the end of the run start fresh.
-        const s = useCanvasStore.getState();
-        const runEnded = !s.playing && snapshot.timelineT >= TIMELINE_DURATION_SEC;
+        // Automatic refits keep a stable level while the run plays; Fit, a resize, a scrub
+        // backwards, a replay, a pause (the 0:30 and 0:50 holds) and the end start fresh.
+        const paused = !useCanvasStore.getState().playing;
         const wentBack = snapshot.timelineT < lastFitTRef.current;
         const sizeChanged = w !== lastFitSizeRef.current.w || h !== lastFitSizeRef.current.h;
-        if (fitRequested || runEnded || wentBack || sizeChanged) stableFitRef.current = null;
+        if (fitRequested || paused || wentBack || sizeChanged) stableFitRef.current = null;
         const next = stableFitCamera(snapshot, w, h, stableFitRef.current);
         stableFitRef.current = next.state;
         cameraRef.current = next.camera;
@@ -1189,19 +1188,10 @@ export function CanvasApp() {
     .map((id) => snapshot.nodes.find((n) => n.id === id))
     .filter((n): n is CanvasNode => Boolean(n));
   const needsYouCount = needsYouNodes.length;
-  // The strip's top item: when it changes, the new item's action waits out the guard window.
+  // Each strip item is its own keyed element (node and status).
   const needsYouTopKey = needsYouNodes[0]
     ? `${needsYouNodes[0].id}:${needsYouNodes[0].status}`
     : "";
-  if (needsYouChangeRef.current.key !== needsYouTopKey) {
-    // Only a swap from one item to another needs the guard. An item that appears in an empty
-    // strip (first render, a deep link, a reload) has no earlier item to be mistaken for.
-    const replacesItem = Boolean(needsYouChangeRef.current.key);
-    needsYouChangeRef.current = {
-      key: needsYouTopKey,
-      at: replacesItem ? performance.now() : Number.NEGATIVE_INFINITY,
-    };
-  }
 
   const pinnedNodeCount = Object.values(savedPositions).filter((p) => p.pinned).length;
   const pinnedGroupCount = Object.values(groupPositions).filter((p) => p.pinned).length;
@@ -1400,8 +1390,11 @@ export function CanvasApp() {
           <NeedsYouItem
             key={needsYouTopKey}
             node={needsYouNodes[0]}
-            changedAt={needsYouChangeRef.current.at}
-            onActed={() => needsYouStripRef.current?.focus({ preventScroll: true })}
+            lastActionAtRef={lastStripActionAtRef}
+            onActed={() => {
+              lastStripActionAtRef.current = performance.now();
+              needsYouStripRef.current?.focus({ preventScroll: true });
+            }}
           />
           {needsYouCount > 1 && (
             <button
