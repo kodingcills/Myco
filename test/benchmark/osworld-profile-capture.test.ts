@@ -619,9 +619,10 @@ describe.runIf(hasPython)(
     });
 
     it("round 2, N2: the provider's real HTTP client bounds the whole answer, not each socket read: a server that trickles its body or its headers a byte at a time is cut off at the deadline (no answer), and a normal answer still comes back", () => {
+      type Answer = { status: number; body: string; seconds: number };
       const t = closing.trickle as unknown as Record<
-        string,
-        { status: number; body: string; seconds: number }
+        "body" | "headers" | "noLength" | "ok" | "status",
+        Answer
       > & { timeoutS: number };
       expect(t.timeoutS).toBe(10);
       for (const mode of ["body", "headers", "noLength"] as const) {
