@@ -769,6 +769,16 @@ run_mutant T9-runner-timeout-reported-as-exit "$C" '  if ((r.error as NodeJS.Err
 ' '' "$TC" '#1122: the real runner start is bounded' 'expected 1 to be 124'
 run_mutant T10-timeout-not-printed "$C" '    ...(launched.timedOut' '    ...(false' "$TC" 'RUNNER_TIMED_OUT, a harness fault' 'expected .* to contain'
 
+echo "#1122 round 2: the -v2 pre-registration (lead ruling 2026-12-04T12:59Z on #1128)"
+J1=docs/benchmark/upstream/r1-public-prereg.json
+J2=docs/benchmark/upstream/r1-public-prereg-v2.json
+TP2=test/benchmark/upstream-prereg.test.ts
+run_mutant P1-v1-edited-in-place "$J1" '"status": "draft",' '"status": "draft", "version": 1,' "$TP2" 'r1-public-prereg-v2' 'expected .* to be .cc4358f5'
+run_mutant P2-v2-two-argument-handle "$J2" 'GuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call) (src/osworld-route' 'GuestProfile(env.provider.read_guest_file, env.path_to_vm) (src/osworld-route' "$TP2" 'r1-public-prereg-v2' 'expected .* to contain'
+run_mutant P3-v2-refused-done-still-no-op "$J2" "which becomes upstream's own WAIT special action, in the gate arm" "which becomes upstream's own WAIT special action (a no-op in the guest), in the gate arm" "$TP2" 'r1-public-prereg-v2' 'not to contain'
+run_mutant P4-v2-only-self-check-handle "$J2" 'Two arms get a call to the same desktop_env/server as env.controller.' 'Only the self-check arm gets a controller handle.' "$TP2" 'r1-public-prereg-v2' 'not to contain'
+run_mutant P5-v2-other-field-changed "$J2" '"trialsPerTask": 1' '"trialsPerTask": 2' "$TP2" 'r1-public-prereg-v2' 'expected .* to be .cc4358f5'
+
 if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts scripts/osworld-plumbing.ts; then
   echo "FILES LEFT MODIFIED"
   survived=1

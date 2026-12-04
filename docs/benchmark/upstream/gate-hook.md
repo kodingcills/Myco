@@ -117,7 +117,10 @@ to be applied to a pinned checkout only when a run is approved. It makes seven c
    controller=MycoControllerHandle(env.provider.get_ip_address, env.path_to_vm)), ...)`.
    `MycoGuestProfile` is imported from `myco_profile_capture` (`src/osworld-route`); it is the
    arm (b) state capture's source (#1092, "The capture" below), kept by arm `gate-before-done`
-   only.
+   only. The pre-registration that names this three-argument handle is
+   `docs/benchmark/upstream/r1-public-prereg-v2.json` (2026-12-04, #1122, lead ruling on #1128).
+   The first pre-registration, `r1-public-prereg.json`, names the two-argument handle and stays
+   byte-identical, because run data exists under it.
 5. **Hugging Face asset pin (#1021).** It imports `install_fetch_guard` and `pin_example`
    from `hf_asset_pin` (`src/benchmark/upstream/hf_asset_pin.py`, with that directory on
    `PYTHONPATH`) and installs the fetch guard once, at import. Inside the per-task `try`, just
@@ -756,9 +759,26 @@ by the hook (which itself still does no file access):
   they hold nothing of the environment, its task configuration, evaluator or cache) and the
   image reference, in `__slots__`, with one call, `bind`. The patch hands it to `wrap_agent` in
   every arm; only arm `gate-before-done` keeps it. `desktop_call` (#1122) posts one JSON body
-  to the desktop's own controller server on one of three routes (`/execute`,
-  `/setup/close_window`, `/setup/launch`) and returns `(status, bytes)`; the capture holds no
-  network client of its own (the route's independence test forbids one).
+  to the desktop's own controller server and returns `(status, bytes)`. It accepts exactly four
+  fixed calls, the ones the capture makes, and refuses anything else before any request is
+  sent (`DESKTOP_ROUTE_INVALID` for another route, `DESKTOP_BODY_INVALID` for any other body:
+  another command, a shell string, an extra or missing key, a value of another type):
+  - `/execute` with `{"command": ["pgrep", "-x", "soffice.bin"], "shell": false}`;
+  - `/execute` with `{"command": ["wmctrl", "-l"], "shell": false}`;
+  - `/setup/close_window` with `{"window_name": "LibreOffice", "strict": false, "by_class": false}`;
+  - `/setup/launch` with `{"command": ["libreoffice", "--impress"], "shell": false}`.
+
+  So the handle cannot run any other command in the guest. The capture holds no network client
+  of its own (the route's independence test forbids one). The whole answer is bounded by one
+  10 s deadline, not each socket read, so a server that trickles its answer is cut off
+  (`SERVER_UNREACHABLE`).
+- The pre-registration is `docs/benchmark/upstream/r1-public-prereg-v2.json` (2026-12-04,
+  #1122). It names this three-argument handle, the four calls and the close and restart, and it
+  restates the two arm (b) statements of the first pre-registration that #1122 makes false: a
+  refused DONE in arm (b) is still upstream's WAIT but no longer a no-op in the guest, and arm
+  (b) now holds a call to the same controller server. Its canonical hash (`preregSha256`, printed
+  by `scripts/upstream-prereg-hash.ts`) is
+  `73ba48137ae8f88d689afc92170b3dd815a8d046fb8eacc24ae393757b1bfb2d`.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or
@@ -907,8 +927,9 @@ document opens new and untitled, as the task's own launch step opened it. A docu
 unsaved changes never reaches the reopen: its save prompt holds the close, which is the
 `CLOSE_TIMEOUT` fault. Arms `no-gate` and `self-check` take no capture, so they never close
 Impress. The acceptance test scripts a slide-pane change that the fake LibreOffice writes only
-as it exits; the copy holds the `MultiPaneGUI` entry, and the order is close, exit, copy, gate,
-reopen (`test/benchmark/osworld-profile-capture.test.ts`, "#1122").
+as it exits; the copy holds the `MultiPaneGUI` entry, and the order is close, exit, copy,
+reopen, gate: the reopen happens inside the capture, so Impress is back before the gate is
+asked (`test/benchmark/osworld-profile-capture.test.ts`, "#1122").
 
 **Known limits.**
 - The capture runs inside the DONE's turn and counts against the shared wall clock (one `docker
